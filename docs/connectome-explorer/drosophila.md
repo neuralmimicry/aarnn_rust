@@ -345,8 +345,11 @@ Releases reached per run, seeds 27-46:
 - qc03, seeds 53-58 (Amendment 2):
   - non-neuromodulated runs collapsed on 4 seeds, neuromodulated on none: one-sided p 0.0625 on its own;
   - releases reached: 26/72 neuromodulated against 9/72 non-neuromodulated.
-- Pooled confirmatory set, seeds 27-46 and 53-58, secondary: 10 discordant pairs against 0, p 0.001.
-- Results from sm00 (Amendment 1) and sm01 (Amendment 3) will be added when those runs finish.
+- sm01, seeds 59-62 (Amendment 3):
+  - non-neuromodulated runs collapsed on 2 seeds, neuromodulated on none: one-sided p 0.25 on its own;
+  - releases reached: 23/48 neuromodulated against 12/48 non-neuromodulated.
+- Pooled confirmatory set, seeds 27-46, 53-58 and 59-62, secondary: 12 discordant pairs against 0, one-sided p 0.0002. Releases reached: 122/360 neuromodulated against 96/360 non-neuromodulated.
+- Results from sm00 (Amendment 1) will be added when those runs finish.
 - Seeds 0-46 together, exploratory and confirmatory, not a test:
   - collapsed runs: 1 of 47 with neuromodulation, 15 of 47 without;
   - releases reached: 196 against 189 of 564.
