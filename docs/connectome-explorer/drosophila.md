@@ -255,3 +255,119 @@ Files:
 - per-release times: `target/qa/vx001d/trials/times.txt`;
 - explorer project: `target/vx001d-explorer`;
 - logs: `explorer.log` and `explorer_b.log`.
+
+### Extended replicates: neuromodulated against non-neuromodulated (28 Nov 2026)
+
+**Why.** The four-run replicates could not resolve the neuromodulation difference, so the two tier-1 networks ran 23 more seeds (4-26).
+
+**Protocol.** The same as above:
+- 400 s with the caretaker, then 12 hungry releases of 36 s from reserve 0.30;
+- places jittered per seed from `random.Random(seed)`.
+
+**Where each seed ran.**
+- Both networks of a seed ran on the same host, so every seed is a matched pair:
+  - cortex, x86_64: seeds 4-6 and 18-20;
+  - Slurm on qc00, qc02 and qc04 (aarch64) and sm01 (x86_64): seeds 7-16 and 21-26 (`target/qa/vx001d/cluster/replicate_task.sh`);
+  - n1sdp, aarch64, outside Slurm: seed 17.
+- The cluster runs used `--no-orchestrator-ui`, because the nodes have no display.
+- In every neuromodulated run, dopamine rose from 1.00 to a peak of 1.61-1.72 and serotonin from 1.00 to 2.00. In every non-neuromodulated run both stayed at 1.00. These figures come from each run's `neuromod/*.neuromod.jsonl` trace.
+
+**Files.**
+- Analysis: `target/qa/vx001d/analyse_extended.py`, which writes `extended_summary.json`.
+- Per-release reports: `target/qa/vx001d/cluster_results/`.
+
+| Network | Releases reached, 27 runs | Proportion | 95 % CI | Mean time (a miss counts as 36 s) | Runs reaching at most 1 of 12 |
+|---|---|---|---|---|---|
+| neuromodulated | 123/324 | 0.380 | 0.33-0.43 | 30.2 s | 0 |
+| non-neuromodulated | 114/324 | 0.352 | 0.30-0.41 | 29.8 s | 8 |
+
+Releases reached per run, seeds 0-26:
+- neuromodulated: 4, 7, 4, 2, 2, 6, 4, 7, 3, 4, 4, 4, 3, 7, 6, 4, 4, 7, 3, 7, 3, 2, 6, 4, 5, 4, 7;
+- non-neuromodulated: 1, 0, 2, 7, 6, 1, 4, 7, 8, 9, 6, 4, 8, 2, 6, 6, 7, 1, 3, 5, 6, 0, 7, 0, 0, 1, 7.
+
+| Comparison | Difference in proportion reached | CMH p | Fisher p | Mann-Whitney p | Paired sign-flip p | Wilcoxon p |
+|---|---|---|---|---|---|---|
+| neuromodulated − non-neuromodulated, 27 seeds | +0.028 [−0.046, +0.101] | 0.51 | 0.51 | 0.98 | 0.67 | 0.62 |
+
+The paired sign-flip test is exact. It counts the distribution of per-seed differences over all 2^27 sign patterns.
+
+By architecture:
+- x86_64, 14 seeds: neuromodulated 58/168, non-neuromodulated 55/168.
+- aarch64, 13 seeds: neuromodulated 65/156, non-neuromodulated 59/156.
+
+What the extended replicates show:
+
+- **No mean advantage from neuromodulation.**
+  - Neuromodulated runs were better on 11 seeds and non-neuromodulated runs on 10; 6 were tied.
+  - The interval rules out an advantage larger than about 0.10 in proportion reached, which is about 1.2 of 12 releases per run.
+  - The four-run lead (+0.15) was a small-sample effect, and so was the earlier pooled-tier figure (p = 0.036).
+- **Neuromodulation narrows the spread between runs.** This was found after looking at the data.
+  - Non-neuromodulated runs ranged from 0 to 9 of 12; neuromodulated runs ranged from 2 to 7.
+  - Brown-Forsythe test on per-run counts: p 0.0008.
+  - The non-neuromodulated fly reached the food at most once in 8 of 27 runs (seeds 0, 1, 5, 17, 21, 23, 24 and 25). Those runs were on 5 hosts and both architectures. The neuromodulated fly never did.
+  - Exact McNemar test on those 8 discordant pairs: two-sided p 0.008.
+  - In the collapsed runs the fly stayed upright: no window fell below the 0.5 up-z tip threshold. Its approach speed toward the food stayed between −0.003 and +0.007 m/s, and its heading error ranged from 24° to 148°. It walked but did not steer to the food. Ending near a wall was no more common than in neuromodulated runs.
+  - So without neuromodulation, some brains never form the hunger-to-approach behaviour in the 400 s care period. Others form it as well as or better than the neuromodulated brain does (8-9 of 12 on seeds 8 and 9).
+  - The threshold of at most 1 was chosen after seeing the data. This is a hypothesis for the confirmatory replicate below, not a result.
+- **Host and architecture do not explain the spread.** Totals are similar on x86_64 and aarch64, and collapsed runs occur on both.
+
+### Confirmatory replicate: run-level collapse (registered 28 Nov 2026, 16:20 UTC)
+
+`target/qa/vx001d/confirm_collapse_prereg.md` fixes the following before any of the seeds ran:
+- the hypothesis: non-neuromodulated runs collapse more often, where a collapse is reaching the food in at most 1 of 12 releases;
+- the seeds: 27-46, new, with the host for each fixed in advance;
+- the primary test: exact one-sided McNemar test on the discordant pairs, at alpha 0.05, inconclusive with fewer than 3 discordant pairs;
+- the secondary tests: Brown-Forsythe and the reach-rate CMH;
+- the failure rule: a failed run is rerun once, then dropped and reported.
+
+Seeds 0-26 are not pooled into the primary test. The analysis is `target/qa/vx001d/analyse_confirm.py`, which writes `confirm_summary.json`.
+
+**Result: H1 supported.**
+
+| Seeds 27-46, 20 matched pairs | Releases reached | Proportion | Runs collapsed, at most 1 of 12 | Tipped windows |
+|---|---|---|---|---|
+| neuromodulated | 73/240 | 0.304 | 1 (seed 42) | 9 |
+| non-neuromodulated | 75/240 | 0.313 | 7 (seeds 29, 35, 36, 37, 38, 42, 43) | 3 |
+
+Releases reached per run, seeds 27-46:
+- neuromodulated: 2, 4, 4, 6, 5, 3, 4, 3, 5, 6, 2, 2, 6, 3, 2, 1, 2, 5, 4, 4;
+- non-neuromodulated: 7, 6, 1, 5, 8, 2, 9, 8, 1, 0, 0, 0, 5, 6, 4, 1, 0, 6, 2, 4.
+
+**Primary test.**
+- There were 6 discordant pairs. On all 6 seeds (29, 35, 36, 37, 38 and 43), only the non-neuromodulated network collapsed. No pair had only the neuromodulated network collapse. On seed 42 both collapsed.
+- Exact one-sided McNemar: p = 0.0156, below the registered alpha of 0.05.
+
+**Secondary tests.**
+- Brown-Forsythe on per-run counts: p 0.0007. The spread between runs differs.
+- Reach-rate CMH: p 0.92. Average success does not differ, as in seeds 0-26.
+
+**Extensions.**
+- qc03, seeds 53-58 (Amendment 2):
+  - non-neuromodulated runs collapsed on 4 seeds, neuromodulated on none: one-sided p 0.0625 on its own;
+  - releases reached: 26/72 neuromodulated against 9/72 non-neuromodulated.
+- Pooled confirmatory set, seeds 27-46 and 53-58, secondary: 10 discordant pairs against 0, p 0.001.
+- Results from sm00 (Amendment 1) and sm01 (Amendment 3) will be added when those runs finish.
+- Seeds 0-46 together, exploratory and confirmatory, not a test:
+  - collapsed runs: 1 of 47 with neuromodulation, 15 of 47 without;
+  - releases reached: 196 against 189 of 564.
+
+**Collapses by host (non-neuromodulated).**
+- qc00: 1 of 6 seeds.
+- qc02: 4 of 6.
+- qc04: 0 of 2.
+- cortex: 2 of 5.
+- n1sdp: 0 of 1.
+
+Each pair ran on one host, so a host effect common to both networks cancels. A host-by-network interaction cannot be excluded from these numbers. The neuromodulated network did not collapse on qc02.
+
+**What this means.**
+- Neuromodulation does not raise how often the fly reaches food. Its effect is reliability: it prevents the run-level failure in which a brain never forms the hunger-to-approach behaviour during the 400 s care period.
+- Without it, about a third of brains fail that way: 15 of 47 runs.
+- With it, about 1 run in 47 does.
+- In all 26 neuromodulated runs of seeds 27-46 and 53-58, dopamine peaked at 1.59-1.70 and serotonin at 2.00. In all 26 non-neuromodulated runs both stayed at 1.00. The neuromodulated flies also tipped more often (9 windows against 3), which fits the more vigorous walking seen before.
+- The result is about the tier-1 D1 networks in this protocol. Whether it holds at other tiers, or for the GNAT candidates, has not been tested.
+
+**Files.**
+- Pre-registration and amendments: `target/qa/vx001d/confirm_collapse_prereg.md`.
+- Analysis: `target/qa/vx001d/analyse_confirm.py`, which writes `confirm_summary.json`.
+- Reports: `target/qa/vx001d/cluster_results/`, and `target/qa/vx001d/replicates/` for the cortex seeds.

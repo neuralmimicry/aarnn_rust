@@ -46,7 +46,8 @@ Host: x86_64 Linux, 16 cores, Rust 1.92.0 (pinned). Branch `connectome-explorer`
 | Study | Result | Details |
 |---|---|---|
 | G2 salamander crawler | learned-state reduction 96 → 94 hidden (two redundant touch relays); 30 s walk unchanged (0.84 m against 0.85 m net) | g2-salamander.md |
-| VX-001 Drosophila, tier 1 | GNAT candidates 143 → 139 hidden; depth unchanged. Foraging over 4 runs each (48 releases): A 18, B 17, the neuromodulated original 17 (p ≥ 0.79) and the non-neuromodulated fly 10 (p ≈ 0.17 against the original). Function is preserved, not improved | drosophila.md, section 3 |
+| VX-001 Drosophila, tier 1 | GNAT candidates 143 → 139 hidden; depth unchanged. Foraging over 4 runs each (48 releases): A 18, B 17, the neuromodulated original 17 (p ≥ 0.79). Function is preserved, not improved | drosophila.md, section 3 |
+| VX-001 neuromodulation, tier 1, 47 + 6 seeds | **Mean reach: no difference.** Seeds 0-26: 123/324 against 114/324, CMH p 0.51. **Reliability: confirmed in a pre-registered replicate.** Without neuromodulation a run collapses (at most 1 of 12 releases reached) far more often. Seeds 27-46: 6 discordant pairs against 0, one-sided exact McNemar p 0.016. Brown-Forsythe p 0.0007. Over seeds 0-46: 15 of 47 runs collapsed without neuromodulation, 1 of 47 with it | drosophila.md, "Confirmatory replicate" |
 
 ## Slurm and cross-architecture reproducibility (swarmhpc cluster, 27 Nov 2026)
 
