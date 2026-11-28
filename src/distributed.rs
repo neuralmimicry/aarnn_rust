@@ -959,6 +959,28 @@ where
     endpoints
 }
 
+/// Whether a worker may join an orchestrator it heard on UDP discovery.
+///
+/// Discovery rescues a worker that was given no orchestrator. Any process on
+/// the host or subnet can beacon, so a worker with configured endpoints only
+/// accepts a beacon naming one of them. Otherwise a host that also runs
+/// private test clusters captures its production worker whenever a configured
+/// join times out: on 28 Nov 2026 the sm01 shared-brain worker joined a
+/// replicate run's loopback orchestrator and left the production brain.
+/// `NM_DISCOVERY_ACCEPT_UNLISTED=1` restores the permissive behaviour.
+pub fn discovered_orchestrator_admissible(
+    configured: &[String],
+    discovered: &str,
+    accept_unlisted: bool,
+) -> bool {
+    if accept_unlisted || configured.is_empty() {
+        return true;
+    }
+    merge_orchestrator_endpoints([discovered])
+        .first()
+        .is_some_and(|endpoint| configured.contains(endpoint))
+}
+
 fn discovery_target_tokens(configured: Option<&str>) -> Vec<String> {
     let configured = configured.unwrap_or_default();
     let disable_defaults = std::env::var("NM_DISCOVERY_DISABLE_DEFAULTS")
@@ -15363,6 +15385,40 @@ mod tests {
                 .iter()
                 .all(|movement| movement.updated_at_ms == 42)
         );
+    }
+
+    #[test]
+    fn discovery_only_admits_configured_orchestrators() {
+        let configured =
+            merge_orchestrator_endpoints(["192.168.1.61:50051,http://192.168.1.65:50051"]);
+
+        assert!(discovered_orchestrator_admissible(
+            &configured,
+            "http://192.168.1.65:50051/",
+            false
+        ));
+        assert!(discovered_orchestrator_admissible(
+            &configured,
+            "192.168.1.65:50051",
+            false
+        ));
+        // A replicate run's loopback orchestrator on the same host.
+        assert!(!discovered_orchestrator_admissible(
+            &configured,
+            "http://127.0.0.1:46995",
+            false
+        ));
+        assert!(discovered_orchestrator_admissible(
+            &configured,
+            "http://127.0.0.1:46995",
+            true
+        ));
+        // A worker given no orchestrator still relies on discovery.
+        assert!(discovered_orchestrator_admissible(
+            &[],
+            "http://127.0.0.1:46995",
+            false
+        ));
     }
 
     #[test]
