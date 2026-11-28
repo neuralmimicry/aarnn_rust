@@ -434,6 +434,23 @@
       "network": "",
       "io_digest": "348894543e69fdd77dc5767ad4e79faedc848bdcac9e3a47cbb65eaa3c2783b8",
       "model_digest": "278bdd99b54a78d66424440e15fd641e1af7bc5c982bbc641370b107afd3d267"
+    },
+    {
+      "id": "platynereis_larva",
+      "aliases": [
+        "platynereis_larva",
+        "platynereis",
+        "platynereis_dumerilii",
+        "nereid_larva"
+      ],
+      "sensory": 10,
+      "output": 55,
+      "model": "platynereis_larva.xml",
+      "record": "platynereis_larva.json",
+      "config": "platynereis_larva.config.json",
+      "network": "",
+      "io_digest": "4afb89cdef55a744f5c851d6f3fdca2a58d255d35e460bb94bf82f4eb1af2d05",
+      "model_digest": "7a844e70dcd137b7e598e2bfea7cda1bda91475327a1bc46a6bd6ad3682e4705"
     }
   ]
 }

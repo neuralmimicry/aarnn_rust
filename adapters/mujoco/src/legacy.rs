@@ -28,6 +28,47 @@ pub struct Senses {
     /// Moving sound sources this step (an NPC, other robots), added to the
     /// scene's static ones for `legacy-acoustic` receivers.
     pub dynamic_sound_sources: Vec<aarnn_embodiment::acoustics::SoundSource>,
+    /// Platynereis larva transducer state (`legacy-larva-*`): pressure
+    /// adaptation and per-sensor kinetics.
+    larva_pressure: aarnn_embodiment::larva::PressureState,
+    larva_filters: HashMap<usize, aarnn_embodiment::larva::LowPass>,
+}
+
+/// Raw reading of a `legacy-larva-*` sensor before its transducer kinetics
+/// (`aarnn_embodiment::larva`), and the kinetics' time constant.
+fn larva_raw(
+    s: &aarnn_embodiment::aer::Sensor,
+    h: &aarnn_embodiment::larva::Habitat,
+    pressure: &mut aarnn_embodiment::larva::PressureState,
+    r: [[f64; 3]; 3],
+    position: [f64; 3],
+    t: f64,
+    dt: f64,
+) -> Result<(f64, f64), String> {
+    use aarnn_embodiment::larva;
+    let light = larva::light(h, t);
+    Ok(match s.kind.as_str() {
+        "legacy-larva-eye" => {
+            let axis = s.direction.ok_or("larva eye axis absent")?;
+            // Rhabdomeric photoreceptors: cyan/green with half UV-violet
+            // sensitivity (Gühmann et al. 2015; Verasztó et al. 2018).
+            (
+                larva::eye(r, axis, s.directivity.unwrap_or(2.0), 0.5, light),
+                h.transducer_tau_s,
+            )
+        }
+        // Ciliary photoreceptors: non-directional UV-violet, delayed.
+        "legacy-larva-uv" => (light.2.clamp(0., 1.), h.uv_tau_s),
+        "legacy-larva-pressure" => (
+            pressure.reading(larva::pressure_mbar(h, position[2], t), dt, &h.pressure),
+            h.transducer_tau_s,
+        ),
+        "legacy-larva-vibration" => (
+            larva::active(&h.vibration, t).clamp(0., 1.),
+            h.transducer_tau_s,
+        ),
+        k => return Err(format!("unimplemented larva sensor kind {k}")),
+    })
 }
 
 /// World-frame receiver of a `legacy-acoustic` sensor.
@@ -230,6 +271,20 @@ impl Senses {
                     } else {
                         v.abs().min(1.)
                     }
+                }
+                k if k.starts_with("legacy-larva-") => {
+                    let h = model
+                        .scene
+                        .as_ref()
+                        .and_then(|s| s.larva.as_ref())
+                        .ok_or("larva sensor without a scene larva habitat")?;
+                    let dt = model.io.dt_us as f64 * 1e-6;
+                    let (raw, tau) =
+                        larva_raw(s, h, &mut self.larva_pressure, r, position, now, dt)?;
+                    self.larva_filters
+                        .entry(index)
+                        .or_default()
+                        .step(raw, dt, tau)
                 }
                 "legacy-depth" => ((0.4 - position[2]) / 0.4).clamp(0., 1.),
                 "legacy-pitch" => norm(

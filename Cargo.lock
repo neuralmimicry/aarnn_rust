@@ -72,6 +72,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "aarnn-platynereis"
+version = "0.1.0"
+dependencies = [
+ "aarnn-embodiment",
+ "aarnn-explorer",
+ "aarnn-mujoco",
+ "anyhow",
+ "clap",
+ "fastrand",
+ "hex",
+ "serde",
+ "serde_json",
+ "sha2",
+ "toml",
+]
+
+[[package]]
 name = "aarnn-webots"
 version = "0.1.0"
 dependencies = [

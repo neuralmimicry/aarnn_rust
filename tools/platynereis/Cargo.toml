@@ -1,0 +1,40 @@
+# SPDX-FileCopyrightText: masterkiga
+# SPDX-License-Identifier: MIT
+#
+# Licensed under the MIT License. See LICENSE in the project root.
+[package]
+name = "aarnn-platynereis"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+publish = false
+description = "Platynereis dumerilii 72 hpf whole-body connectome: converter to aarnn-explorer-sparse-v1, task-suite generator, controls and closed-loop larva trials"
+
+[[bin]]
+name = "platynereis"
+path = "src/main.rs"
+
+[[bin]]
+name = "platynereis-trials"
+path = "src/trials_main.rs"
+required-features = ["sim"]
+
+[features]
+default = []
+# Closed-loop larva trials: the authoritative AARNN Runner driving the native
+# MuJoCo body through the explorer's execution path (needs AARNN_MUJOCO_DIR
+# pointing to MuJoCo 3.17.0).
+sim = ["dep:aarnn-explorer", "dep:aarnn-mujoco", "dep:aarnn-embodiment"]
+
+[dependencies]
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.10"
+hex = "0.4"
+clap = { version = "4.6", features = ["derive"] }
+toml = "0.9"
+anyhow = "1.0"
+fastrand = "2"
+aarnn-explorer = { path = "../../crates/aarnn-explorer", optional = true }
+aarnn-embodiment = { path = "../../crates/aarnn-embodiment", optional = true }
+aarnn-mujoco = { path = "../../adapters/mujoco", features = ["native"], optional = true }

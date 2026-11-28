@@ -10,6 +10,7 @@ pub mod aer;
 pub mod celegans;
 pub mod flight;
 pub mod force;
+pub mod larva;
 pub mod motor;
 pub mod npc;
 pub mod projection;

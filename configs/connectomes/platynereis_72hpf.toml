@@ -1,0 +1,256 @@
+# SPDX-FileCopyrightText: masterkiga
+# SPDX-License-Identifier: MIT
+#
+# Licensed under the MIT License. See LICENSE in the project root.
+#
+# Conversion of the Platynereis dumerilii 72 hpf whole-body connectome
+# (Verasztó et al. 2025, eLife 13:RP97964, doi:10.7554/eLife.97964) to
+# aarnn-explorer-sparse-v1, read by `platynereis convert`
+# (tools/platynereis). Data provenance: docs/connectome-explorer/platynereis-larva.md
+# and SOURCE.md next to the data on qc01. No dataset file is in the repository.
+#
+# Every value below that is not a checksum or a dataset fact is a modelling
+# assumption, versioned by `assumption_version` and recorded in every result.
+schema_version = 1
+assumption_version = "platynereis-72hpf-dyn-v1"
+
+[dataset]
+name = "Platynereis dumerilii 3-day-old larva whole-body synaptic connectome"
+version = "Zenodo 10.5281/zenodo.15830426 (JekelyLab/Platynereis_3D_connectome_2024 v2.0, commit 671ab7f); CATMAID project 11 roots fetched 2026-11-28"
+specimen = "one 72 hpf larva (serial-section TEM, HT-9-4), Verasztó et al. 2025"
+coverage = "whole body; 2,675-node published synaptic graph (14,066 edges, 26,881 synapses); chemical synapses only, no gap junctions"
+licence = "CC-BY-4.0 (Zenodo record and article; the repository LICENSE file says GPL-3.0 and conflicts with its README)"
+
+# Inputs, pinned by SHA-256 (paths relative to --data; `roots` is --roots).
+[files.gexf]
+path = "full_connectome_graph.gexf"
+sha256 = "1a381554f8e70c5c1fa410334d6b6e2ac1184819f53b82c0a6e75a21ec21463b"
+[files.dput]
+path = "connectome_graph.txt"
+sha256 = "6667cde583745064a1c9c70b05a557fbf821272a3c69ba25babd284c1547028d"
+[files.celltypes]
+path = "Supplementary_Table1.csv"
+sha256 = "c8cce6dfc4d8f2c4131224d125cca86a103b0047472e6d571ddc63c7616bee88"
+[files.annotations]
+path = "with_soma_all_annot.txt"
+sha256 = "9c157e2e16ea89f9387bb0958ff79d171f25225c9efe26f03bb8d5cc9636e130"
+[files.roots]
+path = "catmaid/roots_project11.jsonl"
+sha256 = "2640157259757827b27334f2fcb25236c5807a83fc471d4fa4ee96009ba5b4ca"
+# Node tagged `soma` per skeleton (preferred position; the root is the fallback).
+[files.soma]
+path = "catmaid/soma_project11.jsonl"
+sha256 = "3710188d3571e51d904749d61dd233a12c582c9c5dd465e5767329c07b33f324"
+
+[policy]
+# Developing neurons (neuronal skeletons without one of the 202 neuronal cell
+# types) have no or few synapses in the paper's definition; their in-graph
+# synapses are dropped and counted in the report.
+include_developing = false
+include_fragments = false
+include_other = false
+include_untyped_effectors = false
+
+[weights]
+# weight = synapse count x sign x scale (native AARNN units).
+scale = 1.0
+
+[signs]
+# Receptor signs are not in the data. Small-molecule transmitters are taken
+# as excitatory (ionotropic), peptidergic-only and unknown types likewise;
+# the ensemble option makes a seeded fraction of the latter inhibitory.
+by_transmitter = { ACh = 1, Glu = 1, "5-HT" = 1, DA = 1, NA = 1, peptidergic = 1, unknown = 1 }
+
+[[signs.target_rule]]
+transmitter = "5-HT"
+post_mechanics = "cilia"
+sign = -1
+reason = "serotonin raises ciliary beat frequency and suppresses closures (Verasztó et al. 2017; Bezares-Calderón et al. 2024); ciliated-cell depolarisation is a closure"
+
+# Dynamics classes (AARNN bio_params overrides on the network default).
+[dynamics.neuron]
+izh_preset = "RS"
+synaptic_gain = 1.0
+
+[dynamics.ciliated]
+# Graded multiciliated band cell: release = depolarisation = ciliary closure
+# drive. A tonic current holds a resting release (normal beating); cholinergic
+# input raises it (arrest), serotonergic input lowers it (faster beating).
+graded_enabled = true
+graded_tau_ms = 50.0
+tonic_current = 3.0
+synaptic_gain = 1.0
+
+[dynamics.muscle]
+graded_enabled = true
+graded_tau_ms = 50.0
+synaptic_gain = 1.0
+
+[dynamics.effector]
+graded_enabled = true
+graded_tau_ms = 100.0
+synaptic_gain = 1.0
+
+# Body transducers (sensory channels) and the sensory neurons they drive.
+[[transducer]]
+name = "platy_s_00_eye_al"
+types = ["PRC"]
+name_prefix = ["PRC_al"]
+weight = 5.0
+description = "adult eye, anterior left: rhabdomeric photoreceptors, cyan/green, pigment-cup directional"
+[[transducer]]
+name = "platy_s_01_eye_ar"
+types = ["PRC"]
+name_prefix = ["PRC_ar"]
+weight = 5.0
+description = "adult eye, anterior right"
+[[transducer]]
+name = "platy_s_02_eye_pl"
+types = ["PRC"]
+name_prefix = ["PRC_pl"]
+weight = 5.0
+description = "adult eye, posterior left"
+[[transducer]]
+name = "platy_s_03_eye_pr"
+types = ["PRC"]
+name_prefix = ["PRC_pr"]
+weight = 5.0
+description = "adult eye, posterior right"
+[[transducer]]
+name = "platy_s_04_eyespot_l"
+types = ["eyespot-PRCR3", "eyespot-PRCR1"]
+side = "left"
+weight = 5.0
+description = "larval eyespot, left: PRCR3 (cholinergic onto prototroch) and PRCR1, shaded by one pigment cell"
+[[transducer]]
+name = "platy_s_05_eyespot_r"
+types = ["eyespot-PRCR3", "eyespot-PRCR1"]
+side = "right"
+weight = 5.0
+description = "larval eyespot, right"
+[[transducer]]
+name = "platy_s_06_cprc_uv"
+types = ["cPRC"]
+weight = 5.0
+description = "ciliary photoreceptors, non-directional UV-violet (c-opsin1; delayed depolarisation, Verasztó et al. 2018)"
+[[transducer]]
+name = "platy_s_07_cprc_pressure"
+types = ["cPRC"]
+weight = 5.0
+description = "ciliary photoreceptors as pressure sensors: graded, adapting depolarisation to pressure increase (Bezares-Calderón et al. 2024)"
+[[transducer]]
+name = "platy_s_08_vibration_l"
+types = ["hCR", "ventralpygCR", "doCRunp"]
+side = "left"
+weight = 5.0
+description = "collar receptor (PKD2-1) hydrodynamic mechanosensors, left (startle; Bezares-Calderón et al. 2018)"
+[[transducer]]
+name = "platy_s_09_vibration_r"
+types = ["hCR", "ventralpygCR", "doCRunp"]
+side = "right"
+weight = 5.0
+description = "collar receptor mechanosensors, right"
+
+# Effector groups (first match wins). mechanics: cilia (ciliary-band force
+# generator), bend (trunk bending), chaeta (parapodial chaeta extension),
+# none (no body degree of freedom). Measured groups enter the contract.
+[[effector_group]]
+group = "prototroch"
+types = ["prototroch"]
+mechanics = "cilia"
+dynamics = "ciliated"
+measured = true
+[[effector_group]]
+group = "akrotroch"
+types = ["akrotroch"]
+mechanics = "cilia"
+dynamics = "ciliated"
+measured = true
+[[effector_group]]
+group = "metatroch"
+types = ["metatroch"]
+mechanics = "cilia"
+dynamics = "ciliated"
+measured = true
+[[effector_group]]
+group = "crescent"
+types = ["crescentcell"]
+mechanics = "cilia"
+dynamics = "ciliated"
+measured = true
+[[effector_group]]
+group = "paratroch_III"
+types = ["paratroch"]
+name_prefix = "paratroch_III_"
+mechanics = "cilia"
+dynamics = "ciliated"
+measured = true
+[[effector_group]]
+group = "paratroch_II"
+types = ["paratroch"]
+name_prefix = "paratroch_II_"
+mechanics = "cilia"
+dynamics = "ciliated"
+measured = true
+[[effector_group]]
+group = "paratroch_I"
+types = ["paratroch"]
+name_prefix = "paratroch_I_"
+mechanics = "cilia"
+dynamics = "ciliated"
+measured = true
+[[effector_group]]
+group = "nuchal_cilia"
+types = ["nuchalCiliaCilia"]
+mechanics = "none"
+dynamics = "ciliated"
+measured = false
+[[effector_group]]
+group = "longitudinal_dorsal"
+types = ["MUSlongD"]
+mechanics = "bend"
+dynamics = "muscle"
+measured = true
+[[effector_group]]
+group = "longitudinal_ventral"
+types = ["MUSlongV"]
+mechanics = "bend"
+dynamics = "muscle"
+measured = true
+[[effector_group]]
+group = "parapodial"
+types = ["MUSac-notA", "MUSac-notP", "MUSac-notM", "MUSac-neuAV", "MUSac-neuPD", "MUSac-neuPV", "MUSac-neuDy",
+         "MUSac-neuDx", "MUSac-neuDach", "MUSac-neure", "MUSac-i", "MUSobA-re", "MUSobA-arc", "MUSobA-mpp",
+         "MUSobA-mlpp", "MUSobA-lpp", "MUSobA-trans", "MUSobP-notD", "MUSobP-neuDlong", "MUSobP-neuDprox",
+         "MUSobP-neuDdist", "MUSobP-neuV", "MUSobP-notV", "MUSobP-M", "MUSobP-noty", "MUSobP-i", "MUSchae-notDob",
+         "MUSchae-notD", "MUSchae-notDn", "MUSchae-notA", "MUSchae-notAac", "MUSchae-notAre", "MUSchae-neuVob",
+         "MUSchae-neuDac", "MUSchae-neuAVo", "MUSchae-neuAVt", "MUSchae-Are"]
+mechanics = "chaeta"
+dynamics = "muscle"
+measured = true
+[[effector_group]]
+group = "other_muscle"
+types = ["MUStrans", "MUSax", "MUSring-pyg", "MUSph", "MUSll", "MUSant", "MUSly", "MUSpl", "MUSci", "MUSch", "MUSpx",
+         "MUSpr-vt", "MUStri", "MUSmed"]
+mechanics = "none"
+dynamics = "muscle"
+measured = true
+[[effector_group]]
+group = "gland"
+types = ["spinGland", "ciliatedGland", "MVGland", "HeadGland", "InterparaGland", "spinMicroGland", "gland-pigment"]
+mechanics = "none"
+dynamics = "effector"
+measured = false
+[[effector_group]]
+group = "pigment"
+types = ["covercell", "eyespot-pigment-cell", "pigment-cell", "yolk-cover-cell cell", "CB-pigment", "vacuolar-cell-head",
+         "pygidial-pigment-cell", "Glia-pigmented"]
+mechanics = "none"
+dynamics = "effector"
+measured = false
+[[effector_group]]
+group = "other_effector"
+types = ["*"]
+mechanics = "none"
+dynamics = "effector"
+measured = false

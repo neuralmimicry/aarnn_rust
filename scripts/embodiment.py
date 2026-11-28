@@ -29,7 +29,9 @@ NEW = tuple(r['id'] for r in json.loads((PACK / 'manifests/robots.json').read_te
 # Bodies designed in this repository, each compiled from its own spec module
 # (scripts/embodiment_salamander.py); not part of the LEC research manifest.
 from embodiment_salamander import PROFILE as SALAMANDER, ALIASES as SALAMANDER_ALIASES
-DESIGNED = (SALAMANDER,)
+from embodiment_platynereis import PROFILE as PLATYNEREIS, ALIASES as PLATYNEREIS_ALIASES
+DESIGNED = (SALAMANDER, PLATYNEREIS)
+DESIGNED_ALIASES = {SALAMANDER: SALAMANDER_ALIASES, PLATYNEREIS: PLATYNEREIS_ALIASES}
 
 
 def digest(value):
@@ -260,6 +262,9 @@ def prepare_source(profile):
         if profile == SALAMANDER:
             from embodiment_salamander import build
             return build(element, base_world)
+        if profile == PLATYNEREIS:
+            from embodiment_platynereis import build
+            return build(element, base_world)
         from embodiment_archetypes import build
         descriptions = {r['id']: r for r in json.loads((PACK/'manifests/robots.json').read_text())['robots']}
         if profile not in descriptions: raise ValueError('unknown embodiment profile: '+profile)
@@ -378,6 +383,14 @@ def compile_profile(profile, root):
         for i, motor in enumerate(motors):
             motor.update(encoding=salamander.VERSION, readout=salamander.readout(motor['joint']), position_readout=True)
             motor['velocity_limit'] = float(model.actuator_user[i, 0])
+    if profile == PLATYNEREIS:
+        # Designed contract: larva transducers and body output channels
+        # (embodiment_platynereis module docstring); muscles are torque motors.
+        import embodiment_platynereis as platynereis
+        sensors = platynereis.sensors()
+        output_names = platynereis.output_names()
+        for motor in motors:
+            motor.update(encoding=platynereis.VERSION, readout=platynereis.readout(motor['joint']), position_readout=False)
     from embodiment_scene import needs_sensors
     sensors = sensors + needs_sensors(profile, scene['half_extent_m'])
     io = dict(schema_version=1, digest_encoding='embodiment-binary-v1', mapping_version=profile+'-io-v1', sensors=sensors, output_names=output_names,
@@ -395,6 +408,10 @@ def compile_profile(profile, root):
     if profile == SALAMANDER:
         io['mapping_version'] = salamander.VERSION
         io['transducer'] = salamander.transducer()
+        io['digest'] = digest({k: v for k, v in io.items() if k != 'digest'})
+    if profile == PLATYNEREIS:
+        io['mapping_version'] = platynereis.VERSION
+        io['transducer'] = platynereis.transducer()
         io['digest'] = digest({k: v for k, v in io.items() if k != 'digest'})
     if profile == 'celegans':
         io['mapping_version']='celegans-simulation-v2'
@@ -422,6 +439,13 @@ def compile_profile(profile, root):
                       controller_transfer=salamander.VERSION+'; untrained; native MuJoCo engineering body, calibration unvalidated',
                       source='scripts/embodiment_salamander.py:build',
                       source_digest=digest([sha(Path(__file__)), sha(ROOT/'scripts/embodiment_salamander.py')]))
+    if profile == PLATYNEREIS:
+        record.update(exact_replica='designed body at 1000:1 dynamic similarity; not a measured animal',
+                      controller_transfer=platynereis.VERSION+'; closed loop through tools/platynereis platynereis-trials '
+                                          '(connectome effector cells pooled onto body channels); untrained; calibration unvalidated',
+                      source='scripts/embodiment_platynereis.py:build',
+                      source_digest=digest([sha(Path(__file__)), sha(ROOT/'scripts/embodiment_platynereis.py')]),
+                      fidelity='functional-surrogate')
     for bid in range(1, model.nbody):
         record['bodies'].append(dict(name=mujoco.mj_id2name(model, mujoco.mjtObj.mjOBJ_BODY, bid), parent=int(model.body_parentid[bid]),
                                      position=model.body_pos[bid].tolist(), quaternion_wxyz=model.body_quat[bid].tolist(),
@@ -476,7 +500,7 @@ def products(profiles=FIRST+tuple(p for p in NEW+LEGACY+DESIGNED if p not in FIR
         record=json.loads(encoded) if encoded else json.loads(path.read_text()) if path.exists() else None
         if record:
             old=PROFILES.get(profile)
-            entries.append(dict(id=profile,aliases=list(old.aliases) if old else list(SALAMANDER_ALIASES) if profile==SALAMANDER else [profile],sensory=len(record['io']['sensors']),output=len(record['io']['output_names']),
+            entries.append(dict(id=profile,aliases=list(old.aliases) if old else list(DESIGNED_ALIASES[profile]) if profile in DESIGNED_ALIASES else [profile],sensory=len(record['io']['sensors']),output=len(record['io']['output_names']),
                                 model=profile+'.xml',record=profile+'.json',config=profile+'.config.json',network=old.network_rel if profile in LEGACY else '',io_digest=record['io']['digest'],model_digest=record['digest']))
     result[OUT/'registry.generated.json']=json.dumps(dict(schema_version=1,profiles=entries),indent=2)+'\n'
     return result

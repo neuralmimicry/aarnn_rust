@@ -168,6 +168,9 @@ pub struct Scene {
     /// caretaker that presents food or docks the body in early life.
     #[serde(default)]
     pub needs: Option<Needs>,
+    /// Water column, stimuli and ciliary generators of the Platynereis larva.
+    #[serde(default)]
+    pub larva: Option<crate::larva::Habitat>,
 }
 /// Energy needs of a body (`needs-v1`, engineering proxy). The store holds
 /// `basal_w_per_kg x total mass x endurance_s` and drains at the basal rate

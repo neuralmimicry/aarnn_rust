@@ -20,7 +20,10 @@ CROW_FIELD_M = 40.0
 # fixed-base machines cannot reach a dock.
 NEEDS_VERSION = 'needs-v1'
 ANIMALS = ('celegans', 'drosophila_banc', 'drosophila_fafb', 'zebrafish', 'salamander_crawler')
-NO_NEEDS = ('crow_corvus_corone', 'cofe_robot_cafe', 'cofe_smart_bar', 'xbot_ic60', 'xbot_s_pro', 'botinkit_omni')
+# The 72 hpf Platynereis larva is lecithotrophic (it lives on yolk and does
+# not feed), so it has no energy-needs channels.
+NO_NEEDS = ('crow_corvus_corone', 'cofe_robot_cafe', 'cofe_smart_bar', 'xbot_ic60', 'xbot_s_pro', 'botinkit_omni',
+            'platynereis_larva')
 
 
 def geom_kind(root, geom):
@@ -31,6 +34,13 @@ def geom_kind(root, geom):
 
 def description(profile):
     catalogue = compile_catalog()
+    if profile == 'platynereis_larva':
+        # Its own water column (scripts/embodiment_platynereis.py), not a
+        # catalogue habitat: the larva swims in open sea water.
+        import embodiment_platynereis
+        scene = embodiment_platynereis.scene()
+        scene.update(version=VERSION, catalogue_digest=catalogue['digest'])
+        return scene
     original = next((p for p in catalogue['profiles'] if p['id'] == profile), None)
     if original:
         habitat = copy.deepcopy(next(h for h in catalogue['habitats'] if h['id'] == original['habitat']))

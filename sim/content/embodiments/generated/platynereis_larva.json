@@ -1,0 +1,2752 @@
+{
+  "schema_version": 1,
+  "digest_encoding": "embodiment-binary-v1",
+  "compiler": "embodiment-v1",
+  "profile_id": "platynereis_larva",
+  "variant_id": "original-v1",
+  "fidelity": "functional-surrogate",
+  "exact_replica": "designed body at 1000:1 dynamic similarity; not a measured animal",
+  "controller_transfer": "platynereis-larva-v1; closed loop through tools/platynereis platynereis-trials (connectome effector cells pooled onto body channels); untrained; calibration unvalidated",
+  "source": "scripts/embodiment_platynereis.py:build",
+  "source_digest": "29e5de35af94c3065f98cc68351a481d9944dbe0b3e29f07e8cb477f8e16f945",
+  "policy_digest": "35a2dbc6477ae9308c4f5eae4d09ccffc2f7aadce2cb54ce29018d63e43b9e2f",
+  "io": {
+    "schema_version": 1,
+    "digest_encoding": "embodiment-binary-v1",
+    "mapping_version": "platynereis-larva-v1",
+    "sensors": [
+      {
+        "name": "platy_s_00_eye_al",
+        "kind": "legacy-larva-eye",
+        "body": "head",
+        "direction": [
+          0.451129,
+          0.701757,
+          0.55138
+        ],
+        "directivity": 2.0,
+        "mode": "rhabdomeric",
+        "units": "normalised",
+        "range": [
+          0,
+          1
+        ],
+        "rate_hz": 500,
+        "missing": "fault-disarm"
+      },
+      {
+        "name": "platy_s_01_eye_ar",
+        "kind": "legacy-larva-eye",
+        "body": "head",
+        "direction": [
+          0.451129,
+          -0.701757,
+          0.55138
+        ],
+        "directivity": 2.0,
+        "mode": "rhabdomeric",
+        "units": "normalised",
+        "range": [
+          0,
+          1
+        ],
+        "rate_hz": 500,
+        "missing": "fault-disarm"
+      },
+      {
+        "name": "platy_s_02_eye_pl",
+        "kind": "legacy-larva-eye",
+        "body": "head",
+        "direction": [
+          -0.350544,
+          0.701088,
+          0.620963
+        ],
+        "directivity": 2.0,
+        "mode": "rhabdomeric",
+        "units": "normalised",
+        "range": [
+          0,
+          1
+        ],
+        "rate_hz": 500,
+        "missing": "fault-disarm"
+      },
+      {
+        "name": "platy_s_03_eye_pr",
+        "kind": "legacy-larva-eye",
+        "body": "head",
+        "direction": [
+          -0.350544,
+          -0.701088,
+          0.620963
+        ],
+        "directivity": 2.0,
+        "mode": "rhabdomeric",
+        "units": "normalised",
+        "range": [
+          0,
+          1
+        ],
+        "rate_hz": 500,
+        "missing": "fault-disarm"
+      },
+      {
+        "name": "platy_s_04_eyespot_l",
+        "kind": "legacy-larva-eye",
+        "body": "head",
+        "direction": [
+          0.348937,
+          0.937146,
+          0.0
+        ],
+        "directivity": 4.0,
+        "mode": "rhabdomeric",
+        "units": "normalised",
+        "range": [
+          0,
+          1
+        ],
+        "rate_hz": 500,
+        "missing": "fault-disarm"
+      },
+      {
+        "name": "platy_s_05_eyespot_r",
+        "kind": "legacy-larva-eye",
+        "body": "head",
+        "direction": [
+          0.348937,
+          -0.937146,
+          0.0
+        ],
+        "directivity": 4.0,
+        "mode": "rhabdomeric",
+        "units": "normalised",
+        "range": [
+          0,
+          1
+        ],
+        "rate_hz": 500,
+        "missing": "fault-disarm"
+      },
+      {
+        "name": "platy_s_06_cprc_uv",
+        "kind": "legacy-larva-uv",
+        "body": "head",
+        "mode": "ciliary",
+        "units": "normalised",
+        "range": [
+          0,
+          1
+        ],
+        "rate_hz": 500,
+        "missing": "fault-disarm"
+      },
+      {
+        "name": "platy_s_07_cprc_pressure",
+        "kind": "legacy-larva-pressure",
+        "body": "head",
+        "mode": "on",
+        "units": "normalised",
+        "range": [
+          0,
+          1
+        ],
+        "rate_hz": 500,
+        "missing": "fault-disarm"
+      },
+      {
+        "name": "platy_s_08_vibration_l",
+        "kind": "legacy-larva-vibration",
+        "body": "head",
+        "mode": "left",
+        "units": "normalised",
+        "range": [
+          0,
+          1
+        ],
+        "rate_hz": 500,
+        "missing": "fault-disarm"
+      },
+      {
+        "name": "platy_s_09_vibration_r",
+        "kind": "legacy-larva-vibration",
+        "body": "head",
+        "mode": "right",
+        "units": "normalised",
+        "range": [
+          0,
+          1
+        ],
+        "rate_hz": 500,
+        "missing": "fault-disarm"
+      }
+    ],
+    "output_names": [
+      "platy_o_00_trunk_pitch_dorsal",
+      "platy_o_01_trunk_pitch_ventral",
+      "platy_o_02_trunk_yaw_right",
+      "platy_o_03_trunk_yaw_left",
+      "platy_o_04_chaeta_sg1l",
+      "platy_o_05_chaeta_sg1r",
+      "platy_o_06_chaeta_sg2l",
+      "platy_o_07_chaeta_sg2r",
+      "platy_o_08_chaeta_sg3l",
+      "platy_o_09_chaeta_sg3r",
+      "platy_o_10_prototroch_s00",
+      "platy_o_11_prototroch_s01",
+      "platy_o_12_prototroch_s02",
+      "platy_o_13_prototroch_s03",
+      "platy_o_14_prototroch_s04",
+      "platy_o_15_prototroch_s05",
+      "platy_o_16_prototroch_s06",
+      "platy_o_17_prototroch_s07",
+      "platy_o_18_prototroch_s08",
+      "platy_o_19_prototroch_s09",
+      "platy_o_20_prototroch_s10",
+      "platy_o_21_prototroch_s11",
+      "platy_o_22_akrotroch_s00",
+      "platy_o_23_akrotroch_s01",
+      "platy_o_24_akrotroch_s02",
+      "platy_o_25_akrotroch_s03",
+      "platy_o_26_crescent_s00",
+      "platy_o_27_metatroch_s00",
+      "platy_o_28_metatroch_s01",
+      "platy_o_29_metatroch_s02",
+      "platy_o_30_metatroch_s03",
+      "platy_o_31_paratroch_I_s00",
+      "platy_o_32_paratroch_I_s01",
+      "platy_o_33_paratroch_I_s02",
+      "platy_o_34_paratroch_I_s03",
+      "platy_o_35_paratroch_I_s04",
+      "platy_o_36_paratroch_I_s05",
+      "platy_o_37_paratroch_I_s06",
+      "platy_o_38_paratroch_I_s07",
+      "platy_o_39_paratroch_II_s00",
+      "platy_o_40_paratroch_II_s01",
+      "platy_o_41_paratroch_II_s02",
+      "platy_o_42_paratroch_II_s03",
+      "platy_o_43_paratroch_II_s04",
+      "platy_o_44_paratroch_II_s05",
+      "platy_o_45_paratroch_II_s06",
+      "platy_o_46_paratroch_II_s07",
+      "platy_o_47_paratroch_III_s00",
+      "platy_o_48_paratroch_III_s01",
+      "platy_o_49_paratroch_III_s02",
+      "platy_o_50_paratroch_III_s03",
+      "platy_o_51_paratroch_III_s04",
+      "platy_o_52_paratroch_III_s05",
+      "platy_o_53_paratroch_III_s06",
+      "platy_o_54_paratroch_III_s07"
+    ],
+    "sensory_base": 4096,
+    "output_base": 16384,
+    "dt_us": 2000,
+    "transducer": {
+      "version": "platynereis-larva-v1",
+      "tau_s": 0.02,
+      "stale_s": 0.1,
+      "readout": "muscles: torque from mean effector activation (antagonist pairs); cilia: force x beat_factor(mean ciliated-cell release) per band sector",
+      "neutral": "no effector activity: resting ciliary beating, relaxed muscles; a disarmed body sinks passively",
+      "fidelity": "designed engineering body; dynamically similar 1000:1; no biological calibration claim"
+    },
+    "digest": "4afb89cdef55a744f5c851d6f3fdca2a58d255d35e460bb94bf82f4eb1af2d05"
+  },
+  "actuators": [
+    {
+      "name": "trunk_pitch",
+      "joint": "trunk_pitch",
+      "control_range": [
+        -1.0,
+        1.0
+      ],
+      "effort_range": [
+        0.0,
+        0.0
+      ],
+      "gear": [
+        30.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0
+      ],
+      "neutral": 0,
+      "fault": "zero-active-effort",
+      "encoding": "platynereis-larva-v1",
+      "readout": [
+        {
+          "channel": 0,
+          "coefficient": 1.0
+        },
+        {
+          "channel": 1,
+          "coefficient": -1.0
+        }
+      ],
+      "position_readout": false
+    },
+    {
+      "name": "trunk_yaw",
+      "joint": "trunk_yaw",
+      "control_range": [
+        -1.0,
+        1.0
+      ],
+      "effort_range": [
+        0.0,
+        0.0
+      ],
+      "gear": [
+        30.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0
+      ],
+      "neutral": 0,
+      "fault": "zero-active-effort",
+      "encoding": "platynereis-larva-v1",
+      "readout": [
+        {
+          "channel": 2,
+          "coefficient": 1.0
+        },
+        {
+          "channel": 3,
+          "coefficient": -1.0
+        }
+      ],
+      "position_readout": false
+    },
+    {
+      "name": "chaeta_sg1l",
+      "joint": "chaeta_sg1l",
+      "control_range": [
+        -1.0,
+        1.0
+      ],
+      "effort_range": [
+        0.0,
+        0.0
+      ],
+      "gear": [
+        6.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0
+      ],
+      "neutral": 0,
+      "fault": "zero-active-effort",
+      "encoding": "platynereis-larva-v1",
+      "readout": [
+        {
+          "channel": 4,
+          "coefficient": 1.0
+        }
+      ],
+      "position_readout": false
+    },
+    {
+      "name": "chaeta_sg1r",
+      "joint": "chaeta_sg1r",
+      "control_range": [
+        -1.0,
+        1.0
+      ],
+      "effort_range": [
+        0.0,
+        0.0
+      ],
+      "gear": [
+        6.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0
+      ],
+      "neutral": 0,
+      "fault": "zero-active-effort",
+      "encoding": "platynereis-larva-v1",
+      "readout": [
+        {
+          "channel": 5,
+          "coefficient": 1.0
+        }
+      ],
+      "position_readout": false
+    },
+    {
+      "name": "chaeta_sg2l",
+      "joint": "chaeta_sg2l",
+      "control_range": [
+        -1.0,
+        1.0
+      ],
+      "effort_range": [
+        0.0,
+        0.0
+      ],
+      "gear": [
+        6.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0
+      ],
+      "neutral": 0,
+      "fault": "zero-active-effort",
+      "encoding": "platynereis-larva-v1",
+      "readout": [
+        {
+          "channel": 6,
+          "coefficient": 1.0
+        }
+      ],
+      "position_readout": false
+    },
+    {
+      "name": "chaeta_sg2r",
+      "joint": "chaeta_sg2r",
+      "control_range": [
+        -1.0,
+        1.0
+      ],
+      "effort_range": [
+        0.0,
+        0.0
+      ],
+      "gear": [
+        6.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0
+      ],
+      "neutral": 0,
+      "fault": "zero-active-effort",
+      "encoding": "platynereis-larva-v1",
+      "readout": [
+        {
+          "channel": 7,
+          "coefficient": 1.0
+        }
+      ],
+      "position_readout": false
+    },
+    {
+      "name": "chaeta_sg3l",
+      "joint": "chaeta_sg3l",
+      "control_range": [
+        -1.0,
+        1.0
+      ],
+      "effort_range": [
+        0.0,
+        0.0
+      ],
+      "gear": [
+        6.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0
+      ],
+      "neutral": 0,
+      "fault": "zero-active-effort",
+      "encoding": "platynereis-larva-v1",
+      "readout": [
+        {
+          "channel": 8,
+          "coefficient": 1.0
+        }
+      ],
+      "position_readout": false
+    },
+    {
+      "name": "chaeta_sg3r",
+      "joint": "chaeta_sg3r",
+      "control_range": [
+        -1.0,
+        1.0
+      ],
+      "effort_range": [
+        0.0,
+        0.0
+      ],
+      "gear": [
+        6.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0
+      ],
+      "neutral": 0,
+      "fault": "zero-active-effort",
+      "encoding": "platynereis-larva-v1",
+      "readout": [
+        {
+          "channel": 9,
+          "coefficient": 1.0
+        }
+      ],
+      "position_readout": false
+    }
+  ],
+  "native_mjcf_sha256": "376c7855908361815f83c9f0cea5cdb34ca14643ecbefab1bab7e43d37dbfca2",
+  "source_licence": "repository-original",
+  "assumptions": "sim/content/embodiments/policy.json",
+  "total_mass_kg": 1.7415059476975443,
+  "scene": {
+    "habitat_id": "sea_water_column",
+    "title": "Sea-water column (cuvette) for the Platynereis larva",
+    "substrate": [
+      0.55,
+      0.52,
+      0.45
+    ],
+    "cues": [
+      "directional light",
+      "UV",
+      "hydrostatic pressure",
+      "water vibration"
+    ],
+    "objects": [
+      {
+        "id": "cuvette_wall_0",
+        "shape": "box",
+        "position": [
+          12.0,
+          0,
+          20.0
+        ],
+        "size": [
+          0.2,
+          24.0,
+          40.0
+        ],
+        "colour": [
+          0.8,
+          0.9,
+          0.95
+        ],
+        "material": "glass",
+        "collision": false,
+        "cue": "none",
+        "radius": 0.0,
+        "strength": 0.0,
+        "yaw": 0.0
+      },
+      {
+        "id": "cuvette_wall_1",
+        "shape": "box",
+        "position": [
+          -12.0,
+          0,
+          20.0
+        ],
+        "size": [
+          0.2,
+          24.0,
+          40.0
+        ],
+        "colour": [
+          0.8,
+          0.9,
+          0.95
+        ],
+        "material": "glass",
+        "collision": false,
+        "cue": "none",
+        "radius": 0.0,
+        "strength": 0.0,
+        "yaw": 0.0
+      },
+      {
+        "id": "cuvette_wall_2",
+        "shape": "box",
+        "position": [
+          0,
+          12.0,
+          20.0
+        ],
+        "size": [
+          24.0,
+          0.2,
+          40.0
+        ],
+        "colour": [
+          0.8,
+          0.9,
+          0.95
+        ],
+        "material": "glass",
+        "collision": false,
+        "cue": "none",
+        "radius": 0.0,
+        "strength": 0.0,
+        "yaw": 0.0
+      },
+      {
+        "id": "cuvette_wall_3",
+        "shape": "box",
+        "position": [
+          0,
+          -12.0,
+          20.0
+        ],
+        "size": [
+          24.0,
+          0.2,
+          40.0
+        ],
+        "colour": [
+          0.8,
+          0.9,
+          0.95
+        ],
+        "material": "glass",
+        "collision": false,
+        "cue": "none",
+        "radius": 0.0,
+        "strength": 0.0,
+        "yaw": 0.0
+      },
+      {
+        "id": "water_volume",
+        "shape": "box",
+        "position": [
+          0,
+          0,
+          20.0
+        ],
+        "size": [
+          24.0,
+          24.0,
+          40.0
+        ],
+        "colour": [
+          0.05,
+          0.25,
+          0.45
+        ],
+        "material": "water",
+        "collision": false,
+        "cue": "none",
+        "radius": 0.0,
+        "strength": 0.0,
+        "yaw": 0.0
+      }
+    ],
+    "half_extent_m": 12.0,
+    "scientific_status": "engineering proxies of laboratory assays: directional light, non-directional UV, pressure steps and vibration; Stokes-regime fluid at 1000:1 dynamic similarity",
+    "larva": {
+      "version": "platynereis-larva-v1",
+      "surface_z_m": 40.0,
+      "light": {
+        "direction": [
+          0.0,
+          0.0,
+          -1.0
+        ],
+        "cyan": 0.8,
+        "uv": 0.0,
+        "schedule": []
+      },
+      "pressure": {
+        "threshold_mbar": 10.0,
+        "saturation_mbar": 110.0,
+        "adaptation_tau_s": 30.0
+      },
+      "pressure_steps": [],
+      "vibration": [],
+      "uv_tau_s": 5.0,
+      "transducer_tau_s": 0.02,
+      "cilia": {
+        "generators": [
+          {
+            "id": "prototroch_s00",
+            "band": "prototroch",
+            "body": "head",
+            "point_m": [
+              -0.004,
+              0.0,
+              0.06
+            ],
+            "force_n": [
+              136.839492,
+              141.666667,
+              36.666031
+            ],
+            "azimuth_rad": 0.0
+          },
+          {
+            "id": "prototroch_s01",
+            "band": "prototroch",
+            "body": "head",
+            "point_m": [
+              -0.004,
+              0.03,
+              0.051962
+            ],
+            "force_n": [
+              136.839492,
+              122.686932,
+              -34.167302
+            ],
+            "azimuth_rad": 0.523599
+          },
+          {
+            "id": "prototroch_s02",
+            "band": "prototroch",
+            "body": "head",
+            "point_m": [
+              -0.004,
+              0.051962,
+              0.03
+            ],
+            "force_n": [
+              136.839492,
+              70.833333,
+              -86.020901
+            ],
+            "azimuth_rad": 1.047198
+          },
+          {
+            "id": "prototroch_s03",
+            "band": "prototroch",
+            "body": "head",
+            "point_m": [
+              -0.004,
+              0.06,
+              0.0
+            ],
+            "force_n": [
+              136.839492,
+              0.0,
+              -105.000635
+            ],
+            "azimuth_rad": 1.570796
+          },
+          {
+            "id": "prototroch_s04",
+            "band": "prototroch",
+            "body": "head",
+            "point_m": [
+              -0.004,
+              0.051962,
+              -0.03
+            ],
+            "force_n": [
+              136.839492,
+              -70.833333,
+              -86.020901
+            ],
+            "azimuth_rad": 2.094395
+          },
+          {
+            "id": "prototroch_s05",
+            "band": "prototroch",
+            "body": "head",
+            "point_m": [
+              -0.004,
+              0.03,
+              -0.051962
+            ],
+            "force_n": [
+              136.839492,
+              -122.686932,
+              -34.167302
+            ],
+            "azimuth_rad": 2.617994
+          },
+          {
+            "id": "prototroch_s06",
+            "band": "prototroch",
+            "body": "head",
+            "point_m": [
+              -0.004,
+              0.0,
+              -0.06
+            ],
+            "force_n": [
+              136.839492,
+              -141.666667,
+              36.666031
+            ],
+            "azimuth_rad": 3.141593
+          },
+          {
+            "id": "prototroch_s07",
+            "band": "prototroch",
+            "body": "head",
+            "point_m": [
+              -0.004,
+              -0.03,
+              -0.051962
+            ],
+            "force_n": [
+              136.839492,
+              -122.686932,
+              107.499365
+            ],
+            "azimuth_rad": 3.665191
+          },
+          {
+            "id": "prototroch_s08",
+            "band": "prototroch",
+            "body": "head",
+            "point_m": [
+              -0.004,
+              -0.051962,
+              -0.03
+            ],
+            "force_n": [
+              136.839492,
+              -70.833333,
+              159.352964
+            ],
+            "azimuth_rad": 4.18879
+          },
+          {
+            "id": "prototroch_s09",
+            "band": "prototroch",
+            "body": "head",
+            "point_m": [
+              -0.004,
+              -0.06,
+              0.0
+            ],
+            "force_n": [
+              136.839492,
+              0.0,
+              178.332698
+            ],
+            "azimuth_rad": 4.712389
+          },
+          {
+            "id": "prototroch_s10",
+            "band": "prototroch",
+            "body": "head",
+            "point_m": [
+              -0.004,
+              -0.051962,
+              0.03
+            ],
+            "force_n": [
+              136.839492,
+              70.833333,
+              159.352964
+            ],
+            "azimuth_rad": 5.235988
+          },
+          {
+            "id": "prototroch_s11",
+            "band": "prototroch",
+            "body": "head",
+            "point_m": [
+              -0.004,
+              -0.03,
+              0.051962
+            ],
+            "force_n": [
+              136.839492,
+              122.686932,
+              107.499365
+            ],
+            "azimuth_rad": 5.759587
+          },
+          {
+            "id": "akrotroch_s00",
+            "band": "akrotroch",
+            "body": "head",
+            "point_m": [
+              0.08,
+              0.0,
+              0.03
+            ],
+            "force_n": [
+              15.0,
+              3.0,
+              0.0
+            ],
+            "azimuth_rad": 0.0
+          },
+          {
+            "id": "akrotroch_s01",
+            "band": "akrotroch",
+            "body": "head",
+            "point_m": [
+              0.08,
+              0.03,
+              0.0
+            ],
+            "force_n": [
+              15.0,
+              0.0,
+              -3.0
+            ],
+            "azimuth_rad": 1.570796
+          },
+          {
+            "id": "akrotroch_s02",
+            "band": "akrotroch",
+            "body": "head",
+            "point_m": [
+              0.08,
+              0.0,
+              -0.03
+            ],
+            "force_n": [
+              15.0,
+              -3.0,
+              0.0
+            ],
+            "azimuth_rad": 3.141593
+          },
+          {
+            "id": "akrotroch_s03",
+            "band": "akrotroch",
+            "body": "head",
+            "point_m": [
+              0.08,
+              -0.03,
+              0.0
+            ],
+            "force_n": [
+              15.0,
+              0.0,
+              3.0
+            ],
+            "azimuth_rad": 4.712389
+          },
+          {
+            "id": "crescent_s00",
+            "band": "crescent",
+            "body": "head",
+            "point_m": [
+              0.06,
+              0.0,
+              0.045
+            ],
+            "force_n": [
+              25.0,
+              0.0,
+              0.0
+            ],
+            "azimuth_rad": 0.0
+          },
+          {
+            "id": "metatroch_s00",
+            "band": "metatroch",
+            "body": "trunk",
+            "point_m": [
+              -0.01,
+              0.0,
+              0.054
+            ],
+            "force_n": [
+              23.75,
+              17.5,
+              0.0
+            ],
+            "azimuth_rad": 0.0
+          },
+          {
+            "id": "metatroch_s01",
+            "band": "metatroch",
+            "body": "trunk",
+            "point_m": [
+              -0.01,
+              0.054,
+              0.0
+            ],
+            "force_n": [
+              23.75,
+              0.0,
+              -17.5
+            ],
+            "azimuth_rad": 1.570796
+          },
+          {
+            "id": "metatroch_s02",
+            "band": "metatroch",
+            "body": "trunk",
+            "point_m": [
+              -0.01,
+              0.0,
+              -0.054
+            ],
+            "force_n": [
+              23.75,
+              -17.5,
+              0.0
+            ],
+            "azimuth_rad": 3.141593
+          },
+          {
+            "id": "metatroch_s03",
+            "band": "metatroch",
+            "body": "trunk",
+            "point_m": [
+              -0.01,
+              -0.054,
+              0.0
+            ],
+            "force_n": [
+              23.75,
+              0.0,
+              17.5
+            ],
+            "azimuth_rad": 4.712389
+          },
+          {
+            "id": "paratroch_I_s00",
+            "band": "paratroch_I",
+            "body": "trunk",
+            "point_m": [
+              -0.045,
+              0.0,
+              0.052
+            ],
+            "force_n": [
+              43.75,
+              23.75,
+              0.0
+            ],
+            "azimuth_rad": 0.0
+          },
+          {
+            "id": "paratroch_I_s01",
+            "band": "paratroch_I",
+            "body": "trunk",
+            "point_m": [
+              -0.045,
+              0.03677,
+              0.03677
+            ],
+            "force_n": [
+              43.75,
+              16.793786,
+              -16.793786
+            ],
+            "azimuth_rad": 0.785398
+          },
+          {
+            "id": "paratroch_I_s02",
+            "band": "paratroch_I",
+            "body": "trunk",
+            "point_m": [
+              -0.045,
+              0.052,
+              0.0
+            ],
+            "force_n": [
+              43.75,
+              0.0,
+              -23.75
+            ],
+            "azimuth_rad": 1.570796
+          },
+          {
+            "id": "paratroch_I_s03",
+            "band": "paratroch_I",
+            "body": "trunk",
+            "point_m": [
+              -0.045,
+              0.03677,
+              -0.03677
+            ],
+            "force_n": [
+              43.75,
+              -16.793786,
+              -16.793786
+            ],
+            "azimuth_rad": 2.356194
+          },
+          {
+            "id": "paratroch_I_s04",
+            "band": "paratroch_I",
+            "body": "trunk",
+            "point_m": [
+              -0.045,
+              0.0,
+              -0.052
+            ],
+            "force_n": [
+              43.75,
+              -23.75,
+              0.0
+            ],
+            "azimuth_rad": 3.141593
+          },
+          {
+            "id": "paratroch_I_s05",
+            "band": "paratroch_I",
+            "body": "trunk",
+            "point_m": [
+              -0.045,
+              -0.03677,
+              -0.03677
+            ],
+            "force_n": [
+              43.75,
+              -16.793786,
+              16.793786
+            ],
+            "azimuth_rad": 3.926991
+          },
+          {
+            "id": "paratroch_I_s06",
+            "band": "paratroch_I",
+            "body": "trunk",
+            "point_m": [
+              -0.045,
+              -0.052,
+              0.0
+            ],
+            "force_n": [
+              43.75,
+              0.0,
+              23.75
+            ],
+            "azimuth_rad": 4.712389
+          },
+          {
+            "id": "paratroch_I_s07",
+            "band": "paratroch_I",
+            "body": "trunk",
+            "point_m": [
+              -0.045,
+              -0.03677,
+              0.03677
+            ],
+            "force_n": [
+              43.75,
+              16.793786,
+              16.793786
+            ],
+            "azimuth_rad": 5.497787
+          },
+          {
+            "id": "paratroch_II_s00",
+            "band": "paratroch_II",
+            "body": "trunk",
+            "point_m": [
+              -0.075,
+              0.0,
+              0.046
+            ],
+            "force_n": [
+              43.75,
+              23.75,
+              0.0
+            ],
+            "azimuth_rad": 0.0
+          },
+          {
+            "id": "paratroch_II_s01",
+            "band": "paratroch_II",
+            "body": "trunk",
+            "point_m": [
+              -0.075,
+              0.032527,
+              0.032527
+            ],
+            "force_n": [
+              43.75,
+              16.793786,
+              -16.793786
+            ],
+            "azimuth_rad": 0.785398
+          },
+          {
+            "id": "paratroch_II_s02",
+            "band": "paratroch_II",
+            "body": "trunk",
+            "point_m": [
+              -0.075,
+              0.046,
+              0.0
+            ],
+            "force_n": [
+              43.75,
+              0.0,
+              -23.75
+            ],
+            "azimuth_rad": 1.570796
+          },
+          {
+            "id": "paratroch_II_s03",
+            "band": "paratroch_II",
+            "body": "trunk",
+            "point_m": [
+              -0.075,
+              0.032527,
+              -0.032527
+            ],
+            "force_n": [
+              43.75,
+              -16.793786,
+              -16.793786
+            ],
+            "azimuth_rad": 2.356194
+          },
+          {
+            "id": "paratroch_II_s04",
+            "band": "paratroch_II",
+            "body": "trunk",
+            "point_m": [
+              -0.075,
+              0.0,
+              -0.046
+            ],
+            "force_n": [
+              43.75,
+              -23.75,
+              0.0
+            ],
+            "azimuth_rad": 3.141593
+          },
+          {
+            "id": "paratroch_II_s05",
+            "band": "paratroch_II",
+            "body": "trunk",
+            "point_m": [
+              -0.075,
+              -0.032527,
+              -0.032527
+            ],
+            "force_n": [
+              43.75,
+              -16.793786,
+              16.793786
+            ],
+            "azimuth_rad": 3.926991
+          },
+          {
+            "id": "paratroch_II_s06",
+            "band": "paratroch_II",
+            "body": "trunk",
+            "point_m": [
+              -0.075,
+              -0.046,
+              0.0
+            ],
+            "force_n": [
+              43.75,
+              0.0,
+              23.75
+            ],
+            "azimuth_rad": 4.712389
+          },
+          {
+            "id": "paratroch_II_s07",
+            "band": "paratroch_II",
+            "body": "trunk",
+            "point_m": [
+              -0.075,
+              -0.032527,
+              0.032527
+            ],
+            "force_n": [
+              43.75,
+              16.793786,
+              16.793786
+            ],
+            "azimuth_rad": 5.497787
+          },
+          {
+            "id": "paratroch_III_s00",
+            "band": "paratroch_III",
+            "body": "trunk",
+            "point_m": [
+              -0.11,
+              0.0,
+              0.03
+            ],
+            "force_n": [
+              23.75,
+              8.75,
+              0.0
+            ],
+            "azimuth_rad": 0.0
+          },
+          {
+            "id": "paratroch_III_s01",
+            "band": "paratroch_III",
+            "body": "trunk",
+            "point_m": [
+              -0.11,
+              0.021213,
+              0.021213
+            ],
+            "force_n": [
+              23.75,
+              6.187184,
+              -6.187184
+            ],
+            "azimuth_rad": 0.785398
+          },
+          {
+            "id": "paratroch_III_s02",
+            "band": "paratroch_III",
+            "body": "trunk",
+            "point_m": [
+              -0.11,
+              0.03,
+              0.0
+            ],
+            "force_n": [
+              23.75,
+              0.0,
+              -8.75
+            ],
+            "azimuth_rad": 1.570796
+          },
+          {
+            "id": "paratroch_III_s03",
+            "band": "paratroch_III",
+            "body": "trunk",
+            "point_m": [
+              -0.11,
+              0.021213,
+              -0.021213
+            ],
+            "force_n": [
+              23.75,
+              -6.187184,
+              -6.187184
+            ],
+            "azimuth_rad": 2.356194
+          },
+          {
+            "id": "paratroch_III_s04",
+            "band": "paratroch_III",
+            "body": "trunk",
+            "point_m": [
+              -0.11,
+              0.0,
+              -0.03
+            ],
+            "force_n": [
+              23.75,
+              -8.75,
+              0.0
+            ],
+            "azimuth_rad": 3.141593
+          },
+          {
+            "id": "paratroch_III_s05",
+            "band": "paratroch_III",
+            "body": "trunk",
+            "point_m": [
+              -0.11,
+              -0.021213,
+              -0.021213
+            ],
+            "force_n": [
+              23.75,
+              -6.187184,
+              6.187184
+            ],
+            "azimuth_rad": 3.926991
+          },
+          {
+            "id": "paratroch_III_s06",
+            "band": "paratroch_III",
+            "body": "trunk",
+            "point_m": [
+              -0.11,
+              -0.03,
+              0.0
+            ],
+            "force_n": [
+              23.75,
+              0.0,
+              8.75
+            ],
+            "azimuth_rad": 4.712389
+          },
+          {
+            "id": "paratroch_III_s07",
+            "band": "paratroch_III",
+            "body": "trunk",
+            "point_m": [
+              -0.11,
+              -0.021213,
+              0.021213
+            ],
+            "force_n": [
+              23.75,
+              6.187184,
+              6.187184
+            ],
+            "azimuth_rad": 5.497787
+          }
+        ],
+        "max_beat": 1.5,
+        "rest_release": 0.3,
+        "arrest_release": 0.8
+      }
+    },
+    "version": "native-habitats-v1",
+    "catalogue_digest": "4d0d506e80f146acf04e34ee781f67ab465c6d1f336b73c799bc3e3904a6b2d8"
+  },
+  "scene_sources_sha256": "b71e396d3e84ce4b93aa2bdaa08d1ae0c8ed7a28759231dfd76636d0d35d1f88",
+  "anatomy_sources_sha256": "76e90c0ee8947775dbfb7ae187162c7c383557a5343383f64af84d2e625f2bd1",
+  "neural_sources_sha256": "c4d6f92f5b435c040ea1d350ff17af6aac8f2625487a3987aeb9775d7f9cbafe",
+  "bodies": [
+    {
+      "name": "head",
+      "parent": 0,
+      "position": [
+        0.0,
+        0.0,
+        20.0
+      ],
+      "quaternion_wxyz": [
+        1.0,
+        0.0,
+        0.0,
+        0.0
+      ],
+      "world_position": [
+        0.0,
+        0.0,
+        20.0
+      ],
+      "world_quaternion_wxyz": [
+        1.0,
+        0.0,
+        0.0,
+        0.0
+      ],
+      "mass_kg": 0.8688274707674362,
+      "com_m": [
+        0.032,
+        0.0,
+        0.004
+      ],
+      "inertia_orientation_wxyz": [
+        1.0,
+        0.0,
+        0.0,
+        0.0
+      ],
+      "diagonal_inertia_kgm2": [
+        0.0012128831491913408,
+        0.001252501681858336,
+        0.0011294757119976672
+      ]
+    },
+    {
+      "name": "trunk",
+      "parent": 1,
+      "position": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "quaternion_wxyz": [
+        1.0,
+        0.0,
+        0.0,
+        0.0
+      ],
+      "world_position": [
+        0.0,
+        0.0,
+        20.0
+      ],
+      "world_quaternion_wxyz": [
+        1.0,
+        0.0,
+        0.0,
+        0.0
+      ],
+      "mass_kg": 0.8453983942908085,
+      "com_m": [
+        -0.06,
+        0.0,
+        -0.004
+      ],
+      "inertia_orientation_wxyz": [
+        1.0,
+        0.0,
+        0.0,
+        0.0
+      ],
+      "diagonal_inertia_kgm2": [
+        0.0009529330700445996,
+        0.0013120583079393351,
+        0.0012045236321855442
+      ]
+    },
+    {
+      "name": "chaeta_sg1l_link",
+      "parent": 2,
+      "position": [
+        -0.03,
+        0.044,
+        -0.004
+      ],
+      "quaternion_wxyz": [
+        1.0,
+        0.0,
+        0.0,
+        0.0
+      ],
+      "world_position": [
+        -0.03,
+        0.044,
+        19.996
+      ],
+      "world_quaternion_wxyz": [
+        1.0,
+        0.0,
+        0.0,
+        0.0
+      ],
+      "mass_kg": 0.00454668043988334,
+      "com_m": [
+        -0.04,
+        0.0,
+        0.0
+      ],
+      "inertia_orientation_wxyz": [
+        0.7071067811865476,
+        0.0,
+        0.7071067811865475,
+        0.0
+      ],
+      "diagonal_inertia_kgm2": [
+        2.7809770910546452e-06,
+        2.7809770910546452e-06,
+        3.5918775475078397e-08
+      ]
+    },
+    {
+      "name": "chaeta_sg1r_link",
+      "parent": 2,
+      "position": [
+        -0.03,
+        -0.044,
+        -0.004
+      ],
+      "quaternion_wxyz": [
+        1.0,
+        0.0,
+        0.0,
+        0.0
+      ],
+      "world_position": [
+        -0.03,
+        -0.044,
+        19.996
+      ],
+      "world_quaternion_wxyz": [
+        1.0,
+        0.0,
+        0.0,
+        0.0
+      ],
+      "mass_kg": 0.00454668043988334,
+      "com_m": [
+        -0.04,
+        0.0,
+        0.0
+      ],
+      "inertia_orientation_wxyz": [
+        0.7071067811865476,
+        0.0,
+        0.7071067811865475,
+        0.0
+      ],
+      "diagonal_inertia_kgm2": [
+        2.7809770910546452e-06,
+        2.7809770910546452e-06,
+        3.5918775475078397e-08
+      ]
+    },
+    {
+      "name": "chaeta_sg2l_link",
+      "parent": 2,
+      "position": [
+        -0.06,
+        0.044,
+        -0.004
+      ],
+      "quaternion_wxyz": [
+        1.0,
+        0.0,
+        0.0,
+        0.0
+      ],
+      "world_position": [
+        -0.06,
+        0.044,
+        19.996
+      ],
+      "world_quaternion_wxyz": [
+        1.0,
+        0.0,
+        0.0,
+        0.0
+      ],
+      "mass_kg": 0.00454668043988334,
+      "com_m": [
+        -0.04,
+        0.0,
+        0.0
+      ],
+      "inertia_orientation_wxyz": [
+        0.7071067811865476,
+        0.0,
+        0.7071067811865475,
+        0.0
+      ],
+      "diagonal_inertia_kgm2": [
+        2.7809770910546452e-06,
+        2.7809770910546452e-06,
+        3.5918775475078397e-08
+      ]
+    },
+    {
+      "name": "chaeta_sg2r_link",
+      "parent": 2,
+      "position": [
+        -0.06,
+        -0.044,
+        -0.004
+      ],
+      "quaternion_wxyz": [
+        1.0,
+        0.0,
+        0.0,
+        0.0
+      ],
+      "world_position": [
+        -0.06,
+        -0.044,
+        19.996
+      ],
+      "world_quaternion_wxyz": [
+        1.0,
+        0.0,
+        0.0,
+        0.0
+      ],
+      "mass_kg": 0.00454668043988334,
+      "com_m": [
+        -0.04,
+        0.0,
+        0.0
+      ],
+      "inertia_orientation_wxyz": [
+        0.7071067811865476,
+        0.0,
+        0.7071067811865475,
+        0.0
+      ],
+      "diagonal_inertia_kgm2": [
+        2.7809770910546452e-06,
+        2.7809770910546452e-06,
+        3.5918775475078397e-08
+      ]
+    },
+    {
+      "name": "chaeta_sg3l_link",
+      "parent": 2,
+      "position": [
+        -0.09,
+        0.044,
+        -0.004
+      ],
+      "quaternion_wxyz": [
+        1.0,
+        0.0,
+        0.0,
+        0.0
+      ],
+      "world_position": [
+        -0.09,
+        0.044,
+        19.996
+      ],
+      "world_quaternion_wxyz": [
+        1.0,
+        0.0,
+        0.0,
+        0.0
+      ],
+      "mass_kg": 0.00454668043988334,
+      "com_m": [
+        -0.04,
+        0.0,
+        0.0
+      ],
+      "inertia_orientation_wxyz": [
+        0.7071067811865476,
+        0.0,
+        0.7071067811865475,
+        0.0
+      ],
+      "diagonal_inertia_kgm2": [
+        2.7809770910546452e-06,
+        2.7809770910546452e-06,
+        3.5918775475078397e-08
+      ]
+    },
+    {
+      "name": "chaeta_sg3r_link",
+      "parent": 2,
+      "position": [
+        -0.09,
+        -0.044,
+        -0.004
+      ],
+      "quaternion_wxyz": [
+        1.0,
+        0.0,
+        0.0,
+        0.0
+      ],
+      "world_position": [
+        -0.09,
+        -0.044,
+        19.996
+      ],
+      "world_quaternion_wxyz": [
+        1.0,
+        0.0,
+        0.0,
+        0.0
+      ],
+      "mass_kg": 0.00454668043988334,
+      "com_m": [
+        -0.04,
+        0.0,
+        0.0
+      ],
+      "inertia_orientation_wxyz": [
+        0.7071067811865476,
+        0.0,
+        0.7071067811865475,
+        0.0
+      ],
+      "diagonal_inertia_kgm2": [
+        2.7809770910546452e-06,
+        2.7809770910546452e-06,
+        3.5918775475078397e-08
+      ]
+    }
+  ],
+  "joints": [
+    {
+      "name": "root",
+      "body": 1,
+      "type": 0,
+      "position": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "axis": [
+        0.0,
+        0.0,
+        1.0
+      ],
+      "range": [
+        0.0,
+        0.0
+      ],
+      "limited": false
+    },
+    {
+      "name": "trunk_pitch",
+      "body": 2,
+      "type": 3,
+      "position": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "axis": [
+        0.0,
+        1.0,
+        0.0
+      ],
+      "range": [
+        -0.6,
+        0.6
+      ],
+      "limited": true
+    },
+    {
+      "name": "trunk_yaw",
+      "body": 2,
+      "type": 3,
+      "position": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "axis": [
+        0.0,
+        0.0,
+        1.0
+      ],
+      "range": [
+        -0.6,
+        0.6
+      ],
+      "limited": true
+    },
+    {
+      "name": "chaeta_sg1l",
+      "body": 3,
+      "type": 3,
+      "position": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "axis": [
+        0.0,
+        0.0,
+        1.0
+      ],
+      "range": [
+        0.0,
+        1.3
+      ],
+      "limited": true
+    },
+    {
+      "name": "chaeta_sg1r",
+      "body": 4,
+      "type": 3,
+      "position": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "axis": [
+        0.0,
+        0.0,
+        -1.0
+      ],
+      "range": [
+        0.0,
+        1.3
+      ],
+      "limited": true
+    },
+    {
+      "name": "chaeta_sg2l",
+      "body": 5,
+      "type": 3,
+      "position": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "axis": [
+        0.0,
+        0.0,
+        1.0
+      ],
+      "range": [
+        0.0,
+        1.3
+      ],
+      "limited": true
+    },
+    {
+      "name": "chaeta_sg2r",
+      "body": 6,
+      "type": 3,
+      "position": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "axis": [
+        0.0,
+        0.0,
+        -1.0
+      ],
+      "range": [
+        0.0,
+        1.3
+      ],
+      "limited": true
+    },
+    {
+      "name": "chaeta_sg3l",
+      "body": 7,
+      "type": 3,
+      "position": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "axis": [
+        0.0,
+        0.0,
+        1.0
+      ],
+      "range": [
+        0.0,
+        1.3
+      ],
+      "limited": true
+    },
+    {
+      "name": "chaeta_sg3r",
+      "body": 8,
+      "type": 3,
+      "position": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "axis": [
+        0.0,
+        0.0,
+        -1.0
+      ],
+      "range": [
+        0.0,
+        1.3
+      ],
+      "limited": true
+    }
+  ],
+  "geoms": [
+    {
+      "name": "ground",
+      "body": 0,
+      "type": 0,
+      "position": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "quaternion_wxyz": [
+        1.0,
+        0.0,
+        0.0,
+        0.0
+      ],
+      "half_size_m": [
+        24.0,
+        24.0,
+        0.1
+      ],
+      "rgba": [
+        0.55,
+        0.52,
+        0.45,
+        1
+      ],
+      "collision": true,
+      "mesh_id": -1
+    },
+    {
+      "name": "habitat_cuvette_wall_0",
+      "body": 0,
+      "type": 6,
+      "position": [
+        12.0,
+        0.0,
+        20.0
+      ],
+      "quaternion_wxyz": [
+        1.0,
+        0.0,
+        0.0,
+        0.0
+      ],
+      "half_size_m": [
+        0.1,
+        12.0,
+        20.0
+      ],
+      "rgba": [
+        0.800000011920929,
+        0.8999999761581421,
+        0.949999988079071,
+        0.20000000298023224
+      ],
+      "collision": false,
+      "mesh_id": -1
+    },
+    {
+      "name": "habitat_cuvette_wall_1",
+      "body": 0,
+      "type": 6,
+      "position": [
+        -12.0,
+        0.0,
+        20.0
+      ],
+      "quaternion_wxyz": [
+        1.0,
+        0.0,
+        0.0,
+        0.0
+      ],
+      "half_size_m": [
+        0.1,
+        12.0,
+        20.0
+      ],
+      "rgba": [
+        0.800000011920929,
+        0.8999999761581421,
+        0.949999988079071,
+        0.20000000298023224
+      ],
+      "collision": false,
+      "mesh_id": -1
+    },
+    {
+      "name": "habitat_cuvette_wall_2",
+      "body": 0,
+      "type": 6,
+      "position": [
+        0.0,
+        12.0,
+        20.0
+      ],
+      "quaternion_wxyz": [
+        1.0,
+        0.0,
+        0.0,
+        0.0
+      ],
+      "half_size_m": [
+        12.0,
+        0.1,
+        20.0
+      ],
+      "rgba": [
+        0.800000011920929,
+        0.8999999761581421,
+        0.949999988079071,
+        0.20000000298023224
+      ],
+      "collision": false,
+      "mesh_id": -1
+    },
+    {
+      "name": "habitat_cuvette_wall_3",
+      "body": 0,
+      "type": 6,
+      "position": [
+        0.0,
+        -12.0,
+        20.0
+      ],
+      "quaternion_wxyz": [
+        1.0,
+        0.0,
+        0.0,
+        0.0
+      ],
+      "half_size_m": [
+        12.0,
+        0.1,
+        20.0
+      ],
+      "rgba": [
+        0.800000011920929,
+        0.8999999761581421,
+        0.949999988079071,
+        0.20000000298023224
+      ],
+      "collision": false,
+      "mesh_id": -1
+    },
+    {
+      "name": "habitat_water_volume",
+      "body": 0,
+      "type": 6,
+      "position": [
+        0.0,
+        0.0,
+        20.0
+      ],
+      "quaternion_wxyz": [
+        1.0,
+        0.0,
+        0.0,
+        0.0
+      ],
+      "half_size_m": [
+        12.0,
+        12.0,
+        20.0
+      ],
+      "rgba": [
+        0.05000000074505806,
+        0.25,
+        0.44999998807907104,
+        0.1599999964237213
+      ],
+      "collision": false,
+      "mesh_id": -1
+    },
+    {
+      "name": "head_collision",
+      "body": 1,
+      "type": 4,
+      "position": [
+        0.032,
+        0.0,
+        0.004
+      ],
+      "quaternion_wxyz": [
+        1.0,
+        0.0,
+        0.0,
+        0.0
+      ],
+      "half_size_m": [
+        0.058,
+        0.056,
+        0.062
+      ],
+      "rgba": [
+        0.8600000143051147,
+        0.800000011920929,
+        0.6200000047683716,
+        0.550000011920929
+      ],
+      "collision": true,
+      "mesh_id": -1
+    },
+    {
+      "name": "eye_left_0",
+      "body": 1,
+      "type": 2,
+      "position": [
+        0.055,
+        0.03,
+        0.04
+      ],
+      "quaternion_wxyz": [
+        1.0,
+        0.0,
+        0.0,
+        0.0
+      ],
+      "half_size_m": [
+        0.006,
+        0.0,
+        0.0
+      ],
+      "rgba": [
+        0.11999999731779099,
+        0.05999999865889549,
+        0.03999999910593033,
+        1.0
+      ],
+      "collision": false,
+      "mesh_id": -1
+    },
+    {
+      "name": "eye_left_1",
+      "body": 1,
+      "type": 2,
+      "position": [
+        0.03,
+        0.03,
+        0.046
+      ],
+      "quaternion_wxyz": [
+        1.0,
+        0.0,
+        0.0,
+        0.0
+      ],
+      "half_size_m": [
+        0.006,
+        0.0,
+        0.0
+      ],
+      "rgba": [
+        0.11999999731779099,
+        0.05999999865889549,
+        0.03999999910593033,
+        1.0
+      ],
+      "collision": false,
+      "mesh_id": -1
+    },
+    {
+      "name": "eyespot_left",
+      "body": 1,
+      "type": 2,
+      "position": [
+        0.02,
+        0.052,
+        0.002
+      ],
+      "quaternion_wxyz": [
+        1.0,
+        0.0,
+        0.0,
+        0.0
+      ],
+      "half_size_m": [
+        0.004,
+        0.0,
+        0.0
+      ],
+      "rgba": [
+        0.6000000238418579,
+        0.10000000149011612,
+        0.05000000074505806,
+        1.0
+      ],
+      "collision": false,
+      "mesh_id": -1
+    },
+    {
+      "name": "eye_right_0",
+      "body": 1,
+      "type": 2,
+      "position": [
+        0.055,
+        -0.03,
+        0.04
+      ],
+      "quaternion_wxyz": [
+        1.0,
+        0.0,
+        0.0,
+        0.0
+      ],
+      "half_size_m": [
+        0.006,
+        0.0,
+        0.0
+      ],
+      "rgba": [
+        0.11999999731779099,
+        0.05999999865889549,
+        0.03999999910593033,
+        1.0
+      ],
+      "collision": false,
+      "mesh_id": -1
+    },
+    {
+      "name": "eye_right_1",
+      "body": 1,
+      "type": 2,
+      "position": [
+        0.03,
+        -0.03,
+        0.046
+      ],
+      "quaternion_wxyz": [
+        1.0,
+        0.0,
+        0.0,
+        0.0
+      ],
+      "half_size_m": [
+        0.006,
+        0.0,
+        0.0
+      ],
+      "rgba": [
+        0.11999999731779099,
+        0.05999999865889549,
+        0.03999999910593033,
+        1.0
+      ],
+      "collision": false,
+      "mesh_id": -1
+    },
+    {
+      "name": "eyespot_right",
+      "body": 1,
+      "type": 2,
+      "position": [
+        0.02,
+        -0.052,
+        0.002
+      ],
+      "quaternion_wxyz": [
+        1.0,
+        0.0,
+        0.0,
+        0.0
+      ],
+      "half_size_m": [
+        0.004,
+        0.0,
+        0.0
+      ],
+      "rgba": [
+        0.6000000238418579,
+        0.10000000149011612,
+        0.05000000074505806,
+        1.0
+      ],
+      "collision": false,
+      "mesh_id": -1
+    },
+    {
+      "name": "apical_tuft",
+      "body": 1,
+      "type": 3,
+      "position": [
+        0.099,
+        0.0,
+        0.004
+      ],
+      "quaternion_wxyz": [
+        0.7071067811865476,
+        0.0,
+        -0.7071067811865475,
+        0.0
+      ],
+      "half_size_m": [
+        0.002,
+        0.011000000000000003,
+        0.0
+      ],
+      "rgba": [
+        0.75,
+        0.8500000238418579,
+        0.949999988079071,
+        0.6000000238418579
+      ],
+      "collision": false,
+      "mesh_id": -1
+    },
+    {
+      "name": "band_prototroch",
+      "body": 1,
+      "type": 5,
+      "position": [
+        -0.004,
+        0.0,
+        0.002
+      ],
+      "quaternion_wxyz": [
+        0.7071067811865476,
+        0.0,
+        0.7071067811865475,
+        0.0
+      ],
+      "half_size_m": [
+        0.064,
+        0.003,
+        0.0
+      ],
+      "rgba": [
+        0.75,
+        0.8500000238418579,
+        0.949999988079071,
+        0.6000000238418579
+      ],
+      "collision": false,
+      "mesh_id": -1
+    },
+    {
+      "name": "band_akrotroch",
+      "body": 1,
+      "type": 5,
+      "position": [
+        0.08,
+        0.0,
+        0.002
+      ],
+      "quaternion_wxyz": [
+        0.7071067811865476,
+        0.0,
+        0.7071067811865475,
+        0.0
+      ],
+      "half_size_m": [
+        0.034,
+        0.003,
+        0.0
+      ],
+      "rgba": [
+        0.75,
+        0.8500000238418579,
+        0.949999988079071,
+        0.6000000238418579
+      ],
+      "collision": false,
+      "mesh_id": -1
+    },
+    {
+      "name": "trunk_collision",
+      "body": 2,
+      "type": 4,
+      "position": [
+        -0.06,
+        0.0,
+        -0.004
+      ],
+      "quaternion_wxyz": [
+        1.0,
+        0.0,
+        0.0,
+        0.0
+      ],
+      "half_size_m": [
+        0.068,
+        0.05,
+        0.056
+      ],
+      "rgba": [
+        0.8600000143051147,
+        0.800000011920929,
+        0.6200000047683716,
+        0.550000011920929
+      ],
+      "collision": true,
+      "mesh_id": -1
+    },
+    {
+      "name": "yolk",
+      "body": 2,
+      "type": 4,
+      "position": [
+        -0.05,
+        0.0,
+        -0.004
+      ],
+      "quaternion_wxyz": [
+        1.0,
+        0.0,
+        0.0,
+        0.0
+      ],
+      "half_size_m": [
+        0.04,
+        0.032,
+        0.036
+      ],
+      "rgba": [
+        0.9300000071525574,
+        0.699999988079071,
+        0.3499999940395355,
+        0.8999999761581421
+      ],
+      "collision": false,
+      "mesh_id": -1
+    },
+    {
+      "name": "band_metatroch",
+      "body": 2,
+      "type": 5,
+      "position": [
+        -0.01,
+        0.0,
+        -0.004
+      ],
+      "quaternion_wxyz": [
+        0.7071067811865476,
+        0.0,
+        0.7071067811865475,
+        0.0
+      ],
+      "half_size_m": [
+        0.057,
+        0.003,
+        0.0
+      ],
+      "rgba": [
+        0.75,
+        0.8500000238418579,
+        0.949999988079071,
+        0.6000000238418579
+      ],
+      "collision": false,
+      "mesh_id": -1
+    },
+    {
+      "name": "band_paratroch_I",
+      "body": 2,
+      "type": 5,
+      "position": [
+        -0.045,
+        0.0,
+        -0.004
+      ],
+      "quaternion_wxyz": [
+        0.7071067811865476,
+        0.0,
+        0.7071067811865475,
+        0.0
+      ],
+      "half_size_m": [
+        0.055,
+        0.003,
+        0.0
+      ],
+      "rgba": [
+        0.75,
+        0.8500000238418579,
+        0.949999988079071,
+        0.6000000238418579
+      ],
+      "collision": false,
+      "mesh_id": -1
+    },
+    {
+      "name": "band_paratroch_II",
+      "body": 2,
+      "type": 5,
+      "position": [
+        -0.075,
+        0.0,
+        -0.004
+      ],
+      "quaternion_wxyz": [
+        0.7071067811865476,
+        0.0,
+        0.7071067811865475,
+        0.0
+      ],
+      "half_size_m": [
+        0.049,
+        0.003,
+        0.0
+      ],
+      "rgba": [
+        0.75,
+        0.8500000238418579,
+        0.949999988079071,
+        0.6000000238418579
+      ],
+      "collision": false,
+      "mesh_id": -1
+    },
+    {
+      "name": "band_paratroch_III",
+      "body": 2,
+      "type": 5,
+      "position": [
+        -0.11,
+        0.0,
+        -0.004
+      ],
+      "quaternion_wxyz": [
+        0.7071067811865476,
+        0.0,
+        0.7071067811865475,
+        0.0
+      ],
+      "half_size_m": [
+        0.033,
+        0.003,
+        0.0
+      ],
+      "rgba": [
+        0.75,
+        0.8500000238418579,
+        0.949999988079071,
+        0.6000000238418579
+      ],
+      "collision": false,
+      "mesh_id": -1
+    },
+    {
+      "name": "chaeta_sg1l_collision",
+      "body": 3,
+      "type": 3,
+      "position": [
+        -0.04,
+        0.0,
+        0.0
+      ],
+      "quaternion_wxyz": [
+        0.7071067811865476,
+        0.0,
+        0.7071067811865475,
+        0.0
+      ],
+      "half_size_m": [
+        0.004,
+        0.04,
+        0.0
+      ],
+      "rgba": [
+        0.8999999761581421,
+        0.8999999761581421,
+        0.8500000238418579,
+        0.8999999761581421
+      ],
+      "collision": true,
+      "mesh_id": -1
+    },
+    {
+      "name": "chaeta_sg1r_collision",
+      "body": 4,
+      "type": 3,
+      "position": [
+        -0.04,
+        0.0,
+        0.0
+      ],
+      "quaternion_wxyz": [
+        0.7071067811865476,
+        0.0,
+        0.7071067811865475,
+        0.0
+      ],
+      "half_size_m": [
+        0.004,
+        0.04,
+        0.0
+      ],
+      "rgba": [
+        0.8999999761581421,
+        0.8999999761581421,
+        0.8500000238418579,
+        0.8999999761581421
+      ],
+      "collision": true,
+      "mesh_id": -1
+    },
+    {
+      "name": "chaeta_sg2l_collision",
+      "body": 5,
+      "type": 3,
+      "position": [
+        -0.04,
+        0.0,
+        0.0
+      ],
+      "quaternion_wxyz": [
+        0.7071067811865476,
+        0.0,
+        0.7071067811865475,
+        0.0
+      ],
+      "half_size_m": [
+        0.004,
+        0.04,
+        0.0
+      ],
+      "rgba": [
+        0.8999999761581421,
+        0.8999999761581421,
+        0.8500000238418579,
+        0.8999999761581421
+      ],
+      "collision": true,
+      "mesh_id": -1
+    },
+    {
+      "name": "chaeta_sg2r_collision",
+      "body": 6,
+      "type": 3,
+      "position": [
+        -0.04,
+        0.0,
+        0.0
+      ],
+      "quaternion_wxyz": [
+        0.7071067811865476,
+        0.0,
+        0.7071067811865475,
+        0.0
+      ],
+      "half_size_m": [
+        0.004,
+        0.04,
+        0.0
+      ],
+      "rgba": [
+        0.8999999761581421,
+        0.8999999761581421,
+        0.8500000238418579,
+        0.8999999761581421
+      ],
+      "collision": true,
+      "mesh_id": -1
+    },
+    {
+      "name": "chaeta_sg3l_collision",
+      "body": 7,
+      "type": 3,
+      "position": [
+        -0.04,
+        0.0,
+        0.0
+      ],
+      "quaternion_wxyz": [
+        0.7071067811865476,
+        0.0,
+        0.7071067811865475,
+        0.0
+      ],
+      "half_size_m": [
+        0.004,
+        0.04,
+        0.0
+      ],
+      "rgba": [
+        0.8999999761581421,
+        0.8999999761581421,
+        0.8500000238418579,
+        0.8999999761581421
+      ],
+      "collision": true,
+      "mesh_id": -1
+    },
+    {
+      "name": "chaeta_sg3r_collision",
+      "body": 8,
+      "type": 3,
+      "position": [
+        -0.04,
+        0.0,
+        0.0
+      ],
+      "quaternion_wxyz": [
+        0.7071067811865476,
+        0.0,
+        0.7071067811865475,
+        0.0
+      ],
+      "half_size_m": [
+        0.004,
+        0.04,
+        0.0
+      ],
+      "rgba": [
+        0.8999999761581421,
+        0.8999999761581421,
+        0.8500000238418579,
+        0.8999999761581421
+      ],
+      "collision": true,
+      "mesh_id": -1
+    }
+  ],
+  "constraints": [],
+  "digest": "7a844e70dcd137b7e598e2bfea7cda1bda91475327a1bc46a6bd6ad3682e4705"
+}
