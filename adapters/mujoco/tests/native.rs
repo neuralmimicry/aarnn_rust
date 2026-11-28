@@ -9,7 +9,7 @@ fn directory() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../sim/content/embodiments/generated")
 }
 #[test]
-fn all_twenty_nine_native_models_and_reset_snapshots() {
+fn all_thirty_native_models_and_reset_snapshots() {
     let mut count = 0;
     for entry in std::fs::read_dir(directory()).unwrap() {
         let path = entry.unwrap().path();
@@ -39,7 +39,7 @@ fn all_twenty_nine_native_models_and_reset_snapshots() {
         count += 1;
     }
     assert_eq!(
-        count, 29,
+        count, 30,
         "generate all profiles before the required native lane"
     );
 }

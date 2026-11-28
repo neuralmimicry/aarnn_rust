@@ -1264,6 +1264,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "ciona-tadpole"
+version = "0.1.0"
+dependencies = [
+ "aarnn-explorer",
+ "aarnn-mujoco",
+ "fastrand",
+ "flate2",
+ "hex",
+ "serde",
+ "serde_json",
+ "sha2",
+]
+
+[[package]]
 name = "cl3"
 version = "0.13.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"

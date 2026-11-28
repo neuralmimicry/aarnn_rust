@@ -28,6 +28,8 @@ pub struct Senses {
     /// Moving sound sources this step (an NPC, other robots), added to the
     /// scene's static ones for `legacy-acoustic` receivers.
     pub dynamic_sound_sources: Vec<aarnn_embodiment::acoustics::SoundSource>,
+    /// `legacy-light` mode `off`: adapted irradiance and its time, per sensor.
+    light_adapted: HashMap<usize, (f64, f64)>,
 }
 
 /// World-frame receiver of a `legacy-acoustic` sensor.
@@ -230,6 +232,44 @@ impl Senses {
                     } else {
                         v.abs().min(1.)
                     }
+                }
+                "legacy-light" => {
+                    // Ciona ocellus (point-lamp-v1): irradiance through the
+                    // receptor's acceptance cone. `lum` reports it, `dark` its
+                    // complement (a ciliary photoreceptor depolarised in the
+                    // dark), `off` the relative dimming below an adapted level
+                    // (tau_s), a fold-change OFF transient.
+                    let lamp = model
+                        .scene
+                        .as_ref()
+                        .and_then(|sc| sc.light.as_ref())
+                        .ok_or("legacy-light needs a scene light")?;
+                    let delta = rotate(r, s.position_m.unwrap_or([0.; 3]));
+                    let point = std::array::from_fn(|i| position[i] + delta[i]);
+                    let axis = rotate(r, s.direction.ok_or("legacy-light direction absent")?);
+                    let half = s.angle_rad.ok_or("legacy-light acceptance angle absent")?;
+                    let e = lamp.irradiance(point, axis, half, now);
+                    match s.mode.as_deref() {
+                        Some("lum") => e,
+                        Some("dark") => 1. - e,
+                        Some("off") => {
+                            let tau = s.tau_s.ok_or("legacy-light off needs tau_s")?.max(1e-3);
+                            let (y, at) = *self.light_adapted.get(&index).unwrap_or(&(e, now));
+                            let k = (-(now - at).max(0.) / tau).exp();
+                            let adapted = e + (y - e) * k;
+                            self.light_adapted.insert(index, (adapted, now));
+                            ((adapted - e) / adapted.max(1e-3)).clamp(0., 1.)
+                        }
+                        _ => return Err("legacy-light mode: lum, dark or off".into()),
+                    }
+                }
+                "legacy-gravity" => {
+                    // Otolith: unit gravity in the mount body's axes projected
+                    // on the receptor axis, 0.5 + 0.5 cos.
+                    let d = s.direction.ok_or("legacy-gravity direction absent")?;
+                    let n = d.iter().map(|x| x * x).sum::<f64>().sqrt().max(1e-12);
+                    let g = local(r, [0., 0., -1.]);
+                    0.5 + 0.5 * (0..3).map(|i| g[i] * d[i] / n).sum::<f64>()
                 }
                 "legacy-depth" => ((0.4 - position[2]) / 0.4).clamp(0., 1.),
                 "legacy-pitch" => norm(

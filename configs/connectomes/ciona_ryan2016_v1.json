@@ -1,0 +1,64 @@
+{
+  "assumption_version": "ciona-ryan2016-kourakis2019-v1",
+  "description": "Declared dynamics for the Ryan et al. 2016 Ciona larval connectome (docs/connectome-explorer/ciona-tadpole.md). Signs from Kourakis et al. 2019: glutamate and acetylcholine excitatory, GABA and glycine inhibitory, GABA+glutamate co-expression treated as GABA-dominant; chemical edges of cells whose transmitter is not stated there are left out (their gap junctions stay). Weights are linear in the published cumulative contact depth (um). Receptor cells, interneurons and muscles are graded (non-spiking) cells; the motor-ganglion cells (MN, MGIN, ACIN, ddN) are Izhikevich chattering (CH) cells, the MGINs with a tonic drive (the autonomous motor activity of Kourakis et al.'s disinhibition model). Glycinergic (ACIN) synapses are scaled x6 and gap junctions set to 0.005 per um: depth-proportional gap conductance synchronised the two sides through the MGIN1L-MGIN1R junction (7.4 um), and crossed glycinergic inhibition is what makes ascidian swimming alternate (Nishino et al. 2010). These values were chosen by an open-loop sweep for rhythmic, partly alternating motor output; they are modelling assumptions, not measurements.",
+  "signs": {
+    "glutamate": 1,
+    "acetylcholine": 1,
+    "GABA": -1,
+    "glycine": -1,
+    "GABA+glutamate": -1
+  },
+  "unknown_sign": "exclude",
+  "chemical_scale": 1.5,
+  "transmitter_scale": {
+    "glycine": 6.0
+  },
+  "nmj_scale": 0.3,
+  "electrical_scale": 0.005,
+  "transducer_weight": {
+    "light": 5.0,
+    "gravity": 2.0,
+    "pressure": 5.0,
+    "touch-trunk": 5.0,
+    "touch-tail": 5.0
+  },
+  "cell_defaults": {
+    "graded_enabled": true,
+    "graded_tau_ms": 10.0,
+    "graded_release_max_hz": 100.0,
+    "graded_input_resistance": 5.0,
+    "graded_release_v_half_mv": -50.0,
+    "graded_release_slope_mv": 5.0,
+    "dendritic_active_enabled": false,
+    "adaptive_threshold_enabled": false,
+    "homeostasis_gain": 0.0,
+    "neuromodulation_enabled": false,
+    "stp_enabled": false,
+    "nmda_ratio": 0.0,
+    "tonic_current": 0.0
+  },
+  "class_overrides": {
+    "Muscle": {
+      "graded_tau_ms": 10.0
+    },
+    "MN": {
+      "graded_enabled": false,
+      "izh_preset": "CH"
+    },
+    "MGIN": {
+      "graded_enabled": false,
+      "izh_preset": "CH",
+      "tonic_current": 10.0
+    },
+    "ACIN": {
+      "graded_enabled": false,
+      "izh_preset": "CH"
+    },
+    "ddN": {
+      "graded_enabled": false,
+      "izh_preset": "CH"
+    }
+  },
+  "cell_overrides": {},
+  "net_overrides": {}
+}

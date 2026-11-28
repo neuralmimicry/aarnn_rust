@@ -1,0 +1,37 @@
+# SPDX-FileCopyrightText: masterkiga
+# SPDX-License-Identifier: MIT
+#
+# Licensed under the MIT License. See LICENSE in the project root.
+[package]
+name = "ciona-tadpole"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+publish = false
+description = "Ciona intestinalis tadpole larva: Ryan et al. 2016 connectome converter, MuJoCo closed loop and explorer contracts"
+
+[features]
+default = []
+# Closed-loop MuJoCo trials and explorer task-suite generation (`ciona-sim`):
+# needs the AARNN runtime (via aarnn-explorer) and the native MuJoCo adapter
+# (AARNN_MUJOCO_DIR pointing to MuJoCo 3.17.0).
+sim = ["dep:aarnn-explorer", "dep:aarnn-mujoco"]
+
+[[bin]]
+name = "ciona-connectome"
+path = "src/main.rs"
+
+[[bin]]
+name = "ciona-sim"
+path = "src/sim_main.rs"
+required-features = ["sim"]
+
+[dependencies]
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.10"
+hex = "0.4"
+flate2 = "1"
+fastrand = "2"
+aarnn-explorer = { path = "../../crates/aarnn-explorer", optional = true }
+aarnn-mujoco = { path = "../../adapters/mujoco", features = ["native"], optional = true }

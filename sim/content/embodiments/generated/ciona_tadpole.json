@@ -1,0 +1,3633 @@
+{
+  "schema_version": 1,
+  "digest_encoding": "embodiment-binary-v1",
+  "compiler": "embodiment-ciona-v1",
+  "profile_id": "ciona_tadpole",
+  "variant_id": "ryan2016-larva-v1",
+  "fidelity": "functional-surrogate",
+  "exact_replica": "designed body; not a measured animal",
+  "controller_transfer": "ciona-tadpole-v1; Ryan et al. 2016 connectome network; native MuJoCo engineering body, calibration unvalidated",
+  "source": "scripts/embodiment_ciona.py:build",
+  "source_digest": "f5542db9d449439f97d8a8a1ce09a3e3f14a8943526a7804a210b8a1e303fee1",
+  "policy_digest": "35a2dbc6477ae9308c4f5eae4d09ccffc2f7aadce2cb54ce29018d63e43b9e2f",
+  "io": {
+    "schema_version": 1,
+    "digest_encoding": "embodiment-binary-v1",
+    "mapping_version": "ciona-tadpole-v1",
+    "sensors": [
+      {
+        "name": "ciona_s_00_pr1",
+        "kind": "legacy-light",
+        "body": "trunk",
+        "units": "normalised",
+        "range": [
+          0,
+          1
+        ],
+        "rate_hz": 500,
+        "missing": "fault-disarm",
+        "receptor": "pr1",
+        "cell_class": "PR-I",
+        "side": "R",
+        "position_m": [
+          -0.002625,
+          -0.001275,
+          0.00175
+        ],
+        "direction": [
+          -0.422618,
+          -0.640856,
+          0.640856
+        ],
+        "angle_rad": 1.2217304763960306,
+        "mode": "dark"
+      },
+      {
+        "name": "ciona_s_01_pr2",
+        "kind": "legacy-light",
+        "body": "trunk",
+        "units": "normalised",
+        "range": [
+          0,
+          1
+        ],
+        "rate_hz": 500,
+        "missing": "fault-disarm",
+        "receptor": "pr2",
+        "cell_class": "PR-I",
+        "side": "R",
+        "position_m": [
+          -0.002625,
+          -0.001275,
+          0.00175
+        ],
+        "direction": [
+          0.422618,
+          -0.640856,
+          0.640856
+        ],
+        "angle_rad": 1.2217304763960306,
+        "mode": "dark"
+      },
+      {
+        "name": "ciona_s_02_pr3",
+        "kind": "legacy-light",
+        "body": "trunk",
+        "units": "normalised",
+        "range": [
+          0,
+          1
+        ],
+        "rate_hz": 500,
+        "missing": "fault-disarm",
+        "receptor": "pr3",
+        "cell_class": "PR-I",
+        "side": "R",
+        "position_m": [
+          -0.002625,
+          -0.001275,
+          0.00175
+        ],
+        "direction": [
+          0.422618,
+          -0.640856,
+          0.640856
+        ],
+        "angle_rad": 1.2217304763960306,
+        "mode": "dark"
+      },
+      {
+        "name": "ciona_s_03_pr4",
+        "kind": "legacy-light",
+        "body": "trunk",
+        "units": "normalised",
+        "range": [
+          0,
+          1
+        ],
+        "rate_hz": 500,
+        "missing": "fault-disarm",
+        "receptor": "pr4",
+        "cell_class": "PR-I",
+        "side": "R",
+        "position_m": [
+          -0.002625,
+          -0.001275,
+          0.00175
+        ],
+        "direction": [
+          0.422618,
+          -0.640856,
+          0.640856
+        ],
+        "angle_rad": 1.2217304763960306,
+        "mode": "dark"
+      },
+      {
+        "name": "ciona_s_04_pr5",
+        "kind": "legacy-light",
+        "body": "trunk",
+        "units": "normalised",
+        "range": [
+          0,
+          1
+        ],
+        "rate_hz": 500,
+        "missing": "fault-disarm",
+        "receptor": "pr5",
+        "cell_class": "PR-I",
+        "side": "R",
+        "position_m": [
+          -0.002625,
+          -0.001275,
+          0.00175
+        ],
+        "direction": [
+          0.422618,
+          -0.640856,
+          0.640856
+        ],
+        "angle_rad": 1.2217304763960306,
+        "mode": "dark"
+      },
+      {
+        "name": "ciona_s_05_pr6",
+        "kind": "legacy-light",
+        "body": "trunk",
+        "units": "normalised",
+        "range": [
+          0,
+          1
+        ],
+        "rate_hz": 500,
+        "missing": "fault-disarm",
+        "receptor": "pr6",
+        "cell_class": "PR-I",
+        "side": "R",
+        "position_m": [
+          -0.002625,
+          -0.001275,
+          0.00175
+        ],
+        "direction": [
+          0.422618,
+          -0.640856,
+          0.640856
+        ],
+        "angle_rad": 1.2217304763960306,
+        "mode": "dark"
+      },
+      {
+        "name": "ciona_s_06_pr7",
+        "kind": "legacy-light",
+        "body": "trunk",
+        "units": "normalised",
+        "range": [
+          0,
+          1
+        ],
+        "rate_hz": 500,
+        "missing": "fault-disarm",
+        "receptor": "pr7",
+        "cell_class": "PR-I",
+        "side": "R",
+        "position_m": [
+          -0.002625,
+          -0.001275,
+          0.00175
+        ],
+        "direction": [
+          0.422618,
+          -0.640856,
+          0.640856
+        ],
+        "angle_rad": 1.2217304763960306,
+        "mode": "dark"
+      },
+      {
+        "name": "ciona_s_07_pr8",
+        "kind": "legacy-light",
+        "body": "trunk",
+        "units": "normalised",
+        "range": [
+          0,
+          1
+        ],
+        "rate_hz": 500,
+        "missing": "fault-disarm",
+        "receptor": "pr8",
+        "cell_class": "PR-I",
+        "side": "R",
+        "position_m": [
+          -0.002625,
+          -0.001275,
+          0.00175
+        ],
+        "direction": [
+          0.422618,
+          -0.640856,
+          0.640856
+        ],
+        "angle_rad": 1.2217304763960306,
+        "mode": "dark"
+      },
+      {
+        "name": "ciona_s_08_pr9",
+        "kind": "legacy-light",
+        "body": "trunk",
+        "units": "normalised",
+        "range": [
+          0,
+          1
+        ],
+        "rate_hz": 500,
+        "missing": "fault-disarm",
+        "receptor": "pr9",
+        "cell_class": "PR-I",
+        "side": "R",
+        "position_m": [
+          -0.002625,
+          -0.001275,
+          0.00175
+        ],
+        "direction": [
+          0.422618,
+          -0.640856,
+          0.640856
+        ],
+        "angle_rad": 1.2217304763960306,
+        "mode": "dark"
+      },
+      {
+        "name": "ciona_s_09_pr10",
+        "kind": "legacy-light",
+        "body": "trunk",
+        "units": "normalised",
+        "range": [
+          0,
+          1
+        ],
+        "rate_hz": 500,
+        "missing": "fault-disarm",
+        "receptor": "pr10",
+        "cell_class": "PR-I",
+        "side": "R",
+        "position_m": [
+          -0.002625,
+          -0.001275,
+          0.00175
+        ],
+        "direction": [
+          0.422618,
+          -0.640856,
+          0.640856
+        ],
+        "angle_rad": 1.2217304763960306,
+        "mode": "dark"
+      },
+      {
+        "name": "ciona_s_10_pr11",
+        "kind": "legacy-light",
+        "body": "trunk",
+        "units": "normalised",
+        "range": [
+          0,
+          1
+        ],
+        "rate_hz": 500,
+        "missing": "fault-disarm",
+        "receptor": "pr11",
+        "cell_class": "PR-I",
+        "side": "R",
+        "position_m": [
+          -0.002625,
+          -0.001275,
+          0.00175
+        ],
+        "direction": [
+          0.422618,
+          -0.640856,
+          0.640856
+        ],
+        "angle_rad": 1.2217304763960306,
+        "mode": "dark"
+      },
+      {
+        "name": "ciona_s_11_pr12",
+        "kind": "legacy-light",
+        "body": "trunk",
+        "units": "normalised",
+        "range": [
+          0,
+          1
+        ],
+        "rate_hz": 500,
+        "missing": "fault-disarm",
+        "receptor": "pr12",
+        "cell_class": "PR-I",
+        "side": "R",
+        "position_m": [
+          -0.002625,
+          -0.001275,
+          0.00175
+        ],
+        "direction": [
+          0.422618,
+          -0.640856,
+          0.640856
+        ],
+        "angle_rad": 1.2217304763960306,
+        "mode": "dark"
+      },
+      {
+        "name": "ciona_s_12_pr13",
+        "kind": "legacy-light",
+        "body": "trunk",
+        "units": "normalised",
+        "range": [
+          0,
+          1
+        ],
+        "rate_hz": 500,
+        "missing": "fault-disarm",
+        "receptor": "pr13",
+        "cell_class": "PR-I",
+        "side": "R",
+        "position_m": [
+          -0.002625,
+          -0.001275,
+          0.00175
+        ],
+        "direction": [
+          -0.422618,
+          -0.640856,
+          0.640856
+        ],
+        "angle_rad": 1.2217304763960306,
+        "mode": "dark"
+      },
+      {
+        "name": "ciona_s_13_pr14",
+        "kind": "legacy-light",
+        "body": "trunk",
+        "units": "normalised",
+        "range": [
+          0,
+          1
+        ],
+        "rate_hz": 500,
+        "missing": "fault-disarm",
+        "receptor": "pr14",
+        "cell_class": "PR-I",
+        "side": "R",
+        "position_m": [
+          -0.002625,
+          -0.001275,
+          0.00175
+        ],
+        "direction": [
+          -0.422618,
+          -0.640856,
+          0.640856
+        ],
+        "angle_rad": 1.2217304763960306,
+        "mode": "dark"
+      },
+      {
+        "name": "ciona_s_14_pr15",
+        "kind": "legacy-light",
+        "body": "trunk",
+        "units": "normalised",
+        "range": [
+          0,
+          1
+        ],
+        "rate_hz": 500,
+        "missing": "fault-disarm",
+        "receptor": "pr15",
+        "cell_class": "PR-I",
+        "side": "R",
+        "position_m": [
+          -0.002625,
+          -0.001275,
+          0.00175
+        ],
+        "direction": [
+          -0.422618,
+          -0.640856,
+          0.640856
+        ],
+        "angle_rad": 1.2217304763960306,
+        "mode": "dark"
+      },
+      {
+        "name": "ciona_s_15_pr16",
+        "kind": "legacy-light",
+        "body": "trunk",
+        "units": "normalised",
+        "range": [
+          0,
+          1
+        ],
+        "rate_hz": 500,
+        "missing": "fault-disarm",
+        "receptor": "pr16",
+        "cell_class": "PR-I",
+        "side": "R",
+        "position_m": [
+          -0.002625,
+          -0.001275,
+          0.00175
+        ],
+        "direction": [
+          0.422618,
+          -0.640856,
+          0.640856
+        ],
+        "angle_rad": 1.2217304763960306,
+        "mode": "dark"
+      },
+      {
+        "name": "ciona_s_16_pr17",
+        "kind": "legacy-light",
+        "body": "trunk",
+        "units": "normalised",
+        "range": [
+          0,
+          1
+        ],
+        "rate_hz": 500,
+        "missing": "fault-disarm",
+        "receptor": "pr17",
+        "cell_class": "PR-I",
+        "side": "R",
+        "position_m": [
+          -0.002625,
+          -0.001275,
+          0.00175
+        ],
+        "direction": [
+          0.0,
+          -0.34202,
+          0.939693
+        ],
+        "angle_rad": 1.2217304763960306,
+        "mode": "dark"
+      },
+      {
+        "name": "ciona_s_17_pr18",
+        "kind": "legacy-light",
+        "body": "trunk",
+        "units": "normalised",
+        "range": [
+          0,
+          1
+        ],
+        "rate_hz": 500,
+        "missing": "fault-disarm",
+        "receptor": "pr18",
+        "cell_class": "PR-I",
+        "side": "R",
+        "position_m": [
+          -0.002625,
+          -0.001275,
+          0.00175
+        ],
+        "direction": [
+          0.422618,
+          -0.640856,
+          0.640856
+        ],
+        "angle_rad": 1.2217304763960306,
+        "mode": "dark"
+      },
+      {
+        "name": "ciona_s_18_pr19",
+        "kind": "legacy-light",
+        "body": "trunk",
+        "units": "normalised",
+        "range": [
+          0,
+          1
+        ],
+        "rate_hz": 500,
+        "missing": "fault-disarm",
+        "receptor": "pr19",
+        "cell_class": "PR-I",
+        "side": "R",
+        "position_m": [
+          -0.002625,
+          -0.001275,
+          0.00175
+        ],
+        "direction": [
+          0.422618,
+          -0.640856,
+          0.640856
+        ],
+        "angle_rad": 1.2217304763960306,
+        "mode": "dark"
+      },
+      {
+        "name": "ciona_s_19_pr20",
+        "kind": "legacy-light",
+        "body": "trunk",
+        "units": "normalised",
+        "range": [
+          0,
+          1
+        ],
+        "rate_hz": 500,
+        "missing": "fault-disarm",
+        "receptor": "pr20",
+        "cell_class": "PR-I",
+        "side": "R",
+        "position_m": [
+          -0.002625,
+          -0.001275,
+          0.00175
+        ],
+        "direction": [
+          -0.422618,
+          -0.640856,
+          0.640856
+        ],
+        "angle_rad": 1.2217304763960306,
+        "mode": "dark"
+      },
+      {
+        "name": "ciona_s_20_pr21",
+        "kind": "legacy-light",
+        "body": "trunk",
+        "units": "normalised",
+        "range": [
+          0,
+          1
+        ],
+        "rate_hz": 500,
+        "missing": "fault-disarm",
+        "receptor": "pr21",
+        "cell_class": "PR-I",
+        "side": "R",
+        "position_m": [
+          -0.002625,
+          -0.001275,
+          0.00175
+        ],
+        "direction": [
+          0.422618,
+          -0.640856,
+          0.640856
+        ],
+        "angle_rad": 1.2217304763960306,
+        "mode": "dark"
+      },
+      {
+        "name": "ciona_s_21_pr22",
+        "kind": "legacy-light",
+        "body": "trunk",
+        "units": "normalised",
+        "range": [
+          0,
+          1
+        ],
+        "rate_hz": 500,
+        "missing": "fault-disarm",
+        "receptor": "pr22",
+        "cell_class": "PR-I",
+        "side": "R",
+        "position_m": [
+          -0.002625,
+          -0.001275,
+          0.00175
+        ],
+        "direction": [
+          -0.422618,
+          -0.640856,
+          0.640856
+        ],
+        "angle_rad": 1.2217304763960306,
+        "mode": "dark"
+      },
+      {
+        "name": "ciona_s_22_pr23",
+        "kind": "legacy-light",
+        "body": "trunk",
+        "units": "normalised",
+        "range": [
+          0,
+          1
+        ],
+        "rate_hz": 500,
+        "missing": "fault-disarm",
+        "receptor": "pr23",
+        "cell_class": "PR-I",
+        "side": "R",
+        "position_m": [
+          -0.002625,
+          -0.001275,
+          0.00175
+        ],
+        "direction": [
+          -0.422618,
+          -0.640856,
+          0.640856
+        ],
+        "angle_rad": 1.2217304763960306,
+        "mode": "dark"
+      },
+      {
+        "name": "ciona_s_23_pra",
+        "kind": "legacy-light",
+        "body": "trunk",
+        "units": "normalised",
+        "range": [
+          0,
+          1
+        ],
+        "rate_hz": 500,
+        "missing": "fault-disarm",
+        "receptor": "pra",
+        "cell_class": "PR-II",
+        "side": "R",
+        "position_m": [
+          -0.002625,
+          -0.001275,
+          0.00175
+        ],
+        "direction": [
+          -0.422618,
+          -0.640856,
+          0.640856
+        ],
+        "angle_rad": 2.9670597283903604,
+        "mode": "off",
+        "tau_s": 0.15
+      },
+      {
+        "name": "ciona_s_24_prb",
+        "kind": "legacy-light",
+        "body": "trunk",
+        "units": "normalised",
+        "range": [
+          0,
+          1
+        ],
+        "rate_hz": 500,
+        "missing": "fault-disarm",
+        "receptor": "prb",
+        "cell_class": "PR-II",
+        "side": "R",
+        "position_m": [
+          -0.002625,
+          -0.001275,
+          0.00175
+        ],
+        "direction": [
+          -0.422618,
+          -0.640856,
+          0.640856
+        ],
+        "angle_rad": 2.9670597283903604,
+        "mode": "off",
+        "tau_s": 0.15
+      },
+      {
+        "name": "ciona_s_25_prc",
+        "kind": "legacy-light",
+        "body": "trunk",
+        "units": "normalised",
+        "range": [
+          0,
+          1
+        ],
+        "rate_hz": 500,
+        "missing": "fault-disarm",
+        "receptor": "prc",
+        "cell_class": "PR-II",
+        "side": "R",
+        "position_m": [
+          -0.002625,
+          -0.001275,
+          0.00175
+        ],
+        "direction": [
+          -0.422618,
+          -0.640856,
+          0.640856
+        ],
+        "angle_rad": 2.9670597283903604,
+        "mode": "off",
+        "tau_s": 0.15
+      },
+      {
+        "name": "ciona_s_26_prd",
+        "kind": "legacy-light",
+        "body": "trunk",
+        "units": "normalised",
+        "range": [
+          0,
+          1
+        ],
+        "rate_hz": 500,
+        "missing": "fault-disarm",
+        "receptor": "prd",
+        "cell_class": "PR-II",
+        "side": "R",
+        "position_m": [
+          -0.002625,
+          -0.001275,
+          0.00175
+        ],
+        "direction": [
+          -0.422618,
+          -0.640856,
+          0.640856
+        ],
+        "angle_rad": 2.9670597283903604,
+        "mode": "off",
+        "tau_s": 0.15
+      },
+      {
+        "name": "ciona_s_27_pre",
+        "kind": "legacy-light",
+        "body": "trunk",
+        "units": "normalised",
+        "range": [
+          0,
+          1
+        ],
+        "rate_hz": 500,
+        "missing": "fault-disarm",
+        "receptor": "pre",
+        "cell_class": "PR-II",
+        "side": "R",
+        "position_m": [
+          -0.002625,
+          -0.001275,
+          0.00175
+        ],
+        "direction": [
+          0.0,
+          -0.34202,
+          0.939693
+        ],
+        "angle_rad": 2.9670597283903604,
+        "mode": "off",
+        "tau_s": 0.15
+      },
+      {
+        "name": "ciona_s_28_prf",
+        "kind": "legacy-light",
+        "body": "trunk",
+        "units": "normalised",
+        "range": [
+          0,
+          1
+        ],
+        "rate_hz": 500,
+        "missing": "fault-disarm",
+        "receptor": "prf",
+        "cell_class": "PR-II",
+        "side": "R",
+        "position_m": [
+          -0.002625,
+          -0.001275,
+          0.00175
+        ],
+        "direction": [
+          0.422618,
+          -0.640856,
+          0.640856
+        ],
+        "angle_rad": 2.9670597283903604,
+        "mode": "off",
+        "tau_s": 0.15
+      },
+      {
+        "name": "ciona_s_29_prg",
+        "kind": "legacy-light",
+        "body": "trunk",
+        "units": "normalised",
+        "range": [
+          0,
+          1
+        ],
+        "rate_hz": 500,
+        "missing": "fault-disarm",
+        "receptor": "prg",
+        "cell_class": "PR-II",
+        "side": "R",
+        "position_m": [
+          -0.002625,
+          -0.001275,
+          0.00175
+        ],
+        "direction": [
+          0.422618,
+          -0.640856,
+          0.640856
+        ],
+        "angle_rad": 2.9670597283903604,
+        "mode": "off",
+        "tau_s": 0.15
+      },
+      {
+        "name": "ciona_s_30_84",
+        "kind": "legacy-light",
+        "body": "trunk",
+        "units": "normalised",
+        "range": [
+          0,
+          1
+        ],
+        "rate_hz": 500,
+        "missing": "fault-disarm",
+        "receptor": "84",
+        "cell_class": "PR-III",
+        "side": "R",
+        "position_m": [
+          -0.002625,
+          -0.001275,
+          0.00175
+        ],
+        "direction": [
+          0.0,
+          0.0,
+          -1.0
+        ],
+        "angle_rad": 2.9670597283903604,
+        "mode": "dark"
+      },
+      {
+        "name": "ciona_s_31_101",
+        "kind": "legacy-light",
+        "body": "trunk",
+        "units": "normalised",
+        "range": [
+          0,
+          1
+        ],
+        "rate_hz": 500,
+        "missing": "fault-disarm",
+        "receptor": "101",
+        "cell_class": "PR-III",
+        "side": "R",
+        "position_m": [
+          -0.002625,
+          -0.001275,
+          0.00175
+        ],
+        "direction": [
+          0.0,
+          0.0,
+          -1.0
+        ],
+        "angle_rad": 2.9670597283903604,
+        "mode": "dark"
+      },
+      {
+        "name": "ciona_s_32_110",
+        "kind": "legacy-light",
+        "body": "trunk",
+        "units": "normalised",
+        "range": [
+          0,
+          1
+        ],
+        "rate_hz": 500,
+        "missing": "fault-disarm",
+        "receptor": "110",
+        "cell_class": "PR-III",
+        "side": "R",
+        "position_m": [
+          -0.002625,
+          -0.001275,
+          0.00175
+        ],
+        "direction": [
+          0.0,
+          0.0,
+          -1.0
+        ],
+        "angle_rad": 2.9670597283903604,
+        "mode": "dark"
+      },
+      {
+        "name": "ciona_s_33_113",
+        "kind": "legacy-light",
+        "body": "trunk",
+        "units": "normalised",
+        "range": [
+          0,
+          1
+        ],
+        "rate_hz": 500,
+        "missing": "fault-disarm",
+        "receptor": "113",
+        "cell_class": "PR-III",
+        "side": "R",
+        "position_m": [
+          -0.002625,
+          -0.001275,
+          0.00175
+        ],
+        "direction": [
+          0.0,
+          0.0,
+          -1.0
+        ],
+        "angle_rad": 2.9670597283903604,
+        "mode": "dark"
+      },
+      {
+        "name": "ciona_s_34_114",
+        "kind": "legacy-light",
+        "body": "trunk",
+        "units": "normalised",
+        "range": [
+          0,
+          1
+        ],
+        "rate_hz": 500,
+        "missing": "fault-disarm",
+        "receptor": "114",
+        "cell_class": "PR-III",
+        "side": "R",
+        "position_m": [
+          -0.002625,
+          -0.001275,
+          0.00175
+        ],
+        "direction": [
+          0.0,
+          0.0,
+          -1.0
+        ],
+        "angle_rad": 2.9670597283903604,
+        "mode": "dark"
+      },
+      {
+        "name": "ciona_s_35_lens6",
+        "kind": "legacy-light",
+        "body": "trunk",
+        "units": "normalised",
+        "range": [
+          0,
+          1
+        ],
+        "rate_hz": 500,
+        "missing": "fault-disarm",
+        "receptor": "lens6",
+        "cell_class": "PR-III",
+        "side": "R",
+        "position_m": [
+          -0.002625,
+          -0.001275,
+          0.00175
+        ],
+        "direction": [
+          0.0,
+          0.0,
+          -1.0
+        ],
+        "angle_rad": 2.9670597283903604,
+        "mode": "dark"
+      },
+      {
+        "name": "ciona_s_36_lens7",
+        "kind": "legacy-light",
+        "body": "trunk",
+        "units": "normalised",
+        "range": [
+          0,
+          1
+        ],
+        "rate_hz": 500,
+        "missing": "fault-disarm",
+        "receptor": "lens7",
+        "cell_class": "PR-III",
+        "side": "R",
+        "position_m": [
+          -0.002625,
+          -0.001275,
+          0.00175
+        ],
+        "direction": [
+          0.0,
+          0.0,
+          -1.0
+        ],
+        "angle_rad": 2.9670597283903604,
+        "mode": "dark"
+      },
+      {
+        "name": "ciona_s_37_Ant1",
+        "kind": "legacy-gravity",
+        "body": "trunk",
+        "units": "normalised",
+        "range": [
+          0,
+          1
+        ],
+        "rate_hz": 500,
+        "missing": "fault-disarm",
+        "receptor": "Ant1",
+        "cell_class": "Ant",
+        "side": "M",
+        "direction": [
+          0.0,
+          0.0,
+          -1.0
+        ]
+      },
+      {
+        "name": "ciona_s_38_Ant2",
+        "kind": "legacy-gravity",
+        "body": "trunk",
+        "units": "normalised",
+        "range": [
+          0,
+          1
+        ],
+        "rate_hz": 500,
+        "missing": "fault-disarm",
+        "receptor": "Ant2",
+        "cell_class": "Ant",
+        "side": "R",
+        "direction": [
+          0.0,
+          -0.707107,
+          -0.707107
+        ]
+      },
+      {
+        "name": "ciona_s_39_coronet1",
+        "kind": "legacy-depth",
+        "body": "trunk",
+        "units": "normalised",
+        "range": [
+          0,
+          1
+        ],
+        "rate_hz": 500,
+        "missing": "fault-disarm",
+        "receptor": "coronet1",
+        "cell_class": "Cor",
+        "side": "M"
+      },
+      {
+        "name": "ciona_s_40_coronet2",
+        "kind": "legacy-depth",
+        "body": "trunk",
+        "units": "normalised",
+        "range": [
+          0,
+          1
+        ],
+        "rate_hz": 500,
+        "missing": "fault-disarm",
+        "receptor": "coronet2",
+        "cell_class": "Cor",
+        "side": "L"
+      },
+      {
+        "name": "ciona_s_41_coronet3",
+        "kind": "legacy-depth",
+        "body": "trunk",
+        "units": "normalised",
+        "range": [
+          0,
+          1
+        ],
+        "rate_hz": 500,
+        "missing": "fault-disarm",
+        "receptor": "coronet3",
+        "cell_class": "Cor",
+        "side": "L"
+      },
+      {
+        "name": "ciona_s_42_coronet4",
+        "kind": "legacy-depth",
+        "body": "trunk",
+        "units": "normalised",
+        "range": [
+          0,
+          1
+        ],
+        "rate_hz": 500,
+        "missing": "fault-disarm",
+        "receptor": "coronet4",
+        "cell_class": "Cor",
+        "side": "L"
+      },
+      {
+        "name": "ciona_s_43_coronet5",
+        "kind": "legacy-depth",
+        "body": "trunk",
+        "units": "normalised",
+        "range": [
+          0,
+          1
+        ],
+        "rate_hz": 500,
+        "missing": "fault-disarm",
+        "receptor": "coronet5",
+        "cell_class": "Cor",
+        "side": "L"
+      },
+      {
+        "name": "ciona_s_44_coronet6",
+        "kind": "legacy-depth",
+        "body": "trunk",
+        "units": "normalised",
+        "range": [
+          0,
+          1
+        ],
+        "rate_hz": 500,
+        "missing": "fault-disarm",
+        "receptor": "coronet6",
+        "cell_class": "Cor",
+        "side": "L"
+      },
+      {
+        "name": "ciona_s_45_coronet7",
+        "kind": "legacy-depth",
+        "body": "trunk",
+        "units": "normalised",
+        "range": [
+          0,
+          1
+        ],
+        "rate_hz": 500,
+        "missing": "fault-disarm",
+        "receptor": "coronet7",
+        "cell_class": "Cor",
+        "side": "L"
+      },
+      {
+        "name": "ciona_s_46_coronet8",
+        "kind": "legacy-depth",
+        "body": "trunk",
+        "units": "normalised",
+        "range": [
+          0,
+          1
+        ],
+        "rate_hz": 500,
+        "missing": "fault-disarm",
+        "receptor": "coronet8",
+        "cell_class": "Cor",
+        "side": "L"
+      },
+      {
+        "name": "ciona_s_47_coronet9",
+        "kind": "legacy-depth",
+        "body": "trunk",
+        "units": "normalised",
+        "range": [
+          0,
+          1
+        ],
+        "rate_hz": 500,
+        "missing": "fault-disarm",
+        "receptor": "coronet9",
+        "cell_class": "Cor",
+        "side": "L"
+      },
+      {
+        "name": "ciona_s_48_coronet10",
+        "kind": "legacy-depth",
+        "body": "trunk",
+        "units": "normalised",
+        "range": [
+          0,
+          1
+        ],
+        "rate_hz": 500,
+        "missing": "fault-disarm",
+        "receptor": "coronet10",
+        "cell_class": "Cor",
+        "side": "L"
+      },
+      {
+        "name": "ciona_s_49_coronet11",
+        "kind": "legacy-depth",
+        "body": "trunk",
+        "units": "normalised",
+        "range": [
+          0,
+          1
+        ],
+        "rate_hz": 500,
+        "missing": "fault-disarm",
+        "receptor": "coronet11",
+        "cell_class": "Cor",
+        "side": "L"
+      },
+      {
+        "name": "ciona_s_50_coronet12",
+        "kind": "legacy-depth",
+        "body": "trunk",
+        "units": "normalised",
+        "range": [
+          0,
+          1
+        ],
+        "rate_hz": 500,
+        "missing": "fault-disarm",
+        "receptor": "coronet12",
+        "cell_class": "Cor",
+        "side": "M"
+      },
+      {
+        "name": "ciona_s_51_coronet14",
+        "kind": "legacy-depth",
+        "body": "trunk",
+        "units": "normalised",
+        "range": [
+          0,
+          1
+        ],
+        "rate_hz": 500,
+        "missing": "fault-disarm",
+        "receptor": "coronet14",
+        "cell_class": "Cor",
+        "side": "L"
+      },
+      {
+        "name": "ciona_s_52_coronet16",
+        "kind": "legacy-depth",
+        "body": "trunk",
+        "units": "normalised",
+        "range": [
+          0,
+          1
+        ],
+        "rate_hz": 500,
+        "missing": "fault-disarm",
+        "receptor": "coronet16",
+        "cell_class": "Cor",
+        "side": "M"
+      },
+      {
+        "name": "ciona_s_53_pns1",
+        "kind": "legacy-contact",
+        "body": "trunk",
+        "units": "normalised",
+        "range": [
+          0,
+          1
+        ],
+        "rate_hz": 500,
+        "missing": "fault-disarm",
+        "receptor": "pns1",
+        "cell_class": "RTEN",
+        "side": "L",
+        "region_m": [
+          [
+            0.004125,
+            -0.01,
+            -0.015
+          ],
+          [
+            0.0175,
+            0.01425,
+            0.015
+          ]
+        ]
+      },
+      {
+        "name": "ciona_s_54_pns2",
+        "kind": "legacy-contact",
+        "body": "trunk",
+        "units": "normalised",
+        "range": [
+          0,
+          1
+        ],
+        "rate_hz": 500,
+        "missing": "fault-disarm",
+        "receptor": "pns2",
+        "cell_class": "RTEN",
+        "side": "L",
+        "region_m": [
+          [
+            0.004125,
+            -0.01,
+            -0.015
+          ],
+          [
+            0.0175,
+            0.01425,
+            0.015
+          ]
+        ]
+      },
+      {
+        "name": "ciona_s_55_pns3",
+        "kind": "legacy-contact",
+        "body": "trunk",
+        "units": "normalised",
+        "range": [
+          0,
+          1
+        ],
+        "rate_hz": 500,
+        "missing": "fault-disarm",
+        "receptor": "pns3",
+        "cell_class": "RTEN",
+        "side": "L",
+        "region_m": [
+          [
+            0.004125,
+            -0.01,
+            -0.015
+          ],
+          [
+            0.0175,
+            0.01425,
+            0.015
+          ]
+        ]
+      },
+      {
+        "name": "ciona_s_56_pns4",
+        "kind": "legacy-contact",
+        "body": "trunk",
+        "units": "normalised",
+        "range": [
+          0,
+          1
+        ],
+        "rate_hz": 500,
+        "missing": "fault-disarm",
+        "receptor": "pns4",
+        "cell_class": "RTEN",
+        "side": "L",
+        "region_m": [
+          [
+            0.004125,
+            -0.01,
+            -0.015
+          ],
+          [
+            0.0175,
+            0.01425,
+            0.015
+          ]
+        ]
+      },
+      {
+        "name": "ciona_s_57_pns5",
+        "kind": "legacy-contact",
+        "body": "trunk",
+        "units": "normalised",
+        "range": [
+          0,
+          1
+        ],
+        "rate_hz": 500,
+        "missing": "fault-disarm",
+        "receptor": "pns5",
+        "cell_class": "RTEN",
+        "side": "R",
+        "region_m": [
+          [
+            0.004125,
+            -0.01425,
+            -0.015
+          ],
+          [
+            0.0175,
+            0.01,
+            0.015
+          ]
+        ]
+      },
+      {
+        "name": "ciona_s_58_pns6",
+        "kind": "legacy-contact",
+        "body": "trunk",
+        "units": "normalised",
+        "range": [
+          0,
+          1
+        ],
+        "rate_hz": 500,
+        "missing": "fault-disarm",
+        "receptor": "pns6",
+        "cell_class": "RTEN",
+        "side": "R",
+        "region_m": [
+          [
+            0.004125,
+            -0.01425,
+            -0.015
+          ],
+          [
+            0.0175,
+            0.01,
+            0.015
+          ]
+        ]
+      },
+      {
+        "name": "ciona_s_59_pns7",
+        "kind": "legacy-contact",
+        "body": "trunk",
+        "units": "normalised",
+        "range": [
+          0,
+          1
+        ],
+        "rate_hz": 500,
+        "missing": "fault-disarm",
+        "receptor": "pns7",
+        "cell_class": "RTEN",
+        "side": "R",
+        "region_m": [
+          [
+            0.004125,
+            -0.01425,
+            -0.015
+          ],
+          [
+            0.0175,
+            0.01,
+            0.015
+          ]
+        ]
+      },
+      {
+        "name": "ciona_s_60_pns9",
+        "kind": "legacy-contact",
+        "body": "trunk",
+        "units": "normalised",
+        "range": [
+          0,
+          1
+        ],
+        "rate_hz": 500,
+        "missing": "fault-disarm",
+        "receptor": "pns9",
+        "cell_class": "RTEN",
+        "side": "R",
+        "region_m": [
+          [
+            0.004125,
+            -0.01425,
+            -0.015
+          ],
+          [
+            0.0175,
+            0.01,
+            0.015
+          ]
+        ]
+      },
+      {
+        "name": "ciona_s_61_pns10",
+        "kind": "legacy-contact",
+        "body": "trunk",
+        "units": "normalised",
+        "range": [
+          0,
+          1
+        ],
+        "rate_hz": 500,
+        "missing": "fault-disarm",
+        "receptor": "pns10",
+        "cell_class": "RTEN",
+        "side": "R",
+        "region_m": [
+          [
+            0.004125,
+            -0.01425,
+            -0.015
+          ],
+          [
+            0.0175,
+            0.01,
+            0.015
+          ]
+        ]
+      },
+      {
+        "name": "ciona_s_62_pns11",
+        "kind": "legacy-contact",
+        "body": "trunk",
+        "units": "normalised",
+        "range": [
+          0,
+          1
+        ],
+        "rate_hz": 500,
+        "missing": "fault-disarm",
+        "receptor": "pns11",
+        "cell_class": "RTEN",
+        "side": "R",
+        "region_m": [
+          [
+            0.004125,
+            -0.01425,
+            -0.015
+          ],
+          [
+            0.0175,
+            0.01,
+            0.015
+          ]
+        ]
+      },
+      {
+        "name": "ciona_s_63_pns12",
+        "kind": "legacy-contact",
+        "body": "trunk",
+        "units": "normalised",
+        "range": [
+          0,
+          1
+        ],
+        "rate_hz": 500,
+        "missing": "fault-disarm",
+        "receptor": "pns12",
+        "cell_class": "RTEN",
+        "side": "L",
+        "region_m": [
+          [
+            0.004125,
+            -0.01,
+            -0.015
+          ],
+          [
+            0.0175,
+            0.01425,
+            0.015
+          ]
+        ]
+      },
+      {
+        "name": "ciona_s_64_pns13",
+        "kind": "legacy-contact",
+        "body": "trunk",
+        "units": "normalised",
+        "range": [
+          0,
+          1
+        ],
+        "rate_hz": 500,
+        "missing": "fault-disarm",
+        "receptor": "pns13",
+        "cell_class": "RTEN",
+        "side": "L",
+        "region_m": [
+          [
+            0.004125,
+            -0.01,
+            -0.015
+          ],
+          [
+            0.0175,
+            0.01425,
+            0.015
+          ]
+        ]
+      },
+      {
+        "name": "ciona_s_65_pns14",
+        "kind": "legacy-contact",
+        "body": "trunk",
+        "units": "normalised",
+        "range": [
+          0,
+          1
+        ],
+        "rate_hz": 500,
+        "missing": "fault-disarm",
+        "receptor": "pns14",
+        "cell_class": "RTEN",
+        "side": null,
+        "region_m": [
+          [
+            0.004125,
+            -0.01425,
+            -0.015
+          ],
+          [
+            0.0175,
+            0.01,
+            0.015
+          ]
+        ]
+      },
+      {
+        "name": "ciona_s_66_ATEN1",
+        "kind": "legacy-contact",
+        "body": "trunk",
+        "units": "normalised",
+        "range": [
+          0,
+          1
+        ],
+        "rate_hz": 500,
+        "missing": "fault-disarm",
+        "receptor": "ATEN1",
+        "cell_class": "aATEN",
+        "side": null,
+        "region_m": [
+          [
+            0.0015,
+            -0.01425,
+            0.0015
+          ],
+          [
+            0.006,
+            0.01425,
+            0.015
+          ]
+        ]
+      },
+      {
+        "name": "ciona_s_67_ATEN2",
+        "kind": "legacy-contact",
+        "body": "trunk",
+        "units": "normalised",
+        "range": [
+          0,
+          1
+        ],
+        "rate_hz": 500,
+        "missing": "fault-disarm",
+        "receptor": "ATEN2",
+        "cell_class": "aATEN",
+        "side": null,
+        "region_m": [
+          [
+            0.0015,
+            -0.01425,
+            0.0015
+          ],
+          [
+            0.006,
+            0.01425,
+            0.015
+          ]
+        ]
+      },
+      {
+        "name": "ciona_s_68_ATEN3",
+        "kind": "legacy-contact",
+        "body": "trunk",
+        "units": "normalised",
+        "range": [
+          0,
+          1
+        ],
+        "rate_hz": 500,
+        "missing": "fault-disarm",
+        "receptor": "ATEN3",
+        "cell_class": "aATEN",
+        "side": null,
+        "region_m": [
+          [
+            0.0015,
+            -0.01425,
+            0.0015
+          ],
+          [
+            0.006,
+            0.01425,
+            0.015
+          ]
+        ]
+      },
+      {
+        "name": "ciona_s_69_ATEN4",
+        "kind": "legacy-contact",
+        "body": "trunk",
+        "units": "normalised",
+        "range": [
+          0,
+          1
+        ],
+        "rate_hz": 500,
+        "missing": "fault-disarm",
+        "receptor": "ATEN4",
+        "cell_class": "aATEN",
+        "side": null,
+        "region_m": [
+          [
+            0.0015,
+            -0.01425,
+            0.0015
+          ],
+          [
+            0.006,
+            0.01425,
+            0.015
+          ]
+        ]
+      },
+      {
+        "name": "ciona_s_70_pna",
+        "kind": "legacy-contact",
+        "body": "trunk",
+        "units": "normalised",
+        "range": [
+          0,
+          1
+        ],
+        "rate_hz": 500,
+        "missing": "fault-disarm",
+        "receptor": "pna",
+        "cell_class": "pATEN",
+        "side": null,
+        "region_m": [
+          [
+            -0.006,
+            -0.01425,
+            0.0015
+          ],
+          [
+            0.0015,
+            0.01425,
+            0.015
+          ]
+        ]
+      },
+      {
+        "name": "ciona_s_71_pnb",
+        "kind": "legacy-contact",
+        "body": "trunk",
+        "units": "normalised",
+        "range": [
+          0,
+          1
+        ],
+        "rate_hz": 500,
+        "missing": "fault-disarm",
+        "receptor": "pnb",
+        "cell_class": "pATEN",
+        "side": null,
+        "region_m": [
+          [
+            -0.006,
+            -0.01425,
+            0.0015
+          ],
+          [
+            0.0015,
+            0.01425,
+            0.015
+          ]
+        ]
+      },
+      {
+        "name": "ciona_s_72_pnc",
+        "kind": "legacy-contact",
+        "body": "trunk",
+        "units": "normalised",
+        "range": [
+          0,
+          1
+        ],
+        "rate_hz": 500,
+        "missing": "fault-disarm",
+        "receptor": "pnc",
+        "cell_class": "pATEN",
+        "side": null,
+        "region_m": [
+          [
+            -0.006,
+            -0.01425,
+            0.0015
+          ],
+          [
+            0.0015,
+            0.01425,
+            0.015
+          ]
+        ]
+      },
+      {
+        "name": "ciona_s_73_pnf",
+        "kind": "legacy-contact",
+        "body": "trunk",
+        "units": "normalised",
+        "range": [
+          0,
+          1
+        ],
+        "rate_hz": 500,
+        "missing": "fault-disarm",
+        "receptor": "pnf",
+        "cell_class": "pATEN",
+        "side": null,
+        "region_m": [
+          [
+            -0.006,
+            -0.01425,
+            0.0015
+          ],
+          [
+            0.0015,
+            0.01425,
+            0.015
+          ]
+        ]
+      },
+      {
+        "name": "ciona_s_74_pnh",
+        "kind": "legacy-contact",
+        "body": "tail_seg_02",
+        "units": "normalised",
+        "range": [
+          0,
+          1
+        ],
+        "rate_hz": 500,
+        "missing": "fault-disarm",
+        "receptor": "pnh",
+        "cell_class": "DCEN",
+        "side": null,
+        "region_m": [
+          [
+            -0.0145,
+            -0.011107,
+            -0.0125
+          ],
+          [
+            0.01,
+            0.011107,
+            0.0125
+          ]
+        ]
+      },
+      {
+        "name": "ciona_s_75_pnu",
+        "kind": "legacy-contact",
+        "body": "tail_seg_04",
+        "units": "normalised",
+        "range": [
+          0,
+          1
+        ],
+        "rate_hz": 500,
+        "missing": "fault-disarm",
+        "receptor": "pnu",
+        "cell_class": "DCEN",
+        "side": null,
+        "region_m": [
+          [
+            -0.0145,
+            -0.010964,
+            -0.012
+          ],
+          [
+            0.01,
+            0.010964,
+            0.012
+          ]
+        ]
+      },
+      {
+        "name": "ciona_s_76_pnx",
+        "kind": "legacy-contact",
+        "body": "tail_seg_06",
+        "units": "normalised",
+        "range": [
+          0,
+          1
+        ],
+        "rate_hz": 500,
+        "missing": "fault-disarm",
+        "receptor": "pnx",
+        "cell_class": "DCEN",
+        "side": null,
+        "region_m": [
+          [
+            -0.0145,
+            -0.010821,
+            -0.0115
+          ],
+          [
+            0.01,
+            0.010821,
+            0.0115
+          ]
+        ]
+      },
+      {
+        "name": "ciona_s_77_pnw",
+        "kind": "legacy-contact",
+        "body": "tail_seg_02",
+        "units": "normalised",
+        "range": [
+          0,
+          1
+        ],
+        "rate_hz": 500,
+        "missing": "fault-disarm",
+        "receptor": "pnw",
+        "cell_class": "PNS",
+        "side": null,
+        "region_m": [
+          [
+            -0.0145,
+            -0.011107,
+            -0.0125
+          ],
+          [
+            0.01,
+            0.011107,
+            0.0125
+          ]
+        ]
+      },
+      {
+        "name": "ciona_s_78_BTN1",
+        "kind": "legacy-contact",
+        "body": "tail_seg_01",
+        "units": "normalised",
+        "range": [
+          0,
+          1
+        ],
+        "rate_hz": 500,
+        "missing": "fault-disarm",
+        "receptor": "BTN1",
+        "cell_class": "BTN",
+        "side": null,
+        "region_m": [
+          [
+            -0.0145,
+            -0.011179,
+            -0.01275
+          ],
+          [
+            0.01,
+            0.011179,
+            0.01275
+          ]
+        ]
+      },
+      {
+        "name": "ciona_s_79_BTN2",
+        "kind": "legacy-contact",
+        "body": "tail_seg_03",
+        "units": "normalised",
+        "range": [
+          0,
+          1
+        ],
+        "rate_hz": 500,
+        "missing": "fault-disarm",
+        "receptor": "BTN2",
+        "cell_class": "BTN",
+        "side": null,
+        "region_m": [
+          [
+            -0.0145,
+            -0.011036,
+            -0.01225
+          ],
+          [
+            0.01,
+            0.011036,
+            0.01225
+          ]
+        ]
+      },
+      {
+        "name": "ciona_s_80_BTN3",
+        "kind": "legacy-contact",
+        "body": "tail_seg_05",
+        "units": "normalised",
+        "range": [
+          0,
+          1
+        ],
+        "rate_hz": 500,
+        "missing": "fault-disarm",
+        "receptor": "BTN3",
+        "cell_class": "BTN",
+        "side": null,
+        "region_m": [
+          [
+            -0.0145,
+            -0.010893,
+            -0.01175
+          ],
+          [
+            0.01,
+            0.010893,
+            0.01175
+          ]
+        ]
+      },
+      {
+        "name": "ciona_s_81_BTN4",
+        "kind": "legacy-contact",
+        "body": "tail_seg_07",
+        "units": "normalised",
+        "range": [
+          0,
+          1
+        ],
+        "rate_hz": 500,
+        "missing": "fault-disarm",
+        "receptor": "BTN4",
+        "cell_class": "BTN",
+        "side": null,
+        "region_m": [
+          [
+            -0.0145,
+            -0.01075,
+            -0.01125
+          ],
+          [
+            0.01,
+            0.01075,
+            0.01125
+          ]
+        ]
+      }
+    ],
+    "output_names": [
+      "mul",
+      "mulm",
+      "mur",
+      "murm"
+    ],
+    "sensory_base": 4096,
+    "output_base": 16384,
+    "dt_us": 2000,
+    "transducer": {
+      "version": "ciona-tadpole-v1",
+      "tau_s": 0.02,
+      "stale_s": 0.1,
+      "readout": "muscle bands: every tail joint torque = gear x profile x (0.5 (mul + mulm) - 0.5 (mur + murm)); activation is the graded output density low-passed with tau_s",
+      "neutral": "no muscle activity: passive notochord stiffness and fluid only",
+      "fidelity": "engineering body under Reynolds-similar scaling; no biological calibration or learned task claim"
+    },
+    "neural_sensory_names": [
+      "in.pr1",
+      "in.pr2",
+      "in.pr3",
+      "in.pr4",
+      "in.pr5",
+      "in.pr6",
+      "in.pr7",
+      "in.pr8",
+      "in.pr9",
+      "in.pr10",
+      "in.pr11",
+      "in.pr12",
+      "in.pr13",
+      "in.pr14",
+      "in.pr15",
+      "in.pr16",
+      "in.pr17",
+      "in.pr18",
+      "in.pr19",
+      "in.pr20",
+      "in.pr21",
+      "in.pr22",
+      "in.pr23",
+      "in.pra",
+      "in.prb",
+      "in.prc",
+      "in.prd",
+      "in.pre",
+      "in.prf",
+      "in.prg",
+      "in.84",
+      "in.101",
+      "in.110",
+      "in.113",
+      "in.114",
+      "in.lens6",
+      "in.lens7",
+      "in.Ant1",
+      "in.Ant2",
+      "in.coronet1",
+      "in.coronet2",
+      "in.coronet3",
+      "in.coronet4",
+      "in.coronet5",
+      "in.coronet6",
+      "in.coronet7",
+      "in.coronet8",
+      "in.coronet9",
+      "in.coronet10",
+      "in.coronet11",
+      "in.coronet12",
+      "in.coronet14",
+      "in.coronet16",
+      "in.pns1",
+      "in.pns2",
+      "in.pns3",
+      "in.pns4",
+      "in.pns5",
+      "in.pns6",
+      "in.pns7",
+      "in.pns9",
+      "in.pns10",
+      "in.pns11",
+      "in.pns12",
+      "in.pns13",
+      "in.pns14",
+      "in.ATEN1",
+      "in.ATEN2",
+      "in.ATEN3",
+      "in.ATEN4",
+      "in.pna",
+      "in.pnb",
+      "in.pnc",
+      "in.pnf",
+      "in.pnh",
+      "in.pnu",
+      "in.pnx",
+      "in.pnw",
+      "in.BTN1",
+      "in.BTN2",
+      "in.BTN3",
+      "in.BTN4"
+    ],
+    "neural_output_names": [
+      "mul",
+      "mulm",
+      "mur",
+      "murm"
+    ],
+    "digest": "66ee9e8bf6b8373229ef613cc79814c6a6dfc6464e1c00469b2c0fc477eb979a"
+  },
+  "actuators": [
+    {
+      "name": "tail_00",
+      "joint": "tail_00",
+      "control_range": [
+        -1.0,
+        1.0
+      ],
+      "effort_range": [
+        -0.0024,
+        0.0024
+      ],
+      "gear": [
+        0.0024,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0
+      ],
+      "neutral": 0,
+      "fault": "zero-active-effort",
+      "encoding": "ciona-tadpole-v1",
+      "readout": [
+        {
+          "channel": 0,
+          "coefficient": 0.5
+        },
+        {
+          "channel": 1,
+          "coefficient": 0.5
+        },
+        {
+          "channel": 2,
+          "coefficient": -0.5
+        },
+        {
+          "channel": 3,
+          "coefficient": -0.5
+        }
+      ],
+      "position_readout": false,
+      "decode_tau_s": 0.02,
+      "conduction_delay_s": 0.0
+    },
+    {
+      "name": "tail_01",
+      "joint": "tail_01",
+      "control_range": [
+        -1.0,
+        1.0
+      ],
+      "effort_range": [
+        -0.00228,
+        0.00228
+      ],
+      "gear": [
+        0.00228,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0
+      ],
+      "neutral": 0,
+      "fault": "zero-active-effort",
+      "encoding": "ciona-tadpole-v1",
+      "readout": [
+        {
+          "channel": 0,
+          "coefficient": 0.5
+        },
+        {
+          "channel": 1,
+          "coefficient": 0.5
+        },
+        {
+          "channel": 2,
+          "coefficient": -0.5
+        },
+        {
+          "channel": 3,
+          "coefficient": -0.5
+        }
+      ],
+      "position_readout": false,
+      "decode_tau_s": 0.02,
+      "conduction_delay_s": 0.002
+    },
+    {
+      "name": "tail_02",
+      "joint": "tail_02",
+      "control_range": [
+        -1.0,
+        1.0
+      ],
+      "effort_range": [
+        -0.00216,
+        0.00216
+      ],
+      "gear": [
+        0.00216,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0
+      ],
+      "neutral": 0,
+      "fault": "zero-active-effort",
+      "encoding": "ciona-tadpole-v1",
+      "readout": [
+        {
+          "channel": 0,
+          "coefficient": 0.5
+        },
+        {
+          "channel": 1,
+          "coefficient": 0.5
+        },
+        {
+          "channel": 2,
+          "coefficient": -0.5
+        },
+        {
+          "channel": 3,
+          "coefficient": -0.5
+        }
+      ],
+      "position_readout": false,
+      "decode_tau_s": 0.02,
+      "conduction_delay_s": 0.004
+    },
+    {
+      "name": "tail_03",
+      "joint": "tail_03",
+      "control_range": [
+        -1.0,
+        1.0
+      ],
+      "effort_range": [
+        -0.0019199999999999998,
+        0.0019199999999999998
+      ],
+      "gear": [
+        0.0019199999999999998,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0
+      ],
+      "neutral": 0,
+      "fault": "zero-active-effort",
+      "encoding": "ciona-tadpole-v1",
+      "readout": [
+        {
+          "channel": 0,
+          "coefficient": 0.5
+        },
+        {
+          "channel": 1,
+          "coefficient": 0.5
+        },
+        {
+          "channel": 2,
+          "coefficient": -0.5
+        },
+        {
+          "channel": 3,
+          "coefficient": -0.5
+        }
+      ],
+      "position_readout": false,
+      "decode_tau_s": 0.02,
+      "conduction_delay_s": 0.006
+    },
+    {
+      "name": "tail_04",
+      "joint": "tail_04",
+      "control_range": [
+        -1.0,
+        1.0
+      ],
+      "effort_range": [
+        -0.0016799999999999999,
+        0.0016799999999999999
+      ],
+      "gear": [
+        0.0016799999999999999,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0
+      ],
+      "neutral": 0,
+      "fault": "zero-active-effort",
+      "encoding": "ciona-tadpole-v1",
+      "readout": [
+        {
+          "channel": 0,
+          "coefficient": 0.5
+        },
+        {
+          "channel": 1,
+          "coefficient": 0.5
+        },
+        {
+          "channel": 2,
+          "coefficient": -0.5
+        },
+        {
+          "channel": 3,
+          "coefficient": -0.5
+        }
+      ],
+      "position_readout": false,
+      "decode_tau_s": 0.02,
+      "conduction_delay_s": 0.008
+    },
+    {
+      "name": "tail_05",
+      "joint": "tail_05",
+      "control_range": [
+        -1.0,
+        1.0
+      ],
+      "effort_range": [
+        -0.0014399999999999999,
+        0.0014399999999999999
+      ],
+      "gear": [
+        0.0014399999999999999,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0
+      ],
+      "neutral": 0,
+      "fault": "zero-active-effort",
+      "encoding": "ciona-tadpole-v1",
+      "readout": [
+        {
+          "channel": 0,
+          "coefficient": 0.5
+        },
+        {
+          "channel": 1,
+          "coefficient": 0.5
+        },
+        {
+          "channel": 2,
+          "coefficient": -0.5
+        },
+        {
+          "channel": 3,
+          "coefficient": -0.5
+        }
+      ],
+      "position_readout": false,
+      "decode_tau_s": 0.02,
+      "conduction_delay_s": 0.01
+    },
+    {
+      "name": "tail_06",
+      "joint": "tail_06",
+      "control_range": [
+        -1.0,
+        1.0
+      ],
+      "effort_range": [
+        -0.0012,
+        0.0012
+      ],
+      "gear": [
+        0.0012,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0
+      ],
+      "neutral": 0,
+      "fault": "zero-active-effort",
+      "encoding": "ciona-tadpole-v1",
+      "readout": [
+        {
+          "channel": 0,
+          "coefficient": 0.5
+        },
+        {
+          "channel": 1,
+          "coefficient": 0.5
+        },
+        {
+          "channel": 2,
+          "coefficient": -0.5
+        },
+        {
+          "channel": 3,
+          "coefficient": -0.5
+        }
+      ],
+      "position_readout": false,
+      "decode_tau_s": 0.02,
+      "conduction_delay_s": 0.012
+    },
+    {
+      "name": "tail_07",
+      "joint": "tail_07",
+      "control_range": [
+        -1.0,
+        1.0
+      ],
+      "effort_range": [
+        -0.0009599999999999999,
+        0.0009599999999999999
+      ],
+      "gear": [
+        0.0009599999999999999,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0
+      ],
+      "neutral": 0,
+      "fault": "zero-active-effort",
+      "encoding": "ciona-tadpole-v1",
+      "readout": [
+        {
+          "channel": 0,
+          "coefficient": 0.5
+        },
+        {
+          "channel": 1,
+          "coefficient": 0.5
+        },
+        {
+          "channel": 2,
+          "coefficient": -0.5
+        },
+        {
+          "channel": 3,
+          "coefficient": -0.5
+        }
+      ],
+      "position_readout": false,
+      "decode_tau_s": 0.02,
+      "conduction_delay_s": 0.014
+    }
+  ],
+  "native_mjcf_sha256": "cb6aaf60c953ff5f128e17f049af33b57d2384fd8bd14de2bf97486c75c243dc",
+  "source_licence": "repository-original",
+  "assumptions": "scripts/embodiment_ciona.py (module docstring)",
+  "timestep_s": 0.002,
+  "scale": 50.0,
+  "body_length_m": 0.051000000000000004,
+  "total_mass_kg": 0.000876622160076062,
+  "scene": {
+    "version": "ciona-tadpole-v1",
+    "habitat_id": "water-column",
+    "title": "Sea-water column with a directional lamp",
+    "half_extent_m": 0.2,
+    "substrate": [
+      0.62,
+      0.66,
+      0.64
+    ],
+    "objects": [],
+    "cues": [
+      "directional light",
+      "gravity",
+      "touch",
+      "depth"
+    ],
+    "scientific_status": "engineering water column under Reynolds-similar scaling (lengths x50, viscosity x2500); MuJoCo ellipsoid fluid model (not CFD); ideal light and gravity transducers",
+    "spawn_m": [
+      0.0,
+      0.0,
+      0.2
+    ],
+    "light": {
+      "version": "point-lamp-v1",
+      "position_m": [
+        0.25,
+        0.0,
+        0.2
+      ],
+      "intensity": 1.0,
+      "ambient": 0.15,
+      "schedule": []
+    },
+    "water": {
+      "surface_z_m": 0.4,
+      "density_kg_m3": 1025.0,
+      "viscosity_pa_s": 2.675,
+      "scale": 50.0
+    }
+  },
+  "bodies": [
+    {
+      "name": "trunk",
+      "parent": 0,
+      "position": [
+        0.0,
+        0.0,
+        0.2
+      ],
+      "quaternion_wxyz": [
+        1.0,
+        0.0,
+        0.0,
+        0.0
+      ],
+      "world_position": [
+        0.0,
+        0.0,
+        0.2
+      ],
+      "mass_kg": 0.0007009678608322226,
+      "com_m": [
+        0.0,
+        0.0,
+        -0.0005
+      ],
+      "diagonal_inertia_kgm2": [
+        6.037085701417518e-09,
+        1.1390727738523618e-08,
+        1.0418134831618909e-08
+      ]
+    },
+    {
+      "name": "tail_seg_00",
+      "parent": 1,
+      "position": [
+        -0.0075,
+        0.0,
+        0.0
+      ],
+      "quaternion_wxyz": [
+        1.0,
+        0.0,
+        0.0,
+        0.0
+      ],
+      "world_position": [
+        -0.0075,
+        0.0,
+        0.2
+      ],
+      "mass_kg": 3.7110063220529434e-05,
+      "com_m": [
+        -0.0022500000000000003,
+        0.0,
+        0.0
+      ],
+      "diagonal_inertia_kgm2": [
+        7.839500855336843e-11,
+        1.0437205280773904e-10,
+        4.9170833767201507e-11
+      ]
+    },
+    {
+      "name": "tail_seg_01",
+      "parent": 2,
+      "position": [
+        -0.0045000000000000005,
+        0.0,
+        0.0
+      ],
+      "quaternion_wxyz": [
+        1.0,
+        0.0,
+        0.0,
+        0.0
+      ],
+      "world_position": [
+        -0.012,
+        0.0,
+        0.2
+      ],
+      "mass_kg": 3.20736974977433e-05,
+      "com_m": [
+        -0.0022500000000000003,
+        0.0,
+        0.0
+      ],
+      "diagonal_inertia_kgm2": [
+        5.742173699978637e-11,
+        8.098608618180185e-11,
+        4.13848882509147e-11
+      ]
+    },
+    {
+      "name": "tail_seg_02",
+      "parent": 3,
+      "position": [
+        -0.0045000000000000005,
+        0.0,
+        0.0
+      ],
+      "quaternion_wxyz": [
+        1.0,
+        0.0,
+        0.0,
+        0.0
+      ],
+      "world_position": [
+        -0.0165,
+        0.0,
+        0.2
+      ],
+      "mass_kg": 2.7390760948486013e-05,
+      "com_m": [
+        -0.0022500000000000003,
+        0.0,
+        0.0
+      ],
+      "diagonal_inertia_kgm2": [
+        4.095338008139708e-11,
+        6.197159664594962e-11,
+        3.444807435613165e-11
+      ]
+    },
+    {
+      "name": "tail_seg_03",
+      "parent": 4,
+      "position": [
+        -0.0045000000000000005,
+        0.0,
+        0.0
+      ],
+      "quaternion_wxyz": [
+        1.0,
+        0.0,
+        0.0,
+        0.0
+      ],
+      "world_position": [
+        -0.021,
+        0.0,
+        0.2
+      ],
+      "mass_kg": 2.3061253572757577e-05,
+      "com_m": [
+        -0.0022500000000000003,
+        0.0,
+        0.0
+      ],
+      "diagonal_inertia_kgm2": [
+        2.8297099409429585e-11,
+        4.66990384848341e-11,
+        2.8297099409429585e-11
+      ]
+    },
+    {
+      "name": "tail_seg_04",
+      "parent": 5,
+      "position": [
+        -0.0045000000000000005,
+        0.0,
+        0.0
+      ],
+      "quaternion_wxyz": [
+        1.0,
+        0.0,
+        0.0,
+        0.0
+      ],
+      "world_position": [
+        -0.025500000000000002,
+        0.0,
+        0.2
+      ],
+      "mass_kg": 1.9085175370557998e-05,
+      "com_m": [
+        -0.0022500000000000003,
+        0.0,
+        0.0
+      ],
+      "diagonal_inertia_kgm2": [
+        1.881739867530782e-11,
+        3.459188035913637e-11,
+        2.2872998441551402e-11
+      ]
+    },
+    {
+      "name": "tail_seg_05",
+      "parent": 6,
+      "position": [
+        -0.0045000000000000005,
+        0.0,
+        0.0
+      ],
+      "quaternion_wxyz": [
+        1.0,
+        0.0,
+        0.0,
+        0.0
+      ],
+      "world_position": [
+        -0.030000000000000002,
+        0.0,
+        0.2
+      ],
+      "mass_kg": 1.5462526341887262e-05,
+      "com_m": [
+        -0.0022500000000000003,
+        0.0,
+        0.0
+      ],
+      "diagonal_inertia_kgm2": [
+        1.1936123650650727e-11,
+        2.5126605305566803e-11,
+        1.8121134187405636e-11
+      ]
+    },
+    {
+      "name": "tail_seg_06",
+      "parent": 7,
+      "position": [
+        -0.0045000000000000005,
+        0.0,
+        0.0
+      ],
+      "quaternion_wxyz": [
+        1.0,
+        0.0,
+        0.0,
+        0.0
+      ],
+      "world_position": [
+        -0.0345,
+        0.0,
+        0.2
+      ],
+      "mass_kg": 1.2193306486745388e-05,
+      "com_m": [
+        -0.0022500000000000003,
+        0.0,
+        0.0
+      ],
+      "diagonal_inertia_kgm2": [
+        7.13246218727224e-12,
+        1.7832710736865132e-11,
+        1.3991197086066522e-11
+      ]
+    },
+    {
+      "name": "tail_seg_07",
+      "parent": 8,
+      "position": [
+        -0.0045000000000000005,
+        0.0,
+        0.0
+      ],
+      "quaternion_wxyz": [
+        1.0,
+        0.0,
+        0.0,
+        0.0
+      ],
+      "world_position": [
+        -0.03900000000000001,
+        0.0,
+        0.2
+      ],
+      "mass_kg": 9.27751580513236e-06,
+      "com_m": [
+        -0.0022500000000000003,
+        0.0,
+        0.0
+      ],
+      "diagonal_inertia_kgm2": [
+        3.942944217181255e-12,
+        1.2292708441800381e-11,
+        1.0437205280773906e-11
+      ]
+    }
+  ],
+  "joints": [
+    {
+      "name": "root",
+      "body": 1,
+      "type": 0,
+      "position": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "axis": [
+        0.0,
+        0.0,
+        1.0
+      ],
+      "range": [
+        0.0,
+        0.0
+      ],
+      "limited": false,
+      "stiffness": 0.0
+    },
+    {
+      "name": "tail_00",
+      "body": 2,
+      "type": 3,
+      "position": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "axis": [
+        0.0,
+        0.0,
+        1.0
+      ],
+      "range": [
+        -0.9,
+        0.9
+      ],
+      "limited": true,
+      "stiffness": 0.002
+    },
+    {
+      "name": "tail_01",
+      "body": 3,
+      "type": 3,
+      "position": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "axis": [
+        0.0,
+        0.0,
+        1.0
+      ],
+      "range": [
+        -0.9,
+        0.9
+      ],
+      "limited": true,
+      "stiffness": 0.002
+    },
+    {
+      "name": "tail_02",
+      "body": 4,
+      "type": 3,
+      "position": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "axis": [
+        0.0,
+        0.0,
+        1.0
+      ],
+      "range": [
+        -0.9,
+        0.9
+      ],
+      "limited": true,
+      "stiffness": 0.002
+    },
+    {
+      "name": "tail_03",
+      "body": 5,
+      "type": 3,
+      "position": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "axis": [
+        0.0,
+        0.0,
+        1.0
+      ],
+      "range": [
+        -0.9,
+        0.9
+      ],
+      "limited": true,
+      "stiffness": 0.002
+    },
+    {
+      "name": "tail_04",
+      "body": 6,
+      "type": 3,
+      "position": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "axis": [
+        0.0,
+        0.0,
+        1.0
+      ],
+      "range": [
+        -0.9,
+        0.9
+      ],
+      "limited": true,
+      "stiffness": 0.002
+    },
+    {
+      "name": "tail_05",
+      "body": 7,
+      "type": 3,
+      "position": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "axis": [
+        0.0,
+        0.0,
+        1.0
+      ],
+      "range": [
+        -0.9,
+        0.9
+      ],
+      "limited": true,
+      "stiffness": 0.002
+    },
+    {
+      "name": "tail_06",
+      "body": 8,
+      "type": 3,
+      "position": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "axis": [
+        0.0,
+        0.0,
+        1.0
+      ],
+      "range": [
+        -0.9,
+        0.9
+      ],
+      "limited": true,
+      "stiffness": 0.002
+    },
+    {
+      "name": "tail_07",
+      "body": 9,
+      "type": 3,
+      "position": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "axis": [
+        0.0,
+        0.0,
+        1.0
+      ],
+      "range": [
+        -0.9,
+        0.9
+      ],
+      "limited": true,
+      "stiffness": 0.002
+    }
+  ],
+  "geoms": [
+    {
+      "name": "ground",
+      "body": 0,
+      "type": 0,
+      "position": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "quaternion_wxyz": [
+        1.0,
+        0.0,
+        0.0,
+        0.0
+      ],
+      "half_size_m": [
+        10.0,
+        10.0,
+        0.1
+      ],
+      "rgba": [
+        0.30000001192092896,
+        0.3499999940395355,
+        0.30000001192092896,
+        1.0
+      ],
+      "collision": true
+    },
+    {
+      "name": "tank_wall_0",
+      "body": 0,
+      "type": 6,
+      "position": [
+        0.2,
+        0.0,
+        0.2
+      ],
+      "quaternion_wxyz": [
+        1.0,
+        0.0,
+        0.0,
+        0.0
+      ],
+      "half_size_m": [
+        0.004,
+        0.2,
+        0.2
+      ],
+      "rgba": [
+        0.699999988079071,
+        0.8500000238418579,
+        0.8999999761581421,
+        0.11999999731779099
+      ],
+      "collision": true
+    },
+    {
+      "name": "tank_wall_1",
+      "body": 0,
+      "type": 6,
+      "position": [
+        -0.2,
+        0.0,
+        0.2
+      ],
+      "quaternion_wxyz": [
+        1.0,
+        0.0,
+        0.0,
+        0.0
+      ],
+      "half_size_m": [
+        0.004,
+        0.2,
+        0.2
+      ],
+      "rgba": [
+        0.699999988079071,
+        0.8500000238418579,
+        0.8999999761581421,
+        0.11999999731779099
+      ],
+      "collision": true
+    },
+    {
+      "name": "tank_wall_2",
+      "body": 0,
+      "type": 6,
+      "position": [
+        0.0,
+        0.2,
+        0.2
+      ],
+      "quaternion_wxyz": [
+        1.0,
+        0.0,
+        0.0,
+        0.0
+      ],
+      "half_size_m": [
+        0.2,
+        0.004,
+        0.2
+      ],
+      "rgba": [
+        0.699999988079071,
+        0.8500000238418579,
+        0.8999999761581421,
+        0.11999999731779099
+      ],
+      "collision": true
+    },
+    {
+      "name": "tank_wall_3",
+      "body": 0,
+      "type": 6,
+      "position": [
+        0.0,
+        -0.2,
+        0.2
+      ],
+      "quaternion_wxyz": [
+        1.0,
+        0.0,
+        0.0,
+        0.0
+      ],
+      "half_size_m": [
+        0.2,
+        0.004,
+        0.2
+      ],
+      "rgba": [
+        0.699999988079071,
+        0.8500000238418579,
+        0.8999999761581421,
+        0.11999999731779099
+      ],
+      "collision": true
+    },
+    {
+      "name": "tank_water",
+      "body": 0,
+      "type": 6,
+      "position": [
+        0.0,
+        0.0,
+        0.2
+      ],
+      "quaternion_wxyz": [
+        1.0,
+        0.0,
+        0.0,
+        0.0
+      ],
+      "half_size_m": [
+        0.2,
+        0.2,
+        0.2
+      ],
+      "rgba": [
+        0.3499999940395355,
+        0.550000011920929,
+        0.6499999761581421,
+        0.05999999865889549
+      ],
+      "collision": false
+    },
+    {
+      "name": "lamp",
+      "body": 0,
+      "type": 5,
+      "position": [
+        0.25,
+        0.0,
+        0.2
+      ],
+      "quaternion_wxyz": [
+        0.7071067811865476,
+        0.0,
+        0.7071067811865475,
+        0.0
+      ],
+      "half_size_m": [
+        0.08,
+        0.01,
+        0.0
+      ],
+      "rgba": [
+        1.0,
+        0.9800000190734863,
+        0.8500000238418579,
+        1.0
+      ],
+      "collision": false
+    },
+    {
+      "name": "trunk_collision",
+      "body": 1,
+      "type": 4,
+      "position": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "quaternion_wxyz": [
+        1.0,
+        0.0,
+        0.0,
+        0.0
+      ],
+      "half_size_m": [
+        0.0075,
+        0.00425,
+        0.005
+      ],
+      "rgba": [
+        0.8199999928474426,
+        0.7799999713897705,
+        0.6200000047683716,
+        0.8999999761581421
+      ],
+      "collision": true
+    },
+    {
+      "name": "papilla_0",
+      "body": 1,
+      "type": 2,
+      "position": [
+        0.007124999999999999,
+        0.0,
+        0.0022500000000000003
+      ],
+      "quaternion_wxyz": [
+        1.0,
+        0.0,
+        0.0,
+        0.0
+      ],
+      "half_size_m": [
+        0.00051,
+        0.0,
+        0.0
+      ],
+      "rgba": [
+        0.8600000143051147,
+        0.8399999737739563,
+        0.7200000286102295,
+        0.550000011920929
+      ],
+      "collision": false
+    },
+    {
+      "name": "papilla_1",
+      "body": 1,
+      "type": 2,
+      "position": [
+        0.007124999999999999,
+        0.0017000000000000001,
+        -0.0015
+      ],
+      "quaternion_wxyz": [
+        1.0,
+        0.0,
+        0.0,
+        0.0
+      ],
+      "half_size_m": [
+        0.00051,
+        0.0,
+        0.0
+      ],
+      "rgba": [
+        0.8600000143051147,
+        0.8399999737739563,
+        0.7200000286102295,
+        0.550000011920929
+      ],
+      "collision": false
+    },
+    {
+      "name": "papilla_2",
+      "body": 1,
+      "type": 2,
+      "position": [
+        0.007124999999999999,
+        -0.0017000000000000001,
+        -0.0015
+      ],
+      "quaternion_wxyz": [
+        1.0,
+        0.0,
+        0.0,
+        0.0
+      ],
+      "half_size_m": [
+        0.00051,
+        0.0,
+        0.0
+      ],
+      "rgba": [
+        0.8600000143051147,
+        0.8399999737739563,
+        0.7200000286102295,
+        0.550000011920929
+      ],
+      "collision": false
+    },
+    {
+      "name": "otolith",
+      "body": 1,
+      "type": 2,
+      "position": [
+        -0.001125,
+        0.0006375,
+        0.00025
+      ],
+      "quaternion_wxyz": [
+        1.0,
+        0.0,
+        0.0,
+        0.0
+      ],
+      "half_size_m": [
+        0.00051,
+        0.0,
+        0.0
+      ],
+      "rgba": [
+        0.05000000074505806,
+        0.03999999910593033,
+        0.029999999329447746,
+        1.0
+      ],
+      "collision": false
+    },
+    {
+      "name": "ocellus",
+      "body": 1,
+      "type": 2,
+      "position": [
+        -0.0026249999999999997,
+        -0.001275,
+        0.0017499999999999998
+      ],
+      "quaternion_wxyz": [
+        1.0,
+        0.0,
+        0.0,
+        0.0
+      ],
+      "half_size_m": [
+        0.0006375,
+        0.0,
+        0.0
+      ],
+      "rgba": [
+        0.05000000074505806,
+        0.03999999910593033,
+        0.029999999329447746,
+        1.0
+      ],
+      "collision": false
+    },
+    {
+      "name": "tail_seg_00_collision",
+      "body": 2,
+      "type": 4,
+      "position": [
+        -0.0022500000000000003,
+        0.0,
+        0.0
+      ],
+      "quaternion_wxyz": [
+        0.9982005399352042,
+        0.059964006479444595,
+        0.0,
+        0.0
+      ],
+      "half_size_m": [
+        0.0022500000000000003,
+        0.00125,
+        0.003
+      ],
+      "rgba": [
+        0.8600000143051147,
+        0.8399999737739563,
+        0.7200000286102295,
+        0.550000011920929
+      ],
+      "collision": true
+    },
+    {
+      "name": "tail_seg_01_collision",
+      "body": 3,
+      "type": 4,
+      "position": [
+        -0.0022500000000000003,
+        0.0,
+        0.0
+      ],
+      "quaternion_wxyz": [
+        0.9982005399352042,
+        0.059964006479444595,
+        0.0,
+        0.0
+      ],
+      "half_size_m": [
+        0.0022500000000000003,
+        0.0011785714285714286,
+        0.0027500000000000003
+      ],
+      "rgba": [
+        0.8600000143051147,
+        0.8399999737739563,
+        0.7200000286102295,
+        0.550000011920929
+      ],
+      "collision": true
+    },
+    {
+      "name": "tail_seg_02_collision",
+      "body": 4,
+      "type": 4,
+      "position": [
+        -0.0022500000000000003,
+        0.0,
+        0.0
+      ],
+      "quaternion_wxyz": [
+        0.9982005399352042,
+        0.059964006479444595,
+        0.0,
+        0.0
+      ],
+      "half_size_m": [
+        0.0022500000000000003,
+        0.001107142857142857,
+        0.0025
+      ],
+      "rgba": [
+        0.8600000143051147,
+        0.8399999737739563,
+        0.7200000286102295,
+        0.550000011920929
+      ],
+      "collision": true
+    },
+    {
+      "name": "tail_seg_03_collision",
+      "body": 5,
+      "type": 4,
+      "position": [
+        -0.0022500000000000003,
+        0.0,
+        0.0
+      ],
+      "quaternion_wxyz": [
+        0.9982005399352042,
+        0.059964006479444595,
+        0.0,
+        0.0
+      ],
+      "half_size_m": [
+        0.0022500000000000003,
+        0.0010357142857142856,
+        0.0022500000000000003
+      ],
+      "rgba": [
+        0.8600000143051147,
+        0.8399999737739563,
+        0.7200000286102295,
+        0.550000011920929
+      ],
+      "collision": true
+    },
+    {
+      "name": "tail_seg_04_collision",
+      "body": 6,
+      "type": 4,
+      "position": [
+        -0.0022500000000000003,
+        0.0,
+        0.0
+      ],
+      "quaternion_wxyz": [
+        0.9982005399352042,
+        0.059964006479444595,
+        0.0,
+        0.0
+      ],
+      "half_size_m": [
+        0.0022500000000000003,
+        0.0009642857142857144,
+        0.002
+      ],
+      "rgba": [
+        0.8600000143051147,
+        0.8399999737739563,
+        0.7200000286102295,
+        0.550000011920929
+      ],
+      "collision": true
+    },
+    {
+      "name": "tail_seg_05_collision",
+      "body": 7,
+      "type": 4,
+      "position": [
+        -0.0022500000000000003,
+        0.0,
+        0.0
+      ],
+      "quaternion_wxyz": [
+        0.9982005399352042,
+        0.059964006479444595,
+        0.0,
+        0.0
+      ],
+      "half_size_m": [
+        0.0022500000000000003,
+        0.0008928571428571427,
+        0.0017500000000000003
+      ],
+      "rgba": [
+        0.8600000143051147,
+        0.8399999737739563,
+        0.7200000286102295,
+        0.550000011920929
+      ],
+      "collision": true
+    },
+    {
+      "name": "tail_seg_06_collision",
+      "body": 8,
+      "type": 4,
+      "position": [
+        -0.0022500000000000003,
+        0.0,
+        0.0
+      ],
+      "quaternion_wxyz": [
+        0.9982005399352042,
+        0.059964006479444595,
+        0.0,
+        0.0
+      ],
+      "half_size_m": [
+        0.0022500000000000003,
+        0.0008214285714285715,
+        0.0015000000000000002
+      ],
+      "rgba": [
+        0.8600000143051147,
+        0.8399999737739563,
+        0.7200000286102295,
+        0.550000011920929
+      ],
+      "collision": true
+    },
+    {
+      "name": "tail_seg_07_collision",
+      "body": 9,
+      "type": 4,
+      "position": [
+        -0.0022500000000000003,
+        0.0,
+        0.0
+      ],
+      "quaternion_wxyz": [
+        0.9982005399352042,
+        0.059964006479444595,
+        0.0,
+        0.0
+      ],
+      "half_size_m": [
+        0.0022500000000000003,
+        0.00075,
+        0.0012500000000000002
+      ],
+      "rgba": [
+        0.8600000143051147,
+        0.8399999737739563,
+        0.7200000286102295,
+        0.550000011920929
+      ],
+      "collision": true
+    }
+  ],
+  "constraints": [],
+  "digest": "21c6a228442db3af2fe70dbb2fccfa4e48f2a73ebc16877c822177ce72d3c4ac"
+}

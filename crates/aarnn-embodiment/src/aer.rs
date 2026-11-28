@@ -80,6 +80,51 @@ pub struct Sensor {
     /// the anterior half, PLM the posterior half); any of them counts.
     #[serde(default)]
     pub bodies: Option<Vec<String>>,
+    /// `legacy-light` mode `off`: adaptation time constant (s) of the
+    /// dimming (OFF-transient) detector.
+    #[serde(default)]
+    pub tau_s: Option<f64>,
+}
+/// Scene light of a `legacy-light` receptor (`point-lamp-v1`): a point lamp
+/// whose intensity follows a piecewise-constant schedule, plus a diffuse
+/// fraction of that intensity reaching every receptor regardless of
+/// direction. Ideal optics: no occlusion, no water attenuation.
+#[derive(Debug, Clone, Deserialize)]
+pub struct LightSource {
+    pub version: String,
+    pub position_m: [f64; 3],
+    pub intensity: f64,
+    #[serde(default)]
+    pub ambient: f64,
+    /// `[time_s, intensity]` changes in ascending time order.
+    #[serde(default)]
+    pub schedule: Vec<[f64; 2]>,
+}
+impl LightSource {
+    /// Lamp intensity at simulation time `t` (s).
+    pub fn intensity_at(&self, t: f64) -> f64 {
+        let mut v = self.intensity;
+        for &[at, value] in &self.schedule {
+            if t >= at {
+                v = value;
+            }
+        }
+        v.max(0.0)
+    }
+    /// Irradiance in [0, 1] at a receptor at `point` with acceptance `axis`
+    /// (unit, world frame) and half-angle `half_angle` (rad):
+    /// `I(t) (ambient + (1 - ambient) shade)`, shade falling linearly in
+    /// cos(angle) from 1 on the axis to 0 at the cone edge.
+    pub fn irradiance(&self, point: [f64; 3], axis: [f64; 3], half_angle: f64, t: f64) -> f64 {
+        let d: [f64; 3] = std::array::from_fn(|i| self.position_m[i] - point[i]);
+        let n = d.iter().map(|x| x * x).sum::<f64>().sqrt().max(1e-12);
+        let a = axis.iter().map(|x| x * x).sum::<f64>().sqrt().max(1e-12);
+        let cos = (0..3).map(|i| d[i] / n * axis[i] / a).sum::<f64>();
+        let edge = half_angle.clamp(1e-3, std::f64::consts::PI).cos();
+        let shade = ((cos - edge) / (1.0 - edge).max(1e-9)).clamp(0.0, 1.0);
+        let ambient = self.ambient.clamp(0.0, 1.0);
+        (self.intensity_at(t) * (ambient + (1.0 - ambient) * shade)).clamp(0.0, 1.0)
+    }
 }
 #[derive(Debug, Clone, Deserialize)]
 pub struct Io {
@@ -168,6 +213,9 @@ pub struct Scene {
     /// caretaker that presents food or docks the body in early life.
     #[serde(default)]
     pub needs: Option<Needs>,
+    /// Point lamp of `legacy-light` receptors (Ciona ocellus).
+    #[serde(default)]
+    pub light: Option<LightSource>,
 }
 /// Energy needs of a body (`needs-v1`, engineering proxy). The store holds
 /// `basal_w_per_kg x total mass x endurance_s` and drains at the basal rate
@@ -756,6 +804,40 @@ impl Drop for Client {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn point_lamp_schedule_cone_and_ambient() {
+        let lamp = LightSource {
+            version: "point-lamp-v1".into(),
+            position_m: [1., 0., 0.],
+            intensity: 1.,
+            ambient: 0.2,
+            schedule: vec![[2., 0.5], [3., 0.]],
+        };
+        assert_eq!(lamp.intensity_at(0.), 1.);
+        assert_eq!(lamp.intensity_at(2.5), 0.5);
+        assert_eq!(lamp.intensity_at(9.), 0.);
+        let half = std::f64::consts::FRAC_PI_2;
+        // On axis: full; behind the receptor: ambient only; dimmed lamp scales both.
+        assert!((lamp.irradiance([0.; 3], [1., 0., 0.], half, 0.) - 1.).abs() < 1e-12);
+        assert!((lamp.irradiance([0.; 3], [-1., 0., 0.], half, 0.) - 0.2).abs() < 1e-12);
+        assert!((lamp.irradiance([0.; 3], [1., 0., 0.], half, 2.5) - 0.5).abs() < 1e-12);
+        // Half-way off axis inside a 90 degree cone: linear in cos.
+        let a = [1., 1., 0.];
+        let cos = 1. / 2f64.sqrt();
+        let expected = 0.2 + 0.8 * cos;
+        assert!((lamp.irradiance([0.; 3], a, half, 0.) - expected).abs() < 1e-12);
+        let ciona = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../sim/content/embodiments/generated/ciona_tadpole.json");
+        let model: Model = serde_json::from_slice(&std::fs::read(ciona).unwrap()).unwrap();
+        assert!(model.scene.unwrap().light.is_some());
+        assert!(
+            model
+                .io
+                .sensors
+                .iter()
+                .any(|s| s.kind == "legacy-light" && s.tau_s.is_some())
+        );
+    }
     #[test]
     fn a_network_binds_exactly_its_own_named_channels() {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
