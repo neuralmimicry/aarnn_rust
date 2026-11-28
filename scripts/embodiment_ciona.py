@@ -57,8 +57,12 @@ transducer order; ``neural_sensory_names`` binds them):
   activity (ciliary photoreceptors hyperpolarise to light), PR-II (dimming
   circuit) an OFF transient of ambient light, PR-III sustained darkness;
 * otolith antenna cells Ant1/Ant2 (``legacy-gravity``): the gravity
-  direction in trunk axes projected on a ventral (Ant1) and a ventral-right
-  (Ant2) axis;
+  direction in trunk axes projected on each cell's axis (``ANTENNA_AXES``).
+  The otolith rests on both cells' processes; a cell is pressed when the
+  otolith's weight shifts toward it. The axes point from the otolith
+  towards each soma (Figure 3: Ant1 ventral midline, Z 2.1 um; Ant2
+  ventral right, Z 13.9 um, i.e. 12 um posterior), so pitch (head up or
+  down) and roll (left or right) both change the two readings;
 * coronet cells (``legacy-depth``): water depth (hydrostatic pressure, the
   function once proposed for them; Ryan et al. 2016);
 * epidermal touch neurons (``legacy-contact`` regions): RTENs on the rostral
@@ -103,6 +107,13 @@ CONDUCTION_DELAY_S = 0.002
 TANK_HALF = 0.20
 SPAWN = (0.0, 0.0, 0.20)
 OUTPUTS = ('mul', 'mulm', 'mur', 'murm')
+# Otolith receptor axes (trunk frame: x anterior, y left, z dorsal), unit:
+# Ant1 ventral and anterior (35 degrees), Ant2 ventral, right and posterior.
+ANTENNA_AXES = {
+    'Ant1': [round(math.sin(math.radians(35)), 6), 0.0, round(-math.cos(math.radians(35)), 6)],
+    'Ant2': [round(-math.sin(math.radians(35)), 6), round(-math.cos(math.radians(35)) * math.sqrt(.5), 6),
+             round(-math.cos(math.radians(35)) * math.sqrt(.5), 6)],
+}
 
 SKIN = [.86, .84, .72, .55]
 TRUNK_RGBA = [.82, .78, .62, .9]
@@ -251,7 +262,7 @@ def sensors(receptors):
             add(c, 'legacy-light', 'trunk', position_m=_v(ocellus), direction=[0., 0., -1.],
                 angle_rad=math.radians(170), mode='dark')
         elif cls == 'Ant':
-            axis = [0., 0., -1.] if c['id'] == 'Ant1' else [0., -math.sqrt(.5), -math.sqrt(.5)]
+            axis = ANTENNA_AXES[c['id']]
             add(c, 'legacy-gravity', 'trunk', direction=_v(axis))
         elif cls == 'Cor':
             add(c, 'legacy-depth', 'trunk')

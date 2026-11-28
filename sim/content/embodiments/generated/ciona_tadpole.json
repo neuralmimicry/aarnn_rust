@@ -8,7 +8,7 @@
   "exact_replica": "designed body; not a measured animal",
   "controller_transfer": "ciona-tadpole-v1; Ryan et al. 2016 connectome network; native MuJoCo engineering body, calibration unvalidated",
   "source": "scripts/embodiment_ciona.py:build",
-  "source_digest": "f5542db9d449439f97d8a8a1ce09a3e3f14a8943526a7804a210b8a1e303fee1",
+  "source_digest": "b0ab3a8625a7fb37601a8551e489be4d3f67da1a6563663e9054725fc2792a58",
   "policy_digest": "35a2dbc6477ae9308c4f5eae4d09ccffc2f7aadce2cb54ce29018d63e43b9e2f",
   "io": {
     "schema_version": 1,
@@ -1036,9 +1036,9 @@
         "cell_class": "Ant",
         "side": "M",
         "direction": [
+          0.573576,
           0.0,
-          0.0,
-          -1.0
+          -0.819152
         ]
       },
       {
@@ -1056,9 +1056,9 @@
         "cell_class": "Ant",
         "side": "R",
         "direction": [
-          0.0,
-          -0.707107,
-          -0.707107
+          -0.573576,
+          -0.579228,
+          -0.579228
         ]
       },
       {
@@ -2162,7 +2162,7 @@
       "mur",
       "murm"
     ],
-    "digest": "66ee9e8bf6b8373229ef613cc79814c6a6dfc6464e1c00469b2c0fc477eb979a"
+    "digest": "5f7ae018f83edf71fa4e590f5d3f63286fdedd264c612e0d6e3622261a8ee97f"
   },
   "actuators": [
     {
@@ -3629,5 +3629,5 @@
     }
   ],
   "constraints": [],
-  "digest": "21c6a228442db3af2fe70dbb2fccfa4e48f2a73ebc16877c822177ce72d3c4ac"
+  "digest": "887942c7c4d181845b3d15204b8d8f11036ecb729dc4d7f6b9e9370643450c8c"
 }

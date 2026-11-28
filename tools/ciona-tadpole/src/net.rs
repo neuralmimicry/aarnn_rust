@@ -175,3 +175,31 @@ pub fn beats(l: &[f64], r: &[f64], dt_ms: f64) -> Beats {
         active_fraction: active as f64 / n as f64,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn wave(hz: f64, phase: f64, n: usize) -> Vec<f64> {
+        (0..n)
+            .map(|i| 0.5 + 0.5 * (std::f64::consts::TAU * hz * i as f64 * 0.002 + phase).sin())
+            .collect()
+    }
+
+    #[test]
+    fn beats_measure_alternation_and_frequency() {
+        let n = 1000; // 2 s of 2 ms frames
+        let l = wave(10.0, 0.0, n);
+        let anti = beats(&l, &wave(10.0, std::f64::consts::PI, n), 2.0);
+        assert!(anti.antiphase > 0.99, "{anti:?}");
+        assert!((anti.beat_hz - 10.0).abs() < 0.6, "{anti:?}");
+        let sync = beats(&l, &l, 2.0);
+        assert!(sync.antiphase < -0.99);
+        assert_eq!(sync.beat_hz, 0.0, "identical sides never cross");
+        let silent = beats(&vec![0.0; n], &vec![0.0; n], 2.0);
+        assert_eq!(
+            (silent.beat_hz, silent.active_fraction, silent.antiphase),
+            (0.0, 0.0, 0.0)
+        );
+    }
+}

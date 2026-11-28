@@ -16,7 +16,7 @@
 //! | shadow | shadow response | activity ratio after/before dimming (25 % + 0.1), beat frequency after (25 % + 1 Hz) |
 //! | phototaxis | light orientation | mean heading toward the lamp, second half (+-0.2); approach (25 % + 0.2 BL) |
 //! | gravity-up / gravity-down | gravitaxis | vertical displacement (25 % + 0.2 BL), mean up-heading, second half (+-0.2) |
-//! | touch-trunk / touch-tail | touch response | latency (+-20 ms, both or neither respond), path in the 1 s after touch (25 % + 0.1 BL) |
+//! | touch-trunk / touch-tail | touch response | response latency (+-20 ms; both or neither respond), path in the 1 s after touch (25 % + 0.1 BL) |
 //!
 //! These are output-equivalence criteria for a simulated body, as in the
 //! explorer's open-loop contract; they make no claim about larval behaviour.

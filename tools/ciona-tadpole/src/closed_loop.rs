@@ -420,10 +420,20 @@ pub fn run(o: &Options) -> Result<Value, String> {
         let after = &activity[k..k + w];
         let lb = net::beats(&left[k - w..k], &right[k - w..k], frame_s * 1000.0);
         let la = net::beats(&left[k..k + w], &right[k..k + w], frame_s * 1000.0);
-        // Latency: first frame after the event whose |L - R| exceeds 0.1.
-        let latency = (k..n)
-            .find(|&i| (left[i] - right[i]).abs() > 0.1)
-            .map(|i| (i - k) as f64 * frame_s * 1000.0);
+        // Response latency: end of the first 20 ms window (sliding by one
+        // frame, within 500 ms) whose mean activity exceeds the mean of the
+        // 20 ms windows of the second before the event by 2 SD (floor 0.05).
+        // None: no response.
+        let win = ((0.02 / frame_s).round() as usize).max(1);
+        let means: Vec<f64> = before.chunks(win).map(mean).collect();
+        let mu = mean(&means);
+        let sd = (means.iter().map(|x| (x - mu).powi(2)).sum::<f64>() / means.len().max(1) as f64)
+            .sqrt();
+        let level = mu + (2.0 * sd).max(0.05);
+        let horizon = ((0.5 / frame_s) as usize).min(n - k);
+        let latency = (0..horizon.saturating_sub(win))
+            .find(|&i| mean(&activity[k + i..k + i + win]) > level)
+            .map(|i| (i + win) as f64 * frame_s * 1000.0);
         let moved: f64 = pos[k..k + w]
             .windows(2)
             .map(|p| {
