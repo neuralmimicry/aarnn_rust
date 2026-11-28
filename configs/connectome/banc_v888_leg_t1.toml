@@ -1,0 +1,78 @@
+# SPDX-FileCopyrightText: masterkiga
+# SPDX-License-Identifier: MIT
+#
+# Licensed under the MIT License. See LICENSE in the project root.
+#
+# BANC v888 VNC leg-circuit extract, T1 (front legs, both sides), for the
+# connectome explorer (docs/connectome-explorer/banc-leg-extract.md).
+# Research use only. Every value here is a declared modelling choice, not a
+# biological constant; the expanded file is copied into the extract report
+# and the parameters that change weights are part of the assumption version.
+schema_version = 1
+name = "banc-v888-leg-t1"
+
+[dataset]
+name = "BANC"
+version = "v888 (CAVE materialisation 888; Harvard Dataverse publication version V3, doi:10.7910/DVN/7WTH1N; edge list simple_v3)"
+specimen = "adult female Drosophila melanogaster, brain and ventral nerve cord (one specimen)"
+coverage = "set by the converter"
+licence = "CC BY 4.0 (http://creativecommons.org/licenses/by/4.0), research use. Cite: Bates AS, Phelps JS, Kim M, Yang HH, ... Wilson RI, Lee W-CA (2026) Distributed control circuits across a brain-and-cord connectome. Nature 656:957-970, doi:10.1038/s41586-026-10735-w; and the dataset: Bates, Alexander S.; Phelps, Jasper S.; ...; Lee, Wei-Chung Allen, 2026, Publication version: Distributed control circuits across a brain-and-cord connectome, doi:10.7910/DVN/7WTH1N, Harvard Dataverse, V3"
+source_prefix = "qc01:/home/srv-archive/connectomes/banc_v888/"
+
+[selection]
+proofread_only = true
+legs = ["front_leg"]
+sides = ["left", "right"]
+motor_super_class = "motor"
+# Motor neurons are hidden cells so that direct descending -> motor and
+# sensory -> motor synapses are kept; each drives one output readout.
+motor_mode = "hidden-with-readout"
+readout_weight = 20.0
+
+[selection.hidden]
+premotor_super_classes = ["ventral_nerve_cord_intrinsic"]
+premotor_min_synapses = 5
+
+[selection.inputs]
+descending_super_class = "descending"
+descending_min_synapses = 5
+sensory_super_classes = ["sensory", "sensory_ascending"]
+sensory_functions = ["proprioception"]
+sensory_min_synapses = 5
+
+[edges]
+min_count = 5
+
+[signs]
+rule_set = "banc-nt-sign-v1"
+nt_source = "verified-then-predicted"
+acetylcholine = "excitatory"
+gaba = "inhibitory"
+# Assumption: glutamate is inhibitory in the fly CNS, mostly through GluCl.
+# Switch with `extract --glutamate excitatory|exclude` for an ensemble.
+glutamate = "inhibitory"
+glycine = "inhibitory"
+# Dopamine, serotonin, octopamine, tyramine, histamine and unknown: excluded.
+other = "exclude"
+min_nt_score = 0.0
+# Motor-neuron central outputs are not modelled (their transmitter
+# predictions are unreliable; most predict GABA, while the verified
+# transmitter of fly motor neurons is glutamate at the muscle).
+motor_outputs = "exclude"
+
+[dynamics]
+assumption_base = "banc888-leg-v1"
+scale = 0.25
+
+# One generic regular-spiking Izhikevich cell for every class: the
+# connectome gives no intrinsic properties. No tonic drive, adaptation,
+# dendritic nonlinearity, STP or homeostasis.
+[dynamics.default_bio]
+izh_preset = "RS"
+graded_enabled = false
+adaptive_threshold_enabled = false
+dendritic_active_enabled = false
+homeostasis_gain = 0.0
+nmda_ratio = 0.0
+stp_enabled = false
+tonic_current = 0.0
