@@ -442,7 +442,7 @@ fn t1_selection_roles_signs_and_drops() {
     // Dynamics declaration.
     let dy = &doc["dynamics"];
     assert_eq!(dy["weight_conversion"], "count-sign-scale");
-    assert_eq!(dy["scale"], 0.25);
+    assert_eq!(dy["scale"], config().dynamics.scale);
     assert!(
         dy["assumption_version"]
             .as_str()
@@ -595,12 +595,12 @@ fn explorer_importer_accepts_and_compiles_the_extract() {
     assert_eq!(topo.count(Role::Output), 2);
     // Exact large IDs survive the importer.
     assert!(topo.neurons.iter().any(|n| n.id == MN1));
-    // count x sign x scale: P2 -> MN1 = 5 x -1 x 0.25.
+    // count x sign x scale: P2 -> MN1 = 5 x -1 x scale.
     let w = topo
         .synapses
         .iter()
         .find(|s| s.id == format!("{P2}->{MN1}"))
         .unwrap()
         .weight;
-    assert!((w + 1.25).abs() < 1e-12);
+    assert!((w + 5.0 * config().dynamics.scale).abs() < 1e-12);
 }

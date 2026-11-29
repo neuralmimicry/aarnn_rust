@@ -1,0 +1,118 @@
+# BANC leg-circuit extract: first real-connectome GNAT reduction
+
+This ExecPlan is a living document maintained under `.agent/PLANS.md`.
+
+## Purpose and observable outcome
+
+Give the connectome explorer its first real connectome: a circuit-scale extract of the BANC v888 adult fly brain-and-nerve-cord connectome (the VNC leg circuit), converted by a Rust tool into `aarnn-explorer-sparse-v1`, imported, executed under an open-loop functional contract and reduced with the GNAT-guided search. The scientific point is the comparison with the designed 143-cell fly circuit, where the reduction removed 4 cells (−2.8 %): how much of a real wiring diagram can be removed while every motor output keeps its contract.
+
+Observable outcomes:
+
+- `aarnn-connectome-import extract` writes a sparse extract and a report from the BANC files, with exact u64 IDs, roles, cell types, transmitter-derived sign sources, measured positions, synapse counts, source checksums and declared dynamics.
+- `aarnn-connectome-import suite` writes the explorer task suite from a contract spec that names drivers by BANC cell type.
+- `aarnn-explorer import / baseline / analyse / optimise / validate` run on the extract; the counts of removed cells and synapses and the locked validation are recorded in `docs/connectome-explorer/banc-leg-extract.md`.
+
+Research use only. Not a claim about fly behaviour.
+
+## Specification authority and traceability
+
+- `docs/connectome-explorer/drosophila.md` section 2 ("Real connectome data") is the required procedure; `data-formats.md` defines the sparse interchange; `methods.md` and `functional-validation.md` define GNATs, contracts and claim boundaries.
+- The distributed-emulator specification (`docs/specifications/distributed-whole-brain-emulator-v1.1.md`) is not changed. The work touches no `INV-*` invariant: it is an offline import tool plus explorer runs on isolated worker copies. INV-016 (effects only from committed output) is not engaged: no actuator is driven.
+
+## Prerequisites and phase boundary
+
+- The explorer (`crates/aarnn-explorer`, merged in #44) is the execution and analysis path. Its legacy-runner backend is dense (about 8 bytes × H² per matrix), so the extract must stay at circuit scale.
+- Another agent is changing `crates/aarnn-explorer` execution internals (a sparse backend) and `docs/connectome-explorer/drosophila.md` on another branch. This plan avoids those files except where strictly necessary (see Decision Log).
+
+## Scope
+
+1. A Rust converter crate `crates/aarnn-connectome-import` (Arrow IPC / feather v2 reader, BANC model, selection, sign rules, sparse writer, contract generator) with tests.
+2. A configurable, recorded extract selection (`configs/connectome/banc_v888_leg_t1.toml`).
+3. Import, baseline, an open-loop contract, GNAT analysis, optimisation and locked validation with the explorer.
+4. If time allows, a motor-neuron to actuator body mapping for the MuJoCo fly.
+5. `docs/connectome-explorer/banc-leg-extract.md`.
+
+## Non-goals
+
+- No whole-brain or whole-VNC execution (dense backend limit).
+- No biological validation claim; no closed-loop walking in this plan.
+- No change to the sparse schema; no committed BANC data (only locations and checksums).
+
+## Repository orientation
+
+Verified 2026-11-28 on branch `banc-leg-circuit-extract` (from `main` b40bc2a):
+
+- Workspace root `Cargo.toml`; new member `crates/aarnn-connectome-import`. Rust 1.92.0 pinned (`rust-toolchain.toml`); clippy is not in the pinned components locally.
+- Explorer: `crates/aarnn-explorer/src/model.rs::from_sparse` is the sparse importer. It rejects unknown top-level and `dataset`/`dynamics` fields but reads neuron objects loosely (extra annotation fields are ignored). Edges `output -> *` and `* -> sensory` are rejected; a `sensory -> output` edge has no native slot (compile error). Explicit `weight` overrides `count-sign-scale` per edge. Import budget: 200 000 neurons, 100 M edges (`pipeline.rs::import`).
+- Execution: `exec.rs::run_with` clones the snapshot JSON (`serde_json::Value`, about 32 bytes per matrix entry) and re-imports it into `Runner` per trial; `w_hh_rec` and `p_rec` are dense H × H.
+- Optimiser: `optimise.rs` screens every hidden cell with a single ablation (one full suite evaluation each), then beam search whose children are beam_width × hypotheses per round; `config.rs` accepts `optimisation.method` in {`deterministic-greedy`, `deterministic-beam`}.
+- Data: `qc01:/home/srv-archive/connectomes/banc_v888/` (SOURCE.md, MD5SUMS.expected). Local working copies of `banc_888_meta.feather` (MD5 6275eda4…) and `banc_888_edgelist_simple_v3.feather` (MD5 08542b07…) in the session scratchpad, MD5-verified.
+- Hosts: local x86_64, 16 cores, 60 GB RAM, disk 91 % full. qc01 aarch64, 46 cores, ~46 GB free, Rust 1.92.0 via rustup, Slurm controller; qc00-qc05/sm00-sm01 busy with VX-001 replicate jobs on 28 Nov.
+
+## Architecture and safety constraints
+
+- The converter depends only on Arrow/serde crates; the explorer round-trip test is behind the `explorer-check` feature so a plain build does not compile the runtime.
+- Inputs are imposed: input neurons (descending, sensory) are the sensory role, so synapses onto them are dropped and counted (a point-neuron model cannot represent presynaptic modulation of an axon terminal).
+- Motor neurons are hidden cells with one output readout each (`motor_mode = "hidden-with-readout"`), so direct descending -> motor and sensory -> motor synapses are kept. Their central output synapses are dropped (transmitter predictions for motor neurons are unreliable).
+- Heavy runs use `systemd-run --user --scope -p MemoryMax=... -p MemorySwapMax=0`. Never `pkill -f` / `pgrep -f` on a pattern that appears in the same command line.
+
+## Milestones
+
+- M1 converter + tests: `cargo test -p aarnn-connectome-import` passes (fixture feather files with LZ4 compression; exact IDs; every selection, sign and drop rule); `--features explorer-check` round-trips through `from_sparse`.
+- M2 T1 extract + report + suite: counts recorded below.
+- M3 explorer import + baseline: the intact extract passes its own contract on both splits; per-trial cost and memory measured.
+- M4 GNAT analysis + optimisation + locked validation; counts of removed cells and synapses.
+- M5 (optional) body mapping to the 24 MuJoCo leg actuators.
+- M6 docs.
+
+## Progress
+
+- [x] `2026-11-28 21:45Z` Discovery: AGENTS.md, PLANS.md, explorer docs and code read; data inspected with the qc01 pyarrow venv (inspection only).
+- [x] `2026-11-28 22:05Z` Converter crate builds; T1 extract in 9.7 s, 315 MB RSS: 1115 inputs (800 DN, 315 proprioceptors), 1771 hidden (1632 premotor, 139 MN), 139 readouts, 52 952 edges (975 519 synapses).
+- [x] `2026-11-28 22:30Z` `cargo test -p aarnn-connectome-import`: 4 unit + 6 fixture tests pass; `cargo test --release -p aarnn-connectome-import --features explorer-check`: 7 fixture tests pass (round trip through `aarnn_explorer::model::from_sparse`, compiled weight 5 × −1 × 0.25 checked).
+- [x] `2026-11-28 22:50Z` Per-trial cost measured (`examples/calibrate_scale.rs`, one 600 ms BDN2 trial, scale 0.25): explorer import + compile 4.9 s; runner import ~370 s with the default import morphology rebuild, ~3 s with `NM_REALTIME_IPC=1`; stepping 43 s (default policy) vs 24 s (`NM_REALTIME_IPC=1`), about 40 ms per 1 ms step. Output digest `11d6b413cdd08e28` and event digest `1f159126bc3e5d30` identical with `NM_REALTIME_DISABLE_MORPHO=1` and with `NM_REALTIME_IPC=1`; the default-policy digest run is pending.
+- [x] `2026-11-28 23:30Z` Scale calibration (probe; 0.05-0.09 on sm01, Slurm job 4638; 0.1 and 0.25 locally): selective propagation at 0.05 (mean pairwise motor-pattern cosine 0.46), one shared network-wide mode from 0.06 (cosine 0.96-0.99). Scale fixed at 0.05 (D-BANC-006); a 0.08 extract is built as the runaway-regime contrast.
+- [x] `2026-11-28 23:42Z` sm01 (Slurm job 4642, 14 CPUs, controller scope MemoryMax 8 G, worker scopes 2 GiB): import (1115 / 1771 / 139, 53 091 synapses, declared-cold-start), baseline development and locked-validation both pass their own contract (one evaluation, 16 trials, 133 s), GNAT analysis (calibrated threshold, false-edge fraction 0.093): 277 hidden cells participate in GNATs (217 premotor, 60 motor), 1415 premotor cells none.
+- [x] `2026-11-29 00:05Z` Runner policy equivalence (sm00, Slurm job 4643): all eight tasks give identical output and event digests with `NM_REALTIME_IPC=1` and with the default policy (scale 0.05, seed 1).
+- [x] `2026-11-29 00:10Z` `cargo test --release -p aarnn-explorer --lib`: 35 passed, including the three `group_search_*` tests (rewritten GroupSearch with prefix and single rounds). Commits 33e9d6d (converter), 92afa65 (explorer).
+- [x] `2026-11-29 00:17Z` Release explorer built on sm01 (Slurm job 4656, Rust 1.92.0 via rustup, 6 min). Optimise launched on sm01 (job 4660) and the 0.08 contrast on sm00 (job 4661; import, baselines and analysis passed).
+- [!] `2026-11-29 01:20Z` Both optimisations failed: a worker hit the one-hour wall timeout. Cause: below 50 000 connections the runner reconstructs a point-only anatomy on every import (O(n²), display/export only). Fix (commit after 92afa65): the workers inherit `NM_POINT_RECONSTRUCTION_MAX_CONNECTIONS` (set to 1). The timed-out job (102 cells removed) then completes in 134 s and passes (D-BANC-008). The session then paused on an account spend limit until 07:00Z.
+- [~] `2026-11-29 07:09Z` Relaunched with lower memory requests, per the new rule that sm01 keeps at least 16 GB free: sm01 job 4677 (12 CPUs, 10 workers × 2 GiB, controller 6 G, `--mem=26G`; 36 GB free before) runs optimise, validate and export; sm00 job 4678 (8 workers, `--mem=24G`; 34 GB free before) runs the contrast's optimise and validate. Completed jobs are reused by job ID.
+
+## Validation and acceptance
+
+To be filled with exact commands and results.
+
+## Rollout, compatibility and rollback
+
+The converter is a new crate and the configs are new files; removing them reverts the work. No schema, runtime or persisted-state change.
+
+## Risks and mitigations
+
+- Dense execution cost at H ≈ 1800: measure before choosing the suite size; reduce seeds and durations rather than the circuit.
+- The existing optimiser does not scale to thousands of candidates (O(H) single-ablation screen and beam children per round): see Decision Log D-BANC-003.
+- Weight scale is uncalibrated biology: declared, recorded in the assumption version, and an ensemble is listed as an open item.
+
+## Surprises & Discoveries
+
+- 2026-11-28: oDN1 is DNg97 in BANC (codex `other_names`), BDN2 is DNg100, P9 is DNp09.
+- 2026-11-28: leg motor neurons predict GABA (260 of 391) though fly motor neurons are glutamatergic (30 verified glutamate). Motor-neuron central outputs are therefore not modelled.
+- 2026-11-28: the runner's import rebuilds the morphology twice per import for compiled explorer networks (`use_morphology = false`); at 1771 hidden cells it costs minutes per trial (D-BANC-004).
+- 2026-11-28: running several `Runner`s on threads of one process with `RAYON_NUM_THREADS=1` serialises them on the single global Rayon thread; the explorer avoids this with one process per worker, the calibration probe sets `RAYON_NUM_THREADS` to its thread count.
+- 2026-11-28: the existing `drosophila_banc` body's 48 outputs are 27 descending and 21 motor neurons; not reused as wiring.
+
+## Decision Log
+
+- D-BANC-001 (2026-11-28) Motor neurons as hidden cells with readouts. Evidence: in the T1 selection, direct descending -> motor synapses are about 9 % of descending output (27 208 of 305 518) and the native format has no sensory -> output slot. Alternative: motor neurons as outputs (`motor_mode = "output"`), which drops those synapses; kept as a configuration option. Consequence: 139 extra hidden cells, declared protected in the optimiser profile.
+- D-BANC-003 (2026-11-28) A scalable optimiser method in `crates/aarnn-explorer` (strictly necessary edit). The existing search screens every hidden cell with one full suite evaluation and its beam evaluates beam_width × hypotheses children per removal round, so with about 1600 candidates a 400-proposal budget would remove at most one cell beyond the structurally inert set. Added `optimisation.method = "gnat-group-elimination"` (`optimise.rs::GroupSearch`): candidates ordered by ascending GNAT participation, a ladder of prefix sizes evaluated in parallel per round, largest passing prefix accepted, a cell kept when every size down to 1 fails. Every accepted state is fully re-evaluated (cumulative revalidation is kept). The change is additive (new constant, a branch around the screen and beam, one entry in the `config.rs` allowed list) to keep the merge with the sparse-backend branch small. Unit tests: `group_search_*` in `optimise.rs`.
+- D-BANC-004 (2026-11-28) Runner maintenance policy for explorer workers. Every trial re-imports the snapshot, and the runner's import rebuilds the morphology (`rebuild_morphology`, twice per import) even with `use_morphology = false`: about 6 minutes per trial for this extract. `NM_REALTIME_IPC=1` (the runner's realtime policy: skip import morphology rebuilds, growth, metabolic, pruning, weight-maintenance and connection-presence passes) leaves the output and event digests of the probe trial unchanged and makes it 15 times faster. The worker environment is cleared, so `worker.rs` now passes `NM_REALTIME_IPC` through and records it in each job result's `meta.runner_env`. Job IDs do not include it, so a project is run entirely with or entirely without it; the equivalence check runs in a separate project.
+- D-BANC-005 (2026-11-28) Contract timing: 400 ms trials (drive from 50 ms, measure 100-400 ms), a 200 ms rest task, 2 development and 2 locked seeds. The network is deterministic apart from the ±4 ms onset jitter, so more seeds add little; one evaluation is about 2.6 simulated seconds per seed.
+- D-BANC-006 (2026-11-28) Weight scale 0.05, by a declared rule: the largest value on a 0.01 ladder at which the contract's drives keep task-specific motor patterns. Evidence: calibration table in banc-leg-extract.md section 5. Alternative considered: a larger scale that reaches more motor neurons; rejected for the main run because every drive then produces the same pattern, which makes the contract uninformative. It is run as a contrast instead.
+- D-BANC-007 (2026-11-28) Execution on sm01/sm00 through Slurm allocations (the local host had a load of 40-66 from other agents' builds). Each allocation reserves the CPUs; memory is capped by systemd user scopes inside it, because this cluster's Slurm does not constrain memory (`proctrack/linuxproc`, `task/affinity`).
+- D-BANC-008 (2026-11-29) `NM_POINT_RECONSTRUCTION_MAX_CONNECTIONS=1` in explorer workers. The point-only reconstruction is stored only for display and snapshot export (`runner.rs`: `procedural_reconstruction` is never read by `step`). The intact extract already skips it (53 091 connections > 50 000), so the setting makes every candidate behave like the intact source.
+- D-BANC-009 (2026-11-29) Memory rule from the user: check `free -g` and load before each run, cap with Slurm `--mem` plus systemd `MemoryMax`, keep at least 16 GB free on sm01 (it also hosts Gail's GPU model, an AARNN worker and replicates; otherwise use qc00, qc02 or qc04), and keep local runs at 12 GB or less.
+- D-BANC-002 (2026-11-28) Transmitter source: `neurotransmitter_verified` when it names exactly one fast transmitter, else the prediction (`nt_source = "verified-then-predicted"`); glutamate inhibitory (GluCl), switchable; other transmitters excluded with their cells.
+
+## Outcomes & Retrospective
+
+To be written at completion.

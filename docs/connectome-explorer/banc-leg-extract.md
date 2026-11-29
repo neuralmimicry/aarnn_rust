@@ -1,0 +1,371 @@
+# BANC leg-circuit extract (first real-connectome test)
+
+This document records the explorer's first real connectome: a circuit-scale extract of the BANC adult fly brain-and-nerve-cord connectome, the T1 (front-leg) VNC leg circuit, converted, imported, executed under an open-loop contract and reduced with GNATs. It follows the real-data procedure of [drosophila.md](drosophila.md), section 2.
+
+**Research use only.** The extract is a wiring diagram with declared, uncalibrated dynamics. Its results are statements about this simulated network under this contract; they are not claims about fly behaviour or physiology.
+
+## 1. Dataset
+
+| Field | Value |
+|---|---|
+| Dataset | BANC (Brain And Nerve Cord), CAVE materialisation 888 |
+| Release | Harvard Dataverse publication version V3, doi:10.7910/DVN/7WTH1N; edge list `simple_v3` |
+| Specimen | one adult female *Drosophila melanogaster*, brain and ventral nerve cord |
+| Licence | CC BY 4.0 (http://creativecommons.org/licenses/by/4.0), research use |
+| Location | `qc01:/home/srv-archive/connectomes/banc_v888/` (not in Git) |
+
+Cite both the paper and the dataset:
+
+- Bates AS, Phelps JS, Kim M, Yang HH, ... Wilson RI, Lee W-CA (2026). "Distributed control circuits across a brain-and-cord connectome". *Nature* 656:957-970. https://doi.org/10.1038/s41586-026-10735-w
+- Bates, Alexander S.; Phelps, Jasper S.; ...; Lee, Wei-Chung Allen, 2026, "Publication version: Distributed control circuits across a brain-and-cord connectome", https://doi.org/10.7910/DVN/7WTH1N, Harvard Dataverse, V3.
+
+The licence and both citations are also in the sparse file's `dataset.licence` field (the `dataset` block has no separate citation field).
+
+Source files used by the converter (MD5 as published in `MD5SUMS.expected`, verified at download and again on the working copies; SHA-256 recorded in every extract):
+
+| File | Rows | MD5 | SHA-256 |
+|---|---|---|---|
+| `banc_888_meta.feather` | 188 508 | `6275eda42f98c49539d1ab513d979d09` | `819bbcff476e52702d6f8d8604ce1f12d1d7b11942281df2f49df2a73a6f15a5` |
+| `banc_888_edgelist_simple_v3.feather` | 13 620 865 | `08542b0771db7418ed474be60dc9886c` | `8c296e946f3c69a8c7222f30ad75fa8a98eeb189124fec6df829c9125f4be64b` |
+
+Both are Arrow IPC (feather v2) files: the metadata in 3 record batches, the edge list in 208. All IDs and most labels are strings; `proofread` is the string `TRUE`/`FALSE`; `position` is `"x, y, z"` in voxels of 4 × 4 × 45 nm. The edge list has one row per directed pair (`pre`, `post` as `banc_888_id`) with the synapse `count` and no threshold.
+
+## 2. Converter
+
+`crates/aarnn-connectome-import` (binary `aarnn-connectome-import`) is a Rust tool with no dependency on the runtime:
+
+- **Reading.** `arrow-ipc` 57 reads the feather files batch by batch (LZ4-frame and ZSTD buffer compression supported). String columns may be `Utf8`, `LargeUtf8`, `Utf8View` or an `Int32`-keyed dictionary (R factors).
+- **IDs.** Every ID is parsed as an exact `u64` from its decimal string and written back as a JSON string. A non-integer or overflowing ID, a duplicate `banc_888_id` or a count outside `u32` is an error.
+- **Two passes over the edge list.** The first keeps the edges at or above `edges.min_count` and drives the selection. The second accumulates, for every modelled cell, its total input synapses (any count, any presynaptic cell) and the below-threshold connections inside the selection, for the report.
+- **Output.** An `aarnn-explorer-sparse-v1` document, and a report (`aarnn-connectome-import-report-v1`) with the expanded configuration, counts by group, leg, side and type, kept and dropped edges by reason, excluded neurons by reason and input coverage.
+- **Contract generation.** `suite` resolves a contract spec, whose drivers are named by BANC cell type, side, group or sensory target, against the extract's input neurons and writes an explorer task suite.
+- **Body mapping.** `body-map` maps the motor-neuron readouts onto a body profile's leg actuators (section 7).
+
+```bash
+cargo build --release -p aarnn-connectome-import
+target/release/aarnn-connectome-import extract \
+  --config configs/connectome/banc_v888_leg_t1.toml \
+  --meta /path/to/banc_888_meta.feather \
+  --edges /path/to/banc_888_edgelist_simple_v3.feather \
+  --out banc_leg_t1.sparse.json --report banc_leg_t1.report.json
+# Ensemble variants: --glutamate excitatory|exclude, --scale X, --min-count N
+target/release/aarnn-connectome-import suite \
+  --sparse banc_leg_t1.sparse.json \
+  --contract configs/connectome/banc_leg_t1_open_loop.contract.toml \
+  --out examples/explorer/tasks/banc_leg_t1_open_loop.toml
+target/release/aarnn-connectome-import body-map \
+  --sparse banc_leg_t1.sparse.json \
+  --profile sim/content/embodiments/generated/drosophila_banc.json --out banc_leg_t1.body-map.json
+```
+
+Tests (`cargo test -p aarnn-connectome-import`) write a small BANC-shaped release as real feather files (the edge list LZ4-compressed, two batches each). They cover:
+
+- exact IDs that are not representable as `f64`;
+- every selection rule and every drop reason;
+- the sign rules, the switchable glutamate rule and verified-transmitter precedence;
+- thresholds, both motor modes, coverage and checksums;
+- determinism and contract resolution;
+- the body mapping.
+
+With `--features explorer-check`, a further test round-trips the extract through the explorer's own `from_sparse` importer and checks the compiled weights.
+
+### Each neuron carries
+
+| Field | Content |
+|---|---|
+| `id` | exact `banc_888_id` (string) |
+| `role` | `sensory` (inputs), `hidden`, `output` |
+| `type` | the dynamics class, the key into `dynamics.cell_types`: `DN:<nt>`, `SN:<function>:<nt>`, `IN:<nt>`, `MN:leg`, `MN-readout` |
+| `region` | `neuromere` (T1, T2, ...) or BANC `region` |
+| `position`, `position_kind` | `position` × (4, 4, 45) nm, `measured` (readouts: their motor neuron's, `inferred`) |
+| annotations | `group`, `super_class`, `cell_class`, `cell_type`, `manc_cell_type`, `side`, `neuromere`, `nerve`, `hemilineage`, `cns_network`, `body_part`, `peripheral_target_type`, `cell_function` |
+| sign source | `nt`, `nt_source` (`verified`, `predicted`, `predicted-below-min-score`, `missing`), `nt_score`, `sign`, `sign_source` |
+
+The explorer's importer reads `id`, `role`, `type`, `region`, `position` and `position_kind`, and ignores the annotations, which stay in the file for analysis. `units` is `{"weight": "synapse-count", "delay": "ticks", "position": "nm"}`. Each edge carries `pre`, `post`, `count`, `sign` and `class: "chemical"`; the 139 readout relays carry an explicit `weight` instead (an explicit weight overrides `count-sign-scale`).
+
+## 3. Selection
+
+The selection is configured in `configs/connectome/banc_v888_leg_t1.toml`. The expanded configuration is copied into the report, and every parameter that changes weights is part of the assumption version (for example `banc888-leg-v1/banc-nt-sign-v1:ach-exc,gaba-inh,glu-inh,gly-inh,other-excl,nt-ver,score-0/min-5/scale-0.05/mn-readout-20`). The sparse file's `dataset.coverage` repeats the selection in one line.
+
+The selection runs in order, on proofread neurons only (`proofread = TRUE`):
+
+1. **Outputs: leg motor neurons.** `super_class = motor` and `body_part_effector` in the selected legs and sides.
+2. **Hidden: premotor neurons.** BANC has no premotor label, so premotor is derived from connectivity. A premotor neuron is a `ventral_nerve_cord_intrinsic` neuron with at least one connection of ≥ 5 synapses onto a selected motor neuron.
+3. **Inputs: descending neurons.** `super_class = descending` neurons with a connection of ≥ 5 synapses onto a premotor or motor cell.
+4. **Inputs: leg proprioceptors.** `super_class` sensory or sensory_ascending, with `cell_function = proprioception`, a `body_part_sensory` on a selected leg (multi-part values such as `coxa,front_leg` count), the selected sides, and a connection of ≥ 5 synapses onto the circuit.
+5. **Edges.** An edge is kept when both ends are selected, it has ≥ 5 synapses and the native format has a slot for it.
+
+### Why T1 only
+
+The full leg circuit (all six legs) has 5047 premotor neurons, 391 motor neurons and 988 descending inputs. The explorer's execution backend is the legacy runner, whose matrices are dense (about 8 bytes × H² each, plus a JSON copy of about 32 bytes per entry per trial). Measured on this extract, one 1 ms step of the T1 circuit (H = 1771) takes about 40 ms, so the six-leg circuit (H ≈ 5400, about 9 times the matrix size) would take about 0.4 s per step. The extract is therefore the T1 (front-leg) segment, both sides, as the brief allows. The converter selects any leg set; `legs = ["front_leg", "middle_leg", "hind_leg"]` gives the full circuit.
+
+### Counts (T1, both sides)
+
+| Group | Role | Count | Notes |
+|---|---|---|---|
+| Descending neurons | sensory (input) | 800 | 399 left, 401 right (one soma annotated A5); 16 excluded for transmitter (9 unknown, 4 serotonin, 2 octopamine, 1 dopamine) |
+| Leg proprioceptors | sensory (input) | 315 | 160 chordotonal organ, 55 + 26 hair plate (incl. CoHP), 35 campaniform sensillum, 31 orphan, 8 unannotated; 158 left, 157 right |
+| Premotor neurons | hidden | 1632 | 825 ACh, 438 GABA, 369 glutamate; 1511 in T1, 73 in T2, 30 in T3, 11 abdominal, 7 unannotated; 1602 in `cns_network = leg VNC` |
+| Leg motor neurons | hidden | 139 | 69 left, 70 right; each drives one readout |
+| Motor readouts | output | 139 | one per motor neuron |
+| **Total** | | 3025 | 1115 inputs, 1771 hidden, 139 outputs |
+
+Every contract driver is present: DNg100 (BDN2), DNp09 (P9), DNg97 (oDN1), DNa01 and DNa02 on both sides, and all four MDN. One DNa13 was excluded (no transmitter).
+
+| Edges | Edges | Synapses |
+|---|---|---|
+| Kept (≥ 5 synapses, both ends selected) | 52 952 (29 165 excitatory, 23 787 inhibitory) | 975 519 |
+| Readout relays (explicit weight 20) | 139 | n/a |
+| Dropped: onto an input neuron (inputs are imposed) | 7 973 | 141 231 |
+| Dropped: motor-neuron central outputs | 25 | 168 |
+| Below 5 synapses inside the selection | 200 052 | 326 508 |
+| Referencing IDs missing from the metadata | 0 | n/a |
+
+**Input coverage.** Coverage is the fraction of each modelled cell's input synapses (all presynaptic cells, any count) that the extract keeps:
+
+- premotor neurons: median 35 % (10th-90th percentile 12-63 %);
+- motor neurons: median 77 % (47-86 %).
+
+The rest comes from cells outside the extract (other VNC interneurons, ascending neurons, other leg segments) and from connections below 5 synapses. Premotor dynamics are therefore driven by a minority of their real input.
+
+**Transmitter sources.** 1364 of the 1632 premotor neurons and 190 of the 315 proprioceptors take their transmitter from `neurotransmitter_verified`; the rest, and 716 of the 800 descending neurons, from the prediction.
+
+## 4. Assumptions
+
+Every one of these is a declared modelling choice. None is inferred from wiring alone.
+
+1. **Inputs are imposed.** Descending neurons and proprioceptors are the sensory role. Their activity is set by the task, and synapses onto them are dropped (7973 edges). A point-neuron model cannot represent axo-axonic or presynaptic modulation of a descending or sensory terminal; driving the terminal's soma from VNC feedback would be a different, wrong model.
+2. **Motor neurons are hidden cells with readouts** (`motor_mode = "hidden-with-readout"`). This keeps direct descending → motor and proprioceptor → motor synapses (the native format has no input → output slot; in the T1 selection, direct descending → motor synapses are about 9 % of descending output). Each motor neuron drives one output readout through an explicit weight of 20, a relay that fires on each motor-neuron spike. `motor_mode = "output"` drops those synapses instead and is available.
+3. **Motor-neuron central outputs are not modelled.** The transmitter predictions for leg motor neurons are mostly GABA (260 of 391), whereas the 30 with a verified transmitter are glutamatergic, as fly motor neurons are at the muscle.
+4. **Signs** come from the presynaptic neuron's transmitter (rule set `banc-nt-sign-v1`):
+   - acetylcholine +1;
+   - GABA −1;
+   - glutamate −1, inhibitory through GluCl in the fly CNS. This is an assumption: some glutamatergic synapses are excitatory. It is switchable for an ensemble (`--glutamate excitatory|exclude`);
+   - glycine −1;
+   - dopamine, serotonin, octopamine, tyramine, histamine and unknown: the neuron is excluded.
+
+   The transmitter is taken from `neurotransmitter_verified` when that names exactly one fast transmitter, otherwise from `neurotransmitter_predicted`. No minimum prediction score is applied (`min_nt_score = 0`).
+5. **Threshold.** Connections with fewer than 5 synapses are excluded (configurable; `--min-count`).
+6. **Weights** are count × sign × scale, in native AARNN current units (`count-sign-scale`). The scale (section 5) is a calibration choice, not a measured synaptic strength.
+7. **Cell dynamics.** One generic regular-spiking Izhikevich cell (`izh_preset = "RS"`) for every class, with no tonic current, adaptation, dendritic nonlinearity, short-term plasticity or homeostasis. The connectome gives no intrinsic properties. Real VNC interneurons include non-spiking (graded) cells, which this model does not have.
+8. **Delays.** The legacy runner's stage delays apply (hidden → hidden 1 tick, sensory → hidden and hidden → output 0). Conduction distances are not used.
+9. **Network.** The explorer compiles the extract with the designed-circuit overrides: growth, plasticity, morphology, rhythms and neuromodulation off, and reliable release (`p_release_default = 1`). The cold start is silent.
+10. **Positions** are BANC `position` converted to nm (voxel × 4, 4, 45). They are recorded but not used by the dynamics.
+
+## 5. Weight scale: a calibration, not a measurement
+
+Weights are count × sign × scale. One global scale stands in for every unknown synaptic strength, so it was chosen by a declared rule, with `crates/aarnn-connectome-import/examples/calibrate_scale.rs`.
+
+**Probe.** For each candidate scale, the probe compiles the extract with the explorer's own importer and runs every contract task once (development seed 1) through the real runner. It records:
+
+- hidden spikes;
+- the hidden cells that spiked;
+- the motor readouts with a window mean above 0.01;
+- the mean and maximum readout;
+- the mean pairwise cosine similarity of the tasks' motor patterns (readout-mean vectors, over the tasks with any output).
+
+Scales 0.05-0.09 were run with 400 ms trials on sm01; 0.1 and 0.25 with 600 ms trials locally.
+
+| Scale | BDN2 | P9 | oDN1 | turn L | turn R | MDN | FeCO L | rest | Pattern cosine (mean) |
+|---|---|---|---|---|---|---|---|---|---|
+| 0.05 | 240 / 29 | 0 / 0 | 190 / 16 | 5 / 1 | 7 / 3 | 3 / 0 | 204 / 22 | 0 / 0 | **0.46** |
+| 0.06 | 306 / 40 | 0 / 0 | 295 / 29 | 298 / 41 | 304 / 35 | 7 / 0 | 312 / 33 | 0 / 0 | 0.98 |
+| 0.07 | 374 / 53 | 0 / 0 | 345 / 42 | 384 / 46 | 359 / 43 | 10 / 0 | 380 / 48 | 0 / 0 | 0.96 |
+| 0.08 | 436 / 61 | 0 / 0 | 443 / 58 | 446 / 59 | 420 / 56 | 436 / 59 | 446 / 57 | 0 / 0 | 0.98 |
+| 0.09 | 516 / 69 | 0 / 0 | 491 / 66 | 498 / 66 | 513 / 63 | 497 / 64 | 496 / 64 | 0 / 0 | 0.99 |
+| 0.1 | 576 / 70 | 0 / 0 | 566 / 73 | 564 / 70 | 578 / 70 | 559 / 64 | 576 / 69 | 0 / 0 | |
+| 0.25 | 1223 / 113 | 1196 / 115 | 1199 / 115 | 1216 / 115 | 1209 / 115 | 1192 / 115 | 1208 / 114 | 0 / 0 | |
+
+Each cell gives the hidden cells that spiked (of 1771) and the active motor readouts (of 139).
+
+**There is a sharp transition between 0.05 and 0.06.**
+
+- **Below it (0.05)**, activity propagates selectively. BDN2, oDN1 and the FeCO drive recruit different populations of 190-240 cells and 16-29 motor neurons. The turning drives reach 5-7 cells and 1-3 motor neurons. MDN barely propagates, and P9 not at all.
+- **From 0.06**, almost any drive ignites the same network-wide mode. It spans 300-500 cells and 40-70 motor neurons, and its motor pattern is nearly identical whatever the input (cosine 0.96-0.99). It grows with the scale: at 0.25, 1200 cells and 115 of 139 motor neurons, P9 included.
+
+The recurrent excitatory premotor network (825 cholinergic cells, 29 165 excitatory edges) has no setting of a single global gain between these two regimes. A uniform count-to-weight conversion cannot give DN-specific motor patterns that also reach most motor neurons.
+
+**Rule.** The scale is the largest value on a 0.01 ladder at which the drives keep task-specific motor patterns: **0.05**. The runaway-regime extract at 0.08 is built as a contrast (`extract --scale 0.08`; assumption version `...scale-0.08...`).
+
+## 6. Functional contract
+
+The contract spec is `configs/connectome/banc_leg_t1_open_loop.contract.toml`; the generated suite is `examples/explorer/tasks/banc_leg_t1_open_loop.toml`. It has 8 tasks, each run from a cold start with frozen plasticity. Drivers are named by BANC cell type and resolved to exact IDs; the suite header lists them.
+
+| Task | Drive | Duration |
+|---|---|---|
+| forward-bdn2 | BDN2 (DNg100), both sides | 400 ms |
+| forward-p9 | P9 (DNp09), both sides | 400 ms |
+| forward-odn1 | oDN1 (DNg97), both sides | 400 ms |
+| turn-left | left DNa01 + DNa02 | 400 ms |
+| turn-right | right DNa01 + DNa02 | 400 ms |
+| backward-mdn | all four MDN | 400 ms |
+| feco-left | the 82 left front-leg chordotonal-organ afferents (FeCO and others), 60 Hz | 400 ms |
+| rest | none | 200 ms |
+
+The other names come from the BANC codex `other_names` table (BDN2 = DNg100, oDN1 = DNg97) and from MANC/FAFB usage (P9 = DNp09).
+
+How the tasks run:
+
+- **Drive.** Descending drive is 100 Hz (0.2 per 2 ms frame), from 50 ms, with ±4 ms onset jitter.
+- **Measure.** Every one of the 139 motor readouts, as its mean activation over 100-400 ms (100-200 ms for rest).
+- **Criterion.** `within-reference`: |candidate − intact| ≤ 0.1 × |intact| + 0.02, per readout and per task, on every trial. A readout's activation is 0.5 per spike per 1 ms step, so 0.02 is about 20 Hz.
+- **Splits.** Development seeds 1 and 2; locked-validation seeds 101 and 102.
+
+The contract is motor-output equivalence of the simulated extract under these drives. It is not a claim that the extract walks or turns, nor that these neurons do in the model what they do in the fly.
+
+## 7. Import, baseline and GNAT analysis (scale 0.05)
+
+All explorer runs used `configs/explorer/banc_leg_t1.toml` and `NM_REALTIME_IPC=1` (section 10), on sm01 inside Slurm allocations. The details:
+
+- 14 CPUs: 12 worker processes with one thread each.
+- Each worker ran in a systemd user scope with MemoryMax 2 GiB and no swap; the controller in a scope with MemoryMax 8 G.
+
+| Step | Result |
+|---|---|
+| `import --format sparse` | 1115 sensory, 1771 hidden, 139 outputs, 53 091 chemical synapses (29 304 excitatory, 23 787 inhibitory, including the 139 readout relays); `declared-cold-start` |
+| `baseline` development (seeds 1, 2) | passes its own contract, all 8 tasks; one evaluation (16 trials) 133 s |
+| `baseline` locked-validation (seeds 101, 102) | passes, all 8 tasks |
+| `analyse` (method `effective-delivery-v1`, τ 5 ms, threshold 0.0067, L1 norm) | 16 complete traces. Time-shift calibration `calibrated`, chance-edge fraction 0.093 |
+
+The calibration's suggested threshold (0.61) is reported but, as in every explorer run, not applied: the configured 0.0067 is used.
+
+GNATs per task (means over the two development trials):
+
+| Task | GNATs | Mean depth | Max depth | Participating neurons (incl. inputs) |
+|---|---|---|---|---|
+| forward-bdn2 | 30 | 3.9 | 36 | 298 |
+| forward-p9 | 0 | 0 | 0 | 0 |
+| forward-odn1 | 14 | 4.4 | 20 | 236 |
+| turn-left | 35 | 1.0 | 1 | 8 |
+| turn-right | 52 | 1.0 | 1 | 12 |
+| backward-mdn | 10 | 1.0 | 1 | 7 |
+| feco-left | 40 | 2.5 | 19 | 320 |
+| rest | 0 | 0 | 0 | 0 |
+
+**Participation.** Over the whole contract, 277 of the 1771 hidden cells take part in a GNAT: 217 premotor neurons (83 cholinergic, 81 GABAergic, 53 glutamatergic) and 60 motor neurons. The other 1415 premotor neurons have no event in any GNAT.
+
+**Depth.** The forward and FeCO drives give long causal threads (maximum depth 36), against a maximum of 4 in the designed fly circuit. The threads come from recurrent excitation among premotor neurons, absent from the designed circuit. The turning and MDN drives give only single-step threads, descending neuron to one premotor cell.
+
+**Sensitivity** (forward-bdn2, first trial): over τ × {0.5, 1, 2} and threshold × {0.5, 1, 2}, GNATs range from 3 (τ 10 ms, threshold 0.00335, giant merged threads of 775 events) to 133 (τ 2.5 ms, threshold 0.0134).
+
+## 8. GNAT reduction and locked validation (scale 0.05)
+
+`optimise --select min-neurons` used `optimisation.method = "gnat-group-elimination"`. Its candidates were the 1632 premotor neurons, in ascending GNAT participation; the 139 motor neurons were declared protected (`protect_cell_types = ["MN:"]`), and the inputs and readouts are protected I/O. Synapse removal was off. The search finished within its budget, after 315 proposals (182 passing) in 60 rounds, about 23 minutes on 10 workers. Every premotor neuron was decided.
+
+| | Intact | Candidate `13239690…` | Change |
+|---|---|---|---|
+| Premotor neurons | 1632 | **80** | **−1552 (−95.1 %)** |
+| Hidden cells (premotor + motor) | 1771 | 219 | −1552 (−87.6 %) |
+| Neurons with I/O | 3025 | 1473 | −51.3 % |
+| Synapses (explorer count, incl. inputs and readouts) | 53 091 | **5 462** | **−47 629 (−89.7 %)** |
+| Synapse count carried by those edges | 975 519 | 152 070 | −84.4 % |
+| State bytes (proxy) | 85 899 760 | 5 195 760 | −94.0 % |
+| Step latency p50 (sm01, measured) | 15.8 ms | 1.66 ms | −89.6 % |
+
+**Validation** (`validate --split locked-validation`, seeds 101 and 102): `behavioural_preservation` **passed**. Every one of the 139 motor readouts, in all 8 tasks, stays within 10 % + 0.02 of the intact network. `biological_validity` is `not-assessed` and resilience `not-required`.
+
+**Export.** `export` and `verify-bundle` give status `validated`. The clean-process re-import is `ok`, and the bundle reproduces its validation (`reproduces_validation: true`).
+
+**What was removed.**
+
+- **Silent cells:** all 1415 premotor neurons with no event in any GNAT. They never spike under the contract, so removing them is exact.
+- **Active cells:** 137 of the 217 participating ones. Their contribution stays inside the tolerance. Their participation ranges up to 134 events, so participation ranks hypotheses well but does not decide them.
+
+**What was kept.**
+
+- 80 premotor neurons, all of them participating: 34 GABAergic, 29 cholinergic and 17 glutamatergic, 79 in T1. The leading hemilineages are 19A (16), 16B (11), 08A (8), 17A (7) and 21A (7).
+- The 139 motor neurons, protected.
+- 669 of the 1115 inputs still have a synapse into the kept circuit.
+
+**Against the designed circuit.** The designed 143-cell fly circuit lost 4 hidden cells (−2.8 %) under its own contract (drosophila.md, VX-001). Under this contract the real extract loses 95 % of its premotor neurons and 90 % of its synapses.
+
+The difference is not evidence that the fly's leg circuit is 95 % redundant. The designed circuit was built so that every cell serves a function its contract tests; the extract was selected by anatomy alone. At the calibrated scale, the contract's drives (11 descending neurons and 82 FeCO afferents, 100 Hz and 60 Hz for 350 ms) reach only 217 of the 1632 premotor neurons. The reduction measures how much of a wiring diagram a given functional contract constrains: here about 5 %. The 80-cell core is the part of the T1 premotor network that these drives need to reproduce the motor output of this model.
+
+A broader contract would constrain more of the circuit and remove fewer cells. It could drive other descending populations, run sustained or rhythmic proprioceptive input, test sensory-motor reflexes per joint, or run closed-loop walking.
+
+RESULTS_PLACEHOLDER
+
+## 9. Body mapping (motor neurons → actuators)
+
+`aarnn-connectome-import body-map` maps an extract's motor readouts onto the leg actuators of the MuJoCo fly (`sim/content/embodiments/generated/drosophila_banc.json`), which has 24 actuators: `{l,r}{f,m,r}_{coxa,femur,tibia,tarsus}`. The mapping (version `banc-mn-muscle-to-dof-v1`) groups the motor neurons by leg (`body_part_effector`), side and muscle (`peripheral_target_type`, the MANC motor-neuron type as annotated in BANC). Each actuator command is gain × (mean agonist readout − mean antagonist readout).
+
+| Body joint | Positive (agonist) muscles | Negative (antagonist) muscles |
+|---|---|---|
+| coxa (yaw) | tergopleural promotor, sternal anterior rotator | pleural remotor/abductor, sternal posterior rotator |
+| femur (coxa-trochanter) | trochanter flexor, accessory trochanter flexor | trochanter extensor, tergotrochanter extensor, sternotrochanter extensor |
+| tibia | tibia flexor, accessory tibia flexor | tibia extensor |
+| tarsus | tarsus depressor, long tendon muscle (pretarsus) | tarsus levator |
+
+Results:
+
+- **T1 extract.** 125 of 139 motor neurons are mapped, and all 8 front-leg actuators get both an agonist and an antagonist population (lf: coxa 6/6, femur 11/8, tibia 17/2, tarsus 11/1; rf similar). The 14 unmapped are 12 femur-reductor and 2 sternal-adductor motor neurons, whose degrees of freedom (femur rotation, coxa adduction) the body does not have.
+- **Six-leg extract.** Built with `legs = ["front_leg", "middle_leg", "hind_leg"]` for the mapping only (5045 premotor, 391 motor neurons; structural at this size). 352 of 391 motor neurons are mapped, and every one of the 24 actuators has both populations. 39 are unmapped: 34 femur reductor, 5 sternal adductor.
+- **Side check.** For every mapped neuron the motor nerve's side matches the soma side.
+
+Assumptions of the mapping:
+
+- the body's femur joint stands for the coxa-trochanter joint, and its tarsus joint for the tarsus and pretarsus;
+- promotor and anterior rotator are protraction;
+- muscle force and activation dynamics are not modelled;
+- the sign of each MuJoCo joint angle relative to the anatomical direction is not verified.
+
+**Status.** The mapping file exists, but it is not yet compiled into an embodiment profile. The plan for a closed-loop walking test is in the ExecPlan (`docs/execplans/banc-leg-circuit-extract.md`, milestone M5).
+
+## 10. Execution notes (runner policy and cost)
+
+- **Import cost.** Every trial re-imports its snapshot into a fresh `Runner`. For this extract the default import rebuilds the morphology twice, even with `use_morphology = false`, and costs about 6 minutes per trial. With `NM_REALTIME_IPC=1`, the runner's realtime policy, the import takes about 3 s.
+  - The policy skips the import morphology rebuild and the periodic growth, metabolic, pruning, weight-maintenance and connection-presence passes, none of which a compiled explorer network uses.
+  - All eight contract tasks give identical output and event digests with the policy and without it (scale 0.05, seed 1; Slurm job 4643).
+  - The worker environment is cleared, so `crates/aarnn-explorer/src/worker.rs` now passes the variable through and records it in each job result (`meta.runner_env`).
+- **Point-only reconstruction.** A network with at most 50 000 connections gets a point-only anatomy reconstruction on every import, O(n²) in connections. It is stored only for display and export and is never read by the dynamics. The intact extract (53 091 connections) skips it, but candidates with a hundred cells removed do not: one such worker hit the one-hour timeout. `NM_POINT_RECONSTRUCTION_MAX_CONNECTIONS=1`, passed through in the same way, makes every candidate behave like the intact source; the timed-out job then took 134 s and passed.
+- **Step cost.** One 1 ms step of the full extract takes about 30-40 ms on one core (sm01). One contract evaluation (16 trials) takes about 133 s, and less as cells are removed.
+- **Parallelism.** Several runners in one process share the global Rayon pool, so the probe sets `RAYON_NUM_THREADS` to its thread count; the explorer uses one process per worker.
+- **Memory.** Each worker peaks at about 1.2 GB (cap 2 GiB). Runs were made inside Slurm allocations on sm01 and sm00, with systemd user scopes capping memory (`MemoryMax`, no swap), because this cluster's Slurm does not constrain memory. At least 16 GB was kept free on sm01.
+
+## 11. Limits and open issues
+
+- **Coverage.** Premotor neurons keep a median 35 % of their input synapses. The extract omits non-premotor VNC interneurons, other leg segments, ascending neurons as cells, and every connection below 5 synapses (200 052 edges, 326 508 synapses inside the selection).
+- **Imposed inputs.** Synapses onto descending and sensory terminals (7973 edges) are not modelled.
+- **Dynamics.** Every cell is a generic spiking cell, with no graded interneurons and no intrinsic properties. Weights use one global scale, and at that scale the model has only two regimes (section 5). The contract therefore tests motor-output equivalence of this model, not fly function.
+- **Sign assumptions.** Glutamate is inhibitory. The ensemble over `--glutamate excitatory` and over scales other than 0.05/0.08 was not run.
+- **Contract coverage.** P9 produces no activity at 0.05, and MDN and the turning drives reach few cells. Most of the circuit is silent under this contract (section 8), so what the reduction measures is contract coverage, not redundancy of the fly's circuit.
+- **Execution scale.** The six-leg circuit (5436 hidden) is structural-only on the dense backend (section 3). The sparse backend being built on another branch is the route to it.
+- **Body mapping.** The mapping is not compiled into an embodiment profile, and joint signs are not verified (section 9).
+- **Not run.**
+  - The `explorer_e2e` and other integration tests of `aarnn-explorer` (only `--lib` was run after the changes);
+  - clippy (not in the pinned toolchain);
+  - the six-leg execution;
+  - a closed-loop body test;
+  - a biological validation of any kind.
+
+## 12. Reproduce
+
+```bash
+# Converter, extract, contract, body map (about 10 s, 0.3 GB)
+cargo build --release -p aarnn-connectome-import
+B=/path/to/banc_v888
+target/release/aarnn-connectome-import extract --config configs/connectome/banc_v888_leg_t1.toml \
+  --meta $B/banc_888_meta.feather --edges $B/banc_888_edgelist_simple_v3.feather \
+  --out t1.sparse.json --report t1.report.json        # sha256 87ad64d1...658d at scale 0.05
+target/release/aarnn-connectome-import suite --sparse t1.sparse.json \
+  --contract configs/connectome/banc_leg_t1_open_loop.contract.toml \
+  --out examples/explorer/tasks/banc_leg_t1_open_loop.toml
+# Scale probe
+cargo build --release -p aarnn-connectome-import --features explorer-check --example calibrate_scale
+NM_REALTIME_IPC=1 NM_SIM_PAR_MAX_WORKERS=1 RAYON_NUM_THREADS=8 \
+  target/release/examples/calibrate_scale t1.sparse.json examples/explorer/tasks/banc_leg_t1_open_loop.toml 0.05,0.06,0.07,0.08,0.09 8
+# Explorer (12 CPUs; cap memory, e.g. systemd-run --user --scope -p MemoryMax=6G -p MemorySwapMax=0)
+export NM_REALTIME_IPC=1 NM_POINT_RECONSTRUCTION_MAX_CONNECTIONS=1
+X=target/release/aarnn-explorer; P=banc-t1-project; C=configs/explorer/banc_leg_t1.toml
+$X project init --project $P --name banc-leg-t1
+$X import --project $P --format sparse --input t1.sparse.json --name banc-leg-t1
+$X baseline --project $P --split development --label intact-development --config $C
+$X baseline --project $P --split locked-validation --label intact-locked --config $C
+$X analyse --project $P --run intact-development --config $C
+$X optimise --project $P --config $C --select min-neurons --analysis intact-development-gnat
+$X validate --project $P --candidate selected --split locked-validation --config $C
+$X export --project $P --candidate selected --output bundle --config $C && $X verify-bundle --bundle bundle
+```
+
+The sparse extract, reports, explorer projects and bundles are not in Git: they are derived from the CC BY 4.0 BANC data and are regenerated by the commands above. The committed suite holds BANC neuron IDs and cell types (CC BY 4.0, Bates et al. 2026).
+

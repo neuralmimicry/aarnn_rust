@@ -62,7 +62,12 @@ motor_outputs = "exclude"
 
 [dynamics]
 assumption_base = "banc888-leg-v1"
-scale = 0.25
+# Calibrated, not measured (banc-leg-extract.md section 5): the largest
+# scale on a 0.01 ladder at which the contract's drives keep task-specific
+# motor patterns. From 0.06 up, every drive ignites the same network-wide
+# mode (mean pairwise cosine of the motor patterns >= 0.96, against 0.46 at
+# 0.05). `extract --scale` makes the ensemble variants.
+scale = 0.05
 
 # One generic regular-spiking Izhikevich cell for every class: the
 # connectome gives no intrinsic properties. No tonic drive, adaptation,
