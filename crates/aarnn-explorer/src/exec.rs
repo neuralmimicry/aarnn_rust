@@ -287,8 +287,19 @@ pub fn run_with(
                         }
                     }
                 }
-                for (j, &x) in runner.last_spk_h[0].iter().enumerate() {
-                    if x != 0 {
+                // Spike and graded-equivalent hidden events share (tick, micro),
+                // so they are emitted in one pass in cell order: the analysis
+                // requires events sorted by (tick, micro, neuron, id), and two
+                // separate passes put a low-index graded cell after a
+                // high-index spiking cell.
+                let graded_rates = if spec.graded_events {
+                    runner.graded_equivalent_rate_h(0)
+                } else {
+                    Vec::new()
+                };
+                let spikes_h = &runner.last_spk_h[0];
+                for j in 0..spikes_h.len().max(graded_rates.len()) {
+                    if spikes_h.get(j).is_some_and(|&x| x != 0) {
                         if j < h0 {
                             events.push(Event {
                                 id: seq,
@@ -302,25 +313,21 @@ pub fn run_with(
                             excluded += 1;
                         }
                     }
-                }
-                if spec.graded_events {
-                    for (j, r) in runner.graded_equivalent_rate_h(0).into_iter().enumerate() {
-                        if j >= h0 {
-                            break;
-                        }
-                        if let Some(hz) = r {
-                            gphase[j] += hz.max(0.0) / 1000.0;
-                            if gphase[j] >= 1.0 {
-                                gphase[j] -= 1.0;
-                                events.push(Event {
-                                    id: seq,
-                                    tick,
-                                    micro: MICRO_HIDDEN,
-                                    neuron: sg + j as u32,
-                                    kind: EventKind::GradedEquivalent,
-                                });
-                                seq += 1;
-                            }
+                    if j >= h0 {
+                        continue;
+                    }
+                    if let Some(Some(hz)) = graded_rates.get(j) {
+                        gphase[j] += hz.max(0.0) / 1000.0;
+                        if gphase[j] >= 1.0 {
+                            gphase[j] -= 1.0;
+                            events.push(Event {
+                                id: seq,
+                                tick,
+                                micro: MICRO_HIDDEN,
+                                neuron: sg + j as u32,
+                                kind: EventKind::GradedEquivalent,
+                            });
+                            seq += 1;
                         }
                     }
                 }
