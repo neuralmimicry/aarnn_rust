@@ -347,7 +347,8 @@ Releases reached per run, seeds 27-46:
   - releases reached: 26/72 neuromodulated against 9/72 non-neuromodulated.
 - sm01, seeds 59-62 (Amendment 3):
   - non-neuromodulated runs collapsed on 2 seeds, neuromodulated on none: one-sided p 0.25 on its own;
-  - releases reached: 23/48 neuromodulated against 12/48 non-neuromodulated.
+  - releases reached: 23/48 neuromodulated against 12/48 non-neuromodulated;
+  - `walk_d1_mod_s62` was re-run, as registered, because a production AARNN worker on sm01 joined the run's loopback orchestrator for its last minutes. The re-run gave the same arrival time on all 12 releases. Only 3 of 16,641 trace lines differ, all in the `exchanges` field, so the intrusion did not change the fly's behaviour. During the re-run that worker joined only the production orchestrator. Both copies are kept (`walk_d1_mod_s62` and `walk_d1_mod_s62.compromised`), and the numbers above are unchanged by the re-run.
 - Pooled confirmatory set, seeds 27-46, 53-58 and 59-62, secondary: 12 discordant pairs against 0, one-sided p 0.0002. Releases reached: 122/360 neuromodulated against 96/360 non-neuromodulated.
 - Results from sm00 (Amendment 1) will be added when those runs finish.
 - Seeds 0-46 together, exploratory and confirmatory, not a test:
@@ -368,9 +369,49 @@ Each pair ran on one host, so a host effect common to both networks cancels. A h
 - Without it, about a third of brains fail that way: 15 of 47 runs.
 - With it, about 1 run in 47 does.
 - In all 26 neuromodulated runs of seeds 27-46 and 53-58, dopamine peaked at 1.59-1.70 and serotonin at 2.00. In all 26 non-neuromodulated runs both stayed at 1.00. The neuromodulated flies also tipped more often (9 windows against 3), which fits the more vigorous walking seen before.
-- The result is about the tier-1 D1 networks in this protocol. Whether it holds at other tiers, or for the GNAT candidates, has not been tested.
+- The result is about the tier-1 D1 networks in this protocol. GNAT candidate C keeps it (next section). Other tiers have not been tested.
 
 **Files.**
 - Pre-registration and amendments: `target/qa/vx001d/confirm_collapse_prereg.md`.
 - Analysis: `target/qa/vx001d/analyse_confirm.py`, which writes `confirm_summary.json`.
 - Reports: `target/qa/vx001d/cluster_results/`, and `target/qa/vx001d/replicates/` for the cortex seeds.
+
+### Candidate C keeps the protection against collapse (registered 28 Nov 2026, 21:24 UTC)
+
+`target/qa/vx001d/confirm_gnatc_prereg.md` fixed the following before any candidate C run:
+- the hypothesis HC: candidate C (the GNAT reduction from the true trained state, 139 hidden cells against 143) collapses less often than the non-neuromodulated network;
+- the primary test: seeds 27-38, exact one-sided McNemar on the C against non-neuromodulated discordant pairs, alpha 0.05;
+- the secondary tests: C against the neuromodulated original, collapse (exact two-sided McNemar) and reach rate (CMH);
+- the extensions: Amendment 1 (qc04 seeds 39-40, qc03 seeds 53-58) and Amendment 2 (sm01 seeds 15, 16, 21, 22 and 59-62), reported separately and pooled only as a secondary estimate.
+
+Every seed is a matched triple on one host, with the same build and places as that seed's two existing runs. The analysis is `target/qa/vx001d/analyse_gnatc.py`, which writes `gnatc_summary.json`.
+
+**Result: HC supported, and the extension replicates it.**
+
+| | Seeds | Collapsed: C / neuromodulated / non-neuromodulated | C against non-neuromodulated, discordant | One-sided p | Releases reached: C / neuromodulated / non-neuromodulated |
+|---|---|---|---|---|---|
+| Primary | 27-38 (12) | 0 / 0 / 5 | 5 against 0 | 0.031 | 64 / 46 / 47 of 144 |
+| Extension | 39-40, 53-58, 15-16, 21-22, 59-62 (16) | 0 / 0 / 7 | 7 against 0 | 0.0078 | 70 / 74 / 52 of 192 |
+| Pooled, secondary | 28 | 0 / 0 / 12 | 12 against 0 | 0.0002 | 134 / 120 / 99 of 336 |
+
+Releases reached per run:
+- seeds 27-38: C 3, 9, 8, 7, 7, 4, 7, 5, 4, 5, 3, 2; neuromodulated 2, 4, 4, 6, 5, 3, 4, 3, 5, 6, 2, 2; non-neuromodulated 7, 6, 1, 5, 8, 2, 9, 8, 1, 0, 0, 0;
+- seeds 39, 40, 53-58, 15, 16, 21, 22, 59-62: C 2, 3, 6, 2, 2, 4, 4, 5, 6, 5, 3, 6, 6, 8, 4, 4; neuromodulated 6, 3, 5, 2, 5, 6, 4, 4, 4, 4, 2, 6, 5, 7, 5, 6; non-neuromodulated 5, 6, 0, 0, 0, 3, 0, 6, 6, 7, 0, 7, 4, 0, 0, 8.
+
+**Secondary tests.**
+- C against the neuromodulated original, collapse: neither collapsed on any of the 28 seeds, so there are no discordant pairs. C reached at least 2 releases in every run.
+- Reach rate, C against the neuromodulated original:
+  - seeds 27-38: 64/144 against 46/144, CMH p 0.036;
+  - extension: 70/192 against 74/192, CMH p 0.75;
+  - pooled: 134/336 against 120/336, CMH p 0.30.
+- The primary-set advantage in reach therefore did not replicate. Over all 28 seeds C reaches the food as often as the original.
+
+**What this means.**
+- The GNAT reduction keeps the original's reliability: 0 collapses in 28 runs, against 12 in 28 for the same seeds without neuromodulation.
+- It does so with 4 fewer hidden cells (139 against 143) and the same computation depth, so it is a cheaper network with the same function and the same reliability. It is not a better one: mean reach is unchanged, as in seeds 0-3.
+- The reduction was derived from a single trained state. Whether a reduction derived from a different trained state, or at a different tier, also keeps the protection has not been tested.
+
+**Files.**
+- Pre-registration and amendments: `target/qa/vx001d/confirm_gnatc_prereg.md`.
+- Analysis: `target/qa/vx001d/analyse_gnatc.py`, which writes `gnatc_summary.json`. The reach CMH for the extension and pooled sets was added to the script on 29 Nov, after the runs, as the amendments' "same tests" require.
+- Reports: `target/qa/vx001d/cluster_results/walk_gnatc_s*`.
