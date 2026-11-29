@@ -431,6 +431,37 @@ The question: does the open-loop reduction keep in-body function, given that 141
 
 So a reduction that keeps this many cells (371 premotor) keeps the in-body function, and the open-loop locked validation was the stricter test of the two here: it rejected the two-seed candidate, which passed in the body.
 
+**A contract with proprioceptive tasks (scale 0.05).** The lesson above was that the open-loop contract never exercises the cells that proprioceptive feedback recruits. Contract `banc-leg-t1-open-loop-proprio-v1` (`configs/connectome/banc_leg_t1_open_loop_proprio.contract.toml`) keeps the 8 tasks and adds 7:
+- the right FeCO;
+- the hair plates and the campaniform sensilla of each leg (60 Hz);
+- a tonic drive of every annotated front-leg proprioceptor: chordotonal and hair plate at 50 Hz, campaniform at 20 Hz. This approximates the closed-loop transducers at a mid-range posture;
+- BDN2 on top of that tonic drive.
+
+It has 4 development and 4 locked seeds. The GNAT search, validation and export ran as Slurm job 4750 on sm00, and the closed loop as job 4751 on sm01. The closed loop used the same profile (`a6864f81…`) and extract (`87ad64d1…`), and reused the deterministic intact, noise-floor, shuffle and v1-candidate traces of jobs 4714/4716.
+
+| | 8-task contract (v1) | 15-task contract (proprio-v1) |
+|---|---|---|
+| Search | complete, 315 proposals | complete, 396 proposals |
+| Premotor neurons kept | 80 (−95.1 %) | **139 (−91.5 %)** |
+| Synapses | 53 091 → 5 462 | 53 091 → 8 285 (−84.4 %) |
+| Step latency p50 | 15.8 → 1.66 ms (sm01) | 16.0 → 2.10 ms (sm00) |
+| Locked validation (open loop) | passed (seeds 101-102) | passed: all 15 tasks in 4 of 4 trials (seeds 101-104) |
+
+| Network (closed loop) | Readouts in tolerance (bdn2 / odn1 / turn-left / proprioception) | At the 0.005 floor | Posture error (rad) | Joint-motion ratio | Hidden spikes vs intact |
+|---|---|---|---|---|---|
+| noise floor (×3) | 139 in every case | 133-139 | 0.003-0.006 | 0.90-1.15 | 0.99-1.02 |
+| GNAT, 8-task contract | 137 / 139 / 139 / 139 | 121-128 | 0.005-0.012 | 0.62-0.94 | about 0.55 |
+| **GNAT, 15-task contract** | **139 / 139 / 139 / 139** | **123-134** | 0.006-0.012 | 0.80-0.93 | **0.75-0.82** |
+| random reduction, 1493 removed (×5) | 122-130 | 96-109 | 0.025-0.036 | 0.18-0.38 | 0.10-0.15 |
+| shuffled connectome (×3) | 124-130 | 91-100 | 0.012-0.025 | 0.56-0.90 | 0.55-0.65 |
+
+- **Equivalent in every condition.** The 15-task reduction keeps all 139 readouts within tolerance in all four conditions, and every posture error is at most 0.012 rad. Under BDN2 that error is still about twice the noise floor.
+- **The weak component is partly recovered.** At the 0.005 floor the new reduction keeps 123-134 readouts, against 121-128 for the 8-task reduction and 133-139 for the noise floor. Under proprioception only (134) it is inside the noise floor; under the drives (123-126) it is not yet.
+- **The cost is 59 more premotor cells** (139 rather than 80). The reduction is still 91.5 % smaller than the intact premotor population and 7.6 times faster per step.
+- **Controls fail as before.** Random reductions of the new size and shuffled connectomes are never equivalent.
+
+The tonic drive is a static stand-in for the closed loop's angle, speed and load signals. What it still misses is the motion-dependent part: speed cells see no movement in open loop. Replaying recorded closed-loop sensor traces as open-loop tasks is the next step.
+
 **Limits.**
 
 - The transducers are a declared stand-in, not fly proprioceptor encoding.
