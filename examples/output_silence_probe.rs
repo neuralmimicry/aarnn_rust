@@ -44,6 +44,9 @@ struct Args {
     /// every pattern then starts (lets homeostasis act first).
     adapt_steps: usize,
     report_every: usize,
+    /// Repeats of every pattern with different input spike trains, from
+    /// the same starting state (gives the trial-to-trial noise baseline).
+    trials: u64,
 }
 
 fn parse_args() -> Result<Args, String> {
@@ -61,6 +64,7 @@ fn parse_args() -> Result<Args, String> {
     let mut overrides = Vec::new();
     let mut adapt_steps = 0usize;
     let mut report_every = 1000usize;
+    let mut trials = 1u64;
     let mut it = std::env::args().skip(1);
     while let Some(arg) = it.next() {
         let mut value = |name: &str| it.next().ok_or_else(|| format!("{name} requires a value"));
@@ -84,6 +88,7 @@ fn parse_args() -> Result<Args, String> {
                     .parse()
                     .map_err(|e| format!("{e}"))?
             }
+            "--trials" => trials = value("--trials")?.parse().map_err(|e| format!("{e}"))?,
             "--report-every" => {
                 report_every = value("--report-every")?
                     .parse()
@@ -118,6 +123,7 @@ fn parse_args() -> Result<Args, String> {
         overrides,
         adapt_steps,
         report_every: report_every.max(1),
+        trials: trials.max(1),
     })
 }
 
@@ -221,7 +227,12 @@ fn load(
     Ok(runner)
 }
 
-fn run_pattern(raw: &str, args: &Args, name: &str) -> Result<serde_json::Value, String> {
+fn run_pattern(
+    raw: &str,
+    args: &Args,
+    name: &str,
+    trial: u64,
+) -> Result<serde_json::Value, String> {
     let t_load = std::time::Instant::now();
     let mut r = load(raw, args.freeze_plasticity, &args.overrides)?;
     let load_s = t_load.elapsed().as_secs_f64();
@@ -235,7 +246,7 @@ fn run_pattern(raw: &str, args: &Args, name: &str) -> Result<serde_json::Value, 
         .iter()
         .map(|hz| (hz * dt / 1000.0).clamp(0.0, 1.0))
         .collect();
-    let mut rng = SplitMix(args.seed ^ 0xC0FFEE);
+    let mut rng = SplitMix(args.seed ^ 0xC0FFEE ^ trial.wrapping_mul(0x9E37_79B9_7F4A_7C15));
     let w_out_before = w_out_row_sums(&r);
 
     // Warm-up uses the same pattern but is not measured.
@@ -330,6 +341,7 @@ fn run_pattern(raw: &str, args: &Args, name: &str) -> Result<serde_json::Value, 
     let thr_o: Vec<f64> = r.thr_offset_o.iter().copied().collect();
     let out = serde_json::json!({
         "pattern": name,
+        "trial": trial,
         "sensory_rate_hz_mean": mean(&rates),
         "sensory_spikes": spikes_s,
         "io_layers": [in_l, out_l],
@@ -467,32 +479,56 @@ fn main() {
     };
     let mut results = Vec::new();
     for name in &args.patterns {
-        match run_pattern(&raw, &args, name) {
-            Ok(v) => {
-                println!("{}", serde_json::to_string(&v).unwrap_or_default());
-                results.push(v);
-            }
-            Err(e) => {
-                eprintln!("pattern {name}: {e}");
-                std::process::exit(2);
+        for trial in 0..args.trials {
+            match run_pattern(&raw, &args, name, trial) {
+                Ok(v) => {
+                    println!("{}", serde_json::to_string(&v).unwrap_or_default());
+                    results.push(v);
+                }
+                Err(e) => {
+                    eprintln!("pattern {name}: {e}");
+                    std::process::exit(2);
+                }
             }
         }
     }
-    // Responsiveness: pairwise L1 distance between output rate vectors of
-    // the driven patterns, relative to their mean output rate.
-    let vecs: Vec<(String, Vec<f64>)> = results
-        .iter()
-        .filter(|v| v["pattern"] != "silence")
-        .map(|v| {
-            (
-                v["pattern"].as_str().unwrap_or("").to_string(),
-                v["output_rate_hz"]
-                    .as_array()
-                    .map(|a| a.iter().filter_map(|x| x.as_f64()).collect())
-                    .unwrap_or_default(),
-            )
-        })
-        .collect();
+    let rate_vec = |v: &serde_json::Value| -> Vec<f64> {
+        v["output_rate_hz"]
+            .as_array()
+            .map(|a| a.iter().filter_map(|x| x.as_f64()).collect())
+            .unwrap_or_default()
+    };
+    // Per pattern: trial-mean output rate vector, and the mean L1 distance
+    // between its trials (the noise baseline for the distances below).
+    let mut vecs: Vec<(String, Vec<f64>)> = Vec::new();
+    let mut noise = Vec::new();
+    for name in &args.patterns {
+        let trials: Vec<Vec<f64>> = results
+            .iter()
+            .filter(|v| v["pattern"] == name.as_str())
+            .map(rate_vec)
+            .collect();
+        let n = trials.first().map(Vec::len).unwrap_or(0);
+        let mean_vec: Vec<f64> = (0..n)
+            .map(|k| trials.iter().map(|t| t[k]).sum::<f64>() / trials.len() as f64)
+            .collect();
+        let mut within = Vec::new();
+        for i in 0..trials.len() {
+            for j in (i + 1)..trials.len() {
+                within.push(l1_distance(&trials[i], &trials[j]));
+            }
+        }
+        noise.push(serde_json::json!({
+            "pattern": name,
+            "output_rate_hz_mean": mean(&mean_vec),
+            "trial_l1_hz_mean": mean(&within),
+        }));
+        if name != "silence" {
+            vecs.push((name.clone(), mean_vec));
+        }
+    }
+    // Responsiveness: pairwise L1 distance between the trial-mean output
+    // rate vectors of the driven patterns, relative to their mean rate.
     let mut pairs = Vec::new();
     for i in 0..vecs.len() {
         for j in (i + 1)..vecs.len() {
@@ -517,11 +553,15 @@ fn main() {
         "adapt_trace": adapt_trace,
         "patterns": results,
         "responsiveness": pairs,
+        "per_pattern": noise,
     });
     println!(
         "{}",
-        serde_json::to_string(&serde_json::json!({"responsiveness": summary["responsiveness"]}))
-            .unwrap_or_default()
+        serde_json::to_string(&serde_json::json!({
+            "responsiveness": summary["responsiveness"],
+            "per_pattern": summary["per_pattern"],
+        }))
+        .unwrap_or_default()
     );
     if let Some(path) = &args.json {
         if let Err(e) = std::fs::write(

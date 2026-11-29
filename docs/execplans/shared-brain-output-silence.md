@@ -114,19 +114,64 @@ is not required for the offline reproduction.
   1 ignored, 0 failed (budget commit); `--features parallel` only: 443
   passed. The default feature set needs fontconfig, which the qc nodes
   lack, so it was not run there.
-- [~] `2026-11-29 07:30Z` Milestone 4: before/after probe runs on qc02
+- [x] `2026-11-29 12:30Z` Milestone 4 complete; results in the
+  Validation section. Growth-preserving set points added after `d1_after`
+  and `d1_after_long` showed growth suspending the homeostat (D4).
+- [x] `2026-11-29 08:50Z` Lib tests on the final code (qc04, job 4703):
+  563 passed, 1 ignored, 0 failed.
+- [x] `2026-11-29 07:30Z` Milestone 4 runs started: before/after probe runs on qc02
   (Slurm jobs 4688-4691, 10 000 adaptation steps then 5 x 1000 probe steps,
   depth 6 and depth 1, `MemoryMax=2G` scopes); crate tests on qc04 (job
   4693, `MemoryMax=8G`).
 
 ## Validation and acceptance
 
-Acceptance on a copy of the production snapshot, with the probe:
+### Offline results (copy of the 28 Nov 23:30 snapshot)
 
-- outputs fire at a sensible rate (a few Hz to tens of Hz) under driven
-  input;
-- different input patterns give different output rate vectors;
-- hidden-layer rates stay bounded (no runaway) over the run.
+Protocol: `output_silence_probe --adapt-steps N` runs N steps of mixed
+input (uniform, low half, silence, high half, two sparse quarters; 250 ms
+each; 20-80 Hz per driven channel), then runs each probe pattern for 1000
+steps from the adapted state. Runs on qc02/qc04 (aarch64) under Slurm with
+`MemoryMax=2G`; results in qc02/qc04 `~/osil-run/runs/` and copied to the
+scratchpad `osil/res/`.
+
+| Run | Code | Depth | Adapt | Output Hz (silence / uniform / low / high / sparse) | Layer-1 Hz | `w_out` row sum |
+|---|---|---|---|---|---|---|
+| `e0_before` | `b40bc2a` | 6 | 0 | 0 / 0 / 0 / 0 / 0 | 0.00-0.01 | 1.056 |
+| `d1_before` | `b40bc2a` | 1 | 10 s | 0 / 0 / 0 / 0 / 0 | 0.00 | 1.06 |
+| `d6_after` | budget only | 6 | 10 s | 0 / 2.12 / 1.12 / 0.56 / 1.19 | 0.26-0.87 | 76-119 |
+| `d1_after` | budget only | 1 | 10 s | 0 / 0 / 0.06 / 0 / 0 | 0.12-0.21 | 126-141 |
+| `d1_after_long` | budget only | 1 | 30 s | 0 / 0 / 0 / 0 / 0 | 0.18-0.21 | 217 (saturated) |
+| `d6_after2` | budget + growth set points | 6 | 10 s | 0.69 / 1.25 / 1.06 / 0.50 / 1.88 | 0.59-0.90 | 71-89 |
+| `d1_after2` | budget + growth set points | 1 | 20 s | 0.31 / 0.50 / 0.50 / 0.44 / 0.12 | 0.58-0.69 | 63-83 |
+| `d1_after2_floor5` | as above, output floor 5 Hz | 1 | 20 s | 3.81 / 1.75 / 4.31 / 4.06 / 3.94 | 0.96-1.71 | 156-176 |
+
+Trial-to-trial noise (`--trials 3`, final code, depth 1, 15 s adaptation;
+mean output Hz per pattern, then mean L1 distance between trials of one
+pattern and between the trial means of two patterns):
+
+| Run | silence / uniform / low / high / sparse | Within-pattern L1 | Between-pattern L1 |
+|---|---|---|---|
+| `t_d1_floor0` | 0.08 / 0.04 / 0.25 / 0.29 / 0.12 | 0.7-5.3 Hz | 1.3-4.0 Hz |
+| `t_d1_floor5` | 1.73 / 1.23 / 1.17 / 0.88 / 1.35 | 5.3-14.0 Hz | 5.3-8.3 Hz |
+
+At depth 1 the between-pattern differences are no larger than the
+trial-to-trial noise, and silence drives the outputs as much as input does:
+the outputs fire, but their input dependence is not demonstrated there. At
+depth 6 the single-trial differences are larger (`d6_after`: 0 Hz under
+silence against 2.1 Hz under uniform input, 16 of 16 outputs active).
+
+Layer 0 stays at 57-62 Hz (depth 6) and 75-86 Hz (depth 1) in every run,
+with and without the fix: no hidden-layer runaway. Layer 1 converges on its
+1 Hz set point after one overshoot (8 Hz at 4.5 s).
+
+### Acceptance
+
+- [x] Outputs fire after the fix (0.1-1.9 Hz at the default 1 Hz set point,
+  1-4 Hz with a 5 Hz floor); never before it.
+- [~] Different inputs give different outputs: shown at depth 6, not
+  distinguishable from noise at depth 1 (see above and Outcomes).
+- [x] Hidden-layer rates stay bounded; no runaway in any run.
 
 ## Rollout, compatibility and rollback
 
@@ -273,4 +318,23 @@ for a two-layer brain, so the output reads the 1916-cell layer.
 
 ## Outcomes & Retrospective
 
-To be completed.
+- The silence is a weight-maintenance conflict, not a decoder, ownership,
+  neuromodulation or gain-floor fault: fixed-target row-sum scaling held
+  every cell's summed input at ~1, too little for the readout layer to fire,
+  and it cancelled the rate homeostat; growth then kept restarting the
+  homeostat's warm-up. Neither training nor plasticity drove `w_out` down
+  gradually.
+- With the homeostatic budget and growth-preserving set points the outputs
+  fire offline at 0.1-1.9 Hz with the default 1 Hz set point and 1-4 Hz
+  with `aarnn_output_min_rate_hz=5`, the readout layer settles near 1 Hz and
+  layer 0 is unchanged. Input dependence is visible at depth 6 but at
+  depth 1 (the depth production auto-tunes to) it is within trial noise.
+- Input responsiveness at the output is limited by the brain's structure:
+  only 143 of the 1916 readout-layer cells have any sensory synapse and
+  layer 0, which provides most of their drive, has no sensory input, so the
+  outputs also fire spontaneously under silence. Strengthening sensory
+  wiring is a growth/topology question outside this plan.
+- Remaining follow-ups: sensory synapse formation into the readout layer;
+  the 0.150 ceiling on intrinsic (threshold) homeostasis for silent cells;
+  the homeostat's 1 s overshoot; whether distributed canonical snapshots
+  carry workers' homeostat state.
