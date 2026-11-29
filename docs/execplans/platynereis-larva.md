@@ -85,7 +85,14 @@ The work is an explorer study and a new designed body. It changes no logical-tim
 - [x] `2026-11-29 00:20Z` Closed loop (local, 25 ms/step): full network 3 seeds, brainless 3 seeds, shuffles 1 seed each; `platynereis behave`.
 - [x] `2026-11-29 07:10Z` Random 495-cell removals, seeds 1-8 (4666): 1/6 tasks each, 76.3-77.6 % of criteria.
 - [x] `2026-11-29 07:20Z` Closed loop on qc04 (4670, 8 GB cap): GNAT-reduced 12/12 readouts; random 6-8/12, all lose UV, pressure and startle responses.
-- [~] `2026-11-29 07:12Z` Derived source `platy-gnat`, optimiser on the remaining 303 cells, validate, export (4666); ensemble robustness of the bulk set (4668).
+- [x] `2026-11-29 07:27Z` Ensemble robustness (4668): the v1 GNAT set passes 6/6 (100 %) in each sign-ensemble member against its own intact network.
+- [x] `2026-11-29 07:47Z` Include-developing variant (4692, qc04): 3/6 tasks against v1 (light identical, UV/pressure 94.9 %, startle 78.7 %).
+- [x] `2026-11-29 08:40Z` Locked split (4710, qc04 project copy): GNAT set 6/6; random seeds 1-4 1/6 each.
+- [!] `2026-11-29 09:06Z` The 400-proposal beam run was cancelled after screening (36 evaluations per ~6 min). It was rerun with budget 108 (4721), reusing the cached jobs. Cached reuse needs the same absolute project path (the job hash includes `snapshot_path`).
+- [x] `2026-11-29 09:31Z` Optimise/validate/export/verify (4721): candidate `b2111d19…`, 292 hidden (505 inert-removed + 1 beam), locked `behavioural_preservation: passed`, bundle `validated`, `reproduces_validation: true`.
+- [x] `2026-11-29 09:35Z` Closed loop of the final 292-cell network (4723, qc04): 12/12 readouts.
+- [x] `2026-11-29 09:51Z` Final 506-cell set ablated in the full network (4722, qc04): 6/6 on development (100 % of criteria) and locked validation.
+- [x] `2026-11-29 09:55Z` Branch pushed to origin (no PR).
 
 ## Validation and acceptance
 
@@ -119,4 +126,24 @@ Additive: a new workspace tool, a new config, a new body profile and documentati
 
 ## Outcomes & Retrospective
 
-To be written at the end.
+**Outcomes.** All milestones M1-M7 are complete; the results are in `docs/connectome-explorer/platynereis-larva.md`.
+
+- **M1 data:** on qc01 with `SOURCE.md`, MD5 and SHA-256 sums.
+- **M2 converter:** tested.
+- **M3 body:** generated, with the native suite passing on 30 models.
+- **M4 contracts and baselines:** the full network passes on both splits.
+- **M5 GNAT:** the bulk set is 495 cells, 6/6 tasks on both splits and 12/12 closed-loop readouts; the 292-cell candidate is validated and its bundle verified.
+- **M6 controls:** random reductions 1/6 and shuffles 1/6; the sign ensemble robust 6/6.
+- **M7 report and push:** done.
+
+**What would change the result.**
+
+- **Uniform signs.** With almost no known inhibition the model is excitable. Measured receptor signs or calcium imaging would replace the calibration.
+- **The pressure response** has the wrong sign. It needs mechanisms outside a synaptic connectome.
+- **The beam search** removes one cell per round at about 100 full evaluations each. On a redundant connectome, further reduction needs grouped or bulk proposals.
+
+**Lessons.**
+
+- Explorer workers on the Slurm nodes need `AARNN_EXPLORER_NO_OS_LIMITS=1`.
+- Cached job reuse requires identical absolute project paths.
+- qc04 OOMs with several full-size workers.

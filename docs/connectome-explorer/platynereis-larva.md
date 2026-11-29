@@ -4,6 +4,27 @@ This page reports a simulated *Platynereis dumerilii* larva at 72 hours post fer
 
 Plan and progress log: [docs/execplans/platynereis-larva.md](../execplans/platynereis-larva.md).
 
+## Summary
+
+**The network.** 798 differentiated neurons (197 types) and 421 effector cells, with 14,086 of the published graph's 26,881 synapses. Developing neurons, fragments and unclassified cells are excluded.
+
+**The body.** The network drives `platynereis_larva`, a 1000:1 dynamically similar MuJoCo larva with ciliary-band force generators, trunk and chaetal muscles, eyes, ciliary photoreceptors and collar receptors, in a sea-water column.
+
+**Behaviour of the full model:**
+
+- **Swimming:** helical, at 0.62 mm/s with one turn per 0.69 s.
+- **Phototaxis:** toward-light index +0.51.
+- **UV:** the larva swims down.
+- **Startle:** ciliary arrest, a 36 % speed drop and chaetal extension.
+- **Pressure:** the larva sinks, opposite to the animal's barotaxis, because the cPRCs drive arrest (MC) more than beating (Ser-h1).
+
+**Reduction.**
+
+- **GNAT bulk step:** ablating the 495 hidden cells that take part in no GNAT keeps all six open-loop tasks (development and locked splits) and all 12 closed-loop readouts.
+- **Controls:** random removals of 495 cells (8 seeds) keep 1 of 6 tasks; degree-preserving shuffles keep 1 of 6.
+- **Explorer optimiser on the rest:** it removed 10 inert cells and 1 more, leaving a validated, exported 292-cell candidate. All 293 single ablations of the remainder pass, so the circuit is still redundant.
+- **Against the fly:** 506 of 798 cells (63 %) removed, against 4 of 143 in the designed fly circuit.
+
 ## 1. Data
 
 **Source.** Verasztó C, Jasek S, Gühmann M, Bezares-Calderón LA, Williams EA, Shahidi R, Jékely G (2025). *Whole-body connectome of a segmented annelid larva*. eLife 13:RP97964, doi:10.7554/eLife.97964.
@@ -78,7 +99,7 @@ Six typed neurons carry class `other` in the graph (MNring ×2, MBmouth ×2, MNc
 
 The 966 differentiated neurons of the paper are all 966 cells annotated `celltype` in the volume; 798 of them (plus the 6 reclassified) are nodes of the synaptic graph.
 
-**Transmitters and signs.** Supplementary Table 1 gives a small-molecule transmitter for 18 of the 202 neuronal types (glutamatergic 4, cholinergic 10, serotonergic 2, dopaminergic 1, adrenergic 1) and a neuropeptide or dense-cored-vesicle entry for 135 more; 49 have none. (The brief's "53 of 202" counts a different notion of known transmitter; the table's exact counts are these.) No type is annotated GABAergic or glycinergic, so no inhibitory neuron is known.
+**Transmitters and signs.** Supplementary Table 1 gives a small-molecule transmitter for 18 of the 202 neuronal types (glutamatergic 4, cholinergic 10, serotonergic 2, dopaminergic 1, adrenergic 1) and a neuropeptide or dense-cored-vesicle entry for 135 more; 49 have none. (These are the table's counts; a figure of 53 known types does not follow from its transmitter column.) No type is annotated GABAergic or glycinergic, so no inhibitory neuron is known.
 
 - Every edge carries `sign_basis`: `transmitter X (receptor sign assumed)`, `assumed (peptidergic: no fast transmitter known)`, `assumed (unknown: ...)` or a target rule.
 - Assumption `platynereis-72hpf-dyn-v1`: every transmitter class is excitatory onto neurons and muscles; serotonergic synapses onto ciliated cells are inhibitory, because serotonin raises ciliary beat frequency and suppresses closures, while a ciliated cell's depolarisation is a closure (D-003). This gives 68 inhibitory edges (461 synapses) of 5,195.
@@ -328,9 +349,9 @@ What the full model does:
 
 | Removal set (development split) | Cells removed | Tasks passed | Criteria met |
 |---|---|---|---|
-| GNAT participation 0 (also ≤ 1 and ≤ 3: the same set) | **495 of 798** | **6/6** | **100 %** |
+| GNAT participation 0 (also ≤ 1 and ≤ 3: the same set) | **495 of 798** | **6/6** (locked validation: **6/6**) | **100 %** |
 | GNAT participation ≤ 10 | 556 | 5/6 (startle fails) | 97.7 % |
-| random, the same 495 cells' count, seeds 1-8 | 495 | 1/6 each (only swim) | 76.3-77.6 % (mean 76.7 %) |
+| random, the same 495 cells' count, seeds 1-8 | 495 | 1/6 each, only swim (locked validation, seeds 1-4: 1/6 each) | 76.3-77.6 % (mean 76.7 %) |
 
 **What the 495 cells are.**
 
@@ -347,7 +368,42 @@ By transmitter, the removed cells are 342 peptidergic-only, 150 unknown and 3 ch
 - **Removed entirely:** every untransduced sensory system, namely the dorsolateral and dorsal sensory organs (SN-DLSO*, SN-DSO), most apical-organ neurosecretory SNs (SN-NS*, SN-WLD, SN-IRP2-burs), the mushroom-body sensory and interneurons (SNMB2, SNgolden, SNhook, SNlasso, SNtorii, SNtrpa, INMBtype2/5/6/7/9, INMBdesc2/3, MBmouth), the nuchal-organ SNs SNnuchBx and SNnuchNS, and the PU mechanosensors without a transducer (hPU, dsoPU, spinPU, parapodPU, pygCirrusPU). Also removed are motor neurons of the aciculae and other parapodial muscles not recruited (MNacic, MNantacic, MNpostacic, MNarm, MNchae, MNantelope, MNheadV, MNpostv) and the interneurons upstream of them.
 - **Kept whole:** every transduced sensory type (PRC, eyespot PRCR1 and R3, cPRC, hCR, ventralpygCR, doCRunp); the cPRC circuit (INRGWa, INNOS, SN-NS19/20, Ser-h1); all ciliomotor neurons (MC, Loop, Ser-tr1, MN1-3, MNant, cMNATO, cMNdc, cMNPDF-vcl1); the startle circuit (INsplitCR, INCM, INrope, MNcrab, MNbiramous); and INton in the visual circuit.
 
-**Against the designed fly circuit.** In the designed Drosophila circuit GNAT reduction removed 4 of 143 hidden cells (2.8 %): a designed circuit has almost no cell without a function in its contract. The connectome loses 62 % of its differentiated neurons under four behaviours. The larva's nervous system serves many functions the contract does not test: chemosensation, neurosecretion, mushroom-body processing and the developing parapodial motor system. A reduction preserves exactly what its contract tests (as in G2), so most of the connectome is outside these four behaviours.
+### 6.1 Optimiser on the remainder, validation and export
+
+The bulk set was made a persistent derived source, `platy-gnat`: `derive --interventions`, which ablates the 495 cells. `aarnn-explorer optimise` then ran on it under `configs/explorer/platynereis.toml`, with 36 workers and a proposal budget of 108.
+
+1. **Inert cells.** The verified-inert rule (`lesion::inert_cells`) removed 505 cells in one step: the 495 ablated cells, plus 10 whose only routes to an effector ran through them. Their removal passed. The 10 are PRC_al7, hCR3l, INcomm-Upstairs_pygl2, VentraltrunkPUunp, INbackcross1_r and INbackcross3_r, SN-NS19_l, SN-NS20_r, and SN-DLSO1.1NP_l and _r.
+2. **Screen.** All 293 remaining single ablations passed: no remaining cell is individually essential, because the circuits are bilateral and the sensory types have several cells.
+3. **Beam.** One round of 107 children (each the inert set plus one more cell) all passed. The selected child adds MNspinning_sg2r, a motor neuron of the exocrine glands, which the contract does not measure.
+
+The beam search needs about 100-300 full evaluations for each further cell, so the budget stopped it there. A smaller circuit very likely exists, but proving one needs either a much larger budget or another bulk step.
+
+| | Full network | Selected candidate (`b2111d19…`) |
+|---|---|---|
+| hidden neurons | 798 | **292** (506 removed: 495 GNAT + 10 inert + 1 beam) |
+| neurons with I/O | 1,229 | 723 |
+| synaptic edges kept | 5,195 | 2,553 (−2,642) |
+| synapses kept | 14,086 | 8,784 (−5,302, 38 %) |
+| state bytes (proxy) | 15,808,896 | 3,446,304 (−78 %) |
+| step latency p50 (qc00) | 7.15 ms | 2.36 ms |
+
+**Validation.** On the locked split, against `platy-gnat`, the candidate is `behavioural_preservation: passed` and `reference_agreement` passes; resilience was not required. It was exported (`export`). `verify-bundle` re-imported it in a clean process and re-validated it: `status: validated`, `reproduces_validation: true`. The bundle is on qc00 at `/home/pbisaacs/platy-run/work/target/platynereis-explorer/bundle`. The same 506-cell set ablated in the full network (`experiment` on `platy`, against the full intact reference) passes 6/6 tasks on the development split (100 % of criteria) and 6/6 on the locked-validation split.
+
+### 6.2 Reduced networks in the closed loop
+
+| Network | Hidden | Closed-loop readouts passed (vs full, 3 seeds) | Differences |
+|---|---|---|---|
+| GNAT bulk (495 removed) | 303 | **12/12** | identical to 3-4 decimals |
+| final candidate (506 removed) | 292 | **12/12** | startle slightly weaker: beat 0.58 against 0.53, chaeta extension 0.095 against 0.119 rad, after losing hCR3l |
+| random 495 removed, seeds 1-8 (1 trial seed each) | 303 | 6-8/12 | all lose UV avoidance, the pressure response and the startle; phototaxis is kept in 3 of 8 and overshoots in 3 (index 0.65-0.79) |
+| degree-preserving shuffles | 798 | 6-7/12 | lose phototaxis, UV avoidance and the startle |
+| brainless body | — | 6/12 | the swimming readouts only |
+
+The reduced networks run 3-4 times faster per step (2.3 ms for 292 cells).
+
+### 6.3 Against the designed fly circuit
+
+In the designed Drosophila circuit GNAT reduction removed 4 of 143 hidden cells (2.8 %): a designed circuit has almost no cell without a function in its contract. The connectome loses 506 of 798 differentiated neurons (63 %) and 38 % of its synapses under four behaviours, and every one of the 292 cells left is still individually dispensable. The larva's nervous system serves many functions the contract does not test: chemosensation, neurosecretion, mushroom-body processing and the developing parapodial motor system. A reduction preserves exactly what its contract tests (as in G2), so most of the connectome is outside these four behaviours.
 
 ## 7. Controls
 
@@ -363,7 +419,7 @@ By transmitter, the removed cells are 342 peptidergic-only, 150 unknown and 3 ch
 - **Shuffle construction.** `platynereis convert --shuffle-seed S` makes 98,000 double-edge swaps over the 5,195 synaptic edges. Each swap keeps every cell's in-degree, out-degree and out-strength. The transducer edges are unchanged, and the signs are re-derived from the presynaptic transmitter.
 - **Shuffled networks** keep the swimming readouts, which belong to the body, and lose phototaxis, UV avoidance and startle. Their open-loop agreement (49-61 %) is below the random reductions' (77 %), so the wiring, not the cell count or the degree sequence, carries the behaviours.
 
-**Sign ensemble (robustness to the unknown signs).** Three members (`--unknown-inhibitory-fraction 0.2`, seeds 1-3) make 36 of the 179 peptidergic or unknown presynaptic types inhibitory (845 inhibitory edges instead of 68). Against the v1 network they pass 3 of 6 tasks (84.8-94.1 % of criteria), so the unknown signs change the model's responses. Whether the GNAT set found on v1 also holds within each member, against that member's own intact network: section 6.3.
+**Sign ensemble (robustness to the unknown signs).** Three members (`--unknown-inhibitory-fraction 0.2`, seeds 1-3) make 36 of the 179 peptidergic or unknown presynaptic types inhibitory (845 inhibitory edges instead of 68). Against the v1 network they pass 3 of 6 tasks (84.8-94.1 % of criteria), so the unknown signs change the model's responses. The GNAT set found on v1 (495 cells), ablated in each member against that member's own intact network (`experiment`, development split), passes 6/6 tasks with 100 % of criteria in all three members. The responses depend on the signs; the removable set does not, because the removed cells stay outside every stimulated pathway whatever the signs.
 
 ## 8. Limitations
 
@@ -371,7 +427,7 @@ By transmitter, the removed cells are 342 peptidergic-only, 150 unknown and 3 ch
 - **The fluid is approximate.** Stokes drag comes from MuJoCo's ellipsoid model, applied per rigid body. There are no flow fields, no wall or ciliary-flow interactions and no squirmer hydrodynamics.
 - **Signs are assumed.** 18 of 202 neuronal types have a small-molecule transmitter and none is annotated GABAergic or glycinergic, so the model is almost entirely excitatory; inhibition enters only through serotonin onto ciliated cells. The sign ensemble shows that the unknown signs change the responses (3 of 6 tasks against v1).
 - **Dynamics are uniform.** Every neuron is the same regular-spiking cell, every synapse has the same scale, and there are no neuropeptides, volume transmission, gap junctions (none were reconstructed) or plasticity. The dynamics were calibrated for selective propagation, not fitted to recordings.
-- **The connectome is partial.** Developing neurons, fragments, class `other` and untyped effectors are excluded: 52 % of the graph's synapses remain. The include-developing variant measures the effect.
+- **The connectome is partial.** Developing neurons, fragments, class `other` and untyped effectors are excluded: 52 % of the graph's synapses remain. The include-developing variant (`--include-developing`: 1,633 hidden cells, 21,406 synapses) measures the effect: against v1 its light responses are identical, UV and pressure differ slightly (94.9 % of criteria) and the startle most (78.7 %; ventral longitudinal muscles 0.08 off), 3 of 6 tasks. The developing ventral-cord neurons carry part of the startle output.
 - **Delays are not the data's.** The legacy runner's stage delays replace any synaptic delay, and the explorer's dense path executes 798 hidden cells at about 7 ms per step.
 - **Barotaxis has the wrong sign.** The pressure response sinks the larva; the animal swims up.
 - **The startle is weak.** Few synapses reach each parapodial muscle, so the chaetae extend only slightly.
