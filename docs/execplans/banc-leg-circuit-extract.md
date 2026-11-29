@@ -77,11 +77,20 @@ Verified 2026-11-28 on branch `banc-leg-circuit-extract` (from `main` b40bc2a):
 - [x] `2026-11-29 00:10Z` `cargo test --release -p aarnn-explorer --lib`: 35 passed, including the three `group_search_*` tests (rewritten GroupSearch with prefix and single rounds). Commits 33e9d6d (converter), 92afa65 (explorer).
 - [x] `2026-11-29 00:17Z` Release explorer built on sm01 (Slurm job 4656, Rust 1.92.0 via rustup, 6 min). Optimise launched on sm01 (job 4660) and the 0.08 contrast on sm00 (job 4661; import, baselines and analysis passed).
 - [!] `2026-11-29 01:20Z` Both optimisations failed: a worker hit the one-hour wall timeout. Cause: below 50 000 connections the runner reconstructs a point-only anatomy on every import (O(n²), display/export only). Fix (commit after 92afa65): the workers inherit `NM_POINT_RECONSTRUCTION_MAX_CONNECTIONS` (set to 1). The timed-out job (102 cells removed) then completes in 134 s and passes (D-BANC-008). The session then paused on an account spend limit until 07:00Z.
-- [~] `2026-11-29 07:09Z` Relaunched with lower memory requests, per the new rule that sm01 keeps at least 16 GB free: sm01 job 4677 (12 CPUs, 10 workers × 2 GiB, controller 6 G, `--mem=26G`; 36 GB free before) runs optimise, validate and export; sm00 job 4678 (8 workers, `--mem=24G`; 34 GB free before) runs the contrast's optimise and validate. Completed jobs are reused by job ID.
+- [x] `2026-11-29 07:09Z` Relaunched with lower memory requests, per the new rule that sm01 keeps at least 16 GB free: sm01 job 4677 (12 CPUs, 10 workers × 2 GiB, controller 6 G, `--mem=26G`; 36 GB free before) runs optimise, validate and export; sm00 job 4678 (8 workers, `--mem=24G`; 34 GB free before) runs the contrast's optimise and validate. Completed jobs are reused by job ID.
+- [x] `2026-11-29 07:31Z` sm01 job 4677: `optimise` (gnat-group-elimination, 315 proposals in 60 rounds, 23 min) selected `cand-13239690559f`: hidden 1771 → 219 (premotor 1632 → 80), synapses 53 091 → 5 462, step p50 15.8 → 1.66 ms. `validate --split locked-validation`: behavioural_preservation passed. `export` + `verify-bundle`: validated, re-import ok, reproduces validation.
+- [x] `2026-11-29 07:40Z` `cargo test -p aarnn-connectome-import` (local, MemoryMax 8 G): 4 + 6 pass. With `--features explorer-check` (sm01 job 4704, MemoryMax 5 G): 4 + 7 pass. The fixture tests now read the scale from the config.
+- [~] `2026-11-29 07:45Z` 0.08 contrast on sm00 (job 4678): baselines pass; 448 premotor and 96 motor cells participate in GNATs (calibration `uncertain`); optimise running (1104 cells removed at 89 evaluations, 1213 at 177). Still running at hand-off (`sm00:~/banc-leg-t1-s008/slurm-4678.out`). Next: read `optimisation-*` and `validation-*` from that project and fill in the contrast row of banc-leg-extract.md section 8.
 
 ## Validation and acceptance
 
-To be filled with exact commands and results.
+Results, commands and evidence are in `docs/connectome-explorer/banc-leg-extract.md` sections 7, 8, 10 and 12. Acceptance for this plan:
+
+- converter tests pass, with and without `explorer-check`;
+- the intact extract passes its own contract on both splits;
+- the selected candidate passes locked validation and its exported bundle reproduces it.
+
+All three hold. Not run: the explorer integration tests (`explorer_e2e` and the others; only `--lib` was run after the explorer changes), clippy (not in the pinned toolchain), and any closed-loop or biological validation.
 
 ## Rollout, compatibility and rollback
 
@@ -115,4 +124,20 @@ The converter is a new crate and the configs are new files; removing them revert
 
 ## Outcomes & Retrospective
 
-To be written at completion.
+- **Outcome.** Under an 8-task open-loop contract, the GNAT-guided search removed 95 % of the premotor neurons of a real connectome extract while keeping every motor readout within 10 % + 0.02, against −2.8 % for the designed 143-cell circuit.
+  - The difference measures the contract, not the fly. 1415 of the 1632 premotor cells are silent under these drives at the calibrated scale.
+  - The 80-cell core is what these drives need.
+- **Model regimes.** With one global count-to-weight scale, the extract has two regimes: sparse, task-specific propagation (≤ 0.05), or a shared network-wide mode that every drive ignites (≥ 0.06). Weights that are uniform in synapse count are therefore not enough for DN-specific motor patterns that also reach most motor neurons.
+- **Engineering lessons.**
+  - The dense runner re-import dominated the cost: a morphology rebuild and an O(n²) point reconstruction on every trial.
+  - The optimiser needed a search whose cost does not grow with the number of candidate cells.
+  - Both fixes are small explorer changes, recorded in D-BANC-003, D-BANC-004 and D-BANC-008.
+- **M5 body mapping, plan for the closed-loop test.** The mapping file is done (section 9 of the doc); the steps below remain.
+  1. Compile a profile `drosophila_banc_leg_t1` alongside `drosophila_banc`, with `scripts/embodiment_legacy.py` or the embodiment compiler. Its sensors are the 1115 extract inputs, its outputs the 139 readouts, and each actuator `readout` comes from the body map's coefficients. Verify each joint's sign against the muscle action, for example by driving tibia-flexor motor neurons alone.
+  2. Add a transducer for leg proprioception: joint angle and velocity to the FeCO, hair-plate and campaniform inputs of the same leg. The body has no such sensors yet.
+  3. Run a closed-loop BDN2 drive with the intact extract and with the candidate in `aarnn-mujoco`, and compare stepping. The middle and hind legs need the six-leg extract, which needs the sparse backend.
+- **Open items.**
+  - Run the glutamate and scale ensembles.
+  - Broaden the contract: more descending populations, rhythmic proprioceptive input, per-joint reflexes.
+  - Run `explorer_e2e` and clippy.
+  - Finish the 0.08 contrast, if it is still running at hand-off.

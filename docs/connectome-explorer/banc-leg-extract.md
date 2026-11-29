@@ -283,7 +283,15 @@ The difference is not evidence that the fly's leg circuit is 95 % redundant. The
 
 A broader contract would constrain more of the circuit and remove fewer cells. It could drive other descending populations, run sustained or rhythmic proprioceptive input, test sensory-motor reflexes per joint, or run closed-loop walking.
 
-RESULTS_PLACEHOLDER
+### Contrast: the shared-mode regime (scale 0.08, in progress)
+
+The same contract and profile were run on the 0.08 extract: sm00, Slurm job 4678, 8 workers, project `sm00:~/banc-leg-t1-s008/project`.
+
+- **Baselines.** The intact network passes its own contract on both splits.
+- **GNAT analysis.** 544 hidden cells participate (197 cholinergic, 162 GABAergic and 89 glutamatergic premotor neurons, and 96 motor neurons). Threads reach depth 150, and the threshold calibration is `uncertain`.
+- **Search.** It was still running at hand-off. After 177 evaluations the largest passing removal set had 1213 of the 1632 premotor neurons (−74 %), against −95 % at 0.05. More of the circuit is constrained when every drive recruits the shared mode.
+
+The final candidate and its locked validation will be in the project's `optimisation-*` report and its `validation-*` result.
 
 ## 9. Body mapping (motor neurons → actuators)
 
