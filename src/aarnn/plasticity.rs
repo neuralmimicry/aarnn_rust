@@ -219,6 +219,20 @@ pub fn apply_weight_delta(current_weight: f64, delta: f64, w_min: f64, w_max: f6
 /// keeps the relative weights that Hebbian/STDP learning wrote into the row,
 /// keeps absent synapses absent and never changes a sign. Magnitudes stay within `[SILENT_SYNAPSE_FLOOR, max(w_max, |w|)]`.
 pub fn homeostatic_scale_rows(mat: &mut Array2<f64>, rate_error: &[f64], k: f64, w_max: f64) {
+    homeostatic_scale_rows_tracked(mat, rate_error, k, w_max, None);
+}
+
+/// [`homeostatic_scale_rows`] that also adds each scaled row's summed
+/// magnitude before and after scaling to `totals[j]` (`(before, after)`).
+/// The ratio is the change of total synaptic strength the homeostat
+/// actually achieved, after the `w_max` and silent-synapse bounds.
+pub fn homeostatic_scale_rows_tracked(
+    mat: &mut Array2<f64>,
+    rate_error: &[f64],
+    k: f64,
+    w_max: f64,
+    mut totals: Option<&mut [(f64, f64)]>,
+) {
     if k <= 0.0 || mat.is_empty() {
         return;
     }
@@ -229,6 +243,8 @@ pub fn homeostatic_scale_rows(mat: &mut Array2<f64>, rate_error: &[f64], k: f64,
         };
         let up = (k * e).exp();
         let down = (-k * e).exp();
+        let mut before = 0.0;
+        let mut after = 0.0;
         for w in row.iter_mut() {
             if *w == 0.0 {
                 continue;
@@ -237,6 +253,12 @@ pub fn homeostatic_scale_rows(mat: &mut Array2<f64>, rate_error: &[f64], k: f64,
             let scaled = magnitude * if *w > 0.0 { up } else { down };
             let hi = w_max.abs().max(magnitude);
             *w = scaled.clamp(SILENT_SYNAPSE_FLOOR.min(hi), hi).copysign(*w);
+            before += magnitude;
+            after += w.abs();
+        }
+        if let Some(t) = totals.as_deref_mut().and_then(|t| t.get_mut(j)) {
+            t.0 += before;
+            t.1 += after;
         }
     }
 }
@@ -442,18 +464,54 @@ pub fn enforce_dale_matrix_cols_with_mask(
 /// background calibration pass that reads aggregate current and retunes floating-gate or
 /// bias values, but the numerical objective belongs with the software model.
 pub fn apply_synaptic_scaling_matrix_rows(mat: &mut Array2<f64>, strength: f64, target: f64) {
+    apply_budgeted_synaptic_scaling_rows(mat, strength, target, None, None);
+}
+
+/// Row-sum synaptic scaling toward a per-cell target.
+///
+/// Row `j` is moved toward `target * budgets[j]` instead of `target`
+/// (`budgets` absent, short or non-positive = 1), so the summed strength a
+/// cell defends is its homeostatic budget (see [`RateHomeostat::budget`]):
+/// the normalisation still redistributes what Hebbian learning wrote into
+/// the row, but it no longer undoes the rate homeostat's change of the total.
+/// With `w_max`, scaling up never lifts a magnitude above `max(w_max, |w|)`,
+/// the bound that plasticity and the homeostat honour; absent synapses stay
+/// absent and signs never change.
+pub fn apply_budgeted_synaptic_scaling_rows(
+    mat: &mut Array2<f64>,
+    strength: f64,
+    target: f64,
+    budgets: Option<&[f64]>,
+    w_max: Option<f64>,
+) {
     if strength <= 0.0 || target <= 0.0 || mat.is_empty() {
         return;
     }
-    for mut row in mat.axis_iter_mut(ndarray::Axis(0)) {
+    for (j, mut row) in mat.axis_iter_mut(ndarray::Axis(0)).enumerate() {
         let sum_abs = row.iter().map(|w| w.abs()).sum::<f64>();
         if sum_abs <= 1.0e-9 {
             continue;
         }
-        let desired_ratio = (target / sum_abs).clamp(0.25, 4.0);
+        let budget = budgets
+            .and_then(|b| b.get(j))
+            .copied()
+            .filter(|b| b.is_finite() && *b > 0.0)
+            .unwrap_or(1.0);
+        let desired_ratio = (target * budget / sum_abs).clamp(0.25, 4.0);
         let scale = 1.0 + strength * (desired_ratio - 1.0);
-        for w in row.iter_mut() {
-            *w *= scale;
+        match w_max {
+            Some(cap) if scale > 1.0 => {
+                for w in row.iter_mut() {
+                    let magnitude = w.abs();
+                    let hi = cap.abs().max(magnitude);
+                    *w = (magnitude * scale).min(hi).copysign(*w);
+                }
+            }
+            _ => {
+                for w in row.iter_mut() {
+                    *w *= scale;
+                }
+            }
         }
     }
 }
@@ -479,7 +537,23 @@ pub struct RateHomeostat {
     pub age_ms: Vec<f64>,
     /// Time since the last scaling pass (ms).
     pub since_scale_ms: f64,
+    /// Per-cell synaptic budget: the multiple of
+    /// `NetworkConfig::aarnn_synaptic_scaling_target` at which row-sum
+    /// synaptic scaling holds each of the cell's input rows. It starts at 1
+    /// and changes only with the homeostat, by the factor by which the
+    /// homeostat actually changed the cell's total input strength. Without
+    /// it, row-sum scaling pulled every row back to the fixed target each
+    /// step and cancelled the homeostat, so a cell that could not reach
+    /// threshold with that much synaptic strength stayed silent for good.
+    /// Empty in snapshots written before the budget existed (= 1).
+    pub budget: Vec<Vec<f64>>,
 }
+
+/// Bounds on a cell's synaptic budget relative to the scaling target.
+/// The `w_max` bound on each synapse normally stops it first; these only
+/// keep the state finite when a cell can never reach its set point.
+pub const MIN_SYNAPTIC_BUDGET: f64 = 1.0 / 1024.0;
+pub const MAX_SYNAPTIC_BUDGET: f64 = 1024.0;
 
 impl RateHomeostat {
     /// Match the population sizes; a population whose size changed (growth,
@@ -494,6 +568,57 @@ impl RateHomeostat {
                 self.rate_hz[p] = vec![0.0; n];
                 self.set_point_hz[p] = vec![-1.0; n];
                 self.age_ms[p] = 0.0;
+            }
+        }
+        self.fit_budget(sizes);
+    }
+
+    /// Size the budgets without discarding them. Unlike set points, a budget
+    /// is the synaptic strength a cell has already built up; resetting it on
+    /// every growth or migration event would re-silence the population.
+    /// Growth appends cells, so existing cells keep their budgets by index
+    /// and newcomers take the population median. The output population is
+    /// always last, so a change in the number of hidden layers keeps it.
+    pub fn fit_budget(&mut self, sizes: &[usize]) {
+        if sizes.is_empty() {
+            self.budget.clear();
+            return;
+        }
+        if !self.budget.is_empty() && self.budget.len() != sizes.len() {
+            let output = self.budget.pop().unwrap_or_default();
+            self.budget.resize_with(sizes.len() - 1, Vec::new);
+            self.budget.push(output);
+        } else {
+            self.budget.resize_with(sizes.len(), Vec::new);
+        }
+        for (b, &n) in self.budget.iter_mut().zip(sizes) {
+            if b.len() == n {
+                continue;
+            }
+            let mut sorted: Vec<f64> = b.iter().copied().filter(|v| v.is_finite()).collect();
+            sorted.sort_by(|x, y| x.total_cmp(y));
+            let fill = sorted.get(sorted.len() / 2).copied().unwrap_or(1.0);
+            b.resize(n, fill);
+        }
+    }
+
+    /// Budgets of population `pop`, or `None` when they do not match `rows`.
+    pub fn budgets(&self, pop: usize, rows: usize) -> Option<&[f64]> {
+        self.budget
+            .get(pop)
+            .filter(|b| b.len() == rows)
+            .map(Vec::as_slice)
+    }
+
+    /// Move each cell's budget by the change of total input strength the
+    /// homeostat achieved (`totals[pop][j] = (before, after)`).
+    pub fn commit_budget(&mut self, totals: &[Vec<(f64, f64)>]) {
+        for (b, t) in self.budget.iter_mut().zip(totals) {
+            for (budget, &(before, after)) in b.iter_mut().zip(t) {
+                if before > 1.0e-12 && after > 0.0 && (after - before).abs() > 0.0 {
+                    *budget =
+                        (*budget * after / before).clamp(MIN_SYNAPTIC_BUDGET, MAX_SYNAPTIC_BUDGET);
+                }
             }
         }
     }
@@ -538,14 +663,29 @@ impl RateHomeostat {
     /// Per-cell scaling error of population `pop`, or `None` before its
     /// set points exist.
     pub fn rate_error(&self, pop: usize) -> Option<Vec<f64>> {
+        self.rate_error_with_floor(pop, 0.0)
+    }
+
+    /// [`Self::rate_error`] with every set point raised to at least
+    /// `floor_hz`: a population that must stay active (the motor output)
+    /// defends a minimum rate even if it was silent during its warm-up.
+    pub fn rate_error_with_floor(&self, pop: usize, floor_hz: f64) -> Option<Vec<f64>> {
         let sets = self.set_point_hz.get(pop)?;
         if sets.is_empty() || sets.iter().any(|s| *s < 0.0) {
             return None;
         }
+        let floor = if floor_hz.is_finite() {
+            floor_hz.max(0.0)
+        } else {
+            0.0
+        };
         Some(
             sets.iter()
                 .zip(&self.rate_hz[pop])
-                .map(|(s, r)| ((s - r) / s).clamp(-1.0, 1.0))
+                .map(|(s, r)| {
+                    let s = s.max(floor);
+                    ((s - r) / s).clamp(-1.0, 1.0)
+                })
                 .collect(),
         )
     }
@@ -653,6 +793,140 @@ mod tests {
         let mut big = Array2::from_shape_vec((1, 1), vec![0.9]).unwrap();
         homeostatic_scale_rows(&mut big, &[50.0], 5.0, 1.0);
         assert_eq!(big[(0, 0)], 1.0);
+    }
+
+    #[test]
+    fn budgeted_scaling_holds_each_row_at_its_budget() {
+        let mut mat =
+            Array2::from_shape_vec((3, 3), vec![0.3, 0.3, 0.0, 0.3, 0.3, 0.0, 0.5, -0.5, 0.0])
+                .unwrap();
+        // Row 0 at the plain target, row 1 at three times it, row 2 at twice
+        // it; row 2 mixes signs.
+        let budgets = [1.0, 3.0, 2.0];
+        for _ in 0..2000 {
+            apply_budgeted_synaptic_scaling_rows(&mut mat, 0.05, 1.0, Some(&budgets), Some(1.0));
+        }
+        let sums: Vec<f64> = mat
+            .rows()
+            .into_iter()
+            .map(|r| r.iter().map(|w| w.abs()).sum::<f64>())
+            .collect();
+        assert!((sums[0] - 1.0).abs() < 1e-6, "{sums:?}");
+        assert!(
+            (sums[1] - 2.0).abs() < 1e-6,
+            "two synapses cannot exceed 2 x w_max"
+        );
+        assert!((sums[2] - 2.0).abs() < 1e-6, "{sums:?}");
+        // Multiplicative: ratios, signs and absent synapses are kept.
+        assert!((mat[(0, 0)] - mat[(0, 1)]).abs() < 1e-12);
+        assert!(mat[(2, 1)] < 0.0 && (mat[(2, 0)] + mat[(2, 1)]).abs() < 1e-12);
+        for j in 0..3 {
+            assert_eq!(mat[(j, 2)], 0.0);
+        }
+        // Without budgets it is the fixed-target scaling it replaces.
+        let mut a = Array2::from_shape_vec((1, 2), vec![0.9, 0.6]).unwrap();
+        let mut b = a.clone();
+        apply_synaptic_scaling_matrix_rows(&mut a, 0.1, 1.0);
+        apply_budgeted_synaptic_scaling_rows(&mut b, 0.1, 1.0, None, None);
+        assert_eq!(a, b);
+    }
+
+    #[test]
+    fn rate_homeostat_budget_follows_achieved_scaling_and_survives_growth() {
+        let mut h = RateHomeostat::default();
+        h.fit(&[2, 1]);
+        assert_eq!(h.budgets(0, 2), Some(&[1.0, 1.0][..]));
+        // Cell 0 gained 50 % input strength, cell 1 was not scaled.
+        h.commit_budget(&[vec![(2.0, 3.0), (0.0, 0.0)], vec![(1.0, 0.5)]]);
+        assert_eq!(h.budgets(0, 2), Some(&[1.5, 1.0][..]));
+        assert_eq!(h.budgets(1, 1), Some(&[0.5][..]));
+        // Growth appends a cell: existing budgets stay, the newcomer takes
+        // the population median; the set points restart their warm-up.
+        h.fit(&[3, 1]);
+        assert_eq!(h.budgets(0, 3), Some(&[1.5, 1.0, 1.5][..]));
+        assert!(h.rate_error(0).is_none());
+        // A new hidden layer keeps the output population's budget last.
+        h.fit(&[3, 4, 1]);
+        assert_eq!(h.budgets(2, 1), Some(&[0.5][..]));
+        assert_eq!(h.budgets(1, 4), Some(&[1.0; 4][..]));
+        // Mismatched rows are ignored rather than misapplied.
+        assert!(h.budgets(0, 7).is_none());
+        // Bounded even if a cell can never reach its set point.
+        for _ in 0..100 {
+            h.commit_budget(&[vec![(1.0, 2.0); 3]]);
+        }
+        assert_eq!(h.budgets(0, 3).unwrap()[0], MAX_SYNAPTIC_BUDGET);
+    }
+
+    #[test]
+    fn rate_error_floor_raises_low_set_points_only() {
+        let mut h = RateHomeostat::default();
+        h.fit(&[2]);
+        h.set_point_hz[0] = vec![1.0, 20.0];
+        h.rate_hz[0] = vec![0.0, 10.0];
+        assert_eq!(h.rate_error(0).unwrap(), vec![1.0, 0.5]);
+        // A 5 Hz floor lifts the 1 Hz set point and leaves 20 Hz alone.
+        h.rate_hz[0] = vec![2.5, 10.0];
+        assert_eq!(h.rate_error_with_floor(0, 5.0).unwrap(), vec![0.5, 0.5]);
+        assert_eq!(h.rate_error_with_floor(0, 0.0), h.rate_error(0));
+    }
+
+    /// The shared-brain output silence (28 Nov 2026) in miniature: a cell
+    /// whose summed input must exceed 3 x the scaling target to fire. The
+    /// rate homeostat raises the row, row-sum scaling pulls it back to the
+    /// target every step and wins, so the cell never fires. With the
+    /// homeostatic budget the two compose and the cell reaches its set point.
+    #[test]
+    fn homeostat_and_row_sum_scaling_no_longer_cancel() {
+        fn run(budgeted: bool) -> (f64, f64) {
+            let mut mat = Array2::from_shape_vec((1, 4), vec![0.25f64; 4]).unwrap();
+            let mut h = RateHomeostat::default();
+            h.fit(&[1]);
+            h.set_point_hz[0] = vec![MIN_SET_POINT_HZ];
+            h.age_ms[0] = 1.0e6;
+            for step in 0..20_000 {
+                let sum = mat.iter().map(|w| w.abs()).sum::<f64>();
+                // Firing probability per 1 ms step above a 3.0 rheobase.
+                let p = ((sum - 3.0) * 0.01).clamp(0.0, 1.0);
+                h.observe(0, &[p], 1.0, 1000.0, 0.0, 0.0);
+                if step % 10 == 9 {
+                    let e = h.rate_error(0).unwrap();
+                    let mut totals = vec![vec![(0.0, 0.0)]];
+                    homeostatic_scale_rows_tracked(
+                        &mut mat,
+                        &e,
+                        0.01,
+                        1.0,
+                        Some(totals[0].as_mut_slice()),
+                    );
+                    if budgeted {
+                        h.commit_budget(&totals);
+                    }
+                }
+                let budgets = h.budgets(0, 1).map(<[f64]>::to_vec);
+                apply_budgeted_synaptic_scaling_rows(
+                    &mut mat,
+                    0.02,
+                    1.0,
+                    if budgeted { budgets.as_deref() } else { None },
+                    Some(1.0),
+                );
+            }
+            (mat.iter().map(|w| w.abs()).sum::<f64>(), h.rate_hz[0][0])
+        }
+        let (sum_fixed, hz_fixed) = run(false);
+        // The same 1.056 equilibrium as the production `w_out` rows.
+        assert!(sum_fixed < 1.1, "fixed target wins: {sum_fixed}");
+        assert_eq!(hz_fixed, 0.0);
+        let (sum_budget, hz_budget) = run(true);
+        assert!(
+            sum_budget > 3.0,
+            "budget lets the homeostat lift the row: {sum_budget}"
+        );
+        assert!(
+            (0.5..2.0).contains(&hz_budget),
+            "the cell settles near its 1 Hz set point: {hz_budget}"
+        );
     }
 
     #[test]
