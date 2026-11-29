@@ -67,6 +67,20 @@ cargo run --locked --release -p aarnn-explorer -- export --project $P --candidat
 cargo run --locked --release -p aarnn-explorer -- verify-bundle --bundle target/explorer-candidate
 ```
 
+### Whole-brain execution (stable-sparse backend)
+
+The dense runner needs 8 bytes × H² per matrix, so a whole fly brain cannot run on it. A sparse document that declares `dynamics.stable` (see [data-formats.md](data-formats.md)) runs instead on the stable reference kernel through the indexed `SparseShardExecutor`, whose memory and time scale with synapses. The architecture is described in [architecture.md](architecture.md), and the measured limits in [drosophila.md](drosophila.md).
+
+```bash
+# auto: dense when small, stable-sparse above the dense limit (or force either)
+cargo run --locked --release -p aarnn-explorer -- import --project $P --format sparse --input brain.sparse.json --name brain --backend stable-sparse
+# Scale evidence on a seeded random graph; cap memory for large sizes
+systemd-run --user --scope -p MemoryMax=40G -p MemorySwapMax=0 \
+  target/release/aarnn-explorer bench-stable --neurons 140000 --edges 50000000 --ticks 20
+```
+
+Baseline, analysis, experiments, optimisation and validation work unchanged on a stable-sparse source. Export of stable-sparse candidates is not supported yet.
+
 Command behaviour:
 
 - **Output and exit codes:** every command prints a JSON summary and exits with a stable code: 0 ok, 2 invalid input, 3 unsupported capability, 4 budget exhausted, 5 cancelled, 6 failed acceptance, 7 inconclusive, 8 conflict.

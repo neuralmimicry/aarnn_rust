@@ -69,16 +69,46 @@ The explorer does not download data and needs no credentials. A real-data study 
    - each neuron carries its role, cell type, neurotransmitter-derived sign source and position, with `position_kind = "measured"`;
    - edges carry synapse counts;
    - put `source_files` checksums in `dataset`.
-3. **Declare the dynamics.** Supply `cell_types` bio parameters and a weight conversion (`count-sign-scale` with an explicit `scale`), plus an `assumption_version`. Unknown signs stay unknown, and their edges are excluded. Where a parameter is uncertain, run an ensemble of assumption versions. Nothing is inferred from wiring alone.
+3. **Declare the dynamics.** Supply a weight conversion (`count-sign-scale` with an explicit `scale`) and an `assumption_version`. Then declare the model:
+   - for the dense runner (circuit extracts), `cell_types` bio parameters;
+   - for a whole brain, `dynamics.stable` (charge quantum and thresholds), which runs on the stable-sparse backend.
+
+   Unknown signs stay unknown, and their edges are excluded. Where a parameter is uncertain, run an ensemble of assumption versions. Nothing is inferred from wiring alone.
 4. **Bind the I/O.** Map sensory and descending neurons to a simulated body's channels through the existing embodiment contracts. State which body dynamics and missing nervous-system parts the model supplies.
 5. **Write the contracts.** Write task suites for the functions to preserve. `aarnn-explorer suite-template` gives a starting output-equivalence template. Biological reference observations, where they exist, are a separate challenge split.
 6. **Run the explorer workflow:** import, baseline, analyse, experiment, optimise (compact and resilient profiles), validate on the locked split, then export and verify the bundle.
 
 ### Scale limits (measured, not assumed)
 
-- **Import.** The importer is sparse and streaming-friendly (budgets checked before allocation).
-- **Execution.** Execution uses the legacy runner's dense single-layer matrices, which need about 8 bytes × H² for H hidden cells. At H = 140 000 that is about 157 GB per matrix, so a whole-brain FlyWire import is structural-only on this backend. Executing at that scale needs a sparse canonical backend (`StableShardExecutor`), whose trace seam does not exist yet. This is reported as an unsupported capability rather than replaced by a substitute model.
-- **Circuit-scale work.** Circuit-scale extracts of thousands of cells are executable.
+- **Import.** The importer is sparse and checks its budgets before allocating. A document is parsed as JSON in memory, so its own size bounds the import.
+- **Dense execution.** The legacy runner's dense single-layer matrices need about 8 bytes × H² each, and its step also visits every slot. At H = 138 000 that is about 152 GB per matrix. `import --backend auto` therefore keeps the dense runner only up to 2^26 matrix slots (about 8000 hidden cells). An explicit `--backend dense` above that limit is refused with a `budget` error before any allocation.
+- **Whole-brain execution.** Run a whole brain on the stable-sparse backend, declaring `dynamics.stable` (see data-formats.md and architecture.md). It runs the stable reference kernel on the indexed `SparseShardExecutor`, and its memory and time scale with synapses and committed events.
+- **How the numbers below were measured.**
+  - Command: `aarnn-explorer bench-stable` (`crates/aarnn-explorer/src/bench.rs`), run under `systemd-run --user --scope -p MemoryMax=… -p MemorySwapMax=0` on a 16-core, 60 GB x86_64 workstation that other jobs share.
+  - Graph: a seeded random graph of 140 000 cells (1000 sensory, 1000 output), with delays of 1-3 ticks, 75 % of edges at +1 charge unit and 25 % at −3, and a threshold of 40 units.
+  - Drive: 1 % of the hidden cells are driven to fire on every tick, which gives about 1050 spikes per tick.
+  - Each run takes 20 ticks; per-tick figures are means over ticks 3-19.
+
+  | Edges | Peak RSS (compile) | Executor memory | Bytes per synapse | Committed transitions per tick | Time per tick |
+  |---|---|---|---|---|---|
+  | 1 M (20 000 cells) | 0.38 GB | 30 MiB | 31.3 | 8 100 | 1.8 ms |
+  | 5 M | 1.8 GB | 152 MiB | 31.9 | 40 500 | 21 ms (CPU 21 ms) |
+  | 10 M | 3.6 GB | 293 MiB | 30.8 | 78 900 | 53 ms wall, host load about 50 |
+  | 20 M | 7.1 GB | 575 MiB | 30.2 | 155 600 | 86 ms (CPU 86 ms) |
+  | 35 M | 12.4 GB | 1.0 GiB | 30.0 | 268 300 | 206 ms wall, host load about 50 |
+  | 50 M | 17.3 GB | 1.39 GiB | 29.8 | 384 900 | 261 ms wall, host load about 50 |
+
+  Rows with CPU figures were run with the final code, at a host load of 10-18 and capped at 12 GB. The other rows ran earlier, capped at 24 GB, at a host load of about 50, before the child-identity hashing was optimised; that change affects time, not memory.
+- **Memory.**
+  - Resident executor state is about 30 bytes per synapse (29.8 at 50 M edges), plus about 64 bytes per cell.
+  - Peak RSS is about 345 bytes per edge, and is reached while compiling. At that point the explorer topology, the stable topology model and the compiled ownership and route maps coexist; they are dropped before execution.
+  - Both are linear in edges. The 50 M-edge peak, 17.3 GB, is about 6 % of the 304 GB that the dense recurrent weight and presence matrices alone (152 GB each) would need at this H.
+- **Time.**
+  - A tick costs 520-550 ns of CPU per committed transition at 5 M to 20 M edges, so its cost is linear in events: about 210 ms of CPU per tick at 50 M edges and this activity.
+  - Compilation costs about 4-7 µs of CPU per synapse: 22 s at 5 M, 136 s at 20 M, and about 7 min extrapolated to 50 M.
+  - Execution is single-threaded and deterministic.
+- **Not available at scale.** The stable reference kernel has no leak, graded release, gap junctions, plasticity, neuromodulation or growth. Documents that need them are refused as `unsupported`, and nothing is substituted. A biologically meaningful whole-fly model therefore needs a versioned stable kernel with at least leak and synaptic time constants, which is an open model decision (ExecPlan D-SW-003). Stable-sparse candidates are not yet exported as bundles.
+- **Circuit-scale work.** Circuit extracts of thousands of cells remain executable on the dense runner with full AARNN dynamics.
 
 ## 3. Results
 

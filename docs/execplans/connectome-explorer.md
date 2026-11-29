@@ -47,7 +47,7 @@ The user's stated goals (26 Nov 2026):
 
 ## Prerequisites and phase boundary
 
-Offline analysis and isolated reference experiments are permitted at the current phase (brief Section 20). Nothing here changes default production scheduling, learning, growth, numerical precision, checkpoint cadence, rendering or I/O routing. Live/distributed capture through `StableShardExecutor` stays a reported `unsupported` capability until that executor exposes a trace seam (see the capability table in `docs/connectome-explorer/architecture.md`).
+Offline analysis and isolated reference experiments are permitted at the current phase (brief Section 20). Nothing here changes default production scheduling, learning, growth, numerical precision, checkpoint cadence, rendering or I/O routing. Live/distributed capture through `StableShardExecutor` was a reported `unsupported` capability until that executor exposed a trace seam. Since 28 Nov 2026 the seam exists, and whole-brain execution runs on the stable-sparse backend; see `docs/execplans/sparse-whole-brain-execution.md` and the capability table in `docs/connectome-explorer/architecture.md`.
 
 ## Scope
 

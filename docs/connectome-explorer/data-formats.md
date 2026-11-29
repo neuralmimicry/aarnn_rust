@@ -39,7 +39,9 @@ Only single-hidden-layer snapshots are lowered. A snapshot with `runtime_state` 
     "cell_types": {"Exc": {"izh_preset": "RS", "graded_enabled": false}},
     "weight_conversion": "explicit-weight | count-sign-scale", "scale": 0.1,
     "assumption_version": "my-assumptions-v1",
-    "net_overrides": {"aarnn_neuromod_env_enabled": false}
+    "net_overrides": {"aarnn_neuromod_env_enabled": false},
+    "stable": {"model": "stable-integrate-fire-v1", "charge_quantum": 10.0,
+               "default_threshold": 1.0, "thresholds": {"Exc": 1.5}}
   }
 }
 ```
@@ -54,6 +56,41 @@ Only single-hidden-layer snapshots are lowered. A snapshot with `runtime_state` 
   
   Every one of these is recorded in the source's `assumptions`.
 - **Delays.** Compiled networks use the legacy runner's stage delays (hidden→hidden 1 tick). The declared per-edge delays are therefore replaced, which is recorded in `limitations`.
+
+### Backends and `dynamics.stable`
+
+`import --backend` selects how a document with dynamics is executed:
+
+| `--backend` | Executable object | Requires |
+|---|---|---|
+| `dense` | native snapshot compiled from `cell_types` (above) | an AARNN type for every hidden/output cell; at most 2^26 dense matrix slots, otherwise `budget` before allocation |
+| `stable-sparse` | the validated sparse document itself | `dynamics.stable` |
+| `auto` (default) | dense when declared and within the slot limit; otherwise stable-sparse when declared; otherwise structural-only with the reason in `limitations` | |
+
+`cell_types` may be empty when only `stable` is declared. The source record carries `backend` (`dense` or `stable-sparse`).
+
+`dynamics.stable` declares the stable reference kernel (`aarnn_rust::authoritative_shard`, biological state schema 1). Unknown fields are rejected.
+
+- `model` must be `stable-integrate-fire-v1`:
+  - a non-leaky fixed-point integrate-and-fire cell;
+  - `membrane += charge`;
+  - it fires when it is not refractory and `membrane >= threshold`, with the check made after each event in canonical `(tag, source, target, event)` order;
+  - after firing, the membrane resets to 0 and the cell is refractory until the next tick.
+- `charge_quantum` (1 to 1e9) is the number of kernel charge units per native weight unit. Weights (`weight`, or count × sign × scale) and thresholds are rounded half to even to whole units, so each value is quantised to within 0.5 / `charge_quantum`.
+- `default_threshold` and the per-type `thresholds` are in native weight units and must round to at least one unit. Sensory cells have a threshold of 1 unit and receive 1 unit per encoded spike, so every encoded spike fires its channel.
+- Delays are the declared `delay_ticks`. A delay of 0 is a same-tick effect at the next microstep, and a positive delay `d` arrives at `(t + d, 0)`.
+- Refused as `unsupported`:
+  - electrical synapses with non-zero weight;
+  - another `model`;
+  - `plasticity_policy = source` when `net_overrides` enables plasticity or growth.
+
+  The stable kernel has no leak, graded release, gap junctions, plasticity, neuromodulation or growth.
+- Executor identities:
+  - neurons use the integer dataset IDs when every ID is a positive integer, and otherwise an FNV-1a hash of the ID string (a collision is an error);
+  - synapses hash (pre, post) with a deterministic salt for parallel edges.
+
+  Trace events keep the explorer's global index.
+- A stable-sparse trace event's `micro` is the true superdense microstep of the spike. In dense traces it is the stage (0 sensory, 1 hidden, 2 output).
 
 ## Trace (schema 1)
 
@@ -71,6 +108,7 @@ Only single-hidden-layer snapshots are lowered. A snapshot with `runtime_state` 
 
 - **Job.** A job names the immutable snapshot object (path + sha256), the suite, the plasticity policy, interventions, the lowering set, I/O protection and the job kind: `evaluate`, `capture`, or `fault` (tests only).
 - **Result.** The result holds the process status, any error, `source_unchanged`, the output and the wall time.
+- **Run output.** Stable-sparse runs add `backend` (`stable-sparse`), `committed_transitions` and, when probes were requested, `probe_series` (membrane per tick, in model units). These fields are omitted from dense runs, so dense results serialise exactly as before.
 
 ## Derived source (`aarnn-explorer-source-v1`, `format = "derived"`)
 
@@ -113,4 +151,4 @@ sha256sums.txt           checksums of every file
 
 ## Compatibility
 
-All schemas are version 1. Readers reject other versions with `unsupported-capability`. Additive fields use serde defaults; removing a field needs a version bump.
+All schemas are version 1. Readers reject other versions with `unsupported-capability`. Additive fields use serde defaults; removing a field needs a version bump. `dynamics.stable`, the source record's `backend` and the stable-sparse run-output fields are additive.
