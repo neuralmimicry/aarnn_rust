@@ -2745,6 +2745,9 @@ impl PlasticCellMask {
     }
 }
 
+/// Default `NetworkConfig::aarnn_output_min_rate_hz`.
+pub const OUTPUT_MIN_RATE_HZ_DEFAULT: f32 = 0.0;
+
 /// Configuration for the entire neural network and its simulation environment.
 ///
 /// This struct covers everything from layer sizes and connection probabilities to
@@ -3275,6 +3278,21 @@ pub struct NetworkConfig {
     /// Rate-averaging time before a cell's set point is taken and scaling
     /// starts (ms).
     pub aarnn_rate_homeostasis_warmup_ms: f32,
+    /// Let the rate homeostat set each cell's row-sum synaptic-scaling
+    /// target (on by default). Row-sum scaling
+    /// (`aarnn_synaptic_scaling_strength`) then holds every input row of a
+    /// cell at `aarnn_synaptic_scaling_target` times the cell's homeostatic
+    /// budget (`RateHomeostat::budget`) instead of at the fixed target, so
+    /// it redistributes what learning wrote into a row without cancelling
+    /// the homeostat. Off restores the fixed target, under which a cell
+    /// whose fixed summed input cannot reach threshold stays silent however
+    /// far below its set point it fires.
+    pub aarnn_homeostatic_scaling_budget: bool,
+    /// Lowest firing-rate set point (Hz) that the output (motor) population
+    /// defends under rate homeostasis; 0 = each output keeps the set point
+    /// it took over the warm-up (at least `MIN_SET_POINT_HZ`). An output
+    /// silent during its warm-up otherwise defends only 1 Hz.
+    pub aarnn_output_min_rate_hz: f32,
     /// Which cells learn. Disabled (the default) = every cell. Enabled: only
     /// synapses onto the marked cells take part in long-term plasticity and
     /// its homeostatic counterweight; every other cell keeps its built
@@ -3568,6 +3586,8 @@ impl Default for NetworkConfig {
             aarnn_rate_homeostasis_tau_ms: 1000.0,
             aarnn_rate_homeostasis_target_hz: 0.0,
             aarnn_rate_homeostasis_warmup_ms: 2000.0,
+            aarnn_homeostatic_scaling_budget: true,
+            aarnn_output_min_rate_hz: OUTPUT_MIN_RATE_HZ_DEFAULT,
             aarnn_plastic_cells: PlasticCellMask::default(),
             aarnn_plasticity_eta: 0.0,
             aarnn_plasticity_w_max: 0.0,

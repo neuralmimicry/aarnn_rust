@@ -41,10 +41,12 @@ use crate::aarnn::dynamics::{
 use crate::aarnn::plasticity::enforce_dale_matrix_cols_with_mask as dale_enforce_cols_with_mask;
 use crate::aarnn::plasticity::{
     PlasticityRule, RateHomeostat, ShortTermPlasticityParams, WeightProposal,
+    apply_budgeted_synaptic_scaling_rows,
     apply_synaptic_scaling_matrix_rows as scale_synaptic_rows, apply_weight_delta,
-    commit_weight_proposals, enforce_dale_matrix_cols as dale_enforce_cols, homeostatic_scale_rows,
-    is_inhibitory_presyn as inferred_inhibitory_presyn, should_release as should_release_ref,
-    stp_update_slice as stp_update_slice_ref, triplet_eta_scale, weight_delta,
+    commit_weight_proposals, enforce_dale_matrix_cols as dale_enforce_cols,
+    homeostatic_scale_rows_tracked, is_inhibitory_presyn as inferred_inhibitory_presyn,
+    should_release as should_release_ref, stp_update_slice as stp_update_slice_ref,
+    triplet_eta_scale, weight_delta,
 };
 #[cfg(all(feature = "morpho", feature = "growth3d"))]
 use crate::aarnn::transmission::{
@@ -4251,6 +4253,10 @@ impl Runner {
         if strength <= 0.0 || target <= 0.0 {
             return;
         }
+        if self.net.aarnn_homeostatic_scaling_budget {
+            self.apply_budgeted_synaptic_scaling(strength, target);
+            return;
+        }
         Self::apply_synaptic_scaling_matrix_rows(&mut self.w_in, strength, target);
         for mat in &mut self.w_hh_fwd {
             Self::apply_synaptic_scaling_matrix_rows(mat, strength, target);
@@ -4262,6 +4268,50 @@ impl Runner {
             Self::apply_synaptic_scaling_matrix_rows(mat, strength, target);
         }
         Self::apply_synaptic_scaling_matrix_rows(&mut self.w_out, strength, target);
+    }
+
+    /// Row-sum synaptic scaling toward each cell's homeostatic budget.
+    ///
+    /// The rows onto a cell are mapped to the rate homeostat's populations
+    /// exactly as in [`Self::apply_rate_homeostasis`] (hidden layer `l` is
+    /// population `l`, the output population follows the hidden layers), so
+    /// both mechanisms act on the same rows of the same cell.
+    fn apply_budgeted_synaptic_scaling(&mut self, strength: f64, target: f64) {
+        let w_max = Some(self.plastic_w_max());
+        let (in_l, _) = self.get_io_layers();
+        let out_pop = self.last_spk_h.len();
+        let homeostat = &self.rate_homeostat;
+        let rows = self.w_in.nrows();
+        apply_budgeted_synaptic_scaling_rows(
+            &mut self.w_in,
+            strength,
+            target,
+            homeostat.budgets(in_l, rows),
+            w_max,
+        );
+        for (l, mat) in self.w_hh_fwd.iter_mut().enumerate() {
+            let rows = mat.nrows();
+            let budgets = homeostat.budgets(l + 1, rows);
+            apply_budgeted_synaptic_scaling_rows(mat, strength, target, budgets, w_max);
+        }
+        for (l, mat) in self.w_hh_bwd.iter_mut().enumerate() {
+            let rows = mat.nrows();
+            let budgets = homeostat.budgets(l, rows);
+            apply_budgeted_synaptic_scaling_rows(mat, strength, target, budgets, w_max);
+        }
+        for (l, mat) in self.w_hh_rec.iter_mut().enumerate() {
+            let rows = mat.nrows();
+            let budgets = homeostat.budgets(l, rows);
+            apply_budgeted_synaptic_scaling_rows(mat, strength, target, budgets, w_max);
+        }
+        let rows = self.w_out.nrows();
+        apply_budgeted_synaptic_scaling_rows(
+            &mut self.w_out,
+            strength,
+            target,
+            homeostat.budgets(out_pop, rows),
+            w_max,
+        );
     }
 
     #[cfg(feature = "growth3d")]
@@ -10988,6 +11038,8 @@ impl Runner {
         let tau_ms = (self.net.aarnn_rate_homeostasis_tau_ms as f64).max(dt_ms);
         let warmup_ms = self.net.aarnn_rate_homeostasis_warmup_ms.max(0.0) as f64;
         let target_hz = self.net.aarnn_rate_homeostasis_target_hz.max(0.0) as f64;
+        let output_floor_hz = self.net.aarnn_output_min_rate_hz.max(0.0) as f64;
+        let track_budget = self.net.aarnn_homeostatic_scaling_budget;
         let (act_h, act_o) = self.plasticity_activity();
         let n_hidden = act_h.len();
         let sizes: Vec<usize> = act_h
@@ -11009,7 +11061,12 @@ impl Runner {
         let mask = &self.net.aarnn_plastic_cells;
         let err: Vec<Option<Vec<f64>>> = (0..=n_hidden)
             .map(|p| {
-                h.rate_error(p).map(|mut e| {
+                let raw = if p == n_hidden {
+                    h.rate_error_with_floor(p, output_floor_hz)
+                } else {
+                    h.rate_error(p)
+                };
+                raw.map(|mut e| {
                     for (j, x) in e.iter_mut().enumerate() {
                         let learns = if p < n_hidden {
                             mask.hidden_learns(p, j)
@@ -11025,27 +11082,40 @@ impl Runner {
             })
             .collect();
         let w_max = self.plastic_w_max();
-        let scale = |mat: &mut Array2<f64>, e: Option<&Vec<f64>>| {
-            if let Some(e) = e {
+        // Summed input strength of every scaled cell before and after this
+        // pass: the homeostat moves each cell's synaptic budget by the ratio
+        // it actually achieved, so row-sum scaling keeps that change.
+        let mut totals: Vec<Vec<(f64, f64)>> = if track_budget {
+            sizes.iter().map(|&n| vec![(0.0, 0.0); n]).collect()
+        } else {
+            Vec::new()
+        };
+        let mut scale = |mat: &mut Array2<f64>, pop: usize| {
+            if let Some(e) = err.get(pop).and_then(Option::as_ref) {
                 if e.len() == mat.nrows() {
-                    homeostatic_scale_rows(mat, e, k, w_max);
+                    let rows = mat.nrows();
+                    let t = totals
+                        .get_mut(pop)
+                        .filter(|t| t.len() == rows)
+                        .map(|t| t.as_mut_slice());
+                    homeostatic_scale_rows_tracked(mat, e, k, w_max, t);
                 }
             }
         };
-        scale(&mut self.w_in, err.get(in_l).and_then(Option::as_ref));
+        scale(&mut self.w_in, in_l);
         for l in 0..self.w_hh_rec.len() {
-            scale(&mut self.w_hh_rec[l], err.get(l).and_then(Option::as_ref));
+            scale(&mut self.w_hh_rec[l], l);
         }
         for l in 0..self.w_hh_fwd.len() {
-            scale(
-                &mut self.w_hh_fwd[l],
-                err.get(l + 1).and_then(Option::as_ref),
-            );
+            scale(&mut self.w_hh_fwd[l], l + 1);
         }
         for l in 0..self.w_hh_bwd.len() {
-            scale(&mut self.w_hh_bwd[l], err.get(l).and_then(Option::as_ref));
+            scale(&mut self.w_hh_bwd[l], l);
         }
-        scale(&mut self.w_out, err.get(n_hidden).and_then(Option::as_ref));
+        scale(&mut self.w_out, n_hidden);
+        if track_budget {
+            self.rate_homeostat.commit_budget(&totals);
+        }
         #[cfg(feature = "opencl")]
         self.mark_all_weights_dirty();
     }
@@ -30703,6 +30773,134 @@ mod tests {
 
         let nonzero = a.w_in.iter().filter(|v| v.abs() > f64::EPSILON).count();
         assert!(nonzero < 6, "pruning should reduce active edges");
+    }
+
+    /// Readout network for the shared-brain output silence (28 Nov 2026):
+    /// 32 sensory channels drive 32 hidden cells one-to-one, and one output
+    /// reads all 32 through a `w_out` row that sums to the row-sum scaling
+    /// target (1.0). At that strength the hidden rate cannot bring the output
+    /// to threshold, so it is silent and its rate homeostat asks for more.
+    fn readout_snapshot(budget: bool) -> String {
+        const N: usize = 32;
+        let mut net = NetworkConfig::default();
+        net.clumping_design = crate::config::ClumpingDesign::None;
+        net.brain_regions = Vec::new();
+        net.num_sensory_neurons = N;
+        net.num_output_neurons = 1;
+        net.num_hidden_layers = 1;
+        net.num_hidden_per_layer_initial = N;
+        net.growth_enabled = false;
+        net.morpho_growth_enabled = false;
+        net.use_morphology = false;
+        net.use_aarnn_delays = false;
+        net.aarnn_layer_depth = 1;
+        net.aarnn_import_topology_rewire_enabled = false;
+        net.aarnn_dale_strictness = 0.0;
+        net.aarnn_output_gain_floor_enabled = false;
+        net.aarnn_synaptic_energy_randomness = 0.0;
+        net.aarnn_resonance_gain = 0.0;
+        net.aarnn_ambient_energy_level = 0.0;
+        net.perceptual_loop_enabled = false;
+        net.theta_rhythm_enabled = false;
+        net.sleep_enabled = false;
+        net.thalamic_gating_enabled = false;
+        net.aarnn_gap_junction_strength = 0.0;
+        net.volume_transmission_enabled = false;
+        net.p_release_default = 1.0;
+        net.aarnn_release_prob_heterogeneity = 0.0;
+        // Unit gain, no NMDA voltage gate and no short-term depression, so
+        // the charge per unit weight is fixed (about 29 step-currents).
+        net.aarnn_bio.synaptic_gain = 1.0;
+        net.aarnn_nmda_voltage_sensitivity = 0.0;
+        net.aarnn_bio.stp_enabled = false;
+        // The production weight maintenance: 2 % per step toward a summed
+        // input strength of 1.0, plus the rate homeostat (fast here).
+        net.aarnn_synaptic_scaling_strength = 0.02;
+        net.aarnn_synaptic_scaling_target = 1.0;
+        net.aarnn_plasticity_enabled = true;
+        net.aarnn_rate_homeostasis_gain = 1.0;
+        net.aarnn_rate_homeostasis_tau_ms = 200.0;
+        net.aarnn_rate_homeostasis_warmup_ms = 200.0;
+        net.aarnn_homeostatic_scaling_budget = budget;
+        net.development_stage_mode = crate::config::DevelopmentStageMode::Manual;
+        let node = |x: f32| serde_json::json!({"x": x, "y": 0.0, "z": 0.0, "layer": 0});
+        let mut w_in = vec![0.0; N * N];
+        for j in 0..N {
+            w_in[j * N + j] = 1.0;
+        }
+        serde_json::json!({
+            "net": net,
+            "topo": {
+                "layers": [(0..N).map(|j| node(j as f32 * 0.01)).collect::<Vec<_>>()],
+                "sensory_nodes": (0..N).map(|j| node(-0.5 + j as f32 * 0.01)).collect::<Vec<_>>(),
+                "output_nodes": [node(0.5)],
+            },
+            "w_in": {"rows": N, "cols": N, "data": w_in},
+            "w_hh_fwd": [], "w_hh_bwd": [],
+            "w_hh_rec": [{"rows": N, "cols": N, "data": vec![0.0; N * N]}],
+            "w_out": {"rows": 1, "cols": N, "data": vec![1.0 / N as f64; N]},
+            "layer_range": null,
+            "rng_seed": 11
+        })
+        .to_string()
+    }
+
+    /// Output and hidden spikes over the last 1000 of 4000 steps of 200 Hz
+    /// input, and the final `w_out` row sum.
+    fn readout_run(budget: bool) -> (usize, usize, f64, Runner) {
+        let mut r = Runner::new(
+            LIFParams::default(),
+            STDPParams::default(),
+            NetworkConfig::default(),
+            NeuronModel::Aarnn,
+            Learning::Aarnn,
+        );
+        r.import_network_json(&readout_snapshot(budget)).unwrap();
+        r.set_dt(1.0);
+        let (mut spikes, mut hidden) = (0, 0);
+        for t in 0..4000usize {
+            // Each channel fires every 5 ms, channels staggered.
+            let s: Vec<i8> = (0..32).map(|i| i8::from((t + i) % 5 == 0)).collect();
+            r.step(Some(&s));
+            if t >= 3000 {
+                spikes += r.last_spk_o.iter().filter(|&&v| v != 0).count();
+                hidden += r.last_spk_h[0].iter().filter(|&&v| v != 0).count();
+            }
+        }
+        let row_sum = r.w_out.iter().map(|w| w.abs()).sum::<f64>();
+        (spikes, hidden, row_sum, r)
+    }
+
+    #[test]
+    fn homeostatic_budget_lets_a_silent_output_reach_its_set_point() {
+        // Fixed target: the homeostat's up-scaling is undone each step and
+        // the output stays silent with its row pinned near the target.
+        let (fixed_spikes, fixed_hidden, fixed_sum, _) = readout_run(false);
+        assert!(fixed_hidden > 100, "the hidden layer fires: {fixed_hidden}");
+        assert_eq!(
+            fixed_spikes, 0,
+            "fixed-target scaling silences the output (row sum {fixed_sum})"
+        );
+        // Pinned where 2 %/step scaling balances the homeostat (about 1.33
+        // with this fast homeostat; 1.056 with the production 1 s one).
+        assert!(fixed_sum < 1.5, "row pinned near the target: {fixed_sum}");
+        // Budgeted: the same homeostat raises the output's synaptic budget
+        // until the output fires; row-sum scaling then holds the new total.
+        let (spikes, hidden, row_sum, r) = readout_run(true);
+        assert!(
+            spikes > 0,
+            "the output reaches threshold (row sum {row_sum}, hidden {hidden})"
+        );
+        assert!(row_sum > 2.0, "row grew beyond the fixed target: {row_sum}");
+        let out_pop = r.last_spk_h.len();
+        let budget = r.rate_homeostat.budgets(out_pop, 1).expect("output budget")[0];
+        assert!(
+            (budget - row_sum).abs() < 0.25 * row_sum,
+            "scaling holds the row at its budget: {budget} vs {row_sum}"
+        );
+        // Plasticity never creates a synapse and never flips a sign.
+        assert!(r.w_out.iter().all(|w| *w > 0.0));
+        assert_eq!(r.w_in.iter().filter(|w| **w != 0.0).count(), 32);
     }
 
     /// Two-neuron chain snapshot: sensory 0 -> hidden 0 -> hidden 1 (routed
