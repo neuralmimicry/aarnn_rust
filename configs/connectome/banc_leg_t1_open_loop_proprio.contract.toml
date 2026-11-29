@@ -1,0 +1,138 @@
+# SPDX-FileCopyrightText: masterkiga
+# SPDX-License-Identifier: MIT
+#
+# Licensed under the MIT License. See LICENSE in the project root.
+#
+# Open-loop functional contract spec for the BANC v888 T1 leg-circuit extract,
+# with proprioceptive tasks: banc-leg-t1-open-loop-v1 plus per-organ drives
+# on each side, a tonic drive of every annotated front-leg proprioceptor
+# (the input the closed loop gives at rest) and BDN2 on top of it.
+# Reason: the v1 reduction at scale 0.05 kept the open-loop output but lost a
+# weak, proprioceptively recruited part of the in-body output (section 9b of
+# docs/connectome-explorer/banc-leg-extract.md).
+# `aarnn-connectome-import suite` resolves each driver against the extract's
+# input neurons (by BANC cell type and side) and writes the explorer suite
+# examples/explorer/tasks/banc_leg_t1_open_loop.toml.
+#
+# Descending drivers (cell types as BANC names them; other names from the
+# BANC codex `other_names` table):
+# - DNg100 = BDN2, forward walking (Sapkal et al. 2024);
+# - DNp09 = P9, forward walking and turning (Bidaye et al. 2020);
+# - DNg97 = oDN1, forward walking (Bidaye et al. 2020);
+# - DNa01, DNa02: ipsilateral steering (Rayshubskiy et al. 2020/2025);
+# - MDN (moonwalker): backward walking (Bidaye et al. 2014).
+# The contract is motor-output equivalence of the simulated extract under
+# these drives; it is not a claim that the extract walks or turns.
+schema_version = 1
+name = "banc-leg-t1-open-loop-proprio-v1"
+description = """
+Open-loop motor-output equivalence of the BANC v888 T1 leg-circuit extract:
+forward (BDN2, P9, oDN1), turning (DNa01 + DNa02 per side), backward (MDN),
+a left front-leg femoral chordotonal (FeCO) drive, per-organ proprioceptive
+drives on each side (chordotonal, hair plate, campaniform), a tonic drive of
+all of them, BDN2 on that tonic drive, and rest. Cold start,
+frozen plasticity, 100 Hz descending drive (value 0.2 per 2 ms frame)."""
+development = [1, 2, 3, 4]
+locked_validation = [101, 102, 103, 104]
+
+# Trials are short because one dense step of this extract costs ~40 ms on
+# the legacy runner; activity settles within tens of ms of drive onset.
+[defaults]
+duration_ms = 400
+stim_start_ms = 50
+measure_start_ms = 100
+value = 0.2
+jitter_ms = 4
+amount = 0.1
+floor = 0.02
+
+[[task]]
+id = "forward-bdn2"
+note = "BDN2 (DNg100) both sides"
+drive = [{ cell_type = "DNg100" }]
+
+[[task]]
+id = "forward-p9"
+note = "P9 (DNp09) both sides"
+drive = [{ cell_type = "DNp09" }]
+
+[[task]]
+id = "forward-odn1"
+note = "oDN1 (DNg97) both sides"
+drive = [{ cell_type = "DNg97" }]
+
+[[task]]
+id = "turn-left"
+note = "left DNa01 + DNa02"
+drive = [{ cell_type = "DNa01", side = "left" }, { cell_type = "DNa02", side = "left" }]
+
+[[task]]
+id = "turn-right"
+note = "right DNa01 + DNa02"
+drive = [{ cell_type = "DNa01", side = "right" }, { cell_type = "DNa02", side = "right" }]
+
+[[task]]
+id = "backward-mdn"
+note = "MDN, all four"
+drive = [{ cell_type = "MDN" }]
+
+[[task]]
+id = "feco-left"
+note = "left front-leg chordotonal-organ (FeCO and other) proprioceptors, 60 Hz"
+drive = [{ group = "sensory", peripheral_target_type = "chordotonal_organ", side = "left", value = 0.12 }]
+
+# Proprioceptive tasks. 0.12 per 2 ms frame = 60 Hz, as feco-left. The tonic
+# drive approximates the closed-loop transducers at a mid-range posture:
+# angle and inverse-angle cells near half of full scale (0.1 = 50 Hz), load
+# cells low (0.04 = 20 Hz); speed cells are not separable by annotation and
+# get the chordotonal value.
+
+[[task]]
+id = "feco-right"
+note = "right front-leg chordotonal-organ proprioceptors, 60 Hz"
+drive = [{ group = "sensory", peripheral_target_type = "chordotonal_organ", side = "right", value = 0.12 }]
+
+[[task]]
+id = "hairplate-left"
+note = "left front-leg hair-plate proprioceptors, 60 Hz"
+drive = [{ group = "sensory", peripheral_target_type = "hair_plate", side = "left", value = 0.12 }]
+
+[[task]]
+id = "hairplate-right"
+note = "right front-leg hair-plate proprioceptors, 60 Hz"
+drive = [{ group = "sensory", peripheral_target_type = "hair_plate", side = "right", value = 0.12 }]
+
+[[task]]
+id = "campaniform-left"
+note = "left front-leg campaniform-sensillum proprioceptors, 60 Hz"
+drive = [{ group = "sensory", peripheral_target_type = "campaniform_sensillum", side = "left", value = 0.12 }]
+
+[[task]]
+id = "campaniform-right"
+note = "right front-leg campaniform-sensillum proprioceptors, 60 Hz"
+drive = [{ group = "sensory", peripheral_target_type = "campaniform_sensillum", side = "right", value = 0.12 }]
+
+[[task]]
+id = "proprio-tonic"
+note = "every annotated front-leg proprioceptor, both sides (chordotonal and hair plate 50 Hz, campaniform 20 Hz)"
+drive = [
+  { group = "sensory", peripheral_target_type = "chordotonal_organ", value = 0.1 },
+  { group = "sensory", peripheral_target_type = "hair_plate", value = 0.1 },
+  { group = "sensory", peripheral_target_type = "campaniform_sensillum", value = 0.04 },
+]
+
+[[task]]
+id = "bdn2-proprio"
+note = "BDN2 (DNg100) both sides on the tonic proprioceptive drive"
+drive = [
+  { cell_type = "DNg100" },
+  { group = "sensory", peripheral_target_type = "chordotonal_organ", value = 0.1 },
+  { group = "sensory", peripheral_target_type = "hair_plate", value = 0.1 },
+  { group = "sensory", peripheral_target_type = "campaniform_sensillum", value = 0.04 },
+]
+
+[[task]]
+id = "rest"
+family = "quiescence"
+note = "no drive"
+duration_ms = 200
