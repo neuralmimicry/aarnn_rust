@@ -658,9 +658,53 @@ pub fn admit_allocation(what: &str, bytes: u64) -> Result<ResourceSample, String
     Ok(sample)
 }
 
+/// Memory a loaded network may transiently need on top of its steady state:
+/// one more decoded checkpoint plus its JSON text while a load command
+/// re-imports it or a full snapshot export serialises it. Heuristic:
+/// `max(4 x payload, steady / 2)`; the pretty JSON an export writes is up to
+/// ~4x a compact payload (FAFB: 693 MB compact, 2.7 GB pretty).
+pub fn runtime_peak_transient_bytes(steady_estimate: u64, payload_bytes: u64) -> u64 {
+    payload_bytes.saturating_mul(4).max(steady_estimate / 2)
+}
+
+/// Bytes by which `steady + transient` (plus the reserve) exceed `headroom`,
+/// or `None` when the peak fits or the headroom is unknown. `headroom` is
+/// already `min(cgroup cap - usage, MemAvailable)` (`ResourceSample`), so a
+/// scope cap larger than the memory actually available does not hide a
+/// shortfall.
+pub fn peak_shortfall_bytes(headroom: Option<u64>, steady: u64, transient: u64) -> Option<u64> {
+    let need = steady
+        .saturating_add(transient)
+        .saturating_add(memory_reserve_bytes());
+    headroom
+        .filter(|headroom| need > *headroom)
+        .map(|headroom| need - headroom)
+}
+
 #[cfg(test)]
 mod resource_tests {
     use super::*;
+
+    #[test]
+    fn peak_check_flags_an_admitted_load_without_room_for_a_second_copy() {
+        let mb = 1024 * 1024u64;
+        // 29 Nov 2026 FAFB worker: ~20097 MB estimated for a 2.7 GB payload
+        // with 31591 MB headroom (MemAvailable, below the 49490 MB scope
+        // cap). One transient (~10.4 GB) still fitted, by ~80 MB; the stacked
+        // snapshot exports that followed did not. 2 GB less headroom warns.
+        let steady = 20_097 * mb;
+        let transient = runtime_peak_transient_bytes(steady, 2_723_094_964);
+        assert_eq!(transient, 2_723_094_964 * 4);
+        assert!(peak_shortfall_bytes(Some(29_591 * mb), steady, transient).is_some());
+        // Plenty of room: no warning; unknown headroom: no claim either way.
+        assert_eq!(
+            peak_shortfall_bytes(Some(64 * 1024 * mb), steady, transient),
+            None
+        );
+        assert_eq!(peak_shortfall_bytes(None, steady, transient), None);
+        // A small network is dominated by half its steady estimate.
+        assert_eq!(runtime_peak_transient_bytes(400 * mb, mb), 200 * mb);
+    }
 
     #[test]
     fn pressure_levels_follow_headroom_against_the_reserve() {

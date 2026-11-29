@@ -1263,6 +1263,13 @@ fn distribute_startup_snapshot_setting() -> Option<bool> {
     }
 }
 
+/// Whether the orchestrator holds (and sends to workers) a startup snapshot
+/// of `bytes`, given that nodes preload it. Mirrors the `hold` decision in
+/// the orchestrator startup and `startup_config_only_for_large_snapshot`.
+fn orchestrator_holds_startup_snapshot(bytes: usize) -> bool {
+    distribute_startup_snapshot_setting().unwrap_or(bytes <= LARGE_STARTUP_SNAPSHOT_BYTES)
+}
+
 fn startup_config_only_for_large_snapshot(path: &str) -> anyhow::Result<Option<NetworkConfig>> {
     let explicit = distribute_startup_snapshot_setting();
     let nodes_preload = std::env::var("NM_PRELOAD_NODE_NETWORK")
@@ -4664,13 +4671,6 @@ async fn start_distributed(args: &Cli) -> anyhow::Result<crate::distributed::Dis
             .map(|v| !(v == "0" || v.eq_ignore_ascii_case("false")))
             .unwrap_or(true);
         if preload_enabled {
-            let config_fingerprint = |bytes: &[u8]| -> u64 {
-                use std::collections::hash_map::DefaultHasher;
-                use std::hash::{Hash, Hasher};
-                let mut hasher = DefaultHasher::new();
-                bytes.hash(&mut hasher);
-                hasher.finish()
-            };
             let mut preload_snapshot_json: Option<String> = None;
             let mut preload_cfg: Option<NetworkConfig> = None;
             let preload_io_contract = load_io_contract_from_path(&args.config);
@@ -4696,6 +4696,30 @@ async fn start_distributed(args: &Cli) -> anyhow::Result<crate::distributed::Dis
                         estimate / (1024 * 1024),
                         sample.summary()
                     );
+                    // Admission covers the steady state. Warn (run_sim.sh
+                    // echoes this line) when the headroom leaves no room for
+                    // the transient copy a re-import or full snapshot export
+                    // needs later; that peak is what OOM-killed FAFB.
+                    let transient =
+                        crate::monitor::runtime_peak_transient_bytes(estimate, payload_bytes);
+                    if let Some(shortfall) = crate::monitor::peak_shortfall_bytes(
+                        sample.headroom_bytes,
+                        estimate,
+                        transient,
+                    ) {
+                        nm_err!(
+                            "[warn] memory-peak: node {} has no room for a runtime peak: ~{} MB \
+                             steady + ~{} MB transient exceeds the {} MB headroom (min of the \
+                             scope cap and MemAvailable) by ~{} MB; a re-import or full snapshot \
+                             export may be OOM-killed. Free memory, close other applications or \
+                             shard across more nodes.",
+                            args.brain_id,
+                            estimate / (1024 * 1024),
+                            transient / (1024 * 1024),
+                            sample.headroom_bytes.unwrap_or(0) / (1024 * 1024),
+                            shortfall / (1024 * 1024)
+                        );
+                    }
                     if let Ok(s) = std::fs::read_to_string(network_path) {
                         preload_snapshot_json = Some(s);
                         preload_cfg = Some(metadata.net);
@@ -4724,13 +4748,15 @@ async fn start_distributed(args: &Cli) -> anyhow::Result<crate::distributed::Dis
             }
 
             if let Some(mut cfg) = preload_cfg {
-                let preload_config_fingerprint = preload_snapshot_json
+                // Hash of the startup bytes, so an orchestrator resending the
+                // same file needs no decode.
+                let preload_raw_fingerprint = preload_snapshot_json
                     .as_ref()
-                    .map(|json| config_fingerprint(json.as_bytes()))
+                    .map(|json| crate::distributed::raw_payload_hash(json.as_bytes()))
                     .or_else(|| {
                         serde_json::to_vec(&cfg)
                             .ok()
-                            .map(|bytes| config_fingerprint(&bytes))
+                            .map(|bytes| crate::distributed::raw_payload_hash(&bytes))
                     });
                 if (matches!(args.neuron_model, NeuronModel::Aarnn)
                     || matches!(args.learning, LearningRule::Aarnn))
@@ -4772,15 +4798,54 @@ async fn start_distributed(args: &Cli) -> anyhow::Result<crate::distributed::Dis
                 let mut runner =
                     Runner::new(lif.clone(), stdp.clone(), cfg.clone(), model, learning);
 
-                if let Some(json) = preload_snapshot_json.as_deref() {
-                    if let Err(e) = runner.import_network_json(json) {
-                        nm_err!(
+                // Fingerprint the preloaded network the way the load path
+                // fingerprints the orchestrator's later LoadNetwork, so an
+                // identical configuration is not applied a second time. The
+                // orchestrator derives its configuration from the same
+                // network file and config contract (`metadata.net`, its
+                // deployment overrides and `apply_io_contract`), and
+                // deployment metadata is excluded from the hash, so `cfg`
+                // here matches it. Before, this stored a hash of the raw file
+                // bytes, which never matched; the first load re-applied the
+                // FAFB configuration and the worker was OOM-killed.
+                let mut preload_snapshot_hash = None;
+                if let Some(json) = preload_snapshot_json.take() {
+                    // Hash the whole checkpoint only when the orchestrator
+                    // will hold and send it (see
+                    // `orchestrator_holds_startup_snapshot`); for larger
+                    // snapshots it sends the configuration only.
+                    let hash_snapshot = orchestrator_holds_startup_snapshot(json.len());
+                    match crate::runner::decode_snapshot_with_profile_backfill(&json) {
+                        Ok(mut snapshot) => {
+                            // Free the text (2.7 GB for FAFB) before the
+                            // runner state is built from the decoded copy.
+                            drop(json);
+                            if hash_snapshot {
+                                preload_snapshot_hash =
+                                    Some(crate::distributed::snapshot_fingerprint(&mut snapshot));
+                            }
+                            if let Err(e) = runner.import_snapshot(snapshot) {
+                                nm_err!(
+                                    "[warn] Failed to preload startup snapshot for node {}: {}",
+                                    args.brain_id,
+                                    e
+                                );
+                            }
+                        }
+                        Err(e) => nm_err!(
                             "[warn] Failed to preload startup snapshot for node {}: {}",
                             args.brain_id,
                             e
-                        );
+                        ),
                     }
                 }
+                let preload_config_fingerprint = preload_raw_fingerprint.map(|raw| {
+                    crate::distributed::ConfigFingerprint::preloaded(
+                        raw,
+                        &cfg,
+                        preload_snapshot_hash,
+                    )
+                });
 
                 // Ensure robot/runtime I/O contract comes from the active config,
                 // even when startup snapshots carry stale S/O dimensions.
