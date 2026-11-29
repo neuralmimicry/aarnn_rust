@@ -2,14 +2,23 @@
 
 This study drives a simulated *Ciona intestinalis* tadpole larva with the larva's published connectome and asks whether the explorer's GNAT-guided reduction keeps its behaviour. Everything here is simulated. The connectome is real; the cell dynamics, the transducers and the body are declared engineering assumptions, so a preserved behaviour is a property of this model, not of the animal. The living plan is [docs/execplans/ciona-tadpole.md](../execplans/ciona-tadpole.md).
 
-RESULTS_PLACEHOLDER
+## Results in brief
+
+| Question | Answer |
+|---|---|
+| Does the connectome drive the body? | Yes, weakly. Under the declared dynamics v1 the motor ganglion bursts at ~12 Hz and the tail beats; the larva swims ~1 body length per second while sinking head-down. The beats only partly alternate (antiphase index -0.45). Shadow, touch, light-direction and tilt inputs change the motor pattern by 5-15 % in open loop; in the body there is no reliable shadow, touch, phototactic or gravitactic response. |
+| What did GNAT-guided reduction remove? | 68 of 233 hidden cells (29 %): 66 verified-inert cells (no path to a muscle, almost all of unknown transmitter) plus `70` (BVIN) and `AMG1`. That is 2 of the 167 cells that can influence a muscle (1.2 %), against 4 of 143 (2.8 %) for the designed fly circuit. Synapses 2292 to 2139 (-6.7 %), state bytes -46 %. |
+| Is behaviour preserved? | The open-loop contract passes on the locked split; the exported bundle reproduces its validation. In the body the reduced network matches the full network in 26 of 28 trial-seeds; the 2 failures are touch-response latencies at the noise level. |
+| Was the search the limit? | Yes. Every searched proposal passed, and the budget (100) stopped it. Removing all 105 individually dispensable cells at once (45 %) passes the development seeds but fails the locked validation on the otolith roll tasks, so this union is not a valid reduction. A larger budget might find a valid one between 165 cells (validated) and 128 (this union, invalid). |
+| Controls | Random reductions of the same size: 0 of 5 pass (uniform), 0 of 5 pass (inert + 2 random). Degree-preserving shuffles: 0 of 11 tasks, rhythm lost in the body. Paralysed body: passes 11 of 28 closed-loop trial-seeds, exposing the gravity and lamp measures as non-discriminating. |
+| Biological validity | Not assessed. The transmitters of 127 cells are unknown, dynamics and body are declared assumptions, and the contract compares the model with itself. |
 
 ## 1. Data and provenance
 
 - **Connectome.** Ryan K, Lu Z, Meinertzhagen IA (2016). The CNS connectome of a tadpole larva of *Ciona intestinalis* (L.) highlights sidedness in the brain of a chordate sibling. eLife 5:e16962, DOI 10.7554/eLife.16962. Licence CC BY 4.0 (copyright Ryan et al.).
 - **Transmitters.** Kourakis MJ et al. (2019). Parallel visual circuitry in a basal chordate. eLife 8:e44753, DOI 10.7554/eLife.44753. Licence CC BY 4.0.
 - **Not used.** The PNS paper (Ryan, Lu and Meinertzhagen 2018, J Comp Neurol, DOI 10.1002/cne.24353) is closed. PNS cells enter only as they appear in the 2016 matrices and its Figure 1 cell-type key.
-- **Archive.** `qc01:/home/srv-archive/connectomes/ciona_ryan2016/` holds the seven eLife source-data workbooks (3.37 MB, `raw/`), the five Kourakis 2019 source files (`kourakis2019/`), both article records, `SOURCE.md` (citations, licences, URLs), `MD5SUMS`, `SHA256SUMS` and `download.log`. Nothing from the datasets is committed.
+- **Archive.** `qc01:/home/srv-archive/connectomes/ciona_ryan2016/` holds the seven eLife source-data workbooks (3.37 MB, `raw/`), the five Kourakis 2019 source files (`kourakis2019/`), both article records, `SOURCE.md` (citations, licences, URLs), `MD5SUMS`, `SHA256SUMS` and `download.log`. `derived/` holds the converted documents, the report and the shuffles (with `SHA256SUMS`), and `study-2026-11-28/` holds the explorer projects, the exported bundle, the reduced network and every closed-loop battery and score. Nothing from the datasets is committed.
 
 | File | URL | MD5 |
 |---|---|---|
@@ -96,15 +105,15 @@ How the MG values were chosen (open-loop `ciona-sim probe` sweeps, section 4): d
 ## 3. Body and environment (`ciona_tadpole`)
 
 - **Generator.** `scripts/embodiment_ciona.py` (run with the pinned MuJoCo 3.17 Python environment, `--network` = a converted document, `--check` verifies) writes `sim/content/embodiments/generated/ciona_tadpole.{xml,json,config.json}`. It reuses `embodiment.py`'s base world, element and digest helpers but has its own entry point (section 8).
-- **Scale.** A 1 mm larva cannot run in SI metres: segment inertias fall below MuJoCo's mjMINVAL. Lengths are x50 (a 1.02 mm larva becomes a 0.051 m body) and time is not scaled, so tail-beat frequency and the network's 1 ms tick stay real. Velocities then scale by 50, so the water's viscosity is raised by 50^2 (1.07e-3 to 2.7 Pa s), which keeps the larva's Reynolds number (about 1 to 30, the ascidian-larva regime; McHenry et al. 2003). The viscous time constant (~2 ms) is scale-invariant, so the step is 0.5 ms with MuJoCo's implicit integrator.
+- **Scale.** A 1 mm larva cannot run in SI metres: segment inertias fall below MuJoCo's mjMINVAL. Lengths are x50 (a 1.02 mm larva becomes a 0.051 m body) and time is not scaled, so tail-beat frequency and the network's 1 ms tick stay real. Velocities then scale by 50, so the water's viscosity is raised by 50^2 (1.07e-3 to 2.7 Pa s), which keeps the larva's Reynolds number (about 1 to 30, the ascidian-larva regime; McHenry et al. 2003). The viscous time constant (~2 ms) is scale-invariant; MuJoCo's implicit integrator (fluid-force velocity derivatives included) keeps a 2 ms step stable, one physics step per 2 ms network frame as every adapter assumes.
 - **Fluid.** MuJoCo's ellipsoid fluid model on every segment (viscous and quadratic drag, added-mass, Kutta lift and Magnus terms), sea water 1025 kg/m^3, larva 1050 kg/m^3 (slightly negatively buoyant), trunk centre of mass 10 % of its height ventral.
 - **Mechanics.**
   - trunk: ellipsoid 0.30 x 0.17 x 0.20 mm (real), the free root;
   - tail: 8 segments (0.72 mm), yaw hinges with notochord stiffness 2e-3 N m/rad and armature 2e-9 kg m^2 (the water's added rotational inertia, rho pi h^2 l^3 / 3);
   - fins: height tapering from 0.12 to 0.05 mm, twisted 0.12 rad about the body axis.
-- **Muscles.** One torque motor per joint (gear 2.4e-3 N m, profile 1.0 to 0.4 from base to tip). A joint's command is `0.5 (mul + mulm) - 0.5 (mur + murm)`, low-passed with 20 ms. Muscle excitation spreads posteriorly through the gap-junction-coupled muscle cells (Bone 1992, cited by Ryan et al.), so joint k receives the band command k x 2.5 ms later (actuator field `conduction_delay_s`, applied by the closed loop).
+- **Muscles.** One torque motor per joint (gear 2.4e-3 N m, profile 1.0 to 0.4 from base to tip). A joint's command is `0.5 (mul + mulm) - 0.5 (mur + murm)`, low-passed with 20 ms. Muscle excitation spreads posteriorly through the gap-junction-coupled muscle cells (Bone 1992, cited by Ryan et al.), so joint k receives the band command k x 2 ms later (actuator field `conduction_delay_s`, applied by the closed loop; 14 ms base to tip).
 
-  Calibration with a programmed 30 Hz beat (`calib2.py` sweep, 2 s):
+  Calibration with a programmed 30 Hz beat (a scratch MuJoCo-Python sweep, 2 s, at a 0.5 ms step and 2.5 ms per segment, before the step became 2 ms):
 
   | Notochord (N m/rad) | Gear scale | Path speed | Tail-tip excursion | Stable |
   |---|---|---|---|---|
@@ -113,7 +122,9 @@ How the MG values were chosen (open-loop `ciona-sim probe` sweeps, section 4): d
   | 2e-3, armature 2e-9 | x1000 | 5.9 BL/s | 0.42 BL | yes |
   | 2e-3, armature 1e-12 | x250 | | | no (step instability) |
 
-  The chosen gear (x600) gives the network's partial activations a few body lengths per second at best. Without the conduction delay the same beat made almost no thrust (a standing wave); with 2.5 ms per segment the wave travels.
+  - **Chosen gear (x600).** It gives the network's partial activations a few body lengths per second at best.
+  - **The delay makes the wave travel.** Without the conduction delay the same beat made almost no thrust (a standing wave).
+  - **Re-checked at the final 2 ms step.** The beat is stable: 2.6-3.5 BL/s path with 2 ms per segment, 1.1 BL/s without delay, tip excursion 0.29-0.32 BL.
 - **Sensors.** One per receptor cell, in transducer order, bound by the record's `neural_sensory_names`:
   - **ocellus** (`legacy-light`, new): irradiance from the scene lamp through a pigment-cup acceptance cone on the right of the brain vesicle, axis tilted by each photoreceptor's outer-segment direction (Figure 3 `osa`/`osp`/`osd`). PR-I report sustained darkness (`dark`: ciliary photoreceptors hyperpolarise to light), PR-II an OFF transient (`off`: relative dimming below a 150 ms adapted level, the dimming circuit), PR-III sustained darkness;
   - **otolith** (`legacy-gravity`, new): gravity in trunk axes on each antenna cell's axis, 0.5 + 0.5 cos. The axes point from the otolith towards the two somata (Figure 3: Ant1 on the ventral midline, Ant2 ventral-right and 12 um posterior): Ant1 ventral and 35 degrees anterior, Ant2 ventral-right and 35 degrees posterior. A first version without the anterior-posterior components could not tell head-up from head-down (identical open-loop responses), and was replaced before any reported run;
@@ -122,7 +133,7 @@ How the MG values were chosen (open-loop `ciona-sim probe` sweeps, section 4): d
 - **Environment.** A 0.4 m (8 mm real) sea-water column with glass walls; the surface at 0.4 m; a point lamp (`point-lamp-v1`: position, intensity, ambient 0.15, piecewise-constant schedule) at the +x wall; gravity; touch either by contact with the walls or as a virtual 30 ms stimulus of the touch receptors (the closed loop's touch trials).
 - **New engine code** (additive): `Scene.light` (`LightSource`) and `Sensor.tau_s` in `crates/aarnn-embodiment`; `legacy-light` and `legacy-gravity` in `adapters/mujoco/src/legacy.rs`.
 
-## 4. Network behaviour (open loop)
+## 4. Network behaviour
 
 ### Choosing the dynamics
 
@@ -224,7 +235,48 @@ Profile `configs/explorer/ciona.toml`: `effective-delivery-graded-v1` (the netwo
 
 The motor ganglion bursts continuously, so at tau 5 ms a trial's activity is a few very large threads (mean size ~500 events): one long thread per trial runs through the MG rhythm. At tau 2.5 ms the same traces split into ~980 GNATs of ~11 events (sensitivity table of the analysis record). GNAT participation is therefore a coarse ranking signal here. The single-ablation screen (each cell removed alone, scored on the full contract) does most of the work.
 
-REDUCTION_TEXT
+### Search
+
+| Step | Result |
+|---|---|
+| 1. revalidate the full network (development) | pass |
+| 2. verified-inert cells (no chemical or electrical path to any muscle) | 66 removed together, pass |
+| 3. single-ablation screen of the other 167 cells | 39 individually dispensable, 128 essential (70 of them fail all 11 tasks alone) |
+| 4. beam, round 2 (inert + one of the 39) | 39 of 39 pass |
+| 4. beam, round 3 (inert + two of the 39) | 60 of 60 evaluated pass; the 100-proposal budget ends the search |
+| selection (minimum state bytes) | candidate `94e2f88c92c3`: inert + `70` + `AMG1` |
+| locked validation (seeds 101-104) | reference agreement and behavioural preservation **passed**; biological validity not assessed |
+| export + clean-process `verify-bundle` | re-import ok, reproduces its validation (`status: validated`) |
+
+### What was removed
+
+| | Hidden cells | Synapses (chemical + electrical, incl. I/O) | State bytes (proxy) | Step latency (this host) |
+|---|---|---|---|---|
+| full network | 233 | 2292 | 2 080 608 | 2.30 ms |
+| GNAT-reduced candidate | 165 (-68, -29 %) | 2139 (-153, -6.7 %) | 1 114 464 (-46 %) | 0.59 ms |
+
+The latency was measured under very different host load (load average ~50 for the intact runs, lower later), so it is not a valid comparison. The state-byte proxy falls with the square of the dense hidden layer.
+
+- **The 66 verified-inert cells** are 16 BVINs, 15 unclassified cells, 14 coronet cells, all 7 PR-III, 3 RTENs, NeckNL/NeckNR, vacIN1/vacIN2, and PNIN, prIN, ambiguous, PMGN2, midtail7, pnw and pnx (one each). 62 of them have no transmitter in Kourakis et al. 2019, so their chemical outputs were never in the executable network; the other 4 are glutamatergic PNS cells whose targets are all unknown-sign cells. Their removal is provably output-neutral **under assumption v1**. It says nothing about the cells' biological role: it is a consequence of the missing transmitter data.
+- **The two searched removals** are `70` (a coronet-associated BVIN, unknown transmitter, so gap junctions only) and `AMG1` (GABAergic ascending MG interneuron, Kourakis 2019). The 39 individually dispensable cells are mostly BVINs (13), unclassified (6), PNINs (5), apical trunk epidermal neurons (aATEN 4, pATEN 4), DCEN (2) and single AMG, BPIN, MTN, RTEN and PR-II cells.
+
+### Against the designed fly circuit
+
+- **The fly.** In VX-001 the same explorer removed 4 of 143 hidden cells (2.8 %) from the designed *Drosophila* circuit, under a learned-state contract.
+- **The Ciona larva.** Here it removed 68 of 233 (29 %), or **2 of the 167 cells that can influence a muscle (1.2 %)** once the 66 provably inert cells are set aside. Measured that way, the real connectome under declared dynamics is about as incompressible as the designed fly circuit.
+- **A budget limit, not a functional one.** Every searched proposal passed (39 singles, 60 pairs), so the 100-proposal budget, not function, stopped the search. The union test in section 7 asks how far removal can actually go.
+
+### Depth
+
+`aarnn-explorer depth-report`, development split, 22 trials each:
+
+| Network | Hidden | GNATs per trial | Mean depth | Max depth | Depth per participating neuron | Max participating |
+|---|---|---|---|---|---|---|
+| full | 233 | 25.4 | 17.6 | 477 | 0.64 | 170 |
+| GNAT-reduced | 165 | 4.3 | 129.3 | 477 | 1.59 | 127 |
+
+- **The deepest chain is unchanged** (477 edges, the motor-ganglion thread).
+- **Mean depth rises only arithmetically.** The removed cells (PR-III, coronet and BV cells, among others) produced many short threads of their own; without them, almost every remaining event belongs to the long MG thread. That is a change in the mix of threads, not added computation depth.
 
 ## 7. Controls
 
@@ -247,7 +299,39 @@ The paralysed network passes 11 of 28 trial-seeds. The battery therefore tests t
 
 ### Random reductions of the same size
 
-RANDOM_TEXT
+Explorer `experiment` in a separate project (`target/ciona-controls`, same source and contract, development split). Plans come from `ciona-sim random-plan` with seeds 1-5. The intact and sham controls reproduce the intact verdict, and the source is unchanged. Two families of the candidate's size (k = 68, and k = 67 as a sensitivity check):
+
+| Family | k | Seeds passing the contract | Tasks failed per seed |
+|---|---|---|---|
+| A: k cells uniformly from all 233 | 68 | **0 / 5** | 11, 11, 11, 11, 11 |
+| A | 67 | 0 / 5 | 11, 11, 11, 11, 11 |
+| B: the 66 inert cells + (k - 66) random others | 68 | **0 / 5** | 11, 1, 11, 11, 11 |
+| B | 67 | 1 / 5 | 11, 0, 1, 11, 9 |
+
+- **Random reductions fail.** A random reduction of the candidate's size never keeps the contract. Even after the free removal of the inert cells, adding two random cells fails in every seed, and adding one fails in 4 of 5.
+- **The screen is what finds them.** The GNAT-guided search found a passing pair at once, because its single-ablation screen picks the 39 cells that are individually dispensable; 128 of the 167 are not.
+
+### How far removal goes: the union of all individually dispensable cells
+
+The 66 inert cells and all 39 individually dispensable cells were removed together (105 of 233 cells, 45 %) as one `experiment` intervention. It **passes the development split but fails the locked validation** (seeds 101-104) on `roll-left` and `roll-right`, the otolith tasks. Cells that are dispensable one at a time are not jointly dispensable. That is why the optimiser revalidates every cumulative removal, and why selection and validation use disjoint seeds. In the body the union keeps swimming (11.6 Hz) but passes 21 of 28 trial-seeds, losing the touch-window measures.
+
+### Every network in the body
+
+Closed-loop battery scored against the full network (7 trials x 4 seeds = 28 trial-seeds; 11 of them pass even for a paralysed body):
+
+| Network | Cells removed | Open-loop contract | Closed-loop trial-seeds passed | Swim beat / path |
+|---|---|---|---|---|
+| full | 0 | reference | 28 | 11.6 Hz / 0.97 BL/s |
+| **GNAT-reduced** (validated) | 68 | pass (development and locked) | **26** (2 touch-trunk latencies) | 11.5 Hz / 0.97 BL/s |
+| union (inert + 39 dispensable) | 105 | pass (development), **fail (locked: roll-left, roll-right)** | 21 | 11.6 Hz / 1.06 BL/s |
+| random B, k = 68, seed 2 (inert + 2) | 68 | fail (1 task) | 27 | 11.6 Hz / 0.97 BL/s |
+| random A, k = 68, seed 1 (uniform) | 68 | fail (11 tasks) | 20 | 11.0 Hz / 0.98 BL/s |
+| shuffled, seeds 1 / 2 / 3 | 0 (rewired) | fail (11 tasks) | 12 / 9 / 3 | 0.6, 0.1, 0 Hz |
+| paralysed (MNs ablated) | 10 MNs | not run | 11 | 0 Hz / 0.26 BL/s |
+
+- **The closed loop is coarser than the open-loop contract.** It measures swimming vigour and rhythm, and motor activity around events. A random reduction that misses the motor ganglion keeps those, and passes most closed-loop trials while failing the open-loop contract.
+- **The open-loop contract is the strict test.** It sees the 20 ms beat pattern under every sensory condition. The GNAT-reduced network passes it on the locked split; no random reduction of its size does.
+- **What breaks swimming.** The shuffled connectomes and the paralysed body do lose swimming in the closed loop.
 
 ### Degree-preserving shuffled connectome
 
@@ -257,7 +341,15 @@ RANDOM_TEXT
 - **What is preserved.** Every cell keeps its in- and out-degree, its out-strength and its sign, and its gap degree. The transducer and neuromuscular edges are kept, so the body interface is unchanged.
 - **How it is scored.** Against the full network's contract with the explorer's own oracle (`ciona-sim contract`, which calls `aarnn_explorer::tasks::evaluate` with the full network as the reference).
 
-SHUFFLE_TABLE
+| Shuffle seed | Open-loop contract (development) | Closed-loop trial-seeds passed (of 28) | Closed-loop swim: beat, path |
+|---|---|---|---|
+| 1 | 0 of 11 tasks, 0 of 22 trials | 12 | 0.56 Hz, 0.62 BL/s |
+| 2 | 0 of 11, 0 of 22 | 9 | 0.12 Hz, 0.76 BL/s |
+| 3 | 0 of 11, 0 of 22 | 3 | 0.00 Hz, 1.05 BL/s |
+| full network | (reference) | 28 | 11.6 Hz, 0.97 BL/s |
+
+- **Wiring, not degree statistics.** Shuffled connectomes stay active (none is quiescent) but lose the motor rhythm entirely. They fail every open-loop task and every swim, shadow and touch trial; their closed-loop passes are the non-discriminating gravity and lamp measures. The behaviour depends on the specific wiring, not on the degree sequence, signs and contact strengths alone.
+- **The rhythm lives in the MG.** The shuffles fixed the transducer and neuromuscular edges, so the rhythm must come from the specific motor-ganglion wiring (MGIN-MN coupling, crossed ACIN inhibition).
 
 ## 8. Limitations and open issues
 
@@ -326,7 +418,8 @@ $X export --project $P --config $C --candidate selected --output target/ciona-bu
 $X verify-bundle --bundle target/ciona-bundle
 $X derive --project $P --source ciona --name ciona-reduced --lower-like selected --write $OUT/ciona_reduced.network.json
 # 4. controls: random reductions of the same size, shuffled connectome against the full contract
-$X experiment --project $P --config $C --plan RANDOM_PLAN.json
+target/release/ciona-sim random-plan --network $N --k 68 --seeds 1,2,3,4,5 --output $OUT/randomA_k68.json
+$X experiment --project $P --config $C --plan $OUT/randomA_k68.json
 target/release/ciona-sim contract --reference $N --candidate $OUT/ciona_shuffled_s1.sparse.json \
   --suite examples/explorer/tasks/ciona_open_loop.toml --split development
 # 5. closed loop: battery per network, scored against the full network
@@ -336,4 +429,4 @@ target/release/ciona-sim battery --network $OUT/ciona_reduced.network.json --mod
 target/release/ciona-sim score --reference $OUT/full.json --candidate $OUT/reduced.json
 ```
 
-Wrap heavy runs in `systemd-run --user --scope -p MemoryMax=16G -p MemorySwapMax=0`.
+Check `free -g` and the load first, and wrap heavy runs in `systemd-run --user --scope -p MemoryMax=12G -p MemorySwapMax=0` (the laptop is shared); on Slurm nodes pass `--mem`.

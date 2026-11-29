@@ -78,7 +78,11 @@ Recorded 2026-11-28 22:30Z (worktree `.claude/worktrees/agent-a244805e34011f3f8`
 - [x] `2026-11-28 23:14Z` Body switched to a 2 ms step (stable with the implicit integrator; one step per frame like every adapter) and 2 ms per-segment conduction delay; full-network closed-loop battery (7 trials x 4 seeds x 4 s) rerun: unchanged by the neuron reordering.
 - [x] `2026-11-28 23:25Z` GNAT analysis of the full network: 25.3 GNATs per trial, mean depth 18.4, 99 of 233 hidden cells never in a GNAT, calibration `uncertain` (default threshold). Shuffled controls (seeds 1-3) failed all 11 open-loop tasks. Paralysed control (10 MNs ablated) battery: passive sinking, head-down, like the full network on dz and heading.
 - [!] `2026-11-28 23:35Z` Found that head-up and head-down gave identical otolith readings (both antenna axes had no anterior-posterior component). Stopped the optimiser (by PID), fixed `ANTENNA_AXES` (D-CT-008), regenerated body and suite.
-- [~] `2026-11-28 23:40Z` Pipeline restarted on a fresh project; full battery, paralysed score and shuffled contracts rerun.
+- [x] `2026-11-28 23:40Z` Pipeline restarted on a fresh project; full battery, paralysed score and shuffled contracts rerun (shuffles: 0/11 tasks each; closed loop 12, 9, 3 of 28 trial-seeds).
+- [x] `2026-11-29 00:32Z` Random controls (`ciona-sim random-plan`, explorer `experiment`, seeds 1-5): uniform k=67/68 0/5 pass; inert + random k=67 1/5, k=68 0/5.
+- [x] `2026-11-29 01:22Z` Optimise/validate/export/verify/derive done: candidate `94e2f88c92c3` removes the 66 verified-inert cells + `70` + `AMG1` (233 -> 165 hidden); locked validation passed; bundle reproduces its validation. Beam budget-limited (39/39 singles and 60/60 pairs passed).
+- [x] `2026-11-29 07:05Z` Resumed after a stop. New user rule: avoid memory pressure; check `free -g`/load first; local runs capped at 12 GB (systemd-run `MemoryMax=12G`), Slurm runs with `--mem`; avoid qc01 and qc05 for compute. Earlier runs used 16 GB/8 GB scopes. Running (12 GB scope): union test (inert + all 39 dispensable), reduced-network baseline/analyse for the depth report, closed-loop batteries of the reduced network and two random controls.
+- [x] `2026-11-29 07:24Z` Union (105 cells) passes development, fails locked (roll-left/right); closed loop 21/28. Reduced network closed loop 26/28; random B k68 s2 27/28; random A k68 s1 20/28. Depth report: max depth 477 unchanged, mean depth 17.6 -> 129 (shallow threads of removed cells gone). Projects, bundle, batteries archived to qc01.
 
 ## Validation and acceptance
 
@@ -126,8 +130,41 @@ Validation (model adequacy) is limited to agreement with the full network under 
 - D-CT-007 (2026-11-28): MG dynamics: Izhikevich CH cells for MN/MGIN/ACIN/ddN, tonic MGIN drive 10, glycinergic weights x6, gap conductance 0.005/um (sweep evidence in Progress). Clean alternation was not reached; the contract preserves the full network's own (partly alternating) pattern.
 - D-CT-003 (2026-11-28): unknown transmitter -> chemical edges excluded (assumption v1); GABA+glutamate co-expression -> inhibitory (Kourakis's disinhibitory model of PR-II).
 - D-CT-004 (2026-11-28): the body has its own generator entry point (`embodiment_ciona.py main`) and is not added to `embodiment.py`/`registry.generated.json`: every generated record's digest includes `embodiment.py`'s hash, so registering would regenerate ~95 files and conflict with concurrent body work. Registration is an open item.
-- D-CT-005 (2026-11-28): muscle excitation spreads posteriorly with a 2.5 ms per-segment conduction delay (Bone 1992 via Ryan 2016), applied by the closed loop.
+- D-CT-005 (2026-11-28): muscle excitation spreads posteriorly with a 2 ms per-segment conduction delay (2.5 ms before the step change) (Bone 1992 via Ryan 2016), applied by the closed loop.
 
 ## Outcomes & Retrospective
 
-(Filled at hand-off.)
+Recorded 2026-11-29 07:30Z. All milestones CT-1 to CT-8 are complete; the results are in `docs/connectome-explorer/ciona-tadpole.md`.
+
+**Reduction**
+
+- **Candidate.** `94e2f88c92c3` keeps 165 of 233 hidden cells. It removes the 66 verified-inert cells plus `70` and `AMG1`.
+- **Validation.** It passes locked validation, its bundle reproduces that validation, and it matches the full network in 26 of 28 closed-loop trial-seeds.
+- **Against the fly.** It removes 2 of the 167 influence-capable cells, against 4 of 143 for the designed fly circuit.
+- **Search budget.** The beam was budget-limited. Removing the union of all 105 individually dispensable cells passes development but fails locked validation (roll-left, roll-right).
+
+**Controls**
+
+- **Random reductions.** Size-matched random reductions: 0 of 5 (uniform) and 0 of 5 (inert + 2) pass the open-loop contract.
+- **Shuffled connectome.** Degree-preserving shuffles fail all 11 tasks and lose the rhythm in the body.
+- **Paralysed body.** It passes 11 of 28 closed-loop trial-seeds, which shows that the gravity and lamp measures do not discriminate.
+- **Closed loop is coarse.** Random reductions that spare the motor ganglion pass most closed-loop trials. The open-loop contract is the strict test.
+
+**What went right**
+
+- **Modular tools.** The converter is pure Rust and needs no new dependencies, and the study reuses the explorer's own execution recipe and oracle (`exec::run_with`, `tasks::evaluate`) instead of copying them.
+- **Mistakes caught.** The paralysed and shuffled controls exposed weak measures; the pitch-blind otolith was caught by an identical-response check.
+
+**What did not**
+
+- **No clean alternation.** The declared dynamics never produced clean left/right alternation.
+- **Little transmitter data.** A third of the interneuronal contacts lack transmitter data.
+- **Restarts.** Two restarts (event ordering, otolith) cost about an hour of the shared host, and the search ran at ~2 jobs per minute under host load.
+
+**Open items**
+
+- the `exec.rs` event-ordering fix (D-CT-006);
+- registering `ciona_tadpole` in `embodiment.py` (D-CT-004);
+- a larger-budget search, or a union search with cumulative validation;
+- an alternation-producing dynamics version (v2) and a sign ensemble for the unknown cells;
+- a physical touch probe and lamp-relative start poses in the closed loop.
