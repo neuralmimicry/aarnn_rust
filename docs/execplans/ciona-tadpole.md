@@ -82,7 +82,16 @@ Recorded 2026-11-28 22:30Z (worktree `.claude/worktrees/agent-a244805e34011f3f8`
 
 ## Validation and acceptance
 
-See the milestone gates; results and exact commands are recorded in the study document as they are produced.
+Results and the full command sequence are in the study document (sections 4-7 and 9). Mechanism checks run so far:
+
+- `cargo test --release -p ciona-tadpole` (converter: xlsx reader, natural order, degree-preserving shuffle; 5 tests) and `--features sim --lib` (adds the beat/antiphase metric; 6 tests): pass.
+- `cargo test --release -p aarnn-embodiment` (26, including `point_lamp_schedule_cone_and_ambient`): pass.
+- `cargo test --release -p aarnn-mujoco --features native --test native -- all_thirty_native_models_and_reset_snapshots all_profiles_have_explicit_npc_mechanics_and_stop_clears_drives`: pass (30 bodies including `ciona_tadpole`).
+- `scripts/embodiment_ciona.py --check`: verified.
+- `rustfmt --edition 2024 --check` on every touched Rust file: clean. Clippy is not installed in the pinned toolchain (not-run, as recorded in the explorer plan).
+- Explorer: import (`declared-cold-start` / `structural-only`), baseline development and locked (self-reference pass, not quiescent), analyse (22 traces, `effective-delivery-graded-v1`).
+
+Validation (model adequacy) is limited to agreement with the full network under declared assumptions; no biological validity is claimed.
 
 ## Rollout, compatibility and rollback
 
@@ -111,7 +120,7 @@ See the milestone gates; results and exact commands are recorded in the study do
 
 - D-CT-001 (2026-11-28): receptor cells are hidden cells driven by transducer channels; muscles are outputs. Alternative (receptors as `sensory` role) would drop every synapse and gap junction onto receptors (the native format gives sensory channels no inputs).
 - D-CT-002 (2026-11-28, amended the same day): Reynolds-similar scaling, lengths x50, time x1, viscosity x2500, MuJoCo ellipsoid fluid model, implicit integrator; step 2 ms (first 0.5 ms; 2 ms proved stable and matches the adapters' one step per frame).
-- D-CT-006 (2026-11-28): the converter orders hidden cells spiking-first, then graded, so the explorer's capture emits events sorted by neuron within a tick (it writes spikes before graded-equivalent events, and GNAT construction rejects unsorted events). The proper fix belongs in `crates/aarnn-explorer/src/exec.rs` (merge or sort a tick's events), which other agents are changing: open issue.
+- D-CT-006 (2026-11-28): the converter orders hidden cells spiking-first, then graded, so the explorer's capture emits events sorted by neuron within a tick (it writes spikes before graded-equivalent events, and GNAT construction rejects unsorted events). The proper fix belongs in `crates/aarnn-explorer/src/exec.rs`, which other agents are changing: open issue. In `run_with`, per sub-step the hidden spikes (`last_spk_h[0]`) are pushed in neuron order and then the graded spike-equivalents (`graded_equivalent_rate_h(0)`) in neuron order, so a graded cell with a lower index than a spiking cell breaks the `(tick, micro, neuron, id)` order checked by GNAT construction. Collecting the sub-step's hidden events, sorting them by neuron, and only then assigning sequence IDs would remove the ordering constraint.
 - D-CT-008 (2026-11-28): otolith axes point from the otolith to each antenna cell (Ant1 ventral and 35 degrees anterior, Ant2 ventral-right and 35 degrees posterior; Figure 3 puts Ant2 12 um posterior of Ant1 and right of the midline), so both pitch and roll change the readings.
 - D-CT-009 (2026-11-28): the closed-loop battery is calibrated with a paralysed network (all MNs ablated, `derive --interventions`): measures it passes are reported as non-discriminating.
 - D-CT-007 (2026-11-28): MG dynamics: Izhikevich CH cells for MN/MGIN/ACIN/ddN, tonic MGIN drive 10, glycinergic weights x6, gap conductance 0.005/um (sweep evidence in Progress). Clean alternation was not reached; the contract preserves the full network's own (partly alternating) pattern.

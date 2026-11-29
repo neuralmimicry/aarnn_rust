@@ -209,7 +209,22 @@ Beat frequency counts sign changes of the smoothed left-minus-right drive; the a
 
 ## 6. GNAT analysis and reduction
 
-GNAT_PLACEHOLDER
+Profile `configs/explorer/ciona.toml`: `effective-delivery-graded-v1` (the network mixes graded and spiking cells), tau 5 ms, development-calibrated threshold, deterministic beam (budget 100, width 2), neuron removal only, I/O protected, 6 single-thread workers.
+
+### GNATs of the full network (development split, 22 traces)
+
+| Measure | Value |
+|---|---|
+| GNATs per trial | 25.4 |
+| mean / max causal depth (edges) | 17.6 / 477 |
+| depth per participating neuron | 0.64 |
+| cells participating per trial | 158 of 233 |
+| hidden cells never in a GNAT | 101 |
+| threshold calibration | `uncertain` (the time-shifted control already exceeds 10 % of the real edges in the strongest bin); the default threshold 0.0067 is kept |
+
+The motor ganglion bursts continuously, so at tau 5 ms a trial's activity is a few very large threads (mean size ~500 events): one long thread per trial runs through the MG rhythm. At tau 2.5 ms the same traces split into ~980 GNATs of ~11 events (sensitivity table of the analysis record). GNAT participation is therefore a coarse ranking signal here. The single-ablation screen (each cell removed alone, scored on the full contract) does most of the work.
+
+REDUCTION_TEXT
 
 ## 7. Controls
 

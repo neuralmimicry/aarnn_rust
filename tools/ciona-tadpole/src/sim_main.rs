@@ -14,6 +14,7 @@
 //! ciona-sim battery --network NET --model XML --record JSON --out FILE [--seconds 4] [--seeds 1,2,3,4] [--workers 4]
 //! ciona-sim score --reference FULL.json --candidate CAND.json [--out FILE]
 //! ciona-sim contract --reference NET --candidate NET --suite TOML [--split development] [--out FILE]
+//! ciona-sim random-plan --network NET --k N --seeds 1,2,... --output PLAN.json [--include A,B] [--source ciona]
 //! ```
 
 use std::path::PathBuf;
@@ -248,6 +249,54 @@ fn run() -> Result<(), String> {
             write_json(&out, &result)?;
             let errors = result["rows"].as_array().map(|r| r.iter().filter(|x| x.get("error").is_some()).count());
             println!("{}", json!({"battery": out, "rows": result["rows"].as_array().map(Vec::len), "errors": errors}));
+            Ok(())
+        }
+        Some("random-plan") => {
+            // Size-matched random reductions for the explorer's `experiment`:
+            // per seed, `--include` cells (e.g. the verified-inert set) plus
+            // k - |include| cells drawn without replacement from the other
+            // hidden cells, as one neuron-ablation intervention.
+            let network = net::load(&PathBuf::from(need(&args, "--network")?))?;
+            let k: usize = need(&args, "--k")?.parse().map_err(|_| "--k: integer")?;
+            let seeds: Vec<u64> = need(&args, "--seeds")?
+                .split(',')
+                .map(|s| s.parse().map_err(|_| "--seeds: comma-separated integers".to_string()))
+                .collect::<Result<_, _>>()?;
+            let include: Vec<String> = arg(&args, "--include")
+                .map(|s| s.split(',').filter(|x| !x.is_empty()).map(str::to_string).collect())
+                .unwrap_or_default();
+            for c in &include {
+                if !network.hidden.contains(c) {
+                    return Err(format!("--include: {c} is not a hidden cell"));
+                }
+            }
+            if include.len() > k {
+                return Err("--include has more cells than --k".into());
+            }
+            let pool: Vec<&String> = network.hidden.iter().filter(|h| !include.contains(h)).collect();
+            let mut interventions = Vec::new();
+            for seed in &seeds {
+                let mut rng = fastrand::Rng::with_seed(*seed);
+                let mut idx: Vec<usize> = (0..pool.len()).collect();
+                rng.shuffle(&mut idx);
+                let mut ids: Vec<String> = include.clone();
+                ids.extend(idx.into_iter().take(k - include.len()).map(|i| pool[i].clone()));
+                ids.sort();
+                interventions.push(json!({
+                    "id": format!("random-k{k}-seed{seed}"),
+                    "selection": {"kind": "neurons", "ids": ids},
+                    "action": {"kind": "neuron-ablation"},
+                }));
+            }
+            let plan = json!({
+                "schema": "aarnn-explorer-plan-v1",
+                "source": arg(&args, "--source").unwrap_or_else(|| "ciona".into()),
+                "split": arg(&args, "--split").unwrap_or_else(|| "development".into()),
+                "interventions": interventions,
+            });
+            let out = PathBuf::from(need(&args, "--output")?);
+            write_json(&out, &plan)?;
+            println!("{}", json!({"plan": out, "k": k, "include": include.len(), "pool": pool.len(), "seeds": seeds}));
             Ok(())
         }
         Some("contract") => {
