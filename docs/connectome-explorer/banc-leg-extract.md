@@ -306,6 +306,22 @@ At 0.08 the search kept 372 premotor neurons, and this candidate fails on the lo
 
 It passed on the development seeds. In the shared-mode regime the ±4 ms onset jitter changes some motor neurons' rates, and two development seeds were not enough to reject removals that break them. More of the circuit is constrained when every drive recruits the shared mode, and a reduction there needs more development seeds.
 
+**Rerun with six development seeds** (Slurm job 4748 on sm00, 29 Nov 17:19-20:41 UTC; 16 workers at nice 10 in a 28 GiB scope; project `sm00:~/banc-leg-t1-s008-dev6/project`). Same extract (`t1.sparse.json` SHA-256 `dfaabdf5…`), contract and profile. The suite `banc-leg-t1-open-loop-v1-dev6` uses development seeds 1-6 and locked seeds 101-104; seeds 101 and 102 are the ones the first candidate failed.
+
+| | Two development seeds (job 4678) | Six development seeds (job 4748) |
+|---|---|---|
+| Search | budget exhausted, 600 proposals | budget exhausted, 600 proposals |
+| Premotor neurons kept | 372 | 371 |
+| Premotor neurons removed | 1260 (−77.2 %) | 1261 (−77.3 %) |
+| Synapses | 53 091 → 18 063 | 53 091 → 18 089 (−65.9 %) |
+| Step latency p50 (sm00) | 18.1 → 4.30 ms | 17.9 → 4.10 ms |
+| Locked seeds | 101, 102 | 101-104 |
+| Locked validation | **failed** | **passed**: all 8 tasks in 4 of 4 trials, every readout within tolerance |
+
+The new candidate is `dd0102b4…`. `export` and `verify-bundle` give status `validated` (bundle `sm00:~/banc-leg-t1-s008-dev6/bundle`).
+
+The two candidates differ by 29 cells: 1246 removals are shared, 15 are only in the new one and 14 only in the first. The extra development seeds changed which few removals were accepted, not the size of the reduction. The search again stopped on its budget, so a larger budget might remove more.
+
 ## 9. Body mapping (motor neurons → actuators)
 
 `aarnn-connectome-import body-map` maps an extract's motor readouts onto the leg actuators of the MuJoCo fly (`sim/content/embodiments/generated/drosophila_banc.json`), which has 24 actuators: `{l,r}{f,m,r}_{coxa,femur,tibia,tarsus}`. The mapping (version `banc-mn-muscle-to-dof-v1`) groups the motor neurons by leg (`body_part_effector`), side and muscle (`peripheral_target_type`, the MANC motor-neuron type as annotated in BANC). Each actuator command is gain × (mean agonist readout − mean antagonist readout).
@@ -394,6 +410,27 @@ The question: does the open-loop reduction keep in-body function, given that 141
 
 **Conclusion.** The open-loop reduction keeps most of the in-body function at the contract's own tolerance, far better than chance reductions of the same size or rewired networks. It is not exact: a weak, proprioceptively recruited component of the motor output depends on cells that the open-loop contract never exercised.
 
+**At scale 0.08** (Slurm job 4749 on sm01, 29 Nov; 14 networks × 4 conditions, 4 runs at a time, 2 GiB each). The same profile config, built against the 0.08 extract (profile SHA-256 `6e3c98ac…`; the same procedure rebuilds the 0.05 profile byte for byte). The networks are the two 0.08 GNAT candidates of section 8, 5 random reductions of the same size (1261 random premotor neurons removed, seeds 1-5), 3 shuffled connectomes and the noise floor (delay 1 ms and 5 ms, gain × 1.01).
+
+| Network | Readouts in tolerance (of 139; bdn2 / odn1 / turn-left / proprioception) | Readouts at the 0.005 floor | Posture error (rad) | Joint NRMSE | Joint-motion ratio | Hidden spikes |
+|---|---|---|---|---|---|---|
+| intact | | | | | | 15 916-16 539 |
+| noise floor (×3) | 139 in every case | 130-139 | 0.005-0.016 | 0.55-0.66 | 0.93-1.18 | 15 916-16 814 |
+| **GNAT, six development seeds** (passed locked validation) | **139 / 139 / 137 / 139** | 131-133 | 0.008-0.017 | 0.61-0.66 | 0.89-1.22 | 13 941-14 616 |
+| **GNAT, two development seeds** (failed locked validation) | **139 / 139 / 139 / 139** | 129-135 | 0.009-0.015 | 0.54-0.69 | 0.89-1.03 | 14 015-14 931 |
+| random reduction, same size (×5) | 97-105 | 72-83 | 0.072-0.101 | 1.53-2.08 | 0.21-0.48 | 1 666-3 002 |
+| shuffled connectome (×3) | 103-114 | 66-77 | 0.041-0.073 | 0.99-1.56 | 0.56-0.88 | 8 808-10 491 |
+
+- **The noise floor is wider than at 0.05.** In the shared-mode regime a 1 ms onset shift moves the posture by up to 0.015 rad (0.003-0.006 at 0.05).
+- **Both GNAT candidates stay at the noise floor,** even at the 0.005 floor: 129-135 readouts in tolerance, against 130-139 for the noise floor. At 0.05 the candidate fell below it (121-128 against 133-139).
+  - The six-seed candidate is equivalent in 3 of 4 conditions. Under the left turn, 2 readouts leave the tolerance and the posture error is 0.015 rad, the top of the noise floor.
+  - The two-seed candidate is equivalent in all 4.
+  - With one run per condition, the difference between them is inside the noise.
+- **The controls are far outside it.** Random reductions silence the network (10-18 % of the intact hidden spikes) and barely move the legs, with posture errors 5-6 times the noise floor. Shuffled connectomes keep 55-65 % of the spikes but lose 25-36 readouts.
+- **The removed cells carry less in-body output at 0.08 than at 0.05.** The candidates fire 85-90 % of the intact hidden spikes in the same condition, against about 50 % at 0.05. At 0.08 every open-loop drive ignites the shared mode, so the contract exercises most of the cells that proprioceptive feedback recruits.
+
+So a reduction that keeps this many cells (371 premotor) keeps the in-body function, and the open-loop locked validation was the stricter test of the two here: it rejected the two-seed candidate, which passed in the body.
+
 **Limits.**
 
 - The transducers are a declared stand-in, not fly proprioceptor encoding.
@@ -420,7 +457,7 @@ The question: does the open-loop reduction keep in-body function, given that 141
 - **Contract coverage.** P9 produces no activity at 0.05, and MDN and the turning drives reach few cells. Most of the circuit is silent under this contract (section 8), so what the reduction measures is contract coverage, not redundancy of the fly's circuit.
 - **Execution scale.** The six-leg circuit (5436 hidden) is structural-only on the dense backend (section 3). The sparse backend being built on another branch is the route to it.
 - **Body mapping.** The closed-loop profile is a harness profile, not a compiled embodiment, and joint signs are not verified (sections 9 and 9b).
-- **Contrast at 0.08.** The candidate fails locked validation: two development seeds are too few in the shared-mode regime (section 8).
+- **Contrast at 0.08.** With two development seeds the candidate failed locked validation. With six it passes (seeds 101-104), and both candidates keep in-body function at the noise floor (sections 8 and 9b). Both searches stopped on their 600-proposal budget.
 - **Not run.**
   - The `explorer_e2e` and other integration tests of `aarnn-explorer` (only `--lib` was run after the changes);
   - clippy (not in the pinned toolchain);

@@ -83,6 +83,8 @@ Verified 2026-11-28 on branch `banc-leg-circuit-extract` (from `main` b40bc2a):
 - [x] `2026-11-29 07:45Z` 0.08 contrast on sm00 (job 4678): baselines pass; 448 premotor and 96 motor cells participate in GNATs (calibration `uncertain`); optimise running (1104 cells removed at 89 evaluations, 1213 at 177). Still running at hand-off (`sm00:~/banc-leg-t1-s008/slurm-4678.out`). Finished at 08:38Z: budget exhausted at 600 proposals, candidate `a5319be7` (1260 premotor neurons removed, synapses 53 091 → 18 063). Locked validation **failed** (forward-bdn2 1 of 2 trials, feco-left 2 of 2; one readout each).
 - [x] `2026-11-29 08:20Z` Closed-loop profile `drosophila_banc_leg_t1` (`aarnn-connectome-import profile`, config `configs/connectome/drosophila_banc_leg_t1.closed-loop.toml`) and harness `adapters/mujoco/examples/banc_closed_loop.rs` (built on sm01, Slurm jobs 4712/4715, 8 G caps). Smoke run: intact BDN2, 43 readouts active, the front legs move, the body stands.
 - [x] `2026-11-29 08:45Z` Closed-loop matrix (sm01, Slurm jobs 4714/4716; 13 networks × 4 conditions; 2 GiB per run; sm01 kept ≥ 18 GB free). The GNAT candidate is equivalent in 3 of 4 conditions; under BDN2, 2 of 139 readouts leave the tolerance. Random same-size reductions and shuffled connectomes are never equivalent. With a 0.005 floor the GNAT candidate keeps 121-128 of 139 readouts (noise floor 133-139, controls 91-109). Results in banc-leg-extract.md section 9b.
+- [x] `2026-11-29 20:41Z` 0.08 contrast rerun with six development seeds (sm00, Slurm job 4748; suite `banc-leg-t1-open-loop-v1-dev6`, development 1-6, locked 101-104; 16 workers, nice 10, scope MemoryMax 28 G). Budget exhausted at 600 proposals; candidate `dd0102b4` keeps 371 premotor neurons (1261 removed, synapses 53 091 → 18 089, step p50 17.9 → 4.1 ms). Locked validation **passed** (8 tasks, 4 of 4 trials); export validated. 1246 of its removals are shared with the failed two-seed candidate.
+- [x] `2026-11-29 20:57Z` Closed-loop matrix at 0.08 (sm01, Slurm job 4749; 14 networks × 4 conditions; profile rebuilt for the 0.08 extract, `6e3c98ac`). Both 0.08 GNAT candidates stay at the noise floor, also at the 0.005 floor (129-135 of 139 readouts against 130-139); the six-seed one is equivalent in 3 of 4 conditions (left turn: 2 readouts out), the two-seed one in 4 of 4. Random same-size reductions (97-105) and shuffled connectomes (103-114) are never equivalent. Results in banc-leg-extract.md sections 8 and 9b.
 
 ## Validation and acceptance
 
@@ -135,6 +137,7 @@ The converter is a new crate and the configs are new files; removing them revert
   - The optimiser needed a search whose cost does not grow with the number of candidate cells.
   - Both fixes are small explorer changes, recorded in D-BANC-003, D-BANC-004 and D-BANC-008.
 - **Closed loop.** The open-loop reduction keeps most in-body function at the contract tolerance, far better than same-size random reductions or rewired networks. Proprioceptive feedback recruits cells the open-loop contract never exercised, and they carry a weak part of the motor output. The next contract should include closed-loop or proprioceptive tasks.
+- **0.08 contrast.** With six development seeds instead of two, the 0.08 reduction (−77 % premotor) passes locked validation. In the body, both 0.08 candidates stay at the noise floor, while random same-size reductions and rewired networks do not. At 0.08 every open-loop drive ignites the shared mode, so the open-loop contract already exercises most of the cells that proprioception recruits; at 0.05 it does not, and the 95 % reduction loses a weak proprioceptive component.
 - **M5 body mapping, plan (historical; steps 1-3 were partly done on 29 Nov as a harness profile).** The mapping file is done (section 9 of the doc).
   1. Compile a profile `drosophila_banc_leg_t1` alongside `drosophila_banc`, with `scripts/embodiment_legacy.py` or the embodiment compiler. Its sensors are the 1115 extract inputs, its outputs the 139 readouts, and each actuator `readout` comes from the body map's coefficients. Verify each joint's sign against the muscle action, for example by driving tibia-flexor motor neurons alone.
   2. Add a transducer for leg proprioception: joint angle and velocity to the FeCO, hair-plate and campaniform inputs of the same leg. The body has no such sensors yet.
@@ -143,7 +146,8 @@ The converter is a new crate and the configs are new files; removing them revert
   - Run the glutamate and scale ensembles.
   - Broaden the contract: more descending populations, rhythmic proprioceptive input, per-joint reflexes.
   - Run `explorer_e2e` and clippy.
-  - Rerun the 0.08 contrast with more development seeds; its candidate failed locked validation.
+  - Rerun the 0.08 search with a larger budget: both 0.08 searches stopped at 600 proposals.
+  - Repeat the closed-loop matrix with several runs per condition (onset jitter, sensor noise), so that candidates can be told apart inside the noise floor.
   - Compile `drosophila_banc_leg_t1` into a real embodiment profile (sim/content/embodiments) and verify joint signs.
   - Run closed-loop walking with the six-leg extract once the sparse backend lands.
   - Add proprioceptive tasks to the reduction contract.
