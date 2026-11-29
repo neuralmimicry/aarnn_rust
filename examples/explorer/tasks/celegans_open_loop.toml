@@ -15,7 +15,7 @@
 # (drosophila_open_loop.toml).
 # A simulated-body contract scored against the full network, not the animal.
 # Background from target/celegans-gnat/closed/cook_d1_30s/gait.json (sha256 4195659ff194238d).
-# Network IO from target/celegans-gnat/study/cook_d1.json (sha256 8a6bfb6952ecfaa1).
+# Network IO from target/celegans-gnat/study/cook_d1.json (sha256 a5e5c401e093993d).
 schema_version = 1
 name = "celegans-open-loop-v1"
 

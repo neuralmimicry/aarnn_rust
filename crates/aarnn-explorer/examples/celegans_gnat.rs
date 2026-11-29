@@ -73,6 +73,10 @@ enum Cmd {
         /// Label of the source build recorded in the snapshot.
         #[arg(long)]
         label: String,
+        /// Keep the source's hidden order (diagnostics; the explorer's
+        /// analysis needs spiking cells before graded cells, D-008).
+        #[arg(long)]
+        keep_order: bool,
     },
     /// Open-loop functional contract (TOML) for the study network.
     Suite {
@@ -194,6 +198,42 @@ enum Cmd {
         /// Explorer optimisation record (its `hypothesis_order`), or a JSON array of IDs.
         #[arg(long)]
         hypotheses: PathBuf,
+        #[arg(long, default_value = "1")]
+        threads: usize,
+        #[arg(long)]
+        out: PathBuf,
+    },
+    /// The optimiser's hypothesis order from an explorer project's finished screen.
+    Hypotheses {
+        #[arg(long)]
+        project: PathBuf,
+        /// The analysis object (participation) the optimiser ranked by.
+        #[arg(long)]
+        analysis: PathBuf,
+        #[arg(long)]
+        out: PathBuf,
+    },
+    /// First difference and growth of the muscle outputs of two networks.
+    Diverge {
+        #[arg(long)]
+        a: PathBuf,
+        #[arg(long)]
+        b: PathBuf,
+        #[arg(long)]
+        suite: PathBuf,
+        #[arg(long, default_value = "crawl")]
+        task: String,
+        #[arg(long, default_value = "101")]
+        seed: u64,
+    },
+    /// Neural read-out of every open-loop condition against `crawl`.
+    Probe {
+        #[arg(long)]
+        network: PathBuf,
+        #[arg(long)]
+        suite: PathBuf,
+        #[arg(long, default_value = "1")]
+        seed: u64,
         #[arg(long, default_value = "1")]
         threads: usize,
         #[arg(long)]
@@ -602,7 +642,14 @@ fn graded_last(snap: &mut Value) -> Res<Value> {
     )
 }
 
-fn prepare(input: &Path, out: &Path, config_out: &Path, depth: u32, label: &str) -> Res<Value> {
+fn prepare(
+    input: &Path,
+    out: &Path,
+    config_out: &Path,
+    depth: u32,
+    label: &str,
+    keep_order: bool,
+) -> Res<Value> {
     let mut snap = read_json(input)?;
     let src_sha = file_sha(input)?;
     let obj = snap.as_object_mut().ok_or("snapshot is not an object")?;
@@ -624,11 +671,20 @@ fn prepare(input: &Path, out: &Path, config_out: &Path, depth: u32, label: &str)
         ("morpho_growth_enabled", json!(false)),
         ("growth_enabled", json!(false)),
         ("aarnn_plasticity_enabled", json!(false)),
+        // Random "initial synaptic energy" kicks (10 mV/ms with probability
+        // randomness x dt per cell and step) are drawn in dense-index order,
+        // so lowering any cell would re-deal every later cell's kicks
+        // (D-009). The designed circuits also run with 0.
+        ("aarnn_synaptic_energy_randomness", json!(0.0)),
     ];
     for (k, v) in &set {
         net.insert(k.to_string(), v.clone());
     }
-    let reorder = graded_last(&mut snap)?;
+    let reorder = if keep_order {
+        json!({"permuted": false, "reason": "--keep-order"})
+    } else {
+        graded_last(&mut snap)?
+    };
     let obj = snap.as_object_mut().ok_or("snapshot is not an object")?;
     let net_copy = obj["net"].clone();
     let labels = obj
@@ -937,7 +993,8 @@ fn degrees(edges: &[(usize, usize)], n: usize) -> (Vec<usize>, Vec<usize>) {
 /// Directed double-edge swaps (a->b, c->d) -> (a->d, c->b): every neuron
 /// keeps its in- and out-degree; each edge keeps its presynaptic weight
 /// (so Dale's sign rule and each cell's output weights are preserved). No
-/// duplicate edge and no new autapse is created.
+/// duplicate edge is created, and autapses stay in place (none is created or
+/// removed).
 fn swap_directed(
     edges: &mut [(usize, usize, f64, f64)],
     target: usize,
@@ -954,7 +1011,14 @@ fn swap_directed(
         }
         let (a, b) = (edges[i].0, edges[i].1);
         let (c, d) = (edges[j].0, edges[j].1);
-        if a == d || c == b || b == d || set.contains(&(a, d)) || set.contains(&(c, b)) {
+        if a == b
+            || c == d
+            || a == d
+            || c == b
+            || b == d
+            || set.contains(&(a, d))
+            || set.contains(&(c, b))
+        {
             continue;
         }
         set.remove(&(a, b));
@@ -1675,6 +1739,296 @@ fn greedy(
 }
 
 // ---------------------------------------------------------------------------
+// hypotheses (from an explorer project's single-ablation screen)
+// ---------------------------------------------------------------------------
+
+/// The explorer optimiser's hypothesis order, recomputed from its finished
+/// screen jobs (`runs/*/job.json` with a `screen-<id>` intervention): a cell is
+/// a hypothesis when its single ablation fails no task; hypotheses are ordered
+/// by (1000 x failed required tasks + events in GNATs, id) as in
+/// `optimise::optimise`, so the fewest GNAT events come first.
+fn hypotheses(project: &Path, analysis: &Path, out: &Path) -> Res<Value> {
+    let a = read_json(analysis)?;
+    let participation: BTreeMap<String, u64> = a["participation"]
+        .as_array()
+        .ok_or("analysis has no participation")?
+        .iter()
+        .map(|p| {
+            (
+                p["id"].as_str().unwrap_or("").to_string(),
+                p["events_in_gnats"].as_u64().unwrap_or(0),
+            )
+        })
+        .collect();
+    let mut screened: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let runs = project.join("runs");
+    for e in std::fs::read_dir(&runs).map_err(|e| format!("{}: {e}", runs.display()))? {
+        let dir = e.map_err(|e| e.to_string())?.path();
+        let (Ok(job), Ok(res)) = (
+            read_json(&dir.join("job.json")),
+            read_json(&dir.join("result.json")),
+        ) else {
+            continue;
+        };
+        let ivs = job["interventions"].as_array().cloned().unwrap_or_default();
+        if ivs.len() != 1 || !job["lower_neurons"].as_array().is_none_or(|l| l.is_empty()) {
+            continue;
+        }
+        let Some(id) = ivs[0]["id"]
+            .as_str()
+            .and_then(|s| s.strip_prefix("screen-"))
+        else {
+            continue;
+        };
+        if res["status"].as_str() != Some("succeeded") && res["output"]["verdict"].is_null() {
+            return Err(format!("{}: screen job without a verdict", dir.display()));
+        }
+        let failed: Vec<String> = res["output"]["verdict"]["tasks"]
+            .as_array()
+            .map(|ts| {
+                ts.iter()
+                    .filter(|t| {
+                        t["required"].as_bool() != Some(false)
+                            && t["passed"].as_bool() != Some(true)
+                    })
+                    .filter_map(|t| t["task"].as_str().map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default();
+        screened.insert(id.to_string(), failed);
+    }
+    let mut importance: Vec<(u64, String, Vec<String>)> = screened
+        .iter()
+        .map(|(id, f)| {
+            (
+                1000 * f.len() as u64 + participation.get(id).copied().unwrap_or(0),
+                id.clone(),
+                f.clone(),
+            )
+        })
+        .collect();
+    importance.sort();
+    let order: Vec<String> = importance
+        .iter()
+        .filter(|x| x.2.is_empty())
+        .map(|x| x.1.clone())
+        .collect();
+    let essential: BTreeMap<String, Vec<String>> = importance
+        .iter()
+        .filter(|x| !x.2.is_empty())
+        .map(|x| (x.1.clone(), x.2.clone()))
+        .collect();
+    let rec = json!({
+        "schema": "celegans-gnat-hypotheses-v1", "project": project.display().to_string(),
+        "analysis": analysis.display().to_string(), "screened": screened.len(),
+        "hypothesis_order": order, "individually_essential": essential,
+        "participation": order.iter().map(|id| participation.get(id).copied().unwrap_or(0)).collect::<Vec<_>>(),
+    });
+    write_json(out, &rec)?;
+    Ok(
+        json!({"screened": screened.len(), "hypotheses": order.len(), "individually_essential": essential.len()}),
+    )
+}
+
+// ---------------------------------------------------------------------------
+// diverge
+// ---------------------------------------------------------------------------
+
+/// Frame-by-frame muscle output of two networks on one task and seed: the
+/// first frame at which they differ and the largest difference per 50 ms
+/// (separates systematic differences, present from the first frames, from
+/// the growth of floating-point-level differences).
+fn diverge(a: &Path, b: &Path, suite_path: &Path, task: &str, seed: u64) -> Res<Value> {
+    let suite = TaskSuite::parse(&std::fs::read_to_string(suite_path).map_err(|e| e.to_string())?)
+        .map_err(|e| e.to_string())?;
+    let t = suite
+        .tasks
+        .iter()
+        .find(|x| x.id == task)
+        .ok_or(format!("no task {task}"))?;
+    let (sa, sb) = (read_json(a)?, read_json(b)?);
+    let runs = par_map(&[sa, sb], 2, &|s| -> Res<Vec<Vec<f32>>> {
+        Ok(tasks::run_trial(s, t, seed, "frozen", None, false, false)
+            .map_err(|e| e.to_string())?
+            .1
+            .output_series)
+    });
+    let (oa, ob) = (runs[0].clone()?, runs[1].clone()?);
+    let mut first = None;
+    let mut bins = Vec::new();
+    for (f, (ra, rb)) in oa.iter().zip(&ob).enumerate() {
+        let d = ra
+            .iter()
+            .zip(rb)
+            .map(|(x, y)| (x - y).abs() as f64)
+            .fold(0.0, f64::max);
+        if first.is_none() && d > 0.0 {
+            first = Some((f * 2, d));
+        }
+        if f % 25 == 0 {
+            bins.push(0.0f64);
+        }
+        let last = bins.len() - 1;
+        bins[last] = bins[last].max(d);
+    }
+    Ok(json!({
+        "task": task, "seed": seed, "first_difference": first.map(|(ms, d)| json!({"ms": ms, "max_abs": d})),
+        "max_abs_per_50ms": bins,
+    }))
+}
+
+// ---------------------------------------------------------------------------
+// probe
+// ---------------------------------------------------------------------------
+
+/// Classes whose activity reads out the touch, tap and chemosensory responses
+/// (command interneurons, head motor neurons, cord motor neurons, receptors).
+const PROBE_CLASSES: &[&str] = &[
+    "ALM", "AVM", "PLM", "PVD", "ASH", "AWA", "AWC", "ASE", "AVD", "AVA", "AVE", "AVB", "PVC",
+    "RIM", "AIB", "AIY", "AIZ", "RIA", "RIB", "SMB", "SMD", "RMD", "DA", "VA", "DB", "VB", "AS",
+    "DD", "VD",
+];
+
+/// Open-loop neural read-out of every condition against the `crawl`
+/// condition with the same seed (identical background, wave and noise, no
+/// stimulus): per-class event rates (spikes, or graded spike-equivalents) and
+/// muscle deltas, before and after the stimulus onset.
+fn probe(network: &Path, suite_path: &Path, seed: u64, threads: usize, out: &Path) -> Res<Value> {
+    let suite = TaskSuite::parse(&std::fs::read_to_string(suite_path).map_err(|e| e.to_string())?)
+        .map_err(|e| e.to_string())?;
+    let snap = read_json(network)?;
+    let labels = &snap["connectome_labels"];
+    let sensory = strings(&labels["sensory_nodes"]).len();
+    let hidden = strings(&labels["hidden_nodes"]);
+    let outputs = strings(&labels["output_nodes"]);
+    let anat = labels["neuron_anatomy"].as_object().ok_or("no anatomy")?;
+    let class_of: Vec<String> = hidden
+        .iter()
+        .map(|n| {
+            anat.get(n)
+                .and_then(|a| a["class"].as_str())
+                .unwrap_or("")
+                .to_string()
+        })
+        .collect();
+    let runs = par_map(&suite.tasks, threads, &|task| -> Res<(
+        String,
+        tasks::TrialResult,
+        aarnn_explorer::exec::RunOutput,
+    )> {
+        let (tr, out) = tasks::run_trial(&snap, task, seed, "frozen", None, true, true)
+            .map_err(|e| e.to_string())?;
+        Ok((task.id.clone(), tr, out))
+    });
+    let mut by_task = BTreeMap::new();
+    for r in runs {
+        let (id, _, o) = r?;
+        by_task.insert(id, o);
+    }
+    let null = by_task.get("crawl").ok_or("suite has no crawl condition")?;
+    let onset = ONSET_MS as u64;
+    let windows = [
+        ("pre", 100u64, onset),
+        ("early", onset, onset + 300),
+        ("late", onset + 300, DURATION_MS as u64),
+    ];
+    let rates = |o: &aarnn_explorer::exec::RunOutput| -> BTreeMap<String, BTreeMap<String, f64>> {
+        let mut count: BTreeMap<(String, &str), f64> = BTreeMap::new();
+        for e in &o.events {
+            let j = e.neuron as usize;
+            if j < sensory || j >= sensory + hidden.len() {
+                continue;
+            }
+            let c = &class_of[j - sensory];
+            if !PROBE_CLASSES.contains(&c.as_str()) {
+                continue;
+            }
+            for (w, a, b) in windows {
+                if e.tick >= a && e.tick < b {
+                    *count.entry((c.clone(), w)).or_insert(0.0) += 1.0;
+                }
+            }
+        }
+        let mut members: BTreeMap<&str, f64> = BTreeMap::new();
+        for c in &class_of {
+            *members.entry(c.as_str()).or_insert(0.0) += 1.0;
+        }
+        let mut res: BTreeMap<String, BTreeMap<String, f64>> = BTreeMap::new();
+        for c in PROBE_CLASSES {
+            let m = members.get(c).copied().unwrap_or(0.0).max(1.0);
+            let e = res.entry(c.to_string()).or_default();
+            for (w, a, b) in windows {
+                let n = count.get(&(c.to_string(), w)).copied().unwrap_or(0.0);
+                e.insert(w.to_string(), n / m / ((b - a) as f64 / 1000.0));
+            }
+        }
+        res
+    };
+    let null_rates = rates(null);
+    let mut rows = BTreeMap::new();
+    for (id, o) in &by_task {
+        let r = rates(o);
+        let mut delta = BTreeMap::new();
+        for (c, ws) in &r {
+            let mut d = BTreeMap::new();
+            for (w, v) in ws {
+                d.insert(w.clone(), v - null_rates[c][w]);
+            }
+            delta.insert(c.clone(), d);
+        }
+        // Muscle deltas: largest |delta| of a 50 ms bin mean after onset, and
+        // the head (rows 01-06) dorsal-minus-ventral balance per window.
+        let frames = |a: u64, b: u64| (a as usize / 2)..(b as usize / 2).min(o.output_series.len());
+        let mut max_bin = (0.0f64, String::new(), 0u64);
+        let mut t0 = onset;
+        while t0 + 50 <= DURATION_MS as u64 {
+            for (k, name) in outputs.iter().enumerate() {
+                let m = |s: &Vec<Vec<f32>>| {
+                    let r = frames(t0, t0 + 50);
+                    let n = r.len().max(1) as f64;
+                    s[r].iter().map(|row| row[k] as f64).sum::<f64>() / n
+                };
+                let d = m(&o.output_series) - m(&null.output_series);
+                if d.abs() > max_bin.0.abs() {
+                    max_bin = (d, name.clone(), t0);
+                }
+            }
+            t0 += 50;
+        }
+        let head_dv = |s: &Vec<Vec<f32>>, a: u64, b: u64| -> f64 {
+            let r = frames(a, b);
+            let n = r.len().max(1) as f64;
+            let mut acc = 0.0;
+            for row in &s[r] {
+                for (k, name) in outputs.iter().enumerate() {
+                    let rown: u32 = name[3..].parse().unwrap_or(99);
+                    if rown <= 6 {
+                        acc += if name.starts_with("MD") {
+                            row[k] as f64
+                        } else {
+                            -(row[k] as f64)
+                        };
+                    }
+                }
+            }
+            acc / n / 24.0
+        };
+        let mut dv = BTreeMap::new();
+        for (w, a, b) in windows {
+            dv.insert(w, json!({"condition": head_dv(&o.output_series, a, b), "crawl": head_dv(&null.output_series, a, b)}));
+        }
+        rows.insert(
+            id.clone(),
+            json!({"class_rate_hz": r, "class_rate_delta_hz": delta, "muscle_max_bin_delta": {"delta": max_bin.0, "muscle": max_bin.1, "bin_start_ms": max_bin.2}, "head_dorsal_minus_ventral": dv}),
+        );
+    }
+    let rec = json!({"schema": "celegans-gnat-probe-v1", "network": network.display().to_string(), "network_sha256": file_sha(network)?,
+                     "suite_sha256": file_sha(suite_path)?, "seed": seed, "onset_ms": onset, "conditions": rows});
+    write_json(out, &rec)?;
+    Ok(json!({"out": out.display().to_string()}))
+}
+
+// ---------------------------------------------------------------------------
 // gait
 // ---------------------------------------------------------------------------
 
@@ -2028,7 +2382,8 @@ fn main() {
             config_out,
             depth,
             label,
-        } => prepare(&input, &out, &config_out, depth, &label),
+            keep_order,
+        } => prepare(&input, &out, &config_out, depth, &label, keep_order),
         Cmd::Suite {
             network,
             background,
@@ -2119,6 +2474,25 @@ fn main() {
             threads,
             &out,
         ),
+        Cmd::Hypotheses {
+            project,
+            analysis,
+            out,
+        } => hypotheses(&project, &analysis, &out),
+        Cmd::Diverge {
+            a,
+            b,
+            suite,
+            task,
+            seed,
+        } => diverge(&a, &b, &suite, &task, seed),
+        Cmd::Probe {
+            network,
+            suite,
+            seed,
+            threads,
+            out,
+        } => probe(&network, &suite, seed, threads, &out),
         Cmd::Gait {
             trace,
             out,
