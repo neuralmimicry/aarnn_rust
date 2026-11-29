@@ -254,39 +254,39 @@ struct Condition {
 const CONDITIONS: [Condition; 6] = [
     Condition {
         id: "swim",
-        seconds: 12.0,
+        seconds: 8.0,
         onset: 2.0,
         what: "darkness: free helical swimming",
     },
     Condition {
         id: "light-side",
-        seconds: 20.0,
+        seconds: 14.0,
         onset: 2.0,
         what: "cyan light from the +y side (phototaxis)",
     },
     Condition {
         id: "light-top",
-        seconds: 16.0,
+        seconds: 10.0,
         onset: 2.0,
         what: "cyan light from above",
     },
     Condition {
         id: "uv",
-        seconds: 20.0,
+        seconds: 14.0,
         onset: 2.0,
         what: "non-directional UV-violet (UV avoidance)",
     },
     Condition {
         id: "pressure",
-        seconds: 12.0,
-        onset: 4.0,
+        seconds: 8.0,
+        onset: 3.0,
         what: "+100 mbar pressure step (barotaxis)",
     },
     Condition {
         id: "startle",
-        seconds: 6.0,
+        seconds: 5.0,
         onset: 3.0,
-        what: "200 ms water vibration (startle)",
+        what: "500 ms water vibration (startle)",
     },
 ];
 
@@ -324,7 +324,7 @@ fn habitat_for(base: &Habitat, c: &Condition, t_end: f64) -> Habitat {
         "startle" => {
             h.vibration = vec![Pulse {
                 start_s: c.onset,
-                end_s: c.onset + 0.2,
+                end_s: c.onset + 0.5,
                 value: 1.0,
             }]
         }

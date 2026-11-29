@@ -13,6 +13,7 @@ use std::path::PathBuf;
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 
+mod behave;
 mod compare;
 mod convert;
 mod parse;
@@ -70,6 +71,16 @@ enum Cmd {
         #[command(subcommand)]
         cmd: plans::PlanCmd,
     },
+    /// Closed-loop behaviour readouts of a trials file, optionally scored
+    /// against a reference trials file.
+    Behave {
+        #[arg(long, value_delimiter = ',')]
+        reference: Vec<PathBuf>,
+        #[arg(long, value_delimiter = ',')]
+        candidate: Vec<PathBuf>,
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
     /// Score a run (result record or worker result) against a reference run.
     Compare {
         #[arg(long)]
@@ -123,6 +134,17 @@ fn main() -> Result<()> {
             std::fs::write(&out, suite::suite(&doc)?)?;
         }
         Cmd::Plan { cmd } => plans::run(cmd)?,
+        Cmd::Behave {
+            reference,
+            candidate,
+            out,
+        } => {
+            let r = behave::behave(&reference, &candidate)?;
+            if let Some(o) = out {
+                std::fs::write(o, serde_json::to_vec_pretty(&r)?)?;
+            }
+            println!("{}", serde_json::to_string_pretty(&r)?);
+        }
         Cmd::Compare {
             suite,
             reference,

@@ -29,9 +29,12 @@ pub enum PlanCmd {
     GnatBulk {
         #[arg(long)]
         sparse: PathBuf,
-        /// Analysis record JSON (the explorer object of `analyse`).
+        /// Analysis record: an explorer project directory plus
+        /// `--analysis-label`, or the record's JSON file.
         #[arg(long)]
         analysis: PathBuf,
+        #[arg(long)]
+        analysis_label: Option<String>,
         #[arg(long)]
         source: String,
         #[arg(long, default_value = "development")]
@@ -93,6 +96,19 @@ fn ablate(id: &str, ids: &[String]) -> Value {
     json!({"id": id, "selection": {"kind": "neurons", "ids": ids}, "action": {"kind": "neuron-ablation"}})
 }
 
+/// Path of a named record (`kind` = sources | analyses | results |
+/// candidates) of an explorer project.
+pub fn project_object(project: &std::path::Path, kind: &str, label: &str) -> Result<PathBuf> {
+    let index: Value = serde_json::from_slice(&std::fs::read(project.join("index.json"))?)?;
+    let h = index[kind][label]
+        .as_str()
+        .with_context(|| format!("{kind}.{label} not in {}", project.display()))?;
+    if h.len() < 3 || !h.bytes().all(|b| b.is_ascii_hexdigit()) {
+        bail!("bad object hash {h}");
+    }
+    Ok(project.join("objects/sha256").join(&h[..2]).join(&h[2..]))
+}
+
 pub fn read_list(p: &PathBuf) -> Result<Vec<String>> {
     Ok(std::fs::read_to_string(p)?
         .lines()
@@ -107,6 +123,7 @@ pub fn run(cmd: PlanCmd) -> Result<()> {
         PlanCmd::GnatBulk {
             sparse,
             analysis,
+            analysis_label,
             source,
             split,
             thresholds,
@@ -114,7 +131,11 @@ pub fn run(cmd: PlanCmd) -> Result<()> {
             list,
         } => {
             let hidden: BTreeSet<String> = hidden_ids(&sparse)?.into_iter().collect();
-            let a: Value = serde_json::from_slice(&std::fs::read(&analysis)?)?;
+            let path = match &analysis_label {
+                Some(label) => project_object(&analysis, "analyses", label)?,
+                None => analysis.clone(),
+            };
+            let a: Value = serde_json::from_slice(&std::fs::read(&path)?)?;
             let part = a["participation"]
                 .as_array()
                 .context("analysis: participation")?;

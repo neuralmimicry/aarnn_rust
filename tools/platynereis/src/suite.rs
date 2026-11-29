@@ -90,9 +90,9 @@ pub const CONDITIONS: [Condition; 6] = [
     },
     Condition {
         id: "startle",
-        stimulus: &[(VIBRATION_L, 300, 500, 1.0), (VIBRATION_R, 300, 500, 1.0)],
-        window: (300, 900),
-        what: "200 ms water vibration on the collar receptors (startle)",
+        stimulus: &[(VIBRATION_L, 300, 800, 1.0), (VIBRATION_R, 300, 800, 1.0)],
+        window: (300, 1100),
+        what: "500 ms water vibration on the collar receptors (startle)",
     },
 ];
 
