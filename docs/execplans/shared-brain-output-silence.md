@@ -109,6 +109,11 @@ is not required for the offline reproduction.
 - [x] `2026-11-29 07:20Z` Milestone 3: homeostatic synaptic budget and
   output set-point floor implemented; 16 plasticity tests pass (standalone
   harness compiling `src/aarnn/plasticity.rs` with ndarray and serde).
+- [x] `2026-11-29 08:20Z` Crate lib tests on qc04 (aarch64, debug,
+  `--no-default-features --features parallel,growth3d,morpho`): 563 passed,
+  1 ignored, 0 failed (budget commit); `--features parallel` only: 443
+  passed. The default feature set needs fontconfig, which the qc nodes
+  lack, so it was not run there.
 - [~] `2026-11-29 07:30Z` Milestone 4: before/after probe runs on qc02
   (Slurm jobs 4688-4691, 10 000 adaptation steps then 5 x 1000 probe steps,
   depth 6 and depth 1, `MemoryMax=2G` scopes); crate tests on qc04 (job
@@ -125,11 +130,41 @@ Acceptance on a copy of the production snapshot, with the probe:
 
 ## Rollout, compatibility and rollback
 
-To be completed with the fix.
+- Persistence: `RateHomeostat` gains `budget` (serde default, empty =
+  every budget 1). Older snapshots load unchanged; newer snapshots loaded by
+  an older binary ignore the field (unknown fields are not denied) and fall
+  back to fixed-target scaling. No migration and no point of no return.
+- Configuration: `aarnn_homeostatic_scaling_budget` (default `true`) and
+  `aarnn_output_min_rate_hz` (default `0`) are new `NetworkConfig` fields
+  with defaults, so existing network JSON and snapshots need no change.
+- Behaviour change for every AARNN network with
+  `aarnn_synaptic_scaling_strength > 0` and plasticity enabled: cells below
+  their rate set point can now raise their summed input above the scaling
+  target, and growth no longer suspends the homeostat. Networks with
+  plasticity off are unchanged (budgets stay 1).
+- Rollback: set `aarnn_homeostatic_scaling_budget=false` in the network
+  config (restores fixed-target scaling; budgets are kept but unused), or
+  redeploy the previous image. The set-point change in `RateHomeostat::fit`
+  has no switch; rolling it back needs the previous image.
+- Recommended production rollout (user decision, not done here): ship in a
+  release after PR #49; before restart copy `latest.snapshot.json` and
+  `manifest.json` aside; restart the orchestrator and workers; watch the
+  output rate, layer rates and `runtime_state.rate_homeostat.budget` in the
+  canonical snapshot for 10-30 minutes of biological time; then check
+  Gail's mirror `candidate_source` moving from
+  `network_output_unavailable` to `network_output_decoder` or
+  `network_output_unmapped`.
 
 ## Risks and mitigations
 
-To be completed with the fix.
+- Homeostatic overshoot (layer 1 to 8 Hz, outputs to 5 Hz before settling)
+  - bounded by the per-synapse `w_max`, the budget bounds and the
+  homeostat's own down-scaling; watch for sustained bursts after rollout.
+- Distributed snapshots: the budget travels with `rate_homeostat` in the
+  runner snapshot. If the orchestrator's canonical snapshot does not carry
+  workers' homeostat state, budgets restart at 1 after each restart and
+  must be rebuilt (seconds of biological time). Verify after rollout.
+- Middle-of-layer removal shifts later budgets by one index (D2).
 
 ## Surprises & Discoveries
 
@@ -187,9 +222,20 @@ for a two-layer brain, so the output reads the 1916-cell layer.
    target, and layer 1 has been silent in every snapshot since 22 Sep. The
    one usable response from a freshly booted network at 22:51:55 fits a
    new network whose initial weights had not yet been normalised.
-7. **Offline growth.** Growth adds about 15 cells to layer 0 per second
-   offline, which restarts that population's homeostat warm-up each time
-   (`RateHomeostat::fit`). Layer 1 does not grow.
+7. **Growth suspended the homeostat.** `RateHomeostat::fit` restarted a
+   population's 2 s warm-up whenever its size changed. Offline, growth adds
+   about 15 cells per second to layer 0 and, once layer 1 starts firing, a
+   few cells per second to layer 1, so with the budget alone (first fix
+   commit) layer 1's budget froze at 18.8 from 7 s onwards while every
+   resize restarted its warm-up, and the outputs stayed below 0.1 Hz at
+   10 s (`d1_after`). A homeostat that cannot act in a growing layer
+   conflicts with growth being on by default, so set points now survive
+   growth (D4).
+8. **Homeostatic overshoot.** With the budget, layer 1 overshot to 8 Hz
+   and the outputs to 4.8 Hz at 4.5 s before the homeostat pulled them back
+   (`d1_after` trace): integral control acting every 10 ms with a 1 s rate
+   average. This is the configured homeostat's own dynamics, previously
+   hidden because row-sum scaling held every row fixed.
 
 ## Decision Log
 
@@ -215,6 +261,12 @@ for a two-layer brain, so the output reads the 1916-cell layer.
   population median. Resetting them like set points would re-silence a
   growing layer. Removal in the middle of a layer shifts later budgets by
   one index; cells in one layer have similar budgets, so the error is small.
+- `2026-11-29 D4` Growth (an append-only resize with an unchanged number
+  of populations) keeps existing cells' rates and set points; newcomers
+  take the population median. Shrinking and a change in the number of
+  populations still restart the warm-up, because removal from the middle
+  of a layer shifts indices. The existing unit test that asserted a restart
+  on growth now asserts the new rule.
 - `2026-11-29 D3` Add `aarnn_output_min_rate_hz` (default 0 = unchanged)
   so an operator can make the motor population defend a minimum rate. It is
   applied as a floor on the output set points in the rate error.
