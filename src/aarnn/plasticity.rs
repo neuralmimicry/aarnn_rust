@@ -549,6 +549,13 @@ pub struct RateHomeostat {
     pub budget: Vec<Vec<f64>>,
 }
 
+/// Median of the finite values of `v`, or `default` when there are none.
+fn median_or(v: &[f64], default: f64) -> f64 {
+    let mut sorted: Vec<f64> = v.iter().copied().filter(|x| x.is_finite()).collect();
+    sorted.sort_by(|x, y| x.total_cmp(y));
+    sorted.get(sorted.len() / 2).copied().unwrap_or(default)
+}
+
 /// Bounds on a cell's synaptic budget relative to the scaling target.
 /// The `w_max` bound on each synapse normally stops it first; these only
 /// keep the state finite when a cell can never reach its set point.
@@ -560,15 +567,38 @@ impl RateHomeostat {
     /// pruning) restarts its warm-up so set points never belong to the wrong
     /// cell.
     pub fn fit(&mut self, sizes: &[usize]) {
+        // A change in the number of populations (a hidden layer added or
+        // removed) re-indexes every population after the change, so only an
+        // unchanged count lets a population keep its state.
+        let same_count = self.rate_hz.len() == sizes.len();
         self.rate_hz.resize_with(sizes.len(), Vec::new);
         self.set_point_hz.resize_with(sizes.len(), Vec::new);
         self.age_ms.resize(sizes.len(), 0.0);
         for (p, &n) in sizes.iter().enumerate() {
-            if self.rate_hz[p].len() != n || self.set_point_hz[p].len() != n {
-                self.rate_hz[p] = vec![0.0; n];
-                self.set_point_hz[p] = vec![-1.0; n];
-                self.age_ms[p] = 0.0;
+            let old = self.rate_hz[p].len();
+            if old == n && self.set_point_hz[p].len() == n {
+                continue;
             }
+            if same_count && old > 0 && n > old && self.set_point_hz[p].len() == old {
+                // Growth appends cells: existing cells keep their rate and
+                // set point, newcomers start at the population median.
+                // Restarting the warm-up instead suspended homeostasis in
+                // every layer that grew more often than the warm-up lasts.
+                let rate = median_or(&self.rate_hz[p], 0.0);
+                let set_point = if self.set_point_hz[p].iter().all(|s| *s >= 0.0) {
+                    median_or(&self.set_point_hz[p], -1.0)
+                } else {
+                    -1.0
+                };
+                self.rate_hz[p].resize(n, rate);
+                self.set_point_hz[p].resize(n, set_point);
+                continue;
+            }
+            // Shrinking (pruning, migration) may remove a cell from the
+            // middle; the remaining cells' indices shift, so restart.
+            self.rate_hz[p] = vec![0.0; n];
+            self.set_point_hz[p] = vec![-1.0; n];
+            self.age_ms[p] = 0.0;
         }
         self.fit_budget(sizes);
     }
@@ -592,13 +622,10 @@ impl RateHomeostat {
             self.budget.resize_with(sizes.len(), Vec::new);
         }
         for (b, &n) in self.budget.iter_mut().zip(sizes) {
-            if b.len() == n {
-                continue;
+            if b.len() != n {
+                let fill = median_or(b, 1.0);
+                b.resize(n, fill);
             }
-            let mut sorted: Vec<f64> = b.iter().copied().filter(|v| v.is_finite()).collect();
-            sorted.sort_by(|x, y| x.total_cmp(y));
-            let fill = sorted.get(sorted.len() / 2).copied().unwrap_or(1.0);
-            b.resize(n, fill);
         }
     }
 
@@ -840,11 +867,10 @@ mod tests {
         h.commit_budget(&[vec![(2.0, 3.0), (0.0, 0.0)], vec![(1.0, 0.5)]]);
         assert_eq!(h.budgets(0, 2), Some(&[1.5, 1.0][..]));
         assert_eq!(h.budgets(1, 1), Some(&[0.5][..]));
-        // Growth appends a cell: existing budgets stay, the newcomer takes
-        // the population median; the set points restart their warm-up.
+        // Growth appends a cell: existing budgets stay and the newcomer
+        // takes the population median.
         h.fit(&[3, 1]);
         assert_eq!(h.budgets(0, 3), Some(&[1.5, 1.0, 1.5][..]));
-        assert!(h.rate_error(0).is_none());
         // A new hidden layer keeps the output population's budget last.
         h.fit(&[3, 4, 1]);
         assert_eq!(h.budgets(2, 1), Some(&[0.5][..]));
@@ -950,8 +976,13 @@ mod tests {
             h.observe(0, &[0.1, 0.05], 1.0, 200.0, 2000.0, 0.0);
         }
         assert_eq!(h.rate_error(0).unwrap()[1], -1.0);
-        // A resized population restarts its warm-up.
+        // Growth keeps the set points and gives the newcomer the median.
         h.fit(&[3]);
+        assert_eq!(h.set_point_hz[0].len(), 3);
+        assert_eq!(h.set_point_hz[0][1], MIN_SET_POINT_HZ);
+        assert!(h.rate_error(0).is_some());
+        // A shrunk population restarts its warm-up.
+        h.fit(&[2]);
         assert!(h.rate_error(0).is_none());
     }
 

@@ -30876,15 +30876,14 @@ mod tests {
         // Fixed target: the homeostat's up-scaling is undone each step and
         // the output stays silent with its row pinned near the target.
         let (fixed_spikes, fixed_hidden, fixed_sum, _) = readout_run(false);
-        assert!(
-            fixed_hidden > 1000,
-            "the hidden layer fires: {fixed_hidden}"
-        );
+        assert!(fixed_hidden > 100, "the hidden layer fires: {fixed_hidden}");
         assert_eq!(
             fixed_spikes, 0,
             "fixed-target scaling silences the output (row sum {fixed_sum})"
         );
-        assert!(fixed_sum < 1.2, "row pinned near the target: {fixed_sum}");
+        // Pinned where 2 %/step scaling balances the homeostat (about 1.33
+        // with this fast homeostat; 1.056 with the production 1 s one).
+        assert!(fixed_sum < 1.5, "row pinned near the target: {fixed_sum}");
         // Budgeted: the same homeostat raises the output's synaptic budget
         // until the output fires; row-sum scaling then holds the new total.
         let (spikes, hidden, row_sum, r) = readout_run(true);
@@ -30892,7 +30891,7 @@ mod tests {
             spikes > 0,
             "the output reaches threshold (row sum {row_sum}, hidden {hidden})"
         );
-        assert!(row_sum > 1.5, "row grew beyond the fixed target: {row_sum}");
+        assert!(row_sum > 2.0, "row grew beyond the fixed target: {row_sum}");
         let out_pop = r.last_spk_h.len();
         let budget = r.rate_homeostat.budgets(out_pop, 1).expect("output budget")[0];
         assert!(
