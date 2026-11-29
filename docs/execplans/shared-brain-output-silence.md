@@ -117,7 +117,7 @@ is not required for the offline reproduction.
 - [x] `2026-11-29 12:30Z` Milestone 4 complete; results in the
   Validation section. Growth-preserving set points added after `d1_after`
   and `d1_after_long` showed growth suspending the homeostat (D4).
-- [x] `2026-11-29 08:50Z` Lib tests on the final code (qc04, job 4703):
+- [x] `2026-11-29 08:50Z` Lib tests on the final code (qc04, run `t8`):
   563 passed, 1 ignored, 0 failed.
 - [x] `2026-11-29 07:30Z` Milestone 4 runs started: before/after probe runs on qc02
   (Slurm jobs 4688-4691, 10 000 adaptation steps then 5 x 1000 probe steps,
