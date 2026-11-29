@@ -47,6 +47,7 @@ Host: x86_64 Linux, 16 cores, Rust 1.92.0 (pinned). Branch `connectome-explorer`
 |---|---|---|
 | G2 salamander crawler | learned-state reduction 96 → 94 hidden (two redundant touch relays); 30 s walk unchanged (0.84 m against 0.85 m net) | g2-salamander.md |
 | VX-001 Drosophila, tier 1 | GNAT candidates 143 → 139 hidden; depth unchanged; foraging 4/12 (A) and 6/12 (B) against 4/12 for the neuromodulated original (p 0.68) and 1/12 for the non-neuromodulated fly | drosophila.md, section 3 |
+| C. elegans whole connectome (Cook 2019), tier 1 | explorer candidate 302 -> 296 hidden (AVA pair, AVDR, AVEL, DVA, PVCR), locked validation passed, budget-limited; closed-loop crawl not preserved (forward time 0.52 vs 0.80); greedy accumulation 105 cells passes development only; random and shuffle controls | celegans-gnat.md |
 
 ## Scale and performance (this host, release build)
 

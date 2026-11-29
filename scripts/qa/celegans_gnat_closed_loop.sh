@@ -36,7 +36,7 @@ for attempt in $(seq 1 "${NM_GNAT_ATTEMPTS:-3}"); do
     NM_MUJOCO_BIN="${NM_MUJOCO_BIN:-$ROOT/target/release/aarnn-mujoco}" \
     systemd-run --user --scope -q -p MemoryMax="${NM_GNAT_MEMORY_MAX:-6G}" -p MemorySwapMax=0 \
     bash scripts/run_sim.sh --sim mujoco --robots celegans=1 --no-build \
-      --tcp-base-port "$PORT" --tcp-ready-timeout 300 --headless --steps "$STEPS" --lockstep \
+      --tcp-base-port "$PORT" --tcp-ready-timeout 900 --headless --steps "$STEPS" --lockstep \
       --output "$OUT/run.json" --trace "$OUT/trace" --trace-every 20 \
       --network-map "celegans_0=$NET" --config-map "celegans_0=$CFG" > "$OUT/run.log.$attempt" 2>&1 || true
   cp "$OUT/run.log.$attempt" "$OUT/run.log"
