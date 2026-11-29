@@ -302,3 +302,73 @@ fn cancellation_terminates_a_running_worker() {
     assert_eq!(disp.outcome, "cancelled");
     assert!(disp.wall_ms < 10_000.0);
 }
+
+/// A graded cell at a lower index than a spiking cell must not put its
+/// spike-equivalent events after the spiking cell's spikes in the same tick:
+/// GNAT analysis rejects traces not sorted by (tick, micro, neuron, id).
+#[test]
+fn mixed_spiking_and_graded_events_are_sorted() {
+    use aarnn_explorer::author::{Circuit, exact_spiking};
+    use aarnn_explorer::gnat::{self, Bounds, EventKind, GnatParams, Norm};
+    let mut graded = exact_spiking();
+    graded.insert("graded_enabled".into(), serde_json::json!(true));
+    let mut c = Circuit::new("mixed");
+    c.ty("E", exact_spiking())
+        .ty("G", graded)
+        .sensory("S")
+        .hidden("A_graded", "G", "core")
+        .hidden("B_spiking", "E", "core")
+        .output("O", "E");
+    c.syn("S", "A_graded", 16.0)
+        .syn("S", "B_spiking", 16.0)
+        .syn("A_graded", "O", 4.0)
+        .syn("B_spiking", "O", 16.0);
+    let (topo, snap) = c.compile().unwrap();
+    let ga = topo.index_of("A_graded").unwrap();
+    let sb = topo.index_of("B_spiking").unwrap();
+    assert!(ga < sb, "fixture needs the graded cell first");
+    let out = run(
+        &snap,
+        &RunSpec {
+            seed: 1,
+            frames: vec![vec![1.0f32]; 300],
+            background_p: 0.0,
+            noise_seed: 0,
+            record_events: true,
+            graded_events: true,
+            plasticity_policy: "frozen".into(),
+            silence: vec![],
+        },
+    )
+    .unwrap();
+    let same_tick = out.events.iter().any(|g| {
+        g.neuron == ga
+            && g.kind == EventKind::GradedEquivalent
+            && out
+                .events
+                .iter()
+                .any(|s| s.neuron == sb && s.kind == EventKind::Spike && s.tick == g.tick)
+    });
+    assert!(
+        same_tick,
+        "fixture must put a graded event and a spike in one tick"
+    );
+    let key = |e: &gnat::Event| (e.tick, e.micro, e.neuron, e.id);
+    assert!(
+        out.events.windows(2).all(|w| key(&w[0]) <= key(&w[1])),
+        "trace events out of order"
+    );
+    let params = GnatParams {
+        tau_ms: 5.0,
+        dt_ms: 1.0,
+        threshold: 0.05,
+    };
+    gnat::analyse(
+        &topo.adjacency(Norm::L1Abs),
+        &out.events,
+        &params,
+        Bounds::whole_run(out.ticks),
+        gnat::METHOD_GRADED,
+    )
+    .expect("analysis accepts a mixed trace");
+}
