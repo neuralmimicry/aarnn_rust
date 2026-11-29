@@ -7,10 +7,14 @@
 //! function-preserving reduction and executable export.
 //!
 //! The library holds the testable logic; `src/main.rs` is the CLI. Simulation
-//! always goes through `aarnn_rust::runner::Runner` inside worker processes.
+//! runs inside worker processes, through `aarnn_rust::runner::Runner` (dense
+//! backend) or the stable reference kernel on
+//! `aarnn_rust::sparse_shard_executor::SparseShardExecutor` (stable-sparse
+//! backend, `stable_exec`).
 
 pub mod api;
 pub mod author;
+pub mod bench;
 pub mod capture;
 pub mod config;
 pub mod doctor;
@@ -25,6 +29,7 @@ pub mod motifs;
 pub mod optimise;
 pub mod pipeline;
 pub mod slurm;
+pub mod stable_exec;
 pub mod stats;
 pub mod store;
 pub mod tasks;

@@ -83,6 +83,17 @@ pub fn capture_trial(
     crate::tasks::run_trial(snapshot, task, seed, policy, None, true, graded_events)
 }
 
+/// As `capture_trial`, on a network prepared once for many trials.
+pub fn capture_trial_on(
+    net: &crate::exec::Prepared,
+    task: &TaskDef,
+    seed: u64,
+    policy: &str,
+    graded_events: bool,
+) -> Result<(TrialResult, RunOutput)> {
+    crate::tasks::run_trial_on(net, task, seed, policy, None, true, graded_events, &[])
+}
+
 pub fn encode(events: &[Event]) -> Vec<u8> {
     let mut out = Vec::with_capacity(events.len() * RECORD);
     for e in events {

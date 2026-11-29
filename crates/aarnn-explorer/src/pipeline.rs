@@ -300,6 +300,21 @@ pub fn verdict_of(d: &Disposition) -> Result<(SuiteVerdict, lesion::Cost, Value)
 // --- import -------------------------------------------------------------
 
 pub fn import(ctx: &Ctx, format: &str, input: &Path, name: &str) -> Result<Value> {
+    import_with(ctx, format, input, name, "auto")
+}
+
+/// Import with an explicit execution backend for sparse documents: `auto`
+/// (dense up to `model::DENSE_AUTO_MAX_SLOTS` matrix slots, otherwise
+/// stable-sparse when `dynamics.stable` is declared), `dense` or
+/// `stable-sparse`. Native snapshots always run dense.
+pub fn import_with(
+    ctx: &Ctx,
+    format: &str,
+    input: &Path,
+    name: &str,
+    backend: &str,
+) -> Result<Value> {
+    let choice = model::BackendChoice::parse(backend)?;
     let meta = std::fs::metadata(input)
         .map_err(|e| ExplorerError::InvalidInput(format!("{}: {e}", input.display())))?;
     if meta.len() > crate::store::MAX_OBJECT_BYTES {
@@ -312,25 +327,36 @@ pub fn import(ctx: &Ctx, format: &str, input: &Path, name: &str) -> Result<Value
     }
     let raw = std::fs::read_to_string(input)?;
     let input_sha = sha256_hex(raw.as_bytes());
-    let (topo, snapshot) = match format {
+    let (topo, snapshot, chosen) = match format {
         "aarnn-snapshot" => {
+            if choice == model::BackendChoice::StableSparse {
+                return Err(ExplorerError::Unsupported(
+                    "--backend stable-sparse needs a sparse document with dynamics.stable; a native snapshot declares AARNN runner dynamics only".into(),
+                ));
+            }
             let (t, v) = model::from_native(&raw)?;
-            (t, Some(v))
+            (t, Some(v), Some(model::ExecBackend::Dense))
         }
-        "sparse" => model::from_sparse(&raw, 200_000, 100_000_000)?,
+        "sparse" => {
+            let imported = model::from_sparse_select(&raw, 200_000, 100_000_000, choice)?;
+            (imported.topology, imported.executable, imported.backend)
+        }
         f => return invalid(format!("--format {f:?}: aarnn-snapshot or sparse")),
     };
     let raw_h = ctx.project.put(raw.as_bytes())?;
     let topo_h = ctx.project.put_json(&topo)?;
-    let snap_h = match &snapshot {
-        Some(s) => Some(ctx.project.put(s.to_string().as_bytes())?),
-        None => None,
+    let snap_h = match (&snapshot, chosen) {
+        // The stable-sparse executable object is the validated document.
+        (Some(_), Some(model::ExecBackend::StableSparse)) => Some(raw_h.clone()),
+        (Some(s), _) => Some(ctx.project.put(s.to_string().as_bytes())?),
+        (None, _) => None,
     };
     let rec = json!({
         "schema": "aarnn-explorer-source-v1",
         "name": name, "format": format,
         "input_file": input.display().to_string(), "input_sha256": input_sha,
         "raw_object": raw_h, "topology_object": topo_h, "snapshot_object": snap_h,
+        "backend": chosen.map(|b| b.name()),
         "capability": topo.capability, "summary": topo.summary(),
         "assumptions": topo.assumptions, "limitations": topo.limitations, "model_flags": topo.model_flags,
         "tool_version": env!("CARGO_PKG_VERSION"),
@@ -341,7 +367,7 @@ pub fn import(ctx: &Ctx, format: &str, input: &Path, name: &str) -> Result<Value
         ctx.project.set_default("source", name)?;
     }
     Ok(
-        json!({"source": name, "record": h, "capability": topo.capability, "summary": topo.summary()}),
+        json!({"source": name, "record": h, "capability": topo.capability, "backend": chosen.map(|b| b.name()), "summary": topo.summary()}),
     )
 }
 
@@ -443,7 +469,16 @@ pub fn derive(ctx: &Ctx, source: Option<&str>, name: &str, spec: &DeriveSpec) ->
         lowered = json!({"candidate": c, "candidate_hash": ch, "candidate_source": cand["source"], "removed_neurons": n, "removed_synapses": s, "mapping": map});
     }
     let raw = out.to_string();
-    let (dtopo, dsnap) = model::from_native(&raw)?;
+    let (dtopo, dsnap) = if model::is_sparse_document(&out) {
+        (model::topology_of_executable(&out)?, out.clone())
+    } else {
+        model::from_native(&raw)?
+    };
+    let dbackend = if model::is_sparse_document(&dsnap) {
+        model::ExecBackend::StableSparse
+    } else {
+        model::ExecBackend::Dense
+    };
     let raw_h = ctx.project.put(raw.as_bytes())?;
     let topo_h = ctx.project.put_json(&dtopo)?;
     let dsnap_h = ctx.project.put(dsnap.to_string().as_bytes())?;
@@ -457,6 +492,7 @@ pub fn derive(ctx: &Ctx, source: Option<&str>, name: &str, spec: &DeriveSpec) ->
         "name": name, "format": "derived",
         "input_file": Value::Null, "input_sha256": sha256_hex(raw.as_bytes()),
         "raw_object": raw_h, "topology_object": topo_h, "snapshot_object": dsnap_h,
+        "backend": dbackend.name(),
         "capability": dtopo.capability, "summary": dtopo.summary(),
         "assumptions": dtopo.assumptions, "limitations": dtopo.limitations, "model_flags": dtopo.model_flags,
         "derived_from": derived, "parent_capability": rec["capability"],
@@ -886,7 +922,7 @@ pub fn validate(ctx: &Ctx, candidate: &str, split: &str) -> Result<Value> {
     )])?;
     let (cv, ccost, _) = verdict_of(&run[0].1)?;
     let low_snap: Value = ctx.project.get_json(&low_h)?;
-    let (low_topo, _) = model::from_native(&low_snap.to_string())?;
+    let low_topo = model::topology_of_executable(&low_snap)?;
     let res = crate::optimise::resilience(ctx, &suite, &low_h, &low_p, &low_topo, split, &rm)?;
     let rec = json!({
         "schema": "aarnn-explorer-validation-v1", "candidate": ch, "split": split, "locked": locked,
@@ -944,10 +980,15 @@ pub fn export(ctx: &Ctx, candidate: &str, output: &Path, allow_unvalidated: bool
             output.display()
         )));
     }
-    std::fs::create_dir_all(output)?;
     let low: Value = ctx
         .project
         .get_json(cand["snapshot_object"].as_str().unwrap_or(""))?;
+    if model::is_sparse_document(&low) {
+        return Err(ExplorerError::Unsupported(
+            "export: bundles carry a native runner snapshot (candidate.network.json); stable-sparse candidates are validated in the project but not exported in this version".into(),
+        ));
+    }
+    std::fs::create_dir_all(output)?;
     let (suite, _) = ctx.suite()?;
     let source: Value = ctx.project.get_json(
         &ctx.project

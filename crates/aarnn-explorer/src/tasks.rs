@@ -306,7 +306,21 @@ struct Io {
     physical_outputs: Vec<String>,
 }
 
-fn io_of(snapshot: &Value) -> Io {
+fn io_of(net: &exec::Prepared) -> Io {
+    match net {
+        exec::Prepared::Dense(snapshot) => io_of_snapshot(snapshot),
+        // Sparse documents name their I/O neurons directly; there is no
+        // separate physical channel list.
+        exec::Prepared::Stable(program) => Io {
+            sensory: program.sensory_names().to_vec(),
+            outputs: program.output_names().to_vec(),
+            physical_sensory: Vec::new(),
+            physical_outputs: Vec::new(),
+        },
+    }
+}
+
+fn io_of_snapshot(snapshot: &Value) -> Io {
     let l = &snapshot["connectome_labels"];
     let names = |k: &str| -> Vec<String> {
         l[k].as_array()
@@ -380,7 +394,32 @@ pub fn run_trial_silenced(
     graded_events: bool,
     silence: &[crate::exec::Silence],
 ) -> Result<(TrialResult, RunOutput)> {
-    let io = io_of(snapshot);
+    let net = exec::prepare(snapshot)?;
+    run_trial_on(
+        &net,
+        task,
+        seed,
+        policy,
+        reference,
+        record_events,
+        graded_events,
+        silence,
+    )
+}
+
+/// As `run_trial_silenced`, on a network prepared once for many trials.
+#[allow(clippy::too_many_arguments)]
+pub fn run_trial_on(
+    net: &exec::Prepared,
+    task: &TaskDef,
+    seed: u64,
+    policy: &str,
+    reference: Option<&BTreeMap<String, f64>>,
+    record_events: bool,
+    graded_events: bool,
+    silence: &[crate::exec::Silence],
+) -> Result<(TrialResult, RunOutput)> {
+    let io = io_of(net);
     let frames = (task.duration_ms as usize).div_ceil(2);
     let mut rng = fastrand::Rng::with_seed(seed ^ 0x5eed_7a5c);
     // Onset jitter in whole 2 ms frames, so a pulse keeps its frame count
@@ -444,10 +483,10 @@ pub fn run_trial_silenced(
             v[cr] = (-e / 90.0).clamp(0.0, 1.0) as f32;
             v
         };
-        exec::run_with(snapshot, &spec, frames, &mut input)?
+        net.run_with(&spec, frames, &mut input)?
     } else {
         let g = grid.clone();
-        exec::run_with(snapshot, &spec, frames, &mut |f, _| g[f].clone())?
+        net.run_with(&spec, frames, &mut |f, _| g[f].clone())?
     };
     let mut measures = BTreeMap::new();
     for m in &task.measures {
@@ -606,6 +645,8 @@ pub fn evaluate_silenced(
     silence: &[crate::exec::Silence],
 ) -> Result<SuiteVerdict> {
     let seeds = suite.seeds(split)?.to_vec();
+    // Compile once: a stable-sparse program is reused by every trial.
+    let net = exec::prepare(snapshot)?;
     let mut tasks = Vec::new();
     let mut unavailable = Vec::new();
     let mut ns: Vec<(u64, u64, u64)> = Vec::new();
@@ -639,8 +680,7 @@ pub fn evaluate_silenced(
             // jitter and noise), falling back to the intact task means.
             let rref =
                 reference.and_then(|r| r.get(&format!("{}@{seed}", t.id)).or_else(|| r.get(&t.id)));
-            let (tr, _) =
-                run_trial_silenced(snapshot, t, seed, policy, rref, false, false, silence)?;
+            let (tr, _) = run_trial_on(&net, t, seed, policy, rref, false, false, silence)?;
             trial_measures.insert(seed, tr.measures.clone());
             if tr.success {
                 successes += 1;

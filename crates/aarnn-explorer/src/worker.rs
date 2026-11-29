@@ -91,15 +91,26 @@ pub struct JobResult {
 }
 
 /// Prepare the executable network of a job: interventions (masks) on an
-/// isolated copy, then physical lowering.
+/// isolated copy, then physical lowering. The object is a native snapshot
+/// (dense backend) or a stable-sparse document.
 pub fn prepare(job: &Job) -> Result<(Topology, Value, Value)> {
-    let raw = std::fs::read_to_string(&job.snapshot_path)?;
-    let (topo, snap) = model::from_native(&raw)?;
+    let value: Value = serde_json::from_slice(&std::fs::read(&job.snapshot_path)?)?;
+    let sparse = model::is_sparse_document(&value);
+    let (topo, snap) = if sparse {
+        (model::stable_source(&value)?.0, value)
+    } else {
+        model::from_native_value(value)?
+    };
     let prot = Protection {
         protect_io: job.protect_io,
         ..Default::default()
     };
-    let (snap, applied) = crate::lesion::apply(&topo, &snap, &job.interventions, &prot)?;
+    let (snap, applied) = if sparse && job.interventions.is_empty() {
+        // No copy of a whole-brain document when there is nothing to apply.
+        (snap, Vec::new())
+    } else {
+        crate::lesion::apply(&topo, &snap, &job.interventions, &prot)?
+    };
     let (snap, mapping) = if job.lower_neurons.is_empty() && job.lower_synapses.is_empty() {
         (snap, Value::Null)
     } else {
@@ -176,9 +187,15 @@ pub fn run_job(job_path: &Path, out_path: &Path) -> Result<JobResult> {
                     .find(|t| &t.id == task)
                     .ok_or_else(|| ExplorerError::InvalidInput(format!("unknown task {task}")))?;
                 let mut trials = Vec::new();
+                let net = crate::exec::prepare(&snap)?;
                 for &seed in seeds {
-                    let (tr, out) =
-                        crate::capture::capture_trial(&snap, t, seed, &job.policy, *graded_events)?;
+                    let (tr, out) = crate::capture::capture_trial_on(
+                        &net,
+                        t,
+                        seed,
+                        &job.policy,
+                        *graded_events,
+                    )?;
                     trials.push(serde_json::json!({"trial": tr, "run": out}));
                 }
                 Ok(serde_json::json!({"trials": trials, "meta": meta}))

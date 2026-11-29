@@ -2,9 +2,20 @@
 // SPDX-License-Identifier: MIT
 //
 // Licensed under the MIT License. See LICENSE in the project root.
-//! Execution of a network through the authoritative AARNN `Runner` (no
-//! second simulator). Used inside worker processes.
+//! Execution of a network. Used inside worker processes.
 //!
+//! Two backends share one trial interface (`run`, `run_with`, [`Prepared`])
+//! and one `RunOutput`:
+//! - **dense** (this module): the authoritative AARNN `Runner` over its
+//!   dense single-layer matrices (no second simulator);
+//! - **stable-sparse** (`crate::stable_exec`): the stable reference kernel on
+//!   the indexed `SparseShardExecutor`, for sparse documents that declare
+//!   `dynamics.stable`; it scales with synapses, not hidden cells squared.
+//!
+//! The backend is chosen by the executable object: a native snapshot runs
+//! dense, an `aarnn-explorer-sparse-v1` document runs stable-sparse.
+//!
+//! Dense protocol:
 //! Protocol, as the embodiment client and `examples/celegans_depth_probe.rs`
 //! use it:
 //! - a frame is 2 ms;
@@ -94,6 +105,104 @@ pub struct RunOutput {
     pub digest: String,
     /// FNV digest of the recorded events (empty when not recorded).
     pub events_digest: String,
+    /// Backend that produced the run (absent: dense legacy runner).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backend: Option<String>,
+    /// Committed stable-kernel transitions (stable-sparse only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub committed_transitions: Option<u64>,
+    /// Per tick, the probed hidden cells' membrane (stable model units, or
+    /// the runner's `v_h` for the dense backend), when probes were requested.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub probe_series: Option<Vec<Vec<f32>>>,
+}
+
+/// Deterministic sensory encoder shared by every backend: a phase
+/// accumulator per channel, then the task-noise background spike drawn from
+/// `spec.noise_seed` (never from a network RNG), in channel order.
+pub(crate) struct FrameEncoder {
+    phase: Vec<f64>,
+    noise: fastrand::Rng,
+    background_p: f64,
+}
+
+impl FrameEncoder {
+    pub(crate) fn new(channels: usize, spec: &RunSpec) -> FrameEncoder {
+        FrameEncoder {
+            phase: vec![0.0; channels],
+            noise: fastrand::Rng::with_seed(spec.noise_seed),
+            background_p: spec.background_p,
+        }
+    }
+
+    pub(crate) fn encode(&mut self, values: &[f32]) -> Vec<i8> {
+        let mut frame = vec![0i8; self.phase.len()];
+        for (i, slot) in frame.iter_mut().enumerate() {
+            self.phase[i] += (values[i] as f64).clamp(0.0, 1.0);
+            if self.phase[i] >= 1.0 {
+                self.phase[i] -= 1.0;
+                *slot = 1;
+            }
+            if self.background_p > 0.0 && *slot == 0 && self.noise.f64() < self.background_p {
+                *slot = 1;
+            }
+        }
+        frame
+    }
+}
+
+/// An executable network prepared once for any number of trials.
+pub enum Prepared<'a> {
+    /// A native snapshot; each trial imports a fresh `Runner` from it.
+    Dense(&'a Value),
+    /// A compiled stable-sparse program; each trial clones its cold state.
+    Stable(Box<crate::stable_exec::StableProgram>),
+}
+
+/// Prepare an executable object for its backend.
+pub fn prepare(snapshot: &Value) -> Result<Prepared<'_>> {
+    if crate::model::is_sparse_document(snapshot) {
+        let (_, program) = crate::stable_exec::StableProgram::from_document(
+            snapshot,
+            &crate::stable_exec::StableOptions::default(),
+        )?;
+        Ok(Prepared::Stable(Box::new(program)))
+    } else {
+        Ok(Prepared::Dense(snapshot))
+    }
+}
+
+impl Prepared<'_> {
+    pub fn backend(&self) -> &'static str {
+        match self {
+            Prepared::Dense(_) => "dense",
+            Prepared::Stable(_) => crate::stable_exec::BACKEND,
+        }
+    }
+
+    pub fn run_with(
+        &self,
+        spec: &RunSpec,
+        n_frames: usize,
+        input: &mut dyn FnMut(usize, &[f32]) -> Vec<f32>,
+    ) -> Result<RunOutput> {
+        self.run_probed(spec, n_frames, input, &[])
+    }
+
+    /// As `run_with`, recording the state of the given hidden cells (dense
+    /// indices) at every tick.
+    pub fn run_probed(
+        &self,
+        spec: &RunSpec,
+        n_frames: usize,
+        input: &mut dyn FnMut(usize, &[f32]) -> Vec<f32>,
+        probes: &[u32],
+    ) -> Result<RunOutput> {
+        match self {
+            Prepared::Dense(snapshot) => run_dense(snapshot, spec, n_frames, input, probes),
+            Prepared::Stable(program) => program.run_probed(spec, n_frames, input, probes),
+        }
+    }
 }
 
 /// Apply the plasticity policy to a snapshot before import.
@@ -119,7 +228,7 @@ pub fn apply_policy(snapshot: &mut Value, policy: &str) -> Result<()> {
     }
 }
 
-fn digest(series: &[Vec<f32>], events: &[Event]) -> String {
+pub(crate) fn digest_of(series: &[Vec<f32>], events: &[Event]) -> String {
     let mut h: u64 = 0xcbf29ce484222325;
     let mut mix = |b: &[u8]| {
         for &x in b {
@@ -140,7 +249,7 @@ fn digest(series: &[Vec<f32>], events: &[Event]) -> String {
     format!("{h:016x}")
 }
 
-fn percentile(v: &mut [u64], q: f64) -> u64 {
+pub(crate) fn percentile(v: &mut [u64], q: f64) -> u64 {
     if v.is_empty() {
         return 0;
     }
@@ -162,6 +271,16 @@ pub fn run_with(
     spec: &RunSpec,
     n_frames: usize,
     input: &mut dyn FnMut(usize, &[f32]) -> Vec<f32>,
+) -> Result<RunOutput> {
+    prepare(snapshot)?.run_with(spec, n_frames, input)
+}
+
+fn run_dense(
+    snapshot: &Value,
+    spec: &RunSpec,
+    n_frames: usize,
+    input: &mut dyn FnMut(usize, &[f32]) -> Vec<f32>,
+    probes: &[u32],
 ) -> Result<RunOutput> {
     let mut snap = snapshot.clone();
     apply_policy(&mut snap, &spec.plasticity_policy)?;
@@ -193,13 +312,18 @@ pub fn run_with(
             )));
         }
     }
+    if let Some(j) = probes.iter().find(|&&j| j as usize >= h0) {
+        return Err(ExplorerError::InvalidInput(format!(
+            "probe {j}: no such hidden cell"
+        )));
+    }
+    let mut probe_rows: Vec<Vec<f32>> = Vec::new();
     let graded_mask: Vec<bool> = runner
         .graded_equivalent_rate_h(0)
         .iter()
         .map(|x| x.is_some())
         .collect();
-    let mut noise = fastrand::Rng::with_seed(spec.noise_seed);
-    let mut phase = vec![0.0f64; s];
+    let mut encoder = FrameEncoder::new(s, spec);
     let mut gphase = vec![0.0f64; h0];
     let mut events = Vec::new();
     let mut seq: u64 = 0;
@@ -224,17 +348,7 @@ pub fn run_with(
                 values.len()
             )));
         }
-        let mut frame = vec![0i8; s];
-        for i in 0..s {
-            phase[i] += (values[i] as f64).clamp(0.0, 1.0);
-            if phase[i] >= 1.0 {
-                phase[i] -= 1.0;
-                frame[i] = 1;
-            }
-            if spec.background_p > 0.0 && frame[i] == 0 && noise.f64() < spec.background_p {
-                frame[i] = 1;
-            }
-        }
+        let frame = encoder.encode(&values);
         let mut out_acc = vec![0.0f32; o];
         for sub in 0..2u64 {
             let tick = f as u64 * 2 + sub;
@@ -266,6 +380,21 @@ pub fn run_with(
             let t0 = Instant::now();
             let _ = runner.step_sync(1.0, Some(input));
             step_ns.push(t0.elapsed().as_nanos() as u64);
+            if !probes.is_empty() {
+                probe_rows.push(
+                    probes
+                        .iter()
+                        .map(|&j| {
+                            runner
+                                .v_h
+                                .first()
+                                .and_then(|v| v.get(j as usize))
+                                .copied()
+                                .unwrap_or(f64::NAN) as f32
+                        })
+                        .collect(),
+                );
+            }
             let h_now = runner.v_h.first().map(|v| v.len()).unwrap_or(0);
             if h_now != h0 && reasons.is_empty() {
                 reasons.push(format!(
@@ -356,8 +485,8 @@ pub fn run_with(
         reasons.push(format!("{excluded} newborn-cell events excluded"));
     }
     let wall_ms = started.elapsed().as_secs_f64() * 1000.0;
-    let d = digest(&series, &[]);
-    let ed = digest(&[], &events);
+    let d = digest_of(&series, &[]);
+    let ed = digest_of(&[], &events);
     let mut ns = step_ns;
     Ok(RunOutput {
         frames: n_frames,
@@ -377,5 +506,8 @@ pub fn run_with(
         graded_cells: graded_mask.iter().filter(|&&g| g).count(),
         digest: d,
         events_digest: ed,
+        backend: None,
+        committed_transitions: None,
+        probe_series: (!probes.is_empty()).then_some(probe_rows),
     })
 }

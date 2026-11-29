@@ -215,7 +215,11 @@ fn type_bio<'a>(net: &'a Value, type_name: &str) -> Option<&'a Value> {
 
 /// Import a native AARNN snapshot (designed circuit or imported connectome).
 pub fn from_native(raw: &str) -> Result<(Topology, Value)> {
-    let v: Value = serde_json::from_str(raw)?;
+    from_native_value(serde_json::from_str(raw)?)
+}
+
+/// As [`from_native`], from an already parsed document.
+pub fn from_native_value(v: Value) -> Result<(Topology, Value)> {
     let net = &v["net"];
     if !net.is_object() || !v["topo"].is_object() {
         return invalid("not an AARNN network snapshot: missing `net` or `topo`");
@@ -459,7 +463,10 @@ pub struct SparseFile {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct SparseDynamics {
-    /// Bio-parameter overrides per cell type (AARNN `bio_params` keys).
+    /// Bio-parameter overrides per cell type (AARNN `bio_params` keys), for
+    /// the dense legacy-runner backend. May be empty when only `stable` is
+    /// declared.
+    #[serde(default)]
     pub cell_types: BTreeMap<String, BTreeMap<String, Value>>,
     /// `explicit-weight` (edges carry `weight`) or `count-sign-scale`
     /// (weight = count x sign x scale; sign must be known).
@@ -473,17 +480,316 @@ pub struct SparseDynamics {
     /// drive off: an imported wiring diagram declares no modulator biology.
     #[serde(default)]
     pub net_overrides: BTreeMap<String, Value>,
+    /// Parameters of the stable reference kernel, for the `stable-sparse`
+    /// backend. The AARNN `cell_types` are never mapped onto it.
+    #[serde(default)]
+    pub stable: Option<StableKernelDecl>,
+}
+
+/// The only stable-kernel model the `stable-sparse` backend executes: the
+/// stable-ID reference kernel of `aarnn_rust::authoritative_shard`
+/// (biological state schema 1), a non-leaky fixed-point integrate-and-fire
+/// cell evaluated event by event.
+pub const STABLE_KERNEL_MODEL: &str = "stable-integrate-fire-v1";
+
+/// Declared parameters of the stable reference kernel.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct StableKernelDecl {
+    /// Must be [`STABLE_KERNEL_MODEL`].
+    pub model: String,
+    /// Kernel charge units per native weight unit. Weights and thresholds
+    /// are rounded (ties to even) to whole charge units, so the
+    /// quantisation error is at most 0.5 / `charge_quantum` per weight.
+    pub charge_quantum: f64,
+    /// Firing threshold (native weight units) of hidden and output cells
+    /// whose type has no entry in `thresholds`.
+    pub default_threshold: f64,
+    /// Firing threshold (native weight units) per cell type.
+    #[serde(default)]
+    pub thresholds: BTreeMap<String, f64>,
+}
+
+impl StableKernelDecl {
+    pub fn validate(&self) -> Result<()> {
+        if self.model != STABLE_KERNEL_MODEL {
+            return Err(ExplorerError::Unsupported(format!(
+                "dynamics.stable.model = {:?}: only {STABLE_KERNEL_MODEL:?} is implemented",
+                self.model
+            )));
+        }
+        if !(self.charge_quantum.is_finite() && self.charge_quantum >= 1.0)
+            || self.charge_quantum > 1.0e9
+        {
+            return invalid("dynamics.stable.charge_quantum must be finite, in [1, 1e9]");
+        }
+        for (name, t) in std::iter::once(("default_threshold", &self.default_threshold))
+            .chain(self.thresholds.iter().map(|(k, v)| (k.as_str(), v)))
+        {
+            if !t.is_finite() || (t * self.charge_quantum).round_ties_even() < 1.0 {
+                return invalid(format!(
+                    "dynamics.stable threshold {name} = {t}: must be finite and at least one charge unit"
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    pub fn threshold_of(&self, type_name: &str) -> f64 {
+        self.thresholds
+            .get(type_name)
+            .copied()
+            .unwrap_or(self.default_threshold)
+    }
+}
+
+/// Execution backend of an executable source.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ExecBackend {
+    /// The legacy `Runner` over dense single-layer matrices.
+    Dense,
+    /// The stable reference kernel on the indexed `SparseShardExecutor`.
+    StableSparse,
+}
+
+impl ExecBackend {
+    pub fn name(self) -> &'static str {
+        match self {
+            ExecBackend::Dense => "dense",
+            ExecBackend::StableSparse => "stable-sparse",
+        }
+    }
+}
+
+/// Requested backend at import.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BackendChoice {
+    /// Dense when declared and at most [`DENSE_AUTO_MAX_SLOTS`] matrix slots,
+    /// otherwise stable-sparse when declared, otherwise structural-only.
+    Auto,
+    Dense,
+    StableSparse,
+}
+
+impl BackendChoice {
+    pub fn parse(s: &str) -> Result<BackendChoice> {
+        match s {
+            "auto" => Ok(BackendChoice::Auto),
+            "dense" => Ok(BackendChoice::Dense),
+            "stable-sparse" => Ok(BackendChoice::StableSparse),
+            b => invalid(format!("--backend {b:?}: auto, dense or stable-sparse")),
+        }
+    }
+}
+
+/// Dense matrix slots above which `auto` does not choose the dense
+/// backend (64 Mi slots, 512 MiB of f64 weights before presence patterns,
+/// JSON and runner copies; about 8000 hidden cells).
+pub const DENSE_AUTO_MAX_SLOTS: u64 = 1 << 26;
+
+/// Dense single-layer matrix slots the legacy runner would allocate.
+pub fn dense_slots(t: &Topology) -> u64 {
+    let (s, h, o) = (
+        t.count(Role::Sensory) as u64,
+        t.count(Role::Hidden) as u64,
+        t.count(Role::Output) as u64,
+    );
+    let gap = t.synapses.iter().any(|x| x.class == SynClass::Electrical);
+    h.saturating_mul(s)
+        .saturating_add(h.saturating_mul(h).saturating_mul(if gap { 2 } else { 1 }))
+        .saturating_add(o.saturating_mul(h))
+}
+
+/// Result of importing a sparse interchange document.
+#[derive(Debug, Clone)]
+pub struct SparseImport {
+    pub topology: Topology,
+    /// The executable object: a native snapshot (dense) or the validated
+    /// sparse document itself (stable-sparse).
+    pub executable: Option<Value>,
+    pub backend: Option<ExecBackend>,
+}
+
+pub fn is_sparse_document(v: &Value) -> bool {
+    v["schema"].as_str() == Some("aarnn-explorer-sparse-v1")
+}
+
+/// The topology an executable object runs: the declared sparse topology for
+/// a stable-sparse document, the lowered native topology otherwise.
+pub fn topology_of_executable(v: &Value) -> Result<Topology> {
+    if is_sparse_document(v) {
+        Ok(stable_source(v)?.0)
+    } else {
+        Ok(from_native_value(v.clone())?.0)
+    }
+}
+
+/// Parse a stable-sparse executable document into its declared topology and
+/// stable-kernel declaration (no size budget: the object was budgeted at
+/// import).
+pub fn stable_source(v: &Value) -> Result<(Topology, StableKernelDecl)> {
+    let (mut topo, dynamics, unknown) = parse_sparse(v, usize::MAX, usize::MAX)?;
+    let decl = dynamics
+        .as_ref()
+        .and_then(|d| d.stable.clone())
+        .ok_or_else(|| {
+            ExplorerError::Unsupported(
+                "the document declares no dynamics.stable: the stable-sparse backend executes only the declared stable reference kernel".into(),
+            )
+        })?;
+    if unknown > 0 {
+        return Err(ExplorerError::Unsupported(format!(
+            "{unknown} edges have unknown weights: structural-only"
+        )));
+    }
+    let d = dynamics.expect("checked above");
+    finish_stable(&mut topo, &d, &decl)?;
+    Ok((topo, decl))
+}
+
+fn finish_stable(topo: &mut Topology, d: &SparseDynamics, decl: &StableKernelDecl) -> Result<()> {
+    decl.validate()?;
+    if let Some(s) = topo
+        .synapses
+        .iter()
+        .find(|s| s.class == SynClass::Electrical && s.weight != 0.0)
+    {
+        return Err(ExplorerError::Unsupported(format!(
+            "electrical synapse {}: the stable reference kernel has no gap junctions",
+            s.id
+        )));
+    }
+    for k in [
+        "aarnn_plasticity_enabled",
+        "growth_enabled",
+        "morpho_growth_enabled",
+        "aarnn_neuromod_transmission_enabled",
+        "aarnn_neuromod_env_enabled",
+    ] {
+        if d.net_overrides.get(k).and_then(Value::as_bool) == Some(true) {
+            topo.model_flags.insert(k.to_string(), Value::Bool(true));
+        }
+    }
+    topo.capability = Capability::DeclaredColdStart;
+    topo.assumptions.push(format!(
+        "dynamics {}: backend stable-sparse, model {} (aarnn_rust stable reference kernel, biological state schema {}): non-leaky fixed-point integrate-and-fire, threshold evaluated after each event in canonical (tag, source, target, event) order, reset to 0, refractory to the next tick; declared per-edge delays (0 = next microstep)",
+        d.assumption_version,
+        decl.model,
+        aarnn_rust::authoritative_shard::BIOLOGICAL_STATE_SCHEMA_VERSION
+    ));
+    topo.assumptions.push(format!(
+        "weight conversion {} (scale {:?}); charge quantum {} per native weight unit (round half to even); thresholds: default {}, per type {:?}; sensory channels fire on every encoded input spike",
+        d.weight_conversion, d.scale, decl.charge_quantum, decl.default_threshold, decl.thresholds
+    ));
+    topo.limitations.push(
+        "stable-sparse backend: no leak, graded release, gap junctions, plasticity, neuromodulation or growth; AARNN cell_types (if any) are not executed by this backend".into(),
+    );
+    Ok(())
 }
 
 /// Parse and validate a sparse interchange document. Returns the topology
 /// (structural-only unless `dynamics` is present) and, with dynamics, an
-/// executable native snapshot compiled from it.
+/// executable native snapshot compiled from it (the dense backend).
 pub fn from_sparse(
     raw: &str,
     max_neurons: usize,
     max_edges: usize,
 ) -> Result<(Topology, Option<Value>)> {
+    let imported = from_sparse_select(raw, max_neurons, max_edges, BackendChoice::Dense)?;
+    Ok((imported.topology, imported.executable))
+}
+
+/// Parse a sparse interchange document and compile it for the chosen
+/// backend (see [`BackendChoice`]).
+pub fn from_sparse_select(
+    raw: &str,
+    max_neurons: usize,
+    max_edges: usize,
+    choice: BackendChoice,
+) -> Result<SparseImport> {
     let v: Value = serde_json::from_str(raw)?;
+    let (mut topo, dynamics, unknown_weights) = parse_sparse(&v, max_neurons, max_edges)?;
+    let executable = dynamics.is_some() && unknown_weights == 0;
+    let has_stable = dynamics.as_ref().is_some_and(|d| d.stable.is_some());
+    let has_dense = dynamics.as_ref().is_some_and(|d| {
+        !d.cell_types.is_empty()
+            && topo
+                .neurons
+                .iter()
+                .filter(|n| n.role != Role::Sensory)
+                .all(|n| d.cell_types.contains_key(&n.type_name))
+    });
+    let slots = dense_slots(&topo);
+    let backend = match choice {
+        BackendChoice::Dense => executable.then_some(ExecBackend::Dense),
+        BackendChoice::StableSparse => {
+            if executable && !has_stable {
+                return Err(ExplorerError::Unsupported(
+                    "--backend stable-sparse: the document declares no dynamics.stable (AARNN cell_types are never substituted onto the stable kernel)".into(),
+                ));
+            }
+            executable.then_some(ExecBackend::StableSparse)
+        }
+        BackendChoice::Auto if !executable => None,
+        BackendChoice::Auto if has_stable && (!has_dense || slots > DENSE_AUTO_MAX_SLOTS) => {
+            Some(ExecBackend::StableSparse)
+        }
+        // Dense as before; incomplete AARNN types still fail compilation.
+        BackendChoice::Auto if slots <= DENSE_AUTO_MAX_SLOTS => Some(ExecBackend::Dense),
+        BackendChoice::Auto => {
+            topo.limitations.push(format!(
+                "not executable: the dense backend would allocate {slots} matrix slots (auto limit {DENSE_AUTO_MAX_SLOTS}) and the document declares no dynamics.stable for the stable-sparse backend"
+            ));
+            None
+        }
+    };
+    if backend == Some(ExecBackend::Dense) && slots > DENSE_AUTO_MAX_SLOTS {
+        return Err(ExplorerError::Budget(format!(
+            "the dense backend would allocate {slots} single-layer matrix slots ({} GiB of f64 before copies); the limit is {DENSE_AUTO_MAX_SLOTS}: use --backend stable-sparse with dynamics.stable",
+            slots.saturating_mul(8) >> 30
+        )));
+    }
+    match (backend, &dynamics) {
+        (Some(ExecBackend::StableSparse), Some(d)) => {
+            let decl = d.stable.clone().expect("checked above");
+            finish_stable(&mut topo, d, &decl)?;
+            Ok(SparseImport {
+                topology: topo,
+                executable: Some(v),
+                backend,
+            })
+        }
+        (Some(ExecBackend::Dense), Some(d)) => {
+            let (compiled, snapshot) = finish_dense(topo, d)?;
+            Ok(SparseImport {
+                topology: compiled,
+                executable: Some(snapshot),
+                backend,
+            })
+        }
+        _ => {
+            if dynamics.is_some() && unknown_weights > 0 {
+                topo.limitations
+                    .push("dynamics declared but some weights are unknown: structural-only".into());
+            }
+            Ok(SparseImport {
+                topology: topo,
+                executable: None,
+                backend: None,
+            })
+        }
+    }
+}
+
+/// Validate a sparse document and build its declared topology (structural
+/// capability), plus its dynamics declaration and the number of edges whose
+/// weight is unknown.
+fn parse_sparse(
+    v: &Value,
+    max_neurons: usize,
+    max_edges: usize,
+) -> Result<(Topology, Option<SparseDynamics>, usize)> {
     if v["schema"].as_str() != Some("aarnn-explorer-sparse-v1") {
         return Err(ExplorerError::Unsupported(format!(
             "sparse schema {:?} (expected \"aarnn-explorer-sparse-v1\")",
@@ -658,19 +964,14 @@ pub fn from_sparse(
     if unknown_weights > 0 {
         limitations.push(format!("{unknown_weights} edges have unknown weights ({unknown_signs} with unknown sign): kept as unknown (NaN), excluded from GNAT edges"));
     }
-    let executable = dynamics.is_some() && unknown_weights == 0;
-    let mut topo = Topology {
+    let topo = Topology {
         schema_version: TOPOLOGY_SCHEMA,
         source_format: "aarnn-explorer-sparse-v1".into(),
         generation: 1,
         dt_ms: 1.0,
         neurons,
         synapses,
-        capability: if executable {
-            Capability::DeclaredColdStart
-        } else {
-            Capability::StructuralOnly
-        },
+        capability: Capability::StructuralOnly,
         assumptions: vec![
             format!("weight units: {wu}"),
             "delay units: ticks (1 ms)".into(),
@@ -678,40 +979,34 @@ pub fn from_sparse(
         model_flags: BTreeMap::new(),
         limitations,
     };
-    let snapshot = match (&dynamics, executable) {
-        (Some(d), true) => {
-            topo.assumptions.push(format!(
-                "dynamics {}: weight conversion {} (scale {:?}); declared cold start",
-                d.assumption_version, d.weight_conversion, d.scale
-            ));
-            Some(compile_native(&topo, d)?)
+    Ok((topo, dynamics, unknown_weights))
+}
+
+/// Compile declared AARNN dynamics for the dense backend and re-derive the
+/// topology from the compiled snapshot, so the executed stage delays (not
+/// the dataset's declared ones) are what analyses use.
+fn finish_dense(mut topo: Topology, d: &SparseDynamics) -> Result<(Topology, Value)> {
+    topo.capability = Capability::DeclaredColdStart;
+    topo.assumptions.push(format!(
+        "dynamics {}: weight conversion {} (scale {:?}); declared cold start",
+        d.assumption_version, d.weight_conversion, d.scale
+    ));
+    let snap = compile_native(&topo, d)?;
+    let (mut compiled, _) = from_native(&snap.to_string())?;
+    compiled.source_format = topo.source_format.clone();
+    compiled.assumptions.extend(topo.assumptions.clone());
+    compiled.limitations.extend(topo.limitations.clone());
+    compiled.limitations.push(
+        "compiled to the legacy runner: declared per-edge delays are replaced by the stage delay rule (hidden->hidden 1 tick)".into(),
+    );
+    let by_id: HashMap<&str, &Neuron> = topo.neurons.iter().map(|n| (n.id.as_str(), n)).collect();
+    for n in compiled.neurons.iter_mut() {
+        if let Some(src) = by_id.get(n.id.as_str()) {
+            n.position_kind = src.position_kind.clone();
+            n.position = src.position;
         }
-        (Some(_), false) => {
-            topo.limitations
-                .push("dynamics declared but some weights are unknown: structural-only".into());
-            None
-        }
-        _ => None,
-    };
-    if let Some(snap) = &snapshot {
-        // Re-derive the topology from the compiled snapshot so the executed
-        // stage delays (not the dataset's declared ones) are what analyses use.
-        let (mut compiled, _) = from_native(&snap.to_string())?;
-        compiled.source_format = topo.source_format.clone();
-        compiled.assumptions.extend(topo.assumptions.clone());
-        compiled.limitations.extend(topo.limitations.clone());
-        compiled.limitations.push(
-            "compiled to the legacy runner: declared per-edge delays are replaced by the stage delay rule (hidden->hidden 1 tick)".into(),
-        );
-        for n in compiled.neurons.iter_mut() {
-            if let Some(src) = topo.neurons.iter().find(|m| m.id == n.id) {
-                n.position_kind = src.position_kind.clone();
-                n.position = src.position;
-            }
-        }
-        return Ok((compiled, snapshot));
     }
-    Ok((topo, None))
+    Ok((compiled, snap))
 }
 
 /// Compile a topology with declared dynamics into a native single-layer

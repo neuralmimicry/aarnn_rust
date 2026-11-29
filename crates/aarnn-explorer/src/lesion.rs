@@ -20,6 +20,11 @@
 //!   native weights.
 //! - **transient silencing**: the cell's outgoing weights are zeroed for a
 //!   logical interval, then restored (frozen plasticity only; `exec`).
+//!
+//! The same interventions apply to a stable-sparse executable document
+//! (`aarnn-explorer-sparse-v1` with `dynamics.stable`): masks and parameter
+//! changes write explicit edge weights, lowering removes neurons and edges
+//! from the document. Each public function dispatches on the object.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
@@ -267,6 +272,9 @@ pub fn apply(
     list: &[Intervention],
     prot: &Protection,
 ) -> Result<(Value, Vec<Applied>)> {
+    if crate::model::is_sparse_document(snapshot) {
+        return apply_sparse(t, snapshot, list, prot);
+    }
     let mut snap = snapshot.clone();
     let mut applied = Vec::new();
     for iv in list {
@@ -433,6 +441,271 @@ pub fn apply(
     Ok((snap, applied))
 }
 
+fn cold_start_policy() -> String {
+    "cold-start-empty: interventions apply before the first step; no event is in flight".into()
+}
+
+/// Interventions on a stable-sparse document. `t` must be the document's
+/// declared topology (`model::stable_source`), whose synapse `k` is edge `k`.
+fn apply_sparse(
+    t: &Topology,
+    doc: &Value,
+    list: &[Intervention],
+    prot: &Protection,
+) -> Result<(Value, Vec<Applied>)> {
+    if doc["edges"].as_array().map(Vec::len) != Some(t.synapses.len()) {
+        return invalid("the sparse document and its topology disagree on the edge list");
+    }
+    let mut weights: Vec<f64> = t.synapses.iter().map(|s| s.weight).collect();
+    let mut changed = vec![false; weights.len()];
+    let mut set = |k: usize, w: f64, weights: &mut Vec<f64>| {
+        weights[k] = w;
+        changed[k] = true;
+    };
+    let mut applied = Vec::new();
+    for iv in list {
+        let (neurons, mut synapses) = resolve(t, &iv.selection, prot)?;
+        let global: BTreeSet<u32> = neurons.iter().filter_map(|id| t.index_of(id)).collect();
+        let dense: BTreeSet<usize> = global
+            .iter()
+            .map(|&g| t.neurons[g as usize].dense as usize)
+            .collect();
+        let selected_ids: BTreeSet<&String> = synapses.iter().collect();
+        let mut silence = Vec::new();
+        let classification = match &iv.action {
+            Action::Sham => "sham",
+            Action::NeuronAblation => {
+                if neurons.is_empty() {
+                    return invalid(format!(
+                        "{}: neuron ablation selected no hidden neurons",
+                        iv.id
+                    ));
+                }
+                let mut ids = Vec::new();
+                for (k, s) in t.synapses.iter().enumerate() {
+                    if global.contains(&s.pre) || global.contains(&s.post) {
+                        set(k, 0.0, &mut weights);
+                        ids.push(s.id.clone());
+                    }
+                }
+                synapses = ids;
+                "structural-mask"
+            }
+            Action::SynapseAblation => {
+                if synapses.is_empty() {
+                    return invalid(format!(
+                        "{}: synapse ablation needs a synapses selection",
+                        iv.id
+                    ));
+                }
+                for (k, s) in t.synapses.iter().enumerate() {
+                    if selected_ids.contains(&s.id) {
+                        set(k, 0.0, &mut weights);
+                    }
+                }
+                "structural-mask"
+            }
+            Action::WeightScale { factor } | Action::WeightPerturb { sigma: factor, .. } => {
+                if !factor.is_finite() || factor.abs() > 1e3 {
+                    return invalid(format!(
+                        "{}: weight change must be finite and bounded",
+                        iv.id
+                    ));
+                }
+                let perturb = matches!(iv.action, Action::WeightPerturb { .. });
+                let seed = if let Action::WeightPerturb { seed, .. } = iv.action {
+                    seed
+                } else {
+                    0
+                };
+                let mut rng = fastrand::Rng::with_seed(seed);
+                let by_id = !synapses.is_empty();
+                let mut ids = Vec::new();
+                for (k, s) in t.synapses.iter().enumerate() {
+                    let target = if by_id {
+                        selected_ids.contains(&s.id)
+                    } else {
+                        let (a, b) = (&t.neurons[s.pre as usize], &t.neurons[s.post as usize]);
+                        (a.role == Role::Hidden && dense.contains(&(a.dense as usize)))
+                            || (b.role == Role::Hidden && dense.contains(&(b.dense as usize)))
+                    };
+                    if !target {
+                        continue;
+                    }
+                    let m = if perturb {
+                        1.0 + factor * (2.0 * rng.f64() - 1.0)
+                    } else {
+                        *factor
+                    };
+                    let w = weights[k] * m;
+                    set(k, w, &mut weights);
+                    ids.push(s.id.clone());
+                }
+                synapses.extend(ids);
+                synapses.sort();
+                synapses.dedup();
+                "parameter-change"
+            }
+            Action::WeightSet { value } => {
+                if !value.is_finite() || *value < 0.0 {
+                    return invalid(format!(
+                        "{}: weight-set value must be finite and >= 0",
+                        iv.id
+                    ));
+                }
+                if synapses.is_empty() {
+                    return invalid(format!("{}: weight-set needs a synapses selection", iv.id));
+                }
+                for (k, s) in t.synapses.iter().enumerate() {
+                    if selected_ids.contains(&s.id) {
+                        let sign = if s.weight < 0.0 { -1.0 } else { 1.0 };
+                        set(k, sign * value, &mut weights);
+                    }
+                }
+                "parameter-change"
+            }
+            Action::Silence { start_ms, end_ms } => {
+                if !(start_ms.is_finite() && end_ms > start_ms && *start_ms >= 0.0) {
+                    return invalid(format!("{}: silence interval", iv.id));
+                }
+                for &d in &dense {
+                    silence.push((
+                        d as u32,
+                        (*start_ms / t.dt_ms) as u64,
+                        (*end_ms / t.dt_ms) as u64,
+                    ));
+                }
+                "transient-mask"
+            }
+        };
+        applied.push(Applied {
+            id: iv.id.clone(),
+            classification: classification.into(),
+            neurons,
+            synapses,
+            effective_tick: 0,
+            pending_event_policy: if classification == "transient-mask" {
+                "stable-sparse: weights change at tick boundaries; a spike fired inside the window carries no charge, one fired before it keeps its charge (emission time)".into()
+            } else {
+                cold_start_policy()
+            },
+            silence,
+        });
+    }
+    let mut out = doc.clone();
+    if let Some(edges) = out["edges"].as_array_mut() {
+        for (k, e) in edges.iter_mut().enumerate() {
+            if changed[k] {
+                e["weight"] = serde_json::Number::from_f64(weights[k])
+                    .map(Value::Number)
+                    .unwrap_or(Value::from(0.0));
+            }
+        }
+    }
+    Ok((out, applied))
+}
+
+/// Physical lowering of a stable-sparse document: the removed hidden
+/// neurons, their edges and the removed edges leave the document.
+fn lower_sparse(
+    t: &Topology,
+    doc: &Value,
+    remove_neurons: &[String],
+    remove_synapses: &[String],
+    prot: &Protection,
+) -> Result<(Value, Mapping)> {
+    let edges = doc["edges"]
+        .as_array()
+        .filter(|e| e.len() == t.synapses.len())
+        .ok_or_else(|| {
+            ExplorerError::InvalidInput(
+                "the sparse document and its topology disagree on the edge list".into(),
+            )
+        })?;
+    let mut drop: BTreeSet<u32> = BTreeSet::new();
+    for id in remove_neurons {
+        let i = t
+            .index_of(id)
+            .ok_or_else(|| ExplorerError::InvalidInput(format!("unknown neuron {id}")))?;
+        if t.neurons[i as usize].role != Role::Hidden {
+            return invalid(format!(
+                "{id}: only hidden neurons can be removed (I/O mapping is protected)"
+            ));
+        }
+        if prot.ids.contains(id) {
+            return invalid(format!("{id} is protected"));
+        }
+        drop.insert(i);
+    }
+    if drop.len() == t.count(Role::Hidden) {
+        return invalid("lowering would remove every hidden neuron");
+    }
+    let removed: BTreeSet<&String> = remove_synapses.iter().collect();
+    for sid in &removed {
+        if !t.synapses.iter().any(|s| &&s.id == sid) {
+            return invalid(format!("unknown synapse {sid}"));
+        }
+    }
+    let mut out = doc.clone();
+    let dropped_ids: BTreeSet<&str> = drop
+        .iter()
+        .map(|&g| t.neurons[g as usize].id.as_str())
+        .collect();
+    let id_of = |x: &Value| match x {
+        Value::String(s) => s.clone(),
+        v => v.to_string(),
+    };
+    if let Some(ns) = out["neurons"].as_array_mut() {
+        ns.retain(|n| !dropped_ids.contains(id_of(&n["id"]).as_str()));
+    }
+    let mut retired_synapses = Vec::new();
+    let kept: Vec<Value> = edges
+        .iter()
+        .zip(&t.synapses)
+        .filter_map(|(e, s)| {
+            if drop.contains(&s.pre) || drop.contains(&s.post) || removed.contains(&s.id) {
+                retired_synapses.push(s.id.clone());
+                None
+            } else {
+                Some(e.clone())
+            }
+        })
+        .collect();
+    out["edges"] = Value::Array(kept);
+    retired_synapses.sort();
+    retired_synapses.dedup();
+    let mut hidden = BTreeMap::new();
+    for n in t
+        .neurons
+        .iter()
+        .enumerate()
+        .filter(|(g, n)| n.role == Role::Hidden && !drop.contains(&(*g as u32)))
+        .map(|(_, n)| n)
+    {
+        let next = hidden.len() as u32;
+        hidden.insert(n.id.clone(), next);
+    }
+    let retired_neurons = drop
+        .iter()
+        .map(|&g| t.neurons[g as usize].id.clone())
+        .collect();
+    Ok((
+        out,
+        Mapping {
+            schema_version: 1,
+            hidden,
+            retired_neurons,
+            retired_synapses,
+            io_identity: true,
+            filtered_config_arrays: Vec::new(),
+            notes: vec![
+                "stable-sparse document lowered: removed neurons and edges left the document"
+                    .into(),
+            ],
+        },
+    ))
+}
+
 // ---------------------------------------------------------------------------
 // Physical lowering
 // ---------------------------------------------------------------------------
@@ -524,6 +797,9 @@ pub fn lower(
     remove_synapses: &[String],
     prot: &Protection,
 ) -> Result<(Value, Mapping)> {
+    if crate::model::is_sparse_document(snapshot) {
+        return lower_sparse(t, snapshot, remove_neurons, remove_synapses, prot);
+    }
     let mut snap = snapshot.clone();
     let h = t.count(Role::Hidden);
     let mut drop: BTreeSet<usize> = BTreeSet::new();
@@ -644,11 +920,14 @@ pub fn lower(
 pub fn inert_cells(t: &Topology, snapshot: &Value) -> (Vec<String>, Vec<String>) {
     let net = &snapshot["net"];
     let mut reasons = Vec::new();
-    if net["aarnn_neuromod_env_enabled"].as_bool().unwrap_or(true) {
+    // The stable reference kernel has no environmental drive, growth or
+    // modulatory/plastic cells: only the wiring decides.
+    let stable = crate::model::is_sparse_document(snapshot);
+    if !stable && net["aarnn_neuromod_env_enabled"].as_bool().unwrap_or(true) {
         reasons.push("aarnn_neuromod_env_enabled: cell activity drives global modulator levels, so dead-end cells are not verified inert (task validation still decides)".into());
         return (Vec::new(), reasons);
     }
-    if net["growth_enabled"].as_bool().unwrap_or(false) {
+    if !stable && net["growth_enabled"].as_bool().unwrap_or(false) {
         reasons.push(
             "growth_enabled: newborns may connect dead-end cells, so they are not verified inert"
                 .into(),
@@ -733,6 +1012,15 @@ pub struct Cost {
 }
 
 pub fn cost(snapshot: &Value) -> Cost {
+    if crate::model::is_sparse_document(snapshot) {
+        return match crate::model::stable_source(snapshot) {
+            Ok((t, _)) => cost_sparse(&t),
+            Err(e) => Cost {
+                cost_basis: format!("unavailable: {e}"),
+                ..Default::default()
+            },
+        };
+    }
     let dims = |k: &str| -> (u64, u64, u64) {
         let m = &snapshot[k];
         let m = if m.is_array() { &m[0] } else { m };
@@ -762,6 +1050,31 @@ pub fn cost(snapshot: &Value) -> Cost {
         latency_ns_p50: None,
         event_rate_hz: None,
         cost_basis: "proxy: native dense-matrix allocation plus 12 state words per cell; latency measured per run when available".into(),
+    }
+}
+
+/// Cost of a stable-sparse network from the indexed executor's layout:
+/// per synapse 29 bytes (target, identity, delay, route flag, owner, weight),
+/// per neuron 64 bytes, per bookkeeping group (target with inputs) 16 bytes.
+pub fn cost_sparse(t: &Topology) -> Cost {
+    let synapses = t.synapses.iter().filter(|s| s.weight != 0.0).count() as u64;
+    let stored = t.synapses.len() as u64;
+    let neurons = t.neurons.len() as u64;
+    let groups = t
+        .synapses
+        .iter()
+        .map(|s| s.post)
+        .collect::<BTreeSet<_>>()
+        .len() as u64;
+    Cost {
+        neurons,
+        hidden: t.count(Role::Hidden) as u64,
+        synapses,
+        state_bytes: neurons * 40 + stored * 8 + groups * 16,
+        memory_bytes: neurons * 64 + stored * 29 + groups * 16,
+        latency_ns_p50: None,
+        event_rate_hz: None,
+        cost_basis: "estimate: stable-sparse indexed executor layout (29 bytes per stored synapse, 64 per neuron, 16 per bookkeeping group); latency measured per run when available".into(),
     }
 }
 

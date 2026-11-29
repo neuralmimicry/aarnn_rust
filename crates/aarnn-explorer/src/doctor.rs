@@ -51,7 +51,8 @@ pub fn report(project: Option<&Path>) -> Value {
         "target": {"arch": std::env::consts::ARCH, "os": std::env::consts::OS},
         "backends": {
             "legacy-runner": "available: aarnn_rust::runner::Runner (NeuronModel::Aarnn), declared-cold-start",
-            "stable-shard-executor-trace": "unsupported: StableShardExecutor exposes no event-observer seam yet",
+            "stable-shard-executor-trace": "supported: aarnn_rust::execution_observer seam (committed transitions in canonical order, tick closure, read-only probes) on StableShardExecutor and SparseShardExecutor; zero cost without an observer",
+            "stable-sparse": format!("available: sparse documents with dynamics.stable ({}) run on the indexed SparseShardExecutor; memory and time scale with synapses; auto-selected above {} dense matrix slots; no leak, graded release, gap junctions, plasticity or neuromodulation (reported unsupported)", crate::model::STABLE_KERNEL_MODEL, crate::model::DENSE_AUTO_MAX_SLOTS),
             "accelerator": "not admitted: the explorer does not use GPU/OpenCL/CUDA",
             "fpaa": "not probed: physical device; see the main runtime's FPAA status",
         },

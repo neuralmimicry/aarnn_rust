@@ -33,6 +33,28 @@ enum Cmd {
         #[arg(long)]
         json: bool,
     },
+    /// Scale benchmark of the stable-sparse backend on a seeded random
+    /// sparse graph (memory per stage, time per tick). Cap heavy sizes with
+    /// systemd-run --user --scope -p MemoryMax=... -p MemorySwapMax=0.
+    BenchStable {
+        #[arg(long, default_value_t = 140_000)]
+        neurons: usize,
+        #[arg(long, default_value_t = 50_000_000)]
+        edges: usize,
+        #[arg(long, default_value_t = 20)]
+        ticks: u64,
+        #[arg(long, default_value_t = 1)]
+        seed: u64,
+        #[arg(long, default_value_t = 8)]
+        shards: u32,
+        /// Fraction of hidden cells driven to fire at each tick.
+        #[arg(long, default_value_t = 0.01)]
+        drive_fraction: f64,
+        #[arg(long, default_value_t = 1000)]
+        sensory: usize,
+        #[arg(long, default_value_t = 1000)]
+        outputs: usize,
+    },
     /// Project management.
     Project {
         #[command(subcommand)]
@@ -48,6 +70,11 @@ enum Cmd {
         input: PathBuf,
         #[arg(long)]
         name: String,
+        /// Execution backend for sparse documents: auto (dense when small,
+        /// stable-sparse above the dense limit when `dynamics.stable` is
+        /// declared), dense or stable-sparse.
+        #[arg(long, default_value = "auto")]
+        backend: String,
     },
     /// Derive a new source: a learned state (--preset learned-cap),
     /// persistent interventions, and/or a candidate's removal set.
@@ -278,6 +305,25 @@ fn ctx(project: &PathBuf, config: &Option<PathBuf>) -> Result<Ctx> {
 fn run(cli: Cli) -> Result<Value> {
     match cli.cmd {
         Cmd::Doctor { project, json: _ } => Ok(aarnn_explorer::doctor::report(project.as_deref())),
+        Cmd::BenchStable {
+            neurons,
+            edges,
+            ticks,
+            seed,
+            shards,
+            drive_fraction,
+            sensory,
+            outputs,
+        } => aarnn_explorer::bench::bench_stable(&aarnn_explorer::bench::BenchParams {
+            neurons,
+            edges,
+            ticks,
+            seed,
+            shards,
+            drive_fraction,
+            sensory,
+            outputs,
+        }),
         Cmd::Project {
             cmd: ProjectCmd::Init { project, name },
         } => {
@@ -289,9 +335,10 @@ fn run(cli: Cli) -> Result<Value> {
             format,
             input,
             name,
+            backend,
         } => {
             let c = Ctx::new(Project::open_or_init(&project, "explorer-project")?, None)?;
-            pipeline::import(&c, &format, &input, &name)
+            pipeline::import_with(&c, &format, &input, &name, &backend)
         }
         Cmd::Derive {
             project,

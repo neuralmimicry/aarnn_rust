@@ -633,7 +633,7 @@ pub fn optimise(
             break;
         }
         let low_snap: Value = ctx.project.get_json(&low_h)?;
-        let (low_topo, _) = crate::model::from_native(&low_snap.to_string())?;
+        let low_topo = crate::model::topology_of_executable(&low_snap)?;
         // Single faults during selection: the loss of cell x from candidate R
         // is the lowered state R + {x}, the same job the beam evaluates, so
         // completed results are reused. Physical removal is also the most
