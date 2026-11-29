@@ -7263,14 +7263,7 @@ async fn activity(
     }
 
     if require_output_owner && !activity_candidates.is_empty() {
-        let output_source_layer = activity_candidates
-            .iter()
-            .map(|(_, response)| response.output_source_layer)
-            .next()
-            .unwrap_or_default();
-        last_error = format!(
-            "no available active worker owns output-source layer {output_source_layer}; retry activity later"
-        );
+        last_error = no_output_owner_error(&activity_candidates);
     }
 
     (
@@ -9889,6 +9882,32 @@ fn network_sensory_owner_index(candidates: &[(String, NetworkActivityResponse)])
         .position(|(_, response)| response.sensory_stage_assigned)
 }
 
+/// Explain a missing output owner. Workers that disagree on the output-source
+/// layer have diverged from the shared placement topology, and retrying will
+/// not help, so name each worker's view.
+fn no_output_owner_error(candidates: &[(String, NetworkActivityResponse)]) -> String {
+    let first = candidates
+        .first()
+        .map(|(_, response)| response.output_source_layer)
+        .unwrap_or_default();
+    if candidates
+        .iter()
+        .all(|(_, response)| response.output_source_layer == first)
+    {
+        return format!(
+            "no available active worker owns output-source layer {first}; retry activity later"
+        );
+    }
+    let views = candidates
+        .iter()
+        .map(|(addr, response)| format!("{addr}={}", response.output_source_layer))
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!(
+        "no available active worker owns the output stage; workers disagree on the output-source layer ({views}), so their topologies have diverged from the placement"
+    )
+}
+
 fn network_activity_candidate_index(
     candidates: &[(String, NetworkActivityResponse)],
     require_output_owner: bool,
@@ -9977,6 +9996,23 @@ mod tests {
         )];
 
         assert_eq!(network_activity_candidate_index(&candidates, true), None);
+        assert!(no_output_owner_error(&candidates).contains("output-source layer 2; retry"));
+    }
+
+    #[test]
+    fn missing_output_owner_names_diverged_worker_topologies() {
+        let response = |output_source_layer| NetworkActivityResponse {
+            output_source_layer,
+            ..NetworkActivityResponse::default()
+        };
+        let candidates = vec![
+            ("http://qc00".to_owned(), response(2)),
+            ("http://sm01".to_owned(), response(3)),
+        ];
+
+        let error = no_output_owner_error(&candidates);
+        assert!(error.contains("disagree"), "{error}");
+        assert!(error.contains("http://qc00=2, http://sm01=3"), "{error}");
     }
 
     #[test]

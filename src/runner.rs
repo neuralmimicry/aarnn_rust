@@ -4274,6 +4274,29 @@ impl Runner {
         }
     }
 
+    /// Whether growth from hidden layer `l` may place a newborn in `l + 1`.
+    ///
+    /// A sliced runner (`layer_range` set) is one shard of a distributed
+    /// brain. Its layer indices are the orchestrator's placement indices,
+    /// shared by every worker, and a biological output stage sits at index
+    /// `num_hidden_layers`. Adding a hidden layer on one shard moves that
+    /// stage on that shard alone: the worker placed on the output layer then
+    /// reads it as a hidden layer and stops reporting output, so the brain
+    /// emits nothing. Growing into a layer another shard owns diverges that
+    /// layer's size across workers. A shard therefore grows only inside the
+    /// layers it owns, and an unsliced runner keeps deepening its topology.
+    #[cfg(feature = "growth3d")]
+    fn growth_may_enter_next_layer(&self, l: usize) -> bool {
+        let target = l.saturating_add(1);
+        if target >= self.effective_max_layers() {
+            return false;
+        }
+        if self.layer_range.is_none() {
+            return true;
+        }
+        target < self.net.num_hidden_layers && self.is_layer_assigned(target)
+    }
+
     #[cfg(feature = "opencl")]
     pub(crate) fn clear_cl_buffers(&mut self) {
         let l_count = self.net.num_hidden_layers;
@@ -18182,9 +18205,11 @@ impl Runner {
                     did_growth_event |= self.apply_growth_queue();
                     did_spawn |= self.total_neurons() > neurons_before;
 
-                    // Spontaneous neuron addition
+                    // Spontaneous neuron addition. Like all shard growth it
+                    // stays inside owned layers (`growth_may_enter_next_layer`).
                     if !did_growth_event
                         && self.last_global_growth_ms >= self.net.spontaneous_neuron_interval_ms
+                        && self.is_layer_assigned(0)
                     {
                         let l = 0; // default to layer 0 for spontaneous spawns
                         let allowed: Vec<usize> = (0..self.layer_size(l))
@@ -22552,6 +22577,11 @@ impl Runner {
         if max_layers == 0 || l >= max_layers {
             return;
         }
+        // A distributed shard never adds layers locally; see
+        // `growth_may_enter_next_layer`. Callers check the layer exists.
+        if self.layer_range.is_some() {
+            return;
+        }
         let current_l_count = self.net.num_hidden_layers;
         if l < current_l_count {
             return;
@@ -22729,6 +22759,9 @@ impl Runner {
         }
         let max_layers = self.effective_max_layers();
         if max_layers == 0 || act.target_layer >= max_layers {
+            return false;
+        }
+        if act.target_layer != act.layer && !self.growth_may_enter_next_layer(act.layer) {
             return false;
         }
         if act.target_layer == self.net.num_hidden_layers {
@@ -23127,7 +23160,9 @@ impl Runner {
                 // choose target layer (same or next) based on split threshold and limit
                 let mut target_l = l;
                 let size = num_current_layer_neurons;
-                if size >= self.net.layer_split_threshold && self.net.num_hidden_layers < max_layers
+                if size >= self.net.layer_split_threshold
+                    && self.net.num_hidden_layers < max_layers
+                    && self.growth_may_enter_next_layer(l)
                 {
                     target_l = l + 1;
                 }
@@ -24050,7 +24085,7 @@ impl Runner {
     fn spawn_neuron_into_next_layer(&mut self, l: usize, parent_j: usize) -> bool {
         // Add a neuron to layer l+1, migrating a portion of parent_j's outgoing weights to it as incoming from l
         let target = l + 1;
-        if target >= self.effective_max_layers() {
+        if !self.growth_may_enter_next_layer(l) {
             return false;
         }
         let num_sensory_neurons = self.net.num_sensory_neurons;
@@ -24582,7 +24617,7 @@ impl Runner {
     #[cfg(all(feature = "morpho", feature = "growth3d"))]
     fn move_neuron_to_next_layer(&mut self, l: usize, j: usize) {
         let target_l = l + 1;
-        if target_l >= self.effective_max_layers() {
+        if !self.growth_may_enter_next_layer(l) {
             return;
         }
         self.ensure_layer_exists(target_l);
@@ -28248,6 +28283,72 @@ mod tests {
                 count
             );
         }
+    }
+
+    /// A distributed shard must not add hidden layers or grow into layers it
+    /// does not own. With biological I/O the output stage is placement index
+    /// `num_hidden_layers`; production shards that grew a third hidden layer
+    /// moved it from 2 to 3, so the worker placed on layer 2 reported no
+    /// output and the shared brain produced none (28 Nov 2026).
+    #[test]
+    fn sharded_growth_keeps_the_placement_layer_contract() {
+        let mut net = NetworkConfig::default();
+        net.growth_enabled = true;
+        net.use_morphology = false;
+        net.io_channels_are_biological = true;
+        net.num_hidden_layers = 2;
+        net.num_hidden_per_layer_initial = 2;
+        net.max_layers = 6;
+        net.layer_split_threshold = 1;
+        let fresh = || {
+            let mut r = Runner::new(
+                LIFParams::default(),
+                STDPParams::default(),
+                net.clone(),
+                NeuronModel::Aarnn,
+                Learning::Aarnn,
+            );
+            r.spawn_override = Some(SpawnPlacementOverride {
+                x: 0.0,
+                y: 0.0,
+                z: 0.0,
+                region_name: None,
+                type_name: None,
+            });
+            r
+        };
+
+        // Shard owning both hidden layers (placement 0..2) but not the
+        // output stage at index 2.
+        let mut shard = fresh();
+        shard.layer_range = Some(0..2);
+        assert!(!shard.spawn_neuron_into_next_layer(1, 0));
+        shard.ensure_layer_exists(2);
+        assert_eq!(shard.net.num_hidden_layers, 2);
+        assert!(!shard.is_output_stage_assigned(shard.get_io_layers().1));
+
+        // Shard owning layer 0 only: layer 1 belongs to another worker.
+        let mut shard = fresh();
+        shard.layer_range = Some(0..1);
+        let layer1 = shard.layer_size(1);
+        assert!(!shard.spawn_neuron_into_next_layer(0, 0));
+        assert_eq!(shard.layer_size(1), layer1);
+
+        // Output-stage owner keeps recognising itself after growth runs.
+        let mut owner = fresh();
+        owner.layer_range = Some(2..3);
+        assert!(owner.is_output_stage_assigned(owner.get_io_layers().1));
+        for _ in 0..4 {
+            owner.collect_growth_candidates();
+            owner.apply_growth_queue();
+        }
+        assert_eq!(owner.net.num_hidden_layers, 2);
+        assert!(owner.is_output_stage_assigned(owner.get_io_layers().1));
+
+        // An unsliced runner still deepens its own topology.
+        let mut whole = fresh();
+        assert!(whole.spawn_neuron_into_next_layer(1, 0));
+        assert_eq!(whole.net.num_hidden_layers, 3);
     }
 
     #[test]

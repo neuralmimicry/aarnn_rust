@@ -5355,6 +5355,14 @@ async fn start_distributed(args: &Cli) -> anyhow::Result<crate::distributed::Dis
         let advertise_addr =
             resolved_advertise_addr(args).unwrap_or_else(|| args.grpc_addr.clone());
         let mut orchestrator_endpoints = configured_orchestrator_endpoints(args);
+        let configured_endpoints = orchestrator_endpoints.clone();
+        let accept_unlisted_discovery =
+            std::env::var("NM_DISCOVERY_ACCEPT_UNLISTED").is_ok_and(|value| {
+                matches!(
+                    value.trim().to_ascii_lowercase().as_str(),
+                    "1" | "true" | "yes" | "on"
+                )
+            });
         let mut shutdown_rx_node = shutdown_rx.clone();
 
         tokio::spawn(async move {
@@ -5439,6 +5447,19 @@ async fn start_distributed(args: &Cli) -> anyhow::Result<crate::distributed::Dis
                     )
                     .await
                     {
+                        Ok(Ok(discovered))
+                            if !crate::distributed::discovered_orchestrator_admissible(
+                                &configured_endpoints,
+                                &discovered,
+                                accept_unlisted_discovery,
+                            ) =>
+                        {
+                            nm_err!(
+                                "[warn] Ignoring discovered orchestrator {} because it is not one of the configured endpoints {:?} (set NM_DISCOVERY_ACCEPT_UNLISTED=1 to allow)",
+                                discovered,
+                                configured_endpoints
+                            );
+                        }
                         Ok(Ok(discovered)) => {
                             let discovered = normalize_runtime_url(&discovered);
                             if !orchestrator_endpoints.contains(&discovered) {
