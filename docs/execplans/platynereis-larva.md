@@ -74,8 +74,18 @@ The work is an explorer study and a new designed body. It changes no logical-tim
 - [x] `2026-11-28 22:55Z` Body `platynereis_larva` generated (`scripts/embodiment.py --profiles platynereis_larva`); registry diff is the new entry only.
 - [x] `2026-11-28 23:05Z` MuJoCo fluid check (`fluid_check.py`, pinned venv): ellipsoid fluid model + implicitfast at 2 ms gives 0.996 x Stokes translational and 0.995 x Stokes rotational drag at 1000:1; no engine buoyancy (per-body `gravcomp` used).
 - [x] `2026-11-28 23:25Z` Closed-loop harness `platynereis-trials` (feature `sim`) built; brainless calibration: 0.60 mm/s, rotation period 0.72 s, helix radius 17 um, pitch 430 um, upward (bottom-heavy).
-- [~] `2026-11-28 23:25Z` Dynamics calibration probe running; first explorer baseline running (very slow: > 30 min for 24 trials of 1.5 s at 1,219 cells).
-- [~] `2026-11-28 23:15Z` Release build on qc01 (`/home/pbisaacs/platy-build`, glibc 2.39 of the Slurm nodes) for running explorer commands on idle nodes.
+- [x] `2026-11-28 23:45Z` Dynamics calibrated with `platynereis-trials --probe` (scale sweep 1.0/0.4/0.25/0.15/0.1, then four converted variants): scale 0.3, ciliated tonic 4.0 (rest release 0.278), neuromuscular gain 12, 500 ms vibration. Local step 20 ms; qc00 7.4 ms (p50).
+- [x] `2026-11-28 23:53Z` Release builds on qc01 (`/home/pbisaacs/platy-build`, glibc 2.39 of the nodes): explorer, `platynereis`, `platynereis-trials` (MuJoCo copied from qc00). Runs staged under `qc00:/home/pbisaacs/platy-run` and `qc04:/home/pbisaacs/platy-run`.
+- [x] `2026-11-29 00:10Z` Native tests: `cargo test --release -p aarnn-mujoco --features native --test native` 14 passed (30 models); `cargo test --release -p aarnn-embodiment` 29 passed.
+- [!] `2026-11-29 00:06Z` Node workers killed twice: explorer workers run in `systemd-run --user` scopes, which die with the last SSH session on nodes without lingering (and qc04 OOM with ~8 GB free). Fixed by `AARNN_EXPLORER_NO_OS_LIMITS=1` inside Slurm allocations (job cgroup bounds memory); results record `enforcement: advisory`.
+- [x] `2026-11-29 00:22Z` Full baselines (Slurm 4657, qc00): development and locked-validation pass 24/24 trials each.
+- [x] `2026-11-29 00:25Z` GNAT analysis `full-dev-gnat`: 495 of 798 hidden cells have no GNAT participation.
+- [x] `2026-11-29 00:45Z` Bulk experiment (4659): participation <= 0, 1, 3 (495 cells) passes 6/6; <= 10 (556) fails startle.
+- [x] `2026-11-29 00:24Z` Control baselines (4658): shuffles s1-s3 pass 1/6 (49-61 % of criteria against the full network); sign-ensemble s1-s3 3/6 (85-94 %).
+- [x] `2026-11-29 00:20Z` Closed loop (local, 25 ms/step): full network 3 seeds, brainless 3 seeds, shuffles 1 seed each; `platynereis behave`.
+- [x] `2026-11-29 07:10Z` Random 495-cell removals, seeds 1-8 (4666): 1/6 tasks each, 76.3-77.6 % of criteria.
+- [x] `2026-11-29 07:20Z` Closed loop on qc04 (4670, 8 GB cap): GNAT-reduced 12/12 readouts; random 6-8/12, all lose UV, pressure and startle responses.
+- [~] `2026-11-29 07:12Z` Derived source `platy-gnat`, optimiser on the remaining 303 cells, validate, export (4666); ensemble robustness of the bulk set (4668).
 
 ## Validation and acceptance
 
@@ -101,6 +111,11 @@ Additive: a new workspace tool, a new config, a new body profile and documentati
 - D-001 (2026-11-28) Developing neurons excluded: neuronal skeletons without one of the 202 neuronal cell types; the paper defines them as having no or very few synapses. Fragments (no soma), class `other` and untyped effectors are excluded too. Counts and dropped synapses are in the conversion report.
 - D-002 (2026-11-28) All neurons hidden, effectors outputs, sensory channels are body transducers (see Architecture).
 - D-003 (2026-11-28) Ciliated band cells are graded outputs whose release encodes closure (arrest) drive, with a tonic resting release; serotonergic synapses onto ciliated cells are inhibitory (faster beating), all other assumed or transmitter-derived signs excitatory.
+- D-004 (2026-11-28) Body at 1000:1 dynamic similarity (length x1e3, time x1, viscosity x1e6, gravity x1e3) in MuJoCo's ellipsoid fluid model; buoyancy through per-body `gravcomp`. Evidence: Stokes drag within 0.5 %; real inertias are below MuJoCo's minimum.
+- D-005 (2026-11-28) Cilia are scene-declared body-fixed force generators (like the crow's panels), not MuJoCo actuators; muscles are joint motors. The connectome binds to the body only in `platynereis-trials` (pooling effector cells onto band sectors by azimuth); the generic AER path does not pool.
+- D-006 (2026-11-28) Dynamics assumption `platynereis-72hpf-dyn-v1` chosen by the probe sweep (selective circuit recruitment without runaway); recorded in every source.
+- D-007 (2026-11-29) GNAT-guided bulk reduction tested by `experiment` before the beam optimiser, because the beam search evaluates every passing single ablation per state and round (budget exhausted after one round on this network).
+- D-008 (2026-11-29) Explorer workers on Slurm nodes run with `AARNN_EXPLORER_NO_OS_LIMITS=1` (advisory enforcement; the allocation's cgroup enforces memory).
 
 ## Outcomes & Retrospective
 

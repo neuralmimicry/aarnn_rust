@@ -364,3 +364,31 @@ By transmitter, the removed cells are 342 peptidergic-only, 150 unknown and 3 ch
 - **Shuffled networks** keep the swimming readouts, which belong to the body, and lose phototaxis, UV avoidance and startle. Their open-loop agreement (49-61 %) is below the random reductions' (77 %), so the wiring, not the cell count or the degree sequence, carries the behaviours.
 
 **Sign ensemble (robustness to the unknown signs).** Three members (`--unknown-inhibitory-fraction 0.2`, seeds 1-3) make 36 of the 179 peptidergic or unknown presynaptic types inhibitory (845 inhibitory edges instead of 68). Against the v1 network they pass 3 of 6 tasks (84.8-94.1 % of criteria), so the unknown signs change the model's responses. Whether the GNAT set found on v1 also holds within each member, against that member's own intact network: section 6.3.
+
+## 8. Limitations
+
+- **The body is designed, not measured.** Thrust, spin, the 15° helix tilt, the body densities, the chaetal geometry and the eye axes are engineering choices, calibrated only to speed and rotation-period targets. The sense of the helix is assumed.
+- **The fluid is approximate.** Stokes drag comes from MuJoCo's ellipsoid model, applied per rigid body. There are no flow fields, no wall or ciliary-flow interactions and no squirmer hydrodynamics.
+- **Signs are assumed.** 18 of 202 neuronal types have a small-molecule transmitter and none is annotated GABAergic or glycinergic, so the model is almost entirely excitatory; inhibition enters only through serotonin onto ciliated cells. The sign ensemble shows that the unknown signs change the responses (3 of 6 tasks against v1).
+- **Dynamics are uniform.** Every neuron is the same regular-spiking cell, every synapse has the same scale, and there are no neuropeptides, volume transmission, gap junctions (none were reconstructed) or plasticity. The dynamics were calibrated for selective propagation, not fitted to recordings.
+- **The connectome is partial.** Developing neurons, fragments, class `other` and untyped effectors are excluded: 52 % of the graph's synapses remain. The include-developing variant measures the effect.
+- **Delays are not the data's.** The legacy runner's stage delays replace any synaptic delay, and the explorer's dense path executes 798 hidden cells at about 7 ms per step.
+- **Barotaxis has the wrong sign.** The pressure response sinks the larva; the animal swims up.
+- **The startle is weak.** Few synapses reach each parapodial muscle, so the chaetae extend only slightly.
+- **Contracts test four behaviours.** A reduction preserves exactly what its contract tests. The removed 62 % includes systems (chemosensation, neurosecretion, the mushroom bodies) that no task exercises.
+- **The bulk step is not the beam search.** It is the GNAT hypothesis tested as a whole by the explorer's `experiment`. The beam optimiser runs only on the remainder.
+- **The closed-loop binding is outside the generic path.** Effector cells drive the body only through `platynereis-trials`; the generic AER/`run_sim.sh` path does not pool them.
+- **Nothing here is a biological claim.** Verification is not validation: the explorer's `biological_validity` remains `not-assessed`.
+
+## 9. Reproduction
+
+| Step | Command |
+|---|---|
+| data | `SOURCE.md` on qc01 (Zenodo zip, MD5 checked; `fetch_roots.sh`; `catmaid/soma_fetch.py`) |
+| build | `cargo build --release -p aarnn-explorer -p aarnn-platynereis`; trials: `AARNN_MUJOCO_DIR=… cargo build --release -p aarnn-platynereis --features sim` |
+| body | `target/robot-mujoco-venv/bin/python scripts/embodiment.py --profiles platynereis_larva` |
+| study | `DATA=… scripts/qa/platynereis_study.sh convert`, then `import`, `baseline`, `analyse`, `bulk`, `random` (`K=495`), `shuffle`, `ensemble`, `optimise`, `final` |
+| closed loop | `scripts/qa/platynereis_trials.sh LABEL SOURCE SEEDS [REMOVE_LIST]`, then `platynereis behave --reference full-s*.json --candidate …` |
+| scores | `platynereis compare --suite examples/explorer/tasks/platynereis_open_loop.toml --reference <full-dev record> --candidate <result>` |
+
+Heavy stages ran on qc00 (46 cores, 62 GB) in Slurm allocations with `--mem` caps; closed-loop batches on qc04 (8 GB cap). The run directories are `qc00:/home/pbisaacs/platy-run/work` and `qc04:/home/pbisaacs/platy-run/work`.

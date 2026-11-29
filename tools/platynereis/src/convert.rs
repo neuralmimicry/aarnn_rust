@@ -334,12 +334,12 @@ pub fn convert(
         }
         // Cross-check the graph's cell-type annotation with the per-cell
         // CATMAID annotation table where the cell has a soma.
-        if let Some(a) = annot.get(id) {
-            if ann != "not_celltype" {
-                annot_checked += 1;
-                if !a.contains(&ann) {
-                    annot_mismatch.push(id.clone());
-                }
+        if let Some(a) = annot.get(id)
+            && ann != "not_celltype"
+        {
+            annot_checked += 1;
+            if !a.contains(&ann) {
+                annot_mismatch.push(id.clone());
             }
         }
         let neuron = matches!(
@@ -590,7 +590,7 @@ pub fn convert(
     for tx in &cfg.transducer {
         let mut sel: Vec<&Cell> = cells
             .iter()
-            .filter(|c| c.role == "hidden" && tx.types.iter().any(|t| *t == c.type_name))
+            .filter(|c| c.role == "hidden" && tx.types.contains(&c.type_name))
             .filter(|c| {
                 tx.side
                     .as_ref()

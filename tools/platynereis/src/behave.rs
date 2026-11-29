@@ -103,10 +103,12 @@ fn readouts(t: &Value) -> BTreeMap<String, f64> {
     r
 }
 
-/// condition -> readout -> (mean over seeds, values), over one or more
-/// trials files (e.g. one per seed).
-fn summary(paths: &[PathBuf]) -> Result<BTreeMap<String, BTreeMap<String, (f64, Vec<f64>)>>> {
-    let mut out: BTreeMap<String, BTreeMap<String, (f64, Vec<f64>)>> = BTreeMap::new();
+/// condition -> readout -> (mean over seeds, values).
+type Summary = BTreeMap<String, BTreeMap<String, (f64, Vec<f64>)>>;
+
+/// Readout summary over one or more trials files (e.g. one per seed).
+fn summary(paths: &[PathBuf]) -> Result<Summary> {
+    let mut out = Summary::new();
     for p in paths {
         let v: Value = serde_json::from_slice(&std::fs::read(p)?)?;
         for t in v["trials"].as_array().context("trials")? {

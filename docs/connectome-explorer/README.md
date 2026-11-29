@@ -92,5 +92,6 @@ To import a native AARNN network snapshot (designed circuit or imported connecto
 | [optimisation-and-hardware.md](optimisation-and-hardware.md) | Search, Pareto frontier, physical lowering, cost model, targets |
 | [drosophila.md](drosophila.md) | Fly workflow, VX-001 comparison, real-data prerequisites |
 | [g2-salamander.md](g2-salamander.md) | G2: motif library across five networks, the salamander crawler body and network, its reductions |
+| [platynereis-larva.md](platynereis-larva.md) | Platynereis 72 hpf whole-body connectome: converter, larva body and water column, behaviour contracts, GNAT reduction against random and shuffled controls |
 | [operations.md](operations.md) | Budgets, cancellation, restart, storage, Slurm, troubleshooting |
 | [validation-report.md](validation-report.md) | Checks run, results, scale, not-run items |
