@@ -80,7 +80,9 @@ Verified 2026-11-28 on branch `banc-leg-circuit-extract` (from `main` b40bc2a):
 - [x] `2026-11-29 07:09Z` Relaunched with lower memory requests, per the new rule that sm01 keeps at least 16 GB free: sm01 job 4677 (12 CPUs, 10 workers × 2 GiB, controller 6 G, `--mem=26G`; 36 GB free before) runs optimise, validate and export; sm00 job 4678 (8 workers, `--mem=24G`; 34 GB free before) runs the contrast's optimise and validate. Completed jobs are reused by job ID.
 - [x] `2026-11-29 07:31Z` sm01 job 4677: `optimise` (gnat-group-elimination, 315 proposals in 60 rounds, 23 min) selected `cand-13239690559f`: hidden 1771 → 219 (premotor 1632 → 80), synapses 53 091 → 5 462, step p50 15.8 → 1.66 ms. `validate --split locked-validation`: behavioural_preservation passed. `export` + `verify-bundle`: validated, re-import ok, reproduces validation.
 - [x] `2026-11-29 07:40Z` `cargo test -p aarnn-connectome-import` (local, MemoryMax 8 G): 4 + 6 pass. With `--features explorer-check` (sm01 job 4704, MemoryMax 5 G): 4 + 7 pass. The fixture tests now read the scale from the config.
-- [~] `2026-11-29 07:45Z` 0.08 contrast on sm00 (job 4678): baselines pass; 448 premotor and 96 motor cells participate in GNATs (calibration `uncertain`); optimise running (1104 cells removed at 89 evaluations, 1213 at 177). Still running at hand-off (`sm00:~/banc-leg-t1-s008/slurm-4678.out`). Next: read `optimisation-*` and `validation-*` from that project and fill in the contrast row of banc-leg-extract.md section 8.
+- [x] `2026-11-29 07:45Z` 0.08 contrast on sm00 (job 4678): baselines pass; 448 premotor and 96 motor cells participate in GNATs (calibration `uncertain`); optimise running (1104 cells removed at 89 evaluations, 1213 at 177). Still running at hand-off (`sm00:~/banc-leg-t1-s008/slurm-4678.out`). Finished at 08:38Z: budget exhausted at 600 proposals, candidate `a5319be7` (1260 premotor neurons removed, synapses 53 091 → 18 063). Locked validation **failed** (forward-bdn2 1 of 2 trials, feco-left 2 of 2; one readout each).
+- [x] `2026-11-29 08:20Z` Closed-loop profile `drosophila_banc_leg_t1` (`aarnn-connectome-import profile`, config `configs/connectome/drosophila_banc_leg_t1.closed-loop.toml`) and harness `adapters/mujoco/examples/banc_closed_loop.rs` (built on sm01, Slurm jobs 4712/4715, 8 G caps). Smoke run: intact BDN2, 43 readouts active, the front legs move, the body stands.
+- [x] `2026-11-29 08:45Z` Closed-loop matrix (sm01, Slurm jobs 4714/4716; 13 networks × 4 conditions; 2 GiB per run; sm01 kept ≥ 18 GB free). The GNAT candidate is equivalent in 3 of 4 conditions; under BDN2, 2 of 139 readouts leave the tolerance. Random same-size reductions and shuffled connectomes are never equivalent. With a 0.005 floor the GNAT candidate keeps 121-128 of 139 readouts (noise floor 133-139, controls 91-109). Results in banc-leg-extract.md section 9b.
 
 ## Validation and acceptance
 
@@ -132,7 +134,8 @@ The converter is a new crate and the configs are new files; removing them revert
   - The dense runner re-import dominated the cost: a morphology rebuild and an O(n²) point reconstruction on every trial.
   - The optimiser needed a search whose cost does not grow with the number of candidate cells.
   - Both fixes are small explorer changes, recorded in D-BANC-003, D-BANC-004 and D-BANC-008.
-- **M5 body mapping, plan for the closed-loop test.** The mapping file is done (section 9 of the doc); the steps below remain.
+- **Closed loop.** The open-loop reduction keeps most in-body function at the contract tolerance, far better than same-size random reductions or rewired networks. Proprioceptive feedback recruits cells the open-loop contract never exercised, and they carry a weak part of the motor output. The next contract should include closed-loop or proprioceptive tasks.
+- **M5 body mapping, plan (historical; steps 1-3 were partly done on 29 Nov as a harness profile).** The mapping file is done (section 9 of the doc).
   1. Compile a profile `drosophila_banc_leg_t1` alongside `drosophila_banc`, with `scripts/embodiment_legacy.py` or the embodiment compiler. Its sensors are the 1115 extract inputs, its outputs the 139 readouts, and each actuator `readout` comes from the body map's coefficients. Verify each joint's sign against the muscle action, for example by driving tibia-flexor motor neurons alone.
   2. Add a transducer for leg proprioception: joint angle and velocity to the FeCO, hair-plate and campaniform inputs of the same leg. The body has no such sensors yet.
   3. Run a closed-loop BDN2 drive with the intact extract and with the candidate in `aarnn-mujoco`, and compare stepping. The middle and hind legs need the six-leg extract, which needs the sparse backend.
@@ -140,4 +143,7 @@ The converter is a new crate and the configs are new files; removing them revert
   - Run the glutamate and scale ensembles.
   - Broaden the contract: more descending populations, rhythmic proprioceptive input, per-joint reflexes.
   - Run `explorer_e2e` and clippy.
-  - Finish the 0.08 contrast, if it is still running at hand-off.
+  - Rerun the 0.08 contrast with more development seeds; its candidate failed locked validation.
+  - Compile `drosophila_banc_leg_t1` into a real embodiment profile (sim/content/embodiments) and verify joint signs.
+  - Run closed-loop walking with the six-leg extract once the sparse backend lands.
+  - Add proprioceptive tasks to the reduction contract.

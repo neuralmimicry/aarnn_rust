@@ -1,0 +1,68 @@
+# SPDX-FileCopyrightText: masterkiga
+# SPDX-License-Identifier: MIT
+#
+# Licensed under the MIT License. See LICENSE in the project root.
+#
+# Closed-loop body profile `drosophila_banc_leg_t1`: the BANC v888 T1 extract
+# in the MuJoCo fly of `drosophila_banc` (front legs driven by the extract's
+# 139 motor neurons through the body map; the other legs hold their reference
+# pose), with declared proprioceptive transducers on the front legs.
+# `aarnn-connectome-import profile` resolves it against an extract and a body
+# map; `adapters/mujoco/examples/banc_closed_loop.rs` runs it.
+# The transducers and gains are engineering choices, not fly physiology.
+schema_version = 1
+profile_id = "drosophila_banc_leg_t1"
+frame_ms = 2.0
+# The body settles under proprioceptive input alone, then the drive starts.
+warmup_ms = 200
+duration_ms = 1000
+measure_from_ms = 300
+# Command of a motor population: +-gain / population size per spike; with
+# the 20 ms decay, a population at 100 Hz holds the servo near half range.
+decode_gain = 0.25
+decode_tau_s = 0.02
+# MJCF position actuators: kp 0.03 N m / rad.
+servo_kp = 0.03
+
+[sensors]
+# Input value per 2 ms frame at full signal (0.2 = 100 Hz).
+gain = 0.2
+speed_ref_rad_s = 10.0
+
+[[sensors.rule]]
+target_contains = "chordotonal_organ"
+joint = "tibia"
+kinds = ["angle", "angle-inverse", "speed"]
+
+[[sensors.rule]]
+target_contains = "hair_plate"
+joint = "coxa"
+kinds = ["angle", "angle-inverse"]
+
+[[sensors.rule]]
+target_contains = "campaniform_sensillum"
+joint = "femur"
+kinds = ["load"]
+
+[[condition]]
+id = "bdn2"
+drive = [{ cell_type = "DNg100" }]
+
+[[condition]]
+id = "odn1"
+drive = [{ cell_type = "DNg97" }]
+
+[[condition]]
+id = "turn-left"
+drive = [{ cell_type = "DNa01", side = "left" }, { cell_type = "DNa02", side = "left" }]
+
+[[condition]]
+id = "proprioception-only"
+drive = []
+
+[tolerance]
+# The open-loop contract's readout tolerance (window means), plus a posture
+# criterion: window-mean front-leg joint angles within 0.02 rad on average.
+amount = 0.1
+floor = 0.02
+joint_mean_rad = 0.02

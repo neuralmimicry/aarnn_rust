@@ -283,15 +283,28 @@ The difference is not evidence that the fly's leg circuit is 95 % redundant. The
 
 A broader contract would constrain more of the circuit and remove fewer cells. It could drive other descending populations, run sustained or rhythmic proprioceptive input, test sensory-motor reflexes per joint, or run closed-loop walking.
 
-### Contrast: the shared-mode regime (scale 0.08, in progress)
+### Contrast: the shared-mode regime (scale 0.08)
 
-The same contract and profile were run on the 0.08 extract: sm00, Slurm job 4678, 8 workers, project `sm00:~/banc-leg-t1-s008/project`.
+The same contract and profile were run on the 0.08 extract, on sm00 (Slurm job 4678, 8 workers, project `sm00:~/banc-leg-t1-s008/project`).
 
 - **Baselines.** The intact network passes its own contract on both splits.
-- **GNAT analysis.** 544 hidden cells participate (197 cholinergic, 162 GABAergic and 89 glutamatergic premotor neurons, and 96 motor neurons). Threads reach depth 150, and the threshold calibration is `uncertain`.
-- **Search.** It was still running at hand-off. After 177 evaluations the largest passing removal set had 1213 of the 1632 premotor neurons (−74 %), against −95 % at 0.05. More of the circuit is constrained when every drive recruits the shared mode.
+- **GNAT analysis.** 544 hidden cells participate: 197 cholinergic, 162 GABAergic and 89 glutamatergic premotor neurons, and 96 motor neurons. Threads reach depth 150, and the threshold calibration is `uncertain`.
 
-The final candidate and its locked validation will be in the project's `optimisation-*` report and its `validation-*` result.
+| | Scale 0.05 | Scale 0.08 |
+|---|---|---|
+| Premotor cells participating in GNATs | 217 | 448 |
+| Search | complete, 315 proposals | budget exhausted, 600 proposals |
+| Premotor neurons removed | 1552 (−95.1 %) | 1260 (−77.2 %) |
+| Synapses | 53 091 → 5 462 (−89.7 %) | 53 091 → 18 063 (−66.0 %) |
+| Step latency p50 | 15.8 → 1.66 ms | 18.1 → 4.30 ms |
+| Locked validation | **passed** | **failed** |
+
+At 0.08 the search kept 372 premotor neurons, and this candidate fails on the locked seeds:
+
+- forward-bdn2 fails one readout in 1 of 2 trials;
+- feco-left fails one readout in both trials.
+
+It passed on the development seeds. In the shared-mode regime the ±4 ms onset jitter changes some motor neurons' rates, and two development seeds were not enough to reject removals that break them. More of the circuit is constrained when every drive recruits the shared mode, and a reduction there needs more development seeds.
 
 ## 9. Body mapping (motor neurons → actuators)
 
@@ -317,7 +330,75 @@ Assumptions of the mapping:
 - muscle force and activation dynamics are not modelled;
 - the sign of each MuJoCo joint angle relative to the anatomical direction is not verified.
 
-**Status.** The mapping file exists, but it is not yet compiled into an embodiment profile. The plan for a closed-loop walking test is in the ExecPlan (`docs/execplans/banc-leg-circuit-extract.md`, milestone M5).
+**Status.** The mapping drives the closed-loop profile `drosophila_banc_leg_t1` (section 9b). That profile is a harness profile (`aarnn-closed-loop-profile-v1`), not a compiled embodiment of `sim/content/embodiments`, and joint signs remain unverified.
+
+## 9b. Closed loop in the body (`drosophila_banc_leg_t1`)
+
+The question: does the open-loop reduction keep in-body function, given that 1415 of the removed cells were silent under the open-loop contract?
+
+**Profile.** `aarnn-connectome-import profile` combines the extract, its body map and the `drosophila_banc` body into a closed-loop profile (`aarnn-closed-loop-profile-v1`). The configuration is `configs/connectome/drosophila_banc_leg_t1.closed-loop.toml`; the generated profile has SHA-256 `a6864f81…` and is not in Git.
+
+- **Actuators.** The 8 front-leg actuators are driven by the motor neurons through the body map. Each population's command is ±0.25 / n per spike; a rate with a 20 ms decay drives the position servo around mid-range, as the legacy native decoder does. The 16 middle- and hind-leg actuators hold their reference pose.
+- **Sensors.** Each front-leg proprioceptor gets a declared transducer on its own leg:
+  - chordotonal neurons read femur-tibia angle, inverse angle or speed, in turn;
+  - hair plates read coxa angle or inverse angle;
+  - campaniform sensilla read femur servo load.
+  
+  That makes 95 angle, 93 inverse-angle, 53 speed and 35 load inputs, at 100 Hz full scale; 39 orphan or unannotated proprioceptors stay silent.
+- **Conditions.** BDN2, oDN1, left turn (DNa01 + DNa02) and proprioception only. Each runs 1 s; the drive starts at 200 ms and the measurement covers 300-1000 ms.
+
+**Harness.** `adapters/mujoco/examples/banc_closed_loop.rs` runs the closed loop. Each 2 ms frame it decodes the readouts, steps MuJoCo once, computes the sensors and steps the real AARNN runner (`aarnn_explorer::exec::run_with`).
+
+- It is an example of `aarnn-mujoco` with `aarnn-explorer` as a dev-dependency, so the adapter's library still does not depend on the runtime.
+- It ran on sm01 (Slurm jobs 4714 and 4716): 4 runs at a time, each in a 2 GiB scope, 18-20 s per intact run and about 2 s per reduced run.
+
+**Networks.**
+
+- the intact extract;
+- the GNAT candidate (1552 premotor neurons removed);
+- 5 random reductions of the same size (1552 random premotor neurons removed, seeds 1-5);
+- 3 shuffled connectomes. Every non-readout edge gets a random presynaptic cell of the same role, which keeps each cell's in-degree, out-degree and synapse counts; the sign follows the new presynaptic cell.
+- a noise floor: the intact network with its drive starting 2 ms or 10 ms later, or with every transducer gain × 1.01.
+
+**Scoring.** `aarnn-connectome-import score` compares each run with the intact run of the same condition:
+
+- the readout window means, under the contract tolerance 0.1 × |intact| + 0.02;
+- the posture: the mean over the 8 front-leg joints of |Δ window-mean angle|;
+- the sample-by-sample joint error, normalised by the intact standard deviation;
+- the joint-motion ratio: the standard deviation relative to the intact network.
+
+| Network | Readouts in tolerance (of 139; bdn2 / odn1 / turn-left / proprioception) | Readout MAE | Posture error (rad) | Joint NRMSE | Joint-motion ratio |
+|---|---|---|---|---|---|
+| noise floor (delay 2 ms, delay 10 ms, gain × 1.01) | 139 in every case | 0.0010-0.0014 | 0.003-0.006 | 0.31-0.37 | 0.97-1.15 |
+| **GNAT candidate** | **137 / 139 / 139 / 139** | 0.0020-0.0027 | **0.005-0.012** | 0.30-0.43 | 0.62-0.94 |
+| random reduction, same size (×5) | 121-130 | 0.0045-0.0070 | 0.026-0.036 | 0.58-0.76 | 0.15-0.35 |
+| shuffled connectome (×3) | 124-130 | 0.0054-0.0070 | 0.012-0.025 | 0.38-0.59 | 0.56-0.90 |
+
+(Proprioception only has no drive onset, so the delay variants are identical to intact there.)
+
+**Verdict.** Equivalence here means every readout within tolerance and a posture error ≤ 0.02 rad.
+
+- **GNAT candidate:** equivalent in 3 of 4 conditions (oDN1, left turn, proprioception only), with posture errors of 0.005-0.006 rad, at the noise floor. Under BDN2, 2 of 139 readouts leave the tolerance and the posture error (0.012 rad) is two to three times the floor.
+- **Random reductions of the same size:** never equivalent. The front legs barely move (motion ratio 0.15-0.35), and the posture errors are 5-10 times the floor.
+- **Shuffled connectomes:** never equivalent.
+
+**What the removed cells do in the body.**
+
+- **Spikes.** In closed loop the proprioceptive input recruits cells that were silent in open loop. The intact network fires 5068-6319 hidden spikes per run, the candidate 2695-3567.
+- **Weakly active motor neurons.** The motor neurons above 0.01 are 36-43 for the intact network and 24-34 for the candidate (13 for a random reduction). The contract's 0.02 floor (about 20 Hz) hides these weakly active ones.
+- **Stricter floor.** Rescored with a floor of 0.005 (about 5 Hz), the readouts in tolerance are:
+  - noise floor: 133-139;
+  - GNAT candidate: 121-128;
+  - random reductions: 95-109;
+  - shuffled connectomes: 91-100.
+
+**Conclusion.** The open-loop reduction keeps most of the in-body function at the contract's own tolerance, far better than chance reductions of the same size or rewired networks. It is not exact: a weak, proprioceptively recruited component of the motor output depends on cells that the open-loop contract never exercised.
+
+**Limits.**
+
+- The transducers are a declared stand-in, not fly proprioceptor encoding.
+- Only the front legs are neural; the body is the functional-surrogate fly; there is no walking, only posture and joint motion.
+- Each network ran once per condition: the runs are deterministic, but seeds were not varied beyond the noise-floor variants.
 
 ## 10. Execution notes (runner policy and cost)
 
@@ -338,12 +419,13 @@ Assumptions of the mapping:
 - **Sign assumptions.** Glutamate is inhibitory. The ensemble over `--glutamate excitatory` and over scales other than 0.05/0.08 was not run.
 - **Contract coverage.** P9 produces no activity at 0.05, and MDN and the turning drives reach few cells. Most of the circuit is silent under this contract (section 8), so what the reduction measures is contract coverage, not redundancy of the fly's circuit.
 - **Execution scale.** The six-leg circuit (5436 hidden) is structural-only on the dense backend (section 3). The sparse backend being built on another branch is the route to it.
-- **Body mapping.** The mapping is not compiled into an embodiment profile, and joint signs are not verified (section 9).
+- **Body mapping.** The closed-loop profile is a harness profile, not a compiled embodiment, and joint signs are not verified (sections 9 and 9b).
+- **Contrast at 0.08.** The candidate fails locked validation: two development seeds are too few in the shared-mode regime (section 8).
 - **Not run.**
   - The `explorer_e2e` and other integration tests of `aarnn-explorer` (only `--lib` was run after the changes);
   - clippy (not in the pinned toolchain);
   - the six-leg execution;
-  - a closed-loop body test;
+  - closed-loop walking (only front-leg posture and motion were tested, section 9b);
   - a biological validation of any kind.
 
 ## 12. Reproduce

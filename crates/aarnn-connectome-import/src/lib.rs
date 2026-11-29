@@ -19,10 +19,12 @@
 //! - [`config`]: the extraction configuration;
 //! - [`extract`]: selection and conversion;
 //! - [`suite`]: open-loop contract generation;
-//! - [`body`]: motor-neuron to body-actuator mapping.
+//! - [`body`]: motor-neuron to body-actuator mapping;
+//! - [`closed_loop`]: closed-loop body profile and trace scoring.
 
 pub mod banc;
 pub mod body;
+pub mod closed_loop;
 pub mod config;
 pub mod extract;
 pub mod feather;

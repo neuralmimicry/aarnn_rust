@@ -79,8 +79,10 @@ name = "aarnn-mujoco"
 version = "0.1.0"
 dependencies = [
  "aarnn-embodiment",
+ "aarnn-explorer",
  "axum",
  "bindgen 0.73.2",
+ "fastrand",
  "libloading 0.8.9",
  "serde",
  "serde_json",

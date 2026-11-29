@@ -88,7 +88,7 @@ pub struct Drive {
 }
 
 impl Drive {
-    fn matches(&self, n: &Value) -> bool {
+    pub fn matches(&self, n: &Value) -> bool {
         let eq = |want: &Option<String>, key: &str| {
             want.as_ref()
                 .is_none_or(|w| n[key].as_str() == Some(w.as_str()))
@@ -109,7 +109,7 @@ impl Drive {
             && contains(&self.body_part, "body_part")
     }
 
-    fn label(&self) -> String {
+    pub fn label(&self) -> String {
         let mut p = Vec::new();
         for (k, v) in [
             ("cell_type", &self.cell_type),
