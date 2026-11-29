@@ -108,7 +108,8 @@ pub fn prepare(job: &Job) -> Result<(Topology, Value, Value)> {
         (s, serde_json::to_value(m)?)
     };
     let meta = serde_json::json!({"applied": applied, "mapping": mapping,
-        "runner_env": {"NM_REALTIME_IPC": std::env::var("NM_REALTIME_IPC").ok()}});
+        "runner_env": {"NM_REALTIME_IPC": std::env::var("NM_REALTIME_IPC").ok(),
+            "NM_POINT_RECONSTRUCTION_MAX_CONNECTIONS": std::env::var("NM_POINT_RECONSTRUCTION_MAX_CONNECTIONS").ok()}});
     Ok((topo, snap, meta))
 }
 
@@ -313,9 +314,11 @@ pub fn spawn_cancellable(
         "DBUS_SESSION_BUS_ADDRESS",
         // Runner maintenance policy: skips the import morphology rebuild and
         // periodic maintenance that compiled explorer networks never use
-        // (output digests unchanged; banc-leg-extract.md). Recorded in each
-        // job result's meta.
+        // (output digests unchanged; banc-leg-extract.md), and the budget of
+        // the point-only anatomy reconstruction (display/export only; O(n^2)
+        // in connections). Recorded in each job result's meta.
         "NM_REALTIME_IPC",
+        "NM_POINT_RECONSTRUCTION_MAX_CONNECTIONS",
     ] {
         if let Ok(v) = std::env::var(k) {
             cmd.env(k, v);
