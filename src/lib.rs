@@ -61,6 +61,8 @@ pub mod deterministic;
 pub mod durability;
 /// User-agnostic engine facade around `Runner`.
 pub mod engine;
+/// Read-only, zero-cost-when-absent observation seam for stable executors.
+pub mod execution_observer;
 /// Explicitly consented independent-brain federation links.
 pub mod federation;
 /// Explicit bounded global-field events for causal execution.
@@ -138,6 +140,8 @@ pub mod service_access;
 pub mod shard_executor;
 /// Simulation engine responsible for time-stepping and state updates.
 pub mod sim;
+/// Indexed (CSR) whole-brain-scale executor of the stable reference kernel.
+pub mod sparse_shard_executor;
 /// Shared spike input/output encoders, transports, and profile-specific adapters.
 pub mod spike_io;
 /// Fenced transactional commit boundary for stable-executor rehearsals.

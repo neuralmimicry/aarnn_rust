@@ -40,6 +40,9 @@ mod deterministic;
 mod distributed;
 mod durability;
 mod engine;
+// Only the shard executor's observer seam uses it in the binary.
+#[allow(dead_code)]
+mod execution_observer;
 mod federation;
 mod field_events;
 mod fpaa;

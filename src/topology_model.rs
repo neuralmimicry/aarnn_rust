@@ -6,11 +6,21 @@
 
 use crate::deterministic::{
     ComponentId, LogicalTag, NeuronId, PartitionGeneration, PrimitiveError, RouteId, ShardId,
-    StateDigest, StateDigestBuilder, SynapseId, TopologyGeneration,
+    StateDigest, SynapseId, TopologyGeneration,
 };
-use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet};
+use serde::{Deserialize, Serialize, Serializer};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use thiserror::Error;
+
+/// Serialise the values of an ordered map as a JSON array without first
+/// collecting references (identical bytes to serialising a `Vec<&V>`).
+struct MapValues<'a, K, V>(&'a BTreeMap<K, V>);
+
+impl<K, V: Serialize> Serialize for MapValues<'_, K, V> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_seq(self.0.values())
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NeuronRecord {
@@ -159,31 +169,47 @@ impl TopologyGenerationModel {
         neurons: Vec<NeuronRecord>,
         synapses: Vec<SynapseRecord>,
     ) -> Result<Self, TopologyError> {
-        let mut neuron_map = BTreeMap::new();
-        for neuron in neurons {
-            let id = neuron.id;
-            if neuron_map.insert(id, neuron).is_some() {
-                return Err(TopologyError::DuplicateIdentity(id.raw()));
+        // Validate in input order, so the first offending record is the one
+        // reported, then bulk-build the ordered maps (full B-tree nodes:
+        // about half the memory of one-by-one insertion at whole-brain size).
+        let mut neuron_ids = HashSet::with_capacity(neurons.len());
+        for neuron in &neurons {
+            if !neuron_ids.insert(neuron.id) {
+                return Err(TopologyError::DuplicateIdentity(neuron.id.raw()));
             }
         }
-        let mut synapse_map = BTreeMap::new();
-        for synapse in synapses {
-            if !neuron_map.contains_key(&synapse.source)
-                || !neuron_map.contains_key(&synapse.target)
-            {
+        let mut synapse_ids = HashSet::with_capacity(synapses.len());
+        for synapse in &synapses {
+            if !neuron_ids.contains(&synapse.source) || !neuron_ids.contains(&synapse.target) {
                 return Err(TopologyError::MissingNeuron {
                     synapse: synapse.id,
                 });
             }
-            if synapse_map.insert(synapse.id, synapse.clone()).is_some() {
+            if !synapse_ids.insert(synapse.id) {
                 return Err(TopologyError::DuplicateIdentity(synapse.id.raw()));
             }
         }
+        drop(synapse_ids);
+        drop(neuron_ids);
         Ok(Self {
             generation,
-            neurons: neuron_map,
-            synapses: synapse_map,
+            neurons: neurons
+                .into_iter()
+                .map(|neuron| (neuron.id, neuron))
+                .collect(),
+            synapses: synapses
+                .into_iter()
+                .map(|synapse| (synapse.id, synapse))
+                .collect(),
         })
+    }
+
+    pub fn neuron_count(&self) -> usize {
+        self.neurons.len()
+    }
+
+    pub fn synapse_count(&self) -> usize {
+        self.synapses.len()
     }
 
     pub fn neurons(&self) -> impl Iterator<Item = &NeuronRecord> {
@@ -204,96 +230,96 @@ impl TopologyGenerationModel {
         #[derive(Serialize)]
         struct TopologyMaterial<'a> {
             generation: TopologyGeneration,
-            neurons: Vec<&'a NeuronRecord>,
-            synapses: Vec<&'a SynapseRecord>,
+            neurons: MapValues<'a, NeuronId, NeuronRecord>,
+            synapses: MapValues<'a, SynapseId, SynapseRecord>,
         }
 
-        let bytes = serde_json::to_vec(&TopologyMaterial {
-            generation: self.generation,
-            neurons: self.neurons.values().collect(),
-            synapses: self.synapses.values().collect(),
+        // Streamed: at whole-brain size the JSON material is gigabytes.
+        crate::deterministic::single_domain_state_digest("topology-generation:v1", |writer| {
+            serde_json::to_writer(
+                writer,
+                &TopologyMaterial {
+                    generation: self.generation,
+                    neurons: MapValues(&self.neurons),
+                    synapses: MapValues(&self.synapses),
+                },
+            )
+            .map_err(std::io::Error::other)
         })
-        .expect("topology contains only serialisable primitives");
-        let mut digest = StateDigestBuilder::default();
-        digest.add_domain("topology-generation:v1", bytes);
-        digest.finish()
+        .expect("topology contains only serialisable primitives")
     }
 
-    pub fn zero_delay_components(&self) -> ComponentGraph {
+    /// The zero-delay strongly connected components (the partition only),
+    /// with each neuron's component. SCCs are unique, so this iterative
+    /// Kosaraju pass yields the same partition, and therefore the same
+    /// component identities, as any correct traversal; it needs no
+    /// recursion, so arbitrarily long zero-delay chains cannot exhaust the
+    /// stack.
+    fn zero_delay_partition(&self) -> (Vec<ZeroDelayComponent>, BTreeMap<NeuronId, ComponentId>) {
         let nodes = self.neurons.keys().copied().collect::<Vec<_>>();
-        let mut forward = BTreeMap::<NeuronId, Vec<NeuronId>>::new();
-        let mut reverse = BTreeMap::<NeuronId, Vec<NeuronId>>::new();
-        for node in &nodes {
-            forward.entry(*node).or_default();
-            reverse.entry(*node).or_default();
-        }
+        let index_of = |id: NeuronId| {
+            nodes
+                .binary_search(&id)
+                .expect("synapse endpoints were validated at construction")
+        };
+        let mut forward = vec![Vec::<u32>::new(); nodes.len()];
+        let mut reverse = vec![Vec::<u32>::new(); nodes.len()];
         for synapse in self
             .synapses
             .values()
             .filter(|synapse| synapse.delay_ticks == 0)
         {
-            forward
-                .entry(synapse.source)
-                .or_default()
-                .push(synapse.target);
-            reverse
-                .entry(synapse.target)
-                .or_default()
-                .push(synapse.source);
+            let (source, target) = (index_of(synapse.source), index_of(synapse.target));
+            forward[source].push(target as u32);
+            reverse[target].push(source as u32);
         }
-        for values in forward.values_mut() {
-            values.sort_unstable();
-        }
-        for values in reverse.values_mut() {
+        for values in forward.iter_mut().chain(reverse.iter_mut()) {
             values.sort_unstable();
         }
 
-        let mut visited = BTreeSet::new();
-        let mut order = Vec::new();
-        fn visit(
-            node: NeuronId,
-            graph: &BTreeMap<NeuronId, Vec<NeuronId>>,
-            visited: &mut BTreeSet<NeuronId>,
-            order: &mut Vec<NeuronId>,
-        ) {
-            if !visited.insert(node) {
-                return;
-            }
-            if let Some(next) = graph.get(&node) {
-                for target in next {
-                    visit(*target, graph, visited, order);
-                }
-            }
-            order.push(node);
-        }
-        for node in &nodes {
-            visit(*node, &forward, &mut visited, &mut order);
-        }
-
-        let mut groups = Vec::<Vec<NeuronId>>::new();
-        visited.clear();
-        fn collect(
-            node: NeuronId,
-            graph: &BTreeMap<NeuronId, Vec<NeuronId>>,
-            visited: &mut BTreeSet<NeuronId>,
-            group: &mut Vec<NeuronId>,
-        ) {
-            if !visited.insert(node) {
-                return;
-            }
-            group.push(node);
-            if let Some(next) = graph.get(&node) {
-                for target in next {
-                    collect(*target, graph, visited, group);
-                }
-            }
-        }
-        while let Some(node) = order.pop() {
-            if visited.contains(&node) {
+        let mut visited = vec![false; nodes.len()];
+        let mut order = Vec::with_capacity(nodes.len());
+        let mut stack: Vec<(u32, usize)> = Vec::new();
+        for root in 0..nodes.len() {
+            if visited[root] {
                 continue;
             }
+            visited[root] = true;
+            stack.push((root as u32, 0));
+            while let Some((node, next)) = stack.last_mut() {
+                let children = &forward[*node as usize];
+                if let Some(&child) = children.get(*next) {
+                    *next += 1;
+                    if !visited[child as usize] {
+                        visited[child as usize] = true;
+                        stack.push((child, 0));
+                    }
+                } else {
+                    order.push(*node);
+                    stack.pop();
+                }
+            }
+        }
+
+        visited.fill(false);
+        let mut groups = Vec::<Vec<NeuronId>>::new();
+        let mut pending = Vec::new();
+        while let Some(node) = order.pop() {
+            if visited[node as usize] {
+                continue;
+            }
+            visited[node as usize] = true;
             let mut group = Vec::new();
-            collect(node, &reverse, &mut visited, &mut group);
+            pending.push(node);
+            while let Some(member) = pending.pop() {
+                group.push(nodes[member as usize]);
+                for &source in &reverse[member as usize] {
+                    if !visited[source as usize] {
+                        visited[source as usize] = true;
+                        pending.push(source);
+                    }
+                }
+            }
             group.sort_unstable();
             groups.push(group);
         }
@@ -310,6 +336,18 @@ impl TopologyGenerationModel {
                 ZeroDelayComponent { id, members }
             })
             .collect::<Vec<_>>();
+        (components, component_for)
+    }
+
+    /// The zero-delay components without the inter-component edge list
+    /// (which holds every cross-component synapse and is large at
+    /// whole-brain size). Identical to `zero_delay_components().components`.
+    pub fn zero_delay_component_members(&self) -> Vec<ZeroDelayComponent> {
+        self.zero_delay_partition().0
+    }
+
+    pub fn zero_delay_components(&self) -> ComponentGraph {
+        let (components, component_for) = self.zero_delay_partition();
 
         let mut edges = BTreeMap::<(ComponentId, ComponentId), ComponentEdge>::new();
         for synapse in self.synapses.values() {
@@ -364,13 +402,7 @@ impl TopologyGenerationModel {
         &self,
         partition_generation: PartitionGeneration,
     ) -> Vec<RouteDefinition> {
-        let graph = self.zero_delay_components();
-        let mut component_for = BTreeMap::new();
-        for component in &graph.components {
-            for neuron in &component.members {
-                component_for.insert(*neuron, component.id);
-            }
-        }
+        let (_, component_for) = self.zero_delay_partition();
         let mut routes = self
             .synapses
             .values()
@@ -482,7 +514,13 @@ impl CompiledExecutionPlan {
     }
 
     pub fn route_for_synapse(&self, synapse: SynapseId) -> Option<&RouteDefinition> {
-        self.routes.values().find(|route| route.synapse == synapse)
+        // Routes are compiled with the synapse's identity as their identity
+        // (`TopologyGenerationModel::compile_routes`), so this is a keyed
+        // lookup; the synapse check keeps the old contract exactly.
+        RouteId::new(synapse.raw())
+            .ok()
+            .and_then(|route| self.routes.get(&route))
+            .filter(|route| route.synapse == synapse)
     }
 
     pub fn shard_ids(&self) -> impl Iterator<Item = ShardId> + '_ {
@@ -510,7 +548,7 @@ impl CompiledExecutionPlan {
             assignment.components.sort_unstable();
         }
         assignments.sort_by_key(|assignment| assignment.shard);
-        let bytes = serde_json::to_vec(&PlanMaterial {
+        let material = PlanMaterial {
             topology_generation: self.topology_generation,
             topology_digest: self.topology_digest,
             partition_generation: self.partition_generation,
@@ -520,11 +558,15 @@ impl CompiledExecutionPlan {
             neuron_owners: &self.neuron_owners,
             ownership: &self.ownership,
             routes: &self.routes,
+        };
+        crate::deterministic::single_domain_state_digest("compiled-execution-plan:v1", |writer| {
+            serde_json::to_writer(writer, &material).map_err(std::io::Error::other)
         })
-        .expect("compiled execution plan contains only serialisable primitives");
-        let mut digest = StateDigestBuilder::default();
-        digest.add_domain("compiled-execution-plan:v1", bytes);
-        digest.finish()
+        .expect("compiled execution plan contains only serialisable primitives")
+    }
+
+    pub fn synapse_count(&self) -> usize {
+        self.ownership.len()
     }
 
     /// Validate an event admission against both generations and its route.
@@ -589,7 +631,11 @@ pub fn compile_execution_plan(
     assignments: Vec<VirtualShardAssignment>,
     ownership: Vec<OwnershipRecord>,
 ) -> Result<CompiledExecutionPlan, TopologyError> {
-    let graph = topology.zero_delay_components();
+    let (components, _) = topology.zero_delay_partition();
+    let known_components = components
+        .iter()
+        .map(|component| component.id)
+        .collect::<BTreeSet<_>>();
     let mut shard_ids = BTreeSet::new();
     let mut component_owners = BTreeMap::new();
     for assignment in &assignments {
@@ -597,11 +643,7 @@ pub fn compile_execution_plan(
             return Err(TopologyError::DuplicateShard(assignment.shard));
         }
         for component in &assignment.components {
-            if !graph
-                .components
-                .iter()
-                .any(|candidate| candidate.id == *component)
-            {
+            if !known_components.contains(component) {
                 return Err(TopologyError::MissingComponentAssignment(*component));
             }
             if component_owners
@@ -612,7 +654,7 @@ pub fn compile_execution_plan(
             }
         }
     }
-    for component in &graph.components {
+    for component in &components {
         if !component_owners.contains_key(&component.id) {
             return Err(TopologyError::MissingComponentAssignment(component.id));
         }
@@ -620,7 +662,7 @@ pub fn compile_execution_plan(
 
     let mut neuron_components = BTreeMap::new();
     let mut neuron_owners = BTreeMap::new();
-    for component in &graph.components {
+    for component in &components {
         let shard = component_owners[&component.id];
         for neuron in &component.members {
             neuron_components.insert(*neuron, component.id);
@@ -629,8 +671,7 @@ pub fn compile_execution_plan(
     }
 
     validate_complete_ownership(topology.synapses(), &ownership)?;
-    let mut ownership_map = BTreeMap::new();
-    for record in ownership {
+    for record in &ownership {
         for owner in [
             record.terminal_owner,
             record.weight_owner,
@@ -641,8 +682,12 @@ pub fn compile_execution_plan(
                 return Err(TopologyError::UnknownShard(owner));
             }
         }
-        ownership_map.insert(record.synapse, record);
     }
+    // Synapse identities are unique (validated above): bulk-build the map.
+    let ownership_map = ownership
+        .into_iter()
+        .map(|record| (record.synapse, record))
+        .collect::<BTreeMap<_, _>>();
 
     let routes = topology
         .compile_routes(partition_generation)
@@ -873,4 +918,232 @@ where
         .map_or(Ok(()), |synapse| {
             Err(TopologyError::MissingOwnership(synapse))
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::deterministic::StateDigestBuilder;
+
+    /// The previous recursive Kosaraju partition, kept as an oracle.
+    fn recursive_partition(topology: &TopologyGenerationModel) -> Vec<Vec<NeuronId>> {
+        let nodes = topology.neurons().map(|n| n.id).collect::<Vec<_>>();
+        let mut forward = BTreeMap::<NeuronId, Vec<NeuronId>>::new();
+        let mut reverse = BTreeMap::<NeuronId, Vec<NeuronId>>::new();
+        for synapse in topology.synapses().filter(|s| s.delay_ticks == 0) {
+            forward
+                .entry(synapse.source)
+                .or_default()
+                .push(synapse.target);
+            reverse
+                .entry(synapse.target)
+                .or_default()
+                .push(synapse.source);
+        }
+        for values in forward.values_mut().chain(reverse.values_mut()) {
+            values.sort_unstable();
+        }
+        fn visit(
+            node: NeuronId,
+            graph: &BTreeMap<NeuronId, Vec<NeuronId>>,
+            seen: &mut BTreeSet<NeuronId>,
+            out: &mut Vec<NeuronId>,
+        ) {
+            if !seen.insert(node) {
+                return;
+            }
+            for next in graph.get(&node).into_iter().flatten() {
+                visit(*next, graph, seen, out);
+            }
+            out.push(node);
+        }
+        let mut seen = BTreeSet::new();
+        let mut order = Vec::new();
+        for node in &nodes {
+            visit(*node, &forward, &mut seen, &mut order);
+        }
+        seen.clear();
+        let mut groups = Vec::new();
+        while let Some(node) = order.pop() {
+            if seen.contains(&node) {
+                continue;
+            }
+            let mut group = Vec::new();
+            let mut stack = vec![node];
+            seen.insert(node);
+            while let Some(member) = stack.pop() {
+                group.push(member);
+                for next in reverse.get(&member).into_iter().flatten() {
+                    if seen.insert(*next) {
+                        stack.push(*next);
+                    }
+                }
+            }
+            group.sort_unstable();
+            groups.push(group);
+        }
+        groups.sort_by_key(|group| group[0]);
+        groups
+    }
+
+    fn random_topology(seed: u64, neurons: u64, synapses: u64) -> TopologyGenerationModel {
+        let mut rng = fastrand::Rng::with_seed(seed);
+        let ids = (1..=neurons)
+            .map(|id| NeuronId::new(id * 3 + 1).unwrap())
+            .collect::<Vec<_>>();
+        TopologyGenerationModel::new(
+            TopologyGeneration::INITIAL,
+            ids.iter().map(|id| NeuronRecord { id: *id }).collect(),
+            (1..=synapses)
+                .map(|id| SynapseRecord {
+                    id: SynapseId::new(id * 7).unwrap(),
+                    source: ids[rng.usize(..ids.len())],
+                    target: ids[rng.usize(..ids.len())],
+                    delay_ticks: if rng.bool() { 0 } else { rng.u64(1..4) },
+                })
+                .collect(),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn iterative_partition_matches_the_recursive_oracle() {
+        for seed in 0..40 {
+            let topology = random_topology(seed, 1 + seed % 23, seed * 3 % 61);
+            let (components, component_for) = topology.zero_delay_partition();
+            let groups = components
+                .iter()
+                .map(|component| component.members.clone())
+                .collect::<Vec<_>>();
+            assert_eq!(groups, recursive_partition(&topology), "seed {seed}");
+            for component in &components {
+                for member in &component.members {
+                    assert_eq!(component_for[member], component.id);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn long_zero_delay_cycle_does_not_recurse() {
+        let n = 200_000u64;
+        let topology = TopologyGenerationModel::new(
+            TopologyGeneration::INITIAL,
+            (1..=n)
+                .map(|id| NeuronRecord {
+                    id: NeuronId::new(id).unwrap(),
+                })
+                .collect(),
+            (1..=n)
+                .map(|id| SynapseRecord {
+                    id: SynapseId::new(id).unwrap(),
+                    source: NeuronId::new(id).unwrap(),
+                    target: NeuronId::new(id % n + 1).unwrap(),
+                    delay_ticks: 0,
+                })
+                .collect(),
+        )
+        .unwrap();
+        let (components, _) = topology.zero_delay_partition();
+        assert_eq!(components.len(), 1);
+        assert_eq!(components[0].members.len(), n as usize);
+    }
+
+    #[test]
+    fn streamed_topology_digest_matches_the_materialised_digest() {
+        let topology = random_topology(9, 17, 40);
+        #[derive(Serialize)]
+        struct Material<'a> {
+            generation: TopologyGeneration,
+            neurons: Vec<&'a NeuronRecord>,
+            synapses: Vec<&'a SynapseRecord>,
+        }
+        let bytes = serde_json::to_vec(&Material {
+            generation: topology.generation,
+            neurons: topology.neurons().collect(),
+            synapses: topology.synapses().collect(),
+        })
+        .unwrap();
+        let mut digest = StateDigestBuilder::default();
+        digest.add_domain("topology-generation:v1", bytes);
+        assert_eq!(topology.digest(), digest.finish());
+    }
+
+    #[test]
+    fn construction_reports_the_first_invalid_record_in_input_order() {
+        let a = NeuronId::new(1).unwrap();
+        let b = NeuronId::new(2).unwrap();
+        let missing = NeuronId::new(9).unwrap();
+        let record = |id: u64, source, target| SynapseRecord {
+            id: SynapseId::new(id).unwrap(),
+            source,
+            target,
+            delay_ticks: 1,
+        };
+        let neurons = vec![NeuronRecord { id: a }, NeuronRecord { id: b }];
+        assert_eq!(
+            TopologyGenerationModel::new(
+                TopologyGeneration::INITIAL,
+                neurons.clone(),
+                vec![record(5, a, missing), record(4, a, b), record(4, a, b)],
+            )
+            .unwrap_err(),
+            TopologyError::MissingNeuron {
+                synapse: SynapseId::new(5).unwrap()
+            }
+        );
+        assert_eq!(
+            TopologyGenerationModel::new(
+                TopologyGeneration::INITIAL,
+                neurons,
+                vec![record(4, a, b), record(4, b, a), record(5, a, missing)],
+            )
+            .unwrap_err(),
+            TopologyError::DuplicateIdentity(4)
+        );
+        assert_eq!(
+            TopologyGenerationModel::new(
+                TopologyGeneration::INITIAL,
+                vec![NeuronRecord { id: b }, NeuronRecord { id: b }],
+                Vec::new(),
+            )
+            .unwrap_err(),
+            TopologyError::DuplicateIdentity(2)
+        );
+    }
+
+    #[test]
+    fn keyed_route_lookup_matches_a_scan() {
+        let topology = random_topology(11, 12, 50);
+        let (components, _) = topology.zero_delay_partition();
+        let shard = ShardId::new(1).unwrap();
+        let plan = compile_execution_plan(
+            &topology,
+            PartitionGeneration::INITIAL,
+            vec![VirtualShardAssignment {
+                shard,
+                components: components.iter().map(|component| component.id).collect(),
+                load: components.len() as u64,
+            }],
+            topology
+                .synapses()
+                .map(|synapse| OwnershipRecord {
+                    synapse: synapse.id,
+                    terminal_owner: shard,
+                    weight_owner: shard,
+                    release_owner: shard,
+                    plasticity_owner: shard,
+                })
+                .collect(),
+        )
+        .unwrap();
+        for synapse in topology.synapses() {
+            assert_eq!(
+                plan.route_for_synapse(synapse.id),
+                plan.routes
+                    .values()
+                    .find(|route| route.synapse == synapse.id)
+            );
+        }
+    }
 }

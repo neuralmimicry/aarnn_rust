@@ -30,6 +30,9 @@ use crate::deterministic::{
     SchemaVersion, ShardId, StateDigest, StateDigestBuilder,
 };
 use crate::durability::{ReceiptLedger, ShardCheckpointPayload};
+use crate::execution_observer::{
+    NeuronStateView, NoObserver, ObservedTransition, StableExecutionObserver,
+};
 use crate::topology_model::{CompiledExecutionPlan, ExecutionPlanError, TopologyGenerationModel};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -202,6 +205,30 @@ impl StableShardExecutor {
         queue_capacity: usize,
         dedupe_capacity: usize,
     ) -> Result<Self, ShardExecutionError> {
+        Self::from_topology_with_parameters(
+            brain_id,
+            topology,
+            plan,
+            |_| threshold,
+            |_| weight,
+            queue_capacity,
+            dedupe_capacity,
+        )
+    }
+
+    /// As [`Self::from_topology`], with a declared initial threshold per
+    /// neuron and a declared weight per synapse (both fixed point). These
+    /// are initial parameters of the same kernel; the transition rule is
+    /// unchanged.
+    pub fn from_topology_with_parameters(
+        brain_id: BrainId,
+        topology: &TopologyGenerationModel,
+        plan: CompiledExecutionPlan,
+        threshold_of: impl Fn(NeuronId) -> i64,
+        weight_of: impl Fn(crate::deterministic::SynapseId) -> i64,
+        queue_capacity: usize,
+        dedupe_capacity: usize,
+    ) -> Result<Self, ShardExecutionError> {
         if queue_capacity == 0 || dedupe_capacity == 0 {
             return Err(ShardExecutionError::InvalidSettleBudget);
         }
@@ -230,7 +257,7 @@ impl StableShardExecutor {
                 .map(|neuron| StableNeuronState {
                     id: neuron.id,
                     membrane: 0,
-                    threshold,
+                    threshold: threshold_of(neuron.id),
                     refractory_until: LogicalTag::ZERO,
                     adaptation: 0,
                 })
@@ -245,7 +272,7 @@ impl StableShardExecutor {
                     id: synapse.id,
                     source: synapse.source,
                     target: synapse.target,
-                    weight,
+                    weight: weight_of(synapse.id),
                     delay_ticks: synapse.delay_ticks,
                     release_state: FIXED_POINT_SCALE,
                     plasticity_trace: 0,
@@ -411,16 +438,64 @@ impl StableShardExecutor {
     /// cloned before the transition so queue overflow, malformed output or a
     /// failed owner mutation restores every shard atomically.
     pub fn step(&mut self) -> Result<Option<ShardExecutionResult>, ShardExecutionError> {
+        self.step_observed(&mut NoObserver)
+    }
+
+    /// As [`Self::step`], reporting the committed transition to `observer`
+    /// after it has been applied. A failed transition is rolled back and not
+    /// reported. The observer cannot affect the result.
+    pub fn step_observed<O: StableExecutionObserver>(
+        &mut self,
+        observer: &mut O,
+    ) -> Result<Option<ShardExecutionResult>, ShardExecutionError> {
         let Some((shard_id, tag)) = self.peek_next() else {
             return Ok(None);
         };
         let before = self.clone();
         match self.step_one(shard_id, tag) {
-            Ok(result) => Ok(Some(result)),
+            Ok(result) => {
+                if O::OBSERVES_TRANSITIONS {
+                    observer.transition_committed(&self.observed_transition(shard_id, &result));
+                }
+                Ok(Some(result))
+            }
             Err(error) => {
                 *self = before;
                 Err(error)
             }
+        }
+    }
+
+    /// Tag of the next event in canonical order, if any is pending.
+    pub fn next_pending_tag(&self) -> Option<LogicalTag> {
+        self.peek_next().map(|(_, tag)| tag)
+    }
+
+    fn observed_transition(
+        &self,
+        shard: ShardId,
+        result: &ShardExecutionResult,
+    ) -> ObservedTransition {
+        let event = &result.consumed.event;
+        let target = NeuronId::new(event.key.target).expect("committed target is a stable ID");
+        let membrane_after = self
+            .shards
+            .get(&shard)
+            .and_then(|state| state.neurons().iter().find(|neuron| neuron.id == target))
+            .map(|neuron| neuron.membrane)
+            .unwrap_or(0);
+        ObservedTransition {
+            tag: event.key.tag,
+            stage: event.key.stage,
+            event: event.id,
+            source: NeuronId::new(event.key.source).ok(),
+            target,
+            shard,
+            route: result.consumed.route,
+            charge: transition_charge(event),
+            fired: result.fired.contains(&target),
+            membrane_after,
+            emitted: u32::try_from(result.emitted.len()).unwrap_or(u32::MAX),
         }
     }
 
@@ -539,12 +614,23 @@ impl StableShardExecutor {
         &mut self,
         max_events: usize,
     ) -> Result<Vec<ShardExecutionResult>, ShardExecutionError> {
+        self.settle_observed(max_events, &mut NoObserver)
+    }
+
+    /// As [`Self::settle`], reporting every committed transition.
+    pub fn settle_observed<O: StableExecutionObserver>(
+        &mut self,
+        max_events: usize,
+        observer: &mut O,
+    ) -> Result<Vec<ShardExecutionResult>, ShardExecutionError> {
         if max_events == 0 {
             return Err(ShardExecutionError::InvalidSettleBudget);
         }
         let mut results = Vec::new();
         while results.len() < max_events {
-            let Some(result) = self.step()? else { break };
+            let Some(result) = self.step_observed(observer)? else {
+                break;
+            };
             results.push(result);
         }
         Ok(results)
@@ -962,6 +1048,18 @@ impl StableShardExecutor {
     }
 }
 
+impl NeuronStateView for StableShardExecutor {
+    fn neuron_state(&self, neuron: NeuronId) -> Option<StableNeuronState> {
+        let owner = self.plan.neuron_owner(neuron)?;
+        self.shards
+            .get(&owner)?
+            .neurons()
+            .iter()
+            .find(|state| state.id == neuron)
+            .cloned()
+    }
+}
+
 fn checkpoint_material(checkpoint: &StableShardCheckpoint) -> Result<Vec<u8>, ShardExecutionError> {
     let mut material = checkpoint.clone();
     material.checkpoint_digest = StateDigest([0; 16]);
@@ -1045,17 +1143,61 @@ pub(crate) fn derive_child_event_id(
     tag: LogicalTag,
     target: NeuronId,
 ) -> Result<EventId, ShardExecutionError> {
-    let mut digest = StateDigestBuilder::default();
-    digest.add_domain("parent", parent.raw().to_be_bytes());
-    digest.add_domain("synapse", synapse.raw().to_be_bytes());
-    digest.add_domain("target", target.raw().to_be_bytes());
-    digest.add_domain("tick", tag.tick.to_be_bytes());
-    digest.add_domain("microstep", tag.microstep.to_be_bytes());
-    let digest = digest.finish();
-    let mut bytes = [0u8; 8];
-    bytes.copy_from_slice(&digest.0[..8]);
-    let raw = u64::from_be_bytes(bytes).max(1);
-    Ok(EventId::new(raw)?)
+    Ok(EventId::new(child_event_id_raw(
+        parent.raw(),
+        synapse.raw(),
+        tag,
+        target.raw(),
+    ))?)
+}
+
+/// The child event identity: the first 8 bytes of the state digest of the
+/// domains `parent`, `synapse`, `target`, `tick` and `microstep` (as a
+/// `StateDigestBuilder` frames them), clamped to be non-zero. Computed
+/// without allocation, since the indexed executor derives one per emitted
+/// event. The builder formulation is kept as a test oracle.
+#[inline]
+pub(crate) fn child_event_id_raw(parent: u64, synapse: u64, tag: LogicalTag, target: u64) -> u64 {
+    child_event_id_finish(
+        child_event_id_prefix(parent, tag),
+        synapse,
+        target,
+        tag.tick,
+    )
+}
+
+#[inline(always)]
+fn fnv_feed(mut hash: u64, bytes: &[u8]) -> u64 {
+    for byte in bytes {
+        hash = (hash ^ u64::from(*byte)).wrapping_mul(0x100000001b3);
+    }
+    hash
+}
+
+#[inline(always)]
+fn fnv_domain(hash: u64, name: &[u8], value: &[u8]) -> u64 {
+    let hash = fnv_feed(hash, &(name.len() as u64).to_be_bytes());
+    let hash = fnv_feed(hash, name);
+    let hash = fnv_feed(hash, &(value.len() as u64).to_be_bytes());
+    fnv_feed(hash, value)
+}
+
+/// The hash state after the domains shared by every child of one parent at
+/// one child tag (the framing, `microstep` and `parent`; the builder orders
+/// domains by name). One firing computes it once per distinct delay.
+#[inline]
+pub(crate) fn child_event_id_prefix(parent: u64, tag: LogicalTag) -> u64 {
+    let hash = fnv_feed(0xcbf29ce484222325, b"aarnn:state-digest:v1\0");
+    let hash = fnv_domain(hash, b"microstep", &tag.microstep.to_be_bytes());
+    fnv_domain(hash, b"parent", &parent.to_be_bytes())
+}
+
+/// Complete a child identity from [`child_event_id_prefix`].
+#[inline]
+pub(crate) fn child_event_id_finish(prefix: u64, synapse: u64, target: u64, tick: u64) -> u64 {
+    let hash = fnv_domain(prefix, b"synapse", &synapse.to_be_bytes());
+    let hash = fnv_domain(hash, b"target", &target.to_be_bytes());
+    fnv_domain(hash, b"tick", &tick.to_be_bytes()).max(1)
 }
 
 /// Seal a shard checkpoint for a physical worker transfer without exposing
@@ -1497,5 +1639,155 @@ mod tests {
             StableShardExecutor::restore_from_shard_states(brain, executor.plan().clone(), states)
                 .unwrap();
         assert_eq!(restored.state_digest().unwrap(), before);
+    }
+
+    #[test]
+    fn observer_reports_committed_transitions_in_order_without_changing_results() {
+        use crate::execution_observer::TransitionLog;
+        let (mut observed, _brain, _first, _second) = fixture();
+        let (mut plain, _brain, _first, _second) = fixture();
+        for executor in [&mut observed, &mut plain] {
+            executor
+                .admit(input_event(50, 1, LogicalTag::ZERO))
+                .unwrap();
+            executor
+                .admit(input_event(51, 3, LogicalTag::new(1, 0)))
+                .unwrap();
+        }
+        let mut log = TransitionLog::with_capacity(64);
+        let observed_results = observed.settle_observed(64, &mut log).unwrap();
+        let plain_results = plain.settle(64).unwrap();
+        assert_eq!(observed_results, plain_results);
+        assert_eq!(
+            observed.state_digest().unwrap(),
+            plain.state_digest().unwrap()
+        );
+        assert!(log.complete());
+        assert_eq!(log.entries().len(), observed_results.len());
+        for (entry, result) in log.entries().iter().zip(&observed_results) {
+            assert_eq!(entry.event, result.consumed.event.id);
+            assert_eq!(entry.tag, result.consumed.event.key.tag);
+            assert_eq!(entry.fired, !result.fired.is_empty());
+            assert_eq!(entry.emitted as usize, result.emitted.len());
+            let state = observed.neuron_state(entry.target).unwrap();
+            assert_eq!(state.id, entry.target);
+        }
+        assert!(
+            log.entries()
+                .windows(2)
+                .all(|pair| (pair[0].tag, pair[0].source, pair[0].target)
+                    <= (pair[1].tag, pair[1].source, pair[1].target))
+        );
+        assert_eq!(observed.next_pending_tag(), None);
+    }
+
+    #[test]
+    fn allocation_free_child_identity_matches_the_digest_builder() {
+        let mut rng = fastrand::Rng::with_seed(7);
+        for _ in 0..2000 {
+            let parent = rng.u64(1..);
+            let synapse = rng.u64(1..);
+            let target = rng.u64(1..);
+            let tag = LogicalTag::new(rng.u64(..1 << 40), rng.u32(..));
+            let mut digest = StateDigestBuilder::default();
+            digest.add_domain("parent", parent.to_be_bytes());
+            digest.add_domain("synapse", synapse.to_be_bytes());
+            digest.add_domain("target", target.to_be_bytes());
+            digest.add_domain("tick", tag.tick.to_be_bytes());
+            digest.add_domain("microstep", tag.microstep.to_be_bytes());
+            let digest = digest.finish();
+            let mut bytes = [0u8; 8];
+            bytes.copy_from_slice(&digest.0[..8]);
+            let oracle = u64::from_be_bytes(bytes).max(1);
+            assert_eq!(child_event_id_raw(parent, synapse, tag, target), oracle);
+        }
+    }
+
+    #[test]
+    fn rolled_back_transition_is_never_observed() {
+        use crate::execution_observer::TransitionLog;
+        let topology = TopologyGenerationModel::new(
+            TopologyGeneration::INITIAL,
+            (1..=3)
+                .map(|id| crate::topology_model::NeuronRecord {
+                    id: NeuronId::new(id).unwrap(),
+                })
+                .collect(),
+            vec![
+                SynapseRecord {
+                    id: SynapseId::new(11).unwrap(),
+                    source: NeuronId::new(1).unwrap(),
+                    target: NeuronId::new(2).unwrap(),
+                    delay_ticks: 0,
+                },
+                SynapseRecord {
+                    id: SynapseId::new(12).unwrap(),
+                    source: NeuronId::new(1).unwrap(),
+                    target: NeuronId::new(3).unwrap(),
+                    delay_ticks: 0,
+                },
+            ],
+        )
+        .unwrap();
+        let shard = ShardId::new(1).unwrap();
+        let plan = compile_execution_plan(
+            &topology,
+            PartitionGeneration::INITIAL,
+            vec![VirtualShardAssignment {
+                shard,
+                components: vec![
+                    ComponentId::new(1).unwrap(),
+                    ComponentId::new(2).unwrap(),
+                    ComponentId::new(3).unwrap(),
+                ],
+                load: 3,
+            }],
+            topology
+                .synapses()
+                .map(|synapse| OwnershipRecord {
+                    synapse: synapse.id,
+                    terminal_owner: shard,
+                    weight_owner: shard,
+                    release_owner: shard,
+                    plasticity_owner: shard,
+                })
+                .collect(),
+        )
+        .unwrap();
+        let mut executor = StableShardExecutor::from_topology_with_parameters(
+            BrainId::new(903).unwrap(),
+            &topology,
+            plan,
+            |_| FIXED_POINT_SCALE,
+            |synapse| {
+                if synapse.raw() == 11 {
+                    2 * FIXED_POINT_SCALE
+                } else {
+                    FIXED_POINT_SCALE
+                }
+            },
+            1,
+            8,
+        )
+        .unwrap();
+        assert_eq!(
+            executor
+                .shard_state(shard)
+                .unwrap()
+                .synapse(SynapseId::new(11).unwrap())
+                .unwrap()
+                .weight,
+            2 * FIXED_POINT_SCALE
+        );
+        executor
+            .admit(input_event(60, 1, LogicalTag::ZERO))
+            .unwrap();
+        let mut log = TransitionLog::with_capacity(8);
+        assert!(matches!(
+            executor.step_observed(&mut log),
+            Err(ShardExecutionError::QueueFull { .. })
+        ));
+        assert!(log.entries().is_empty());
+        assert!(log.complete());
     }
 }

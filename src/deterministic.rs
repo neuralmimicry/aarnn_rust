@@ -663,6 +663,118 @@ pub fn canonical_event_digest(events: &[CanonicalEvent]) -> StateDigest {
     digest_bytes(&bytes)
 }
 
+/// Streaming form of the two FNV-1a lanes behind [`StateDigest`]. Feeding
+/// the bytes of a [`StateDigestBuilder`] stream in order yields exactly the
+/// digest [`StateDigestBuilder::finish`] computes, without materialising the
+/// stream (used where the stream is gigabytes, e.g. whole-brain topologies).
+#[derive(Debug, Clone, Copy)]
+pub struct StreamingStateDigest {
+    first: u64,
+    second: u64,
+    written: u64,
+}
+
+impl Default for StreamingStateDigest {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl StreamingStateDigest {
+    const PRIME: u64 = 0x100000001b3;
+
+    pub const fn new() -> Self {
+        Self {
+            first: 0xcbf29ce484222325u64,
+            second: 0xcbf29ce484222325u64 ^ 0x9e3779b97f4a7c15,
+            written: 0,
+        }
+    }
+
+    #[inline]
+    pub fn update(&mut self, bytes: &[u8]) {
+        for byte in bytes {
+            self.first = (self.first ^ u64::from(*byte)).wrapping_mul(Self::PRIME);
+            self.second = (self.second ^ u64::from(*byte)).wrapping_mul(Self::PRIME);
+        }
+        self.written = self.written.wrapping_add(bytes.len() as u64);
+    }
+
+    /// The first lane only, as used for derived identities.
+    pub const fn first_lane(&self) -> u64 {
+        self.first
+    }
+
+    pub const fn bytes_written(&self) -> u64 {
+        self.written
+    }
+
+    pub fn finish(self) -> StateDigest {
+        let mut output = [0u8; 16];
+        output[..8].copy_from_slice(&self.first.to_be_bytes());
+        output[8..].copy_from_slice(&self.second.to_be_bytes());
+        StateDigest(output)
+    }
+
+    /// Start the framing of a [`StateDigestBuilder`] stream.
+    pub fn begin_state_digest(&mut self) {
+        self.update(b"aarnn:state-digest:v1\0");
+    }
+
+    /// Frame one domain whose value has `value_len` bytes; the caller must
+    /// then feed exactly those bytes. Domains must be fed in ascending
+    /// byte order of their names, as the builder's ordered map does.
+    pub fn begin_domain(&mut self, domain: &str, value_len: u64) {
+        self.update(&(domain.len() as u64).to_be_bytes());
+        self.update(domain.as_bytes());
+        self.update(&value_len.to_be_bytes());
+    }
+}
+
+impl std::io::Write for StreamingStateDigest {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.update(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Digest of a single-domain [`StateDigestBuilder`] whose value is produced
+/// by `write`, streamed twice (once to count, once to hash). `write` must be
+/// deterministic. The result equals
+/// `{ let mut b = StateDigestBuilder::default(); b.add_domain(domain, bytes); b.finish() }`.
+pub fn single_domain_state_digest<F>(domain: &str, write: F) -> std::io::Result<StateDigest>
+where
+    F: Fn(&mut dyn std::io::Write) -> std::io::Result<()>,
+{
+    struct Counter(u64);
+    impl std::io::Write for Counter {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0 = self.0.wrapping_add(bytes.len() as u64);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut counter = Counter(0);
+    write(&mut counter)?;
+    let mut digest = StreamingStateDigest::new();
+    digest.begin_state_digest();
+    digest.begin_domain(domain, counter.0);
+    let before = digest.bytes_written();
+    write(&mut digest)?;
+    if digest.bytes_written() - before != counter.0 {
+        return Err(std::io::Error::other(
+            "digest writer produced different byte counts on its two passes",
+        ));
+    }
+    Ok(digest.finish())
+}
+
 /// Deterministic hierarchical state digest builder.
 #[derive(Debug, Default)]
 pub struct StateDigestBuilder {
@@ -854,6 +966,36 @@ type TypedCollectionMarker<T> = PhantomData<T>;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn streaming_digest_matches_the_builder() {
+        use std::io::Write;
+        for length in [0usize, 1, 7, 64, 1000] {
+            let value = (0..length)
+                .map(|index| (index * 31 % 251) as u8)
+                .collect::<Vec<_>>();
+            let mut builder = StateDigestBuilder::default();
+            builder.add_domain("topology-generation:v1", &value);
+            let streamed = single_domain_state_digest("topology-generation:v1", |writer| {
+                for chunk in value.chunks(13) {
+                    writer.write_all(chunk)?;
+                }
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(streamed, builder.finish());
+        }
+        let mut builder = StateDigestBuilder::default();
+        builder.add_domain("b", [2u8]);
+        builder.add_domain("a", [1u8, 1]);
+        let mut streamed = StreamingStateDigest::new();
+        streamed.begin_state_digest();
+        streamed.begin_domain("a", 2);
+        streamed.update(&[1, 1]);
+        streamed.begin_domain("b", 1);
+        streamed.update(&[2]);
+        assert_eq!(streamed.finish(), builder.finish());
+    }
 
     #[test]
     fn logical_time_obeys_superdense_progression() {
