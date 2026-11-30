@@ -1932,6 +1932,37 @@ impl RuntimeManager {
         Ok(principals)
     }
 
+    /// Whether `owner_id` holds a workspace whose network ID is `network_id`
+    /// and no other owner does.
+    ///
+    /// A workspace's network ID is its workspace ID, and two owners may pick
+    /// the same ID, so a match is only proof of ownership when it is unique.
+    /// Hosted tenancy uses this before letting a tenant read the cluster
+    /// network of that ID through the legacy cluster routes. The comparison
+    /// is exact: a network ID that differs only in case or punctuation from
+    /// the stored workspace ID does not match.
+    pub async fn network_owned_exclusively_by(
+        &self,
+        owner_id: &str,
+        network_id: &str,
+    ) -> anyhow::Result<bool> {
+        let network_id = network_id.trim();
+        if network_id.is_empty() {
+            return Ok(false);
+        }
+        self.load_existing_workspaces().await?;
+        let owner = sanitize_segment(owner_id, "anonymous");
+        let guard = self.workspaces.read().await;
+        let mut owned = false;
+        for key in guard.keys().filter(|key| key.workspace_id == network_id) {
+            if key.user_id != owner {
+                return Ok(false);
+            }
+            owned = true;
+        }
+        Ok(owned)
+    }
+
     pub async fn workspace_topology(
         &self,
         user_id: &str,
