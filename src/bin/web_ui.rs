@@ -546,6 +546,11 @@ impl AccessRequirement {
     }
 }
 
+/// Mount point of the API router in [`build_app`].
+const API_MOUNT: &str = "/api";
+
+/// Routes served without a session. `path` is the full public path
+/// (see [`api_request_path`]).
 fn is_public_api_path(path: &str) -> bool {
     matches!(
         path,
@@ -555,22 +560,46 @@ fn is_public_api_path(path: &str) -> bool {
             | "/api/login"
             | "/api/signup"
             | "/api/me"
-            | "/openapi.json"
-            | "/config"
-            | "/auth/mode"
-            | "/login"
-            | "/signup"
-            | "/me"
     )
 }
 
+/// The public path of a request seen by middleware on the nested `/api`
+/// router.
+///
+/// `.nest("/api", api)` strips the prefix before the nested router's own
+/// layers run, so [`api_auth_middleware`] sees `/status` for a request to
+/// `/api/status`. The access table matches full paths, and matching the
+/// stripped path left every route unmapped (AARNN_RUST-G01). Prefer the
+/// [`axum::extract::OriginalUri`] the outer router records; without it,
+/// re-add the mount prefix.
+fn api_request_path(request: &axum::http::Request<axum::body::Body>) -> String {
+    if let Some(original) = request.extensions().get::<axum::extract::OriginalUri>() {
+        return original.path().to_string();
+    }
+    format!("{API_MOUNT}{}", request.uri().path())
+}
+
+/// The `aarnn` service-access level an authenticated `/api` route needs.
+///
+/// `path` must be the full public path, including `/api`. Public routes and
+/// logout return `None`. Any other route without an entry here, including
+/// a route added later and forgotten, needs `aarnn:control`, so the table
+/// fails closed. `HEAD` follows `GET`.
 fn api_access_requirement(method: &Method, path: &str) -> Option<AccessRequirement> {
+    if is_public_api_path(path) {
+        return None;
+    }
     let segments = path
         .trim_matches('/')
         .split('/')
         .filter(|segment| !segment.is_empty())
         .collect::<Vec<_>>();
-    match (method.as_str(), segments.as_slice()) {
+    let method = if *method == Method::HEAD {
+        "GET"
+    } else {
+        method.as_str()
+    };
+    match (method, segments.as_slice()) {
         (_, ["api", "logout"]) => None,
         ("GET", ["api", "tokens"]) => Some(AccessRequirement::aarnn_request()),
         ("GET", ["api", "tokens", "ledger"]) => Some(AccessRequirement::aarnn_request()),
@@ -644,7 +673,7 @@ fn api_access_requirement(method: &Method, path: &str) -> Option<AccessRequireme
         ("POST", ["api", "llm", "mirror"]) => Some(AccessRequirement::aarnn_use()),
         ("POST", ["api", "update_network"]) => Some(AccessRequirement::aarnn_use()),
         ("POST", ["api", "control_network"]) => Some(AccessRequirement::aarnn_use()),
-        _ => None,
+        _ => Some(AccessRequirement::aarnn_control()),
     }
 }
 
@@ -2259,6 +2288,18 @@ async fn main() -> anyhow::Result<()> {
         tokio::spawn(fpv_jobs::worker_loop(fpv_job_root));
     }
 
+    let app = build_app(state);
+    let listener = tokio::net::TcpListener::bind(args.listen).await?;
+    axum::serve(listener, app).await?;
+    Ok(())
+}
+
+/// Builds the complete HTTP surface: static assets, OIDC endpoints and the
+/// `/api` router behind [`api_auth_middleware`].
+///
+/// Kept separate from `main` so router-level tests exercise exactly the
+/// routing, nesting and middleware order that production serves.
+fn build_app(state: Arc<AppState>) -> Router {
     let api = Router::new()
         .route("/openapi.json", get(openapi_json))
         .route("/config", get(api_config))
@@ -2369,7 +2410,7 @@ async fn main() -> anyhow::Result<()> {
             api_auth_middleware,
         ));
 
-    let app = Router::new()
+    Router::new()
         .route("/", get(index))
         .route("/app.js", get(app_js))
         .route("/visualization-policy.js", get(visualization_policy_js))
@@ -2395,11 +2436,7 @@ async fn main() -> anyhow::Result<()> {
         .layer(middleware::from_fn_with_state(
             state.clone(),
             cors_middleware,
-        ));
-
-    let listener = tokio::net::TcpListener::bind(args.listen).await?;
-    axum::serve(listener, app).await?;
-    Ok(())
+        ))
 }
 
 async fn index() -> impl IntoResponse {
@@ -3990,12 +4027,12 @@ async fn api_auth_middleware(
         req.extensions_mut().insert(AuthUser::local(runtime_user));
         return next.run(req).await;
     }
-    let path = req.uri().path();
-    if is_public_api_path(path) {
+    let path = api_request_path(&req);
+    if is_public_api_path(&path) {
         return next.run(req).await;
     }
-    let access_requirement = api_access_requirement(req.method(), path).map(|requirement| {
-        tenancy_access_requirement(state.tenancy.is_some(), req.method(), path, requirement)
+    let access_requirement = api_access_requirement(req.method(), &path).map(|requirement| {
+        tenancy_access_requirement(state.tenancy.is_some(), req.method(), &path, requirement)
     });
     let jar = CookieJar::from_headers(req.headers());
     if let Some(user) = session_auth_user(&state, &jar).await {
@@ -10623,6 +10660,10 @@ fn network_activity_candidate_index(
         Some(0)
     }
 }
+
+#[cfg(test)]
+#[path = "web_ui/router_access_tests.rs"]
+mod router_access_tests;
 
 #[cfg(test)]
 mod tests {
