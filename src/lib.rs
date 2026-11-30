@@ -45,6 +45,8 @@ pub mod central_auth;
 /// Versioned, bounded network transfer and immutable publication of stable
 /// executor checkpoint sets.
 pub mod checkpoint_transfer;
+/// Authentication for the distributed gRPC plane and UDP discovery.
+pub mod cluster_auth;
 /// Deterministic assembly and validation of complete cluster shard snapshots.
 pub mod cluster_snapshot;
 /// Configuration structures for neurons, learning rules, and network topology.

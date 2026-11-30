@@ -84,13 +84,18 @@ pub(crate) fn configured_token_for_node(node_id: &str) -> Result<String, String>
 }
 
 /// Attach the deployment-managed node identity to an internal control-plane
-/// request.  The reference profile deliberately leaves requests unchanged;
-/// the live profile requires the same node claim and per-node credential that
-/// the receiving service validates against the peer certificate.
+/// request.
+///
+/// Every profile attaches the shared cluster bearer when one is configured
+/// (`crate::cluster_auth`), because the `DistributedNeuromorphic` listener
+/// refuses remote calls without it. The live profile additionally requires
+/// the same node claim and per-node credential that the receiving service
+/// validates against the peer certificate.
 pub(crate) fn attach_node_metadata<T>(
     request: &mut Request<T>,
     node_id: &str,
 ) -> Result<(), String> {
+    crate::cluster_auth::attach_cluster_bearer(request)?;
     if !live_causal_transport_enabled() {
         return Ok(());
     }
@@ -112,10 +117,10 @@ pub(crate) fn attach_node_metadata<T>(
 }
 
 /// Construct an internal peer request with the deployment-managed node
-/// session attached. In the reference profile this deliberately preserves
-/// the existing unauthenticated in-process compatibility path; when live
-/// causal transport is enabled, failure to resolve the local credential
-/// prevents the request from being sent.
+/// session attached. In the reference profile only the shared cluster bearer
+/// (if configured) is attached; when live causal transport is enabled,
+/// failure to resolve the local credential prevents the request from being
+/// sent.
 pub(crate) fn authenticated_request<T>(payload: T, node_id: &str) -> Result<Request<T>, String> {
     let mut request = Request::new(payload);
     attach_node_metadata(&mut request, node_id)?;

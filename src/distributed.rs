@@ -959,24 +959,52 @@ where
     endpoints
 }
 
-/// Whether a worker may join an orchestrator it heard on UDP discovery.
-///
-/// Discovery rescues a worker that was given no orchestrator. Any process on
-/// the host or subnet can beacon, so a worker with configured endpoints only
-/// accepts a beacon naming one of them. Otherwise a host that also runs
-/// private test clusters captures its production worker whenever a configured
-/// join times out: on 28 Nov 2026 the sm01 shared-brain worker joined a
-/// replicate run's loopback orchestrator and left the production brain.
-/// `NM_DISCOVERY_ACCEPT_UNLISTED=1` restores the permissive behaviour.
+/// Whether a worker may join an orchestrator it heard on an unsigned UDP
+/// discovery beacon. See [`discovery_admissible`].
 pub fn discovered_orchestrator_admissible(
     configured: &[String],
     discovered: &str,
     accept_unlisted: bool,
 ) -> bool {
-    if accept_unlisted || configured.is_empty() {
+    discovery_admissible(
+        configured,
+        &crate::cluster_auth::DiscoveredOrchestrator {
+            endpoint: discovered.to_owned(),
+            authenticated: false,
+        },
+        accept_unlisted,
+    )
+}
+
+/// Whether a worker may join an orchestrator it heard on UDP discovery.
+///
+/// Any process on the host or subnet can beacon, and joining hands the
+/// orchestrator this worker's cluster bearer, so a beacon grants no trust
+/// (APP-INV-002):
+/// - A worker with configured endpoints accepts only a beacon naming one of
+///   them. Otherwise a host that also runs private test clusters captures
+///   its production worker whenever a configured join times out: on
+///   28 Nov 2026 the sm01 shared-brain worker joined a replicate run's
+///   loopback orchestrator and left the production brain.
+/// - A worker with no configured endpoint accepts only a signed beacon that
+///   verified against its own cluster bearer (AARNN_RUST-G03; see
+///   `cluster_auth::parse_discovery_beacon`). Before this, it joined any
+///   host that beaconed.
+///
+/// `NM_DISCOVERY_ACCEPT_UNLISTED=1` (or `NM_INSECURE_TRUSTED_NETWORK=1`)
+/// restores the permissive behaviour for an isolated lab network.
+pub fn discovery_admissible(
+    configured: &[String],
+    discovered: &crate::cluster_auth::DiscoveredOrchestrator,
+    accept_unlisted: bool,
+) -> bool {
+    if accept_unlisted {
         return true;
     }
-    merge_orchestrator_endpoints([discovered])
+    if configured.is_empty() {
+        return discovered.authenticated;
+    }
+    merge_orchestrator_endpoints([discovered.endpoint.as_str()])
         .first()
         .is_some_and(|endpoint| configured.contains(endpoint))
 }
@@ -8252,14 +8280,30 @@ impl DistributedNode {
         let advertised = advertise_addr
             .filter(|value| !value.trim().is_empty())
             .unwrap_or(grpc_addr);
-        let msg = format!("NEUROMORPHIC_ORCHESTRATOR:{}", advertised.trim());
+        let advertised = advertised.trim().to_owned();
+        let msg = format!("{}{}", crate::cluster_auth::BEACON_PREFIX, advertised);
         let targets = resolve_discovery_targets().await;
         anyhow::ensure!(!targets.is_empty(), "no valid UDP discovery targets");
+        // AARNN_RUST-G03: with a cluster bearer, also send a signed beacon
+        // so workers without a configured orchestrator can trust it. The
+        // legacy beacon stays for workers that predate signing.
+        let signing_token = crate::cluster_auth::cluster_bearer_token();
+        if signing_token.is_some() && !crate::cluster_auth::beacon_addr_is_signable(&advertised) {
+            nm_err!(
+                "[warn] Discovery beacon {} names no concrete host, so it is sent unsigned; set NM_ADVERTISE_ADDR so workers without a configured orchestrator can verify it",
+                advertised
+            );
+        }
 
         nm_log!(
-            "[info] Discovery beacon advertising {} to {} target(s)",
+            "[info] Discovery beacon advertising {} to {} target(s){}",
             advertised,
-            targets.len()
+            targets.len(),
+            if signing_token.is_some() {
+                " (signed)"
+            } else {
+                ""
+            }
         );
 
         tokio::spawn(async move {
@@ -8267,8 +8311,18 @@ impl DistributedNode {
                 if *shutdown.borrow() {
                     break;
                 }
+                let signed = signing_token.as_deref().and_then(|token| {
+                    crate::cluster_auth::signed_beacon(
+                        &advertised,
+                        token,
+                        crate::cluster_auth::unix_now_secs(),
+                    )
+                });
                 for &target in &targets {
                     let _ = socket.send_to(msg.as_bytes(), target).await;
+                    if let Some(signed) = signed.as_deref() {
+                        let _ = socket.send_to(signed.as_bytes(), target).await;
+                    }
                 }
                 tokio::select! {
                     _ = shutdown.changed() => {
@@ -8281,28 +8335,48 @@ impl DistributedNode {
         Ok(())
     }
 
-    pub async fn discover_orchestrator() -> anyhow::Result<String> {
+    /// Listens for discovery beacons on UDP 50050 and returns the first
+    /// orchestrator this worker may join ([`discovery_admissible`]). Beacons
+    /// that are not admissible are logged once each and ignored.
+    pub async fn discover_orchestrator(
+        configured: &[String],
+        accept_unlisted: bool,
+    ) -> anyhow::Result<String> {
         let socket = UdpSocket::bind("0.0.0.0:50050").await?;
         nm_log!("[info] Waiting for orchestrator discovery beacon...");
+        let token = crate::cluster_auth::cluster_bearer_token();
 
+        let mut ignored = HashSet::new();
         let mut buf = [0u8; 1024];
         loop {
             if let Ok((len, src_addr)) = socket.recv_from(&mut buf).await {
                 let msg = String::from_utf8_lossy(&buf[..len]);
-                if msg.starts_with("NEUROMORPHIC_ORCHESTRATOR:") {
-                    let mut addr = msg
-                        .trim_start_matches("NEUROMORPHIC_ORCHESTRATOR:")
-                        .to_string();
-                    if addr.starts_with("0.0.0.0") {
-                        addr = addr.replace("0.0.0.0", &src_addr.ip().to_string());
-                    }
-                    let full_addr = if addr.starts_with("http") {
-                        addr
-                    } else {
-                        format!("http://{}", addr)
-                    };
-                    nm_log!("[info] Discovered orchestrator at {}", full_addr);
-                    return Ok(full_addr);
+                let Some(discovered) = crate::cluster_auth::parse_discovery_beacon(
+                    &msg,
+                    src_addr.ip(),
+                    token.as_deref(),
+                    crate::cluster_auth::unix_now_secs(),
+                ) else {
+                    continue;
+                };
+                if discovery_admissible(configured, &discovered, accept_unlisted) {
+                    nm_log!(
+                        "[info] Discovered orchestrator at {}{}",
+                        discovered.endpoint,
+                        if discovered.authenticated {
+                            " (signed beacon)"
+                        } else {
+                            ""
+                        }
+                    );
+                    return Ok(discovered.endpoint);
+                }
+                if ignored.insert(discovered.endpoint.clone()) {
+                    nm_err!(
+                        "[warn] Ignoring discovered orchestrator {}: it is not a configured endpoint {:?} and its beacon is not signed with this node's cluster bearer (set NM_DISCOVERY_ACCEPT_UNLISTED=1 to allow on a trusted network)",
+                        discovered.endpoint,
+                        configured
+                    );
                 }
             }
         }
@@ -17017,12 +17091,26 @@ mod tests {
             "http://127.0.0.1:46995",
             true
         ));
-        // A worker given no orchestrator still relies on discovery.
-        assert!(discovered_orchestrator_admissible(
+        // AARNN_RUST-G03: a worker given no orchestrator no longer joins
+        // whichever host beacons first; it needs a beacon signed with its
+        // cluster bearer, or the explicit opt-out.
+        assert!(!discovered_orchestrator_admissible(
             &[],
             "http://127.0.0.1:46995",
             false
         ));
+        assert!(discovered_orchestrator_admissible(
+            &[],
+            "http://127.0.0.1:46995",
+            true
+        ));
+        let signed = crate::cluster_auth::DiscoveredOrchestrator {
+            endpoint: "http://192.168.1.70:50051".to_owned(),
+            authenticated: true,
+        };
+        assert!(discovery_admissible(&[], &signed, false));
+        // A signature does not override a configured endpoint list.
+        assert!(!discovery_admissible(&configured, &signed, false));
     }
 
     #[test]
