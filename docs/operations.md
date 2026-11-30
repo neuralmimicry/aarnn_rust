@@ -92,6 +92,104 @@ NM_LOG_DISK_STOP_FREE_BYTES=268435456 \
 target/debug/aarnn_rust --ui
 ```
 
+## Large networks: preload, load commands and launch health
+
+Connectome-scale networks (the 20,048-neuron FAFB fly: a 693 MB compact or
+2.7 GB pretty snapshot) stay on the workers. When a startup snapshot is larger
+than 256 MiB and nodes preload it (`NM_PRELOAD_NODE_NETWORK`, on by default),
+the orchestrator keeps only its configuration and sends a bare
+`NetworkConfig` in `LoadNetwork`. Set `NM_DISTRIBUTE_STARTUP_SNAPSHOT=1` to
+make the orchestrator hold and send the snapshot anyway.
+
+**Configuration fingerprints.** A worker re-applies a `LoadNetwork` payload
+only when its biology changed. The fingerprint (`ConfigFingerprint` in
+`src/distributed.rs`) has three parts:
+
+| Part | Hashes | Used for |
+| --- | --- | --- |
+| `raw` | the exact payload bytes | repeated commands: no decode at all |
+| `config` | the `NetworkConfig` with deployment metadata reset (a snapshot's `net`) | bare-config payloads |
+| `snapshot` | the whole decoded checkpoint with `net.deployment`, `t`, `t_ms`, `layer_range` and `runtime_state` reset | snapshot payloads |
+
+The semantic parts serialise the typed values straight into a hasher, so no
+second copy of the payload is built. A preloaded network records the same
+three parts for the configuration that the orchestrator derives from the same
+network and config files. The `snapshot` part is recorded only when the
+orchestrator will send the snapshot. The orchestrator's first load is then
+recognised as identical. A change in placement only (layers, warm backups,
+depth, deployment modes) updates the worker's layer ranges and never
+re-imports.
+
+**Real changes.** The worker decodes the payload once, without holding the
+network lock and without a lossy `String` copy. It then drops the payload
+bytes and imports the decoded checkpoint in place, moving its matrices into
+the runner. The peak is the old runner plus one decoded checkpoint. Before
+this change, the worker held the payload, a `String` copy, two decodes and the
+old runner at once, all under the write lock.
+
+**Snapshot exports.** `GetNetworkSnapshot` copies the network under the read
+lock and serialises the copy after releasing the lock. The worker runs at most
+one full export at a time; further requests wait for it and can be cancelled
+while they wait. Previously the step and time were read with a second full
+decode, which the metadata pass now replaces.
+
+**Memory admission.** The preload admission check compares the estimate with
+`min(scope cap - scope usage, MemAvailable)`. It also logs
+`[warn] memory-peak ...` when that headroom cannot hold the steady estimate
+plus one runtime transient (`max(4 x payload, estimate / 2)`), such as a
+re-import or a full export. `run_sim.sh` repeats those lines after the initial
+loads.
+
+**`run_sim.sh` launch health** (`scripts/run_sim_health.sh`):
+
+- **Memory cap.** The launch scope's `MemoryMax` is 80 % of RAM, lowered to
+  `MemAvailable - NM_MEMORY_HOST_RESERVE_MB` (default 2048) when the host has
+  less available. A runaway is then killed inside the scope instead of by the
+  global OOM killer. `NM_MEMORY_MAX` sets the cap explicitly, and
+  `NM_MEMORY_GUARD=0` disables it.
+- **Start acknowledgement.** After arming, the launcher waits at most
+  `--start-ack-timeout` seconds (`NM_START_ACK_TIMEOUT`, default 300) for each
+  worker to log `simulator network <id> armed (playing=true)`. On timeout it
+  prints the workers' last log lines and the memory state, then shuts down.
+- **Process exits.** While it waits for loads, the environment, Start and the
+  run itself, the launcher watches:
+  - every worker and the orchestrator, using the PID in each log's
+    `[session] pid=` line (zombies and reused PIDs count as exited);
+  - the TCP bridges;
+  - the `run_webot.sh` runtime launcher;
+  - the physics owner.
+
+  When one exits, the launcher names the process and its PID and gives the
+  likely cause. An OOM kill is recognised from the scope's `memory.events`
+  `oom_kill` counter and the kernel log. The report also shows the last log
+  lines without inventory chatter, then the launcher shuts down cleanly.
+
+```text
+run_sim.sh: ERROR: distributed worker 'drosophila_fafb_0' (pid 2615570) exited while waiting for its Start acknowledgement.
+  likely cause: killed by the kernel OOM killer (scope memory.events oom_kill 0 -> 1)
+  kernel: ... Out of memory: Killed process 2615570 (aarnn_rust) total-vm:63438108kB, anon-rss:31516568kB ...
+  memory now: MemAvailable 30120 MB, scope usage 2210 MB, scope cap 28000 MB
+  last lines of logs/sim_cluster_<pid>/webots_drosophila_fafb_0.log:
+    ...
+```
+
+The helpers are tested without a brain runtime:
+`python3 scripts/qa/test_run_sim_health.py`. The worker side is covered by
+`cargo test --lib -- fingerprint preloaded network_snapshot_exports peak_check`.
+
+The 29 Nov 2026 incident went as follows:
+
+1. The FAFB worker preloaded its snapshot, but it recorded a hash of the raw
+   file bytes, which a load command can never match.
+2. The orchestrator's first `LoadNetwork` therefore counted as
+   `[config changed]` and re-applied the configuration.
+3. Meanwhile the orchestrator UI requested the full network snapshot every
+   ~11 s with a 10 s timeout. Each request started an uncancellable
+   ~150 s export under the network read lock, so the Start command queued
+   behind the load and the exports.
+4. The exports piled up until the worker reached 31.5 GB and the global OOM
+   killer killed it. `run_sim.sh` kept retrying Start until Ctrl-C.
+
 ## Hybrid k3s and native AARNN nodes
 
 Cluster membership is held by the orchestrator process. Run exactly one

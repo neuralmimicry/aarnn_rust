@@ -16,7 +16,12 @@
 # reads its own cgroup limit (src/monitor.rs). Skipped when the caller already
 # runs under a memory limit (it would otherwise replace a tighter cap), when
 # systemd-run --user is unavailable, or with NM_MEMORY_GUARD=0.
-# NM_MEMORY_MAX: cap in systemd syntax (default 80% of physical memory).
+# NM_MEMORY_MAX: cap in systemd syntax (default 80% of physical memory, lowered
+# to MemAvailable minus NM_MEMORY_HOST_RESERVE_MB when less is available, so a
+# runaway is OOM-killed inside the scope rather than by the global OOM killer;
+# see nm_memory_guard_max in scripts/run_sim_health.sh).
+# shellcheck source=scripts/run_sim_health.sh
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/run_sim_health.sh"
 nm_memory_capped() {
   local rel dir v
   rel="$(awk -F'::' '/^0::/{print $2; exit}' /proc/self/cgroup 2>/dev/null)"
@@ -35,8 +40,9 @@ if [ "${NM_MEMORY_GUARD:-1}" != "0" ] && [ -z "${NM_MEMORY_GUARD_ACTIVE:-}" ] \
    && command -v systemd-run >/dev/null 2>&1 && systemctl --user show-environment >/dev/null 2>&1 \
    && ! nm_memory_capped; then
   export NM_MEMORY_GUARD_ACTIVE=1
-  echo "$(basename "$0"): running under a ${NM_MEMORY_MAX:-80%} memory cap (systemd scope; NM_MEMORY_GUARD=0 disables)" >&2
-  exec systemd-run --user --scope --quiet --collect -p "MemoryMax=${NM_MEMORY_MAX:-80%}" -p MemorySwapMax=0 \
+  nm_memory_max="$(nm_memory_guard_max)"
+  echo "$(basename "$0"): running under a ${nm_memory_max} memory cap (systemd scope; NM_MEMORY_GUARD=0 disables)" >&2
+  exec systemd-run --user --scope --quiet --collect -p "MemoryMax=${nm_memory_max}" -p MemorySwapMax=0 \
     bash "$0" "$@"
 fi
 export NM_MEMORY_GUARD_ACTIVE=1
@@ -89,6 +95,11 @@ export NM_MORPHO_ASYNC="${NM_MORPHO_ASYNC:-1}"
 #   --tcp-ready-timeout <seconds>
 #                     Time to wait for each TCP brain server to bind before launching
 #                     Unreal/Unity (default: 600).
+#   --start-ack-timeout <seconds>
+#                     Time to wait for every distributed worker to apply Start after
+#                     arming (default: 300, or NM_START_ACK_TIMEOUT). A worker, bridge
+#                     or physics owner that exits (including an OOM kill) stops the
+#                     launch at once with its last log lines and the likely cause.
 #   --node <n>        Number of distributed worker nodes for the selected backend
 #   --nodes <n>       Alias for --node; distribute the configured brain shards
 #                     across this many workers for Webots, Unreal, Unity, or WebGL.
@@ -171,6 +182,7 @@ ROBOT_SPEC="${ROBOT_SPEC:-celegans=1}"
 TCP_HOST="${TCP_HOST:-127.0.0.1}"
 TCP_BASE_PORT="${TCP_BASE_PORT:-7890}"
 TCP_READY_TIMEOUT="${TCP_READY_TIMEOUT:-600}"
+START_ACK_TIMEOUT="${NM_START_ACK_TIMEOUT:-300}"
 CLUSTER_NODE_COUNT="${NM_CLUSTER_NODES:-1}"
 CLUSTER_NODE_COUNT_SET=0
 NO_BUILD=0
@@ -260,6 +272,10 @@ while [ "$#" -gt 0 ]; do
     --tcp-ready-timeout)
       shift
       TCP_READY_TIMEOUT="${1:-$TCP_READY_TIMEOUT}"
+      ;;
+    --start-ack-timeout)
+      shift
+      START_ACK_TIMEOUT="${1:-$START_ACK_TIMEOUT}"
       ;;
     --node|--nodes)
       shift
@@ -494,6 +510,10 @@ fi
 # Validate --tcp-ready-timeout
 if ! [[ "$TCP_READY_TIMEOUT" =~ ^[0-9]+$ ]] || [ "$TCP_READY_TIMEOUT" -lt 1 ]; then
   echo "run_sim.sh: --tcp-ready-timeout must be a positive integer, got '$TCP_READY_TIMEOUT'" >&2
+  exit 1
+fi
+if ! [[ "$START_ACK_TIMEOUT" =~ ^[0-9]+$ ]] || [ "$START_ACK_TIMEOUT" -lt 1 ]; then
+  echo "run_sim.sh: --start-ack-timeout must be a positive integer, got '$START_ACK_TIMEOUT'" >&2
   exit 1
 fi
 
@@ -1147,6 +1167,7 @@ start_distributed_tcp_servers() {
 
   echo ""
   echo "run_sim.sh: launching distributed brain runtime with $CLUSTER_NODE_COUNT worker(s) …"
+  sim_health_init
   setsid "${cluster_cmd[@]}" >"$CLUSTER_LOG_DIR/runtime.log" 2>&1 &
   CLUSTER_PIDS+=("$!")
   wait_for_ipc_sockets
@@ -1218,6 +1239,7 @@ wait_for_environment_bridges_ready() {
       echo "run_sim.sh: simulator environment ready; all ${total} brain handshake(s) accepted."
       return 0
     fi
+    distributed_runtime_health_check "before the simulator environment became ready" || exit 1
     sleep 1
   done
   echo "run_sim.sh: timed out waiting for simulator environment handshakes (${ready_count}/${total})." >&2
@@ -1273,7 +1295,7 @@ arm_distributed_networks() {
     send_distributed_start "$brain_id"
   done
 
-  wait_for_distributed_networks_armed
+  wait_for_distributed_networks_armed || exit 1
   local temporary="$ARM_FILE.tmp-$$"
   printf 'armed\n' >"$temporary"
   mv -f "$temporary" "$ARM_FILE"
@@ -1310,8 +1332,11 @@ wait_for_distributed_networks_loaded() {
     done
     if [ "$all_ready" -eq 1 ]; then
       echo "run_sim.sh: initial network loads confirmed on all ${#worker_logs[@]} distributed worker(s)."
+      # Surface memory admission warnings that would otherwise stay in the logs.
+      grep -h -F -e '[warn] memory-peak' -e 'needs ~' "${worker_logs[@]}" 2>/dev/null | sed 's/^/  /' >&2 || true
       return 0
     fi
+    distributed_runtime_health_check "before its initial network load completed" || exit 1
     for pid in "${CLUSTER_PIDS[@]}"; do
       if ! kill -0 "$pid" 2>/dev/null; then
         echo "run_sim.sh: distributed runtime exited before initial network loads completed." >&2
@@ -1324,46 +1349,9 @@ wait_for_distributed_networks_loaded() {
   exit 1
 }
 
-wait_for_distributed_networks_armed() {
-  local deadline=$((SECONDS + TCP_READY_TIMEOUT))
-  local next_retry=$((SECONDS + 5))
-  local -a worker_logs=()
-  mapfile -t worker_logs < <(distributed_worker_log_paths)
-  local brain_id
+# wait_for_distributed_networks_armed, distributed_runtime_health_check and
+# wait_for_physics_owner live in scripts/run_sim_health.sh.
 
-  echo "run_sim.sh: waiting for Start to reach all distributed workers …"
-  while [ "$SECONDS" -le "$deadline" ]; do
-    local -a missing_brains=()
-    local log_file brain_ready
-    for brain_id in "${BRAIN_IDS[@]}"; do
-      brain_ready=1
-      for log_file in "${worker_logs[@]}"; do
-        if ! grep -Fq "simulator network ${brain_id} armed (playing=true)" "$log_file" 2>/dev/null; then
-          brain_ready=0
-          break
-        fi
-      done
-      if [ "$brain_ready" -eq 0 ]; then missing_brains+=("$brain_id"); fi
-    done
-    if [ "${#missing_brains[@]}" -eq 0 ]; then
-      echo "run_sim.sh: Start reached all ${#worker_logs[@]} distributed worker(s) for all ${#BRAIN_IDS[@]} network(s)."
-      return 0
-    fi
-    if [ "$SECONDS" -ge "$next_retry" ]; then
-      # Start only sets playing=true in the existing reference RPC. Retry
-      # unacknowledged delivery after membership/load changes, without Reset,
-      # Repeat, biological time advancement or a new actuator route.
-      for brain_id in "${missing_brains[@]}"; do
-        echo "run_sim.sh: retrying idempotent Start for '$brain_id' pending worker acknowledgement …"
-        send_distributed_start "$brain_id"
-      done
-      next_retry=$((SECONDS + 5))
-    fi
-    sleep 1
-  done
-  echo "run_sim.sh: timed out waiting for distributed workers to apply Start." >&2
-  exit 1
-}
 # Block until the brain servers exit (used when no engine is auto-launched).
 serve_and_wait() {
   local total="${#BRAIN_IDS[@]}"
@@ -1660,7 +1648,7 @@ case "$SIM_BACKEND" in
     MUJOCO_PID=$!
     wait_for_environment_bridges_ready
     arm_distributed_networks
-    wait "$MUJOCO_PID"
+    wait_for_physics_owner "$MUJOCO_PID" || exit $?
     MUJOCO_PID=""
     ;;
   isaacsim)
@@ -1687,7 +1675,7 @@ case "$SIM_BACKEND" in
     MUJOCO_PID=$!
     wait_for_environment_bridges_ready
     arm_distributed_networks
-    wait "$MUJOCO_PID"
+    wait_for_physics_owner "$MUJOCO_PID" || exit $?
     MUJOCO_PID=""
     ;;
   webots)
@@ -1712,7 +1700,7 @@ case "$SIM_BACKEND" in
     MUJOCO_PID=$!
     wait_for_environment_bridges_ready
     arm_distributed_networks
-    wait "$MUJOCO_PID"
+    wait_for_physics_owner "$MUJOCO_PID" || exit $?
     MUJOCO_PID=""
     ;;
   unreal)

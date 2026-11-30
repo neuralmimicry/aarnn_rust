@@ -707,6 +707,12 @@ pub fn decode_snapshot_metadata_with_profile_backfill(
     decode_snapshot_metadata_from_reader(&mut Cursor::new(payload.as_bytes()))
 }
 
+/// Snapshot configuration and matrix dimensions from borrowed bytes (for
+/// example a gRPC payload) without a UTF-8 String copy or weight arrays.
+pub fn decode_snapshot_metadata_from_slice(payload: &[u8]) -> anyhow::Result<SnapshotMetadata> {
+    decode_snapshot_metadata_from_reader(&mut Cursor::new(payload))
+}
+
 /// Stream a snapshot file's configuration and matrix dimensions without
 /// reading the (possibly multi-GB) payload into memory.
 pub fn decode_snapshot_metadata_from_path(
@@ -7797,7 +7803,12 @@ impl Runner {
         self.import_snapshot(snap)
     }
 
-    fn import_snapshot(&mut self, mut snap: Snapshot) -> anyhow::Result<()> {
+    /// Import an already decoded checkpoint, moving its matrices into this
+    /// runner instead of copying them. Callers that also need to inspect or
+    /// fingerprint a large payload decode it once and pass it here, so the
+    /// JSON text can be dropped before the runner state is rebuilt (peak
+    /// memory: decoded snapshot + this runner, never a second decode).
+    pub fn import_snapshot(&mut self, mut snap: Snapshot) -> anyhow::Result<()> {
         snap.net.deployment.migrate_legacy_import();
         // Morphology reconstruction and route selection draw from the
         // thread-local `fastrand` generator. Seed it from the snapshot so the
