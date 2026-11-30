@@ -1308,6 +1308,12 @@ impl RuntimeManager {
         self.config.max_loaded_workspaces.max(1)
     }
 
+    /// Stop the scheduler, then write a final snapshot of every running
+    /// workspace. Background autosaves are bounded by
+    /// `autosave_min_interval_ms`, so without this a restart could lose up to
+    /// that much progress. Each save is bounded by
+    /// `NM_RUNTIME_SHUTDOWN_SAVE_TIMEOUT_SECS` (default 20) so a slow
+    /// filesystem cannot hold the process past its termination grace period.
     pub async fn shutdown(&self) {
         let _ = self.stop_tx.send(true);
         let scheduler_task = self
@@ -1317,6 +1323,35 @@ impl RuntimeManager {
             .and_then(|mut guard| guard.take());
         if let Some(task) = scheduler_task {
             let _ = task.await;
+        }
+        self.flush_running_workspaces().await;
+    }
+
+    async fn flush_running_workspaces(&self) {
+        let timeout =
+            Duration::from_secs(env_u64("NM_RUNTIME_SHUTDOWN_SAVE_TIMEOUT_SECS").unwrap_or(20));
+        let handles: Vec<Arc<WorkspaceHandle>> = self
+            .workspaces
+            .read()
+            .await
+            .values()
+            .filter(|handle| handle.running.load(Ordering::SeqCst))
+            .cloned()
+            .collect();
+        for handle in handles {
+            match tokio::time::timeout(timeout, self.save_workspace_handle(handle)).await {
+                Ok(Ok(())) => {}
+                Ok(Err(err)) => {
+                    nm_err!(
+                        "[warn] runtime shutdown: final workspace save failed: {}",
+                        err
+                    )
+                }
+                Err(_) => nm_err!(
+                    "[warn] runtime shutdown: final workspace save exceeded {:?}",
+                    timeout
+                ),
+            }
         }
     }
 

@@ -419,7 +419,7 @@ The web UI's runtime scheduler saves each running workspace while it steps. A la
 | `NM_RUNTIME_AUTOSAVE_MIN_INTERVAL_SECS` | 300 | A snapshot is written only when at least this long has passed since the workspace's last save. `0` keeps the step count alone. |
 | `NM_RUNTIME_MANIFEST_PERSIST_INTERVAL_MS` | 5000 | On steps without a snapshot, the small progress manifest is written at most this often (it used to be written and synced every step). |
 
-Explicit saves, stops and shutdown still write a snapshot immediately, so the floor only bounds background autosaves; after a crash a workspace resumes from a snapshot at most one interval old.
+Explicit saves and stops still write a snapshot immediately. On SIGTERM or Ctrl-C the web UI stops accepting connections, then saves every running workspace before exiting; each save is bounded by `NM_RUNTIME_SHUTDOWN_SAVE_TIMEOUT_SECS` (default 20 s, inside Kubernetes' default 30 s grace period). Only a crash or a kill can lose progress, and then at most one autosave interval.
 
 ## Promotion
 
