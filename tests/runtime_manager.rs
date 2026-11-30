@@ -721,3 +721,62 @@ async fn deleting_a_workspace_removes_it_without_leaving_it_loadable() {
     restarted.shutdown().await;
     let _ = std::fs::remove_dir_all(root);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn network_ownership_requires_a_unique_owner() {
+    let root = temp_runtime_dir();
+    let runtime = RuntimeManager::new(RuntimeConfig {
+        root_dir: root.clone(),
+        initial_reconcile_delay_ms: 60_000,
+        continuum: None,
+        resume_existing_workspaces: false,
+        ..RuntimeConfig::default()
+    })
+    .await
+    .unwrap();
+    for (owner, workspace_id) in [("alice", "alpha"), ("alice", "shared"), ("bob", "shared")] {
+        runtime
+            .create_workspace(
+                owner,
+                WorkspaceCreateRequest {
+                    workspace_id: Some(workspace_id.to_string()),
+                    ..WorkspaceCreateRequest::default()
+                },
+            )
+            .await
+            .unwrap();
+    }
+
+    assert!(
+        runtime
+            .network_owned_exclusively_by("alice", "alpha")
+            .await
+            .unwrap()
+    );
+    // Owner IDs are normalised the same way the workspace store keys them.
+    assert!(
+        runtime
+            .network_owned_exclusively_by(" Alice ", "alpha")
+            .await
+            .unwrap()
+    );
+    for (owner, network_id) in [
+        ("bob", "alpha"),
+        ("alice", "shared"),
+        ("bob", "shared"),
+        ("alice", "missing"),
+        ("alice", "ALPHA"),
+        ("alice", ""),
+    ] {
+        assert!(
+            !runtime
+                .network_owned_exclusively_by(owner, network_id)
+                .await
+                .unwrap(),
+            "{owner} must not own network '{network_id}'"
+        );
+    }
+
+    runtime.shutdown().await;
+    let _ = std::fs::remove_dir_all(root);
+}

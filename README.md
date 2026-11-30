@@ -283,6 +283,11 @@ Infrastructure autodetection:
   configuration instead of relying only on UDP discovery.
 - In `web_ui`, the same detector can fill in the default orchestrator address and
   runtime root when they are not provided explicitly.
+- `web_ui` dials only that default orchestrator, any orchestrator listed in
+  `--allowed-orchestrators` / `NM_WEB_UI_ALLOWED_ORCHESTRATORS`, and the worker
+  addresses those orchestrators report. A caller-supplied `addr` naming anything
+  else is refused. Every `/api` route also needs an `aarnn` service-access level.
+  See `docs/operations.md` ("Access levels and orchestrator targets").
 
 ### Deploy manifests
 

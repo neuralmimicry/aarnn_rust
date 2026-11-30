@@ -368,6 +368,47 @@ UI checks after login:
 - Selecting `system::neuralmimicry-shared-snn` updates namespace label to `system`.
 - `NODE` includes `All nodes` plus distributed node IDs for the selected workspace.
 
+### Access levels and orchestrator targets
+
+Every authenticated `/api` route needs an `aarnn` service-access level from
+the caller's Customers session or service-account grant. A signed-in account
+without enough access gets `403` with `"error": "forbidden"` and
+`required_access_level`. The table lives in `api_access_requirement()` in
+`src/bin/web_ui.rs`:
+
+| Level | Routes |
+|---|---|
+| `request` | `/api/tokens`, `/api/tokens/ledger`, `/api/user/config`, `/api/runtime/tenancy` |
+| `observe` | `/api/status`, `/api/snapshot`, `/api/cluster_snapshot`, `/api/activity`, `/api/export`, runtime and workspace reads, FPV and peripheral-session reads, management status |
+| `use` | workspace create, control, import, AER inject and grants, FPV submit, peripheral sessions, `/api/aer/*`, `/api/llm/mirror`, `/api/update_network`, `/api/control_network` |
+| `control` | workspace delete (research profile), management operations and migrations, and any served route with no entry in the table |
+
+A signed-in account with no explicit `aarnn` grant holds `request` only. The
+public routes are `/api/openapi.json`, `/api/config`, `/api/auth/mode`,
+`/api/login`, `/api/signup` and `/api/me`.
+
+The cluster routes accept an optional `addr` to pick an orchestrator. The
+gateway forwards `NM_ORCHESTRATOR_BEARER_TOKEN` on every cluster call, so
+`addr` must name the default orchestrator (`--orchestrator`) or one listed in
+`--allowed-orchestrators` / `NM_WEB_UI_ALLOWED_ORCHESTRATORS`
+(comma-separated `host:port` or `http(s)://host:port`). Any other `addr` gets
+`403` with `"error": "orchestrator_not_allowed"`, and nothing is dialled.
+Addresses are compared in canonical `scheme://host:port` form, and addresses
+with credentials, a path or a query are refused. Worker nodes are never
+chosen by the caller: network-scoped routes dial only the node addresses an
+allowed orchestrator reports in its status.
+
+With hosted tenancy enabled (`NM_TENANCY_ENTITLEMENTS_URL`), the cluster
+routes are also scoped to the caller. Operators holding `aarnn:control` keep
+cluster-wide access. For everyone else:
+- `/api/status`, `/api/update_network` and `/api/control_network` are refused,
+  because loading or starting an orchestrator network bypasses plan quotas.
+- `/api/snapshot`, `/api/cluster_snapshot`, `/api/activity` and `/api/export`
+  are allowed only when `network_id` exactly matches a workspace ID that the
+  caller owns and that no other owner holds.
+
+Refusals return `403` with `"error": "cluster_network_access_denied"`.
+
 ## Promotion
 
 Use the CI workflow dispatch to promote an immutable build into an environment/track alias.

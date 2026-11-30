@@ -96,7 +96,7 @@ use openidconnect::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
 use std::str::FromStr;
 use std::sync::Arc;
@@ -206,6 +206,15 @@ struct Args {
     /// Falls back to NM_ORCHESTRATOR_BEARER_TOKEN.
     #[arg(long)]
     orchestrator_bearer_token: Option<String>,
+
+    /// Further orchestrators a caller may select with `addr` on the cluster
+    /// routes, comma-separated (`host:port` or `http(s)://host:port`).
+    /// `--orchestrator` is always allowed. Falls back to
+    /// NM_WEB_UI_ALLOWED_ORCHESTRATORS. Any other `addr` is refused with 403
+    /// before the gateway dials it, so the orchestrator bearer token never
+    /// leaves the configured cluster.
+    #[arg(long, value_delimiter = ',')]
+    allowed_orchestrators: Vec<String>,
 
     /// Network/brain ID to select when the control surface and simulator open.
     #[arg(long)]
@@ -356,9 +365,139 @@ impl AuthMode {
     }
 }
 
+/// Orchestrator endpoints the gateway may dial for a caller
+/// (AARNN_RUST-G02).
+///
+/// The cluster routes (`/api/status`, `/api/snapshot`, `/api/export`,
+/// `/api/activity`, `/api/cluster_snapshot`, `/api/update_network`,
+/// `/api/control_network` and the AER routes) take an optional `addr` so
+/// the browser can switch between orchestrators. Every outbound call
+/// carries the orchestrator bearer token, so a free-form `addr` let any
+/// caller make this server dial an arbitrary host and hand it that
+/// credential. A requested `addr` must now name the default orchestrator
+/// (`--orchestrator`) or one listed in `--allowed-orchestrators`.
+///
+/// Worker nodes are never caller-chosen. Network-scoped routes dial only
+/// the node addresses an allowed orchestrator reports in `GetSystemStatus`
+/// (`resolve_network_addrs`), so discovery extends the set only through a
+/// trusted orchestrator.
+#[derive(Clone, Debug, Default)]
+struct ClusterTargetPolicy {
+    default_target: Option<String>,
+    allowed: BTreeSet<String>,
+}
+
+impl ClusterTargetPolicy {
+    /// Builds the policy from the default orchestrator and any further
+    /// allowed orchestrators. Blank entries are ignored; malformed ones are
+    /// a startup error rather than a silently narrower list.
+    fn new<'a>(
+        default_target: Option<&str>,
+        allowed: impl IntoIterator<Item = &'a str>,
+    ) -> Result<Self, String> {
+        let default_target = default_target
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(canonical_cluster_target)
+            .transpose()?;
+        let mut targets = BTreeSet::new();
+        if let Some(target) = &default_target {
+            targets.insert(target.clone());
+        }
+        for raw in allowed {
+            let raw = raw.trim();
+            if !raw.is_empty() {
+                targets.insert(canonical_cluster_target(raw)?);
+            }
+        }
+        Ok(Self {
+            default_target,
+            allowed: targets,
+        })
+    }
+
+    fn default_target(&self) -> Option<&str> {
+        self.default_target.as_deref()
+    }
+
+    /// Resolves the orchestrator a cluster route may dial. No `addr` means
+    /// the default orchestrator. A requested `addr` must canonicalise to an
+    /// allowed target; otherwise the caller gets 403 and nothing is dialled.
+    fn resolve(&self, requested: Option<&str>) -> Result<String, ApiError> {
+        let Some(raw) = requested.map(str::trim).filter(|value| !value.is_empty()) else {
+            return self.default_target.clone().ok_or_else(|| {
+                (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "error": "missing orchestrator address" })),
+                )
+            });
+        };
+        let target = canonical_cluster_target(raw).map_err(|details| {
+            (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": "invalid orchestrator address", "details": details })),
+            )
+        })?;
+        if self.allowed.contains(&target) {
+            Ok(target)
+        } else {
+            Err((
+                StatusCode::FORBIDDEN,
+                Json(json!({
+                    "error": "orchestrator_not_allowed",
+                    "details": "addr must name an orchestrator configured with --orchestrator or --allowed-orchestrators",
+                })),
+            ))
+        }
+    }
+}
+
+/// Canonical `scheme://host:port` form used to compare orchestrator
+/// addresses. A bare `host:port` means `http://`. Only `http` and `https`
+/// are accepted, and an address may not carry credentials, a path or a
+/// query, so two spellings of one endpoint compare equal and nothing else
+/// can slip through the comparison.
+fn canonical_cluster_target(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    let normalized = if trimmed.contains("://") {
+        trimmed.to_string()
+    } else {
+        format!("http://{trimmed}")
+    };
+    let uri = normalized
+        .parse::<axum::http::Uri>()
+        .map_err(|error| format!("'{raw}' is not a valid address: {error}"))?;
+    let scheme = uri
+        .scheme_str()
+        .map(str::to_ascii_lowercase)
+        .ok_or_else(|| format!("'{raw}' has no scheme"))?;
+    if scheme != "http" && scheme != "https" {
+        return Err(format!("'{raw}' must use http or https"));
+    }
+    let authority = uri
+        .authority()
+        .ok_or_else(|| format!("'{raw}' has no host"))?;
+    if authority.as_str().contains('@') {
+        return Err(format!("'{raw}' must not carry credentials"));
+    }
+    if authority.host().is_empty() {
+        return Err(format!("'{raw}' has no host"));
+    }
+    if !matches!(uri.path(), "" | "/") || uri.query().is_some() {
+        return Err(format!("'{raw}' must not include a path or query"));
+    }
+    Ok(format!(
+        "{scheme}://{}",
+        authority.as_str().to_ascii_lowercase()
+    ))
+}
+
 #[derive(Clone)]
 struct AppState {
     default_orchestrator: Option<String>,
+    /// Orchestrators a caller may select with `addr` (see
+    /// [`ClusterTargetPolicy`]).
+    cluster_targets: ClusterTargetPolicy,
     default_network: Option<String>,
     default_node: Option<String>,
     default_runtime_user: Option<String>,
@@ -546,6 +685,11 @@ impl AccessRequirement {
     }
 }
 
+/// Mount point of the API router in [`build_app`].
+const API_MOUNT: &str = "/api";
+
+/// Routes served without a session. `path` is the full public path
+/// (see [`api_request_path`]).
 fn is_public_api_path(path: &str) -> bool {
     matches!(
         path,
@@ -555,22 +699,46 @@ fn is_public_api_path(path: &str) -> bool {
             | "/api/login"
             | "/api/signup"
             | "/api/me"
-            | "/openapi.json"
-            | "/config"
-            | "/auth/mode"
-            | "/login"
-            | "/signup"
-            | "/me"
     )
 }
 
+/// The public path of a request seen by middleware on the nested `/api`
+/// router.
+///
+/// `.nest("/api", api)` strips the prefix before the nested router's own
+/// layers run, so [`api_auth_middleware`] sees `/status` for a request to
+/// `/api/status`. The access table matches full paths, and matching the
+/// stripped path left every route unmapped (AARNN_RUST-G01). Prefer the
+/// [`axum::extract::OriginalUri`] the outer router records; without it,
+/// re-add the mount prefix.
+fn api_request_path(request: &axum::http::Request<axum::body::Body>) -> String {
+    if let Some(original) = request.extensions().get::<axum::extract::OriginalUri>() {
+        return original.path().to_string();
+    }
+    format!("{API_MOUNT}{}", request.uri().path())
+}
+
+/// The `aarnn` service-access level an authenticated `/api` route needs.
+///
+/// `path` must be the full public path, including `/api`. Public routes and
+/// logout return `None`. Any other route without an entry here, including
+/// a route added later and forgotten, needs `aarnn:control`, so the table
+/// fails closed. `HEAD` follows `GET`.
 fn api_access_requirement(method: &Method, path: &str) -> Option<AccessRequirement> {
+    if is_public_api_path(path) {
+        return None;
+    }
     let segments = path
         .trim_matches('/')
         .split('/')
         .filter(|segment| !segment.is_empty())
         .collect::<Vec<_>>();
-    match (method.as_str(), segments.as_slice()) {
+    let method = if *method == Method::HEAD {
+        "GET"
+    } else {
+        method.as_str()
+    };
+    match (method, segments.as_slice()) {
         (_, ["api", "logout"]) => None,
         ("GET", ["api", "tokens"]) => Some(AccessRequirement::aarnn_request()),
         ("GET", ["api", "tokens", "ledger"]) => Some(AccessRequirement::aarnn_request()),
@@ -644,7 +812,7 @@ fn api_access_requirement(method: &Method, path: &str) -> Option<AccessRequireme
         ("POST", ["api", "llm", "mirror"]) => Some(AccessRequirement::aarnn_use()),
         ("POST", ["api", "update_network"]) => Some(AccessRequirement::aarnn_use()),
         ("POST", ["api", "control_network"]) => Some(AccessRequirement::aarnn_use()),
-        _ => None,
+        _ => Some(AccessRequirement::aarnn_control()),
     }
 }
 
@@ -693,6 +861,75 @@ fn workspace_control_requirement(action: WorkspaceControlAction) -> AccessRequir
         | WorkspaceControlAction::Save
         | WorkspaceControlAction::Step => AccessRequirement::aarnn_use(),
     }
+}
+
+/// What a legacy cluster route does, for hosted-tenancy scoping (see
+/// [`authorize_tenant_cluster_route`]).
+#[derive(Clone, Copy, Debug)]
+enum ClusterRouteScope<'a> {
+    /// Reads cluster-wide state (`/api/status`).
+    ClusterWide,
+    /// Reads one orchestrator network (snapshot, activity, export).
+    ReadNetwork(&'a str),
+    /// Loads, replaces or controls an orchestrator network.
+    MutateNetwork,
+}
+
+/// Hosted-tenancy scope for the legacy cluster routes: the `network_id`
+/// ownership check PR #48 left open.
+///
+/// Tenant brains are runtime workspaces, whose routes are owner-scoped and
+/// bounded by plan quotas. The cluster routes act on orchestrator networks
+/// directly, outside both. With tenancy enabled:
+/// - callers holding `aarnn:control` (operators) keep cluster-wide access;
+/// - cluster-wide reads and every cluster mutation are operator-only,
+///   because loading or starting an orchestrator network bypasses the
+///   plan's network, neuron and running-network quotas;
+/// - a tenant may read a cluster network only when its ID is the network
+///   ID of the tenant's own workspace and of nobody else's
+///   ([`RuntimeManager::network_owned_exclusively_by`]).
+///
+/// Without tenancy (the research profile) this allows everything and the
+/// service-access level alone governs these routes.
+async fn authorize_tenant_cluster_route(
+    state: &AppState,
+    user: &AuthUser,
+    scope: ClusterRouteScope<'_>,
+) -> Result<(), Response> {
+    if state.tenancy.is_none() || user.can_access(AccessRequirement::aarnn_control()) {
+        return Ok(());
+    }
+    let network_id = match scope {
+        ClusterRouteScope::ClusterWide | ClusterRouteScope::MutateNetwork => {
+            return Err(tenant_cluster_forbidden(
+                "cluster-wide reads and cluster network changes need aarnn:control in a hosted tenancy deployment",
+            ));
+        }
+        ClusterRouteScope::ReadNetwork(network_id) => network_id,
+    };
+    match state
+        .runtime
+        .network_owned_exclusively_by(&user.username, network_id)
+        .await
+    {
+        Ok(true) => Ok(()),
+        Ok(false) => Err(tenant_cluster_forbidden(
+            "network_id does not belong to one of your workspaces",
+        )),
+        Err(error) => Err((
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": format!("workspace ownership lookup failed: {error}") })),
+        )
+            .into_response()),
+    }
+}
+
+fn tenant_cluster_forbidden(details: &str) -> Response {
+    (
+        StatusCode::FORBIDDEN,
+        Json(json!({ "error": "cluster_network_access_denied", "details": details })),
+    )
+        .into_response()
 }
 
 fn insufficient_service_access_response(
@@ -860,6 +1097,11 @@ fn apply_env_overrides(args: &mut Args) {
     }
     if args.orchestrator_bearer_token.is_none() {
         args.orchestrator_bearer_token = env_opt("NM_ORCHESTRATOR_BEARER_TOKEN");
+    }
+    if args.allowed_orchestrators.is_empty() {
+        args.allowed_orchestrators = env_opt("NM_WEB_UI_ALLOWED_ORCHESTRATORS")
+            .map(|raw| raw.split(',').map(str::to_string).collect())
+            .unwrap_or_default();
     }
     if args.runtime_root.trim() == "data/runtime" {
         if let Some(runtime_root) =
@@ -2229,8 +2471,16 @@ async fn main() -> anyhow::Result<()> {
         );
     }
 
+    let cluster_targets = ClusterTargetPolicy::new(
+        args.orchestrator.as_deref(),
+        args.allowed_orchestrators.iter().map(String::as_str),
+    )
+    .map_err(|error| anyhow::anyhow!("invalid orchestrator allow-list: {error}"))?;
     let state = Arc::new(AppState {
-        default_orchestrator: args.orchestrator,
+        // The canonical form, so the browser's default target matches the
+        // allow-list entry exactly.
+        default_orchestrator: cluster_targets.default_target().map(str::to_owned),
+        cluster_targets,
         default_network: args
             .default_network
             .or_else(|| env_opt("NM_WEB_UI_DEFAULT_NETWORK")),
@@ -2259,6 +2509,18 @@ async fn main() -> anyhow::Result<()> {
         tokio::spawn(fpv_jobs::worker_loop(fpv_job_root));
     }
 
+    let app = build_app(state);
+    let listener = tokio::net::TcpListener::bind(args.listen).await?;
+    axum::serve(listener, app).await?;
+    Ok(())
+}
+
+/// Builds the complete HTTP surface: static assets, OIDC endpoints and the
+/// `/api` router behind [`api_auth_middleware`].
+///
+/// Kept separate from `main` so router-level tests exercise exactly the
+/// routing, nesting and middleware order that production serves.
+fn build_app(state: Arc<AppState>) -> Router {
     let api = Router::new()
         .route("/openapi.json", get(openapi_json))
         .route("/config", get(api_config))
@@ -2369,7 +2631,7 @@ async fn main() -> anyhow::Result<()> {
             api_auth_middleware,
         ));
 
-    let app = Router::new()
+    Router::new()
         .route("/", get(index))
         .route("/app.js", get(app_js))
         .route("/visualization-policy.js", get(visualization_policy_js))
@@ -2395,11 +2657,7 @@ async fn main() -> anyhow::Result<()> {
         .layer(middleware::from_fn_with_state(
             state.clone(),
             cors_middleware,
-        ));
-
-    let listener = tokio::net::TcpListener::bind(args.listen).await?;
-    axum::serve(listener, app).await?;
-    Ok(())
+        ))
 }
 
 async fn index() -> impl IntoResponse {
@@ -3414,14 +3672,15 @@ Use `POST /api/login` (local mode) or OIDC endpoints to establish a session.",
                 "name": "addr",
                 "in": "query",
                 "required": false,
-                "description": "Optional orchestrator gRPC address; defaults to server configured value.",
+                "description": "Optional orchestrator gRPC address; defaults to server configured value. Must name --orchestrator or an entry of --allowed-orchestrators; the same rule applies to addr on every cluster route.",
                 "schema": { "type": "string" }
               }
             ],
             "responses": {
               "200": { "description": "Cluster status payload.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/StatusResponse" } } } },
-              "400": { "description": "Missing orchestrator address.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } } },
+              "400": { "description": "Missing or malformed orchestrator address.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } } },
               "401": { "description": "Unauthorised.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } } },
+              "403": { "description": "Missing aarnn:observe (error forbidden), addr is not an allowed orchestrator (orchestrator_not_allowed), or a hosted-tenancy caller without aarnn:control (cluster_network_access_denied).", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } } },
               "503": { "description": "Unable to connect to orchestrator.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } } }
             }
           }
@@ -3990,12 +4249,12 @@ async fn api_auth_middleware(
         req.extensions_mut().insert(AuthUser::local(runtime_user));
         return next.run(req).await;
     }
-    let path = req.uri().path();
-    if is_public_api_path(path) {
+    let path = api_request_path(&req);
+    if is_public_api_path(&path) {
         return next.run(req).await;
     }
-    let access_requirement = api_access_requirement(req.method(), path).map(|requirement| {
-        tenancy_access_requirement(state.tenancy.is_some(), req.method(), path, requirement)
+    let access_requirement = api_access_requirement(req.method(), &path).map(|requirement| {
+        tenancy_access_requirement(state.tenancy.is_some(), req.method(), &path, requirement)
     });
     let jar = CookieJar::from_headers(req.headers());
     if let Some(user) = session_auth_user(&state, &jar).await {
@@ -6701,27 +6960,18 @@ async fn fpv_download_video(
 
 async fn status(
     State(state): State<Arc<AppState>>,
+    Extension(user): Extension<AuthUser>,
     Query(query): Query<StatusQuery>,
 ) -> impl IntoResponse {
-    let addr = query
-        .addr
-        .or_else(|| state.default_orchestrator.clone())
-        .ok_or(StatusCode::BAD_REQUEST);
-
-    let addr = match addr {
-        Ok(mut addr) => {
-            if !addr.starts_with("http://") && !addr.starts_with("https://") {
-                addr = format!("http://{}", addr);
-            }
-            addr
-        }
-        Err(code) => {
-            return (
-                code,
-                Json(json!({ "error": "missing orchestrator address" })),
-            )
-                .into_response();
-        }
+    if let Err(response) =
+        authorize_tenant_cluster_route(&state, &user, ClusterRouteScope::ClusterWide).await
+    {
+        return response;
+    }
+    // AARNN_RUST-G02: only allow-listed orchestrators are dialled.
+    let addr = match state.cluster_targets.resolve(query.addr.as_deref()) {
+        Ok(addr) => addr,
+        Err(error) => return error.into_response(),
     };
 
     let mut client = match connect_cluster_client(addr.clone()).await {
@@ -6918,6 +7168,7 @@ async fn status(
 
 async fn snapshot(
     State(state): State<Arc<AppState>>,
+    Extension(user): Extension<AuthUser>,
     Query(query): Query<SnapshotQuery>,
 ) -> impl IntoResponse {
     let requested_region = if query.projection.as_deref() == Some("display") {
@@ -6944,25 +7195,16 @@ async fn snapshot(
         )
             .into_response();
     };
-    let addr = query
-        .addr
-        .or_else(|| state.default_orchestrator.clone())
-        .ok_or(StatusCode::BAD_REQUEST);
-
-    let addr = match addr {
-        Ok(mut addr) => {
-            if !addr.starts_with("http://") && !addr.starts_with("https://") {
-                addr = format!("http://{}", addr);
-            }
-            addr
-        }
-        Err(code) => {
-            return (
-                code,
-                Json(json!({ "error": "missing orchestrator address" })),
-            )
-                .into_response();
-        }
+    if let Err(response) =
+        authorize_tenant_cluster_route(&state, &user, ClusterRouteScope::ReadNetwork(&network_id))
+            .await
+    {
+        return response;
+    }
+    // AARNN_RUST-G02: only allow-listed orchestrators are dialled.
+    let addr = match state.cluster_targets.resolve(query.addr.as_deref()) {
+        Ok(addr) => addr,
+        Err(error) => return error.into_response(),
     };
 
     let target_addrs =
@@ -7131,6 +7373,7 @@ fn display_projection_for_snapshot_json(
 
 async fn cluster_snapshot(
     State(state): State<Arc<AppState>>,
+    Extension(user): Extension<AuthUser>,
     Query(query): Query<SnapshotQuery>,
 ) -> impl IntoResponse {
     let Some(network_id) = query.network_id else {
@@ -7140,16 +7383,17 @@ async fn cluster_snapshot(
         )
             .into_response();
     };
-    let Some(mut addr) = query.addr.or_else(|| state.default_orchestrator.clone()) else {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(json!({ "error": "missing orchestrator address" })),
-        )
-            .into_response();
-    };
-    if !addr.starts_with("http://") && !addr.starts_with("https://") {
-        addr = format!("http://{addr}");
+    if let Err(response) =
+        authorize_tenant_cluster_route(&state, &user, ClusterRouteScope::ReadNetwork(&network_id))
+            .await
+    {
+        return response;
     }
+    // AARNN_RUST-G02: only allow-listed orchestrators are dialled.
+    let addr = match state.cluster_targets.resolve(query.addr.as_deref()) {
+        Ok(addr) => addr,
+        Err(error) => return error.into_response(),
+    };
 
     let mut client = match connect_cluster_client(addr.clone()).await {
         Ok(client) => client,
@@ -7816,6 +8060,7 @@ async fn management_http_get_migration(
 
 async fn activity(
     State(state): State<Arc<AppState>>,
+    Extension(user): Extension<AuthUser>,
     Query(query): Query<ActivityQuery>,
 ) -> impl IntoResponse {
     let Some(network_id) = query.network_id.clone() else {
@@ -7825,25 +8070,16 @@ async fn activity(
         )
             .into_response();
     };
-    let addr = query
-        .addr
-        .or_else(|| state.default_orchestrator.clone())
-        .ok_or(StatusCode::BAD_REQUEST);
-
-    let addr = match addr {
-        Ok(mut addr) => {
-            if !addr.starts_with("http://") && !addr.starts_with("https://") {
-                addr = format!("http://{}", addr);
-            }
-            addr
-        }
-        Err(code) => {
-            return (
-                code,
-                Json(json!({ "error": "missing orchestrator address" })),
-            )
-                .into_response();
-        }
+    if let Err(response) =
+        authorize_tenant_cluster_route(&state, &user, ClusterRouteScope::ReadNetwork(&network_id))
+            .await
+    {
+        return response;
+    }
+    // AARNN_RUST-G02: only allow-listed orchestrators are dialled.
+    let addr = match state.cluster_targets.resolve(query.addr.as_deref()) {
+        Ok(addr) => addr,
+        Err(error) => return error.into_response(),
     };
 
     let target_addrs =
@@ -7976,27 +8212,18 @@ async fn activity(
 
 async fn update_network(
     State(state): State<Arc<AppState>>,
+    Extension(user): Extension<AuthUser>,
     Json(payload): Json<UpdateNetworkPayload>,
 ) -> impl IntoResponse {
-    let addr = payload
-        .addr
-        .or_else(|| state.default_orchestrator.clone())
-        .ok_or(StatusCode::BAD_REQUEST);
-
-    let addr = match addr {
-        Ok(mut addr) => {
-            if !addr.starts_with("http://") && !addr.starts_with("https://") {
-                addr = format!("http://{}", addr);
-            }
-            addr
-        }
-        Err(code) => {
-            return (
-                code,
-                Json(json!({ "error": "missing orchestrator address" })),
-            )
-                .into_response();
-        }
+    if let Err(response) =
+        authorize_tenant_cluster_route(&state, &user, ClusterRouteScope::MutateNetwork).await
+    {
+        return response;
+    }
+    // AARNN_RUST-G02: only allow-listed orchestrators are dialled.
+    let addr = match state.cluster_targets.resolve(payload.addr.as_deref()) {
+        Ok(addr) => addr,
+        Err(error) => return error.into_response(),
     };
 
     let mut client = match connect_cluster_client(addr.clone()).await {
@@ -8038,27 +8265,18 @@ async fn update_network(
 
 async fn control_network(
     State(state): State<Arc<AppState>>,
+    Extension(user): Extension<AuthUser>,
     Json(payload): Json<ControlNetworkPayload>,
 ) -> impl IntoResponse {
-    let addr = payload
-        .addr
-        .or_else(|| state.default_orchestrator.clone())
-        .ok_or(StatusCode::BAD_REQUEST);
-
-    let addr = match addr {
-        Ok(mut addr) => {
-            if !addr.starts_with("http://") && !addr.starts_with("https://") {
-                addr = format!("http://{}", addr);
-            }
-            addr
-        }
-        Err(code) => {
-            return (
-                code,
-                Json(json!({ "error": "missing orchestrator address" })),
-            )
-                .into_response();
-        }
+    if let Err(response) =
+        authorize_tenant_cluster_route(&state, &user, ClusterRouteScope::MutateNetwork).await
+    {
+        return response;
+    }
+    // AARNN_RUST-G02: only allow-listed orchestrators are dialled.
+    let addr = match state.cluster_targets.resolve(payload.addr.as_deref()) {
+        Ok(addr) => addr,
+        Err(error) => return error.into_response(),
     };
 
     let action = match payload.action.to_lowercase().as_str() {
@@ -8313,6 +8531,7 @@ fn safe_download_name(raw: &str) -> String {
 
 async fn export(
     State(state): State<Arc<AppState>>,
+    Extension(user): Extension<AuthUser>,
     Query(query): Query<ExportQuery>,
 ) -> impl IntoResponse {
     let Some(network_id) = query.network_id.clone() else {
@@ -8322,25 +8541,16 @@ async fn export(
         )
             .into_response();
     };
-    let addr = query
-        .addr
-        .or_else(|| state.default_orchestrator.clone())
-        .ok_or(StatusCode::BAD_REQUEST);
-
-    let addr = match addr {
-        Ok(mut addr) => {
-            if !addr.starts_with("http://") && !addr.starts_with("https://") {
-                addr = format!("http://{}", addr);
-            }
-            addr
-        }
-        Err(code) => {
-            return (
-                code,
-                Json(json!({ "error": "missing orchestrator address" })),
-            )
-                .into_response();
-        }
+    if let Err(response) =
+        authorize_tenant_cluster_route(&state, &user, ClusterRouteScope::ReadNetwork(&network_id))
+            .await
+    {
+        return response;
+    }
+    // AARNN_RUST-G02: only allow-listed orchestrators are dialled.
+    let addr = match state.cluster_targets.resolve(query.addr.as_deref()) {
+        Ok(addr) => addr,
+        Err(error) => return error.into_response(),
     };
 
     let target_addrs = match resolve_network_addrs(addr.clone(), &network_id, None).await {
@@ -8638,17 +8848,6 @@ fn normalize_target_addr(raw: &str) -> String {
     } else {
         format!("http://{}", raw)
     }
-}
-
-fn resolve_addr_or_default(
-    addr: Option<String>,
-    default_addr: Option<String>,
-) -> Result<String, ApiError> {
-    let raw = addr.or(default_addr).ok_or((
-        StatusCode::BAD_REQUEST,
-        Json(json!({ "error": "missing orchestrator address" })),
-    ))?;
-    Ok(normalize_target_addr(&raw))
 }
 
 fn decode_hex_payload(raw: Option<String>) -> Result<Vec<u8>, ApiError> {
@@ -9269,8 +9468,7 @@ async fn aer_infer(
             .into_response();
     }
 
-    let orchestrator_addr = match resolve_addr_or_default(None, state.default_orchestrator.clone())
-    {
+    let orchestrator_addr = match state.cluster_targets.resolve(None) {
         Ok(addr) => addr,
         Err(err) => return err.into_response(),
     };
@@ -9828,8 +10026,7 @@ async fn stimulate_llm_mirror(
         output_aer_payload_hex: None,
     };
 
-    let orchestrator_addr = match resolve_addr_or_default(None, state.default_orchestrator.clone())
-    {
+    let orchestrator_addr = match state.cluster_targets.resolve(None) {
         Ok(addr) => addr,
         Err(err) => {
             response.error = Some(api_error_message(err));
@@ -10026,11 +10223,10 @@ async fn aer_inject_with_authority(
             return (StatusCode::BAD_REQUEST, Json(json!({ "error": message }))).into_response();
         }
     }
-    let orchestrator_addr =
-        match resolve_addr_or_default(payload.addr, state.default_orchestrator.clone()) {
-            Ok(addr) => addr,
-            Err(err) => return err.into_response(),
-        };
+    let orchestrator_addr = match state.cluster_targets.resolve(payload.addr.as_deref()) {
+        Ok(addr) => addr,
+        Err(err) => return err.into_response(),
+    };
 
     let target_addr = if payload.node_id.is_some() {
         match resolve_network_addr(
@@ -10190,11 +10386,10 @@ async fn aer_stream(
     if let Err(response) = peripheral_session_token(&headers) {
         return response;
     }
-    let orchestrator_addr =
-        match resolve_addr_or_default(query.addr, state.default_orchestrator.clone()) {
-            Ok(addr) => addr,
-            Err(err) => return err.into_response(),
-        };
+    let orchestrator_addr = match state.cluster_targets.resolve(query.addr.as_deref()) {
+        Ok(addr) => addr,
+        Err(err) => return err.into_response(),
+    };
 
     let query_network_id = query
         .network_id
@@ -10623,6 +10818,10 @@ fn network_activity_candidate_index(
         Some(0)
     }
 }
+
+#[cfg(test)]
+#[path = "web_ui/router_access_tests.rs"]
+mod router_access_tests;
 
 #[cfg(test)]
 mod tests {
