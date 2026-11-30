@@ -2477,7 +2477,9 @@ async fn main() -> anyhow::Result<()> {
     )
     .map_err(|error| anyhow::anyhow!("invalid orchestrator allow-list: {error}"))?;
     let state = Arc::new(AppState {
-        default_orchestrator: args.orchestrator,
+        // The canonical form, so the browser's default target matches the
+        // allow-list entry exactly.
+        default_orchestrator: cluster_targets.default_target().map(str::to_owned),
         cluster_targets,
         default_network: args
             .default_network
