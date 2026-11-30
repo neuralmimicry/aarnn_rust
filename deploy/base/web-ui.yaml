@@ -2,6 +2,14 @@
 # SPDX-License-Identifier: MIT
 #
 # Licensed under the MIT License. See LICENSE in the project root.
+#
+# The web UI is the only public surface. It runs with OIDC sign-in, secure
+# session cookies and the NM_PRODUCTION_CUTOVER guard, which refuses to start
+# with `none` or `local` auth (AARNN_RUST-G04). Create both Secrets before
+# applying; see docs/operations.md ("Distributed gRPC authentication"):
+#   aarnn-web-ui-oidc:  NM_OIDC_ISSUER, NM_OIDC_CLIENT_ID,
+#                       NM_OIDC_CLIENT_SECRET, NM_OIDC_REDIRECT_URI
+#   aarnn-cluster-auth: NM_ORCHESTRATOR_BEARER_TOKEN
 apiVersion: v1
 kind: Service
 metadata:
@@ -41,9 +49,42 @@ spec:
         - name: web-ui
           image: ghcr.io/neuralmimicry/aarnn_rust:main-web-ui
           command: ["./web_ui"]
-          args: ["--listen", "0.0.0.0:8080", "--orchestrator", "http://orchestrator:50051"]
+          args:
+            - "--listen"
+            - "0.0.0.0:8080"
+            - "--orchestrator"
+            - "http://orchestrator:50051"
+            - "--auth-mode"
+            - "oidc"
+            - "--session-cookie-secure"
+          env:
+            - name: NM_PRODUCTION_CUTOVER
+              value: "1"
+            - name: NM_WEB_UI_TRUSTED_PROXIES
+              value: "none"
+            - name: NM_ORCHESTRATOR_BEARER_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: aarnn-cluster-auth
+                  key: NM_ORCHESTRATOR_BEARER_TOKEN
+          envFrom:
+            - secretRef:
+                name: aarnn-web-ui-oidc
           ports:
-            - containerPort: 8080
+            - name: http
+              containerPort: 8080
+          readinessProbe:
+            httpGet:
+              path: /api/auth/mode
+              port: http
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          livenessProbe:
+            httpGet:
+              path: /api/auth/mode
+              port: http
+            initialDelaySeconds: 30
+            periodSeconds: 20
           resources:
             requests:
               cpu: "100m"
@@ -66,3 +107,6 @@ spec:
     weight: 100
   port:
     targetPort: http
+  tls:
+    termination: edge
+    insecureEdgeTerminationPolicy: Redirect
