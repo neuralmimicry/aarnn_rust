@@ -63,6 +63,8 @@ impl TestGateway {
             max_loaded_workspaces: 8,
             resume_existing_workspaces: false,
             autosave_steps: 1_000,
+            autosave_min_interval_ms: 0,
+            manifest_persist_interval_ms: 0,
             continuum: None,
             reconcile_interval_ms: 60_000,
             autoscaler_interval_ms: 60_000,

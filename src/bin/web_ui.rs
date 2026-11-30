@@ -2453,6 +2453,8 @@ async fn main() -> anyhow::Result<()> {
         ])
         .unwrap_or(true),
         autosave_steps: args.runtime_autosave_steps.max(1),
+        autosave_min_interval_ms: aarnn_rust::runtime::autosave_min_interval_ms_from_env(),
+        manifest_persist_interval_ms: aarnn_rust::runtime::manifest_persist_interval_ms_from_env(),
         continuum: aarnn_rust::runtime::ContinuumAutoscalerConfig::from_env(),
         reconcile_interval_ms: env_opt("NM_RUNTIME_RECONCILE_INTERVAL_MS")
             .and_then(|value| value.parse::<u64>().ok())

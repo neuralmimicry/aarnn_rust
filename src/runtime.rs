@@ -76,6 +76,56 @@ fn default_resume_existing_workspaces() -> bool {
     true
 }
 
+fn env_u64(name: &str) -> Option<u64> {
+    std::env::var(name)
+        .ok()
+        .and_then(|value| value.trim().parse::<u64>().ok())
+}
+
+/// Steps between full workspace snapshots (`NM_RUNTIME_AUTOSAVE_STEPS`, default 50).
+fn autosave_steps_from_env() -> u64 {
+    env_u64("NM_RUNTIME_AUTOSAVE_STEPS").unwrap_or(50).max(1)
+}
+
+/// Minimum wall time between full snapshots of one workspace
+/// (`NM_RUNTIME_AUTOSAVE_MIN_INTERVAL_SECS`, default 300). A large brain's
+/// snapshot is hundreds of MB; on shared NFS, saving it every 50 steps
+/// (about every 27 s for the production shared brain on 30 Nov 2026) kept
+/// the export saturated and starved other tenants' reads. 0 disables the
+/// time floor and keeps the step count alone.
+pub fn autosave_min_interval_ms_from_env() -> u64 {
+    env_u64("NM_RUNTIME_AUTOSAVE_MIN_INTERVAL_SECS")
+        .unwrap_or(300)
+        .saturating_mul(1000)
+}
+
+/// Minimum wall time between manifest writes on steps that do not take a
+/// snapshot (`NM_RUNTIME_MANIFEST_PERSIST_INTERVAL_MS`, default 5000). The
+/// manifest only carries progress metadata; writing and syncing it on every
+/// step is pure IO load.
+pub fn manifest_persist_interval_ms_from_env() -> u64 {
+    env_u64("NM_RUNTIME_MANIFEST_PERSIST_INTERVAL_MS").unwrap_or(5000)
+}
+
+/// Whether a step should write a full snapshot: on the step cadence, and
+/// only once the minimum interval since the last save has passed.
+fn should_autosave(
+    step: u64,
+    autosave_steps: u64,
+    last_saved_at_ms: Option<u64>,
+    min_interval_ms: u64,
+    now_ms: u64,
+) -> bool {
+    let autosave_steps = autosave_steps.max(1);
+    if autosave_steps != 1 && step % autosave_steps != 0 {
+        return false;
+    }
+    match last_saved_at_ms {
+        Some(last) if min_interval_ms > 0 => now_ms.saturating_sub(last) >= min_interval_ms,
+        _ => true,
+    }
+}
+
 fn now_ms() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -992,6 +1042,10 @@ pub struct RuntimeConfig {
     pub max_loaded_workspaces: usize,
     pub resume_existing_workspaces: bool,
     pub autosave_steps: u64,
+    /// See `autosave_min_interval_ms_from_env`.
+    pub autosave_min_interval_ms: u64,
+    /// See `manifest_persist_interval_ms_from_env`.
+    pub manifest_persist_interval_ms: u64,
     pub continuum: Option<ContinuumAutoscalerConfig>,
     pub reconcile_interval_ms: u64,
     pub autoscaler_interval_ms: u64,
@@ -1007,7 +1061,9 @@ impl Default for RuntimeConfig {
             local_worker_limit: default_worker_limit(),
             max_loaded_workspaces: max_loaded_workspaces_from_env(),
             resume_existing_workspaces: default_resume_existing_workspaces(),
-            autosave_steps: 50,
+            autosave_steps: autosave_steps_from_env(),
+            autosave_min_interval_ms: autosave_min_interval_ms_from_env(),
+            manifest_persist_interval_ms: manifest_persist_interval_ms_from_env(),
             continuum: ContinuumAutoscalerConfig::from_env(),
             reconcile_interval_ms: 1000,
             autoscaler_interval_ms: 2000,
@@ -1087,6 +1143,8 @@ struct WorkspaceHandle {
     resume_suppressed: AtomicBool,
     stepping: AtomicBool,
     avg_step_time_micros: AtomicU64,
+    /// Wall time (ms) of the last manifest write on a non-snapshot step.
+    last_manifest_persist_ms: AtomicU64,
     status_cache: RwLock<crate::engine::EngineStatus>,
     activity_cache: RwLock<crate::engine::EngineActivity>,
     /// AER input frames waiting for the scheduler, applied one per step.
@@ -1480,6 +1538,7 @@ impl RuntimeManager {
             resume_suppressed: AtomicBool::new(false),
             stepping: AtomicBool::new(false),
             avg_step_time_micros: AtomicU64::new(0),
+            last_manifest_persist_ms: AtomicU64::new(0),
             status_cache: RwLock::new(status),
             activity_cache: RwLock::new(activity),
             pending_sensory: Mutex::new(VecDeque::new()),
@@ -2376,6 +2435,8 @@ impl RuntimeManager {
             };
             let handle_for_step = handle.clone();
             let autosave_steps = self.config.autosave_steps.max(1);
+            let autosave_min_interval_ms = self.config.autosave_min_interval_ms;
+            let manifest_persist_interval_ms = self.config.manifest_persist_interval_ms;
             tokio::spawn(async move {
                 let _permit = permit;
                 let _lease = lease;
@@ -2391,8 +2452,16 @@ impl RuntimeManager {
                     let activity = engine.activity();
                     let status = engine.status();
                     handle_for_worker.record_step_time(step_started.elapsed());
-                    let should_persist =
-                        autosave_steps == 1 || status.step % autosave_steps.max(1) == 0;
+                    let last_saved_at_ms =
+                        handle_for_worker.manifest.blocking_read().last_saved_at_ms;
+                    let step_now_ms = now_ms();
+                    let should_persist = should_autosave(
+                        status.step,
+                        autosave_steps,
+                        last_saved_at_ms,
+                        autosave_min_interval_ms,
+                        step_now_ms,
+                    );
                     *handle_for_worker.status_cache.blocking_write() = status.clone();
                     *handle_for_worker.activity_cache.blocking_write() = activity;
 
@@ -2409,8 +2478,19 @@ impl RuntimeManager {
                             manifest.last_saved_at_ms = Some(now_ms());
                         }
                         persist_handle_files(&handle_for_worker, &snapshot_json, false)?;
+                        handle_for_worker
+                            .last_manifest_persist_ms
+                            .store(step_now_ms, Ordering::Relaxed);
                     } else {
-                        persist_manifest(&handle_for_worker)?;
+                        let last = handle_for_worker
+                            .last_manifest_persist_ms
+                            .load(Ordering::Relaxed);
+                        if step_now_ms.saturating_sub(last) >= manifest_persist_interval_ms {
+                            persist_manifest(&handle_for_worker)?;
+                            handle_for_worker
+                                .last_manifest_persist_ms
+                                .store(step_now_ms, Ordering::Relaxed);
+                        }
                     }
                     Ok(())
                 })
@@ -2848,6 +2928,7 @@ impl RuntimeManager {
                     resume_suppressed: AtomicBool::new(resume_suppressed),
                     stepping: AtomicBool::new(false),
                     avg_step_time_micros: AtomicU64::new(0),
+                    last_manifest_persist_ms: AtomicU64::new(0),
                     status_cache: RwLock::new(status),
                     activity_cache: RwLock::new(activity),
                     pending_sensory: Mutex::new(VecDeque::new()),
@@ -2944,6 +3025,42 @@ fn persist_handle_files(
     )?;
     persist_manifest(handle)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod autosave_cadence_tests {
+    use super::should_autosave;
+
+    #[test]
+    fn saves_only_on_the_step_cadence() {
+        assert!(!should_autosave(49, 50, None, 0, 1_000));
+        assert!(should_autosave(50, 50, None, 0, 1_000));
+        assert!(should_autosave(7, 1, None, 0, 1_000));
+    }
+
+    #[test]
+    fn honours_the_minimum_interval_since_the_last_save() {
+        // On the cadence, but only 30 s after the last save with a 300 s floor.
+        assert!(!should_autosave(
+            100,
+            50,
+            Some(1_000_000),
+            300_000,
+            1_030_000
+        ));
+        // Past the floor.
+        assert!(should_autosave(
+            150,
+            50,
+            Some(1_000_000),
+            300_000,
+            1_300_000
+        ));
+        // A floor of 0 keeps the step cadence alone.
+        assert!(should_autosave(100, 50, Some(1_000_000), 0, 1_000_001));
+        // Never saved: save on the cadence.
+        assert!(should_autosave(50, 50, None, 300_000, 5));
+    }
 }
 
 #[cfg(test)]
