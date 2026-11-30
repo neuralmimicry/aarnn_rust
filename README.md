@@ -90,6 +90,16 @@ send discovery beacons to routed LAN hosts with
 the combined Kubernetes/native membership view from the singleton orchestrator.
 See [docs/operations.md](docs/operations.md) for deployment checks.
 
+Without mTLS or a shared bearer, the gRPC listener serves only same-host
+callers. For workers on other hosts:
+- Set the same `NM_ORCHESTRATOR_BEARER_TOKEN` on the orchestrator, every
+  worker and the web UI.
+- Or, on an isolated lab network only, set `NM_INSECURE_TRUSTED_NETWORK=1`.
+
+A worker with no configured orchestrator joins only one whose beacon is signed
+with that bearer. See "Distributed gRPC authentication" in
+[docs/operations.md](docs/operations.md).
+
 ### Train a sample model artefact
 
 ```bash
