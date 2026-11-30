@@ -3365,7 +3365,9 @@ impl GASearch {
                 let mut max_inflight = 1usize;
                 let status_res = tokio::time::timeout(
                     Duration::from_secs(3),
-                    client.get_system_status(crate::distributed::proto::StatusRequest {}),
+                    client.get_system_status(crate::cluster_auth::cluster_request(
+                        crate::distributed::proto::StatusRequest {},
+                    )),
                 )
                 .await;
                 match status_res {
@@ -3486,7 +3488,9 @@ impl GASearch {
                                 };
                                 let res = tokio::time::timeout(
                                     remote_eval_timeout,
-                                    client.run_ga_evaluation(req),
+                                    client.run_ga_evaluation(crate::cluster_auth::cluster_request(
+                                        req,
+                                    )),
                                 )
                                 .await;
                                 match res {

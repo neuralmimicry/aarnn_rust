@@ -60,6 +60,9 @@ GHCR_USERNAME="${GHCR_USERNAME:-}"
 GHCR_TOKEN="${GHCR_TOKEN:-}"
 GHCR_EMAIL="${GHCR_EMAIL:-noreply@localhost}"
 GHCR_PULL_SECRET_NAME="${GHCR_PULL_SECRET_NAME:-ghcr-pull-secret}"
+# Secret holding the shared cluster bearer (NM_ORCHESTRATOR_BEARER_TOKEN) that
+# the orchestrator, nodes and web UI use for distributed gRPC calls.
+CLUSTER_AUTH_SECRET_NAME="${CLUSTER_AUTH_SECRET_NAME:-aarnn-cluster-auth}"
 ROLLOUT_TIMEOUT_SECONDS="${ROLLOUT_TIMEOUT_SECONDS:-600}"
 K3S_KUBELET_CPU_FLAGS="${K3S_KUBELET_CPU_FLAGS:---kubelet-arg=cpu-cfs-quota=false --kubelet-arg=cpu-manager-policy=none}"
 ENABLE_GPU_PASSTHROUGH="${ENABLE_GPU_PASSTHROUGH:-true}"
@@ -794,6 +797,23 @@ configure_registry_auth() {
   fi
 }
 
+# The distributed gRPC plane refuses remote callers without a cluster
+# credential (AARNN_RUST-G03). Create the shared bearer once; redeploys keep
+# it. The token is written to a private temporary file, never printed.
+ensure_cluster_auth_secret() {
+  if kubectl -n "${NAMESPACE}" get secret "${CLUSTER_AUTH_SECRET_NAME}" >/dev/null 2>&1; then
+    return 0
+  fi
+  log "Creating cluster bearer secret '${CLUSTER_AUTH_SECRET_NAME}' in namespace '${NAMESPACE}'."
+  local token_file
+  token_file="$(mktemp)"
+  chmod 600 "${token_file}"
+  od -An -N32 -tx1 /dev/urandom | tr -d ' \n' >"${token_file}"
+  kubectl -n "${NAMESPACE}" create secret generic "${CLUSTER_AUTH_SECRET_NAME}" \
+    --from-file=NM_ORCHESTRATOR_BEARER_TOKEN="${token_file}" >/dev/null
+  rm -f "${token_file}"
+}
+
 show_workload_debug() {
   log "Collecting Kubernetes workload diagnostics (namespace=${NAMESPACE})."
   kubectl -n "${NAMESPACE}" get deploy,ds,rs,pods,svc -l app=neuromorphic -o wide || true
@@ -912,6 +932,10 @@ deploy_orchestrator() {
     gpu_pod_volumes_yaml=$'      volumes:\n        - name: host-dev\n          hostPath:\n            path: /dev\n            type: Directory\n        - name: host-sys\n          hostPath:\n            path: /sys\n            type: Directory'
   fi
 
+  ensure_cluster_auth_secret
+  local cluster_auth_env_yaml
+  cluster_auth_env_yaml=$'          env:\n            - name: NM_ORCHESTRATOR_BEARER_TOKEN\n              valueFrom:\n                secretKeyRef:\n                  name: '"${CLUSTER_AUTH_SECRET_NAME}"$'\n                  key: NM_ORCHESTRATOR_BEARER_TOKEN'
+
   log "Deploying workloads to namespace '${NAMESPACE}' with orchestrator=${ORCHESTRATOR_IMAGE}, web-ui=${WEB_UI_IMAGE}, node=${NODE_IMAGE}, pinned to ${control_plane_node_name}."
   cat <<EOF | kubectl -n "${NAMESPACE}" apply -f -
 apiVersion: v1
@@ -973,6 +997,7 @@ ${pod_pull_secret_yaml}
         - name: neuromorphic
           image: ${ORCHESTRATOR_IMAGE}
           imagePullPolicy: ${orchestrator_image_pull_policy}
+${cluster_auth_env_yaml}
 ${gpu_container_security_yaml}
           command: ["/bin/sh", "-lc"]
           args:
@@ -1036,6 +1061,7 @@ ${pod_pull_secret_yaml}
         - name: web-ui
           image: ${WEB_UI_IMAGE}
           imagePullPolicy: ${web_ui_image_pull_policy}
+${cluster_auth_env_yaml}
 ${gpu_container_security_yaml}
           command: ["/bin/sh", "-lc"]
           args:
@@ -1080,6 +1106,7 @@ ${pod_pull_secret_yaml}
         - name: neuromorphic-node
           image: ${NODE_IMAGE}
           imagePullPolicy: ${node_image_pull_policy}
+${cluster_auth_env_yaml}
 ${gpu_container_security_yaml}
           command: ["/bin/sh", "-lc"]
           args:
@@ -1212,6 +1239,7 @@ delete_workloads_if_present() {
   kubectl -n "${NAMESPACE}" delete deployment/orchestrator deployment/web-ui daemonset/aarnn-node --ignore-not-found --wait=false || true
   kubectl -n "${NAMESPACE}" delete service/orchestrator service/web-ui serviceaccount/neuromorphic --ignore-not-found --wait=false || true
   kubectl -n "${NAMESPACE}" delete secret/"${GHCR_PULL_SECRET_NAME}" --ignore-not-found --wait=false || true
+  kubectl -n "${NAMESPACE}" delete secret/"${CLUSTER_AUTH_SECRET_NAME}" --ignore-not-found --wait=false || true
 }
 
 remove_remote_k3s_agent() {
