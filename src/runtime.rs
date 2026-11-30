@@ -21,7 +21,7 @@ use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::sync::{Mutex as AsyncMutex, RwLock, Semaphore, watch};
 use tokio::time::{Duration, MissedTickBehavior};
@@ -1091,6 +1091,30 @@ struct WorkspaceHandle {
     activity_cache: RwLock<crate::engine::EngineActivity>,
     /// AER input frames waiting for the scheduler, applied one per step.
     pending_sensory: Mutex<VecDeque<Vec<i8>>>,
+    /// Control operations (save, step, stop, reset, delete, ...) waiting for
+    /// the workspace lease. While non-zero the scheduler starts no new step,
+    /// so a running workspace cannot starve a control call: the scheduler
+    /// re-takes the lease every tick and could otherwise win every race
+    /// until the caller's lease timeout expires.
+    control_waiters: AtomicUsize,
+}
+
+/// Counts one control operation waiting for a workspace lease, and stops
+/// counting it when dropped, including when the waiting future is
+/// cancelled.
+struct ControlWaiter<'a>(&'a AtomicUsize);
+
+impl<'a> ControlWaiter<'a> {
+    fn new(counter: &'a AtomicUsize) -> Self {
+        counter.fetch_add(1, Ordering::SeqCst);
+        Self(counter)
+    }
+}
+
+impl Drop for ControlWaiter<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 impl WorkspaceHandle {
@@ -1483,6 +1507,7 @@ impl RuntimeManager {
             status_cache: RwLock::new(status),
             activity_cache: RwLock::new(activity),
             pending_sensory: Mutex::new(VecDeque::new()),
+            control_waiters: AtomicUsize::new(0),
         });
 
         self.persist_workspace_files(&handle, &snapshot_json, true)
@@ -2352,6 +2377,10 @@ impl RuntimeManager {
             if !handle.running.load(Ordering::SeqCst) {
                 continue;
             }
+            // A control call is waiting for the lease: let it in first.
+            if handle.control_waiters.load(Ordering::SeqCst) > 0 {
+                continue;
+            }
             if handle
                 .stepping
                 .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
@@ -2499,11 +2528,15 @@ impl RuntimeManager {
         .context("workspace lease task failed")?
     }
 
+    /// Waits for the workspace lease on behalf of a control operation. The
+    /// scheduler starts no new step while this waits ([`ControlWaiter`]), so
+    /// the wait is bounded by one in-flight step rather than by luck.
     async fn acquire_workspace_lease(
         &self,
         handle: &Arc<WorkspaceHandle>,
         timeout: Duration,
     ) -> anyhow::Result<FileLease> {
+        let _waiter = ControlWaiter::new(&handle.control_waiters);
         acquire_lease_with_timeout(
             handle.lease_path(),
             timeout,
@@ -2851,6 +2884,7 @@ impl RuntimeManager {
                     status_cache: RwLock::new(status),
                     activity_cache: RwLock::new(activity),
                     pending_sensory: Mutex::new(VecDeque::new()),
+                    control_waiters: AtomicUsize::new(0),
                 });
                 if let Some(snapshot_json) = migrated_snapshot_json {
                     let handle_for_persist = handle.clone();
@@ -2949,6 +2983,116 @@ fn persist_handle_files(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    async fn idle_runtime_with_workspace(label: &str) -> (Arc<RuntimeManager>, PathBuf) {
+        let root =
+            std::env::temp_dir().join(format!("aarnn-runtime-{label}-{:08x}", fastrand::u32(..)));
+        // The background scheduler stays idle; the tests drive
+        // `scheduler_tick` themselves.
+        let runtime = RuntimeManager::new(RuntimeConfig {
+            root_dir: root.clone(),
+            tick_interval_ms: 5,
+            initial_reconcile_delay_ms: 3_600_000,
+            resume_existing_workspaces: false,
+            autosave_steps: 1_000,
+            continuum: None,
+            reconcile_interval_ms: 3_600_000,
+            autoscaler_interval_ms: 3_600_000,
+            ..RuntimeConfig::default()
+        })
+        .await
+        .unwrap();
+        let config = crate::config::NetworkConfig {
+            num_sensory_neurons: 3,
+            num_hidden_layers: 1,
+            num_hidden_per_layer_initial: 4,
+            num_output_neurons: 2,
+            growth_enabled: false,
+            use_morphology: false,
+            ..crate::config::NetworkConfig::default()
+        };
+        runtime
+            .create_workspace(
+                "alice",
+                WorkspaceCreateRequest {
+                    workspace_id: Some("alpha".to_string()),
+                    config_json: Some(serde_json::to_string(&config).unwrap()),
+                    ..WorkspaceCreateRequest::default()
+                },
+            )
+            .await
+            .unwrap();
+        (runtime, root)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn scheduler_yields_to_a_waiting_control_call() {
+        let (runtime, root) = idle_runtime_with_workspace("control-yield").await;
+        runtime
+            .control_workspace("alice", "alpha", WorkspaceControlAction::Start)
+            .await
+            .unwrap();
+        let handle = runtime.workspace_handle("alice", "alpha").await.unwrap();
+        assert!(handle.running.load(Ordering::SeqCst));
+
+        // A control call is waiting: the scheduler must not take the lease.
+        let waiter = ControlWaiter::new(&handle.control_waiters);
+        runtime.scheduler_tick().await.unwrap();
+        assert!(
+            !handle.stepping.load(Ordering::SeqCst),
+            "the scheduler started a step while a control call waited for the lease"
+        );
+        let lease = runtime
+            .try_acquire_workspace_lease(&handle)
+            .await
+            .unwrap()
+            .expect("the lease is free for the waiting control call");
+        drop(lease);
+        drop(waiter);
+
+        // With no waiter the scheduler steps as before.
+        runtime.scheduler_tick().await.unwrap();
+        assert!(handle.stepping.load(Ordering::SeqCst));
+        runtime.shutdown().await;
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cancelled_control_wait_releases_the_scheduler() {
+        let (runtime, root) = idle_runtime_with_workspace("control-cancel").await;
+        let handle = runtime.workspace_handle("alice", "alpha").await.unwrap();
+        let held = runtime
+            .try_acquire_workspace_lease(&handle)
+            .await
+            .unwrap()
+            .expect("lease");
+        // The waiting control call is abandoned (for example, its HTTP
+        // request was dropped) while the lease is still held.
+        let abandoned = tokio::time::timeout(
+            Duration::from_millis(50),
+            runtime.acquire_workspace_lease(&handle, Duration::from_secs(30)),
+        )
+        .await;
+        assert!(abandoned.is_err(), "the lease was still held");
+        assert_eq!(handle.control_waiters.load(Ordering::SeqCst), 0);
+        drop(held);
+        // A timed-out wait is not counted either.
+        let held = runtime
+            .try_acquire_workspace_lease(&handle)
+            .await
+            .unwrap()
+            .expect("lease");
+        assert!(
+            runtime
+                .acquire_workspace_lease(&handle, Duration::from_millis(20))
+                .await
+                .is_err()
+        );
+        assert_eq!(handle.control_waiters.load(Ordering::SeqCst), 0);
+        drop(held);
+        runtime.shutdown().await;
+        let _ = std::fs::remove_dir_all(root);
+    }
 
     #[tokio::test]
     async fn queued_sensory_frames_reach_the_engine_in_order() {
