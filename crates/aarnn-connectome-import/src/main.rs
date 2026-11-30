@@ -1,0 +1,293 @@
+// SPDX-FileCopyrightText: masterkiga
+// SPDX-License-Identifier: MIT
+//
+// Licensed under the MIT License. See LICENSE in the project root.
+//! `aarnn-connectome-import`: BANC release files -> `aarnn-explorer-sparse-v1`
+//! extract, report and open-loop contract.
+
+use std::io::Write;
+use std::path::{Path, PathBuf};
+
+use aarnn_connectome_import::config::{ExtractConfig, SignRule};
+use aarnn_connectome_import::{body, closed_loop, extract, feather, suite};
+use anyhow::{Context, Result};
+use clap::{Parser, Subcommand};
+
+#[derive(Parser)]
+#[command(
+    name = "aarnn-connectome-import",
+    about = "Convert published connectome releases into the explorer's sparse interchange"
+)]
+struct Cli {
+    #[command(subcommand)]
+    cmd: Cmd,
+}
+
+#[derive(Subcommand)]
+enum Cmd {
+    /// Select a circuit from BANC metadata + edge list and write the sparse file and report.
+    Extract {
+        #[arg(long)]
+        config: PathBuf,
+        /// banc_888_meta.feather
+        #[arg(long)]
+        meta: PathBuf,
+        /// banc_888_edgelist_simple_v3.feather
+        #[arg(long)]
+        edges: PathBuf,
+        #[arg(long)]
+        out: PathBuf,
+        #[arg(long)]
+        report: PathBuf,
+        /// Ensemble override of the glutamate sign rule.
+        #[arg(long, value_parser = parse_rule)]
+        glutamate: Option<SignRule>,
+        /// Ensemble override of the count -> weight scale.
+        #[arg(long)]
+        scale: Option<f64>,
+        /// Ensemble override of the minimum synapse count (raises the
+        /// selection thresholds that are below it).
+        #[arg(long)]
+        min_count: Option<u32>,
+    },
+    /// Resolve a contract spec against an extract and write the explorer task suite.
+    Suite {
+        #[arg(long)]
+        sparse: PathBuf,
+        #[arg(long)]
+        contract: PathBuf,
+        #[arg(long)]
+        out: PathBuf,
+    },
+    /// Map an extract's motor-neuron readouts onto a body profile's leg actuators.
+    BodyMap {
+        #[arg(long)]
+        sparse: PathBuf,
+        /// Embodiment profile JSON (e.g. sim/content/embodiments/generated/drosophila_banc.json).
+        #[arg(long)]
+        profile: PathBuf,
+        #[arg(long, default_value_t = 1.0)]
+        gain: f64,
+        #[arg(long)]
+        out: PathBuf,
+    },
+    /// Build a closed-loop body profile (aarnn-closed-loop-profile-v1) for an extract.
+    Profile {
+        #[arg(long)]
+        config: PathBuf,
+        #[arg(long)]
+        sparse: PathBuf,
+        #[arg(long)]
+        body_map: PathBuf,
+        /// Base embodiment profile JSON (drosophila_banc.json).
+        #[arg(long)]
+        base: PathBuf,
+        /// The base body's MJCF (drosophila_banc.xml).
+        #[arg(long)]
+        mjcf: PathBuf,
+        #[arg(long)]
+        out: PathBuf,
+    },
+    /// Score closed-loop traces (*.trace.json in a directory) against the intact network.
+    Score {
+        #[arg(long)]
+        profile: PathBuf,
+        #[arg(long)]
+        traces: PathBuf,
+        #[arg(long)]
+        out: PathBuf,
+    },
+}
+
+fn parse_rule(s: &str) -> Result<SignRule, String> {
+    match s {
+        "excitatory" => Ok(SignRule::Excitatory),
+        "inhibitory" => Ok(SignRule::Inhibitory),
+        "exclude" => Ok(SignRule::Exclude),
+        _ => Err(format!("{s:?}: excitatory, inhibitory or exclude")),
+    }
+}
+
+fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
+    let tmp = path.with_extension("tmp");
+    let mut f = std::fs::File::create(&tmp).with_context(|| format!("create {}", tmp.display()))?;
+    f.write_all(bytes)?;
+    f.sync_all()?;
+    std::fs::rename(&tmp, path)?;
+    Ok(())
+}
+
+fn main() -> Result<()> {
+    let cli = Cli::parse();
+    match cli.cmd {
+        Cmd::Extract {
+            config,
+            meta,
+            edges,
+            out,
+            report,
+            glutamate,
+            scale,
+            min_count,
+        } => {
+            let text = std::fs::read_to_string(&config)
+                .with_context(|| format!("read {}", config.display()))?;
+            let mut cfg = ExtractConfig::parse(&text)?;
+            if let Some(g) = glutamate {
+                cfg.signs.glutamate = g;
+            }
+            if let Some(s) = scale {
+                cfg.dynamics.scale = s;
+            }
+            if let Some(m) = min_count {
+                cfg.edges.min_count = m;
+                let s = &mut cfg.selection;
+                for v in [
+                    &mut s.hidden.premotor_min_synapses,
+                    &mut s.inputs.descending_min_synapses,
+                    &mut s.inputs.sensory_min_synapses,
+                ] {
+                    *v = (*v).max(m);
+                }
+            }
+            cfg.validate()?;
+            let x = extract::run(
+                &cfg,
+                &extract::Sources {
+                    meta: &meta,
+                    edges: &edges,
+                },
+            )?;
+            let doc = serde_json::to_vec(&x.doc)?;
+            write_atomic(&out, &doc)?;
+            let mut rep = x.report;
+            rep["sparse_sha256"] = feather::sha256_file(&out)?.into();
+            rep["sparse_path"] = out.display().to_string().into();
+            write_atomic(&report, &serde_json::to_vec_pretty(&rep)?)?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "assumption_version": rep["assumption_version"],
+                    "counts": rep["counts"],
+                    "edges": rep["edges"],
+                    "excluded_neurons": rep["excluded_neurons"],
+                    "sparse": out.display().to_string(),
+                    "sparse_sha256": rep["sparse_sha256"],
+                }))?
+            );
+        }
+        Cmd::Suite {
+            sparse,
+            contract,
+            out,
+        } => {
+            let raw = std::fs::read(&sparse)?;
+            let doc: serde_json::Value = serde_json::from_slice(&raw)?;
+            let spec = suite::ContractSpec::parse(&std::fs::read_to_string(&contract)?)?;
+            let sha = feather::sha256_file(&sparse)?;
+            let (text, resolved) = suite::generate(&spec, &doc, &sha)?;
+            write_atomic(&out, text.as_bytes())?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "suite": out.display().to_string(), "tasks": resolved,
+                }))?
+            );
+        }
+        Cmd::BodyMap {
+            sparse,
+            profile,
+            gain,
+            out,
+        } => {
+            let doc: serde_json::Value = serde_json::from_slice(&std::fs::read(&sparse)?)?;
+            let prof: serde_json::Value = serde_json::from_slice(&std::fs::read(&profile)?)?;
+            let mut map = body::build(&doc, &prof, gain)?;
+            map["extract"]["sha256"] = feather::sha256_file(&sparse)?.into();
+            write_atomic(&out, &serde_json::to_vec_pretty(&map)?)?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "body_map": out.display().to_string(), "counts": map["counts"],
+                }))?
+            );
+        }
+        Cmd::Profile {
+            config,
+            sparse,
+            body_map,
+            base,
+            mjcf,
+            out,
+        } => {
+            let cfg = closed_loop::ProfileConfig::parse(&std::fs::read_to_string(&config)?)?;
+            let read = |p: &PathBuf| -> Result<serde_json::Value> {
+                Ok(serde_json::from_slice(&std::fs::read(p)?)?)
+            };
+            let mjcf_name = mjcf
+                .file_name()
+                .and_then(|n| n.to_str())
+                .context("mjcf file name")?
+                .to_string();
+            let mut p = closed_loop::build_profile(
+                &cfg,
+                &read(&sparse)?,
+                &read(&body_map)?,
+                &read(&base)?,
+                (&mjcf_name, &feather::sha256_file(&mjcf)?),
+            )?;
+            p["extract"]["sha256"] = feather::sha256_file(&sparse)?.into();
+            write_atomic(&out, &serde_json::to_vec_pretty(&p)?)?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(
+                    &serde_json::json!({"profile": out.display().to_string(), "counts": p["counts"], "conditions": p["conditions"].as_array().map(|c| c.len())})
+                )?
+            );
+        }
+        Cmd::Score {
+            profile,
+            traces,
+            out,
+        } => {
+            let p: serde_json::Value = serde_json::from_slice(&std::fs::read(&profile)?)?;
+            let tol: closed_loop::Tolerance = serde_json::from_value(p["tolerance"].clone())?;
+            let mut all: Vec<serde_json::Value> = Vec::new();
+            let mut names: Vec<PathBuf> = std::fs::read_dir(&traces)?
+                .filter_map(|e| e.ok().map(|e| e.path()))
+                .filter(|p| p.to_string_lossy().ends_with(".trace.json"))
+                .collect();
+            names.sort();
+            for n in &names {
+                all.push(serde_json::from_slice(&std::fs::read(n)?)?);
+            }
+            let mut scores = Vec::new();
+            for intact in all.iter().filter(|t| t["network"] == "intact") {
+                for other in all
+                    .iter()
+                    .filter(|t| t["condition"] == intact["condition"] && t["network"] != "intact")
+                {
+                    scores.push(closed_loop::score(intact, other, &tol)?);
+                }
+            }
+            let doc = serde_json::json!({"schema": closed_loop::SCORE_SCHEMA, "tolerance": tol, "scores": scores});
+            write_atomic(&out, &serde_json::to_vec_pretty(&doc)?)?;
+            for s in &scores {
+                println!(
+                    "{} {} readouts {}/{} mae {:.4} posture {:.4} rad nrmse {:.3} std_ratio {:.2} disp_err {:.4} equivalent {}",
+                    s["condition"].as_str().unwrap_or(""),
+                    s["network"].as_str().unwrap_or(""),
+                    s["readouts_within_tolerance"],
+                    s["readouts"],
+                    s["readout_mae"].as_f64().unwrap_or(0.0),
+                    s["front_joint_mean_abs_diff_rad"].as_f64().unwrap_or(0.0),
+                    s["front_joint_nrmse"].as_f64().unwrap_or(0.0),
+                    s["front_joint_std_ratio"].as_f64().unwrap_or(0.0),
+                    s["thorax_displacement_error_m"].as_f64().unwrap_or(0.0),
+                    s["equivalent"]
+                );
+            }
+        }
+    }
+    Ok(())
+}

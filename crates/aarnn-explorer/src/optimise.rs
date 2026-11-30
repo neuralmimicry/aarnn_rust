@@ -435,8 +435,13 @@ pub fn optimise(
         })
         .map(|n| n.id.clone())
         .collect();
+    // `gnat-group-elimination` replaces the single-ablation screen and the
+    // beam, which both cost a suite evaluation per hidden cell, for circuits
+    // of thousands of cells (connectome extracts).
+    let group = ctx.config.optimisation.method == GROUP_METHOD;
     let screen_jobs: Vec<Job> = candidates
         .iter()
+        .filter(|_| !group)
         .map(|id| {
             let mut j = ctx.job(
                 &snap_h,
@@ -472,6 +477,19 @@ pub fn optimise(
             f,
         ));
     }
+    if group {
+        // GNAT-guided order: least participation first, ties by ID.
+        importance = candidates
+            .iter()
+            .map(|id| {
+                (
+                    participation.get(id).copied().unwrap_or(0),
+                    id.clone(),
+                    vec![],
+                )
+            })
+            .collect();
+    }
     importance.sort();
     let hypotheses: Vec<String> = importance
         .iter()
@@ -484,7 +502,7 @@ pub fn optimise(
     let mut seen: BTreeSet<Vec<String>> = BTreeSet::new();
     seen.insert(start.clone());
     let mut round = 2u32;
-    while ctx.config.optimisation.allow_neuron_removal && used < budget {
+    while !group && ctx.config.optimisation.allow_neuron_removal && used < budget {
         let mut children: Vec<Vec<String>> = Vec::new();
         for state in &beam {
             for h in &hypotheses {
@@ -531,6 +549,39 @@ pub fn optimise(
         passing.sort();
         beam = passing.into_iter().take(width).map(|x| x.1).collect();
         round += 1;
+    }
+    if group && ctx.config.optimisation.allow_neuron_removal {
+        let width = ctx.config.resources.max_worker_processes.max(1) as usize;
+        let mut gs = GroupSearch::new(start.clone(), hypotheses.clone(), width);
+        while used < budget {
+            let mut proposed = gs.propose();
+            proposed.truncate(budget - used);
+            if proposed.is_empty() {
+                break;
+            }
+            let states: Vec<(Vec<String>, Vec<String>)> =
+                proposed.into_iter().map(|n| (n, vec![])).collect();
+            used += states.len();
+            let mut passed = Vec::with_capacity(states.len());
+            for ((n, _), (j, d)) in states
+                .iter()
+                .zip(ctx.run_jobs(eval_jobs(ctx, &suite, &snap_h, &snap_p, &dev, &rm, &states))?)
+            {
+                let (v, c, _) = verdict_of(&d)?;
+                passed.push(v.passed);
+                log.push(Proposal {
+                    removed_neurons: n.clone(),
+                    removed_synapses: vec![],
+                    passed: v.passed,
+                    failed_tasks: failed(&v),
+                    cost: c,
+                    round,
+                    job: j.job_id,
+                });
+            }
+            gs.accept(&passed);
+            round += 1;
+        }
     }
     // 5. Greedy synapse pass on the best neuron state.
     let best = log
@@ -726,6 +777,136 @@ pub fn optimise(
     }))
 }
 
+/// Optimisation method for circuits too large for the per-cell screen.
+pub const GROUP_METHOD: &str = "gnat-group-elimination";
+
+/// Deterministic group elimination over an ordered hypothesis list (the
+/// hidden candidates by ascending GNAT participation). Two kinds of round,
+/// each evaluating up to `width` complete removal sets in parallel:
+///
+/// - prefix rounds: a ladder of prefix sizes of the pending list, largest
+///   first (step, step/2, ..., 1). The largest passing prefix is accepted and
+///   the step grows; when every size fails, the step halves, and when the
+///   single-cell prefix fails that cell is kept and the search switches to
+///   single rounds;
+/// - single rounds: the next `width` pending cells, each removed alone on top
+///   of the accepted set. Cells that fail are kept; the passing ones move to
+///   the front of the pending list and are tried jointly by the next prefix
+///   round (they can be jointly essential).
+///
+/// Every accepted state is a complete, fully re-evaluated removal set
+/// (cumulative revalidation). A cell is kept when its removal fails on top of
+/// the removals accepted so far; later removals are never re-offered to it.
+#[derive(Debug, Clone)]
+pub struct GroupSearch {
+    pub removed: Vec<String>,
+    pub pending: Vec<String>,
+    pub kept: Vec<String>,
+    step: usize,
+    width: usize,
+    last: Vec<Proposed>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Proposed {
+    Prefix(usize),
+    Single(usize),
+}
+
+impl GroupSearch {
+    pub fn new(start: Vec<String>, order: Vec<String>, width: usize) -> Self {
+        let step = order.len().max(1);
+        GroupSearch {
+            removed: start,
+            pending: order,
+            kept: Vec::new(),
+            step,
+            width: width.max(1),
+            last: Vec::new(),
+        }
+    }
+
+    /// The removal sets to evaluate next (sorted); empty when done.
+    pub fn propose(&mut self) -> Vec<Vec<String>> {
+        self.last.clear();
+        if self.pending.is_empty() {
+            return Vec::new();
+        }
+        if self.step >= 2 {
+            let mut k = self.step.min(self.pending.len());
+            while k >= 1 && self.last.len() < self.width {
+                self.last.push(Proposed::Prefix(k));
+                if k == 1 {
+                    break;
+                }
+                k /= 2;
+            }
+        } else {
+            for i in 0..self.width.min(self.pending.len()) {
+                self.last.push(Proposed::Single(i));
+            }
+        }
+        self.last
+            .iter()
+            .map(|p| {
+                let mut s = self.removed.clone();
+                match *p {
+                    Proposed::Prefix(k) => s.extend(self.pending[..k].iter().cloned()),
+                    Proposed::Single(i) => s.push(self.pending[i].clone()),
+                }
+                s.sort();
+                s
+            })
+            .collect()
+    }
+
+    /// Record the verdicts of the last proposal, in order (a budget may
+    /// truncate them).
+    pub fn accept(&mut self, passed: &[bool]) {
+        let n = passed.len().min(self.last.len());
+        if n == 0 {
+            return;
+        }
+        let last = self.last[..n].to_vec();
+        if let Proposed::Single(_) = last[0] {
+            let (mut ok, mut keep) = (Vec::new(), Vec::new());
+            for (p, &pass) in last.iter().zip(passed) {
+                if let Proposed::Single(i) = *p {
+                    if pass { &mut ok } else { &mut keep }.push(self.pending[i].clone());
+                }
+            }
+            let rest = self.pending.split_off(n);
+            self.kept.extend(keep);
+            self.step = ok.len().max(1);
+            self.pending = ok;
+            self.pending.extend(rest);
+            if self.step == 1 && passed.iter().any(|&p| p) {
+                // One passing single: its state is already verified.
+                self.removed.push(self.pending.remove(0));
+                self.removed.sort();
+            }
+            return;
+        }
+        if let Some(i) = passed[..n].iter().position(|&p| p) {
+            let Proposed::Prefix(k) = last[i] else {
+                return;
+            };
+            self.removed.extend(self.pending.drain(..k));
+            self.removed.sort();
+            self.step = if i == 0 { 2 * k } else { k };
+        } else {
+            match last[n - 1] {
+                Proposed::Prefix(1) => {
+                    self.kept.push(self.pending.remove(0));
+                    self.step = 1;
+                }
+                Proposed::Prefix(k) => self.step = (k / 2).max(1),
+                Proposed::Single(_) => {}
+            }
+        }
+    }
+}
+
 /// Hidden cells the configuration declares out of the contract's scope
 /// (`optimisation.protect_cell_types` prefixes, `protect_neurons` IDs).
 pub fn declared_protection(
@@ -875,6 +1056,71 @@ mod tests {
             round: 0,
             job: String::new(),
         }
+    }
+
+    fn run_group(
+        order: &[String],
+        width: usize,
+        passes: impl Fn(&[String]) -> bool,
+    ) -> (GroupSearch, usize) {
+        let mut gs = GroupSearch::new(vec![], order.to_vec(), width);
+        let mut evals = 0;
+        for _ in 0..10_000 {
+            let states = gs.propose();
+            if states.is_empty() {
+                return (gs, evals);
+            }
+            evals += states.len();
+            let verdicts: Vec<bool> = states.iter().map(|s| passes(s)).collect();
+            gs.accept(&verdicts);
+        }
+        panic!("group search did not terminate");
+    }
+
+    #[test]
+    fn group_search_removes_every_dispensable_cell_with_few_rounds() {
+        // Oracle: a removal set passes iff it contains no essential cell
+        // and not both members of a jointly essential pair.
+        let order: Vec<String> = (0..200).map(|i| format!("c{i:03}")).collect();
+        let essential = ["c050", "c120", "c121", "c199"];
+        let pair = ("c010", "c011");
+        let passes = |s: &[String]| {
+            !s.iter().any(|x| essential.contains(&x.as_str()))
+                && !(s.iter().any(|x| x == pair.0) && s.iter().any(|x| x == pair.1))
+        };
+        let (gs, evals) = run_group(&order, 8, passes);
+        assert!(passes(&gs.removed), "the accepted state passes");
+        // Every cell is decided; only the essential ones and one of the pair stay.
+        assert_eq!(gs.removed.len() + gs.kept.len(), order.len());
+        let mut kept = gs.kept.clone();
+        kept.sort();
+        assert_eq!(kept, vec!["c011", "c050", "c120", "c121", "c199"]);
+        assert!(evals < 200, "fewer evaluations than one per cell: {evals}");
+    }
+
+    #[test]
+    fn group_search_single_rounds_handle_a_mostly_essential_tail() {
+        // The first 100 cells are dispensable, the last 100 essential: the
+        // tail is decided `width` cells per round, not one.
+        let order: Vec<String> = (0..200).map(|i| format!("c{i:03}")).collect();
+        let passes = |s: &[String]| s.iter().all(|x| x.as_str() < "c100");
+        let (gs, evals) = run_group(&order, 10, passes);
+        assert_eq!(gs.removed.len(), 100);
+        assert_eq!(gs.kept.len(), 100);
+        assert!(evals < 200, "{evals} evaluations");
+    }
+
+    #[test]
+    fn group_search_first_ladder_halves_and_is_bounded_by_width() {
+        let order: Vec<String> = (0..100).map(|i| format!("c{i}")).collect();
+        let mut gs = GroupSearch::new(vec!["inert".into()], order, 4);
+        let states = gs.propose();
+        let sizes: Vec<usize> = states.iter().map(|s| s.len() - 1).collect();
+        assert_eq!(sizes, vec![100, 50, 25, 12]);
+        assert!(states.iter().all(|s| s.contains(&"inert".to_string())));
+        // Truncated verdicts (budget) are accepted without panicking.
+        gs.accept(&[false]);
+        assert!(gs.removed.len() == 1 && gs.kept.is_empty());
     }
 
     #[test]

@@ -370,7 +370,11 @@ impl ExplorerConfig {
         one_of(
             "optimisation.method",
             &o.method,
-            &["deterministic-greedy", "deterministic-beam"],
+            &[
+                "deterministic-greedy",
+                "deterministic-beam",
+                crate::optimise::GROUP_METHOD,
+            ],
         )?;
         if o.proposal_budget == 0 || o.beam_width == 0 {
             return invalid("optimisation: proposal_budget and beam_width must be >= 1");

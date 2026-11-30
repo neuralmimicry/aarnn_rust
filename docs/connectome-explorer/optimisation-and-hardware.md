@@ -24,6 +24,15 @@
    - Under a resilience profile, candidates are checked in that order and the first that passes the single-fault claim is selected.
    - Selection is locked before validation.
 
+**Group elimination** (`method = "gnat-group-elimination"`). This method is for circuits of thousands of cells, where steps 4 and 5 would cost one suite evaluation per cell. It replaces both steps:
+
+- candidates are ordered by ascending GNAT participation;
+- each round evaluates up to `max_worker_processes` complete removal sets in parallel;
+- prefix rounds try a ladder of prefix sizes of the pending list (step, step/2, ..., 1) and accept the largest that passes;
+- single rounds remove the next cells one at a time on top of the accepted set; a cell that fails is kept, and the ones that pass are then tried jointly.
+
+Every accepted state is fully re-evaluated, as in the beam. First use: the BANC T1 leg extract, where 1552 of 1632 premotor neurons were removed in 315 proposals (banc-leg-extract.md).
+
 Every proposal is logged in the optimisation report: removals, pass/fail, failed tasks, cost and job. The search may find no acceptable reduction. It never relaxes requirements to produce a smaller brain.
 
 ## Masks versus physical reduction

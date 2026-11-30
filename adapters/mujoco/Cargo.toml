@@ -37,3 +37,14 @@ required-features = ["native"]
 name = "aarnn-physics-service"
 path = "src/service.rs"
 required-features = ["service"]
+
+# Closed-loop connectome benchmark (examples/banc_closed_loop.rs): the
+# explorer's executor drives the native body. Example-only, so the adapter
+# itself keeps no dependency on the AARNN runtime.
+[dev-dependencies]
+aarnn-explorer = { path = "../../crates/aarnn-explorer" }
+fastrand = "2"
+
+[[example]]
+name = "banc_closed_loop"
+required-features = ["native"]

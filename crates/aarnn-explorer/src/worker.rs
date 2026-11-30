@@ -107,7 +107,9 @@ pub fn prepare(job: &Job) -> Result<(Topology, Value, Value)> {
             crate::lesion::lower(&topo, &snap, &job.lower_neurons, &job.lower_synapses, &prot)?;
         (s, serde_json::to_value(m)?)
     };
-    let meta = serde_json::json!({"applied": applied, "mapping": mapping});
+    let meta = serde_json::json!({"applied": applied, "mapping": mapping,
+        "runner_env": {"NM_REALTIME_IPC": std::env::var("NM_REALTIME_IPC").ok(),
+            "NM_POINT_RECONSTRUCTION_MAX_CONNECTIONS": std::env::var("NM_POINT_RECONSTRUCTION_MAX_CONNECTIONS").ok()}});
     Ok((topo, snap, meta))
 }
 
@@ -310,6 +312,13 @@ pub fn spawn_cancellable(
         "LD_LIBRARY_PATH",
         "XDG_RUNTIME_DIR",
         "DBUS_SESSION_BUS_ADDRESS",
+        // Runner maintenance policy: skips the import morphology rebuild and
+        // periodic maintenance that compiled explorer networks never use
+        // (output digests unchanged; banc-leg-extract.md), and the budget of
+        // the point-only anatomy reconstruction (display/export only; O(n^2)
+        // in connections). Recorded in each job result's meta.
+        "NM_REALTIME_IPC",
+        "NM_POINT_RECONSTRUCTION_MAX_CONNECTIONS",
     ] {
         if let Ok(v) = std::env::var(k) {
             cmd.env(k, v);
