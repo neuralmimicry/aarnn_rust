@@ -31,6 +31,7 @@ mod causal_transport;
 mod checkpoint_transfer;
 #[cfg(feature = "opencl")]
 mod cl_compute;
+mod cluster_auth;
 mod cluster_snapshot;
 mod config;
 mod consistent_cut;
@@ -5171,6 +5172,19 @@ async fn start_distributed(args: &Cli) -> anyhow::Result<crate::distributed::Dis
         crate::management::configured_grpc_server_tls().map_err(|error| anyhow::anyhow!(error))?;
     crate::distributed::validate_live_causal_transport_config(&node_id)
         .map_err(|error| anyhow::anyhow!(error))?;
+    // AARNN_RUST-G03: remote DistributedNeuromorphic callers need mTLS or the
+    // shared cluster bearer; with neither, only same-host callers are served
+    // unless NM_INSECURE_TRUSTED_NETWORK=1. See `cluster_auth`.
+    let cluster_auth = std::sync::Arc::new(crate::cluster_auth::ClusterAuthPolicy::from_env(
+        grpc_tls.is_some(),
+    ));
+    match cluster_auth.mode() {
+        crate::cluster_auth::ClusterAuthMode::InsecureTrustedNetwork
+        | crate::cluster_auth::ClusterAuthMode::LoopbackOnly => {
+            nm_err!("[warn] {}", cluster_auth.describe())
+        }
+        _ => nm_log!("[info] {}", cluster_auth.describe()),
+    }
     let checkpoint_transfer_service =
         crate::checkpoint_transfer::StableCheckpointTransferService::from_env(node_id.clone())
             .map_err(|error| anyhow::anyhow!(error))?;
@@ -5203,11 +5217,12 @@ async fn start_distributed(args: &Cli) -> anyhow::Result<crate::distributed::Dis
                     }
                 };
                 let server = builder
-                    .add_service(
+                    .add_service(crate::cluster_auth::ClusterAuthService::new(
                         DistributedNeuromorphicServer::new(node_clone.clone())
                             .max_decoding_message_size(grpc_max_msg_bytes)
                             .max_encoding_message_size(grpc_max_msg_bytes),
-                    )
+                        cluster_auth.clone(),
+                    ))
                     .add_service(
                         CausalDataPlaneServer::new(node_clone.clone())
                             .max_decoding_message_size(grpc_max_msg_bytes)
@@ -5239,11 +5254,12 @@ async fn start_distributed(args: &Cli) -> anyhow::Result<crate::distributed::Dis
                     None => Server::builder(),
                 };
                 let server = builder
-                    .add_service(
+                    .add_service(crate::cluster_auth::ClusterAuthService::new(
                         DistributedNeuromorphicServer::new(node_clone.clone())
                             .max_decoding_message_size(grpc_max_msg_bytes)
                             .max_encoding_message_size(grpc_max_msg_bytes),
-                    )
+                        cluster_auth.clone(),
+                    ))
                     .add_service(
                         CausalDataPlaneServer::new(node_clone.clone())
                             .max_decoding_message_size(grpc_max_msg_bytes)
@@ -5260,11 +5276,12 @@ async fn start_distributed(args: &Cli) -> anyhow::Result<crate::distributed::Dis
             #[cfg(not(feature = "management_v1"))]
             let result = {
                 let server = Server::builder()
-                    .add_service(
+                    .add_service(crate::cluster_auth::ClusterAuthService::new(
                         DistributedNeuromorphicServer::new(node_clone.clone())
                             .max_decoding_message_size(grpc_max_msg_bytes)
                             .max_encoding_message_size(grpc_max_msg_bytes),
-                    )
+                        cluster_auth.clone(),
+                    ))
                     .add_service(
                         CausalDataPlaneServer::new(node_clone.clone())
                             .max_decoding_message_size(grpc_max_msg_bytes)
@@ -5362,7 +5379,7 @@ async fn start_distributed(args: &Cli) -> anyhow::Result<crate::distributed::Dis
                     value.trim().to_ascii_lowercase().as_str(),
                     "1" | "true" | "yes" | "on"
                 )
-            });
+            }) || crate::cluster_auth::insecure_trusted_network();
         let mut shutdown_rx_node = shutdown_rx.clone();
 
         tokio::spawn(async move {
@@ -5441,25 +5458,18 @@ async fn start_distributed(args: &Cli) -> anyhow::Result<crate::distributed::Dis
                 }
 
                 if connected.is_none() {
+                    // Only admissible beacons are returned: a configured
+                    // endpoint, or a beacon signed with this node's cluster
+                    // bearer when none is configured (AARNN_RUST-G03).
                     match tokio::time::timeout(
                         discovery_window,
-                        DistributedNode::discover_orchestrator(),
+                        DistributedNode::discover_orchestrator(
+                            &configured_endpoints,
+                            accept_unlisted_discovery,
+                        ),
                     )
                     .await
                     {
-                        Ok(Ok(discovered))
-                            if !crate::distributed::discovered_orchestrator_admissible(
-                                &configured_endpoints,
-                                &discovered,
-                                accept_unlisted_discovery,
-                            ) =>
-                        {
-                            nm_err!(
-                                "[warn] Ignoring discovered orchestrator {} because it is not one of the configured endpoints {:?} (set NM_DISCOVERY_ACCEPT_UNLISTED=1 to allow)",
-                                discovered,
-                                configured_endpoints
-                            );
-                        }
                         Ok(Ok(discovered)) => {
                             let discovered = normalize_runtime_url(&discovered);
                             if !orchestrator_endpoints.contains(&discovered) {
