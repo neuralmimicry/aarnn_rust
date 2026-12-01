@@ -42,6 +42,12 @@ struct GatewayOptions {
     default_orchestrator: Option<String>,
     allowed_orchestrators: Vec<String>,
     tenancy: bool,
+    /// Service accounts allowed to use the simulation ingress.
+    simulation_principals: Vec<String>,
+    /// Configured `(principal, brain)` peripheral input grants.
+    peripheral_grants: Vec<(String, String)>,
+    /// Mirror hold in milliseconds; `None` keeps the 3 s production default.
+    mirror_hold_ms: Option<u64>,
 }
 
 /// A web UI gateway served from [`build_app`] on `127.0.0.1:<ephemeral>`.
@@ -114,13 +120,16 @@ impl TestGateway {
             runtime,
             management: None,
             peripheral_sessions: Arc::new(StdMutex::new(PeripheralSessionRegistry::default())),
-            configured_peripheral_input_grants: HashSet::new(),
-            simulation_ingress_principals: HashSet::new(),
+            configured_peripheral_input_grants: options.peripheral_grants.iter().cloned().collect(),
+            simulation_ingress_principals: options.simulation_principals.iter().cloned().collect(),
             migration_journals: Arc::new(StdMutex::new(BTreeMap::new())),
             chain: None,
             token_pricing: TokenPricing::from_env(),
             commerce: CommerceConfig::default(),
             llm_output_vocab: Arc::new(RwLock::new(DynamicOutputDecoder::default())),
+            llm_mirror_activity: Arc::new(MirrorActivity::new(Duration::from_millis(
+                options.mirror_hold_ms.unwrap_or(3_000),
+            ))),
             fpv_job_root: root.0.join("fpv-jobs"),
             tenancy,
         });
@@ -150,8 +159,12 @@ impl TestGateway {
     /// default for a signed-in account (`request`: may ask for access, may
     /// not observe, use or control anything).
     async fn session(&self, username: &str, level: Option<&str>) -> String {
+        self.session_with_role(username, "user", level).await
+    }
+
+    async fn session_with_role(&self, username: &str, role: &str, level: Option<&str>) -> String {
         let raw = level.map(|level| json!({ "aarnn": { "access_level": level } }));
-        let service_access = resolve_service_access(raw.as_ref(), true, "user", &[], false, &[]);
+        let service_access = resolve_service_access(raw.as_ref(), true, role, &[], false, &[]);
         let session_id = format!("test-session-{username}-{:08x}", fastrand::u32(..));
         self.state
             .session_store
@@ -164,7 +177,7 @@ impl TestGateway {
                     // session, so no local-mode grant override applies.
                     access_token: Some(format!("test-token-{username}")),
                     identity: SessionIdentityRecord {
-                        role: Some("user".to_string()),
+                        role: Some(role.to_string()),
                         groups: Vec::new(),
                         email: None,
                         active_team: None,
@@ -749,5 +762,96 @@ async fn tenancy_scopes_cluster_routes_to_the_callers_own_networks() {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     assert!(orchestrator.connections() > before);
+    gateway.state.runtime.shutdown().await;
+}
+
+/// A mirrored LLM exchange has priority over embodied exploration: while
+/// one is in flight, and for the hold after it, the simulation ingress
+/// answers 202 `deferred` without dialling the orchestrator. Authorization
+/// still comes first, and the robot is admitted again once the hold ends.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn simulation_ingress_defers_while_a_mirrored_exchange_holds_the_network() {
+    let orchestrator = ConnectionCounter::start().await;
+    let gateway = TestGateway::start(GatewayOptions {
+        default_orchestrator: Some(orchestrator.addr.clone()),
+        simulation_principals: vec!["webots".to_string()],
+        peripheral_grants: vec![("webots".to_string(), "shared-snn".to_string())],
+        mirror_hold_ms: Some(150),
+        ..GatewayOptions::default()
+    })
+    .await;
+    let webots = gateway
+        .session_with_role("webots", "service_account", Some(SERVICE_ACCESS_USE))
+        .await;
+    let frame = |network_id: &str, step: i64| {
+        json!({
+            "network_id": network_id,
+            "session_id": "webots-AARNN_NETWORK_SHARED_SNN",
+            "step_index": step,
+            "time_ms": 1000.0,
+            "dt_ms": 32.0,
+            "aer_base": 0,
+            "spike_indices": [1, 4, 9],
+        })
+    };
+
+    let exchange = gateway.state.llm_mirror_activity.begin("shared-snn");
+    let (status, body) = gateway
+        .send(
+            &Method::POST,
+            "/api/simulation/aer/inject",
+            Some(&webots),
+            Some(frame("shared-snn", 10)),
+        )
+        .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    assert_eq!(body["status"], "deferred");
+    assert_eq!(body["reason"], "llm_mirror_active");
+    assert!(body["retry_after_ms"].as_u64().unwrap() > 0, "{body}");
+    assert_eq!(body["llm_mirror"]["in_flight"], 1);
+
+    // No grant for this brain: refused before the mirror state is consulted.
+    let _other = gateway.state.llm_mirror_activity.begin("ungranted");
+    let (status, body) = gateway
+        .send(
+            &Method::POST,
+            "/api/simulation/aer/inject",
+            Some(&webots),
+            Some(frame("ungranted", 11)),
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+
+    // Just after the exchange ends the hold still applies.
+    drop(exchange);
+    let (status, body) = gateway
+        .send(
+            &Method::POST,
+            "/api/simulation/aer/inject",
+            Some(&webots),
+            Some(frame("shared-snn", 12)),
+        )
+        .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    assert_eq!(body["llm_mirror"]["in_flight"], 0);
+    assert_eq!(
+        orchestrator.connections(),
+        0,
+        "deferred frames never reach the orchestrator"
+    );
+
+    // After the hold the frame goes on to the orchestrator again.
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    let (status, body) = gateway
+        .send(
+            &Method::POST,
+            "/api/simulation/aer/inject",
+            Some(&webots),
+            Some(frame("shared-snn", 13)),
+        )
+        .await;
+    assert_ne!(status, StatusCode::ACCEPTED, "{body}");
+    assert_ne!(body["status"], "deferred", "{body}");
+    assert!(orchestrator.wait_for_connection().await);
     gateway.state.runtime.shutdown().await;
 }
