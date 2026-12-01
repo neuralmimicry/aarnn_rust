@@ -20,8 +20,8 @@
 #![cfg(feature = "opencl")]
 
 use crate::aarnn::plasticity::{
-    ShortTermPlasticityParams, ShortTermPlasticityState, release_draw, release_probability,
-    stp_step,
+    ShortTermPlasticityParams, ShortTermPlasticityState, apply_weight_delta, release_draw,
+    release_probability, stp_step,
 };
 use crate::config::{IzhikevichParams, LIFParams};
 use crate::gpu_api::{
@@ -468,6 +468,13 @@ pub struct OpenCLManager {
 }
 
 const PROGRAM_SOURCE: &str = r#"
+// Rust's f64::clamp keeps NaN; OpenCL fmin/fmax would replace it with a
+// bound. The membrane kernels use this helper wherever the CPU reference in
+// neuron_kernels.rs calls clamp on a value that may be non-finite.
+inline double clamp_rs(double x, double lo, double hi) {
+    return isnan(x) ? x : fmin(fmax(x, lo), hi);
+}
+
 // LIF neuron step kernel
 kernel void lif_step(
     global double* v,
@@ -516,40 +523,49 @@ kernel void izh_step(
     size_t id = get_global_id(0);
     double rest_v = isfinite(membrane_reset_potential_c) ? membrane_reset_potential_c : -65.0;
     double rest_u = recovery_sensitivity_b * rest_v;
-    double cv = v[id];
-    double cu = u[id];
-    if (!isfinite(cv) || !isfinite(cu)) {
-        cv = rest_v;
-        cu = rest_u;
-    }
     double v_min = fmin(rest_v - 120.0, -150.0);
     double v_max = fmax(v_th + 80.0, 40.0);
     double u_min = fmin(rest_u - 400.0, -600.0);
     double u_max = fmax(rest_u + 400.0, 600.0);
-    cv = fmin(fmax(cv, v_min), v_max);
-    cu = fmin(fmax(cu, u_min), u_max);
+    double nv = v[id];
+    double nu = u[id];
+    // Mirrors neuron_kernels::integrate exactly: a non-finite pre-state is
+    // replaced by rest and advanced by one sub-step only, and an unstable
+    // transition never fires.
+    int unstable = 0;
+    if (!isfinite(nv) || !isfinite(nu)) {
+        nv = rest_v;
+        nu = rest_u;
+        unstable = 1;
+    } else {
+        nv = fmin(fmax(nv, v_min), v_max);
+        nu = fmin(fmax(nu, u_min), u_max);
+    }
     double current = isfinite(i_total[id]) ? i_total[id] : 0.0;
     int n = (dt > 0.0 && isfinite(dt)) ? (int)ceil(dt / 0.5) : 1;
     n = n < 1 ? 1 : (n > 64 ? 64 : n);
     double h = dt / (double)n;
-    double nv = cv;
-    double nu = cu;
-    bool fired = false;
+    int crossed = 0;
     for (int k = 0; k < n; ++k) {
         double tv = nv + h * (0.04 * nv * nv + 5.0 * nv + 140.0 - nu + current);
         double tu = nu + h * (recovery_time_constant_a * (recovery_sensitivity_b * tv - nu));
         if (!isfinite(tv) || !isfinite(tu)) {
             nv = rest_v;
             nu = rest_u;
+            unstable = 1;
+        } else {
+            nv = fmin(fmax(tv, v_min), v_max);
+            nu = fmin(fmax(tu, u_min), u_max);
+        }
+        if (unstable != 0) {
             break;
         }
-        nv = fmin(fmax(tv, v_min), v_max);
-        nu = fmin(fmax(tu, u_min), u_max);
         if (nv >= v_th) {
-            fired = true;
+            crossed = 1;
             break;
         }
     }
+    int fired = unstable == 0 && crossed != 0;
     if (fired) {
         v[id] = membrane_reset_potential_c;
         u[id] = nu + recovery_increment_d;
@@ -603,35 +619,45 @@ kernel void aarnn_step(
     double v_max = fmax(v_th + 80.0, 40.0);
     double u_min = fmin(rest_u - 400.0, -600.0);
     double u_max = fmax(rest_u + 400.0, 600.0);
-    cv = fmin(fmax(cv, v_min), v_max);
-    cu = fmin(fmax(cu, u_min), u_max);
-    double current = isfinite(i_total[id]) ? i_total[id] : 0.0;
+    if (unstable == 0) {
+        cv = fmin(fmax(cv, v_min), v_max);
+        cu = fmin(fmax(cu, u_min), u_max);
+    }
     double input_threshold = threshold_offset[id];
     double effective_threshold = 0.0;
     if (adaptive_threshold_enabled != 0) {
-        effective_threshold = fmin(fmax(input_threshold, threshold_min), threshold_max);
+        effective_threshold = clamp_rs(input_threshold, threshold_min, threshold_max);
     }
     // Same sub-stepped Euler scheme as neuron_kernels::izh_transition:
     // h <= 0.5 ms, stop at the spike-peak crossing; the adaptive threshold
-    // is a subtractive adaptation current.
-    double drive = current - effective_threshold;
+    // is a subtractive adaptation current. The CPU sanitises the combined
+    // drive, so a non-finite current or offset yields zero drive.
+    double drive = i_total[id] - effective_threshold;
+    if (!isfinite(drive)) {
+        drive = 0.0;
+    }
     int n = (dt > 0.0 && isfinite(dt)) ? (int)ceil(dt / 0.5) : 1;
     n = n < 1 ? 1 : (n > 64 ? 64 : n);
     double h = dt / (double)n;
     double nv = cv;
     double nu = cu;
     int crossed = 0;
-    for (int k = 0; k < n && unstable == 0; ++k) {
+    // A non-finite pre-state is replaced by rest and advanced by one
+    // sub-step before the loop stops, exactly as the CPU reference does.
+    for (int k = 0; k < n; ++k) {
         double tv = nv + h * (0.04 * nv * nv + 5.0 * nv + 140.0 - nu + drive);
         double tu = nu + h * (recovery_time_constant_a * (recovery_sensitivity_b * tv - nu));
         if (!isfinite(tv) || !isfinite(tu)) {
             nv = rest_v;
             nu = rest_u;
             unstable = 1;
+        } else {
+            nv = fmin(fmax(tv, v_min), v_max);
+            nu = fmin(fmax(tu, u_min), u_max);
+        }
+        if (unstable != 0) {
             break;
         }
-        nv = fmin(fmax(tv, v_min), v_max);
-        nu = fmin(fmax(tu, u_min), u_max);
         if (nv >= v_th) {
             crossed = 1;
             break;
@@ -652,7 +678,7 @@ kernel void aarnn_step(
     }
     if (adaptive_threshold_enabled != 0) {
         threshold_offset[id] = fired != 0
-            ? fmin(fmax(input_threshold + threshold_increment, threshold_min), threshold_max)
+            ? clamp_rs(input_threshold + threshold_increment, threshold_min, threshold_max)
             : effective_threshold;
     } else {
         threshold_offset[id] = 0.0;
@@ -1175,6 +1201,69 @@ extern "C" __global__ void lif_step(
     }
 }
 
+// Sub-stepped Izhikevich integration shared by izh_step and aarnn_step.
+// Mirrors neuron_kernels::integrate: h <= 0.5 ms, at most 64 sub-steps; a
+// non-finite pre-state is replaced by rest and advanced by one sub-step;
+// integration stops at the first sub-step that is unstable or reaches the
+// spike peak. Returns crossed; *unstable reports a reset.
+__device__ __forceinline__ int izh_integrate(
+    double* v,
+    double* u,
+    double drive,
+    const double dt,
+    const double a,
+    const double b,
+    const double rest_v,
+    const double rest_u,
+    const double v_th,
+    int* unstable
+) {
+    double v_min = fmin(rest_v - 120.0, -150.0);
+    double v_max = fmax(v_th + 80.0, 40.0);
+    double u_min = fmin(rest_u - 400.0, -600.0);
+    double u_max = fmax(rest_u + 400.0, 600.0);
+    double nv = *v;
+    double nu = *u;
+    *unstable = 0;
+    if (!isfinite(nv) || !isfinite(nu)) {
+        nv = rest_v;
+        nu = rest_u;
+        *unstable = 1;
+    } else {
+        nv = clampd(nv, v_min, v_max);
+        nu = clampd(nu, u_min, u_max);
+    }
+    if (!isfinite(drive)) {
+        drive = 0.0;
+    }
+    int n = (dt > 0.0 && isfinite(dt)) ? (int)ceil(dt / 0.5) : 1;
+    n = n < 1 ? 1 : (n > 64 ? 64 : n);
+    double h = dt / (double)n;
+    int crossed = 0;
+    for (int k = 0; k < n; ++k) {
+        double tv = nv + h * (0.04 * nv * nv + 5.0 * nv + 140.0 - nu + drive);
+        double tu = nu + h * (a * (b * tv - nu));
+        if (!isfinite(tv) || !isfinite(tu)) {
+            nv = rest_v;
+            nu = rest_u;
+            *unstable = 1;
+        } else {
+            nv = clampd(tv, v_min, v_max);
+            nu = clampd(tu, u_min, u_max);
+        }
+        if (*unstable != 0) {
+            break;
+        }
+        if (nv >= v_th) {
+            crossed = 1;
+            break;
+        }
+    }
+    *v = nv;
+    *u = nu;
+    return crossed;
+}
+
 extern "C" __global__ void izh_step(
     double* v,
     double* u,
@@ -1192,28 +1281,12 @@ extern "C" __global__ void izh_step(
     if ((int)id >= n_neurons) return;
     double rest_v = isfinite(membrane_reset_potential_c) ? membrane_reset_potential_c : -65.0;
     double rest_u = recovery_sensitivity_b * rest_v;
-    double cv = v[id];
-    double cu = u[id];
-    if (!isfinite(cv) || !isfinite(cu)) {
-        cv = rest_v;
-        cu = rest_u;
-    }
-    double v_min = fmin(rest_v - 120.0, -150.0);
-    double v_max = fmax(v_th + 80.0, 40.0);
-    double u_min = fmin(rest_u - 400.0, -600.0);
-    double u_max = fmax(rest_u + 400.0, 600.0);
-    cv = clampd(cv, v_min, v_max);
-    cu = clampd(cu, u_min, u_max);
-    double current = isfinite(i_total[id]) ? i_total[id] : 0.0;
-    double nv = cv + dt * (0.04 * cv * cv + 5.0 * cv + 140.0 - cu + current);
-    double nu = cu + dt * (recovery_time_constant_a * (recovery_sensitivity_b * nv - cu));
-    if (!isfinite(nv) || !isfinite(nu)) {
-        nv = rest_v;
-        nu = rest_u;
-    }
-    nv = clampd(nv, v_min, v_max);
-    nu = clampd(nu, u_min, u_max);
-    int fired = nv >= v_th;
+    double nv = v[id];
+    double nu = u[id];
+    int unstable = 0;
+    int crossed = izh_integrate(&nv, &nu, i_total[id], dt, recovery_time_constant_a,
+                                recovery_sensitivity_b, rest_v, rest_u, v_th, &unstable);
+    int fired = unstable == 0 && crossed != 0;
     if (fired) {
         v[id] = membrane_reset_potential_c;
         u[id] = nu + recovery_increment_d;
@@ -1225,6 +1298,9 @@ extern "C" __global__ void izh_step(
     }
 }
 
+// Full deterministic AARNN membrane transition; see the OpenCL aarnn_step and
+// neuron_kernels::izh_transition. The adaptive threshold is a subtractive
+// adaptation current, and a refractory-blocked crossing still resets v.
 extern "C" __global__ void aarnn_step(
     double* v,
     double* u,
@@ -1250,40 +1326,25 @@ extern "C" __global__ void aarnn_step(
     if ((int)id >= n_neurons) return;
     double rest_v = isfinite(membrane_reset_potential_c) ? membrane_reset_potential_c : -65.0;
     double rest_u = recovery_sensitivity_b * rest_v;
-    double cv = v[id];
-    double cu = u[id];
-    int unstable = 0;
-    if (!isfinite(cv) || !isfinite(cu)) {
-        cv = rest_v;
-        cu = rest_u;
-        unstable = 1;
-    }
-    double v_min = fmin(rest_v - 120.0, -150.0);
-    double v_max = fmax(v_th + 80.0, 40.0);
-    double u_min = fmin(rest_u - 400.0, -600.0);
-    double u_max = fmax(rest_u + 400.0, 600.0);
-    cv = clampd(cv, v_min, v_max);
-    cu = clampd(cu, u_min, u_max);
-    double current = isfinite(i_total[id]) ? i_total[id] : 0.0;
-    double nv = cv + dt * (0.04 * cv * cv + 5.0 * cv + 140.0 - cu + current);
-    double nu = cu + dt * (recovery_time_constant_a * (recovery_sensitivity_b * nv - cu));
-    if (!isfinite(nv) || !isfinite(nu)) {
-        nv = rest_v;
-        nu = rest_u;
-        unstable = 1;
-    }
-    nv = clampd(nv, v_min, v_max);
-    nu = clampd(nu, u_min, u_max);
     double input_threshold = threshold_offset[id];
     double effective_threshold = adaptive_threshold_enabled != 0
         ? clampd(input_threshold, threshold_min, threshold_max)
         : 0.0;
+    double nv = v[id];
+    double nu = u[id];
+    int unstable = 0;
+    int crossed = izh_integrate(&nv, &nu, i_total[id] - effective_threshold, dt,
+                                recovery_time_constant_a, recovery_sensitivity_b,
+                                rest_v, rest_u, v_th, &unstable);
     int old_refr = refr[id];
     int blocked = refractory_enabled != 0 && old_refr > 0;
-    int fired = unstable == 0 && blocked == 0 && nv >= (v_th + effective_threshold);
+    int fired = unstable == 0 && blocked == 0 && crossed != 0;
     if (fired != 0) {
         v[id] = membrane_reset_potential_c;
         u[id] = nu + recovery_increment_d;
+    } else if (crossed != 0) {
+        v[id] = membrane_reset_potential_c;
+        u[id] = nu;
     } else {
         v[id] = nv;
         u[id] = nu;
@@ -1678,7 +1739,21 @@ extern "C" __global__ void plasticity_update(
     if (rule == 0) dw = eta * (post * x_pre[i] - pre * x_post[j]);
     else if (rule == 1) dw = eta * post * pre;
     else if (rule == 2) dw = eta * (post * pre - post * post * weights[idx]);
-    weights[idx] = clampd(weights[idx] + dw, w_min, w_max);
+    // Mirrors plasticity::apply_weight_delta: an absent synapse stays absent,
+    // an existing one keeps its sign and at least the silent-synapse floor,
+    // and an imported efficacy above the bound is not truncated.
+    double w = weights[idx];
+    if (w == 0.0) return;
+    double lo = fmin(w_min, w_max);
+    double hi = fmax(w_min, w_max);
+    if (w_min >= 0.0) {
+        double mag = fabs(w);
+        double hi_eff = fmax(hi, mag);
+        double lo_eff = fmin(fmax(lo, 1.0e-6), hi_eff);
+        weights[idx] = copysign(clampd(mag + dw, lo_eff, hi_eff), w);
+    } else {
+        weights[idx] = clampd(w + dw, fmin(lo, w), fmax(hi, w));
+    }
 }
 
 extern "C" __global__ void morpho_energy(
@@ -2951,6 +3026,78 @@ impl OpenCLManager {
             }
         }
 
+        // Non-negative bounds select the structural rule: an absent synapse
+        // stays absent, an inhibitory one keeps its sign, an imported
+        // efficacy above w_max is not truncated and a weak synapse is held at
+        // the silent-synapse floor. Signed bounds above cannot tell a plain
+        // clamp from that rule, so a stale kernel would otherwise pass.
+        let mut structural_weights = [0.0f64, -0.3, 0.9, 1.0e-7];
+        let structural_initial = structural_weights;
+        let structural_pre = [1i8, 1];
+        let structural_post = [1i8, 1];
+        let (structural_w_min, structural_w_max) = (0.0, 0.5);
+        unsafe {
+            self.queue.enqueue_write_buffer(
+                &mut plasticity_buf,
+                CL_TRUE,
+                0,
+                &structural_weights,
+                &[],
+            )?;
+            self.queue.enqueue_write_buffer(
+                &mut plasticity_pre_buf,
+                CL_TRUE,
+                0,
+                &structural_pre,
+                &[],
+            )?;
+            self.queue.enqueue_write_buffer(
+                &mut plasticity_post_buf,
+                CL_TRUE,
+                0,
+                &structural_post,
+                &[],
+            )?;
+            let kernel = self.kernel_plasticity_update.lock().unwrap();
+            ExecuteKernel::new(&kernel)
+                .set_arg(&plasticity_buf)
+                .set_arg(&plasticity_pre_buf)
+                .set_arg(&plasticity_post_buf)
+                .set_arg(&x_pre_buf)
+                .set_arg(&x_post_buf)
+                .set_arg(&eta)
+                .set_arg(&structural_w_min)
+                .set_arg(&structural_w_max)
+                .set_arg(&2i32)
+                .set_arg(&2i32)
+                .set_arg(&rule)
+                .set_global_work_sizes(&[2, 2])
+                .enqueue_nd_range(&self.queue)?;
+            self.queue.enqueue_read_buffer(
+                &plasticity_buf,
+                CL_TRUE,
+                0,
+                &mut structural_weights,
+                &[],
+            )?;
+        }
+        for (index, (&actual, &initial)) in structural_weights
+            .iter()
+            .zip(structural_initial.iter())
+            .enumerate()
+        {
+            let (post, pre) = (index / 2, index % 2);
+            let pre_spike = if structural_pre[pre] != 0 { 1.0 } else { 0.0 };
+            let post_spike = if structural_post[post] != 0 { 1.0 } else { 0.0 };
+            let delta = eta * (post_spike * x_pre[pre] - pre_spike * x_post[post]);
+            let expected = apply_weight_delta(initial, delta, structural_w_min, structural_w_max);
+            if (actual - expected).abs() > 1.0e-12 {
+                anyhow::bail!(
+                    "device structural plasticity mismatch at index {index}: actual={actual:.17e} expected={expected:.17e}"
+                );
+            }
+        }
+
         let points = [[0.0f32, 0.0, 0.0, 0.0], [1.0, 0.0, 0.0, 0.0]];
         let syn_sites = [[0.1f32, 0.0, 0.0, 0.0], [0.0, 0.5, 0.0, 0.0]];
         let syn_stimuli = [2.0f32, -1.0];
@@ -3410,5 +3557,46 @@ mod tests {
         }
         OpenCLManager::new_with_preferred_device_index(0)
             .expect("selected accelerator must pass reference equivalence");
+    }
+
+    /// The preferred constructor stops at the first backend that passes, so a
+    /// stale kernel in another backend (CUDA's Izhikevich kernels lagged the
+    /// CPU sub-stepping change and disabled every production GPU) is only
+    /// caught when each available backend is certified on its own.
+    #[test]
+    fn every_available_backend_passes_reference_gate() {
+        if std::env::var("NM_ENABLE_OPENCL_IN_TESTS").ok().as_deref() != Some("1") {
+            return;
+        }
+        let mut certified = Vec::new();
+        let mut failures = Vec::new();
+        if let Ok(gpus) = super::gpu_device_ids() {
+            for (index, device_id) in gpus.into_iter().enumerate() {
+                match OpenCLManager::new_with_device_id(device_id) {
+                    Ok(_) => certified.push(format!("opencl-gpu:{index}")),
+                    Err(error) => failures.push(format!("opencl-gpu:{index}: {error}")),
+                }
+            }
+        }
+        if let Ok(cpus) = super::cpu_device_ids() {
+            for (index, device_id) in cpus.into_iter().enumerate() {
+                match OpenCLManager::new_with_device_id(device_id) {
+                    Ok(_) => certified.push(format!("opencl-cpu:{index}")),
+                    Err(error) => failures.push(format!("opencl-cpu:{index}: {error}")),
+                }
+            }
+        }
+        #[cfg(feature = "cuda")]
+        for index in 0..super::nvidia_cuda_gpu_count() {
+            match OpenCLManager::new_with_cuda_device_index(index) {
+                Ok(_) => certified.push(format!("cuda:{index}")),
+                Err(error) => failures.push(format!("cuda:{index}: {error}")),
+            }
+        }
+        eprintln!("[test] reference gate certified backends: {certified:?}");
+        assert!(
+            failures.is_empty(),
+            "backends failed the reference gate: {failures:?}"
+        );
     }
 }
