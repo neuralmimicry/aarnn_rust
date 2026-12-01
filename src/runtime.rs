@@ -1134,6 +1134,61 @@ impl WorkspaceManifest {
     }
 }
 
+/// Longest a control action or save waits for an in-flight step to finish.
+const STEP_PAUSE_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Holds a workspace's `stepping` flag, so the scheduler starts no new step
+/// for it until the guard drops.
+///
+/// The scheduler takes the workspace lease on every tick it steps. Without
+/// this pause, a save polling for the lease can lose every race to the next
+/// tick and time out while the workspace keeps running: on a slow disk a
+/// step plus its autosave holds the lease for nearly the whole tick.
+struct StepPause {
+    handle: Arc<WorkspaceHandle>,
+}
+
+impl StepPause {
+    async fn claim(
+        handle: &Arc<WorkspaceHandle>,
+        timeout: Duration,
+        retry: Duration,
+    ) -> anyhow::Result<Self> {
+        let started = tokio::time::Instant::now();
+        loop {
+            if handle
+                .stepping
+                .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+                .is_ok()
+            {
+                return Ok(Self {
+                    handle: handle.clone(),
+                });
+            }
+            if started.elapsed() >= timeout {
+                return Err(anyhow!(
+                    "timed out waiting for workspace '{}' to finish its current step",
+                    handle.key.workspace_id
+                ));
+            }
+            tokio::time::sleep(retry).await;
+        }
+    }
+}
+
+impl Drop for StepPause {
+    fn drop(&mut self) {
+        self.handle.stepping.store(false, Ordering::SeqCst);
+    }
+}
+
+/// A workspace lease taken outside the scheduler. Fields drop in order:
+/// the lease file unlocks before stepping resumes.
+struct WorkspaceLease {
+    _lease: FileLease,
+    _pause: StepPause,
+}
+
 struct WorkspaceHandle {
     key: WorkspaceKey,
     dir: PathBuf,
@@ -2614,17 +2669,23 @@ impl RuntimeManager {
         .context("workspace lease task failed")?
     }
 
+    /// Take a workspace's lease for a control action or save.
+    ///
+    /// It first pauses the scheduler for this workspace (see [`StepPause`]),
+    /// waiting at most [`STEP_PAUSE_TIMEOUT`] for an in-flight step, so
+    /// `timeout` only bounds the wait for another holder of the lease file.
     async fn acquire_workspace_lease(
         &self,
         handle: &Arc<WorkspaceHandle>,
         timeout: Duration,
-    ) -> anyhow::Result<FileLease> {
-        acquire_lease_with_timeout(
-            handle.lease_path(),
-            timeout,
-            Duration::from_millis(self.config.tick_interval_ms.max(5)),
-        )
-        .await
+    ) -> anyhow::Result<WorkspaceLease> {
+        let retry = Duration::from_millis(self.config.tick_interval_ms.max(5));
+        let pause = StepPause::claim(handle, STEP_PAUSE_TIMEOUT.max(timeout), retry).await?;
+        let lease = acquire_lease_with_timeout(handle.lease_path(), timeout, retry).await?;
+        Ok(WorkspaceLease {
+            _lease: lease,
+            _pause: pause,
+        })
     }
 
     async fn maybe_refresh_workspace_from_disk(

@@ -421,6 +421,8 @@ The web UI's runtime scheduler saves each running workspace while it steps. A la
 
 Explicit saves and stops still write a snapshot immediately. On SIGTERM or Ctrl-C the web UI stops accepting connections, then saves every running workspace before exiting; each save is bounded by `NM_RUNTIME_SHUTDOWN_SAVE_TIMEOUT_SECS` (default 20 s, inside Kubernetes' default 30 s grace period). Only a crash or a kill can lose progress, and then at most one autosave interval.
 
+A save or control action (save, reset, repeat, import, delete) first pauses the workspace's scheduler, waits up to 30 s for the in-flight step to finish, and then takes the workspace lease. Before this, a workspace that stepped on every tick could re-take the lease ahead of each retry and starve a manual save until it timed out.
+
 ## Promotion
 
 Use the CI workflow dispatch to promote an immutable build into an environment/track alias.
