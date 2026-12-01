@@ -2453,6 +2453,8 @@ async fn main() -> anyhow::Result<()> {
         ])
         .unwrap_or(true),
         autosave_steps: args.runtime_autosave_steps.max(1),
+        autosave_min_interval_ms: aarnn_rust::runtime::autosave_min_interval_ms_from_env(),
+        manifest_persist_interval_ms: aarnn_rust::runtime::manifest_persist_interval_ms_from_env(),
         continuum: aarnn_rust::runtime::ContinuumAutoscalerConfig::from_env(),
         reconcile_interval_ms: env_opt("NM_RUNTIME_RECONCILE_INTERVAL_MS")
             .and_then(|value| value.parse::<u64>().ok())
@@ -2476,6 +2478,8 @@ async fn main() -> anyhow::Result<()> {
         args.allowed_orchestrators.iter().map(String::as_str),
     )
     .map_err(|error| anyhow::anyhow!("invalid orchestrator allow-list: {error}"))?;
+    // Kept for the shutdown path below: the state owns the other handle.
+    let runtime_for_shutdown = runtime.clone();
     let state = Arc::new(AppState {
         // The canonical form, so the browser's default target matches the
         // allow-list entry exactly.
@@ -2511,8 +2515,51 @@ async fn main() -> anyhow::Result<()> {
 
     let app = build_app(state);
     let listener = tokio::net::TcpListener::bind(args.listen).await?;
-    axum::serve(listener, app).await?;
+    // On SIGTERM or Ctrl-C: stop accepting connections, give in-flight
+    // requests a short window (long-lived connections must not block the
+    // save), then stop the runtime scheduler and save running workspaces.
+    let stop_accepting = Arc::new(tokio::sync::Notify::new());
+    let stop_signal = stop_accepting.clone();
+    let mut server = tokio::spawn(async move {
+        axum::serve(listener, app)
+            .with_graceful_shutdown(async move { stop_signal.notified().await })
+            .await
+    });
+    tokio::select! {
+        result = &mut server => {
+            result??;
+            return Ok(());
+        }
+        _ = shutdown_signal() => {}
+    }
+    eprintln!("[web_ui] shutdown requested: draining requests and saving running workspaces");
+    stop_accepting.notify_one();
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(5), &mut server).await;
+    runtime_for_shutdown.shutdown().await;
+    eprintln!("[web_ui] shutdown complete");
     Ok(())
+}
+
+/// Resolves on SIGTERM (Kubernetes, systemd) or Ctrl-C.
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+    #[cfg(unix)]
+    let terminate = async {
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut stream) => {
+                stream.recv().await;
+            }
+            Err(_) => std::future::pending::<()>().await,
+        }
+    };
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+    tokio::select! {
+        _ = ctrl_c => {}
+        _ = terminate => {}
+    }
 }
 
 /// Builds the complete HTTP surface: static assets, OIDC endpoints and the

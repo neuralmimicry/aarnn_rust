@@ -63,6 +63,8 @@ async fn runtime_manager_persists_and_resumes_workspace_state() {
         max_loaded_workspaces: usize::MAX,
         resume_existing_workspaces: true,
         autosave_steps: 1,
+        autosave_min_interval_ms: 0,
+        manifest_persist_interval_ms: 0,
         continuum: None,
         reconcile_interval_ms: 5,
         autoscaler_interval_ms: 50,
@@ -127,6 +129,8 @@ async fn runtime_manager_persists_and_resumes_workspace_state() {
         max_loaded_workspaces: usize::MAX,
         resume_existing_workspaces: true,
         autosave_steps: 1,
+        autosave_min_interval_ms: 0,
+        manifest_persist_interval_ms: 0,
         continuum: None,
         reconcile_interval_ms: 5,
         autoscaler_interval_ms: 50,
@@ -136,6 +140,65 @@ async fn runtime_manager_persists_and_resumes_workspace_state() {
     .unwrap();
     let detail = resumed.workspace_detail("alice", "alpha").await.unwrap();
     assert!(detail.status.step > 0);
+    resumed.shutdown().await;
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn shutdown_saves_running_workspaces_despite_the_autosave_floor() {
+    let root = temp_runtime_dir();
+    let config = |root: &std::path::Path| RuntimeConfig {
+        root_dir: root.to_path_buf(),
+        tick_interval_ms: 5,
+        initial_reconcile_delay_ms: 0,
+        local_worker_limit: 1,
+        max_loaded_workspaces: usize::MAX,
+        resume_existing_workspaces: true,
+        // A floor far longer than the test: background autosaves never run.
+        autosave_steps: 1,
+        autosave_min_interval_ms: 3_600_000,
+        manifest_persist_interval_ms: 0,
+        continuum: None,
+        reconcile_interval_ms: 5,
+        autoscaler_interval_ms: 50,
+        orchestrator_addr: None,
+    };
+    let runtime = RuntimeManager::new(config(&root)).await.unwrap();
+    let mut network = NetworkConfig::default();
+    network.num_sensory_neurons = 3;
+    network.num_hidden_layers = 1;
+    network.num_hidden_per_layer_initial = 4;
+    network.num_output_neurons = 2;
+    network.growth_enabled = false;
+    network.use_morphology = false;
+    runtime
+        .create_workspace(
+            "alice",
+            WorkspaceCreateRequest {
+                workspace_id: Some("beta".to_string()),
+                config_json: Some(serde_json::to_string(&network).unwrap()),
+                ..WorkspaceCreateRequest::default()
+            },
+        )
+        .await
+        .unwrap();
+    runtime
+        .control_workspace("alice", "beta", WorkspaceControlAction::Start)
+        .await
+        .unwrap();
+    let stepped = wait_for_workspace_step(&runtime, "alice", "beta", 3).await;
+    assert!(stepped.status.step > 3);
+    // No explicit Save: only the shutdown flush can persist these steps.
+    runtime.shutdown().await;
+    drop(runtime);
+
+    let resumed = RuntimeManager::new(config(&root)).await.unwrap();
+    let detail = resumed.workspace_detail("alice", "beta").await.unwrap();
+    assert!(
+        detail.status.step > 3,
+        "shutdown flush lost progress: resumed at step {}",
+        detail.status.step
+    );
     resumed.shutdown().await;
     let _ = std::fs::remove_dir_all(root);
 }
@@ -151,6 +214,8 @@ async fn workspace_display_projection_is_bounded_and_keeps_saved_snapshot_unchan
         max_loaded_workspaces: 1,
         resume_existing_workspaces: false,
         autosave_steps: 10,
+        autosave_min_interval_ms: 0,
+        manifest_persist_interval_ms: 0,
         continuum: None,
         reconcile_interval_ms: 10,
         autoscaler_interval_ms: 50,
@@ -248,6 +313,8 @@ async fn runtime_manager_isolates_users_by_workspace_root() {
         max_loaded_workspaces: usize::MAX,
         resume_existing_workspaces: true,
         autosave_steps: 10,
+        autosave_min_interval_ms: 0,
+        manifest_persist_interval_ms: 0,
         continuum: None,
         reconcile_interval_ms: 10,
         autoscaler_interval_ms: 50,
@@ -309,6 +376,8 @@ async fn runtime_manager_lists_requested_workspace_owners_in_order() {
         max_loaded_workspaces: usize::MAX,
         resume_existing_workspaces: true,
         autosave_steps: 10,
+        autosave_min_interval_ms: 0,
+        manifest_persist_interval_ms: 0,
         continuum: None,
         reconcile_interval_ms: 10,
         autoscaler_interval_ms: 50,
@@ -413,6 +482,8 @@ fn hosted_runtime_config(root: &std::path::Path) -> RuntimeConfig {
         max_loaded_workspaces: usize::MAX,
         resume_existing_workspaces: false,
         autosave_steps: 10,
+        autosave_min_interval_ms: 0,
+        manifest_persist_interval_ms: 0,
         continuum: None,
         reconcile_interval_ms: 10,
         autoscaler_interval_ms: 50,
@@ -775,6 +846,74 @@ async fn network_ownership_requires_a_unique_owner() {
                 .unwrap(),
             "{owner} must not own network '{network_id}'"
         );
+    }
+
+    runtime.shutdown().await;
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// A manual save must not be starved by a workspace that steps and autosaves
+/// on every tick: the scheduler re-takes the lease each tick, so a save that
+/// only polled the lease could time out (seen on a slow-disk CI runner).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn manual_saves_succeed_while_the_workspace_steps_every_tick() {
+    let root = temp_runtime_dir();
+    let runtime = RuntimeManager::new(RuntimeConfig {
+        root_dir: root.clone(),
+        tick_interval_ms: 1,
+        initial_reconcile_delay_ms: 0,
+        local_worker_limit: 1,
+        max_loaded_workspaces: usize::MAX,
+        resume_existing_workspaces: true,
+        autosave_steps: 1,
+        autosave_min_interval_ms: 0,
+        manifest_persist_interval_ms: 0,
+        continuum: None,
+        reconcile_interval_ms: 5,
+        autoscaler_interval_ms: 50,
+        orchestrator_addr: None,
+    })
+    .await
+    .unwrap();
+    let mut network = NetworkConfig::default();
+    network.num_sensory_neurons = 3;
+    network.num_hidden_layers = 2;
+    network.num_hidden_per_layer_initial = 4;
+    network.num_output_neurons = 2;
+    network.growth_enabled = false;
+    network.use_morphology = false;
+    runtime
+        .create_workspace(
+            "alice",
+            WorkspaceCreateRequest {
+                workspace_id: Some("busy".to_string()),
+                name: Some("Busy".to_string()),
+                config_json: Some(serde_json::to_string(&network).unwrap()),
+                ..WorkspaceCreateRequest::default()
+            },
+        )
+        .await
+        .unwrap();
+    runtime
+        .control_workspace("alice", "busy", WorkspaceControlAction::Start)
+        .await
+        .unwrap();
+
+    let mut last_step = wait_for_workspace_step(&runtime, "alice", "busy", 0)
+        .await
+        .status
+        .step;
+    for round in 0..20 {
+        let saved = runtime
+            .control_workspace("alice", "busy", WorkspaceControlAction::Save)
+            .await
+            .unwrap_or_else(|err| panic!("save {round} failed: {err:#}"));
+        assert!(saved.summary.running, "save {round} stopped the workspace");
+        // Stepping resumes after each save.
+        last_step = wait_for_workspace_step(&runtime, "alice", "busy", last_step)
+            .await
+            .status
+            .step;
     }
 
     runtime.shutdown().await;

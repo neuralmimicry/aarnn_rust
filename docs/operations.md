@@ -409,6 +409,20 @@ cluster-wide access. For everyone else:
 
 Refusals return `403` with `"error": "cluster_network_access_denied"`.
 
+### Workspace autosave and IO
+
+The web UI's runtime scheduler saves each running workspace while it steps. A large brain's snapshot is hundreds of MB, and on shared NFS frequent full saves saturate the export for every tenant. On 30 Nov 2026 the production shared brain's 274 MB snapshot, rewritten every 50 steps (about every 27 s), helped starve OctoBot's startup reads.
+
+| Setting | Default | Effect |
+|---|---|---|
+| `--runtime-autosave-steps N` (web UI flag; SwarmHPC `continuum_tenant_aarnn_runtime_autosave_steps`) | 50 | A full snapshot is considered every N steps. The step count can also be set with `NM_RUNTIME_AUTOSAVE_STEPS` for embedders that use `RuntimeConfig::default()`. |
+| `NM_RUNTIME_AUTOSAVE_MIN_INTERVAL_SECS` | 300 | A snapshot is written only when at least this long has passed since the workspace's last save. `0` keeps the step count alone. |
+| `NM_RUNTIME_MANIFEST_PERSIST_INTERVAL_MS` | 5000 | On steps without a snapshot, the small progress manifest is written at most this often (it used to be written and synced every step). |
+
+Explicit saves and stops still write a snapshot immediately. On SIGTERM or Ctrl-C the web UI stops accepting connections, then saves every running workspace before exiting; each save is bounded by `NM_RUNTIME_SHUTDOWN_SAVE_TIMEOUT_SECS` (default 20 s, inside Kubernetes' default 30 s grace period). Only a crash or a kill can lose progress, and then at most one autosave interval.
+
+A save or control action (save, reset, repeat, import, delete) first pauses the workspace's scheduler, waits up to 30 s for the in-flight step to finish, and then takes the workspace lease. Before this, a workspace that stepped on every tick could re-take the lease ahead of each retry and starve a manual save until it timed out.
+
 ## Promotion
 
 Use the CI workflow dispatch to promote an immutable build into an environment/track alias.
