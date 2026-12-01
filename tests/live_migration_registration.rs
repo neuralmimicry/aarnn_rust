@@ -910,6 +910,9 @@ async fn distributed_activation_gate_waits_for_command_and_registration_evidence
     }))
     .await
     .unwrap();
+    // Join schedules placement off the RPC path; let that pass finish so it
+    // cannot re-create the legacy projection after it is cleared below.
+    node.rebalance_networks().await;
     // The legacy network-resource join path may create a compatibility
     // distribution entry. This test exercises the explicit stable-worker
     // activation boundary, so remove that provisional legacy placement before
@@ -1126,6 +1129,9 @@ async fn distributed_activation_gate_waits_for_all_target_workers() {
         .await
         .unwrap();
     }
+    // Join schedules placement off the RPC path; let that pass finish so it
+    // cannot re-create the legacy projection after it is cleared below.
+    node.rebalance_networks().await;
     node.state
         .write()
         .await
@@ -1400,6 +1406,9 @@ async fn remote_migration_activates_real_target_worker_and_reports_durable_regis
         }))
         .await
         .unwrap();
+    // Join schedules placement off the RPC path; let that pass finish so it
+    // cannot re-create the legacy projection after it is cleared below.
+    source.rebalance_networks().await;
     source
         .state
         .write()
