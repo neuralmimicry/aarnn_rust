@@ -476,20 +476,23 @@ its owner / on the readout shard in the last column):
 | 3.5-4.0 | silence | 38 (4.75 Hz/cell, 16/16) | 99.2 | 2.14 | 23.9 / 86.8 | 324 / 256 |
 | 4.0-4.5 | uniform | 24 (3.0 Hz/cell, 16/16) | 104.3 | 2.56 | 19.2 / 57.5 | 334 / 256 |
 | 4.5-5.0 | uniform | 0 | 106.9 | 0.53 | 18.1 / 41.6 | 344 / 256 |
+| 5.0-5.5 | high half 40 Hz | 5 (0.63 Hz/cell, 5/16) | 109.2 | 1.35 | 19.0 / 38.6 | 354 / 256 |
+| 5.5-6.0 | low half 40 Hz | 0 | 113.1 | 0.84 | 19.6 / 43.3 | 364 / 256 |
 
 The first 100 ms after the restore is a burst (readout layer 30 Hz, all
 53 output spikes of the first segment), the depth-6 brain meeting depth 1.
 The homeostat then pulls the readout layer down. With the admission fix
 it settles at its 1 Hz set point (0.3 to 1.2 Hz by 2 s), where without
 it the readout layer was cut off at 0.5 s and decayed to 0.01 Hz. The
-output budgets then climb until the outputs fire again at 3.0 s: 64
-spikes in 3.0-5.0 s (2.0 Hz per cell), every output active, in bursts
-that the integral controller overshoots and pulls back (4.75 Hz, then
+output budgets then climb until the outputs fire again at 3.0 s: 69
+spikes in 3.0-6.0 s (1.4 Hz per cell; 122 in all 6 s), every output
+active, in bursts that the integral controller overshoots and pulls back (4.75 Hz, then
 0). Under these homeostatic transients the outputs fire with and without
 input, so input dependence is not shown here. Layer 1 stays between 0.3
-and 2.6 Hz. Layer 0 rises from 82 to 107 Hz while its owner grows it by
-about 20 cells per second (256 to 344); it is bounded over these 5 s but
-still rising, so watch it after rollout.
+and 2.6 Hz. Layer 0 rises from 82 to 113 Hz while its owner grows it by
+about 20 cells per second (256 to 364). The rise is not caused by this
+change (run A, without the admission fix: 82, 86, 93 Hz over 3 s); it is
+bounded over these 6 s but still rising, so watch it after rollout.
 
 Regression tests: `join_response_does_not_wait_for_an_active_rebalance`,
 `preloaded_network_owns_no_stage_until_the_orchestrator_places_it`
@@ -547,7 +550,7 @@ environment variable.
    point and raises the output budgets; then output bursts averaging about
    2 Hz per cell with every output active. `output_history` (128 steps,
    about a minute of wall time) then shows a few spikes. Layer 1 should
-   stay at 0.3-3 Hz. Layer 0 rose from 82 to 107 Hz over 5 s offline
+   stay at 0.3-3 Hz. Layer 0 rose from 82 to 113 Hz over 6 s offline
    while its owner grew it; it must level off below about 150 Hz. Gail's mirror
    `candidate_source` should move from `network_output_unavailable` to
    `network_output_decoder` or `network_output_unmapped`.
