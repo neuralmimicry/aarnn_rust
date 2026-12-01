@@ -338,3 +338,202 @@ for a two-layer brain, so the output reads the 1916-cell layer.
   the 0.150 ceiling on intrinsic (threshold) homeostasis for silent cells;
   the homeostat's 1 s overshoot; whether distributed canonical snapshots
   carry workers' homeostat state.
+
+## Addendum 2026-12-01: still silent after the rollout (distributed control plane)
+
+After release `0851519` (with the budget fix) went live on 1 Dec about
+16:00 UTC, `/api/activity` for `neuralmimicry-shared-snn` still showed no
+output spikes. The cause is not homeostasis: the API was not reading the
+shared brain at all.
+
+### Evidence (1 Dec, read-only)
+
+- `/api/activity` answered from `http://192.168.1.63:50051` (native-qc03)
+  with three hidden layers and `output_source_layer=3`; the restored brain
+  has two hidden layers (256 and 2745 cells) and its output stage at
+  index 2. `sim_step` was 590 533 at 20:3x and 626 698 at 21:12, that is,
+  counted from qc03's process start at 15:59:28 at about 33 steps/s; the
+  snapshot is at `t_ms` 8 140 800.
+- Each native worker runs `aarnn_rust --node --brain-id
+  neuralmimicry-shared-snn --config /usr/share/aarnn-rust/config.json`. That
+  file is a 3 x 70-cell network with 0 sensory and 0 output neurons. At
+  start the worker preloads it under the shared brain's id, gives it every
+  layer (`assigned_layers = 0..=num_hidden_layers`, `src/main.rs` node
+  preload) and starts stepping it ("Started independent simulation worker
+  for network neuralmimicry-shared-snn"). On qc03 it then grew from 215
+  interneurons, 5 sensory and 5 motor at 15:59:51 to 1594/46/133 at
+  20:14, adding output neurons by the I/O-ratio policy ("AARNN output node
+  formed: 138/138" at 20:34).
+- The deb upgrade restarted the workers between 15:57:41 and 16:02:16.
+  After that, qc00, qc03, qc04, sm00 and sm01 never completed a Join:
+  1667-1689 attempts each, every ~10 s, all "join: ... Timeout expired",
+  continuing past 20:40. They never heartbeated, so they never received the
+  LoadNetwork that carries the snapshot ("Updating network ... [config
+  changed]" appears only in their pre-restart logs). Only qc02 joined
+  (15:58:45) and got a warm copy of layer 1.
+- `Join` awaited a full placement pass (`self.rebalance_networks().await`)
+  before replying. The orchestrator holds the 404 MB snapshot
+  (`NM_DISTRIBUTE_STARTUP_SNAPSHOT=1`), and a pass decodes its metadata and
+  hashes and copies the payload per node. Offline, with this snapshot
+  (`examples/join_latency_probe.rs`, x86 laptop), six joins took
+  10.5-14.2 s each against the worker's 8 s RPC timeout and one periodic
+  pass took 7.7 s. The orchestrator dashboard still listed the five
+  workers, because Join registers the node before the pass.
+- `/api/activity` (and the Gail mirror's `output_owner_activity`) takes
+  the first worker reporting `output_stage_assigned`. Every unplaced
+  worker reported true for its own startup network, so the API served
+  qc03's 5-hour-old startup network, whose readout layer is silent.
+- The canonical `latest.snapshot.json` is written by the web UI's local
+  workspace runtime (`--runtime-root`, `NM_RUNTIME_RESUME_EXISTING_WORKSPACES=1`;
+  its log grows `total_neurons` 2955 to 3053, matching the snapshot's
+  3049), not by the cluster. It carries `rate_homeostat` with budgets
+  (readout layer 2.2/27/107 min/median/max, outputs 34/63/97, equal to the
+  `w_out` row sums) and an output rate of 0.32-1.04 Hz per cell
+  (`rate_ema_o` mean 0.73 Hz): the budget fix works in that unsliced
+  runner. Snapshot config: `aarnn_homeostatic_scaling_budget=true`,
+  `aarnn_synaptic_scaling_strength=0.02`, `aarnn_synaptic_scaling_target=1`,
+  `aarnn_rate_homeostasis_gain=1`, `aarnn_rate_homeostasis_target_hz=0`,
+  `aarnn_output_min_rate_hz=0`, `aarnn_layer_depth=6` (workers auto-tune
+  to 1), `growth_enabled=true`. Nothing overrides the homeostasis defaults.
+
+### Fix (branch `fix/distributed-output-homeostat`)
+
+1. `join` schedules the placement pass (`schedule_rebalance`, as heartbeats
+   already do) instead of awaiting it. The node is registered before the
+   reply; its LoadNetwork is queued by that pass, or by the periodic pass
+   if another pass holds the gate, and arrives with the next heartbeat.
+2. A worker's preload is registered as provisional
+   (`NodeState::insert_provisional_network`); `GetNetworkActivity` reports
+   no sensory or output stage for it until a LoadNetwork for the network
+   has been applied. The API then fails visibly ("no available active
+   worker owns output-source layer") instead of serving a startup network
+   as the shared brain.
+
+No change to the runner, homeostasis, snapshot format or configuration.
+
+### Offline results
+
+Join latency (`examples/join_latency_probe.rs`, copy of the 1 Dec 20:26
+snapshot, x86 laptop, six workers joining in turn, each reporting a
+preloaded network with load fingerprint 0):
+
+| Code | Join latency per worker | Periodic pass | LoadNetwork queued |
+|---|---|---|---|
+| `884dfcf` (before) | 10.5 / 12.5 / 12.0 / 12.8 / 14.2 / 13.3 s | 7.7 s | 6 |
+| this branch | 0.00 s for all six | 31.9 s (waits for the passes the joins scheduled, then runs) | 6 |
+
+Decoding the held snapshot's metadata alone took 4.6 s; every pass does it
+while holding the orchestrator's state write lock, then hashes and copies
+the 404 MB payload per node. A Join (or heartbeat) that arrives during a
+pass still waits for that pass's lock; production heartbeats every 5 s
+from qc02 have not timed out since 15:58, so passes there stay under 8 s,
+but the margin is small (see Remaining risks).
+
+Restored shared brain under the production shard split
+(`examples/shard_output_probe.rs --split 1 --depth 1`: shard A owns layer
+0, shard B owns the readout layer 1 and the output stage, staged boundary
+exchange as in `distributed.rs`; 1 s segments, 20-40 Hz Bernoulli input on
+the 32 sensory channels; each segment continues from the previous one):
+
+Run A (seed `0x5eed`; stopped by its 50 min wall-clock limit after three
+segments):
+
+| Segment (1 s) | Input | Output spikes | Layer 0 Hz | Layer 1 Hz | Readout budget median | Output budget median |
+|---|---|---|---|---|---|---|
+| restored | - | - | - | - | 27.5 | 62.9 |
+| 0 | uniform 20 Hz | 53 (3.31 Hz/cell, 16/16 active) | 82.5 | 4.09 | 16.8 | 30.2 |
+| 1 | silence | 0 | 86.2 | 0.00 | 19.7 | 31.4 |
+| 2 | low half 40 Hz | 0 | 93.2 | 0.00 | 31.0 | 54.4 |
+
+The restored budgets reach the output owner intact (readout layer
+2.2/27/107, outputs 34/63/97, equal to the `w_out` row sums). Under input
+the outputs fire from the first biological second; layer 0 stays at
+82-93 Hz (its level at depth 1 before and after #51) and the readout layer
+at 0-4 Hz. After the 4 Hz overshoot of the first second the homeostat
+scales the readout down, then raises budgets again while it is below its
+1 Hz set point (readout median 17 to 31, outputs 30 to 54). The step costs
+0.3-0.5 s per shard (as on qc03 before the restart), so these runs cover
+seconds of biological time.
+
+Regression tests (`src/distributed.rs`):
+`join_response_does_not_wait_for_an_active_rebalance` and
+`preloaded_network_owns_no_stage_until_the_orchestrator_places_it` fail
+with the two production changes reverted and pass with them;
+`join_schedules_the_load_for_a_restarted_worker` guards that the deferred
+pass still queues the restarted worker's LoadNetwork. All 100
+`distributed::` tests pass (`--features
+parallel,growth3d,morpho,stable_executor_live`), and `cargo check --locked
+--all-features --lib --bins --tests` is clean.
+
+### Rollout
+
+Nothing to migrate and no configuration to change. Leave
+`aarnn_homeostatic_scaling_budget` (default `true`) and
+`aarnn_output_min_rate_hz` (default `0`) as they are; set no new
+environment variable.
+
+1. Before any restart, on qc01, copy the canonical snapshot aside (it is
+   written by the web UI's runtime, which keeps autosaving during the
+   rollout):
+   `D=/home/continuum-shared-storage/aarnn-aarnn-web-ui-data-pvc-8ce8b2f4-*/runtime/users/system/workspaces/neuralmimicry-shared-snn;
+   O=/home/srv-archive/aarnn-analysis/pre-<release>; sudo mkdir -p $O;
+   sudo cp --preserve=timestamps $D/latest.snapshot.json $D/manifest.json $O/`.
+2. Roll the orchestrator first (it carries the Join fix). The five workers
+   stuck in their Join loop retry every ~10 s and need no restart: they
+   join within seconds of the new orchestrator's start.
+3. Then upgrade the worker debs (provisional preloads). Any order works
+   once the orchestrator runs the fix.
+4. Within 1-3 minutes, on each worker (`journalctl -u aarnn-node`):
+   "Successfully joined orchestrator", then "Updating network
+   neuralmimicry-shared-snn layers to [...] [config changed]" (the
+   404 MB snapshot import took 14 s on qc02); no further "Waiting for
+   orchestrator ... join: ... Timeout expired". The orchestrator dashboard
+   lists `drosophila_banc_0` and `tenant-aarnn` on the workers again.
+5. `/api/activity`: `hidden` has 2 entries (not 3), `output_source_layer`
+   is 2 (not 3), and `sim_step` is near the snapshot's 8.14 million (not
+   counted from the worker's start). While a worker has not yet applied its
+   load, the API answers 503 "no available active worker owns
+   output-source layer ..." instead of a startup network; that is expected
+   and transient.
+6. Biological time is slow for this brain: the pre-restart shard owning
+   the readout and output stepped at 0.3-0.7 s per step (qc03,
+   `distributed/node_step`), the web UI's copy at about 1.7 steps/s.
+   One second of biological time is 5-10 wall minutes, so 10-30 minutes
+   of biological time is days. Watch the first 1-2 wall hours (10-20 s of
+   biological time): output spikes appear under input (offline: 3.3 Hz
+   per cell under 20 Hz uniform input in the first second), `output_history`
+   (128 steps, about a minute of wall time) shows a few spikes, layer 0
+   stays below about 100 Hz and layer 1 at a few Hz. Gail's mirror
+   `candidate_source` should move from `network_output_unavailable` to
+   `network_output_decoder` or `network_output_unmapped`.
+7. Warning signs: Join or heartbeat timeouts returning (a placement pass
+   holding the state lock beyond 8 s), repeated "[config changed]" loads
+   (reload loop), orchestrator memory growing past a few GB (each queued
+   LoadNetwork holds a 404 MB copy until applied), sustained output rates
+   above ~20 Hz or a hidden layer above ~150 Hz.
+
+Rollback: redeploy the previous orchestrator image and worker deb
+(`0.1.46~dev.414.0851519`). No persisted state, snapshot field or
+configuration changes, so nothing else needs undoing. Rolling back
+reinstates the Join timeout: workers restarted under the old orchestrator
+will again serve their startup networks.
+
+### Remaining risks and follow-ups
+
+- Placement pass cost: 7.7 s on the laptop with this snapshot, under the
+  state write lock (4.6 s metadata decode per pass, an FNV pass over
+  404 MB per node, a 404 MB copy per queued LoadNetwork; heartbeats also
+  FNV-hash every pending 404 MB command). Caching the decoded metadata per
+  payload and hashing the payload once per pass would cut it to about 1 s.
+  Not done here to keep this change small.
+- Two copies of the shared brain: the web UI's local runtime steps and
+  persists `latest.snapshot.json`; the cluster restores from it at
+  orchestrator start and never writes back, so what the cluster learns
+  from Webots and Gail is lost at every orchestrator restart, while the
+  persisted copy gets none of that input.
+- Unplaced preloads still step and grow (CPU, spike forwarding); they are
+  now only hidden from the stage-owner queries.
+- Layer 0 budgets in the snapshot sit at the homeostat's bounds (2^-10 for
+  most cells, 2^10 for some): its rates are not controlled by its synaptic
+  input (tonic drive, no sensory synapses), so the integral winds up.
+  Harmless to the outputs; worth bounding the integral.
