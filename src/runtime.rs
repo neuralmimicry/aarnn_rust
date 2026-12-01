@@ -3191,7 +3191,11 @@ mod tests {
         .unwrap();
         assert!(resumed.workspaces.read().await.is_empty());
 
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        // Generous bound: on a loaded CI runner the first reconcile tick and
+        // the workspace import can take several seconds (main failed at 3 s
+        // on sm00, 1 Dec 2026). The test asserts that reconcile happens after
+        // the delay, not how fast the host is.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
         loop {
             if resumed.workspaces.read().await.contains_key(&WorkspaceKey {
                 user_id: "system".to_string(),
