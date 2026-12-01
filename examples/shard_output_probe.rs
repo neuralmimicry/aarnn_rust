@@ -180,6 +180,20 @@ impl Brain {
             Brain::Split(g) => g.output_runner(),
         }
     }
+    /// Hidden-layer sizes as each runner (shard) sees them. Shards of one
+    /// network must agree; a layer that grew on its owner only is dropped
+    /// at the other shard's boundary admission.
+    fn layer_sizes(&self) -> Vec<Vec<usize>> {
+        let sizes = |r: &Runner| {
+            (0..r.net.num_hidden_layers)
+                .map(|l| r.layer_size(l))
+                .collect::<Vec<_>>()
+        };
+        match self {
+            Brain::Single(r) => vec![sizes(r)],
+            Brain::Split(g) => g.shards().iter().map(sizes).collect(),
+        }
+    }
     /// Hidden-layer spikes, each taken from the layer's owner.
     fn hidden_spikes(&self) -> Vec<usize> {
         match self {
@@ -302,7 +316,11 @@ fn main() {
             hidden_hz.join(", "),
             t_seg.elapsed().as_secs_f64()
         );
-        println!("        {}", owner_summary(r));
+        println!(
+            "        {} | layer sizes per shard {:?}",
+            owner_summary(r),
+            brain.layer_sizes()
+        );
     }
     let n_out = brain.output_runner().net.num_output_neurons.max(1);
     println!(

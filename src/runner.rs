@@ -25431,16 +25431,30 @@ impl Runner {
         }
         if self.remote_output.pending {
             self.remote_output.pending = false;
-            if self.remote_output.spikes.len() == self.last_spk_o.len() {
-                let spikes = Array1::from_vec(self.remote_output.spikes.clone());
-                let bio = self.net.aarnn_bio.clone();
-                self.record_output_spike_phase(&spikes, false, 0.0, 0.0, &bio);
-            }
+            // The owner forms new output neurons at the end of the
+            // population; admit the cells both copies have (see
+            // `admit_staged_remote_layer`).
+            let width = self.last_spk_o.len();
+            let common = self.remote_output.spikes.len().min(width);
+            let mut frame = vec![0i8; width];
+            frame[..common].copy_from_slice(&self.remote_output.spikes[..common]);
+            let spikes = Array1::from_vec(frame);
+            let bio = self.net.aarnn_bio.clone();
+            self.record_output_spike_phase(&spikes, false, 0.0, 0.0, &bio);
         }
     }
 
-    /// Replay the owner's commit of a staged remote hidden layer. A frame of
-    /// the wrong width (topology change in flight) is dropped.
+    /// Replay the owner's commit of a staged remote hidden layer.
+    ///
+    /// The owner's copy of a layer and this shard's copy can differ in
+    /// width: a shard grows only the layers it owns, so a newborn exists on
+    /// its owner alone until the network is reloaded. Growth appends
+    /// newborns at the end of a layer, so the frame's common prefix is the
+    /// same cells on both shards and is admitted; the owner's newborns stay
+    /// invisible here (their synapses onto this shard's layers exist only on
+    /// the owner). Dropping every frame of a different width instead cut the
+    /// layer off for good at the owner's first growth event, which silenced
+    /// the readout layer and the outputs downstream of it.
     fn admit_staged_remote_layer(&mut self, layer: usize) {
         let Some(slot) = self.remote_hidden.get_mut(layer) else {
             return;
@@ -25450,18 +25464,16 @@ impl Runner {
         }
         slot.pending = false;
         let width = self.last_spk_h.get(layer).map_or(0, |s| s.len());
-        if slot.spikes.len() != width {
-            return;
-        }
-        if slot.has_membrane_v && slot.membrane_v.len() == width {
-            if let (Some(dst), Some(v)) = (
-                self.v_h.get_mut(layer).and_then(|v| v.as_slice_mut()),
-                self.remote_hidden.get(layer),
-            ) {
-                dst.copy_from_slice(&v.membrane_v);
+        let slot = &self.remote_hidden[layer];
+        let common = slot.spikes.len().min(width);
+        if slot.has_membrane_v && slot.membrane_v.len() == slot.spikes.len() {
+            if let Some(dst) = self.v_h.get_mut(layer).and_then(|v| v.as_slice_mut()) {
+                dst[..common].copy_from_slice(&slot.membrane_v[..common]);
             }
         }
-        let spikes = Array1::from_vec(self.remote_hidden[layer].spikes.clone());
+        let mut frame = vec![0i8; width];
+        frame[..common].copy_from_slice(&slot.spikes[..common]);
+        let spikes = Array1::from_vec(frame);
         let bio = self.net.aarnn_bio.clone();
         // Homeostasis of a remote layer belongs to its owner.
         self.record_hidden_spike_phase(layer, &spikes, false, 0.0, 0.0, &bio);
@@ -28430,6 +28442,56 @@ mod tests {
         let mut whole = fresh();
         assert!(whole.spawn_neuron_into_next_layer(1, 0));
         assert_eq!(whole.net.num_hidden_layers, 3);
+    }
+
+    /// A shard grows only its own layers, so after its first growth event a
+    /// layer is wider on its owner than on the other shards. Offline, on the
+    /// shared brain's 1 Dec 2026 snapshot split as in production (layer 0 |
+    /// readout layer 1 + output stage), the owner grew layer 0 from 256 to
+    /// 258 cells 0.5 s after the restore; the readout shard then dropped
+    /// every layer-0 frame, its readout layer fell from 0.6 Hz to 0.01 Hz and
+    /// the outputs stayed silent. Frames of another width keep the cells
+    /// both copies have.
+    #[test]
+    fn remote_layer_frames_survive_growth_on_their_owner() {
+        let mut net = NetworkConfig::default();
+        net.use_morphology = false;
+        net.io_channels_are_biological = true;
+        net.num_hidden_layers = 2;
+        net.num_hidden_per_layer_initial = 3;
+        let mut reader = Runner::new(
+            LIFParams::default(),
+            STDPParams::default(),
+            net,
+            NeuronModel::Aarnn,
+            Learning::Aarnn,
+        );
+        // The readout shard: layer 1 and the output stage. Layer 0 belongs
+        // to another shard, which has since grown it by one cell.
+        reader.layer_range = Some(1..3);
+        let width = reader.layer_size(0);
+
+        // The owner's first cell and its newborn spike.
+        let mut frame = vec![0i8; width + 1];
+        frame[0] = 1;
+        frame[width] = 1;
+        reader.stage_remote_layer(0, &frame, None);
+        reader.admit_staged_remote_layer(0);
+        assert_eq!(reader.layer_size(0), width);
+        assert_eq!(
+            reader.last_spk_h[0].to_vec(),
+            [vec![1i8], vec![0i8; width - 1]].concat(),
+            "the cells both copies have keep their spikes after growth on the owner"
+        );
+
+        // A narrower frame (a cell removed on the owner) is zero-padded.
+        let mut narrow = vec![0i8; width - 1];
+        narrow[width - 2] = 1;
+        reader.stage_remote_layer(0, &narrow, None);
+        reader.admit_staged_remote_layer(0);
+        let mut expected = vec![0i8; width];
+        expected[width - 2] = 1;
+        assert_eq!(reader.last_spk_h[0].to_vec(), expected);
     }
 
     #[test]
