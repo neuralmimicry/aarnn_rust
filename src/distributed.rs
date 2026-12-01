@@ -5352,6 +5352,12 @@ pub struct NodeState {
     /// retransmitting an unchanged large snapshot without mistaking a changed
     /// snapshot for a ready assignment.
     pub network_load_fingerprints: HashMap<String, u64>,
+    /// Networks a worker built from its own startup files before the
+    /// orchestrator placed them (see [`NodeState::insert_provisional_network`]).
+    /// Such a copy carries the cluster network's id but not its state or
+    /// placement, so it must not answer as the owner of the sensory or output
+    /// stage. Cleared once a LoadNetwork for the network has been applied.
+    pub provisional_networks: HashSet<String>,
     pub last_heartbeat: HashMap<String, std::time::Instant>,
     pub pending_commands: HashMap<String, Vec<NetworkCommand>>, // node_id -> commands
     /// Idempotently remembered activation results. A worker may replay a
@@ -5385,6 +5391,18 @@ impl NodeState {
             .insert(network_id.clone(), network.external_sensory_ingress.clone());
         self.networks
             .insert(network_id, Arc::new(RwLock::new(network)));
+    }
+
+    /// Register a network that a worker preloaded from its local startup
+    /// files (`--network`/`--config`) before joining the orchestrator. The
+    /// preload claims every layer so it can run while the worker waits, but
+    /// it is not the cluster's network until the orchestrator's LoadNetwork
+    /// is applied: a restarted worker that has not received its assignment
+    /// would otherwise report its fresh startup network as the brain's
+    /// output owner.
+    pub fn insert_provisional_network(&mut self, network_id: String, network: ManagedNetwork) {
+        self.provisional_networks.insert(network_id.clone());
+        self.insert_managed_network(network_id, network);
     }
 
     pub fn prune_peer_maps(&mut self, now: std::time::Instant, ttl: Duration) {
@@ -5751,6 +5769,7 @@ impl DistributedNode {
                 network_runtime_metrics: HashMap::new(),
                 network_expected_load_fingerprints: HashMap::new(),
                 network_load_fingerprints: HashMap::new(),
+                provisional_networks: HashSet::new(),
                 last_heartbeat: HashMap::new(),
                 pending_commands: HashMap::new(),
                 stable_activation_results: HashMap::new(),
@@ -10279,6 +10298,7 @@ impl DistributedNode {
                         state
                             .network_load_fingerprints
                             .insert(cmd.network_id.clone(), load_fingerprint);
+                        state.provisional_networks.remove(&cmd.network_id);
                         return;
                     }
                     if !config_changed {
@@ -10431,6 +10451,7 @@ impl DistributedNode {
                         state
                             .network_load_fingerprints
                             .insert(cmd.network_id.clone(), load_fingerprint);
+                        state.provisional_networks.remove(&cmd.network_id);
                     }
                 } else {
                     nm_log!(
@@ -10711,6 +10732,7 @@ impl DistributedNode {
                         state
                             .network_load_fingerprints
                             .insert(cmd.network_id.clone(), load_fingerprint);
+                        state.provisional_networks.remove(&cmd.network_id);
                     }
                 }
             }
@@ -10734,6 +10756,7 @@ impl DistributedNode {
                     nm_log!("[info] Unloaded network {} from local node", cmd.network_id);
                 }
                 state.network_load_fingerprints.remove(&cmd.network_id);
+                state.provisional_networks.remove(&cmd.network_id);
             }
             CommandType::Start | CommandType::Stop | CommandType::Repeat | CommandType::Reset => {
                 let net_arc = state.networks.get(&cmd.network_id).cloned();
@@ -11525,6 +11548,9 @@ impl DistributedNeuromorphic for DistributedNode {
         if !state.is_orchestrator {
             return Err(Status::permission_denied("Not an orchestrator"));
         }
+        // The reply needs nothing else from the state; taking the lock again
+        // after scheduling placement would wait behind that placement pass.
+        let manager_id = state.node_id.clone();
 
         let stable_registrations = validate_stable_registration_admission(
             &state,
@@ -11593,9 +11619,9 @@ impl DistributedNeuromorphic for DistributedNode {
                 .insert(node_id.clone(), net_res);
         }
 
-        // Trigger rebalance when new node joins. Registration callbacks run
-        // after releasing the state lock because they may persist management
-        // evidence and must never delay another heartbeat.
+        // Registration callbacks run after releasing the state lock because
+        // they may persist management evidence and must never delay another
+        // heartbeat.
         let registration_observations = stable_registrations.clone();
         let registration_handler = self
             .stable_worker_registration_handler
@@ -11628,12 +11654,22 @@ impl DistributedNeuromorphic for DistributedNode {
                 }
             }
         });
-        self.rebalance_networks().await;
+        // Place the new node off the RPC path, as heartbeats do. A placement
+        // pass over a held multi-hundred-MB checkpoint takes seconds, and
+        // passes are serialised; awaiting one here made every Join outlive
+        // the worker's RPC timeout once the shared brain's snapshot grew
+        // (404 MB, 10-14 s per Join against an 8 s timeout). Restarted
+        // workers then retried Join for hours, never heartbeated, never
+        // received their LoadNetwork and kept serving the network they had
+        // built from their own startup config. The node is registered above,
+        // so its LoadNetwork is queued by this pass, or by the orchestrator's
+        // periodic pass if another pass holds the gate, and is delivered by
+        // the worker's next heartbeat.
+        self.schedule_rebalance();
 
-        let state = self.state.read().await;
         Ok(Response::new(JoinResponse {
             success: true,
-            manager_id: state.node_id.clone(),
+            manager_id,
             initial_assignments: Vec::new(),
         }))
     }
@@ -13276,9 +13312,12 @@ impl DistributedNeuromorphic for DistributedNode {
         request: Request<NetworkActivityRequest>,
     ) -> Result<Response<NetworkActivityResponse>, Status> {
         let req = request.into_inner();
-        let net_arc = {
+        let (net_arc, provisional) = {
             let state = self.state.read().await;
-            state.networks.get(&req.network_id).cloned()
+            (
+                state.networks.get(&req.network_id).cloned(),
+                state.provisional_networks.contains(&req.network_id),
+            )
         };
 
         let Some(net_arc) = net_arc else {
@@ -13296,11 +13335,14 @@ impl DistributedNeuromorphic for DistributedNode {
             let sim_time_ms = net.runner.t_ms;
             let sensory_target_layer = net.runner.get_io_layers().0;
             let sensory_target_layer_u32 = sensory_target_layer.min(u32::MAX as usize) as u32;
-            let sensory_stage_assigned = if net.assigned_layers.is_empty() {
-                net.runner.layer_range.is_none()
-            } else {
-                net.assigned_layers.contains(&sensory_target_layer_u32)
-            };
+            // A provisional preload is not part of the placement: it owns no
+            // stage until the orchestrator's LoadNetwork has been applied.
+            let sensory_stage_assigned = !provisional
+                && if net.assigned_layers.is_empty() {
+                    net.runner.layer_range.is_none()
+                } else {
+                    net.assigned_layers.contains(&sensory_target_layer_u32)
+                };
             let (sensory_vec, sensory_history_vecs) = if sensory_stage_assigned {
                 let history = if net
                     .display_activity
@@ -13351,14 +13393,15 @@ impl DistributedNeuromorphic for DistributedNode {
                 net.runner.get_io_layers().1
             };
             let output_source_layer_u32 = output_source_layer.min(u32::MAX as usize) as u32;
-            let output_stage_assigned = if net.assigned_layers.is_empty() {
-                // Empty active ownership is a complete local network only
-                // when its Runner is unsliced. A warm compatibility copy
-                // retains a layer range but owns no active effects.
-                net.runner.layer_range.is_none()
-            } else {
-                net.assigned_layers.contains(&output_source_layer_u32)
-            };
+            let output_stage_assigned = !provisional
+                && if net.assigned_layers.is_empty() {
+                    // Empty active ownership is a complete local network only
+                    // when its Runner is unsliced. A warm compatibility copy
+                    // retains a layer range but owns no active effects.
+                    net.runner.layer_range.is_none()
+                } else {
+                    net.assigned_layers.contains(&output_source_layer_u32)
+                };
             let (output_vec, output_history_vecs) = if output_stage_assigned {
                 let history = if net
                     .display_activity
@@ -13813,6 +13856,205 @@ mod tests {
         assert!(response.acknowledged);
     }
 
+    /// The worker's join request as sent by a restarted worker: it reports
+    /// the network it preloaded from its own startup config, with no
+    /// orchestrator load applied yet.
+    fn restarted_worker_join(node_id: &str, network_id: &str) -> JoinRequest {
+        JoinRequest {
+            node_id: node_id.to_owned(),
+            address: "127.0.0.1:65534".to_owned(),
+            resources: Some(Resources::default()),
+            network_resources: HashMap::from([(
+                network_id.to_owned(),
+                NetworkResources {
+                    num_neurons: 215,
+                    layer_neuron_counts: HashMap::from([(0, 70), (1, 70), (2, 75)]),
+                    avg_step_time_ms: 2.0,
+                    load_fingerprint: 0,
+                },
+            )]),
+            stable_executors: Vec::new(),
+            stable_executor_capabilities: Vec::new(),
+        }
+    }
+
+    // Production 1 Dec 2026: with the shared brain's 404 MB checkpoint held,
+    // a placement pass took seconds and Join awaited one, so every Join
+    // outlived the worker's 8 s RPC timeout. Five restarted workers retried
+    // Join for hours and never received their LoadNetwork.
+    #[tokio::test]
+    async fn join_response_does_not_wait_for_an_active_rebalance() {
+        use proto::distributed_neuromorphic_server::DistributedNeuromorphic;
+
+        let node = DistributedNode::new("orch".to_string(), true);
+        // A planner pass is already running (or queued) on the gate.
+        let rebalance_guard = node.rebalance_gate.clone().lock_owned().await;
+        let response = tokio::time::timeout(
+            std::time::Duration::from_millis(100),
+            node.join(Request::new(restarted_worker_join("native-qc03", "shared"))),
+        )
+        .await
+        .expect("join must not wait for placement work")
+        .expect("join succeeds")
+        .into_inner();
+        assert!(response.success);
+        drop(rebalance_guard);
+
+        let state = node.state.read().await;
+        assert!(state.nodes.contains_key("native-qc03"));
+        assert!(state.peers.contains_key("native-qc03"));
+        assert!(state.last_heartbeat.contains_key("native-qc03"));
+    }
+
+    // The join no longer places the worker inline, so the placement it
+    // schedules must still queue the LoadNetwork that replaces the worker's
+    // startup network, including for a restarted worker that the previous
+    // distribution already lists.
+    #[tokio::test]
+    async fn join_schedules_the_load_for_a_restarted_worker() {
+        use proto::distributed_neuromorphic_server::DistributedNeuromorphic;
+
+        let node = DistributedNode::new("orch".to_string(), true);
+        let mut config = NetworkConfig::default();
+        config.num_sensory_neurons = 2;
+        config.num_hidden_layers = 2;
+        config.num_hidden_per_layer_initial = 3;
+        config.num_output_neurons = 2;
+        {
+            let mut state = node.state.write().await;
+            state.network_registry.insert(
+                "shared".to_owned(),
+                NetworkStatus {
+                    network_id: "shared".to_owned(),
+                    num_layers: 3,
+                    config_json: serde_json::to_string(&config).expect("config json"),
+                    neuron_model: "lif".to_owned(),
+                    learning_rule: "stdp".to_owned(),
+                    playing: true,
+                    // Placement made before the worker restarted.
+                    distribution: HashMap::from([(
+                        "native-qc03".to_owned(),
+                        LayerRange {
+                            layers: vec![0, 1, 2],
+                            ..Default::default()
+                        },
+                    )]),
+                    ..Default::default()
+                },
+            );
+        }
+
+        node.join(Request::new(restarted_worker_join("native-qc03", "shared")))
+            .await
+            .expect("join succeeds");
+
+        let queued = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                let queued = node
+                    .state
+                    .read()
+                    .await
+                    .pending_commands
+                    .get("native-qc03")
+                    .into_iter()
+                    .flatten()
+                    .any(|command| {
+                        command.r#type == proto::network_command::CommandType::LoadNetwork as i32
+                            && command.network_id == "shared"
+                            && !command.config_json.is_empty()
+                    });
+                if queued {
+                    return;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        assert!(
+            queued.is_ok(),
+            "the scheduled placement queues the restarted worker's LoadNetwork"
+        );
+    }
+
+    // Production 1 Dec 2026: restarted workers that had not received their
+    // LoadNetwork served the network they built from
+    // /usr/share/aarnn-rust/config.json under the shared brain's id, claiming
+    // every layer. /api/activity picked one as the output owner and reported
+    // a 4-hour-old startup network with silent outputs as the shared brain.
+    #[tokio::test]
+    async fn preloaded_network_owns_no_stage_until_the_orchestrator_places_it() {
+        use proto::distributed_neuromorphic_server::DistributedNeuromorphic;
+
+        let node = DistributedNode::new("native-qc03".to_string(), false);
+        let mut config = NetworkConfig::default();
+        config.num_sensory_neurons = 2;
+        config.num_hidden_layers = 2;
+        config.num_hidden_per_layer_initial = 3;
+        config.num_output_neurons = 2;
+        config.io_channels_are_biological = false;
+        config.output_source_layer = Some(1);
+        let runner = Runner::new(
+            LIFParams::default(),
+            STDPParams::default(),
+            config.clone(),
+            NeuronModel::Lif,
+            Learning::Stdp,
+        );
+        let mut preload = ManagedNetwork::new(
+            "shared".to_owned(),
+            runner,
+            config.clone(),
+            NeuronModel::Lif,
+            Learning::Stdp,
+            LIFParams::default(),
+            STDPParams::default(),
+        );
+        // The node preload claims every execution layer.
+        preload.assigned_layers = vec![0, 1, 2];
+        node.state
+            .write()
+            .await
+            .insert_provisional_network("shared".to_owned(), preload);
+
+        let activity = |node: DistributedNode| async move {
+            node.get_network_activity(Request::new(NetworkActivityRequest {
+                network_id: "shared".to_owned(),
+            }))
+            .await
+            .expect("activity response")
+            .into_inner()
+        };
+        let unplaced = activity(node.clone()).await;
+        assert!(!unplaced.output_stage_assigned);
+        assert!(!unplaced.sensory_stage_assigned);
+        assert!(unplaced.output_history.is_empty());
+
+        node.handle_command(NetworkCommand {
+            r#type: proto::network_command::CommandType::LoadNetwork as i32,
+            network_id: "shared".to_owned(),
+            config_json: serde_json::to_string(&config)
+                .expect("serialize config")
+                .into_bytes(),
+            layers: vec![0, 1],
+            redundant_layers: Vec::new(),
+            desired_aarnn_depth: 1,
+            neuron_model: "lif".to_owned(),
+            learning_rule: "stdp".to_owned(),
+        })
+        .await;
+        assert!(
+            !node
+                .state
+                .read()
+                .await
+                .provisional_networks
+                .contains("shared")
+        );
+        let placed = activity(node.clone()).await;
+        assert!(placed.output_stage_assigned);
+        assert!(placed.sensory_stage_assigned);
+    }
+
     #[tokio::test]
     async fn legacy_load_command_retries_until_exact_worker_fingerprint_is_reported() {
         use proto::distributed_neuromorphic_server::DistributedNeuromorphic;
@@ -13999,6 +14241,9 @@ mod tests {
         }))
         .await
         .expect("stable worker join");
+        // Join schedules placement off the RPC path; run the pass it (or the
+        // periodic rebalance) performs.
+        node.rebalance_networks().await;
 
         let state = node.state.read().await;
         let worker = state.nodes.get("stable-worker").expect("worker status");
