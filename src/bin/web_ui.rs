@@ -4,6 +4,10 @@
 //
 // Licensed under the MIT License. See LICENSE in the project root.
 
+#[path = "web_ui/mirror_activity.rs"]
+mod mirror_activity;
+use mirror_activity::MirrorActivity;
+
 use aarnn_rust::auth_store::{
     FileOidcPendingStore, FileSessionStore, OidcPendingRecord, SessionIdentityRecord, SessionRecord,
 };
@@ -316,6 +320,19 @@ struct Args {
     #[arg(long, default_value_t = 10)]
     central_auth_timeout_secs: u64,
 
+    /// Seconds an authenticated bearer session answer from the shared auth
+    /// service is reused before it is checked again. Revocations take effect
+    /// within this window; 0 checks every request.
+    #[arg(long, default_value_t = 30)]
+    central_auth_cache_ttl_secs: u64,
+
+    /// Milliseconds after a mirrored LLM exchange during which embodied
+    /// simulation input for the same network is deferred (HTTP 202), so the
+    /// brain's response to the exchange is not mixed with robot senses.
+    /// 0 never defers.
+    #[arg(long, default_value_t = 3_000)]
+    simulation_mirror_hold_ms: u64,
+
     /// Optional shared billing API base URL for token accounting.
     #[arg(long)]
     billing_api_base: Option<String>,
@@ -529,6 +546,9 @@ struct AppState {
     token_pricing: TokenPricing,
     commerce: CommerceConfig,
     llm_output_vocab: Arc<RwLock<DynamicOutputDecoder>>,
+    /// Mirrored LLM exchanges per network; embodied simulation input waits
+    /// while the brain is answering one (see `mirror_activity`).
+    llm_mirror_activity: Arc<MirrorActivity>,
     fpv_job_root: PathBuf,
     /// Hosted tenancy: when set, runtime workspaces are bounded by each
     /// owner's subscription entitlement from Billing.
@@ -1161,6 +1181,22 @@ fn apply_env_overrides(args: &mut Args) {
             .and_then(|value| value.parse::<u64>().ok())
         {
             args.central_auth_timeout_secs = timeout.max(1);
+        }
+    }
+    if args.central_auth_cache_ttl_secs == 30 {
+        if let Some(ttl) = env_opt("AARNN_CENTRAL_AUTH_CACHE_TTL_SECS")
+            .or_else(|| env_opt("NM_CENTRAL_AUTH_CACHE_TTL_SECS"))
+            .and_then(|value| value.parse::<u64>().ok())
+        {
+            args.central_auth_cache_ttl_secs = ttl;
+        }
+    }
+    if args.simulation_mirror_hold_ms == 3_000 {
+        if let Some(hold) = env_opt("AARNN_SIMULATION_MIRROR_HOLD_MS")
+            .or_else(|| env_opt("NM_SIMULATION_MIRROR_HOLD_MS"))
+            .and_then(|value| value.parse::<u64>().ok())
+        {
+            args.simulation_mirror_hold_ms = hold;
         }
     }
     if args.billing_api_base.is_none() {
@@ -2259,10 +2295,13 @@ async fn main() -> anyhow::Result<()> {
     validate_production_web_auth(&args)?;
     let auth_mode_val = AuthMode::parse(&args.auth_mode);
     let central_auth = match args.central_auth_api_base.clone() {
-        Some(base_url) if !base_url.trim().is_empty() => Some(Arc::new(CentralAuthClient::new(
-            base_url,
-            Duration::from_secs(args.central_auth_timeout_secs.max(1)),
-        )?)),
+        Some(base_url) if !base_url.trim().is_empty() => Some(Arc::new(
+            CentralAuthClient::new(
+                base_url,
+                Duration::from_secs(args.central_auth_timeout_secs.max(1)),
+            )?
+            .with_session_cache_ttl(Duration::from_secs(args.central_auth_cache_ttl_secs)),
+        )),
         _ => None,
     };
     let billing = match args.billing_api_base.clone() {
@@ -2506,6 +2545,9 @@ async fn main() -> anyhow::Result<()> {
         token_pricing,
         commerce,
         llm_output_vocab: Arc::new(RwLock::new(load_dynamic_output_decoder())),
+        llm_mirror_activity: Arc::new(MirrorActivity::new(Duration::from_millis(
+            args.simulation_mirror_hold_ms,
+        ))),
         fpv_job_root: fpv_job_root.clone(),
         tenancy,
     });
@@ -3916,7 +3958,7 @@ Use `POST /api/login` (local mode) or OIDC endpoints to establish a session.",
               { "name": "node_id", "in": "query", "required": false, "schema": { "type": "string" } }
             ],
             "responses": {
-              "200": { "description": "Activity vectors for sensory/hidden/output.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ActivityResponse" } } } },
+              "200": { "description": "Activity vectors for sensory/hidden/output. `llm_mirror` reports whether a mirrored LLM exchange currently holds the network (`active`, `in_flight`, `idle_ms`, `hold_ms`, `retry_after_ms`).", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ActivityResponse" } } } },
               "400": { "description": "Missing network_id or address.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } } },
               "401": { "description": "Unauthorised.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } } },
               "503": { "description": "Activity fetch failed.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } } }
@@ -4102,6 +4144,7 @@ Use `POST /api/login` (local mode) or OIDC endpoints to establish a session.",
             },
             "responses": {
               "200": { "description": "Virtual sensory frame accepted.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/AerInjectResponse" } } } },
+              "202": { "description": "Frame deferred, not injected: the brain is answering a mirrored LLM exchange for this network (in flight, or within the configured hold after it). Body: `status` `deferred`, `reason` `llm_mirror_active`, `retry_after_ms`, and the `llm_mirror` state. The robot should pause and retry after `retry_after_ms`.", "content": { "application/json": { "schema": { "type": "object" } } } },
               "400": { "description": "Invalid payload, missing stable source step/session, or target override.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } } },
               "401": { "description": "Unauthorised.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } } },
               "403": { "description": "Service identity or exact brain input grant denied.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } } },
@@ -8223,6 +8266,7 @@ async fn activity(
             "output_history": output_history,
             "output_source_layer": resp.output_source_layer,
             "output_stage_assigned": resp.output_stage_assigned,
+            "llm_mirror": state.llm_mirror_activity.status(&network_id),
             "neuromod": resp.neuromod.as_ref().map(|n| json!({
                 "t_ms": n.t_ms,
                 "depth": n.depth,
@@ -9712,8 +9756,17 @@ async fn llm_mirror(
     );
     let aer_payload_hex = hex::encode(&exchange.aer_payload);
     let spike_count = exchange.spike_indices.len();
+    // Embodied simulation input for this network waits while the exchange is
+    // stimulated and its output read, and for the configured hold after.
+    let mirror_guard = payload
+        .network_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|network_id| !network_id.is_empty())
+        .map(|network_id| state.llm_mirror_activity.begin(network_id));
     let stimulation =
         stimulate_llm_mirror(state.as_ref(), &payload, aer_payload_hex.as_str()).await;
+    drop(mirror_guard);
     // Decode before teaching.  Learning from `text` before decoding this same
     // exchange leaks the LLM target into the SNN candidate and inflates the
     // paired score.  The current observation may only affect later samples.
@@ -10268,6 +10321,23 @@ async fn aer_inject_with_authority(
             payload.node_id.is_some(),
         ) {
             return (StatusCode::BAD_REQUEST, Json(json!({ "error": message }))).into_response();
+        }
+        // A mirrored LLM exchange has priority over embodied exploration:
+        // the frame is not injected, and the robot is told when to retry.
+        // 202 keeps older controllers, which treat any 2xx as admitted,
+        // from backing off.
+        let mirror = state.llm_mirror_activity.status(payload.network_id.trim());
+        if mirror.active {
+            return (
+                StatusCode::ACCEPTED,
+                Json(json!({
+                    "status": "deferred",
+                    "reason": "llm_mirror_active",
+                    "retry_after_ms": mirror.retry_after_ms,
+                    "llm_mirror": mirror,
+                })),
+            )
+                .into_response();
         }
     }
     let orchestrator_addr = match state.cluster_targets.resolve(payload.addr.as_deref()) {

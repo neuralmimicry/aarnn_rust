@@ -52,6 +52,20 @@ the viewer's connection.
    reference never advances or orders biological events and creates no
    slowest-network barrier. Each brain retains its own logical clock and
    source-time mapping, as specified in Section 3.4.
+8. A mirrored LLM exchange has priority over embodied exploration of the same
+   network. Gail mirrors each exchange through `/api/llm/mirror` and reads the
+   network's output back as the brain's answer, so robot senses must not mix
+   into it. While an exchange for a network is being stimulated, and for
+   `--simulation-mirror-hold-ms` (default 3000; env
+   `AARNN_SIMULATION_MIRROR_HOLD_MS`, 0 disables) after it ends, the
+   simulation route answers `202` with `status: deferred`,
+   `reason: llm_mirror_active` and `retry_after_ms`, and injects nothing.
+   `/api/activity` reports the same state as `llm_mirror`. Controllers pause
+   (finish any running motor primitive, then hold a safe posture) and resume
+   exploring when frames are admitted again. `202` keeps older controllers,
+   which treat any `2xx` as admitted, from backing off. With Gail's measured
+   rate (about 500 exchanges an hour, median gap 7 s) a 3 s hold leaves the
+   robot about 60 % of the time to explore.
 
 ## Consequences
 
@@ -65,7 +79,14 @@ own logical time and versioned source-time mapping, and that wall-clock
 reference never determines causal order.
 
 Revocation is enforced on every input request through the authenticated
-principal and existing brain-scoped grant. Rollout must update the API route
+principal and existing brain-scoped grant. The gateway reuses an
+authenticated bearer session from the shared auth service for
+`--central-auth-cache-ttl-secs` (default 30; env
+`AARNN_CENTRAL_AUTH_CACHE_TTL_SECS`, 0 checks every request), so revoking the
+service token itself takes effect within that window. Removing the exact
+grant or the allow-list entry is still immediate. Without the cache every
+robot frame and every mirrored exchange queued behind a synchronous call to
+the auth service, which made each frame take 3-19 s. Rollout must update the API route
 and Webots client together; the old and new endpoint contracts are not
 interchangeable. This ADR does not claim replicated Phase 7 management
 authority, browser acceptance or neural-output acceptance.

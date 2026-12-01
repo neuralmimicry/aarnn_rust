@@ -6,8 +6,11 @@ use anyhow::Context;
 use reqwest::{Client, Method, StatusCode};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::collections::HashMap;
 use std::fmt;
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]
 pub struct CentralSessionResponse {
@@ -109,6 +112,66 @@ pub struct CentralTokenActionResponse {
 #[derive(Clone, Debug)]
 pub struct CentralAuthClient {
     api: SharedApiClient,
+    session_cache: Option<Arc<SessionCache>>,
+}
+
+/// Upper bound on cached bearer sessions. Callers are a handful of service
+/// accounts plus signed-in users; past the bound new tokens are simply not
+/// cached, so a flood of distinct tokens cannot grow memory.
+const SESSION_CACHE_MAX_ENTRIES: usize = 4_096;
+
+/// Short-lived cache of authenticated `/api/session` answers.
+///
+/// Every bearer request to the AARNN gateway used to call the shared auth
+/// service synchronously. Service accounts (the Webots robot, Gail's mirror)
+/// send several requests a second, so the auth service queued them and the
+/// gateway answered after seconds or with `authentication_service_unavailable`.
+/// Only authenticated answers are cached, keyed by a SHA-256 of the token so
+/// the map never holds raw credentials. A revoked token or changed grant
+/// takes effect after at most `ttl`.
+#[derive(Debug)]
+struct SessionCache {
+    ttl: Duration,
+    entries: Mutex<HashMap<[u8; 32], (Instant, CentralSessionResponse)>>,
+}
+
+impl SessionCache {
+    fn new(ttl: Duration) -> Self {
+        Self {
+            ttl,
+            entries: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn key(access_token: &str) -> [u8; 32] {
+        Sha256::digest(access_token.trim().as_bytes()).into()
+    }
+
+    fn get(&self, key: &[u8; 32], now: Instant) -> Option<CentralSessionResponse> {
+        let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        match entries.get(key) {
+            Some((expires_at, session)) if *expires_at > now => Some(session.clone()),
+            Some(_) => {
+                entries.remove(key);
+                None
+            }
+            None => None,
+        }
+    }
+
+    fn insert(&self, key: [u8; 32], session: &CentralSessionResponse, now: Instant) {
+        if !session.authenticated {
+            return;
+        }
+        let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        if entries.len() >= SESSION_CACHE_MAX_ENTRIES && !entries.contains_key(&key) {
+            entries.retain(|_, (expires_at, _)| *expires_at > now);
+            if entries.len() >= SESSION_CACHE_MAX_ENTRIES {
+                return;
+            }
+        }
+        entries.insert(key, (now + self.ttl, session.clone()));
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -225,7 +288,15 @@ impl CentralAuthClient {
     pub fn new(base_url: impl Into<String>, timeout: Duration) -> anyhow::Result<Self> {
         Ok(Self {
             api: SharedApiClient::new(base_url, timeout, "central auth")?,
+            session_cache: None,
         })
+    }
+
+    /// Cache authenticated session answers for `ttl` (see [`SessionCache`]).
+    /// A zero `ttl` keeps every request uncached.
+    pub fn with_session_cache_ttl(mut self, ttl: Duration) -> Self {
+        self.session_cache = (!ttl.is_zero()).then(|| Arc::new(SessionCache::new(ttl)));
+        self
     }
 
     pub fn configured(&self) -> bool {
@@ -236,14 +307,28 @@ impl CentralAuthClient {
         &self,
         access_token: &str,
     ) -> Result<CentralSessionResponse, CentralApiError> {
-        self.api
+        let cache_key = self
+            .session_cache
+            .as_ref()
+            .map(|_| SessionCache::key(access_token));
+        if let (Some(cache), Some(key)) = (self.session_cache.as_ref(), cache_key.as_ref()) {
+            if let Some(session) = cache.get(key, Instant::now()) {
+                return Ok(session);
+            }
+        }
+        let session: CentralSessionResponse = self
+            .api
             .request_json(
                 Method::GET,
                 "/api/session",
                 None::<&Value>,
                 Some(access_token),
             )
-            .await
+            .await?;
+        if let (Some(cache), Some(key)) = (self.session_cache.as_ref(), cache_key) {
+            cache.insert(key, &session, Instant::now());
+        }
+        Ok(session)
     }
 
     pub async fn login(
@@ -389,4 +474,82 @@ async fn decode_response<T: for<'de> Deserialize<'de>>(
     }
     serde_json::from_value(payload)
         .map_err(|err| CentralApiError::from_client_error(err.to_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn session(user: &str, authenticated: bool) -> CentralSessionResponse {
+        CentralSessionResponse {
+            authenticated,
+            user: Some(user.to_string()),
+            ..CentralSessionResponse::default()
+        }
+    }
+
+    #[test]
+    fn session_cache_returns_authenticated_answers_until_they_expire() {
+        let cache = SessionCache::new(Duration::from_secs(30));
+        let now = Instant::now();
+        let key = SessionCache::key("token-a");
+        cache.insert(key, &session("webots", true), now);
+        let hit = cache
+            .get(&key, now + Duration::from_secs(29))
+            .expect("cached within ttl");
+        assert_eq!(hit.user.as_deref(), Some("webots"));
+        assert!(cache.get(&key, now + Duration::from_secs(30)).is_none());
+        assert!(
+            cache.get(&key, now).is_none(),
+            "an expired entry is evicted on read"
+        );
+    }
+
+    #[test]
+    fn session_cache_never_stores_unauthenticated_answers() {
+        let cache = SessionCache::new(Duration::from_secs(30));
+        let now = Instant::now();
+        let key = SessionCache::key("token-b");
+        cache.insert(key, &session("anon", false), now);
+        assert!(cache.get(&key, now).is_none());
+    }
+
+    #[test]
+    fn session_cache_keys_are_token_digests_and_ignore_surrounding_space() {
+        assert_eq!(SessionCache::key("abc"), SessionCache::key(" abc\n"));
+        assert_ne!(SessionCache::key("abc"), SessionCache::key("abd"));
+    }
+
+    #[test]
+    fn session_cache_stops_growing_at_its_bound() {
+        let cache = SessionCache::new(Duration::from_secs(30));
+        let now = Instant::now();
+        for index in 0..SESSION_CACHE_MAX_ENTRIES {
+            cache.insert(
+                SessionCache::key(&format!("token-{index}")),
+                &session("u", true),
+                now,
+            );
+        }
+        let extra = SessionCache::key("one-too-many");
+        cache.insert(extra, &session("u", true), now);
+        assert!(
+            cache.get(&extra, now).is_none(),
+            "full cache skips new tokens"
+        );
+        // Expired entries are reclaimed before a new token is refused.
+        let later = now + Duration::from_secs(31);
+        cache.insert(extra, &session("u", true), later);
+        assert!(cache.get(&extra, later).is_some());
+    }
+
+    #[test]
+    fn zero_ttl_disables_the_session_cache() {
+        let client = CentralAuthClient::new("http://127.0.0.1:9", Duration::from_secs(1))
+            .expect("client")
+            .with_session_cache_ttl(Duration::ZERO);
+        assert!(client.session_cache.is_none());
+        let cached = client.with_session_cache_ttl(Duration::from_secs(30));
+        assert!(cached.session_cache.is_some());
+    }
 }
