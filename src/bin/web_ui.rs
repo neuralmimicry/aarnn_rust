@@ -9954,8 +9954,10 @@ async fn aer_infer(
 }
 
 /// Default length, in simulation steps, of the response window read after an
-/// injected sensory frame (`AARNN_LLM_RESPONSE_WINDOW_STEPS`).
-const DEFAULT_RESPONSE_WINDOW_STEPS: u64 = 32;
+/// injected sensory frame (`AARNN_LLM_RESPONSE_WINDOW_STEPS`). The slowest
+/// production output owner steps about five times a second, so 20 steps fit
+/// the default 5 s inference timeout with room to find the owner first.
+const DEFAULT_RESPONSE_WINDOW_STEPS: u64 = 20;
 const MAX_RESPONSE_WINDOW_STEPS: u64 = 4096;
 
 fn response_window_steps() -> u64 {

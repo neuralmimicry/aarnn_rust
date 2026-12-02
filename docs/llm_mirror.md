@@ -30,7 +30,7 @@ steps after the injected frame, not one step:
 
 - The window opens at the output owner's step once the frame has been
   accepted. It covers the next `AARNN_LLM_RESPONSE_WINDOW_STEPS` steps
-  (default 32, range 1–4096). The owner's activity history holds the last
+  (default 20, range 1–4096). The owner's activity history holds the last
   128 steps, one frame per step, so successive reads cover every step of
   the window.
 - `AARNN_LLM_INFERENCE_TIMEOUT_MS` bounds the whole read, finding the owner
