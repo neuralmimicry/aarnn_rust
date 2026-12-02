@@ -3232,3 +3232,65 @@ biological input.
   governed admission and uses the existing per-worker bounded transports.
   Authority: user direction, `INV-002`, `INV-007`, `INV-014`, `INV-017` and
   Sections 10, 18 and 21 of the distributed emulator specification.
+
+## Verification update — 2026-12-02: populous region forced the placement fallback
+
+Production evidence: the orchestrator on qc05 logged `hierarchical placement
+planner fell back for neuralmimicry-shared-snn: sub-shard … cannot fit on any
+latency-reachable host` on every placement pass (total_work 5,028, target 359,
+seven workers with budgets of 1,063-1,120 units). The 18:00 UTC snapshot shows
+why: growth had put 3,490 of the 3,859 neurons into one region of layer 1
+(`right cortex`), and `area_layer_units` made each region/layer one
+indivisible unit. Host budgets are proportional shares of the neuron count plus
+one target-sized fragment, so no host could take that unit and the runtime fell
+back to latency-blind proportional layer assignment. No host lacked real
+resources: every worker reported 9-64 GB of headroom against about 40 KB of
+planned state.
+
+- [x] `area_layer_units` splits a region/layer slice into index-ordered parts of
+  at most `AREA_LAYER_UNIT_MAX_NEURONS` (32, the topology-block size). Part 0
+  keeps the whole-slice identity and growth only appends, so plans stay
+  deterministic and append-stable.
+- [x] `plan_active_layer_assignments` reserves headroom for the largest unit
+  (`max(target, largest unit)`) and budgets for at least the units' total work,
+  so latency-first packing cannot strand a unit. A regression test replays the
+  recorded layout on seven hosts and fails without the headroom change.
+- [x] Packing the recorded layout: before, it fails on the 3,490 unit; after,
+  the bounded units spread 480-819 units over all seven hosts.
+
+Remaining limit: the compatibility worker still executes a complete layer on
+one host, so the layer-1 cortex runs on a single worker however finely it is
+planned. Spreading it needs the open item above, shard-owned placement
+replacing layer-range assignment. The growth imbalance (no left-cortex neurons
+in layer 1) is a separate biological-layout question.
+
+## Verification update — 2026-12-02: primary load grace stops a placement oscillation
+
+Production evidence: after the AARNN #63 rollout restarted the orchestrator and
+the qc01 engine (20:04 UTC), the shared brain oscillated for over 40 minutes.
+qc01 loaded and unloaded it 55 times, the planner fallback fired every ~8 s
+(77 times in 10 minutes), and two in three Gail mirror stimulations timed out
+(`stream_spikes via http://aarnn-orchestrator:50051 timed out after 10000 ms`).
+
+The loop:
+1. A pass over all seven workers gave qc01 both layers, which made it the
+   primary.
+2. qc01 needs about 7 s to load the 557 MB checkpoint. Inside that window,
+   other workers' topology-change heartbeats started the next pass.
+3. That pass found the primary missing from the reported network affinity,
+   called it stale, and restricted the targets to the six workers that already
+   held the network.
+4. qc01 was unloaded, the eligible set changed back to seven, and the cycle
+   repeated.
+
+The stale-primary rule (1bb5c36) is correct for a primary that lost the
+network, but it could not tell one apart from a primary that was still loading.
+
+- [x] The orchestrator records when a rebalance pass gives a network a new
+  primary (`primary_assigned_at`). Until `NM_PRIMARY_LOAD_GRACE_SECS` (default
+  60) has passed, a missing report from that primary means "loading", not
+  "stale".
+- [x] Primaries found already in place, for example after a restart, are still
+  judged at once. `sharded_rebalance_replaces_a_primary_that_no_longer_hosts_the_network`
+  still passes. `sharded_rebalance_lets_a_just_assigned_primary_finish_loading`
+  covers the new case.

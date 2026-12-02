@@ -191,6 +191,45 @@ fn physical_area_labels_are_deterministic_and_growth_is_append_stable() {
 }
 
 #[test]
+fn a_populous_region_is_split_into_bounded_append_stable_units() {
+    let cortex = |index: u64| PhysicalNeuronLocation {
+        layer: 1,
+        index,
+        x: None,
+        y: None,
+        z: None,
+        region_label: Some("Right Cortex".to_owned()),
+    };
+    let locations = (0..100).map(cortex).collect::<Vec<_>>();
+    let units = area_layer_units("brain", &BTreeMap::from([(1, 100)]), &locations, 8);
+    assert_eq!(
+        units.iter().map(|unit| unit.work_units).collect::<Vec<_>>(),
+        vec![32, 32, 32, 4]
+    );
+    assert!(
+        units
+            .iter()
+            .all(|unit| unit.area_label == "right cortex" && unit.layer == 1)
+    );
+    assert_eq!(
+        units
+            .iter()
+            .map(|unit| unit.neuron_id)
+            .collect::<std::collections::BTreeSet<_>>()
+            .len(),
+        units.len()
+    );
+
+    // Growth appends indices: full parts keep their identity and size.
+    let grown_locations = (0..130).map(cortex).collect::<Vec<_>>();
+    let grown = area_layer_units("brain", &BTreeMap::from([(1, 130)]), &grown_locations, 8);
+    assert_eq!(grown.len(), 5);
+    for full_part in &units[..3] {
+        assert!(grown.contains(full_part));
+    }
+}
+
+#[test]
 fn snapshot_import_export_round_trip_keeps_additive_placement_schema_compatible() {
     let original = serde_json::to_string(&Snapshot::default()).unwrap();
     let decoded = decode_snapshot_with_profile_backfill(&original).unwrap();

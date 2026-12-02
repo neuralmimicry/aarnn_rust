@@ -3349,6 +3349,13 @@ fn build_sharded_node_assignments(
     build_sharded_node_assignments_preferred(target_node_capacities, total_layers, None)
 }
 
+/// Per-node `(node, active layers, redundant layers)` assignments and the
+/// hierarchical placement telemetry that produced them.
+type ActiveLayerPlan = (
+    Vec<(String, Vec<u32>, Vec<u32>)>,
+    Vec<proto::HierarchicalPlacementShard>,
+);
+
 /// Run the hierarchical planner for the currently executable layer
 /// compatibility worker. Each assigned layer is an executable physical
 /// sub-shard; the worker protocol still accepts whole layer ranges, so a
@@ -3363,16 +3370,43 @@ fn plan_active_layer_assignments(
     target_nodes: &[(String, f32)],
     node_statuses: &HashMap<String, NodeStatus>,
     transport_stats: &HashMap<String, SpikeTransportStats>,
-) -> Option<(
-    Vec<(String, Vec<u32>, Vec<u32>)>,
-    Vec<proto::HierarchicalPlacementShard>,
-)> {
+) -> Option<ActiveLayerPlan> {
+    if total_layers == 0 || target_nodes.is_empty() {
+        return None;
+    }
+    let units = placement_units_from_payload(network_id, payload, known_counts);
+    plan_active_layer_assignments_for_units(
+        network_id,
+        home_node,
+        total_layers,
+        units,
+        known_counts,
+        target_nodes,
+        node_statuses,
+        transport_stats,
+    )
+}
+
+/// [`plan_active_layer_assignments`] after the payload has been reduced to
+/// area/layer planning units; split out so the placement budget can be tested
+/// against a recorded production layout without decoding a snapshot.
+#[allow(clippy::too_many_arguments)]
+fn plan_active_layer_assignments_for_units(
+    network_id: &str,
+    home_node: &str,
+    total_layers: u32,
+    units: Vec<crate::hierarchical_sharding::NeuralUnit>,
+    known_counts: &HashMap<u32, u64>,
+    target_nodes: &[(String, f32)],
+    node_statuses: &HashMap<String, NodeStatus>,
+    transport_stats: &HashMap<String, SpikeTransportStats>,
+) -> Option<ActiveLayerPlan> {
     use crate::hierarchical_sharding::{
         HierarchicalShardingRequest, HostCapacity, LatencyMatrix, NeuralNetworkInput,
         plan_hierarchical_shards,
     };
 
-    if total_layers == 0 || target_nodes.is_empty() {
+    if total_layers == 0 || target_nodes.is_empty() || units.is_empty() {
         return None;
     }
     let mut nodes = target_nodes.to_vec();
@@ -3382,15 +3416,24 @@ fn plan_active_layer_assignments(
         .find(|(node_id, _)| node_id == home_node)
         .map(|(node_id, _)| node_id.as_str())
         .unwrap_or(nodes[0].0.as_str());
+    // The proportional shares below must cover every unit the planner packs,
+    // so never budget for less work than the units actually carry.
     let total_work = (0..total_layers)
         .map(|layer| known_counts.get(&layer).copied().unwrap_or(1).max(1))
-        .sum::<u64>();
+        .sum::<u64>()
+        .max(units.iter().map(|unit| unit.work_units).sum::<u64>());
     let total_state = total_work.saturating_mul(8).max(1);
     let target_sub_shard_work_units = (total_work / (nodes.len().saturating_mul(2) as u64)).max(1);
-    // Area blocks are indivisible planning units. Reserve one target-sized
-    // fragment on each host so latency-first placement does not strand the
-    // final block when proportional capacities divide the total exactly.
-    let placement_fragment_headroom = target_sub_shard_work_units;
+    // Area blocks are indivisible planning units. Reserve, on each host, room
+    // for one more fragment of the largest of them, so latency-first placement
+    // can never strand a block: if every host refused a unit of work w, each
+    // would already hold more than its proportional share, which together is
+    // at least the whole network. A target-sized reserve alone was not enough
+    // once a unit outgrew the target (2 Dec 2026: one cortex unit of about
+    // 3,500 neurons against a target of 359), and the planner then failed on
+    // every pass.
+    let largest_unit_work = units.iter().map(|unit| unit.work_units).max().unwrap_or(1);
+    let placement_fragment_headroom = target_sub_shard_work_units.max(largest_unit_work);
     let capacity_sum = nodes
         .iter()
         .map(|(_, capacity)| capacity.max(0.001))
@@ -3452,10 +3495,6 @@ fn plan_active_layer_assignments(
         };
         latency_measurements.push((home_node.to_owned(), node_id.clone(), latency_us));
     }
-    let units = placement_units_from_payload(network_id, payload, known_counts);
-    if units.is_empty() {
-        return None;
-    }
     let latency = LatencyMatrix::new(
         nodes.iter().map(|(node_id, _)| node_id.clone()).collect(),
         latency_measurements,
@@ -3482,7 +3521,7 @@ fn plan_active_layer_assignments(
                 network_id,
                 error,
                 total_work,
-                (total_work / (nodes.len().saturating_mul(2) as u64)).max(1),
+                target_sub_shard_work_units,
                 hosts
                     .iter()
                     .map(|host| (host.node_id.clone(), host.capacity_units, host.memory_bytes))
@@ -3827,6 +3866,40 @@ fn preserve_sharded_node_assignments(
         return None;
     }
     Some(assignments)
+}
+
+/// How long a newly assigned primary may take to load a network and report
+/// it before placement treats it as stale. Loading the 557 MB shared-brain
+/// checkpoint takes about 7 s on qc01; topology-change heartbeats from the
+/// other workers re-ran placement inside that window, declared the loading
+/// primary stale, unloaded it and reassigned it on the next pass (2 Dec 2026:
+/// 55 load/unload cycles in 40 minutes after an orchestrator restart, with
+/// two in three Gail mirror stimulations timing out).
+const PRIMARY_LOAD_GRACE_DEFAULT: Duration = Duration::from_secs(60);
+
+fn primary_load_grace() -> Duration {
+    std::env::var("NM_PRIMARY_LOAD_GRACE_SECS")
+        .ok()
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .map(Duration::from_secs)
+        .unwrap_or(PRIMARY_LOAD_GRACE_DEFAULT)
+}
+
+/// Whether `primary` became the network's primary less than `grace` ago, so
+/// a missing report means it is still loading rather than that it lost the
+/// network.
+fn primary_still_loading(
+    assigned: Option<&(String, std::time::Instant)>,
+    primary: Option<&str>,
+    now: std::time::Instant,
+    grace: Duration,
+) -> bool {
+    match (assigned, primary) {
+        (Some((node_id, since)), Some(primary)) => {
+            node_id == primary && now.saturating_duration_since(*since) < grace
+        }
+        _ => false,
+    }
 }
 
 fn primary_owner_missing_from_network_affinity(
@@ -5494,6 +5567,11 @@ pub struct NodeState {
     // Cluster-wide status (only relevant if is_orchestrator)
     pub nodes: HashMap<String, NodeStatus>,
     pub network_registry: HashMap<String, NetworkStatus>,
+    /// When each network's current primary (the node holding most of its
+    /// layers) first appeared in its distribution. A primary that has not yet
+    /// reported the network is only treated as stale after a load grace, so a
+    /// newly assigned owner can finish loading before placement replans.
+    primary_assigned_at: HashMap<String, (String, std::time::Instant)>,
     /// Networks that have crossed into the stable-worker profile. This marker
     /// remains after a worker disappears so the legacy layer scheduler cannot
     /// silently reacquire the brain without an explicit migration transaction.
@@ -5923,6 +6001,7 @@ impl DistributedNode {
                 mpi_receiver_started: false,
                 nodes: HashMap::new(),
                 network_registry: HashMap::new(),
+                primary_assigned_at: HashMap::new(),
                 stable_network_ids: HashSet::new(),
                 network_snapshots: NetworkSnapshots::default(),
                 consistent_cut_epochs: HashMap::new(),
@@ -9697,6 +9776,12 @@ impl DistributedNode {
                     .map(|node_id| (net_id.clone(), node_id))
             })
             .collect();
+        // Only primaries this orchestrator assigned recently get a load grace
+        // (recorded at the end of the pass that chose them). A primary found
+        // already in place, for example after a restart, is judged at once.
+        let primary_now = std::time::Instant::now();
+        let primary_assigned_at = state.primary_assigned_at.clone();
+        let primary_load_grace = primary_load_grace();
         let stable_network_ids = state.stable_network_ids.clone();
         // Parse each large checkpoint once per rebalance into a compact
         // metadata projection. The placement loop below reuses it for layer
@@ -9892,6 +9977,11 @@ impl DistributedNode {
             let stale_primary_owner = primary_owner_missing_from_network_affinity(
                 existing_primary_nodes.get(net_id).map(String::as_str),
                 active_network_nodes,
+            ) && !primary_still_loading(
+                primary_assigned_at.get(net_id),
+                existing_primary_nodes.get(net_id).map(String::as_str),
+                primary_now,
+                primary_load_grace,
             );
             // Affinity preserves placement for single-target networks, but it
             // must not prevent a sharded network from expanding onto workers
@@ -10305,6 +10395,28 @@ impl DistributedNode {
 
         for (node_id, cmd) in all_pending {
             enqueue_pending_command(pending_commands, node_id, cmd);
+        }
+
+        // Remember when this pass gave a network a new primary, so the next
+        // passes let it load before treating it as stale.
+        let assigned_now = std::time::Instant::now();
+        let new_primaries = state
+            .network_registry
+            .iter()
+            .filter_map(|(net_id, status)| {
+                primary_node_for_distribution(&status.distribution)
+                    .map(|node_id| (net_id.clone(), node_id))
+            })
+            .collect::<HashMap<_, _>>();
+        state
+            .primary_assigned_at
+            .retain(|net_id, (node_id, _)| new_primaries.get(net_id) == Some(node_id));
+        for (net_id, primary) in new_primaries {
+            if existing_primary_nodes.get(&net_id) != Some(&primary) {
+                state
+                    .primary_assigned_at
+                    .insert(net_id, (primary, assigned_now));
+            }
         }
     }
 
@@ -17074,6 +17186,68 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn sharded_rebalance_lets_a_just_assigned_primary_finish_loading() {
+        let node = DistributedNode::new("orch".to_string(), true);
+        {
+            let mut state = node.state.write().await;
+            for (node_id, active_networks) in [
+                ("sm00", Vec::new()),
+                ("qc02", vec!["celegans_01".to_string()]),
+                ("qc04", vec!["celegans_01".to_string()]),
+            ] {
+                state.nodes.insert(
+                    node_id.to_string(),
+                    NodeStatus {
+                        node_id: node_id.to_string(),
+                        address: format!("{node_id}:50051"),
+                        resources: Some(Resources::default()),
+                        active_networks,
+                        stable_executors: Vec::new(),
+                        stable_executor_capabilities: Vec::new(),
+                    },
+                );
+            }
+            state.network_registry.insert(
+                "celegans_01".to_string(),
+                proto::NetworkStatus {
+                    network_id: "celegans_01".to_string(),
+                    num_layers: 3,
+                    distribution: HashMap::from([(
+                        "sm00".to_string(),
+                        LayerRange {
+                            layers: vec![0, 1, 2],
+                            layer_neuron_counts: HashMap::from([(0, 24), (1, 32), (2, 96)]),
+                            backup_layers: Vec::new(),
+                        },
+                    )]),
+                    ..Default::default()
+                },
+            );
+            // The previous pass made sm00 the primary a moment ago; its
+            // LoadNetwork is still being applied.
+            state.primary_assigned_at.insert(
+                "celegans_01".to_string(),
+                ("sm00".to_string(), std::time::Instant::now()),
+            );
+        }
+
+        node.rebalance_networks().await;
+
+        let state = node.state.read().await;
+        let distribution = &state
+            .network_registry
+            .get("celegans_01")
+            .expect("network retained")
+            .distribution;
+        assert!(
+            distribution
+                .get("sm00")
+                .is_some_and(|assignment| assignment.layers.contains(&0)),
+            "a primary still inside its load grace keeps its layers: {distribution:?}"
+        );
+    }
+
     #[test]
     fn sharded_rebalance_rebuilds_when_a_new_target_joins() {
         let previous = HashMap::from([
@@ -17455,6 +17629,169 @@ mod tests {
             assignments,
             vec![("node-a".to_string(), vec![0], Vec::new())]
         );
+    }
+
+    /// The shared brain's layout at 18:00 UTC on 2 Dec 2026: growth had put
+    /// 3,490 of the 3,859 neurons into one region of layer 1.
+    fn recorded_shared_brain_layout() -> (
+        BTreeMap<u32, u64>,
+        Vec<crate::hierarchical_sharding::PhysicalNeuronLocation>,
+    ) {
+        use crate::hierarchical_sharding::PhysicalNeuronLocation;
+        let regions: [(u32, &str, u64); 4] = [
+            (0, "Left Cortex", 252),
+            (0, "Cerebellum", 4),
+            (1, "Right Cortex", 3_490),
+            (1, "Cerebellum", 113),
+        ];
+        let mut counts = BTreeMap::<u32, u64>::new();
+        let mut locations = Vec::new();
+        for (layer, region, neurons) in regions {
+            let next = counts.entry(layer).or_default();
+            for index in *next..*next + neurons {
+                locations.push(PhysicalNeuronLocation {
+                    layer,
+                    index,
+                    x: None,
+                    y: None,
+                    z: None,
+                    region_label: Some(region.to_owned()),
+                });
+            }
+            *next += neurons;
+        }
+        (counts, locations)
+    }
+
+    fn seven_equal_hosts() -> Vec<(String, f32)> {
+        (0..7).map(|index| (format!("node-{index}"), 1.0)).collect()
+    }
+
+    #[test]
+    fn hierarchical_planner_places_one_populous_region_without_falling_back() {
+        use crate::hierarchical_sharding::{
+            AREA_LAYER_UNIT_MAX_NEURONS, NeuralUnit, NeuralUnitKind, area_layer_units,
+        };
+        let (counts, locations) = recorded_shared_brain_layout();
+        let known_counts = counts
+            .iter()
+            .map(|(&l, &c)| (l, c))
+            .collect::<HashMap<_, _>>();
+
+        // Whole-region units, as planned before units were bounded: the
+        // headroom must still let latency-first packing place every one.
+        let whole_regions = locations
+            .iter()
+            .fold(
+                BTreeMap::<(u32, String), u64>::new(),
+                |mut acc, location| {
+                    *acc.entry((
+                        location.layer,
+                        location.region_label.clone().unwrap_or_default(),
+                    ))
+                    .or_default() += 1;
+                    acc
+                },
+            )
+            .into_iter()
+            .enumerate()
+            .map(|(index, ((layer, region), neurons))| NeuralUnit {
+                network_id: "shared".to_owned(),
+                area_id: index as u64 + 1,
+                area_label: region,
+                layer,
+                neuron_id: crate::deterministic::NeuronId::new(index as u64 + 1).unwrap(),
+                kind: NeuralUnitKind::AreaLayerAggregate,
+                work_units: neurons,
+                state_bytes: neurons * 8,
+            })
+            .collect::<Vec<_>>();
+        assert!(
+            plan_active_layer_assignments_for_units(
+                "shared",
+                "node-0",
+                2,
+                whole_regions,
+                &known_counts,
+                &seven_equal_hosts(),
+                &HashMap::new(),
+                &HashMap::new(),
+            )
+            .is_some(),
+            "a region larger than the sub-shard target must not force the fallback"
+        );
+
+        // The units the runtime now builds are bounded and still cover every
+        // neuron exactly once.
+        let units = area_layer_units("shared", &counts, &locations, 8);
+        assert!(
+            units
+                .iter()
+                .all(|unit| unit.work_units <= AREA_LAYER_UNIT_MAX_NEURONS)
+        );
+        assert_eq!(
+            units.iter().map(|unit| unit.work_units).sum::<u64>(),
+            counts.values().sum::<u64>()
+        );
+        let (assignments, telemetry) = plan_active_layer_assignments_for_units(
+            "shared",
+            "node-0",
+            2,
+            units,
+            &known_counts,
+            &seven_equal_hosts(),
+            &HashMap::new(),
+            &HashMap::new(),
+        )
+        .expect("bounded units place without the fallback");
+        let mut assigned = assignments
+            .iter()
+            .flat_map(|(_, layers, _)| layers.iter().copied())
+            .collect::<Vec<_>>();
+        assigned.sort_unstable();
+        assigned.dedup();
+        assert_eq!(assigned, vec![0, 1]);
+        assert!(!telemetry.is_empty());
+    }
+
+    #[test]
+    fn a_newly_assigned_primary_is_loading_not_stale_until_the_grace_ends() {
+        // 2 Dec 2026: qc01 needs about 7 s to load the shared brain, while
+        // other workers' topology heartbeats re-ran placement within that
+        // window. Treating the loading primary as stale unloaded it every pass.
+        let assigned_at = std::time::Instant::now();
+        let assigned = ("tenant-aarnn-qc01".to_owned(), assigned_at);
+        let grace = Duration::from_secs(60);
+        let active = vec!["native-qc00".to_owned(), "native-sm01".to_owned()];
+
+        assert!(primary_owner_missing_from_network_affinity(
+            Some("tenant-aarnn-qc01"),
+            &active
+        ));
+        assert!(primary_still_loading(
+            Some(&assigned),
+            Some("tenant-aarnn-qc01"),
+            assigned_at + Duration::from_secs(7),
+            grace,
+        ));
+        assert!(!primary_still_loading(
+            Some(&assigned),
+            Some("tenant-aarnn-qc01"),
+            assigned_at + Duration::from_secs(61),
+            grace,
+        ));
+        assert!(!primary_still_loading(
+            Some(&assigned),
+            Some("native-qc00"),
+            assigned_at + Duration::from_secs(7),
+            grace,
+        ));
+        assert!(!primary_still_loading(
+            None,
+            Some("tenant-aarnn-qc01"),
+            assigned_at,
+            grace,
+        ));
     }
 
     #[test]
