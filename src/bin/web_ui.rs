@@ -6,7 +6,13 @@
 
 #[path = "web_ui/mirror_activity.rs"]
 mod mirror_activity;
-use mirror_activity::MirrorActivity;
+use mirror_activity::{MirrorActivity, MirrorStatus};
+#[path = "web_ui/mirror_peers.rs"]
+mod mirror_peers;
+use mirror_peers::MirrorPeers;
+#[path = "web_ui/single_flight.rs"]
+mod single_flight;
+use single_flight::SingleFlightCache;
 
 use aarnn_rust::auth_store::{
     FileOidcPendingStore, FileSessionStore, OidcPendingRecord, SessionIdentityRecord, SessionRecord,
@@ -333,6 +339,23 @@ struct Args {
     #[arg(long, default_value_t = 3_000)]
     simulation_mirror_hold_ms: u64,
 
+    /// Serve this gateway's own mirror state to peer gateways on the internal
+    /// `GET /internal/llm-mirror/activity` route (outside `/api`, no user
+    /// auth; the payload is timing only). Off by default, and the route is
+    /// then not served. Enable it only on a process with no public ingress,
+    /// such as the cluster-internal control API that Gail mirrors through.
+    /// Falls back to AARNN_EXPORT_MIRROR_ACTIVITY.
+    #[arg(long, default_value_t = false)]
+    export_mirror_activity: bool,
+
+    /// Peer gateways, comma-separated base URLs (`http://host:port`), whose
+    /// mirrored LLM exchanges also defer simulation input on this gateway
+    /// and appear in `/api/activity`. Each peer must run with
+    /// `--export-mirror-activity`. An unreadable peer fails open (no
+    /// deferral). Falls back to AARNN_MIRROR_ACTIVITY_PEERS.
+    #[arg(long, value_delimiter = ',')]
+    mirror_activity_peers: Vec<String>,
+
     /// Optional shared billing API base URL for token accounting.
     #[arg(long)]
     billing_api_base: Option<String>,
@@ -549,6 +572,15 @@ struct AppState {
     /// Mirrored LLM exchanges per network; embodied simulation input waits
     /// while the brain is answering one (see `mirror_activity`).
     llm_mirror_activity: Arc<MirrorActivity>,
+    /// Peer gateways whose mirrored exchanges also hold a network here
+    /// (`--mirror-activity-peers`, see `mirror_peers`).
+    mirror_peers: Option<Arc<MirrorPeers>>,
+    /// Serve [`mirror_peers::EXPORT_PATH`] (`--export-mirror-activity`).
+    export_mirror_activity: bool,
+    /// Worker addresses `/api/activity` reads, per orchestrator, network and
+    /// node, so polling does not ask the orchestrator for its full status on
+    /// every request (see [`ACTIVITY_TARGETS_TTL`]).
+    activity_targets: Arc<ActivityTargetsCache>,
     fpv_job_root: PathBuf,
     /// Hosted tenancy: when set, runtime workspaces are bounded by each
     /// owner's subscription entitlement from Billing.
@@ -1198,6 +1230,17 @@ fn apply_env_overrides(args: &mut Args) {
         {
             args.simulation_mirror_hold_ms = hold;
         }
+    }
+    if !args.export_mirror_activity {
+        args.export_mirror_activity =
+            env_bool(&["AARNN_EXPORT_MIRROR_ACTIVITY", "NM_EXPORT_MIRROR_ACTIVITY"])
+                .unwrap_or(false);
+    }
+    if args.mirror_activity_peers.is_empty() {
+        args.mirror_activity_peers = env_opt("AARNN_MIRROR_ACTIVITY_PEERS")
+            .or_else(|| env_opt("NM_MIRROR_ACTIVITY_PEERS"))
+            .map(|raw| raw.split(',').map(str::to_string).collect())
+            .unwrap_or_default();
     }
     if args.billing_api_base.is_none() {
         args.billing_api_base = env_opt("AARNN_BILLING_API_BASE")
@@ -2517,6 +2560,20 @@ async fn main() -> anyhow::Result<()> {
         args.allowed_orchestrators.iter().map(String::as_str),
     )
     .map_err(|error| anyhow::anyhow!("invalid orchestrator allow-list: {error}"))?;
+    let mirror_peers = mirror_peers_from_args(&args.mirror_activity_peers)
+        .map_err(|error| anyhow::anyhow!("invalid --mirror-activity-peers: {error}"))?;
+    if let Some(peers) = &mirror_peers {
+        eprintln!(
+            "[web_ui] llm mirror peers: {} (merged into simulation deferral and /api/activity; unreadable peers fail open)",
+            peers.peers().join(", ")
+        );
+    }
+    if args.export_mirror_activity {
+        eprintln!(
+            "[web_ui] exporting llm mirror state on {} for peer gateways",
+            mirror_peers::EXPORT_PATH
+        );
+    }
     // Kept for the shutdown path below: the state owns the other handle.
     let runtime_for_shutdown = runtime.clone();
     let state = Arc::new(AppState {
@@ -2548,6 +2605,12 @@ async fn main() -> anyhow::Result<()> {
         llm_mirror_activity: Arc::new(MirrorActivity::new(Duration::from_millis(
             args.simulation_mirror_hold_ms,
         ))),
+        mirror_peers,
+        export_mirror_activity: args.export_mirror_activity,
+        activity_targets: Arc::new(ActivityTargetsCache::new(
+            ACTIVITY_TARGETS_TTL,
+            ACTIVITY_TARGETS_MAX_ENTRIES,
+        )),
         fpv_job_root: fpv_job_root.clone(),
         tenancy,
     });
@@ -2720,7 +2783,7 @@ fn build_app(state: Arc<AppState>) -> Router {
             api_auth_middleware,
         ));
 
-    Router::new()
+    let mut app = Router::new()
         .route("/", get(index))
         .route("/app.js", get(app_js))
         .route("/visualization-policy.js", get(visualization_policy_js))
@@ -2740,13 +2803,94 @@ fn build_app(state: Arc<AppState>) -> Router {
         .route("/auth/access/exchange", post(access_exchange))
         .route("/auth/oidc/login", get(oidc_login))
         .route("/auth/oidc/callback", get(oidc_callback))
-        .route("/auth/oidc/exchange", post(oidc_exchange))
-        .nest("/api", api)
+        .route("/auth/oidc/exchange", post(oidc_exchange));
+    // Opt-in and outside `/api`: a gateway that does not export (the public
+    // web UI) does not serve the path at all, so it is 404 there.
+    if state.export_mirror_activity {
+        app = app.route(mirror_peers::EXPORT_PATH, get(export_mirror_activity));
+    }
+    app.nest("/api", api)
         .with_state(state.clone())
         .layer(middleware::from_fn_with_state(
             state.clone(),
             cors_middleware,
         ))
+}
+
+/// Builds the peer reader for `--mirror-activity-peers`, or `None` when no
+/// peers are configured. Each entry must be a bare `http(s)://host:port`.
+fn mirror_peers_from_args(raw: &[String]) -> Result<Option<Arc<MirrorPeers>>, String> {
+    let mut peers = Vec::new();
+    for entry in raw.iter().map(|entry| entry.trim()) {
+        if entry.is_empty() {
+            continue;
+        }
+        let peer = canonical_cluster_target(entry)?;
+        if !peers.contains(&peer) {
+            peers.push(peer);
+        }
+    }
+    if peers.is_empty() {
+        return Ok(None);
+    }
+    MirrorPeers::new(peers).map(|peers| Some(Arc::new(peers)))
+}
+
+#[derive(Deserialize)]
+struct MirrorActivityExportQuery {
+    network_id: Option<String>,
+}
+
+/// `GET /internal/llm-mirror/activity?network_id=...`: this gateway's own
+/// mirror state for peer gateways (`mirror_peers`). Served only with
+/// `--export-mirror-activity`.
+///
+/// No user auth: the answer is timing only (whether an exchange holds the
+/// network, and for how long), the route is opt-in, and production enables
+/// it only on the ClusterIP control API, which has no ingress. As a second
+/// guard, a request that carries proxy forwarding headers (an ingress
+/// controller always adds them) is answered 404, so the route stays
+/// unreachable from outside even if the flag were set on a public process.
+/// Only local state is exported, never a merge with this gateway's own
+/// peers, so two gateways may list each other without a loop.
+async fn export_mirror_activity(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(query): Query<MirrorActivityExportQuery>,
+) -> Response {
+    if ["forwarded", "x-forwarded-for", "x-real-ip"]
+        .iter()
+        .any(|name| headers.contains_key(*name))
+    {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    let network_id = query.network_id.as_deref().map(str::trim).unwrap_or("");
+    if network_id.is_empty() || network_id.len() > mirror_peers::MAX_NETWORK_ID_BYTES {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "network_id is required and must be at most 256 bytes" })),
+        )
+            .into_response();
+    }
+    (
+        [(header::CACHE_CONTROL, HeaderValue::from_static("no-store"))],
+        Json(state.llm_mirror_activity.status(network_id)),
+    )
+        .into_response()
+}
+
+/// Mirror state for `network_id` as the simulation ingress and
+/// `/api/activity` see it: this gateway's own exchanges merged with those of
+/// any `--mirror-activity-peers`. A zero `--simulation-mirror-hold-ms`
+/// disables deferral here, so peers are then not consulted either.
+async fn llm_mirror_status(state: &AppState, network_id: &str) -> MirrorStatus {
+    let local = state.llm_mirror_activity.status(network_id);
+    match &state.mirror_peers {
+        Some(peers) if state.llm_mirror_activity.enabled() => {
+            peers.merged_status(local, network_id).await
+        }
+        _ => local,
+    }
 }
 
 async fn index() -> impl IntoResponse {
@@ -2956,7 +3100,7 @@ Use `POST /api/login` (local mode) or OIDC endpoints to establish a session.",
         auth_mode
     );
 
-    json!({
+    let mut spec = json!({
       "openapi": "3.0.3",
       "info": {
         "title": "Neuromorphic Web UI API",
@@ -3958,7 +4102,7 @@ Use `POST /api/login` (local mode) or OIDC endpoints to establish a session.",
               { "name": "node_id", "in": "query", "required": false, "schema": { "type": "string" } }
             ],
             "responses": {
-              "200": { "description": "Activity vectors for sensory/hidden/output. `llm_mirror` reports whether a mirrored LLM exchange currently holds the network (`active`, `in_flight`, `idle_ms`, `hold_ms`, `retry_after_ms`).", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ActivityResponse" } } } },
+              "200": { "description": "Activity vectors for sensory/hidden/output. `llm_mirror` reports whether a mirrored LLM exchange currently holds the network (`active`, `in_flight`, `idle_ms`, `hold_ms`, `retry_after_ms`), merged with any `--mirror-activity-peers`; with peers configured it also carries `peer_errors`, the peers that could not be read (they never make the network active).", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ActivityResponse" } } } },
               "400": { "description": "Missing network_id or address.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } } },
               "401": { "description": "Unauthorised.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } } },
               "503": { "description": "Activity fetch failed.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } } }
@@ -4144,7 +4288,7 @@ Use `POST /api/login` (local mode) or OIDC endpoints to establish a session.",
             },
             "responses": {
               "200": { "description": "Virtual sensory frame accepted.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/AerInjectResponse" } } } },
-              "202": { "description": "Frame deferred, not injected: the brain is answering a mirrored LLM exchange for this network (in flight, or within the configured hold after it). Body: `status` `deferred`, `reason` `llm_mirror_active`, `retry_after_ms`, and the `llm_mirror` state. The robot should pause and retry after `retry_after_ms`.", "content": { "application/json": { "schema": { "type": "object" } } } },
+              "202": { "description": "Frame deferred, not injected: the brain is answering a mirrored LLM exchange for this network (in flight, or within the configured hold after it), whether mirrored through this gateway or through a `--mirror-activity-peers` gateway. An unreadable peer never causes a deferral. Body: `status` `deferred`, `reason` `llm_mirror_active`, `retry_after_ms`, and the `llm_mirror` state. The robot should pause and retry after `retry_after_ms`.", "content": { "application/json": { "schema": { "type": "object" } } } },
               "400": { "description": "Invalid payload, missing stable source step/session, or target override.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } } },
               "401": { "description": "Unauthorised.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } } },
               "403": { "description": "Service identity or exact brain input grant denied.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } } },
@@ -4319,7 +4463,28 @@ Use `POST /api/login` (local mode) or OIDC endpoints to establish a session.",
           }
         }
       }
-    })
+    });
+    // Internal route: documented only where it is served.
+    if state.export_mirror_activity {
+        spec["paths"][mirror_peers::EXPORT_PATH] = json!({
+          "get": {
+            "tags": ["internal"],
+            "summary": "Internal: this gateway's own mirrored-exchange state, for peer gateways",
+            "description": "Internal, cluster-only. Served only with `--export-mirror-activity` (production: the ClusterIP control API that Gail mirrors through); a gateway without it answers 404. A peer gateway configured with `--mirror-activity-peers` reads it to defer simulation input while Gail mirrors an exchange through this process. No user auth: the answer is timing only. Requests carrying proxy forwarding headers (`Forwarded`, `X-Forwarded-For`, `X-Real-IP`) are answered 404, so the route is not reachable through an ingress. Reports local state only, without this gateway's own peers.",
+            "operationId": "internalMirrorActivity",
+            "x-internal": true,
+            "parameters": [
+              { "name": "network_id", "in": "query", "required": true, "schema": { "type": "string", "maxLength": 256 } }
+            ],
+            "responses": {
+              "200": { "description": "`active`, `in_flight`, `idle_ms` (null before the first exchange), `hold_ms`, `retry_after_ms`.", "content": { "application/json": { "schema": { "type": "object" } } } },
+              "400": { "description": "Missing or oversized network_id.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } } },
+              "404": { "description": "Export not enabled on this gateway, or the request came through a proxy." }
+            }
+          }
+        });
+    }
+    spec
 }
 
 async fn api_auth_middleware(
@@ -8172,45 +8337,44 @@ async fn activity(
         Err(error) => return error.into_response(),
     };
 
-    let target_addrs =
-        match resolve_network_addrs(addr.clone(), &network_id, query.node_id.clone()).await {
-            Ok(addrs) => addrs,
-            Err(resp) => return resp.into_response(),
-        };
-
-    let require_output_owner = query.node_id.is_none();
-    let mut activity_candidates = Vec::new();
-    let mut last_error = String::from("no candidate target attempted");
-    for target_addr in target_addrs {
-        let mut client = match connect_cluster_client(target_addr.clone()).await {
-            Ok(client) => client,
-            Err(e) => {
-                last_error = format!("connect failed via {}: {}", target_addr, e);
-                continue;
-            }
-        };
-
-        let mut request = authenticated_grpc_request(NetworkActivityRequest {
-            network_id: network_id.clone(),
-        });
-        request.set_timeout(Duration::from_secs(2));
-        match client.get_network_activity(request).await {
-            Ok(response) => {
-                activity_candidates.push((target_addr.clone(), response.into_inner()));
-                if network_activity_candidate_index(&activity_candidates, require_output_owner)
-                    .is_some()
-                    && activity_candidates
-                        .iter()
-                        .any(|(_, response)| response.sensory_stage_assigned)
-                {
-                    break;
-                }
-            }
-            Err(e) => {
-                last_error = format!("activity failed via {}: {}", target_addr, e);
-            }
+    // The mirror state (which may read peer gateways) is gathered alongside
+    // the worker reads rather than after them.
+    let mirror_status = llm_mirror_status(&state, &network_id);
+    let worker_scan = async {
+        // Candidate workers come from the orchestrator's full system status,
+        // which takes it seconds to build; reuse them briefly. Every read
+        // below still checks which worker owns which stage.
+        let targets_key = (addr.clone(), network_id.clone(), query.node_id.clone());
+        let target_addrs = state
+            .activity_targets
+            .get_or_try_fetch(&targets_key, || async {
+                resolve_network_addrs(addr.clone(), &network_id, query.node_id.clone())
+                    .await
+                    .map(Arc::new)
+            })
+            .await?;
+        let require_output_owner = query.node_id.is_none();
+        let (candidates, last_error) = scan_activity_candidates(
+            &target_addrs,
+            require_output_owner,
+            ACTIVITY_SCAN_CONCURRENCY,
+            |target_addr| fetch_candidate_activity(target_addr, network_id.clone()),
+        )
+        .await;
+        if network_activity_candidate_index(&candidates, require_output_owner).is_none() {
+            // Placement may have moved to a worker the cached list lacks.
+            state.activity_targets.invalidate(&targets_key);
         }
-    }
+        Ok::<_, ApiError>((candidates, last_error))
+    };
+    let (scan, llm_mirror) = tokio::join!(worker_scan, mirror_status);
+    let (mut activity_candidates, last_error) = match scan {
+        Ok(scan) => scan,
+        Err(resp) => return resp.into_response(),
+    };
+    let require_output_owner = query.node_id.is_none();
+    let mut last_error =
+        last_error.unwrap_or_else(|| String::from("no candidate target attempted"));
 
     if let Some(candidate_index) =
         network_activity_candidate_index(&activity_candidates, require_output_owner)
@@ -8266,7 +8430,7 @@ async fn activity(
             "output_history": output_history,
             "output_source_layer": resp.output_source_layer,
             "output_stage_assigned": resp.output_stage_assigned,
-            "llm_mirror": state.llm_mirror_activity.status(&network_id),
+            "llm_mirror": llm_mirror,
             "neuromod": resp.neuromod.as_ref().map(|n| json!({
                 "t_ms": n.t_ms,
                 "depth": n.depth,
@@ -10326,7 +10490,9 @@ async fn aer_inject_with_authority(
         // the frame is not injected, and the robot is told when to retry.
         // 202 keeps older controllers, which treat any 2xx as admitted,
         // from backing off.
-        let mirror = state.llm_mirror_activity.status(payload.network_id.trim());
+        // Gail may mirror through another gateway process (the control API),
+        // so the state merges in any configured peers; see `mirror_peers`.
+        let mirror = llm_mirror_status(&state, payload.network_id.trim()).await;
         if mirror.active {
             return (
                 StatusCode::ACCEPTED,
@@ -10934,6 +11100,90 @@ fn network_activity_candidate_index(
     } else {
         Some(0)
     }
+}
+
+/// Cache of `/api/activity` candidate workers, keyed by orchestrator,
+/// network and requested node.
+type ActivityTargetsCache = SingleFlightCache<(String, String, Option<String>), Arc<Vec<String>>>;
+
+/// How long `/api/activity` reuses the candidate workers it resolved from the
+/// orchestrator. Answering `GetSystemStatus` took the production
+/// orchestrator 1.8-3.9 s (it re-reads every network's stored snapshot),
+/// and the robot and browsers poll activity continuously. Ownership is still
+/// checked on every read, and a scan that finds no output owner drops the
+/// entry, so a stale list can at worst miss a newly joined worker for this
+/// long.
+const ACTIVITY_TARGETS_TTL: Duration = Duration::from_secs(10);
+const ACTIVITY_TARGETS_MAX_ENTRIES: usize = 256;
+/// Candidate workers `/api/activity` reads at once. Stage owners rank first
+/// among the candidates; on the production shared network (input, middle
+/// and output stages on three workers) a scan makes the same three reads as
+/// the former one-at-a-time loop, now overlapped.
+const ACTIVITY_SCAN_CONCURRENCY: usize = 3;
+/// Bound on one candidate read, connection included: connecting to an
+/// unreachable worker had no timeout of its own.
+const ACTIVITY_CANDIDATE_TIMEOUT: Duration = Duration::from_millis(2_500);
+
+/// Reads one candidate worker's view of `network_id`.
+async fn fetch_candidate_activity(
+    target_addr: String,
+    network_id: String,
+) -> Result<NetworkActivityResponse, String> {
+    let read = async {
+        let mut client = connect_cluster_client(target_addr.clone())
+            .await
+            .map_err(|e| format!("connect failed via {}: {}", target_addr, e))?;
+        let mut request = authenticated_grpc_request(NetworkActivityRequest { network_id });
+        request.set_timeout(Duration::from_secs(2));
+        client
+            .get_network_activity(request)
+            .await
+            .map(tonic::Response::into_inner)
+            .map_err(|e| format!("activity failed via {}: {}", target_addr, e))
+    };
+    tokio::time::timeout(ACTIVITY_CANDIDATE_TIMEOUT, read)
+        .await
+        .unwrap_or_else(|_| Err(format!("activity timed out via {}", target_addr)))
+}
+
+/// Reads candidate workers in order, up to `concurrency` at a time, until an
+/// output owner (when required) and a sensory owner have answered; reads
+/// still pending then are dropped. Answers are taken in candidate order, so
+/// the owner chosen is the first in that order, exactly as the former
+/// one-at-a-time scan chose it, but the reads overlap instead of adding up.
+/// Returns the answers so far and the last error seen.
+async fn scan_activity_candidates<F, Fut>(
+    targets: &[String],
+    require_output_owner: bool,
+    concurrency: usize,
+    fetch: F,
+) -> (Vec<(String, NetworkActivityResponse)>, Option<String>)
+where
+    F: Fn(String) -> Fut,
+    Fut: std::future::Future<Output = Result<NetworkActivityResponse, String>>,
+{
+    let mut reads = futures_util::stream::iter(targets.iter().cloned())
+        .map(|target| {
+            let read = fetch(target.clone());
+            async move { (target, read.await) }
+        })
+        .buffered(concurrency.max(1));
+    let mut candidates = Vec::new();
+    let mut last_error = None;
+    while let Some((target, result)) = reads.next().await {
+        match result {
+            Ok(response) => {
+                candidates.push((target, response));
+                if network_activity_candidate_index(&candidates, require_output_owner).is_some()
+                    && network_sensory_owner_index(&candidates).is_some()
+                {
+                    break;
+                }
+            }
+            Err(error) => last_error = Some(error),
+        }
+    }
+    (candidates, last_error)
 }
 
 #[cfg(test)]

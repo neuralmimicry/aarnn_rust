@@ -67,6 +67,48 @@ the viewer's connection.
    rate (about 500 exchanges an hour, median gap 7 s) a 3 s hold leaves the
    robot about 60 % of the time to explore.
 
+   The mirror and the robot are served by different processes. Production
+   runs two `web_ui` gateways from one image against one orchestrator: the
+   public web UI (`aarnn-web-ui`, the ingress the Webots controllers call)
+   and the cluster-internal control API (`aarnn-control-api`, ClusterIP
+   only), where Gail mirrors. The mirror stays on the control API because its
+   learned output decoder lives under that process's runtime root. The
+   per-network mirror tracker is in-process, so the control API exports its
+   own state on `GET /internal/llm-mirror/activity?network_id=…` when started
+   with `--export-mirror-activity` (env `AARNN_EXPORT_MIRROR_ACTIVITY`), and
+   the web UI reads it from each `--mirror-activity-peers` base URL (env
+   `AARNN_MIRROR_ACTIVITY_PEERS`). The web UI merges the peers' state with
+   its own: active if any is active, in-flight exchanges summed, the longest
+   retry hint and hold, the shortest known idle time. The merged state drives
+   both the `202` deferral and the `llm_mirror` field of `/api/activity`.
+   Each peer read has a 300 ms budget, and one read per network serves every
+   caller for 250 ms (single-flight), so a burst of robot frames makes one
+   call and peer state reaches the robot at most about half a second late.
+   The export answers with the exporter's local state only, never a merge,
+   so gateways that list each other cannot loop.
+
+   Peer reads fail open. A peer that cannot be read (down, restarting, slow,
+   or not exporting) contributes nothing: frames are admitted, the merged
+   state reports the count in `peer_errors`, and the web UI logs at most one
+   warning a minute. The deferral exists to keep the brain's answer clean,
+   not for safety, so an outage of the control API must not stop the robot.
+   The cost is that a robot frame admitted during such an outage may mix
+   into an exchange's answer.
+
+   The export route carries no user authentication. Its answer is timing
+   only (whether an exchange holds a network, and for how long), it is off
+   by default and then not served at all (`404` on the public web UI), and
+   production enables it only on the ClusterIP control API, which has no
+   ingress. As a second guard, the route answers `404` to any request that
+   carries proxy forwarding headers (`Forwarded`, `X-Forwarded-For`,
+   `X-Real-IP`), which the ingress controller always adds. Reusing the
+   orchestrator bearer instead was rejected: it authorises sensory input to
+   the orchestrator, the control API does not hold it, and sending it over
+   plain in-cluster HTTP for a timing-only answer would widen its exposure.
+   A NetworkPolicy cannot select an HTTP path, and the control API's port
+   must stay open to Gail and Conductor, so restricting that port to known
+   callers is a separate hardening step.
+
 ## Consequences
 
 The server-side ecology can continue after the browser disconnects without
