@@ -11444,8 +11444,10 @@ mod tests {
         );
     }
 
-    #[tokio::test(start_paused = true)]
+    #[tokio::test]
     async fn output_owner_scan_overlaps_reads_but_keeps_candidate_order() {
+        use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+
         let owner = |sim_step| {
             Some(NetworkActivityResponse {
                 output_stage_assigned: true,
@@ -11455,12 +11457,17 @@ mod tests {
         };
         // The later candidate answers first, but the earlier owner wins, as
         // it did when candidates were read one at a time.
-        let answers = [(300, None), (300, owner(1)), (10, owner(2)), (10, owner(3))];
-        let started = tokio::time::Instant::now();
+        let answers = [(40, None), (40, owner(1)), (5, owner(2)), (5, owner(3))];
+        let in_flight = AtomicUsize::new(0);
+        let most_in_flight = AtomicUsize::new(0);
         let found = scan_output_owner(vec![0usize, 1, 2, 3], 3, |index| {
             let (delay_ms, answer) = answers[index].clone();
+            let (in_flight, most_in_flight) = (&in_flight, &most_in_flight);
             async move {
+                let now = in_flight.fetch_add(1, AtomicOrdering::SeqCst) + 1;
+                most_in_flight.fetch_max(now, AtomicOrdering::SeqCst);
                 tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                in_flight.fetch_sub(1, AtomicOrdering::SeqCst);
                 answer
             }
         })
@@ -11469,10 +11476,10 @@ mod tests {
             found.map(|(index, activity)| (index, activity.sim_step)),
             Some((1, 1))
         );
-        assert!(
-            started.elapsed() < Duration::from_millis(600),
-            "reads overlap instead of adding up: {:?}",
-            started.elapsed()
+        assert_eq!(
+            most_in_flight.load(AtomicOrdering::SeqCst),
+            3,
+            "reads overlap, up to the concurrency bound"
         );
 
         let none = scan_output_owner(vec![0usize, 1], 3, |_| async { None }).await;
