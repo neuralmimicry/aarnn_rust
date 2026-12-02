@@ -4962,7 +4962,18 @@ async fn start_distributed(args: &Cli) -> anyhow::Result<crate::distributed::Dis
                         args.brain_id
                     );
                 }
-                state.insert_managed_network(args.brain_id.clone(), managed_network);
+                // A worker's preload is its own startup network, not yet the
+                // cluster's: until the orchestrator's LoadNetwork arrives it
+                // must not answer as the brain's sensory or output owner.
+                #[cfg(feature = "stable_executor_live")]
+                let awaits_placement = args.node && !managed_network.stable_executor_registered();
+                #[cfg(not(feature = "stable_executor_live"))]
+                let awaits_placement = args.node;
+                if awaits_placement {
+                    state.insert_provisional_network(args.brain_id.clone(), managed_network);
+                } else {
+                    state.insert_managed_network(args.brain_id.clone(), managed_network);
+                }
             }
         }
     }
