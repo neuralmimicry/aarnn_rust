@@ -29,8 +29,8 @@ use aarnn_rust::distributed::EXTERNAL_SENSORY_LAYER_INDEX;
 use aarnn_rust::distributed::proto::{
     ClusterNetworkSnapshotRequest, ConfigUpdate, ControlUpdate, DisplayProjectionRequest,
     NetworkActivityRequest, NetworkActivityResponse, NetworkSnapshotRequest,
-    NetworkSnapshotResponse, NetworkUpdateRequest, SensoryInputFrame, SpikeBatch, SpikeIndices,
-    StatusRequest, control_update, distributed_neuromorphic_client::DistributedNeuromorphicClient,
+    NetworkSnapshotResponse, NetworkUpdateRequest, SensoryInputFrame, SpikeBatch, StatusRequest,
+    control_update, distributed_neuromorphic_client::DistributedNeuromorphicClient,
     network_update_request,
 };
 use aarnn_rust::engine::{EngineSpec, NeuronCapExceeded, RunnerEngine};
@@ -2081,6 +2081,10 @@ struct LlmMirrorStimulusResponse {
     output_step_index: Option<u64>,
     output_spike_indices: Vec<u32>,
     output_aer_payload_hex: Option<String>,
+    /// The response window the output was read over; absent when no output
+    /// owner was read.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    output_window: Option<OutputWindowSummary>,
 }
 
 #[derive(Serialize)]
@@ -3707,9 +3711,33 @@ Use `POST /api/login` (local mode) or OIDC endpoints to establish a session.",
                 "type": "array",
                 "items": { "type": "integer", "format": "uint32" }
               },
-              "output_aer_payload_hex": { "type": "string", "nullable": true }
+              "output_aer_payload_hex": { "type": "string", "nullable": true },
+              "output_window": { "$ref": "#/components/schemas/LlmMirrorOutputWindow" }
             },
             "required": ["attempted", "accepted_batches", "output_spike_indices"]
+          },
+          "LlmMirrorOutputWindow": {
+            "type": "object",
+            "description": "Output read over the response window after the injected frame (AARNN_LLM_RESPONSE_WINDOW_STEPS steps, bounded by AARNN_LLM_INFERENCE_TIMEOUT_MS).",
+            "properties": {
+              "after_step": { "type": "integer", "format": "uint64" },
+              "steps": { "type": "integer", "format": "uint64" },
+              "observed_steps": { "type": "integer", "format": "uint64" },
+              "missed_steps": { "type": "integer", "format": "uint64" },
+              "complete": { "type": "boolean" },
+              "frames": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "properties": {
+                    "step": { "type": "integer", "format": "uint64" },
+                    "indices": { "type": "array", "items": { "type": "integer", "format": "uint32" } }
+                  },
+                  "required": ["step", "indices"]
+                }
+              }
+            },
+            "required": ["after_step", "steps", "observed_steps", "missed_steps", "complete", "frames"]
           },
           "LlmMirrorResponse": {
             "type": "object",
@@ -9304,6 +9332,7 @@ struct MirrorInferenceOutput {
     /// A candidate reported owning the output stage. When none did, the
     /// candidate list may be stale.
     output_owner_found: bool,
+    output_window: Option<OutputWindowSummary>,
     timings: InferencePhaseTimings,
 }
 
@@ -9315,7 +9344,7 @@ struct InferencePhaseTimings {
     send: Duration,
     /// Finding the output-stage owner after the frame was accepted.
     owner_read: Duration,
-    /// Waiting for output after the frame, bounded by the inference timeout.
+    /// Reading the response window, bounded by the inference timeout.
     output_wait: Duration,
 }
 
@@ -9324,8 +9353,13 @@ struct InferencePhaseTimings {
 /// timeouts, but a stalled orchestrator previously held the exchange, and
 /// the robot paused behind it, indefinitely.
 const INFERENCE_SEND_TIMEOUT: Duration = Duration::from_secs(10);
-/// Bound on one activity read, as the former sequential loop set it.
-const INFERENCE_ACTIVITY_READ_TIMEOUT: Duration = Duration::from_millis(500);
+/// Bound on one activity read: the same as `/api/activity`'s. A read waits
+/// for the owner's current step, and production output owners take up to a
+/// second for one; the former 500 ms bound dropped the owner and ended the
+/// exchange without output.
+const INFERENCE_ACTIVITY_READ_TIMEOUT: Duration = Duration::from_secs(2);
+/// Pause between attempts to find the output owner.
+const INFERENCE_OWNER_RETRY: Duration = Duration::from_millis(50);
 /// Candidates read at once while looking for the output-stage owner: the
 /// production shared network's whole list (seven workers and the
 /// orchestrator) in one round. The scan runs once per exchange, and again
@@ -9376,17 +9410,32 @@ async fn send_aer_inference(
         )
     })??;
     let mut owner = OutputOwnerReader::new(readers.into_iter().flatten().collect());
+    let timeout_ms = requested_timeout_ms
+        .or_else(|| {
+            env_opt("AARNN_LLM_INFERENCE_TIMEOUT_MS").and_then(|value| value.parse::<u64>().ok())
+        })
+        .unwrap_or(5_000)
+        .clamp(50, 60_000);
+    let owner_started = tokio::time::Instant::now();
+    let deadline = owner_started + Duration::from_millis(timeout_ms);
     // Capture the simulator position only after the transport handler accepted
     // the sensory frame. Returning a later step avoids mislabelling unrelated
     // output that happened while the frame was still in transit. The output
-    // owner can be a different worker from the sensory ingress target.
-    let owner_started = tokio::time::Instant::now();
-    let injected_at_step = owner
-        .read(&network_id)
-        .await
-        .map(|activity| activity.sim_step);
+    // owner can be a different worker from the sensory ingress target. A read
+    // that misses the owner (its step held the network) is retried until the
+    // deadline instead of ending the exchange.
+    let first_read = loop {
+        if let Ok(Some(activity)) = tokio::time::timeout_at(deadline, owner.read(&network_id)).await
+        {
+            break Some(activity);
+        }
+        if tokio::time::Instant::now() + INFERENCE_OWNER_RETRY >= deadline {
+            break None;
+        }
+        tokio::time::sleep(INFERENCE_OWNER_RETRY).await;
+    };
     timings.owner_read = owner_started.elapsed();
-    let Some(injected_at_step) = injected_at_step else {
+    let Some(first_read) = first_read else {
         return Ok(MirrorInferenceOutput {
             accepted_batches,
             timings,
@@ -9394,49 +9443,30 @@ async fn send_aer_inference(
         });
     };
 
-    let timeout_ms = requested_timeout_ms
-        .or_else(|| {
-            env_opt("AARNN_LLM_INFERENCE_TIMEOUT_MS").and_then(|value| value.parse::<u64>().ok())
-        })
-        .unwrap_or(5_000)
-        .clamp(50, 60_000);
+    // Collect the response window: every output frame of the configured
+    // number of steps after the injection, read until the window is complete
+    // or the deadline passes.
     let wait_started = tokio::time::Instant::now();
-    let deadline = wait_started + Duration::from_millis(timeout_ms);
-    let no_output = |timings: InferencePhaseTimings| MirrorInferenceOutput {
-        accepted_batches,
-        output_owner_found: true,
-        timings,
-        ..MirrorInferenceOutput::default()
-    };
-    loop {
-        if tokio::time::Instant::now() >= deadline {
-            timings.output_wait = wait_started.elapsed();
-            return Ok(no_output(timings));
-        }
+    let mut window = ResponseWindow::new(first_read.sim_step, response_window_steps());
+    while !window.complete() && tokio::time::Instant::now() < deadline {
         tokio::time::sleep(Duration::from_millis(10)).await;
         // A read in progress at the deadline no longer holds the exchange
         // past it.
-        let Ok(read) = tokio::time::timeout_at(deadline, owner.read(&network_id)).await else {
-            continue;
-        };
-        let Some(activity) = read else {
-            continue;
-        };
-        if let Some((output_step_index, output)) =
-            recent_output_after_step(&activity, injected_at_step)
+        if let Ok(Some(activity)) = tokio::time::timeout_at(deadline, owner.read(&network_id)).await
         {
-            timings.output_wait = wait_started.elapsed();
-            return Ok(MirrorInferenceOutput {
-                accepted_batches,
-                output_step_index: Some(output_step_index),
-                output_spike_indices: output.indices,
-                output_aer_payload_hex: (!output.aer_payload.is_empty())
-                    .then(|| hex::encode(output.aer_payload)),
-                output_owner_found: true,
-                timings,
-            });
+            window.observe(&activity);
         }
     }
+    timings.output_wait = wait_started.elapsed();
+    Ok(MirrorInferenceOutput {
+        accepted_batches,
+        output_step_index: window.first_output_step(),
+        output_spike_indices: window.spike_indices(),
+        output_aer_payload_hex: window.aer_payload().map(hex::encode),
+        output_owner_found: true,
+        output_window: Some(window.summary()),
+        timings,
+    })
 }
 
 type ActivityClient = DistributedNeuromorphicClient<tonic::transport::Channel>;
@@ -9915,6 +9945,7 @@ async fn aer_infer(
                 "output_step_index": output.output_step_index,
                 "output_spike_indices": output.output_spike_indices,
                 "output_aer_payload_hex": output.output_aer_payload_hex,
+                "output_window": output.output_window,
             })),
         )
             .into_response(),
@@ -9922,38 +9953,170 @@ async fn aer_infer(
     }
 }
 
-/// Select a non-empty output frame produced after the injected input.
+/// Default length, in simulation steps, of the response window read after an
+/// injected sensory frame (`AARNN_LLM_RESPONSE_WINDOW_STEPS`).
+const DEFAULT_RESPONSE_WINDOW_STEPS: u64 = 32;
+const MAX_RESPONSE_WINDOW_STEPS: u64 = 4096;
+
+fn response_window_steps() -> u64 {
+    env_opt("AARNN_LLM_RESPONSE_WINDOW_STEPS")
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .unwrap_or(DEFAULT_RESPONSE_WINDOW_STEPS)
+        .clamp(1, MAX_RESPONSE_WINDOW_STEPS)
+}
+
+/// One output frame of a response window.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+struct OutputFrame {
+    step: u64,
+    indices: Vec<u32>,
+}
+
+/// What the network's output owner showed over the response window.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+struct OutputWindowSummary {
+    /// The owner's step when the frame had been accepted; the window holds
+    /// the steps after it.
+    after_step: u64,
+    /// Steps the window asked for (`AARNN_LLM_RESPONSE_WINDOW_STEPS`).
+    steps: u64,
+    /// Steps of the window whose output frame was read. Less than `steps`
+    /// when the inference timeout ended the window early.
+    observed_steps: u64,
+    /// Steps inside the observed range that fell out of the owner's activity
+    /// history between two reads, so their output is unknown.
+    missed_steps: u64,
+    complete: bool,
+    /// Every non-empty output frame in the window, oldest first.
+    frames: Vec<OutputFrame>,
+}
+
+/// The output spikes evoked over a bounded window of simulation steps after
+/// an injected sensory frame.
 ///
-/// A network can advance several simulation steps without firing its output
-/// layer.  Returning the first empty frame made the bridge report
-/// `network_output_unavailable` even though a later frame in the activity
-/// history contained usable spikes.  The distributed activity API exposes
-/// newest-first history, so select the newest non-empty frame whose inferred
-/// step is after the injection point and keep polling when none is available.
-fn recent_output_after_step(
-    activity: &NetworkActivityResponse,
-    injected_at_step: u64,
-) -> Option<(u64, SpikeIndices)> {
-    if !activity.output_stage_assigned || activity.sim_step <= injected_at_step {
-        return None;
+/// The mirror used to return the first non-empty output frame it saw, a
+/// single step. With output layers that fire sparsely most single steps are
+/// empty, so the answer depended on which step a read happened to land on.
+/// The window instead collects every output frame of the `steps` steps after
+/// the injection from the owner's activity history (newest first, one frame
+/// per step), across as many reads as it takes.
+#[derive(Clone, Debug)]
+struct ResponseWindow {
+    after_step: u64,
+    steps: u64,
+    /// Highest window step whose frame has been read; `after_step` until the
+    /// first one.
+    observed_through: u64,
+    missed_steps: u64,
+    frames: BTreeMap<u64, Vec<u32>>,
+}
+
+impl ResponseWindow {
+    fn new(after_step: u64, steps: u64) -> Self {
+        Self {
+            after_step,
+            steps: steps.max(1),
+            observed_through: after_step,
+            missed_steps: 0,
+            frames: BTreeMap::new(),
+        }
     }
 
-    activity
-        .output_history
-        .iter()
-        .enumerate()
-        .find_map(|(offset, frame)| {
-            let frame_step = activity.sim_step.saturating_sub(offset as u64);
-            (!frame.indices.is_empty() && frame_step > injected_at_step)
-                .then(|| (frame_step, frame.clone()))
-        })
-        .or_else(|| {
-            activity
-                .output
-                .as_ref()
-                .filter(|frame| !frame.indices.is_empty())
-                .map(|frame| (activity.sim_step, frame.clone()))
-        })
+    fn last_step(&self) -> u64 {
+        self.after_step.saturating_add(self.steps)
+    }
+
+    /// Takes the window's frames from one read of the output owner. Reads
+    /// that do not come from the output owner are ignored.
+    fn observe(&mut self, activity: &NetworkActivityResponse) {
+        if !activity.output_stage_assigned || activity.sim_step <= self.observed_through {
+            return;
+        }
+        let newest = activity.sim_step;
+        // Frame `offset` of the newest-first history is step `newest - offset`.
+        // A read without history still carries the current frame.
+        let mut frames = activity
+            .output_history
+            .iter()
+            .enumerate()
+            .map(|(offset, frame)| (newest.saturating_sub(offset as u64), frame))
+            .collect::<Vec<_>>();
+        if frames.is_empty()
+            && let Some(current) = activity.output.as_ref()
+        {
+            frames.push((newest, current));
+        }
+        let Some(oldest) = frames.last().map(|(step, _)| *step) else {
+            return;
+        };
+        let through = newest.min(self.last_step());
+        // Steps between the previous read and the oldest frame of this one
+        // left the history unseen.
+        let first_unseen = self.observed_through.saturating_add(1);
+        if oldest > first_unseen {
+            self.missed_steps += oldest.min(through.saturating_add(1)) - first_unseen;
+        }
+        for (step, frame) in frames {
+            if step > self.observed_through && step <= through && !frame.indices.is_empty() {
+                self.frames.insert(step, frame.indices.clone());
+            }
+        }
+        self.observed_through = through;
+    }
+
+    fn complete(&self) -> bool {
+        self.observed_through >= self.last_step()
+    }
+
+    fn first_output_step(&self) -> Option<u64> {
+        self.frames.keys().next().copied()
+    }
+
+    /// Output neurons that fired in the window, each once, in the order they
+    /// first fired (ties by index).
+    fn spike_indices(&self) -> Vec<u32> {
+        let mut seen = HashSet::new();
+        let mut indices = Vec::new();
+        for frame in self.frames.values() {
+            let mut step_indices = frame.clone();
+            step_indices.sort_unstable();
+            for index in step_indices {
+                if seen.insert(index) {
+                    indices.push(index);
+                }
+            }
+        }
+        indices
+    }
+
+    /// The window's output as one AER frame: each neuron that fired, once.
+    fn aer_payload(&self) -> Option<Vec<u8>> {
+        let indices = self.spike_indices();
+        let width = indices.iter().max().map(|max| *max as usize + 1)?;
+        let mut dense = vec![0i8; width];
+        for index in indices {
+            dense[index as usize] = 1;
+        }
+        Some(encode_exchange(0, 0, &dense).aer_payload)
+    }
+
+    fn summary(&self) -> OutputWindowSummary {
+        OutputWindowSummary {
+            after_step: self.after_step,
+            steps: self.steps,
+            observed_steps: self.observed_through - self.after_step,
+            missed_steps: self.missed_steps,
+            complete: self.complete(),
+            frames: self
+                .frames
+                .iter()
+                .map(|(step, indices)| OutputFrame {
+                    step: *step,
+                    indices: indices.clone(),
+                })
+                .collect(),
+        }
+    }
 }
 
 const LLM_MIRROR_MAX_TEXT_CHARS: usize = 8192;
@@ -10107,6 +10270,7 @@ async fn llm_mirror(
             output_step_index: stimulation.output_step_index,
             output_spike_indices: stimulation.output_spike_indices.clone(),
             output_aer_payload_hex: stimulation.output_aer_payload_hex.clone(),
+            output_window: stimulation.output_window.clone(),
         },
         candidate: candidate.as_ref().map(clone_llm_mirror_candidate),
     };
@@ -10410,6 +10574,7 @@ async fn stimulate_llm_mirror(
             output_step_index: None,
             output_spike_indices: Vec::new(),
             output_aer_payload_hex: None,
+            output_window: None,
         };
     };
 
@@ -10422,6 +10587,7 @@ async fn stimulate_llm_mirror(
         output_step_index: None,
         output_spike_indices: Vec::new(),
         output_aer_payload_hex: None,
+        output_window: None,
     };
 
     let exchange_started = tokio::time::Instant::now();
@@ -10521,17 +10687,41 @@ async fn stimulate_llm_mirror(
         state.activity_targets.invalidate(&targets_key);
     }
     let total = exchange_started.elapsed();
-    if total.saturating_sub(timings.output_wait) >= MIRROR_SLOW_PHASES {
+    let window = inference
+        .as_ref()
+        .ok()
+        .and_then(|inference| inference.output_window.as_ref());
+    let reason = if inference.is_err() {
+        Some("error")
+    } else if window.is_none() {
+        Some("no-output-owner")
+    } else if window.is_some_and(|window| !window.complete) {
+        Some("partial-window")
+    } else if total.saturating_sub(timings.output_wait) >= MIRROR_SLOW_PHASES {
+        Some("slow")
+    } else {
+        None
+    };
+    if let Some(reason) = reason {
         eprintln!(
-            "[llm-mirror] slow exchange network={} candidates={} resolve_ms={} send_ms={} owner_read_ms={} output_wait_ms={} total_ms={} ok={}",
+            "[llm-mirror] exchange reason={} network={} candidates={} window_steps={}/{} missed_steps={} output_frames={} output_spikes={} resolve_ms={} send_ms={} owner_read_ms={} output_wait_ms={} total_ms={}",
+            reason,
             network_id,
             candidate_count,
+            window.map_or(0, |window| window.observed_steps),
+            window.map_or(0, |window| window.steps),
+            window.map_or(0, |window| window.missed_steps),
+            window.map_or(0, |window| window.frames.len()),
+            window.map_or(0, |window| window
+                .frames
+                .iter()
+                .map(|frame| frame.indices.len())
+                .sum::<usize>()),
             resolve_elapsed.as_millis(),
             timings.send.as_millis(),
             timings.owner_read.as_millis(),
             timings.output_wait.as_millis(),
             total.as_millis(),
-            inference.is_ok()
         );
     }
     match inference {
@@ -10540,6 +10730,7 @@ async fn stimulate_llm_mirror(
             response.output_step_index = inference.output_step_index;
             response.output_spike_indices = inference.output_spike_indices;
             response.output_aer_payload_hex = inference.output_aer_payload_hex;
+            response.output_window = inference.output_window;
             response
         }
         Err(err) => {
@@ -10553,8 +10744,9 @@ async fn stimulate_llm_mirror(
 /// an exchange without a selected node reads only the orchestrator, as when
 /// resolution fails.
 const MIRROR_RESOLVE_TIMEOUT: Duration = Duration::from_secs(10);
-/// An exchange whose transport phases (everything but waiting for the
-/// network's output) take this long is logged with its phase timings.
+/// An exchange whose transport phases (everything but reading the response
+/// window) take this long is logged with its phase timings, as is one that
+/// found no output owner or ended its window early.
 const MIRROR_SLOW_PHASES: Duration = Duration::from_secs(1);
 
 async fn persist_llm_mirror_record(
@@ -11386,6 +11578,7 @@ mod router_access_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use aarnn_rust::distributed::proto::SpikeIndices;
 
     #[test]
     fn central_auth_outage_is_retryable_and_not_reported_as_bad_credentials() {
@@ -12165,6 +12358,7 @@ mod tests {
             output_step_index: Some(42),
             output_spike_indices: vec![1, 4],
             output_aer_payload_hex: Some("41455231".to_string()),
+            output_window: None,
         };
         let vocab = DynamicOutputDecoder {
             mappings: HashMap::from([
@@ -12195,64 +12389,110 @@ mod tests {
         assert!(candidate.confidence.unwrap_or_default() >= 0.98);
     }
 
-    #[test]
-    fn recent_output_uses_non_empty_history_after_injection() {
-        let activity = NetworkActivityResponse {
+    /// An owner read at `sim_step` whose newest-first history holds `frames`
+    /// (index 0 is `sim_step`).
+    fn owner_read(sim_step: u64, frames: &[&[u32]]) -> NetworkActivityResponse {
+        NetworkActivityResponse {
             network_id: "network".to_string(),
             output_stage_assigned: true,
             output: Some(SpikeIndices::default()),
-            sim_step: 12,
-            output_history: vec![
-                SpikeIndices::default(),
-                SpikeIndices {
-                    indices: vec![2, 7],
-                    aer_payload: vec![0x01, 0x02],
+            sim_step,
+            output_history: frames
+                .iter()
+                .map(|indices| SpikeIndices {
+                    indices: indices.to_vec(),
                     ..SpikeIndices::default()
-                },
-            ],
+                })
+                .collect(),
             ..NetworkActivityResponse::default()
-        };
-
-        let (step, output) = recent_output_after_step(&activity, 10).expect("recent output");
-        assert_eq!(step, 11);
-        assert_eq!(output.indices, vec![2, 7]);
-        assert_eq!(output.aer_payload, vec![0x01, 0x02]);
+        }
     }
 
     #[test]
-    fn recent_output_ignores_history_before_injection() {
-        let activity = NetworkActivityResponse {
-            network_id: "network".to_string(),
-            output_stage_assigned: true,
-            output: Some(SpikeIndices::default()),
-            sim_step: 12,
-            output_history: vec![
-                SpikeIndices::default(),
-                SpikeIndices {
-                    indices: vec![2],
-                    ..SpikeIndices::default()
-                },
-            ],
-            ..NetworkActivityResponse::default()
-        };
+    fn response_window_collects_every_output_frame_after_the_injection() {
+        let mut window = ResponseWindow::new(10, 6);
+        // First read: steps 13..=11 (history reaches back past the injection
+        // at step 10, whose spike [9] is not part of the response).
+        window.observe(&owner_read(13, &[&[], &[7, 2], &[], &[9]]));
+        assert!(!window.complete());
+        // Second read: steps 18..=14; step 17 is past the window's last step 16.
+        window.observe(&owner_read(18, &[&[], &[5], &[2, 3], &[], &[], &[]]));
+        assert!(window.complete());
 
-        assert!(recent_output_after_step(&activity, 11).is_none());
+        assert_eq!(window.first_output_step(), Some(12));
+        // Each neuron once, in the order it first fired.
+        assert_eq!(window.spike_indices(), vec![2, 7, 3]);
+        let summary = window.summary();
+        assert_eq!(
+            summary.frames,
+            vec![
+                OutputFrame {
+                    step: 12,
+                    indices: vec![7, 2],
+                },
+                OutputFrame {
+                    step: 16,
+                    indices: vec![2, 3],
+                },
+            ]
+        );
+        assert_eq!((summary.observed_steps, summary.steps), (6, 6));
+        assert_eq!(summary.missed_steps, 0);
+        assert!(window.aer_payload().is_some());
     }
 
     #[test]
-    fn recent_output_ignores_non_owner_activity_even_when_it_has_spikes() {
-        let activity = NetworkActivityResponse {
-            network_id: "network".to_string(),
-            output_stage_assigned: false,
-            sim_step: 12,
-            output_history: vec![SpikeIndices {
-                indices: vec![2],
-                ..SpikeIndices::default()
-            }],
-            ..NetworkActivityResponse::default()
-        };
+    fn response_window_keeps_reading_through_empty_steps() {
+        let mut window = ResponseWindow::new(100, 32);
+        // Sparse output: the window is not answered by the first empty frames.
+        for step in 101..=131 {
+            window.observe(&owner_read(step, &[&[]]));
+            assert!(!window.complete());
+        }
+        window.observe(&owner_read(132, &[&[4]]));
+        assert!(window.complete());
+        assert_eq!(window.spike_indices(), vec![4]);
+        assert_eq!(window.first_output_step(), Some(132));
+    }
 
-        assert!(recent_output_after_step(&activity, 10).is_none());
+    #[test]
+    fn response_window_counts_steps_that_fell_out_of_history() {
+        let mut window = ResponseWindow::new(0, 10);
+        window.observe(&owner_read(2, &[&[], &[]]));
+        // Steps 3..=4 were never in a read's history.
+        window.observe(&owner_read(7, &[&[1], &[], &[]]));
+        let summary = window.summary();
+        assert_eq!(summary.observed_steps, 7);
+        assert_eq!(summary.missed_steps, 2);
+        assert!(!summary.complete);
+        assert_eq!(window.spike_indices(), vec![1]);
+    }
+
+    #[test]
+    fn response_window_ignores_reads_that_are_not_the_output_owner_or_are_stale() {
+        let mut window = ResponseWindow::new(10, 4);
+        let mut not_owner = owner_read(12, &[&[2], &[3]]);
+        not_owner.output_stage_assigned = false;
+        window.observe(&not_owner);
+        window.observe(&owner_read(10, &[&[5]]));
+        window.observe(&owner_read(9, &[&[6]]));
+        assert_eq!(window.summary().observed_steps, 0);
+        assert!(window.spike_indices().is_empty());
+        assert!(window.aer_payload().is_none());
+        assert_eq!(window.first_output_step(), None);
+    }
+
+    #[test]
+    fn response_window_uses_the_current_frame_when_a_read_has_no_history() {
+        let mut window = ResponseWindow::new(10, 2);
+        let mut read = owner_read(11, &[]);
+        read.output = Some(SpikeIndices {
+            indices: vec![8],
+            ..SpikeIndices::default()
+        });
+        window.observe(&read);
+        assert_eq!(window.spike_indices(), vec![8]);
+        assert_eq!(window.summary().observed_steps, 1);
     }
 
     #[test]
