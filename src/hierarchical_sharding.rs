@@ -920,12 +920,27 @@ fn spatial_area_label(x: f32, y: f32, z: f32) -> String {
     format!("spatial:x{}:y{}:z{}", bin(x), bin(y), bin(z))
 }
 
+/// Largest number of neurons one area/layer planning unit may represent.
+///
+/// It matches the topology-block fallback below, so every label source yields
+/// bounded units. Without it a populous region became one indivisible unit:
+/// on 2 Dec 2026 one grown cortex layer of the shared brain held 3,490 of its
+/// 3,859 neurons, more than any host's placement budget, so the latency-first
+/// planner failed on every pass and the runtime fell back to latency-blind
+/// proportional layer assignment.
+pub const AREA_LAYER_UNIT_MAX_NEURONS: u64 = 32;
+
 /// Build deterministic area/layer units from persisted physical observations.
 ///
 /// The returned unit is an executable planning slice, not a biological state
 /// mutation. Explicit region labels win, then persisted coordinates, then a
 /// fixed topology block. The last fallback is intentionally append-stable:
 /// adding neurons to a grown network does not relabel earlier blocks.
+///
+/// An area/layer slice larger than [`AREA_LAYER_UNIT_MAX_NEURONS`] is split
+/// into parts in neuron-index order. Part 0 keeps the whole-slice identity, so
+/// small areas plan exactly as before, and growth (which appends indices) only
+/// extends the last part or adds a new one.
 pub fn area_layer_units(
     network_id: &str,
     layer_counts: &BTreeMap<u32, u64>,
@@ -936,7 +951,8 @@ pub fn area_layer_units(
     for location in locations {
         locations_by_neuron.insert((location.layer, location.index), location);
     }
-    let mut aggregates = BTreeMap::<(u64, u32), (String, u64)>::new();
+    let mut members = BTreeMap::<(u64, u32), u64>::new();
+    let mut aggregates = BTreeMap::<(u64, u32, u64), (String, u64)>::new();
     for (&layer, &count) in layer_counts {
         for index in 0..count {
             let label = locations_by_neuron
@@ -955,25 +971,38 @@ pub fn area_layer_units(
                             _ => None,
                         })
                 })
-                .unwrap_or_else(|| format!("topology:l{layer}:block{}", index / 32));
+                .unwrap_or_else(|| {
+                    format!(
+                        "topology:l{layer}:block{}",
+                        index / AREA_LAYER_UNIT_MAX_NEURONS
+                    )
+                });
             let area_id = stable_area_id(&label);
-            let entry = aggregates.entry((area_id, layer)).or_insert((label, 0));
+            let ordinal = members.entry((area_id, layer)).or_default();
+            let part = *ordinal / AREA_LAYER_UNIT_MAX_NEURONS;
+            *ordinal = ordinal.saturating_add(1);
+            let entry = aggregates
+                .entry((area_id, layer, part))
+                .or_insert((label, 0));
             entry.1 = entry.1.saturating_add(1);
         }
     }
 
     aggregates
         .into_iter()
-        .map(|((area_id, layer), (area_label, count))| NeuralUnit {
+        .map(|((area_id, layer, part), (area_label, count))| NeuralUnit {
             network_id: network_id.to_owned(),
             area_id,
             area_label,
             layer,
-            // A planning unit represents the area/layer slice. Its stable ID
-            // is independent of the order in which source neurons arrived.
-            neuron_id: NeuronId::new(stable_id(&format!(
-                "{network_id}:area:{area_id}:layer:{layer}"
-            )))
+            // A planning unit represents the area/layer slice (or one bounded
+            // part of it). Its stable ID is independent of the order in which
+            // source neurons arrived.
+            neuron_id: NeuronId::new(stable_id(&if part == 0 {
+                format!("{network_id}:area:{area_id}:layer:{layer}")
+            } else {
+                format!("{network_id}:area:{area_id}:layer:{layer}:part:{part}")
+            }))
             .expect("stable area/layer ID is non-zero"),
             kind: NeuralUnitKind::AreaLayerAggregate,
             work_units: count.max(1),

@@ -3232,3 +3232,34 @@ biological input.
   governed admission and uses the existing per-worker bounded transports.
   Authority: user direction, `INV-002`, `INV-007`, `INV-014`, `INV-017` and
   Sections 10, 18 and 21 of the distributed emulator specification.
+
+## Verification update — 2026-12-02: populous region forced the placement fallback
+
+Production evidence: the orchestrator on qc05 logged `hierarchical placement
+planner fell back for neuralmimicry-shared-snn: sub-shard … cannot fit on any
+latency-reachable host` on every placement pass (total_work 5,028, target 359,
+seven workers with budgets of 1,063-1,120 units). The 18:00 UTC snapshot shows
+why: growth had put 3,490 of the 3,859 neurons into one region of layer 1
+(`right cortex`), and `area_layer_units` made each region/layer one
+indivisible unit. Host budgets are proportional shares of the neuron count plus
+one target-sized fragment, so no host could take that unit and the runtime fell
+back to latency-blind proportional layer assignment. No host lacked real
+resources: every worker reported 9-64 GB of headroom against about 40 KB of
+planned state.
+
+- [x] `area_layer_units` splits a region/layer slice into index-ordered parts of
+  at most `AREA_LAYER_UNIT_MAX_NEURONS` (32, the topology-block size). Part 0
+  keeps the whole-slice identity and growth only appends, so plans stay
+  deterministic and append-stable.
+- [x] `plan_active_layer_assignments` reserves headroom for the largest unit
+  (`max(target, largest unit)`) and budgets for at least the units' total work,
+  so latency-first packing cannot strand a unit. A regression test replays the
+  recorded layout on seven hosts and fails without the headroom change.
+- [x] Packing the recorded layout: before, it fails on the 3,490 unit; after,
+  the bounded units spread 480-819 units over all seven hosts.
+
+Remaining limit: the compatibility worker still executes a complete layer on
+one host, so the layer-1 cortex runs on a single worker however finely it is
+planned. Spreading it needs the open item above, shard-owned placement
+replacing layer-range assignment. The growth imbalance (no left-cortex neurons
+in layer 1) is a separate biological-layout question.
