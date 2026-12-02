@@ -9301,7 +9301,36 @@ struct MirrorInferenceOutput {
     output_step_index: Option<u64>,
     output_spike_indices: Vec<u32>,
     output_aer_payload_hex: Option<String>,
+    /// A candidate reported owning the output stage. When none did, the
+    /// candidate list may be stale.
+    output_owner_found: bool,
+    timings: InferencePhaseTimings,
 }
+
+/// Where the time of one sensory-frame inference went.
+#[derive(Clone, Copy, Debug, Default)]
+struct InferencePhaseTimings {
+    /// Streaming the frame until the receiving node finished handling it
+    /// (the orchestrator forwards it to every worker first).
+    send: Duration,
+    /// Finding the output-stage owner after the frame was accepted.
+    owner_read: Duration,
+    /// Waiting for output after the frame, bounded by the inference timeout.
+    output_wait: Duration,
+}
+
+/// Bound on streaming one frame to the orchestrator, which answers only
+/// after forwarding it to every worker. That forward has its own per-worker
+/// timeouts, but a stalled orchestrator previously held the exchange, and
+/// the robot paused behind it, indefinitely.
+const INFERENCE_SEND_TIMEOUT: Duration = Duration::from_secs(10);
+/// Bound on one activity read, as the former sequential loop set it.
+const INFERENCE_ACTIVITY_READ_TIMEOUT: Duration = Duration::from_millis(500);
+/// Candidates read at once while looking for the output-stage owner: the
+/// production shared network's whole list (seven workers and the
+/// orchestrator) in one round. The scan runs once per exchange, and again
+/// only if the owner stops answering as the owner.
+const INFERENCE_OWNER_SCAN_CONCURRENCY: usize = 8;
 
 /// Inject one sensory frame and wait asynchronously for a later simulator
 /// step. `GetNetworkActivity` is the authoritative output surface; the gRPC
@@ -9314,23 +9343,53 @@ async fn send_aer_inference(
     requested_timeout_ms: Option<u64>,
 ) -> Result<MirrorInferenceOutput, ApiError> {
     let network_id = batch.network_id.clone();
-    let mut activity_clients = Vec::new();
-    for address in activity_target_addrs {
-        if let Ok(client) = connect_cluster_client(address.clone()).await {
-            activity_clients.push((address, client));
-        }
-    }
-    let accepted_batches = send_aer_batches(target_addr, vec![batch]).await?;
+    let mut timings = InferencePhaseTimings::default();
+    // Connect to the activity readers while the frame is in flight, each
+    // connect bounded: one at a time and unbounded, an unreachable worker
+    // could hold the exchange for minutes.
+    let connect_readers = futures_util::future::join_all(activity_target_addrs.into_iter().map(
+        |address| async move {
+            let connect = connect_cluster_client(address);
+            match tokio::time::timeout(ACTIVITY_CANDIDATE_TIMEOUT, connect).await {
+                Ok(Ok(client)) => Some(client),
+                _ => None,
+            }
+        },
+    ));
+    let send_started = tokio::time::Instant::now();
+    let send = tokio::time::timeout(
+        INFERENCE_SEND_TIMEOUT,
+        send_aer_batches(target_addr.clone(), vec![batch]),
+    );
+    let (readers, sent) = tokio::join!(connect_readers, send);
+    timings.send = send_started.elapsed();
+    let accepted_batches = sent.map_err(|_| {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({
+                "error": format!(
+                    "stream_spikes via {} timed out after {} ms",
+                    target_addr,
+                    INFERENCE_SEND_TIMEOUT.as_millis()
+                )
+            })),
+        )
+    })??;
+    let mut owner = OutputOwnerReader::new(readers.into_iter().flatten().collect());
     // Capture the simulator position only after the transport handler accepted
     // the sensory frame. Returning a later step avoids mislabelling unrelated
     // output that happened while the frame was still in transit. The output
     // owner can be a different worker from the sensory ingress target.
-    let injected_at_step = output_owner_activity(&mut activity_clients, &network_id)
+    let owner_started = tokio::time::Instant::now();
+    let injected_at_step = owner
+        .read(&network_id)
         .await
-        .map(|(_, activity)| activity.sim_step);
+        .map(|activity| activity.sim_step);
+    timings.owner_read = owner_started.elapsed();
     let Some(injected_at_step) = injected_at_step else {
         return Ok(MirrorInferenceOutput {
             accepted_batches,
+            timings,
             ..MirrorInferenceOutput::default()
         });
     };
@@ -9341,50 +9400,125 @@ async fn send_aer_inference(
         })
         .unwrap_or(5_000)
         .clamp(50, 60_000);
-    let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms);
+    let wait_started = tokio::time::Instant::now();
+    let deadline = wait_started + Duration::from_millis(timeout_ms);
+    let no_output = |timings: InferencePhaseTimings| MirrorInferenceOutput {
+        accepted_batches,
+        output_owner_found: true,
+        timings,
+        ..MirrorInferenceOutput::default()
+    };
     loop {
         if tokio::time::Instant::now() >= deadline {
-            return Ok(MirrorInferenceOutput {
-                accepted_batches,
-                ..MirrorInferenceOutput::default()
-            });
+            timings.output_wait = wait_started.elapsed();
+            return Ok(no_output(timings));
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
-        let Some((_, activity)) = output_owner_activity(&mut activity_clients, &network_id).await
-        else {
+        // A read in progress at the deadline no longer holds the exchange
+        // past it.
+        let Ok(read) = tokio::time::timeout_at(deadline, owner.read(&network_id)).await else {
+            continue;
+        };
+        let Some(activity) = read else {
             continue;
         };
         if let Some((output_step_index, output)) =
             recent_output_after_step(&activity, injected_at_step)
         {
+            timings.output_wait = wait_started.elapsed();
             return Ok(MirrorInferenceOutput {
                 accepted_batches,
                 output_step_index: Some(output_step_index),
                 output_spike_indices: output.indices,
                 output_aer_payload_hex: (!output.aer_payload.is_empty())
                     .then(|| hex::encode(output.aer_payload)),
+                output_owner_found: true,
+                timings,
             });
         }
     }
 }
 
-async fn output_owner_activity(
-    candidates: &mut [(
-        String,
-        DistributedNeuromorphicClient<tonic::transport::Channel>,
-    )],
-    network_id: &str,
-) -> Option<(String, NetworkActivityResponse)> {
-    for (address, client) in candidates {
-        let mut request = authenticated_grpc_request(NetworkActivityRequest {
-            network_id: network_id.to_owned(),
-        });
-        request.set_timeout(Duration::from_millis(500));
-        if let Ok(response) = client.get_network_activity(request).await {
-            let activity = response.into_inner();
-            if activity.output_stage_assigned {
-                return Some((address.clone(), activity));
+type ActivityClient = DistributedNeuromorphicClient<tonic::transport::Channel>;
+
+/// Reads the network's activity from whichever candidate owns its output
+/// stage. The first owner in candidate order is chosen, as the former
+/// one-at-a-time scan chose it, but the scan's reads overlap; once found,
+/// the owner is read first, so a poll costs one read instead of a read of
+/// every candidate ahead of it.
+struct OutputOwnerReader {
+    /// In candidate order, except that a found owner is moved to the front.
+    candidates: Vec<ActivityClient>,
+    owner_first: bool,
+}
+
+impl OutputOwnerReader {
+    fn new(candidates: Vec<ActivityClient>) -> Self {
+        Self {
+            candidates,
+            owner_first: false,
+        }
+    }
+
+    async fn read(&mut self, network_id: &str) -> Option<NetworkActivityResponse> {
+        if self.owner_first {
+            if let Some(client) = self.candidates.first()
+                && let Some(activity) = read_output_owner(client.clone(), network_id).await
+            {
+                return Some(activity);
             }
+            self.owner_first = false;
+        }
+        let (index, activity) = scan_output_owner(
+            self.candidates.clone(),
+            INFERENCE_OWNER_SCAN_CONCURRENCY,
+            |client| read_output_owner(client, network_id),
+        )
+        .await?;
+        self.candidates[..=index].rotate_right(1);
+        self.owner_first = true;
+        Some(activity)
+    }
+}
+
+/// The candidate's activity if it owns the output stage.
+async fn read_output_owner(
+    mut client: ActivityClient,
+    network_id: &str,
+) -> Option<NetworkActivityResponse> {
+    let mut request = authenticated_grpc_request(NetworkActivityRequest {
+        network_id: network_id.to_owned(),
+    });
+    request.set_timeout(INFERENCE_ACTIVITY_READ_TIMEOUT);
+    let activity = client
+        .get_network_activity(request)
+        .await
+        .ok()?
+        .into_inner();
+    activity.output_stage_assigned.then_some(activity)
+}
+
+/// Reads `candidates` in order, `concurrency` at a time, and returns the
+/// index and answer of the first one that owns the output stage. Reads
+/// still pending then are dropped.
+async fn scan_output_owner<C, F, Fut>(
+    candidates: Vec<C>,
+    concurrency: usize,
+    read: F,
+) -> Option<(usize, NetworkActivityResponse)>
+where
+    F: Fn(C) -> Fut,
+    Fut: std::future::Future<Output = Option<NetworkActivityResponse>>,
+{
+    let mut reads = futures_util::stream::iter(candidates.into_iter().enumerate())
+        .map(|(index, candidate)| {
+            let read = read(candidate);
+            async move { (index, read.await) }
+        })
+        .buffered(concurrency.max(1));
+    while let Some((index, activity)) = reads.next().await {
+        if let Some(activity) = activity {
+            return Some((index, activity));
         }
     }
     None
@@ -10290,6 +10424,7 @@ async fn stimulate_llm_mirror(
         output_aer_payload_hex: None,
     };
 
+    let exchange_started = tokio::time::Instant::now();
     let orchestrator_addr = match state.cluster_targets.resolve(None) {
         Ok(addr) => addr,
         Err(err) => {
@@ -10304,19 +10439,43 @@ async fn stimulate_llm_mirror(
         .map(str::trim)
         .filter(|value| !value.is_empty())
         .map(ToOwned::to_owned);
-    let activity_target_addrs = if node_id.is_some() {
-        match resolve_network_addrs(orchestrator_addr.clone(), &network_id, node_id.clone()).await {
-            Ok(addrs) => addrs,
-            Err(err) => {
-                response.error = Some(api_error_message(err));
-                return response;
-            }
-        }
-    } else {
-        resolve_network_addrs(orchestrator_addr.clone(), &network_id, None)
+    // The candidate output readers come from the orchestrator's full system
+    // status. Every exchange used to ask for it afresh, which took the
+    // production orchestrator seconds per exchange; reuse the list briefly,
+    // as /api/activity does. Each read still checks which candidate owns
+    // the output stage, and the entry is dropped when none does.
+    let targets_key = (
+        orchestrator_addr.clone(),
+        network_id.clone(),
+        node_id.clone(),
+    );
+    let resolved = state
+        .activity_targets
+        .get_or_try_fetch(&targets_key, || async {
+            tokio::time::timeout(
+                MIRROR_RESOLVE_TIMEOUT,
+                resolve_network_addrs(orchestrator_addr.clone(), &network_id, node_id.clone()),
+            )
             .await
-            .unwrap_or_else(|_| vec![orchestrator_addr.clone()])
+            .unwrap_or_else(|_| {
+                Err((
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    Json(json!({ "error": "orchestrator status timed out" })),
+                ))
+            })
+            .map(Arc::new)
+        })
+        .await;
+    let activity_target_addrs = match resolved {
+        Ok(addrs) => addrs.as_ref().clone(),
+        Err(err) if node_id.is_some() => {
+            response.error = Some(api_error_message(err));
+            return response;
+        }
+        Err(_) => vec![orchestrator_addr.clone()],
     };
+    let resolve_elapsed = exchange_started.elapsed();
+    let candidate_count = activity_target_addrs.len();
     let target_addr = if node_id.is_some() {
         activity_target_addrs
             .first()
@@ -10349,7 +10508,33 @@ async fn stimulate_llm_mirror(
         }
     };
 
-    match send_aer_inference(target_addr, activity_target_addrs, batch, None).await {
+    let inference = send_aer_inference(target_addr, activity_target_addrs, batch, None).await;
+    let timings = inference
+        .as_ref()
+        .map(|inference| inference.timings)
+        .unwrap_or_default();
+    if inference
+        .as_ref()
+        .is_ok_and(|inference| !inference.output_owner_found)
+    {
+        // Placement may have moved to a worker the cached list lacks.
+        state.activity_targets.invalidate(&targets_key);
+    }
+    let total = exchange_started.elapsed();
+    if total.saturating_sub(timings.output_wait) >= MIRROR_SLOW_PHASES {
+        eprintln!(
+            "[llm-mirror] slow exchange network={} candidates={} resolve_ms={} send_ms={} owner_read_ms={} output_wait_ms={} total_ms={} ok={}",
+            network_id,
+            candidate_count,
+            resolve_elapsed.as_millis(),
+            timings.send.as_millis(),
+            timings.owner_read.as_millis(),
+            timings.output_wait.as_millis(),
+            total.as_millis(),
+            inference.is_ok()
+        );
+    }
+    match inference {
         Ok(inference) => {
             response.accepted_batches = inference.accepted_batches;
             response.output_step_index = inference.output_step_index;
@@ -10363,6 +10548,14 @@ async fn stimulate_llm_mirror(
         }
     }
 }
+
+/// Bound on resolving the output readers for a mirrored exchange. On timeout
+/// an exchange without a selected node reads only the orchestrator, as when
+/// resolution fails.
+const MIRROR_RESOLVE_TIMEOUT: Duration = Duration::from_secs(10);
+/// An exchange whose transport phases (everything but waiting for the
+/// network's output) take this long is logged with its phase timings.
+const MIRROR_SLOW_PHASES: Duration = Duration::from_secs(1);
 
 async fn persist_llm_mirror_record(
     runtime_root: PathBuf,
@@ -11249,6 +11442,48 @@ mod tests {
             network_activity_candidate_index(&candidates, false),
             Some(0)
         );
+    }
+
+    #[tokio::test]
+    async fn output_owner_scan_overlaps_reads_but_keeps_candidate_order() {
+        use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+
+        let owner = |sim_step| {
+            Some(NetworkActivityResponse {
+                output_stage_assigned: true,
+                sim_step,
+                ..NetworkActivityResponse::default()
+            })
+        };
+        // The later candidate answers first, but the earlier owner wins, as
+        // it did when candidates were read one at a time.
+        let answers = [(40, None), (40, owner(1)), (5, owner(2)), (5, owner(3))];
+        let in_flight = AtomicUsize::new(0);
+        let most_in_flight = AtomicUsize::new(0);
+        let found = scan_output_owner(vec![0usize, 1, 2, 3], 3, |index| {
+            let (delay_ms, answer) = answers[index].clone();
+            let (in_flight, most_in_flight) = (&in_flight, &most_in_flight);
+            async move {
+                let now = in_flight.fetch_add(1, AtomicOrdering::SeqCst) + 1;
+                most_in_flight.fetch_max(now, AtomicOrdering::SeqCst);
+                tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                in_flight.fetch_sub(1, AtomicOrdering::SeqCst);
+                answer
+            }
+        })
+        .await;
+        assert_eq!(
+            found.map(|(index, activity)| (index, activity.sim_step)),
+            Some((1, 1))
+        );
+        assert_eq!(
+            most_in_flight.load(AtomicOrdering::SeqCst),
+            3,
+            "reads overlap, up to the concurrency bound"
+        );
+
+        let none = scan_output_owner(vec![0usize, 1], 3, |_| async { None }).await;
+        assert!(none.is_none(), "no owner among the candidates");
     }
 
     #[test]

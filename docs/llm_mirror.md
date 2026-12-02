@@ -26,6 +26,31 @@ original mirrored LLM response is never returned as an AARNN answer.
 `AARNN_LLM_INFERENCE_TIMEOUT_MS` controls the bounded asynchronous output wait
 (default 5000 ms, allowed range 50–60000 ms).
 
+## Exchange latency
+
+While an exchange is in flight, and for the hold after it, the embodied robot
+on the same network pauses (ADR-0007 decision 8), so the transport around the
+output wait is kept short:
+
+- The candidate output readers come from the orchestrator's system status.
+  The list is reused for 10 s through the single-flight cache that
+  `/api/activity` uses, and dropped when no candidate owns the output stage.
+  Resolving it is bounded at 10 s.
+- The orchestrator keeps the deployment policy, layer shapes and load-command
+  fingerprint of each held checkpoint, computed once per checkpoint. Status
+  calls and placement passes no longer re-parse or re-hash a checkpoint of
+  several hundred MB under the cluster state lock, which delayed every RPC
+  that needed the lock, spike forwarding included.
+- Readers are connected while the frame is streamed, each connect bounded.
+  Streaming the frame is bounded at 10 s. The output owner is found with
+  three overlapping reads in candidate order, and later polls read the owner
+  first.
+
+An exchange whose phases other than the output wait take a second or more is
+logged as `[llm-mirror] slow exchange` with `resolve_ms`, `send_ms`,
+`owner_read_ms`, `output_wait_ms` and `total_ms`. A network whose output layer
+stays silent spends the whole output wait on every exchange.
+
 ## Memory controls
 
 Runtime reconciliation reuses existing workspace engines rather than importing
