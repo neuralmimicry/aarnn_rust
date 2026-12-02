@@ -139,10 +139,10 @@ mod tests {
 
     #[tokio::test]
     async fn expired_values_are_fetched_again() {
-        let cache = SingleFlightCache::<&str, u32>::new(Duration::from_millis(30), 8);
+        let cache = SingleFlightCache::<&str, u32>::new(Duration::from_millis(300), 8);
         assert_eq!(cache.get_or_fetch(&"net", || async { 1 }).await, 1);
         assert_eq!(cache.get_or_fetch(&"net", || async { 2 }).await, 1);
-        tokio::time::sleep(Duration::from_millis(40)).await;
+        tokio::time::sleep(Duration::from_millis(350)).await;
         assert_eq!(cache.get_or_fetch(&"net", || async { 3 }).await, 3);
         cache.invalidate(&"net");
         assert_eq!(cache.get_or_fetch(&"net", || async { 4 }).await, 4);

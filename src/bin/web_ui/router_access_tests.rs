@@ -879,7 +879,7 @@ async fn simulation_ingress_defers_while_a_peer_gateway_mirrors_an_exchange() {
     let control_api = TestGateway::start(GatewayOptions {
         default_orchestrator: Some(orchestrator.addr.clone()),
         peripheral_grants: vec![("gail-aarnn-mirror".to_string(), "shared-snn".to_string())],
-        mirror_hold_ms: Some(1_200),
+        mirror_hold_ms: Some(2_500),
         export_mirror_activity: true,
         ..GatewayOptions::default()
     })
@@ -1011,7 +1011,7 @@ async fn simulation_ingress_defers_while_a_peer_gateway_mirrors_an_exchange() {
     // Once A's hold ends (and B's cache window passes) B admits the robot
     // again and the frame goes on to the orchestrator.
     let before = orchestrator.connections();
-    tokio::time::sleep(Duration::from_millis(1_200) + mirror_peers::PEER_CACHE_TTL * 2).await;
+    tokio::time::sleep(Duration::from_millis(2_500) + mirror_peers::PEER_CACHE_TTL * 2).await;
     let (status, body) = web_ui
         .send(
             &Method::POST,

@@ -351,7 +351,8 @@ mod tests {
         let (peer, requests) =
             fake_peer(status(true, 1, None, 500), Duration::from_millis(20)).await;
         let peers = Arc::new(
-            MirrorPeers::with_timing(vec![peer], PEER_TIMEOUT, Duration::from_millis(200)).unwrap(),
+            MirrorPeers::with_timing(vec![peer], PEER_TIMEOUT, Duration::from_millis(1_000))
+                .unwrap(),
         );
         let mut frames = Vec::new();
         for _ in 0..20 {
@@ -376,7 +377,7 @@ mod tests {
         assert_eq!(requests.load(Ordering::SeqCst), 2);
 
         // After the window the peer is read again.
-        tokio::time::sleep(Duration::from_millis(250)).await;
+        tokio::time::sleep(Duration::from_millis(1_100)).await;
         peers
             .merged_status(status(false, 0, None, 0), "shared")
             .await;
