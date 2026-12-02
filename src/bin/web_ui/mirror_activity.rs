@@ -13,8 +13,12 @@
 //! priority: while one is in flight, and for a short hold afterwards, the
 //! simulation ingress defers frames for that network and the robot pauses.
 //! Between exchanges the robot explores.
+//!
+//! This tracker sees only the exchanges mirrored through its own process.
+//! When Gail mirrors through a different gateway process from the one the
+//! robot calls, `mirror_peers` carries the state across.
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -34,8 +38,9 @@ pub(crate) struct MirrorActivity {
     networks: Mutex<HashMap<String, NetworkMirrorState>>,
 }
 
-/// Mirror state reported to simulation clients.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+/// Mirror state reported to simulation clients, and exported to peer
+/// gateways (`mirror_peers`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct MirrorStatus {
     /// A mirrored exchange is in flight or finished less than `hold_ms` ago.
     pub active: bool,
@@ -47,6 +52,10 @@ pub(crate) struct MirrorStatus {
     pub hold_ms: u64,
     /// Suggested wait before the next simulation frame; 0 when idle.
     pub retry_after_ms: u64,
+    /// Peer gateways whose state could not be read for this status. Absent
+    /// when no peers are configured, and from a peer's own export.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peer_errors: Option<u32>,
 }
 
 /// Marks one mirrored exchange as in flight until dropped, so an early
@@ -109,6 +118,7 @@ impl MirrorActivity {
                 idle_ms: None,
                 hold_ms,
                 retry_after_ms: 0,
+                peer_errors: None,
             };
         };
         let idle = state
@@ -130,6 +140,7 @@ impl MirrorActivity {
             idle_ms: idle.map(duration_ms),
             hold_ms,
             retry_after_ms,
+            peer_errors: None,
         }
     }
 }

@@ -48,6 +48,10 @@ struct GatewayOptions {
     peripheral_grants: Vec<(String, String)>,
     /// Mirror hold in milliseconds; `None` keeps the 3 s production default.
     mirror_hold_ms: Option<u64>,
+    /// Serve the internal mirror-state export (`--export-mirror-activity`).
+    export_mirror_activity: bool,
+    /// Peer gateways to read mirror state from (`--mirror-activity-peers`).
+    mirror_activity_peers: Vec<String>,
 }
 
 /// A web UI gateway served from [`build_app`] on `127.0.0.1:<ephemeral>`.
@@ -130,6 +134,13 @@ impl TestGateway {
             llm_mirror_activity: Arc::new(MirrorActivity::new(Duration::from_millis(
                 options.mirror_hold_ms.unwrap_or(3_000),
             ))),
+            mirror_peers: mirror_peers_from_args(&options.mirror_activity_peers)
+                .expect("mirror peers"),
+            export_mirror_activity: options.export_mirror_activity,
+            activity_targets: Arc::new(ActivityTargetsCache::new(
+                ACTIVITY_TARGETS_TTL,
+                ACTIVITY_TARGETS_MAX_ENTRIES,
+            )),
             fpv_job_root: root.0.join("fpv-jobs"),
             tenancy,
         });
@@ -854,4 +865,286 @@ async fn simulation_ingress_defers_while_a_mirrored_exchange_holds_the_network()
     assert_ne!(body["status"], "deferred", "{body}");
     assert!(orchestrator.wait_for_connection().await);
     gateway.state.runtime.shutdown().await;
+}
+
+/// Production splits the mirror and the robot across two gateway processes:
+/// Gail mirrors through the cluster-internal control API (A, exporting its
+/// state) and the robot streams through the public web UI (B, reading A as a
+/// peer). An exchange mirrored on A must defer B's simulation ingress, B
+/// must admit frames again once A's hold ends, and B, which does not export,
+/// must not serve the internal route.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn simulation_ingress_defers_while_a_peer_gateway_mirrors_an_exchange() {
+    let orchestrator = ConnectionCounter::start().await;
+    let control_api = TestGateway::start(GatewayOptions {
+        default_orchestrator: Some(orchestrator.addr.clone()),
+        peripheral_grants: vec![("gail-aarnn-mirror".to_string(), "shared-snn".to_string())],
+        mirror_hold_ms: Some(1_200),
+        export_mirror_activity: true,
+        ..GatewayOptions::default()
+    })
+    .await;
+    let web_ui = TestGateway::start(GatewayOptions {
+        default_orchestrator: Some(orchestrator.addr.clone()),
+        simulation_principals: vec!["webots".to_string()],
+        peripheral_grants: vec![("webots".to_string(), "shared-snn".to_string())],
+        mirror_activity_peers: vec![control_api.base.clone()],
+        ..GatewayOptions::default()
+    })
+    .await;
+    let webots = web_ui
+        .session_with_role("webots", "service_account", Some(SERVICE_ACCESS_USE))
+        .await;
+    let frame = |step: i64| {
+        json!({
+            "network_id": "shared-snn",
+            "session_id": "webots-AARNN_NETWORK_SHARED_SNN",
+            "step_index": step,
+            "time_ms": 1000.0,
+            "dt_ms": 32.0,
+            "aer_base": 0,
+            "spike_indices": [1, 4, 9],
+        })
+    };
+
+    // The export reports A's own state; B does not serve the route at all.
+    let export = format!("{}?network_id=shared-snn", mirror_peers::EXPORT_PATH);
+    let (status, body) = control_api.send(&Method::GET, &export, None, None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["active"], false);
+    assert!(body.get("peer_errors").is_none(), "{body}");
+    let (status, _) = web_ui.send(&Method::GET, &export, None, None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "export is opt-in");
+    // Even on the exporting process, a request relayed by an ingress proxy
+    // is refused.
+    let response = control_api
+        .http
+        .get(format!("{}{export}", control_api.base))
+        .header("x-forwarded-for", "203.0.113.7")
+        .send()
+        .await
+        .expect("send proxied export request");
+    assert_eq!(response.status().as_u16(), 404);
+    let (status, _) = control_api
+        .send(&Method::GET, mirror_peers::EXPORT_PATH, None, None)
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "network_id is required");
+
+    // Gail mirrors an exchange through A, end to end. The stimulation fails
+    // fast against the stub orchestrator; the hold then applies.
+    let gail = control_api
+        .session_with_role(
+            "gail-aarnn-mirror",
+            "service_account",
+            Some(SERVICE_ACCESS_USE),
+        )
+        .await;
+    let (status, body) = control_api
+        .send(
+            &Method::POST,
+            "/api/peripheral/sessions",
+            Some(&gail),
+            Some(json!({ "brain_id": "shared-snn", "local_consent": true })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let peripheral_session = body["session_id"].as_str().expect("session id").to_owned();
+    let response = control_api
+        .http
+        .post(format!("{}/api/llm/mirror", control_api.base))
+        .header("cookie", format!("nm_session={gail}"))
+        .header("x-aarnn-peripheral-session", peripheral_session)
+        .header("content-type", "application/json")
+        .body(
+            json!({
+                "network_id": "shared-snn",
+                "request_id": "req-1",
+                "conversation_id": "conv-1",
+                "workflow": "chat",
+                "role": "user",
+                "direction": "input",
+                "text": "hello brain",
+                "aer_base": 0,
+                "output_base": 0,
+                "aer_payload_hex": "",
+            })
+            .to_string(),
+        )
+        .send()
+        .await
+        .expect("send mirrored exchange");
+    let status = response.status();
+    let body = response.text().await.unwrap_or_default();
+    assert!(status.is_success(), "mirror accepted: {status} {body}");
+    let (status, body) = control_api.send(&Method::GET, &export, None, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["active"], true, "A holds the network: {body}");
+
+    // B defers the robot's frame on A's behalf, with A's retry hint.
+    let (status, body) = web_ui
+        .send(
+            &Method::POST,
+            "/api/simulation/aer/inject",
+            Some(&webots),
+            Some(frame(20)),
+        )
+        .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    assert_eq!(body["status"], "deferred");
+    assert_eq!(body["reason"], "llm_mirror_active");
+    assert!(body["retry_after_ms"].as_u64().unwrap() > 0, "{body}");
+    assert_eq!(body["llm_mirror"]["active"], true);
+    assert_eq!(body["llm_mirror"]["peer_errors"], 0);
+    assert_eq!(
+        body["llm_mirror"]["hold_ms"], 3_000,
+        "B's own hold is longer"
+    );
+
+    // An exchange in flight on A shows in B's merged state too.
+    let in_flight = control_api.state.llm_mirror_activity.begin("shared-snn");
+    tokio::time::sleep(mirror_peers::PEER_CACHE_TTL + Duration::from_millis(50)).await;
+    let merged = llm_mirror_status(&web_ui.state, "shared-snn").await;
+    assert!(merged.active);
+    assert_eq!(merged.in_flight, 1, "{merged:?}");
+    drop(in_flight);
+
+    // Once A's hold ends (and B's cache window passes) B admits the robot
+    // again and the frame goes on to the orchestrator.
+    let before = orchestrator.connections();
+    tokio::time::sleep(Duration::from_millis(1_200) + mirror_peers::PEER_CACHE_TTL * 2).await;
+    let (status, body) = web_ui
+        .send(
+            &Method::POST,
+            "/api/simulation/aer/inject",
+            Some(&webots),
+            Some(frame(21)),
+        )
+        .await;
+    assert_ne!(status, StatusCode::ACCEPTED, "{body}");
+    assert_ne!(body["status"], "deferred", "{body}");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while orchestrator.connections() <= before && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        orchestrator.connections() > before,
+        "admitted frame dialled"
+    );
+
+    control_api.state.runtime.shutdown().await;
+    web_ui.state.runtime.shutdown().await;
+}
+
+/// The control API being down (restarting, say) must not stop the robot:
+/// an unreadable peer fails open and is reported in `peer_errors`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn simulation_ingress_admits_frames_when_the_peer_gateway_is_unreachable() {
+    let orchestrator = ConnectionCounter::start().await;
+    let unreachable = {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        drop(listener);
+        format!("http://{addr}")
+    };
+    let web_ui = TestGateway::start(GatewayOptions {
+        default_orchestrator: Some(orchestrator.addr.clone()),
+        simulation_principals: vec!["webots".to_string()],
+        peripheral_grants: vec![("webots".to_string(), "shared-snn".to_string())],
+        mirror_activity_peers: vec![unreachable],
+        ..GatewayOptions::default()
+    })
+    .await;
+    let webots = web_ui
+        .session_with_role("webots", "service_account", Some(SERVICE_ACCESS_USE))
+        .await;
+    let merged = llm_mirror_status(&web_ui.state, "shared-snn").await;
+    assert!(!merged.active);
+    assert_eq!(merged.peer_errors, Some(1));
+    let (status, body) = web_ui
+        .send(
+            &Method::POST,
+            "/api/simulation/aer/inject",
+            Some(&webots),
+            Some(json!({
+                "network_id": "shared-snn",
+                "session_id": "webots-AARNN_NETWORK_SHARED_SNN",
+                "step_index": 30,
+                "time_ms": 1000.0,
+                "dt_ms": 32.0,
+                "aer_base": 0,
+                "spike_indices": [1, 4, 9],
+            })),
+        )
+        .await;
+    assert_ne!(status, StatusCode::ACCEPTED, "{body}");
+    assert!(orchestrator.wait_for_connection().await, "frame admitted");
+    web_ui.state.runtime.shutdown().await;
+}
+
+/// A shared `/api/activity` scan reads candidates concurrently but chooses
+/// owners in candidate order, and stops once both owners have answered.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn activity_scan_overlaps_reads_and_keeps_candidate_order() {
+    let worker = |output: bool, sensory: bool| NetworkActivityResponse {
+        output_stage_assigned: output,
+        sensory_stage_assigned: sensory,
+        ..NetworkActivityResponse::default()
+    };
+    let targets: Vec<String> = ["a", "b", "c", "d", "e"]
+        .iter()
+        .map(|t| t.to_string())
+        .collect();
+    let reads = Arc::new(StdMutex::new(Vec::<String>::new()));
+    let started = std::time::Instant::now();
+    let (candidates, last_error) = scan_activity_candidates(&targets, true, 3, |target| {
+        let reads = Arc::clone(&reads);
+        async move {
+            reads.lock().unwrap().push(target.clone());
+            match target.as_str() {
+                // The first candidate is slow and owns nothing.
+                "a" => {
+                    tokio::time::sleep(Duration::from_millis(300)).await;
+                    Ok(worker(false, false))
+                }
+                "b" => {
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                    Ok(worker(false, true))
+                }
+                "c" => {
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                    Ok(worker(true, false))
+                }
+                "d" => Ok(worker(true, false)),
+                _ => Err(format!("unreachable {target}")),
+            }
+        }
+    })
+    .await;
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < Duration::from_millis(700),
+        "reads overlap instead of adding up (sequential would be 800 ms): {elapsed:?}"
+    );
+    let order: Vec<&str> = candidates.iter().map(|(t, _)| t.as_str()).collect();
+    assert_eq!(order, ["a", "b", "c"], "stops after both owners, in order");
+    assert_eq!(
+        network_activity_candidate_index(&candidates, true),
+        Some(2),
+        "the first output owner in candidate order, not the fastest (d)"
+    );
+    assert_eq!(network_sensory_owner_index(&candidates), Some(1));
+    assert!(last_error.is_none());
+    assert!(
+        !reads.lock().unwrap().iter().any(|t| t == "e"),
+        "no read beyond the concurrency window once the owners answered"
+    );
+
+    // Errors are carried, and a scan with no output owner reports it.
+    let (candidates, last_error) =
+        scan_activity_candidates(&targets[4..], true, 3, |target| async move {
+            Err::<NetworkActivityResponse, _>(format!("unreachable {target}"))
+        })
+        .await;
+    assert!(candidates.is_empty());
+    assert_eq!(last_error.as_deref(), Some("unreachable e"));
 }
