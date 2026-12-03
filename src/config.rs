@@ -568,6 +568,39 @@ pub struct NeuronTypeConfig {
     pub bio_params: AarnnBioParams,
 }
 
+/// Axis of the default AARNN layout that carries hidden-layer (laminar)
+/// depth; the other two axes hold the column lattice.
+///
+/// Every atlas in this file uses x for left/right: Left/Right Cortex sit at
+/// x = -35/+35, the fly's optic, antennal, lateral-horn and mushroom-body
+/// pairs and the larva's brain/MB pairs at ±x, the zebrafish tectum at ±10
+/// and the hexapod leg ganglia at ±20-24. y runs along the body (VNC, spinal
+/// cord, nematode cords) and z is dorsoventral. The legacy layout put depth
+/// on x, so each hemisphere held a different set of layers: with two layers
+/// the shared brain's layer 0 could only be left cortex and layer 1 only
+/// right cortex (3 Dec 2026). [`Self::DepthZ`] puts depth on z, so every
+/// layer spans both hemispheres.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AarnnLaminarAxis {
+    /// Not yet decided. A freshly built topology takes [`Self::DepthZ`]; an
+    /// imported topology keeps its stored positions and takes
+    /// [`Self::LegacyX`] (it was laid out before this setting existed).
+    #[default]
+    Auto,
+    /// Depth along x, columns on (y, z): the layout before 3 Dec 2026.
+    LegacyX,
+    /// Depth along z (dorsoventral), columns on (x, y), with each layer's
+    /// cells split between the two sides of the midline.
+    DepthZ,
+}
+
+impl AarnnLaminarAxis {
+    pub fn is_auto(&self) -> bool {
+        matches!(self, Self::Auto)
+    }
+}
+
 /// Population-ratio controller for developmental sensory and motor formation.
 ///
 /// The hidden population is the model's interneuron budget.  A floor is used
@@ -597,6 +630,13 @@ pub struct GrowthIoRatioPolicy {
     /// Exact motor/interneuron ratio denominator.
     #[serde(default)]
     pub motor_ratio_denominator: u64,
+    /// Share of the hidden (central) population that may receive direct
+    /// sensory synapses, in parts per million. Newborns receive sensory
+    /// synapses only while fewer hidden cells than this share have one.
+    /// Unset (configs and snapshots before 3 Dec 2026): the mimicked
+    /// animal's value from [`Self::sensory_recipient_ppm_for`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sensory_recipient_ppm: Option<u32>,
 }
 
 impl GrowthIoRatioPolicy {
@@ -618,6 +658,74 @@ impl GrowthIoRatioPolicy {
     pub const ZEBRAFISH_SENSORY: u64 = 32;
     pub const ZEBRAFISH_MOTOR: u64 = 32;
 
+    // Share of central (non-sensory, non-motor) neurons that receive a direct
+    // synapse from a primary sensory neuron, in parts per million. It is an
+    // intensive quantity, so it transfers to a model brain of any size; a
+    // per-afferent fan-out (cells one sensory neuron contacts) shrinks with
+    // brain size and would leave a small human-profile model with none.
+
+    /// C. elegans: 79 of 96 central neurons (68/80 interneurons, 11/16
+    /// neuromodulatory) receive at least one chemical synapse from the 68
+    /// sensory neurons. Cook et al. 2019, Nature 571:63-71, hermaphrodite
+    /// connectome as distributed in OpenWorm c302 `herm_full_edgelist.csv`
+    /// (`data/celegans/`), cells classed by `scripts/celegans_anatomy.py`;
+    /// motor and pharyngeal neurons and muscles excluded.
+    pub const CELEGANS_SENSORY_RECIPIENT_PPM: u32 = 822_917;
+    /// Drosophila: 23,103 of 128,871 central neurons (brain, optic-lobe and
+    /// VNC intrinsic, visual projection and centrifugal, ascending,
+    /// descending and visceral classes) receive at least 5 synapses from the
+    /// 17,093 sensory neurons (`sensory`, `sensory_ascending`,
+    /// `sensory_descending`). BANC v888: Bates et al. 2026, Nature
+    /// 656:957-970, doi:10.1038/s41586-026-10735-w; data
+    /// doi:10.7910/DVN/7WTH1N (CC BY 4.0). At 1 or more synapses it is 25.7 %.
+    pub const DROSOPHILA_SENSORY_RECIPIENT_PPM: u32 = 179_272;
+    /// Human: an order-of-magnitude estimate, not a measurement. Primary
+    /// afferents end on retinal bipolar and horizontal cells, olfactory-bulb
+    /// neurons, brainstem sensory nuclei and the spinal dorsal horn: at most
+    /// about 10^9 cells, against about 8.6 x 10^10 neurons in the brain alone
+    /// (Azevedo et al. 2009, J Comp Neurol 513:532-541). So 1 % or less.
+    pub const HUMAN_SENSORY_RECIPIENT_PPM: u32 = 10_000;
+    /// Zebrafish: no whole-CNS zebrafish connectome exists yet. The larval
+    /// CNS (about 10^5 neurons, dominated by a retinorecipient tectum) is
+    /// closest in scale and make-up to the fly's, so the Drosophila
+    /// measurement stands in until a zebrafish one is available.
+    pub const ZEBRAFISH_SENSORY_RECIPIENT_PPM: u32 = Self::DROSOPHILA_SENSORY_RECIPIENT_PPM;
+    /// Unknown network: the mean of the four source animals (hexapod and NAO
+    /// derive from Drosophila and human and are not counted again).
+    pub const UNKNOWN_SENSORY_RECIPIENT_PPM: u32 = ((Self::CELEGANS_SENSORY_RECIPIENT_PPM as u64
+        + Self::DROSOPHILA_SENSORY_RECIPIENT_PPM as u64
+        + Self::HUMAN_SENSORY_RECIPIENT_PPM as u64
+        + Self::ZEBRAFISH_SENSORY_RECIPIENT_PPM as u64)
+        / 4) as u32;
+
+    /// The sensory-recipient share for a network: its explicit
+    /// [`Self::sensory_recipient_ppm`], else the mimicked animal's. Hexapod
+    /// follows Drosophila and NAO follows human, as the population ratios do.
+    pub fn sensory_recipient_ppm_for(cfg: &NetworkConfig) -> u32 {
+        if let Some(ppm) = cfg.growth_io_ratio_policy.sensory_recipient_ppm {
+            return ppm.min(1_000_000);
+        }
+        match cfg.clumping_design {
+            ClumpingDesign::HumanBrain => Self::HUMAN_SENSORY_RECIPIENT_PPM,
+            ClumpingDesign::FruitFly | ClumpingDesign::FruitFlyLarva | ClumpingDesign::Hexapod => {
+                Self::DROSOPHILA_SENSORY_RECIPIENT_PPM
+            }
+            ClumpingDesign::ZebraFish => Self::ZEBRAFISH_SENSORY_RECIPIENT_PPM,
+            ClumpingDesign::NematodeWorm => Self::CELEGANS_SENSORY_RECIPIENT_PPM,
+            ClumpingDesign::None => match cfg.spike_io.profile {
+                NetworkIoProfileSelector::Celegans => Self::CELEGANS_SENSORY_RECIPIENT_PPM,
+                NetworkIoProfileSelector::Drosophila | NetworkIoProfileSelector::Hexapod => {
+                    Self::DROSOPHILA_SENSORY_RECIPIENT_PPM
+                }
+                NetworkIoProfileSelector::ZebraFish => Self::ZEBRAFISH_SENSORY_RECIPIENT_PPM,
+                NetworkIoProfileSelector::Nao => Self::HUMAN_SENSORY_RECIPIENT_PPM,
+                NetworkIoProfileSelector::Auto | NetworkIoProfileSelector::Generic => {
+                    Self::UNKNOWN_SENSORY_RECIPIENT_PPM
+                }
+            },
+        }
+    }
+
     pub const fn disabled() -> Self {
         Self {
             enabled: false,
@@ -627,6 +735,7 @@ impl GrowthIoRatioPolicy {
             sensory_ratio_denominator: 0,
             motor_ratio_numerator: 0,
             motor_ratio_denominator: 0,
+            sensory_recipient_ppm: None,
         }
     }
 
@@ -707,6 +816,7 @@ impl GrowthIoRatioPolicy {
             sensory_ratio_denominator: Self::nonzero(sensory_denominator),
             motor_ratio_numerator: motor_numerator,
             motor_ratio_denominator: Self::nonzero(motor_denominator),
+            sensory_recipient_ppm: None,
         }
     }
 
@@ -3203,8 +3313,23 @@ pub struct NetworkConfig {
     pub spatial_clumping_strength: f32,
     /// Enable columnar organization forces (AARNN).
     pub columnar_enabled: bool,
-    /// Column spacing in lateral plane (y/z).
+    /// Column spacing in the lateral (column) plane of the laminar layout.
     pub columnar_spacing: f32,
+    /// Axis that carries hidden-layer depth in the default AARNN layout.
+    /// See [`AarnnLaminarAxis`]. Absent from configs and snapshots written
+    /// before 3 Dec 2026, which resolve to [`AarnnLaminarAxis::Auto`].
+    #[serde(default, skip_serializing_if = "AarnnLaminarAxis::is_auto")]
+    pub aarnn_laminar_axis: AarnnLaminarAxis,
+    /// One-shot relayout of an imported legacy-layout topology (default
+    /// off). When a snapshot whose layers lie along x
+    /// ([`AarnnLaminarAxis::LegacyX`]) is imported with this set, every
+    /// hidden cell keeps its identity, layer, synapses and weights, but moves
+    /// to the dorsoventral laminar layout: each layer then spans both
+    /// hemispheres, and region and area labels are recomputed. A topology
+    /// already on [`AarnnLaminarAxis::DepthZ`] is left alone, so the flag is
+    /// safe to leave set.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub aarnn_relayout_laminae_on_import: bool,
     /// Column attraction strength.
     pub columnar_strength: f32,
     /// Column center jitter (0..1) as a fraction of spacing.
@@ -3562,6 +3687,8 @@ impl Default for NetworkConfig {
             spatial_clumping_strength: 0.005,
             columnar_enabled: false,
             columnar_spacing: 0.2,
+            aarnn_laminar_axis: AarnnLaminarAxis::Auto,
+            aarnn_relayout_laminae_on_import: false,
             columnar_strength: 0.02,
             columnar_jitter: 0.15,
             density_target: 0.05,

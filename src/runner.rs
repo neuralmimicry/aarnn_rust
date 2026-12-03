@@ -63,7 +63,9 @@ use crate::config::{
     backfill_aarnn_biomimicry_profile_missing_fields, infer_biomimicry_profile,
 };
 #[cfg(feature = "growth3d")]
-use crate::config::{DevelopmentStage, DevelopmentStageMode};
+use crate::config::{
+    AarnnLaminarAxis, DevelopmentStage, DevelopmentStageMode, GrowthIoRatioPolicy,
+};
 use crate::config::{IzhikevichParams, LIFParams, NetworkConfig, NeuromodSignal, STDPParams};
 #[cfg(feature = "growth3d")]
 use crate::deterministic::{LogicalTag, NeuronId, StateDigestBuilder, SubShardId};
@@ -1505,6 +1507,69 @@ struct GrowthAction {
     parent: usize,
     // target layer to place the new neuron (either `layer` or `layer+1`)
     target_layer: usize,
+}
+
+/// Smallest distance from the midline (|x|) of a cell in the dorsoventral
+/// laminar layout, so no cell sits between the hemispheres.
+#[cfg(feature = "growth3d")]
+const MIDLINE_GAP: f32 = 0.05;
+
+/// The atlas's bilateral geometry in normalised coordinates: the lateral
+/// centre (|x|) and anterior-posterior centre (y) of each hemisphere, and
+/// the dorsoventral band (z) holding the hidden layers, superficial first.
+#[cfg(feature = "growth3d")]
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct BilateralFrame {
+    /// Whether the atlas has a mirrored region pair (hemispheres).
+    bilateral: bool,
+    lateral: f32,
+    anterior: f32,
+    superficial: f32,
+    deep: f32,
+}
+
+/// What [`Runner::relayout_laminae`] changed.
+#[cfg(feature = "growth3d")]
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct LaminarRelayoutReport {
+    /// Per hidden layer: cells per region name, before and after.
+    pub regions_before: Vec<BTreeMap<String, usize>>,
+    pub regions_after: Vec<BTreeMap<String, usize>>,
+    /// Per hidden layer: cells left (x < 0) and right of the midline,
+    /// before and after.
+    pub sides_before: Vec<(usize, usize)>,
+    pub sides_after: Vec<(usize, usize)>,
+    /// Sensory and output port nodes moved from the legacy ports.
+    pub sensory_ports_moved: usize,
+    pub output_ports_moved: usize,
+    /// Pending early cells dropped (their paths ran in the old frame).
+    pub early_cells_dropped: usize,
+    /// Mean length of existing hidden-to-next-layer synapses, before and after.
+    pub forward_synapse_length: (f32, f32),
+    /// Mean length of existing sensory synapses, before and after.
+    pub sensory_synapse_length: (f32, f32),
+}
+
+#[cfg(feature = "growth3d")]
+impl LaminarRelayoutReport {
+    pub fn summary(&self) -> String {
+        format!(
+            "laminar relayout: regions {:?} -> {:?}; sides (left, right) {:?} -> {:?}; \
+             ports moved sensory {} output {}; early cells dropped {}; mean forward synapse \
+             length {:.3} -> {:.3}; mean sensory synapse length {:.3} -> {:.3}",
+            self.regions_before,
+            self.regions_after,
+            self.sides_before,
+            self.sides_after,
+            self.sensory_ports_moved,
+            self.output_ports_moved,
+            self.early_cells_dropped,
+            self.forward_synapse_length.0,
+            self.forward_synapse_length.1,
+            self.sensory_synapse_length.0,
+            self.sensory_synapse_length.1
+        )
+    }
 }
 
 #[cfg(feature = "growth3d")]
@@ -7971,6 +8036,12 @@ impl Runner {
             if let Some(topo) = snap.topo {
                 // Use provided topology
                 self.topo = topo;
+                // A stored topology keeps the layout it was built with; one
+                // saved before the laminar setting existed lies along x.
+                if self.net.aarnn_laminar_axis.is_auto() {
+                    self.net.aarnn_laminar_axis = AarnnLaminarAxis::LegacyX;
+                }
+                self.canonicalise_region_names();
             } else {
                 self.rebuild_default_topology();
             }
@@ -8115,6 +8186,15 @@ impl Runner {
         #[cfg(feature = "growth3d")]
         self.ensure_biological_growth_state();
         #[cfg(feature = "growth3d")]
+        if self.net.aarnn_relayout_laminae_on_import
+            && self.laminar_axis() == AarnnLaminarAxis::LegacyX
+        {
+            match self.relayout_laminae() {
+                Some(report) => nm_log!("[layout] {}", report.summary()),
+                None => nm_log!("[layout] laminar relayout requested but not applicable"),
+            }
+        }
+        #[cfg(feature = "growth3d")]
         if self.net.growth_bootstrap_target_neurons > 0 {
             let target = self.net.growth_bootstrap_target_neurons;
             let before = self.total_neurons();
@@ -8210,6 +8290,12 @@ impl Runner {
             && new_design != crate::config::ClumpingDesign::None
         {
             crate::config::apply_clumping_design(&mut new_net, new_design);
+        }
+        // The laminar layout belongs to the topology this runner holds; a
+        // configuration that does not name one (older clients, partial
+        // payloads) must not switch it.
+        if new_net.aarnn_laminar_axis.is_auto() {
+            new_net.aarnn_laminar_axis = self.net.aarnn_laminar_axis;
         }
         let old_s = self.net.num_sensory_neurons;
         let old_o = self.net.num_output_neurons;
@@ -8527,33 +8613,225 @@ impl Runner {
         }
     }
 
+    /// The laminar axis in force. An unresolved setting keeps the legacy
+    /// layout: every topology built before the setting existed used it, and
+    /// only fresh AARNN topologies (`rebuild_default_topology`) resolve to
+    /// the dorsoventral one. Non-AARNN models keep their own x-ordered layout.
     #[cfg(feature = "growth3d")]
-    fn aarnn_hidden_layer_x(&self, layer: usize) -> f32 {
-        let total = self.net.num_hidden_layers.max(1);
-        if total <= 1 {
-            return 0.0;
+    fn laminar_axis(&self) -> AarnnLaminarAxis {
+        if !matches!(self.neuron_model, NeuronModel::Aarnn) {
+            return AarnnLaminarAxis::LegacyX;
         }
-        let t = (layer.min(total - 1) as f32) / ((total - 1) as f32);
-        (-0.55 + 1.10 * t).clamp(-0.95, 0.95)
+        match self.net.aarnn_laminar_axis {
+            AarnnLaminarAxis::Auto => AarnnLaminarAxis::LegacyX,
+            axis => axis,
+        }
     }
 
+    /// `(depth, u, v)` of a point: its laminar depth and its column
+    /// coordinates.
     #[cfg(feature = "growth3d")]
-    fn aarnn_io_port_x(&self, hidden_layer: usize, is_sensory: bool) -> f32 {
-        let offset = if is_sensory { -0.10 } else { 0.10 };
-        (self.aarnn_hidden_layer_x(hidden_layer) + offset).clamp(-1.0, 1.0)
+    fn laminar_coords(&self, p: (f32, f32, f32)) -> (f32, f32, f32) {
+        match self.laminar_axis() {
+            AarnnLaminarAxis::DepthZ => (p.2, p.0, p.1),
+            _ => (p.0, p.1, p.2),
+        }
+    }
+
+    /// The point at laminar `depth` and column `(u, v)`.
+    #[cfg(feature = "growth3d")]
+    fn laminar_point(&self, depth: f32, column: (f32, f32)) -> (f32, f32, f32) {
+        match self.laminar_axis() {
+            AarnnLaminarAxis::DepthZ => (column.0, column.1, depth),
+            _ => (depth, column.0, column.1),
+        }
+    }
+
+    /// Where the two hemispheres sit in the atlas: the largest mirrored
+    /// region pair (Left/Right Cortex, optic_L/R, ...) gives the lateral
+    /// centre of each side, its anterior-posterior centre and the
+    /// dorsoventral band that holds the layers (60 % of the pair's z extent,
+    /// at least ±0.15). Without a pair there are no hemispheres: the layers
+    /// span z ±0.55, as they did along x, on one lattice centred on the
+    /// midline.
+    #[cfg(feature = "growth3d")]
+    fn aarnn_bilateral_frame(&self) -> BilateralFrame {
+        let regions = &self.net.brain_regions;
+        let scale = crate::config::brain_region_space_scale(regions);
+        let tol = 1.0e-3 / scale.max(1.0e-6);
+        let mut best: Option<(f32, &crate::config::BrainRegionConfig)> = None;
+        for (i, a) in regions.iter().enumerate() {
+            if a.center[0].abs() <= tol {
+                continue;
+            }
+            for b in &regions[i + 1..] {
+                let mirrored = (a.center[0] + b.center[0]).abs() <= tol
+                    && (a.center[1] - b.center[1]).abs() <= tol
+                    && (a.center[2] - b.center[2]).abs() <= tol;
+                if !mirrored {
+                    continue;
+                }
+                let volume = a.radii.iter().map(|r| r.abs()).product::<f32>();
+                if best.is_none_or(|(v, _)| volume > v) {
+                    best = Some((volume, a));
+                }
+            }
+        }
+        match best {
+            Some((_, region)) => {
+                let centre_z = region.center[2] * scale;
+                let half = (region.radii[2].abs() * scale * 0.6).max(0.15);
+                BilateralFrame {
+                    bilateral: true,
+                    lateral: (region.center[0].abs() * scale).clamp(0.15, 0.8),
+                    anterior: (region.center[1] * scale).clamp(-0.8, 0.8),
+                    superficial: (centre_z + half).clamp(-0.95, 0.95),
+                    deep: (centre_z - half).clamp(-0.95, 0.95),
+                }
+            }
+            None => BilateralFrame {
+                bilateral: false,
+                lateral: 0.5,
+                anterior: 0.0,
+                superficial: 0.55,
+                deep: -0.55,
+            },
+        }
+    }
+
+    /// Laminar depth of hidden layer `layer` from the layout alone. Legacy:
+    /// x from -0.55 (layer 0) to +0.55 (deepest). Dorsoventral: z from the
+    /// frame's superficial edge (layer 0) to its deep edge.
+    #[cfg(feature = "growth3d")]
+    fn aarnn_layer_depth_formula(&self, layer: usize) -> f32 {
+        let total = self.net.num_hidden_layers.max(1);
+        match self.laminar_axis() {
+            AarnnLaminarAxis::DepthZ => {
+                let frame = self.aarnn_bilateral_frame();
+                if total <= 1 {
+                    return (frame.superficial + frame.deep) * 0.5;
+                }
+                let t = (layer.min(total - 1) as f32) / ((total - 1) as f32);
+                frame.superficial + (frame.deep - frame.superficial) * t
+            }
+            _ => {
+                if total <= 1 {
+                    return 0.0;
+                }
+                let t = (layer.min(total - 1) as f32) / ((total - 1) as f32);
+                (-0.55 + 1.10 * t).clamp(-0.95, 0.95)
+            }
+        }
+    }
+
+    /// Laminar depth of hidden layer `layer` for growth. The dorsoventral
+    /// layout follows the layer's cells (their median depth), so deepening
+    /// the stack does not move existing layers; a new, empty layer sits one
+    /// layer spacing below its predecessor. The legacy layout keeps its
+    /// formula.
+    #[cfg(feature = "growth3d")]
+    fn aarnn_layer_depth(&self, layer: usize) -> f32 {
+        if self.laminar_axis() != AarnnLaminarAxis::DepthZ {
+            return self.aarnn_layer_depth_formula(layer);
+        }
+        let median_depth = |l: usize| -> Option<f32> {
+            let nodes = self.topo.layers.get(l).filter(|nodes| !nodes.is_empty())?;
+            let mut depths: Vec<f32> = nodes.iter().map(|n| n.z).collect();
+            depths.sort_by(|a, b| a.total_cmp(b));
+            Some(depths[depths.len() / 2])
+        };
+        if let Some(depth) = median_depth(layer) {
+            return depth;
+        }
+        if let Some(previous) = layer.checked_sub(1).and_then(median_depth) {
+            let frame = self.aarnn_bilateral_frame();
+            let total = self.net.num_hidden_layers.max(2);
+            let step = ((frame.superficial - frame.deep) / (total - 1) as f32).max(0.05);
+            return (previous - step).clamp(-0.95, 0.95);
+        }
+        self.aarnn_layer_depth_formula(layer)
+    }
+
+    /// Depth of the sensory (ingress) or output (readout) port of a hidden
+    /// layer: on the superficial side of the ingress layer and on the deep
+    /// side of the readout layer.
+    #[cfg(feature = "growth3d")]
+    fn aarnn_io_port_depth(&self, hidden_layer: usize, is_sensory: bool, offset: f32) -> f32 {
+        let toward_deep = match self.laminar_axis() {
+            AarnnLaminarAxis::DepthZ => -1.0,
+            _ => 1.0,
+        };
+        let sign = if is_sensory {
+            -toward_deep
+        } else {
+            toward_deep
+        };
+        (self.aarnn_layer_depth(hidden_layer) + sign * offset).clamp(-1.0, 1.0)
     }
 
     #[cfg(feature = "growth3d")]
     fn aarnn_column_spacing_for_count(&self, count: usize) -> f32 {
         let desired = self.net.columnar_spacing.max(0.05);
+        if self.laminar_axis() == AarnnLaminarAxis::DepthZ && self.aarnn_bilateral_frame().bilateral
+        {
+            return self.bilateral_lattice(count.div_ceil(2)).2.min(desired);
+        }
         let side = (count.max(1) as f32).sqrt().ceil().max(1.0);
         // Keep the lattice within bounds as layers grow.
         let max_spacing = if side <= 1.0 { 0.8 } else { 1.6 / (side - 1.0) };
         desired.min(max_spacing).clamp(0.05, 0.8)
     }
 
+    /// One hemisphere's column lattice for `per_side` cells: columns across
+    /// the side's lateral band, rows along the body axis, and the spacing
+    /// that fits both.
+    #[cfg(feature = "growth3d")]
+    fn bilateral_lattice(&self, per_side: usize) -> (usize, usize, f32) {
+        let frame = self.aarnn_bilateral_frame();
+        let per_side = per_side.max(1);
+        let width = 2.0
+            * (0.95 - frame.lateral)
+                .min(frame.lateral - MIDLINE_GAP)
+                .max(0.05);
+        let height = 2.0 * (0.95 - frame.anterior.abs()).max(0.05);
+        let cols = ((per_side as f32 * width / height).sqrt().ceil() as usize).clamp(1, per_side);
+        let rows = per_side.div_ceil(cols);
+        let mut spacing = self.net.columnar_spacing.max(0.05);
+        if cols > 1 {
+            spacing = spacing.min(width / (cols - 1) as f32);
+        }
+        if rows > 1 {
+            spacing = spacing.min(height / (rows - 1) as f32);
+        }
+        (cols, rows, spacing.max(0.005))
+    }
+
+    /// Column coordinates of cell `idx` of `count`. The dorsoventral layout
+    /// alternates cells between the left (even `idx`, x < 0) and right side,
+    /// each side on its own lattice around the hemisphere's centre, so every
+    /// layer spans both hemispheres and no cell sits on the midline.
     #[cfg(feature = "growth3d")]
     fn aarnn_column_coords_for_index(&self, idx: usize, count: usize) -> (f32, f32) {
+        let frame = self.aarnn_bilateral_frame();
+        if self.laminar_axis() == AarnnLaminarAxis::DepthZ && frame.bilateral {
+            let count = count.max(1);
+            let left = idx.is_multiple_of(2);
+            let side = if left { -1.0 } else { 1.0 };
+            let per_side = if left {
+                count.div_ceil(2)
+            } else {
+                (count / 2).max(1)
+            };
+            let (cols, rows, spacing) = self.bilateral_lattice(per_side);
+            let k = idx / 2;
+            let (row, col) = (k / cols, k % cols);
+            let lateral = frame.lateral + (col as f32 - (cols - 1) as f32 * 0.5) * spacing;
+            let anterior = frame.anterior + (row as f32 - (rows - 1) as f32 * 0.5) * spacing;
+            return (
+                side * lateral.clamp(MIDLINE_GAP, 0.95),
+                anterior.clamp(-0.95, 0.95),
+            );
+        }
         if count <= 1 {
             return (0.0, 0.0);
         }
@@ -8562,37 +8840,353 @@ impl Runner {
         let col = idx % side;
         let center = (side.saturating_sub(1)) as f32 * 0.5;
         let spacing = self.aarnn_column_spacing_for_count(count);
-        let y = ((row as f32) - center) * spacing;
-        let z = ((col as f32) - center) * spacing;
-        (y.clamp(-0.95, 0.95), z.clamp(-0.95, 0.95))
+        let across = ((col as f32) - center) * spacing;
+        let along = ((row as f32) - center) * spacing;
+        if self.laminar_axis() == AarnnLaminarAxis::DepthZ {
+            // One lattice on the midline: x varies fastest, so the cells of
+            // a layer spread to both sides.
+            return (across.clamp(-0.95, 0.95), along.clamp(-0.95, 0.95));
+        }
+        (along.clamp(-0.95, 0.95), across.clamp(-0.95, 0.95))
     }
 
+    /// The column of `layer` nearest `base` (column coordinates). On the
+    /// dorsoventral layout the column stays on `base`'s side of the midline,
+    /// so a newborn keeps its parent's hemisphere.
     #[cfg(feature = "growth3d")]
     fn aarnn_column_anchor_near(&self, layer: usize, base: (f32, f32, f32)) -> (f32, f32) {
         let local_count = self.layer_size(layer).saturating_add(1).max(1);
         let spacing = self.aarnn_column_spacing_for_count(local_count);
+        let (_, base_u, base_v) = self.laminar_coords(base);
+        let bilateral = self.laminar_axis() == AarnnLaminarAxis::DepthZ
+            && self.aarnn_bilateral_frame().bilateral;
+        let same_side = |u: f32| !bilateral || base_u == 0.0 || u.signum() == base_u.signum();
         if let Some(layer_nodes) = self.topo.layers.get(layer) {
-            if !layer_nodes.is_empty() {
-                let mut best = (layer_nodes[0].y, layer_nodes[0].z);
-                let mut best_d2 = f32::INFINITY;
-                for n in layer_nodes {
-                    let dy = n.y - base.1;
-                    let dz = n.z - base.2;
-                    let d2 = dy * dy + dz * dz;
-                    if d2 < best_d2 {
-                        best_d2 = d2;
-                        best = (n.y, n.z);
-                    }
+            let mut best: Option<(f32, f32)> = None;
+            let mut best_d2 = f32::INFINITY;
+            for n in layer_nodes {
+                let (_, u, v) = self.laminar_coords((n.x, n.y, n.z));
+                if !same_side(u) {
+                    continue;
                 }
-                // If an existing column is nearby, preserve that column identity.
-                if best_d2 <= (spacing * spacing * 4.0) {
-                    return best;
+                let d2 = (u - base_u).powi(2) + (v - base_v).powi(2);
+                if d2 < best_d2 {
+                    best_d2 = d2;
+                    best = Some((u, v));
+                }
+            }
+            // If an existing column is nearby, preserve that column identity.
+            if let Some(best) = best.filter(|_| best_d2 <= spacing * spacing * 4.0) {
+                return best;
+            }
+        }
+        let qu = (base_u / spacing).round() * spacing;
+        let qv = (base_v / spacing).round() * spacing;
+        let qu = if bilateral && base_u != 0.0 {
+            base_u.signum() * qu.abs().clamp(MIDLINE_GAP, 0.95)
+        } else {
+            qu.clamp(-0.95, 0.95)
+        };
+        (qu, qv.clamp(-0.95, 0.95))
+    }
+
+    /// Spell each region name as the configuration does. Growth admission
+    /// wrote normalised (lower-case) area labels back to the topology before
+    /// 3 Dec 2026, so stored topologies name one region two ways ("Left
+    /// Cortex" and "left cortex"). Both key the same area, so only the
+    /// spelling changes.
+    #[cfg(feature = "growth3d")]
+    fn canonicalise_region_names(&mut self) {
+        let canonical: HashMap<String, String> = self
+            .net
+            .brain_regions
+            .iter()
+            .map(|r| (r.name.trim().to_ascii_lowercase(), r.name.clone()))
+            .collect();
+        if canonical.is_empty() {
+            return;
+        }
+        let fix = |name: &mut Option<String>| {
+            if let Some(current) = name.as_mut()
+                && let Some(spelling) = canonical.get(&current.trim().to_ascii_lowercase())
+                && current != spelling
+            {
+                *current = spelling.clone();
+            }
+        };
+        for node in self.topo.layers.iter_mut().flatten() {
+            fix(&mut node.region_name);
+        }
+        for cell in &mut self.topo.early_cells {
+            fix(&mut cell.region_name);
+        }
+    }
+
+    #[cfg(feature = "growth3d")]
+    fn region_counts_per_layer(&self) -> Vec<BTreeMap<String, usize>> {
+        self.topo
+            .layers
+            .iter()
+            .map(|nodes| {
+                let mut counts = BTreeMap::new();
+                for node in nodes {
+                    let name = node.region_name.clone().unwrap_or_else(|| "<none>".into());
+                    *counts.entry(name).or_default() += 1;
+                }
+                counts
+            })
+            .collect()
+    }
+
+    #[cfg(feature = "growth3d")]
+    fn sides_per_layer(&self) -> Vec<(usize, usize)> {
+        self.topo
+            .layers
+            .iter()
+            .map(|nodes| {
+                let left = nodes.iter().filter(|n| n.x < 0.0).count();
+                (left, nodes.len() - left)
+            })
+            .collect()
+    }
+
+    /// Mean soma-to-soma length of the existing synapses from each hidden
+    /// layer into the next one, and from the sensory nodes into the ingress
+    /// layer.
+    #[cfg(feature = "growth3d")]
+    fn mean_synapse_lengths(&self) -> (f32, f32) {
+        let mean = |sum: f64, n: usize| if n == 0 { 0.0 } else { (sum / n as f64) as f32 };
+        let (mut sum, mut n) = (0.0f64, 0usize);
+        for (l, w) in self.w_hh_fwd.iter().enumerate() {
+            let (Some(pre), Some(post)) = (self.topo.layers.get(l), self.topo.layers.get(l + 1))
+            else {
+                continue;
+            };
+            for ((row, col), weight) in w.indexed_iter() {
+                if *weight == 0.0 {
+                    continue;
+                }
+                if let (Some(a), Some(b)) = (post.get(row), pre.get(col)) {
+                    sum += f64::from(Self::dist3((a.x, a.y, a.z), (b.x, b.y, b.z)));
+                    n += 1;
                 }
             }
         }
-        let qy = (base.1 / spacing).round() * spacing;
-        let qz = (base.2 / spacing).round() * spacing;
-        (qy.clamp(-0.95, 0.95), qz.clamp(-0.95, 0.95))
+        let forward = mean(sum, n);
+        let (in_l, _) = self.get_io_layers();
+        let (mut sum, mut n) = (0.0f64, 0usize);
+        if let Some(cells) = self.topo.layers.get(in_l) {
+            for ((row, col), weight) in self.w_in.indexed_iter() {
+                if *weight == 0.0 {
+                    continue;
+                }
+                if let (Some(a), Some(b)) = (cells.get(row), self.topo.sensory_nodes.get(col)) {
+                    sum += f64::from(Self::dist3((a.x, a.y, a.z), (b.x, b.y, b.z)));
+                    n += 1;
+                }
+            }
+        }
+        (forward, mean(sum, n))
+    }
+
+    /// Move one group of cells laid out on the legacy layer band
+    /// `legacy_depth` (depth on x, columns on (y, z)) to laminar depth `depth`
+    /// on z with columns on (x, y). The group splits at the median of its
+    /// legacy z column coordinate: the lower half goes left of the midline,
+    /// the upper half right. Distance from that median becomes distance
+    /// across the hemisphere's lateral band, so cells that were neighbours
+    /// stay neighbours. y is kept. The offset from the legacy band (at most
+    /// ±0.12) is kept as an offset in depth, deeper still meaning deeper.
+    #[cfg(feature = "growth3d")]
+    fn fold_legacy_group(
+        nodes: &mut [Node3D],
+        legacy_depth: f32,
+        depth: f32,
+        frame: BilateralFrame,
+    ) {
+        let n = nodes.len();
+        if n == 0 {
+            return;
+        }
+        if !frame.bilateral {
+            // No hemispheres to split between: rotate the column plane.
+            for node in nodes.iter_mut() {
+                let offset = (node.x - legacy_depth).clamp(-0.12, 0.12);
+                node.x = node.z.clamp(-0.95, 0.95);
+                node.y = node.y.clamp(-0.95, 0.95);
+                node.z = (depth - offset).clamp(-0.98, 0.98);
+            }
+            return;
+        }
+        let mut columns: Vec<f32> = nodes.iter().map(|node| node.z).collect();
+        columns.sort_by(|a, b| a.total_cmp(b));
+        let median = columns[n / 2];
+        let mut order: Vec<usize> = (0..n).collect();
+        order.sort_by(|&a, &b| {
+            (nodes[a].z - median)
+                .total_cmp(&(nodes[b].z - median))
+                .then(a.cmp(&b))
+        });
+        let left = n.div_ceil(2);
+        let spread = nodes
+            .iter()
+            .map(|node| (node.z - median).abs())
+            .fold(0.0f32, f32::max);
+        let half_width = (0.95 - frame.lateral)
+            .min(frame.lateral - MIDLINE_GAP)
+            .max(0.0);
+        let medial = frame.lateral - half_width;
+        let gain = if spread > 0.0 {
+            2.0 * half_width / spread
+        } else {
+            0.0
+        };
+        for (rank, &j) in order.iter().enumerate() {
+            let side = if rank < left { -1.0 } else { 1.0 };
+            let node = &mut nodes[j];
+            let lateral = (medial + (node.z - median).abs() * gain).clamp(MIDLINE_GAP, 0.95);
+            let offset = (node.x - legacy_depth).clamp(-0.12, 0.12);
+            node.x = side * lateral;
+            node.y = node.y.clamp(-0.95, 0.95);
+            node.z = (depth - offset).clamp(-0.98, 0.98);
+        }
+    }
+
+    /// One-shot move of a legacy topology (layer depth on x, so each
+    /// hemisphere held different layers) to the dorsoventral laminar layout,
+    /// on which every layer spans both hemispheres.
+    ///
+    /// Every hidden cell keeps its biological ID, layer, index, synapses,
+    /// weights and type; only its position and its region and area labels
+    /// change (see [`Self::fold_legacy_group`]). Sensory and output nodes
+    /// move only if they sit at the legacy ports. Derived state is rebuilt
+    /// from the new positions: area ownership (the IDs are kept), the growth
+    /// space, sensory delays, history lengths and the procedural anatomy.
+    /// Pending early cells and spawn-energy depletion zones are dropped:
+    /// their geometry belonged to the old frame.
+    ///
+    /// For dynamics, the soma-to-soma distances change, and with them the
+    /// distance-derived conduction delays: layers are now stacked about
+    /// 0.65 apart in depth (1.1 in x before, for two layers), and a forward
+    /// synapse between hemispheres is longer than one within a hemisphere.
+    /// Placement units follow the new area labels. Returns `None` for
+    /// non-AARNN models, topologies already on the dorsoventral layout and
+    /// morphology-backed networks (their neurites would be left behind).
+    #[cfg(feature = "growth3d")]
+    pub fn relayout_laminae(&mut self) -> Option<LaminarRelayoutReport> {
+        if !matches!(self.neuron_model, NeuronModel::Aarnn)
+            || self.laminar_axis() != AarnnLaminarAxis::LegacyX
+        {
+            return None;
+        }
+        #[cfg(all(feature = "morpho", feature = "growth3d"))]
+        if self.net.use_morphology && self.morph.somas.iter().any(|layer| !layer.is_empty()) {
+            nm_log!("[layout] laminar relayout skipped: morphology-backed network");
+            return None;
+        }
+        let mut report = LaminarRelayoutReport {
+            regions_before: self.region_counts_per_layer(),
+            sides_before: self.sides_per_layer(),
+            ..Default::default()
+        };
+        let (forward_before, sensory_before) = self.mean_synapse_lengths();
+
+        // Legacy geometry, measured before the switch.
+        let layers = self.topo.layers.len();
+        let legacy_depth: Vec<f32> = (0..layers)
+            .map(|l| self.aarnn_layer_depth_formula(l))
+            .collect();
+        let (in_l, out_l) = self.get_io_layers();
+        let legacy_band = |l: usize| legacy_depth.get(l).copied().unwrap_or(0.0);
+        let legacy_sensory_port = legacy_band(in_l) - 0.10;
+        let legacy_output_port = legacy_band(out_l) + 0.07;
+
+        self.net.aarnn_laminar_axis = AarnnLaminarAxis::DepthZ;
+        let frame = self.aarnn_bilateral_frame();
+        let depth: Vec<f32> = (0..layers)
+            .map(|l| self.aarnn_layer_depth_formula(l))
+            .collect();
+        for l in 0..layers {
+            let mut nodes = std::mem::take(&mut self.topo.layers[l]);
+            Self::fold_legacy_group(&mut nodes, legacy_depth[l], depth[l], frame);
+            for node in &mut nodes {
+                if let Some(region) = self.region_at(node.x, node.y, node.z) {
+                    node.region_name = Some(region.name.clone());
+                }
+            }
+            self.topo.layers[l] = nodes;
+        }
+        // Ports placed by the legacy layout sit at the port depth inside the
+        // column plane; peripheral nodes placed elsewhere (the shared brain's
+        // sit at y = -1.8) stay where they are.
+        let at_port = |nodes: &[Node3D], port: f32| {
+            !nodes.is_empty()
+                && nodes
+                    .iter()
+                    .all(|n| (n.x - port).abs() <= 0.15 && n.y.abs() <= 1.0 && n.z.abs() <= 1.0)
+        };
+        if at_port(&self.topo.sensory_nodes, legacy_sensory_port) {
+            let port = (depth.get(in_l).copied().unwrap_or(0.0) + 0.10).clamp(-1.0, 1.0);
+            Self::fold_legacy_group(
+                &mut self.topo.sensory_nodes,
+                legacy_sensory_port,
+                port,
+                frame,
+            );
+            report.sensory_ports_moved = self.topo.sensory_nodes.len();
+        }
+        if at_port(&self.topo.output_nodes, legacy_output_port) {
+            let port = (depth.get(out_l).copied().unwrap_or(0.0) - 0.04).clamp(-1.0, 1.0);
+            Self::fold_legacy_group(&mut self.topo.output_nodes, legacy_output_port, port, frame);
+            report.output_ports_moved = self.topo.output_nodes.len();
+        }
+
+        report.early_cells_dropped = self.topo.early_cells.len();
+        self.topo.early_cells.clear();
+        self.spawn_energy_depletion_zones.clear();
+        self.biological_pressure_samples.clear();
+        let generations = self.biological_ownership.as_ref().map(|o| {
+            (
+                o.topology_generation().raw(),
+                o.partition_generation().raw(),
+            )
+        });
+        self.rebuild_biological_ownership();
+        if let (Some((topology, partition)), Some(rebuilt)) =
+            (generations, self.biological_ownership.as_ref())
+        {
+            // Keep the generations increasing across the relabelling.
+            let placements: Vec<_> = rebuilt.owners().cloned().collect();
+            if let (Ok(topology), Ok(partition)) = (
+                crate::deterministic::TopologyGeneration::new(topology.saturating_add(1)),
+                crate::deterministic::PartitionGeneration::new(partition.saturating_add(1)),
+            ) && let Ok(map) = BiologicalOwnershipMap::new(topology, partition, placements)
+            {
+                self.biological_ownership = Some(map);
+            }
+        }
+        self.biological_growth_space = self.build_biological_growth_space();
+        self.delay_cache_dirty = true;
+        self.recalc_hist_len_and_resize();
+        if self.procedural_reconstruction.is_some() {
+            match self.reconstruct_point_only_import(self.rng.get_seed().max(1)) {
+                Ok(reconstruction) => {
+                    self.procedural_reconstruction = Some(reconstruction);
+                    self.procedural_reconstruction_error = None;
+                }
+                Err(error) => {
+                    self.procedural_reconstruction = None;
+                    self.procedural_reconstruction_error = Some(error.to_string());
+                }
+            }
+        }
+
+        report.regions_after = self.region_counts_per_layer();
+        report.sides_after = self.sides_per_layer();
+        let (forward_after, sensory_after) = self.mean_synapse_lengths();
+        report.forward_synapse_length = (forward_before, forward_after);
+        report.sensory_synapse_length = (sensory_before, sensory_after);
+        Some(report)
     }
 
     #[cfg(feature = "growth3d")]
@@ -9296,15 +9890,28 @@ impl Runner {
         // Determine global layer indices for local layers
         let start_layer = self.layer_range.as_ref().map(|r| r.start).unwrap_or(0);
 
+        // A topology built here is new, so an AARNN network without a
+        // laminar setting takes the dorsoventral layout (every layer spans
+        // both hemispheres). An explicit setting is kept.
+        if is_aarnn && self.net.aarnn_laminar_axis.is_auto() {
+            self.net.aarnn_laminar_axis = AarnnLaminarAxis::DepthZ;
+        }
+        // The old topology is being replaced, so depths come from the layout
+        // formula rather than from existing cells.
+        let deep_sign = if self.laminar_axis() == AarnnLaminarAxis::DepthZ {
+            -1.0
+        } else {
+            1.0
+        };
         let (sens_x, out_x) = if is_aarnn {
             let (in_l, out_l) = self.get_io_layers();
             (
-                self.aarnn_io_port_x(in_l, true),
+                (self.aarnn_layer_depth_formula(in_l) - deep_sign * 0.10).clamp(-1.0, 1.0),
                 // Keep output somas in the same local spatial column as the
                 // hidden layer that drives them. AARNN distance-dependent
                 // formation otherwise leaves outputs at a remote port, where
                 // they are unlikely to acquire H_last -> O synapses.
-                (self.aarnn_hidden_layer_x(out_l) + 0.04).clamp(-1.0, 1.0),
+                (self.aarnn_layer_depth_formula(out_l) + deep_sign * 0.04).clamp(-1.0, 1.0),
             )
         } else if self.net.growth_enabled {
             (-0.1, 0.1)
@@ -9326,8 +9933,13 @@ impl Runner {
             } else {
                 (0.0, 0.0)
             };
+            let (x, y, z) = if is_aarnn {
+                self.laminar_point(sens_x, (y, z))
+            } else {
+                (sens_x, y, z)
+            };
             topo.sensory_nodes.push(Node3D {
-                x: sens_x,
+                x,
                 y,
                 z,
                 layer: 0,
@@ -9347,8 +9959,13 @@ impl Runner {
             } else {
                 (0.0, 0.0)
             };
+            let (x, y, z) = if is_aarnn {
+                self.laminar_point(out_x, (y, z))
+            } else {
+                (out_x, y, z)
+            };
             topo.output_nodes.push(Node3D {
-                x: out_x,
+                x,
                 y,
                 z,
                 layer: 0,
@@ -9365,17 +9982,19 @@ impl Runner {
                 continue;
             }
             for j in 0..h_size {
-                let x = if is_aarnn {
-                    self.aarnn_hidden_layer_x(l_global)
+                let (x, y, z) = if is_aarnn {
+                    self.laminar_point(
+                        self.aarnn_layer_depth_formula(l_global),
+                        self.aarnn_column_coords_for_index(j, h_size),
+                    )
                 } else {
-                    -0.6 + (l_global as f32) * 0.3
-                };
-                let (y, z) = if is_aarnn {
-                    self.aarnn_column_coords_for_index(j, h_size)
-                } else if h_size > 1 {
-                    ((j as f32) / ((h_size - 1) as f32) * 1.2 - 0.6, 0.0)
-                } else {
-                    (0.0, 0.0)
+                    let x = -0.6 + (l_global as f32) * 0.3;
+                    let (y, z) = if h_size > 1 {
+                        ((j as f32) / ((h_size - 1) as f32) * 1.2 - 0.6, 0.0)
+                    } else {
+                        (0.0, 0.0)
+                    };
+                    (x, y, z)
                 };
                 let (region_name, type_name) = self.allocate_region_and_type(x, y, z, l_global);
                 topo.add_neuron(
@@ -9570,7 +10189,7 @@ impl Runner {
             let is_aarnn = matches!(self.neuron_model, NeuronModel::Aarnn);
             let sens_x = if is_aarnn {
                 let (in_l, _) = self.get_io_layers();
-                self.aarnn_io_port_x(in_l, true)
+                self.aarnn_io_port_depth(in_l, true, 0.10)
             } else {
                 self.topo.sensory_nodes.first().map(|n| n.x).unwrap_or(-0.7)
             };
@@ -9585,8 +10204,13 @@ impl Runner {
                 } else {
                     (0.0, 0.0)
                 };
+                let (x, y, z) = if is_aarnn {
+                    self.laminar_point(sens_x, (y, z))
+                } else {
+                    (sens_x, y, z)
+                };
                 self.topo.sensory_nodes.push(Node3D {
-                    x: sens_x,
+                    x,
                     y,
                     z,
                     layer: 0,
@@ -9748,7 +10372,7 @@ impl Runner {
             let is_aarnn = matches!(self.neuron_model, NeuronModel::Aarnn);
             let out_x = if is_aarnn {
                 let (_, out_l) = self.get_io_layers();
-                self.aarnn_io_port_x(out_l, false)
+                self.aarnn_io_port_depth(out_l, false, 0.10)
             } else {
                 self.topo.output_nodes.first().map(|n| n.x).unwrap_or(0.1)
             };
@@ -9763,8 +10387,13 @@ impl Runner {
                 } else {
                     (0.0, 0.0)
                 };
+                let (x, y, z) = if is_aarnn {
+                    self.laminar_point(out_x, (y, z))
+                } else {
+                    (out_x, y, z)
+                };
                 self.topo.output_nodes.push(Node3D {
-                    x: out_x,
+                    x,
                     y,
                     z,
                     layer: 0,
@@ -19065,10 +19694,11 @@ impl Runner {
             energy += e.max(0.0);
         }
         // Small cortical-layer and column tie-breaks to keep AARNN growth aligned.
-        let laminar = 1.0 - ((p.0 - layer_band_x).abs() * 1.5).min(1.0);
-        let dy = p.1 - column_anchor.0;
-        let dz = p.2 - column_anchor.1;
-        let radial = (dy * dy + dz * dz).sqrt();
+        let (depth, u, v) = self.laminar_coords(p);
+        let laminar = 1.0 - ((depth - layer_band_x).abs() * 1.5).min(1.0);
+        let du = u - column_anchor.0;
+        let dv = v - column_anchor.1;
+        let radial = (du * du + dv * dv).sqrt();
         let columnar = 1.0 - (radial * 3.0).min(1.0);
         energy += 1.0e-3 * laminar.max(0.0);
         energy += 1.0e-3 * columnar.max(0.0);
@@ -19084,9 +19714,11 @@ impl Runner {
         let nodes = self.topo.layers.get(layer);
         let is_aarnn = matches!(self.neuron_model, NeuronModel::Aarnn);
 
-        // Laminar placement bias: keep newly spawned neurons close to their cortical layer band.
+        // Laminar placement bias: keep newly spawned neurons close to their
+        // cortical layer band (for AARNN, a laminar depth; see
+        // `laminar_coords`).
         let layer_band_x = if is_aarnn {
-            self.aarnn_hidden_layer_x(layer)
+            self.aarnn_layer_depth(layer)
         } else if let Some(layer_nodes) = nodes {
             if !layer_nodes.is_empty() {
                 layer_nodes.iter().map(|n| n.x).sum::<f32>() / layer_nodes.len() as f32
@@ -19151,16 +19783,29 @@ impl Runner {
             // All free candidates with their energy, for the placement modes
             // other than "high" (growth_placement_mode).
             let mut scored: Vec<((f32, f32, f32), f32, f32)> = Vec::new();
+            // On the dorsoventral layout a newborn stays on its column's side
+            // of the midline: its parent's hemisphere.
+            let side = if self.laminar_axis() == AarnnLaminarAxis::DepthZ
+                && self.aarnn_bilateral_frame().bilateral
+            {
+                column_anchor.0.signum() * f32::from(column_anchor.0 != 0.0)
+            } else {
+                0.0
+            };
+            let anchor_point = self.laminar_point(layer_band_x, column_anchor);
             for ix in 0..samples_per_axis {
                 let ux = (-1.0 + step * ix as f32).clamp(-1.0, 1.0);
                 for iy in 0..samples_per_axis {
                     let uy = (-1.0 + step * iy as f32).clamp(-1.0, 1.0);
                     for iz in 0..samples_per_axis {
                         let uz = (-1.0 + step * iz as f32).clamp(-1.0, 1.0);
-                        let nx = (layer_band_x + ux * layer_band_half).clamp(-1.0, 1.0);
-                        let ny = (column_anchor.0 + uy * column_radius).clamp(-1.0, 1.0);
-                        let nz = (column_anchor.1 + uz * column_radius).clamp(-1.0, 1.0);
-                        let cand = (nx, ny, nz);
+                        let depth = (layer_band_x + ux * layer_band_half).clamp(-1.0, 1.0);
+                        let cu = (column_anchor.0 + uy * column_radius).clamp(-1.0, 1.0);
+                        let cv = (column_anchor.1 + uz * column_radius).clamp(-1.0, 1.0);
+                        if side != 0.0 && (cu * side < MIDLINE_GAP) {
+                            continue;
+                        }
+                        let cand = self.laminar_point(depth, (cu, cv));
                         if !self.point_inside_spawn_volume(nodes, cand) {
                             continue;
                         }
@@ -19173,8 +19818,7 @@ impl Runner {
                             layer_band_x,
                             column_anchor,
                         );
-                        let tie =
-                            Self::dist3(cand, (layer_band_x, column_anchor.0, column_anchor.1));
+                        let tie = Self::dist3(cand, anchor_point);
                         scored.push((cand, score, tie));
                         if score > best_score + 1.0e-6
                             || ((score - best_score).abs() <= 1.0e-6 && tie < best_tie)
@@ -19257,24 +19901,37 @@ impl Runner {
             }
         }
         // Fallback deterministic jitter; if skull exists and we're outside, project inward
-        #[cfg_attr(not(all(feature = "morpho", feature = "growth3d")), allow(unused_mut))]
-        let mut jx = if is_aarnn {
-            (layer_band_x + 0.2 * r).clamp(-1.0, 1.0)
+        let (fallback_x, fallback_y, fallback_z) = if is_aarnn {
+            // Jitter within the column, keeping the column's side.
+            let u = if self.laminar_axis() == AarnnLaminarAxis::DepthZ
+                && self.aarnn_bilateral_frame().bilateral
+                && column_anchor.0 != 0.0
+            {
+                column_anchor.0.signum() * (column_anchor.0.abs() - 0.15 * r).max(MIDLINE_GAP)
+            } else {
+                column_anchor.0 - 0.15 * r
+            };
+            let (x, y, z) = self.laminar_point(
+                layer_band_x + 0.2 * r,
+                (
+                    u.clamp(-1.0, 1.0),
+                    (column_anchor.1 + 0.15 * r).clamp(-1.0, 1.0),
+                ),
+            );
+            (x.clamp(-1.0, 1.0), y.clamp(-1.0, 1.0), z.clamp(-1.0, 1.0))
         } else {
-            (base.0 + 0.5 * r).clamp(-1.0, 1.0)
+            (
+                (base.0 + 0.5 * r).clamp(-1.0, 1.0),
+                (base.1 - 0.3 * r).clamp(-1.0, 1.0),
+                (base.2 + 0.2 * r).clamp(-1.0, 1.0),
+            )
         };
         #[cfg_attr(not(all(feature = "morpho", feature = "growth3d")), allow(unused_mut))]
-        let mut jy = if is_aarnn {
-            (column_anchor.0 - 0.15 * r).clamp(-1.0, 1.0)
-        } else {
-            (base.1 - 0.3 * r).clamp(-1.0, 1.0)
-        };
+        let mut jx = fallback_x;
         #[cfg_attr(not(all(feature = "morpho", feature = "growth3d")), allow(unused_mut))]
-        let mut jz = if is_aarnn {
-            (column_anchor.1 + 0.15 * r).clamp(-1.0, 1.0)
-        } else {
-            (base.2 + 0.2 * r).clamp(-1.0, 1.0)
-        };
+        let mut jy = fallback_y;
+        #[cfg_attr(not(all(feature = "morpho", feature = "growth3d")), allow(unused_mut))]
+        let mut jz = fallback_z;
         #[cfg(all(feature = "morpho", feature = "growth3d"))]
         if self.net.use_morphology {
             if let Some(skull) = self.morph.skull_membrane {
@@ -21307,10 +21964,6 @@ impl Runner {
                 let mut best_i_free: Option<usize> = None;
                 let mut best_d_free = f32::MAX;
                 for i in 0..num_sensory_neurons {
-                    let current_count = self.sensory_connection_count(i);
-                    if current_count >= 6 {
-                        continue;
-                    }
                     let snode = match self.topo.sensory_nodes.get(i) {
                         Some(n) => n,
                         None => {
@@ -21350,11 +22003,12 @@ impl Runner {
                 // bootstrap contact: at an inherited input scale of 1.0 this
                 // random 0.1-0.4 contact (a constant body channel) held every
                 // niche newborn of the hexapod at full release (24 Nov).
-                let attach = if self.net.growth_inherit_sensory_inputs {
-                    None
-                } else {
-                    best_i_free.or(best_i_any)
-                };
+                let attach =
+                    if self.net.growth_inherit_sensory_inputs || !self.sensory_recipient_room() {
+                        None
+                    } else {
+                        best_i_free.or(best_i_any)
+                    };
                 if let Some(pick) = attach {
                     // Like every newborn synapse, scaled by growth_new_synapse_scale:
                     // unscaled (0.1-0.4) this single sensory contact held each
@@ -21374,6 +22028,7 @@ impl Runner {
                 }
             } else {
                 let mut migrated = 0;
+                let room = self.sensory_recipient_room();
                 for i in 0..num_sensory_neurons {
                     let w_old = self.w_in.get((parent_j, i)).copied().unwrap_or_else(|| {
                         nm_log!(
@@ -21384,10 +22039,7 @@ impl Runner {
                         );
                         0.0
                     });
-                    let current_count = self.sensory_connection_count(i);
-                    if current_count < 6
-                        && fastrand::f32() < self.net.migrate_in_prob.clamp(0.0, 1.0)
-                    {
+                    if room && fastrand::f32() < self.net.migrate_in_prob.clamp(0.0, 1.0) {
                         let alpha = 0.4 + 0.2 * fastrand::f32();
                         let w_new = (alpha as f64) * w_old;
                         let w_par =
@@ -21400,7 +22052,7 @@ impl Runner {
                         }
                         migrated += 1;
                     } else {
-                        let val = if current_count < 6 && fastrand::f32() < self.net.p_in as f32 {
+                        let val = if room && fastrand::f32() < self.net.p_in as f32 {
                             (fastrand::f64() * 0.2 + 0.05) * self.net.growth_new_synapse_scale
                         } else {
                             0.0
@@ -22383,6 +23035,34 @@ impl Runner {
 
     /// Report number of non-zero connections for a specific sensory neuron.
     #[allow(dead_code)]
+    /// Hidden cells with at least one direct sensory synapse.
+    pub fn sensory_recipient_count(&self) -> usize {
+        self.w_in
+            .rows()
+            .into_iter()
+            .filter(|row| row.iter().any(|w| *w != 0.0))
+            .count()
+    }
+
+    /// Whether a newborn may receive direct sensory synapses: while fewer
+    /// hidden cells have one than the mimicked animal's share of its central
+    /// neurons ([`GrowthIoRatioPolicy::sensory_recipient_ppm_for`]), counting
+    /// the newborn. This replaces a fixed cap of 6 targets per sensory
+    /// channel, which every shared-brain channel had passed, so only 8 of
+    /// 2,860 newborns there had a sensory synapse (2 Dec 2026). A channel
+    /// then needs no cap of its own: it reaches at most the recipients,
+    /// which this share bounds.
+    #[cfg(feature = "growth3d")]
+    fn sensory_recipient_room(&self) -> bool {
+        let ppm = u64::from(GrowthIoRatioPolicy::sensory_recipient_ppm_for(&self.net));
+        let hidden = (0..self.net.num_hidden_layers)
+            .map(|l| self.layer_size(l) as u64)
+            .sum::<u64>()
+            .saturating_add(1);
+        let share = (hidden.saturating_mul(ppm)).div_ceil(1_000_000);
+        (self.sensory_recipient_count() as u64) < share
+    }
+
     pub fn sensory_connection_count(&self, i: usize) -> usize {
         let mut count = 0;
         let rows = self.w_in.nrows();
@@ -22447,13 +23127,15 @@ impl Runner {
 
         let mut changed = false;
         for post_j in 0..post_n {
-            let post_pos = post_nodes.and_then(|v| v.get(post_j)).map(|n| (n.y, n.z));
+            // Column coordinates (the laminar frame's u, v).
+            let column = |n: &Node3D| {
+                let (_, u, v) = self.laminar_coords((n.x, n.y, n.z));
+                (u, v)
+            };
+            let post_pos = post_nodes.and_then(|v| v.get(post_j)).map(column);
             let mut candidates: Vec<(usize, f32)> = (0..pre_n)
                 .map(|pre_i| {
-                    let dist = match (
-                        pre_nodes.and_then(|v| v.get(pre_i)).map(|n| (n.y, n.z)),
-                        post_pos,
-                    ) {
+                    let dist = match (pre_nodes.and_then(|v| v.get(pre_i)).map(column), post_pos) {
                         (Some((py, pz)), Some((qy, qz))) => {
                             let dy = py - qy;
                             let dz = pz - qz;
@@ -23395,6 +24077,15 @@ impl Runner {
         layer: usize,
     ) -> (Option<String>, Option<String>) {
         // 1. Find best‑matching region by geometry (supports ellipsoid, torus, tube)
+        let region = self.region_at(x, y, z);
+        self.allocate_type_in_region(region, layer)
+    }
+
+    /// The brain region that contains `(x, y, z)` (the one whose surface is
+    /// nearest when several do), else the nearest one. Pure geometry: it draws
+    /// no random numbers.
+    #[cfg(feature = "growth3d")]
+    fn region_at(&self, x: f32, y: f32, z: f32) -> Option<&crate::config::BrainRegionConfig> {
         let region_scale = crate::config::brain_region_space_scale(&self.net.brain_regions);
         let mut best_region = None;
         let mut best_metric = f32::MAX; // normalized distance; <1.0 means inside
@@ -23539,7 +24230,15 @@ impl Runner {
             }
         }
 
-        let region = best_region;
+        best_region
+    }
+
+    #[cfg(feature = "growth3d")]
+    fn allocate_type_in_region(
+        &self,
+        region: Option<&crate::config::BrainRegionConfig>,
+        layer: usize,
+    ) -> (Option<String>, Option<String>) {
         let region_name = region.map(|r| r.name.clone());
 
         // 2. Allocate type based on distribution
@@ -23711,13 +24410,11 @@ impl Runner {
                 }
             }
             let mut migrated_in = 0;
+            let room = self.sensory_recipient_room();
             for i in 0..num_sensory_neurons {
                 if parent_j < self.w_in.nrows() && i < self.w_in.ncols() {
                     let w_old = self.w_in.get((parent_j, i)).copied().unwrap_or(0.0);
-                    let current_count = self.sensory_connection_count(i);
-                    if current_count < 6
-                        && fastrand::f32() < self.net.migrate_in_prob.clamp(0.0, 1.0)
-                    {
+                    if room && fastrand::f32() < self.net.migrate_in_prob.clamp(0.0, 1.0) {
                         let a = 0.4 + 0.2 * fastrand::f32();
                         let w_new = (a as f64) * w_old;
                         let w_par =
@@ -23734,7 +24431,7 @@ impl Runner {
                         if let Some(cell) = new_w_in.get_mut((parent_j, i)) {
                             *cell = orig;
                         }
-                        let val = if current_count < 6 && fastrand::f32() < self.net.p_in as f32 {
+                        let val = if room && fastrand::f32() < self.net.p_in as f32 {
                             (fastrand::f64() * 0.2 + 0.05) * self.net.growth_new_synapse_scale
                         } else {
                             0.0
@@ -24370,9 +25067,9 @@ impl Runner {
             }
             // newly spawned into this layer starts with small random init for w_in if needed
             let j_new = num_old_next_layer_neurons;
+            let room = self.sensory_recipient_room();
             for i in 0..num_sensory_neurons {
-                let current_count = self.sensory_connection_count(i);
-                let val = if current_count < 6 && fastrand::f32() < self.net.p_in as f32 {
+                let val = if room && fastrand::f32() < self.net.p_in as f32 {
                     (fastrand::f64() * 0.2 + 0.05) * self.net.growth_new_synapse_scale
                 } else {
                     0.0
@@ -28473,10 +29170,12 @@ mod tests {
                 NeuronModel::Aarnn,
                 Learning::Aarnn,
             );
+            // Beside cell 0 of layer 1, the parent the deepening calls use.
+            let parent = r.topo.layers[1][0].clone();
             r.spawn_override = Some(SpawnPlacementOverride {
-                x: 0.0,
-                y: 0.0,
-                z: 0.0,
+                x: parent.x,
+                y: parent.y + 0.01,
+                z: parent.z,
                 region_name: None,
                 type_name: None,
             });
@@ -28763,6 +29462,303 @@ mod tests {
         );
     }
 
+    /// A two-layer AARNN brain on the human atlas, as the shared brain is
+    /// configured, on the given laminar axis.
+    fn mk_human_two_layer(axis: AarnnLaminarAxis, per_layer: usize) -> Runner {
+        let mut net = NetworkConfig::default();
+        crate::config::apply_clumping_design(&mut net, crate::config::ClumpingDesign::HumanBrain);
+        net.clumping_design = crate::config::ClumpingDesign::HumanBrain;
+        net.num_hidden_layers = 2;
+        net.max_layers = 6;
+        net.num_hidden_per_layer_initial = per_layer;
+        net.num_sensory_neurons = 8;
+        net.num_output_neurons = 4;
+        net.growth_enabled = true;
+        net.use_morphology = false;
+        net.aarnn_laminar_axis = axis;
+        Runner::new(
+            LIFParams::default(),
+            STDPParams::default(),
+            net,
+            NeuronModel::Aarnn,
+            Learning::Aarnn,
+        )
+    }
+
+    fn regions_of_layer(r: &Runner, l: usize) -> BTreeMap<String, usize> {
+        r.region_counts_per_layer().swap_remove(l)
+    }
+
+    /// The legacy layout put the shared brain's layer 0 in the left cortex
+    /// and layer 1 in the right cortex: depth ran along the atlas's
+    /// left/right axis. On the dorsoventral layout every layer of a fresh
+    /// human brain holds cells in both hemispheres.
+    #[test]
+    fn fresh_human_brain_layers_span_both_hemispheres() {
+        let legacy = mk_human_two_layer(AarnnLaminarAxis::LegacyX, 16);
+        assert_eq!(
+            regions_of_layer(&legacy, 0).keys().collect::<Vec<_>>(),
+            vec!["Left Cortex"]
+        );
+        assert_eq!(
+            regions_of_layer(&legacy, 1).keys().collect::<Vec<_>>(),
+            vec!["Right Cortex"]
+        );
+
+        let r = mk_human_two_layer(AarnnLaminarAxis::Auto, 16);
+        assert_eq!(r.net.aarnn_laminar_axis, AarnnLaminarAxis::DepthZ);
+        for l in 0..2 {
+            let regions = regions_of_layer(&r, l);
+            assert_eq!(
+                regions.get("Left Cortex"),
+                Some(&8),
+                "layer {l}: {regions:?}"
+            );
+            assert_eq!(
+                regions.get("Right Cortex"),
+                Some(&8),
+                "layer {l}: {regions:?}"
+            );
+        }
+        assert_eq!(r.sides_per_layer(), vec![(8, 8), (8, 8)]);
+        // Ownership areas follow the labels: one per hemisphere and layer.
+        let ownership = r.biological_ownership.as_ref().unwrap();
+        let areas: std::collections::BTreeSet<(u32, String)> = ownership
+            .owners()
+            .map(|o| (o.layer, o.area_label.clone()))
+            .collect();
+        assert_eq!(areas.len(), 4, "{areas:?}");
+    }
+
+    /// A newborn keeps its parent's hemisphere, and a new deepest layer
+    /// gets its own depth below its predecessor.
+    #[test]
+    fn dorsoventral_growth_keeps_the_parents_hemisphere() {
+        let r = mk_human_two_layer(AarnnLaminarAxis::Auto, 16);
+        for l in 0..2 {
+            for j in 0..r.layer_size(l) {
+                let parent = r.topo.layers[l][j].clone();
+                let (x, _, z) = r.place_node_near(l, (parent.x, parent.y, parent.z));
+                assert_eq!(
+                    x.signum(),
+                    parent.x.signum(),
+                    "newborn of {l}:{j} at x {x} crossed the midline from {}",
+                    parent.x
+                );
+                assert!(x.abs() >= MIDLINE_GAP);
+                assert!((z - r.aarnn_layer_depth(l)).abs() <= 0.2);
+            }
+        }
+        let deepest = r.aarnn_layer_depth(1);
+        assert!(r.aarnn_layer_depth(2) < deepest - 0.04);
+        assert!(r.aarnn_layer_depth(0) > deepest);
+    }
+
+    /// The one-shot relayout keeps every cell's identity, layer, type,
+    /// synapses and weights, splits each layer over both hemispheres and
+    /// relabels it; a second call does nothing.
+    #[test]
+    fn laminar_relayout_keeps_identity_and_splits_each_layer() {
+        let mut r = mk_human_two_layer(AarnnLaminarAxis::LegacyX, 15);
+        r.ensure_biological_growth_state();
+        let ids = r.biological_neuron_ids.clone();
+        let types: Vec<Vec<Option<String>>> = r
+            .topo
+            .layers
+            .iter()
+            .map(|nodes| nodes.iter().map(|n| n.type_name.clone()).collect())
+            .collect();
+        let (w_in, w_fwd, w_bwd, w_out) = (
+            r.w_in.clone(),
+            r.w_hh_fwd.clone(),
+            r.w_hh_bwd.clone(),
+            r.w_out.clone(),
+        );
+        let generation = r
+            .biological_ownership
+            .as_ref()
+            .unwrap()
+            .topology_generation()
+            .raw();
+
+        let report = r.relayout_laminae().expect("legacy topology relays out");
+        assert_eq!(r.net.aarnn_laminar_axis, AarnnLaminarAxis::DepthZ);
+        assert_eq!(report.sides_before, vec![(15, 0), (0, 15)]);
+        assert_eq!(report.sides_after, vec![(8, 7), (8, 7)]);
+        assert_eq!(r.biological_neuron_ids, ids);
+        assert_eq!(r.w_in, w_in);
+        assert_eq!(r.w_hh_fwd, w_fwd);
+        assert_eq!(r.w_hh_bwd, w_bwd);
+        assert_eq!(r.w_out, w_out);
+        for (l, nodes) in r.topo.layers.iter().enumerate() {
+            let now: Vec<Option<String>> = nodes.iter().map(|n| n.type_name.clone()).collect();
+            assert_eq!(now, types[l], "layer {l} types");
+            assert!(nodes.iter().all(|n| n.x.abs() >= MIDLINE_GAP));
+        }
+        for l in 0..2 {
+            let regions = regions_of_layer(&r, l);
+            assert!(
+                regions.contains_key("Left Cortex") && regions.contains_key("Right Cortex"),
+                "layer {l}: {regions:?}"
+            );
+        }
+        // Distinct positions, so no two cells were folded onto one point.
+        let mut points: Vec<[u32; 3]> = r
+            .topo
+            .layers
+            .iter()
+            .flatten()
+            .map(|n| [n.x.to_bits(), n.y.to_bits(), n.z.to_bits()])
+            .collect();
+        let total = points.len();
+        points.sort();
+        points.dedup();
+        assert_eq!(points.len(), total);
+        // Ownership follows the new labels and its generation advances.
+        let ownership = r.biological_ownership.as_ref().unwrap();
+        assert!(ownership.topology_generation().raw() > generation);
+        for (l, nodes) in r.topo.layers.iter().enumerate() {
+            for (j, node) in nodes.iter().enumerate() {
+                let owner = ownership.owner(r.biological_neuron_ids[l][j]).unwrap();
+                assert_eq!(
+                    owner.area_label,
+                    node.region_name.as_deref().unwrap().to_ascii_lowercase()
+                );
+            }
+        }
+        assert!(r.relayout_laminae().is_none(), "the relayout is one-shot");
+    }
+
+    /// A snapshot written before the laminar setting existed imports as the
+    /// legacy layout, positions untouched. With the relayout flag it moves
+    /// once, on import.
+    #[test]
+    fn imported_legacy_snapshot_relays_out_only_when_asked() {
+        let legacy = mk_human_two_layer(AarnnLaminarAxis::LegacyX, 10);
+        let mut old: serde_json::Value =
+            serde_json::from_str(&legacy.export_network_json().unwrap()).unwrap();
+        old["net"]
+            .as_object_mut()
+            .unwrap()
+            .remove("aarnn_laminar_axis");
+        let positions = |r: &Runner| -> Vec<(f32, f32, f32)> {
+            r.topo
+                .layers
+                .iter()
+                .flatten()
+                .map(|n| (n.x, n.y, n.z))
+                .collect()
+        };
+        let import = |json: &serde_json::Value| {
+            let mut r = Runner::new(
+                LIFParams::default(),
+                STDPParams::default(),
+                NetworkConfig::default(),
+                NeuronModel::Aarnn,
+                Learning::Aarnn,
+            );
+            r.import_network_json(&json.to_string()).unwrap();
+            r
+        };
+
+        let kept = import(&old);
+        assert_eq!(kept.net.aarnn_laminar_axis, AarnnLaminarAxis::LegacyX);
+        assert_eq!(positions(&kept), positions(&legacy));
+
+        old["net"]["aarnn_relayout_laminae_on_import"] = serde_json::Value::Bool(true);
+        let moved = import(&old);
+        assert_eq!(moved.net.aarnn_laminar_axis, AarnnLaminarAxis::DepthZ);
+        assert_eq!(moved.sides_per_layer(), vec![(5, 5), (5, 5)]);
+        // Exported again and re-imported with the flag still set: no change.
+        let again = import(&serde_json::from_str(&moved.export_network_json().unwrap()).unwrap());
+        assert_eq!(positions(&again), positions(&moved));
+    }
+
+    /// Stored topologies spell a region two ways ("Left Cortex" and "left
+    /// cortex"); import uses the configured spelling.
+    #[test]
+    fn import_spells_regions_as_configured() {
+        let mut r = mk_human_two_layer(AarnnLaminarAxis::LegacyX, 4);
+        r.topo.layers[0][1].region_name = Some("left cortex".to_owned());
+        let json = r.export_network_json().unwrap();
+        let mut back = Runner::new(
+            LIFParams::default(),
+            STDPParams::default(),
+            NetworkConfig::default(),
+            NeuronModel::Aarnn,
+            Learning::Aarnn,
+        );
+        back.import_network_json(&json).unwrap();
+        assert_eq!(
+            back.topo.layers[0][1].region_name.as_deref(),
+            Some("Left Cortex")
+        );
+    }
+
+    /// Each animal's share of central neurons with direct sensory input.
+    #[test]
+    fn sensory_recipient_share_follows_the_mimicked_animal() {
+        use crate::config::{ClumpingDesign, apply_clumping_design};
+        let share = |design: ClumpingDesign| {
+            let mut net = NetworkConfig::default();
+            apply_clumping_design(&mut net, design);
+            net.clumping_design = design;
+            GrowthIoRatioPolicy::sensory_recipient_ppm_for(&net)
+        };
+        assert_eq!(share(ClumpingDesign::HumanBrain), 10_000);
+        assert_eq!(share(ClumpingDesign::NematodeWorm), 822_917);
+        assert_eq!(share(ClumpingDesign::FruitFly), 179_272);
+        assert_eq!(share(ClumpingDesign::FruitFlyLarva), 179_272);
+        assert_eq!(share(ClumpingDesign::Hexapod), 179_272);
+        assert_eq!(share(ClumpingDesign::ZebraFish), 179_272);
+        assert_eq!(share(ClumpingDesign::None), 297_865);
+        let mut nao = NetworkConfig::default();
+        nao.spike_io.profile = crate::spike_io::profiles::NetworkIoProfileSelector::Nao;
+        assert_eq!(GrowthIoRatioPolicy::sensory_recipient_ppm_for(&nao), 10_000);
+        // An explicit share wins; configs without one load as unset.
+        nao.growth_io_ratio_policy.sensory_recipient_ppm = Some(42);
+        assert_eq!(GrowthIoRatioPolicy::sensory_recipient_ppm_for(&nao), 42);
+        let old: GrowthIoRatioPolicy =
+            serde_json::from_str(r#"{"enabled": true, "sensory_per_interneuron": 8600}"#).unwrap();
+        assert_eq!(old.sensory_recipient_ppm, None);
+    }
+
+    /// A newborn receives sensory synapses while the hidden population is
+    /// below the animal's sensory-recipient share, however many targets a
+    /// channel already has. The fixed cap of 6 targets per channel stopped
+    /// every shared-brain newborn from receiving any.
+    #[test]
+    fn newborn_sensory_synapses_follow_the_recipient_share() {
+        let newborn_inputs = |ppm: u32| {
+            let mut r = mk_growth_balance_runner(2, 8);
+            r.resize_sensory(8);
+            r.net.p_in = 1.0;
+            r.net.migrate_in_prob = 0.0;
+            r.net.growth_io_ratio_policy.sensory_recipient_ppm = Some(ppm);
+            let (in_l, _) = r.get_io_layers();
+            assert_eq!(in_l, 1);
+            // Every channel already reaches every ingress cell, far beyond
+            // the old cap of 6.
+            r.w_in.fill(0.5);
+            assert!(r.sensory_connection_count(0) >= 6);
+            let parent = r.topo.layers[1][0].clone();
+            r.spawn_override = Some(SpawnPlacementOverride {
+                x: parent.x,
+                y: parent.y + 0.01,
+                z: parent.z,
+                region_name: None,
+                type_name: None,
+            });
+            assert!(r.spawn_neuron_in_layer(1, 0));
+            let row = r.w_in.nrows() - 1;
+            r.w_in.row(row).iter().filter(|w| **w != 0.0).count()
+        };
+        // All 8 ingress cells already have input: a share of 100 % leaves
+        // room for the newborn, 40 % of the 17 hidden cells (7) does not.
+        assert!(newborn_inputs(1_000_000) > 0);
+        assert_eq!(newborn_inputs(400_000), 0);
+    }
+
     /// The newborn's region name keeps the configured spelling; the
     /// normalised area label stays in the ownership map.
     #[test]
@@ -28819,11 +29815,14 @@ mod tests {
             (0.0, -0.03, 0.0),
             (0.0, 0.0, 0.03),
         ];
-        for (l, &(x, y, z)) in growth_points.iter().enumerate() {
+        for (l, &(dx, dy, dz)) in growth_points.iter().enumerate() {
+            // Offsets from the parent (cell 0 of layer l), which the laminar
+            // layout places away from the origin.
+            let parent = r.topo.layers[l][0].clone();
             r.spawn_override = Some(SpawnPlacementOverride {
-                x,
-                y,
-                z,
+                x: parent.x + dx,
+                y: parent.y + dy,
+                z: parent.z + dz,
                 region_name: None,
                 type_name: None,
             });
@@ -29002,11 +30001,14 @@ mod tests {
             (0.0, -0.03, 0.0),
             (0.0, 0.0, 0.03),
         ];
-        for (l, &(x, y, z)) in growth_points.iter().enumerate() {
+        for (l, &(dx, dy, dz)) in growth_points.iter().enumerate() {
+            // Offsets from the parent (cell 0 of layer l), which the laminar
+            // layout places away from the origin.
+            let parent = r.topo.layers[l][0].clone();
             r.spawn_override = Some(SpawnPlacementOverride {
-                x,
-                y,
-                z,
+                x: parent.x + dx,
+                y: parent.y + dy,
+                z: parent.z + dz,
                 region_name: None,
                 type_name: None,
             });
@@ -29413,49 +30415,59 @@ mod tests {
 
     #[test]
     fn test_aarnn_topology_uses_laminar_columns() {
-        let lif = LIFParams::default();
-        let stdp = STDPParams::default();
-        let mut net = NetworkConfig::default();
-        net.growth_enabled = false;
-        net.use_morphology = false;
-        net.num_hidden_layers = 6;
-        net.num_hidden_per_layer_initial = 4;
-        net.num_sensory_neurons = 4;
-        net.num_output_neurons = 4;
+        let mk = |axis: AarnnLaminarAxis| {
+            let mut net = NetworkConfig::default();
+            net.growth_enabled = false;
+            net.use_morphology = false;
+            net.num_hidden_layers = 6;
+            net.num_hidden_per_layer_initial = 4;
+            net.num_sensory_neurons = 4;
+            net.num_output_neurons = 4;
+            net.aarnn_laminar_axis = axis;
+            Runner::new(
+                LIFParams::default(),
+                STDPParams::default(),
+                net,
+                NeuronModel::Aarnn,
+                Learning::Aarnn,
+            )
+        };
 
-        let r = Runner::new(lif, stdp, net, NeuronModel::Aarnn, Learning::Aarnn);
+        // A fresh network takes the dorsoventral layout: depth on z
+        // (superficial first), columns on x and y, both sides of the midline.
+        let r = mk(AarnnLaminarAxis::Auto);
+        assert_eq!(r.net.aarnn_laminar_axis, AarnnLaminarAxis::DepthZ);
         let (in_l, out_l) = r.get_io_layers();
-
-        assert!(
-            r.topo.layers[0][0].x < r.topo.layers[1][0].x,
-            "AARNN cortical depth should increase with layer index"
-        );
-        assert!(
-            r.topo.layers[1][0].x < r.topo.layers[2][0].x,
-            "AARNN cortical depth should increase with layer index"
-        );
-
-        let mut y_span = 0.0f32;
-        let mut z_span = 0.0f32;
-        for n in &r.topo.layers[0] {
-            y_span = y_span.max(n.y.abs());
-            z_span = z_span.max(n.z.abs());
+        for l in 1..6 {
+            assert!(
+                r.topo.layers[l - 1][0].z > r.topo.layers[l][0].z,
+                "layer {l} should lie deeper (lower z) than layer {}",
+                l - 1
+            );
         }
-        assert!(y_span > 0.0, "AARNN columns should spread laterally on y");
-        assert!(z_span > 0.0, "AARNN columns should spread laterally on z");
+        for layer in &r.topo.layers {
+            assert!(layer.iter().any(|n| n.x < 0.0) && layer.iter().any(|n| n.x > 0.0));
+            assert!(layer.iter().all(|n| n.x.abs() >= MIDLINE_GAP));
+            let y_span = layer.iter().map(|n| n.y).fold(f32::MIN, f32::max)
+                - layer.iter().map(|n| n.y).fold(f32::MAX, f32::min);
+            assert!(y_span > 0.0, "columns should spread along y");
+        }
+        assert!(
+            r.topo.sensory_nodes[0].z > r.topo.layers[in_l][0].z,
+            "sensory nodes should sit on the superficial side of the ingress layer"
+        );
+        assert!(
+            r.topo.output_nodes[0].z < r.topo.layers[out_l][0].z,
+            "output nodes should sit on the deep side of the readout layer"
+        );
 
-        let in_x = r.topo.layers[in_l][0].x;
-        let out_x = r.topo.layers[out_l][0].x;
-        let sens_x = r.topo.sensory_nodes[0].x;
-        let motor_x = r.topo.output_nodes[0].x;
-        assert!(
-            sens_x < in_x,
-            "sensory nodes should sit before the sensory-target cortical layer"
-        );
-        assert!(
-            motor_x > out_x,
-            "output nodes should sit after the motor/output cortical layer"
-        );
+        // An explicit legacy setting keeps the old layout: depth on x.
+        let r = mk(AarnnLaminarAxis::LegacyX);
+        let (in_l, out_l) = r.get_io_layers();
+        assert!(r.topo.layers[0][0].x < r.topo.layers[1][0].x);
+        assert!(r.topo.layers[1][0].x < r.topo.layers[2][0].x);
+        assert!(r.topo.sensory_nodes[0].x < r.topo.layers[in_l][0].x);
+        assert!(r.topo.output_nodes[0].x > r.topo.layers[out_l][0].x);
     }
 
     #[test]
@@ -29555,11 +30567,12 @@ mod tests {
         assert_eq!(r.net.num_hidden_layers, 1);
 
         // 4. Manually grow it to trigger the logic
-        // Grow to 2 layers (so sensory can start forming)
+        // Grow to 2 layers (so sensory can start forming), beside the parent.
+        let parent = r.topo.layers[0][0].clone();
         r.spawn_override = Some(SpawnPlacementOverride {
-            x: 0.0,
-            y: 0.03,
-            z: 0.0,
+            x: parent.x,
+            y: parent.y + 0.03,
+            z: parent.z,
             region_name: None,
             type_name: None,
         });
@@ -29568,9 +30581,9 @@ mod tests {
 
         // Grow Layer 1 (this was where the panic happened in resize_sensory)
         r.spawn_override = Some(SpawnPlacementOverride {
-            x: 0.0,
-            y: -0.03,
-            z: 0.0,
+            x: parent.x,
+            y: parent.y - 0.03,
+            z: parent.z,
             region_name: None,
             type_name: None,
         });
@@ -29588,11 +30601,11 @@ mod tests {
             (-0.03, 0.0, 0.0),
         ];
         for index in 0..10 {
-            let (x, y, z) = same_layer_points[index % same_layer_points.len()];
+            let (dx, dy, dz) = same_layer_points[index % same_layer_points.len()];
             r.spawn_override = Some(SpawnPlacementOverride {
-                x,
-                y,
-                z,
+                x: parent.x + dx,
+                y: parent.y + dy,
+                z: parent.z + dz,
                 region_name: None,
                 type_name: None,
             });
@@ -29605,9 +30618,9 @@ mod tests {
         // Grow to 5 layers (so output can start forming)
         for l in 1..4 {
             r.spawn_override = Some(SpawnPlacementOverride {
-                x: 0.0,
-                y: 0.02 * l as f32,
-                z: 0.0,
+                x: parent.x,
+                y: parent.y + 0.02 * l as f32,
+                z: parent.z,
                 region_name: None,
                 type_name: None,
             });
@@ -29621,9 +30634,9 @@ mod tests {
 
         // Grow Layer 4
         r.spawn_override = Some(SpawnPlacementOverride {
-            x: 0.0,
-            y: -0.02,
-            z: 0.02,
+            x: parent.x,
+            y: parent.y - 0.02,
+            z: parent.z + 0.02,
             region_name: None,
             type_name: None,
         });

@@ -12,7 +12,12 @@
 //! - the size of every hidden layer,
 //! - the cells grown since the restore, per layer and region,
 //! - which layer the pending early cells come from and go to, and
-//! - the newborns' soma x range (the laminar axis of the default layout).
+//! - the newborns' soma x range (x < 0 is the left hemisphere).
+//!
+//! With `--relayout` the restored legacy topology is first moved to the
+//! dorsoventral laminar layout (`Runner::relayout_laminae`, the same step
+//! `aarnn_relayout_laminae_on_import` runs on import) and the before/after
+//! region counts are printed.
 //!
 //! Usage:
 //!   cargo run --release --features growth3d,morpho --example growth_balance_probe -- \
@@ -46,6 +51,7 @@ mod probe {
         rate_hz: f64,
         seed: u64,
         json: Option<PathBuf>,
+        relayout: bool,
     }
 
     fn parse_args() -> Result<Args, String> {
@@ -56,6 +62,7 @@ mod probe {
             rate_hz: 20.0,
             seed: 0x5eed,
             json: None,
+            relayout: false,
         };
         let mut have_snapshot = false;
         let mut it = std::env::args().skip(1);
@@ -73,6 +80,7 @@ mod probe {
                 "--rate-hz" => args.rate_hz = value()?.parse().map_err(|e| format!("{e}"))?,
                 "--seed" => args.seed = value()?.parse().map_err(|e| format!("{e}"))?,
                 "--json" => args.json = Some(PathBuf::from(value()?)),
+                "--relayout" => args.relayout = true,
                 other => return Err(format!("unknown flag {other}")),
             }
         }
@@ -109,7 +117,9 @@ mod probe {
                     .as_deref()
                     .unwrap_or("<none>")
                     .to_ascii_lowercase();
+                let side = if node.x < 0.0 { "left" } else { "right" };
                 *counts.entry(format!("L{layer} {region}")).or_default() += 1;
+                *counts.entry(format!("L{layer} side {side}")).or_default() += 1;
                 x_range = (x_range.0.min(node.x), x_range.1.max(node.x));
             }
         }
@@ -143,6 +153,15 @@ mod probe {
         r.import_network_reader(&mut reader)
             .map_err(|e| format!("import failed: {e}"))?;
         drop(reader);
+        let relayout = if args.relayout {
+            let report = r
+                .relayout_laminae()
+                .ok_or("relayout not applicable to this snapshot")?;
+            eprintln!("{}", report.summary());
+            Some(report)
+        } else {
+            None
+        };
         let initial: Vec<usize> = (0..r.net.num_hidden_layers)
             .map(|l| r.layer_size(l))
             .collect();
@@ -191,6 +210,15 @@ mod probe {
                 "snapshot": args.snapshot,
                 "initial_layers": initial,
                 "rate_hz": args.rate_hz,
+                "relayout": relayout.as_ref().map(|report| serde_json::json!({
+                    "regions_before": report.regions_before,
+                    "regions_after": report.regions_after,
+                    "sides_before": report.sides_before,
+                    "sides_after": report.sides_after,
+                    "forward_synapse_length": report.forward_synapse_length,
+                    "sensory_synapse_length": report.sensory_synapse_length,
+                    "early_cells_dropped": report.early_cells_dropped,
+                })),
                 "steps": args.steps,
                 "reports": reports,
             });
