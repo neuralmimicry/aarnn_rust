@@ -2286,7 +2286,13 @@ impl Runner {
     /// - Non-cortical compact profiles (e.g. C. elegans, Drosophila, Hexapod): Sensory -> H0, Output -> H_last.
     /// These defaults are overridden by `sensory_target_layer` and `output_source_layer` if set in config.
     pub fn get_io_layers(&self) -> (usize, usize) {
-        let num = self.net.num_hidden_layers;
+        self.io_layers_for_hidden_count(self.net.num_hidden_layers)
+    }
+
+    /// The sensory-ingress and readout layers [`Self::get_io_layers`] would
+    /// report with `num` hidden layers. Growth uses it to check that a new
+    /// layer leaves both stages where they are.
+    fn io_layers_for_hidden_count(&self, num: usize) -> (usize, usize) {
         if num == 0 {
             return (0, 0);
         }
@@ -8591,11 +8597,18 @@ impl Runner {
 
     #[cfg(feature = "growth3d")]
     fn biological_area_label(node: &Node3D, layer: usize, index: usize) -> String {
+        Self::biological_area_name(node, layer, index).to_ascii_lowercase()
+    }
+
+    /// The area name as the topology spells it; [`Self::biological_area_label`]
+    /// is its normalised (lower-case) form, which keys the area.
+    #[cfg(feature = "growth3d")]
+    fn biological_area_name(node: &Node3D, layer: usize, index: usize) -> String {
         node.region_name
             .as_deref()
             .map(str::trim)
             .filter(|label| !label.is_empty())
-            .map(str::to_ascii_lowercase)
+            .map(str::to_owned)
             .unwrap_or_else(|| format!("topology:l{layer}:block{}", index / 32))
     }
 
@@ -8829,22 +8842,29 @@ impl Runner {
             } => to_area_id,
             _ => parent_owner.area_id,
         };
-        let destination_label = self
+        // Ownership keys areas by their normalised label, but the newborn's
+        // region name keeps the spelling its area already uses ("Left
+        // Cortex", as configured). Writing the normalised label back split
+        // each region of the shared brain into two names ("Left Cortex" and
+        // "left cortex") that tallies and the UI counted apart.
+        let destination_name = self
             .topo
             .layers
             .iter()
             .enumerate()
             .flat_map(|(layer, nodes)| {
-                nodes.iter().enumerate().map(move |(index, node)| {
-                    (
-                        stable_area_id(&Self::biological_area_label(node, layer, index)),
-                        Self::biological_area_label(node, layer, index),
-                    )
-                })
+                nodes
+                    .iter()
+                    .enumerate()
+                    .map(move |(index, node)| (layer, index, node))
             })
-            .find(|(area_id, _)| *area_id == destination_area)
-            .map(|(_, label)| label)
+            .find(|(layer, index, node)| {
+                stable_area_id(&Self::biological_area_label(node, *layer, *index))
+                    == destination_area
+            })
+            .map(|(layer, index, node)| Self::biological_area_name(node, layer, index))
             .unwrap_or_else(|| parent_owner.area_label.clone());
+        let destination_label = destination_name.to_ascii_lowercase();
         let neuron_id = stable_biological_neuron_id(
             "runner",
             &format!(
@@ -8897,7 +8917,7 @@ impl Runner {
         if let Some(next_space) = commit.growth_space {
             self.biological_growth_space = Some(next_space);
         }
-        Some((neuron_id, admitted_point, destination_label))
+        Some((neuron_id, admitted_point, destination_name))
     }
 
     /// Publish an existing neuron's dense-layer reassignment before the
@@ -23180,7 +23200,6 @@ impl Runner {
 
         let thr = self.net.saturation_threshold.max(0.0);
         let cooldown = self.net.growth_cooldown_ms.max(0.0);
-        let max_layers = self.effective_max_layers();
         let num_hidden_layers = self.net.num_hidden_layers;
         #[cfg(feature = "opencl")]
         let gpu_candidate_masks: Vec<Option<Vec<i8>>> = (0..num_hidden_layers)
@@ -23207,54 +23226,116 @@ impl Runner {
             .collect();
         #[cfg(not(feature = "opencl"))]
         let gpu_candidate_masks: Vec<Option<Vec<i8>>> = vec![None; num_hidden_layers];
-        // Limit to a single spawn per step globally to avoid bursts that can destabilize shapes early on
-        let mut global_cap = 1usize;
+        // One spawn per pass, so growth cannot burst and destabilise shapes.
+        //
+        // The slot goes to the energy peak of every owned layer: the eligible
+        // cell with the highest growth drive. A cell's drive is its activity
+        // times its niche's trophic share, one over the population of its
+        // layer-area niche. A niche that has grown shares its support among
+        // more cells and yields the slot to less populated niches at equal
+        // activity, so growth follows activity and no niche monopolises it.
+        //
+        // Before 3 Dec 2026 the lowest-index layer with any eligible cell
+        // took the slot (the most active cell won only inside that layer).
+        // The shared brain's layer 0 has no sensory input but every cell
+        // fires at about 20 to 170 Hz, so it parented every newborn while
+        // layer 1 never did.
+        let niche_population = self.growth_niche_populations();
+        let mut best: Option<(usize, usize)> = None;
+        let mut best_drive = f32::NEG_INFINITY;
         for l in 0..num_hidden_layers {
             if !self.is_layer_assigned(l) {
                 continue;
             }
-            if global_cap == 0 {
-                break;
-            }
-            // one spawn per layer per step
-            let num_current_layer_neurons = self.layer_size(l);
-            // The most active eligible cell of the niche spawns (the first in
-            // index order did before, so the circuit built first always won).
-            let mut candidate: Option<usize> = None;
-            let mut best_rate = f32::MIN;
-            for j in 0..num_current_layer_neurons {
+            for j in 0..self.layer_size(l) {
                 let eligible = gpu_candidate_masks
                     .get(l)
                     .and_then(|mask| mask.as_ref())
                     .and_then(|mask| mask.get(j))
                     .map(|value| *value != 0)
                     .unwrap_or(self.rate_h[l][j] >= thr && self.since_growth_ms[l][j] >= cooldown);
-                if eligible && self.growth_parent_allowed(l, j) {
-                    let r = self.rate_h[l][j] as f32;
-                    if r > best_rate {
-                        best_rate = r;
-                        candidate = Some(j);
-                    }
+                if !eligible || !self.growth_parent_allowed(l, j) {
+                    continue;
                 }
-            }
-            if let Some(pj) = candidate {
-                // choose target layer (same or next) based on split threshold and limit
-                let mut target_l = l;
-                let size = num_current_layer_neurons;
-                if size >= self.net.layer_split_threshold
-                    && self.net.num_hidden_layers < max_layers
-                    && self.growth_may_enter_next_layer(l)
-                {
-                    target_l = l + 1;
+                let population = niche_population
+                    .get(l)
+                    .and_then(|layer| layer.get(j))
+                    .copied()
+                    .unwrap_or(1)
+                    .max(1);
+                let drive = self.rate_h[l][j] / population as f32;
+                if drive > best_drive {
+                    best_drive = drive;
+                    best = Some((l, j));
                 }
-                self.growth_queue.push(GrowthAction {
-                    layer: l,
-                    parent: pj,
-                    target_layer: target_l,
-                });
-                global_cap = global_cap.saturating_sub(1);
             }
         }
+        if let Some((layer, parent)) = best {
+            self.growth_queue.push(GrowthAction {
+                layer,
+                parent,
+                target_layer: self.growth_target_layer(layer),
+            });
+        }
+    }
+
+    /// Population of each hidden cell's growth niche: the cells of its layer
+    /// that belong to the same biological area. Cells without a biological
+    /// owner share one niche per layer.
+    #[cfg(feature = "growth3d")]
+    fn growth_niche_populations(&mut self) -> Vec<Vec<u32>> {
+        self.ensure_biological_growth_state();
+        let ownership = self.biological_ownership.as_ref();
+        let mut counts = HashMap::<(usize, Option<u64>), u32>::new();
+        let areas: Vec<Vec<Option<u64>>> = (0..self.net.num_hidden_layers)
+            .map(|l| {
+                let ids = self.biological_neuron_ids.get(l);
+                (0..self.layer_size(l))
+                    .map(|j| {
+                        let area = ids
+                            .and_then(|ids| ids.get(j))
+                            .and_then(|id| ownership?.owner(*id))
+                            .map(|owner| owner.area_id);
+                        *counts.entry((l, area)).or_default() += 1;
+                        area
+                    })
+                    .collect()
+            })
+            .collect();
+        areas
+            .into_iter()
+            .enumerate()
+            .map(|(l, layer)| layer.into_iter().map(|area| counts[&(l, area)]).collect())
+            .collect()
+    }
+
+    /// Hidden layer that a newborn of a parent in layer `l` enters.
+    ///
+    /// A newborn stays in its parent's layer, beside its parent. The stack
+    /// deepens only from its deepest hidden layer, once that layer holds
+    /// `layer_split_threshold` cells. An AARNN stack deepens only when the
+    /// new layer leaves the sensory-ingress and readout layers where they
+    /// are: moving either stage to a one-cell layer would discard what the
+    /// readout has learned, and on a sharded brain it silences the output
+    /// stage (28 Nov 2026). Other neuron models keep reading out from their
+    /// deepest layer, as before.
+    ///
+    /// Before 3 Dec 2026 a parent in any layer at the threshold sent its
+    /// newborn into the next layer, whether or not that layer existed. The
+    /// shared brain's layer 0 reached the threshold (256) on 1 Dec and then
+    /// exported every newborn into layer 1. The laminar axis is x, so each
+    /// export also crossed the midline from the left into the right cortex.
+    #[cfg(feature = "growth3d")]
+    fn growth_target_layer(&self, l: usize) -> usize {
+        let layers = self.net.num_hidden_layers;
+        let keeps_io_layers = !matches!(self.neuron_model, NeuronModel::Aarnn)
+            || self.io_layers_for_hidden_count(layers + 1) == self.get_io_layers();
+        let deepens = l + 1 == layers
+            && self.layer_size(l) >= self.net.layer_split_threshold
+            && layers < self.effective_max_layers()
+            && self.growth_may_enter_next_layer(l)
+            && keeps_io_layers;
+        if deepens { l + 1 } else { l }
     }
 
     #[cfg(feature = "growth3d")]
@@ -23534,20 +23615,11 @@ impl Runner {
         let num_new_layer_neurons = num_old_layer_neurons + 1;
         let j_new = num_old_layer_neurons;
 
-        // 1) Update topology
-        let (px, py, pz) = if let Some(prev_layer) = self.topo.layers.get(l - 1) {
-            if parent_j < prev_layer.len() {
-                (
-                    prev_layer[parent_j].x,
-                    prev_layer[parent_j].y,
-                    prev_layer[parent_j].z,
-                )
-            } else {
-                (0.0, 0.0, 0.0)
-            }
-        } else {
-            (0.0, 0.0, 0.0)
-        };
+        // 1) Update topology. The parent is cell `parent_j` of this layer
+        // (its weights are split below). Placement used cell `parent_j` of
+        // layer l-1, or the origin when that layer was smaller, so newborns
+        // of a large layer gathered at its centre column.
+        let (px, py, pz) = self.growth_parent_position(l, parent_j);
         let spawn_override = self.spawn_override.take();
         let (mut nx, mut ny, mut nz, _original_region_name, type_name) =
             if let Some(override_pos) = spawn_override {
@@ -28492,6 +28564,236 @@ mod tests {
         let mut expected = vec![0i8; width];
         expected[width - 2] = 1;
         assert_eq!(reader.last_spk_h[0].to_vec(), expected);
+    }
+
+    /// An unsliced AARNN runner on the human cortical profile, as the shared
+    /// brain runs: every layer starts at the split threshold, every cell is
+    /// silent and out of its growth cooldown, and the global cooldown has
+    /// passed. Tests set the rates of the cells that should be eligible.
+    fn mk_growth_balance_runner(layers: usize, per_layer: usize) -> Runner {
+        let mut net = NetworkConfig::default();
+        net.growth_enabled = true;
+        net.use_morphology = false;
+        net.io_channels_are_biological = true;
+        net.num_hidden_layers = layers;
+        net.num_hidden_per_layer_initial = per_layer;
+        net.max_layers = 6;
+        net.layer_split_threshold = per_layer;
+        net.saturation_threshold = 0.35;
+        net.growth_cooldown_ms = 500.0;
+        let mut r = Runner::new(
+            LIFParams::default(),
+            STDPParams::default(),
+            net,
+            NeuronModel::Aarnn,
+            Learning::Aarnn,
+        );
+        for l in 0..layers {
+            r.rate_h[l].fill(0.0);
+            r.since_growth_ms[l].fill(1.0e6);
+        }
+        r.last_global_growth_ms = 1.0e6;
+        r
+    }
+
+    fn queued_growth(r: &Runner) -> Vec<(usize, usize, usize)> {
+        r.growth_queue
+            .iter()
+            .map(|a| (a.layer, a.parent, a.target_layer))
+            .collect()
+    }
+
+    /// The shared brain's layer 0 reached the split threshold (256) on 1 Dec
+    /// 2026. From then on every newborn of a layer-0 cell went into layer 1,
+    /// which grew to 3,490 "right cortex" cells while layer 0 stayed at 256.
+    /// A newborn whose parent's layer already has a successor now stays in
+    /// its parent's layer.
+    #[test]
+    fn growth_keeps_newborns_in_an_existing_parent_layer() {
+        let mut r = mk_growth_balance_runner(2, 4);
+        assert_eq!(r.layer_size(0), r.net.layer_split_threshold);
+        r.rate_h[0][1] = 10.0;
+        r.collect_growth_candidates();
+        assert_eq!(queued_growth(&r), vec![(0, 1, 0)]);
+    }
+
+    /// The growth slot went to the lowest-index layer with any eligible
+    /// cell, so the shared brain's layer 0 (no sensory input, 20-170 Hz)
+    /// parented every newborn and layer 1 never did. It now goes to the
+    /// energy peak of all layers.
+    #[test]
+    fn growth_slot_goes_to_the_energy_peak_of_any_layer() {
+        let mut r = mk_growth_balance_runner(2, 4);
+        r.net.layer_split_threshold = 1_000;
+        r.rate_h[0][0] = 1.0;
+        r.rate_h[1][2] = 5.0;
+        r.collect_growth_candidates();
+        assert_eq!(queued_growth(&r), vec![(1, 2, 1)]);
+    }
+
+    /// A cell's growth drive is its activity times its niche's trophic
+    /// share (one over the niche's population), so a populous niche yields
+    /// to a sparse one at comparable activity instead of growing for ever.
+    #[test]
+    fn growth_drive_is_shared_within_a_niche() {
+        let mut r = mk_growth_balance_runner(2, 4);
+        r.net.layer_split_threshold = 1_000;
+        for node in &mut r.topo.layers[0] {
+            node.region_name = Some("Cortex A".to_owned());
+        }
+        r.topo.layers[1][0].region_name = Some("Cortex B".to_owned());
+        for node in &mut r.topo.layers[1][1..] {
+            node.region_name = Some("Cortex C".to_owned());
+        }
+        r.biological_ownership = None;
+        r.biological_growth_space = None;
+        r.ensure_biological_growth_state();
+        assert_eq!(
+            r.growth_niche_populations(),
+            vec![vec![4, 4, 4, 4], vec![1, 3, 3, 3]]
+        );
+
+        // Drives: A 3.0/4, C 2.0/3, B 1.0/1. The most active cell alone
+        // (A) took the slot before.
+        r.rate_h[0][0] = 3.0;
+        r.rate_h[1][1] = 2.0;
+        r.rate_h[1][0] = 1.0;
+        r.collect_growth_candidates();
+        assert_eq!(queued_growth(&r), vec![(1, 0, 1)]);
+    }
+
+    /// Deepening the shared brain (ingress and readout both on layer 1) to a
+    /// third layer would move the readout to the newborn's one-cell layer 2.
+    /// Growth used to do that whenever layer 1 won the growth slot, which
+    /// only first-match ordering prevented. A stack whose stages stay put
+    /// still deepens from its deepest layer.
+    #[test]
+    fn growth_never_deepens_the_stack_under_its_readout() {
+        let mut r = mk_growth_balance_runner(2, 4);
+        assert_eq!(r.get_io_layers(), (1, 1));
+        assert_eq!(r.io_layers_for_hidden_count(3), (1, 2));
+        r.rate_h[1][3] = 10.0;
+        r.collect_growth_candidates();
+        assert_eq!(queued_growth(&r), vec![(1, 3, 1)]);
+
+        let mut deep = mk_growth_balance_runner(3, 4);
+        assert_eq!(deep.get_io_layers(), (1, 2));
+        assert_eq!(deep.io_layers_for_hidden_count(4), (1, 2));
+        deep.rate_h[2][0] = 10.0;
+        deep.collect_growth_candidates();
+        assert_eq!(queued_growth(&deep), vec![(2, 0, 3)]);
+    }
+
+    /// With fixed activity, growth fills the niches in proportion to their
+    /// activity: both layers grow, and neither takes every newborn.
+    #[test]
+    fn growth_spreads_over_layers_in_proportion_to_activity() {
+        let mut r = mk_growth_balance_runner(2, 4);
+        r.net.layer_split_threshold = 1_000;
+        let rates = [8.0f32, 2.0];
+        for _ in 0..30 {
+            for (l, rate) in rates.iter().enumerate() {
+                r.rate_h[l].fill(*rate);
+                r.since_growth_ms[l].fill(1.0e6);
+            }
+            r.last_global_growth_ms = 1.0e6;
+            r.collect_growth_candidates();
+            let [(layer, parent, target)] = queued_growth(&r)[..] else {
+                panic!("one growth action per pass");
+            };
+            assert_eq!(layer, target);
+            let parent_node = r.topo.layers[layer][parent].clone();
+            let offset = 0.01 * (r.layer_size(layer) as f32 % 5.0 - 2.0);
+            r.spawn_override = Some(SpawnPlacementOverride {
+                x: parent_node.x,
+                y: parent_node.y + offset,
+                z: parent_node.z - offset,
+                region_name: None,
+                type_name: None,
+            });
+            assert!(r.spawn_neuron_in_layer(layer, parent));
+        }
+        let (n0, n1) = (r.layer_size(0), r.layer_size(1));
+        assert_eq!(n0 + n1, 38);
+        // Equal drive per cell means n0 / n1 = 8 / 2.
+        assert!(n1 >= 6, "layer 1 must keep growing: {n0} / {n1}");
+        assert!(
+            (3.0..=5.0).contains(&(n0 as f32 / n1 as f32)),
+            "niche sizes should follow activity: {n0} / {n1}"
+        );
+    }
+
+    /// A newborn of a hidden cell in layer l > 0 is placed beside that
+    /// parent. Placement used cell `parent` of layer l-1 instead, which put
+    /// the newborn in the previous layer's band.
+    #[test]
+    fn growth_places_a_newborn_beside_its_parent() {
+        let mut net = NetworkConfig::default();
+        net.clumping_design = crate::config::ClumpingDesign::None;
+        net.brain_regions = Vec::new();
+        net.growth_enabled = true;
+        net.num_hidden_layers = 2;
+        net.num_hidden_per_layer_initial = 2;
+        net.spawn_radius = 0.03;
+        net.min_node_sep = 0.02;
+        let mut r = Runner::new(
+            LIFParams::default(),
+            STDPParams::default(),
+            net,
+            NeuronModel::Lif,
+            Learning::Stdp,
+        );
+        let parent = r.topo.layers[1][1].clone();
+        let previous = r.topo.layers[0][1].clone();
+        let gap = Runner::dist3(
+            (parent.x, parent.y, parent.z),
+            (previous.x, previous.y, previous.z),
+        );
+        assert!(gap > 0.2, "fixture layers must be apart: {gap}");
+
+        assert!(r.spawn_neuron_in_layer(1, 1));
+        let born = r.topo.layers[1].last().unwrap().clone();
+        let to_parent = Runner::dist3((born.x, born.y, born.z), (parent.x, parent.y, parent.z));
+        assert!(
+            to_parent <= 0.05,
+            "newborn at ({}, {}, {}) is {to_parent} from its parent",
+            born.x,
+            born.y,
+            born.z
+        );
+    }
+
+    /// The newborn's region name keeps the configured spelling; the
+    /// normalised area label stays in the ownership map.
+    #[test]
+    fn grown_cells_keep_their_region_spelling() {
+        let mut runner = mk_runner_with_two_biological_areas();
+        runner.topo.layers[0][0].region_name = Some("Left Cortex".to_owned());
+        runner.topo.layers[0][1].region_name = Some("Right Cortex".to_owned());
+        runner.biological_ownership = None;
+        runner.biological_growth_space = None;
+        runner.ensure_biological_growth_state();
+        runner.spawn_override = Some(SpawnPlacementOverride {
+            x: -0.5,
+            y: 0.03,
+            z: 0.0,
+            region_name: None,
+            type_name: None,
+        });
+
+        assert!(runner.spawn_neuron_l0(0));
+        assert_eq!(
+            runner.topo.layers[0][2].region_name.as_deref(),
+            Some("Left Cortex")
+        );
+        let neuron_id = *runner.biological_neuron_ids[0].last().unwrap();
+        let owner = runner
+            .biological_ownership
+            .as_ref()
+            .unwrap()
+            .owner(neuron_id)
+            .unwrap();
+        assert_eq!(owner.area_label, "left cortex");
     }
 
     #[test]
