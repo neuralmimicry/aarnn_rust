@@ -140,6 +140,10 @@ pub struct CapacityAnswer {
     pub faithful: Option<CapacityLine>,
     /// Cheapest held-out functionally equivalent implementation, if any.
     pub functional: Option<CapacityLine>,
+    /// Passing implementations that violate the partition's I/O or the
+    /// chip budget (upper bounds, not capacity).
+    pub faithful_unpartitioned: Option<CapacityLine>,
+    pub functional_unpartitioned: Option<CapacityLine>,
     pub statement: Vec<String>,
 }
 
@@ -337,6 +341,7 @@ struct Ctx<'a> {
     registry: Option<&'a Registry>,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn circuit_variant(
     ctx: &Ctx,
     key: &str,
@@ -344,10 +349,13 @@ fn circuit_variant(
     g: &Genome,
     train_bio: Option<f64>,
     origin: &str,
+    chips_budget: u32,
 ) -> Result<VariantResult> {
     let r = ctx.reference;
     let c = generate(r, g, ctx.opts, Some(ctx.device.model()), key)?;
-    let est = estimate(&c, ctx.device, ctx.energy, ctx.cfg.max_chips);
+    // Fixed designs (b, c) have no board budget: feasibility then means
+    // every chip's resources, I/O cells and clocks fit.
+    let est = estimate(&c, ctx.device, ctx.energy, chips_budget);
     let base_seed = util::mix(ctx.cfg.seed, 0xDE71CE);
     let sc = CircuitSimConfig::switched_capacitor(ctx.device.model().clone(), base_seed);
     let traces = traces_circuit(&c, r, ctx.heldout, &sc)?;
@@ -628,6 +636,7 @@ pub fn run(
         &gb,
         None,
         "first-experiment variant b",
+        u32::MAX,
     )?);
     log("variant b done");
     variants.push(circuit_variant(
@@ -637,6 +646,7 @@ pub fn run(
         &gc,
         None,
         "first-experiment variant c",
+        u32::MAX,
     )?);
     log("variant c done");
     if cancel.is_cancelled() {
@@ -764,6 +774,7 @@ pub fn run(
                 &ind.genome,
                 ind.eval.as_ref().map(|e| e.bio_mismatch),
                 &format!("optimisation-engine NSGA-II {tag} seed {}", cfg.seed),
+                chips,
             )?);
         }
         searches.push(SearchSummary {
@@ -796,31 +807,68 @@ pub fn run(
             })
             .and_then(|v| capacity_line(v, n_comp))
     };
-    let faithful = cheapest(&|v: &VariantResult| v.heldout.biological.pass);
-    let functional = cheapest(&|v: &VariantResult| v.heldout.functional.pass);
+    // Capacity counts only implementations that fit the hardware budget
+    // (resources, I/O cells, clocks) AND passed the class's held-out
+    // verdict. Passing implementations that do not fit are reported
+    // separately as an upper bound that ignores the partition's I/O limits.
+    let fits = |v: &VariantResult| v.resources.as_ref().is_some_and(|e| e.feasible);
+    let faithful = cheapest(&|v: &VariantResult| v.heldout.biological.pass && fits(v));
+    let functional = cheapest(&|v: &VariantResult| v.heldout.functional.pass && fits(v));
+    let faithful_unpartitioned =
+        cheapest(&|v: &VariantResult| v.heldout.biological.pass && !fits(v));
+    let functional_unpartitioned =
+        cheapest(&|v: &VariantResult| v.heldout.functional.pass && !fits(v));
     let mut statement = vec![
         "All AN231E04 numbers are SIMULATED (resource model + switched-capacitor simulator); no FPAA was programmed or measured.".to_string(),
     ];
-    match &faithful {
-        Some(l) => statement.push(format!(
-            "Biologically faithful (held-out): variant {} uses {} chip(s) per neuron = {:.2} neurons and {:.1} compartments per AN231E04, {:.3e} J per biological second, spike-time error {:.2} ms.",
-            l.variant, l.chips_per_neuron, l.neurons_per_chip, l.compartments_per_chip, l.energy_j_per_bio_s, l.spike_time_mae_ms
-        )),
-        None => statement.push(
-            "No implementation passed the biological-fidelity verdict on held-out stimuli, so the verified biologically faithful capacity of one AN231E04 for this neuron is zero at these thresholds.".into(),
-        ),
+    let describe = |l: &CapacityLine| {
+        format!(
+            "variant {} needs {} chip(s) per neuron = {:.3} neurons and {:.2} reference compartments per AN231E04, {:.3e} J per biological second ({:.2} W real time), held-out spike-time error {:.2} ms, Gamma {:.2}",
+            l.variant,
+            l.chips_per_neuron,
+            l.neurons_per_chip,
+            l.compartments_per_chip,
+            l.energy_j_per_bio_s,
+            l.real_time_power_w,
+            l.spike_time_mae_ms,
+            l.coincidence
+        )
+    };
+    statement.push(match &faithful {
+        Some(l) => format!("Biologically faithful and hardware-feasible: {}.", describe(l)),
+        None => "No hardware-feasible implementation passed the biological-fidelity verdict on held-out stimuli: the verified biologically faithful capacity of one AN231E04 for this neuron is zero at these thresholds.".into(),
+    });
+    if let Some(l) = &faithful_unpartitioned {
+        statement.push(format!(
+            "Biologically faithful but NOT feasible as partitioned (I/O or budget violations), upper bound only: {}.",
+            describe(l)
+        ));
     }
-    match &functional {
-        Some(l) => statement.push(format!(
-            "Functionally equivalent only (I/O spike behaviour, NOT biological mimicry): variant {} uses {} chip(s) per neuron = {:.2} neurons per AN231E04, {:.3e} J per biological second, spike-time error {:.2} ms.",
-            l.variant, l.chips_per_neuron, l.neurons_per_chip, l.energy_j_per_bio_s, l.spike_time_mae_ms
-        )),
-        None => statement.push("No implementation passed the functional-equivalence verdict on held-out stimuli.".into()),
+    statement.push(match &functional {
+        Some(l) => format!(
+            "Functionally equivalent (input/output spikes only, NOT biological mimicry) and hardware-feasible: {}.",
+            describe(l)
+        ),
+        None => "No hardware-feasible implementation passed the functional-equivalence verdict on held-out stimuli.".into(),
+    });
+    if let Some(l) = &functional_unpartitioned {
+        statement.push(format!(
+            "Functionally equivalent but NOT feasible as partitioned (I/O or budget violations), upper bound only: {}.",
+            describe(l)
+        ));
     }
     let mut extrapolation = Vec::new();
     for (class, line) in [
         ("biological-fidelity", &faithful),
         ("functional-equivalence", &functional),
+        (
+            "biological-fidelity, upper bound ignoring I/O feasibility",
+            &faithful_unpartitioned,
+        ),
+        (
+            "functional-equivalence, upper bound ignoring I/O feasibility",
+            &functional_unpartitioned,
+        ),
     ] {
         if let Some(l) = line {
             let per_dev_power = l.real_time_power_w / f64::from(l.chips_per_neuron.max(1));
@@ -853,6 +901,8 @@ pub fn run(
             reference_compartments: n_comp,
             faithful,
             functional,
+            faithful_unpartitioned,
+            functional_unpartitioned,
             statement,
         },
         extrapolation,

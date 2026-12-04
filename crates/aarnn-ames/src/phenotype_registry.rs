@@ -345,3 +345,102 @@ pub fn git_commit() -> Option<String> {
         .success()
         .then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::biological_reference::{CanonicalOptions, canonical};
+    use crate::circuit_generator::{GeneratorOptions, Genome, generate};
+    use crate::fpaa_resource_model::{An231e04, FpaaDevice};
+    use crate::resource_estimator::{EnergyModel, estimate};
+    use crate::stimulus::Split;
+
+    fn record(name: &str, seed: u64) -> PhenotypeRecord {
+        let r = canonical(&CanonicalOptions::default()).unwrap();
+        let dev = An231e04::default();
+        let c = generate(
+            &r,
+            &Genome::hybrid(&r.spec),
+            &GeneratorOptions::default(),
+            Some(dev.model()),
+            "t",
+        )
+        .unwrap();
+        let est = estimate(&c, &dev, &EnergyModel::default(), 64);
+        let verdict = Verdict {
+            pass: false,
+            failures: vec!["coincidence at 2.00x tolerance".into()],
+            split: Split::HeldOut,
+            suite_hash: "h".into(),
+        };
+        PhenotypeRecord {
+            schema: REGISTRY_SCHEMA,
+            name: name.into(),
+            version: 0,
+            biological_reference: ReferenceSummary {
+                id: r.id.clone(),
+                name: r.name.clone(),
+                source_kind: r.source.kind.clone(),
+                file_sha256: None,
+            },
+            circuit_hash: util::content_hash(&c).unwrap(),
+            circuit: c,
+            hardware: HardwareContext {
+                device: dev.model().name.clone(),
+                revision: "SIMULATED".into(),
+                backend: "simulated".into(),
+                simulated: true,
+            },
+            operating_conditions: OperatingConditions {
+                time_scale: 1.0,
+                clocks_hz: vec![],
+                supply_v: 3.3,
+                temperature_c: 25.0,
+                autonull: true,
+                mismatch_seeds: vec![seed],
+            },
+            calibration: None,
+            resources: est,
+            fidelity: FidelitySummary {
+                biological: verdict.clone(),
+                functional: verdict,
+                heldout_metrics: Metrics::default(),
+                thresholds: AcceptanceThresholds::default(),
+                train_suite_hash: "t".into(),
+                heldout_suite_hash: "h".into(),
+                robustness_min_coincidence: None,
+            },
+            provenance: Provenance {
+                ames_version: "test".into(),
+                git_commit: None,
+                seed,
+                command: vec![],
+                origin: "unit test".into(),
+                parent: None,
+            },
+        }
+    }
+
+    #[test]
+    fn versions_idempotence_and_rebuild() {
+        let dir = tempfile::tempdir().unwrap();
+        let reg = Registry::open(dir.path()).unwrap();
+        let a = reg.register(record("n", 1)).unwrap();
+        // Same content again: same id, no new version.
+        assert_eq!(reg.register(record("n", 1)).unwrap(), a);
+        let b = reg.register(record("n", 2)).unwrap();
+        assert_ne!(a, b);
+        let idx = reg.index().unwrap();
+        let versions: Vec<u32> = idx.entries.iter().map(|e| e.version).collect();
+        assert_eq!(versions, vec![1, 2]);
+        assert_eq!(reg.get(&b).unwrap().record.version, 2);
+        // A record whose circuit hash is wrong is refused.
+        let mut bad = record("n", 3);
+        bad.circuit_hash = "0".repeat(64);
+        assert!(reg.register(bad).is_err());
+        // The index can be rebuilt from the immutable records.
+        std::fs::remove_file(dir.path().join("index.json")).unwrap();
+        assert_eq!(reg.rebuild_index().unwrap().entries.len(), 2);
+        assert!(reg.get("not-an-id").is_err());
+    }
+}
