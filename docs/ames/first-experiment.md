@@ -73,7 +73,83 @@ Train and held-out stimuli come from disjoint seed namespaces and differ in kind
 | | Perturbation-response error <= 0.10 |
 | Functional equivalence | Minimum Gamma >= 0.60 and spike-count error <= 20 % on synaptic drive only. This says nothing about membranes, dendrites or adaptation. |
 
-RESULTS_PLACEHOLDER
+## Run
+
+Command:
+
+```bash
+systemd-run --user --scope -p MemoryMax=12G \
+  ames experiment first --budget full --seed 1 --threads 15 --max-chips 4 \
+  --out <dir> --registry <dir>
+```
+
+Run parameters:
+
+- Searches: three, each with population 32 and 24 generations:
+  - biological constraint, 4 chips;
+  - functional constraint, 4 chips;
+  - biological constraint, 64 chips.
+- Robustness: 5 simulated device instances.
+- Ground truth: the 0.05 ms reference.
+- Host: a 16-core laptop. Elapsed time: ELAPSED_PLACEHOLDER.
+
+The run writes `report.json` (every metric, genome, archive and resource estimate) and `summary.md` (the tables below). Every circuit variant is registered as a phenotype with its verdicts.
+
+## Results (held-out stimuli; hardware SIMULATED)
+
+TABLES_PLACEHOLDER
+
+## GNAT inside the neuron: proposals, then verification
+
+The explorer's GNAT code, applied inside the neuron, ran on the training responses:
+
+- Nodes are afferents, the 12 compartments and the soma.
+- Delivery edges are in expected millivolts.
+- The kernel is 2 ms with a 0.25 ms tick.
+- The threshold was calibrated against circular-shift controls (calibrated 0.37).
+
+It found 34 short threads, none of depth above 1, and **none reached the soma**. The somatic spikes of this neuron come from many weak, summed deliveries, so no single compartment event dominates the next.
+
+GNATs therefore gave no evidence for removing proximal compartments. They did mark the apical branches' outer compartments as outside every thread, and proposed two candidates:
+
+| Candidate | Compartments kept | Ideal-structure verdict (held-out) | Functional | Chips if built (SC) |
+|---|---|---|---|---|
+| `gnat-lump-low-participation`: lump both apical branches to one compartment each | [3, 3, 1, 1] (8) | **fail** (bio mismatch 3.27: Gamma, dendrite RMSE, dendritic integration) | fail (1.53) | 20 |
+| `gnat-minimum-tier`: one compartment per branch, same-class branches shared | 2 | **fail** (5.55) | fail (2.04) | 7 |
+
+AMES rejected both. The first candidate fails mainly on the held-out dendritic-integration test, which stimulates an **apical** branch. The training data never drove that branch hard, so its low thread participation was absence of evidence, not evidence of absence.
+
+This is the GNAT continuation working as intended: GNATs propose, and AMES verifies on unseen stimuli before any tier is programmed onto an FPAA. The minimum verified tier for this neuron is the full 12-compartment structure.
+
+## Answer (with caveats)
+
+ANSWER_PLACEHOLDER
+
+## Caveats
+
+- **The hardware is simulated.** The AN231E04 resources, clocks, offsets, noise, quantisation and power come from cited datasheet figures. The capacitor count per CAM, the unit capacitance and the use of Type-2 bypass cells as analogue links are ASSUMED. The FPGA energy and size and the 12-bit converters are also ASSUMED. Real silicon will differ, especially in settling, finite op-amp gain and temperature.
+- **The partitioner is greedy.** It packs circuit nodes into chips in order. A min-cut partition could reduce inter-chip I/O, and I/O infeasibility is the binding constraint in this experiment.
+- **The searches are short.** Each search ran 24 generations x 32 genomes (about 750 evaluations). The functional and 4-chip searches never reached a feasible point. A longer search, a surrogate model or a better seeded start could find one. Absence of a solution is not proof that none exists.
+- **The thresholds are strict and stated.** The reference is deterministic, so there is no intrinsic trial-to-trial variability to normalise Gamma by. Under the thresholds used against noisy recordings (Gamma around 0.6-0.8), (b) and (c) would pass more metrics. The biological verdict would still fail on adaptation (both variants) and, for (c), on the perturbation response.
+- **The reference is AMES's multi-compartment extension of AARNN, not the production engine.**
+  - The engine's neurons are point neurons, so variant (a) measures how well the *AMES multi-compartment equations* hold up at the engine's 1 ms step.
+  - It fails mostly through spike timing. Izhikevich sub-steps of 0.5 ms and Jacobi cable coupling at 1 ms both shift spikes by about 1 ms.
+  - This says nothing about the engine's point-neuron accuracy at its own step.
+- **No live hardware was used.** No FPAA board was driven or programmed. The crowpi2 Pi.Ka is the place to replace these numbers with measurements (gap assessment, section 7).
+
+## Reproduce
+
+```bash
+cargo build -p aarnn-ames
+systemd-run --user --scope -p MemoryMax=12G ./target/debug/ames experiment first \
+  --budget full --seed 1 --threads 15 --max-chips 4 --out /tmp/ames-first --registry /tmp/ames-registry
+# attribution rows:
+./target/debug/ames evaluate --budget full --heldout --seed 1 --variant b --disable mismatch,offsets,noise
+./target/debug/ames gnat --budget full --seed 1
+./target/debug/ames registry --root /tmp/ames-registry verify
+```
+
+The integration test `cargo test -p aarnn-ames --test first_experiment` runs the same pipeline at a small budget.
 
 ## Where the error comes from (attribution, SIMULATED)
 

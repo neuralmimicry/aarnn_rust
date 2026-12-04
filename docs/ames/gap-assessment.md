@@ -29,7 +29,7 @@ Status labels used throughout:
    - There is no `.ahf` file and no runtime state on the board. See section 2.
 4. **The AN231E04 is a small device, and its I/O cells are the binding constraint.**
    - It has 4 CABs, 8 general op-amps, 4 comparators, 4 SARs, 32 eight-bit capacitor banks, 1 LUT and 7 I/O cells.
-   - In the AMES first experiment, every multi-chip neuron mapping ran out of I/O cells (inter-chip analogue links, DAC/ADC crossings and event lines) before it ran out of op-amps.
+   - In the AMES first experiment, both full-structure mappings ran out of I/O cells (inter-chip analogue links, DAC/ADC crossings and event lines) on most chips before they ran out of op-amps: the all-analogue design on 28 chips and the hybrid on 4. Only heavily reduced structures (one compartment per branch, shared branches) fitted the I/O budget, and none of those kept the reference's behaviour.
    - The bitstream for the CAB configuration banks is not public. Producing a configuration therefore needs the vendor tool (AnadigmDesigner2, now distributed by Okika).
 5. **AMES phase 1 closes the modelling gap, but not the hardware gap.**
    - Everything is SIMULATED against a cited AN231E04 resource model.
@@ -151,7 +151,7 @@ See [first-experiment.md](first-experiment.md) for numbers. In short:
 
 - The full all-analogue structure realised as an **ideal** circuit reproduces the reference, so the IR, generator and simulator are faithful.
 - The switched-capacitor device model loses fidelity mainly through op-amp offsets (no auto-null) and coefficient/SAR quantisation. Clocking alone at real time keeps it.
-- Every faithful mapping needs many chips, and the I/O cells run out first.
+- Full-structure mappings need many chips and exceed the I/O cells on most of them. The reduced structures that fit within one Pi.Ka (4 chips) lose both verdicts.
 
 ## 7. Concrete follow-ups (beyond this PR)
 
