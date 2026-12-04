@@ -1574,6 +1574,8 @@ pub struct LaminarRelayoutReport {
     pub early_cells_dropped: usize,
     /// Cells whose stored morphology moved with them.
     pub morphology_cells_moved: usize,
+    /// Stored somas given their cell's new region label.
+    pub morphology_somas_relabelled: usize,
     /// Mean length of existing hidden-to-next-layer synapses, before and after.
     pub forward_synapse_length: (f32, f32),
     /// Mean length of existing sensory synapses, before and after.
@@ -1586,8 +1588,8 @@ impl LaminarRelayoutReport {
         format!(
             "laminar relayout: regions {:?} -> {:?}; sides (left, right) {:?} -> {:?}; \
              ports moved sensory {} output {}; early cells dropped {}; morphology moved with \
-             {} cells; mean forward synapse length {:.3} -> {:.3}; mean sensory synapse length \
-             {:.3} -> {:.3}",
+             {} cells, {} somas relabelled; mean forward synapse length {:.3} -> {:.3}; mean \
+             sensory synapse length {:.3} -> {:.3}",
             self.regions_before,
             self.regions_after,
             self.sides_before,
@@ -1596,6 +1598,7 @@ impl LaminarRelayoutReport {
             self.output_ports_moved,
             self.early_cells_dropped,
             self.morphology_cells_moved,
+            self.morphology_somas_relabelled,
             self.forward_synapse_length.0,
             self.forward_synapse_length.1,
             self.sensory_synapse_length.0,
@@ -9203,6 +9206,32 @@ impl Runner {
         moved
     }
 
+    /// Give every stored hidden soma its cell's region label.
+    ///
+    /// The topology owns the labels (a soma copies its cell's label when it
+    /// is built), and morphology clumping pulls each soma toward the centre
+    /// of its own label's region. A soma left with an old label after the
+    /// cell is relabelled (the laminar relayout relabels from the new
+    /// position) is pulled back toward the old region, and the morphology
+    /// sync then drags the cell after it: on 4 Dec 2026 this returned 181
+    /// shared-brain cells across the midline within two hours. A relabelled
+    /// soma's clumping controller restarts, as its target has changed.
+    #[cfg(all(feature = "morpho", feature = "growth3d"))]
+    fn sync_soma_labels_from_topology(&mut self) -> usize {
+        let mut relabelled = 0;
+        for (somas, nodes) in self.morph.somas.iter_mut().zip(&self.topo.layers) {
+            for (soma, node) in somas.iter_mut().zip(nodes) {
+                if soma.region_name != node.region_name {
+                    soma.region_name.clone_from(&node.region_name);
+                    soma.integral_err = crate::morphology::Point3::default();
+                    soma.prev_err = crate::morphology::Point3::default();
+                    relabelled += 1;
+                }
+            }
+        }
+        relabelled
+    }
+
     /// One-shot move of a legacy topology (layer depth on x, so each
     /// hemisphere held different layers) to the dorsoventral laminar layout,
     /// on which every layer spans both hemispheres.
@@ -9299,6 +9328,7 @@ impl Runner {
         #[cfg(all(feature = "morpho", feature = "growth3d"))]
         {
             report.morphology_cells_moved = self.move_morphology_with_cells(&before);
+            report.morphology_somas_relabelled = self.sync_soma_labels_from_topology();
         }
 
         report.early_cells_dropped = self.topo.early_cells.len();
@@ -21039,6 +21069,10 @@ impl Runner {
             }
         }
 
+        // Clumping pulls each soma toward its own label's region: keep the
+        // labels on the cells' regions.
+        self.sync_soma_labels_from_topology();
+
         // Synchronize Topology3D positions back from Morphology (since spatial forces may have moved somas)
         for (l, layer_somas) in self.morph.somas.iter().enumerate() {
             if l < self.topo.layers.len() {
@@ -29884,6 +29918,62 @@ mod tests {
                 .iter()
                 .zip(&neurites_before)
                 .all(|(a, b)| close(*a, *b))
+        );
+    }
+
+    /// The relayout relabels each cell from its new position. The stored
+    /// soma takes the new label too: morphology clumping pulls a soma toward
+    /// its own label's region, so a stale label drags the cell back (on 4 Dec
+    /// 2026, 181 shared-brain cells crossed the midline again within two
+    /// hours). Each morphology step also restores labels that drift apart.
+    #[test]
+    #[cfg(feature = "morpho")]
+    fn laminar_relayout_relabels_stored_somas_with_their_cells() {
+        use crate::morphology::{EvolutionResult, Point3};
+        let labels_agree = |r: &Runner| {
+            r.morph
+                .somas
+                .iter()
+                .zip(&r.topo.layers)
+                .all(|(somas, nodes)| {
+                    somas
+                        .iter()
+                        .zip(nodes)
+                        .all(|(s, n)| s.region_name == n.region_name)
+                })
+        };
+        let mut r = mk_human_two_layer(AarnnLaminarAxis::LegacyX, 10);
+        r.rebuild_morphology();
+        assert!(
+            labels_agree(&r),
+            "somas copy their cells' labels when built"
+        );
+
+        let report = r.relayout_laminae().expect("legacy topology relays out");
+        assert!(
+            report.morphology_somas_relabelled > 0,
+            "the relayout moved some cells into the other hemisphere's region"
+        );
+        assert!(labels_agree(&r));
+
+        let soma = &mut r.morph.somas[0][0];
+        soma.region_name = Some("Cerebellum".to_owned());
+        soma.integral_err = Point3 {
+            x: 0.1,
+            y: 0.0,
+            z: 0.0,
+        };
+        r.apply_morpho_evolution_result(EvolutionResult::default());
+        assert!(labels_agree(&r));
+        let soma = &r.morph.somas[0][0];
+        assert_eq!(
+            (
+                soma.integral_err.x,
+                soma.integral_err.y,
+                soma.integral_err.z
+            ),
+            (0.0, 0.0, 0.0),
+            "a relabelled soma's clumping controller restarts"
         );
     }
 
