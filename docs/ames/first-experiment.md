@@ -103,6 +103,14 @@ Run parameters:
 
 The run writes `report.json` (every metric, genome, archive and resource estimate) and `summary.md` (the tables below). Every circuit variant is registered as a phenotype with its verdicts.
 
+A second invocation of the same command, with the final binary:
+
+- resumed all three searches from their checkpoints, so none re-ran;
+- regenerated the report in 206 s;
+- reproduced every held-out metric exactly. Only the measured CPU time of (a) changed.
+
+The registry recorded the second run's phenotypes as version 2, because their provenance (binary path, commit) differs.
+
 ## Results (held-out stimuli; hardware SIMULATED)
 
 ### Verdicts and metrics
@@ -129,7 +137,7 @@ The ideal-structure column is the same genome as an ideal continuous-time circui
 
 | Variant | Ideal-structure bio | Chips | Op-amps | Comparators | Capacitors | Analogue I/O | FPGA blocks | Time scale | Energy J per bio-s | Real-time FPAA W | US$ | Fits the hardware? |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|
-| (a) | - | - | - | - | - | - | - | - | 0.015 (measured CPU time x ASSUMED 10 W) | - | - | n/a |
+| (a) | - | - | - | - | - | - | - | - | 0.015-0.017 (measured CPU time x ASSUMED 10 W) | - | - | n/a |
 | (b) | 0.46 | 28 | 218 | 43 | 624 | 244 | 0 | 1 | 6.7 | 6.7 | 1092 | **no**: I/O cells exceeded on most chips |
 | (c) | 0.46 | 4 | 17 | 2 | 95 | 49 | 190 | 1 | 0.94 | 0.89 | 166 | **no**: I/O cells 17/7 on two chips; about 7 assumed-size FPGAs |
 | (d-bio) | 4.73 | 3 | 20 | 4 | 66 | 10 | 27 | 0.76 | 0.46 | 0.56 | 127 | no, by 2 %: 1.02 assumed-size FPGAs |
