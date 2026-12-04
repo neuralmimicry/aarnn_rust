@@ -5,7 +5,7 @@
 [package]
 license = "MIT"
 name = "aarnn_rust"
-version = "0.1.52"
+version = "0.1.53"
 edition = "2024"
 
 [workspace]
