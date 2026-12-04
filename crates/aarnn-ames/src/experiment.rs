@@ -1093,6 +1093,20 @@ pub fn summary_markdown(r: &ExperimentReport) -> String {
             last.map(|l| f(l.best_functional_mismatch)).unwrap_or_else(|| "-".into()),
         ));
     }
+    s.push_str("\n## Time multiplexing (spec section 4)\n\n| variant | category | feasible | structures per circuit | overhead fraction | interaction latency ms |\n|---|---|---|---|---|---|\n");
+    for v in &r.variants {
+        for m in &v.multiplex {
+            s.push_str(&format!(
+                "| {} | {} | {} | {} | {} | {} |\n",
+                v.key,
+                m.category,
+                m.feasible,
+                f(m.structures_per_circuit),
+                f(m.overhead_fraction),
+                f(m.interaction_latency_ms)
+            ));
+        }
+    }
     s.push_str("\n## Capacity answer\n\n");
     for l in &r.capacity.statement {
         s.push_str(&format!("- {l}\n"));

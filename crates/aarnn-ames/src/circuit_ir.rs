@@ -172,7 +172,7 @@ pub enum Primitive {
         f: NonlinearFn,
         implementation: NonlinearImpl,
     },
-    /// y = in[0] * in[1] (input gains apply to each operand).
+    /// y = input 0 x input 1 (input gains apply to each operand).
     Product,
     Comparator {
         threshold: f64,
