@@ -750,16 +750,17 @@ pub fn run(
         };
         let key = format!("d-{tag}");
         if let Some(ind) = &chosen {
-            let label = match mode {
-                ConstraintMode::Functional => {
-                    "reduced circuit (optimised under functional-equivalence constraint)"
+            let label = format!(
+                "circuit optimised under the {} constraint, {chips}-chip budget",
+                match mode {
+                    ConstraintMode::Functional => "functional-equivalence",
+                    _ => "biological-fidelity",
                 }
-                _ => "reduced circuit (optimised under biological-fidelity constraint)",
-            };
+            );
             variants.push(circuit_variant(
                 &ctx,
                 &key,
-                label,
+                &label,
                 &ind.genome,
                 ind.eval.as_ref().map(|e| e.bio_mismatch),
                 &format!("optimisation-engine NSGA-II {tag} seed {}", cfg.seed),

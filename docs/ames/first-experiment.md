@@ -74,3 +74,35 @@ Train and held-out stimuli come from disjoint seed namespaces and differ in kind
 | Functional equivalence | Minimum Gamma >= 0.60 and spike-count error <= 20 % on synaptic drive only. This says nothing about membranes, dendrites or adaptation. |
 
 RESULTS_PLACEHOLDER
+
+## Where the error comes from (attribution, SIMULATED)
+
+The structures of (b) and (c) were re-simulated on the held-out split, with one class of switched-capacitor non-ideality enabled at a time. The device instance is mismatch seed 1, which differs from the instance in the main table, so the "all" rows differ slightly from it. Command: `ames evaluate --budget full --heldout --variant b|c [--ideal] [--disable ...]`.
+
+The bio and func columns are the worst normalised error; 1.0 is the acceptance limit.
+
+| Structure, enabled non-idealities | bio | func | Gamma mean / min | soma mV | dend mV | F-I | dend-int | PRC | bio verdict | func verdict |
+|---|---|---|---|---|---|---|---|---|---|---|
+| (b)/(c) ideal continuous-time circuit | 0.46 | 0.23 | 0.96 / 0.91 | 0.11 | 0.08 | 0.00 | 0.00 | 0.00 | PASS | PASS |
+| (b) clocking only (real time) | 1.35 | 0.55 | 0.82 / 0.78 | 0.60 | 0.37 | 0.05 | 0.01 | 0.02 | fail | PASS |
+| (b) + capacitor/SAR/LUT/event quantisation | 2.81 | 0.80 | 0.76 / 0.68 | 0.81 | 0.56 | 0.05 | 0.09 | 0.28 | fail | PASS |
+| (b) + capacitor mismatch | 1.10 | 0.55 | 0.80 / 0.78 | 0.62 | 0.48 | 0.04 | 0.06 | 0.00 | fail | PASS |
+| (b) + op-amp offsets (auto-null on) | 1.59 | 0.79 | 0.76 / 0.68 | 0.63 | 0.55 | 0.04 | 0.05 | 0.10 | fail | PASS |
+| (b) + op-amp noise | 1.41 | 0.58 | 0.83 / 0.77 | 0.55 | 0.37 | 0.07 | 0.02 | 0.06 | fail | PASS |
+| (b) all non-idealities | 3.39 | 1.12 | 0.71 / 0.55 | 0.90 | 0.72 | 0.09 | 0.18 | 0.34 | fail | fail |
+| (b) + offsets with auto-null **off** (3 mV typical) | 4.43 | 2.21 | 0.26 / 0.12 | 1.58 | 3.12 | 0.13 | 0.48 | 0.07 | fail | fail |
+| (b) all, auto-null off | 3.79 | 1.89 | 0.31 / 0.24 | 1.65 | 3.13 | 0.16 | 0.51 | 0.03 | fail | fail |
+| (c) clocking only | 1.23 | 0.50 | 0.83 / 0.80 | 0.45 | 0.31 | 0.05 | 0.01 | 0.02 | fail | PASS |
+| (c) + quantisation (incl. 12-bit converters) | 3.95 | 0.95 | 0.78 / 0.62 | 0.96 | 0.93 | 0.07 | 0.28 | 0.40 | fail | PASS |
+| (c) + mismatch | 1.46 | 0.68 | 0.81 / 0.73 | 0.76 | 0.42 | 0.06 | 0.18 | 0.13 | fail | PASS |
+| (c) + offsets (auto-null on) | 1.32 | 0.39 | 0.88 / 0.85 | 0.46 | 0.33 | 0.04 | 0.01 | 0.07 | fail | PASS |
+| (c) + noise | 1.42 | 0.50 | 0.85 / 0.80 | 0.50 | 0.33 | 0.05 | 0.02 | 0.01 | fail | PASS |
+| (c) all non-idealities | 5.31 | 0.28 | 0.90 / 0.89 | 1.00 | 0.90 | 0.13 | 0.38 | 0.53 | fail | PASS |
+
+What the table shows:
+
+- **The circuit IR and generator lose no fidelity.** The same structure as an ideal circuit passes both verdicts.
+- **Real-time switched-capacitor clocking alone costs about one tolerance.** The slow AARNN time constants force slow clocks for some blocks, and Gamma at the worst stimulus falls just below 0.80.
+- **Quantisation is the largest single loss.** It comes from the 8-bit capacitor ratios, the 8-bit SAR in the soma squarer, the 8-bit LUT gates and 8-bit event amplitudes. It mainly damages dendritic integration and the perturbation response.
+- **Without auto-null, offsets dominate everything.** At the datasheet's 3 mV typical offset, scaled by the soma integrator's input coefficient, rheobase moves and Gamma falls to about 0.3. Auto-null (250 uV) is a precondition for any biological use of this device.
+- **The hybrid keeps input/output behaviour but not biology.** With all non-idealities (c) stays functionally equivalent (Gamma 0.90) yet fails biological fidelity, through perturbation response and dendritic integration.

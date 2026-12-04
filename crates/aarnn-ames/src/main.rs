@@ -346,7 +346,11 @@ fn run(cli: Cli) -> Result<()> {
                     .iter()
                     .map(|s| ref_sim(&rf.spec, s, &SimConfig::aarnn_production()))
                     .collect::<Result<_>>()?;
-                return print_json(&evaluate(&suite, &refs, &a, &ctx, &th)?);
+                return print_json(&serde_json::json!({
+                    "hardware_status": "digital AARNN at the engine step (no FPAA)",
+                    "split": split,
+                    "fidelity": evaluate(&suite, &refs, &a, &ctx, &th)?,
+                }));
             }
             let g = genome_for(&rf, variant, &genome)?;
             let ideal = matches!(variant, Variant::Ideal) || ideal_flag;
