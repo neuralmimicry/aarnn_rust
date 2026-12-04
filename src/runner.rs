@@ -1528,6 +1528,34 @@ struct BilateralFrame {
     deep: f32,
 }
 
+/// Positions of every hidden, sensory and output cell, by layer and index.
+#[cfg(all(feature = "morpho", feature = "growth3d"))]
+struct CellPositions {
+    hidden: Vec<Vec<crate::morphology::Point3>>,
+    sensory: Vec<crate::morphology::Point3>,
+    output: Vec<crate::morphology::Point3>,
+}
+
+#[cfg(all(feature = "morpho", feature = "growth3d"))]
+impl CellPositions {
+    fn of(topo: &Topology3D) -> Self {
+        let point = |n: &Node3D| crate::morphology::Point3 {
+            x: n.x,
+            y: n.y,
+            z: n.z,
+        };
+        Self {
+            hidden: topo
+                .layers
+                .iter()
+                .map(|nodes| nodes.iter().map(point).collect())
+                .collect(),
+            sensory: topo.sensory_nodes.iter().map(point).collect(),
+            output: topo.output_nodes.iter().map(point).collect(),
+        }
+    }
+}
+
 /// What [`Runner::relayout_laminae`] changed.
 #[cfg(feature = "growth3d")]
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -1544,6 +1572,8 @@ pub struct LaminarRelayoutReport {
     pub output_ports_moved: usize,
     /// Pending early cells dropped (their paths ran in the old frame).
     pub early_cells_dropped: usize,
+    /// Cells whose stored morphology moved with them.
+    pub morphology_cells_moved: usize,
     /// Mean length of existing hidden-to-next-layer synapses, before and after.
     pub forward_synapse_length: (f32, f32),
     /// Mean length of existing sensory synapses, before and after.
@@ -1555,8 +1585,9 @@ impl LaminarRelayoutReport {
     pub fn summary(&self) -> String {
         format!(
             "laminar relayout: regions {:?} -> {:?}; sides (left, right) {:?} -> {:?}; \
-             ports moved sensory {} output {}; early cells dropped {}; mean forward synapse \
-             length {:.3} -> {:.3}; mean sensory synapse length {:.3} -> {:.3}",
+             ports moved sensory {} output {}; early cells dropped {}; morphology moved with \
+             {} cells; mean forward synapse length {:.3} -> {:.3}; mean sensory synapse length \
+             {:.3} -> {:.3}",
             self.regions_before,
             self.regions_after,
             self.sides_before,
@@ -1564,6 +1595,7 @@ impl LaminarRelayoutReport {
             self.sensory_ports_moved,
             self.output_ports_moved,
             self.early_cells_dropped,
+            self.morphology_cells_moved,
             self.forward_synapse_length.0,
             self.forward_synapse_length.1,
             self.sensory_synapse_length.0,
@@ -9052,6 +9084,125 @@ impl Runner {
         }
     }
 
+    /// Moves each cell's stored morphology rigidly by the displacement of
+    /// its topology node since `before`: the soma and its organelles, the
+    /// cell's axon and dendrite segments, and the synaptic sites on its side
+    /// of each synapse (a bend moves by the mean of both sides). A network
+    /// with growth but without `use_morphology` still keeps somas for its
+    /// older cells, and the morphology step copies soma positions back over
+    /// the topology; without this, that step undid the relayout for those
+    /// cells (656 shared-brain cells returned to their legacy places on
+    /// 4 Dec 2026). Returns the number of cells whose morphology moved.
+    #[cfg(all(feature = "morpho", feature = "growth3d"))]
+    fn move_morphology_with_cells(&mut self, before: &CellPositions) -> usize {
+        use crate::morphology::{Organelle, Point3};
+        let after = CellPositions::of(&self.topo);
+        let hidden_layers = after.hidden.len() as isize;
+        let delta = |layer: isize, id: usize| -> Option<Point3> {
+            let (was, now) = match layer {
+                -1 => (before.sensory.get(id)?, after.sensory.get(id)?),
+                l if (0..hidden_layers).contains(&l) => (
+                    before.hidden.get(l as usize)?.get(id)?,
+                    after.hidden.get(l as usize)?.get(id)?,
+                ),
+                l if l == hidden_layers => (before.output.get(id)?, after.output.get(id)?),
+                _ => return None,
+            };
+            let d = now.sub(*was);
+            (d.x != 0.0 || d.y != 0.0 || d.z != 0.0).then_some(d)
+        };
+        let shift = |p: &mut Point3, d: Point3| *p = p.add(d);
+        let shift_organelles = |organelles: &mut [Organelle], d: Point3| {
+            for organelle in organelles {
+                organelle.pos = organelle.pos.add(d);
+            }
+        };
+
+        let mut moved = 0;
+        let mut move_somas = |somas: &mut [crate::morphology::Soma], layer: isize| {
+            for (j, soma) in somas.iter_mut().enumerate() {
+                if let Some(d) = delta(layer, j) {
+                    shift(&mut soma.pos, d);
+                    shift_organelles(&mut soma.organelles, d);
+                    moved += 1;
+                }
+            }
+        };
+        let morph = &mut self.morph;
+        for (l, somas) in morph.somas.iter_mut().enumerate() {
+            move_somas(somas, l as isize);
+        }
+        move_somas(&mut morph.sensory_somas, -1);
+        move_somas(&mut morph.output_somas, hidden_layers);
+
+        let axons = morph
+            .axons
+            .iter_mut()
+            .flatten()
+            .map(|a| (a, None))
+            .chain(morph.sensory_axons.iter_mut().map(|a| (a, Some(-1))))
+            .chain(
+                morph
+                    .output_axons
+                    .iter_mut()
+                    .map(|a| (a, Some(hidden_layers))),
+            );
+        for (axon, layer) in axons {
+            let layer = layer.unwrap_or(axon.neuron_layer as isize);
+            if let Some(d) = delta(layer, axon.neuron_id) {
+                for segment in &mut axon.segments {
+                    shift(&mut segment.from, d);
+                    shift(&mut segment.to, d);
+                }
+                shift_organelles(&mut axon.organelles, d);
+            }
+        }
+        let dendrites = morph
+            .dendrites
+            .iter_mut()
+            .flatten()
+            .map(|d| (d, None))
+            .chain(morph.sensory_dendrites.iter_mut().map(|d| (d, Some(-1))))
+            .chain(
+                morph
+                    .output_dendrites
+                    .iter_mut()
+                    .map(|d| (d, Some(hidden_layers))),
+            );
+        for (dendrite, layer) in dendrites {
+            let layer = layer.unwrap_or(dendrite.neuron_layer as isize);
+            if let Some(d) = delta(layer, dendrite.neuron_id) {
+                for segment in &mut dendrite.tree.branches {
+                    shift(&mut segment.from, d);
+                    shift(&mut segment.to, d);
+                }
+                shift_organelles(&mut dendrite.organelles, d);
+            }
+        }
+        for synapse in &mut morph.synapses {
+            let pre = delta(synapse.pre_layer, synapse.pre_id);
+            let post = delta(synapse.post_layer, synapse.post_id);
+            if let Some(d) = pre {
+                shift(&mut synapse.pre_site, d);
+            }
+            if let Some(d) = post {
+                shift(&mut synapse.post_site, d);
+            }
+            if let Some(bend) = synapse.bend.as_mut()
+                && (pre.is_some() || post.is_some())
+            {
+                let zero = Point3::default();
+                shift(bend, pre.unwrap_or(zero).add(post.unwrap_or(zero)).mul(0.5));
+            }
+        }
+        if moved > 0 {
+            // A worker's cloned morphology predates the move: reap it, never
+            // apply it.
+            self.morpho_async_seq = self.morpho_async_seq.wrapping_add(1);
+        }
+        moved
+    }
+
     /// One-shot move of a legacy topology (layer depth on x, so each
     /// hemisphere held different layers) to the dorsoventral laminar layout,
     /// on which every layer spans both hemispheres.
@@ -9101,6 +9252,10 @@ impl Runner {
         let legacy_sensory_port = legacy_band(in_l) - 0.10;
         let legacy_output_port = legacy_band(out_l) + 0.07;
 
+        // Where every cell sat, so its stored morphology can follow it.
+        #[cfg(all(feature = "morpho", feature = "growth3d"))]
+        let before = CellPositions::of(&self.topo);
+
         self.net.aarnn_laminar_axis = AarnnLaminarAxis::DepthZ;
         let frame = self.aarnn_bilateral_frame();
         let depth: Vec<f32> = (0..layers)
@@ -9139,6 +9294,11 @@ impl Runner {
             let port = (depth.get(out_l).copied().unwrap_or(0.0) - 0.04).clamp(-1.0, 1.0);
             Self::fold_legacy_group(&mut self.topo.output_nodes, legacy_output_port, port, frame);
             report.output_ports_moved = self.topo.output_nodes.len();
+        }
+
+        #[cfg(all(feature = "morpho", feature = "growth3d"))]
+        {
+            report.morphology_cells_moved = self.move_morphology_with_cells(&before);
         }
 
         report.early_cells_dropped = self.topo.early_cells.len();
@@ -29627,6 +29787,104 @@ mod tests {
             }
         }
         assert!(r.relayout_laminae().is_none(), "the relayout is one-shot");
+    }
+
+    /// Growth without `use_morphology` still keeps somas for older cells,
+    /// and the morphology step copies soma positions over the topology. The
+    /// relayout carries each cell's morphology with it, so that step keeps
+    /// the new layout (on 4 Dec 2026 it returned 656 shared-brain cells to
+    /// their legacy places).
+    #[test]
+    #[cfg(feature = "morpho")]
+    fn laminar_relayout_moves_stored_morphology_with_its_cells() {
+        use crate::morphology::Point3;
+        let mut r = mk_human_two_layer(AarnnLaminarAxis::LegacyX, 10);
+        r.rebuild_morphology();
+        assert!(!r.net.use_morphology);
+        assert!(r.morph.somas.iter().all(|layer| !layer.is_empty()));
+        let node = |n: &Node3D| Point3 {
+            x: n.x,
+            y: n.y,
+            z: n.z,
+        };
+        // Each soma's offset from its node, and each neurite's from its soma.
+        let soma_offsets: Vec<Vec<Point3>> = r
+            .morph
+            .somas
+            .iter()
+            .enumerate()
+            .map(|(l, somas)| {
+                somas
+                    .iter()
+                    .enumerate()
+                    .map(|(j, s)| s.pos.sub(node(&r.topo.layers[l][j])))
+                    .collect()
+            })
+            .collect();
+        let neurite_offsets = |r: &Runner| -> Vec<Point3> {
+            let soma = |l: usize, j: usize| r.morph.somas[l][j].pos;
+            let axons = r.morph.axons.iter().flatten().flat_map(|a| {
+                a.segments
+                    .iter()
+                    .flat_map(move |s| [s.from, s.to])
+                    .map(move |p| p.sub(soma(a.neuron_layer, a.neuron_id)))
+            });
+            let dendrites = r.morph.dendrites.iter().flatten().flat_map(|d| {
+                d.tree
+                    .branches
+                    .iter()
+                    .flat_map(move |s| [s.from, s.to])
+                    .map(move |p| p.sub(soma(d.neuron_layer, d.neuron_id)))
+            });
+            axons.chain(dendrites).collect()
+        };
+        let neurites_before = neurite_offsets(&r);
+        let legacy: Vec<Vec<Point3>> = r
+            .topo
+            .layers
+            .iter()
+            .map(|nodes| nodes.iter().map(node).collect())
+            .collect();
+
+        let report = r.relayout_laminae().expect("legacy topology relays out");
+        let cells: usize = r.morph.somas.iter().map(Vec::len).sum();
+        assert!(report.morphology_cells_moved >= cells);
+        let relaid: Vec<Vec<Point3>> = r
+            .topo
+            .layers
+            .iter()
+            .map(|nodes| nodes.iter().map(node).collect())
+            .collect();
+        assert!(
+            relaid[0][0].dist(legacy[0][0]) > 1.0e-3,
+            "the relayout moved the cell"
+        );
+
+        // The morphology step's soma-to-topology sync keeps the layout.
+        r.apply_morpho_evolution_result(crate::morphology::EvolutionResult::default());
+        let close = |a: Point3, b: Point3| a.dist(b) <= 1.0e-5;
+        for (l, nodes) in r.topo.layers.iter().enumerate() {
+            for (j, n) in nodes.iter().enumerate() {
+                let expected = relaid[l][j].add(soma_offsets[l][j]);
+                assert!(
+                    close(node(n), expected),
+                    "cell {l}:{j} at {:?}, expected {:?} (legacy {:?})",
+                    node(n),
+                    expected,
+                    legacy[l][j]
+                );
+            }
+        }
+        assert_eq!(r.sides_per_layer(), report.sides_after);
+        // Neurites moved rigidly with their somas.
+        let neurites_after = neurite_offsets(&r);
+        assert_eq!(neurites_after.len(), neurites_before.len());
+        assert!(
+            neurites_after
+                .iter()
+                .zip(&neurites_before)
+                .all(|(a, b)| close(*a, *b))
+        );
     }
 
     /// A snapshot written before the laminar setting existed imports as the
