@@ -1,0 +1,607 @@
+// SPDX-FileCopyrightText: masterkiga
+// SPDX-License-Identifier: MIT
+//
+// Licensed under the MIT License. See LICENSE in the project root.
+//! `ames`: AARNN Morphoelectrical Synthesis command line.
+//!
+//! Every command reads files and writes files; none touches a running
+//! engine. Long commands (`optimise`, `experiment`) are checkpointed and stop
+//! cleanly on SIGINT/SIGTERM; rerun the same command to resume.
+
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+use aarnn_ames::biological_reference::{
+    BiologicalReference, CanonicalOptions, NeuronSelector, canonical, from_network_json,
+};
+use aarnn_ames::circuit_generator::{GeneratorOptions, Genome, branch_sizes, generate};
+use aarnn_ames::circuit_simulator::{CircuitSimConfig, simulate as circuit_sim};
+use aarnn_ames::electrophysiology_model::{SimConfig, simulate as ref_sim};
+use aarnn_ames::error::{AmesError, Result};
+use aarnn_ames::experiment::{self, CircuitEvaluator, ExperimentConfig, reduced_seed};
+use aarnn_ames::fidelity_evaluator::{AcceptanceThresholds, EvalContext, evaluate};
+use aarnn_ames::fpaa_resource_model::{An231e04, FpaaDevice};
+use aarnn_ames::gnat_analysis::{self, GnatConfig};
+use aarnn_ames::hardware_compiler::{An231e04Backend, HardwareBackend, SimulatedBackend};
+use aarnn_ames::morphology_extractor::ProceduralLayout;
+use aarnn_ames::optimisation_engine::{self, ConstraintMode, NoSurrogate, OptimiserConfig};
+use aarnn_ames::phenotype_registry::Registry;
+use aarnn_ames::resource_estimator::{EnergyModel, estimate};
+use aarnn_ames::stimulus::{Split, SuiteSize, build_suite};
+use aarnn_ames::util::{self, CancelToken};
+use clap::{Args, Parser, Subcommand, ValueEnum};
+
+#[derive(Parser)]
+#[command(
+    name = "ames",
+    version,
+    about = "AARNN Morphoelectrical Synthesis: biological reference -> FPAA/FPGA circuits, verified on held-out stimuli"
+)]
+struct Cli {
+    #[command(subcommand)]
+    cmd: Cmd,
+}
+
+#[derive(Args, Clone)]
+struct RefArgs {
+    /// AARNN network JSON / snapshot (default: the built-in canonical neuron).
+    #[arg(long)]
+    network: Option<PathBuf>,
+    /// Hidden neuron label (default: the first hidden neuron).
+    #[arg(long)]
+    neuron: Option<String>,
+    /// Basal branches (procedural layout).
+    #[arg(long, default_value_t = 2)]
+    basal: u32,
+    /// Apical branches (procedural layout).
+    #[arg(long, default_value_t = 2)]
+    apical: u32,
+    /// Compartments per branch (procedural layout).
+    #[arg(long, default_value_t = 3)]
+    compartments: u32,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum Variant {
+    /// Digital AARNN at the engine step.
+    A,
+    /// All-analogue FPAA.
+    B,
+    /// Hybrid FPAA/FPGA.
+    C,
+    /// Hand-written reduced start point.
+    Reduced,
+    /// Ideal continuous-time version of the full structure.
+    Ideal,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum Constraint {
+    Bio,
+    Func,
+    Hw,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum Budget {
+    Small,
+    Full,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum Backend {
+    Simulated,
+    An231e04,
+}
+
+#[derive(Subcommand)]
+enum Cmd {
+    /// Extract (and print or save) the biological reference.
+    Reference {
+        #[command(flatten)]
+        r: RefArgs,
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
+    /// Score one implementation on a split.
+    Evaluate {
+        #[command(flatten)]
+        r: RefArgs,
+        #[arg(long, value_enum, default_value_t = Variant::B)]
+        variant: Variant,
+        /// Genome JSON (overrides --variant for circuit variants).
+        #[arg(long)]
+        genome: Option<PathBuf>,
+        /// Score on the held-out split instead of the training split.
+        #[arg(long)]
+        heldout: bool,
+        #[arg(long, default_value_t = 1)]
+        seed: u64,
+        #[arg(long, value_enum, default_value_t = Budget::Small)]
+        budget: Budget,
+        /// Switch off switched-capacitor non-idealities (comma list of
+        /// quantisation, mismatch, offsets, noise) to attribute errors.
+        #[arg(long, value_delimiter = ',')]
+        disable: Vec<String>,
+        /// Simulate the genome as an ideal continuous-time circuit.
+        #[arg(long)]
+        ideal: bool,
+    },
+    /// GNAT analysis inside the neuron and AMES verification of candidates.
+    Gnat {
+        #[command(flatten)]
+        r: RefArgs,
+        #[arg(long, default_value_t = 1)]
+        seed: u64,
+        #[arg(long, value_enum, default_value_t = Budget::Small)]
+        budget: Budget,
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
+    /// Resumable NSGA-II search (rerun with the same directory to resume).
+    Optimise {
+        #[command(flatten)]
+        r: RefArgs,
+        #[arg(long)]
+        checkpoint_dir: PathBuf,
+        #[arg(long, default_value_t = 16)]
+        population: usize,
+        #[arg(long, default_value_t = 10)]
+        generations: u32,
+        #[arg(long, default_value_t = 1)]
+        seed: u64,
+        #[arg(long, default_value_t = 0)]
+        threads: usize,
+        #[arg(long, default_value_t = 4)]
+        max_chips: u32,
+        #[arg(long, value_enum, default_value_t = Constraint::Bio)]
+        constraint: Constraint,
+        #[arg(long, value_enum, default_value_t = Budget::Small)]
+        budget: Budget,
+    },
+    /// Compile a variant for a backend and list manual/vendor steps.
+    Compile {
+        #[command(flatten)]
+        r: RefArgs,
+        #[arg(long, value_enum, default_value_t = Variant::B)]
+        variant: Variant,
+        #[arg(long)]
+        genome: Option<PathBuf>,
+        #[arg(long, value_enum, default_value_t = Backend::An231e04)]
+        backend: Backend,
+        #[arg(long)]
+        out: PathBuf,
+    },
+    /// Experiments.
+    Experiment {
+        #[command(subcommand)]
+        which: ExperimentCmd,
+    },
+    /// Phenotype registry.
+    Registry {
+        #[arg(long)]
+        root: PathBuf,
+        #[command(subcommand)]
+        op: RegistryOp,
+    },
+    /// Print the device resource model with the status of every figure.
+    Device,
+}
+
+#[derive(Subcommand)]
+enum ExperimentCmd {
+    /// Spec section 8: variants a-d on identical (incl. held-out) stimuli.
+    First {
+        #[command(flatten)]
+        r: RefArgs,
+        #[arg(long)]
+        out: PathBuf,
+        #[arg(long, value_enum, default_value_t = Budget::Small)]
+        budget: Budget,
+        #[arg(long, default_value_t = 1)]
+        seed: u64,
+        #[arg(long)]
+        population: Option<usize>,
+        #[arg(long)]
+        generations: Option<u32>,
+        #[arg(long, default_value_t = 0)]
+        threads: usize,
+        #[arg(long, default_value_t = 4)]
+        max_chips: u32,
+        #[arg(long)]
+        registry: Option<PathBuf>,
+        /// Skip the second (functional-equivalence) search.
+        #[arg(long)]
+        bio_only: bool,
+        /// Add a biological-constraint search with this chip budget (how
+        /// many chips does a faithful implementation need?). Full budget
+        /// defaults to 64.
+        #[arg(long)]
+        unbounded_chips: Option<u32>,
+    },
+}
+
+#[derive(Subcommand)]
+enum RegistryOp {
+    List,
+    Verify,
+    Show { id: String },
+    RebuildIndex,
+}
+
+fn reference(r: &RefArgs) -> Result<BiologicalReference> {
+    match &r.network {
+        None => canonical(&CanonicalOptions {
+            basal_branches: r.basal,
+            apical_branches: r.apical,
+            compartments_per_branch: r.compartments,
+            ..CanonicalOptions::default()
+        }),
+        Some(p) => {
+            let raw = std::fs::read(p).map_err(|e| AmesError::io(p, e))?;
+            let layout = ProceduralLayout {
+                basal_branches: r.basal,
+                apical_branches: r.apical,
+                compartments_per_branch: r.compartments,
+                basal_trunk_scale: 0.75,
+                apical_trunk_scale: 1.35,
+            };
+            let sel = match &r.neuron {
+                Some(id) => NeuronSelector::Id(id.clone()),
+                None => NeuronSelector::FirstHidden,
+            };
+            from_network_json(&raw, &sel, &layout)
+        }
+    }
+}
+
+fn genome_for(r: &BiologicalReference, v: Variant, file: &Option<PathBuf>) -> Result<Genome> {
+    if let Some(p) = file {
+        let g: Genome = util::read_json(p, 1 << 20)?;
+        g.validate(&r.spec)?;
+        return Ok(g);
+    }
+    Ok(match v {
+        Variant::B | Variant::A => Genome::all_analogue(&r.spec),
+        Variant::C => Genome::hybrid(&r.spec),
+        Variant::Reduced => reduced_seed(&r.spec),
+        Variant::Ideal => Genome::ideal(&r.spec),
+    })
+}
+
+fn size(b: Budget) -> SuiteSize {
+    match b {
+        Budget::Small => SuiteSize::Small,
+        Budget::Full => SuiteSize::Full,
+    }
+}
+
+fn print_json<T: serde::Serialize>(v: &T) -> Result<()> {
+    println!(
+        "{}",
+        serde_json::to_string_pretty(v).map_err(|e| AmesError::json("output", e))?
+    );
+    Ok(())
+}
+
+fn cancel_on_signals() -> CancelToken {
+    let c = CancelToken::new();
+    for sig in [signal_hook::consts::SIGINT, signal_hook::consts::SIGTERM] {
+        if let Err(e) = signal_hook::flag::register(sig, c.flag()) {
+            eprintln!("warning: cannot install signal handler: {e}");
+        }
+    }
+    c
+}
+
+fn reference_traces(
+    rf: &BiologicalReference,
+    suite: &aarnn_ames::stimulus::Suite,
+) -> Result<Vec<aarnn_ames::electrophysiology_model::Trace>> {
+    suite
+        .stimuli
+        .iter()
+        .map(|s| ref_sim(&rf.spec, s, &SimConfig::reference()))
+        .collect()
+}
+
+fn run(cli: Cli) -> Result<()> {
+    let device = An231e04::default();
+    match cli.cmd {
+        Cmd::Reference { r, out } => {
+            let rf = reference(&r)?;
+            match out {
+                Some(p) => util::write_json(&p, &rf)?,
+                None => print_json(&rf)?,
+            }
+        }
+        Cmd::Device => print_json(&serde_json::json!({
+            "model": device.model(),
+            "facts": device.facts(),
+            "status": "AN231E04 figures as cited; per-CAM capacitor counts ASSUMED; all AMES hardware results SIMULATED",
+        }))?,
+        Cmd::Evaluate {
+            r,
+            variant,
+            genome,
+            heldout,
+            seed,
+            budget,
+            disable,
+            ideal: ideal_flag,
+        } => {
+            let rf = reference(&r)?;
+            let split = if heldout {
+                Split::HeldOut
+            } else {
+                Split::Train
+            };
+            let suite = build_suite(&rf.spec, split, size(budget), seed)?;
+            let refs = reference_traces(&rf, &suite)?;
+            let th = AcceptanceThresholds::default();
+            let ctx = EvalContext::of(&rf.spec);
+            if matches!(variant, Variant::A) && genome.is_none() {
+                let a: Vec<_> = suite
+                    .stimuli
+                    .iter()
+                    .map(|s| ref_sim(&rf.spec, s, &SimConfig::aarnn_production()))
+                    .collect::<Result<_>>()?;
+                return print_json(&evaluate(&suite, &refs, &a, &ctx, &th)?);
+            }
+            let g = genome_for(&rf, variant, &genome)?;
+            let ideal = matches!(variant, Variant::Ideal) || ideal_flag;
+            let c = generate(
+                &rf,
+                &g,
+                &GeneratorOptions::default(),
+                (!ideal).then(|| device.model()),
+                "cli",
+            )?;
+            let mut cfg = if ideal {
+                CircuitSimConfig::ideal()
+            } else {
+                CircuitSimConfig::switched_capacitor(device.model().clone(), seed)
+            };
+            for d in &disable {
+                match d.as_str() {
+                    "quantisation" => cfg.quantisation = false,
+                    "mismatch" => cfg.mismatch = false,
+                    "offsets" => cfg.offsets = false,
+                    "noise" => cfg.noise = false,
+                    other => {
+                        return Err(AmesError::invalid(format!(
+                            "unknown non-ideality `{other}`"
+                        )));
+                    }
+                }
+            }
+            let t: Vec<_> = suite
+                .stimuli
+                .iter()
+                .map(|s| circuit_sim(&c, &rf.spec, s, &cfg))
+                .collect::<Result<_>>()?;
+            let rep = evaluate(&suite, &refs, &t, &ctx, &th)?;
+            let est = estimate(&c, &device, &EnergyModel::default(), u32::MAX);
+            print_json(&serde_json::json!({
+                "hardware_status": if ideal { "IDEAL (continuous-time, no device)" } else { "SIMULATED" },
+                "split": split, "fidelity": rep, "resources": est, "census": c.census(),
+            }))?;
+        }
+        Cmd::Gnat {
+            r,
+            seed,
+            budget,
+            out,
+        } => {
+            let rf = reference(&r)?;
+            let train = build_suite(&rf.spec, Split::Train, size(budget), seed)?;
+            let heldout = build_suite(&rf.spec, Split::HeldOut, size(budget), seed)?;
+            let tr = reference_traces(&rf, &train)?;
+            let ho = reference_traces(&rf, &heldout)?;
+            let g = gnat_analysis::analyse(
+                &rf,
+                &tr,
+                &GnatConfig {
+                    seed,
+                    ..GnatConfig::default()
+                },
+            )?;
+            let v = gnat_analysis::verify(
+                &rf,
+                &g,
+                &heldout,
+                &ho,
+                &AcceptanceThresholds::default(),
+                &device,
+            )?;
+            let doc = serde_json::json!({"analysis": g, "verdicts": v});
+            match out {
+                Some(p) => util::write_json(&p, &doc)?,
+                None => print_json(&doc)?,
+            }
+        }
+        Cmd::Optimise {
+            r,
+            checkpoint_dir,
+            population,
+            generations,
+            seed,
+            threads,
+            max_chips,
+            constraint,
+            budget,
+        } => {
+            let rf = reference(&r)?;
+            let train = build_suite(&rf.spec, Split::Train, size(budget), seed)?;
+            let train_ref = reference_traces(&rf, &train)?;
+            let energy = EnergyModel::default();
+            let opts = GeneratorOptions::default();
+            let th = AcceptanceThresholds::default();
+            let ev = CircuitEvaluator {
+                reference: &rf,
+                train: &train,
+                train_ref: &train_ref,
+                device: &device,
+                energy: &energy,
+                opts: &opts,
+                mismatch_seed: util::mix(seed, 0x0B71),
+                thresholds: &th,
+                max_chips,
+            };
+            let mut oc = OptimiserConfig::new(population, generations, seed);
+            oc.threads = threads;
+            oc.checkpoint_dir = Some(checkpoint_dir.clone());
+            oc.constraint = match constraint {
+                Constraint::Bio => ConstraintMode::Biological,
+                Constraint::Func => ConstraintMode::Functional,
+                Constraint::Hw => ConstraintMode::HardwareOnly,
+            };
+            let seeds = vec![
+                Genome::all_analogue(&rf.spec),
+                Genome::hybrid(&rf.spec),
+                reduced_seed(&rf.spec),
+            ];
+            let cancel = cancel_on_signals();
+            let res = optimisation_engine::run(
+                &oc,
+                &format!("{}:{}:{}", rf.id, train.hash, max_chips),
+                &seeds,
+                &branch_sizes(&rf.spec),
+                &ev,
+                &mut NoSurrogate,
+                &cancel,
+                |s| {
+                    eprintln!(
+                        "gen {} feasible {} best bio {:.3} best func {:.3} evals {}",
+                        s.generation,
+                        s.feasible,
+                        s.best_bio_mismatch,
+                        s.best_functional_mismatch,
+                        s.evaluations
+                    )
+                },
+            )?;
+            util::write_json(&checkpoint_dir.join("result.json"), &res)?;
+            eprintln!(
+                "archive {} points; result in {}",
+                res.archive.len(),
+                checkpoint_dir.join("result.json").display()
+            );
+        }
+        Cmd::Compile {
+            r,
+            variant,
+            genome,
+            backend,
+            out,
+        } => {
+            let rf = reference(&r)?;
+            let g = genome_for(&rf, variant, &genome)?;
+            let c = generate(
+                &rf,
+                &g,
+                &GeneratorOptions::default(),
+                Some(device.model()),
+                "compile",
+            )?;
+            let est = estimate(&c, &device, &EnergyModel::default(), u32::MAX);
+            let art = match backend {
+                Backend::Simulated => SimulatedBackend.compile(&c, &est)?,
+                Backend::An231e04 => An231e04Backend::default().compile(&c, &est)?,
+            };
+            std::fs::create_dir_all(&out).map_err(|e| AmesError::io(&out, e))?;
+            for (name, v) in &art.files {
+                util::write_json(&out.join(name), v)?;
+            }
+            util::write_json(&out.join("circuit.json"), &c)?;
+            util::write_json(&out.join("artefact.json"), &art)?;
+            eprintln!(
+                "{} chip(s), support {:?}; {} manual step(s):",
+                art.chips,
+                art.support,
+                art.manual_steps.len()
+            );
+            for s in &art.manual_steps {
+                eprintln!("  - {s}");
+            }
+        }
+        Cmd::Experiment { which } => match which {
+            ExperimentCmd::First {
+                r,
+                out,
+                budget,
+                seed,
+                population,
+                generations,
+                threads,
+                max_chips,
+                registry,
+                bio_only,
+                unbounded_chips,
+            } => {
+                let mut cfg = ExperimentConfig::small(out);
+                cfg.size = size(budget);
+                cfg.seed = seed;
+                cfg.threads = threads;
+                cfg.max_chips = max_chips;
+                cfg.registry = registry;
+                cfg.network = r.network.clone();
+                cfg.neuron = r.neuron.clone();
+                cfg.functional_search = !bio_only;
+                cfg.command = std::env::args().collect();
+                if let Budget::Full = budget {
+                    cfg.population = 32;
+                    cfg.generations = 24;
+                    cfg.robustness_seeds = 5;
+                    cfg.unbounded_chips = Some(64);
+                }
+                if unbounded_chips.is_some() {
+                    cfg.unbounded_chips = unbounded_chips;
+                }
+                if let Some(p) = population {
+                    cfg.population = p;
+                }
+                if let Some(g) = generations {
+                    cfg.generations = g;
+                }
+                let cancel = cancel_on_signals();
+                let rep = experiment::run(&cfg, &cancel, |m| eprintln!("[ames] {m}"))?;
+                for l in &rep.capacity.statement {
+                    println!("{l}");
+                }
+                println!("report: {}", cfg.out_dir.join("report.json").display());
+            }
+        },
+        Cmd::Registry { root, op } => {
+            let reg = Registry::open(root)?;
+            match op {
+                RegistryOp::List => print_json(&reg.index()?)?,
+                RegistryOp::Verify => {
+                    let v = reg.verify_all()?;
+                    let bad = v.iter().filter(|x| !x.1).count();
+                    print_json(&v)?;
+                    if bad > 0 {
+                        return Err(AmesError::Registry(format!("{bad} record(s) failed")));
+                    }
+                }
+                RegistryOp::Show { id } => print_json(&reg.get(&id)?)?,
+                RegistryOp::RebuildIndex => print_json(&reg.rebuild_index()?)?,
+            }
+        }
+    }
+    Ok(())
+}
+
+fn main() -> ExitCode {
+    match run(Cli::parse()) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(AmesError::Cancelled) => {
+            eprintln!("ames: cancelled; rerun the same command to resume from the last checkpoint");
+            ExitCode::from(130)
+        }
+        Err(e) => {
+            eprintln!("ames: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}

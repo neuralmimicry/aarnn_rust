@@ -1,0 +1,172 @@
+# AMES gap assessment: FPAA acceleration in aarnn_rust
+
+Date: 4 December 2026. Scope: the AARNN Morphoelectrical Synthesis (AMES)
+architecture (owner's proposal of 3 December 2026), measured against
+`origin/main` at `e38fd7e` and against this PR (`crates/aarnn-ames`).
+
+Status labels used throughout:
+
+- **VERIFIED**: read in a primary vendor document.
+- **SECONDARY**: from vendor slides, a distributor page or a paper.
+- **DERIVED**: arithmetic on verified numbers.
+- **ASSUMED**: no source was found. It is a placeholder that measurement must replace.
+- **SIMULATED**: produced by the AMES models, not by hardware.
+
+## 1. Headline findings
+
+1. **Before this PR, aarnn_rust had no FPAA execution path.**
+   - `src/fpaa.rs` probes for a Pi.HAT or USB transport, validates Okika manifests and `.ahf` fingerprints, runs host-side sample tests and reports requested versus effective routes.
+   - It is called only at startup, from `src/main.rs:3485` and `src/ui.rs:4576`. `src/runner.rs` has no FPAA reference at all.
+   - Every AARNN kernel runs in software. `fpaa/README.md` says so ("does not yet provide a live analog execution path").
+2. **Nothing in the repository can produce an FPAA configuration.**
+   - No `.ahf` image exists anywhere (`find fpaa -name '*.ahf'` returns nothing).
+   - The bridge's programming entry point, `aer_fabric_bridge/src/hardware/pika.rs:93` (`configure_fpaas`), is a stub that only logs.
+   - The Okika manifests describe intended analogue stages, not CAM netlists.
+3. **One physical FPAA board is in the estate but is not usable today.**
+   - The swarmhpc inventory lists `crowpi2`: a Raspberry Pi 4 with an Okika FPAA on SPI ("awaiting configuration").
+   - Read-only checks on 3 December found the bridge service failed since 13 November.
+   - The bridge is configured with mock SPI/GPIO back ends and `force_software_fallback = true`.
+   - There is no `.ahf` file and no runtime state on the board. See section 2.
+4. **The AN231E04 is a small device, and its I/O cells are the binding constraint.**
+   - It has 4 CABs, 8 general op-amps, 4 comparators, 4 SARs, 32 eight-bit capacitor banks, 1 LUT and 7 I/O cells.
+   - In the AMES first experiment, every multi-chip neuron mapping ran out of I/O cells (inter-chip analogue links, DAC/ADC crossings and event lines) before it ran out of op-amps.
+   - The bitstream for the CAB configuration banks is not public. Producing a configuration therefore needs the vendor tool (AnadigmDesigner2, now distributed by Okika).
+5. **AMES phase 1 closes the modelling gap, but not the hardware gap.**
+   - Everything is SIMULATED against a cited AN231E04 resource model.
+   - That covers: reference extraction, the multi-compartment reference model, the vendor-neutral IR, the resource model, generator, simulator, fidelity evaluator, optimiser, resource estimator, phenotype registry, GNAT analysis inside the neuron, and the first experiment.
+   - Hardware compilation stops at per-chip CAM manifests plus an explicit list of steps that need the vendor tool or manual work.
+   - Calibration and hardware-in-the-loop work only against simulated devices.
+
+## 2. Physical hardware in the estate
+
+| Item | Finding |
+|---|---|
+| Inventory | `swarmhpc/ansible/inventory/hosts.ini`: `[pi4] crowpi2 ansible_host=192.168.1.81` ("RPi4 + Okika FPAA (AARNN neuromorphic accelerator test)"); also in groups `[fpaa]` and `[aarnn_edge_devices]` ("awaiting FPAA configuration"). |
+| Platform record | `inventory/group_vars/all/platform_nodes.yml`: "CrowPi2 (Raspberry Pi 4 Model B Rev 1.4) + Okika FPAA on SPI (/dev/spidev0.*)", verified 2026-10-04. |
+| Ansible role | `roles/fpaa_bridge_host`: `fpaa_bridge_hat_type: okika-pika`, `fpaa_bridge_chip_type: AN231E04`, `fpaa_bridge_fpaa_count: 4`, `gpio/spi_backend: mock`, and an Okika program step that runs `program_01_synaptic_filter.py` when an `.ahf` exists (policy `software_fallback`). |
+| Read-only check, 3 Dec 2026 (SSH, no writes) | Host reachable; `/dev/spidev0.0` and `/dev/spidev0.1` present; no HAT EEPROM in the device tree. This is expected, because the Pi.Ka EEPROM ships unprogrammed (PIKA-QS). `aer-fabric-bridge.service` has been failed since 2026-11-13. `/etc/aer-bridge/*.toml` has `hat_type = "okika-pika"`, `chip_type = "AN231E04"`, `fpaa_count = 4`, `gpio_backend = "mock"`, `spi_backend = "mock"`, `force_software_fallback = true`. No `.ahf` and no `fpaa/runtime_state.json` under `/opt/continuum/src/aarnn_rust/fpaa`. |
+| Passive pin read (`pinctrl get`, input levels only) | GPIO23 (Pi.Ka CFGFLGb) reads high against the Pi's internal pull-down, which is consistent with the board's open-drain pull-up. GPIO24 (ACTIVATE), GPIO25 (ERRb) and GPIO26 (RESETb) read low with pull-downs. If the board is present, its chips are therefore held in reset by the floating RESETb. |
+| Conclusion | A Pi.Ka (4 x AN231E04) is **probably** attached to crowpi2, but this was **not proven**. Proof needs an active handshake: drive RESETb high, then read back ACTIVATE, ERRb and CFGFLGb. That changes hardware state, so it was not done. Nothing else in the estate (laptop USB, other inventory hosts) shows an FPAA. |
+| How to reach it | `ssh pbisaacs@192.168.1.81` (wired) or `.82` (Wi-Fi). The user is in the `spi` and `gpio` groups. The existing loader is `fpaa/okika/common/pika_loader.py` (SPI0, CE0, 32 MHz, chips chained ADDR1 = 1..4). |
+| What programming needs | A primary-configuration `.ahf` per chip, made in AnadigmDesigner2 from the AMES manifests (`ames compile --backend an231e04`). Then the loader, then bridge back ends switched from `mock` to `linux`. Measuring membrane trajectories needs an external ADC or scope on the Type-1 output cells: the Pi sees each chip only through two digital lines (IO5P/IO5N). |
+
+## 3. AN231E04 resources and limits
+
+Sources:
+
+- **DS21**: Okika AN231E04 datasheet rev 2.1 (2024), <https://cdn.shopify.com/s/files/1/0568/0260/7162/files/Okika_AN231E04DSv2.1.pdf>.
+- **DS15**: Anadigm AN231E04 datasheet rev 1.5, <https://web.archive.org/web/20241127025247/https://www.anadigm.com/_doc/ds231000-u001.pdf>. Its tables match DS21.
+- **UM**: AnadigmApex AN13x/AN23x user manual UM000231-U001d, <https://web.archive.org/web/20060502010825/http://www.anadigm.com:80/_doc/UM000231-U001.pdf>.
+- **TM1-TM4**: Okika FlexAnalog training modules, <https://cdn.shopify.com/s/files/1/0568/0260/7162/files/Okika_FlexAnalog_Training_Module_N.pdf>.
+- **AN302 / AN307 / AN309 / AN314 / AN317**: Anadigm application notes, via the Wayback Machine.
+- **AD2**: AnadigmDesigner2 user manual UM020800-U001o.
+- **HELP**: <https://help.okikadevices.com/>.
+- **PIKA-QS**: Okika Pi.Ka Python programming quick start, <https://cdn.shopify.com/s/files/1/0568/0260/7162/files/Okika_PiKa_Python_Programming_Quick_Start.pdf> and <https://github.com/okikajre/pikapy>.
+
+The same table ships in code as `An231e04::facts()` (`ames device`).
+
+| Resource / limit | Value | Status, source |
+|---|---|---|
+| CABs | 4, in a 2x2 matrix; switch fabric connects any CAB to any I/O cell | VERIFIED, DS21 p3; UM s1 |
+| Per CAB | 2 op-amps, 1 comparator, 8 programmable capacitor banks, 1 SAR (all fully differential switched-capacitor) | VERIFIED, UM s3.3 p9; DS21 p4 (chip: 15 op-amps including 7 in I/O cells, 4 comparators, 4 SARs, 32 capacitors) |
+| Capacitor resolution | 8-bit banks; ratio matching +-0.1 %, circuit accuracy about 1 % | 8-bit and matching: SECONDARY (TM2 slides 7 and 12). Unit capacitance: UNVERIFIED |
+| SAR | 8-bit, used by Multiplier and TransferFunction CAMs | VERIFIED, AN317 p1; AN314 |
+| LUT | One per chip, 256 x 8 bit, shared | VERIFIED, DS21 p3; UM s4.3.1 |
+| I/O cells | 7 in total: 2 Type 1 and 2 Type 1a (4 pins each), 2 Type 2 and 1 Type 2a (2 pins each); one chopper amplifier per chip | VERIFIED, UM s3.1-3.2; DS21 p3 and p20 |
+| How AMES counts I/O | One analogue signal per cell (Type 2 cells in bypass); two digital lines per Type 2 cell; 7 cells per chip; one output may fan out to several chips | DERIVED. Bypass analogue on Type 2 for inter-chip links: ASSUMED |
+| Clocks | ACLK 16 MHz typical, 40 MHz maximum. SYS1/SYS2 = ACLK/(1..510). Six analogue clocks = SYSx/(1..510), each with non-overlapping phases. Signals must not cross unrelated domains | VERIFIED, DS21 s1.3, s1.5.6; UM s4.2.4; TM4 slide 15 |
+| CAB clock range | 1 kHz minimum (25 C; 10 kHz at 85 C) to 8 MHz maximum, depending on the CAM. Most CAMs run at 4 MHz or less | VERIFIED, DS21 s1.5.6. The 4 MHz practice figure is SECONDARY (MDPI 2024) |
+| Bandwidth | DC-2 MHz typical; sample clock should be at least 10x the signal frequency | VERIFIED, DS21 p3; TM4 |
+| Op-amp | Offset 3 mV typical / 18 mV maximum (250 uV / 1 mV with auto-null); noise 300 nV/rtHz; swing +-2.9 V differential; UGB 18 MHz | VERIFIED, DS21 s1.5.9 |
+| Comparator | Offset 0.78 / 1.22 mV; hysteresis 0 or 10 mV; decision delay 1/2 Td + 25 ns to 3/2 Td + 25 ns | VERIFIED, DS21 s1.5.10 |
+| Supply and power | 3.3 V. 0.3 mA standby; 15 mA "small" (1 GainHold + 1 I/O S&H at 1 MHz); 42 mA "nominal"; 67/75 mA "high"; 0.25 W maximum | VERIFIED, DS21 s1.5.12 |
+| AMES power model | Idd = 4.6 mA + 5.2 mA per active op-amp (fit to the three operating points; clock dependence not separable) | DERIVED |
+| Parameter quantisation | Every coefficient is a ratio of 8-bit capacitors, so per-clock coefficients lie in [1/255, 255]. Requested values are realised to the nearest ratio (TM4 shows a 0.6 % error) | DERIVED from VERIFIED 8-bit banks; TM4 slide 9 |
+| Configuration | SPI slave (MODE=0) or self-load from SPI PROM. Primary and update configurations; shadow SRAM copied to configuration SRAM in one clock (no source says "glitch-free"). 19 banks x 32 bytes; at most 352 configuration bytes + 256 LUT bytes | VERIFIED, UM s2, s4.1, s4.3, s5; maximum payload DERIVED |
+| Reconfiguration time | Full configuration under 100 us; parameter update "a few us"; auto-null adds about 60 ms | VERIFIED, AN309 p4; AN302 |
+| Bitstream openness | Framing, device ID, addressing, bank map and CRC are public. The bit layout of the CAB banks (3-10) is **not** public. Okika "does not recommend users attempting to generate data files outside" its tool | VERIFIED, UM s5; Okika OTC24000 page |
+| Vendor tool | AnadigmDesigner2 (offered free by Okika) produces `.ahf` files and C reconfiguration code (algorithmic and state-driven APIs) | VERIFIED, AD2 s7; HELP |
+| CAM costs | GainHold = 1 op-amp. Multiplier = 1 op-amp + 1 comparator + 1 SAR (so at most 4 per chip). Arbitrary waveform = 1 op-amp + LUT + counter (at most 1 LUT-based CAM per chip) | VERIFIED, DS21 p19 note 1d/1e |
+| Capacitors per CAM | Integrator 2 + inputs, multiplier 3, LUT 2, piecewise-linear 2 | ASSUMED (documented only inside AD2 help) |
+| Pi.Ka (OTC2310K04-PIKA) | 4 x AN231E04, 16 MHz oscillator, SPI0 CE0 shared and chained by ADDR1; RESETb on GPIO26, CFGFLGb GPIO23, ACTIVATE GPIO24, ERRb GPIO25; IO5P/N of each chip go to Pi GPIOs; backbone switches only on channels 3 and 4; about US$156 | VERIFIED (PIKA-QS); price SECONDARY |
+| Published neuron mappings | Integrate-and-fire neuron in 1 CAB at an AD2-estimated 40 mW, firing up to 174 kHz at a 4 MHz clock (Serrano-Balbontin et al., Fractal Fract 8:226, 2024). FitzHugh-Nagumo on one chip at 32 +- 28 mW, Izhikevich at 57 +- 17 mW (spiking only), Hindmarsh-Rose on 2 chips (Korkmaz et al., TJEECS 24:1729, 2016) | VERIFIED papers; power figures are tool estimates |
+
+What this means for AARNN:
+
+- **Real-time slow dynamics.** At the 1 kHz minimum clock, a single 8-bit ratio realises time constants up to 255 ms. AARNN's dendritic plateau (350 ms) and homeostasis (2 s) cannot be realised by one capacitor ratio in real time. They need acceleration, a digital block or a multi-stage network.
+- **Multipliers and LUTs are scarce.** A chip has 4 multipliers or comparators and 1 LUT. Each NMDA gate or active-dendrite trigger realised as a LUT needs its own chip.
+- **Offsets dominate the soma.** Without auto-null, the 3 mV op-amp offset, scaled by the soma integrator's input coefficient, shifts rheobase. In the AMES attribution (section 6) this was the largest single source of biological error.
+
+## 4. Module-by-module gap (spec section 7)
+
+The "Before" column is `origin/main`. "Phase 1" is this PR.
+
+| AMES module | Before (file:line) | Before status | Phase 1 (this PR) | To complete |
+|---|---|---|---|---|
+| biological-reference | AARNN parameters exist as `config.rs` `AarnnBioParams` and `NetworkConfig` (`src/config.rs:2757`, `:3362`); the explorer reads topology (`crates/aarnn-explorer/src/model.rs:217`). No reference object, fidelity contract or provenance | missing | `biological_reference.rs`: canonical first-experiment neuron and extraction from network JSON. Uses the engine's own `AarnnBioParams`, `NetworkConfig` + `apply_aarnn_human_biomimicry_defaults`, `IzhikevichParams::from_preset` and `compute_delay_and_attenuation`. Validated, content-hashed, per-parameter provenance | Graded (non-spiking) cells (typed NotYetSupported today); gap junctions, STP, homeostasis and neuromodulator dynamics in the reference; multi-neuron microcircuit references |
+| morphology-extractor | Engine grows arbors (`src/morphology.rs`, `growth3d`/`morpho`), but snapshots do not persist per-neuron dendrite geometry | missing | `morphology_extractor.rs`: `MorphologySource` trait; `ProceduralLayout` (labelled procedural) implemented; `SwcMorphology` and `AarnnArborSnapshot` return typed NotYetSupported | SWC import with a lambda rule; an engine exporter for grown arbors |
+| electrophysiology-model | Point-neuron kernels: `src/neuron_kernels.rs:172` (Izhikevich, crate-private), `src/aarnn/dynamics.rs:183` (synaptic filter), `:513` (active dendrite) | partial (point neuron only) | `electrophysiology_model.rs`: multi-compartment AARNN neuron (soma, dendritic branches, E/I synapses with driving force, delays, adaptation, active dendrites). Bit-exact parity tests against the engine's synaptic-filter and active-dendrite functions at the native 1 ms step. Two configurations: converged (0.05 ms) reference and engine production step (1 ms) | Conductance-based soma option; STP and homeostasis; parity test for the Izhikevich transition (needs `neuron_kernels` made public) |
+| circuit-ir | None | missing | `circuit_ir.rs`: vendor-neutral blocks (integrator, sum, nonlinear with implementation choice, product, comparator), analogue/digital domains, event ports with host/FPGA paths, signal scaling, clocks, constraints, calibration parameters, digital interfaces. Validated | Analogue delay primitives; plasticity state blocks; multi-neuron nets |
+| fpaa-resource-model | None. `src/fpaa.rs:40` lists 7 kernel routes, not resources | missing | `fpaa_resource_model.rs`: `FpaaDevice` trait; `An231e04` with cited facts; per-block CAM costs; capacitor-ratio quantisation; clock planner over the real divider tree (2 SYS + 6 clocks); power model | Second device family (e.g. a continuous-time FPAA), measured CAM capacitor counts, temperature dependence |
+| circuit-generator | None (Okika manifests list intended stages only, `fpaa/okika/*.okika.json`) | missing | `circuit_generator.rs`: genome covering compartment lumping, Rall branch sharing, receptor merging, NMDA gate realisation, driving force, partition (analogue/digital/omit), soma realisation, time scale, signal mapping, auto-null and corrections. Variants (b) and (c) are fixed genomes | Generator for networks and connectome regions; delay-line synthesis |
+| circuit-simulator | Host sample tests only (`src/fpaa.rs:589`); SPICE/Xcos references (`fpaa/spice`, `fpaa/xcos`) | partial (offline references) | `circuit_simulator.rs`: ideal continuous-time mode and AN231E04 switched-capacitor mode (clocking, ratio quantisation, mismatch, offset, noise, rail clipping, clocked comparator delay, SAR/LUT quantisation, fixed point, DAC/ADC, event timing and amplitude quantisation). Each non-ideality class can be switched off for attribution | Op-amp finite gain and settling, kT/C noise (unit capacitance unknown), temperature |
+| hardware-compiler | `src/fpaa.rs:354` parses `.ahf` framing; `aer_fabric_bridge/src/hardware/pika.rs:93` `configure_fpaas` is a stub | missing | `hardware_compiler.rs`: `HardwareBackend` trait with `SupportLevel`. `SimulatedBackend` (full support). `An231e04Backend`: CAM selection, CAB/chip placement, clocks, per-chip Pi.Ka manifests, plus six named manual or vendor-tool steps. `bitstream()` returns `NeedsVendorTool` | `.ahf` generation is impossible without the vendor's bank layout. Possible routes: automate AD2, or obtain the bank documentation from Okika |
+| fpaa-calibration | None | missing | `fpaa_calibration.rs`: `Calibrator` trait; `SimulatedCalibrator` (offset trims from a quiet run); `HardwareCalibrator` returns NotYetSupported | Measurement path (external ADC) and per-chip calibration records in the registry |
+| hardware-in-loop | Startup verification only (`src/fpaa.rs:887`) | missing | `hardware_in_loop.rs`: `HilTarget` trait; `SimulatedHil` (labelled simulated); `PikaHil` returns NeedsVendorTool / NotYetSupported with the reasons | Event driver for Type-2 inputs, ADC capture, crowpi2 bring-up |
+| optimisation-engine | The explorer's beam search for neuron removal (`crates/aarnn-explorer/src/optimise.rs`) is single-cost-key | missing | `optimisation_engine.rs`: constrained NSGA-II over 5 objectives (E_bio, P_energy, A_area, L_latency, C_hardware) with no weighted collapse. Constraint modes (hardware-only, biological, functional). Archive. `Surrogate` hook (`NoSurrogate`). Deterministic. Checkpointed every generation with bit-exact floats. Resumes to an identical front. Cancellable | Surrogate/Bayesian model; island parallelism; distributed evaluation |
+| gnat-analysis | `crates/aarnn-explorer/src/gnat.rs:518` (`analyse`), `:646` (`calibrate`), `:611` (`participation`): network level | partial (network level) | `gnat_analysis.rs`: the explorer's GNAT code applied inside the neuron. Nodes: afferents, compartments, soma. Calibrated threshold. Candidates (lumping, branch sharing, minimum tier) are verified by AMES with separate verdicts and priced on the device | Network-level reductions from explorer runs priced on FPAA; feed verified tiers back into the explorer library |
+| fidelity-evaluator | The explorer's task suites (`tasks.rs`, `stats.rs`) are network-function only | missing | `fidelity_evaluator.rs`: coincidence factor, van Rossum distance, spike-count error, soma and dendrite RMSE, adaptation index, F-I curve, dendritic integration (synchronous and asynchronous), perturbation response. Separate biological and functional verdicts with explicit thresholds. Held-out split only for verdicts | Thresholds normalised to intrinsic reliability once noisy references or recordings exist |
+| resource-estimator | `crates/aarnn-explorer/src/pipeline.rs:981` lists "energy, silicon area, FPAA/ASIC placement" as `not_available` | missing | `resource_estimator.rs`: chip partitioning with I/O accounting, power, energy per biological second, timing, cost, instances per chip, time-multiplexing analysis (section 5 below), extrapolation | Interconnect and board-level models; measured power |
+| distributed-scheduler | The explorer has Slurm dispatch (`crates/aarnn-explorer/src/slurm.rs`) | partial (explorer only) | `distributed_scheduler.rs`: `LocalScheduler` (bounded, ordered, cancellable); `RemoteScheduler` trait; `SlurmScheduler` returns NotYetSupported | `ames worker` entry point plus reuse of the explorer's Slurm scripts or Conductor work items |
+| phenotype-registry | `crates/aarnn-explorer/src/library.rs` (explorer library) | missing for circuits | `phenotype_registry.rs`: versioned, content-addressed, immutable records with reference, circuit, hardware revision, operating conditions, calibration, resources, both verdicts, suite hashes and provenance; lock file; index rebuild; tamper detection | Signing; a shared store; registry-backed reuse in network synthesis |
+
+Engine-side FPAA material outside section 7 is unchanged by this PR:
+
+- `src/main.rs:807` (`--fpaa-*` flags)
+- `src/ui.rs:7838` (FPAA Offload panel)
+- `src/config.rs:100` (`FpaaConfig`)
+- the FPAA notes in `src/aarnn/{dynamics,plasticity,transmission}.rs`
+
+They remain the runtime route-selection surface. AMES does not touch `Runner`.
+
+## 5. Time multiplexing and capacity method
+
+| Category | AN231E04 reality | AMES phase 1 |
+|---|---|---|
+| Dedicated continuous | Straightforward: one configuration permanently represents a structure | Every first-experiment variant runs in this category |
+| Reconfigurable persistent | Parameter updates through shadow SRAM take a few us (AN309), but **state retention across an update is undocumented** (UNVERIFIED). Auto-null adds about 60 ms | `multiplex_analysis` reports the overhead and flags retention as unverified |
+| Time-multiplexed | The device has no integrator read-out or preload. State must leave and re-enter through I/O cells and external converters. Full reconfiguration takes under 100 us | `multiplex_analysis`: hardware time per structure = time_scale + swaps x (reconfiguration + capture + restore), with capture/restore parallelised over the available analogue I/O. It pays off only for accelerated circuits that tolerate one slice of interaction latency |
+
+Capacity is never "advertised CABs". AMES reports, per fidelity class:
+
+- how many reference compartments and neurons one AN231E04 represents (`instances_per_chip` for single-chip circuits, otherwise 1/chips per neuron);
+- energy per biological second (`P x time_scale` plus FPGA terms);
+- timing accuracy (held-out spike-time error plus comparator and event resolution).
+
+It counts only implementations that passed the held-out verdict of that class. `extrapolate()` scales the measured capacity to N structures and attaches caveats; it never uses a fixed device count.
+
+## 6. What the first experiment adds to the gap picture (SIMULATED)
+
+See [first-experiment.md](first-experiment.md) for numbers. In short:
+
+- The full all-analogue structure realised as an **ideal** circuit reproduces the reference, so the IR, generator and simulator are faithful.
+- The switched-capacitor device model loses fidelity mainly through op-amp offsets (no auto-null) and coefficient/SAR quantisation. Clocking alone at real time keeps it.
+- Every faithful mapping needs many chips, and the I/O cells run out first.
+
+## 7. Concrete follow-ups (beyond this PR)
+
+1. **crowpi2 bring-up.**
+   - Confirm the Pi.Ka with an active handshake (RESETb high, then read ACTIVATE, ERRb and CFGFLGb).
+   - Switch the bridge back ends from `mock` to `linux` and fix the failed service.
+   - Program the vendor sample (`4osc.ahf`), then one AMES chip manifest built in AnadigmDesigner2.
+2. **Measurement path.** Add an external ADC on the Type-1 output cells and an event driver for the Type-2 inputs with sub-10 us timing. Then implement `PikaHil` and `HardwareCalibrator`.
+3. **Replace ASSUMED figures.**
+   - CAM capacitor counts, from AD2's resource panel per CAM.
+   - Unit capacitance.
+   - Power versus clock, by measuring Idd at several clocks.
+   - FPGA energy.
+4. **Measure state retention during update configurations.** This decides whether the reconfigurable-persistent category works.
+5. **Make `neuron_kernels::izh_transition` public**, or add a public wrapper, so the reference can share the engine's exact soma transition rather than mirror it.
+6. **Extend the reference and generator to microcircuits.** Price explorer-verified network reductions on the FPAA and register them as phenotypes.
+7. **Add a surrogate model** (for example a Gaussian process on E_bio) behind the `Surrogate` hook, and remote evaluation through the explorer's Slurm path.
+8. **Add a second device family** (a continuous-time FPAA) behind `FpaaDevice`, to test whether AARNN's slow dynamics fit better without switched-capacitor clocks.

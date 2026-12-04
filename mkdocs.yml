@@ -11,3 +11,7 @@ nav:
   - Growth Workflow: growth_workflow_alignment.md
   - Operations: operations.md
   - Operator: operator.md
+  - AMES:
+      - Overview: ames/README.md
+      - FPAA gap assessment: ames/gap-assessment.md
+      - First experiment: ames/first-experiment.md

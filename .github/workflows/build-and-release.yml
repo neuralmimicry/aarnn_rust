@@ -337,6 +337,13 @@ jobs:
         if: matrix.runner_arch != 'ARM64'
         run: cargo test --locked --all-features --test '*'
 
+      - name: Run AMES crate tests
+        # crates/aarnn-ames is an offline workspace crate (not a default
+        # member), so the root test steps do not cover it. Its end-to-end
+        # first-experiment test runs at a small budget.
+        if: matrix.runner_arch != 'ARM64'
+        run: cargo test --locked -p aarnn-ames
+
       - name: Run doctests and Phase 0 fixture
         env:
           NM_DISABLE_OPENCL: "1"

@@ -7,6 +7,24 @@ name = "aarnn-aer-legacy"
 version = "0.1.0"
 
 [[package]]
+name = "aarnn-ames"
+version = "0.1.0"
+dependencies = [
+ "aarnn-explorer",
+ "aarnn_rust",
+ "clap",
+ "fastrand",
+ "hex",
+ "ndarray",
+ "serde",
+ "serde_json",
+ "sha2",
+ "signal-hook",
+ "tempfile",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "aarnn-biox6-exporter"
 version = "0.1.0"
 dependencies = [

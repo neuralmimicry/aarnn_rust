@@ -15,6 +15,9 @@ Additional hardware-offload documentation:
 - `../fpaa/README.md`: generated FPAA artifact pack for AARNN kernels
 - `../fpaa/okika/README.md`: Pi.Ka deployment flow and runtime-state verification notes
 - `../docs/aarnn_fpaa_partitioning.md`: design rationale for which AARNN kernels are realistic FPAA targets
+- `ames/README.md`: AMES (AARNN Morphoelectrical Synthesis), the offline FPAA/FPGA co-design crate `crates/aarnn-ames`
+- `ames/gap-assessment.md`: FPAA-acceleration gap assessment against the AMES architecture (AN231E04 limits, estate hardware, follow-ups)
+- `ames/first-experiment.md`: first AMES experiment, one multi-branch AARNN neuron implemented four ways (SIMULATED hardware)
 - `../docs/llm_mirror.md`: sparse LLM stimulation, real neural-output decoding, and memory controls
 
 Headless simulator operations:
