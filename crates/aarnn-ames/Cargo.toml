@@ -1,0 +1,38 @@
+# SPDX-FileCopyrightText: masterkiga
+# SPDX-License-Identifier: MIT
+#
+# Licensed under the MIT License. See LICENSE in the project root.
+[package]
+name = "aarnn-ames"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+publish = false
+description = "AARNN Morphoelectrical Synthesis (AMES): biological reference extraction, vendor-neutral analogue circuit IR, FPAA resource model, circuit synthesis/simulation, separate biological-fidelity and functional-equivalence verdicts, Pareto optimisation and a phenotype registry"
+
+[[bin]]
+name = "ames"
+path = "src/main.rs"
+
+[dependencies]
+# The engine supplies the authoritative AARNN parameter types, presets and
+# kernels (AarnnBioParams, NetworkConfig defaults, Izhikevich presets, the
+# active-dendrite kernel and the morphology-aware delay/attenuation model).
+# AMES never links into the Runner hot path: it reads network JSON and
+# snapshots offline. Features match aarnn-explorer so both share one build.
+aarnn_rust = { path = "../..", default-features = false, features = ["parallel", "growth3d", "morpho"] }
+# GNAT analysis (Graphical Neural Activity Threads) is reused from the
+# connectome explorer rather than reimplemented.
+aarnn-explorer = { path = "../aarnn-explorer" }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.10"
+hex = "0.4"
+clap = { version = "4.6", features = ["derive"] }
+thiserror = "2.0"
+fastrand = "2"
+signal-hook = "0.3"
+
+[dev-dependencies]
+tempfile = "3"
+ndarray = "0.17"

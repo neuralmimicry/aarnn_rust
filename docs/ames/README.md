@@ -1,0 +1,128 @@
+# AMES: AARNN Morphoelectrical Synthesis
+
+AMES searches for physical implementations of an AARNN structure that keep a validated biological reference. Candidate implementations mix analogue FPAA circuits, digital FPGA logic and software. AMES generates candidates, places them on device models, simulates them, scores them against the reference on stimuli the search never saw, and keeps a Pareto front of fidelity, energy, area, latency and cost.
+
+It lives in the workspace crate `crates/aarnn-ames`, which builds a library and the `ames` binary. It is not a default workspace member and is never linked into the engine. It reads AARNN network JSON and snapshots offline and writes files, so the `Runner` hot path is untouched.
+
+Related documents:
+
+- [gap-assessment.md](gap-assessment.md): what existed, what this phase adds, the AN231E04's real limits, the estate hardware and follow-ups.
+- [first-experiment.md](first-experiment.md): spec section 8, with results (SIMULATED).
+
+## Pipeline
+
+```text
+network JSON / canonical neuron
+  -> biological-reference (+ morphology-extractor)   validated, content-hashed, provenance per parameter
+  -> electrophysiology-model                          converged 0.05 ms ground truth; engine-step variant (a)
+  -> stimulus suites                                  train (search) | held-out (verdicts), disjoint
+  -> circuit-generator(genome) -> circuit-ir          vendor-neutral blocks, domains, scales, clocks
+  -> fpaa-resource-model (clock plan)                 AN231E04 first, FpaaDevice trait for others
+  -> circuit-simulator                                ideal continuous-time | switched-capacitor non-idealities
+  -> fidelity-evaluator                               biological verdict + functional verdict, separately
+  -> resource-estimator                               chips, I/O, power, energy per biological second, timing, cost
+  -> optimisation-engine (NSGA-II, 5 objectives)      checkpointed, resumable, cancellable, deterministic
+  -> hardware-compiler                                simulated (full) | AN231E04 (manifests + vendor-tool steps)
+  -> phenotype-registry                               versioned, content-addressed, provenance
+gnat-analysis: the explorer's GNAT code inside the neuron proposes simplifications; AMES verifies them.
+```
+
+## Design rules
+
+- **Two verdicts, never merged.**
+  - *Biological fidelity* requires spike timing, somatic and dendritic membrane trajectories, adaptation, the F-I curve, dendritic integration and the perturbation response all to be within tolerance on held-out stimuli.
+  - *Functional equivalence* checks only input/output spike behaviour.
+  - A circuit that passes only the functional verdict is reported as "functionally equivalent", never as biological mimicry (spec section 6).
+  - Thresholds are explicit in `AcceptanceThresholds` and recorded with every verdict.
+- **No weighted single score.**
+  - The optimiser minimises E_bio, P_energy, A_area, L_latency and C_hardware together.
+  - Fidelity is a constraint (constraint modes `biological` and `functional`), not a term to trade off.
+  - E_bio is the *worst* normalised biological error, not a weighted sum.
+- **Held-out means unseen.** The two suites use disjoint seed namespaces and different stimulus kinds:
+  - synaptic drive that is rate-modulated or correlated;
+  - unseen current amplitudes;
+  - the other branch class for dendritic integration;
+  - unseen perturbation phases.
+
+  The optimiser only ever sees the training suite. Every verdict records the suite hash.
+- **Honest hardware.**
+  - Every device number is SIMULATED unless a hardware-in-the-loop target measured it.
+  - Device facts carry a status (verified, secondary, derived, assumed).
+  - Backends declare their support level. The AN231E04 backend stops before the bitstream and lists the steps that need the vendor tool.
+- **Non-blocking and resilient.**
+  - Long searches checkpoint after every generation, with floats stored bit-exactly.
+  - A resumed search reproduces the uninterrupted front exactly.
+  - SIGINT and SIGTERM stop at the next evaluation.
+  - Evaluation threads are bounded, and inputs are bounded (compartments, synapses, stimulus length and file sizes).
+  - Errors are typed (`AmesError`). Bad input never panics.
+- **Deterministic from a seed.** Stimuli, device mismatch, noise, GNAT calibration and the search all derive their randomness from `(seed, tag)` with SplitMix, independent of thread scheduling.
+- **Reuse the engine; never copy it.**
+  - Parameters come from `AarnnBioParams`, `NetworkConfig`, the engine's biomimicry preset, `IzhikevichParams::from_preset` and `compute_delay_and_attenuation`.
+  - The reference's synaptic filter and active dendrite are tested bit-for-bit against `aarnn::dynamics` at the engine's step.
+  - GNAT analysis calls `aarnn_explorer::gnat`.
+
+## The reference model in one paragraph
+
+The soma follows the engine's Izhikevich transition:
+
+- Euler sub-steps;
+- `u` updated from the new `v`;
+- the adaptive-threshold offset subtracted from the input current;
+- absolute refractoriness.
+
+Dendrites are passive RC compartments (capacitance 1, so currents are in Izhikevich units):
+
+- The membrane time constant is a 20 ms literature default.
+- Axial coupling comes from the network's `aarnn_distance_attenuation_per_unit`.
+- AARNN's forward and back-propagation gains act at the trunk-soma junction.
+
+Each compartment carries the engine's AMPA/NMDA/GABA filter. The NMDA gate is evaluated at the local voltage, and the engine's calcium/plateau active-dendrite kernel is applied per compartment.
+
+Synaptic currents are scaled by the driving force, using AARNN's reversal potentials and normalised to the engine current at rest. This is an AMES extension: without it, current-based input drives passive dendrites to +300 mV.
+
+Delays are axonal plus bouton latency, taken from the engine's transport model.
+
+What is outside phase 1:
+
+- short-term plasticity;
+- homeostasis;
+- neuromodulator dynamics;
+- long-term plasticity;
+- gap junctions.
+
+## CLI
+
+```bash
+cargo run -p aarnn-ames --bin ames -- device                         # resource model with fact status
+cargo run -p aarnn-ames --bin ames -- reference [--network F --neuron ID]
+cargo run -p aarnn-ames --bin ames -- evaluate --variant b --heldout [--ideal] [--disable offsets,noise]
+cargo run -p aarnn-ames --bin ames -- gnat
+cargo run -p aarnn-ames --bin ames -- optimise --checkpoint-dir D --population 32 --generations 20
+cargo run -p aarnn-ames --bin ames -- compile --variant b --backend an231e04 --out D
+cargo run -p aarnn-ames --bin ames -- experiment first --budget full --out D --registry R
+cargo run -p aarnn-ames --bin ames -- registry --root R list|verify|show ID|rebuild-index
+```
+
+Heavy runs belong in a memory-capped scope, for example `systemd-run --user --scope -p MemoryMax=12G ames experiment first ...`. Rerun the same command to resume a cancelled search.
+
+## Module map
+
+| Spec module | File | Phase 1 |
+|---|---|---|
+| biological-reference | `src/biological_reference.rs` | working |
+| morphology-extractor | `src/morphology_extractor.rs` | procedural layout; SWC and arbor import scaffolded |
+| electrophysiology-model | `src/electrophysiology_model.rs` | working |
+| circuit-ir | `src/circuit_ir.rs` | working |
+| fpaa-resource-model | `src/fpaa_resource_model.rs` | AN231E04 working; trait for others |
+| circuit-generator | `src/circuit_generator.rs` | working |
+| circuit-simulator | `src/circuit_simulator.rs` | working |
+| hardware-compiler | `src/hardware_compiler.rs` | simulated backend complete; AN231E04 manifests + vendor-tool steps |
+| fpaa-calibration | `src/fpaa_calibration.rs` | simulated; hardware scaffolded |
+| hardware-in-loop | `src/hardware_in_loop.rs` | simulated; Pi.Ka scaffolded |
+| optimisation-engine | `src/optimisation_engine.rs` | working (surrogate hook empty) |
+| gnat-analysis | `src/gnat_analysis.rs` | working (compartment level) |
+| fidelity-evaluator | `src/fidelity_evaluator.rs` | working |
+| resource-estimator | `src/resource_estimator.rs` | working |
+| distributed-scheduler | `src/distributed_scheduler.rs` | local working; Slurm scaffolded |
+| phenotype-registry | `src/phenotype_registry.rs` | working |
+| first experiment | `src/experiment.rs`, `tests/first_experiment.rs` | working |

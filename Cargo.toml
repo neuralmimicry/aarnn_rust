@@ -9,7 +9,7 @@ version = "0.1.53"
 edition = "2024"
 
 [workspace]
-members = [".", "tools/xtask", "crates/aarnn-aer-legacy", "crates/aarnn-embodiment", "crates/aarnn-embodiment-ffi", "crates/aarnn-explorer", "crates/aarnn-connectome-import", "adapters/mujoco", "adapters/webots"]
+members = [".", "tools/xtask", "crates/aarnn-aer-legacy", "crates/aarnn-embodiment", "crates/aarnn-embodiment-ffi", "crates/aarnn-explorer", "crates/aarnn-connectome-import", "crates/aarnn-ames", "adapters/mujoco", "adapters/webots"]
 default-members = ["."]
 resolver = "2"
 
@@ -269,3 +269,8 @@ features = [
 [patch.crates-io]
 ibverbs-sys = { path = "third_party/ibverbs-sys" }
 mpi-sys = { path = "third_party/mpi-sys" }
+
+# AMES runs numerical searches in its tests and CLI; optimise the crate
+# itself in dev builds (dependencies keep the default profile).
+[profile.dev.package.aarnn-ames]
+opt-level = 3

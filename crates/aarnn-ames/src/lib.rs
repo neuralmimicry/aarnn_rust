@@ -1,0 +1,36 @@
+// SPDX-FileCopyrightText: masterkiga
+// SPDX-License-Identifier: MIT
+//
+// Licensed under the MIT License. See LICENSE in the project root.
+//! AMES: AARNN Morphoelectrical Synthesis.
+//!
+//! Searches for analogue (FPAA), digital (FPGA) and software
+//! implementations of an AARNN structure that keep a validated biological
+//! reference, and reports biological fidelity and functional equivalence as
+//! separate verdicts on held-out stimuli. Offline only: AMES reads network
+//! JSON and snapshots and never runs inside the engine's `Runner`.
+//!
+//! Module names follow the AMES specification (docs/ames/README.md). Every
+//! hardware number AMES produces is SIMULATED unless a hardware-in-the-loop
+//! target measured it.
+
+pub mod biological_reference;
+pub mod circuit_generator;
+pub mod circuit_ir;
+pub mod circuit_simulator;
+pub mod distributed_scheduler;
+pub mod electrophysiology_model;
+pub mod error;
+pub mod experiment;
+pub mod fidelity_evaluator;
+pub mod fpaa_calibration;
+pub mod fpaa_resource_model;
+pub mod gnat_analysis;
+pub mod hardware_compiler;
+pub mod hardware_in_loop;
+pub mod morphology_extractor;
+pub mod optimisation_engine;
+pub mod phenotype_registry;
+pub mod resource_estimator;
+pub mod stimulus;
+pub mod util;
