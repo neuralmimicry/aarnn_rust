@@ -73,6 +73,30 @@ Edit [`config/synapses.toml`](config/synapses.toml). The router uses `synapse_id
 
 For local consumers you may optionally set `kernel = "..."` (for example `synaptic_filter`, `short_term_plasticity`, `active_dendrite`, `morphology_transmission`) to select the software fallback kernel used when FPAA is unavailable.
 
+## Real Pi.Ka hardware
+
+- The board is normally owned by `pika serve` (the tool from `crates/aarnn-an231`, built
+  with `--features pika`), which holds the board lock for its whole life. The bridge asks
+  its JSON API at `hardware.pika_serve_addr` (default `127.0.0.1:7979`, `"off"` disables;
+  2 s connect/status timeout) first: FPAA detection uses its `status` (RESET_B, ERR_B and
+  ACTIVATE all high means the chips are configured and clocked), and `configure_fpaas`
+  sends `program` with the absolute path of one `.ahf` holding every chip's frame
+  (programming resets all four FPAAs; serve reads the file itself, so it must be one serve
+  accepts, and serve's error text is returned as is).
+- Only when nothing listens at that address does the bridge fall back to
+  `hardware.pika_cli = "/usr/local/bin/pika"` (`pika status` / `pika program`, which fail
+  with "busy" while serve runs). With neither, it keeps its spidev probe, which only
+  proves the device node exists.
+- **The bridge never drives an FPAA IO5 line**: by name (`FPAAn_IO5P/N`) or by the GPIO
+  offset the line resolves to (BCM 16/17, 18/19, 20/21, 12/13 for FPAA0-3, so `"16"`,
+  `"gpiochip0:16"`, `"BCM16"`, `"GPIO16"` or an `fpaa_mapping.toml` alias pointing there are
+  all refused, on any GPIO chip). On the Pi.Ka those pads are FPAA outputs in Okika's
+  designs, so pulsing them from the Pi is bus contention; such stimuli run the software
+  kernel instead, and startup logs a warning for every configured line that will be
+  refused. If a loaded configuration makes an IO5 pad an input cell, list it in
+  `hardware.fpaa_input_lines` (by name or offset; entries match by resolved offset) to
+  allow pulses.
+
 ## Hardware integration points
 
 - `src/hardware/gpio.rs`: GPIO abstraction

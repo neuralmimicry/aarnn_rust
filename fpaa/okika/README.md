@@ -29,6 +29,11 @@ The shared loader assumes:
 - GPIO pinout matching the Pi.Ka quick-start wiring
 - local 16 MHz oscillator selected by default
 - primary-configuration style transfer with CE0 held low across the byte stream
+- exclusive use of the board: it takes the same lock as `crates/aarnn-an231`
+  (`flock` on `/run/lock/aarnn-an231-pika.lock`) before touching any pin, and refuses
+  to run while another process holds it. A running `pika serve` holds it for its whole
+  life, so program through its JSON API (`{"op":"program","file":...}` on
+  `127.0.0.1:7979`) or stop the service first.
 
 ## Runtime-state handoff to Rust
 
@@ -39,9 +44,14 @@ After a successful Pi.Ka programming step, `common/pika_loader.py` writes:
 That file is consumed by the Rust startup probe so the runtime can decide whether
 the local FPAA image matches the requested AARNN kernel route.
 
-The loader now merges records per `kernel_id`, so running multiple `program_*.py`
-wrappers builds a cumulative `loaded_kernels` list instead of replacing it with the
-last programmed kernel only.
+Programming is a primary configuration: it resets all four FPAAs (RESET_B and
+ACTIVATE are shared on the Pi.Ka), so each `.ahf` must carry every chip's frame and
+the runtime state is replaced, not merged. The state is only written once ACTIVATE
+and ERR_B are both high. The loader leaves the reset, clock-enable and clock-select
+pins driven when it exits; releasing them stops the 16 MHz ACLK and resets the chips.
+
+For live parameter changes without a reset, use the Rust tool in
+`crates/aarnn-an231` (`pika update`), which sends minimal update frames.
 
 The probe checks:
 

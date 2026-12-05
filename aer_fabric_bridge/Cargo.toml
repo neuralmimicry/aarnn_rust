@@ -36,3 +36,6 @@ default = ["mock-hardware"]
 mock-hardware = []
 linux-gpio = ["dep:gpiod"]
 linux-spi = ["dep:spidev"]
+
+# Standalone crate (the role builds it outside the aarnn_rust workspace).
+[workspace]

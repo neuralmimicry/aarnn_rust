@@ -7,6 +7,7 @@ pub mod gpio;
 pub mod gpio_linux;
 pub mod gpio_mock;
 pub mod pika;
+pub mod pika_cli;
 pub mod software_kernel;
 pub mod spi;
 pub mod spi_linux;

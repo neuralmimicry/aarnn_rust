@@ -38,8 +38,18 @@ use clap::{Args, Parser, Subcommand, ValueEnum};
     about = "AARNN Morphoelectrical Synthesis: biological reference -> FPAA/FPGA circuits, verified on held-out stimuli"
 )]
 struct Cli {
+    /// Device figures: the datasheet's, or the Okika Pi.Ka host path as
+    /// measured on crowpi2 (reconfiguration costs, decoded CAMs).
+    #[arg(long, value_enum, global = true, default_value_t = DeviceProfile::Datasheet)]
+    device: DeviceProfile,
     #[command(subcommand)]
     cmd: Cmd,
+}
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
+enum DeviceProfile {
+    Datasheet,
+    PikaMeasured,
 }
 
 #[derive(Args, Clone)]
@@ -306,7 +316,10 @@ fn reference_traces(
 }
 
 fn run(cli: Cli) -> Result<()> {
-    let device = An231e04::default();
+    let device = match cli.device {
+        DeviceProfile::Datasheet => An231e04::default(),
+        DeviceProfile::PikaMeasured => An231e04::pika_measured(),
+    };
     match cli.cmd {
         Cmd::Reference { r, out } => {
             let rf = reference(&r)?;

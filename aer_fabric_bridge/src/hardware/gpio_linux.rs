@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT
 //
 // Licensed under the MIT License. See LICENSE in the project root.
-use crate::hardware::gpio::{GpioBackend, GpioEdge};
+use crate::hardware::gpio::{GpioBackend, GpioEdge, line_spec_offset};
 use async_trait::async_trait;
 use parking_lot::Mutex;
 use std::collections::HashMap;
@@ -25,7 +25,6 @@ pub struct LinuxGpioBackend {
     default_chip: String,
     #[cfg(feature = "linux-gpio")]
     consumer: String,
-    #[cfg(feature = "linux-gpio")]
     alias_map: HashMap<String, String>,
     #[cfg(feature = "linux-gpio")]
     resolved: Mutex<HashMap<String, LineBinding>>,
@@ -42,14 +41,13 @@ impl LinuxGpioBackend {
         capture_lines: Vec<String>,
     ) -> anyhow::Result<Self> {
         #[cfg(not(feature = "linux-gpio"))]
-        let _ = (&default_chip, &consumer, &alias_map, &capture_lines);
+        let _ = (&default_chip, &consumer, &capture_lines);
 
         let backend = Self {
             #[cfg(feature = "linux-gpio")]
             default_chip: normalise_chip_path(default_chip.into()),
             #[cfg(feature = "linux-gpio")]
             consumer: consumer.into(),
-            #[cfg(feature = "linux-gpio")]
             alias_map,
             #[cfg(feature = "linux-gpio")]
             resolved: Mutex::new(HashMap::new()),
@@ -62,7 +60,6 @@ impl LinuxGpioBackend {
         Ok(backend)
     }
 
-    #[cfg(feature = "linux-gpio")]
     fn normalise_line_alias<'a>(&'a self, line: &'a str) -> &'a str {
         self.alias_map.get(line).map(String::as_str).unwrap_or(line)
     }
@@ -293,6 +290,16 @@ impl GpioBackend for LinuxGpioBackend {
     async fn read_edges(&self) -> anyhow::Result<Vec<GpioEdge>> {
         let mut edges = self.edge_queue.lock();
         Ok(edges.drain(..).collect())
+    }
+
+    /// The offset `emit_pulse` would drive: the same alias and chip lookup it
+    /// uses (cached, so both agree), else the alias target's spec read alone.
+    fn line_offset(&self, line: &str) -> Option<u32> {
+        #[cfg(feature = "linux-gpio")]
+        if let Ok(binding) = self.resolve_line(line) {
+            return Some(binding.offset);
+        }
+        line_spec_offset(self.normalise_line_alias(line))
     }
 }
 
