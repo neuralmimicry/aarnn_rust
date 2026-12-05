@@ -46,6 +46,10 @@ pub enum PikaError {
         what: &'static str,
         source: std::io::Error,
     },
+    #[error(
+        "the Pi.Ka is in use by another process (pika serve?); use its JSON API on 127.0.0.1:7979"
+    )]
+    Busy,
     #[error("ERR_B stayed low after the dummy byte: ACLK is not reaching the FPAAs")]
     NoClock,
     #[error("configuration rejected: {0:?}")]
@@ -311,10 +315,31 @@ pub struct PikaBoard {
     pub gpio: Gpio,
     spi: Spi,
     spi_hz: u32,
+    /// Held for the board's lifetime: one process drives the Pi.Ka at a time.
+    _lock: std::fs::File,
+}
+
+/// Advisory lock shared by every process that opens the board.
+pub const LOCK_PATH: &str = "/run/lock/aarnn-an231-pika.lock";
+
+fn lock_board() -> Result<std::fs::File, PikaError> {
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(LOCK_PATH)
+        .map_err(io("open the board lock"))?;
+    // SAFETY: flock on an owned, open descriptor.
+    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        return Err(PikaError::Busy);
+    }
+    Ok(file)
 }
 
 impl PikaBoard {
     pub fn open(spi_hz: u32) -> Result<Self, PikaError> {
+        let lock = lock_board()?;
         let gpio = Gpio::open()?;
         let spi = Spi::open("/dev/spidev0.0", spi_hz)?;
         for pin in [pins::CFGFLG_B, pins::ACTIVATE, pins::ERR_B] {
@@ -325,7 +350,12 @@ impl PikaBoard {
             gpio.set_input(p);
             gpio.set_input(n);
         }
-        Ok(Self { gpio, spi, spi_hz })
+        Ok(Self {
+            gpio,
+            spi,
+            spi_hz,
+            _lock: lock,
+        })
     }
 
     pub fn status(&self) -> Status {

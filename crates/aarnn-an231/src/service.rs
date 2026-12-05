@@ -197,6 +197,21 @@ impl Service {
         let _ = writeln!(out, "{reply}");
     }
 
+    /// On a host with no recorded state, primary-configure `ahf` so the
+    /// board comes up configured (for example after a reboot).
+    pub fn initialise(&mut self, ahf: &Path) {
+        if self.state.is_some() {
+            return;
+        }
+        let reply = self.handle(Request::Program {
+            file: ahf.display().to_string(),
+        });
+        eprintln!(
+            "pika serve: initial configuration from {}: {reply}",
+            ahf.display()
+        );
+    }
+
     /// Serve until the process is stopped.
     pub fn run(&mut self, listen: &str, check: Duration) -> std::io::Result<()> {
         let listener = TcpListener::bind(listen)?;

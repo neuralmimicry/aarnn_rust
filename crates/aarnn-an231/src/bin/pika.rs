@@ -115,6 +115,9 @@ enum Command {
     Serve {
         #[arg(long, default_value = "127.0.0.1:7979")]
         listen: String,
+        /// Primary-configure this file at start when there is no state yet.
+        #[arg(long)]
+        initial_ahf: Option<PathBuf>,
         #[arg(long, default_value_t = 2_000)]
         check_ms: u64,
         #[arg(long, default_value_t = 4_000_000)]
@@ -445,11 +448,15 @@ fn run(cli: Cli) -> Result<(), String> {
         #[cfg(all(feature = "pika", target_os = "linux"))]
         Command::Serve {
             listen,
+            initial_ahf,
             check_ms,
             spi_hz,
         } => {
             let mut service = aarnn_an231::service::Service::new(spi_hz, &state_file)
                 .map_err(|e| e.to_string())?;
+            if let Some(ahf) = &initial_ahf {
+                service.initialise(ahf);
+            }
             service
                 .run(&listen, std::time::Duration::from_millis(check_ms))
                 .map_err(|e| e.to_string())?;
