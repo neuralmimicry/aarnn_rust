@@ -858,7 +858,21 @@ impl Orchestrator {
                             .starting_point(control.context, chosen)
                             .map(|(p, _)| p)
                     })
-                    .unwrap_or_else(|| ranges.iter().map(|r| r.default).collect());
+                    .unwrap_or_else(|| {
+                        let mut p: Vec<f64> = ranges.iter().map(|r| r.default).collect();
+                        // A silent layer gives no gradient below its waking
+                        // threshold (every weaker drive scores "silent"), so a
+                        // wake demand starts at full strength and the drive
+                        // penalty walks it down to the least that keeps the
+                        // layer healthy.
+                        if control.context.kind == crate::selection::DemandKind::Drive
+                            && let (Some(v), Some(r)) =
+                                (p.get_mut(RHYTHM_AMPLITUDE), ranges.get(RHYTHM_AMPLITUDE))
+                        {
+                            *v = r.max;
+                        }
+                        p
+                    });
                 Some(p)
             } else {
                 None
@@ -1302,6 +1316,43 @@ mod tests {
                 ..
             }
         )));
+    }
+
+    #[test]
+    fn silent_layer_is_first_driven_at_full_amplitude() {
+        let cfg = OrchestratorConfig {
+            amplitude_max: 3.5,
+            ..OrchestratorConfig::default()
+        };
+        let mut o = Orchestrator::new(cfg, quiet_board(5));
+        let mut cmds = Vec::new();
+        for tick in 0..30_000u64 {
+            o.observe(&ActivityFrame {
+                tick,
+                t_ms: tick as f64,
+                dt_ms: 1.0,
+                step_ns: None,
+                task_score: None,
+                layers: vec![LayerFrame {
+                    layer: 0,
+                    cells: 50,
+                    spikes: 0,
+                }],
+            });
+            if tick % 10 == 0 {
+                cmds.extend(o.plan(tick));
+            }
+        }
+        let first = cmds.iter().find_map(|c| match c {
+            Command::SetLayerRhythm { amplitude, .. } => Some(*amplitude),
+            _ => None,
+        });
+        let log: Vec<String> = o
+            .decisions()
+            .iter()
+            .map(|d| format!("{} {:?} {:?} {}", d.tick, d.event, d.kernel, d.reason))
+            .collect();
+        assert_eq!(first, Some(3.5), "commands: {cmds:?}\n{}", log.join("\n"));
     }
 
     #[test]

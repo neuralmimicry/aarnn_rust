@@ -4423,6 +4423,9 @@ impl App {
             Learning::Stdp
         };
         let mut runner = Runner::new(lif, stdp, net_cfg.clone(), initial_model, initial_learning);
+        if let Some(note) = crate::fpaa_link::attach_from_env(&mut runner) {
+            nm_err!("{note}");
+        }
         if let Some(json) = startup_snapshot_json.as_ref() {
             if let Err(e) = runner.import_network_json(json) {
                 nm_err!("[warn] Startup snapshot import failed: {}", e);
@@ -10064,7 +10067,11 @@ impl App {
             let stdp = net_guard.runner.stdp.clone();
             let model = net_guard.runner.neuron_model;
             let learning = net_guard.runner.learning;
+            let source = net_guard.runner.detach_layer_field_source();
             net_guard.runner = Runner::new(lif, stdp, net.clone(), model, learning);
+            if let Some(source) = source {
+                net_guard.runner.attach_layer_field_source(source);
+            }
         } else {
             net_guard.runner.apply_config(net.clone());
         }

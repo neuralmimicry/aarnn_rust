@@ -43,6 +43,7 @@ mod engine;
 mod federation;
 mod field_events;
 mod fpaa;
+mod fpaa_link;
 // The executable and library both compile the shared UI source under their own
 // crate roots. Keep its presentation and FPV modules available here as well as
 // in `lib.rs` so desktop UI types resolve in the example launcher build.
@@ -4090,6 +4091,9 @@ fn run_continuous(
     aer_cfg: Option<AerIoConfig>,
 ) -> anyhow::Result<()> {
     let mut runner = Runner::new(lif, stdp, net_cfg, neuron_model, learning);
+    if let Some(note) = crate::fpaa_link::attach_from_env(&mut runner) {
+        eprintln!("{note}");
+    }
     let mut rng = StdRng::seed_from_u64(seed);
     let mut aer_link = aer_cfg.and_then(|cfg| AerLink::bind(cfg).ok());
 
