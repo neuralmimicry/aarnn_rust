@@ -32,6 +32,27 @@ use thiserror::Error;
 
 /// CAB clock of Okika's designs on a Pi.Ka (16 MHz ACLK divided by 4).
 pub const DEFAULT_CAB_CLOCK_HZ: f64 = 4_000_000.0;
+/// The Pi.Ka's on-board ACLK.
+pub const PIKA_ACLK_HZ: f64 = 16_000_000.0;
+
+/// Clock0 divider: bank 00 byte 7 holds the divisor / 2 (02 -> ACLK / 4).
+/// Mapped on hardware 5 Dec 2026: 01/02/04/08 gave 158.5/80.2/39.7/20.1 kHz
+/// from Okika's 80 kHz oscillator. Writes must use WRITE_DATA_CLK.
+pub const CLOCK0_BANK: u8 = 0x00;
+pub const CLOCK0_BYTE: u8 = 7;
+
+/// CAB clock produced by a Clock0 code.
+pub fn clock0_hz(aclk_hz: f64, code: u8) -> f64 {
+    aclk_hz / (2.0 * f64::from(code.max(1)))
+}
+
+/// Clock0 code that puts `target_hz` near the oscillator's accurate ratio
+/// (2 pi f / f_cab about 0.12, as in Okika's 80 kHz design): large enough
+/// codes for resolution, small enough sampled-data error.
+pub fn choose_clock0_code(target_hz: f64, aclk_hz: f64) -> u8 {
+    let ideal = aclk_hz * 0.12 / (2.0 * std::f64::consts::TAU * target_hz);
+    ideal.round().clamp(1.0, 255.0) as u8
+}
 
 #[derive(Debug, Error, PartialEq)]
 pub enum CamError {
@@ -243,6 +264,28 @@ mod tests {
                 within * 10 >= errors.len() * 9,
                 "byte {byte}: {within}/{} within 5 %",
                 errors.len()
+            );
+        }
+    }
+
+    #[test]
+    fn clock0_choice_matches_okika_and_scales_down() {
+        assert_eq!(
+            choose_clock0_code(80_000.0, PIKA_ACLK_HZ),
+            2,
+            "Okika's 80 kHz design runs Clock0 at ACLK/4"
+        );
+        assert_eq!(clock0_hz(PIKA_ACLK_HZ, 2), DEFAULT_CAB_CLOCK_HZ);
+        for target in [500.0, 5_000.0, 50_000.0, 300_000.0] {
+            let code = choose_clock0_code(target, PIKA_ACLK_HZ);
+            let f_cab = clock0_hz(PIKA_ACLK_HZ, code);
+            let osc = SineOscillator::synthesize(target, f_cab).unwrap();
+            let err = (osc.predict_hz(f_cab) - target).abs() / target;
+            assert!(err < 0.002, "{target}: clock code {code}, {osc:?}");
+            let (c3, c6) = osc.coupling();
+            assert!(
+                c3.min(c6) >= 20 || code == 1,
+                "{target}: couplings {c3}/{c6} stay well resolved"
             );
         }
     }

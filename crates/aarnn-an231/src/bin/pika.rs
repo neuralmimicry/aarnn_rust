@@ -93,12 +93,37 @@ enum Command {
         /// Retune even if the CAB does not look like a sine oscillator.
         #[arg(long)]
         force: bool,
+        /// Also choose Clock0 (bank 00 byte 7) for the target. Clock0 may be
+        /// shared by other CAMs on the chip, so this must be explicit.
+        #[arg(long)]
+        allow_clock: bool,
         /// Measure-and-correct passes (1 = open loop).
         #[arg(long, default_value_t = 3)]
         passes: usize,
         /// Stop correcting once within this fraction of the target.
         #[arg(long, default_value_t = 0.001)]
         tolerance: f64,
+        #[arg(long, default_value_t = 4_000_000)]
+        spi_hz: u32,
+    },
+    /// Write one byte of one chip with a live update. CAB banks (03-0A) are
+    /// allowed; bank 00 (clocks/power) needs --experimental; IO and routing
+    /// banks (01, 02) are refused (output contention can damage hardware).
+    #[cfg(all(feature = "pika", target_os = "linux"))]
+    Poke {
+        #[arg(long)]
+        chip: usize,
+        #[arg(long)]
+        bank: u8,
+        #[arg(long)]
+        byte: u8,
+        #[arg(long, value_parser = parse_byte)]
+        value: u8,
+        /// Use WRITE_DATA_CLK so new clock dividers take effect.
+        #[arg(long)]
+        clk: bool,
+        #[arg(long)]
+        experimental: bool,
         #[arg(long, default_value_t = 4_000_000)]
         spi_hz: u32,
     },
@@ -124,6 +149,15 @@ enum Command {
         #[arg(long, default_value_t = 4_000_000)]
         spi_hz: u32,
     },
+}
+
+fn parse_byte(s: &str) -> Result<u8, String> {
+    let s = s.trim();
+    let parsed = match s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
+        Some(hex) => u8::from_str_radix(hex, 16),
+        None => s.parse::<u8>(),
+    };
+    parsed.map_err(|e| format!("{s}: {e}"))
 }
 
 fn load(file: &Path) -> Result<(ConfigStream, Vec<u8>), String> {
@@ -334,6 +368,7 @@ fn run(cli: Cli) -> Result<(), String> {
             cab,
             cab_clock,
             force,
+            allow_clock,
             passes,
             tolerance,
             spi_hz,
@@ -358,15 +393,44 @@ fn run(cli: Cli) -> Result<(), String> {
             let pin = pins::IO5.get(chip).ok_or("chip out of range")?.0;
             // Closed loop: synthesise for an aim point, send it live, measure,
             // and move the aim point by the observed ratio.
+            use aarnn_an231::cam::{
+                CLOCK0_BANK, CLOCK0_BYTE, PIKA_ACLK_HZ, choose_clock0_code, clock0_hz,
+            };
+            use aarnn_an231::config::Control;
+            let clock_code = allow_clock.then(|| choose_clock0_code(freq, PIKA_ACLK_HZ));
+            let f_cab = clock_code
+                .map(|c| clock0_hz(PIKA_ACLK_HZ, c))
+                .unwrap_or(cab_clock);
             let mut aim = freq;
             for pass in 1..=passes.max(1) {
-                let osc = SineOscillator::synthesize(aim, cab_clock).map_err(|e| e.to_string())?;
+                let osc = SineOscillator::synthesize(aim, f_cab).map_err(|e| e.to_string())?;
                 let mut target = state.image(chip).map_err(|e| e.to_string())?;
+                let clock_changes = match clock_code {
+                    Some(code) => {
+                        let changes = target.get(CLOCK0_BANK, CLOCK0_BYTE) != Some(code);
+                        target
+                            .set(CLOCK0_BANK, CLOCK0_BYTE, code)
+                            .map_err(|e| e.to_string())?;
+                        changes
+                    }
+                    None => false,
+                };
                 target
                     .apply_blocks(&[osc.block(cab).map_err(|e| e.to_string())?])
                     .map_err(|e| e.to_string())?;
+                let control = Control(
+                    Control::END_EXECUTE
+                        | if clock_changes {
+                            Control::WRITE_DATA_CLK
+                        } else {
+                            Control::WRITE_DATA
+                        },
+                );
                 let mut sent = 0;
-                if let Some(plan) = state.plan(chip, &target).map_err(|e| e.to_string())? {
+                if let Some(plan) = state
+                    .plan_with(chip, &target, control)
+                    .map_err(|e| e.to_string())?
+                {
                     let status = board
                         .write_stream(&plan.stream)
                         .map_err(|e| e.to_string())?;
@@ -377,12 +441,20 @@ fn run(cli: Cli) -> Result<(), String> {
                     state.save(&state_file).map_err(|e| e.to_string())?;
                     sent = plan.stream.len();
                 }
-                std::thread::sleep(std::time::Duration::from_millis(50));
-                let est = board.measure_io5(40, 20_000, 3);
+                // A clock change re-settles the CAB (auto-null) before the
+                // output is stable.
+                std::thread::sleep(std::time::Duration::from_millis(if clock_changes {
+                    600
+                } else {
+                    50
+                }));
+                let chunk = ((14.0e6 * 8.0 / freq) as usize).clamp(20_000, 2_000_000);
+                let est = board.measure_io5(if chunk > 200_000 { 8 } else { 40 }, chunk, 3);
                 let measured = est.iter().find(|e| e.pin == pin).ok_or("pin")?.freq_hz;
                 let error = (measured - freq) / freq;
                 println!(
-                    "pass {pass}: chip {chip} CAB{cab} aim {aim:.0} Hz, codes {:02X?} ({sent}-byte update), measured {measured:.0} Hz ({:+.2} % vs {freq:.0})",
+                    "pass {pass}: chip {chip} CAB{cab} clock {:.0} Hz, aim {aim:.0} Hz, codes {:02X?} ({sent}-byte update), measured {measured:.0} Hz ({:+.2} % vs {freq:.0})",
+                    f_cab,
                     osc.caps,
                     error * 100.0
                 );
@@ -391,6 +463,62 @@ fn run(cli: Cli) -> Result<(), String> {
                 }
                 aim *= freq / measured;
             }
+        }
+        #[cfg(all(feature = "pika", target_os = "linux"))]
+        Command::Poke {
+            chip,
+            bank,
+            byte,
+            value,
+            clk,
+            experimental,
+            spi_hz,
+        } => {
+            use aarnn_an231::config::Control;
+            let allowed = match bank {
+                0x03..=0x0A => byte < 32,
+                0x00 => experimental && (4..=17).contains(&byte),
+                _ => false,
+            };
+            if !allowed {
+                return Err(format!(
+                    "refusing bank {bank:02X} byte {byte}: CAB banks 03-0A, or bank 00 bytes 4-17 with --experimental"
+                ));
+            }
+            let mut state = BoardState::load(&state_file)
+                .map_err(|e| format!("{}: {e}", state_file.display()))?;
+            let mut target = state.image(chip).map_err(|e| e.to_string())?;
+            let before = target.get(bank, byte);
+            target.set(bank, byte, value).map_err(|e| e.to_string())?;
+            let control = Control(
+                Control::END_EXECUTE
+                    | if clk {
+                        Control::WRITE_DATA_CLK
+                    } else {
+                        Control::WRITE_DATA
+                    },
+            );
+            let Some(plan) = state
+                .plan_with(chip, &target, control)
+                .map_err(|e| e.to_string())?
+            else {
+                println!("chip {chip} bank {bank:02X} byte {byte} already {value:02X}");
+                return Ok(());
+            };
+            let board = aarnn_an231::pika::PikaBoard::open(spi_hz).map_err(|e| e.to_string())?;
+            let status = board
+                .write_stream(&plan.stream)
+                .map_err(|e| e.to_string())?;
+            if !(status.err_b && status.activate) {
+                return Err(format!("update rejected, state unchanged: {status:?}"));
+            }
+            state.commit(&plan).map_err(|e| e.to_string())?;
+            state.save(&state_file).map_err(|e| e.to_string())?;
+            println!(
+                "chip {chip} bank {bank:02X} byte {byte}: {before:02X?} -> {value:02X} (control {:02X}, {} bytes) status {status:?}",
+                control.0,
+                plan.stream.len()
+            );
         }
         #[cfg(all(feature = "pika", target_os = "linux"))]
         Command::Sweep {

@@ -79,6 +79,17 @@ impl BoardState {
         chip: usize,
         target: &ConfigImage,
     ) -> Result<Option<UpdatePlan>, ConfigError> {
+        self.plan_with(chip, target, Control(Control::END_EXECUTE))
+    }
+
+    /// As `plan`, with an explicit CONTROL byte (for example
+    /// END_EXECUTE | WRITE_DATA_CLK when clock dividers change).
+    pub fn plan_with(
+        &self,
+        chip: usize,
+        target: &ConfigImage,
+        control: Control,
+    ) -> Result<Option<UpdatePlan>, ConfigError> {
         let current = self.image(chip)?;
         let blocks = current.diff(target);
         if blocks.is_empty() {
@@ -93,7 +104,7 @@ impl BoardState {
             header: Header::Update {
                 addr: self.chips[chip].addr,
             },
-            control: Control(Control::END_EXECUTE),
+            control,
             blocks,
         };
         let stream = frame.to_update_stream()?;
