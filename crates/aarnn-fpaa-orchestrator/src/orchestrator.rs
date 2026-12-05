@@ -12,8 +12,10 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
-use crate::board::{BoardError, FpaaBoard, FpaaSlot};
-use crate::catalogue::{Catalogue, KernelId, RHYTHM_AMPLITUDE, RHYTHM_LOG2_RATIO, RHYTHM_PHASE};
+use crate::board::{BoardError, BoardLink, FpaaBoard, FpaaSlot};
+use crate::catalogue::{
+    Catalogue, HardwareShare, KernelId, RHYTHM_AMPLITUDE, RHYTHM_LOG2_RATIO, RHYTHM_PHASE,
+};
 use crate::evolution::{
     EliteArchive, EsConfig, EsState, Fitness, Judgement, Lineage, LineageEntry,
 };
@@ -281,6 +283,29 @@ struct LayerControl {
     last_measure_tick: u64,
     first_fitness: Option<f64>,
     evaluations: u64,
+    /// The layer wants the FPAA rhythm (its demand is in the FPAA's reach)
+    /// but no oscillator could serve it: none free, the board unusable, a
+    /// lease refused, or a hardware failure. Not set when selection simply
+    /// preferred software.
+    fpaa_miss: bool,
+}
+
+/// What this node's network wants from FPAAs right now: the body of a
+/// demand report (`crate::demand`), and the source of the hardware share
+/// of each kernel function.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct DemandSnapshot {
+    pub tick: u64,
+    pub layers_total: u32,
+    pub layers_fpaa_served: u32,
+    pub layers_wanting_fpaa_unserved: u32,
+    /// Hardware kernel -> layer instances wanting it (served or not).
+    pub kernels_wanted: BTreeMap<String, u32>,
+    /// Hardware kernel -> instances served by hardware out of all instances
+    /// of its function on this node.
+    pub hardware_share: BTreeMap<String, HardwareShare>,
+    /// The boards behind the orchestrator's board, with round trips.
+    pub links: Vec<BoardLink>,
 }
 
 /// Per-layer summary for reports.
@@ -490,6 +515,9 @@ impl Orchestrator {
             self.board_usable = usable.clone();
             self.catalogue.set_fpaa_available(usable.clone());
         }
+        // After the status call: a pool discovers and numbers its boards
+        // there.
+        self.refresh_inventory();
         if self.board_usable.is_err() {
             // Move every hardware rhythm to software.
             let fpaa_layers: Vec<u32> = self
@@ -505,11 +533,127 @@ impl Orchestrator {
         }
     }
 
+    /// Take in the board's offered slots when they changed (a pool's boards
+    /// joined, left or were re-ranked). Layers whose slot is gone move to
+    /// software; a change of the slot set is recorded.
+    fn refresh_inventory(&mut self) {
+        let Some(offers) = self.board.inventory() else {
+            return;
+        };
+        let before: Vec<FpaaSlot> = self.slots.slots().to_vec();
+        let displaced = self.slots.update(&offers);
+        let after: Vec<FpaaSlot> = self.slots.slots().to_vec();
+        if before == after {
+            return;
+        }
+        let mut boards: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+        for slot in &after {
+            // Ranks follow measured round trips, so they stay out of the
+            // log (the decisions must not depend on network jitter).
+            let key = match self.board.locate(slot.chip) {
+                Some(l) => format!("{} on {}", l.board_id, l.host),
+                None => self.board.describe(),
+            };
+            boards.entry(key).or_default().push(slot.chip);
+        }
+        let map: Vec<String> = boards
+            .iter()
+            .map(|(board, chips)| format!("chips {chips:?}: {board}"))
+            .collect();
+        let mut d = Decision::new(
+            self.now,
+            u32::MAX,
+            DecisionEvent::Board,
+            format!(
+                "inventory: {} slots ({} before); {}",
+                after.len(),
+                before.len(),
+                if map.is_empty() {
+                    "none".to_string()
+                } else {
+                    map.join("; ")
+                }
+            ),
+        );
+        d.kernel = Some(KernelId::FpaaRhythm);
+        self.record(d);
+        for layer in displaced {
+            self.fallback_to_software(layer, "its FPAA board left the pool");
+        }
+    }
+
+    /// Free the layer's FPAA slot, and tell the board (a remote board gives
+    /// its lease back).
+    fn release_slot(&mut self, layer: u32) {
+        if let Some(slot) = self.slots.slot_of(layer) {
+            self.slots.release(layer);
+            self.board.release(slot);
+        }
+    }
+
+    /// Back a chip off after a failed write or measurement; the slots on it
+    /// are freed (and their leases given back).
+    fn fail_chip(&mut self, chip: usize) {
+        let owners = self.slots.owners_on_chip(chip);
+        self.slots
+            .fail_chip(chip, self.now, self.ticks(self.cfg.chip_backoff_ms));
+        for (slot, _) in owners {
+            self.board.release(slot);
+        }
+    }
+
+    /// Ticks a measurement `age_ms` old spans.
+    fn age_ticks(&self, age_ms: f64) -> u64 {
+        if age_ms > 0.0 && age_ms.is_finite() && self.dt_ms > 0.0 {
+            (age_ms / self.dt_ms).ceil() as u64
+        } else {
+            0
+        }
+    }
+
+    /// The layer wants the FPAA rhythm: something to drive, inside the
+    /// FPAA's reach.
+    fn fpaa_eligible(&self, demand: &Demand) -> bool {
+        let (lo, hi) = self.cfg.fpaa_reach_hz;
+        demand.kind != DemandKind::Calm && demand.base_hz >= lo && demand.base_hz <= hi
+    }
+
+    /// What the network wants from FPAAs now (see [`DemandSnapshot`]).
+    pub fn demand_snapshot(&self) -> DemandSnapshot {
+        let mut served = 0u32;
+        let mut unserved = 0u32;
+        let mut software_rhythm = 0u32;
+        for c in self.layers.values() {
+            match c.kernel {
+                KernelId::FpaaRhythm if c.slot.is_some() => served += 1,
+                KernelId::SoftwareRhythm => software_rhythm += 1,
+                _ => {}
+            }
+            if c.fpaa_miss && c.kernel != KernelId::FpaaRhythm && self.fpaa_eligible(&c.demand) {
+                unserved += 1;
+            }
+        }
+        let fpaa = KernelId::FpaaRhythm.id().to_string();
+        let mut kernels_wanted = BTreeMap::new();
+        kernels_wanted.insert(fpaa.clone(), served + unserved);
+        let mut hardware_share = BTreeMap::new();
+        hardware_share.insert(fpaa, HardwareShare::new(served, served + software_rhythm));
+        DemandSnapshot {
+            tick: self.now,
+            layers_total: self.layers.len() as u32,
+            layers_fpaa_served: served,
+            layers_wanting_fpaa_unserved: unserved,
+            kernels_wanted,
+            hardware_share,
+            links: self.board.links(),
+        }
+    }
+
     fn retire(&mut self, layer: u32) -> Option<Command> {
         self.telemetry.remove(&layer);
         self.last_seen.remove(&layer);
+        self.release_slot(layer);
         let control = self.layers.remove(&layer)?;
-        self.slots.release(layer);
         let cmd = control.active.map(|_| Command::ClearLayerRhythm {
             layer,
             effective_tick: self.now + self.cfg.latency_margin_ticks,
@@ -581,6 +725,7 @@ impl Orchestrator {
                 last_measure_tick: self.now,
                 first_fitness: None,
                 evaluations: 0,
+                fpaa_miss: false,
             },
         );
         self.reselect(layer, "first selection")
@@ -873,6 +1018,20 @@ impl Orchestrator {
         };
         let sel = selection::select(&input, &mut self.rng);
         let chosen = sel.chosen;
+        // FPAA wanted but not servable for capacity or availability (not
+        // because selection preferred software).
+        let fpaa_rejected = sel.candidates.iter().any(|c| {
+            c.kernel == KernelId::FpaaRhythm
+                && matches!(c.verdict, selection::Verdict::Rejected { .. })
+        });
+        let fpaa_down = !self
+            .catalogue
+            .get(KernelId::FpaaRhythm)
+            .is_some_and(|k| k.status.available());
+        let no_slot =
+            self.slots.slot_of(layer).is_none() && self.slots.free_slot(self.now).is_none();
+        let capacity_miss =
+            self.fpaa_eligible(&control.demand) && fpaa_rejected && (fpaa_down || no_slot);
         let mut d = Decision::new(self.now, layer, DecisionEvent::Select, why);
         d.demand = Some(control.demand);
         d.context = Some(control.context);
@@ -884,11 +1043,12 @@ impl Orchestrator {
         if same {
             if let Some(c) = self.layers.get_mut(&layer) {
                 c.evals_since_select = 0;
+                c.fpaa_miss = capacity_miss && c.kernel != KernelId::FpaaRhythm;
             }
         } else {
             // Release hardware the layer no longer needs.
             if control.kernel == KernelId::FpaaRhythm && chosen != KernelId::FpaaRhythm {
-                self.slots.release(layer);
+                self.release_slot(layer);
             }
             let start = if chosen.is_rhythm() {
                 let ranges = self
@@ -924,12 +1084,19 @@ impl Orchestrator {
             } else {
                 None
             };
+            let old_slot = self.slots.slot_of(layer);
             let slot = if chosen == KernelId::FpaaRhythm {
                 sel.slot.filter(|s| self.slots.assign(*s, layer, self.now))
             } else {
                 None
             };
-            let chosen = if chosen == KernelId::FpaaRhythm && slot.is_none() {
+            if let (Some(old), Some(new)) = (old_slot, slot)
+                && old != new
+            {
+                self.board.release(old);
+            }
+            let assign_failed = chosen == KernelId::FpaaRhythm && slot.is_none();
+            let chosen = if assign_failed {
                 KernelId::SoftwareRhythm
             } else {
                 chosen
@@ -938,6 +1105,7 @@ impl Orchestrator {
                 c.kernel = chosen;
                 c.slot = slot;
                 c.evals_since_select = 0;
+                c.fpaa_miss = chosen != KernelId::FpaaRhythm && (capacity_miss || assign_failed);
                 c.es = start.clone().map(|p| {
                     // Keep the step size when only the substrate changes.
                     let mut es = EsState::new(p, &self.cfg.es);
@@ -1016,16 +1184,17 @@ impl Orchestrator {
         let requested = self.target_hz(&control, params);
         let effective_tick = self.now + self.cfg.latency_margin_ticks;
         let mut config = None;
+        let mut age_ms = 0.0;
         let source = if control.kernel == KernelId::FpaaRhythm {
             let slot = control.slot?;
             match self.fpaa_write_and_measure(slot, requested) {
-                Ok((src, cab_config)) => {
+                Ok((src, cab_config, age)) => {
                     config = cab_config;
+                    age_ms = age;
                     src
                 }
                 Err(e) => {
-                    self.slots
-                        .fail_chip(slot.chip, self.now, self.ticks(self.cfg.chip_backoff_ms));
+                    self.fail_chip(slot.chip);
                     self.fallback_to_software(layer, &e.to_string());
                     return self.command_rhythm(layer, params);
                 }
@@ -1055,8 +1224,9 @@ impl Orchestrator {
             phase_rad: params[RHYTHM_PHASE],
             source,
             effective_tick,
-            // The measurement was taken at logical tick `now`.
-            staleness_ticks: effective_tick - self.now,
+            // The measurement was taken at logical tick `now`, and a remote
+            // one was already `age_ms` old when it arrived.
+            staleness_ticks: effective_tick - self.now + self.age_ticks(age_ms),
         })
     }
 
@@ -1064,7 +1234,7 @@ impl Orchestrator {
         &mut self,
         slot: FpaaSlot,
         hz: f64,
-    ) -> Result<(RhythmSource, Option<crate::board::CabConfig>), BoardError> {
+    ) -> Result<(RhythmSource, Option<crate::board::CabConfig>, f64), BoardError> {
         self.board
             .prepare(slot, self.cfg.fpaa_band_hz.0, self.cfg.fpaa_band_hz.1)?;
         let applied = self.board.set_rhythm(slot, hz)?;
@@ -1079,6 +1249,7 @@ impl Orchestrator {
                 uncertainty_hz: m.uncertainty_hz,
             },
             applied.config,
+            m.age_ms,
         ))
     }
 
@@ -1136,7 +1307,18 @@ impl Orchestrator {
                 .map(|es| es.parent.clone())
                 .unwrap_or_default();
         self.best_logged.insert(context, reward);
-        let id = crate::circuit::config_id(chip, cab, &config);
+        // A pool numbers chips across boards: the record names the board
+        // and that board's own chip, so it can be rebuilt there.
+        let location = self.board.locate(chip);
+        let local_chip = location.as_ref().map_or(chip, |l| l.local_chip);
+        let id = match &location {
+            Some(l) => format!(
+                "{}-{}",
+                circuit::id_safe(&l.board_id),
+                crate::circuit::config_id(local_chip, cab, &config)
+            ),
+            None => crate::circuit::config_id(chip, cab, &config),
+        };
         if self.best_logged_id.get(&context) == Some(&id) {
             // The same circuit scoring higher (the network adapted around
             // it) raises the bar; only a different circuit is a new record.
@@ -1152,10 +1334,17 @@ impl Orchestrator {
             .ok()
             .and_then(|v| v.as_str().map(str::to_string))
             .unwrap_or_else(|| "fpaa_rhythm".into());
-        let hardware = self.board.is_hardware();
+        let hardware = location
+            .as_ref()
+            .map_or_else(|| self.board.is_hardware(), |l| l.hardware);
+        let on_board = location
+            .as_ref()
+            .map(|l| format!(" on board {} ({})", l.board_id, l.host))
+            .unwrap_or_default();
+        let chip = local_chip;
         let f_cab = config.f_cab_hz;
         let title = format!(
-            "{measured_hz:.4} Hz quadrature sine oscillator, AN231E04 chip {chip} CAB {cab}, \
+            "{measured_hz:.4} Hz quadrature sine oscillator, AN231E04 chip {chip} CAB {cab}{on_board}, \
              for AARNN layer {layer} ({demand_name})"
         );
         let spice = f_cab.and_then(|f| circuit::oscillator_circuit(&config, f, &title));
@@ -1190,11 +1379,22 @@ impl Orchestrator {
             } else {
                 circuit::Substrate::FpaaSimulated
             },
-            board: self.board.describe(),
+            board: location
+                .as_ref()
+                .map_or_else(|| self.board.describe(), |l| l.description.clone()),
             logged_unix_s: 0.0,
             title,
             description,
-            fpaa: circuit::reproduction(chip, cab, &config, self.last_primary.clone()),
+            fpaa: {
+                let primary = location
+                    .as_ref()
+                    .and_then(|l| l.primary.clone())
+                    .or_else(|| self.last_primary.clone());
+                let mut r = circuit::reproduction(chip, cab, &config, primary);
+                r.board_id = location.as_ref().map(|l| l.board_id.clone());
+                r.host = location.as_ref().map(|l| l.host.clone());
+                r
+            },
             behaviour: circuit::Behaviour {
                 requested_hz,
                 predicted_hz: f_cab.and_then(|f| circuit::predicted_hz(&config.caps, f)),
@@ -1253,7 +1453,7 @@ impl Orchestrator {
     }
 
     fn fallback_to_software(&mut self, layer: u32, reason: &str) {
-        self.slots.release(layer);
+        self.release_slot(layer);
         if let Some(c) = self.layers.get_mut(&layer) {
             if c.kernel != KernelId::FpaaRhythm {
                 return;
@@ -1261,6 +1461,7 @@ impl Orchestrator {
             c.kernel = KernelId::SoftwareRhythm;
             c.slot = None;
             c.evals_since_select = 0;
+            c.fpaa_miss = true;
         }
         let mut d = Decision::new(
             self.now,
@@ -1293,8 +1494,7 @@ impl Orchestrator {
         let m = match self.board.measure(chip, active.requested_hz) {
             Ok(m) => m,
             Err(e) => {
-                self.slots
-                    .fail_chip(chip, self.now, self.ticks(self.cfg.chip_backoff_ms));
+                self.fail_chip(chip);
                 self.fallback_to_software(layer, &e.to_string());
                 let params = control.es.as_ref()?.parent.clone();
                 return self.command_rhythm(layer, &params);
@@ -1331,7 +1531,7 @@ impl Orchestrator {
             phase_rad: params[RHYTHM_PHASE],
             source,
             effective_tick,
-            staleness_ticks: effective_tick - self.now,
+            staleness_ticks: effective_tick - self.now + self.age_ticks(m.age_ms),
         };
         let mut d = Decision::new(
             self.now,

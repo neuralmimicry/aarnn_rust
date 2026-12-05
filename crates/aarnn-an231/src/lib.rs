@@ -16,6 +16,9 @@
 //! - [`manager`]: the host's record of what every chip holds (there is no
 //!   readback) and the minimal update frame to a target image.
 //! - [`measure`]: frequency estimates from sampled IO5 levels.
+//! - [`routing`]: decoded clocks, CAB layouts and their input selects, the
+//!   IO5 output selector, the LUT, and models of the bilinear filter, gain
+//!   and biquad CAMs (docs/an231/routing.md).
 //! - `pika` (feature `pika`, Linux): GPIO/SPI access to a Pi.Ka HAT.
 //! - `control` and `service` (feature `pika`): checked live updates,
 //!   closed-loop CAM tuning, self-healing, and `pika serve`.
@@ -30,5 +33,6 @@ pub mod manager;
 pub mod measure;
 #[cfg(all(feature = "pika", target_os = "linux"))]
 pub mod pika;
+pub mod routing;
 #[cfg(all(feature = "pika", target_os = "linux"))]
 pub mod service;

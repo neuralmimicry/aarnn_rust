@@ -71,6 +71,14 @@ pub struct FpaaReproduction {
     pub aclk_hz: f64,
     pub f_cab_hz: Option<f64>,
     pub blocks: Vec<BlockBytes>,
+    /// The board the circuit was configured on (a pool spans boards on
+    /// several hosts; `chip` is that board's own chip index). Absent in
+    /// records from before distributed FPAA access.
+    #[serde(default)]
+    pub board_id: Option<String>,
+    /// The host the board is attached to.
+    #[serde(default)]
+    pub host: Option<String>,
 }
 
 /// Requested, predicted and measured behaviour.
@@ -183,6 +191,21 @@ fn fnv1a64(bytes: &[u8]) -> u64 {
     h
 }
 
+/// `raw` reduced to the characters a record id may hold
+/// (`[A-Za-z0-9._-]`), at most 48 of them.
+pub fn id_safe(raw: &str) -> String {
+    raw.chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .take(48)
+        .collect()
+}
+
 /// Stable identity of a configuration (chip, CAB, codes, clocks).
 pub fn config_id(chip: usize, cab: u8, cfg: &CabConfig) -> String {
     let mut bytes = vec![chip as u8, cab];
@@ -254,6 +277,8 @@ pub fn reproduction(
         aclk_hz: PIKA_ACLK_HZ,
         f_cab_hz: cfg.f_cab_hz,
         blocks,
+        board_id: None,
+        host: None,
     }
 }
 
@@ -598,6 +623,126 @@ pub fn oscillator_circuit(cfg: &CabConfig, f_cab_hz: f64, title: &str) -> Option
     })
 }
 
+/// The continuous-time equivalent of an AN231E04 FilterBilinear low-pass
+/// section (aarnn_an231::routing::BilinearFilter, measured on the Pi.Ka on
+/// 5 Dec 2026: docs/an231/routing.md), for a PCB: an inverting active low
+/// pass, input resistor RIN, feedback RF parallel CF.
+///
+/// On the chip the input capacitor Cin, the integrating capacitor Cint and
+/// the damping capacitor Cout give DC gain Cin/Cout and a corner
+/// `f_clk/pi * atan(Cout/(2 Cint + Cout))`; a switched capacitor C behaves
+/// as R = 1/(f_clk C). The PCB keeps the gain (RF/RIN = Cin/Cout) and the
+/// chip's corner (RF CF = 1/(2 pi f_corner)), with standard values.
+pub fn lowpass_circuit(
+    filter: &aarnn_an231::routing::BilinearFilter,
+    f_clk_hz: f64,
+    title: &str,
+) -> Option<SpiceCircuit> {
+    if filter.cin == 0
+        || filter.cint == 0
+        || filter.cout == 0
+        || f_clk_hz.is_nan()
+        || f_clk_hz <= 0.0
+    {
+        return None;
+    }
+    let ideal_hz = filter.corner_hz(f_clk_hz);
+    let gain = filter.gain();
+    let (cf, rf) = rc_for(1.0 / (std::f64::consts::TAU * ideal_hz));
+    let rin = snap(rf / gain, &E96);
+    let predicted_hz = 1.0 / (std::f64::consts::TAU * rf * cf);
+    let comp =
+        |reference: &str, kind: &str, value: f64, unit: &str, pins: [(&str, &str); 2]| Component {
+            reference: reference.into(),
+            kind: kind.into(),
+            value: eng(value, unit),
+            value_si: Some(value),
+            pins: pins
+                .iter()
+                .map(|(p, n)| (p.to_string(), n.to_string()))
+                .collect(),
+            part: if kind == "resistor" {
+                "E96 1 % metal film".into()
+            } else {
+                "C0G/NP0 1-2 %".into()
+            },
+        };
+    let mut components = vec![
+        comp("RIN", "resistor", rin, "Ohm", [("1", "IN"), ("2", "N")]),
+        comp("RF", "resistor", rf, "Ohm", [("1", "N"), ("2", "OUT")]),
+        comp("CF", "capacitor", cf, "F", [("1", "N"), ("2", "OUT")]),
+    ];
+    components.push(Component {
+        reference: "U1".into(),
+        kind: "op-amp".into(),
+        value: "unity-gain stable op-amp".into(),
+        value_si: None,
+        pins: vec![
+            ("IN-".into(), "N".into()),
+            ("IN+".into(), "0".into()),
+            ("OUT".into(), "OUT".into()),
+            ("V+".into(), "VCC".into()),
+            ("V-".into(), "VEE".into()),
+        ],
+        part: "e.g. OPA171 or TL071, +/-5 V, 100 nF decoupling".into(),
+    });
+    let mut nets: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for c in &components {
+        for (pin, net) in &c.pins {
+            nets.entry(net.clone())
+                .or_default()
+                .push(format!("{}.{}", c.reference, pin));
+        }
+    }
+    let gain_db = 20.0 * gain.log10();
+    let netlist = format!(
+        "* {title}\n\
+         * Continuous-time equivalent of an AN231E04 FilterBilinear low pass.\n\
+         * Codes Cin {cin}, Cint {cint}, Cout {cout}; f_clk = {f_clk_hz:.6} Hz; gain {gain:.6} \
+         (inverting); chip corner {ideal_hz:.6} Hz, with these values {predicted_hz:.6} Hz.\n\
+         VIN IN 0 AC 1\n\
+         RIN IN N {rin:.6e}\n\
+         RF N OUT {rf:.6e}\n\
+         CF N OUT {cf:.6e}\n\
+         EU1 OUT 0 0 N 1e6\n\
+         .save v(OUT)\n\
+         .ac dec 200 {f_lo:.6e} {f_hi:.6e}\n\
+         .measure ac f3db when vdb(OUT)={db3:.6} fall=1\n\
+         .end\n",
+        cin = filter.cin,
+        cint = filter.cint,
+        cout = filter.cout,
+        f_lo = ideal_hz / 100.0,
+        f_hi = ideal_hz * 100.0,
+        db3 = gain_db - 3.0103,
+    );
+    let notes = vec![
+        format!(
+            "Switched capacitors at f_clk = {f_clk_hz:.3} Hz: input R = 1/(f_clk Cin), damping \
+             R = 1/(f_clk Cout), integrating Cint; the prototype time constant is \
+             (2 Cint + Cout)/(2 Cout f_clk) = {:.6e} s.",
+            filter.tau_s(f_clk_hz)
+        ),
+        "The chip is a sampled-data filter (bilinear transform): its magnitude falls to zero at \
+         f_clk/2 and its phase differs from the RC circuit's above about f_clk/20. The PCB keeps \
+         the DC gain and the -3 dB corner."
+            .into(),
+        format!(
+            "Standard values move the corner by {:+.3} % from the chip's.",
+            100.0 * (predicted_hz / ideal_hz - 1.0)
+        ),
+    ];
+    Some(SpiceCircuit {
+        title: title.into(),
+        netlist,
+        components,
+        nets,
+        ideal_hz,
+        predicted_hz,
+        notes,
+    })
+}
+
 /// Run `ngspice -b` on the netlist (when available) and compare its
 /// frequency with the hardware measurement. Never panics; a missing or
 /// failing simulator is reported, not fatal.
@@ -814,6 +959,46 @@ mod tests {
             clock0_code: Some(195),
             f_cab_hz: Some(PIKA_ACLK_HZ / (16.0 * 2.0 * 195.0)),
         }
+    }
+
+    #[test]
+    fn records_without_board_location_still_parse() {
+        let mut v = serde_json::to_value(reproduction(2, 1, &cfg(), None)).unwrap();
+        let obj = v.as_object_mut().unwrap();
+        obj.remove("board_id");
+        obj.remove("host");
+        let back: FpaaReproduction = serde_json::from_value(v).unwrap();
+        assert_eq!(back.board_id, None);
+        assert_eq!(back.host, None);
+        assert_eq!(back.chip, 2);
+    }
+
+    #[test]
+    fn lowpass_equivalent_keeps_gain_and_corner() {
+        let f = aarnn_an231::routing::BilinearFilter {
+            cin: 12,
+            cint: 185,
+            cout: 12,
+        };
+        let c = lowpass_circuit(&f, 4e6, "sonar FilterBilinear1").unwrap();
+        assert!((c.ideal_hz / 40e3 - 1.0).abs() < 0.001);
+        assert!((c.predicted_hz / c.ideal_hz - 1.0).abs() < 0.02);
+        let v = |r: &str| {
+            c.components
+                .iter()
+                .find(|x| x.reference == r)
+                .and_then(|x| x.value_si)
+                .unwrap()
+        };
+        assert!((v("RF") / v("RIN") - 1.0).abs() < 0.02, "gain Cin/Cout = 1");
+        assert!(c.netlist.contains(".measure ac f3db"));
+        assert_eq!(c.nets["N"].len(), 4);
+        let bad = aarnn_an231::routing::BilinearFilter {
+            cin: 1,
+            cint: 0,
+            cout: 1,
+        };
+        assert!(lowpass_circuit(&bad, 4e6, "x").is_none());
     }
 
     #[test]

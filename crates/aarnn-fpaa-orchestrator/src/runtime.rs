@@ -38,6 +38,10 @@ pub struct RuntimeConfig {
     /// SPICE simulator used to check each record's netlist (for example
     /// `ngspice`); `None` skips the check.
     pub spice_simulator: Option<String>,
+    /// Report this node's FPAA demand to the AMES hub
+    /// ([`crate::demand`]); `None` reports nothing.
+    #[serde(default)]
+    pub demand: Option<crate::demand::DemandReportConfig>,
 }
 
 impl Default for RuntimeConfig {
@@ -48,6 +52,7 @@ impl Default for RuntimeConfig {
             decision_buffer: 16_384,
             circuit_dir: None,
             spice_simulator: None,
+            demand: None,
         }
     }
 }
@@ -69,6 +74,18 @@ pub struct RuntimeStats {
     pub circuits_logged: u64,
     #[serde(default)]
     pub last_circuit: Option<String>,
+    /// Frames the worker has taken in (a test or a lock-step driver waits
+    /// for this to reach `frames_offered - frames_dropped`).
+    #[serde(default)]
+    pub frames_processed: u64,
+    /// Demand reports the hub accepted, and those that failed (never
+    /// fatal).
+    #[serde(default)]
+    pub demand_reports_sent: u64,
+    #[serde(default)]
+    pub demand_report_errors: u64,
+    #[serde(default)]
+    pub demand_last_error: Option<String>,
 }
 
 #[derive(Default)]
@@ -79,7 +96,11 @@ struct Shared {
     stats: Mutex<RuntimeStats>,
     frames_offered: AtomicU64,
     frames_dropped: AtomicU64,
+    frames_processed: AtomicU64,
     stop: AtomicBool,
+    /// The latest demand snapshot (refreshed after every plan).
+    demand: Arc<Mutex<Option<crate::orchestrator::DemandSnapshot>>>,
+    demand_stats: Arc<crate::demand::DemandStats>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -93,6 +114,7 @@ pub struct OrchestratorHandle {
     frames: Option<SyncSender<ActivityFrame>>,
     shared: Arc<Shared>,
     thread: Option<JoinHandle<()>>,
+    _reporter: Option<crate::demand::DemandReporter>,
 }
 
 impl OrchestratorHandle {
@@ -105,6 +127,14 @@ impl OrchestratorHandle {
         let (tx, rx) = sync_channel::<ActivityFrame>(runtime.frame_queue.max(1));
         let shared = Arc::new(Shared::default());
         lock(&shared.stats).worker_alive = true;
+        let reporter = match runtime.demand.clone() {
+            Some(d) => Some(crate::demand::DemandReporter::spawn(
+                d,
+                Arc::clone(&shared.demand),
+                Arc::clone(&shared.demand_stats),
+            )?),
+            None => None,
+        };
         let worker_shared = Arc::clone(&shared);
         let thread = std::thread::Builder::new()
             .name("fpaa-orchestrator".into())
@@ -113,6 +143,7 @@ impl OrchestratorHandle {
             frames: Some(tx),
             shared,
             thread: Some(thread),
+            _reporter: reporter,
         })
     }
 
@@ -156,7 +187,17 @@ impl OrchestratorHandle {
         let mut s = lock(&self.shared.stats).clone();
         s.frames_offered = self.shared.frames_offered.load(Ordering::Relaxed);
         s.frames_dropped = self.shared.frames_dropped.load(Ordering::Relaxed);
+        s.frames_processed = self.shared.frames_processed.load(Ordering::Acquire);
+        let d = &self.shared.demand_stats;
+        s.demand_reports_sent = d.sent.load(Ordering::Relaxed);
+        s.demand_report_errors = d.failed.load(Ordering::Relaxed);
+        s.demand_last_error = lock(&d.last_error).clone();
         s
+    }
+
+    /// What the network wants from FPAAs, as of the last plan.
+    pub fn demand_snapshot(&self) -> Option<crate::orchestrator::DemandSnapshot> {
+        lock(&self.shared.demand).clone()
     }
 
     /// Stop the worker and wait for it (at most one board call).
@@ -312,11 +353,16 @@ fn worker(
                 publish(&shared, commands, &mut active);
                 publish_decisions(&shared, orch.take_decisions(), runtime.decision_buffer);
                 lock(&shared.stats).plans += 1;
+                *lock(&shared.demand) = Some(orch.demand_snapshot());
                 let circuits = orch.drain_circuits();
                 if !circuits.is_empty() {
                     write_circuits(&shared, &runtime, circuits);
                 }
             }
+            // After the plan's output is published, so a lock-step driver
+            // that waits for this sees the commands of every plan its
+            // frames crossed.
+            shared.frames_processed.fetch_add(1, Ordering::Release);
         }
     }));
     if let Err(panic) = outcome {
@@ -492,6 +538,7 @@ mod tests {
                 Ok(Measurement {
                     hz,
                     uncertainty_hz: 0.0,
+                    age_ms: 0.0,
                 })
             }
             fn describe(&self) -> String {

@@ -1,0 +1,179 @@
+// SPDX-FileCopyrightText: masterkiga
+// SPDX-License-Identifier: MIT
+//
+// Licensed under the MIT License. See LICENSE in the project root.
+//! Bill of materials for a record's PCB, with an indicative cost from a
+//! small, clearly labelled price table (an estimate, never a quote).
+
+use std::collections::BTreeMap;
+
+use aarnn_fpaa_orchestrator::circuit::SpiceCircuit;
+use serde::Serialize;
+
+use crate::pcb::{Package, packages};
+
+pub const PRICE_BASIS: &str = "Indicative GBP unit prices: single-quantity UK distributor list \
+     prices as estimated in December 2026, excluding VAT, shipping and assembly. An estimate for \
+     ranking PCB candidates, not a quote.";
+
+/// (item, unit GBP, what it covers)
+pub const PRICE_TABLE: [(&str, f64, &str); 9] = [
+    ("resistor_0805", 0.05, "0805 thick/thin-film resistor, 1 %"),
+    ("capacitor_c0g_small", 0.10, "0805 C0G/NP0 up to 10 nF"),
+    (
+        "capacitor_c0g_medium",
+        0.35,
+        "0805 C0G/NP0 above 10 nF up to 100 nF",
+    ),
+    (
+        "capacitor_c0g_large",
+        1.20,
+        "C0G/NP0 above 100 nF (usually 1206/1210 in practice)",
+    ),
+    ("capacitor_x7r", 0.05, "0805 X7R decoupling"),
+    ("diode_sod123", 0.08, "1N4148W in SOD-123"),
+    (
+        "opamp_quad_soic14",
+        0.55,
+        "quad op-amp in SOIC-14, TL074 class",
+    ),
+    ("header_2x3", 0.25, "2x3 pin header, 2.54 mm"),
+    (
+        "pcb_two_layer",
+        1.00,
+        "bare two-layer board, small prototype batch (per board)",
+    ),
+];
+
+fn price(item: &str) -> f64 {
+    PRICE_TABLE
+        .iter()
+        .find(|(k, _, _)| *k == item)
+        .map(|(_, p, _)| *p)
+        .unwrap_or(0.0)
+}
+
+fn price_item(pkg: &Package) -> &'static str {
+    let part = pkg.part.to_ascii_lowercase();
+    match pkg.kind.to_ascii_lowercase().as_str() {
+        "resistor" => "resistor_0805",
+        "capacitor" if part.contains("x7r") => "capacitor_x7r",
+        "capacitor" => match pkg.value_si {
+            Some(v) if v <= 10e-9 * 1.0001 => "capacitor_c0g_small",
+            Some(v) if v <= 100e-9 * 1.0001 => "capacitor_c0g_medium",
+            _ => "capacitor_c0g_large",
+        },
+        "diode" => "diode_sod123",
+        "op-amp" => "opamp_quad_soic14",
+        _ => "header_2x3",
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct BomLine {
+    /// References on this line, comma separated (`R3, R6`).
+    pub reference: String,
+    pub references: Vec<String>,
+    pub value: String,
+    pub part: String,
+    pub footprint: String,
+    pub kicad_footprint: String,
+    pub qty: usize,
+    pub price_item: String,
+    pub unit_gbp: f64,
+    pub line_gbp: f64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct PriceRow {
+    pub item: &'static str,
+    pub unit_gbp: f64,
+    pub covers: &'static str,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Bom {
+    pub circuit: String,
+    pub currency: &'static str,
+    pub lines: Vec<BomLine>,
+    pub parts_gbp: f64,
+    pub board_gbp: f64,
+    pub total_gbp: f64,
+    pub price_basis: &'static str,
+    pub price_table: Vec<PriceRow>,
+    pub notes: Vec<String>,
+}
+
+fn round2(v: f64) -> f64 {
+    (v * 100.0).round() / 100.0
+}
+
+pub fn bom(circuit: &str, spice: &SpiceCircuit) -> Result<Bom, String> {
+    let (pkgs, _) = packages(spice)?;
+    let mut groups: BTreeMap<(String, String, String), Vec<&Package>> = BTreeMap::new();
+    for p in &pkgs {
+        groups
+            .entry((
+                p.value.clone(),
+                p.part.clone(),
+                p.footprint.name.to_string(),
+            ))
+            .or_default()
+            .push(p);
+    }
+    let mut lines: Vec<BomLine> = groups
+        .into_values()
+        .map(|ps| {
+            let mut refs: Vec<String> = ps.iter().map(|p| p.reference.clone()).collect();
+            refs.sort();
+            let item = price_item(ps[0]);
+            let unit = price(item);
+            BomLine {
+                reference: refs.join(", "),
+                references: refs,
+                value: ps[0].value.clone(),
+                part: ps[0].part.clone(),
+                footprint: ps[0].footprint.name.into(),
+                kicad_footprint: ps[0].footprint.kicad.into(),
+                qty: ps.len(),
+                price_item: item.into(),
+                unit_gbp: unit,
+                line_gbp: round2(unit * ps.len() as f64),
+            }
+        })
+        .collect();
+    lines.sort_by(|a, b| a.reference.cmp(&b.reference));
+    let parts: f64 = lines.iter().map(|l| l.line_gbp).sum();
+    let board = price("pcb_two_layer");
+    let mut notes = vec![
+        "U1 is one quad op-amp implementing the record's op-amp sections; the spare section is \
+         wired as a grounded follower."
+            .to_string(),
+        "J1 carries VCC, VEE, GND and the outputs.".into(),
+    ];
+    if lines.iter().any(|l| l.price_item == "capacitor_c0g_large") {
+        notes.push(
+            "C0G capacitors above 100 nF are large and costly; the contract's 0805 footprint is \
+             kept, but a 1206/1210 part (or a film capacitor) may be needed."
+                .into(),
+        );
+    }
+    Ok(Bom {
+        circuit: circuit.to_string(),
+        currency: "GBP",
+        lines,
+        parts_gbp: round2(parts),
+        board_gbp: board,
+        total_gbp: round2(parts + board),
+        price_basis: PRICE_BASIS,
+        price_table: PRICE_TABLE
+            .iter()
+            .map(|(item, unit_gbp, covers)| PriceRow {
+                item,
+                unit_gbp: *unit_gbp,
+                covers,
+            })
+            .collect(),
+        notes,
+    })
+}

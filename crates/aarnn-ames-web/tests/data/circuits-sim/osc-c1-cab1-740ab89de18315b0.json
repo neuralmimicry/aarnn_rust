@@ -1,0 +1,466 @@
+{
+  "schema": 1,
+  "id": "osc-c1-cab1-740ab89de18315b0",
+  "substrate": "fpaa_simulated",
+  "board": "simulated board (4 chips, seed 3, bias sd 0.35 %, measure sd 0.21 %)",
+  "logged_unix_s": 0.0,
+  "title": "13.4146 Hz quadrature sine oscillator, AN231E04 chip 1 CAB 1, for AARNN layer 0 (entrain)",
+  "description": "Switched-capacitor two-integrator quadrature sine oscillator in CAB 1 of FPAA chip 1 (codes [246, 245, 2, 45, 240, 239, 58, 2], f_CAB 800.000 Hz), SIMULATED board value at 13.4146 Hz +/- 0.0282 Hz for a requested 13.4123 Hz (+0.017 %). It drives AARNN hidden layer 0 through the layer-rhythm field events (amplitude 0.2358, phase 0.000 rad) and raised the layer's window reward to 0.6137 from 0.5019 (validated_parent). The PCB equivalent (SPICE) keeps every capacitor ratio and the CAB clock, so it runs at the same frequency.",
+  "fpaa": {
+    "device": "Anadigm AN231E04 dpASP on an Okika Pi.Ka (ACLK 16 MHz)",
+    "chip": 1,
+    "cab": 1,
+    "primary": "simulated",
+    "caps": [
+      246,
+      245,
+      2,
+      45,
+      240,
+      239,
+      58,
+      2
+    ],
+    "sys_code": 20,
+    "clock0_code": 250,
+    "aclk_hz": 16000000.0,
+    "f_cab_hz": 800.0,
+    "blocks": [
+      {
+        "bank": 3,
+        "byte": 0,
+        "data": [
+          246,
+          245,
+          2,
+          45,
+          240,
+          239,
+          58,
+          2
+        ],
+        "meaning": "oscillator capacitor codes: 0+1 integrator A, 2 amplitude (damping) A, 3 coupling into B, 4+5 integrator B, 6 coupling into A, 7 amplitude (regeneration) B"
+      },
+      {
+        "bank": 0,
+        "byte": 7,
+        "data": [
+          250
+        ],
+        "meaning": "Clock0 divisor: f_CAB = ACLK / (sys divisor * 2 * code)"
+      },
+      {
+        "bank": 0,
+        "byte": 9,
+        "data": [
+          20
+        ],
+        "meaning": "system clock prescaler (divisor 2*code, 0 = 1)"
+      }
+    ]
+  },
+  "behaviour": {
+    "requested_hz": 13.412318504173754,
+    "predicted_hz": 13.41287476198566,
+    "measured_hz": 13.414644493480116,
+    "uncertainty_hz": 0.028188857690932465,
+    "error_vs_requested_pct": 0.017342186629698553,
+    "tolerance_pct": 2.0
+  },
+  "aarnn": {
+    "layer": 0,
+    "kernel": "fpaa_rhythm",
+    "portion": "Oscillatory field component of AARNN's wave dynamics for hidden layer 0: entrainment pacemaker near the layer's own dominant rhythm, reinforcing its resonant assembly and phase coherence. It replaces the runner's computed sine for that layer with a physical analogue oscillator whose measured frequency is what the network receives.",
+    "runner_interface": "src/field_events.rs LayerRhythm of hidden layer 0 (field kinds LayerRhythmFrequencyHz = measured frequency, LayerRhythmAmplitude, LayerRhythmPhase), added to the layer's membranes in the Runner's input phase as amplitude * sin(2 pi f t + phase) * dt",
+    "demand": "entrain",
+    "context": "Context { kind: Entrain, band: 8, size: 8 }",
+    "amplitude": 0.23581588520538938,
+    "phase_rad": 0.0,
+    "log2_ratio": -0.033774459752663466
+  },
+  "evidence": {
+    "event": "validated_parent",
+    "tick": 139100,
+    "fitness": {
+      "health": "healthy",
+      "primary": 0.613691965024449,
+      "cost": 0.23581588520538938
+    },
+    "reward": 0.613691965024449,
+    "previous_best": null,
+    "baseline_reward": 0.5019208165919501,
+    "margin": 0.02
+  },
+  "spice": {
+    "title": "13.4146 Hz quadrature sine oscillator, AN231E04 chip 1 CAB 1, for AARNN layer 0 (entrain)",
+    "netlist": "* 13.4146 Hz quadrature sine oscillator, AN231E04 chip 1 CAB 1, for AARNN layer 0 (entrain)\n* Continuous-time equivalent of an AN231E04 switched-capacitor oscillator.\n* CAB codes [246, 245, 2, 45, 240, 239, 58, 2], f_CAB = 800.000000 Hz; ideal 13.412875 Hz, with these values 13.410886 Hz.\n* Outputs: V2 (sine), V1 (cosine, quadrature). Op-amps are ideal (gain 1e6) here;\n* on the board use U1A..U1C of one quad op-amp at +/-5 V with 100 nF decoupling.\nR3 V3 A_N 5.110000e4\nCI1 A_N V1 2.700000e-7\nEU1A V1 0 0 A_N 1e6\nR6 V1 B_N 4.640000e4\nCI2 B_N V2 2.200000e-7\nEU1B V2 0 0 B_N 1e6\nRIN V2 C_N 1.000000e4\nRF C_N V3 1.000000e4\nEU1C V3 0 0 C_N 1e6\nRG V3 B_N 1.070000e6\nRLIM V2 LIM 1.070000e5\nD1 LIM B_N D1N4148\nD2 B_N LIM D1N4148\n.model D1N4148 D(IS=2.52n RS=0.568 N=1.752 CJO=4p M=0.4 TT=20n BV=100)\n.ic v(V2)=0.2 v(V1)=0\n.tran 1.864157e-4 2.535254e0 uic\n.measure tran t_a when v(V1)=0 rise=20\n.measure tran t_b when v(V1)=0 rise=30\n.end\n",
+    "components": [
+      {
+        "reference": "R3",
+        "kind": "resistor",
+        "value": "51.1kOhm",
+        "value_si": 51100.0,
+        "pins": [
+          [
+            "1",
+            "V3"
+          ],
+          [
+            "2",
+            "A_N"
+          ]
+        ],
+        "part": "E96 1 % metal film"
+      },
+      {
+        "reference": "CI1",
+        "kind": "capacitor",
+        "value": "270nF",
+        "value_si": 2.7e-7,
+        "pins": [
+          [
+            "1",
+            "A_N"
+          ],
+          [
+            "2",
+            "V1"
+          ]
+        ],
+        "part": "C0G/NP0 1-2 %"
+      },
+      {
+        "reference": "R6",
+        "kind": "resistor",
+        "value": "46.4kOhm",
+        "value_si": 46400.0,
+        "pins": [
+          [
+            "1",
+            "V1"
+          ],
+          [
+            "2",
+            "B_N"
+          ]
+        ],
+        "part": "E96 1 % metal film"
+      },
+      {
+        "reference": "CI2",
+        "kind": "capacitor",
+        "value": "220nF",
+        "value_si": 2.2e-7,
+        "pins": [
+          [
+            "1",
+            "B_N"
+          ],
+          [
+            "2",
+            "V2"
+          ]
+        ],
+        "part": "C0G/NP0 1-2 %"
+      },
+      {
+        "reference": "RIN",
+        "kind": "resistor",
+        "value": "10kOhm",
+        "value_si": 10000.0,
+        "pins": [
+          [
+            "1",
+            "V2"
+          ],
+          [
+            "2",
+            "C_N"
+          ]
+        ],
+        "part": "E96 1 % metal film"
+      },
+      {
+        "reference": "RF",
+        "kind": "resistor",
+        "value": "10kOhm",
+        "value_si": 10000.0,
+        "pins": [
+          [
+            "1",
+            "C_N"
+          ],
+          [
+            "2",
+            "V3"
+          ]
+        ],
+        "part": "E96 1 % metal film"
+      },
+      {
+        "reference": "RG",
+        "kind": "resistor",
+        "value": "1.07MOhm",
+        "value_si": 1070000.0,
+        "pins": [
+          [
+            "1",
+            "V3"
+          ],
+          [
+            "2",
+            "B_N"
+          ]
+        ],
+        "part": "E96 1 % (start-up regeneration)"
+      },
+      {
+        "reference": "RLIM",
+        "kind": "resistor",
+        "value": "107kOhm",
+        "value_si": 107000.0,
+        "pins": [
+          [
+            "1",
+            "V2"
+          ],
+          [
+            "2",
+            "LIM"
+          ]
+        ],
+        "part": "E96 1 % (amplitude limiter)"
+      },
+      {
+        "reference": "D1",
+        "kind": "diode",
+        "value": "1N4148",
+        "value_si": null,
+        "pins": [
+          [
+            "A",
+            "LIM"
+          ],
+          [
+            "K",
+            "B_N"
+          ]
+        ],
+        "part": "1N4148 small-signal"
+      },
+      {
+        "reference": "D2",
+        "kind": "diode",
+        "value": "1N4148",
+        "value_si": null,
+        "pins": [
+          [
+            "A",
+            "B_N"
+          ],
+          [
+            "K",
+            "LIM"
+          ]
+        ],
+        "part": "1N4148 small-signal"
+      },
+      {
+        "reference": "U1A",
+        "kind": "op-amp section",
+        "value": "unity-gain stable op-amp",
+        "value_si": null,
+        "pins": [
+          [
+            "IN-",
+            "A_N"
+          ],
+          [
+            "IN+",
+            "0"
+          ],
+          [
+            "OUT",
+            "V1"
+          ],
+          [
+            "V+",
+            "VCC"
+          ],
+          [
+            "V-",
+            "VEE"
+          ]
+        ],
+        "part": "one quad op-amp (e.g. OPA4171 or TL074), +/-5 V"
+      },
+      {
+        "reference": "U1B",
+        "kind": "op-amp section",
+        "value": "unity-gain stable op-amp",
+        "value_si": null,
+        "pins": [
+          [
+            "IN-",
+            "B_N"
+          ],
+          [
+            "IN+",
+            "0"
+          ],
+          [
+            "OUT",
+            "V2"
+          ],
+          [
+            "V+",
+            "VCC"
+          ],
+          [
+            "V-",
+            "VEE"
+          ]
+        ],
+        "part": "one quad op-amp (e.g. OPA4171 or TL074), +/-5 V"
+      },
+      {
+        "reference": "U1C",
+        "kind": "op-amp section",
+        "value": "unity-gain stable op-amp",
+        "value_si": null,
+        "pins": [
+          [
+            "IN-",
+            "C_N"
+          ],
+          [
+            "IN+",
+            "0"
+          ],
+          [
+            "OUT",
+            "V3"
+          ],
+          [
+            "V+",
+            "VCC"
+          ],
+          [
+            "V-",
+            "VEE"
+          ]
+        ],
+        "part": "one quad op-amp (e.g. OPA4171 or TL074), +/-5 V"
+      },
+      {
+        "reference": "C_VCC",
+        "kind": "capacitor",
+        "value": "100nF",
+        "value_si": 1e-7,
+        "pins": [
+          [
+            "1",
+            "VCC"
+          ],
+          [
+            "2",
+            "0"
+          ]
+        ],
+        "part": "X7R decoupling at U1"
+      },
+      {
+        "reference": "C_VEE",
+        "kind": "capacitor",
+        "value": "100nF",
+        "value_si": 1e-7,
+        "pins": [
+          [
+            "1",
+            "VEE"
+          ],
+          [
+            "2",
+            "0"
+          ]
+        ],
+        "part": "X7R decoupling at U1"
+      }
+    ],
+    "nets": {
+      "0": [
+        "U1A.IN+",
+        "U1B.IN+",
+        "U1C.IN+",
+        "C_VCC.2",
+        "C_VEE.2"
+      ],
+      "A_N": [
+        "R3.2",
+        "CI1.1",
+        "U1A.IN-"
+      ],
+      "B_N": [
+        "R6.2",
+        "CI2.1",
+        "RG.2",
+        "D1.K",
+        "D2.A",
+        "U1B.IN-"
+      ],
+      "C_N": [
+        "RIN.2",
+        "RF.1",
+        "U1C.IN-"
+      ],
+      "LIM": [
+        "RLIM.2",
+        "D1.A",
+        "D2.K"
+      ],
+      "V1": [
+        "CI1.2",
+        "R6.1",
+        "U1A.OUT"
+      ],
+      "V2": [
+        "CI2.2",
+        "RIN.1",
+        "RLIM.1",
+        "U1B.OUT"
+      ],
+      "V3": [
+        "R3.1",
+        "RF.2",
+        "RG.1",
+        "U1C.OUT"
+      ],
+      "VCC": [
+        "U1A.V+",
+        "U1B.V+",
+        "U1C.V+",
+        "C_VCC.1"
+      ],
+      "VEE": [
+        "U1A.V-",
+        "U1B.V-",
+        "U1C.V-",
+        "C_VEE.1"
+      ]
+    },
+    "ideal_hz": 13.41287476198566,
+    "predicted_hz": 13.410885938988908,
+    "notes": [
+      "Switched capacitor C at f_CAB = 800.000 Hz is equivalent to R = 1/(f_CAB*C); integrator time constants tau_A = (C0+C1)/(f_CAB*C3) = 1.363889e-2 s and tau_B = (C4+C5)/(f_CAB*C6) = 1.032328e-2 s are kept, so the frequency is the chip's.",
+      "Amplitude: on the chip, codes 2 (damping) and 7 (regeneration) with the CAB's op-amp and switching set it; the PCB circuit uses a regeneration resistor RG (negative damping 0.05 w) and a 1N4148 limiter (about 0.7 V peak). Waveform amplitude and distortion are therefore not the chip's; frequency and quadrature are.",
+      "Standard values move the frequency by -0.015 % from the ideal equivalent; trim R3 or R6 for exact frequency."
+    ]
+  },
+  "spice_check": {
+    "simulator": "ngspice",
+    "simulated_hz": 13.408060926228845,
+    "error_vs_measured_pct": -0.049077463472624316,
+    "ok": true,
+    "detail": "t_a 1.491660e0 s, t_b 2.237480e0 s over 10 periods"
+  }
+}
