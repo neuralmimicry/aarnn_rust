@@ -1,0 +1,207 @@
+// SPDX-FileCopyrightText: masterkiga
+// SPDX-License-Identifier: MIT
+//
+// Licensed under the MIT License. See LICENSE in the project root.
+//! Real-time management of a configured Pi.Ka: checked live updates,
+//! closed-loop CAM tuning, and recovery of a board that lost its
+//! configuration. Shared by the `pika` CLI and `pika serve`.
+
+use std::time::{Duration, Instant};
+
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+use crate::cam::{
+    CLOCK0_BANK, CLOCK0_BYTE, CamError, PIKA_ACLK_HZ, SineOscillator, cab_bank_a,
+    choose_clock0_code, clock0_hz,
+};
+use crate::config::{ConfigError, ConfigStream, Control};
+use crate::manager::{BoardState, UpdatePlan};
+use crate::pika::{ClockSource, PikaBoard, PikaError, Status, pins};
+
+#[derive(Debug, Error)]
+pub enum ControlError {
+    #[error(transparent)]
+    Pika(#[from] PikaError),
+    #[error(transparent)]
+    Config(#[from] ConfigError),
+    #[error(transparent)]
+    Cam(#[from] CamError),
+    #[error("update rejected, state unchanged: {0:?}")]
+    Rejected(Status),
+    #[error("chip {chip} CAB{cab} does not look like a sine oscillator ({caps:02X?})")]
+    NotOscillator {
+        chip: usize,
+        cab: u8,
+        caps: Option<Vec<u8>>,
+    },
+    #[error("chip {0} is not on this board")]
+    NoChip(usize),
+    #[error("the board state has no primary stream to restore from")]
+    NoPrimary,
+}
+
+/// Chips out of reset, clocked (ERR_B high) and configured (ACTIVATE high).
+pub fn ready(s: &Status) -> bool {
+    s.reset_b && s.err_b && s.activate
+}
+
+/// Send a planned update, check the status pins, and record it.
+pub fn apply(
+    board: &PikaBoard,
+    state: &mut BoardState,
+    plan: &UpdatePlan,
+) -> Result<Status, ControlError> {
+    let status = board.write_stream(&plan.stream)?;
+    if !(status.err_b && status.activate) {
+        return Err(ControlError::Rejected(status));
+    }
+    state.commit(plan)?;
+    Ok(status)
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TunePass {
+    pub pass: usize,
+    pub clock_hz: f64,
+    pub aim_hz: f64,
+    pub caps: [u8; 8],
+    pub sent_bytes: usize,
+    pub measured_hz: f64,
+    pub error: f64,
+}
+
+/// Measured frequency of `chip`'s IO5P, with chunks sized to hold about
+/// eight periods of `expected_hz`.
+pub fn measure_chip(board: &PikaBoard, chip: usize, expected_hz: f64) -> Result<f64, ControlError> {
+    let pin = pins::IO5.get(chip).ok_or(ControlError::NoChip(chip))?.0;
+    let chunk = ((14.0e6 * 8.0 / expected_hz.max(1.0)) as usize).clamp(20_000, 2_000_000);
+    let chunks = if chunk > 200_000 { 8 } else { 40 };
+    Ok(board
+        .measure_io5(chunks, chunk, 3)
+        .iter()
+        .find(|e| e.pin == pin)
+        .map(|e| e.freq_hz)
+        .unwrap_or(0.0))
+}
+
+/// Retune the sine oscillator in CAB `cab` of `chip` to `freq` Hz: synthesise
+/// codes (and Clock0 when `allow_clock`), send them live, measure, and move
+/// the aim point by the observed ratio until within `tolerance`.
+#[allow(clippy::too_many_arguments)]
+pub fn tune_oscillator(
+    board: &PikaBoard,
+    state: &mut BoardState,
+    chip: usize,
+    freq: f64,
+    cab: u8,
+    allow_clock: bool,
+    passes: usize,
+    tolerance: f64,
+) -> Result<Vec<TunePass>, ControlError> {
+    if chip >= state.chips.len() {
+        return Err(ControlError::NoChip(chip));
+    }
+    let bank = cab_bank_a(cab)?;
+    let current = state.image(chip)?;
+    let caps: Option<Vec<u8>> = (0..8).map(|b| current.get(bank, b)).collect();
+    let looks = caps
+        .as_ref()
+        .map(|c| SineOscillator::looks_like(c.as_slice().try_into().unwrap()))
+        .unwrap_or(false);
+    if !looks {
+        return Err(ControlError::NotOscillator { chip, cab, caps });
+    }
+    let clock_code = allow_clock.then(|| choose_clock0_code(freq, PIKA_ACLK_HZ));
+    let current_code = current.get(CLOCK0_BANK, CLOCK0_BYTE).unwrap_or(2);
+    let f_cab = clock0_hz(PIKA_ACLK_HZ, clock_code.unwrap_or(current_code));
+    let mut aim = freq;
+    let mut out = Vec::new();
+    for pass in 1..=passes.max(1) {
+        let osc = SineOscillator::synthesize(aim, f_cab)?;
+        let mut target = state.image(chip)?;
+        let clock_changes = match clock_code {
+            Some(code) => {
+                let changes = target.get(CLOCK0_BANK, CLOCK0_BYTE) != Some(code);
+                target.set(CLOCK0_BANK, CLOCK0_BYTE, code)?;
+                changes
+            }
+            None => false,
+        };
+        target.apply_blocks(&[osc.block(cab)?])?;
+        let control = Control(
+            Control::END_EXECUTE
+                | if clock_changes {
+                    Control::WRITE_DATA_CLK
+                } else {
+                    Control::WRITE_DATA
+                },
+        );
+        let mut sent_bytes = 0;
+        if let Some(plan) = state.plan_with(chip, &target, control)? {
+            apply(board, state, &plan)?;
+            sent_bytes = plan.stream.len();
+        }
+        // A clock change re-settles the CAB before the output is stable.
+        std::thread::sleep(Duration::from_millis(if clock_changes { 600 } else { 50 }));
+        let measured_hz = measure_chip(board, chip, freq)?;
+        let error = (measured_hz - freq) / freq;
+        out.push(TunePass {
+            pass,
+            clock_hz: f_cab,
+            aim_hz: aim,
+            caps: osc.caps,
+            sent_bytes,
+            measured_hz,
+            error,
+        });
+        if measured_hz <= 0.0 || error.abs() <= tolerance {
+            break;
+        }
+        aim *= freq / measured_hz;
+    }
+    Ok(out)
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HealReport {
+    pub before: Status,
+    pub after: Status,
+    pub primary_bytes: usize,
+    pub restore_frames: usize,
+    pub restore_bytes: usize,
+    pub elapsed_ms: u128,
+}
+
+/// Re-program the primary stream recorded in `state`, then replay every live
+/// change made since, so the chips hold exactly what the record says.
+pub fn heal(board: &PikaBoard, state: &mut BoardState) -> Result<HealReport, ControlError> {
+    if state.primary_stream.is_empty() {
+        return Err(ControlError::NoPrimary);
+    }
+    let start = Instant::now();
+    let before = board.status();
+    let stream = ConfigStream::parse(&state.primary_stream)?;
+    board.program_primary(&stream.to_bytes()?, ClockSource::Local16MHz)?;
+    let plans = state.restore_plans()?;
+    let mut restore_bytes = 0;
+    for plan in &plans {
+        let status = board.write_stream(&plan.stream)?;
+        if !(status.err_b && status.activate) {
+            return Err(ControlError::Rejected(status));
+        }
+        restore_bytes += plan.stream.len();
+    }
+    let after = board.status();
+    if !ready(&after) {
+        return Err(ControlError::Rejected(after));
+    }
+    Ok(HealReport {
+        before,
+        after,
+        primary_bytes: state.primary_stream.len(),
+        restore_frames: plans.len(),
+        restore_bytes,
+        elapsed_ms: start.elapsed().as_millis(),
+    })
+}

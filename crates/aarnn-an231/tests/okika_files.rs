@@ -176,3 +176,41 @@ fn malformed_streams_are_rejected() {
     assert!(ConfigStream::parse(&reserved).is_err());
     assert!(Block::new(0x20, 0, vec![1]).is_err());
 }
+
+#[test]
+fn restore_plans_replay_live_changes_after_a_heal() {
+    let (s, raw) = stream("okika_4osc.ahf");
+    let mut state = BoardState::from_primary(&s, &raw).unwrap();
+    assert_eq!(
+        state.primary_stream, raw,
+        "the primary stream is kept for healing"
+    );
+    assert!(
+        state.restore_plans().unwrap().is_empty(),
+        "nothing changed yet"
+    );
+    // Retune FPAA0 (capacitors and Clock0) the way `pika osc --allow-clock` does.
+    let mut target = state.image(0).unwrap();
+    target.set(0x00, 7, 0x10).unwrap();
+    target.set(0x03, 3, 0x30).unwrap();
+    let plan = state
+        .plan_with(
+            0,
+            &target,
+            Control(Control::END_EXECUTE | Control::WRITE_DATA_CLK),
+        )
+        .unwrap()
+        .unwrap();
+    state.commit(&plan).unwrap();
+    let plans = state.restore_plans().unwrap();
+    assert_eq!(plans.len(), 1, "only FPAA0 differs from the primary");
+    assert_eq!(plans[0].chip, 0);
+    assert_eq!(
+        plans[0].frame.control.write_mode(),
+        Control::WRITE_DATA_CLK,
+        "clock bytes need WRITE_DATA_CLK"
+    );
+    let mut healed = ConfigImage::from_frame(&s.frames[0]).unwrap();
+    healed.apply_blocks(&plans[0].frame.blocks).unwrap();
+    assert_eq!(healed, state.image(0).unwrap());
+}

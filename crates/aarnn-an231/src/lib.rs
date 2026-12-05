@@ -14,11 +14,17 @@
 //!   readback) and the minimal update frame to a target image.
 //! - [`measure`]: frequency estimates from sampled IO5 levels.
 //! - `pika` (feature `pika`, Linux): GPIO/SPI access to a Pi.Ka HAT.
+//! - `control` and `service` (feature `pika`): checked live updates,
+//!   closed-loop CAM tuning, self-healing, and `pika serve`.
 
 pub mod cam;
 pub mod config;
+#[cfg(all(feature = "pika", target_os = "linux"))]
+pub mod control;
 pub mod image;
 pub mod manager;
 pub mod measure;
 #[cfg(all(feature = "pika", target_os = "linux"))]
 pub mod pika;
+#[cfg(all(feature = "pika", target_os = "linux"))]
+pub mod service;

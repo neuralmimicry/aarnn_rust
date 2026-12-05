@@ -30,6 +30,10 @@ pub struct BoardState {
     /// FNV-1a of the primary stream the board was configured with.
     pub primary_fingerprint: String,
     pub updates_applied: u64,
+    /// The primary stream itself, so a board that lost its configuration
+    /// (brown-out, reset) can be restored without the original file.
+    #[serde(default)]
+    pub primary_stream: Vec<u8>,
 }
 
 /// A planned change for one chip.
@@ -62,6 +66,7 @@ impl BoardState {
             chips,
             primary_fingerprint: fingerprint(raw),
             updates_applied: 0,
+            primary_stream: raw.to_vec(),
         })
     }
 
@@ -114,6 +119,51 @@ impl BoardState {
             stream,
             changed_bytes,
         }))
+    }
+
+    /// Update frames that take a freshly primary-configured board back to
+    /// the recorded contents of every chip (after a heal). Frames that touch
+    /// bank 00 use WRITE_DATA_CLK so clock dividers take effect.
+    pub fn restore_plans(&self) -> Result<Vec<UpdatePlan>, ConfigError> {
+        let primary = ConfigStream::parse(&self.primary_stream)?;
+        let mut plans = Vec::new();
+        for (chip, frame) in primary.frames.iter().enumerate().take(self.chips.len()) {
+            let base = ConfigImage::from_frame(frame)?;
+            let target = self.image(chip)?;
+            let blocks = base.diff(&target);
+            if blocks.is_empty() {
+                continue;
+            }
+            let clocks = blocks.iter().any(|b| b.bank == 0x00);
+            let control = Control(
+                Control::END_EXECUTE
+                    | if clocks {
+                        Control::WRITE_DATA_CLK
+                    } else {
+                        Control::WRITE_DATA
+                    },
+            );
+            let frame = Frame {
+                header: Header::Update {
+                    addr: self.chips[chip].addr,
+                },
+                control,
+                blocks,
+            };
+            let stream = frame.to_update_stream()?;
+            let changed_bytes = base
+                .changes(&target)
+                .iter()
+                .filter(|c| c.3.is_some())
+                .count();
+            plans.push(UpdatePlan {
+                chip,
+                frame,
+                stream,
+                changed_bytes,
+            });
+        }
+        Ok(plans)
     }
 
     /// Record a plan the board accepted.

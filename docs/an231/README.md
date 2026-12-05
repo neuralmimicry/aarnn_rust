@@ -12,7 +12,9 @@ command-line front end.
 | Parse and re-emit `.ahf` configuration files | Done. All five Okika samples re-serialise byte for byte. |
 | Primary configuration of all four chips from Rust | Verified on hardware: 445 bytes in 0.94 ms at 4 MHz SPI, ACTIVATE and ERR_B high. |
 | Live reconfiguration (update frames, no reset) | Verified on hardware: a 16-byte frame retunes one chip's oscillator from 79 kHz to 141 kHz and back while the others keep running. |
-| Host record of chip contents (no readback on the board) | Done (`BoardState`, persisted JSON). |
+| Host record of chip contents (no readback on the board) | Done (`BoardState`, persisted JSON, including the primary stream). |
+| Self-healing | Verified on hardware: after a RESET_B pulse (simulated brown-out) `pika heal`, or `pika serve` on its own within one check interval, re-programs the primary and replays the live changes in 132 ms. |
+| Real-time service | `pika serve` owns the board and answers JSON requests on 127.0.0.1:7979 (status, measure, state, osc, program, heal). |
 | Frequency measurement on the IO5 lines | About 14 MS/s GPIO sampling, median over separately timed chunks: repeatable to 0.03 %. |
 | Sine oscillator CAM | Decoded from hardware sweeps (see "Sine oscillator"); `pika osc` tunes it live, closed loop, 500 Hz-300 kHz within 0.3 %. |
 | Clock0 divider | Decoded: bank 00 byte 7 = divisor / 2 (write with WRITE_DATA_CLK). |
@@ -32,7 +34,19 @@ pika status
 pika osc --chip 0 --freq 5000 --allow-clock   # synthesise, send live, measure, correct
 pika sweep --chip 0 --bank 3 --byte 3          # step one CAB byte live and restore it
 pika poke --chip 0 --bank 3 --byte 3 --value 0x40   # one byte (CAB banks; bank 00 needs --experimental)
+pika latency --chip 0 design.ahf --spi-hz 32000000  # time a live update
+pika heal                                      # re-program + replay after a lost configuration
+pika serve                                     # long-running owner of the board (JSON on 127.0.0.1:7979)
 ```
+
+`pika serve` takes one JSON request per line, one per connection, for example
+`{"op":"osc","chip":2,"freq":33000,"allow_clock":true}` or `{"op":"status"}`. Every
+`--check-ms` it reads the status pins and heals the board (at most every 30 s) when the
+chips are no longer configured and clocked. It listens on loopback only and has no
+authentication; put it behind the bridge or another local client, not on the network.
+
+Live updates take effect within one output period: about 25 us host-to-effect at 32 MHz
+SPI (75 us at 4 MHz).
 
 Off the Pi (no feature needed): `pika parse`, `pika dump`, `pika diff`.
 

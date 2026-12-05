@@ -78,8 +78,9 @@ enum Command {
         #[arg(long, default_value_t = 3)]
         debounce: usize,
     },
-    /// Retune the sine oscillator in CAB `cab` of `chip` to `freq` Hz with a
-    /// live update, then measure it.
+    /// Retune the sine oscillator in CAB `cab` of `chip` to `freq` Hz with
+    /// live updates, measuring and correcting (closed loop). The CAB must
+    /// hold a sine oscillator; the CAB clock is read from the board state.
     #[cfg(all(feature = "pika", target_os = "linux"))]
     Osc {
         #[arg(long)]
@@ -88,11 +89,6 @@ enum Command {
         freq: f64,
         #[arg(long, default_value_t = 1)]
         cab: u8,
-        #[arg(long, default_value_t = aarnn_an231::cam::DEFAULT_CAB_CLOCK_HZ)]
-        cab_clock: f64,
-        /// Retune even if the CAB does not look like a sine oscillator.
-        #[arg(long)]
-        force: bool,
         /// Also choose Clock0 (bank 00 byte 7) for the target. Clock0 may be
         /// shared by other CAMs on the chip, so this must be explicit.
         #[arg(long)]
@@ -103,6 +99,24 @@ enum Command {
         /// Stop correcting once within this fraction of the target.
         #[arg(long, default_value_t = 0.001)]
         tolerance: f64,
+        #[arg(long, default_value_t = 4_000_000)]
+        spi_hz: u32,
+    },
+    /// Re-program the recorded primary stream and replay the live changes
+    /// recorded since (for a board that lost its configuration).
+    #[cfg(all(feature = "pika", target_os = "linux"))]
+    Heal {
+        #[arg(long, default_value_t = 4_000_000)]
+        spi_hz: u32,
+    },
+    /// Own the board and serve JSON requests (one line per connection);
+    /// heal automatically when the chips lose their configuration.
+    #[cfg(all(feature = "pika", target_os = "linux"))]
+    Serve {
+        #[arg(long, default_value = "127.0.0.1:7979")]
+        listen: String,
+        #[arg(long, default_value_t = 2_000)]
+        check_ms: u64,
         #[arg(long, default_value_t = 4_000_000)]
         spi_hz: u32,
     },
@@ -387,103 +401,58 @@ fn run(cli: Cli) -> Result<(), String> {
             chip,
             freq,
             cab,
-            cab_clock,
-            force,
             allow_clock,
             passes,
             tolerance,
             spi_hz,
         } => {
-            use aarnn_an231::cam::{SineOscillator, cab_bank_a};
-            use aarnn_an231::pika::pins;
             let mut state = BoardState::load(&state_file)
                 .map_err(|e| format!("{}: {e}", state_file.display()))?;
-            let bank = cab_bank_a(cab).map_err(|e| e.to_string())?;
-            let current = state.image(chip).map_err(|e| e.to_string())?;
-            let caps: Option<Vec<u8>> = (0..8).map(|b| current.get(bank, b)).collect();
-            let looks = caps
-                .as_ref()
-                .map(|c| SineOscillator::looks_like(c.as_slice().try_into().unwrap()))
-                .unwrap_or(false);
-            if !looks && !force {
-                return Err(format!(
-                    "chip {chip} CAB{cab} does not look like a sine oscillator ({caps:02X?}); use --force to override"
-                ));
-            }
             let board = aarnn_an231::pika::PikaBoard::open(spi_hz).map_err(|e| e.to_string())?;
-            let pin = pins::IO5.get(chip).ok_or("chip out of range")?.0;
-            // Closed loop: synthesise for an aim point, send it live, measure,
-            // and move the aim point by the observed ratio.
-            use aarnn_an231::cam::{
-                CLOCK0_BANK, CLOCK0_BYTE, PIKA_ACLK_HZ, choose_clock0_code, clock0_hz,
-            };
-            use aarnn_an231::config::Control;
-            let clock_code = allow_clock.then(|| choose_clock0_code(freq, PIKA_ACLK_HZ));
-            let f_cab = clock_code
-                .map(|c| clock0_hz(PIKA_ACLK_HZ, c))
-                .unwrap_or(cab_clock);
-            let mut aim = freq;
-            for pass in 1..=passes.max(1) {
-                let osc = SineOscillator::synthesize(aim, f_cab).map_err(|e| e.to_string())?;
-                let mut target = state.image(chip).map_err(|e| e.to_string())?;
-                let clock_changes = match clock_code {
-                    Some(code) => {
-                        let changes = target.get(CLOCK0_BANK, CLOCK0_BYTE) != Some(code);
-                        target
-                            .set(CLOCK0_BANK, CLOCK0_BYTE, code)
-                            .map_err(|e| e.to_string())?;
-                        changes
-                    }
-                    None => false,
-                };
-                target
-                    .apply_blocks(&[osc.block(cab).map_err(|e| e.to_string())?])
-                    .map_err(|e| e.to_string())?;
-                let control = Control(
-                    Control::END_EXECUTE
-                        | if clock_changes {
-                            Control::WRITE_DATA_CLK
-                        } else {
-                            Control::WRITE_DATA
-                        },
-                );
-                let mut sent = 0;
-                if let Some(plan) = state
-                    .plan_with(chip, &target, control)
-                    .map_err(|e| e.to_string())?
-                {
-                    let status = board
-                        .write_stream(&plan.stream)
-                        .map_err(|e| e.to_string())?;
-                    if !(status.err_b && status.activate) {
-                        return Err(format!("update rejected, state unchanged: {status:?}"));
-                    }
-                    state.commit(&plan).map_err(|e| e.to_string())?;
-                    state.save(&state_file).map_err(|e| e.to_string())?;
-                    sent = plan.stream.len();
-                }
-                // A clock change re-settles the CAB (auto-null) before the
-                // output is stable.
-                std::thread::sleep(std::time::Duration::from_millis(if clock_changes {
-                    600
-                } else {
-                    50
-                }));
-                let chunk = ((14.0e6 * 8.0 / freq) as usize).clamp(20_000, 2_000_000);
-                let est = board.measure_io5(if chunk > 200_000 { 8 } else { 40 }, chunk, 3);
-                let measured = est.iter().find(|e| e.pin == pin).ok_or("pin")?.freq_hz;
-                let error = (measured - freq) / freq;
+            let result = aarnn_an231::control::tune_oscillator(
+                &board,
+                &mut state,
+                chip,
+                freq,
+                cab,
+                allow_clock,
+                passes,
+                tolerance,
+            );
+            state.save(&state_file).map_err(|e| e.to_string())?;
+            for p in result.map_err(|e| e.to_string())? {
                 println!(
-                    "pass {pass}: chip {chip} CAB{cab} clock {:.0} Hz, aim {aim:.0} Hz, codes {:02X?} ({sent}-byte update), measured {measured:.0} Hz ({:+.2} % vs {freq:.0})",
-                    f_cab,
-                    osc.caps,
-                    error * 100.0
+                    "pass {}: chip {chip} CAB{cab} clock {:.0} Hz, aim {:.0} Hz, codes {:02X?} ({}-byte update), measured {:.0} Hz ({:+.2} % vs {freq:.0})",
+                    p.pass,
+                    p.clock_hz,
+                    p.aim_hz,
+                    p.caps,
+                    p.sent_bytes,
+                    p.measured_hz,
+                    p.error * 100.0
                 );
-                if measured <= 0.0 || error.abs() <= tolerance {
-                    break;
-                }
-                aim *= freq / measured;
             }
+        }
+        #[cfg(all(feature = "pika", target_os = "linux"))]
+        Command::Heal { spi_hz } => {
+            let mut state = BoardState::load(&state_file)
+                .map_err(|e| format!("{}: {e}", state_file.display()))?;
+            let board = aarnn_an231::pika::PikaBoard::open(spi_hz).map_err(|e| e.to_string())?;
+            let report =
+                aarnn_an231::control::heal(&board, &mut state).map_err(|e| e.to_string())?;
+            println!("{}", json(&report)?);
+        }
+        #[cfg(all(feature = "pika", target_os = "linux"))]
+        Command::Serve {
+            listen,
+            check_ms,
+            spi_hz,
+        } => {
+            let mut service = aarnn_an231::service::Service::new(spi_hz, &state_file)
+                .map_err(|e| e.to_string())?;
+            service
+                .run(&listen, std::time::Duration::from_millis(check_ms))
+                .map_err(|e| e.to_string())?;
         }
         #[cfg(all(feature = "pika", target_os = "linux"))]
         Command::Poke {
