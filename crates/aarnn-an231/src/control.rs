@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::cam::{
-    CLOCK0_BANK, CLOCK0_BYTE, CamError, PIKA_ACLK_HZ, SineOscillator, cab_bank_a,
+    CLOCK0_BANK, CLOCK0_BYTE, CamError, Comparator, PIKA_ACLK_HZ, SineOscillator, cab_bank_a,
     choose_clock0_code, clock0_hz,
 };
 use crate::config::{ConfigError, ConfigStream, Control};
@@ -159,6 +159,67 @@ pub fn tune_oscillator(
             break;
         }
         aim *= freq / measured_hz;
+    }
+    Ok(out)
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DutyPass {
+    pub pass: usize,
+    pub aim: f64,
+    pub c0: u8,
+    pub c1: u8,
+    pub sent_bytes: usize,
+    pub measured_duty: f64,
+    pub measured_hz: f64,
+}
+
+/// Set the pulse width of a comparator that slices a sine (CAB bank A bytes
+/// 0-1, as in Okika's `4osc_comp`), closed loop on the measured IO5P duty.
+/// The caller asserts the CAB holds that comparator: the bytes are
+/// capacitor codes either way, so a wrong CAB is mistuned, not damaged.
+pub fn tune_comparator(
+    board: &PikaBoard,
+    state: &mut BoardState,
+    chip: usize,
+    duty: f64,
+    cab: u8,
+    passes: usize,
+) -> Result<Vec<DutyPass>, ControlError> {
+    if chip >= state.chips.len() {
+        return Err(ControlError::NoChip(chip));
+    }
+    let pin = pins::IO5.get(chip).ok_or(ControlError::NoChip(chip))?.0;
+    let mut aim = duty;
+    let mut out = Vec::new();
+    for pass in 1..=passes.max(1) {
+        let cmp = Comparator::synthesize(aim.clamp(0.01, 0.5))?;
+        let mut target = state.image(chip)?;
+        target.apply_blocks(&[cmp.block(cab)?])?;
+        let mut sent_bytes = 0;
+        if let Some(plan) = state.plan(chip, &target)? {
+            apply(board, state, &plan)?;
+            sent_bytes = plan.stream.len();
+        }
+        std::thread::sleep(Duration::from_millis(50));
+        let est = board.measure_io5(40, 20_000, 3);
+        let e = est
+            .iter()
+            .find(|e| e.pin == pin)
+            .ok_or(ControlError::NoChip(chip))?;
+        out.push(DutyPass {
+            pass,
+            aim,
+            c0: cmp.c0,
+            c1: cmp.c1,
+            sent_bytes,
+            measured_duty: e.high_fraction,
+            measured_hz: e.freq_hz,
+        });
+        if (e.high_fraction - duty).abs() <= 0.005 {
+            break;
+        }
+        aim += duty - e.high_fraction;
     }
     Ok(out)
 }

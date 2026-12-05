@@ -123,6 +123,21 @@ enum Command {
         #[arg(long, default_value_t = 4_000_000)]
         spi_hz: u32,
     },
+    /// Set the pulse width of a comparator slicing a sine (CAB bank A bytes
+    /// 0-1, as in Okika's 4osc_comp), closed loop on the measured duty.
+    #[cfg(all(feature = "pika", target_os = "linux"))]
+    Duty {
+        #[arg(long)]
+        chip: usize,
+        #[arg(long)]
+        duty: f64,
+        #[arg(long, default_value_t = 1)]
+        cab: u8,
+        #[arg(long, default_value_t = 3)]
+        passes: usize,
+        #[arg(long, default_value_t = 4_000_000)]
+        spi_hz: u32,
+    },
     /// Write one byte of one chip with a live update. CAB banks (03-0A) are
     /// allowed; bank 00 (clocks/power) needs --experimental; IO and routing
     /// banks (01, 02) are refused (output contention can damage hardware).
@@ -433,6 +448,27 @@ fn run(cli: Cli) -> Result<(), String> {
                     p.sent_bytes,
                     p.measured_hz,
                     p.error * 100.0
+                );
+            }
+        }
+        #[cfg(all(feature = "pika", target_os = "linux"))]
+        Command::Duty {
+            chip,
+            duty,
+            cab,
+            passes,
+            spi_hz,
+        } => {
+            let mut state = BoardState::load(&state_file)
+                .map_err(|e| format!("{}: {e}", state_file.display()))?;
+            let board = aarnn_an231::pika::PikaBoard::open(spi_hz).map_err(|e| e.to_string())?;
+            let result =
+                aarnn_an231::control::tune_comparator(&board, &mut state, chip, duty, cab, passes);
+            state.save(&state_file).map_err(|e| e.to_string())?;
+            for p in result.map_err(|e| e.to_string())? {
+                println!(
+                    "pass {}: chip {chip} CAB{cab} aim {:.3}, C0/C1 {:02X}/{:02X} ({}-byte update), measured duty {:.3} at {:.0} Hz (target {duty:.3})",
+                    p.pass, p.aim, p.c0, p.c1, p.sent_bytes, p.measured_duty, p.measured_hz
                 );
             }
         }

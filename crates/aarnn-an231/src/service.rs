@@ -7,6 +7,7 @@
 //!
 //! Requests: `{"op":"status"}`, `{"op":"measure"}`, `{"op":"state"}`,
 //! `{"op":"osc","chip":0,"freq":5000,"allow_clock":true}`,
+//! `{"op":"duty","chip":0,"duty":0.25}` (comparator pulse width),
 //! `{"op":"program","file":"/path/design.ahf"}`, `{"op":"heal"}`.
 //!
 //! Every `check` interval the status pins are read; if the chips are no
@@ -45,6 +46,14 @@ pub enum Request {
         passes: usize,
         #[serde(default = "tolerance")]
         tolerance: f64,
+    },
+    Duty {
+        chip: usize,
+        duty: f64,
+        #[serde(default = "one")]
+        cab: u8,
+        #[serde(default = "three")]
+        passes: usize,
     },
     Program {
         file: String,
@@ -130,6 +139,20 @@ impl Service {
                     passes,
                     tolerance,
                 );
+                self.save();
+                Ok(json!(result.map_err(err)?))
+            }
+            Request::Duty {
+                chip,
+                duty,
+                cab,
+                passes,
+            } => {
+                let state = self
+                    .state
+                    .as_mut()
+                    .ok_or("no board state: program the board first")?;
+                let result = control::tune_comparator(&self.board, state, chip, duty, cab, passes);
                 self.save();
                 Ok(json!(result.map_err(err)?))
             }

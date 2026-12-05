@@ -193,6 +193,21 @@ hardware, with closed-loop correction:
 
 Each retune is a 15-19 byte update frame with no reset.
 
+## Comparator (pulse width)
+
+In Okika's `4osc_comp` the comparator sits in CAB1 and slices the sine oscillator, which
+the design moved to CAB4 with every byte identical (a CAM relocates by +2 banks per CAB).
+Sweeping CAB1 bank A bytes 0 and 1 live (`tests/data/sweeps/comp_*`) gives a threshold
+of C1/C0 times a reference, against an oscillator peak of about 1.472 of it:
+
+```
+duty = acos( (C1 / C0) / 1.472 ) / pi     (0 once C1/C0 >= 1.472)
+```
+
+The frequency does not move. `cam::Comparator` predicts and synthesises the codes;
+`pika duty --chip 0 --duty 0.25` (or `{"op":"duty",...}` on `pika serve`) sets it closed
+loop. On hardware: 0.10 -> 0.102, 0.25 -> 0.248, 0.45 -> 0.449, each a 10-byte update.
+
 ## Sources
 
 - Okika Pi.Ka Board Python Programming Quick Start (Rev 4 PCB, with schematic) and the

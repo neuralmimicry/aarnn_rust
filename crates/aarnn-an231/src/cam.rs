@@ -177,6 +177,67 @@ impl SineOscillator {
     }
 }
 
+/// Comparator threshold (CAB bank A bytes 0-1), as placed in Okika's
+/// `4osc_comp` design, where it slices the chip's sine oscillator.
+///
+/// Decoded on 5 Dec 2026 by sweeping both bytes live and measuring the IO5P
+/// duty (`tests/data/sweeps/comp_*`): the threshold is the capacitor ratio
+/// C1/C0 times a reference, and the oscillator's peak is about 1.472 of that
+/// reference, so
+///
+/// ```text
+/// duty = acos((C1 / C0) / 1.472) / pi        (0 once C1/C0 >= 1.472)
+/// ```
+///
+/// The frequency is unchanged; only the pulse width moves.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Comparator {
+    pub c0: u8,
+    pub c1: u8,
+}
+
+/// Oscillator peak relative to the comparator reference in `4osc_comp`.
+pub const COMPARATOR_PEAK_RATIO: f64 = 1.472;
+
+impl Comparator {
+    pub fn predict_duty(&self) -> f64 {
+        if self.c0 == 0 {
+            return 0.0;
+        }
+        let r = f64::from(self.c1) / f64::from(self.c0) / COMPARATOR_PEAK_RATIO;
+        if r >= 1.0 {
+            0.0
+        } else {
+            r.max(-1.0).acos() / std::f64::consts::PI
+        }
+    }
+
+    /// Codes for a duty in (0, 0.5]: C0 kept large (fine ratio steps), C1
+    /// chosen for the closest duty.
+    pub fn synthesize(duty: f64) -> Result<Self, CamError> {
+        if !(0.01..=0.5).contains(&duty) {
+            return Err(CamError::OutOfRange(duty, 0.01, 0.5));
+        }
+        let ratio = (std::f64::consts::PI * duty).cos() * COMPARATOR_PEAK_RATIO;
+        let mut best: Option<(f64, Self)> = None;
+        for c0 in (128u16..=255).rev() {
+            let c1 = (ratio * f64::from(c0)).round().clamp(1.0, 255.0) as u8;
+            let cmp = Self { c0: c0 as u8, c1 };
+            let err = (cmp.predict_duty() - duty).abs();
+            if best.as_ref().is_none_or(|(e, _)| err < *e - 1e-12) {
+                best = Some((err, cmp));
+            }
+        }
+        best.map(|(_, c)| c)
+            .ok_or(CamError::OutOfRange(duty, 0.01, 0.5))
+    }
+
+    /// The update block for CAB `cab` (bank A bytes 0-1).
+    pub fn block(&self, cab: u8) -> Result<Block, CamError> {
+        Ok(Block::new(cab_bank_a(cab)?, 0, vec![self.c0, self.c1])?)
+    }
+}
+
 fn amplitude_code(coupling: u32, ratio: f64) -> u8 {
     ((f64::from(coupling) / ratio).round() as u32).clamp(1, 255) as u8
 }
@@ -288,6 +349,54 @@ mod tests {
                 "{target}: couplings {c3}/{c6} stay well resolved"
             );
         }
+    }
+
+    #[test]
+    fn comparator_model_matches_the_duty_sweeps() {
+        let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/sweeps");
+        for (byte, base) in [
+            (0usize, Comparator { c0: 0xFC, c1: 0xBD }),
+            (1, Comparator { c0: 0xFC, c1: 0xBD }),
+        ] {
+            let text =
+                std::fs::read_to_string(format!("{dir}/comp_fpaa0_b03_byte{byte}.csv")).unwrap();
+            for line in text.lines().skip(1) {
+                let cols: Vec<&str> = line.split(',').collect();
+                let code: u8 = cols[0].parse().unwrap();
+                let duty: f64 = cols[2].parse().unwrap();
+                let mut c = base;
+                if byte == 0 {
+                    c.c0 = code
+                } else {
+                    c.c1 = code
+                }
+                let predicted = c.predict_duty();
+                assert!(
+                    (predicted - duty).abs() < 0.06,
+                    "byte {byte} code {code}: predicted {predicted:.3}, measured {duty:.3}"
+                );
+            }
+        }
+        // Okika's own setting gives about a third.
+        assert!((Comparator { c0: 0xFC, c1: 0xBD }.predict_duty() - 0.33).abs() < 0.01);
+    }
+
+    #[test]
+    fn comparator_synthesis_hits_the_requested_duty() {
+        for duty in [0.05, 0.1, 0.25, 0.33, 0.45, 0.5] {
+            let c = Comparator::synthesize(duty).unwrap();
+            assert!(
+                (c.predict_duty() - duty).abs() < 0.01,
+                "{duty}: {c:?} -> {}",
+                c.predict_duty()
+            );
+            assert!(c.c0 >= 128);
+        }
+        assert!(Comparator::synthesize(0.7).is_err());
+        assert_eq!(
+            Comparator { c0: 0xFC, c1: 0xBD }.block(1).unwrap().bank,
+            0x03
+        );
     }
 
     #[test]
