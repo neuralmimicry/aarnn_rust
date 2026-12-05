@@ -344,6 +344,14 @@ jobs:
         if: matrix.runner_arch != 'ARM64'
         run: cargo test --locked -p aarnn-ames
 
+      - name: Run AN231E04 / Pi.Ka crate tests
+        # crates/aarnn-an231 is a workspace crate outside the default
+        # members. Its tests are hardware-free (stream parsing, the decoded
+        # CAM models against recorded sweeps, planning, persistence); the
+        # pika feature only adds GPIO/SPI code, which is compiled here too.
+        # Runs on both architectures: the board host is a 64-bit Pi.
+        run: cargo test --locked -p aarnn-an231 --all-features
+
       - name: Run doctests and Phase 0 fixture
         env:
           NM_DISABLE_OPENCL: "1"

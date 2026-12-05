@@ -72,6 +72,8 @@ network_drosophila.json
 *.7z
 *.rar
 data/
+# AN231E04 test fixtures: Okika designs (MIT-0) and measured sweeps (MIT).
+!crates/aarnn-an231/tests/data/
 *.mp4
 # Small checked-in media fixture used to verify video-container audio decoding.
 !tests/fixtures/video-with-audio.mp4
