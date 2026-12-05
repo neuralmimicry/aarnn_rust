@@ -167,7 +167,39 @@ pub const FPAA_MEASURE_SD_FRACTION: f64 = 0.0021;
 /// Estimated cost of one `sin` and a multiply-add per layer per tick.
 pub const RHYTHM_CPU_NS_PER_TICK: f64 = 20.0;
 
-const UNDECODED: &str = "no verified bitstream: CAB routing (banks 01/02) not decoded, so the design in fpaa/okika cannot be built without vendor tools; the kernel stays in software";
+/// Shared by every analogue kernel: what the Pi.Ka and the decode allow
+/// today (docs/an231/routing.md).
+const BLOCKER: &str = "no verified bitstream: of the routing, only layouts and input codes seen in public designs are decoded (aarnn_an231::routing), IO-cell routing in banks 01/02 is not, and the Pi.Ka gives a kernel no analogue input and only IO5P/IO5N as digital outputs; the structures below have not been measured on hardware";
+
+/// Why each analogue kernel stays in software: what it needs beyond
+/// [`BLOCKER`].
+fn unavailable_reason(id: KernelId) -> String {
+    let specific = match id {
+        KernelId::SynapticFilter => {
+            "the AMPA/NMDA/GABA branches map to FilterBilinear low-pass sections (caps bank A 7/5/6, vendor formula, codes reproduced exactly), but the bilinear layout is known only paired with GainInv and a dual-input comparator, its output never reaches IO5 in a public design, no public design feeds it from an on-chip source (PeriodicWave/LUT to filter input code unseen), and the weighted summing node (SumFilter/SumInv layouts) is unseen"
+        }
+        KernelId::ShortTermPlasticity => {
+            "needs two leaky integrators (FilterBilinear decoded, unmeasured) and a u*x multiplier: no public design contains a Multiplier layout, and the presynaptic pulse input has no path"
+        }
+        KernelId::AdaptiveThresholdHomeostasis => {
+            "needs a spike-driven accumulator, 200 ms-2 s leaks (at the largest Cint/Cout of 255 a bilinear section needs a prescaled CAB clock of about 0.13-1.3 kHz, decoded but untested for this CAM) and a comparator against a variable reference: no public design feeds a comparator from a bilinear filter or sets its reference from another CAB"
+        }
+        KernelId::ActiveDendrite => {
+            "needs a calcium integrator, a plateau trigger and a leaky memory chained across CABs: Integrator, SumFilter and Hold layouts are in no public design, and the comparator-to-integrator path is unseen"
+        }
+        KernelId::GapJunctionField => {
+            "needs resistive coupling between several membrane nodes (SumInv/SumFilter layouts, unseen) and observation of each node, but a chip exposes only IO5P/IO5N"
+        }
+        KernelId::MorphologyTransmission => {
+            "attenuation (GainInv, decoded) and cascaded filters (FilterBiquad CAB4->CAB2->CAB3 chain, decoded) exist in the sonar, but its input (IO2 bypass) and output (comparator to pins 39/42) are not readable on the Pi.Ka and their bank 02 routing is not decoded; DelayLine layout unseen"
+        }
+        KernelId::TripletScalingDaleHybrid => {
+            "needs pre/post trace integrators and a metaplastic gain cell: GainVoltageControlled and Multiplier layouts are in no public design, and the traces have no input path"
+        }
+        _ => "not an analogue kernel",
+    };
+    format!("{BLOCKER}; {}: {specific}", id.id())
+}
 
 /// Parameters of both rhythm kernels, in this order.
 pub const RHYTHM_LOG2_RATIO: usize = 0;
@@ -312,7 +344,7 @@ impl Catalogue {
                 kind: KernelKind::Analogue,
                 substrate: Substrate::Fpaa,
                 status: KernelStatus::Unavailable {
-                    reason: UNDECODED.into(),
+                    reason: unavailable_reason(id),
                 },
                 params: Vec::new(),
                 cost: KernelCost {
@@ -324,7 +356,9 @@ impl Catalogue {
                 fidelity: None,
                 reach_hz: None,
                 hardware_share: 1.0,
-                provenance: format!("design manifest fpaa/okika/{manifest} (no .ahf)"),
+                provenance: format!(
+                    "design manifest fpaa/okika/{manifest} (no .ahf); decoded building blocks in docs/an231/routing.md"
+                ),
             });
         }
         Self { kernels }
@@ -380,7 +414,10 @@ mod tests {
         );
         for k in c.kernels.iter().filter(|k| k.kind == KernelKind::Analogue) {
             match &k.status {
-                KernelStatus::Unavailable { reason } => assert!(reason.contains("routing")),
+                KernelStatus::Unavailable { reason } => {
+                    assert!(reason.contains("not been measured on hardware"));
+                    assert!(reason.contains(k.id.id()), "{reason}");
+                }
                 other => panic!("{:?} should be unavailable, is {other:?}", k.id),
             }
         }
