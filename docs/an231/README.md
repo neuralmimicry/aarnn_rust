@@ -208,8 +208,13 @@ With the system prescaler (bank 00 byte 9: ACLK / (2 x value), 0 = none; mapped 
 | 1 Hz (delta) | +0.20 % | 62 Hz |
 
 Below 2 kHz the measurement takes about 2000 evenly spaced samples per period
-(`Gpio::sample_spaced`). Bank 00 byte 8 is another clock the oscillator needs: changing
-it from 05 stops the output (restore it to recover).
+(`Gpio::sample_spaced`).
+
+Bank 00 byte 8 is a clock power-up mask: the oscillator runs only while bits 0 and 2 are
+both set (05, 07, 15, 25, 45, 85 work; 00, 01, 04, 06, 0A stop it), and the upper bits do
+not affect it. Okika's designs fit bit 0 = master enable and bits 2-5 = Clock0-Clock3
+power-ups (4osc 05: Clock0; 4osc_sq 0D: Clock0+1; 4osc_dig 25: Clock0+3; FPAASonar 1D:
+Clock0+1+2). Only bits 0 and 2 are confirmed on hardware.
 
 ## Comparator (pulse width)
 
