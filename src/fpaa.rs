@@ -417,13 +417,64 @@ fn read_trimmed(path: &Path) -> Option<String> {
     }
 }
 
+/// Board status from a local `pika serve` (crates/aarnn-an231), which owns
+/// an Okika Pi.Ka and reads its status pins: (configured and clocked, note).
+/// The address comes from AARNN_PIKA_SERVE_ADDR (default 127.0.0.1:7979;
+/// "off" disables the query).
+fn pika_serve_status() -> Option<(bool, String)> {
+    use std::io::{BufRead, BufReader, Write};
+    let addr =
+        std::env::var("AARNN_PIKA_SERVE_ADDR").unwrap_or_else(|_| "127.0.0.1:7979".to_string());
+    if addr.eq_ignore_ascii_case("off") {
+        return None;
+    }
+    let addr: std::net::SocketAddr = addr.parse().ok()?;
+    let stream =
+        std::net::TcpStream::connect_timeout(&addr, std::time::Duration::from_millis(300)).ok()?;
+    stream
+        .set_read_timeout(Some(std::time::Duration::from_secs(2)))
+        .ok()?;
+    (&stream).write_all(b"{\"op\":\"status\"}\n").ok()?;
+    let mut line = String::new();
+    BufReader::new(&stream).read_line(&mut line).ok()?;
+    parse_pika_serve_status(&line)
+}
+
+fn parse_pika_serve_status(line: &str) -> Option<(bool, String)> {
+    let v: serde_json::Value = serde_json::from_str(line.trim()).ok()?;
+    let result = v.get("result")?;
+    let ready = result.get("ready")?.as_bool()?;
+    let primary = result
+        .get("primary")
+        .and_then(|p| p.as_str())
+        .unwrap_or("none");
+    Some((
+        ready,
+        format!(
+            "pika serve: {} (primary {primary})",
+            if ready {
+                "FPAAs configured and clocked"
+            } else {
+                "FPAAs not configured"
+            }
+        ),
+    ))
+}
+
 fn detect_pihat(config: &FpaaConfig) -> Option<FpaaTransportInfo> {
     let spi_path = PathBuf::from(&config.spi_device);
     if !spi_path.exists() {
         return None;
     }
-    let gpio_present = Path::new("/dev/gpiomem").exists() || Path::new("/sys/class/gpio").exists();
+    let mut gpio_present =
+        Path::new("/dev/gpiomem").exists() || Path::new("/sys/class/gpio").exists();
     let mut detail_parts = Vec::new();
+    // A running `pika serve` knows from the status pins whether the chips are
+    // actually configured; device nodes alone only show the bus exists.
+    if let Some((ready, note)) = pika_serve_status() {
+        gpio_present = ready;
+        detail_parts.push(note);
+    }
     if let Some(product) = read_trimmed(Path::new("/proc/device-tree/hat/product"))
         .or_else(|| read_trimmed(Path::new("/sys/firmware/devicetree/base/hat/product")))
     {
@@ -1130,6 +1181,21 @@ pub fn startup_probe(config: &FpaaConfig) -> FpaaRuntimeStatus {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn pika_serve_status_lines_parse() {
+        let ready = r#"{"ok":true,"result":{"pins":{"activate":true,"cfgflg_b":true,"err_b":true,"reset_b":true},"primary":"fnv1a64:9069df44571e5a0d:445","ready":true,"updates_applied":0}}"#;
+        let (ok, note) = super::parse_pika_serve_status(ready).unwrap();
+        assert!(ok);
+        assert!(
+            note.contains("configured and clocked")
+                && note.contains("fnv1a64:9069df44571e5a0d:445")
+        );
+        let held = r#"{"ok":true,"result":{"ready":false,"primary":null}}"#;
+        assert!(!super::parse_pika_serve_status(held).unwrap().0);
+        assert!(super::parse_pika_serve_status("not json").is_none());
+        assert!(super::parse_pika_serve_status(r#"{"ok":false,"error":"x"}"#).is_none());
+    }
+
     use super::*;
 
     #[test]
