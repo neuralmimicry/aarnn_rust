@@ -360,6 +360,26 @@ jobs:
         # run to run. Runs on both architectures (the board host is a Pi).
         run: cargo test --locked -p aarnn-fpaa-orchestrator
 
+      - name: Run AMES web service tests
+        # crates/aarnn-ames-web is a workspace crate outside the default
+        # members. Its tests drive the HTTP API against the contract (auth on
+        # and off with a mock Customers, the pending-to-ready job flow, ingest
+        # validation, the fleet registry, capacity and metrics), the PCB
+        # placement/autorouter DRC tests and the ngspice waveform jobs.
+        # ngspice is installed when the runner allows it; without it the
+        # waveform tests skip. Runs on both architectures.
+        shell: bash
+        run: |
+          if ! command -v ngspice >/dev/null 2>&1; then
+            if command -v apt-get >/dev/null 2>&1 && sudo -n true 2>/dev/null; then
+              sudo -n apt-get install -y --no-install-recommends ngspice >/dev/null \
+                || echo "::warning::ngspice could not be installed; SPICE waveform tests will skip"
+            else
+              echo "::warning::ngspice is not available; SPICE waveform tests will skip"
+            fi
+          fi
+          cargo test --locked -p aarnn-ames-web
+
       - name: Run doctests and Phase 0 fixture
         env:
           NM_DISABLE_OPENCL: "1"

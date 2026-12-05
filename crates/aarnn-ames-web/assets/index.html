@@ -1,0 +1,92 @@
+<!doctype html>
+<!--
+SPDX-FileCopyrightText: masterkiga
+SPDX-License-Identifier: MIT
+
+Licensed under the MIT License. See LICENSE in the project root.
+-->
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="ames-base" content="__BASE__">
+  <title>AMES · NeuralMimicry</title>
+  <link rel="icon" type="image/png" href="__BASE__/assets/neuralmimicryicon512.png">
+  <link rel="stylesheet" href="__BASE__/assets/app.css">
+  <script src="__BASE__/assets/app.js" defer></script>
+</head>
+<body>
+<a class="skip-link" href="#main">Skip to content</a>
+<div class="shell">
+  <header class="site-nav">
+    <div class="site-nav-inner">
+      <a class="site-nav-brand" href="https://neuralmimicry.ai/" aria-label="NeuralMimicry main site">
+        <img class="site-nav-logo" src="__BASE__/assets/neuralmimicryicon512.png" alt="NeuralMimicry logo">
+        <span>NeuralMimicry</span>
+      </a>
+      <nav class="site-nav-links" aria-label="NeuralMimicry site">
+        <a href="https://neuralmimicry.ai/">Home</a>
+        <a href="https://neuralmimicry.ai/about">About</a>
+        <a href="https://neuralmimicry.ai/solutions">Solutions</a>
+        <a href="https://neuralmimicry.ai/news">News</a>
+        <a href="https://neuralmimicry.ai/github">GitHub</a>
+        <a href="https://neuralmimicry.ai/team">Team</a>
+      </nav>
+      <div class="site-nav-actions">
+        <a class="site-nav-link" href="https://neuralmimicry.ai/control-panel">Control Panel</a>
+        <a class="site-nav-link" href="https://aria.neuralmimicry.ai/">Aria Governance</a>
+        <a class="site-nav-link site-nav-cta" href="https://neuralmimicry.ai/contact">Contact</a>
+      </div>
+    </div>
+    <div class="site-utility">
+      <a href="https://neuralmimicry.ai/privacy">Privacy</a>
+      <span aria-hidden="true">|</span>
+      <a href="https://neuralmimicry.ai/terms">Terms</a>
+      <span aria-hidden="true">|</span>
+      <a href="https://neuralmimicry.ai/accessibility">Accessibility</a>
+      <span class="control-version" title="ames-web version __VERSION__">AMES web v__VERSION__</span>
+    </div>
+  </header>
+
+  <section class="hero" aria-labelledby="hero-title">
+    <div class="panel">
+      <div class="status-row">
+        <span class="status" id="live-status" role="status">Live feed connecting</span>
+        <span class="status" id="auth-status" role="status">Checking access</span>
+      </div>
+      <h1 class="title" id="hero-title">AMES</h1>
+      <div class="app-version">AARNN Morphoelectrical Synthesis · FPAA circuits</div>
+      <p class="sub">Circuits that AARNN networks kept on the FPAA: what each one is, the AARNN kernel portion it implements, its SPICE netlist, simulated waveforms of its PCB equivalent, an autorouted board with its bill of materials, and an honest comparison with the pure-software path. The fleet and capacity views show where FPAA hardware is used and where more is needed.</p>
+    </div>
+    <div class="panel login">
+      <div>
+        <label class="label" for="token">Bearer token (optional)</label>
+        <input id="token" type="password" autocomplete="off" placeholder="Customers bearer token for direct access">
+      </div>
+      <div class="actions">
+        <button id="save-token" type="button">Use token</button>
+        <button class="secondary" id="clear-token" type="button">Clear</button>
+      </div>
+      <div class="muted small">Behind Refiner your NeuralMimicry session is used automatically. The token stays in this tab only.</div>
+    </div>
+  </section>
+
+  <nav class="main-tabs" aria-label="AMES views">
+    <a href="#/circuits" data-view="circuits">Circuits</a>
+    <a href="#/experiments" data-view="experiments">Experiments</a>
+    <a href="#/fleet" data-view="fleet">Fleet</a>
+    <a href="#/capacity" data-view="capacity">Capacity</a>
+  </nav>
+
+  <main id="main" tabindex="-1">
+    <section class="panel" id="view" aria-live="polite" aria-busy="true">
+      <p class="muted"><span class="spinner" aria-hidden="true"></span>Loading…</p>
+    </section>
+  </main>
+
+  <footer class="muted">
+    SPICE waveforms show the continuous-time PCB equivalent of each circuit; the FPAA chip itself is measured only as a frequency. Simulated-board records are always marked as such.
+  </footer>
+</div>
+</body>
+</html>
