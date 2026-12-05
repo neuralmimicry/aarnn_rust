@@ -84,6 +84,37 @@ pub fn choose_clocks(target_hz: f64, aclk_hz: f64) -> (u8, u8) {
     best
 }
 
+/// One clock setting under which a sine oscillator can reach every
+/// frequency in `lo_hz..=hi_hz`, so a rhythm can move anywhere in that band
+/// with capacitor-only updates (no clock change, no re-settling). Among the
+/// settings that cover the band, picks the one whose band centre (geometric
+/// mean) sits nearest the accurate ratio 2 pi f / f_cab = 0.12. Returns
+/// (prescaler code, Clock0 code, f_cab), or None when no single clock covers
+/// the band (one clock spans about 200:1).
+pub fn band_clocks(lo_hz: f64, hi_hz: f64, aclk_hz: f64) -> Option<(u8, u8, f64)> {
+    if !(lo_hz > 0.0 && hi_hz >= lo_hz && hi_hz.is_finite()) {
+        return None;
+    }
+    let want = std::f64::consts::TAU * (lo_hz * hi_hz).sqrt() / 0.12;
+    let mut best: Option<(f64, (u8, u8, f64))> = None;
+    for sys in 0u8..=255 {
+        for c0 in 1u8..=255 {
+            let f_cab = cab_clock_hz(aclk_hz, sys, c0);
+            let (lo, hi) = SineOscillator::range_hz(f_cab);
+            if lo > lo_hz || hi < hi_hz {
+                continue;
+            }
+            // Distance from the ideal clock; prefer no or a smaller
+            // prescaler on ties (the prescaler moves every clock on the chip).
+            let cost = (f_cab / want).ln().abs() + f64::from(sys) * 1e-9;
+            if best.as_ref().is_none_or(|(c, _)| cost < *c) {
+                best = Some((cost, (sys, c0, f_cab)));
+            }
+        }
+    }
+    best.map(|(_, b)| b)
+}
+
 /// CAB clock produced by a Clock0 code.
 pub fn clock0_hz(aclk_hz: f64, code: u8) -> f64 {
     aclk_hz / (2.0 * f64::from(code.max(1)))
@@ -115,6 +146,63 @@ pub fn cab_bank_a(cab: u8) -> Result<u8, CamError> {
     Ok(0x03 + 2 * (cab - 1))
 }
 
+/// Effective capacitance of every code of a sine oscillator's capacitor
+/// arrays on one chip, in nominal code units, measured by sweeping each
+/// byte (`control::calibrate_caps`). The nominal model assumes code = value;
+/// real arrays deviate by up to a few per cent per code (differential
+/// non-linearity), which is what limits open-loop accuracy. Bytes 2 and 7
+/// (amplitude control) are not in the frequency formula and stay nominal.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CapTable {
+    pub chip: usize,
+    pub cab: u8,
+    /// `effective[byte][code]`, 8 x 256; nominal where not measured.
+    pub effective: Vec<Vec<f64>>,
+    /// The oscillator codes the sweep started from (the reference: these
+    /// codes are nominal by construction).
+    pub base_caps: [u8; 8],
+    pub clock_hz: f64,
+    /// Codes measured (others interpolated).
+    pub measured_points: usize,
+    /// Unix time of the sweep; also keys synthesis memos.
+    pub revision: u64,
+}
+
+impl CapTable {
+    pub fn nominal(chip: usize, cab: u8) -> Self {
+        Self {
+            chip,
+            cab,
+            effective: (0..8).map(|_| (0..256).map(f64::from).collect()).collect(),
+            base_caps: [0; 8],
+            clock_hz: 0.0,
+            measured_points: 0,
+            revision: 0,
+        }
+    }
+
+    pub fn cap(&self, byte: usize, code: u8) -> f64 {
+        self.effective
+            .get(byte)
+            .and_then(|t| t.get(usize::from(code)))
+            .copied()
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .unwrap_or(f64::from(code))
+    }
+
+    /// Largest relative deviation from nominal in each byte's table (codes
+    /// 8-255, where a deviation means something).
+    pub fn max_deviation(&self) -> [f64; 8] {
+        let mut out = [0.0; 8];
+        for (b, slot) in out.iter_mut().enumerate() {
+            *slot = (8u8..=255)
+                .map(|c| (self.cap(b, c) / f64::from(c) - 1.0).abs())
+                .fold(0.0, f64::max);
+        }
+        out
+    }
+}
+
 /// The eight capacitor codes of a sine oscillator (CAB bank A bytes 0-7).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SineOscillator {
@@ -129,6 +217,19 @@ impl SineOscillator {
 
     pub fn coupling(&self) -> (u32, u32) {
         (u32::from(self.caps[3]), u32::from(self.caps[6]))
+    }
+
+    /// Predicted output frequency with a chip's measured capacitances.
+    pub fn predict_hz_cal(&self, f_cab: f64, table: Option<&CapTable>) -> f64 {
+        let Some(t) = table else {
+            return self.predict_hz(f_cab);
+        };
+        let c = |b: usize| t.cap(b, self.caps[b]);
+        let (s1, s2) = (c(0) + c(1), c(4) + c(5));
+        if s1 <= 0.0 || s2 <= 0.0 || self.caps[3] == 0 || self.caps[6] == 0 {
+            return 0.0;
+        }
+        f_cab / std::f64::consts::TAU * (c(3) * c(6) / (s1 * s2)).sqrt()
     }
 
     /// Predicted output frequency.
@@ -163,6 +264,95 @@ impl SineOscillator {
     /// balanced, amplitude bytes at their usual ratio; minimal frequency error
     /// first, then the larger coupling capacitors (finer amplitude control).
     pub fn synthesize(target_hz: f64, f_cab: f64) -> Result<Self, CamError> {
+        Self::search(target_hz, f_cab, None, false, None, &[])
+    }
+
+    /// As `synthesize`, scoring candidates with a chip's measured
+    /// capacitances (and trying neighbouring coupling codes, since the
+    /// nominal pick is not always the closest real one).
+    pub fn synthesize_cal(
+        target_hz: f64,
+        f_cab: f64,
+        table: Option<&CapTable>,
+    ) -> Result<Self, CamError> {
+        Self::search(target_hz, f_cab, None, false, table, &[])
+    }
+
+    /// `synthesize_cal`, never choosing a code set in `avoid` (sets the
+    /// chips rejected).
+    pub fn synthesize_avoiding(
+        target_hz: f64,
+        f_cab: f64,
+        table: Option<&CapTable>,
+        avoid: &[[u8; 8]],
+    ) -> Result<Self, CamError> {
+        Self::search(target_hz, f_cab, None, false, table, avoid)
+    }
+
+    /// As `synthesize`, but only trying coupling codes within 6 of the
+    /// balanced value sqrt(product): about 20x fewer candidates, for live
+    /// updates where the full search would take milliseconds. Same scoring,
+    /// so the result is as accurate whenever a balanced solution exists
+    /// (always, below f_cab / 8).
+    ///
+    /// It also stops after the first integrator row (largest integrators
+    /// first, which the full search's tie-breaks prefer anyway) that holds a
+    /// solution within 0.01 %, and remembers recent results per thread, so a
+    /// rhythm moving between setpoints costs microseconds after the first
+    /// visit.
+    pub fn synthesize_fast(target_hz: f64, f_cab: f64) -> Result<Self, CamError> {
+        Self::synthesize_fast_cal(target_hz, f_cab, None, &[])
+    }
+
+    /// `synthesize_fast` scored with a chip's measured capacitances.
+    pub fn synthesize_fast_cal(
+        target_hz: f64,
+        f_cab: f64,
+        table: Option<&CapTable>,
+        avoid: &[[u8; 8]],
+    ) -> Result<Self, CamError> {
+        type Memo = std::collections::HashMap<(u64, u64, usize, u8, u64, u64), SineOscillator>;
+        thread_local! {
+            static MEMO: std::cell::RefCell<Memo> = std::cell::RefCell::new(Memo::new());
+        }
+        let key = (
+            target_hz.to_bits(),
+            f_cab.to_bits(),
+            table.map(|t| t.chip).unwrap_or(usize::MAX),
+            table.map(|t| t.cab).unwrap_or(0),
+            table.map(|t| t.revision).unwrap_or(0),
+            avoid
+                .iter()
+                .flatten()
+                .fold(0xCBF2_9CE4_8422_2325u64, |h, b| {
+                    (h ^ u64::from(*b)).wrapping_mul(0x0100_0000_01B3)
+                }),
+        );
+        if let Some(hit) = MEMO.with(|m| m.borrow().get(&key).copied()) {
+            return Ok(hit);
+        }
+        let osc = Self::search(target_hz, f_cab, Some(6), true, table, avoid)?;
+        MEMO.with(|m| {
+            let mut m = m.borrow_mut();
+            if m.len() >= 4096 {
+                m.clear();
+            }
+            m.insert(key, osc);
+        });
+        Ok(osc)
+    }
+
+    fn search(
+        target_hz: f64,
+        f_cab: f64,
+        window: Option<u32>,
+        early_exit: bool,
+        table: Option<&CapTable>,
+        avoid: &[[u8; 8]],
+    ) -> Result<Self, CamError> {
+        // With measured capacitances the nominal coupling pick can miss the
+        // closest real value: also try its neighbours.
+        let spread: i64 = if table.is_some() { 2 } else { 0 };
         let (lo, hi) = Self::range_hz(f_cab);
         if !(lo..=hi).contains(&target_hz) {
             return Err(CamError::OutOfRange(target_hz, lo, hi));
@@ -172,34 +362,49 @@ impl SineOscillator {
         for s1 in (270u32..=510).rev() {
             for s2 in s1.saturating_sub(12).max(2)..=s1 {
                 let product = x2 * f64::from(s1 * s2);
-                for c3 in 1u32..=255 {
-                    let c6 = (product / f64::from(c3)).round();
-                    if !(1.0..=255.0).contains(&c6) {
-                        continue;
+                let (c3_lo, c3_hi) = match window {
+                    Some(w) => {
+                        let root = product.sqrt().round() as u32;
+                        (root.saturating_sub(w).max(1), (root + w).min(255))
                     }
-                    let c6 = c6 as u32;
-                    let caps = [
-                        s1.div_ceil(2) as u8,
-                        (s1 / 2) as u8,
-                        amplitude_code(c3, 30.0),
-                        c3 as u8,
-                        s2.div_ceil(2) as u8,
-                        (s2 / 2) as u8,
-                        c6 as u8,
-                        amplitude_code(c6, 29.4),
-                    ];
-                    let osc = Self { caps };
-                    let err = (osc.predict_hz(f_cab) - target_hz).abs() / target_hz;
-                    let score = (
-                        (err * 1e4).round() as i64, // 0.01 % buckets
-                        -(c3.min(c6) as i64),
-                        (c3 as i64 - c6 as i64).abs(),
-                        -((s1 + s2) as i64),
-                    );
-                    if best.as_ref().is_none_or(|(b, _)| score < *b) {
-                        best = Some((score, osc));
+                    None => (1, 255),
+                };
+                for c3 in c3_lo..=c3_hi {
+                    let nominal_c6 = (product / f64::from(c3)).round() as i64;
+                    for c6 in nominal_c6 - spread..=nominal_c6 + spread {
+                        if !(1..=255).contains(&c6) {
+                            continue;
+                        }
+                        let c6 = c6 as u32;
+                        let caps = [
+                            s1.div_ceil(2) as u8,
+                            (s1 / 2) as u8,
+                            amplitude_code(c3, 30.0),
+                            c3 as u8,
+                            s2.div_ceil(2) as u8,
+                            (s2 / 2) as u8,
+                            c6 as u8,
+                            amplitude_code(c6, 29.4),
+                        ];
+                        if avoid.contains(&caps) {
+                            continue;
+                        }
+                        let osc = Self { caps };
+                        let err = (osc.predict_hz_cal(f_cab, table) - target_hz).abs() / target_hz;
+                        let score = (
+                            (err * 1e4).round() as i64, // 0.01 % buckets
+                            -(c3.min(c6) as i64),
+                            (c3 as i64 - c6 as i64).abs(),
+                            -((s1 + s2) as i64),
+                        );
+                        if best.as_ref().is_none_or(|(b, _)| score < *b) {
+                            best = Some((score, osc));
+                        }
                     }
                 }
+            }
+            if early_exit && best.as_ref().is_some_and(|(score, _)| score.0 == 0) {
+                break;
             }
         }
         best.map(|(_, osc)| osc)
@@ -489,6 +694,119 @@ mod tests {
                 "{target} Hz: clocks ({sys},{c0}) f_cab {f_cab:.1}, {osc:?}"
             );
         }
+    }
+
+    #[test]
+    fn fast_synthesis_is_as_accurate_and_much_cheaper() {
+        let mut full_time = std::time::Duration::ZERO;
+        let mut fast_time = std::time::Duration::ZERO;
+        for (target, f_cab) in [
+            (80_000.0, DEFAULT_CAB_CLOCK_HZ),
+            (123_456.0, DEFAULT_CAB_CLOCK_HZ),
+            (480_000.0, DEFAULT_CAB_CLOCK_HZ),
+            (8.0, 800.0),
+            (1.05, 800.0),
+            (97.0, 800.0),
+        ] {
+            let t = std::time::Instant::now();
+            let full = SineOscillator::synthesize(target, f_cab).unwrap();
+            full_time += t.elapsed();
+            let t = std::time::Instant::now();
+            let fast = SineOscillator::synthesize_fast(target, f_cab).unwrap();
+            fast_time += t.elapsed();
+            let err = |o: SineOscillator| (o.predict_hz(f_cab) - target).abs() / target;
+            assert!(
+                err(fast) <= err(full) + 1e-4,
+                "{target} Hz at {f_cab}: fast {fast:?} {:.5} vs full {full:?} {:.5}",
+                err(fast),
+                err(full)
+            );
+            assert!(SineOscillator::looks_like(fast.caps), "{fast:?}");
+        }
+        assert!(
+            fast_time * 5 < full_time,
+            "fast {fast_time:?} full {full_time:?}"
+        );
+    }
+
+    #[test]
+    fn band_clocks_cover_biological_rhythm_bands() {
+        for (lo, hi) in [(1.0, 100.0), (4.0, 12.0), (0.2, 20.0), (100.0, 10_000.0)] {
+            let (sys, c0, f_cab) = band_clocks(lo, hi, PIKA_ACLK_HZ).unwrap();
+            assert_eq!(cab_clock_hz(PIKA_ACLK_HZ, sys, c0), f_cab);
+            let (r_lo, r_hi) = SineOscillator::range_hz(f_cab);
+            assert!(
+                r_lo <= lo && r_hi >= hi,
+                "{lo}-{hi}: {f_cab} gives {r_lo}-{r_hi}"
+            );
+            for f in [lo, (lo * hi).sqrt(), hi] {
+                let osc = SineOscillator::synthesize_fast(f, f_cab).unwrap();
+                let err = (osc.predict_hz(f_cab) - f).abs() / f;
+                assert!(err < 0.003, "{f} Hz in {lo}-{hi} at {f_cab}: {osc:?}");
+            }
+        }
+        // Okika's 80 kHz oscillator's band keeps its 4 MHz clock.
+        assert_eq!(
+            band_clocks(40_000.0, 160_000.0, PIKA_ACLK_HZ).unwrap().2,
+            4.0e6
+        );
+        // Wider than one clock can span.
+        assert!(band_clocks(0.1, 1_000.0, PIKA_ACLK_HZ).is_none());
+        assert!(band_clocks(10.0, 5.0, PIKA_ACLK_HZ).is_none());
+    }
+
+    #[test]
+    fn calibrated_synthesis_corrects_for_a_chips_capacitors() {
+        // A chip whose coupling arrays run 2.5 % low on even codes.
+        let mut chip = CapTable::nominal(0, 1);
+        for b in [3usize, 6] {
+            for c in (2..256).step_by(2) {
+                chip.effective[b][c] = c as f64 * 0.975;
+            }
+        }
+        chip.revision = 7;
+        // A nominal table predicts exactly what the plain model does.
+        let nominal = CapTable::nominal(0, 1);
+        let osc = SineOscillator { caps: OKIKA[0].0 };
+        assert_eq!(
+            osc.predict_hz_cal(DEFAULT_CAB_CLOCK_HZ, Some(&nominal)),
+            osc.predict_hz(DEFAULT_CAB_CLOCK_HZ)
+        );
+        let f_cab = 800.0;
+        let mut worst_plain = 0.0f64;
+        for target in [1.3, 2.7, 8.0, 31.0, 77.0] {
+            let plain = SineOscillator::synthesize_fast(target, f_cab).unwrap();
+            let cal = SineOscillator::synthesize_fast_cal(target, f_cab, Some(&chip), &[]).unwrap();
+            // What the chip would really do with each choice.
+            let real =
+                |o: SineOscillator| (o.predict_hz_cal(f_cab, Some(&chip)) - target).abs() / target;
+            worst_plain = worst_plain.max(real(plain));
+            assert!(
+                real(cal) < 0.0005,
+                "{target}: calibrated pick off by {}",
+                real(cal)
+            );
+        }
+        assert!(
+            worst_plain > 0.005,
+            "the synthetic error should matter: {worst_plain}"
+        );
+        let dev = chip.max_deviation();
+        assert!((dev[3] - 0.025).abs() < 1e-9 && dev[0] == 0.0);
+    }
+
+    #[test]
+    fn avoided_code_sets_are_never_chosen() {
+        let f_cab = 2564.1;
+        let best = SineOscillator::synthesize_cal(69.0, f_cab, None).unwrap();
+        let other = SineOscillator::synthesize_avoiding(69.0, f_cab, None, &[best.caps]).unwrap();
+        assert_ne!(other.caps, best.caps);
+        assert!(
+            (other.predict_hz(f_cab) - 69.0).abs() / 69.0 < 0.0005,
+            "{other:?}"
+        );
+        let fast = SineOscillator::synthesize_fast_cal(69.0, f_cab, None, &[best.caps]).unwrap();
+        assert_ne!(fast.caps, best.caps);
     }
 
     #[test]

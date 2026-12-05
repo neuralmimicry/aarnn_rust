@@ -12,8 +12,8 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::cam::{
-    CLOCK0_BANK, CLOCK0_BYTE, CamError, Comparator, PIKA_ACLK_HZ, SYS_PRESCALER_BYTE,
-    SineOscillator, cab_bank_a, cab_clock_hz, choose_clocks,
+    CLOCK0_BANK, CLOCK0_BYTE, CamError, CapTable, Comparator, PIKA_ACLK_HZ, SYS_PRESCALER_BYTE,
+    SineOscillator, band_clocks, cab_bank_a, cab_clock_hz, choose_clocks,
 };
 use crate::config::{ConfigError, ConfigStream, Control};
 use crate::manager::{BoardState, UpdatePlan};
@@ -27,7 +27,7 @@ pub enum ControlError {
     Config(#[from] ConfigError),
     #[error(transparent)]
     Cam(#[from] CamError),
-    #[error("update rejected, state unchanged: {0:?}")]
+    #[error("update rejected: {0:?}; the record is marked needs_heal until a heal")]
     Rejected(Status),
     #[error("chip {chip} CAB{cab} does not look like a sine oscillator ({caps:02X?})")]
     NotOscillator {
@@ -45,6 +45,17 @@ pub enum ControlError {
     NeedsHeal,
     #[error("invalid request: {0}")]
     Invalid(String),
+    #[error("no single CAB clock covers {0} Hz to {1} Hz (one clock spans about 200:1)")]
+    BandTooWide(f64, f64),
+    #[error(
+        "{freq} Hz is outside chip {chip}'s current band {lo:.3}..{hi:.3} Hz; set a band that includes it first"
+    )]
+    OutOfBand {
+        chip: usize,
+        freq: f64,
+        lo: f64,
+        hi: f64,
+    },
 }
 
 /// Most measure-and-correct passes a tuning request may ask for.
@@ -86,6 +97,10 @@ pub fn apply(
     };
     if !(status.err_b && status.activate) {
         state.needs_heal = true;
+        eprintln!(
+            "pika: chip {} rejected update {:02X?} ({status:?})",
+            plan.chip, plan.stream
+        );
         return Err(ControlError::Rejected(status));
     }
     state.commit(plan)?;
@@ -138,6 +153,7 @@ pub fn tune_oscillator(
     allow_clock: bool,
     passes: usize,
     tolerance: f64,
+    table: Option<&CapTable>,
 ) -> Result<Vec<TunePass>, ControlError> {
     if chip >= state.chips.len() {
         return Err(ControlError::NoChip(chip));
@@ -171,10 +187,20 @@ pub fn tune_oscillator(
     );
     let (sys_code, clock0_code) = clocks.unwrap_or(current_clocks);
     let f_cab = cab_clock_hz(PIKA_ACLK_HZ, sys_code, clock0_code);
-    let mut aim = freq;
+    // Start from the learned correction, so a familiar oscillator usually
+    // lands within tolerance on the first pass.
+    let (lo, hi) = SineOscillator::range_hz(f_cab);
+    let learned = freq / state.osc_gain(chip, cab);
+    // Out of range: let the synthesis report the requested frequency.
+    let mut aim = if (lo..=hi).contains(&learned) {
+        learned
+    } else {
+        freq
+    };
     let mut out = Vec::new();
     for pass in 1..=passes.max(1) {
-        let osc = SineOscillator::synthesize(aim, f_cab)?;
+        let avoid = state.avoided_caps(chip, cab, (sys_code, clock0_code));
+        let osc = SineOscillator::synthesize_avoiding(aim, f_cab, table, &avoid)?;
         let mut target = state.image(chip)?;
         let clock_changes = match clocks {
             Some((sys, c0)) => {
@@ -197,13 +223,21 @@ pub fn tune_oscillator(
         );
         let mut sent_bytes = 0;
         if let Some(plan) = state.plan_with(chip, &target, control)? {
-            apply(board, state, &plan)?;
+            if let Err(e) = apply(board, state, &plan) {
+                if matches!(e, ControlError::Rejected(_)) {
+                    state.avoid(chip, cab, (sys_code, clock0_code), osc.caps);
+                }
+                return Err(e);
+            }
             sent_bytes = plan.stream.len();
         }
         // A clock change re-settles the CAB before the output is stable.
         std::thread::sleep(Duration::from_millis(if clock_changes { 600 } else { 50 }));
         let measured_hz = measure_chip(board, chip, freq)?;
         let error = (measured_hz - freq) / freq;
+        if measured_hz > 0.0 {
+            state.observe_osc(chip, cab, measured_hz / osc.predict_hz_cal(f_cab, table));
+        }
         out.push(TunePass {
             pass,
             clock_hz: f_cab,
@@ -216,9 +250,218 @@ pub fn tune_oscillator(
         if measured_hz <= 0.0 || error.abs() <= tolerance {
             break;
         }
-        aim *= freq / measured_hz;
+        aim = (aim * freq / measured_hz).clamp(lo, hi);
     }
     Ok(out)
+}
+
+/// The oscillator codes and CAB clock `chip` holds for `cab`, refusing a CAB
+/// that does not hold the modelled sine oscillator.
+fn current_oscillator(
+    state: &BoardState,
+    chip: usize,
+    cab: u8,
+) -> Result<(crate::image::ConfigImage, f64), ControlError> {
+    if chip >= state.chips.len() {
+        return Err(ControlError::NoChip(chip));
+    }
+    let bank = cab_bank_a(cab)?;
+    let image = state.image(chip)?;
+    let caps: Option<Vec<u8>> = (0..8).map(|b| image.get(bank, b)).collect();
+    let looks = caps
+        .as_ref()
+        .map(|c| SineOscillator::looks_like(c.as_slice().try_into().unwrap()))
+        .unwrap_or(false);
+    if !looks {
+        return Err(ControlError::NotOscillator { chip, cab, caps });
+    }
+    let f_cab = cab_clock_hz(
+        PIKA_ACLK_HZ,
+        image.get(CLOCK0_BANK, SYS_PRESCALER_BYTE).unwrap_or(0),
+        image.get(CLOCK0_BANK, CLOCK0_BYTE).unwrap_or(2),
+    );
+    Ok((image, f_cab))
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BandReport {
+    pub chip: usize,
+    pub cab: u8,
+    pub lo_hz: f64,
+    pub hi_hz: f64,
+    pub sys_code: u8,
+    pub clock0_code: u8,
+    pub clock_hz: f64,
+    /// Frequency range the chip's oscillators can now reach with
+    /// capacitor-only updates.
+    pub reach_hz: (f64, f64),
+    pub clock_changed: bool,
+    pub sent_bytes: usize,
+    /// Where the oscillator was parked (the band's geometric centre).
+    pub parked_hz: f64,
+}
+
+/// Prepare `chip` for fast rhythm updates anywhere in `lo_hz..=hi_hz`: set
+/// one CAB clock that covers the band and park the oscillator in `cab` at
+/// the band's geometric centre, in a single WRITE_DATA_CLK frame, then wait
+/// for the clock to settle. The clock is chip-wide, so every CAM on the chip
+/// moves with it. Slow (about 0.6 s when the clock changes); do it once per
+/// band, then use `set_rhythm`.
+pub fn set_band(
+    board: &PikaBoard,
+    state: &mut BoardState,
+    chip: usize,
+    cab: u8,
+    lo_hz: f64,
+    hi_hz: f64,
+    table: Option<&CapTable>,
+) -> Result<BandReport, ControlError> {
+    let (current, _) = current_oscillator(state, chip, cab)?;
+    let (sys, c0, f_cab) =
+        band_clocks(lo_hz, hi_hz, PIKA_ACLK_HZ).ok_or(ControlError::BandTooWide(lo_hz, hi_hz))?;
+    let clock_changed = current.get(CLOCK0_BANK, CLOCK0_BYTE) != Some(c0)
+        || current.get(CLOCK0_BANK, SYS_PRESCALER_BYTE).unwrap_or(0) != sys;
+    let centre = (lo_hz * hi_hz).sqrt();
+    let avoid = state.avoided_caps(chip, cab, (sys, c0));
+    let osc = SineOscillator::synthesize_avoiding(
+        (centre / state.osc_gain(chip, cab)).clamp(
+            SineOscillator::range_hz(f_cab).0,
+            SineOscillator::range_hz(f_cab).1,
+        ),
+        f_cab,
+        table,
+        &avoid,
+    )?;
+    let mut target = current.clone();
+    target.set(CLOCK0_BANK, CLOCK0_BYTE, c0)?;
+    target.set(CLOCK0_BANK, SYS_PRESCALER_BYTE, sys)?;
+    target.apply_blocks(&[osc.block(cab)?])?;
+    let control = Control(
+        Control::END_EXECUTE
+            | if clock_changed {
+                Control::WRITE_DATA_CLK
+            } else {
+                Control::WRITE_DATA
+            },
+    );
+    let mut sent_bytes = 0;
+    if let Some(plan) = state.plan_with(chip, &target, control)? {
+        if let Err(e) = apply(board, state, &plan) {
+            if matches!(e, ControlError::Rejected(_)) {
+                state.avoid(chip, cab, (sys, c0), osc.caps);
+            }
+            return Err(e);
+        }
+        sent_bytes = plan.stream.len();
+    }
+    if clock_changed {
+        std::thread::sleep(Duration::from_millis(600));
+    }
+    Ok(BandReport {
+        chip,
+        cab,
+        lo_hz,
+        hi_hz,
+        sys_code: sys,
+        clock0_code: c0,
+        clock_hz: f_cab,
+        reach_hz: SineOscillator::range_hz(f_cab),
+        clock_changed,
+        sent_bytes,
+        parked_hz: osc.predict_hz_cal(f_cab, table) * state.osc_gain(chip, cab),
+    })
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RhythmReport {
+    pub chip: usize,
+    pub cab: u8,
+    pub target_hz: f64,
+    /// Model prediction scaled by the learned correction.
+    pub expected_hz: f64,
+    pub gain: f64,
+    pub caps: [u8; 8],
+    /// 0 when the codes already held were the best for this target.
+    pub sent_bytes: usize,
+    pub synth_us: f64,
+    pub write_us: f64,
+}
+
+/// Move the oscillator in `cab` of `chip` to `freq_hz` open loop, with a
+/// capacitor-only update frame (no clock change, no measurement): the fast
+/// path for live rhythms (tens of microseconds on the bus). The target must
+/// be inside the band the chip's clock covers (`set_band`). Accuracy is the
+/// model's, with the chip's measured capacitances when `table` is given
+/// (`calibrate_caps`), after the learned correction; use `tune_oscillator`
+/// when a closed-loop result is needed.
+pub fn set_rhythm(
+    board: &PikaBoard,
+    state: &mut BoardState,
+    chip: usize,
+    cab: u8,
+    freq_hz: f64,
+    table: Option<&CapTable>,
+) -> Result<RhythmReport, ControlError> {
+    if state.needs_heal {
+        return Err(ControlError::NeedsHeal);
+    }
+    let (current, f_cab) = current_oscillator(state, chip, cab)?;
+    let clocks = (
+        current.get(CLOCK0_BANK, SYS_PRESCALER_BYTE).unwrap_or(0),
+        current.get(CLOCK0_BANK, CLOCK0_BYTE).unwrap_or(2),
+    );
+    let gain = state.osc_gain(chip, cab);
+    let (lo, hi) = SineOscillator::range_hz(f_cab);
+    let aim = freq_hz / gain;
+    if !(lo..=hi).contains(&aim) || !freq_hz.is_finite() {
+        return Err(ControlError::OutOfBand {
+            chip,
+            freq: freq_hz,
+            lo: lo * gain,
+            hi: hi * gain,
+        });
+    }
+    let t = Instant::now();
+    let avoid = state.avoided_caps(chip, cab, clocks);
+    let osc = SineOscillator::synthesize_fast_cal(aim, f_cab, table, &avoid)?;
+    let synth_us = t.elapsed().as_secs_f64() * 1e6;
+    let mut target = current;
+    target.apply_blocks(&[osc.block(cab)?])?;
+    let mut sent_bytes = 0;
+    let mut write_us = 0.0;
+    if let Some(plan) = state.plan(chip, &target)? {
+        let t = Instant::now();
+        let status = match board.write_stream_settle(&plan.stream, Duration::from_micros(20)) {
+            Ok(s) => s,
+            Err(e) => {
+                state.needs_heal = true;
+                return Err(e.into());
+            }
+        };
+        write_us = t.elapsed().as_secs_f64() * 1e6;
+        if !(status.err_b && status.activate) {
+            state.needs_heal = true;
+            state.avoid(chip, cab, clocks, osc.caps);
+            eprintln!(
+                "pika: chip {chip} rejected rhythm update {:02X?} ({status:?})",
+                plan.stream
+            );
+            return Err(ControlError::Rejected(status));
+        }
+        state.commit(&plan)?;
+        sent_bytes = plan.stream.len();
+    }
+    Ok(RhythmReport {
+        chip,
+        cab,
+        target_hz: freq_hz,
+        expected_hz: osc.predict_hz_cal(f_cab, table) * gain,
+        gain,
+        caps: osc.caps,
+        sent_bytes,
+        synth_us,
+        write_us,
+    })
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -286,6 +529,179 @@ pub fn tune_comparator(
         aim += duty - e.high_fraction;
     }
     Ok(out)
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CalibrationReport {
+    pub chip: usize,
+    pub cab: u8,
+    pub clock_hz: f64,
+    pub base_hz: f64,
+    pub measured_points: usize,
+    pub failed_points: usize,
+    /// Largest |measured/nominal - 1| per byte (codes 8-255).
+    pub max_deviation: [f64; 8],
+    /// Largest change of the base frequency across one byte's sweep.
+    pub max_drift: f64,
+    pub elapsed_s: f64,
+}
+
+/// Bytes of the oscillator's capacitor arrays that set its frequency.
+pub const CALIBRATED_BYTES: [u8; 6] = [0, 1, 3, 4, 5, 6];
+
+/// Measure the effective capacitance of every code of the oscillator's six
+/// frequency-setting capacitor arrays on `chip`/`cab`: each byte is stepped
+/// through 1..=255 (every `step`-th code) with live updates while the others
+/// hold their current values, and the output frequency is measured. With
+/// f proportional to sqrt(C3 C6 / (S1 S2)), a coupling code's capacitance is
+/// base x (f / f_base)^2 and an integrator code's is
+/// S_base x (f_base / f)^2 - (its partner's code). The base frequency is
+/// measured before and after each byte and interpolated, to cancel drift.
+/// Every byte is restored, also on failure. Run it on a fast clock (the
+/// design's own, above 2 kHz output) so each point takes ~60 ms; the
+/// capacitances are a property of the silicon and hold at any clock.
+pub fn calibrate_caps(
+    board: &PikaBoard,
+    state: &mut BoardState,
+    chip: usize,
+    cab: u8,
+    step: u8,
+    mut progress: impl FnMut(&str),
+) -> Result<(CapTable, CalibrationReport), ControlError> {
+    if state.needs_heal {
+        return Err(ControlError::NeedsHeal);
+    }
+    let step = usize::from(step.max(1));
+    let (image, f_cab) = current_oscillator(state, chip, cab)?;
+    let bank = cab_bank_a(cab)?;
+    let mut base = [0u8; 8];
+    for (b, slot) in base.iter_mut().enumerate() {
+        *slot = image.get(bank, b as u8).unwrap_or(0);
+    }
+    let nominal_hz = SineOscillator { caps: base }.predict_hz(f_cab);
+    if nominal_hz < 2_000.0 {
+        return Err(ControlError::Invalid(format!(
+            "the oscillator runs at about {nominal_hz:.1} Hz on this clock; calibrate on a clock where it runs above 2 kHz (the design's own)"
+        )));
+    }
+    let start = Instant::now();
+    let set = |state: &mut BoardState, byte: u8, value: u8| -> Result<(), ControlError> {
+        let mut target = state.image(chip)?;
+        target.set(bank, byte, value)?;
+        if let Some(plan) = state.plan(chip, &target)? {
+            apply(board, state, &plan)?;
+        }
+        std::thread::sleep(Duration::from_millis(3));
+        Ok(())
+    };
+    let mut table = CapTable::nominal(chip, cab);
+    table.base_caps = base;
+    table.clock_hz = f_cab;
+    let (mut points, mut failed, mut max_drift) = (0usize, 0usize, 0.0f64);
+    let mut base_hz = 0.0;
+    for &b in &CALIBRATED_BYTES {
+        let bi = usize::from(b);
+        let f0 = measure_chip(board, chip, nominal_hz)?;
+        if base_hz == 0.0 {
+            base_hz = f0;
+        }
+        let mut raw: Vec<Option<f64>> = vec![None; 256];
+        let swept = (|| -> Result<(), ControlError> {
+            for code in (1..=255u8).step_by(step) {
+                let mut caps = base;
+                caps[bi] = code;
+                let expect = SineOscillator { caps }.predict_hz(f_cab);
+                if !(500.0..=f_cab / 8.0).contains(&expect) {
+                    continue;
+                }
+                set(state, b, code)?;
+                let f = measure_chip(board, chip, expect)?;
+                if f > 0.0 && (f / expect - 1.0).abs() < 0.25 {
+                    raw[usize::from(code)] = Some(f);
+                    points += 1;
+                } else {
+                    failed += 1;
+                }
+            }
+            Ok(())
+        })();
+        // Always put the byte back before anything else.
+        let restored = set(state, b, base[bi]);
+        swept?;
+        restored?;
+        let f1 = measure_chip(board, chip, nominal_hz)?;
+        if f0 <= 0.0 || f1 <= 0.0 {
+            return Err(ControlError::Invalid(
+                "the oscillator stopped during calibration".into(),
+            ));
+        }
+        max_drift = max_drift.max((f1 / f0 - 1.0).abs());
+        let pair = match b {
+            0 => Some(1),
+            1 => Some(0),
+            4 => Some(5),
+            5 => Some(4),
+            _ => None,
+        };
+        let mut ratio: Vec<Option<f64>> = vec![None; 256];
+        for code in 1..=255usize {
+            let Some(f) = raw[code] else { continue };
+            // Base frequency at this point of the sweep (linear drift).
+            let fb = f0 + (f1 - f0) * code as f64 / 255.0;
+            let r2 = (f / fb).powi(2);
+            let eff = match pair {
+                None => f64::from(base[bi]) * r2,
+                Some(p) => {
+                    let s_base = f64::from(base[bi]) + f64::from(base[p]);
+                    s_base / r2 - f64::from(base[p])
+                }
+            };
+            if eff > 0.0 {
+                ratio[code] = Some(eff / code as f64);
+            }
+        }
+        // Codes not measured: the measured/nominal ratio of the nearest
+        // measured codes, interpolated.
+        let known: Vec<(usize, f64)> = (1..=255).filter_map(|c| ratio[c].map(|r| (c, r))).collect();
+        for (code, measured) in ratio.iter().enumerate().skip(1) {
+            let r = match *measured {
+                Some(r) => r,
+                None => {
+                    let below = known.iter().rev().find(|(c, _)| *c < code);
+                    let above = known.iter().find(|(c, _)| *c > code);
+                    match (below, above) {
+                        (Some(&(c0, r0)), Some(&(c1, r1))) => {
+                            r0 + (r1 - r0) * (code - c0) as f64 / (c1 - c0) as f64
+                        }
+                        (Some(&(_, r)), None) | (None, Some(&(_, r))) => r,
+                        (None, None) => 1.0,
+                    }
+                }
+            };
+            table.effective[bi][code] = r * code as f64;
+        }
+        progress(&format!(
+            "byte {b}: {} codes measured, base {f0:.1} -> {f1:.1} Hz",
+            raw.iter().filter(|x| x.is_some()).count()
+        ));
+    }
+    table.measured_points = points;
+    table.revision = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(1);
+    let report = CalibrationReport {
+        chip,
+        cab,
+        clock_hz: f_cab,
+        base_hz,
+        measured_points: points,
+        failed_points: failed,
+        max_deviation: table.max_deviation(),
+        max_drift,
+        elapsed_s: start.elapsed().as_secs_f64(),
+    };
+    Ok((table, report))
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -526,6 +526,7 @@ fn run(cli: Cli) -> Result<(), String> {
                 allow_clock,
                 passes,
                 tolerance,
+                None,
             );
             state.save(&state_file).map_err(|e| e.to_string())?;
             for p in result.map_err(|e| e.to_string())? {
