@@ -1,0 +1,22 @@
+# SPDX-FileCopyrightText: masterkiga
+# SPDX-License-Identifier: MIT
+#
+# Licensed under the MIT License. See LICENSE in the project root.
+[package]
+name = "aarnn-fpaa-orchestrator"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+publish = false
+description = "Decides, while AARNN networks run and grow, how to use the FPAAs: per-layer kernel selection (hardware or software), online kernel evolution, and logical-time-tagged commands for the Runner"
+
+[dependencies]
+aarnn-an231 = { path = "../aarnn-an231" }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = { version = "1.0", features = ["float_roundtrip"] }
+thiserror = "2.0"
+clap = { version = "4.6", features = ["derive"] }
+
+[[bin]]
+name = "fpaa-orchestrator"
+path = "src/bin/fpaa-orchestrator.rs"

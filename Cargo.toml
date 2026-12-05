@@ -9,7 +9,7 @@ version = "0.1.56"
 edition = "2024"
 
 [workspace]
-members = [".", "tools/xtask", "crates/aarnn-aer-legacy", "crates/aarnn-embodiment", "crates/aarnn-embodiment-ffi", "crates/aarnn-explorer", "crates/aarnn-connectome-import", "crates/aarnn-ames", "crates/aarnn-an231", "adapters/mujoco", "adapters/webots"]
+members = [".", "tools/xtask", "crates/aarnn-aer-legacy", "crates/aarnn-embodiment", "crates/aarnn-embodiment-ffi", "crates/aarnn-explorer", "crates/aarnn-connectome-import", "crates/aarnn-ames", "crates/aarnn-an231", "crates/aarnn-fpaa-orchestrator", "adapters/mujoco", "adapters/webots"]
 default-members = ["."]
 resolver = "2"
 

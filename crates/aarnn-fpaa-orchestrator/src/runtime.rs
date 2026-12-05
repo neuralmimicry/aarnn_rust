@@ -1,0 +1,473 @@
+// SPDX-FileCopyrightText: masterkiga
+// SPDX-License-Identifier: MIT
+//
+// Licensed under the MIT License. See LICENSE in the project root.
+//! Runs the orchestrator beside a network without ever blocking it. The
+//! Runner offers frames (`try_send` into a bounded queue; a full queue
+//! drops the frame and counts it) and drains commands at tick boundaries.
+//! Hardware calls happen only on the worker thread. A panic or board
+//! error on the worker never reaches the caller: the worker stops, and
+//! every layer it was driving gets a clear command.
+
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, TrySendError, sync_channel};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::thread::JoinHandle;
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+
+use crate::board::FpaaBoard;
+use crate::orchestrator::{Command, Decision, Orchestrator, OrchestratorConfig};
+use crate::telemetry::ActivityFrame;
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RuntimeConfig {
+    /// Frames buffered between the Runner and the worker.
+    pub frame_queue: usize,
+    /// Plan once per this many ticks.
+    pub plan_every_ticks: u64,
+    /// Decisions kept for `drain_decisions` (oldest dropped and counted).
+    pub decision_buffer: usize,
+}
+
+impl Default for RuntimeConfig {
+    fn default() -> Self {
+        Self {
+            frame_queue: 8192,
+            plan_every_ticks: 10,
+            decision_buffer: 16_384,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct RuntimeStats {
+    pub frames_offered: u64,
+    pub frames_dropped: u64,
+    pub plans: u64,
+    pub commands_emitted: u64,
+    /// Commands replaced by a newer one for the same layer before the
+    /// Runner drained them (each command fully specifies the layer).
+    pub commands_superseded: u64,
+    pub decisions_dropped: u64,
+    pub worker_alive: bool,
+    pub last_error: Option<String>,
+}
+
+#[derive(Default)]
+struct Shared {
+    commands: Mutex<BTreeMap<u32, Command>>,
+    decisions: Mutex<VecDeque<Decision>>,
+    stats: Mutex<RuntimeStats>,
+    frames_offered: AtomicU64,
+    frames_dropped: AtomicU64,
+    stop: AtomicBool,
+}
+
+fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    // A poisoned lock only means a holder panicked; the data (queues and
+    // counters) is still coherent.
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Handle to an orchestrator running on its own thread.
+pub struct OrchestratorHandle {
+    frames: Option<SyncSender<ActivityFrame>>,
+    shared: Arc<Shared>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl OrchestratorHandle {
+    /// Start the worker. The board is moved to it and used only there.
+    pub fn spawn(
+        cfg: OrchestratorConfig,
+        board: Box<dyn FpaaBoard>,
+        runtime: RuntimeConfig,
+    ) -> std::io::Result<Self> {
+        let (tx, rx) = sync_channel::<ActivityFrame>(runtime.frame_queue.max(1));
+        let shared = Arc::new(Shared::default());
+        lock(&shared.stats).worker_alive = true;
+        let worker_shared = Arc::clone(&shared);
+        let thread = std::thread::Builder::new()
+            .name("fpaa-orchestrator".into())
+            .spawn(move || worker(cfg, board, runtime, rx, worker_shared))?;
+        Ok(Self {
+            frames: Some(tx),
+            shared,
+            thread: Some(thread),
+        })
+    }
+
+    /// Offer one frame; never blocks. False when the frame was dropped
+    /// (queue full or worker stopped).
+    pub fn offer(&self, frame: ActivityFrame) -> bool {
+        self.shared.frames_offered.fetch_add(1, Ordering::Relaxed);
+        let Some(tx) = &self.frames else {
+            self.shared.frames_dropped.fetch_add(1, Ordering::Relaxed);
+            return false;
+        };
+        match tx.try_send(frame) {
+            Ok(()) => true,
+            Err(TrySendError::Full(_) | TrySendError::Disconnected(_)) => {
+                self.shared.frames_dropped.fetch_add(1, Ordering::Relaxed);
+                false
+            }
+        }
+    }
+
+    /// Commands ready for the Runner, ordered by effective tick then layer;
+    /// never blocks for longer than a queue lock.
+    pub fn drain_commands(&self) -> Vec<Command> {
+        let mut map = lock(&self.shared.commands);
+        let mut out: Vec<Command> = std::mem::take(&mut *map).into_values().collect();
+        out.sort_by_key(|c| (c.effective_tick(), c.layer()));
+        out
+    }
+
+    pub fn drain_decisions(&self) -> Vec<Decision> {
+        lock(&self.shared.decisions).drain(..).collect()
+    }
+
+    pub fn stats(&self) -> RuntimeStats {
+        let mut s = lock(&self.shared.stats).clone();
+        s.frames_offered = self.shared.frames_offered.load(Ordering::Relaxed);
+        s.frames_dropped = self.shared.frames_dropped.load(Ordering::Relaxed);
+        s
+    }
+
+    /// Stop the worker and wait for it (at most one board call).
+    pub fn shutdown(mut self) {
+        self.stop_and_join();
+    }
+
+    fn stop_and_join(&mut self) {
+        self.shared.stop.store(true, Ordering::Relaxed);
+        self.frames = None;
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+impl Drop for OrchestratorHandle {
+    fn drop(&mut self) {
+        self.stop_and_join();
+    }
+}
+
+fn publish(shared: &Shared, commands: Vec<Command>, active: &mut BTreeSet<u32>) {
+    if commands.is_empty() {
+        return;
+    }
+    let mut superseded = 0;
+    let n = commands.len() as u64;
+    {
+        let mut map = lock(&shared.commands);
+        for c in commands {
+            match &c {
+                Command::SetLayerRhythm { layer, .. } => {
+                    active.insert(*layer);
+                }
+                Command::ClearLayerRhythm { layer, .. } => {
+                    active.remove(layer);
+                }
+            }
+            if map.insert(c.layer(), c).is_some() {
+                superseded += 1;
+            }
+        }
+    }
+    let mut s = lock(&shared.stats);
+    s.commands_emitted += n;
+    s.commands_superseded += superseded;
+}
+
+fn publish_decisions(shared: &Shared, decisions: Vec<Decision>, cap: usize) {
+    if decisions.is_empty() {
+        return;
+    }
+    let mut dropped = 0;
+    {
+        let mut q = lock(&shared.decisions);
+        for d in decisions {
+            if q.len() >= cap.max(1) {
+                q.pop_front();
+                dropped += 1;
+            }
+            q.push_back(d);
+        }
+    }
+    if dropped > 0 {
+        lock(&shared.stats).decisions_dropped += dropped;
+    }
+}
+
+fn worker(
+    cfg: OrchestratorConfig,
+    board: Box<dyn FpaaBoard>,
+    runtime: RuntimeConfig,
+    rx: Receiver<ActivityFrame>,
+    shared: Arc<Shared>,
+) {
+    let margin = cfg.latency_margin_ticks;
+    let mut orch = Orchestrator::new(cfg, board);
+    let mut active: BTreeSet<u32> = BTreeSet::new();
+    let mut last_tick = 0u64;
+    let mut next_plan = 0u64;
+    let outcome = catch_unwind(AssertUnwindSafe(|| {
+        loop {
+            if shared.stop.load(Ordering::Relaxed) {
+                break;
+            }
+            let frame = match rx.recv_timeout(Duration::from_millis(50)) {
+                Ok(f) => f,
+                Err(RecvTimeoutError::Timeout) => continue,
+                Err(RecvTimeoutError::Disconnected) => break,
+            };
+            // Plan at every boundary the frames cross, even when catching
+            // up on a backlog: the decisions then depend only on the
+            // frames, never on how the threads were scheduled.
+            orch.observe(&frame);
+            last_tick = last_tick.max(frame.tick);
+            if last_tick >= next_plan {
+                next_plan = last_tick + runtime.plan_every_ticks.max(1);
+                let commands = orch.plan(last_tick);
+                publish(&shared, commands, &mut active);
+                publish_decisions(&shared, orch.take_decisions(), runtime.decision_buffer);
+                lock(&shared.stats).plans += 1;
+            }
+        }
+    }));
+    if let Err(panic) = outcome {
+        let msg = panic
+            .downcast_ref::<&str>()
+            .map(|s| s.to_string())
+            .or_else(|| panic.downcast_ref::<String>().cloned())
+            .unwrap_or_else(|| "worker panicked".into());
+        // Do not leave the network driven by a dead controller.
+        let clears: Vec<Command> = active
+            .iter()
+            .map(|&layer| Command::ClearLayerRhythm {
+                layer,
+                effective_tick: last_tick + margin,
+            })
+            .collect();
+        let mut none = BTreeSet::new();
+        publish(&shared, clears, &mut none);
+        lock(&shared.stats).last_error = Some(format!("orchestrator stopped: {msg}"));
+    }
+    lock(&shared.stats).worker_alive = false;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::board::{
+        BoardError, BoardStatus, FpaaSlot, Measurement, RhythmApplied, SimulatedBoard,
+        SimulatedBoardConfig,
+    };
+    use crate::synthetic::{SyntheticConfig, SyntheticNetwork};
+
+    /// Tests pace the producer so the worker sees whole windows; a real
+    /// Runner never waits (it just counts the drop).
+    fn offer_paced(h: &OrchestratorHandle, frame: ActivityFrame) -> bool {
+        for _ in 0..2000 {
+            if h.offer(frame.clone()) {
+                return true;
+            }
+            if !h.stats().worker_alive {
+                return false;
+            }
+            std::thread::sleep(Duration::from_micros(200));
+        }
+        false
+    }
+
+    fn wait_until(mut f: impl FnMut() -> bool) -> bool {
+        for _ in 0..400 {
+            if f() {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        false
+    }
+
+    #[test]
+    fn full_queue_drops_and_counts_without_blocking() {
+        // A board whose status call blocks keeps the worker busy.
+        struct SlowBoard;
+        impl FpaaBoard for SlowBoard {
+            fn status(&mut self) -> Result<BoardStatus, BoardError> {
+                std::thread::sleep(Duration::from_millis(300));
+                Err(BoardError::Unreachable("slow".into()))
+            }
+            fn prepare(&mut self, _: FpaaSlot, _: f64, _: f64) -> Result<(), BoardError> {
+                Ok(())
+            }
+            fn set_rhythm(&mut self, _: FpaaSlot, _: f64) -> Result<RhythmApplied, BoardError> {
+                Err(BoardError::Unreachable("slow".into()))
+            }
+            fn measure(&mut self, _: usize, _: f64) -> Result<Measurement, BoardError> {
+                Err(BoardError::Unreachable("slow".into()))
+            }
+            fn describe(&self) -> String {
+                "slow".into()
+            }
+        }
+        let h = OrchestratorHandle::spawn(
+            OrchestratorConfig::default(),
+            Box::new(SlowBoard),
+            RuntimeConfig {
+                frame_queue: 4,
+                plan_every_ticks: 1,
+                decision_buffer: 16,
+            },
+        )
+        .unwrap();
+        let t0 = std::time::Instant::now();
+        let mut accepted = 0;
+        for tick in 0..200u64 {
+            if h.offer(ActivityFrame {
+                tick,
+                t_ms: tick as f64,
+                dt_ms: 1.0,
+                step_ns: None,
+                task_score: None,
+                layers: vec![],
+            }) {
+                accepted += 1;
+            }
+        }
+        assert!(
+            t0.elapsed() < Duration::from_millis(250),
+            "offer must not block"
+        );
+        let s = h.stats();
+        assert_eq!(s.frames_offered, 200);
+        assert_eq!(s.frames_dropped, 200 - accepted);
+        assert!(s.frames_dropped > 0);
+        h.shutdown();
+    }
+
+    #[test]
+    fn runs_beside_a_network_and_shuts_down() {
+        let mut net = SyntheticNetwork::new(&SyntheticConfig {
+            layers: 2,
+            seed: 4,
+            ..Default::default()
+        });
+        let board = SimulatedBoard::new(SimulatedBoardConfig::default());
+        let h = OrchestratorHandle::spawn(
+            OrchestratorConfig::default(),
+            Box::new(board),
+            RuntimeConfig::default(),
+        )
+        .unwrap();
+        let mut applied = 0;
+        for _ in 0..12_000 {
+            let frame = net.step();
+            offer_paced(&h, frame);
+            let cmds = h.drain_commands();
+            applied += cmds.len();
+            net.apply(cmds);
+        }
+        assert!(wait_until(|| h.stats().plans > 10), "{:?}", h.stats());
+        // Drain what the worker decided after the last frame.
+        let _ = wait_until(|| !h.drain_decisions().is_empty() || applied > 0);
+        let s = h.stats();
+        assert!(s.worker_alive);
+        assert!(s.commands_emitted > 0, "{s:?}");
+        drop(h);
+    }
+
+    #[test]
+    fn worker_panic_clears_driven_layers_and_is_contained() {
+        // A board that panics on its second rhythm write.
+        struct PanicBoard(u32);
+        impl FpaaBoard for PanicBoard {
+            fn status(&mut self) -> Result<BoardStatus, BoardError> {
+                Ok(BoardStatus {
+                    ready: true,
+                    needs_heal: false,
+                    primary: None,
+                })
+            }
+            fn prepare(&mut self, _: FpaaSlot, _: f64, _: f64) -> Result<(), BoardError> {
+                Ok(())
+            }
+            fn set_rhythm(&mut self, _: FpaaSlot, hz: f64) -> Result<RhythmApplied, BoardError> {
+                self.0 += 1;
+                assert!(self.0 < 2, "simulated driver bug");
+                Ok(RhythmApplied {
+                    requested_hz: hz,
+                    expected_hz: hz,
+                    write_us: None,
+                })
+            }
+            fn measure(&mut self, _: usize, hz: f64) -> Result<Measurement, BoardError> {
+                Ok(Measurement {
+                    hz,
+                    uncertainty_hz: 0.0,
+                })
+            }
+            fn describe(&self) -> String {
+                "panics".into()
+            }
+        }
+        let mut net = SyntheticNetwork::new(&SyntheticConfig {
+            layers: 4,
+            seed: 9,
+            ..Default::default()
+        });
+        let h = OrchestratorHandle::spawn(
+            OrchestratorConfig::default(),
+            Box::new(PanicBoard(0)),
+            RuntimeConfig::default(),
+        )
+        .unwrap();
+        let mut all = Vec::new();
+        for _ in 0..120_000 {
+            if !offer_paced(&h, net.step()) {
+                break;
+            }
+            let cmds = h.drain_commands();
+            all.extend(cmds.clone());
+            net.apply(cmds);
+            if !h.stats().worker_alive {
+                break;
+            }
+        }
+        assert!(
+            wait_until(|| !h.stats().worker_alive),
+            "the FPAA was never used twice"
+        );
+        all.extend(h.drain_commands());
+        let s = h.stats();
+        assert!(
+            s.last_error
+                .as_deref()
+                .unwrap_or("")
+                .contains("simulated driver bug")
+        );
+        // Every layer that was ever driven ends cleared.
+        let mut state: BTreeMap<u32, bool> = BTreeMap::new();
+        for c in &all {
+            state.insert(c.layer(), matches!(c, Command::SetLayerRhythm { .. }));
+        }
+        assert!(state.values().all(|driven| !driven), "{state:?}");
+        // The caller is unaffected: offering to a stopped worker returns at
+        // once with the frame counted as dropped.
+        let before = h.stats().frames_dropped;
+        let t0 = std::time::Instant::now();
+        for _ in 0..100 {
+            let _ = h.offer(net.step());
+        }
+        assert!(t0.elapsed() < Duration::from_millis(100));
+        assert!(h.stats().frames_dropped >= before);
+    }
+}
