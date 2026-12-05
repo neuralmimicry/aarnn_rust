@@ -31,8 +31,15 @@ The findings below describe 4 December. Since then (`crates/aarnn-an231`,
   Routing and I/O-cell bits are still unknown, so AMES circuits still need the
   vendor tool for their structure.
 - **Measurement** of each chip's IO5 outputs (frequency and duty, about
-  14 MS/s GPIO sampling) replaces "no measurement path" for oscillatory signals;
-  amplitudes still need an external ADC.
+  14 MS/s GPIO sampling) replaces "no measurement path" for oscillatory signals.
+  An on-chip comparator works as a slow ADC: at a known threshold its duty gives
+  a sine's peak (`Comparator::sine_peak_from_duty`), which already mapped the
+  oscillator's amplitude bytes. Arbitrary membrane trajectories still need an
+  external ADC.
+- **Rhythms.** With the system prescaler (bank 00 byte 9) and Clock0 decoded, one
+  oscillator tunes live and closed loop from 1 Hz to 400 kHz (delta, theta,
+  alpha and gamma within 0.5 %), so AARNN resonance experiments can use physical
+  oscillators at biological rates.
 
 ## 1. Headline findings
 
