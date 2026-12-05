@@ -564,6 +564,8 @@ pub enum RoutingError {
     BadClock(u8),
     #[error("{0:?} has no capacitor {1}")]
     NoCapacitor(CabLayout, u8),
+    #[error("composition: {0:?}")]
+    Composition(CompositionNote),
     #[error(transparent)]
     Cam(#[from] CamError),
 }
@@ -1054,6 +1056,312 @@ impl PeriodicWave {
         }
         Ok(())
     }
+}
+
+// ---------------------------------------------------------------------------
+// Resources and composition: several circuits per chip
+// ---------------------------------------------------------------------------
+
+/// What a layout takes from its CAB (two op-amps, eight capacitor arrays,
+/// one comparator) and from the chip (one LUT and counter, IO cells).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct Resources {
+    /// CAMs in the CAB, as the generated code or the sample names them.
+    pub cams: &'static [&'static str],
+    /// Op-amps used of the CAB's two.
+    pub opamps: u8,
+    /// Bit i set: capacitor array i (bank A byte i) holds a CAM value.
+    pub capacitors: u8,
+    pub comparator: bool,
+    /// The chip's single LUT and counter (PeriodicWave).
+    pub lut: bool,
+    /// Reads an external input through an IO cell (bank 02 routing).
+    pub io_input: bool,
+    pub confidence: Confidence,
+}
+
+impl CabLayout {
+    /// Resources of the CAMs in this layout. Sonar layouts: the generated
+    /// code's CAM list and capacitor tables, with the datasheet's counts
+    /// (GainInv, FilterBilinear, PeriodicWave one op-amp each, a biquad
+    /// two, a comparator the CAB comparator). Okika's: their sample names.
+    pub fn resources(self) -> Resources {
+        let r = |cams, opamps, capacitors, comparator, lut, io_input, confidence| Resources {
+            cams,
+            opamps,
+            capacitors,
+            comparator,
+            lut,
+            io_input,
+            confidence,
+        };
+        match self {
+            Self::OscillatorSine => r(
+                &["OscillatorSine"],
+                2,
+                0xFF,
+                false,
+                false,
+                false,
+                Confidence::Hardware,
+            ),
+            Self::Comparator => r(
+                &["Comparator"],
+                0,
+                0x03,
+                true,
+                false,
+                false,
+                Confidence::Hardware,
+            ),
+            Self::SawSqComparator => r(
+                &["Comparator (options unknown)"],
+                0,
+                0x03,
+                true,
+                false,
+                false,
+                Confidence::Inferred,
+            ),
+            Self::OscillatorSawSqr => r(
+                &["OscillatorSawSqr"],
+                2,
+                0xE3,
+                true,
+                false,
+                false,
+                Confidence::Hypothesis,
+            ),
+            Self::OscillatorTriSqr => r(
+                &["OscillatorTriSqr"],
+                2,
+                0xFF,
+                true,
+                false,
+                false,
+                Confidence::Hypothesis,
+            ),
+            Self::FilterBiquad => r(
+                &["FilterBiquad"],
+                2,
+                0xFF,
+                false,
+                false,
+                false,
+                Confidence::Vendor,
+            ),
+            Self::GainBilinearComparator => r(
+                &["GainInv", "FilterBilinear", "Comparator (dual input)"],
+                2,
+                0xFE,
+                true,
+                false,
+                false,
+                Confidence::Vendor,
+            ),
+            Self::GainWaveComparator => r(
+                &["GainInv", "PeriodicWave", "Comparator"],
+                2,
+                0xFE,
+                true,
+                true,
+                true,
+                Confidence::Vendor,
+            ),
+        }
+    }
+
+    /// CABs in which a public design placed this layout. Elsewhere the
+    /// bytes are a relocation no public design has used.
+    pub fn seen_in(self) -> &'static [u8] {
+        match self {
+            Self::OscillatorSine | Self::GainBilinearComparator | Self::GainWaveComparator => {
+                &[1, 4]
+            }
+            Self::Comparator | Self::SawSqComparator | Self::OscillatorTriSqr => &[1],
+            Self::OscillatorSawSqr => &[4],
+            Self::FilterBiquad => &[2, 3],
+        }
+    }
+}
+
+impl CabConfig {
+    /// A sine oscillator with these capacitor codes (cam::SineOscillator).
+    pub fn oscillator(caps: [u8; 8]) -> Self {
+        let mut c = Self::reference(CabLayout::OscillatorSine);
+        for (i, code) in caps.iter().enumerate() {
+            c.set_cap(i as u8, *code).expect("eight capacitors");
+        }
+        c
+    }
+}
+
+/// A finding about a composition. Errors make it unbuildable; warnings mark
+/// what no public design has shown.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CompositionNote {
+    /// No public design placed this layout in this CAB.
+    UnseenPlacement { cab: u8, layout: CabLayout },
+    /// An input reads a CAB that holds nothing.
+    InputFromEmptyCab { cab: u8, slot: u8, source: u8 },
+    /// An input code that no public design used at this placement.
+    UnknownInput { cab: u8, slot: u8 },
+    /// More than one layout wants the chip's single LUT.
+    LutShared,
+    /// The analogue output on IO5 (bank 02 byte 6) is CAB1's; CAB1 holds
+    /// no layout whose output a public design sent there.
+    Io5AnalogWithoutSource,
+    /// IO5P carries comparator `n` and CAB `n` has no comparator.
+    Io5ComparatorMissing(u8),
+}
+
+impl CompositionNote {
+    pub fn is_error(&self) -> bool {
+        matches!(self, Self::LutShared | Self::InputFromEmptyCab { .. })
+    }
+}
+
+/// One chip: clocks, power and IO routing (banks 00-02) from a public
+/// design, and a layout in each CAB.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ChipComposition {
+    pub base: ConfigImage,
+    pub cabs: [Option<CabConfig>; 4],
+}
+
+impl ChipComposition {
+    /// Keep banks 00-02 and the LUT of `design`; empty every CAB.
+    pub fn from_base(design: &ConfigImage) -> Result<Self, CamError> {
+        let mut base = ConfigImage::default();
+        for bank in (0x00..=0x02u8).chain(0x10..=0x17) {
+            for byte in 0..BANK_BYTES as u8 {
+                if let Some(v) = design.get(bank, byte) {
+                    base.set(bank, byte, v)?;
+                }
+            }
+        }
+        Ok(Self {
+            base,
+            cabs: Default::default(),
+        })
+    }
+
+    pub fn place(&mut self, cab: u8, cfg: CabConfig) -> Result<(), CamError> {
+        cab_bank_a(cab)?;
+        self.cabs[usize::from(cab - 1)] = Some(cfg);
+        Ok(())
+    }
+
+    /// Resources per CAB (None where the CAB is free).
+    pub fn resources(&self) -> [Option<Resources>; 4] {
+        std::array::from_fn(|i| self.cabs[i].as_ref().map(|c| c.layout.resources()))
+    }
+
+    pub fn notes(&self) -> Vec<CompositionNote> {
+        let mut notes = Vec::new();
+        let mut luts = 0;
+        for (i, cfg) in self.cabs.iter().enumerate() {
+            let Some(cfg) = cfg else { continue };
+            let cab = i as u8 + 1;
+            if !cfg.layout.seen_in().contains(&cab) {
+                notes.push(CompositionNote::UnseenPlacement {
+                    cab,
+                    layout: cfg.layout,
+                });
+            }
+            if cfg.layout.resources().lut {
+                luts += 1;
+            }
+            let slots: Vec<u8> = cfg
+                .layout
+                .variable()
+                .iter()
+                .filter_map(|(_, r)| match r {
+                    Role::Input(s) => Some(*s),
+                    _ => None,
+                })
+                .collect();
+            let mut slots = slots;
+            slots.dedup();
+            for slot in slots {
+                match cfg.input_source(slot, cab) {
+                    Some(Source::Cab(src)) if self.cabs[usize::from(src - 1)].is_none() => notes
+                        .push(CompositionNote::InputFromEmptyCab {
+                            cab,
+                            slot,
+                            source: src,
+                        }),
+                    Some(_) => {}
+                    None => notes.push(CompositionNote::UnknownInput { cab, slot }),
+                }
+            }
+        }
+        if luts > 1 {
+            notes.push(CompositionNote::LutShared);
+        }
+        if let Some(io) = Io5Output::decode(&self.base) {
+            for sig in [io.p, io.n] {
+                if let DigitalSignal::Comparator(n) = sig {
+                    let has = self.cabs[usize::from(n.clamp(1, 4) - 1)]
+                        .as_ref()
+                        .is_some_and(|c| c.layout.resources().comparator);
+                    if !has {
+                        notes.push(CompositionNote::Io5ComparatorMissing(n));
+                    }
+                }
+            }
+        } else if self.base.get(0x02, 6).is_some() {
+            let ok = self.cabs[0].as_ref().is_some_and(|c| {
+                matches!(
+                    c.layout,
+                    CabLayout::OscillatorSine | CabLayout::OscillatorTriSqr
+                )
+            });
+            if !ok {
+                notes.push(CompositionNote::Io5AnalogWithoutSource);
+            }
+        }
+        notes
+    }
+
+    /// The chip image; refused when a note is an error.
+    pub fn image(&self) -> Result<ConfigImage, RoutingError> {
+        if let Some(e) = self.notes().into_iter().find(CompositionNote::is_error) {
+            return Err(RoutingError::Composition(e));
+        }
+        let mut out = self.base.clone();
+        for (i, cfg) in self.cabs.iter().enumerate() {
+            if let Some(cfg) = cfg {
+                cfg.image().write(&mut out, i as u8 + 1)?;
+            }
+        }
+        Ok(out)
+    }
+}
+
+/// A primary configuration stream for a chain of chips (ADDR1 1..n), framed
+/// as Okika's exports are: five nulls, CONTROL C1 (END_EXECUTE, PULLUPS,
+/// WRITE_DATA_CLK), one null between and after frames.
+pub fn primary_stream(chips: &[ConfigImage]) -> Result<crate::config::ConfigStream, RoutingError> {
+    use crate::config::{AN231E04_ID, ConfigStream, Control, Frame, Header};
+    let frames = chips
+        .iter()
+        .enumerate()
+        .map(|(i, img)| Frame {
+            header: Header::Primary {
+                device_id: AN231E04_ID,
+                addr1: i as u8 + 1,
+            },
+            control: Control(0xC1),
+            blocks: img.to_blocks(),
+        })
+        .collect();
+    Ok(ConfigStream {
+        leading_nulls: 5,
+        frames,
+        frame_end_nulls: 1,
+        trailing_nulls: 1,
+    })
 }
 
 // ---------------------------------------------------------------------------

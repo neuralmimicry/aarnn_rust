@@ -338,3 +338,84 @@ fn bilinear_probe_is_built_from_public_bytes_only() {
     // A design without the oscillator in CAB4 is refused.
     assert!(bilinear_probe(&chips("okika_4osc.ahf")[0], lp, None).is_err());
 }
+
+#[test]
+fn composer_rebuilds_public_designs_and_flags_new_placements() {
+    use aarnn_an231::routing::{ChipComposition, CompositionNote, primary_stream};
+    // Every public chip, recomposed from its base and its identified CABs.
+    for (name, image) in all_chips() {
+        let mut c = ChipComposition::from_base(&image).unwrap();
+        for n in 1..=4u8 {
+            let img = CabImage::read(&image, n).unwrap();
+            if !img.is_empty() {
+                c.place(n, CabConfig::identify(&img).unwrap()).unwrap();
+            }
+        }
+        let notes = c.notes();
+        assert!(
+            notes
+                .iter()
+                .all(|n| !matches!(n, CompositionNote::UnseenPlacement { .. })),
+            "{name}: {notes:?}"
+        );
+        assert_eq!(c.image().unwrap(), image, "{name}");
+    }
+    // Two oscillators on one chip: CAB1 (on IO5) and CAB4, both placements
+    // public; four use CAB2/CAB3, which no public design did for this layout.
+    let osc = chips("okika_4osc.ahf");
+    let caps = |i: usize| cab(&osc[i], 1).caps();
+    let mut two = ChipComposition::from_base(&osc[0]).unwrap();
+    two.place(1, CabConfig::oscillator(caps(0))).unwrap();
+    two.place(4, CabConfig::oscillator(caps(3))).unwrap();
+    assert!(two.notes().is_empty(), "{:?}", two.notes());
+    assert_eq!(
+        two.resources()
+            .iter()
+            .flatten()
+            .map(|r| r.opamps)
+            .sum::<u8>(),
+        4
+    );
+    let mut four = two.clone();
+    four.place(2, CabConfig::oscillator(caps(1))).unwrap();
+    four.place(3, CabConfig::oscillator(caps(2))).unwrap();
+    assert_eq!(
+        four.notes(),
+        vec![
+            CompositionNote::UnseenPlacement {
+                cab: 2,
+                layout: CabLayout::OscillatorSine
+            },
+            CompositionNote::UnseenPlacement {
+                cab: 3,
+                layout: CabLayout::OscillatorSine
+            },
+        ]
+    );
+    // A four-chip primary of compositions parses back to the same images.
+    let images: Vec<ConfigImage> = vec![
+        two.image().unwrap(),
+        four.image().unwrap(),
+        osc[2].clone(),
+        osc[3].clone(),
+    ];
+    let stream = primary_stream(&images).unwrap();
+    let parsed = ConfigStream::parse(&stream.to_bytes().unwrap()).unwrap();
+    for (f, img) in parsed.frames.iter().zip(&images) {
+        assert_eq!(&ConfigImage::from_frame(f).unwrap(), img);
+    }
+    // The LUT is one per chip; an input from an empty CAB is refused.
+    let sonar1 = chips("okika_sonar_fpaa1.ahf").remove(0);
+    let wave = cab(&sonar1, 1);
+    let mut lut2 = ChipComposition::from_base(&sonar1).unwrap();
+    lut2.place(1, wave.clone()).unwrap();
+    lut2.place(4, wave).unwrap();
+    assert!(lut2.notes().contains(&CompositionNote::LutShared));
+    assert!(lut2.image().is_err());
+    let mut dangling = ChipComposition::from_base(&sonar1).unwrap();
+    dangling.place(3, cab(&sonar1, 3)).unwrap();
+    assert!(
+        dangling.image().is_err(),
+        "CAB3's band pass reads an empty CAB2"
+    );
+}
