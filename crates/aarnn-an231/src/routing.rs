@@ -1057,6 +1057,66 @@ impl PeriodicWave {
 }
 
 // ---------------------------------------------------------------------------
+// A composed probe: oscillator -> bilinear low pass -> two band passes ->
+// comparator -> IO5P
+// ---------------------------------------------------------------------------
+
+/// Build the bilinear-filter probe on one chip from public layouts only:
+/// CAB1 = GainBilinearComparator (filter reads CAB4, comparator reads CAB3),
+/// CAB2 = FilterBiquad reading CAB1, CAB3 = FilterBiquad reading CAB2,
+/// i.e. FPAASonar FPAA3's CAB1-3, over `base`, which must hold the sine
+/// oscillator in CAB4 and route comparator 1 to IO5P (Okika `4osc_comp`).
+/// Banks 00-02 and CAB4 are left as they are. Bytes of CAB1-3 that `base`
+/// wrote and the layouts do not are reset to 0.
+///
+/// The comparator then slices the oscillator after the filter chain, so its
+/// duty measures the chain's output amplitude (`peak / threshold =
+/// 1 / cos(pi duty)`); changing only the filter's capacitors changes that
+/// amplitude by the filter's magnitude ratio.
+pub fn bilinear_probe(
+    base: &ConfigImage,
+    filter: BilinearFilter,
+    band_pass_cp: Option<u8>,
+) -> Result<ConfigImage, RoutingError> {
+    let osc = CabConfig::identify(&CabImage::read(base, 4)?);
+    if osc.map(|c| c.layout) != Some(CabLayout::OscillatorSine)
+        || Io5Output::decode(base).map(|io| io.p) != Some(DigitalSignal::Comparator(1))
+    {
+        return Err(RoutingError::Cam(CamError::BadCab(4)));
+    }
+    let mut out = base.clone();
+    for cab in 1..=3u8 {
+        let bank = cab_bank_a(cab)?;
+        for b in [bank, bank + 1] {
+            for i in 0..BANK_BYTES as u8 {
+                if out.get(b, i).is_some() {
+                    out.set(b, i, 0).map_err(CamError::from)?;
+                }
+            }
+        }
+    }
+    let mut lp = CabConfig::reference(CabLayout::GainBilinearComparator);
+    lp.set_input(0, 1, Source::Cab(4))?;
+    lp.set_input(1, 1, Source::Cab(3))?;
+    for (byte, code) in BilinearFilter::BYTES
+        .iter()
+        .zip([filter.cin, filter.cint, filter.cout])
+    {
+        lp.set_cap(*byte, code)?;
+    }
+    lp.image().write(&mut out, 1)?;
+    for (cab, src) in [(2u8, 1u8), (3, 2)] {
+        let mut bq = CabConfig::reference(CabLayout::FilterBiquad);
+        bq.set_input(0, cab, Source::Cab(src))?;
+        if let Some(cp) = band_pass_cp {
+            bq.set_cap(4, cp)?;
+        }
+        bq.image().write(&mut out, cab)?;
+    }
+    Ok(out)
+}
+
+// ---------------------------------------------------------------------------
 // A whole chip
 // ---------------------------------------------------------------------------
 

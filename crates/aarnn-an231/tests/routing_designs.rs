@@ -282,3 +282,59 @@ fn oscillator_layout_agrees_with_the_cam_model() {
         assert!(SineOscillator::looks_like(c.caps()));
     }
 }
+
+#[test]
+fn bilinear_probe_is_built_from_public_bytes_only() {
+    use aarnn_an231::routing::bilinear_probe;
+    let comp = chips("okika_4osc_comp.ahf").remove(0);
+    let sonar3 = chips("okika_sonar_fpaa3.ahf").remove(0);
+    let lp = BilinearFilter::synthesize(40e3, 1.0, 4e6).unwrap();
+    let probe = bilinear_probe(&comp, lp, None).unwrap();
+    // CAB1-3 are FPAA3's (capacitor 0 of CAB1 aside: unused, 0 either way);
+    // CAB4 and banks 00-02 are 4osc_comp's.
+    for cab in 1..=3u8 {
+        let (mut a, mut b) = (
+            CabImage::read(&probe, cab).unwrap(),
+            CabImage::read(&sonar3, cab).unwrap(),
+        );
+        a.a[0] = a.a[0].filter(|v| *v != 0);
+        b.a[0] = b.a[0].filter(|v| *v != 0);
+        // bytes 4osc_comp wrote and the layout does not are reset to 0
+        for i in 0..32 {
+            if b.a[i].is_none() && a.a[i] == Some(0) {
+                a.a[i] = None;
+            }
+            if b.b[i].is_none() && a.b[i] == Some(0) {
+                a.b[i] = None;
+            }
+        }
+        assert_eq!(a, b, "CAB{cab}");
+    }
+    assert_eq!(
+        CabImage::read(&probe, 4).unwrap(),
+        CabImage::read(&comp, 4).unwrap()
+    );
+    for bank in 0..=2u8 {
+        for byte in 0..32u8 {
+            assert_eq!(probe.get(bank, byte), comp.get(bank, byte));
+        }
+    }
+    // Every byte the probe changes takes a value some public design has at
+    // that bank and byte, or the reset value.
+    let all = all_chips();
+    for (bank, byte, _, new) in comp.changes(&probe) {
+        let v = new.unwrap();
+        assert!(
+            v == 0 || all.iter().any(|(_, c)| c.get(bank, byte) == Some(v)),
+            "bank {bank:02X} byte {byte} = {v:02X}"
+        );
+    }
+    let value_changes = comp
+        .changes(&probe)
+        .iter()
+        .filter(|(_, _, o, n)| o.unwrap_or(0) != n.unwrap_or(0))
+        .count();
+    assert_eq!(value_changes, 110, "the hardware run's byte-by-byte path");
+    // A design without the oscillator in CAB4 is refused.
+    assert!(bilinear_probe(&chips("okika_4osc.ahf")[0], lp, None).is_err());
+}
