@@ -16,8 +16,27 @@
 //! Environment (read by [`attach_from_env`]):
 //! - `AARNN_FPAA_ORCHESTRATOR`: `off` (default), `software[:SEED]` (rhythm
 //!   kernels computed by the runner only), `sim[:SEED]` (a simulated board
-//!   with the Pi.Ka's measured error model) or `pika[:HOST:PORT]` (a local
-//!   `pika serve`, default 127.0.0.1:7979).
+//!   with the Pi.Ka's measured error model), `pika[:HOST:PORT]` (a local
+//!   `pika serve`, default 127.0.0.1:7979) or `pool[:ARGS]` (every FPAA this
+//!   node can reach, local or remote, through `fpaa-gateway`s: ARGS is a hub
+//!   URL, or `;`-separated `hub=URL`, `gateways=URL[#CHIPS],...` and
+//!   `local=ADDR`; see `crates/aarnn-fpaa-orchestrator/src/pool.rs`).
+//! - Pool mode: `AARNN_FPAA_GATEWAYS` (more gateways, comma-separated),
+//!   `AARNN_FPAA_TOKEN_FILE` (bearer token with `fpaa:use`),
+//!   `AMES_HUB_URL` / `AMES_HUB_TOKEN_FILE` (board registry, and where
+//!   demand is reported), `AARNN_FPAA_STALENESS_QUANTUM_MS` (default 5),
+//!   `AARNN_FPAA_SHARE=1` (shared leases: join a running FPAA circuit that
+//!   other layers or nodes use when its value is within
+//!   `AARNN_FPAA_SHARE_TOLERANCE_PCT`, default 2, of the value wanted).
+//! - Node identity: `AARNN_FPAA_NODE_ID` (else `NM_NODE_ID`,
+//!   `AARNN_NODE_ID`, or host-pid), `AARNN_FPAA_HOST` (else this host's
+//!   name), `AARNN_FPAA_BRAIN_ID` (else `NM_BRAIN_ID`, or `default`).
+//! - Demand reports to the AMES hub (modes `pika`, `pool` and `software`,
+//!   when a hub URL is known): `AARNN_FPAA_DEMAND=off` disables them,
+//!   `AARNN_FPAA_DEMAND_INTERVAL_S` (default 30), `AARNN_FPAA_WANT` (`all`
+//!   (default), `none`, or a comma list of the seven analogue kernels this
+//!   node counts as wanted, one instance per hidden layer; kernels the
+//!   network config routes to the FPAA always count).
 //! - `AARNN_FPAA_ORCHESTRATOR_LOG`: append applied events here (JSONL).
 //! - `AARNN_FPAA_REPLAY`: replay a log instead of running the orchestrator.
 //! - `AARNN_FPAA_AMPLITUDE_MAX`: largest rhythm drive (membrane units per
@@ -67,7 +86,8 @@ mod imp {
 
 #[cfg(feature = "fpaa-orchestrator")]
 pub use imp::{
-    AppliedFieldRecord, OrchestratorFieldSource, ReplayFieldSource, amplitude_max, runtime_config,
+    AppliedFieldRecord, NodeIdentity, OrchestratorFieldSource, ReplayFieldSource, amplitude_max,
+    node_identity, runtime_config, software_kernel_instances, software_kernel_instances_for,
 };
 
 #[cfg(feature = "fpaa-orchestrator")]
@@ -339,6 +359,157 @@ mod imp {
         }
     }
 
+    fn env(name: &str) -> Option<String> {
+        std::env::var(name)
+            .ok()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+    }
+
+    /// Who this node is, for leases and demand reports. It reuses the
+    /// distributed runtime's node id (`NM_NODE_ID` / `AARNN_NODE_ID`) so
+    /// FPAA leases and placement name the same node.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct NodeIdentity {
+        pub node_id: String,
+        pub host: String,
+        pub brain_id: String,
+    }
+
+    pub fn node_identity() -> NodeIdentity {
+        let host = env("AARNN_FPAA_HOST")
+            .map(|h| orch::gateway::short_host(&h))
+            .unwrap_or_else(orch::gateway::local_hostname);
+        let node_id = env("AARNN_FPAA_NODE_ID")
+            .or_else(|| env("NM_NODE_ID"))
+            .or_else(|| env("AARNN_NODE_ID"))
+            .filter(|n| orch::gateway::valid_name(n, 128))
+            .unwrap_or_else(|| format!("{host}-{}", std::process::id()));
+        let brain_id = env("AARNN_FPAA_BRAIN_ID")
+            .or_else(|| env("NM_BRAIN_ID"))
+            .unwrap_or_else(|| "default".into());
+        NodeIdentity {
+            node_id,
+            host,
+            brain_id,
+        }
+    }
+
+    /// The analogue kernels (FPAA designs nobody can build yet) this node
+    /// runs in software, one instance per hidden layer: the demand that
+    /// tells the estate which kernel to decode or build next.
+    /// `AARNN_FPAA_WANT` = `all` (default), `none`, or a comma list; kernels
+    /// the network config routes to the FPAA always count.
+    pub fn software_kernel_instances(runner: &Runner) -> BTreeMap<String, u32> {
+        software_kernel_instances_for(runner, env("AARNN_FPAA_WANT").as_deref())
+    }
+
+    /// [`software_kernel_instances`] for an explicit `AARNN_FPAA_WANT`.
+    pub fn software_kernel_instances_for(
+        runner: &Runner,
+        want: Option<&str>,
+    ) -> BTreeMap<String, u32> {
+        use crate::config::FpaaKernelRoute;
+        use crate::fpaa::FpaaKernel;
+        let layers = runner.net.num_hidden_layers.min(u32::MAX as usize) as u32;
+        let wanted = want.unwrap_or("all").trim().to_string();
+        let listed: Vec<String> = match wanted.to_ascii_lowercase().as_str() {
+            "all" => FpaaKernel::ALL.iter().map(|k| k.id().to_string()).collect(),
+            "none" | "off" => Vec::new(),
+            list => list
+                .split(',')
+                .map(|k| k.trim().to_string())
+                .filter(|k| FpaaKernel::parse_id(k).is_some())
+                .collect(),
+        };
+        FpaaKernel::ALL
+            .iter()
+            .filter(|k| {
+                listed.iter().any(|l| l == k.id())
+                    || matches!(k.route(&runner.net.fpaa.routing), FpaaKernelRoute::Fpaa)
+            })
+            .map(|k| (k.id().to_string(), layers))
+            .filter(|(_, n)| *n > 0)
+            .collect()
+    }
+
+    /// Demand reporting for this node, when a hub is known and reporting is
+    /// not switched off.
+    fn demand_config(
+        runner: &Runner,
+        hub: Option<String>,
+        ident: &NodeIdentity,
+    ) -> Option<orch::DemandReportConfig> {
+        if env("AARNN_FPAA_DEMAND").is_some_and(|v| v.eq_ignore_ascii_case("off") || v == "0") {
+            return None;
+        }
+        let hub = hub.or_else(|| env("AMES_HUB_URL"))?;
+        Some(orch::DemandReportConfig {
+            hub_url: hub,
+            token_file: env("AMES_HUB_TOKEN_FILE").map(std::path::PathBuf::from),
+            node_id: ident.node_id.clone(),
+            host: ident.host.clone(),
+            brain_id: ident.brain_id.clone(),
+            interval_s: env("AARNN_FPAA_DEMAND_INTERVAL_S")
+                .and_then(|v| v.parse::<f64>().ok())
+                .filter(|v| v.is_finite() && *v >= 1.0)
+                .unwrap_or(30.0),
+            software_kernel_instances: software_kernel_instances(runner),
+        })
+    }
+
+    fn pool_board(
+        arg: &str,
+        ident: &NodeIdentity,
+    ) -> Result<(orch::FpaaPool, Option<String>), String> {
+        let spec = orch::PoolSpec::parse(arg)?;
+        let mut pc = orch::PoolConfig::new(ident.node_id.clone(), ident.host.clone());
+        pc.hub_url = spec.hub.clone().or_else(|| env("AMES_HUB_URL"));
+        pc.hub_token_file = env("AMES_HUB_TOKEN_FILE").map(std::path::PathBuf::from);
+        pc.gateways = spec.gateways;
+        if let Some(list) = env("AARNN_FPAA_GATEWAYS") {
+            pc.gateways.extend(
+                orch::pool::parse_gateway_list(&list)
+                    .map_err(|e| format!("AARNN_FPAA_GATEWAYS: {e}"))?,
+            );
+        }
+        if let Some(addr) = spec.local {
+            pc.local_pika = Some(orch::pool::LocalPika {
+                addr,
+                allow_band: env("AARNN_FPAA_ALLOW_BAND")
+                    .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true")),
+                slots: orch::OrchestratorConfig::default().fpaa_slots,
+            });
+        }
+        if let Some(path) = env("AARNN_FPAA_TOKEN_FILE") {
+            let token = std::fs::read_to_string(&path)
+                .map_err(|e| format!("AARNN_FPAA_TOKEN_FILE {path}: {e}"))?;
+            pc.client.token = Some(token.trim().to_string()).filter(|t| !t.is_empty());
+        }
+        if let Some(q) = env("AARNN_FPAA_STALENESS_QUANTUM_MS")
+            .and_then(|v| v.parse::<f64>().ok())
+            .filter(|q| q.is_finite() && *q >= 0.0)
+        {
+            pc.client.staleness_quantum_ms = q;
+        }
+        if env("AARNN_FPAA_SHARE").is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true")) {
+            pc.mode = orch::lease::LeaseMode::Shared;
+        }
+        if let Some(t) = env("AARNN_FPAA_SHARE_TOLERANCE_PCT")
+            .and_then(|v| v.parse::<f64>().ok())
+            .filter(|t| t.is_finite() && *t > 0.0 && *t <= 50.0)
+        {
+            pc.tolerance_pct = t;
+        }
+        if pc.hub_url.is_none() && pc.gateways.is_empty() && pc.local_pika.is_none() {
+            return Err(
+                "pool mode needs a hub (pool:URL or AMES_HUB_URL), gateways or local=ADDR".into(),
+            );
+        }
+        let hub = pc.hub_url.clone();
+        Ok((orch::FpaaPool::new(pc), hub))
+    }
+
     /// Largest drive the orchestrator may command, in the runner's membrane
     /// units per ms.
     pub fn amplitude_max(runner: &Runner) -> f64 {
@@ -388,9 +559,12 @@ mod imp {
             return None;
         }
         let (kind, arg) = spec.split_once(':').unwrap_or((spec, ""));
+        let kind_lc = kind.to_ascii_lowercase();
         let mut cfg = orch::OrchestratorConfig::default();
         cfg.amplitude_max = amplitude_max(runner);
-        let board: Box<dyn orch::FpaaBoard> = match kind.to_ascii_lowercase().as_str() {
+        let ident = node_identity();
+        let mut hub: Option<String> = None;
+        let board: Box<dyn orch::FpaaBoard> = match kind_lc.as_str() {
             "sim" | "software" => {
                 if let Ok(seed) = arg.parse::<u64>() {
                     cfg.seed = seed;
@@ -418,18 +592,42 @@ mod imp {
                     allow_band,
                 ))
             }
+            "pool" => match pool_board(arg, &ident) {
+                Ok((pool, pool_hub)) => {
+                    // The pool numbers its boards' chips and offers them.
+                    cfg.fpaa_slots.clear();
+                    hub = pool_hub;
+                    Box::new(pool)
+                }
+                Err(e) => {
+                    eprintln!("[fpaa] AARNN_FPAA_ORCHESTRATOR={spec:?}: {e}");
+                    return None;
+                }
+            },
             other => {
                 eprintln!(
                     "[fpaa] AARNN_FPAA_ORCHESTRATOR={other:?} not understood \
-                     (off | software[:SEED] | sim[:SEED] | pika[:ADDR])"
+                     (off | software[:SEED] | sim[:SEED] | pika[:ADDR] | pool[:ARGS])"
                 );
                 return None;
             }
         };
         let mut runtime = runtime_config(runner);
-        // Circuits configured on real hardware are always recorded; a
-        // simulated board's only when a directory is named.
-        runtime.circuit_dir = if kind.eq_ignore_ascii_case("pika") {
+        // A simulated board's demand is not the estate's business; a real
+        // board's, a pool's and a node without FPAAs (software) are.
+        if kind_lc != "sim" {
+            runtime.demand = demand_config(runner, hub, &ident);
+        }
+        let demand_note = runtime
+            .demand
+            .as_ref()
+            .map(|d| format!(", demand to {} as node {}", d.hub_url, d.node_id))
+            .unwrap_or_default();
+        // Circuits configured on real hardware are always recorded (a pool
+        // may hold hardware); a simulated board's only when a directory is
+        // named.
+        let hardware_capable = kind_lc == "pika" || kind_lc == "pool";
+        runtime.circuit_dir = if hardware_capable {
             orch::circuit::default_dir()
         } else {
             std::env::var_os("AARNN_FPAA_CIRCUIT_DIR")
@@ -437,10 +635,11 @@ mod imp {
                 .map(std::path::PathBuf::from)
         };
         runtime.spice_simulator = orch::circuit::default_simulator();
-        if kind.eq_ignore_ascii_case("pika") {
-            // A hardware measurement blocks the worker for about a second;
-            // a simulation running faster than real time must not drop
-            // frames meanwhile (they carry the spectra).
+        if hardware_capable {
+            // A hardware measurement blocks the worker for about a second
+            // (plus the network for a remote board); a simulation running
+            // faster than real time must not drop frames meanwhile (they
+            // carry the spectra).
             runtime.frame_queue = runtime.frame_queue.max(65_536);
         }
         let circuit_note = runtime
@@ -462,7 +661,7 @@ mod imp {
             Ok(source) => {
                 runner.attach_layer_field_source(Box::new(source));
                 Some(format!(
-                    "[fpaa] orchestrator attached ({spec}){}{circuit_note}",
+                    "[fpaa] orchestrator attached ({spec}){}{circuit_note}{demand_note}",
                     log.map(|p| format!(", replay log {p}")).unwrap_or_default()
                 ))
             }
@@ -587,6 +786,25 @@ mod tests {
             let absolute = (std::f64::consts::TAU * f * (t / 1000.0) + abs).sin();
             assert!((rel - absolute).abs() < 1e-9);
         }
+    }
+
+    #[test]
+    fn analogue_kernel_demand_follows_the_runner_and_the_want_list() {
+        let mut r = runner();
+        r.net.num_hidden_layers = 3;
+        let all = software_kernel_instances_for(&r, None);
+        assert_eq!(all.len(), 7, "every analogue kernel by default");
+        assert!(all.values().all(|&n| n == 3));
+        assert!(software_kernel_instances_for(&r, Some("none")).is_empty());
+        // A kernel the config routes to the FPAA is wanted regardless.
+        r.net.fpaa.routing.active_dendrite = crate::config::FpaaKernelRoute::Fpaa;
+        let routed = software_kernel_instances_for(&r, Some("none"));
+        assert_eq!(routed.keys().collect::<Vec<_>>(), vec!["active_dendrite"]);
+        let listed = software_kernel_instances_for(&r, Some("synaptic_filter, bogus"));
+        assert_eq!(listed.len(), 2);
+        assert!(listed.contains_key("synaptic_filter"));
+        let id = node_identity();
+        assert!(!id.node_id.is_empty() && !id.host.is_empty());
     }
 
     #[test]

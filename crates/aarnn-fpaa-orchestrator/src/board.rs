@@ -81,6 +81,56 @@ pub struct Measurement {
     pub hz: f64,
     /// One standard deviation.
     pub uncertainty_hz: f64,
+    /// How old the measurement already was when it reached the
+    /// orchestrator, in milliseconds: zero for a board on this host, the
+    /// network transport time (rounded up) for a remote one. The
+    /// orchestrator adds it to the command's `staleness_ticks`.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub age_ms: f64,
+}
+
+fn is_zero(v: &f64) -> bool {
+    *v == 0.0
+}
+
+/// A slot a board offers, with its preference rank (lower is preferred:
+/// a board on this host before a remote one, then the lowest round trip).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SlotOffer {
+    pub slot: FpaaSlot,
+    pub rank: u32,
+}
+
+/// Where a chip the orchestrator addresses physically is. A pool numbers
+/// the chips of all its boards globally; this maps one back to its board.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ChipLocation {
+    pub board_id: String,
+    pub host: String,
+    /// The gateway URL for a remote board.
+    pub endpoint: Option<String>,
+    /// The chip's index on its own board.
+    pub local_chip: usize,
+    pub hardware: bool,
+    /// Fingerprint of the board's primary design, when known.
+    pub primary: Option<String>,
+    pub description: String,
+}
+
+/// One board as seen from this node, for demand reports and placement.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BoardLink {
+    pub board_id: String,
+    pub host: String,
+    pub endpoint: Option<String>,
+    /// The board is on this node's host.
+    pub same_host: bool,
+    /// Smoothed round trip to the board's gateway (None for a local board
+    /// or before the first probe).
+    pub rtt_ms: Option<f64>,
+    pub usable: bool,
+    pub hardware: bool,
+    pub slots: usize,
 }
 
 #[derive(Debug, Error, Clone, PartialEq)]
@@ -110,6 +160,22 @@ pub trait FpaaBoard: Send {
     /// as simulated, never as hardware.
     fn is_hardware(&self) -> bool {
         false
+    }
+    /// The orchestrator no longer uses `slot` (a remote board gives its
+    /// lease back so another node can take it). Best effort; never fails.
+    fn release(&mut self, _slot: FpaaSlot) {}
+    /// The slots the board now offers, when that changed since the last
+    /// call (`None`: unchanged, or a board with a fixed configuration).
+    fn inventory(&mut self) -> Option<Vec<SlotOffer>> {
+        None
+    }
+    /// Where `chip` is (`None`: this board itself, unnumbered).
+    fn locate(&self, _chip: usize) -> Option<ChipLocation> {
+        None
+    }
+    /// The boards behind this one, with locality and round trip.
+    fn links(&self) -> Vec<BoardLink> {
+        Vec::new()
     }
 }
 
@@ -287,6 +353,7 @@ impl FpaaBoard for SimulatedBoard {
         Ok(Measurement {
             hz,
             uncertainty_hz: self.cfg.measure_sd * actual,
+            age_ms: 0.0,
         })
     }
 
@@ -329,7 +396,7 @@ impl PikaServeBoard {
     }
 }
 
-fn map_client(op: &str, e: ClientError) -> BoardError {
+pub(crate) fn map_client(op: &str, e: ClientError) -> BoardError {
     match e {
         ClientError::Io { .. } => BoardError::Unreachable(e.to_string()),
         ClientError::Protocol(p) => BoardError::Protocol(p),
@@ -362,7 +429,7 @@ pub fn parse_status(v: &Value) -> Result<BoardStatus, BoardError> {
 /// The codes the real service would choose, from the oscillator model and
 /// the clock pair covering the band: the simulated board's stand-in for the
 /// chip's configuration.
-fn simulated_config(hz: f64, (sys, c0, f_cab): (u8, u8, f64)) -> Option<CabConfig> {
+pub(crate) fn simulated_config(hz: f64, (sys, c0, f_cab): (u8, u8, f64)) -> Option<CabConfig> {
     use aarnn_an231::cam::SineOscillator;
     let osc = SineOscillator::synthesize_fast_cal(hz, f_cab, None, &[]).ok()?;
     Some(CabConfig {
@@ -446,6 +513,7 @@ impl FpaaBoard for PikaServeBoard {
         Ok(Measurement {
             hz,
             uncertainty_hz: FPAA_MEASURE_SD_FRACTION * hz,
+            age_ms: 0.0,
         })
     }
 

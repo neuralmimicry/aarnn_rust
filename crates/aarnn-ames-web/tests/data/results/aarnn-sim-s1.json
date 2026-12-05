@@ -1,0 +1,101 @@
+{
+  "applied_events": 126,
+  "arm": "sim",
+  "decision_events": {
+    "Assess": 3,
+    "Board": 1,
+    "Evaluate": 78,
+    "Mutate": 18,
+    "Reject": 18,
+    "Select": 14
+  },
+  "growth": false,
+  "input_hz": 20.0,
+  "layers": 3,
+  "mean_step_us": 342.2728259,
+  "model": "aarnn",
+  "orchestrator": "RuntimeStats { frames_offered: 60000, frames_dropped: 0, plans: 6000, commands_emitted: 44, commands_superseded: 0, decisions_dropped: 0, worker_alive: true, last_error: None }",
+  "per_layer": [
+    {
+      "accepted": 0,
+      "concentration_at_drive": null,
+      "fitness_early": -0.008005454156667076,
+      "fitness_late": -0.005926359951565468,
+      "fitness_windows": 33,
+      "kernel": "NoDrive",
+      "layer": 0,
+      "rejected": 6,
+      "rhythm": {
+        "amplitude": 0.0,
+        "freq_hz": 8.0,
+        "phase_rad": 5.8307959650628405
+      },
+      "stats": {
+        "cells": 40,
+        "concentration": 0.00890280458625945,
+        "dominant_hz": 61.75,
+        "growth": 0,
+        "health": "healthy",
+        "layer": 0,
+        "rate_hz": 30.6625,
+        "span_ms": 2000.0,
+        "task_slope": null
+      }
+    },
+    {
+      "accepted": 0,
+      "concentration_at_drive": null,
+      "fitness_early": -1.0286782946990967,
+      "fitness_late": -1.019533720136838,
+      "fitness_windows": 35,
+      "kernel": "NoDrive",
+      "layer": 1,
+      "rejected": 9,
+      "rhythm": {
+        "amplitude": 0.0,
+        "freq_hz": 7.9884046528154435,
+        "phase_rad": 3.1594907049742744
+      },
+      "stats": {
+        "cells": 40,
+        "concentration": 0.0,
+        "dominant_hz": 1.0,
+        "growth": 0,
+        "health": "silent",
+        "layer": 1,
+        "rate_hz": 0.0,
+        "span_ms": 2000.0,
+        "task_slope": null
+      }
+    },
+    {
+      "accepted": 0,
+      "concentration_at_drive": null,
+      "fitness_early": -1.031215102904694,
+      "fitness_late": -1.0,
+      "fitness_windows": 31,
+      "kernel": "NoDrive",
+      "layer": 2,
+      "rejected": 3,
+      "rhythm": {
+        "amplitude": 0.0,
+        "freq_hz": 8.0,
+        "phase_rad": 0.7539822368615248
+      },
+      "stats": {
+        "cells": 40,
+        "concentration": 0.0,
+        "dominant_hz": 1.0,
+        "growth": 0,
+        "health": "silent",
+        "layer": 2,
+        "rate_hz": 0.0,
+        "span_ms": 2000.0,
+        "task_slope": null
+      }
+    }
+  ],
+  "seconds": 60.0,
+  "seed": 1,
+  "wall_s": 20.753811934
+}

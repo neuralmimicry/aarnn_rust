@@ -1,0 +1,24 @@
+* 7.8672 Hz quadrature sine oscillator, AN231E04 chip 1 CAB 1, for AARNN layer 1 (organise)
+* Continuous-time equivalent of an AN231E04 switched-capacitor oscillator.
+* CAB codes [255, 255, 1, 28, 253, 253, 32, 1], f_CAB = 840.159630 Hz; ideal 7.879082 Hz, with these values 7.878170 Hz.
+* Outputs: V2 (sine), V1 (cosine, quadrature). Op-amps are ideal (gain 1e6) here;
+* on the board use U1A..U1C of one quad op-amp at +/-5 V with 100 nF decoupling.
+R3 V3 A_N 3.160000e4
+CI1 A_N V1 6.800000e-7
+EU1A V1 0 0 A_N 1e6
+R6 V1 B_N 4.870000e4
+CI2 B_N V2 3.900000e-7
+EU1B V2 0 0 B_N 1e6
+RIN V2 C_N 1.000000e4
+RF C_N V3 1.000000e4
+EU1C V3 0 0 C_N 1e6
+RG V3 B_N 1.050000e6
+RLIM V2 LIM 1.050000e5
+D1 LIM B_N D1N4148
+D2 B_N LIM D1N4148
+.model D1N4148 D(IS=2.52n RS=0.568 N=1.752 CJO=4p M=0.4 TT=20n BV=100)
+.ic v(V2)=0.2 v(V1)=0
+.tran 3.173326e-4 4.315723e0 uic
+.measure tran t_a when v(V1)=0 rise=20
+.measure tran t_b when v(V1)=0 rise=30
+.end

@@ -1,0 +1,102 @@
+{
+  "applied_events": 294,
+  "arm": "pika:127.0.0.1:17979",
+  "decision_events": {
+    "Accept": 3,
+    "Assess": 3,
+    "Board": 1,
+    "Evaluate": 114,
+    "Mutate": 49,
+    "Reject": 45,
+    "Select": 18
+  },
+  "growth": false,
+  "input_hz": 20.0,
+  "layers": 3,
+  "mean_step_us": 328.8337701166667,
+  "model": "aarnn",
+  "orchestrator": "RuntimeStats { frames_offered: 120000, frames_dropped: 17383, plans: 2053, commands_emitted: 98, commands_superseded: 0, decisions_dropped: 0, worker_alive: true, last_error: None, circuits_logged: 0, last_circuit: None }",
+  "per_layer": [
+    {
+      "accepted": 0,
+      "concentration_at_drive": 0.0026778165546718995,
+      "fitness_early": -0.016707469904581135,
+      "fitness_late": -0.020890958261711053,
+      "fitness_windows": 53,
+      "kernel": "SoftwareRhythm",
+      "layer": 0,
+      "rejected": 14,
+      "rhythm": {
+        "amplitude": 1.05,
+        "freq_hz": 8.0,
+        "phase_rad": 4.624424386084144
+      },
+      "stats": {
+        "cells": 40,
+        "concentration": 0.009297564984641163,
+        "dominant_hz": 7.243823586676709,
+        "growth": 0,
+        "health": "healthy",
+        "layer": 0,
+        "rate_hz": 30.575,
+        "span_ms": 2000.0,
+        "task_slope": null
+      }
+    },
+    {
+      "accepted": 3,
+      "concentration_at_drive": 0.00005719163112463494,
+      "fitness_early": -0.13682980641482895,
+      "fitness_late": -0.5944174999761395,
+      "fitness_windows": 57,
+      "kernel": "SoftwareRhythm",
+      "layer": 1,
+      "rejected": 15,
+      "rhythm": {
+        "amplitude": 2.844437674882875,
+        "freq_hz": 8.011424217056268,
+        "phase_rad": 2.3364470026578417
+      },
+      "stats": {
+        "cells": 40,
+        "concentration": 0.014098556962078129,
+        "dominant_hz": 9.103461171880424,
+        "growth": 0,
+        "health": "healthy",
+        "layer": 1,
+        "rate_hz": 2.8875,
+        "span_ms": 2000.0,
+        "task_slope": null
+      }
+    },
+    {
+      "accepted": 0,
+      "concentration_at_drive": 0.006673872270949272,
+      "fitness_early": -0.13990444941993144,
+      "fitness_late": -0.09053116551825383,
+      "fitness_windows": 55,
+      "kernel": "SoftwareRhythm",
+      "layer": 2,
+      "rejected": 16,
+      "rhythm": {
+        "amplitude": 3.5,
+        "freq_hz": 8.31157196964197,
+        "phase_rad": 3.3414874754130537
+      },
+      "stats": {
+        "cells": 40,
+        "concentration": 0.014457535830284036,
+        "dominant_hz": 7.94444776800325,
+        "growth": 0,
+        "health": "healthy",
+        "layer": 2,
+        "rate_hz": 4.25,
+        "span_ms": 2000.0,
+        "task_slope": null
+      }
+    }
+  ],
+  "seconds": 120.0,
+  "seed": 1,
+  "wall_s": 39.700025406
+}

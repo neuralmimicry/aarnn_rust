@@ -106,3 +106,7 @@ venv/
 .nox/
 *.egg-info/
 .eggs/
+!crates/aarnn-ames-web/assets/
+!crates/aarnn-ames-web/assets/*.png
+!crates/aarnn-ames-web/tests/data/
+!crates/aarnn-ames-web/tests/data/**
