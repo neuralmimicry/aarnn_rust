@@ -684,18 +684,32 @@ impl Orchestrator {
             }
             UnderTest::Parent => {
                 let mut safety = None;
+                let mut safety_reason = "";
                 if let Some(c) = self.layers.get_mut(&layer)
                     && let Some(es) = c.es.as_mut()
                 {
                     es.record_parent(&fitness);
+                    let amplitude = es.parent[RHYTHM_AMPLITUDE];
                     if stats.health == Health::Saturated {
                         // Drive is overdriving the layer: halve it now
                         // rather than wait for evolution to find out.
                         es.parent[RHYTHM_AMPLITUDE] =
-                            (es.parent[RHYTHM_AMPLITUDE] * 0.5).max(0.02 * self.cfg.amplitude_max);
+                            (amplitude * 0.5).max(0.02 * self.cfg.amplitude_max);
                         es.parent_fitness = Default::default();
                         es.parent_health = None;
                         safety = Some(es.parent.clone());
+                        safety_reason = "saturated under drive: amplitude halved";
+                    } else if stats.health == Health::Silent && amplitude < self.cfg.amplitude_max {
+                        // The layer fell silent under too weak a drive (the
+                        // drive penalty walked it below the waking threshold,
+                        // or the network changed): double it now. Below the
+                        // threshold every amplitude scores "silent", so
+                        // evolution alone would not find the way back.
+                        es.parent[RHYTHM_AMPLITUDE] = (amplitude * 2.0).min(self.cfg.amplitude_max);
+                        es.parent_fitness = Default::default();
+                        es.parent_health = None;
+                        safety = Some(es.parent.clone());
+                        safety_reason = "silent under drive: amplitude doubled";
                     } else {
                         let mean = es.parent_fitness.mean;
                         let p = es.parent.clone();
@@ -707,12 +721,8 @@ impl Orchestrator {
                 }
                 if let Some(p) = safety {
                     cmd = self.command_rhythm(layer, &p);
-                    let mut d = Decision::new(
-                        self.now,
-                        layer,
-                        DecisionEvent::Safety,
-                        "saturated under drive: amplitude halved",
-                    );
+                    let mut d =
+                        Decision::new(self.now, layer, DecisionEvent::Safety, safety_reason);
                     d.params = Some(p);
                     d.command = cmd.clone();
                     self.record(d);
@@ -1532,6 +1542,52 @@ mod tests {
                 ..
             }
         )));
+    }
+
+    #[test]
+    fn driven_layer_that_falls_silent_gets_its_drive_doubled() {
+        let mut o = Orchestrator::new(OrchestratorConfig::default(), quiet_board(9));
+        let mut cmds = Vec::new();
+        // Healthy and rhythmic long enough to be driven.
+        let t = run(&mut o, 0, 20_000, 10.0, &mut cmds);
+        let driven_amplitude = cmds.iter().rev().find_map(|c| match c {
+            Command::SetLayerRhythm { amplitude, .. } => Some(*amplitude),
+            _ => None,
+        });
+        let before = driven_amplitude.expect("a rhythmic layer is driven within 20 s");
+        let n_before = cmds.len();
+        // Now the layer goes silent while driven.
+        for tick in t..t + 12_000 {
+            o.observe(&ActivityFrame {
+                tick,
+                t_ms: tick as f64,
+                dt_ms: 1.0,
+                step_ns: None,
+                task_score: None,
+                layers: vec![LayerFrame {
+                    layer: 0,
+                    cells: 200,
+                    spikes: 0,
+                }],
+            });
+            if tick % 10 == 0 {
+                cmds.extend(o.plan(tick));
+            }
+        }
+        let safety = o
+            .decisions()
+            .iter()
+            .filter(|d| d.event == DecisionEvent::Safety)
+            .any(|d| d.reason.contains("silent under drive"));
+        let raised = cmds[n_before..].iter().any(|c| match c {
+            Command::SetLayerRhythm { amplitude, .. } => *amplitude > before,
+            _ => false,
+        });
+        eprintln!("driven at {before}; safety doubling {safety}; stronger drive {raised}");
+        assert!(
+            safety || raised,
+            "a silent driven layer got neither a safety doubling nor a stronger drive"
+        );
     }
 
     #[test]
