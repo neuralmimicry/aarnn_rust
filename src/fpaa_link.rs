@@ -437,6 +437,12 @@ mod imp {
                 .map(std::path::PathBuf::from)
         };
         runtime.spice_simulator = orch::circuit::default_simulator();
+        if kind.eq_ignore_ascii_case("pika") {
+            // A hardware measurement blocks the worker for about a second;
+            // a simulation running faster than real time must not drop
+            // frames meanwhile (they carry the spectra).
+            runtime.frame_queue = runtime.frame_queue.max(65_536);
+        }
         let circuit_note = runtime
             .circuit_dir
             .as_ref()

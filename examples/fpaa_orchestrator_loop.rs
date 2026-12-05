@@ -161,6 +161,9 @@ mod probe {
                 .map(PathBuf::from)
         };
         runtime.spice_simulator = orch::circuit::default_simulator();
+        if kind == "pika" {
+            runtime.frame_queue = runtime.frame_queue.max(65_536);
+        }
         if let Some(dir) = &runtime.circuit_dir {
             eprintln!("circuit provenance records: {}", dir.display());
         }
