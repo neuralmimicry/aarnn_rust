@@ -32,5 +32,6 @@ pub mod morphology_extractor;
 pub mod optimisation_engine;
 pub mod phenotype_registry;
 pub mod resource_estimator;
+pub mod rhythm_hil;
 pub mod stimulus;
 pub mod util;

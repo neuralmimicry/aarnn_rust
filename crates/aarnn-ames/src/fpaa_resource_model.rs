@@ -529,6 +529,7 @@ impl FpaaDevice for An231e04 {
         ];
         if self.pika_measured {
             const SRC: &str = "measured on crowpi2 5 Dec 2026, crates/aarnn-an231 (pika latency/program/osc); docs/an231";
+            const RHYTHM_SRC: &str = "measured on crowpi2 5 Dec 2026, `ames experiment rhythm` through pika serve (band/rhythm/calibrate); docs/ames/gap-assessment.md";
             facts.extend([
                 fact(
                     "parameter update (Pi.Ka host)",
@@ -560,6 +561,36 @@ impl FpaaDevice for An231e04 {
                     "IO5P/IO5N of each chip as Pi GPIO levels, ~14 MS/s sampling (frequency/duty only, no amplitude)",
                     Measured,
                     SRC,
+                ),
+                fact(
+                    "rhythm generator (open loop)",
+                    "one sine oscillator per chip (Okika routing); one CAB clock per chip covers a band of up to ~200:1; capacitor-only updates; EEG bands 1-80 Hz, 20 held-out targets: mean |error| 0.33 %, max 0.79 % with per-code capacitor calibration (0.50 % / 2.30 % without)",
+                    Measured,
+                    RHYTHM_SRC,
+                ),
+                fact(
+                    "rhythm update rate",
+                    "bus write + status check 53-107 us median; 885 updates/s sustained by a local client (synthesis 0.4 us memoised, 29 us first visit)",
+                    Measured,
+                    RHYTHM_SRC,
+                ),
+                fact(
+                    "capacitor array mismatch (chip 0, CAB1)",
+                    "codes >= 128 within ~0.5 % of nominal except binary-weighted steps (coupling arrays' upper half -2.2 %); small integrator codes carry ~+7 units of parasitic; sweep of 1525 codes in 143 s",
+                    Measured,
+                    RHYTHM_SRC,
+                ),
+                fact(
+                    "frequency measurement precision at 5-12 Hz",
+                    "0.14-0.21 % s.d. per ~6-period GPIO measurement (0.4 % range); closed-loop targets tighter than this cannot be verified",
+                    Measured,
+                    RHYTHM_SRC,
+                ),
+                fact(
+                    "update stall (open issue)",
+                    "on a prescaled clock some full oscillator code sets leave the chips mid-frame (ACTIVATE and CFGFLG_B low, ERR_B high), repeatably for that code set; recovered by a heal (~130 ms) and avoiding the code set; root cause unknown",
+                    Measured,
+                    RHYTHM_SRC,
                 ),
             ]);
         }

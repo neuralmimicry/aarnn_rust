@@ -47,6 +47,9 @@ pub enum AmesError {
     Cancelled,
     #[error("GNAT analysis: {0}")]
     Gnat(String),
+    /// A hardware target (for example `pika serve`) failed or refused.
+    #[error("hardware: {0}")]
+    Hardware(String),
 }
 
 pub type Result<T> = std::result::Result<T, AmesError>;

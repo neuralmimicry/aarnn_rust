@@ -24,6 +24,9 @@ aarnn_rust = { path = "../..", default-features = false, features = ["parallel",
 # GNAT analysis (Graphical Neural Activity Threads) is reused from the
 # connectome explorer rather than reimplemented.
 aarnn-explorer = { path = "../aarnn-explorer" }
+# Client for `pika serve` (no GPIO/SPI code): rhythm generators measured on
+# a real Pi.Ka (`ames experiment rhythm`).
+aarnn-an231 = { path = "../aarnn-an231" }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 sha2 = "0.10"
