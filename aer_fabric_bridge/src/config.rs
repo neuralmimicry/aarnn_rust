@@ -6,6 +6,7 @@ use crate::routing::{LocalSynapseTable, SynapseRange};
 use anyhow::{Context, bail};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use uuid::Uuid;
@@ -128,14 +129,30 @@ pub struct NodeHardwareConfig {
     pub force_software_fallback: bool,
     /// FPAA IO5 lines the loaded configuration makes INPUT cells, so the
     /// bridge may pulse them. Every other FPAA IO5 line is an FPAA output
-    /// and is never driven (contention).
+    /// and is never driven (contention). Matched by name or by the GPIO
+    /// offset both resolve to (`"16"`, `"BCM16"` and `"FPAA0_IO5P"` are the
+    /// same pad).
     #[serde(default)]
     pub fpaa_input_lines: Vec<String>,
+    /// `pika serve` JSON API (crates/aarnn-an231) asked first for FPAA
+    /// detection and `configure_fpaas`; it owns the board while it runs.
+    /// `"off"` disables it.
+    #[serde(default = "default_pika_serve_addr")]
+    pub pika_serve_addr: String,
     /// Path of the `pika` tool (crates/aarnn-an231, built with feature
-    /// `pika`). When set, FPAA detection reads the Pi.Ka status pins with
-    /// `pika status` and `configure_fpaas` runs `pika program`.
+    /// `pika`), used when nothing listens at `pika_serve_addr`: FPAA
+    /// detection reads the Pi.Ka status pins with `pika status` and
+    /// `configure_fpaas` runs `pika program`.
     #[serde(default)]
     pub pika_cli: Option<String>,
+}
+
+impl NodeHardwareConfig {
+    /// `pika_serve_addr` parsed; `None` when it is `"off"`.
+    pub fn pika_serve_socket_addr(&self) -> anyhow::Result<Option<SocketAddr>> {
+        crate::hardware::pika_cli::parse_serve_addr(&self.pika_serve_addr)
+            .context("hardware.pika_serve_addr")
+    }
 }
 
 fn default_hat_type() -> String {
@@ -174,6 +191,9 @@ fn default_spi_mode() -> u8 {
 fn default_fpaa_probe_hex() -> String {
     "aa55".to_string()
 }
+fn default_pika_serve_addr() -> String {
+    crate::hardware::pika_cli::DEFAULT_SERVE_ADDR.to_string()
+}
 
 impl Default for NodeHardwareConfig {
     fn default() -> Self {
@@ -192,6 +212,7 @@ impl Default for NodeHardwareConfig {
             fpaa_probe_hex: default_fpaa_probe_hex(),
             force_software_fallback: false,
             fpaa_input_lines: Vec::new(),
+            pika_serve_addr: default_pika_serve_addr(),
             pika_cli: None,
         }
     }
@@ -365,6 +386,7 @@ pub fn validate_node_config(cfg: &NodeConfig) -> anyhow::Result<()> {
     if cfg.hardware.spi_speed_hz == 0 {
         bail!("spi_speed_hz must be greater than 0");
     }
+    cfg.hardware.pika_serve_socket_addr()?;
     let _ = std::net::SocketAddr::from_str(&cfg.network.multicast_addr)
         .with_context(|| format!("invalid multicast address '{}'", cfg.network.multicast_addr))?;
     Ok(())

@@ -6,11 +6,21 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
+import os
 import sys
 import time
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional
+from typing import Any, Dict, Iterable, Iterator, List, Optional
+
+# Advisory lock shared with crates/aarnn-an231 (`pika` CLI and `pika serve`):
+# one process drives the Pi.Ka at a time.
+LOCK_PATH = Path("/run/lock/aarnn-an231-pika.lock")
+
+
+class PikaBusyError(RuntimeError):
+    """Another process (normally `pika serve`) owns the Pi.Ka."""
 
 PINS = {
     "FPAA_RESET_B": 26,
@@ -129,18 +139,60 @@ def _configure_gpio(GPIO) -> None:
         GPIO.setup(PINS[pin_name], GPIO.IN)
 
 
+@contextlib.contextmanager
+def _board_lock(path: Optional[Path] = None) -> Iterator[None]:
+    """Hold the Pi.Ka board lock (flock, non-blocking) for the block."""
+    import fcntl  # POSIX only; imported here so the module loads anywhere
+
+    path = LOCK_PATH if path is None else path
+    try:
+        try:
+            fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o666)
+        except PermissionError:
+            # Created by another user (e.g. pika serve as root): flock works
+            # on a read-only descriptor too.
+            fd = os.open(path, os.O_RDONLY)
+    except OSError as exc:
+        raise RuntimeError(f"cannot open the Pi.Ka board lock {path}: {exc}") from exc
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise PikaBusyError(
+                f"the Pi.Ka is owned by another process (likely `pika serve`, lock {path}); "
+                "program it through that service's JSON API "
+                '(e.g. {"op":"program","file":"/var/lib/pika/design.ahf"} to 127.0.0.1:7979) '
+                "or stop it first"
+            ) from exc
+        try:
+            yield
+        finally:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+    finally:
+        os.close(fd)
+
+
 def _program_bytes(data: List[int], spi_hz: int) -> None:
     spidev, GPIO = _import_hardware_modules()
-    _configure_gpio(GPIO)
-    spi = spidev.SpiDev()
-    spi.open(0, 0)
-    spi.mode = 0b00
-    spi.no_cs = True
-    spi.lsbfirst = False
-    spi.bits_per_word = 8
-    spi.max_speed_hz = spi_hz
+    # Take the lock before touching any pin: configuring RESET_B as an output
+    # already resets every FPAA on the board.
+    with _board_lock():
+        _program_bytes_locked(spidev, GPIO, data, spi_hz)
 
+
+def _program_bytes_locked(spidev, GPIO, data: List[int], spi_hz: int) -> None:
+    spi = None
+    error: Optional[BaseException] = None
     try:
+        _configure_gpio(GPIO)
+        spi = spidev.SpiDev()
+        spi.open(0, 0)
+        spi.mode = 0b00
+        spi.no_cs = True
+        spi.lsbfirst = False
+        spi.bits_per_word = 8
+        spi.max_speed_hz = spi_hz
+
         GPIO.output(PINS["FPAA_RESET_B"], 0)
         GPIO.output(PINS["FPAA_LCL_ACLK_EN"], 1)
         GPIO.output(PINS["FPAA_ACLK_SEL0"], 0)
@@ -167,12 +219,27 @@ def _program_bytes(data: List[int], spi_hz: int) -> None:
             raise SystemExit(
                 "configuration not accepted (ACTIVATE and ERR_B must both be high); runtime state left unchanged"
             )
+    except BaseException as exc:
+        error = exc
+        raise
     finally:
-        GPIO.output(PINS["FPAA_CE0"], 1)
-        spi.close()
+        # Cleanup must never mask the error that got us here: report its own
+        # failures, and raise them only when programming itself succeeded.
+        cleanup_errors: List[str] = []
+        steps = [("deselect CE0", lambda: GPIO.output(PINS["FPAA_CE0"], 1))]
+        if spi is not None:
+            steps.append(("close SPI", spi.close))
+        for what, step in steps:
+            try:
+                step()
+            except Exception as exc:  # noqa: BLE001 - reported, never masks
+                cleanup_errors.append(f"{what}: {exc}")
+                print(f"warning: cleanup failed to {what}: {exc}", file=sys.stderr)
         # No GPIO.cleanup(): released pins stop the 16 MHz ACLK (10k pull-down
         # on the oscillator enable) and put the FPAAs back into reset (GPIO26
         # floating holds them in reset on the Pi.Ka), losing the configuration.
+        if error is None and cleanup_errors:
+            raise RuntimeError("cleanup after programming failed: " + "; ".join(cleanup_errors))
 
 
 def _runtime_state_path(manifest_path: Path) -> Path:
@@ -261,7 +328,10 @@ def cli_for_fixed_manifest(manifest_path: Path) -> int:
     parser.add_argument("--ahf", type=Path, default=None, help="Override the .ahf path")
     parser.add_argument("--dry-run", action="store_true", help="Validate manifest and optional .ahf without touching hardware")
     args = parser.parse_args()
-    return program_pika_from_manifest(manifest_path, args.ahf, args.dry_run)
+    try:
+        return program_pika_from_manifest(manifest_path, args.ahf, args.dry_run)
+    except PikaBusyError as exc:
+        raise SystemExit(f"error: {exc}") from exc
 
 
 def main(argv: Optional[List[str]] = None) -> int:
@@ -270,7 +340,10 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--ahf", type=Path, default=None, help="Override the .ahf path")
     parser.add_argument("--dry-run", action="store_true", help="Validate manifest and optional .ahf without touching hardware")
     args = parser.parse_args(argv)
-    return program_pika_from_manifest(args.manifest.resolve(), args.ahf, args.dry_run)
+    try:
+        return program_pika_from_manifest(args.manifest.resolve(), args.ahf, args.dry_run)
+    except PikaBusyError as exc:
+        raise SystemExit(f"error: {exc}") from exc
 
 
 if __name__ == "__main__":

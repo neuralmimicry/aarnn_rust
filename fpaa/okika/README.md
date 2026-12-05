@@ -29,6 +29,11 @@ The shared loader assumes:
 - GPIO pinout matching the Pi.Ka quick-start wiring
 - local 16 MHz oscillator selected by default
 - primary-configuration style transfer with CE0 held low across the byte stream
+- exclusive use of the board: it takes the same lock as `crates/aarnn-an231`
+  (`flock` on `/run/lock/aarnn-an231-pika.lock`) before touching any pin, and refuses
+  to run while another process holds it. A running `pika serve` holds it for its whole
+  life, so program through its JSON API (`{"op":"program","file":...}` on
+  `127.0.0.1:7979`) or stop the service first.
 
 ## Runtime-state handoff to Rust
 

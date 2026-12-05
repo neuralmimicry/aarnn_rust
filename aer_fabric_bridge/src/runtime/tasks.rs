@@ -79,8 +79,10 @@ pub async fn run_bridge(bundle: ConfigBundle) -> anyhow::Result<()> {
             bundle.node.hardware.force_software_fallback,
         )
         .with_fpaa_input_lines(bundle.node.hardware.fpaa_input_lines.clone())
+        .with_pika_serve(bundle.node.hardware.pika_serve_socket_addr()?)
         .with_pika_cli(bundle.node.hardware.pika_cli.clone()),
     );
+    audit_fpaa_output_lines(&pika, &bundle.synapses, local_slot);
     let fpaa_available = pika.detect_fpaa().await;
     if fpaa_available {
         info!("FPAA detection complete: hardware route active");
@@ -631,6 +633,34 @@ fn build_gpio_backend(
             }
         }
         other => anyhow::bail!("unsupported gpio backend '{}'", other),
+    }
+}
+
+/// Config-time check of the GPIO lines local consumers would pulse: lines
+/// that resolve to an FPAA IO5 output pad (by name or offset) and are not
+/// declared input cells are refused at every stimulus (software kernel).
+fn audit_fpaa_output_lines(
+    pika: &PikaHat,
+    table: &crate::routing::LocalSynapseTable,
+    local_slot: u16,
+) {
+    let lines = table
+        .all()
+        .flat_map(|(_, entry)| entry.consumers.iter())
+        .filter(|consumer| consumer.node_slot == local_slot)
+        .filter_map(|consumer| consumer.gpio_line.as_deref());
+    for (line, offset) in pika.refused_lines(lines) {
+        warn!(
+            line = %line,
+            offset = ?offset,
+            "gpio_line resolves to an FPAA IO5 output pad; it will never be driven (software kernel) unless listed in hardware.fpaa_input_lines"
+        );
+    }
+    for line in pika.stray_input_declarations() {
+        warn!(
+            line = %line,
+            "hardware.fpaa_input_lines entry is not an FPAA IO5 pad (BCM 12,13,16-21); it has no effect"
+        );
     }
 }
 
