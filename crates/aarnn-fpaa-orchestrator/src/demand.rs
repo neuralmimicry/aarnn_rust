@@ -62,10 +62,14 @@ pub fn report_body(
         let s = share.entry(k.clone()).or_default();
         *s = HardwareShare::new(s.hardware, s.total + n);
     }
-    // Unavailable hardware kernels are listed even at zero, so the hub
-    // sees the whole catalogue.
-    for k in catalogue.unavailable_hardware_kernels() {
-        wanted.entry(k.id().to_string()).or_default();
+    // Every hardware kernel is listed even at zero, available or not, so
+    // the hub sees the whole catalogue (an unavailable one with demand says
+    // what to decode or build next).
+    for k in catalogue.kernels.iter().filter(|k| {
+        k.substrate == crate::catalogue::Substrate::Fpaa
+            && k.kind == crate::catalogue::KernelKind::Analogue
+    }) {
+        wanted.entry(k.id.id().to_string()).or_default();
     }
     let rtt: BTreeMap<String, f64> = snap
         .links

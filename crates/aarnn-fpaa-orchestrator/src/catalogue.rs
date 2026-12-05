@@ -405,7 +405,74 @@ pub const FPAA_MEASURE_SD_FRACTION: f64 = 0.0021;
 /// Estimated cost of one `sin` and a multiply-add per layer per tick.
 pub const RHYTHM_CPU_NS_PER_TICK: f64 = 20.0;
 
-const UNDECODED: &str = "no verified bitstream: CAB routing (banks 01/02) not decoded, so the design in fpaa/okika cannot be built without vendor tools; the kernel stays in software";
+/// One FilterBilinear low-pass section measured on crowpi2, 5 Dec 2026
+/// (docs/an231/routing.md, `aarnn_an231::routing::bilinear_probe`): peak
+/// ratios through a comparator over Cint (46-255, at 40/80/120 kHz) and over
+/// Cin and Cout (at 40 kHz) against `BilinearFilter::magnitude`, 16
+/// comparisons. The worst point is one comparator-clock step on a 50-clock
+/// period.
+pub const FPAA_LOWPASS_MEAN_ERR_PCT: f64 = 1.48;
+pub const FPAA_LOWPASS_MAX_ERR_PCT: f64 = 11.5;
+const LOWPASS_SOURCE: &str = "crowpi2 Pi.Ka 2026-12-05: one AN231E04 FilterBilinear low-pass section (the structure of each AMPA/NMDA/GABA branch, tau = (2 Cint + Cout)/(2 Cout f_clk)) measured through a comparator at 40-120 kHz on a 4 MHz CAB clock, docs/an231/routing.md";
+
+/// How many oscillators a chip holds and how many can be measured, from
+/// the decode and the crowpi2 checks (docs/an231/routing.md).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FpaaCapacity {
+    /// CABs a sine oscillator was configured in and seen to work.
+    pub oscillator_cabs: Vec<u8>,
+    /// Oscillators measurable at the same time per chip: one comparator
+    /// path to IO5P at a time.
+    pub measured_at_once: u8,
+    /// Comparators IO5P was switched between live (bank 01 byte 14).
+    pub io5p_selectors: Vec<u8>,
+    pub source: String,
+}
+
+impl FpaaCapacity {
+    pub fn crowpi2() -> Self {
+        Self {
+            oscillator_cabs: vec![1, 2, 3, 4],
+            measured_at_once: 1,
+            io5p_selectors: vec![1, 4],
+            source: "crowpi2 2026-12-05: oscillators measured in CAB1 (IO5 analogue), CAB2 (through CAB3's band pass), CAB3 (comparator in CAB1 or CAB4) and CAB4 (comparator in CAB1); pairs ran together without disturbing the measured one; aarnn_an231::routing::ChipComposition::measurable_oscillators lists a composition's paths".into(),
+        }
+    }
+}
+
+/// Shared by every analogue kernel: what the Pi.Ka and the decode allow
+/// today (docs/an231/routing.md).
+const BLOCKER: &str = "no verified bitstream: of the routing, only layouts and input codes seen in public designs are decoded (aarnn_an231::routing), IO-cell routing in banks 01/02 is not, and the Pi.Ka gives a kernel no analogue input and only IO5P/IO5N as digital outputs; the structures below have not been measured on hardware";
+
+/// Why each analogue kernel stays in software: what it needs beyond
+/// [`BLOCKER`].
+fn unavailable_reason(id: KernelId) -> String {
+    let specific = match id {
+        KernelId::SynapticFilter => {
+            "its low-pass branches are measured (see its status); the input gain, weighted summing node, NMDA gate and spike input stay in software"
+        }
+        KernelId::ShortTermPlasticity => {
+            "needs two leaky integrators (FilterBilinear decoded, unmeasured) and a u*x multiplier: no public design contains a Multiplier layout, and the presynaptic pulse input has no path"
+        }
+        KernelId::AdaptiveThresholdHomeostasis => {
+            "needs a spike-driven accumulator, 200 ms-2 s leaks (a FilterBilinear section is measured at a 4 MHz CAB clock; at the largest Cint/Cout of 255 these leaks need about 0.13-1.3 kHz, untested) and a comparator whose reference follows another CAB: the measured comparator's reference comes from its own GainInv only"
+        }
+        KernelId::ActiveDendrite => {
+            "needs a calcium integrator, a plateau trigger and a leaky memory chained across CABs: Integrator, SumFilter and Hold layouts are in no public design, and the comparator-to-integrator path is unseen"
+        }
+        KernelId::GapJunctionField => {
+            "needs resistive coupling between several membrane nodes (SumInv/SumFilter layouts, unseen) and observation of each node, but a chip exposes only IO5P/IO5N"
+        }
+        KernelId::MorphologyTransmission => {
+            "attenuation (GainInv, decoded) and cascaded filters (FilterBiquad CAB4->CAB2->CAB3 chain, decoded) exist in the sonar, but its input (IO2 bypass) and output (comparator to pins 39/42) are not readable on the Pi.Ka and their bank 02 routing is not decoded; DelayLine layout unseen"
+        }
+        KernelId::TripletScalingDaleHybrid => {
+            "needs pre/post trace integrators and a metaplastic gain cell: GainVoltageControlled and Multiplier layouts are in no public design, and the traces have no input path"
+        }
+        _ => "not an analogue kernel",
+    };
+    format!("{BLOCKER}; {}: {specific}", id.id())
+}
 
 const RHYTHM_FIDELITY_NOT_ESTABLISHED: &str = "a sine oscillator reproduces a rhythm's \
      frequency only; waveform, phase response, burst structure and spiking mechanism were not \
@@ -463,7 +530,7 @@ fn analogue_route(id: KernelId) -> MigrationRoute {
                         functional (I/O) verdict"
                 .into(),
         },
-        blockers: vec![UNDECODED.into()],
+        blockers: vec![unavailable_reason(id)],
         trial_on_next: false,
     }
 }
@@ -505,9 +572,104 @@ fn rhythm_params(amplitude_max: f64) -> Vec<ParamRange> {
     ]
 }
 
+/// The synaptic filter: its AMPA/NMDA/GABA low-pass branches are
+/// FilterBilinear sections, one of which was measured on the Pi.Ka. The
+/// rest of the kernel (input gain, weighted sum, NMDA gate, spike input) has
+/// no measured hardware path, so the hardware share counts the three branch
+/// stages of the manifest's seven.
+fn synaptic_filter_spec(manifest: &str) -> KernelSpec {
+    let tau = |name: &str, default: f64| ParamRange {
+        name: name.into(),
+        min: 1.0,
+        max: 1000.0,
+        default,
+        evolve: false,
+        wraps: false,
+    };
+    KernelSpec {
+        id: KernelId::SynapticFilter,
+        kind: KernelKind::Analogue,
+        substrate: Substrate::Fpaa,
+        status: KernelStatus::Measured {
+            source: LOWPASS_SOURCE.into(),
+        },
+        params: vec![
+            tau("ampa_tau_ms", 5.0),
+            tau("nmda_tau_ms", 100.0),
+            tau("gaba_tau_ms", 10.0),
+        ],
+        cost: KernelCost {
+            // A capacitor-only update frame, as for the rhythm.
+            update_latency_us: Some(FPAA_RHYTHM_WRITE_US),
+            cpu_ns_per_tick: None,
+            energy_mw: None,
+            uses_fpaa_slot: true,
+        },
+        fidelity: Some(KernelFidelity {
+            mean_err_pct: FPAA_LOWPASS_MEAN_ERR_PCT,
+            max_err_pct: FPAA_LOWPASS_MAX_ERR_PCT,
+        }),
+        reach_hz: None,
+        hardware_share: 3.0 / 7.0,
+        provenance: format!(
+            "design manifest fpaa/okika/{manifest}; low-pass branches as AN231E04 FilterBilinear sections (aarnn_an231::routing::BilinearFilter, R = 1/(f_clk Cout), C = Cint); measured as one section with the oscillator as input, at a 4 MHz CAB clock (tau 48 us); the 5-100 ms branch taus need CAB clocks of about 2.5-51 kHz, inside the decoded clock range but not measured for this CAM; the Pi.Ka has no spike input path, and {}",
+            unavailable_reason(KernelId::SynapticFilter)
+        ),
+        migration: Some(MigrationRoute {
+            function: KernelId::SynapticFilter.id().into(),
+            // The kernel as a whole still runs in software: only its three
+            // low-pass branch stages have a verified analogue section.
+            stage: MigrationStage::Software,
+            functional: StageVerdict::NotEstablished {
+                reason: format!(
+                    "3 of 7 stages (the AMPA/NMDA/GABA low-pass branches) verified as FilterBilinear \
+                     sections on the Pi.Ka (mean {FPAA_LOWPASS_MEAN_ERR_PCT:.2} %, max \
+                     {FPAA_LOWPASS_MAX_ERR_PCT:.1} %), at a 4 MHz CAB clock; input gain, sum, NMDA \
+                     gate and spike input stay in software"
+                ),
+            },
+            fidelity_gate: FidelityGate {
+                verdict: StageVerdict::NotTested,
+                reference: "the Runner's Rust synaptic_filter kernel (apply_synaptic_filter) and \
+                            the biological reference it models (AMES biological_reference)"
+                    .into(),
+                criterion: "AMES fidelity evaluator: every biological metric within threshold \
+                            (bio_mismatch <= 1) on held-out stimuli, judged separately from the \
+                            functional (I/O) verdict"
+                    .into(),
+            },
+            blockers: vec![
+                "branch time constants of 5-100 ms need CAB clocks of about 2.5-51 kHz, not yet \
+                 measured for this CAM"
+                    .into(),
+                "no spike input path into the FPAA (IO5 must not be driven; LUT PeriodicWave \
+                 input to the filter not found yet)"
+                    .into(),
+                "the orchestrator has no per-layer use for an analogue kernel yet".into(),
+            ],
+            trial_on_next: false,
+        }),
+        resources: Some(ResourceDemand {
+            cabs: 4,
+            circuit: None,
+            // Verified as a composed primary (oscillator, filter, band
+            // passes, comparator) on one chip; not yet packed with others.
+            whole_chip: true,
+            needs_measured_output: true,
+            shareable: false,
+            tdm: None,
+            basis: "docs/an231/routing.md phase C: the verified chain was programmed as a whole \
+                    primary on one chip"
+                .into(),
+        }),
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Catalogue {
     pub kernels: Vec<KernelSpec>,
+    /// Oscillator capacity of one chip (Pi.Ka decode and checks).
+    pub fpaa_capacity: FpaaCapacity,
 }
 
 impl Catalogue {
@@ -623,12 +785,16 @@ impl Catalogue {
                 "07_triplet_scaling_dale_hybrid.okika.json",
             ),
         ] {
+            if id == KernelId::SynapticFilter {
+                kernels.push(synaptic_filter_spec(manifest));
+                continue;
+            }
             kernels.push(KernelSpec {
                 id,
                 kind: KernelKind::Analogue,
                 substrate: Substrate::Fpaa,
                 status: KernelStatus::Unavailable {
-                    reason: UNDECODED.into(),
+                    reason: unavailable_reason(id),
                 },
                 params: Vec::new(),
                 cost: KernelCost {
@@ -640,7 +806,9 @@ impl Catalogue {
                 fidelity: None,
                 reach_hz: None,
                 hardware_share: 1.0,
-                provenance: format!("design manifest fpaa/okika/{manifest} (no .ahf)"),
+                provenance: format!(
+                    "design manifest fpaa/okika/{manifest} (no .ahf); decoded building blocks in docs/an231/routing.md"
+                ),
                 migration: Some(analogue_route(id)),
                 resources: Some(ResourceDemand {
                     cabs: 4,
@@ -656,7 +824,10 @@ impl Catalogue {
                 }),
             });
         }
-        Self { kernels }
+        Self {
+            kernels,
+            fpaa_capacity: FpaaCapacity::crowpi2(),
+        }
     }
 
     pub fn get(&self, id: KernelId) -> Option<&KernelSpec> {
@@ -719,12 +890,29 @@ mod tests {
             vec![
                 KernelId::NoDrive,
                 KernelId::SoftwareRhythm,
-                KernelId::FpaaRhythm
+                KernelId::FpaaRhythm,
+                KernelId::SynapticFilter
             ]
         );
-        for k in c.kernels.iter().filter(|k| k.kind == KernelKind::Analogue) {
+        let sf = c.get(KernelId::SynapticFilter).unwrap();
+        assert_eq!(
+            sf.fidelity.as_ref().unwrap().max_err_pct,
+            FPAA_LOWPASS_MAX_ERR_PCT
+        );
+        assert!(sf.hardware_share < 0.5, "only the low-pass branches");
+        assert!(sf.provenance.contains("no spike input path"));
+        assert_eq!(c.fpaa_capacity.oscillator_cabs, vec![1, 2, 3, 4]);
+        assert_eq!(c.fpaa_capacity.measured_at_once, 1);
+        for k in c
+            .kernels
+            .iter()
+            .filter(|k| k.kind == KernelKind::Analogue && k.id != KernelId::SynapticFilter)
+        {
             match &k.status {
-                KernelStatus::Unavailable { reason } => assert!(reason.contains("routing")),
+                KernelStatus::Unavailable { reason } => {
+                    assert!(reason.contains("not been measured on hardware"));
+                    assert!(reason.contains(k.id.id()), "{reason}");
+                }
                 other => panic!("{:?} should be unavailable, is {other:?}", k.id),
             }
         }
@@ -751,7 +939,9 @@ mod tests {
         assert_eq!(f.params.len(), 3);
         let json = c.to_json();
         assert_eq!(json["kernels"][2]["id"], "fpaa_rhythm");
-        assert_eq!(json["kernels"][3]["status"]["status"], "unavailable");
+        assert_eq!(json["kernels"][3]["status"]["status"], "measured");
+        assert_eq!(json["kernels"][4]["status"]["status"], "unavailable");
+        assert_eq!(json["fpaa_capacity"]["measured_at_once"], 1);
     }
 
     #[test]
@@ -784,14 +974,27 @@ mod tests {
             "next rung starts over"
         );
         assert!(r.advance().is_err());
-        // Every analogue kernel is at Software and blocked by the routing.
+        // Every analogue kernel is still at Software. The unavailable ones
+        // are blocked by the undecoded routing; the partly measured
+        // synaptic filter names what it still lacks.
         for k in c.kernels.iter().filter(|k| k.kind == KernelKind::Analogue) {
             let m = k.migration.as_ref().unwrap();
             assert_eq!(m.stage, MigrationStage::Software);
-            assert!(m.advance_blockers().iter().any(|w| w.contains("routing")));
+            let blockers = m.advance_blockers();
+            assert!(!blockers.is_empty(), "{:?} has no blocker", k.id);
+            if !k.status.available() {
+                assert!(
+                    blockers
+                        .iter()
+                        .any(|w| w.contains("routing") || w.contains("decod")),
+                    "{:?}: {blockers:?}",
+                    k.id
+                );
+            }
         }
+        assert!(c.get(KernelId::SynapticFilter).unwrap().status.available());
         assert!(c.get(KernelId::NoDrive).unwrap().migration.is_none());
-        assert_eq!(c.unavailable_hardware_kernels().len(), 7);
+        assert_eq!(c.unavailable_hardware_kernels().len(), 6);
         assert_eq!(
             Catalogue::parse_id("Active_Dendrite"),
             Some(KernelId::ActiveDendrite)
