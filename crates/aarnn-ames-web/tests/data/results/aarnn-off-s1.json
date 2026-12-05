@@ -1,0 +1,94 @@
+{
+  "applied_events": 0,
+  "arm": "off",
+  "decision_events": {},
+  "growth": false,
+  "input_hz": 20.0,
+  "layers": 3,
+  "mean_step_us": 330.0336050833333,
+  "model": "aarnn",
+  "orchestrator": null,
+  "per_layer": [
+    {
+      "accepted": 0,
+      "concentration_at_drive": null,
+      "fitness_early": null,
+      "fitness_late": null,
+      "fitness_windows": 0,
+      "kernel": "",
+      "layer": 0,
+      "rejected": 0,
+      "rhythm": {
+        "amplitude": 0.0,
+        "freq_hz": 0.0,
+        "phase_rad": 0.0
+      },
+      "stats": {
+        "cells": 40,
+        "concentration": 0.007799210587523432,
+        "dominant_hz": 61.796459600979496,
+        "growth": 0,
+        "health": "healthy",
+        "layer": 0,
+        "rate_hz": 30.7125,
+        "span_ms": 2000.0,
+        "task_slope": null
+      }
+    },
+    {
+      "accepted": 0,
+      "concentration_at_drive": null,
+      "fitness_early": null,
+      "fitness_late": null,
+      "fitness_windows": 0,
+      "kernel": "",
+      "layer": 1,
+      "rejected": 0,
+      "rhythm": {
+        "amplitude": 0.0,
+        "freq_hz": 0.0,
+        "phase_rad": 0.0
+      },
+      "stats": {
+        "cells": 40,
+        "concentration": 0.0,
+        "dominant_hz": 1.0,
+        "growth": 0,
+        "health": "silent",
+        "layer": 1,
+        "rate_hz": 0.0,
+        "span_ms": 2000.0,
+        "task_slope": null
+      }
+    },
+    {
+      "accepted": 0,
+      "concentration_at_drive": null,
+      "fitness_early": null,
+      "fitness_late": null,
+      "fitness_windows": 0,
+      "kernel": "",
+      "layer": 2,
+      "rejected": 0,
+      "rhythm": {
+        "amplitude": 0.0,
+        "freq_hz": 0.0,
+        "phase_rad": 0.0
+      },
+      "stats": {
+        "cells": 40,
+        "concentration": 0.0,
+        "dominant_hz": 1.0,
+        "growth": 0,
+        "health": "silent",
+        "layer": 2,
+        "rate_hz": 0.0,
+        "span_ms": 2000.0,
+        "task_slope": null
+      }
+    }
+  ],
+  "seconds": 60.0,
+  "seed": 1,
+  "wall_s": 19.854743032000002
+}

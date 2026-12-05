@@ -1,0 +1,102 @@
+{
+  "applied_events": 405,
+  "arm": "sim",
+  "decision_events": {
+    "Accept": 4,
+    "Assess": 3,
+    "Board": 1,
+    "Evaluate": 156,
+    "Mutate": 67,
+    "Reject": 63,
+    "Select": 24
+  },
+  "growth": false,
+  "input_hz": 20.0,
+  "layers": 3,
+  "mean_step_us": 326.73181303333337,
+  "model": "aarnn",
+  "orchestrator": "RuntimeStats { frames_offered: 120000, frames_dropped: 0, plans: 2400, commands_emitted: 135, commands_superseded: 0, decisions_dropped: 0, worker_alive: true, last_error: None }",
+  "per_layer": [
+    {
+      "accepted": 2,
+      "concentration_at_drive": 0.07447834392541205,
+      "fitness_early": 0.009812212520897246,
+      "fitness_late": 0.03224350145376672,
+      "fitness_windows": 74,
+      "kernel": "SoftwareRhythm",
+      "layer": 0,
+      "rejected": 19,
+      "rhythm": {
+        "amplitude": 1.7816886223233293,
+        "freq_hz": 16.0,
+        "phase_rad": 0.05026548245775331
+      },
+      "stats": {
+        "cells": 40,
+        "concentration": 0.07476674610759812,
+        "dominant_hz": 16.02630286412596,
+        "growth": 0,
+        "health": "healthy",
+        "layer": 0,
+        "rate_hz": 30.725,
+        "span_ms": 2000.0,
+        "task_slope": null
+      }
+    },
+    {
+      "accepted": 1,
+      "concentration_at_drive": 0.0000515575364146767,
+      "fitness_early": -0.11795447526345383,
+      "fitness_late": -0.07087619932405752,
+      "fitness_windows": 76,
+      "kernel": "FpaaRhythm",
+      "layer": 1,
+      "rejected": 22,
+      "rhythm": {
+        "amplitude": 3.134084518264973,
+        "freq_hz": 9.408828179074835,
+        "phase_rad": 1.2910807868537546
+      },
+      "stats": {
+        "cells": 40,
+        "concentration": 0.012637572017239423,
+        "dominant_hz": 8.5,
+        "growth": 0,
+        "health": "healthy",
+        "layer": 1,
+        "rate_hz": 4.525,
+        "span_ms": 2000.0,
+        "task_slope": null
+      }
+    },
+    {
+      "accepted": 1,
+      "concentration_at_drive": 0.02109830368705683,
+      "fitness_early": -0.1166211388221868,
+      "fitness_late": -0.06982511643734286,
+      "fitness_windows": 76,
+      "kernel": "SoftwareRhythm",
+      "layer": 2,
+      "rejected": 22,
+      "rhythm": {
+        "amplitude": 3.3525086697009536,
+        "freq_hz": 5.916909702135556,
+        "phase_rad": 3.83107931617662
+      },
+      "stats": {
+        "cells": 40,
+        "concentration": 0.02166247331007347,
+        "dominant_hz": 5.995554472214809,
+        "growth": 0,
+        "health": "healthy",
+        "layer": 2,
+        "rate_hz": 5.5125,
+        "span_ms": 2000.0,
+        "task_slope": null
+      }
+    }
+  ],
+  "seconds": 120.0,
+  "seed": 1,
+  "wall_s": 39.654669176
+}
