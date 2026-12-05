@@ -1,0 +1,257 @@
+// SPDX-FileCopyrightText: masterkiga
+// SPDX-License-Identifier: MIT
+//
+// Licensed under the MIT License. See LICENSE in the project root.
+//! Parameter models for configurable analogue modules (CAMs), mapped from
+//! hardware measurements.
+//!
+//! ## Sine oscillator (CAB bank A, bytes 0-7)
+//!
+//! Derived on 5 Dec 2026 by sweeping each byte of Okika's 80 kHz oscillator
+//! on a Pi.Ka (crowpi2) with live update frames and measuring the output
+//! frequency (`tests/data/sweeps`). The CAM is a two-integrator switched-
+//! capacitor loop clocked at the CAB clock (`f_cab`, 4 MHz = 16 MHz ACLK / 4):
+//!
+//! ```text
+//! f = f_cab / (2 pi) * sqrt( C3 * C6 / ((C0 + C1) * (C4 + C5)) )
+//! ```
+//!
+//! - bytes 0+1 and 4+5: the two integrator capacitors, each split over two
+//!   8-bit arrays (frequency falls as 1/sqrt(C0 + C1));
+//! - bytes 3 and 6: the two coupling capacitors (frequency rises as sqrt(C));
+//! - bytes 2 and 7: amplitude-control capacitors scaled with the coupling
+//!   capacitors (about C3/30 and C6/29.4 in every Okika design); raising them
+//!   well past that stops the oscillation.
+//!
+//! The model predicts Okika's four oscillators (80, 150, 277 and 493 kHz
+//! designs) within 1.6 % of the measured frequencies.
+
+use crate::config::{Block, ConfigError};
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+/// CAB clock of Okika's designs on a Pi.Ka (16 MHz ACLK divided by 4).
+pub const DEFAULT_CAB_CLOCK_HZ: f64 = 4_000_000.0;
+
+#[derive(Debug, Error, PartialEq)]
+pub enum CamError {
+    #[error("{0} Hz is outside the oscillator's range {1:.0}..{2:.0} Hz at this CAB clock")]
+    OutOfRange(f64, f64, f64),
+    #[error("CAB must be 1..=4, got {0}")]
+    BadCab(u8),
+    #[error(transparent)]
+    Config(#[from] ConfigError),
+}
+
+/// Bank A of CAB `cab` (1..=4): 03, 05, 07, 09.
+pub fn cab_bank_a(cab: u8) -> Result<u8, CamError> {
+    if !(1..=4).contains(&cab) {
+        return Err(CamError::BadCab(cab));
+    }
+    Ok(0x03 + 2 * (cab - 1))
+}
+
+/// The eight capacitor codes of a sine oscillator (CAB bank A bytes 0-7).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SineOscillator {
+    pub caps: [u8; 8],
+}
+
+impl SineOscillator {
+    pub fn integrators(&self) -> (u32, u32) {
+        let c = self.caps.map(u32::from);
+        (c[0] + c[1], c[4] + c[5])
+    }
+
+    pub fn coupling(&self) -> (u32, u32) {
+        (u32::from(self.caps[3]), u32::from(self.caps[6]))
+    }
+
+    /// Predicted output frequency.
+    pub fn predict_hz(&self, f_cab: f64) -> f64 {
+        let (s1, s2) = self.integrators();
+        let (c3, c6) = self.coupling();
+        if s1 == 0 || s2 == 0 {
+            return 0.0;
+        }
+        f_cab / std::f64::consts::TAU * ((c3 * c6) as f64 / (s1 * s2) as f64).sqrt()
+    }
+
+    /// Whether the codes look like this CAM (all integrators and couplings
+    /// set, amplitude-control bytes near their usual ratio). Used to refuse
+    /// retuning a CAB that holds something else.
+    pub fn looks_like(caps: [u8; 8]) -> bool {
+        let osc = Self { caps };
+        let (c3, c6) = osc.coupling();
+        let (s1, s2) = osc.integrators();
+        let near = |actual: u8, expected: f64| {
+            (f64::from(actual) - expected).abs() <= 2.0 + expected * 0.25
+        };
+        s1 >= 2
+            && s2 >= 2
+            && c3 >= 1
+            && c6 >= 1
+            && near(caps[2], c3 as f64 / 30.0)
+            && near(caps[7], c6 as f64 / 29.4)
+    }
+
+    /// Codes for `target_hz`: integrators large and nearly equal, couplings
+    /// balanced, amplitude bytes at their usual ratio; minimal frequency error
+    /// first, then the larger coupling capacitors (finer amplitude control).
+    pub fn synthesize(target_hz: f64, f_cab: f64) -> Result<Self, CamError> {
+        let (lo, hi) = Self::range_hz(f_cab);
+        if !(lo..=hi).contains(&target_hz) {
+            return Err(CamError::OutOfRange(target_hz, lo, hi));
+        }
+        let x2 = (std::f64::consts::TAU * target_hz / f_cab).powi(2);
+        let mut best: Option<((i64, i64, i64, i64), Self)> = None;
+        for s1 in (270u32..=510).rev() {
+            for s2 in s1.saturating_sub(12).max(2)..=s1 {
+                let product = x2 * f64::from(s1 * s2);
+                for c3 in 1u32..=255 {
+                    let c6 = (product / f64::from(c3)).round();
+                    if !(1.0..=255.0).contains(&c6) {
+                        continue;
+                    }
+                    let c6 = c6 as u32;
+                    let caps = [
+                        s1.div_ceil(2) as u8,
+                        (s1 / 2) as u8,
+                        amplitude_code(c3, 30.0),
+                        c3 as u8,
+                        s2.div_ceil(2) as u8,
+                        (s2 / 2) as u8,
+                        c6 as u8,
+                        amplitude_code(c6, 29.4),
+                    ];
+                    let osc = Self { caps };
+                    let err = (osc.predict_hz(f_cab) - target_hz).abs() / target_hz;
+                    let score = (
+                        (err * 1e4).round() as i64, // 0.01 % buckets
+                        -(c3.min(c6) as i64),
+                        (c3 as i64 - c6 as i64).abs(),
+                        -((s1 + s2) as i64),
+                    );
+                    if best.as_ref().is_none_or(|(b, _)| score < *b) {
+                        best = Some((score, osc));
+                    }
+                }
+            }
+        }
+        best.map(|(_, osc)| osc)
+            .ok_or(CamError::OutOfRange(target_hz, lo, hi))
+    }
+
+    /// Frequencies the model can reach with large integrators: at least a
+    /// coupling product of 4 (so the codes still resolve the target), and at
+    /// most f_cab / 8, where sampled-data error grows.
+    pub fn range_hz(f_cab: f64) -> (f64, f64) {
+        let k = f_cab / std::f64::consts::TAU;
+        (k * 2.0 / 510.0, f_cab / 8.0)
+    }
+
+    /// The update block that writes these codes into CAB `cab`.
+    pub fn block(&self, cab: u8) -> Result<Block, CamError> {
+        Ok(Block::new(cab_bank_a(cab)?, 0, self.caps.to_vec())?)
+    }
+}
+
+fn amplitude_code(coupling: u32, ratio: f64) -> u8 {
+    ((f64::from(coupling) / ratio).round() as u32).clamp(1, 255) as u8
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const OKIKA: [([u8; 8], f64); 4] = [
+        ([0xEF, 0xEE, 0x02, 0x3C, 0xEA, 0xEA, 0x3B, 0x02], 80_180.0),
+        ([0xFE, 0xFE, 0x04, 0x78, 0xBB, 0xBA, 0x58, 0x03], 148_500.0),
+        ([0xF1, 0xF1, 0x07, 0xD2, 0xA9, 0xA9, 0x93, 0x05], 272_590.0),
+        ([0x89, 0x89, 0x07, 0xD2, 0x9A, 0x99, 0xEB, 0x08], 489_000.0),
+    ];
+
+    #[test]
+    fn model_predicts_okikas_oscillators_as_measured() {
+        for (caps, measured) in OKIKA {
+            let predicted = SineOscillator { caps }.predict_hz(DEFAULT_CAB_CLOCK_HZ);
+            let err = (predicted - measured).abs() / measured;
+            assert!(
+                err < 0.02,
+                "{caps:02X?}: predicted {predicted:.0}, measured {measured:.0}"
+            );
+            assert!(SineOscillator::looks_like(caps), "{caps:02X?}");
+        }
+    }
+
+    #[test]
+    fn synthesis_reproduces_okikas_choices_closely() {
+        // Okika's 80 kHz design: integrators 477/468, couplings 60/59.
+        let osc = SineOscillator::synthesize(80_000.0, DEFAULT_CAB_CLOCK_HZ).unwrap();
+        let err = (osc.predict_hz(DEFAULT_CAB_CLOCK_HZ) - 80_000.0).abs() / 80_000.0;
+        assert!(err < 0.0005, "{osc:?}");
+        let (c3, c6) = osc.coupling();
+        assert!(
+            (50..=75).contains(&c3) && (50..=75).contains(&c6),
+            "{osc:?}"
+        );
+        assert!(SineOscillator::looks_like(osc.caps));
+    }
+
+    #[test]
+    fn synthesis_covers_the_range_accurately() {
+        for target in [3_000.0, 10_000.0, 33_000.0, 100_000.0, 250_000.0, 480_000.0] {
+            let osc = SineOscillator::synthesize(target, DEFAULT_CAB_CLOCK_HZ).unwrap();
+            let err = (osc.predict_hz(DEFAULT_CAB_CLOCK_HZ) - target).abs() / target;
+            assert!(err < 0.005, "{target}: {osc:?} err {err}");
+            assert!(osc.caps.iter().all(|c| *c >= 1));
+        }
+        assert!(SineOscillator::synthesize(900_000.0, DEFAULT_CAB_CLOCK_HZ).is_err());
+        assert!(SineOscillator::synthesize(100.0, DEFAULT_CAB_CLOCK_HZ).is_err());
+    }
+
+    #[test]
+    fn model_matches_the_single_byte_sweeps() {
+        let base = OKIKA[0].0;
+        let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/sweeps");
+        // Integrator and coupling bytes; the amplitude bytes (2, 7) are not
+        // frequency-setting and stop the oscillation when raised.
+        for byte in [0usize, 1, 3, 4, 5, 6] {
+            let text = std::fs::read_to_string(format!("{dir}/fpaa0_b03_byte{byte}.csv")).unwrap();
+            let mut errors = Vec::new();
+            for line in text.lines().skip(1) {
+                let mut cols = line.split(',');
+                let code: u8 = cols.next().unwrap().parse().unwrap();
+                let measured: f64 = cols.next().unwrap().parse().unwrap();
+                if measured <= 0.0 || code < 9 {
+                    continue; // stopped, or below the smallest stable coupling
+                }
+                let mut caps = base;
+                caps[byte] = code;
+                let predicted = SineOscillator { caps }.predict_hz(DEFAULT_CAB_CLOCK_HZ);
+                errors.push((predicted - measured).abs() / measured);
+            }
+            errors.sort_by(|a, b| a.total_cmp(b));
+            let within = errors.iter().filter(|e| **e < 0.05).count();
+            assert!(errors.len() >= 20, "byte {byte}: {} points", errors.len());
+            assert!(
+                errors[errors.len() / 2] < 0.02,
+                "byte {byte}: median error {}",
+                errors[errors.len() / 2]
+            );
+            assert!(
+                within * 10 >= errors.len() * 9,
+                "byte {byte}: {within}/{} within 5 %",
+                errors.len()
+            );
+        }
+    }
+
+    #[test]
+    fn blocks_target_the_right_cab_bank() {
+        let osc = SineOscillator { caps: OKIKA[0].0 };
+        assert_eq!(osc.block(1).unwrap().bank, 0x03);
+        assert_eq!(osc.block(4).unwrap().bank, 0x09);
+        assert!(osc.block(5).is_err());
+    }
+}

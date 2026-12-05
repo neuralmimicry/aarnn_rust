@@ -171,6 +171,16 @@ impl Gpio {
         }
         (out, start.elapsed())
     }
+
+    /// `chunks` separately timed bursts of `chunk_len` reads (seconds each).
+    pub fn sample_chunks(&self, chunks: usize, chunk_len: usize) -> Vec<(Vec<u32>, f64)> {
+        (0..chunks)
+            .map(|_| {
+                let (words, elapsed) = self.sample(chunk_len);
+                (words, elapsed.as_secs_f64())
+            })
+            .collect()
+    }
 }
 
 impl Drop for Gpio {
@@ -399,5 +409,17 @@ impl PikaBoard {
         result?;
         sleep(Duration::from_millis(1));
         Ok(self.status())
+    }
+
+    /// Frequency and duty of every IO5 line (median over timed chunks).
+    pub fn measure_io5(
+        &self,
+        chunks: usize,
+        chunk_len: usize,
+        debounce: usize,
+    ) -> Vec<crate::measure::PinEstimate> {
+        let data = self.gpio.sample_chunks(chunks, chunk_len);
+        let pin_list: Vec<u8> = pins::IO5.iter().flat_map(|(p, n)| [*p, *n]).collect();
+        crate::measure::estimate_chunks(&data, &pin_list, debounce)
     }
 }

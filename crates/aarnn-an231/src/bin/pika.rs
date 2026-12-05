@@ -71,10 +71,58 @@ enum Command {
     /// Estimate the frequency on each IO5 line.
     #[cfg(all(feature = "pika", target_os = "linux"))]
     Measure {
-        #[arg(long, default_value_t = 2_000_000)]
-        samples: usize,
+        #[arg(long, default_value_t = 40)]
+        chunks: usize,
+        #[arg(long, default_value_t = 20_000)]
+        chunk_len: usize,
         #[arg(long, default_value_t = 3)]
         debounce: usize,
+    },
+    /// Retune the sine oscillator in CAB `cab` of `chip` to `freq` Hz with a
+    /// live update, then measure it.
+    #[cfg(all(feature = "pika", target_os = "linux"))]
+    Osc {
+        #[arg(long)]
+        chip: usize,
+        #[arg(long)]
+        freq: f64,
+        #[arg(long, default_value_t = 1)]
+        cab: u8,
+        #[arg(long, default_value_t = aarnn_an231::cam::DEFAULT_CAB_CLOCK_HZ)]
+        cab_clock: f64,
+        /// Retune even if the CAB does not look like a sine oscillator.
+        #[arg(long)]
+        force: bool,
+        /// Measure-and-correct passes (1 = open loop).
+        #[arg(long, default_value_t = 3)]
+        passes: usize,
+        /// Stop correcting once within this fraction of the target.
+        #[arg(long, default_value_t = 0.001)]
+        tolerance: f64,
+        #[arg(long, default_value_t = 4_000_000)]
+        spi_hz: u32,
+    },
+    /// Step one CAB byte of one chip through a range with live updates,
+    /// measure that chip's IO5P after each step, then restore it. Only CAB
+    /// banks (03-0A) and codes 1-255 are allowed.
+    #[cfg(all(feature = "pika", target_os = "linux"))]
+    Sweep {
+        #[arg(long)]
+        chip: usize,
+        #[arg(long)]
+        bank: u8,
+        #[arg(long)]
+        byte: u8,
+        #[arg(long, default_value_t = 1)]
+        from: u8,
+        #[arg(long, default_value_t = 255)]
+        to: u8,
+        #[arg(long, default_value_t = 8)]
+        step: u8,
+        #[arg(long, default_value_t = 20)]
+        settle_ms: u64,
+        #[arg(long, default_value_t = 4_000_000)]
+        spi_hz: u32,
     },
 }
 
@@ -262,19 +310,14 @@ fn run(cli: Cli) -> Result<(), String> {
             );
         }
         #[cfg(all(feature = "pika", target_os = "linux"))]
-        Command::Measure { samples, debounce } => {
+        Command::Measure {
+            chunks,
+            chunk_len,
+            debounce,
+        } => {
             use aarnn_an231::pika::pins;
             let board = aarnn_an231::pika::PikaBoard::open(1_000_000).map_err(|e| e.to_string())?;
-            let (words, elapsed) = board.gpio.sample(samples);
-            let pin_list: Vec<u8> = pins::IO5.iter().flat_map(|(p, n)| [*p, *n]).collect();
-            let est =
-                aarnn_an231::measure::estimate(&words, elapsed.as_secs_f64(), &pin_list, debounce);
-            let rate = samples as f64 / elapsed.as_secs_f64();
-            println!(
-                "{samples} samples in {:.3} ms ({:.2} MS/s)",
-                elapsed.as_secs_f64() * 1e3,
-                rate / 1e6
-            );
+            let est = board.measure_io5(chunks, chunk_len, debounce);
             for (i, (p, n)) in pins::IO5.iter().enumerate() {
                 let ep = est.iter().find(|e| e.pin == *p).ok_or("pin")?;
                 let en = est.iter().find(|e| e.pin == *n).ok_or("pin")?;
@@ -283,6 +326,135 @@ fn run(cli: Cli) -> Result<(), String> {
                     ep.freq_hz, ep.high_fraction, en.freq_hz, en.high_fraction
                 );
             }
+        }
+        #[cfg(all(feature = "pika", target_os = "linux"))]
+        Command::Osc {
+            chip,
+            freq,
+            cab,
+            cab_clock,
+            force,
+            passes,
+            tolerance,
+            spi_hz,
+        } => {
+            use aarnn_an231::cam::{SineOscillator, cab_bank_a};
+            use aarnn_an231::pika::pins;
+            let mut state = BoardState::load(&state_file)
+                .map_err(|e| format!("{}: {e}", state_file.display()))?;
+            let bank = cab_bank_a(cab).map_err(|e| e.to_string())?;
+            let current = state.image(chip).map_err(|e| e.to_string())?;
+            let caps: Option<Vec<u8>> = (0..8).map(|b| current.get(bank, b)).collect();
+            let looks = caps
+                .as_ref()
+                .map(|c| SineOscillator::looks_like(c.as_slice().try_into().unwrap()))
+                .unwrap_or(false);
+            if !looks && !force {
+                return Err(format!(
+                    "chip {chip} CAB{cab} does not look like a sine oscillator ({caps:02X?}); use --force to override"
+                ));
+            }
+            let board = aarnn_an231::pika::PikaBoard::open(spi_hz).map_err(|e| e.to_string())?;
+            let pin = pins::IO5.get(chip).ok_or("chip out of range")?.0;
+            // Closed loop: synthesise for an aim point, send it live, measure,
+            // and move the aim point by the observed ratio.
+            let mut aim = freq;
+            for pass in 1..=passes.max(1) {
+                let osc = SineOscillator::synthesize(aim, cab_clock).map_err(|e| e.to_string())?;
+                let mut target = state.image(chip).map_err(|e| e.to_string())?;
+                target
+                    .apply_blocks(&[osc.block(cab).map_err(|e| e.to_string())?])
+                    .map_err(|e| e.to_string())?;
+                let mut sent = 0;
+                if let Some(plan) = state.plan(chip, &target).map_err(|e| e.to_string())? {
+                    let status = board
+                        .write_stream(&plan.stream)
+                        .map_err(|e| e.to_string())?;
+                    if !(status.err_b && status.activate) {
+                        return Err(format!("update rejected, state unchanged: {status:?}"));
+                    }
+                    state.commit(&plan).map_err(|e| e.to_string())?;
+                    state.save(&state_file).map_err(|e| e.to_string())?;
+                    sent = plan.stream.len();
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+                let est = board.measure_io5(40, 20_000, 3);
+                let measured = est.iter().find(|e| e.pin == pin).ok_or("pin")?.freq_hz;
+                let error = (measured - freq) / freq;
+                println!(
+                    "pass {pass}: chip {chip} CAB{cab} aim {aim:.0} Hz, codes {:02X?} ({sent}-byte update), measured {measured:.0} Hz ({:+.2} % vs {freq:.0})",
+                    osc.caps,
+                    error * 100.0
+                );
+                if measured <= 0.0 || error.abs() <= tolerance {
+                    break;
+                }
+                aim *= freq / measured;
+            }
+        }
+        #[cfg(all(feature = "pika", target_os = "linux"))]
+        Command::Sweep {
+            chip,
+            bank,
+            byte,
+            from,
+            to,
+            step,
+            settle_ms,
+            spi_hz,
+        } => {
+            use aarnn_an231::pika::pins;
+            if !(0x03..=0x0A).contains(&bank) || byte >= 32 || from == 0 || step == 0 {
+                return Err("sweeps are limited to CAB banks 03-0A, bytes 0-31, codes >= 1".into());
+            }
+            let mut state = BoardState::load(&state_file)
+                .map_err(|e| format!("{}: {e}", state_file.display()))?;
+            let original = state.image(chip).map_err(|e| e.to_string())?;
+            let Some(orig_value) = original.get(bank, byte) else {
+                return Err(format!(
+                    "chip {chip} bank {bank:02X} byte {byte} is not part of its configuration"
+                ));
+            };
+            let pin = pins::IO5.get(chip).ok_or("chip out of range")?.0;
+            let board = aarnn_an231::pika::PikaBoard::open(spi_hz).map_err(|e| e.to_string())?;
+            let apply = |value: u8, state: &mut BoardState| -> Result<(), String> {
+                let mut target = state.image(chip).map_err(|e| e.to_string())?;
+                target.set(bank, byte, value).map_err(|e| e.to_string())?;
+                if let Some(plan) = state.plan(chip, &target).map_err(|e| e.to_string())? {
+                    let status = board
+                        .write_stream(&plan.stream)
+                        .map_err(|e| e.to_string())?;
+                    if !(status.err_b && status.activate) {
+                        return Err(format!("update rejected at code {value}: {status:?}"));
+                    }
+                    state.commit(&plan).map_err(|e| e.to_string())?;
+                }
+                Ok(())
+            };
+            let mut values = Vec::new();
+            let mut v = u16::from(from);
+            while v <= u16::from(to) {
+                values.push(v as u8);
+                v += u16::from(step);
+            }
+            let mut result = Ok(());
+            println!("code,freq_hz,high_fraction");
+            for value in values {
+                if let Err(e) = apply(value, &mut state) {
+                    result = Err(e);
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(settle_ms));
+                let est = board.measure_io5(20, 20_000, 3);
+                let e = est.iter().find(|e| e.pin == pin).ok_or("pin")?;
+                println!("{value},{:.1},{:.3}", e.freq_hz, e.high_fraction);
+            }
+            // Always put the original value back, then persist what the chip holds.
+            let restored = apply(orig_value, &mut state);
+            state.save(&state_file).map_err(|e| e.to_string())?;
+            restored?;
+            result?;
+            eprintln!("restored bank {bank:02X} byte {byte} to {orig_value:02X}");
         }
     }
     Ok(())

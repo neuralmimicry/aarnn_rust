@@ -18,6 +18,46 @@ pub struct PinEstimate {
     pub high_fraction: f64,
 }
 
+/// Robust estimate from several separately timed chunks: each chunk gives
+/// its own frequency (span between its first and last rising edge), and the
+/// median across chunks is reported, so a chunk stretched by the scheduler
+/// cannot skew the result. `high_fraction` is the mean over chunks.
+pub fn estimate_chunks(
+    chunks: &[(Vec<u32>, f64)],
+    pins: &[u8],
+    debounce: usize,
+) -> Vec<PinEstimate> {
+    pins.iter()
+        .map(|&pin| {
+            let per_chunk: Vec<PinEstimate> = chunks
+                .iter()
+                .map(|(s, d)| estimate(s, *d, &[pin], debounce)[0])
+                .collect();
+            let mut freqs: Vec<f64> = per_chunk
+                .iter()
+                .map(|e| e.freq_hz)
+                .filter(|f| *f > 0.0)
+                .collect();
+            freqs.sort_by(|a, b| a.total_cmp(b));
+            let freq_hz = if freqs.is_empty() {
+                0.0
+            } else {
+                freqs[freqs.len() / 2]
+            };
+            PinEstimate {
+                pin,
+                rising_edges: per_chunk.iter().map(|e| e.rising_edges).sum(),
+                freq_hz,
+                high_fraction: if per_chunk.is_empty() {
+                    0.0
+                } else {
+                    per_chunk.iter().map(|e| e.high_fraction).sum::<f64>() / per_chunk.len() as f64
+                },
+            }
+        })
+        .collect()
+}
+
 /// Estimate each pin's frequency from `samples` (one GPLEV0 word per
 /// sample) taken evenly over `duration_s`.
 pub fn estimate(
