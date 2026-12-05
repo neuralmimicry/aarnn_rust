@@ -271,6 +271,10 @@ pub struct Candidate {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SlotTable {
     slots: Vec<FpaaSlot>,
+    /// Preference rank per slot (lower first; missing is 0). A pool ranks
+    /// the boards on this host first, then by round trip.
+    #[serde(default)]
+    rank: BTreeMap<FpaaSlot, u32>,
     owner: BTreeMap<FpaaSlot, u32>,
     backoff_until: BTreeMap<usize, u64>,
     failures: BTreeMap<usize, u32>,
@@ -286,6 +290,7 @@ impl SlotTable {
         slots.dedup();
         Self {
             slots,
+            rank: BTreeMap::new(),
             owner: BTreeMap::new(),
             backoff_until: BTreeMap::new(),
             failures: BTreeMap::new(),
@@ -307,13 +312,50 @@ impl SlotTable {
         self.owner.keys().any(|s| s.chip == chip)
     }
 
-    /// The first free slot on an available chip.
+    /// The best-ranked free slot on an available chip (ties: the lowest
+    /// slot).
     pub fn free_slot(&self, now: u64) -> Option<FpaaSlot> {
-        self.slots.iter().copied().find(|s| {
-            !self.owner.contains_key(s)
-                && self.chip_available(s.chip, now)
-                && !(self.one_per_chip && self.chip_busy(s.chip))
-        })
+        self.slots
+            .iter()
+            .copied()
+            .filter(|s| {
+                !self.owner.contains_key(s)
+                    && self.chip_available(s.chip, now)
+                    && !(self.one_per_chip && self.chip_busy(s.chip))
+            })
+            .min_by_key(|s| (self.rank_of(*s), *s))
+    }
+
+    pub fn rank_of(&self, slot: FpaaSlot) -> u32 {
+        self.rank.get(&slot).copied().unwrap_or(0)
+    }
+
+    /// Replace the offered slots and their ranks (a pool's boards joined,
+    /// left or were re-ranked). Returns the layers whose slot is no longer
+    /// offered; they have been released and must leave the FPAA.
+    pub fn update(&mut self, offers: &[crate::board::SlotOffer]) -> Vec<u32> {
+        let mut slots: Vec<FpaaSlot> = offers.iter().map(|o| o.slot).collect();
+        slots.sort();
+        slots.dedup();
+        self.rank = offers.iter().map(|o| (o.slot, o.rank)).collect();
+        let displaced: Vec<u32> = self
+            .owner
+            .iter()
+            .filter(|(s, _)| slots.binary_search(s).is_err())
+            .map(|(_, l)| *l)
+            .collect();
+        self.owner.retain(|s, _| slots.binary_search(s).is_ok());
+        self.slots = slots;
+        displaced
+    }
+
+    /// Layers holding a slot on `chip`.
+    pub fn owners_on_chip(&self, chip: usize) -> Vec<(FpaaSlot, u32)> {
+        self.owner
+            .iter()
+            .filter(|(s, _)| s.chip == chip)
+            .map(|(s, l)| (*s, *l))
+            .collect()
     }
 
     pub fn slot_of(&self, layer: u32) -> Option<FpaaSlot> {
@@ -752,6 +794,49 @@ mod tests {
         let mut dedup = owners.clone();
         dedup.dedup();
         assert_eq!(owners.len(), dedup.len());
+    }
+
+    #[test]
+    fn ranked_slots_prefer_the_lowest_rank_and_updates_displace_layers() {
+        use crate::board::SlotOffer;
+        let slot = |chip| FpaaSlot { chip, cab: 1 };
+        let mut t = SlotTable::new(vec![slot(0), slot(1)], true);
+        assert_eq!(t.free_slot(0), Some(slot(0)), "unranked: lowest slot");
+        let displaced = t.update(&[
+            SlotOffer {
+                slot: slot(0),
+                rank: 1_005,
+            },
+            SlotOffer {
+                slot: slot(1),
+                rank: 1_002,
+            },
+            SlotOffer {
+                slot: slot(4),
+                rank: 0,
+            },
+        ]);
+        assert!(displaced.is_empty());
+        // Same host first, then the lowest round trip.
+        assert_eq!(t.free_slot(0), Some(slot(4)));
+        assert!(t.assign(slot(4), 7, 0));
+        assert_eq!(t.free_slot(0), Some(slot(1)));
+        assert!(t.assign(slot(1), 8, 0));
+        // Chip 4's board leaves: its layer is displaced and released.
+        let displaced = t.update(&[
+            SlotOffer {
+                slot: slot(0),
+                rank: 1_005,
+            },
+            SlotOffer {
+                slot: slot(1),
+                rank: 1_002,
+            },
+        ]);
+        assert_eq!(displaced, vec![7]);
+        assert_eq!(t.slot_of(7), None);
+        assert_eq!(t.slot_of(8), Some(slot(1)));
+        assert_eq!(t.owners_on_chip(1), vec![(slot(1), 8)]);
     }
 
     #[test]

@@ -71,6 +71,14 @@ pub struct FpaaReproduction {
     pub aclk_hz: f64,
     pub f_cab_hz: Option<f64>,
     pub blocks: Vec<BlockBytes>,
+    /// The board the circuit was configured on (a pool spans boards on
+    /// several hosts; `chip` is that board's own chip index). Absent in
+    /// records from before distributed FPAA access.
+    #[serde(default)]
+    pub board_id: Option<String>,
+    /// The host the board is attached to.
+    #[serde(default)]
+    pub host: Option<String>,
 }
 
 /// Requested, predicted and measured behaviour.
@@ -183,6 +191,21 @@ fn fnv1a64(bytes: &[u8]) -> u64 {
     h
 }
 
+/// `raw` reduced to the characters a record id may hold
+/// (`[A-Za-z0-9._-]`), at most 48 of them.
+pub fn id_safe(raw: &str) -> String {
+    raw.chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .take(48)
+        .collect()
+}
+
 /// Stable identity of a configuration (chip, CAB, codes, clocks).
 pub fn config_id(chip: usize, cab: u8, cfg: &CabConfig) -> String {
     let mut bytes = vec![chip as u8, cab];
@@ -254,6 +277,8 @@ pub fn reproduction(
         aclk_hz: PIKA_ACLK_HZ,
         f_cab_hz: cfg.f_cab_hz,
         blocks,
+        board_id: None,
+        host: None,
     }
 }
 
@@ -814,6 +839,18 @@ mod tests {
             clock0_code: Some(195),
             f_cab_hz: Some(PIKA_ACLK_HZ / (16.0 * 2.0 * 195.0)),
         }
+    }
+
+    #[test]
+    fn records_without_board_location_still_parse() {
+        let mut v = serde_json::to_value(reproduction(2, 1, &cfg(), None)).unwrap();
+        let obj = v.as_object_mut().unwrap();
+        obj.remove("board_id");
+        obj.remove("host");
+        let back: FpaaReproduction = serde_json::from_value(v).unwrap();
+        assert_eq!(back.board_id, None);
+        assert_eq!(back.host, None);
+        assert_eq!(back.chip, 2);
     }
 
     #[test]

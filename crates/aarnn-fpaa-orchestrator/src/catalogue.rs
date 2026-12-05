@@ -133,6 +133,237 @@ pub struct KernelFidelity {
     pub max_err_pct: f64,
 }
 
+/// The rungs a kernel's function climbs from software to dedicated
+/// silicon. AARNN moves functionality down this ladder over time (for
+/// scale, speed, density and power) while keeping the whole system
+/// biomimetic, so every rung has two gates (see [`MigrationRoute`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MigrationStage {
+    /// The Runner's Rust implementation is the reference.
+    Software,
+    /// Runs on an FPAA with an AMES functional verdict measured on
+    /// hardware, and has passed the fidelity gate.
+    FpaaVerified,
+    /// A dedicated board (from the circuit log's SPICE netlist) with its
+    /// own functional and fidelity verdicts.
+    DedicatedPcb,
+    /// Integrated silicon.
+    Asic,
+}
+
+impl MigrationStage {
+    pub fn next(self) -> Option<Self> {
+        match self {
+            Self::Software => Some(Self::FpaaVerified),
+            Self::FpaaVerified => Some(Self::DedicatedPcb),
+            Self::DedicatedPcb => Some(Self::Asic),
+            Self::Asic => None,
+        }
+    }
+
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Software => "software",
+            Self::FpaaVerified => "fpaa_verified",
+            Self::DedicatedPcb => "dedicated_pcb",
+            Self::Asic => "asic",
+        }
+    }
+}
+
+/// One verdict for the next rung.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", tag = "verdict")]
+pub enum StageVerdict {
+    /// Never tested on the next rung's substrate.
+    NotTested,
+    /// Tested, but the evidence does not establish the property.
+    NotEstablished {
+        reason: String,
+    },
+    Pass {
+        evidence: String,
+    },
+    Fail {
+        evidence: String,
+    },
+}
+
+impl StageVerdict {
+    pub fn passed(&self) -> bool {
+        matches!(self, Self::Pass { .. })
+    }
+}
+
+/// Biological fidelity is a verdict of its own: a circuit that computes
+/// the right function (functional verdict) may still not behave like the
+/// biology it stands for (waveform, phase response, bursts, mechanism).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FidelityGate {
+    pub verdict: StageVerdict,
+    /// What the next rung must be compared against.
+    pub reference: String,
+    /// The measure and tolerance that would pass the gate.
+    pub criterion: String,
+}
+
+/// Where a kernel's function stands on the software-to-hardware ladder.
+///
+/// A stage advances only when the next rung has BOTH a passing functional
+/// verdict (AMES, measured on that substrate) and a passing fidelity gate,
+/// and nothing blocks it: never on function alone. A kernel may still be
+/// *served* from the next rung's substrate before it qualifies (the FPAA
+/// rhythm today), as a trial under measured-fitness selection whose
+/// outcomes are logged and replayable; trial use does not advance the
+/// stage, it gathers the evidence the gates need.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MigrationRoute {
+    /// The function the kernel implements; kernels sharing it are that
+    /// function on different substrates (the rhythm in software and on the
+    /// FPAA).
+    pub function: String,
+    /// The highest rung the function has qualified for.
+    pub stage: MigrationStage,
+    /// Functional verdict for the next rung.
+    pub functional: StageVerdict,
+    pub fidelity_gate: FidelityGate,
+    /// What stops the next rung regardless of the verdicts.
+    pub blockers: Vec<String>,
+    /// Instances may be served from the next rung's substrate as a trial.
+    pub trial_on_next: bool,
+}
+
+impl MigrationRoute {
+    pub fn next_stage(&self) -> Option<MigrationStage> {
+        self.stage.next()
+    }
+
+    /// Why the function cannot advance yet (empty: it can).
+    pub fn advance_blockers(&self) -> Vec<String> {
+        let mut why = self.blockers.clone();
+        if self.stage.next().is_none() {
+            why.push("already at the last rung".into());
+        }
+        if !self.functional.passed() {
+            why.push(format!(
+                "functional verdict on the next rung is not a pass ({})",
+                verdict_label(&self.functional)
+            ));
+        }
+        if !self.fidelity_gate.verdict.passed() {
+            why.push(format!(
+                "fidelity gate not passed ({}): a stage never advances on function alone",
+                verdict_label(&self.fidelity_gate.verdict)
+            ));
+        }
+        why
+    }
+
+    /// Advance one rung if both gates pass and nothing blocks; the verdicts
+    /// reset for the rung after.
+    pub fn advance(&mut self) -> Result<MigrationStage, Vec<String>> {
+        let why = self.advance_blockers();
+        if !why.is_empty() {
+            return Err(why);
+        }
+        let next = self
+            .stage
+            .next()
+            .ok_or_else(|| vec!["no next rung".into()])?;
+        self.stage = next;
+        self.functional = StageVerdict::NotTested;
+        self.fidelity_gate.verdict = StageVerdict::NotTested;
+        self.trial_on_next = false;
+        Ok(next)
+    }
+}
+
+fn verdict_label(v: &StageVerdict) -> String {
+    match v {
+        StageVerdict::NotTested => "not tested".into(),
+        StageVerdict::NotEstablished { reason } => format!("not established: {reason}"),
+        StageVerdict::Pass { .. } => "pass".into(),
+        StageVerdict::Fail { evidence } => format!("fail: {evidence}"),
+    }
+}
+
+/// Time-division multiplexing of one circuit between consumers: each
+/// switch saves one consumer's state and restores the next one's. It pays
+/// off only when the switch is short against the slice; AMES measured
+/// 84-97 % overhead for neuron emulation, so it is an explicit,
+/// overhead-accounted mode, never implicit.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct TdmProfile {
+    /// Save + restore time per switch.
+    pub switch_us: f64,
+    /// The shortest slice a consumer can be given.
+    pub min_slice_us: f64,
+}
+
+impl TdmProfile {
+    /// Fraction of circuit time spent switching at the shortest slice.
+    pub fn overhead(&self) -> f64 {
+        let total = self.switch_us + self.min_slice_us;
+        if total > 0.0 {
+            self.switch_us / total
+        } else {
+            1.0
+        }
+    }
+}
+
+/// What one instance of a kernel occupies on an FPAA. Capacity is counted
+/// in resources (CABs today; op-amps, capacitor banks, comparators and IO
+/// cells as the routing decode exposes them), so one chip can hold several
+/// different circuits, or several identical ones, at once.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ResourceDemand {
+    /// CABs one instance occupies.
+    pub cabs: u32,
+    /// The circuit those CABs must already hold (the kernel only updates
+    /// its capacitors), or `None` when it needs a configuration of its own.
+    pub circuit: Option<String>,
+    /// The design is a whole primary configuration (it occupies the chip).
+    pub whole_chip: bool,
+    /// The kernel needs the chip's measured output (one per chip today).
+    pub needs_measured_output: bool,
+    /// One running instance may serve several consumers whose demands are
+    /// compatible (for a rhythm: frequencies within the fidelity tolerance;
+    /// amplitude is applied by each Runner).
+    pub shareable: bool,
+    /// `None`: not eligible for time-division multiplexing.
+    pub tdm: Option<TdmProfile>,
+    /// Where the figures come from.
+    pub basis: String,
+}
+
+/// The circuit type of the Pi.Ka primary's oscillator CABs.
+pub const SINE_OSCILLATOR: &str = "sine_oscillator";
+
+/// Instances of one kernel function on one node, by substrate.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+pub struct HardwareShare {
+    pub hardware: u32,
+    pub total: u32,
+    /// `hardware / total` (0 when nothing runs).
+    pub share: f64,
+}
+
+impl HardwareShare {
+    pub fn new(hardware: u32, total: u32) -> Self {
+        Self {
+            hardware,
+            total,
+            share: if total > 0 {
+                f64::from(hardware) / f64::from(total)
+            } else {
+                0.0
+            },
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct KernelSpec {
     pub id: KernelId,
@@ -152,6 +383,13 @@ pub struct KernelSpec {
     /// then decides.
     pub hardware_share: f64,
     pub provenance: String,
+    /// The kernel's place on the software-to-hardware ladder (`None`: not a
+    /// migratable function, the undriven baseline).
+    #[serde(default)]
+    pub migration: Option<MigrationRoute>,
+    /// What one FPAA instance occupies (`None`: runs in software only).
+    #[serde(default)]
+    pub resources: Option<ResourceDemand>,
 }
 
 /// Measured on crowpi2, 5 Dec 2026 (aarnn_rust PR #70,
@@ -168,6 +406,67 @@ pub const FPAA_MEASURE_SD_FRACTION: f64 = 0.0021;
 pub const RHYTHM_CPU_NS_PER_TICK: f64 = 20.0;
 
 const UNDECODED: &str = "no verified bitstream: CAB routing (banks 01/02) not decoded, so the design in fpaa/okika cannot be built without vendor tools; the kernel stays in software";
+
+const RHYTHM_FIDELITY_NOT_ESTABLISHED: &str = "a sine oscillator reproduces a rhythm's \
+     frequency only; waveform, phase response, burst structure and spiking mechanism were not \
+     compared (AMES rhythm HIL, docs/ames/results/rhythm-2026-12-05)";
+
+/// The layer rhythm's route: functional on the FPAA (measured), fidelity
+/// not established, so it stays at Software and the FPAA serves it as a
+/// trial.
+fn rhythm_route() -> MigrationRoute {
+    MigrationRoute {
+        function: "layer_rhythm".into(),
+        stage: MigrationStage::Software,
+        functional: StageVerdict::Pass {
+            evidence: format!(
+                "AMES rhythm HIL on crowpi2 Pi.Ka, 5 Dec 2026: open-loop held-out error mean \
+                 {FPAA_RHYTHM_MEAN_ERR_PCT} %, worst {FPAA_RHYTHM_MAX_ERR_PCT} %"
+            ),
+        },
+        fidelity_gate: FidelityGate {
+            verdict: StageVerdict::NotEstablished {
+                reason: RHYTHM_FIDELITY_NOT_ESTABLISHED.into(),
+            },
+            reference: "a biological pacemaker rhythm (for example hippocampal theta): waveform, \
+                        phase-response curve and entrainment of a driven population"
+                .into(),
+            criterion: "AMES fidelity evaluator: phase-response and waveform mismatch within the \
+                        biological tolerance, and closed-loop network fitness with the FPAA no \
+                        worse than the software reference across seeds (pre-registered)"
+                .into(),
+        },
+        blockers: vec![
+            "phase-accurate coupling needs GPIO edge capture in pika serve (frequency-level only \
+             today)"
+                .into(),
+        ],
+        trial_on_next: true,
+    }
+}
+
+/// An analogue kernel's route: software only until its routing is decoded.
+fn analogue_route(id: KernelId) -> MigrationRoute {
+    MigrationRoute {
+        function: id.id().into(),
+        stage: MigrationStage::Software,
+        functional: StageVerdict::NotTested,
+        fidelity_gate: FidelityGate {
+            verdict: StageVerdict::NotTested,
+            reference: format!(
+                "the Runner's Rust {} kernel and the biological reference it models \
+                 (AMES biological_reference)",
+                id.id()
+            ),
+            criterion: "AMES fidelity evaluator: every biological metric within threshold \
+                        (bio_mismatch <= 1) on held-out stimuli, judged separately from the \
+                        functional (I/O) verdict"
+                .into(),
+        },
+        blockers: vec![UNDECODED.into()],
+        trial_on_next: false,
+    }
+}
 
 /// Parameters of both rhythm kernels, in this order.
 pub const RHYTHM_LOG2_RATIO: usize = 0;
@@ -237,6 +536,8 @@ impl Catalogue {
                 reach_hz: None,
                 hardware_share: 0.0,
                 provenance: "baseline".into(),
+                migration: None,
+                resources: None,
             },
             KernelSpec {
                 id: KernelId::SoftwareRhythm,
@@ -259,6 +560,8 @@ impl Catalogue {
                 reach_hz: None,
                 hardware_share: 0.0,
                 provenance: "software sine evaluated by the Runner".into(),
+                migration: Some(rhythm_route()),
+                resources: None,
             },
             KernelSpec {
                 id: KernelId::FpaaRhythm,
@@ -281,6 +584,19 @@ impl Catalogue {
                 reach_hz: Some(fpaa_reach_hz),
                 hardware_share: 1.0,
                 provenance: "AN231E04 sine oscillator in one CAB per chip (Okika 4osc primary), capacitor-only updates through pika serve; the Runner receives the measured frequency".into(),
+                migration: Some(rhythm_route()),
+                resources: Some(ResourceDemand {
+                    cabs: 1,
+                    circuit: Some(SINE_OSCILLATOR.into()),
+                    whole_chip: false,
+                    needs_measured_output: true,
+                    shareable: true,
+                    tdm: None,
+                    basis: "one oscillator CAB of the primary, updated capacitor-only; a continuous \
+                            oscillator cannot be time-shared without breaking every consumer's \
+                            rhythm, so it is shared only by consumers that want the same frequency"
+                        .into(),
+                }),
             },
         ];
         for (id, manifest) in [
@@ -325,6 +641,19 @@ impl Catalogue {
                 reach_hz: None,
                 hardware_share: 1.0,
                 provenance: format!("design manifest fpaa/okika/{manifest} (no .ahf)"),
+                migration: Some(analogue_route(id)),
+                resources: Some(ResourceDemand {
+                    cabs: 4,
+                    circuit: None,
+                    whole_chip: true,
+                    needs_measured_output: false,
+                    shareable: false,
+                    tdm: None,
+                    basis: format!(
+                        "fpaa/okika/{manifest} exports a primary configuration: a whole chip until \
+                         the routing decode lets it be composed with other circuits"
+                    ),
+                }),
             });
         }
         Self { kernels }
@@ -332,6 +661,21 @@ impl Catalogue {
 
     pub fn get(&self, id: KernelId) -> Option<&KernelSpec> {
         self.kernels.iter().find(|k| k.id == id)
+    }
+
+    /// The kernels that only exist as hardware designs nobody can serve
+    /// yet: what demand for them tells the estate to decode or build next.
+    pub fn unavailable_hardware_kernels(&self) -> Vec<KernelId> {
+        self.kernels
+            .iter()
+            .filter(|k| k.substrate == Substrate::Fpaa && !k.status.available())
+            .map(|k| k.id)
+            .collect()
+    }
+
+    /// Parse a kernel id (`fpaa_rhythm`, `synaptic_filter`, ...).
+    pub fn parse_id(raw: &str) -> Option<KernelId> {
+        serde_json::from_value(serde_json::Value::String(raw.trim().to_ascii_lowercase())).ok()
     }
 
     /// Reflect the board's state in the FPAA rhythm's status.
@@ -389,10 +733,73 @@ mod tests {
             f.fidelity.as_ref().unwrap().max_err_pct,
             FPAA_RHYTHM_MAX_ERR_PCT
         );
+        let r = f.resources.as_ref().unwrap();
+        assert_eq!((r.cabs, r.circuit.as_deref()), (1, Some(SINE_OSCILLATOR)));
+        assert!(r.shareable && r.needs_measured_output && r.tdm.is_none());
+        let a = c
+            .get(KernelId::ActiveDendrite)
+            .unwrap()
+            .resources
+            .as_ref()
+            .unwrap();
+        assert!(a.whole_chip && a.cabs == 4);
+        let tdm = TdmProfile {
+            switch_us: 90.0,
+            min_slice_us: 10.0,
+        };
+        assert!((tdm.overhead() - 0.9).abs() < 1e-12);
         assert_eq!(f.params.len(), 3);
         let json = c.to_json();
         assert_eq!(json["kernels"][2]["id"], "fpaa_rhythm");
         assert_eq!(json["kernels"][3]["status"]["status"], "unavailable");
+    }
+
+    #[test]
+    fn migration_never_advances_on_function_alone() {
+        let c = Catalogue::builtin(1.0, (2.0, 100.0));
+        let fpaa = c.get(KernelId::FpaaRhythm).unwrap();
+        let route = fpaa.migration.clone().unwrap();
+        assert_eq!(route.stage, MigrationStage::Software);
+        assert!(route.functional.passed(), "measured on the Pi.Ka");
+        assert!(route.trial_on_next, "served on the FPAA as a trial");
+        let mut r = route.clone();
+        let why = r.advance().unwrap_err();
+        assert!(
+            why.iter()
+                .any(|w| w.contains("never advances on function alone")),
+            "{why:?}"
+        );
+        assert_eq!(r.stage, MigrationStage::Software);
+        // Fidelity established but the blocker remains: still held.
+        r.fidelity_gate.verdict = StageVerdict::Pass {
+            evidence: "test".into(),
+        };
+        assert!(r.advance().is_err());
+        r.blockers.clear();
+        assert_eq!(r.advance().unwrap(), MigrationStage::FpaaVerified);
+        assert_eq!(r.next_stage(), Some(MigrationStage::DedicatedPcb));
+        assert_eq!(
+            r.functional,
+            StageVerdict::NotTested,
+            "next rung starts over"
+        );
+        assert!(r.advance().is_err());
+        // Every analogue kernel is at Software and blocked by the routing.
+        for k in c.kernels.iter().filter(|k| k.kind == KernelKind::Analogue) {
+            let m = k.migration.as_ref().unwrap();
+            assert_eq!(m.stage, MigrationStage::Software);
+            assert!(m.advance_blockers().iter().any(|w| w.contains("routing")));
+        }
+        assert!(c.get(KernelId::NoDrive).unwrap().migration.is_none());
+        assert_eq!(c.unavailable_hardware_kernels().len(), 7);
+        assert_eq!(
+            Catalogue::parse_id("Active_Dendrite"),
+            Some(KernelId::ActiveDendrite)
+        );
+        assert_eq!(Catalogue::parse_id("nope"), None);
+        let share = HardwareShare::new(1, 4);
+        assert_eq!(share.share, 0.25);
+        assert_eq!(HardwareShare::new(0, 0).share, 0.0);
     }
 
     #[test]
