@@ -27,6 +27,7 @@ use aarnn_ames::morphology_extractor::ProceduralLayout;
 use aarnn_ames::optimisation_engine::{self, ConstraintMode, NoSurrogate, OptimiserConfig};
 use aarnn_ames::phenotype_registry::Registry;
 use aarnn_ames::resource_estimator::{EnergyModel, estimate};
+use aarnn_ames::rhythm_hil::{self, PikaServeBoard, RhythmBand, RhythmConfig};
 use aarnn_ames::stimulus::{Split, SuiteSize, build_suite};
 use aarnn_ames::util::{self, CancelToken};
 use clap::{Args, Parser, Subcommand, ValueEnum};
@@ -228,6 +229,33 @@ enum ExperimentCmd {
         /// defaults to 64.
         #[arg(long)]
         unbounded_chips: Option<u32>,
+    },
+    /// Rhythm generators MEASURED on a real Pi.Ka through `pika serve`:
+    /// per band, one clock, closed-loop training points, open-loop held-out
+    /// points, an update-rate burst. Reach a remote board through an SSH
+    /// tunnel (ssh -L 7979:127.0.0.1:7979 host). Changes the chip's clock
+    /// and oscillator; --restore-file re-programs a design afterwards.
+    Rhythm {
+        #[arg(long, default_value = aarnn_an231::client::DEFAULT_ADDR)]
+        addr: String,
+        #[arg(long, default_value_t = 0)]
+        chip: usize,
+        #[arg(long, default_value_t = 1)]
+        cab: u8,
+        /// Bands as name:lo_hz:hi_hz (repeatable); default: EEG delta to gamma.
+        #[arg(long = "band")]
+        bands: Vec<String>,
+        /// Held-out open-loop tolerance (fraction).
+        #[arg(long, default_value_t = 0.02)]
+        tolerance: f64,
+        #[arg(long, default_value_t = 200)]
+        burst: usize,
+        /// Design file on the board host to re-program afterwards (inside
+        /// the service's state directory, e.g. /var/lib/pika/primary.ahf).
+        #[arg(long)]
+        restore_file: Option<String>,
+        #[arg(long)]
+        out: PathBuf,
     },
 }
 
@@ -587,6 +615,54 @@ fn run(cli: Cli) -> Result<()> {
                     println!("{l}");
                 }
                 println!("report: {}", cfg.out_dir.join("report.json").display());
+            }
+            ExperimentCmd::Rhythm {
+                addr,
+                chip,
+                cab,
+                bands,
+                tolerance,
+                burst,
+                restore_file,
+                out,
+            } => {
+                let mut cfg = RhythmConfig {
+                    chip,
+                    cab,
+                    open_loop_tolerance: tolerance,
+                    burst_updates: burst,
+                    ..RhythmConfig::default()
+                };
+                if !bands.is_empty() {
+                    cfg.bands = bands
+                        .iter()
+                        .map(|b| RhythmBand::parse(b))
+                        .collect::<Result<_>>()?;
+                }
+                let mut board = PikaServeBoard::new(&addr, restore_file);
+                let rep = rhythm_hil::run(&mut board, &cfg, &mut |m| eprintln!("[ames] {m}"))?;
+                util::write_json(&out, &rep)?;
+                for b in &rep.bands {
+                    let burst = b.burst.as_ref().map(|x| {
+                        format!(
+                            "; burst {:.0} updates/s, write {:.0} us median",
+                            x.rate_hz, x.write_us_median
+                        )
+                    });
+                    println!(
+                        "{:>6} {:>6.2}-{:<6.2} Hz: held-out max {:.2} %, closed loop max {:.3} %{} -> {}",
+                        b.band.name,
+                        b.band.lo_hz,
+                        b.band.hi_hz,
+                        b.max_heldout_error * 100.0,
+                        b.max_train_error * 100.0,
+                        burst.unwrap_or_default(),
+                        if b.functional_pass { "PASS" } else { "FAIL" }
+                    );
+                }
+                println!("functional: {}", rep.functional_verdict);
+                println!("fidelity:   {}", rep.fidelity_verdict);
+                println!("report: {}", out.display());
             }
         },
         Cmd::Registry { root, op } => {

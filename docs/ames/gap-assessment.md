@@ -41,6 +41,33 @@ The findings below describe 4 December. Since then (`crates/aarnn-an231`,
   alpha and gamma within 0.5 %), so AARNN resonance experiments can use physical
   oscillators at biological rates.
 
+- **The first hardware-in-the-loop phenotype: rhythm generators (MEASURED).**
+  `ames experiment rhythm` drives one Pi.Ka oscillator through `pika serve` over
+  the EEG bands, delta to gamma. For each band:
+  1. One CAB clock is set that covers the whole band.
+  2. Three training frequencies are tuned closed loop.
+  3. Four held-out frequencies, never used for training, are set open loop and measured.
+  4. A burst of updates is timed.
+
+  Results on FPAA0 (raw reports in `docs/ames/results/rhythm-2026-12-05/`):
+
+  | | Held-out open loop, mean / max error | Bands passing (2 % open, 0.2 % closed) |
+  | --- | --- | --- |
+  | Model only | 0.50 % / 2.30 % | 2 of 5 |
+  | With per-code capacitor calibration (two runs) | 0.33-0.38 % / 0.79-0.99 % | 3-4 of 5 |
+
+  The bands that fail miss only the 0.2 % closed-loop criterion, which sits
+  below the measurement's own repeatability at those rates (0.14-0.21 % s.d.).
+  The spread between the two calibrated runs is of the same size. Updates take
+  53-107 us on the bus, and a local client sustains 885 per second.
+  - Functional equivalence: rhythm *frequency* only.
+  - Biological fidelity: not established. A sinusoid is not a spiking rhythm
+    generator: waveform, phase response and bursting were not compared.
+  - Two hardware facts came out of the experiment: the capacitor-array mismatch
+    (binary-weighted steps, about 2 % at the coupling MSB) and an open issue,
+    stalled update frames on prescaled clocks, which the service now heals around.
+    Both are recorded as Measured facts (`ames --device pika-measured device`).
+
 ## 1. Headline findings
 
 1. **Before this PR, aarnn_rust had no FPAA execution path.**

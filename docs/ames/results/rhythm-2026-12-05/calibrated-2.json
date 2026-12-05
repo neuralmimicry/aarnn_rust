@@ -1,0 +1,433 @@
+{
+  "schema": 1,
+  "target": "pika serve at 127.0.0.1:17979",
+  "measured": true,
+  "chip": 0,
+  "cab": 1,
+  "open_loop_tolerance": 0.02,
+  "closed_loop_tolerance": 0.002,
+  "bands": [
+    {
+      "band": {
+        "name": "delta",
+        "lo_hz": 1.0,
+        "hi_hz": 4.0,
+        "source": "conventional EEG band"
+      },
+      "clock_hz": 104.71204188481676,
+      "clock_changed": true,
+      "train": [
+        {
+          "target_hz": 1.2311444133449163,
+          "measured_hz": 1.2291580047478898,
+          "error": -0.0016134651430773851,
+          "passes": 1
+        },
+        {
+          "target_hz": 2.0,
+          "measured_hz": 1.9983680672824935,
+          "error": -0.0008159663587532506,
+          "passes": 1
+        },
+        {
+          "target_hz": 3.249009585424942,
+          "measured_hz": 3.252208130843944,
+          "error": 0.0009844678308586392,
+          "passes": 2
+        }
+      ],
+      "heldout": [
+        {
+          "target_hz": 1.0281138266560665,
+          "expected_hz": 1.028067481780785,
+          "measured_hz": 1.030777419421154,
+          "error": 0.0025907566808539666,
+          "gain": 1.003864,
+          "sent_bytes": 15,
+          "write_us": 159.591,
+          "round_trip_us": 69164.047
+        },
+        {
+          "target_hz": 1.5800826237267542,
+          "expected_hz": 1.5800545863924411,
+          "measured_hz": 1.57235320800108,
+          "error": -0.004891779461154851,
+          "gain": 1.003864,
+          "sent_bytes": 14,
+          "write_us": 156.73999999999998,
+          "round_trip_us": 62993.89399999999
+        },
+        {
+          "target_hz": 2.53151318794056,
+          "expected_hz": 2.531540736019164,
+          "measured_hz": 2.517128882494376,
+          "error": -0.005682097772473394,
+          "gain": 1.003864,
+          "sent_bytes": 14,
+          "write_us": 158.40599999999998,
+          "round_trip_us": 73323.682
+        },
+        {
+          "target_hz": 3.890619789649142,
+          "expected_hz": 3.890591599367534,
+          "measured_hz": 3.907753825232096,
+          "error": 0.0044039347223129854,
+          "gain": 1.003864,
+          "sent_bytes": 14,
+          "write_us": 157.498,
+          "round_trip_us": 59254.257
+        }
+      ],
+      "burst": {
+        "updates": 200,
+        "write_us_median": 148.535,
+        "write_us_p95": 179.405,
+        "round_trip_us_median": 31068.136,
+        "round_trip_us_p95": 96358.036,
+        "rate_hz": 24.801358537965104
+      },
+      "max_train_error": 0.0016134651430773851,
+      "max_heldout_error": 0.005682097772473394,
+      "functional_pass": true
+    },
+    {
+      "band": {
+        "name": "theta",
+        "lo_hz": 4.0,
+        "hi_hz": 8.0,
+        "source": "conventional EEG band"
+      },
+      "clock_hz": 296.1865975564606,
+      "clock_changed": true,
+      "train": [
+        {
+          "target_hz": 4.43827788827138,
+          "measured_hz": 4.4346682329812515,
+          "error": -0.0008133008750235527,
+          "passes": 2
+        },
+        {
+          "target_hz": 5.656854249492379,
+          "measured_hz": 5.630882126621989,
+          "error": -0.004591266050865703,
+          "passes": 3
+        },
+        {
+          "target_hz": 7.210003700886641,
+          "measured_hz": 7.189762306456377,
+          "error": -0.0028074041664881253,
+          "passes": 3
+        }
+      ],
+      "heldout": [
+        {
+          "target_hz": 4.055837919160116,
+          "expected_hz": 4.05596423600437,
+          "measured_hz": 4.068791588868098,
+          "error": 0.0031938331773041857,
+          "gain": 1.001514,
+          "sent_bytes": 16,
+          "write_us": 103.722,
+          "round_trip_us": 58912.484000000004
+        },
+        {
+          "target_hz": 5.028053498087313,
+          "expected_hz": 5.0281161447826825,
+          "measured_hz": 5.01943987857882,
+          "error": -0.0017131121440473096,
+          "gain": 1.001514,
+          "sent_bytes": 13,
+          "write_us": 94.518,
+          "round_trip_us": 237282.25
+        },
+        {
+          "target_hz": 6.364291870039349,
+          "expected_hz": 6.364279499293777,
+          "measured_hz": 6.355950115673235,
+          "error": -0.001310712100647532,
+          "gain": 1.001514,
+          "sent_bytes": 12,
+          "write_us": 82.629,
+          "round_trip_us": 170793.914
+        },
+        {
+          "target_hz": 7.889861635946871,
+          "expected_hz": 7.890160617128082,
+          "measured_hz": 7.87797098303537,
+          "error": -0.0015070800300636745,
+          "gain": 1.001514,
+          "sent_bytes": 14,
+          "write_us": 99.314,
+          "round_trip_us": 107720.80500000001
+        }
+      ],
+      "burst": {
+        "updates": 200,
+        "write_us_median": 92.591,
+        "write_us_p95": 118.962,
+        "round_trip_us_median": 18638.867,
+        "round_trip_us_p95": 104907.902,
+        "rate_hz": 22.741376236236167
+      },
+      "max_train_error": 0.004591266050865703,
+      "max_heldout_error": 0.0031938331773041857,
+      "functional_pass": false
+    },
+    {
+      "band": {
+        "name": "alpha",
+        "lo_hz": 8.0,
+        "hi_hz": 13.0,
+        "source": "conventional EEG band"
+      },
+      "clock_hz": 533.9741022560406,
+      "clock_changed": true,
+      "train": [
+        {
+          "target_hz": 8.60434849178576,
+          "measured_hz": 8.612837529894323,
+          "error": 0.0009865985921730918,
+          "passes": 2
+        },
+        {
+          "target_hz": 10.198039027185569,
+          "measured_hz": 10.1917591998416,
+          "error": -0.0006157877340171038,
+          "passes": 1
+        },
+        {
+          "target_hz": 12.086911646975336,
+          "measured_hz": 12.081891315375051,
+          "error": -0.0004153527176267012,
+          "passes": 2
+        }
+      ],
+      "heldout": [
+        {
+          "target_hz": 8.078059622760653,
+          "expected_hz": 8.078364727409497,
+          "measured_hz": 8.066637704275903,
+          "error": -0.0014139433252717847,
+          "gain": 1.002965,
+          "sent_bytes": 16,
+          "write_us": 86.036,
+          "round_trip_us": 122622.488
+        },
+        {
+          "target_hz": 9.390129842696714,
+          "expected_hz": 9.389731200000728,
+          "measured_hz": 9.36943113121869,
+          "error": -0.0022043051400533133,
+          "gain": 1.002965,
+          "sent_bytes": 15,
+          "write_us": 87.90599999999999,
+          "round_trip_us": 55144.8
+        },
+        {
+          "target_hz": 11.075459204740095,
+          "expected_hz": 11.07578522000714,
+          "measured_hz": 11.033313449331557,
+          "error": -0.0038053280346607493,
+          "gain": 1.002965,
+          "sent_bytes": 12,
+          "write_us": 65.42500000000001,
+          "round_trip_us": 82649.614
+        },
+        {
+          "target_hz": 12.874378855408633,
+          "expected_hz": 12.874559868784146,
+          "measured_hz": 12.8368800667496,
+          "error": -0.0029126677939323655,
+          "gain": 1.002965,
+          "sent_bytes": 14,
+          "write_us": 84.851,
+          "round_trip_us": 58252.243
+        }
+      ],
+      "burst": {
+        "updates": 200,
+        "write_us_median": 73.666,
+        "write_us_p95": 91.98,
+        "round_trip_us_median": 8000.729,
+        "round_trip_us_p95": 82506.837,
+        "rate_hz": 38.40170347498906
+      },
+      "max_train_error": 0.0009865985921730918,
+      "max_heldout_error": 0.0038053280346607493,
+      "functional_pass": true
+    },
+    {
+      "band": {
+        "name": "beta",
+        "lo_hz": 13.0,
+        "hi_hz": 30.0,
+        "source": "conventional EEG band"
+      },
+      "clock_hz": 1033.858878263117,
+      "clock_changed": true,
+      "train": [
+        {
+          "target_hz": 14.737371713983064,
+          "measured_hz": 14.728438663083784,
+          "error": -0.0006061495273817634,
+          "passes": 1
+        },
+        {
+          "target_hz": 19.7484176581315,
+          "measured_hz": 19.73070281919661,
+          "error": -0.0008970257385456262,
+          "passes": 1
+        },
+        {
+          "target_hz": 26.463334681988208,
+          "measured_hz": 26.510681091438165,
+          "error": 0.0017891323984268348,
+          "passes": 2
+        }
+      ],
+      "heldout": [
+        {
+          "target_hz": 13.219252873273641,
+          "expected_hz": 13.21912412408948,
+          "measured_hz": 13.088028249326028,
+          "error": -0.009926780674036417,
+          "gain": 1.000628,
+          "sent_bytes": 16,
+          "write_us": 92.925,
+          "round_trip_us": 66685.986
+        },
+        {
+          "target_hz": 17.131368623674703,
+          "expected_hz": 17.130876072394905,
+          "measured_hz": 17.06126386621553,
+          "error": -0.004092186619713035,
+          "gain": 1.000628,
+          "sent_bytes": 13,
+          "write_us": 90.258,
+          "round_trip_us": 52764.586
+        },
+        {
+          "target_hz": 22.765256446647193,
+          "expected_hz": 22.766116379538037,
+          "measured_hz": 22.57555402192248,
+          "error": -0.008332979914779454,
+          "gain": 1.000628,
+          "sent_bytes": 13,
+          "write_us": 88.12899999999999,
+          "round_trip_us": 51770.898
+        },
+        {
+          "target_hz": 29.50242375561878,
+          "expected_hz": 29.50295368575974,
+          "measured_hz": 29.54285314064496,
+          "error": 0.0013703750363386043,
+          "gain": 1.000628,
+          "sent_bytes": 13,
+          "write_us": 93.907,
+          "round_trip_us": 54353.299
+        }
+      ],
+      "burst": {
+        "updates": 200,
+        "write_us_median": 80.129,
+        "write_us_p95": 125.851,
+        "round_trip_us_median": 49111.37,
+        "round_trip_us_p95": 106083.547,
+        "rate_hz": 20.558432537154392
+      },
+      "max_train_error": 0.0017891323984268348,
+      "max_heldout_error": 0.009926780674036417,
+      "functional_pass": true
+    },
+    {
+      "band": {
+        "name": "gamma",
+        "lo_hz": 30.0,
+        "hi_hz": 80.0,
+        "source": "conventional EEG band"
+      },
+      "clock_hz": 2564.102564102564,
+      "clock_changed": true,
+      "train": [
+        {
+          "target_hz": 34.75494171805009,
+          "measured_hz": 34.7484562355106,
+          "error": -0.000186606054244097,
+          "passes": 2
+        },
+        {
+          "target_hz": 48.98979485566357,
+          "measured_hz": 48.93607972758062,
+          "error": -0.0010964554605955702,
+          "passes": 1
+        },
+        {
+          "target_hz": 69.05492805800196,
+          "measured_hz": 68.93275602284507,
+          "error": -0.0017692008172722478,
+          "passes": 1
+        }
+      ],
+      "heldout": [
+        {
+          "target_hz": 30.59430763710646,
+          "expected_hz": 30.59508427227986,
+          "measured_hz": 30.673345350163636,
+          "error": 0.0025834123783639498,
+          "gain": 1.000968,
+          "sent_bytes": 16,
+          "write_us": 87.129,
+          "round_trip_us": 76326.651
+        },
+        {
+          "target_hz": 41.46588475862888,
+          "expected_hz": 41.46412679116514,
+          "measured_hz": 41.3579889941608,
+          "error": -0.002602036953899314,
+          "gain": 1.000968,
+          "sent_bytes": 14,
+          "write_us": 85.129,
+          "round_trip_us": 63886.276000000005
+        },
+        {
+          "target_hz": 57.878904887000395,
+          "expected_hz": 57.88058232156346,
+          "measured_hz": 58.01524949623568,
+          "error": 0.00235568743917113,
+          "gain": 1.000968,
+          "sent_bytes": 12,
+          "write_us": 60.258,
+          "round_trip_us": 67851.891
+        },
+        {
+          "target_hz": 78.44596545434315,
+          "expected_hz": 78.44751358863586,
+          "measured_hz": 79.14651969820342,
+          "error": 0.008930405022142299,
+          "gain": 1.000968,
+          "sent_bytes": 14,
+          "write_us": 82.462,
+          "round_trip_us": 48938.647000000004
+        }
+      ],
+      "burst": {
+        "updates": 200,
+        "write_us_median": 72.166,
+        "write_us_p95": 102.443,
+        "round_trip_us_median": 11005.1,
+        "round_trip_us_p95": 85461.47799999999,
+        "rate_hz": 37.75286785710783
+      },
+      "max_train_error": 0.0017692008172722478,
+      "max_heldout_error": 0.008930405022142299,
+      "functional_pass": true
+    }
+  ],
+  "functional_verdict": "4/5 bands PASS functional equivalence of rhythm frequency (held-out open loop within 2.0 %, closed loop within 0.20 %)",
+  "fidelity_verdict": "NOT ESTABLISHED: a sine oscillator reproduces a rhythm's frequency only; waveform, phase response, burst structure and spiking mechanism were not compared",
+  "notes": [
+    "Every figure is MEASURED on the named board (GPIO-sampled IO5P of the chip)",
+    "Held-out frequencies were never tuned closed loop; their accuracy is the model's after the correction the service learned from the training frequencies",
+    "The CAB clock is chip-wide: one chip serves one band at a time"
+  ]
+}

@@ -224,6 +224,101 @@ With the system prescaler (bank 00 byte 9: ACLK / (2 x value), 0 = none; mapped 
 Below 2 kHz the measurement takes about 2000 evenly spaced samples per period
 (`Gpio::sample_spaced`).
 
+### Real-time rhythms (open loop)
+
+Closed-loop tuning measures several periods per pass, which takes seconds at biological
+rates. For live control `pika serve` has a fast path:
+
+1. `{"op":"band","chip":0,"lo":1,"hi":100}`: `cam::band_clocks` picks one CAB clock for
+   which every frequency in the band is inside the oscillator's range. One clock spans
+   about 200:1. The band's centre is placed near 2 pi f / f_cab = 0.12. The new clock and
+   a parked oscillator go out in one WRITE_DATA_CLK frame, then the clock settles for
+   0.6 s. The clock is chip-wide, so one chip serves one band at a time.
+2. `{"op":"rhythm","chip":0,"freq":8.5}`: `cam::SineOscillator::synthesize_fast` searches
+   coupling codes near balance, stops at the first integrator row that holds a solution
+   within 0.01 %, and remembers recent results. The codes go out as a capacitor-only
+   update frame of about 16 bytes, and the status pins are checked 20 us later. No
+   measurement is made. The aim is corrected by the measured/model ratio that the service
+   learns from closed-loop tunes (`BoardState.osc_corrections`).
+
+Measured on crowpi2 (FPAA0, band 1-100 Hz, CAB clock 800 Hz), open loop, held-out
+targets:
+
+| Target | Measured |
+| --- | --- |
+| 2.5 Hz | -0.30 % |
+| 8 Hz | +0.41 % |
+| 40 Hz | +0.01 % |
+| 97 Hz | +0.58 % |
+
+The bus write and status check take a median of 53-107 us. A local client on one persistent
+connection sustained 885 updates/s: synthesis takes 0.4 us when memoised and 29 us on a
+first visit. Before the early exit and the memo it took 1.3 ms, and the rate was 378/s.
+
+A connection may carry many requests and is closed after 30 s, so a streaming client
+cannot starve the others or the health check. Clients reconnect transparently
+(`aarnn_an231::client::PikaClient`). Fast updates are not fsynced one by one. Before the
+first one, the record on disk is marked `needs_heal`, and the real record is flushed once
+updates pause for a second. If the process dies in between, the next start heals the chips
+back to the saved contents instead of planning against a stale record.
+
+### Capacitor calibration
+
+The model assumes each capacitor code equals its value. Real arrays don't: binary-weighted
+arrays have steps at their bit transitions. `{"op":"calibrate","chip":0}` (about 2.5 min)
+measures the effective capacitance of every code of the oscillator's six frequency-setting
+bytes on one chip. Each byte is stepped through 1-255 on the design's fast clock while the
+others hold. Since f is proportional to sqrt(C3 C6 / (S1 S2)), each code's capacitance
+follows from the frequency, and the base frequency is re-measured around every byte to
+cancel drift. The service stores the table in `caps.json` beside the record (it survives
+`program`, since it describes the silicon, not the design). From then on, `band`,
+`rhythm` and `osc` choose codes for that chip by their measured values
+(`cam::CapTable`, `SineOscillator::synthesize_cal`).
+
+On FPAA0 (CAB1), codes from 128 up are within about 0.5 % of nominal, except at the
+binary-weighted steps: the coupling arrays' upper half is 2.2 % low. Small integrator codes
+carry about +7 units of parasitic capacitance. With the table, open-loop held-out rhythms
+over the EEG bands (1-80 Hz, 20 targets) improved from a mean |error| of 0.50 % (max
+2.30 %) to 0.33-0.38 % (max 0.79-0.99 %) over two runs; see docs/ames/gap-assessment.md.
+
+### An open hardware issue: stalled update frames
+
+On a prescaled clock (for example the 30-80 Hz band's 2564 Hz CAB clock), some complete
+oscillator code sets leave the chips mid-frame: ACTIVATE and CFGFLG_B go low while ERR_B
+stays high. The failure repeats for that code set and that starting state; it is not
+random. Other code sets, and single-byte writes of the same values, are accepted. Padding
+the frame with null bytes did not help, and the status pins do not drop after a clock
+change on its own, so the root cause is unknown. The service recovers automatically:
+
+1. The rejected update marks the record `needs_heal`.
+2. The service heals at once (about 130 ms).
+3. It records the code set as avoided for that chip, CAB and clock (`BoardState.avoided`;
+   re-programming the same design keeps the list).
+4. It retries once. Synthesis then avoids the coupling codes (bytes 3 and 6) of every
+   rejected set at that clock: the three sets rejected at the 2564 Hz clock all had
+   C3 = 87, with different integrators.
+
+`status` reports the count as `auto_heals`. In 12 repetitions of the failing sequence, the
+two rejections were recovered and no request failed. Safeguards:
+- Heals keep their 30 s backoff whoever triggers them, because each heal resets all four
+  chips.
+- A heal whose replay of a chip's live changes is itself rejected resets that chip's record
+  to its primary configuration (`reverted_chips` in the heal report), so the record stays
+  true.
+- Every live write first checks that the chips are ready. Fast updates read the status pins
+  after several periods of the prescaled system clock, not a fixed 20 us.
+
+Operations that write many times (osc, duty, band, calibrate) save a copy of the record
+marked `needs_heal` before they start, so a crash part way heals instead of trusting a
+stale file. `measure` and `osc` refuse targets below 0.5 Hz: one measurement takes about
+six periods, during which the service answers no one.
+
+### Measurement precision
+
+A ~6-period measurement at 5-12 Hz repeats to 0.14-0.21 % s.d. (0.4 % range), so a
+closed-loop target tighter than about 0.3 % at biological rates cannot be verified with
+one measurement.
+
 Bank 00 byte 8 is a clock power-up mask: the oscillator runs only while bits 0 and 2 are
 both set (05, 07, 15, 25, 45, 85 work; 00, 01, 04, 06, 0A stop it), and the upper bits do
 not affect it. Okika's designs fit bit 0 = master enable and bits 2-5 = Clock0-Clock3

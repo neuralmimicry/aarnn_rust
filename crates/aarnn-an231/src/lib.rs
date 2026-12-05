@@ -4,7 +4,10 @@
 // Licensed under the MIT License. See LICENSE in the project root.
 //! AN231E04 FPAA configuration and Okika Pi.Ka board control.
 //!
-//! - [`cam`]: CAM parameter models mapped from hardware (sine oscillator).
+//! - [`cam`]: CAM parameter models mapped from hardware (sine oscillator,
+//!   comparator, clocks).
+//! - [`client`]: client for `pika serve`, for programs that drive the FPAA
+//!   without owning the board (AMES experiments, AARNN networks).
 //! - [`config`]: configuration streams (`.ahf`) parsed and re-serialised byte
 //!   for byte.
 //! - [`image`]: a chip's configuration memory as a bank/address map, and the
@@ -18,6 +21,7 @@
 //!   closed-loop CAM tuning, self-healing, and `pika serve`.
 
 pub mod cam;
+pub mod client;
 pub mod config;
 #[cfg(all(feature = "pika", target_os = "linux"))]
 pub mod control;

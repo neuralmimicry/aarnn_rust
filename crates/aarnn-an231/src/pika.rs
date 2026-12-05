@@ -455,12 +455,32 @@ impl PikaBoard {
     /// Send a stream to already-configured chips without resetting them
     /// (dynamic reconfiguration). CE0 is held low for the whole stream.
     pub fn write_stream(&self, stream: &[u8]) -> Result<Status, PikaError> {
+        self.write_stream_settle(stream, Duration::from_millis(1))
+    }
+
+    /// As `write_stream`, reading the status pins `settle` after the frame
+    /// ends. Short settles are spun rather than slept (a sleep costs at least
+    /// tens of microseconds of scheduler latency); the chips flag a bad frame
+    /// on ERR_B as the offending byte arrives, and a capacitor change shows
+    /// at the output within about 5 us of the frame end.
+    pub fn write_stream_settle(
+        &self,
+        stream: &[u8],
+        settle: Duration,
+    ) -> Result<Status, PikaError> {
         self.gpio.set_output(pins::CE0, true);
         self.gpio.write(pins::CE0, false);
         let result = self.spi.write_all(stream);
         self.gpio.write(pins::CE0, true);
         result?;
-        sleep(Duration::from_millis(1));
+        if settle >= Duration::from_millis(1) {
+            sleep(settle);
+        } else {
+            let due = Instant::now() + settle;
+            while Instant::now() < due {
+                std::hint::spin_loop();
+            }
+        }
         Ok(self.status())
     }
 

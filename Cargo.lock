@@ -10,6 +10,7 @@ version = "0.1.0"
 name = "aarnn-ames"
 version = "0.1.0"
 dependencies = [
+ "aarnn-an231",
  "aarnn-explorer",
  "aarnn_rust",
  "clap",

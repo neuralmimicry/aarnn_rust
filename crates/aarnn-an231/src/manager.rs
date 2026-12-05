@@ -40,7 +40,43 @@ pub struct BoardState {
     /// succeeds.
     #[serde(default)]
     pub needs_heal: bool,
+    /// Oscillator code sets the chips rejected (an update that left them
+    /// mid-frame), per chip, CAB and clock; synthesis skips them so a retry
+    /// after the heal sends different codes.
+    #[serde(default)]
+    pub avoided: Vec<AvoidedCodes>,
+    /// Learned measured/predicted frequency ratio of each tuned oscillator,
+    /// used to aim open-loop (`set_rhythm`) updates.
+    #[serde(default)]
+    pub osc_corrections: Vec<OscCorrection>,
 }
+
+/// Measured / model-predicted frequency of one oscillator, in parts per
+/// million from 1 (integer so the record stays `Eq`), as an exponentially
+/// weighted average over closed-loop measurements.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OscCorrection {
+    pub chip: usize,
+    pub cab: u8,
+    pub ppm: i32,
+    pub samples: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AvoidedCodes {
+    pub chip: usize,
+    pub cab: u8,
+    /// (system prescaler code, Clock0 code) the rejection happened on.
+    pub clocks: (u8, u8),
+    pub caps: [u8; 8],
+}
+
+/// At most this many avoided code sets are kept (oldest dropped).
+pub const MAX_AVOIDED: usize = 256;
+
+/// Observations further than this from the model are treated as a bad
+/// measurement (or a CAB that is not the modelled oscillator) and ignored.
+pub const OSC_CORRECTION_LIMIT_PPM: i32 = 50_000;
 
 /// A planned change for one chip.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -74,6 +110,8 @@ impl BoardState {
             updates_applied: 0,
             primary_stream: raw.to_vec(),
             needs_heal: false,
+            avoided: Vec::new(),
+            osc_corrections: Vec::new(),
         })
     }
 
@@ -172,6 +210,89 @@ impl BoardState {
             });
         }
         Ok(plans)
+    }
+
+    /// Code sets to avoid for `chip`/`cab` on this clock.
+    pub fn avoided_caps(&self, chip: usize, cab: u8, clocks: (u8, u8)) -> Vec<[u8; 8]> {
+        self.avoided
+            .iter()
+            .filter(|a| a.chip == chip && a.cab == cab && a.clocks == clocks)
+            .map(|a| a.caps)
+            .collect()
+    }
+
+    /// Remember that the chips rejected `caps`.
+    pub fn avoid(&mut self, chip: usize, cab: u8, clocks: (u8, u8), caps: [u8; 8]) {
+        let entry = AvoidedCodes {
+            chip,
+            cab,
+            clocks,
+            caps,
+        };
+        if !self.avoided.contains(&entry) {
+            if self.avoided.len() >= MAX_AVOIDED {
+                self.avoided.remove(0);
+            }
+            self.avoided.push(entry);
+        }
+    }
+
+    /// measured / predicted ratio learned for `chip`'s oscillator in `cab`
+    /// (1.0 when none has been measured).
+    pub fn osc_gain(&self, chip: usize, cab: u8) -> f64 {
+        self.osc_corrections
+            .iter()
+            .find(|c| c.chip == chip && c.cab == cab)
+            .map(|c| 1.0 + f64::from(c.ppm) * 1e-6)
+            .unwrap_or(1.0)
+    }
+
+    /// Fold one closed-loop observation (measured / predicted) into the
+    /// oscillator's correction (weight 1/2, so it tracks drift but one odd
+    /// reading cannot dominate). Returns false when the observation was
+    /// rejected as implausible.
+    pub fn observe_osc(&mut self, chip: usize, cab: u8, ratio: f64) -> bool {
+        let ppm = (ratio - 1.0) * 1e6;
+        if !ppm.is_finite() || ppm.abs() > f64::from(OSC_CORRECTION_LIMIT_PPM) {
+            return false;
+        }
+        let ppm = ppm.round() as i32;
+        match self
+            .osc_corrections
+            .iter_mut()
+            .find(|c| c.chip == chip && c.cab == cab)
+        {
+            Some(c) => {
+                c.ppm = (c.ppm + ppm) / 2;
+                c.samples = c.samples.saturating_add(1);
+            }
+            None => self.osc_corrections.push(OscCorrection {
+                chip,
+                cab,
+                ppm,
+                samples: 1,
+            }),
+        }
+        true
+    }
+
+    /// Change one byte of the record only (no hardware). For a record that
+    /// is `needs_heal`: the next heal programs whatever the record says, so
+    /// this decides what the chips will hold after it.
+    pub fn set_recorded(
+        &mut self,
+        chip: usize,
+        bank: u8,
+        byte: u8,
+        value: u8,
+    ) -> Result<(), ConfigError> {
+        let mut image = self.image(chip)?;
+        image.set(bank, byte, value)?;
+        self.chips
+            .get_mut(chip)
+            .ok_or(ConfigError::NoChip(chip))?
+            .blocks = image.to_blocks();
+        Ok(())
     }
 
     /// Record a plan the board accepted.
