@@ -411,6 +411,16 @@ impl PikaBoard {
         Ok(self.status())
     }
 
+    /// Clock a stream out with CE0 held low and return at once (no settle
+    /// wait, no status read): for latency measurements.
+    pub fn write_stream_raw(&self, stream: &[u8]) -> Result<(), PikaError> {
+        self.gpio.set_output(pins::CE0, true);
+        self.gpio.write(pins::CE0, false);
+        let result = self.spi.write_all(stream);
+        self.gpio.write(pins::CE0, true);
+        result
+    }
+
     /// Frequency and duty of every IO5 line (median over timed chunks).
     pub fn measure_io5(
         &self,

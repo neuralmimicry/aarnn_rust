@@ -31,6 +31,9 @@ pub enum FactStatus {
     Secondary,
     Derived,
     Assumed,
+    /// Measured on the estate's own hardware (Pi.Ka on crowpi2), with the
+    /// tool and date in the source.
+    Measured,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -180,6 +183,10 @@ pub trait FpaaDevice: Send + Sync {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct An231e04 {
     pub model: DeviceModel,
+    /// The profile carries measurements from the Okika Pi.Ka host path
+    /// (see `pika_measured`).
+    #[serde(default)]
+    pub pika_measured: bool,
 }
 
 impl Default for An231e04 {
@@ -229,7 +236,32 @@ impl Default for An231e04 {
                 caps_pwl: 2,
                 max_inputs_per_opamp: 4,
             },
+            pika_measured: false,
         }
+    }
+}
+
+impl An231e04 {
+    /// The AN231E04 as reached from a Raspberry Pi through an Okika Pi.Ka,
+    /// with the reconfiguration costs measured on crowpi2 on 5 Dec 2026
+    /// (`crates/aarnn-an231`, `pika latency` / `pika program`):
+    ///
+    /// - parameter update: a 16-byte update frame changes a running CAM in
+    ///   about 25 us host-to-effect at 32 MHz SPI (75 us at 4 MHz); the
+    ///   chip applies it within one output period and nothing resets. The
+    ///   datasheet's few microseconds is the chip side; the rest is the
+    ///   host's spidev call.
+    /// - full reconfiguration: a primary configuration resets all four
+    ///   chips on the board (shared RESET_B and ACTIVATE): at least 1 ms of
+    ///   reset, the stream (445 bytes for four chips: 0.94 ms at 4 MHz),
+    ///   and ACTIVATE within 10 ms. 12 ms is used as the measured bound.
+    pub fn pika_measured() -> Self {
+        let mut d = Self::default();
+        d.model.name = "Anadigm/Okika AN231E04 on an Okika Pi.Ka (measured host path)".into();
+        d.model.reconfig_param_s = 25.0e-6;
+        d.model.reconfig_full_s = 12.0e-3;
+        d.pika_measured = true;
+        d
     }
 }
 
@@ -342,7 +374,7 @@ impl FpaaDevice for An231e04 {
 
     fn facts(&self) -> Vec<Fact> {
         use FactStatus::*;
-        vec![
+        let mut facts = vec![
             fact("CABs", "4 (2x2 matrix)", Verified, "DS21 p3; UM s1"),
             fact(
                 "op-amps per CAB",
@@ -494,7 +526,44 @@ impl FpaaDevice for An231e04 {
                 Assumed,
                 "not published; kT/C noise not modelled",
             ),
-        ]
+        ];
+        if self.pika_measured {
+            const SRC: &str = "measured on crowpi2 5 Dec 2026, crates/aarnn-an231 (pika latency/program/osc); docs/an231";
+            facts.extend([
+                fact(
+                    "parameter update (Pi.Ka host)",
+                    "16-byte update frame: ~25 us host-to-effect at 32 MHz SPI, ~75 us at 4 MHz; applied within one output period, no reset",
+                    Measured,
+                    SRC,
+                ),
+                fact(
+                    "full reconfiguration (Pi.Ka host)",
+                    "resets all four chips; >= 1 ms reset + 445-byte stream (0.94 ms at 4 MHz) + ACTIVATE within 10 ms; 12 ms bound used",
+                    Measured,
+                    SRC,
+                ),
+                fact(
+                    "sine oscillator CAM",
+                    "f = f_cab/2pi * sqrt(C3*C6/((C0+C1)(C4+C5))) in CAB bank A bytes 0-7; tuned live 500 Hz-300 kHz within 0.3 %",
+                    Measured,
+                    SRC,
+                ),
+                fact("Clock0 divider", "bank 00 byte 7 = divisor / 2 (written with WRITE_DATA_CLK)", Measured, SRC),
+                fact(
+                    "host readback",
+                    "none: MISO not connected on the Pi.Ka; the host keeps the configuration record",
+                    Verified,
+                    "Pi.Ka Quick Start schematic p19",
+                ),
+                fact(
+                    "output observation",
+                    "IO5P/IO5N of each chip as Pi GPIO levels, ~14 MS/s sampling (frequency/duty only, no amplitude)",
+                    Measured,
+                    SRC,
+                ),
+            ]);
+        }
+        facts
     }
 }
 
@@ -745,5 +814,24 @@ mod tests {
         assert!((d.power_w(12) / 3.3 * 1000.0 - 67.0).abs() < 0.5);
         assert!(d.power_w(100) <= 0.25);
         assert!(d.facts().iter().any(|f| f.status == FactStatus::Assumed));
+    }
+
+    #[test]
+    fn pika_measured_profile_carries_measured_costs_and_facts() {
+        let d = An231e04::pika_measured();
+        assert_eq!(d.model.reconfig_param_s, 25.0e-6);
+        assert_eq!(d.model.reconfig_full_s, 12.0e-3);
+        let measured = d
+            .facts()
+            .iter()
+            .filter(|f| f.status == FactStatus::Measured)
+            .count();
+        assert!(measured >= 4, "{measured} measured facts");
+        assert!(
+            An231e04::default()
+                .facts()
+                .iter()
+                .all(|f| f.status != FactStatus::Measured)
+        );
     }
 }

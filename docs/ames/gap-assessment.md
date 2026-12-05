@@ -12,6 +12,28 @@ Status labels used throughout:
 - **ASSUMED**: no source was found. It is a placeholder that measurement must replace.
 - **SIMULATED**: produced by the AMES models, not by hardware.
 
+## Update, 5 December 2026: the board is up
+
+The findings below describe 4 December. Since then (`crates/aarnn-an231`,
+`docs/an231/README.md`):
+
+- **There is an FPAA execution path.** The Pi.Ka on crowpi2 is programmed from
+  Rust (`pika program`): Okika's 4-oscillator configuration loads in 0.94 ms of
+  stream and the chips activate. Finding 3 no longer holds; the board was only
+  held in reset because nothing drove RESET_B.
+- **Live reconfiguration works.** Update frames change a running CAM without a
+  reset: about 25 us host-to-effect at 32 MHz SPI, applied within one output
+  period. AMES can use these measured figures with `ames --device pika-measured`
+  (status `measured`); the datasheet profile stays the default.
+- **Part of the CAB bit layout is decoded on hardware.** The sine oscillator CAM
+  (capacitor codes in CAB bank A) and the Clock0 divider (bank 00 byte 7); the
+  oscillator tunes live from 500 Hz to 300 kHz within 0.3 % in closed loop.
+  Routing and I/O-cell bits are still unknown, so AMES circuits still need the
+  vendor tool for their structure.
+- **Measurement** of each chip's IO5 outputs (frequency and duty, about
+  14 MS/s GPIO sampling) replaces "no measurement path" for oscillatory signals;
+  amplitudes still need an external ADC.
+
 ## 1. Headline findings
 
 1. **Before this PR, aarnn_rust had no FPAA execution path.**

@@ -127,6 +127,27 @@ enum Command {
         #[arg(long, default_value_t = 4_000_000)]
         spi_hz: u32,
     },
+    /// Measure how long a live update takes to change chip `chip`'s
+    /// oscillator: alternate between the oscillator of chip `a_chip` and
+    /// `b_chip` of `file`, sample in short timed slices after each update,
+    /// and report when the frequency settles. Restores the original codes.
+    #[cfg(all(feature = "pika", target_os = "linux"))]
+    Latency {
+        #[arg(long)]
+        chip: usize,
+        file: PathBuf,
+        #[arg(long, default_value_t = 0)]
+        a_chip: usize,
+        #[arg(long, default_value_t = 1)]
+        b_chip: usize,
+        #[arg(long, default_value_t = 6)]
+        repeats: usize,
+        /// Print every slice's frequency for the first transition.
+        #[arg(long)]
+        trace: bool,
+        #[arg(long, default_value_t = 4_000_000)]
+        spi_hz: u32,
+    },
     /// Step one CAB byte of one chip through a range with live updates,
     /// measure that chip's IO5P after each step, then restore it. Only CAB
     /// banks (03-0A) and codes 1-255 are allowed.
@@ -519,6 +540,108 @@ fn run(cli: Cli) -> Result<(), String> {
                 control.0,
                 plan.stream.len()
             );
+        }
+        #[cfg(all(feature = "pika", target_os = "linux"))]
+        Command::Latency {
+            chip,
+            file,
+            a_chip,
+            b_chip,
+            repeats,
+            trace,
+            spi_hz,
+        } => {
+            use aarnn_an231::pika::pins;
+            let (stream, _) = load(&file)?;
+            let a = chip_image(&stream, a_chip)?;
+            let b = chip_image(&stream, b_chip)?;
+            let mut state = BoardState::load(&state_file)
+                .map_err(|e| format!("{}: {e}", state_file.display()))?;
+            let original = state.image(chip).map_err(|e| e.to_string())?;
+            let board = aarnn_an231::pika::PikaBoard::open(spi_hz).map_err(|e| e.to_string())?;
+            let pin = pins::IO5.get(chip).ok_or("chip out of range")?.0;
+            println!("target,stream_bytes,transfer_us,settle_us,final_hz");
+            let mut outcome = Ok(());
+            for i in 0..repeats * 2 {
+                let target = if i % 2 == 0 { &b } else { &a };
+                let Some(plan) = state.plan(chip, target).map_err(|e| e.to_string())? else {
+                    continue;
+                };
+                let start = std::time::Instant::now();
+                board
+                    .write_stream_raw(&plan.stream)
+                    .map_err(|e| e.to_string())?;
+                let transfer_us = start.elapsed().as_micros();
+                // One continuous burst straight after the frame (~5 ms).
+                let (burst, burst_d) = board.gpio.sample(70_000);
+                let dt = burst_d.as_secs_f64() / burst.len() as f64;
+                let status = board.status();
+                if !(status.err_b && status.activate) {
+                    outcome = Err(format!("update rejected at {spi_hz} Hz: {status:?}"));
+                    break;
+                }
+                state.commit(&plan).map_err(|e| e.to_string())?;
+                // Settled frequency from separately timed chunks afterwards.
+                let final_hz = board
+                    .measure_io5(20, 20_000, 3)
+                    .iter()
+                    .find(|e| e.pin == pin)
+                    .ok_or("pin")?
+                    .freq_hz;
+                // Debounced rising edges in the burst; the first period that
+                // matches the final frequency (within 3 %) marks the change.
+                let mask = 1u32 << pin;
+                let mut rises = Vec::new();
+                let mut stable = burst[0] & mask != 0;
+                let mut cand = stable;
+                let mut run = 0usize;
+                for (k, w) in burst.iter().enumerate() {
+                    let level = w & mask != 0;
+                    if level == cand {
+                        run += 1;
+                    } else {
+                        cand = level;
+                        run = 1;
+                    }
+                    if cand != stable && run >= 3 {
+                        stable = cand;
+                        if stable {
+                            rises.push(k);
+                        }
+                    }
+                }
+                let period_hz = |w: &[usize]| 1.0 / ((w[1] - w[0]) as f64 * dt);
+                let effect_s = rises
+                    .windows(2)
+                    .find(|w| (period_hz(w) - final_hz).abs() <= 0.03 * final_hz)
+                    .map(|w| w[0] as f64 * dt);
+                if trace && i == 0 {
+                    for w in rises.windows(2).take(12) {
+                        eprintln!(
+                            "rise at {:7.1} us after the frame, period -> {:9.0} Hz",
+                            w[0] as f64 * dt * 1e6,
+                            period_hz(w)
+                        );
+                    }
+                }
+                let settle_s = transfer_us as f64 / 1e6 + effect_s.unwrap_or(f64::NAN);
+                println!(
+                    "{},{},{transfer_us},{:.0},{final_hz:.0}",
+                    if i % 2 == 0 { "b" } else { "a" },
+                    plan.stream.len(),
+                    settle_s * 1e6
+                );
+            }
+            if let Some(plan) = state.plan(chip, &original).map_err(|e| e.to_string())? {
+                let status = board
+                    .write_stream(&plan.stream)
+                    .map_err(|e| e.to_string())?;
+                if status.err_b && status.activate {
+                    state.commit(&plan).map_err(|e| e.to_string())?;
+                }
+            }
+            state.save(&state_file).map_err(|e| e.to_string())?;
+            outcome?;
         }
         #[cfg(all(feature = "pika", target_os = "linux"))]
         Command::Sweep {
