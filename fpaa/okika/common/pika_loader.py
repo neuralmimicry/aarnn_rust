@@ -155,14 +155,24 @@ def _program_bytes(data: List[int], spi_hz: int) -> None:
             print("warning: ERR_B is still low after dummy clocks; check ACLK and board wiring", file=sys.stderr)
 
         spi.xfer2(data)
+        # ACTIVATE rises once every chip has its configuration; auto-null
+        # takes about 55 ms at 16 MHz ACLK.
+        time.sleep(0.10)
         activate = GPIO.input(PINS["FPAA_ACTIVATE"])
         err_b = GPIO.input(PINS["FPAA_ERR_B"])
         cfgflg_b = GPIO.input(PINS["FPAA_CFGFLG_B"])
         print(f"programmed {len(data)} bytes")
         print(f"ACTIVATE={activate} ERR_B={err_b} CFGFLG_B={cfgflg_b}")
+        if not (activate and err_b):
+            raise SystemExit(
+                "configuration not accepted (ACTIVATE and ERR_B must both be high); runtime state left unchanged"
+            )
     finally:
+        GPIO.output(PINS["FPAA_CE0"], 1)
         spi.close()
-        GPIO.cleanup()
+        # No GPIO.cleanup(): released pins stop the 16 MHz ACLK (10k pull-down
+        # on the oscillator enable) and put the FPAAs back into reset (GPIO26
+        # floating holds them in reset on the Pi.Ka), losing the configuration.
 
 
 def _runtime_state_path(manifest_path: Path) -> Path:
@@ -188,27 +198,12 @@ def _write_runtime_state(manifest_path: Path, manifest: Dict[str, Any], ahf_path
     state_path = _runtime_state_path(manifest_path)
     transport_id = "pihat_gpio_spi"
     existing = _load_runtime_state(state_path)
-    existing_transport = str(existing.get("transport", "")).strip()
-    existing_loaded = existing.get("loaded_kernels", [])
-    if not isinstance(existing_loaded, list):
-        existing_loaded = []
+    if existing.get("loaded_kernels"):
+        # A primary configuration resets every FPAA on the Pi.Ka (RESET_B and
+        # ACTIVATE are shared), so earlier kernels are gone: the .ahf must
+        # carry every chip's frame, and it replaces the record.
+        print("note: replacing earlier loaded-kernel records (programming resets all four FPAAs)", file=sys.stderr)
     merged_loaded: List[Dict[str, Any]] = []
-
-    # Keep previously programmed kernels when they came from the same transport record.
-    if existing_transport and existing_transport != transport_id and existing_loaded:
-        print(
-            "warning: runtime-state transport changed; replacing previous loaded-kernel records",
-            file=sys.stderr,
-        )
-    else:
-        for entry in existing_loaded:
-            if not isinstance(entry, dict):
-                continue
-            kernel_id = str(entry.get("kernel_id", "")).strip()
-            if not kernel_id or kernel_id == manifest["id"]:
-                continue
-            merged_loaded.append(entry)
-
     merged_loaded.append(
         {
             "kernel_id": manifest["id"],

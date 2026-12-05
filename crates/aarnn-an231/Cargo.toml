@@ -1,0 +1,28 @@
+# SPDX-FileCopyrightText: masterkiga
+# SPDX-License-Identifier: MIT
+#
+# Licensed under the MIT License. See LICENSE in the project root.
+[package]
+name = "aarnn-an231"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+publish = false
+description = "AN231E04 FPAA configuration streams (.ahf), per-chip memory images, minimal reconfiguration diffs, and Okika Pi.Ka board control from a Raspberry Pi"
+
+[features]
+default = []
+# Raspberry Pi access to an Okika Pi.Ka HAT: spidev with SPI_NO_CS and the
+# BCM2711 GPIO block through /dev/gpiomem. Linux only.
+pika = ["dep:libc"]
+
+[dependencies]
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+thiserror = "2.0"
+clap = { version = "4.6", features = ["derive"] }
+libc = { version = "0.2", optional = true }
+
+[[bin]]
+name = "pika"
+path = "src/bin/pika.rs"

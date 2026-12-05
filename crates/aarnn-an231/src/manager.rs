@@ -1,0 +1,152 @@
+// SPDX-FileCopyrightText: masterkiga
+// SPDX-License-Identifier: MIT
+//
+// Licensed under the MIT License. See LICENSE in the project root.
+//! What each chip holds now, and the update frame that moves it to a target.
+//!
+//! The Pi.Ka has no readback (MISO is not connected), so the host is the
+//! only record of a chip's configuration. `BoardState` is that record: it is
+//! created from the primary stream that configured the board, changed only
+//! after an update was sent and confirmed (ERR_B and ACTIVATE still high),
+//! and persisted so later processes plan against the real contents.
+
+use std::path::Path;
+
+use crate::config::{Block, ConfigError, ConfigStream, Control, Frame, Header};
+use crate::image::{ConfigImage, encoded_len};
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChipState {
+    pub addr: u8,
+    /// The chip's configuration as minimal blocks (compact to persist).
+    pub blocks: Vec<Block>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BoardState {
+    pub schema_version: u32,
+    pub chips: Vec<ChipState>,
+    /// FNV-1a of the primary stream the board was configured with.
+    pub primary_fingerprint: String,
+    pub updates_applied: u64,
+}
+
+/// A planned change for one chip.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpdatePlan {
+    pub chip: usize,
+    pub frame: Frame,
+    pub stream: Vec<u8>,
+    pub changed_bytes: usize,
+}
+
+impl BoardState {
+    pub fn from_primary(stream: &ConfigStream, raw: &[u8]) -> Result<Self, ConfigError> {
+        let chips = stream
+            .frames
+            .iter()
+            .map(|frame| {
+                let addr = match frame.header {
+                    Header::Primary { addr1, .. } => addr1,
+                    Header::Update { addr } => addr,
+                };
+                Ok(ChipState {
+                    addr,
+                    blocks: ConfigImage::from_frame(frame)?.to_blocks(),
+                })
+            })
+            .collect::<Result<_, ConfigError>>()?;
+        Ok(Self {
+            schema_version: 1,
+            chips,
+            primary_fingerprint: fingerprint(raw),
+            updates_applied: 0,
+        })
+    }
+
+    pub fn image(&self, chip: usize) -> Result<ConfigImage, ConfigError> {
+        let mut image = ConfigImage::default();
+        image.apply_blocks(&self.chips[chip].blocks)?;
+        Ok(image)
+    }
+
+    /// The smallest update frame that makes `chip` hold `target`, or None if
+    /// it already does. The frame ends with END_EXECUTE so the new values go
+    /// live together when the frame completes.
+    pub fn plan(
+        &self,
+        chip: usize,
+        target: &ConfigImage,
+    ) -> Result<Option<UpdatePlan>, ConfigError> {
+        let current = self.image(chip)?;
+        let blocks = current.diff(target);
+        if blocks.is_empty() {
+            return Ok(None);
+        }
+        let changed_bytes = current
+            .changes(target)
+            .iter()
+            .filter(|(_, _, _, new)| new.is_some())
+            .count();
+        let frame = Frame {
+            header: Header::Update {
+                addr: self.chips[chip].addr,
+            },
+            control: Control(Control::END_EXECUTE),
+            blocks,
+        };
+        let stream = frame.to_update_stream()?;
+        Ok(Some(UpdatePlan {
+            chip,
+            frame,
+            stream,
+            changed_bytes,
+        }))
+    }
+
+    /// Record a plan the board accepted.
+    pub fn commit(&mut self, plan: &UpdatePlan) -> Result<(), ConfigError> {
+        let mut image = self.image(plan.chip)?;
+        image.apply_blocks(&plan.frame.blocks)?;
+        self.chips[plan.chip].blocks = image.to_blocks();
+        self.updates_applied += 1;
+        Ok(())
+    }
+
+    pub fn load(path: &Path) -> std::io::Result<Self> {
+        let text = std::fs::read_to_string(path)?;
+        serde_json::from_str(&text).map_err(std::io::Error::other)
+    }
+
+    /// Atomic write (temporary file, then rename).
+    pub fn save(&self, path: &Path) -> std::io::Result<()> {
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        let tmp = path.with_extension("json.tmp");
+        std::fs::write(
+            &tmp,
+            serde_json::to_string_pretty(self).map_err(std::io::Error::other)?,
+        )?;
+        std::fs::rename(tmp, path)
+    }
+
+    /// Stream bytes a full primary reconfiguration of every chip would take.
+    pub fn primary_bytes(&self) -> usize {
+        self.chips
+            .iter()
+            .map(|c| 7 + encoded_len(&c.blocks) + 1)
+            .sum::<usize>()
+            + 5
+    }
+}
+
+pub fn fingerprint(raw: &[u8]) -> String {
+    let mut h: u64 = 0xCBF2_9CE4_8422_2325;
+    for &b in raw {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0100_0000_01B3);
+    }
+    format!("fnv1a64:{h:016x}:{}", raw.len())
+}
