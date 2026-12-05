@@ -73,6 +73,19 @@ Edit [`config/synapses.toml`](config/synapses.toml). The router uses `synapse_id
 
 For local consumers you may optionally set `kernel = "..."` (for example `synaptic_filter`, `short_term_plasticity`, `active_dendrite`, `morphology_transmission`) to select the software fallback kernel used when FPAA is unavailable.
 
+## Real Pi.Ka hardware
+
+- Set `hardware.pika_cli = "/usr/local/bin/pika"` (the tool from `crates/aarnn-an231`,
+  built with `--features pika`). FPAA detection then reads the Pi.Ka status pins
+  (`pika status`: RESET_B, ERR_B and ACTIVATE all high means the chips are configured
+  and clocked), and `configure_fpaas` runs `pika program` with one `.ahf` holding every
+  chip's frame (programming resets all four FPAAs). Without `pika_cli` the bridge keeps
+  its spidev probe, which only proves the device node exists.
+- **The bridge never drives an FPAA IO5 line** (`FPAAn_IO5P/N`). On the Pi.Ka those pads
+  are FPAA outputs in Okika's designs, so pulsing them from the Pi is bus contention;
+  such stimuli run the software kernel instead. If a loaded configuration makes an IO5
+  pad an input cell, list it in `hardware.fpaa_input_lines` to allow pulses.
+
 ## Hardware integration points
 
 - `src/hardware/gpio.rs`: GPIO abstraction

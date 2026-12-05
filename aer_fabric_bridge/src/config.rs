@@ -126,6 +126,16 @@ pub struct NodeHardwareConfig {
     pub fpaa_probe_hex: String,
     #[serde(default)]
     pub force_software_fallback: bool,
+    /// FPAA IO5 lines the loaded configuration makes INPUT cells, so the
+    /// bridge may pulse them. Every other FPAA IO5 line is an FPAA output
+    /// and is never driven (contention).
+    #[serde(default)]
+    pub fpaa_input_lines: Vec<String>,
+    /// Path of the `pika` tool (crates/aarnn-an231, built with feature
+    /// `pika`). When set, FPAA detection reads the Pi.Ka status pins with
+    /// `pika status` and `configure_fpaas` runs `pika program`.
+    #[serde(default)]
+    pub pika_cli: Option<String>,
 }
 
 fn default_hat_type() -> String {
@@ -181,6 +191,8 @@ impl Default for NodeHardwareConfig {
             spi_mode: default_spi_mode(),
             fpaa_probe_hex: default_fpaa_probe_hex(),
             force_software_fallback: false,
+            fpaa_input_lines: Vec::new(),
+            pika_cli: None,
         }
     }
 }

@@ -71,12 +71,16 @@ pub async fn run_bridge(bundle: ConfigBundle) -> anyhow::Result<()> {
 
     let gpio = build_gpio_backend(&bundle.node.hardware, &bundle.fpaa_mapping, &capture_lines)?;
     let spi = build_spi_backend(&bundle.node.hardware)?;
-    let pika = Arc::new(PikaHat::new(
-        bundle.node.hardware.fpaa_count,
-        Arc::clone(&gpio),
-        spi,
-        bundle.node.hardware.force_software_fallback,
-    ));
+    let pika = Arc::new(
+        PikaHat::new(
+            bundle.node.hardware.fpaa_count,
+            Arc::clone(&gpio),
+            spi,
+            bundle.node.hardware.force_software_fallback,
+        )
+        .with_fpaa_input_lines(bundle.node.hardware.fpaa_input_lines.clone())
+        .with_pika_cli(bundle.node.hardware.pika_cli.clone()),
+    );
     let fpaa_available = pika.detect_fpaa().await;
     if fpaa_available {
         info!("FPAA detection complete: hardware route active");
@@ -275,7 +279,10 @@ pub async fn run_bridge(bundle: ConfigBundle) -> anyhow::Result<()> {
     );
     wait_for_shutdown(shutdown_rx).await;
     let _ = shutdown_tx.send(true);
-    info!(pid = std::process::id(), "service lifecycle: aer_fabric_bridge stopped");
+    info!(
+        pid = std::process::id(),
+        "service lifecycle: aer_fabric_bridge stopped"
+    );
     Ok(())
 }
 
