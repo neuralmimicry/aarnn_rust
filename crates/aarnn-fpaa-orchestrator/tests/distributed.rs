@@ -102,6 +102,7 @@ impl Api {
         Self {
             http: reqwest::blocking::Client::builder()
                 .timeout(Duration::from_secs(10))
+                .pool_max_idle_per_host(0)
                 .build()
                 .unwrap(),
             base: gw.url(),

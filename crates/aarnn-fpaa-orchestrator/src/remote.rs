@@ -358,6 +358,10 @@ fn http_client(connect_timeout: Duration) -> Result<reqwest::blocking::Client, B
     reqwest::blocking::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(connect_timeout)
+        // A fresh connection per request: a pooled keep-alive connection the
+        // gateway has just closed fails a write ambiguously (IncompleteMessage),
+        // and writes are never re-sent blind. Writes are rare and LAN-local.
+        .pool_max_idle_per_host(0)
         .build()
         .map_err(|e| BoardError::Unreachable(format!("http client: {e}")))
 }
