@@ -225,7 +225,9 @@ pub enum Role {
     /// Capacitor array `i` (bank A byte `i`), code = value in units.
     Capacitor(u8),
     /// Bank B byte 0. Bits 0-1 select the CAB clock (00 Clock0, 01 Clock1,
-    /// 10 Clock2); the other bits are fixed per layout.
+    /// 10 Clock2); the other bits are fixed per layout. 0C -> 0D measured on
+    /// crowpi2 (5 Dec 2026): OscillatorTriSqr 80.4 -> 309.5 kHz, Clock1 being
+    /// 4x Clock0.
     Clock,
     /// Selects the source of input `slot` (see [`SOURCE_CODES`]).
     Input(u8),
@@ -737,6 +739,13 @@ pub const IO5P_SELECT: (u8, u8) = (0x01, 14);
 /// internal clocks, comparator/ADC outputs and a transfer-done flag). Seen:
 /// 1 (`4osc_comp` IO5P), 0xA (`4osc_dig` IO5P; IO5N of chips 1-3), 0xD
 /// (`4osc_dig` FPAA0 IO5N, measured at Clock3's 250 kHz).
+///
+/// Measured on crowpi2 (5 Dec 2026): FPAA1 bank 01 byte 13 EA -> ED moved
+/// its IO5N from Clock0 (149 kHz) to Clock3 (244 kHz) with IO5P unchanged;
+/// byte 14 AA -> A1 made IO5P static (no comparator in that design) with
+/// IO5N unchanged; and the dual-input comparator of the
+/// GainBilinearComparator layout in CAB1 reached IO5P through code 1. Codes
+/// 2-4, B, C, E, F are inferred from the pattern, not seen.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum DigitalSignal {
     Comparator(u8),
@@ -1009,6 +1018,49 @@ impl BandPassBiquad {
     }
 }
 
+/// OscillatorTriSqr (Okika `4osc_sq`): an integrator ramps between two
+/// comparator thresholds, up through capacitor A6 and down through A7, into
+/// the integrating capacitor A4 + A5. Fitted on crowpi2 (5 Dec 2026, FPAA0,
+/// 44 single-byte sweeps of A4-A7, `tests/data/sweeps/trisqr_*`):
+///
+/// ```text
+/// T = K (C4 + C5) (1/C6 + 1/C7) / f_clk + L / f_clk     K = 1.50, L = 1.96
+/// duty (IO5P high) = (1/C7) / (1/C6 + 1/C7)
+/// ```
+///
+/// i.e. each ramp lasts K C_int / (C_in f_clk): the switched-capacitor
+/// integrator law, with about two clock periods of comparator latency per
+/// period. Sweeping C4/C5 the period fits within 0.33 % mean, 1.2 % max;
+/// the duty within 0.003 at every point. Ramps of a few clocks (C6 or C7
+/// large) are quantised by the clock and fit worse (up to 21 %).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TriSqrOscillator {
+    pub caps: [u8; 8],
+}
+
+impl TriSqrOscillator {
+    pub const K: f64 = 1.50;
+    pub const LATENCY_CLOCKS: f64 = 1.96;
+
+    pub fn period_s(&self, f_clk: f64) -> Option<f64> {
+        let c = self.caps.map(f64::from);
+        if c[6] == 0.0 || c[7] == 0.0 {
+            return None;
+        }
+        Some((Self::K * (c[4] + c[5]) * (1.0 / c[6] + 1.0 / c[7]) + Self::LATENCY_CLOCKS) / f_clk)
+    }
+
+    pub fn predict_hz(&self, f_clk: f64) -> Option<f64> {
+        self.period_s(f_clk).map(|t| 1.0 / t)
+    }
+
+    /// Fraction of the period IO5P is high (the A7 ramp).
+    pub fn duty(&self) -> Option<f64> {
+        let (c6, c7) = (f64::from(self.caps[6]), f64::from(self.caps[7]));
+        (c6 > 0.0 && c7 > 0.0).then(|| (1.0 / c7) / (1.0 / c6 + 1.0 / c7))
+    }
+}
+
 /// PeriodicWave: the 256-byte LUT (banks 10-17) played by a counter, scaled
 /// by one output capacitor. Generated `ot_setWaveformTable`:
 /// `Cout = AdjustCap(254 / max|v|)`, `lut[i] = AdjustCap(128 + v[i] Cout / 2)`.
@@ -1139,7 +1191,7 @@ impl CabLayout {
                 true,
                 false,
                 false,
-                Confidence::Hypothesis,
+                Confidence::Inferred,
             ),
             Self::FilterBiquad => r(
                 &["FilterBiquad"],
@@ -1381,6 +1433,14 @@ pub fn primary_stream(chips: &[ConfigImage]) -> Result<crate::config::ConfigStre
 /// duty measures the chain's output amplitude (`peak / threshold =
 /// 1 / cos(pi duty)`); changing only the filter's capacitors changes that
 /// amplitude by the filter's magnitude ratio.
+///
+/// On crowpi2 (5 Dec 2026) this was configured on FPAA0 one byte at a time
+/// from `4osc_comp` (114 updates, every one accepted) but the finished chain
+/// gave no comparator crossings at any gain or threshold, so the signal path
+/// is not established: most likely the filter input (bank B byte 6, a
+/// hypothesis) does not read an oscillator in CAB4 the way it read the
+/// sonar's GainInv, or the comparator's reference needs the sonar's Voltage
+/// CAM. Treat this as an unverified composition.
 pub fn bilinear_probe(
     base: &ConfigImage,
     filter: BilinearFilter,

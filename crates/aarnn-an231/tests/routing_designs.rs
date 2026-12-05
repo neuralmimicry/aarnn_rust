@@ -419,3 +419,59 @@ fn composer_rebuilds_public_designs_and_flags_new_placements() {
         "CAB3's band pass reads an empty CAB2"
     );
 }
+
+#[test]
+fn trisqr_integrator_law_fits_the_hardware_sweeps() {
+    use aarnn_an231::routing::TriSqrOscillator;
+    let base = cab(&chips("okika_4osc_sq.ahf")[0], 1).caps();
+    let (mut duty_max, mut cint_errs) = (0.0f64, Vec::new());
+    for byte in 4..=7usize {
+        let csv = data(&format!("sweeps/trisqr_fpaa0_b03_byte{byte}.csv"));
+        for line in csv.lines().skip(1) {
+            let v: Vec<f64> = line.split(',').map(|x| x.parse().unwrap()).collect();
+            let mut caps = base;
+            caps[byte] = v[0] as u8;
+            let osc = TriSqrOscillator { caps };
+            duty_max = duty_max.max((osc.duty().unwrap() - v[2]).abs());
+            if byte <= 5 {
+                cint_errs.push((osc.predict_hz(4e6).unwrap() / v[1] - 1.0).abs());
+            }
+        }
+    }
+    assert!(duty_max < 0.005, "duty {duty_max}");
+    let mean = cint_errs.iter().sum::<f64>() / cint_errs.len() as f64;
+    let max = cint_errs.iter().cloned().fold(0.0, f64::max);
+    assert!(mean < 0.005 && max < 0.015, "mean {mean} max {max}");
+}
+
+#[test]
+fn hardware_runs_kept_the_neighbouring_circuits_running() {
+    // Building an oscillator into CAB4 next to 4osc's CAB1 oscillator, one
+    // byte at a time: CAB1 stayed at 80.18 kHz (readings that dip together on
+    // every chip are measurement artefacts; take the median).
+    let two = data("sweeps/two_osc_fpaa0.csv");
+    let mut hz: Vec<f64> = two
+        .lines()
+        .skip(1)
+        .map(|l| l.split(',').nth(5).unwrap().parse().unwrap())
+        .collect();
+    assert_eq!(hz.len(), 38);
+    hz.sort_by(f64::total_cmp);
+    assert!((hz[19] / 80_180.0 - 1.0).abs() < 0.001);
+    // Building band passes into CAB2 and CAB3 next to 4osc_comp's comparator
+    // (CAB1) and oscillator (CAB4): the comparator kept 80.1 kHz, duty 0.33.
+    let chain = data("sweeps/probe_chain_fpaa0.csv");
+    let rows: Vec<Vec<String>> = chain
+        .lines()
+        .skip(1)
+        .map(|l| l.split(',').map(String::from).collect())
+        .collect();
+    assert_eq!(rows.len(), 114);
+    for r in &rows[..70] {
+        assert!(r[1] == "05" || r[1] == "06" || r[1] == "07" || r[1] == "08");
+        let (f, h): (f64, f64) = (r[5].parse().unwrap(), r[6].parse().unwrap());
+        assert!((f / 80_130.0 - 1.0).abs() < 0.02 && (h - 0.33).abs() < 0.02);
+    }
+    // The finished probe: no crossings (the negative result in routing.md).
+    assert_eq!(rows[113][5], "0.0");
+}

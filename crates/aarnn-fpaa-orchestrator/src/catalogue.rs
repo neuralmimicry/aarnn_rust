@@ -176,7 +176,7 @@ const BLOCKER: &str = "no verified bitstream: of the routing, only layouts and i
 fn unavailable_reason(id: KernelId) -> String {
     let specific = match id {
         KernelId::SynapticFilter => {
-            "the AMPA/NMDA/GABA branches map to FilterBilinear low-pass sections (caps bank A 7/5/6, vendor formula, codes reproduced exactly), but the bilinear layout is known only paired with GainInv and a dual-input comparator, its output never reaches IO5 in a public design, no public design feeds it from an on-chip source (PeriodicWave/LUT to filter input code unseen), and the weighted summing node (SumFilter/SumInv layouts) is unseen"
+            "the AMPA/NMDA/GABA branches map to FilterBilinear low-pass sections (caps bank A 7/5/6, vendor formula, codes reproduced exactly), but the bilinear layout is known only paired with GainInv and a dual-input comparator; a probe built from public bytes (CAB4 oscillator -> filter -> two band passes -> comparator -> IO5P) was configured on crowpi2 on 5 Dec 2026 and carried no signal, so the filter-input and comparator-reference bytes are unresolved; no public design feeds the filter from the LUT, and the weighted summing node (SumFilter/SumInv layouts) is unseen"
         }
         KernelId::ShortTermPlasticity => {
             "needs two leaky integrators (FilterBilinear decoded, unmeasured) and a u*x multiplier: no public design contains a Multiplier layout, and the presynaptic pulse input has no path"
