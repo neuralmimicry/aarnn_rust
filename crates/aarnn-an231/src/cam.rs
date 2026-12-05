@@ -41,6 +41,49 @@ pub const PIKA_ACLK_HZ: f64 = 16_000_000.0;
 pub const CLOCK0_BANK: u8 = 0x00;
 pub const CLOCK0_BYTE: u8 = 7;
 
+/// System prescaler ahead of Clock0: bank 00 byte 9 divides ACLK by 2 x its
+/// value (0 = no division). Mapped on hardware 5 Dec 2026: 01/02/03/04/07/
+/// 0F/1F/FF gave 40.0k/19.97k/13.36k/10.02k/5.73k/2.67k/1.29k/156.6 Hz from
+/// Okika's 80.18 kHz oscillator. Writes must use WRITE_DATA_CLK, and every
+/// clock derived from this prescaler on the chip moves with it.
+pub const SYS_PRESCALER_BYTE: u8 = 9;
+
+pub fn sys_divisor(code: u8) -> f64 {
+    if code == 0 {
+        1.0
+    } else {
+        2.0 * f64::from(code)
+    }
+}
+
+/// CAB clock from the system prescaler and Clock0 codes.
+pub fn cab_clock_hz(aclk_hz: f64, sys_code: u8, clock0_code: u8) -> f64 {
+    aclk_hz / (sys_divisor(sys_code) * 2.0 * f64::from(clock0_code.max(1)))
+}
+
+/// (prescaler code, Clock0 code) putting `target_hz` near the oscillator's
+/// accurate ratio (2 pi f / f_cab about 0.12). The prescaler stays off
+/// whenever Clock0 alone can reach the clock, as in Okika's designs.
+pub fn choose_clocks(target_hz: f64, aclk_hz: f64) -> (u8, u8) {
+    let want = std::f64::consts::TAU * target_hz / 0.12;
+    let mut best = (0u8, 1u8);
+    let mut best_err = f64::INFINITY;
+    for sys in 0u8..=255 {
+        for c0 in 1u8..=255 {
+            let err = (cab_clock_hz(aclk_hz, sys, c0) / want).ln().abs();
+            // Prefer no prescaler, then the smaller prescaler, on near-ties.
+            if err + 1e-3 < best_err || (err < best_err && sys <= best.0) {
+                best = (sys, c0);
+                best_err = err;
+            }
+        }
+        if sys == 0 && best_err < 0.02 {
+            break;
+        }
+    }
+    best
+}
+
 /// CAB clock produced by a Clock0 code.
 pub fn clock0_hz(aclk_hz: f64, code: u8) -> f64 {
     aclk_hz / (2.0 * f64::from(code.max(1)))
@@ -397,6 +440,27 @@ mod tests {
             Comparator { c0: 0xFC, c1: 0xBD }.block(1).unwrap().bank,
             0x03
         );
+    }
+
+    #[test]
+    fn prescaler_reaches_biological_rhythms() {
+        assert_eq!(
+            choose_clocks(80_000.0, PIKA_ACLK_HZ),
+            (0, 2),
+            "Okika's 80 kHz: no prescaler, ACLK/4"
+        );
+        assert_eq!(cab_clock_hz(PIKA_ACLK_HZ, 0, 2), DEFAULT_CAB_CLOCK_HZ);
+        assert_eq!(cab_clock_hz(PIKA_ACLK_HZ, 1, 2), DEFAULT_CAB_CLOCK_HZ / 2.0);
+        for target in [1.0, 6.0, 10.0, 40.0, 100.0, 1_000.0] {
+            let (sys, c0) = choose_clocks(target, PIKA_ACLK_HZ);
+            let f_cab = cab_clock_hz(PIKA_ACLK_HZ, sys, c0);
+            let osc = SineOscillator::synthesize(target, f_cab).unwrap();
+            let err = (osc.predict_hz(f_cab) - target).abs() / target;
+            assert!(
+                err < 0.005,
+                "{target} Hz: clocks ({sys},{c0}) f_cab {f_cab:.1}, {osc:?}"
+            );
+        }
     }
 
     #[test]

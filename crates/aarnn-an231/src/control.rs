@@ -12,8 +12,8 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::cam::{
-    CLOCK0_BANK, CLOCK0_BYTE, CamError, Comparator, PIKA_ACLK_HZ, SineOscillator, cab_bank_a,
-    choose_clock0_code, clock0_hz,
+    CLOCK0_BANK, CLOCK0_BYTE, CamError, Comparator, PIKA_ACLK_HZ, SYS_PRESCALER_BYTE,
+    SineOscillator, cab_bank_a, cab_clock_hz, choose_clocks,
 };
 use crate::config::{ConfigError, ConfigStream, Control};
 use crate::manager::{BoardState, UpdatePlan};
@@ -75,6 +75,14 @@ pub struct TunePass {
 /// eight periods of `expected_hz`.
 pub fn measure_chip(board: &PikaBoard, chip: usize, expected_hz: f64) -> Result<f64, ControlError> {
     let pin = pins::IO5.get(chip).ok_or(ControlError::NoChip(chip))?.0;
+    if expected_hz < 2_000.0 {
+        // Slow signals: ~2000 evenly spaced samples per period over about six
+        // periods (bounded memory, any frequency down to a fraction of a Hz).
+        let interval = Duration::from_secs_f64(1.0 / (expected_hz.max(0.1) * 2_000.0));
+        let (words, elapsed) = board.gpio.sample_spaced(12_000, interval);
+        let est = crate::measure::estimate(&words, elapsed.as_secs_f64(), &[pin], 3);
+        return Ok(est[0].freq_hz);
+    }
     let chunk = ((14.0e6 * 8.0 / expected_hz.max(1.0)) as usize).clamp(20_000, 2_000_000);
     let chunks = if chunk > 200_000 { 8 } else { 40 };
     Ok(board
@@ -112,18 +120,27 @@ pub fn tune_oscillator(
     if !looks {
         return Err(ControlError::NotOscillator { chip, cab, caps });
     }
-    let clock_code = allow_clock.then(|| choose_clock0_code(freq, PIKA_ACLK_HZ));
-    let current_code = current.get(CLOCK0_BANK, CLOCK0_BYTE).unwrap_or(2);
-    let f_cab = clock0_hz(PIKA_ACLK_HZ, clock_code.unwrap_or(current_code));
+    // (prescaler, Clock0) codes: chosen for the target when allowed,
+    // otherwise whatever the chip runs now (absent bytes are reset zeros,
+    // which for Clock0 Okika's designs never leave unset).
+    let clocks = allow_clock.then(|| choose_clocks(freq, PIKA_ACLK_HZ));
+    let current_clocks = (
+        current.get(CLOCK0_BANK, SYS_PRESCALER_BYTE).unwrap_or(0),
+        current.get(CLOCK0_BANK, CLOCK0_BYTE).unwrap_or(2),
+    );
+    let (sys_code, clock0_code) = clocks.unwrap_or(current_clocks);
+    let f_cab = cab_clock_hz(PIKA_ACLK_HZ, sys_code, clock0_code);
     let mut aim = freq;
     let mut out = Vec::new();
     for pass in 1..=passes.max(1) {
         let osc = SineOscillator::synthesize(aim, f_cab)?;
         let mut target = state.image(chip)?;
-        let clock_changes = match clock_code {
-            Some(code) => {
-                let changes = target.get(CLOCK0_BANK, CLOCK0_BYTE) != Some(code);
-                target.set(CLOCK0_BANK, CLOCK0_BYTE, code)?;
+        let clock_changes = match clocks {
+            Some((sys, c0)) => {
+                let changes = target.get(CLOCK0_BANK, CLOCK0_BYTE) != Some(c0)
+                    || target.get(CLOCK0_BANK, SYS_PRESCALER_BYTE).unwrap_or(0) != sys;
+                target.set(CLOCK0_BANK, CLOCK0_BYTE, c0)?;
+                target.set(CLOCK0_BANK, SYS_PRESCALER_BYTE, sys)?;
                 changes
             }
             None => false,

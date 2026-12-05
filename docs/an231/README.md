@@ -18,6 +18,7 @@ command-line front end.
 | Frequency measurement on the IO5 lines | About 14 MS/s GPIO sampling, median over separately timed chunks: repeatable to 0.03 %. |
 | Sine oscillator CAM | Decoded from hardware sweeps (see "Sine oscillator"); `pika osc` tunes it live, closed loop, 500 Hz-300 kHz within 0.3 %. |
 | Clock0 divider | Decoded: bank 00 byte 7 = divisor / 2 (write with WRITE_DATA_CLK). |
+| System prescaler | Decoded: bank 00 byte 9 divides ACLK by 2 x value (0 = none). With Clock0 the CAB clock spans 61 Hz-8 MHz, so one oscillator tunes live from 1 Hz to 400 kHz. |
 | Other CAMs (gain, filters, biquads, comparator, LUT) | Capacitor addresses are in Okika's generated FPAASonar code; parameter models still to be checked on hardware. |
 | Routing and IO-cell bits (banks 00-02) | Unknown. To be mapped by comparing tool exports, never by streaming guesses. |
 
@@ -192,6 +193,23 @@ hardware, with closed-loop correction:
 | 400 kHz | 400203 Hz (+0.05 %, CAB clock 4 MHz) |
 
 Each retune is a 15-19 byte update frame with no reset.
+
+With the system prescaler (bank 00 byte 9: ACLK / (2 x value), 0 = none; mapped from
+40.0 kHz at 01 down to 156.6 Hz at FF) `cam::choose_clocks` picks both clock codes, and
+`pika osc --allow-clock` reaches biological rhythms live and closed loop:
+
+| Target | Measured | CAB clock |
+| --- | --- | --- |
+| 1 kHz | +0.18 % | 52.3 kHz |
+| 100 Hz | +0.37 % | 5.24 kHz |
+| 40 Hz (gamma) | +0.31 % | 2.09 kHz |
+| 10 Hz (alpha) | -0.05 % | 524 Hz |
+| 6 Hz (theta) | -0.47 % | 314 Hz |
+| 1 Hz (delta) | +0.20 % | 62 Hz |
+
+Below 2 kHz the measurement takes about 2000 evenly spaced samples per period
+(`Gpio::sample_spaced`). Bank 00 byte 8 is another clock the oscillator needs: changing
+it from 05 stops the output (restore it to recover).
 
 ## Comparator (pulse width)
 

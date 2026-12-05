@@ -77,6 +77,12 @@ enum Command {
         chunk_len: usize,
         #[arg(long, default_value_t = 3)]
         debounce: usize,
+        /// Evenly spaced burst instead, one read every N microseconds (slow signals).
+        #[arg(long)]
+        interval_us: Option<f64>,
+        /// Words in a spaced burst.
+        #[arg(long, default_value_t = 12_000)]
+        stored: usize,
     },
     /// Retune the sine oscillator in CAB `cab` of `chip` to `freq` Hz with
     /// live updates, measuring and correcting (closed loop). The CAB must
@@ -401,9 +407,34 @@ fn run(cli: Cli) -> Result<(), String> {
             chunks,
             chunk_len,
             debounce,
+            interval_us,
+            stored,
         } => {
             use aarnn_an231::pika::pins;
             let board = aarnn_an231::pika::PikaBoard::open(1_000_000).map_err(|e| e.to_string())?;
+            if let Some(us) = interval_us {
+                let (words, elapsed) = board
+                    .gpio
+                    .sample_spaced(stored, std::time::Duration::from_secs_f64(us * 1e-6));
+                let pin_list: Vec<u8> = pins::IO5.iter().flat_map(|(p, n)| [*p, *n]).collect();
+                let est = aarnn_an231::measure::estimate(
+                    &words,
+                    elapsed.as_secs_f64(),
+                    &pin_list,
+                    debounce,
+                );
+                println!(
+                    "{stored} words {us} us apart in {:.3} ms",
+                    elapsed.as_secs_f64() * 1e3
+                );
+                for e in est {
+                    println!(
+                        "pin {:2}: {:9.1} Hz, {} rising, high {:.2}",
+                        e.pin, e.freq_hz, e.rising_edges, e.high_fraction
+                    );
+                }
+                return Ok(());
+            }
             let est = board.measure_io5(chunks, chunk_len, debounce);
             for (i, (p, n)) in pins::IO5.iter().enumerate() {
                 let ep = est.iter().find(|e| e.pin == *p).ok_or("pin")?;

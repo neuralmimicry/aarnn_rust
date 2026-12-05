@@ -176,6 +176,21 @@ impl Gpio {
         (out, start.elapsed())
     }
 
+    /// `n` words taken `interval` apart (spinning on the clock between
+    /// reads), for signals too slow for back-to-back sampling.
+    pub fn sample_spaced(&self, n: usize, interval: Duration) -> (Vec<u32>, Duration) {
+        let mut out = vec![0u32; n];
+        let start = Instant::now();
+        for (i, slot) in out.iter_mut().enumerate() {
+            let due = start + interval * i as u32;
+            while Instant::now() < due {
+                std::hint::spin_loop();
+            }
+            *slot = self.read_reg(GPLEV0);
+        }
+        (out, start.elapsed())
+    }
+
     /// `chunks` separately timed bursts of `chunk_len` reads (seconds each).
     pub fn sample_chunks(&self, chunks: usize, chunk_len: usize) -> Vec<(Vec<u32>, f64)> {
         (0..chunks)
