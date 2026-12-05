@@ -278,8 +278,8 @@ impl SineOscillator {
         Self::search(target_hz, f_cab, None, false, table, &[])
     }
 
-    /// `synthesize_cal`, never choosing a code set in `avoid` (sets the
-    /// chips rejected).
+    /// `synthesize_cal`, never choosing a coupling code (byte 3 or 6) used
+    /// by a code set in `avoid` (sets the chips rejected).
     pub fn synthesize_avoiding(
         target_hz: f64,
         f_cab: f64,
@@ -295,11 +295,13 @@ impl SineOscillator {
     /// so the result is as accurate whenever a balanced solution exists
     /// (always, below f_cab / 8).
     ///
-    /// It also stops after the first integrator row (largest integrators
-    /// first, which the full search's tie-breaks prefer anyway) that holds a
-    /// solution within 0.01 %, and remembers recent results per thread, so a
-    /// rhythm moving between setpoints costs microseconds after the first
-    /// visit.
+    /// It also stops after the first integrator row (scanning from the
+    /// largest integrators) that holds a solution within 0.01 %, and
+    /// remembers recent results per thread, so a rhythm moving between
+    /// setpoints costs microseconds after the first visit. The pick can
+    /// differ from the full search's (which prefers larger coupling codes
+    /// first); across 1604 targets on four clocks the extra error was at
+    /// most 0.005 %.
     pub fn synthesize_fast(target_hz: f64, f_cab: f64) -> Result<Self, CamError> {
         Self::synthesize_fast_cal(target_hz, f_cab, None, &[])
     }
@@ -386,7 +388,10 @@ impl SineOscillator {
                             c6 as u8,
                             amplitude_code(c6, 29.4),
                         ];
-                        if avoid.contains(&caps) {
+                        // Rejected code sets seen on the Pi.Ka shared their
+                        // coupling codes (all three at one clock had C3 = 87),
+                        // so avoid those codes, not only the exact set.
+                        if avoid.iter().any(|a| a[3] == caps[3] || a[6] == caps[6]) {
                             continue;
                         }
                         let osc = Self { caps };
@@ -801,6 +806,7 @@ mod tests {
         let best = SineOscillator::synthesize_cal(69.0, f_cab, None).unwrap();
         let other = SineOscillator::synthesize_avoiding(69.0, f_cab, None, &[best.caps]).unwrap();
         assert_ne!(other.caps, best.caps);
+        assert!(other.caps[3] != best.caps[3] && other.caps[6] != best.caps[6]);
         assert!(
             (other.predict_hz(f_cab) - 69.0).abs() / 69.0 < 0.0005,
             "{other:?}"

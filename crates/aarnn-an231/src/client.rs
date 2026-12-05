@@ -6,10 +6,13 @@
 //! programs that drive the FPAA without owning the board: AMES experiments
 //! and AARNN networks. Builds on every platform (no GPIO/SPI code).
 //!
-//! The connection is kept open across requests and re-opened once, with
-//! the request re-sent, when the service has closed it (it closes idle or
-//! long-held connections). Every operation the service offers is idempotent
-//! (set a frequency, set a band, measure), so a re-send is safe.
+//! The connection is kept open across requests. When the service had
+//! already closed it (it closes idle or long-held connections between
+//! requests), the request is re-sent once on a new connection: the closed
+//! connection never delivered it. A request that times out is NOT re-sent:
+//! the service may still be working on it (calibrate, program and heal are
+//! not idempotent), and the connection is dropped so a late reply is never
+//! read as the answer to the next request.
 //!
 //! The service listens on loopback with no authentication; reach a remote
 //! board through an SSH tunnel (`ssh -L 7979:127.0.0.1:7979 host`).
@@ -105,15 +108,19 @@ impl PikaClient {
         }
         let reply = match self.exchange(&line) {
             Ok(r) => r,
-            Err(_) => {
-                // The service closes idle or long-held connections: reopen
-                // once and re-send.
+            Err(e) if closed_before_reply(&e) => {
+                // The service had closed this connection: it never saw the
+                // request. Reopen once and re-send.
                 self.conn = None;
                 self.connect()?;
                 self.exchange(&line).map_err(|e| {
                     self.conn = None;
                     self.io(e)
                 })?
+            }
+            Err(e) => {
+                self.conn = None;
+                return Err(self.io(e));
             }
         };
         let value: Value =
@@ -176,6 +183,16 @@ impl PikaClient {
     }
 }
 
+/// The connection was closed by the service (EOF or reset) rather than the
+/// reply being late.
+fn closed_before_reply(e: &std::io::Error) -> bool {
+    use std::io::ErrorKind::*;
+    matches!(
+        e.kind(),
+        UnexpectedEof | ConnectionReset | ConnectionAborted | BrokenPipe | NotConnected
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -227,6 +244,35 @@ mod tests {
         }
         drop(client);
         assert_eq!(server.join().unwrap(), 4);
+    }
+
+    #[test]
+    fn a_request_that_times_out_is_not_sent_again() {
+        // The service reads the request but is still busy when the client
+        // gives up: the client must not send it a second time.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let server = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_millis(1500)))
+                .unwrap();
+            let mut reader = BufReader::new(stream);
+            let mut seen = 0;
+            let mut line = String::new();
+            while matches!(reader.read_line(&mut line), Ok(n) if n > 0) {
+                seen += 1;
+                line.clear();
+            }
+            seen
+        });
+        let mut client = PikaClient::new(&addr, Duration::from_millis(300));
+        assert!(matches!(
+            client.request(&json!({"op": "calibrate", "chip": 0})),
+            Err(ClientError::Io { .. })
+        ));
+        drop(client);
+        assert_eq!(server.join().unwrap(), 1);
     }
 
     #[test]

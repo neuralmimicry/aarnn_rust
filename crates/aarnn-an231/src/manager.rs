@@ -276,6 +276,25 @@ impl BoardState {
         true
     }
 
+    /// Change one byte of the record only (no hardware). For a record that
+    /// is `needs_heal`: the next heal programs whatever the record says, so
+    /// this decides what the chips will hold after it.
+    pub fn set_recorded(
+        &mut self,
+        chip: usize,
+        bank: u8,
+        byte: u8,
+        value: u8,
+    ) -> Result<(), ConfigError> {
+        let mut image = self.image(chip)?;
+        image.set(bank, byte, value)?;
+        self.chips
+            .get_mut(chip)
+            .ok_or(ConfigError::NoChip(chip))?
+            .blocks = image.to_blocks();
+        Ok(())
+    }
+
     /// Record a plan the board accepted.
     pub fn commit(&mut self, plan: &UpdatePlan) -> Result<(), ConfigError> {
         let mut image = self.image(plan.chip)?;

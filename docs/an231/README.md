@@ -279,7 +279,7 @@ On FPAA0 (CAB1), codes from 128 up are within about 0.5 % of nominal, except at 
 binary-weighted steps: the coupling arrays' upper half is 2.2 % low. Small integrator codes
 carry about +7 units of parasitic capacitance. With the table, open-loop held-out rhythms
 over the EEG bands (1-80 Hz, 20 targets) improved from a mean |error| of 0.50 % (max
-2.30 %) to 0.33 % (max 0.79 %); see docs/ames/gap-assessment.md.
+2.30 %) to 0.33-0.38 % (max 0.79-0.99 %) over two runs; see docs/ames/gap-assessment.md.
 
 ### An open hardware issue: stalled update frames
 
@@ -292,11 +292,26 @@ change on its own, so the root cause is unknown. The service recovers automatica
 
 1. The rejected update marks the record `needs_heal`.
 2. The service heals at once (about 130 ms).
-3. It records the code set as avoided for that chip, CAB and clock (`BoardState.avoided`).
-4. It retries once, and synthesis picks the next-best codes.
+3. It records the code set as avoided for that chip, CAB and clock (`BoardState.avoided`;
+   re-programming the same design keeps the list).
+4. It retries once. Synthesis then avoids the coupling codes (bytes 3 and 6) of every
+   rejected set at that clock: the three sets rejected at the 2564 Hz clock all had
+   C3 = 87, with different integrators.
 
 `status` reports the count as `auto_heals`. In 12 repetitions of the failing sequence, the
-two rejections were recovered and no request failed.
+two rejections were recovered and no request failed. Safeguards:
+- Heals keep their 30 s backoff whoever triggers them, because each heal resets all four
+  chips.
+- A heal whose replay of a chip's live changes is itself rejected resets that chip's record
+  to its primary configuration (`reverted_chips` in the heal report), so the record stays
+  true.
+- Every live write first checks that the chips are ready. Fast updates read the status pins
+  after several periods of the prescaled system clock, not a fixed 20 us.
+
+Operations that write many times (osc, duty, band, calibrate) save a copy of the record
+marked `needs_heal` before they start, so a crash part way heals instead of trusting a
+stale file. `measure` and `osc` refuse targets below 0.5 Hz: one measurement takes about
+six periods, during which the service answers no one.
 
 ### Measurement precision
 

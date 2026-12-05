@@ -54,10 +54,11 @@ The findings below describe 4 December. Since then (`crates/aarnn-an231`,
   | | Held-out open loop, mean / max error | Bands passing (2 % open, 0.2 % closed) |
   | --- | --- | --- |
   | Model only | 0.50 % / 2.30 % | 2 of 5 |
-  | With per-code capacitor calibration | 0.33 % / 0.79 % | 3 of 5 |
+  | With per-code capacitor calibration (two runs) | 0.33-0.38 % / 0.79-0.99 % | 3-4 of 5 |
 
-  Delta and theta miss only the 0.2 % closed-loop criterion, which sits below the
-  measurement's own repeatability at those rates (0.14-0.21 % s.d.). Updates take
+  The bands that fail miss only the 0.2 % closed-loop criterion, which sits
+  below the measurement's own repeatability at those rates (0.14-0.21 % s.d.).
+  The spread between the two calibrated runs is of the same size. Updates take
   53-107 us on the bus, and a local client sustains 885 per second.
   - Functional equivalence: rhythm *frequency* only.
   - Biological fidelity: not established. A sinusoid is not a spiking rhythm

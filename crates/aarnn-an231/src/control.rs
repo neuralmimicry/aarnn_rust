@@ -16,6 +16,7 @@ use crate::cam::{
     SineOscillator, band_clocks, cab_bank_a, cab_clock_hz, choose_clocks,
 };
 use crate::config::{ConfigError, ConfigStream, Control};
+use crate::image::ConfigImage;
 use crate::manager::{BoardState, UpdatePlan};
 use crate::pika::{ClockSource, PikaBoard, PikaError, Status, pins};
 
@@ -88,6 +89,13 @@ pub fn apply(
     if state.needs_heal {
         return Err(ControlError::NeedsHeal);
     }
+    // Never send into chips that are not ready (for example stuck mid-frame
+    // after an earlier update whose stall a status read missed).
+    let before = board.status();
+    if !ready(&before) {
+        state.needs_heal = true;
+        return Err(ControlError::Rejected(before));
+    }
     let status = match board.write_stream(&plan.stream) {
         Ok(s) => s,
         Err(e) => {
@@ -103,7 +111,11 @@ pub fn apply(
         );
         return Err(ControlError::Rejected(status));
     }
-    state.commit(plan)?;
+    if let Err(e) = state.commit(plan) {
+        // The chips took it but the record cannot say so.
+        state.needs_heal = true;
+        return Err(e.into());
+    }
     Ok(status)
 }
 
@@ -317,8 +329,18 @@ pub fn set_band(
     table: Option<&CapTable>,
 ) -> Result<BandReport, ControlError> {
     let (current, _) = current_oscillator(state, chip, cab)?;
-    let (sys, c0, f_cab) =
-        band_clocks(lo_hz, hi_hz, PIKA_ACLK_HZ).ok_or(ControlError::BandTooWide(lo_hz, hi_hz))?;
+    if !(lo_hz.is_finite() && hi_hz.is_finite() && lo_hz > 0.0 && hi_hz >= lo_hz) {
+        return Err(ControlError::Invalid(format!(
+            "band {lo_hz}..{hi_hz} Hz: need 0 < lo <= hi"
+        )));
+    }
+    // Leave room for the learned correction (up to 5 % either way), so a
+    // rhythm at the band's edge is not refused once a gain is learned;
+    // fall back to the exact band when the wider one needs two clocks.
+    let margin = 1.0 + f64::from(crate::manager::OSC_CORRECTION_LIMIT_PPM) * 1e-6;
+    let (sys, c0, f_cab) = band_clocks(lo_hz / margin, hi_hz * margin, PIKA_ACLK_HZ)
+        .or_else(|| band_clocks(lo_hz, hi_hz, PIKA_ACLK_HZ))
+        .ok_or(ControlError::BandTooWide(lo_hz, hi_hz))?;
     let clock_changed = current.get(CLOCK0_BANK, CLOCK0_BYTE) != Some(c0)
         || current.get(CLOCK0_BANK, SYS_PRESCALER_BYTE).unwrap_or(0) != sys;
     let centre = (lo_hz * hi_hz).sqrt();
@@ -412,15 +434,17 @@ pub fn set_rhythm(
     );
     let gain = state.osc_gain(chip, cab);
     let (lo, hi) = SineOscillator::range_hz(f_cab);
-    let aim = freq_hz / gain;
-    if !(lo..=hi).contains(&aim) || !freq_hz.is_finite() {
+    // A target the clock reaches is never refused: if only the corrected
+    // aim falls outside, aim at the edge (off by at most the correction).
+    if !(freq_hz.is_finite() && (lo..=hi).contains(&freq_hz)) {
         return Err(ControlError::OutOfBand {
             chip,
             freq: freq_hz,
-            lo: lo * gain,
-            hi: hi * gain,
+            lo,
+            hi,
         });
     }
+    let aim = (freq_hz / gain).clamp(lo, hi);
     let t = Instant::now();
     let avoid = state.avoided_caps(chip, cab, clocks);
     let osc = SineOscillator::synthesize_fast_cal(aim, f_cab, table, &avoid)?;
@@ -430,8 +454,17 @@ pub fn set_rhythm(
     let mut sent_bytes = 0;
     let mut write_us = 0.0;
     if let Some(plan) = state.plan(chip, &target)? {
+        let before = board.status();
+        if !ready(&before) {
+            state.needs_heal = true;
+            return Err(ControlError::Rejected(before));
+        }
+        // Read the pins after several periods of the chip's (possibly
+        // prescaled) system clock, at least 20 us.
+        let sys_period_s = crate::cam::sys_divisor(clocks.0) / PIKA_ACLK_HZ;
+        let settle = Duration::from_secs_f64((4.0 * sys_period_s).max(20e-6));
         let t = Instant::now();
-        let status = match board.write_stream_settle(&plan.stream, Duration::from_micros(20)) {
+        let status = match board.write_stream_settle(&plan.stream, settle) {
             Ok(s) => s,
             Err(e) => {
                 state.needs_heal = true;
@@ -448,7 +481,10 @@ pub fn set_rhythm(
             );
             return Err(ControlError::Rejected(status));
         }
-        state.commit(&plan)?;
+        if let Err(e) = state.commit(&plan) {
+            state.needs_heal = true;
+            return Err(e.into());
+        }
         sent_bytes = plan.stream.len();
     }
     Ok(RhythmReport {
@@ -625,8 +661,14 @@ pub fn calibrate_caps(
             }
             Ok(())
         })();
-        // Always put the byte back before anything else.
+        // Always put the byte back before anything else. If the chips
+        // rejected a write, the record is needs_heal and no write is
+        // possible: put the base code back into the record instead, so the
+        // heal restores it rather than the last swept code.
         let restored = set(state, b, base[bi]);
+        if state.needs_heal {
+            state.set_recorded(chip, bank, b, base[bi])?;
+        }
         swept?;
         restored?;
         let f1 = measure_chip(board, chip, nominal_hz)?;
@@ -686,10 +728,16 @@ pub fn calibrate_caps(
         ));
     }
     table.measured_points = points;
-    table.revision = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(1);
+    // Identity of the contents (keys the synthesis memo): a hash of every
+    // value, so two different tables never share a revision.
+    table.revision = table
+        .effective
+        .iter()
+        .flatten()
+        .fold(0xCBF2_9CE4_8422_2325u64, |h, v| {
+            (h ^ v.to_bits()).wrapping_mul(0x0100_0000_01B3)
+        })
+        .max(1);
     let report = CalibrationReport {
         chip,
         cab,
@@ -712,6 +760,10 @@ pub struct HealReport {
     pub restore_frames: usize,
     pub restore_bytes: usize,
     pub elapsed_ms: u128,
+    /// Chips whose recorded live changes the chips refused to take back;
+    /// their record was reset to the primary configuration.
+    #[serde(default)]
+    pub reverted_chips: Vec<usize>,
 }
 
 /// Re-program the primary stream recorded in `state`, then replay every live
@@ -726,28 +778,52 @@ pub fn heal(board: &PikaBoard, state: &mut BoardState) -> Result<HealReport, Con
     state.needs_heal = true;
     let start = Instant::now();
     let before = board.status();
-    let stream = ConfigStream::parse(&state.primary_stream)?;
-    board.program_primary(&stream.to_bytes()?, ClockSource::Local16MHz)?;
-    let plans = state.restore_plans()?;
-    let mut restore_bytes = 0;
-    for plan in &plans {
-        let status = board.write_stream(&plan.stream)?;
-        if !(status.err_b && status.activate) {
-            return Err(ControlError::Rejected(status));
+    let primary = ConfigStream::parse(&state.primary_stream)?;
+    let primary_bytes = primary.to_bytes()?;
+    let mut reverted_chips: Vec<usize> = Vec::new();
+    loop {
+        board.program_primary(&primary_bytes, ClockSource::Local16MHz)?;
+        let plans = state.restore_plans()?;
+        let mut restore_bytes = 0;
+        let mut rejected = None;
+        for plan in &plans {
+            let status = board.write_stream(&plan.stream)?;
+            if !(status.err_b && status.activate) {
+                rejected = Some((plan.chip, status));
+                break;
+            }
+            restore_bytes += plan.stream.len();
         }
-        restore_bytes += plan.stream.len();
+        match rejected {
+            // The chips will not take this chip's recorded live changes (see
+            // the update-stall issue in docs/an231): give them up so the
+            // record stays true (the chip keeps its primary configuration),
+            // and heal again.
+            Some((chip, status)) if !reverted_chips.contains(&chip) => {
+                eprintln!(
+                    "pika: heal: chip {chip} rejected its replay ({status:?}); reverting it to its primary configuration"
+                );
+                let frame = primary.frames.get(chip).ok_or(ControlError::NoChip(chip))?;
+                state.chips[chip].blocks = ConfigImage::from_frame(frame)?.to_blocks();
+                reverted_chips.push(chip);
+            }
+            Some((_, status)) => return Err(ControlError::Rejected(status)),
+            None => {
+                let after = board.status();
+                if !ready(&after) {
+                    return Err(ControlError::Rejected(after));
+                }
+                state.needs_heal = false;
+                return Ok(HealReport {
+                    before,
+                    after,
+                    primary_bytes: state.primary_stream.len(),
+                    restore_frames: plans.len(),
+                    restore_bytes,
+                    elapsed_ms: start.elapsed().as_millis(),
+                    reverted_chips,
+                });
+            }
+        }
     }
-    let after = board.status();
-    if !ready(&after) {
-        return Err(ControlError::Rejected(after));
-    }
-    state.needs_heal = false;
-    Ok(HealReport {
-        before,
-        after,
-        primary_bytes: state.primary_stream.len(),
-        restore_frames: plans.len(),
-        restore_bytes,
-        elapsed_ms: start.elapsed().as_millis(),
-    })
 }

@@ -21,7 +21,8 @@
 //! A connection is closed after 2 s without a request or after 30 s in all,
 //! so one client streaming rhythms cannot starve the others or the health
 //! check (which also runs between a connection's requests); clients simply
-//! reconnect.
+//! reconnect. A single slow request (calibrate, a closed-loop tune at a few
+//! hertz) still holds the service for its duration.
 //!
 //! Every `check` interval the status pins are read; if the chips are no
 //! longer configured and clocked (brown-out, a reset from elsewhere), or the
@@ -31,7 +32,11 @@
 //!
 //! The record is saved after every change. If saving fails, the request
 //! reports it and further changes are refused until a save succeeds, so the
-//! file on disk never falls silently behind the chips.
+//! file on disk never falls silently behind the chips. Two exceptions keep
+//! that guarantee another way: operations that write many times (osc, duty,
+//! band, calibrate) and runs of fast rhythm updates first save a copy marked
+//! `needs_heal`, and only the final save clears it, so a crash in between
+//! heals rather than trusting the file.
 //!
 //! Listens on loopback by default; there is no authentication. Requests are
 //! bounded: one line of at most 4 KiB, read within 2 s; `program` only reads
@@ -123,6 +128,9 @@ const HEAL_BACKOFF: Duration = Duration::from_secs(30);
 /// connection may sit idle between requests).
 const REQUEST_DEADLINE: Duration = Duration::from_secs(2);
 const MAX_REQUEST_BYTES: usize = 4 * 1024;
+/// Lowest frequency served by measure/osc: one measurement takes about six
+/// periods (12 s here) during which the service answers no one.
+const MIN_SERVED_HZ: f64 = 0.5;
 const MAX_DESIGN_BYTES: u64 = 1024 * 1024;
 /// A connection is closed after this long in all, so one streaming client
 /// cannot starve the others.
@@ -161,11 +169,19 @@ fn recover<T>(
     board: &PikaBoard,
     state: &mut BoardState,
     heals: &mut u64,
+    last_heal: &mut Option<Instant>,
     mut op: impl FnMut(&PikaBoard, &mut BoardState) -> Result<T, ControlError>,
 ) -> Result<T, ControlError> {
     match op(board, state) {
         Err(ControlError::Rejected(status)) if state.needs_heal => {
+            // Every heal resets all four chips: at most one per backoff
+            // window, whoever asks (a clock that keeps rejecting would
+            // otherwise heal every second).
+            if last_heal.is_some_and(|t| t.elapsed() < HEAL_BACKOFF) {
+                return Err(ControlError::Rejected(status));
+            }
             eprintln!("pika serve: update rejected ({status:?}); healing and retrying once");
+            *last_heal = Some(Instant::now());
             control::heal(board, state)?;
             *heals += 1;
             op(board, state)
@@ -278,6 +294,18 @@ impl Service {
         if self.deferred_since.is_some() {
             return Ok(());
         }
+        self.begin_writes()?;
+        self.deferred_since = Some(Instant::now());
+        Ok(())
+    }
+
+    /// Before an operation that writes to the chips more than once before it
+    /// saves (osc, duty, band, calibrate: up to ~1500 writes): make the file
+    /// current, then write a copy marked `needs_heal`. If the process dies
+    /// part way, the next start heals the chips back to the saved contents
+    /// instead of trusting a record the chips no longer match. The save at
+    /// the end of the operation clears the mark.
+    fn begin_writes(&mut self) -> Result<(), String> {
         self.ensure_saved()?;
         let Some(state) = &self.state else {
             return Ok(());
@@ -286,12 +314,10 @@ impl Service {
         marked.needs_heal = true;
         marked.save(&self.state_path).map_err(|e| {
             format!(
-                "cannot mark {} before fast updates: {e}",
+                "cannot mark {} before writing to the chips: {e}",
                 self.state_path.display()
             )
-        })?;
-        self.deferred_since = Some(Instant::now());
-        Ok(())
+        })
     }
 
     /// A design file `program` may read: a regular file of bounded size
@@ -345,8 +371,8 @@ impl Service {
                 expected_hz,
             } => {
                 let expected = expected_hz.unwrap_or(10_000.0);
-                if !(expected.is_finite() && expected >= 0.1) {
-                    return Err("expected_hz must be at least 0.1".into());
+                if !(expected.is_finite() && expected >= MIN_SERVED_HZ) {
+                    return Err(format!("expected_hz must be at least {MIN_SERVED_HZ}"));
                 }
                 let t = Instant::now();
                 let hz = control::measure_chip(&self.board, chip, expected).map_err(err)?;
@@ -354,15 +380,19 @@ impl Service {
             }
             Request::State => Ok(json!(self.state)),
             Request::Band { chip, cab, lo, hi } => {
-                self.ensure_saved()?;
+                self.begin_writes()?;
                 let state = self
                     .state
                     .as_mut()
                     .ok_or("no board state: program the board first")?;
                 let table = self.caps.iter().find(|t| t.chip == chip && t.cab == cab);
-                let result = recover(&self.board, state, &mut self.auto_heals, |b, s| {
-                    control::set_band(b, s, chip, cab, lo, hi, table)
-                });
+                let result = recover(
+                    &self.board,
+                    state,
+                    &mut self.auto_heals,
+                    &mut self.last_heal,
+                    |b, s| control::set_band(b, s, chip, cab, lo, hi, table),
+                );
                 self.save()?;
                 Ok(json!(result.map_err(err)?))
             }
@@ -373,9 +403,13 @@ impl Service {
                 self.begin_deferred()?;
                 let state = self.state.as_mut().ok_or("no board state")?;
                 let table = self.caps.iter().find(|t| t.chip == chip && t.cab == cab);
-                let result = recover(&self.board, state, &mut self.auto_heals, |b, s| {
-                    control::set_rhythm(b, s, chip, cab, freq, table)
-                });
+                let result = recover(
+                    &self.board,
+                    state,
+                    &mut self.auto_heals,
+                    &mut self.last_heal,
+                    |b, s| control::set_rhythm(b, s, chip, cab, freq, table),
+                );
                 if state.needs_heal {
                     // A rejected write: persist that at once.
                     self.save()?;
@@ -383,6 +417,11 @@ impl Service {
                     self.deferred_since = Some(Instant::now());
                 }
                 Ok(json!(result.map_err(err)?))
+            }
+            Request::Osc { freq, .. } if !(freq.is_finite() && freq >= MIN_SERVED_HZ) => {
+                Err(format!(
+                    "osc frequency must be at least {MIN_SERVED_HZ} Hz (one measurement takes ~6 periods and blocks the service)"
+                ))
             }
             Request::Osc {
                 chip,
@@ -392,25 +431,31 @@ impl Service {
                 passes,
                 tolerance,
             } => {
-                self.ensure_saved()?;
+                self.begin_writes()?;
                 let state = self
                     .state
                     .as_mut()
                     .ok_or("no board state: program the board first")?;
                 let table = self.caps.iter().find(|t| t.chip == chip && t.cab == cab);
-                let result = recover(&self.board, state, &mut self.auto_heals, |b, s| {
-                    control::tune_oscillator(
-                        b,
-                        s,
-                        chip,
-                        freq,
-                        cab,
-                        allow_clock,
-                        passes,
-                        tolerance,
-                        table,
-                    )
-                });
+                let result = recover(
+                    &self.board,
+                    state,
+                    &mut self.auto_heals,
+                    &mut self.last_heal,
+                    |b, s| {
+                        control::tune_oscillator(
+                            b,
+                            s,
+                            chip,
+                            freq,
+                            cab,
+                            allow_clock,
+                            passes,
+                            tolerance,
+                            table,
+                        )
+                    },
+                );
                 self.save()?;
                 Ok(json!(result.map_err(err)?))
             }
@@ -420,14 +465,18 @@ impl Service {
                 cab,
                 passes,
             } => {
-                self.ensure_saved()?;
+                self.begin_writes()?;
                 let state = self
                     .state
                     .as_mut()
                     .ok_or("no board state: program the board first")?;
-                let result = recover(&self.board, state, &mut self.auto_heals, |b, s| {
-                    control::tune_comparator(b, s, chip, duty, cab, passes)
-                });
+                let result = recover(
+                    &self.board,
+                    state,
+                    &mut self.auto_heals,
+                    &mut self.last_heal,
+                    |b, s| control::tune_comparator(b, s, chip, duty, cab, passes),
+                );
                 self.save()?;
                 Ok(json!(result.map_err(err)?))
             }
@@ -437,20 +486,30 @@ impl Service {
                 let text = std::fs::read_to_string(&path).map_err(|e| format!("{file}: {e}"))?;
                 let raw = ahf_bytes(&text).map_err(|e| format!("{file}: {e}"))?;
                 let stream = ConfigStream::parse(&raw).map_err(|e| format!("{file}: {e}"))?;
-                let report = self
-                    .board
-                    .program_primary(
-                        &stream.to_bytes().map_err(|e| e.to_string())?,
-                        ClockSource::Local16MHz,
-                    )
-                    .map_err(|e| e.to_string())?;
-                self.state =
-                    Some(BoardState::from_primary(&stream, &raw).map_err(|e| e.to_string())?);
+                // Build the new record before touching the board, so the
+                // chips never hold a design the record cannot describe.
+                let mut record =
+                    BoardState::from_primary(&stream, &raw).map_err(|e| e.to_string())?;
+                // Re-programming the same design keeps what was learned about
+                // it on these chips (corrections, rejected code sets).
+                if let Some(old) = &self.state
+                    && old.primary_fingerprint == record.primary_fingerprint
+                {
+                    record.osc_corrections = old.osc_corrections.clone();
+                    record.avoided = old.avoided.clone();
+                }
+                let bytes = stream.to_bytes().map_err(|e| e.to_string())?;
+                let programmed = self.board.program_primary(&bytes, ClockSource::Local16MHz);
+                // The chips were reset whatever the outcome: from here the
+                // new design is the record (marked for healing if it failed).
+                record.needs_heal = programmed.is_err();
+                self.state = Some(record);
                 self.save()?;
+                let report = programmed.map_err(|e| e.to_string())?;
                 Ok(json!(report))
             }
             Request::Calibrate { chip, cab, step } => {
-                self.ensure_saved()?;
+                self.begin_writes()?;
                 let state = self
                     .state
                     .as_mut()
@@ -463,6 +522,14 @@ impl Service {
                 self.caps.retain(|t| !(t.chip == chip && t.cab == cab));
                 self.caps.push(table);
                 self.save_caps()?;
+                // A correction learned against the plain model contains the
+                // capacitor mismatch the table now models: start afresh.
+                if let Some(state) = self.state.as_mut() {
+                    state
+                        .osc_corrections
+                        .retain(|c| !(c.chip == chip && c.cab == cab));
+                }
+                self.save()?;
                 Ok(json!(report))
             }
             Request::Heal => {
@@ -577,7 +644,7 @@ impl Service {
     }
 
     /// Answer requests on one connection, one reply line per request line,
-    /// until the client closes it, goes quiet for `CONNECTION_IDLE`, or has
+    /// until the client closes it, goes quiet for `REQUEST_DEADLINE`, or has
     /// held it for `CONNECTION_MAX`.
     fn serve_connection(&mut self, stream: TcpStream) {
         let _ = stream.set_nonblocking(false);

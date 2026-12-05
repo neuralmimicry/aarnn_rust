@@ -564,7 +564,7 @@ impl FpaaDevice for An231e04 {
                 ),
                 fact(
                     "rhythm generator (open loop)",
-                    "one sine oscillator per chip (Okika routing); one CAB clock per chip covers a band of up to ~200:1; capacitor-only updates; EEG bands 1-80 Hz, 20 held-out targets: mean |error| 0.33 %, max 0.79 % with per-code capacitor calibration (0.50 % / 2.30 % without)",
+                    "one sine oscillator per chip (Okika routing); one CAB clock per chip covers a band of up to ~200:1; capacitor-only updates; EEG bands 1-80 Hz, 20 held-out targets: mean |error| 0.33 %, max 0.79-0.99 % with per-code capacitor calibration over two runs (0.50 % / 2.30 % without)",
                     Measured,
                     RHYTHM_SRC,
                 ),
