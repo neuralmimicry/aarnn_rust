@@ -52,8 +52,10 @@ pub fn bank_writable(bank: u8) -> bool {
 
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum ConfigError {
-    #[error("line {line}: expected one hex byte, got {token:?}")]
-    BadHexLine { line: usize, token: String },
+    /// The offending text is not echoed: the service reads files on a
+    /// client's behalf and must not disclose their contents.
+    #[error("line {line}: expected one hex byte")]
+    BadHexLine { line: usize },
     #[error("no configuration data")]
     Empty,
     #[error("offset {offset}: expected sync byte D5, found {found:02X}")]
@@ -76,6 +78,18 @@ pub enum ConfigError {
     NoBlocks,
     #[error("update frames carry no device ID; a primary header was found")]
     IdInUpdate,
+    #[error(
+        "primary frame at offset {offset}: device ID {found:02X?} is not the AN231E04's B7 20 01 00"
+    )]
+    WrongDeviceId { offset: usize, found: [u8; 4] },
+    #[error("primary frame at offset {offset}: ADDR1 FF is the broadcast address")]
+    BroadcastPrimary { offset: usize },
+    #[error("the stream ends without the null byte that closes its last frame")]
+    MissingFrameEnd,
+    #[error("linear address {0} is outside the 8192-byte configuration space")]
+    AddressOutOfRange(usize),
+    #[error("chip {0} is not in the board state")]
+    NoChip(usize),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -107,6 +121,9 @@ impl Block {
 
     /// Block starting at a linear address.
     pub fn at_linear(address: usize, data: Vec<u8>) -> Result<Self, ConfigError> {
+        if address >= 256 * BANK_BYTES {
+            return Err(ConfigError::AddressOutOfRange(address));
+        }
         Self::new(
             (address / BANK_BYTES) as u8,
             (address % BANK_BYTES) as u8,
@@ -320,6 +337,10 @@ impl ConfigStream {
         if frames.is_empty() {
             return Err(ConfigError::Empty);
         }
+        if trailing == 0 {
+            // The closing null clocks the last frame's data through.
+            return Err(ConfigError::MissingFrameEnd);
+        }
         Ok(Self {
             leading_nulls: leading,
             frames,
@@ -380,10 +401,7 @@ pub fn ahf_bytes(text: &str) -> Result<Vec<u8>, ConfigError> {
         let byte = (token.len() <= 2)
             .then(|| u8::from_str_radix(token, 16).ok())
             .flatten()
-            .ok_or_else(|| ConfigError::BadHexLine {
-                line: i + 1,
-                token: token.to_string(),
-            })?;
+            .ok_or(ConfigError::BadHexLine { line: i + 1 })?;
         out.push(byte);
     }
     if out.is_empty() {
@@ -423,6 +441,18 @@ fn take<'a>(
 fn parse_frame(bytes: &[u8], start: usize, primary: bool) -> Result<(Frame, usize), ConfigError> {
     let (header, mut pos) = if primary {
         let h = take(bytes, start, 7, "a primary header")?;
+        // A wrong ID makes the chips flag an error, and streaming a guessed
+        // ID is a known way to stress the part: refuse before sending.
+        let device_id = [h[1], h[2], h[3], h[4]];
+        if device_id != AN231E04_ID {
+            return Err(ConfigError::WrongDeviceId {
+                offset: start,
+                found: device_id,
+            });
+        }
+        if h[5] == 0xFF {
+            return Err(ConfigError::BroadcastPrimary { offset: start });
+        }
         (
             Header::Primary {
                 device_id: [h[1], h[2], h[3], h[4]],
@@ -499,6 +529,51 @@ fn parse_frame(bytes: &[u8], start: usize, primary: bool) -> Result<(Frame, usiz
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A minimal valid one-chip primary stream: 5 nulls, sync, ID, ADDR1 1,
+    /// CONTROL C1, one 1-byte block in bank 03, frame-end null.
+    fn primary(id: [u8; 4], addr1: u8, closing_null: bool) -> Vec<u8> {
+        let mut v = vec![0, 0, 0, 0, 0, SYNC];
+        v.extend_from_slice(&id);
+        v.extend_from_slice(&[addr1, 0xC1, 0x80, 0x03, 0x01, 0x55, BLOCK_END]);
+        if closing_null {
+            v.push(0);
+        }
+        v
+    }
+
+    #[test]
+    fn primary_streams_are_checked_before_they_reach_a_chip() {
+        assert!(ConfigStream::parse(&primary(AN231E04_ID, 1, true)).is_ok());
+        assert!(matches!(
+            ConfigStream::parse(&primary([0xB7, 0x20, 0x01, 0x01], 1, true)),
+            Err(ConfigError::WrongDeviceId { .. })
+        ));
+        assert!(matches!(
+            ConfigStream::parse(&primary(AN231E04_ID, 0xFF, true)),
+            Err(ConfigError::BroadcastPrimary { .. })
+        ));
+        assert!(matches!(
+            ConfigStream::parse(&primary(AN231E04_ID, 1, false)),
+            Err(ConfigError::MissingFrameEnd)
+        ));
+    }
+
+    #[test]
+    fn bad_ahf_lines_are_not_echoed() {
+        let e = ahf_bytes("00\nroot:secret:1:2\n").unwrap_err();
+        assert_eq!(e, ConfigError::BadHexLine { line: 2 });
+        assert!(!e.to_string().contains("secret"));
+    }
+
+    #[test]
+    fn linear_addresses_beyond_the_configuration_space_are_refused() {
+        assert!(Block::at_linear(3 * 32, vec![1]).is_ok());
+        assert_eq!(
+            Block::at_linear(8196, vec![1]),
+            Err(ConfigError::AddressOutOfRange(8196))
+        );
+    }
 
     #[test]
     fn crc16_ccitt_matches_the_standard_check_values() {

@@ -57,7 +57,11 @@ enum Command {
         spi_hz: u32,
     },
     /// Send the minimal update moving `chip` to chip `target_chip` of
-    /// `target`, check ERR_B/ACTIVATE, and record it.
+    /// `target` (a whole design: bytes the current design set and the target
+    /// leaves out are cleared to their reset value), check ERR_B/ACTIVATE,
+    /// and record it. Updates that touch the IO and routing banks (01, 02)
+    /// are refused unless --allow-routing: a design that drives a pad the
+    /// board also drives can damage hardware.
     #[cfg(all(feature = "pika", target_os = "linux"))]
     Update {
         #[arg(long)]
@@ -65,6 +69,8 @@ enum Command {
         target: PathBuf,
         #[arg(long, default_value_t = 0)]
         target_chip: usize,
+        #[arg(long)]
+        allow_routing: bool,
         #[arg(long, default_value_t = 4_000_000)]
         spi_hz: u32,
     },
@@ -210,6 +216,7 @@ enum Command {
     },
 }
 
+#[cfg(all(feature = "pika", target_os = "linux"))]
 fn parse_byte(s: &str) -> Result<u8, String> {
     let s = s.trim();
     let parsed = match s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
@@ -232,6 +239,48 @@ fn chip_image(stream: &ConfigStream, chip: usize) -> Result<ConfigImage, String>
         .get(chip)
         .ok_or(format!("chip {chip} not in file"))?;
     ConfigImage::from_frame(frame).map_err(|e| e.to_string())
+}
+
+/// Own the board first, then read its record, so no other process can
+/// change the board between the read and the update.
+#[cfg(all(feature = "pika", target_os = "linux"))]
+fn open_with_state(
+    spi_hz: u32,
+    state_file: &Path,
+) -> Result<(aarnn_an231::pika::PikaBoard, BoardState), String> {
+    let board = aarnn_an231::pika::PikaBoard::open(spi_hz).map_err(|e| e.to_string())?;
+    let state =
+        BoardState::load(state_file).map_err(|e| format!("{}: {e}", state_file.display()))?;
+    Ok((board, state))
+}
+
+/// `control::apply`, then persist the record whatever happened (a failed
+/// update marks it `needs_heal`).
+#[cfg(all(feature = "pika", target_os = "linux"))]
+fn apply_and_save(
+    board: &aarnn_an231::pika::PikaBoard,
+    state: &mut BoardState,
+    plan: &aarnn_an231::manager::UpdatePlan,
+    state_file: &Path,
+) -> Result<aarnn_an231::pika::Status, String> {
+    let result = aarnn_an231::control::apply(board, state, plan);
+    state.save(state_file).map_err(|e| e.to_string())?;
+    result.map_err(|e| {
+        if state.needs_heal {
+            format!("{e}; the chips may differ from the record: run `pika heal`")
+        } else {
+            e.to_string()
+        }
+    })
+}
+
+/// IO and routing banks a change would write.
+fn routing_banks(target: &ConfigImage, current: &ConfigImage) -> Vec<u8> {
+    target
+        .banks_changed_from(current)
+        .into_iter()
+        .filter(|b| matches!(b, 0x01 | 0x02))
+        .collect()
 }
 
 fn state_path(cli_state: &Option<PathBuf>) -> PathBuf {
@@ -341,7 +390,12 @@ fn run(cli: Cli) -> Result<(), String> {
         } => {
             let state = BoardState::load(&state_file)
                 .map_err(|e| format!("{}: {e}", state_file.display()))?;
-            let image = chip_image(&load(&target)?.0, target_chip)?;
+            let current = state.image(chip).map_err(|e| e.to_string())?;
+            let image = chip_image(&load(&target)?.0, target_chip)?.replacing(&current);
+            let routing = routing_banks(&image, &current);
+            if !routing.is_empty() {
+                println!("note: this update writes IO/routing banks {routing:02X?}");
+            }
             match state.plan(chip, &image).map_err(|e| e.to_string())? {
                 None => println!("chip {chip} already holds that configuration"),
                 Some(plan) => println!(
@@ -376,26 +430,25 @@ fn run(cli: Cli) -> Result<(), String> {
             chip,
             target,
             target_chip,
+            allow_routing,
             spi_hz,
         } => {
-            let mut state = BoardState::load(&state_file)
-                .map_err(|e| format!("{}: {e}", state_file.display()))?;
-            let image = chip_image(&load(&target)?.0, target_chip)?;
+            let (board, mut state) = open_with_state(spi_hz, &state_file)?;
+            let current = state.image(chip).map_err(|e| e.to_string())?;
+            let image = chip_image(&load(&target)?.0, target_chip)?.replacing(&current);
+            let routing = routing_banks(&image, &current);
+            if !routing.is_empty() && !allow_routing {
+                return Err(format!(
+                    "refusing: the update writes IO/routing banks {routing:02X?}; check the pads it drives, then pass --allow-routing"
+                ));
+            }
             let Some(plan) = state.plan(chip, &image).map_err(|e| e.to_string())? else {
                 println!("chip {chip} already holds that configuration");
                 return Ok(());
             };
-            let board = aarnn_an231::pika::PikaBoard::open(spi_hz).map_err(|e| e.to_string())?;
             let start = std::time::Instant::now();
-            let status = board
-                .write_stream(&plan.stream)
-                .map_err(|e| e.to_string())?;
+            let status = apply_and_save(&board, &mut state, &plan, &state_file)?;
             let elapsed_us = start.elapsed().as_micros();
-            if !(status.err_b && status.activate) {
-                return Err(format!("update rejected, state unchanged: {status:?}"));
-            }
-            state.commit(&plan).map_err(|e| e.to_string())?;
-            state.save(&state_file).map_err(|e| e.to_string())?;
             println!(
                 "chip {chip}: {} bytes changed with a {}-byte update in {elapsed_us} us; status {status:?}",
                 plan.changed_bytes,
@@ -411,6 +464,14 @@ fn run(cli: Cli) -> Result<(), String> {
             stored,
         } => {
             use aarnn_an231::pika::pins;
+            if let Some(us) = interval_us
+                && !(us.is_finite() && us > 0.0 && us <= 1e6)
+            {
+                return Err(format!("--interval-us must be in (0, 1e6], got {us}"));
+            }
+            if chunks == 0 || chunk_len == 0 || stored == 0 {
+                return Err("--chunks, --chunk-len and --stored must be at least 1".into());
+            }
             let board = aarnn_an231::pika::PikaBoard::open(1_000_000).map_err(|e| e.to_string())?;
             if let Some(us) = interval_us {
                 let (words, elapsed) = board
@@ -455,9 +516,7 @@ fn run(cli: Cli) -> Result<(), String> {
             tolerance,
             spi_hz,
         } => {
-            let mut state = BoardState::load(&state_file)
-                .map_err(|e| format!("{}: {e}", state_file.display()))?;
-            let board = aarnn_an231::pika::PikaBoard::open(spi_hz).map_err(|e| e.to_string())?;
+            let (board, mut state) = open_with_state(spi_hz, &state_file)?;
             let result = aarnn_an231::control::tune_oscillator(
                 &board,
                 &mut state,
@@ -490,9 +549,7 @@ fn run(cli: Cli) -> Result<(), String> {
             passes,
             spi_hz,
         } => {
-            let mut state = BoardState::load(&state_file)
-                .map_err(|e| format!("{}: {e}", state_file.display()))?;
-            let board = aarnn_an231::pika::PikaBoard::open(spi_hz).map_err(|e| e.to_string())?;
+            let (board, mut state) = open_with_state(spi_hz, &state_file)?;
             let result =
                 aarnn_an231::control::tune_comparator(&board, &mut state, chip, duty, cab, passes);
             state.save(&state_file).map_err(|e| e.to_string())?;
@@ -505,12 +562,10 @@ fn run(cli: Cli) -> Result<(), String> {
         }
         #[cfg(all(feature = "pika", target_os = "linux"))]
         Command::Heal { spi_hz } => {
-            let mut state = BoardState::load(&state_file)
-                .map_err(|e| format!("{}: {e}", state_file.display()))?;
-            let board = aarnn_an231::pika::PikaBoard::open(spi_hz).map_err(|e| e.to_string())?;
-            let report =
-                aarnn_an231::control::heal(&board, &mut state).map_err(|e| e.to_string())?;
-            println!("{}", json(&report)?);
+            let (board, mut state) = open_with_state(spi_hz, &state_file)?;
+            let result = aarnn_an231::control::heal(&board, &mut state);
+            state.save(&state_file).map_err(|e| e.to_string())?;
+            println!("{}", json(&result.map_err(|e| e.to_string())?)?);
         }
         #[cfg(all(feature = "pika", target_os = "linux"))]
         Command::Serve {
@@ -549,8 +604,7 @@ fn run(cli: Cli) -> Result<(), String> {
                     "refusing bank {bank:02X} byte {byte}: CAB banks 03-0A, or bank 00 bytes 4-17 with --experimental"
                 ));
             }
-            let mut state = BoardState::load(&state_file)
-                .map_err(|e| format!("{}: {e}", state_file.display()))?;
+            let (board, mut state) = open_with_state(spi_hz, &state_file)?;
             let mut target = state.image(chip).map_err(|e| e.to_string())?;
             let before = target.get(bank, byte);
             target.set(bank, byte, value).map_err(|e| e.to_string())?;
@@ -569,15 +623,7 @@ fn run(cli: Cli) -> Result<(), String> {
                 println!("chip {chip} bank {bank:02X} byte {byte} already {value:02X}");
                 return Ok(());
             };
-            let board = aarnn_an231::pika::PikaBoard::open(spi_hz).map_err(|e| e.to_string())?;
-            let status = board
-                .write_stream(&plan.stream)
-                .map_err(|e| e.to_string())?;
-            if !(status.err_b && status.activate) {
-                return Err(format!("update rejected, state unchanged: {status:?}"));
-            }
-            state.commit(&plan).map_err(|e| e.to_string())?;
-            state.save(&state_file).map_err(|e| e.to_string())?;
+            let status = apply_and_save(&board, &mut state, &plan, &state_file)?;
             println!(
                 "chip {chip} bank {bank:02X} byte {byte}: {before:02X?} -> {value:02X} (control {:02X}, {} bytes) status {status:?}",
                 control.0,
@@ -596,12 +642,21 @@ fn run(cli: Cli) -> Result<(), String> {
         } => {
             use aarnn_an231::pika::pins;
             let (stream, _) = load(&file)?;
-            let a = chip_image(&stream, a_chip)?;
-            let b = chip_image(&stream, b_chip)?;
-            let mut state = BoardState::load(&state_file)
-                .map_err(|e| format!("{}: {e}", state_file.display()))?;
+            let (board, mut state) = open_with_state(spi_hz, &state_file)?;
+            if state.needs_heal {
+                return Err("the chips may differ from the record: run `pika heal` first".into());
+            }
             let original = state.image(chip).map_err(|e| e.to_string())?;
-            let board = aarnn_an231::pika::PikaBoard::open(spi_hz).map_err(|e| e.to_string())?;
+            let a = chip_image(&stream, a_chip)?.replacing(&original);
+            let b = chip_image(&stream, b_chip)?.replacing(&original);
+            for (name, image) in [("a", &a), ("b", &b)] {
+                let routing = routing_banks(image, &original);
+                if !routing.is_empty() {
+                    return Err(format!(
+                        "refusing: target {name} writes IO/routing banks {routing:02X?}; latency runs only change CAMs"
+                    ));
+                }
+            }
             let pin = pins::IO5.get(chip).ok_or("chip out of range")?.0;
             println!("target,stream_bytes,transfer_us,settle_us,final_hz");
             let mut outcome = Ok(());
@@ -620,7 +675,10 @@ fn run(cli: Cli) -> Result<(), String> {
                 let dt = burst_d.as_secs_f64() / burst.len() as f64;
                 let status = board.status();
                 if !(status.err_b && status.activate) {
-                    outcome = Err(format!("update rejected at {spi_hz} Hz: {status:?}"));
+                    state.needs_heal = true;
+                    outcome = Err(format!(
+                        "update rejected at {spi_hz} Hz: {status:?}; run `pika heal`"
+                    ));
                     break;
                 }
                 state.commit(&plan).map_err(|e| e.to_string())?;
@@ -675,13 +733,10 @@ fn run(cli: Cli) -> Result<(), String> {
                     settle_s * 1e6
                 );
             }
-            if let Some(plan) = state.plan(chip, &original).map_err(|e| e.to_string())? {
-                let status = board
-                    .write_stream(&plan.stream)
-                    .map_err(|e| e.to_string())?;
-                if status.err_b && status.activate {
-                    state.commit(&plan).map_err(|e| e.to_string())?;
-                }
+            if !state.needs_heal
+                && let Some(plan) = state.plan(chip, &original).map_err(|e| e.to_string())?
+            {
+                apply_and_save(&board, &mut state, &plan, &state_file)?;
             }
             state.save(&state_file).map_err(|e| e.to_string())?;
             outcome?;
@@ -701,8 +756,7 @@ fn run(cli: Cli) -> Result<(), String> {
             if !(0x03..=0x0A).contains(&bank) || byte >= 32 || from == 0 || step == 0 {
                 return Err("sweeps are limited to CAB banks 03-0A, bytes 0-31, codes >= 1".into());
             }
-            let mut state = BoardState::load(&state_file)
-                .map_err(|e| format!("{}: {e}", state_file.display()))?;
+            let (board, mut state) = open_with_state(spi_hz, &state_file)?;
             let original = state.image(chip).map_err(|e| e.to_string())?;
             let Some(orig_value) = original.get(bank, byte) else {
                 return Err(format!(
@@ -710,18 +764,12 @@ fn run(cli: Cli) -> Result<(), String> {
                 ));
             };
             let pin = pins::IO5.get(chip).ok_or("chip out of range")?.0;
-            let board = aarnn_an231::pika::PikaBoard::open(spi_hz).map_err(|e| e.to_string())?;
             let apply = |value: u8, state: &mut BoardState| -> Result<(), String> {
                 let mut target = state.image(chip).map_err(|e| e.to_string())?;
                 target.set(bank, byte, value).map_err(|e| e.to_string())?;
                 if let Some(plan) = state.plan(chip, &target).map_err(|e| e.to_string())? {
-                    let status = board
-                        .write_stream(&plan.stream)
-                        .map_err(|e| e.to_string())?;
-                    if !(status.err_b && status.activate) {
-                        return Err(format!("update rejected at code {value}: {status:?}"));
-                    }
-                    state.commit(&plan).map_err(|e| e.to_string())?;
+                    aarnn_an231::control::apply(&board, state, &plan)
+                        .map_err(|e| format!("code {value}: {e}"))?;
                 }
                 Ok(())
             };

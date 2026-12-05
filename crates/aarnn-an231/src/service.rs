@@ -11,14 +11,22 @@
 //! `{"op":"program","file":"/path/design.ahf"}`, `{"op":"heal"}`.
 //!
 //! Every `check` interval the status pins are read; if the chips are no
-//! longer configured and clocked (brown-out, a reset from elsewhere), the
-//! service re-programs the recorded primary stream and replays the live
-//! changes recorded since (`control::heal`), at most once per 30 s.
-//! Listens on loopback by default; there is no authentication.
+//! longer configured and clocked (brown-out, a reset from elsewhere), or the
+//! record says an update or heal failed part way (`needs_heal`), the service
+//! re-programs the recorded primary stream and replays the live changes
+//! recorded since (`control::heal`), at most once per 30 s.
+//!
+//! The record is saved after every change. If saving fails, the request
+//! reports it and further changes are refused until a save succeeds, so the
+//! file on disk never falls silently behind the chips.
+//!
+//! Listens on loopback by default; there is no authentication. Requests are
+//! bounded: one line of at most 4 KiB, read within 2 s; `program` only reads
+//! regular files (at most 1 MiB) inside the state file's directory.
 
-use std::io::{BufRead, BufReader, Write};
+use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use serde::Deserialize;
@@ -72,30 +80,104 @@ fn tolerance() -> f64 {
 }
 
 const HEAL_BACKOFF: Duration = Duration::from_secs(30);
+/// A request line must arrive whole within this time.
+const REQUEST_DEADLINE: Duration = Duration::from_secs(2);
+const MAX_REQUEST_BYTES: usize = 4 * 1024;
+const MAX_DESIGN_BYTES: u64 = 1024 * 1024;
 
 pub struct Service {
     board: PikaBoard,
     state: Option<BoardState>,
-    state_path: std::path::PathBuf,
+    state_path: PathBuf,
+    /// Directory `program` may read designs from.
+    design_dir: PathBuf,
     last_heal: Option<Instant>,
+    /// The in-memory record is ahead of the file (a save failed).
+    unsaved: bool,
 }
 
 impl Service {
     pub fn new(spi_hz: u32, state_path: &Path) -> Result<Self, ControlError> {
+        // The board lock is taken before the record is read, so no other
+        // process can change the board between reading and owning it.
+        let board = PikaBoard::open(spi_hz)?;
+        let state = match BoardState::load(state_path) {
+            Ok(s) => Some(s),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => {
+                eprintln!(
+                    "pika serve: cannot read {} ({e}); starting without a record",
+                    state_path.display()
+                );
+                None
+            }
+        };
+        let design_dir = state_path
+            .parent()
+            .filter(|d| !d.as_os_str().is_empty())
+            .unwrap_or(Path::new("."))
+            .to_path_buf();
         Ok(Self {
-            board: PikaBoard::open(spi_hz)?,
-            state: BoardState::load(state_path).ok(),
+            board,
+            state,
             state_path: state_path.to_path_buf(),
+            design_dir,
             last_heal: None,
+            unsaved: false,
         })
     }
 
-    fn save(&self) {
-        if let Some(state) = &self.state
-            && let Err(e) = state.save(&self.state_path)
-        {
-            eprintln!("pika serve: saving {}: {e}", self.state_path.display());
+    /// Persist the record; on failure remember it and say so.
+    fn save(&mut self) -> Result<(), String> {
+        let Some(state) = &self.state else {
+            return Ok(());
+        };
+        match state.save(&self.state_path) {
+            Ok(()) => {
+                self.unsaved = false;
+                Ok(())
+            }
+            Err(e) => {
+                self.unsaved = true;
+                let msg = format!(
+                    "the board changed but its record could not be saved to {}: {e}; further changes are refused until it can be",
+                    self.state_path.display()
+                );
+                eprintln!("pika serve: {msg}");
+                Err(msg)
+            }
         }
+    }
+
+    /// Before a change: the file must be current (retry a failed save).
+    fn ensure_saved(&mut self) -> Result<(), String> {
+        if self.unsaved {
+            self.save()?;
+        }
+        Ok(())
+    }
+
+    /// A design file `program` may read: a regular file of bounded size
+    /// inside the design directory.
+    fn design_file(&self, file: &str) -> Result<PathBuf, String> {
+        let dir = self
+            .design_dir
+            .canonicalize()
+            .map_err(|e| format!("design directory {}: {e}", self.design_dir.display()))?;
+        let path = Path::new(file)
+            .canonicalize()
+            .map_err(|e| format!("{file}: {e}"))?;
+        if !path.starts_with(&dir) {
+            return Err(format!("{file}: designs must be inside {}", dir.display()));
+        }
+        let meta = std::fs::metadata(&path).map_err(|e| format!("{file}: {e}"))?;
+        if !meta.is_file() {
+            return Err(format!("{file}: not a regular file"));
+        }
+        if meta.len() > MAX_DESIGN_BYTES {
+            return Err(format!("{file}: larger than {MAX_DESIGN_BYTES} bytes"));
+        }
+        Ok(path)
     }
 
     /// Handle one request; errors become `{"ok":false,"error":...}`.
@@ -125,6 +207,7 @@ impl Service {
                 passes,
                 tolerance,
             } => {
+                self.ensure_saved()?;
                 let state = self
                     .state
                     .as_mut()
@@ -139,7 +222,7 @@ impl Service {
                     passes,
                     tolerance,
                 );
-                self.save();
+                self.save()?;
                 Ok(json!(result.map_err(err)?))
             }
             Request::Duty {
@@ -148,18 +231,21 @@ impl Service {
                 cab,
                 passes,
             } => {
+                self.ensure_saved()?;
                 let state = self
                     .state
                     .as_mut()
                     .ok_or("no board state: program the board first")?;
                 let result = control::tune_comparator(&self.board, state, chip, duty, cab, passes);
-                self.save();
+                self.save()?;
                 Ok(json!(result.map_err(err)?))
             }
             Request::Program { file } => {
-                let text = std::fs::read_to_string(&file).map_err(|e| format!("{file}: {e}"))?;
-                let raw = ahf_bytes(&text).map_err(|e| e.to_string())?;
-                let stream = ConfigStream::parse(&raw).map_err(|e| e.to_string())?;
+                self.ensure_saved()?;
+                let path = self.design_file(&file)?;
+                let text = std::fs::read_to_string(&path).map_err(|e| format!("{file}: {e}"))?;
+                let raw = ahf_bytes(&text).map_err(|e| format!("{file}: {e}"))?;
+                let stream = ConfigStream::parse(&raw).map_err(|e| format!("{file}: {e}"))?;
                 let report = self
                     .board
                     .program_primary(
@@ -169,32 +255,41 @@ impl Service {
                     .map_err(|e| e.to_string())?;
                 self.state =
                     Some(BoardState::from_primary(&stream, &raw).map_err(|e| e.to_string())?);
-                self.save();
+                self.save()?;
                 Ok(json!(report))
             }
             Request::Heal => {
                 let state = self.state.as_mut().ok_or("no board state to heal from")?;
-                let report = control::heal(&self.board, state).map_err(err)?;
+                let result = control::heal(&self.board, state);
                 self.last_heal = Some(Instant::now());
-                Ok(json!(report))
+                self.save()?;
+                Ok(json!(result.map_err(err)?))
             }
         }
     }
 
-    /// Heal when the chips are no longer configured and clocked.
+    /// Heal when the chips are no longer configured and clocked, or when the
+    /// record says an earlier update or heal failed part way; retry a failed
+    /// save.
     pub fn check(&mut self) {
+        if self.unsaved {
+            let _ = self.save();
+        }
         let Some(state) = self.state.as_mut() else {
             return;
         };
         let status = self.board.status();
-        if control::ready(&status) {
+        if control::ready(&status) && !state.needs_heal {
             return;
         }
         if self.last_heal.is_some_and(|t| t.elapsed() < HEAL_BACKOFF) {
             return;
         }
         self.last_heal = Some(Instant::now());
-        eprintln!("pika serve: board not ready ({status:?}); healing");
+        eprintln!(
+            "pika serve: healing (pins {status:?}, needs_heal {})",
+            state.needs_heal
+        );
         match control::heal(&self.board, state) {
             Ok(report) => eprintln!(
                 "pika serve: healed in {} ms ({} restore frames)",
@@ -202,19 +297,64 @@ impl Service {
             ),
             Err(e) => eprintln!("pika serve: heal failed: {e}"),
         }
+        let _ = self.save();
+    }
+
+    /// One request line, at most `MAX_REQUEST_BYTES`, arriving whole within
+    /// `REQUEST_DEADLINE` (a slow or endless sender cannot hold the loop).
+    fn read_request(stream: &TcpStream) -> Result<Option<String>, String> {
+        let deadline = Instant::now() + REQUEST_DEADLINE;
+        let mut buf = Vec::with_capacity(256);
+        let mut chunk = [0u8; 512];
+        let mut reader = stream;
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Err("request not received within 2 s".into());
+            }
+            let _ = stream.set_read_timeout(Some(left));
+            match reader.read(&mut chunk) {
+                Ok(0) => {
+                    return if buf.is_empty() {
+                        Ok(None)
+                    } else {
+                        Err("request line not terminated".into())
+                    };
+                }
+                Ok(n) => {
+                    buf.extend_from_slice(&chunk[..n]);
+                    if let Some(end) = buf.iter().position(|b| *b == b'\n') {
+                        buf.truncate(end);
+                        return String::from_utf8(buf)
+                            .map(Some)
+                            .map_err(|_| "request is not UTF-8".into());
+                    }
+                    if buf.len() > MAX_REQUEST_BYTES {
+                        return Err(format!("request longer than {MAX_REQUEST_BYTES} bytes"));
+                    }
+                }
+                Err(e)
+                    if e.kind() == std::io::ErrorKind::WouldBlock
+                        || e.kind() == std::io::ErrorKind::TimedOut =>
+                {
+                    return Err("request not received within 2 s".into());
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(_) => return Ok(None),
+            }
+        }
     }
 
     fn serve_connection(&mut self, stream: TcpStream) {
         let _ = stream.set_nonblocking(false);
-        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
-        let mut line = String::new();
-        let mut reader = BufReader::new(&stream);
-        let reply = match reader.read_line(&mut line) {
-            Ok(0) | Err(_) => return,
-            Ok(_) => match serde_json::from_str::<Request>(line.trim()) {
+        let _ = stream.set_write_timeout(Some(REQUEST_DEADLINE));
+        let reply = match Self::read_request(&stream) {
+            Ok(None) => return,
+            Ok(Some(line)) => match serde_json::from_str::<Request>(line.trim()) {
                 Ok(request) => self.handle(request),
                 Err(e) => json!({"ok": false, "error": format!("bad request: {e}")}),
             },
+            Err(e) => json!({"ok": false, "error": e}),
         };
         let mut out = &stream;
         let _ = writeln!(out, "{reply}");

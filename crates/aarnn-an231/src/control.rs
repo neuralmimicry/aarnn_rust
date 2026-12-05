@@ -39,6 +39,25 @@ pub enum ControlError {
     NoChip(usize),
     #[error("the board state has no primary stream to restore from")]
     NoPrimary,
+    #[error(
+        "the chips may not hold the recorded configuration (an update or heal failed); heal before updating"
+    )]
+    NeedsHeal,
+    #[error("invalid request: {0}")]
+    Invalid(String),
+}
+
+/// Most measure-and-correct passes a tuning request may ask for.
+pub const MAX_PASSES: usize = 10;
+
+fn check_passes(passes: usize) -> Result<usize, ControlError> {
+    if (1..=MAX_PASSES).contains(&passes) {
+        Ok(passes)
+    } else {
+        Err(ControlError::Invalid(format!(
+            "passes must be 1..={MAX_PASSES}, got {passes}"
+        )))
+    }
 }
 
 /// Chips out of reset, clocked (ERR_B high) and configured (ACTIVATE high).
@@ -46,14 +65,27 @@ pub fn ready(s: &Status) -> bool {
     s.reset_b && s.err_b && s.activate
 }
 
-/// Send a planned update, check the status pins, and record it.
+/// Send a planned update, check the status pins, and record it. A write
+/// that fails or is rejected may have changed the chips part way, so it
+/// marks the state `needs_heal` (the caller persists it) instead of
+/// pretending nothing happened.
 pub fn apply(
     board: &PikaBoard,
     state: &mut BoardState,
     plan: &UpdatePlan,
 ) -> Result<Status, ControlError> {
-    let status = board.write_stream(&plan.stream)?;
+    if state.needs_heal {
+        return Err(ControlError::NeedsHeal);
+    }
+    let status = match board.write_stream(&plan.stream) {
+        Ok(s) => s,
+        Err(e) => {
+            state.needs_heal = true;
+            return Err(e.into());
+        }
+    };
     if !(status.err_b && status.activate) {
+        state.needs_heal = true;
         return Err(ControlError::Rejected(status));
     }
     state.commit(plan)?;
@@ -109,6 +141,15 @@ pub fn tune_oscillator(
 ) -> Result<Vec<TunePass>, ControlError> {
     if chip >= state.chips.len() {
         return Err(ControlError::NoChip(chip));
+    }
+    let passes = check_passes(passes)?;
+    if !(freq.is_finite() && freq > 0.0) {
+        return Err(ControlError::Invalid(format!("frequency {freq} Hz")));
+    }
+    if !(tolerance.is_finite() && tolerance > 0.0 && tolerance < 1.0) {
+        return Err(ControlError::Invalid(format!(
+            "tolerance must be in (0, 1), got {tolerance}"
+        )));
     }
     let bank = cab_bank_a(cab)?;
     let current = state.image(chip)?;
@@ -206,6 +247,12 @@ pub fn tune_comparator(
     if chip >= state.chips.len() {
         return Err(ControlError::NoChip(chip));
     }
+    let passes = check_passes(passes)?;
+    if !(duty.is_finite() && (0.01..=0.5).contains(&duty)) {
+        return Err(ControlError::Invalid(format!(
+            "duty must be in 0.01..=0.5, got {duty}"
+        )));
+    }
     let pin = pins::IO5.get(chip).ok_or(ControlError::NoChip(chip))?.0;
     let mut aim = duty;
     let mut out = Vec::new();
@@ -252,11 +299,15 @@ pub struct HealReport {
 }
 
 /// Re-program the primary stream recorded in `state`, then replay every live
-/// change made since, so the chips hold exactly what the record says.
+/// change made since, so the chips hold exactly what the record says. The
+/// state stays `needs_heal` unless every step succeeds (the caller persists
+/// it either way), so a heal that stops part way is retried rather than
+/// leaving the bare primary on the chips behind a record that says more.
 pub fn heal(board: &PikaBoard, state: &mut BoardState) -> Result<HealReport, ControlError> {
     if state.primary_stream.is_empty() {
         return Err(ControlError::NoPrimary);
     }
+    state.needs_heal = true;
     let start = Instant::now();
     let before = board.status();
     let stream = ConfigStream::parse(&state.primary_stream)?;
@@ -274,6 +325,7 @@ pub fn heal(board: &PikaBoard, state: &mut BoardState) -> Result<HealReport, Con
     if !ready(&after) {
         return Err(ControlError::Rejected(after));
     }
+    state.needs_heal = false;
     Ok(HealReport {
         before,
         after,

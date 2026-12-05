@@ -31,6 +31,7 @@ pika program design.ahf                    # reset + primary configuration of al
 pika measure                               # frequency on each FPAA's IO5P/IO5N
 pika plan --chip 0 other.ahf --target-chip 1   # print the update frame, no hardware access
 pika update --chip 0 other.ahf --target-chip 1 # send it, check ERR_B/ACTIVATE, record it
+                                               # (IO/routing banks 01-02 need --allow-routing)
 pika status
 pika osc --chip 0 --freq 5000 --allow-clock   # synthesise, send live, measure, correct
 pika sweep --chip 0 --bank 3 --byte 3          # step one CAB byte live and restore it
@@ -43,8 +44,16 @@ pika serve                                     # long-running owner of the board
 `pika serve` takes one JSON request per line, one per connection, for example
 `{"op":"osc","chip":2,"freq":33000,"allow_clock":true}` or `{"op":"status"}`. Every
 `--check-ms` it reads the status pins and heals the board (at most every 30 s) when the
-chips are no longer configured and clocked. It listens on loopback only and has no
-authentication; put it behind the bridge or another local client, not on the network.
+chips are no longer configured and clocked, or when the record is marked `needs_heal`. It
+listens on loopback only and has no authentication; put it behind the bridge or another
+local client, not on the network. Requests are bounded (one line of at most 4 KiB within
+2 s; at most 10 tuning passes); `program` reads only regular files of at most 1 MiB in
+the state file's directory (`/var/lib/pika` under the swarmhpc role).
+
+Every process that touches the board, including `fpaa/okika/common/pika_loader.py`,
+takes the lock `/run/lock/aarnn-an231-pika.lock` before reading the record, so the CLI's
+hardware commands report the board busy while `pika serve` runs: use its API instead
+(the aer_fabric_bridge and the engine's FPAA probe do).
 
 Live updates take effect within one output period: about 25 us host-to-effect at 32 MHz
 SPI (75 us at 4 MHz).
@@ -54,6 +63,11 @@ Off the Pi (no feature needed): `pika parse`, `pika dump`, `pika diff`.
 The state file (default `~/.local/state/aarnn-an231/board.json`) is the only record of
 what the chips hold, because the Pi.Ka does not connect MISO: nothing can be read back.
 `pika program` creates it; `pika update` changes it only after the board accepts an update.
+A live update between two designs writes the old design's leftover bytes back to their
+reset value (0), as a primary configuration would find them. An update that is rejected
+or fails part way marks the record `needs_heal`: live updates are then refused until
+`pika heal` (or the service) re-programs the primary and replays the recorded changes.
+Saves are fsynced and atomic.
 
 ## Configuration stream
 

@@ -428,7 +428,15 @@ impl PikaBoard {
         })();
         self.gpio.write(pins::CE0, true);
         let (after_dummy, transfer_us) = result?;
-        let after_config = self.status();
+        // ACTIVATE rises once the chips have auto-nulled (about 55 ms at
+        // 16 MHz): poll for it rather than reading once, so a slow chip is
+        // not reported as a rejected configuration. ERR_B low is final.
+        let deadline = Instant::now() + Duration::from_millis(250);
+        let mut after_config = self.status();
+        while after_config.err_b && !after_config.activate && Instant::now() < deadline {
+            sleep(Duration::from_millis(5));
+            after_config = self.status();
+        }
         let report = ProgramReport {
             bytes: stream.len(),
             spi_hz: self.spi_hz,

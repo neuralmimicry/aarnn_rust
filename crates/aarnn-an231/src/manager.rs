@@ -34,6 +34,12 @@ pub struct BoardState {
     /// (brown-out, reset) can be restored without the original file.
     #[serde(default)]
     pub primary_stream: Vec<u8>,
+    /// Set when the chips may no longer hold what this record says (an
+    /// update was rejected or failed part way, or a heal did not finish).
+    /// Live updates are refused, and `pika serve` heals, until a heal
+    /// succeeds.
+    #[serde(default)]
+    pub needs_heal: bool,
 }
 
 /// A planned change for one chip.
@@ -67,12 +73,14 @@ impl BoardState {
             primary_fingerprint: fingerprint(raw),
             updates_applied: 0,
             primary_stream: raw.to_vec(),
+            needs_heal: false,
         })
     }
 
     pub fn image(&self, chip: usize) -> Result<ConfigImage, ConfigError> {
+        let state = self.chips.get(chip).ok_or(ConfigError::NoChip(chip))?;
         let mut image = ConfigImage::default();
-        image.apply_blocks(&self.chips[chip].blocks)?;
+        image.apply_blocks(&state.blocks)?;
         Ok(image)
     }
 
@@ -107,7 +115,7 @@ impl BoardState {
             .count();
         let frame = Frame {
             header: Header::Update {
-                addr: self.chips[chip].addr,
+                addr: self.chips.get(chip).ok_or(ConfigError::NoChip(chip))?.addr,
             },
             control,
             blocks,
@@ -170,7 +178,10 @@ impl BoardState {
     pub fn commit(&mut self, plan: &UpdatePlan) -> Result<(), ConfigError> {
         let mut image = self.image(plan.chip)?;
         image.apply_blocks(&plan.frame.blocks)?;
-        self.chips[plan.chip].blocks = image.to_blocks();
+        self.chips
+            .get_mut(plan.chip)
+            .ok_or(ConfigError::NoChip(plan.chip))?
+            .blocks = image.to_blocks();
         self.updates_applied += 1;
         Ok(())
     }
@@ -180,17 +191,32 @@ impl BoardState {
         serde_json::from_str(&text).map_err(std::io::Error::other)
     }
 
-    /// Atomic write (temporary file, then rename).
+    /// Durable atomic write: temporary file, fsync, rename, fsync of the
+    /// directory, so a power cut leaves either the old or the new record.
     pub fn save(&self, path: &Path) -> std::io::Result<()> {
-        if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir)?;
-        }
+        use std::io::Write;
+        let dir = path
+            .parent()
+            .filter(|d| !d.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        std::fs::create_dir_all(dir)?;
         let tmp = path.with_extension("json.tmp");
-        std::fs::write(
-            &tmp,
-            serde_json::to_string_pretty(self).map_err(std::io::Error::other)?,
-        )?;
-        std::fs::rename(tmp, path)
+        {
+            let mut f = std::fs::File::create(&tmp)?;
+            f.write_all(
+                serde_json::to_string_pretty(self)
+                    .map_err(std::io::Error::other)?
+                    .as_bytes(),
+            )?;
+            f.sync_all()?;
+        }
+        std::fs::rename(&tmp, path)?;
+        // Persist the rename itself (best effort where directories cannot
+        // be opened).
+        if let Ok(d) = std::fs::File::open(dir) {
+            let _ = d.sync_all();
+        }
+        Ok(())
     }
 
     /// Stream bytes a full primary reconfiguration of every chip would take.
@@ -210,4 +236,37 @@ pub fn fingerprint(raw: &[u8]) -> String {
         h = h.wrapping_mul(0x0100_0000_01B3);
     }
     format!("fnv1a64:{h:016x}:{}", raw.len())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn records_without_newer_fields_load_and_unknown_chips_are_errors() {
+        // A record written before needs_heal existed.
+        let old = r#"{"schema_version":1,"chips":[{"addr":1,"blocks":[]}],
+            "primary_fingerprint":"x","updates_applied":3}"#;
+        let state: BoardState = serde_json::from_str(old).unwrap();
+        assert!(!state.needs_heal);
+        assert!(state.primary_stream.is_empty());
+        assert!(state.image(0).is_ok());
+        assert_eq!(state.image(9).unwrap_err(), ConfigError::NoChip(9));
+        assert!(state.plan(9, &ConfigImage::default()).is_err());
+    }
+
+    #[test]
+    fn saves_are_durable_and_atomic() {
+        let dir = std::env::temp_dir().join(format!("an231-save-{}", std::process::id()));
+        let path = dir.join("board.json");
+        let mut state: BoardState = serde_json::from_str(
+            r#"{"schema_version":1,"chips":[],"primary_fingerprint":"x","updates_applied":0}"#,
+        )
+        .unwrap();
+        state.needs_heal = true;
+        state.save(&path).unwrap();
+        assert_eq!(BoardState::load(&path).unwrap(), state);
+        assert!(!path.with_extension("json.tmp").exists());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 }
