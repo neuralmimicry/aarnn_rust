@@ -360,8 +360,8 @@ fn composer_rebuilds_public_designs_and_flags_new_placements() {
         );
         assert_eq!(c.image().unwrap(), image, "{name}");
     }
-    // Two oscillators on one chip: CAB1 (on IO5) and CAB4, both placements
-    // public; four use CAB2/CAB3, which no public design did for this layout.
+    // Oscillators in all four CABs: CAB1/CAB4 are public placements, CAB2/CAB3
+    // were checked on crowpi2, so a four-oscillator chip has no notes.
     let osc = chips("okika_4osc.ahf");
     let caps = |i: usize| cab(&osc[i], 1).caps();
     let mut two = ChipComposition::from_base(&osc[0]).unwrap();
@@ -379,19 +379,15 @@ fn composer_rebuilds_public_designs_and_flags_new_placements() {
     let mut four = two.clone();
     four.place(2, CabConfig::oscillator(caps(1))).unwrap();
     four.place(3, CabConfig::oscillator(caps(2))).unwrap();
-    assert_eq!(
-        four.notes(),
-        vec![
-            CompositionNote::UnseenPlacement {
-                cab: 2,
-                layout: CabLayout::OscillatorSine
-            },
-            CompositionNote::UnseenPlacement {
-                cab: 3,
-                layout: CabLayout::OscillatorSine
-            },
-        ]
-    );
+    assert!(four.notes().is_empty(), "{:?}", four.notes());
+    // A layout in a CAB neither a public design nor the hardware used.
+    let mut odd = two.clone();
+    odd.place(2, cab(&chips("okika_4osc_comp.ahf")[0], 1))
+        .unwrap();
+    assert!(odd.notes().contains(&CompositionNote::UnseenPlacement {
+        cab: 2,
+        layout: CabLayout::Comparator
+    }));
     // A four-chip primary of compositions parses back to the same images.
     let images: Vec<ConfigImage> = vec![
         two.image().unwrap(),
@@ -474,4 +470,152 @@ fn hardware_runs_kept_the_neighbouring_circuits_running() {
     }
     // The finished probe: no crossings (the negative result in routing.md).
     assert_eq!(rows[113][5], "0.0");
+}
+
+fn csv_rows(name: &str) -> Vec<Vec<String>> {
+    data(&format!("sweeps/{name}"))
+        .lines()
+        .skip(1)
+        .map(|l| l.split(',').map(String::from).collect())
+        .collect()
+}
+
+/// peak / threshold of a sine sliced by a comparator with this duty.
+fn peak(duty: f64) -> f64 {
+    1.0 / (std::f64::consts::PI * duty).cos()
+}
+
+#[test]
+fn bilinear_filter_matches_the_hardware_ratios() {
+    // Cint 46/92/255 against 185 at three oscillator frequencies.
+    let rows = csv_rows("bilinear_cint_fpaa0.csv");
+    let mut errs = Vec::new();
+    for target in ["80000", "40000", "120000"] {
+        let r: Vec<&Vec<String>> = rows.iter().filter(|x| x[0] == target).collect();
+        let f = r.iter().map(|x| x[4].parse::<f64>().unwrap()).sum::<f64>() / r.len() as f64;
+        let duty = |ci: &str| {
+            let v: Vec<f64> = r
+                .iter()
+                .filter(|x| x[2] == ci)
+                .map(|x| x[5].parse().unwrap())
+                .collect();
+            v.iter().sum::<f64>() / v.len() as f64
+        };
+        let base = BilinearFilter {
+            cin: 12,
+            cint: 185,
+            cout: 12,
+        };
+        for ci in [46u8, 92, 255] {
+            let model =
+                BilinearFilter { cint: ci, ..base }.magnitude(f, 4e6) / base.magnitude(f, 4e6);
+            let measured = peak(duty(&ci.to_string())) / peak(duty("185"));
+            errs.push((measured / model - 1.0).abs());
+            // one comparator clock of duty quantisation either way
+            let q = f / 4e6;
+            let lo = peak(duty(&ci.to_string()) - q) / peak(duty("185") + q);
+            let hi = peak(duty(&ci.to_string()) + q) / peak(duty("185") - q);
+            assert!(lo.min(hi) <= model && model <= lo.max(hi), "{target} {ci}");
+        }
+    }
+    let mean = errs.iter().sum::<f64>() / errs.len() as f64;
+    assert!(mean < 0.025, "mean {mean}");
+    // Cin (gain) and Cout (gain and corner) at 40 kHz.
+    let rows = csv_rows("bilinear_cin_cout_fpaa0.csv");
+    let f = rows
+        .iter()
+        .map(|x| x[3].parse::<f64>().unwrap())
+        .sum::<f64>()
+        / rows.len() as f64;
+    let duty = |b: &str, v: &str| {
+        let d: Vec<f64> = rows
+            .iter()
+            .filter(|x| x[0] == b && x[1] == v)
+            .map(|x| x[4].parse().unwrap())
+            .collect();
+        d.iter().sum::<f64>() / d.len() as f64
+    };
+    let base = BilinearFilter {
+        cin: 12,
+        cint: 185,
+        cout: 12,
+    };
+    let mut worst = 0.0f64;
+    for (byte, v) in [
+        ("7", 10u8),
+        ("7", 14),
+        ("6", 8),
+        ("6", 10),
+        ("6", 14),
+        ("6", 18),
+    ] {
+        let f2 = if byte == "7" {
+            BilinearFilter { cin: v, ..base }
+        } else {
+            BilinearFilter { cout: v, ..base }
+        };
+        let model = f2.magnitude(f, 4e6) / base.magnitude(f, 4e6);
+        let measured = peak(duty(byte, &v.to_string())) / peak(duty(byte, "12"));
+        worst = worst.max((measured / model - 1.0).abs());
+    }
+    assert!(worst < 0.01, "worst {worst}");
+}
+
+#[test]
+fn measure_paths_of_the_configurations_run_on_crowpi2() {
+    use aarnn_an231::routing::{ChipComposition, MeasurePath};
+    let comp = chips("okika_4osc_comp.ahf").remove(0);
+    let sonar1 = chips("okika_sonar_fpaa1.ahf").remove(0);
+    let sonar3 = chips("okika_sonar_fpaa3.ahf").remove(0);
+    let osc = |i: usize| cab(&chips("okika_4osc.ahf")[i], 1);
+    // F1: comparator in CAB1 reads an oscillator in CAB3 (IO5P = A1).
+    let mut f1 = ChipComposition::from_base(&comp).unwrap();
+    f1.place(1, cab(&sonar3, 1)).unwrap();
+    f1.place(3, osc(0)).unwrap();
+    f1.place(4, osc(1)).unwrap();
+    assert_eq!(
+        f1.measurable_oscillators(),
+        vec![MeasurePath {
+            oscillator_cab: 3,
+            comparator_cab: 1,
+            relay_cab: None,
+            selector: 1
+        }]
+    );
+    // F3: the same layout in CAB4 reads CAB3; IO5P switched to A4.
+    let mut f3 = ChipComposition::from_base(&comp).unwrap();
+    f3.place(4, cab(&sonar1, 4)).unwrap();
+    f3.place(3, osc(0)).unwrap();
+    f3.place(1, osc(1)).unwrap();
+    f3.select_io5p(4).unwrap();
+    assert_eq!(f3.measurable_oscillators()[0].selector, 4);
+    assert_eq!(
+        Io5Output::decode(&f3.image().unwrap()).unwrap().p,
+        DigitalSignal::Comparator(4)
+    );
+    // G1: an oscillator in CAB2, relayed by CAB3's band pass.
+    let mut g1 = ChipComposition::from_base(&comp).unwrap();
+    g1.place(1, cab(&sonar3, 1)).unwrap();
+    g1.place(2, osc(0)).unwrap();
+    g1.place(3, cab(&sonar3, 3)).unwrap();
+    g1.place(4, osc(1)).unwrap();
+    assert_eq!(g1.measurable_oscillators()[0].relay_cab, Some(3));
+    assert_eq!(g1.measurable_oscillators()[0].oscillator_cab, 2);
+    // 4osc_comp itself: CAB1's comparator reads CAB4.
+    let mut c = ChipComposition::from_base(&comp).unwrap();
+    c.place(1, cab(&comp, 1)).unwrap();
+    c.place(4, cab(&comp, 4)).unwrap();
+    assert_eq!(c.measurable_oscillators()[0].oscillator_cab, 4);
+}
+
+#[test]
+fn phase_c_and_d_stayed_inside_the_safety_limits() {
+    let rows = csv_rows("phase_cd_fpaa0.csv");
+    assert!(rows.len() > 100);
+    for r in &rows {
+        assert_eq!(r[4], "0x0", "throttled at {}", r[0]);
+        assert_eq!(r[5], "true", "pins at {}", r[0]);
+        let rise: f64 = r[2].parse::<f64>().unwrap() - r[3].parse::<f64>().unwrap();
+        assert!(rise <= 3.0, "temperature at {}", r[0]);
+    }
 }

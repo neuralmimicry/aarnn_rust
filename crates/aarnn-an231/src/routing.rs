@@ -744,8 +744,9 @@ pub const IO5P_SELECT: (u8, u8) = (0x01, 14);
 /// its IO5N from Clock0 (149 kHz) to Clock3 (244 kHz) with IO5P unchanged;
 /// byte 14 AA -> A1 made IO5P static (no comparator in that design) with
 /// IO5N unchanged; and the dual-input comparator of the
-/// GainBilinearComparator layout in CAB1 reached IO5P through code 1. Codes
-/// 2-4, B, C, E, F are inferred from the pattern, not seen.
+/// GainBilinearComparator layout reached IO5P through code 1 in CAB1 and
+/// code 4 in CAB4, switched live (A1 <-> A4) while both CABs were
+/// configured. Codes 2, 3, B, C, E, F are inferred from the pattern.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum DigitalSignal {
     Comparator(u8),
@@ -833,6 +834,8 @@ pub fn adjust_cap(v: f64) -> u8 {
 /// The corner formula and the synthesis are the generated
 /// `ot_setFilterLowPass`; with FPAASonar's 40 kHz / gain 1 request at 4 MHz
 /// it reproduces the primary's codes (Cin, Cint, Cout) = (12, 185, 12).
+/// Measured on crowpi2 through [`bilinear_probe`]: magnitude ratios over
+/// Cint, Cin and Cout match this model (see there).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BilinearFilter {
     pub cin: u8,
@@ -1223,8 +1226,7 @@ impl CabLayout {
         }
     }
 
-    /// CABs in which a public design placed this layout. Elsewhere the
-    /// bytes are a relocation no public design has used.
+    /// CABs in which a public design placed this layout.
     pub fn seen_in(self) -> &'static [u8] {
         match self {
             Self::OscillatorSine | Self::GainBilinearComparator | Self::GainWaveComparator => {
@@ -1235,6 +1237,46 @@ impl CabLayout {
             Self::FilterBiquad => &[2, 3],
         }
     }
+}
+
+impl CabLayout {
+    /// CABs in which this layout was configured on the Pi.Ka and seen to
+    /// work (crowpi2, 5 Dec 2026): the sine oscillator in all four (CAB2
+    /// read through CAB3's band pass, CAB3 through the comparator of
+    /// GainBilinearComparator in CAB1 or CAB4); GainBilinearComparator in
+    /// CAB1 and CAB4; the band passes in CAB2-3.
+    pub fn hardware_placements(self) -> &'static [u8] {
+        match self {
+            Self::OscillatorSine => &[1, 2, 3, 4],
+            Self::GainBilinearComparator => &[1, 4],
+            Self::FilterBiquad => &[2, 3],
+            Self::Comparator | Self::OscillatorTriSqr => &[1],
+            Self::SawSqComparator | Self::OscillatorSawSqr | Self::GainWaveComparator => &[],
+        }
+    }
+
+    /// The input slot that feeds this layout's comparator, if it has one
+    /// with a known input.
+    pub fn comparator_input(self) -> Option<u8> {
+        match self {
+            Self::Comparator => Some(0),
+            Self::GainBilinearComparator => Some(1),
+            _ => None,
+        }
+    }
+}
+
+/// How one oscillator of a composition can be measured on IO5P: the
+/// comparator in `comparator_cab` reads it (directly, or through the band
+/// pass in `relay_cab`), and bank 01 byte 14 = A0 | `selector` routes that
+/// comparator to IO5P. One path is measured at a time per chip; switching is
+/// a one-byte live update (measured on crowpi2: selector A1 <-> A4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MeasurePath {
+    pub oscillator_cab: u8,
+    pub comparator_cab: u8,
+    pub relay_cab: Option<u8>,
+    pub selector: u8,
 }
 
 impl CabConfig {
@@ -1252,7 +1294,8 @@ impl CabConfig {
 /// what no public design has shown.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum CompositionNote {
-    /// No public design placed this layout in this CAB.
+    /// Neither a public design nor a hardware check placed this layout in
+    /// this CAB.
     UnseenPlacement { cab: u8, layout: CabLayout },
     /// An input reads a CAB that holds nothing.
     InputFromEmptyCab { cab: u8, slot: u8, source: u8 },
@@ -1315,7 +1358,9 @@ impl ChipComposition {
         for (i, cfg) in self.cabs.iter().enumerate() {
             let Some(cfg) = cfg else { continue };
             let cab = i as u8 + 1;
-            if !cfg.layout.seen_in().contains(&cab) {
+            if !cfg.layout.seen_in().contains(&cab)
+                && !cfg.layout.hardware_placements().contains(&cab)
+            {
                 notes.push(CompositionNote::UnseenPlacement {
                     cab,
                     layout: cfg.layout,
@@ -1376,6 +1421,57 @@ impl ChipComposition {
         notes
     }
 
+    /// Oscillators that can be measured on IO5P, each through a comparator
+    /// whose input path a public design or a hardware check established.
+    pub fn measurable_oscillators(&self) -> Vec<MeasurePath> {
+        let layout = |cab: u8| self.cabs[usize::from(cab - 1)].as_ref();
+        let mut out = Vec::new();
+        for comparator_cab in 1..=4u8 {
+            let Some(cfg) = layout(comparator_cab) else {
+                continue;
+            };
+            let Some(slot) = cfg.layout.comparator_input() else {
+                continue;
+            };
+            let Some(Source::Cab(src)) = cfg.input_source(slot, comparator_cab) else {
+                continue;
+            };
+            let Some(src_cfg) = layout(src) else { continue };
+            let path = match src_cfg.layout {
+                CabLayout::OscillatorSine => Some((src, None)),
+                CabLayout::FilterBiquad => match src_cfg.input_source(0, src) {
+                    Some(Source::Cab(osc))
+                        if layout(osc).is_some_and(|c| c.layout == CabLayout::OscillatorSine) =>
+                    {
+                        Some((osc, Some(src)))
+                    }
+                    _ => None,
+                },
+                _ => None,
+            };
+            if let Some((oscillator_cab, relay_cab)) = path {
+                out.push(MeasurePath {
+                    oscillator_cab,
+                    comparator_cab,
+                    relay_cab,
+                    selector: comparator_cab,
+                });
+            }
+        }
+        out
+    }
+
+    /// Point IO5P at comparator `cab` (bank 01 byte 14), keeping IO5N.
+    /// The chip must already be in IO5 digital-output mode.
+    pub fn select_io5p(&mut self, cab: u8) -> Result<(), RoutingError> {
+        let mut io = Io5Output::decode(&self.base).ok_or(RoutingError::Composition(
+            CompositionNote::Io5AnalogWithoutSource,
+        ))?;
+        io.p = DigitalSignal::Comparator(cab);
+        io.apply(&mut self.base)?;
+        Ok(())
+    }
+
     /// The chip image; refused when a note is an error.
     pub fn image(&self) -> Result<ConfigImage, RoutingError> {
         if let Some(e) = self.notes().into_iter().find(CompositionNote::is_error) {
@@ -1434,13 +1530,14 @@ pub fn primary_stream(chips: &[ConfigImage]) -> Result<crate::config::ConfigStre
 /// 1 / cos(pi duty)`); changing only the filter's capacitors changes that
 /// amplitude by the filter's magnitude ratio.
 ///
-/// On crowpi2 (5 Dec 2026) this was configured on FPAA0 one byte at a time
-/// from `4osc_comp` (114 updates, every one accepted) but the finished chain
-/// gave no comparator crossings at any gain or threshold, so the signal path
-/// is not established: most likely the filter input (bank B byte 6, a
-/// hypothesis) does not read an oscillator in CAB4 the way it read the
-/// sonar's GainInv, or the comparator's reference needs the sonar's Voltage
-/// CAM. Treat this as an unverified composition.
+/// On crowpi2 (5 Dec 2026), built live one byte at a time from `4osc_comp`
+/// (114 accepted updates) the chain stayed silent, but programmed as a fresh
+/// primary it carries the oscillator to IO5P. Its comparator duty then
+/// measures the filter: peak ratios for Cint 46/92/255 against 185 at 40,
+/// 80 and 120 kHz, and for Cin and Cout at 40 kHz, follow
+/// [`BilinearFilter::magnitude`] (16 comparisons: mean 1.5 %, 8 of 9 Cint
+/// ratios inside the comparator's clock quantisation, the worst 11.5 % at a
+/// 50-clock period). Data: `tests/data/sweeps/bilinear_*`.
 pub fn bilinear_probe(
     base: &ConfigImage,
     filter: BilinearFilter,

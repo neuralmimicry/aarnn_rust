@@ -1,0 +1,121 @@
+utc,step,temp_c,base_temp_c,throttled,pins_ok,io5p_hz,io5p_high
+12:01:33,program D0_A1.ahf,52.1,51.6,0x0,true,0.0,0.00
+12:01:34,program D1_A1.ahf,52.5,51.6,0x0,true,0.0,0.00
+12:01:34,selector D1_A4.ahf,53.0,51.6,0x0,true,0.0,0.00
+12:01:34,selector D1_A1.ahf,52.1,51.6,0x0,true,0.0,0.00
+12:01:34,program D2_A1.ahf,53.0,51.6,0x0,true,0.0,0.00
+12:01:34,selector D2_A2.ahf,52.5,51.6,0x0,true,0.0,0.00
+12:01:34,selector D2_A4.ahf,52.1,51.6,0x0,true,0.0,0.00
+12:01:34,selector D2_A1.ahf,52.5,51.6,0x0,true,0.0,0.00
+12:01:35,program D3_A1.ahf,53.0,51.6,0x0,true,0.0,0.00
+12:01:35,selector D3_A2.ahf,52.5,51.6,0x0,true,0.0,0.00
+12:01:35,selector D3_A3.ahf,54.0,51.6,0x0,true,0.0,0.00
+12:01:35,selector D3_A4.ahf,52.5,51.6,0x0,true,0.0,0.00
+12:01:35,selector D3_A1.ahf,54.0,51.6,0x0,true,0.0,0.00
+12:02:29,program F1.ahf,53.5,52.1,0x0,true,80139.5,0.27
+12:02:29,again F1.ahf,53.5,52.1,0x0,true,80135.0,0.37
+12:02:30,program F2.ahf,52.5,52.1,0x0,true,271039.0,0.26
+12:02:30,again F2.ahf,54.0,52.1,0x0,true,272444.3,0.38
+12:02:30,program F3_A1.ahf,52.5,52.1,0x0,true,0.0,0.00
+12:02:30,again F3_A1.ahf,54.0,52.1,0x0,true,0.0,0.00
+12:02:30,selector F3_A4.ahf,53.5,52.1,0x0,true,79407.4,0.37
+12:02:30,again F3_A4.ahf,53.0,52.1,0x0,true,80133.5,0.37
+12:02:30,selector F3_A1.ahf,53.5,52.1,0x0,true,0.0,0.00
+12:02:31,again F3_A1.ahf,54.0,52.1,0x0,true,0.0,0.00
+12:03:24,program G1.ahf,52.5,54.0,0x0,true,80147.0,0.37
+12:03:25,again G1.ahf,54.5,54.0,0x0,true,80145.5,0.46
+12:03:25,program G2.ahf,54.0,54.0,0x0,true,272862.0,0.30
+12:03:25,again G2.ahf,54.0,54.0,0x0,true,270058.2,0.44
+12:03:25,program PROBE.ahf,53.0,54.0,0x0,true,80128.5,0.27
+12:03:25,again PROBE.ahf,53.5,54.0,0x0,true,80132.1,0.48
+12:03:25,bank 4 byte 6 = 0x08,54.0,54.0,0x0,true,80054.1,0.37
+12:03:26,again,54.5,54.0,0x0,true,80113.7,0.37
+12:03:26,bank 4 byte 6 = 0x20,54.0,54.0,0x0,true,80119.6,0.48
+12:03:26,bank 4 byte 6 = 0x10,54.0,54.0,0x0,true,80120.2,0.29
+12:03:26,again,54.0,54.0,0x0,true,80121.6,0.29
+12:03:26,bank 4 byte 6 = 0x20,53.0,54.0,0x0,true,78854.7,0.48
+12:03:26,bank 4 byte 6 = 0x40,54.0,54.0,0x0,true,0.0,0.00
+12:03:26,again,54.0,54.0,0x0,true,0.0,0.00
+12:03:26,bank 4 byte 6 = 0x20,53.5,54.0,0x0,true,80125.8,0.48
+12:03:27,bank 4 byte 6 = 0x80,54.5,54.0,0x0,true,0.0,0.00
+12:03:27,again,54.5,54.0,0x0,true,0.0,0.00
+12:03:27,bank 4 byte 6 = 0x20,53.5,54.0,0x0,true,80121.9,0.48
+12:03:27,bank 4 byte 6 = 0x04,54.0,54.0,0x0,true,80124.9,0.37
+12:03:27,again,54.0,54.0,0x0,true,80126.2,0.37
+12:03:27,bank 4 byte 6 = 0x20,54.5,54.0,0x0,true,80129.9,0.48
+12:03:27,bank 4 byte 6 = 0x02,54.5,54.0,0x0,true,80128.0,0.44
+12:03:27,again,54.5,54.0,0x0,true,80123.7,0.44
+12:03:28,bank 4 byte 6 = 0x20,54.0,54.0,0x0,true,80118.5,0.48
+12:03:28,bank 4 byte 6 = 0x01,54.0,54.0,0x0,true,79472.3,0.28
+12:03:28,again,54.0,54.0,0x0,true,80118.8,0.28
+12:03:28,bank 4 byte 6 = 0x20,53.0,54.0,0x0,true,80134.4,0.48
+12:04:07,program PROBE.ahf,53.0,53.5,0x0,true,78922.6,0.34
+12:04:07,bank 5 byte 4 = 0x0D bp1 gain 1,54.0,53.5,0x0,true,80118.6,0.43
+12:04:07,bank 7 byte 4 = 0x0D bp2 gain 1,54.0,53.5,0x0,true,0.0,0.00
+12:04:07,bank 3 byte 3 = 0x40 ref,54.0,53.5,0x0,true,79465.4,0.21
+12:04:07,bank 3 byte 4 = 0x40 ref,53.5,53.5,0x0,true,79391.7,0.21
+12:04:07,bank 3 byte 5 = 0x2E CINT f80k ref0x40,54.0,53.5,0x0,true,80118.1,0.37
+12:04:07,again CINT f80k ref0x40 0x2E,54.5,53.5,0x0,true,79247.6,0.37
+12:04:07,again CINT f80k ref0x40 0x2E,54.5,53.5,0x0,true,80122.3,0.37
+12:04:08,bank 3 byte 5 = 0x5C CINT f80k ref0x40,54.0,53.5,0x0,true,76315.6,0.33
+12:04:08,again CINT f80k ref0x40 0x5C,54.5,53.5,0x0,true,80031.8,0.33
+12:04:08,again CINT f80k ref0x40 0x5C,54.5,53.5,0x0,true,78691.1,0.33
+12:04:08,bank 3 byte 5 = 0xB9 CINT f80k ref0x40,54.5,53.5,0x0,true,78639.6,0.21
+12:04:08,again CINT f80k ref0x40 0xB9,55.0,53.5,0x0,true,80121.9,0.21
+12:04:08,again CINT f80k ref0x40 0xB9,54.0,53.5,0x0,true,77932.0,0.21
+12:04:09,bank 3 byte 5 = 0xFF CINT f80k ref0x40,54.5,53.5,0x0,true,0.0,0.00
+12:04:09,again CINT f80k ref0x40 0xFF,55.0,53.5,0x0,true,0.0,0.00
+12:04:09,again CINT f80k ref0x40 0xFF,54.5,53.5,0x0,true,0.0,0.00
+12:04:09,bank 3 byte 5 = 0xB9 CINT f80k ref0x40,54.5,53.5,0x0,true,78897.1,0.21
+12:04:09,again CINT f80k ref0x40 0xB9,55.5,53.5,0x0,true,80095.7,0.21
+12:04:09,again CINT f80k ref0x40 0xB9,55.0,53.5,0x0,true,79419.1,0.21
+12:04:09,bank 3 byte 3 = 0x20 ref,55.0,53.5,0x0,true,80120.9,0.37
+12:04:09,bank 3 byte 4 = 0x20 ref,55.0,53.5,0x0,true,80096.6,0.37
+12:04:10,bank 3 byte 5 = 0x2E CINT f80k ref0x20,53.5,53.5,0x0,true,80126.2,0.44
+12:04:10,again CINT f80k ref0x20 0x2E,54.5,53.5,0x0,true,80132.7,0.44
+12:04:10,again CINT f80k ref0x20 0x2E,55.0,53.5,0x0,true,80120.8,0.44
+12:04:10,bank 3 byte 5 = 0x5C CINT f80k ref0x20,56.0,53.5,0x0,true,80124.2,0.42
+12:04:10,again CINT f80k ref0x20 0x5C,55.0,53.5,0x0,true,79572.9,0.42
+12:04:10,again CINT f80k ref0x20 0x5C,55.0,53.5,0x0,true,80127.2,0.42
+12:04:10,bank 3 byte 5 = 0xB9 CINT f80k ref0x20,54.0,53.5,0x0,true,80104.7,0.37
+12:04:10,again CINT f80k ref0x20 0xB9,56.0,53.5,0x0,true,78674.3,0.37
+12:04:11,again CINT f80k ref0x20 0xB9,54.5,53.5,0x0,true,80087.8,0.37
+12:04:11,bank 3 byte 5 = 0xFF CINT f80k ref0x20,55.5,53.5,0x0,true,80127.6,0.33
+12:04:11,again CINT f80k ref0x20 0xFF,55.5,53.5,0x0,true,80118.3,0.33
+12:04:11,again CINT f80k ref0x20 0xFF,55.5,53.5,0x0,true,80114.3,0.33
+12:04:11,bank 3 byte 5 = 0xB9 CINT f80k ref0x20,54.5,53.5,0x0,true,80123.8,0.37
+12:04:11,again CINT f80k ref0x20 0xB9,55.0,53.5,0x0,true,79401.6,0.37
+12:04:11,again CINT f80k ref0x20 0xB9,56.0,53.5,0x0,true,80124.3,0.37
+12:04:11,bank 3 byte 3 = 0x10 ref,55.5,53.5,0x0,true,80119.9,0.44
+12:04:12,bank 3 byte 4 = 0x10 ref,54.5,53.5,0x0,true,80126.1,0.44
+12:04:12,bank 3 byte 5 = 0x2E CINT f80k ref0x10,55.0,53.5,0x0,true,80112.0,0.47
+12:04:12,again CINT f80k ref0x10 0x2E,55.5,53.5,0x0,true,80114.6,0.47
+12:04:12,again CINT f80k ref0x10 0x2E,55.5,53.5,0x0,true,80133.1,0.47
+12:04:12,bank 3 byte 5 = 0x5C CINT f80k ref0x10,55.5,53.5,0x0,true,80130.5,0.46
+12:04:12,again CINT f80k ref0x10 0x5C,54.5,53.5,0x0,true,80133.5,0.46
+12:04:12,again CINT f80k ref0x10 0x5C,55.0,53.5,0x0,true,80080.2,0.46
+12:04:12,bank 3 byte 5 = 0xB9 CINT f80k ref0x10,54.5,53.5,0x0,true,80120.2,0.44
+12:04:13,again CINT f80k ref0x10 0xB9,55.5,53.5,0x0,true,80124.5,0.44
+12:04:13,again CINT f80k ref0x10 0xB9,55.5,53.5,0x0,true,80125.3,0.44
+12:04:13,bank 3 byte 5 = 0xFF CINT f80k ref0x10,55.0,53.5,0x0,true,80123.4,0.42
+12:04:13,again CINT f80k ref0x10 0xFF,55.5,53.5,0x0,true,80107.8,0.42
+12:04:13,again CINT f80k ref0x10 0xFF,55.5,53.5,0x0,true,80119.4,0.42
+12:04:13,bank 3 byte 5 = 0xB9 CINT f80k ref0x10,55.0,53.5,0x0,true,80132.6,0.44
+12:04:13,again CINT f80k ref0x10 0xB9,55.5,53.5,0x0,true,80118.3,0.44
+12:04:13,again CINT f80k ref0x10 0xB9,54.5,53.5,0x0,true,80115.1,0.44
+12:04:53,osc 80000 ref 0x30,55.0,55.0,0x0,true,79987.6,0.30
+12:04:54,rep 1 at 80000,54.0,55.0,0x0,true,79989.9,0.30
+12:04:54,rep 2 at 80000,54.5,55.0,0x0,true,79995.4,0.30
+12:04:55,rep 3 at 80000,54.0,55.0,0x0,true,79995.8,0.30
+12:04:55,osc 40000 ref 0x98,55.5,55.0,0x0,true,40059.1,0.31
+12:04:56,rep 1 at 40000,55.5,55.0,0x0,true,40063.5,0.31
+12:04:56,rep 2 at 40000,54.5,55.0,0x0,true,40069.7,0.31
+12:04:57,rep 3 at 40000,56.0,55.0,0x0,true,40068.5,0.31
+12:04:57,osc 120000 ref 0x10,55.0,55.0,0x0,true,119656.8,0.30
+12:04:58,rep 1 at 120000,54.5,55.0,0x0,true,119957.2,0.30
+12:04:58,rep 2 at 120000,54.5,55.0,0x0,true,119964.8,0.30
+12:04:59,rep 3 at 120000,55.5,55.0,0x0,true,119953.0,0.30
+12:06:37,C4 osc 40k ref 0x98,55.0,54.0,0x0,true,39859.0,0.31
+12:06:38,C4 rep 1,55.0,54.0,0x0,true,39187.8,0.31
+12:06:39,C4 rep 2,54.5,54.0,0x0,true,39863.3,0.31
+12:06:40,C4 rep 3,54.5,54.0,0x0,true,39860.3,0.31
