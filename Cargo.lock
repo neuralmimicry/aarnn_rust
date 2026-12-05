@@ -26,6 +26,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "aarnn-ames-web"
+version = "0.1.0"
+dependencies = [
+ "aarnn-fpaa-orchestrator",
+ "async-stream",
+ "axum",
+ "futures-core",
+ "hex",
+ "http-body-util",
+ "reqwest 0.13.5",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tokio",
+ "tower",
+]
+
+[[package]]
 name = "aarnn-an231"
 version = "0.1.0"
 dependencies = [

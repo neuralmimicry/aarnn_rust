@@ -9,7 +9,7 @@ version = "0.1.56"
 edition = "2024"
 
 [workspace]
-members = [".", "tools/xtask", "crates/aarnn-aer-legacy", "crates/aarnn-embodiment", "crates/aarnn-embodiment-ffi", "crates/aarnn-explorer", "crates/aarnn-connectome-import", "crates/aarnn-ames", "crates/aarnn-an231", "crates/aarnn-fpaa-orchestrator", "adapters/mujoco", "adapters/webots"]
+members = [".", "tools/xtask", "crates/aarnn-aer-legacy", "crates/aarnn-embodiment", "crates/aarnn-embodiment-ffi", "crates/aarnn-explorer", "crates/aarnn-connectome-import", "crates/aarnn-ames", "crates/aarnn-an231", "crates/aarnn-fpaa-orchestrator", "crates/aarnn-ames-web", "adapters/mujoco", "adapters/webots"]
 default-members = ["."]
 resolver = "2"
 
@@ -279,4 +279,9 @@ mpi-sys = { path = "third_party/mpi-sys" }
 # AMES runs numerical searches in its tests and CLI; optimise the crate
 # itself in dev builds (dependencies keep the default profile).
 [profile.dev.package.aarnn-ames]
+opt-level = 3
+
+# The AMES web service autoroutes PCBs in its tests; optimise the crate
+# itself in dev builds for the same reason.
+[profile.dev.package.aarnn-ames-web]
 opt-level = 3
