@@ -279,6 +279,22 @@ impl Comparator {
     pub fn block(&self, cab: u8) -> Result<Block, CamError> {
         Ok(Block::new(cab_bank_a(cab)?, 0, vec![self.c0, self.c1])?)
     }
+
+    /// The comparator as a slow ADC: the peak of a sine input, in units of
+    /// the comparator reference, from the measured duty at this threshold
+    /// (peak = (C1/C0) / cos(pi * duty)). None when the duty carries no
+    /// amplitude information (no crossings, or the threshold at zero).
+    ///
+    /// On crowpi2 this read Okika's oscillator at 1.505 x ref (1.472 from the
+    /// threshold sweeps), and showed its amplitude bytes: byte 2 damps
+    /// (1.785 / 1.505 / 0.927 at codes 1 / 2 / 3, stops at 4), byte 7
+    /// regenerates (1.514 at 2 rising to 1.902 at 12, stops at 1).
+    pub fn sine_peak_from_duty(&self, duty: f64) -> Option<f64> {
+        if self.c0 == 0 || self.c1 == 0 || !(0.0..0.5).contains(&duty) || duty == 0.0 {
+            return None;
+        }
+        Some(f64::from(self.c1) / f64::from(self.c0) / (std::f64::consts::PI * duty).cos())
+    }
 }
 
 fn amplitude_code(coupling: u32, ratio: f64) -> u8 {
@@ -422,6 +438,18 @@ mod tests {
         }
         // Okika's own setting gives about a third.
         assert!((Comparator { c0: 0xFC, c1: 0xBD }.predict_duty() - 0.33).abs() < 0.01);
+    }
+
+    #[test]
+    fn comparator_reads_sine_amplitude_from_duty() {
+        let c = Comparator { c0: 0xFC, c1: 0xBD };
+        // Round trip with the duty model at the calibrated peak.
+        let peak = c.sine_peak_from_duty(c.predict_duty()).unwrap();
+        assert!((peak - COMPARATOR_PEAK_RATIO).abs() < 1e-9);
+        // Okika's oscillator as read on hardware: duty 0.334.
+        assert!((c.sine_peak_from_duty(0.334).unwrap() - 1.505).abs() < 0.01);
+        assert!(c.sine_peak_from_duty(0.0).is_none());
+        assert!(c.sine_peak_from_duty(0.6).is_none());
     }
 
     #[test]

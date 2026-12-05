@@ -226,6 +226,16 @@ The frequency does not move. `cam::Comparator` predicts and synthesises the code
 `pika duty --chip 0 --duty 0.25` (or `{"op":"duty",...}` on `pika serve`) sets it closed
 loop. On hardware: 0.10 -> 0.102, 0.25 -> 0.248, 0.45 -> 0.449, each a 10-byte update.
 
+### The comparator as an ADC
+
+With the threshold fixed at C1/C0, the measured duty gives the peak of a sine input:
+`peak = (C1/C0) / cos(pi * duty)` (`Comparator::sine_peak_from_duty`). On crowpi2 it read
+Okika's oscillator at 1.505 x the comparator reference, and showed the oscillator's
+amplitude bytes (CAB bank A bytes 2 and 7): byte 2 damps (peak 1.785 / 1.505 / 0.927 at
+codes 1 / 2 / 3; the oscillation stops at 4), byte 7 regenerates (1.514 at 2 rising to
+1.902 at 12; stops at 1). This gives AMES an on-chip analogue measurement path where the
+Pi only sees digital lines.
+
 ## Sources
 
 - Okika Pi.Ka Board Python Programming Quick Start (Rev 4 PCB, with schematic) and the
