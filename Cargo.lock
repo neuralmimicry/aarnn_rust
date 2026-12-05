@@ -105,6 +105,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "aarnn-fpaa-orchestrator"
+version = "0.1.0"
+dependencies = [
+ "aarnn-an231",
+ "clap",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "aarnn-mujoco"
 version = "0.1.0"
 dependencies = [
@@ -138,6 +149,7 @@ version = "0.1.57"
 dependencies = [
  "aarnn-aer-legacy",
  "aarnn-biox6-exporter",
+ "aarnn-fpaa-orchestrator",
  "anyhow",
  "argon2",
  "async-stream",

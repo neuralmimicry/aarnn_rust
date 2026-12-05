@@ -564,6 +564,65 @@ mod tests {
     }
 
     #[test]
+    fn layer_rhythm_fields_set_the_layer_drive_before_spikes() {
+        let mut runner = Runner::new(
+            LIFParams::default(),
+            STDPParams::default(),
+            NetworkConfig::default(),
+            NeuronModel::Lif,
+            Learning::Stdp,
+        );
+        let mut controller = SuperdenseController::new();
+        let field = |id, kind, value| {
+            FieldEvent::new(
+                EventId::new(id).unwrap(),
+                LogicalTag::ZERO,
+                FieldScope::Layer(0),
+                crate::field_events::FieldCadence::Once,
+                FieldReduction::Replace,
+                kind,
+                value,
+            )
+            .unwrap()
+        };
+        for event in [
+            field(20, FieldKind::LayerRhythmAmplitude, 2.5),
+            field(21, FieldKind::LayerRhythmFrequencyHz, 8.0),
+            field(22, FieldKind::LayerRhythmPhase, 1.0),
+        ] {
+            controller.schedule_field_event(event).unwrap();
+        }
+        controller.step(&mut runner, None).unwrap();
+        assert_eq!(
+            runner.layer_rhythms.first().copied(),
+            Some(crate::field_events::LayerRhythm {
+                amplitude: 2.5,
+                freq_hz: 8.0,
+                phase_rad: 1.0,
+            })
+        );
+        assert_eq!(
+            controller.pending_len(),
+            0,
+            "one-shot settings do not recur"
+        );
+
+        // A layer the runner does not have is rejected, not silently grown.
+        let missing = FieldEvent::new(
+            EventId::new(23).unwrap(),
+            LogicalTag::ZERO,
+            FieldScope::Layer(10_000),
+            crate::field_events::FieldCadence::Once,
+            FieldReduction::Replace,
+            FieldKind::LayerRhythmAmplitude,
+            1.0,
+        )
+        .unwrap();
+        assert!(runner.apply_field_event(&missing).is_err());
+        assert_eq!(runner.layer_rhythms.len(), 1);
+    }
+
+    #[test]
     fn field_reductions_are_applied_in_canonical_order_before_spikes() {
         let mut runner = Runner::new(
             LIFParams::default(),

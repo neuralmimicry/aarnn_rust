@@ -67,6 +67,8 @@ pub mod federation;
 pub mod field_events;
 /// FPAA discovery, verification, and routing helpers.
 pub mod fpaa;
+/// Link between a directly stepped runner and the FPAA orchestrator.
+pub mod fpaa_link;
 /// Persistent, shared-filesystem-backed FPV render jobs for the web interface.
 pub mod fpv_render_jobs;
 /// Rust output generated from the versioned management protobuf schema.

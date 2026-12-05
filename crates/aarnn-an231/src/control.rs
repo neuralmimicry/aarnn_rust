@@ -403,6 +403,12 @@ pub struct RhythmReport {
     pub expected_hz: f64,
     pub gain: f64,
     pub caps: [u8; 8],
+    /// The chip's clock codes (system prescaler, Clock0 divisor) and the
+    /// resulting CAB clock: with `caps` they fully specify the oscillator.
+    #[serde(default)]
+    pub clocks: (u8, u8),
+    #[serde(default)]
+    pub f_cab_hz: f64,
     /// 0 when the codes already held were the best for this target.
     pub sent_bytes: usize,
     pub synth_us: f64,
@@ -494,6 +500,8 @@ pub fn set_rhythm(
         expected_hz: osc.predict_hz_cal(f_cab, table) * gain,
         gain,
         caps: osc.caps,
+        clocks,
+        f_cab_hz: f_cab,
         sent_bytes,
         synth_us,
         write_us,

@@ -9,12 +9,13 @@ version = "0.1.57"
 edition = "2024"
 
 [workspace]
-members = [".", "tools/xtask", "crates/aarnn-aer-legacy", "crates/aarnn-embodiment", "crates/aarnn-embodiment-ffi", "crates/aarnn-explorer", "crates/aarnn-connectome-import", "crates/aarnn-ames", "crates/aarnn-an231", "adapters/mujoco", "adapters/webots"]
+members = [".", "tools/xtask", "crates/aarnn-aer-legacy", "crates/aarnn-embodiment", "crates/aarnn-embodiment-ffi", "crates/aarnn-explorer", "crates/aarnn-connectome-import", "crates/aarnn-ames", "crates/aarnn-an231", "crates/aarnn-fpaa-orchestrator", "adapters/mujoco", "adapters/webots"]
 default-members = ["."]
 resolver = "2"
 
 [dependencies]
 aarnn-aer-legacy = { path = "crates/aarnn-aer-legacy" }
+aarnn-fpaa-orchestrator = { path = "crates/aarnn-fpaa-orchestrator", optional = true }
 ndarray = { version = "0.17", features = ["blas", "rayon"] }
 ndarray-rand = "0.16"
 rand = { version = "0.10", features = ["thread_rng"] }
@@ -129,6 +130,11 @@ ui_screenshot = ["ui", "robot_io", "dep:image"]
 
 # Experimental: enable 3D spatial growth of the hidden topology
 growth3d = []
+
+# FPAA orchestrator: runs crates/aarnn-fpaa-orchestrator beside a directly
+# stepped runner (selected at run time by AARNN_FPAA_ORCHESTRATOR; see
+# src/fpaa_link.rs). Off by default; without the runtime setting nothing changes.
+fpaa-orchestrator = ["dep:aarnn-fpaa-orchestrator"]
 
 # Experimental: neuron morphology data structures and AARNN extras
 morpho = []

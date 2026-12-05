@@ -352,6 +352,14 @@ jobs:
         # Runs on both architectures: the board host is a 64-bit Pi.
         run: cargo test --locked -p aarnn-an231 --all-features
 
+      - name: Run FPAA orchestrator crate tests
+        # crates/aarnn-fpaa-orchestrator is a workspace crate outside the
+        # default members. Its tests are hardware-free: telemetry, kernel
+        # selection, evolution, the simulated board, the threaded runtime
+        # and a seeded end-to-end loop whose decision log must be identical
+        # run to run. Runs on both architectures (the board host is a Pi).
+        run: cargo test --locked -p aarnn-fpaa-orchestrator
+
       - name: Run doctests and Phase 0 fixture
         env:
           NM_DISABLE_OPENCL: "1"

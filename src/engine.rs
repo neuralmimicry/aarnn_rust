@@ -210,13 +210,16 @@ pub struct RunnerEngine {
 
 impl RunnerEngine {
     pub fn new(spec: EngineSpec) -> anyhow::Result<Self> {
-        let runner = Runner::new(
+        let mut runner = Runner::new(
             spec.lif.clone(),
             spec.stdp.clone(),
             spec.net.clone(),
             spec.neuron_model()?,
             spec.learning()?,
         );
+        if let Some(note) = crate::fpaa_link::attach_from_env(&mut runner) {
+            eprintln!("{note}");
+        }
         let status = Self::status_from_runner(&runner, &spec);
         Ok(Self {
             spec,
@@ -853,6 +856,9 @@ impl RunnerEngine {
         } else {
             let mut spec = self.spec.clone();
             spec.net = cfg;
+            // An attached field source (e.g. the FPAA orchestrator) outlives
+            // the rebuilt runner rather than being restarted.
+            let source = self.runner.detach_layer_field_source();
             self.runner = Runner::new(
                 spec.lif.clone(),
                 spec.stdp.clone(),
@@ -860,6 +866,9 @@ impl RunnerEngine {
                 spec.neuron_model()?,
                 spec.learning()?,
             );
+            if let Some(source) = source {
+                self.runner.attach_layer_field_source(source);
+            }
             self.spec = spec;
         }
         #[cfg(feature = "superdense_executor")]

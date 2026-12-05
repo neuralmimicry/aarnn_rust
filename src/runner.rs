@@ -69,7 +69,7 @@ use crate::config::{
 use crate::config::{IzhikevichParams, LIFParams, NetworkConfig, NeuromodSignal, STDPParams};
 #[cfg(feature = "growth3d")]
 use crate::deterministic::{LogicalTag, NeuronId, StateDigestBuilder, SubShardId};
-use crate::field_events::{FieldEvent, FieldKind, FieldReduction, FieldScope};
+use crate::field_events::{FieldEvent, FieldKind, FieldReduction, FieldScope, LayerRhythm};
 #[cfg(feature = "growth3d")]
 use crate::hierarchical_sharding::{
     BiologicalAreaVolume, BiologicalEllipsoid, BiologicalGrowthDecision, BiologicalGrowthSpace,
@@ -411,6 +411,10 @@ pub struct SnapshotRuntimeState {
     /// Explicit field values admitted at a logical boundary.  Defaults keep
     /// snapshots written before field events readable.
     pub ambient_field_drive: f32,
+    /// Per-layer rhythm drives set by layer-rhythm field events; empty in
+    /// snapshots written before they existed.
+    #[serde(default)]
+    pub layer_rhythms: Vec<LayerRhythm>,
     pub perceptual_field_drive: f64,
     /// Mean sensory prediction error from the most recently admitted input.
     /// This is persisted so derived next-tick neuromodulator field events can
@@ -1626,6 +1630,30 @@ struct SpawnEnergyDepletionZone {
     radius: f32,
 }
 
+/// An external source of field events for a directly stepped runner, for
+/// example the FPAA orchestrator (`crates/aarnn-fpaa-orchestrator`).
+///
+/// At each direct [`Runner::step`] the runner asks for the events due at
+/// the tick about to run and applies them before any biological work, then
+/// reports the committed tick's per-layer spike counts. The source owns the
+/// record of what it returned at which tick: that record, not the live
+/// producer, is what a replay admits. The superdense executor does not
+/// consult a source; schedule its events through
+/// `SuperdenseController::schedule_field_event` instead.
+pub trait LayerFieldSource: Send + Sync {
+    /// Valid field events to apply before the biological work of `tick`.
+    fn due_events(&mut self, tick: u64, t_ms: f64) -> Vec<FieldEvent>;
+    /// The committed tick's spikes per hidden layer and the layer sizes.
+    fn observe(
+        &mut self,
+        tick: u64,
+        t_ms: f64,
+        dt_ms: f64,
+        layer_spikes: &[u32],
+        layer_cells: &[u32],
+    );
+}
+
 /// Interactive executor holding parameters, weights, membrane state, and
 /// optional morphology/routing caches. See module docs for an overview.
 pub struct Runner {
@@ -1760,6 +1788,13 @@ pub struct Runner {
     pub external_reward: f32,
     // Explicit scheduled field state applied by the causal executor.
     pub ambient_field_drive: f32,
+    /// Per-layer sinusoidal drives (index = hidden layer), set only by
+    /// layer-rhythm field events, e.g. an FPAA oscillator's measured rhythm.
+    pub layer_rhythms: Vec<LayerRhythm>,
+    /// Optional external field-event source consulted by direct `step()`.
+    layer_field_source: Option<Box<dyn LayerFieldSource>>,
+    /// Events from the source that failed validation or application.
+    layer_field_rejections: u64,
     pub perceptual_field_drive: f64,
     /// Mean sensory prediction error from the most recently admitted input.
     /// It is an explicit causal input to the next neuromodulator field event.
@@ -6744,6 +6779,9 @@ impl Runner {
             resonance_level: 0.0,
             external_reward: 0.0,
             ambient_field_drive: 0.0,
+            layer_rhythms: Vec::new(),
+            layer_field_source: None,
+            layer_field_rejections: 0,
             perceptual_field_drive: 0.0,
             perceptual_mean_error: 0.0,
             sleep_active: false,
@@ -7194,6 +7232,7 @@ impl Runner {
             resonance_level: self.resonance_level,
             external_reward: self.external_reward,
             ambient_field_drive: self.ambient_field_drive,
+            layer_rhythms: self.layer_rhythms.clone(),
             perceptual_field_drive: self.perceptual_field_drive,
             perceptual_mean_error: self.perceptual_mean_error,
             sleep_active: self.sleep_active,
@@ -7391,6 +7430,7 @@ impl Runner {
         self.resonance_level = state.resonance_level;
         self.external_reward = state.external_reward;
         self.ambient_field_drive = state.ambient_field_drive;
+        self.layer_rhythms = state.layer_rhythms;
         self.perceptual_field_drive = state.perceptual_field_drive;
         self.perceptual_mean_error = state.perceptual_mean_error;
         self.sleep_active = state.sleep_active;
@@ -8416,6 +8456,7 @@ impl Runner {
         self.resonance_level = 0.0;
         self.external_reward = 0.0;
         self.ambient_field_drive = 0.0;
+        self.layer_rhythms.clear();
         self.perceptual_field_drive = 0.0;
         self.perceptual_mean_error = 0.0;
         self.sleep_active = false;
@@ -10616,6 +10657,8 @@ impl Runner {
     ///   using exact per‑synapse delays.
     pub fn step(&mut self, s_t_external: Option<&[i8]>) -> StepOut {
         let current_tick = self.t;
+        let start_ms = self.t_ms;
+        self.admit_layer_field_source_events(current_tick as u64, start_ms);
         // A direct step has no executor to publish the global neuromodulator
         // and resonance fields, so the kernel updates them itself, as in a
         // build without the superdense executor.
@@ -10624,7 +10667,63 @@ impl Runner {
             .expect("legacy runner tick overflow");
         output.t = self.t;
         output.t_ms = self.t_ms;
+        self.report_layer_field_source_tick(current_tick as u64, start_ms, &output);
         output
+    }
+
+    /// Attach an external field-event source consulted by direct `step()`
+    /// calls (see [`LayerFieldSource`]); returns the one it replaces.
+    pub fn attach_layer_field_source(
+        &mut self,
+        source: Box<dyn LayerFieldSource>,
+    ) -> Option<Box<dyn LayerFieldSource>> {
+        self.layer_field_source.replace(source)
+    }
+
+    /// Detach the external field-event source, if any.
+    pub fn detach_layer_field_source(&mut self) -> Option<Box<dyn LayerFieldSource>> {
+        self.layer_field_source.take()
+    }
+
+    /// Events from the attached source that were invalid or not applicable.
+    pub fn layer_field_rejections(&self) -> u64 {
+        self.layer_field_rejections
+    }
+
+    fn admit_layer_field_source_events(&mut self, tick: u64, t_ms: f64) {
+        let Some(mut source) = self.layer_field_source.take() else {
+            return;
+        };
+        for event in source.due_events(tick, t_ms) {
+            if let Err(error) = self.apply_field_event(&event) {
+                self.layer_field_rejections = self.layer_field_rejections.saturating_add(1);
+                if self.layer_field_rejections.is_power_of_two() {
+                    eprintln!(
+                        "[fields] rejected external field event at tick {tick}: {error} ({} so far)",
+                        self.layer_field_rejections
+                    );
+                }
+            }
+        }
+        self.layer_field_source = Some(source);
+    }
+
+    fn report_layer_field_source_tick(&mut self, tick: u64, t_ms: f64, output: &StepOut) {
+        if self.layer_field_source.is_none() {
+            return;
+        }
+        let spikes: Vec<u32> = output
+            .spk_h
+            .iter()
+            .map(|layer| layer.iter().filter(|&&spike| spike != 0).count() as u32)
+            .collect();
+        let cells: Vec<u32> = (0..output.spk_h.len())
+            .map(|layer| self.layer_size(layer) as u32)
+            .collect();
+        let dt_ms = self.lif.dt;
+        if let Some(source) = self.layer_field_source.as_mut() {
+            source.observe(tick, t_ms, dt_ms, &spikes, &cells);
+        }
     }
 
     /// Execute the temporary monolithic kernel under an executor-owned logical
@@ -10694,6 +10793,18 @@ impl Runner {
         };
 
         match event.kind {
+            kind @ (FieldKind::LayerRhythmAmplitude
+            | FieldKind::LayerRhythmFrequencyHz
+            | FieldKind::LayerRhythmPhase) => {
+                // validate() guarantees a layer scope and Replace reduction.
+                let Some(layer) = layer else {
+                    return Err(FieldApplicationError::UnsupportedScope(event.scope));
+                };
+                if self.layer_rhythms.len() <= layer {
+                    self.layer_rhythms.resize(layer + 1, LayerRhythm::default());
+                }
+                self.layer_rhythms[layer].set(kind, event.value);
+            }
             FieldKind::HomeostaticThresholdDelta => {
                 let delta = event.value;
                 if let Some(layer) = layer {
@@ -12884,6 +12995,23 @@ impl Runner {
                 self.x_pre_h[l].mapv_inplace(|x| x * self.decay_pre);
             }
             self.x_post_o.mapv_inplace(|x| x * self.decay_post);
+        }
+
+        // Per-layer rhythm drives admitted by layer-rhythm field events (for
+        // example an FPAA oscillator's measured frequency). The drive is a
+        // pure function of logical time, so replay reproduces it exactly.
+        if !self.layer_rhythms.is_empty() {
+            let dt_ms = self.lif.dt;
+            let t_ms = self.t_ms;
+            for l in 0..num_hidden_layers.min(self.layer_rhythms.len()) {
+                let drive = self.layer_rhythms[l].drive(t_ms, dt_ms);
+                if drive != 0.0 {
+                    let nj = self.layer_size(l).min(self.v_h[l].len());
+                    for v in self.v_h[l].iter_mut().take(nj) {
+                        *v += drive;
+                    }
+                }
+            }
         }
 
         // Layer 0 input current
@@ -26905,6 +27033,152 @@ mod tests {
         net.growth_cooldown_ms = 0.0;
         net.global_growth_cooldown_ms = 0.0;
         Runner::new(lif, stdp, net, NeuronModel::Lif, Learning::Stdp)
+    }
+
+    #[test]
+    fn layer_rhythms_survive_a_runtime_snapshot_round_trip() {
+        let mut runner = mk_runner();
+        runner.layer_rhythms = vec![LayerRhythm {
+            amplitude: 1.5,
+            freq_hz: 6.25,
+            phase_rad: -0.5,
+        }];
+        let state = runner.snapshot_runtime_state();
+        let json = serde_json::to_string(&state).expect("runtime state json");
+        let decoded: SnapshotRuntimeState = serde_json::from_str(&json).expect("decode");
+        let mut restored = mk_runner();
+        restored.apply_snapshot_runtime_state(decoded);
+        assert_eq!(restored.layer_rhythms, runner.layer_rhythms);
+
+        // Snapshots written before layer rhythms existed still decode.
+        let mut value = serde_json::to_value(&state).expect("value");
+        value.as_object_mut().unwrap().remove("layer_rhythms");
+        let old: SnapshotRuntimeState = serde_json::from_value(value).expect("old snapshot");
+        assert!(old.layer_rhythms.is_empty());
+    }
+
+    #[test]
+    fn layer_field_source_events_apply_at_their_tick_and_ticks_are_reported() {
+        use crate::deterministic::{EventId, LogicalTag};
+        use crate::field_events::{FieldCadence, FieldReduction, FieldScope};
+        use std::sync::{Arc, Mutex};
+
+        #[derive(Default)]
+        struct Seen {
+            observed: Vec<(u64, Vec<u32>, Vec<u32>)>,
+        }
+        struct Scripted {
+            seen: Arc<Mutex<Seen>>,
+        }
+        impl LayerFieldSource for Scripted {
+            fn due_events(&mut self, tick: u64, _t_ms: f64) -> Vec<FieldEvent> {
+                let event = |id, scope, kind, value| {
+                    FieldEvent::new(
+                        EventId::new(id).unwrap(),
+                        LogicalTag::new(tick, 0),
+                        scope,
+                        FieldCadence::Once,
+                        FieldReduction::Replace,
+                        kind,
+                        value,
+                    )
+                    .unwrap()
+                };
+                match tick {
+                    2 => vec![
+                        event(
+                            1,
+                            FieldScope::Layer(0),
+                            FieldKind::LayerRhythmFrequencyHz,
+                            12.5,
+                        ),
+                        event(
+                            2,
+                            FieldScope::Layer(0),
+                            FieldKind::LayerRhythmAmplitude,
+                            0.75,
+                        ),
+                        // Valid event, but the runner has no layer 7.
+                        event(
+                            3,
+                            FieldScope::Layer(7),
+                            FieldKind::LayerRhythmAmplitude,
+                            1.0,
+                        ),
+                    ],
+                    _ => Vec::new(),
+                }
+            }
+            fn observe(
+                &mut self,
+                tick: u64,
+                _t_ms: f64,
+                dt_ms: f64,
+                spikes: &[u32],
+                cells: &[u32],
+            ) {
+                assert!(dt_ms > 0.0);
+                self.seen
+                    .lock()
+                    .unwrap()
+                    .observed
+                    .push((tick, spikes.to_vec(), cells.to_vec()));
+            }
+        }
+
+        let mut runner = mk_runner();
+        runner.net.growth_enabled = false;
+        let seen = Arc::new(Mutex::new(Seen::default()));
+        assert!(
+            runner
+                .attach_layer_field_source(Box::new(Scripted { seen: seen.clone() }))
+                .is_none()
+        );
+        runner.step(None);
+        runner.step(None);
+        assert!(runner.layer_rhythms.is_empty(), "nothing due before tick 2");
+        runner.step(None);
+        assert_eq!(runner.layer_rhythms[0].freq_hz, 12.5);
+        assert_eq!(runner.layer_rhythms[0].amplitude, 0.75);
+        assert_eq!(runner.layer_field_rejections(), 1);
+        let seen = seen.lock().unwrap();
+        let ticks: Vec<u64> = seen.observed.iter().map(|(t, _, _)| *t).collect();
+        assert_eq!(ticks, vec![0, 1, 2]);
+        for (_, spikes, cells) in &seen.observed {
+            assert_eq!(spikes.len(), runner.net.num_hidden_layers);
+            assert_eq!(cells.len(), spikes.len());
+            assert!(spikes.iter().zip(cells).all(|(s, c)| s <= c));
+        }
+        drop(seen);
+        assert!(runner.detach_layer_field_source().is_some());
+    }
+
+    #[test]
+    fn layer_rhythm_drive_reaches_the_layer_membrane() {
+        let mut base = mk_runner();
+        base.net.growth_enabled = false;
+        let mut driven = mk_runner();
+        driven.net.growth_enabled = false;
+        // Peak drive at t = 0 (phase pi/2), strong enough to dominate.
+        driven.layer_rhythms = vec![LayerRhythm {
+            amplitude: 50.0,
+            freq_hz: 1.0,
+            phase_rad: std::f64::consts::FRAC_PI_2,
+        }];
+        let before = driven.v_h[0].clone();
+        let mut base_spikes = 0usize;
+        let mut driven_spikes = 0usize;
+        for _ in 0..20 {
+            base_spikes += base.step(None).spk_h[0].iter().filter(|&&s| s != 0).count();
+            driven_spikes += driven.step(None).spk_h[0]
+                .iter()
+                .filter(|&&s| s != 0)
+                .count();
+        }
+        assert!(
+            driven_spikes > base_spikes,
+            "driven {driven_spikes} vs base {base_spikes}, v before {before:?}"
+        );
     }
 
     fn mk_aarnn_growth_runner() -> Runner {
