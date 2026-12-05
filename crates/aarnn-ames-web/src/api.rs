@@ -102,6 +102,8 @@ pub fn capacity_now(app: &App) -> capacity::Capacity {
         &capacity::CapacityConfig {
             fallback_slots: app.cfg.fpaa_slots_fallback,
             rtt_threshold_ms: app.cfg.rtt_threshold_ms,
+            pack_threshold: app.cfg.pack_threshold,
+            unmet_window_s: app.cfg.unmet_window_s,
         },
         now_unix(),
     )
@@ -673,6 +675,16 @@ pub async fn boards(State(app): AppState) -> Response {
                 "first_seen_unix_s": b.first_seen_unix_s,
                 "heartbeats": b.heartbeats,
                 "unhealthy_heartbeats": b.unhealthy_heartbeats,
+                "packing_efficiency": b.heartbeat.efficiency().0,
+                "efficiency_source": b.heartbeat.efficiency().1,
+                "resources_total": b.heartbeat.resources_total,
+                "resources_in_use": b.heartbeat.resources_in_use,
+                "shared_leases": b.heartbeat.shared_leases,
+                "circuits": b.heartbeat.circuits.iter().map(|c| json!({
+                    "chip": c.chip, "cab": c.cab, "kernel": c.kernel, "circuit": c.label(),
+                    "consumers": c.consumer_count(), "consumer_nodes": c.consumer_nodes(),
+                    "shared": c.shared,
+                })).collect::<Vec<_>>(),
             })
         })
         .collect();

@@ -10,7 +10,7 @@
 - the orchestrator experiments;
 - the FPAA board registry and node demand (contract v1.1), with the capacity summary and Prometheus metrics that the estate recommender reads.
 
-The contract lives with the infrastructure integration. This crate implements v1 and v1.1, and `CONTRACT-CHANGES.md` lists every interpretation and addition.
+The contract lives with the infrastructure integration. This crate implements v1, v1.1 and v1.2 (exploit each FPAA fully before scaling), and `CONTRACT-CHANGES.md` lists every interpretation and addition.
 
 ## Run
 
@@ -73,7 +73,9 @@ These variables tune the service:
 | `AMES_PUBLIC_BASE_URL` | unset | Origin required for cookie-authenticated POSTs (Gail's same-origin rule) |
 | `AMES_AUTH_CACHE_S` | 10 | How long a successful validation is cached |
 | `AMES_FPAA_SLOTS` | 4 | Slots assumed for a board known only from a decision log |
-| `AMES_FPAA_RTT_THRESHOLD_MS` | 5 | Above this round trip to the nearest live board, a node's host gets an `add_fpaa_board` recommendation |
+| `AMES_FPAA_RTT_THRESHOLD_MS` | 5 | Boards further than this from a node do not count as reachable for it |
+| `AMES_FPAA_PACK_THRESHOLD` | 0.85 | Packing efficiency at which a board counts as fully exploited |
+| `AMES_FPAA_UNMET_WINDOW_S` | 120 | How long unmet demand must persist before a board is recommended |
 
 ## Auth
 
@@ -126,6 +128,8 @@ FPAA capacity and recommendations:
 - `ames_fpaa_slots_total{board,host}`
 - `ames_fpaa_slots_in_use{board,host}`
 - `ames_fpaa_board_up{board,host}`
+- `ames_fpaa_packing_efficiency{board,host}`
+- `ames_fpaa_circuit_consumers{board,circuit}`
 - `ames_fpaa_demand_unmet{node,host}`
 - `ames_fpaa_rtt_ms{node,board}`
 - `ames_fpaa_kernel_demand{kernel,host}`
@@ -188,8 +192,10 @@ Service internals:
 **Capacity.**
 
 - Live board heartbeats and node demand reports come first. Without them, the service falls back to the newest decision log and `AMES_FPAA_SLOTS`.
+- Each FPAA is exploited fully before scaling (v1.2). Heartbeats may report resources, the circuits on each CAB with their consumers, the packing efficiency and the shared leases.
 - It recommends where to act:
-  - `add_fpaa_board` at a host when its nodes have unmet demand or their nearest board is far;
+  - `pack_or_share` (not a purchase) when nodes have unmet demand but a reachable board has spare capacity, or runs a circuit of a kernel they want;
+  - `add_fpaa_board` at a host only when every board its nodes can reach is packed above `AMES_FPAA_PACK_THRESHOLD`, or none is reachable, and the unmet demand has lasted `AMES_FPAA_UNMET_WINDOW_S`;
   - `dedicated_pcb` for hardware circuits with a stable improvement, near the nodes that use them;
   - `decode_or_build_kernel` when nodes want a kernel that has no hardware;
   - `alternative_circuit`.
@@ -222,9 +228,10 @@ The UI is a single page embedded in the binary: vanilla JavaScript, no CDN, a st
     - the same-seed arm comparisons, with per-layer health and fitness.
 - **Experiments.** All loop arms, simulate reports and decision logs, the same-seed comparisons, and a detail page for each one.
 - **Fleet.**
-  - boards, with live or stale status, slot use, health, kernels and heartbeat age;
+  - boards, with live or stale status, slot use, packing efficiency, resources, health, kernels and heartbeat age;
+  - what runs on each board: chip and CAB, kernel, circuit, consumers, shared or exclusive;
   - leases;
-  - nodes;
+  - nodes, with how long their demand has been unmet;
   - the node-to-board RTT matrix;
   - migration progress per kernel;
   - recommendations.

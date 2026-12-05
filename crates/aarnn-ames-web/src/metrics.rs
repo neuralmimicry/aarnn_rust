@@ -98,6 +98,35 @@ pub fn render(cap: &Capacity, pool: &Pool, svc: &ServiceStats) -> String {
     }
     head(
         &mut s,
+        "ames_fpaa_packing_efficiency",
+        "gauge",
+        "Share of a board's FPAA resources in use (0..1); aggregate by host for the host value",
+    );
+    for b in &cap.boards {
+        let _ = writeln!(
+            s,
+            "ames_fpaa_packing_efficiency{{board=\"{}\",host=\"{}\"}} {}",
+            label(&b.board),
+            label(&b.host),
+            num(b.packing_efficiency)
+        );
+    }
+    head(
+        &mut s,
+        "ames_fpaa_circuit_consumers",
+        "gauge",
+        "Consumers (nodes or layers) sharing a circuit on a board",
+    );
+    for (board, circuit, n) in &cap.circuit_consumers {
+        let _ = writeln!(
+            s,
+            "ames_fpaa_circuit_consumers{{board=\"{}\",circuit=\"{}\"}} {n}",
+            label(board),
+            label(circuit)
+        );
+    }
+    head(
+        &mut s,
         "ames_fpaa_demand_unmet",
         "gauge",
         "Layers that wanted an FPAA kernel and got no slot, per node",

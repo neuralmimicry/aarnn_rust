@@ -813,19 +813,32 @@
         card("Slots", cap.slots.in_use + " / " + cap.slots.total, "in use / total (" + cap.slots.source + ")"),
         card("Nodes", String(nodes.filter((n) => n.live).length) + " live", nodes.length + " known"),
         card("Unmet demand", String(cap.demand_unmet), "layers wanting an FPAA with no slot (" + cap.demand_unmet_source + ")"),
-        card("Leases", String(leases.length), "from heartbeats")),
+        card("Leases", String(leases.length), "from heartbeats"),
+        card("Packing", boards.length ? (100 * boards.filter((x) => x.live).reduce((a, x) => a + (x.packing_efficiency || 0), 0) / Math.max(1, boards.filter((x) => x.live).length)).toFixed(0) + " %" : "–", "mean over live boards; add boards only above " + (100 * cap.packing_threshold).toFixed(0) + " %")),
     ];
     parts.push(h("h3", {}, "Boards"), boards.length ? table([
       { label: "Board", render: (x) => h("div", {}, h("strong", {}, x.board_id), h("div", { class: "muted small mono" }, x.endpoint || "")) },
       { label: "Host", key: "host" },
       { label: "Status", render: (x) => h("span", { class: "badge " + (x.live ? "live" : "stale") }, x.status) },
       { label: "Slots", render: (x) => h("div", {}, x.slots_in_use + " / " + x.slots_total, progress(x.slots_total ? x.slots_in_use / x.slots_total : 0, x.board_id + " slots in use")) },
+      { label: "Packing", render: (x) => h("div", {}, (100 * (x.packing_efficiency || 0)).toFixed(0) + " % (" + x.efficiency_source + ")", progress(x.packing_efficiency || 0, x.board_id + " packing efficiency")) },
+      { label: "Resources in use", render: (x) => x.resources_total ? Object.entries(x.resources_total).map(([k, t]) => k + " " + fmtAny((x.resources_in_use || {})[k] || 0) + "/" + fmtAny(t)).join(", ") : "–" },
       { label: "Chips", key: "chips", num: true, digits: 0 },
       { label: "Health", render: (x) => x.healthy ? (x.needs_heal ? "needs heal" : "healthy") : "unhealthy" },
       { label: "Kernels", render: (x) => x.kernels_available.join(", ") || "–" },
       { label: "Heartbeat", render: (x) => ago(x.age_s) + " (every " + x.interval_s + " s)" },
       { label: "Version", render: (x) => x.version || "–" },
     ], boards, "Boards") : notice("No fpaa-gateway heartbeats yet. Gateways POST to " + API + "/fpaa/boards/heartbeat.", "info"));
+    const circuits = [];
+    for (const bd of boards) for (const c of bd.circuits || []) circuits.push(Object.assign({ board_id: bd.board_id, board_live: bd.live }, c));
+    parts.push(h("h3", {}, "What runs on each board (CABs, circuits, consumers)"), circuits.length ? table([
+      { label: "Board", key: "board_id" },
+      { label: "Chip / CAB", render: (c) => c.chip + " / " + c.cab },
+      { label: "Kernel", render: (c) => c.kernel || "–" },
+      { label: "Circuit", render: (c) => h("span", { class: "mono small" }, c.circuit) },
+      { label: "Consumers", render: (c) => h("div", {}, h("strong", {}, String(c.consumers)), c.consumer_nodes.length ? h("div", { class: "muted small" }, c.consumer_nodes.join(", ")) : null) },
+      { label: "Shared", render: (c) => h("span", { class: "badge " + (c.shared ? "pass" : "kind") }, c.shared ? "shared" : "exclusive") },
+    ], circuits, "Circuits on boards") : h("p", { class: "muted" }, "No board reports its circuits yet (heartbeat field circuits)."));
     parts.push(h("h3", {}, "Leases"), leases.length ? table([
       { label: "Lease", key: "lease_id" }, { label: "Node", key: "node_id" }, { label: "Board", key: "board_id" },
       { label: "Chip / CAB", render: (l) => l.chip + " / " + l.cab },
@@ -842,6 +855,7 @@
       { label: "Kernels wanted", render: (n) => Object.entries(n.kernels_wanted).map(([k, v]) => k + "×" + v).join(", ") || "–" },
       { label: "Nearest board", render: (n) => n.nearest_board ? n.nearest_board.board_id + " " + fmt(n.nearest_board.rtt_ms, 1) + " ms" : "–" },
       { label: "Leases", key: "leases", num: true, digits: 0 },
+      { label: "Unmet for", render: (n) => typeof n.unmet_for_s === "number" ? Math.round(n.unmet_for_s) + " s" : "–" },
       { label: "Report", render: (n) => ago(n.age_s) },
     ], nodes, "Nodes") : notice("No AARNN node demand reports yet. Nodes POST to " + API + "/fpaa/demand.", "info"));
     // RTT matrix
@@ -904,6 +918,7 @@
       h("h3", {}, "By host"), c.by_host.length ? table([
         { label: "Host", key: "host" }, { label: "Boards live", key: "boards_live", num: true, digits: 0 },
         { label: "Slots", render: (x) => x.slots_in_use + " / " + x.slots_total }, { label: "Free", key: "slots_free", num: true, digits: 0 },
+        { label: "Packing", render: (x) => x.packing_efficiency === null || x.packing_efficiency === undefined ? "–" : (100 * x.packing_efficiency).toFixed(0) + " %" },
         { label: "Nodes", key: "nodes_live", num: true, digits: 0 }, { label: "Unmet", key: "demand_unmet", num: true, digits: 0 },
         { label: "Kernel demand", render: (x) => Object.entries(x.kernel_demand).map(([k, v]) => k + "×" + v).join(", ") || "–" },
       ], c.by_host, "By host") : h("p", { class: "muted" }, "No hosts reported yet (no heartbeats or demand reports)."),

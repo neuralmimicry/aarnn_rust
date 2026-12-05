@@ -1,6 +1,7 @@
 # ames-web: contract notes and deviations
 
-The service implements contract v1 and the v1.1 additions (distributed FPAA).
+The service implements contract v1, the v1.1 additions (distributed FPAA) and
+the v1.2 additions (exploit each FPAA fully before scaling).
 No endpoint or metric name was changed. This file lists every place where the
 implementation had to interpret the contract, tightened it or added to it, so
 the infrastructure integration and the fpaa-gateway/node agents can rely on
@@ -24,6 +25,7 @@ the exact behaviour.
    | Kind | `where` |
    |---|---|
    | `add_fpaa_board` | The host. It is `unknown` when only decision logs (no node reports) show unmet demand. |
+   | `pack_or_share` (v1.2) | The boards with spare capacity or shareable circuits, comma-separated (`decision-log` for the fallback). |
    | `dedicated_pcb` | The hosts of live nodes that use or want the circuit's kernel, comma-separated, or `unplaced`. |
    | `decode_or_build_kernel` | The kernel id. The hosts that want it are in `evidence.hosts`. |
    | `alternative_circuit` | The context key (`kind/bandN/sizeN`). |
@@ -62,6 +64,58 @@ the exact behaviour.
     reward is their mean. Otherwise it is the record's undriven baseline.
     `software.reward_source` says which one was used.
 
+## v1.2 (packing before scaling)
+
+11. **Circuits on a board.** The heartbeat field is `circuits`:
+    `[{chip, cab, kernel, consumers, shared, circuit?}]`, as in the
+    contract.
+    - `consumers` is a count or a list of node ids.
+    - The optional `circuit` (alias `circuit_id`) names the circuit.
+    - A top-level `consumers` field, the coordinator's wording, is also
+      accepted. It is either an array shaped like `circuits`, or a map from
+      circuit to a count or node list, and it is folded into `circuits`. A
+      map key of the form `chip<N>-cab<N>-<kernel>` also gives the chip, CAB
+      and kernel.
+    - The hub cannot see a circuit's parameters, so a demand counts as able
+      to share an existing circuit when the circuit runs a kernel the node
+      wants. The gateway decides whether sharing actually works.
+12. **Circuit label in `ames_fpaa_circuit_consumers{board,circuit}`.** It is
+    the circuit id when given, else `chip<N>-cab<N>-<kernel>`.
+13. **Packing efficiency of a board** comes from the first source available:
+    the reported `packing_efficiency`, else `resources_in_use.cabs /
+    resources_total.cabs`, else `slots_in_use / slots_total`. The source is
+    reported as `efficiency_source`. A host's efficiency is the mean over its
+    live boards, weighted by their CABs (or slots). It appears in
+    `by_host[].packing_efficiency`. The metric is per board, with the `host`
+    label for aggregation.
+14. **Reachable boards** for a node are the live, healthy boards within
+    `AMES_FPAA_RTT_THRESHOLD_MS` (5 ms) by the node's reported RTT. A board on
+    the node's own host also counts when the node reports no RTT to it.
+15. **Assessment window.** Unmet demand counts as sustained when a node has
+    reported `layers_wanting_fpaa_unserved > 0` continuously for
+    `AMES_FPAA_UNMET_WINDOW_S` (120 s). The per-node `unmet_for_s` shows how
+    long it has been.
+16. **Recommendation rule.** For each host whose nodes have unmet demand:
+    - It recommends `pack_or_share` when any reachable board is below
+      `AMES_FPAA_PACK_THRESHOLD` (0.85) or runs a circuit of a kernel the
+      node wants. This is not a purchase. The evidence lists the free
+      capacity and the shareable circuits.
+    - Otherwise every reachable board is packed, or none is reachable. It
+      then recommends `add_fpaa_board` at the host, but only once the demand
+      is sustained.
+
+    Only demand that hardware could serve counts. A node whose wanted
+    kernels all lack a hardware implementation drives
+    `decode_or_build_kernel`, not boards. A node that names no kernels
+    counts.
+
+    This supersedes v1.1's rule that a far nearest board alone triggers
+    `add_fpaa_board`. A far board is now simply not reachable, and a node
+    whose demand is served does not trigger a purchase.
+17. **Time-division multiplexing** is a gateway mode. The hub ignores unknown
+    heartbeat fields, so a gateway can report it later without breaking
+    anything.
+
 ## Tightened
 
 - **Ids and names** must match `^[A-Za-z0-9._-]{1,128}$` and must also not
@@ -82,7 +136,9 @@ the exact behaviour.
 - **Body caps:**
   - circuit ingest: 1 MiB (`AMES_MAX_BODY_BYTES`);
   - heartbeats and demand reports: 512 KiB;
-  - a heartbeat: at most 4096 leases and 64 kernels;
+  - a heartbeat: at most 4096 leases, 64 kernels and 1024 circuits, with
+    resource maps of at most 16 keys and `resources_in_use` no higher than
+    `resources_total`;
   - a demand report: at most 64 kernels and 256 RTT entries;
   - the registry: at most 1024 boards and 4096 nodes, beyond which the
     response is 429 `registry_full`. Entries silent for 7 days are pruned.

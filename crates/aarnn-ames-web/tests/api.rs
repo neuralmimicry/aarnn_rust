@@ -742,7 +742,7 @@ fn heartbeat(board: &str, host: &str, in_use: u32) -> Value {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn fleet_registry_demand_capacity_and_metrics() {
-    let e = env("fleet");
+    let e = env_with("fleet", |c| c.unmet_window_s = 0.0);
     let (s, v) = post_json(
         &e.router,
         "/api/ames/v1/fpaa/boards/heartbeat",
@@ -858,6 +858,151 @@ async fn fleet_registry_demand_capacity_and_metrics() {
     let again = aarnn_ames_web::fleet::Fleet::new(Some(e.root.join("state").join("fleet.json")));
     assert_eq!(again.boards().len(), 1);
     assert_eq!(again.nodes().len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pack_or_share_before_adding_boards() {
+    let e = env_with("pack", |c| c.unmet_window_s = 0.0);
+    let mut hb = heartbeat("pika-a", "qc03", 2);
+    hb["packing_efficiency"] = json!(0.5);
+    hb["resources_total"] = json!({"cabs": 16, "opamps": 32});
+    hb["resources_in_use"] = json!({"cabs": 8, "opamps": 10});
+    hb["shared_leases"] = json!(1);
+    hb["circuits"] = json!([
+        {"chip": 0, "cab": 1, "kernel": "fpaa_rhythm", "consumers": ["node-x", "node-y"], "shared": true},
+        {"chip": 1, "cab": 1, "kernel": "fpaa_rhythm", "consumers": 1, "shared": false}
+    ]);
+    let (s, v) = post_json(&e.router, "/api/ames/v1/fpaa/boards/heartbeat", &hb).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let demand = json!({
+        "node_id": "node-b", "host": "qc03", "layers_total": 4, "layers_fpaa_served": 0,
+        "layers_wanting_fpaa_unserved": 2, "kernels_wanted": {"fpaa_rhythm": 2},
+        "rtt_ms_to_boards": {"pika-a": 0.8}, "interval_s": 15
+    });
+    assert_eq!(
+        post_json(&e.router, "/api/ames/v1/fpaa/demand", &demand)
+            .await
+            .0,
+        StatusCode::OK
+    );
+    let (_, c) = get(&e.router, "/api/ames/v1/capacity").await;
+    let recs = c["recommendations"].as_array().unwrap();
+    assert!(
+        !recs.iter().any(|r| r["kind"] == "add_fpaa_board"),
+        "{recs:?}"
+    );
+    let pack = recs
+        .iter()
+        .find(|r| r["kind"] == "pack_or_share")
+        .expect("pack_or_share");
+    assert_eq!(pack["where"], "pika-a");
+    assert_eq!(
+        pack["evidence"]["shareable_circuits"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    assert_eq!(c["by_host"][0]["packing_efficiency"], 0.5);
+    assert_eq!(c["circuits_in_use"].as_array().unwrap().len(), 2);
+    let (_, b) = get(&e.router, "/api/ames/v1/fpaa/boards").await;
+    assert_eq!(b["boards"][0]["circuits"][0]["consumers"], 2);
+    assert_eq!(b["boards"][0]["shared_leases"], 1);
+    let (_, _, m) = get_raw(&e.router, "/metrics").await;
+    for line in [
+        "ames_fpaa_packing_efficiency{board=\"pika-a\",host=\"qc03\"} 0.5",
+        "ames_fpaa_circuit_consumers{board=\"pika-a\",circuit=\"chip0-cab1-fpaa_rhythm\"} 2",
+        "ames_fpaa_circuit_consumers{board=\"pika-a\",circuit=\"chip1-cab1-fpaa_rhythm\"} 1",
+        "ames_fpaa_recommendation{kind=\"pack_or_share\",where=\"pika-a\"} 1",
+    ] {
+        assert!(m.contains(line), "missing {line}\n{m}");
+    }
+    // Fully packed, nothing shareable for this kernel (consumers as a map):
+    // now a board is recommended at the node's host.
+    let mut full = heartbeat("pika-a", "qc03", 4);
+    full["packing_efficiency"] = json!(0.95);
+    full["consumers"] = json!({"chip0-cab1-active_dendrite": ["node-z"]});
+    assert_eq!(
+        post_json(&e.router, "/api/ames/v1/fpaa/boards/heartbeat", &full)
+            .await
+            .0,
+        StatusCode::OK
+    );
+    let (_, c) = get(&e.router, "/api/ames/v1/capacity").await;
+    let recs = c["recommendations"].as_array().unwrap();
+    assert!(
+        !recs.iter().any(|r| r["kind"] == "pack_or_share"),
+        "{recs:?}"
+    );
+    let add = recs
+        .iter()
+        .find(|r| r["kind"] == "add_fpaa_board")
+        .expect("add board");
+    assert_eq!(add["where"], "qc03");
+    assert!(add["why"].as_str().unwrap().contains("packed"));
+    // Invalid packing fields are refused.
+    let mut bad = heartbeat("pika-b", "qc03", 1);
+    bad["packing_efficiency"] = json!(1.4);
+    assert_eq!(
+        post_json(&e.router, "/api/ames/v1/fpaa/boards/heartbeat", &bad)
+            .await
+            .0,
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+    let mut bad = heartbeat("pika-b", "qc03", 1);
+    bad["circuits"] = json!([{"chip": 0, "cab": 1, "kernel": "Bad Kernel", "consumers": 1}]);
+    assert_eq!(
+        post_json(&e.router, "/api/ames/v1/fpaa/boards/heartbeat", &bad)
+            .await
+            .0,
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unmet_demand_must_persist_before_a_board_is_recommended() {
+    let e = env_with("window", |c| c.unmet_window_s = 3600.0);
+    let mut full = heartbeat("pika-a", "qc03", 4);
+    full["packing_efficiency"] = json!(1.0);
+    post_json(&e.router, "/api/ames/v1/fpaa/boards/heartbeat", &full).await;
+    let demand = json!({
+        "node_id": "node-b", "host": "qc03", "layers_total": 4, "layers_fpaa_served": 0,
+        "layers_wanting_fpaa_unserved": 2, "rtt_ms_to_boards": {"pika-a": 0.8}, "interval_s": 15
+    });
+    post_json(&e.router, "/api/ames/v1/fpaa/demand", &demand).await;
+    let (_, c) = get(&e.router, "/api/ames/v1/capacity").await;
+    assert_eq!(c["demand_unmet"], 2);
+    let recs = c["recommendations"].as_array().unwrap();
+    assert!(
+        !recs
+            .iter()
+            .any(|r| r["kind"] == "add_fpaa_board" || r["kind"] == "pack_or_share"),
+        "{recs:?}"
+    );
+    assert!(c["by_node"][0]["unmet_for_s"].as_f64().unwrap() < 60.0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn demand_for_kernels_without_hardware_does_not_buy_boards() {
+    let e = env_with("nohw", |c| c.unmet_window_s = 0.0);
+    let mut full = heartbeat("pika-a", "qc03", 4);
+    full["packing_efficiency"] = json!(1.0);
+    post_json(&e.router, "/api/ames/v1/fpaa/boards/heartbeat", &full).await;
+    let demand = json!({
+        "node_id": "node-b", "host": "qc03", "layers_total": 4, "layers_fpaa_served": 0,
+        "layers_wanting_fpaa_unserved": 2, "kernels_wanted": {"active_dendrite": 2},
+        "rtt_ms_to_boards": {"pika-a": 0.8}, "interval_s": 15
+    });
+    post_json(&e.router, "/api/ames/v1/fpaa/demand", &demand).await;
+    let (_, c) = get(&e.router, "/api/ames/v1/capacity").await;
+    let kinds: Vec<&str> = c["recommendations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["kind"].as_str().unwrap())
+        .collect();
+    assert!(kinds.contains(&"decode_or_build_kernel"), "{kinds:?}");
+    assert!(!kinds.contains(&"add_fpaa_board"), "{kinds:?}");
 }
 
 // ---------------------------------------------------------------------------

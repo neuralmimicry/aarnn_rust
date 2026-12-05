@@ -29,9 +29,14 @@ use crate::store::{CircuitEntry, substrate_name};
 pub struct CapacityConfig {
     /// Slots assumed for a board known only from a decision log.
     pub fallback_slots: u32,
-    /// A node whose nearest live board is further than this (ms) prompts a
-    /// board at its host.
+    /// Boards further from a node than this (ms) do not count as reachable
+    /// for it.
     pub rtt_threshold_ms: f64,
+    /// A board is fully exploited (packing and sharing exhausted) at or
+    /// above this packing efficiency.
+    pub pack_threshold: f64,
+    /// Unmet demand must persist this long before a board is recommended.
+    pub unmet_window_s: f64,
 }
 
 impl Default for CapacityConfig {
@@ -39,6 +44,8 @@ impl Default for CapacityConfig {
         Self {
             fallback_slots: 4,
             rtt_threshold_ms: 5.0,
+            pack_threshold: 0.85,
+            unmet_window_s: 120.0,
         }
     }
 }
@@ -51,12 +58,18 @@ pub struct BoardSlots {
     pub slots_in_use: u32,
     pub up: bool,
     pub source: &'static str,
+    /// 0..1 (v1.2): reported, else CABs in use / CABs, else slots.
+    pub packing_efficiency: f64,
+    pub efficiency_source: &'static str,
+    pub circuits: usize,
+    pub consumers: u64,
+    pub shared_leases: Option<u32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Recommendation {
-    /// `add_fpaa_board`, `dedicated_pcb`, `decode_or_build_kernel` or
-    /// `alternative_circuit`.
+    /// `add_fpaa_board`, `pack_or_share`, `dedicated_pcb`,
+    /// `decode_or_build_kernel` or `alternative_circuit`.
     pub kind: &'static str,
     /// A host for `add_fpaa_board` and `dedicated_pcb` (comma separated
     /// when several), the kernel id for `decode_or_build_kernel`, the
@@ -93,6 +106,12 @@ pub struct Capacity {
     /// (kernel, host, instances wanted) for the metric.
     #[serde(skip)]
     pub kernel_demand: Vec<(String, String, u64)>,
+    /// v1.2: what runs on each board's CABs and who uses it.
+    pub circuits_in_use: Vec<Value>,
+    /// (board, circuit, consumers) for the metric.
+    #[serde(skip)]
+    pub circuit_consumers: Vec<(String, String, u64)>,
+    pub packing_threshold: f64,
     pub notes: Vec<String>,
 }
 
@@ -155,6 +174,7 @@ pub fn compute(
         slots_source = "registry";
         for b in boards {
             let up = live(b.received_unix_s, b.heartbeat.interval_s, now);
+            let (eff, src) = b.heartbeat.efficiency();
             board_slots.push(BoardSlots {
                 board: b.heartbeat.board_id.clone(),
                 host: b.heartbeat.host.clone(),
@@ -162,6 +182,16 @@ pub fn compute(
                 slots_in_use: b.heartbeat.slots_in_use,
                 up: up && b.heartbeat.healthy,
                 source: "registry",
+                packing_efficiency: eff,
+                efficiency_source: src,
+                circuits: b.heartbeat.circuits.len(),
+                consumers: b
+                    .heartbeat
+                    .circuits
+                    .iter()
+                    .map(|c| c.consumer_count())
+                    .sum(),
+                shared_leases: b.heartbeat.shared_leases,
             });
         }
     } else if let Some(log) = newest_log.filter(|l| l.board.is_some()) {
@@ -176,6 +206,15 @@ pub fn compute(
                 .as_deref()
                 .is_some_and(|b| b.trim_end().ends_with("usable")),
             source: "decision_log",
+            packing_efficiency: if cfg.fallback_slots > 0 {
+                (log.slots_in_use.len() as f64 / f64::from(cfg.fallback_slots)).min(1.0)
+            } else {
+                1.0
+            },
+            efficiency_source: "slots",
+            circuits: log.slots_in_use.len(),
+            consumers: log.slots_in_use.len() as u64,
+            shared_leases: None,
         });
         notes.push(format!(
             "No board heartbeats: slots come from decision log '{}' (end of that run) and \
@@ -434,6 +473,7 @@ pub fn compute(
             "layers_fpaa_served": hn.iter().map(|n| n.report.layers_fpaa_served).sum::<u32>(),
             "demand_unmet": hn.iter().map(|n| n.report.layers_wanting_fpaa_unserved).sum::<u32>(),
             "kernel_demand": kd,
+            "packing_efficiency": host_efficiency(&live_here),
         }));
     }
     let leases_of = |node: &str| -> usize {
@@ -445,7 +485,6 @@ pub fn compute(
     };
     let mut by_node = Vec::new();
     let mut rtt = Vec::new();
-    let mut nearest: BTreeMap<String, Option<(String, f64)>> = BTreeMap::new();
     for n in nodes {
         let is_live = live(n.received_unix_s, n.report.interval_s, now);
         let near = n
@@ -459,7 +498,6 @@ pub fn compute(
             for (b, ms) in &n.report.rtt_ms_to_boards {
                 rtt.push((n.report.node_id.clone(), b.clone(), *ms));
             }
-            nearest.insert(n.report.node_id.clone(), near.clone());
         }
         by_node.push(json!({
             "node_id": n.report.node_id,
@@ -476,83 +514,198 @@ pub fn compute(
             "rtt_ms_to_boards": n.report.rtt_ms_to_boards,
             "nearest_board": near.map(|(b, ms)| json!({"board_id": b, "rtt_ms": ms})),
             "leases": leases_of(&n.report.node_id),
+            "unmet_for_s": n.unmet_since_unix_s.map(|t| (now - t).max(0.0)),
             "last_report_unix_s": n.received_unix_s,
             "reports": n.reports,
         }));
     }
 
-    // ---- recommendations
+    // ---- recommendations (v1.2: exploit each FPAA fully before scaling)
     let mut recs = Vec::new();
     for h in &hosts {
-        let hn: Vec<&&NodeState> = live_nodes.iter().filter(|n| &n.report.host == h).collect();
-        if hn.is_empty() {
+        // Demand that hardware could serve: a node that only wants kernels
+        // with no hardware implementation needs decoding, not boards.
+        let hw_possible = |n: &NodeState| {
+            n.report.kernels_wanted.is_empty()
+                || n.report
+                    .kernels_wanted
+                    .iter()
+                    .any(|(k, c)| *c > 0 && !unavailable.contains_key(k))
+        };
+        let demanding: Vec<&&NodeState> = live_nodes
+            .iter()
+            .filter(|n| {
+                &n.report.host == h && n.report.layers_wanting_fpaa_unserved > 0 && hw_possible(n)
+            })
+            .collect();
+        if demanding.is_empty() {
             continue;
         }
-        let unmet: u64 = hn
+        let unmet: u64 = demanding
             .iter()
             .map(|n| u64::from(n.report.layers_wanting_fpaa_unserved))
             .sum();
-        let free = free_on(h);
-        let mut why = Vec::new();
-        if unmet > free {
-            let free_elsewhere: u64 = hosts.iter().filter(|o| *o != h).map(|o| free_on(o)).sum();
-            why.push(format!(
-                "{unmet} layer(s) on nodes at {h} want an FPAA kernel and have no slot; {free} \
-                 free slot(s) at {h}, {free_elsewhere} elsewhere"
-            ));
-        }
-        let far: Vec<(String, f64)> = hn
-            .iter()
-            .filter(|n| n.report.layers_fpaa_served + n.report.layers_wanting_fpaa_unserved > 0)
-            .filter_map(|n| match nearest.get(&n.report.node_id) {
-                Some(Some((_, ms))) if *ms > cfg.rtt_threshold_ms => {
-                    Some((n.report.node_id.clone(), *ms))
+        let mut free: BTreeMap<String, Value> = BTreeMap::new();
+        let mut shareable: Vec<Value> = Vec::new();
+        let mut packed: BTreeMap<String, Value> = BTreeMap::new();
+        let mut unreachable: Vec<String> = Vec::new();
+        for n in &demanding {
+            let reach = reachable(n, &live_boards, cfg.rtt_threshold_ms);
+            if reach.is_empty() {
+                unreachable.push(n.report.node_id.clone());
+            }
+            for (b, ms) in reach {
+                let (eff, src) = b.heartbeat.efficiency();
+                let info = json!({
+                    "board": b.heartbeat.board_id, "host": b.heartbeat.host,
+                    "packing_efficiency": eff, "efficiency_source": src,
+                    "slots_free": b.heartbeat.slots_total.saturating_sub(b.heartbeat.slots_in_use),
+                    "rtt_ms": ms,
+                });
+                if eff < cfg.pack_threshold {
+                    free.insert(b.heartbeat.board_id.clone(), info);
+                } else {
+                    packed.insert(b.heartbeat.board_id.clone(), info);
                 }
-                Some(None) => Some((n.report.node_id.clone(), f64::INFINITY)),
-                _ => None,
-            })
-            .collect();
-        if !far.is_empty() {
-            let worst = far.iter().map(|f| f.1).fold(0.0, f64::max);
-            why.push(if worst.is_finite() {
-                format!(
-                    "{} node(s) at {h} using or wanting the FPAA have their nearest live board \
-                     {worst:.1} ms away (threshold {} ms)",
-                    far.len(),
-                    cfg.rtt_threshold_ms
-                )
-            } else {
-                format!(
-                    "{} node(s) at {h} using or wanting the FPAA report no round trip to any \
-                     live board",
-                    far.len()
-                )
-            });
+                for c in &b.heartbeat.circuits {
+                    if !c.kernel.is_empty()
+                        && n.report.kernels_wanted.get(&c.kernel).copied().unwrap_or(0) > 0
+                    {
+                        shareable.push(json!({
+                            "board": b.heartbeat.board_id, "chip": c.chip, "cab": c.cab,
+                            "kernel": c.kernel, "circuit": c.label(),
+                            "consumers": c.consumer_count(), "shared": c.shared,
+                            "node": n.report.node_id,
+                        }));
+                    }
+                }
+            }
         }
-        if !why.is_empty() {
+        let nodes_json: Vec<String> = demanding.iter().map(|n| n.report.node_id.clone()).collect();
+        if !free.is_empty() || !shareable.is_empty() {
+            let mut where_boards: BTreeSet<String> = free.keys().cloned().collect();
+            where_boards.extend(
+                shareable
+                    .iter()
+                    .filter_map(|c| c["board"].as_str().map(str::to_string)),
+            );
+            let mut parts = Vec::new();
+            if !free.is_empty() {
+                parts.push(format!(
+                    "reachable board(s) with spare capacity: {}",
+                    free.values()
+                        .map(|b| format!(
+                            "{} ({:.0} % packed)",
+                            b["board"].as_str().unwrap_or(""),
+                            100.0 * b["packing_efficiency"].as_f64().unwrap_or(0.0)
+                        ))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ));
+            }
+            if !shareable.is_empty() {
+                parts.push(format!(
+                    "{} running circuit(s) implement a wanted kernel and could be shared",
+                    shareable.len()
+                ));
+            }
             recs.push(Recommendation {
-                kind: "add_fpaa_board",
-                where_: h.clone(),
-                why: format!("Add a Pi.Ka-class FPAA board at {h}: {}.", why.join("; ")),
+                kind: "pack_or_share",
+                where_: where_boards.into_iter().collect::<Vec<_>>().join(","),
+                why: format!(
+                    "Pack or share before adding hardware: {unmet} layer(s) on nodes at {h} lack \
+                     an FPAA slot, but {}. Not a purchase.",
+                    parts.join("; ")
+                ),
                 evidence: json!({
-                    "host": h,
-                    "unmet_layers": unmet,
-                    "free_slots_at_host": free,
-                    "far_nodes": far.iter().map(|(n, ms)| json!({"node_id": n, "nearest_rtt_ms": if ms.is_finite() { json!(ms) } else { Value::Null }})).collect::<Vec<_>>(),
-                    "nodes": hn.iter().map(|n| n.report.node_id.clone()).collect::<Vec<_>>(),
+                    "host": h, "nodes": nodes_json, "unmet_layers": unmet,
+                    "free_capacity": free.values().collect::<Vec<_>>(),
+                    "shareable_circuits": shareable,
+                    "packing_threshold": cfg.pack_threshold,
                 }),
             });
+            continue;
         }
-    }
-    if nodes.is_empty() && demand_unmet > 0 {
+        // Packing and sharing exhausted on every reachable board (or no
+        // board is reachable): recommend a board once the unmet demand has
+        // persisted for the assessment window.
+        let sustained: Vec<String> = demanding
+            .iter()
+            .filter(|n| {
+                n.unmet_since_unix_s
+                    .is_some_and(|t| now - t >= cfg.unmet_window_s)
+            })
+            .map(|n| n.report.node_id.clone())
+            .collect();
+        if sustained.is_empty() {
+            continue;
+        }
+        let mut reasons = Vec::new();
+        if !packed.is_empty() {
+            reasons.push(format!(
+                "every reachable board is packed at or above {:.0} % ({})",
+                100.0 * cfg.pack_threshold,
+                packed
+                    .values()
+                    .map(|b| format!(
+                        "{} {:.0} %",
+                        b["board"].as_str().unwrap_or(""),
+                        100.0 * b["packing_efficiency"].as_f64().unwrap_or(0.0)
+                    ))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ));
+        }
+        if !unreachable.is_empty() {
+            reasons.push(format!(
+                "{} node(s) reach no live board within {} ms",
+                unreachable.len(),
+                cfg.rtt_threshold_ms
+            ));
+        }
         recs.push(Recommendation {
             kind: "add_fpaa_board",
-            where_: "unknown".into(),
+            where_: h.clone(),
             why: format!(
-                "Add FPAA capacity: {demand_unmet} layer(s) in the decision logs wanted the FPAA \
-                 and found no free oscillator. The host is unknown until nodes report demand."
+                "Add a Pi.Ka-class FPAA board at {h}: {unmet} layer(s) on nodes there have wanted \
+                 an FPAA kernel without a slot for at least {:.0} s, and {}.",
+                cfg.unmet_window_s,
+                reasons.join("; ")
             ),
-            evidence: json!({"source": "decision_logs", "unmet_layers": demand_unmet}),
+            evidence: json!({
+                "host": h, "nodes": nodes_json, "sustained_nodes": sustained,
+                "unmet_layers": unmet, "packed_boards": packed.values().collect::<Vec<_>>(),
+                "unreachable_nodes": unreachable, "packing_threshold": cfg.pack_threshold,
+                "unmet_window_s": cfg.unmet_window_s, "rtt_threshold_ms": cfg.rtt_threshold_ms,
+            }),
+        });
+    }
+    if nodes.is_empty() && demand_unmet > 0 {
+        let fallback = board_slots.iter().find(|b| b.source == "decision_log");
+        let spare = fallback.is_some_and(|b| b.packing_efficiency < cfg.pack_threshold);
+        recs.push(if spare {
+            Recommendation {
+                kind: "pack_or_share",
+                where_: "decision-log".into(),
+                why: format!(
+                    "Pack or share: {demand_unmet} layer(s) in the decision logs found no free \
+                     oscillator although the board was below {:.0} % packed at the end of the \
+                     run. Not a purchase.",
+                    100.0 * cfg.pack_threshold
+                ),
+                evidence: json!({"source": "decision_logs", "unmet_layers": demand_unmet}),
+            }
+        } else {
+            Recommendation {
+                kind: "add_fpaa_board",
+                where_: "unknown".into(),
+                why: format!(
+                    "Add FPAA capacity: {demand_unmet} layer(s) in the decision logs wanted the \
+                     FPAA and found no free oscillator on a fully used board. The host is \
+                     unknown until nodes report demand."
+                ),
+                evidence: json!({"source": "decision_logs", "unmet_layers": demand_unmet}),
+            }
         });
     }
     for c in &pcb_candidates {
@@ -561,6 +714,7 @@ pub fn compute(
         for n in &live_nodes {
             let wants = n.report.kernels_wanted.get(kernel).copied().unwrap_or(0) > 0
                 || (kernel == "fpaa_rhythm"
+                    && n.report.kernels_wanted.is_empty()
                     && n.report.layers_fpaa_served + n.report.layers_wanting_fpaa_unserved > 0);
             if wants {
                 users
@@ -638,6 +792,21 @@ pub fn compute(
         });
     }
 
+    let mut circuits_in_use = Vec::new();
+    let mut circuit_consumers = Vec::new();
+    for b in &live_boards {
+        for c in &b.heartbeat.circuits {
+            circuit_consumers.push((b.heartbeat.board_id.clone(), c.label(), c.consumer_count()));
+            circuits_in_use.push(json!({
+                "board": b.heartbeat.board_id, "host": b.heartbeat.host,
+                "chip": c.chip, "cab": c.cab, "kernel": c.kernel, "circuit": c.label(),
+                "consumers": c.consumer_count(), "consumer_nodes": c.consumer_nodes(),
+                "shared": c.shared,
+            }));
+        }
+    }
+    circuit_consumers.sort();
+    circuit_consumers.dedup_by(|a, b| a.0 == b.0 && a.1 == b.1);
     let board_errors_total = decisions.iter().map(|d| d.board_errors).sum::<u64>()
         + boards.iter().map(|b| b.unhealthy_heartbeats).sum::<u64>();
     let kernel_demand = kernel_demand_host
@@ -680,6 +849,49 @@ pub fn compute(
         recommendations: recs,
         rtt,
         kernel_demand,
+        circuits_in_use,
+        circuit_consumers,
+        packing_threshold: cfg.pack_threshold,
         notes,
     }
+}
+
+/// Live, healthy boards a node can use: within the RTT threshold, or on its
+/// own host when it reports no round trip to them. With the RTT if known.
+fn reachable<'a>(
+    n: &NodeState,
+    live_boards: &[&'a BoardState],
+    rtt_threshold_ms: f64,
+) -> Vec<(&'a BoardState, Option<f64>)> {
+    live_boards
+        .iter()
+        .filter(|b| b.heartbeat.healthy && !b.heartbeat.needs_heal)
+        .filter_map(
+            |b| match n.report.rtt_ms_to_boards.get(&b.heartbeat.board_id) {
+                Some(ms) if *ms <= rtt_threshold_ms => Some((*b, Some(*ms))),
+                Some(_) => None,
+                None if b.heartbeat.host == n.report.host => Some((*b, None)),
+                None => None,
+            },
+        )
+        .collect()
+}
+
+/// Packing efficiency of a host's live boards, weighted by their CABs (or
+/// slots).
+fn host_efficiency(boards: &[&&BoardState]) -> Option<f64> {
+    let mut num = 0.0;
+    let mut den = 0.0;
+    for b in boards {
+        let hb = &b.heartbeat;
+        let weight = hb
+            .resources_total
+            .as_ref()
+            .and_then(|r| r.get("cabs").copied())
+            .filter(|c| *c > 0.0)
+            .unwrap_or(f64::from(hb.slots_total.max(1)));
+        num += hb.efficiency().0 * weight;
+        den += weight;
+    }
+    (den > 0.0).then(|| num / den)
 }

@@ -41,6 +41,8 @@ pub struct Config {
     pub state_dir: Option<PathBuf>,
     pub fpaa_slots_fallback: u32,
     pub rtt_threshold_ms: f64,
+    pub pack_threshold: f64,
+    pub unmet_window_s: f64,
     pub auth_cache_ttl: Duration,
 }
 
@@ -104,6 +106,8 @@ impl Config {
             state_dir: None,
             fpaa_slots_fallback: 4,
             rtt_threshold_ms: 5.0,
+            pack_threshold: 0.85,
+            unmet_window_s: 120.0,
             auth_cache_ttl: Duration::from_secs(10),
         }
     }
@@ -176,6 +180,16 @@ impl Config {
         };
         c.fpaa_slots_fallback = num("AMES_FPAA_SLOTS", 4.0)? as u32;
         c.rtt_threshold_ms = num("AMES_FPAA_RTT_THRESHOLD_MS", 5.0)?;
+        c.pack_threshold = num("AMES_FPAA_PACK_THRESHOLD", 0.85)?.min(1.0);
+        c.unmet_window_s = match var("AMES_FPAA_UNMET_WINDOW_S") {
+            Some(v) => v
+                .trim()
+                .parse::<f64>()
+                .ok()
+                .filter(|x| x.is_finite() && *x >= 0.0)
+                .ok_or_else(|| format!("AMES_FPAA_UNMET_WINDOW_S={v} is not a number >= 0"))?,
+            None => 120.0,
+        };
         c.auth_cache_ttl = Duration::from_secs_f64(num("AMES_AUTH_CACHE_S", 10.0)?);
         c.validate()?;
         Ok(c)

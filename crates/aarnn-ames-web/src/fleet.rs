@@ -14,6 +14,7 @@ use std::sync::RwLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 use crate::store::{now_unix, valid_id};
 
@@ -55,10 +56,129 @@ pub struct Heartbeat {
     pub interval_s: f64,
     #[serde(default)]
     pub version: Option<String>,
+    /// v1.2: `{cabs, opamps?, cap_banks?, comparators?, io?}`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resources_total: Option<BTreeMap<String, f64>>,
+    /// v1.2: same shape as `resources_total`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resources_in_use: Option<BTreeMap<String, f64>>,
+    /// v1.2: what runs where, `[{chip, cab, kernel, consumers, shared}]`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub circuits: Vec<CircuitUse>,
+    /// The same information under `consumers` (an array like `circuits`,
+    /// or a map circuit -> consumer count or node list); folded into
+    /// `circuits` by [`Heartbeat::normalise`].
+    #[serde(default, skip_serializing)]
+    pub consumers: Option<Value>,
+    /// v1.2: 0..1.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub packing_efficiency: Option<f64>,
+    /// v1.2: leases sharing a circuit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shared_leases: Option<u32>,
+}
+
+/// One circuit configured on a board (v1.2), with who uses it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CircuitUse {
+    #[serde(default)]
+    pub chip: u32,
+    #[serde(default)]
+    pub cab: u32,
+    #[serde(default)]
+    pub kernel: String,
+    /// A consumer count, or the consuming node ids.
+    #[serde(default)]
+    pub consumers: Value,
+    #[serde(default)]
+    pub shared: bool,
+    /// Optional circuit id (a provenance record id, for example).
+    #[serde(default, alias = "circuit_id", skip_serializing_if = "Option::is_none")]
+    pub circuit: Option<String>,
+}
+
+impl CircuitUse {
+    pub fn consumer_count(&self) -> u64 {
+        match &self.consumers {
+            Value::Number(n) => n.as_u64().unwrap_or(0),
+            Value::Array(a) => a.len() as u64,
+            _ => 0,
+        }
+    }
+
+    pub fn consumer_nodes(&self) -> Vec<String> {
+        match &self.consumers {
+            Value::Array(a) => a
+                .iter()
+                .filter_map(|v| v.as_str().map(str::to_string))
+                .collect(),
+            _ => Vec::new(),
+        }
+    }
+
+    /// The label for metrics: the circuit id, else `chipN-cabN-kernel`.
+    pub fn label(&self) -> String {
+        self.circuit.clone().unwrap_or_else(|| {
+            format!(
+                "chip{}-cab{}-{}",
+                self.chip,
+                self.cab,
+                if self.kernel.is_empty() {
+                    "unknown"
+                } else {
+                    &self.kernel
+                }
+            )
+        })
+    }
+
+    fn validate(&self) -> Result<(), String> {
+        if self.chip > 64 || self.cab > 64 {
+            return Err("circuits: chip and cab must be small integers".into());
+        }
+        if !(self.kernel.is_empty() || valid_kernel(&self.kernel)) {
+            return Err("circuits: kernel must be a snake_case kernel id".into());
+        }
+        if let Some(c) = &self.circuit
+            && !valid_id(c)
+        {
+            return Err("circuits: circuit must match ^[A-Za-z0-9._-]{1,128}$".into());
+        }
+        let ok = match &self.consumers {
+            Value::Null => true,
+            Value::Number(n) => n.as_u64().is_some_and(|v| v <= 1_000_000),
+            Value::Array(a) => {
+                a.len() <= 1024 && a.iter().all(|v| v.as_str().is_some_and(valid_id))
+            }
+            _ => false,
+        };
+        if !ok {
+            return Err("circuits: consumers must be a count or a list of node ids".into());
+        }
+        Ok(())
+    }
 }
 
 fn yes() -> bool {
     true
+}
+
+/// `chip<N>-cab<N>-<kernel>` -> (chip, cab, kernel).
+fn parse_label(label: &str) -> Option<(u32, u32, String)> {
+    let rest = label.strip_prefix("chip")?;
+    let (chip, rest) = rest.split_once("-cab")?;
+    let (cab, kernel) = rest.split_once('-')?;
+    let kernel = kernel.to_string();
+    valid_kernel(&kernel).then_some(())?;
+    Some((chip.parse().ok()?, cab.parse().ok()?, kernel))
+}
+
+fn resources_ok(r: &Option<BTreeMap<String, f64>>) -> bool {
+    r.as_ref().is_none_or(|m| {
+        m.len() <= 16
+            && m.iter()
+                .all(|(k, v)| valid_kernel(k) && v.is_finite() && (0.0..=1e6).contains(v))
+    })
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -103,6 +223,9 @@ pub struct NodeState {
     pub received_unix_s: f64,
     pub first_seen_unix_s: f64,
     pub reports: u64,
+    /// Since when the node has continuously reported unmet FPAA demand.
+    #[serde(default)]
+    pub unmet_since_unix_s: Option<f64>,
 }
 
 pub fn live(received: f64, interval: f64, now: f64) -> bool {
@@ -168,7 +291,95 @@ impl Heartbeat {
         {
             return Err("version: at most 64 printable characters".into());
         }
+        if !resources_ok(&self.resources_total) || !resources_ok(&self.resources_in_use) {
+            return Err(
+                "resources_total/resources_in_use: at most 16 snake_case keys with 0..1e6 values"
+                    .into(),
+            );
+        }
+        if let (Some(t), Some(u)) = (&self.resources_total, &self.resources_in_use)
+            && u.iter().any(|(k, v)| t.get(k).is_some_and(|tv| v > tv))
+        {
+            return Err("resources_in_use exceeds resources_total".into());
+        }
+        if self.circuits.len() > 1024 {
+            return Err("at most 1024 circuits".into());
+        }
+        for c in &self.circuits {
+            c.validate()?;
+        }
+        if let Some(e) = self.packing_efficiency
+            && !(e.is_finite() && (0.0..=1.0).contains(&e))
+        {
+            return Err("packing_efficiency must be within 0..1".into());
+        }
+        if self.shared_leases.is_some_and(|n| n > 1_000_000) {
+            return Err("shared_leases must be <= 1000000".into());
+        }
         Ok(())
+    }
+
+    /// Fold an optional `consumers` field into `circuits`: an array of
+    /// circuit objects, or a map from circuit id to a consumer count or a
+    /// list of node ids.
+    pub fn normalise(&mut self) -> Result<(), String> {
+        let Some(c) = self.consumers.take() else {
+            return Ok(());
+        };
+        match c {
+            Value::Null => {}
+            Value::Array(items) if self.circuits.is_empty() => {
+                self.circuits = serde_json::from_value(Value::Array(items))
+                    .map_err(|e| format!("consumers: {e}"))?;
+            }
+            Value::Array(_) => {}
+            Value::Object(map) => {
+                if map.len() > 1024 {
+                    return Err("consumers: at most 1024 circuits".into());
+                }
+                for (circuit, v) in map {
+                    if let Some(existing) = self.circuits.iter_mut().find(|u| {
+                        u.circuit.as_deref() == Some(circuit.as_str()) || u.label() == circuit
+                    }) {
+                        existing.consumers = v;
+                    } else {
+                        // `chip<N>-cab<N>-<kernel>` keys say where and what.
+                        let parsed = parse_label(&circuit);
+                        self.circuits.push(CircuitUse {
+                            chip: parsed.as_ref().map_or(0, |p| p.0),
+                            cab: parsed.as_ref().map_or(0, |p| p.1),
+                            kernel: parsed.map(|p| p.2).unwrap_or_default(),
+                            consumers: v,
+                            shared: false,
+                            circuit: Some(circuit),
+                        });
+                    }
+                }
+            }
+            _ => return Err("consumers must be an array or an object".into()),
+        }
+        Ok(())
+    }
+
+    /// Packing efficiency: as reported, else CABs in use over CABs, else
+    /// slots in use over slots. With the source of the number.
+    pub fn efficiency(&self) -> (f64, &'static str) {
+        if let Some(e) = self.packing_efficiency {
+            return (e, "reported");
+        }
+        if let (Some(t), Some(u)) = (&self.resources_total, &self.resources_in_use)
+            && let (Some(t), Some(u)) = (t.get("cabs"), u.get("cabs"))
+            && *t > 0.0
+        {
+            return ((u / t).clamp(0.0, 1.0), "cabs");
+        }
+        if self.slots_total > 0 {
+            return (
+                f64::from(self.slots_in_use) / f64::from(self.slots_total),
+                "slots",
+            );
+        }
+        (1.0, "no capacity reported")
     }
 }
 
@@ -273,7 +484,8 @@ impl Fleet {
         fleet
     }
 
-    pub fn heartbeat(&self, hb: Heartbeat) -> Result<(), FleetError> {
+    pub fn heartbeat(&self, mut hb: Heartbeat) -> Result<(), FleetError> {
+        hb.normalise().map_err(FleetError::Invalid)?;
         hb.validate().map_err(FleetError::Invalid)?;
         let now = now_unix();
         let mut boards = self.boards.write().expect("fleet lock");
@@ -319,7 +531,13 @@ impl Fleet {
                 received_unix_s: now,
                 first_seen_unix_s: now,
                 reports: 0,
+                unmet_since_unix_s: None,
             });
+        entry.unmet_since_unix_s = if report.layers_wanting_fpaa_unserved > 0 {
+            Some(entry.unmet_since_unix_s.unwrap_or(now))
+        } else {
+            None
+        };
         entry.report = report;
         entry.received_unix_s = now;
         entry.reports += 1;
@@ -399,6 +617,12 @@ mod tests {
             needs_heal: false,
             interval_s: 10.0,
             version: Some("0.1.0".into()),
+            resources_total: None,
+            resources_in_use: None,
+            circuits: Vec::new(),
+            consumers: None,
+            packing_efficiency: None,
+            shared_leases: None,
         }
     }
 
@@ -423,6 +647,49 @@ mod tests {
         assert!(live(again.boards()[0].received_unix_s, 10.0, now_unix()));
         assert!(!live(0.0, 10.0, 31.0));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn packing_fields_and_consumer_shapes() {
+        let mut h: Heartbeat = serde_json::from_value(serde_json::json!({
+            "board_id": "b", "host": "h", "slots_total": 4, "slots_in_use": 2, "interval_s": 10,
+            "resources_total": {"cabs": 16, "opamps": 32}, "resources_in_use": {"cabs": 12},
+            "consumers": {"osc-1": ["n1", "n2"], "chip0-cab2-fpaa_rhythm": 3},
+            "shared_leases": 2
+        }))
+        .unwrap();
+        h.normalise().unwrap();
+        h.validate().unwrap();
+        assert_eq!(h.circuits.len(), 2);
+        assert_eq!(
+            h.circuits
+                .iter()
+                .map(CircuitUse::consumer_count)
+                .sum::<u64>(),
+            5
+        );
+        assert_eq!(h.efficiency(), (0.75, "cabs"));
+        let parsed = h.circuits.iter().find(|c| c.consumer_count() == 3).unwrap();
+        assert_eq!(
+            (parsed.chip, parsed.cab, parsed.kernel.as_str()),
+            (0, 2, "fpaa_rhythm")
+        );
+        h.packing_efficiency = Some(0.9);
+        assert_eq!(h.efficiency(), (0.9, "reported"));
+        h.packing_efficiency = Some(1.5);
+        assert!(h.validate().is_err());
+        let mut h2: Heartbeat = serde_json::from_value(serde_json::json!({
+            "board_id": "b", "host": "h", "slots_total": 4, "interval_s": 10,
+            "circuits": [{"chip": 0, "cab": 1, "kernel": "fpaa_rhythm", "consumers": ["n1"], "shared": true}],
+            "resources_total": {"cabs": 4}, "resources_in_use": {"cabs": 5}
+        }))
+        .unwrap();
+        h2.normalise().unwrap();
+        assert!(h2.validate().is_err(), "in use above total");
+        h2.resources_in_use = None;
+        h2.validate().unwrap();
+        assert_eq!(h2.circuits[0].label(), "chip0-cab1-fpaa_rhythm");
+        assert_eq!(h2.efficiency(), (0.0, "slots"));
     }
 
     #[test]
