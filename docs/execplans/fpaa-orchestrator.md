@@ -136,7 +136,16 @@ Safety:
   - 11 records;
   - the PCB netlist is within 0.036 % of the chip model;
   - ngspice is within 0.026 % of the PCB value.
-- [ ] Milestone 3: HIL on crowpi2 after #70 merges. Re-run `pika_serve_site.yml` from this branch's crate, so that the rhythm replies carry the clocks for hardware circuit records.
+- [x] `2026-12-05 10:15Z` Milestone 3: HIL on the real Pi.Ka, through `fpaa-orchestrator hil --allow-band` over an SSH tunnel, against `pika serve` built from this branch's crate (#70 plus the rhythm clock fields).
+  - 106 FPAA rhythm commands, measured within ±1.2 % of the request.
+  - 4 hardware circuit records. Their PCB netlists simulate within 0.12–0.52 % of the measured frequency in ngspice.
+- [x] `2026-12-05 10:55Z` Repeated on crowpi2 redeployed from main (42807f8, #70 merged).
+  - 43 FPAA commands: measured −0.003 % mean, worst 0.41 % (last 20).
+  - 0 frames dropped, 1 hardware record.
+  - Main's service does not yet report the CAB clock, so that record says "No PCB netlist: the board did not report the CAB clock". This PR adds the fields.
+- [x] `2026-12-05 10:30Z` AARNN (3 × 40, seed 2, 180 s) with the real Pi.Ka (probe arm `pika`).
+  - 0 frames dropped after the queue fix, with the same step time as software.
+  - The layers mostly chose software rhythms. One layer on the FPAA rhythm fell silent after the drive penalty lowered its amplitude, which led to the silent-under-drive safety rule (8789266).
 - [ ] A multi-seed closed-loop study.
 - [ ] A task-score (learning) objective from an embodied run.
 
