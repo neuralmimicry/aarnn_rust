@@ -21,6 +21,12 @@ use thiserror::Error;
 
 pub const MAX_FIELD_QUEUE: usize = 4096;
 pub const MAX_FIELD_ABS_VALUE: f64 = 1_000_000.0;
+/// Highest layer rhythm frequency (Hz) a field event may set.  The drive is
+/// sampled once per biological tick, so anything faster aliases; the bound
+/// keeps a corrupt or hostile event from setting an absurd value.
+pub const MAX_LAYER_RHYTHM_HZ: f64 = 1_000.0;
+/// Largest layer rhythm amplitude (membrane drive per ms) a field event may set.
+pub const MAX_LAYER_RHYTHM_AMPLITUDE: f64 = 1_000.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum FieldScope {
@@ -81,6 +87,66 @@ pub enum FieldKind {
     Acetylcholine,
     Serotonin,
     Noradrenaline,
+    /// Amplitude of a layer's sinusoidal rhythm drive (membrane drive per
+    /// ms; 0 switches the drive off).  Layer scope and `Replace` only.
+    LayerRhythmAmplitude,
+    /// Frequency (Hz) of a layer's rhythm drive, for example the frequency
+    /// an FPAA oscillator was measured to produce.  Layer scope and
+    /// `Replace` only.
+    LayerRhythmFrequencyHz,
+    /// Phase offset (radians, within ±2π) of a layer's rhythm drive.
+    /// Layer scope and `Replace` only.
+    LayerRhythmPhase,
+}
+
+impl FieldKind {
+    /// Rhythm parameters are per-layer settings, not accumulating fields.
+    pub fn is_layer_rhythm(self) -> bool {
+        matches!(
+            self,
+            Self::LayerRhythmAmplitude | Self::LayerRhythmFrequencyHz | Self::LayerRhythmPhase
+        )
+    }
+}
+
+/// A layer's sinusoidal rhythm drive, set by the three layer-rhythm field
+/// kinds.  The drive is a pure function of logical time, so a replay that
+/// admits the same events reproduces it exactly; a live source (for example
+/// an FPAA oscillator) enters only through the measured values it publishes
+/// as events.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LayerRhythm {
+    /// Membrane drive per ms at the sine's peak; 0 means off.
+    pub amplitude: f64,
+    pub freq_hz: f64,
+    pub phase_rad: f64,
+}
+
+impl LayerRhythm {
+    pub fn is_active(&self) -> bool {
+        self.amplitude > 0.0 && self.freq_hz > 0.0
+    }
+
+    /// Membrane drive for the tick that starts at logical time `t_ms` and
+    /// lasts `dt_ms`.
+    pub fn drive(&self, t_ms: f64, dt_ms: f64) -> f64 {
+        if !self.is_active() || !t_ms.is_finite() || !dt_ms.is_finite() || dt_ms <= 0.0 {
+            return 0.0;
+        }
+        let phase = std::f64::consts::TAU * self.freq_hz * (t_ms / 1000.0) + self.phase_rad;
+        self.amplitude * phase.sin() * dt_ms
+    }
+
+    /// Apply one validated layer-rhythm field value.  Other kinds are ignored.
+    pub fn set(&mut self, kind: FieldKind, value: f64) {
+        match kind {
+            FieldKind::LayerRhythmAmplitude => self.amplitude = value,
+            FieldKind::LayerRhythmFrequencyHz => self.freq_hz = value,
+            FieldKind::LayerRhythmPhase => self.phase_rad = value,
+            _ => {}
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -133,6 +199,8 @@ pub enum FieldEventError {
     DuplicateEvent(EventId),
     #[error("field event payload is invalid: {0}")]
     InvalidPayload(String),
+    #[error("field kind {0:?} needs a layer scope")]
+    LayerScopeRequired(FieldKind),
 }
 
 impl FieldEvent {
@@ -175,6 +243,29 @@ impl FieldEvent {
         if let FieldReduction::ExponentialMovingAverage { alpha_millionths } = self.reduction {
             if alpha_millionths > 1_000_000 {
                 return Err(FieldEventError::InvalidReductionAlpha);
+            }
+        }
+        if self.kind.is_layer_rhythm() {
+            if !matches!(self.scope, FieldScope::Layer(_)) {
+                return Err(FieldEventError::LayerScopeRequired(self.kind));
+            }
+            if self.reduction != FieldReduction::Replace {
+                return Err(FieldEventError::UnsupportedReduction {
+                    kind: self.kind,
+                    reduction: self.reduction,
+                });
+            }
+            let in_range = match self.kind {
+                FieldKind::LayerRhythmAmplitude => {
+                    (0.0..=MAX_LAYER_RHYTHM_AMPLITUDE).contains(&self.value)
+                }
+                FieldKind::LayerRhythmFrequencyHz => {
+                    (0.0..=MAX_LAYER_RHYTHM_HZ).contains(&self.value)
+                }
+                _ => self.value.abs() <= std::f64::consts::TAU,
+            };
+            if !in_range {
+                return Err(FieldEventError::ValueOutOfRange);
             }
         }
         if matches!(self.kind, FieldKind::HomeostaticThresholdDelta)
@@ -357,6 +448,131 @@ mod tests {
         let ordered = left.into_causal_events().unwrap();
         assert_eq!(ordered[0].key.tag, LogicalTag::new(4, 0));
         assert_eq!(ordered[1].key.tag, LogicalTag::new(8, 0));
+    }
+
+    fn rhythm(
+        id: u64,
+        scope: FieldScope,
+        reduction: FieldReduction,
+        kind: FieldKind,
+        value: f64,
+    ) -> Result<FieldEvent, FieldEventError> {
+        FieldEvent::new(
+            EventId::new(id).unwrap(),
+            LogicalTag::ZERO,
+            scope,
+            FieldCadence::Once,
+            reduction,
+            kind,
+            value,
+        )
+    }
+
+    #[test]
+    fn layer_rhythm_fields_need_layer_scope_replace_and_bounded_values() {
+        let layer = FieldScope::Layer(0);
+        assert!(
+            rhythm(
+                1,
+                layer,
+                FieldReduction::Replace,
+                FieldKind::LayerRhythmFrequencyHz,
+                8.0
+            )
+            .is_ok()
+        );
+        assert!(
+            rhythm(
+                2,
+                layer,
+                FieldReduction::Replace,
+                FieldKind::LayerRhythmAmplitude,
+                0.0
+            )
+            .is_ok()
+        );
+        assert!(
+            rhythm(
+                3,
+                layer,
+                FieldReduction::Replace,
+                FieldKind::LayerRhythmPhase,
+                -1.5
+            )
+            .is_ok()
+        );
+        assert!(matches!(
+            rhythm(
+                4,
+                FieldScope::WholeBrain,
+                FieldReduction::Replace,
+                FieldKind::LayerRhythmAmplitude,
+                1.0
+            ),
+            Err(FieldEventError::LayerScopeRequired(
+                FieldKind::LayerRhythmAmplitude
+            ))
+        ));
+        assert!(matches!(
+            rhythm(
+                5,
+                layer,
+                FieldReduction::Sum,
+                FieldKind::LayerRhythmFrequencyHz,
+                8.0
+            ),
+            Err(FieldEventError::UnsupportedReduction { .. })
+        ));
+        for (kind, value) in [
+            (FieldKind::LayerRhythmFrequencyHz, -1.0),
+            (FieldKind::LayerRhythmFrequencyHz, MAX_LAYER_RHYTHM_HZ + 1.0),
+            (FieldKind::LayerRhythmAmplitude, -0.1),
+            (
+                FieldKind::LayerRhythmAmplitude,
+                MAX_LAYER_RHYTHM_AMPLITUDE + 1.0,
+            ),
+            (FieldKind::LayerRhythmPhase, 7.0),
+        ] {
+            assert!(
+                matches!(
+                    rhythm(6, layer, FieldReduction::Replace, kind, value),
+                    Err(FieldEventError::ValueOutOfRange)
+                ),
+                "{kind:?} {value}"
+            );
+        }
+        let event = rhythm(
+            7,
+            FieldScope::Layer(3),
+            FieldReduction::Replace,
+            FieldKind::LayerRhythmPhase,
+            0.5,
+        )
+        .unwrap();
+        assert_eq!(
+            FieldEvent::from_payload(&event.payload().unwrap()).unwrap(),
+            event
+        );
+    }
+
+    #[test]
+    fn layer_rhythm_drive_is_a_pure_function_of_logical_time() {
+        let mut rhythm = LayerRhythm::default();
+        assert_eq!(rhythm.drive(12.0, 1.0), 0.0);
+        rhythm.set(FieldKind::LayerRhythmAmplitude, 2.0);
+        assert_eq!(rhythm.drive(12.0, 1.0), 0.0, "no frequency, no drive");
+        rhythm.set(FieldKind::LayerRhythmFrequencyHz, 10.0);
+        rhythm.set(FieldKind::LayerRhythmPhase, std::f64::consts::FRAC_PI_2);
+        rhythm.set(FieldKind::AmbientDrive, 99.0);
+        assert_eq!(rhythm.amplitude, 2.0);
+        // t = 0: sin(pi/2) = 1, so drive = amplitude * dt.
+        assert!((rhythm.drive(0.0, 0.5) - 1.0).abs() < 1e-12);
+        // Half a period later (50 ms at 10 Hz) the sign flips.
+        assert!((rhythm.drive(50.0, 0.5) + 1.0).abs() < 1e-9);
+        // Same inputs, same output: no hidden state.
+        assert_eq!(rhythm.drive(1234.5, 0.1), rhythm.drive(1234.5, 0.1));
+        assert_eq!(rhythm.drive(f64::NAN, 1.0), 0.0);
+        assert_eq!(rhythm.drive(1.0, 0.0), 0.0);
     }
 
     #[test]

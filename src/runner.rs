@@ -69,7 +69,7 @@ use crate::config::{
 use crate::config::{IzhikevichParams, LIFParams, NetworkConfig, NeuromodSignal, STDPParams};
 #[cfg(feature = "growth3d")]
 use crate::deterministic::{LogicalTag, NeuronId, StateDigestBuilder, SubShardId};
-use crate::field_events::{FieldEvent, FieldKind, FieldReduction, FieldScope};
+use crate::field_events::{FieldEvent, FieldKind, FieldReduction, FieldScope, LayerRhythm};
 #[cfg(feature = "growth3d")]
 use crate::hierarchical_sharding::{
     BiologicalAreaVolume, BiologicalEllipsoid, BiologicalGrowthDecision, BiologicalGrowthSpace,
@@ -411,6 +411,10 @@ pub struct SnapshotRuntimeState {
     /// Explicit field values admitted at a logical boundary.  Defaults keep
     /// snapshots written before field events readable.
     pub ambient_field_drive: f32,
+    /// Per-layer rhythm drives set by layer-rhythm field events; empty in
+    /// snapshots written before they existed.
+    #[serde(default)]
+    pub layer_rhythms: Vec<LayerRhythm>,
     pub perceptual_field_drive: f64,
     /// Mean sensory prediction error from the most recently admitted input.
     /// This is persisted so derived next-tick neuromodulator field events can
@@ -1760,6 +1764,9 @@ pub struct Runner {
     pub external_reward: f32,
     // Explicit scheduled field state applied by the causal executor.
     pub ambient_field_drive: f32,
+    /// Per-layer sinusoidal drives (index = hidden layer), set only by
+    /// layer-rhythm field events, e.g. an FPAA oscillator's measured rhythm.
+    pub layer_rhythms: Vec<LayerRhythm>,
     pub perceptual_field_drive: f64,
     /// Mean sensory prediction error from the most recently admitted input.
     /// It is an explicit causal input to the next neuromodulator field event.
@@ -6744,6 +6751,7 @@ impl Runner {
             resonance_level: 0.0,
             external_reward: 0.0,
             ambient_field_drive: 0.0,
+            layer_rhythms: Vec::new(),
             perceptual_field_drive: 0.0,
             perceptual_mean_error: 0.0,
             sleep_active: false,
@@ -7194,6 +7202,7 @@ impl Runner {
             resonance_level: self.resonance_level,
             external_reward: self.external_reward,
             ambient_field_drive: self.ambient_field_drive,
+            layer_rhythms: self.layer_rhythms.clone(),
             perceptual_field_drive: self.perceptual_field_drive,
             perceptual_mean_error: self.perceptual_mean_error,
             sleep_active: self.sleep_active,
@@ -7391,6 +7400,7 @@ impl Runner {
         self.resonance_level = state.resonance_level;
         self.external_reward = state.external_reward;
         self.ambient_field_drive = state.ambient_field_drive;
+        self.layer_rhythms = state.layer_rhythms;
         self.perceptual_field_drive = state.perceptual_field_drive;
         self.perceptual_mean_error = state.perceptual_mean_error;
         self.sleep_active = state.sleep_active;
@@ -8416,6 +8426,7 @@ impl Runner {
         self.resonance_level = 0.0;
         self.external_reward = 0.0;
         self.ambient_field_drive = 0.0;
+        self.layer_rhythms.clear();
         self.perceptual_field_drive = 0.0;
         self.perceptual_mean_error = 0.0;
         self.sleep_active = false;
@@ -10694,6 +10705,18 @@ impl Runner {
         };
 
         match event.kind {
+            kind @ (FieldKind::LayerRhythmAmplitude
+            | FieldKind::LayerRhythmFrequencyHz
+            | FieldKind::LayerRhythmPhase) => {
+                // validate() guarantees a layer scope and Replace reduction.
+                let Some(layer) = layer else {
+                    return Err(FieldApplicationError::UnsupportedScope(event.scope));
+                };
+                if self.layer_rhythms.len() <= layer {
+                    self.layer_rhythms.resize(layer + 1, LayerRhythm::default());
+                }
+                self.layer_rhythms[layer].set(kind, event.value);
+            }
             FieldKind::HomeostaticThresholdDelta => {
                 let delta = event.value;
                 if let Some(layer) = layer {
@@ -12884,6 +12907,23 @@ impl Runner {
                 self.x_pre_h[l].mapv_inplace(|x| x * self.decay_pre);
             }
             self.x_post_o.mapv_inplace(|x| x * self.decay_post);
+        }
+
+        // Per-layer rhythm drives admitted by layer-rhythm field events (for
+        // example an FPAA oscillator's measured frequency). The drive is a
+        // pure function of logical time, so replay reproduces it exactly.
+        if !self.layer_rhythms.is_empty() {
+            let dt_ms = self.lif.dt;
+            let t_ms = self.t_ms;
+            for l in 0..num_hidden_layers.min(self.layer_rhythms.len()) {
+                let drive = self.layer_rhythms[l].drive(t_ms, dt_ms);
+                if drive != 0.0 {
+                    let nj = self.layer_size(l).min(self.v_h[l].len());
+                    for v in self.v_h[l].iter_mut().take(nj) {
+                        *v += drive;
+                    }
+                }
+            }
         }
 
         // Layer 0 input current
@@ -26905,6 +26945,56 @@ mod tests {
         net.growth_cooldown_ms = 0.0;
         net.global_growth_cooldown_ms = 0.0;
         Runner::new(lif, stdp, net, NeuronModel::Lif, Learning::Stdp)
+    }
+
+    #[test]
+    fn layer_rhythms_survive_a_runtime_snapshot_round_trip() {
+        let mut runner = mk_runner();
+        runner.layer_rhythms = vec![LayerRhythm {
+            amplitude: 1.5,
+            freq_hz: 6.25,
+            phase_rad: -0.5,
+        }];
+        let state = runner.snapshot_runtime_state();
+        let json = serde_json::to_string(&state).expect("runtime state json");
+        let decoded: SnapshotRuntimeState = serde_json::from_str(&json).expect("decode");
+        let mut restored = mk_runner();
+        restored.apply_snapshot_runtime_state(decoded);
+        assert_eq!(restored.layer_rhythms, runner.layer_rhythms);
+
+        // Snapshots written before layer rhythms existed still decode.
+        let mut value = serde_json::to_value(&state).expect("value");
+        value.as_object_mut().unwrap().remove("layer_rhythms");
+        let old: SnapshotRuntimeState = serde_json::from_value(value).expect("old snapshot");
+        assert!(old.layer_rhythms.is_empty());
+    }
+
+    #[test]
+    fn layer_rhythm_drive_reaches_the_layer_membrane() {
+        let mut base = mk_runner();
+        base.net.growth_enabled = false;
+        let mut driven = mk_runner();
+        driven.net.growth_enabled = false;
+        // Peak drive at t = 0 (phase pi/2), strong enough to dominate.
+        driven.layer_rhythms = vec![LayerRhythm {
+            amplitude: 50.0,
+            freq_hz: 1.0,
+            phase_rad: std::f64::consts::FRAC_PI_2,
+        }];
+        let before = driven.v_h[0].clone();
+        let mut base_spikes = 0usize;
+        let mut driven_spikes = 0usize;
+        for _ in 0..20 {
+            base_spikes += base.step(None).spk_h[0].iter().filter(|&&s| s != 0).count();
+            driven_spikes += driven.step(None).spk_h[0]
+                .iter()
+                .filter(|&&s| s != 0)
+                .count();
+        }
+        assert!(
+            driven_spikes > base_spikes,
+            "driven {driven_spikes} vs base {base_spikes}, v before {before:?}"
+        );
     }
 
     fn mk_aarnn_growth_runner() -> Runner {
