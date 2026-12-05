@@ -66,3 +66,47 @@ fn every_command_is_logically_timed() {
         }
     }
 }
+
+#[test]
+fn improving_fpaa_circuits_are_recorded_with_netlists() {
+    let (report, _) = run(3, 240.0);
+    assert!(
+        !report.circuits.is_empty(),
+        "no circuit recorded in 240 s (FPAA windows: {:?})",
+        report.window_share
+    );
+    let mut best: std::collections::BTreeMap<String, f64> = Default::default();
+    for r in &report.circuits {
+        // A simulated board is never reported as hardware.
+        assert_eq!(
+            r.substrate,
+            aarnn_fpaa_orchestrator::circuit::Substrate::FpaaSimulated
+        );
+        assert!(r.evidence.fitness.health.ok());
+        assert!(r.behaviour.error_vs_requested_pct.abs() <= r.behaviour.tolerance_pct);
+        let bar = r
+            .evidence
+            .previous_best
+            .or(r.evidence.baseline_reward)
+            .unwrap();
+        assert!(r.evidence.reward > bar + r.evidence.margin);
+        // Each context's logged reward only goes up.
+        if let Some(prev) = best.get(&r.aarnn.context) {
+            assert!(r.evidence.reward > *prev);
+        }
+        best.insert(r.aarnn.context.clone(), r.evidence.reward);
+        let spice = r
+            .spice
+            .as_ref()
+            .expect("the simulated board reports the CAB clock");
+        assert!(spice.netlist.contains(".tran"));
+        let chip = r.behaviour.predicted_hz.unwrap();
+        assert!((spice.ideal_hz / chip - 1.0).abs() < 1e-9);
+        assert!(
+            r.aarnn
+                .portion
+                .contains(&format!("hidden layer {}", r.aarnn.layer))
+        );
+        assert!(!r.fpaa.blocks.is_empty());
+    }
+}

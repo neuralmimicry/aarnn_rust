@@ -14,6 +14,8 @@
 //! - [`evolution`]: (1+1)-ES with the 1/5th rule per assignment, judged on
 //!   noisy windows, with an elite archive for new and grown layers.
 //! - [`board`]: the FPAA (`pika serve`, or a simulated board).
+//! - [`circuit`]: the provenance log of validated, improving FPAA circuits
+//!   (reproduction bytes, PCB-ready SPICE netlist, AARNN kernel portion).
 //! - [`orchestrator`]: the decision loop, [`Command`]s for the Runner and
 //!   the [`Decision`] log (the replay source).
 //! - [`runtime`]: the loop on its own thread behind non-blocking queues.
@@ -22,6 +24,7 @@
 
 pub mod board;
 pub mod catalogue;
+pub mod circuit;
 pub mod evolution;
 pub mod orchestrator;
 pub mod rng;

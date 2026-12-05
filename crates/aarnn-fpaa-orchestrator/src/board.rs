@@ -54,6 +54,25 @@ pub struct RhythmApplied {
     /// The board's own prediction (model plus learned correction).
     pub expected_hz: f64,
     pub write_us: Option<f64>,
+    /// The oscillator configuration now in the CAB, when the board reports
+    /// it (`pika serve` with the clock fields, or the simulated board).
+    pub config: Option<CabConfig>,
+}
+
+/// A CAB oscillator's full configuration: with the board's primary design
+/// this reproduces the circuit on the FPAA, and it is what the circuit log
+/// turns into a netlist.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct CabConfig {
+    /// Capacitor codes of the CAB's oscillator block (bank A bytes 0-7):
+    /// integrator halves 0+1 and 4+5, coupling 3 and 6, amplitude 2 and 7.
+    pub caps: [u8; 8],
+    /// System prescaler code (bank 00 byte 9), when known.
+    pub sys_code: Option<u8>,
+    /// Clock0 divisor code (bank 00 byte 7), when known.
+    pub clock0_code: Option<u8>,
+    /// The CAB clock the codes give, when known.
+    pub f_cab_hz: Option<f64>,
 }
 
 /// A frequency measured on a chip's output.
@@ -87,6 +106,11 @@ pub trait FpaaBoard: Send {
     fn set_rhythm(&mut self, slot: FpaaSlot, hz: f64) -> Result<RhythmApplied, BoardError>;
     fn measure(&mut self, chip: usize, expected_hz: f64) -> Result<Measurement, BoardError>;
     fn describe(&self) -> String;
+    /// True for a physical FPAA; circuits on a simulated board are logged
+    /// as simulated, never as hardware.
+    fn is_hardware(&self) -> bool {
+        false
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -134,6 +158,8 @@ pub struct SimulatedBoard {
     /// Frequency each chip's oscillator is producing (None until set).
     running: Vec<Option<f64>>,
     prepared: BTreeSet<FpaaSlot>,
+    /// Clock pair (prescaler, Clock0, f_CAB) chosen for each slot's band.
+    clocks: std::collections::BTreeMap<FpaaSlot, (u8, u8, f64)>,
     needs_heal: bool,
     pub writes: u64,
     pub rejections: u64,
@@ -151,6 +177,7 @@ impl SimulatedBoard {
             drift: vec![0.0; cfg.chips],
             running: vec![None; cfg.chips],
             prepared: BTreeSet::new(),
+            clocks: std::collections::BTreeMap::new(),
             needs_heal: false,
             rng,
             cfg,
@@ -202,6 +229,11 @@ impl FpaaBoard for SimulatedBoard {
             )));
         }
         self.prepared.insert(slot);
+        if let Some(c) =
+            aarnn_an231::cam::band_clocks(lo_hz.max(0.5), hi_hz, aarnn_an231::cam::PIKA_ACLK_HZ)
+        {
+            self.clocks.insert(slot, c);
+        }
         Ok(())
     }
 
@@ -232,6 +264,10 @@ impl FpaaBoard for SimulatedBoard {
             requested_hz: hz,
             expected_hz: hz,
             write_us: Some(FPAA_RHYTHM_WRITE_US * (1.0 + 0.2 * self.rng.normal()).max(0.5)),
+            config: self
+                .clocks
+                .get(&slot)
+                .and_then(|&clocks| simulated_config(hz, clocks)),
         })
     }
 
@@ -323,16 +359,52 @@ pub fn parse_status(v: &Value) -> Result<BoardStatus, BoardError> {
     })
 }
 
+/// The codes the real service would choose, from the oscillator model and
+/// the clock pair covering the band: the simulated board's stand-in for the
+/// chip's configuration.
+fn simulated_config(hz: f64, (sys, c0, f_cab): (u8, u8, f64)) -> Option<CabConfig> {
+    use aarnn_an231::cam::SineOscillator;
+    let osc = SineOscillator::synthesize_fast_cal(hz, f_cab, None, &[]).ok()?;
+    Some(CabConfig {
+        caps: osc.caps,
+        sys_code: Some(sys),
+        clock0_code: Some(c0),
+        f_cab_hz: Some(f_cab),
+    })
+}
+
 /// Rhythm reply (`control::RhythmReport`).
 pub fn parse_rhythm(requested_hz: f64, v: &Value) -> Result<RhythmApplied, BoardError> {
     let expected_hz = v
         .get("expected_hz")
         .and_then(Value::as_f64)
         .ok_or_else(|| BoardError::Protocol(format!("rhythm reply without expected_hz: {v}")))?;
+    let caps = v.get("caps").and_then(Value::as_array).and_then(|a| {
+        let codes: Vec<u8> = a
+            .iter()
+            .filter_map(|x| x.as_u64().and_then(|n| u8::try_from(n).ok()))
+            .collect();
+        <[u8; 8]>::try_from(codes).ok()
+    });
+    let clocks = v.get("clocks").and_then(Value::as_array).and_then(|a| {
+        let sys = a.first()?.as_u64().and_then(|n| u8::try_from(n).ok())?;
+        let c0 = a.get(1)?.as_u64().and_then(|n| u8::try_from(n).ok())?;
+        Some((sys, c0))
+    });
+    let f_cab_hz = v
+        .get("f_cab_hz")
+        .and_then(Value::as_f64)
+        .filter(|f| f.is_finite() && *f > 0.0);
     Ok(RhythmApplied {
         requested_hz,
         expected_hz,
         write_us: v.get("write_us").and_then(Value::as_f64),
+        config: caps.map(|caps| CabConfig {
+            caps,
+            sys_code: clocks.map(|c| c.0),
+            clock0_code: clocks.map(|c| c.1),
+            f_cab_hz,
+        }),
     })
 }
 
@@ -383,6 +455,10 @@ impl FpaaBoard for PikaServeBoard {
             self.addr,
             if self.allow_band { "allowed" } else { "off" }
         )
+    }
+
+    fn is_hardware(&self) -> bool {
+        true
     }
 }
 

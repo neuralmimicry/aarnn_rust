@@ -189,6 +189,42 @@ The board is used only on that thread.
   - every layer the worker was driving gets a clear command;
   - `stats().last_error` says why.
 
+## Circuit provenance log
+
+The orchestrator writes a record whenever a circuit configured on the FPAA meets all four conditions:
+
+- **Viable:** the board accepted the update and reported its configuration.
+- **Validated:** the output was measured on the chip within `fidelity_tolerance_pct` of the request.
+- **Functional:** the layer it drives was healthy over the judged window.
+- **More optimal:** its reward beats the best already logged for its context (demand kind, rhythm band and layer size) by `switch_margin`. If nothing has been logged in that context yet, it must beat the undriven baseline instead.
+
+A record is made for an accepted mutant or a re-validated parent. The same configuration scoring higher later only raises the bar; it does not make a new record.
+
+Each record (`circuit::CircuitRecord`, as JSON) contains:
+
+| Section | Contents |
+|---|---|
+| `fpaa` | How to rebuild it on the FPAA: chip, CAB, the primary design's fingerprint, the eight capacitor codes, the clock codes, f_CAB, and the exact blocks to write (bank, byte, data, and what each byte means). |
+| `behaviour` | Requested, model-predicted and measured frequency, with uncertainty and tolerance. |
+| `aarnn` | The kernel portion it implements:<br>• the layer, the demand (wake drive, entrainment pacemaker or organising rhythm) and its context;<br>• the runner interface (`LayerRhythm` field kinds, applied as `amplitude * sin(2 pi f t + phase) * dt` in the input phase);<br>• amplitude, phase and frequency ratio. |
+| `evidence` | The judged fitness, reward, previous best, baseline and margin, and whether it was an accepted mutant or a validated parent. |
+| `spice` | A continuous-time netlist for a dedicated PCB (below), with a component list and net/connection list. |
+| `spice_check` | The netlist simulated (ngspice when installed): simulated frequency and error against the hardware measurement. |
+
+**The PCB equivalent.**
+
+- A switched capacitor C clocked at f_CAB acts as `R = 1/(f_CAB*C)`.
+- Built as a two-integrator loop plus an inverter (one quad op-amp), each integrator keeps the chip's time constant `(C0+C1)/(f_CAB*C3)` and `(C4+C5)/(f_CAB*C6)`. It therefore runs at the chip's frequency.
+- Resistors (E96) and C0G capacitors (E12) are chosen together so the frequency-setting product is matched. Across 11 simulated records the PCB value is within 0.04 % of the chip model, and ngspice agrees with it within 0.03 %.
+- **What the PCB does not reproduce.** On the chip, amplitude comes from codes 2 (damping) and 7 (regeneration) through the switched-capacitor op-amp. The PCB uses a start-up regeneration resistor and a 1N4148 limiter (about 0.7 V) instead, so its frequency and quadrature match the chip but its amplitude and distortion do not.
+
+**Where the records go.**
+
+- Hardware runs always write them: `hil --circuit-dir`, or `AARNN_FPAA_CIRCUIT_DIR`, else `~/.local/state/aarnn/fpaa-circuits`.
+- Simulated runs write them only when a directory is given, and mark them `fpaa_simulated`.
+- Each record is written as `<id>.json` plus `<id>.cir`, and appended to `index.jsonl`.
+- `--spice`/`AARNN_FPAA_SPICE` picks the simulator; `off` skips the check.
+
 ## CLI
 
 ```sh

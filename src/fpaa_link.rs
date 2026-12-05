@@ -26,6 +26,12 @@
 //!   subthreshold drive on its own.
 //! - `AARNN_FPAA_ALLOW_BAND=1`: let the orchestrator move a chip's CAB clock
 //!   band through `pika serve` (otherwise rhythms must fit the clock set).
+//! - `AARNN_FPAA_CIRCUIT_DIR`: where circuit provenance records go (every
+//!   validated, improving FPAA circuit: reproduction bytes, PCB SPICE
+//!   netlist and connections, AARNN kernel portion). Always on for `pika`
+//!   (default `~/.local/state/aarnn/fpaa-circuits`); for `sim` only when set.
+//! - `AARNN_FPAA_SPICE`: simulator for the netlist check (default `ngspice`
+//!   when installed; `off` to skip).
 //!
 //! The orchestrator gives a command's phase relative to the tick it takes
 //! effect; the runner's [`crate::field_events::LayerRhythm`] uses absolute
@@ -420,7 +426,23 @@ mod imp {
                 return None;
             }
         };
-        let handle = match orch::OrchestratorHandle::spawn(cfg, board, runtime_config(runner)) {
+        let mut runtime = runtime_config(runner);
+        // Circuits configured on real hardware are always recorded; a
+        // simulated board's only when a directory is named.
+        runtime.circuit_dir = if kind.eq_ignore_ascii_case("pika") {
+            orch::circuit::default_dir()
+        } else {
+            std::env::var_os("AARNN_FPAA_CIRCUIT_DIR")
+                .filter(|v| !v.is_empty())
+                .map(std::path::PathBuf::from)
+        };
+        runtime.spice_simulator = orch::circuit::default_simulator();
+        let circuit_note = runtime
+            .circuit_dir
+            .as_ref()
+            .map(|d| format!(", circuit records in {}", d.display()))
+            .unwrap_or_default();
+        let handle = match orch::OrchestratorHandle::spawn(cfg, board, runtime) {
             Ok(handle) => handle,
             Err(error) => {
                 eprintln!("[fpaa] orchestrator thread failed to start: {error}");
@@ -434,7 +456,7 @@ mod imp {
             Ok(source) => {
                 runner.attach_layer_field_source(Box::new(source));
                 Some(format!(
-                    "[fpaa] orchestrator attached ({spec}){}",
+                    "[fpaa] orchestrator attached ({spec}){}{circuit_note}",
                     log.map(|p| format!(", replay log {p}")).unwrap_or_default()
                 ))
             }

@@ -61,6 +61,10 @@ pub struct OrchestratorConfig {
     pub max_layers: usize,
     /// Decisions kept in memory (oldest dropped and counted beyond this).
     pub decision_cap: usize,
+    /// Keep a provenance record (FPAA bytes, PCB netlist, AARNN portion)
+    /// of every viable, validated, functional circuit that beats the best
+    /// logged for its context ([`crate::circuit`]).
+    pub log_circuits: bool,
 }
 
 impl Default for OrchestratorConfig {
@@ -91,6 +95,7 @@ impl Default for OrchestratorConfig {
             evolve: true,
             max_layers: 1024,
             decision_cap: 200_000,
+            log_circuits: true,
         }
     }
 }
@@ -176,6 +181,8 @@ pub enum DecisionEvent {
     Retire,
     /// Board availability changed.
     Board,
+    /// A validated, improving FPAA circuit was recorded for provenance.
+    CircuitLogged,
 }
 
 /// One recorded decision (the replay source). Layer `u32::MAX` is the
@@ -256,6 +263,8 @@ struct Active {
     freq_hz: f64,
     requested_hz: f64,
     source: RhythmSource,
+    /// The CAB configuration behind an FPAA rhythm, when the board said.
+    config: Option<crate::board::CabConfig>,
 }
 
 #[derive(Debug, Clone)]
@@ -311,6 +320,14 @@ pub struct Orchestrator {
     next_status_tick: u64,
     board_usable: Result<(), String>,
     ignored_layers: u64,
+    last_primary: Option<String>,
+    /// Best undriven reward seen per context (what a circuit must beat).
+    baseline_reward: BTreeMap<Context, f64>,
+    /// Best reward of a logged circuit per context, and that circuit's id.
+    best_logged: BTreeMap<Context, f64>,
+    best_logged_id: BTreeMap<Context, String>,
+    circuits: Vec<crate::circuit::CircuitRecord>,
+    pub circuits_dropped: u64,
 }
 
 impl Orchestrator {
@@ -335,6 +352,12 @@ impl Orchestrator {
             next_status_tick: 0,
             board_usable: Err("board status not read yet".into()),
             ignored_layers: 0,
+            last_primary: None,
+            baseline_reward: BTreeMap::new(),
+            best_logged: BTreeMap::new(),
+            best_logged_id: BTreeMap::new(),
+            circuits: Vec::new(),
+            circuits_dropped: 0,
             cfg,
         }
     }
@@ -444,7 +467,12 @@ impl Orchestrator {
         }
         self.next_status_tick = self.now + self.ticks(self.cfg.status_every_ms);
         let usable = match self.board.status() {
-            Ok(s) => s.usable(),
+            Ok(s) => {
+                if s.primary.is_some() {
+                    self.last_primary = s.primary.clone();
+                }
+                s.usable()
+            }
             Err(e) => Err(e.to_string()),
         };
         if usable != self.board_usable {
@@ -647,6 +675,11 @@ impl Orchestrator {
                     c.demand = demand;
                     c.context = context;
                 }
+                let reward = fitness.reward();
+                self.baseline_reward
+                    .entry(context)
+                    .and_modify(|b| *b = b.max(reward))
+                    .or_insert(reward);
                 next = UnderTest::Baseline;
             }
             UnderTest::Parent => {
@@ -668,6 +701,9 @@ impl Orchestrator {
                         let p = es.parent.clone();
                         self.archive.offer(c.context, c.kernel, &p, mean);
                     }
+                }
+                if safety.is_none() {
+                    self.maybe_log_circuit(layer, &fitness, "validated_parent");
                 }
                 if let Some(p) = safety {
                     cmd = self.command_rhythm(layer, &p);
@@ -733,6 +769,7 @@ impl Orchestrator {
                 if judgement == Judgement::Accepted {
                     d.params = Some(mutant);
                     next = UnderTest::Mutant;
+                    self.maybe_log_circuit(layer, &fitness, "accepted_mutant");
                 } else {
                     // Back to the parent, and measure it again.
                     cmd = self.command_rhythm(layer, &parent);
@@ -968,10 +1005,14 @@ impl Orchestrator {
         }
         let requested = self.target_hz(&control, params);
         let effective_tick = self.now + self.cfg.latency_margin_ticks;
+        let mut config = None;
         let source = if control.kernel == KernelId::FpaaRhythm {
             let slot = control.slot?;
             match self.fpaa_write_and_measure(slot, requested) {
-                Ok(src) => src,
+                Ok((src, cab_config)) => {
+                    config = cab_config;
+                    src
+                }
                 Err(e) => {
                     self.slots
                         .fail_chip(slot.chip, self.now, self.ticks(self.cfg.chip_backoff_ms));
@@ -991,6 +1032,7 @@ impl Orchestrator {
                 freq_hz,
                 requested_hz: requested,
                 source,
+                config,
             });
             if matches!(source, RhythmSource::Fpaa { .. }) {
                 c.last_measure_tick = self.now;
@@ -1012,19 +1054,192 @@ impl Orchestrator {
         &mut self,
         slot: FpaaSlot,
         hz: f64,
-    ) -> Result<RhythmSource, BoardError> {
+    ) -> Result<(RhythmSource, Option<crate::board::CabConfig>), BoardError> {
         self.board
             .prepare(slot, self.cfg.fpaa_band_hz.0, self.cfg.fpaa_band_hz.1)?;
-        self.board.set_rhythm(slot, hz)?;
+        let applied = self.board.set_rhythm(slot, hz)?;
         let m = self.board.measure(slot.chip, hz)?;
         self.slots.chip_ok(slot.chip);
-        Ok(RhythmSource::Fpaa {
-            chip: slot.chip,
-            cab: slot.cab,
-            requested_hz: hz,
-            measured_hz: m.hz,
-            uncertainty_hz: m.uncertainty_hz,
-        })
+        Ok((
+            RhythmSource::Fpaa {
+                chip: slot.chip,
+                cab: slot.cab,
+                requested_hz: hz,
+                measured_hz: m.hz,
+                uncertainty_hz: m.uncertainty_hz,
+            },
+            applied.config,
+        ))
+    }
+
+    /// Records a circuit for provenance when it is viable (the board took
+    /// it and reported its configuration), validated (measured within the
+    /// fidelity tolerance), functional (the layer was healthy) and more
+    /// optimal (its reward beats the best logged in its context, or the
+    /// undriven baseline, by the switch margin).
+    fn maybe_log_circuit(&mut self, layer: u32, fitness: &Fitness, event: &str) {
+        use crate::circuit;
+        if !self.cfg.log_circuits || !fitness.health.ok() {
+            return;
+        }
+        let Some(c) = self.layers.get(&layer) else {
+            return;
+        };
+        if c.kernel != KernelId::FpaaRhythm {
+            return;
+        }
+        let Some(active) = c.active else {
+            return;
+        };
+        let RhythmSource::Fpaa {
+            chip,
+            cab,
+            requested_hz,
+            measured_hz,
+            uncertainty_hz,
+        } = active.source
+        else {
+            return;
+        };
+        let Some(config) = active.config else {
+            return;
+        };
+        let error_pct = 100.0 * (measured_hz / requested_hz - 1.0);
+        if error_pct.is_nan() || error_pct.abs() > self.cfg.fidelity_tolerance_pct {
+            return;
+        }
+        let reward = fitness.reward();
+        let previous_best = self.best_logged.get(&c.context).copied();
+        let baseline = self.baseline_reward.get(&c.context).copied();
+        let Some(bar) = previous_best.or(baseline) else {
+            // Nothing measured to be more optimal than.
+            return;
+        };
+        let margin = self.cfg.switch_margin;
+        if reward <= bar + margin {
+            return;
+        }
+        let context = c.context;
+        let demand = c.demand;
+        let params =
+            c.es.as_ref()
+                .map(|es| es.parent.clone())
+                .unwrap_or_default();
+        self.best_logged.insert(context, reward);
+        let id = crate::circuit::config_id(chip, cab, &config);
+        if self.best_logged_id.get(&context) == Some(&id) {
+            // The same circuit scoring higher (the network adapted around
+            // it) raises the bar; only a different circuit is a new record.
+            return;
+        }
+        self.best_logged_id.insert(context, id.clone());
+
+        let demand_name = serde_json::to_value(demand.kind)
+            .ok()
+            .and_then(|v| v.as_str().map(str::to_string))
+            .unwrap_or_else(|| format!("{:?}", demand.kind).to_lowercase());
+        let kernel_name = serde_json::to_value(KernelId::FpaaRhythm)
+            .ok()
+            .and_then(|v| v.as_str().map(str::to_string))
+            .unwrap_or_else(|| "fpaa_rhythm".into());
+        let hardware = self.board.is_hardware();
+        let f_cab = config.f_cab_hz;
+        let title = format!(
+            "{measured_hz:.4} Hz quadrature sine oscillator, AN231E04 chip {chip} CAB {cab}, \
+             for AARNN layer {layer} ({demand_name})"
+        );
+        let spice = f_cab.and_then(|f| circuit::oscillator_circuit(&config, f, &title));
+        let description = format!(
+            "Switched-capacitor two-integrator quadrature sine oscillator in CAB {cab} of FPAA \
+             chip {chip} (codes {:?}, f_CAB {}), {} at {measured_hz:.4} Hz +/- \
+             {uncertainty_hz:.4} Hz for a requested {requested_hz:.4} Hz ({error_pct:+.3} %). \
+             It drives AARNN hidden layer {layer} through the layer-rhythm field events \
+             (amplitude {:.4}, phase {:.3} rad) and raised the layer's window reward to \
+             {reward:.4} from {bar:.4} ({event}). {}",
+            config.caps,
+            f_cab.map_or("unknown".to_string(), |f| format!("{f:.3} Hz")),
+            if hardware {
+                "measured on the chip"
+            } else {
+                "SIMULATED board value"
+            },
+            params.get(RHYTHM_AMPLITUDE).copied().unwrap_or(f64::NAN),
+            params.get(RHYTHM_PHASE).copied().unwrap_or(0.0),
+            if spice.is_some() {
+                "The PCB equivalent (SPICE) keeps every capacitor ratio and the CAB clock, so it \
+                 runs at the same frequency."
+            } else {
+                "No PCB netlist: the board did not report the CAB clock."
+            }
+        );
+        let record = circuit::CircuitRecord {
+            schema: circuit::SCHEMA,
+            id,
+            substrate: if hardware {
+                circuit::Substrate::FpaaHardware
+            } else {
+                circuit::Substrate::FpaaSimulated
+            },
+            board: self.board.describe(),
+            logged_unix_s: 0.0,
+            title,
+            description,
+            fpaa: circuit::reproduction(chip, cab, &config, self.last_primary.clone()),
+            behaviour: circuit::Behaviour {
+                requested_hz,
+                predicted_hz: f_cab.and_then(|f| circuit::predicted_hz(&config.caps, f)),
+                measured_hz,
+                uncertainty_hz,
+                error_vs_requested_pct: error_pct,
+                tolerance_pct: self.cfg.fidelity_tolerance_pct,
+            },
+            aarnn: circuit::AarnnPortion {
+                layer,
+                kernel: kernel_name,
+                portion: circuit::portion_for(&demand_name, layer),
+                runner_interface: format!(
+                    "src/field_events.rs LayerRhythm of hidden layer {layer} (field kinds \
+                     LayerRhythmFrequencyHz = measured frequency, LayerRhythmAmplitude, \
+                     LayerRhythmPhase), added to the layer's membranes in the Runner's input \
+                     phase as amplitude * sin(2 pi f t + phase) * dt"
+                ),
+                demand: demand_name,
+                context: format!("{context:?}"),
+                amplitude: params.get(RHYTHM_AMPLITUDE).copied().unwrap_or(f64::NAN),
+                phase_rad: params.get(RHYTHM_PHASE).copied().unwrap_or(0.0),
+                log2_ratio: params.get(RHYTHM_LOG2_RATIO).copied().unwrap_or(0.0),
+            },
+            evidence: circuit::Evidence {
+                event: event.into(),
+                tick: self.now,
+                fitness: *fitness,
+                reward,
+                previous_best,
+                baseline_reward: baseline,
+                margin,
+            },
+            spice,
+            spice_check: None,
+        };
+        let mut d = Decision::new(
+            self.now,
+            layer,
+            DecisionEvent::CircuitLogged,
+            format!("{}: {}", record.id, record.title),
+        );
+        d.kernel = Some(KernelId::FpaaRhythm);
+        d.fitness = Some(*fitness);
+        self.record(d);
+        if self.circuits.len() >= 1024 {
+            self.circuits.remove(0);
+            self.circuits_dropped += 1;
+        }
+        self.circuits.push(record);
+    }
+
+    /// Circuit records made since the last call, oldest first.
+    pub fn drain_circuits(&mut self) -> Vec<crate::circuit::CircuitRecord> {
+        std::mem::take(&mut self.circuits)
     }
 
     fn fallback_to_software(&mut self, layer: u32, reason: &str) {
@@ -1096,6 +1311,7 @@ impl Orchestrator {
                 freq_hz: m.hz,
                 requested_hz: active.requested_hz,
                 source,
+                config: active.config,
             });
         }
         let cmd = Command::SetLayerRhythm {

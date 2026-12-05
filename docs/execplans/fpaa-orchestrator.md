@@ -127,7 +127,16 @@ Safety:
   - Attached at CLI `run_continuous`, `RunnerEngine::new` and the UI `App` start. The source moves to a rebuilt runner.
   - Test `live_orchestrator_events_are_logged_and_replay_reproduces_the_run`: a live threaded orchestrator, then a replay on a fresh runner, gives identical per-tick spikes.
 - [x] `2026-12-05 10:00Z` Closed loop on a real AARNN runner (see Validation). D-003 to D-005 applied. Test `silent_layer_is_first_driven_at_full_amplitude`.
-- [ ] Milestone 3: HIL on crowpi2 after #70 merges and `pika_serve_site.yml` is re-run from main.
+- [x] `2026-12-05 10:10Z` Circuit provenance log (owner directive, about 09:55Z): every viable, validated, functional and more optimal FPAA circuit is recorded with:
+  - its FPAA reproduction bytes;
+  - a PCB-ready SPICE netlist plus component and net lists;
+  - the AARNN kernel portion and the evidence.
+
+  `pika serve`'s rhythm reply gains `clocks` and `f_cab_hz` (additive). Tests: `circuit::tests` (6, including ngspice) and `improving_fpaa_circuits_are_recorded_with_netlists`. Simulate, 3 seeds × 240 s:
+  - 11 records;
+  - the PCB netlist is within 0.036 % of the chip model;
+  - ngspice is within 0.026 % of the PCB value.
+- [ ] Milestone 3: HIL on crowpi2 after #70 merges. Re-run `pika_serve_site.yml` from this branch's crate, so that the rhythm replies carry the clocks for hardware circuit records.
 - [ ] A multi-seed closed-loop study.
 - [ ] A task-score (learning) objective from an embodied run.
 
@@ -198,6 +207,12 @@ Fitness figures are the orchestrator's window rewards, first third → last thir
 - **D-004, 2026-12-05.** A wake demand starts at full amplitude. The drive penalty then walks it down to the least drive that keeps the layer healthy, following the minimum-sufficient principle.
 - **D-005, 2026-12-05.** The link plans every 50 ms of logical time; judging windows are hundreds of ms.
 - **D-006, 2026-12-05.** The orchestrator gives phase relative to the applied tick. The link converts it to absolute logical-time phase, so the runner keeps no epoch state.
+
+- **D-007, 2026-12-05 (owner directive).** A circuit is recorded when it is viable (board accepted and reported its configuration), validated (measured within the fidelity tolerance), functional (healthy window) and more optimal (reward above the best logged in its context, else the undriven baseline, by the switch margin).
+  - The same configuration scoring higher only raises the bar.
+  - Hardware records are always written.
+  - Simulated records are written only to a named directory and are marked simulated.
+  - The PCB equivalent preserves time constants, and therefore frequency, exactly. Amplitude control is a generic limiter, and the record says so.
 
 ## Outcomes & Retrospective
 

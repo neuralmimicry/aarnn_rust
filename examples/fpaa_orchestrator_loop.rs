@@ -145,12 +145,27 @@ mod probe {
                     arg
                 },
                 std::time::Duration::from_secs(15),
-                false,
+                std::env::var("AARNN_FPAA_ALLOW_BAND")
+                    .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true")),
             )),
             other => return Err(format!("unknown arm {other}")),
         };
-        let handle = orch::OrchestratorHandle::spawn(cfg, board, runtime_config(runner))
-            .map_err(|e| e.to_string())?;
+        let mut runtime = runtime_config(runner);
+        // Hardware circuits are always recorded; simulated ones only when a
+        // directory is named (AARNN_FPAA_CIRCUIT_DIR).
+        runtime.circuit_dir = if kind == "pika" {
+            orch::circuit::default_dir()
+        } else {
+            std::env::var_os("AARNN_FPAA_CIRCUIT_DIR")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+        };
+        runtime.spice_simulator = orch::circuit::default_simulator();
+        if let Some(dir) = &runtime.circuit_dir {
+            eprintln!("circuit provenance records: {}", dir.display());
+        }
+        let handle =
+            orch::OrchestratorHandle::spawn(cfg, board, runtime).map_err(|e| e.to_string())?;
         OrchestratorFieldSource::new(handle, log.map(|p| p.as_path()))
             .map(Some)
             .map_err(|e| e.to_string())

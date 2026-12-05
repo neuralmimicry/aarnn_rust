@@ -32,6 +32,12 @@ pub struct RuntimeConfig {
     pub plan_every_ticks: u64,
     /// Decisions kept for `drain_decisions` (oldest dropped and counted).
     pub decision_buffer: usize,
+    /// Where circuit provenance records are written ([`crate::circuit`]);
+    /// `None` keeps them in memory only (`drain_circuits`).
+    pub circuit_dir: Option<std::path::PathBuf>,
+    /// SPICE simulator used to check each record's netlist (for example
+    /// `ngspice`); `None` skips the check.
+    pub spice_simulator: Option<String>,
 }
 
 impl Default for RuntimeConfig {
@@ -40,6 +46,8 @@ impl Default for RuntimeConfig {
             frame_queue: 8192,
             plan_every_ticks: 10,
             decision_buffer: 16_384,
+            circuit_dir: None,
+            spice_simulator: None,
         }
     }
 }
@@ -56,12 +64,18 @@ pub struct RuntimeStats {
     pub decisions_dropped: u64,
     pub worker_alive: bool,
     pub last_error: Option<String>,
+    /// Circuit provenance records made, and the last one written.
+    #[serde(default)]
+    pub circuits_logged: u64,
+    #[serde(default)]
+    pub last_circuit: Option<String>,
 }
 
 #[derive(Default)]
 struct Shared {
     commands: Mutex<BTreeMap<u32, Command>>,
     decisions: Mutex<VecDeque<Decision>>,
+    circuits: Mutex<VecDeque<crate::circuit::CircuitRecord>>,
     stats: Mutex<RuntimeStats>,
     frames_offered: AtomicU64,
     frames_dropped: AtomicU64,
@@ -130,6 +144,12 @@ impl OrchestratorHandle {
 
     pub fn drain_decisions(&self) -> Vec<Decision> {
         lock(&self.shared.decisions).drain(..).collect()
+    }
+
+    /// Circuit provenance records made since the last call (the most
+    /// recent 256 are kept; files are written as they are made).
+    pub fn drain_circuits(&self) -> Vec<crate::circuit::CircuitRecord> {
+        lock(&self.shared.circuits).drain(..).collect()
     }
 
     pub fn stats(&self) -> RuntimeStats {
@@ -206,6 +226,59 @@ fn publish_decisions(shared: &Shared, decisions: Vec<Decision>, cap: usize) {
     }
 }
 
+/// Completes and stores circuit records on the worker thread: the wall
+/// time, the SPICE check (a short simulator run) and the files. A failure
+/// is reported in the stats and never stops the orchestrator.
+fn write_circuits(
+    shared: &Arc<Shared>,
+    runtime: &RuntimeConfig,
+    circuits: Vec<crate::circuit::CircuitRecord>,
+) {
+    let log = runtime
+        .circuit_dir
+        .as_ref()
+        .map(|dir| crate::circuit::CircuitLog::new(dir.clone()));
+    for mut record in circuits {
+        record.logged_unix_s = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs_f64())
+            .unwrap_or(0.0);
+        if let (Some(sim), Some(spice)) = (&runtime.spice_simulator, &record.spice) {
+            let work = runtime
+                .circuit_dir
+                .clone()
+                .unwrap_or_else(std::env::temp_dir)
+                .join(".spice-work");
+            record.spice_check = Some(crate::circuit::ngspice_check(
+                spice,
+                record.behaviour.measured_hz,
+                sim,
+                &work,
+                Duration::from_secs(60),
+            ));
+        }
+        let written = match &log {
+            Some(Ok(log)) => log.write(&record).map(|p| p.display().to_string()),
+            Some(Err(e)) => Err(std::io::Error::new(e.kind(), e.to_string())),
+            None => Ok(record.id.clone()),
+        };
+        let mut stats = lock(&shared.stats);
+        match written {
+            Ok(where_) => {
+                stats.circuits_logged += 1;
+                stats.last_circuit = Some(where_);
+            }
+            Err(e) => stats.last_error = Some(format!("circuit log: {e}")),
+        }
+        drop(stats);
+        let mut kept = lock(&shared.circuits);
+        if kept.len() >= 256 {
+            kept.pop_front();
+        }
+        kept.push_back(record);
+    }
+}
+
 fn worker(
     cfg: OrchestratorConfig,
     board: Box<dyn FpaaBoard>,
@@ -239,6 +312,10 @@ fn worker(
                 publish(&shared, commands, &mut active);
                 publish_decisions(&shared, orch.take_decisions(), runtime.decision_buffer);
                 lock(&shared.stats).plans += 1;
+                let circuits = orch.drain_circuits();
+                if !circuits.is_empty() {
+                    write_circuits(&shared, &runtime, circuits);
+                }
             }
         }
     }));
@@ -326,6 +403,7 @@ mod tests {
                 frame_queue: 4,
                 plan_every_ticks: 1,
                 decision_buffer: 16,
+                ..RuntimeConfig::default()
             },
         )
         .unwrap();
@@ -407,6 +485,7 @@ mod tests {
                     requested_hz: hz,
                     expected_hz: hz,
                     write_us: None,
+                    config: None,
                 })
             }
             fn measure(&mut self, _: usize, hz: f64) -> Result<Measurement, BoardError> {

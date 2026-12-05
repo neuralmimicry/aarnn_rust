@@ -57,6 +57,12 @@ enum Cmd {
         /// Print the full report as JSON instead of a summary.
         #[arg(long)]
         json: bool,
+        /// Write circuit provenance records here (marked simulated).
+        #[arg(long)]
+        circuit_dir: Option<PathBuf>,
+        /// Check each record's netlist with this SPICE simulator.
+        #[arg(long)]
+        spice: Option<String>,
     },
     /// Run in real time against `pika serve` (synthetic network, real FPAA).
     Hil {
@@ -77,6 +83,14 @@ enum Cmd {
         timeout_s: f64,
         #[arg(long)]
         decisions: Option<PathBuf>,
+        /// Circuit provenance records (default: AARNN_FPAA_CIRCUIT_DIR or
+        /// ~/.local/state/aarnn/fpaa-circuits). Always on for hardware.
+        #[arg(long)]
+        circuit_dir: Option<PathBuf>,
+        /// SPICE simulator for the netlist check (default: ngspice when
+        /// installed; "off" to skip).
+        #[arg(long)]
+        spice: Option<String>,
     },
 }
 
@@ -99,6 +113,8 @@ fn main() -> ExitCode {
             reject_probability,
             decisions,
             json,
+            circuit_dir,
+            spice,
         } => simulate(
             layers,
             seconds,
@@ -107,6 +123,8 @@ fn main() -> ExitCode {
             reject_probability,
             decisions,
             json,
+            circuit_dir,
+            spice,
         ),
         Cmd::Hil {
             addr,
@@ -116,8 +134,18 @@ fn main() -> ExitCode {
             allow_band,
             timeout_s,
             decisions,
+            circuit_dir,
+            spice,
         } => hil(
-            &addr, layers, seconds, seed, allow_band, timeout_s, decisions,
+            &addr,
+            layers,
+            seconds,
+            seed,
+            allow_band,
+            timeout_s,
+            decisions,
+            circuit_dir,
+            spice,
         ),
     }
 }
@@ -138,6 +166,7 @@ fn opt(v: Option<String>) -> String {
     v.unwrap_or_else(|| "-".into())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn simulate(
     layers: usize,
     seconds: f64,
@@ -146,6 +175,8 @@ fn simulate(
     reject_probability: f64,
     decisions: Option<PathBuf>,
     as_json: bool,
+    circuit_dir: Option<PathBuf>,
+    spice: Option<String>,
 ) -> ExitCode {
     if !(seconds > 0.0 && seconds.is_finite())
         || layers == 0
@@ -183,6 +214,33 @@ fn simulate(
         && let Err(e) = w.flush()
     {
         eprintln!("decision log: {e}");
+    }
+    if let Some(dir) = &circuit_dir {
+        match aarnn_fpaa_orchestrator::circuit::CircuitLog::new(dir.clone()) {
+            Ok(clog) => {
+                for record in &report.circuits {
+                    let mut record = record.clone();
+                    if let (Some(sim), Some(netlist)) = (&spice, &record.spice) {
+                        record.spice_check = Some(aarnn_fpaa_orchestrator::circuit::ngspice_check(
+                            netlist,
+                            record.behaviour.measured_hz,
+                            sim,
+                            &dir.join(".spice-work"),
+                            std::time::Duration::from_secs(60),
+                        ));
+                    }
+                    if let Err(e) = clog.write(&record) {
+                        eprintln!("circuit log: {e}");
+                    }
+                }
+                eprintln!(
+                    "{} circuit record(s) in {}",
+                    report.circuits.len(),
+                    dir.display()
+                );
+            }
+            Err(e) => eprintln!("circuit log {}: {e}", dir.display()),
+        }
     }
     if as_json {
         println!(
@@ -258,6 +316,7 @@ fn probe_rhythm(client: &mut PikaClient) -> Result<bool, String> {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn hil(
     addr: &str,
     layers: usize,
@@ -266,6 +325,8 @@ fn hil(
     allow_band: bool,
     timeout_s: f64,
     decisions: Option<PathBuf>,
+    circuit_dir: Option<PathBuf>,
+    spice: Option<String>,
 ) -> ExitCode {
     if !(seconds > 0.0 && seconds.is_finite())
         || layers == 0
@@ -314,7 +375,25 @@ fn hil(
         seed,
         ..Default::default()
     };
-    let handle = match OrchestratorHandle::spawn(cfg, board, RuntimeConfig::default()) {
+    let circuit_dir = circuit_dir.or_else(aarnn_fpaa_orchestrator::circuit::default_dir);
+    let spice = match spice.as_deref() {
+        Some(v) if v.eq_ignore_ascii_case("off") => None,
+        Some(v) => Some(v.to_string()),
+        None => aarnn_fpaa_orchestrator::circuit::default_simulator(),
+    };
+    println!(
+        "circuit provenance log: {} (SPICE check: {})",
+        circuit_dir
+            .as_ref()
+            .map_or("memory only".to_string(), |d| d.display().to_string()),
+        spice.as_deref().unwrap_or("off")
+    );
+    let runtime = RuntimeConfig {
+        circuit_dir,
+        spice_simulator: spice,
+        ..RuntimeConfig::default()
+    };
+    let handle = match OrchestratorHandle::spawn(cfg, board, runtime) {
         Ok(h) => h,
         Err(e) => {
             eprintln!("cannot start the worker: {e}");

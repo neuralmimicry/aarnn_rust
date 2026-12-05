@@ -60,6 +60,9 @@ pub struct SimulationReport {
     /// Mean primary fitness of windows in the first and last third.
     pub early_mean_primary: f64,
     pub late_mean_primary: f64,
+    /// Circuit provenance records made (simulated substrate).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub circuits: Vec<crate::circuit::CircuitRecord>,
 }
 
 /// Run the loop for `cfg.seconds` of logical time. `decisions` receives
@@ -79,6 +82,7 @@ pub fn run_simulation(
     let ticks = (cfg.seconds * 1000.0 / net_cfg.dt_ms).round() as u64;
     let mut all: Vec<Decision> = Vec::new();
     let mut commands: Vec<Command> = Vec::new();
+    let mut circuits = Vec::new();
     for _ in 0..ticks {
         let frame = net.step();
         orch.observe(&frame);
@@ -90,6 +94,7 @@ pub fn run_simulation(
                 decisions(&d);
                 all.push(d);
             }
+            circuits.extend(orch.drain_circuits());
         }
     }
     let summaries = orch.summaries();
@@ -188,5 +193,6 @@ pub fn run_simulation(
         trajectory,
         early_mean_primary: mean_in(0.0, third),
         late_mean_primary: mean_in(2.0 * third, 3.0 * third + 1.0),
+        circuits,
     }
 }
