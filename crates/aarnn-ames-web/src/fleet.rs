@@ -90,7 +90,8 @@ pub struct Heartbeat {
     pub circuits: Vec<CircuitUse>,
     /// The same information under `consumers` (an array like `circuits`,
     /// or a map circuit -> consumer count or node list); folded into
-    /// `circuits` by [`Heartbeat::normalise`].
+    /// `circuits` by [`Heartbeat::normalise`]. fpaa-gateway sends the
+    /// board's total consumer count here, a number, beside `circuits`.
     #[serde(default, skip_serializing)]
     pub consumers: Option<Value>,
     /// v1.2: 0..1.
@@ -355,13 +356,19 @@ impl Heartbeat {
 
     /// Fold an optional `consumers` field into `circuits`: an array of
     /// circuit objects, or a map from circuit id to a consumer count or a
-    /// list of node ids.
+    /// list of node ids. A bare count (fpaa-gateway's board total) adds
+    /// nothing `circuits` does not already say.
     pub fn normalise(&mut self) -> Result<(), String> {
         let Some(c) = self.consumers.take() else {
             return Ok(());
         };
         match c {
             Value::Null => {}
+            Value::Number(n) => {
+                if n.as_u64().is_none_or(|n| n > 1_000_000) {
+                    return Err("consumers: a count must be an integer 0..1000000".into());
+                }
+            }
             Value::Array(items) if self.circuits.is_empty() => {
                 self.circuits = serde_json::from_value(Value::Array(items))
                     .map_err(|e| format!("consumers: {e}"))?;
@@ -641,7 +648,7 @@ mod tests {
             "interval_s": 10.0, "version": "0.1.0",
             "resources_total": {"cabs": 4, "opamps": null, "cap_banks": null, "comparators": null, "io": null},
             "resources_in_use": {"cabs": 0, "opamps": null, "cap_banks": null, "comparators": null, "io": null},
-            "circuits": [], "consumers": [], "packing_efficiency": 0.0, "shared_leases": 0,
+            "circuits": [], "consumers": 0, "packing_efficiency": 0.0, "shared_leases": 0,
             "stack_index": 0, "stack_positions_used": 1, "stack_positions_max": 8,
             "gateway_id": "crowpi2", "cabs_physical": 16, "physical_utilisation": 0.0,
             "waiting_nodes": 0, "gateway_refused_capacity_total": 0, "hardware": true,
@@ -657,6 +664,51 @@ mod tests {
         );
         let fleet = Fleet::new(None);
         fleet.heartbeat(hb).expect("and is accepted");
+    }
+
+    #[test]
+    fn consumer_count_must_be_a_small_integer() {
+        for (count, ok) in [
+            (serde_json::json!(3), true),
+            (serde_json::json!(-1), false),
+            (serde_json::json!(1.5), false),
+        ] {
+            let mut b = hb("crowpi2:0");
+            b.consumers = Some(count.clone());
+            assert_eq!(b.normalise().is_ok(), ok, "consumers = {count}");
+        }
+    }
+
+    /// The contract test: what the real fpaa-gateway code sends, not a
+    /// hand-written copy of it, is accepted. Two simulated boards, so the
+    /// stacked `host:index` ids are covered too.
+    #[test]
+    fn real_gateway_heartbeats_are_accepted() {
+        use aarnn_fpaa_orchestrator::gateway::{self, Backend, GatewayConfig, HubConfig};
+        let mut cfg = GatewayConfig {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            backend: Backend::Simulated { seed: 7, boards: 2 },
+            host: "crowpi2".into(),
+            hub: Some(HubConfig {
+                url: "http://127.0.0.1:9".into(),
+                token_file: None,
+                interval: std::time::Duration::from_secs(10),
+            }),
+            ..GatewayConfig::default()
+        };
+        cfg.auth.mode = "off".into();
+        let st = gateway::build(cfg, "http://127.0.0.1:7980".into()).expect("simulated gateway");
+        let bodies = st.heartbeat_bodies();
+        assert_eq!(bodies.len(), 2);
+        let fleet = Fleet::new(None);
+        for body in bodies {
+            let hb: Heartbeat = serde_json::from_value(body.clone())
+                .unwrap_or_else(|e| panic!("parse {body}: {e}"));
+            fleet
+                .heartbeat(hb)
+                .unwrap_or_else(|e| panic!("accept {body}: {e:?}"));
+        }
+        assert_eq!(fleet.boards().len(), 2);
     }
 
     fn hb(id: &str) -> Heartbeat {
