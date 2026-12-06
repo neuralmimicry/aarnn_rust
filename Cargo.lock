@@ -168,7 +168,7 @@ dependencies = [
 
 [[package]]
 name = "aarnn_rust"
-version = "0.1.57"
+version = "0.1.58"
 dependencies = [
  "aarnn-aer-legacy",
  "aarnn-biox6-exporter",
