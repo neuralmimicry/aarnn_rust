@@ -100,7 +100,8 @@ pub fn report_body(
     json!({
         "node_id": cfg.node_id,
         "host": cfg.host,
-        "brain_id": cfg.brain_id,
+        // One name only: older hubs took `brain_id` as a serde alias of
+        // `network_id`, and both at once was a duplicate-field 400.
         "network_id": cfg.brain_id,
         "layers_total": snap.layers_total,
         "layers_fpaa_served": snap.layers_fpaa_served,
@@ -209,7 +210,23 @@ fn report_loop(
             Ok(r) if r.status().is_success() => {
                 stats.sent.fetch_add(1, Ordering::Relaxed);
             }
-            Ok(r) => fail(format!("hub answered {}", r.status())),
+            Ok(r) => {
+                // The hub says why (its `detail`), so a contract mismatch is
+                // diagnosable from the node's stats alone.
+                let status = r.status();
+                let detail: String = r
+                    .text()
+                    .unwrap_or_default()
+                    .chars()
+                    .filter(|c| !c.is_control())
+                    .take(240)
+                    .collect();
+                fail(if detail.is_empty() {
+                    format!("hub answered {status}")
+                } else {
+                    format!("hub answered {status}: {detail}")
+                })
+            }
             Err(e) => fail(e.without_url().to_string()),
         }
     }
@@ -255,7 +272,6 @@ mod tests {
         for k in [
             "node_id",
             "host",
-            "brain_id",
             "network_id",
             "layers_total",
             "layers_fpaa_served",
@@ -266,6 +282,7 @@ mod tests {
         ] {
             assert!(b.get(k).is_some(), "missing {k}");
         }
+        assert!(b.get("brain_id").is_none(), "one name for the network");
         assert_eq!(b["kernels_wanted"]["fpaa_rhythm"], 3);
         assert_eq!(b["kernels_wanted"]["active_dendrite"], 3);
         assert_eq!(b["kernels_wanted"]["synaptic_filter"], 0, "listed at zero");

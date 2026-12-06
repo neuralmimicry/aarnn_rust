@@ -723,13 +723,18 @@ fn remote_board_leases_renews_measures_and_gives_back() {
         200
     );
     assert!(b.set_rhythm(slot, 12.0).is_err());
-    // Dropping the board gives its leases back.
+    // Dropping the board gives its leases back before drop returns (a
+    // node that exits right after must not leave them to expire).
     b.prepare(slot, 1.0, 100.0).unwrap();
+    assert_eq!(
+        api.get("/fpaa/v1/status", Some(OBSERVER)).1["slots_in_use"],
+        1
+    );
     drop(b);
-    assert!(wait_for(
-        || api.get("/fpaa/v1/status", Some(OBSERVER)).1["slots_in_use"] == 0,
-        5.0
-    ));
+    assert_eq!(
+        api.get("/fpaa/v1/status", Some(OBSERVER)).1["slots_in_use"],
+        0
+    );
 }
 
 /// Forwards TCP to `upstream`, holding every client->server chunk for
@@ -1198,7 +1203,8 @@ fn demand_reports_reach_the_hub_and_failures_are_only_counted() {
         .clone();
     assert_eq!(report["node_id"], "qc01_mpi0");
     assert_eq!(report["host"], "qc01");
-    assert_eq!(report["brain_id"], "brain-7");
+    assert_eq!(report["network_id"], "brain-7");
+    assert!(report.get("brain_id").is_none(), "one name for the network");
     assert!(
         report["rtt_ms_to_boards"]["crowpi2:0"].as_f64().is_some(),
         "{report}"

@@ -88,6 +88,7 @@ mod imp {
 pub use imp::{
     AppliedFieldRecord, NodeIdentity, OrchestratorFieldSource, ReplayFieldSource, amplitude_max,
     node_identity, runtime_config, software_kernel_instances, software_kernel_instances_for,
+    source_from_spec,
 };
 
 #[cfg(feature = "fpaa-orchestrator")]
@@ -558,6 +559,31 @@ mod imp {
         if spec.is_empty() || spec.eq_ignore_ascii_case("off") {
             return None;
         }
+        let log = std::env::var("AARNN_FPAA_ORCHESTRATOR_LOG")
+            .ok()
+            .filter(|p| !p.trim().is_empty());
+        match source_from_spec(runner, spec, log.as_deref().map(Path::new)) {
+            Ok((source, note)) => {
+                runner.attach_layer_field_source(Box::new(source));
+                Some(note)
+            }
+            Err(error) => {
+                eprintln!("[fpaa] AARNN_FPAA_ORCHESTRATOR={spec:?}: {error}");
+                None
+            }
+        }
+    }
+
+    /// The orchestrator a spec names (`software[:SEED]`, `sim[:SEED]`,
+    /// `pika[:ADDR]` or `pool[:ARGS]`, as `AARNN_FPAA_ORCHESTRATOR` takes
+    /// them; the other `AARNN_FPAA_*`/`AMES_*` variables are read here),
+    /// started and wrapped as a field source for `runner`, with a one-line
+    /// note of what was attached. `log` receives every applied event.
+    pub fn source_from_spec(
+        runner: &Runner,
+        spec: &str,
+        log: Option<&Path>,
+    ) -> Result<(OrchestratorFieldSource, String), String> {
         let (kind, arg) = spec.split_once(':').unwrap_or((spec, ""));
         let kind_lc = kind.to_ascii_lowercase();
         let mut cfg = orch::OrchestratorConfig::default();
@@ -592,24 +618,18 @@ mod imp {
                     allow_band,
                 ))
             }
-            "pool" => match pool_board(arg, &ident) {
-                Ok((pool, pool_hub)) => {
-                    // The pool numbers its boards' chips and offers them.
-                    cfg.fpaa_slots.clear();
-                    hub = pool_hub;
-                    Box::new(pool)
-                }
-                Err(e) => {
-                    eprintln!("[fpaa] AARNN_FPAA_ORCHESTRATOR={spec:?}: {e}");
-                    return None;
-                }
-            },
+            "pool" => {
+                let (pool, pool_hub) = pool_board(arg, &ident)?;
+                // The pool numbers its boards' chips and offers them.
+                cfg.fpaa_slots.clear();
+                hub = pool_hub;
+                Box::new(pool)
+            }
             other => {
-                eprintln!(
-                    "[fpaa] AARNN_FPAA_ORCHESTRATOR={other:?} not understood \
+                return Err(format!(
+                    "{other:?} not understood \
                      (off | software[:SEED] | sim[:SEED] | pika[:ADDR] | pool[:ARGS])"
-                );
-                return None;
+                ));
             }
         };
         let mut runtime = runtime_config(runner);
@@ -647,29 +667,16 @@ mod imp {
             .as_ref()
             .map(|d| format!(", circuit records in {}", d.display()))
             .unwrap_or_default();
-        let handle = match orch::OrchestratorHandle::spawn(cfg, board, runtime) {
-            Ok(handle) => handle,
-            Err(error) => {
-                eprintln!("[fpaa] orchestrator thread failed to start: {error}");
-                return None;
-            }
-        };
-        let log = std::env::var("AARNN_FPAA_ORCHESTRATOR_LOG")
-            .ok()
-            .filter(|p| !p.trim().is_empty());
-        match OrchestratorFieldSource::new(handle, log.as_deref().map(Path::new)) {
-            Ok(source) => {
-                runner.attach_layer_field_source(Box::new(source));
-                Some(format!(
-                    "[fpaa] orchestrator attached ({spec}){}{circuit_note}{demand_note}",
-                    log.map(|p| format!(", replay log {p}")).unwrap_or_default()
-                ))
-            }
-            Err(error) => {
-                eprintln!("[fpaa] replay log unusable: {error}; running without the orchestrator");
-                None
-            }
-        }
+        let handle = orch::OrchestratorHandle::spawn(cfg, board, runtime)
+            .map_err(|error| format!("orchestrator thread failed to start: {error}"))?;
+        let source = OrchestratorFieldSource::new(handle, log)
+            .map_err(|error| format!("replay log unusable: {error}"))?;
+        let note = format!(
+            "[fpaa] orchestrator attached ({spec}){}{circuit_note}{demand_note}",
+            log.map(|p| format!(", replay log {}", p.display()))
+                .unwrap_or_default()
+        );
+        Ok((source, note))
     }
 }
 

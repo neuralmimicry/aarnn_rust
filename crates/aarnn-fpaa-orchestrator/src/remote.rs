@@ -438,6 +438,9 @@ pub struct RemoteFpaaBoard {
     http: Option<reqwest::blocking::Client>,
     book: Arc<Mutex<Book>>,
     renewer_stop: Option<Arc<AtomicBool>>,
+    /// Joined on drop, so the leases are given back before the process
+    /// can exit (a detached thread dies with it, leaving them to expire).
+    renewer: Option<std::thread::JoinHandle<()>>,
     info: Option<GatewayInfo>,
     rtt_ms: Option<f64>,
     /// Shared mode: the band asked for at `prepare`, leased at the first
@@ -459,6 +462,7 @@ impl RemoteFpaaBoard {
                 stats: RemoteStats::default(),
             })),
             renewer_stop: None,
+            renewer: None,
             info: None,
             rtt_ms: None,
             pending_band: BTreeMap::new(),
@@ -697,12 +701,12 @@ impl RemoteFpaaBoard {
             connect_timeout: self.cfg.client.connect_timeout,
             stop: Arc::clone(&stop),
         };
-        if std::thread::Builder::new()
+        if let Ok(handle) = std::thread::Builder::new()
             .name("fpaa-lease-renew".into())
             .spawn(move || renew_loop(ctx))
-            .is_ok()
         {
             self.renewer_stop = Some(stop);
+            self.renewer = Some(handle);
         }
     }
 }
@@ -806,9 +810,14 @@ fn renew_loop(ctx: RenewCtx) {
 
 impl Drop for RemoteFpaaBoard {
     fn drop(&mut self) {
-        // The renewal thread gives the leases back and exits.
+        // The renewal thread gives the leases back and exits; wait for it
+        // (bounded: one 1 s DELETE per held lease) so a node that is
+        // shutting down frees its slots now instead of at TTL expiry.
         if let Some(stop) = &self.renewer_stop {
             stop.store(true, Ordering::Relaxed);
+        }
+        if let Some(handle) = self.renewer.take() {
+            let _ = handle.join();
         }
     }
 }
