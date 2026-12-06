@@ -10685,6 +10685,11 @@ impl Runner {
         self.layer_field_source.take()
     }
 
+    /// Whether an external field-event source is attached.
+    pub fn has_layer_field_source(&self) -> bool {
+        self.layer_field_source.is_some()
+    }
+
     /// Events from the attached source that were invalid or not applicable.
     pub fn layer_field_rejections(&self) -> u64 {
         self.layer_field_rejections
@@ -10717,8 +10722,21 @@ impl Runner {
             .iter()
             .map(|layer| layer.iter().filter(|&&spike| spike != 0).count() as u32)
             .collect();
+        // A layer this runner does not compute (outside `layer_range`, owned
+        // by another node) reports no cells: its spikes are not this
+        // runner's to measure, and a source must not drive it.
         let cells: Vec<u32> = (0..output.spk_h.len())
-            .map(|layer| self.layer_size(layer) as u32)
+            .map(|layer| {
+                if self
+                    .layer_range
+                    .as_ref()
+                    .is_none_or(|range| range.contains(&layer))
+                {
+                    self.layer_size(layer) as u32
+                } else {
+                    0
+                }
+            })
             .collect();
         let dt_ms = self.lif.dt;
         if let Some(source) = self.layer_field_source.as_mut() {
@@ -10749,6 +10767,11 @@ impl Runner {
         let expected_next = expected
             .checked_add(1)
             .ok_or(RunnerTimeError::TickOverflow { tick: tag.tick })?;
+        // An attached field source (the FPAA orchestrator) is consulted
+        // exactly as a direct `step()` does: its due events apply before the
+        // tick's biological work and the committed tick is reported to it.
+        let start_ms = self.t_ms;
+        self.admit_layer_field_source_events(tag.tick, start_ms);
         // Under the superdense executor the global neuromodulator and
         // resonance update arrives as next-tick field events
         // (`derive_next_global_field_events`), not from the kernel.
@@ -10758,6 +10781,7 @@ impl Runner {
         debug_assert_eq!(self.t, expected_next);
         output.t = self.t;
         output.t_ms = self.t_ms;
+        self.report_layer_field_source_tick(tag.tick, start_ms, &output);
         Ok(output)
     }
 
@@ -27151,6 +27175,88 @@ mod tests {
         }
         drop(seen);
         assert!(runner.detach_layer_field_source().is_some());
+    }
+
+    #[test]
+    fn step_at_consults_the_field_source_and_reports_only_owned_layers() {
+        // The superdense executor steps through `step_at`; an attached
+        // source (the FPAA orchestrator on a distributed node) must work
+        // there as it does under `step`, and a node that computes only
+        // some layers must not report the others as its own (silent) ones.
+        use crate::deterministic::{EventId, LogicalTag};
+        use crate::field_events::{FieldCadence, FieldReduction, FieldScope};
+        use std::sync::{Arc, Mutex};
+
+        type Observed = Arc<Mutex<Vec<(u64, Vec<u32>)>>>;
+        struct Scripted {
+            observed: Observed,
+        }
+        impl LayerFieldSource for Scripted {
+            fn due_events(&mut self, tick: u64, _t_ms: f64) -> Vec<FieldEvent> {
+                if tick != 1 {
+                    return Vec::new();
+                }
+                [
+                    (1, FieldKind::LayerRhythmFrequencyHz, 8.0),
+                    (2, FieldKind::LayerRhythmAmplitude, 0.5),
+                ]
+                .into_iter()
+                .map(|(id, kind, value)| {
+                    FieldEvent::new(
+                        EventId::new(id).unwrap(),
+                        LogicalTag::new(tick, 0),
+                        FieldScope::Layer(1),
+                        FieldCadence::Once,
+                        FieldReduction::Replace,
+                        kind,
+                        value,
+                    )
+                    .unwrap()
+                })
+                .collect()
+            }
+            fn observe(&mut self, tick: u64, _: f64, _: f64, _: &[u32], cells: &[u32]) {
+                self.observed.lock().unwrap().push((tick, cells.to_vec()));
+            }
+        }
+
+        let mut net = NetworkConfig::default();
+        net.clumping_design = crate::config::ClumpingDesign::None;
+        net.brain_regions = Vec::new();
+        net.num_hidden_layers = 2;
+        net.num_hidden_per_layer_initial = 3;
+        net.growth_enabled = false;
+        let mut runner = Runner::new(
+            LIFParams::default(),
+            STDPParams::default(),
+            net,
+            NeuronModel::Lif,
+            Learning::Stdp,
+        );
+        // This runner computes layer 1 only; layer 0 is another node's.
+        runner.layer_range = Some(1..2);
+        let observed: Observed = Arc::default();
+        runner.attach_layer_field_source(Box::new(Scripted {
+            observed: observed.clone(),
+        }));
+        runner.step_at(LogicalTag::new(0, 0), None).unwrap();
+        assert!(runner.layer_rhythms.iter().all(|r| r.amplitude == 0.0));
+        runner.step_at(LogicalTag::new(1, 0), None).unwrap();
+        assert_eq!(runner.layer_rhythms[1].freq_hz, 8.0);
+        assert_eq!(runner.layer_rhythms[1].amplitude, 0.5);
+        assert_eq!(runner.layer_field_rejections(), 0);
+
+        let observed = observed.lock().unwrap();
+        assert_eq!(
+            observed.iter().map(|(tick, _)| *tick).collect::<Vec<_>>(),
+            vec![0, 1]
+        );
+        for (_, cells) in observed.iter() {
+            assert_eq!(cells.len(), 2);
+            assert_eq!(cells[0], 0, "layer 0 belongs to another node");
+            assert_eq!(cells[1], runner.layer_size(1) as u32);
+            assert!(cells[1] > 0);
+        }
     }
 
     #[test]

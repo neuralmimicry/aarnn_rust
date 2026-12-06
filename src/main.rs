@@ -4611,6 +4611,11 @@ async fn start_distributed(args: &Cli) -> anyhow::Result<crate::distributed::Dis
             format!("{}_{}", args.brain_id, fastrand::u32(..))
         }
     };
+    if args.node {
+        // FPAA leases and demand reports name this node and brain, as its
+        // placement does (pool mode attaches per network; see fpaa_link).
+        crate::fpaa_link::set_process_identity(&node_id, &args.brain_id);
+    }
     if args.stable_runtime_manifest.is_some() {
         if !args.node && !args.orchestrator {
             return Err(anyhow::anyhow!(

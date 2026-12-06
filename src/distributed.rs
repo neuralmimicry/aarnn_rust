@@ -4640,6 +4640,24 @@ pub struct ManagedNetwork {
     /// no-op reimports on load commands and periodic rebalance heartbeats.
     pub last_config_fingerprint: Option<ConfigFingerprint>,
     pub workspace_binding: Option<NetworkWorkspaceBinding>,
+    /// FPAA orchestrator link of this network's runner, kept by the step
+    /// itself (see [`ManagedNetwork::ensure_fpaa_link`]).
+    fpaa_link: FpaaLinkState,
+}
+
+/// How long a node waits before trying again to attach the FPAA
+/// orchestrator to a network after an attach failed.
+const FPAA_ATTACH_RETRY: Duration = Duration::from_secs(60);
+
+/// The FPAA orchestrator link of one managed network
+/// (`AARNN_FPAA_ORCHESTRATOR`; see `crate::fpaa_link`).
+#[derive(Debug, Default)]
+struct FpaaLinkState {
+    /// Runner tick at the previous step. A smaller tick means the timeline
+    /// restarted (Reset, Repeat, New).
+    last_tick: Option<u64>,
+    /// After a failed attach, no new attempt before this instant.
+    retry_at: Option<std::time::Instant>,
 }
 
 /// Adapter that binds one explicitly registered stable runtime to the
@@ -4769,6 +4787,69 @@ impl ManagedNetwork {
             initial_stdp,
             last_config_fingerprint: None,
             workspace_binding: None,
+            fpaa_link: FpaaLinkState::default(),
+        }
+    }
+
+    /// Whether this node steps any of the network's layers. A warm-only
+    /// backup copy hosts layers it does not step.
+    fn owns_active_layers(&self) -> bool {
+        !self.assigned_layers.is_empty() || self.redundant_layers.is_empty()
+    }
+
+    /// Keep the FPAA orchestrator (`AARNN_FPAA_ORCHESTRATOR`, the estate's
+    /// pool mode) attached to the runner this network steps. It is checked
+    /// before every step, so every way a runner is built, replaced, reset or
+    /// promoted from a warm backup is covered:
+    /// - not configured: nothing (one cached environment read);
+    /// - a warm-only backup: any link is dropped, which gives its FPAA
+    ///   leases back;
+    /// - the timeline restarted (the tick went backwards): the orchestrator,
+    ///   whose clock only moves forward, is dropped and a new one attached;
+    /// - no link (a new runner): one is attached; after a failed attach the
+    ///   next attempt waits [`FPAA_ATTACH_RETRY`].
+    fn ensure_fpaa_link(&mut self) {
+        if !crate::fpaa_link::configured() {
+            return;
+        }
+        self.ensure_fpaa_link_with(std::time::Instant::now(), crate::fpaa_link::attach_from_env);
+    }
+
+    /// [`Self::ensure_fpaa_link`] once the environment asks for a link, with
+    /// the clock and the attach step supplied (tests use their own).
+    fn ensure_fpaa_link_with(
+        &mut self,
+        now: std::time::Instant,
+        attach: impl FnOnce(&mut Runner) -> Option<String>,
+    ) {
+        if !self.owns_active_layers() {
+            if self.runner.detach_layer_field_source().is_some() {
+                nm_log!(
+                    "[fpaa] network {}: warm backup only on this node; FPAA link released",
+                    self.id
+                );
+            }
+            self.fpaa_link = FpaaLinkState::default();
+            return;
+        }
+        let tick = self.runner.t as u64;
+        let rewound = self.fpaa_link.last_tick.is_some_and(|last| tick < last);
+        self.fpaa_link.last_tick = Some(tick);
+        if rewound && self.runner.detach_layer_field_source().is_some() {
+            self.fpaa_link.retry_at = None;
+        }
+        if self.runner.has_layer_field_source() {
+            return;
+        }
+        if self.fpaa_link.retry_at.is_some_and(|at| now < at) {
+            return;
+        }
+        match attach(&mut self.runner) {
+            Some(note) => {
+                self.fpaa_link.retry_at = None;
+                nm_log!("{} (network {})", note, self.id);
+            }
+            None => self.fpaa_link.retry_at = Some(now + FPAA_ATTACH_RETRY),
         }
     }
 
@@ -4979,6 +5060,7 @@ impl ManagedNetwork {
             restore_channel_state(self, rollback_channel_state.clone());
         }
 
+        self.ensure_fpaa_link();
         #[cfg(feature = "superdense_executor")]
         let out = self
             .step_with_superdense(sensory)
@@ -11004,6 +11086,7 @@ impl DistributedNode {
                             initial_stdp: stdp,
                             last_config_fingerprint,
                             workspace_binding,
+                            fpaa_link: FpaaLinkState::default(),
                         })),
                     );
                     if config_payload_valid {
@@ -16047,6 +16130,7 @@ mod tests {
             initial_stdp: stdp,
             last_config_fingerprint: None,
             workspace_binding: None,
+            fpaa_link: FpaaLinkState::default(),
         };
         let before = network
             .runner
@@ -16138,6 +16222,7 @@ mod tests {
             initial_stdp: stdp,
             last_config_fingerprint: None,
             workspace_binding: None,
+            fpaa_link: FpaaLinkState::default(),
         };
         let (snapshot, _, step, _) = local_shard_snapshot(&net).expect("authoritative snapshot");
         assert_eq!(step, 0);
@@ -19456,6 +19541,7 @@ mod tests {
             initial_stdp: STDPParams::default(),
             last_config_fingerprint: None,
             workspace_binding: None,
+            fpaa_link: FpaaLinkState::default(),
         };
         let node = DistributedNode::new("node-b".to_owned(), false);
         {
@@ -19540,5 +19626,125 @@ mod tests {
             "retry must not mutate biological bytes"
         );
         let _ = std::fs::remove_dir_all(root);
+    }
+}
+
+#[cfg(test)]
+mod fpaa_link_tests {
+    use super::*;
+    use crate::field_events::FieldEvent;
+    use crate::runner::LayerFieldSource;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Instant;
+
+    struct Quiet;
+
+    impl LayerFieldSource for Quiet {
+        fn due_events(&mut self, _: u64, _: f64) -> Vec<FieldEvent> {
+            Vec::new()
+        }
+        fn observe(&mut self, _: u64, _: f64, _: f64, _: &[u32], _: &[u32]) {}
+    }
+
+    fn network() -> ManagedNetwork {
+        let cfg = NetworkConfig::default();
+        let runner = Runner::new(
+            LIFParams::default(),
+            STDPParams::default(),
+            cfg.clone(),
+            NeuronModel::Lif,
+            Learning::Stdp,
+        );
+        ManagedNetwork::new(
+            "fpaa-test".to_owned(),
+            runner,
+            cfg,
+            NeuronModel::Lif,
+            Learning::Stdp,
+            LIFParams::default(),
+            STDPParams::default(),
+        )
+    }
+
+    /// Attaches a quiet source, counting the attaches.
+    fn attaching(count: &AtomicUsize) -> impl FnOnce(&mut Runner) -> Option<String> + '_ {
+        move |runner: &mut Runner| {
+            count.fetch_add(1, Ordering::SeqCst);
+            runner.attach_layer_field_source(Box::new(Quiet));
+            Some("[fpaa] test link".to_owned())
+        }
+    }
+
+    #[test]
+    fn the_step_attaches_once_and_again_after_the_timeline_restarts() {
+        let attaches = AtomicUsize::new(0);
+        let now = Instant::now();
+        let mut net = network();
+        net.runner.t = 5;
+        net.ensure_fpaa_link_with(now, attaching(&attaches));
+        assert!(net.runner.has_layer_field_source());
+        assert_eq!(attaches.load(Ordering::SeqCst), 1);
+
+        // Later ticks keep the same link.
+        net.runner.t = 6;
+        net.ensure_fpaa_link_with(now, attaching(&attaches));
+        net.runner.t = 900;
+        net.ensure_fpaa_link_with(now, attaching(&attaches));
+        assert_eq!(attaches.load(Ordering::SeqCst), 1);
+
+        // Reset/Repeat: the tick goes back, so a new orchestrator is
+        // attached (the old one's clock only moves forward).
+        net.runner.t = 0;
+        net.ensure_fpaa_link_with(now, attaching(&attaches));
+        assert_eq!(attaches.load(Ordering::SeqCst), 2);
+        assert!(net.runner.has_layer_field_source());
+
+        // A replaced runner (New, Reset or a reload) has no link: attach.
+        net.runner = network().runner;
+        net.ensure_fpaa_link_with(now, attaching(&attaches));
+        assert_eq!(attaches.load(Ordering::SeqCst), 3);
+        assert!(net.runner.has_layer_field_source());
+    }
+
+    #[test]
+    fn a_warm_backup_holds_no_link_and_a_promotion_attaches_one() {
+        let attaches = AtomicUsize::new(0);
+        let now = Instant::now();
+        let mut net = network();
+        net.ensure_fpaa_link_with(now, attaching(&attaches));
+        assert!(net.runner.has_layer_field_source());
+
+        // Demoted to a warm-only copy: the link (and its leases) goes.
+        net.assigned_layers.clear();
+        net.redundant_layers = vec![1];
+        net.ensure_fpaa_link_with(now, attaching(&attaches));
+        assert!(!net.runner.has_layer_field_source());
+        assert_eq!(attaches.load(Ordering::SeqCst), 1);
+
+        // Promoted to own layer 1: attached again.
+        net.assigned_layers = vec![1];
+        net.redundant_layers.clear();
+        net.ensure_fpaa_link_with(now, attaching(&attaches));
+        assert!(net.runner.has_layer_field_source());
+        assert_eq!(attaches.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn a_failed_attach_waits_before_trying_again() {
+        let tries = AtomicUsize::new(0);
+        let failing = |tries: &AtomicUsize| {
+            tries.fetch_add(1, Ordering::SeqCst);
+            None
+        };
+        let now = Instant::now();
+        let mut net = network();
+        net.ensure_fpaa_link_with(now, |_| failing(&tries));
+        net.runner.t = 1;
+        net.ensure_fpaa_link_with(now + Duration::from_secs(1), |_| failing(&tries));
+        assert_eq!(tries.load(Ordering::SeqCst), 1, "retried inside the wait");
+        net.runner.t = 2;
+        net.ensure_fpaa_link_with(now + FPAA_ATTACH_RETRY, |_| failing(&tries));
+        assert_eq!(tries.load(Ordering::SeqCst), 2);
+        assert!(!net.runner.has_layer_field_source());
     }
 }
