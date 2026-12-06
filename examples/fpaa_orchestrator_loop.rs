@@ -11,6 +11,10 @@
 //! - `software[:SEED]`: rhythm kernels computed by the runner only,
 //! - `sim[:SEED]`: a simulated board with the Pi.Ka's measured error model,
 //! - `pika[:HOST:PORT]`: the real Pi.Ka through `pika serve`,
+//! - `pool[:ARGS]`: every FPAA this node can reach through `fpaa-gateway`s,
+//!   local or remote, exactly as a node with `AARNN_FPAA_ORCHESTRATOR=pool:ARGS`
+//!   gets it (`hub=URL`, `gateways=URL,...`; tokens from
+//!   `AARNN_FPAA_TOKEN_FILE` and `AMES_HUB_TOKEN_FILE`),
 //! - `replay:PATH`: a replay log from an earlier `--log` run (no orchestrator),
 //! - `fixed:LAYERS:AMP:HZ`: a constant rhythm on comma-separated layers (no
 //!   orchestrator), to separate the drive's effect from the orchestrator's.
@@ -45,7 +49,7 @@ mod probe {
     use aarnn_rust::config::{LIFParams, NetworkConfig, STDPParams};
     use aarnn_rust::field_events::LayerRhythm;
     use aarnn_rust::fpaa_link::{
-        OrchestratorFieldSource, ReplayFieldSource, amplitude_max, runtime_config,
+        OrchestratorFieldSource, ReplayFieldSource, amplitude_max, runtime_config, source_from_spec,
     };
     use aarnn_rust::runner::{LayerFieldSource, Runner};
     use aarnn_rust::sim::{Learning, NeuronModel};
@@ -122,6 +126,13 @@ mod probe {
         log: Option<&PathBuf>,
     ) -> Result<Option<OrchestratorFieldSource>, String> {
         let (kind, arg) = arm.split_once(':').unwrap_or((arm, ""));
+        if kind == "pool" {
+            // The node's own path: hub discovery, gateway leases, demand
+            // reports and circuit records, all as in production.
+            let (source, note) = source_from_spec(runner, arm, log.map(|p| p.as_path()))?;
+            eprintln!("{note}");
+            return Ok(Some(source));
+        }
         let mut cfg = orch::OrchestratorConfig::default();
         cfg.amplitude_max = amplitude_max(runner);
         let board: Box<dyn orch::FpaaBoard> = match kind {

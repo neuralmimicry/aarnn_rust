@@ -209,9 +209,19 @@ fn resources_ok(r: &Option<BTreeMap<String, f64>>) -> bool {
 pub struct DemandReport {
     pub node_id: String,
     pub host: String,
-    /// The brain/network the node runs (`network_id`; `brain_id` accepted).
-    #[serde(default, alias = "brain_id", alias = "brain", alias = "network")]
+    /// The brain/network the node runs (`network_id`; `brain_id`, `brain`
+    /// or `network` fill it when it is absent, see [`DemandReport::normalise`]).
+    /// Separate fields, not serde aliases: aarnn nodes send both `brain_id`
+    /// and `network_id`, and two aliases of one field are a duplicate-field
+    /// error (the hub answered 400 to every node report).
+    #[serde(default)]
     pub network_id: Option<String>,
+    #[serde(default, skip_serializing)]
+    pub brain_id: Option<String>,
+    #[serde(default, skip_serializing)]
+    pub brain: Option<String>,
+    #[serde(default, skip_serializing)]
+    pub network: Option<String>,
     #[serde(default)]
     pub layers_total: u32,
     #[serde(default)]
@@ -425,6 +435,15 @@ impl Heartbeat {
 }
 
 impl DemandReport {
+    /// Fold the accepted synonyms into `network_id` (it wins when both are
+    /// given) and drop them.
+    pub fn normalise(&mut self) {
+        let synonyms = [self.brain_id.take(), self.brain.take(), self.network.take()];
+        if self.network_id.is_none() {
+            self.network_id = synonyms.into_iter().flatten().next();
+        }
+    }
+
     pub fn validate(&self) -> Result<(), String> {
         if !valid_id(&self.node_id) {
             return Err("node_id must match ^[A-Za-z0-9._-]{1,128}$".into());
@@ -555,7 +574,8 @@ impl Fleet {
         Ok(())
     }
 
-    pub fn demand(&self, report: DemandReport) -> Result<(), FleetError> {
+    pub fn demand(&self, mut report: DemandReport) -> Result<(), FleetError> {
+        report.normalise();
         report.validate().map_err(FleetError::Invalid)?;
         let now = now_unix();
         let mut nodes = self.nodes.write().expect("fleet lock");
@@ -809,13 +829,72 @@ mod tests {
 
     #[test]
     fn demand_accepts_brain_id_alias() {
-        let r: DemandReport = serde_json::from_str(
+        let mut r: DemandReport = serde_json::from_str(
             r#"{"node_id":"n1","host":"qc03","brain_id":"b7","layers_total":4,"layers_fpaa_served":1,
                 "layers_wanting_fpaa_unserved":2,"kernels_wanted":{"fpaa_rhythm":3,"active_dendrite":2},
                 "rtt_ms_to_boards":{"pika-1":4.5},"interval_s":15}"#,
         )
         .unwrap();
+        r.normalise();
         assert_eq!(r.network_id.as_deref(), Some("b7"));
         r.validate().unwrap();
+        // Both names at once (what aarnn nodes send) parse; network_id wins.
+        let mut both: DemandReport = serde_json::from_str(
+            r#"{"node_id":"n1","host":"qc03","brain_id":"b7","network_id":"n9","interval_s":15}"#,
+        )
+        .unwrap();
+        both.normalise();
+        assert_eq!(both.network_id.as_deref(), Some("n9"));
+        assert!(both.brain_id.is_none());
+    }
+
+    /// The contract test for demand: the body the real node code builds
+    /// (aarnn-fpaa-orchestrator demand::report_body) is accepted.
+    #[test]
+    fn real_node_demand_reports_are_accepted() {
+        use aarnn_fpaa_orchestrator::DemandSnapshot;
+        use aarnn_fpaa_orchestrator::board::BoardLink;
+        use aarnn_fpaa_orchestrator::catalogue::{Catalogue, HardwareShare};
+        use aarnn_fpaa_orchestrator::demand::{DemandReportConfig, report_body};
+        let cfg = DemandReportConfig {
+            hub_url: "http://127.0.0.1:9".into(),
+            token_file: None,
+            node_id: "lease-verify-qc04".into(),
+            host: "qc04".into(),
+            brain_id: "default".into(),
+            interval_s: 30.0,
+            software_kernel_instances: [("short_term_plasticity".to_string(), 3)].into(),
+        };
+        // A pool node: one remote gateway board (a stacked host:index id).
+        let mut snap = DemandSnapshot {
+            tick: 1000,
+            layers_total: 3,
+            layers_fpaa_served: 2,
+            layers_wanting_fpaa_unserved: 1,
+            ..DemandSnapshot::default()
+        };
+        snap.kernels_wanted.insert("fpaa_rhythm".into(), 3);
+        snap.hardware_share
+            .insert("fpaa_rhythm".into(), HardwareShare::new(2, 3));
+        snap.links.push(BoardLink {
+            board_id: "crowpi2:0".into(),
+            host: "crowpi2".into(),
+            endpoint: Some("http://192.168.1.81:7980".into()),
+            same_host: false,
+            rtt_ms: Some(5.4),
+            usable: true,
+            hardware: true,
+            slots: 4,
+        });
+        let body = report_body(&cfg, &snap, &Catalogue::builtin(1.0, (0.5, 120.0)));
+        let report: DemandReport =
+            serde_json::from_value(body.clone()).unwrap_or_else(|e| panic!("parse {body}: {e}"));
+        let fleet = Fleet::new(None);
+        fleet
+            .demand(report)
+            .unwrap_or_else(|e| panic!("accept {body}: {e:?}"));
+        let nodes = fleet.nodes();
+        assert_eq!(nodes.len(), 1);
+        assert_eq!(nodes[0].report.network_id.as_deref(), Some("default"));
     }
 }
