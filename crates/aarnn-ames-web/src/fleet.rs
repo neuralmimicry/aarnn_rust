@@ -34,6 +34,19 @@ pub struct Lease {
     pub ttl_s: f64,
 }
 
+/// A resource map whose values may be `null` (unknown yet): nulls dropped.
+fn nullable_number_map<'de, D>(deserializer: D) -> Result<Option<BTreeMap<String, f64>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw: Option<BTreeMap<String, Option<f64>>> = Option::deserialize(deserializer)?;
+    Ok(raw.map(|map| {
+        map.into_iter()
+            .filter_map(|(key, value)| value.map(|v| (key, v)))
+            .collect()
+    }))
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Heartbeat {
     pub board_id: String,
@@ -56,11 +69,21 @@ pub struct Heartbeat {
     pub interval_s: f64,
     #[serde(default)]
     pub version: Option<String>,
-    /// v1.2: `{cabs, opamps?, cap_banks?, comparators?, io?}`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// v1.2: `{cabs, opamps?, cap_banks?, comparators?, io?}`. Gateways
+    /// send `null` for resources the routing decode has not exposed yet;
+    /// those entries are dropped.
+    #[serde(
+        default,
+        deserialize_with = "nullable_number_map",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub resources_total: Option<BTreeMap<String, f64>>,
     /// v1.2: same shape as `resources_total`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "nullable_number_map",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub resources_in_use: Option<BTreeMap<String, f64>>,
     /// v1.2: what runs where, `[{chip, cab, kernel, consumers, shared}]`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -250,10 +273,21 @@ fn interval_ok(v: f64) -> bool {
     v.is_finite() && (1.0..=3600.0).contains(&v)
 }
 
+/// Board ids are `host:index` (fpaa-gateway): the circuit-id rule plus `:`.
+/// They are map keys in the registry, never file names.
+pub fn valid_board_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 128
+        && !id.starts_with('.')
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b':'))
+}
+
 impl Heartbeat {
     pub fn validate(&self) -> Result<(), String> {
-        if !valid_id(&self.board_id) {
-            return Err("board_id must match ^[A-Za-z0-9._-]{1,128}$".into());
+        if !valid_board_id(&self.board_id) {
+            return Err("board_id must match ^[A-Za-z0-9._:-]{1,128}$".into());
         }
         if !valid_host(&self.host) {
             return Err("host must be a host name (letters, digits, . - _ :)".into());
@@ -417,7 +451,7 @@ impl DemandReport {
             || self
                 .rtt_ms_to_boards
                 .iter()
-                .any(|(b, ms)| !(valid_id(b) && ms.is_finite() && *ms >= 0.0 && *ms <= 1e6))
+                .any(|(b, ms)| !(valid_board_id(b) && ms.is_finite() && *ms >= 0.0 && *ms <= 1e6))
         {
             return Err("rtt_ms_to_boards: at most 256 board ids with 0..1e6 ms".into());
         }
@@ -595,6 +629,35 @@ impl Fleet {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gateway_heartbeat_with_null_resources_parses() {
+        // The shape fpaa-gateway 0.1.0 sends (crates/aarnn-fpaa-orchestrator
+        // gateway.rs): undecoded resources are null.
+        let hb: Heartbeat = serde_json::from_value(serde_json::json!({
+            "board_id": "crowpi2:0", "host": "crowpi2", "endpoint": "http://192.168.1.81:7980",
+            "chips": 4, "slots_total": 4, "slots_in_use": 0, "leases": [],
+            "kernels_available": ["fpaa_rhythm"], "healthy": true, "needs_heal": false,
+            "interval_s": 10.0, "version": "0.1.0",
+            "resources_total": {"cabs": 4, "opamps": null, "cap_banks": null, "comparators": null, "io": null},
+            "resources_in_use": {"cabs": 0, "opamps": null, "cap_banks": null, "comparators": null, "io": null},
+            "circuits": [], "consumers": [], "packing_efficiency": 0.0, "shared_leases": 0,
+            "stack_index": 0, "stack_positions_used": 1, "stack_positions_max": 8,
+            "gateway_id": "crowpi2", "cabs_physical": 16, "physical_utilisation": 0.0,
+            "waiting_nodes": 0, "gateway_refused_capacity_total": 0, "hardware": true,
+            "reach_hz": [1.0, 100.0], "auth_mode": "service_access", "stopped": false,
+            "tdm_enabled": false
+        }))
+        .expect("the gateway's heartbeat parses");
+        let total = hb.resources_total.as_ref().unwrap();
+        assert_eq!(total.get("cabs"), Some(&4.0));
+        assert!(
+            !total.contains_key("opamps"),
+            "unknown resources are dropped"
+        );
+        let fleet = Fleet::new(None);
+        fleet.heartbeat(hb).expect("and is accepted");
+    }
 
     fn hb(id: &str) -> Heartbeat {
         Heartbeat {
