@@ -29,8 +29,10 @@
 //!   other layers or nodes use when its value is within
 //!   `AARNN_FPAA_SHARE_TOLERANCE_PCT`, default 2, of the value wanted).
 //! - Node identity: `AARNN_FPAA_NODE_ID` (else `NM_NODE_ID`,
-//!   `AARNN_NODE_ID`, or host-pid), `AARNN_FPAA_HOST` (else this host's
-//!   name), `AARNN_FPAA_BRAIN_ID` (else `NM_BRAIN_ID`, or `default`).
+//!   `AARNN_NODE_ID`, the id a distributed node gave
+//!   [`set_process_identity`], or host-pid), `AARNN_FPAA_HOST` (else this
+//!   host's name), `AARNN_FPAA_BRAIN_ID` (else `NM_BRAIN_ID`, the node's
+//!   brain id, or `default`).
 //! - Demand reports to the AMES hub (modes `pika`, `pool` and `software`,
 //!   when a hub URL is known): `AARNN_FPAA_DEMAND=off` disables them,
 //!   `AARNN_FPAA_DEMAND_INTERVAL_S` (default 30), `AARNN_FPAA_WANT` (`all`
@@ -63,6 +65,38 @@ use crate::runner::{LayerFieldSource, Runner};
 /// environment. Returns a one-line description of what was attached.
 pub fn attach_from_env(runner: &mut Runner) -> Option<String> {
     imp::attach_from_env(runner)
+}
+
+static PROCESS_IDENTITY: std::sync::OnceLock<(String, String)> = std::sync::OnceLock::new();
+
+/// Name this process in FPAA leases and demand reports when the
+/// environment does not (`AARNN_FPAA_NODE_ID`/`NM_NODE_ID`/`AARNN_NODE_ID`,
+/// `AARNN_FPAA_BRAIN_ID`/`NM_BRAIN_ID`): a distributed node passes its node
+/// id and brain id once at start-up, so its leases name the same node as its
+/// placement. The first call wins.
+pub fn set_process_identity(node_id: &str, brain_id: &str) {
+    let _ = PROCESS_IDENTITY.set((node_id.trim().to_string(), brain_id.trim().to_string()));
+}
+
+#[cfg_attr(not(feature = "fpaa-orchestrator"), allow(dead_code))]
+fn process_identity() -> Option<&'static (String, String)> {
+    PROCESS_IDENTITY.get()
+}
+
+/// Whether the environment asks for an FPAA orchestrator or a replay
+/// (`AARNN_FPAA_ORCHESTRATOR` other than `off`, or `AARNN_FPAA_REPLAY`).
+/// Read once per process: a stepping loop may ask every tick.
+pub fn configured() -> bool {
+    static CONFIGURED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *CONFIGURED.get_or_init(|| {
+        let set = |name: &str| {
+            std::env::var(name)
+                .ok()
+                .map(|v| v.trim().to_string())
+                .is_some_and(|v| !v.is_empty() && !v.eq_ignore_ascii_case("off"))
+        };
+        set("AARNN_FPAA_ORCHESTRATOR") || set("AARNN_FPAA_REPLAY")
+    })
 }
 
 #[cfg(not(feature = "fpaa-orchestrator"))]
@@ -283,10 +317,14 @@ mod imp {
                 dt_ms,
                 step_ns: None,
                 task_score: None,
+                // A layer with no cells here (empty, or computed by another
+                // node) is left out: the orchestrator would read it as
+                // silent and drive it.
                 layers: spikes
                     .iter()
                     .zip(cells)
                     .enumerate()
+                    .filter(|&(_, (_, &cells))| cells > 0)
                     .map(|(layer, (&spikes, &cells))| orch::LayerFrame {
                         layer: layer as u32,
                         cells,
@@ -381,13 +419,20 @@ mod imp {
         let host = env("AARNN_FPAA_HOST")
             .map(|h| orch::gateway::short_host(&h))
             .unwrap_or_else(orch::gateway::local_hostname);
+        let process = super::process_identity();
         let node_id = env("AARNN_FPAA_NODE_ID")
             .or_else(|| env("NM_NODE_ID"))
             .or_else(|| env("AARNN_NODE_ID"))
+            .or_else(|| process.map(|(node, _)| node.clone()))
             .filter(|n| orch::gateway::valid_name(n, 128))
             .unwrap_or_else(|| format!("{host}-{}", std::process::id()));
         let brain_id = env("AARNN_FPAA_BRAIN_ID")
             .or_else(|| env("NM_BRAIN_ID"))
+            .or_else(|| {
+                process
+                    .map(|(_, brain)| brain.clone())
+                    .filter(|b| !b.is_empty())
+            })
             .unwrap_or_else(|| "default".into());
         NodeIdentity {
             node_id,
@@ -812,6 +857,22 @@ mod tests {
         assert!(listed.contains_key("synaptic_filter"));
         let id = node_identity();
         assert!(!id.node_id.is_empty() && !id.host.is_empty());
+    }
+
+    #[test]
+    fn a_node_names_its_leases_with_its_own_ids() {
+        // A distributed node gives its --node-id and --brain-id once; with
+        // no AARNN_FPAA_*/NM_* override its leases and demand use them, not
+        // host-pid and "default".
+        set_process_identity("native-test-node", "test-brain");
+        let id = node_identity();
+        let unset = |names: &[&str]| names.iter().all(|n| std::env::var(n).is_err());
+        if unset(&["AARNN_FPAA_NODE_ID", "NM_NODE_ID", "AARNN_NODE_ID"]) {
+            assert_eq!(id.node_id, "native-test-node");
+        }
+        if unset(&["AARNN_FPAA_BRAIN_ID", "NM_BRAIN_ID"]) {
+            assert_eq!(id.brain_id, "test-brain");
+        }
     }
 
     #[test]
