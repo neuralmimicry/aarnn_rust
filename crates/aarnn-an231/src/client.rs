@@ -88,8 +88,13 @@ impl PikaClient {
             .conn
             .as_mut()
             .ok_or_else(|| std::io::Error::other("not connected"))?;
-        writer.write_all(line.as_bytes())?;
-        writer.write_all(b"\n")?;
+        // One write for the line and its newline: with Nagle off, two writes
+        // are two segments, and a service timing the request could see the
+        // line without its end.
+        let mut framed = Vec::with_capacity(line.len() + 1);
+        framed.extend_from_slice(line.as_bytes());
+        framed.push(b'\n');
+        writer.write_all(&framed)?;
         let mut reply = String::new();
         if reader.read_line(&mut reply)? == 0 {
             return Err(std::io::Error::new(
