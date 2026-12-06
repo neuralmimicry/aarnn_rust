@@ -124,9 +124,13 @@ fn tolerance() -> f64 {
 }
 
 const HEAL_BACKOFF: Duration = Duration::from_secs(30);
-/// A request line must arrive whole within this time (also the longest a
-/// connection may sit idle between requests).
+/// A request line must arrive whole within this time of its first byte.
 const REQUEST_DEADLINE: Duration = Duration::from_secs(2);
+/// The longest a connection may sit idle between requests. Timed separately
+/// from `REQUEST_DEADLINE`: with one shared clock, a request that began just
+/// before the idle limit was cut off as "not received whole" (a client
+/// polling every 2 s hit this on about a third of its polls).
+const IDLE_DEADLINE: Duration = Duration::from_secs(2);
 const MAX_REQUEST_BYTES: usize = 4 * 1024;
 /// Lowest frequency served by measure/osc: one measurement takes about six
 /// periods (12 s here) during which the service answers no one.
@@ -579,12 +583,18 @@ impl Service {
     }
 
     /// The next request line, at most `MAX_REQUEST_BYTES`, arriving whole
-    /// within `REQUEST_DEADLINE` (a slow or endless sender cannot hold the
-    /// loop). `carry` keeps bytes read past a line for the next call, so
-    /// pipelined requests are not lost. `Ok(None)`: the client closed the
-    /// connection or sent nothing more within the deadline.
+    /// within `REQUEST_DEADLINE` of its first byte (a slow or endless sender
+    /// cannot hold the loop). `carry` keeps bytes read past a line for the
+    /// next call, so pipelined requests are not lost. `Ok(None)`: the client
+    /// closed the connection or sent nothing within `IDLE_DEADLINE`.
     fn read_request(stream: &TcpStream, carry: &mut Vec<u8>) -> Result<Option<String>, String> {
-        let deadline = Instant::now() + REQUEST_DEADLINE;
+        // Bytes already carried over: that request has begun now.
+        let mut deadline = Instant::now()
+            + if carry.is_empty() {
+                IDLE_DEADLINE
+            } else {
+                REQUEST_DEADLINE
+            };
         let mut chunk = [0u8; 512];
         let mut reader = stream;
         loop {
@@ -619,7 +629,14 @@ impl Service {
                         Err("request line not terminated".into())
                     };
                 }
-                Ok(n) => carry.extend_from_slice(&chunk[..n]),
+                Ok(n) => {
+                    if carry.is_empty() {
+                        // First byte of a request: it now has the whole
+                        // request deadline, however long the client idled.
+                        deadline = Instant::now() + REQUEST_DEADLINE;
+                    }
+                    carry.extend_from_slice(&chunk[..n]);
+                }
                 Err(e)
                     if e.kind() == std::io::ErrorKind::WouldBlock
                         || e.kind() == std::io::ErrorKind::TimedOut =>
@@ -644,7 +661,7 @@ impl Service {
     }
 
     /// Answer requests on one connection, one reply line per request line,
-    /// until the client closes it, goes quiet for `REQUEST_DEADLINE`, or has
+    /// until the client closes it, goes quiet for `IDLE_DEADLINE`, or has
     /// held it for `CONNECTION_MAX`.
     fn serve_connection(&mut self, stream: TcpStream) {
         let _ = stream.set_nonblocking(false);
@@ -761,6 +778,40 @@ mod tests {
             None
         );
         assert!(t.elapsed() < std::time::Duration::from_secs(4));
+    }
+
+    #[test]
+    fn a_request_begun_just_before_the_idle_limit_is_served() {
+        // A client polling at the idle limit: the request starts 1.8 s into
+        // the idle wait and its newline lands after the idle limit. It is
+        // still a whole request (well within 2 s of its first byte).
+        let (mut client, server) = pair();
+        let writer = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(1800));
+            client.write_all(b"{\"op\":\"status\"}").unwrap();
+            client.flush().unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(500));
+            client.write_all(b"\n").unwrap();
+            client
+        });
+        let mut carry = Vec::new();
+        assert_eq!(
+            Service::read_request(&server, &mut carry)
+                .unwrap()
+                .as_deref(),
+            Some("{\"op\":\"status\"}")
+        );
+        drop(writer.join().unwrap());
+    }
+
+    #[test]
+    fn a_request_that_never_finishes_is_cut_off_after_its_deadline() {
+        let (mut client, server) = pair();
+        client.write_all(b"{\"op\":").unwrap();
+        let t = std::time::Instant::now();
+        assert!(Service::read_request(&server, &mut Vec::new()).is_err());
+        assert!(t.elapsed() < std::time::Duration::from_secs(4));
+        drop(client);
     }
 
     #[test]
