@@ -2458,8 +2458,23 @@ async fn heartbeat_once(st: &GatewayState, hub: &HubConfig) -> Result<(), String
             req = req.bearer_auth(t);
         }
         let resp = req.send().await.map_err(|e| e.without_url().to_string())?;
-        if !resp.status().is_success() {
-            return Err(format!("hub answered {}", resp.status()));
+        let status = resp.status();
+        if !status.is_success() {
+            // The hub says why (its `detail`); keep it short and printable
+            // so a contract mismatch is diagnosable from this log alone.
+            let detail: String = resp
+                .text()
+                .await
+                .unwrap_or_default()
+                .chars()
+                .filter(|c| !c.is_control())
+                .take(240)
+                .collect();
+            return Err(if detail.is_empty() {
+                format!("hub answered {status}")
+            } else {
+                format!("hub answered {status}: {detail}")
+            });
         }
     }
     Ok(())
