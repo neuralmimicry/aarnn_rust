@@ -4309,6 +4309,10 @@ struct ExternalSensoryIngress {
     legacy_spikes: Option<Vec<i8>>,
     /// Remote layer batches received while the Runner may be mid-step.
     remote_layers: StagedRemoteLayers,
+    /// Activity projection the network worker published, and when.
+    activity: Option<(Arc<NetworkActivityProjection>, std::time::Instant)>,
+    /// Activity readers keep per-step publication on until this instant.
+    activity_demand_until: Option<std::time::Instant>,
 }
 
 /// Upper bound on distinct (direction, layer) channels staged for one
@@ -4514,6 +4518,8 @@ impl ExternalSensoryIngress {
             legacy_slot_pending,
             legacy_spikes: None,
             remote_layers: StagedRemoteLayers::default(),
+            activity: None,
+            activity_demand_until: None,
         }
     }
 
@@ -4884,6 +4890,224 @@ impl DisplayActivityHistory {
     }
 }
 
+/// An activity read keeps the network worker publishing a projection after
+/// every step for this long.
+const ACTIVITY_DEMAND_WINDOW: Duration = Duration::from_secs(10);
+/// Without a recent reader the projection is refreshed at most this often,
+/// so the first read after an idle period sees state at most this old.
+const ACTIVITY_IDLE_PUBLISH_INTERVAL: Duration = Duration::from_secs(1);
+
+/// What `GetNetworkActivity` reports for one network after its latest step,
+/// before the node's provisional-preload mask. The network worker publishes
+/// it in the ingress mailbox so activity readers never wait for the Runner
+/// lock, which a step can hold for seconds.
+#[derive(Clone)]
+struct NetworkActivityProjection {
+    sensory: Vec<i8>,
+    sensory_history: Vec<DisplayActivityFrame>,
+    hidden: Vec<Vec<i8>>,
+    output: Vec<i8>,
+    output_history: Vec<DisplayActivityFrame>,
+    sim_step: u64,
+    sim_time_ms: f64,
+    output_source_layer: u32,
+    output_stage_assigned: bool,
+    sensory_target_layer: u32,
+    sensory_stage_assigned: bool,
+    neuromod_sample: crate::aarnn::neuromodulation::NeuromodSample,
+}
+
+impl NetworkActivityProjection {
+    /// Copy the bounded display projection of `net`. The stage flags ignore
+    /// the node's provisional mark, which the reader applies.
+    fn capture(net: &ManagedNetwork) -> Self {
+        let sim_step = net.runner.t as u64;
+        let sim_time_ms = net.runner.t_ms;
+        let sensory_target_layer = net.runner.get_io_layers().0;
+        let sensory_target_layer_u32 = sensory_target_layer.min(u32::MAX as usize) as u32;
+        let sensory_stage_assigned = if net.assigned_layers.is_empty() {
+            net.runner.layer_range.is_none()
+        } else {
+            net.assigned_layers.contains(&sensory_target_layer_u32)
+        };
+        let (sensory, sensory_history) = if sensory_stage_assigned {
+            let history = if net
+                .display_activity
+                .sensory
+                .front()
+                .is_some_and(|frame| frame.step == sim_step)
+            {
+                net.display_activity
+                    .sensory
+                    .iter()
+                    .cloned()
+                    .collect::<Vec<_>>()
+            } else {
+                net.runner
+                    .spk_hist_s
+                    .iter()
+                    .take(DISPLAY_ACTIVITY_HISTORY_STEPS)
+                    .enumerate()
+                    .filter_map(|(offset, frame)| {
+                        sim_step.checked_sub(offset as u64).map(|step| {
+                            DisplayActivityFrame::from_dense(
+                                step,
+                                frame.iter().copied().enumerate(),
+                            )
+                        })
+                    })
+                    .collect::<Vec<_>>()
+            };
+            let current = net
+                .runner
+                .spk_hist_s
+                .front()
+                .map(|frame| frame.iter().copied().collect::<Vec<i8>>())
+                .unwrap_or_else(|| vec![0; net.runner.net.num_sensory_neurons]);
+            (current, history)
+        } else {
+            (Vec::new(), Vec::new())
+        };
+        let hidden = net
+            .runner
+            .last_spk_h
+            .iter()
+            .map(|layer| layer.iter().copied().collect::<Vec<i8>>())
+            .collect::<Vec<_>>();
+        let output_source_layer = if net.runner.net.io_channels_are_biological {
+            net.runner.net.num_hidden_layers
+        } else {
+            net.runner.get_io_layers().1
+        };
+        let output_source_layer_u32 = output_source_layer.min(u32::MAX as usize) as u32;
+        let output_stage_assigned = if net.assigned_layers.is_empty() {
+            // Empty active ownership is a complete local network only
+            // when its Runner is unsliced. A warm compatibility copy
+            // retains a layer range but owns no active effects.
+            net.runner.layer_range.is_none()
+        } else {
+            net.assigned_layers.contains(&output_source_layer_u32)
+        };
+        let (output, output_history) = if output_stage_assigned {
+            let history = if net
+                .display_activity
+                .output
+                .front()
+                .is_some_and(|frame| frame.step == sim_step)
+            {
+                net.display_activity
+                    .output
+                    .iter()
+                    .cloned()
+                    .collect::<Vec<_>>()
+            } else {
+                net.runner
+                    .spk_hist_o
+                    .iter()
+                    .take(DISPLAY_ACTIVITY_HISTORY_STEPS)
+                    .enumerate()
+                    .filter_map(|(offset, frame)| {
+                        sim_step.checked_sub(offset as u64).map(|step| {
+                            DisplayActivityFrame::from_dense(
+                                step,
+                                frame.iter().copied().enumerate(),
+                            )
+                        })
+                    })
+                    .collect::<Vec<_>>()
+            };
+            (
+                net.runner.last_spk_o.iter().copied().collect::<Vec<i8>>(),
+                history,
+            )
+        } else {
+            (Vec::new(), Vec::new())
+        };
+        Self {
+            sensory,
+            sensory_history,
+            hidden,
+            output,
+            output_history,
+            sim_step,
+            sim_time_ms,
+            output_source_layer: output_source_layer_u32,
+            output_stage_assigned,
+            sensory_target_layer: sensory_target_layer_u32,
+            sensory_stage_assigned,
+            neuromod_sample: net.runner.neuromod_sample,
+        }
+    }
+
+    /// A provisional preload is not part of the placement: it owns no stage
+    /// until the orchestrator's LoadNetwork has been applied.
+    fn mask_provisional_copy(&mut self) {
+        self.sensory_stage_assigned = false;
+        self.sensory.clear();
+        self.sensory_history.clear();
+        self.output_stage_assigned = false;
+        self.output.clear();
+        self.output_history.clear();
+    }
+
+    fn into_response(self, network_id: String) -> NetworkActivityResponse {
+        let ts_us = (self.sim_time_ms * 1000.0) as u64;
+        let sensory_exchange = encode_exchange(ts_us, 0, &self.sensory);
+        let sensory = SpikeIndices {
+            indices: sensory_exchange.spike_indices,
+            aer_payload: sensory_exchange.aer_payload,
+            aer_base: sensory_exchange.aer_base,
+        };
+        let sensory_history = self
+            .sensory_history
+            .into_iter()
+            .map(|frame| frame.into_proto(ts_us))
+            .collect::<Vec<_>>();
+        let hidden = self
+            .hidden
+            .iter()
+            .map(|layer_vec| {
+                let exchange = encode_exchange(ts_us, 0, layer_vec);
+                SpikeIndices {
+                    indices: exchange.spike_indices,
+                    aer_payload: exchange.aer_payload,
+                    aer_base: exchange.aer_base,
+                }
+            })
+            .collect::<Vec<_>>();
+        let output = if self.output_stage_assigned {
+            let exchange = encode_exchange(ts_us, 0, &self.output);
+            SpikeIndices {
+                indices: exchange.spike_indices,
+                aer_payload: exchange.aer_payload,
+                aer_base: exchange.aer_base,
+            }
+        } else {
+            SpikeIndices::default()
+        };
+        let output_history = self
+            .output_history
+            .into_iter()
+            .map(|frame| frame.into_proto(ts_us))
+            .collect::<Vec<_>>();
+        NetworkActivityResponse {
+            network_id,
+            sensory: Some(sensory),
+            hidden,
+            output: Some(output),
+            sim_step: self.sim_step,
+            sim_time_ms: self.sim_time_ms,
+            output_history,
+            output_source_layer: self.output_source_layer,
+            output_stage_assigned: self.output_stage_assigned,
+            sensory_history,
+            sensory_stage_assigned: self.sensory_stage_assigned,
+            sensory_target_layer: self.sensory_target_layer,
+            neuromod: Some(neuromod_state_proto(&self.neuromod_sample)),
+        }
+    }
+}
+
 pub struct ManagedNetwork {
     pub id: String,
     pub runner: Runner,
@@ -5123,6 +5347,30 @@ impl ManagedNetwork {
                 admit_remote_layer_batch(self, layer_size, batch);
             }
         }
+    }
+
+    /// Publish this network's activity projection for lock-free readers:
+    /// after every step while a reader polled within the demand window,
+    /// otherwise at most once per idle interval. Called by the network
+    /// worker while it holds the Runner lock.
+    fn publish_activity(&self) {
+        let now = std::time::Instant::now();
+        {
+            let ingress = lock_external_sensory_ingress(&self.external_sensory_ingress);
+            let demanded = ingress
+                .activity_demand_until
+                .is_some_and(|until| now < until);
+            let idle_refresh_due = ingress.activity.as_ref().is_none_or(|(_, published_at)| {
+                now.duration_since(*published_at) >= ACTIVITY_IDLE_PUBLISH_INTERVAL
+            });
+            if !demanded && !idle_refresh_due {
+                return;
+            }
+        }
+        // Copy outside the mailbox mutex; the receive path shares it.
+        let projection = Arc::new(NetworkActivityProjection::capture(self));
+        lock_external_sensory_ingress(&self.external_sensory_ingress).activity =
+            Some((projection, now));
     }
 
     /// Whether this node steps any of the network's layers. A warm-only
@@ -11713,6 +11961,8 @@ impl DistributedNode {
             };
             let mut net = net_arc.write().await;
             if !net.playing {
+                // Commands can change a paused network; keep readers current.
+                net.publish_activity();
                 drop(net);
                 tokio::select! {
                     _ = shutdown.changed() => {}
@@ -11770,6 +12020,7 @@ impl DistributedNode {
                 } else {
                     net.avg_step_time_ms = 0.9 * net.avg_step_time_ms + 0.1 * elapsed;
                 }
+                net.publish_activity();
                 if poll.budget_exhausted {
                     nm_log!(
                         "[info] Stable network {} retained {} bounded causal events for the next poll",
@@ -11963,6 +12214,7 @@ impl DistributedNode {
             let (sensory_frame, output_frame) =
                 DisplayActivityHistory::runner_step_frames(&net.runner);
             net.display_activity.record(sensory_frame, output_frame);
+            net.publish_activity();
 
             if let (Some(identity), Some(sensory)) = (
                 consumed_sensory_identity.as_ref(),
@@ -13975,10 +14227,14 @@ impl DistributedNeuromorphic for DistributedNode {
         request: Request<NetworkActivityRequest>,
     ) -> Result<Response<NetworkActivityResponse>, Status> {
         let req = request.into_inner();
-        let (net_arc, provisional) = {
+        let (net_arc, ingress, provisional) = {
             let state = self.state.read().await;
             (
                 state.networks.get(&req.network_id).cloned(),
+                state
+                    .sensory_ingress_mailboxes
+                    .get(&req.network_id)
+                    .cloned(),
                 state.provisional_networks.contains(&req.network_id),
             )
         };
@@ -13987,210 +14243,45 @@ impl DistributedNeuromorphic for DistributedNode {
             return Err(Status::not_found("network not hosted on this node"));
         };
 
-        // A single try_read races the continuously scheduled neural writer
-        // and can make live actuator polling report `busy` indefinitely. Queue
-        // this read for a short, bounded interval. The guard is held only while
-        // copying the bounded projection; encoding runs after it is dropped so
-        // no lock crosses an await or CPU-heavy conversion.
-        let raw_activity = tokio::time::timeout(Duration::from_secs(6), async {
-            let net = net_arc.read().await;
-            let sim_step = net.runner.t as u64;
-            let sim_time_ms = net.runner.t_ms;
-            let sensory_target_layer = net.runner.get_io_layers().0;
-            let sensory_target_layer_u32 = sensory_target_layer.min(u32::MAX as usize) as u32;
-            // A provisional preload is not part of the placement: it owns no
-            // stage until the orchestrator's LoadNetwork has been applied.
-            let sensory_stage_assigned = !provisional
-                && if net.assigned_layers.is_empty() {
-                    net.runner.layer_range.is_none()
-                } else {
-                    net.assigned_layers.contains(&sensory_target_layer_u32)
-                };
-            let (sensory_vec, sensory_history_vecs) = if sensory_stage_assigned {
-                let history = if net
-                    .display_activity
-                    .sensory
-                    .front()
-                    .is_some_and(|frame| frame.step == sim_step)
-                {
-                    net.display_activity
-                        .sensory
-                        .iter()
-                        .cloned()
-                        .collect::<Vec<_>>()
-                } else {
-                    net.runner
-                        .spk_hist_s
-                        .iter()
-                        .take(DISPLAY_ACTIVITY_HISTORY_STEPS)
-                        .enumerate()
-                        .filter_map(|(offset, frame)| {
-                            sim_step.checked_sub(offset as u64).map(|step| {
-                                DisplayActivityFrame::from_dense(
-                                    step,
-                                    frame.iter().copied().enumerate(),
-                                )
-                            })
-                        })
-                        .collect::<Vec<_>>()
-                };
-                let current = net
-                    .runner
-                    .spk_hist_s
-                    .front()
-                    .map(|frame| frame.iter().copied().collect::<Vec<i8>>())
-                    .unwrap_or_else(|| vec![0; net.runner.net.num_sensory_neurons]);
-                (current, history)
-            } else {
-                (Vec::new(), Vec::new())
-            };
-            let hidden_vecs = net
-                .runner
-                .last_spk_h
-                .iter()
-                .map(|layer| layer.iter().copied().collect::<Vec<i8>>())
-                .collect::<Vec<_>>();
-            let output_source_layer = if net.runner.net.io_channels_are_biological {
-                net.runner.net.num_hidden_layers
-            } else {
-                net.runner.get_io_layers().1
-            };
-            let output_source_layer_u32 = output_source_layer.min(u32::MAX as usize) as u32;
-            let output_stage_assigned = !provisional
-                && if net.assigned_layers.is_empty() {
-                    // Empty active ownership is a complete local network only
-                    // when its Runner is unsliced. A warm compatibility copy
-                    // retains a layer range but owns no active effects.
-                    net.runner.layer_range.is_none()
-                } else {
-                    net.assigned_layers.contains(&output_source_layer_u32)
-                };
-            let (output_vec, output_history_vecs) = if output_stage_assigned {
-                let history = if net
-                    .display_activity
-                    .output
-                    .front()
-                    .is_some_and(|frame| frame.step == sim_step)
-                {
-                    net.display_activity
-                        .output
-                        .iter()
-                        .cloned()
-                        .collect::<Vec<_>>()
-                } else {
-                    net.runner
-                        .spk_hist_o
-                        .iter()
-                        .take(DISPLAY_ACTIVITY_HISTORY_STEPS)
-                        .enumerate()
-                        .filter_map(|(offset, frame)| {
-                            sim_step.checked_sub(offset as u64).map(|step| {
-                                DisplayActivityFrame::from_dense(
-                                    step,
-                                    frame.iter().copied().enumerate(),
-                                )
-                            })
-                        })
-                        .collect::<Vec<_>>()
-                };
-                (
-                    net.runner.last_spk_o.iter().copied().collect::<Vec<i8>>(),
-                    history,
-                )
-            } else {
-                (Vec::new(), Vec::new())
-            };
-            let neuromod_sample = net.runner.neuromod_sample;
-            (
-                sensory_vec,
-                sensory_history_vecs,
-                hidden_vecs,
-                output_vec,
-                output_history_vecs,
-                sim_step,
-                sim_time_ms,
-                output_source_layer_u32,
-                output_stage_assigned,
-                sensory_target_layer_u32,
-                sensory_stage_assigned,
-                neuromod_sample,
-            )
+        // Read the projection the network worker published after its latest
+        // step; a step can hold the Runner lock for seconds and this read
+        // must not wait for it. The read also keeps per-step publication on.
+        let published = ingress.as_ref().and_then(|ingress| {
+            let mut ingress = lock_external_sensory_ingress(ingress);
+            ingress.activity_demand_until =
+                Some(std::time::Instant::now() + ACTIVITY_DEMAND_WINDOW);
+            ingress
+                .activity
+                .as_ref()
+                .map(|(projection, _)| Arc::clone(projection))
+        });
+        let projection = match published {
+            Some(projection) => projection,
+            // Nothing is published until the worker's first step. An idle
+            // network answers at once; one inside that step is reported busy
+            // rather than waited for.
+            None => match net_arc.try_read() {
+                Ok(net) => Arc::new(NetworkActivityProjection::capture(&net)),
+                Err(_) => {
+                    return Err(Status::unavailable(
+                        "network remained busy; retry activity later",
+                    ));
+                }
+            },
+        };
+
+        // Encoding runs off the async workers.
+        let network_id = req.network_id;
+        let response = tokio::task::spawn_blocking(move || {
+            let mut projection = Arc::unwrap_or_clone(projection);
+            if provisional {
+                projection.mask_provisional_copy();
+            }
+            projection.into_response(network_id)
         })
         .await
-        .map_err(|_| Status::unavailable("network remained busy; retry activity later"))?;
-
-        let (
-            sensory_vec,
-            sensory_history_vecs,
-            hidden_vecs,
-            output_vec,
-            output_history_vecs,
-            sim_step,
-            sim_time_ms,
-            output_source_layer,
-            output_stage_assigned,
-            sensory_target_layer,
-            sensory_stage_assigned,
-            neuromod_sample,
-        ) = raw_activity;
-        let ts_us = (sim_time_ms * 1000.0) as u64;
-        let (sensory, sensory_history, hidden, output, output_history) =
-            tokio::task::spawn_blocking(move || {
-                let sensory_exchange = encode_exchange(ts_us, 0, &sensory_vec);
-                let sensory = SpikeIndices {
-                    indices: sensory_exchange.spike_indices,
-                    aer_payload: sensory_exchange.aer_payload,
-                    aer_base: sensory_exchange.aer_base,
-                };
-                let sensory_history = sensory_history_vecs
-                    .into_iter()
-                    .map(|frame| frame.into_proto(ts_us))
-                    .collect::<Vec<_>>();
-                let hidden = hidden_vecs
-                    .iter()
-                    .map(|layer_vec| {
-                        let exchange = encode_exchange(ts_us, 0, layer_vec);
-                        SpikeIndices {
-                            indices: exchange.spike_indices,
-                            aer_payload: exchange.aer_payload,
-                            aer_base: exchange.aer_base,
-                        }
-                    })
-                    .collect::<Vec<_>>();
-                let output = if output_stage_assigned {
-                    let exchange = encode_exchange(ts_us, 0, &output_vec);
-                    SpikeIndices {
-                        indices: exchange.spike_indices,
-                        aer_payload: exchange.aer_payload,
-                        aer_base: exchange.aer_base,
-                    }
-                } else {
-                    SpikeIndices::default()
-                };
-                let output_history = output_history_vecs
-                    .into_iter()
-                    .map(|frame| frame.into_proto(ts_us))
-                    .collect::<Vec<_>>();
-                (sensory, sensory_history, hidden, output, output_history)
-            })
-            .await
-            .map_err(|error| Status::internal(format!("activity task failed: {error}")))?;
-
-        Ok(Response::new(NetworkActivityResponse {
-            network_id: req.network_id,
-            sensory: Some(sensory),
-            hidden,
-            output: Some(output),
-            sim_step,
-            sim_time_ms,
-            output_history,
-            output_source_layer,
-            output_stage_assigned,
-            sensory_history,
-            sensory_stage_assigned,
-            sensory_target_layer,
-            neuromod: Some(neuromod_state_proto(&neuromod_sample)),
-        }))
+        .map_err(|error| Status::internal(format!("activity task failed: {error}")))?;
+        Ok(Response::new(response))
     }
 }
 
@@ -15929,28 +16020,55 @@ mod tests {
                 .expect("network loaded")
                 .clone()
         };
-        let writer = network.write().await;
-        let activity_node = node.clone();
-        let activity = tokio::spawn(async move {
-            activity_node
-                .get_network_activity(Request::new(NetworkActivityRequest {
-                    network_id: "activity".to_string(),
-                }))
+        let read_activity = || {
+            let node = node.clone();
+            async move {
+                tokio::time::timeout(
+                    Duration::from_millis(250),
+                    node.get_network_activity(Request::new(NetworkActivityRequest {
+                        network_id: "activity".to_string(),
+                    })),
+                )
                 .await
-        });
-        tokio::time::sleep(Duration::from_millis(20)).await;
-        assert!(
-            !activity.is_finished(),
-            "activity waits asynchronously for the current neural step"
+                .expect("activity reads never wait for a running step")
+            }
+        };
+
+        // Before the worker's first publication a running step is reported
+        // busy at once instead of being waited for.
+        let writer = network.write().await;
+        assert_eq!(
+            read_activity()
+                .await
+                .expect_err("nothing is published yet")
+                .code(),
+            tonic::Code::Unavailable
         );
         drop(writer);
-        let response = tokio::time::timeout(Duration::from_millis(500), activity)
+
+        // The worker publishes after each step; a reader is answered from that
+        // projection while the next step holds the Runner lock.
+        network.read().await.publish_activity();
+        let mut writer = network.write().await;
+        writer.runner.t = 8;
+        writer.runner.last_spk_h[0][2] = 0;
+        let response = read_activity()
             .await
-            .expect("activity read remains bounded")
-            .expect("activity task joins")
-            .expect("activity succeeds after the step lock is released")
+            .expect("published activity is served during a step")
             .into_inner();
         assert_eq!(response.sim_step, 7);
+        assert_eq!(response.hidden[0].indices, vec![2]);
+        assert_eq!(response.output.expect("output envelope").indices, vec![0]);
+
+        // A recent reader keeps publication on after every step.
+        writer.publish_activity();
+        drop(writer);
+        let response = read_activity()
+            .await
+            .expect("activity after the next step")
+            .into_inner();
+        assert_eq!(response.sim_step, 8);
+        assert!(response.hidden[0].indices.is_empty());
     }
 
     #[tokio::test]
