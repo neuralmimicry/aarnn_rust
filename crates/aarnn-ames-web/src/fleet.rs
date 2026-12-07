@@ -240,6 +240,20 @@ pub struct DemandReport {
     pub interval_s: f64,
 }
 
+impl DemandReport {
+    /// The registry key: one entry per node and network. A node process
+    /// that steps several networks reports each under the same node id, so
+    /// keying by node alone let each network's report replace the others'.
+    /// Both parts are validated ids, which never contain `/`.
+    pub fn key(&self) -> String {
+        format!(
+            "{}/{}",
+            self.node_id,
+            self.network_id.as_deref().unwrap_or("")
+        )
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct BoardState {
     pub heartbeat: Heartbeat,
@@ -533,7 +547,7 @@ impl Fleet {
                     let mut nodes = fleet.nodes.write().expect("fleet lock");
                     for n in s.nodes.into_iter().take(MAX_NODES) {
                         if n.report.validate().is_ok() {
-                            nodes.insert(n.report.node_id.clone(), n);
+                            nodes.insert(n.report.key(), n);
                         }
                     }
                 }
@@ -579,21 +593,20 @@ impl Fleet {
         report.validate().map_err(FleetError::Invalid)?;
         let now = now_unix();
         let mut nodes = self.nodes.write().expect("fleet lock");
-        if !nodes.contains_key(&report.node_id) {
+        let key = report.key();
+        if !nodes.contains_key(&key) {
             nodes.retain(|_, n| now - n.received_unix_s <= PRUNE_AFTER_S);
             if nodes.len() >= MAX_NODES {
                 return Err(FleetError::Full("node registry is full"));
             }
         }
-        let entry = nodes
-            .entry(report.node_id.clone())
-            .or_insert_with(|| NodeState {
-                report: report.clone(),
-                received_unix_s: now,
-                first_seen_unix_s: now,
-                reports: 0,
-                unmet_since_unix_s: None,
-            });
+        let entry = nodes.entry(key).or_insert_with(|| NodeState {
+            report: report.clone(),
+            received_unix_s: now,
+            first_seen_unix_s: now,
+            reports: 0,
+            unmet_since_unix_s: None,
+        });
         entry.unmet_since_unix_s = if report.layers_wanting_fpaa_unserved > 0 {
             Some(entry.unmet_since_unix_s.unwrap_or(now))
         } else {

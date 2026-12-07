@@ -237,13 +237,18 @@ pub fn compute(
     let demand_source;
     if !nodes.is_empty() {
         demand_source = "node_reports";
+        // One report per node and network; the metric is per node.
+        let mut per_node: BTreeMap<(String, String), u64> = BTreeMap::new();
         for n in &live_nodes {
-            demand_unmet_by_node.push((
-                n.report.node_id.clone(),
-                n.report.host.clone(),
-                u64::from(n.report.layers_wanting_fpaa_unserved),
-            ));
+            *per_node
+                .entry((n.report.node_id.clone(), n.report.host.clone()))
+                .or_default() += u64::from(n.report.layers_wanting_fpaa_unserved);
         }
+        demand_unmet_by_node.extend(
+            per_node
+                .into_iter()
+                .map(|((node, host), n)| (node, host, n)),
+        );
     } else if !decisions.is_empty() {
         demand_source = "decision_logs";
         for log in decisions {
@@ -468,7 +473,7 @@ pub fn compute(
             "slots_total": live_here.iter().map(|b| b.heartbeat.slots_total).sum::<u32>(),
             "slots_in_use": live_here.iter().map(|b| b.heartbeat.slots_in_use).sum::<u32>(),
             "slots_free": free_on(h),
-            "nodes_live": hn.len(),
+            "nodes_live": hn.iter().map(|n| n.report.node_id.as_str()).collect::<BTreeSet<_>>().len(),
             "layers_total": hn.iter().map(|n| n.report.layers_total).sum::<u32>(),
             "layers_fpaa_served": hn.iter().map(|n| n.report.layers_fpaa_served).sum::<u32>(),
             "demand_unmet": hn.iter().map(|n| n.report.layers_wanting_fpaa_unserved).sum::<u32>(),
@@ -484,7 +489,7 @@ pub fn compute(
             .count()
     };
     let mut by_node = Vec::new();
-    let mut rtt = Vec::new();
+    let mut rtt: Vec<(String, String, f64)> = Vec::new();
     for n in nodes {
         let is_live = live(n.received_unix_s, n.report.interval_s, now);
         let near = n
@@ -496,7 +501,15 @@ pub fn compute(
             .map(|(b, ms)| (b.clone(), *ms));
         if is_live {
             for (b, ms) in &n.report.rtt_ms_to_boards {
-                rtt.push((n.report.node_id.clone(), b.clone(), *ms));
+                // Several networks of one node measure the same path: keep
+                // one figure per node and board (the lowest).
+                match rtt
+                    .iter_mut()
+                    .find(|(node, board, _)| node == &n.report.node_id && board == b)
+                {
+                    Some(seen) => seen.2 = seen.2.min(*ms),
+                    None => rtt.push((n.report.node_id.clone(), b.clone(), *ms)),
+                }
             }
         }
         by_node.push(json!({
@@ -551,7 +564,7 @@ pub fn compute(
         let mut unreachable: Vec<String> = Vec::new();
         for n in &demanding {
             let reach = reachable(n, &live_boards, cfg.rtt_threshold_ms);
-            if reach.is_empty() {
+            if reach.is_empty() && !unreachable.contains(&n.report.node_id) {
                 unreachable.push(n.report.node_id.clone());
             }
             for (b, ms) in reach {
@@ -581,7 +594,12 @@ pub fn compute(
                 }
             }
         }
-        let nodes_json: Vec<String> = demanding.iter().map(|n| n.report.node_id.clone()).collect();
+        let nodes_json: Vec<String> = demanding
+            .iter()
+            .map(|n| n.report.node_id.clone())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
         if !free.is_empty() || !shareable.is_empty() {
             let mut where_boards: BTreeSet<String> = free.keys().cloned().collect();
             where_boards.extend(
@@ -636,6 +654,8 @@ pub fn compute(
                     .is_some_and(|t| now - t >= cfg.unmet_window_s)
             })
             .map(|n| n.report.node_id.clone())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
             .collect();
         if sustained.is_empty() {
             continue;
