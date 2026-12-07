@@ -643,7 +643,9 @@ async fn base_path_serves_ui_and_api_with_and_without_prefix() {
     assert_eq!(s, StatusCode::OK);
     assert!(ct.starts_with("text/html"));
     assert!(html.contains(r#"<meta name="ames-base" content="/ames">"#));
-    assert!(html.contains("/ames/assets/app.js"));
+    assert!(html.contains("/ames/assets/app.js?v="));
+    assert!(html.contains("/ames/assets/app.css?v="));
+    assert!(!html.contains("__ASSET_VERSION__"));
     assert_eq!(get_raw(&e.router, "/ames").await.0, StatusCode::OK);
     assert_eq!(
         get(&e.router, "/ames/api/ames/v1/circuits").await.0,
