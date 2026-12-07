@@ -199,6 +199,17 @@ pub fn check_config_neuron_cap(config_json: &str, cap: u64) -> Result<(), Neuron
     }
 }
 
+/// A captured engine state (see [`RunnerEngine::capture_snapshot`]).
+pub struct EngineSnapshot(crate::runner::Snapshot);
+
+impl EngineSnapshot {
+    /// The snapshot JSON, byte for byte what
+    /// [`RunnerEngine::export_snapshot_json`] returns.
+    pub fn to_json(&self) -> anyhow::Result<String> {
+        Ok(serde_json::to_string_pretty(&self.0)?)
+    }
+}
+
 pub struct RunnerEngine {
     spec: EngineSpec,
     runner: Runner,
@@ -803,7 +814,15 @@ impl RunnerEngine {
     }
 
     pub fn export_snapshot_json(&self) -> anyhow::Result<String> {
-        self.runner.export_network_json()
+        self.capture_snapshot().to_json()
+    }
+
+    /// The engine's state as an owned snapshot. Capturing copies the state;
+    /// serialising it ([`EngineSnapshot::to_json`]), the slow part for a large
+    /// network, needs no access to the engine, so a caller holding the
+    /// engine's lock can release it first and keep stepping.
+    pub fn capture_snapshot(&self) -> EngineSnapshot {
+        EngineSnapshot(self.runner.snapshot())
     }
 
     pub fn export_config_json(&self) -> anyhow::Result<String> {
