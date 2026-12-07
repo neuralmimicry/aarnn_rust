@@ -1513,6 +1513,15 @@ struct GrowthAction {
     target_layer: usize,
 }
 
+// Test-only count of pre-step hidden spike-history snapshots taken for the
+// GPU released-event replay (`Runner::gpu_release_history_snapshot`).
+// Thread-local so tests running in parallel do not see each other's steps.
+#[cfg(all(test, feature = "opencl", feature = "morpho", feature = "growth3d"))]
+thread_local! {
+    static GPU_RELEASE_HISTORY_SNAPSHOTS: std::cell::Cell<u64> =
+        const { std::cell::Cell::new(0) };
+}
+
 /// Smallest distance from the midline (|x|) of a cell in the dorsoventral
 /// laminar layout, so no cell sits between the hemispheres.
 #[cfg(feature = "growth3d")]
@@ -3422,6 +3431,21 @@ impl Runner {
                 event.post_id,
             )
         });
+    }
+
+    /// Pre-step hidden spike history for `record_gpu_sparse_released_events`.
+    ///
+    /// Only a step with a device release mask replays backward/recurrent
+    /// release records from this snapshot; without a mask the recorder returns
+    /// immediately. The mask is fixed for the whole step once
+    /// `prepare_gpu_release_decisions` has run, so CPU-only steps (no device,
+    /// `NM_DISABLE_OPENCL=1`) skip the full layer x max-delay clone.
+    #[cfg(all(feature = "opencl", feature = "morpho", feature = "growth3d"))]
+    fn gpu_release_history_snapshot(&self) -> Option<Vec<VecDeque<Array1<i8>>>> {
+        self.cl_release_decisions.as_ref()?;
+        #[cfg(test)]
+        GPU_RELEASE_HISTORY_SNAPSHOTS.with(|count| count.set(count.get() + 1));
+        Some(self.spk_hist_h.clone())
     }
 
     /// Reconstruct the structural release records for a device sparse
@@ -12501,7 +12525,7 @@ impl Runner {
             .map(|a: &Array1<i8>| a.clone())
             .collect::<Vec<_>>();
         #[cfg(all(feature = "opencl", feature = "morpho", feature = "growth3d"))]
-        let pre_step_spk_hist_h = self.spk_hist_h.clone();
+        let pre_step_spk_hist_h = self.gpu_release_history_snapshot();
 
         let mut type_cache = HashMap::new();
         for ntype in &self.net.neuron_types {
@@ -19370,7 +19394,9 @@ impl Runner {
 
             #[cfg(all(feature = "opencl", feature = "morpho", feature = "growth3d"))]
             if !did_spawn {
-                self.record_gpu_sparse_released_events(&pre_step_spk_hist_h);
+                if let Some(pre_step_spk_hist_h) = pre_step_spk_hist_h.as_deref() {
+                    self.record_gpu_sparse_released_events(pre_step_spk_hist_h);
+                }
             }
             self.sort_released_events();
             if morpho_allowed {
@@ -28038,6 +28064,48 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    #[cfg(all(feature = "opencl", feature = "morpho", feature = "growth3d"))]
+    fn gpu_release_history_snapshot_is_taken_only_with_a_device_release_mask() {
+        let snapshots = || GPU_RELEASE_HISTORY_SNAPSHOTS.with(std::cell::Cell::get);
+        let lif = LIFParams::default();
+        let stdp = STDPParams::default();
+        let mut net = NetworkConfig::default();
+        net.clumping_design = crate::config::ClumpingDesign::None;
+        net.brain_regions = Vec::new();
+        net.num_sensory_neurons = 4;
+        net.num_hidden_layers = 2;
+        net.num_hidden_per_layer_initial = 3;
+        net.num_output_neurons = 2;
+        net.growth_enabled = false;
+        net.use_morphology = true;
+        net.use_aarnn_delays = true;
+        net.aarnn_synaptic_energy_randomness = 0.0;
+        let mut runner = Runner::new(lif, stdp, net, NeuronModel::Aarnn, Learning::Aarnn);
+        // A CPU node: no device, so no release mask is ever prepared.
+        runner.cl = None;
+
+        let before = snapshots();
+        let inputs = [[1i8, 0, 1, 0], [0, 1, 0, 1], [1, 1, 1, 1]];
+        for input in inputs.iter().cycle().take(9) {
+            runner.step(Some(input));
+            assert!(runner.cl_release_decisions.is_none());
+        }
+        assert_eq!(
+            snapshots(),
+            before,
+            "steps without a device release mask must not clone the hidden spike history"
+        );
+
+        // With a mask the replay still gets the full pre-step history.
+        runner.cl_release_decisions = Some(vec![1; 16]);
+        let snapshot = runner
+            .gpu_release_history_snapshot()
+            .expect("an active release mask needs the pre-step history");
+        assert_eq!(snapshot, runner.spk_hist_h);
+        assert_eq!(snapshots(), before + 1);
     }
 
     #[test]
