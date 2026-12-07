@@ -839,6 +839,134 @@ fn decode_snapshot_metadata_from_reader<R: Read>(reader: R) -> anyhow::Result<Sn
     })
 }
 
+/// Where one released synapse sits: its presynaptic axon segment and its
+/// postsynaptic dendrite branch. Layer `-1` is sensory and `num_layers` (the
+/// network's hidden-layer count) is the output layer.
+struct ReleasedSynapseSites {
+    pre_layer: isize,
+    pre_id: usize,
+    axon_seg: Option<usize>,
+    post_layer: isize,
+    post_id: usize,
+    dend_seg: Option<usize>,
+}
+
+/// Raise the stimuli of a released synapse's axon segment and dendrite
+/// branch by `boost`, capped at 1 (activity-dependent stabilisation).
+/// Indices that do not exist are skipped. Returns `false` when a hidden
+/// layer the network has is missing from the morphology (the two disagree
+/// about the layer count): that side is skipped instead of panicking, which
+/// on 7 Dec 2026 killed the shared brain's workers on two nodes.
+fn boost_released_synapse_segments(
+    morph: &mut Morphology,
+    num_layers: usize,
+    sites: &ReleasedSynapseSites,
+    boost: f32,
+) -> bool {
+    let bump = |v: &mut f32| *v = (*v + boost).min(1.0);
+    let hidden =
+        |layer: isize| (layer >= 0 && (layer as usize) < num_layers).then_some(layer as usize);
+    let mut consistent = true;
+    if let Some(asi) = sites.axon_seg {
+        let axon = if sites.pre_layer == -1 {
+            morph.sensory_axons.get_mut(sites.pre_id)
+        } else if sites.pre_layer == num_layers as isize {
+            morph.output_axons.get_mut(sites.pre_id)
+        } else if let Some(pl) = hidden(sites.pre_layer) {
+            match morph.axons.get_mut(pl) {
+                Some(layer) => layer.get_mut(sites.pre_id),
+                None => {
+                    consistent = false;
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        if let Some(seg) = axon.and_then(|a| a.segments.get_mut(asi)) {
+            bump(&mut seg.stimuli);
+        }
+    }
+    if let Some(dsi) = sites.dend_seg {
+        let dendrite = if sites.post_layer == -1 {
+            morph.sensory_dendrites.get_mut(sites.post_id)
+        } else if sites.post_layer == num_layers as isize {
+            morph.output_dendrites.get_mut(sites.post_id)
+        } else if let Some(pl) = hidden(sites.post_layer) {
+            match morph.dendrites.get_mut(pl) {
+                Some(layer) => layer.get_mut(sites.post_id),
+                None => {
+                    consistent = false;
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        if let Some(branch) = dendrite.and_then(|d| d.tree.branches.get_mut(dsi)) {
+            bump(&mut branch.stimuli);
+        }
+    }
+    consistent
+}
+
+#[cfg(test)]
+mod released_synapse_boost_tests {
+    use super::*;
+
+    fn sites(pre_layer: isize, post_layer: isize) -> ReleasedSynapseSites {
+        ReleasedSynapseSites {
+            pre_layer,
+            pre_id: 0,
+            axon_seg: Some(0),
+            post_layer,
+            post_id: 0,
+            dend_seg: Some(0),
+        }
+    }
+
+    #[test]
+    fn a_layer_the_morphology_lacks_is_skipped_not_a_panic() {
+        // The network has 4 hidden layers; the morphology has 3 (qc02 and
+        // qc03, 7 Dec 2026: index out of bounds, the len is 3 but the index is 3).
+        let mut morph = Morphology::default();
+        morph.axons = vec![Vec::new(); 3];
+        morph.dendrites = vec![Vec::new(); 3];
+        assert!(!boost_released_synapse_segments(
+            &mut morph,
+            4,
+            &sites(3, 0),
+            0.05
+        ));
+        assert!(!boost_released_synapse_segments(
+            &mut morph,
+            4,
+            &sites(0, 3),
+            0.05
+        ));
+        // Layers that exist, sensory and output: consistent (nothing to boost
+        // in empty layers, and no panic on missing neurons or segments).
+        assert!(boost_released_synapse_segments(
+            &mut morph,
+            3,
+            &sites(2, 3),
+            0.05
+        ));
+        assert!(boost_released_synapse_segments(
+            &mut morph,
+            3,
+            &sites(-1, -1),
+            0.05
+        ));
+        assert!(boost_released_synapse_segments(
+            &mut morph,
+            3,
+            &sites(1, 0),
+            0.05
+        ));
+    }
+}
+
 #[cfg(test)]
 mod snapshot_payload_tests {
     use super::*;
@@ -1809,6 +1937,8 @@ pub struct Runner {
     layer_field_source: Option<Box<dyn LayerFieldSource>>,
     /// Events from the source that failed validation or application.
     layer_field_rejections: u64,
+    /// A morphology/network layer-count mismatch was logged (once per runner).
+    morph_layer_mismatch_warned: bool,
     pub perceptual_field_drive: f64,
     /// Mean sensory prediction error from the most recently admitted input.
     /// It is an explicit causal input to the next neuromodulator field event.
@@ -6811,6 +6941,7 @@ impl Runner {
             layer_rhythms: Vec::new(),
             layer_field_source: None,
             layer_field_rejections: 0,
+            morph_layer_mismatch_warned: false,
             perceptual_field_drive: 0.0,
             perceptual_mean_error: 0.0,
             sleep_active: false,
@@ -19463,75 +19594,30 @@ impl Runner {
                         let post_l = self.morph.synapses[idx].post_layer;
                         let post_id = self.morph.synapses[idx].post_id;
 
-                        if let Some(asi) = axon_seg_idx {
-                            if pre_l == -1 {
-                                if pre_id < self.morph.sensory_axons.len()
-                                    && asi < self.morph.sensory_axons[pre_id].segments.len()
-                                {
-                                    self.morph.sensory_axons[pre_id].segments[asi].stimuli =
-                                        (self.morph.sensory_axons[pre_id].segments[asi].stimuli
-                                            + boost)
-                                            .min(1.0);
-                                }
-                            } else if pre_l == num_layers as isize {
-                                if pre_id < self.morph.output_axons.len()
-                                    && asi < self.morph.output_axons[pre_id].segments.len()
-                                {
-                                    self.morph.output_axons[pre_id].segments[asi].stimuli =
-                                        (self.morph.output_axons[pre_id].segments[asi].stimuli
-                                            + boost)
-                                            .min(1.0);
-                                }
-                            } else if pre_l >= 0 && (pre_l as usize) < num_layers {
-                                let pl = pre_l as usize;
-                                if pre_id < self.morph.axons[pl].len()
-                                    && asi < self.morph.axons[pl][pre_id].segments.len()
-                                {
-                                    self.morph.axons[pl][pre_id].segments[asi].stimuli =
-                                        (self.morph.axons[pl][pre_id].segments[asi].stimuli
-                                            + boost)
-                                            .min(1.0);
-                                }
-                            }
-                        }
-
-                        if let Some(dsi) = dend_seg_idx {
-                            if post_l == -1 {
-                                if post_id < self.morph.sensory_dendrites.len()
-                                    && dsi
-                                        < self.morph.sensory_dendrites[post_id].tree.branches.len()
-                                {
-                                    self.morph.sensory_dendrites[post_id].tree.branches[dsi]
-                                        .stimuli =
-                                        (self.morph.sensory_dendrites[post_id].tree.branches[dsi]
-                                            .stimuli
-                                            + boost)
-                                            .min(1.0);
-                                }
-                            } else if post_l == num_layers as isize {
-                                if post_id < self.morph.output_dendrites.len()
-                                    && dsi
-                                        < self.morph.output_dendrites[post_id].tree.branches.len()
-                                {
-                                    self.morph.output_dendrites[post_id].tree.branches[dsi]
-                                        .stimuli =
-                                        (self.morph.output_dendrites[post_id].tree.branches[dsi]
-                                            .stimuli
-                                            + boost)
-                                            .min(1.0);
-                                }
-                            } else if post_l >= 0 && (post_l as usize) < num_layers {
-                                let pl = post_l as usize;
-                                if post_id < self.morph.dendrites[pl].len()
-                                    && dsi < self.morph.dendrites[pl][post_id].tree.branches.len()
-                                {
-                                    self.morph.dendrites[pl][post_id].tree.branches[dsi].stimuli =
-                                        (self.morph.dendrites[pl][post_id].tree.branches[dsi]
-                                            .stimuli
-                                            + boost)
-                                            .min(1.0);
-                                }
-                            }
+                        let sites = ReleasedSynapseSites {
+                            pre_layer: pre_l,
+                            pre_id,
+                            axon_seg: axon_seg_idx,
+                            post_layer: post_l,
+                            post_id,
+                            dend_seg: dend_seg_idx,
+                        };
+                        if !boost_released_synapse_segments(
+                            &mut self.morph,
+                            num_layers,
+                            &sites,
+                            boost,
+                        ) && !self.morph_layer_mismatch_warned
+                        {
+                            self.morph_layer_mismatch_warned = true;
+                            nm_err!(
+                                "[warn] morphology/network layer mismatch: the network has {} hidden \
+                                 layers but the morphology has {} axon and {} dendrite layers; \
+                                 activity-dependent stabilisation skips the missing layers",
+                                num_layers,
+                                self.morph.axons.len(),
+                                self.morph.dendrites.len()
+                            );
                         }
                     }
                 }
