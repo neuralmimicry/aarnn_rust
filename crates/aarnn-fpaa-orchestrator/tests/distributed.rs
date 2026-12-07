@@ -863,6 +863,72 @@ fn pool_prefers_the_same_host_then_the_lowest_round_trip() {
     stop.store(true, Ordering::Relaxed);
 }
 
+#[test]
+fn links_of_one_node_never_queue_for_each_others_cab() {
+    // A process runs one link per managed network, all under the node's
+    // id. Seen 7 Dec 2026: the second link kept naming the first link's
+    // CAB (it looked like the node's own), queued behind it for good and
+    // left the layer in software while other CABs were free.
+    let p = mock(21);
+    let gw = gateway(&p, "crowpi2", |_| {});
+    let link = || {
+        let mut cfg = PoolConfig::new("tenant-aarnn-qc01", "qc01");
+        cfg.client = client(NODE_A, 5.0);
+        cfg.probe_every = Duration::from_millis(50);
+        cfg.gateways = vec![GatewayTarget::parse(&gw.url()).unwrap()];
+        FpaaPool::new(cfg)
+    };
+    let (mut first, mut second) = (link(), link());
+    // `inventory` answers only when the offers change; keep the latest.
+    let (mut first_offers, mut second_offers) = (Vec::new(), Vec::new());
+    let pick = |offers: &[aarnn_fpaa_orchestrator::board::SlotOffer]| {
+        let mut t = SlotTable::new(Vec::new(), true);
+        t.update(offers);
+        t.free_slot(0).unwrap()
+    };
+    assert!(first.status().unwrap().usable().is_ok());
+    first_offers = first.inventory().unwrap_or(first_offers);
+    let taken = pick(&first_offers);
+    first.prepare(taken, 1.0, 100.0).unwrap();
+    // Once the gateway reports the lease, the sibling ranks that CAB behind
+    // every free one.
+    let behind_free = wait_for(
+        || {
+            let _ = second.status();
+            if let Some(o) = second.inventory() {
+                second_offers = o;
+            }
+            let held = second_offers
+                .iter()
+                .find(|x| x.slot == taken)
+                .map(|x| x.rank);
+            let free = second_offers
+                .iter()
+                .filter(|x| x.slot != taken)
+                .map(|x| x.rank)
+                .min();
+            held.zip(free).is_some_and(|(h, f)| h > f)
+        },
+        5.0,
+    );
+    assert!(behind_free, "{second_offers:?}");
+    let next = pick(&second_offers);
+    assert_ne!(next, taken);
+    second
+        .prepare(next, 1.0, 100.0)
+        .expect("a free CAB is granted, not queued");
+    // The holder still ranks its own CAB first.
+    let _ = first.status();
+    if let Some(o) = first.inventory() {
+        first_offers = o;
+    }
+    let best = first_offers.iter().map(|o| o.rank).min().unwrap();
+    assert_eq!(
+        first_offers.iter().find(|o| o.slot == taken).unwrap().rank,
+        best
+    );
+}
+
 /// Drive a synchronous orchestrator on a synthetic network.
 fn drive(o: &mut Orchestrator, net: &mut SyntheticNetwork, ticks: u64, cmds: &mut Vec<Command>) {
     for _ in 0..ticks {
