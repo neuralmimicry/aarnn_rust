@@ -179,31 +179,177 @@
     return { view: "circuits" };
   }
 
+  const VIEWS = {
+    circuits: renderCircuits, circuit: renderCircuit, experiments: renderExperiments,
+    experiment: renderExperiment, fleet: renderFleet, capacity: renderCapacity,
+  };
+
+  // Navigation: a new view. The old content keeps its height while the new
+  // one loads, so the page does not collapse and jump.
   function render() {
     route = parseHash();
     renderSeq += 1;
     live.circuit = null;
     live.onJob = null;
     live.refresh = null;
+    refreshState.lastHtml = null;
     const top = route.view === "circuit" ? "circuits" : route.view === "experiment" ? "experiments" : route.view;
     for (const a of document.querySelectorAll(".main-tabs a")) {
       if (a.dataset.view === top) a.setAttribute("aria-current", "page");
       else a.removeAttribute("aria-current");
     }
+    holdHeight(view);
     fill(view, pendingNote("Loading…"));
     view.setAttribute("aria-busy", "true");
     const seq = renderSeq;
-    const done = () => { if (seq === renderSeq) view.setAttribute("aria-busy", "false"); };
-    const fns = { circuits: renderCircuits, circuit: renderCircuit, experiments: renderExperiments, experiment: renderExperiment, fleet: renderFleet, capacity: renderCapacity };
-    Promise.resolve(fns[route.view](seq)).catch((e) => {
+    Promise.resolve(VIEWS[route.view](seq, view)).then(() => {
+      if (seq === renderSeq && live.refresh) {
+        refreshState.lastHtml = view.innerHTML;
+        markUpdated();
+      }
+    }).catch((e) => {
       if (seq === renderSeq) fill(view, errorBlock(e));
-    }).finally(done);
+    }).finally(() => {
+      if (seq === renderSeq) {
+        view.setAttribute("aria-busy", "false");
+        releaseHeight(view);
+      }
+    });
   }
+
+  // ------------------------------------------------- stable live refresh
+  // A background update builds the view off-screen and swaps it in only when
+  // it differs, keeping the reader's place: page and table scroll, open
+  // <details>, focus and caret. It waits while the reader is typing,
+  // choosing, dragging or selecting text, and runs at most every few seconds
+  // per view (a fleet sends an event for every heartbeat and demand report).
+  const MIN_REFRESH_MS = { circuits: 3000, experiments: 3000, fleet: 10000, capacity: 10000 };
+  const IDLE_BEFORE_REFRESH_MS = 6000;
+  const refreshState = { inFlight: false, again: false, last: 0, timer: null, dirty: false, lastHtml: null, activity: 0, pointerDown: false, feed: "" };
+
+  function holdHeight(el) { el.style.minHeight = el.offsetHeight + "px"; }
+  function releaseHeight(el) { requestAnimationFrame(() => { el.style.minHeight = ""; }); }
+
+  function userIsInteracting() {
+    if (refreshState.pointerDown) return true;
+    const sel = window.getSelection ? window.getSelection() : null;
+    if (sel && !sel.isCollapsed && sel.anchorNode && view.contains(sel.anchorNode)) return true;
+    const a = document.activeElement;
+    const editing = a && view.contains(a) && a.matches("input, select, textarea");
+    return Boolean(editing && Date.now() - refreshState.activity < IDLE_BEFORE_REFRESH_MS);
+  }
+
+  // Elements matched between the old and the new view by a stable key (the
+  // summary, caption or label text, then the order among equals).
+  function keyed(root, selector, keyOf) {
+    const seen = new Map();
+    return Array.from(root.querySelectorAll(selector)).map((el) => {
+      const k = keyOf(el);
+      const n = (seen.get(k) || 0) + 1;
+      seen.set(k, n);
+      return [k + "#" + n, el];
+    });
+  }
+  const detailsKey = (d) => { const s = d.querySelector("summary"); return s ? s.textContent.trim() : ""; };
+  const scrollerKey = (el) => {
+    const cap = el.querySelector("caption");
+    return el.getAttribute("aria-label") || (cap ? cap.textContent.trim() : "") || el.className;
+  };
+  const SCROLLERS = ".table-wrap, pre.code";
+
+  function snapshotUi(root) {
+    const a = document.activeElement;
+    let focus = null;
+    if (a && a.id && root.contains(a)) {
+      focus = { id: a.id };
+      try { focus.start = a.selectionStart; focus.end = a.selectionEnd; } catch (_) { /* not a text field */ }
+    }
+    return {
+      x: window.scrollX,
+      y: window.scrollY,
+      details: new Map(keyed(root, "details", detailsKey).map(([k, d]) => [k, d.open])),
+      scrollers: new Map(keyed(root, SCROLLERS, scrollerKey).map(([k, el]) => [k, [el.scrollTop, el.scrollLeft]])),
+      focus,
+    };
+  }
+
+  function restoreUi(root, ui) {
+    for (const [k, d] of keyed(root, "details", detailsKey)) if (ui.details.has(k)) d.open = ui.details.get(k);
+    for (const [k, el] of keyed(root, SCROLLERS, scrollerKey)) {
+      const pos = ui.scrollers.get(k);
+      if (pos) { el.scrollTop = pos[0]; el.scrollLeft = pos[1]; }
+    }
+    if (ui.focus) {
+      const el = document.getElementById(ui.focus.id);
+      if (el && root.contains(el)) {
+        el.focus({ preventScroll: true });
+        if (typeof ui.focus.start === "number") { try { el.setSelectionRange(ui.focus.start, ui.focus.end); } catch (_) { /* not a text field */ } }
+      }
+    }
+    window.scrollTo(ui.x, ui.y);
+  }
+
+  async function refresh(manual) {
+    if (!live.refresh || !VIEWS[route.view]) return;
+    if (refreshState.inFlight) { refreshState.again = true; return; }
+    if (!manual && userIsInteracting()) { scheduleRefresh(2000); return; }
+    refreshState.inFlight = true;
+    const seq = renderSeq;
+    const staging = document.createElement("div");
+    try {
+      await VIEWS[route.view](seq, staging);
+      if (seq !== renderSeq) return;
+      if (!manual && userIsInteracting()) { refreshState.again = true; return; }
+      const html = staging.innerHTML;
+      if (html !== refreshState.lastHtml) {
+        const ui = snapshotUi(view);
+        holdHeight(view);
+        view.replaceChildren(...staging.childNodes);
+        restoreUi(view, ui);
+        releaseHeight(view);
+        refreshState.lastHtml = html;
+      }
+      markUpdated();
+    } catch (e) {
+      if (seq === renderSeq) {
+        const msg = e instanceof HttpError ? e.status + ": " + e.message : String(e && e.message ? e.message : e);
+        setStatus("live-status", "Update failed (" + msg + "), showing the last data", "warn");
+      }
+    } finally {
+      refreshState.inFlight = false;
+      refreshState.last = Date.now();
+      if (refreshState.again) { refreshState.again = false; scheduleRefresh(2000); }
+    }
+  }
+
+  function scheduleRefresh(delay) {
+    if (!live.refresh) return;
+    if (document.hidden) { refreshState.dirty = true; return; }
+    if (refreshState.timer) return;
+    const gap = MIN_REFRESH_MS[route.view] || 5000;
+    const wait = Math.max(delay === undefined ? 1500 : delay, refreshState.last + gap - Date.now());
+    refreshState.timer = setTimeout(() => { refreshState.timer = null; refresh(false); }, wait);
+  }
+
+  function markUpdated() {
+    const t = new Date().toISOString().slice(11, 19);
+    setStatus("live-status", (refreshState.feed || "Live") + " · updated " + t + " UTC", refreshState.feed.startsWith("Polling") ? "warn" : "ok");
+  }
+
+  for (const type of ["keydown", "input", "change", "pointerdown", "wheel"]) {
+    view.addEventListener(type, () => { refreshState.activity = Date.now(); }, { passive: true });
+  }
+  view.addEventListener("pointerdown", () => { refreshState.pointerDown = true; });
+  window.addEventListener("pointerup", () => { refreshState.pointerDown = false; });
+  window.addEventListener("pointercancel", () => { refreshState.pointerDown = false; });
+  document.addEventListener("visibilitychange", () => {
+    if (!document.hidden && refreshState.dirty) { refreshState.dirty = false; scheduleRefresh(0); }
+  });
 
   // ---------------------------------------------------------------- circuits
   const listState = { substrate: "", layer: "", search: "" };
 
-  async function renderCircuits(seq) {
+  async function renderCircuits(seq, target) {
     const q = new URLSearchParams();
     if (listState.substrate) q.set("substrate", listState.substrate);
     if (listState.layer !== "") q.set("layer", listState.layer);
@@ -212,13 +358,13 @@
     setStatus("auth-status", "Access ok", "ok");
     const all = r.body;
     const hw = all.filter((c) => c.substrate === "fpaa_hardware").length;
-    const sub = h("select", { id: "f-sub", onchange: (e) => { listState.substrate = e.target.value; render(); } },
+    const sub = h("select", { id: "f-sub", onchange: (e) => { listState.substrate = e.target.value; refresh(true); } },
       h("option", { value: "" }, "All substrates"),
       h("option", { value: "fpaa_hardware" }, "FPAA hardware"),
       h("option", { value: "fpaa_simulated" }, "Simulated board"));
     sub.value = listState.substrate;
     const layer = h("input", { id: "f-layer", type: "number", min: "0", value: listState.layer, placeholder: "any" });
-    layer.addEventListener("change", (e) => { listState.layer = e.target.value.trim(); render(); });
+    layer.addEventListener("change", (e) => { listState.layer = e.target.value.trim(); refresh(true); });
     const search = h("input", { id: "f-search", type: "search", value: listState.search, placeholder: "title, id or demand" });
     search.addEventListener("input", (e) => { listState.search = e.target.value; drawRows(); });
     const tableHost = h("div");
@@ -237,9 +383,9 @@
       ], rows, "FPAA circuits") : h("p", { class: "muted" }, "No circuits match. Records appear here as orchestrators log them (index.jsonl tail and periodic rescan)."));
     }
     drawRows();
-    fill(view, 
+    fill(target, 
       h("div", { class: "section-head" }, h("h2", { class: "section-title" }, "Circuits"),
-        h("button", { class: "secondary", type: "button", onclick: render }, "Refresh")),
+        h("button", { class: "secondary", type: "button", onclick: () => refresh(true) }, "Refresh")),
       h("div", { class: "cards" },
         card("Circuits", String(all.length), "newest first"),
         card("FPAA hardware", String(hw), "measured on a chip"),
@@ -249,7 +395,7 @@
         h("label", { for: "f-layer" }, "Layer", layer),
         h("label", { for: "f-search" }, "Search", search)),
       tableHost);
-    live.refresh = () => render();
+    live.refresh = true;
   }
 
   const TABS = [
@@ -723,13 +869,13 @@
   }
 
   // ---------------------------------------------------------------- experiments
-  async function renderExperiments(seq) {
+  async function renderExperiments(seq, target) {
     const [r, cmp] = await Promise.all([api("/experiments"), api("/comparisons")]);
     if (seq !== renderSeq) return;
     setStatus("auth-status", "Access ok", "ok");
     const items = r.body;
-    fill(view, 
-      h("div", { class: "section-head" }, h("h2", { class: "section-title" }, "Experiments"), h("button", { class: "secondary", type: "button", onclick: render }, "Refresh")),
+    fill(target, 
+      h("div", { class: "section-head" }, h("h2", { class: "section-title" }, "Experiments"), h("button", { class: "secondary", type: "button", onclick: () => refresh(true) }, "Refresh")),
       items.length ? table([
         { label: "Name", render: (e) => h("a", { class: "row-link", href: "#/experiments/" + encodeURIComponent(e.name) }, e.name) },
         { label: "Kind", render: (e) => h("span", { class: "badge kind" }, e.kind) },
@@ -743,7 +889,7 @@
       ], items, "Experiments") : h("p", { class: "muted" }, "No experiments: set AMES_RESULTS_DIR to the directory of fpaa_orchestrator_loop --json outputs and decision logs."),
       h("h3", {}, "Same-seed comparisons"),
       cmp.body.length ? armTable(cmp.body) : h("p", { class: "muted" }, "No FPAA arm has a software arm with the same configuration yet."));
-    live.refresh = () => render();
+    live.refresh = true;
   }
 
   async function renderExperiment(seq) {
@@ -797,7 +943,7 @@
   }
 
   // ---------------------------------------------------------------- fleet
-  async function renderFleet(seq) {
+  async function renderFleet(seq, target) {
     const [b, c] = await Promise.all([api("/fpaa/boards"), api("/capacity")]);
     if (seq !== renderSeq) return;
     setStatus("auth-status", "Access ok", "ok");
@@ -807,7 +953,7 @@
     const leases = [];
     for (const bd of boards) for (const l of bd.leases) leases.push(Object.assign({ board_id: bd.board_id, board_live: bd.live }, l));
     const parts = [
-      h("div", { class: "section-head" }, h("h2", { class: "section-title" }, "Fleet"), h("button", { class: "secondary", type: "button", onclick: render }, "Refresh")),
+      h("div", { class: "section-head" }, h("h2", { class: "section-title" }, "Fleet"), h("button", { class: "secondary", type: "button", onclick: () => refresh(true) }, "Refresh")),
       h("div", { class: "cards" },
         card("Boards", b.body.live + " live", b.body.stale + " stale"),
         card("Slots", cap.slots.in_use + " / " + cap.slots.total, "in use / total (" + cap.slots.source + ")"),
@@ -870,8 +1016,8 @@
     }
     parts.push(h("h3", {}, "Migration to hardware, per kernel"), migrationTable(cap.migration));
     parts.push(h("h3", {}, "Recommendations"), recommendationList(cap.recommendations));
-    fill(view, ...parts);
-    live.refresh = () => render();
+    fill(target, ...parts);
+    live.refresh = true;
   }
 
   function progress(frac, label) {
@@ -899,14 +1045,14 @@
   }
 
   // ---------------------------------------------------------------- capacity
-  async function renderCapacity(seq) {
+  async function renderCapacity(seq, target) {
     const r = await api("/capacity");
     if (seq !== renderSeq) return;
     setStatus("auth-status", "Access ok", "ok");
     const c = r.body;
     const boms = Object.entries(c.bom_cost_gbp).map(([k, v]) => ({ circuit: k, gbp: v }));
-    fill(view, 
-      h("div", { class: "section-head" }, h("h2", { class: "section-title" }, "Capacity"), h("button", { class: "secondary", type: "button", onclick: render }, "Refresh")),
+    fill(target, 
+      h("div", { class: "section-head" }, h("h2", { class: "section-title" }, "Capacity"), h("button", { class: "secondary", type: "button", onclick: () => refresh(true) }, "Refresh")),
       h("div", { class: "cards" },
         card("Slots", c.slots.in_use + " / " + c.slots.total, "in use / total · source " + c.slots.source),
         card("Unmet demand", String(c.demand_unmet), "source " + c.demand_unmet_source),
@@ -938,23 +1084,19 @@
       h("h3", {}, "PCB bill-of-materials estimate per circuit"), table([{ label: "Circuit", key: "circuit" }, { label: "£ per board", key: "gbp", num: true, digits: 2 }], boms, "BOM cost"),
       c.notes.length ? h("ul", { class: "obs small" }, c.notes.map((n) => h("li", {}, n))) : null,
       h("details", {}, h("summary", {}, "Raw capacity JSON"), h("pre", { class: "code" }, JSON.stringify(c, null, 2))));
-    live.refresh = () => render();
+    live.refresh = true;
   }
 
   // ---------------------------------------------------------------- live feed
-  let refreshTimer = null;
-  function scheduleRefresh() {
-    if (refreshTimer || !live.refresh) return;
-    refreshTimer = setTimeout(() => { refreshTimer = null; if (live.refresh && !document.hidden) live.refresh(); }, 1500);
-  }
   function connect() {
     if (token || typeof EventSource === "undefined") {
-      setStatus("live-status", "Live feed off (token mode): refreshing every 30 s", "warn");
-      setInterval(() => { if (live.refresh && !document.hidden) live.refresh(); }, 30000);
+      refreshState.feed = "Polling every 30 s (token mode)";
+      setStatus("live-status", refreshState.feed, "warn");
+      setInterval(() => scheduleRefresh(0), 30000);
       return;
     }
     const es = new EventSource(API + "/events", { withCredentials: true });
-    es.addEventListener("hello", () => setStatus("live-status", "Live feed connected", "ok"));
+    es.addEventListener("hello", () => { refreshState.feed = "Live"; setStatus("live-status", "Live feed connected", "ok"); });
     es.addEventListener("circuit", () => { if (route.view === "circuits" || route.view === "capacity") scheduleRefresh(); });
     es.addEventListener("experiment", () => { if (route.view === "experiments") scheduleRefresh(); });
     es.addEventListener("fleet", () => { if (route.view === "fleet" || route.view === "capacity") scheduleRefresh(); });
@@ -964,7 +1106,7 @@
         if (d.circuit === live.circuit && live.onJob && (d.status === "ready" || d.status === "failed")) live.onJob();
       } catch (_) { /* ignore malformed events */ }
     });
-    es.onerror = () => setStatus("live-status", "Live feed reconnecting", "warn");
+    es.onerror = () => { refreshState.feed = "Live feed reconnecting"; setStatus("live-status", "Live feed reconnecting", "warn"); };
   }
 
   // ---------------------------------------------------------------- start
