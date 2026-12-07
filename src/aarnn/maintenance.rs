@@ -1,0 +1,811 @@
+// SPDX-FileCopyrightText: masterkiga
+// SPDX-License-Identifier: MIT
+//
+// Licensed under the MIT License. See LICENSE in the project root.
+//! Row-parallel kernels for the dense per-matrix passes of a step.
+//!
+//! Every pass here works one weight-matrix row (the synapses onto one cell)
+//! at a time, and a row is always processed by the same sequential code, so
+//! running rows on the Rayon pool never changes a result: there is no
+//! reduction across rows and no order-dependent floating-point sum.
+//!
+//! The slow homeostatic passes (row-sum synaptic scaling, the Dale pass)
+//! also come in an `_over(steps)` form that applies `steps` per-step
+//! applications at once with the same per-second effect:
+//!
+//! - synaptic scaling multiplies a row by a factor that depends only on the
+//!   row's summed magnitude, so `steps` applications are one multiplication
+//!   by the product of the per-step factors, found by iterating the scalar
+//!   row-sum recursion (exact up to rounding while no synapse is held at the
+//!   `w_max` bound);
+//! - the Dale pass is idempotent after one application when the strictness
+//!   is at least 0.5 (a wrong-signed synapse is flipped, or silenced at
+//!   exactly 0.5); a softer strictness relaxes a wrong sign geometrically,
+//!   which the closed form `1 - (1 - 2s)^steps` reproduces.
+//!
+//! Connection-presence counters are credited lazily through
+//! [`PresenceTrack`]: each row keeps the step it was credited up to and the
+//! presence of its synapses then (one bit each), so a flush credits the
+//! pending steps exactly, and a structural write flushes only the rows it
+//! touched.
+
+use ndarray::{Array1, Array2, ArrayView1, ArrayViewMut1, Axis, Zip, s};
+
+use super::plasticity::{PlasticityRule, SILENT_SYNAPSE_FLOOR, apply_weight_delta, weight_delta};
+
+/// Magnitude above which a stored weight counts as a present synapse
+/// (the connection-presence and synapse-count convention).
+pub const PRESENCE_EPSILON: f64 = 1.0e-8;
+
+/// Whether (and above which size) a dense matrix pass runs on Rayon.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RowParallelism {
+    pub enabled: bool,
+    /// Smallest `rows * cols` worth parallelising
+    /// (`NM_SIM_PAR_MATRIX_COLD`/`_HOT`).
+    pub min_cells: usize,
+}
+
+impl RowParallelism {
+    pub const SERIAL: Self = Self {
+        enabled: false,
+        min_cells: usize::MAX,
+    };
+
+    #[inline]
+    pub fn for_matrix<T>(self, mat: &Array2<T>) -> bool {
+        self.enabled && mat.nrows() > 1 && mat.len() >= self.min_cells
+    }
+}
+
+/// Apply `f(row_index, row)` to every row of `mat`, on the Rayon pool when
+/// `parallel` (and the `parallel` feature) is on.
+pub fn for_each_row_mut<F>(mat: &mut Array2<f64>, parallel: bool, f: F)
+where
+    F: Fn(usize, ArrayViewMut1<'_, f64>) + Sync + Send,
+{
+    #[cfg(feature = "parallel")]
+    if parallel {
+        use rayon::prelude::*;
+        mat.axis_iter_mut(Axis(0))
+            .into_par_iter()
+            .enumerate()
+            .for_each(|(j, row)| f(j, row));
+        return;
+    }
+    let _ = parallel;
+    for (j, row) in mat.axis_iter_mut(Axis(0)).enumerate() {
+        f(j, row);
+    }
+}
+
+/// [`for_each_row_mut`] that also returns one value per row, in row order.
+pub fn map_rows_mut<F, T>(mat: &mut Array2<f64>, parallel: bool, f: F) -> Vec<T>
+where
+    F: Fn(usize, ArrayViewMut1<'_, f64>) -> T + Sync + Send,
+    T: Send,
+{
+    #[cfg(feature = "parallel")]
+    if parallel {
+        use rayon::prelude::*;
+        return mat
+            .axis_iter_mut(Axis(0))
+            .into_par_iter()
+            .enumerate()
+            .map(|(j, row)| f(j, row))
+            .collect();
+    }
+    let _ = parallel;
+    mat.axis_iter_mut(Axis(0))
+        .enumerate()
+        .map(|(j, row)| f(j, row))
+        .collect()
+}
+
+/// Per-cell terms of one matrix's long-term plasticity update. Every rule
+/// reads a presynaptic value per column and a postsynaptic value per row,
+/// so the terms are gathered once per matrix instead of once per synapse.
+/// Missing entries read as zero, as before.
+#[derive(Clone, Debug, Default)]
+pub struct PlasticityTerms {
+    /// Presynaptic activity per column (spike flag or graded activity).
+    pub pre: Vec<f64>,
+    /// Presynaptic trace per column.
+    pub pre_trace: Vec<f64>,
+    /// Postsynaptic activity per row.
+    pub post: Vec<f64>,
+    /// Postsynaptic trace per row.
+    pub post_trace: Vec<f64>,
+    /// Rows (cells) that learn; `None` = every row.
+    pub row_learns: Option<Vec<bool>>,
+    /// Presynaptic columns whose synapses learn; `None` = every column.
+    pub col_learns: Option<Vec<bool>>,
+}
+
+/// Long-term plasticity applied in place to the existing synapses of one
+/// matrix: the result of building every proposal
+/// ([`WeightProposal`](super::plasticity::WeightProposal)) and committing
+/// it, without the proposal list. A zero weight is an absent synapse and is
+/// never touched; every other weight of a learning row and column gets
+/// `apply_weight_delta(w, weight_delta(..))`, including a zero delta (which
+/// still lifts a silenced synapse to the floor). A non-finite delta leaves
+/// its synapse unchanged (the commit used to reject the whole batch).
+/// Returns the number of synapses visited.
+pub fn apply_matrix_plasticity(
+    mat: &mut Array2<f64>,
+    terms: &PlasticityTerms,
+    rule: PlasticityRule,
+    eta: f64,
+    w_min: f64,
+    w_max: f64,
+    parallel: bool,
+) -> usize {
+    let cols = mat.ncols();
+    let at = |v: &[f64], i: usize| v.get(i).copied().unwrap_or(0.0);
+    let pre: Vec<f64> = (0..cols).map(|i| at(&terms.pre, i)).collect();
+    let pre_trace: Vec<f64> = (0..cols).map(|i| at(&terms.pre_trace, i)).collect();
+    let col_learns = terms.col_learns.as_deref();
+    let visited = map_rows_mut(mat, parallel, |row, mut weights| {
+        if terms
+            .row_learns
+            .as_deref()
+            .is_some_and(|learns| !learns.get(row).copied().unwrap_or(false))
+        {
+            return 0usize;
+        }
+        let post = at(&terms.post, row);
+        let post_trace = at(&terms.post_trace, row);
+        let mut visited = 0usize;
+        for (col, w) in weights.iter_mut().enumerate() {
+            let current = *w;
+            if current == 0.0
+                || col_learns.is_some_and(|learns| !learns.get(col).copied().unwrap_or(false))
+            {
+                continue;
+            }
+            visited += 1;
+            let delta = weight_delta(
+                rule,
+                eta,
+                pre[col],
+                post,
+                pre_trace[col],
+                post_trace,
+                current,
+            );
+            if current.is_finite() && delta.is_finite() {
+                *w = apply_weight_delta(current, delta, w_min, w_max);
+            }
+        }
+        visited
+    });
+    visited.into_iter().sum()
+}
+
+/// One row of per-cell multiplicative homeostatic scaling (see
+/// [`super::plasticity::homeostatic_scale_rows`]); returns the row's summed
+/// magnitude before and after.
+#[inline]
+pub fn homeostatic_scale_row(
+    mut row: ArrayViewMut1<'_, f64>,
+    rate_error: f64,
+    k: f64,
+    w_max: f64,
+) -> (f64, f64) {
+    let e = rate_error.clamp(-1.0, 1.0);
+    let up = (k * e).exp();
+    let down = (-k * e).exp();
+    let mut before = 0.0;
+    let mut after = 0.0;
+    for w in row.iter_mut() {
+        if *w == 0.0 {
+            continue;
+        }
+        let magnitude = w.abs();
+        let scaled = magnitude * if *w > 0.0 { up } else { down };
+        let hi = w_max.abs().max(magnitude);
+        *w = scaled.clamp(SILENT_SYNAPSE_FLOOR.min(hi), hi).copysign(*w);
+        before += magnitude;
+        after += w.abs();
+    }
+    (before, after)
+}
+
+/// Row-parallel [`super::plasticity::homeostatic_scale_rows_tracked`]:
+/// identical weights and per-row totals.
+pub fn homeostatic_scale_rows_tracked_par(
+    mat: &mut Array2<f64>,
+    rate_error: &[f64],
+    k: f64,
+    w_max: f64,
+    totals: Option<&mut [(f64, f64)]>,
+    parallel: bool,
+) {
+    if k <= 0.0 || mat.is_empty() {
+        return;
+    }
+    let sums = map_rows_mut(mat, parallel, |j, row| match rate_error.get(j) {
+        Some(e) if e.is_finite() && *e != 0.0 => Some(homeostatic_scale_row(row, *e, k, w_max)),
+        _ => None,
+    });
+    if let Some(t) = totals {
+        for (j, s) in sums.into_iter().enumerate() {
+            if let (Some((before, after)), Some(t)) = (s, t.get_mut(j)) {
+                t.0 += before;
+                t.1 += after;
+            }
+        }
+    }
+}
+
+/// Product of the per-step factors of `steps` row-sum scaling steps that
+/// start from summed magnitude `sum_abs` and move it toward `desired`
+/// (target x budget) with `strength` per step, each step's ratio clamped to
+/// `[0.25, 4]` as in a single step. One step returns exactly the
+/// single-step factor.
+pub fn row_scaling_factor_over(sum_abs: f64, desired: f64, strength: f64, steps: u32) -> f64 {
+    let mut sum = sum_abs;
+    let mut factor = 1.0f64;
+    for _ in 0..steps.max(1) {
+        if sum <= 1.0e-9 {
+            break;
+        }
+        let ratio = (desired / sum).clamp(0.25, 4.0);
+        let scale = 1.0 + strength * (ratio - 1.0);
+        factor *= scale;
+        sum *= scale;
+    }
+    factor
+}
+
+/// Row-sum synaptic scaling toward a per-cell target, `steps` per-step
+/// applications at once (see [`super::plasticity::apply_budgeted_synaptic_scaling_rows`],
+/// which is `steps = 1`). Rows where `row_owned` is false are left alone.
+#[allow(clippy::too_many_arguments)]
+pub fn apply_budgeted_synaptic_scaling_rows_over(
+    mat: &mut Array2<f64>,
+    strength: f64,
+    target: f64,
+    budgets: Option<&[f64]>,
+    w_max: Option<f64>,
+    steps: u32,
+    parallel: bool,
+) {
+    if strength <= 0.0 || target <= 0.0 || mat.is_empty() {
+        return;
+    }
+    for_each_row_mut(mat, parallel, |j, mut row| {
+        let sum_abs = row.iter().map(|w| w.abs()).sum::<f64>();
+        if sum_abs <= 1.0e-9 {
+            return;
+        }
+        let budget = budgets
+            .and_then(|b| b.get(j))
+            .copied()
+            .filter(|b| b.is_finite() && *b > 0.0)
+            .unwrap_or(1.0);
+        let scale = row_scaling_factor_over(sum_abs, target * budget, strength, steps);
+        match w_max {
+            Some(cap) if scale > 1.0 => {
+                for w in row.iter_mut() {
+                    let magnitude = w.abs();
+                    let hi = cap.abs().max(magnitude);
+                    *w = (magnitude * scale).min(hi).copysign(*w);
+                }
+            }
+            _ => {
+                for w in row.iter_mut() {
+                    *w *= scale;
+                }
+            }
+        }
+    });
+}
+
+/// Strictness of one Dale blend equivalent to `steps` blends of
+/// `strictness`.
+pub fn dale_strictness_over(strictness: f64, steps: u32) -> f64 {
+    let s = strictness.clamp(0.0, 1.0);
+    if steps <= 1 || s >= 0.5 {
+        return s;
+    }
+    0.5 * (1.0 - (1.0 - 2.0 * s).powi(steps.min(i32::MAX as u32) as i32))
+}
+
+/// One row of the masked Dale blend.
+#[inline]
+pub fn dale_blend_row(
+    mut row: ArrayViewMut1<'_, f64>,
+    inhibitory_mask: &[bool],
+    strictness: f64,
+    max_abs_w: f64,
+) {
+    for (i, w) in row.iter_mut().enumerate() {
+        let v = *w;
+        let inhibitory = inhibitory_mask.get(i).copied().unwrap_or(false);
+        let target = if inhibitory { -v.abs() } else { v.abs() };
+        let blended = v + strictness * (target - v);
+        *w = blended.clamp(-max_abs_w, max_abs_w);
+    }
+}
+
+/// Row-parallel [`super::plasticity::enforce_dale_matrix_cols_with_mask`].
+pub fn enforce_dale_cols_with_mask_par(
+    mat: &mut Array2<f64>,
+    inhibitory_mask: &[bool],
+    strictness: f64,
+    max_abs_w: f64,
+    parallel: bool,
+) {
+    if strictness <= 0.0 || mat.is_empty() {
+        return;
+    }
+    for_each_row_mut(mat, parallel, |_, row| {
+        dale_blend_row(row, inhibitory_mask, strictness, max_abs_w)
+    });
+}
+
+/// Lazily credited connection presence of one weight matrix.
+///
+/// The presence counters count, per synapse, the steps that ended with the
+/// synapse present. Instead of scanning the matrix every step, each row
+/// keeps the presence clock it has been credited up to and the presence of
+/// its synapses at that flush (one bit per synapse). Every step between two
+/// flushes of a row ended with the presence of the earlier flush, because
+/// only flagged structural writes can create or remove a synapse and those
+/// flush the rows they touch at the end of their step; so a flush credits
+/// `(pending - 1) * was + is` to each synapse, which is the per-step scan's
+/// count exactly.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PresenceTrack {
+    cols: usize,
+    words: Array2<u64>,
+    credited: Array1<u64>,
+}
+
+impl Default for PresenceTrack {
+    fn default() -> Self {
+        Self {
+            cols: 0,
+            words: Array2::zeros((0, 0)),
+            credited: Array1::zeros(0),
+        }
+    }
+}
+
+impl PresenceTrack {
+    /// A track credited up to `clock` with the current presence of `weights`.
+    pub fn from_weights(weights: &Array2<f64>, clock: u64) -> Self {
+        let cols = weights.ncols();
+        let mut words = Array2::<u64>::zeros((weights.nrows(), cols.div_ceil(64)));
+        Zip::from(words.rows_mut())
+            .and(weights.rows())
+            .for_each(|mut bits, w| set_row_bits(&mut bits, w));
+        Self {
+            cols,
+            words,
+            credited: Array1::from_elem(weights.nrows(), clock),
+        }
+    }
+
+    pub fn dim(&self) -> (usize, usize) {
+        (self.words.nrows(), self.cols)
+    }
+
+    /// Presence of a synapse at its row's last flush.
+    #[inline]
+    pub fn was_present(&self, row: usize, col: usize) -> bool {
+        row < self.words.nrows()
+            && col < self.cols
+            && (self.words[(row, col / 64)] >> (col % 64)) & 1 == 1
+    }
+
+    /// Steps not yet credited to `row` at presence clock `clock`.
+    #[inline]
+    pub fn pending(&self, row: usize, clock: u64) -> u32 {
+        self.credited.get(row).map_or(0, |&c| {
+            u32::try_from(clock.saturating_sub(c)).unwrap_or(u32::MAX)
+        })
+    }
+
+    /// Counter value a flush at `clock` would leave (readers between
+    /// flushes).
+    #[inline]
+    pub fn effective(&self, stored: u32, row: usize, col: usize, present: bool, clock: u64) -> u32 {
+        effective_presence(
+            stored,
+            self.was_present(row, col),
+            present,
+            self.pending(row, clock),
+        )
+    }
+
+    /// Follow a resize of the matrix to `dim`, keeping the overlapping rows
+    /// and columns as `sync_presence_sizes` does for the counters. A new row
+    /// or column is a new cell, credited up to the previous step with no
+    /// synapses.
+    pub fn resize(&mut self, dim: (usize, usize), clock: u64) {
+        if self.dim() == dim {
+            return;
+        }
+        let (rows, cols) = dim;
+        let mut next = Array2::<u64>::zeros((rows, cols.div_ceil(64)));
+        let keep_rows = rows.min(self.words.nrows());
+        let keep_cols = cols.min(self.cols);
+        for j in 0..keep_rows {
+            for i in 0..keep_cols {
+                if (self.words[(j, i / 64)] >> (i % 64)) & 1 == 1 {
+                    next[(j, i / 64)] |= 1u64 << (i % 64);
+                }
+            }
+        }
+        let born = clock.saturating_sub(1);
+        let credited = Array1::from_shape_fn(rows, |j| {
+            if j < keep_rows {
+                self.credited[j]
+            } else {
+                born
+            }
+        });
+        self.cols = cols;
+        self.words = next;
+        self.credited = credited;
+    }
+
+    /// Credit every pending step of `rows` (all rows when `None`) up to
+    /// `clock`. Only the cells shared by the weights and counters are
+    /// counted, as the per-step scan did.
+    pub fn flush(
+        &mut self,
+        weights: &Array2<f64>,
+        counters: &mut Array2<u32>,
+        clock: u64,
+        rows: Option<&[usize]>,
+        parallel: bool,
+    ) {
+        self.resize(weights.dim(), clock);
+        let n_rows = weights.nrows().min(counters.nrows());
+        let n_cols = weights.ncols().min(counters.ncols());
+        let credit = |mut counts: ArrayViewMut1<'_, u32>,
+                      mut row_bits: ArrayViewMut1<'_, u64>,
+                      row_w: ArrayView1<'_, f64>,
+                      credited: &mut u64| {
+            let pending = u32::try_from(clock.saturating_sub(*credited)).unwrap_or(u32::MAX);
+            if pending == 0 {
+                return;
+            }
+            let earlier = pending - 1;
+            for (i, (&w, count)) in row_w.iter().zip(counts.iter_mut()).enumerate() {
+                let word = &mut row_bits[i / 64];
+                let mask = 1u64 << (i % 64);
+                let was = *word & mask != 0;
+                let is = w.abs() > PRESENCE_EPSILON;
+                let add = if was { earlier } else { 0 } + u32::from(is);
+                if add != 0 {
+                    *count = count.saturating_add(add);
+                }
+                if was != is {
+                    *word ^= mask;
+                }
+            }
+            *credited = clock;
+        };
+        match rows {
+            Some(rows) => {
+                for &j in rows {
+                    if j >= n_rows {
+                        continue;
+                    }
+                    credit(
+                        counters.slice_mut(s![j, ..n_cols]),
+                        self.words.row_mut(j),
+                        weights.slice(s![j, ..n_cols]),
+                        &mut self.credited[j],
+                    );
+                }
+            }
+            None => {
+                let w = weights.slice(s![..n_rows, ..n_cols]);
+                let mut c = counters.slice_mut(s![..n_rows, ..n_cols]);
+                let mut b = self.words.slice_mut(s![..n_rows, ..]);
+                let mut credited = self.credited.slice_mut(s![..n_rows]);
+                let zip = Zip::from(c.rows_mut())
+                    .and(b.rows_mut())
+                    .and(w.rows())
+                    .and(&mut credited);
+                #[cfg(feature = "parallel")]
+                if parallel {
+                    zip.par_for_each(|c, b, w, cr| credit(c, b, w, cr));
+                    return;
+                }
+                let _ = parallel;
+                zip.for_each(|c, b, w, cr| credit(c, b, w, cr));
+            }
+        }
+    }
+}
+
+fn set_row_bits(bits: &mut ArrayViewMut1<'_, u64>, weights: ArrayView1<'_, f64>) {
+    bits.fill(0);
+    for (i, &w) in weights.iter().enumerate() {
+        if w.abs() > PRESENCE_EPSILON {
+            bits[i / 64] |= 1u64 << (i % 64);
+        }
+    }
+}
+
+/// Counter value after crediting `pending` steps: `(pending - 1) * was +
+/// is` (see [`PresenceTrack`]).
+#[inline]
+pub fn effective_presence(stored: u32, bit_was: bool, present_now: bool, pending: u32) -> u32 {
+    if pending == 0 {
+        return stored;
+    }
+    let add = if bit_was { pending - 1 } else { 0 } + u32::from(present_now);
+    stored.saturating_add(add)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::aarnn::plasticity::{
+        WeightProposal, apply_budgeted_synaptic_scaling_rows, commit_weight_proposals,
+        enforce_dale_matrix_cols_with_mask, homeostatic_scale_rows_tracked,
+    };
+
+    /// Deterministic pseudo-random sparse signed matrix.
+    fn matrix(rows: usize, cols: usize, density: f64, seed: u64) -> Array2<f64> {
+        let mut x = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+        let mut next = || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            (x >> 11) as f64 / (1u64 << 53) as f64
+        };
+        Array2::from_shape_fn((rows, cols), |_| {
+            if next() < density {
+                let m = 1.0e-7 + next() * 1.2;
+                if next() < 0.25 { -m } else { m }
+            } else {
+                0.0
+            }
+        })
+    }
+
+    fn bits_equal(a: &Array2<f64>, b: &Array2<f64>) -> bool {
+        a.dim() == b.dim()
+            && a.iter()
+                .zip(b.iter())
+                .all(|(x, y)| x.to_bits() == y.to_bits())
+    }
+
+    #[test]
+    fn in_place_plasticity_equals_proposal_commit() {
+        let base = matrix(37, 53, 0.3, 7);
+        let terms = PlasticityTerms {
+            pre: (0..53).map(|i| f64::from(i % 3 == 0)).collect(),
+            pre_trace: (0..53).map(|i| (i as f64 * 0.37).sin().abs()).collect(),
+            post: (0..37).map(|j| f64::from(j % 4 == 1)).collect(),
+            post_trace: (0..37).map(|j| (j as f64 * 0.11).cos().abs()).collect(),
+            row_learns: Some((0..37).map(|j| j % 5 != 2).collect()),
+            col_learns: Some((0..53).map(|i| i % 7 != 3).collect()),
+        };
+        for rule in [
+            PlasticityRule::Stdp,
+            PlasticityRule::Hebb,
+            PlasticityRule::Oja,
+        ] {
+            for (w_min, w_max) in [(0.0, 1.0), (0.05, 0.8), (-1.0, 1.0)] {
+                let mut proposals = Vec::new();
+                for ((row, col), &w) in base.indexed_iter() {
+                    let learns = terms.row_learns.as_ref().unwrap()[row]
+                        && terms.col_learns.as_ref().unwrap()[col];
+                    if w == 0.0 || !learns {
+                        continue;
+                    }
+                    let d = weight_delta(
+                        rule,
+                        0.05,
+                        terms.pre[col],
+                        terms.post[row],
+                        terms.pre_trace[col],
+                        terms.post_trace[row],
+                        w,
+                    );
+                    proposals.push(WeightProposal::new(row, col, w, d));
+                }
+                let mut reference = base.clone();
+                commit_weight_proposals(&mut reference, &proposals, w_min, w_max).unwrap();
+                for parallel in [false, true] {
+                    let mut fast = base.clone();
+                    let visited = apply_matrix_plasticity(
+                        &mut fast, &terms, rule, 0.05, w_min, w_max, parallel,
+                    );
+                    assert_eq!(visited, proposals.len());
+                    assert!(bits_equal(&fast, &reference), "{rule:?} {w_min} {w_max}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn parallel_homeostat_rows_match_reference() {
+        let base = matrix(41, 29, 0.4, 3);
+        let err: Vec<f64> = (0..41).map(|j| ((j as f64) * 0.3).sin()).collect();
+        let mut reference = base.clone();
+        let mut t_ref = vec![(0.0, 0.0); 41];
+        homeostatic_scale_rows_tracked(&mut reference, &err, 0.2, 0.9, Some(&mut t_ref));
+        let mut fast = base.clone();
+        let mut t_fast = vec![(0.0, 0.0); 41];
+        homeostatic_scale_rows_tracked_par(&mut fast, &err, 0.2, 0.9, Some(&mut t_fast), true);
+        assert!(bits_equal(&fast, &reference));
+        assert_eq!(t_ref, t_fast);
+    }
+
+    #[test]
+    fn one_step_scaling_and_dale_match_reference() {
+        let base = matrix(23, 31, 0.5, 11);
+        let budgets: Vec<f64> = (0..23).map(|j| 0.5 + j as f64 * 0.1).collect();
+        for w_max in [None, Some(0.7)] {
+            let mut reference = base.clone();
+            apply_budgeted_synaptic_scaling_rows(&mut reference, 0.02, 1.0, Some(&budgets), w_max);
+            for parallel in [false, true] {
+                let mut fast = base.clone();
+                apply_budgeted_synaptic_scaling_rows_over(
+                    &mut fast,
+                    0.02,
+                    1.0,
+                    Some(&budgets),
+                    w_max,
+                    1,
+                    parallel,
+                );
+                assert!(bits_equal(&fast, &reference));
+            }
+        }
+        let mask: Vec<bool> = (0..31).map(|i| i % 5 == 0).collect();
+        let mut reference = base.clone();
+        enforce_dale_matrix_cols_with_mask(&mut reference, &mask, 0.75, 1.0);
+        let mut fast = base.clone();
+        enforce_dale_cols_with_mask_par(&mut fast, &mask, 0.75, 1.0, true);
+        assert!(bits_equal(&fast, &reference));
+    }
+
+    /// K amortised scaling steps equal K per-step applications (relative
+    /// 1e-12) while no synapse sits at the `w_max` bound.
+    #[test]
+    fn amortised_scaling_equals_per_step_scaling() {
+        let base = matrix(19, 40, 0.5, 5).mapv(|w| w * 0.1);
+        let budgets: Vec<f64> = (0..19).map(|j| 0.6 + j as f64 * 0.05).collect();
+        for steps in [1u32, 7, 20, 100] {
+            for (strength, target) in [(0.02, 1.0), (0.3, 0.2), (0.02, 40.0)] {
+                let mut per_step = base.clone();
+                for _ in 0..steps {
+                    apply_budgeted_synaptic_scaling_rows(
+                        &mut per_step,
+                        strength,
+                        target,
+                        Some(&budgets),
+                        None,
+                    );
+                }
+                let mut amortised = base.clone();
+                apply_budgeted_synaptic_scaling_rows_over(
+                    &mut amortised,
+                    strength,
+                    target,
+                    Some(&budgets),
+                    None,
+                    steps,
+                    true,
+                );
+                for (a, b) in amortised.iter().zip(per_step.iter()) {
+                    assert!(
+                        (a - b).abs() <= 1.0e-12 * b.abs().max(1.0e-300),
+                        "steps={steps} s={strength} t={target}: {a} vs {b}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// K amortised Dale blends equal K per-step blends (exactly for
+    /// strictness >= 0.5; for softer ones within 1e-12 of each synapse's
+    /// starting magnitude).
+    #[test]
+    fn amortised_dale_equals_per_step_dale() {
+        let base = matrix(17, 33, 0.6, 9).mapv(|w| w * 0.8);
+        let mask: Vec<bool> = (0..33).map(|i| i % 4 == 1).collect();
+        for strictness in [0.1, 0.3, 0.5, 0.75, 1.0] {
+            for steps in [1u32, 2, 20] {
+                let mut per_step = base.clone();
+                for _ in 0..steps {
+                    enforce_dale_matrix_cols_with_mask(&mut per_step, &mask, strictness, 1.0);
+                }
+                let mut amortised = base.clone();
+                enforce_dale_cols_with_mask_par(
+                    &mut amortised,
+                    &mask,
+                    dale_strictness_over(strictness, steps),
+                    1.0,
+                    true,
+                );
+                for ((a, b), w0) in amortised.iter().zip(per_step.iter()).zip(base.iter()) {
+                    if strictness >= 0.5 {
+                        assert_eq!(a.to_bits(), b.to_bits(), "s={strictness} k={steps}");
+                    } else {
+                        // A soft blend relaxes a wrong sign geometrically;
+                        // the closed form's error is relative to the
+                        // synapse's starting magnitude.
+                        assert!(
+                            (a - b).abs() <= 1.0e-12 * w0.abs(),
+                            "s={strictness} k={steps}: {a} vs {b}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// Lazily credited presence equals a full scan after every step, also
+    /// across steps that create and remove synapses (flushing only the
+    /// touched rows) and resize the matrix.
+    #[test]
+    fn lazy_presence_equals_per_step_scan() {
+        let mut w = matrix(12, 20, 0.3, 21);
+        let mut reference = Array2::<u32>::zeros(w.dim());
+        let mut lazy = Array2::<u32>::zeros(w.dim());
+        let mut clock = 0u64;
+        let mut track = PresenceTrack::from_weights(&w, clock);
+        let mut x = 99u64;
+        for step in 0..400usize {
+            clock += 1;
+            // Structural events on some steps: add/remove a synapse (a
+            // row-local write) or grow the matrix (a full flush).
+            let toggle = step % 37 == 5 || step % 53 == 0;
+            let grow = step % 106 == 0;
+            let mut touched = Vec::new();
+            if toggle {
+                x = x.wrapping_mul(6364136223846793005).wrapping_add(1);
+                let (r, c) = (
+                    (x >> 33) as usize % w.nrows(),
+                    (x >> 17) as usize % w.ncols(),
+                );
+                w[(r, c)] = if w[(r, c)] == 0.0 { 0.4 } else { 0.0 };
+                touched.push(r);
+            }
+            if grow {
+                let (rows, cols) = (w.nrows() + 1, w.ncols() + 2);
+                let mut grown = Array2::<f64>::zeros((rows, cols));
+                grown.slice_mut(s![..w.nrows(), ..w.ncols()]).assign(&w);
+                grown[(rows - 1, 0)] = 0.2;
+                w = grown;
+                for counts in [&mut reference, &mut lazy] {
+                    let mut next = Array2::<u32>::zeros((rows, cols));
+                    next.slice_mut(s![..counts.nrows(), ..counts.ncols()])
+                        .assign(counts);
+                    *counts = next;
+                }
+            }
+            // End-of-step full scan.
+            for ((j, i), &v) in w.indexed_iter() {
+                if v.abs() > PRESENCE_EPSILON {
+                    reference[(j, i)] += 1;
+                }
+            }
+            if grow || step % 20 == 19 {
+                track.flush(&w, &mut lazy, clock, None, step % 2 == 0);
+            } else if !touched.is_empty() {
+                track.flush(&w, &mut lazy, clock, Some(&touched), false);
+            }
+            for ((j, i), &r) in reference.indexed_iter() {
+                let present = w[(j, i)].abs() > PRESENCE_EPSILON;
+                assert_eq!(
+                    track.effective(lazy[(j, i)], j, i, present, clock),
+                    r,
+                    "step {step} cell ({j},{i})"
+                );
+            }
+        }
+    }
+}

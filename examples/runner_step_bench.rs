@@ -47,6 +47,9 @@ struct Args {
     check_dale: bool,
     overrides: Vec<(String, serde_json::Value)>,
     report_every: usize,
+    /// Write the built network as a snapshot (before stepping) and exit, so
+    /// runs of different builds can start from the same weights.
+    write_snapshot: Option<PathBuf>,
 }
 
 fn parse_args() -> Result<Args, String> {
@@ -63,6 +66,7 @@ fn parse_args() -> Result<Args, String> {
         check_dale: false,
         overrides: Vec::new(),
         report_every: 0,
+        write_snapshot: None,
     };
     let mut it = std::env::args().skip(1);
     while let Some(arg) = it.next() {
@@ -92,6 +96,9 @@ fn parse_args() -> Result<Args, String> {
                 ));
             }
             "--state-out" => args.state_out = Some(PathBuf::from(value("--state-out")?)),
+            "--write-snapshot" => {
+                args.write_snapshot = Some(PathBuf::from(value("--write-snapshot")?))
+            }
             "--check-dale" => args.check_dale = true,
             "--report-every" => {
                 args.report_every = value("--report-every")?
@@ -109,7 +116,8 @@ fn parse_args() -> Result<Args, String> {
                 return Err("usage: (--snapshot <path> | --config <net.json> \
                      [--hidden-per-layer N]) [--steps N] [--warmup N] [--rate-hz R] \
                      [--seed S] [--layer-range a..b] [--state-out out.json] \
-                     [--check-dale] [--set key=json] [--report-every N]"
+                     [--check-dale] [--set key=json] [--report-every N] \
+                     [--write-snapshot out.json]"
                     .to_string());
             }
             other => return Err(format!("unknown argument: {other}")),
@@ -380,6 +388,12 @@ fn main() {
         }
     };
     let load_s = t_load.elapsed().as_secs_f64();
+    if let Some(path) = &args.write_snapshot {
+        let json = serde_json::to_string(&r.snapshot()).expect("serialise snapshot");
+        std::fs::write(path, json).expect("write snapshot");
+        eprintln!("[bench] wrote {}", path.display());
+        return;
+    }
     let channels = r.net.num_sensory_neurons;
     let layer_sizes: Vec<usize> = (0..r.net.num_hidden_layers)
         .map(|l| r.layer_size(l))
@@ -459,6 +473,7 @@ fn main() {
     rows.sort_by(|a, b| b.1.1.total_cmp(&a.1.1));
     for (name, (hits, total)) in rows {
         if *total <= 0.0 {
+            println!("count {name:<45} hits={hits}");
             continue;
         }
         println!(
