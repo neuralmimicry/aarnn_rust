@@ -562,7 +562,7 @@ struct Cli {
     orchestrator_addr: Option<String>,
 
     /// Bearer token for authenticated remote orchestrator gRPC control/status calls.
-    /// Falls back to NM_ORCHESTRATOR_BEARER_TOKEN when omitted.
+    /// Falls back to NM_ORCHESTRATOR_BEARER_TOKEN (else NM_MANAGEMENT_BEARER_TOKEN) when omitted.
     #[arg(long)]
     orchestrator_bearer_token: Option<String>,
 
@@ -1823,10 +1823,12 @@ fn handle_cluster_control(args: &Cli) -> anyhow::Result<()> {
         })?;
 
     let rt = tokio::runtime::Runtime::new()?;
+    // The same cluster bearer the distributed listener checks
+    // (NM_ORCHESTRATOR_BEARER_TOKEN, else NM_MANAGEMENT_BEARER_TOKEN).
     let bearer_token = args
         .orchestrator_bearer_token
         .clone()
-        .or_else(|| std::env::var("NM_ORCHESTRATOR_BEARER_TOKEN").ok())
+        .or_else(crate::cluster_auth::cluster_bearer_token)
         .map(|value| value.trim().to_owned())
         .filter(|value| !value.is_empty())
         .map(|value| {
@@ -5265,6 +5267,7 @@ async fn start_distributed(args: &Cli) -> anyhow::Result<crate::distributed::Dis
     ));
     match cluster_auth.mode() {
         crate::cluster_auth::ClusterAuthMode::InsecureTrustedNetwork
+        | crate::cluster_auth::ClusterAuthMode::BearerNotEnforced(_)
         | crate::cluster_auth::ClusterAuthMode::LoopbackOnly => {
             nm_err!("[warn] {}", cluster_auth.describe())
         }
@@ -5458,13 +5461,15 @@ async fn start_distributed(args: &Cli) -> anyhow::Result<crate::distributed::Dis
             resolved_advertise_addr(args).unwrap_or_else(|| args.grpc_addr.clone());
         let mut orchestrator_endpoints = configured_orchestrator_endpoints(args);
         let configured_endpoints = orchestrator_endpoints.clone();
+        // NM_INSECURE_TRUSTED_NETWORK does not widen a configured endpoint
+        // list (see `discovery_admissible`); only this explicit flag does.
         let accept_unlisted_discovery =
             std::env::var("NM_DISCOVERY_ACCEPT_UNLISTED").is_ok_and(|value| {
                 matches!(
                     value.trim().to_ascii_lowercase().as_str(),
                     "1" | "true" | "yes" | "on"
                 )
-            }) || crate::cluster_auth::insecure_trusted_network();
+            });
         let mut shutdown_rx_node = shutdown_rx.clone();
 
         tokio::spawn(async move {

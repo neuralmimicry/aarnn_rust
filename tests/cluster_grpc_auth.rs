@@ -217,3 +217,35 @@ async fn bare_service_accepted_unauthenticated_control_rpcs() {
         );
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rollout_mode_serves_callers_without_the_bearer() {
+    // Phase 1 of a rolling upgrade: NM_ORCHESTRATOR_BEARER_TOKEN and
+    // NM_INSECURE_TRUSTED_NETWORK=1 together. Processes that predate the
+    // bearer keep working (they send none) while upgraded ones attach it;
+    // removing the flag (phase 2) enforces it, as the first test shows.
+    let mut served = serve_orchestrator(ClusterAuthPolicy::from_parts(
+        false,
+        Some("cluster-token"),
+        true,
+    ))
+    .await;
+    for token in [None, Some("wrong-token"), Some("cluster-token")] {
+        served
+            .client
+            .get_system_status(with_bearer(StatusRequest {}, token))
+            .await
+            .unwrap_or_else(|status| panic!("status with {token:?}: {status}"));
+        let joined = served
+            .client
+            .join(with_bearer(join("worker-1"), token))
+            .await;
+        assert!(
+            joined
+                .as_ref()
+                .err()
+                .is_none_or(|status| status.code() != Code::Unauthenticated),
+            "rollout mode must not refuse a join with {token:?}: {joined:?}"
+        );
+    }
+}

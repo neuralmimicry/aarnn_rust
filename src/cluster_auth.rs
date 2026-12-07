@@ -20,15 +20,23 @@
 //!    `NM_GRPC_TLS_CA` configure a listener that requires a client
 //!    certificate signed by the CA, so the transport authenticates every
 //!    peer. The management and stable profiles use this.
-//! 2. **Shared bearer.** `NM_ORCHESTRATOR_BEARER_TOKEN` (or, failing that,
+//! 2. **Bearer not enforced (rollout).** Both the shared bearer below and
+//!    `NM_INSECURE_TRUSTED_NETWORK=1` are set. Every caller is served, as in
+//!    mode 4, while every client already attaches the bearer. A call without
+//!    a valid bearer is logged once per caller address and method, so an
+//!    operator can confirm that every process presents the bearer before
+//!    removing the flag. This is phase 1 of a rolling upgrade: processes
+//!    that predate this module do not attach the bearer, and a mixed
+//!    cluster must keep working until all of them are replaced.
+//! 3. **Shared bearer.** `NM_ORCHESTRATOR_BEARER_TOKEN` (or, failing that,
 //!    `NM_MANAGEMENT_BEARER_TOKEN`) is set. Every RPC must carry
 //!    `authorization: Bearer <token>`. Set the same value on the
 //!    orchestrator, every node and every web UI or client. The web UI, the
 //!    CLI, the runtime autoscaler and the sensory-ingress check already use
 //!    this variable; nodes attach it through [`attach_cluster_bearer`].
-//! 3. **Insecure trusted network.** `NM_INSECURE_TRUSTED_NETWORK=1` keeps the
+//! 4. **Insecure trusted network.** `NM_INSECURE_TRUSTED_NETWORK=1` keeps the
 //!    old open behaviour for an isolated lab network. Startup logs a warning.
-//! 4. **Loopback only (the default).** With none of the above, only callers
+//! 5. **Loopback only (the default).** With none of the above, only callers
 //!    on the same host (`127.0.0.0/8`, `::1`) are served. Single-host
 //!    development and the bundled run scripts keep working; a remote caller
 //!    gets `UNAUTHENTICATED` with a message naming the settings above.
@@ -92,6 +100,10 @@ fn normalise_token(raw: &str) -> Option<String> {
 /// The shared cluster bearer: `NM_ORCHESTRATOR_BEARER_TOKEN`, else
 /// `NM_MANAGEMENT_BEARER_TOKEN`, without any `Bearer ` prefix.
 pub fn cluster_bearer_token() -> Option<String> {
+    #[cfg(test)]
+    if let Some(token) = test_bearer::current() {
+        return token;
+    }
     [CLUSTER_BEARER_ENV, MANAGEMENT_BEARER_ENV]
         .into_iter()
         .filter_map(|name| std::env::var(name).ok())
@@ -101,6 +113,53 @@ pub fn cluster_bearer_token() -> Option<String> {
 /// Whether `NM_INSECURE_TRUSTED_NETWORK` is enabled.
 pub fn insecure_trusted_network() -> bool {
     env_flag(INSECURE_TRUSTED_NETWORK_ENV)
+}
+
+/// Unit-test stand-in for the bearer environment, so tests that exercise
+/// the real client paths against a bearer-protected listener never mutate
+/// the process environment. Attaching a bearer to a call against an
+/// unwrapped test server changes nothing, so other tests are unaffected.
+/// Only one test may hold an override at a time.
+#[cfg(test)]
+// The binary also compiles this module; only the library's tests use it.
+#[allow(dead_code)]
+pub(crate) mod test_bearer {
+    use std::sync::RwLock;
+
+    static OVERRIDE: RwLock<Option<Option<String>>> = RwLock::new(None);
+
+    /// `Some(token)` while a test overrides the bearer (`Some(None)` means
+    /// "no bearer", whatever the environment holds).
+    pub(crate) fn current() -> Option<Option<String>> {
+        OVERRIDE.read().map(|value| value.clone()).unwrap_or(None)
+    }
+
+    /// Overrides the client bearer until the guard is dropped.
+    pub(crate) fn set(token: Option<&str>) -> Guard {
+        if let Ok(mut value) = OVERRIDE.write() {
+            *value = Some(token.map(str::to_owned));
+        }
+        Guard
+    }
+
+    pub(crate) struct Guard;
+
+    impl Guard {
+        /// Replaces the overriding token.
+        pub(crate) fn replace(&self, token: Option<&str>) {
+            if let Ok(mut value) = OVERRIDE.write() {
+                *value = Some(token.map(str::to_owned));
+            }
+        }
+    }
+
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            if let Ok(mut value) = OVERRIDE.write() {
+                *value = None;
+            }
+        }
+    }
 }
 
 /// Adds `authorization: Bearer <cluster token>` to an outbound request when
@@ -135,6 +194,10 @@ pub enum ClusterAuthMode {
     /// The listener requires client certificates; the transport
     /// authenticates every peer.
     MutualTls,
+    /// A shared bearer is configured but `NM_INSECURE_TRUSTED_NETWORK=1`
+    /// keeps the listener open during a rolling upgrade: every caller is
+    /// served and calls without the bearer are logged.
+    BearerNotEnforced(String),
     /// Every call must present the shared bearer.
     SharedBearer(String),
     /// `NM_INSECURE_TRUSTED_NETWORK=1`: every caller is served.
@@ -148,6 +211,7 @@ impl std::fmt::Debug for ClusterAuthMode {
         // Never print the token.
         formatter.write_str(match self {
             Self::MutualTls => "MutualTls",
+            Self::BearerNotEnforced(_) => "BearerNotEnforced",
             Self::SharedBearer(_) => "SharedBearer",
             Self::InsecureTrustedNetwork => "InsecureTrustedNetwork",
             Self::LoopbackOnly => "LoopbackOnly",
@@ -155,10 +219,22 @@ impl std::fmt::Debug for ClusterAuthMode {
     }
 }
 
+/// Most distinct `(caller, method)` pairs a [`ClusterAuthPolicy`] logs in
+/// [`ClusterAuthMode::BearerNotEnforced`]; later ones are only counted.
+const UNAUTHENTICATED_LOG_LIMIT: usize = 256;
+
 /// Server-side authentication policy for `DistributedNeuromorphic`.
 #[derive(Clone, Debug)]
 pub struct ClusterAuthPolicy {
     mode: ClusterAuthMode,
+    /// Callers seen without a valid bearer while it is not enforced.
+    unauthenticated: Arc<std::sync::Mutex<UnauthenticatedCallers>>,
+}
+
+#[derive(Debug, Default)]
+struct UnauthenticatedCallers {
+    logged: std::collections::HashSet<(Option<IpAddr>, String)>,
+    calls: u64,
 }
 
 impl ClusterAuthPolicy {
@@ -173,18 +249,27 @@ impl ClusterAuthPolicy {
     }
 
     /// Builds a policy from explicit inputs, in precedence order: mutual
-    /// TLS, then a shared bearer, then the insecure flag, else loopback only.
+    /// TLS; a shared bearer, not enforced while the insecure flag is also
+    /// set (a rolling upgrade); the shared bearer alone; the insecure flag
+    /// alone; else loopback only.
     pub fn from_parts(mutual_tls: bool, bearer: Option<&str>, insecure: bool) -> Self {
         let mode = if mutual_tls {
             ClusterAuthMode::MutualTls
         } else if let Some(token) = bearer.and_then(normalise_token) {
-            ClusterAuthMode::SharedBearer(token)
+            if insecure {
+                ClusterAuthMode::BearerNotEnforced(token)
+            } else {
+                ClusterAuthMode::SharedBearer(token)
+            }
         } else if insecure {
             ClusterAuthMode::InsecureTrustedNetwork
         } else {
             ClusterAuthMode::LoopbackOnly
         };
-        Self { mode }
+        Self {
+            mode,
+            unauthenticated: Arc::default(),
+        }
     }
 
     pub fn mode(&self) -> &ClusterAuthMode {
@@ -196,6 +281,9 @@ impl ClusterAuthPolicy {
         match self.mode {
             ClusterAuthMode::MutualTls => {
                 "distributed gRPC: mutual TLS (client certificates signed by NM_GRPC_TLS_CA)"
+            }
+            ClusterAuthMode::BearerNotEnforced(_) => {
+                "distributed gRPC: WARNING cluster bearer configured but NOT enforced because NM_INSECURE_TRUSTED_NETWORK=1 (rolling upgrade); calls without it are served and logged once per caller and method; unset NM_INSECURE_TRUSTED_NETWORK to enforce it"
             }
             ClusterAuthMode::SharedBearer(_) => {
                 "distributed gRPC: shared bearer required on every call (NM_ORCHESTRATOR_BEARER_TOKEN)"
@@ -216,15 +304,11 @@ impl ClusterAuthPolicy {
         peer: Option<SocketAddr>,
     ) -> Result<(), Status> {
         match &self.mode {
-            ClusterAuthMode::MutualTls | ClusterAuthMode::InsecureTrustedNetwork => Ok(()),
+            ClusterAuthMode::MutualTls
+            | ClusterAuthMode::InsecureTrustedNetwork
+            | ClusterAuthMode::BearerNotEnforced(_) => Ok(()),
             ClusterAuthMode::SharedBearer(expected) => {
-                let supplied = authorization
-                    .and_then(|value| value.strip_prefix("Bearer "))
-                    .map(str::trim)
-                    .unwrap_or_default();
-                if !supplied.is_empty()
-                    && constant_time_eq(supplied.as_bytes(), expected.as_bytes())
-                {
+                if bearer_matches(authorization, expected) {
                     Ok(())
                 } else {
                     Err(Status::unauthenticated(
@@ -243,6 +327,43 @@ impl ClusterAuthPolicy {
             }
         }
     }
+
+    /// In [`ClusterAuthMode::BearerNotEnforced`], whether this call would
+    /// be refused once the bearer is enforced. Always false in other modes.
+    pub fn would_refuse_when_enforced(&self, authorization: Option<&str>) -> bool {
+        match &self.mode {
+            ClusterAuthMode::BearerNotEnforced(expected) => {
+                !bearer_matches(authorization, expected)
+            }
+            _ => false,
+        }
+    }
+
+    /// Records a call served without a valid bearer while it is not
+    /// enforced. Returns true when this `(caller, method)` pair is new and
+    /// should be logged; the first [`UNAUTHENTICATED_LOG_LIMIT`] pairs are
+    /// remembered, later ones only counted.
+    fn note_unauthenticated(&self, peer: Option<IpAddr>, method: &str) -> (bool, u64) {
+        let Ok(mut seen) = self.unauthenticated.lock() else {
+            return (false, 0);
+        };
+        seen.calls = seen.calls.saturating_add(1);
+        let calls = seen.calls;
+        let key = (peer, method.to_owned());
+        if seen.logged.len() >= UNAUTHENTICATED_LOG_LIMIT || seen.logged.contains(&key) {
+            return (false, calls);
+        }
+        seen.logged.insert(key);
+        (true, calls)
+    }
+}
+
+fn bearer_matches(authorization: Option<&str>, expected: &str) -> bool {
+    let supplied = authorization
+        .and_then(|value| value.strip_prefix("Bearer "))
+        .map(str::trim)
+        .unwrap_or_default();
+    !supplied.is_empty() && constant_time_eq(supplied.as_bytes(), expected.as_bytes())
 }
 
 fn is_loopback(ip: IpAddr) -> bool {
@@ -325,8 +446,21 @@ where
             .headers()
             .get(http::header::AUTHORIZATION)
             .and_then(|value| value.to_str().ok());
-        if let Err(status) = self.policy.authorize(authorization, peer_addr(&request)) {
+        let peer = peer_addr(&request);
+        if let Err(status) = self.policy.authorize(authorization, peer) {
             return Box::pin(async move { Ok(status.into_http()) });
+        }
+        if self.policy.would_refuse_when_enforced(authorization) {
+            let method = request.uri().path();
+            let peer_ip = peer.map(|peer| peer.ip());
+            if let (true, calls) = self.policy.note_unauthenticated(peer_ip, method) {
+                nm_err!(
+                    "[warn] distributed gRPC: {} from {} carried no valid cluster bearer; served only because NM_INSECURE_TRUSTED_NETWORK=1 and refused once it is removed ({} such call(s) so far)",
+                    method,
+                    peer_ip.map_or_else(|| "an unknown peer".to_owned(), |ip| ip.to_string()),
+                    calls
+                );
+            }
         }
         // `poll_ready` readied `self.inner`; hand that instance the call and
         // keep a fresh clone for the next one (the tower clone-swap rule).
@@ -514,8 +648,13 @@ mod tests {
             &ClusterAuthMode::MutualTls
         );
         assert_eq!(
-            ClusterAuthPolicy::from_parts(false, Some("Bearer t"), true).mode(),
+            ClusterAuthPolicy::from_parts(false, Some("Bearer t"), false).mode(),
             &ClusterAuthMode::SharedBearer("t".to_owned())
+        );
+        // Both set: the rolling-upgrade mode, which does not enforce.
+        assert_eq!(
+            ClusterAuthPolicy::from_parts(false, Some("Bearer t"), true).mode(),
+            &ClusterAuthMode::BearerNotEnforced("t".to_owned())
         );
         assert_eq!(
             ClusterAuthPolicy::from_parts(false, Some("  "), true).mode(),
@@ -525,11 +664,42 @@ mod tests {
             ClusterAuthPolicy::from_parts(false, None, false).mode(),
             &ClusterAuthMode::LoopbackOnly
         );
-        let debug = format!(
-            "{:?}",
-            ClusterAuthPolicy::from_parts(false, Some("s3cret"), false)
-        );
-        assert!(!debug.contains("s3cret"), "the token must never be printed");
+        for insecure in [false, true] {
+            let policy = ClusterAuthPolicy::from_parts(false, Some("s3cret"), insecure);
+            let debug = format!("{policy:?}");
+            assert!(!debug.contains("s3cret"), "the token must never be printed");
+            assert!(!policy.describe().contains("s3cret"));
+        }
+    }
+
+    #[test]
+    fn bearer_not_enforced_serves_everyone_and_counts_missing_bearers() {
+        let policy = ClusterAuthPolicy::from_parts(false, Some("cluster-token"), true);
+        let remote: SocketAddr = "10.0.0.7:41000".parse().unwrap();
+        for header in [None, Some("Bearer other"), Some("Bearer cluster-token")] {
+            assert!(policy.authorize(header, Some(remote)).is_ok());
+            assert!(policy.authorize(header, None).is_ok());
+        }
+        // Only calls that enforcement would refuse are reported.
+        assert!(policy.would_refuse_when_enforced(None));
+        assert!(policy.would_refuse_when_enforced(Some("Bearer other")));
+        assert!(!policy.would_refuse_when_enforced(Some("Bearer cluster-token")));
+        let enforced = ClusterAuthPolicy::from_parts(false, Some("cluster-token"), false);
+        assert!(!enforced.would_refuse_when_enforced(None));
+
+        // Each caller and method is logged once; every call is counted.
+        let ip = Some(remote.ip());
+        assert_eq!(policy.note_unauthenticated(ip, "/m/Join"), (true, 1));
+        assert_eq!(policy.note_unauthenticated(ip, "/m/Join"), (false, 2));
+        assert_eq!(policy.note_unauthenticated(ip, "/m/Heartbeat"), (true, 3));
+        assert_eq!(policy.note_unauthenticated(None, "/m/Join"), (true, 4));
+        // Clones share the record (tonic clones the service per connection).
+        assert_eq!(policy.clone().unauthenticated.lock().unwrap().calls, 4);
+        for index in 0..(UNAUTHENTICATED_LOG_LIMIT + 10) {
+            policy.note_unauthenticated(ip, &format!("/m/{index}"));
+        }
+        let seen = policy.unauthenticated.lock().unwrap();
+        assert_eq!(seen.logged.len(), UNAUTHENTICATED_LOG_LIMIT);
     }
 
     #[test]

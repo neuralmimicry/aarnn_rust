@@ -362,17 +362,33 @@ It picks one mode at startup and logs it:
 | Mode | When | Who is served |
 |---|---|---|
 | Mutual TLS | `NM_GRPC_TLS_CERT`, `NM_GRPC_TLS_KEY` and `NM_GRPC_TLS_CA` are set (management and stable profiles) | Peers presenting a client certificate signed by the CA |
+| Bearer not enforced (rollout) | The shared bearer below **and** `NM_INSECURE_TRUSTED_NETWORK=1` | Everyone; each caller and method that sends no valid bearer is logged once (`carried no valid cluster bearer`) |
 | Shared bearer | `NM_ORCHESTRATOR_BEARER_TOKEN` is set (else `NM_MANAGEMENT_BEARER_TOKEN`) | Calls carrying `authorization: Bearer <token>`, from any host, loopback included |
 | Insecure trusted network | `NM_INSECURE_TRUSTED_NETWORK=1` | Everyone (logged as a warning; isolated lab networks only) |
 | Loopback only (default) | None of the above | Same-host callers (`127.0.0.0/8`, `::1`); remote calls get `UNAUTHENTICATED` |
 
 The precedence is top to bottom. With the shared bearer, set the same value on
-the orchestrator, every node and every web UI or client:
-- Nodes attach it to `Join`, heartbeats, spikes, sensory frames, GA work and
-  snapshot transfers.
-- The web UI, the CLI (`--orchestrator-bearer-token`), the runtime autoscaler
-  and remote GA already send it.
-- The desktop UI sends the token typed into **Remote Orchestrators**.
+the orchestrator, every node and every web UI or client. Every client attaches
+it whenever it is set, in every mode:
+- Nodes attach it to `Join`, heartbeats, spikes (burst and persistent
+  streams), sensory frames, GA forwarding and snapshot transfers.
+- The web UI and control API, the CLI (`--orchestrator-bearer-token`, else
+  the variables above), the runtime autoscaler and remote GA send it.
+- The desktop UI sends the token typed into **Remote Orchestrators**, else
+  `NM_UI_REMOTE_ORCHESTRATOR_BEARER_TOKEN`.
+
+`CausalDataPlane`, `StableShardDataPlane` and `StableCheckpointTransfer` share
+the listener but are not wrapped; they are used by the live (mTLS) profile.
+
+**Rolling upgrade.** Processes that predate this change send no bearer, so
+enabling enforcement while any of them still runs cuts them off. Upgrade in
+two phases:
+1. Set the bearer **and** `NM_INSECURE_TRUSTED_NETWORK=1` everywhere, then
+   roll out the new binaries. Nothing is refused. Each listener logs every
+   caller and method that sent no valid bearer once.
+2. When every process runs the new binaries and the listeners log no
+   `carried no valid cluster bearer` warnings, remove
+   `NM_INSECURE_TRUSTED_NETWORK` everywhere. The bearer is then enforced.
 
 Single-host runs (`scripts/run_sim.sh`, the combo scripts, local `run_webot.sh`)
 use loopback addresses and need no setting. `run_webot.sh`'s multi-host remote
@@ -380,19 +396,20 @@ mode sets `NM_INSECURE_TRUSTED_NETWORK=1` for the processes it starts.
 `scripts/deploy_mixed_cluster.sh` creates an `aarnn-cluster-auth` Secret and
 gives the bearer to the orchestrator, the nodes and the web UI.
 
-**SwarmHPC (`continuum_tenant_aarnn`) before deploying an image with this
-change.** The ordinary profile (`continuum_tenant_aarnn_stable_migration_enable:
-false`) runs plaintext gRPC between pods and LAN hosts. Without a credential
-the orchestrator refuses every worker and the web UI, so set one of these
-first:
-- **Preferred.** Give `NM_ORCHESTRATOR_BEARER_TOKEN` the same value on the
-  orchestrator Deployment, the engine DaemonSet, the native nodes
-  (`aarnn_native_node`'s `aarnn-node.env`) and both web UIs. On spirit the web
-  UI already reads it from the `nm-webots-sensory-ingress` Secret
-  (`continuum_tenant_aarnn_web_ui_secret_env`). The orchestrator also needs it
-  for the existing sensory-ingress check.
-- **Stopgap.** Set `NM_INSECURE_TRUSTED_NETWORK=1` on the orchestrator and on
-  every engine and native node. This keeps today's open behaviour.
+**SwarmHPC (`continuum_tenant_aarnn`, `aarnn_native_node`).** The ordinary
+profile (`continuum_tenant_aarnn_stable_migration_enable: false`) runs plaintext
+gRPC between pods and LAN hosts. Without a credential an image with this change
+refuses every worker and the web UI, so SwarmHPC wires one bearer everywhere
+from the `nm-webots-sensory-ingress` Secret (`continuum_tenant_aarnn_cluster_bearer_*`
+in `group_vars/all.yml`): `secretKeyRef` on the orchestrator, engines, web UI
+and control API (with a `checksum/cluster-bearer` pod annotation so a rotation
+restarts them), and a root-only `NM_ORCHESTRATOR_BEARER_TOKEN` line in each
+native worker's `/etc/default/aarnn-node`. `continuum_tenant_aarnn_cluster_auth_enforce`
+selects the phase: `false` (default) also sets `NM_INSECURE_TRUSTED_NETWORK=1`
+everywhere (phase 1 above), `true` removes it (phase 2).
+`-e continuum_tenant_aarnn_cluster_bearer_rotate=true` generates a new bearer
+on the control host and patches the Secret; run the full site playbook after it
+so the native workers get the new value.
 
 The stable profile already uses mTLS, so it needs no change.
 
@@ -406,8 +423,11 @@ An orchestrator holding the bearer sends a signed beacon,
 `NEUROMORPHIC_ORCHESTRATOR_SIGNED:v1:<unix secs>:<hmac-sha256>:<addr>`,
 alongside the legacy one, which older workers still read. Signed beacons must
 name a concrete address, so set `NM_ADVERTISE_ADDR`. They are rejected more
-than 300 s from the receiver's clock. `NM_DISCOVERY_ACCEPT_UNLISTED=1` or
-`NM_INSECURE_TRUSTED_NETWORK=1` restores the permissive behaviour.
+than 300 s from the receiver's clock. `NM_DISCOVERY_ACCEPT_UNLISTED=1` admits
+any beacon. `NM_INSECURE_TRUSTED_NETWORK=1` lets a worker with no configured
+orchestrator accept unsigned beacons again; it never widens a configured
+endpoint list, so the rollout flag cannot move a production worker to a
+private test orchestrator on the same LAN.
 
 **Web UI with `--auth-mode none`.** Every caller gets `aarnn:control`, and
 the web UI warns at startup when it listens beyond loopback. The
