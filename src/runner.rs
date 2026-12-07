@@ -1652,6 +1652,11 @@ pub trait LayerFieldSource: Send + Sync {
         layer_spikes: &[u32],
         layer_cells: &[u32],
     );
+    /// A one-line account of what the source has done since the last call
+    /// (for logs), or `None` when it keeps none.
+    fn report(&mut self) -> Option<String> {
+        None
+    }
 }
 
 /// Interactive executor holding parameters, weights, membrane state, and
@@ -10688,6 +10693,12 @@ impl Runner {
     /// Whether an external field-event source is attached.
     pub fn has_layer_field_source(&self) -> bool {
         self.layer_field_source.is_some()
+    }
+
+    /// The attached source's report since the last call (see
+    /// [`LayerFieldSource::report`]).
+    pub fn layer_field_source_report(&mut self) -> Option<String> {
+        self.layer_field_source.as_mut()?.report()
     }
 
     /// Events from the attached source that were invalid or not applicable.

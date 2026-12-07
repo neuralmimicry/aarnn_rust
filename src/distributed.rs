@@ -4649,6 +4649,11 @@ pub struct ManagedNetwork {
 /// orchestrator to a network after an attach failed.
 const FPAA_ATTACH_RETRY: Duration = Duration::from_secs(60);
 
+/// How often a node logs each attached orchestrator's decision summary
+/// (`[fpaa] network <id> summary {...}`): rhythm source per layer, kernels
+/// in force, decisions per kind since the last line, runtime counters.
+const FPAA_REPORT_EVERY: Duration = Duration::from_secs(60);
+
 /// The FPAA orchestrator link of one managed network
 /// (`AARNN_FPAA_ORCHESTRATOR`; see `crate::fpaa_link`).
 #[derive(Debug, Default)]
@@ -4658,6 +4663,8 @@ struct FpaaLinkState {
     last_tick: Option<u64>,
     /// After a failed attach, no new attempt before this instant.
     retry_at: Option<std::time::Instant>,
+    /// When the attached orchestrator's next summary is logged.
+    report_at: Option<std::time::Instant>,
 }
 
 /// Adapter that binds one explicitly registered stable runtime to the
@@ -4807,7 +4814,9 @@ impl ManagedNetwork {
     /// - the timeline restarted (the tick went backwards): the orchestrator,
     ///   whose clock only moves forward, is dropped and a new one attached;
     /// - no link (a new runner): one is attached; after a failed attach the
-    ///   next attempt waits [`FPAA_ATTACH_RETRY`].
+    ///   next attempt waits [`FPAA_ATTACH_RETRY`];
+    /// - every [`FPAA_REPORT_EVERY`], and when a link is dropped, the
+    ///   orchestrator's decision summary is logged.
     fn ensure_fpaa_link(&mut self) {
         if !crate::fpaa_link::configured() {
             return;
@@ -4817,39 +4826,60 @@ impl ManagedNetwork {
 
     /// [`Self::ensure_fpaa_link`] once the environment asks for a link, with
     /// the clock and the attach step supplied (tests use their own).
+    /// Returns the summary lines it logged.
     fn ensure_fpaa_link_with(
         &mut self,
         now: std::time::Instant,
         attach: impl FnOnce(&mut Runner) -> Option<String>,
-    ) {
+    ) -> Vec<String> {
+        let mut logged = Vec::new();
         if !self.owns_active_layers() {
-            if self.runner.detach_layer_field_source().is_some() {
+            if let Some(mut source) = self.runner.detach_layer_field_source() {
+                self.log_fpaa_summary(source.report(), &mut logged);
                 nm_log!(
                     "[fpaa] network {}: warm backup only on this node; FPAA link released",
                     self.id
                 );
             }
             self.fpaa_link = FpaaLinkState::default();
-            return;
+            return logged;
         }
         let tick = self.runner.t as u64;
         let rewound = self.fpaa_link.last_tick.is_some_and(|last| tick < last);
         self.fpaa_link.last_tick = Some(tick);
-        if rewound && self.runner.detach_layer_field_source().is_some() {
+        if rewound && let Some(mut source) = self.runner.detach_layer_field_source() {
+            self.log_fpaa_summary(source.report(), &mut logged);
             self.fpaa_link.retry_at = None;
         }
         if self.runner.has_layer_field_source() {
-            return;
+            if self.fpaa_link.report_at.is_none_or(|at| now >= at) {
+                if self.fpaa_link.report_at.is_some() {
+                    let report = self.runner.layer_field_source_report();
+                    self.log_fpaa_summary(report, &mut logged);
+                }
+                self.fpaa_link.report_at = Some(now + FPAA_REPORT_EVERY);
+            }
+            return logged;
         }
         if self.fpaa_link.retry_at.is_some_and(|at| now < at) {
-            return;
+            return logged;
         }
         match attach(&mut self.runner) {
             Some(note) => {
                 self.fpaa_link.retry_at = None;
+                self.fpaa_link.report_at = Some(now + FPAA_REPORT_EVERY);
                 nm_log!("{} (network {})", note, self.id);
             }
             None => self.fpaa_link.retry_at = Some(now + FPAA_ATTACH_RETRY),
+        }
+        logged
+    }
+
+    fn log_fpaa_summary(&self, report: Option<String>, logged: &mut Vec<String>) {
+        if let Some(report) = report {
+            let line = format!("[fpaa] network {} summary {}", self.id, report);
+            nm_log!("{}", line);
+            logged.push(line);
         }
     }
 
@@ -19745,6 +19775,56 @@ mod fpaa_link_tests {
         net.runner.t = 2;
         net.ensure_fpaa_link_with(now + FPAA_ATTACH_RETRY, |_| failing(&tries));
         assert_eq!(tries.load(Ordering::SeqCst), 2);
+        assert!(!net.runner.has_layer_field_source());
+    }
+
+    /// Reports how many times it was asked.
+    struct Reporting(usize);
+
+    impl LayerFieldSource for Reporting {
+        fn due_events(&mut self, _: u64, _: f64) -> Vec<FieldEvent> {
+            Vec::new()
+        }
+        fn observe(&mut self, _: u64, _: f64, _: f64, _: &[u32], _: &[u32]) {}
+        fn report(&mut self) -> Option<String> {
+            self.0 += 1;
+            Some(format!("{{\"n\":{}}}", self.0))
+        }
+    }
+
+    #[test]
+    fn the_orchestrator_summary_is_logged_each_interval_and_when_the_link_goes() {
+        let now = Instant::now();
+        let mut net = network();
+        let attach = |runner: &mut Runner| {
+            runner.attach_layer_field_source(Box::new(Reporting(0)));
+            Some("[fpaa] test link".to_owned())
+        };
+        assert!(net.ensure_fpaa_link_with(now, attach).is_empty());
+        net.runner.t = 1;
+        let early = now + FPAA_REPORT_EVERY - Duration::from_secs(1);
+        assert!(net.ensure_fpaa_link_with(early, attach).is_empty());
+        net.runner.t = 2;
+        let lines = net.ensure_fpaa_link_with(now + FPAA_REPORT_EVERY, attach);
+        assert_eq!(
+            lines,
+            vec![r#"[fpaa] network fpaa-test summary {"n":1}"#.to_owned()]
+        );
+        net.runner.t = 3;
+        let next = now + FPAA_REPORT_EVERY + Duration::from_secs(1);
+        assert!(
+            net.ensure_fpaa_link_with(next, attach).is_empty(),
+            "one per interval"
+        );
+
+        // Demoted to a warm backup: the last summary goes with the link.
+        net.assigned_layers.clear();
+        net.redundant_layers = vec![1];
+        let lines = net.ensure_fpaa_link_with(next, attach);
+        assert_eq!(
+            lines,
+            vec![r#"[fpaa] network fpaa-test summary {"n":2}"#.to_owned()]
+        );
         assert!(!net.runner.has_layer_field_source());
     }
 }

@@ -51,6 +51,7 @@ pub mod rng;
 pub mod runtime;
 pub mod selection;
 pub mod simulate;
+pub mod summary;
 pub mod synthetic;
 pub mod telemetry;
 
@@ -64,4 +65,5 @@ pub use orchestrator::{
 pub use pool::{FpaaPool, PoolConfig, PoolSpec};
 pub use remote::{ClientConfig, RemoteBoardConfig, RemoteFpaaBoard};
 pub use runtime::{OrchestratorHandle, RuntimeConfig, RuntimeStats};
+pub use summary::{DecisionSummary, SummaryReport};
 pub use telemetry::{ActivityFrame, LayerFrame};
