@@ -17,7 +17,8 @@
 //!   row's summed magnitude, so `steps` applications are one multiplication
 //!   by the product of the per-step factors, found by iterating the scalar
 //!   row-sum recursion (exact up to rounding while no synapse is held at the
-//!   `w_max` bound);
+//!   `w_max` bound; [`slow_maintenance_rows`] scales a row that reaches the
+//!   bound step by step);
 //! - the Dale pass is idempotent after one application when the strictness
 //!   is at least 0.5 (a wrong-signed synapse is flipped, or silenced at
 //!   exactly 0.5); a softer strictness relaxes a wrong sign geometrically,
@@ -260,7 +261,7 @@ pub fn row_scaling_factor_over(sum_abs: f64, desired: f64, strength: f64, steps:
 
 /// Row-sum synaptic scaling toward a per-cell target, `steps` per-step
 /// applications at once (see [`super::plasticity::apply_budgeted_synaptic_scaling_rows`],
-/// which is `steps = 1`). Rows where `row_owned` is false are left alone.
+/// which is `steps = 1`), with the closed-form factor for every row.
 #[allow(clippy::too_many_arguments)]
 pub fn apply_budgeted_synaptic_scaling_rows_over(
     mat: &mut Array2<f64>,
