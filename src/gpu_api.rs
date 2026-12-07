@@ -40,6 +40,22 @@ static CUDA_DRIVER_ERROR_COUNT: AtomicU64 = AtomicU64::new(0);
 #[cfg(feature = "cuda")]
 static CUDA_KERNEL_ERROR_COUNT: AtomicU64 = AtomicU64::new(0);
 
+/// Whether the CUDA driver (`libcuda`) and runtime (`libcudart`) libraries
+/// can be loaded here, checked once per process. cudarc panics on its first
+/// call when a library is missing; asking first keeps hosts without CUDA
+/// out of that path.
+#[cfg(feature = "cuda")]
+pub fn cuda_libraries_present() -> bool {
+    static PRESENT: OnceLock<bool> = OnceLock::new();
+    *PRESENT.get_or_init(|| {
+        // SAFETY: both only try to open the shared libraries by name with
+        // libloading and drop the handle; no CUDA symbol is called.
+        unsafe {
+            cudarc::driver::sys::is_culib_present() && cudarc::runtime::sys::is_culib_present()
+        }
+    })
+}
+
 #[cfg(feature = "cuda")]
 fn format_cuda_api_version(version: i32) -> String {
     format!(
