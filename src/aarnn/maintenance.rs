@@ -302,6 +302,164 @@ pub fn apply_budgeted_synaptic_scaling_rows_over(
     });
 }
 
+/// Row-sum synaptic scaling of one matrix (see
+/// [`apply_budgeted_synaptic_scaling_rows_over`]).
+#[derive(Clone, Copy, Debug)]
+pub struct RowScaling<'a> {
+    pub strength: f64,
+    pub target: f64,
+    /// Per-row budgets (target multiples); `None` = 1.
+    pub budgets: Option<&'a [f64]>,
+    /// Plastic `w_max` that scaling up never crosses; `None` = uncapped.
+    pub w_max: Option<f64>,
+}
+
+/// The masked Dale blend of one matrix (see [`dale_blend_row`]).
+#[derive(Clone, Copy, Debug)]
+pub struct RowDale<'a> {
+    pub inhibitory_mask: &'a [bool],
+    pub strictness: f64,
+    pub max_abs_w: f64,
+}
+
+/// One per-step row-sum scaling step of one row (the reference rule).
+fn scale_row_once(
+    row: &mut ArrayViewMut1<'_, f64>,
+    desired: f64,
+    strength: f64,
+    w_max: Option<f64>,
+) {
+    let sum_abs = row.iter().map(|w| w.abs()).sum::<f64>();
+    if sum_abs <= 1.0e-9 {
+        return;
+    }
+    let scale = row_scaling_factor_over(sum_abs, desired, strength, 1);
+    apply_row_scale(row, scale, w_max);
+}
+
+#[inline]
+fn apply_row_scale(row: &mut ArrayViewMut1<'_, f64>, scale: f64, w_max: Option<f64>) {
+    match w_max {
+        Some(cap) if scale > 1.0 => {
+            for w in row.iter_mut() {
+                let magnitude = w.abs();
+                let hi = cap.abs().max(magnitude);
+                *w = (magnitude * scale).min(hi).copysign(*w);
+            }
+        }
+        _ => {
+            for w in row.iter_mut() {
+                *w *= scale;
+            }
+        }
+    }
+}
+
+/// One slow-maintenance pass over a matrix: `steps` per-step row-sum
+/// scalings, then the Dale blend for `steps` passes, fused into one sweep
+/// per row. Returns the rows in which a synapse appeared or vanished
+/// (`|w| > PRESENCE_EPSILON` changed), for the presence ledger.
+///
+/// Scaling uses the closed form ([`row_scaling_factor_over`]) unless the
+/// row grows and holds a synapse at the `w_max` cap or would carry one to
+/// it within the pass; such a row is scaled step by step, as the per-step
+/// schedule did, because a capped synapse stops contributing to the row's
+/// growth. With `steps = 1` the result equals the separate scaling and Dale
+/// passes.
+pub fn slow_maintenance_rows(
+    mat: &mut Array2<f64>,
+    scaling: Option<RowScaling<'_>>,
+    dale: Option<RowDale<'_>>,
+    steps: u32,
+    parallel: bool,
+) -> Vec<usize> {
+    let scaling = scaling.filter(|s| s.strength > 0.0 && s.target > 0.0);
+    let dale = dale.filter(|d| d.strictness > 0.0);
+    if mat.is_empty() || (scaling.is_none() && dale.is_none()) {
+        return Vec::new();
+    }
+    let changed = map_rows_mut(mat, parallel, |j, mut row| {
+        let mut factor = 1.0;
+        let mut stepwise: Option<(f64, Vec<f64>)> = None;
+        if let Some(sc) = scaling {
+            let sum_abs = row.iter().map(|w| w.abs()).sum::<f64>();
+            if sum_abs > 1.0e-9 {
+                let budget = sc
+                    .budgets
+                    .and_then(|b| b.get(j))
+                    .copied()
+                    .filter(|b| b.is_finite() && *b > 0.0)
+                    .unwrap_or(1.0);
+                let desired = sc.target * budget;
+                factor = row_scaling_factor_over(sum_abs, desired, sc.strength, steps);
+                let reaches_cap = steps > 1
+                    && factor > 1.0
+                    && sc.w_max.is_some_and(|cap| {
+                        let cap = cap.abs();
+                        // A synapse at or above the cap stops growing at
+                        // once; one below it stops on reaching it.
+                        row.iter().any(|w| {
+                            let m = w.abs();
+                            m > 0.0 && (m >= cap || m * factor > cap)
+                        })
+                    });
+                if reaches_cap {
+                    stepwise = Some((desired, row.to_vec()));
+                }
+            }
+        }
+        let mut row_changed = false;
+        if let (Some((desired, before)), Some(sc)) = (stepwise, scaling) {
+            for _ in 0..steps.max(1) {
+                scale_row_once(&mut row, desired, sc.strength, sc.w_max);
+            }
+            for (i, w) in row.iter_mut().enumerate() {
+                if let Some(d) = dale {
+                    *w = dale_blend_one(*w, d.inhibitory_mask.get(i).copied().unwrap_or(false), d);
+                }
+                row_changed |= (before[i].abs() > PRESENCE_EPSILON) != (w.abs() > PRESENCE_EPSILON);
+            }
+            return row_changed;
+        }
+        let cap = scaling.and_then(|sc| sc.w_max).filter(|_| factor > 1.0);
+        for (i, w) in row.iter_mut().enumerate() {
+            let v0 = *w;
+            let mut v = v0;
+            if factor != 1.0 {
+                v = match cap {
+                    Some(cap) => {
+                        let magnitude = v.abs();
+                        (magnitude * factor)
+                            .min(cap.abs().max(magnitude))
+                            .copysign(v)
+                    }
+                    None => v * factor,
+                };
+            }
+            if let Some(d) = dale {
+                v = dale_blend_one(v, d.inhibitory_mask.get(i).copied().unwrap_or(false), d);
+            }
+            if v.to_bits() != v0.to_bits() {
+                *w = v;
+                row_changed |= (v0.abs() > PRESENCE_EPSILON) != (v.abs() > PRESENCE_EPSILON);
+            }
+        }
+        row_changed
+    });
+    changed
+        .into_iter()
+        .enumerate()
+        .filter_map(|(j, c)| c.then_some(j))
+        .collect()
+}
+
+#[inline]
+fn dale_blend_one(v: f64, inhibitory: bool, d: RowDale<'_>) -> f64 {
+    let target = if inhibitory { -v.abs() } else { v.abs() };
+    let blended = v + d.strictness * (target - v);
+    blended.clamp(-d.max_abs_w, d.max_abs_w)
+}
+
 /// Strictness of one Dale blend equivalent to `steps` blends of
 /// `strictness`.
 pub fn dale_strictness_over(strictness: f64, steps: u32) -> f64 {
@@ -707,6 +865,86 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// The fused pass equals the separate scaling and Dale passes: bit for
+    /// bit for one step; for K steps it equals K per-step scalings (bit for
+    /// bit for rows whose growth reaches the `w_max` cap, which are scaled
+    /// step by step; relative 1e-12 otherwise). Rows where a synapse
+    /// vanished are reported.
+    #[test]
+    fn fused_slow_maintenance_equals_separate_passes() {
+        let mask: Vec<bool> = (0..40).map(|i| i % 5 == 2).collect();
+        // Dale-consistent signs, magnitudes up to 0.9, some rows small
+        // enough that scaling up runs into the cap.
+        let base = matrix(30, 40, 0.4, 17).mapv(|w| w.abs() * 0.75);
+        let base = Array2::from_shape_fn(base.dim(), |(j, i)| {
+            let w = base[(j, i)] * if j % 3 == 0 { 0.05 } else { 1.0 };
+            if mask[i] { -w } else { w }
+        });
+        let budgets: Vec<f64> = (0..30).map(|j| 0.5 + (j % 7) as f64 * 0.4).collect();
+        let scaling = RowScaling {
+            strength: 0.2,
+            target: 1.0,
+            budgets: Some(&budgets),
+            w_max: Some(0.2),
+        };
+        let dale = RowDale {
+            inhibitory_mask: &mask,
+            strictness: 0.75,
+            max_abs_w: 1.0,
+        };
+        // One step: bit for bit.
+        let mut reference = base.clone();
+        apply_budgeted_synaptic_scaling_rows(&mut reference, 0.2, 1.0, Some(&budgets), Some(0.2));
+        enforce_dale_matrix_cols_with_mask(&mut reference, &mask, 0.75, 1.0);
+        let mut fused = base.clone();
+        let changed = slow_maintenance_rows(&mut fused, Some(scaling), Some(dale), 1, true);
+        assert!(bits_equal(&fused, &reference));
+        assert!(changed.is_empty());
+        // K steps.
+        let mut capped_rows = 0;
+        for steps in [5u32, 20] {
+            let mut per_step = base.clone();
+            for _ in 0..steps {
+                apply_budgeted_synaptic_scaling_rows(
+                    &mut per_step,
+                    0.2,
+                    1.0,
+                    Some(&budgets),
+                    Some(0.2),
+                );
+                enforce_dale_matrix_cols_with_mask(&mut per_step, &mask, 0.75, 1.0);
+            }
+            let mut fused = base.clone();
+            let d = RowDale {
+                strictness: dale_strictness_over(0.75, steps),
+                ..dale
+            };
+            slow_maintenance_rows(&mut fused, Some(scaling), Some(d), steps, false);
+            for j in 0..30 {
+                let capped = per_step.row(j).iter().any(|w| w.abs() == 0.2);
+                capped_rows += usize::from(capped);
+                for (a, b) in fused.row(j).iter().zip(per_step.row(j).iter()) {
+                    assert!(
+                        (a - b).abs() <= 1.0e-12 * b.abs().max(1.0e-300),
+                        "steps={steps} row {j}: {a} vs {b}"
+                    );
+                }
+            }
+        }
+        assert!(capped_rows > 0, "the test must exercise the cap");
+        // A strictness of exactly 0.5 silences wrong-signed synapses: their
+        // rows are reported.
+        let mut wrong = base.clone();
+        wrong[(4, 2)] = 0.3; // excitatory weight on an inhibitory column
+        let half = RowDale {
+            strictness: 0.5,
+            ..dale
+        };
+        let changed = slow_maintenance_rows(&mut wrong, None, Some(half), 1, true);
+        assert_eq!(changed, vec![4]);
+        assert_eq!(wrong[(4, 2)], 0.0);
     }
 
     /// K amortised Dale blends equal K per-step blends (exactly for

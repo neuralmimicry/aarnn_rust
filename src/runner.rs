@@ -38,9 +38,9 @@ use crate::aarnn::dynamics::{
     SpatialPoint3, apply_local_gap_junction_coupling, volume_transmission_factors_for_layer,
 };
 use crate::aarnn::maintenance::{
-    PRESENCE_EPSILON, PlasticityTerms, PresenceTrack, RowParallelism,
-    apply_budgeted_synaptic_scaling_rows_over, apply_matrix_plasticity, dale_strictness_over,
-    enforce_dale_cols_with_mask_par, homeostatic_scale_rows_tracked_par,
+    PRESENCE_EPSILON, PlasticityTerms, PresenceTrack, RowDale, RowParallelism, RowScaling,
+    apply_matrix_plasticity, dale_strictness_over, enforce_dale_cols_with_mask_par,
+    homeostatic_scale_rows_tracked_par, slow_maintenance_rows,
 };
 use crate::aarnn::plasticity::{
     PlasticityRule, RateHomeostat, ShortTermPlasticityParams, WeightProposal, apply_weight_delta,
@@ -2213,6 +2213,10 @@ impl OwnedWeightMatrices {
 /// per-step schedule.
 pub const SLOW_MAINTENANCE_INTERVAL_MS_DEFAULT: f64 = 20.0;
 
+/// Simulated ms between full connection-presence flushes under the
+/// amortised schedule (rows that change are flushed at once regardless).
+const PRESENCE_FLUSH_INTERVAL_MS: f64 = 100.0;
+
 fn slow_maintenance_interval_ms_env() -> Option<f64> {
     static VALUE: OnceLock<Option<f64>> = OnceLock::new();
     *VALUE.get_or_init(|| {
@@ -2330,8 +2334,6 @@ struct SlowMaintenance {
     steps_since_pass: u32,
     /// A structural change since the last end-of-step check.
     structure_changed: bool,
-    /// A scaling/Dale pass ran this step: flush presence at its end.
-    presence_flush_due: bool,
     presence: PresenceLedger,
     /// Rows written by structural rules this step outside a full
     /// structural change (the I/O and projection floors): their presence
@@ -4580,6 +4582,18 @@ impl Runner {
         (ms / dt).round().clamp(1.0, 1.0e6) as u32
     }
 
+    /// Steps between full connection-presence flushes. Presence is exact
+    /// whatever the cadence (rows that change are flushed when they
+    /// change), so the full flush only bounds how long the counters lag.
+    fn presence_flush_interval_steps(&self, maintenance_interval: u32) -> u32 {
+        if maintenance_interval <= 1 {
+            return 1;
+        }
+        let dt = self.lif.dt.max(1.0e-9);
+        let steps = (PRESENCE_FLUSH_INTERVAL_MS / dt).round().clamp(1.0, 1.0e6) as u32;
+        steps.max(maintenance_interval)
+    }
+
     /// Override the slow maintenance interval (ms of simulated time) for
     /// this runner; `None` returns to `NM_SLOW_MAINTENANCE_INTERVAL_MS` or
     /// the default. A value at or below `dt` gives the per-step schedule.
@@ -4689,7 +4703,6 @@ impl Runner {
         };
         self.slow_maintenance.written_rows.clear();
         self.slow_maintenance.steps_since_pass = 0;
-        self.slow_maintenance.presence_flush_due = false;
     }
 
     /// Presence counters of one matrix including the pending steps (what a
@@ -4870,61 +4883,75 @@ impl Runner {
         n + count(&self.w_out, &masks.out)
     }
 
-    /// Row-sum synaptic scaling of the owned matrices, `steps` per-step
-    /// applications at once ([`apply_budgeted_synaptic_scaling_rows_over`]).
-    ///
-    /// The rows onto a cell are mapped to the rate homeostat's populations
-    /// exactly as in [`Self::apply_rate_homeostasis`] (hidden layer `l` is
-    /// population `l`, the output population follows the hidden layers), so
-    /// both mechanisms act on the same rows of the same cell. With
-    /// `aarnn_homeostatic_scaling_budget` each row is held at the target
-    /// times its cell's budget, capped at the plastic `w_max`; without it at
-    /// the plain target, uncapped (the Dale pass bounds the magnitude).
-    fn apply_synaptic_scaling_over(&mut self, steps: u32) {
+    /// The slow maintenance pass over the owned matrices: `steps` per-step
+    /// row-sum scalings and Dale blends at once, fused into one row-parallel
+    /// sweep per matrix ([`slow_maintenance_rows`]). Rows in which a synapse
+    /// appeared or vanished are queued for the end-of-step presence flush.
+    fn run_slow_maintenance_pass(&mut self, steps: u32) {
         let strength = self.net.aarnn_synaptic_scaling_strength.max(0.0) as f64;
         let target = self.net.aarnn_synaptic_scaling_target.max(0.0) as f64;
-        if strength <= 0.0 || target <= 0.0 {
-            return;
-        }
+        let scaling_on = strength > 0.0 && target > 0.0;
         let budgeted = self.net.aarnn_homeostatic_scaling_budget;
         let w_max = budgeted.then(|| self.plastic_w_max());
+        let masks = self.dale_column_masks();
+        let dale_s = masks
+            .as_ref()
+            .map(|m| (dale_strictness_over(m.strictness, steps), m.max_abs_w));
+        if !scaling_on && masks.is_none() {
+            return;
+        }
         let owned = self.owned_weight_matrices();
         let (in_l, _) = self.get_io_layers();
         let out_pop = self.last_spk_h.len();
         let par = self.slow_maintenance.parallel;
-        let homeostat = &self.rate_homeostat;
-        let scale = |mat: &mut Array2<f64>, pop: usize| {
-            let budgets = if budgeted {
-                homeostat.budgets(pop, mat.nrows())
-            } else {
-                None
+        let empty: Vec<bool> = Vec::new();
+        let mut written: Vec<(WeightMatrix, usize)> = Vec::new();
+        for m in self.weight_matrix_ids() {
+            if !owned.contains(m) {
+                continue;
+            }
+            let pop = match m {
+                WeightMatrix::In => in_l,
+                WeightMatrix::Fwd(l) => l + 1,
+                WeightMatrix::Bwd(l) | WeightMatrix::Rec(l) => l,
+                WeightMatrix::Out => out_pop,
             };
+            let mask = masks.as_ref().map(|mk| match m {
+                WeightMatrix::In => &mk.w_in,
+                WeightMatrix::Fwd(l) => mk.fwd.get(l).unwrap_or(&empty),
+                WeightMatrix::Bwd(l) => mk.bwd.get(l).unwrap_or(&empty),
+                WeightMatrix::Rec(l) => mk.rec.get(l).unwrap_or(&empty),
+                WeightMatrix::Out => &mk.out,
+            });
+            let homeostat = &self.rate_homeostat;
+            let mat = match m {
+                WeightMatrix::In => &mut self.w_in,
+                WeightMatrix::Fwd(l) => &mut self.w_hh_fwd[l],
+                WeightMatrix::Bwd(l) => &mut self.w_hh_bwd[l],
+                WeightMatrix::Rec(l) => &mut self.w_hh_rec[l],
+                WeightMatrix::Out => &mut self.w_out,
+            };
+            let scaling = scaling_on.then(|| RowScaling {
+                strength,
+                target,
+                budgets: if budgeted {
+                    homeostat.budgets(pop, mat.nrows())
+                } else {
+                    None
+                },
+                w_max,
+            });
+            let dale = mask.zip(dale_s).map(|(mask, (s, max_abs_w))| RowDale {
+                inhibitory_mask: mask,
+                strictness: s,
+                max_abs_w,
+            });
             let parallel = par.for_matrix(mat);
-            apply_budgeted_synaptic_scaling_rows_over(
-                mat, strength, target, budgets, w_max, steps, parallel,
-            );
-        };
-        if owned.w_in {
-            scale(&mut self.w_in, in_l);
-        }
-        for (l, (mat, own)) in self.w_hh_fwd.iter_mut().zip(&owned.fwd).enumerate() {
-            if *own {
-                scale(mat, l + 1);
+            for row in slow_maintenance_rows(mat, scaling, dale, steps, parallel) {
+                written.push((m, row));
             }
         }
-        for (l, (mat, own)) in self.w_hh_bwd.iter_mut().zip(&owned.bwd).enumerate() {
-            if *own {
-                scale(mat, l);
-            }
-        }
-        for (l, (mat, own)) in self.w_hh_rec.iter_mut().zip(&owned.rec).enumerate() {
-            if *own {
-                scale(mat, l);
-            }
-        }
-        if owned.out {
-            scale(&mut self.w_out, out_pop);
-        }
+        self.slow_maintenance.written_rows.extend(written);
     }
 
     #[cfg(feature = "growth3d")]
@@ -19768,9 +19795,7 @@ impl Runner {
                 if self.slow_maintenance.steps_since_pass >= interval {
                     observe_time!("Runner::step/weight_maintenance");
                     let steps = std::mem::take(&mut self.slow_maintenance.steps_since_pass);
-                    self.apply_synaptic_scaling_over(steps);
-                    self.enforce_dale_constraints_over(steps);
-                    self.slow_maintenance.presence_flush_due = interval > 1;
+                    self.run_slow_maintenance_pass(steps);
                 }
             }
         }
@@ -20336,8 +20361,7 @@ impl Runner {
             let pending = ledger.clock.saturating_sub(ledger.flushed);
             let flush_due = maintenance_interval <= 1
                 || structure_changed
-                || std::mem::take(&mut self.slow_maintenance.presence_flush_due)
-                || pending >= u64::from(maintenance_interval);
+                || pending >= u64::from(self.presence_flush_interval_steps(maintenance_interval));
             let written = std::mem::take(&mut self.slow_maintenance.written_rows);
             if flush_due {
                 observe_time!("Runner::step/connection_presence");
@@ -31327,35 +31351,61 @@ mod tests {
 
     #[test]
     fn test_aarnn_l4_receives_l23_local_and_distant_column_input() {
-        let lif = LIFParams::default();
-        let stdp = STDPParams::default();
-        let mut net = NetworkConfig::default();
-        net.growth_enabled = false;
-        net.use_morphology = false;
-        net.num_hidden_layers = 2;
-        net.num_hidden_per_layer_initial = 4;
-        net.num_sensory_neurons = 2;
-        net.num_output_neurons = 1;
-        net.sensory_target_layer = Some(1); // L4
-        net.output_source_layer = Some(1); // L4 -> output for this compact test
+        let build = |slow_maintenance_interval_ms: f64| {
+            let lif = LIFParams::default();
+            let stdp = STDPParams::default();
+            let mut net = NetworkConfig::default();
+            net.growth_enabled = false;
+            net.use_morphology = false;
+            net.num_hidden_layers = 2;
+            net.num_hidden_per_layer_initial = 4;
+            net.num_sensory_neurons = 2;
+            net.num_output_neurons = 1;
+            net.sensory_target_layer = Some(1); // L4
+            net.output_source_layer = Some(1); // L4 -> output for this compact test
 
-        let mut r = Runner::new(lif, stdp, net, NeuronModel::Aarnn, Learning::Aarnn);
-        assert_eq!(r.layer_size(0), 4);
-        assert_eq!(r.layer_size(1), 4);
+            let mut r = Runner::new(lif, stdp, net, NeuronModel::Aarnn, Learning::Aarnn);
+            r.set_slow_maintenance_interval_ms(Some(slow_maintenance_interval_ms));
+            assert_eq!(r.layer_size(0), 4);
+            assert_eq!(r.layer_size(1), 4);
 
-        // Spread columns so local and distant projections are unambiguous.
-        let l23_y = [-0.9f32, -0.3, 0.3, 0.9];
-        let l4_y = [-0.8f32, -0.2, 0.2, 0.8];
-        for i in 0..4 {
-            r.topo.layers[0][i].y = l23_y[i];
-            r.topo.layers[0][i].z = 0.0;
-            r.topo.layers[1][i].y = l4_y[i];
-            r.topo.layers[1][i].z = 0.0;
+            // Spread columns so local and distant projections are unambiguous.
+            let l23_y = [-0.9f32, -0.3, 0.3, 0.9];
+            let l4_y = [-0.8f32, -0.2, 0.2, 0.8];
+            for i in 0..4 {
+                r.topo.layers[0][i].y = l23_y[i];
+                r.topo.layers[0][i].z = 0.0;
+                r.topo.layers[1][i].y = l4_y[i];
+                r.topo.layers[1][i].z = 0.0;
+            }
+
+            // Remove existing L2/3->L4 weights and let floor logic rebuild;
+            // every other synapse starts Dale-consistent.
+            r.enforce_dale_constraints();
+            r.w_hh_fwd[0].fill(0.0);
+            r.w_hh_bwd[0].fill(0.0);
+            r
+        };
+
+        // Amortised slow maintenance settles each half of a floor pair to
+        // its own presynaptic cell's Dale polarity where it is written (the
+        // per-step schedule left that to the next step's Dale pass): both
+        // halves exist and nothing breaks Dale's principle.
+        let mut settled = build(20.0);
+        settled.ensure_sparse_io_connectivity_floor();
+        assert_eq!(settled.dale_violation_count(), 0);
+        for post_j in 0..4 {
+            for pre_i in 0..4 {
+                assert_eq!(
+                    settled.w_hh_fwd[0][(post_j, pre_i)] == 0.0,
+                    settled.w_hh_bwd[0][(pre_i, post_j)] == 0.0,
+                    "floor synapses come in forward/backward pairs"
+                );
+            }
         }
 
-        // Remove existing L2/3->L4 weights and let floor logic rebuild.
-        r.w_hh_fwd[0].fill(0.0);
-        r.w_hh_bwd[0].fill(0.0);
+        // Per-step schedule: the floor writes exact mirrors.
+        let mut r = build(0.0);
         r.ensure_sparse_io_connectivity_floor();
 
         let spacing = r.aarnn_column_spacing_for_count(4);
