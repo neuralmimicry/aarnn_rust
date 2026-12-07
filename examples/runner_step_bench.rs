@@ -1,0 +1,496 @@
+// SPDX-FileCopyrightText: masterkiga
+// SPDX-License-Identifier: MIT
+//
+// Licensed under the MIT License. See LICENSE in the project root.
+//! `Runner::step` benchmark and equivalence probe.
+//!
+//! Loads a persisted network snapshot (for example a read-only copy of the
+//! shared brain's `latest.snapshot.json`), or builds a fresh network from a
+//! `NetworkConfig` JSON file, then steps it with a fixed seed and
+//! deterministic Bernoulli sensory input. It reports:
+//!
+//! - wall time per step (mean, p50, p95, max) and steps/s;
+//! - mean time per step of every `observe_time!` phase
+//!   (`Runner::step/learning`, `Runner::step/weight_maintenance`, ...);
+//! - with `--state-out`, a JSON summary of the final biological state
+//!   (per-layer firing, weight moments per matrix, homeostat state,
+//!   presence counters, synapse counts) plus a bitwise digest of the
+//!   weights, presence counters and membrane state, and the largest number
+//!   of Dale violations seen after any step (`--check-dale`).
+//!
+//! Two runs with the same arguments must print the same digest.
+//!
+//! Usage:
+//!   cargo run --release --features growth3d,morpho --example runner_step_bench -- \
+//!     --snapshot latest.snapshot.json --steps 50 --warmup 5 --state-out a.json
+//!   cargo run --release --features growth3d,morpho --example runner_step_bench -- \
+//!     --config shared-net.json --hidden-per-layer 400 --steps 3000 --check-dale
+
+use std::path::PathBuf;
+use std::time::Instant;
+
+use aarnn_rust::config::{LIFParams, NetworkConfig, STDPParams};
+use aarnn_rust::runner::Runner;
+use aarnn_rust::sim::{Learning, NeuronModel};
+use ndarray::Array2;
+
+struct Args {
+    snapshot: Option<PathBuf>,
+    config: Option<PathBuf>,
+    hidden_per_layer: Option<usize>,
+    steps: usize,
+    warmup: usize,
+    rate_hz: f64,
+    seed: u64,
+    layer_range: Option<(usize, usize)>,
+    state_out: Option<PathBuf>,
+    check_dale: bool,
+    overrides: Vec<(String, serde_json::Value)>,
+    report_every: usize,
+}
+
+fn parse_args() -> Result<Args, String> {
+    let mut args = Args {
+        snapshot: None,
+        config: None,
+        hidden_per_layer: None,
+        steps: 50,
+        warmup: 5,
+        rate_hz: 20.0,
+        seed: 0x5eed,
+        layer_range: None,
+        state_out: None,
+        check_dale: false,
+        overrides: Vec::new(),
+        report_every: 0,
+    };
+    let mut it = std::env::args().skip(1);
+    while let Some(arg) = it.next() {
+        let mut value = |name: &str| it.next().ok_or_else(|| format!("{name} requires a value"));
+        match arg.as_str() {
+            "--snapshot" => args.snapshot = Some(PathBuf::from(value("--snapshot")?)),
+            "--config" => args.config = Some(PathBuf::from(value("--config")?)),
+            "--hidden-per-layer" => {
+                args.hidden_per_layer = Some(
+                    value("--hidden-per-layer")?
+                        .parse()
+                        .map_err(|e| format!("{e}"))?,
+                )
+            }
+            "--steps" => args.steps = value("--steps")?.parse().map_err(|e| format!("{e}"))?,
+            "--warmup" => args.warmup = value("--warmup")?.parse().map_err(|e| format!("{e}"))?,
+            "--rate-hz" => {
+                args.rate_hz = value("--rate-hz")?.parse().map_err(|e| format!("{e}"))?
+            }
+            "--seed" => args.seed = value("--seed")?.parse().map_err(|e| format!("{e}"))?,
+            "--layer-range" => {
+                let v = value("--layer-range")?;
+                let (a, b) = v.split_once("..").ok_or("--layer-range expects a..b")?;
+                args.layer_range = Some((
+                    a.parse().map_err(|e| format!("{e}"))?,
+                    b.parse().map_err(|e| format!("{e}"))?,
+                ));
+            }
+            "--state-out" => args.state_out = Some(PathBuf::from(value("--state-out")?)),
+            "--check-dale" => args.check_dale = true,
+            "--report-every" => {
+                args.report_every = value("--report-every")?
+                    .parse()
+                    .map_err(|e| format!("{e}"))?
+            }
+            "--set" => {
+                let kv = value("--set")?;
+                let (k, v) = kv.split_once('=').ok_or("--set expects key=json")?;
+                let v: serde_json::Value = serde_json::from_str(v)
+                    .unwrap_or_else(|_| serde_json::Value::String(v.to_string()));
+                args.overrides.push((k.to_string(), v));
+            }
+            "--help" | "-h" => {
+                return Err("usage: (--snapshot <path> | --config <net.json> \
+                     [--hidden-per-layer N]) [--steps N] [--warmup N] [--rate-hz R] \
+                     [--seed S] [--layer-range a..b] [--state-out out.json] \
+                     [--check-dale] [--set key=json] [--report-every N]"
+                    .to_string());
+            }
+            other => return Err(format!("unknown argument: {other}")),
+        }
+    }
+    if args.snapshot.is_none() == args.config.is_none() {
+        return Err("exactly one of --snapshot or --config is required".to_string());
+    }
+    Ok(args)
+}
+
+/// SplitMix64: a small deterministic generator for the input spike trains.
+struct SplitMix(u64);
+
+impl SplitMix {
+    fn next_u64(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+    fn next_f64(&mut self) -> f64 {
+        (self.next_u64() >> 11) as f64 / (1u64 << 53) as f64
+    }
+}
+
+fn apply_overrides(
+    net: &NetworkConfig,
+    overrides: &[(String, serde_json::Value)],
+) -> Result<NetworkConfig, String> {
+    let mut v = serde_json::to_value(net).map_err(|e| e.to_string())?;
+    for (k, val) in overrides {
+        let obj = v.as_object_mut().ok_or("net is not an object")?;
+        if !obj.contains_key(k) {
+            return Err(format!("unknown net field {k}"));
+        }
+        obj.insert(k.clone(), val.clone());
+    }
+    serde_json::from_value(v).map_err(|e| e.to_string())
+}
+
+fn build(args: &Args) -> Result<Runner, String> {
+    let mut runner = if let Some(path) = &args.snapshot {
+        let raw = std::fs::read_to_string(path).map_err(|e| format!("read snapshot: {e}"))?;
+        let mut runner = Runner::new(
+            LIFParams::default(),
+            STDPParams::default(),
+            NetworkConfig::default(),
+            NeuronModel::Aarnn,
+            Learning::Aarnn,
+        );
+        runner
+            .import_network_json(&raw)
+            .map_err(|e| format!("import failed: {e}"))?;
+        runner
+    } else {
+        let path = args.config.as_ref().expect("checked in parse_args");
+        let raw = std::fs::read_to_string(path).map_err(|e| format!("read config: {e}"))?;
+        let mut net: NetworkConfig =
+            serde_json::from_str(&raw).map_err(|e| format!("config: {e}"))?;
+        if let Some(n) = args.hidden_per_layer {
+            net.num_hidden_per_layer_initial = n;
+        }
+        fastrand::seed(args.seed);
+        Runner::new(
+            LIFParams::default(),
+            STDPParams::default(),
+            net,
+            NeuronModel::Aarnn,
+            Learning::Aarnn,
+        )
+    };
+    if !args.overrides.is_empty() {
+        runner.net = apply_overrides(&runner.net, &args.overrides)?;
+    }
+    if let Some((a, b)) = args.layer_range {
+        runner.layer_range = Some(a..b);
+    }
+    // One seed for the global generator and the runner's own, so two runs
+    // with the same arguments take the same random draws.
+    fastrand::seed(args.seed);
+    runner.rng = fastrand::Rng::with_seed(args.seed);
+    Ok(runner)
+}
+
+fn percentile(sorted: &[f64], p: f64) -> f64 {
+    if sorted.is_empty() {
+        return 0.0;
+    }
+    let idx = ((sorted.len() as f64 - 1.0) * p).round() as usize;
+    sorted[idx.min(sorted.len() - 1)]
+}
+
+/// FNV-1a over raw bytes: a bitwise digest for determinism checks.
+struct Fnv(u64);
+
+impl Fnv {
+    fn new() -> Self {
+        Self(0xcbf2_9ce4_8422_2325)
+    }
+    fn bytes(&mut self, b: &[u8]) {
+        for &x in b {
+            self.0 ^= x as u64;
+            self.0 = self.0.wrapping_mul(0x0100_0000_01b3);
+        }
+    }
+    fn f64s<'a>(&mut self, it: impl IntoIterator<Item = &'a f64>) {
+        for v in it {
+            self.bytes(&v.to_bits().to_le_bytes());
+        }
+    }
+    fn u32s<'a>(&mut self, it: impl IntoIterator<Item = &'a u32>) {
+        for v in it {
+            self.bytes(&v.to_le_bytes());
+        }
+    }
+}
+
+fn matrix_summary(name: &str, m: &Array2<f64>) -> serde_json::Value {
+    let mut nnz = 0u64;
+    let mut neg = 0u64;
+    let mut sum = 0.0f64;
+    let mut sum_abs = 0.0f64;
+    let mut sum_sq = 0.0f64;
+    let mut max_abs = 0.0f64;
+    for &w in m.iter() {
+        if w.abs() > 1e-8 {
+            nnz += 1;
+        }
+        if w < 0.0 {
+            neg += 1;
+        }
+        sum += w;
+        sum_abs += w.abs();
+        sum_sq += w * w;
+        max_abs = max_abs.max(w.abs());
+    }
+    let n = nnz.max(1) as f64;
+    serde_json::json!({
+        "name": name,
+        "rows": m.nrows(),
+        "cols": m.ncols(),
+        "nnz": nnz,
+        "negative": neg,
+        "sum": sum,
+        "mean_abs_nnz": sum_abs / n,
+        "rms_nnz": (sum_sq / n).sqrt(),
+        "max_abs": max_abs,
+    })
+}
+
+fn presence_sum(m: &Array2<u32>) -> u64 {
+    m.iter().map(|&p| p as u64).sum()
+}
+
+fn mean(v: &[f64]) -> f64 {
+    if v.is_empty() {
+        0.0
+    } else {
+        v.iter().sum::<f64>() / v.len() as f64
+    }
+}
+
+fn state_summary(
+    r: &Runner,
+    spikes_h: &[u64],
+    spikes_o: u64,
+    measured_steps: usize,
+    max_dale: Option<usize>,
+) -> serde_json::Value {
+    let mut fnv = Fnv::new();
+    let mut matrices = Vec::new();
+    let mut presence = Vec::new();
+    matrices.push(matrix_summary("w_in", &r.w_in));
+    fnv.f64s(r.w_in.iter());
+    fnv.u32s(r.conn_presence_in.iter());
+    presence.push(serde_json::json!({"name": "w_in", "sum": presence_sum(&r.conn_presence_in)}));
+    for (l, m) in r.w_hh_fwd.iter().enumerate() {
+        matrices.push(matrix_summary(&format!("w_hh_fwd[{l}]"), m));
+        fnv.f64s(m.iter());
+    }
+    for (l, m) in r.conn_presence_fwd.iter().enumerate() {
+        fnv.u32s(m.iter());
+        presence
+            .push(serde_json::json!({"name": format!("w_hh_fwd[{l}]"), "sum": presence_sum(m)}));
+    }
+    for (l, m) in r.w_hh_bwd.iter().enumerate() {
+        matrices.push(matrix_summary(&format!("w_hh_bwd[{l}]"), m));
+        fnv.f64s(m.iter());
+    }
+    for (l, m) in r.conn_presence_bwd.iter().enumerate() {
+        fnv.u32s(m.iter());
+        presence
+            .push(serde_json::json!({"name": format!("w_hh_bwd[{l}]"), "sum": presence_sum(m)}));
+    }
+    for (l, m) in r.w_hh_rec.iter().enumerate() {
+        matrices.push(matrix_summary(&format!("w_hh_rec[{l}]"), m));
+        fnv.f64s(m.iter());
+    }
+    for (l, m) in r.conn_presence_rec.iter().enumerate() {
+        fnv.u32s(m.iter());
+        presence
+            .push(serde_json::json!({"name": format!("w_hh_rec[{l}]"), "sum": presence_sum(m)}));
+    }
+    matrices.push(matrix_summary("w_out", &r.w_out));
+    fnv.f64s(r.w_out.iter());
+    fnv.u32s(r.conn_presence_out.iter());
+    presence.push(serde_json::json!({"name": "w_out", "sum": presence_sum(&r.conn_presence_out)}));
+    for v in &r.v_h {
+        fnv.f64s(v.iter());
+    }
+    fnv.f64s(r.v_o.iter());
+
+    let dt_s = r.lif.dt.max(1.0e-9) / 1000.0;
+    let secs = (measured_steps.max(1) as f64) * dt_s;
+    let layers: Vec<serde_json::Value> = spikes_h
+        .iter()
+        .enumerate()
+        .map(|(l, &s)| {
+            let n = r.layer_size(l).max(1) as f64;
+            serde_json::json!({"layer": l, "size": r.layer_size(l), "spikes": s,
+                "rate_hz": s as f64 / n / secs})
+        })
+        .collect();
+    let h = &r.rate_homeostat;
+    let homeostat: Vec<serde_json::Value> = (0..h.rate_hz.len())
+        .map(|p| {
+            serde_json::json!({
+                "population": p,
+                "mean_rate_hz": mean(&h.rate_hz[p]),
+                "mean_set_point_hz": mean(h.set_point_hz.get(p).map(Vec::as_slice).unwrap_or(&[])),
+                "mean_budget": mean(h.budget.get(p).map(Vec::as_slice).unwrap_or(&[])),
+            })
+        })
+        .collect();
+    let (longterm, total) = r.calculate_longterm_connections();
+    serde_json::json!({
+        "t": r.t,
+        "total_neurons": r.total_neurons(),
+        "layers": layers,
+        "output_spikes": spikes_o,
+        "output_rate_hz": spikes_o as f64 / (r.net.num_output_neurons.max(1) as f64) / secs,
+        "matrices": matrices,
+        "presence": presence,
+        "longterm_connections": longterm,
+        "total_connections": total,
+        "homeostat": homeostat,
+        "max_dale_violations_after_step": max_dale,
+        "digest": format!("{:016x}", fnv.0),
+    })
+}
+
+fn main() {
+    let args = match parse_args() {
+        Ok(a) => a,
+        Err(e) => {
+            eprintln!("{e}");
+            std::process::exit(2);
+        }
+    };
+    let t_load = Instant::now();
+    let mut r = match build(&args) {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("{e}");
+            std::process::exit(1);
+        }
+    };
+    let load_s = t_load.elapsed().as_secs_f64();
+    let channels = r.net.num_sensory_neurons;
+    let layer_sizes: Vec<usize> = (0..r.net.num_hidden_layers)
+        .map(|l| r.layer_size(l))
+        .collect();
+    eprintln!(
+        "[bench] loaded in {load_s:.1}s: layers={layer_sizes:?} sensory={channels} \
+         outputs={} layer_range={:?} rayon_threads={}",
+        r.net.num_output_neurons,
+        r.layer_range,
+        rayon_threads(),
+    );
+    let mut rng = SplitMix(args.seed ^ 0xC0FFEE);
+    let mut step_ms = Vec::with_capacity(args.steps);
+    let mut spikes_h = vec![0u64; r.net.num_hidden_layers];
+    let mut spikes_o = 0u64;
+    let mut max_dale: Option<usize> = None;
+    let mut phases: std::collections::BTreeMap<&'static str, (u64, f64)> = Default::default();
+    let total = args.warmup + args.steps;
+    for step in 0..total {
+        let p = (args.rate_hz * r.lif.dt / 1000.0).clamp(0.0, 1.0);
+        let n_in = r.net.num_sensory_neurons;
+        let s: Vec<i8> = (0..n_in)
+            .map(|_| i8::from(p > 0.0 && rng.next_f64() < p))
+            .collect();
+        if step == args.warmup {
+            // Discard the warm-up's phase timings.
+            let _ = aarnn_rust::obs::Metrics::global().drain();
+        }
+        let t0 = Instant::now();
+        if args.rate_hz > 0.0 {
+            r.step(Some(&s));
+        } else {
+            r.step(None);
+        }
+        let ms = t0.elapsed().as_secs_f64() * 1000.0;
+        if args.check_dale {
+            let v = r.dale_violation_count();
+            max_dale = Some(max_dale.unwrap_or(0).max(v));
+        }
+        if step < args.warmup {
+            continue;
+        }
+        step_ms.push(ms);
+        if spikes_h.len() < r.last_spk_h.len() {
+            spikes_h.resize(r.last_spk_h.len(), 0);
+        }
+        for (l, a) in r.last_spk_h.iter().enumerate() {
+            spikes_h[l] += a.iter().filter(|&&v| v != 0).count() as u64;
+        }
+        spikes_o += r.last_spk_o.iter().filter(|&&v| v != 0).count() as u64;
+        for (name, hits, total) in aarnn_rust::obs::Metrics::global().drain() {
+            let e = phases.entry(name).or_insert((0, 0.0));
+            e.0 += hits;
+            e.1 += total.as_secs_f64() * 1000.0;
+        }
+        if args.report_every > 0 && (step + 1 - args.warmup) % args.report_every == 0 {
+            eprintln!(
+                "[bench] step {} mean {:.1} ms",
+                step + 1 - args.warmup,
+                mean(&step_ms)
+            );
+        }
+    }
+    let measured = step_ms.len();
+    let mut sorted = step_ms.clone();
+    sorted.sort_by(|a, b| a.total_cmp(b));
+    let mean_ms = mean(&step_ms);
+    println!(
+        "steps={measured} mean_ms={mean_ms:.2} p50_ms={:.2} p95_ms={:.2} max_ms={:.2} \
+         steps_per_s={:.2}",
+        percentile(&sorted, 0.5),
+        percentile(&sorted, 0.95),
+        sorted.last().copied().unwrap_or(0.0),
+        1000.0 / mean_ms.max(1e-9),
+    );
+    let mut rows: Vec<_> = phases.iter().collect();
+    rows.sort_by(|a, b| b.1.1.total_cmp(&a.1.1));
+    for (name, (hits, total)) in rows {
+        if *total <= 0.0 {
+            continue;
+        }
+        println!(
+            "phase {name:<45} per_step_ms={:>9.3} hits={hits}",
+            total / measured.max(1) as f64
+        );
+    }
+    if let Some(path) = &args.state_out {
+        let mut summary = state_summary(&r, &spikes_h, spikes_o, measured, max_dale);
+        summary["timing"] = serde_json::json!({
+            "steps": measured,
+            "mean_ms": mean_ms,
+            "p50_ms": percentile(&sorted, 0.5),
+            "p95_ms": percentile(&sorted, 0.95),
+            "max_ms": sorted.last().copied().unwrap_or(0.0),
+            "phases_per_step_ms": phases
+                .iter()
+                .map(|(k, (_, t))| (k.to_string(), serde_json::json!(t / measured.max(1) as f64)))
+                .collect::<serde_json::Map<_, _>>(),
+        });
+        std::fs::write(path, serde_json::to_string_pretty(&summary).unwrap())
+            .expect("write state summary");
+        println!("digest={}", summary["digest"].as_str().unwrap_or(""));
+    }
+}
+
+#[cfg(feature = "parallel")]
+fn rayon_threads() -> usize {
+    rayon::current_num_threads()
+}
+
+#[cfg(not(feature = "parallel"))]
+fn rayon_threads() -> usize {
+    1
+}

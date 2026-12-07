@@ -37,16 +37,14 @@ use crate::aarnn::dynamics::{
 use crate::aarnn::dynamics::{
     SpatialPoint3, apply_local_gap_junction_coupling, volume_transmission_factors_for_layer,
 };
-#[cfg(feature = "growth3d")]
 use crate::aarnn::plasticity::enforce_dale_matrix_cols_with_mask as dale_enforce_cols_with_mask;
 use crate::aarnn::plasticity::{
     PlasticityRule, RateHomeostat, ShortTermPlasticityParams, WeightProposal,
     apply_budgeted_synaptic_scaling_rows,
     apply_synaptic_scaling_matrix_rows as scale_synaptic_rows, apply_weight_delta,
-    commit_weight_proposals, enforce_dale_matrix_cols as dale_enforce_cols,
-    homeostatic_scale_rows_tracked, is_inhibitory_presyn as inferred_inhibitory_presyn,
-    should_release as should_release_ref, stp_update_slice as stp_update_slice_ref,
-    triplet_eta_scale, weight_delta,
+    commit_weight_proposals, homeostatic_scale_rows_tracked,
+    is_inhibitory_presyn as inferred_inhibitory_presyn, should_release as should_release_ref,
+    stp_update_slice as stp_update_slice_ref, triplet_eta_scale, weight_delta,
 };
 #[cfg(all(feature = "morpho", feature = "growth3d"))]
 use crate::aarnn::transmission::{
@@ -2155,6 +2153,19 @@ pub enum FieldApplicationError {
     InvalidLayer(u32),
 }
 
+/// Presynaptic polarity (`true` = inhibitory) of every column of every
+/// weight matrix, with the Dale pass's strictness and magnitude bound.
+#[derive(Clone, Debug)]
+struct DaleColumnMasks {
+    strictness: f64,
+    max_abs_w: f64,
+    w_in: Vec<bool>,
+    fwd: Vec<Vec<bool>>,
+    bwd: Vec<Vec<bool>>,
+    rec: Vec<Vec<bool>>,
+    out: Vec<bool>,
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct SimParallelStatus {
     pub enabled: bool,
@@ -4210,31 +4221,19 @@ impl Runner {
         inferred_inhibitory_presyn(pre_idx, inhibitory_fraction, salt)
     }
 
-    fn enforce_dale_matrix_cols(
-        mat: &mut Array2<f64>,
-        inhibitory_fraction: f64,
-        strictness: f64,
-        max_abs_w: f64,
-        salt: u64,
-    ) {
-        dale_enforce_cols(mat, inhibitory_fraction, strictness, max_abs_w, salt);
-    }
-
-    #[cfg(feature = "growth3d")]
-    fn enforce_dale_matrix_cols_with_mask(
-        mat: &mut Array2<f64>,
-        inhibitory_mask: &[bool],
-        strictness: f64,
-        max_abs_w: f64,
-    ) {
-        dale_enforce_cols_with_mask(mat, inhibitory_mask, strictness, max_abs_w);
-    }
-
-    fn enforce_dale_constraints(&mut self) {
+    /// Presynaptic polarity of every column of every weight matrix, as the
+    /// Dale pass enforces it, or `None` when Dale's principle is off
+    /// (`aarnn_dale_strictness` 0, or no typed cells and no inferred
+    /// inhibitory fraction).
+    ///
+    /// Typed cells take their polarity from their type; untyped columns use
+    /// the deterministic hashed fraction (`is_inhibitory_presyn`) with one
+    /// salt per matrix, exactly as the per-element enforcement used to.
+    fn dale_column_masks(&self) -> Option<DaleColumnMasks> {
         let strictness = self.net.aarnn_dale_strictness.clamp(0.0, 1.0) as f64;
         let inhibitory_fraction = self.net.aarnn_inhibitory_fraction.clamp(0.0, 1.0) as f64;
         if strictness <= 0.0 {
-            return;
+            return None;
         }
         let max_abs_w = self.stdp.w_max.abs().max(self.stdp.w_min.abs()).max(1.0e-6);
 
@@ -4250,8 +4249,13 @@ impl Runner {
         let explicit_hidden_types_available = false;
 
         if !explicit_hidden_types_available && inhibitory_fraction <= 0.0 {
-            return;
+            return None;
         }
+        let hashed = |cols: usize, salt: u64| -> Vec<bool> {
+            (0..cols)
+                .map(|i| Self::is_inhibitory_presyn(i, inhibitory_fraction, salt))
+                .collect()
+        };
 
         // Sensory columns are transducer channels. When the topology types
         // them explicitly, their polarity comes from those types; the hashed
@@ -4266,11 +4270,10 @@ impl Runner {
                 .all(|n| n.type_name.is_some());
         #[cfg(not(feature = "growth3d"))]
         let sensory_typed = false;
-        if sensory_typed {
+        let w_in = if sensory_typed {
             #[cfg(feature = "growth3d")]
             {
-                let mask: Vec<bool> = self
-                    .topo
+                self.topo
                     .sensory_nodes
                     .iter()
                     .map(|n| {
@@ -4278,145 +4281,112 @@ impl Runner {
                             .as_deref()
                             .is_some_and(Self::is_inhibitory_type_name)
                     })
-                    .collect();
-                Self::enforce_dale_matrix_cols_with_mask(
-                    &mut self.w_in,
-                    &mask,
-                    strictness,
-                    max_abs_w,
-                );
+                    .collect()
+            }
+            #[cfg(not(feature = "growth3d"))]
+            {
+                Vec::new()
             }
         } else {
-            Self::enforce_dale_matrix_cols(
-                &mut self.w_in,
-                inhibitory_fraction,
-                strictness,
-                max_abs_w,
-                0x1111,
-            );
-        }
+            hashed(self.w_in.ncols(), 0x1111)
+        };
 
+        // Columns of a hidden-to-hidden or output matrix are the cells of
+        // presynaptic layer `src`: typed cells keep their type's polarity.
         #[cfg(feature = "growth3d")]
-        {
-            for l in 0..self.w_hh_fwd.len() {
-                let cols = self.w_hh_fwd[l].ncols();
-                let mask: Vec<bool> = (0..cols)
-                    .map(|i| {
-                        if i < self.topo.layers.get(l).map(|v| v.len()).unwrap_or(0)
-                            && self.hidden_type_name(l, i).is_some()
-                        {
-                            self.hidden_is_inhibitory(l, i)
-                        } else {
-                            Self::is_inhibitory_presyn(i, inhibitory_fraction, 0x2200 + l as u64)
-                        }
-                    })
-                    .collect();
-                Self::enforce_dale_matrix_cols_with_mask(
-                    &mut self.w_hh_fwd[l],
-                    &mask,
-                    strictness,
-                    max_abs_w,
-                );
-            }
-            for l in 0..self.w_hh_bwd.len() {
-                let src_l = l + 1;
-                let cols = self.w_hh_bwd[l].ncols();
-                let mask: Vec<bool> = (0..cols)
-                    .map(|i| {
-                        if i < self.topo.layers.get(src_l).map(|v| v.len()).unwrap_or(0)
-                            && self.hidden_type_name(src_l, i).is_some()
-                        {
-                            self.hidden_is_inhibitory(src_l, i)
-                        } else {
-                            Self::is_inhibitory_presyn(i, inhibitory_fraction, 0x3300 + l as u64)
-                        }
-                    })
-                    .collect();
-                Self::enforce_dale_matrix_cols_with_mask(
-                    &mut self.w_hh_bwd[l],
-                    &mask,
-                    strictness,
-                    max_abs_w,
-                );
-            }
-            for l in 0..self.w_hh_rec.len() {
-                let cols = self.w_hh_rec[l].ncols();
-                let mask: Vec<bool> = (0..cols)
-                    .map(|i| {
-                        if i < self.topo.layers.get(l).map(|v| v.len()).unwrap_or(0)
-                            && self.hidden_type_name(l, i).is_some()
-                        {
-                            self.hidden_is_inhibitory(l, i)
-                        } else {
-                            Self::is_inhibitory_presyn(i, inhibitory_fraction, 0x4400 + l as u64)
-                        }
-                    })
-                    .collect();
-                Self::enforce_dale_matrix_cols_with_mask(
-                    &mut self.w_hh_rec[l],
-                    &mask,
-                    strictness,
-                    max_abs_w,
-                );
-            }
-            let (_, out_l) = self.get_io_layers();
-            let out_cols = self.w_out.ncols();
-            let out_mask: Vec<bool> = (0..out_cols)
+        let layer_mask = |src: usize, cols: usize, salt: u64| -> Vec<bool> {
+            (0..cols)
                 .map(|i| {
-                    if i < self.topo.layers.get(out_l).map(|v| v.len()).unwrap_or(0)
-                        && self.hidden_type_name(out_l, i).is_some()
+                    if i < self.topo.layers.get(src).map(|v| v.len()).unwrap_or(0)
+                        && self.hidden_type_name(src, i).is_some()
                     {
-                        self.hidden_is_inhibitory(out_l, i)
+                        self.hidden_is_inhibitory(src, i)
                     } else {
-                        Self::is_inhibitory_presyn(i, inhibitory_fraction, 0x5500)
+                        Self::is_inhibitory_presyn(i, inhibitory_fraction, salt)
                     }
                 })
-                .collect();
-            Self::enforce_dale_matrix_cols_with_mask(
-                &mut self.w_out,
-                &out_mask,
-                strictness,
-                max_abs_w,
-            );
-        }
-
+                .collect()
+        };
         #[cfg(not(feature = "growth3d"))]
-        {
-            for (l, mat) in self.w_hh_fwd.iter_mut().enumerate() {
-                Self::enforce_dale_matrix_cols(
-                    mat,
-                    inhibitory_fraction,
-                    strictness,
-                    max_abs_w,
-                    0x2200 + l as u64,
-                );
-            }
-            for (l, mat) in self.w_hh_bwd.iter_mut().enumerate() {
-                Self::enforce_dale_matrix_cols(
-                    mat,
-                    inhibitory_fraction,
-                    strictness,
-                    max_abs_w,
-                    0x3300 + l as u64,
-                );
-            }
-            for (l, mat) in self.w_hh_rec.iter_mut().enumerate() {
-                Self::enforce_dale_matrix_cols(
-                    mat,
-                    inhibitory_fraction,
-                    strictness,
-                    max_abs_w,
-                    0x4400 + l as u64,
-                );
-            }
-            Self::enforce_dale_matrix_cols(
-                &mut self.w_out,
-                inhibitory_fraction,
-                strictness,
-                max_abs_w,
-                0x5500,
-            );
+        let layer_mask = |_src: usize, cols: usize, salt: u64| -> Vec<bool> { hashed(cols, salt) };
+
+        let fwd = self
+            .w_hh_fwd
+            .iter()
+            .enumerate()
+            .map(|(l, m)| layer_mask(l, m.ncols(), 0x2200 + l as u64))
+            .collect();
+        let bwd = self
+            .w_hh_bwd
+            .iter()
+            .enumerate()
+            .map(|(l, m)| layer_mask(l + 1, m.ncols(), 0x3300 + l as u64))
+            .collect();
+        let rec = self
+            .w_hh_rec
+            .iter()
+            .enumerate()
+            .map(|(l, m)| layer_mask(l, m.ncols(), 0x4400 + l as u64))
+            .collect();
+        let (_, out_l) = self.get_io_layers();
+        let out = layer_mask(out_l, self.w_out.ncols(), 0x5500);
+        Some(DaleColumnMasks {
+            strictness,
+            max_abs_w,
+            w_in,
+            fwd,
+            bwd,
+            rec,
+            out,
+        })
+    }
+
+    fn enforce_dale_constraints(&mut self) {
+        let Some(masks) = self.dale_column_masks() else {
+            return;
+        };
+        let (s, m) = (masks.strictness, masks.max_abs_w);
+        dale_enforce_cols_with_mask(&mut self.w_in, &masks.w_in, s, m);
+        for (mat, mask) in self.w_hh_fwd.iter_mut().zip(&masks.fwd) {
+            dale_enforce_cols_with_mask(mat, mask, s, m);
         }
+        for (mat, mask) in self.w_hh_bwd.iter_mut().zip(&masks.bwd) {
+            dale_enforce_cols_with_mask(mat, mask, s, m);
+        }
+        for (mat, mask) in self.w_hh_rec.iter_mut().zip(&masks.rec) {
+            dale_enforce_cols_with_mask(mat, mask, s, m);
+        }
+        dale_enforce_cols_with_mask(&mut self.w_out, &masks.out, s, m);
+    }
+
+    /// Number of stored weights that break Dale's principle as the Dale pass
+    /// defines it: a synapse whose sign disagrees with its presynaptic cell's
+    /// polarity, or whose magnitude exceeds the STDP bound. Zero when Dale's
+    /// principle is off. A full scan; for tests and offline probes.
+    pub fn dale_violation_count(&self) -> usize {
+        let Some(masks) = self.dale_column_masks() else {
+            return 0;
+        };
+        let limit = masks.max_abs_w * (1.0 + 1.0e-12);
+        let count = |mat: &Array2<f64>, mask: &[bool]| -> usize {
+            mat.indexed_iter()
+                .filter(|&((_, i), &w)| {
+                    let inhibitory = mask.get(i).copied().unwrap_or(false);
+                    (inhibitory && w > 0.0) || (!inhibitory && w < 0.0) || w.abs() > limit
+                })
+                .count()
+        };
+        let mut n = count(&self.w_in, &masks.w_in);
+        for (mat, mask) in self.w_hh_fwd.iter().zip(&masks.fwd) {
+            n += count(mat, mask);
+        }
+        for (mat, mask) in self.w_hh_bwd.iter().zip(&masks.bwd) {
+            n += count(mat, mask);
+        }
+        for (mat, mask) in self.w_hh_rec.iter().zip(&masks.rec) {
+            n += count(mat, mask);
+        }
+        n + count(&self.w_out, &masks.out)
     }
 
     fn apply_synaptic_scaling_matrix_rows(mat: &mut Array2<f64>, strength: f64, target: f64) {
