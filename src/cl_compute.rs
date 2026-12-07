@@ -1832,6 +1832,16 @@ impl OpenCLManager {
             Err(anyhow::anyhow!(
                 "CUDA GPU disabled by NM_GPU_BACKEND=opencl"
             ))
+        } else if !crate::gpu_api::cuda_libraries_present() {
+            // No libcuda/libcudart: cudarc would panic on its first call
+            // (caught, but a backtrace in every node's start-up log).
+            nm_log!(
+                "[compute.cuda] detected_gpu_count={} libraries=absent action=skip_cuda",
+                nvidia_cuda_gpu_count()
+            );
+            Err(anyhow::anyhow!(
+                "the CUDA driver/runtime libraries (libcuda, libcudart) cannot be loaded on this host"
+            ))
         } else {
             let probed = nvidia_cuda_gpu_count();
             if probed > 0 {
@@ -3557,6 +3567,21 @@ mod tests {
         }
         OpenCLManager::new_with_preferred_device_index(0)
             .expect("selected accelerator must pass reference equivalence");
+    }
+
+    /// Without libcuda/libcudart the CUDA candidate is an error, never a
+    /// cudarc panic (seen 7 Dec 2026 in every GPU-less node's start-up log).
+    /// Only meaningful on a host without the libraries; elsewhere it returns.
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn a_host_without_cuda_libraries_gets_an_error_not_a_panic() {
+        if crate::gpu_api::cuda_libraries_present() {
+            return;
+        }
+        let attempt = std::panic::catch_unwind(|| {
+            let _ = OpenCLManager::new_with_preferred_device_index(0);
+        });
+        assert!(attempt.is_ok(), "the CUDA probe panicked without CUDA");
     }
 
     /// The preferred constructor stops at the first backend that passes, so a
