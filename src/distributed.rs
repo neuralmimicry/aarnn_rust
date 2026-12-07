@@ -5100,6 +5100,9 @@ const ACTIVITY_DEMAND_WINDOW: Duration = Duration::from_secs(10);
 /// Without a recent reader the projection is refreshed at most this often,
 /// so the first read after an idle period sees state at most this old.
 const ACTIVITY_IDLE_PUBLISH_INTERVAL: Duration = Duration::from_secs(1);
+/// Until the worker's first publication an activity read may wait this long
+/// for the Runner (a shared-brain first step takes up to ~2.5 s).
+const ACTIVITY_FIRST_READ_WAIT: Duration = Duration::from_secs(3);
 
 /// What `GetNetworkActivity` reports for one network after its latest step,
 /// before the node's provisional-preload mask. The network worker publishes
@@ -12214,6 +12217,11 @@ impl DistributedNode {
                     }
                 }
                 crate::monitor::PaceAction::Hold(pause) => {
+                    // Commands can change a held network; keep readers
+                    // current without waiting for the Runner lock.
+                    if let Ok(net) = net_arc.try_read() {
+                        net.publish_activity();
+                    }
                     tokio::select! {
                         _ = shutdown.changed() => {}
                         _ = tokio::time::sleep(pause) => {}
@@ -12227,6 +12235,7 @@ impl DistributedNode {
                         lock_external_sensory_ingress(&sensory_ingress).sync_network_metadata(&net);
                         nm_err!("[error] {}", reason);
                     }
+                    net.publish_activity();
                     continue;
                 }
             }
@@ -14538,10 +14547,9 @@ impl DistributedNeuromorphic for DistributedNode {
         });
         let projection = match published {
             Some(projection) => projection,
-            // Nothing is published until the worker's first step. An idle
-            // network answers at once; one inside that step is reported busy
-            // rather than waited for.
-            None => match net_arc.try_read() {
+            // Nothing is published until the worker's first step completes;
+            // start-up callers wait for it within a short bound.
+            None => match tokio::time::timeout(ACTIVITY_FIRST_READ_WAIT, net_arc.read()).await {
                 Ok(net) => Arc::new(NetworkActivityProjection::capture(&net)),
                 Err(_) => {
                     return Err(Status::unavailable(
@@ -16311,21 +16319,26 @@ mod tests {
                     })),
                 )
                 .await
-                .expect("activity reads never wait for a running step")
+                .expect("activity reads stay bounded")
             }
         };
 
-        // Before the worker's first publication a running step is reported
-        // busy at once instead of being waited for.
-        let writer = network.write().await;
+        // Before the worker's first publication a read waits, within a short
+        // bound, for the running step instead of failing.
+        let writer = Arc::clone(&network).write_owned().await;
+        let release = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            drop(writer);
+        });
         assert_eq!(
             read_activity()
                 .await
-                .expect_err("nothing is published yet")
-                .code(),
-            tonic::Code::Unavailable
+                .expect("activity once the first step ends")
+                .into_inner()
+                .sim_step,
+            7
         );
-        drop(writer);
+        release.await.expect("release task");
 
         // The worker publishes after each step; a reader is answered from that
         // projection while the next step holds the Runner lock.
