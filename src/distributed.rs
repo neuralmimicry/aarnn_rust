@@ -152,6 +152,9 @@ const EXTERNAL_SENSORY_PREPARE_RETRY_DELAY: Duration = Duration::from_millis(10)
 const DEFAULT_SPIKE_BURST_TIMEOUT_MS: u64 = 120;
 /// Timeout budget for short-lived gRPC connections used by burst forwarding.
 const SPIKE_BURST_CONNECT_TIMEOUT: Duration = Duration::from_millis(80);
+/// Bound on opening a persistent spike stream. Only the start is bounded;
+/// the stream itself stays open for as long as both peers keep it.
+const SPIKE_STREAM_START_TIMEOUT: Duration = Duration::from_secs(3);
 /// EWMA smoothing for per-peer transport latency tracking.
 const SPIKE_LATENCY_EWMA_ALPHA: f64 = 0.2;
 /// Consecutive failures before preferring the alternate transport method.
@@ -1120,6 +1123,14 @@ fn normalize_peer_address(advertised: &str, remote_addr: Option<SocketAddr>) -> 
     (display_addr, connect_addr)
 }
 
+/// Connect a peer client within `timeout_budget`.
+///
+/// The budget bounds connection setup only. Peer clients are cached in
+/// `NodeState::clients` and shared by spike, sensory, snapshot and GA
+/// callers, so the channel carries no request timeout: a channel-wide
+/// `Endpoint::timeout` would hand the 80 ms budget of whichever burst sender
+/// connected first to every later call. Each call sets its own deadline
+/// (`tokio::time::timeout` or `Request::set_timeout`).
 async fn connect_peer_with_timeout(
     addr: &str,
     timeout_budget: Duration,
@@ -1129,9 +1140,8 @@ async fn connect_peer_with_timeout(
     } else {
         format!("http://{}", addr)
     };
-    let endpoint = crate::management::grpc_client_endpoint(&target)?
-        .connect_timeout(timeout_budget)
-        .timeout(timeout_budget);
+    let endpoint =
+        crate::management::grpc_client_endpoint(&target)?.connect_timeout(timeout_budget);
     match tokio::time::timeout(
         timeout_budget,
         DistributedNeuromorphicClient::connect(endpoint),
@@ -9670,7 +9680,22 @@ impl DistributedNode {
                     return;
                 }
             };
-            let response = client.stream_spikes(request).await;
+            let response = match tokio::time::timeout(
+                SPIKE_STREAM_START_TIMEOUT,
+                client.stream_spikes(request),
+            )
+            .await
+            {
+                Ok(response) => response,
+                Err(_) => {
+                    nm_err!(
+                        "[warn] spike stream start {} timed out after {:?}",
+                        addr,
+                        SPIKE_STREAM_START_TIMEOUT
+                    );
+                    return;
+                }
+            };
 
             let mut inbound = match response {
                 Ok(resp) => {
@@ -19322,6 +19347,81 @@ mod tests {
         );
         assert_eq!(committed(), Some((6, vec![1, 1])));
         assert_eq!(superseded(), 6);
+    }
+
+    /// Peer clients are cached and shared. A client first connected by the
+    /// 80 ms burst path must not impose that budget on a later sensory
+    /// prepare (or snapshot) sent through the same cached channel.
+    #[tokio::test]
+    async fn burst_connect_budget_does_not_bound_later_calls_on_a_cached_client() {
+        use proto::distributed_neuromorphic_server::DistributedNeuromorphicServer;
+        use tokio_stream::wrappers::TcpListenerStream;
+
+        let bridge = DistributedNode::new("bridge".to_owned(), false);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind bridge RPC listener");
+        let address = format!(
+            "http://{}",
+            listener.local_addr().expect("bridge listener address")
+        );
+        let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+        let bridge_for_server = bridge.clone();
+        let server = tokio::spawn(async move {
+            tonic::transport::Server::builder()
+                .add_service(DistributedNeuromorphicServer::new(bridge_for_server))
+                .serve_with_incoming_shutdown(TcpListenerStream::new(listener), async move {
+                    let _ = shutdown_rx.await;
+                })
+                .await
+                .expect("serve bridge RPC");
+        });
+
+        let sender = DistributedNode::new("orchestrator".to_owned(), true);
+        let burst_client = connect_peer_with_timeout(&address, SPIKE_BURST_CONNECT_TIMEOUT)
+            .await
+            .expect("burst-path connect");
+        sender
+            .state
+            .write()
+            .await
+            .clients
+            .insert("bridge".to_owned(), burst_client);
+
+        // The bridge answers only after a pause far beyond the burst budget.
+        let busy = Arc::clone(&bridge.state).write_owned().await;
+        let release = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            drop(busy);
+        });
+        let started = std::time::Instant::now();
+        let error = sender
+            .prepare_remote_sensory_frame(
+                "bridge",
+                &address,
+                proto::SensoryInputFrame {
+                    schema_version: SENSORY_INPUT_FRAME_SCHEMA_VERSION,
+                    network_id: "unloaded-brain".to_owned(),
+                    source_node_id: "orchestrator".to_owned(),
+                    session_id: "webots".to_owned(),
+                    frame_sequence: 0,
+                    step_index: 0,
+                    spikes: vec![1],
+                    active_spike_indices: Vec::new(),
+                    active_spike_indices_present: false,
+                },
+            )
+            .await
+            .expect_err("the bridge hosts no such network");
+        assert!(
+            error.contains("not loaded"),
+            "the prepare must reach the bridge instead of expiring: {error}"
+        );
+        assert!(started.elapsed() >= Duration::from_millis(250));
+        release.await.expect("release task");
+
+        let _ = shutdown_tx.send(());
+        server.await.expect("join bridge RPC server");
     }
 
     #[test]
