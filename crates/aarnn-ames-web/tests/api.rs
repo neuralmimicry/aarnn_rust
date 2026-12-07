@@ -1238,3 +1238,75 @@ async fn service_access_without_customers_fails_closed_and_off_needs_loopback() 
     c.auth = AuthMode::Off;
     assert!(c.validate().is_err());
 }
+
+/// A node process steps several networks and reports each under the same
+/// node id: the hub keeps every network's report (keyed by node and
+/// network) and sums them per node, instead of letting the last report
+/// replace the others.
+#[tokio::test]
+async fn several_networks_on_one_node_are_all_counted() {
+    let e = env_with("multinet", |c| c.unmet_window_s = 0.0);
+    let (s, v) = post_json(
+        &e.router,
+        "/api/ames/v1/fpaa/boards/heartbeat",
+        &heartbeat("pika-crowpi2", "crowpi2", 4),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    for (network, unmet, wanted, rtt) in [("brain-a", 1, 2, 3.5), ("brain-b", 2, 3, 2.5)] {
+        let demand = json!({
+            "node_id": "native-qc01", "host": "qc01", "network_id": network,
+            "layers_total": 4, "layers_fpaa_served": 0, "layers_wanting_fpaa_unserved": unmet,
+            "kernels_wanted": {"fpaa_rhythm": unmet, "active_dendrite": wanted},
+            "rtt_ms_to_boards": {"pika-crowpi2": rtt}, "interval_s": 15
+        });
+        let (s, v) = post_json(&e.router, "/api/ames/v1/fpaa/demand", &demand).await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+    }
+    let (_, c) = get(&e.router, "/api/ames/v1/capacity").await;
+    assert_eq!(c["demand_unmet"], 3, "both networks count: {c}");
+    let nodes = c["by_node"].as_array().unwrap();
+    assert_eq!(nodes.len(), 2, "one entry per network");
+    let qc01 = c["by_host"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|h| h["host"] == "qc01")
+        .unwrap();
+    assert_eq!(qc01["nodes_live"], 1, "one node");
+    assert_eq!(qc01["demand_unmet"], 3);
+    assert_eq!(qc01["kernel_demand"]["active_dendrite"], 5);
+    let (_, _, m) = get_raw(&e.router, "/metrics").await;
+    let unmet: Vec<&str> = m
+        .lines()
+        .filter(|l| l.starts_with("ames_fpaa_demand_unmet{"))
+        .collect();
+    assert_eq!(
+        unmet,
+        vec!["ames_fpaa_demand_unmet{node=\"native-qc01\",host=\"qc01\"} 3"],
+        "one series per node"
+    );
+    let rtt: Vec<&str> = m
+        .lines()
+        .filter(|l| l.starts_with("ames_fpaa_rtt_ms{"))
+        .collect();
+    assert_eq!(
+        rtt,
+        vec!["ames_fpaa_rtt_ms{node=\"native-qc01\",board=\"pika-crowpi2\"} 2.5"],
+        "one series per node and board, the lowest"
+    );
+    assert!(
+        m.contains("ames_fpaa_kernel_demand{kernel=\"active_dendrite\",host=\"qc01\"} 5"),
+        "{m}"
+    );
+    // A newer report for one network replaces only that network's entry.
+    let again = json!({
+        "node_id": "native-qc01", "host": "qc01", "network_id": "brain-a",
+        "layers_total": 4, "layers_fpaa_served": 0, "layers_wanting_fpaa_unserved": 0,
+        "kernels_wanted": {}, "rtt_ms_to_boards": {"pika-crowpi2": 3.0}, "interval_s": 15
+    });
+    let (s, _) = post_json(&e.router, "/api/ames/v1/fpaa/demand", &again).await;
+    assert_eq!(s, StatusCode::OK);
+    let (_, c) = get(&e.router, "/api/ames/v1/capacity").await;
+    assert_eq!(c["demand_unmet"], 2);
+}

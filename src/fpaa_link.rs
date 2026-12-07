@@ -64,7 +64,15 @@ use crate::runner::{LayerFieldSource, Runner};
 /// Attach the orchestrator or a replay to `runner` as configured by the
 /// environment. Returns a one-line description of what was attached.
 pub fn attach_from_env(runner: &mut Runner) -> Option<String> {
-    imp::attach_from_env(runner)
+    imp::attach_from_env(runner, None)
+}
+
+/// [`attach_from_env`] for one network of a process that steps several:
+/// its demand reports name `network` (a valid id) instead of the process's
+/// brain id, so the AMES hub keeps one report per network rather than
+/// letting each network's report replace the others'.
+pub fn attach_from_env_for(runner: &mut Runner, network: &str) -> Option<String> {
+    imp::attach_from_env(runner, Some(network))
 }
 
 static PROCESS_IDENTITY: std::sync::OnceLock<(String, String)> = std::sync::OnceLock::new();
@@ -103,7 +111,7 @@ pub fn configured() -> bool {
 mod imp {
     use super::Runner;
 
-    pub fn attach_from_env(_runner: &mut Runner) -> Option<String> {
+    pub fn attach_from_env(_runner: &mut Runner, _network: Option<&str>) -> Option<String> {
         let wanted = std::env::var("AARNN_FPAA_ORCHESTRATOR")
             .ok()
             .filter(|v| !v.trim().is_empty() && !v.eq_ignore_ascii_case("off"))
@@ -122,7 +130,7 @@ mod imp {
 pub use imp::{
     AppliedFieldRecord, NodeIdentity, OrchestratorFieldSource, ReplayFieldSource, amplitude_max,
     node_identity, runtime_config, software_kernel_instances, software_kernel_instances_for,
-    source_from_spec,
+    source_from_spec, source_from_spec_for,
 };
 
 #[cfg(feature = "fpaa-orchestrator")]
@@ -426,17 +434,33 @@ mod imp {
         pub brain_id: String,
     }
 
+    impl NodeIdentity {
+        /// The identity one network of a multi-network process reports
+        /// demand under: the same node, with `network` (when it is a valid
+        /// id) in place of the process's brain id.
+        pub fn for_network(mut self, network: Option<&str>) -> Self {
+            if let Some(network) = network
+                .map(str::trim)
+                .filter(|n| orch::gateway::valid_name(n, 128))
+            {
+                self.brain_id = network.to_string();
+            }
+            self
+        }
+    }
+
     pub fn node_identity() -> NodeIdentity {
+        let local = orch::gateway::local_hostname();
         let host = env("AARNN_FPAA_HOST")
             .map(|h| orch::gateway::short_host(&h))
-            .unwrap_or_else(orch::gateway::local_hostname);
+            .unwrap_or_else(|| local.clone());
         let process = super::process_identity();
         let node_id = env("AARNN_FPAA_NODE_ID")
             .or_else(|| env("NM_NODE_ID"))
             .or_else(|| env("AARNN_NODE_ID"))
             .or_else(|| process.map(|(node, _)| node.clone()))
             .filter(|n| orch::gateway::valid_name(n, 128))
-            .unwrap_or_else(|| format!("{host}-{}", std::process::id()));
+            .unwrap_or_else(|| fallback_node_id(&host, &local, std::process::id()));
         let brain_id = env("AARNN_FPAA_BRAIN_ID")
             .or_else(|| env("NM_BRAIN_ID"))
             .or_else(|| {
@@ -449,6 +473,23 @@ mod imp {
             node_id,
             host,
             brain_id,
+        }
+    }
+
+    /// A node id when nothing names the process: `<host>-<pid>`, or, when
+    /// the process's own hostname differs from the host it runs on (a
+    /// container, where every pod's first process is pid 1),
+    /// `<host>-<hostname>`, so two pods on one host stay two nodes.
+    pub(crate) fn fallback_node_id(host: &str, local: &str, pid: u32) -> String {
+        let id = if local != host && local != "localhost" {
+            format!("{host}-{local}")
+        } else {
+            format!("{host}-{pid}")
+        };
+        if orch::gateway::valid_name(&id, 128) {
+            id
+        } else {
+            format!("{host}-{pid}")
         }
     }
 
@@ -591,7 +632,7 @@ mod imp {
         (0.7 * gap / tau).clamp(1e-4, crate::field_events::MAX_LAYER_RHYTHM_AMPLITUDE)
     }
 
-    pub fn attach_from_env(runner: &mut Runner) -> Option<String> {
+    pub fn attach_from_env(runner: &mut Runner, network: Option<&str>) -> Option<String> {
         if let Ok(path) = std::env::var("AARNN_FPAA_REPLAY") {
             if !path.trim().is_empty() {
                 return match ReplayFieldSource::from_log(Path::new(&path)) {
@@ -618,7 +659,7 @@ mod imp {
         let log = std::env::var("AARNN_FPAA_ORCHESTRATOR_LOG")
             .ok()
             .filter(|p| !p.trim().is_empty());
-        match source_from_spec(runner, spec, log.as_deref().map(Path::new)) {
+        match source_from_spec_for(runner, spec, log.as_deref().map(Path::new), network) {
             Ok((source, note)) => {
                 runner.attach_layer_field_source(Box::new(source));
                 Some(note)
@@ -640,11 +681,22 @@ mod imp {
         spec: &str,
         log: Option<&Path>,
     ) -> Result<(OrchestratorFieldSource, String), String> {
+        source_from_spec_for(runner, spec, log, None)
+    }
+
+    /// [`source_from_spec`] for one network of a process that steps several
+    /// (see [`super::attach_from_env_for`]).
+    pub fn source_from_spec_for(
+        runner: &Runner,
+        spec: &str,
+        log: Option<&Path>,
+        network: Option<&str>,
+    ) -> Result<(OrchestratorFieldSource, String), String> {
         let (kind, arg) = spec.split_once(':').unwrap_or((spec, ""));
         let kind_lc = kind.to_ascii_lowercase();
         let mut cfg = orch::OrchestratorConfig::default();
         cfg.amplitude_max = amplitude_max(runner);
-        let ident = node_identity();
+        let ident = node_identity().for_network(network);
         let mut hub: Option<String> = None;
         let board: Box<dyn orch::FpaaBoard> = match kind_lc.as_str() {
             "sim" | "software" => {
@@ -845,6 +897,35 @@ mod tests {
             "replay diverged from the live run"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_container_names_itself_by_its_own_hostname_not_pid_1() {
+        use super::imp::fallback_node_id;
+        // Two pods on qc05 both run as pid 1: their hostnames keep them apart.
+        assert_eq!(
+            fallback_node_id("qc05", "aarnn-web-ui-76d4bfdd98-bscdq", 1),
+            "qc05-aarnn-web-ui-76d4bfdd98-bscdq"
+        );
+        assert_eq!(fallback_node_id("qc05", "qc05", 4242), "qc05-4242");
+        assert_eq!(fallback_node_id("qc05", "localhost", 7), "qc05-7");
+        let long = "p".repeat(200);
+        assert_eq!(fallback_node_id("qc05", &long, 9), "qc05-9");
+    }
+
+    #[test]
+    fn each_network_reports_demand_under_its_own_id() {
+        let node = NodeIdentity {
+            node_id: "native-qc03".into(),
+            host: "qc03".into(),
+            brain_id: "tenant-aarnn".into(),
+        };
+        let shared = node.clone().for_network(Some("neuralmimicry-shared-snn"));
+        assert_eq!(shared.node_id, "native-qc03", "same node");
+        assert_eq!(shared.host, "qc03");
+        assert_eq!(shared.brain_id, "neuralmimicry-shared-snn");
+        assert_eq!(node.clone().for_network(None), node);
+        assert_eq!(node.clone().for_network(Some("not/valid")), node);
     }
 
     #[test]

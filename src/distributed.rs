@@ -4821,7 +4821,12 @@ impl ManagedNetwork {
         if !crate::fpaa_link::configured() {
             return;
         }
-        self.ensure_fpaa_link_with(std::time::Instant::now(), crate::fpaa_link::attach_from_env);
+        // Each network reports its own FPAA demand: several networks share
+        // this node's id, and the AMES hub keys demand by node and network.
+        let network = self.id.clone();
+        self.ensure_fpaa_link_with(std::time::Instant::now(), |runner| {
+            crate::fpaa_link::attach_from_env_for(runner, &network)
+        });
     }
 
     /// [`Self::ensure_fpaa_link`] once the environment asks for a link, with
