@@ -2211,7 +2211,13 @@ impl OwnedWeightMatrices {
 /// the Dale pass), in ms of simulated time; `NM_SLOW_MAINTENANCE_INTERVAL_MS`
 /// overrides it, and a value at or below the step (`dt`) restores the
 /// per-step schedule.
-pub const SLOW_MAINTENANCE_INTERVAL_MS_DEFAULT: f64 = 20.0;
+///
+/// Row-sum scaling on the shipped profiles has a time constant of about
+/// 50 ms (strength 0.02 per 1 ms step). On a 1200-cell network with the
+/// shared brain's settings, 3 s runs at 5 ms stayed within the run-to-run
+/// spread of the per-step schedule (layer rates +7 %, weights -1 %); 10 ms
+/// and 20 ms raised the rate of the low-rate layer by about 18 % and 43 %.
+pub const SLOW_MAINTENANCE_INTERVAL_MS_DEFAULT: f64 = 5.0;
 
 /// Simulated ms between full connection-presence flushes under the
 /// amortised schedule (rows that change are flushed at once regardless).
