@@ -99,10 +99,10 @@ pub fn autosave_min_interval_ms_from_env() -> u64 {
         .saturating_mul(1000)
 }
 
-/// Minimum wall time between manifest writes on steps that do not take a
-/// snapshot (`NM_RUNTIME_MANIFEST_PERSIST_INTERVAL_MS`, default 5000). The
-/// manifest only carries progress metadata; writing and syncing it on every
-/// step is pure IO load.
+/// No longer used: plain steps do not write the manifest at all (it is
+/// written with autosaves and lifecycle changes). Kept, with
+/// `NM_RUNTIME_MANIFEST_PERSIST_INTERVAL_MS`, so existing configs and callers
+/// still build.
 pub fn manifest_persist_interval_ms_from_env() -> u64 {
     env_u64("NM_RUNTIME_MANIFEST_PERSIST_INTERVAL_MS").unwrap_or(5000)
 }
@@ -203,7 +203,11 @@ fn generate_workspace_id(name: Option<&str>) -> String {
     format!("{}-{:08x}", base, fastrand::u32(..))
 }
 
-fn atomic_write(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
+/// Write `path` atomically (temporary file, fsync, rename, fsync the
+/// directory) and return the identity of the file written, taken from the
+/// temporary file's descriptor: a rename keeps the inode, size and mtime, so
+/// no later stat by path (which could see another writer's file) is needed.
+fn atomic_write(path: &Path, bytes: &[u8]) -> anyhow::Result<FileIdentity> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)
             .with_context(|| format!("failed to create parent dir '{}'", parent.display()))?;
@@ -215,6 +219,11 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
         .with_context(|| format!("failed to write temp file '{}'", tmp_path.display()))?;
     file.sync_all()
         .with_context(|| format!("failed to flush temp file '{}'", tmp_path.display()))?;
+    let identity = FileIdentity::of(
+        &file
+            .metadata()
+            .with_context(|| format!("failed to stat temp file '{}'", tmp_path.display()))?,
+    );
     std::fs::rename(&tmp_path, path).with_context(|| {
         format!(
             "failed to rename temp file '{}' to '{}'",
@@ -228,7 +237,7 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
             .sync_all()
             .with_context(|| format!("failed to flush parent '{}'", parent.display()))?;
     }
-    Ok(())
+    Ok(identity)
 }
 
 fn read_if_exists(path: &Path) -> anyhow::Result<Option<String>> {
@@ -313,22 +322,6 @@ fn cleanup_stale_atomic_temps(root: &Path, max_age: Duration) -> anyhow::Result<
         }
     }
     Ok(removed)
-}
-
-fn file_modified_ms(path: &Path) -> anyhow::Result<Option<u64>> {
-    if !path.exists() {
-        return Ok(None);
-    }
-    let modified = std::fs::metadata(path)
-        .with_context(|| format!("failed to stat '{}'", path.display()))?
-        .modified()
-        .with_context(|| format!("failed to read mtime for '{}'", path.display()))?;
-    Ok(Some(
-        modified
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_millis() as u64,
-    ))
 }
 
 #[derive(Clone, Debug)]
@@ -672,7 +665,7 @@ impl ContinuumAutoscaler {
     fn save_state(&self, state: &ContinuumAutoscalerState) -> anyhow::Result<()> {
         let bytes =
             serde_json::to_vec_pretty(state).context("failed to encode autoscaler state")?;
-        atomic_write(&self.state_path(), &bytes)
+        atomic_write(&self.state_path(), &bytes).map(|_| ())
     }
 
     fn build_recruit_payload(&self, host: &str) -> serde_json::Value {
@@ -1073,7 +1066,7 @@ pub struct RuntimeConfig {
     pub autosave_steps: u64,
     /// See `autosave_min_interval_ms_from_env`.
     pub autosave_min_interval_ms: u64,
-    /// See `manifest_persist_interval_ms_from_env`.
+    /// Unused; see `manifest_persist_interval_ms_from_env`.
     pub manifest_persist_interval_ms: u64,
     pub continuum: Option<ContinuumAutoscalerConfig>,
     pub reconcile_interval_ms: u64,
@@ -1227,8 +1220,8 @@ struct WorkspaceHandle {
     resume_suppressed: AtomicBool,
     stepping: AtomicBool,
     avg_step_time_micros: AtomicU64,
-    /// Wall time (ms) of the last manifest write on a non-snapshot step.
-    last_manifest_persist_ms: AtomicU64,
+    /// Writes of this workspace's files and what this process last wrote.
+    persist: PersistState,
     status_cache: RwLock<crate::engine::EngineStatus>,
     activity_cache: RwLock<crate::engine::EngineActivity>,
     /// AER input frames waiting for the scheduler, applied one per step.
@@ -1314,7 +1307,8 @@ pub struct RuntimeManager {
     load_existing_lock: AsyncMutex<()>,
     display_projection_slot: Arc<Semaphore>,
     scheduler_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
-    last_reconcile_ms: AtomicU64,
+    /// When the reconciler last removed stale atomic-write temporaries.
+    last_temp_cleanup_ms: AtomicU64,
     last_autoscaler_ms: AtomicU64,
     #[cfg(feature = "sysinfo")]
     system: tokio::sync::Mutex<sysinfo::System>,
@@ -1381,7 +1375,7 @@ impl RuntimeManager {
             load_existing_lock: AsyncMutex::new(()),
             display_projection_slot: Arc::new(Semaphore::new(1)),
             scheduler_task: Mutex::new(None),
-            last_reconcile_ms: AtomicU64::new(0),
+            last_temp_cleanup_ms: AtomicU64::new(0),
             last_autoscaler_ms: AtomicU64::new(0),
             #[cfg(feature = "sysinfo")]
             system: tokio::sync::Mutex::new(sysinfo::System::new()),
@@ -1672,7 +1666,7 @@ impl RuntimeManager {
             resume_suppressed: AtomicBool::new(false),
             stepping: AtomicBool::new(false),
             avg_step_time_micros: AtomicU64::new(0),
-            last_manifest_persist_ms: AtomicU64::new(0),
+            persist: PersistState::default(),
             status_cache: RwLock::new(status),
             activity_cache: RwLock::new(activity),
             pending_sensory: Mutex::new(VecDeque::new()),
@@ -1712,6 +1706,13 @@ impl RuntimeManager {
         let lease = self
             .acquire_workspace_lease(&handle, Duration::from_secs(5))
             .await?;
+        // Stepping is paused. Stop all writes: wait for one in progress and
+        // drop a queued autosave, so nothing recreates the directory after it
+        // moves to trash.
+        let handle_for_close = handle.clone();
+        tokio::task::spawn_blocking(move || handle_for_close.persist.close())
+            .await
+            .context("workspace close task failed")?;
         self.workspaces.write().await.remove(&key);
         // The lease is an open, locked file inside the workspace directory.
         // Removing the directory while it is open fails on NFS (the client
@@ -2437,6 +2438,27 @@ impl RuntimeManager {
             let interval = Duration::from_millis(manager.config.tick_interval_ms.max(1));
             let first_tick = tokio::time::Instant::now()
                 + Duration::from_millis(manager.config.initial_reconcile_delay_ms);
+            // Filesystem work on its own task, at its own pace.
+            let maintenance = {
+                let manager = manager.clone();
+                let mut stop_rx = stop_rx.clone();
+                tokio::spawn(async move {
+                    let every =
+                        Duration::from_millis(manager.config.reconcile_interval_ms.max(100));
+                    let mut ticker = tokio::time::interval_at(first_tick, every);
+                    ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
+                    loop {
+                        tokio::select! {
+                            _ = stop_rx.changed() => {
+                                if *stop_rx.borrow() {
+                                    break;
+                                }
+                            }
+                            _ = ticker.tick() => manager.maintenance_pass().await,
+                        }
+                    }
+                })
+            };
             let mut ticker = tokio::time::interval_at(first_tick, interval);
             ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
             loop {
@@ -2453,28 +2475,46 @@ impl RuntimeManager {
                     }
                 }
             }
+            let _ = maintenance.await;
         });
         if let Ok(mut guard) = self.scheduler_task.lock() {
             *guard = Some(task);
         }
     }
 
-    async fn scheduler_tick(&self) -> anyhow::Result<()> {
-        let now = now_ms();
-        if now.saturating_sub(self.last_reconcile_ms.load(Ordering::SeqCst))
-            >= self.config.reconcile_interval_ms.max(100)
-        {
-            self.load_existing_workspaces().await?;
-            self.last_reconcile_ms.store(now, Ordering::SeqCst);
+    /// Reconcile the workspace directories and pick up files other writers
+    /// replaced. It runs on its own task (see [`Self::spawn_scheduler`]) so
+    /// that no step dispatch ever waits for the filesystem (an NFS root in
+    /// production).
+    async fn maintenance_pass(&self) {
+        if let Err(err) = self.load_existing_workspaces().await {
+            nm_err!("[warn] runtime workspace reconcile failed: {}", err);
         }
-
         let handles = {
             let guard = self.workspaces.read().await;
             guard.values().cloned().collect::<Vec<_>>()
         };
         for handle in &handles {
-            self.maybe_refresh_workspace_from_disk(handle).await?;
+            if let Err(err) = self.maybe_refresh_workspace_from_disk(handle).await {
+                nm_err!(
+                    "[warn] runtime workspace '{}' disk refresh failed: {}",
+                    handle.key.workspace_id,
+                    err
+                );
+            }
         }
+    }
+
+    /// Dispatch steps and the autoscaler. Reconciling and disk refreshes run
+    /// in [`Self::maintenance_pass`] and autosaves in the workspace's
+    /// background writer; the only file work left here is each step's
+    /// workspace lease, taken on a blocking thread.
+    async fn scheduler_tick(&self) -> anyhow::Result<()> {
+        let now = now_ms();
+        let handles = {
+            let guard = self.workspaces.read().await;
+            guard.values().cloned().collect::<Vec<_>>()
+        };
 
         let total_users = handles
             .iter()
@@ -2596,7 +2636,6 @@ impl RuntimeManager {
             let handle_for_step = handle.clone();
             let autosave_steps = self.config.autosave_steps.max(1);
             let autosave_min_interval_ms = self.config.autosave_min_interval_ms;
-            let manifest_persist_interval_ms = self.config.manifest_persist_interval_ms;
             tokio::spawn(async move {
                 let _permit = permit;
                 let _lease = lease;
@@ -2612,8 +2651,19 @@ impl RuntimeManager {
                     let activity = engine.activity();
                     let status = engine.status();
                     handle_for_worker.record_step_time(step_started.elapsed());
-                    let last_saved_at_ms =
-                        handle_for_worker.manifest.blocking_read().last_saved_at_ms;
+                    // The cadence counts from the newest autosave handed to the
+                    // writer, which may not be on disk yet.
+                    let last_saved_at_ms = handle_for_worker
+                        .manifest
+                        .blocking_read()
+                        .last_saved_at_ms
+                        .max(Some(
+                            handle_for_worker
+                                .persist
+                                .last_queued_ms
+                                .load(Ordering::SeqCst),
+                        ))
+                        .filter(|ms| *ms > 0);
                     let step_now_ms = now_ms();
                     let should_persist = should_autosave(
                         status.step,
@@ -2631,26 +2681,17 @@ impl RuntimeManager {
                         manifest.engine = engine.spec().clone();
                     }
 
+                    // A plain step writes nothing: progress lives in memory and
+                    // reaches disk with the next autosave. An autosave only
+                    // captures the state here; the workspace's background
+                    // writer serialises and writes it while stepping goes on.
                     if should_persist {
-                        let snapshot_json = engine.export_snapshot_json()?;
-                        {
-                            let mut manifest = handle_for_worker.manifest.blocking_write();
-                            manifest.last_saved_at_ms = Some(now_ms());
-                        }
-                        persist_handle_files(&handle_for_worker, &snapshot_json, false)?;
-                        handle_for_worker
-                            .last_manifest_persist_ms
-                            .store(step_now_ms, Ordering::Relaxed);
-                    } else {
-                        let last = handle_for_worker
-                            .last_manifest_persist_ms
-                            .load(Ordering::Relaxed);
-                        if step_now_ms.saturating_sub(last) >= manifest_persist_interval_ms {
-                            persist_manifest(&handle_for_worker)?;
-                            handle_for_worker
-                                .last_manifest_persist_ms
-                                .store(step_now_ms, Ordering::Relaxed);
-                        }
+                        let snapshot = engine.capture_snapshot();
+                        // Ordered against imports and saves while the engine
+                        // lock is still held.
+                        let generation = handle_for_worker.persist.next_generation();
+                        drop(engine);
+                        queue_autosave(&handle_for_worker, generation, step_now_ms, snapshot);
                     }
                     Ok(())
                 })
@@ -2758,6 +2799,9 @@ impl RuntimeManager {
         })
     }
 
+    /// Pick up files another writer replaced (see
+    /// [`refresh_from_disk_blocking`]); all file work runs on a blocking
+    /// thread and costs two stats when nothing changed.
     async fn maybe_refresh_workspace_from_disk(
         &self,
         handle: &Arc<WorkspaceHandle>,
@@ -2765,120 +2809,13 @@ impl RuntimeManager {
         if handle.stepping.load(Ordering::SeqCst) {
             return Ok(());
         }
-
-        let manifest_path = handle.manifest_path();
-        let disk_manifest = tokio::task::spawn_blocking({
-            let manifest_path = manifest_path.clone();
-            move || -> anyhow::Result<Option<WorkspaceManifest>> {
-                let Some(raw) = read_if_exists(&manifest_path)? else {
-                    return Ok(None);
-                };
-                let manifest =
-                    serde_json::from_str::<WorkspaceManifest>(&raw).with_context(|| {
-                        format!(
-                            "failed to parse workspace manifest '{}'",
-                            manifest_path.display()
-                        )
-                    })?;
-                Ok(Some(manifest))
-            }
-        })
-        .await
-        .context("workspace manifest refresh task failed")??;
-        let Some(disk_manifest) = disk_manifest else {
-            return Ok(());
-        };
-
-        let (current_manifest_snapshot_ms, manifest_changed, memory_updated_at_ms) = {
-            let manifest = handle.manifest.read().await;
-            (
-                manifest
-                    .last_saved_at_ms
-                    .unwrap_or(manifest.updated_at_ms)
-                    .max(manifest.updated_at_ms),
-                manifest.updated_at_ms != disk_manifest.updated_at_ms
-                    || manifest.last_saved_at_ms != disk_manifest.last_saved_at_ms
-                    || manifest.desired_running != disk_manifest.desired_running
-                    || manifest.name != disk_manifest.name,
-                manifest.updated_at_ms,
-            )
-        };
-        let snapshot_path = handle.latest_snapshot_path();
-        let snapshot_mtime = tokio::task::spawn_blocking({
-            let snapshot_path = snapshot_path.clone();
-            move || file_modified_ms(&snapshot_path)
-        })
-        .await
-        .context("workspace refresh stat task failed")??;
-
-        // The disk manifest was read without holding the manifest lock. If the
-        // in-memory manifest changed meanwhile (a device grant, a rename, a
-        // start), it is newer than what was read: replacing it would lose
-        // that update, and the next persist would write the loss to disk.
-        let Some(snapshot_mtime) = snapshot_mtime else {
-            let mut manifest = handle.manifest.write().await;
-            if manifest.updated_at_ms == memory_updated_at_ms {
-                *manifest = disk_manifest.clone();
-                handle.running.store(
-                    disk_manifest.desired_running
-                        && !handle.resume_suppressed.load(Ordering::SeqCst),
-                    Ordering::SeqCst,
-                );
-            }
-            return Ok(());
-        };
-        if snapshot_mtime <= current_manifest_snapshot_ms && !manifest_changed {
-            return Ok(());
-        }
-        if snapshot_mtime <= current_manifest_snapshot_ms {
-            let mut manifest = handle.manifest.write().await;
-            if manifest.updated_at_ms == memory_updated_at_ms {
-                *manifest = disk_manifest.clone();
-                handle.running.store(
-                    disk_manifest.desired_running
-                        && !handle.resume_suppressed.load(Ordering::SeqCst),
-                    Ordering::SeqCst,
-                );
-            }
-            return Ok(());
-        }
-
-        let handle_for_refresh = handle.clone();
-        tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
-            let snapshot_path = handle_for_refresh.latest_snapshot_path();
-            let Some(snapshot_file) = open_file_if_exists(&snapshot_path)? else {
-                return Ok(());
-            };
-
-            let mut engine = handle_for_refresh
-                .engine
-                .lock()
-                .map_err(|_| anyhow!("workspace engine lock poisoned"))?;
-            engine.import_snapshot_reader(&mut std::io::BufReader::new(snapshot_file))?;
-            let status = engine.status();
-            let activity = engine.activity();
-            *handle_for_refresh.status_cache.blocking_write() = status;
-            *handle_for_refresh.activity_cache.blocking_write() = activity;
-            {
-                let mut manifest = handle_for_refresh.manifest.blocking_write();
-                if manifest.updated_at_ms == memory_updated_at_ms {
-                    *manifest = disk_manifest.clone();
-                    manifest.updated_at_ms = manifest.updated_at_ms.max(snapshot_mtime);
-                    handle_for_refresh.running.store(
-                        disk_manifest.desired_running
-                            && !handle_for_refresh.resume_suppressed.load(Ordering::SeqCst),
-                        Ordering::SeqCst,
-                    );
-                }
-                // Either way the snapshot on disk is now the loaded state.
-                manifest.last_saved_at_ms = Some(snapshot_mtime);
-                manifest.engine = engine.spec().clone();
-            }
-            Ok(())
+        let memory_updated_at_ms = handle.manifest.read().await.updated_at_ms;
+        let handle = handle.clone();
+        tokio::task::spawn_blocking(move || {
+            refresh_from_disk_blocking(&handle, memory_updated_at_ms)
         })
         .await
         .context("workspace refresh task failed")??;
-
         Ok(())
     }
 
@@ -2939,32 +2876,232 @@ impl RuntimeManager {
     async fn load_existing_workspaces(&self) -> anyhow::Result<()> {
         let _load_guard = self.load_existing_lock.lock().await;
         let users_root = self.config.root_dir.join("users");
-        if !users_root.exists() {
-            return Ok(());
-        }
 
         // Listing/status endpoints call this reconciler frequently. Reusing
         // existing handles avoids rebuilding and importing every large neural
-        // snapshot into a temporary second Runner on every poll.
+        // snapshot into a temporary second Runner on every poll; a loaded
+        // workspace's directory is recognised without rereading its manifest.
         let existing = self.workspaces.read().await.clone();
+        let known_dirs: HashMap<PathBuf, WorkspaceKey> = existing
+            .iter()
+            .map(|(key, handle)| (handle.dir.clone(), key.clone()))
+            .collect();
+        let now = now_ms();
+        let clean_temps = now.saturating_sub(self.last_temp_cleanup_ms.load(Ordering::SeqCst))
+            >= STALE_TEMP_CLEANUP_INTERVAL_MS;
+        if clean_temps {
+            self.last_temp_cleanup_ms.store(now, Ordering::SeqCst);
+        }
+        // All directory and manifest I/O on a blocking thread.
+        let scanned = tokio::task::spawn_blocking(move || {
+            scan_workspace_dirs(&users_root, &known_dirs, clean_temps)
+        })
+        .await
+        .context("runtime workspace scan task failed")?;
+
         let max_loaded = self.max_loaded_workspaces();
         let mut loaded = HashMap::new();
-        for user_dir in read_dir_paths(&users_root, "runtime user")? {
-            let workspaces_root = user_dir.join("workspaces");
-            if !workspaces_root.exists() {
+        for found in scanned {
+            let (workspace_dir, manifest, manifest_id) = match found {
+                ScannedWorkspace::Known(key) => {
+                    if let Some(handle) = existing.get(&key) {
+                        loaded.insert(key, handle.clone());
+                    }
+                    continue;
+                }
+                ScannedWorkspace::New {
+                    dir,
+                    manifest,
+                    manifest_id,
+                } => (dir, manifest, manifest_id),
+            };
+            let key = WorkspaceKey {
+                user_id: manifest.user_id.clone(),
+                workspace_id: manifest.workspace_id.clone(),
+            };
+            if let Some(handle) = existing.get(&key) {
+                loaded.insert(key, handle.clone());
                 continue;
             }
-            for workspace_dir in match read_dir_paths(&workspaces_root, "runtime workspace") {
-                Ok(paths) => paths,
+            if loaded.len() >= max_loaded {
+                nm_err!(
+                    "[warn] runtime workspace '{}' not loaded: NM_RUNTIME_MAX_LOADED_WORKSPACES={} reached",
+                    manifest.workspace_id,
+                    max_loaded
+                );
+                continue;
+            }
+            let latest_snapshot_path = workspace_dir.join(LATEST_SNAPSHOT_FILE);
+            let snapshot_path_for_load = latest_snapshot_path.clone();
+            let load_result = tokio::task::spawn_blocking(move || {
+                let mut manifest = manifest;
+                let mut engine = RunnerEngine::new(manifest.engine.clone())?;
+                let mut migrated_snapshot_json = None;
+                let mut import_error = None;
+                let mut snapshot_id = None;
+                match open_file_if_exists(&snapshot_path_for_load) {
+                    Ok(Some(snapshot_file)) => {
+                        snapshot_id = snapshot_file.metadata().ok().map(|m| FileIdentity::of(&m));
+                        let mut snapshot_file = std::io::BufReader::new(snapshot_file);
+                        if let Err(err) = engine.import_snapshot_reader(&mut snapshot_file) {
+                            import_error = Some(err.to_string());
+                        } else if engine.spec().net.deployment != manifest.engine.net.deployment {
+                            // Loading a legacy workspace is itself an import. Save
+                            // the canonical distributed policy immediately so the
+                            // next load does not repeat the migration.
+                            manifest.engine = engine.spec().clone();
+                            manifest.updated_at_ms = now_ms();
+                            manifest.last_saved_at_ms = Some(manifest.updated_at_ms);
+                            migrated_snapshot_json = Some(engine.export_snapshot_json()?);
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(err) => {
+                        import_error = Some(err.to_string());
+                    }
+                }
+                let status = engine.status();
+                let activity = engine.activity();
+                Ok::<_, anyhow::Error>((
+                    manifest,
+                    engine,
+                    migrated_snapshot_json,
+                    import_error,
+                    status,
+                    activity,
+                    snapshot_id,
+                ))
+            })
+            .await
+            .context("runtime workspace snapshot load task failed")?;
+            let (
+                manifest,
+                engine,
+                migrated_snapshot_json,
+                import_error,
+                status,
+                activity,
+                snapshot_id,
+            ) = match load_result {
+                Ok(loaded) => loaded,
                 Err(err) => {
                     nm_err!(
-                        "[warn] failed reading runtime workspaces dir '{}': {}",
-                        workspaces_root.display(),
+                        "[warn] failed constructing runtime engine for '{}': {}",
+                        key.workspace_id,
                         err
                     );
                     continue;
                 }
-            } {
+            };
+            if let Some(err) = import_error {
+                nm_err!(
+                    "[warn] failed importing latest runtime snapshot '{}': {}",
+                    latest_snapshot_path.display(),
+                    err
+                );
+            }
+            let resume_suppressed =
+                !self.config.resume_existing_workspaces && manifest.desired_running;
+            let loaded_key = key.clone();
+            let handle = Arc::new(WorkspaceHandle {
+                key,
+                dir: workspace_dir.clone(),
+                manifest: RwLock::new(manifest.clone()),
+                engine: Mutex::new(engine),
+                running: AtomicBool::new(manifest.desired_running && !resume_suppressed),
+                resume_suppressed: AtomicBool::new(resume_suppressed),
+                stepping: AtomicBool::new(false),
+                avg_step_time_micros: AtomicU64::new(0),
+                persist: PersistState::default(),
+                status_cache: RwLock::new(status),
+                activity_cache: RwLock::new(activity),
+                pending_sensory: Mutex::new(VecDeque::new()),
+            });
+            // The files as loaded are this process's own from now on.
+            *lock_ignoring_poison(&handle.persist.own_snapshot) = snapshot_id;
+            *lock_ignoring_poison(&handle.persist.own_manifest) = manifest_id;
+            if let Some(snapshot_json) = migrated_snapshot_json {
+                let handle_for_persist = handle.clone();
+                let workspace_id = manifest.workspace_id.clone();
+                tokio::task::spawn_blocking(move || {
+                    persist_handle_files(&handle_for_persist, &snapshot_json, false)
+                })
+                .await
+                .context("converted workspace persistence task failed")?
+                .with_context(|| {
+                    format!("failed publishing converted workspace '{workspace_id}'")
+                })?;
+            }
+            loaded.insert(loaded_key, handle);
+        }
+
+        let mut guard = self.workspaces.write().await;
+        // Drop only workspaces that were loaded when the scan began and are
+        // gone from disk: one created while the scan ran is kept.
+        guard.retain(|key, _| loaded.contains_key(key) || !existing.contains_key(key));
+        for (key, handle) in loaded {
+            guard.entry(key).or_insert(handle);
+        }
+        Ok(())
+    }
+}
+
+/// How often the reconciler removes stale atomic-write temporaries.
+const STALE_TEMP_CLEANUP_INTERVAL_MS: u64 = 600_000;
+
+/// One workspace directory found by [`scan_workspace_dirs`].
+enum ScannedWorkspace {
+    /// Already loaded (its manifest is still there): not reread.
+    Known(WorkspaceKey),
+    New {
+        dir: PathBuf,
+        manifest: WorkspaceManifest,
+        manifest_id: Option<FileIdentity>,
+    },
+}
+
+/// List the workspace directories under `users_root` (blocking I/O). A
+/// directory in `known_dirs` is only checked for its manifest; a new one has
+/// its manifest read. With `clean_temps`, stale atomic-write temporaries are
+/// removed too.
+fn scan_workspace_dirs(
+    users_root: &Path,
+    known_dirs: &HashMap<PathBuf, WorkspaceKey>,
+    clean_temps: bool,
+) -> Vec<ScannedWorkspace> {
+    let mut found = Vec::new();
+    if !users_root.exists() {
+        return found;
+    }
+    let user_dirs = match read_dir_paths(users_root, "runtime user") {
+        Ok(paths) => paths,
+        Err(err) => {
+            nm_err!(
+                "[warn] failed reading runtime users dir '{}': {}",
+                users_root.display(),
+                err
+            );
+            return found;
+        }
+    };
+    for user_dir in user_dirs {
+        let workspaces_root = user_dir.join("workspaces");
+        if !workspaces_root.exists() {
+            continue;
+        }
+        let workspace_dirs = match read_dir_paths(&workspaces_root, "runtime workspace") {
+            Ok(paths) => paths,
+            Err(err) => {
+                nm_err!(
+                    "[warn] failed reading runtime workspaces dir '{}': {}",
+                    workspaces_root.display(),
+                    err
+                );
+                continue;
+            }
+        };
+        for workspace_dir in workspace_dirs {
+            if clean_temps {
                 match cleanup_stale_atomic_temps(&workspace_dir, Duration::from_secs(600)) {
                     Ok(removed) if removed > 0 => nm_log!(
                         "[runtime] removed {} stale atomic temp files from '{}'",
@@ -2978,150 +3115,42 @@ impl RuntimeManager {
                         err
                     ),
                 }
-                let manifest_path = workspace_dir.join(MANIFEST_FILE);
-                if !manifest_path.exists() {
-                    continue;
-                }
-
-                let manifest_raw = match std::fs::read_to_string(&manifest_path) {
-                    Ok(raw) => raw,
-                    Err(err) => {
-                        nm_err!(
-                            "[warn] failed reading workspace manifest '{}': {}",
-                            manifest_path.display(),
-                            err
-                        );
-                        continue;
-                    }
-                };
-                let mut manifest: WorkspaceManifest = match serde_json::from_str(&manifest_raw) {
-                    Ok(manifest) => manifest,
-                    Err(err) => {
-                        nm_err!(
-                            "[warn] failed parsing workspace manifest '{}': {}",
-                            manifest_path.display(),
-                            err
-                        );
-                        continue;
-                    }
-                };
-
-                let key = WorkspaceKey {
-                    user_id: manifest.user_id.clone(),
-                    workspace_id: manifest.workspace_id.clone(),
-                };
-                if let Some(handle) = existing.get(&key) {
-                    loaded.insert(key, handle.clone());
-                    continue;
-                }
-                if loaded.len() >= max_loaded {
+            }
+            let manifest_path = workspace_dir.join(MANIFEST_FILE);
+            if !manifest_path.exists() {
+                continue;
+            }
+            if let Some(key) = known_dirs.get(&workspace_dir) {
+                found.push(ScannedWorkspace::Known(key.clone()));
+                continue;
+            }
+            let manifest_id = FileIdentity::of_path(&manifest_path).ok().flatten();
+            let manifest_raw = match std::fs::read_to_string(&manifest_path) {
+                Ok(raw) => raw,
+                Err(err) => {
                     nm_err!(
-                        "[warn] runtime workspace '{}' not loaded: NM_RUNTIME_MAX_LOADED_WORKSPACES={} reached",
-                        manifest.workspace_id,
-                        max_loaded
-                    );
-                    continue;
-                }
-                let latest_snapshot_path = workspace_dir.join(LATEST_SNAPSHOT_FILE);
-                let snapshot_path_for_load = latest_snapshot_path.clone();
-                let load_result = tokio::task::spawn_blocking(move || {
-                    let mut manifest = manifest;
-                    let mut engine = RunnerEngine::new(manifest.engine.clone())?;
-                    let mut migrated_snapshot_json = None;
-                    let mut import_error = None;
-                    match open_file_if_exists(&snapshot_path_for_load) {
-                        Ok(Some(snapshot_file)) => {
-                            let mut snapshot_file = std::io::BufReader::new(snapshot_file);
-                            if let Err(err) = engine.import_snapshot_reader(&mut snapshot_file) {
-                                import_error = Some(err.to_string());
-                            } else if engine.spec().net.deployment != manifest.engine.net.deployment
-                            {
-                                // Loading a legacy workspace is itself an import. Save
-                                // the canonical distributed policy immediately so the
-                                // next load does not repeat the migration.
-                                manifest.engine = engine.spec().clone();
-                                manifest.updated_at_ms = now_ms();
-                                manifest.last_saved_at_ms = Some(manifest.updated_at_ms);
-                                migrated_snapshot_json = Some(engine.export_snapshot_json()?);
-                            }
-                        }
-                        Ok(None) => {}
-                        Err(err) => {
-                            import_error = Some(err.to_string());
-                        }
-                    }
-                    let status = engine.status();
-                    let activity = engine.activity();
-                    Ok::<_, anyhow::Error>((
-                        manifest,
-                        engine,
-                        migrated_snapshot_json,
-                        import_error,
-                        status,
-                        activity,
-                    ))
-                })
-                .await
-                .context("runtime workspace snapshot load task failed")?;
-                let (manifest, engine, migrated_snapshot_json, import_error, status, activity) =
-                    match load_result {
-                        Ok(loaded) => loaded,
-                        Err(err) => {
-                            nm_err!(
-                                "[warn] failed constructing runtime engine for '{}': {}",
-                                key.workspace_id,
-                                err
-                            );
-                            continue;
-                        }
-                    };
-                if let Some(err) = import_error {
-                    nm_err!(
-                        "[warn] failed importing latest runtime snapshot '{}': {}",
-                        latest_snapshot_path.display(),
+                        "[warn] failed reading workspace manifest '{}': {}",
+                        manifest_path.display(),
                         err
                     );
+                    continue;
                 }
-                let resume_suppressed =
-                    !self.config.resume_existing_workspaces && manifest.desired_running;
-                let loaded_key = key.clone();
-                let handle = Arc::new(WorkspaceHandle {
-                    key,
-                    dir: workspace_dir.clone(),
-                    manifest: RwLock::new(manifest.clone()),
-                    engine: Mutex::new(engine),
-                    running: AtomicBool::new(manifest.desired_running && !resume_suppressed),
-                    resume_suppressed: AtomicBool::new(resume_suppressed),
-                    stepping: AtomicBool::new(false),
-                    avg_step_time_micros: AtomicU64::new(0),
-                    last_manifest_persist_ms: AtomicU64::new(0),
-                    status_cache: RwLock::new(status),
-                    activity_cache: RwLock::new(activity),
-                    pending_sensory: Mutex::new(VecDeque::new()),
-                });
-                if let Some(snapshot_json) = migrated_snapshot_json {
-                    let handle_for_persist = handle.clone();
-                    let workspace_id = manifest.workspace_id.clone();
-                    tokio::task::spawn_blocking(move || {
-                        persist_handle_files(&handle_for_persist, &snapshot_json, false)
-                    })
-                    .await
-                    .context("converted workspace persistence task failed")?
-                    .with_context(|| {
-                        format!("failed publishing converted workspace '{workspace_id}'")
-                    })?;
-                }
-                loaded.insert(loaded_key, handle);
+            };
+            match serde_json::from_str::<WorkspaceManifest>(&manifest_raw) {
+                Ok(manifest) => found.push(ScannedWorkspace::New {
+                    dir: workspace_dir,
+                    manifest,
+                    manifest_id,
+                }),
+                Err(err) => nm_err!(
+                    "[warn] failed parsing workspace manifest '{}': {}",
+                    manifest_path.display(),
+                    err
+                ),
             }
         }
-
-        let mut guard = self.workspaces.write().await;
-        guard.retain(|key, _| loaded.contains_key(key));
-        for (key, handle) in loaded {
-            guard.entry(key).or_insert(handle);
-        }
-        Ok(())
     }
+    found
 }
 
 impl Drop for RuntimeManager {
@@ -3165,31 +3194,388 @@ fn restore_persisted_engine(
     Ok(engine)
 }
 
-fn persist_manifest(handle: &WorkspaceHandle) -> anyhow::Result<()> {
+/// One version of a file. [`atomic_write`] replaces a file by renaming a new
+/// one over it, which always gives it a new inode, so an equal identity means
+/// "the very file this process wrote or loaded". Nothing compares clocks: the
+/// NFS server stamps mtimes, each writer stamps its own manifest times.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FileIdentity {
+    len: u64,
+    modified_ns: i128,
+    inode: u64,
+}
+
+impl FileIdentity {
+    fn of(metadata: &std::fs::Metadata) -> Self {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            Self {
+                len: metadata.len(),
+                modified_ns: i128::from(metadata.mtime()) * 1_000_000_000
+                    + i128::from(metadata.mtime_nsec()),
+                inode: metadata.ino(),
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let modified_ns = metadata
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_nanos() as i128)
+                .unwrap_or(0);
+            Self {
+                len: metadata.len(),
+                modified_ns,
+                inode: 0,
+            }
+        }
+    }
+
+    fn of_path(path: &Path) -> anyhow::Result<Option<Self>> {
+        match std::fs::metadata(path) {
+            Ok(metadata) => Ok(Some(Self::of(&metadata))),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => {
+                Err(error).with_context(|| format!("failed to stat '{}'", path.display()))
+            }
+        }
+    }
+}
+
+/// A workspace's file writes. One writer at a time; autosaves are serialised
+/// and written by a background task so stepping never waits for them; each
+/// captured state carries a generation so an older state never overwrites a
+/// newer one; and the identity of the files this process last wrote or
+/// loaded tells its own files from another writer's.
+#[derive(Default)]
+struct PersistState {
+    /// Held while writing the files, and while deciding whether the files on
+    /// disk are this process's own.
+    writer: Mutex<()>,
+    /// The newest autosave not written yet (a newer one replaces it):
+    /// generation, capture time (ms) and state.
+    pending: Mutex<Option<(u64, u64, crate::engine::EngineSnapshot)>>,
+    /// Set (with `writer` held) when the workspace is deleted: nothing is
+    /// written any more, so a late autosave cannot recreate it.
+    closed: AtomicBool,
+    /// Capture time (ms) of the newest autosave handed to the writer. The
+    /// autosave cadence counts from it; `last_saved_at_ms` in the manifest is
+    /// set only once that snapshot is on disk.
+    last_queued_ms: AtomicU64,
+    /// A background writer runs; changed only with `pending` locked.
+    in_flight: AtomicBool,
+    /// Generation of the newest captured state (autosave or save).
+    generation: AtomicU64,
+    /// Generation on disk; changed only with `writer` held.
+    written: AtomicU64,
+    own_snapshot: Mutex<Option<FileIdentity>>,
+    own_manifest: Mutex<Option<FileIdentity>>,
+    #[cfg(test)]
+    manifest_writes: AtomicU64,
+    #[cfg(test)]
+    snapshot_writes: AtomicU64,
+    /// Tests: hold each background autosave this long before writing.
+    #[cfg(test)]
+    autosave_delay_ms: AtomicU64,
+}
+
+impl PersistState {
+    fn next_generation(&self) -> u64 {
+        self.generation.fetch_add(1, Ordering::SeqCst) + 1
+    }
+
+    /// Stop all further writes (workspace deleted): waits for a write in
+    /// progress, drops a queued autosave.
+    fn close(&self) {
+        let _writer = lock_ignoring_poison(&self.writer);
+        self.closed.store(true, Ordering::SeqCst);
+        lock_ignoring_poison(&self.pending).take();
+    }
+
+    fn own(&self) -> (Option<FileIdentity>, Option<FileIdentity>) {
+        (
+            *lock_ignoring_poison(&self.own_snapshot),
+            *lock_ignoring_poison(&self.own_manifest),
+        )
+    }
+}
+
+fn lock_ignoring_poison<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Write the manifest; the caller holds `persist.writer`.
+fn write_manifest_locked(handle: &WorkspaceHandle) -> anyhow::Result<()> {
+    if handle.persist.closed.load(Ordering::SeqCst) {
+        return Ok(());
+    }
     let manifest = handle.manifest.blocking_read().clone();
     let bytes =
         serde_json::to_vec_pretty(&manifest).context("failed to encode workspace manifest")?;
-    atomic_write(&handle.manifest_path(), &bytes)
+    let identity = atomic_write(&handle.manifest_path(), &bytes)?;
+    *lock_ignoring_poison(&handle.persist.own_manifest) = Some(identity);
+    #[cfg(test)]
+    handle
+        .persist
+        .manifest_writes
+        .fetch_add(1, Ordering::SeqCst);
+    Ok(())
 }
 
-fn persist_handle_files(
+/// Write the snapshot of `generation` unless a newer one is on disk; the
+/// caller holds `persist.writer`. Returns whether it wrote.
+fn write_snapshot_locked(
     handle: &WorkspaceHandle,
+    generation: u64,
     snapshot_json: &str,
     write_baseline: bool,
-) -> anyhow::Result<()> {
-    std::fs::create_dir_all(&handle.dir)
-        .with_context(|| format!("failed to create '{}'", handle.dir.display()))?;
+    create_dir: bool,
+) -> anyhow::Result<bool> {
+    if handle.persist.closed.load(Ordering::SeqCst)
+        || generation <= handle.persist.written.load(Ordering::SeqCst)
+    {
+        return Ok(false);
+    }
+    // Only creation makes the directory: a background autosave must never
+    // recreate a workspace that is being deleted.
+    if create_dir {
+        std::fs::create_dir_all(&handle.dir)
+            .with_context(|| format!("failed to create '{}'", handle.dir.display()))?;
+    }
     if write_baseline {
         atomic_write(
             handle.baseline_snapshot_path().as_path(),
             snapshot_json.as_bytes(),
         )?;
     }
-    atomic_write(
-        handle.latest_snapshot_path().as_path(),
-        snapshot_json.as_bytes(),
-    )?;
-    persist_manifest(handle)?;
+    let identity = atomic_write(&handle.latest_snapshot_path(), snapshot_json.as_bytes())?;
+    *lock_ignoring_poison(&handle.persist.own_snapshot) = Some(identity);
+    handle.persist.written.store(generation, Ordering::SeqCst);
+    #[cfg(test)]
+    handle
+        .persist
+        .snapshot_writes
+        .fetch_add(1, Ordering::SeqCst);
+    Ok(true)
+}
+
+fn persist_manifest(handle: &WorkspaceHandle) -> anyhow::Result<()> {
+    let _writer = lock_ignoring_poison(&handle.persist.writer);
+    write_manifest_locked(handle)
+}
+
+/// Write the snapshot and the manifest now (creation, lifecycle changes,
+/// explicit saves). The caller exported `snapshot_json` from the current
+/// state with stepping paused, so it is newer than any queued autosave,
+/// which is dropped.
+fn persist_handle_files(
+    handle: &WorkspaceHandle,
+    snapshot_json: &str,
+    write_baseline: bool,
+) -> anyhow::Result<()> {
+    let generation = handle.persist.next_generation();
+    lock_ignoring_poison(&handle.persist.pending).take();
+    let _writer = lock_ignoring_poison(&handle.persist.writer);
+    write_snapshot_locked(handle, generation, snapshot_json, write_baseline, true)?;
+    write_manifest_locked(handle)
+}
+
+/// Hand an autosave to the workspace's background writer and return at once:
+/// serialising and writing a large network (the shared brain's snapshot is
+/// over 1 GB, on NFS) would otherwise pause stepping for seconds. A newer
+/// autosave replaces one still waiting.
+/// `generation` must be taken while the engine lock that guarded the capture
+/// is still held, so it orders the state against imports and saves.
+fn queue_autosave(
+    handle: &Arc<WorkspaceHandle>,
+    generation: u64,
+    captured_ms: u64,
+    snapshot: crate::engine::EngineSnapshot,
+) {
+    handle
+        .persist
+        .last_queued_ms
+        .fetch_max(captured_ms, Ordering::SeqCst);
+    let start_writer = {
+        let mut pending = lock_ignoring_poison(&handle.persist.pending);
+        *pending = Some((generation, captured_ms, snapshot));
+        !handle.persist.in_flight.swap(true, Ordering::SeqCst)
+    };
+    if start_writer {
+        let handle = handle.clone();
+        tokio::task::spawn_blocking(move || drain_autosaves(&handle));
+    }
+}
+
+/// Clears `in_flight` if the writer panics, so autosaves and disk refreshes
+/// are not disabled for good.
+struct InFlightGuard<'a>(&'a PersistState);
+
+impl Drop for InFlightGuard<'_> {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            self.0.in_flight.store(false, Ordering::SeqCst);
+        }
+    }
+}
+
+fn drain_autosaves(handle: &WorkspaceHandle) {
+    let _guard = InFlightGuard(&handle.persist);
+    loop {
+        let (generation, captured_ms, snapshot) = {
+            let mut pending = lock_ignoring_poison(&handle.persist.pending);
+            match pending.take() {
+                Some(job) => job,
+                None => {
+                    handle.persist.in_flight.store(false, Ordering::SeqCst);
+                    return;
+                }
+            }
+        };
+        #[cfg(test)]
+        std::thread::sleep(Duration::from_millis(
+            handle.persist.autosave_delay_ms.load(Ordering::SeqCst),
+        ));
+        let written = snapshot.to_json().and_then(|json| {
+            drop(snapshot);
+            let _writer = lock_ignoring_poison(&handle.persist.writer);
+            if write_snapshot_locked(handle, generation, &json, false, false)? {
+                // The snapshot of this time is on disk now.
+                {
+                    let mut manifest = handle.manifest.blocking_write();
+                    manifest.last_saved_at_ms =
+                        Some(manifest.last_saved_at_ms.unwrap_or(0).max(captured_ms));
+                }
+                write_manifest_locked(handle)?;
+            }
+            Ok(())
+        });
+        if let Err(error) = written {
+            nm_err!(
+                "[warn] runtime workspace '{}' autosave failed: {}",
+                handle.key.workspace_id,
+                error
+            );
+        }
+    }
+}
+
+/// Load another writer's files into a workspace: another runtime process,
+/// a repair or import tool, a cluster node's final snapshot. This process's
+/// own writes are recognised by [`FileIdentity`], never by comparing
+/// timestamps, so its own autosave is never reloaded over newer steps. When
+/// nothing changed it costs two stats. Skipped while this process is writing
+/// the files, and backs off (to the next pass) rather than wait for the
+/// engine while holding the writer lock: control saves take the engine lock
+/// first and the writer lock second. `memory_updated_at_ms` is the in-memory
+/// manifest's `updated_at_ms` read before the check: if it changed since,
+/// the in-memory manifest is newer and the disk one is retried next pass.
+fn refresh_from_disk_blocking(
+    handle: &WorkspaceHandle,
+    memory_updated_at_ms: u64,
+) -> anyhow::Result<()> {
+    if handle.persist.in_flight.load(Ordering::SeqCst)
+        || handle.persist.closed.load(Ordering::SeqCst)
+    {
+        return Ok(());
+    }
+    let _writer = match handle.persist.writer.try_lock() {
+        Ok(guard) => guard,
+        Err(std::sync::TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => return Ok(()),
+    };
+    let (own_snapshot, own_manifest) = handle.persist.own();
+    let manifest_path = handle.manifest_path();
+    let snapshot_path = handle.latest_snapshot_path();
+    let snapshot_foreign =
+        FileIdentity::of_path(&snapshot_path)?.is_some_and(|id| Some(id) != own_snapshot);
+    let manifest_foreign =
+        FileIdentity::of_path(&manifest_path)?.is_some_and(|id| Some(id) != own_manifest);
+    if !snapshot_foreign && !manifest_foreign {
+        return Ok(());
+    }
+
+    // The manifest is identified and read through one open file, so the
+    // identity recorded is the content that was read.
+    let disk_manifest = match open_file_if_exists(&manifest_path)? {
+        Some(mut file) => {
+            let id = FileIdentity::of(
+                &file
+                    .metadata()
+                    .with_context(|| format!("failed to stat '{}'", manifest_path.display()))?,
+            );
+            let mut raw = String::new();
+            std::io::Read::read_to_string(&mut file, &mut raw)
+                .with_context(|| format!("failed to read '{}'", manifest_path.display()))?;
+            let manifest = serde_json::from_str::<WorkspaceManifest>(&raw).with_context(|| {
+                format!(
+                    "failed to parse workspace manifest '{}'",
+                    manifest_path.display()
+                )
+            })?;
+            Some((id, manifest))
+        }
+        None => None,
+    };
+
+    let mut loaded = None;
+    if snapshot_foreign && let Some(file) = open_file_if_exists(&snapshot_path)? {
+        let id = FileIdentity::of(
+            &file
+                .metadata()
+                .with_context(|| format!("failed to stat '{}'", snapshot_path.display()))?,
+        );
+        let mut engine = match handle.engine.try_lock() {
+            Ok(engine) => engine,
+            Err(std::sync::TryLockError::WouldBlock) => return Ok(()),
+            Err(std::sync::TryLockError::Poisoned(_)) => {
+                return Err(anyhow!("workspace engine lock poisoned"));
+            }
+        };
+        engine.import_snapshot_reader(&mut std::io::BufReader::new(file))?;
+        *handle.status_cache.blocking_write() = engine.status();
+        *handle.activity_cache.blocking_write() = engine.activity();
+        // Taken under the engine lock: an autosave captured before the
+        // import has a lower generation and can no longer overwrite it.
+        let generation = handle.persist.next_generation();
+        handle.persist.written.store(generation, Ordering::SeqCst);
+        lock_ignoring_poison(&handle.persist.pending).take();
+        loaded = Some((id, engine.spec().clone()));
+    }
+
+    let mut manifest_applied = false;
+    {
+        let mut manifest = handle.manifest.blocking_write();
+        if let Some((_, disk)) = &disk_manifest
+            && manifest.updated_at_ms == memory_updated_at_ms
+        {
+            *manifest = disk.clone();
+            handle.running.store(
+                disk.desired_running && !handle.resume_suppressed.load(Ordering::SeqCst),
+                Ordering::SeqCst,
+            );
+            manifest_applied = true;
+        }
+        if let Some((_, spec)) = &loaded {
+            // The loaded snapshot is now the saved state.
+            let now = now_ms();
+            manifest.updated_at_ms = manifest.updated_at_ms.max(now);
+            manifest.last_saved_at_ms = Some(now);
+            manifest.engine = spec.clone();
+        }
+    }
+    if let Some((id, _)) = loaded {
+        *lock_ignoring_poison(&handle.persist.own_snapshot) = Some(id);
+    }
+    // Only a manifest that was applied counts as seen: one skipped because
+    // the in-memory manifest changed meanwhile is tried again next pass.
+    if manifest_applied && let Some((id, _)) = disk_manifest {
+        *lock_ignoring_poison(&handle.persist.own_manifest) = Some(id);
+    }
     Ok(())
 }
 
@@ -3518,5 +3904,477 @@ mod tests {
             last_action,
             Some("recruited Continuum host '192.168.1.60' due to local load ratio".to_string())
         );
+    }
+}
+
+#[cfg(test)]
+mod persistence_tests {
+    use super::*;
+
+    async fn runtime(root: &Path, tick_ms: u64, autosave_steps: u64) -> Arc<RuntimeManager> {
+        RuntimeManager::new(RuntimeConfig {
+            root_dir: root.to_path_buf(),
+            tick_interval_ms: tick_ms,
+            reconcile_interval_ms: 100,
+            initial_reconcile_delay_ms: 0,
+            autosave_steps,
+            autosave_min_interval_ms: 0,
+            continuum: None,
+            ..RuntimeConfig::default()
+        })
+        .await
+        .unwrap()
+    }
+
+    async fn workspace(runtime: &RuntimeManager, id: &str) -> Arc<WorkspaceHandle> {
+        let config = crate::config::NetworkConfig {
+            num_sensory_neurons: 3,
+            num_hidden_layers: 1,
+            num_hidden_per_layer_initial: 4,
+            num_output_neurons: 2,
+            growth_enabled: false,
+            use_morphology: false,
+            ..crate::config::NetworkConfig::default()
+        };
+        runtime
+            .create_workspace(
+                "alice",
+                WorkspaceCreateRequest {
+                    workspace_id: Some(id.to_string()),
+                    config_json: Some(serde_json::to_string(&config).unwrap()),
+                    ..WorkspaceCreateRequest::default()
+                },
+            )
+            .await
+            .unwrap();
+        runtime.workspace_handle("alice", id).await.unwrap()
+    }
+
+    fn temp_root(tag: &str) -> PathBuf {
+        std::env::temp_dir().join(format!("aarnn-runtime-{tag}-{:08x}", fastrand::u32(..)))
+    }
+
+    async fn wait_for(what: &str, mut ok: impl FnMut() -> bool) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+        while !ok() {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for {what}"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    fn engine_step(handle: &WorkspaceHandle) -> u64 {
+        handle.engine.lock().unwrap().status().step
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn plain_steps_write_nothing() {
+        let root = temp_root("plain");
+        let runtime = runtime(&root, 5, u64::MAX).await;
+        let handle = workspace(&runtime, "quiet").await;
+        runtime
+            .control_workspace("alice", "quiet", WorkspaceControlAction::Start)
+            .await
+            .unwrap();
+        let (manifests, snapshots) = (
+            handle.persist.manifest_writes.load(Ordering::SeqCst),
+            handle.persist.snapshot_writes.load(Ordering::SeqCst),
+        );
+        let disk = std::fs::read(handle.manifest_path()).unwrap();
+        wait_for("20 steps", || engine_step(&handle) >= 20).await;
+        assert_eq!(
+            handle.persist.manifest_writes.load(Ordering::SeqCst),
+            manifests
+        );
+        assert_eq!(
+            handle.persist.snapshot_writes.load(Ordering::SeqCst),
+            snapshots
+        );
+        assert_eq!(std::fs::read(handle.manifest_path()).unwrap(), disk);
+        // The listing still follows the steps (in memory).
+        let detail = runtime.workspace_detail("alice", "quiet").await.unwrap();
+        let on_disk: WorkspaceManifest = serde_json::from_slice(&disk).unwrap();
+        assert!(detail.summary.updated_at_ms >= on_disk.updated_at_ms);
+        runtime.shutdown().await;
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn stepping_goes_on_while_an_autosave_is_written() {
+        let root = temp_root("bg-autosave");
+        let runtime = runtime(&root, 2, 10).await;
+        let handle = workspace(&runtime, "busy").await;
+        handle
+            .persist
+            .autosave_delay_ms
+            .store(1500, Ordering::SeqCst);
+        let written_before = handle.persist.snapshot_writes.load(Ordering::SeqCst);
+        runtime
+            .control_workspace("alice", "busy", WorkspaceControlAction::Start)
+            .await
+            .unwrap();
+        wait_for("an autosave in flight", || {
+            handle.persist.in_flight.load(Ordering::SeqCst)
+        })
+        .await;
+        let step_at_autosave = engine_step(&handle);
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        assert!(
+            handle.persist.in_flight.load(Ordering::SeqCst),
+            "the autosave is still being written"
+        );
+        let step_now = engine_step(&handle);
+        assert!(
+            step_now >= step_at_autosave + 10,
+            "stepping waited for the autosave: {step_at_autosave} -> {step_now}"
+        );
+        wait_for("the autosave on disk", || {
+            handle.persist.snapshot_writes.load(Ordering::SeqCst) > written_before
+        })
+        .await;
+        runtime.shutdown().await;
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn own_files_are_not_reloaded_whatever_the_clocks_say() {
+        let root = temp_root("own");
+        let runtime = runtime(&root, 1000, u64::MAX).await;
+        let handle = workspace(&runtime, "own").await;
+        runtime.step_workspace_once(handle.clone()).await.unwrap();
+        let saved = engine_step(&handle);
+        // Steps after the save exist only in memory.
+        for _ in 0..5 {
+            handle.engine.lock().unwrap().step(None);
+        }
+        // Timestamps that made the old mtime comparison reload the file.
+        {
+            let mut manifest = handle.manifest.write().await;
+            manifest.updated_at_ms = 0;
+            manifest.last_saved_at_ms = Some(0);
+        }
+        runtime
+            .maybe_refresh_workspace_from_disk(&handle)
+            .await
+            .unwrap();
+        assert_eq!(engine_step(&handle), saved + 5, "own snapshot reloaded");
+        runtime.shutdown().await;
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn another_writers_files_are_loaded_once() {
+        let root = temp_root("foreign");
+        let runtime = runtime(&root, 1000, u64::MAX).await;
+        let handle = workspace(&runtime, "shared").await;
+        runtime.step_workspace_once(handle.clone()).await.unwrap();
+        let foreign_json = handle
+            .engine
+            .lock()
+            .unwrap()
+            .export_snapshot_json()
+            .unwrap();
+        let foreign_step = engine_step(&handle);
+        for _ in 0..7 {
+            handle.engine.lock().unwrap().step(None);
+        }
+        // Another writer replaces the snapshot (write, then rename over it).
+        let path = handle.latest_snapshot_path();
+        let tmp = path.with_extension("foreign");
+        std::fs::write(&tmp, &foreign_json).unwrap();
+        std::fs::rename(&tmp, &path).unwrap();
+        runtime
+            .maybe_refresh_workspace_from_disk(&handle)
+            .await
+            .unwrap();
+        assert_eq!(
+            engine_step(&handle),
+            foreign_step,
+            "foreign snapshot loaded"
+        );
+        handle.engine.lock().unwrap().step(None);
+        runtime
+            .maybe_refresh_workspace_from_disk(&handle)
+            .await
+            .unwrap();
+        assert_eq!(engine_step(&handle), foreign_step + 1, "loaded only once");
+
+        // Another writer stops the workspace through its manifest.
+        handle.running.store(true, Ordering::SeqCst);
+        let mut manifest = handle.manifest.read().await.clone();
+        manifest.desired_running = false;
+        let manifest_path = handle.manifest_path();
+        let tmp = manifest_path.with_extension("foreign");
+        std::fs::write(&tmp, serde_json::to_vec_pretty(&manifest).unwrap()).unwrap();
+        std::fs::rename(&tmp, &manifest_path).unwrap();
+        runtime
+            .maybe_refresh_workspace_from_disk(&handle)
+            .await
+            .unwrap();
+        assert!(!handle.running.load(Ordering::SeqCst));
+        assert_eq!(engine_step(&handle), foreign_step + 1, "manifest only");
+        runtime.shutdown().await;
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_older_state_never_overwrites_a_newer_one() {
+        let root = temp_root("order");
+        let runtime = runtime(&root, 1000, u64::MAX).await;
+        let handle = workspace(&runtime, "order").await;
+        let old = handle.persist.next_generation();
+        runtime.save_workspace_handle(handle.clone()).await.unwrap();
+        let on_disk = std::fs::read(handle.latest_snapshot_path()).unwrap();
+        let _writer = lock_ignoring_poison(&handle.persist.writer);
+        assert!(!write_snapshot_locked(&handle, old, "{}", false, false).unwrap());
+        assert_eq!(
+            std::fs::read(handle.latest_snapshot_path()).unwrap(),
+            on_disk
+        );
+        drop(_writer);
+        runtime.shutdown().await;
+        let _ = std::fs::remove_dir_all(root);
+    }
+}
+
+#[cfg(test)]
+mod persistence_race_tests {
+    use super::*;
+
+    async fn runtime(root: &Path, tick_ms: u64, autosave_steps: u64) -> Arc<RuntimeManager> {
+        RuntimeManager::new(RuntimeConfig {
+            root_dir: root.to_path_buf(),
+            tick_interval_ms: tick_ms,
+            reconcile_interval_ms: 100,
+            initial_reconcile_delay_ms: 0,
+            autosave_steps,
+            autosave_min_interval_ms: 0,
+            continuum: None,
+            ..RuntimeConfig::default()
+        })
+        .await
+        .unwrap()
+    }
+
+    async fn workspace(runtime: &RuntimeManager, id: &str) -> Arc<WorkspaceHandle> {
+        let config = crate::config::NetworkConfig {
+            num_sensory_neurons: 3,
+            num_hidden_layers: 1,
+            num_hidden_per_layer_initial: 4,
+            num_output_neurons: 2,
+            growth_enabled: false,
+            use_morphology: false,
+            ..crate::config::NetworkConfig::default()
+        };
+        runtime
+            .create_workspace(
+                "alice",
+                WorkspaceCreateRequest {
+                    workspace_id: Some(id.to_string()),
+                    config_json: Some(serde_json::to_string(&config).unwrap()),
+                    ..WorkspaceCreateRequest::default()
+                },
+            )
+            .await
+            .unwrap();
+        runtime.workspace_handle("alice", id).await.unwrap()
+    }
+
+    fn temp_root(tag: &str) -> PathBuf {
+        std::env::temp_dir().join(format!("aarnn-race-{tag}-{:08x}", fastrand::u32(..)))
+    }
+
+    /// Another writer replaces the snapshot with this state.
+    fn foreign_replace(handle: &WorkspaceHandle, json: &str) {
+        let path = handle.latest_snapshot_path();
+        let tmp = path.with_extension("foreign");
+        std::fs::write(&tmp, json).unwrap();
+        std::fs::rename(&tmp, &path).unwrap();
+    }
+
+    /// The maintenance refresh (writer, then engine) against a control save
+    /// that holds the engine while persisting (engine, then writer): the
+    /// refresh backs off instead of deadlocking.
+    #[test]
+    fn a_disk_refresh_never_deadlocks_with_a_control_save() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let root = temp_root("deadlock");
+        let (runtime, handle) = rt.block_on(async {
+            let runtime = runtime(&root, 1000, u64::MAX).await;
+            let handle = workspace(&runtime, "dl").await;
+            (runtime, handle)
+        });
+        let json = handle
+            .engine
+            .lock()
+            .unwrap()
+            .export_snapshot_json()
+            .unwrap();
+        foreign_replace(&handle, &json);
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        let saver = handle.clone();
+        std::thread::spawn(move || {
+            let engine = saver.engine.lock().unwrap();
+            let json = engine.export_snapshot_json().unwrap();
+            std::thread::sleep(Duration::from_millis(600));
+            persist_handle_files(&saver, &json, false).unwrap();
+            drop(engine);
+            tx.send(()).unwrap();
+        });
+        let finished = rx.recv_timeout(Duration::from_secs(10)).is_ok();
+        if !finished {
+            std::mem::forget(rt);
+            std::mem::forget(runtime);
+            panic!("deadlock: the control save never finished");
+        }
+        rt.block_on(runtime.shutdown());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_deleted_workspace_stays_deleted_after_a_late_autosave() {
+        let root = temp_root("delete");
+        let runtime = runtime(&root, 2, 5).await;
+        let handle = workspace(&runtime, "gone").await;
+        handle
+            .persist
+            .autosave_delay_ms
+            .store(1500, Ordering::SeqCst);
+        let dir = handle.dir.clone();
+        runtime
+            .control_workspace("alice", "gone", WorkspaceControlAction::Start)
+            .await
+            .unwrap();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+        while !handle.persist.in_flight.load(Ordering::SeqCst) {
+            assert!(tokio::time::Instant::now() < deadline);
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        runtime.delete_workspace("alice", "gone").await.unwrap();
+        while handle.persist.in_flight.load(Ordering::SeqCst) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        assert!(!dir.exists(), "directory recreated");
+        assert!(runtime.workspace_handle("alice", "gone").await.is_err());
+        runtime.shutdown().await;
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// A step captured state S; another writer's snapshot is imported before
+    /// S is written: S must not overwrite the import.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_autosave_captured_before_an_import_does_not_overwrite_it() {
+        let root = temp_root("import");
+        let runtime = runtime(&root, 1000, u64::MAX).await;
+        let handle = workspace(&runtime, "imp").await;
+        let (snapshot, generation) = {
+            let mut engine = handle.engine.lock().unwrap();
+            engine.step(None);
+            let snapshot = engine.capture_snapshot();
+            (snapshot, handle.persist.next_generation())
+        };
+        let foreign_json = {
+            let mut engine = handle.engine.lock().unwrap();
+            for _ in 0..4 {
+                engine.step(None);
+            }
+            engine.export_snapshot_json().unwrap()
+        };
+        foreign_replace(&handle, &foreign_json);
+        let memory = handle.manifest.read().await.updated_at_ms;
+        let h = handle.clone();
+        tokio::task::spawn_blocking(move || refresh_from_disk_blocking(&h, memory))
+            .await
+            .unwrap()
+            .unwrap();
+        queue_autosave(&handle, generation, now_ms(), snapshot);
+        while handle.persist.in_flight.load(Ordering::SeqCst) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(
+            std::fs::read_to_string(handle.latest_snapshot_path()).unwrap(),
+            foreign_json,
+            "the older autosave overwrote the import"
+        );
+        runtime.shutdown().await;
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn the_save_time_moves_only_when_the_snapshot_is_on_disk() {
+        let root = temp_root("savetime");
+        let runtime = runtime(&root, 2, 5).await;
+        let handle = workspace(&runtime, "st").await;
+        let saved_before = handle.manifest.read().await.last_saved_at_ms;
+        handle
+            .persist
+            .autosave_delay_ms
+            .store(800, Ordering::SeqCst);
+        runtime
+            .control_workspace("alice", "st", WorkspaceControlAction::Start)
+            .await
+            .unwrap();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+        while !handle.persist.in_flight.load(Ordering::SeqCst) {
+            assert!(tokio::time::Instant::now() < deadline);
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(
+            handle.manifest.read().await.last_saved_at_ms,
+            saved_before,
+            "save time advanced before the write"
+        );
+        let writes = handle.persist.snapshot_writes.load(Ordering::SeqCst);
+        while handle.persist.snapshot_writes.load(Ordering::SeqCst) == writes {
+            assert!(tokio::time::Instant::now() < deadline);
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let after = handle.manifest.read().await.last_saved_at_ms;
+        assert!(after > saved_before, "{after:?} vs {saved_before:?}");
+        runtime.shutdown().await;
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_foreign_manifest_skipped_for_a_newer_memory_one_is_retried() {
+        let root = temp_root("manifest");
+        let runtime = runtime(&root, 1000, u64::MAX).await;
+        let handle = workspace(&runtime, "mf").await;
+        handle.running.store(true, Ordering::SeqCst);
+        let mut manifest = handle.manifest.read().await.clone();
+        manifest.desired_running = false;
+        let path = handle.manifest_path();
+        let tmp = path.with_extension("foreign");
+        std::fs::write(&tmp, serde_json::to_vec_pretty(&manifest).unwrap()).unwrap();
+        std::fs::rename(&tmp, &path).unwrap();
+        let memory = handle.manifest.read().await.updated_at_ms;
+        // The in-memory manifest changed after the caller read it: skipped.
+        let h = handle.clone();
+        tokio::task::spawn_blocking(move || refresh_from_disk_blocking(&h, memory.wrapping_sub(1)))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            handle.running.load(Ordering::SeqCst),
+            "applied over a newer manifest"
+        );
+        // Next pass: applied.
+        let h = handle.clone();
+        tokio::task::spawn_blocking(move || refresh_from_disk_blocking(&h, memory))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!handle.running.load(Ordering::SeqCst), "never retried");
+        runtime.shutdown().await;
+        let _ = std::fs::remove_dir_all(root);
     }
 }
