@@ -2397,19 +2397,12 @@ fn capture_channel_state_excluding(
     net: &ManagedNetwork,
     consumed_sensory: Option<&ExternalSensoryFrameIdentity>,
 ) -> ManagedChannelState {
-    let (queued_sensory, staged_legacy_sensory, staged_batches) = {
-        let ingress = lock_external_sensory_ingress(&net.external_sensory_ingress);
-        (
-            ingress
-                .committed
-                .as_ref()
-                .filter(|frame| Some(&frame.identity) != consumed_sensory)
-                .map(|frame| frame.spikes.clone()),
-            ingress.legacy_spikes.clone(),
-            ingress.remote_layers.cloned_in_arrival_order(),
-        )
-    };
-    let mut state = ManagedChannelState {
+    let queued_sensory = lock_external_sensory_ingress(&net.external_sensory_ingress)
+        .committed
+        .as_ref()
+        .filter(|frame| Some(&frame.identity) != consumed_sensory)
+        .map(|frame| frame.spikes.clone());
+    ManagedChannelState {
         remote_spikes_fwd: net
             .remote_spikes_fwd
             .iter()
@@ -2435,13 +2428,28 @@ fn capture_channel_state_excluding(
             .iter()
             .map(|(key, value)| (*key, value.clone()))
             .collect(),
-        external_sensory_spikes: net
-            .external_sensory_spikes
-            .clone()
-            .or(queued_sensory)
-            .or(staged_legacy_sensory),
+        external_sensory_spikes: net.external_sensory_spikes.clone().or(queued_sensory),
+    }
+}
+
+/// Channel state for a snapshot export: the network's own channels plus the
+/// input staged in its ingress mailbox since the last step, which the next
+/// step would apply. A durable step commits only the network's own channels
+/// ([`capture_channel_state_excluding`]): input staged while it ran belongs
+/// to the next step, and committing it would restore it into the channels
+/// after every following step.
+fn capture_channel_state_with_staged_ingress(net: &ManagedNetwork) -> ManagedChannelState {
+    let mut state = capture_channel_state(net);
+    let (staged_legacy_sensory, staged_batches) = {
+        let ingress = lock_external_sensory_ingress(&net.external_sensory_ingress);
+        (
+            ingress.legacy_spikes.clone(),
+            ingress.remote_layers.cloned_in_arrival_order(),
+        )
     };
-    // Batches staged since the last step are received channel state too.
+    if state.external_sensory_spikes.is_none() {
+        state.external_sensory_spikes = staged_legacy_sensory;
+    }
     for batch in &staged_batches {
         if let Some(layer_size) =
             remote_layer_admission_size(&net.runner, &net.redundant_layers, batch)
@@ -2547,7 +2555,8 @@ fn restore_channel_state(net: &mut ManagedNetwork, state: ManagedChannelState) {
 }
 
 fn local_channel_state_json(net: &ManagedNetwork) -> Result<String, String> {
-    serde_json::to_string(&capture_channel_state(net)).map_err(|error| error.to_string())
+    serde_json::to_string(&capture_channel_state_with_staged_ingress(net))
+        .map_err(|error| error.to_string())
 }
 
 fn local_channel_state_json_after_sensory_step(
@@ -18263,11 +18272,19 @@ mod tests {
         let state = node.state.read().await;
         let network = state.networks.get("sharded-spikes").expect("loaded target");
         let mut network = network.write().await;
-        // The batch is staged for the worker's next step and is already part
-        // of the captured channel state.
-        let captured = capture_channel_state(&network);
-        assert_eq!(captured.remote_spikes_fwd.get(&0), Some(&vec![0, 1]));
-        assert_eq!(captured.remote_spike_steps_fwd.get(&0), Some(&42));
+        // The batch is staged for the worker's next step. A snapshot export
+        // includes it; the channel state a durable step commits does not (it
+        // belongs to the next step).
+        let decode = |json: String| -> ManagedChannelState {
+            serde_json::from_str(&json).expect("channel state json")
+        };
+        let exported = decode(local_channel_state_json(&network).expect("export"));
+        assert_eq!(exported.remote_spikes_fwd.get(&0), Some(&vec![0, 1]));
+        assert_eq!(exported.remote_spike_steps_fwd.get(&0), Some(&42));
+        let committed =
+            decode(local_channel_state_json_after_sensory_step(&network, None).expect("commit"));
+        assert!(committed.remote_spikes_fwd.is_empty());
+        assert!(committed.remote_spike_steps_fwd.is_empty());
         network.admit_staged_ingress();
         assert_eq!(network.remote_spikes_fwd.get(&0), Some(&vec![0, 1]));
         assert_eq!(network.remote_spike_steps_fwd.get(&0), Some(&42));
