@@ -89,6 +89,13 @@ enum Command {
         /// Words in a spaced burst.
         #[arg(long, default_value_t = 12_000)]
         stored: usize,
+        /// A spaced burst sized for a signal near this frequency: 400 reads
+        /// per period over `--periods` periods (overrides --interval-us and
+        /// --stored). Prints the duty over whole periods too.
+        #[arg(long)]
+        expected_hz: Option<f64>,
+        #[arg(long, default_value_t = 30)]
+        periods: usize,
     },
     /// Retune the sine oscillator in CAB `cab` of `chip` to `freq` Hz with
     /// live updates, measuring and correcting (closed loop). The CAB must
@@ -462,8 +469,21 @@ fn run(cli: Cli) -> Result<(), String> {
             debounce,
             interval_us,
             stored,
+            expected_hz,
+            periods,
         } => {
             use aarnn_an231::pika::pins;
+            let (interval_us, stored) = match expected_hz {
+                Some(f) if f.is_finite() && f > 0.0 && (1..=5_000).contains(&periods) => {
+                    (Some(1e6 / (f * 400.0)), periods * 400)
+                }
+                Some(f) => {
+                    return Err(format!(
+                        "--expected-hz must be positive with --periods 1..=5000, got {f} and {periods}"
+                    ));
+                }
+                None => (interval_us, stored),
+            };
             if let Some(us) = interval_us
                 && !(us.is_finite() && us > 0.0 && us <= 1e6)
             {
@@ -489,8 +509,11 @@ fn run(cli: Cli) -> Result<(), String> {
                     elapsed.as_secs_f64() * 1e3
                 );
                 for e in est {
+                    let duty = aarnn_an231::measure::whole_period_duty(&words, e.pin, debounce)
+                        .map(|(d, n)| format!("duty {d:.4} over {n} periods"))
+                        .unwrap_or_else(|| "duty -".into());
                     println!(
-                        "pin {:2}: {:9.1} Hz, {} rising, high {:.2}",
+                        "pin {:2}: {:9.3} Hz, {} rising, high {:.4}, {duty}",
                         e.pin, e.freq_hz, e.rising_edges, e.high_fraction
                     );
                 }
