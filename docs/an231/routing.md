@@ -149,7 +149,10 @@ Cint 46/92/255 against 185 at 40, 80 and 120 kHz, and for Cin and Cout at 40 kHz
 within 1.1 %, the worst 11.5 % (one comparator-clock step on a 50-clock period at 80 kHz). At the largest ratio (Cint 255, Cout 1) tau is about
 255 / f_clk and the corner about f_clk / 1600, so AARNN's 5-100 ms synaptic time constants
 need CAB clocks of about 2.5-51 kHz, and 0.2-2 s homeostatic leaks 0.13-1.3 kHz, inside the
-61 Hz-8 MHz the prescaler and Clock0 reach.
+61 Hz-8 MHz the prescaler and Clock0 reach. On 7 Dec the same probe ran with the whole chip
+on prescaled CAB clocks of 51.3 kHz down to 250 Hz (below): the model held at every clock,
+including configurations with tau from 5 ms to 1.02 s (35 comparisons, mean 0.32 %; the 14
+with tau 5-100 ms within 0.48 %).
 
 **GainInv**: G = Cin / Cout with Cin = A3 = A4 and Cout = A1 = A2 (Vendor). The vendor
 ratio search gives the sonar's 255/17 (15) and 153/255 (0.6).
@@ -304,11 +307,91 @@ checked by `bilinear_filter_matches_the_hardware_ratios`. The board was healed b
 the service's record (Okika `4osc` and its live changes) at 12:06:53 UTC and matched the
 backup.
 
+## Slow CAB clocks (crowpi2, 7 Dec 2026)
+
+AARNN's synaptic branches need tau = 5-100 ms, which the FilterBilinear section reaches only
+on a slow CAB clock. The question was whether the switched-capacitor filter keeps its model
+when each clock phase lasts up to milliseconds (charge leaking off the held capacitors would
+add damping and pull the pole inwards).
+
+Procedure (06:53:58-07:06:29 UTC, `pika serve` stopped, a separate CLI build and record):
+the 5 Dec probe primary (`~/routing-exp/G/PROBE.ahf` on crowpi2: the probe in chip 0,
+`4osc_comp` in chips 1-3), band passes at gain 1 (Cp 0D), reference 0x98, the CAB4
+oscillator tuned to 40.17 kHz at 4 MHz, and one Cint pass at 4 MHz as the baseline (it
+reproduced 5 Dec: -0.8/-0.5/-0.6 %). Then the clock was lowered only with one-byte
+WRITE_DATA_CLK pokes of bank 00 byte 9 (SYS1 prescaler) and byte 7 (Clock0 divider), the
+operations decoded on 5 Dec, to 51.3 kHz (codes 39, 2), 10 kHz (200, 2), 2.5 kHz (100, 16),
+1 kHz (250, 16) and 250 Hz (250, 64). Every CAB runs on Clock0, so the oscillator, the band
+passes and the comparator slowed with the filter: the oscillator stayed at 0.01004 of the
+clock at every setting (514.7, 100.37, 25.09, 10.03, 2.508 Hz; within 0.12 % of its 4 MHz
+ratio), which also confirms the decoded divider codes. At each clock: set A, Cint 46/92/255
+against 185 (Cin = Cout = 12, the 5 Dec set), and set C, Cout 1/2/4/8 against 12 at Cin 12,
+Cint 255 (tau up to 255.5 / f_clk), three repeats, each code a one-byte poke followed by a
+settling wait of at least 7.8 of the slowest taus. The comparator was read with `pika
+measure --expected-hz` (a spaced burst of 400 reads per period over 20-40 periods, duty
+counted over whole periods only by `measure::whole_period_duty`). Readings whose frequency
+was more than 1 % off the clock's median were dropped (3 of 33 at 51.3 kHz, bursts the
+scheduler interrupted).
+
+| CAB clock | Oscillator | Set A tau | Set A peak ratio, measured / model (Cint 46, 92, 255) | Set C tau at Cout 1 | Set C peak ratio, measured / model (Cout 1, 2, 4, 8) | Reference level |
+| --- | --- | --- | --- | --- | --- | --- |
+| 4 MHz (baseline) | 40.17 kHz | 1.1-5.4 us | 1.356/1.367, 1.254/1.260, 0.829/0.835 | | | 1.779 |
+| 51.3 kHz | 514.7 Hz | 0.08-0.42 ms | 1.396/1.367, 1.255/1.260, 0.836/0.835 | 4.98 ms | 1.272/1.262, 1.248/1.252, 1.220/1.220, 1.122/1.120 | 1.696 |
+| 10 kHz | 100.4 Hz | 0.43-2.2 ms | 1.364/1.367, 1.258/1.260, 0.837/0.835 | 25.6 ms | 1.264/1.262, 1.254/1.252, 1.214/1.220, 1.124/1.120 | 1.695 |
+| 2.5 kHz | 25.09 Hz | 1.7-8.7 ms | 1.362/1.367, 1.254/1.260, 0.834/0.835 | 102 ms | 1.265/1.262, 1.257/1.252, 1.222/1.220, 1.123/1.120 | 1.698 |
+| 1 kHz | 10.03 Hz | 4.3-22 ms | 1.363/1.367, 1.256/1.260, 0.837/0.835 | 256 ms | 1.266/1.262, 1.254/1.252, 1.222/1.220, 1.121/1.120 | 1.693 |
+| 250 Hz | 2.508 Hz | 17-87 ms | 1.362/1.367, 1.256/1.260, 0.836/0.835 | 1.02 s | 1.265/1.262, 1.257/1.252, 1.219/1.220, 1.120/1.120 (one repeat) | 1.687 |
+
+Set A's tau range runs from Cint 46 to Cint 255; the reference level is the Cint 185
+reference's peak / threshold (1 / cos(pi duty)).
+
+- **Fit.** 35 comparisons at the prescaled clocks: mean error 0.32 %, max 2.09 % (51.3 kHz,
+  Cint 46; 2.44 % if the interrupted bursts are kept), every one inside one comparator clock
+  of duty quantisation (the comparator runs on the same clock, 99.6 clocks per period). The
+  14 comparisons with tau 5-100 ms: mean 0.24 %, max 0.48 %. The 7 with tau 102 ms-1.02 s:
+  mean 0.23 %, max 0.39 %.
+- **No leak shows.** Between 51.3 kHz and 250 Hz (clock periods of 20 us to 4 ms) the
+  reference level stayed within 0.6 % (1.696 to 1.687). The small fall at 250 Hz is what a
+  leak worth about 0.13 units of Cout per clock period would give; a leak conductance's
+  equivalent capacitor scales as 1 / f_clk, so at 2.5 kHz that bound is about 0.013 units,
+  about 1.3 % of tau for Cout 1 (tau 100 ms). It could equally be noise or a drift elsewhere
+  in the chain. Set C's ratios hardly show a leak (at Cout 1 the signal is 16 times above
+  the corner, where the magnitude depends on Cin / Cint only), so the level is the evidence
+  here.
+- **What this does and does not show.** The probe's oscillator and band passes slow with the
+  clock, so every point is at the same signal frequency relative to the clock (0.01); the
+  corners were moved past the signal with the capacitors, not swept in frequency at a fixed
+  clock. The 4 MHz level (1.779, measured with the chunked sampler of `pika sweep`) is not
+  comparable with the spaced-burst levels.
+- **Update stall.** None: all 196 logged steps (one-byte pokes, including up to two clock
+  changes per setting) kept CFGFLG_B, ACTIVATE and ERR_B high. The stall seen on 5 Dec came
+  from full 8-byte oscillator code sets on prescaled clocks; none was sent here (the
+  oscillator was tuned at 4 MHz before prescaling).
+- **Stopped on the temperature guard.** No throttling at any step (`vcgencmd
+  get_throttled` 0x0). The SoC warmed from 56.0 C to 59-60 C within three minutes and stayed
+  there: `pika measure --expected-hz` busy-waits between reads, holding a core for the whole
+  burst (1.2-8 s from 2.5 kHz down to 250 Hz). At 07:05:19 a reading of 60.3 C crossed the run's 4 C
+  guard, so the run stopped (after one of three set C repeats at 250 Hz) and the board was
+  restored. A 130 Hz clock (2 s leaks) was not run.
+
+Afterwards the service's record was healed back onto the chips (`pika heal`, primary 445 B
+plus 69 B of live frames, 134 ms) with the production binary and `pika serve` restarted
+at 07:06:29 UTC; its record and `caps.json` matched the backups taken before, status ready,
+the gateway reported the board usable, and chips 0-2 ran slow rhythms again (8.34, 12.61,
+7.94 Hz) and chip 3 its 487 kHz oscillator. Data:
+`tests/data/sweeps/bilinear_slow_fpaa0.csv` (every reading) and `slow_tau_steps_fpaa0.csv`
+(every logged step), checked by
+`bilinear_filter_holds_at_synaptic_clocks` and `slow_tau_run_stopped_at_its_temperature_limit`;
+the full log is `~/slowtau-exp/exp.log` on crowpi2.
+
 What is verified on hardware: the IO5 output selectors (codes 1, 4, A, D) and live
 measurement switching, the CAB clock select, the switched-capacitor integrator law in
 OscillatorTriSqr, the FilterBilinear low-pass model (gain Cin/Cout, time constant
-(2 Cint + Cout)/(2 Cout f_clk)) at a 4 MHz CAB clock, the GainInv gain as a comparator
-reference, oscillators in all four CABs, and several circuits per chip running together.
+(2 Cint + Cout)/(2 Cout f_clk)) at a 4 MHz CAB clock and on prescaled clocks of
+51.3 kHz-250 Hz with tau from 5 ms to 1.02 s, the SYS1 prescaler and Clock0 divider codes
+as the clock of every CAB on Clock0 (oscillator, filter, band passes and comparator slowed
+together), the GainInv gain as a comparator reference, oscillators
+in all four CABs, and several circuits per chip running together.
 
 ## What is still unknown
 
@@ -326,12 +409,18 @@ reference, oscillators in all four CABs, and several circuits per chip running t
   must reach IO5 through a comparator (CAB1 or CAB4 shown; codes 2 and 3 untried).
 - The meaning of the filter-input byte (bank B byte 6) beyond `20`, and why a live
   byte-by-byte build of the probe stayed silent where the same bytes as a primary work.
+- The FilterBilinear frequency response at a fixed slow clock: the probe's oscillator and
+  band passes share the filter's clock, so the slow-clock run compared it at one signal
+  frequency (0.01 of the clock) only, and not below 250 Hz.
 
 ## Next experiments
 
-1. **Synaptic time constants.** Repeat the bilinear measurement on a prescaled CAB clock
-   (2.5-51 kHz, set with the sanctioned clock operations) so the section's tau is 5-100 ms,
-   measuring the comparator with spaced sampling.
+1. **Slow-clock frequency response and 2 s leaks.** Done for tau 5 ms-1 s at one signal
+   frequency (above). Still open: (a) retune the oscillator to 80 and 120 kHz at 4 MHz (as
+   on 5 Dec, references 0x30 and 0x10), then prescale, to compare at 0.02 and 0.03 of a slow
+   clock; (b) the 130 Hz clock (codes 250, 123) for 2 s leaks. First make the spaced burst
+   sleep most of each wait instead of spinning, so a long burst does not warm the SoC
+   into the temperature guard.
 2. **A spike input.** The PeriodicWave LUT can play a host-written spike train into a
    filter; that needs a layout with PeriodicWave feeding a FilterBilinear, unseen so far.
 3. **Two measured oscillators per chip.** Find a comparator input code that reads CAB2 or

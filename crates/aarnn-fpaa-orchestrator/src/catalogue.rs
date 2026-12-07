@@ -413,7 +413,35 @@ pub const RHYTHM_CPU_NS_PER_TICK: f64 = 20.0;
 /// period.
 pub const FPAA_LOWPASS_MEAN_ERR_PCT: f64 = 1.48;
 pub const FPAA_LOWPASS_MAX_ERR_PCT: f64 = 11.5;
-const LOWPASS_SOURCE: &str = "crowpi2 Pi.Ka 2026-12-05: one AN231E04 FilterBilinear low-pass section (the structure of each AMPA/NMDA/GABA branch, tau = (2 Cint + Cout)/(2 Cout f_clk)) measured through a comparator at 40-120 kHz on a 4 MHz CAB clock, docs/an231/routing.md";
+pub const FPAA_LOWPASS_COMPARISONS: usize = 16;
+/// The same section on prescaled CAB clocks of 51.3 kHz, 10 kHz, 2.5 kHz,
+/// 1 kHz and 250 Hz, 7 Dec 2026 (docs/an231/routing.md,
+/// `aarnn_an231` `tests/data/sweeps/bilinear_slow_fpaa0.csv`): 35 peak ratios
+/// over Cint (46-255) and Cout (1-8 at Cint 255), at a signal of 0.01 of the
+/// clock (the probe's oscillator and band passes share the clock). The
+/// worst point is 51.3 kHz, Cint 46.
+pub const FPAA_LOWPASS_SLOW_MEAN_ERR_PCT: f64 = 0.32;
+pub const FPAA_LOWPASS_SLOW_MAX_ERR_PCT: f64 = 2.09;
+pub const FPAA_LOWPASS_SLOW_COMPARISONS: usize = 35;
+/// Of those, the 14 with tau 5-100 ms (the synaptic branches' range).
+pub const FPAA_LOWPASS_SYNAPTIC_TAU_MAX_ERR_PCT: f64 = 0.48;
+/// Longest time constant measured to follow the model (Cin 12, Cint 255,
+/// Cout 1 on a 250 Hz CAB clock).
+pub const FPAA_LOWPASS_LONGEST_TAU_MS: f64 = 1022.0;
+const LOWPASS_SOURCE: &str = "crowpi2 Pi.Ka 2026-12-05 and 2026-12-07: one AN231E04 FilterBilinear low-pass section (the structure of each AMPA/NMDA/GABA branch, tau = (2 Cint + Cout)/(2 Cout f_clk)) measured through a comparator at 40-120 kHz on a 4 MHz CAB clock, then on prescaled CAB clocks of 51.3 kHz-250 Hz with tau 5 ms-1.02 s, docs/an231/routing.md";
+
+/// Pooled error of every hardware comparison of the low-pass section (4 MHz
+/// and prescaled clocks): (mean, max) in percent.
+pub fn fpaa_lowpass_fidelity() -> (f64, f64) {
+    let (n0, n1) = (
+        FPAA_LOWPASS_COMPARISONS as f64,
+        FPAA_LOWPASS_SLOW_COMPARISONS as f64,
+    );
+    (
+        (n0 * FPAA_LOWPASS_MEAN_ERR_PCT + n1 * FPAA_LOWPASS_SLOW_MEAN_ERR_PCT) / (n0 + n1),
+        FPAA_LOWPASS_MAX_ERR_PCT.max(FPAA_LOWPASS_SLOW_MAX_ERR_PCT),
+    )
+}
 
 /// How many oscillators a chip holds and how many can be measured, from
 /// the decode and the crowpi2 checks (docs/an231/routing.md).
@@ -452,10 +480,10 @@ fn unavailable_reason(id: KernelId) -> String {
             "its low-pass branches are measured (see its status); the input gain, weighted summing node, NMDA gate and spike input stay in software"
         }
         KernelId::ShortTermPlasticity => {
-            "needs two leaky integrators (FilterBilinear decoded, unmeasured) and a u*x multiplier: no public design contains a Multiplier layout, and the presynaptic pulse input has no path"
+            "needs two leaky integrators (FilterBilinear low passes are measured, see synaptic_filter) and a u*x multiplier: no public design contains a Multiplier layout, and the presynaptic pulse input has no path"
         }
         KernelId::AdaptiveThresholdHomeostasis => {
-            "needs a spike-driven accumulator, 200 ms-2 s leaks (a FilterBilinear section is measured at a 4 MHz CAB clock; at the largest Cint/Cout of 255 these leaks need about 0.13-1.3 kHz, untested) and a comparator whose reference follows another CAB: the measured comparator's reference comes from its own GainInv only"
+            "needs a spike-driven accumulator, 200 ms-2 s leaks (a FilterBilinear section follows its model with tau up to 1.02 s on a 250 Hz CAB clock; 2 s needs about 130 Hz, untested) and a comparator whose reference follows another CAB: the measured comparator's reference comes from its own GainInv only"
         }
         KernelId::ActiveDendrite => {
             "needs a calcium integrator, a plateau trigger and a leaky memory chained across CABs: Integrator, SumFilter and Hold layouts are in no public design, and the comparator-to-integrator path is unseen"
@@ -605,14 +633,17 @@ fn synaptic_filter_spec(manifest: &str) -> KernelSpec {
             energy_mw: None,
             uses_fpaa_slot: true,
         },
-        fidelity: Some(KernelFidelity {
-            mean_err_pct: FPAA_LOWPASS_MEAN_ERR_PCT,
-            max_err_pct: FPAA_LOWPASS_MAX_ERR_PCT,
+        fidelity: Some({
+            let (mean_err_pct, max_err_pct) = fpaa_lowpass_fidelity();
+            KernelFidelity {
+                mean_err_pct,
+                max_err_pct,
+            }
         }),
         reach_hz: None,
         hardware_share: 3.0 / 7.0,
         provenance: format!(
-            "design manifest fpaa/okika/{manifest}; low-pass branches as AN231E04 FilterBilinear sections (aarnn_an231::routing::BilinearFilter, R = 1/(f_clk Cout), C = Cint); measured as one section with the oscillator as input, at a 4 MHz CAB clock (tau 48 us); the 5-100 ms branch taus need CAB clocks of about 2.5-51 kHz, inside the decoded clock range but not measured for this CAM; the Pi.Ka has no spike input path, and {}",
+            "design manifest fpaa/okika/{manifest}; low-pass branches as AN231E04 FilterBilinear sections (aarnn_an231::routing::BilinearFilter, R = 1/(f_clk Cout), C = Cint); measured as one section with the oscillator as input, at a 4 MHz CAB clock (tau 1-6 us) and on prescaled CAB clocks of 51.3 kHz-250 Hz (tau 0.08 ms-1.02 s, the 5-100 ms branch range within {FPAA_LOWPASS_SYNAPTIC_TAU_MAX_ERR_PCT} %), always at a signal of 0.01-0.03 of the clock; the Pi.Ka has no spike input path, and {}",
             unavailable_reason(KernelId::SynapticFilter)
         ),
         migration: Some(MigrationRoute {
@@ -623,9 +654,11 @@ fn synaptic_filter_spec(manifest: &str) -> KernelSpec {
             functional: StageVerdict::NotEstablished {
                 reason: format!(
                     "3 of 7 stages (the AMPA/NMDA/GABA low-pass branches) verified as FilterBilinear \
-                     sections on the Pi.Ka (mean {FPAA_LOWPASS_MEAN_ERR_PCT:.2} %, max \
-                     {FPAA_LOWPASS_MAX_ERR_PCT:.1} %), at a 4 MHz CAB clock; input gain, sum, NMDA \
-                     gate and spike input stay in software"
+                     sections on the Pi.Ka: at a 4 MHz CAB clock (mean {FPAA_LOWPASS_MEAN_ERR_PCT:.2} %, \
+                     max {FPAA_LOWPASS_MAX_ERR_PCT:.1} %) and at the branch time constants on prescaled \
+                     clocks of 51.3 kHz-250 Hz (tau 5-100 ms within \
+                     {FPAA_LOWPASS_SYNAPTIC_TAU_MAX_ERR_PCT} %, up to {FPAA_LOWPASS_LONGEST_TAU_MS} ms \
+                     measured); input gain, sum, NMDA gate and spike input stay in software"
                 ),
             },
             fidelity_gate: FidelityGate {
@@ -639,8 +672,8 @@ fn synaptic_filter_spec(manifest: &str) -> KernelSpec {
                     .into(),
             },
             blockers: vec![
-                "branch time constants of 5-100 ms need CAB clocks of about 2.5-51 kHz, not yet \
-                 measured for this CAM"
+                "branch time constants measured on slow clocks at one signal frequency only (0.01 \
+                 of the CAB clock): the frequency response at a fixed slow clock is not"
                     .into(),
                 "no spike input path into the FPAA (IO5 must not be driven; LUT PeriodicWave \
                  input to the filter not found yet)"
@@ -901,6 +934,18 @@ mod tests {
         );
         assert!(sf.hardware_share < 0.5, "only the low-pass branches");
         assert!(sf.provenance.contains("no spike input path"));
+        // 16 comparisons at 4 MHz and 35 on prescaled clocks, pooled.
+        let fid = sf.fidelity.as_ref().unwrap();
+        assert!(
+            (fid.mean_err_pct - 0.684).abs() < 0.001,
+            "{}",
+            fid.mean_err_pct
+        );
+        assert!(sf.provenance.contains("51.3 kHz-250 Hz"));
+        let route = sf.migration.as_ref().unwrap();
+        assert_eq!(route.stage, MigrationStage::Software, "no spike input yet");
+        assert!(route.blockers.iter().all(|b| !b.contains("not yet")));
+        assert!(route.blockers.iter().any(|b| b.contains("spike input")));
         assert_eq!(c.fpaa_capacity.oscillator_cabs, vec![1, 2, 3, 4]);
         assert_eq!(c.fpaa_capacity.measured_at_once, 1);
         for k in c

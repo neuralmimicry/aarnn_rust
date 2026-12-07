@@ -835,7 +835,8 @@ pub fn adjust_cap(v: f64) -> u8 {
 /// `ot_setFilterLowPass`; with FPAASonar's 40 kHz / gain 1 request at 4 MHz
 /// it reproduces the primary's codes (Cin, Cint, Cout) = (12, 185, 12).
 /// Measured on crowpi2 through [`bilinear_probe`]: magnitude ratios over
-/// Cint, Cin and Cout match this model (see there).
+/// Cint, Cin and Cout match this model (see there), at a 4 MHz CAB clock and
+/// on prescaled clocks of 51.3 kHz-250 Hz with tau from 5 ms to 1.02 s.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BilinearFilter {
     pub cin: u8,
@@ -1538,6 +1539,13 @@ pub fn primary_stream(chips: &[ConfigImage]) -> Result<crate::config::ConfigStre
 /// [`BilinearFilter::magnitude`] (16 comparisons: mean 1.5 %, 8 of 9 Cint
 /// ratios inside the comparator's clock quantisation, the worst 11.5 % at a
 /// 50-clock period). Data: `tests/data/sweeps/bilinear_*`.
+///
+/// On 7 Dec 2026 the same probe ran with the whole chip on prescaled CAB
+/// clocks (51.3 kHz, 10 kHz, 2.5 kHz, 1 kHz, 250 Hz; the oscillator and
+/// comparator slow down with the filter): 35 ratios, including Cout 1-8 at
+/// Cint 255, matched the model with a mean error of 0.32 % (max 2.1 %), and
+/// those with tau 5-100 ms within 0.48 %
+/// (`tests/data/sweeps/bilinear_slow_fpaa0.csv`, docs/an231/routing.md).
 pub fn bilinear_probe(
     base: &ConfigImage,
     filter: BilinearFilter,
