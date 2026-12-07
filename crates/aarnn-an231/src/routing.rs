@@ -1589,6 +1589,87 @@ pub fn bilinear_probe(
     Ok(out)
 }
 
+/// CAB bank B byte that selects the FilterBilinear's input in
+/// [`CabLayout::GainBilinearComparator`] (public values: 08 = CAB1 in
+/// FPAASonar FPAA1-2/4-5 with the layout in CAB4, 20 = CAB4 in FPAA3 with it
+/// in CAB1).
+pub const FILTER_INPUT_BYTE: u8 = 6;
+
+/// A probe for a LUT-driven input into the FilterBilinear, built from
+/// FPAASonar FPAA1 over `base` (Okika `4osc_comp`, whose banks 00-02 keep
+/// every IO cell unused and IO5 a digital output):
+///
+/// - CAB1-4 exactly as FPAA1: CAB1 = GainWaveComparator (GainInv,
+///   PeriodicWave playing the LUT on Clock2, comparator), CAB2-3 = band
+///   passes, CAB4 = GainBilinearComparator whose filter reads CAB1 (B6 = 08)
+///   and whose comparator reads CAB3;
+/// - FPAA1's LUT (banks 10-17: two 40 kHz periods at 2 MHz, then silence)
+///   and its bank 01 bytes except the IO5 selectors (the LUT counter and
+///   IO input select);
+/// - bank 00 byte 8 (clock power-ups) from FPAA1 (1D), so Clock2 runs;
+/// - IO5P = comparator 4 (hardware-verified selector), IO5N as `base`;
+/// - CAB4's filter-input byte set to `filter_input`.
+///
+/// Bank 02 stays `base`'s, so no IO cell is an input or an output: the
+/// GainInv in CAB1 has no signal, and anything the comparator sees must
+/// come from the LUT. Every byte is a public design's value at that bank
+/// and byte, except IO5P (A4, checked on hardware on 5 Dec) and
+/// `filter_input` when it is not 08.
+pub fn lut_filter_probe(
+    base: &ConfigImage,
+    sonar_fpaa1: &ConfigImage,
+    filter_input: u8,
+) -> Result<ConfigImage, RoutingError> {
+    if Io5Output::decode(base).is_none() {
+        return Err(RoutingError::Cam(CamError::BadCab(1)));
+    }
+    let lut_cab = CabConfig::identify(&CabImage::read(sonar_fpaa1, 1)?);
+    let lp_cab = CabConfig::identify(&CabImage::read(sonar_fpaa1, 4)?);
+    if lut_cab.map(|c| c.layout) != Some(CabLayout::GainWaveComparator)
+        || lp_cab.map(|c| c.layout) != Some(CabLayout::GainBilinearComparator)
+    {
+        return Err(RoutingError::Cam(CamError::BadCab(4)));
+    }
+    let mut out = base.clone();
+    for bank in 0x03..=0x0Au8 {
+        for i in 0..BANK_BYTES as u8 {
+            match sonar_fpaa1.get(bank, i) {
+                Some(v) => out.set(bank, i, v),
+                None if out.get(bank, i).is_some() => out.set(bank, i, 0),
+                None => Ok(()),
+            }
+            .map_err(CamError::from)?;
+        }
+    }
+    for bank in LUT_FIRST_BANK..LUT_FIRST_BANK + 8 {
+        for i in 0..BANK_BYTES as u8 {
+            if let Some(v) = sonar_fpaa1.get(bank, i) {
+                out.set(bank, i, v).map_err(CamError::from)?;
+            }
+        }
+    }
+    for i in 0..BANK_BYTES as u8 {
+        if (0x01, i) == IO5P_SELECT || (0x01, i) == IO5N_SELECT {
+            continue;
+        }
+        if let Some(v) = sonar_fpaa1.get(0x01, i) {
+            out.set(0x01, i, v).map_err(CamError::from)?;
+        }
+    }
+    if let Some(v) = sonar_fpaa1.get(0x00, CLOCK_POWER_BYTE) {
+        out.set(0x00, CLOCK_POWER_BYTE, v).map_err(CamError::from)?;
+    }
+    let io = Io5Output::decode(base).expect("checked above");
+    Io5Output {
+        p: DigitalSignal::Comparator(4),
+        n: io.n,
+    }
+    .apply(&mut out)?;
+    out.set(cab_bank_a(4)? + 1, FILTER_INPUT_BYTE, filter_input)
+        .map_err(CamError::from)?;
+    Ok(out)
+}
+
 // ---------------------------------------------------------------------------
 // A whole chip
 // ---------------------------------------------------------------------------

@@ -96,6 +96,11 @@ enum Command {
         expected_hz: Option<f64>,
         #[arg(long, default_value_t = 30)]
         periods: usize,
+        /// With a spaced burst: write every IO5 line's samples to this file
+        /// (first line: elapsed seconds and sample count; then one line per
+        /// pin, `pin:` followed by a 0/1 per sample) to look at a pattern.
+        #[arg(long)]
+        trace: Option<PathBuf>,
     },
     /// Retune the sine oscillator in CAB `cab` of `chip` to `freq` Hz with
     /// live updates, measuring and correcting (closed loop). The CAB must
@@ -471,6 +476,7 @@ fn run(cli: Cli) -> Result<(), String> {
             stored,
             expected_hz,
             periods,
+            trace,
         } => {
             use aarnn_an231::pika::pins;
             let (interval_us, stored) = match expected_hz {
@@ -508,6 +514,19 @@ fn run(cli: Cli) -> Result<(), String> {
                     "{stored} words {us} us apart in {:.3} ms",
                     elapsed.as_secs_f64() * 1e3
                 );
+                if let Some(path) = &trace {
+                    let mut text = format!("{} {}\n", elapsed.as_secs_f64(), words.len());
+                    for pin in &pin_list {
+                        text.push_str(&format!("{pin}:"));
+                        text.extend(
+                            words
+                                .iter()
+                                .map(|w| if w & (1 << pin) != 0 { '1' } else { '0' }),
+                        );
+                        text.push('\n');
+                    }
+                    std::fs::write(path, text).map_err(|e| format!("{}: {e}", path.display()))?;
+                }
                 for e in est {
                     let duty = aarnn_an231::measure::whole_period_duty(&words, e.pin, debounce)
                         .map(|(d, n)| format!("duty {d:.4} over {n} periods"))
