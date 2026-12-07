@@ -444,6 +444,10 @@ pub struct ContinuumAutoscalerConfig {
     pub cluster_load_skew: f32,
     #[serde(default = "default_max_recruits_per_tick")]
     pub max_recruits_per_tick: usize,
+    /// Bound on one `/node/recruit` call. Continuum provisions the host over
+    /// SSH inside that request, so this is minutes, not seconds.
+    #[serde(default = "default_recruit_timeout_secs")]
+    pub recruit_timeout_secs: u64,
 }
 
 fn default_recruit_user() -> String {
@@ -505,6 +509,15 @@ fn default_cluster_load_skew() -> f32 {
 fn default_max_recruits_per_tick() -> usize {
     1
 }
+
+fn default_recruit_timeout_secs() -> u64 {
+    900
+}
+
+/// Bound on opening a TCP connection to the Continuum API or the orchestrator.
+const AUTOSCALER_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// Bound on one orchestrator status read for autoscaler telemetry.
+const AUTOSCALER_TELEMETRY_TIMEOUT: Duration = Duration::from_secs(15);
 
 impl ContinuumAutoscalerConfig {
     pub fn from_env() -> Option<Self> {
@@ -599,6 +612,9 @@ impl ContinuumAutoscalerConfig {
                 .and_then(|value| value.parse::<usize>().ok())
                 .filter(|value| *value > 0)
                 .unwrap_or_else(default_max_recruits_per_tick),
+            recruit_timeout_secs: env_u64("NM_RUNTIME_CONTINUUM_RECRUIT_TIMEOUT_SECS")
+                .filter(|value| *value > 0)
+                .unwrap_or_else(default_recruit_timeout_secs),
         })
     }
 }
@@ -620,12 +636,20 @@ impl ContinuumAutoscaler {
         root_dir: &Path,
         orchestrator_addr: Option<String>,
     ) -> Self {
+        let client = reqwest::Client::builder()
+            .connect_timeout(AUTOSCALER_CONNECT_TIMEOUT)
+            .timeout(Duration::from_secs(config.recruit_timeout_secs.max(1)))
+            .build()
+            .unwrap_or_else(|err| {
+                nm_err!("[warn] Continuum autoscaler HTTP client without timeouts: {err}");
+                reqwest::Client::new()
+            });
         Self {
             config,
             local_worker_limit,
             orchestrator_addr,
             coordination_dir: root_dir.join(COORDINATION_DIR),
-            client: reqwest::Client::new(),
+            client,
             last_action: RwLock::new(None),
         }
     }
@@ -738,7 +762,12 @@ impl ContinuumAutoscaler {
             return Ok(None);
         };
 
-        let mut client = DistributedNeuromorphicClient::connect(normalize_grpc_addr(addr))
+        let endpoint = crate::management::grpc_client_endpoint(&normalize_grpc_addr(addr))
+            .map_err(|error| anyhow!(error))
+            .context("invalid orchestrator endpoint for autoscaler telemetry")?
+            .connect_timeout(AUTOSCALER_CONNECT_TIMEOUT)
+            .timeout(AUTOSCALER_TELEMETRY_TIMEOUT);
+        let mut client = DistributedNeuromorphicClient::connect(endpoint)
             .await
             .context("failed to connect to orchestrator for autoscaler telemetry")?;
         let mut request = Request::new(StatusRequest {});
@@ -1262,12 +1291,26 @@ impl WorkspaceHandle {
     }
 }
 
+/// Clears `RuntimeManager::autoscaler_in_flight` when an evaluation task
+/// ends, including by panic or abort.
+struct AutoscalerInFlight(Arc<AtomicBool>);
+
+impl Drop for AutoscalerInFlight {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+}
+
 pub struct RuntimeManager {
     config: RuntimeConfig,
     workspaces: RwLock<HashMap<WorkspaceKey, Arc<WorkspaceHandle>>>,
     semaphore: Arc<Semaphore>,
     autoscaler: Arc<dyn RuntimeAutoscaler>,
-    autoscaler_report: RwLock<AutoscalerReport>,
+    /// Written by the autoscaler task, read by status endpoints.
+    autoscaler_report: Arc<RwLock<AutoscalerReport>>,
+    /// Set while an autoscaler evaluation runs off the scheduler tick, so a
+    /// slow Continuum or orchestrator call never stacks evaluations.
+    autoscaler_in_flight: Arc<AtomicBool>,
     load_existing_lock: AsyncMutex<()>,
     display_projection_slot: Arc<Semaphore>,
     scheduler_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
@@ -1309,7 +1352,7 @@ impl RuntimeManager {
 
         let (stop_tx, stop_rx) = watch::channel(false);
         let manager = Arc::new(Self {
-            autoscaler_report: RwLock::new(AutoscalerReport {
+            autoscaler_report: Arc::new(RwLock::new(AutoscalerReport {
                 provider: if config.continuum.is_some() {
                     "continuum".to_string()
                 } else {
@@ -1330,7 +1373,8 @@ impl RuntimeManager {
                 cluster_avg_cpu_usage_pct: None,
                 cluster_avg_step_time_ms: None,
                 cluster_load_skew: None,
-            }),
+            })),
+            autoscaler_in_flight: Arc::new(AtomicBool::new(false)),
             semaphore: Arc::new(Semaphore::new(config.local_worker_limit.max(1))),
             workspaces: RwLock::new(HashMap::new()),
             autoscaler,
@@ -1675,19 +1719,34 @@ impl RuntimeManager {
         // Move the workspace out of the namespace under the lease, release
         // it, then remove the moved directory; anything NFS still holds is
         // left in trash, which is not a workspace and is safe to sweep later.
+        // These are blocking filesystem calls on (often NFS) storage, and a
+        // large workspace takes a while to remove: keep them off the async
+        // executor.
         let trash_dir = self.config.root_dir.join("trash");
-        std::fs::create_dir_all(&trash_dir)
-            .with_context(|| format!("failed to create '{}'", trash_dir.display()))?;
         let tombstone = trash_dir.join(format!(
             "{}--{}--{}",
             key.user_id,
             key.workspace_id,
             now_ms()
         ));
-        std::fs::rename(&handle.dir, &tombstone)
-            .with_context(|| format!("failed to delete '{}'", handle.dir.display()))?;
+        let workspace_dir = handle.dir.clone();
+        let tombstone_for_move = tombstone.clone();
+        tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
+            std::fs::create_dir_all(&trash_dir)
+                .with_context(|| format!("failed to create '{}'", trash_dir.display()))?;
+            std::fs::rename(&workspace_dir, &tombstone_for_move)
+                .with_context(|| format!("failed to delete '{}'", workspace_dir.display()))
+        })
+        .await
+        .context("workspace delete task failed")??;
         drop(lease);
-        if let Err(err) = std::fs::remove_dir_all(&tombstone) {
+        let removed = tokio::task::spawn_blocking({
+            let tombstone = tombstone.clone();
+            move || std::fs::remove_dir_all(&tombstone)
+        })
+        .await
+        .context("workspace removal task failed")?;
+        if let Err(err) = removed {
             nm_err!(
                 "[warn] deleted workspace left in '{}' for a later sweep: {}",
                 tombstone.display(),
@@ -2441,7 +2500,9 @@ impl RuntimeManager {
 
         if now.saturating_sub(self.last_autoscaler_ms.load(Ordering::SeqCst))
             >= self.config.autoscaler_interval_ms.max(250)
+            && !self.autoscaler_in_flight.swap(true, Ordering::SeqCst)
         {
+            let in_flight = AutoscalerInFlight(self.autoscaler_in_flight.clone());
             #[cfg(feature = "sysinfo")]
             let (local_cpu_usage_pct, local_memory_usage_pct) = {
                 let mut system = self.system.lock().await;
@@ -2471,30 +2532,39 @@ impl RuntimeManager {
                     / self.config.local_worker_limit.max(1) as f32,
             };
 
-            let report = self
-                .autoscaler
-                .evaluate(metrics)
-                .await
-                .unwrap_or_else(|err| AutoscalerReport {
-                    provider: "runtime-error".to_string(),
-                    enabled: false,
-                    local_worker_limit: self.config.local_worker_limit.max(1),
-                    requested_remote_nodes: 0,
-                    active_remote_nodes: 0,
-                    active_remote_host_ids: Vec::new(),
-                    last_action: Some(format!("autoscaler failed: {}", err)),
-                    controller_role: None,
-                    pressure_signals: Vec::new(),
-                    local_cpu_usage_pct: Some(local_cpu_usage_pct),
-                    local_memory_usage_pct: Some(local_memory_usage_pct),
-                    local_avg_step_time_ms: Some(local_avg_step_time_ms),
-                    cluster_nodes: None,
-                    cluster_avg_cpu_usage_pct: None,
-                    cluster_avg_step_time_ms: None,
-                    cluster_load_skew: None,
-                });
-            *self.autoscaler_report.write().await = report;
+            // Evaluate off the tick: a recruit provisions a host inside one
+            // Continuum request (minutes), and awaiting it here stopped every
+            // hosted workspace from stepping until it returned.
             self.last_autoscaler_ms.store(now, Ordering::SeqCst);
+            let autoscaler = self.autoscaler.clone();
+            let report_slot = self.autoscaler_report.clone();
+            let local_worker_limit = self.config.local_worker_limit.max(1);
+            tokio::spawn(async move {
+                let _in_flight = in_flight;
+                let report =
+                    autoscaler
+                        .evaluate(metrics)
+                        .await
+                        .unwrap_or_else(|err| AutoscalerReport {
+                            provider: "runtime-error".to_string(),
+                            enabled: false,
+                            local_worker_limit,
+                            requested_remote_nodes: 0,
+                            active_remote_nodes: 0,
+                            active_remote_host_ids: Vec::new(),
+                            last_action: Some(format!("autoscaler failed: {}", err)),
+                            controller_role: None,
+                            pressure_signals: Vec::new(),
+                            local_cpu_usage_pct: Some(local_cpu_usage_pct),
+                            local_memory_usage_pct: Some(local_memory_usage_pct),
+                            local_avg_step_time_ms: Some(local_avg_step_time_ms),
+                            cluster_nodes: None,
+                            cluster_avg_cpu_usage_pct: None,
+                            cluster_avg_step_time_ms: None,
+                            cluster_load_skew: None,
+                        });
+                *report_slot.write().await = report;
+            });
         }
 
         for handle in handles {
@@ -3302,7 +3372,94 @@ mod tests {
             cluster_step_time_ms: default_cluster_step_time_ms(),
             cluster_load_skew: default_cluster_load_skew(),
             max_recruits_per_tick: default_max_recruits_per_tick(),
+            recruit_timeout_secs: default_recruit_timeout_secs(),
         }
+    }
+
+    /// A Continuum API that accepts the recruit request and never answers
+    /// must not stop the scheduler from stepping hosted workspaces.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_hung_continuum_api_does_not_stop_workspace_stepping() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+        let (accepted_tx, mut accepted_rx) = tokio::sync::mpsc::unbounded_channel();
+        let silent = tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((socket, _)) = listener.accept().await {
+                let _ = accepted_tx.send(());
+                held.push(socket);
+            }
+        });
+
+        let mut continuum = test_autoscaler_config();
+        continuum.base_url = base_url;
+        // Always under pressure, so the first evaluation recruits.
+        continuum.scale_out_load_ratio = 0.0;
+        let root = std::env::temp_dir().join(format!(
+            "aarnn-runtime-hung-autoscaler-{:08x}",
+            fastrand::u32(..)
+        ));
+        let runtime = RuntimeManager::new(RuntimeConfig {
+            root_dir: root.clone(),
+            tick_interval_ms: 5,
+            initial_reconcile_delay_ms: 0,
+            autosave_steps: u64::MAX,
+            autosave_min_interval_ms: 0,
+            continuum: Some(continuum),
+            autoscaler_interval_ms: 250,
+            orchestrator_addr: None,
+            ..RuntimeConfig::default()
+        })
+        .await
+        .unwrap();
+        tokio::time::timeout(Duration::from_secs(60), accepted_rx.recv())
+            .await
+            .expect("the autoscaler never called the Continuum API");
+
+        let config = crate::config::NetworkConfig {
+            num_sensory_neurons: 3,
+            num_hidden_layers: 1,
+            num_hidden_per_layer_initial: 4,
+            num_output_neurons: 2,
+            growth_enabled: false,
+            use_morphology: false,
+            ..crate::config::NetworkConfig::default()
+        };
+        runtime
+            .create_workspace(
+                "alice",
+                WorkspaceCreateRequest {
+                    workspace_id: Some("busy".to_string()),
+                    config_json: Some(serde_json::to_string(&config).unwrap()),
+                    ..WorkspaceCreateRequest::default()
+                },
+            )
+            .await
+            .unwrap();
+        runtime
+            .control_workspace("alice", "busy", WorkspaceControlAction::Start)
+            .await
+            .unwrap();
+        let handle = runtime.workspace_handle("alice", "busy").await.unwrap();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+        while handle.status_cache.read().await.step < 20 {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "workspace stopped stepping behind the hung autoscaler (step {})",
+                handle.status_cache.read().await.step
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(
+            runtime.autoscaler_in_flight.load(Ordering::SeqCst),
+            "the recruit call should still be waiting on the silent API"
+        );
+
+        tokio::time::timeout(Duration::from_secs(30), runtime.shutdown())
+            .await
+            .expect("shutdown must not wait for the hung autoscaler");
+        silent.abort();
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]
