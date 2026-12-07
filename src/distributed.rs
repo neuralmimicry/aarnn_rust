@@ -155,6 +155,8 @@ const SPIKE_BURST_CONNECT_TIMEOUT: Duration = Duration::from_millis(80);
 /// Bound on opening a persistent spike stream. Only the start is bounded;
 /// the stream itself stays open for as long as both peers keep it.
 const SPIKE_STREAM_START_TIMEOUT: Duration = Duration::from_secs(3);
+/// Orchestrator spike relays that may be in flight at once.
+const MAX_IN_FLIGHT_SPIKE_RELAYS: usize = 64;
 /// EWMA smoothing for per-peer transport latency tracking.
 const SPIKE_LATENCY_EWMA_ALPHA: f64 = 0.2;
 /// Consecutive failures before preferring the alternate transport method.
@@ -6594,6 +6596,12 @@ pub struct DistributedNode {
     /// the worker was OOM-killed (29 Nov 2026). Waiting requests stay
     /// cancellable; only the running export holds the permit.
     snapshot_export_gate: Arc<tokio::sync::Semaphore>,
+    /// Bounds the orchestrator's in-flight relays of received spike batches.
+    /// Relays run off the receive loop; when every slot is busy a batch is
+    /// not relayed (the next step's batch supersedes it) rather than
+    /// stalling the peer stream it arrived on.
+    spike_relay_slots: Arc<tokio::sync::Semaphore>,
+    spike_relays_dropped: Arc<std::sync::atomic::AtomicU64>,
     /// Node-owned management dispatch registry. Keeping this handle on the
     /// node makes live-runtime registration explicit and prevents `main` from
     /// accidentally creating a registry disconnected from worker state.
@@ -6763,6 +6771,8 @@ impl DistributedNode {
             network_resource_cache: Arc::new(std::sync::RwLock::new(HashMap::new())),
             rebalance_gate: Arc::new(tokio::sync::Mutex::new(())),
             snapshot_export_gate: Arc::new(tokio::sync::Semaphore::new(1)),
+            spike_relay_slots: Arc::new(tokio::sync::Semaphore::new(MAX_IN_FLIGHT_SPIKE_RELAYS)),
+            spike_relays_dropped: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             migration_executor_registry:
                 crate::migration_executor::MigrationExecutorRegistry::default(),
             stable_shard_data_plane,
@@ -9742,13 +9752,38 @@ impl DistributedNode {
         }
 
         if let Some(batch) = relay {
-            self.send_spike_batches(
+            self.relay_spike_batch(batch, exclude_node);
+        }
+    }
+
+    /// Forward a received batch to the network's other shards from a
+    /// spawned task, so the receive loop never waits on outbound transport
+    /// (burst fallbacks wait up to their timeout per target).
+    fn relay_spike_batch(&self, batch: SpikeBatch, exclude_node: Option<String>) {
+        let Ok(slot) = Arc::clone(&self.spike_relay_slots).try_acquire_owned() else {
+            let dropped = self
+                .spike_relays_dropped
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                + 1;
+            if dropped.is_power_of_two() {
+                nm_err!(
+                    "[warn] dropped {} orchestrator spike relays while {} were in flight",
+                    dropped,
+                    MAX_IN_FLIGHT_SPIKE_RELAYS
+                );
+            }
+            return;
+        };
+        let node = self.clone();
+        tokio::spawn(async move {
+            let _slot = slot;
+            node.send_spike_batches(
                 &batch.network_id,
                 std::slice::from_ref(&batch),
                 exclude_node.as_deref(),
             )
             .await;
-        }
+        });
     }
 
     /// Send the inter-node boundary through the authoritative causal service.
@@ -18127,6 +18162,74 @@ mod tests {
         apply_control_to_managed_network(&mut network, proto::control_update::Action::Stop);
         network.admit_staged_ingress();
         assert!(network.remote_spikes_fwd.is_empty());
+    }
+
+    /// The orchestrator relays a received batch to the network's other shards
+    /// off the receive loop: a peer that never answers must not stall the
+    /// stream, and when every relay slot is busy the batch is dropped and
+    /// counted instead of queued.
+    #[tokio::test]
+    async fn orchestrator_relays_spikes_without_blocking_the_receive_loop() {
+        let node = DistributedNode::new("orchestrator".to_owned(), true);
+        // Accepts TCP (kernel backlog) but never speaks HTTP/2.
+        let silent = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind silent peer");
+        let silent_address = format!("http://{}", silent.local_addr().expect("silent address"));
+        {
+            let mut state = node.state.write().await;
+            state
+                .peers
+                .insert("silent-worker".to_owned(), silent_address);
+            state.network_registry.insert(
+                "relay-brain".to_owned(),
+                NetworkStatus {
+                    distribution: HashMap::from([(
+                        "silent-worker".to_owned(),
+                        LayerRange {
+                            layers: vec![1],
+                            ..Default::default()
+                        },
+                    )]),
+                    ..Default::default()
+                },
+            );
+        }
+        let batch = SpikeBatch {
+            network_id: "relay-brain".to_owned(),
+            layer_index: 0,
+            step_index: 1,
+            spike_indices: vec![0],
+            is_backward: false,
+            aer_payload: Vec::new(),
+            aer_base: 0,
+            membrane_v: Vec::new(),
+        };
+
+        let started = std::time::Instant::now();
+        node.handle_incoming_spike_batch(batch.clone(), None).await;
+        assert!(
+            started.elapsed() < Duration::from_millis(40),
+            "the receive loop returned after {:?}; burst forwarding to a silent peer waits up to {:?}",
+            started.elapsed(),
+            spike_burst_timeout()
+        );
+
+        let busy = Arc::clone(&node.spike_relay_slots)
+            .acquire_many_owned(MAX_IN_FLIGHT_SPIKE_RELAYS as u32)
+            .await
+            .expect("relay slots");
+        let dropped = node
+            .spike_relays_dropped
+            .load(std::sync::atomic::Ordering::Relaxed);
+        node.handle_incoming_spike_batch(batch, None).await;
+        assert_eq!(
+            node.spike_relays_dropped
+                .load(std::sync::atomic::Ordering::Relaxed),
+            dropped + 1
+        );
+        drop(busy);
+        drop(silent);
     }
 
     /// Graded (non-spiking) cells release transmitter as a function of
