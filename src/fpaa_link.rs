@@ -161,6 +161,7 @@ mod imp {
         next_id: u64,
         log: Option<BufWriter<std::fs::File>>,
         log_failed: bool,
+        summary: orch::DecisionSummary,
     }
 
     impl OrchestratorFieldSource {
@@ -180,6 +181,7 @@ mod imp {
                 next_id: 0,
                 log,
                 log_failed: false,
+                summary: orch::DecisionSummary::new(),
             })
         }
 
@@ -336,6 +338,15 @@ mod imp {
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .offer(frame);
+        }
+
+        /// Drains the orchestrator's decisions (which it otherwise keeps,
+        /// up to `RuntimeConfig::decision_buffer`, until drained) into the
+        /// running summary and returns it as one JSON line.
+        fn report(&mut self) -> Option<String> {
+            let decisions = self.drain_decisions();
+            self.summary.absorb(&decisions);
+            serde_json::to_string(&self.summary.report(self.stats())).ok()
         }
     }
 
@@ -792,6 +803,18 @@ mod tests {
             }
         }
         let ticks = live_spikes.len();
+        // The summary drains the decisions behind those events.
+        let report: serde_json::Value =
+            serde_json::from_str(&live.layer_field_source_report().unwrap()).unwrap();
+        assert!(
+            report["events"]["select"].as_u64().unwrap_or(0) >= 1,
+            "{report}"
+        );
+        assert!(report["stats"]["plans"].as_u64().unwrap() > 0, "{report}");
+        assert!(!report["layers"].as_array().unwrap().is_empty(), "{report}");
+        let again: serde_json::Value =
+            serde_json::from_str(&live.layer_field_source_report().unwrap()).unwrap();
+        assert_eq!(again["layers"], report["layers"], "layer state persists");
         drop(live.detach_layer_field_source());
         let text = std::fs::read_to_string(&log).unwrap();
         let records: Vec<AppliedFieldRecord> = text

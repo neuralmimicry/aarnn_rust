@@ -187,6 +187,26 @@ pub enum DecisionEvent {
     CircuitLogged,
 }
 
+impl DecisionEvent {
+    /// The serialised name (snake case).
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Assess => "assess",
+            Self::Select => "select",
+            Self::Evaluate => "evaluate",
+            Self::Mutate => "mutate",
+            Self::Accept => "accept",
+            Self::Reject => "reject",
+            Self::Fallback => "fallback",
+            Self::Safety => "safety",
+            Self::Remeasure => "remeasure",
+            Self::Retire => "retire",
+            Self::Board => "board",
+            Self::CircuitLogged => "circuit_logged",
+        }
+    }
+}
+
 /// One recorded decision (the replay source). Layer `u32::MAX` is the
 /// board.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
