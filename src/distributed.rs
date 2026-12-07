@@ -818,6 +818,7 @@ fn apply_control_to_managed_network(
             net.remote_spike_steps_fwd.clear();
             net.remote_spike_steps_bwd.clear();
             net.remote_membrane_v.clear();
+            discard_staged_remote_layers(&net.external_sensory_ingress);
             net.shard_lockstep_origin = None;
         }
         proto::control_update::Action::Repeat => {
@@ -829,6 +830,7 @@ fn apply_control_to_managed_network(
             net.remote_spike_steps_fwd.clear();
             net.remote_spike_steps_bwd.clear();
             net.remote_membrane_v.clear();
+            discard_staged_remote_layers(&net.external_sensory_ingress);
             net.shard_lockstep_origin = None;
             net.avg_step_time_ms = 0.0;
             net.playing = true;
@@ -860,6 +862,7 @@ fn apply_control_to_managed_network(
             net.remote_spike_steps_fwd.clear();
             net.remote_spike_steps_bwd.clear();
             net.remote_membrane_v.clear();
+            discard_staged_remote_layers(&net.external_sensory_ingress);
             net.shard_lockstep_origin = None;
             net.avg_step_time_ms = 0.0;
             net.playing = false;
@@ -889,6 +892,7 @@ fn apply_control_to_managed_network(
             net.remote_spike_steps_fwd.clear();
             net.remote_spike_steps_bwd.clear();
             net.remote_membrane_v.clear();
+            discard_staged_remote_layers(&net.external_sensory_ingress);
             net.shard_lockstep_origin = None;
             net.avg_step_time_ms = 0.0;
             net.playing = false;
@@ -2286,12 +2290,19 @@ fn capture_channel_state_excluding(
     net: &ManagedNetwork,
     consumed_sensory: Option<&ExternalSensoryFrameIdentity>,
 ) -> ManagedChannelState {
-    let queued_sensory = lock_external_sensory_ingress(&net.external_sensory_ingress)
-        .committed
-        .as_ref()
-        .filter(|frame| Some(&frame.identity) != consumed_sensory)
-        .map(|frame| frame.spikes.clone());
-    ManagedChannelState {
+    let (queued_sensory, staged_legacy_sensory, staged_batches) = {
+        let ingress = lock_external_sensory_ingress(&net.external_sensory_ingress);
+        (
+            ingress
+                .committed
+                .as_ref()
+                .filter(|frame| Some(&frame.identity) != consumed_sensory)
+                .map(|frame| frame.spikes.clone()),
+            ingress.legacy_spikes.clone(),
+            ingress.remote_layers.cloned_in_arrival_order(),
+        )
+    };
+    let mut state = ManagedChannelState {
         remote_spikes_fwd: net
             .remote_spikes_fwd
             .iter()
@@ -2317,7 +2328,104 @@ fn capture_channel_state_excluding(
             .iter()
             .map(|(key, value)| (*key, value.clone()))
             .collect(),
-        external_sensory_spikes: net.external_sensory_spikes.clone().or(queued_sensory),
+        external_sensory_spikes: net
+            .external_sensory_spikes
+            .clone()
+            .or(queued_sensory)
+            .or(staged_legacy_sensory),
+    };
+    // Batches staged since the last step are received channel state too.
+    for batch in &staged_batches {
+        if let Some(layer_size) =
+            remote_layer_admission_size(&net.runner, &net.redundant_layers, batch)
+        {
+            admit_remote_layer_batch(&mut state, layer_size, batch);
+        }
+    }
+    state
+}
+
+impl RemoteLayerChannels for ManagedChannelState {
+    fn last_remote_step(&self, is_backward: bool, layer: u32) -> Option<i64> {
+        let steps = if is_backward {
+            &self.remote_spike_steps_bwd
+        } else {
+            &self.remote_spike_steps_fwd
+        };
+        steps.get(&layer).copied()
+    }
+
+    fn record_remote_layer(
+        &mut self,
+        is_backward: bool,
+        layer: u32,
+        step: i64,
+        spikes: Vec<i8>,
+        membrane_v: Option<Vec<f64>>,
+    ) {
+        let (steps, layers) = if is_backward {
+            (
+                &mut self.remote_spike_steps_bwd,
+                &mut self.remote_spikes_bwd,
+            )
+        } else {
+            (
+                &mut self.remote_spike_steps_fwd,
+                &mut self.remote_spikes_fwd,
+            )
+        };
+        steps.insert(layer, step);
+        layers.insert(layer, spikes);
+        match membrane_v {
+            Some(v) => {
+                self.remote_membrane_v.insert(layer, v);
+            }
+            None => {
+                self.remote_membrane_v.remove(&layer);
+            }
+        }
+    }
+}
+
+impl RemoteLayerChannels for ManagedNetwork {
+    fn last_remote_step(&self, is_backward: bool, layer: u32) -> Option<i64> {
+        let steps = if is_backward {
+            &self.remote_spike_steps_bwd
+        } else {
+            &self.remote_spike_steps_fwd
+        };
+        steps.get(&layer).copied()
+    }
+
+    fn record_remote_layer(
+        &mut self,
+        is_backward: bool,
+        layer: u32,
+        step: i64,
+        spikes: Vec<i8>,
+        membrane_v: Option<Vec<f64>>,
+    ) {
+        let (steps, layers) = if is_backward {
+            (
+                &mut self.remote_spike_steps_bwd,
+                &mut self.remote_spikes_bwd,
+            )
+        } else {
+            (
+                &mut self.remote_spike_steps_fwd,
+                &mut self.remote_spikes_fwd,
+            )
+        };
+        steps.insert(layer, step);
+        layers.insert(layer, spikes);
+        match membrane_v {
+            Some(v) => {
+                self.remote_membrane_v.insert(layer, v);
+            }
+            None => {
+                self.remote_membrane_v.remove(&layer);
+            }
+        }
     }
 }
 
@@ -4181,9 +4289,11 @@ pub(crate) struct PendingExternalSensoryFrame {
     reserved_at: std::time::Instant,
 }
 
-/// Short-lived ingress state shared by the RPC handler and simulation worker.
-/// Its mutex protects only metadata and one bounded frame; biological stepping
-/// never holds it, so a long Runner step cannot starve frame preparation.
+/// Short-lived ingress state shared by the RPC handlers, the spike receive
+/// path and the simulation worker. Its mutex protects only metadata, one
+/// bounded sensory frame and the bounded staged remote layer batches;
+/// biological stepping never holds it, so a long Runner step cannot starve
+/// frame preparation or spike reception.
 struct ExternalSensoryIngress {
     sensory_width: usize,
     sensory_target_layer: u32,
@@ -4194,6 +4304,192 @@ struct ExternalSensoryIngress {
     last_committed: Option<ExternalSensoryFrameIdentity>,
     last_committed_digest: Option<[u8; 32]>,
     legacy_slot_pending: bool,
+    /// Legacy `StreamSpikes` sensory frame staged for the next step; the
+    /// network worker moves it into the Runner input at step start.
+    legacy_spikes: Option<Vec<i8>>,
+    /// Remote layer batches received while the Runner may be mid-step.
+    remote_layers: StagedRemoteLayers,
+}
+
+/// Upper bound on distinct (direction, layer) channels staged for one
+/// network. A network has tens of layers; the cap only stops a malformed peer
+/// from growing the mailbox without bound.
+const MAX_STAGED_REMOTE_LAYER_CHANNELS: usize = 4096;
+
+/// Remote layer batches staged outside the Runner lock.
+///
+/// The spike receive path stages each batch here instead of waiting for the
+/// Runner lock: a network step can hold that lock for seconds, and one peer
+/// stream carries the spikes of every network. Only the newest batch per
+/// direction and layer is kept. The Runner reads one boundary vector per layer
+/// per step, and a newer batch also replaced an older one when batches were
+/// applied directly. The network worker applies the staged batches at the
+/// start of its next step, in arrival order, with the unchanged admission
+/// rules of [`admit_remote_layer_batch`].
+#[derive(Default)]
+struct StagedRemoteLayers {
+    batches: HashMap<(bool, u32), (u64, SpikeBatch)>,
+    next_arrival: u64,
+    /// Batches refused because the channel cap was reached.
+    refused: u64,
+}
+
+impl StagedRemoteLayers {
+    /// Stage `batch` as the newest state of its channel. A batch older than
+    /// the one already staged for its channel is dropped, as admission would
+    /// drop it after the staged one. Returns false only when the channel cap
+    /// refused it.
+    fn stage(&mut self, batch: SpikeBatch) -> bool {
+        let key = (batch.is_backward, batch.layer_index);
+        match self.batches.get(&key) {
+            Some((_, staged)) if batch.step_index < staged.step_index => return true,
+            Some(_) => {}
+            None if self.batches.len() >= MAX_STAGED_REMOTE_LAYER_CHANNELS => {
+                self.refused += 1;
+                return false;
+            }
+            None => {}
+        }
+        let arrival = self.next_arrival;
+        self.next_arrival = self.next_arrival.wrapping_add(1);
+        self.batches.insert(key, (arrival, batch));
+        true
+    }
+
+    fn take_in_arrival_order(&mut self) -> Vec<SpikeBatch> {
+        let mut staged = self
+            .batches
+            .drain()
+            .map(|(_, staged)| staged)
+            .collect::<Vec<_>>();
+        staged.sort_unstable_by_key(|(arrival, _)| *arrival);
+        staged.into_iter().map(|(_, batch)| batch).collect()
+    }
+
+    fn cloned_in_arrival_order(&self) -> Vec<SpikeBatch> {
+        let mut staged = self.batches.values().collect::<Vec<_>>();
+        staged.sort_unstable_by_key(|(arrival, _)| *arrival);
+        staged.into_iter().map(|(_, batch)| batch.clone()).collect()
+    }
+}
+
+/// Discard remote layer batches staged before a channel reset, which would
+/// otherwise be applied after it.
+fn discard_staged_remote_layers(ingress: &ExternalSensoryIngressHandle) {
+    lock_external_sensory_ingress(ingress)
+        .remote_layers
+        .batches
+        .clear();
+}
+
+/// Stage one received batch in its network's mailbox without touching the
+/// Runner lock. The legacy sensory layer keeps its one bounded input slot.
+fn stage_incoming_spike_batch(ingress: &ExternalSensoryIngressHandle, batch: SpikeBatch) {
+    if batch.layer_index != EXTERNAL_SENSORY_LAYER_INDEX {
+        let mut state = lock_external_sensory_ingress(ingress);
+        if !state.remote_layers.stage(batch) {
+            let refused = state.remote_layers.refused;
+            drop(state);
+            if refused.is_power_of_two() {
+                nm_err!(
+                    "[warn] refused {} remote layer batches beyond the {} staged channel bound",
+                    refused,
+                    MAX_STAGED_REMOTE_LAYER_CHANNELS
+                );
+            }
+        }
+        return;
+    }
+    // Decode outside the mutex; the width is rechecked before staging.
+    let sensory_len = lock_external_sensory_ingress(ingress).sensory_width;
+    let spikes = spikes_from_transport(
+        &batch.aer_payload,
+        batch.aer_base,
+        &batch.spike_indices,
+        sensory_len,
+    )
+    .unwrap_or_else(|_| vec![0i8; sensory_len]);
+    let mut state = lock_external_sensory_ingress(ingress);
+    if state.sensory_width == spikes.len()
+        && state.legacy_spikes.is_none()
+        && state.pending.is_none()
+        && state.committed.is_none()
+        && !state.legacy_slot_pending
+    {
+        state.legacy_spikes = Some(spikes);
+        state.legacy_slot_pending = true;
+    } else {
+        drop(state);
+        nm_err!(
+            "[distributed-input] rejected legacy sensory batch for {} at step {} because its bounded input slot is occupied",
+            batch.network_id,
+            batch.step_index
+        );
+    }
+}
+
+/// Boundary channel maps that admit remote layer state: the live network,
+/// or a captured copy of its channels.
+trait RemoteLayerChannels {
+    fn last_remote_step(&self, is_backward: bool, layer: u32) -> Option<i64>;
+    fn record_remote_layer(
+        &mut self,
+        is_backward: bool,
+        layer: u32,
+        step: i64,
+        spikes: Vec<i8>,
+        membrane_v: Option<Vec<f64>>,
+    );
+}
+
+/// Size of `batch`'s layer when this shard takes remote state for it: the
+/// layer exists here and another shard evaluates it, or this shard keeps only
+/// a warm copy of it.
+fn remote_layer_admission_size(
+    runner: &Runner,
+    redundant_layers: &[u32],
+    batch: &SpikeBatch,
+) -> Option<usize> {
+    let layer_index = batch.layer_index as usize;
+    let layer_size = runner.layer_size(layer_index);
+    if layer_size == 0 {
+        return None;
+    }
+    let is_assigned = runner.is_layer_assigned(layer_index);
+    let is_redundant = redundant_layers.contains(&batch.layer_index);
+    (!is_assigned || is_redundant).then_some(layer_size)
+}
+
+/// Admit one remote layer batch. A step older than the last one received for
+/// its direction and layer is dropped; otherwise its spikes, and the graded
+/// voltages carried with them, become that layer's newest boundary state.
+fn admit_remote_layer_batch(
+    channels: &mut impl RemoteLayerChannels,
+    layer_size: usize,
+    batch: &SpikeBatch,
+) {
+    let stale = channels
+        .last_remote_step(batch.is_backward, batch.layer_index)
+        .is_some_and(|prev| batch.step_index < prev);
+    if stale {
+        return;
+    }
+    let spikes = spikes_from_transport(
+        &batch.aer_payload,
+        batch.aer_base,
+        &batch.spike_indices,
+        layer_size,
+    )
+    .unwrap_or_else(|_| vec![0i8; layer_size]);
+    // Graded release crosses the boundary as voltage.
+    let membrane_v = crate::layer_shard::decode_membrane_v(&batch.membrane_v, layer_size);
+    channels.record_remote_layer(
+        batch.is_backward,
+        batch.layer_index,
+        batch.step_index,
+        spikes,
+        membrane_v,
+    );
 }
 
 type ExternalSensoryIngressHandle = Arc<std::sync::Mutex<ExternalSensoryIngress>>;
@@ -4216,6 +4512,8 @@ impl ExternalSensoryIngress {
             last_committed: None,
             last_committed_digest: None,
             legacy_slot_pending,
+            legacy_spikes: None,
+            remote_layers: StagedRemoteLayers::default(),
         }
     }
 
@@ -4795,6 +5093,35 @@ impl ManagedNetwork {
             last_config_fingerprint: None,
             workspace_binding: None,
             fpaa_link: FpaaLinkState::default(),
+        }
+    }
+
+    /// Apply the input staged in the ingress mailbox since the last step:
+    /// remote layer batches in arrival order, and a legacy sensory frame when
+    /// the Runner input slot is free. Called by the network worker at step
+    /// start, while it holds the Runner lock.
+    fn admit_staged_ingress(&mut self) {
+        let (batches, legacy_sensory) = {
+            let mut ingress = lock_external_sensory_ingress(&self.external_sensory_ingress);
+            let legacy_sensory = if self.external_sensory_spikes.is_none() {
+                ingress.legacy_spikes.take()
+            } else {
+                None
+            };
+            (
+                ingress.remote_layers.take_in_arrival_order(),
+                legacy_sensory,
+            )
+        };
+        if legacy_sensory.is_some() {
+            self.external_sensory_spikes = legacy_sensory;
+        }
+        for batch in &batches {
+            if let Some(layer_size) =
+                remote_layer_admission_size(&self.runner, &self.redundant_layers, batch)
+            {
+                admit_remote_layer_batch(self, layer_size, batch);
+            }
         }
     }
 
@@ -9106,91 +9433,28 @@ impl DistributedNode {
         });
     }
 
+    /// Admit one received batch. The batch is staged in its network's ingress
+    /// mailbox and applied by the network worker at its next step, so this
+    /// receive path never waits for the Runner lock: a step can hold that lock
+    /// for seconds, and one peer stream carries the spikes of every network.
     async fn handle_incoming_spike_batch(&self, batch: SpikeBatch, exclude_node: Option<String>) {
-        let (network, is_orchestrator) = {
+        let (ingress, is_orchestrator) = {
             let state_lock = self.state.read().await;
             (
-                state_lock.networks.get(&batch.network_id).cloned(),
+                state_lock
+                    .sensory_ingress_mailboxes
+                    .get(&batch.network_id)
+                    .cloned(),
                 state_lock.is_orchestrator,
             )
         };
 
-        if let Some(net_arc) = network {
-            let mut net = net_arc.write().await;
-            if batch.layer_index == EXTERNAL_SENSORY_LAYER_INDEX {
-                let sensory_len = net.runner.net.num_sensory_neurons;
-                let spikes = spikes_from_transport(
-                    &batch.aer_payload,
-                    batch.aer_base,
-                    &batch.spike_indices,
-                    sensory_len,
-                )
-                .unwrap_or_else(|_| vec![0i8; sensory_len]);
-                let ingress_handle = net.external_sensory_ingress.clone();
-                let mut ingress = lock_external_sensory_ingress(&ingress_handle);
-                if net.external_sensory_spikes.is_none()
-                    && ingress.pending.is_none()
-                    && ingress.committed.is_none()
-                    && !ingress.legacy_slot_pending
-                {
-                    net.external_sensory_spikes = Some(spikes);
-                    ingress.legacy_slot_pending = true;
-                } else {
-                    nm_err!(
-                        "[distributed-input] rejected legacy sensory batch for {} at step {} because its bounded input slot is occupied",
-                        batch.network_id,
-                        batch.step_index
-                    );
-                }
-            } else {
-                let layer_index = batch.layer_index as usize;
-                let layer_size = net.runner.layer_size(layer_index);
-                if layer_size != 0 {
-                    let is_assigned = net.runner.is_layer_assigned(layer_index);
-                    let is_redundant = net.redundant_layers.contains(&batch.layer_index);
-                    if !is_assigned || is_redundant {
-                        let step_map = if batch.is_backward {
-                            &mut net.remote_spike_steps_bwd
-                        } else {
-                            &mut net.remote_spike_steps_fwd
-                        };
-                        let stale = step_map
-                            .get(&batch.layer_index)
-                            .map(|prev| batch.step_index < *prev)
-                            .unwrap_or(false);
-                        if !stale {
-                            step_map.insert(batch.layer_index, batch.step_index);
-                            let spikes = spikes_from_transport(
-                                &batch.aer_payload,
-                                batch.aer_base,
-                                &batch.spike_indices,
-                                layer_size,
-                            )
-                            .unwrap_or_else(|_| vec![0i8; layer_size]);
-                            // Graded release crosses the boundary as voltage.
-                            match crate::layer_shard::decode_membrane_v(
-                                &batch.membrane_v,
-                                layer_size,
-                            ) {
-                                Some(v) => {
-                                    net.remote_membrane_v.insert(batch.layer_index, v);
-                                }
-                                None => {
-                                    net.remote_membrane_v.remove(&batch.layer_index);
-                                }
-                            }
-                            if batch.is_backward {
-                                net.remote_spikes_bwd.insert(batch.layer_index, spikes);
-                            } else {
-                                net.remote_spikes_fwd.insert(batch.layer_index, spikes);
-                            }
-                        }
-                    }
-                }
-            }
+        let relay = is_orchestrator.then(|| batch.clone());
+        if let Some(ingress) = ingress {
+            stage_incoming_spike_batch(&ingress, batch);
         }
 
-        if is_orchestrator {
+        if let Some(batch) = relay {
             self.send_spike_batches(
                 &batch.network_id,
                 std::slice::from_ref(&batch),
@@ -10733,6 +10997,7 @@ impl DistributedNode {
                     net.remote_spike_steps_fwd.clear();
                     net.remote_spike_steps_bwd.clear();
                     net.remote_membrane_v.clear();
+                    discard_staged_remote_layers(&net.external_sensory_ingress);
                     net.shard_lockstep_origin = None;
 
                     // Peak memory of a real change: the payload bytes were
@@ -11455,6 +11720,7 @@ impl DistributedNode {
                 }
                 continue;
             }
+            net.admit_staged_ingress();
             if let Err(error) = net.admit_shard_step() {
                 nm_err!(
                     "[warn] Refusing network {} step because shard ownership evidence is stale: {}",
@@ -17602,16 +17868,119 @@ mod tests {
         node.state
             .write()
             .await
-            .networks
-            .insert("sharded-spikes".to_owned(), Arc::new(RwLock::new(target)));
+            .insert_managed_network("sharded-spikes".to_owned(), target);
         node.handle_incoming_spike_batch(source_batches[0].clone(), None)
             .await;
 
         let state = node.state.read().await;
         let network = state.networks.get("sharded-spikes").expect("loaded target");
-        let network = network.read().await;
+        let mut network = network.write().await;
+        // The batch is staged for the worker's next step and is already part
+        // of the captured channel state.
+        let captured = capture_channel_state(&network);
+        assert_eq!(captured.remote_spikes_fwd.get(&0), Some(&vec![0, 1]));
+        assert_eq!(captured.remote_spike_steps_fwd.get(&0), Some(&42));
+        network.admit_staged_ingress();
         assert_eq!(network.remote_spikes_fwd.get(&0), Some(&vec![0, 1]));
         assert_eq!(network.remote_spike_steps_fwd.get(&0), Some(&42));
+    }
+
+    /// A long step holds the Runner lock; the receive path must stage the
+    /// boundary spikes of that (and every other) network without waiting
+    /// for it, and the next step must apply them with the old admission
+    /// rules: newest step wins, stale batches are dropped.
+    #[tokio::test]
+    async fn spike_batches_are_admitted_while_a_step_holds_the_network_lock() {
+        let config = NetworkConfig {
+            num_sensory_neurons: 2,
+            num_hidden_layers: 2,
+            num_hidden_per_layer_initial: 2,
+            num_output_neurons: 1,
+            ..Default::default()
+        };
+        let lif = LIFParams::default();
+        let stdp = STDPParams::default();
+        let (model, learning) = (NeuronModel::Lif, Learning::Stdp);
+        let mut runner = Runner::new(lif, stdp, config.clone(), model, learning);
+        runner.layer_range = Some(1..2);
+        let mut target = ManagedNetwork::new(
+            "locked-brain".to_owned(),
+            runner,
+            config,
+            model,
+            learning,
+            lif,
+            stdp,
+        );
+        target.assigned_layers = vec![1];
+        target.remote_spike_steps_fwd.insert(0, 40);
+
+        let node = DistributedNode::new("receiver".to_owned(), false);
+        node.state
+            .write()
+            .await
+            .insert_managed_network("locked-brain".to_owned(), target);
+        let net_arc = node
+            .state
+            .read()
+            .await
+            .networks
+            .get("locked-brain")
+            .cloned()
+            .expect("network");
+        let batch = |step: i64, active: u32| SpikeBatch {
+            network_id: "locked-brain".to_owned(),
+            layer_index: 0,
+            step_index: step,
+            spike_indices: vec![active],
+            is_backward: false,
+            aer_payload: Vec::new(),
+            aer_base: 0,
+            membrane_v: Vec::new(),
+        };
+
+        // Model a long biological step: the worker owns the Runner lock.
+        let step_guard = net_arc.write().await;
+        for (step, active) in [(41, 0), (43, 1), (42, 0), (39, 0)] {
+            tokio::time::timeout(
+                Duration::from_millis(250),
+                node.handle_incoming_spike_batch(batch(step, active), None),
+            )
+            .await
+            .expect("spike reception must not wait for a running step");
+        }
+        drop(step_guard);
+
+        let mut network = net_arc.write().await;
+        assert!(
+            network.remote_spikes_fwd.is_empty(),
+            "staged spikes are applied by the next step, not by the receiver"
+        );
+        network.admit_staged_ingress();
+        assert_eq!(network.remote_spikes_fwd.get(&0), Some(&vec![0, 1]));
+        assert_eq!(network.remote_spike_steps_fwd.get(&0), Some(&43));
+        network.admit_staged_ingress();
+        assert_eq!(
+            network.remote_spike_steps_fwd.get(&0),
+            Some(&43),
+            "the mailbox is drained by one step"
+        );
+
+        // A batch older than the last applied step is still dropped.
+        drop(network);
+        node.handle_incoming_spike_batch(batch(42, 0), None).await;
+        let mut network = net_arc.write().await;
+        network.admit_staged_ingress();
+        assert_eq!(network.remote_spikes_fwd.get(&0), Some(&vec![0, 1]));
+        assert_eq!(network.remote_spike_steps_fwd.get(&0), Some(&43));
+
+        // A channel reset discards batches staged before it.
+        drop(network);
+        node.handle_incoming_spike_batch(batch(44, 0), None).await;
+        let mut network = net_arc.write().await;
+        apply_control_to_managed_network(&mut network, proto::control_update::Action::Stop);
+        network.admit_staged_ingress();
+        assert!(network.remote_spikes_fwd.is_empty());
     }
 
     /// Graded (non-spiking) cells release transmitter as a function of
@@ -17678,13 +18047,13 @@ mod tests {
         node.state
             .write()
             .await
-            .networks
-            .insert("graded-shards".to_owned(), Arc::new(RwLock::new(target)));
+            .insert_managed_network("graded-shards".to_owned(), target);
         node.handle_incoming_spike_batch(batches[0].clone(), None)
             .await;
         let state = node.state.read().await;
         let network = state.networks.get("graded-shards").expect("loaded target");
         let mut network = network.write().await;
+        network.admit_staged_ingress();
         assert_eq!(network.remote_membrane_v.get(&0), Some(&v));
 
         // The upstream layer is admitted during the step at its own position.
