@@ -12376,6 +12376,10 @@ impl DistributedNode {
                 }
             }
 
+            // The step and its commit end here; the display projection and
+            // workspace export below are not part of the compute budget.
+            let compute_ms = compute_start.elapsed().as_secs_f32() * 1000.0;
+
             // Capture a bounded display projection after the managed step and
             // any durable commit gate succeed. This never feeds the Runner or
             // extends its biological delay buffers.
@@ -12431,7 +12435,6 @@ impl DistributedNode {
 
             // Auto-adjust AARNN depth while lagging. Can be disabled to
             // preserve the configured bio depth exactly.
-            let compute_ms = compute_start.elapsed().as_secs_f32() * 1000.0;
             if let Some((depth, compute_ewma_ms)) = depth_controller.observe(
                 depth_config,
                 compute_ms,
