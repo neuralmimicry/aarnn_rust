@@ -4406,10 +4406,13 @@ struct ExternalSensoryIngress {
     sensory_target_layer: u32,
     assigned_layers: Vec<u32>,
     playing: bool,
-    pending: Option<PendingExternalSensoryFrame>,
+    /// Uncommitted reservations, at most one per source session.
+    pending: Vec<PendingExternalSensoryFrame>,
     committed: Option<CommittedExternalSensoryFrame>,
-    last_committed: Option<ExternalSensoryFrameIdentity>,
-    last_committed_digest: Option<[u8; 32]>,
+    /// Newest committed frame and its digest for each recent source
+    /// session, most recent last; retries and stale sequences are checked
+    /// against the frame's own session.
+    recent_commits: Vec<(ExternalSensoryFrameIdentity, [u8; 32])>,
     /// Committed frame the running step consumes. It stays in `committed`
     /// until the step completes, so a failed step can retry it, but a newer
     /// frame may replace it there without dropping it.
@@ -4638,10 +4641,9 @@ impl ExternalSensoryIngress {
             sensory_target_layer,
             assigned_layers,
             playing,
-            pending: None,
+            pending: Vec::new(),
             committed: None,
-            last_committed: None,
-            last_committed_digest: None,
+            recent_commits: Vec::new(),
             in_flight: None,
             legacy_spikes: None,
             superseded_frames: 0,
@@ -4649,6 +4651,26 @@ impl ExternalSensoryIngress {
             activity: None,
             activity_demand_until: None,
         }
+    }
+
+    /// Newest committed frame of `identity`'s source session.
+    fn last_commit_of_session(
+        &self,
+        identity: &ExternalSensoryFrameIdentity,
+    ) -> Option<&(ExternalSensoryFrameIdentity, [u8; 32])> {
+        self.recent_commits
+            .iter()
+            .rev()
+            .find(|(committed, _)| same_sensory_session(committed, identity))
+    }
+
+    fn record_commit(&mut self, identity: ExternalSensoryFrameIdentity, digest: [u8; 32]) {
+        self.recent_commits
+            .retain(|(committed, _)| !same_sensory_session(committed, &identity));
+        if self.recent_commits.len() >= MAX_SENSORY_SESSIONS {
+            self.recent_commits.remove(0);
+        }
+        self.recent_commits.push((identity, digest));
     }
 
     /// Latest-wins admission: clear the next-step frame a newer one replaces.
@@ -4679,6 +4701,17 @@ impl ExternalSensoryIngress {
     }
 }
 
+/// Concurrent source sessions that may hold a sensory reservation on one
+/// network; their latest commits are remembered for idempotent retries.
+const MAX_SENSORY_SESSIONS: usize = 8;
+
+fn same_sensory_session(
+    left: &ExternalSensoryFrameIdentity,
+    right: &ExternalSensoryFrameIdentity,
+) -> bool {
+    left.source_node_id == right.source_node_id && left.session_id == right.session_id
+}
+
 fn lock_external_sensory_ingress(
     ingress: &ExternalSensoryIngressHandle,
 ) -> std::sync::MutexGuard<'_, ExternalSensoryIngress> {
@@ -4691,8 +4724,9 @@ fn lock_external_sensory_ingress(
 
 /// Reserve one frame while holding only the ingress mailbox and return
 /// whether this exact frame was already applied. Admission is latest-wins: a
-/// newer frame replaces an uncommitted reservation, and commit replaces a
-/// frame no step has started, so preparation never waits for the previous
+/// newer frame of the same source session replaces that session's
+/// uncommitted reservation (other sessions keep theirs), and commit replaces
+/// a frame no step has started, so preparation never waits for the previous
 /// frame to be consumed.
 fn try_prepare_external_sensory_frame(
     ingress: &ExternalSensoryIngressHandle,
@@ -4719,31 +4753,32 @@ fn try_prepare_external_sensory_frame(
             state.sensory_width
         )));
     }
-    if state.last_committed.as_ref() == Some(identity) {
-        if state.last_committed_digest != Some(external_sensory_spike_digest(wire_spikes)) {
-            return Err(Status::invalid_argument(
-                "a sensory frame sequence was reused with different spike values",
+    if let Some((last, digest)) = state.last_commit_of_session(identity) {
+        if last == identity {
+            if *digest != external_sensory_spike_digest(wire_spikes) {
+                return Err(Status::invalid_argument(
+                    "a sensory frame sequence was reused with different spike values",
+                ));
+            }
+            return Ok(true);
+        }
+        if identity.sequence < last.sequence {
+            return Err(Status::failed_precondition(
+                "external sensory frame sequence is stale",
             ));
         }
-        return Ok(true);
-    }
-    if state.last_committed.as_ref().is_some_and(|last| {
-        last.source_node_id == identity.source_node_id
-            && last.session_id == identity.session_id
-            && identity.sequence < last.sequence
-    }) {
-        return Err(Status::failed_precondition(
-            "external sensory frame sequence is stale",
-        ));
     }
 
     let now = std::time::Instant::now();
-    if state.pending.as_ref().is_some_and(|pending| {
-        now.duration_since(pending.reserved_at) > EXTERNAL_SENSORY_RESERVATION_TTL
-    }) {
-        state.pending = None;
-    }
-    if let Some(pending) = state.pending.as_ref() {
+    state.pending.retain(|pending| {
+        now.duration_since(pending.reserved_at) <= EXTERNAL_SENSORY_RESERVATION_TTL
+    });
+    if let Some(index) = state
+        .pending
+        .iter()
+        .position(|pending| same_sensory_session(&pending.identity, identity))
+    {
+        let pending = &state.pending[index];
         if pending.identity == *identity {
             if pending.spikes != spikes {
                 return Err(Status::invalid_argument(
@@ -4752,20 +4787,23 @@ fn try_prepare_external_sensory_frame(
             }
             return Ok(false);
         }
-        if pending.identity.source_node_id == identity.source_node_id
-            && pending.identity.session_id == identity.session_id
-            && identity.sequence < pending.identity.sequence
-        {
+        if identity.sequence < pending.identity.sequence {
             return Err(Status::failed_precondition(
                 "external sensory frame sequence is stale",
             ));
         }
-        // Latest wins: the newer frame takes the reservation; a late commit
-        // of the replaced frame fails as not owning the prepared slot.
+        // Latest wins within the session: the newer frame takes its
+        // reservation; a late commit of the replaced frame fails as not
+        // owning the prepared slot.
         state.superseded_frames += 1;
+        state.pending.remove(index);
+    } else if state.pending.len() >= MAX_SENSORY_SESSIONS {
+        return Err(Status::resource_exhausted(
+            "too many sensory sessions hold reservations on this network",
+        ));
     }
 
-    state.pending = Some(PendingExternalSensoryFrame {
+    state.pending.push(PendingExternalSensoryFrame {
         identity: identity.clone(),
         spikes: spikes.to_vec(),
         reserved_at: now,
@@ -8205,25 +8243,32 @@ impl DistributedNode {
         identity: &ExternalSensoryFrameIdentity,
     ) -> Result<bool, Status> {
         let mut state = lock_external_sensory_ingress(ingress);
-        if state.last_committed.as_ref() == Some(identity) {
+        if state
+            .last_commit_of_session(identity)
+            .is_some_and(|(last, _)| last == identity)
+        {
             return Ok(true);
         }
-        let Some(pending) = state.pending.take() else {
+        let Some(index) = state
+            .pending
+            .iter()
+            .position(|pending| same_sensory_session(&pending.identity, identity))
+        else {
             return Err(Status::failed_precondition(
                 "sensory frame was not prepared",
             ));
         };
-        if &pending.identity != identity {
-            state.pending = Some(pending);
+        if &state.pending[index].identity != identity {
             return Err(Status::failed_precondition(
                 "a different sensory frame owns the prepared slot",
             ));
         }
-        // Latest wins: replace a frame no step has started.
+        let pending = state.pending.remove(index);
+        // Latest wins across sessions too: replace a frame no step has
+        // started. Its own commit was already acknowledged.
         state.supersede_unconsumed_frame();
         let digest = external_sensory_i8_digest(&pending.spikes);
-        state.last_committed_digest = Some(digest);
-        state.last_committed = Some(identity.clone());
+        state.record_commit(identity.clone(), digest);
         state.committed = Some(CommittedExternalSensoryFrame {
             identity: pending.identity,
             spikes: pending.spikes,
@@ -8236,14 +8281,9 @@ impl DistributedNode {
         ingress: &ExternalSensoryIngressHandle,
         identity: &ExternalSensoryFrameIdentity,
     ) {
-        let mut ingress = lock_external_sensory_ingress(ingress);
-        if ingress
+        lock_external_sensory_ingress(ingress)
             .pending
-            .as_ref()
-            .is_some_and(|pending| &pending.identity == identity)
-        {
-            ingress.pending = None;
-        }
+            .retain(|pending| &pending.identity != identity);
     }
 
     fn local_sensory_ingress(&self, network_id: &str) -> Option<ExternalSensoryIngressHandle> {
@@ -19566,7 +19606,7 @@ mod tests {
             .expect("prepare abandoned frame");
         lock_external_sensory_ingress(&ingress)
             .pending
-            .as_mut()
+            .first_mut()
             .expect("reservation exists")
             .reserved_at = std::time::Instant::now() - EXTERNAL_SENSORY_RESERVATION_TTL;
         let next = ExternalSensoryFrameIdentity {
@@ -19701,6 +19741,37 @@ mod tests {
         );
         assert_eq!(committed(), Some((6, vec![1, 1])));
         assert_eq!(superseded(), 6);
+
+        // Reservations are per source session: another session's prepare
+        // does not evict this one and both commits succeed. The slot keeps
+        // the newest commit; the replaced one counts as superseded and a
+        // retry of its commit is still acknowledged as applied.
+        let webots = frame(7, vec![1, 0]);
+        let ui = proto::SensoryInputFrame {
+            session_id: "ui".to_owned(),
+            ..frame(1, vec![0, 1])
+        };
+        node.prepare_local_sensory_frame(&ingress, &webots)
+            .await
+            .expect("prepare webots frame");
+        node.prepare_local_sensory_frame(&ingress, &ui)
+            .await
+            .expect("prepare ui frame");
+        assert_eq!(superseded(), 6, "no reservation was evicted");
+        node.commit_local_sensory_frame(&ingress, &external_sensory_identity(&webots))
+            .await
+            .expect("the webots session keeps its reservation");
+        node.commit_local_sensory_frame(&ingress, &external_sensory_identity(&ui))
+            .await
+            .expect("ui commit");
+        assert_eq!(committed(), Some((1, vec![0, 1])));
+        assert_eq!(superseded(), 8);
+        assert!(
+            node.commit_local_sensory_frame(&ingress, &external_sensory_identity(&webots))
+                .await
+                .expect("commit retry"),
+            "a retried commit of the replaced frame is acknowledged as applied"
+        );
     }
 
     /// Peer clients are cached and shared. A client first connected by the
@@ -20216,8 +20287,9 @@ mod tests {
                 .get("audio-brain")
                 .expect("configured bridge ingress");
             let identity = lock_external_sensory_ingress(ingress)
-                .last_committed
-                .clone()
+                .recent_commits
+                .last()
+                .map(|(identity, _)| identity.clone())
                 .expect("sparse frame identity retained");
             downstream_worker.finish_local_sensory_step(ingress, Some(&identity));
         }
