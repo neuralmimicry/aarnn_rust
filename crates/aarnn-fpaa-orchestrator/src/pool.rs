@@ -670,19 +670,34 @@ impl FpaaPool {
         let mut out = Vec::new();
         for (i, m) in self.members.iter().enumerate() {
             let rank = m.rank();
-            let info = match &m.board {
-                MemberBoard::Remote(b) => b.info(),
-                MemberBoard::Local(_) => None,
+            let (info, mine): (_, BTreeSet<FpaaSlot>) = match &m.board {
+                MemberBoard::Remote(b) => (
+                    b.info(),
+                    b.held_leases().into_iter().map(|(s, _)| s).collect(),
+                ),
+                MemberBoard::Local(_) => (None, BTreeSet::new()),
             };
             for s in &m.slots {
-                // Free CABs first; a circuit other nodes share next (in
-                // shared mode); a CAB another node holds last.
+                // Free CABs (and our own leases) first; a circuit other
+                // nodes share next (in shared mode); a CAB another node
+                // holds after that; last, a CAB held under this node's id
+                // by a lease this pool does not hold: another link of this
+                // process (one per managed network, all under the node's
+                // id) or a lease this node's previous run left until it
+                // expires. The gateway refuses it like any held CAB, and a
+                // sibling renews it for as long as it runs, so asking for it
+                // would queue a layer behind its own process while other
+                // CABs are free.
                 let seen = info.and_then(|i| i.slots.iter().find(|x| x.slot == *s));
-                let others = seen.is_some_and(|x| x.nodes.iter().any(|n| *n != self.cfg.node_id));
+                let holders = seen.map_or(&[][..], |x| x.nodes.as_slice());
+                let ours = mine.contains(s);
+                let others = holders.iter().any(|n| *n != self.cfg.node_id);
+                let sibling = !ours && holders.contains(&self.cfg.node_id);
                 let occupancy = match seen {
-                    _ if !others => 0,
+                    _ if ours || (!others && !sibling) => 0,
                     Some(x) if x.shared && self.cfg.mode == LeaseMode::Shared => 100,
-                    _ => 500,
+                    _ if others => 500,
+                    _ => 900,
                 };
                 if let Some(g) = self.global_of(i, s.chip) {
                     out.push(SlotOffer {
