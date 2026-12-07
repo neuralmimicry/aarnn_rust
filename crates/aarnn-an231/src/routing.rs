@@ -1592,7 +1592,10 @@ pub fn bilinear_probe(
 /// CAB bank B byte that selects the FilterBilinear's input in
 /// [`CabLayout::GainBilinearComparator`] (public values: 08 = CAB1 in
 /// FPAASonar FPAA1-2/4-5 with the layout in CAB4, 20 = CAB4 in FPAA3 with it
-/// in CAB1).
+/// in CAB1). On crowpi2 (7 Dec 2026), in FPAA1's placement, 08 carries
+/// CAB1's PeriodicWave (LUT) output into the filter, and the unseen value 10
+/// sends the LUT to CAB4's comparator without the filter; 00, 01, 02, 04,
+/// 20, 40 and 80 gave no output.
 pub const FILTER_INPUT_BYTE: u8 = 6;
 
 /// A probe for a LUT-driven input into the FilterBilinear, built from
@@ -1615,6 +1618,13 @@ pub const FILTER_INPUT_BYTE: u8 = 6;
 /// come from the LUT. Every byte is a public design's value at that bank
 /// and byte, except IO5P (A4, checked on hardware on 5 Dec) and
 /// `filter_input` when it is not 08.
+///
+/// On crowpi2 (7 Dec 2026) the LUT played without FPAA1's IO5 trigger, and
+/// with 08 it reached the comparator through the filter and both band
+/// passes once the GainInv threshold was lowered: the pattern followed the
+/// LUT data, and the filter's Cin scaled a LUT sine within 0.9 % of the
+/// model (Cint/Cout ratios up to 6.9 % off at 4 MHz and 17 % on prescaled
+/// clocks). Data: `tests/data/sweeps/lut_filter_*`, docs/an231/routing.md.
 pub fn lut_filter_probe(
     base: &ConfigImage,
     sonar_fpaa1: &ConfigImage,

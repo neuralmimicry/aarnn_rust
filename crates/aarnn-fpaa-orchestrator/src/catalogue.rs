@@ -480,7 +480,7 @@ fn unavailable_reason(id: KernelId) -> String {
             "its low-pass branches are measured (see its status); the input gain, weighted summing node, NMDA gate and spike input stay in software"
         }
         KernelId::ShortTermPlasticity => {
-            "needs two leaky integrators (FilterBilinear low passes are measured, see synaptic_filter) and a u*x multiplier: no public design contains a Multiplier layout, and the presynaptic pulse input has no path"
+            "needs two leaky integrators (FilterBilinear low passes are measured, see synaptic_filter) and a u*x multiplier: no public design contains a Multiplier layout, and the presynaptic pulse input is only partly there (a host-written LUT reaches a FilterBilinear, see synaptic_filter)"
         }
         KernelId::AdaptiveThresholdHomeostasis => {
             "needs a spike-driven accumulator, 200 ms-2 s leaks (a FilterBilinear section follows its model with tau up to 1.02 s on a 250 Hz CAB clock; 2 s needs about 130 Hz, untested) and a comparator whose reference follows another CAB: the measured comparator's reference comes from its own GainInv only"
@@ -643,7 +643,7 @@ fn synaptic_filter_spec(manifest: &str) -> KernelSpec {
         reach_hz: None,
         hardware_share: 3.0 / 7.0,
         provenance: format!(
-            "design manifest fpaa/okika/{manifest}; low-pass branches as AN231E04 FilterBilinear sections (aarnn_an231::routing::BilinearFilter, R = 1/(f_clk Cout), C = Cint); measured as one section with the oscillator as input, at a 4 MHz CAB clock (tau 1-6 us) and on prescaled CAB clocks of 51.3 kHz-250 Hz (tau 0.08 ms-1.02 s, the 5-100 ms branch range within {FPAA_LOWPASS_SYNAPTIC_TAU_MAX_ERR_PCT} %), always at a signal of 0.01-0.03 of the clock; the Pi.Ka has no spike input path, and {}",
+            "design manifest fpaa/okika/{manifest}; low-pass branches as AN231E04 FilterBilinear sections (aarnn_an231::routing::BilinearFilter, R = 1/(f_clk Cout), C = Cint); measured as one section with the oscillator as input, at a 4 MHz CAB clock (tau 1-6 us) and on prescaled CAB clocks of 51.3 kHz-250 Hz (tau 0.08 ms-1.02 s, the 5-100 ms branch range within {FPAA_LOWPASS_SYNAPTIC_TAU_MAX_ERR_PCT} %), always at a signal of 0.01-0.03 of the clock; a host-written LUT (FPAA1's PeriodicWave) reaches the filter through FPAA1's B6 = 08 (gain within 0.9 %, other ratios up to 17 % off on slow clocks), but no spike input path is verified end to end, and {}",
             unavailable_reason(KernelId::SynapticFilter)
         ),
         migration: Some(MigrationRoute {
@@ -675,8 +675,11 @@ fn synaptic_filter_spec(manifest: &str) -> KernelSpec {
                 "branch time constants measured on slow clocks at one signal frequency only (0.01 \
                  of the CAB clock): the frequency response at a fixed slow clock is not"
                     .into(),
-                "no spike input path into the FPAA (IO5 must not be driven; LUT PeriodicWave \
-                 input to the filter not found yet)"
+                "spike input only in part: a host-written LUT (PeriodicWave, CAB1) reaches the \
+                 FilterBilinear through FPAASonar FPAA1's own filter input (B6 = 08, crowpi2 7 Dec: \
+                 gain within 0.9 %), but its Cint/Cout ratios deviate from the model by up to 17 % \
+                 on slow clocks, the filter output is read only through two band passes, and a \
+                 spike train as LUT data has not been tracked against the software kernel"
                     .into(),
                 "the orchestrator has no per-layer use for an analogue kernel yet".into(),
             ],
@@ -933,7 +936,10 @@ mod tests {
             FPAA_LOWPASS_MAX_ERR_PCT
         );
         assert!(sf.hardware_share < 0.5, "only the low-pass branches");
-        assert!(sf.provenance.contains("no spike input path"));
+        assert!(
+            sf.provenance
+                .contains("no spike input path is verified end to end")
+        );
         // 16 comparisons at 4 MHz and 35 on prescaled clocks, pooled.
         let fid = sf.fidelity.as_ref().unwrap();
         assert!(
