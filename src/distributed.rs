@@ -1167,6 +1167,103 @@ async fn connect_peer(
     connect_peer_with_timeout(addr, Duration::from_secs(3)).await
 }
 
+/// Settings of the automatic AARNN depth controller, read once per process.
+struct AarnnDepthControllerConfig {
+    enabled: bool,
+    target_ms: f32,
+    warmup_steps: usize,
+    minimum_depth: usize,
+    /// Steps measured at a new depth before the next change.
+    cooldown_steps: usize,
+    /// Minimum wall time between two changes.
+    cooldown: Duration,
+}
+
+fn aarnn_depth_controller_config() -> &'static AarnnDepthControllerConfig {
+    static CONFIG: std::sync::OnceLock<AarnnDepthControllerConfig> = std::sync::OnceLock::new();
+    CONFIG.get_or_init(|| {
+        let parsed = |name: &str| {
+            std::env::var(name)
+                .ok()
+                .and_then(|value| value.trim().parse::<u64>().ok())
+        };
+        let realtime_ipc = env_flag("NM_REALTIME_IPC").unwrap_or(false);
+        AarnnDepthControllerConfig {
+            enabled: env_flag("NM_AUTO_AARNN_DEPTH").unwrap_or(!realtime_ipc),
+            target_ms: std::env::var("NM_AARNN_DEPTH_TARGET_STEP_MS")
+                .ok()
+                .and_then(|v| v.trim().parse::<f32>().ok())
+                .filter(|v| v.is_finite() && *v >= 0.5)
+                .unwrap_or(10.0),
+            warmup_steps: parsed("NM_AARNN_DEPTH_WARMUP_STEPS").unwrap_or(250) as usize,
+            // A depth-zero network can remain transport-ready while
+            // producing no meaningful network output. Keep a configurable
+            // floor for output-producing workloads; operators can still set
+            // it to zero for intentionally shallow simulations.
+            minimum_depth: parsed("NM_AARNN_MIN_DEPTH").unwrap_or(0) as usize,
+            cooldown_steps: parsed("NM_AARNN_DEPTH_COOLDOWN_STEPS").unwrap_or(8).max(1) as usize,
+            cooldown: Duration::from_millis(parsed("NM_AARNN_DEPTH_COOLDOWN_MS").unwrap_or(5_000)),
+        }
+    })
+}
+
+/// Per-worker state of the automatic AARNN depth controller.
+///
+/// It averages the step's computation time only, never waits for the
+/// Runner lock. Depth goes down while that average exceeds the target and up
+/// only once it falls below half the target; after each change the average
+/// restarts at the new depth and no further change is made until the
+/// cool-down (steps and wall time) has passed. Without this a noisy
+/// measurement flipped the depth thousands of times in ten minutes.
+#[derive(Default)]
+struct AarnnDepthController {
+    compute_ewma_ms: Option<f32>,
+    steps_at_depth: usize,
+    last_change: Option<std::time::Instant>,
+}
+
+impl AarnnDepthController {
+    /// Record one step's computation time; return the depth to apply and
+    /// the average that triggered it when the depth should change.
+    fn observe(
+        &mut self,
+        config: &AarnnDepthControllerConfig,
+        compute_ms: f32,
+        runner_step: usize,
+        depth: usize,
+        desired_depth: usize,
+        now: std::time::Instant,
+    ) -> Option<(usize, f32)> {
+        let average = match self.compute_ewma_ms {
+            None => compute_ms,
+            Some(previous) => 0.9 * previous + 0.1 * compute_ms,
+        };
+        self.compute_ewma_ms = Some(average);
+        self.steps_at_depth = self.steps_at_depth.saturating_add(1);
+        if !config.enabled
+            || runner_step < config.warmup_steps
+            || self.steps_at_depth < config.cooldown_steps
+            || self
+                .last_change
+                .is_some_and(|changed| now.duration_since(changed) < config.cooldown)
+        {
+            return None;
+        }
+        let minimum_depth = config.minimum_depth.min(desired_depth);
+        let next = if average > config.target_ms && depth > minimum_depth {
+            depth - 1
+        } else if average < config.target_ms * 0.5 && depth < desired_depth {
+            depth + 1
+        } else {
+            return None;
+        };
+        self.compute_ewma_ms = None;
+        self.steps_at_depth = 0;
+        self.last_change = Some(now);
+        Some((next, average))
+    }
+}
+
 /// Opt-in lock-step execution of layer shards (`NM_SHARD_LOCKSTEP=1`).
 fn shard_lockstep_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -11978,6 +12075,8 @@ impl DistributedNode {
         );
         // Resource pacing for this network on this node (see monitor::Pacer).
         let mut pacer = crate::monitor::Pacer::new(format!("node {node_id} network {network_id}"));
+        let depth_config = aarnn_depth_controller_config();
+        let mut depth_controller = AarnnDepthController::default();
         loop {
             if *shutdown.borrow() {
                 break;
@@ -12138,6 +12237,10 @@ impl DistributedNode {
                     continue;
                 }
             }
+
+            // The depth controller measures the step's own work, not the
+            // waits for the Runner lock above.
+            let compute_start = std::time::Instant::now();
 
             // The input queues are drained into the compatibility kernel
             // before the step. Keep an owned pre-step image so a failed
@@ -12326,45 +12429,31 @@ impl DistributedNode {
                 None
             };
 
-            // Auto-adjust AARNN depth down if lagging.
-            // Can be disabled to preserve configured bio depth exactly.
-            let realtime_ipc = env_flag("NM_REALTIME_IPC").unwrap_or(false);
-            let auto_adjust_depth = env_flag("NM_AUTO_AARNN_DEPTH").unwrap_or(!realtime_ipc);
-            let target_ms = std::env::var("NM_AARNN_DEPTH_TARGET_STEP_MS")
-                .ok()
-                .and_then(|v| v.trim().parse::<f32>().ok())
-                .filter(|v| v.is_finite() && *v >= 0.5)
-                .unwrap_or(10.0);
-            let warmup_steps = std::env::var("NM_AARNN_DEPTH_WARMUP_STEPS")
-                .ok()
-                .and_then(|v| v.trim().parse::<usize>().ok())
-                .unwrap_or(250);
-            // A depth-zero network can remain transport-ready while
-            // producing no meaningful network output. Keep a configurable
-            // floor for output-producing workloads; operators can still
-            // set it to zero for intentionally shallow simulations.
-            let minimum_depth = std::env::var("NM_AARNN_MIN_DEPTH")
-                .ok()
-                .and_then(|v| v.trim().parse::<usize>().ok())
-                .unwrap_or(0)
-                .min(net.desired_aarnn_depth as usize);
-
-            if auto_adjust_depth && net.runner.t >= warmup_steps {
-                if net.avg_step_time_ms > target_ms
-                    && net.runner.net.aarnn_layer_depth > minimum_depth
-                {
-                    net.runner.net.aarnn_layer_depth -= 1;
-                    nm_log!(
-                        "[info] Node {} auto-adjusting AARNN depth down to {} for network {}",
-                        node_id,
-                        net.runner.net.aarnn_layer_depth,
-                        net.id
-                    );
-                } else if net.avg_step_time_ms < target_ms * 0.5
-                    && net.runner.net.aarnn_layer_depth < net.desired_aarnn_depth as usize
-                {
-                    net.runner.net.aarnn_layer_depth += 1;
-                }
+            // Auto-adjust AARNN depth while lagging. Can be disabled to
+            // preserve the configured bio depth exactly.
+            let compute_ms = compute_start.elapsed().as_secs_f32() * 1000.0;
+            if let Some((depth, compute_ewma_ms)) = depth_controller.observe(
+                depth_config,
+                compute_ms,
+                net.runner.t,
+                net.runner.net.aarnn_layer_depth,
+                net.desired_aarnn_depth as usize,
+                std::time::Instant::now(),
+            ) {
+                nm_log!(
+                    "[info] Node {} auto-adjusting AARNN depth {} to {} for network {} (step compute {:.1} ms average, target {:.1} ms)",
+                    node_id,
+                    if depth < net.runner.net.aarnn_layer_depth {
+                        "down"
+                    } else {
+                        "up"
+                    },
+                    depth,
+                    net.id,
+                    compute_ewma_ms,
+                    depth_config.target_ms
+                );
+                net.runner.net.aarnn_layer_depth = depth;
             }
 
             drop(net);
@@ -19525,6 +19614,71 @@ mod tests {
 
         let _ = shutdown_tx.send(());
         server.await.expect("join bridge RPC server");
+    }
+
+    #[test]
+    fn aarnn_depth_controller_waits_out_its_cool_down_between_changes() {
+        let config = AarnnDepthControllerConfig {
+            enabled: true,
+            target_ms: 10.0,
+            warmup_steps: 2,
+            minimum_depth: 0,
+            cooldown_steps: 4,
+            cooldown: Duration::from_secs(5),
+        };
+        let mut controller = AarnnDepthController::default();
+        let start = std::time::Instant::now();
+        let at = |seconds: u64| start + Duration::from_secs(seconds);
+        let new_depth = |change: Option<(usize, f32)>| change.map(|(depth, _)| depth);
+
+        // Warm-up and the first measurement window come first.
+        for step in 0..3 {
+            assert_eq!(controller.observe(&config, 50.0, step, 3, 3, at(0)), None);
+        }
+        assert_eq!(
+            new_depth(controller.observe(&config, 50.0, 3, 3, 3, at(0))),
+            Some(2)
+        );
+        // A slow step right after the change does not move the depth again:
+        // neither the step nor the wall-time cool-down has passed.
+        for step in 4..8 {
+            assert_eq!(controller.observe(&config, 50.0, step, 2, 3, at(1)), None);
+        }
+        assert_eq!(controller.observe(&config, 50.0, 8, 2, 3, at(4)), None);
+        assert_eq!(
+            new_depth(controller.observe(&config, 50.0, 9, 2, 3, at(6))),
+            Some(1)
+        );
+
+        // Inside the band between half the target and the target nothing
+        // changes; below half the target the depth recovers.
+        for step in 10..20 {
+            assert_eq!(controller.observe(&config, 7.0, step, 1, 3, at(20)), None);
+        }
+        let mut fast = AarnnDepthController::default();
+        for step in 0..3 {
+            assert_eq!(fast.observe(&config, 2.0, step, 1, 3, at(0)), None);
+        }
+        assert_eq!(
+            new_depth(fast.observe(&config, 2.0, 3, 1, 3, at(0))),
+            Some(2)
+        );
+        // Never above the desired depth, never below the floor.
+        let mut capped = AarnnDepthController::default();
+        for step in 0..10 {
+            assert_eq!(capped.observe(&config, 2.0, step, 3, 3, at(0)), None);
+        }
+        let floored_config = AarnnDepthControllerConfig {
+            minimum_depth: 1,
+            ..config
+        };
+        let mut floored = AarnnDepthController::default();
+        for step in 0..10 {
+            assert_eq!(
+                floored.observe(&floored_config, 50.0, step, 1, 3, at(0)),
+                None
+            );
+        }
     }
 
     #[test]
