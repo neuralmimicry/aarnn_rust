@@ -4303,10 +4303,15 @@ struct ExternalSensoryIngress {
     committed: Option<CommittedExternalSensoryFrame>,
     last_committed: Option<ExternalSensoryFrameIdentity>,
     last_committed_digest: Option<[u8; 32]>,
-    legacy_slot_pending: bool,
+    /// Committed frame the running step consumes. It stays in `committed`
+    /// until the step completes, so a failed step can retry it, but a newer
+    /// frame may replace it there without dropping it.
+    in_flight: Option<ExternalSensoryFrameIdentity>,
     /// Legacy `StreamSpikes` sensory frame staged for the next step; the
     /// network worker moves it into the Runner input at step start.
     legacy_spikes: Option<Vec<i8>>,
+    /// Frames replaced by a newer frame before any step consumed them.
+    superseded_frames: u64,
     /// Remote layer batches received while the Runner may be mid-step.
     remote_layers: StagedRemoteLayers,
     /// Activity projection the network worker published, and when.
@@ -4387,7 +4392,7 @@ fn discard_staged_remote_layers(ingress: &ExternalSensoryIngressHandle) {
 }
 
 /// Stage one received batch in its network's mailbox without touching the
-/// Runner lock. The legacy sensory layer keeps its one bounded input slot.
+/// Runner lock. The legacy sensory layer shares the one bounded input slot.
 fn stage_incoming_spike_batch(ingress: &ExternalSensoryIngressHandle, batch: SpikeBatch) {
     if batch.layer_index != EXTERNAL_SENSORY_LAYER_INDEX {
         let mut state = lock_external_sensory_ingress(ingress);
@@ -4414,20 +4419,17 @@ fn stage_incoming_spike_batch(ingress: &ExternalSensoryIngressHandle, batch: Spi
     )
     .unwrap_or_else(|_| vec![0i8; sensory_len]);
     let mut state = lock_external_sensory_ingress(ingress);
-    if state.sensory_width == spikes.len()
-        && state.legacy_spikes.is_none()
-        && state.pending.is_none()
-        && state.committed.is_none()
-        && !state.legacy_slot_pending
-    {
+    if state.sensory_width == spikes.len() {
+        // Latest wins: a newer frame replaces one no step has started.
+        state.supersede_unconsumed_frame();
         state.legacy_spikes = Some(spikes);
-        state.legacy_slot_pending = true;
     } else {
         drop(state);
         nm_err!(
-            "[distributed-input] rejected legacy sensory batch for {} at step {} because its bounded input slot is occupied",
+            "[distributed-input] rejected legacy sensory batch for {} at step {} because its width {} no longer matches the network",
             batch.network_id,
-            batch.step_index
+            batch.step_index,
+            spikes.len()
         );
     }
 }
@@ -4504,7 +4506,6 @@ impl ExternalSensoryIngress {
         sensory_target_layer: u32,
         assigned_layers: Vec<u32>,
         playing: bool,
-        legacy_slot_pending: bool,
     ) -> Self {
         Self {
             sensory_width,
@@ -4515,11 +4516,32 @@ impl ExternalSensoryIngress {
             committed: None,
             last_committed: None,
             last_committed_digest: None,
-            legacy_slot_pending,
+            in_flight: None,
             legacy_spikes: None,
+            superseded_frames: 0,
             remote_layers: StagedRemoteLayers::default(),
             activity: None,
             activity_demand_until: None,
+        }
+    }
+
+    /// Latest-wins admission: clear the next-step frame a newer one replaces.
+    /// A committed frame already handed to the running step is not dropped;
+    /// that step still applies it.
+    fn supersede_unconsumed_frame(&mut self) {
+        let committed_dropped = self
+            .committed
+            .take()
+            .is_some_and(|frame| self.in_flight.as_ref() != Some(&frame.identity));
+        let legacy_dropped = self.legacy_spikes.take().is_some();
+        if committed_dropped || legacy_dropped {
+            self.superseded_frames += 1;
+            if self.superseded_frames.is_power_of_two() {
+                nm_log!(
+                    "[distributed-input] {} sensory frames superseded by a newer frame before a step consumed them",
+                    self.superseded_frames
+                );
+            }
         }
     }
 
@@ -4541,15 +4563,17 @@ fn lock_external_sensory_ingress(
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-/// Prepare one frame synchronously while holding only the ingress mailbox.
-/// `None` means the one-frame slot is still occupied and the caller may wait
-/// without retaining a mutex guard across an async suspension.
+/// Reserve one frame while holding only the ingress mailbox and return
+/// whether this exact frame was already applied. Admission is latest-wins: a
+/// newer frame replaces an uncommitted reservation, and commit replaces a
+/// frame no step has started, so preparation never waits for the previous
+/// frame to be consumed.
 fn try_prepare_external_sensory_frame(
     ingress: &ExternalSensoryIngressHandle,
     identity: &ExternalSensoryFrameIdentity,
     spikes: &[i8],
     wire_spikes: &[u8],
-) -> Result<Option<bool>, Status> {
+) -> Result<bool, Status> {
     let mut state = lock_external_sensory_ingress(ingress);
     if !state.playing {
         return Err(Status::failed_precondition("managed network is paused"));
@@ -4575,7 +4599,7 @@ fn try_prepare_external_sensory_frame(
                 "a sensory frame sequence was reused with different spike values",
             ));
         }
-        return Ok(Some(true));
+        return Ok(true);
     }
     if state.last_committed.as_ref().is_some_and(|last| {
         last.source_node_id == identity.source_node_id
@@ -4600,12 +4624,19 @@ fn try_prepare_external_sensory_frame(
                     "a sensory frame sequence was reused with different spike values",
                 ));
             }
-            return Ok(Some(false));
+            return Ok(false);
         }
-        return Ok(None);
-    }
-    if state.committed.is_some() || state.legacy_slot_pending {
-        return Ok(None);
+        if pending.identity.source_node_id == identity.source_node_id
+            && pending.identity.session_id == identity.session_id
+            && identity.sequence < pending.identity.sequence
+        {
+            return Err(Status::failed_precondition(
+                "external sensory frame sequence is stale",
+            ));
+        }
+        // Latest wins: the newer frame takes the reservation; a late commit
+        // of the replaced frame fails as not owning the prepared slot.
+        state.superseded_frames += 1;
     }
 
     state.pending = Some(PendingExternalSensoryFrame {
@@ -4613,7 +4644,7 @@ fn try_prepare_external_sensory_frame(
         spikes: spikes.to_vec(),
         reserved_at: now,
     });
-    Ok(Some(false))
+    Ok(false)
 }
 
 fn external_sensory_identity(frame: &proto::SensoryInputFrame) -> ExternalSensoryFrameIdentity {
@@ -5282,7 +5313,6 @@ impl ManagedNetwork {
                 runner.net.num_sensory_neurons,
                 runner.net.sensory_target_layer.unwrap_or(0) as u32,
                 Vec::new(),
-                false,
                 false,
             )));
         Self {
@@ -8033,20 +8063,7 @@ impl DistributedNode {
                 .collect::<Vec<_>>()
         };
         let wire_spikes = spikes.iter().map(|spike| *spike as u8).collect::<Vec<_>>();
-        let deadline = tokio::time::Instant::now() + EXTERNAL_SENSORY_RESERVATION_TTL;
-        loop {
-            if let Some(already_applied) =
-                try_prepare_external_sensory_frame(ingress, &identity, &spikes, &wire_spikes)?
-            {
-                return Ok(already_applied);
-            }
-            if tokio::time::Instant::now() >= deadline {
-                return Err(Status::deadline_exceeded(
-                    "timed out waiting for the preceding sensory frame to be consumed",
-                ));
-            }
-            tokio::time::sleep(Duration::from_millis(1)).await;
-        }
+        try_prepare_external_sensory_frame(ingress, &identity, &spikes, &wire_spikes)
     }
 
     async fn commit_local_sensory_frame(
@@ -8069,12 +8086,8 @@ impl DistributedNode {
                 "a different sensory frame owns the prepared slot",
             ));
         }
-        if state.legacy_slot_pending || state.committed.is_some() {
-            state.pending = Some(pending);
-            return Err(Status::resource_exhausted(
-                "the previous sensory frame has not been consumed",
-            ));
-        }
+        // Latest wins: replace a frame no step has started.
+        state.supersede_unconsumed_frame();
         let digest = external_sensory_i8_digest(&pending.spikes);
         state.last_committed_digest = Some(digest);
         state.last_committed = Some(identity.clone());
@@ -8113,7 +8126,6 @@ impl DistributedNode {
         &self,
         ingress: &ExternalSensoryIngressHandle,
         identity: Option<&ExternalSensoryFrameIdentity>,
-        consumed_legacy_slot: bool,
     ) {
         let mut state = lock_external_sensory_ingress(ingress);
         if let Some(identity) = identity
@@ -8124,15 +8136,17 @@ impl DistributedNode {
         {
             state.committed = None;
         }
-        if consumed_legacy_slot {
-            state.legacy_slot_pending = false;
-        }
+        state.in_flight = None;
     }
 
-    fn committed_sensory_frame(
+    /// Hand the committed frame, if any, to the step that is starting.
+    fn start_committed_sensory_frame(
         ingress: &ExternalSensoryIngressHandle,
     ) -> Option<CommittedExternalSensoryFrame> {
-        lock_external_sensory_ingress(ingress).committed.clone()
+        let mut state = lock_external_sensory_ingress(ingress);
+        let frame = state.committed.clone();
+        state.in_flight = frame.as_ref().map(|frame| frame.identity.clone());
+        frame
     }
 
     async fn prepare_remote_sensory_frame(
@@ -11580,7 +11594,6 @@ impl DistributedNode {
                             runner.net.sensory_target_layer.unwrap_or(0) as u32,
                             active_layers.clone(),
                             playing,
-                            recovered_channel.external_sensory_spikes.is_some(),
                         )));
                     let mut state = self.state.write().await;
                     state
@@ -11997,8 +12010,6 @@ impl DistributedNode {
                     continue;
                 }
                 let external_sensory = net.external_sensory_spikes.take();
-                let consumed_legacy_slot = external_sensory.is_some()
-                    && lock_external_sensory_ingress(&sensory_ingress).legacy_slot_pending;
                 let stable_start = std::time::Instant::now();
                 let poll = match net.poll_stable_executor_sensory(external_sensory.as_deref()) {
                     Ok(poll) => poll,
@@ -12013,7 +12024,7 @@ impl DistributedNode {
                         continue;
                     }
                 };
-                self.finish_local_sensory_step(&sensory_ingress, None, consumed_legacy_slot);
+                self.finish_local_sensory_step(&sensory_ingress, None);
                 let elapsed = stable_start.elapsed().as_secs_f32() * 1000.0;
                 if net.avg_step_time_ms == 0.0 {
                     net.avg_step_time_ms = elapsed;
@@ -12072,18 +12083,16 @@ impl DistributedNode {
             // before the step. Keep an owned pre-step image so a failed
             // durable publication can retry the exact same admission
             // without silently losing queued causal input.
-            let had_legacy_sensory_slot = net.external_sensory_spikes.is_some();
-            let queued_sensory = Self::committed_sensory_frame(&sensory_ingress);
-            let consumed_sensory_identity = if !had_legacy_sensory_slot {
-                queued_sensory.as_ref().map(|frame| frame.identity.clone())
+            let queued_sensory = if net.external_sensory_spikes.is_none() {
+                Self::start_committed_sensory_frame(&sensory_ingress)
             } else {
                 None
             };
-            if !had_legacy_sensory_slot && let Some(frame) = queued_sensory.as_ref() {
-                net.external_sensory_spikes = Some(frame.spikes.clone());
+            let consumed_sensory_identity =
+                queued_sensory.as_ref().map(|frame| frame.identity.clone());
+            if let Some(frame) = queued_sensory {
+                net.external_sensory_spikes = Some(frame.spikes);
             }
-            let consumed_legacy_slot = had_legacy_sensory_slot
-                && lock_external_sensory_ingress(&sensory_ingress).legacy_slot_pending;
             #[cfg(any(feature = "superdense_executor", feature = "replicated_durability"))]
             let previous_channel_state = capture_channel_state(&net);
 
@@ -12168,11 +12177,7 @@ impl DistributedNode {
             // Complete admission only after the biological state transition
             // (and durable publication where enabled) has succeeded. Until
             // then the same committed frame remains available for retry.
-            self.finish_local_sensory_step(
-                &sensory_ingress,
-                consumed_sensory_identity.as_ref(),
-                consumed_legacy_slot,
-            );
+            self.finish_local_sensory_step(&sensory_ingress, consumed_sensory_identity.as_ref());
 
             #[cfg(not(feature = "replicated_durability"))]
             let step_index = out.t as i64;
@@ -16517,7 +16522,6 @@ mod tests {
             runner.net.sensory_target_layer.unwrap_or(0) as u32,
             Vec::new(),
             true,
-            false,
         )));
         let mut network = ManagedNetwork {
             id: "live-managed".to_owned(),
@@ -16608,7 +16612,6 @@ mod tests {
             runner.net.num_sensory_neurons,
             runner.net.sensory_target_layer.unwrap_or(0) as u32,
             Vec::new(),
-            false,
             false,
         )));
         let net = ManagedNetwork {
@@ -19145,7 +19148,6 @@ mod tests {
             0,
             vec![0],
             true,
-            false,
         )));
         let identity = ExternalSensoryFrameIdentity {
             network_id: "audio-brain".to_owned(),
@@ -19156,14 +19158,14 @@ mod tests {
         assert_eq!(
             try_prepare_external_sensory_frame(&ingress, &identity, &[1], &[1])
                 .expect("first prepare"),
-            Some(false)
+            false
         );
         // Model a lost prepare acknowledgement: the sender retries the same
         // identity while the receiver still owns its bounded reservation.
         assert_eq!(
             try_prepare_external_sensory_frame(&ingress, &identity, &[1], &[1])
                 .expect("idempotent prepare retry"),
-            Some(false)
+            false
         );
         node.commit_local_sensory_frame(&ingress, &identity)
             .await
@@ -19175,7 +19177,7 @@ mod tests {
                 .map(|frame| frame.identity.clone()),
             Some(identity.clone())
         );
-        node.finish_local_sensory_step(&ingress, Some(&identity), false);
+        node.finish_local_sensory_step(&ingress, Some(&identity));
 
         let abandoned = ExternalSensoryFrameIdentity {
             sequence: 1,
@@ -19195,8 +19197,131 @@ mod tests {
         assert_eq!(
             try_prepare_external_sensory_frame(&ingress, &next, &[1], &[1])
                 .expect("expired reservation is replaced"),
-            Some(false)
+            false
         );
+    }
+
+    /// Latest-wins admission: a newer frame never waits for the previous
+    /// one to be consumed. It replaces an unconsumed committed frame (or a
+    /// staged legacy frame), and a newer reservation replaces an older one;
+    /// a frame already handed to the running step is still applied.
+    #[tokio::test]
+    async fn newer_sensory_frame_replaces_an_unconsumed_one_without_waiting() {
+        let node = DistributedNode::new("bridge".to_owned(), false);
+        let ingress = Arc::new(std::sync::Mutex::new(ExternalSensoryIngress::new(
+            2,
+            0,
+            vec![0],
+            true,
+        )));
+        let frame = |sequence: u64, spikes: Vec<u8>| proto::SensoryInputFrame {
+            schema_version: SENSORY_INPUT_FRAME_SCHEMA_VERSION,
+            network_id: "webots-brain".to_owned(),
+            source_node_id: "orchestrator".to_owned(),
+            session_id: "webots".to_owned(),
+            frame_sequence: sequence,
+            step_index: sequence as i64,
+            spikes,
+            active_spike_indices: Vec::new(),
+            active_spike_indices_present: false,
+        };
+        let admit = |sequence: u64, spikes: Vec<u8>| {
+            let node = node.clone();
+            let ingress = ingress.clone();
+            async move {
+                let frame = frame(sequence, spikes);
+                tokio::time::timeout(Duration::from_millis(250), async {
+                    node.prepare_local_sensory_frame(&ingress, &frame).await?;
+                    node.commit_local_sensory_frame(&ingress, &external_sensory_identity(&frame))
+                        .await
+                })
+                .await
+                .expect("sensory admission never waits for the previous frame")
+            }
+        };
+        let committed = || {
+            lock_external_sensory_ingress(&ingress)
+                .committed
+                .as_ref()
+                .map(|frame| (frame.identity.sequence, frame.spikes.clone()))
+        };
+        let superseded = || lock_external_sensory_ingress(&ingress).superseded_frames;
+
+        admit(0, vec![1, 0]).await.expect("first frame");
+        admit(1, vec![0, 1])
+            .await
+            .expect("a newer frame replaces the unconsumed one");
+        assert_eq!(committed(), Some((1, vec![0, 1])));
+        assert_eq!(superseded(), 1);
+
+        // A newer reservation replaces an older one; the older frame's late
+        // commit is refused rather than queued.
+        let two = frame(2, vec![1, 1]);
+        let three = frame(3, vec![0, 0]);
+        node.prepare_local_sensory_frame(&ingress, &two)
+            .await
+            .expect("prepare 2");
+        node.prepare_local_sensory_frame(&ingress, &three)
+            .await
+            .expect("prepare 3 replaces 2");
+        assert_eq!(
+            node.commit_local_sensory_frame(&ingress, &external_sensory_identity(&two))
+                .await
+                .expect_err("the replaced reservation cannot commit")
+                .code(),
+            tonic::Code::FailedPrecondition
+        );
+        assert_eq!(
+            node.prepare_local_sensory_frame(&ingress, &frame(2, vec![1, 1]))
+                .await
+                .expect_err("an older frame cannot replace a newer reservation")
+                .code(),
+            tonic::Code::FailedPrecondition
+        );
+        node.commit_local_sensory_frame(&ingress, &external_sensory_identity(&three))
+            .await
+            .expect("commit 3");
+        assert_eq!(committed(), Some((3, vec![0, 0])));
+        assert_eq!(superseded(), 3);
+
+        // The running step owns frame 3: a newer commit does not drop it, and
+        // finishing that step leaves the newer frame for the next step.
+        let started =
+            DistributedNode::start_committed_sensory_frame(&ingress).expect("frame for the step");
+        assert_eq!(started.identity.sequence, 3);
+        admit(4, vec![1, 0])
+            .await
+            .expect("admitted during the step");
+        assert_eq!(superseded(), 3);
+        node.finish_local_sensory_step(&ingress, Some(&started.identity));
+        assert_eq!(committed(), Some((4, vec![1, 0])));
+
+        // A legacy frame and a two-phase frame share the slot, latest wins.
+        let legacy = SpikeBatch {
+            network_id: "webots-brain".to_owned(),
+            layer_index: EXTERNAL_SENSORY_LAYER_INDEX,
+            step_index: 5,
+            spike_indices: vec![1],
+            is_backward: false,
+            aer_payload: Vec::new(),
+            aer_base: 0,
+            membrane_v: Vec::new(),
+        };
+        stage_incoming_spike_batch(&ingress, legacy.clone());
+        assert_eq!(committed(), None);
+        assert_eq!(superseded(), 4);
+        stage_incoming_spike_batch(&ingress, legacy);
+        assert_eq!(superseded(), 5);
+        admit(6, vec![1, 1])
+            .await
+            .expect("frame after legacy input");
+        assert!(
+            lock_external_sensory_ingress(&ingress)
+                .legacy_spikes
+                .is_none()
+        );
+        assert_eq!(committed(), Some((6, vec![1, 1])));
+        assert_eq!(superseded(), 6);
     }
 
     #[test]
@@ -19526,7 +19651,7 @@ mod tests {
                 .expect("committed first frame")
                 .identity
                 .clone();
-            downstream_worker.finish_local_sensory_step(ingress, Some(&identity), false);
+            downstream_worker.finish_local_sensory_step(ingress, Some(&identity));
         }
 
         orchestrator
@@ -19553,7 +19678,7 @@ mod tests {
                 .identity
                 .clone();
             drop(network);
-            downstream_worker.finish_local_sensory_step(ingress, Some(&identity), false);
+            downstream_worker.finish_local_sensory_step(ingress, Some(&identity));
         }
 
         orchestrator
@@ -19575,7 +19700,7 @@ mod tests {
                 .last_committed
                 .clone()
                 .expect("sparse frame identity retained");
-            downstream_worker.finish_local_sensory_step(ingress, Some(&identity), false);
+            downstream_worker.finish_local_sensory_step(ingress, Some(&identity));
         }
 
         orchestrator
@@ -19602,7 +19727,7 @@ mod tests {
                 .identity
                 .clone();
             drop(ingress);
-            downstream_worker.finish_local_sensory_step(ingress_handle, Some(&identity), false);
+            downstream_worker.finish_local_sensory_step(ingress_handle, Some(&identity));
         }
 
         let invalid_index = orchestrator
@@ -20032,7 +20157,6 @@ mod tests {
             runner.net.sensory_target_layer.unwrap_or(0) as u32,
             vec![0],
             true,
-            false,
         )));
         let network = ManagedNetwork {
             id: "causal-live".to_owned(),
