@@ -321,6 +321,12 @@ Optional Tracey override:
 NM_RUNTIME_CONTINUUM_TRACEY_STATUS_ADDR=http://<host>:<port>
 ```
 
+The autoscaler runs in its own task, so a slow or hung Continuum API never
+stops hosted workspaces from stepping. Continuum provisions the host inside
+the `/node/recruit` request, so one recruit call is bounded by
+`NM_RUNTIME_CONTINUUM_RECRUIT_TIMEOUT_SECS` (default 900); connecting is
+bounded by 10 s and the orchestrator telemetry read by 15 s.
+
 Quick runtime verification:
 
 ```bash
@@ -397,6 +403,12 @@ Addresses are compared in canonical `scheme://host:port` form, and addresses
 with credentials, a path or a query are refused. Worker nodes are never
 chosen by the caller: network-scoped routes dial only the node addresses an
 allowed orchestrator reports in its status.
+
+Every cluster call is bounded, so a hung orchestrator or worker returns an
+error instead of holding the request open: connecting is bounded by
+`NM_ORCHESTRATOR_CONNECT_TIMEOUT_MS` (default 5000) and each call by
+`NM_WEB_UI_CLUSTER_RPC_TIMEOUT_MS` (default 120000). Snapshot downloads that
+stream a whole network keep their own 6 h bound.
 
 With hosted tenancy enabled (`NM_TENANCY_ENTITLEMENTS_URL`), the cluster
 routes are also scoped to the caller. Operators holding `aarnn:control` keep

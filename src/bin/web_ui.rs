@@ -139,17 +139,74 @@ fn grpc_max_message_bytes() -> usize {
         .unwrap_or(DEFAULT)
 }
 
-async fn connect_cluster_client(
-    addr: String,
+fn env_duration_ms(key: &str, default: Duration) -> Duration {
+    env_opt(key)
+        .and_then(|value| value.parse::<u64>().ok())
+        .map(Duration::from_millis)
+        .filter(|duration| !duration.is_zero())
+        .unwrap_or(default)
+}
+
+/// Bound on opening a connection to an orchestrator or worker. Shares
+/// `NM_ORCHESTRATOR_CONNECT_TIMEOUT_MS` with worker nodes and the desktop UI.
+fn cluster_grpc_connect_timeout() -> Duration {
+    env_duration_ms("NM_ORCHESTRATOR_CONNECT_TIMEOUT_MS", Duration::from_secs(5))
+}
+
+/// Default bound on one cluster gRPC call (`NM_WEB_UI_CLUSTER_RPC_TIMEOUT_MS`,
+/// default 120 s): long enough for a unary cluster snapshot, short enough
+/// that a hung orchestrator cannot hold an HTTP handler forever. A request
+/// that sets a shorter `grpc-timeout` keeps it; tonic applies the shorter.
+fn cluster_grpc_request_timeout() -> Duration {
+    env_duration_ms("NM_WEB_UI_CLUSTER_RPC_TIMEOUT_MS", Duration::from_secs(120))
+}
+
+/// Endpoint for web UI -> cluster calls: the shared certificate policy, a
+/// connect bound, and optionally a request bound for every call on it.
+fn cluster_grpc_endpoint(
+    addr: &str,
+    request_timeout: Option<Duration>,
+) -> Result<tonic::transport::Endpoint, String> {
+    let endpoint = aarnn_rust::management::grpc_client_endpoint(addr)?
+        .connect_timeout(cluster_grpc_connect_timeout());
+    Ok(match request_timeout {
+        Some(timeout) => endpoint.timeout(timeout),
+        None => endpoint,
+    })
+}
+
+async fn connect_cluster_endpoint(
+    endpoint: tonic::transport::Endpoint,
 ) -> Result<DistributedNeuromorphicClient<tonic::transport::Channel>, String> {
     let grpc_max_msg_bytes = grpc_max_message_bytes();
-    let endpoint = aarnn_rust::management::grpc_client_endpoint(&addr)?;
     let client = DistributedNeuromorphicClient::connect(endpoint)
         .await
         .map_err(|error| error.to_string())?;
     Ok(client
         .max_decoding_message_size(grpc_max_msg_bytes)
         .max_encoding_message_size(grpc_max_msg_bytes))
+}
+
+/// Client for ordinary cluster calls: bounded connect and a bounded request
+/// (see `cluster_grpc_request_timeout`).
+async fn connect_cluster_client(
+    addr: String,
+) -> Result<DistributedNeuromorphicClient<tonic::transport::Channel>, String> {
+    connect_cluster_endpoint(cluster_grpc_endpoint(
+        &addr,
+        Some(cluster_grpc_request_timeout()),
+    )?)
+    .await
+}
+
+/// Client for paths that stream a network snapshot: bounded connect but no
+/// channel-wide request bound, so each call keeps its own `grpc-timeout`
+/// (`fetch_streamed_network_snapshot` sets 6 h; the display projection read
+/// on the same client sets 60 s).
+async fn connect_cluster_stream_client(
+    addr: String,
+) -> Result<DistributedNeuromorphicClient<tonic::transport::Channel>, String> {
+    connect_cluster_endpoint(cluster_grpc_endpoint(&addr, None)?).await
 }
 
 async fn fetch_streamed_network_snapshot(
@@ -7498,7 +7555,7 @@ async fn snapshot(
 
     let mut last_error = String::from("no candidate target attempted");
     for target_addr in target_addrs {
-        let mut client = match connect_cluster_client(target_addr.clone()).await {
+        let mut client = match connect_cluster_stream_client(target_addr.clone()).await {
             Ok(client) => client,
             Err(e) => {
                 last_error = format!("connect failed via {}: {}", target_addr, e);
@@ -8844,7 +8901,7 @@ async fn export(
     let mut snapshot_json: Option<String> = None;
     let mut last_error = String::from("no candidate target attempted");
     for target_addr in target_addrs {
-        let mut client = match connect_cluster_client(target_addr.clone()).await {
+        let mut client = match connect_cluster_stream_client(target_addr.clone()).await {
             Ok(client) => client,
             Err(e) => {
                 last_error = format!("connect failed via {}: {}", target_addr, e);
@@ -9153,7 +9210,7 @@ async fn fetch_network_config(
     target_addr: &str,
     network_id: &str,
 ) -> Result<NetworkConfig, ApiError> {
-    let mut client = connect_cluster_client(target_addr.to_string())
+    let mut client = connect_cluster_stream_client(target_addr.to_string())
         .await
         .map_err(|e| {
             (
@@ -11581,6 +11638,42 @@ mod router_access_tests;
 mod tests {
     use super::*;
     use aarnn_rust::distributed::proto::SpikeIndices;
+
+    /// A peer that accepts TCP but never answers (a hung orchestrator) must
+    /// fail the call within the request bound instead of holding the HTTP
+    /// handler forever.
+    #[tokio::test]
+    async fn cluster_calls_to_a_silent_peer_time_out() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = format!("http://{}", listener.local_addr().unwrap());
+        let silent = tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((socket, _)) = listener.accept().await {
+                held.push(socket);
+            }
+        });
+
+        let started = std::time::Instant::now();
+        let call = async {
+            let endpoint = cluster_grpc_endpoint(&addr, Some(Duration::from_millis(200)))?;
+            let mut client = connect_cluster_endpoint(endpoint).await?;
+            client
+                .get_system_status(authenticated_grpc_request(StatusRequest {}))
+                .await
+                .map(|_| ())
+                .map_err(|status| status.to_string())
+        };
+        let result = tokio::time::timeout(Duration::from_secs(30), call)
+            .await
+            .expect("a silent peer must not hang the cluster client");
+        assert!(result.is_err(), "a silent peer cannot answer");
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "bounded by the connect and request timeouts, took {:?}",
+            started.elapsed()
+        );
+        silent.abort();
+    }
 
     #[test]
     fn central_auth_outage_is_retryable_and_not_reported_as_bad_credentials() {
