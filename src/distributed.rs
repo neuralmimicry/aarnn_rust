@@ -6026,6 +6026,57 @@ struct NetworkWorkerHandles {
     autosave: tokio::task::JoinHandle<()>,
 }
 
+/// Exit status of a node whose network worker panicked (EX_SOFTWARE).
+pub const EXIT_WORKER_PANICKED: i32 = 70;
+
+/// Take out the workers whose task has ended. One that ended normally (its
+/// network was unloaded or replaced, or its output queue closed) is started
+/// again by the supervisor while its network is still hosted. Returns the
+/// first one that panicked, with the panic message.
+///
+/// A panicked worker cannot be resumed: the panic left its network
+/// half-stepped. Meanwhile the node keeps heartbeating, so the orchestrator
+/// never moves the network's layers and the network stalls (7 Dec 2026: the
+/// shared brain on qc02 and qc03, until the nodes were restarted by hand).
+/// The supervisor therefore exits the node; see [`EXIT_WORKER_PANICKED`].
+async fn reap_finished_workers(
+    workers: &mut HashMap<String, NetworkWorkerHandles>,
+) -> Option<(String, String)> {
+    let finished: Vec<String> = workers
+        .iter()
+        .filter(|(_, handles)| handles.worker.is_finished())
+        .map(|(network_id, _)| network_id.clone())
+        .collect();
+    let mut panicked = None;
+    for network_id in finished {
+        let Some(handles) = workers.remove(&network_id) else {
+            continue;
+        };
+        match handles.worker.await {
+            Err(error) if error.is_panic() => {
+                if panicked.is_none() {
+                    panicked = Some((network_id, panic_message(error.into_panic())));
+                }
+            }
+            _ => {
+                let _ = handles.output.await;
+                let _ = handles.autosave.await;
+            }
+        }
+    }
+    panicked
+}
+
+fn panic_message(payload: Box<dyn std::any::Any + Send>) -> String {
+    if let Some(message) = payload.downcast_ref::<&'static str>() {
+        (*message).to_string()
+    } else if let Some(message) = payload.downcast_ref::<String>() {
+        message.clone()
+    } else {
+        "non-string panic payload".to_string()
+    }
+}
+
 #[derive(Clone, Default)]
 struct ManagedNetworkResourceSnapshot {
     network: NetworkResources,
@@ -11247,6 +11298,26 @@ impl DistributedNode {
         loop {
             if *shutdown.borrow() {
                 break;
+            }
+
+            // A panicked worker leaves its network half-stepped and silent
+            // while this node still heartbeats. Exit: the service manager
+            // (systemd Restart=always, a pod's restart policy) starts a fresh
+            // process that rejoins and is given load again, and if it stays
+            // away past PEER_STALE_AFTER the orchestrator fails its networks
+            // over and rebalances. No final snapshot is written, so the
+            // half-stepped state is never persisted.
+            if let Some((network_id, reason)) = reap_finished_workers(&mut workers).await {
+                nm_err!(
+                    "[fatal] Node {} network {} worker panicked ({}); exiting with status {} so \
+                     the network fails over and a fresh node rejoins and is rebalanced",
+                    node_id,
+                    network_id,
+                    reason,
+                    EXIT_WORKER_PANICKED
+                );
+                crate::obs::flush_log();
+                std::process::exit(EXIT_WORKER_PANICKED);
             }
 
             let networks = {
@@ -19831,5 +19902,83 @@ mod fpaa_link_tests {
             vec![r#"[fpaa] network fpaa-test summary {"n":2}"#.to_owned()]
         );
         assert!(!net.runner.has_layer_field_source());
+    }
+}
+
+#[cfg(test)]
+mod worker_supervision_tests {
+    use super::*;
+
+    fn handles(worker: tokio::task::JoinHandle<()>) -> NetworkWorkerHandles {
+        let cfg = NetworkConfig::default();
+        let runner = Runner::new(
+            LIFParams::default(),
+            STDPParams::default(),
+            cfg.clone(),
+            NeuronModel::Lif,
+            Learning::Stdp,
+        );
+        let net = ManagedNetwork::new(
+            "supervision-test".to_owned(),
+            runner,
+            cfg,
+            NeuronModel::Lif,
+            Learning::Stdp,
+            LIFParams::default(),
+            STDPParams::default(),
+        );
+        let sensory_ingress = net.external_sensory_ingress.clone();
+        NetworkWorkerHandles {
+            network: Arc::new(RwLock::new(net)),
+            sensory_ingress,
+            worker,
+            output: tokio::spawn(async {}),
+            autosave: tokio::spawn(async {}),
+        }
+    }
+
+    /// Wait until the workers that are meant to end have ended.
+    async fn settle(workers: &HashMap<String, NetworkWorkerHandles>, ending: &[&str]) {
+        for _ in 0..400 {
+            if ending.iter().all(|id| workers[*id].worker.is_finished()) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        panic!("workers {ending:?} did not end");
+    }
+
+    #[tokio::test]
+    async fn a_panicked_worker_is_reported_and_others_are_left_or_restarted() {
+        let mut workers = HashMap::new();
+        workers.insert(
+            "panicked".to_owned(),
+            handles(tokio::spawn(async {
+                panic!("index out of bounds: the len is 3 but the index is 3")
+            })),
+        );
+        workers.insert("done".to_owned(), handles(tokio::spawn(async {})));
+        workers.insert(
+            "running".to_owned(),
+            handles(tokio::spawn(async {
+                tokio::time::sleep(Duration::from_secs(3600)).await;
+            })),
+        );
+        settle(&workers, &["panicked", "done"]).await;
+
+        let reaped = reap_finished_workers(&mut workers).await;
+        assert_eq!(
+            reaped,
+            Some((
+                "panicked".to_owned(),
+                "index out of bounds: the len is 3 but the index is 3".to_owned()
+            ))
+        );
+        // The normally finished worker is taken out so the supervisor starts
+        // it again; the running one is untouched.
+        assert!(!workers.contains_key("done"));
+        assert!(workers.contains_key("running"));
+        assert_eq!(reap_finished_workers(&mut workers).await, None);
+        workers.remove("running").unwrap().worker.abort();
     }
 }
