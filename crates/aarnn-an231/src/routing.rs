@@ -835,7 +835,8 @@ pub fn adjust_cap(v: f64) -> u8 {
 /// `ot_setFilterLowPass`; with FPAASonar's 40 kHz / gain 1 request at 4 MHz
 /// it reproduces the primary's codes (Cin, Cint, Cout) = (12, 185, 12).
 /// Measured on crowpi2 through [`bilinear_probe`]: magnitude ratios over
-/// Cint, Cin and Cout match this model (see there).
+/// Cint, Cin and Cout match this model (see there), at a 4 MHz CAB clock and
+/// on prescaled clocks of 51.3 kHz-250 Hz with tau from 5 ms to 1.02 s.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BilinearFilter {
     pub cin: u8,
@@ -1538,6 +1539,13 @@ pub fn primary_stream(chips: &[ConfigImage]) -> Result<crate::config::ConfigStre
 /// [`BilinearFilter::magnitude`] (16 comparisons: mean 1.5 %, 8 of 9 Cint
 /// ratios inside the comparator's clock quantisation, the worst 11.5 % at a
 /// 50-clock period). Data: `tests/data/sweeps/bilinear_*`.
+///
+/// On 7 Dec 2026 the same probe ran with the whole chip on prescaled CAB
+/// clocks (51.3 kHz, 10 kHz, 2.5 kHz, 1 kHz, 250 Hz; the oscillator and
+/// comparator slow down with the filter): 35 ratios, including Cout 1-8 at
+/// Cint 255, matched the model with a mean error of 0.32 % (max 2.1 %), and
+/// those with tau 5-100 ms within 0.48 %
+/// (`tests/data/sweeps/bilinear_slow_fpaa0.csv`, docs/an231/routing.md).
 pub fn bilinear_probe(
     base: &ConfigImage,
     filter: BilinearFilter,
@@ -1578,6 +1586,97 @@ pub fn bilinear_probe(
         }
         bq.image().write(&mut out, cab)?;
     }
+    Ok(out)
+}
+
+/// CAB bank B byte that selects the FilterBilinear's input in
+/// [`CabLayout::GainBilinearComparator`] (public values: 08 = CAB1 in
+/// FPAASonar FPAA1-2/4-5 with the layout in CAB4, 20 = CAB4 in FPAA3 with it
+/// in CAB1). On crowpi2 (7 Dec 2026), in FPAA1's placement, 08 carries
+/// CAB1's PeriodicWave (LUT) output into the filter, and the unseen value 10
+/// sends the LUT to CAB4's comparator without the filter; 00, 01, 02, 04,
+/// 20, 40 and 80 gave no output.
+pub const FILTER_INPUT_BYTE: u8 = 6;
+
+/// A probe for a LUT-driven input into the FilterBilinear, built from
+/// FPAASonar FPAA1 over `base` (Okika `4osc_comp`, whose banks 00-02 keep
+/// every IO cell unused and IO5 a digital output):
+///
+/// - CAB1-4 exactly as FPAA1: CAB1 = GainWaveComparator (GainInv,
+///   PeriodicWave playing the LUT on Clock2, comparator), CAB2-3 = band
+///   passes, CAB4 = GainBilinearComparator whose filter reads CAB1 (B6 = 08)
+///   and whose comparator reads CAB3;
+/// - FPAA1's LUT (banks 10-17: two 40 kHz periods at 2 MHz, then silence)
+///   and its bank 01 bytes except the IO5 selectors (the LUT counter and
+///   IO input select);
+/// - bank 00 byte 8 (clock power-ups) from FPAA1 (1D), so Clock2 runs;
+/// - IO5P = comparator 4 (hardware-verified selector), IO5N as `base`;
+/// - CAB4's filter-input byte set to `filter_input`.
+///
+/// Bank 02 stays `base`'s, so no IO cell is an input or an output: the
+/// GainInv in CAB1 has no signal, and anything the comparator sees must
+/// come from the LUT. Every byte is a public design's value at that bank
+/// and byte, except IO5P (A4, checked on hardware on 5 Dec) and
+/// `filter_input` when it is not 08.
+///
+/// On crowpi2 (7 Dec 2026) the LUT played without FPAA1's IO5 trigger, and
+/// with 08 it reached the comparator through the filter and both band
+/// passes once the GainInv threshold was lowered: the pattern followed the
+/// LUT data, and the filter's Cin scaled a LUT sine within 0.9 % of the
+/// model (Cint/Cout ratios up to 6.9 % off at 4 MHz and 17 % on prescaled
+/// clocks). Data: `tests/data/sweeps/lut_filter_*`, docs/an231/routing.md.
+pub fn lut_filter_probe(
+    base: &ConfigImage,
+    sonar_fpaa1: &ConfigImage,
+    filter_input: u8,
+) -> Result<ConfigImage, RoutingError> {
+    if Io5Output::decode(base).is_none() {
+        return Err(RoutingError::Cam(CamError::BadCab(1)));
+    }
+    let lut_cab = CabConfig::identify(&CabImage::read(sonar_fpaa1, 1)?);
+    let lp_cab = CabConfig::identify(&CabImage::read(sonar_fpaa1, 4)?);
+    if lut_cab.map(|c| c.layout) != Some(CabLayout::GainWaveComparator)
+        || lp_cab.map(|c| c.layout) != Some(CabLayout::GainBilinearComparator)
+    {
+        return Err(RoutingError::Cam(CamError::BadCab(4)));
+    }
+    let mut out = base.clone();
+    for bank in 0x03..=0x0Au8 {
+        for i in 0..BANK_BYTES as u8 {
+            match sonar_fpaa1.get(bank, i) {
+                Some(v) => out.set(bank, i, v),
+                None if out.get(bank, i).is_some() => out.set(bank, i, 0),
+                None => Ok(()),
+            }
+            .map_err(CamError::from)?;
+        }
+    }
+    for bank in LUT_FIRST_BANK..LUT_FIRST_BANK + 8 {
+        for i in 0..BANK_BYTES as u8 {
+            if let Some(v) = sonar_fpaa1.get(bank, i) {
+                out.set(bank, i, v).map_err(CamError::from)?;
+            }
+        }
+    }
+    for i in 0..BANK_BYTES as u8 {
+        if (0x01, i) == IO5P_SELECT || (0x01, i) == IO5N_SELECT {
+            continue;
+        }
+        if let Some(v) = sonar_fpaa1.get(0x01, i) {
+            out.set(0x01, i, v).map_err(CamError::from)?;
+        }
+    }
+    if let Some(v) = sonar_fpaa1.get(0x00, CLOCK_POWER_BYTE) {
+        out.set(0x00, CLOCK_POWER_BYTE, v).map_err(CamError::from)?;
+    }
+    let io = Io5Output::decode(base).expect("checked above");
+    Io5Output {
+        p: DigitalSignal::Comparator(4),
+        n: io.n,
+    }
+    .apply(&mut out)?;
+    out.set(cab_bank_a(4)? + 1, FILTER_INPUT_BYTE, filter_input)
+        .map_err(CamError::from)?;
     Ok(out)
 }
 

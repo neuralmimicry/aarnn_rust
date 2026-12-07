@@ -176,13 +176,22 @@ impl Gpio {
         (out, start.elapsed())
     }
 
-    /// `n` words taken `interval` apart (spinning on the clock between
-    /// reads), for signals too slow for back-to-back sampling.
+    /// `n` words taken `interval` apart, for signals too slow for
+    /// back-to-back sampling. A wait longer than [`SPACED_SPIN`] plus 0.1 ms
+    /// sleeps until [`SPACED_SPIN`] before the read is due and spins only
+    /// for the rest, so a burst of seconds (a signal of a few Hz) does not
+    /// hold a core busy and warm the SoC (on 7 Dec a run of spinning bursts
+    /// warmed crowpi2 by 4 C). Shorter intervals spin as before.
     pub fn sample_spaced(&self, n: usize, interval: Duration) -> (Vec<u32>, Duration) {
         let mut out = vec![0u32; n];
         let start = Instant::now();
         for (i, slot) in out.iter_mut().enumerate() {
             let due = start + interval * i as u32;
+            if let Some(wait) = due.checked_duration_since(Instant::now())
+                && wait > SPACED_SPIN + Duration::from_micros(100)
+            {
+                std::thread::sleep(wait - SPACED_SPIN);
+            }
             while Instant::now() < due {
                 std::hint::spin_loop();
             }
@@ -335,6 +344,10 @@ pub struct PikaBoard {
 }
 
 /// Advisory lock shared by every process that opens the board.
+/// How long before a spaced read is due [`Gpio::sample_spaced`] stops
+/// sleeping and spins (covers the scheduler's wake-up latency).
+pub const SPACED_SPIN: Duration = Duration::from_micros(200);
+
 pub const LOCK_PATH: &str = "/run/lock/aarnn-an231-pika.lock";
 
 fn lock_board() -> Result<std::fs::File, PikaError> {

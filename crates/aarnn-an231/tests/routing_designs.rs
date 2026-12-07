@@ -619,3 +619,374 @@ fn phase_c_and_d_stayed_inside_the_safety_limits() {
         assert!(rise <= 3.0, "temperature at {}", r[0]);
     }
 }
+
+/// One FilterBilinear magnitude comparison from the prescaled-clock run.
+struct SlowPoint {
+    clock_hz: f64,
+    filter: BilinearFilter,
+    measured: f64,
+    model: f64,
+    in_quantisation: bool,
+}
+
+/// The 7 Dec 2026 run (`bilinear_slow_fpaa0.csv`): the 5 Dec probe with the
+/// whole chip on one prescaled CAB clock, so the oscillator, band passes and
+/// comparator slow down with the filter, and the filter is compared at a
+/// fixed fraction of its clock. Rows whose frequency is more than 1 % off
+/// their clock's median are dropped (bursts the scheduler interrupted: three
+/// at 51.3 kHz). Returns the comparisons, and per clock (oscillator /
+/// clock, peak / threshold of the Cint 185 reference).
+fn slow_points() -> (Vec<SlowPoint>, Vec<(f64, f64, f64)>) {
+    use aarnn_an231::cam::{PIKA_ACLK_HZ, cab_clock_hz};
+    let rows = csv_rows("bilinear_slow_fpaa0.csv");
+    let mut clocks: Vec<f64> = Vec::new();
+    for r in &rows {
+        let clock: f64 = r[0].parse().unwrap();
+        // The clock column is the decoded prescaler and Clock0 divider.
+        let (sys, c0) = (r[1].parse::<u8>().unwrap(), r[2].parse::<u8>().unwrap());
+        assert!((cab_clock_hz(PIKA_ACLK_HZ, sys, c0) / clock - 1.0).abs() < 1e-6);
+        if !clocks.contains(&clock) {
+            clocks.push(clock);
+        }
+    }
+    let base_a = BilinearFilter {
+        cin: 12,
+        cint: 185,
+        cout: 12,
+    };
+    let base_c = BilinearFilter {
+        cint: 255,
+        ..base_a
+    };
+    let mut points = Vec::new();
+    let mut levels = Vec::new();
+    for clock in clocks {
+        let group: Vec<&Vec<String>> = rows
+            .iter()
+            .filter(|r| r[0].parse::<f64>().unwrap() == clock)
+            .collect();
+        let mut f: Vec<f64> = group.iter().map(|r| r[8].parse().unwrap()).collect();
+        f.sort_by(f64::total_cmp);
+        let f_med = f[f.len() / 2];
+        let kept: Vec<&&Vec<String>> = group
+            .iter()
+            .filter(|r| (r[8].parse::<f64>().unwrap() / f_med - 1.0).abs() <= 0.01)
+            .collect();
+        let duty = |set: &str, fl: BilinearFilter| -> Option<f64> {
+            let d: Vec<f64> = kept
+                .iter()
+                .filter(|r| {
+                    r[3] == set
+                        && r[4] == fl.cin.to_string()
+                        && r[5] == fl.cint.to_string()
+                        && r[6] == fl.cout.to_string()
+                })
+                .map(|r| r[9].parse().unwrap())
+                .collect();
+            (!d.is_empty()).then(|| d.iter().sum::<f64>() / d.len() as f64)
+        };
+        levels.push((clock, f_med / clock, peak(duty("A", base_a).unwrap())));
+        // A: Cint 46/92/255 against 185; C: Cout 1/2/4/8 against 12 at Cint 255.
+        let sets = [
+            (
+                "A",
+                base_a,
+                [46u8, 92, 255]
+                    .map(|cint| BilinearFilter { cint, ..base_a })
+                    .to_vec(),
+            ),
+            (
+                "C",
+                base_c,
+                [1u8, 2, 4, 8]
+                    .map(|cout| BilinearFilter { cout, ..base_c })
+                    .to_vec(),
+            ),
+        ];
+        for (set, base, variants) in sets {
+            let Some(d0) = duty(set, base) else { continue };
+            for v in variants {
+                let Some(dv) = duty(set, v) else { continue };
+                let model = v.magnitude(f_med, clock) / base.magnitude(f_med, clock);
+                // one comparator clock of duty quantisation either way
+                let q = f_med / clock;
+                let lo = peak(dv - q) / peak(d0 + q);
+                let hi = peak(dv + q) / peak(d0 - q);
+                points.push(SlowPoint {
+                    clock_hz: clock,
+                    filter: v,
+                    measured: peak(dv) / peak(d0),
+                    model,
+                    in_quantisation: lo.min(hi) <= model && model <= lo.max(hi),
+                });
+            }
+        }
+    }
+    (points, levels)
+}
+
+#[test]
+fn bilinear_filter_holds_at_synaptic_clocks() {
+    let (points, levels) = slow_points();
+    let err = |p: &SlowPoint| (p.measured / p.model - 1.0).abs();
+    for p in &points {
+        assert!(
+            p.in_quantisation,
+            "{} Hz, {:?}: {} vs {}",
+            p.clock_hz, p.filter, p.measured, p.model
+        );
+    }
+    // The prescaled clocks: 51.3 kHz, 10 kHz, 2.5 kHz, 1 kHz, 250 Hz.
+    let slow: Vec<&SlowPoint> = points.iter().filter(|p| p.clock_hz < 1e6).collect();
+    assert_eq!(slow.len(), 35);
+    let mean = slow.iter().map(|p| err(p)).sum::<f64>() / slow.len() as f64;
+    let max = slow.iter().map(|p| err(p)).fold(0.0, f64::max);
+    assert!(mean < 0.004, "mean {mean}");
+    assert!(max < 0.022, "max {max}");
+    // Synaptic time constants (5-100 ms): 14 comparisons, all within 0.5 %.
+    let tau_ms = |p: &SlowPoint| p.filter.tau_s(p.clock_hz) * 1e3;
+    let synaptic: Vec<&&SlowPoint> = slow
+        .iter()
+        .filter(|p| (5.0..=100.0).contains(&tau_ms(p)))
+        .collect();
+    assert_eq!(synaptic.len(), 14);
+    assert!(synaptic.iter().all(|p| err(p) < 0.005));
+    // Beyond, towards homeostatic leaks: 102-1022 ms (Cout 1-8 at 250 Hz, 1-2
+    // at 1 kHz, 1 at 2.5 kHz).
+    let long: Vec<&&SlowPoint> = slow.iter().filter(|p| tau_ms(p) > 100.0).collect();
+    assert_eq!(long.len(), 7);
+    assert!(long.iter().all(|p| err(p) < 0.005));
+    assert!(long.iter().any(|p| tau_ms(p) > 1000.0));
+    // The oscillator (a switched-capacitor circuit on the same clock) ran at
+    // the same fraction of every clock, so the prescaled clocks are what the
+    // decoded divider codes say; and the chain's absolute level (the Cint
+    // 185 reference's peak / threshold) stayed within 0.6 % from 4 MHz-equal
+    // ratios down to 250 Hz, so no leak shows over clock periods up to 4 ms.
+    let (_, r0, _) = levels[0];
+    let (_, _, l0) = levels[1];
+    for (clock, ratio, level) in &levels {
+        assert!((ratio / r0 - 1.0).abs() < 0.0015, "{clock} Hz: {ratio}");
+        if *clock < 1e6 {
+            assert!((level / l0 - 1.0).abs() < 0.007, "{clock} Hz: {level}");
+        }
+    }
+}
+
+#[test]
+fn slow_tau_run_stopped_at_its_temperature_limit() {
+    // Every logged step of the 7 Dec run: pins high, no throttling. The SoC
+    // warmed by up to 3.9 C under the measurement's busy-wait sampling and
+    // the run stopped (and the board was restored) at the first reading
+    // over the 4 C guard.
+    let rows = csv_rows("slow_tau_steps_fpaa0.csv");
+    assert!(rows.len() > 190);
+    for (i, r) in rows.iter().enumerate() {
+        assert_eq!(r[4], "0x0", "throttled at {}", r[0]);
+        assert_eq!(r[5], "true", "pins at {}", r[0]);
+        let rise: f64 = r[2].parse::<f64>().unwrap() - r[3].parse::<f64>().unwrap();
+        assert!(
+            rise <= 4.0 || i == rows.len() - 1,
+            "temperature at {}",
+            r[0]
+        );
+    }
+}
+
+#[test]
+fn lut_filter_probe_is_built_from_public_bytes_only() {
+    use aarnn_an231::routing::{FILTER_INPUT_BYTE, IO5P_SELECT, lut_filter_probe};
+    let comp = chips("okika_4osc_comp.ahf").remove(0);
+    let sonar1 = chips("okika_sonar_fpaa1.ahf").remove(0);
+    let probe = lut_filter_probe(&comp, &sonar1, 0x08).unwrap();
+    // CAB1-4 and the LUT are FPAA1's, IO cells stay 4osc_comp's (none used).
+    for bank in (0x03..=0x0Au8).chain(0x10..=0x17) {
+        for byte in 0..32u8 {
+            assert_eq!(
+                probe.get(bank, byte).filter(|v| *v != 0),
+                sonar1.get(bank, byte).filter(|v| *v != 0),
+                "bank {bank:02X} byte {byte}"
+            );
+        }
+    }
+    for byte in 0..32u8 {
+        assert_eq!(probe.get(0x02, byte), comp.get(0x02, byte));
+    }
+    // Every byte is a public design's value at that bank and byte, except the
+    // IO5P selector (A4: comparator 4, checked on hardware on 5 Dec).
+    let all = all_chips();
+    for (bank, byte, _, new) in comp.changes(&probe) {
+        let v = new.unwrap();
+        if (bank, byte) == IO5P_SELECT {
+            assert_eq!(v, 0xA4);
+            continue;
+        }
+        assert!(
+            v == 0 || all.iter().any(|(_, c)| c.get(bank, byte) == Some(v)),
+            "bank {bank:02X} byte {byte} = {v:02X}"
+        );
+    }
+    // The filter input is the only other byte a probe changes.
+    let p10 = lut_filter_probe(&comp, &sonar1, 0x10).unwrap();
+    let diff = probe.changes(&p10);
+    assert_eq!(diff.len(), 1);
+    assert_eq!((diff[0].0, diff[0].1), (0x0A, FILTER_INPUT_BYTE));
+    // A base without a digital IO5 is refused.
+    assert!(lut_filter_probe(&chips("okika_4osc.ahf")[0], &sonar1, 0x08).is_err());
+}
+
+#[test]
+fn the_lut_reaches_the_filter_through_fpaa1s_own_input() {
+    // 7 Dec 2026: a continuous LUT sine (five periods per 256 samples, 39.06
+    // kHz on the 2 MHz LUT clock) through B6 = 08 at 4 MHz; one-value sweeps
+    // of the filter capacitors, as on 5 Dec with the oscillator.
+    let rows = csv_rows("lut_filter_sine_fpaa0.csv");
+    let duty = |b: &str, v: &str| {
+        let d: Vec<f64> = rows
+            .iter()
+            .filter(|x| x[0] == b && x[1] == v)
+            .map(|x| x[4].parse().unwrap())
+            .collect();
+        d.iter().sum::<f64>() / d.len() as f64
+    };
+    let f = 2e6 * 5.0 / 256.0;
+    let base = BilinearFilter {
+        cin: 12,
+        cint: 185,
+        cout: 12,
+    };
+    let ratio = |byte: &str, v: u8| {
+        let fl = match byte {
+            "5" => BilinearFilter { cint: v, ..base },
+            "7" => BilinearFilter { cin: v, ..base },
+            _ => BilinearFilter { cout: v, ..base },
+        };
+        let base_code = if byte == "5" { "185" } else { "12" };
+        (
+            peak(duty(byte, &v.to_string())) / peak(duty(byte, base_code)),
+            fl.magnitude(f, 4e6) / base.magnitude(f, 4e6),
+        )
+    };
+    // The gain (Cin) follows the model within 1 %: the LUT passes through
+    // the filter's input capacitor.
+    for v in [10u8, 14, 18] {
+        let (m, model) = ratio("7", v);
+        assert!((m / model - 1.0).abs() < 0.01, "Cin {v}: {m} vs {model}");
+    }
+    // Cint and Cout move it the model's way, but by up to 7 % less or more.
+    let mut errs = Vec::new();
+    for (byte, codes) in [("5", &[46u8, 92, 255][..]), ("6", &[8u8, 10, 14, 18][..])] {
+        for &v in codes {
+            let (m, model) = ratio(byte, v);
+            assert_eq!(m > 1.0, model > 1.0, "byte {byte} = {v}");
+            errs.push((m / model - 1.0).abs());
+        }
+    }
+    let max = errs.iter().cloned().fold(0.0, f64::max);
+    assert!(max > 0.05 && max < 0.07, "{max}");
+    // On prescaled clocks (51.3 kHz, 10 kHz) the same LUT path deviates more:
+    // the Cint ratios fall short of the model by 10-17 %.
+    let slow = csv_rows("lut_filter_sine_slow_fpaa0.csv");
+    for clock in ["51282.051", "10000.000"] {
+        let d = |set: &str, cint: &str, cout: &str| {
+            let v: Vec<f64> = slow
+                .iter()
+                .filter(|r| r[0] == clock && r[3] == set && r[5] == cint && r[6] == cout)
+                .map(|r| r[9].parse().unwrap())
+                .collect();
+            v.iter().sum::<f64>() / v.len() as f64
+        };
+        let r46 = peak(d("A", "46", "12")) / peak(d("A", "185", "12"));
+        let model46 = BilinearFilter { cint: 46, ..base }.magnitude(0.0098, 1.0)
+            / base.magnitude(0.0098, 1.0);
+        assert!(r46 > 1.05 && r46 / model46 < 0.9, "{clock}: {r46}");
+        let r1 = peak(d("C", "255", "1")) / peak(d("C", "255", "12"));
+        assert!(r1 > 1.2 && r1 < 1.4, "{clock}: {r1}");
+    }
+}
+
+#[test]
+fn lut_patterns_reach_the_comparator() {
+    // Every comparator trace of the 7 Dec run, summarised: the high fraction,
+    // how strongly it is locked to the 256-sample LUT period, and bursts.
+    let rows = csv_rows("lut_filter_probe_fpaa0.csv");
+    let get = |name: &str| rows.iter().find(|r| r[0] == name).unwrap();
+    let f = |r: &Vec<String>, i: usize| r[i].parse::<f64>().unwrap();
+    // B6 = 08 (FPAA1's): at a low threshold the comparator follows the LUT
+    // through the filter and both band passes: two periods, one, a step, and
+    // nothing for a silent LUT.
+    for lut in ["two", "one", "step"] {
+        let r = get(&format!("b608w_{lut}"));
+        assert!(f(r, 10) > 0.1 && f(r, 11) > 0.3, "{lut}");
+    }
+    assert!(f(get("b608w_none"), 10) < 0.01);
+    assert!(f(get("b608w_two"), 12) > f(get("b608w_one"), 12) + 0.5);
+    // At FPAA1's threshold (GainInv Cin 99) that path stays below it; of the
+    // single-bit B6 values only 10 gives an output there.
+    for b6 in ["0x00", "0x01", "0x02", "0x04", "0x20", "0x40", "0x80"] {
+        assert_eq!(f(get(&format!("b6_{b6}")), 10), 0.0, "{b6}");
+    }
+    assert!(f(get("b6_0x10"), 11) > 0.4);
+    // B6 = 10 brings the LUT to the comparator without the filter: a step is
+    // a 63.5 us burst (half the LUT period) whatever the filter's capacitors,
+    // tau 1-64 us, and whichever comparator input (B29) is selected.
+    for r in rows.iter().filter(|r| r[3] == "10" && r[5] == "step") {
+        let len = f(r, 13);
+        assert!((62.0..=82.0).contains(&len), "{}: {len}", r[0]);
+    }
+    let lens: Vec<f64> = rows
+        .iter()
+        .filter(|r| r[3] == "10" && r[5] == "step" && r[4] == "1A")
+        .map(|r| f(r, 13))
+        .collect();
+    assert!(lens.iter().all(|l| (63.0..=65.0).contains(l)));
+    // B29 = 1B with B6 = 08: a DC-coupled node after the filter, locked to the
+    // LUT, whose time above threshold grows with the filter's tau, the same
+    // at 4 MHz and on a 10 kHz clock (tau 0.43-25.6 ms there).
+    let order = ["cint46", "cint92", "cint185", "cint255", "c8", "c4", "c2"];
+    let fast: Vec<f64> = order
+        .iter()
+        .map(|n| (f(get(&format!("be_{n}_r1")), 10) + f(get(&format!("be_{n}_r2")), 10)) / 2.0)
+        .collect();
+    let slow: Vec<f64> = order
+        .iter()
+        .map(|n| f(get(&format!("bf_{n}")), 10))
+        .collect();
+    for i in 1..order.len() {
+        assert!(fast[i] > fast[i - 1] - 0.005, "{}", order[i]);
+        assert!(slow[i] > slow[i - 1] - 0.005, "{}", order[i]);
+    }
+    for (a, b) in fast.iter().zip(&slow) {
+        assert!((a - b).abs() < 0.015, "{a} vs {b}");
+    }
+    assert!(fast[6] - fast[0] > 0.2);
+    assert_eq!(
+        f(get("bf_c1"), 10),
+        1.0,
+        "tau 25.6 ms: the output never falls back"
+    );
+}
+
+#[test]
+fn spike_input_run_stayed_inside_the_safety_limits() {
+    let rows = csv_rows("spike_input_steps_fpaa0.csv");
+    assert!(rows.len() > 1000);
+    for r in &rows {
+        assert_eq!(r[4], "0x0", "throttled at {}", r[0]);
+        assert_eq!(r[5], "true", "pins at {}", r[0]);
+        let rise: f64 = r[2].parse::<f64>().unwrap() - r[3].parse::<f64>().unwrap();
+        assert!(rise <= 4.0, "temperature at {}", r[0]);
+    }
+    // The sleeping spaced sampler read a 4.9 Hz oscillator as the spinning
+    // one did, at under a third of a core, without warming the SoC.
+    let s = csv_rows("spaced_sampler_check_fpaa0.csv");
+    for r in s.iter().filter(|r| r[1] == "4.9") {
+        assert_eq!(r[3], "4.913");
+        let cpu: f64 = r[5].parse().unwrap();
+        let warm: f64 = r[8].parse::<f64>().unwrap() - r[7].parse::<f64>().unwrap();
+        if r[2] == "new" {
+            assert!(cpu < 35.0 && warm <= 0.0, "{r:?}");
+        } else {
+            assert!(cpu > 90.0 && warm > 1.0, "{r:?}");
+        }
+    }
+}

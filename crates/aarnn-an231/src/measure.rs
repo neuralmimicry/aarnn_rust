@@ -118,9 +118,65 @@ pub fn estimate(
         .collect()
 }
 
+/// Duty over whole periods: the high fraction of the samples between the
+/// first and the last debounced rising edge, so a burst that ends part way
+/// through a period does not bias it (a spaced burst of a slow signal holds
+/// only a few tens of periods). Returns (duty, periods), or None with fewer
+/// than two rising edges.
+pub fn whole_period_duty(samples: &[u32], pin: u8, debounce: usize) -> Option<(f64, usize)> {
+    let debounce = debounce.max(1);
+    let mask = 1u32 << pin;
+    let mut stable = samples.first().map(|w| w & mask != 0)?;
+    let mut candidate = stable;
+    let mut run = 0usize;
+    let mut rises = Vec::new();
+    for (i, word) in samples.iter().enumerate() {
+        let level = word & mask != 0;
+        if level == candidate {
+            run += 1;
+        } else {
+            candidate = level;
+            run = 1;
+        }
+        if candidate != stable && run >= debounce {
+            stable = candidate;
+            if stable {
+                // The edge itself, not where the debounce accepted it.
+                rises.push(i + 1 - debounce);
+            }
+        }
+    }
+    let (&first, &last) = (rises.first()?, rises.last()?);
+    if last <= first {
+        return None;
+    }
+    let highs = samples[first..last]
+        .iter()
+        .filter(|w| *w & mask != 0)
+        .count();
+    Some((highs as f64 / (last - first) as f64, rises.len() - 1))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn whole_period_duty_ignores_the_partial_period() {
+        // Period 100 samples, high 30 of them, then 60 extra high samples at
+        // the end (a burst stopping mid-period): the plain high fraction is
+        // biased, the whole-period duty is not.
+        let mut samples: Vec<u32> = (0..1000)
+            .map(|i| if i % 100 >= 70 { 1 << 16 } else { 0 })
+            .collect();
+        samples.extend(std::iter::repeat_n(1 << 16, 60));
+        let plain = estimate(&samples, 1.0, &[16], 3)[0].high_fraction;
+        let (duty, periods) = whole_period_duty(&samples, 16, 3).unwrap();
+        assert!((plain - 0.30).abs() > 0.02, "{plain}");
+        assert!((duty - 0.30).abs() < 1e-9, "{duty}");
+        assert_eq!(periods, 9);
+        assert!(whole_period_duty(&[0u32; 500], 16, 3).is_none());
+    }
 
     #[test]
     fn square_wave_frequency_is_recovered() {
