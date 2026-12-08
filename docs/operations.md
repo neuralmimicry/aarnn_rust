@@ -92,6 +92,67 @@ NM_LOG_DISK_STOP_FREE_BYTES=268435456 \
 target/debug/aarnn_rust --ui
 ```
 
+## Step cost: dense passes and slow maintenance
+
+`Runner::step` touches every dense weight matrix in a few places: long-term
+plasticity, the rate homeostat (every 10 ms), row-sum synaptic scaling, the
+Dale pass and the connection-presence counters. They are scheduled as follows.
+
+- **Layer ownership.** A layer shard (`layer_range` set by the distributed
+  worker) learns, scales, enforces Dale and counts presence only in matrices
+  whose rows are cells it computes: `w_in` and the recurrent and backward
+  matrices of layer `l` belong to `l`, forward matrix `l` to `l + 1`, `w_out`
+  to the output stage. A warm backup layer is not processed. An unsliced
+  runner (single node, web UI) owns every matrix.
+- **Row parallelism.** Every dense pass runs one matrix row at a time on the
+  Rayon pool when the matrix has at least `NM_SIM_PAR_MATRIX_COLD`/`_HOT`
+  cells. A row is always processed by the same sequential code, so results do
+  not depend on thread count or scheduling.
+- **Slow maintenance.** Synaptic scaling and the Dale pass are slow homeostatic
+  processes. They run every `NM_SLOW_MAINTENANCE_INTERVAL_MS` of simulated time
+  (default 5 ms; 5 steps at `dt` = 1 ms) as the closed form of that many
+  per-step passes, so their effect per second is unchanged: scaling multiplies
+  each row by the product of the per-step factors (a row that grows into the
+  `w_max` cap is scaled step by step), and a Dale blend with strictness at
+  least 0.5 (every shipped profile) is complete after one pass. Scaling on the
+  shipped profiles has a ~50 ms time constant; longer intervals are cheaper
+  but measurably change rates (on a 1200-cell test network the low-rate layer
+  fired ~18 % faster at 10 ms and ~43 % faster at 20 ms; 5 ms stayed within
+  run-to-run spread).
+  Learning and the rate homeostat stay on their own per-step cadences. A value
+  at or below `dt` restores the per-step schedule exactly; signed plasticity
+  bounds (`w_min < 0`) always use it.
+- **Dale at the point of change.** Between passes only sign-preserving rules
+  change weights. Synapses written by structural rules get Dale's principle
+  where they are written (the I/O and L2/3 to L4 floors) or in a Dale pass at
+  the end of the step (growth, pruning, morphology results, resizes), so no
+  step reads a wrong-signed synapse.
+- **Connection presence** is credited lazily per row and stays exact: at the
+  end of a step that changed structure, for the rows a floor or a maintenance
+  pass changed, and in full every 100 ms. Snapshots and the long-term
+  connection count include the pending steps.
+
+| Variable | Default | Meaning |
+| --- | ---: | --- |
+| `NM_SLOW_MAINTENANCE_INTERVAL_MS` | `5` | Simulated ms between synaptic-scaling/Dale passes. `0` (or anything at or below `dt`) runs them every step exactly as before. |
+| `NM_SIM_PAR_MATRIX_COLD` / `NM_SIM_PAR_MATRIX_HOT` | `65536` / `4096` | Smallest matrix (rows x cols) that runs its dense passes on Rayon. |
+| `NM_SIM_PAR_MAX_WORKERS`, `RAYON_NUM_THREADS` | all cores | Rayon parallelism of the step. |
+| `NM_METRICS_REPORT_INTERVAL_MS` | `2000` | Window of the `[METRICS REPORT]` phase timings. |
+
+`Runner::step/*` metrics break the step down by phase
+(`learning`, `rate_homeostasis`, `weight_maintenance`, `structural_dale`,
+`connection_presence`, `connection_presence_rows`, `structure_barrier`), and
+the `structure_changed/*` counters say which structural rule forced an
+end-of-step pass. To profile a snapshot offline:
+
+```bash
+cargo run --release --features growth3d,morpho --example runner_step_bench -- \
+  --snapshot latest.snapshot.json --steps 200 --warmup 3 --state-out state.json
+```
+
+Two runs with the same arguments print the same `digest`; `--check-dale`
+records the largest number of Dale violations seen after any step.
+
 ## Large networks: preload, load commands and launch health
 
 Connectome-scale networks (the 20,048-neuron FAFB fly: a 693 MB compact or

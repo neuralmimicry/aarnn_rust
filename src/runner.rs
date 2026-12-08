@@ -37,14 +37,14 @@ use crate::aarnn::dynamics::{
 use crate::aarnn::dynamics::{
     SpatialPoint3, apply_local_gap_junction_coupling, volume_transmission_factors_for_layer,
 };
-#[cfg(feature = "growth3d")]
-use crate::aarnn::plasticity::enforce_dale_matrix_cols_with_mask as dale_enforce_cols_with_mask;
+use crate::aarnn::maintenance::{
+    PRESENCE_EPSILON, PlasticityTerms, PresenceTrack, RowDale, RowParallelism, RowScaling,
+    apply_matrix_plasticity, dale_strictness_over, enforce_dale_cols_with_mask_par,
+    homeostatic_scale_rows_tracked_par, slow_maintenance_rows,
+};
 use crate::aarnn::plasticity::{
-    PlasticityRule, RateHomeostat, ShortTermPlasticityParams, WeightProposal,
-    apply_budgeted_synaptic_scaling_rows,
-    apply_synaptic_scaling_matrix_rows as scale_synaptic_rows, apply_weight_delta,
-    commit_weight_proposals, enforce_dale_matrix_cols as dale_enforce_cols,
-    homeostatic_scale_rows_tracked, is_inhibitory_presyn as inferred_inhibitory_presyn,
+    PlasticityRule, RateHomeostat, ShortTermPlasticityParams, WeightProposal, apply_weight_delta,
+    commit_weight_proposals, is_inhibitory_presyn as inferred_inhibitory_presyn,
     should_release as should_release_ref, stp_update_slice as stp_update_slice_ref,
     triplet_eta_scale, weight_delta,
 };
@@ -94,7 +94,6 @@ use std::io::{Cursor, Read, Seek, SeekFrom};
 use std::ptr;
 #[cfg(feature = "opencl")]
 use std::sync::Arc;
-#[cfg(any(feature = "parallel", all(feature = "morpho", feature = "growth3d")))]
 use std::sync::OnceLock;
 #[cfg(all(feature = "morpho", feature = "growth3d"))]
 use std::sync::mpsc::{self, Receiver, TryRecvError};
@@ -837,6 +836,134 @@ fn decode_snapshot_metadata_from_reader<R: Read>(reader: R) -> anyhow::Result<Sn
             .collect(),
         output_rows: raw.w_out.rows,
     })
+}
+
+/// Where one released synapse sits: its presynaptic axon segment and its
+/// postsynaptic dendrite branch. Layer `-1` is sensory and `num_layers` (the
+/// network's hidden-layer count) is the output layer.
+struct ReleasedSynapseSites {
+    pre_layer: isize,
+    pre_id: usize,
+    axon_seg: Option<usize>,
+    post_layer: isize,
+    post_id: usize,
+    dend_seg: Option<usize>,
+}
+
+/// Raise the stimuli of a released synapse's axon segment and dendrite
+/// branch by `boost`, capped at 1 (activity-dependent stabilisation).
+/// Indices that do not exist are skipped. Returns `false` when a hidden
+/// layer the network has is missing from the morphology (the two disagree
+/// about the layer count): that side is skipped instead of panicking, which
+/// on 7 Dec 2026 killed the shared brain's workers on two nodes.
+fn boost_released_synapse_segments(
+    morph: &mut Morphology,
+    num_layers: usize,
+    sites: &ReleasedSynapseSites,
+    boost: f32,
+) -> bool {
+    let bump = |v: &mut f32| *v = (*v + boost).min(1.0);
+    let hidden =
+        |layer: isize| (layer >= 0 && (layer as usize) < num_layers).then_some(layer as usize);
+    let mut consistent = true;
+    if let Some(asi) = sites.axon_seg {
+        let axon = if sites.pre_layer == -1 {
+            morph.sensory_axons.get_mut(sites.pre_id)
+        } else if sites.pre_layer == num_layers as isize {
+            morph.output_axons.get_mut(sites.pre_id)
+        } else if let Some(pl) = hidden(sites.pre_layer) {
+            match morph.axons.get_mut(pl) {
+                Some(layer) => layer.get_mut(sites.pre_id),
+                None => {
+                    consistent = false;
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        if let Some(seg) = axon.and_then(|a| a.segments.get_mut(asi)) {
+            bump(&mut seg.stimuli);
+        }
+    }
+    if let Some(dsi) = sites.dend_seg {
+        let dendrite = if sites.post_layer == -1 {
+            morph.sensory_dendrites.get_mut(sites.post_id)
+        } else if sites.post_layer == num_layers as isize {
+            morph.output_dendrites.get_mut(sites.post_id)
+        } else if let Some(pl) = hidden(sites.post_layer) {
+            match morph.dendrites.get_mut(pl) {
+                Some(layer) => layer.get_mut(sites.post_id),
+                None => {
+                    consistent = false;
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        if let Some(branch) = dendrite.and_then(|d| d.tree.branches.get_mut(dsi)) {
+            bump(&mut branch.stimuli);
+        }
+    }
+    consistent
+}
+
+#[cfg(test)]
+mod released_synapse_boost_tests {
+    use super::*;
+
+    fn sites(pre_layer: isize, post_layer: isize) -> ReleasedSynapseSites {
+        ReleasedSynapseSites {
+            pre_layer,
+            pre_id: 0,
+            axon_seg: Some(0),
+            post_layer,
+            post_id: 0,
+            dend_seg: Some(0),
+        }
+    }
+
+    #[test]
+    fn a_layer_the_morphology_lacks_is_skipped_not_a_panic() {
+        // The network has 4 hidden layers; the morphology has 3 (qc02 and
+        // qc03, 7 Dec 2026: index out of bounds, the len is 3 but the index is 3).
+        let mut morph = Morphology::default();
+        morph.axons = vec![Vec::new(); 3];
+        morph.dendrites = vec![Vec::new(); 3];
+        assert!(!boost_released_synapse_segments(
+            &mut morph,
+            4,
+            &sites(3, 0),
+            0.05
+        ));
+        assert!(!boost_released_synapse_segments(
+            &mut morph,
+            4,
+            &sites(0, 3),
+            0.05
+        ));
+        // Layers that exist, sensory and output: consistent (nothing to boost
+        // in empty layers, and no panic on missing neurons or segments).
+        assert!(boost_released_synapse_segments(
+            &mut morph,
+            3,
+            &sites(2, 3),
+            0.05
+        ));
+        assert!(boost_released_synapse_segments(
+            &mut morph,
+            3,
+            &sites(-1, -1),
+            0.05
+        ));
+        assert!(boost_released_synapse_segments(
+            &mut morph,
+            3,
+            &sites(1, 0),
+            0.05
+        ));
+    }
 }
 
 #[cfg(test)]
@@ -1809,6 +1936,8 @@ pub struct Runner {
     layer_field_source: Option<Box<dyn LayerFieldSource>>,
     /// Events from the source that failed validation or application.
     layer_field_rejections: u64,
+    /// A morphology/network layer-count mismatch was logged (once per runner).
+    morph_layer_mismatch_warned: bool,
     pub perceptual_field_drive: f64,
     /// Mean sensory prediction error from the most recently admitted input.
     /// It is an explicit causal input to the next neuromodulator field event.
@@ -1838,6 +1967,10 @@ pub struct Runner {
     delay_cache_n_s: usize,
     #[cfg(feature = "growth3d")]
     delay_cache_dirty: bool,
+    /// Largest topology distance used for the delay history length, with
+    /// the digest of the positions it was computed from.
+    #[cfg(feature = "growth3d")]
+    delay_max_dist_cache: Option<(u64, f32)>,
 
     // Morphology-driven routing caches (built only when morpho+growth3d)
     #[cfg(all(feature = "morpho", feature = "growth3d"))]
@@ -1996,6 +2129,9 @@ pub struct Runner {
     /// Range of layers assigned to this runner in a distributed setup.
     /// If None, it handles all layers.
     pub layer_range: Option<std::ops::Range<usize>>,
+    /// Cadence and bookkeeping of the amortised slow maintenance passes
+    /// (synaptic scaling, Dale, connection presence); see [`SlowMaintenance`].
+    slow_maintenance: SlowMaintenance,
 
     #[cfg(feature = "opencl")]
     pub cl: Option<Arc<OpenCLManager>>,
@@ -2153,6 +2289,194 @@ pub enum FieldApplicationError {
     UnsupportedScope(FieldScope),
     #[error("field layer {0} is outside the runner's hidden topology")]
     InvalidLayer(u32),
+}
+
+/// Presynaptic polarity (`true` = inhibitory) of every column of every
+/// weight matrix, with the Dale pass's strictness and magnitude bound.
+#[derive(Clone, Debug)]
+struct DaleColumnMasks {
+    strictness: f64,
+    max_abs_w: f64,
+    w_in: Vec<bool>,
+    fwd: Vec<Vec<bool>>,
+    bwd: Vec<Vec<bool>>,
+    rec: Vec<Vec<bool>>,
+    out: Vec<bool>,
+}
+
+/// One of the runner's dense weight matrices.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+enum WeightMatrix {
+    In,
+    Fwd(usize),
+    Bwd(usize),
+    Rec(usize),
+    Out,
+}
+
+/// Weight matrices whose rows (synapses onto cells) this runner computes;
+/// see `Runner::owned_weight_matrices`.
+#[derive(Clone, Debug)]
+struct OwnedWeightMatrices {
+    w_in: bool,
+    fwd: Vec<bool>,
+    bwd: Vec<bool>,
+    rec: Vec<bool>,
+    out: bool,
+}
+
+impl OwnedWeightMatrices {
+    fn contains(&self, m: WeightMatrix) -> bool {
+        match m {
+            WeightMatrix::In => self.w_in,
+            WeightMatrix::Fwd(l) => self.fwd.get(l).copied().unwrap_or(false),
+            WeightMatrix::Bwd(l) => self.bwd.get(l).copied().unwrap_or(false),
+            WeightMatrix::Rec(l) => self.rec.get(l).copied().unwrap_or(false),
+            WeightMatrix::Out => self.out,
+        }
+    }
+}
+
+/// Default interval between slow maintenance passes (synaptic scaling and
+/// the Dale pass), in ms of simulated time; `NM_SLOW_MAINTENANCE_INTERVAL_MS`
+/// overrides it, and a value at or below the step (`dt`) restores the
+/// per-step schedule.
+///
+/// Row-sum scaling on the shipped profiles has a time constant of about
+/// 50 ms (strength 0.02 per 1 ms step). On a 1200-cell network with the
+/// shared brain's settings, 3 s runs at 5 ms stayed within the run-to-run
+/// spread of the per-step schedule (layer rates +7 %, weights -1 %); 10 ms
+/// and 20 ms raised the rate of the low-rate layer by about 18 % and 43 %.
+pub const SLOW_MAINTENANCE_INTERVAL_MS_DEFAULT: f64 = 5.0;
+
+/// Simulated ms between full connection-presence flushes under the
+/// amortised schedule (rows that change are flushed at once regardless).
+const PRESENCE_FLUSH_INTERVAL_MS: f64 = 100.0;
+
+fn slow_maintenance_interval_ms_env() -> Option<f64> {
+    static VALUE: OnceLock<Option<f64>> = OnceLock::new();
+    *VALUE.get_or_init(|| {
+        std::env::var("NM_SLOW_MAINTENANCE_INTERVAL_MS")
+            .ok()?
+            .trim()
+            .parse::<f64>()
+            .ok()
+            .filter(|v| v.is_finite() && *v >= 0.0)
+    })
+}
+
+/// Connection-presence counters are credited lazily: `clock` counts the
+/// steps that would have run the per-step presence scan, and each matrix's
+/// [`PresenceTrack`] records, per row, the clock its counters hold. A flush
+/// credits the pending steps; readers add them on the fly.
+#[derive(Clone, Debug, Default)]
+struct PresenceLedger {
+    clock: u64,
+    /// Clock of the last full flush.
+    flushed: u64,
+    /// Tracks were taken from the weights (import, reset or a first flush);
+    /// a matrix without a track afterwards is new.
+    initialised: bool,
+    w_in: Option<PresenceTrack>,
+    fwd: Vec<Option<PresenceTrack>>,
+    bwd: Vec<Option<PresenceTrack>>,
+    rec: Vec<Option<PresenceTrack>>,
+    out: Option<PresenceTrack>,
+}
+
+impl PresenceLedger {
+    fn track(&self, m: WeightMatrix) -> Option<&PresenceTrack> {
+        match m {
+            WeightMatrix::In => self.w_in.as_ref(),
+            WeightMatrix::Fwd(l) => self.fwd.get(l)?.as_ref(),
+            WeightMatrix::Bwd(l) => self.bwd.get(l)?.as_ref(),
+            WeightMatrix::Rec(l) => self.rec.get(l)?.as_ref(),
+            WeightMatrix::Out => self.out.as_ref(),
+        }
+    }
+
+    fn slot(&mut self, m: WeightMatrix) -> &mut Option<PresenceTrack> {
+        let grow = |v: &mut Vec<Option<PresenceTrack>>, l: usize| {
+            if v.len() <= l {
+                v.resize(l + 1, None);
+            }
+        };
+        match m {
+            WeightMatrix::In => &mut self.w_in,
+            WeightMatrix::Fwd(l) => {
+                grow(&mut self.fwd, l);
+                &mut self.fwd[l]
+            }
+            WeightMatrix::Bwd(l) => {
+                grow(&mut self.bwd, l);
+                &mut self.bwd[l]
+            }
+            WeightMatrix::Rec(l) => {
+                grow(&mut self.rec, l);
+                &mut self.rec[l]
+            }
+            WeightMatrix::Out => &mut self.out,
+        }
+    }
+
+    /// Credit the pending steps of `rows` (all rows when `None`) of one
+    /// matrix, creating its track on first use. `credit = false` only
+    /// creates the track.
+    fn flush(
+        &mut self,
+        m: WeightMatrix,
+        weights: &Array2<f64>,
+        counters: &mut Array2<u32>,
+        rows: Option<&[usize]>,
+        credit: bool,
+        parallel: bool,
+    ) {
+        let clock = self.clock;
+        let initialised = self.initialised;
+        let track = self.slot(m).get_or_insert_with(|| {
+            if initialised {
+                // A matrix created since the last flush: every row is new.
+                PresenceTrack::default()
+            } else {
+                PresenceTrack::from_weights(weights, 0)
+            }
+        });
+        if credit {
+            track.flush(weights, counters, clock, rows, parallel);
+        }
+    }
+}
+
+/// Amortised slow homeostatic maintenance.
+///
+/// Row-sum synaptic scaling and the Dale pass are slow homeostatic
+/// processes. They run every `interval` steps
+/// (`NM_SLOW_MAINTENANCE_INTERVAL_MS`, default
+/// [`SLOW_MAINTENANCE_INTERVAL_MS_DEFAULT`]) as the closed form of that many
+/// per-step applications, so their effect per second of simulated time is
+/// unchanged. Between passes the per-step writers (plasticity, the rate
+/// homeostat) keep every synapse's sign and existence (`w_min >= 0`;
+/// signed bounds fall back to the per-step schedule), so nothing a pass
+/// would correct can appear except through a structural change. Any step
+/// that changes structure (growth, pruning, morphology results, I/O
+/// formation, the I/O floor, resizes) runs a Dale pass on the new weights
+/// before the step ends, so a newborn synapse never reaches a step with the
+/// wrong sign, and flushes the presence counters.
+#[derive(Clone, Debug, Default)]
+struct SlowMaintenance {
+    /// Test/probe override of the interval (ms of simulated time).
+    interval_ms_override: Option<f64>,
+    /// Steps since the last scaling/Dale pass.
+    steps_since_pass: u32,
+    /// A structural change since the last end-of-step check.
+    structure_changed: bool,
+    presence: PresenceLedger,
+    /// Rows written by structural rules this step outside a full
+    /// structural change (the I/O and projection floors): their presence
+    /// is flushed at the end of the step.
+    written_rows: Vec<(WeightMatrix, usize)>,
+    /// This step's dense-pass parallelism (set at the start of each step).
+    parallel: RowParallelism,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -4210,31 +4534,14 @@ impl Runner {
         inferred_inhibitory_presyn(pre_idx, inhibitory_fraction, salt)
     }
 
-    fn enforce_dale_matrix_cols(
-        mat: &mut Array2<f64>,
-        inhibitory_fraction: f64,
-        strictness: f64,
-        max_abs_w: f64,
-        salt: u64,
-    ) {
-        dale_enforce_cols(mat, inhibitory_fraction, strictness, max_abs_w, salt);
-    }
-
-    #[cfg(feature = "growth3d")]
-    fn enforce_dale_matrix_cols_with_mask(
-        mat: &mut Array2<f64>,
-        inhibitory_mask: &[bool],
-        strictness: f64,
-        max_abs_w: f64,
-    ) {
-        dale_enforce_cols_with_mask(mat, inhibitory_mask, strictness, max_abs_w);
-    }
-
-    fn enforce_dale_constraints(&mut self) {
+    /// Dale's principle as configured: `(strictness, max |w|, inhibitory
+    /// fraction)`, or `None` when it is off (`aarnn_dale_strictness` 0, or
+    /// no typed cells and no inferred inhibitory fraction).
+    fn dale_settings(&self) -> Option<(f64, f64, f64)> {
         let strictness = self.net.aarnn_dale_strictness.clamp(0.0, 1.0) as f64;
         let inhibitory_fraction = self.net.aarnn_inhibitory_fraction.clamp(0.0, 1.0) as f64;
         if strictness <= 0.0 {
-            return;
+            return None;
         }
         let max_abs_w = self.stdp.w_max.abs().max(self.stdp.w_min.abs()).max(1.0e-6);
 
@@ -4250,244 +4557,537 @@ impl Runner {
         let explicit_hidden_types_available = false;
 
         if !explicit_hidden_types_available && inhibitory_fraction <= 0.0 {
-            return;
+            return None;
         }
+        Some((strictness, max_abs_w, inhibitory_fraction))
+    }
 
+    /// Whether the sensory channels carry explicit types for the Dale pass.
+    fn dale_sensory_typed(&self) -> bool {
         // Sensory columns are transducer channels. When the topology types
         // them explicitly, their polarity comes from those types; the hashed
         // fallback would otherwise invert a fixed fraction of input channels.
         #[cfg(feature = "growth3d")]
-        let sensory_typed = !self.topo.sensory_nodes.is_empty()
-            && self.topo.sensory_nodes.len() == self.w_in.ncols()
-            && self
-                .topo
-                .sensory_nodes
-                .iter()
-                .all(|n| n.type_name.is_some());
-        #[cfg(not(feature = "growth3d"))]
-        let sensory_typed = false;
-        if sensory_typed {
-            #[cfg(feature = "growth3d")]
-            {
-                let mask: Vec<bool> = self
+        {
+            !self.topo.sensory_nodes.is_empty()
+                && self.topo.sensory_nodes.len() == self.w_in.ncols()
+                && self
                     .topo
                     .sensory_nodes
                     .iter()
-                    .map(|n| {
-                        n.type_name
-                            .as_deref()
-                            .is_some_and(Self::is_inhibitory_type_name)
-                    })
-                    .collect();
-                Self::enforce_dale_matrix_cols_with_mask(
-                    &mut self.w_in,
-                    &mask,
-                    strictness,
-                    max_abs_w,
-                );
-            }
-        } else {
-            Self::enforce_dale_matrix_cols(
-                &mut self.w_in,
-                inhibitory_fraction,
-                strictness,
-                max_abs_w,
-                0x1111,
-            );
+                    .all(|n| n.type_name.is_some())
         }
-
-        #[cfg(feature = "growth3d")]
-        {
-            for l in 0..self.w_hh_fwd.len() {
-                let cols = self.w_hh_fwd[l].ncols();
-                let mask: Vec<bool> = (0..cols)
-                    .map(|i| {
-                        if i < self.topo.layers.get(l).map(|v| v.len()).unwrap_or(0)
-                            && self.hidden_type_name(l, i).is_some()
-                        {
-                            self.hidden_is_inhibitory(l, i)
-                        } else {
-                            Self::is_inhibitory_presyn(i, inhibitory_fraction, 0x2200 + l as u64)
-                        }
-                    })
-                    .collect();
-                Self::enforce_dale_matrix_cols_with_mask(
-                    &mut self.w_hh_fwd[l],
-                    &mask,
-                    strictness,
-                    max_abs_w,
-                );
-            }
-            for l in 0..self.w_hh_bwd.len() {
-                let src_l = l + 1;
-                let cols = self.w_hh_bwd[l].ncols();
-                let mask: Vec<bool> = (0..cols)
-                    .map(|i| {
-                        if i < self.topo.layers.get(src_l).map(|v| v.len()).unwrap_or(0)
-                            && self.hidden_type_name(src_l, i).is_some()
-                        {
-                            self.hidden_is_inhibitory(src_l, i)
-                        } else {
-                            Self::is_inhibitory_presyn(i, inhibitory_fraction, 0x3300 + l as u64)
-                        }
-                    })
-                    .collect();
-                Self::enforce_dale_matrix_cols_with_mask(
-                    &mut self.w_hh_bwd[l],
-                    &mask,
-                    strictness,
-                    max_abs_w,
-                );
-            }
-            for l in 0..self.w_hh_rec.len() {
-                let cols = self.w_hh_rec[l].ncols();
-                let mask: Vec<bool> = (0..cols)
-                    .map(|i| {
-                        if i < self.topo.layers.get(l).map(|v| v.len()).unwrap_or(0)
-                            && self.hidden_type_name(l, i).is_some()
-                        {
-                            self.hidden_is_inhibitory(l, i)
-                        } else {
-                            Self::is_inhibitory_presyn(i, inhibitory_fraction, 0x4400 + l as u64)
-                        }
-                    })
-                    .collect();
-                Self::enforce_dale_matrix_cols_with_mask(
-                    &mut self.w_hh_rec[l],
-                    &mask,
-                    strictness,
-                    max_abs_w,
-                );
-            }
-            let (_, out_l) = self.get_io_layers();
-            let out_cols = self.w_out.ncols();
-            let out_mask: Vec<bool> = (0..out_cols)
-                .map(|i| {
-                    if i < self.topo.layers.get(out_l).map(|v| v.len()).unwrap_or(0)
-                        && self.hidden_type_name(out_l, i).is_some()
-                    {
-                        self.hidden_is_inhibitory(out_l, i)
-                    } else {
-                        Self::is_inhibitory_presyn(i, inhibitory_fraction, 0x5500)
-                    }
-                })
-                .collect();
-            Self::enforce_dale_matrix_cols_with_mask(
-                &mut self.w_out,
-                &out_mask,
-                strictness,
-                max_abs_w,
-            );
-        }
-
         #[cfg(not(feature = "growth3d"))]
         {
-            for (l, mat) in self.w_hh_fwd.iter_mut().enumerate() {
-                Self::enforce_dale_matrix_cols(
-                    mat,
-                    inhibitory_fraction,
-                    strictness,
-                    max_abs_w,
-                    0x2200 + l as u64,
-                );
-            }
-            for (l, mat) in self.w_hh_bwd.iter_mut().enumerate() {
-                Self::enforce_dale_matrix_cols(
-                    mat,
-                    inhibitory_fraction,
-                    strictness,
-                    max_abs_w,
-                    0x3300 + l as u64,
-                );
-            }
-            for (l, mat) in self.w_hh_rec.iter_mut().enumerate() {
-                Self::enforce_dale_matrix_cols(
-                    mat,
-                    inhibitory_fraction,
-                    strictness,
-                    max_abs_w,
-                    0x4400 + l as u64,
-                );
-            }
-            Self::enforce_dale_matrix_cols(
-                &mut self.w_out,
-                inhibitory_fraction,
-                strictness,
-                max_abs_w,
-                0x5500,
-            );
+            false
         }
     }
 
-    fn apply_synaptic_scaling_matrix_rows(mat: &mut Array2<f64>, strength: f64, target: f64) {
-        scale_synaptic_rows(mat, strength, target);
+    /// Presynaptic polarity (`true` = inhibitory) of column `col` of matrix
+    /// `m` as the Dale pass enforces it. Typed cells take their polarity
+    /// from their type; untyped columns use the deterministic hashed
+    /// fraction (`is_inhibitory_presyn`) with one salt per matrix.
+    fn dale_column_inhibitory(
+        &self,
+        m: WeightMatrix,
+        col: usize,
+        inhibitory_fraction: f64,
+        sensory_typed: bool,
+        out_l: usize,
+    ) -> bool {
+        let (src, salt) = match m {
+            WeightMatrix::In => {
+                if sensory_typed {
+                    #[cfg(feature = "growth3d")]
+                    return self
+                        .topo
+                        .sensory_nodes
+                        .get(col)
+                        .and_then(|n| n.type_name.as_deref())
+                        .is_some_and(Self::is_inhibitory_type_name);
+                }
+                return Self::is_inhibitory_presyn(col, inhibitory_fraction, 0x1111);
+            }
+            WeightMatrix::Fwd(l) => (l, 0x2200 + l as u64),
+            WeightMatrix::Bwd(l) => (l + 1, 0x3300 + l as u64),
+            WeightMatrix::Rec(l) => (l, 0x4400 + l as u64),
+            WeightMatrix::Out => (out_l, 0x5500),
+        };
+        // Columns of a hidden-to-hidden or output matrix are the cells of
+        // presynaptic layer `src`: typed cells keep their type's polarity.
+        #[cfg(feature = "growth3d")]
+        if col < self.topo.layers.get(src).map(|v| v.len()).unwrap_or(0)
+            && self.hidden_type_name(src, col).is_some()
+        {
+            return self.hidden_is_inhibitory(src, col);
+        }
+        let _ = src;
+        Self::is_inhibitory_presyn(col, inhibitory_fraction, salt)
     }
 
-    fn apply_synaptic_scaling(&mut self) {
+    /// Presynaptic polarity of every column of every weight matrix, as the
+    /// Dale pass enforces it, or `None` when Dale's principle is off.
+    fn dale_column_masks(&self) -> Option<DaleColumnMasks> {
+        let (strictness, max_abs_w, fraction) = self.dale_settings()?;
+        let sensory_typed = self.dale_sensory_typed();
+        let (_, out_l) = self.get_io_layers();
+        let mask = |m: WeightMatrix, cols: usize| -> Vec<bool> {
+            (0..cols)
+                .map(|i| self.dale_column_inhibitory(m, i, fraction, sensory_typed, out_l))
+                .collect()
+        };
+        Some(DaleColumnMasks {
+            strictness,
+            max_abs_w,
+            w_in: mask(WeightMatrix::In, self.w_in.ncols()),
+            fwd: (0..self.w_hh_fwd.len())
+                .map(|l| mask(WeightMatrix::Fwd(l), self.w_hh_fwd[l].ncols()))
+                .collect(),
+            bwd: (0..self.w_hh_bwd.len())
+                .map(|l| mask(WeightMatrix::Bwd(l), self.w_hh_bwd[l].ncols()))
+                .collect(),
+            rec: (0..self.w_hh_rec.len())
+                .map(|l| mask(WeightMatrix::Rec(l), self.w_hh_rec[l].ncols()))
+                .collect(),
+            out: mask(WeightMatrix::Out, self.w_out.ncols()),
+        })
+    }
+
+    /// A synapse a structural rule is about to write, with Dale's principle
+    /// applied at the point of change (one Dale blend for its presynaptic
+    /// cell's polarity), so no step reads it with the wrong sign. Under
+    /// the per-step schedule the weight is returned unchanged: the next
+    /// step's Dale pass blends it, as before.
+    fn dale_settle_new_synapse(&self, m: WeightMatrix, col: usize, w: f64) -> f64 {
+        if self.slow_maintenance_interval_steps() <= 1 {
+            return w;
+        }
+        let Some((strictness, max_abs_w, fraction)) = self.dale_settings() else {
+            return w;
+        };
+        let inhibitory = self.dale_column_inhibitory(
+            m,
+            col,
+            fraction,
+            self.dale_sensory_typed(),
+            self.get_io_layers().1,
+        );
+        let target = if inhibitory { -w.abs() } else { w.abs() };
+        (w + strictness * (target - w)).clamp(-max_abs_w, max_abs_w)
+    }
+
+    /// Which weight matrices hold synapses onto cells this runner computes.
+    /// A matrix's rows are its postsynaptic cells: `w_in` and the
+    /// recurrent and backward matrices of layer `l` belong to `l`, the
+    /// forward matrix `l` belongs to `l + 1`, `w_out` to the output stage.
+    /// An unsliced runner owns every matrix; a layer shard leaves the rows
+    /// of other shards' layers to them.
+    fn owned_weight_matrices(&self) -> OwnedWeightMatrices {
+        let (in_l, out_l) = self.get_io_layers();
+        OwnedWeightMatrices {
+            w_in: self.is_layer_assigned(in_l),
+            fwd: (0..self.w_hh_fwd.len())
+                .map(|l| self.is_layer_assigned(l + 1))
+                .collect(),
+            bwd: (0..self.w_hh_bwd.len())
+                .map(|l| self.is_layer_assigned(l))
+                .collect(),
+            rec: (0..self.w_hh_rec.len())
+                .map(|l| self.is_layer_assigned(l))
+                .collect(),
+            out: self.is_output_stage_assigned(out_l),
+        }
+    }
+
+    /// Steps between slow maintenance passes; 1 is the per-step schedule.
+    /// With signed plasticity bounds (`w_min < 0`) learning may move a
+    /// synapse across zero, so the passes stay per-step.
+    pub fn slow_maintenance_interval_steps(&self) -> u32 {
+        if self.stdp.w_min < 0.0 {
+            return 1;
+        }
+        let ms = self
+            .slow_maintenance
+            .interval_ms_override
+            .or_else(slow_maintenance_interval_ms_env)
+            .unwrap_or(SLOW_MAINTENANCE_INTERVAL_MS_DEFAULT);
+        let dt = self.lif.dt;
+        if !(ms.is_finite() && dt.is_finite() && dt > 0.0) || ms <= dt {
+            return 1;
+        }
+        (ms / dt).round().clamp(1.0, 1.0e6) as u32
+    }
+
+    /// Steps between full connection-presence flushes. Presence is exact
+    /// whatever the cadence (rows that change are flushed when they
+    /// change), so the full flush only bounds how long the counters lag.
+    fn presence_flush_interval_steps(&self, maintenance_interval: u32) -> u32 {
+        if maintenance_interval <= 1 {
+            return 1;
+        }
+        let dt = self.lif.dt.max(1.0e-9);
+        let steps = (PRESENCE_FLUSH_INTERVAL_MS / dt).round().clamp(1.0, 1.0e6) as u32;
+        steps.max(maintenance_interval)
+    }
+
+    /// Override the slow maintenance interval (ms of simulated time) for
+    /// this runner; `None` returns to `NM_SLOW_MAINTENANCE_INTERVAL_MS` or
+    /// the default. A value at or below `dt` gives the per-step schedule.
+    pub fn set_slow_maintenance_interval_ms(&mut self, ms: Option<f64>) {
+        self.slow_maintenance.interval_ms_override = ms;
+    }
+
+    /// Record that synapses may have been created, removed or rewritten
+    /// outside the per-step learning rules: the step ends with a Dale pass
+    /// and a presence flush.
+    pub(crate) fn note_structure_changed(&mut self, reason: &'static str) {
+        observe_hit!(reason);
+        self.slow_maintenance.structure_changed = true;
+    }
+
+    /// Note a synapse written by a structural rule outside a full
+    /// structural change: its row's presence is flushed at the end of the
+    /// step (exact, without a full scan).
+    fn note_synapse_written(&mut self, m: WeightMatrix, row: usize) {
+        self.slow_maintenance.written_rows.push((m, row));
+    }
+
+    /// The weights and presence counters of one matrix.
+    fn presence_pair_mut(&mut self, m: WeightMatrix) -> Option<(&Array2<f64>, &mut Array2<u32>)> {
+        match m {
+            WeightMatrix::In => Some((&self.w_in, &mut self.conn_presence_in)),
+            WeightMatrix::Fwd(l) => {
+                Some((self.w_hh_fwd.get(l)?, self.conn_presence_fwd.get_mut(l)?))
+            }
+            WeightMatrix::Bwd(l) => {
+                Some((self.w_hh_bwd.get(l)?, self.conn_presence_bwd.get_mut(l)?))
+            }
+            WeightMatrix::Rec(l) => {
+                Some((self.w_hh_rec.get(l)?, self.conn_presence_rec.get_mut(l)?))
+            }
+            WeightMatrix::Out => Some((&self.w_out, &mut self.conn_presence_out)),
+        }
+    }
+
+    fn weight_matrix_ids(&self) -> Vec<WeightMatrix> {
+        std::iter::once(WeightMatrix::In)
+            .chain((0..self.w_hh_fwd.len()).map(WeightMatrix::Fwd))
+            .chain((0..self.w_hh_bwd.len()).map(WeightMatrix::Bwd))
+            .chain((0..self.w_hh_rec.len()).map(WeightMatrix::Rec))
+            .chain(std::iter::once(WeightMatrix::Out))
+            .collect()
+    }
+
+    /// Credit the pending connection-presence steps of the owned matrices.
+    /// Matrices of other shards' layers are not scanned; their pending
+    /// steps stay in the ledger (readers still see them).
+    fn flush_connection_presence(&mut self) {
+        let owned = self.owned_weight_matrices();
+        let par = self.slow_maintenance.parallel;
+        let mut ledger = std::mem::take(&mut self.slow_maintenance.presence);
+        for m in self.weight_matrix_ids() {
+            let own = owned.contains(m);
+            if let Some((w, c)) = self.presence_pair_mut(m) {
+                let parallel = par.for_matrix(w);
+                ledger.flush(m, w, c, None, own, parallel);
+            }
+        }
+        ledger.fwd.truncate(self.w_hh_fwd.len());
+        ledger.bwd.truncate(self.w_hh_bwd.len());
+        ledger.rec.truncate(self.w_hh_rec.len());
+        ledger.initialised = true;
+        ledger.flushed = ledger.clock;
+        self.slow_maintenance.presence = ledger;
+    }
+
+    /// Credit the pending presence of the rows structural rules wrote this
+    /// step (any matrix, owned or not: their tracks must stay exact).
+    fn flush_written_rows(&mut self, mut written: Vec<(WeightMatrix, usize)>) {
+        written.sort_unstable();
+        written.dedup();
+        let mut ledger = std::mem::take(&mut self.slow_maintenance.presence);
+        let mut i = 0;
+        while i < written.len() {
+            let m = written[i].0;
+            let rows: Vec<usize> = written[i..]
+                .iter()
+                .take_while(|(mm, _)| *mm == m)
+                .map(|(_, r)| *r)
+                .collect();
+            i += rows.len();
+            if let Some((w, c)) = self.presence_pair_mut(m) {
+                ledger.flush(m, w, c, Some(&rows), true, false);
+            }
+        }
+        self.slow_maintenance.presence = ledger;
+    }
+
+    /// Restart the presence ledger from the current weights: counters hold
+    /// every step so far (an import, a reset).
+    fn reset_presence_ledger(&mut self) {
+        let clock = self.slow_maintenance.presence.clock;
+        let track = |w: &Array2<f64>| Some(PresenceTrack::from_weights(w, clock));
+        self.slow_maintenance.presence = PresenceLedger {
+            clock,
+            flushed: clock,
+            initialised: true,
+            w_in: track(&self.w_in),
+            fwd: self.w_hh_fwd.iter().map(track).collect(),
+            bwd: self.w_hh_bwd.iter().map(track).collect(),
+            rec: self.w_hh_rec.iter().map(track).collect(),
+            out: track(&self.w_out),
+        };
+        self.slow_maintenance.written_rows.clear();
+        self.slow_maintenance.steps_since_pass = 0;
+    }
+
+    /// Presence counters of one matrix including the pending steps (what a
+    /// flush would leave), as an owned copy.
+    fn effective_presence_matrix(
+        &self,
+        counters: &Array2<u32>,
+        weights: &Array2<f64>,
+        m: WeightMatrix,
+    ) -> Array2<u32> {
+        let ledger = &self.slow_maintenance.presence;
+        let Some(track) = ledger.track(m) else {
+            return counters.clone();
+        };
+        let clock = ledger.clock;
+        let mut out = counters.clone();
+        let cols = weights.ncols();
+        let row = |j: usize, mut counts: ndarray::ArrayViewMut1<'_, u32>| {
+            if j >= weights.nrows() || track.pending(j, clock) == 0 {
+                return;
+            }
+            for (i, c) in counts.iter_mut().enumerate().take(cols) {
+                let present = weights[(j, i)].abs() > PRESENCE_EPSILON;
+                *c = track.effective(*c, j, i, present, clock);
+            }
+        };
+        #[cfg(feature = "parallel")]
+        {
+            use rayon::prelude::*;
+            out.axis_iter_mut(ndarray::Axis(0))
+                .into_par_iter()
+                .enumerate()
+                .for_each(|(j, counts)| row(j, counts));
+        }
+        #[cfg(not(feature = "parallel"))]
+        for (j, counts) in out.axis_iter_mut(ndarray::Axis(0)).enumerate() {
+            row(j, counts);
+        }
+        out
+    }
+
+    /// One connection-presence counter including its pending steps.
+    fn presence_count(
+        &self,
+        counters: Option<&Array2<u32>>,
+        weights: &Array2<f64>,
+        m: WeightMatrix,
+        j: usize,
+        i: usize,
+    ) -> Option<u32> {
+        let stored = *counters?.get((j, i))?;
+        let ledger = &self.slow_maintenance.presence;
+        let Some(track) = ledger.track(m) else {
+            return Some(stored);
+        };
+        let now = weights
+            .get((j, i))
+            .is_some_and(|w| w.abs() > PRESENCE_EPSILON);
+        Some(track.effective(stored, j, i, now, ledger.clock))
+    }
+
+    /// Connection-presence counters including pending steps, in the
+    /// snapshot order (`in`, `fwd`, `bwd`, `rec`, `out`).
+    #[allow(clippy::type_complexity)]
+    fn effective_presence_counters(
+        &self,
+    ) -> (
+        Array2<u32>,
+        Vec<Array2<u32>>,
+        Vec<Array2<u32>>,
+        Vec<Array2<u32>>,
+        Array2<u32>,
+    ) {
+        let p_in =
+            self.effective_presence_matrix(&self.conn_presence_in, &self.w_in, WeightMatrix::In);
+        let p_fwd = self
+            .conn_presence_fwd
+            .iter()
+            .enumerate()
+            .map(|(l, c)| match self.w_hh_fwd.get(l) {
+                Some(w) => self.effective_presence_matrix(c, w, WeightMatrix::Fwd(l)),
+                None => c.clone(),
+            })
+            .collect();
+        let p_bwd = self
+            .conn_presence_bwd
+            .iter()
+            .enumerate()
+            .map(|(l, c)| match self.w_hh_bwd.get(l) {
+                Some(w) => self.effective_presence_matrix(c, w, WeightMatrix::Bwd(l)),
+                None => c.clone(),
+            })
+            .collect();
+        let p_rec = self
+            .conn_presence_rec
+            .iter()
+            .enumerate()
+            .map(|(l, c)| match self.w_hh_rec.get(l) {
+                Some(w) => self.effective_presence_matrix(c, w, WeightMatrix::Rec(l)),
+                None => c.clone(),
+            })
+            .collect();
+        let p_out =
+            self.effective_presence_matrix(&self.conn_presence_out, &self.w_out, WeightMatrix::Out);
+        (p_in, p_fwd, p_bwd, p_rec, p_out)
+    }
+
+    #[cfg(test)]
+    fn enforce_dale_constraints(&mut self) {
+        self.enforce_dale_constraints_over(1);
+    }
+
+    /// The Dale pass over the owned matrices, `steps` per-step passes at once
+    /// ([`dale_strictness_over`]; one pass when the strictness is >= 0.5,
+    /// as every shipped profile sets it).
+    fn enforce_dale_constraints_over(&mut self, steps: u32) {
+        let Some(masks) = self.dale_column_masks() else {
+            return;
+        };
+        let owned = self.owned_weight_matrices();
+        let par = self.slow_maintenance.parallel;
+        let s = dale_strictness_over(masks.strictness, steps);
+        let m = masks.max_abs_w;
+        let pass = |mat: &mut Array2<f64>, mask: &[bool]| {
+            let parallel = par.for_matrix(mat);
+            enforce_dale_cols_with_mask_par(mat, mask, s, m, parallel);
+        };
+        if owned.w_in {
+            pass(&mut self.w_in, &masks.w_in);
+        }
+        for ((mat, mask), own) in self.w_hh_fwd.iter_mut().zip(&masks.fwd).zip(&owned.fwd) {
+            if *own {
+                pass(mat, mask);
+            }
+        }
+        for ((mat, mask), own) in self.w_hh_bwd.iter_mut().zip(&masks.bwd).zip(&owned.bwd) {
+            if *own {
+                pass(mat, mask);
+            }
+        }
+        for ((mat, mask), own) in self.w_hh_rec.iter_mut().zip(&masks.rec).zip(&owned.rec) {
+            if *own {
+                pass(mat, mask);
+            }
+        }
+        if owned.out {
+            pass(&mut self.w_out, &masks.out);
+        }
+    }
+
+    /// Number of stored weights that break Dale's principle as the Dale pass
+    /// defines it: a synapse whose sign disagrees with its presynaptic cell's
+    /// polarity, or whose magnitude exceeds the STDP bound. Zero when Dale's
+    /// principle is off. A full scan; for tests and offline probes.
+    pub fn dale_violation_count(&self) -> usize {
+        let Some(masks) = self.dale_column_masks() else {
+            return 0;
+        };
+        let limit = masks.max_abs_w * (1.0 + 1.0e-12);
+        let count = |mat: &Array2<f64>, mask: &[bool]| -> usize {
+            mat.indexed_iter()
+                .filter(|&((_, i), &w)| {
+                    let inhibitory = mask.get(i).copied().unwrap_or(false);
+                    (inhibitory && w > 0.0) || (!inhibitory && w < 0.0) || w.abs() > limit
+                })
+                .count()
+        };
+        let mut n = count(&self.w_in, &masks.w_in);
+        for (mat, mask) in self.w_hh_fwd.iter().zip(&masks.fwd) {
+            n += count(mat, mask);
+        }
+        for (mat, mask) in self.w_hh_bwd.iter().zip(&masks.bwd) {
+            n += count(mat, mask);
+        }
+        for (mat, mask) in self.w_hh_rec.iter().zip(&masks.rec) {
+            n += count(mat, mask);
+        }
+        n + count(&self.w_out, &masks.out)
+    }
+
+    /// The slow maintenance pass over the owned matrices: `steps` per-step
+    /// row-sum scalings and Dale blends at once, fused into one row-parallel
+    /// sweep per matrix ([`slow_maintenance_rows`]). Rows in which a synapse
+    /// appeared or vanished are queued for the end-of-step presence flush.
+    fn run_slow_maintenance_pass(&mut self, steps: u32) {
         let strength = self.net.aarnn_synaptic_scaling_strength.max(0.0) as f64;
         let target = self.net.aarnn_synaptic_scaling_target.max(0.0) as f64;
-        if strength <= 0.0 || target <= 0.0 {
+        let scaling_on = strength > 0.0 && target > 0.0;
+        let budgeted = self.net.aarnn_homeostatic_scaling_budget;
+        let w_max = budgeted.then(|| self.plastic_w_max());
+        let masks = self.dale_column_masks();
+        let dale_s = masks
+            .as_ref()
+            .map(|m| (dale_strictness_over(m.strictness, steps), m.max_abs_w));
+        if !scaling_on && masks.is_none() {
             return;
         }
-        if self.net.aarnn_homeostatic_scaling_budget {
-            self.apply_budgeted_synaptic_scaling(strength, target);
-            return;
-        }
-        Self::apply_synaptic_scaling_matrix_rows(&mut self.w_in, strength, target);
-        for mat in &mut self.w_hh_fwd {
-            Self::apply_synaptic_scaling_matrix_rows(mat, strength, target);
-        }
-        for mat in &mut self.w_hh_bwd {
-            Self::apply_synaptic_scaling_matrix_rows(mat, strength, target);
-        }
-        for mat in &mut self.w_hh_rec {
-            Self::apply_synaptic_scaling_matrix_rows(mat, strength, target);
-        }
-        Self::apply_synaptic_scaling_matrix_rows(&mut self.w_out, strength, target);
-    }
-
-    /// Row-sum synaptic scaling toward each cell's homeostatic budget.
-    ///
-    /// The rows onto a cell are mapped to the rate homeostat's populations
-    /// exactly as in [`Self::apply_rate_homeostasis`] (hidden layer `l` is
-    /// population `l`, the output population follows the hidden layers), so
-    /// both mechanisms act on the same rows of the same cell.
-    fn apply_budgeted_synaptic_scaling(&mut self, strength: f64, target: f64) {
-        let w_max = Some(self.plastic_w_max());
+        let owned = self.owned_weight_matrices();
         let (in_l, _) = self.get_io_layers();
         let out_pop = self.last_spk_h.len();
-        let homeostat = &self.rate_homeostat;
-        let rows = self.w_in.nrows();
-        apply_budgeted_synaptic_scaling_rows(
-            &mut self.w_in,
-            strength,
-            target,
-            homeostat.budgets(in_l, rows),
-            w_max,
-        );
-        for (l, mat) in self.w_hh_fwd.iter_mut().enumerate() {
-            let rows = mat.nrows();
-            let budgets = homeostat.budgets(l + 1, rows);
-            apply_budgeted_synaptic_scaling_rows(mat, strength, target, budgets, w_max);
+        let par = self.slow_maintenance.parallel;
+        let empty: Vec<bool> = Vec::new();
+        let mut written: Vec<(WeightMatrix, usize)> = Vec::new();
+        for m in self.weight_matrix_ids() {
+            if !owned.contains(m) {
+                continue;
+            }
+            let pop = match m {
+                WeightMatrix::In => in_l,
+                WeightMatrix::Fwd(l) => l + 1,
+                WeightMatrix::Bwd(l) | WeightMatrix::Rec(l) => l,
+                WeightMatrix::Out => out_pop,
+            };
+            let mask = masks.as_ref().map(|mk| match m {
+                WeightMatrix::In => &mk.w_in,
+                WeightMatrix::Fwd(l) => mk.fwd.get(l).unwrap_or(&empty),
+                WeightMatrix::Bwd(l) => mk.bwd.get(l).unwrap_or(&empty),
+                WeightMatrix::Rec(l) => mk.rec.get(l).unwrap_or(&empty),
+                WeightMatrix::Out => &mk.out,
+            });
+            let homeostat = &self.rate_homeostat;
+            let mat = match m {
+                WeightMatrix::In => &mut self.w_in,
+                WeightMatrix::Fwd(l) => &mut self.w_hh_fwd[l],
+                WeightMatrix::Bwd(l) => &mut self.w_hh_bwd[l],
+                WeightMatrix::Rec(l) => &mut self.w_hh_rec[l],
+                WeightMatrix::Out => &mut self.w_out,
+            };
+            let scaling = scaling_on.then(|| RowScaling {
+                strength,
+                target,
+                budgets: if budgeted {
+                    homeostat.budgets(pop, mat.nrows())
+                } else {
+                    None
+                },
+                w_max,
+            });
+            let dale = mask.zip(dale_s).map(|(mask, (s, max_abs_w))| RowDale {
+                inhibitory_mask: mask,
+                strictness: s,
+                max_abs_w,
+            });
+            let parallel = par.for_matrix(mat);
+            for row in slow_maintenance_rows(mat, scaling, dale, steps, parallel) {
+                written.push((m, row));
+            }
         }
-        for (l, mat) in self.w_hh_bwd.iter_mut().enumerate() {
-            let rows = mat.nrows();
-            let budgets = homeostat.budgets(l, rows);
-            apply_budgeted_synaptic_scaling_rows(mat, strength, target, budgets, w_max);
-        }
-        for (l, mat) in self.w_hh_rec.iter_mut().enumerate() {
-            let rows = mat.nrows();
-            let budgets = homeostat.budgets(l, rows);
-            apply_budgeted_synaptic_scaling_rows(mat, strength, target, budgets, w_max);
-        }
-        let rows = self.w_out.nrows();
-        apply_budgeted_synaptic_scaling_rows(
-            &mut self.w_out,
-            strength,
-            target,
-            homeostat.budgets(out_pop, rows),
-            w_max,
-        );
+        self.slow_maintenance.written_rows.extend(written);
     }
 
     #[cfg(feature = "growth3d")]
@@ -6811,6 +7411,7 @@ impl Runner {
             layer_rhythms: Vec::new(),
             layer_field_source: None,
             layer_field_rejections: 0,
+            morph_layer_mismatch_warned: false,
             perceptual_field_drive: 0.0,
             perceptual_mean_error: 0.0,
             sleep_active: false,
@@ -6829,6 +7430,8 @@ impl Runner {
             delay_cache_n_s: 0,
             #[cfg(feature = "growth3d")]
             delay_cache_dirty: true,
+            #[cfg(feature = "growth3d")]
+            delay_max_dist_cache: None,
             decay_m,
             decay_pre,
             decay_post,
@@ -6837,6 +7440,11 @@ impl Runner {
             spk_hist_o,
             hist_len,
             layer_range: None,
+            // The first step ends with a Dale pass over the built weights.
+            slow_maintenance: SlowMaintenance {
+                structure_changed: true,
+                ..SlowMaintenance::default()
+            },
             #[cfg(feature = "growth3d")]
             topo,
             #[cfg(feature = "growth3d")]
@@ -7348,6 +7956,8 @@ impl Runner {
     }
 
     pub fn snapshot(&self) -> Snapshot {
+        // Presence counters as a per-step scan would have left them.
+        let (p_in, p_fwd, p_bwd, p_rec, p_out) = self.effective_presence_counters();
         Snapshot {
             net: self.net.clone(),
             t: self.t,
@@ -7371,11 +7981,11 @@ impl Runner {
             w_hh_rec: self.w_hh_rec.iter().map(mat_from_nd).collect(),
             w_out: mat_from_nd(&self.w_out),
             w_gap: self.w_gap.iter().map(mat_from_nd).collect(),
-            p_in: Some(mat_from_nd_u32(&self.conn_presence_in)),
-            p_fwd: Some(self.conn_presence_fwd.iter().map(mat_from_nd_u32).collect()),
-            p_bwd: Some(self.conn_presence_bwd.iter().map(mat_from_nd_u32).collect()),
-            p_rec: Some(self.conn_presence_rec.iter().map(mat_from_nd_u32).collect()),
-            p_out: Some(mat_from_nd_u32(&self.conn_presence_out)),
+            p_in: Some(mat_from_nd_u32(&p_in)),
+            p_fwd: Some(p_fwd.iter().map(mat_from_nd_u32).collect()),
+            p_bwd: Some(p_bwd.iter().map(mat_from_nd_u32).collect()),
+            p_rec: Some(p_rec.iter().map(mat_from_nd_u32).collect()),
+            p_out: Some(mat_from_nd_u32(&p_out)),
             layer_range: self.layer_range.as_ref().map(|r| (r.start, r.end)),
             runtime_state: Some(self.snapshot_runtime_state()),
         }
@@ -8340,6 +8950,10 @@ impl Runner {
             self.conn_presence_out = nd_from_mat_u32_owned(presence)?;
         }
         self.sync_presence_sizes();
+        // The imported counters hold every step so far; the first step's
+        // end runs a Dale pass over the imported weights.
+        self.reset_presence_ledger();
+        self.note_structure_changed("structure_changed/import");
         self.t = snapshot_step;
         self.t_ms = snapshot_time_ms;
         if let Some(seed) = snapshot_rng_seed {
@@ -8460,6 +9074,8 @@ impl Runner {
             self.delay_cache_dirty = true;
         }
         self.sync_presence_sizes();
+        // Dale strictness, polarity or dimensions may have changed.
+        self.note_structure_changed("structure_changed/apply_config");
     }
 
     pub fn reset(&mut self) {
@@ -8676,6 +9292,8 @@ impl Runner {
             m.fill(0);
         }
         self.conn_presence_out.fill(0);
+        self.reset_presence_ledger();
+        self.note_structure_changed("structure_changed/reset_presence");
     }
 
     /// Switch learning rule and clear pre/post traces to avoid bias.
@@ -12110,7 +12728,27 @@ impl Runner {
         } else {
             Vec::new()
         };
+        // Rows onto cells of a layer another shard computes are that
+        // shard's to scale; this runner leaves them alone.
+        let par = self.slow_maintenance.parallel;
+        let owned_pop = |pop: usize| -> bool {
+            match &self.layer_range {
+                None => true,
+                Some(range) => {
+                    if pop == n_hidden {
+                        let (_, out_l) = self.get_io_layers();
+                        self.is_output_stage_assigned(out_l)
+                    } else {
+                        range.contains(&pop)
+                    }
+                }
+            }
+        };
+        let owned: Vec<bool> = (0..=n_hidden).map(owned_pop).collect();
         let mut scale = |mat: &mut Array2<f64>, pop: usize| {
+            if !owned.get(pop).copied().unwrap_or(false) {
+                return;
+            }
             if let Some(e) = err.get(pop).and_then(Option::as_ref) {
                 if e.len() == mat.nrows() {
                     let rows = mat.nrows();
@@ -12118,7 +12756,8 @@ impl Runner {
                         .get_mut(pop)
                         .filter(|t| t.len() == rows)
                         .map(|t| t.as_mut_slice());
-                    homeostatic_scale_rows_tracked(mat, e, k, w_max, t);
+                    let parallel = par.for_matrix(mat);
+                    homeostatic_scale_rows_tracked_par(mat, e, k, w_max, t, parallel);
                 }
             }
         };
@@ -12227,6 +12866,11 @@ impl Runner {
         )
     }
 
+    /// CPU long-term plasticity over every learning matrix whose rows (the
+    /// postsynaptic cells) this runner owns. Each matrix is updated in
+    /// place, row-parallel ([`apply_matrix_plasticity`]), with exactly the
+    /// weights the proposal/commit reference produces; a layer shard skips
+    /// the rows of layers another node computes.
     fn apply_cpu_plasticity_proposals(
         &mut self,
         eta: f64,
@@ -12239,35 +12883,39 @@ impl Runner {
         let rule = self.matrix_plasticity_rule();
         let w_min = self.stdp.w_min;
         let w_max = self.plastic_w_max();
+        let par = self.slow_maintenance.parallel;
         let (act_h, act_o) = self.plasticity_activity();
 
         let mask = self.net.aarnn_plastic_cells.clone();
-        let trace = |t: &[Array1<f64>], l: usize, i: usize| -> f64 {
-            t.get(l).and_then(|v| v.get(i)).copied().unwrap_or(0.0)
+        let layer = |v: &[Vec<f64>], l: usize| v.get(l).cloned().unwrap_or_default();
+        let trace = |t: &[Array1<f64>], l: usize| t.get(l).map(|a| a.to_vec()).unwrap_or_default();
+        let rows_learn = |n: usize, f: &dyn Fn(usize) -> bool| -> Option<Vec<bool>> {
+            mask.enabled.then(|| (0..n).map(f).collect())
         };
-        let act = |l: usize, i: usize| -> f64 {
-            act_h.get(l).and_then(|a| a.get(i)).copied().unwrap_or(0.0)
+        let pre_learn = |l: usize, n: usize| -> Option<Vec<bool>> {
+            (mask.enabled && !mask.pre_hidden.is_empty())
+                .then(|| (0..n).map(|i| mask.hidden_pre_learns(l, i)).collect())
         };
 
         if in_l == 0 && self.is_layer_assigned(0) && !self.w_in.is_empty() {
-            let proposals = matrix_plasticity_proposals(
-                &self.w_in,
-                |row| mask.hidden_learns(0, row),
-                |_| true,
-                |row, col| {
-                    let pre = if sensory_spikes.get(col).copied().unwrap_or(0) != 0 {
-                        1.0
-                    } else {
-                        0.0
-                    };
-                    let pre_trace = self.x_pre_in.get(col).copied().unwrap_or(0.0);
-                    (pre, act(0, row), pre_trace, trace(&self.x_post_h, 0, row))
-                },
-                rule,
-                eta,
-            );
-            commit_weight_proposals(&mut self.w_in, &proposals, w_min, w_max)
-                .expect("CPU input plasticity proposals must commit atomically");
+            let terms = PlasticityTerms {
+                pre: (0..self.w_in.ncols())
+                    .map(|i| {
+                        if sensory_spikes.get(i).copied().unwrap_or(0) != 0 {
+                            1.0
+                        } else {
+                            0.0
+                        }
+                    })
+                    .collect(),
+                pre_trace: self.x_pre_in.to_vec(),
+                post: layer(&act_h, 0),
+                post_trace: trace(&self.x_post_h, 0),
+                row_learns: rows_learn(self.w_in.nrows(), &|j| mask.hidden_learns(0, j)),
+                col_learns: None,
+            };
+            let parallel = par.for_matrix(&self.w_in);
+            apply_matrix_plasticity(&mut self.w_in, &terms, rule, eta, w_min, w_max, parallel);
             #[cfg(feature = "opencl")]
             {
                 self.cl_w_in_dirty = true;
@@ -12279,45 +12927,69 @@ impl Runner {
         // its recurrent wiring); fwd/bwd connect each pair of layers.
         for l in 0..num_hidden_layers {
             if l + 1 < num_hidden_layers && l < self.w_hh_fwd.len() && l < self.w_hh_bwd.len() {
-                let fwd = matrix_plasticity_proposals(
-                    &self.w_hh_fwd[l],
-                    |row| mask.hidden_learns(l + 1, row),
-                    |col| mask.hidden_pre_learns(l, col),
-                    |row, col| {
-                        (
-                            act(l, col),
-                            act(l + 1, row),
-                            trace(&self.x_pre_h, l, col),
-                            trace(&self.x_post_h, l + 1, row),
-                        )
-                    },
-                    rule,
-                    eta,
-                );
-                commit_weight_proposals(&mut self.w_hh_fwd[l], &fwd, w_min, w_max)
-                    .expect("CPU forward plasticity proposals must commit atomically");
-                let bwd = matrix_plasticity_proposals(
-                    &self.w_hh_bwd[l],
-                    |row| mask.hidden_learns(l, row),
-                    |col| mask.hidden_pre_learns(l + 1, col),
-                    |row, col| {
-                        (
-                            act(l + 1, col),
-                            act(l, row),
-                            trace(&self.x_pre_h, l + 1, col),
-                            trace(&self.x_post_h, l, row),
-                        )
-                    },
-                    rule,
-                    eta,
-                );
-                commit_weight_proposals(&mut self.w_hh_bwd[l], &bwd, w_min, w_max)
-                    .expect("CPU backward plasticity proposals must commit atomically");
+                if self.is_layer_assigned(l + 1) {
+                    let mat = &self.w_hh_fwd[l];
+                    let terms = PlasticityTerms {
+                        pre: layer(&act_h, l),
+                        pre_trace: trace(&self.x_pre_h, l),
+                        post: layer(&act_h, l + 1),
+                        post_trace: trace(&self.x_post_h, l + 1),
+                        row_learns: rows_learn(mat.nrows(), &|j| mask.hidden_learns(l + 1, j)),
+                        col_learns: pre_learn(l, mat.ncols()),
+                    };
+                    let parallel = par.for_matrix(mat);
+                    apply_matrix_plasticity(
+                        &mut self.w_hh_fwd[l],
+                        &terms,
+                        rule,
+                        eta,
+                        w_min,
+                        w_max,
+                        parallel,
+                    );
+                }
+                if self.is_layer_assigned(l) {
+                    let mat = &self.w_hh_bwd[l];
+                    let terms = PlasticityTerms {
+                        pre: layer(&act_h, l + 1),
+                        pre_trace: trace(&self.x_pre_h, l + 1),
+                        post: layer(&act_h, l),
+                        post_trace: trace(&self.x_post_h, l),
+                        row_learns: rows_learn(mat.nrows(), &|j| mask.hidden_learns(l, j)),
+                        col_learns: pre_learn(l + 1, mat.ncols()),
+                    };
+                    let parallel = par.for_matrix(mat);
+                    apply_matrix_plasticity(
+                        &mut self.w_hh_bwd[l],
+                        &terms,
+                        rule,
+                        eta,
+                        w_min,
+                        w_max,
+                        parallel,
+                    );
+                }
             }
-            if l < self.w_hh_rec.len() {
-                let rec = self.recurrent_plasticity_proposals(l, rule, eta, &act_h);
-                commit_weight_proposals(&mut self.w_hh_rec[l], &rec, w_min, w_max)
-                    .expect("CPU recurrent plasticity proposals must commit atomically");
+            if l < self.w_hh_rec.len() && self.is_layer_assigned(l) {
+                let mat = &self.w_hh_rec[l];
+                let terms = PlasticityTerms {
+                    pre: layer(&act_h, l),
+                    pre_trace: trace(&self.x_pre_h, l),
+                    post: layer(&act_h, l),
+                    post_trace: trace(&self.x_post_h, l),
+                    row_learns: rows_learn(mat.nrows(), &|j| mask.hidden_learns(l, j)),
+                    col_learns: pre_learn(l, mat.ncols()),
+                };
+                let parallel = par.for_matrix(mat);
+                apply_matrix_plasticity(
+                    &mut self.w_hh_rec[l],
+                    &terms,
+                    rule,
+                    eta,
+                    w_min,
+                    w_max,
+                    parallel,
+                );
             }
             #[cfg(feature = "opencl")]
             {
@@ -12334,23 +13006,16 @@ impl Runner {
         }
 
         if self.is_output_stage_assigned(out_l) && out_l < self.net.num_hidden_layers + 1 {
-            let proposals = matrix_plasticity_proposals(
-                &self.w_out,
-                |row| mask.output_learns(row),
-                |col| mask.hidden_pre_learns(out_l, col),
-                |row, col| {
-                    (
-                        act(out_l, col),
-                        act_o.get(row).copied().unwrap_or(0.0),
-                        trace(&self.x_pre_h, out_l, col),
-                        self.x_post_o.get(row).copied().unwrap_or(0.0),
-                    )
-                },
-                rule,
-                eta,
-            );
-            commit_weight_proposals(&mut self.w_out, &proposals, w_min, w_max)
-                .expect("CPU output plasticity proposals must commit atomically");
+            let terms = PlasticityTerms {
+                pre: layer(&act_h, out_l),
+                pre_trace: trace(&self.x_pre_h, out_l),
+                post: act_o.clone(),
+                post_trace: self.x_post_o.to_vec(),
+                row_learns: rows_learn(self.w_out.nrows(), &|k| mask.output_learns(k)),
+                col_learns: pre_learn(out_l, self.w_out.ncols()),
+            };
+            let parallel = par.for_matrix(&self.w_out);
+            apply_matrix_plasticity(&mut self.w_out, &terms, rule, eta, w_min, w_max, parallel);
             #[cfg(feature = "opencl")]
             {
                 self.cl_w_out_dirty = true;
@@ -12432,6 +13097,7 @@ impl Runner {
         }
 
         if state_changed || weight_changed {
+            self.note_structure_changed("structure_changed/step_start_resize");
             self.sync_presence_sizes();
             #[cfg(feature = "opencl")]
             self.mark_all_weights_dirty();
@@ -12524,6 +13190,10 @@ impl Runner {
                 && sim_parallel.enabled
                 && sim_parallel.worker_budget > 1
                 && rows.saturating_mul(cols) >= sim_parallel.matrix_ops_threshold
+        };
+        self.slow_maintenance.parallel = RowParallelism {
+            enabled: parallel_enabled && sim_parallel.enabled && sim_parallel.worker_budget > 1,
+            min_cells: sim_parallel.matrix_ops_threshold,
         };
         // Layer shard: admit the previous-step state of layers (and the
         // output stage) that the single-node kernel evaluates after ours.
@@ -19243,7 +19913,10 @@ impl Runner {
             }
         }
         // Homeostatic counterweight to the learning above (rate set points).
-        self.apply_rate_homeostasis(in_l);
+        {
+            observe_time!("Runner::step/rate_homeostasis");
+            self.apply_rate_homeostasis(in_l);
+        }
         if is_aarnn {
             #[cfg(all(feature = "morpho", feature = "growth3d"))]
             let skip_weight_maintenance = realtime_ipc_policy().disable_weight_maintenance;
@@ -19251,9 +19924,16 @@ impl Runner {
             let skip_weight_maintenance = false;
 
             if !skip_weight_maintenance {
-                observe_time!("Runner::step/weight_maintenance");
-                self.apply_synaptic_scaling();
-                self.enforce_dale_constraints();
+                // Slow homeostasis: every `interval` steps, the closed form
+                // of that many per-step passes (`SlowMaintenance`).
+                let interval = self.slow_maintenance_interval_steps();
+                self.slow_maintenance.steps_since_pass =
+                    self.slow_maintenance.steps_since_pass.saturating_add(1);
+                if self.slow_maintenance.steps_since_pass >= interval {
+                    observe_time!("Runner::step/weight_maintenance");
+                    let steps = std::mem::take(&mut self.slow_maintenance.steps_since_pass);
+                    self.run_slow_maintenance_pass(steps);
+                }
             }
         }
 
@@ -19355,6 +20035,9 @@ impl Runner {
                         }
                     }
 
+                    if did_growth_event || did_spawn {
+                        self.note_structure_changed("structure_changed/growth");
+                    }
                     if did_growth_event {
                         observe_hit!("growth_spawn");
                         nm_err!(
@@ -19392,6 +20075,7 @@ impl Runner {
                 self.apply_ready_morpho_async_result();
             }
             if did_spawn {
+                self.note_structure_changed("structure_changed/spawn_morphology");
                 if matches!(self.neuron_model, NeuronModel::Aarnn) {
                     // Preserve existing morphology synapses for AARNN; only refresh maps/delay bounds.
                     self.recalc_hist_len_and_resize();
@@ -19463,75 +20147,30 @@ impl Runner {
                         let post_l = self.morph.synapses[idx].post_layer;
                         let post_id = self.morph.synapses[idx].post_id;
 
-                        if let Some(asi) = axon_seg_idx {
-                            if pre_l == -1 {
-                                if pre_id < self.morph.sensory_axons.len()
-                                    && asi < self.morph.sensory_axons[pre_id].segments.len()
-                                {
-                                    self.morph.sensory_axons[pre_id].segments[asi].stimuli =
-                                        (self.morph.sensory_axons[pre_id].segments[asi].stimuli
-                                            + boost)
-                                            .min(1.0);
-                                }
-                            } else if pre_l == num_layers as isize {
-                                if pre_id < self.morph.output_axons.len()
-                                    && asi < self.morph.output_axons[pre_id].segments.len()
-                                {
-                                    self.morph.output_axons[pre_id].segments[asi].stimuli =
-                                        (self.morph.output_axons[pre_id].segments[asi].stimuli
-                                            + boost)
-                                            .min(1.0);
-                                }
-                            } else if pre_l >= 0 && (pre_l as usize) < num_layers {
-                                let pl = pre_l as usize;
-                                if pre_id < self.morph.axons[pl].len()
-                                    && asi < self.morph.axons[pl][pre_id].segments.len()
-                                {
-                                    self.morph.axons[pl][pre_id].segments[asi].stimuli =
-                                        (self.morph.axons[pl][pre_id].segments[asi].stimuli
-                                            + boost)
-                                            .min(1.0);
-                                }
-                            }
-                        }
-
-                        if let Some(dsi) = dend_seg_idx {
-                            if post_l == -1 {
-                                if post_id < self.morph.sensory_dendrites.len()
-                                    && dsi
-                                        < self.morph.sensory_dendrites[post_id].tree.branches.len()
-                                {
-                                    self.morph.sensory_dendrites[post_id].tree.branches[dsi]
-                                        .stimuli =
-                                        (self.morph.sensory_dendrites[post_id].tree.branches[dsi]
-                                            .stimuli
-                                            + boost)
-                                            .min(1.0);
-                                }
-                            } else if post_l == num_layers as isize {
-                                if post_id < self.morph.output_dendrites.len()
-                                    && dsi
-                                        < self.morph.output_dendrites[post_id].tree.branches.len()
-                                {
-                                    self.morph.output_dendrites[post_id].tree.branches[dsi]
-                                        .stimuli =
-                                        (self.morph.output_dendrites[post_id].tree.branches[dsi]
-                                            .stimuli
-                                            + boost)
-                                            .min(1.0);
-                                }
-                            } else if post_l >= 0 && (post_l as usize) < num_layers {
-                                let pl = post_l as usize;
-                                if post_id < self.morph.dendrites[pl].len()
-                                    && dsi < self.morph.dendrites[pl][post_id].tree.branches.len()
-                                {
-                                    self.morph.dendrites[pl][post_id].tree.branches[dsi].stimuli =
-                                        (self.morph.dendrites[pl][post_id].tree.branches[dsi]
-                                            .stimuli
-                                            + boost)
-                                            .min(1.0);
-                                }
-                            }
+                        let sites = ReleasedSynapseSites {
+                            pre_layer: pre_l,
+                            pre_id,
+                            axon_seg: axon_seg_idx,
+                            post_layer: post_l,
+                            post_id,
+                            dend_seg: dend_seg_idx,
+                        };
+                        if !boost_released_synapse_segments(
+                            &mut self.morph,
+                            num_layers,
+                            &sites,
+                            boost,
+                        ) && !self.morph_layer_mismatch_warned
+                        {
+                            self.morph_layer_mismatch_warned = true;
+                            nm_err!(
+                                "[warn] morphology/network layer mismatch: the network has {} hidden \
+                                 layers but the morphology has {} axon and {} dendrite layers; \
+                                 activity-dependent stabilisation skips the missing layers",
+                                num_layers,
+                                self.morph.axons.len(),
+                                self.morph.dendrites.len()
+                            );
                         }
                     }
                 }
@@ -19661,6 +20300,7 @@ impl Runner {
 
                 if let Some((rl, rj)) = to_remove {
                     self.remove_neuron_in_layer(rl, rj);
+                    self.note_structure_changed("structure_changed/pruning");
                     // Immediate post-structure resync to avoid stale indices in the remainder of this step
                     let (in_l_sync, out_l_sync) = self.get_io_layers();
                     let s_ch = self.ensure_state_dimensions();
@@ -19707,6 +20347,7 @@ impl Runner {
                         self.last_sensory_formation_ms = self.t_ms;
                         let next_s = self.net.num_sensory_neurons + 1;
                         self.resize_sensory(next_s);
+                        self.note_structure_changed("structure_changed/sensory_formation");
                         nm_log!(
                             "[growth] AARNN sensory neuron formed: {}/{}",
                             next_s,
@@ -19728,6 +20369,7 @@ impl Runner {
                         self.last_output_formation_ms = self.t_ms;
                         let next_o = self.net.num_output_neurons + 1;
                         self.resize_output(next_o);
+                        self.note_structure_changed("structure_changed/output_formation");
                         nm_log!(
                             "[growth] AARNN output node formed: {}/{}",
                             next_o,
@@ -19742,9 +20384,13 @@ impl Runner {
         // Re-align all vectors/matrices and histories before any further indexing.
         #[cfg(feature = "growth3d")]
         {
+            observe_time!("Runner::step/structure_barrier");
             let (in_l_sync, out_l_sync) = self.get_io_layers();
-            let _s_ch = self.ensure_state_dimensions();
-            let _w_ch = self.ensure_weight_dimensions(in_l_sync, out_l_sync);
+            let s_ch = self.ensure_state_dimensions();
+            let w_ch = self.ensure_weight_dimensions(in_l_sync, out_l_sync);
+            if s_ch || w_ch {
+                self.note_structure_changed("structure_changed/barrier_resize");
+            }
             // Always sync presence sizes in the barrier if growth is enabled,
             // to catch any mid-step structural changes that might have left them out of sync.
             self.sync_presence_sizes();
@@ -19764,7 +20410,27 @@ impl Runner {
             }
             self.recalc_hist_len_and_resize();
             if is_aarnn && self.net.growth_enabled {
+                observe_time!("Runner::step/structure_barrier/io_floor");
                 self.ensure_sparse_io_connectivity_floor();
+            }
+        }
+
+        // A step that changed structure (growth, pruning, morphology
+        // results, I/O formation or floor, resizes) may have written
+        // synapses outside the sign-preserving learning rules: run the Dale
+        // pass on them now, so no step reads a newborn synapse with the
+        // wrong sign. The per-step schedule (interval 1) keeps its single
+        // pass at the maintenance point above.
+        let structure_changed = std::mem::take(&mut self.slow_maintenance.structure_changed);
+        let maintenance_interval = self.slow_maintenance_interval_steps();
+        if structure_changed && is_aarnn && maintenance_interval > 1 {
+            #[cfg(all(feature = "morpho", feature = "growth3d"))]
+            let skip_dale = realtime_ipc_policy().disable_weight_maintenance;
+            #[cfg(not(all(feature = "morpho", feature = "growth3d")))]
+            let skip_dale = false;
+            if !skip_dale {
+                observe_time!("Runner::step/structural_dale");
+                self.enforce_dale_constraints_over(1);
             }
         }
 
@@ -19777,55 +20443,27 @@ impl Runner {
         let skip_connection_presence = false;
 
         // Partition-stored shards keep no presence counters (frozen networks).
+        // Counters are credited lazily (`PresenceLedger`): every interval,
+        // and at the end of any step that changed structure or ran a
+        // maintenance pass, which is exact because only those steps can
+        // create or remove a synapse.
         if !skip_connection_presence && self.shard_rows.is_none() {
-            observe_time!("Runner::step/connection_presence");
-            for ((j, i), &w) in self.w_in.indexed_iter() {
-                if w.abs() > 1e-8 {
-                    if let Some(cell) = self.conn_presence_in.get_mut((j, i)) {
-                        *cell += 1;
-                    }
-                }
+            let ledger = &mut self.slow_maintenance.presence;
+            ledger.clock = ledger.clock.saturating_add(1);
+            let pending = ledger.clock.saturating_sub(ledger.flushed);
+            let flush_due = maintenance_interval <= 1
+                || structure_changed
+                || pending >= u64::from(self.presence_flush_interval_steps(maintenance_interval));
+            let written = std::mem::take(&mut self.slow_maintenance.written_rows);
+            if flush_due {
+                observe_time!("Runner::step/connection_presence");
+                self.flush_connection_presence();
+            } else if !written.is_empty() {
+                observe_time!("Runner::step/connection_presence_rows");
+                self.flush_written_rows(written);
             }
-            for (l, m) in self.w_hh_fwd.iter().enumerate() {
-                for ((j, i), &w) in m.indexed_iter() {
-                    if w.abs() > 1e-8 {
-                        if let Some(pres_l) = self.conn_presence_fwd.get_mut(l) {
-                            if let Some(cell) = pres_l.get_mut((j, i)) {
-                                *cell += 1;
-                            }
-                        }
-                    }
-                }
-            }
-            for (l, m) in self.w_hh_bwd.iter().enumerate() {
-                for ((j, i), &w) in m.indexed_iter() {
-                    if w.abs() > 1e-8 {
-                        if let Some(pres_l) = self.conn_presence_bwd.get_mut(l) {
-                            if let Some(cell) = pres_l.get_mut((j, i)) {
-                                *cell += 1;
-                            }
-                        }
-                    }
-                }
-            }
-            for (l, m) in self.w_hh_rec.iter().enumerate() {
-                for ((j, i), &w) in m.indexed_iter() {
-                    if w.abs() > 1e-8 {
-                        if let Some(pres_l) = self.conn_presence_rec.get_mut(l) {
-                            if let Some(cell) = pres_l.get_mut((j, i)) {
-                                *cell += 1;
-                            }
-                        }
-                    }
-                }
-            }
-            for ((k, j), &w) in self.w_out.indexed_iter() {
-                if w.abs() > 1e-8 {
-                    if let Some(cell) = self.conn_presence_out.get_mut((k, j)) {
-                        *cell += 1;
-                    }
-                }
-            }
+        } else {
+            self.slow_maintenance.written_rows.clear();
         }
 
         // Update world-model phase-space state
@@ -20392,6 +21030,83 @@ impl Runner {
         }
     }
 
+    /// Bitwise digest of every cell position and the I/O layer mapping:
+    /// the inputs of [`Self::topology_max_delay_distance`].
+    #[cfg(feature = "growth3d")]
+    fn delay_geometry_key(&self, target_in_layer: usize, target_out_layer: usize) -> u64 {
+        fn mix(h: &mut u64, x: u64) {
+            *h ^= x;
+            *h = h.wrapping_mul(0x0100_0000_01b3).rotate_left(29);
+        }
+        fn nodes(h: &mut u64, list: &[Node3D]) {
+            mix(h, list.len() as u64);
+            for n in list {
+                mix(
+                    h,
+                    u64::from(n.x.to_bits()) | (u64::from(n.y.to_bits()) << 32),
+                );
+                mix(h, u64::from(n.z.to_bits()));
+            }
+        }
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        mix(&mut h, target_in_layer as u64);
+        mix(&mut h, target_out_layer as u64);
+        nodes(&mut h, &self.topo.sensory_nodes);
+        nodes(&mut h, &self.topo.output_nodes);
+        mix(&mut h, self.topo.layers.len() as u64);
+        for layer in &self.topo.layers {
+            nodes(&mut h, layer);
+        }
+        h
+    }
+
+    /// Largest S→H(in), H(l-1)→H(l) and H(out)→O distance (all pairs).
+    #[cfg(feature = "growth3d")]
+    fn topology_max_delay_distance(&self, target_in_layer: usize, target_out_layer: usize) -> f32 {
+        let far = |a: &[Node3D], b: &[Node3D]| -> f32 {
+            let row = |p: &Node3D| -> f32 {
+                let mut m = 0.0f32;
+                for q in b {
+                    let dx = q.x - p.x;
+                    let dy = q.y - p.y;
+                    let dz = q.z - p.z;
+                    let d = (dx * dx + dy * dy + dz * dz).sqrt();
+                    if d > m {
+                        m = d;
+                    }
+                }
+                m
+            };
+            #[cfg(feature = "parallel")]
+            if a.len() * b.len() >= 65_536 {
+                use rayon::prelude::*;
+                return a
+                    .par_iter()
+                    .map(row)
+                    .reduce(|| 0.0, |x, y| if y > x { y } else { x });
+            }
+            a.iter()
+                .map(row)
+                .fold(0.0, |x, y| if y > x { y } else { x })
+        };
+        let mut max_dist: f32 = 0.0;
+        let mut take = |d: f32| {
+            if d > max_dist {
+                max_dist = d;
+            }
+        };
+        if let Some(layer) = self.topo.layers.get(target_in_layer) {
+            take(far(layer, &self.topo.sensory_nodes));
+        }
+        for l in 1..self.topo.layers.len() {
+            take(far(&self.topo.layers[l - 1], &self.topo.layers[l]));
+        }
+        if let Some(layer) = self.topo.layers.get(target_out_layer) {
+            take(far(layer, &self.topo.output_nodes));
+        }
+        max_dist
+    }
+
     #[cfg(feature = "growth3d")]
     fn recalc_hist_len_and_resize(&mut self) {
         // If delays disabled, keep history at 1 frame
@@ -20429,60 +21144,20 @@ impl Runner {
         let vel = self.net.aarnn_velocity.max(0.0001);
         let dt = self.lif.dt.max(0.0001) as f32;
 
-        // Compute maximum distance across current topology for S→H0, H→H, and H_last→O
-        let mut max_dist: f32 = 0.0;
-        // Sensory → Hidden source/target layers follow model-specific IO mapping.
+        // Maximum distance across the current topology for S→H0, H→H and
+        // H_last→O. It depends only on cell positions, so it is recomputed
+        // (an all-pairs scan) only when a position or the I/O mapping
+        // changed; every other step reuses it.
         let (target_in_layer, target_out_layer) = self.get_io_layers();
-        if let Some(layer) = self.topo.layers.get(target_in_layer) {
-            for j in 0..layer.len() {
-                let hx = layer[j].x;
-                let hy = layer[j].y;
-                let hz = layer[j].z;
-                for snode in &self.topo.sensory_nodes {
-                    let dx = snode.x - hx;
-                    let dy = snode.y - hy;
-                    let dz = snode.z - hz;
-                    let d = (dx * dx + dy * dy + dz * dz).sqrt();
-                    if d > max_dist {
-                        max_dist = d;
-                    }
-                }
+        let key = self.delay_geometry_key(target_in_layer, target_out_layer);
+        let mut max_dist = match self.delay_max_dist_cache {
+            Some((k, d)) if k == key => d,
+            _ => {
+                let d = self.topology_max_delay_distance(target_in_layer, target_out_layer);
+                self.delay_max_dist_cache = Some((key, d));
+                d
             }
-        }
-        // H(l-1) → H(l) forward
-        let l_count = self.topo.layers.len();
-        for l in 1..l_count {
-            let prev = &self.topo.layers[l - 1];
-            let cur = &self.topo.layers[l];
-            for a in prev {
-                for b in cur {
-                    let dx = a.x - b.x;
-                    let dy = a.y - b.y;
-                    let dz = a.z - b.z;
-                    let d = (dx * dx + dy * dy + dz * dz).sqrt();
-                    if d > max_dist {
-                        max_dist = d;
-                    }
-                }
-            }
-        }
-        // Hidden → Output
-        if let Some(layer) = self.topo.layers.get(target_out_layer) {
-            for j in 0..layer.len() {
-                let hx = layer[j].x;
-                let hy = layer[j].y;
-                let hz = layer[j].z;
-                for onode in &self.topo.output_nodes {
-                    let dx = hx - onode.x;
-                    let dy = hy - onode.y;
-                    let dz = hz - onode.z;
-                    let d = (dx * dx + dy * dy + dz * dz).sqrt();
-                    if d > max_dist {
-                        max_dist = d;
-                    }
-                }
-            }
-        }
+        };
 
         // Fallback if topology empty
         if max_dist == 0.0 {
@@ -21248,6 +21923,7 @@ impl Runner {
             }
         }
         if changed {
+            self.note_structure_changed("structure_changed/morphology_result");
             self.rebuild_syn_maps_from_morph();
         }
 
@@ -22770,80 +23446,35 @@ impl Runner {
         let min_steps = self.min_steps_for_longterm();
         let mut longterm = 0;
         let mut total = 0;
-        for ((j, i), &w) in self.w_in.indexed_iter() {
-            if w.abs() > 1e-8 {
-                total += 1;
-                if self
-                    .conn_presence_in
-                    .get((j, i))
-                    .map(|&p| p >= min_steps)
-                    .unwrap_or(false)
-                {
-                    longterm += 1;
-                }
-            }
-        }
-        for (l, m) in self.w_hh_fwd.iter().enumerate() {
-            for ((j, i), &w) in m.indexed_iter() {
-                if w.abs() > 1e-8 {
-                    total += 1;
-                    if self
-                        .conn_presence_fwd
-                        .get(l)
-                        .and_then(|p| p.get((j, i)))
-                        .map(|&p| p >= min_steps)
-                        .unwrap_or(false)
-                    {
-                        longterm += 1;
+        let mut count =
+            |weights: &Array2<f64>, counters: Option<&Array2<u32>>, m_id: WeightMatrix| {
+                for ((j, i), &w) in weights.indexed_iter() {
+                    if w.abs() > 1e-8 {
+                        total += 1;
+                        if self
+                            .presence_count(counters, weights, m_id, j, i)
+                            .is_some_and(|p| p >= min_steps)
+                        {
+                            longterm += 1;
+                        }
                     }
                 }
-            }
+            };
+        count(&self.w_in, Some(&self.conn_presence_in), WeightMatrix::In);
+        for (l, m) in self.w_hh_fwd.iter().enumerate() {
+            count(m, self.conn_presence_fwd.get(l), WeightMatrix::Fwd(l));
         }
         for (l, m) in self.w_hh_bwd.iter().enumerate() {
-            for ((j, i), &w) in m.indexed_iter() {
-                if w.abs() > 1e-8 {
-                    total += 1;
-                    if self
-                        .conn_presence_bwd
-                        .get(l)
-                        .and_then(|p| p.get((j, i)))
-                        .map(|&p| p >= min_steps)
-                        .unwrap_or(false)
-                    {
-                        longterm += 1;
-                    }
-                }
-            }
+            count(m, self.conn_presence_bwd.get(l), WeightMatrix::Bwd(l));
         }
         for (l, m) in self.w_hh_rec.iter().enumerate() {
-            for ((j, i), &w) in m.indexed_iter() {
-                if w.abs() > 1e-8 {
-                    total += 1;
-                    if self
-                        .conn_presence_rec
-                        .get(l)
-                        .and_then(|p| p.get((j, i)))
-                        .map(|&p| p >= min_steps)
-                        .unwrap_or(false)
-                    {
-                        longterm += 1;
-                    }
-                }
-            }
+            count(m, self.conn_presence_rec.get(l), WeightMatrix::Rec(l));
         }
-        for ((k, j), &w) in self.w_out.indexed_iter() {
-            if w.abs() > 1e-8 {
-                total += 1;
-                if self
-                    .conn_presence_out
-                    .get((k, j))
-                    .map(|&p| p >= min_steps)
-                    .unwrap_or(false)
-                {
-                    longterm += 1;
-                }
-            }
-        }
+        count(
+            &self.w_out,
+            Some(&self.conn_presence_out),
+            WeightMatrix::Out,
+        );
 
         (longterm, total)
     }
@@ -22869,53 +23500,58 @@ impl Runner {
         if self.t == 0 {
             return true;
         }
-        self.conn_presence_in
-            .get((j, i))
-            .map(|&p| p >= self.min_steps_for_longterm())
-            .unwrap_or(false)
+        self.presence_count(
+            Some(&self.conn_presence_in),
+            &self.w_in,
+            WeightMatrix::In,
+            j,
+            i,
+        )
+        .is_some_and(|p| p >= self.min_steps_for_longterm())
     }
     #[allow(dead_code)]
     pub fn is_longterm_fwd(&self, l: usize, j: usize, i: usize) -> bool {
         if self.t == 0 {
             return true;
         }
-        self.conn_presence_fwd
-            .get(l)
-            .and_then(|m| m.get((j, i)))
-            .map(|&p| p >= self.min_steps_for_longterm())
-            .unwrap_or(false)
+        self.w_hh_fwd.get(l).is_some_and(|w| {
+            self.presence_count(self.conn_presence_fwd.get(l), w, WeightMatrix::Fwd(l), j, i)
+                .is_some_and(|p| p >= self.min_steps_for_longterm())
+        })
     }
     #[allow(dead_code)]
     pub fn is_longterm_bwd(&self, l: usize, j: usize, i: usize) -> bool {
         if self.t == 0 {
             return true;
         }
-        self.conn_presence_bwd
-            .get(l)
-            .and_then(|m| m.get((j, i)))
-            .map(|&p| p >= self.min_steps_for_longterm())
-            .unwrap_or(false)
+        self.w_hh_bwd.get(l).is_some_and(|w| {
+            self.presence_count(self.conn_presence_bwd.get(l), w, WeightMatrix::Bwd(l), j, i)
+                .is_some_and(|p| p >= self.min_steps_for_longterm())
+        })
     }
     #[allow(dead_code)]
     pub fn is_longterm_rec(&self, l: usize, j: usize, i: usize) -> bool {
         if self.t == 0 {
             return true;
         }
-        self.conn_presence_rec
-            .get(l)
-            .and_then(|m| m.get((j, i)))
-            .map(|&p| p >= self.min_steps_for_longterm())
-            .unwrap_or(false)
+        self.w_hh_rec.get(l).is_some_and(|w| {
+            self.presence_count(self.conn_presence_rec.get(l), w, WeightMatrix::Rec(l), j, i)
+                .is_some_and(|p| p >= self.min_steps_for_longterm())
+        })
     }
     #[allow(dead_code)]
     pub fn is_longterm_out(&self, k: usize, j: usize) -> bool {
         if self.t == 0 {
             return true;
         }
-        self.conn_presence_out
-            .get((k, j))
-            .map(|&p| p >= self.min_steps_for_longterm())
-            .unwrap_or(false)
+        self.presence_count(
+            Some(&self.conn_presence_out),
+            &self.w_out,
+            WeightMatrix::Out,
+            k,
+            j,
+        )
+        .is_some_and(|p| p >= self.min_steps_for_longterm())
     }
 
     /// Synchronize the dimensions of presence tracking counters with current weight matrices.
@@ -23472,6 +24108,20 @@ impl Runner {
         count
     }
 
+    /// Write one L2/3 -> L4 floor synapse into the forward matrix and its
+    /// backward mirror, each settled to its presynaptic cell's Dale polarity
+    /// (see [`Self::dale_settle_new_synapse`]), and queue both rows for the
+    /// end-of-step presence flush.
+    #[cfg(feature = "growth3d")]
+    fn write_projection_floor_synapse(&mut self, l: usize, post_j: usize, pre_i: usize, w: f64) {
+        let w_fwd = self.dale_settle_new_synapse(WeightMatrix::Fwd(l), pre_i, w);
+        let w_bwd = self.dale_settle_new_synapse(WeightMatrix::Bwd(l), post_j, w);
+        self.w_hh_fwd[l][(post_j, pre_i)] = w_fwd;
+        self.w_hh_bwd[l][(pre_i, post_j)] = w_bwd;
+        self.note_synapse_written(WeightMatrix::Fwd(l), post_j);
+        self.note_synapse_written(WeightMatrix::Bwd(l), pre_i);
+    }
+
     #[cfg(feature = "growth3d")]
     fn ensure_aarnn_l23_to_l4_projection_floor(&mut self) -> bool {
         if !matches!(self.neuron_model, NeuronModel::Aarnn) {
@@ -23508,83 +24158,156 @@ impl Runner {
         let pre_nodes = self.topo.layers.get(l23_layer);
         let post_nodes = self.topo.layers.get(l4_layer);
 
-        let mut changed = false;
-        for post_j in 0..post_n {
-            // Column coordinates (the laminar frame's u, v).
-            let column = |n: &Node3D| {
-                let (_, u, v) = self.laminar_coords((n.x, n.y, n.z));
-                (u, v)
-            };
-            let post_pos = post_nodes.and_then(|v| v.get(post_j)).map(column);
-            let mut candidates: Vec<(usize, f32)> = (0..pre_n)
-                .map(|pre_i| {
-                    let dist = match (pre_nodes.and_then(|v| v.get(pre_i)).map(column), post_pos) {
-                        (Some((py, pz)), Some((qy, qz))) => {
-                            let dy = py - qy;
-                            let dz = pz - qz;
-                            (dy * dy + dz * dz).sqrt()
-                        }
-                        _ => (pre_i as f32 - post_j as f32).abs(),
-                    };
-                    (pre_i, dist)
-                })
-                .collect();
-            candidates.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
-
+        let check_timer = crate::obs::DebugTimer::new("io_floor/projection_check");
+        // Column coordinates (the laminar frame's u, v) of every cell, once.
+        let column = |n: &Node3D| {
+            let (_, u, v) = self.laminar_coords((n.x, n.y, n.z));
+            (u, v)
+        };
+        let pre_cols: Vec<Option<(f32, f32)>> = (0..pre_n)
+            .map(|i| pre_nodes.and_then(|v| v.get(i)).map(column))
+            .collect();
+        let post_cols: Vec<Option<(f32, f32)>> = (0..post_n)
+            .map(|j| post_nodes.and_then(|v| v.get(j)).map(column))
+            .collect();
+        let distance = |pre_i: usize, post_j: usize| -> f32 {
+            match (pre_cols[pre_i], post_cols[post_j]) {
+                (Some((py, pz)), Some((qy, qz))) => {
+                    let dy = py - qy;
+                    let dz = pz - qz;
+                    (dy * dy + dz * dz).sqrt()
+                }
+                _ => (pre_i as f32 - post_j as f32).abs(),
+            }
+        };
+        // Which L4 cells lack a local or a distant L2/3 synapse. A linear,
+        // read-only scan per cell (row-parallel); only those cells take the
+        // candidate search below, in cell order, so the selections and
+        // random draws are the ones the search over every cell made.
+        let fwd = &self.w_hh_fwd[l23_layer];
+        let parallel = self.slow_maintenance.parallel.enabled;
+        // A cell needs work only when it lacks a local or a distant synapse
+        // and has an unconnected candidate left to take; a fully connected
+        // cell is never changed (and draws no random number).
+        let needs_floor = |post_j: usize| -> bool {
+            let row = fwd.row(post_j);
             let mut has_local = false;
             let mut has_distant = false;
-            for (pre_i, dist) in &candidates {
-                if self.w_hh_fwd[l23_layer][(post_j, *pre_i)].abs() <= 1e-12 {
+            let mut any_free = false;
+            for pre_i in 0..pre_n {
+                if row[pre_i].abs() <= 1e-12 {
+                    any_free = true;
                     continue;
                 }
-                if *dist <= local_threshold {
-                    has_local = true;
-                }
-                if *dist >= distant_threshold {
-                    has_distant = true;
+                let dist = distance(pre_i, post_j);
+                has_local |= dist <= local_threshold;
+                has_distant |= dist >= distant_threshold;
+                if has_local && has_distant {
+                    return false;
                 }
             }
+            any_free && (!has_local || (pre_n > 1 && !has_distant))
+        };
+        #[cfg(feature = "parallel")]
+        let needy: Vec<usize> = {
+            use rayon::prelude::*;
+            if parallel && post_n * pre_n >= 32_768 {
+                (0..post_n)
+                    .into_par_iter()
+                    .filter(|&j| needs_floor(j))
+                    .collect()
+            } else {
+                (0..post_n).filter(|&j| needs_floor(j)).collect()
+            }
+        };
+        #[cfg(not(feature = "parallel"))]
+        let needy: Vec<usize> = (0..post_n).filter(|&j| needs_floor(j)).collect();
+        drop(check_timer);
+        if needy.is_empty() {
+            return false;
+        }
+        observe_time!("io_floor/projection_apply");
+
+        let mut changed = false;
+        let l = l23_layer;
+        for post_j in needy {
+            let dists: Vec<f32> = (0..pre_n).map(|pre_i| distance(pre_i, post_j)).collect();
+            let unconnected =
+                |r: &Self, pre_i: usize| r.w_hh_fwd[l][(post_j, pre_i)].abs() <= 1e-12;
+            let mut has_local = false;
+            let mut has_distant = false;
+            for (pre_i, &dist) in dists.iter().enumerate() {
+                if unconnected(self, pre_i) {
+                    continue;
+                }
+                has_local |= dist <= local_threshold;
+                has_distant |= dist >= distant_threshold;
+            }
+            // The search used to sort every candidate by distance (stably)
+            // and take the first unconnected one within the local radius,
+            // else the first unconnected one; that is always the nearest
+            // unconnected cell (ties: lower index). The distant pick is the
+            // last such entry: the farthest unconnected cell (ties: higher
+            // index). A NaN distance makes the sorted order unspecified, so
+            // such a row keeps the sorted search.
+            let sorted: Option<Vec<usize>> = dists.iter().any(|d| d.is_nan()).then(|| {
+                let mut order: Vec<usize> = (0..pre_n).collect();
+                order.sort_by(|a, b| {
+                    dists[*a]
+                        .partial_cmp(&dists[*b])
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                });
+                order
+            });
+            let nearest = |r: &Self, prefer: &dyn Fn(f32) -> bool| -> Option<usize> {
+                if let Some(order) = &sorted {
+                    return order
+                        .iter()
+                        .copied()
+                        .find(|&i| prefer(dists[i]) && unconnected(r, i))
+                        .or_else(|| order.iter().copied().find(|&i| unconnected(r, i)));
+                }
+                let mut best: Option<usize> = None;
+                for i in 0..pre_n {
+                    if unconnected(r, i) && best.is_none_or(|b| dists[i] < dists[b]) {
+                        best = Some(i);
+                    }
+                }
+                best
+            };
+            let farthest = |r: &Self, prefer: &dyn Fn(f32) -> bool| -> Option<usize> {
+                if let Some(order) = &sorted {
+                    return order
+                        .iter()
+                        .rev()
+                        .copied()
+                        .find(|&i| prefer(dists[i]) && unconnected(r, i))
+                        .or_else(|| order.iter().rev().copied().find(|&i| unconnected(r, i)));
+                }
+                let mut best: Option<usize> = None;
+                for i in 0..pre_n {
+                    if unconnected(r, i) && best.is_none_or(|b| dists[i] >= dists[b]) {
+                        best = Some(i);
+                    }
+                }
+                best
+            };
 
             if !has_local {
-                if let Some((pre_i, _)) = candidates
-                    .iter()
-                    .find(|(pre_i, dist)| {
-                        *dist <= local_threshold
-                            && self.w_hh_fwd[l23_layer][(post_j, *pre_i)].abs() <= 1e-12
-                    })
-                    .or_else(|| {
-                        candidates.iter().find(|(pre_i, _)| {
-                            self.w_hh_fwd[l23_layer][(post_j, *pre_i)].abs() <= 1e-12
-                        })
-                    })
-                    .copied()
-                {
+                if let Some(pre_i) = nearest(self, &|d| d <= local_threshold) {
                     let w = (fastrand::f64() * 0.25 + 0.10).clamp(self.stdp.w_min, self.stdp.w_max);
-                    self.w_hh_fwd[l23_layer][(post_j, pre_i)] = w;
-                    self.w_hh_bwd[l23_layer][(pre_i, post_j)] = w;
+                    self.write_projection_floor_synapse(l, post_j, pre_i, w);
+                    observe_hit!("io_floor/projection_local_added");
                     changed = true;
                     has_local = true;
                 }
             }
 
             if pre_n > 1 && has_local && !has_distant {
-                if let Some((pre_i, _)) = candidates
-                    .iter()
-                    .rev()
-                    .find(|(pre_i, dist)| {
-                        *dist >= distant_threshold
-                            && self.w_hh_fwd[l23_layer][(post_j, *pre_i)].abs() <= 1e-12
-                    })
-                    .or_else(|| {
-                        candidates.iter().rev().find(|(pre_i, _)| {
-                            self.w_hh_fwd[l23_layer][(post_j, *pre_i)].abs() <= 1e-12
-                        })
-                    })
-                    .copied()
-                {
+                if let Some(pre_i) = farthest(self, &|d| d >= distant_threshold) {
                     let w = (fastrand::f64() * 0.20 + 0.08).clamp(self.stdp.w_min, self.stdp.w_max);
-                    self.w_hh_fwd[l23_layer][(post_j, pre_i)] = w;
-                    self.w_hh_bwd[l23_layer][(pre_i, post_j)] = w;
+                    self.write_projection_floor_synapse(l, post_j, pre_i, w);
+                    observe_hit!("io_floor/projection_distant_added");
                     changed = true;
                 }
             }
@@ -23608,6 +24331,7 @@ impl Runner {
         }
 
         let mut changed = self.ensure_aarnn_l23_to_l4_projection_floor();
+        observe_time!("io_floor/sensory_output");
         // Designed circuits keep exactly their connectome's sensory and
         // output wiring (`growth_io_floor_enabled = false`).
         if !self.net.growth_io_floor_enabled {
@@ -23681,7 +24405,9 @@ impl Runner {
 
                 for (j, _) in candidates.into_iter().take(needed) {
                     let w = (fastrand::f64() * 0.3 + 0.1).clamp(self.stdp.w_min, self.stdp.w_max);
-                    self.w_in[(j, i)] = w;
+                    self.w_in[(j, i)] = self.dale_settle_new_synapse(WeightMatrix::In, i, w);
+                    self.note_synapse_written(WeightMatrix::In, j);
+                    observe_hit!("io_floor/sensory_added");
                     changed = true;
                 }
             }
@@ -23725,16 +24451,22 @@ impl Runner {
 
                 for (j, _) in candidates.into_iter().take(needed) {
                     let w = (fastrand::f64() * 0.3 + 0.1).clamp(self.stdp.w_min, self.stdp.w_max);
-                    self.w_out[(k, j)] = w;
+                    self.w_out[(k, j)] = self.dale_settle_new_synapse(WeightMatrix::Out, j, w);
+                    self.note_synapse_written(WeightMatrix::Out, k);
+                    observe_hit!("io_floor/output_added");
                     changed = true;
                 }
             }
         }
 
+        // Every floor synapse was settled to Dale's principle and queued
+        // for the presence flush where it was written.
+        #[cfg(feature = "opencl")]
         if changed {
-            #[cfg(feature = "opencl")]
             self.mark_all_weights_dirty();
         }
+        #[cfg(not(feature = "opencl"))]
+        let _ = changed;
     }
 
     #[cfg(feature = "growth3d")]
@@ -30711,35 +31443,61 @@ mod tests {
 
     #[test]
     fn test_aarnn_l4_receives_l23_local_and_distant_column_input() {
-        let lif = LIFParams::default();
-        let stdp = STDPParams::default();
-        let mut net = NetworkConfig::default();
-        net.growth_enabled = false;
-        net.use_morphology = false;
-        net.num_hidden_layers = 2;
-        net.num_hidden_per_layer_initial = 4;
-        net.num_sensory_neurons = 2;
-        net.num_output_neurons = 1;
-        net.sensory_target_layer = Some(1); // L4
-        net.output_source_layer = Some(1); // L4 -> output for this compact test
+        let build = |slow_maintenance_interval_ms: f64| {
+            let lif = LIFParams::default();
+            let stdp = STDPParams::default();
+            let mut net = NetworkConfig::default();
+            net.growth_enabled = false;
+            net.use_morphology = false;
+            net.num_hidden_layers = 2;
+            net.num_hidden_per_layer_initial = 4;
+            net.num_sensory_neurons = 2;
+            net.num_output_neurons = 1;
+            net.sensory_target_layer = Some(1); // L4
+            net.output_source_layer = Some(1); // L4 -> output for this compact test
 
-        let mut r = Runner::new(lif, stdp, net, NeuronModel::Aarnn, Learning::Aarnn);
-        assert_eq!(r.layer_size(0), 4);
-        assert_eq!(r.layer_size(1), 4);
+            let mut r = Runner::new(lif, stdp, net, NeuronModel::Aarnn, Learning::Aarnn);
+            r.set_slow_maintenance_interval_ms(Some(slow_maintenance_interval_ms));
+            assert_eq!(r.layer_size(0), 4);
+            assert_eq!(r.layer_size(1), 4);
 
-        // Spread columns so local and distant projections are unambiguous.
-        let l23_y = [-0.9f32, -0.3, 0.3, 0.9];
-        let l4_y = [-0.8f32, -0.2, 0.2, 0.8];
-        for i in 0..4 {
-            r.topo.layers[0][i].y = l23_y[i];
-            r.topo.layers[0][i].z = 0.0;
-            r.topo.layers[1][i].y = l4_y[i];
-            r.topo.layers[1][i].z = 0.0;
+            // Spread columns so local and distant projections are unambiguous.
+            let l23_y = [-0.9f32, -0.3, 0.3, 0.9];
+            let l4_y = [-0.8f32, -0.2, 0.2, 0.8];
+            for i in 0..4 {
+                r.topo.layers[0][i].y = l23_y[i];
+                r.topo.layers[0][i].z = 0.0;
+                r.topo.layers[1][i].y = l4_y[i];
+                r.topo.layers[1][i].z = 0.0;
+            }
+
+            // Remove existing L2/3->L4 weights and let floor logic rebuild;
+            // every other synapse starts Dale-consistent.
+            r.enforce_dale_constraints();
+            r.w_hh_fwd[0].fill(0.0);
+            r.w_hh_bwd[0].fill(0.0);
+            r
+        };
+
+        // Amortised slow maintenance settles each half of a floor pair to
+        // its own presynaptic cell's Dale polarity where it is written (the
+        // per-step schedule left that to the next step's Dale pass): both
+        // halves exist and nothing breaks Dale's principle.
+        let mut settled = build(20.0);
+        settled.ensure_sparse_io_connectivity_floor();
+        assert_eq!(settled.dale_violation_count(), 0);
+        for post_j in 0..4 {
+            for pre_i in 0..4 {
+                assert_eq!(
+                    settled.w_hh_fwd[0][(post_j, pre_i)] == 0.0,
+                    settled.w_hh_bwd[0][(pre_i, post_j)] == 0.0,
+                    "floor synapses come in forward/backward pairs"
+                );
+            }
         }
 
-        // Remove existing L2/3->L4 weights and let floor logic rebuild.
-        r.w_hh_fwd[0].fill(0.0);
-        r.w_hh_bwd[0].fill(0.0);
+        // Per-step schedule: the floor writes exact mirrors.
+        let mut r = build(0.0);
         r.ensure_sparse_io_connectivity_floor();
 
         let spacing = r.aarnn_column_spacing_for_count(4);
@@ -33908,5 +34666,373 @@ mod neuromod_transmission_tests {
         );
         let d1 = drive_superdense("light", 1, 2500);
         assert_eq!(d1.neuromod_release_factor, 1.0);
+    }
+}
+
+#[cfg(all(test, feature = "growth3d"))]
+mod slow_maintenance_tests {
+    use super::*;
+
+    /// A small network with the shared brain's maintenance settings: Dale
+    /// strictness 0.75 over a 20 % inhibitory fraction, budgeted row-sum
+    /// scaling, rate homeostasis, plasticity, and growth that keeps adding
+    /// cells (each one a structural change).
+    fn shared_brain_like(seed: u64, growth: bool, plasticity: bool) -> Runner {
+        let mut net = NetworkConfig::default();
+        crate::config::apply_aarnn_human_biomimicry_defaults(&mut net);
+        net.clumping_design = crate::config::ClumpingDesign::None;
+        net.brain_regions = Vec::new();
+        net.num_sensory_neurons = 8;
+        net.num_output_neurons = 4;
+        net.num_hidden_layers = 2;
+        net.num_hidden_per_layer_initial = 24;
+        net.max_layers = 2;
+        net.use_morphology = false;
+        net.morpho_growth_enabled = false;
+        net.growth_enabled = growth;
+        net.saturation_threshold = 0.01;
+        net.saturation_window_ms = 10.0;
+        net.growth_cooldown_ms = 0.0;
+        net.global_growth_cooldown_ms = 0.0;
+        net.spontaneous_neuron_interval_ms = 25.0;
+        net.aarnn_dale_strictness = 0.75;
+        net.aarnn_inhibitory_fraction = 0.2;
+        net.aarnn_synaptic_scaling_strength = 0.02;
+        net.aarnn_synaptic_scaling_target = 1.0;
+        net.aarnn_homeostatic_scaling_budget = true;
+        net.aarnn_plasticity_enabled = plasticity;
+        net.aarnn_rate_homeostasis_gain = 1.0;
+        net.aarnn_rate_homeostasis_warmup_ms = 20.0;
+        // `Runner::new` draws its initial wiring from an unseeded
+        // generator: build each seed's network once and give every runner
+        // the same copy through a snapshot.
+        static BUILT: std::sync::Mutex<Vec<(u64, bool, bool, String)>> =
+            std::sync::Mutex::new(Vec::new());
+        let json = {
+            let mut built = BUILT.lock().unwrap();
+            let found = built
+                .iter()
+                .find(|(s, g, p, _)| (*s, *g, *p) == (seed, growth, plasticity))
+                .map(|(_, _, _, j)| j.clone());
+            found.unwrap_or_else(|| {
+                let r = Runner::new(
+                    LIFParams::default(),
+                    STDPParams::default(),
+                    net,
+                    NeuronModel::Aarnn,
+                    Learning::Aarnn,
+                );
+                let j = serde_json::to_string(&r.snapshot()).expect("snapshot");
+                built.push((seed, growth, plasticity, j.clone()));
+                j
+            })
+        };
+        let mut r = Runner::new(
+            LIFParams::default(),
+            STDPParams::default(),
+            NetworkConfig::default(),
+            NeuronModel::Aarnn,
+            Learning::Aarnn,
+        );
+        r.import_network_json(&json).expect("import test network");
+        #[cfg(feature = "morpho")]
+        {
+            r.morpho_async_enabled = false;
+        }
+        r.rng = fastrand::Rng::with_seed(seed);
+        fastrand::seed(seed);
+        r
+    }
+
+    fn drive(step: usize, n: usize) -> Vec<i8> {
+        (0..n)
+            .map(|i| i8::from((step * 7 + i * 3) % 5 == 0))
+            .collect()
+    }
+
+    fn all_weights(r: &Runner) -> Vec<Array2<f64>> {
+        std::iter::once(&r.w_in)
+            .chain(&r.w_hh_fwd)
+            .chain(&r.w_hh_bwd)
+            .chain(&r.w_hh_rec)
+            .chain(std::iter::once(&r.w_out))
+            .cloned()
+            .collect()
+    }
+
+    fn all_presence(r: &Runner) -> Vec<Array2<u32>> {
+        let (p_in, p_fwd, p_bwd, p_rec, p_out) = r.effective_presence_counters();
+        std::iter::once(p_in)
+            .chain(p_fwd)
+            .chain(p_bwd)
+            .chain(p_rec)
+            .chain(std::iter::once(p_out))
+            .collect()
+    }
+
+    #[test]
+    fn amortised_maintenance_never_lets_a_dale_violation_reach_a_step() {
+        let mut r = shared_brain_like(11, true, true);
+        r.set_slow_maintenance_interval_ms(Some(20.0));
+        assert_eq!(r.slow_maintenance_interval_steps(), 20);
+        let neurons_before = r.total_neurons();
+        for step in 0..300 {
+            let s = drive(step, r.net.num_sensory_neurons);
+            r.step(Some(&s));
+            assert_eq!(r.dale_violation_count(), 0, "after step {step}");
+        }
+        assert!(
+            r.total_neurons() > neurons_before,
+            "growth must have changed the structure during the test"
+        );
+    }
+
+    #[test]
+    fn amortised_presence_counts_equal_a_per_step_scan() {
+        let mut r = shared_brain_like(5, true, true);
+        r.set_slow_maintenance_interval_ms(Some(20.0));
+        let mut reference = all_presence(&r);
+        let neurons_before = r.total_neurons();
+        for step in 0..300 {
+            let s = drive(step, r.net.num_sensory_neurons);
+            r.step(Some(&s));
+            // The per-step scan, with the counters' own resize rule.
+            let weights = all_weights(&r);
+            assert_eq!(weights.len(), reference.len(), "matrix count changed");
+            for (c, w) in reference.iter_mut().zip(&weights) {
+                if c.dim() != w.dim() {
+                    let mut next = Array2::<u32>::zeros(w.dim());
+                    let rows = c.nrows().min(w.nrows());
+                    let cols = c.ncols().min(w.ncols());
+                    next.slice_mut(ndarray::s![..rows, ..cols])
+                        .assign(&c.slice(ndarray::s![..rows, ..cols]));
+                    *c = next;
+                }
+                for (count, &v) in c.iter_mut().zip(w.iter()) {
+                    if v.abs() > 1e-8 {
+                        *count += 1;
+                    }
+                }
+            }
+            assert_eq!(all_presence(&r), reference, "after step {step}");
+        }
+        assert!(r.total_neurons() > neurons_before);
+    }
+
+    /// With nothing else changing weights (no learning, homeostat or
+    /// growth), 20-step amortised scaling and Dale passes land on the
+    /// per-step weights at every pass.
+    #[test]
+    fn amortised_scaling_and_dale_match_the_per_step_schedule() {
+        let mut per_step = shared_brain_like(3, false, false);
+        let mut amortised = shared_brain_like(3, false, false);
+        per_step.set_slow_maintenance_interval_ms(Some(0.0));
+        amortised.set_slow_maintenance_interval_ms(Some(20.0));
+        assert_eq!(per_step.slow_maintenance_interval_steps(), 1);
+        // Start from Dale-consistent weights so both schedules scale the
+        // same magnitudes.
+        per_step.enforce_dale_constraints();
+        amortised.enforce_dale_constraints();
+        for step in 0..200 {
+            let s = drive(step, per_step.net.num_sensory_neurons);
+            per_step.step(Some(&s));
+            amortised.step(Some(&s));
+            if (step + 1) % 20 == 0 {
+                for (a, b) in all_weights(&amortised).iter().zip(all_weights(&per_step)) {
+                    for (x, y) in a.iter().zip(b.iter()) {
+                        assert!(
+                            (x - y).abs() <= 1.0e-9 * y.abs().max(1.0e-12),
+                            "step {step}: {x} vs {y}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn amortised_steps_are_deterministic() {
+        let run = || {
+            let mut r = shared_brain_like(21, true, true);
+            r.set_slow_maintenance_interval_ms(Some(20.0));
+            for step in 0..150 {
+                let s = drive(step, r.net.num_sensory_neurons);
+                r.step(Some(&s));
+            }
+            (all_weights(&r), all_presence(&r))
+        };
+        let (w_a, p_a) = run();
+        let (w_b, p_b) = run();
+        assert_eq!(p_a, p_b);
+        for (a, b) in w_a.iter().zip(&w_b) {
+            assert_eq!(a.dim(), b.dim());
+            assert!(
+                a.iter()
+                    .zip(b.iter())
+                    .all(|(x, y)| x.to_bits() == y.to_bits())
+            );
+        }
+    }
+
+    /// A layer shard learns, scales and enforces Dale only on the rows of
+    /// the layers it computes; matrices onto another shard's cells keep
+    /// their weights.
+    #[test]
+    fn layer_shard_leaves_other_layers_rows_alone() {
+        for interval_ms in [0.0, 20.0] {
+            let mut r = shared_brain_like(8, false, true);
+            r.set_slow_maintenance_interval_ms(Some(interval_ms));
+            r.layer_range = Some(1..3);
+            let owned = r.owned_weight_matrices();
+            assert!(owned.w_in && owned.fwd == [true] && owned.rec == [false, true]);
+            assert!(owned.bwd == [false] && owned.out);
+            let bwd0 = r.w_hh_bwd[0].clone();
+            let rec0 = r.w_hh_rec[0].clone();
+            let fwd0 = r.w_hh_fwd[0].clone();
+            for step in 0..60 {
+                let s = drive(step, r.net.num_sensory_neurons);
+                r.step(Some(&s));
+            }
+            assert_eq!(r.w_hh_bwd[0], bwd0, "interval {interval_ms}");
+            assert_eq!(r.w_hh_rec[0], rec0, "interval {interval_ms}");
+            assert_ne!(r.w_hh_fwd[0], fwd0, "owned rows must still be maintained");
+        }
+    }
+
+    /// The L2/3 -> L4 projection floor as it was before the linear
+    /// candidate search: every L4 cell sorts all L2/3 candidates by
+    /// distance.
+    fn reference_projection_floor(r: &mut Runner) -> bool {
+        let (l4_layer, _) = r.get_io_layers();
+        if l4_layer == 0 {
+            return false;
+        }
+        let l23_layer = l4_layer - 1;
+        let pre_n = r
+            .layer_size(l23_layer)
+            .min(r.w_hh_fwd[l23_layer].ncols())
+            .min(r.w_hh_bwd[l23_layer].nrows());
+        let post_n = r
+            .layer_size(l4_layer)
+            .min(r.w_hh_fwd[l23_layer].nrows())
+            .min(r.w_hh_bwd[l23_layer].ncols());
+        let spacing = r.aarnn_column_spacing_for_count(pre_n.max(post_n));
+        let local_threshold = (spacing * 1.1).max(0.08);
+        let distant_threshold = (spacing * 2.0).max(local_threshold + 0.05);
+        let pre_nodes = r.topo.layers.get(l23_layer).cloned();
+        let post_nodes = r.topo.layers.get(l4_layer).cloned();
+        let mut changed = false;
+        for post_j in 0..post_n {
+            let column = |n: &Node3D| {
+                let (_, u, v) = r.laminar_coords((n.x, n.y, n.z));
+                (u, v)
+            };
+            let post_pos = post_nodes.as_ref().and_then(|v| v.get(post_j)).map(column);
+            let mut candidates: Vec<(usize, f32)> = (0..pre_n)
+                .map(|pre_i| {
+                    let dist = match (
+                        pre_nodes.as_ref().and_then(|v| v.get(pre_i)).map(column),
+                        post_pos,
+                    ) {
+                        (Some((py, pz)), Some((qy, qz))) => {
+                            let dy = py - qy;
+                            let dz = pz - qz;
+                            (dy * dy + dz * dz).sqrt()
+                        }
+                        _ => (pre_i as f32 - post_j as f32).abs(),
+                    };
+                    (pre_i, dist)
+                })
+                .collect();
+            candidates.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
+            let mut has_local = false;
+            let mut has_distant = false;
+            for (pre_i, dist) in &candidates {
+                if r.w_hh_fwd[l23_layer][(post_j, *pre_i)].abs() <= 1e-12 {
+                    continue;
+                }
+                has_local |= *dist <= local_threshold;
+                has_distant |= *dist >= distant_threshold;
+            }
+            let free =
+                |r: &Runner, pre_i: usize| r.w_hh_fwd[l23_layer][(post_j, pre_i)].abs() <= 1e-12;
+            if !has_local {
+                if let Some((pre_i, _)) = candidates
+                    .iter()
+                    .find(|(pre_i, dist)| *dist <= local_threshold && free(r, *pre_i))
+                    .or_else(|| candidates.iter().find(|(pre_i, _)| free(r, *pre_i)))
+                    .copied()
+                {
+                    let w = (fastrand::f64() * 0.25 + 0.10).clamp(r.stdp.w_min, r.stdp.w_max);
+                    r.w_hh_fwd[l23_layer][(post_j, pre_i)] = w;
+                    r.w_hh_bwd[l23_layer][(pre_i, post_j)] = w;
+                    changed = true;
+                    has_local = true;
+                }
+            }
+            if pre_n > 1 && has_local && !has_distant {
+                if let Some((pre_i, _)) = candidates
+                    .iter()
+                    .rev()
+                    .find(|(pre_i, dist)| *dist >= distant_threshold && free(r, *pre_i))
+                    .or_else(|| candidates.iter().rev().find(|(pre_i, _)| free(r, *pre_i)))
+                    .copied()
+                {
+                    let w = (fastrand::f64() * 0.20 + 0.08).clamp(r.stdp.w_min, r.stdp.w_max);
+                    r.w_hh_fwd[l23_layer][(post_j, pre_i)] = w;
+                    r.w_hh_bwd[l23_layer][(pre_i, post_j)] = w;
+                    changed = true;
+                }
+            }
+        }
+        changed
+    }
+
+    /// The linear nearest/farthest search of the projection floor writes the
+    /// synapses, with the weights and random draws, that the sorted search
+    /// wrote, round after round from a thinned projection.
+    #[test]
+    fn projection_floor_linear_search_matches_the_sorted_search() {
+        let base = shared_brain_like(13, true, true);
+        let (l4, _) = base.get_io_layers();
+        assert!(l4 >= 1, "the test network needs an L2/3 -> L4 projection");
+        let json = serde_json::to_string(&base.snapshot()).expect("snapshot");
+        let make = || {
+            let mut r = Runner::new(
+                LIFParams::default(),
+                STDPParams::default(),
+                NetworkConfig::default(),
+                NeuronModel::Aarnn,
+                Learning::Aarnn,
+            );
+            r.import_network_json(&json).expect("import");
+            // Per-step schedule: floor synapses are written unsettled, as
+            // the reference writes them.
+            r.set_slow_maintenance_interval_ms(Some(0.0));
+            let l = l4 - 1;
+            // Thin the projection: keep every seventh synapse.
+            for (k, w) in r.w_hh_fwd[l].iter_mut().enumerate() {
+                if k % 7 != 0 {
+                    *w = 0.0;
+                }
+            }
+            r.w_hh_bwd[l].fill(0.0);
+            r
+        };
+        let mut fast = make();
+        let mut reference = make();
+        let mut rounds_with_changes = 0;
+        for round in 0..4u64 {
+            fastrand::seed(77 + round);
+            let a = fast.ensure_aarnn_l23_to_l4_projection_floor();
+            fastrand::seed(77 + round);
+            let b = reference_projection_floor(&mut reference);
+            assert_eq!(a, b, "round {round}");
+            rounds_with_changes += usize::from(a);
+            let l = l4 - 1;
+            assert_eq!(fast.w_hh_fwd[l], reference.w_hh_fwd[l], "round {round}");
+            assert_eq!(fast.w_hh_bwd[l], reference.w_hh_bwd[l], "round {round}");
+        }
+        assert!(rounds_with_changes > 0);
     }
 }

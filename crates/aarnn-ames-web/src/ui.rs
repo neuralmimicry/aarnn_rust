@@ -19,6 +19,24 @@ const APP_JS: &str = include_str!("../assets/app.js");
 const APP_CSS: &str = include_str!("../assets/app.css");
 const ICON: &[u8] = include_bytes!("../assets/neuralmimicryicon512.png");
 
+/// FNV-1a 64 of the script and stylesheet, appended to their URLs
+/// (`?v=...`) so a browser loads a new build at once instead of keeping the
+/// cached copy for `max-age`.
+const ASSET_VERSION: u64 = fnv1a(
+    APP_CSS.as_bytes(),
+    fnv1a(APP_JS.as_bytes(), 0xcbf2_9ce4_8422_2325),
+);
+
+const fn fnv1a(bytes: &[u8], mut hash: u64) -> u64 {
+    let mut i = 0;
+    while i < bytes.len() {
+        hash ^= bytes[i] as u64;
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        i += 1;
+    }
+    hash
+}
+
 const CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self'; \
                    img-src 'self' data:; object-src 'none'; base-uri 'none'; form-action 'self'; \
                    frame-ancestors 'none'";
@@ -27,6 +45,7 @@ pub fn index_html(base: &str) -> String {
     INDEX
         .replace("__BASE__", base)
         .replace("__VERSION__", env!("CARGO_PKG_VERSION"))
+        .replace("__ASSET_VERSION__", &format!("{ASSET_VERSION:016x}"))
 }
 
 pub async fn index(State(app): State<Arc<App>>) -> Response {

@@ -152,6 +152,9 @@ const EXTERNAL_SENSORY_PREPARE_RETRY_DELAY: Duration = Duration::from_millis(10)
 const DEFAULT_SPIKE_BURST_TIMEOUT_MS: u64 = 120;
 /// Timeout budget for short-lived gRPC connections used by burst forwarding.
 const SPIKE_BURST_CONNECT_TIMEOUT: Duration = Duration::from_millis(80);
+/// Bound on opening a persistent spike stream. Only the start is bounded;
+/// the stream itself stays open for as long as both peers keep it.
+const SPIKE_STREAM_START_TIMEOUT: Duration = Duration::from_secs(3);
 /// EWMA smoothing for per-peer transport latency tracking.
 const SPIKE_LATENCY_EWMA_ALPHA: f64 = 0.2;
 /// Consecutive failures before preferring the alternate transport method.
@@ -818,6 +821,7 @@ fn apply_control_to_managed_network(
             net.remote_spike_steps_fwd.clear();
             net.remote_spike_steps_bwd.clear();
             net.remote_membrane_v.clear();
+            discard_staged_remote_layers(&net.external_sensory_ingress);
             net.shard_lockstep_origin = None;
         }
         proto::control_update::Action::Repeat => {
@@ -829,6 +833,7 @@ fn apply_control_to_managed_network(
             net.remote_spike_steps_fwd.clear();
             net.remote_spike_steps_bwd.clear();
             net.remote_membrane_v.clear();
+            discard_staged_remote_layers(&net.external_sensory_ingress);
             net.shard_lockstep_origin = None;
             net.avg_step_time_ms = 0.0;
             net.playing = true;
@@ -860,6 +865,7 @@ fn apply_control_to_managed_network(
             net.remote_spike_steps_fwd.clear();
             net.remote_spike_steps_bwd.clear();
             net.remote_membrane_v.clear();
+            discard_staged_remote_layers(&net.external_sensory_ingress);
             net.shard_lockstep_origin = None;
             net.avg_step_time_ms = 0.0;
             net.playing = false;
@@ -889,6 +895,7 @@ fn apply_control_to_managed_network(
             net.remote_spike_steps_fwd.clear();
             net.remote_spike_steps_bwd.clear();
             net.remote_membrane_v.clear();
+            discard_staged_remote_layers(&net.external_sensory_ingress);
             net.shard_lockstep_origin = None;
             net.avg_step_time_ms = 0.0;
             net.playing = false;
@@ -1116,6 +1123,14 @@ fn normalize_peer_address(advertised: &str, remote_addr: Option<SocketAddr>) -> 
     (display_addr, connect_addr)
 }
 
+/// Connect a peer client within `timeout_budget`.
+///
+/// The budget bounds connection setup only. Peer clients are cached in
+/// `NodeState::clients` and shared by spike, sensory, snapshot and GA
+/// callers, so the channel carries no request timeout: a channel-wide
+/// `Endpoint::timeout` would hand the 80 ms budget of whichever burst sender
+/// connected first to every later call. Each call sets its own deadline
+/// (`tokio::time::timeout` or `Request::set_timeout`).
 async fn connect_peer_with_timeout(
     addr: &str,
     timeout_budget: Duration,
@@ -1125,9 +1140,8 @@ async fn connect_peer_with_timeout(
     } else {
         format!("http://{}", addr)
     };
-    let endpoint = crate::management::grpc_client_endpoint(&target)?
-        .connect_timeout(timeout_budget)
-        .timeout(timeout_budget);
+    let endpoint =
+        crate::management::grpc_client_endpoint(&target)?.connect_timeout(timeout_budget);
     match tokio::time::timeout(
         timeout_budget,
         DistributedNeuromorphicClient::connect(endpoint),
@@ -1149,6 +1163,103 @@ async fn connect_peer(
     addr: &str,
 ) -> Result<DistributedNeuromorphicClient<tonic::transport::Channel>, String> {
     connect_peer_with_timeout(addr, Duration::from_secs(3)).await
+}
+
+/// Settings of the automatic AARNN depth controller, read once per process.
+struct AarnnDepthControllerConfig {
+    enabled: bool,
+    target_ms: f32,
+    warmup_steps: usize,
+    minimum_depth: usize,
+    /// Steps measured at a new depth before the next change.
+    cooldown_steps: usize,
+    /// Minimum wall time between two changes.
+    cooldown: Duration,
+}
+
+fn aarnn_depth_controller_config() -> &'static AarnnDepthControllerConfig {
+    static CONFIG: std::sync::OnceLock<AarnnDepthControllerConfig> = std::sync::OnceLock::new();
+    CONFIG.get_or_init(|| {
+        let parsed = |name: &str| {
+            std::env::var(name)
+                .ok()
+                .and_then(|value| value.trim().parse::<u64>().ok())
+        };
+        let realtime_ipc = env_flag("NM_REALTIME_IPC").unwrap_or(false);
+        AarnnDepthControllerConfig {
+            enabled: env_flag("NM_AUTO_AARNN_DEPTH").unwrap_or(!realtime_ipc),
+            target_ms: std::env::var("NM_AARNN_DEPTH_TARGET_STEP_MS")
+                .ok()
+                .and_then(|v| v.trim().parse::<f32>().ok())
+                .filter(|v| v.is_finite() && *v >= 0.5)
+                .unwrap_or(10.0),
+            warmup_steps: parsed("NM_AARNN_DEPTH_WARMUP_STEPS").unwrap_or(250) as usize,
+            // A depth-zero network can remain transport-ready while
+            // producing no meaningful network output. Keep a configurable
+            // floor for output-producing workloads; operators can still set
+            // it to zero for intentionally shallow simulations.
+            minimum_depth: parsed("NM_AARNN_MIN_DEPTH").unwrap_or(0) as usize,
+            cooldown_steps: parsed("NM_AARNN_DEPTH_COOLDOWN_STEPS").unwrap_or(8).max(1) as usize,
+            cooldown: Duration::from_millis(parsed("NM_AARNN_DEPTH_COOLDOWN_MS").unwrap_or(5_000)),
+        }
+    })
+}
+
+/// Per-worker state of the automatic AARNN depth controller.
+///
+/// It averages the step's computation time only, never waits for the
+/// Runner lock. Depth goes down while that average exceeds the target and up
+/// only once it falls below half the target; after each change the average
+/// restarts at the new depth and no further change is made until the
+/// cool-down (steps and wall time) has passed. Without this a noisy
+/// measurement flipped the depth thousands of times in ten minutes.
+#[derive(Default)]
+struct AarnnDepthController {
+    compute_ewma_ms: Option<f32>,
+    steps_at_depth: usize,
+    last_change: Option<std::time::Instant>,
+}
+
+impl AarnnDepthController {
+    /// Record one step's computation time; return the depth to apply and
+    /// the average that triggered it when the depth should change.
+    fn observe(
+        &mut self,
+        config: &AarnnDepthControllerConfig,
+        compute_ms: f32,
+        runner_step: usize,
+        depth: usize,
+        desired_depth: usize,
+        now: std::time::Instant,
+    ) -> Option<(usize, f32)> {
+        let average = match self.compute_ewma_ms {
+            None => compute_ms,
+            Some(previous) => 0.9 * previous + 0.1 * compute_ms,
+        };
+        self.compute_ewma_ms = Some(average);
+        self.steps_at_depth = self.steps_at_depth.saturating_add(1);
+        if !config.enabled
+            || runner_step < config.warmup_steps
+            || self.steps_at_depth < config.cooldown_steps
+            || self
+                .last_change
+                .is_some_and(|changed| now.duration_since(changed) < config.cooldown)
+        {
+            return None;
+        }
+        let minimum_depth = config.minimum_depth.min(desired_depth);
+        let next = if average > config.target_ms && depth > minimum_depth {
+            depth - 1
+        } else if average < config.target_ms * 0.5 && depth < desired_depth {
+            depth + 1
+        } else {
+            return None;
+        };
+        self.compute_ewma_ms = None;
+        self.steps_at_depth = 0;
+        self.last_change = Some(now);
+        Some((next, average))
+    }
 }
 
 /// Opt-in lock-step execution of layer shards (`NM_SHARD_LOCKSTEP=1`).
@@ -2321,6 +2432,118 @@ fn capture_channel_state_excluding(
     }
 }
 
+/// Channel state for a snapshot export: the network's own channels plus the
+/// input staged in its ingress mailbox since the last step, which the next
+/// step would apply. A durable step commits only the network's own channels
+/// ([`capture_channel_state_excluding`]): input staged while it ran belongs
+/// to the next step, and committing it would restore it into the channels
+/// after every following step.
+fn capture_channel_state_with_staged_ingress(net: &ManagedNetwork) -> ManagedChannelState {
+    let mut state = capture_channel_state(net);
+    let (staged_legacy_sensory, staged_batches) = {
+        let ingress = lock_external_sensory_ingress(&net.external_sensory_ingress);
+        (
+            ingress.legacy_spikes.clone(),
+            ingress.remote_layers.cloned_in_arrival_order(),
+        )
+    };
+    if state.external_sensory_spikes.is_none() {
+        state.external_sensory_spikes = staged_legacy_sensory;
+    }
+    for batch in &staged_batches {
+        if let Some(layer_size) =
+            remote_layer_admission_size(&net.runner, &net.redundant_layers, batch)
+        {
+            admit_remote_layer_batch(&mut state, layer_size, batch);
+        }
+    }
+    state
+}
+
+impl RemoteLayerChannels for ManagedChannelState {
+    fn last_remote_step(&self, is_backward: bool, layer: u32) -> Option<i64> {
+        let steps = if is_backward {
+            &self.remote_spike_steps_bwd
+        } else {
+            &self.remote_spike_steps_fwd
+        };
+        steps.get(&layer).copied()
+    }
+
+    fn record_remote_layer(
+        &mut self,
+        is_backward: bool,
+        layer: u32,
+        step: i64,
+        spikes: Vec<i8>,
+        membrane_v: Option<Vec<f64>>,
+    ) {
+        let (steps, layers) = if is_backward {
+            (
+                &mut self.remote_spike_steps_bwd,
+                &mut self.remote_spikes_bwd,
+            )
+        } else {
+            (
+                &mut self.remote_spike_steps_fwd,
+                &mut self.remote_spikes_fwd,
+            )
+        };
+        steps.insert(layer, step);
+        layers.insert(layer, spikes);
+        match membrane_v {
+            Some(v) => {
+                self.remote_membrane_v.insert(layer, v);
+            }
+            None => {
+                self.remote_membrane_v.remove(&layer);
+            }
+        }
+    }
+}
+
+impl RemoteLayerChannels for ManagedNetwork {
+    fn last_remote_step(&self, is_backward: bool, layer: u32) -> Option<i64> {
+        let steps = if is_backward {
+            &self.remote_spike_steps_bwd
+        } else {
+            &self.remote_spike_steps_fwd
+        };
+        steps.get(&layer).copied()
+    }
+
+    fn record_remote_layer(
+        &mut self,
+        is_backward: bool,
+        layer: u32,
+        step: i64,
+        spikes: Vec<i8>,
+        membrane_v: Option<Vec<f64>>,
+    ) {
+        let (steps, layers) = if is_backward {
+            (
+                &mut self.remote_spike_steps_bwd,
+                &mut self.remote_spikes_bwd,
+            )
+        } else {
+            (
+                &mut self.remote_spike_steps_fwd,
+                &mut self.remote_spikes_fwd,
+            )
+        };
+        steps.insert(layer, step);
+        layers.insert(layer, spikes);
+        match membrane_v {
+            Some(v) => {
+                self.remote_membrane_v.insert(layer, v);
+            }
+            None => {
+                self.remote_membrane_v.remove(&layer);
+            }
+        }
+    }
+}
+
 #[cfg(any(feature = "superdense_executor", feature = "replicated_durability"))]
 fn restore_channel_state(net: &mut ManagedNetwork, state: ManagedChannelState) {
     net.remote_spikes_fwd = state.remote_spikes_fwd.into_iter().collect();
@@ -2332,7 +2555,8 @@ fn restore_channel_state(net: &mut ManagedNetwork, state: ManagedChannelState) {
 }
 
 fn local_channel_state_json(net: &ManagedNetwork) -> Result<String, String> {
-    serde_json::to_string(&capture_channel_state(net)).map_err(|error| error.to_string())
+    serde_json::to_string(&capture_channel_state_with_staged_ingress(net))
+        .map_err(|error| error.to_string())
 }
 
 fn local_channel_state_json_after_sensory_step(
@@ -4181,19 +4405,235 @@ pub(crate) struct PendingExternalSensoryFrame {
     reserved_at: std::time::Instant,
 }
 
-/// Short-lived ingress state shared by the RPC handler and simulation worker.
-/// Its mutex protects only metadata and one bounded frame; biological stepping
-/// never holds it, so a long Runner step cannot starve frame preparation.
+/// Short-lived ingress state shared by the RPC handlers, the spike receive
+/// path and the simulation worker. Its mutex protects only metadata, one
+/// bounded sensory frame and the bounded staged remote layer batches;
+/// biological stepping never holds it, so a long Runner step cannot starve
+/// frame preparation or spike reception.
 struct ExternalSensoryIngress {
     sensory_width: usize,
     sensory_target_layer: u32,
     assigned_layers: Vec<u32>,
     playing: bool,
-    pending: Option<PendingExternalSensoryFrame>,
+    /// Uncommitted reservations, at most one per source session.
+    pending: Vec<PendingExternalSensoryFrame>,
     committed: Option<CommittedExternalSensoryFrame>,
-    last_committed: Option<ExternalSensoryFrameIdentity>,
-    last_committed_digest: Option<[u8; 32]>,
-    legacy_slot_pending: bool,
+    /// Newest committed frame and its digest for each recent source
+    /// session, most recent last; retries and stale sequences are checked
+    /// against the frame's own session.
+    recent_commits: Vec<(ExternalSensoryFrameIdentity, [u8; 32])>,
+    /// Committed frame the running step consumes. It stays in `committed`
+    /// until the step completes, so a failed step can retry it, but a newer
+    /// frame may replace it there without dropping it.
+    in_flight: Option<ExternalSensoryFrameIdentity>,
+    /// Legacy `StreamSpikes` sensory frame staged for the next step; the
+    /// network worker moves it into the Runner input at step start.
+    legacy_spikes: Option<Vec<i8>>,
+    /// Frames replaced by a newer frame before any step consumed them.
+    superseded_frames: u64,
+    /// Remote layer batches received while the Runner may be mid-step.
+    remote_layers: StagedRemoteLayers,
+    /// Activity projection the network worker published, and when.
+    activity: Option<(Arc<NetworkActivityProjection>, std::time::Instant)>,
+    /// Activity readers keep per-step publication on until this instant.
+    activity_demand_until: Option<std::time::Instant>,
+}
+
+/// Upper bound on distinct (direction, layer) channels staged for one
+/// network. A network has tens of layers; the cap only stops a malformed peer
+/// from growing the mailbox without bound.
+const MAX_STAGED_REMOTE_LAYER_CHANNELS: usize = 4096;
+
+/// Remote layer batches staged outside the Runner lock.
+///
+/// The spike receive path stages each batch here instead of waiting for the
+/// Runner lock: a network step can hold that lock for seconds, and one peer
+/// stream carries the spikes of every network. Only the newest batch per
+/// direction and layer is kept. The Runner reads one boundary vector per layer
+/// per step, and a newer batch also replaced an older one when batches were
+/// applied directly. The network worker applies the staged batches at the
+/// start of its next step, in arrival order, with the unchanged admission
+/// rules of [`admit_remote_layer_batch`].
+#[derive(Default)]
+struct StagedRemoteLayers {
+    batches: HashMap<(bool, u32), (u64, SpikeBatch)>,
+    next_arrival: u64,
+    /// Batches refused because the channel cap was reached.
+    refused: u64,
+}
+
+impl StagedRemoteLayers {
+    /// Stage `batch` as the newest state of its channel. A batch older than
+    /// the one already staged for its channel is dropped, as admission would
+    /// drop it after the staged one. Returns false only when the channel cap
+    /// refused it.
+    fn stage(&mut self, batch: SpikeBatch) -> bool {
+        let key = (batch.is_backward, batch.layer_index);
+        match self.batches.get(&key) {
+            Some((_, staged)) if batch.step_index < staged.step_index => return true,
+            Some(_) => {}
+            None if self.batches.len() >= MAX_STAGED_REMOTE_LAYER_CHANNELS => {
+                self.refused += 1;
+                return false;
+            }
+            None => {}
+        }
+        let arrival = self.next_arrival;
+        self.next_arrival = self.next_arrival.wrapping_add(1);
+        self.batches.insert(key, (arrival, batch));
+        true
+    }
+
+    fn take_in_arrival_order(&mut self) -> Vec<SpikeBatch> {
+        let mut staged = self
+            .batches
+            .drain()
+            .map(|(_, staged)| staged)
+            .collect::<Vec<_>>();
+        staged.sort_unstable_by_key(|(arrival, _)| *arrival);
+        staged.into_iter().map(|(_, batch)| batch).collect()
+    }
+
+    fn cloned_in_arrival_order(&self) -> Vec<SpikeBatch> {
+        let mut staged = self.batches.values().collect::<Vec<_>>();
+        staged.sort_unstable_by_key(|(arrival, _)| *arrival);
+        staged.into_iter().map(|(_, batch)| batch.clone()).collect()
+    }
+}
+
+/// Spike batches the orchestrator still has to relay to one target node.
+///
+/// Each target has its own queue and one drain task, so a slow or
+/// unreachable target never delays or drops another target's batches.
+/// Waiting batches coalesce to the newest per network, direction and layer
+/// (the receiver keeps only the newest step per layer anyway) and are sent
+/// in arrival order, so the receiver's stale-step check never drops a batch
+/// because relays overtook each other. A coalesced boundary still satisfies
+/// lock-step admission (`lockstep_boundary_ready` accepts any newer step),
+/// and in lock-step mode a channel never holds two waiting steps: the
+/// upstream shard cannot publish its next boundary before the downstream
+/// shard has received the current one.
+#[derive(Default)]
+struct SpikeRelayTarget {
+    address: String,
+    networks: BTreeMap<String, StagedRemoteLayers>,
+    draining: bool,
+}
+
+/// Discard remote layer batches staged before a channel reset, which would
+/// otherwise be applied after it.
+fn discard_staged_remote_layers(ingress: &ExternalSensoryIngressHandle) {
+    lock_external_sensory_ingress(ingress)
+        .remote_layers
+        .batches
+        .clear();
+}
+
+/// Stage one received batch in its network's mailbox without touching the
+/// Runner lock. The legacy sensory layer shares the one bounded input slot.
+fn stage_incoming_spike_batch(ingress: &ExternalSensoryIngressHandle, batch: SpikeBatch) {
+    if batch.layer_index != EXTERNAL_SENSORY_LAYER_INDEX {
+        let mut state = lock_external_sensory_ingress(ingress);
+        if !state.remote_layers.stage(batch) {
+            let refused = state.remote_layers.refused;
+            drop(state);
+            if refused.is_power_of_two() {
+                nm_err!(
+                    "[warn] refused {} remote layer batches beyond the {} staged channel bound",
+                    refused,
+                    MAX_STAGED_REMOTE_LAYER_CHANNELS
+                );
+            }
+        }
+        return;
+    }
+    // Decode outside the mutex; the width is rechecked before staging.
+    let sensory_len = lock_external_sensory_ingress(ingress).sensory_width;
+    let spikes = spikes_from_transport(
+        &batch.aer_payload,
+        batch.aer_base,
+        &batch.spike_indices,
+        sensory_len,
+    )
+    .unwrap_or_else(|_| vec![0i8; sensory_len]);
+    let mut state = lock_external_sensory_ingress(ingress);
+    if state.sensory_width == spikes.len() {
+        // Latest wins: a newer frame replaces one no step has started.
+        state.supersede_unconsumed_frame();
+        state.legacy_spikes = Some(spikes);
+    } else {
+        drop(state);
+        nm_err!(
+            "[distributed-input] rejected legacy sensory batch for {} at step {} because its width {} no longer matches the network",
+            batch.network_id,
+            batch.step_index,
+            spikes.len()
+        );
+    }
+}
+
+/// Boundary channel maps that admit remote layer state: the live network,
+/// or a captured copy of its channels.
+trait RemoteLayerChannels {
+    fn last_remote_step(&self, is_backward: bool, layer: u32) -> Option<i64>;
+    fn record_remote_layer(
+        &mut self,
+        is_backward: bool,
+        layer: u32,
+        step: i64,
+        spikes: Vec<i8>,
+        membrane_v: Option<Vec<f64>>,
+    );
+}
+
+/// Size of `batch`'s layer when this shard takes remote state for it: the
+/// layer exists here and another shard evaluates it, or this shard keeps only
+/// a warm copy of it.
+fn remote_layer_admission_size(
+    runner: &Runner,
+    redundant_layers: &[u32],
+    batch: &SpikeBatch,
+) -> Option<usize> {
+    let layer_index = batch.layer_index as usize;
+    let layer_size = runner.layer_size(layer_index);
+    if layer_size == 0 {
+        return None;
+    }
+    let is_assigned = runner.is_layer_assigned(layer_index);
+    let is_redundant = redundant_layers.contains(&batch.layer_index);
+    (!is_assigned || is_redundant).then_some(layer_size)
+}
+
+/// Admit one remote layer batch. A step older than the last one received for
+/// its direction and layer is dropped; otherwise its spikes, and the graded
+/// voltages carried with them, become that layer's newest boundary state.
+fn admit_remote_layer_batch(
+    channels: &mut impl RemoteLayerChannels,
+    layer_size: usize,
+    batch: &SpikeBatch,
+) {
+    let stale = channels
+        .last_remote_step(batch.is_backward, batch.layer_index)
+        .is_some_and(|prev| batch.step_index < prev);
+    if stale {
+        return;
+    }
+    let spikes = spikes_from_transport(
+        &batch.aer_payload,
+        batch.aer_base,
+        &batch.spike_indices,
+        layer_size,
+    )
+    .unwrap_or_else(|_| vec![0i8; layer_size]);
+    // Graded release crosses the boundary as voltage.
+    let membrane_v = crate::layer_shard::decode_membrane_v(&batch.membrane_v, layer_size);
+    channels.record_remote_layer(
+        batch.is_backward,
+        batch.layer_index,
+        batch.step_index,
+        spikes,
+        membrane_v,
+    );
 }
 
 type ExternalSensoryIngressHandle = Arc<std::sync::Mutex<ExternalSensoryIngress>>;
@@ -4204,18 +4644,61 @@ impl ExternalSensoryIngress {
         sensory_target_layer: u32,
         assigned_layers: Vec<u32>,
         playing: bool,
-        legacy_slot_pending: bool,
     ) -> Self {
         Self {
             sensory_width,
             sensory_target_layer,
             assigned_layers,
             playing,
-            pending: None,
+            pending: Vec::new(),
             committed: None,
-            last_committed: None,
-            last_committed_digest: None,
-            legacy_slot_pending,
+            recent_commits: Vec::new(),
+            in_flight: None,
+            legacy_spikes: None,
+            superseded_frames: 0,
+            remote_layers: StagedRemoteLayers::default(),
+            activity: None,
+            activity_demand_until: None,
+        }
+    }
+
+    /// Newest committed frame of `identity`'s source session.
+    fn last_commit_of_session(
+        &self,
+        identity: &ExternalSensoryFrameIdentity,
+    ) -> Option<&(ExternalSensoryFrameIdentity, [u8; 32])> {
+        self.recent_commits
+            .iter()
+            .rev()
+            .find(|(committed, _)| same_sensory_session(committed, identity))
+    }
+
+    fn record_commit(&mut self, identity: ExternalSensoryFrameIdentity, digest: [u8; 32]) {
+        self.recent_commits
+            .retain(|(committed, _)| !same_sensory_session(committed, &identity));
+        if self.recent_commits.len() >= MAX_SENSORY_SESSIONS {
+            self.recent_commits.remove(0);
+        }
+        self.recent_commits.push((identity, digest));
+    }
+
+    /// Latest-wins admission: clear the next-step frame a newer one replaces.
+    /// A committed frame already handed to the running step is not dropped;
+    /// that step still applies it.
+    fn supersede_unconsumed_frame(&mut self) {
+        let committed_dropped = self
+            .committed
+            .take()
+            .is_some_and(|frame| self.in_flight.as_ref() != Some(&frame.identity));
+        let legacy_dropped = self.legacy_spikes.take().is_some();
+        if committed_dropped || legacy_dropped {
+            self.superseded_frames += 1;
+            if self.superseded_frames.is_power_of_two() {
+                nm_log!(
+                    "[distributed-input] {} sensory frames superseded by a newer frame before a step consumed them",
+                    self.superseded_frames
+                );
+            }
         }
     }
 
@@ -4225,6 +4708,17 @@ impl ExternalSensoryIngress {
         self.assigned_layers = net.assigned_layers.clone();
         self.playing = net.playing;
     }
+}
+
+/// Concurrent source sessions that may hold a sensory reservation on one
+/// network; their latest commits are remembered for idempotent retries.
+const MAX_SENSORY_SESSIONS: usize = 8;
+
+fn same_sensory_session(
+    left: &ExternalSensoryFrameIdentity,
+    right: &ExternalSensoryFrameIdentity,
+) -> bool {
+    left.source_node_id == right.source_node_id && left.session_id == right.session_id
 }
 
 fn lock_external_sensory_ingress(
@@ -4237,15 +4731,18 @@ fn lock_external_sensory_ingress(
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-/// Prepare one frame synchronously while holding only the ingress mailbox.
-/// `None` means the one-frame slot is still occupied and the caller may wait
-/// without retaining a mutex guard across an async suspension.
+/// Reserve one frame while holding only the ingress mailbox and return
+/// whether this exact frame was already applied. Admission is latest-wins: a
+/// newer frame of the same source session replaces that session's
+/// uncommitted reservation (other sessions keep theirs), and commit replaces
+/// a frame no step has started, so preparation never waits for the previous
+/// frame to be consumed.
 fn try_prepare_external_sensory_frame(
     ingress: &ExternalSensoryIngressHandle,
     identity: &ExternalSensoryFrameIdentity,
     spikes: &[i8],
     wire_spikes: &[u8],
-) -> Result<Option<bool>, Status> {
+) -> Result<bool, Status> {
     let mut state = lock_external_sensory_ingress(ingress);
     if !state.playing {
         return Err(Status::failed_precondition("managed network is paused"));
@@ -4265,51 +4762,62 @@ fn try_prepare_external_sensory_frame(
             state.sensory_width
         )));
     }
-    if state.last_committed.as_ref() == Some(identity) {
-        if state.last_committed_digest != Some(external_sensory_spike_digest(wire_spikes)) {
-            return Err(Status::invalid_argument(
-                "a sensory frame sequence was reused with different spike values",
+    if let Some((last, digest)) = state.last_commit_of_session(identity) {
+        if last == identity {
+            if *digest != external_sensory_spike_digest(wire_spikes) {
+                return Err(Status::invalid_argument(
+                    "a sensory frame sequence was reused with different spike values",
+                ));
+            }
+            return Ok(true);
+        }
+        if identity.sequence < last.sequence {
+            return Err(Status::failed_precondition(
+                "external sensory frame sequence is stale",
             ));
         }
-        return Ok(Some(true));
-    }
-    if state.last_committed.as_ref().is_some_and(|last| {
-        last.source_node_id == identity.source_node_id
-            && last.session_id == identity.session_id
-            && identity.sequence < last.sequence
-    }) {
-        return Err(Status::failed_precondition(
-            "external sensory frame sequence is stale",
-        ));
     }
 
     let now = std::time::Instant::now();
-    if state.pending.as_ref().is_some_and(|pending| {
-        now.duration_since(pending.reserved_at) > EXTERNAL_SENSORY_RESERVATION_TTL
-    }) {
-        state.pending = None;
-    }
-    if let Some(pending) = state.pending.as_ref() {
+    state.pending.retain(|pending| {
+        now.duration_since(pending.reserved_at) <= EXTERNAL_SENSORY_RESERVATION_TTL
+    });
+    if let Some(index) = state
+        .pending
+        .iter()
+        .position(|pending| same_sensory_session(&pending.identity, identity))
+    {
+        let pending = &state.pending[index];
         if pending.identity == *identity {
             if pending.spikes != spikes {
                 return Err(Status::invalid_argument(
                     "a sensory frame sequence was reused with different spike values",
                 ));
             }
-            return Ok(Some(false));
+            return Ok(false);
         }
-        return Ok(None);
-    }
-    if state.committed.is_some() || state.legacy_slot_pending {
-        return Ok(None);
+        if identity.sequence < pending.identity.sequence {
+            return Err(Status::failed_precondition(
+                "external sensory frame sequence is stale",
+            ));
+        }
+        // Latest wins within the session: the newer frame takes its
+        // reservation; a late commit of the replaced frame fails as not
+        // owning the prepared slot.
+        state.superseded_frames += 1;
+        state.pending.remove(index);
+    } else if state.pending.len() >= MAX_SENSORY_SESSIONS {
+        return Err(Status::resource_exhausted(
+            "too many sensory sessions hold reservations on this network",
+        ));
     }
 
-    state.pending = Some(PendingExternalSensoryFrame {
+    state.pending.push(PendingExternalSensoryFrame {
         identity: identity.clone(),
         spikes: spikes.to_vec(),
         reserved_at: now,
     });
-    Ok(Some(false))
+    Ok(false)
 }
 
 fn external_sensory_identity(frame: &proto::SensoryInputFrame) -> ExternalSensoryFrameIdentity {
@@ -4586,6 +5094,227 @@ impl DisplayActivityHistory {
     }
 }
 
+/// An activity read keeps the network worker publishing a projection after
+/// every step for this long.
+const ACTIVITY_DEMAND_WINDOW: Duration = Duration::from_secs(10);
+/// Without a recent reader the projection is refreshed at most this often,
+/// so the first read after an idle period sees state at most this old.
+const ACTIVITY_IDLE_PUBLISH_INTERVAL: Duration = Duration::from_secs(1);
+/// Until the worker's first publication an activity read may wait this long
+/// for the Runner (a shared-brain first step takes up to ~2.5 s).
+const ACTIVITY_FIRST_READ_WAIT: Duration = Duration::from_secs(3);
+
+/// What `GetNetworkActivity` reports for one network after its latest step,
+/// before the node's provisional-preload mask. The network worker publishes
+/// it in the ingress mailbox so activity readers never wait for the Runner
+/// lock, which a step can hold for seconds.
+#[derive(Clone)]
+struct NetworkActivityProjection {
+    sensory: Vec<i8>,
+    sensory_history: Vec<DisplayActivityFrame>,
+    hidden: Vec<Vec<i8>>,
+    output: Vec<i8>,
+    output_history: Vec<DisplayActivityFrame>,
+    sim_step: u64,
+    sim_time_ms: f64,
+    output_source_layer: u32,
+    output_stage_assigned: bool,
+    sensory_target_layer: u32,
+    sensory_stage_assigned: bool,
+    neuromod_sample: crate::aarnn::neuromodulation::NeuromodSample,
+}
+
+impl NetworkActivityProjection {
+    /// Copy the bounded display projection of `net`. The stage flags ignore
+    /// the node's provisional mark, which the reader applies.
+    fn capture(net: &ManagedNetwork) -> Self {
+        let sim_step = net.runner.t as u64;
+        let sim_time_ms = net.runner.t_ms;
+        let sensory_target_layer = net.runner.get_io_layers().0;
+        let sensory_target_layer_u32 = sensory_target_layer.min(u32::MAX as usize) as u32;
+        let sensory_stage_assigned = if net.assigned_layers.is_empty() {
+            net.runner.layer_range.is_none()
+        } else {
+            net.assigned_layers.contains(&sensory_target_layer_u32)
+        };
+        let (sensory, sensory_history) = if sensory_stage_assigned {
+            let history = if net
+                .display_activity
+                .sensory
+                .front()
+                .is_some_and(|frame| frame.step == sim_step)
+            {
+                net.display_activity
+                    .sensory
+                    .iter()
+                    .cloned()
+                    .collect::<Vec<_>>()
+            } else {
+                net.runner
+                    .spk_hist_s
+                    .iter()
+                    .take(DISPLAY_ACTIVITY_HISTORY_STEPS)
+                    .enumerate()
+                    .filter_map(|(offset, frame)| {
+                        sim_step.checked_sub(offset as u64).map(|step| {
+                            DisplayActivityFrame::from_dense(
+                                step,
+                                frame.iter().copied().enumerate(),
+                            )
+                        })
+                    })
+                    .collect::<Vec<_>>()
+            };
+            let current = net
+                .runner
+                .spk_hist_s
+                .front()
+                .map(|frame| frame.iter().copied().collect::<Vec<i8>>())
+                .unwrap_or_else(|| vec![0; net.runner.net.num_sensory_neurons]);
+            (current, history)
+        } else {
+            (Vec::new(), Vec::new())
+        };
+        let hidden = net
+            .runner
+            .last_spk_h
+            .iter()
+            .map(|layer| layer.iter().copied().collect::<Vec<i8>>())
+            .collect::<Vec<_>>();
+        let output_source_layer = if net.runner.net.io_channels_are_biological {
+            net.runner.net.num_hidden_layers
+        } else {
+            net.runner.get_io_layers().1
+        };
+        let output_source_layer_u32 = output_source_layer.min(u32::MAX as usize) as u32;
+        let output_stage_assigned = if net.assigned_layers.is_empty() {
+            // Empty active ownership is a complete local network only
+            // when its Runner is unsliced. A warm compatibility copy
+            // retains a layer range but owns no active effects.
+            net.runner.layer_range.is_none()
+        } else {
+            net.assigned_layers.contains(&output_source_layer_u32)
+        };
+        let (output, output_history) = if output_stage_assigned {
+            let history = if net
+                .display_activity
+                .output
+                .front()
+                .is_some_and(|frame| frame.step == sim_step)
+            {
+                net.display_activity
+                    .output
+                    .iter()
+                    .cloned()
+                    .collect::<Vec<_>>()
+            } else {
+                net.runner
+                    .spk_hist_o
+                    .iter()
+                    .take(DISPLAY_ACTIVITY_HISTORY_STEPS)
+                    .enumerate()
+                    .filter_map(|(offset, frame)| {
+                        sim_step.checked_sub(offset as u64).map(|step| {
+                            DisplayActivityFrame::from_dense(
+                                step,
+                                frame.iter().copied().enumerate(),
+                            )
+                        })
+                    })
+                    .collect::<Vec<_>>()
+            };
+            (
+                net.runner.last_spk_o.iter().copied().collect::<Vec<i8>>(),
+                history,
+            )
+        } else {
+            (Vec::new(), Vec::new())
+        };
+        Self {
+            sensory,
+            sensory_history,
+            hidden,
+            output,
+            output_history,
+            sim_step,
+            sim_time_ms,
+            output_source_layer: output_source_layer_u32,
+            output_stage_assigned,
+            sensory_target_layer: sensory_target_layer_u32,
+            sensory_stage_assigned,
+            neuromod_sample: net.runner.neuromod_sample,
+        }
+    }
+
+    /// A provisional preload is not part of the placement: it owns no stage
+    /// until the orchestrator's LoadNetwork has been applied.
+    fn mask_provisional_copy(&mut self) {
+        self.sensory_stage_assigned = false;
+        self.sensory.clear();
+        self.sensory_history.clear();
+        self.output_stage_assigned = false;
+        self.output.clear();
+        self.output_history.clear();
+    }
+
+    fn into_response(self, network_id: String) -> NetworkActivityResponse {
+        let ts_us = (self.sim_time_ms * 1000.0) as u64;
+        let sensory_exchange = encode_exchange(ts_us, 0, &self.sensory);
+        let sensory = SpikeIndices {
+            indices: sensory_exchange.spike_indices,
+            aer_payload: sensory_exchange.aer_payload,
+            aer_base: sensory_exchange.aer_base,
+        };
+        let sensory_history = self
+            .sensory_history
+            .into_iter()
+            .map(|frame| frame.into_proto(ts_us))
+            .collect::<Vec<_>>();
+        let hidden = self
+            .hidden
+            .iter()
+            .map(|layer_vec| {
+                let exchange = encode_exchange(ts_us, 0, layer_vec);
+                SpikeIndices {
+                    indices: exchange.spike_indices,
+                    aer_payload: exchange.aer_payload,
+                    aer_base: exchange.aer_base,
+                }
+            })
+            .collect::<Vec<_>>();
+        let output = if self.output_stage_assigned {
+            let exchange = encode_exchange(ts_us, 0, &self.output);
+            SpikeIndices {
+                indices: exchange.spike_indices,
+                aer_payload: exchange.aer_payload,
+                aer_base: exchange.aer_base,
+            }
+        } else {
+            SpikeIndices::default()
+        };
+        let output_history = self
+            .output_history
+            .into_iter()
+            .map(|frame| frame.into_proto(ts_us))
+            .collect::<Vec<_>>();
+        NetworkActivityResponse {
+            network_id,
+            sensory: Some(sensory),
+            hidden,
+            output: Some(output),
+            sim_step: self.sim_step,
+            sim_time_ms: self.sim_time_ms,
+            output_history,
+            output_source_layer: self.output_source_layer,
+            output_stage_assigned: self.output_stage_assigned,
+            sensory_history,
+            sensory_stage_assigned: self.sensory_stage_assigned,
+            sensory_target_layer: self.sensory_target_layer,
+            neuromod: Some(neuromod_state_proto(&self.neuromod_sample)),
+        }
+    }
+}
+
 pub struct ManagedNetwork {
     pub id: String,
     pub runner: Runner,
@@ -4761,7 +5490,6 @@ impl ManagedNetwork {
                 runner.net.sensory_target_layer.unwrap_or(0) as u32,
                 Vec::new(),
                 false,
-                false,
             )));
         Self {
             id,
@@ -4796,6 +5524,59 @@ impl ManagedNetwork {
             workspace_binding: None,
             fpaa_link: FpaaLinkState::default(),
         }
+    }
+
+    /// Apply the input staged in the ingress mailbox since the last step:
+    /// remote layer batches in arrival order, and a legacy sensory frame when
+    /// the Runner input slot is free. Called by the network worker at step
+    /// start, while it holds the Runner lock.
+    fn admit_staged_ingress(&mut self) {
+        let (batches, legacy_sensory) = {
+            let mut ingress = lock_external_sensory_ingress(&self.external_sensory_ingress);
+            let legacy_sensory = if self.external_sensory_spikes.is_none() {
+                ingress.legacy_spikes.take()
+            } else {
+                None
+            };
+            (
+                ingress.remote_layers.take_in_arrival_order(),
+                legacy_sensory,
+            )
+        };
+        if legacy_sensory.is_some() {
+            self.external_sensory_spikes = legacy_sensory;
+        }
+        for batch in &batches {
+            if let Some(layer_size) =
+                remote_layer_admission_size(&self.runner, &self.redundant_layers, batch)
+            {
+                admit_remote_layer_batch(self, layer_size, batch);
+            }
+        }
+    }
+
+    /// Publish this network's activity projection for lock-free readers:
+    /// after every step while a reader polled within the demand window,
+    /// otherwise at most once per idle interval. Called by the network
+    /// worker while it holds the Runner lock.
+    fn publish_activity(&self) {
+        let now = std::time::Instant::now();
+        {
+            let ingress = lock_external_sensory_ingress(&self.external_sensory_ingress);
+            let demanded = ingress
+                .activity_demand_until
+                .is_some_and(|until| now < until);
+            let idle_refresh_due = ingress.activity.as_ref().is_none_or(|(_, published_at)| {
+                now.duration_since(*published_at) >= ACTIVITY_IDLE_PUBLISH_INTERVAL
+            });
+            if !demanded && !idle_refresh_due {
+                return;
+            }
+        }
+        // Copy outside the mailbox mutex; the receive path shares it.
+        let projection = Arc::new(NetworkActivityProjection::capture(self));
+        lock_external_sensory_ingress(&self.external_sensory_ingress).activity =
+            Some((projection, now));
     }
 
     /// Whether this node steps any of the network's layers. A warm-only
@@ -5979,6 +6760,11 @@ pub struct DistributedNode {
     /// the worker was OOM-killed (29 Nov 2026). Waiting requests stay
     /// cancellable; only the running export holds the permit.
     snapshot_export_gate: Arc<tokio::sync::Semaphore>,
+    /// The orchestrator's relay queues of received spike batches, one per
+    /// target node (see [`SpikeRelayTarget`]).
+    spike_relay_queues: Arc<std::sync::Mutex<HashMap<String, SpikeRelayTarget>>>,
+    /// Relayed batches refused by a full per-target queue.
+    spike_relays_dropped: Arc<std::sync::atomic::AtomicU64>,
     /// Node-owned management dispatch registry. Keeping this handle on the
     /// node makes live-runtime registration explicit and prevents `main` from
     /// accidentally creating a registry disconnected from worker state.
@@ -6024,6 +6810,57 @@ struct NetworkWorkerHandles {
     worker: tokio::task::JoinHandle<()>,
     output: tokio::task::JoinHandle<()>,
     autosave: tokio::task::JoinHandle<()>,
+}
+
+/// Exit status of a node whose network worker panicked (EX_SOFTWARE).
+pub const EXIT_WORKER_PANICKED: i32 = 70;
+
+/// Take out the workers whose task has ended. One that ended normally (its
+/// network was unloaded or replaced, or its output queue closed) is started
+/// again by the supervisor while its network is still hosted. Returns the
+/// first one that panicked, with the panic message.
+///
+/// A panicked worker cannot be resumed: the panic left its network
+/// half-stepped. Meanwhile the node keeps heartbeating, so the orchestrator
+/// never moves the network's layers and the network stalls (7 Dec 2026: the
+/// shared brain on qc02 and qc03, until the nodes were restarted by hand).
+/// The supervisor therefore exits the node; see [`EXIT_WORKER_PANICKED`].
+async fn reap_finished_workers(
+    workers: &mut HashMap<String, NetworkWorkerHandles>,
+) -> Option<(String, String)> {
+    let finished: Vec<String> = workers
+        .iter()
+        .filter(|(_, handles)| handles.worker.is_finished())
+        .map(|(network_id, _)| network_id.clone())
+        .collect();
+    let mut panicked = None;
+    for network_id in finished {
+        let Some(handles) = workers.remove(&network_id) else {
+            continue;
+        };
+        match handles.worker.await {
+            Err(error) if error.is_panic() => {
+                if panicked.is_none() {
+                    panicked = Some((network_id, panic_message(error.into_panic())));
+                }
+            }
+            _ => {
+                let _ = handles.output.await;
+                let _ = handles.autosave.await;
+            }
+        }
+    }
+    panicked
+}
+
+fn panic_message(payload: Box<dyn std::any::Any + Send>) -> String {
+    if let Some(message) = payload.downcast_ref::<&'static str>() {
+        (*message).to_string()
+    } else if let Some(message) = payload.downcast_ref::<String>() {
+        message.clone()
+    } else {
+        "non-string panic payload".to_string()
+    }
 }
 
 #[derive(Clone, Default)]
@@ -6148,6 +6985,8 @@ impl DistributedNode {
             network_resource_cache: Arc::new(std::sync::RwLock::new(HashMap::new())),
             rebalance_gate: Arc::new(tokio::sync::Mutex::new(())),
             snapshot_export_gate: Arc::new(tokio::sync::Semaphore::new(1)),
+            spike_relay_queues: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            spike_relays_dropped: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             migration_executor_registry:
                 crate::migration_executor::MigrationExecutorRegistry::default(),
             stable_shard_data_plane,
@@ -7458,20 +8297,7 @@ impl DistributedNode {
                 .collect::<Vec<_>>()
         };
         let wire_spikes = spikes.iter().map(|spike| *spike as u8).collect::<Vec<_>>();
-        let deadline = tokio::time::Instant::now() + EXTERNAL_SENSORY_RESERVATION_TTL;
-        loop {
-            if let Some(already_applied) =
-                try_prepare_external_sensory_frame(ingress, &identity, &spikes, &wire_spikes)?
-            {
-                return Ok(already_applied);
-            }
-            if tokio::time::Instant::now() >= deadline {
-                return Err(Status::deadline_exceeded(
-                    "timed out waiting for the preceding sensory frame to be consumed",
-                ));
-            }
-            tokio::time::sleep(Duration::from_millis(1)).await;
-        }
+        try_prepare_external_sensory_frame(ingress, &identity, &spikes, &wire_spikes)
     }
 
     async fn commit_local_sensory_frame(
@@ -7480,29 +8306,32 @@ impl DistributedNode {
         identity: &ExternalSensoryFrameIdentity,
     ) -> Result<bool, Status> {
         let mut state = lock_external_sensory_ingress(ingress);
-        if state.last_committed.as_ref() == Some(identity) {
+        if state
+            .last_commit_of_session(identity)
+            .is_some_and(|(last, _)| last == identity)
+        {
             return Ok(true);
         }
-        let Some(pending) = state.pending.take() else {
+        let Some(index) = state
+            .pending
+            .iter()
+            .position(|pending| same_sensory_session(&pending.identity, identity))
+        else {
             return Err(Status::failed_precondition(
                 "sensory frame was not prepared",
             ));
         };
-        if &pending.identity != identity {
-            state.pending = Some(pending);
+        if &state.pending[index].identity != identity {
             return Err(Status::failed_precondition(
                 "a different sensory frame owns the prepared slot",
             ));
         }
-        if state.legacy_slot_pending || state.committed.is_some() {
-            state.pending = Some(pending);
-            return Err(Status::resource_exhausted(
-                "the previous sensory frame has not been consumed",
-            ));
-        }
+        let pending = state.pending.remove(index);
+        // Latest wins across sessions too: replace a frame no step has
+        // started. Its own commit was already acknowledged.
+        state.supersede_unconsumed_frame();
         let digest = external_sensory_i8_digest(&pending.spikes);
-        state.last_committed_digest = Some(digest);
-        state.last_committed = Some(identity.clone());
+        state.record_commit(identity.clone(), digest);
         state.committed = Some(CommittedExternalSensoryFrame {
             identity: pending.identity,
             spikes: pending.spikes,
@@ -7515,14 +8344,9 @@ impl DistributedNode {
         ingress: &ExternalSensoryIngressHandle,
         identity: &ExternalSensoryFrameIdentity,
     ) {
-        let mut ingress = lock_external_sensory_ingress(ingress);
-        if ingress
+        lock_external_sensory_ingress(ingress)
             .pending
-            .as_ref()
-            .is_some_and(|pending| &pending.identity == identity)
-        {
-            ingress.pending = None;
-        }
+            .retain(|pending| &pending.identity != identity);
     }
 
     fn local_sensory_ingress(&self, network_id: &str) -> Option<ExternalSensoryIngressHandle> {
@@ -7538,7 +8362,6 @@ impl DistributedNode {
         &self,
         ingress: &ExternalSensoryIngressHandle,
         identity: Option<&ExternalSensoryFrameIdentity>,
-        consumed_legacy_slot: bool,
     ) {
         let mut state = lock_external_sensory_ingress(ingress);
         if let Some(identity) = identity
@@ -7549,15 +8372,17 @@ impl DistributedNode {
         {
             state.committed = None;
         }
-        if consumed_legacy_slot {
-            state.legacy_slot_pending = false;
-        }
+        state.in_flight = None;
     }
 
-    fn committed_sensory_frame(
+    /// Hand the committed frame, if any, to the step that is starting.
+    fn start_committed_sensory_frame(
         ingress: &ExternalSensoryIngressHandle,
     ) -> Option<CommittedExternalSensoryFrame> {
-        lock_external_sensory_ingress(ingress).committed.clone()
+        let mut state = lock_external_sensory_ingress(ingress);
+        let frame = state.committed.clone();
+        state.in_flight = frame.as_ref().map(|frame| frame.identity.clone());
+        frame
     }
 
     async fn prepare_remote_sensory_frame(
@@ -9081,7 +9906,22 @@ impl DistributedNode {
                     return;
                 }
             };
-            let response = client.stream_spikes(request).await;
+            let response = match tokio::time::timeout(
+                SPIKE_STREAM_START_TIMEOUT,
+                client.stream_spikes(request),
+            )
+            .await
+            {
+                Ok(response) => response,
+                Err(_) => {
+                    nm_err!(
+                        "[warn] spike stream start {} timed out after {:?}",
+                        addr,
+                        SPIKE_STREAM_START_TIMEOUT
+                    );
+                    return;
+                }
+            };
 
             let mut inbound = match response {
                 Ok(resp) => {
@@ -9106,97 +9946,108 @@ impl DistributedNode {
         });
     }
 
+    /// Admit one received batch. The batch is staged in its network's ingress
+    /// mailbox and applied by the network worker at its next step, so this
+    /// receive path never waits for the Runner lock: a step can hold that lock
+    /// for seconds, and one peer stream carries the spikes of every network.
     async fn handle_incoming_spike_batch(&self, batch: SpikeBatch, exclude_node: Option<String>) {
-        let (network, is_orchestrator) = {
+        let (ingress, is_orchestrator) = {
             let state_lock = self.state.read().await;
             (
-                state_lock.networks.get(&batch.network_id).cloned(),
+                state_lock
+                    .sensory_ingress_mailboxes
+                    .get(&batch.network_id)
+                    .cloned(),
                 state_lock.is_orchestrator,
             )
         };
 
-        if let Some(net_arc) = network {
-            let mut net = net_arc.write().await;
-            if batch.layer_index == EXTERNAL_SENSORY_LAYER_INDEX {
-                let sensory_len = net.runner.net.num_sensory_neurons;
-                let spikes = spikes_from_transport(
-                    &batch.aer_payload,
-                    batch.aer_base,
-                    &batch.spike_indices,
-                    sensory_len,
-                )
-                .unwrap_or_else(|_| vec![0i8; sensory_len]);
-                let ingress_handle = net.external_sensory_ingress.clone();
-                let mut ingress = lock_external_sensory_ingress(&ingress_handle);
-                if net.external_sensory_spikes.is_none()
-                    && ingress.pending.is_none()
-                    && ingress.committed.is_none()
-                    && !ingress.legacy_slot_pending
-                {
-                    net.external_sensory_spikes = Some(spikes);
-                    ingress.legacy_slot_pending = true;
-                } else {
-                    nm_err!(
-                        "[distributed-input] rejected legacy sensory batch for {} at step {} because its bounded input slot is occupied",
-                        batch.network_id,
-                        batch.step_index
-                    );
-                }
-            } else {
-                let layer_index = batch.layer_index as usize;
-                let layer_size = net.runner.layer_size(layer_index);
-                if layer_size != 0 {
-                    let is_assigned = net.runner.is_layer_assigned(layer_index);
-                    let is_redundant = net.redundant_layers.contains(&batch.layer_index);
-                    if !is_assigned || is_redundant {
-                        let step_map = if batch.is_backward {
-                            &mut net.remote_spike_steps_bwd
-                        } else {
-                            &mut net.remote_spike_steps_fwd
-                        };
-                        let stale = step_map
-                            .get(&batch.layer_index)
-                            .map(|prev| batch.step_index < *prev)
-                            .unwrap_or(false);
-                        if !stale {
-                            step_map.insert(batch.layer_index, batch.step_index);
-                            let spikes = spikes_from_transport(
-                                &batch.aer_payload,
-                                batch.aer_base,
-                                &batch.spike_indices,
-                                layer_size,
-                            )
-                            .unwrap_or_else(|_| vec![0i8; layer_size]);
-                            // Graded release crosses the boundary as voltage.
-                            match crate::layer_shard::decode_membrane_v(
-                                &batch.membrane_v,
-                                layer_size,
-                            ) {
-                                Some(v) => {
-                                    net.remote_membrane_v.insert(batch.layer_index, v);
-                                }
-                                None => {
-                                    net.remote_membrane_v.remove(&batch.layer_index);
-                                }
-                            }
-                            if batch.is_backward {
-                                net.remote_spikes_bwd.insert(batch.layer_index, spikes);
-                            } else {
-                                net.remote_spikes_fwd.insert(batch.layer_index, spikes);
-                            }
-                        }
-                    }
-                }
-            }
+        let relay = is_orchestrator.then(|| batch.clone());
+        if let Some(ingress) = ingress {
+            stage_incoming_spike_batch(&ingress, batch);
         }
 
-        if is_orchestrator {
-            self.send_spike_batches(
-                &batch.network_id,
-                std::slice::from_ref(&batch),
-                exclude_node.as_deref(),
-            )
+        if let Some(batch) = relay {
+            self.relay_spike_batch(batch, exclude_node).await;
+        }
+    }
+
+    /// Queue a received batch for the network's other shards. Each target's
+    /// drain task does the sending, so the receive loop never waits on
+    /// outbound transport (a burst fallback waits up to its timeout).
+    async fn relay_spike_batch(&self, batch: SpikeBatch, exclude_node: Option<String>) {
+        let targets = self
+            .spike_targets_for_network(&batch.network_id, exclude_node.as_deref())
             .await;
+        for (key, address) in targets {
+            let (accepted, start_drain) = {
+                let mut queues = self
+                    .spike_relay_queues
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let target = queues.entry(key.clone()).or_default();
+                target.address = address;
+                let accepted = target
+                    .networks
+                    .entry(batch.network_id.clone())
+                    .or_default()
+                    .stage(batch.clone());
+                (accepted, !std::mem::replace(&mut target.draining, true))
+            };
+            if !accepted {
+                let dropped = self
+                    .spike_relays_dropped
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                    + 1;
+                if dropped.is_power_of_two() {
+                    nm_err!(
+                        "[warn] dropped {} orchestrator spike relays beyond the {} channel bound of a target queue",
+                        dropped,
+                        MAX_STAGED_REMOTE_LAYER_CHANNELS
+                    );
+                }
+            }
+            if start_drain {
+                let node = self.clone();
+                tokio::spawn(async move { node.drain_spike_relay(key).await });
+            }
+        }
+    }
+
+    /// Send one target's queued relays, oldest first, until its queue is
+    /// empty. Only this task sends relays to that target.
+    async fn drain_spike_relay(&self, key: String) {
+        loop {
+            let (address, rounds) = {
+                let mut queues = self
+                    .spike_relay_queues
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let Some(target) = queues.get_mut(&key) else {
+                    return;
+                };
+                let rounds = target
+                    .networks
+                    .iter_mut()
+                    .map(|(network_id, staged)| {
+                        (network_id.clone(), staged.take_in_arrival_order())
+                    })
+                    .filter(|(_, batches)| !batches.is_empty())
+                    .collect::<Vec<_>>();
+                if rounds.is_empty() {
+                    queues.remove(&key);
+                    return;
+                }
+                (target.address.clone(), rounds)
+            };
+            for (network_id, batches) in rounds {
+                self.send_spike_batches_to(
+                    &network_id,
+                    &batches,
+                    vec![(key.clone(), address.clone())],
+                )
+                .await;
+            }
         }
     }
 
@@ -9534,6 +10385,16 @@ impl DistributedNode {
         let targets = self
             .spike_targets_for_network(network_id, exclude_node)
             .await;
+        self.send_spike_batches_to(network_id, batches, targets)
+            .await;
+    }
+
+    async fn send_spike_batches_to(
+        &self,
+        network_id: &str,
+        batches: &[SpikeBatch],
+        targets: Vec<(String, String)>,
+    ) {
         if targets.is_empty() {
             return;
         }
@@ -10733,6 +11594,7 @@ impl DistributedNode {
                     net.remote_spike_steps_fwd.clear();
                     net.remote_spike_steps_bwd.clear();
                     net.remote_membrane_v.clear();
+                    discard_staged_remote_layers(&net.external_sensory_ingress);
                     net.shard_lockstep_origin = None;
 
                     // Peak memory of a real change: the payload bytes were
@@ -11067,7 +11929,6 @@ impl DistributedNode {
                             runner.net.sensory_target_layer.unwrap_or(0) as u32,
                             active_layers.clone(),
                             playing,
-                            recovered_channel.external_sensory_spikes.is_some(),
                         )));
                     let mut state = self.state.write().await;
                     state
@@ -11249,6 +12110,26 @@ impl DistributedNode {
                 break;
             }
 
+            // A panicked worker leaves its network half-stepped and silent
+            // while this node still heartbeats. Exit: the service manager
+            // (systemd Restart=always, a pod's restart policy) starts a fresh
+            // process that rejoins and is given load again, and if it stays
+            // away past PEER_STALE_AFTER the orchestrator fails its networks
+            // over and rebalances. No final snapshot is written, so the
+            // half-stepped state is never persisted.
+            if let Some((network_id, reason)) = reap_finished_workers(&mut workers).await {
+                nm_err!(
+                    "[fatal] Node {} network {} worker panicked ({}); exiting with status {} so \
+                     the network fails over and a fresh node rejoins and is rebalanced",
+                    node_id,
+                    network_id,
+                    reason,
+                    EXIT_WORKER_PANICKED
+                );
+                crate::obs::flush_log();
+                std::process::exit(EXIT_WORKER_PANICKED);
+            }
+
             let networks = {
                 let state = self.state.read().await;
                 state
@@ -11392,6 +12273,8 @@ impl DistributedNode {
         );
         // Resource pacing for this network on this node (see monitor::Pacer).
         let mut pacer = crate::monitor::Pacer::new(format!("node {node_id} network {network_id}"));
+        let depth_config = aarnn_depth_controller_config();
+        let mut depth_controller = AarnnDepthController::default();
         loop {
             if *shutdown.borrow() {
                 break;
@@ -11405,6 +12288,11 @@ impl DistributedNode {
                     }
                 }
                 crate::monitor::PaceAction::Hold(pause) => {
+                    // Commands can change a held network; keep readers
+                    // current without waiting for the Runner lock.
+                    if let Ok(net) = net_arc.try_read() {
+                        net.publish_activity();
+                    }
                     tokio::select! {
                         _ = shutdown.changed() => {}
                         _ = tokio::time::sleep(pause) => {}
@@ -11418,6 +12306,7 @@ impl DistributedNode {
                         lock_external_sensory_ingress(&sensory_ingress).sync_network_metadata(&net);
                         nm_err!("[error] {}", reason);
                     }
+                    net.publish_activity();
                     continue;
                 }
             }
@@ -11448,6 +12337,8 @@ impl DistributedNode {
             };
             let mut net = net_arc.write().await;
             if !net.playing {
+                // Commands can change a paused network; keep readers current.
+                net.publish_activity();
                 drop(net);
                 tokio::select! {
                     _ = shutdown.changed() => {}
@@ -11455,6 +12346,7 @@ impl DistributedNode {
                 }
                 continue;
             }
+            net.admit_staged_ingress();
             if let Err(error) = net.admit_shard_step() {
                 nm_err!(
                     "[warn] Refusing network {} step because shard ownership evidence is stale: {}",
@@ -11481,8 +12373,6 @@ impl DistributedNode {
                     continue;
                 }
                 let external_sensory = net.external_sensory_spikes.take();
-                let consumed_legacy_slot = external_sensory.is_some()
-                    && lock_external_sensory_ingress(&sensory_ingress).legacy_slot_pending;
                 let stable_start = std::time::Instant::now();
                 let poll = match net.poll_stable_executor_sensory(external_sensory.as_deref()) {
                     Ok(poll) => poll,
@@ -11497,13 +12387,14 @@ impl DistributedNode {
                         continue;
                     }
                 };
-                self.finish_local_sensory_step(&sensory_ingress, None, consumed_legacy_slot);
+                self.finish_local_sensory_step(&sensory_ingress, None);
                 let elapsed = stable_start.elapsed().as_secs_f32() * 1000.0;
                 if net.avg_step_time_ms == 0.0 {
                     net.avg_step_time_ms = elapsed;
                 } else {
                     net.avg_step_time_ms = 0.9 * net.avg_step_time_ms + 0.1 * elapsed;
                 }
+                net.publish_activity();
                 if poll.budget_exhausted {
                     nm_log!(
                         "[info] Stable network {} retained {} bounded causal events for the next poll",
@@ -11551,22 +12442,24 @@ impl DistributedNode {
                 }
             }
 
+            // The depth controller measures the step's own work, not the
+            // waits for the Runner lock above.
+            let compute_start = std::time::Instant::now();
+
             // The input queues are drained into the compatibility kernel
             // before the step. Keep an owned pre-step image so a failed
             // durable publication can retry the exact same admission
             // without silently losing queued causal input.
-            let had_legacy_sensory_slot = net.external_sensory_spikes.is_some();
-            let queued_sensory = Self::committed_sensory_frame(&sensory_ingress);
-            let consumed_sensory_identity = if !had_legacy_sensory_slot {
-                queued_sensory.as_ref().map(|frame| frame.identity.clone())
+            let queued_sensory = if net.external_sensory_spikes.is_none() {
+                Self::start_committed_sensory_frame(&sensory_ingress)
             } else {
                 None
             };
-            if !had_legacy_sensory_slot && let Some(frame) = queued_sensory.as_ref() {
-                net.external_sensory_spikes = Some(frame.spikes.clone());
+            let consumed_sensory_identity =
+                queued_sensory.as_ref().map(|frame| frame.identity.clone());
+            if let Some(frame) = queued_sensory {
+                net.external_sensory_spikes = Some(frame.spikes);
             }
-            let consumed_legacy_slot = had_legacy_sensory_slot
-                && lock_external_sensory_ingress(&sensory_ingress).legacy_slot_pending;
             #[cfg(any(feature = "superdense_executor", feature = "replicated_durability"))]
             let previous_channel_state = capture_channel_state(&net);
 
@@ -11651,11 +12544,7 @@ impl DistributedNode {
             // Complete admission only after the biological state transition
             // (and durable publication where enabled) has succeeded. Until
             // then the same committed frame remains available for retry.
-            self.finish_local_sensory_step(
-                &sensory_ingress,
-                consumed_sensory_identity.as_ref(),
-                consumed_legacy_slot,
-            );
+            self.finish_local_sensory_step(&sensory_ingress, consumed_sensory_identity.as_ref());
 
             #[cfg(not(feature = "replicated_durability"))]
             let step_index = out.t as i64;
@@ -11691,12 +12580,17 @@ impl DistributedNode {
                 }
             }
 
+            // The step and its commit end here; the display projection and
+            // workspace export below are not part of the compute budget.
+            let compute_ms = compute_start.elapsed().as_secs_f32() * 1000.0;
+
             // Capture a bounded display projection after the managed step and
             // any durable commit gate succeed. This never feeds the Runner or
             // extends its biological delay buffers.
             let (sensory_frame, output_frame) =
                 DisplayActivityHistory::runner_step_frames(&net.runner);
             net.display_activity.record(sensory_frame, output_frame);
+            net.publish_activity();
 
             if let (Some(identity), Some(sensory)) = (
                 consumed_sensory_identity.as_ref(),
@@ -11743,45 +12637,30 @@ impl DistributedNode {
                 None
             };
 
-            // Auto-adjust AARNN depth down if lagging.
-            // Can be disabled to preserve configured bio depth exactly.
-            let realtime_ipc = env_flag("NM_REALTIME_IPC").unwrap_or(false);
-            let auto_adjust_depth = env_flag("NM_AUTO_AARNN_DEPTH").unwrap_or(!realtime_ipc);
-            let target_ms = std::env::var("NM_AARNN_DEPTH_TARGET_STEP_MS")
-                .ok()
-                .and_then(|v| v.trim().parse::<f32>().ok())
-                .filter(|v| v.is_finite() && *v >= 0.5)
-                .unwrap_or(10.0);
-            let warmup_steps = std::env::var("NM_AARNN_DEPTH_WARMUP_STEPS")
-                .ok()
-                .and_then(|v| v.trim().parse::<usize>().ok())
-                .unwrap_or(250);
-            // A depth-zero network can remain transport-ready while
-            // producing no meaningful network output. Keep a configurable
-            // floor for output-producing workloads; operators can still
-            // set it to zero for intentionally shallow simulations.
-            let minimum_depth = std::env::var("NM_AARNN_MIN_DEPTH")
-                .ok()
-                .and_then(|v| v.trim().parse::<usize>().ok())
-                .unwrap_or(0)
-                .min(net.desired_aarnn_depth as usize);
-
-            if auto_adjust_depth && net.runner.t >= warmup_steps {
-                if net.avg_step_time_ms > target_ms
-                    && net.runner.net.aarnn_layer_depth > minimum_depth
-                {
-                    net.runner.net.aarnn_layer_depth -= 1;
-                    nm_log!(
-                        "[info] Node {} auto-adjusting AARNN depth down to {} for network {}",
-                        node_id,
-                        net.runner.net.aarnn_layer_depth,
-                        net.id
-                    );
-                } else if net.avg_step_time_ms < target_ms * 0.5
-                    && net.runner.net.aarnn_layer_depth < net.desired_aarnn_depth as usize
-                {
-                    net.runner.net.aarnn_layer_depth += 1;
-                }
+            // Auto-adjust AARNN depth while lagging. Can be disabled to
+            // preserve the configured bio depth exactly.
+            if let Some((depth, compute_ewma_ms)) = depth_controller.observe(
+                depth_config,
+                compute_ms,
+                net.runner.t,
+                net.runner.net.aarnn_layer_depth,
+                net.desired_aarnn_depth as usize,
+                std::time::Instant::now(),
+            ) {
+                nm_log!(
+                    "[info] Node {} auto-adjusting AARNN depth {} to {} for network {} (step compute {:.1} ms average, target {:.1} ms)",
+                    node_id,
+                    if depth < net.runner.net.aarnn_layer_depth {
+                        "down"
+                    } else {
+                        "up"
+                    },
+                    depth,
+                    net.id,
+                    compute_ewma_ms,
+                    depth_config.target_ms
+                );
+                net.runner.net.aarnn_layer_depth = depth;
             }
 
             drop(net);
@@ -13709,10 +14588,14 @@ impl DistributedNeuromorphic for DistributedNode {
         request: Request<NetworkActivityRequest>,
     ) -> Result<Response<NetworkActivityResponse>, Status> {
         let req = request.into_inner();
-        let (net_arc, provisional) = {
+        let (net_arc, ingress, provisional) = {
             let state = self.state.read().await;
             (
                 state.networks.get(&req.network_id).cloned(),
+                state
+                    .sensory_ingress_mailboxes
+                    .get(&req.network_id)
+                    .cloned(),
                 state.provisional_networks.contains(&req.network_id),
             )
         };
@@ -13721,210 +14604,44 @@ impl DistributedNeuromorphic for DistributedNode {
             return Err(Status::not_found("network not hosted on this node"));
         };
 
-        // A single try_read races the continuously scheduled neural writer
-        // and can make live actuator polling report `busy` indefinitely. Queue
-        // this read for a short, bounded interval. The guard is held only while
-        // copying the bounded projection; encoding runs after it is dropped so
-        // no lock crosses an await or CPU-heavy conversion.
-        let raw_activity = tokio::time::timeout(Duration::from_secs(6), async {
-            let net = net_arc.read().await;
-            let sim_step = net.runner.t as u64;
-            let sim_time_ms = net.runner.t_ms;
-            let sensory_target_layer = net.runner.get_io_layers().0;
-            let sensory_target_layer_u32 = sensory_target_layer.min(u32::MAX as usize) as u32;
-            // A provisional preload is not part of the placement: it owns no
-            // stage until the orchestrator's LoadNetwork has been applied.
-            let sensory_stage_assigned = !provisional
-                && if net.assigned_layers.is_empty() {
-                    net.runner.layer_range.is_none()
-                } else {
-                    net.assigned_layers.contains(&sensory_target_layer_u32)
-                };
-            let (sensory_vec, sensory_history_vecs) = if sensory_stage_assigned {
-                let history = if net
-                    .display_activity
-                    .sensory
-                    .front()
-                    .is_some_and(|frame| frame.step == sim_step)
-                {
-                    net.display_activity
-                        .sensory
-                        .iter()
-                        .cloned()
-                        .collect::<Vec<_>>()
-                } else {
-                    net.runner
-                        .spk_hist_s
-                        .iter()
-                        .take(DISPLAY_ACTIVITY_HISTORY_STEPS)
-                        .enumerate()
-                        .filter_map(|(offset, frame)| {
-                            sim_step.checked_sub(offset as u64).map(|step| {
-                                DisplayActivityFrame::from_dense(
-                                    step,
-                                    frame.iter().copied().enumerate(),
-                                )
-                            })
-                        })
-                        .collect::<Vec<_>>()
-                };
-                let current = net
-                    .runner
-                    .spk_hist_s
-                    .front()
-                    .map(|frame| frame.iter().copied().collect::<Vec<i8>>())
-                    .unwrap_or_else(|| vec![0; net.runner.net.num_sensory_neurons]);
-                (current, history)
-            } else {
-                (Vec::new(), Vec::new())
-            };
-            let hidden_vecs = net
-                .runner
-                .last_spk_h
-                .iter()
-                .map(|layer| layer.iter().copied().collect::<Vec<i8>>())
-                .collect::<Vec<_>>();
-            let output_source_layer = if net.runner.net.io_channels_are_biological {
-                net.runner.net.num_hidden_layers
-            } else {
-                net.runner.get_io_layers().1
-            };
-            let output_source_layer_u32 = output_source_layer.min(u32::MAX as usize) as u32;
-            let output_stage_assigned = !provisional
-                && if net.assigned_layers.is_empty() {
-                    // Empty active ownership is a complete local network only
-                    // when its Runner is unsliced. A warm compatibility copy
-                    // retains a layer range but owns no active effects.
-                    net.runner.layer_range.is_none()
-                } else {
-                    net.assigned_layers.contains(&output_source_layer_u32)
-                };
-            let (output_vec, output_history_vecs) = if output_stage_assigned {
-                let history = if net
-                    .display_activity
-                    .output
-                    .front()
-                    .is_some_and(|frame| frame.step == sim_step)
-                {
-                    net.display_activity
-                        .output
-                        .iter()
-                        .cloned()
-                        .collect::<Vec<_>>()
-                } else {
-                    net.runner
-                        .spk_hist_o
-                        .iter()
-                        .take(DISPLAY_ACTIVITY_HISTORY_STEPS)
-                        .enumerate()
-                        .filter_map(|(offset, frame)| {
-                            sim_step.checked_sub(offset as u64).map(|step| {
-                                DisplayActivityFrame::from_dense(
-                                    step,
-                                    frame.iter().copied().enumerate(),
-                                )
-                            })
-                        })
-                        .collect::<Vec<_>>()
-                };
-                (
-                    net.runner.last_spk_o.iter().copied().collect::<Vec<i8>>(),
-                    history,
-                )
-            } else {
-                (Vec::new(), Vec::new())
-            };
-            let neuromod_sample = net.runner.neuromod_sample;
-            (
-                sensory_vec,
-                sensory_history_vecs,
-                hidden_vecs,
-                output_vec,
-                output_history_vecs,
-                sim_step,
-                sim_time_ms,
-                output_source_layer_u32,
-                output_stage_assigned,
-                sensory_target_layer_u32,
-                sensory_stage_assigned,
-                neuromod_sample,
-            )
+        // Read the projection the network worker published after its latest
+        // step; a step can hold the Runner lock for seconds and this read
+        // must not wait for it. The read also keeps per-step publication on.
+        let published = ingress.as_ref().and_then(|ingress| {
+            let mut ingress = lock_external_sensory_ingress(ingress);
+            ingress.activity_demand_until =
+                Some(std::time::Instant::now() + ACTIVITY_DEMAND_WINDOW);
+            ingress
+                .activity
+                .as_ref()
+                .map(|(projection, _)| Arc::clone(projection))
+        });
+        let projection = match published {
+            Some(projection) => projection,
+            // Nothing is published until the worker's first step completes;
+            // start-up callers wait for it within a short bound.
+            None => match tokio::time::timeout(ACTIVITY_FIRST_READ_WAIT, net_arc.read()).await {
+                Ok(net) => Arc::new(NetworkActivityProjection::capture(&net)),
+                Err(_) => {
+                    return Err(Status::unavailable(
+                        "network remained busy; retry activity later",
+                    ));
+                }
+            },
+        };
+
+        // Encoding runs off the async workers.
+        let network_id = req.network_id;
+        let response = tokio::task::spawn_blocking(move || {
+            let mut projection = Arc::unwrap_or_clone(projection);
+            if provisional {
+                projection.mask_provisional_copy();
+            }
+            projection.into_response(network_id)
         })
         .await
-        .map_err(|_| Status::unavailable("network remained busy; retry activity later"))?;
-
-        let (
-            sensory_vec,
-            sensory_history_vecs,
-            hidden_vecs,
-            output_vec,
-            output_history_vecs,
-            sim_step,
-            sim_time_ms,
-            output_source_layer,
-            output_stage_assigned,
-            sensory_target_layer,
-            sensory_stage_assigned,
-            neuromod_sample,
-        ) = raw_activity;
-        let ts_us = (sim_time_ms * 1000.0) as u64;
-        let (sensory, sensory_history, hidden, output, output_history) =
-            tokio::task::spawn_blocking(move || {
-                let sensory_exchange = encode_exchange(ts_us, 0, &sensory_vec);
-                let sensory = SpikeIndices {
-                    indices: sensory_exchange.spike_indices,
-                    aer_payload: sensory_exchange.aer_payload,
-                    aer_base: sensory_exchange.aer_base,
-                };
-                let sensory_history = sensory_history_vecs
-                    .into_iter()
-                    .map(|frame| frame.into_proto(ts_us))
-                    .collect::<Vec<_>>();
-                let hidden = hidden_vecs
-                    .iter()
-                    .map(|layer_vec| {
-                        let exchange = encode_exchange(ts_us, 0, layer_vec);
-                        SpikeIndices {
-                            indices: exchange.spike_indices,
-                            aer_payload: exchange.aer_payload,
-                            aer_base: exchange.aer_base,
-                        }
-                    })
-                    .collect::<Vec<_>>();
-                let output = if output_stage_assigned {
-                    let exchange = encode_exchange(ts_us, 0, &output_vec);
-                    SpikeIndices {
-                        indices: exchange.spike_indices,
-                        aer_payload: exchange.aer_payload,
-                        aer_base: exchange.aer_base,
-                    }
-                } else {
-                    SpikeIndices::default()
-                };
-                let output_history = output_history_vecs
-                    .into_iter()
-                    .map(|frame| frame.into_proto(ts_us))
-                    .collect::<Vec<_>>();
-                (sensory, sensory_history, hidden, output, output_history)
-            })
-            .await
-            .map_err(|error| Status::internal(format!("activity task failed: {error}")))?;
-
-        Ok(Response::new(NetworkActivityResponse {
-            network_id: req.network_id,
-            sensory: Some(sensory),
-            hidden,
-            output: Some(output),
-            sim_step,
-            sim_time_ms,
-            output_history,
-            output_source_layer,
-            output_stage_assigned,
-            sensory_history,
-            sensory_stage_assigned,
-            sensory_target_layer,
-            neuromod: Some(neuromod_state_proto(&neuromod_sample)),
-        }))
+        .map_err(|error| Status::internal(format!("activity task failed: {error}")))?;
+        Ok(Response::new(response))
     }
 }
 
@@ -15663,28 +16380,60 @@ mod tests {
                 .expect("network loaded")
                 .clone()
         };
-        let writer = network.write().await;
-        let activity_node = node.clone();
-        let activity = tokio::spawn(async move {
-            activity_node
-                .get_network_activity(Request::new(NetworkActivityRequest {
-                    network_id: "activity".to_string(),
-                }))
+        let read_activity = || {
+            let node = node.clone();
+            async move {
+                tokio::time::timeout(
+                    Duration::from_millis(250),
+                    node.get_network_activity(Request::new(NetworkActivityRequest {
+                        network_id: "activity".to_string(),
+                    })),
+                )
                 .await
+                .expect("activity reads stay bounded")
+            }
+        };
+
+        // Before the worker's first publication a read waits, within a short
+        // bound, for the running step instead of failing.
+        let writer = Arc::clone(&network).write_owned().await;
+        let release = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            drop(writer);
         });
-        tokio::time::sleep(Duration::from_millis(20)).await;
-        assert!(
-            !activity.is_finished(),
-            "activity waits asynchronously for the current neural step"
+        assert_eq!(
+            read_activity()
+                .await
+                .expect("activity once the first step ends")
+                .into_inner()
+                .sim_step,
+            7
         );
-        drop(writer);
-        let response = tokio::time::timeout(Duration::from_millis(500), activity)
+        release.await.expect("release task");
+
+        // The worker publishes after each step; a reader is answered from that
+        // projection while the next step holds the Runner lock.
+        network.read().await.publish_activity();
+        let mut writer = network.write().await;
+        writer.runner.t = 8;
+        writer.runner.last_spk_h[0][2] = 0;
+        let response = read_activity()
             .await
-            .expect("activity read remains bounded")
-            .expect("activity task joins")
-            .expect("activity succeeds after the step lock is released")
+            .expect("published activity is served during a step")
             .into_inner();
         assert_eq!(response.sim_step, 7);
+        assert_eq!(response.hidden[0].indices, vec![2]);
+        assert_eq!(response.output.expect("output envelope").indices, vec![0]);
+
+        // A recent reader keeps publication on after every step.
+        writer.publish_activity();
+        drop(writer);
+        let response = read_activity()
+            .await
+            .expect("activity after the next step")
+            .into_inner();
+        assert_eq!(response.sim_step, 8);
+        assert!(response.hidden[0].indices.is_empty());
     }
 
     #[tokio::test]
@@ -16133,7 +16882,6 @@ mod tests {
             runner.net.sensory_target_layer.unwrap_or(0) as u32,
             Vec::new(),
             true,
-            false,
         )));
         let mut network = ManagedNetwork {
             id: "live-managed".to_owned(),
@@ -16224,7 +16972,6 @@ mod tests {
             runner.net.num_sensory_neurons,
             runner.net.sensory_target_layer.unwrap_or(0) as u32,
             Vec::new(),
-            false,
             false,
         )));
         let net = ManagedNetwork {
@@ -17602,16 +18349,279 @@ mod tests {
         node.state
             .write()
             .await
-            .networks
-            .insert("sharded-spikes".to_owned(), Arc::new(RwLock::new(target)));
+            .insert_managed_network("sharded-spikes".to_owned(), target);
         node.handle_incoming_spike_batch(source_batches[0].clone(), None)
             .await;
 
         let state = node.state.read().await;
         let network = state.networks.get("sharded-spikes").expect("loaded target");
-        let network = network.read().await;
+        let mut network = network.write().await;
+        // The batch is staged for the worker's next step. A snapshot export
+        // includes it; the channel state a durable step commits does not (it
+        // belongs to the next step).
+        let decode = |json: String| -> ManagedChannelState {
+            serde_json::from_str(&json).expect("channel state json")
+        };
+        let exported = decode(local_channel_state_json(&network).expect("export"));
+        assert_eq!(exported.remote_spikes_fwd.get(&0), Some(&vec![0, 1]));
+        assert_eq!(exported.remote_spike_steps_fwd.get(&0), Some(&42));
+        let committed =
+            decode(local_channel_state_json_after_sensory_step(&network, None).expect("commit"));
+        assert!(committed.remote_spikes_fwd.is_empty());
+        assert!(committed.remote_spike_steps_fwd.is_empty());
+        network.admit_staged_ingress();
         assert_eq!(network.remote_spikes_fwd.get(&0), Some(&vec![0, 1]));
         assert_eq!(network.remote_spike_steps_fwd.get(&0), Some(&42));
+    }
+
+    /// A long step holds the Runner lock; the receive path must stage the
+    /// boundary spikes of that (and every other) network without waiting
+    /// for it, and the next step must apply them with the old admission
+    /// rules: newest step wins, stale batches are dropped.
+    #[tokio::test]
+    async fn spike_batches_are_admitted_while_a_step_holds_the_network_lock() {
+        let config = NetworkConfig {
+            num_sensory_neurons: 2,
+            num_hidden_layers: 2,
+            num_hidden_per_layer_initial: 2,
+            num_output_neurons: 1,
+            ..Default::default()
+        };
+        let lif = LIFParams::default();
+        let stdp = STDPParams::default();
+        let (model, learning) = (NeuronModel::Lif, Learning::Stdp);
+        let mut runner = Runner::new(lif, stdp, config.clone(), model, learning);
+        runner.layer_range = Some(1..2);
+        let mut target = ManagedNetwork::new(
+            "locked-brain".to_owned(),
+            runner,
+            config,
+            model,
+            learning,
+            lif,
+            stdp,
+        );
+        target.assigned_layers = vec![1];
+        target.remote_spike_steps_fwd.insert(0, 40);
+
+        let node = DistributedNode::new("receiver".to_owned(), false);
+        node.state
+            .write()
+            .await
+            .insert_managed_network("locked-brain".to_owned(), target);
+        let net_arc = node
+            .state
+            .read()
+            .await
+            .networks
+            .get("locked-brain")
+            .cloned()
+            .expect("network");
+        let batch = |step: i64, active: u32| SpikeBatch {
+            network_id: "locked-brain".to_owned(),
+            layer_index: 0,
+            step_index: step,
+            spike_indices: vec![active],
+            is_backward: false,
+            aer_payload: Vec::new(),
+            aer_base: 0,
+            membrane_v: Vec::new(),
+        };
+
+        // Model a long biological step: the worker owns the Runner lock.
+        let step_guard = net_arc.write().await;
+        for (step, active) in [(41, 0), (43, 1), (42, 0), (39, 0)] {
+            tokio::time::timeout(
+                Duration::from_millis(250),
+                node.handle_incoming_spike_batch(batch(step, active), None),
+            )
+            .await
+            .expect("spike reception must not wait for a running step");
+        }
+        drop(step_guard);
+
+        let mut network = net_arc.write().await;
+        assert!(
+            network.remote_spikes_fwd.is_empty(),
+            "staged spikes are applied by the next step, not by the receiver"
+        );
+        network.admit_staged_ingress();
+        assert_eq!(network.remote_spikes_fwd.get(&0), Some(&vec![0, 1]));
+        assert_eq!(network.remote_spike_steps_fwd.get(&0), Some(&43));
+        network.admit_staged_ingress();
+        assert_eq!(
+            network.remote_spike_steps_fwd.get(&0),
+            Some(&43),
+            "the mailbox is drained by one step"
+        );
+
+        // A batch older than the last applied step is still dropped.
+        drop(network);
+        node.handle_incoming_spike_batch(batch(42, 0), None).await;
+        let mut network = net_arc.write().await;
+        network.admit_staged_ingress();
+        assert_eq!(network.remote_spikes_fwd.get(&0), Some(&vec![0, 1]));
+        assert_eq!(network.remote_spike_steps_fwd.get(&0), Some(&43));
+
+        // A channel reset discards batches staged before it.
+        drop(network);
+        node.handle_incoming_spike_batch(batch(44, 0), None).await;
+        let mut network = net_arc.write().await;
+        apply_control_to_managed_network(&mut network, proto::control_update::Action::Stop);
+        network.admit_staged_ingress();
+        assert!(network.remote_spikes_fwd.is_empty());
+    }
+
+    /// The orchestrator relays received batches to the network's other
+    /// shards off the receive loop, through one queue per target: a peer
+    /// that never answers must not stall the stream, nor delay or drop the
+    /// batches of a healthy peer. Waiting batches coalesce to the newest per
+    /// channel and each target receives them in order.
+    #[tokio::test]
+    async fn orchestrator_relays_spikes_without_blocking_the_receive_loop() {
+        use proto::distributed_neuromorphic_server::DistributedNeuromorphicServer;
+        use tokio_stream::wrappers::TcpListenerStream;
+
+        // A healthy worker hosting the network, served over gRPC.
+        let healthy = DistributedNode::new("healthy-worker".to_owned(), false);
+        let config = NetworkConfig::default();
+        healthy.state.write().await.insert_managed_network(
+            "relay-brain".to_owned(),
+            ManagedNetwork::new(
+                "relay-brain".to_owned(),
+                Runner::new(
+                    LIFParams::default(),
+                    STDPParams::default(),
+                    config.clone(),
+                    NeuronModel::Lif,
+                    Learning::Stdp,
+                ),
+                config,
+                NeuronModel::Lif,
+                Learning::Stdp,
+                LIFParams::default(),
+                STDPParams::default(),
+            ),
+        );
+        let healthy_mailbox = healthy
+            .state
+            .read()
+            .await
+            .sensory_ingress_mailboxes
+            .get("relay-brain")
+            .cloned()
+            .expect("healthy mailbox");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind healthy worker");
+        let healthy_address = format!("http://{}", listener.local_addr().expect("address"));
+        let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+        let healthy_for_server = healthy.clone();
+        let server = tokio::spawn(async move {
+            tonic::transport::Server::builder()
+                .add_service(DistributedNeuromorphicServer::new(healthy_for_server))
+                .serve_with_incoming_shutdown(TcpListenerStream::new(listener), async move {
+                    let _ = shutdown_rx.await;
+                })
+                .await
+                .expect("serve healthy worker");
+        });
+        // Accepts TCP (kernel backlog) but never speaks HTTP/2.
+        let silent = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind silent peer");
+        let silent_address = format!("http://{}", silent.local_addr().expect("silent address"));
+
+        let node = DistributedNode::new("orchestrator".to_owned(), true);
+        {
+            let mut state = node.state.write().await;
+            state
+                .peers
+                .insert("silent-worker".to_owned(), silent_address);
+            state
+                .peers
+                .insert("healthy-worker".to_owned(), healthy_address);
+            let assignment = LayerRange {
+                layers: vec![1],
+                ..Default::default()
+            };
+            state.network_registry.insert(
+                "relay-brain".to_owned(),
+                NetworkStatus {
+                    distribution: HashMap::from([
+                        ("silent-worker".to_owned(), assignment.clone()),
+                        ("healthy-worker".to_owned(), assignment),
+                    ]),
+                    ..Default::default()
+                },
+            );
+        }
+        let batch = |step: i64| SpikeBatch {
+            network_id: "relay-brain".to_owned(),
+            layer_index: 0,
+            step_index: step,
+            spike_indices: vec![(step % 2) as u32],
+            is_backward: false,
+            aer_payload: Vec::new(),
+            aer_base: 0,
+            membrane_v: Vec::new(),
+        };
+
+        // Far more batches than a shared relay budget could hold while the
+        // silent peer ties it up.
+        for step in 1..=300 {
+            let started = std::time::Instant::now();
+            node.handle_incoming_spike_batch(batch(step), None).await;
+            assert!(
+                started.elapsed() < Duration::from_millis(40),
+                "the receive loop returned after {:?}; burst forwarding to a silent peer waits up to {:?}",
+                started.elapsed(),
+                spike_burst_timeout()
+            );
+        }
+
+        // The healthy peer receives the newest batch, in order, while the
+        // silent peer is still stuck.
+        let newest_at_healthy = || {
+            lock_external_sensory_ingress(&healthy_mailbox)
+                .remote_layers
+                .batches
+                .get(&(false, 0))
+                .map(|(_, batch)| batch.step_index)
+        };
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while newest_at_healthy() != Some(300) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "healthy peer still at {:?}",
+                newest_at_healthy()
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        {
+            let queues = node.spike_relay_queues.lock().expect("relay queues");
+            let silent_queue = queues
+                .get("silent-worker")
+                .expect("the silent peer's queue is still draining");
+            assert!(
+                silent_queue
+                    .networks
+                    .get("relay-brain")
+                    .is_none_or(|staged| staged.batches.len() <= 1),
+                "waiting relays coalesce to the newest batch per channel"
+            );
+        }
+        assert_eq!(
+            node.spike_relays_dropped
+                .load(std::sync::atomic::Ordering::Relaxed),
+            0
+        );
+
+        // The relay holds a persistent stream open; do not wait for a
+        // graceful shutdown.
+        drop(shutdown_tx);
+        server.abort();
+        drop(silent);
     }
 
     /// Graded (non-spiking) cells release transmitter as a function of
@@ -17678,13 +18688,13 @@ mod tests {
         node.state
             .write()
             .await
-            .networks
-            .insert("graded-shards".to_owned(), Arc::new(RwLock::new(target)));
+            .insert_managed_network("graded-shards".to_owned(), target);
         node.handle_incoming_spike_batch(batches[0].clone(), None)
             .await;
         let state = node.state.read().await;
         let network = state.networks.get("graded-shards").expect("loaded target");
         let mut network = network.write().await;
+        network.admit_staged_ingress();
         assert_eq!(network.remote_membrane_v.get(&0), Some(&v));
 
         // The upstream layer is admitted during the step at its own position.
@@ -18658,7 +19668,6 @@ mod tests {
             0,
             vec![0],
             true,
-            false,
         )));
         let identity = ExternalSensoryFrameIdentity {
             network_id: "audio-brain".to_owned(),
@@ -18669,14 +19678,14 @@ mod tests {
         assert_eq!(
             try_prepare_external_sensory_frame(&ingress, &identity, &[1], &[1])
                 .expect("first prepare"),
-            Some(false)
+            false
         );
         // Model a lost prepare acknowledgement: the sender retries the same
         // identity while the receiver still owns its bounded reservation.
         assert_eq!(
             try_prepare_external_sensory_frame(&ingress, &identity, &[1], &[1])
                 .expect("idempotent prepare retry"),
-            Some(false)
+            false
         );
         node.commit_local_sensory_frame(&ingress, &identity)
             .await
@@ -18688,7 +19697,7 @@ mod tests {
                 .map(|frame| frame.identity.clone()),
             Some(identity.clone())
         );
-        node.finish_local_sensory_step(&ingress, Some(&identity), false);
+        node.finish_local_sensory_step(&ingress, Some(&identity));
 
         let abandoned = ExternalSensoryFrameIdentity {
             sequence: 1,
@@ -18698,7 +19707,7 @@ mod tests {
             .expect("prepare abandoned frame");
         lock_external_sensory_ingress(&ingress)
             .pending
-            .as_mut()
+            .first_mut()
             .expect("reservation exists")
             .reserved_at = std::time::Instant::now() - EXTERNAL_SENSORY_RESERVATION_TTL;
         let next = ExternalSensoryFrameIdentity {
@@ -18708,8 +19717,302 @@ mod tests {
         assert_eq!(
             try_prepare_external_sensory_frame(&ingress, &next, &[1], &[1])
                 .expect("expired reservation is replaced"),
-            Some(false)
+            false
         );
+    }
+
+    /// Latest-wins admission: a newer frame never waits for the previous
+    /// one to be consumed. It replaces an unconsumed committed frame (or a
+    /// staged legacy frame), and a newer reservation replaces an older one;
+    /// a frame already handed to the running step is still applied.
+    #[tokio::test]
+    async fn newer_sensory_frame_replaces_an_unconsumed_one_without_waiting() {
+        let node = DistributedNode::new("bridge".to_owned(), false);
+        let ingress = Arc::new(std::sync::Mutex::new(ExternalSensoryIngress::new(
+            2,
+            0,
+            vec![0],
+            true,
+        )));
+        let frame = |sequence: u64, spikes: Vec<u8>| proto::SensoryInputFrame {
+            schema_version: SENSORY_INPUT_FRAME_SCHEMA_VERSION,
+            network_id: "webots-brain".to_owned(),
+            source_node_id: "orchestrator".to_owned(),
+            session_id: "webots".to_owned(),
+            frame_sequence: sequence,
+            step_index: sequence as i64,
+            spikes,
+            active_spike_indices: Vec::new(),
+            active_spike_indices_present: false,
+        };
+        let admit = |sequence: u64, spikes: Vec<u8>| {
+            let node = node.clone();
+            let ingress = ingress.clone();
+            async move {
+                let frame = frame(sequence, spikes);
+                tokio::time::timeout(Duration::from_millis(250), async {
+                    node.prepare_local_sensory_frame(&ingress, &frame).await?;
+                    node.commit_local_sensory_frame(&ingress, &external_sensory_identity(&frame))
+                        .await
+                })
+                .await
+                .expect("sensory admission never waits for the previous frame")
+            }
+        };
+        let committed = || {
+            lock_external_sensory_ingress(&ingress)
+                .committed
+                .as_ref()
+                .map(|frame| (frame.identity.sequence, frame.spikes.clone()))
+        };
+        let superseded = || lock_external_sensory_ingress(&ingress).superseded_frames;
+
+        admit(0, vec![1, 0]).await.expect("first frame");
+        admit(1, vec![0, 1])
+            .await
+            .expect("a newer frame replaces the unconsumed one");
+        assert_eq!(committed(), Some((1, vec![0, 1])));
+        assert_eq!(superseded(), 1);
+
+        // A newer reservation replaces an older one; the older frame's late
+        // commit is refused rather than queued.
+        let two = frame(2, vec![1, 1]);
+        let three = frame(3, vec![0, 0]);
+        node.prepare_local_sensory_frame(&ingress, &two)
+            .await
+            .expect("prepare 2");
+        node.prepare_local_sensory_frame(&ingress, &three)
+            .await
+            .expect("prepare 3 replaces 2");
+        assert_eq!(
+            node.commit_local_sensory_frame(&ingress, &external_sensory_identity(&two))
+                .await
+                .expect_err("the replaced reservation cannot commit")
+                .code(),
+            tonic::Code::FailedPrecondition
+        );
+        assert_eq!(
+            node.prepare_local_sensory_frame(&ingress, &frame(2, vec![1, 1]))
+                .await
+                .expect_err("an older frame cannot replace a newer reservation")
+                .code(),
+            tonic::Code::FailedPrecondition
+        );
+        node.commit_local_sensory_frame(&ingress, &external_sensory_identity(&three))
+            .await
+            .expect("commit 3");
+        assert_eq!(committed(), Some((3, vec![0, 0])));
+        assert_eq!(superseded(), 3);
+
+        // The running step owns frame 3: a newer commit does not drop it, and
+        // finishing that step leaves the newer frame for the next step.
+        let started =
+            DistributedNode::start_committed_sensory_frame(&ingress).expect("frame for the step");
+        assert_eq!(started.identity.sequence, 3);
+        admit(4, vec![1, 0])
+            .await
+            .expect("admitted during the step");
+        assert_eq!(superseded(), 3);
+        node.finish_local_sensory_step(&ingress, Some(&started.identity));
+        assert_eq!(committed(), Some((4, vec![1, 0])));
+
+        // A legacy frame and a two-phase frame share the slot, latest wins.
+        let legacy = SpikeBatch {
+            network_id: "webots-brain".to_owned(),
+            layer_index: EXTERNAL_SENSORY_LAYER_INDEX,
+            step_index: 5,
+            spike_indices: vec![1],
+            is_backward: false,
+            aer_payload: Vec::new(),
+            aer_base: 0,
+            membrane_v: Vec::new(),
+        };
+        stage_incoming_spike_batch(&ingress, legacy.clone());
+        assert_eq!(committed(), None);
+        assert_eq!(superseded(), 4);
+        stage_incoming_spike_batch(&ingress, legacy);
+        assert_eq!(superseded(), 5);
+        admit(6, vec![1, 1])
+            .await
+            .expect("frame after legacy input");
+        assert!(
+            lock_external_sensory_ingress(&ingress)
+                .legacy_spikes
+                .is_none()
+        );
+        assert_eq!(committed(), Some((6, vec![1, 1])));
+        assert_eq!(superseded(), 6);
+
+        // Reservations are per source session: another session's prepare
+        // does not evict this one and both commits succeed. The slot keeps
+        // the newest commit; the replaced one counts as superseded and a
+        // retry of its commit is still acknowledged as applied.
+        let webots = frame(7, vec![1, 0]);
+        let ui = proto::SensoryInputFrame {
+            session_id: "ui".to_owned(),
+            ..frame(1, vec![0, 1])
+        };
+        node.prepare_local_sensory_frame(&ingress, &webots)
+            .await
+            .expect("prepare webots frame");
+        node.prepare_local_sensory_frame(&ingress, &ui)
+            .await
+            .expect("prepare ui frame");
+        assert_eq!(superseded(), 6, "no reservation was evicted");
+        node.commit_local_sensory_frame(&ingress, &external_sensory_identity(&webots))
+            .await
+            .expect("the webots session keeps its reservation");
+        node.commit_local_sensory_frame(&ingress, &external_sensory_identity(&ui))
+            .await
+            .expect("ui commit");
+        assert_eq!(committed(), Some((1, vec![0, 1])));
+        assert_eq!(superseded(), 8);
+        assert!(
+            node.commit_local_sensory_frame(&ingress, &external_sensory_identity(&webots))
+                .await
+                .expect("commit retry"),
+            "a retried commit of the replaced frame is acknowledged as applied"
+        );
+    }
+
+    /// Peer clients are cached and shared. A client first connected by the
+    /// 80 ms burst path must not impose that budget on a later sensory
+    /// prepare (or snapshot) sent through the same cached channel.
+    #[tokio::test]
+    async fn burst_connect_budget_does_not_bound_later_calls_on_a_cached_client() {
+        use proto::distributed_neuromorphic_server::DistributedNeuromorphicServer;
+        use tokio_stream::wrappers::TcpListenerStream;
+
+        let bridge = DistributedNode::new("bridge".to_owned(), false);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind bridge RPC listener");
+        let address = format!(
+            "http://{}",
+            listener.local_addr().expect("bridge listener address")
+        );
+        let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+        let bridge_for_server = bridge.clone();
+        let server = tokio::spawn(async move {
+            tonic::transport::Server::builder()
+                .add_service(DistributedNeuromorphicServer::new(bridge_for_server))
+                .serve_with_incoming_shutdown(TcpListenerStream::new(listener), async move {
+                    let _ = shutdown_rx.await;
+                })
+                .await
+                .expect("serve bridge RPC");
+        });
+
+        let sender = DistributedNode::new("orchestrator".to_owned(), true);
+        let burst_client = connect_peer_with_timeout(&address, SPIKE_BURST_CONNECT_TIMEOUT)
+            .await
+            .expect("burst-path connect");
+        sender
+            .state
+            .write()
+            .await
+            .clients
+            .insert("bridge".to_owned(), burst_client);
+
+        // The bridge answers only after a pause far beyond the burst budget.
+        let busy = Arc::clone(&bridge.state).write_owned().await;
+        let release = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            drop(busy);
+        });
+        let started = std::time::Instant::now();
+        let error = sender
+            .prepare_remote_sensory_frame(
+                "bridge",
+                &address,
+                proto::SensoryInputFrame {
+                    schema_version: SENSORY_INPUT_FRAME_SCHEMA_VERSION,
+                    network_id: "unloaded-brain".to_owned(),
+                    source_node_id: "orchestrator".to_owned(),
+                    session_id: "webots".to_owned(),
+                    frame_sequence: 0,
+                    step_index: 0,
+                    spikes: vec![1],
+                    active_spike_indices: Vec::new(),
+                    active_spike_indices_present: false,
+                },
+            )
+            .await
+            .expect_err("the bridge hosts no such network");
+        assert!(
+            error.contains("not loaded"),
+            "the prepare must reach the bridge instead of expiring: {error}"
+        );
+        assert!(started.elapsed() >= Duration::from_millis(250));
+        release.await.expect("release task");
+
+        let _ = shutdown_tx.send(());
+        server.await.expect("join bridge RPC server");
+    }
+
+    #[test]
+    fn aarnn_depth_controller_waits_out_its_cool_down_between_changes() {
+        let config = AarnnDepthControllerConfig {
+            enabled: true,
+            target_ms: 10.0,
+            warmup_steps: 2,
+            minimum_depth: 0,
+            cooldown_steps: 4,
+            cooldown: Duration::from_secs(5),
+        };
+        let mut controller = AarnnDepthController::default();
+        let start = std::time::Instant::now();
+        let at = |seconds: u64| start + Duration::from_secs(seconds);
+        let new_depth = |change: Option<(usize, f32)>| change.map(|(depth, _)| depth);
+
+        // Warm-up and the first measurement window come first.
+        for step in 0..3 {
+            assert_eq!(controller.observe(&config, 50.0, step, 3, 3, at(0)), None);
+        }
+        assert_eq!(
+            new_depth(controller.observe(&config, 50.0, 3, 3, 3, at(0))),
+            Some(2)
+        );
+        // A slow step right after the change does not move the depth again:
+        // neither the step nor the wall-time cool-down has passed.
+        for step in 4..8 {
+            assert_eq!(controller.observe(&config, 50.0, step, 2, 3, at(1)), None);
+        }
+        assert_eq!(controller.observe(&config, 50.0, 8, 2, 3, at(4)), None);
+        assert_eq!(
+            new_depth(controller.observe(&config, 50.0, 9, 2, 3, at(6))),
+            Some(1)
+        );
+
+        // Inside the band between half the target and the target nothing
+        // changes; below half the target the depth recovers.
+        for step in 10..20 {
+            assert_eq!(controller.observe(&config, 7.0, step, 1, 3, at(20)), None);
+        }
+        let mut fast = AarnnDepthController::default();
+        for step in 0..3 {
+            assert_eq!(fast.observe(&config, 2.0, step, 1, 3, at(0)), None);
+        }
+        assert_eq!(
+            new_depth(fast.observe(&config, 2.0, 3, 1, 3, at(0))),
+            Some(2)
+        );
+        // Never above the desired depth, never below the floor.
+        let mut capped = AarnnDepthController::default();
+        for step in 0..10 {
+            assert_eq!(capped.observe(&config, 2.0, step, 3, 3, at(0)), None);
+        }
+        let floored_config = AarnnDepthControllerConfig {
+            minimum_depth: 1,
+            ..config
+        };
+        let mut floored = AarnnDepthController::default();
+        for step in 0..10 {
+            assert_eq!(
+                floored.observe(&floored_config, 50.0, step, 1, 3, at(0)),
+                None
+            );
+        }
     }
 
     #[test]
@@ -19039,7 +20342,7 @@ mod tests {
                 .expect("committed first frame")
                 .identity
                 .clone();
-            downstream_worker.finish_local_sensory_step(ingress, Some(&identity), false);
+            downstream_worker.finish_local_sensory_step(ingress, Some(&identity));
         }
 
         orchestrator
@@ -19066,7 +20369,7 @@ mod tests {
                 .identity
                 .clone();
             drop(network);
-            downstream_worker.finish_local_sensory_step(ingress, Some(&identity), false);
+            downstream_worker.finish_local_sensory_step(ingress, Some(&identity));
         }
 
         orchestrator
@@ -19085,10 +20388,11 @@ mod tests {
                 .get("audio-brain")
                 .expect("configured bridge ingress");
             let identity = lock_external_sensory_ingress(ingress)
-                .last_committed
-                .clone()
+                .recent_commits
+                .last()
+                .map(|(identity, _)| identity.clone())
                 .expect("sparse frame identity retained");
-            downstream_worker.finish_local_sensory_step(ingress, Some(&identity), false);
+            downstream_worker.finish_local_sensory_step(ingress, Some(&identity));
         }
 
         orchestrator
@@ -19115,7 +20419,7 @@ mod tests {
                 .identity
                 .clone();
             drop(ingress);
-            downstream_worker.finish_local_sensory_step(ingress_handle, Some(&identity), false);
+            downstream_worker.finish_local_sensory_step(ingress_handle, Some(&identity));
         }
 
         let invalid_index = orchestrator
@@ -19545,7 +20849,6 @@ mod tests {
             runner.net.sensory_target_layer.unwrap_or(0) as u32,
             vec![0],
             true,
-            false,
         )));
         let network = ManagedNetwork {
             id: "causal-live".to_owned(),
@@ -19831,5 +21134,83 @@ mod fpaa_link_tests {
             vec![r#"[fpaa] network fpaa-test summary {"n":2}"#.to_owned()]
         );
         assert!(!net.runner.has_layer_field_source());
+    }
+}
+
+#[cfg(test)]
+mod worker_supervision_tests {
+    use super::*;
+
+    fn handles(worker: tokio::task::JoinHandle<()>) -> NetworkWorkerHandles {
+        let cfg = NetworkConfig::default();
+        let runner = Runner::new(
+            LIFParams::default(),
+            STDPParams::default(),
+            cfg.clone(),
+            NeuronModel::Lif,
+            Learning::Stdp,
+        );
+        let net = ManagedNetwork::new(
+            "supervision-test".to_owned(),
+            runner,
+            cfg,
+            NeuronModel::Lif,
+            Learning::Stdp,
+            LIFParams::default(),
+            STDPParams::default(),
+        );
+        let sensory_ingress = net.external_sensory_ingress.clone();
+        NetworkWorkerHandles {
+            network: Arc::new(RwLock::new(net)),
+            sensory_ingress,
+            worker,
+            output: tokio::spawn(async {}),
+            autosave: tokio::spawn(async {}),
+        }
+    }
+
+    /// Wait until the workers that are meant to end have ended.
+    async fn settle(workers: &HashMap<String, NetworkWorkerHandles>, ending: &[&str]) {
+        for _ in 0..400 {
+            if ending.iter().all(|id| workers[*id].worker.is_finished()) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        panic!("workers {ending:?} did not end");
+    }
+
+    #[tokio::test]
+    async fn a_panicked_worker_is_reported_and_others_are_left_or_restarted() {
+        let mut workers = HashMap::new();
+        workers.insert(
+            "panicked".to_owned(),
+            handles(tokio::spawn(async {
+                panic!("index out of bounds: the len is 3 but the index is 3")
+            })),
+        );
+        workers.insert("done".to_owned(), handles(tokio::spawn(async {})));
+        workers.insert(
+            "running".to_owned(),
+            handles(tokio::spawn(async {
+                tokio::time::sleep(Duration::from_secs(3600)).await;
+            })),
+        );
+        settle(&workers, &["panicked", "done"]).await;
+
+        let reaped = reap_finished_workers(&mut workers).await;
+        assert_eq!(
+            reaped,
+            Some((
+                "panicked".to_owned(),
+                "index out of bounds: the len is 3 but the index is 3".to_owned()
+            ))
+        );
+        // The normally finished worker is taken out so the supervisor starts
+        // it again; the running one is untouched.
+        assert!(!workers.contains_key("done"));
+        assert!(workers.contains_key("running"));
+        assert_eq!(reap_finished_workers(&mut workers).await, None);
+        workers.remove("running").unwrap().worker.abort();
     }
 }
