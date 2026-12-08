@@ -2581,10 +2581,7 @@ async fn main() -> anyhow::Result<()> {
             .and_then(|value| value.parse::<u64>().ok())
             .unwrap_or(10_000),
         local_worker_limit: if args.runtime_workers == 0 {
-            std::thread::available_parallelism()
-                .map(|n| n.get())
-                .unwrap_or(1)
-                .max(1)
+            aarnn_rust::affinity::process_parallelism().max(1)
         } else {
             args.runtime_workers.max(1)
         },

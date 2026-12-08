@@ -935,10 +935,7 @@ unsafe fn configure_openmp_runtime_env() {
         return;
     }
 
-    let threads = std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(1)
-        .max(1);
+    let threads = crate::affinity::process_parallelism().max(1);
 
     if std::env::var_os("OMP_NUM_THREADS").is_none() {
         unsafe { std::env::set_var("OMP_NUM_THREADS", threads.to_string()) };
@@ -3141,6 +3138,22 @@ fn main() -> anyhow::Result<()> {
     // install the tonic-compatible provider before any TLS listener/client is
     // constructed. The result is ignored when another caller installed one.
     let _ = rustls::crypto::ring::default_provider().install_default();
+    // Rayon workers inherit the affinity of the thread that starts the pool.
+    // Start it here, on the unpinned main thread and sized to the process
+    // (RAYON_NUM_THREADS still wins): started lazily from a pinned runtime
+    // thread it saw one CPU, and every parallel pass ran on one core.
+    #[cfg(feature = "parallel")]
+    {
+        let threads = std::env::var("RAYON_NUM_THREADS")
+            .ok()
+            .and_then(|value| value.trim().parse::<usize>().ok())
+            .filter(|threads| *threads > 0)
+            .unwrap_or_else(crate::affinity::process_parallelism);
+        let _ = rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .thread_name(|index| format!("nm-rayon-{index}"))
+            .build_global();
+    }
     // Diagnostic: open-loop neuron-shard scaling benchmark
     // (`NM_NEURON_SHARD_BENCH=cells,density,steps,shards[,shards...]`).
     if let Ok(spec) = std::env::var("NM_NEURON_SHARD_BENCH") {

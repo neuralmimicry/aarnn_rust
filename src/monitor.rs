@@ -569,9 +569,7 @@ fn sample_now() -> ResourceSample {
     out.load1 = std::fs::read_to_string("/proc/loadavg")
         .ok()
         .and_then(|t| t.split_whitespace().next()?.parse::<f32>().ok());
-    out.cpu_count = std::thread::available_parallelism()
-        .ok()
-        .map(|n| n.get() as u32);
+    out.cpu_count = Some(crate::affinity::process_parallelism() as u32);
     out.level = classify_pressure(
         out.headroom_bytes,
         out.limit_bytes,

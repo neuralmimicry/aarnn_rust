@@ -188,7 +188,7 @@ pub fn transfer_curve_noisy(
     warmup: usize,
     noise_std: f64,
 ) -> TransferCurve {
-    let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
+    let threads = crate::affinity::process_parallelism();
     let chunk = currents.len().div_ceil(threads).max(1);
     let rates = std::thread::scope(|s| {
         let handles: Vec<_> = currents

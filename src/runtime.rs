@@ -57,10 +57,7 @@ fn default_root_dir() -> PathBuf {
 }
 
 fn default_worker_limit() -> usize {
-    std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(1)
-        .max(1)
+    crate::affinity::process_parallelism().max(1)
 }
 
 /// Resolve the resident-engine cap once during runtime construction.

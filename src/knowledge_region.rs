@@ -315,7 +315,7 @@ impl FfnRegion {
         let u = self.up.forward(x);
         let hidden = z.len();
         let shards = if shards == 0 {
-            std::thread::available_parallelism().map_or(1, |n| n.get())
+            crate::affinity::process_parallelism()
         } else {
             shards
         }

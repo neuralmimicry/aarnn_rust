@@ -9244,10 +9244,7 @@ impl DistributedNode {
         capacity += mem_ratio * 10.0;
         // Bias node capacity by parallelism so stronger hosts naturally receive
         // more layer assignments during orchestrator rebalancing.
-        let cpu_cores = std::thread::available_parallelism()
-            .map(|n| n.get() as f32)
-            .unwrap_or(1.0)
-            .max(1.0);
+        let cpu_cores = (crate::affinity::process_parallelism() as f32).max(1.0);
         capacity += (cpu_cores / 4.0).min(8.0);
         let num_gpus = external_telemetry
             .as_ref()
