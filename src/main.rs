@@ -61,6 +61,7 @@ mod knowledge;
 #[cfg(test)]
 mod knowledge_region;
 mod layer_shard;
+mod load_payload;
 mod managed_durability;
 mod managed_partial_shard_runtime;
 mod managed_shard_runtime;
@@ -5487,6 +5488,10 @@ async fn start_distributed(args: &Cli) -> anyhow::Result<crate::distributed::Dis
                 tokio::sync::mpsc::channel::<String>(128);
             let command_worker_node = node_inner.clone();
             let mut command_worker_shutdown = shutdown_rx_node.clone();
+            // The command task fetches by-reference load payloads over the
+            // current orchestrator connection, outside the heartbeat loop.
+            let (orchestrator_client_tx, orchestrator_client_rx) =
+                tokio::sync::watch::channel(None);
             tokio::spawn(async move {
                 loop {
                     tokio::select! {
@@ -5500,12 +5505,18 @@ async fn start_distributed(args: &Cli) -> anyhow::Result<crate::distributed::Dis
                             let load_network_id = (command.r#type
                                 == crate::distributed::proto::network_command::CommandType::LoadNetwork as i32)
                                 .then(|| command.network_id.clone());
-                            if let Some(result) = command_worker_node
-                                .handle_command_with_result(command)
-                                .await
-                            {
-                                if result_tx.send(result).await.is_err() {
-                                    break;
+                            let client = orchestrator_client_rx.borrow().clone();
+                            let command = command_worker_node
+                                .resolve_load_by_reference(client, command)
+                                .await;
+                            if let Some(command) = command {
+                                if let Some(result) = command_worker_node
+                                    .handle_command_with_result(command)
+                                    .await
+                                {
+                                    if result_tx.send(result).await.is_err() {
+                                        break;
+                                    }
                                 }
                             }
                             if let Some(network_id) = load_network_id {
@@ -5580,6 +5591,7 @@ async fn start_distributed(args: &Cli) -> anyhow::Result<crate::distributed::Dis
                 }
 
                 let (orchestrator_addr, mut client) = connected.expect("connected checked above");
+                orchestrator_client_tx.send_replace(Some(client.clone()));
                 orchestrator_endpoints.retain(|endpoint| endpoint != &orchestrator_addr);
                 orchestrator_endpoints.insert(0, orchestrator_addr.clone());
                 {
@@ -5680,6 +5692,7 @@ async fn start_distributed(args: &Cli) -> anyhow::Result<crate::distributed::Dis
                         stable_executors,
                         stable_executor_capabilities,
                         command_results: command_results.clone(),
+                        load_payload_fetch: true,
                     };
                     let mut heartbeat_request = tonic::Request::new(hb_req);
                     if let Err(error) = crate::node_auth::attach_node_metadata(
@@ -5995,6 +6008,8 @@ mod worker_command_queue_tests {
             desired_aarnn_depth: 3,
             neuron_model: "aarnn".to_owned(),
             learning_rule: "aarnn".to_owned(),
+            payload_bytes: 0,
+            load_fingerprint: 0,
         }
     }
 

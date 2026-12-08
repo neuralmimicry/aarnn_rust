@@ -465,6 +465,11 @@ fn validate_stable_registration_admission(
             .get(node_id)
             .into_iter()
             .flatten()
+            // Only activation commands carry activation JSON; parsing a
+            // queued checkpoint here would scan gigabytes under the lock.
+            .filter(|command| {
+                command.r#type == proto::network_command::CommandType::ActivateStableWorker as i32
+            })
             .filter_map(|command| {
                 serde_json::from_slice::<StableWorkerActivationCommand>(&command.config_json).ok()
             })
@@ -577,11 +582,131 @@ fn command_type_from_action(
     }
 }
 
+/// A command waiting in a worker's heartbeat queue.
+///
+/// The command is shared so a heartbeat or a payload fetch can use it without
+/// copying a checkpoint under the cluster lock. A `LoadNetwork` command carries
+/// its fingerprint, computed once when it is queued: hashing a gigabyte
+/// checkpoint on every heartbeat under the write lock stalled every node's
+/// heartbeat past its deadline.
+#[derive(Clone, Debug)]
+pub struct PendingCommand {
+    command: Arc<NetworkCommand>,
+    load_fingerprint: Option<u64>,
+    /// When the full payload last went out inline, for a worker that cannot
+    /// fetch payloads by reference.
+    last_inline_delivery: Option<std::time::Instant>,
+}
+
+impl PendingCommand {
+    /// Queues a `LoadNetwork` command whose fingerprint the caller already
+    /// knows (the scheduler computes it from the held payload's cached seed).
+    fn with_load_fingerprint(command: NetworkCommand, load_fingerprint: u64) -> Self {
+        debug_assert_eq!(
+            command.r#type,
+            proto::network_command::CommandType::LoadNetwork as i32
+        );
+        debug_assert_eq!(
+            load_fingerprint,
+            network_load_command_fingerprint(
+                &command.config_json,
+                &command.layers,
+                &command.redundant_layers,
+                command.desired_aarnn_depth,
+                &command.neuron_model,
+                &command.learning_rule,
+            ),
+            "the scheduler's fingerprint must describe the queued command"
+        );
+        Self {
+            command: Arc::new(command),
+            load_fingerprint: Some(load_fingerprint),
+            last_inline_delivery: None,
+        }
+    }
+
+    pub fn load_fingerprint(&self) -> Option<u64> {
+        self.load_fingerprint
+    }
+
+    pub fn command(&self) -> &NetworkCommand {
+        &self.command
+    }
+
+    fn shared(&self) -> Arc<NetworkCommand> {
+        Arc::clone(&self.command)
+    }
+
+    fn into_command(self) -> NetworkCommand {
+        Arc::unwrap_or_clone(self.command)
+    }
+}
+
+impl From<NetworkCommand> for PendingCommand {
+    fn from(command: NetworkCommand) -> Self {
+        let load_fingerprint = (command.r#type
+            == proto::network_command::CommandType::LoadNetwork as i32)
+            .then(|| {
+                network_load_command_fingerprint(
+                    &command.config_json,
+                    &command.layers,
+                    &command.redundant_layers,
+                    command.desired_aarnn_depth,
+                    &command.neuron_model,
+                    &command.learning_rule,
+                )
+            });
+        Self {
+            command: Arc::new(command),
+            load_fingerprint,
+            last_inline_delivery: None,
+        }
+    }
+}
+
+impl std::ops::Deref for PendingCommand {
+    type Target = NetworkCommand;
+
+    fn deref(&self) -> &NetworkCommand {
+        &self.command
+    }
+}
+
+/// How long a worker that cannot fetch by reference waits before a large load
+/// payload is sent inline again. It drops a repeat while the load is in
+/// flight, so resending a checkpoint on every heartbeat only wastes the link.
+const LOAD_INLINE_RESEND_AFTER: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// What a heartbeat sends for a pending `LoadNetwork` the worker has not yet
+/// reported as applied.
+fn pending_load_delivery(
+    pending: &PendingCommand,
+    worker_fetches_payloads: bool,
+    now: std::time::Instant,
+) -> Option<NetworkCommand> {
+    let payload_len = pending.config_json.len();
+    if payload_len <= crate::load_payload::LOAD_PAYLOAD_INLINE_MAX_BYTES {
+        return Some(pending.command().clone());
+    }
+    if worker_fetches_payloads {
+        let fingerprint = pending.load_fingerprint()?;
+        return Some(crate::load_payload::by_reference(
+            pending.command(),
+            fingerprint,
+        ));
+    }
+    let due = pending
+        .last_inline_delivery
+        .is_none_or(|last| now.duration_since(last) >= LOAD_INLINE_RESEND_AFTER);
+    due.then(|| pending.command().clone())
+}
+
 fn enqueue_pending_command(
-    pending_commands: &mut HashMap<String, Vec<NetworkCommand>>,
+    pending_commands: &mut HashMap<String, Vec<PendingCommand>>,
     node_id: String,
-    cmd: NetworkCommand,
+    cmd: impl Into<PendingCommand>,
 ) {
+    let cmd = cmd.into();
     let queue = pending_commands.entry(node_id.clone()).or_default();
     queue.retain(|existing| {
         !(existing.network_id == cmd.network_id && existing.r#type == cmd.r#type)
@@ -599,16 +724,14 @@ fn enqueue_pending_command(
     }
 }
 
+/// Whether the exact load command is already queued for the node. Compares
+/// cached fingerprints: comparing gigabyte payloads byte for byte under the
+/// cluster lock was a measurable share of the orchestrator's CPU.
 fn pending_load_command_matches(
-    pending_commands: &HashMap<String, Vec<NetworkCommand>>,
+    pending_commands: &HashMap<String, Vec<PendingCommand>>,
     node_id: &str,
     network_id: &str,
-    config_payload: &str,
-    layers: &[u32],
-    redundant_layers: &[u32],
-    desired_aarnn_depth: u32,
-    neuron_model: &str,
-    learning_rule: &str,
+    expected_load_fingerprint: u64,
 ) -> bool {
     pending_commands
         .get(node_id)
@@ -617,12 +740,7 @@ fn pending_load_command_matches(
         .any(|command| {
             command.network_id == network_id
                 && command.r#type == proto::network_command::CommandType::LoadNetwork as i32
-                && command.config_json.as_slice() == config_payload.as_bytes()
-                && command.layers == layers
-                && command.redundant_layers == redundant_layers
-                && command.desired_aarnn_depth == desired_aarnn_depth
-                && command.neuron_model == neuron_model
-                && command.learning_rule == learning_rule
+                && command.load_fingerprint() == Some(expected_load_fingerprint)
         })
 }
 
@@ -6227,6 +6345,59 @@ fn config_payload_fingerprint(bytes: &[u8]) -> ConfigFingerprint {
     decode_config_payload(bytes).0
 }
 
+/// Streams the payload of a by-reference `LoadNetwork` command from the
+/// orchestrator and checks that it reproduces the command's fingerprint.
+async fn fetch_load_payload(
+    client: &mut DistributedNeuromorphicClient<tonic::transport::Channel>,
+    node_id: &str,
+    command: &NetworkCommand,
+) -> Result<Vec<u8>, String> {
+    let mut request = Request::new(LoadPayloadRequest {
+        node_id: node_id.to_owned(),
+        network_id: command.network_id.clone(),
+        load_fingerprint: command.load_fingerprint,
+    });
+    crate::node_auth::attach_node_metadata(&mut request, node_id)?;
+    let stream = client
+        .fetch_load_payload(request)
+        .await
+        .map_err(|status| format!("orchestrator refused the fetch: {status}"))?
+        .into_inner();
+    let payload = crate::load_payload::assemble(
+        stream,
+        command.payload_bytes,
+        crate::load_payload::LOAD_PAYLOAD_IDLE_TIMEOUT,
+    )
+    .await?;
+    // Hashing a checkpoint takes about a second per gigabyte: keep it off the
+    // async workers.
+    let layers = command.layers.clone();
+    let redundant_layers = command.redundant_layers.clone();
+    let depth = command.desired_aarnn_depth;
+    let neuron_model = command.neuron_model.clone();
+    let learning_rule = command.learning_rule.clone();
+    let (payload, fingerprint) = tokio::task::spawn_blocking(move || {
+        let fingerprint = network_load_command_fingerprint(
+            &payload,
+            &layers,
+            &redundant_layers,
+            depth,
+            &neuron_model,
+            &learning_rule,
+        );
+        (payload, fingerprint)
+    })
+    .await
+    .map_err(|error| format!("load payload check failed: {error}"))?;
+    if fingerprint != command.load_fingerprint {
+        return Err(format!(
+            "payload fingerprint {fingerprint} does not match the command's {}",
+            command.load_fingerprint
+        ));
+    }
+    Ok(payload)
+}
+
 fn network_load_command_fingerprint(
     config_json: &[u8],
     layers: &[u32],
@@ -6495,7 +6666,7 @@ pub struct NodeState {
     /// stage. Cleared once a LoadNetwork for the network has been applied.
     pub provisional_networks: HashSet<String>,
     pub last_heartbeat: HashMap<String, std::time::Instant>,
-    pub pending_commands: HashMap<String, Vec<NetworkCommand>>, // node_id -> commands
+    pub pending_commands: HashMap<String, Vec<PendingCommand>>, // node_id -> commands
     /// Idempotently remembered activation results. A worker may replay a
     /// result when the heartbeat response was lost; retaining the bounded
     /// result lets the orchestrator acknowledge that replay without making
@@ -7506,6 +7677,8 @@ impl DistributedNode {
             desired_aarnn_depth: 0,
             neuron_model: String::new(),
             learning_rule: String::new(),
+            payload_bytes: 0,
+            load_fingerprint: 0,
         };
         // The address is intentionally read and validated above. Keep the
         // binding in this method so a future transport adapter cannot enqueue
@@ -7516,7 +7689,7 @@ impl DistributedNode {
         if queue.len() >= MAX_PENDING_COMMANDS_PER_NODE {
             return Err("stable worker activation queue capacity exceeded".to_owned());
         }
-        queue.push(pending);
+        queue.push(pending.into());
         Ok(true)
     }
 
@@ -9021,6 +9194,8 @@ impl DistributedNode {
                     } else {
                         String::new()
                     },
+                    payload_bytes: 0,
+                    load_fingerprint: 0,
                 };
                 enqueue_pending_command(pending_commands, node_id, cmd);
             }
@@ -11123,12 +11298,7 @@ impl DistributedNode {
                     pending_commands,
                     &node_id,
                     net_id,
-                    &config_json,
-                    &layers,
-                    &[],
-                    net_status.desired_aarnn_depth,
-                    &net_status.neuron_model,
-                    &net_status.learning_rule,
+                    expected_load_fingerprint,
                 );
                 if !assignment_ready && !pending_load_exists {
                     let cmd = NetworkCommand {
@@ -11140,8 +11310,13 @@ impl DistributedNode {
                         desired_aarnn_depth: net_status.desired_aarnn_depth,
                         neuron_model: net_status.neuron_model.clone(),
                         learning_rule: net_status.learning_rule.clone(),
+                        payload_bytes: 0,
+                        load_fingerprint: 0,
                     };
-                    all_pending.push((node_id.clone(), cmd));
+                    all_pending.push((
+                        node_id.clone(),
+                        PendingCommand::with_load_fingerprint(cmd, expected_load_fingerprint),
+                    ));
                 }
                 let node_id_clone = node_id.clone();
                 if !net_status.playing {
@@ -11154,8 +11329,10 @@ impl DistributedNode {
                         desired_aarnn_depth: net_status.desired_aarnn_depth,
                         neuron_model: String::new(),
                         learning_rule: String::new(),
+                        payload_bytes: 0,
+                        load_fingerprint: 0,
                     };
-                    all_pending.push((node_id_clone, stop_cmd));
+                    all_pending.push((node_id_clone, stop_cmd.into()));
                 }
             } else {
                 let eligible_nodes = target_node_capacities
@@ -11259,12 +11436,7 @@ impl DistributedNode {
                         pending_commands,
                         &node_id,
                         net_id,
-                        &config_json,
-                        &hosted_layers,
-                        &redundant,
-                        net_status.desired_aarnn_depth,
-                        &net_status.neuron_model,
-                        &net_status.learning_rule,
+                        expected_load_fingerprint,
                     );
                     if !assignment_ready && !pending_load_exists {
                         let cmd = NetworkCommand {
@@ -11276,8 +11448,13 @@ impl DistributedNode {
                             desired_aarnn_depth: net_status.desired_aarnn_depth,
                             neuron_model: net_status.neuron_model.clone(),
                             learning_rule: net_status.learning_rule.clone(),
+                            payload_bytes: 0,
+                            load_fingerprint: 0,
                         };
-                        all_pending.push((node_id.clone(), cmd));
+                        all_pending.push((
+                            node_id.clone(),
+                            PendingCommand::with_load_fingerprint(cmd, expected_load_fingerprint),
+                        ));
                     }
                     let node_id_clone = node_id.clone();
                     if !net_status.playing {
@@ -11290,8 +11467,10 @@ impl DistributedNode {
                             desired_aarnn_depth: net_status.desired_aarnn_depth,
                             neuron_model: String::new(),
                             learning_rule: String::new(),
+                            payload_bytes: 0,
+                            load_fingerprint: 0,
                         };
-                        all_pending.push((node_id_clone, stop_cmd));
+                        all_pending.push((node_id_clone, stop_cmd.into()));
                     }
                 }
             }
@@ -11328,8 +11507,10 @@ impl DistributedNode {
                         desired_aarnn_depth: net_status.desired_aarnn_depth,
                         neuron_model: String::new(),
                         learning_rule: String::new(),
+                        payload_bytes: 0,
+                        load_fingerprint: 0,
                     };
-                    all_pending.push((removed_node.clone(), unload_cmd));
+                    all_pending.push((removed_node.clone(), unload_cmd.into()));
                 }
             } else {
                 nm_log!(
@@ -11401,9 +11582,75 @@ impl DistributedNode {
         }
     }
 
+    /// Completes a `LoadNetwork` command that arrived by reference, before it
+    /// is applied. Runs on the worker's command task, so a long transfer never
+    /// delays a heartbeat. Returns `None` when there is nothing to apply: the
+    /// exact load is already applied, or the fetch failed and the
+    /// orchestrator, which keeps the command queued until the worker reports
+    /// it applied, will deliver it again.
+    pub async fn resolve_load_by_reference(
+        &self,
+        client: Option<DistributedNeuromorphicClient<tonic::transport::Channel>>,
+        mut command: NetworkCommand,
+    ) -> Option<NetworkCommand> {
+        if !crate::load_payload::needs_fetch(&command) {
+            return Some(command);
+        }
+        let node_id = {
+            let state = self.state.read().await;
+            if state.network_load_fingerprints.get(&command.network_id)
+                == Some(&command.load_fingerprint)
+            {
+                return None;
+            }
+            state.node_id.clone()
+        };
+        let Some(mut client) = client else {
+            nm_err!(
+                "[warn] Cannot fetch the load payload for {}: no orchestrator connection",
+                command.network_id
+            );
+            return None;
+        };
+        let started = std::time::Instant::now();
+        match fetch_load_payload(&mut client, &node_id, &command).await {
+            Ok(payload) => {
+                nm_log!(
+                    "[info] Fetched the {} byte load payload for {} in {:?}",
+                    payload.len(),
+                    command.network_id,
+                    started.elapsed()
+                );
+                command.config_json = payload;
+                command.payload_bytes = 0;
+                command.load_fingerprint = 0;
+                Some(command)
+            }
+            Err(error) => {
+                nm_err!(
+                    "[warn] Load payload fetch for {} failed after {:?}: {}",
+                    command.network_id,
+                    started.elapsed(),
+                    error
+                );
+                None
+            }
+        }
+    }
+
     pub async fn handle_command(&self, cmd: NetworkCommand) {
         use proto::network_command::CommandType;
         let cmd_type = CommandType::try_from(cmd.r#type).unwrap_or(CommandType::Stop);
+        if cmd_type == CommandType::LoadNetwork && crate::load_payload::needs_fetch(&cmd) {
+            // Applying it would treat a missing checkpoint as an empty
+            // configuration. The payload must be fetched first
+            // (resolve_load_by_reference).
+            nm_err!(
+                "[error] Refusing a by-reference load of {} whose payload was not fetched",
+                cmd.network_id
+            );
+            return;
+        }
         if cmd_type == CommandType::ActivateStableWorker {
             #[cfg(feature = "stable_executor_live")]
             {
@@ -13204,29 +13451,36 @@ impl DistributedNeuromorphic for DistributedNode {
                 // was applied; this closes the loss window between command
                 // delivery and an asynchronous worker load. Stable activation
                 // commands retain their digest-bound result contract.
+                //
+                // A load command's fingerprint was cached when it was queued,
+                // and a large payload goes by reference to a worker that can
+                // fetch it: the heartbeat neither hashes nor copies a
+                // checkpoint under this lock, and its response stays small
+                // enough to meet the worker's deadline.
+                let worker_fetches_payloads = req.load_payload_fetch;
                 let mut retained = Vec::new();
-                for command in std::mem::take(pending) {
+                for mut command in std::mem::take(pending) {
                     if command.r#type == proto::network_command::CommandType::LoadNetwork as i32 {
-                        let expected_fingerprint = network_load_command_fingerprint(
-                            &command.config_json,
-                            &command.layers,
-                            &command.redundant_layers,
-                            command.desired_aarnn_depth,
-                            &command.neuron_model,
-                            &command.learning_rule,
-                        );
-                        let applied = reported_load_fingerprints
-                            .get(&command.network_id)
-                            .is_some_and(|reported| *reported == expected_fingerprint);
-                        if !applied {
-                            commands.push(command.clone());
-                            retained.push(command);
+                        let applied = command.load_fingerprint().is_some_and(|expected| {
+                            reported_load_fingerprints.get(&command.network_id) == Some(&expected)
+                        });
+                        if applied {
+                            continue;
                         }
+                        if let Some(delivery) =
+                            pending_load_delivery(&command, worker_fetches_payloads, now)
+                        {
+                            if !delivery.config_json.is_empty() {
+                                command.last_inline_delivery = Some(now);
+                            }
+                            commands.push(delivery);
+                        }
+                        retained.push(command);
                     } else if stable_activation_command_identity(&command).is_some() {
-                        commands.push(command.clone());
+                        commands.push(command.command().clone());
                         retained.push(command);
                     } else {
-                        commands.push(command);
+                        commands.push(command.into_command());
                     }
                 }
                 *pending = retained;
@@ -13329,6 +13583,62 @@ impl DistributedNeuromorphic for DistributedNode {
     type StreamSpikesStream = tokio_stream::wrappers::ReceiverStream<Result<SpikeBatch, Status>>;
     type StreamNetworkSnapshotStream =
         tokio_stream::wrappers::ReceiverStream<Result<NetworkSnapshotChunk, Status>>;
+    type FetchLoadPayloadStream =
+        tokio_stream::wrappers::ReceiverStream<Result<LoadPayloadChunk, Status>>;
+
+    async fn fetch_load_payload(
+        &self,
+        request: Request<LoadPayloadRequest>,
+    ) -> Result<Response<Self::FetchLoadPayloadStream>, Status> {
+        let request_metadata = request.metadata().clone();
+        let peer_certificate_sha256 = request.peer_certs().and_then(|certificates| {
+            certificates
+                .first()
+                .map(|certificate| certificate_sha256_der(certificate.as_ref()))
+        });
+        let req = request.into_inner();
+        if live_causal_transport_enabled() {
+            validate_causal_peer_metadata(
+                &request_metadata,
+                &req.node_id,
+                peer_certificate_sha256.as_deref(),
+            )?;
+        }
+        // Serve only the exact command still queued for this worker. A
+        // superseded assignment is not found, so the worker drops it and
+        // takes the replacement from a later heartbeat.
+        let command = {
+            let state = self.state.read().await;
+            state
+                .pending_commands
+                .get(&req.node_id)
+                .into_iter()
+                .flatten()
+                .find(|pending| {
+                    pending.r#type == proto::network_command::CommandType::LoadNetwork as i32
+                        && pending.network_id == req.network_id
+                        && pending.load_fingerprint() == Some(req.load_fingerprint)
+                })
+                .map(PendingCommand::shared)
+        }
+        .ok_or_else(|| {
+            Status::not_found(format!(
+                "no pending load of network {} with fingerprint {} for node {}",
+                req.network_id, req.load_fingerprint, req.node_id
+            ))
+        })?;
+        let (sender, receiver) = mpsc::channel(4);
+        tokio::spawn(async move {
+            for chunk in crate::load_payload::chunks(command) {
+                if sender.send(Ok(chunk)).await.is_err() {
+                    break;
+                }
+            }
+        });
+        Ok(Response::new(tokio_stream::wrappers::ReceiverStream::new(
+            receiver,
+        )))
+    }
 
     async fn inject_external_sensory_frame(
         &self,
@@ -13719,6 +14029,8 @@ impl DistributedNeuromorphic for DistributedNode {
                                     desired_aarnn_depth: net_status.desired_aarnn_depth,
                                     neuron_model: c.neuron_model.clone(),
                                     learning_rule: c.learning_rule.clone(),
+                                    payload_bytes: 0,
+                                    load_fingerprint: 0,
                                 };
                                 commands_to_send.push((node_id.clone(), cmd));
                             }
@@ -13787,6 +14099,8 @@ impl DistributedNeuromorphic for DistributedNode {
                                         desired_aarnn_depth: net_status.desired_aarnn_depth,
                                         neuron_model: String::new(),
                                         learning_rule: String::new(),
+                                        payload_bytes: 0,
+                                        load_fingerprint: 0,
                                     };
                                     commands_to_send.push((node_id.clone(), cmd));
                                 }
@@ -14788,31 +15102,107 @@ mod tests {
             desired_aarnn_depth: 3,
             neuron_model: "aarnn".to_owned(),
             learning_rule: "aarnn".to_owned(),
+            payload_bytes: 0,
+            load_fingerprint: 0,
         };
-        let pending = HashMap::from([("worker-a".to_owned(), vec![command])]);
+        let pending = HashMap::from([("worker-a".to_owned(), vec![command.into()])]);
+        let fingerprint = |payload: &[u8]| {
+            network_load_command_fingerprint(payload, &[0, 1], &[1], 3, "aarnn", "aarnn")
+        };
 
         assert!(pending_load_command_matches(
             &pending,
             "worker-a",
             "shared",
-            r#"{"net":{}}"#,
-            &[0, 1],
-            &[1],
-            3,
-            "aarnn",
-            "aarnn",
+            fingerprint(br#"{"net":{}}"#),
         ));
         assert!(!pending_load_command_matches(
             &pending,
             "worker-a",
             "shared",
-            r#"{"net":{"changed":true}}"#,
-            &[0, 1],
-            &[1],
-            3,
-            "aarnn",
-            "aarnn",
+            fingerprint(br#"{"net":{"changed":true}}"#),
         ));
+        assert!(!pending_load_command_matches(
+            &pending,
+            "worker-b",
+            "shared",
+            fingerprint(br#"{"net":{}}"#),
+        ));
+    }
+
+    #[test]
+    fn a_queued_load_caches_the_fingerprint_of_its_exact_command() {
+        let command = NetworkCommand {
+            r#type: proto::network_command::CommandType::LoadNetwork as i32,
+            network_id: "shared".to_owned(),
+            config_json: b"checkpoint".to_vec(),
+            layers: vec![0, 2],
+            redundant_layers: vec![2],
+            desired_aarnn_depth: 4,
+            neuron_model: "lif".to_owned(),
+            learning_rule: "stdp".to_owned(),
+            payload_bytes: 0,
+            load_fingerprint: 0,
+        };
+        let expected =
+            network_load_command_fingerprint(b"checkpoint", &[0, 2], &[2], 4, "lif", "stdp");
+        assert_eq!(
+            PendingCommand::from(command.clone()).load_fingerprint(),
+            Some(expected)
+        );
+        let stop = NetworkCommand {
+            r#type: proto::network_command::CommandType::Stop as i32,
+            ..command
+        };
+        assert_eq!(PendingCommand::from(stop).load_fingerprint(), None);
+    }
+
+    #[test]
+    fn a_large_load_goes_by_reference_and_an_inline_resend_backs_off() {
+        let payload = vec![b'x'; crate::load_payload::LOAD_PAYLOAD_INLINE_MAX_BYTES + 1];
+        let command = NetworkCommand {
+            r#type: proto::network_command::CommandType::LoadNetwork as i32,
+            network_id: "shared".to_owned(),
+            config_json: payload.clone(),
+            layers: vec![0],
+            redundant_layers: Vec::new(),
+            desired_aarnn_depth: 1,
+            neuron_model: "lif".to_owned(),
+            learning_rule: "stdp".to_owned(),
+            payload_bytes: 0,
+            load_fingerprint: 0,
+        };
+        let mut pending = PendingCommand::from(command.clone());
+        let fingerprint = pending.load_fingerprint().expect("load fingerprint");
+        let now = std::time::Instant::now();
+
+        let reference = pending_load_delivery(&pending, true, now).expect("by reference");
+        assert!(reference.config_json.is_empty());
+        assert_eq!(reference.payload_bytes, payload.len() as u64);
+        assert_eq!(reference.load_fingerprint, fingerprint);
+
+        // A worker that cannot fetch gets the payload inline, then not again
+        // until the back-off has passed.
+        let inline = pending_load_delivery(&pending, false, now).expect("inline");
+        assert_eq!(inline.config_json, payload);
+        pending.last_inline_delivery = Some(now);
+        assert!(
+            pending_load_delivery(&pending, false, now + std::time::Duration::from_secs(1))
+                .is_none()
+        );
+        assert!(pending_load_delivery(&pending, false, now + LOAD_INLINE_RESEND_AFTER).is_some());
+
+        // Small payloads keep the inline path for every worker.
+        let small = PendingCommand::from(NetworkCommand {
+            config_json: b"{}".to_vec(),
+            ..command
+        });
+        assert_eq!(
+            pending_load_delivery(&small, true, now)
+                .expect("inline")
+                .config_json,
+            b"{}".to_vec()
+        );
     }
 
     #[test]
@@ -15113,6 +15503,7 @@ mod tests {
                 stable_executors: Vec::new(),
                 stable_executor_capabilities: Vec::new(),
                 command_results: Vec::new(),
+                load_payload_fetch: false,
             }))
             .await
             .expect_err("an unknown worker must rejoin");
@@ -15164,6 +15555,7 @@ mod tests {
                     load_fingerprint: 0,
                 },
             )]),
+            load_payload_fetch: false,
             ..Default::default()
         };
 
@@ -15362,6 +15754,8 @@ mod tests {
             desired_aarnn_depth: 1,
             neuron_model: "lif".to_owned(),
             learning_rule: "stdp".to_owned(),
+            payload_bytes: 0,
+            load_fingerprint: 0,
         })
         .await;
         assert!(
@@ -15391,6 +15785,8 @@ mod tests {
             desired_aarnn_depth: 3,
             neuron_model: "aarnn".to_owned(),
             learning_rule: "aarnn".to_owned(),
+            payload_bytes: 0,
+            load_fingerprint: 0,
         };
         let expected_fingerprint = network_load_command_fingerprint(
             &command.config_json,
@@ -15423,7 +15819,7 @@ mod tests {
             );
             state
                 .pending_commands
-                .insert("worker-a".to_owned(), vec![command.clone()]);
+                .insert("worker-a".to_owned(), vec![command.clone().into()]);
         }
 
         let heartbeat = |reported_fingerprint: Option<u64>| HeartbeatRequest {
@@ -15442,6 +15838,7 @@ mod tests {
                     )])
                 })
                 .unwrap_or_default(),
+            load_payload_fetch: false,
             ..Default::default()
         };
 
@@ -15479,6 +15876,188 @@ mod tests {
                 .pending_commands
                 .get("worker-a")
                 .is_none_or(Vec::is_empty)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_large_load_rides_the_heartbeat_by_reference_and_streams_in_frames() {
+        use crate::load_payload::{LOAD_PAYLOAD_CHUNK_BYTES, LOAD_PAYLOAD_IDLE_TIMEOUT, assemble};
+        use proto::distributed_neuromorphic_server::DistributedNeuromorphic;
+
+        let node = DistributedNode::new("orch".to_string(), true);
+        let payload = (0..3 * LOAD_PAYLOAD_CHUNK_BYTES + 11)
+            .map(|i| (i % 253) as u8)
+            .collect::<Vec<_>>();
+        let command = NetworkCommand {
+            r#type: proto::network_command::CommandType::LoadNetwork as i32,
+            network_id: "alpha".to_owned(),
+            config_json: payload.clone(),
+            layers: vec![0],
+            redundant_layers: Vec::new(),
+            desired_aarnn_depth: 3,
+            neuron_model: "aarnn".to_owned(),
+            learning_rule: "aarnn".to_owned(),
+            payload_bytes: 0,
+            load_fingerprint: 0,
+        };
+        {
+            let mut state = node.state.write().await;
+            for worker in ["worker-a", "worker-b"] {
+                state.nodes.insert(
+                    worker.to_owned(),
+                    NodeStatus {
+                        node_id: worker.to_owned(),
+                        address: "127.0.0.1:65534".to_owned(),
+                        ..Default::default()
+                    },
+                );
+                state
+                    .last_heartbeat
+                    .insert(worker.to_owned(), std::time::Instant::now());
+            }
+            state.network_registry.insert(
+                "alpha".to_owned(),
+                NetworkStatus {
+                    network_id: "alpha".to_owned(),
+                    num_layers: 1,
+                    ..Default::default()
+                },
+            );
+            enqueue_pending_command(
+                &mut state.pending_commands,
+                "worker-a".to_owned(),
+                command.clone(),
+            );
+        }
+        let heartbeat = |load_fingerprint: Option<u64>| HeartbeatRequest {
+            node_id: "worker-a".to_owned(),
+            resources: Some(Resources::default()),
+            network_resources: load_fingerprint
+                .map(|load_fingerprint| {
+                    HashMap::from([(
+                        "alpha".to_owned(),
+                        NetworkResources {
+                            num_neurons: 1,
+                            layer_neuron_counts: HashMap::from([(0, 1)]),
+                            avg_step_time_ms: 1.0,
+                            load_fingerprint,
+                        },
+                    )])
+                })
+                .unwrap_or_default(),
+            load_payload_fetch: true,
+            ..Default::default()
+        };
+
+        // The heartbeat names the payload instead of carrying it, and keeps
+        // naming it until the worker reports the load applied.
+        for _ in 0..2 {
+            let response = node
+                .heartbeat(Request::new(heartbeat(None)))
+                .await
+                .expect("worker heartbeat")
+                .into_inner();
+            assert!(prost::Message::encoded_len(&response) < 4096);
+            assert_eq!(response.commands.len(), 1);
+            let reference = &response.commands[0];
+            assert!(reference.config_json.is_empty());
+            assert_eq!(reference.payload_bytes, payload.len() as u64);
+            assert_eq!(reference.layers, command.layers);
+        }
+        let reference = node
+            .heartbeat(Request::new(heartbeat(None)))
+            .await
+            .expect("worker heartbeat")
+            .into_inner()
+            .commands
+            .remove(0);
+        let fetch = |node_id: &str, load_fingerprint: u64| {
+            Request::new(LoadPayloadRequest {
+                node_id: node_id.to_owned(),
+                network_id: "alpha".to_owned(),
+                load_fingerprint,
+            })
+        };
+
+        let frames = node
+            .fetch_load_payload(fetch("worker-a", reference.load_fingerprint))
+            .await
+            .expect("fetch accepted")
+            .into_inner();
+        let fetched = assemble(frames, reference.payload_bytes, LOAD_PAYLOAD_IDLE_TIMEOUT)
+            .await
+            .expect("payload streams");
+        assert_eq!(fetched, payload);
+
+        // A superseded assignment or another worker's queue is not served.
+        for (worker, fingerprint) in [
+            ("worker-a", reference.load_fingerprint ^ 1),
+            ("worker-b", reference.load_fingerprint),
+        ] {
+            let refused = node
+                .fetch_load_payload(fetch(worker, fingerprint))
+                .await
+                .expect_err("not served");
+            assert_eq!(refused.code(), tonic::Code::NotFound);
+        }
+
+        let acknowledged = node
+            .heartbeat(Request::new(heartbeat(Some(reference.load_fingerprint))))
+            .await
+            .expect("matching load heartbeat")
+            .into_inner();
+        assert!(acknowledged.commands.is_empty());
+        assert!(
+            node.state
+                .read()
+                .await
+                .pending_commands
+                .get("worker-a")
+                .is_none_or(Vec::is_empty)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_worker_skips_fetching_a_load_it_has_already_applied() {
+        let worker = DistributedNode::new("worker-a".to_string(), false);
+        worker
+            .state
+            .write()
+            .await
+            .network_load_fingerprints
+            .insert("alpha".to_owned(), 77);
+        let reference = NetworkCommand {
+            r#type: proto::network_command::CommandType::LoadNetwork as i32,
+            network_id: "alpha".to_owned(),
+            config_json: Vec::new(),
+            layers: vec![0],
+            redundant_layers: Vec::new(),
+            desired_aarnn_depth: 3,
+            neuron_model: String::new(),
+            learning_rule: String::new(),
+            payload_bytes: 1 << 30,
+            load_fingerprint: 77,
+        };
+        // No client is needed: the applied fingerprint short-circuits.
+        assert!(
+            worker
+                .resolve_load_by_reference(None, reference.clone())
+                .await
+                .is_none()
+        );
+        // A different assignment with no connection is dropped, not applied
+        // as an empty configuration.
+        assert!(
+            worker
+                .resolve_load_by_reference(
+                    None,
+                    NetworkCommand {
+                        load_fingerprint: 78,
+                        ..reference
+                    }
+                )
+                .await
+                .is_none()
         );
     }
 
@@ -15697,6 +16276,7 @@ mod tests {
             stable_executors: vec![stable_registration_wire("alpha", vec![1, 2])],
             stable_executor_capabilities: vec![stable_capability_wire()],
             command_results,
+            load_payload_fetch: false,
         };
 
         let first = node
@@ -15942,6 +16522,7 @@ mod tests {
             stable_executors: vec![second],
             stable_executor_capabilities: vec![stable_capability_wire()],
             command_results: vec![result],
+            load_payload_fetch: false,
         }))
         .await
         .expect("disjoint stable registration");
@@ -16158,6 +16739,7 @@ mod tests {
                 stable_executors: vec![rejected],
                 stable_executor_capabilities: vec![stable_capability_wire()],
                 command_results: Vec::new(),
+                load_payload_fetch: false,
             }))
             .await
             .expect_err("ownership cannot change without a fenced boundary");
@@ -16173,6 +16755,7 @@ mod tests {
             stable_executors: vec![update.clone()],
             stable_executor_capabilities: vec![stable_capability_wire()],
             command_results: Vec::new(),
+            load_payload_fetch: false,
         }))
         .await
         .expect("ownership telemetry update");
@@ -16205,6 +16788,7 @@ mod tests {
             stable_executors: vec![update],
             stable_executor_capabilities: vec![stable_capability_wire()],
             command_results: Vec::new(),
+            load_payload_fetch: false,
         }))
         .await
         .expect("a fenced source drain must be accepted");
@@ -16254,6 +16838,8 @@ mod tests {
             desired_aarnn_depth: 1,
             neuron_model: "lif".to_string(),
             learning_rule: "stdp".to_string(),
+            payload_bytes: 0,
+            load_fingerprint: 0,
         })
         .await;
         {
@@ -16338,6 +16924,8 @@ mod tests {
             desired_aarnn_depth: 1,
             neuron_model: "lif".to_string(),
             learning_rule: "stdp".to_string(),
+            payload_bytes: 0,
+            load_fingerprint: 0,
         })
         .await;
 
@@ -16458,6 +17046,8 @@ mod tests {
             desired_aarnn_depth: 1,
             neuron_model: "lif".to_owned(),
             learning_rule: "stdp".to_owned(),
+            payload_bytes: 0,
+            load_fingerprint: 0,
         })
         .await;
         let network = node
@@ -16539,6 +17129,8 @@ mod tests {
             desired_aarnn_depth: 1,
             neuron_model: "lif".to_string(),
             learning_rule: "stdp".to_string(),
+            payload_bytes: 0,
+            load_fingerprint: 0,
         })
         .await;
 
@@ -16620,6 +17212,8 @@ mod tests {
             desired_aarnn_depth: 1,
             neuron_model: "lif".to_string(),
             learning_rule: "stdp".to_string(),
+            payload_bytes: 0,
+            load_fingerprint: 0,
         })
         .await;
 
@@ -16645,6 +17239,8 @@ mod tests {
                     desired_aarnn_depth: 1,
                     neuron_model: "lif".to_string(),
                     learning_rule: "stdp".to_string(),
+                    payload_bytes: 0,
+                    load_fingerprint: 0,
                 })
                 .await;
         });
@@ -16696,6 +17292,8 @@ mod tests {
             desired_aarnn_depth: 1,
             neuron_model: "lif".to_string(),
             learning_rule: "stdp".to_string(),
+            payload_bytes: 0,
+            load_fingerprint: 0,
         })
         .await;
 
@@ -16739,6 +17337,8 @@ mod tests {
             desired_aarnn_depth: 1,
             neuron_model: "lif".to_string(),
             learning_rule: "stdp".to_string(),
+            payload_bytes: 0,
+            load_fingerprint: 0,
         })
         .await;
         {
@@ -16788,6 +17388,8 @@ mod tests {
             desired_aarnn_depth: 1,
             neuron_model: "lif".to_string(),
             learning_rule: "stdp".to_string(),
+            payload_bytes: 0,
+            load_fingerprint: 0,
         })
         .await;
         {
@@ -17419,6 +18021,8 @@ mod tests {
             desired_aarnn_depth,
             neuron_model: "lif".to_owned(),
             learning_rule: "stdp".to_owned(),
+            payload_bytes: 0,
+            load_fingerprint: 0,
         }
     }
 
@@ -19073,6 +19677,8 @@ mod tests {
             desired_aarnn_depth: 1,
             neuron_model: "aarnn".to_string(),
             learning_rule: "aarnn".to_string(),
+            payload_bytes: 0,
+            load_fingerprint: 0,
         })
         .await;
 
@@ -19160,6 +19766,8 @@ mod tests {
             desired_aarnn_depth: 1,
             neuron_model: "aarnn".to_string(),
             learning_rule: "aarnn".to_string(),
+            payload_bytes: 0,
+            load_fingerprint: 0,
         })
         .await;
 
@@ -19226,6 +19834,8 @@ mod tests {
             desired_aarnn_depth: 1,
             neuron_model: "aarnn".to_string(),
             learning_rule: "aarnn".to_string(),
+            payload_bytes: 0,
+            load_fingerprint: 0,
         })
         .await;
 
@@ -19304,6 +19914,8 @@ mod tests {
             desired_aarnn_depth: 1,
             neuron_model: "aarnn".to_string(),
             learning_rule: "aarnn".to_string(),
+            payload_bytes: 0,
+            load_fingerprint: 0,
         })
         .await;
 
@@ -19427,6 +20039,8 @@ mod tests {
             desired_aarnn_depth: 1,
             neuron_model: "aarnn".to_string(),
             learning_rule: "aarnn".to_string(),
+            payload_bytes: 0,
+            load_fingerprint: 0,
         })
         .await;
         assert!(node.state.read().await.networks.contains_key("alpha"));
@@ -19440,6 +20054,8 @@ mod tests {
             desired_aarnn_depth: 1,
             neuron_model: String::new(),
             learning_rule: String::new(),
+            payload_bytes: 0,
+            load_fingerprint: 0,
         })
         .await;
 
@@ -19510,6 +20126,8 @@ mod tests {
             desired_aarnn_depth: 1,
             neuron_model: "aarnn".to_string(),
             learning_rule: "aarnn".to_string(),
+            payload_bytes: 0,
+            load_fingerprint: 0,
         })
         .await;
 
@@ -19593,6 +20211,8 @@ mod tests {
             desired_aarnn_depth: 1,
             neuron_model: "aarnn".to_string(),
             learning_rule: "aarnn".to_string(),
+            payload_bytes: 0,
+            load_fingerprint: 0,
         })
         .await;
 
@@ -19634,6 +20254,8 @@ mod tests {
             desired_aarnn_depth: 1,
             neuron_model: String::new(),
             learning_rule: String::new(),
+            payload_bytes: 0,
+            load_fingerprint: 0,
         })
         .await;
         let network = network.read().await;
@@ -20151,6 +20773,8 @@ mod tests {
                 desired_aarnn_depth: 1,
                 neuron_model: "aarnn".to_owned(),
                 learning_rule: "aarnn".to_owned(),
+                payload_bytes: 0,
+                load_fingerprint: 0,
             })
             .await;
         {
@@ -20170,6 +20794,8 @@ mod tests {
                 desired_aarnn_depth: 1,
                 neuron_model: "aarnn".to_owned(),
                 learning_rule: "aarnn".to_owned(),
+                payload_bytes: 0,
+                load_fingerprint: 0,
             })
             .await;
         {
@@ -20518,6 +21144,7 @@ mod tests {
         let request = || {
             Request::new(proto::HeartbeatRequest {
                 node_id: "observer".to_owned(),
+                load_payload_fetch: false,
                 ..Default::default()
             })
         };

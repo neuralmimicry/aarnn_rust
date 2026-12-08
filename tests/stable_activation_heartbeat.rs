@@ -73,6 +73,7 @@ fn heartbeat(results: Vec<NetworkCommandResult>) -> HeartbeatRequest {
             },
         ],
         command_results: results,
+        load_payload_fetch: false,
     }
 }
 

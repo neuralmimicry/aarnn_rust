@@ -77,6 +77,8 @@ pub mod generated_management;
 pub mod knowledge;
 /// Transformer feed-forward layers executed as AARNN neuron meshes.
 pub mod knowledge_region;
+/// Out-of-band, framed delivery of large `LoadNetwork` payloads.
+pub mod load_payload;
 /// Opt-in live managed-network durability owner.
 pub mod managed_durability;
 /// Bounded placement-aware runtime for partial stable-shard workers.
