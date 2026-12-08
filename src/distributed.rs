@@ -3169,15 +3169,53 @@ fn external_telemetry_from_tracey(
     })
 }
 
+/// A process's cgroup memory budget as (limit, available) when it is tighter
+/// than host RAM. `limit_bytes` and `headroom_bytes` are the
+/// `monitor::ResourceSample` figures (min(cgroup limit, host total) and the
+/// allocatable bytes under it); `None` for an uncapped process, whose host
+/// figures already describe it.
+fn cgroup_memory_budget(
+    limit_bytes: u64,
+    headroom_bytes: u64,
+    host_total: u64,
+) -> Option<(u64, u64)> {
+    (limit_bytes > 0 && (host_total == 0 || limit_bytes < host_total))
+        .then(|| (limit_bytes, headroom_bytes.min(limit_bytes)))
+}
+
+fn node_cgroup_memory_budget(resources: &Resources) -> Option<(u64, u64)> {
+    cgroup_memory_budget(
+        resources.memory_limit_bytes,
+        resources.memory_headroom_bytes,
+        resources.total_ram,
+    )
+}
+
+/// (memory, available) a node may actually use: its cgroup budget when one
+/// caps it below host RAM (a 12 GiB pod on a 128 GB host is OOM-killed at
+/// 12 GiB, not when the host runs out), else host RAM.
+fn node_usable_memory(resources: &Resources) -> (u64, u64) {
+    node_cgroup_memory_budget(resources).unwrap_or((
+        resources.total_ram,
+        resources.available_ram.min(resources.total_ram),
+    ))
+}
+
 fn resource_memory_pressure(resources: &Resources) -> f32 {
-    if !resources.telemetry_source.is_empty() && resources.telemetry_mem_used_pct > 0.0 {
-        return (resources.telemetry_mem_used_pct / 100.0).clamp(0.0, 1.0);
-    }
-    if resources.total_ram == 0 {
-        return 0.0;
-    }
-    let used = resources.total_ram.saturating_sub(resources.available_ram);
-    (used as f32 / resources.total_ram as f32).clamp(0.0, 1.0)
+    let host = if !resources.telemetry_source.is_empty() && resources.telemetry_mem_used_pct > 0.0 {
+        (resources.telemetry_mem_used_pct / 100.0).clamp(0.0, 1.0)
+    } else if resources.total_ram == 0 {
+        0.0
+    } else {
+        let used = resources.total_ram.saturating_sub(resources.available_ram);
+        (used as f32 / resources.total_ram as f32).clamp(0.0, 1.0)
+    };
+    // A capped node is under pressure when its own budget fills, whatever
+    // the host has left.
+    let budget = node_cgroup_memory_budget(resources).map_or(0.0, |(limit, available)| {
+        (limit.saturating_sub(available) as f32 / limit as f32).clamp(0.0, 1.0)
+    });
+    host.max(budget)
 }
 
 fn external_telemetry_network_pressure(snapshot: &ExternalTelemetrySnapshot) -> f32 {
@@ -3790,10 +3828,12 @@ fn plan_active_layer_assignments_for_units(
                 .get(node_id)
                 .and_then(|node| node.resources.as_ref())
                 // The node's own headroom (cgroup-aware, monitor::ResourceSample)
-                // when it reports one, else host available RAM; the former
-                // `total_ram / 2` floor let a full host look half empty.
+                // when it reports one (a reported limit makes zero headroom a
+                // real reading, not a missing one), else host available RAM;
+                // the former `total_ram / 2` floor let a full host look half
+                // empty.
                 .map(|resources| {
-                    if resources.memory_headroom_bytes > 0 {
+                    if resources.memory_limit_bytes > 0 || resources.memory_headroom_bytes > 0 {
                         resources.memory_headroom_bytes
                     } else {
                         resources.available_ram
@@ -9413,6 +9453,17 @@ impl DistributedNode {
                     0.0
                 }
             });
+        // This process's own memory (cgroup-aware): a node capped below host
+        // RAM offers only what its budget has left.
+        let own = crate::monitor::resource_sample();
+        let mem_ratio = cgroup_memory_budget(
+            own.limit_bytes.unwrap_or(0),
+            own.headroom_bytes.unwrap_or(0),
+            total_ram,
+        )
+        .map_or(mem_ratio, |(limit, available)| {
+            mem_ratio.min(available as f32 / limit as f32)
+        });
 
         // Headroom counts load from everything else on the host: this
         // node's own simulation (parallel passes, idle Rayon workers
@@ -9449,7 +9500,6 @@ impl DistributedNode {
         }
         // This process's own memory pressure (cgroup-aware): a node under
         // pressure attracts less work, a critical one none.
-        let own = crate::monitor::resource_sample();
         capacity *= match own.level {
             crate::monitor::PressureLevel::Normal => 1.0,
             crate::monitor::PressureLevel::Warn => 0.35,
@@ -9692,8 +9742,7 @@ impl DistributedNode {
                 continue;
             };
             let resources = node.resources.clone().unwrap_or_default();
-            let total_ram = resources.total_ram;
-            let available_ram = resources.available_ram.min(total_ram);
+            let (total_ram, available_ram) = node_usable_memory(&resources);
             let capacity_units = if resources.capacity_score.is_finite() {
                 (resources.capacity_score.max(0.001) * 1_000.0)
                     .round()
@@ -15024,6 +15073,67 @@ fn neuromod_state_proto(s: &crate::aarnn::neuromodulation::NeuromodSample) -> Ne
 mod tests {
     use super::*;
     use std::collections::BTreeMap;
+
+    const GIB: u64 = 1 << 30;
+
+    /// A 12 GiB pod on a 128 GiB host is OOM-killed at 12 GiB: placement,
+    /// pressure and capacity must see the budget, not the host.
+    #[test]
+    fn capped_node_reports_its_cgroup_budget_not_host_ram() {
+        let capped = Resources {
+            total_ram: 128 * GIB,
+            available_ram: 100 * GIB,
+            memory_limit_bytes: 12 * GIB,
+            memory_headroom_bytes: 2 * GIB,
+            ..Default::default()
+        };
+        assert_eq!(node_usable_memory(&capped), (12 * GIB, 2 * GIB));
+        let pressure = resource_memory_pressure(&capped);
+        assert!((pressure - 10.0 / 12.0).abs() < 1e-4, "{pressure}");
+
+        // Host telemetry (Tracey) only raises pressure further.
+        let busy_host = Resources {
+            telemetry_source: "tracey".into(),
+            telemetry_mem_used_pct: 95.0,
+            ..capped.clone()
+        };
+        assert!((resource_memory_pressure(&busy_host) - 0.95).abs() < 1e-4);
+
+        // A full budget is a real zero, not a missing reading.
+        let full = Resources {
+            memory_headroom_bytes: 0,
+            ..capped
+        };
+        assert_eq!(node_usable_memory(&full), (12 * GIB, 0));
+        assert_eq!(resource_memory_pressure(&full), 1.0);
+    }
+
+    /// Uncapped nodes (limit = host total) and old nodes that report no limit
+    /// keep the host figures they always had.
+    #[test]
+    fn uncapped_or_legacy_node_keeps_host_memory() {
+        let uncapped = Resources {
+            total_ram: 64 * GIB,
+            available_ram: 48 * GIB,
+            memory_limit_bytes: 64 * GIB,
+            memory_headroom_bytes: 47 * GIB,
+            ..Default::default()
+        };
+        assert_eq!(node_usable_memory(&uncapped), (64 * GIB, 48 * GIB));
+        assert!((resource_memory_pressure(&uncapped) - 0.25).abs() < 1e-4);
+
+        let legacy = Resources {
+            total_ram: 64 * GIB,
+            available_ram: 80 * GIB,
+            ..Default::default()
+        };
+        assert_eq!(node_usable_memory(&legacy), (64 * GIB, 64 * GIB));
+        assert_eq!(cgroup_memory_budget(0, 0, 64 * GIB), None);
+        assert_eq!(
+            cgroup_memory_budget(8 * GIB, 9 * GIB, 0),
+            Some((8 * GIB, 8 * GIB))
+        );
+    }
 
     #[test]
     fn sparse_display_history_retains_intermittent_spikes_without_extending_biological_delay() {
