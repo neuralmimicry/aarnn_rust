@@ -9239,8 +9239,14 @@ impl DistributedNode {
                 }
             });
 
+        // Headroom counts load from everything else on the host: this
+        // node's own simulation (parallel passes, idle Rayon workers
+        // spinning) must not push the layers it hosts onto slower hosts.
+        // `cpu_usage` itself is still reported raw for hotspot checks.
+        let others_cpu_usage = crate::monitor::own_process_cpu_share_pct()
+            .map_or(cpu_usage, |own| (cpu_usage - own).max(0.0));
         let mut capacity = 1.0;
-        capacity += (1.0 - (cpu_usage / 100.0).clamp(0.0, 1.0)) * 10.0;
+        capacity += (1.0 - (others_cpu_usage / 100.0).clamp(0.0, 1.0)) * 10.0;
         capacity += mem_ratio * 10.0;
         // Bias node capacity by parallelism so stronger hosts naturally receive
         // more layer assignments during orchestrator rebalancing.

@@ -908,3 +908,116 @@ mod pacer_tests {
         assert!(!shed_optional_work());
     }
 }
+
+/// This process's share of the whole host's CPU time, in percent (0-100, the
+/// scale of a host-wide CPU usage figure), averaged since the previous sample
+/// at least a second earlier. `None` off Linux and on the first call.
+///
+/// A node's capacity should reflect load from everything else on the host:
+/// counting the node's own simulation (parallel passes, idle Rayon workers
+/// spinning) against it pushes the layers it hosts onto slower hosts.
+pub fn own_process_cpu_share_pct() -> Option<f32> {
+    struct Sample {
+        at: Instant,
+        ticks: u64,
+        share: Option<f32>,
+    }
+    static LAST: OnceLock<Mutex<Option<Sample>>> = OnceLock::new();
+    let ticks = std::fs::read_to_string("/proc/self/stat")
+        .ok()
+        .and_then(|stat| process_cpu_ticks(&stat))?;
+    let host_cpus = std::fs::read_to_string("/proc/stat")
+        .ok()
+        .map(|stat| online_cpu_count(&stat))
+        .filter(|cpus| *cpus > 0)?;
+    let now = Instant::now();
+    let mut last = LAST
+        .get_or_init(|| Mutex::new(None))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    match last.as_mut() {
+        None => {
+            *last = Some(Sample {
+                at: now,
+                ticks,
+                share: None,
+            });
+            None
+        }
+        Some(prev) if now.duration_since(prev.at) < Duration::from_secs(1) => prev.share,
+        Some(prev) => {
+            let share = cpu_share_pct(
+                ticks.saturating_sub(prev.ticks),
+                now.duration_since(prev.at).as_secs_f64(),
+                host_cpus,
+            );
+            *prev = Sample {
+                at: now,
+                ticks,
+                share: Some(share),
+            };
+            Some(share)
+        }
+    }
+}
+
+/// `utime + stime` of a `/proc/<pid>/stat` line, in clock ticks. The command
+/// name may hold spaces or parentheses, so fields are counted after the last
+/// `)`.
+fn process_cpu_ticks(stat: &str) -> Option<u64> {
+    let rest = &stat[stat.rfind(')')? + 1..];
+    // After the name: state is field 3, utime field 14, stime field 15.
+    let mut fields = rest.split_whitespace().skip(11);
+    let utime: u64 = fields.next()?.parse().ok()?;
+    let stime: u64 = fields.next()?.parse().ok()?;
+    Some(utime + stime)
+}
+
+/// Online CPUs listed in `/proc/stat` (`cpu0`, `cpu1`, …).
+fn online_cpu_count(stat: &str) -> usize {
+    stat.lines()
+        .filter(|line| {
+            line.strip_prefix("cpu")
+                .and_then(|rest| rest.chars().next())
+                .is_some_and(|c| c.is_ascii_digit())
+        })
+        .count()
+}
+
+/// Percent of `host_cpus` kept busy by `ticks` of CPU time (USER_HZ = 100)
+/// over `wall_s` seconds.
+fn cpu_share_pct(ticks: u64, wall_s: f64, host_cpus: usize) -> f32 {
+    if wall_s <= 0.0 || host_cpus == 0 {
+        return 0.0;
+    }
+    let busy_s = ticks as f64 / 100.0;
+    ((busy_s / (wall_s * host_cpus as f64)) * 100.0).clamp(0.0, 100.0) as f32
+}
+
+#[cfg(test)]
+mod own_cpu_tests {
+    use super::*;
+
+    #[test]
+    fn stat_ticks_skip_a_name_with_spaces_and_parens() {
+        let stat = "4242 (nm (tokio) x) S 1 4242 4242 0 -1 4194560 100 0 0 0 \
+                    1234 567 0 0 20 0 50 0 100 0 0";
+        assert_eq!(process_cpu_ticks(stat), Some(1234 + 567));
+        assert_eq!(process_cpu_ticks("garbage"), None);
+    }
+
+    #[test]
+    fn online_cpus_count_numbered_lines_only() {
+        let stat = "cpu  1 2 3\ncpu0 1 2 3\ncpu1 1 2 3\ncpu12 1\nintr 5\nctxt 9\n";
+        assert_eq!(online_cpu_count(stat), 3);
+    }
+
+    #[test]
+    fn share_scales_to_the_whole_host() {
+        // 32 cores busy for 2 s on a 46-CPU host: ~69.6 %.
+        let share = cpu_share_pct(32 * 2 * 100, 2.0, 46);
+        assert!((share - 69.565).abs() < 0.01, "{share}");
+        assert_eq!(cpu_share_pct(10, 0.0, 4), 0.0);
+        assert_eq!(cpu_share_pct(10_000, 1.0, 4), 100.0);
+    }
+}
