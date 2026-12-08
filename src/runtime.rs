@@ -4364,13 +4364,23 @@ mod persistence_race_tests {
             handle.running.load(Ordering::SeqCst),
             "applied over a newer manifest"
         );
-        // Next pass: applied.
-        let h = handle.clone();
-        tokio::task::spawn_blocking(move || refresh_from_disk_blocking(&h, memory))
-            .await
-            .unwrap()
-            .unwrap();
-        assert!(!handle.running.load(Ordering::SeqCst), "never retried");
+        // A later pass applies it. Like the production refresh loop, read the
+        // in-memory timestamp on each pass: a pass is skipped while
+        // background persistence holds the writer, which a loaded machine
+        // can hit, so one pass alone is not guaranteed to apply it.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while handle.running.load(Ordering::SeqCst) {
+            assert!(tokio::time::Instant::now() < deadline, "never retried");
+            let memory = handle.manifest.read().await.updated_at_ms;
+            let h = handle.clone();
+            tokio::task::spawn_blocking(move || refresh_from_disk_blocking(&h, memory))
+                .await
+                .unwrap()
+                .unwrap();
+            if handle.running.load(Ordering::SeqCst) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }
         runtime.shutdown().await;
         let _ = std::fs::remove_dir_all(root);
     }
