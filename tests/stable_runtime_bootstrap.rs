@@ -203,6 +203,8 @@ async fn orchestrator_activation_command_registers_and_deduplicates_partial_work
             as i32,
         network_id: "bootstrap-brain".to_owned(),
         config_json: serde_json::to_vec(&command).unwrap(),
+        payload_bytes: 0,
+        load_fingerprint: 0,
         ..Default::default()
     };
     let node = DistributedNode::new("worker-b".to_owned(), false);

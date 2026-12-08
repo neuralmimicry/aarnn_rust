@@ -43,6 +43,11 @@ service DistributedNeuromorphic {
   // total network size is not constrained by a gRPC message limit.
   rpc StreamNetworkSnapshot(NetworkSnapshotRequest) returns (stream NetworkSnapshotChunk);
 
+  // Stream the payload of a LoadNetwork command that a heartbeat delivered by
+  // reference (NetworkCommand.payload_bytes > 0). Large checkpoints never ride
+  // in a heartbeat: they exceed the RPC deadline and the gRPC message limit.
+  rpc FetchLoadPayload(LoadPayloadRequest) returns (stream LoadPayloadChunk);
+
   // Return only a bounded, read-only display projection. The biological
   // execution remains independent of presentation and no weights are sent.
   rpc GetDisplayProjection(DisplayProjectionRequest) returns (DisplayProjectionResponse);
@@ -429,6 +434,9 @@ message HeartbeatRequest {
   // Stable-worker activation results are digest-bound and may be replayed
   // safely when the response carrying them is lost.
   repeated NetworkCommandResult command_results = 6;
+  // The worker can fetch LoadNetwork payloads with FetchLoadPayload, so the
+  // orchestrator may deliver large load commands by reference.
+  bool load_payload_fetch = 7;
 }
 
 message HeartbeatResponse {
@@ -472,6 +480,28 @@ message NetworkCommand {
   // For ACTIVATE_STABLE_WORKER, config_json carries the bounded UTF-8
   // StableWorkerActivationCommand JSON. Other command types retain the
   // existing network configuration meaning of this field.
+
+  // A LOAD_NETWORK delivered by reference: config_json is empty and the
+  // worker fetches this many payload bytes with FetchLoadPayload. Zero means
+  // config_json is the payload.
+  uint64 payload_bytes = 9;
+  // Fingerprint of the complete load command (payload, layers, depth, model
+  // and rule) that a by-reference payload must reproduce. Set with
+  // payload_bytes.
+  uint64 load_fingerprint = 10;
+}
+
+message LoadPayloadRequest {
+  string node_id = 1;
+  string network_id = 2;
+  uint64 load_fingerprint = 3;
+}
+
+message LoadPayloadChunk {
+  uint64 offset = 1;
+  uint64 total_bytes = 2;
+  bytes payload = 3;
+  bool final_chunk = 4;
 }
 
 message NetworkCommandResult {

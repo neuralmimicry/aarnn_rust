@@ -841,6 +841,7 @@ fn decode_snapshot_metadata_from_reader<R: Read>(reader: R) -> anyhow::Result<Sn
 /// Where one released synapse sits: its presynaptic axon segment and its
 /// postsynaptic dendrite branch. Layer `-1` is sensory and `num_layers` (the
 /// network's hidden-layer count) is the output layer.
+#[cfg(all(feature = "morpho", feature = "growth3d"))]
 struct ReleasedSynapseSites {
     pre_layer: isize,
     pre_id: usize,
@@ -856,6 +857,7 @@ struct ReleasedSynapseSites {
 /// layer the network has is missing from the morphology (the two disagree
 /// about the layer count): that side is skipped instead of panicking, which
 /// on 7 Dec 2026 killed the shared brain's workers on two nodes.
+#[cfg(all(feature = "morpho", feature = "growth3d"))]
 fn boost_released_synapse_segments(
     morph: &mut Morphology,
     num_layers: usize,
@@ -909,7 +911,7 @@ fn boost_released_synapse_segments(
     consistent
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "morpho", feature = "growth3d"))]
 mod released_synapse_boost_tests {
     use super::*;
 
@@ -2934,10 +2936,7 @@ impl Runner {
         #[cfg(feature = "parallel")]
         {
             let env = sim_parallel_env();
-            let available = std::thread::available_parallelism()
-                .map(|n| n.get())
-                .unwrap_or(1)
-                .max(1);
+            let available = crate::affinity::process_parallelism().max(1);
             let rayon_limit = rayon::current_num_threads().max(1);
             let max_possible = available.min(rayon_limit).max(1);
             let min_workers = env.min_workers.min(max_possible).max(1);

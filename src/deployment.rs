@@ -341,9 +341,7 @@ impl DeploymentConfig {
             self.max_concurrent_networks = if infra.host_count() > 1 {
                 infra.host_count()
             } else {
-                std::thread::available_parallelism()
-                    .map(|count| count.get())
-                    .unwrap_or(1)
+                crate::affinity::process_parallelism()
             };
         }
 

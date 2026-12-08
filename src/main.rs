@@ -61,6 +61,7 @@ mod knowledge;
 #[cfg(test)]
 mod knowledge_region;
 mod layer_shard;
+mod load_payload;
 mod managed_durability;
 mod managed_partial_shard_runtime;
 mod managed_shard_runtime;
@@ -935,10 +936,7 @@ unsafe fn configure_openmp_runtime_env() {
         return;
     }
 
-    let threads = std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(1)
-        .max(1);
+    let threads = crate::affinity::process_parallelism().max(1);
 
     if std::env::var_os("OMP_NUM_THREADS").is_none() {
         unsafe { std::env::set_var("OMP_NUM_THREADS", threads.to_string()) };
@@ -3141,6 +3139,22 @@ fn main() -> anyhow::Result<()> {
     // install the tonic-compatible provider before any TLS listener/client is
     // constructed. The result is ignored when another caller installed one.
     let _ = rustls::crypto::ring::default_provider().install_default();
+    // Rayon workers inherit the affinity of the thread that starts the pool.
+    // Start it here, on the unpinned main thread and sized to the process
+    // (RAYON_NUM_THREADS still wins): started lazily from a pinned runtime
+    // thread it saw one CPU, and every parallel pass ran on one core.
+    #[cfg(feature = "parallel")]
+    {
+        let threads = std::env::var("RAYON_NUM_THREADS")
+            .ok()
+            .and_then(|value| value.trim().parse::<usize>().ok())
+            .filter(|threads| *threads > 0)
+            .unwrap_or_else(crate::affinity::process_parallelism);
+        let _ = rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .thread_name(|index| format!("nm-rayon-{index}"))
+            .build_global();
+    }
     // Diagnostic: open-loop neuron-shard scaling benchmark
     // (`NM_NEURON_SHARD_BENCH=cells,density,steps,shards[,shards...]`).
     if let Ok(spec) = std::env::var("NM_NEURON_SHARD_BENCH") {
@@ -5474,6 +5488,10 @@ async fn start_distributed(args: &Cli) -> anyhow::Result<crate::distributed::Dis
                 tokio::sync::mpsc::channel::<String>(128);
             let command_worker_node = node_inner.clone();
             let mut command_worker_shutdown = shutdown_rx_node.clone();
+            // The command task fetches by-reference load payloads over the
+            // current orchestrator connection, outside the heartbeat loop.
+            let (orchestrator_client_tx, orchestrator_client_rx) =
+                tokio::sync::watch::channel(None);
             tokio::spawn(async move {
                 loop {
                     tokio::select! {
@@ -5487,12 +5505,18 @@ async fn start_distributed(args: &Cli) -> anyhow::Result<crate::distributed::Dis
                             let load_network_id = (command.r#type
                                 == crate::distributed::proto::network_command::CommandType::LoadNetwork as i32)
                                 .then(|| command.network_id.clone());
-                            if let Some(result) = command_worker_node
-                                .handle_command_with_result(command)
-                                .await
-                            {
-                                if result_tx.send(result).await.is_err() {
-                                    break;
+                            let client = orchestrator_client_rx.borrow().clone();
+                            let command = command_worker_node
+                                .resolve_load_by_reference(client, command)
+                                .await;
+                            if let Some(command) = command {
+                                if let Some(result) = command_worker_node
+                                    .handle_command_with_result(command)
+                                    .await
+                                {
+                                    if result_tx.send(result).await.is_err() {
+                                        break;
+                                    }
                                 }
                             }
                             if let Some(network_id) = load_network_id {
@@ -5567,6 +5591,7 @@ async fn start_distributed(args: &Cli) -> anyhow::Result<crate::distributed::Dis
                 }
 
                 let (orchestrator_addr, mut client) = connected.expect("connected checked above");
+                orchestrator_client_tx.send_replace(Some(client.clone()));
                 orchestrator_endpoints.retain(|endpoint| endpoint != &orchestrator_addr);
                 orchestrator_endpoints.insert(0, orchestrator_addr.clone());
                 {
@@ -5667,6 +5692,7 @@ async fn start_distributed(args: &Cli) -> anyhow::Result<crate::distributed::Dis
                         stable_executors,
                         stable_executor_capabilities,
                         command_results: command_results.clone(),
+                        load_payload_fetch: true,
                     };
                     let mut heartbeat_request = tonic::Request::new(hb_req);
                     if let Err(error) = crate::node_auth::attach_node_metadata(
@@ -5982,6 +6008,8 @@ mod worker_command_queue_tests {
             desired_aarnn_depth: 3,
             neuron_model: "aarnn".to_owned(),
             learning_rule: "aarnn".to_owned(),
+            payload_bytes: 0,
+            load_fingerprint: 0,
         }
     }
 

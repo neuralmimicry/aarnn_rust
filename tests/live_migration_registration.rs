@@ -960,6 +960,7 @@ async fn distributed_activation_gate_waits_for_command_and_registration_evidence
             },
         ],
         command_results,
+        load_payload_fetch: false,
     };
 
     let gate = node.stable_migration_activation_gate(
@@ -1183,6 +1184,7 @@ async fn distributed_activation_gate_waits_for_all_target_workers() {
             },
         ],
         command_results,
+        load_payload_fetch: false,
     };
 
     let gate = node.stable_migration_activation_gate(
@@ -1504,6 +1506,7 @@ async fn remote_migration_activates_real_target_worker_and_reports_durable_regis
                     .get_stable_executor_capabilities()
                     .await,
                 command_results: std::mem::take(&mut command_results),
+                load_payload_fetch: false,
             };
             let response = source_for_driver
                 .heartbeat(Request::new(request))

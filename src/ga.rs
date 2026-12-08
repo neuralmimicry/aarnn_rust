@@ -2147,9 +2147,7 @@ fn ga_reserved_cores() -> usize {
     if let Some(v) = parse_env_usize("NM_GA_RESERVE_CORES") {
         return v;
     }
-    let cores = std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(1);
+    let cores = crate::affinity::process_parallelism();
     if cores <= 2 {
         return 1;
     }
@@ -2158,9 +2156,7 @@ fn ga_reserved_cores() -> usize {
 }
 
 fn default_max_concurrent_populations() -> usize {
-    let cores = std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(1);
+    let cores = crate::affinity::process_parallelism();
     if cores >= 16 {
         DEFAULT_GA_MAX_CONCURRENT_POPULATIONS_LARGE
     } else {
@@ -2178,9 +2174,7 @@ fn max_concurrent_evaluations() -> usize {
     if let Some(v) = parse_env_usize("NM_GA_MAX_CONCURRENT_EVALS") {
         return v.max(1);
     }
-    let cores = std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(1);
+    let cores = crate::affinity::process_parallelism();
     let reserve = ga_reserved_cores();
     cores.saturating_sub(reserve).max(1)
 }
@@ -2836,9 +2830,7 @@ fn population_worker_threads_base(pop_size: usize) -> usize {
         return ga_opencl_worker_limit_base(pop_size);
     }
     let active = GA_ACTIVE_POPULATIONS.load(Ordering::SeqCst).max(1);
-    let available = std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(1);
+    let available = crate::affinity::process_parallelism();
     let rayon_limit = rayon::current_num_threads().max(1);
     let base = available.min(rayon_limit).max(1);
     let reserve = ga_reserved_cores();
