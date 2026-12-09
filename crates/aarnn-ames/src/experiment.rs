@@ -705,10 +705,17 @@ pub fn run(
         oc.threads = cfg.threads;
         oc.constraint = mode;
         oc.checkpoint_dir = Some(cfg.out_dir.join(format!("search-{tag}")));
-        let mut context = format!("{}:{}:{}", reference.id, train.hash, chips);
+        // The estimator revision is part of the identity: a checkpoint
+        // scored by an older partitioner must not be resumed.
+        let mut context = format!(
+            "{}:{}:{}:estimator-{}",
+            reference.id,
+            train.hash,
+            chips,
+            crate::resource_estimator::ESTIMATOR_REVISION
+        );
         // A datasheet search's checkpoint must not be resumed on the measured
-        // device (and vice versa); the datasheet identity is unchanged so its
-        // existing checkpoints still resume.
+        // device (and vice versa).
         if cfg.pika_measured_device {
             context.push_str(":pika-measured");
         }

@@ -572,12 +572,12 @@ oscillators (it was 4), each retunable live and independently. The 7 Dec LUT fin
 the new reading too: B6 = 10 in CAB4 is the comparator reading CAB1 (the LUT) directly, and
 FPAA1's B6 = 08 is the comparator reading the end of the chain (CAB3).
 
-What `pika serve` and the pool need to use IO5N slots (not done here): the service's
-`measure`/`rhythm` operations take a pin per slot (today they read IO5P only), the record of a
-chip's layout must say which oscillator each pin carries (`ChipComposition::routed_paths`),
-and the lease code (`aarnn-fpaa-orchestrator` `lease.rs`, one `needs_measured_output` slot per
-chip) must allow two per chip, one per pin. The primary configuration itself must be a
-two-comparator design such as `two_oscillator_chip`'s; Okika's `4osc_comp` routes only one.
+What `pika serve` and the pool needed to use IO5N slots (done since, see "Two measured slots
+in pika serve" below): the service's `measure`/`rhythm` operations take a pin per slot, the
+record of a chip's layout says which oscillator each pin carries
+(`ChipComposition::routed_paths`), and the lease code allows two measured slots per chip, one
+per pin. The primary configuration itself must be a two-comparator design such as
+`two_oscillator_chip`'s; Okika's `4osc_comp` routes only one.
 
 ## Band-pass biquad (crowpi2, 9 Dec 2026)
 
@@ -785,6 +785,169 @@ Restore, both times:
   timeout. A repeat answered (after window 3, chip 0 was checked by hand).
 - No throttling and no status-pin change at any of the 26 steps.
 
+## Two measured slots in pika serve (crowpi2, 9 Dec 2026)
+
+Goal: let the AARNN FPAA pool use both measured outputs of every chip, so a Pi.Ka offers 8
+measured rhythm slots instead of 4.
+
+Software (branch `feat/pika-two-slots`):
+
+- **The primary.** `routing::two_slot_primary` builds `two_oscillator_chip` (the `muxG`
+  design above) on every chip: Okika's 150 kHz oscillator codes in CAB2, read by FPAA3's
+  GainBilinearComparator in CAB1 on IO5P, and its 80 kHz codes in CAB3, read by FPAA1's
+  GainBilinearComparator in CAB4 on IO5N. Banks 00-02 are each chip's `4osc_comp` banks with
+  only the IO5N selector changed (bank 01 byte 13 = A4). The file is
+  `tests/data/two_slot_primary.ahf` (`examples/two_slot_primary.rs` rebuilds it byte for byte;
+  its chip 0 is the `muxG` file measured above).
+- **The record.** `BoardState` keeps, per chip, which oscillator each IO5 pin carries
+  (`routes`, from `ChipComposition::routed_paths`). The routes are recomputed on program,
+  load and any non-capacitor change, so the fast rhythm path does not pay for them. A record
+  saved before routes existed gains them on load.
+- **The service.** `measure`, `band`, `rhythm`, `osc` and `calibrate` take the slot as `cab`
+  or `pin` and check the two agree. Closed-loop operations measure the pin the CAB is routed
+  to. Replies name the pin, and `status` lists the slots. Without `pin` or `cab` every
+  operation behaves as before (CAB1, IO5P), so Okika `4osc` and older clients are unchanged.
+  `calibrate` gained `pause_ms`, so the sampler rests between points.
+- **The pool.** `aarnn-fpaa-orchestrator` hands out one measured slot per (chip, pin) instead
+  of one per chip:
+  - the lease table, gateway validation and the orchestrator's slot table all apply that rule;
+  - `FpaaBoard::measure` takes the slot;
+  - the gateway's `FPAA_GATEWAY_CABS=two-slot` names CAB2 on IO5P and CAB3 on IO5N;
+  - the gateway refuses a reply that does not confirm a configured pin.
+
+Procedure. Three windows, each with the same safety steps:
+
+1. The service's record and `caps.json` were backed up, `pika-serve` was stopped, and the
+   two-slot primary was programmed. This used a separate CLI build (cross-compiled for
+   aarch64 outside the windows, `~/pika/an231-two-slots`) and a separate record
+   (`~/two-slot-exp/board.json`).
+2. A separate `pika serve` of that build ran on 127.0.0.1:7989, driven by a script. The
+   script checked the status pins, throttling and the temperature after every step. A
+   watcher thread killed the serve if the SoC passed the 4 C guard during an operation.
+3. The serve was stopped by PID, and chip 0's clock was set back with the two `--clk` pokes.
+4. Production was restored with the production binary's `pika heal`.
+
+Every step is in `tests/data/sweeps/two_slot_steps_fpaa.csv` and every reading in
+`two_slot_serve_fpaa.csv`. Window B's capacitor table is `two_slot_caps_fpaa0_cab3.json`.
+The tests are in `tests/two_slots.rs`.
+
+### Window A (11:26:13-11:28:08 UTC): eight slots through the service
+
+| Check | Result | Evidence |
+| --- | --- | --- |
+| Slots | `status` listed 8: CAB2 on IO5P and CAB3 on IO5N of each chip | Hardware |
+| Base readings | all IO5P 148.3-148.4 kHz, all IO5N 80.10-80.18 kHz | Hardware |
+| Measure by pin or CAB | the reply named the pin and the CAB the record routes to it, and read that oscillator. One chip 1 IO5N reading was 3.9 % low, a chunk the scheduler interrupted. | Hardware |
+| 16 open-loop retunes, 4 MHz clock (each slot of each chip to 100/120/80.13/148.4 kHz, all eight lines read after each) | each moved its own pin by 19-25 %, to within 1.2 % of the target. The chip's other pin stayed within 0.8 % of its last reading. Raw readings agree except two bursts that read all eight lines 1.4 % and 3.7 % low together; those are removed by dividing each burst by the median ratio of the six lines on the other chips. | Hardware; the common-mode correction is Inferred |
+| Closed loop (`osc`, chip 2) | IO5N to 60 kHz in one pass (-0.13 %); IO5P to 130 kHz in two passes (-0.014 %); IO5N held 59.93 kHz meanwhile | Hardware |
+| Rhythm clock (one `band` for chip 0: 362.8 Hz CAB clock, codes 74/149) | the second slot's band found the clock already set. IO5P held 6 Hz (5.987-6.007) while IO5N moved from 8 to 10 Hz. IO5N held while IO5P moved. | Hardware |
+| IO5N open loop on that clock | 8 Hz read 7.22-7.26, 10 Hz read 9.25 (7.5-9.8 % slow); IO5P's 6 Hz within 0.3 % | Hardware |
+
+The window ended on the temperature guard: one reading of 56.9 C against a 52.5 C baseline,
+at 11:27:00, after six slow readings. The last step (IO5P to 5 Hz) did not run.
+
+### Window B (11:49:19-11:54:08 UTC): a measured capacitor table for the IO5N oscillator
+
+- **Calibration** (`{"op":"calibrate","chip":0,"pin":"N","step":2,"pause_ms":80}`, 4 MHz
+  clock, measured on IO5N): 755 points (13 failed), 133.5 s. The base frequency drifted by up
+  to 0.98 % during one byte's sweep (Hardware). The table is noisier than the 5 Dec CAB1
+  table (step 1): for codes 128-255 the largest deviation from nominal is 4-17 % per byte
+  here, 3-6 % there. Small integrator codes carry +4 to +10 units here and +3 to +6 there.
+  Inferred: the excess is measurement scatter and drift, not the silicon.
+- **Open loop at 4 MHz**: five held-out IO5N targets (52, 67, 91, 117 and 143 kHz), each
+  read twice, before and after the table:
+
+  | Model | Mean \|error\| | Max \|error\| |
+  | --- | --- | --- |
+  | Nominal | 0.96 % | 2.0 % |
+  | Measured table | 1.04 % | 2.5 % |
+
+  Every error is negative. At these frequencies the readings scatter by about 1 %, so the
+  table brought no measurable gain (Hardware). IO5P was not disturbed by the sweep: 147.0 kHz
+  before, 148.3 kHz after.
+- **Same codes, rhythm clock**: the eight codes `[255 255 2 68 254 253 73 2]` on the
+  362.8 Hz clock gave the results below. So the deficit belongs to the CAB3 oscillator on
+  slow clocks, not to the codes (Hardware).
+
+  | Slot | Window | Reading |
+  | --- | --- | --- |
+  | CAB2, IO5P | B | 7.991 Hz (-0.1 %) |
+  | CAB3, IO5N | A | 7.22-7.26 Hz (-9.5 %) |
+
+  The 4 MHz table does not remove it. With the table, IO5N read 7.18-7.20 at 8 Hz and 9.45
+  at 10 Hz (Hardware). The table models capacitor mismatch, which holds at any clock, so this
+  fits (Inferred).
+- **Hypothesis.** A slow-clock loss in the CAB3 oscillator of this composition: leakage, or
+  the CAB4 comparator's input loading it. The weakly regenerating codes of window 2 above
+  showed the same direction.
+- **End of window.** The watcher ended it at 57.9 C against a 53.0 C baseline (11:53:11),
+  before the closed-loop step.
+
+### Window C (12:15:26-12:17:02 UTC): the closed loop on the IO5N slot at a rhythm clock
+
+The experimental record still held window B's CAB3 table, so the codes below come from it,
+and it had no learned gain for the slot.
+
+| Step | Result | Evidence |
+| --- | --- | --- |
+| `band` for IO5N, 4-12 Hz | 362.8 Hz clock (codes 74/149); the oscillator parked at 6.93 Hz | Hardware |
+| `osc` to 8 Hz on IO5N, tolerance 1 % | pass 1 read 7.46 Hz (-6.7 %); pass 2 aimed at 8.57 Hz and read 8.06 Hz (+0.77 %), within tolerance | Hardware |
+| Learned gain | none. Each pass read 6-7 % below the model's prediction for its own codes, and the service ignores an observation more than 5 % from the model as a bad reading (`OSC_CORRECTION_LIMIT_PPM`). The record kept no correction, and the next rhythms reported gain 1.00000. | Hardware (record and replies) |
+| Open-loop rhythms afterwards | 10 Hz read 9.50 Hz (-5.0 %), 6 Hz 5.28 Hz (-12.1 %), 11 Hz 10.37 Hz (-5.8 %) | Hardware |
+| Repeatability | the 10 Hz codes were window B's: 9.4975 Hz against 9.448-9.449 Hz 23 minutes earlier (+0.5 %) | Hardware |
+
+So the closed loop brings an IO5N slot onto a slow target in two passes, but the service's
+one learned gain per oscillator cannot stand in for it:
+
+- the deficit is beyond the gain's plausibility limit (Hardware);
+- it depends on the codes, not only on the slot (Inferred). At 8 Hz two code sets ran 6.7 %
+  and 10.0-10.2 % slow (windows C and B, both chosen with the table), and 6 Hz ran 12 % slow
+  where 10-11 Hz ran 5-6 % slow. A leak would hurt the slowest oscillations most
+  (Hypothesis).
+
+The experiment took 36 s. The temperature stayed within 2 C of the 53.0 C baseline (55.0 C
+at most), and the window ended normally.
+
+### Restores
+
+After each window, `pika heal` with the production binary checked out:
+
+- `board.json` and `caps.json` were byte-identical to the copies taken when the service
+  stopped;
+- the status pins and `ready` were good;
+- the gateway reported `fpaa_gateway_board_usable 1`;
+- chips 0-2 ran their rhythms again:
+
+| Window | Restore done (UTC) | Chip 0 | Chip 1 | Chip 2 |
+| --- | --- | --- | --- | --- |
+| A | 11:28:08 | 10.35 Hz | 10.46 Hz | 8.44 Hz |
+| B | 11:54:08 | 15.96 Hz | 8.29 Hz | 8.44 Hz |
+| C | 12:17:02 | 15.96 Hz | 8.29 Hz | 8.44 Hz |
+
+No throttling and no status-pin change occurred at any step. (The watcher's row in window B
+has `false` in the pins column because it records the kill without reading the pins.) The
+service ran 21 minutes between windows.
+
+### What this means for the pool
+
+- **Capacity** (Hardware for one board): with the two-slot primary a Pi.Ka gives 8 measured
+  rhythm slots. Each is retuned and measured without disturbing the other slot of its chip.
+- **Accuracy.** IO5P slots behave like the 4osc slots. IO5N slots are accurate at the 4 MHz
+  clock, but open loop on a rhythm clock they run 5-12 % slow, by an amount that depends on
+  the codes. The service's closed loop reaches the target in two passes, but learns no gain
+  from it (window C). The orchestrator still receives the measured frequency, not the
+  requested one, so the network gets the real rhythm. An IO5N slot on a rhythm clock misses
+  the 2 % fidelity tolerance for circuit logs until one of two changes is made: each rhythm
+  is set closed loop (the gateway sets rhythms open loop), or the CAB3 slow-clock loss is
+  modelled.
+- **Production** keeps Okika `4osc` until the owner switches the primary. Using 8 slots
+  needs these changes:
+  - this service build;
+  - the two-slot primary as `/var/lib/pika/primary.ahf`;
+  - `FPAA_GATEWAY_CABS=two-slot`;
+  - new capacitor tables for CAB2 and CAB3. The production `caps.json` has CAB1's table,
+    which no longer applies.
+
 ## What is still unknown
 
 - The meaning of the switch bytes inside a layout. New CAM combinations (SumFilter,
@@ -810,6 +973,9 @@ Restore, both times:
 - The FilterBilinear frequency response at a fixed slow clock: the probe's oscillator and
   band passes share the filter's clock, so the slow-clock run compared it at one signal
   frequency (0.01 of the clock) only, and not below 250 Hz.
+- Why the CAB3 oscillator of the two-slot composition runs 5-12 % slow on a 362.8 Hz clock
+  while CAB2 with the same codes is within 0.1 %, and how the loss depends on the codes.
+  Leakage, or loading by CAB4's comparator, are hypotheses.
 
 ## Next experiments
 
@@ -818,7 +984,8 @@ Restore, both times:
    on 5 Dec, references 0x30 and 0x10), then prescale, to compare at 0.02 and 0.03 of a slow
    clock; (b) the 130 Hz clock (codes 250, 123) for 2 s leaks. First make the spaced burst
    sleep most of each wait instead of spinning, so a long burst does not warm the SoC
-   into the temperature guard.
+   into the temperature guard. The service's slow measurements (5-12 Hz) spin a core too:
+   windows A and B of the two-slot run ended on the 4 C guard after 6-8 slow readings.
 2. **A spike input.** Found: the LUT reaches the filter (FPAA1's B29 = 1A; the comparator
    reads the chain's end through B6 = 08), and a comparator in CAB1 reads CAB4's filter output
    directly (A17 = 1D, 9 Dec). The equivalent-time readout works on a sine (9 Dec, windows
@@ -828,8 +995,12 @@ Restore, both times:
      so it needs the owner's approval);
    - a model of the LUT path (why its ratios deviate);
    - a spike train written as LUT data and tracked against the Runner's synaptic kernel.
-3. **Two measured oscillators per chip.** Done on hardware (9 Dec, above). Open: the
-   service, pool and lease support for IO5N slots, and a primary for the production board
-   built with `two_oscillator_chip`.
+3. **Two measured oscillators per chip.** Done on hardware (9 Dec, above). The service,
+   pool and lease support for IO5N slots and a two-slot primary followed ("Two measured
+   slots in pika serve"). Open:
+   - the IO5N (CAB3) oscillator's slow-clock loss: measure it across codes and clocks to
+     model it, or set IO5N rhythms closed loop;
+   - a CAB2 table and a step-1 CAB3 table before production switches to the two-slot
+     primary.
 4. **More public designs**, particularly any exported `.ahf` with SumFilter, Integrator or
    Multiplier CAMs under a clear licence.

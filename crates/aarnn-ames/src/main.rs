@@ -20,6 +20,7 @@ use aarnn_ames::electrophysiology_model::{SimConfig, simulate as ref_sim};
 use aarnn_ames::error::{AmesError, Result};
 use aarnn_ames::experiment::{self, CircuitEvaluator, ExperimentConfig, reduced_seed};
 use aarnn_ames::fidelity_evaluator::{AcceptanceThresholds, EvalContext, evaluate};
+use aarnn_ames::fpaa_calibration::{self, TonicTrim};
 use aarnn_ames::fpaa_resource_model::{An231e04, FpaaDevice};
 use aarnn_ames::gnat_analysis::{self, GnatConfig};
 use aarnn_ames::hardware_compiler::{An231e04Backend, HardwareBackend, SimulatedBackend};
@@ -133,12 +134,23 @@ enum Cmd {
         #[arg(long, value_enum, default_value_t = Budget::Small)]
         budget: Budget,
         /// Switch off switched-capacitor non-idealities (comma list of
-        /// quantisation, mismatch, offsets, noise) to attribute errors.
+        /// quantisation, mismatch, offsets, noise, or one quantisation
+        /// class: ratios, sar, lut, events, converters, fixed-point) to
+        /// attribute errors.
         #[arg(long, value_delimiter = ',')]
         disable: Vec<String>,
         /// Simulate the genome as an ideal continuous-time circuit.
         #[arg(long)]
         ideal: bool,
+        /// Give each FPGA source its own DAC channel instead of summing the
+        /// FPGA inputs of an analogue block in the FPGA (attribution).
+        #[arg(long)]
+        no_fpga_presum: bool,
+        /// Calibrate this device instance first: search a soma tonic trim
+        /// on the training split, then score the calibrated circuit (on the
+        /// held-out split with --heldout; in-sample otherwise).
+        #[arg(long)]
+        calibrate: bool,
     },
     /// GNAT analysis inside the neuron and AMES verification of candidates.
     Gnat {
@@ -543,6 +555,8 @@ fn run(cli: Cli) -> Result<()> {
             budget,
             disable,
             ideal: ideal_flag,
+            no_fpga_presum,
+            calibrate,
         } => {
             let rf = reference(&r)?;
             let split = if heldout {
@@ -568,13 +582,11 @@ fn run(cli: Cli) -> Result<()> {
             }
             let g = genome_for(&rf, variant, &genome)?;
             let ideal = matches!(variant, Variant::Ideal) || ideal_flag;
-            let c = generate(
-                &rf,
-                &g,
-                &GeneratorOptions::default(),
-                (!ideal).then(|| device.model()),
-                "cli",
-            )?;
+            let opts = GeneratorOptions {
+                fpga_presum: !no_fpga_presum,
+                ..GeneratorOptions::default()
+            };
+            let mut c = generate(&rf, &g, &opts, (!ideal).then(|| device.model()), "cli")?;
             let mut cfg = if ideal {
                 CircuitSimConfig::ideal()
             } else {
@@ -586,6 +598,7 @@ fn run(cli: Cli) -> Result<()> {
                     "mismatch" => cfg.mismatch = false,
                     "offsets" => cfg.offsets = false,
                     "noise" => cfg.noise = false,
+                    other if cfg.quantisation_classes.disable(other) => {}
                     other => {
                         return Err(AmesError::invalid(format!(
                             "unknown non-ideality `{other}`"
@@ -593,6 +606,27 @@ fn run(cli: Cli) -> Result<()> {
                     }
                 }
             }
+            let calibration = if calibrate {
+                if ideal {
+                    return Err(AmesError::invalid("--calibrate needs a device instance"));
+                }
+                let cal = build_suite(&rf.spec, Split::Train, size(budget), seed)?;
+                let cal_refs = reference_traces(&rf, &cal)?;
+                let r = fpaa_calibration::calibrate_tonic(
+                    &c,
+                    &rf.spec,
+                    &cal,
+                    &cal_refs,
+                    &cfg,
+                    &ctx,
+                    &th,
+                    &TonicTrim::default(),
+                )?;
+                r.apply(&mut c);
+                Some(r)
+            } else {
+                None
+            };
             let t: Vec<_> = suite
                 .stimuli
                 .iter()
@@ -603,6 +637,7 @@ fn run(cli: Cli) -> Result<()> {
             print_json(&serde_json::json!({
                 "hardware_status": if ideal { "IDEAL (continuous-time, no device)" } else { "SIMULATED" },
                 "split": split, "fidelity": rep, "resources": est, "census": c.census(),
+                "calibration": calibration,
             }))?;
         }
         Cmd::Gnat {

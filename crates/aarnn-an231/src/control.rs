@@ -19,6 +19,7 @@ use crate::config::{ConfigError, ConfigStream, Control};
 use crate::image::ConfigImage;
 use crate::manager::{BoardState, UpdatePlan};
 use crate::pika::{ClockSource, PikaBoard, PikaError, Status, pins};
+use crate::routing::Io5Pin;
 
 #[derive(Debug, Error)]
 pub enum ControlError {
@@ -38,6 +39,14 @@ pub enum ControlError {
     },
     #[error("chip {0} is not on this board")]
     NoChip(usize),
+    #[error(
+        "chip {chip} CAB{cab} reaches no IO5 pin in this design (its measured slots: {routes}), so it cannot be measured"
+    )]
+    Unmeasured {
+        chip: usize,
+        cab: u8,
+        routes: String,
+    },
     #[error("the board state has no primary stream to restore from")]
     NoPrimary,
     #[error(
@@ -128,12 +137,62 @@ pub struct TunePass {
     pub sent_bytes: usize,
     pub measured_hz: f64,
     pub error: f64,
+    /// The IO5 pin measured (the one the CAB's oscillator is routed to).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pin: Option<Io5Pin>,
 }
 
 /// Measured frequency of `chip`'s IO5P, with chunks sized to hold about
 /// eight periods of `expected_hz`.
 pub fn measure_chip(board: &PikaBoard, chip: usize, expected_hz: f64) -> Result<f64, ControlError> {
-    let pin = pins::IO5.get(chip).ok_or(ControlError::NoChip(chip))?.0;
+    measure_pin(board, chip, Io5Pin::P, expected_hz)
+}
+
+/// The GPIO line of `pin` of `chip`.
+pub fn io5_line(chip: usize, pin: Io5Pin) -> Result<u8, ControlError> {
+    let (p, n) = *pins::IO5.get(chip).ok_or(ControlError::NoChip(chip))?;
+    Ok(match pin {
+        Io5Pin::P => p,
+        Io5Pin::N => n,
+    })
+}
+
+/// The pin that shows `cab`'s oscillator on `chip` (`BoardState::pin_for_oscillator`).
+pub fn oscillator_pin(state: &BoardState, chip: usize, cab: u8) -> Result<Io5Pin, ControlError> {
+    if chip >= state.chips.len() {
+        return Err(ControlError::NoChip(chip));
+    }
+    state
+        .pin_for_oscillator(chip, cab)
+        .ok_or_else(|| ControlError::Unmeasured {
+            chip,
+            cab,
+            routes: describe_routes(state, chip),
+        })
+}
+
+fn describe_routes(state: &BoardState, chip: usize) -> String {
+    let routes: Vec<String> = state
+        .routes(chip)
+        .iter()
+        .map(|r| format!("{} = CAB{}", r.pin, r.path.oscillator_cab))
+        .collect();
+    if routes.is_empty() {
+        "none".into()
+    } else {
+        routes.join(", ")
+    }
+}
+
+/// Measured frequency of `pin` of `chip`, with chunks sized to hold about
+/// eight periods of `expected_hz` (a spaced, sleeping burst below 2 kHz).
+pub fn measure_pin(
+    board: &PikaBoard,
+    chip: usize,
+    pin: Io5Pin,
+    expected_hz: f64,
+) -> Result<f64, ControlError> {
+    let pin = io5_line(chip, pin)?;
     if expected_hz < 2_000.0 {
         // Slow signals: ~2000 evenly spaced samples per period over about six
         // periods (bounded memory, any frequency down to a fraction of a Hz).
@@ -189,6 +248,7 @@ pub fn tune_oscillator(
     if !looks {
         return Err(ControlError::NotOscillator { chip, cab, caps });
     }
+    let pin = oscillator_pin(state, chip, cab)?;
     // (prescaler, Clock0) codes: chosen for the target when allowed,
     // otherwise whatever the chip runs now (absent bytes are reset zeros,
     // which for Clock0 Okika's designs never leave unset).
@@ -245,7 +305,7 @@ pub fn tune_oscillator(
         }
         // A clock change re-settles the CAB before the output is stable.
         std::thread::sleep(Duration::from_millis(if clock_changes { 600 } else { 50 }));
-        let measured_hz = measure_chip(board, chip, freq)?;
+        let measured_hz = measure_pin(board, chip, pin, freq)?;
         let error = (measured_hz - freq) / freq;
         if measured_hz > 0.0 {
             state.observe_osc(chip, cab, measured_hz / osc.predict_hz_cal(f_cab, table));
@@ -258,6 +318,7 @@ pub fn tune_oscillator(
             sent_bytes,
             measured_hz,
             error,
+            pin: Some(pin),
         });
         if measured_hz <= 0.0 || error.abs() <= tolerance {
             break;
@@ -311,6 +372,9 @@ pub struct BandReport {
     pub sent_bytes: usize,
     /// Where the oscillator was parked (the band's geometric centre).
     pub parked_hz: f64,
+    /// The IO5 pin that shows this CAB's oscillator, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pin: Option<Io5Pin>,
 }
 
 /// Prepare `chip` for fast rhythm updates anywhere in `lo_hz..=hi_hz`: set
@@ -391,6 +455,7 @@ pub fn set_band(
         clock_changed,
         sent_bytes,
         parked_hz: osc.predict_hz_cal(f_cab, table) * state.osc_gain(chip, cab),
+        pin: state.pin_for_oscillator(chip, cab),
     })
 }
 
@@ -413,6 +478,10 @@ pub struct RhythmReport {
     pub sent_bytes: usize,
     pub synth_us: f64,
     pub write_us: f64,
+    /// The IO5 pin that shows this CAB's oscillator (where a measurement of
+    /// this slot reads), if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pin: Option<Io5Pin>,
 }
 
 /// Move the oscillator in `cab` of `chip` to `freq_hz` open loop, with a
@@ -505,6 +574,7 @@ pub fn set_rhythm(
         sent_bytes,
         synth_us,
         write_us,
+        pin: state.pin_for_oscillator(chip, cab),
     })
 }
 
@@ -540,7 +610,16 @@ pub fn tune_comparator(
             "duty must be in 0.01..=0.5, got {duty}"
         )));
     }
-    let pin = pins::IO5.get(chip).ok_or(ControlError::NoChip(chip))?.0;
+    let line = io5_line(
+        chip,
+        state
+            .pin_for_comparator(chip, cab)?
+            .ok_or_else(|| ControlError::Unmeasured {
+                chip,
+                cab,
+                routes: describe_routes(state, chip),
+            })?,
+    )?;
     let mut aim = duty;
     let mut out = Vec::new();
     for pass in 1..=passes.max(1) {
@@ -556,7 +635,7 @@ pub fn tune_comparator(
         let est = board.measure_io5(40, 20_000, 3);
         let e = est
             .iter()
-            .find(|e| e.pin == pin)
+            .find(|e| e.pin == line)
             .ok_or(ControlError::NoChip(chip))?;
         out.push(DutyPass {
             pass,
@@ -588,6 +667,9 @@ pub struct CalibrationReport {
     /// Largest change of the base frequency across one byte's sweep.
     pub max_drift: f64,
     pub elapsed_s: f64,
+    /// The IO5 pin the oscillator was measured on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pin: Option<Io5Pin>,
 }
 
 /// Bytes of the oscillator's capacitor arrays that set its frequency.
@@ -604,12 +686,16 @@ pub const CALIBRATED_BYTES: [u8; 6] = [0, 1, 3, 4, 5, 6];
 /// Every byte is restored, also on failure. Run it on a fast clock (the
 /// design's own, above 2 kHz output) so each point takes ~60 ms; the
 /// capacitances are a property of the silicon and hold at any clock.
+/// `pause` sleeps after every measurement: the GPIO sampler spins a core
+/// while it measures, and a sweep without pauses warms the SoC of a small
+/// host by several degrees.
 pub fn calibrate_caps(
     board: &PikaBoard,
     state: &mut BoardState,
     chip: usize,
     cab: u8,
     step: u8,
+    pause: Duration,
     mut progress: impl FnMut(&str),
 ) -> Result<(CapTable, CalibrationReport), ControlError> {
     if state.needs_heal {
@@ -617,6 +703,7 @@ pub fn calibrate_caps(
     }
     let step = usize::from(step.max(1));
     let (image, f_cab) = current_oscillator(state, chip, cab)?;
+    let pin = oscillator_pin(state, chip, cab)?;
     let bank = cab_bank_a(cab)?;
     let mut base = [0u8; 8];
     for (b, slot) in base.iter_mut().enumerate() {
@@ -645,7 +732,7 @@ pub fn calibrate_caps(
     let mut base_hz = 0.0;
     for &b in &CALIBRATED_BYTES {
         let bi = usize::from(b);
-        let f0 = measure_chip(board, chip, nominal_hz)?;
+        let f0 = measure_pin(board, chip, pin, nominal_hz)?;
         if base_hz == 0.0 {
             base_hz = f0;
         }
@@ -659,7 +746,10 @@ pub fn calibrate_caps(
                     continue;
                 }
                 set(state, b, code)?;
-                let f = measure_chip(board, chip, expect)?;
+                let f = measure_pin(board, chip, pin, expect)?;
+                if !pause.is_zero() {
+                    std::thread::sleep(pause);
+                }
                 if f > 0.0 && (f / expect - 1.0).abs() < 0.25 {
                     raw[usize::from(code)] = Some(f);
                     points += 1;
@@ -679,7 +769,7 @@ pub fn calibrate_caps(
         }
         swept?;
         restored?;
-        let f1 = measure_chip(board, chip, nominal_hz)?;
+        let f1 = measure_pin(board, chip, pin, nominal_hz)?;
         if f0 <= 0.0 || f1 <= 0.0 {
             return Err(ControlError::Invalid(
                 "the oscillator stopped during calibration".into(),
@@ -756,6 +846,7 @@ pub fn calibrate_caps(
         max_deviation: table.max_deviation(),
         max_drift,
         elapsed_s: start.elapsed().as_secs_f64(),
+        pin: Some(pin),
     };
     Ok((table, report))
 }
@@ -812,7 +903,7 @@ pub fn heal(board: &PikaBoard, state: &mut BoardState) -> Result<HealReport, Con
                     "pika: heal: chip {chip} rejected its replay ({status:?}); reverting it to its primary configuration"
                 );
                 let frame = primary.frames.get(chip).ok_or(ControlError::NoChip(chip))?;
-                state.chips[chip].blocks = ConfigImage::from_frame(frame)?.to_blocks();
+                state.set_chip_blocks(chip, ConfigImage::from_frame(frame)?.to_blocks())?;
                 reverted_chips.push(chip);
             }
             Some((_, status)) => return Err(ControlError::Rejected(status)),
