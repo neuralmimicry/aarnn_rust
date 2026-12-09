@@ -73,7 +73,7 @@ pub const HOST_WRITE_LATENCY_US: f64 = 25.0;
 /// Clock dividers: SYS divider options and the CAB divider range, as in
 /// `fpaa_resource_model::plan_clocks`.
 const SYS_OPTIONS: [u32; 10] = [1, 2, 4, 8, 16, 32, 64, 128, 255, 510];
-const MAX_STEPS: usize = 200_000;
+pub(crate) const MAX_STEPS: usize = 200_000;
 
 // ---------------------------------------------------------------- reference
 
@@ -213,7 +213,7 @@ pub struct SfStimulus {
 /// Amplitude of a kernel probe event (a few coincident unit synapses).
 const PROBE: f64 = 4.0;
 
-fn steps_for(ms: f64, dt: f64) -> usize {
+pub(crate) fn steps_for(ms: f64, dt: f64) -> usize {
     (ms / dt).round().max(1.0) as usize
 }
 
@@ -234,7 +234,13 @@ impl Afferents {
     }
 }
 
-fn ou(rng: &mut fastrand::Rng, steps: usize, dt: f64, mean: f64, sigma: f64) -> Vec<f64> {
+pub(crate) fn ou(
+    rng: &mut fastrand::Rng,
+    steps: usize,
+    dt: f64,
+    mean: f64,
+    sigma: f64,
+) -> Vec<f64> {
     let tau = 20.0;
     let a = (-dt / tau).exp();
     let b = sigma * (1.0 - a * a).sqrt();
@@ -724,7 +730,7 @@ pub fn realise_clock(f: f64, dev: &DeviceModel) -> (f64, u32, u32) {
 
 /// Codes whose discrete pole Cint/(Cint+Cout) is nearest `p` (log error);
 /// ties keep the larger sum (finer input-gain resolution).
-fn pole_codes(p: f64) -> (u8, u8, bool) {
+pub(crate) fn pole_codes(p: f64) -> (u8, u8, bool) {
     let clamped = !(p > 1.0 / 256.0 && p < 255.0 / 256.0);
     let mut best = (f64::INFINITY, 0u32, 1u8, 1u8);
     for cint in 1u32..=255 {
@@ -744,6 +750,139 @@ fn pole_codes(p: f64) -> (u8, u8, bool) {
         }
     }
     (best.2, best.3, clamped)
+}
+
+/// One first-order FilterBilinear section to synthesise.
+pub(crate) struct SectionSpec<'a> {
+    pub name: &'a str,
+    pub tau_ms: f64,
+    /// The engine's per-step decay.
+    pub decay: f64,
+    /// Largest per-step deposit (engine units) and state.
+    pub input_max: f64,
+    pub state_max: f64,
+    pub headroom: f64,
+    pub f_want: f64,
+    pub host_sync: bool,
+    /// The input comes from another stage on the chip, not from host
+    /// writes. A decimated section then samples it once per tick instead of
+    /// receiving a block sum, and the host-write sampling rules do not
+    /// apply. Its full scale is then `input_fs / onchip_block_gain`.
+    pub on_chip: bool,
+}
+
+/// Engine-equivalent deposit of one tick of a decimated section that
+/// samples an on-chip input once every `k` steps: (1 - d^k) / (1 - d).
+pub(crate) fn onchip_block_gain(decay: f64, k: u32) -> f64 {
+    if k <= 1 || (1.0 - decay).abs() < 1e-15 {
+        f64::from(k.max(1))
+    } else {
+        (1.0 - decay.powi(k as i32)) / (1.0 - decay)
+    }
+}
+
+/// Codes, clock and ranges for one section. Pushes any violation
+/// (unrealisable clock or pole, unsafe host sampling) prefixed by its name.
+pub(crate) fn synth_section(
+    s: &SectionSpec,
+    dt_ms: f64,
+    hold_ms: f64,
+    dev: &DeviceModel,
+    violations: &mut Vec<String>,
+) -> BranchDesign {
+    let dt_s = dt_ms / 1000.0;
+    let (f, sys_div, cab_div) = realise_clock(s.f_want, dev);
+    if f < dev.cab_clock_min_hz || f > dev.cab_clock_max_hz {
+        violations.push(format!(
+            "{}: CAB clock {f:.1} Hz outside {:.0}-{:.0} Hz",
+            s.name, dev.cab_clock_min_hz, dev.cab_clock_max_hz
+        ));
+    }
+    let clocks_per_step = f * dt_s;
+    let decimated = clocks_per_step < 1.0 - 1e-9;
+    let k = if decimated {
+        (1.0 / clocks_per_step).round().max(2.0)
+    } else {
+        1.0
+    };
+    if s.on_chip {
+        // Sampled from the chip's own signal: no host-write timing.
+    } else if decimated && !s.host_sync {
+        violations.push(format!(
+            "{}: a clock {k:.0}x slower than the step needs host writes phase-locked to it (the host sums the deposits between ticks)",
+            s.name
+        ));
+    } else if !decimated && !s.host_sync && 1000.0 / f >= hold_ms {
+        violations.push(format!(
+            "{}: CAB clock period {:.3} ms is not shorter than the {hold_ms:.3} ms a host input is surely held: an input can fall between ticks",
+            s.name,
+            1000.0 / f
+        ));
+    }
+    let p_t = s.decay.powf(1.0 / clocks_per_step);
+    let (cint, cout, clamped) = pole_codes(p_t);
+    if clamped {
+        violations.push(format!(
+            "{}: per-clock pole {p_t:.6} needs a ratio outside 1/255..255",
+            s.name
+        ));
+    }
+    let (ci, co) = (f64::from(cint), f64::from(cout));
+    let p = ci / (ci + co);
+    let step_decay = p.powf(clocks_per_step);
+    // Per-step gain from a held normalised input to the output:
+    // g (1 - P) / (1 - p), g = Cin / (Cint + Cout). The engine deposits
+    // the input once per step, so it must equal X / S.
+    // A decimated branch takes each block's summed input in one tick.
+    let per_cin = if decimated {
+        1.0 / (ci + co)
+    } else {
+        (1.0 - step_decay) / ((1.0 - p) * (ci + co))
+    };
+    let kfac = if decimated && s.on_chip {
+        onchip_block_gain(s.decay, k as u32)
+    } else {
+        k
+    };
+    let mut input_fs = s.input_max * s.headroom * kfac;
+    let mut state_fs = s.state_max * s.headroom;
+    let want_cin = input_fs / state_fs / per_cin;
+    let cin = util::finite_or(want_cin, 1.0).round().clamp(1.0, 255.0);
+    if want_cin < 0.5 {
+        // Even Cin = 1 deposits too much: widen the input range.
+        input_fs = state_fs * per_cin * cin;
+    } else if want_cin > 255.5 {
+        state_fs = input_fs / (per_cin * cin);
+    }
+    let nominal = per_cin * cin;
+    let host_gain_correction = (input_fs / state_fs) / nominal;
+    let codes = BilinearFilter {
+        cin: cin as u8,
+        cint,
+        cout,
+    };
+    let (rin, rf, cf) = codes.rc_equivalent(f, 1.0e-12);
+    BranchDesign {
+        branch: s.name.into(),
+        f_clk_hz: f,
+        steps_per_update: k as u32,
+        sys_div,
+        cab_div,
+        codes,
+        pole_target: p_t,
+        pole: p,
+        tau_ms: s.tau_ms,
+        tau_realised_ms: codes.tau_s(f) * 1000.0,
+        step_decay_target: s.decay,
+        step_decay,
+        clamped,
+        input_fs,
+        state_fs,
+        host_gain_correction,
+        spice_r_in_ohm: rin,
+        spice_r_f_ohm: rf,
+        spice_c_f_farad: cf,
+    }
 }
 
 /// `host_jitter_us` is the 1-sigma timing jitter of the host's writes.
@@ -767,91 +906,23 @@ pub fn synthesize(
             ClockPlan::StepLocked { m } => m[b] / dt_s,
             ClockPlan::Shared { f_hz } => *f_hz,
         };
-        let (f, sys_div, cab_div) = realise_clock(f_want, dev);
-        if f < dev.cab_clock_min_hz || f > dev.cab_clock_max_hz {
-            violations.push(format!(
-                "{}: CAB clock {f:.1} Hz outside {:.0}-{:.0} Hz",
-                BRANCHES[b], dev.cab_clock_min_hz, dev.cab_clock_max_hz
-            ));
-        }
-        let clocks_per_step = f * dt_s;
-        let decimated = clocks_per_step < 1.0 - 1e-9;
-        let k = if decimated {
-            (1.0 / clocks_per_step).round().max(2.0)
-        } else {
-            1.0
-        };
-        if decimated && !g.host_sync {
-            violations.push(format!(
-                "{}: a clock {k:.0}x slower than the step needs host writes phase-locked to it (the host sums the deposits between ticks)",
-                BRANCHES[b]
-            ));
-        } else if !decimated && !g.host_sync && 1000.0 / f >= hold_ms {
-            violations.push(format!(
-                "{}: CAB clock period {:.3} ms is not shorter than the {hold_ms:.3} ms a host input is surely held: an input can fall between ticks",
-                BRANCHES[b],
-                1000.0 / f
-            ));
-        }
-        let p_t = r.decay[b].powf(1.0 / clocks_per_step);
-        let (cint, cout, clamped) = pole_codes(p_t);
-        if clamped {
-            violations.push(format!(
-                "{}: per-clock pole {p_t:.6} needs a ratio outside 1/255..255",
-                BRANCHES[b]
-            ));
-        }
-        let (ci, co) = (f64::from(cint), f64::from(cout));
-        let p = ci / (ci + co);
-        let step_decay = p.powf(clocks_per_step);
-        // Per-step gain from a held normalised input to the output:
-        // g (1 - P) / (1 - p), g = Cin / (Cint + Cout). The engine deposits
-        // the input once per step, so it must equal X / S.
-        // A decimated branch takes each block's summed input in one tick.
-        let per_cin = if decimated {
-            1.0 / (ci + co)
-        } else {
-            (1.0 - step_decay) / ((1.0 - p) * (ci + co))
-        };
-        let mut input_fs = sc.input_max[b] * g.headroom * k;
-        let mut state_fs = sc.state_max[b] * g.headroom;
-        let want_cin = input_fs / state_fs / per_cin;
-        let cin = util::finite_or(want_cin, 1.0).round().clamp(1.0, 255.0);
-        if want_cin < 0.5 {
-            // Even Cin = 1 deposits too much: widen the input range.
-            input_fs = state_fs * per_cin * cin;
-        } else if want_cin > 255.5 {
-            state_fs = input_fs / (per_cin * cin);
-        }
-        let nominal = per_cin * cin;
-        let host_gain_correction = (input_fs / state_fs) / nominal;
-        let codes = BilinearFilter {
-            cin: cin as u8,
-            cint,
-            cout,
-        };
-        let (rin, rf, cf) = codes.rc_equivalent(f, 1.0e-12);
-        branches.push(BranchDesign {
-            branch: BRANCHES[b].into(),
-            f_clk_hz: f,
-            steps_per_update: k as u32,
-            sys_div,
-            cab_div,
-            codes,
-            pole_target: p_t,
-            pole: p,
-            tau_ms: r.tau_ms[b],
-            tau_realised_ms: codes.tau_s(f) * 1000.0,
-            step_decay_target: r.decay[b],
-            step_decay,
-            clamped,
-            input_fs,
-            state_fs,
-            host_gain_correction,
-            spice_r_in_ohm: rin,
-            spice_r_f_ohm: rf,
-            spice_c_f_farad: cf,
-        });
+        branches.push(synth_section(
+            &SectionSpec {
+                name: BRANCHES[b],
+                tau_ms: r.tau_ms[b],
+                decay: r.decay[b],
+                input_max: sc.input_max[b],
+                state_max: sc.state_max[b],
+                headroom: g.headroom,
+                f_want,
+                host_sync: g.host_sync,
+                on_chip: false,
+            },
+            r.dt_ms,
+            hold_ms,
+            dev,
+            &mut violations,
+        ));
     }
     let sum = match g.sum {
         SumSite::Host => None,
@@ -960,13 +1031,251 @@ impl SfSimConfig {
     }
 }
 
-fn quantise(x: f64, bits: u8, on: bool) -> f64 {
+pub(crate) fn quantise(x: f64, bits: u8, on: bool) -> f64 {
     let x = x.clamp(-1.0, 1.0);
     if !on {
         return x;
     }
     let q = f64::from(1u32 << (bits - 1));
     (x * q).round() / q
+}
+
+/// Multiplicative capacitor-ratio error of one ratio.
+pub(crate) fn cap_mismatch(cfg: &SfSimConfig, dev: &DeviceModel, rng: &mut fastrand::Rng) -> f64 {
+    if cfg.mismatch {
+        1.0 + util::normal(rng) * dev.cap_ratio_sigma
+    } else {
+        1.0
+    }
+}
+
+/// One op-amp's input offset, normalised to the half-rail full scale.
+pub(crate) fn opamp_offset(cfg: &SfSimConfig, dev: &DeviceModel, rng: &mut fastrand::Rng) -> f64 {
+    let os_sigma = if cfg.autonull {
+        250.0e-6
+    } else {
+        dev.opamp_offset_sigma_v
+    };
+    if cfg.offsets {
+        util::normal(rng) * os_sigma / (dev.rail_v / 2.0)
+    } else {
+        0.0
+    }
+}
+
+pub(crate) fn host_latency_ms(cfg: &SfSimConfig) -> f64 {
+    if cfg.host_timing {
+        cfg.host_latency_us / 1000.0
+    } else {
+        0.0
+    }
+}
+
+/// One host timing draw (ms), truncated at 3 sigma.
+pub(crate) fn host_jitter_ms(cfg: &SfSimConfig, rng: &mut fastrand::Rng) -> f64 {
+    if cfg.host_timing {
+        util::truncated_normal(rng, cfg.host_jitter_us, 3.0 * cfg.host_jitter_us) / 1000.0
+    } else {
+        0.0
+    }
+}
+
+/// Host write and read times (ms) for `n` steps. Step k's write lands
+/// after its latency, its read at the step's end; a write never precedes
+/// the previous read.
+pub(crate) fn host_times(
+    n: usize,
+    dt: f64,
+    cfg: &SfSimConfig,
+    trng: &mut fastrand::Rng,
+) -> (Vec<f64>, Vec<f64>) {
+    let lat = host_latency_ms(cfg);
+    let mut write_t = Vec::with_capacity(n);
+    let mut read_t = Vec::with_capacity(n);
+    for k in 0..n {
+        let rd = (k + 1) as f64 * dt + host_jitter_ms(cfg, trng);
+        read_t.push(rd);
+        let wr = k as f64 * dt + lat + host_jitter_ms(cfg, trng);
+        write_t.push(wr);
+    }
+    for k in 1..n {
+        if write_t[k] <= read_t[k - 1] {
+            write_t[k] = read_t[k - 1] + 1.0e-3;
+        }
+    }
+    (write_t, read_t)
+}
+
+/// Samples taken and samples at a rail (DAC inputs and section outputs).
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct RailCount {
+    pub samples: usize,
+    pub railed: usize,
+}
+
+/// One device instance of a section: realised pole and input gain per
+/// tick, offset and per-tick noise (normalised units).
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct SectionInstance {
+    pub p: f64,
+    pub g: f64,
+    pub os: f64,
+    pub noise_sigma: f64,
+    pub period_ms: f64,
+}
+
+impl SectionInstance {
+    /// The zero-input operating point (offset only).
+    pub fn y0(&self) -> f64 {
+        if self.p < 1.0 {
+            self.g * self.os / (1.0 - self.p)
+        } else {
+            0.0
+        }
+    }
+}
+
+/// Draw a section's mismatch and offset (in that order, from `rng`).
+pub(crate) fn section_instance(
+    bd: &BranchDesign,
+    dev: &DeviceModel,
+    cfg: &SfSimConfig,
+    rng: &mut fastrand::Rng,
+) -> SectionInstance {
+    let (ci, co, cn) = (
+        f64::from(bd.codes.cint),
+        f64::from(bd.codes.cout),
+        f64::from(bd.codes.cin),
+    );
+    let out_ratio = co / ci * cap_mismatch(cfg, dev, rng);
+    let in_ratio = cn / ci * cap_mismatch(cfg, dev, rng);
+    let os = opamp_offset(cfg, dev, rng);
+    let noise_sigma = if cfg.noise {
+        dev.noise_v_per_rthz * (bd.f_clk_hz / 2.0).sqrt() / (dev.rail_v / 2.0)
+    } else {
+        0.0
+    };
+    SectionInstance {
+        p: 1.0 / (1.0 + out_ratio),
+        g: in_ratio / (1.0 + out_ratio),
+        os,
+        noise_sigma,
+        period_ms: 1000.0 / bd.f_clk_hz,
+    }
+}
+
+/// First tick (ms). Random (independent clocks) or half a period after
+/// the nominal write (phase-locked host), so jitter smaller than half a
+/// period never moves a write across a tick. A decimated section ticks half
+/// a step after the write that ends each block.
+pub(crate) fn first_tick(
+    bd: &BranchDesign,
+    host_sync: bool,
+    lat: f64,
+    dt: f64,
+    trng: &mut fastrand::Rng,
+) -> f64 {
+    let period_ms = 1000.0 / bd.f_clk_hz;
+    let k_up = bd.steps_per_update.max(1) as usize;
+    if !host_sync {
+        trng.f64() * period_ms
+    } else if k_up > 1 {
+        lat + (k_up as f64 - 0.5) * dt
+    } else {
+        lat + 0.5 * period_ms
+    }
+}
+
+/// What each host write sets a section's input to (normalised,
+/// DAC-quantised). A decimated section is written once per block, at its
+/// last step, with the block's sum.
+pub(crate) fn host_writes(
+    deposits: impl Iterator<Item = f64>,
+    k_up: usize,
+    input_fs: f64,
+    dac_bits: u8,
+    converters: bool,
+    cnt: &mut RailCount,
+) -> Vec<Option<f64>> {
+    let mut acc = 0.0;
+    deposits
+        .enumerate()
+        .map(|(k, x)| {
+            acc += x;
+            if (k + 1) % k_up != 0 {
+                return None;
+            }
+            let v = std::mem::take(&mut acc) / input_fs;
+            cnt.samples += 1;
+            if v.abs() > 1.0 {
+                cnt.railed += 1;
+            }
+            Some(quantise(v, dac_bits, converters))
+        })
+        .collect()
+}
+
+/// The input a host-written section holds at time t (queries must not go
+/// back in time).
+pub(crate) fn held_input<'a>(
+    write_t: &'a [f64],
+    v_in: &'a [Option<f64>],
+) -> impl FnMut(f64) -> f64 + 'a {
+    let mut next = 0usize;
+    let mut held = 0.0;
+    move |t| {
+        while next < write_t.len() && write_t[next] <= t {
+            if let Some(v) = v_in[next] {
+                held = v;
+            }
+            next += 1;
+        }
+        held
+    }
+}
+
+/// Run one section tick by tick from `t0`, its input given by `input(t)`
+/// at each tick. Returns its output at each read; `ticks`, when given,
+/// receives every (tick time, output).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_section(
+    si: &SectionInstance,
+    t0: f64,
+    input: &mut dyn FnMut(f64) -> f64,
+    read_t: &[f64],
+    trng: &mut fastrand::Rng,
+    cnt: &mut RailCount,
+    mut ticks: Option<&mut Vec<(f64, f64)>>,
+    diverged: &str,
+) -> Result<Vec<f64>> {
+    let mut t = t0;
+    let mut y = si.y0();
+    let mut u_prev = si.os;
+    let mut out = Vec::with_capacity(read_t.len());
+    for &read in read_t {
+        while t <= read {
+            let u = input(t) + si.os;
+            y = si.p * y + si.g * 0.5 * (u + u_prev);
+            if si.noise_sigma > 0.0 {
+                y += util::normal(trng) * si.noise_sigma;
+            }
+            if !y.is_finite() {
+                return Err(AmesError::invalid(diverged.to_string()));
+            }
+            cnt.samples += 1;
+            if y.abs() >= 1.0 {
+                cnt.railed += 1;
+                y = y.clamp(-1.0, 1.0);
+            }
+            if let Some(tk) = ticks.as_deref_mut() {
+                tk.push((t, y));
+            }
+            u_prev = u;
+            t += si.period_ms;
+        }
+        out.push(y);
+    }
+    Ok(out)
 }
 
 /// Simulate a design clock by clock. Returns the host's per-step estimate
@@ -994,45 +1303,8 @@ pub fn simulate(
         cfg.mismatch_seed,
         util::tag(&format!("sf-timing:{}", s.name)),
     ));
-    let mm = |rng: &mut fastrand::Rng| {
-        if cfg.mismatch {
-            1.0 + util::normal(rng) * dev.cap_ratio_sigma
-        } else {
-            1.0
-        }
-    };
-    let fs_v = dev.rail_v / 2.0;
-    let os_sigma = if cfg.autonull {
-        250.0e-6
-    } else {
-        dev.opamp_offset_sigma_v
-    };
-    // Host write and read times (ms). Reads come before the next write.
-    let jit = |rng: &mut fastrand::Rng| {
-        if cfg.host_timing {
-            util::truncated_normal(rng, cfg.host_jitter_us, 3.0 * cfg.host_jitter_us) / 1000.0
-        } else {
-            0.0
-        }
-    };
-    let lat = if cfg.host_timing {
-        cfg.host_latency_us / 1000.0
-    } else {
-        0.0
-    };
-    let mut write_t = Vec::with_capacity(n);
-    let mut read_t = Vec::with_capacity(n);
-    for k in 0..n {
-        let rd = (k + 1) as f64 * dt + jit(&mut trng);
-        read_t.push(rd);
-        let wr = k as f64 * dt + lat + jit(&mut trng);
-        write_t.push(wr);
-    }
-    for k in 1..n {
-        if write_t[k] <= read_t[k - 1] {
-            write_t[k] = read_t[k - 1] + 1.0e-3;
-        }
-    }
+    let (write_t, read_t) = host_times(n, dt, cfg, &mut trng);
+    let lat = host_latency_ms(cfg);
     // Inputs as the host writes them (normalised, DAC-quantised).
     let inputs: Vec<[f64; 3]> = (0..n)
         .map(|k| r.branch_inputs(s.raw[k], s.vm[k], gated))
@@ -1041,100 +1313,34 @@ pub fn simulate(
     let mut ys: [Vec<f64>; 3] = Default::default();
     let mut baselines = [0.0; 3];
     let mut operating = [0.0; 3];
-    let mut samples = 0usize;
-    let mut railed = 0usize;
+    let mut cnt = RailCount::default();
     for (b, bd) in d.branches.iter().enumerate() {
-        let (ci, co, cn) = (
-            f64::from(bd.codes.cint),
-            f64::from(bd.codes.cout),
-            f64::from(bd.codes.cin),
-        );
-        let out_ratio = co / ci * mm(&mut rng);
-        let in_ratio = cn / ci * mm(&mut rng);
-        let p = 1.0 / (1.0 + out_ratio);
-        let g = in_ratio / (1.0 + out_ratio);
-        let os = if cfg.offsets {
-            util::normal(&mut rng) * os_sigma / fs_v
-        } else {
-            0.0
-        };
-        let period_ms = 1000.0 / bd.f_clk_hz;
-        let noise_sigma = if cfg.noise {
-            dev.noise_v_per_rthz * (bd.f_clk_hz / 2.0).sqrt() / fs_v
-        } else {
-            0.0
-        };
-        // Tick phase: random (independent clocks) or half a period after
-        // the nominal write (phase-locked host), so jitter smaller than
-        // half a period never moves a write across a tick. A decimated
-        // branch ticks half a step after the write that ends each block.
+        let si = section_instance(bd, dev, cfg, &mut rng);
         let k_up = bd.steps_per_update.max(1) as usize;
-        let mut t = if !d.genome.host_sync {
-            trng.f64() * period_ms
-        } else if k_up > 1 {
-            lat + (k_up as f64 - 0.5) * dt
-        } else {
-            lat + 0.5 * period_ms
-        };
-        // Start at the zero-input operating point (offset only).
-        let mut y = if p < 1.0 { g * os / (1.0 - p) } else { 0.0 };
-        operating[b] = y;
-        baselines[b] = quantise(y, d.genome.adc_bits, cfg.converters);
-        // What each host write sets the input to. A decimated branch is
-        // written once per block, at its last step, with the block's sum.
-        let mut acc = 0.0;
-        let v_in: Vec<Option<f64>> = inputs
-            .iter()
-            .enumerate()
-            .map(|(k, x)| {
-                acc += x[b];
-                if (k + 1) % k_up != 0 {
-                    return None;
-                }
-                let v = std::mem::take(&mut acc) / bd.input_fs;
-                samples += 1;
-                if v.abs() > 1.0 {
-                    railed += 1;
-                }
-                Some(quantise(v, d.genome.dac_bits, cfg.converters))
-            })
-            .collect();
-        // Index of the next host write and the value the input holds.
-        let mut next = 0usize;
-        let mut held = 0.0;
-        let mut u_prev = os;
-        let mut out = Vec::with_capacity(n);
-        for &read in &read_t {
-            while t <= read {
-                while next < n && write_t[next] <= t {
-                    if let Some(v) = v_in[next] {
-                        held = v;
-                    }
-                    next += 1;
-                }
-                let u = held + os;
-                y = p * y + g * 0.5 * (u + u_prev);
-                if noise_sigma > 0.0 {
-                    y += util::normal(&mut trng) * noise_sigma;
-                }
-                if !y.is_finite() {
-                    return Err(AmesError::invalid(format!(
-                        "branch {} diverged on {}",
-                        BRANCHES[b], s.name
-                    )));
-                }
-                samples += 1;
-                if y.abs() >= 1.0 {
-                    railed += 1;
-                    y = y.clamp(-1.0, 1.0);
-                }
-                u_prev = u;
-                t += period_ms;
-            }
-            out.push(y);
-        }
-        ys[b] = out;
+        let t0 = first_tick(bd, d.genome.host_sync, lat, dt, &mut trng);
+        operating[b] = si.y0();
+        baselines[b] = quantise(si.y0(), d.genome.adc_bits, cfg.converters);
+        let v_in = host_writes(
+            inputs.iter().map(|x| x[b]),
+            k_up,
+            bd.input_fs,
+            d.genome.dac_bits,
+            cfg.converters,
+            &mut cnt,
+        );
+        let mut input = held_input(&write_t, &v_in);
+        ys[b] = run_section(
+            &si,
+            t0,
+            &mut input,
+            &read_t,
+            &mut trng,
+            &mut cnt,
+            None,
+            &format!("branch {} diverged on {}", BRANCHES[b], s.name),
+        )?;
     }
+    let (mut samples, mut railed) = (cnt.samples, cnt.railed);
     let gain = r.output_gain();
     match &d.sum {
         None => {
@@ -1159,12 +1365,10 @@ pub fn simulate(
                 .collect();
         }
         Some(sd) => {
-            let w: Vec<f64> = (0..3).map(|b| sd.realised[b] * mm(&mut rng)).collect();
-            let os = if cfg.offsets {
-                util::normal(&mut rng) * os_sigma / fs_v
-            } else {
-                0.0
-            };
+            let w: Vec<f64> = (0..3)
+                .map(|b| sd.realised[b] * cap_mismatch(cfg, dev, &mut rng))
+                .collect();
+            let os = opamp_offset(cfg, dev, &mut rng);
             // Baseline read with zero input: the branches sit at their
             // offset operating points.
             let zero: f64 = (0..3).map(|b| w[b] * operating[b]).sum::<f64>() + os;
@@ -1308,18 +1512,18 @@ fn mean_kernel(x: &[f64], events: &[usize], w: usize, pick: impl Fn(usize) -> bo
     k
 }
 
-fn rms(a: &[f64], b: &[f64]) -> f64 {
+pub(crate) fn rms(a: &[f64], b: &[f64]) -> f64 {
     let n = a.len().min(b.len()).max(1);
     (a.iter().zip(b).map(|(x, y)| (x - y).powi(2)).sum::<f64>() / n as f64).sqrt()
 }
 
-fn peak(a: &[f64]) -> f64 {
+pub(crate) fn peak(a: &[f64]) -> f64 {
     a.iter().fold(0.0f64, |m, x| m.max(x.abs())).max(1e-12)
 }
 
 /// Time constant from a single-exponential decay: log-linear fit over the
 /// samples between 80 % and 10 % of the peak, after the peak.
-fn fit_tau(k: &[f64], dt: f64) -> Option<f64> {
+pub(crate) fn fit_tau(k: &[f64], dt: f64) -> Option<f64> {
     let pk = peak(k);
     let ip = (0..k.len())
         .max_by(|&a, &b| k[a].abs().total_cmp(&k[b].abs()))
@@ -1478,7 +1682,7 @@ impl Default for SfExperimentConfig {
     }
 }
 
-fn par_map<T: Sync, U: Send>(
+pub(crate) fn par_map<T: Sync, U: Send>(
     items: &[T],
     threads: usize,
     f: impl Fn(&T) -> Result<U> + Sync,
