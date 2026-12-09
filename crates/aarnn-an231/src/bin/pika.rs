@@ -543,7 +543,7 @@ fn run(cli: Cli) -> Result<(), String> {
                 let ep = est.iter().find(|e| e.pin == *p).ok_or("pin")?;
                 let en = est.iter().find(|e| e.pin == *n).ok_or("pin")?;
                 println!(
-                    "FPAA{i}: IO5P {:9.1} Hz (high {:.2})  IO5N {:9.1} Hz (high {:.2})",
+                    "FPAA{i}: IO5P {:9.1} Hz (high {:.4})  IO5N {:9.1} Hz (high {:.4})",
                     ep.freq_hz, ep.high_fraction, en.freq_hz, en.high_fraction
                 );
             }

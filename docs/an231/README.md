@@ -19,8 +19,8 @@ command-line front end.
 | Sine oscillator CAM | Decoded from hardware sweeps (see "Sine oscillator"); `pika osc` tunes it live, closed loop, 500 Hz-300 kHz within 0.3 %. |
 | Clock0 divider | Decoded: bank 00 byte 7 = divisor / 2 (write with WRITE_DATA_CLK). |
 | System prescaler | Decoded: bank 00 byte 9 divides ACLK by 2 x value (0 = none). With Clock0 the CAB clock spans 61 Hz-8 MHz, so one oscillator tunes live from 1 Hz to 400 kHz. |
-| Other CAMs (gain, filters, biquads, comparator, LUT) | FilterBilinear, GainInv, FilterBiquad and PeriodicWave models from Okika's generated FPAASonar code reproduce its capacitor codes and LUT exactly ([routing.md](routing.md)); hardware checks there. |
-| Routing and IO-cell bits (banks 00-02) | Partly decoded from public exports ([routing.md](routing.md)): bank 00 clock fields, CAB clock select, the eight CAB switch layouts in public designs and their input-select codes, the IO5 output selectors. IO-cell routing in banks 01-02 is still opaque. |
+| Other CAMs (gain, filters, biquads, comparator, LUT) | FilterBilinear, GainInv, FilterBiquad and PeriodicWave models from Okika's generated FPAASonar code reproduce its capacitor codes and LUT exactly ([routing.md](routing.md)); hardware checks there. On 9 Dec, measured on crowpi2: the FilterBiquad band pass and its low pass, the FilterBilinear's lag against Cint on a 1 kHz clock, and a threshold-sweep readout of the filter's waveform. |
+| Routing and IO-cell bits (banks 00-02) | Partly decoded from public exports ([routing.md](routing.md)): bank 00 clock fields, CAB clock select, the eight CAB switch layouts in public designs and their input-select codes (most comparator and filter inputs mapped on hardware on 9 Dec), the IO5 output selectors. Two comparators per chip, one per IO5 pin, read two oscillators at once (8 measured per board, 9 Dec). IO-cell routing in banks 01-02 is still opaque. |
 
 ## Using the tool
 

@@ -450,10 +450,15 @@ pub struct FpaaCapacity {
     /// CABs a sine oscillator was configured in and seen to work.
     pub oscillator_cabs: Vec<u8>,
     /// Oscillators measurable at the same time per chip: one comparator
-    /// path to IO5P at a time.
+    /// path per IO5 pin (IO5P and IO5N). The lease and pool code still
+    /// hands out one measured slot per chip (IO5P only).
     pub measured_at_once: u8,
     /// Comparators IO5P was switched between live (bank 01 byte 14).
     pub io5p_selectors: Vec<u8>,
+    /// Comparators IO5N carried while IO5P carried another (bank 01 byte
+    /// 13).
+    #[serde(default)]
+    pub io5n_selectors: Vec<u8>,
     pub source: String,
 }
 
@@ -461,16 +466,17 @@ impl FpaaCapacity {
     pub fn crowpi2() -> Self {
         Self {
             oscillator_cabs: vec![1, 2, 3, 4],
-            measured_at_once: 1,
+            measured_at_once: 2,
             io5p_selectors: vec![1, 4],
-            source: "crowpi2 2026-12-05: oscillators measured in CAB1 (IO5 analogue), CAB2 (through CAB3's band pass), CAB3 (comparator in CAB1 or CAB4) and CAB4 (comparator in CAB1); pairs ran together without disturbing the measured one; aarnn_an231::routing::ChipComposition::measurable_oscillators lists a composition's paths".into(),
+            io5n_selectors: vec![4],
+            source: "crowpi2 2026-12-05: oscillators measured in CAB1 (IO5 analogue), CAB2 (through CAB3's band pass), CAB3 (comparator in CAB1 or CAB4) and CAB4 (comparator in CAB1); pairs ran together without disturbing the measured one. crowpi2 2026-12-09: two measured at once per chip (CAB2 through comparator 1 on IO5P, CAB3 through comparator 4 on IO5N, read together; a capacitor-only retune of one moved its own pin only), so 8 per board; aarnn_an231::routing::ChipComposition::routed_paths lists a composition's paths per pin".into(),
         }
     }
 }
 
 /// Shared by every analogue kernel: what the Pi.Ka and the decode allow
 /// today (docs/an231/routing.md).
-const BLOCKER: &str = "no verified bitstream: of the routing, only layouts and input codes seen in public designs are decoded (aarnn_an231::routing), IO-cell routing in banks 01/02 is not, and the Pi.Ka gives a kernel no analogue input and only IO5P/IO5N as digital outputs; the structures below have not been measured on hardware";
+const BLOCKER: &str = "no verified bitstream: of the routing, only layouts seen in public designs and their input codes (public, or identified on crowpi2) are decoded (aarnn_an231::routing), IO-cell routing in banks 01/02 is not, and the Pi.Ka gives a kernel no analogue input and only IO5P/IO5N as digital outputs; the structures below have not been measured on hardware";
 
 /// Why each analogue kernel stays in software: what it needs beyond
 /// [`BLOCKER`].
@@ -492,7 +498,7 @@ fn unavailable_reason(id: KernelId) -> String {
             "needs resistive coupling between several membrane nodes (SumInv/SumFilter layouts, unseen) and observation of each node, but a chip exposes only IO5P/IO5N"
         }
         KernelId::MorphologyTransmission => {
-            "attenuation (GainInv, decoded) and cascaded filters (FilterBiquad CAB4->CAB2->CAB3 chain, decoded) exist in the sonar, but its input (IO2 bypass) and output (comparator to pins 39/42) are not readable on the Pi.Ka and their bank 02 routing is not decoded; DelayLine layout unseen"
+            "attenuation (GainInv, decoded) and cascaded filters (FilterBiquad CAB4->CAB2->CAB3 chain, decoded; one band-pass section measured on crowpi2 on 9 Dec 2026, centre, Q and gain within 1.9 % of the model while linear, at 4 MHz and on 4 kHz and 800 Hz clocks) exist in the sonar, but its input (IO2 bypass) and output (comparator to pins 39/42) are not readable on the Pi.Ka and their bank 02 routing is not decoded; DelayLine layout unseen"
         }
         KernelId::TripletScalingDaleHybrid => {
             "needs pre/post trace integrators and a metaplastic gain cell: GainVoltageControlled and Multiplier layouts are in no public design, and the traces have no input path"
@@ -953,7 +959,8 @@ mod tests {
         assert!(route.blockers.iter().all(|b| !b.contains("not yet")));
         assert!(route.blockers.iter().any(|b| b.contains("spike input")));
         assert_eq!(c.fpaa_capacity.oscillator_cabs, vec![1, 2, 3, 4]);
-        assert_eq!(c.fpaa_capacity.measured_at_once, 1);
+        assert_eq!(c.fpaa_capacity.measured_at_once, 2);
+        assert_eq!(c.fpaa_capacity.io5n_selectors, vec![4]);
         for k in c
             .kernels
             .iter()
@@ -992,7 +999,7 @@ mod tests {
         assert_eq!(json["kernels"][2]["id"], "fpaa_rhythm");
         assert_eq!(json["kernels"][3]["status"]["status"], "measured");
         assert_eq!(json["kernels"][4]["status"]["status"], "unavailable");
-        assert_eq!(json["fpaa_capacity"]["measured_at_once"], 1);
+        assert_eq!(json["fpaa_capacity"]["measured_at_once"], 2);
     }
 
     #[test]
