@@ -96,6 +96,14 @@ pub struct DeviceModel {
     pub caps_lut: u32,
     pub caps_pwl: u32,
     pub max_inputs_per_opamp: u32,
+    /// Leak across a switched-capacitor integrator, in Cout units x Hz: it
+    /// acts as `G / f_clk` more units of Cout, so it matters only on slow
+    /// CAB clocks. 0 in the datasheet model.
+    #[serde(default)]
+    pub integrator_leak_cout_hz: f64,
+    /// 1-sigma spread of that leak between sections and boards.
+    #[serde(default)]
+    pub integrator_leak_sigma_cout_hz: f64,
 }
 
 /// Resources one block uses on a device.
@@ -235,6 +243,8 @@ impl Default for An231e04 {
                 caps_lut: 2,
                 caps_pwl: 2,
                 max_inputs_per_opamp: 4,
+                integrator_leak_cout_hz: 0.0,
+                integrator_leak_sigma_cout_hz: 0.0,
             },
             pika_measured: false,
         }
@@ -249,6 +259,12 @@ impl Default for An231e04 {
 /// phase at Cout 1-2 bounds a leak across the integrator to 2 +- 2 Cout units
 /// x Hz (see [`An231e04::pika_measured`]).
 pub const PIKA_MEASURED_CAB_CLOCK_MIN_HZ: f64 = 16.0e6 / (500.0 * 510.0);
+
+/// Leak across a FilterBilinear integrator on the Pi.Ka: G = 2 +- 2 Cout
+/// units x Hz, timed from the filter's phase at Cout 1-2 on 1 kHz-62.7 Hz
+/// CAB clocks (crowpi2, 9 Dec 2026; docs/an231/routing.md, "The slow-clock
+/// leak, timed").
+pub const PIKA_MEASURED_LEAK_COUT_HZ: f64 = 2.0;
 
 impl An231e04 {
     /// The AN231E04 as reached from a Raspberry Pi through an Okika Pi.Ka,
@@ -276,13 +292,17 @@ impl An231e04 {
     ///   explained, but timing the filter's phase at Cout 1-2 on 1 kHz-62.7 Hz
     ///   gave G = 2 +- 2 ("The slow-clock leak, timed"): tau at Cint 255,
     ///   Cout 1 within 3 +- 3 % of the model on 62.7 Hz, about 0.8 % per
-    ///   second of tau. The model does not include it.
+    ///   second of tau. The kernel simulators take G = 2 with a 1-sigma
+    ///   spread of 2 per section, truncated to 0-4 (the measured bound), and
+    ///   the kernel synthesis sizes the poles for the nominal 2.
     pub fn pika_measured() -> Self {
         let mut d = Self::default();
         d.model.name = "Anadigm/Okika AN231E04 on an Okika Pi.Ka (measured host path)".into();
         d.model.reconfig_param_s = 25.0e-6;
         d.model.reconfig_full_s = 12.0e-3;
         d.model.cab_clock_min_hz = PIKA_MEASURED_CAB_CLOCK_MIN_HZ;
+        d.model.integrator_leak_cout_hz = PIKA_MEASURED_LEAK_COUT_HZ;
+        d.model.integrator_leak_sigma_cout_hz = PIKA_MEASURED_LEAK_COUT_HZ;
         d.pika_measured = true;
         d
     }

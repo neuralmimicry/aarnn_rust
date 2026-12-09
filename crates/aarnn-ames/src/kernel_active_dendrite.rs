@@ -1216,8 +1216,34 @@ impl Default for AdExperimentConfig {
     }
 }
 
-const CA_M_OPTIONS: [f64; 8] = [0.25, 1.0 / 3.0, 0.5, 1.0, 2.0, 4.0, 8.0, 16.0];
-const PL_M_OPTIONS: [f64; 6] = [0.25, 1.0 / 3.0, 0.5, 1.0, 2.0, 4.0];
+/// Clocks per step tried for the calcium and plateau sections: down to one
+/// tick every 15 steps (66.7 Hz at dt = 1 ms, above the 62.7 Hz floor).
+const CA_M_OPTIONS: [f64; 12] = [
+    1.0 / 15.0,
+    1.0 / 12.0,
+    0.125,
+    1.0 / 6.0,
+    0.25,
+    1.0 / 3.0,
+    0.5,
+    1.0,
+    2.0,
+    4.0,
+    8.0,
+    16.0,
+];
+const PL_M_OPTIONS: [f64; 10] = [
+    1.0 / 15.0,
+    1.0 / 12.0,
+    0.125,
+    1.0 / 6.0,
+    0.25,
+    1.0 / 3.0,
+    0.5,
+    1.0,
+    2.0,
+    4.0,
+];
 const HEADROOMS: [f64; 4] = [1.0, 1.5, 3.0, 6.0];
 /// Dither waveform sample clocks: periods of 1.024 ms, 256 us and 64 us.
 const DITHER_CLOCKS: [f64; 3] = [250.0e3, 1.0e6, 4.0e6];
@@ -1760,11 +1786,12 @@ mod tests {
     }
 
     #[test]
-    fn a_slow_plateau_fits_on_the_host_but_not_in_one_section() {
-        // At plateau tau 1200 ms even one tick every four steps (the
-        // 250 Hz floor) leaves 1 - d^4 below the codes' 1/256: no on-chip
-        // plateau section holds it. The host's digital plateau needs no
-        // clock.
+    fn a_slow_plateau_needs_a_clock_slowed_sixfold() {
+        // At plateau tau 1200 ms one tick every four steps (the old 250 Hz
+        // floor) leaves 1 - d^4 below the codes' 1/256: no on-chip plateau
+        // section holds it. One tick every 6 steps (166.7 Hz, above the
+        // measured 62.7 Hz floor) or slower does. The host's digital plateau
+        // needs no clock.
         let bio = AarnnBioParams {
             dendritic_ca_tau_ms: 400.0,
             dendritic_plateau_tau_ms: 1200.0,
@@ -1781,8 +1808,10 @@ mod tests {
                 ..genome(TriggerSite::Lut, 1)
             };
             let d = synthesize(&r, &g, &sc, &dev, 20.0).unwrap();
-            assert!(
-                d.violations.iter().any(|v| v.starts_with("plateau")),
+            let fails = d.violations.iter().any(|v| v.starts_with("plateau"));
+            assert_eq!(
+                fails,
+                pm > 1.0 / 6.0 + 1e-9,
                 "plateau m {pm}: {:?}",
                 d.violations
             );
@@ -1856,7 +1885,11 @@ mod tests {
             assert!(d.violations.is_empty(), "m {ca_m}: {:?}", d.violations);
             assert_eq!(d.ca.codes.cin, d.ca.codes.cout, "m {ca_m}");
             let p_update = d.ca.step_decay.powi(d.ca.steps_per_update as i32);
-            let rail = d.ca.input_fs / (1.0 - p_update);
+            // The integrator leak adds G / f to Cout: a held full-scale
+            // input then settles at Cout / (Cout + G / f) of the rail.
+            let cout = f64::from(d.ca.codes.cout);
+            let leaky = (cout + dev.integrator_leak_cout_hz / d.ca.f_clk_hz) / cout;
+            let rail = d.ca.input_fs / (1.0 - p_update) * leaky;
             assert!((ca_units(&d) / rail - 1.0).abs() < 1e-9, "m {ca_m}");
         }
         // Calcium at 1 kHz (Cout 2), where the training-range Cin rounds to
