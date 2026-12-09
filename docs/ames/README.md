@@ -14,6 +14,7 @@ Related documents:
 - [kernel-nmda-gate.md](kernel-nmda-gate.md): the engine's NMDA voltage gate on the AN231E04, how far it departs from the Mg2+ block of real neurons, and a chip design for the biological form, with results (SIMULATED).
 - [kernel-stp.md](kernel-stp.md): the engine's short-term plasticity (Tsodyks–Markram) on the AN231E04, and how far the depression-only reduction departs from it, with results (SIMULATED).
 - [autonomous-discovery.md](autonomous-discovery.md): how AMES picks, runs, ranks and promotes kernel circuit searches on its own, with the infrastructure it draws on (pool demand, Slurm, Prometheus, Gail, Conductor), the safety rules and the rollout.
+- [kernel-soma.md](kernel-soma.md): the engine's Izhikevich soma with its adaptive threshold on the AN231E04, how far it departs from a conductance-based neuron (Pospischil et al. 2008), and that model on chips, with results (SIMULATED).
 
 ## Pipeline
 
@@ -112,6 +113,7 @@ cargo run -p aarnn-ames --bin ames -- --device pika-measured kernel active-dendr
 cargo run -p aarnn-ames --bin ames -- --device pika-measured kernel adaptive-threshold --out D [--tau-ms 1000,3500]
 cargo run -p aarnn-ames --bin ames -- --device pika-measured kernel nmda-gate --out D [--sensitivity 0.04] [--tau-ms 100]
 cargo run -p aarnn-ames --bin ames -- --device pika-measured kernel stp --out D [--tau-ms 200,3500] [--u 0.2]
+cargo run -p aarnn-ames --bin ames -- --device pika-measured kernel soma --out D [--preset RS|FS|IB]
 ```
 
 Heavy runs belong in a memory-capped scope, for example `systemd-run --user --scope -p MemoryMax=12G ames experiment first ...`. Rerun the same command to resume a cancelled search.
@@ -142,3 +144,4 @@ Heavy runs belong in a memory-capped scope, for example `systemd-run --user --sc
 | adaptive-threshold kernel | `src/kernel_adaptive_threshold.rs` | working (simulated) |
 | NMDA voltage-gate kernel | `src/kernel_nmda_gate.rs` | working (simulated) |
 | short-term plasticity kernel | `src/kernel_stp.rs` | working (simulated) |
+| soma kernel | `src/kernel_soma.rs` | working (simulated) |

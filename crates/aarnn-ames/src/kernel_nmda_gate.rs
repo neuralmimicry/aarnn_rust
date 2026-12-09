@@ -841,17 +841,17 @@ pub fn scales(r: &NgReference, train: &[NgStimulus]) -> NgScales {
 }
 
 /// Normalised value of each 8-bit SAR code over the signed full scale.
-fn sar_level(i: usize) -> f64 {
+pub(crate) fn sar_level(i: usize) -> f64 {
     i as f64 / 255.0 * 2.0 - 1.0
 }
 
-fn sar_code(x: f64) -> usize {
+pub(crate) fn sar_code(x: f64) -> usize {
     (((x.clamp(-1.0, 1.0) + 1.0) / 2.0 * 255.0).round() as usize).min(255)
 }
 
 /// A value as the 8-bit LUT (and the multiplier's 8-bit SAR) hold it:
 /// 127 steps per sign.
-fn q_lut(x: f64) -> f64 {
+pub(crate) fn q_lut(x: f64) -> f64 {
     (x.clamp(-1.0, 1.0) * 127.0).round() / 127.0
 }
 
