@@ -1636,9 +1636,8 @@ impl Default for AtExperimentConfig {
 const HEADROOMS: [f64; 4] = [1.2, 1.5, 3.0, 6.0];
 /// A tuning candidate that fails the functional verdict on any tuning
 /// instance ranks after every one that passes, so the descent never trades
-/// the functional verdict for a lower worst ratio. Mirrors
-/// `kernel_synaptic_filter::FUNCTIONAL_FAIL_RANK`.
-const FUNCTIONAL_FAIL_RANK: f64 = 1.0e3;
+/// the functional verdict for a lower worst ratio.
+use crate::kernel_synaptic_filter::FUNCTIONAL_FAIL_RANK;
 const TUNE_INSTANCES: u64 = 8;
 const TUNE_PASSES: usize = 3;
 
