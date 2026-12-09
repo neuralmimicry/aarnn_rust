@@ -78,6 +78,8 @@ crowpi2 on 5 and 7 December ([docs/an231/routing.md](../an231/routing.md)):
 - the host-written LUT reaching a filter (gain within 0.9 %);
 - a **CAB clock floor of 250 Hz instead of the datasheet's 1 kHz**. The filter
   followed its model down to 250 Hz with tau up to 1.02 s, and no leak showed.
+  (A later run moved the floor to 62.7 Hz; see "Update, 9 December 2026
+  (evening)" below.)
 
 Effect on the first experiment's structures (held-out split, mismatch seed 1,
 `ames evaluate --budget full --heldout --variant b|c --device ...`, SIMULATED).
@@ -86,7 +88,7 @@ The bio and func columns are the worst normalised error; 1.0 is the limit:
 | Structure, device | Clock violations | bio | func | Gamma mean / min | Rate | F-I | Adaptation | Dendritic integration | PRC |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | (b) datasheet (1 kHz floor) | 12 plateau stages + 24 clamped coefficients | 3.39 | 1.12 | 0.71 / 0.55 | 0.067 | 0.089 | 0.023 | 0.180 | 0.339 |
-| (b) pika-measured (250 Hz floor) | none | 3.53 | 1.11 | 0.66 / 0.56 | 0.030 | 0.018 | 0.052 | 0.179 | 0.353 |
+| (b) pika-measured (250 Hz floor; the same with 62.7 Hz) | none | 3.53 | 1.11 | 0.66 / 0.56 | 0.030 | 0.018 | 0.052 | 0.179 | 0.353 |
 | (c) either profile | none | 5.31 | 0.28 | 0.90 / 0.89 | 0.053 | 0.126 | 0.049 | 0.378 | 0.531 |
 
 - **The dendritic plateau now fits in real time.** The 350 ms stage gets a clock
@@ -120,6 +122,7 @@ ignored `--device` and always used the datasheet profile; this branch fixes that
   (1.30x) are the two remaining failures. Its functional verdict passes.
 - **The reduced biological circuits now run in real time.** With the 250 Hz
   floor, both biological searches settled on time scale 1.0 instead of 0.72-0.76.
+  (The searches have not been re-run with the 62.7 Hz floor.)
 - **The searches still find nothing feasible.** No point in the last
   generation of any search met the I/O budget and an acceptance constraint
   (best biological 3.43-3.55, best functional 1.58-1.65). The 64-chip
@@ -143,6 +146,35 @@ The first experiment was re-run on both device profiles (SIMULATED):
 - **The all-analogue neuron fits on 38 chips on the measured profile.** On the datasheet profile its only violation is the 1 kHz clock floor.
 - **The 64-chip biological search found feasible circuits that pass on the training split** (bio mismatch 0.72 measured, 0.98 datasheet). None passed on held-out stimuli; the best failed by 1.34x (13 chips, Gamma 0.84).
 - **Biologically faithful capacity is still zero.**
+
+## Update, 9 December 2026 (evening): the clock floor moves to 62.7 Hz
+
+A second slow-clock run on crowpi2 took the same FilterBilinear probe to 125 Hz
+and 62.7 Hz CAB clocks, where Cout 1 and Cint 255 give tau 2.04 s and 4.07 s
+([docs/an231/routing.md](../an231/routing.md), "Slower CAB clocks"):
+
+- **The peak ratios held.** There were 24 comparisons from 250 Hz down: mean
+  0.21 %, max 0.51 %, all inside the comparator's clock quantisation.
+  `PIKA_MEASURED_CAB_CLOCK_MIN_HZ` is now 62.7 Hz (SYS1 prescaler 250, Clock0
+  255), and `--device pika-measured` uses it.
+- **A small slow-clock effect is now resolved.** The chain's level fell
+  0.68 ± 0.13 % at 62.7 Hz against 250 Hz (0.16 ± 0.13 % at 125 Hz).
+  - Read as a leak across the filter's integrator, it is about 13 Cout units x Hz.
+  - That would make tau at Cout 1 about 17 % shorter at 62.7 Hz (10 % at 125 Hz,
+    5 % at 250 Hz), and tau at Cout 12 under 2 % shorter.
+  - This is DERIVED, not measured: tau at Cout 1 on slow clocks has not been timed.
+  - AMES lists it as a Derived fact (`ames --device pika-measured device`) and does
+    not model it.
+- **The first experiment's structure (b) does not change.**
+  - Re-running `ames --device pika-measured evaluate --budget full --heldout
+    --variant b --seed 1` with the new floor gives the table row above to every
+    digit (SIMULATED).
+  - This neuron's slowest stage, the 350 ms plateau, needs 490 Hz at time scale 1,
+    so the planner never uses a floor below 250 Hz.
+  - The searches and the full experiment were not re-run.
+- **Where the lower floor matters.** Kernels with tau beyond about 1 s (STP
+  recovery, 2 s homeostasis) now fit one capacitor ratio in real time, within the
+  leak caveat above.
 
 ## 1. Headline findings
 
@@ -226,7 +258,7 @@ The same table ships in code as `An231e04::facts()` (`ames device`).
 
 What this means for AARNN:
 
-- **Real-time slow dynamics.** At the datasheet's 1 kHz minimum clock, a single 8-bit ratio realises time constants up to 255 ms, so AARNN's dendritic plateau (350 ms) and homeostasis (2 s) could not be realised by one capacitor ratio in real time. *Update, 9 December 2026:* the 1 kHz figure is a guarantee at 25 C, not a limit of the switched-capacitor law. On the Pi.Ka a FilterBilinear section followed its model on CAB clocks down to 250 Hz (tau up to 1.02 s, no measurable leak; [docs/an231/routing.md](../an231/routing.md), "Slow CAB clocks"), and `--device pika-measured` now uses 250 Hz as the floor. The plateau fits in real time on that profile; 2 s homeostasis needs about 128 Hz, which is untested.
+- **Real-time slow dynamics.** At the datasheet's 1 kHz minimum clock, a single 8-bit ratio realises time constants up to 255 ms, so AARNN's dendritic plateau (350 ms) and homeostasis (2 s) could not be realised by one capacitor ratio in real time. *Update, 9 December 2026:* the 1 kHz figure is a guarantee at 25 C, not a limit of the switched-capacitor law. On the Pi.Ka a FilterBilinear section followed its model on CAB clocks down to 250 Hz (tau up to 1.02 s, no measurable leak; [docs/an231/routing.md](../an231/routing.md), "Slow CAB clocks"). The plateau fits in real time on that profile. 2 s homeostasis needs about 128 Hz. A later run on 9 December held the peak ratios at 125 Hz and 62.7 Hz (tau up to 4.07 s; "Slower CAB clocks"), and `--device pika-measured` now uses 62.7 Hz as the floor. At 62.7 Hz the chain's level fell 0.68 %. Read as a leak, that would make tau at Cout 1 about 17 % shorter there; this is derived, not timed.
 - **Multipliers and LUTs are scarce.** A chip has 4 multipliers or comparators and 1 LUT. Each NMDA gate or active-dendrite trigger realised as a LUT needs its own chip.
 - **Offsets dominate the soma.** Without auto-null, the 3 mV op-amp offset, scaled by the soma integrator's input coefficient, shifts rheobase. In the AMES attribution (section 6) this was the largest single source of biological error.
 

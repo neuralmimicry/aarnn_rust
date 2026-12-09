@@ -926,7 +926,10 @@ pub fn adjust_cap(v: f64) -> u8 {
 /// it reproduces the primary's codes (Cin, Cint, Cout) = (12, 185, 12).
 /// Measured on crowpi2 through [`bilinear_probe`]: magnitude ratios over
 /// Cint, Cin and Cout match this model (see there), at a 4 MHz CAB clock and
-/// on prescaled clocks of 51.3 kHz-250 Hz with tau from 5 ms to 1.02 s.
+/// on prescaled clocks of 51.3 kHz-62.7 Hz with tau from 5 ms to 4.07 s.
+/// On the slowest clock the chain's level fell 0.68 %, which a leak of about
+/// 0.2 units of Cout would explain (Inferred): tau at Cout 1 may then be up to
+/// about 17 % shorter than this model at 62.7 Hz.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BilinearFilter {
     pub cin: u8,
@@ -1817,6 +1820,9 @@ pub fn primary_stream(chips: &[ConfigImage]) -> Result<crate::config::ConfigStre
 /// Cint 255, matched the model with a mean error of 0.32 % (max 2.1 %), and
 /// those with tau 5-100 ms within 0.48 %
 /// (`tests/data/sweeps/bilinear_slow_fpaa0.csv`, docs/an231/routing.md).
+/// On 9 Dec it ran on 250 Hz, 125 Hz and 62.7 Hz clocks: 24 ratios, tau up
+/// to 4.07 s, mean error 0.21 % (max 0.51 %)
+/// (`tests/data/sweeps/bilinear_slower_fpaa0.csv`).
 pub fn bilinear_probe(
     base: &ConfigImage,
     filter: BilinearFilter,

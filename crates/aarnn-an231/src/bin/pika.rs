@@ -105,6 +105,11 @@ enum Command {
         /// pin, `pin:` followed by a 0/1 per sample) to look at a pattern.
         #[arg(long)]
         trace: Option<PathBuf>,
+        /// With a spaced burst: spin through every wait instead of sleeping
+        /// through the long ones (the sampler before 7 Dec 2026), to check
+        /// the sleeping sampler against. Holds a core for the whole burst.
+        #[arg(long)]
+        spin: bool,
     },
     /// Retune the sine oscillator in CAB `cab` of `chip` to `freq` Hz with
     /// live updates, measuring and correcting (closed loop). The CAB must
@@ -512,6 +517,7 @@ fn run(cli: Cli) -> Result<(), String> {
             expected_hz,
             periods,
             trace,
+            spin,
         } => {
             use aarnn_an231::pika::pins;
             let (interval_us, stored) = match expected_hz {
@@ -535,9 +541,12 @@ fn run(cli: Cli) -> Result<(), String> {
             }
             let board = aarnn_an231::pika::PikaBoard::open(1_000_000).map_err(|e| e.to_string())?;
             if let Some(us) = interval_us {
-                let (words, elapsed) = board
-                    .gpio
-                    .sample_spaced(stored, std::time::Duration::from_secs_f64(us * 1e-6));
+                let interval = std::time::Duration::from_secs_f64(us * 1e-6);
+                let (words, elapsed) = if spin {
+                    board.gpio.sample_spaced_busy(stored, interval)
+                } else {
+                    board.gpio.sample_spaced(stored, interval)
+                };
                 let pin_list: Vec<u8> = pins::IO5.iter().flat_map(|(p, n)| [*p, *n]).collect();
                 let est = aarnn_an231::measure::estimate(
                     &words,
@@ -546,8 +555,9 @@ fn run(cli: Cli) -> Result<(), String> {
                     debounce,
                 );
                 println!(
-                    "{stored} words {us} us apart in {:.3} ms",
-                    elapsed.as_secs_f64() * 1e3
+                    "{stored} words {us} us apart in {:.3} ms ({})",
+                    elapsed.as_secs_f64() * 1e3,
+                    if spin { "spinning" } else { "sleeping" }
                 );
                 if let Some(path) = &trace {
                     let mut text = format!("{} {}\n", elapsed.as_secs_f64(), words.len());
