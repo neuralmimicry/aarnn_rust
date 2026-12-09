@@ -2186,6 +2186,17 @@ mod tests {
         assert!((f.tau_s(fc) - rf * cf).abs() <= 0.5 / fc + 1e-12);
         // discrete pole = exp(-T/tau) to first order
         assert!((f.pole() - (-1.0 / (fc * f.tau_s(fc))).exp()).abs() < 1e-3);
+        // phase: none at DC, -45 degrees at the corner, -90 at Nyquist
+        assert!(f.phase(0.0, fc).abs() < 1e-12);
+        let p = f.phase(f.corner_hz(fc), fc);
+        assert!((p + std::f64::consts::FRAC_PI_4).abs() < 1e-6, "{p}");
+        let p = f.phase(0.5 * fc, fc);
+        assert!((p + std::f64::consts::FRAC_PI_2).abs() < 1e-6, "{p}");
+        // and it matches an analogue first-order lag at the warped frequency
+        let x = 2_000.0;
+        let warped = (PI * x / fc).tan() * 2.0 * fc;
+        let lag = -(warped / f.omega(fc)).atan();
+        assert!((f.phase(x, fc) - lag).abs() < 1e-9);
     }
 
     #[test]

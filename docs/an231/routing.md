@@ -684,6 +684,107 @@ status ready, the gateway reported the board usable, and chips 0-2 ran their rhy
 baseline at 07:07:30, after the CLI had been rebuilt on the Pi in the window); window 2 peaked
 at 56.4 C against 53.5 C. No throttling and no status-pin change at any of the 370 steps.
 
+## Timing the filter output (crowpi2, 9 Dec 2026)
+
+Goal: read a filter's output in time, not only its amplitude, with nothing but the Pi's IO5
+inputs (the equivalent-time readout of the next-experiments list).
+
+Probe (`muxP` in `examples/mux_probe.rs`): chip 0 over `4osc_comp`'s banks 00-02.
+- CAB3: a synthesised 40 kHz oscillator.
+- CAB4: FPAA1's GainBilinearComparator with FPAASonar's filter caps (Cin 12, Cint 185,
+  Cout 12; corner 40 kHz at 4 MHz). Its FilterBilinear reads CAB3 (B29 = 1C), and so does
+  its comparator (B6 = 08), on IO5N: the filter's input.
+- CAB1: Okika's Comparator on CAB4's second op-amp (A17 = 1D), threshold C1 (bank 03
+  byte 1) = 20, on IO5P: the filter's output.
+
+The chip was prescaled to a 1 kHz CAB clock (SYS1 250, Clock0 16, then set back explicitly to
+0/2). That put the oscillator at 9.51 Hz and the filter's corner at 10 Hz. Both pins were traced
+by the sleep-based spaced sampler (`pika measure --trace`, 400 samples a period). Each pin's
+high intervals, debounced over 3 samples, are in `filter_timing_fpaa0.csv`; the tests are in
+`tests/filter_timing.rs`.
+
+How the readout works:
+- A high interval's midpoint is the crest of the waveform at any threshold. So the delay
+  from IO5N's midpoint to the next IO5P midpoint is the filter's phase lag plus a fixed lag
+  of the path.
+- A threshold sweep reads the waveform itself. At a threshold L the output stays above L
+  for a half-width h either side of its crest, so a sine A cos(theta) + offset gives
+  L = offset + A cos(h). This is an equivalent-time readout: one level per burst, and a
+  comparator plus a GPIO line as the ADC.
+
+1. **Phase against Cint** (window 3). Cint (bank 09 byte 5) was set to 46, 92 and 255, each
+   healed to 185, with three bursts of 20 periods per value:
+
+   | Cint | tau at 1 kHz (model) | Lag, IO5N to IO5P | Shift from Cint 185 | `phase` shift |
+   | --- | --- | --- | --- | --- |
+   | 46 | 4.3 ms | 199.25 deg | -28.3 deg | -29.1 deg |
+   | 92 | 8.2 ms | 210.46 deg | -17.1 deg | -17.6 deg |
+   | 185 | 15.9 ms | 227.52 deg | 0 | 0 |
+   | 255 | 21.8 ms | 236.13 deg | +8.6 deg | +8.8 deg |
+
+   - Every burst stayed locked: the circular mean's resultant length was 1.000 over 18
+     periods. Repeats and heals agreed within 0.3 deg.
+   - `BilinearFilter::phase`, with no fitted parameter, matches the shifts within 0.8 deg (3 %).
+   - What remains is a constant 184.2 deg (rms 0.4 deg): an inversion plus 4.2 deg, about 1.2
+     CAB clock periods at 9.51 Hz. Inferred: the two comparators' paths differ by about a
+     clock.
+   - A tau 6 % shorter than the model's fits to 0.14 deg rms. That scale trades against the
+     constant, so these data cannot separate the two.
+2. **Threshold sweep** (window 4). C1 was set to 10, 20, 40, 60, 80, A0 and BD, with Cint at
+   185, each value healed to 20, one burst of 12 periods each.
+   - The half-width fell from 85.0 to 45.2 deg.
+   - C1 = -8.8 + 278.5 cos(h) fits every threshold within 0.57 % of the amplitude, at levels
+     from 0.09 to 0.71 of it. To that accuracy the filter's output is a sine.
+   - The line misses the origin by 3 % of the amplitude. Inferred: a comparator or output
+     offset.
+   - The crest's phase moved 1.3 deg over the sweep, later at higher thresholds (227.5 to
+     228.7 deg). Hypothesis: the comparator's delay grows as its overdrive falls.
+   - The base threshold read the same lag as in window 3.
+3. **Amplitude against Cint: not resolved.** Window 3's one low threshold (C1 = 20, duty
+   0.45-0.46) gives amplitude ratios against Cint 185 of 1.21, 1.19 and 0.88 for Cint 46, 92
+   and 255. `magnitude` gives 1.34, 1.24 and 0.84.
+   - Near a duty of 0.5 that reading is very sensitive to the offset in item 2: 5 C1 units
+     move it by 12 %, and the offset may move with Cint.
+   - A two-threshold read per Cint would hold two bytes away from the design at once, which
+     the one-byte rule did not allow.
+   - So the filter's amplitude relation on slow clocks stays open, as with the LUT path's
+     ratios on 7 Dec.
+4. **The oscillator.** The synthesised 40 kHz codes in CAB3 read 40.17 kHz at 4 MHz but 9.51
+   Hz at 1 kHz, 5.3 % slow. In window 2, Okika's 80 kHz codes in CAB3 ran 2.1 % slow at 1 kHz.
+   So CAB3 oscillators drift on slow clocks (Hardware; cause open). Items 1-2 use the measured
+   frequency, so the drift does not affect them.
+
+Confidence:
+- Hardware: the lag-against-Cint relation of `BilinearFilter::phase` near the corner on a
+  1 kHz clock, and the sine readout.
+- Inferred: the path constant and the offset.
+- Open: amplitude against Cint.
+
+What it gives AARNN:
+- The filter's time constant can be set and then checked in time on the Pi.Ka itself. Here
+  that was tau 4-22 ms with Cint 46-255 on a 1 kHz clock: a few to tens of milliseconds,
+  the range of synaptic current decays.
+- A comparator threshold sweep works as an equivalent-time ADC, at 0.6 % of the amplitude,
+  for any on-chip node a comparator can reach (from CAB1 or CAB4).
+- No circuit record was logged: no kernel is served better yet.
+
+Board windows:
+- **Window 3, 07:54:17-07:55:56 UTC.** It ended on the temperature guard after 14 bursts of
+  20 periods: 57.4 C against 52.5 C, before the Cint 255 heal read. The clock was set back
+  on exit with all status pins high.
+- **Window 4, 08:16:18-08:17:47 UTC.** It used shorter bursts with a cool-down after each, and
+  peaked at 56.0 C against 53.5 C.
+
+Restore, both times:
+- `pika heal` of the service's record with the production binary, then `pika serve`.
+- The record and `caps.json` matched the backups. Status was ready and the gateway reported
+  `board_usable 1`.
+- Chips 0-2 ran their rhythms again: 8.04, 7.99 and 7.94 Hz after window 3; 8.33, 8.00 and
+  7.96 Hz after window 4.
+- Each time, one service `measure` sent just after the restart hit the client's 30 s
+  timeout. A repeat answered (after window 3, chip 0 was checked by hand).
+- No throttling and no status-pin change at any of the 26 steps.
+
 ## What is still unknown
 
 - The meaning of the switch bytes inside a layout. New CAM combinations (SumFilter,
@@ -700,10 +801,10 @@ at 56.4 C against 53.5 C. No throttling and no status-pin change at any of the 3
   PeriodicWave, an oscillator, or a reference changed by reconfiguration), and its output
   must reach IO5 through a comparator (CAB1 or CAB4 shown, on either pin since 9 Dec; codes
   2 and 3 untried).
-- A timed readout of the filter output: since 9 Dec a comparator in CAB1 reads CAB4's
-  filter output (A17 = 1D, low threshold), but only its amplitude was checked, not the tau
-  of a LUT spike or step; why the LUT path's Cint/Cout ratios deviate from the model (up to
-  17 % on slow clocks).
+- The filter's amplitude against Cint on slow clocks. Its phase follows the model (9 Dec,
+  windows 3-4). Its amplitude read at one threshold does not (-9 to +4 %), and the LUT
+  path's Cint/Cout ratios deviated up to 17 % on 7 Dec. The response to a LUT step or spike
+  has not been timed yet.
 - Why a live byte-by-byte build of the probe stayed silent where the same bytes as a
   primary work.
 - The FilterBilinear frequency response at a fixed slow clock: the probe's oscillator and
@@ -720,10 +821,13 @@ at 56.4 C against 53.5 C. No throttling and no status-pin change at any of the 3
    into the temperature guard.
 2. **A spike input.** Found: the LUT reaches the filter (FPAA1's B29 = 1A; the comparator
    reads the chain's end through B6 = 08), and a comparator in CAB1 reads CAB4's filter output
-   directly (A17 = 1D, 9 Dec). Open: timing the filter output of a LUT step or spike with that
-   comparator (an equivalent-time readout: sweep its threshold, log crossing times with
-   `pika measure --trace`), a model of the LUT path (why its ratios deviate), and a spike
-   train written as LUT data and tracked against the Runner's synaptic kernel.
+   directly (A17 = 1D, 9 Dec). The equivalent-time readout works on a sine (9 Dec, windows
+   3-4: phase within 0.8 deg of the model, waveform within 0.6 % of its amplitude). Open:
+   - a LUT step or spike through the filter, read the same way;
+   - amplitude against Cint with two thresholds per Cint (two bytes off the design at once,
+     so it needs the owner's approval);
+   - a model of the LUT path (why its ratios deviate);
+   - a spike train written as LUT data and tracked against the Runner's synaptic kernel.
 3. **Two measured oscillators per chip.** Done on hardware (9 Dec, above). Open: the
    service, pool and lease support for IO5N slots, and a primary for the production board
    built with `two_oscillator_chip`.

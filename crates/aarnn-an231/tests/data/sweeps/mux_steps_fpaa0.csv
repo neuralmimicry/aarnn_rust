@@ -369,3 +369,29 @@ utc,window,step,temp_c,base_temp_c,throttled,pins_ok
 07:33:08,2,poke bank 7 byte 3 = 0x3C,54.5,53.5,0x0,true
 07:33:12,2,poke bank 0 byte 7 = 2 --clk --experimental,55.0,53.5,0x0,true
 07:33:12,2,poke bank 0 byte 9 = 0 --clk --experimental,56.4,53.5,0x0,true
+07:54:21,3,program muxP.ahf,52.5,52.5,0x0,true
+07:54:23,3,poke bank 0 byte 9 = 250 --clk --experimental,53.5,52.5,0x0,true
+07:54:23,3,poke bank 0 byte 7 = 16 --clk --experimental,53.5,52.5,0x0,true
+07:54:33,3,poke bank 9 byte 5 = 0x2E,55.5,52.5,0x0,true
+07:54:42,3,poke bank 9 byte 5 = 0xB9,56.4,52.5,0x0,true
+07:54:47,3,poke bank 9 byte 5 = 0x5C,56.0,52.5,0x0,true
+07:54:56,3,poke bank 9 byte 5 = 0xB9,56.4,52.5,0x0,true
+07:55:01,3,poke bank 9 byte 5 = 0xFF,56.0,52.5,0x0,true
+07:55:11,3,poke bank 9 byte 5 = 0xB9,57.4,52.5,0x0,true
+08:16:21,4,program muxP.ahf,52.5,53.5,0x0,true
+08:16:23,4,poke bank 0 byte 9 = 250 --clk --experimental,53.0,53.5,0x0,true
+08:16:23,4,poke bank 0 byte 7 = 16 --clk --experimental,53.5,53.5,0x0,true
+08:16:27,4,poke bank 3 byte 1 = 0x10,54.5,53.5,0x0,true
+08:16:29,4,poke bank 3 byte 1 = 0x20,53.5,53.5,0x0,true
+08:16:29,4,poke bank 3 byte 1 = 0x40,54.5,53.5,0x0,true
+08:16:32,4,poke bank 3 byte 1 = 0x20,55.0,53.5,0x0,true
+08:16:32,4,poke bank 3 byte 1 = 0x60,54.5,53.5,0x0,true
+08:16:34,4,poke bank 3 byte 1 = 0x20,54.5,53.5,0x0,true
+08:16:34,4,poke bank 3 byte 1 = 0x80,54.5,53.5,0x0,true
+08:16:36,4,poke bank 3 byte 1 = 0x20,55.0,53.5,0x0,true
+08:16:36,4,poke bank 3 byte 1 = 0xA0,55.0,53.5,0x0,true
+08:16:39,4,poke bank 3 byte 1 = 0x20,55.0,53.5,0x0,true
+08:16:39,4,poke bank 3 byte 1 = 0xBD,55.5,53.5,0x0,true
+08:16:41,4,poke bank 3 byte 1 = 0x20,55.0,53.5,0x0,true
+08:16:42,4,poke bank 0 byte 7 = 2 --clk --experimental,56.0,53.5,0x0,true
+08:16:42,4,poke bank 0 byte 9 = 0 --clk --experimental,56.0,53.5,0x0,true

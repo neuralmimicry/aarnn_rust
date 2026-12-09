@@ -238,8 +238,9 @@ fn two_oscillators_are_measured_at_once_on_one_chip() {
 fn the_board_windows_stayed_inside_the_safety_limits() {
     // Every logged step of the 9 Dec windows (programs, one-byte pokes and
     // capacitor-only updates of chip 0) kept CFGFLG_B, ACTIVATE and ERR_B
-    // high with no throttling. Window 1 stopped at the first reading more
-    // than 4 C over its baseline (the guard), and nothing was written after.
+    // high with no throttling. Windows 1 and 3 stopped at the first reading
+    // more than 4 C over their baseline (the guard). After that only the
+    // clock was set back, and that was in window 3.
     let rows = csv_rows("mux_steps_fpaa0.csv");
     assert!(rows.len() > 240);
     for (i, r) in rows.iter().enumerate() {
