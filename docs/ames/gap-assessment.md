@@ -100,9 +100,34 @@ The bio and func columns are the worst normalised error; 1.0 is the limit:
 - **The clock planner now costs some accuracy.** It gives each integrator the
   slowest admissible clock. With the lower floor, the 200 ms threshold
   adaptation also runs slower, and its error rises from 0.023 to 0.052. The
-  genome's oversampling gene can trade this back. Whether a search does so is
-  open: the first-experiment searches were not re-run, and they were bound by
-  I/O cells, not clocks.
+  genome's oversampling gene can trade this back.
+
+The full first experiment was then re-run on the measured device
+(`ames experiment first --device pika-measured`, 1430 s, SIMULATED; the searches
+use the same seeds and budgets as the datasheet run). Earlier the experiment
+ignored `--device` and always used the datasheet profile; this branch fixes that.
+
+| Variant (held-out) | Datasheet: Gamma mean / min | Measured: Gamma mean / min | Datasheet: time scale | Measured: time scale | Measured: biological failures |
+| --- | --- | --- | --- | --- | --- |
+| (b) all analogue, 28 chips | 0.77 / 0.72 | 0.79 / 0.76 | 1 | 1 | coincidence 1.22x, adaptation 1.30x (datasheet: coincidence 1.38x, rate 1.21x, adaptation 1.26x) |
+| (c) hybrid, 4 chips + FPGA | 0.80 / 0.76 | 0.80 / 0.76 | 1 | 1 | unchanged |
+| (d-bio) search, 4-chip budget | 0.33 / 0.23 | 0.33 / 0.16 | 0.76 | 1.00 | coincidence 4.23x, dendritic integration 4.67x, perturbation 3.74x, and 3 more |
+| (d-func) search, 4-chip budget | 0.11 / 0.08 | 0.31 / 0.16 | 0.011 | 0.056 | functional verdict still fails |
+| (d-bio-64) search, 64-chip budget | 0.28 / 0.16 | 0.41 / 0.38 | 0.72 | 1.00 | coincidence 3.09x, dendritic integration 7.45x, perturbation 3.64x, and 3 more |
+
+- **The all-analogue neuron moves closer to biological fidelity.** Its rate
+  error is now inside tolerance. Spike coincidence (1.22x) and adaptation
+  (1.30x) are the two remaining failures. Its functional verdict passes.
+- **The reduced biological circuits now run in real time.** With the 250 Hz
+  floor, both biological searches settled on time scale 1.0 instead of 0.72-0.76.
+- **The searches still find nothing feasible.** No point in the last
+  generation of any search met the I/O budget and an acceptance constraint
+  (best biological 3.43-3.55, best functional 1.58-1.65). The 64-chip
+  biological search improved from Gamma 0.28 to 0.41, and the functional
+  search from 0.11 to 0.31, but both still fail. I/O cells, not clocks, bind the reduced structures.
+- **Verified capacity does not change.** The biologically faithful capacity of
+  one AN231E04 for this neuron is still zero (simulated). The hybrid remains
+  an infeasible upper bound of 0.25 neurons per chip.
 
 ## 1. Headline findings
 
