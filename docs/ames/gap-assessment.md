@@ -68,6 +68,67 @@ The findings below describe 4 December. Since then (`crates/aarnn-an231`,
     stalled update frames on prescaled clocks, which the service now heals around.
     Both are recorded as Measured facts (`ames --device pika-measured device`).
 
+## Update, 9 December 2026: measured filters and the slow-clock floor
+
+The `pika-measured` profile now carries what the routing probes measured on
+crowpi2 on 5 and 7 December ([docs/an231/routing.md](../an231/routing.md)):
+
+- the FilterBilinear low-pass law (gain Cin/Cout, tau (2 Cint + Cout) / (2 Cout f));
+- the OscillatorTriSqr integrator law (44 points, 0.33 % mean);
+- the host-written LUT reaching a filter (gain within 0.9 %);
+- a **CAB clock floor of 250 Hz instead of the datasheet's 1 kHz**. The filter
+  followed its model down to 250 Hz with tau up to 1.02 s, and no leak showed.
+
+Effect on the first experiment's structures (held-out split, mismatch seed 1,
+`ames evaluate --budget full --heldout --variant b|c --device ...`, SIMULATED).
+The bio and func columns are the worst normalised error; 1.0 is the limit:
+
+| Structure, device | Clock violations | bio | func | Gamma mean / min | Rate | F-I | Adaptation | Dendritic integration | PRC |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| (b) datasheet (1 kHz floor) | 12 plateau stages + 24 clamped coefficients | 3.39 | 1.12 | 0.71 / 0.55 | 0.067 | 0.089 | 0.023 | 0.180 | 0.339 |
+| (b) pika-measured (250 Hz floor) | none | 3.53 | 1.11 | 0.66 / 0.56 | 0.030 | 0.018 | 0.052 | 0.179 | 0.353 |
+| (c) either profile | none | 5.31 | 0.28 | 0.90 / 0.89 | 0.053 | 0.126 | 0.049 | 0.378 | 0.531 |
+
+- **The dendritic plateau now fits in real time.** The 350 ms stage gets a clock
+  of about 490 Hz instead of being clamped to 1 kHz with out-of-range
+  coefficients. The firing-rate response improves: F-I error falls from 0.089
+  to 0.018 and rate error from 0.067 to 0.030.
+- **No verdict changes.** The all-analogue neuron still fails biological
+  fidelity: spike coincidence is at 2.2x tolerance, the perturbation response at
+  3.5x and dendritic integration at 1.2x. Its functional verdict stays at the
+  limit. The hybrid's slow stages run on the FPGA, so it is unaffected.
+- **The clock planner now costs some accuracy.** It gives each integrator the
+  slowest admissible clock. With the lower floor, the 200 ms threshold
+  adaptation also runs slower, and its error rises from 0.023 to 0.052. The
+  genome's oversampling gene can trade this back.
+
+The full first experiment was then re-run on the measured device
+(`ames experiment first --device pika-measured`, 1430 s, SIMULATED; the searches
+use the same seeds and budgets as the datasheet run). Earlier the experiment
+ignored `--device` and always used the datasheet profile; this branch fixes that.
+
+| Variant (held-out) | Datasheet: Gamma mean / min | Measured: Gamma mean / min | Datasheet: time scale | Measured: time scale | Measured: biological failures |
+| --- | --- | --- | --- | --- | --- |
+| (b) all analogue, 28 chips | 0.77 / 0.72 | 0.79 / 0.76 | 1 | 1 | coincidence 1.22x, adaptation 1.30x (datasheet: coincidence 1.38x, rate 1.21x, adaptation 1.26x) |
+| (c) hybrid, 4 chips + FPGA | 0.80 / 0.76 | 0.80 / 0.76 | 1 | 1 | unchanged |
+| (d-bio) search, 4-chip budget | 0.33 / 0.23 | 0.33 / 0.16 | 0.76 | 1.00 | coincidence 4.23x, dendritic integration 4.67x, perturbation 3.74x, and 3 more |
+| (d-func) search, 4-chip budget | 0.11 / 0.08 | 0.31 / 0.16 | 0.011 | 0.056 | functional verdict still fails |
+| (d-bio-64) search, 64-chip budget | 0.28 / 0.16 | 0.41 / 0.38 | 0.72 | 1.00 | coincidence 3.09x, dendritic integration 7.45x, perturbation 3.64x, and 3 more |
+
+- **The all-analogue neuron moves closer to biological fidelity.** Its rate
+  error is now inside tolerance. Spike coincidence (1.22x) and adaptation
+  (1.30x) are the two remaining failures. Its functional verdict passes.
+- **The reduced biological circuits now run in real time.** With the 250 Hz
+  floor, both biological searches settled on time scale 1.0 instead of 0.72-0.76.
+- **The searches still find nothing feasible.** No point in the last
+  generation of any search met the I/O budget and an acceptance constraint
+  (best biological 3.43-3.55, best functional 1.58-1.65). The 64-chip
+  biological search improved from Gamma 0.28 to 0.41, and the functional
+  search from 0.11 to 0.31, but both still fail. I/O cells, not clocks, bind the reduced structures.
+- **Verified capacity does not change.** The biologically faithful capacity of
+  one AN231E04 for this neuron is still zero (simulated). The hybrid remains
+  an infeasible upper bound of 0.25 neurons per chip.
+
 ## 1. Headline findings
 
 1. **Before this PR, aarnn_rust had no FPAA execution path.**
@@ -149,7 +210,7 @@ The same table ships in code as `An231e04::facts()` (`ames device`).
 
 What this means for AARNN:
 
-- **Real-time slow dynamics.** At the 1 kHz minimum clock, a single 8-bit ratio realises time constants up to 255 ms. AARNN's dendritic plateau (350 ms) and homeostasis (2 s) cannot be realised by one capacitor ratio in real time. They need acceleration, a digital block or a multi-stage network.
+- **Real-time slow dynamics.** At the datasheet's 1 kHz minimum clock, a single 8-bit ratio realises time constants up to 255 ms, so AARNN's dendritic plateau (350 ms) and homeostasis (2 s) could not be realised by one capacitor ratio in real time. *Update, 9 December 2026:* the 1 kHz figure is a guarantee at 25 C, not a limit of the switched-capacitor law. On the Pi.Ka a FilterBilinear section followed its model on CAB clocks down to 250 Hz (tau up to 1.02 s, no measurable leak; [docs/an231/routing.md](../an231/routing.md), "Slow CAB clocks"), and `--device pika-measured` now uses 250 Hz as the floor. The plateau fits in real time on that profile; 2 s homeostasis needs about 128 Hz, which is untested.
 - **Multipliers and LUTs are scarce.** A chip has 4 multipliers or comparators and 1 LUT. Each NMDA gate or active-dendrite trigger realised as a LUT needs its own chip.
 - **Offsets dominate the soma.** Without auto-null, the 3 mV op-amp offset, scaled by the soma integrator's input coefficient, shifts rheobase. In the AMES attribution (section 6) this was the largest single source of biological error.
 

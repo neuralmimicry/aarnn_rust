@@ -38,7 +38,7 @@ use crate::circuit_simulator::{CircuitSimConfig, simulate as circuit_sim};
 use crate::electrophysiology_model::{SimConfig, Trace, simulate as ref_sim};
 use crate::error::{AmesError, Result};
 use crate::fidelity_evaluator::{AcceptanceThresholds, EvalContext, FidelityReport, evaluate};
-use crate::fpaa_resource_model::{An231e04, Fact, FpaaDevice};
+use crate::fpaa_resource_model::{An231e04, DeviceModel, Fact, FpaaDevice};
 use crate::gnat_analysis::{self, CandidateVerdict, GnatAnalysis, GnatConfig};
 use crate::hardware_compiler::{An231e04Backend, HardwareBackend, SupportLevel};
 use crate::morphology_extractor::ProceduralLayout;
@@ -78,6 +78,11 @@ pub struct ExperimentConfig {
     /// budget: how many chips does a faithful implementation need?
     pub unbounded_chips: Option<u32>,
     pub command: Vec<String>,
+    /// Use the AN231E04 as measured on the Pi.Ka (`An231e04::pika_measured`)
+    /// instead of the datasheet figures, for every variant, search and
+    /// verdict.
+    #[serde(default)]
+    pub pika_measured_device: bool,
 }
 
 impl ExperimentConfig {
@@ -97,6 +102,16 @@ impl ExperimentConfig {
             functional_search: true,
             unbounded_chips: None,
             command: Vec::new(),
+            pika_measured_device: false,
+        }
+    }
+
+    /// The device every variant is generated, simulated and costed on.
+    pub fn device(&self) -> An231e04 {
+        if self.pika_measured_device {
+            An231e04::pika_measured()
+        } else {
+            An231e04::default()
         }
     }
 }
@@ -480,16 +495,12 @@ fn select(archive: &[Individual], pass: impl Fn(&Evaluation) -> bool) -> Option<
         })
 }
 
-fn capacity_line(v: &VariantResult, n_comp: usize) -> Option<CapacityLine> {
+fn capacity_line(v: &VariantResult, n_comp: usize, model: &DeviceModel) -> Option<CapacityLine> {
     let est = v.resources.as_ref()?;
     // Reference compartments the validated circuit stands for (+ soma).
     let represented = n_comp as f64 + 1.0;
     let (neurons, comps) = if est.chips == 1 {
-        let inst = f64::from(
-            instances_per_chip(est, &An231e04::default().model)
-                .unwrap_or(1)
-                .max(1),
-        );
+        let inst = f64::from(instances_per_chip(est, model).unwrap_or(1).max(1));
         (inst, represented * inst)
     } else {
         let c = f64::from(est.chips.max(1));
@@ -549,7 +560,7 @@ pub fn run(
     let fine = SimConfig::reference();
     let train_ref = traces_ref(&reference, &train, &fine)?;
     let heldout_ref = traces_ref(&reference, &heldout, &fine)?;
-    let device = An231e04::default();
+    let device = cfg.device();
     let energy = EnergyModel::default();
     let opts = GeneratorOptions::default();
     let registry = match &cfg.registry {
@@ -694,7 +705,13 @@ pub fn run(
         oc.threads = cfg.threads;
         oc.constraint = mode;
         oc.checkpoint_dir = Some(cfg.out_dir.join(format!("search-{tag}")));
-        let context = format!("{}:{}:{}", reference.id, train.hash, chips);
+        let mut context = format!("{}:{}:{}", reference.id, train.hash, chips);
+        // A datasheet search's checkpoint must not be resumed on the measured
+        // device (and vice versa); the datasheet identity is unchanged so its
+        // existing checkpoints still resume.
+        if cfg.pika_measured_device {
+            context.push_str(":pika-measured");
+        }
         let res = optimisation_engine::run(
             &oc,
             &context,
@@ -805,7 +822,7 @@ pub fn run(
                     .map(|e| (e.chips, e.energy_j_per_bio_s));
                 ka.partial_cmp(&kb).unwrap_or(std::cmp::Ordering::Equal)
             })
-            .and_then(|v| capacity_line(v, n_comp))
+            .and_then(|v| capacity_line(v, n_comp, device.model()))
     };
     // Capacity counts only implementations that fit the hardware budget
     // (resources, I/O cells, clocks) AND passed the class's held-out

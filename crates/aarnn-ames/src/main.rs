@@ -594,6 +594,7 @@ fn run(cli: Cli) -> Result<()> {
                 cfg.neuron = r.neuron.clone();
                 cfg.functional_search = !bio_only;
                 cfg.command = std::env::args().collect();
+                cfg.pika_measured_device = matches!(cli.device, DeviceProfile::PikaMeasured);
                 if let Budget::Full = budget {
                     cfg.population = 32;
                     cfg.generations = 24;

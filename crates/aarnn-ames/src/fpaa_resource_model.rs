@@ -241,6 +241,10 @@ impl Default for An231e04 {
     }
 }
 
+/// Slowest CAB clock at which the switched-capacitor model was measured to
+/// hold on the Pi.Ka (crowpi2, 7 Dec 2026).
+pub const PIKA_MEASURED_CAB_CLOCK_MIN_HZ: f64 = 250.0;
+
 impl An231e04 {
     /// The AN231E04 as reached from a Raspberry Pi through an Okika Pi.Ka,
     /// with the reconfiguration costs measured on crowpi2 on 5 Dec 2026
@@ -255,11 +259,20 @@ impl An231e04 {
     ///   chips on the board (shared RESET_B and ACTIVATE): at least 1 ms of
     ///   reset, the stream (445 bytes for four chips: 0.94 ms at 4 MHz),
     ///   and ACTIVATE within 10 ms. 12 ms is used as the measured bound.
+    /// - slowest CAB clock: the datasheet's 1 kHz minimum is a guarantee at
+    ///   25 C, not a limit of the switched-capacitor law. On crowpi2 on
+    ///   7 Dec 2026 a FilterBilinear section followed its model on
+    ///   prescaled CAB clocks of 51.3 kHz down to 250 Hz (35 comparisons,
+    ///   mean 0.32 %, tau 5 ms-1.02 s; docs/an231/routing.md, "Slow CAB
+    ///   clocks"), with no leak visible above about 0.13 capacitor units per
+    ///   clock period at 250 Hz. So 250 Hz is the measured floor; slower
+    ///   clocks are untested.
     pub fn pika_measured() -> Self {
         let mut d = Self::default();
         d.model.name = "Anadigm/Okika AN231E04 on an Okika Pi.Ka (measured host path)".into();
         d.model.reconfig_param_s = 25.0e-6;
         d.model.reconfig_full_s = 12.0e-3;
+        d.model.cab_clock_min_hz = PIKA_MEASURED_CAB_CLOCK_MIN_HZ;
         d.pika_measured = true;
         d
     }
@@ -529,6 +542,7 @@ impl FpaaDevice for An231e04 {
         ];
         if self.pika_measured {
             const SRC: &str = "measured on crowpi2 5 Dec 2026, crates/aarnn-an231 (pika latency/program/osc); docs/an231";
+            const ROUTING_SRC: &str = "measured on crowpi2 5 and 7 Dec 2026 through the routing probes (crates/aarnn-an231 routing::bilinear_probe, lut_filter_probe; tests/data/sweeps); docs/an231/routing.md";
             const RHYTHM_SRC: &str = "measured on crowpi2 5 Dec 2026, `ames experiment rhythm` through pika serve (band/rhythm/calibrate); docs/ames/gap-assessment.md";
             facts.extend([
                 fact(
@@ -585,6 +599,30 @@ impl FpaaDevice for An231e04 {
                     "0.14-0.21 % s.d. per ~6-period GPIO measurement (0.4 % range); closed-loop targets tighter than this cannot be verified",
                     Measured,
                     RHYTHM_SRC,
+                ),
+                fact(
+                    "CAB clock (measured floor)",
+                    "250 Hz: the FilterBilinear model held on prescaled CAB clocks of 51.3 kHz, 10 kHz, 2.5 kHz, 1 kHz and 250 Hz (35 comparisons, mean 0.32 %, max 2.09 %); the reference level moved 0.6 % between 51.3 kHz and 250 Hz, bounding a leak at about 0.13 capacitor units per clock period at 250 Hz; below 250 Hz untested",
+                    Measured,
+                    ROUTING_SRC,
+                ),
+                fact(
+                    "switched-capacitor low pass (FilterBilinear CAM)",
+                    "gain Cin/Cout, tau = (2 Cint + Cout) / (2 Cout f_clk): at 4 MHz 16 ratios mean 1.5 % (40 and 120 kHz within 1.1 %); on slow clocks tau 5-100 ms within 0.48 % (14 comparisons), up to 1.02 s at 250 Hz",
+                    Measured,
+                    ROUTING_SRC,
+                ),
+                fact(
+                    "switched-capacitor integrator (OscillatorTriSqr CAM)",
+                    "period 1.50 (C4 + C5)(1/C6 + 1/C7) / f_clk + 1.96 / f_clk, duty (1/C7)/(1/C6 + 1/C7): 44 sweep points, period mean 0.33 %, max 1.2 %, duty within 0.003",
+                    Measured,
+                    ROUTING_SRC,
+                ),
+                fact(
+                    "host-written input (PeriodicWave LUT into FilterBilinear)",
+                    "a 256-sample LUT written as configuration data reaches the filter (FPAASonar FPAA1, B6 = 08): gain within 0.9 % at 4 MHz; Cint/Cout ratios deviate up to 6.9 % at 4 MHz and 17 % on slow clocks; the filter output itself is read only through band passes or a comparator",
+                    Measured,
+                    ROUTING_SRC,
                 ),
                 fact(
                     "update stall (open issue)",
@@ -858,6 +896,8 @@ mod tests {
             .filter(|f| f.status == FactStatus::Measured)
             .count();
         assert!(measured >= 4, "{measured} measured facts");
+        assert_eq!(d.model.cab_clock_min_hz, PIKA_MEASURED_CAB_CLOCK_MIN_HZ);
+        assert_eq!(An231e04::default().model.cab_clock_min_hz, 1.0e3);
         assert!(
             An231e04::default()
                 .facts()
