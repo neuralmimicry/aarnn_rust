@@ -30,6 +30,7 @@ pub mod hardware_compiler;
 pub mod hardware_in_loop;
 pub mod kernel_active_dendrite;
 pub mod kernel_adaptive_threshold;
+pub mod kernel_nmda_gate;
 pub mod kernel_stp;
 pub mod kernel_synaptic_filter;
 pub mod morphology_extractor;

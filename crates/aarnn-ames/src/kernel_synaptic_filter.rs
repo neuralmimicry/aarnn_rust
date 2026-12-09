@@ -1516,12 +1516,12 @@ impl SfMetrics {
 /// Steps before an event whose mean is its baseline: tens of
 /// milliseconds, as a patch-clamp baseline is taken, so a readout that
 /// toggles between converter codes at rest does not bias the charge.
-const PRE_STEPS: usize = 50;
+pub(crate) const PRE_STEPS: usize = 50;
 
 /// The resting level of a kernel stimulus: the mean over every pre-event
 /// window, so one well-estimated baseline serves all its events (a
 /// per-event baseline's error is multiplied by the window length).
-fn rest_level(x: &[f64], events: &[usize]) -> f64 {
+pub(crate) fn rest_level(x: &[f64], events: &[usize]) -> f64 {
     let (mut sum, mut n) = (0.0, 0usize);
     for &e in events {
         let lo = e.saturating_sub(PRE_STEPS);
@@ -1533,7 +1533,12 @@ fn rest_level(x: &[f64], events: &[usize]) -> f64 {
 
 /// Event-averaged kernel relative to the stimulus's resting level, as a
 /// postsynaptic current is measured.
-fn mean_kernel(x: &[f64], events: &[usize], w: usize, pick: impl Fn(usize) -> bool) -> Vec<f64> {
+pub(crate) fn mean_kernel(
+    x: &[f64],
+    events: &[usize],
+    w: usize,
+    pick: impl Fn(usize) -> bool,
+) -> Vec<f64> {
     let mut k = vec![0.0; w];
     let mut c = 0usize;
     let base = rest_level(x, events);
