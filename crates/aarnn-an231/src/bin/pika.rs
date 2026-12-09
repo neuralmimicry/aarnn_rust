@@ -46,6 +46,10 @@ enum Command {
         #[arg(long, default_value_t = 0)]
         target_chip: usize,
     },
+    /// The measured slots (which oscillator CAB each chip's IO5P and IO5N
+    /// carry) of a design file, or of the state file's record when no file
+    /// is given. No hardware.
+    Slots { file: Option<PathBuf> },
     /// Read CFGFLG_B / ACTIVATE / ERR_B / RESET_B.
     #[cfg(all(feature = "pika", target_os = "linux"))]
     Status,
@@ -205,8 +209,8 @@ enum Command {
         spi_hz: u32,
     },
     /// Step one CAB byte of one chip through a range with live updates,
-    /// measure that chip's IO5P after each step, then restore it. Only CAB
-    /// banks (03-0A) and codes 1-255 are allowed.
+    /// measure that chip's IO5P (or `--pin n`) after each step, then restore
+    /// it. Only CAB banks (03-0A) and codes 1-255 are allowed.
     #[cfg(all(feature = "pika", target_os = "linux"))]
     Sweep {
         #[arg(long)]
@@ -223,6 +227,9 @@ enum Command {
         step: u8,
         #[arg(long, default_value_t = 20)]
         settle_ms: u64,
+        /// The IO5 pin to measure (p or n).
+        #[arg(long, default_value = "p")]
+        pin: aarnn_an231::routing::Io5Pin,
         #[arg(long, default_value_t = 4_000_000)]
         spi_hz: u32,
     },
@@ -417,6 +424,34 @@ fn run(cli: Cli) -> Result<(), String> {
                     state.primary_bytes(),
                     hex(&plan.stream)
                 ),
+            }
+        }
+        Command::Slots { file } => {
+            let state = match &file {
+                Some(f) => {
+                    let (stream, raw) = load(f)?;
+                    BoardState::from_primary(&stream, &raw).map_err(|e| e.to_string())?
+                }
+                None => BoardState::load(&state_file)
+                    .map_err(|e| format!("{}: {e}", state_file.display()))?,
+            };
+            for chip in 0..state.chips.len() {
+                let routes = state.routes(chip);
+                if routes.is_empty() {
+                    println!("chip {chip}: no comparator routes (IO5P reads CAB1, as before)");
+                }
+                for r in routes {
+                    println!(
+                        "chip {chip}: {} = oscillator CAB{} through comparator {}{}",
+                        r.pin,
+                        r.path.oscillator_cab,
+                        r.path.comparator_cab,
+                        r.path
+                            .relay_cab
+                            .map(|c| format!(" (band pass in CAB{c})"))
+                            .unwrap_or_default()
+                    );
+                }
             }
         }
         #[cfg(all(feature = "pika", target_os = "linux"))]
@@ -793,9 +828,9 @@ fn run(cli: Cli) -> Result<(), String> {
             to,
             step,
             settle_ms,
+            pin: io5_pin,
             spi_hz,
         } => {
-            use aarnn_an231::pika::pins;
             if !(0x03..=0x0A).contains(&bank) || byte >= 32 || from == 0 || step == 0 {
                 return Err("sweeps are limited to CAB banks 03-0A, bytes 0-31, codes >= 1".into());
             }
@@ -806,7 +841,7 @@ fn run(cli: Cli) -> Result<(), String> {
                     "chip {chip} bank {bank:02X} byte {byte} is not part of its configuration"
                 ));
             };
-            let pin = pins::IO5.get(chip).ok_or("chip out of range")?.0;
+            let pin = aarnn_an231::control::io5_line(chip, io5_pin).map_err(|e| e.to_string())?;
             let apply = |value: u8, state: &mut BoardState| -> Result<(), String> {
                 let mut target = state.image(chip).map_err(|e| e.to_string())?;
                 target.set(bank, byte, value).map_err(|e| e.to_string())?;

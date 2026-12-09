@@ -1258,7 +1258,7 @@ impl Orchestrator {
         self.board
             .prepare(slot, self.cfg.fpaa_band_hz.0, self.cfg.fpaa_band_hz.1)?;
         let applied = self.board.set_rhythm(slot, hz)?;
-        let m = self.board.measure(slot.chip, hz)?;
+        let m = self.board.measure(slot, hz)?;
         self.slots.chip_ok(slot.chip);
         Ok((
             RhythmSource::Fpaa {
@@ -1511,7 +1511,10 @@ impl Orchestrator {
         if let Some(c) = self.layers.get_mut(&layer) {
             c.last_measure_tick = self.now;
         }
-        let m = match self.board.measure(chip, active.requested_hz) {
+        let m = match self
+            .board
+            .measure(FpaaSlot { chip, cab }, active.requested_hz)
+        {
             Ok(m) => m,
             Err(e) => {
                 self.fail_chip(chip);

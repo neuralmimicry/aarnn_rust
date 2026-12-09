@@ -435,7 +435,7 @@ mod tests {
             fn set_rhythm(&mut self, _: FpaaSlot, _: f64) -> Result<RhythmApplied, BoardError> {
                 Err(BoardError::Unreachable("slow".into()))
             }
-            fn measure(&mut self, _: usize, _: f64) -> Result<Measurement, BoardError> {
+            fn measure(&mut self, _: FpaaSlot, _: f64) -> Result<Measurement, BoardError> {
                 Err(BoardError::Unreachable("slow".into()))
             }
             fn describe(&self) -> String {
@@ -534,7 +534,7 @@ mod tests {
                     config: None,
                 })
             }
-            fn measure(&mut self, _: usize, hz: f64) -> Result<Measurement, BoardError> {
+            fn measure(&mut self, _: FpaaSlot, hz: f64) -> Result<Measurement, BoardError> {
                 Ok(Measurement {
                     hz,
                     uncertainty_hz: 0.0,

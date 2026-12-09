@@ -1427,11 +1427,82 @@ pub struct MeasurePath {
     pub selector: u8,
 }
 
-/// The two IO5 pins of a chip (the Pi.Ka reads both).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+/// The two IO5 pins of a chip (the Pi.Ka reads both). Serialised as `"P"` /
+/// `"N"`; `"p"`, `"n"`, `"io5p"`, `"io5n"` (any case) are accepted.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize, Default,
+)]
 pub enum Io5Pin {
+    #[default]
+    #[serde(alias = "p", alias = "io5p", alias = "IO5P")]
     P,
+    #[serde(alias = "n", alias = "io5n", alias = "IO5N")]
     N,
+}
+
+impl Io5Pin {
+    pub const BOTH: [Io5Pin; 2] = [Io5Pin::P, Io5Pin::N];
+
+    /// 0 for IO5P, 1 for IO5N: the position in a chip's (IO5P, IO5N) GPIO
+    /// pair (`pika::pins::IO5`).
+    pub fn index(self) -> usize {
+        match self {
+            Self::P => 0,
+            Self::N => 1,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::P => "IO5P",
+            Self::N => "IO5N",
+        }
+    }
+}
+
+impl std::fmt::Display for Io5Pin {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.name())
+    }
+}
+
+impl std::str::FromStr for Io5Pin {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "p" | "io5p" => Ok(Self::P),
+            "n" | "io5n" => Ok(Self::N),
+            other => Err(format!("IO5 pin: p or n, not {other:?}")),
+        }
+    }
+}
+
+/// One measured oscillator of a chip: the pin that carries it and the path
+/// to that pin. `pika serve`'s record keeps these per chip
+/// (`manager::ChipState::routes`), so a measurement of a CAB reads the pin
+/// its oscillator is routed to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PinRoute {
+    pub pin: Io5Pin,
+    #[serde(flatten)]
+    pub path: MeasurePath,
+}
+
+/// The measured paths a chip image routes to its IO5 pins
+/// ([`ChipComposition::routed_paths`] of [`ChipComposition::from_image`]):
+/// empty for a design whose IO5 is an analogue output (Okika `4osc`, where
+/// both pins carry CAB1's sine) or whose comparators read no known
+/// oscillator path.
+pub fn pin_routes(image: &ConfigImage) -> Vec<PinRoute> {
+    match ChipComposition::from_image(image) {
+        Ok(chip) => chip
+            .routed_paths()
+            .into_iter()
+            .map(|(pin, path)| PinRoute { pin, path })
+            .collect(),
+        Err(_) => Vec::new(),
+    }
 }
 
 impl CabConfig {
@@ -1494,6 +1565,20 @@ impl ChipComposition {
             base,
             cabs: Default::default(),
         })
+    }
+
+    /// The composition a whole chip image holds: its banks 00-02 and LUT as
+    /// the base, and each CAB that matches a known layout (a CAB matching
+    /// none is left empty, so no path through it is reported).
+    pub fn from_image(image: &ConfigImage) -> Result<Self, CamError> {
+        let mut chip = Self::from_base(image)?;
+        for cab in 1..=4u8 {
+            let img = CabImage::read(image, cab)?;
+            if !img.is_empty() {
+                chip.cabs[usize::from(cab - 1)] = CabConfig::identify(&img);
+            }
+        }
+        Ok(chip)
     }
 
     pub fn place(&mut self, cab: u8, cfg: CabConfig) -> Result<(), CamError> {
@@ -1926,6 +2011,55 @@ pub fn two_oscillator_chip(
     Ok(chip)
 }
 
+/// A primary configuration for a whole Pi.Ka with two measured rhythm slots
+/// per chip, so a board offers 8 instead of 4. Chip `i` is
+/// [`two_oscillator_chip`] over `bases[i]` (Okika `4osc_comp` chip `i`, so
+/// each chip keeps its own clock, power and IO bytes) with FPAASonar FPAA3's
+/// GainBilinearComparator in CAB1: the oscillator `oscillators[i].0` in CAB2
+/// on IO5P and `oscillators[i].1` in CAB3 on IO5N.
+///
+/// Okika's `4osc_comp` routes one comparator per chip; this is the design
+/// the 9 Dec 2026 two-output measurements used. Chip 0 with Okika's 150 kHz
+/// and 80 kHz codes is `muxG` of `examples/mux_probe.rs`, measured on
+/// crowpi2 at 4 MHz, 1 kHz and 250 Hz CAB clocks
+/// (`tests/data/sweeps/mux_two_slots_fpaa0.csv`, `prescaled_spaced_fpaa0.csv`).
+/// Every chip is refused unless it composes without a note and routes
+/// exactly CAB2 to IO5P and CAB3 to IO5N.
+pub fn two_slot_primary(
+    bases: &[ConfigImage],
+    sonar_fpaa1: &ConfigImage,
+    sonar_fpaa3: &ConfigImage,
+    oscillators: &[([u8; 8], [u8; 8])],
+) -> Result<crate::config::ConfigStream, RoutingError> {
+    if bases.is_empty() || bases.len() != oscillators.len() {
+        return Err(RoutingError::Cam(CamError::BadCab(0)));
+    }
+    let mut images = Vec::with_capacity(bases.len());
+    for (base, (osc_p, osc_n)) in bases.iter().zip(oscillators) {
+        let chip = two_oscillator_chip(
+            base,
+            sonar_fpaa1,
+            sonar_fpaa3,
+            CabLayout::GainBilinearComparator,
+            *osc_p,
+            *osc_n,
+        )?;
+        if let Some(note) = chip.notes().into_iter().next() {
+            return Err(RoutingError::Composition(note));
+        }
+        let routed: Vec<(Io5Pin, u8)> = chip
+            .routed_paths()
+            .iter()
+            .map(|(pin, path)| (*pin, path.oscillator_cab))
+            .collect();
+        if routed != [(Io5Pin::P, 2), (Io5Pin::N, 3)] {
+            return Err(RoutingError::Cam(CamError::BadCab(1)));
+        }
+        images.push(chip.image()?);
+    }
+    primary_stream(&images)
+}
+
 /// The band-pass biquad probe (crowpi2, 9 Dec 2026), built over `base`
 /// (Okika `4osc_comp`: banks 00-02 keep every IO cell unused and IO5 a
 /// digital output) from public layouts:
@@ -2270,5 +2404,32 @@ mod tests {
                 .count();
             assert_eq!(n, 1);
         }
+    }
+
+    #[test]
+    fn io5_pins_parse_and_serialise() {
+        for (text, pin) in [("p", Io5Pin::P), ("IO5N", Io5Pin::N), (" n ", Io5Pin::N)] {
+            assert_eq!(text.parse::<Io5Pin>().unwrap(), pin);
+        }
+        assert!("x".parse::<Io5Pin>().is_err());
+        assert_eq!(serde_json::to_string(&Io5Pin::N).unwrap(), "\"N\"");
+        for text in ["\"n\"", "\"io5n\"", "\"IO5N\"", "\"N\""] {
+            assert_eq!(serde_json::from_str::<Io5Pin>(text).unwrap(), Io5Pin::N);
+        }
+        assert_eq!(Io5Pin::default(), Io5Pin::P);
+        assert_eq!((Io5Pin::P.index(), Io5Pin::N.index()), (0, 1));
+        let route = PinRoute {
+            pin: Io5Pin::N,
+            path: MeasurePath {
+                oscillator_cab: 3,
+                comparator_cab: 4,
+                relay_cab: None,
+                selector: 4,
+            },
+        };
+        let json = serde_json::to_value(route).unwrap();
+        assert_eq!(json["pin"], "N");
+        assert_eq!(json["oscillator_cab"], 3);
+        assert_eq!(serde_json::from_value::<PinRoute>(json).unwrap(), route);
     }
 }

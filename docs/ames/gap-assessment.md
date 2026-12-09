@@ -129,6 +129,21 @@ ignored `--device` and always used the datasheet profile; this branch fixes that
   one AN231E04 for this neuron is still zero (simulated). The hybrid remains
   an infeasible upper bound of 0.25 neurons per chip.
 
+## Update, 9 December 2026 (later): the full neuron fits, functionally
+
+I/O cells were the binding constraint (headline 4). Three changes to the estimator and generator remove it in simulation (details in [first-experiment.md](first-experiment.md), "Update, 9 December 2026"):
+
+- an I/O-aware partition that repairs first-fit packing with moves and swaps;
+- FPGA pre-sum, so one DAC channel carries all the FPGA inputs of an analogue block;
+- a time-multiplexed FPGA model (ASSUMED iCE40 UP5K class) in place of 200 dedicated LUTs per block.
+
+The first experiment was re-run on both device profiles (SIMULATED):
+
+- **The hybrid neuron fits on 6 chips and one FPGA**, at 38 % of the assumed FPGA, on both profiles. It is functionally equivalent on held-out stimuli: **0.167 neurons per AN231E04, the first verified functional capacity**, at 1.03 W in real time. It is not yet robust (4 of 5 device instances pass; worst minimum Gamma 0.58 against 0.60). With dedicated FPGA regions it would need 7.7 FPGAs and would not fit.
+- **The all-analogue neuron fits on 38 chips on the measured profile.** On the datasheet profile its only violation is the 1 kHz clock floor.
+- **The 64-chip biological search found feasible circuits that pass on the training split** (bio mismatch 0.72 measured, 0.98 datasheet). None passed on held-out stimuli; the best failed by 1.34x (13 chips, Gamma 0.84).
+- **Biologically faithful capacity is still zero.**
+
 ## 1. Headline findings
 
 1. **Before this PR, aarnn_rust had no FPAA execution path.**
@@ -147,6 +162,7 @@ ignored `--device` and always used the datasheet profile; this branch fixes that
 4. **The AN231E04 is a small device, and its I/O cells are the binding constraint.**
    - It has 4 CABs, 8 general op-amps, 4 comparators, 4 SARs, 32 eight-bit capacitor banks, 1 LUT and 7 I/O cells.
    - In the AMES first experiment, both full-structure mappings ran out of I/O cells (inter-chip analogue links, DAC/ADC crossings and event lines) on most chips before they ran out of op-amps: the all-analogue design on 28 chips and the hybrid on 4. Only heavily reduced structures (one compartment per branch, shared branches) fitted the I/O budget, and none of those kept the reference's behaviour.
+   - *Update, 9 December 2026:* an I/O-aware partition fits both full structures (hybrid 6 chips, all-analogue 38) by spending more chips. The hybrid is the first hardware-feasible, functionally equivalent design (SIMULATED; see the update above).
    - The bitstream for the CAB configuration banks is not public. Producing a configuration therefore needs the vendor tool (AnadigmDesigner2, now distributed by Okika).
 5. **AMES phase 1 closes the modelling gap, but not the hardware gap.**
    - Everything is SIMULATED against a cited AN231E04 resource model.
