@@ -450,8 +450,11 @@ pub struct FpaaCapacity {
     /// CABs a sine oscillator was configured in and seen to work.
     pub oscillator_cabs: Vec<u8>,
     /// Oscillators measurable at the same time per chip: one comparator
-    /// path per IO5 pin (IO5P and IO5N). The lease and pool code still
-    /// hands out one measured slot per chip (IO5P only).
+    /// path per IO5 pin (IO5P and IO5N). `pika serve` measures each slot
+    /// on the pin its record routes it to, and the lease, gateway, pool and
+    /// slot table hand out one measured slot per (chip, pin): two per chip
+    /// with the two-slot primary (`aarnn_an231::routing::two_slot_primary`,
+    /// gateway `FPAA_GATEWAY_CABS=two-slot`), one with Okika `4osc`.
     pub measured_at_once: u8,
     /// Comparators IO5P was switched between live (bank 01 byte 14).
     pub io5p_selectors: Vec<u8>,

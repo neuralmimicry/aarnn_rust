@@ -38,6 +38,7 @@ pika sweep --chip 0 --bank 3 --byte 3          # step one CAB byte live and rest
 pika poke --chip 0 --bank 3 --byte 3 --value 0x40   # one byte (CAB banks; bank 00 needs --experimental)
 pika latency --chip 0 design.ahf --spi-hz 32000000  # time a live update
 pika heal                                      # re-program + replay after a lost configuration
+pika slots                                     # which oscillator each IO5 pin carries (record only)
 pika serve                                     # long-running owner of the board (JSON on 127.0.0.1:7979)
 ```
 
@@ -49,6 +50,18 @@ listens on loopback only and has no authentication; put it behind the bridge or 
 local client, not on the network. Requests are bounded (one line of at most 4 KiB within
 2 s; at most 10 tuning passes); `program` reads only regular files of at most 1 MiB in
 the state file's directory (`/var/lib/pika` under the swarmhpc role).
+
+**Slots and pins.** A slot is an oscillator CAB the service can measure. The record keeps,
+per chip, which oscillator each IO5 pin carries (`routes`, from
+`routing::ChipComposition::routed_paths`, recomputed when a non-capacitor byte changes);
+`status` lists them as `slots` (`{chip, pin, cab, comparator_cab, relay_cab}`). With Okika
+`4osc` there are no routes and CAB1 is read on IO5P, as before. With the two-slot primary
+(`routing::two_slot_primary`, `tests/data/two_slot_primary.ahf`, built by
+`cargo run --example two_slot_primary -- OUT.ahf`) each chip has CAB2 on IO5P and CAB3 on
+IO5N, eight slots per board. `measure`, `band`, `rhythm`, `osc` and `calibrate` take the
+slot as `"cab"` or `"pin"` (`"p"`/`"n"`); without either they act on CAB1 / IO5P as before,
+and a `measure` without a chip still reads every line. Replies name the pin they read, so
+a client can tell a service older than pins (which ignores the fields and reads IO5P).
 
 Every process that touches the board, including `fpaa/okika/common/pika_loader.py`,
 takes the lock `/run/lock/aarnn-an231-pika.lock` before reading the record, so the CLI's
@@ -265,7 +278,9 @@ back to the saved contents instead of planning against a stale record.
 ### Capacitor calibration
 
 The model assumes each capacitor code equals its value. Real arrays don't: binary-weighted
-arrays have steps at their bit transitions. `{"op":"calibrate","chip":0}` (about 2.5 min)
+arrays have steps at their bit transitions. `{"op":"calibrate","chip":0}` (about 2.5 min;
+`"pin":"n"` or `"cab":3` for another slot, `"step":2` for every other code, `"pause_ms"` to
+rest the GPIO sampler between points so the SoC stays cool)
 measures the effective capacitance of every code of the oscillator's six frequency-setting
 bytes on one chip. Each byte is stepped through 1-255 on the design's fast clock while the
 others hold. Since f is proportional to sqrt(C3 C6 / (S1 S2)), each code's capacitance
