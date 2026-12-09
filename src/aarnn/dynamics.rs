@@ -942,8 +942,10 @@ mod tests {
 
     #[test]
     fn network_config_selects_the_gate() {
-        let mut net = NetworkConfig::default();
-        net.aarnn_nmda_voltage_sensitivity = 0.04;
+        let mut net = NetworkConfig {
+            aarnn_nmda_voltage_sensitivity: 0.04,
+            ..NetworkConfig::default()
+        };
         match NmdaGate::from_network(&net) {
             NmdaGate::MgBlock { block, v_rest_mv } => {
                 assert_eq!(block, MgBlock::JAHR_STEVENS);

@@ -3063,7 +3063,7 @@ impl OpenCLManager {
                 if actual
                     .iter()
                     .zip(expected.iter())
-                    .any(|(a, e)| !((a - e).abs() <= 1.0e-12))
+                    .any(|(a, e)| !(a - e).is_finite() || (a - e).abs() > 1.0e-12)
                 {
                     anyhow::bail!(
                         "device synaptic filter mismatch ({gate:?}) at index {index}: actual={actual:.17?} expected={expected:.17?}"
