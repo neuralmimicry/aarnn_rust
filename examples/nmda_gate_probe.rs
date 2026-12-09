@@ -164,6 +164,8 @@ struct LayerStats {
     share_n: u64,
     gate_sum: f64,
     gate_n: u64,
+    /// Cell-steps with the potential above 0 mV (NMDA reversal region).
+    above_zero: u64,
 }
 
 impl LayerStats {
@@ -203,6 +205,7 @@ impl LayerStats {
             "mean_v_mv": if self.v_n > 0 { self.v_sum / self.v_n as f64 } else { f64::NAN },
             "nmda_share": share,
             "mean_nmda_gate": if self.gate_n > 0 { Some(self.gate_sum / self.gate_n as f64) } else { None },
+            "above_0mv_fraction": if self.gate_n > 0 { Some(self.above_zero as f64 / self.gate_n as f64) } else { None },
         })
     }
 }
@@ -223,6 +226,9 @@ fn accumulate_drive(
         let factor = gate.charge_factor(Some(*v));
         st.gate_sum += factor;
         st.gate_n += 1;
+        if *v > 0.0 {
+            st.above_zero += 1;
+        }
         if filtered {
             let (Some(a), Some(n)) = (ampa.get(j), nmda.get(j)) else {
                 continue;
@@ -365,6 +371,7 @@ fn main() -> Result<(), String> {
             acc.share_n += s.share_n;
             acc.gate_sum += s.gate_sum;
             acc.gate_n += s.gate_n;
+            acc.above_zero += s.above_zero;
             acc
         });
         phases_out.push(serde_json::json!({
