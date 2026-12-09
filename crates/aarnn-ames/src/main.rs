@@ -133,12 +133,18 @@ enum Cmd {
         #[arg(long, value_enum, default_value_t = Budget::Small)]
         budget: Budget,
         /// Switch off switched-capacitor non-idealities (comma list of
-        /// quantisation, mismatch, offsets, noise) to attribute errors.
+        /// quantisation, mismatch, offsets, noise, or one quantisation
+        /// class: ratios, sar, lut, events, converters, fixed-point) to
+        /// attribute errors.
         #[arg(long, value_delimiter = ',')]
         disable: Vec<String>,
         /// Simulate the genome as an ideal continuous-time circuit.
         #[arg(long)]
         ideal: bool,
+        /// Give each FPGA source its own DAC channel instead of summing the
+        /// FPGA inputs of an analogue block in the FPGA (attribution).
+        #[arg(long)]
+        no_fpga_presum: bool,
     },
     /// GNAT analysis inside the neuron and AMES verification of candidates.
     Gnat {
@@ -543,6 +549,7 @@ fn run(cli: Cli) -> Result<()> {
             budget,
             disable,
             ideal: ideal_flag,
+            no_fpga_presum,
         } => {
             let rf = reference(&r)?;
             let split = if heldout {
@@ -568,13 +575,11 @@ fn run(cli: Cli) -> Result<()> {
             }
             let g = genome_for(&rf, variant, &genome)?;
             let ideal = matches!(variant, Variant::Ideal) || ideal_flag;
-            let c = generate(
-                &rf,
-                &g,
-                &GeneratorOptions::default(),
-                (!ideal).then(|| device.model()),
-                "cli",
-            )?;
+            let opts = GeneratorOptions {
+                fpga_presum: !no_fpga_presum,
+                ..GeneratorOptions::default()
+            };
+            let c = generate(&rf, &g, &opts, (!ideal).then(|| device.model()), "cli")?;
             let mut cfg = if ideal {
                 CircuitSimConfig::ideal()
             } else {
@@ -586,6 +591,7 @@ fn run(cli: Cli) -> Result<()> {
                     "mismatch" => cfg.mismatch = false,
                     "offsets" => cfg.offsets = false,
                     "noise" => cfg.noise = false,
+                    other if cfg.quantisation_classes.disable(other) => {}
                     other => {
                         return Err(AmesError::invalid(format!(
                             "unknown non-ideality `{other}`"

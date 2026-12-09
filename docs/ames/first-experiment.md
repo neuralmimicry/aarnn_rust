@@ -113,7 +113,33 @@ The registry recorded the second run's phenotypes as version 2, because their pr
 
 ## Results (held-out stimuli; hardware SIMULATED)
 
-### Verdicts and metrics
+### Update, 9 December 2026: I/O-aware partition
+
+The tables after this section are the original run (datasheet device, greedy partitioner). The experiment was re-run on both device profiles with three changes:
+
+- **An I/O-aware partition** (`resource_estimator::partition`). First-fit as before. Then, while a chip's I/O cells overflow, it moves single blocks or whole groups off that chip, to another chip or a new one. Each move is ranked by I/O overflow, then by chips used, then by total I/O. When no single move helps, it tries swaps. It runs only when first-fit overflows.
+- **FPGA pre-sum** (`GeneratorOptions::fpga_presum`, on by default). All digital inputs of one analogue block are summed in the FPGA and cross on one DAC channel instead of one each. Fidelity-neutral (24 paired seeds, sign test p = 0.84).
+- **A time-multiplexed FPGA model** (`FpgaArchitecture::TimeMultiplexed`, the default). One small FPGA (ASSUMED iCE40 UP5K: 48 MHz, 4 MAC lanes, 2000 datapath LUTs, 1 Mbit RAM) steps every digital block in turn. Its load is the largest of MAC throughput, LUTs and state bits. The old model gave each block 200 dedicated LUTs and is still reported (`fpga_fraction_dedicated`).
+
+Command: `ames experiment first --budget full --seed 1 --threads 8 --max-chips 4 --device pika-measured|datasheet` (both run at the same time on the 16-core laptop: 6888 s and 5864 s).
+
+| Variant (held-out) | Measured device: chips, fits? | Measured: Gamma mean / min | Measured: biological failures | Datasheet device: chips, fits? | Datasheet: Gamma mean / min |
+|---|---|---|---|---|---|
+| (b) all analogue | 38, **yes** | 0.79 / 0.76 | coincidence 1.22x, adaptation 1.30x | 38, no: the plateau stages need a clock below the 1 kHz floor | 0.77 / 0.72 |
+| (c) hybrid | 6 + 0.38 FPGA, **yes** | 0.83 / 0.76 | coincidence 1.19x, adaptation 1.40x, dendritic integration 1.60x, perturbation 3.80x | 6 + 0.38 FPGA, **yes** | 0.83 / 0.76 |
+| (d-bio) 4-chip budget | 4, yes | 0.49 / 0.47 | 5 metrics, up to 4.60x | 4, yes | 0.51 / 0.44 |
+| (d-func) 4-chip budget | 4, yes | 0.49 / 0.42 | 4 metrics, up to 4.36x | 4, yes | 0.50 / 0.42 |
+| (d-bio-64) 64-chip budget | 13 + 0.38 FPGA, yes | **0.84 / 0.77** | coincidence 1.14x, adaptation 1.34x, dendritic integration 1.18x, perturbation 1.10x | 6 + 0.38 FPGA, yes | 0.77 / 0.67 |
+
+What changed:
+
+- **The full 12-compartment structures fit their chips.** The hybrid (c) fits on 6 chips. Before, it was 4 chips with 17 I/O cells used out of 7 on two of them. The all-analogue (b) fits on 38 chips on the measured device. On the datasheet device, (b) is held back by its clock floor, not by I/O.
+- **The FPGA assumption decides whether (c) fits.** Under the time-multiplexed model one assumed-size FPGA runs at 38 % load. Under the dedicated model (c) needs 7.7 of them, and the estimator reports a violation.
+- **The first verified functional capacity.** On the measured device, (c) passes functional equivalence on held-out stimuli and fits the hardware: 6 chips per neuron, or **0.167 neurons per AN231E04**. That is 1.09 J per biological second, 1.03 W in real time, a 0.73 ms spike-time error and Gamma 0.83. It is not robust: 4 of 5 simulated device instances pass, and the worst minimum Gamma is 0.58 (the functional verdict needs 0.60). On the datasheet device the cheapest such design is (d-bio-64), also 6 chips.
+- **The 64-chip biological search now finds feasible circuits that pass on the training split.** It reached train bio mismatch 0.72 on the measured device and 0.98 on the datasheet device. None generalises. On held-out stimuli the measured-device circuit fails by at most 1.34x, the closest any feasible circuit has come. The datasheet circuit fails by 3.76x.
+- **Biologically faithful capacity is still zero.**
+
+### Verdicts and metrics (original run, 5 December, datasheet device)
 
 | Variant | Biological fidelity | Functional equivalence | Gamma mean / min | vR^2 per spike | Rate error | Soma RMSE mV | Dendrite RMSE mV | Adaptation error | F-I error | Dendritic-integration error | PRC error | Spike MAE ms |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|
@@ -156,7 +182,7 @@ Each search ran 24 generations of 32 genomes (723-747 evaluations).
 
 **No search found a point that fits the hardware and meets its acceptance constraint on the training split.** Constrained domination therefore drove all three towards the least hardware violation, and they converged on the same structure: one compartment per branch, same-class branches shared, digital synaptic traces. That structure fits within about 3 chips, but it loses dendritic integration and most of the spike timing.
 
-The 64-chip search did not use its extra chips. Every partition that AMES's greedy partitioner produced for the full 12-compartment structure exceeded the 7 I/O cells of some chip:
+The 64-chip search did not use its extra chips. Every partition that AMES's greedy partitioner produced for the full 12-compartment structure exceeded the 7 I/O cells of some chip (the I/O-aware partition of 9 December removes this; see the update above):
 
 - inter-chip cable couplings;
 - converter crossings between the FPAA and the FPGA;
@@ -249,7 +275,9 @@ These shares are in the attribution table above. Without auto-null, the 3 mV off
 
 **Functional equivalence only (input/output spikes, not biological mimicry).**
 
-(b) and (c) preserve the I/O behaviour on the main device instance:
+*Update, 9 December 2026.* With the I/O-aware partition and the time-multiplexed FPGA model, (c) is hardware-feasible on the measured Pi.Ka device. **The verified functional capacity is 0.167 neurons per AN231E04**: 6 chips per neuron, 1.09 J per biological second, 1.03 W in real time, a 0.73 ms spike-time error, Gamma 0.83. It holds on 4 of 5 simulated device instances, with worst minimum Gamma 0.58 against the 0.60 limit, so it is not yet robust. It also depends on the ASSUMED FPGA architecture. With one dedicated FPGA region per digital block, (c) needs 7.7 small FPGAs and does not fit. For scale only, the extrapolation tool now issues a number: 6 x 10^11 devices, about 1.0 x 10^11 W in real time and US$2.3 x 10^13 for 10^11 neurons.
+
+The original run's figures follow. (b) and (c) preserved the I/O behaviour on the main device instance:
 
 | Design | Chips per neuron | Neurons per AN231E04 | Reference compartments per chip | Energy per biological second | Real-time FPAA power | Spike-time error | Gamma |
 |---|---|---|---|---|---|---|---|
@@ -284,7 +312,8 @@ That is a statement about this device class at this neuron's level of detail, no
 **What it would take to change the answer:**
 
 1. **More I/O, or a smarter partition.**
-   - A min-cut partitioner, or a device family with more analogue I/O per configurable block.
+   - *Done in simulation (9 December):* the I/O-aware partition with move and swap repair fits the full structures. A min-cut partition could still save chips.
+   - A device family with more analogue I/O per configurable block.
    - Measuring whether Type-2 bypass cells can carry inter-chip links.
 2. **Finer parameters.**
    - The 8-bit capacitor ratios and SAR/LUT quantisation dominate the error. A device with finer coefficients, or a continuous-time FPAA (`FpaaDevice` is a trait), should be tested next.
@@ -297,7 +326,8 @@ Even with every fix, AMES keeps the two verdicts separate. A circuit that only p
 ## Caveats
 
 - **The hardware is simulated.** The AN231E04 resources, clocks, offsets, noise, quantisation and power come from cited datasheet figures. The capacitor count per CAM, the unit capacitance and the use of Type-2 bypass cells as analogue links are ASSUMED. The FPGA energy and size and the 12-bit converters are also ASSUMED. Real silicon will differ, especially in settling, finite op-amp gain and temperature.
-- **The partitioner is greedy.** It packs circuit nodes into chips in order. A min-cut partition could reduce inter-chip I/O, and I/O infeasibility is the binding constraint in this experiment.
+- **The partitioner is a heuristic.** Since 9 December it repairs first-fit packing with local moves and swaps until every chip's I/O cells fit. It is not a min-cut optimum and may use more chips than needed.
+- **The FPGA is ASSUMED.** The default model is one time-multiplexed iCE40 UP5K-class FPGA. With a dedicated region per digital block, the hybrid does not fit.
 - **The searches are short.** Each search ran 24 generations x 32 genomes (about 750 evaluations). The functional and 4-chip searches never reached a feasible point. A longer search, a surrogate model or a better seeded start could find one. Absence of a solution is not proof that none exists.
 - **The thresholds are strict and stated.** The reference is deterministic, so there is no intrinsic trial-to-trial variability to normalise Gamma by. Under the thresholds used against noisy recordings (Gamma around 0.6-0.8), (b) and (c) would pass more metrics. The biological verdict would still fail on adaptation (both variants) and, for (c), on the perturbation response.
 - **The reference is AMES's multi-compartment extension of AARNN, not the production engine.**
@@ -312,6 +342,9 @@ Even with every fix, AMES keeps the two verdicts separate. A circuit that only p
 cargo build -p aarnn-ames
 systemd-run --user --scope -p MemoryMax=12G ./target/debug/ames experiment first \
   --budget full --seed 1 --threads 15 --max-chips 4 --out /tmp/ames-first --registry /tmp/ames-registry
+# the 9 December re-run, per device profile:
+./target/release/ames experiment first --budget full --seed 1 --threads 8 --max-chips 4 \
+  --device pika-measured --out /tmp/ames-first-pika --registry /tmp/ames-registry-pika
 # attribution rows:
 ./target/debug/ames evaluate --budget full --heldout --seed 1 --variant b --disable mismatch,offsets,noise
 ./target/debug/ames gnat --budget full --seed 1

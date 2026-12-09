@@ -926,7 +926,12 @@ pub fn adjust_cap(v: f64) -> u8 {
 /// it reproduces the primary's codes (Cin, Cint, Cout) = (12, 185, 12).
 /// Measured on crowpi2 through [`bilinear_probe`]: magnitude ratios over
 /// Cint, Cin and Cout match this model (see there), at a 4 MHz CAB clock and
-/// on prescaled clocks of 51.3 kHz-250 Hz with tau from 5 ms to 1.02 s.
+/// on prescaled clocks of 51.3 kHz-62.7 Hz with tau from 5 ms to 4.07 s.
+/// The phase and gain at Cout 1-2 (CAB4, timed on 1 kHz-62.7 Hz) follow this
+/// model with a leak across the integrator of G = 2 +- 2 Cout units x Hz
+/// (the `*_leaky` methods take it as G / f_clk extra Cout): tau at Cint 255,
+/// Cout 1 is within 3 +- 3 % of the model at 62.7 Hz (docs/an231/routing.md,
+/// "The slow-clock leak, timed").
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BilinearFilter {
     pub cin: u8,
@@ -973,10 +978,25 @@ impl BilinearFilter {
 
     /// |H| at `f_hz` for a CAB clock `f_clk`.
     pub fn magnitude(&self, f_hz: f64, f_clk: f64) -> f64 {
+        self.magnitude_leaky(f_hz, f_clk, 0.0)
+    }
+
+    /// Phase of H (radians, the sign inversion left out) at `f_hz` for a
+    /// CAB clock `f_clk`: the lag of the output behind the input, negative
+    /// (same H as [`Self::magnitude`]).
+    pub fn phase(&self, f_hz: f64, f_clk: f64) -> f64 {
+        self.phase_leaky(f_hz, f_clk, 0.0)
+    }
+
+    /// [`Self::magnitude`] with `leak` extra units of Cout. A leak across the
+    /// integrator of G (Cout units x Hz) removes as much charge each clock
+    /// as G / f_clk more units of Cout would, so pass `leak = G / f_clk`; it
+    /// matters only for a small Cout on a slow clock.
+    pub fn magnitude_leaky(&self, f_hz: f64, f_clk: f64, leak: f64) -> f64 {
         let w = 2.0 * PI * f_hz / f_clk;
         let (ci, co, cn) = (
             f64::from(self.cint),
-            f64::from(self.cout),
+            f64::from(self.cout) + leak,
             f64::from(self.cin),
         );
         // numerator (Cin/2)(1 + e^-jw), denominator (Cint+Cout) - Cint e^-jw
@@ -985,15 +1005,26 @@ impl BilinearFilter {
         num / den
     }
 
-    /// Phase of H (radians, the sign inversion left out) at `f_hz` for a
-    /// CAB clock `f_clk`: the lag of the output behind the input, negative
-    /// (same H as [`Self::magnitude`]).
-    pub fn phase(&self, f_hz: f64, f_clk: f64) -> f64 {
+    /// [`Self::phase`] with `leak` extra units of Cout (see
+    /// [`Self::magnitude_leaky`]).
+    pub fn phase_leaky(&self, f_hz: f64, f_clk: f64, leak: f64) -> f64 {
         let w = 2.0 * PI * f_hz / f_clk;
-        let (ci, co) = (f64::from(self.cint), f64::from(self.cout));
+        let (ci, co) = (f64::from(self.cint), f64::from(self.cout) + leak);
         // numerator (1 + e^-jw): phase -w/2; denominator (Cint+Cout) - Cint e^-jw
         let den = (ci * w.sin()).atan2(ci + co - ci * w.cos());
         -0.5 * w - den
+    }
+
+    /// [`Self::tau_s`] with `leak` extra units of Cout:
+    /// (2 Cint + Cout + leak) / (2 f_clk (Cout + leak)).
+    pub fn tau_s_leaky(&self, f_clk: f64, leak: f64) -> f64 {
+        let (ci, co) = (f64::from(self.cint), f64::from(self.cout) + leak);
+        (2.0 * ci + co) / (2.0 * f_clk * co)
+    }
+
+    /// DC gain with `leak` extra units of Cout: Cin / (Cout + leak).
+    pub fn gain_leaky(&self, leak: f64) -> f64 {
+        f64::from(self.cin) / (f64::from(self.cout) + leak)
     }
 
     /// The continuous equivalent for a PCB/SPICE model: an inverting active
@@ -1427,11 +1458,82 @@ pub struct MeasurePath {
     pub selector: u8,
 }
 
-/// The two IO5 pins of a chip (the Pi.Ka reads both).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+/// The two IO5 pins of a chip (the Pi.Ka reads both). Serialised as `"P"` /
+/// `"N"`; `"p"`, `"n"`, `"io5p"`, `"io5n"` (any case) are accepted.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize, Default,
+)]
 pub enum Io5Pin {
+    #[default]
+    #[serde(alias = "p", alias = "io5p", alias = "IO5P")]
     P,
+    #[serde(alias = "n", alias = "io5n", alias = "IO5N")]
     N,
+}
+
+impl Io5Pin {
+    pub const BOTH: [Io5Pin; 2] = [Io5Pin::P, Io5Pin::N];
+
+    /// 0 for IO5P, 1 for IO5N: the position in a chip's (IO5P, IO5N) GPIO
+    /// pair (`pika::pins::IO5`).
+    pub fn index(self) -> usize {
+        match self {
+            Self::P => 0,
+            Self::N => 1,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::P => "IO5P",
+            Self::N => "IO5N",
+        }
+    }
+}
+
+impl std::fmt::Display for Io5Pin {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.name())
+    }
+}
+
+impl std::str::FromStr for Io5Pin {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "p" | "io5p" => Ok(Self::P),
+            "n" | "io5n" => Ok(Self::N),
+            other => Err(format!("IO5 pin: p or n, not {other:?}")),
+        }
+    }
+}
+
+/// One measured oscillator of a chip: the pin that carries it and the path
+/// to that pin. `pika serve`'s record keeps these per chip
+/// (`manager::ChipState::routes`), so a measurement of a CAB reads the pin
+/// its oscillator is routed to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PinRoute {
+    pub pin: Io5Pin,
+    #[serde(flatten)]
+    pub path: MeasurePath,
+}
+
+/// The measured paths a chip image routes to its IO5 pins
+/// ([`ChipComposition::routed_paths`] of [`ChipComposition::from_image`]):
+/// empty for a design whose IO5 is an analogue output (Okika `4osc`, where
+/// both pins carry CAB1's sine) or whose comparators read no known
+/// oscillator path.
+pub fn pin_routes(image: &ConfigImage) -> Vec<PinRoute> {
+    match ChipComposition::from_image(image) {
+        Ok(chip) => chip
+            .routed_paths()
+            .into_iter()
+            .map(|(pin, path)| PinRoute { pin, path })
+            .collect(),
+        Err(_) => Vec::new(),
+    }
 }
 
 impl CabConfig {
@@ -1494,6 +1596,20 @@ impl ChipComposition {
             base,
             cabs: Default::default(),
         })
+    }
+
+    /// The composition a whole chip image holds: its banks 00-02 and LUT as
+    /// the base, and each CAB that matches a known layout (a CAB matching
+    /// none is left empty, so no path through it is reported).
+    pub fn from_image(image: &ConfigImage) -> Result<Self, CamError> {
+        let mut chip = Self::from_base(image)?;
+        for cab in 1..=4u8 {
+            let img = CabImage::read(image, cab)?;
+            if !img.is_empty() {
+                chip.cabs[usize::from(cab - 1)] = CabConfig::identify(&img);
+            }
+        }
+        Ok(chip)
     }
 
     pub fn place(&mut self, cab: u8, cfg: CabConfig) -> Result<(), CamError> {
@@ -1732,6 +1848,9 @@ pub fn primary_stream(chips: &[ConfigImage]) -> Result<crate::config::ConfigStre
 /// Cint 255, matched the model with a mean error of 0.32 % (max 2.1 %), and
 /// those with tau 5-100 ms within 0.48 %
 /// (`tests/data/sweeps/bilinear_slow_fpaa0.csv`, docs/an231/routing.md).
+/// On 9 Dec it ran on 250 Hz, 125 Hz and 62.7 Hz clocks: 24 ratios, tau up
+/// to 4.07 s, mean error 0.21 % (max 0.51 %)
+/// (`tests/data/sweeps/bilinear_slower_fpaa0.csv`).
 pub fn bilinear_probe(
     base: &ConfigImage,
     filter: BilinearFilter,
@@ -1924,6 +2043,55 @@ pub fn two_oscillator_chip(
     chip.select_io5(Io5Pin::P, 1)?;
     chip.select_io5(Io5Pin::N, 4)?;
     Ok(chip)
+}
+
+/// A primary configuration for a whole Pi.Ka with two measured rhythm slots
+/// per chip, so a board offers 8 instead of 4. Chip `i` is
+/// [`two_oscillator_chip`] over `bases[i]` (Okika `4osc_comp` chip `i`, so
+/// each chip keeps its own clock, power and IO bytes) with FPAASonar FPAA3's
+/// GainBilinearComparator in CAB1: the oscillator `oscillators[i].0` in CAB2
+/// on IO5P and `oscillators[i].1` in CAB3 on IO5N.
+///
+/// Okika's `4osc_comp` routes one comparator per chip; this is the design
+/// the 9 Dec 2026 two-output measurements used. Chip 0 with Okika's 150 kHz
+/// and 80 kHz codes is `muxG` of `examples/mux_probe.rs`, measured on
+/// crowpi2 at 4 MHz, 1 kHz and 250 Hz CAB clocks
+/// (`tests/data/sweeps/mux_two_slots_fpaa0.csv`, `prescaled_spaced_fpaa0.csv`).
+/// Every chip is refused unless it composes without a note and routes
+/// exactly CAB2 to IO5P and CAB3 to IO5N.
+pub fn two_slot_primary(
+    bases: &[ConfigImage],
+    sonar_fpaa1: &ConfigImage,
+    sonar_fpaa3: &ConfigImage,
+    oscillators: &[([u8; 8], [u8; 8])],
+) -> Result<crate::config::ConfigStream, RoutingError> {
+    if bases.is_empty() || bases.len() != oscillators.len() {
+        return Err(RoutingError::Cam(CamError::BadCab(0)));
+    }
+    let mut images = Vec::with_capacity(bases.len());
+    for (base, (osc_p, osc_n)) in bases.iter().zip(oscillators) {
+        let chip = two_oscillator_chip(
+            base,
+            sonar_fpaa1,
+            sonar_fpaa3,
+            CabLayout::GainBilinearComparator,
+            *osc_p,
+            *osc_n,
+        )?;
+        if let Some(note) = chip.notes().into_iter().next() {
+            return Err(RoutingError::Composition(note));
+        }
+        let routed: Vec<(Io5Pin, u8)> = chip
+            .routed_paths()
+            .iter()
+            .map(|(pin, path)| (*pin, path.oscillator_cab))
+            .collect();
+        if routed != [(Io5Pin::P, 2), (Io5Pin::N, 3)] {
+            return Err(RoutingError::Cam(CamError::BadCab(1)));
+        }
+        images.push(chip.image()?);
+    }
+    primary_stream(&images)
 }
 
 /// The band-pass biquad probe (crowpi2, 9 Dec 2026), built over `base`
@@ -2270,5 +2438,32 @@ mod tests {
                 .count();
             assert_eq!(n, 1);
         }
+    }
+
+    #[test]
+    fn io5_pins_parse_and_serialise() {
+        for (text, pin) in [("p", Io5Pin::P), ("IO5N", Io5Pin::N), (" n ", Io5Pin::N)] {
+            assert_eq!(text.parse::<Io5Pin>().unwrap(), pin);
+        }
+        assert!("x".parse::<Io5Pin>().is_err());
+        assert_eq!(serde_json::to_string(&Io5Pin::N).unwrap(), "\"N\"");
+        for text in ["\"n\"", "\"io5n\"", "\"IO5N\"", "\"N\""] {
+            assert_eq!(serde_json::from_str::<Io5Pin>(text).unwrap(), Io5Pin::N);
+        }
+        assert_eq!(Io5Pin::default(), Io5Pin::P);
+        assert_eq!((Io5Pin::P.index(), Io5Pin::N.index()), (0, 1));
+        let route = PinRoute {
+            pin: Io5Pin::N,
+            path: MeasurePath {
+                oscillator_cab: 3,
+                comparator_cab: 4,
+                relay_cab: None,
+                selector: 4,
+            },
+        };
+        let json = serde_json::to_value(route).unwrap();
+        assert_eq!(json["pin"], "N");
+        assert_eq!(json["oscillator_cab"], 3);
+        assert_eq!(serde_json::from_value::<PinRoute>(json).unwrap(), route);
     }
 }

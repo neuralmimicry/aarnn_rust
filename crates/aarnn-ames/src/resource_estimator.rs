@@ -22,9 +22,25 @@ use serde::{Deserialize, Serialize};
 use crate::circuit_ir::{Circuit, Domain, EventPath, Primitive};
 use crate::fpaa_resource_model::{DeviceModel, FpaaDevice, Usage};
 
+/// How the FPGA realises the circuit's digital blocks. A design choice;
+/// its figures are ASSUMED.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum FpgaArchitecture {
+    /// One dedicated datapath per digital block (`fpga_luts_per_block`
+    /// each).
+    Dedicated,
+    /// Shared multiply-accumulate lanes that update every block in turn
+    /// within its period. It is bounded by throughput, the fixed datapath
+    /// and state memory, not by the number of blocks.
+    #[default]
+    TimeMultiplexed,
+}
+
 /// Energy and cost of the parts AMES does not model from a datasheet. All
 /// ASSUMED placeholders; measured values replace them.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct EnergyModel {
     /// One CPU core running the digital reference (W).
     pub cpu_core_w: f64,
@@ -36,6 +52,14 @@ pub struct EnergyModel {
     /// FPGA logic per digital block (LUT4 equivalents) and capacity.
     pub fpga_luts_per_block: f64,
     pub fpga_lut_capacity: f64,
+    pub fpga_architecture: FpgaArchitecture,
+    /// Time-multiplexed datapath (iCE40 UP5K class: 8 DSP multipliers,
+    /// 1 Mbit SPRAM). ASSUMED.
+    pub fpga_clock_hz: f64,
+    pub fpga_mac_lanes: f64,
+    /// Control, address generation and nonlinear tables (LUT4).
+    pub fpga_shared_datapath_luts: f64,
+    pub fpga_ram_bits: f64,
 }
 
 impl Default for EnergyModel {
@@ -47,6 +71,11 @@ impl Default for EnergyModel {
             fpga_cost_usd: 10.0,
             fpga_luts_per_block: 200.0,
             fpga_lut_capacity: 5280.0,
+            fpga_architecture: FpgaArchitecture::default(),
+            fpga_clock_hz: 48.0e6,
+            fpga_mac_lanes: 4.0,
+            fpga_shared_datapath_luts: 2000.0,
+            fpga_ram_bits: 1_048_576.0,
         }
     }
 }
@@ -81,7 +110,13 @@ pub struct ResourceEstimate {
     /// Sum over chips of the largest resource fraction used.
     pub device_equivalents: f64,
     pub digital_blocks: u32,
+    /// FPGAs of the assumed size used, for `EnergyModel::fpga_architecture`.
     pub fpga_fraction: f64,
+    /// The same under each architecture, for comparison.
+    #[serde(default)]
+    pub fpga_fraction_dedicated: f64,
+    #[serde(default)]
+    pub fpga_fraction_time_multiplexed: f64,
     pub fpga_updates_per_bio_s: f64,
     /// All chips active (W).
     pub fpaa_power_w: f64,
@@ -135,15 +170,162 @@ fn fits(u: &Usage, d: &DeviceModel) -> bool {
         && u.luts <= d.luts
 }
 
-pub fn estimate(
+/// The signals that can cross a chip boundary, built once per circuit so a
+/// partition's I/O can be counted in O(edges).
+struct IoGraph {
+    /// Analogue source -> analogue destinations (deduplicated).
+    analogue_fanout: Vec<(usize, Vec<usize>)>,
+    /// Digital (FPGA) source -> analogue destinations: one DAC channel per
+    /// destination chip.
+    digital_fanout: Vec<(usize, Vec<usize>)>,
+    /// Analogue blocks read by the FPGA: one ADC channel on their chip.
+    read_by_digital: Vec<bool>,
+    /// Of those, the ones with no analogue fan-out.
+    adc_only: Vec<usize>,
+    /// Analogue blocks that receive synaptic events: one event line each.
+    event_targets: Vec<usize>,
+    spike: usize,
+}
+
+impl IoGraph {
+    fn new(circuit: &Circuit) -> Self {
+        let n = circuit.blocks.len();
+        let analogue = |i: usize| circuit.blocks[i].domain.is_analogue();
+        let mut fan: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); n];
+        let mut read_by_digital = vec![false; n];
+        let mut link = |src: usize, dst: usize| match (analogue(src), analogue(dst)) {
+            (_, true) => {
+                fan[src].insert(dst);
+            }
+            (true, false) => read_by_digital[src] = true,
+            (false, false) => {}
+        };
+        for (dst, b) in circuit.blocks.iter().enumerate() {
+            for t in &b.inputs {
+                if t.from != dst {
+                    link(t.from, dst);
+                }
+            }
+        }
+        for e in &circuit.events {
+            if let Some(g) = e.gate {
+                link(g, e.block);
+            }
+        }
+        let (mut analogue_fanout, mut digital_fanout) = (Vec::new(), Vec::new());
+        for (src, dsts) in fan.into_iter().enumerate() {
+            if dsts.is_empty() {
+                continue;
+            }
+            let v = (src, dsts.into_iter().collect());
+            if analogue(src) {
+                analogue_fanout.push(v);
+            } else {
+                digital_fanout.push(v);
+            }
+        }
+        let adc_only = (0..n)
+            .filter(|&i| read_by_digital[i] && !analogue_fanout.iter().any(|(s, _)| *s == i))
+            .collect();
+        let event_targets: BTreeSet<usize> = circuit
+            .events
+            .iter()
+            .map(|e| e.block)
+            .filter(|&b| analogue(b))
+            .collect();
+        Self {
+            analogue_fanout,
+            digital_fanout,
+            read_by_digital,
+            adc_only,
+            event_targets: event_targets.into_iter().collect(),
+            spike: circuit.probes.spike,
+        }
+    }
+
+    /// (analogue I/O, digital I/O) per chip. Outputs count once per signal
+    /// leaving a chip (one output pin fans out); inputs once per signal
+    /// arriving on a chip.
+    fn count(&self, chip_of: &[u32], nc: usize) -> Vec<(u32, u32)> {
+        let mut io = vec![(0u32, 0u32); nc];
+        let mut seen = vec![usize::MAX; nc];
+        let on = |c: u32| (c != u32::MAX).then_some(c as usize);
+        for (src, dsts) in &self.analogue_fanout {
+            let Some(cs) = on(chip_of[*src]) else {
+                continue;
+            };
+            let mut leaves = self.read_by_digital[*src];
+            for &dst in dsts {
+                if let Some(cd) = on(chip_of[dst])
+                    && cd != cs
+                {
+                    leaves = true;
+                    if seen[cd] != *src {
+                        seen[cd] = *src;
+                        io[cd].0 += 1;
+                    }
+                }
+            }
+            if leaves {
+                io[cs].0 += 1;
+            }
+        }
+        for &i in &self.adc_only {
+            if let Some(c) = on(chip_of[i]) {
+                io[c].0 += 1;
+            }
+        }
+        seen.fill(usize::MAX);
+        for (src, dsts) in &self.digital_fanout {
+            for &dst in dsts {
+                if let Some(cd) = on(chip_of[dst])
+                    && seen[cd] != *src
+                {
+                    seen[cd] = *src;
+                    io[cd].0 += 1;
+                }
+            }
+        }
+        for &b in &self.event_targets {
+            if let Some(c) = on(chip_of[b]) {
+                io[c].1 += 1;
+            }
+        }
+        if let Some(c) = on(chip_of[self.spike]) {
+            io[c].1 += 1;
+        }
+        io
+    }
+}
+
+/// I/O demand above what one chip offers (0 when the chip's I/O fits).
+fn io_overflow((analogue, digital): (u32, u32), d: &DeviceModel) -> u32 {
+    (analogue + digital.div_ceil(2)).saturating_sub(d.io_cells)
+        + analogue.saturating_sub(d.analog_io)
+        + digital.saturating_sub(d.digital_io)
+}
+
+/// Bumped when a change to partitioning or costing can change a search's
+/// scores, so old search checkpoints are not resumed.
+pub const ESTIMATOR_REVISION: u32 = 2;
+
+/// Upper bound on partition moves tried by the I/O repair.
+const MAX_PARTITION_MOVES: usize = 200_000;
+
+/// Places analogue blocks on chips. Whole groups (a node with its synapses
+/// and active dendrite, or the soma) are placed first-fit in order, then, if
+/// any chip's I/O cells overflow, units are moved between chips (or onto a
+/// new chip, up to `max_chips`) while that lowers, in order, the total I/O
+/// overflow, the number of chips and the total I/O. A partition that fits
+/// first-fit is returned unchanged. Returns (chip of each block, chips).
+fn partition(
     circuit: &Circuit,
-    device: &dyn FpaaDevice,
-    energy: &EnergyModel,
+    usage: &[Usage],
+    d: &DeviceModel,
+    graph: &IoGraph,
     max_chips: u32,
-) -> ResourceEstimate {
-    let d = device.model();
+) -> (Vec<u32>, usize) {
     let n = circuit.blocks.len();
-    let usage: Vec<Usage> = (0..n).map(|i| device.block_usage(circuit, i)).collect();
     // Groups in deterministic order: soma first, then nodes by name.
     let mut groups: BTreeMap<String, Vec<usize>> = BTreeMap::new();
     for i in 0..n {
@@ -153,104 +335,175 @@ pub fn estimate(
     }
     let mut order: Vec<String> = groups.keys().cloned().collect();
     order.sort_by_key(|k| (k != "soma", k.clone()));
-    let mut chip_of = vec![u32::MAX; n];
-    let mut chips: Vec<Usage> = vec![Usage::default()];
+    // Placement units: a group that fits one chip, else its single blocks.
+    let mut units: Vec<(Vec<usize>, Usage)> = Vec::new();
     for key in &order {
         let blocks = &groups[key];
         let mut gu = Usage::default();
         for &i in blocks {
             gu += usage[i];
         }
+        if fits(&gu, d) {
+            units.push((blocks.clone(), gu));
+        } else {
+            units.extend(blocks.iter().map(|&i| (vec![i], usage[i])));
+        }
+    }
+    // First fit.
+    let mut unit_chip = vec![0usize; units.len()];
+    let mut chips: Vec<Usage> = vec![Usage::default()];
+    for (u, (_, uu)) in units.iter().enumerate() {
         let cur = chips.len() - 1;
         let mut trial = chips[cur];
-        trial += gu;
+        trial += *uu;
         if fits(&trial, d) {
             chips[cur] = trial;
-            for &i in blocks {
-                chip_of[i] = cur as u32;
-            }
-            continue;
-        }
-        let mut whole = gu;
-        whole += Usage::default();
-        if fits(&whole, d) {
-            chips.push(gu);
-            let c = chips.len() - 1;
-            for &i in blocks {
-                chip_of[i] = c as u32;
-            }
-            continue;
-        }
-        // Group larger than a chip: place block by block.
-        for &i in blocks {
-            let c = chips.len() - 1;
-            let mut t = chips[c];
-            t += usage[i];
-            if fits(&t, d) {
-                chips[c] = t;
-                chip_of[i] = c as u32;
-            } else {
-                chips.push(usage[i]);
-                chip_of[i] = (chips.len() - 1) as u32;
-            }
+            unit_chip[u] = cur;
+        } else {
+            chips.push(*uu);
+            unit_chip[u] = chips.len() - 1;
         }
     }
-    if chips.len() > 1 && chips[0] == Usage::default() {
-        // Only digital blocks before the first group; nothing to remove.
-    }
-    // I/O created by the partition.
-    let nc = chips.len();
-    let mut ain: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); nc];
-    // Outputs are counted per signal leaving a chip (one output pin can
-    // fan out to several chips); inputs per signal arriving.
-    let mut aout: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); nc];
-    let mut link = |src: usize, dst: usize| {
-        let (sa, da) = (
-            circuit.blocks[src].domain.is_analogue(),
-            circuit.blocks[dst].domain.is_analogue(),
-        );
-        match (sa, da) {
-            (true, true) => {
-                let (cs, cd) = (chip_of[src], chip_of[dst]);
-                if cs != cd && cs != u32::MAX && cd != u32::MAX {
-                    aout[cs as usize].insert(src);
-                    ain[cd as usize].insert(src);
-                }
+    let chip_of_units = |unit_chip: &[usize]| {
+        let mut chip_of = vec![u32::MAX; n];
+        for (u, (blocks, _)) in units.iter().enumerate() {
+            for &i in blocks {
+                chip_of[i] = unit_chip[u] as u32;
             }
-            (false, true) => {
-                // DAC into the FPAA.
-                if chip_of[dst] != u32::MAX {
-                    ain[chip_of[dst] as usize].insert(src);
-                }
-            }
-            (true, false) => {
-                // ADC out of the FPAA.
-                if chip_of[src] != u32::MAX {
-                    aout[chip_of[src] as usize].insert(src);
-                }
-            }
-            (false, false) => {}
         }
+        chip_of
     };
-    for (dst, b) in circuit.blocks.iter().enumerate() {
-        for t in &b.inputs {
-            if t.from != dst {
-                link(t.from, dst);
+    let nc_of = |unit_chip: &[usize]| unit_chip.iter().max().map_or(1, |&m| m + 1);
+    let cost = |unit_chip: &[usize]| {
+        let nc = nc_of(unit_chip);
+        let io = graph.count(&chip_of_units(unit_chip), nc);
+        let mut used = vec![false; nc];
+        for &c in unit_chip {
+            used[c] = true;
+        }
+        let overflow: u32 = io.iter().map(|&x| io_overflow(x, d)).sum();
+        let total: u32 = io.iter().map(|x| x.0 + x.1).sum();
+        ((overflow, used.iter().filter(|&&x| x).count(), total), io)
+    };
+    let (mut best, mut io) = cost(&unit_chip);
+    let limit = nc_of(&unit_chip).max(units.len().min(max_chips as usize));
+    let mut moves = 0usize;
+    while best.0 > 0 && moves < MAX_PARTITION_MOVES {
+        let mut improved = false;
+        for u in 0..units.len() {
+            let from = unit_chip[u];
+            if io_overflow(io[from], d) == 0 {
+                continue;
+            }
+            let nc = nc_of(&unit_chip);
+            let mut load = vec![Usage::default(); nc];
+            for (v, &c) in unit_chip.iter().enumerate() {
+                if v != u {
+                    load[c] += units[v].1;
+                }
+            }
+            let mut pick: Option<(usize, _, _)> = None;
+            for t in 0..=nc {
+                if t == from || (t == nc && nc >= limit) {
+                    continue;
+                }
+                let mut trial = load.get(t).copied().unwrap_or_default();
+                trial += units[u].1;
+                if !fits(&trial, d) {
+                    continue;
+                }
+                unit_chip[u] = t;
+                let (c, cio) = cost(&unit_chip);
+                moves += 1;
+                unit_chip[u] = from;
+                if c < pick.as_ref().map_or(best, |p| p.1) {
+                    pick = Some((t, c, cio));
+                }
+            }
+            if let Some((t, c, cio)) = pick {
+                unit_chip[u] = t;
+                best = c;
+                io = cio;
+                improved = true;
             }
         }
-    }
-    for e in &circuit.events {
-        if let Some(g) = e.gate {
-            link(g, e.block);
+        if !improved && best.0 > 0 {
+            // No single move helps: try exchanging a unit on an overflowing
+            // chip with a unit on another chip.
+            let without = |unit_chip: &[usize], c: usize, out: usize| {
+                let mut l = Usage::default();
+                for (v, &cv) in unit_chip.iter().enumerate() {
+                    if cv == c && v != out {
+                        l += units[v].1;
+                    }
+                }
+                l
+            };
+            'swap: for u in 0..units.len() {
+                let a = unit_chip[u];
+                if io_overflow(io[a], d) == 0 {
+                    continue;
+                }
+                for v in 0..units.len() {
+                    let b = unit_chip[v];
+                    if b == a || moves >= MAX_PARTITION_MOVES {
+                        continue;
+                    }
+                    let mut la = without(&unit_chip, a, u);
+                    la += units[v].1;
+                    let mut lb = without(&unit_chip, b, v);
+                    lb += units[u].1;
+                    if !fits(&la, d) || !fits(&lb, d) {
+                        continue;
+                    }
+                    unit_chip[u] = b;
+                    unit_chip[v] = a;
+                    let (c, cio) = cost(&unit_chip);
+                    moves += 1;
+                    if c < best {
+                        best = c;
+                        io = cio;
+                        improved = true;
+                        break 'swap;
+                    }
+                    unit_chip[u] = a;
+                    unit_chip[v] = b;
+                }
+            }
+        }
+        if !improved {
+            break;
         }
     }
-    let mut ev_lines = vec![BTreeSet::new(); nc];
-    for e in &circuit.events {
-        if circuit.blocks[e.block].domain.is_analogue() && chip_of[e.block] != u32::MAX {
-            ev_lines[chip_of[e.block] as usize].insert(e.block);
+    // Drop chips a move emptied, keeping the order of the rest.
+    let mut used = unit_chip.clone();
+    used.sort_unstable();
+    used.dedup();
+    let unit_chip: Vec<usize> = unit_chip
+        .iter()
+        .map(|c| used.binary_search(c).expect("chip in use"))
+        .collect();
+    (chip_of_units(&unit_chip), used.len().max(1))
+}
+
+pub fn estimate(
+    circuit: &Circuit,
+    device: &dyn FpaaDevice,
+    energy: &EnergyModel,
+    max_chips: u32,
+) -> ResourceEstimate {
+    let d = device.model();
+    let n = circuit.blocks.len();
+    let usage: Vec<Usage> = (0..n).map(|i| device.block_usage(circuit, i)).collect();
+    let graph = IoGraph::new(circuit);
+    let (chip_of, nc) = partition(circuit, &usage, d, &graph, max_chips);
+    let mut chips: Vec<Usage> = vec![Usage::default(); nc];
+    for i in 0..n {
+        if chip_of[i] != u32::MAX {
+            chips[chip_of[i] as usize] += usage[i];
         }
     }
-    let spike_chip = chip_of[circuit.probes.spike];
+    let io = graph.count(&chip_of, nc);
     let mut per_chip = Vec::new();
     let mut violations = Vec::new();
     let mut total = Usage::default();
@@ -258,8 +511,7 @@ pub fn estimate(
     let mut deq = 0.0;
     for c in 0..nc {
         let mut u = chips[c];
-        u.analog_io = (ain[c].len() + aout[c].len()) as u32;
-        u.digital_io = ev_lines[c].len() as u32 + u32::from(spike_chip == c as u32);
+        (u.analog_io, u.digital_io) = io[c];
         let v = u.violations(d);
         for x in &v {
             violations.push(format!("chip {c}: {x}"));
@@ -290,19 +542,41 @@ pub fn estimate(
     let ts = circuit.time_scale;
     let mut digital_blocks = 0u32;
     let mut updates = 0.0;
+    // Time-multiplexed datapath load: multiply-accumulates per hardware
+    // second (one per input, one for the constant or leak, one more for a
+    // product or table lookup) and state plus coefficient bits.
+    let (mut macs_hw, mut state_bits) = (0.0, 0.0);
     for b in &circuit.blocks {
-        if let Domain::Digital { period_ms, .. } = b.domain {
+        if let Domain::Digital { period_ms, bits } = b.domain {
             digital_blocks += 1;
             updates += 1000.0 / period_ms;
+            let inputs = b.inputs.len() as f64;
+            let extra = f64::from(u8::from(matches!(
+                b.prim,
+                Primitive::Product | Primitive::Nonlinear { .. }
+            )));
+            macs_hw += (inputs + 1.0 + extra) * 1000.0 / period_ms / ts;
+            state_bits += f64::from(bits) * (inputs + 2.0);
         }
     }
     total.digital_blocks = digital_blocks;
-    let fpga_fraction =
+    let fpga_fraction_dedicated =
         f64::from(digital_blocks) * energy.fpga_luts_per_block / energy.fpga_lut_capacity;
+    let fpga_fraction_time_multiplexed = if digital_blocks == 0 {
+        0.0
+    } else {
+        (macs_hw / (energy.fpga_clock_hz * energy.fpga_mac_lanes))
+            .max(energy.fpga_shared_datapath_luts / energy.fpga_lut_capacity)
+            .max(state_bits / energy.fpga_ram_bits)
+    };
+    let fpga_fraction = match energy.fpga_architecture {
+        FpgaArchitecture::Dedicated => fpga_fraction_dedicated,
+        FpgaArchitecture::TimeMultiplexed => fpga_fraction_time_multiplexed,
+    };
     if fpga_fraction > 1.0 {
         violations.push(format!(
-            "digital blocks need {:.1} FPGAs of the assumed size",
-            fpga_fraction
+            "digital blocks need {:.1} FPGAs of the assumed size ({:?})",
+            fpga_fraction, energy.fpga_architecture
         ));
     }
     let any_fpga = digital_blocks > 0
@@ -358,6 +632,8 @@ pub fn estimate(
         device_equivalents: deq,
         digital_blocks,
         fpga_fraction,
+        fpga_fraction_dedicated,
+        fpga_fraction_time_multiplexed,
         fpga_updates_per_bio_s: updates,
         fpaa_power_w: power,
         time_scale: ts,
@@ -551,6 +827,119 @@ pub fn extrapolate(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn hybrid(presum: bool) -> Circuit {
+        use crate::biological_reference::{CanonicalOptions, canonical};
+        use crate::circuit_generator::{GeneratorOptions, Genome, generate};
+        let r = canonical(&CanonicalOptions::default()).unwrap();
+        let opts = GeneratorOptions {
+            fpga_presum: presum,
+            ..GeneratorOptions::default()
+        };
+        let dev = crate::fpaa_resource_model::An231e04::pika_measured();
+        generate(&r, &Genome::hybrid(&r.spec), &opts, Some(dev.model()), "c").unwrap()
+    }
+
+    fn io_violations(est: &ResourceEstimate) -> Vec<String> {
+        est.violations
+            .iter()
+            .filter(|v| v.contains("I/O"))
+            .cloned()
+            .collect()
+    }
+
+    #[test]
+    fn io_repair_fits_the_hybrid_neuron_when_chips_are_free() {
+        let dev = crate::fpaa_resource_model::An231e04::pika_measured();
+        let e = EnergyModel::default();
+        let c = hybrid(true);
+        let est = estimate(&c, &dev, &e, u32::MAX);
+        assert!(io_violations(&est).is_empty(), "{:?}", est.violations);
+        // Every analogue block is placed exactly once.
+        let placed: usize = est.per_chip.iter().map(|p| p.blocks.len()).sum();
+        let analogue = c.blocks.iter().filter(|b| b.domain.is_analogue()).count();
+        assert_eq!(placed, analogue);
+        assert!(est.per_chip.iter().all(|p| !p.blocks.is_empty()));
+        // A one-board budget cannot hold it; the repair stays within it.
+        let board = estimate(&c, &dev, &e, 4);
+        assert!(board.chips <= 4, "{} chips", board.chips);
+        assert!(!io_violations(&board).is_empty());
+    }
+
+    #[test]
+    fn io_repair_fits_the_all_analogue_neuron() {
+        use crate::biological_reference::{CanonicalOptions, canonical};
+        use crate::circuit_generator::{GeneratorOptions, Genome, generate};
+        let r = canonical(&CanonicalOptions::default()).unwrap();
+        let dev = crate::fpaa_resource_model::An231e04::pika_measured();
+        let c = generate(
+            &r,
+            &Genome::all_analogue(&r.spec),
+            &GeneratorOptions::default(),
+            Some(dev.model()),
+            "b",
+        )
+        .unwrap();
+        let est = estimate(&c, &dev, &EnergyModel::default(), u32::MAX);
+        // Swaps clear the overflow single moves leave on the soma chip.
+        assert!(io_violations(&est).is_empty(), "{:?}", est.violations);
+        assert!(est.feasible, "{:?}", est.violations);
+    }
+
+    #[test]
+    fn fpga_presum_saves_dac_channels() {
+        let dev = crate::fpaa_resource_model::An231e04::pika_measured();
+        let e = EnergyModel::default();
+        let (with, without) = (hybrid(true), hybrid(false));
+        let io = |c: &Circuit| {
+            estimate(c, &dev, &e, u32::MAX)
+                .per_chip
+                .iter()
+                .map(|p| p.usage.analog_io)
+                .sum::<u32>()
+        };
+        assert!(
+            io(&with) < io(&without),
+            "{} vs {}",
+            io(&with),
+            io(&without)
+        );
+        // No analogue block reads more than one FPGA signal after the sum.
+        for b in with.blocks.iter().filter(|b| b.domain.is_analogue()) {
+            let fpga = b
+                .inputs
+                .iter()
+                .filter(|t| !with.blocks[t.from].domain.is_analogue())
+                .count();
+            assert!(fpga <= 1, "{} reads {fpga} FPGA signals", b.id);
+        }
+    }
+
+    #[test]
+    fn fpga_architectures_are_both_reported() {
+        let dev = crate::fpaa_resource_model::An231e04::pika_measured();
+        let c = hybrid(true);
+        let shared = estimate(&c, &dev, &EnergyModel::default(), u32::MAX);
+        let dedicated = estimate(
+            &c,
+            &dev,
+            &EnergyModel {
+                fpga_architecture: FpgaArchitecture::Dedicated,
+                ..EnergyModel::default()
+            },
+            u32::MAX,
+        );
+        assert_eq!(shared.fpga_fraction, shared.fpga_fraction_time_multiplexed);
+        assert_eq!(dedicated.fpga_fraction, dedicated.fpga_fraction_dedicated);
+        assert_eq!(
+            shared.fpga_fraction_dedicated,
+            dedicated.fpga_fraction_dedicated
+        );
+        // About 200 digital blocks: several dedicated-datapath FPGAs, but
+        // one time-multiplexed FPGA.
+        assert!(dedicated.fpga_fraction > 1.0);
+        assert!(shared.fpga_fraction < 1.0);
+    }
 
     #[test]
     fn group_keys() {

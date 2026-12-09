@@ -46,6 +46,10 @@ enum Command {
         #[arg(long, default_value_t = 0)]
         target_chip: usize,
     },
+    /// The measured slots (which oscillator CAB each chip's IO5P and IO5N
+    /// carry) of a design file, or of the state file's record when no file
+    /// is given. No hardware.
+    Slots { file: Option<PathBuf> },
     /// Read CFGFLG_B / ACTIVATE / ERR_B / RESET_B.
     #[cfg(all(feature = "pika", target_os = "linux"))]
     Status,
@@ -101,6 +105,11 @@ enum Command {
         /// pin, `pin:` followed by a 0/1 per sample) to look at a pattern.
         #[arg(long)]
         trace: Option<PathBuf>,
+        /// With a spaced burst: spin through every wait instead of sleeping
+        /// through the long ones (the sampler before 7 Dec 2026), to check
+        /// the sleeping sampler against. Holds a core for the whole burst.
+        #[arg(long)]
+        spin: bool,
     },
     /// Retune the sine oscillator in CAB `cab` of `chip` to `freq` Hz with
     /// live updates, measuring and correcting (closed loop). The CAB must
@@ -205,8 +214,8 @@ enum Command {
         spi_hz: u32,
     },
     /// Step one CAB byte of one chip through a range with live updates,
-    /// measure that chip's IO5P after each step, then restore it. Only CAB
-    /// banks (03-0A) and codes 1-255 are allowed.
+    /// measure that chip's IO5P (or `--pin n`) after each step, then restore
+    /// it. Only CAB banks (03-0A) and codes 1-255 are allowed.
     #[cfg(all(feature = "pika", target_os = "linux"))]
     Sweep {
         #[arg(long)]
@@ -223,6 +232,9 @@ enum Command {
         step: u8,
         #[arg(long, default_value_t = 20)]
         settle_ms: u64,
+        /// The IO5 pin to measure (p or n).
+        #[arg(long, default_value = "p")]
+        pin: aarnn_an231::routing::Io5Pin,
         #[arg(long, default_value_t = 4_000_000)]
         spi_hz: u32,
     },
@@ -419,6 +431,34 @@ fn run(cli: Cli) -> Result<(), String> {
                 ),
             }
         }
+        Command::Slots { file } => {
+            let state = match &file {
+                Some(f) => {
+                    let (stream, raw) = load(f)?;
+                    BoardState::from_primary(&stream, &raw).map_err(|e| e.to_string())?
+                }
+                None => BoardState::load(&state_file)
+                    .map_err(|e| format!("{}: {e}", state_file.display()))?,
+            };
+            for chip in 0..state.chips.len() {
+                let routes = state.routes(chip);
+                if routes.is_empty() {
+                    println!("chip {chip}: no comparator routes (IO5P reads CAB1, as before)");
+                }
+                for r in routes {
+                    println!(
+                        "chip {chip}: {} = oscillator CAB{} through comparator {}{}",
+                        r.pin,
+                        r.path.oscillator_cab,
+                        r.path.comparator_cab,
+                        r.path
+                            .relay_cab
+                            .map(|c| format!(" (band pass in CAB{c})"))
+                            .unwrap_or_default()
+                    );
+                }
+            }
+        }
         #[cfg(all(feature = "pika", target_os = "linux"))]
         Command::Status => {
             let board = aarnn_an231::pika::PikaBoard::open(1_000_000).map_err(|e| e.to_string())?;
@@ -477,6 +517,7 @@ fn run(cli: Cli) -> Result<(), String> {
             expected_hz,
             periods,
             trace,
+            spin,
         } => {
             use aarnn_an231::pika::pins;
             let (interval_us, stored) = match expected_hz {
@@ -500,9 +541,12 @@ fn run(cli: Cli) -> Result<(), String> {
             }
             let board = aarnn_an231::pika::PikaBoard::open(1_000_000).map_err(|e| e.to_string())?;
             if let Some(us) = interval_us {
-                let (words, elapsed) = board
-                    .gpio
-                    .sample_spaced(stored, std::time::Duration::from_secs_f64(us * 1e-6));
+                let interval = std::time::Duration::from_secs_f64(us * 1e-6);
+                let (words, elapsed) = if spin {
+                    board.gpio.sample_spaced_busy(stored, interval)
+                } else {
+                    board.gpio.sample_spaced(stored, interval)
+                };
                 let pin_list: Vec<u8> = pins::IO5.iter().flat_map(|(p, n)| [*p, *n]).collect();
                 let est = aarnn_an231::measure::estimate(
                     &words,
@@ -511,8 +555,9 @@ fn run(cli: Cli) -> Result<(), String> {
                     debounce,
                 );
                 println!(
-                    "{stored} words {us} us apart in {:.3} ms",
-                    elapsed.as_secs_f64() * 1e3
+                    "{stored} words {us} us apart in {:.3} ms ({})",
+                    elapsed.as_secs_f64() * 1e3,
+                    if spin { "spinning" } else { "sleeping" }
                 );
                 if let Some(path) = &trace {
                     let mut text = format!("{} {}\n", elapsed.as_secs_f64(), words.len());
@@ -793,9 +838,9 @@ fn run(cli: Cli) -> Result<(), String> {
             to,
             step,
             settle_ms,
+            pin: io5_pin,
             spi_hz,
         } => {
-            use aarnn_an231::pika::pins;
             if !(0x03..=0x0A).contains(&bank) || byte >= 32 || from == 0 || step == 0 {
                 return Err("sweeps are limited to CAB banks 03-0A, bytes 0-31, codes >= 1".into());
             }
@@ -806,7 +851,7 @@ fn run(cli: Cli) -> Result<(), String> {
                     "chip {chip} bank {bank:02X} byte {byte} is not part of its configuration"
                 ));
             };
-            let pin = pins::IO5.get(chip).ok_or("chip out of range")?.0;
+            let pin = aarnn_an231::control::io5_line(chip, io5_pin).map_err(|e| e.to_string())?;
             let apply = |value: u8, state: &mut BoardState| -> Result<(), String> {
                 let mut target = state.image(chip).map_err(|e| e.to_string())?;
                 target.set(bank, byte, value).map_err(|e| e.to_string())?;

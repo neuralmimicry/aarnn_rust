@@ -181,7 +181,12 @@ need CAB clocks of about 2.5-51 kHz, and 0.2-2 s homeostatic leaks 0.13-1.3 kHz,
 61 Hz-8 MHz the prescaler and Clock0 reach. On 7 Dec the same probe ran with the whole chip
 on prescaled CAB clocks of 51.3 kHz down to 250 Hz (below): the model held at every clock,
 including configurations with tau from 5 ms to 1.02 s (35 comparisons, mean 0.32 %; the 14
-with tau 5-100 ms within 0.48 %).
+with tau 5-100 ms within 0.48 %). On 9 Dec the ratios also held at 125 Hz and 62.7 Hz, with tau
+up to 4.07 s (24 comparisons from 250 Hz down, mean 0.21 %, max 0.51 %). The chain's level
+fell 0.68 % at 62.7 Hz, which a leak worth about 0.2 units of Cout would have explained. Timing
+the filter the same evening ruled that out: a leak across CAB4's integrator is 2 ± 2 Cout
+units x Hz, so tau at Cout 1 is within 3 ± 3 % of the model on 62.7 Hz ("The slow-clock leak,
+timed").
 
 **GainInv**: G = Cin / Cout with Cin = A3 = A4 and Cout = A1 = A2 (Vendor). The vendor
 ratio search gives the sonar's 255/17 (15) and 153/255 (0.6).
@@ -404,7 +409,8 @@ reference's peak / threshold (1 / cos(pi duty)).
   there: `pika measure --expected-hz` busy-waits between reads, holding a core for the whole
   burst (1.2-8 s from 2.5 kHz down to 250 Hz). At 07:05:19 a reading of 60.3 C crossed the run's 4 C
   guard, so the run stopped (after one of three set C repeats at 250 Hz) and the board was
-  restored. A 130 Hz clock (2 s leaks) was not run.
+  restored. A 130 Hz clock (2 s leaks) was not run. (125 Hz and 62.7 Hz were run on 9 Dec
+  with a sleeping sampler: "Slower CAB clocks" below.)
 
 Afterwards the service's record was healed back onto the chips (`pika heal`, primary 445 B
 plus 69 B of live frames, 134 ms) with the production binary and `pika serve` restarted
@@ -502,7 +508,9 @@ What is verified on hardware: the IO5 output selectors (codes 1, 4, A, D) and li
 measurement switching, the CAB clock select, the switched-capacitor integrator law in
 OscillatorTriSqr, the FilterBilinear low-pass model (gain Cin/Cout, time constant
 (2 Cint + Cout)/(2 Cout f_clk)) at a 4 MHz CAB clock and on prescaled clocks of
-51.3 kHz-250 Hz with tau from 5 ms to 1.02 s, the SYS1 prescaler and Clock0 divider codes
+51.3 kHz-250 Hz with tau from 5 ms to 1.02 s (its peak ratios also at 125 Hz and 62.7 Hz, tau
+to 4.07 s, on 9 Dec; its phase and gain at Cout 1-2 on 1 kHz-62.7 Hz, with a leak of
+2 ± 2 Cout units x Hz), the SYS1 prescaler and Clock0 divider codes
 as the clock of every CAB on Clock0 (oscillator, filter, band passes and comparator slowed
 together), the GainInv gain as a comparator reference, oscillators
 in all four CABs, several circuits per chip running together, and a host-written LUT
@@ -572,12 +580,12 @@ oscillators (it was 4), each retunable live and independently. The 7 Dec LUT fin
 the new reading too: B6 = 10 in CAB4 is the comparator reading CAB1 (the LUT) directly, and
 FPAA1's B6 = 08 is the comparator reading the end of the chain (CAB3).
 
-What `pika serve` and the pool need to use IO5N slots (not done here): the service's
-`measure`/`rhythm` operations take a pin per slot (today they read IO5P only), the record of a
-chip's layout must say which oscillator each pin carries (`ChipComposition::routed_paths`),
-and the lease code (`aarnn-fpaa-orchestrator` `lease.rs`, one `needs_measured_output` slot per
-chip) must allow two per chip, one per pin. The primary configuration itself must be a
-two-comparator design such as `two_oscillator_chip`'s; Okika's `4osc_comp` routes only one.
+What `pika serve` and the pool needed to use IO5N slots (done since, see "Two measured slots
+in pika serve" below): the service's `measure`/`rhythm` operations take a pin per slot, the
+record of a chip's layout says which oscillator each pin carries
+(`ChipComposition::routed_paths`), and the lease code allows two measured slots per chip, one
+per pin. The primary configuration itself must be a two-comparator design such as
+`two_oscillator_chip`'s; Okika's `4osc_comp` routes only one.
 
 ## Band-pass biquad (crowpi2, 9 Dec 2026)
 
@@ -785,6 +793,526 @@ Restore, both times:
   timeout. A repeat answered (after window 3, chip 0 was checked by hand).
 - No throttling and no status-pin change at any of the 26 steps.
 
+## Two measured slots in pika serve (crowpi2, 9 Dec 2026)
+
+Goal: let the AARNN FPAA pool use both measured outputs of every chip, so a Pi.Ka offers 8
+measured rhythm slots instead of 4.
+
+Software (branch `feat/pika-two-slots`):
+
+- **The primary.** `routing::two_slot_primary` builds `two_oscillator_chip` (the `muxG`
+  design above) on every chip: Okika's 150 kHz oscillator codes in CAB2, read by FPAA3's
+  GainBilinearComparator in CAB1 on IO5P, and its 80 kHz codes in CAB3, read by FPAA1's
+  GainBilinearComparator in CAB4 on IO5N. Banks 00-02 are each chip's `4osc_comp` banks with
+  only the IO5N selector changed (bank 01 byte 13 = A4). The file is
+  `tests/data/two_slot_primary.ahf` (`examples/two_slot_primary.rs` rebuilds it byte for byte;
+  its chip 0 is the `muxG` file measured above).
+- **The record.** `BoardState` keeps, per chip, which oscillator each IO5 pin carries
+  (`routes`, from `ChipComposition::routed_paths`). The routes are recomputed on program,
+  load and any non-capacitor change, so the fast rhythm path does not pay for them. A record
+  saved before routes existed gains them on load.
+- **The service.** `measure`, `band`, `rhythm`, `osc` and `calibrate` take the slot as `cab`
+  or `pin` and check the two agree. Closed-loop operations measure the pin the CAB is routed
+  to. Replies name the pin, and `status` lists the slots. Without `pin` or `cab` every
+  operation behaves as before (CAB1, IO5P), so Okika `4osc` and older clients are unchanged.
+  `calibrate` gained `pause_ms`, so the sampler rests between points.
+- **The pool.** `aarnn-fpaa-orchestrator` hands out one measured slot per (chip, pin) instead
+  of one per chip:
+  - the lease table, gateway validation and the orchestrator's slot table all apply that rule;
+  - `FpaaBoard::measure` takes the slot;
+  - the gateway's `FPAA_GATEWAY_CABS=two-slot` names CAB2 on IO5P and CAB3 on IO5N;
+  - the gateway refuses a reply that does not confirm a configured pin.
+
+Procedure. Three windows, each with the same safety steps:
+
+1. The service's record and `caps.json` were backed up, `pika-serve` was stopped, and the
+   two-slot primary was programmed. This used a separate CLI build (cross-compiled for
+   aarch64 outside the windows, `~/pika/an231-two-slots`) and a separate record
+   (`~/two-slot-exp/board.json`).
+2. A separate `pika serve` of that build ran on 127.0.0.1:7989, driven by a script. The
+   script checked the status pins, throttling and the temperature after every step. A
+   watcher thread killed the serve if the SoC passed the 4 C guard during an operation.
+3. The serve was stopped by PID, and chip 0's clock was set back with the two `--clk` pokes.
+4. Production was restored with the production binary's `pika heal`.
+
+Every step is in `tests/data/sweeps/two_slot_steps_fpaa.csv` and every reading in
+`two_slot_serve_fpaa.csv`. Window B's capacitor table is `two_slot_caps_fpaa0_cab3.json`.
+The tests are in `tests/two_slots.rs`.
+
+### Window A (11:26:13-11:28:08 UTC): eight slots through the service
+
+| Check | Result | Evidence |
+| --- | --- | --- |
+| Slots | `status` listed 8: CAB2 on IO5P and CAB3 on IO5N of each chip | Hardware |
+| Base readings | all IO5P 148.3-148.4 kHz, all IO5N 80.10-80.18 kHz | Hardware |
+| Measure by pin or CAB | the reply named the pin and the CAB the record routes to it, and read that oscillator. One chip 1 IO5N reading was 3.9 % low, a chunk the scheduler interrupted. | Hardware |
+| 16 open-loop retunes, 4 MHz clock (each slot of each chip to 100/120/80.13/148.4 kHz, all eight lines read after each) | each moved its own pin by 19-25 %, to within 1.2 % of the target. The chip's other pin stayed within 0.8 % of its last reading. Raw readings agree except two bursts that read all eight lines 1.4 % and 3.7 % low together; those are removed by dividing each burst by the median ratio of the six lines on the other chips. | Hardware; the common-mode correction is Inferred |
+| Closed loop (`osc`, chip 2) | IO5N to 60 kHz in one pass (-0.13 %); IO5P to 130 kHz in two passes (-0.014 %); IO5N held 59.93 kHz meanwhile | Hardware |
+| Rhythm clock (one `band` for chip 0: 362.8 Hz CAB clock, codes 74/149) | the second slot's band found the clock already set. IO5P held 6 Hz (5.987-6.007) while IO5N moved from 8 to 10 Hz. IO5N held while IO5P moved. | Hardware |
+| IO5N open loop on that clock | 8 Hz read 7.22-7.26, 10 Hz read 9.25 (7.5-9.8 % slow); IO5P's 6 Hz within 0.3 % | Hardware |
+
+The window ended on the temperature guard: one reading of 56.9 C against a 52.5 C baseline,
+at 11:27:00, after six slow readings. The last step (IO5P to 5 Hz) did not run.
+
+### Window B (11:49:19-11:54:08 UTC): a measured capacitor table for the IO5N oscillator
+
+- **Calibration** (`{"op":"calibrate","chip":0,"pin":"N","step":2,"pause_ms":80}`, 4 MHz
+  clock, measured on IO5N): 755 points (13 failed), 133.5 s. The base frequency drifted by up
+  to 0.98 % during one byte's sweep (Hardware). The table is noisier than the 5 Dec CAB1
+  table (step 1): for codes 128-255 the largest deviation from nominal is 4-17 % per byte
+  here, 3-6 % there. Small integrator codes carry +4 to +10 units here and +3 to +6 there.
+  Inferred: the excess is measurement scatter and drift, not the silicon.
+- **Open loop at 4 MHz**: five held-out IO5N targets (52, 67, 91, 117 and 143 kHz), each
+  read twice, before and after the table:
+
+  | Model | Mean \|error\| | Max \|error\| |
+  | --- | --- | --- |
+  | Nominal | 0.96 % | 2.0 % |
+  | Measured table | 1.04 % | 2.5 % |
+
+  Every error is negative. At these frequencies the readings scatter by about 1 %, so the
+  table brought no measurable gain (Hardware). IO5P was not disturbed by the sweep: 147.0 kHz
+  before, 148.3 kHz after.
+- **Same codes, rhythm clock**: the eight codes `[255 255 2 68 254 253 73 2]` on the
+  362.8 Hz clock gave the results below. So the deficit belongs to the CAB3 oscillator on
+  slow clocks, not to the codes (Hardware).
+
+  | Slot | Window | Reading |
+  | --- | --- | --- |
+  | CAB2, IO5P | B | 7.991 Hz (-0.1 %) |
+  | CAB3, IO5N | A | 7.22-7.26 Hz (-9.5 %) |
+
+  The 4 MHz table does not remove it. With the table, IO5N read 7.18-7.20 at 8 Hz and 9.45
+  at 10 Hz (Hardware). The table models capacitor mismatch, which holds at any clock, so this
+  fits (Inferred).
+- **Hypothesis.** A slow-clock loss in the CAB3 oscillator of this composition: leakage, or
+  the CAB4 comparator's input loading it. The weakly regenerating codes of window 2 above
+  showed the same direction.
+- **End of window.** The watcher ended it at 57.9 C against a 53.0 C baseline (11:53:11),
+  before the closed-loop step.
+
+### Window C (12:15:26-12:17:02 UTC): the closed loop on the IO5N slot at a rhythm clock
+
+The experimental record still held window B's CAB3 table, so the codes below come from it,
+and it had no learned gain for the slot.
+
+| Step | Result | Evidence |
+| --- | --- | --- |
+| `band` for IO5N, 4-12 Hz | 362.8 Hz clock (codes 74/149); the oscillator parked at 6.93 Hz | Hardware |
+| `osc` to 8 Hz on IO5N, tolerance 1 % | pass 1 read 7.46 Hz (-6.7 %); pass 2 aimed at 8.57 Hz and read 8.06 Hz (+0.77 %), within tolerance | Hardware |
+| Learned gain | none. Each pass read 6-7 % below the model's prediction for its own codes, and the service ignores an observation more than 5 % from the model as a bad reading (`OSC_CORRECTION_LIMIT_PPM`). The record kept no correction, and the next rhythms reported gain 1.00000. | Hardware (record and replies) |
+| Open-loop rhythms afterwards | 10 Hz read 9.50 Hz (-5.0 %), 6 Hz 5.28 Hz (-12.1 %), 11 Hz 10.37 Hz (-5.8 %) | Hardware |
+| Repeatability | the 10 Hz codes were window B's: 9.4975 Hz against 9.448-9.449 Hz 23 minutes earlier (+0.5 %) | Hardware |
+
+So the closed loop brings an IO5N slot onto a slow target in two passes, but the service's
+one learned gain per oscillator cannot stand in for it:
+
+- the deficit is beyond the gain's plausibility limit (Hardware);
+- it depends on the codes, not only on the slot (Inferred). At 8 Hz two code sets ran 6.7 %
+  and 10.0-10.2 % slow (windows C and B, both chosen with the table), and 6 Hz ran 12 % slow
+  where 10-11 Hz ran 5-6 % slow. A leak would hurt the slowest oscillations most
+  (Hypothesis).
+
+The experiment took 36 s. The temperature stayed within 2 C of the 53.0 C baseline (55.0 C
+at most), and the window ended normally.
+
+### Restores
+
+After each window, `pika heal` with the production binary checked out:
+
+- `board.json` and `caps.json` were byte-identical to the copies taken when the service
+  stopped;
+- the status pins and `ready` were good;
+- the gateway reported `fpaa_gateway_board_usable 1`;
+- chips 0-2 ran their rhythms again:
+
+| Window | Restore done (UTC) | Chip 0 | Chip 1 | Chip 2 |
+| --- | --- | --- | --- | --- |
+| A | 11:28:08 | 10.35 Hz | 10.46 Hz | 8.44 Hz |
+| B | 11:54:08 | 15.96 Hz | 8.29 Hz | 8.44 Hz |
+| C | 12:17:02 | 15.96 Hz | 8.29 Hz | 8.44 Hz |
+
+No throttling and no status-pin change occurred at any step. (The watcher's row in window B
+has `false` in the pins column because it records the kill without reading the pins.) The
+service ran 21 minutes between windows.
+
+### What this means for the pool
+
+- **Capacity** (Hardware for one board): with the two-slot primary a Pi.Ka gives 8 measured
+  rhythm slots. Each is retuned and measured without disturbing the other slot of its chip.
+- **Accuracy.** IO5P slots behave like the 4osc slots. IO5N slots are accurate at the 4 MHz
+  clock, but open loop on a rhythm clock they run 5-12 % slow, by an amount that depends on
+  the codes. The service's closed loop reaches the target in two passes, but learns no gain
+  from it (window C). The orchestrator still receives the measured frequency, not the
+  requested one, so the network gets the real rhythm. An IO5N slot on a rhythm clock misses
+  the 2 % fidelity tolerance for circuit logs until one of two changes is made: each rhythm
+  is set closed loop (the gateway sets rhythms open loop), or the CAB3 slow-clock loss is
+  modelled.
+- **Production** keeps Okika `4osc` until the owner switches the primary. Using 8 slots
+  needs these changes:
+  - this service build;
+  - the two-slot primary as `/var/lib/pika/primary.ahf`;
+  - `FPAA_GATEWAY_CABS=two-slot`;
+  - new capacitor tables for CAB2 and CAB3. The production `caps.json` has CAB1's table,
+    which no longer applies.
+
+## Slower CAB clocks (crowpi2, 9 Dec 2026)
+
+Goal: find out whether the FilterBilinear model of 7 Dec still holds below its 250 Hz floor,
+on 125 Hz and 62.7 Hz CAB clocks. At Cout 1 and Cint 255 these give tau 2.04 s and 4.07 s.
+AARNN kernels with tau 1.2-10 s (dendritic plateau, STP recovery, homeostasis) need such
+clocks. The 7 Dec run stopped on its temperature guard before it got there.
+
+### The sampler first
+
+The 7 Dec run used a CLI build whose spaced sampler spun through every wait. That build
+held a core for each burst and warmed the SoC 4 C. Since the LUT run later on 7 Dec,
+`Gpio::sample_spaced` sleeps through any wait longer than 0.3 ms and spins only for the
+last 0.2 ms before each read. Until now it had been checked on one oscillator at 4.9 Hz only
+(above).
+
+That sampler and its API are unchanged. Added for this run: `Gpio::sample_spaced_busy` and
+`pika measure --spin`, which spin through every wait with the same read times. With them
+the two samplers were compared on this probe in pairs, sleeping then spinning, in window 2:
+
+| CAB clock, reads apart | Cint | Sleeping duty (bursts) | Spinning duty (bursts) | Difference |
+| --- | --- | --- | --- | --- |
+| 1 kHz, 625 us (25 periods of 10.04 Hz) | 185 | 0.2988 (4) | 0.2986 (4) | +0.0001 |
+| | 46 | 0.3579 (2) | 0.3573 (2) | +0.0006 |
+| | 92 | 0.3438 (2) | 0.3441 (2) | -0.0003 |
+| | 255 | 0.2507 (2) | 0.2509 (2) | -0.0001 |
+| 250 Hz, 997 us (`--expected-hz 2.51`, 20 periods) | 185 | 0.2979 (2) | 0.2981 (2) | -0.0002 |
+| | 46 | 0.3566 (1) | 0.3574 (1) | -0.0008 |
+
+- **Same readings.** Every difference is within the repeat scatter of the sets: readings of
+  one configuration span up to 0.0018 in duty, typically 0.0006. Frequencies agree within
+  0.06 %. Both samplers kept the schedule: each burst took its words x interval within
+  0.025 %.
+- **Less heat.** After a spinning burst the SoC read 56.4-57.9 C; after a sleeping one,
+  54.5-56.9 C. At 125 Hz and 62.7 Hz the reads are 2.0 ms and 4.0 ms apart, so a burst
+  sleeps about 90 % and 95 % of the time (an estimate; CPU time was not measured).
+- **The 1 kHz check uses a wider spacing.** At 1 kHz `--expected-hz` spaces reads 249 us
+  apart, below the 0.3 ms at which the sampler starts sleeping, so both samplers would
+  spin. The 1 kHz pairs therefore used `--interval-us 625`.
+
+### Procedure
+
+Everything below used a separate CLI build with that change (`~/pika/an231-slowerclk` on
+crowpi2) and a separate record (`~/slowerclk-exp/board.json`). The scripts, the full log
+(`exp.log`) and the backups are in `~/slowerclk-exp`.
+
+- **Setup.** The setup was the 7 Dec one: the 5 Dec probe primary
+  (`~/routing-exp/G/PROBE.ahf`), band passes at gain 1, reference 0x98, and a 4 MHz
+  baseline pass.
+- **The oscillator, changed.** This CLI's `pika osc --cab 4` refuses the probe. Since the
+  two-slot routes, the record knows that CAB4's oscillator reaches no IO5 pin directly (it is
+  read through the band passes and CAB1's comparator). So the eight capacitor codes that
+  `osc` chose on 7 Dec (`F2 F1 01 1E EC EC 1E 01`) were poked one at a time on the 4 MHz
+  clock. The oscillator then read 40.18 kHz (7 Dec: 40.179 kHz). The 4 MHz baseline matched
+  7 Dec's (duties 0.310/0.365/0.351/0.264 against 0.309/0.364/0.352/0.263).
+- **Clocks.** The clock was lowered with one-byte WRITE_DATA_CLK pokes only:
+  - SYS1 prescaler 250 with Clock0 16 (1 kHz), 64 (250 Hz), 128 (125 Hz) and 255
+    (62.745 Hz).
+  - Clock0 codes 128 and 255 had not been used before. The oscillator read 0.01003, 0.01003
+    and 0.01001 of the expected clock at 250, 125 and 62.7 Hz, which confirms them.
+  - Afterwards the clock was set back with two `--clk` pokes. The oscillator read 40.17 kHz.
+- **Readings.** Each reading followed a one-byte poke of Cint (bank 03 byte 5) or Cout
+  (byte 6). The script then waited 20 oscillator periods, at least 7.8 times the slowest tau:
+  8 s at 250 Hz, 16 s at 125 Hz, 32 s at 62.7 Hz. Each reading was one sleeping spaced burst
+  of 20 periods (16 at 62.7 Hz, 25 s each, so that three repeats fit the window). The sets
+  were 7 Dec's:
+  - A: Cint 46/92/255 against 185, at Cin = Cout = 12.
+  - C: Cout 1/2/4/8 against 12, at Cin 12 and Cint 255.
+  - Three repeats of each, unless noted otherwise.
+- **Guards.** Every step logged the status pins, `vcgencmd get_throttled` and the SoC
+  temperature. The script stopped at baseline + 6 C or 65 C, whichever is lower. A
+  watcher checked the temperature every 2 s, logged it every 10 s, and would have killed a
+  running burst by PID. A reading waited for a cool-down if the SoC was more than 3 C over
+  the baseline. No reading could end after 40 minutes from the service stop.
+
+Windows (UTC, from the service stop to the restore's end):
+
+| Window | Time | Baseline / guard | What ran |
+| --- | --- | --- | --- |
+| 1 | 14:36:28-14:39:13 | 54.5 / 60.5 C | aborted during setup, see below |
+| 2 | 14:43:13-15:13:57 | 55.0 / 61 C | sampler check at 1 kHz and 250 Hz; sets A and C at 250 Hz and 125 Hz |
+| 3 | 15:16:31-15:51:18 | 53.0 / 59 C | set A at 250 Hz (one repeat, the anchor); sets C then A at 62.7 Hz |
+
+Window 1 lost its oscillator retune. `osc` refused CAB4 (the setup had no check of its
+result), so CAB4 kept the primary's 80 kHz codes against the 40 kHz reference, and the
+comparator was static or nearly so. The run was stopped with the script's stop flag at
+14:38:15, and the board was restored. Its 48 steps are in the steps file. Its 7 readings
+and 21 sampler rows are kept in the data marked window 1, and none is used. The setup now
+pokes the codes and checks that the oscillator reads 40.18 kHz.
+
+The service ran 4 minutes between windows 1 and 2, and 2.5 minutes between windows 2 and 3.
+
+### Results
+
+| CAB clock (codes) | Oscillator | Set A tau | Set A peak ratio, measured / model (Cint 46, 92, 255) | Set C tau at Cout 1 | Set C peak ratio, measured / model (Cout 1, 2, 4, 8) | Reference level | SoC at the readings |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| 4 MHz (window 2 baseline) | 40.18 kHz | 1.1-5.4 us | 1.366/1.367, 1.246/1.260, 0.832/0.835 | | | 1.779 | 54.0-56.0 C |
+| 250 Hz (250, 64), window 2 | 2.507 Hz | 17-87 ms | 1.363/1.366, 1.259/1.259, 0.837/0.835 | 1.02 s | 1.266/1.262, 1.256/1.252, 1.217/1.220, 1.122/1.120 | 1.686 | 53.0-56.0 C |
+| 125 Hz (250, 128), window 2 | 1.253 Hz | 35-174 ms | 1.363/1.366, 1.257/1.259, 0.836/0.835 | 2.04 s | 1.267/1.262, 1.254/1.253, 1.220/1.221, 1.122/1.120 | 1.684 | 53.5-55.5 C |
+| 250 Hz (250, 64), window 3, one repeat | 2.507 Hz | 17-87 ms | 1.363/1.366, 1.259/1.259, 0.837/0.835 | | | 1.687 | 53.0-55.0 C |
+| 62.7 Hz (250, 255), window 3 | 0.628 Hz | 69-347 ms | 1.363/1.365, 1.258/1.259, 0.837/0.835 | 4.07 s | 1.269/1.263, 1.256/1.253, 1.222/1.221, 1.123/1.120 | 1.675 | 52.5-55.0 C |
+
+The reference level is the Cint 185 reference's peak / threshold (1 / cos(pi duty)), as on
+7 Dec. The 4 MHz level comes from `pika sweep`'s chunked sampler and is not comparable with
+the others.
+
+- **Fit.** There are 24 comparisons on the prescaled clocks: mean error 0.21 %, max 0.51 %
+  (62.7 Hz, Cout 1). Every one is within one comparator clock of duty quantisation.
+  - The 14 below 250 Hz: mean 0.20 %, max 0.51 %.
+  - The 6 with tau 1.02-4.07 s: mean 0.28 %.
+  - The 9 with tau 5-100 ms: mean 0.18 %, max 0.28 %.
+- **The 250 Hz points repeat 7 Dec.** The 7 Dec ratios were 1.362, 1.256, 0.836 and
+  1.265, 1.257, 1.219, 1.120, with level 1.687. Window 3's 250 Hz level is within 0.02 % of
+  window 2's, so both windows ran at the same operating point.
+- **No reading dropped on the prescaled clocks.** No reading was more than 1 % off its
+  clock's median frequency, and every burst gave a whole-period duty. At 4 MHz one chunked
+  baseline reading in window 3 (Cint 92, 39.56 kHz) was 1.5 % low, a chunk the scheduler
+  interrupted. It is dropped as on 7 Dec. Window 1's readings are not used (above).
+- **The oscillator slows a little.** Against its 4 MHz fraction of the clock (0.010044) it
+  ran 0.15 %, 0.19 % and 0.35 % slower at 250, 125 and 62.7 Hz. The CLI prints the
+  frequency to 0.001 Hz, which is 0.16 % at 0.628 Hz; all 34 readings at 62.7 Hz read
+  0.628 Hz.
+- **A small slow-clock effect shows in the level.** Against its window's 250 Hz value, the
+  reference level was 0.16 ± 0.13 % lower at 125 Hz (not resolved) and 0.68 ± 0.13 % lower
+  at 62.7 Hz (resolved).
+  - On 7 Dec the levels from 51.3 kHz to 250 Hz stayed within 0.6 %.
+  - Read as a leak across the filter's integrator (an extra Cout-equivalent capacitor
+    G / f_clk, as on 7 Dec), the two falls give G = 9 ± 8 and 13 ± 2.5 Cout units x Hz.
+    The model's level slope here is -4.3 % per unit of Cout.
+  - G = 13 is 0.05, 0.10 and 0.21 units of Cout at 250, 125 and 62.7 Hz.
+  - The same G also accounts for set C's small Cout 1 excess. At 62.7 Hz the Cout 1
+    residual moves from +0.49 % to -0.01 %, and the rms of set C's residuals from 0.30 % to
+    0.16 % (0.22 % to 0.14 % at 125 Hz).
+  - Inferred, not shown. The oscillator's amplitude, the band passes or the comparator
+    reference could move the level too, and the oscillator did slow slightly.
+  - **Timed since: not a leak of this size.** The filter's phase at Cout 1-2 gives
+    G = 2 ± 2 Cout units x Hz ("The slow-clock leak, timed", below). The points below about
+    what G = 13 would mean are kept as the reasoning that led there.
+- **What the leak would mean.** tau scales about as Cout / (Cout + G / f_clk).
+  - At Cout 12 that is a 0.4-1.7 % shorter tau from 250 to 62.7 Hz.
+  - At Cout 1 it is about 5 %, 10 % and 17 % shorter at 250, 125 and 62.7 Hz. That is
+    tau about 0.97, 1.85 and 3.4 s where the model gives 1.02, 2.04 and 4.07 s.
+  - The peak ratios cannot show this, because at Cout 1 the signal is 16 times above the
+    corner.
+  - So the ratio law holds to 62.7 Hz. For tau beyond 1 s set by Cout 1-2, these data
+    bound tau only to within about 20 % at 62.7 Hz, until it is timed directly. The phase
+    readout of 9 Dec, or a step response, could do that.
+- **What this does and does not show.** As on 7 Dec, the oscillator, the band passes and the
+  comparator slow with the filter. So every point is at the same signal frequency relative
+  to the clock (0.01). The corners were moved past the signal with the capacitors, not swept
+  in frequency at a fixed clock. Only chip 0 was measured, at one SoC temperature (52.5-56 C)
+  and one board temperature.
+- **No update stall.** All 265 logged steps kept CFGFLG_B, ACTIVATE and ERR_B high,
+  including one-byte capacitor pokes on the 62.7 Hz clock. The 7 Dec rule held: no
+  multi-byte oscillator code set was sent on a prescaled clock.
+- **Temperature.** There was no throttling at any step, and no reading waited for a
+  cool-down in windows 2 and 3. Window 1 waited twice, after spinning bursts.
+  - Window 3 used only sleeping bursts: 33 readings of 25 s at 62.7 Hz, 14 minutes of
+    sampling. The SoC stayed at 52.5-55.5 C against a 53.0 C baseline.
+  - Window 2's peak, 59.4 C, came during the spinning half of the sampler check (guard
+    61 C). During its sets the SoC read 53.0-56.0 C.
+
+Restore, after each window:
+
+- the clock set back with two `--clk` pokes (windows 2 and 3);
+- `pika heal` of the service's record with the production binary (445 B primary plus
+  68 B of live frames, 134-138 ms);
+- `pika serve` started.
+
+| Window | Restore done (UTC) | Chip 0 | Chip 1 | Chip 2 | Chip 3 |
+| --- | --- | --- | --- | --- | --- |
+| before window 1 | (14:32, service running) | 15.94 Hz | 8.28 Hz | 8.44 Hz | |
+| 1 | 14:39:13 | 15.96 Hz | 8.29 Hz | 8.44 Hz | 488 kHz |
+| 2 | 15:13:57 | 15.96 Hz | 8.29 Hz | 8.44 Hz | 490 kHz |
+| 3 | 15:51:18 | 15.96 Hz | 8.29 Hz | 8.44 Hz | 486 kHz |
+
+Each time:
+
+- `board.json` and `caps.json` were byte-identical to the timestamped backups taken before
+  the stop, before and after the heal;
+- status was ready with the pins high (`updates_applied` 1526, as before);
+- the gateway reported `fpaa_gateway_board_usable 1`.
+
+Data:
+
+- `tests/data/sweeps/bilinear_slower_fpaa0.csv`: every reading, with its window, time and
+  SoC temperature.
+- `spaced_sampler_ab_fpaa0.csv`: every sampler pair.
+- `slower_clock_steps_fpaa0.csv`: every logged step.
+- `slower_clock_temps_fpaa0.csv`: the watcher's trace.
+
+The tests are in `tests/slower_clocks.rs`.
+
+## The slow-clock leak, timed (crowpi2, 9 Dec 2026)
+
+Goal: decide whether the 62.7 Hz level fall above is a leak across the filter's integrator.
+At about 13 Cout units x Hz, such a leak would make tau at Cout 1 about 17 % shorter on
+62.7 Hz. This time the filter's response was timed instead of reading peak ratios.
+
+### Method
+
+The readout of "Timing the filter output":
+- FPAA1's FilterBilinear in CAB4 reads an oscillator.
+- Comparator 4 (IO5N) reads the oscillator.
+- Okika's comparator in CAB1 (A17 = 1D, IO5P) reads the filter's output.
+- The sleeping sampler traces both pins at 400 reads a period.
+
+At one clock both pins' paths are the same for every filter setting. So lag(setting) -
+lag(C) is the filter alone, and `BilinearFilter::phase` predicts it with no fitted
+parameter. Two thresholds (C1 = 20 and A0) give the output's amplitude, as
+L = offset + A cos h.
+
+A leak of G Cout units x Hz adds x = G / f_clk to Cout, whatever Cint is. Its share of tau
+is x / Cout, so it matters only at a small Cout. At the input's frequency (0.01 of the
+clock), the phase shows it best when the filter's corner sits at the input. Cint 255 with
+Cout 1 has tau 4.07 s on 62.7 Hz but sits 15 times above its corner, where the phase moves
+only 1.2 degrees per unit of x. So the leak was read with Cout 1 and 2 at the corner (A and
+M), against the design (C) as the control, and the slow setting itself (B) was read too:
+
+| Setting | Cin / Cint / Cout | tau on 62.7 Hz | lag - lag(C), model | Move per unit of leak | Move for G = 13 on 1000 / 250 / 125 / 62.7 Hz |
+| --- | --- | --- | --- | --- | --- |
+| C (design) | 12 / 185 / 12 | 0.25 s | 0 | (control) | |
+| A | 1 / 16 / 1 | 0.26 s | 1.03 deg | -25.4 deg | -0.3 / -1.3 / -2.5 / -4.7 deg |
+| M | 2 / 32 / 2 | 0.26 s | 1.03 deg | -11.6 deg | -0.15 / -0.6 / -1.2 / -2.3 deg |
+| B | 12 / 255 / 1 | 4.07 s | 41.4 deg | -1.2 deg | -0.02 / -0.06 / -0.13 / -0.26 deg |
+
+### Procedure
+
+The board procedure was the same as above:
+- `pika serve` stopped after timestamped backups of its record and `caps.json`;
+- a separate CLI build and record;
+- a watcher on min(baseline + 6, 65) C (60.5 C both times);
+- the SoC temperature logged before and after every burst.
+
+The design was programmed at 4 MHz, then prescaled with one-byte `--clk` pokes (SYS1 250,
+then Clock0). Each clock ran as follows:
+- Each setting was poked in one byte at a time (bank 09 bytes 7, 5, 6), never raising the
+  DC gain on the way.
+- The script waited 7 time constants and two periods.
+- It read C1 = 20 then A0, two bursts each, then healed C1 to 20.
+
+A setting held up to three CAB4 capacitor bytes and C1 off the design at once. All of
+them are decoded capacitor bytes.
+
+- **Window 4 (16:16:02-16:27:54 UTC), `muxP`: the input oscillator in CAB3.**
+  - On 1 kHz the input ran 6 % slow (0.00944 of the clock against 0.01004 at 4 MHz). Every
+    setting was read there.
+  - On 62.7 Hz and 125 Hz the oscillator stopped: IO5N held high and IO5P low for all 32
+    bursts.
+  - On 250 Hz it ran at 0.0053 of the clock, with two IO5N pulses per output period. That is
+    not the model's input.
+  - The window was ended there with the stop flag, after 11 minutes.
+- **Window 5 (16:43:33-17:07:57 UTC, after 15.6 minutes of service), `leakQ40`.**
+  - This variant uses the same oscillator codes in CAB2 (`examples/leak_probe.rs`): the
+    filter reads them with B29 = 18 and the comparator with B6 = 40.
+  - A scan (`scan.sh`) checked first that the input runs on 62.7 Hz: IO5N gave 0.62 Hz
+    after 7 s.
+  - The clocks then ran 1 kHz, 62.7 Hz, 125 Hz, 250 Hz and 62.7 Hz again.
+  - The input stayed within 0.4 % of its 4 MHz ratio on every clock: 0.01004, 0.01003,
+    0.01002 and 0.01001 at 1000, 250, 125 and 62.7 Hz. CAB4's oscillator gave the same
+    ratios on 9 Dec (0.010039 to 0.010009).
+
+The second 62.7 Hz pass reused the first pass's trace names. The first pass's traces were
+overwritten after they had been analysed. Its values below are quoted from that analysis;
+they are not in the data or the tests.
+
+### Results
+
+lag(setting) - lag(C), measured / model (degrees), with the mean of the two thresholds.
+The amplitude ratio to C is shown against the model:
+
+| Clock, window | A | M | B | A, M, B amplitude vs model | SoC |
+| --- | --- | --- | --- | --- | --- |
+| 1000 Hz, w4 (CAB3 input) | 1.21 / 1.03 | 1.32 / 1.03 | 42.31 / 42.83 | -0.1, 0.0, +1.0 % | 54.5-59.4 C |
+| 1000 Hz, w5 | 0.89 / 1.03 | 0.97 / 1.03 | 41.63 / 41.33 | +0.7, +0.2, +0.8 % | 54.0-59.4 C |
+| 250 Hz, w5 | 1.10 / 1.03 | 1.16 / 1.03 | 41.57 / 41.35 | +0.6, +0.1, +0.9 % | 53.5-56.4 C |
+| 125 Hz, w5 | 0.86 / 1.03 | 0.97 / 1.03 | 41.51 / 41.37 | +0.3, +0.1, +0.2 % | 54.0-56.0 C |
+| 62.7 Hz, w5 second pass | 0.11 / 1.03 | 1.17 / 1.03 | 41.51 / 41.42 | +4.7, +2.3, +3.3 % | 53.0-55.5 C |
+| 62.7 Hz, w5 first pass (traces lost) | 1.45 / 1.03 | 0.35 / 1.03 | 41.65 / 41.42 | -4.3, -2.7, -0.8 % | 53.5-55.5 C |
+
+- **No leak like an extra Cout.** The leak was fitted from the 20 A and M comparisons on
+  the committed data, as residual = (move per unit) x (p + G / f_clk), with a
+  clock-independent parasitic p per setting.
+  - The fit gives G = 2.0 ± 0.7 Cout units x Hz (A alone 2.5 ± 0.5, M alone 0.1 ± 2.1),
+    with p = -0.004 and -0.020 units and a residual rms of 0.35 deg.
+  - With the first 62.7 Hz pass added, G = 1.0 ± 0.8.
+  - Taken together, G = 2 ± 2 Cout units x Hz (Hardware), at 125-1000 Hz and on 62.7 Hz.
+  - The 13 derived from the level fall is excluded. A would have moved -4.7 deg on 62.7 Hz;
+    it moved -0.9 and +0.4 deg in the two passes, and under 0.2 deg on 125 and 250 Hz.
+- **What it means for tau and gain.** tau scales by Cout / (Cout + G / f_clk), and DC gain
+  by the same factor.
+  - At Cint 255 and Cout 1, tau is within 3 ± 3 % of the model on 62.7 Hz (4.07 s; about
+    3.95 s at G = 2), 1.6 % on 125 Hz and 0.8 % on 250 Hz.
+  - In general, the share is about G tau / Cint: 0.8 % per second of tau (under 1.6 %/s),
+    not the 5 %/s the derived value gave.
+  - B's own lag stayed within +0.3 deg of the model on every clock of window 5. That bounds
+    its x only to about ±0.25 units, but it is consistent.
+- **The model's gain law holds on dithered clocks.** On 125-1000 Hz, A's and M's
+  amplitudes against C were within 0.7 % of the model, and B's within 1.0 %.
+- **62.7 Hz is limited by the readout, not the filter.** On 62.7 Hz the input ran at
+  0.010009 of the clock. Over a 12-period burst its edges moved by only about one CAB clock
+  (3.6 deg of the signal), so each burst's crests and widths stay quantised to the clock.
+  - On 125, 250 and 1000 Hz the edges slip by 4, 9 and 8 clocks per burst, so the
+    quantisation averages out there.
+  - Hence on 62.7 Hz a pass moves by up to 1.7 deg in lag and ±5 % in amplitude, with
+    opposite signs in the two passes. For A and M the two passes' mean is within 0.3 % of
+    the model's amplitude ratio.
+  - Inferred: the 9 Dec level fall may be this quantisation too. Its input ran at the same
+    0.010009 of the clock, with about 3 clocks of slip over 32 periods. That run's filter was
+    in CAB1, read through two band passes, and was not re-measured here.
+- **Output offsets (open).** The fitted output offset of the Cout 1 settings grew on slower
+  clocks. A's went from -0.3 to -2.2 to -4.2 C1 units at 1000, 250 and 125 Hz (1.6 % of the
+  amplitude at 125 Hz). B's went the other way, from +1.4 to +3.4 to +5.9. M's and C's
+  stayed within ±0.5.
+  - A leak current into the integrator would move A and B alike (both Cout 1) and M by half,
+    so this is not that.
+  - Two thresholds give no check on the offset.
+- **CAB3's oscillator on slow clocks.** The synthesised 40 kHz codes ran within 0.4 % of
+  their ratio down to 62.7 Hz in CAB2 (here) and CAB4 (9 Dec). In CAB3 they ran 6 % slow on
+  1 kHz, off-model on 250 Hz, and stopped on 125 and 62.7 Hz.
+  - With the two-slot composition's CAB3 loss on 362.8 Hz (above), CAB3 of chip 0 is the
+    outlier.
+  - The codes' amplitude-control bytes are 1, so the oscillator has little margin.
+  - Hypotheses: a larger leak in CAB3, or loading.
+  - Practical rule (Hardware, chip 0): put a slow-clock oscillator in CAB2 or CAB4.
+- **Temperature.** Each burst logged the SoC: 53.0-59.4 C, with the guard at 60.5 C.
+  - The slow-clock blocks ran at 53.0-56.4 C, against a 54.5 C baseline both times. The
+    spinning 1 kHz bursts were the warm ones (up to 59.4 C), even with 3 s pauses in window 5.
+  - No temperature dependence could be resolved, because the range is narrow and the FPAA
+    has no sensor.
+  - Junction leakage roughly doubles every 8-10 C. So on a board 20 C warmer, G could reach
+    about 4 times this bound (Inferred, not measured).
+- **No update stall.** All 177 logged steps kept CFGFLG_B, ACTIVATE and ERR_B high, with
+  throttling 0x0.
+
+Restore, after each window: the clock was set back with two `--clk` pokes, then `pika
+heal` with the production binary, then `pika serve` started.
+
+| Window | Restore done (UTC) | Chip 0 | Chip 1 | Chip 2 | Chip 3 |
+| --- | --- | --- | --- | --- | --- |
+| 4 | 16:27:54 | 15.96 Hz | 8.29 Hz | 8.44 Hz | 490 kHz |
+| 5 | 17:07:57 | 15.96 Hz | 8.29 Hz | 8.44 Hz | 490 kHz (17:14) |
+
+Each time:
+- `board.json` and `caps.json` were byte-identical to the backups;
+- status was ready (`updates_applied` 1526);
+- the gateway reported the board usable.
+
+Data:
+- `tests/data/sweeps/leak_bursts_fpaa0.csv`: every burst, with its setting, threshold,
+  clock, time and SoC temperature.
+- `leak_edges_fpaa0.csv`: each pin's high intervals, debounced over 3 reads.
+- `leak_steps_fpaa0.csv`: every logged step.
+- `leak_temps_fpaa0.csv`: the watcher's trace.
+
+The tests are in `tests/leak_timing.rs`. `BilinearFilter::{phase,magnitude,tau_s,gain}_leaky`
+take an extra Cout.
+
 ## What is still unknown
 
 - The meaning of the switch bytes inside a layout. New CAM combinations (SumFilter,
@@ -808,28 +1336,55 @@ Restore, both times:
 - Why a live byte-by-byte build of the probe stayed silent where the same bytes as a
   primary work.
 - The FilterBilinear frequency response at a fixed slow clock: the probe's oscillator and
-  band passes share the filter's clock, so the slow-clock run compared it at one signal
-  frequency (0.01 of the clock) only, and not below 250 Hz.
+  band passes share the filter's clock, so the slow-clock runs compared it at one signal
+  frequency (0.01 of the clock) only, and not below 62.7 Hz.
+- What made the chain's level fall 0.68 % at 62.7 Hz (9 Dec). It is not a leak across
+  CAB4's integrator (G = 2 ± 2 Cout units x Hz, timed). It may be the 62.7 Hz readout's clock
+  quantisation, or something in CAB1's filter or the band passes; CAB1 was not timed.
+- How the leak depends on temperature, on the chip and on CAB1-3. Only CAB4 of chip 0 was
+  timed, at a SoC temperature of 53-56 C, and the FPAA has no sensor.
+- Why the Cout 1 settings' output offset grows on slower clocks (A and B in opposite
+  directions, about 1.6 % of the amplitude at 125 Hz).
+- Why chip 0's CAB3 oscillator fails on slow clocks while CAB2 and CAB4 with the same codes
+  hold to 62.7 Hz. It runs 5-12 % slow on a 362.8 Hz clock and 6 % slow on 1 kHz, runs
+  off-model on 250 Hz and stops on 125 Hz and 62.7 Hz. How this depends on the codes is also
+  open. Leakage, or loading by CAB4's comparator, are hypotheses.
 
 ## Next experiments
 
-1. **Slow-clock frequency response and 2 s leaks.** Done for tau 5 ms-1 s at one signal
-   frequency (above). Still open: (a) retune the oscillator to 80 and 120 kHz at 4 MHz (as
-   on 5 Dec, references 0x30 and 0x10), then prescale, to compare at 0.02 and 0.03 of a slow
-   clock; (b) the 130 Hz clock (codes 250, 123) for 2 s leaks. First make the spaced burst
-   sleep most of each wait instead of spinning, so a long burst does not warm the SoC
-   into the temperature guard.
+1. **Slow-clock frequency response and 2 s leaks.** Done for tau 5 ms-4 s at one signal
+   frequency, down to a 62.7 Hz clock (7 and 9 Dec, above), with the sleeping sampler
+   checked against the spinning one. Still open:
+   - (a) retune the oscillator to 80 and 120 kHz at 4 MHz (as on 5 Dec, references 0x30
+     and 0x10), then prescale, to compare at 0.02 and 0.03 of a slow clock;
+   - (b) done the same evening ("The slow-clock leak, timed"): the phase at Cout 1-2 on
+     1 kHz-62.7 Hz gives G = 2 ± 2 Cout units x Hz, not 13. To tighten it, retune the
+     input away from 0.0100 of the clock (e.g. 0.0102), so that its edges dither on 62.7 Hz,
+     and repeat at a warmer board;
+   - (c) the service's slow measurements (5-12 Hz) still spin a core: they read 2000
+     samples per period, under 0.3 ms apart, below the sampler's sleep threshold. Windows A
+     and B of the two-slot run ended on the 4 C guard after 6-8 slow readings.
 2. **A spike input.** Found: the LUT reaches the filter (FPAA1's B29 = 1A; the comparator
    reads the chain's end through B6 = 08), and a comparator in CAB1 reads CAB4's filter output
    directly (A17 = 1D, 9 Dec). The equivalent-time readout works on a sine (9 Dec, windows
    3-4: phase within 0.8 deg of the model, waveform within 0.6 % of its amplitude). Open:
    - a LUT step or spike through the filter, read the same way;
-   - amplitude against Cint with two thresholds per Cint (two bytes off the design at once,
-     so it needs the owner's approval);
+   - amplitude against Cint with two thresholds per Cint. The leak run of 9 Dec evening read
+     two thresholds per setting, with up to three capacitor bytes and C1 off the design at
+     once, and no step lost the configuration. Its gain law held within 0.7 % at Cout 1-12
+     ("The slow-clock leak, timed"), but Cint 46-255 at a fixed Cout has not been read this
+     way;
    - a model of the LUT path (why its ratios deviate);
    - a spike train written as LUT data and tracked against the Runner's synaptic kernel.
-3. **Two measured oscillators per chip.** Done on hardware (9 Dec, above). Open: the
-   service, pool and lease support for IO5N slots, and a primary for the production board
-   built with `two_oscillator_chip`.
+3. **Two measured oscillators per chip.** Done on hardware (9 Dec, above). The service,
+   pool and lease support for IO5N slots and a two-slot primary followed ("Two measured
+   slots in pika serve"). Open:
+   - the IO5N (CAB3) oscillator's slow-clock loss: measure it across codes and clocks to
+     model it, or set IO5N rhythms closed loop. On 9 Dec evening the same codes stopped in
+     CAB3 on 125 Hz and 62.7 Hz but held within 0.4 % in CAB2 ("The slow-clock leak,
+     timed"). The two-slot layout needs oscillators in both CAB2 and CAB3, so its CAB3 slot
+     is the weak one on slow clocks;
+   - a CAB2 table and a step-1 CAB3 table before production switches to the two-slot
+     primary.
 4. **More public designs**, particularly any exported `.ahf` with SumFilter, Integrator or
    Multiplier CAMs under a clear licence.

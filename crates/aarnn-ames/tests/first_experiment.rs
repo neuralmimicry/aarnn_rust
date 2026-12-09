@@ -142,8 +142,9 @@ fn compiler_calibration_and_hil_contracts() {
 
 /// The canonical neuron's slow stages (350 ms plateau, 120 ms calcium,
 /// 200 ms threshold adaptation) need CAB clocks below the datasheet's
-/// 1 kHz floor at real time. The Pi.Ka's measured floor (250 Hz, crowpi2
-/// 7 Dec 2026) removes those clock violations; nothing else changes.
+/// 1 kHz floor at real time. The Pi.Ka's measured floor (250 Hz on crowpi2
+/// on 7 Dec 2026, 62.7 Hz since 9 Dec) removes those clock violations;
+/// nothing else changes.
 #[test]
 fn measured_clock_floor_fits_the_slow_stages_in_real_time() {
     let r = canonical(&CanonicalOptions::default()).unwrap();

@@ -278,8 +278,13 @@ pub struct SlotTable {
     owner: BTreeMap<FpaaSlot, u32>,
     backoff_until: BTreeMap<usize, u64>,
     failures: BTreeMap<usize, u32>,
-    /// One rhythm per chip: a measurement reads the chip's output, so two
-    /// oscillators on one chip could not be told apart.
+    /// The IO5 pin each offered slot is measured on (missing: IO5P, the
+    /// chip's only measured output before two-slot primaries).
+    #[serde(default)]
+    pins: BTreeMap<FpaaSlot, crate::lease::Io5Pin>,
+    /// One rhythm per measured output: a measurement reads one output, so
+    /// two oscillators on one output could not be told apart. A chip has
+    /// one output (IO5P), or two (IO5P and IO5N) with a two-slot primary.
     one_per_chip: bool,
 }
 
@@ -294,8 +299,14 @@ impl SlotTable {
             owner: BTreeMap::new(),
             backoff_until: BTreeMap::new(),
             failures: BTreeMap::new(),
+            pins: BTreeMap::new(),
             one_per_chip,
         }
+    }
+
+    /// The measured output `slot` is read on: (chip, pin).
+    pub fn output_of(&self, slot: FpaaSlot) -> (usize, crate::lease::Io5Pin) {
+        (slot.chip, self.pins.get(&slot).copied().unwrap_or_default())
     }
 
     pub fn slots(&self) -> &[FpaaSlot] {
@@ -308,8 +319,12 @@ impl SlotTable {
             .is_none_or(|&until| now >= until)
     }
 
-    fn chip_busy(&self, chip: usize) -> bool {
-        self.owner.keys().any(|s| s.chip == chip)
+    /// Another slot on `slot`'s measured output is in use.
+    fn output_busy(&self, slot: FpaaSlot) -> bool {
+        let out = self.output_of(slot);
+        self.owner
+            .keys()
+            .any(|s| *s != slot && self.output_of(*s) == out)
     }
 
     /// The best-ranked free slot on an available chip (ties: the lowest
@@ -321,7 +336,7 @@ impl SlotTable {
             .filter(|s| {
                 !self.owner.contains_key(s)
                     && self.chip_available(s.chip, now)
-                    && !(self.one_per_chip && self.chip_busy(s.chip))
+                    && !(self.one_per_chip && self.output_busy(*s))
             })
             .min_by_key(|s| (self.rank_of(*s), *s))
     }
@@ -338,6 +353,10 @@ impl SlotTable {
         slots.sort();
         slots.dedup();
         self.rank = offers.iter().map(|o| (o.slot, o.rank)).collect();
+        self.pins = offers
+            .iter()
+            .filter_map(|o| Some((o.slot, o.pin?)))
+            .collect();
         let displaced: Vec<u32> = self
             .owner
             .iter()
@@ -365,8 +384,8 @@ impl SlotTable {
             .map(|(s, _)| *s)
     }
 
-    /// Give `slot` to `layer`; false when it is unknown, taken, or its chip
-    /// is busy or backing off.
+    /// Give `slot` to `layer`; false when it is unknown, taken, its
+    /// measured output is busy, or its chip is backing off.
     pub fn assign(&mut self, slot: FpaaSlot, layer: u32, now: u64) -> bool {
         if !self.slots.contains(&slot)
             || !self.chip_available(slot.chip, now)
@@ -374,11 +393,12 @@ impl SlotTable {
         {
             return false;
         }
+        let out = self.output_of(slot);
         if self.one_per_chip
             && self
                 .owner
                 .iter()
-                .any(|(s, l)| s.chip == slot.chip && *s != slot && *l != layer)
+                .any(|(s, l)| *s != slot && *l != layer && self.output_of(*s) == out)
         {
             return false;
         }
@@ -806,14 +826,17 @@ mod tests {
             SlotOffer {
                 slot: slot(0),
                 rank: 1_005,
+                pin: None,
             },
             SlotOffer {
                 slot: slot(1),
                 rank: 1_002,
+                pin: None,
             },
             SlotOffer {
                 slot: slot(4),
                 rank: 0,
+                pin: None,
             },
         ]);
         assert!(displaced.is_empty());
@@ -827,16 +850,52 @@ mod tests {
             SlotOffer {
                 slot: slot(0),
                 rank: 1_005,
+                pin: None,
             },
             SlotOffer {
                 slot: slot(1),
                 rank: 1_002,
+                pin: None,
             },
         ]);
         assert_eq!(displaced, vec![7]);
         assert_eq!(t.slot_of(7), None);
         assert_eq!(t.slot_of(8), Some(slot(1)));
         assert_eq!(t.owners_on_chip(1), vec![(slot(1), 8)]);
+    }
+
+    #[test]
+    fn two_measured_outputs_carry_two_rhythms_on_one_chip() {
+        use crate::board::SlotOffer;
+        use crate::lease::Io5Pin;
+        let at = |chip, cab| FpaaSlot { chip, cab };
+        let mut t = SlotTable::new(Vec::new(), true);
+        let offer = |slot, pin| SlotOffer {
+            slot,
+            rank: 0,
+            pin: Some(pin),
+        };
+        t.update(&[
+            offer(at(0, 2), Io5Pin::P),
+            offer(at(0, 3), Io5Pin::N),
+            offer(at(1, 2), Io5Pin::P),
+            offer(at(1, 3), Io5Pin::N),
+        ]);
+        // Four layers, four rhythms on two chips: one per pin.
+        for layer in 0..4 {
+            let s = t.free_slot(0).unwrap();
+            assert!(t.assign(s, layer, 0));
+        }
+        assert_eq!(t.in_use(), 4);
+        assert!(t.free_slot(0).is_none());
+        assert_eq!(t.owners_on_chip(0).len(), 2);
+        assert_eq!(t.output_of(at(0, 3)), (0, Io5Pin::N));
+        // Without pins the same slots share chip 0's one output: one rhythm
+        // per chip, as before.
+        let mut legacy = SlotTable::new(vec![at(0, 2), at(0, 3)], true);
+        assert!(legacy.assign(at(0, 2), 1, 0));
+        assert!(!legacy.assign(at(0, 3), 2, 0));
+        assert!(legacy.free_slot(0).is_none());
     }
 
     #[test]

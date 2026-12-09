@@ -183,11 +183,28 @@ impl Gpio {
     /// hold a core busy and warm the SoC (on 7 Dec a run of spinning bursts
     /// warmed crowpi2 by 4 C). Shorter intervals spin as before.
     pub fn sample_spaced(&self, n: usize, interval: Duration) -> (Vec<u32>, Duration) {
+        self.sample_spaced_with(n, interval, true)
+    }
+
+    /// [`Self::sample_spaced`] with every wait spun (the sampler before
+    /// 7 Dec 2026): the same read times, kept to check the sleeping sampler
+    /// against. It holds a core for the whole burst.
+    pub fn sample_spaced_busy(&self, n: usize, interval: Duration) -> (Vec<u32>, Duration) {
+        self.sample_spaced_with(n, interval, false)
+    }
+
+    fn sample_spaced_with(
+        &self,
+        n: usize,
+        interval: Duration,
+        sleep: bool,
+    ) -> (Vec<u32>, Duration) {
         let mut out = vec![0u32; n];
         let start = Instant::now();
         for (i, slot) in out.iter_mut().enumerate() {
             let due = start + interval * i as u32;
-            if let Some(wait) = due.checked_duration_since(Instant::now())
+            if sleep
+                && let Some(wait) = due.checked_duration_since(Instant::now())
                 && wait > SPACED_SPIN + Duration::from_micros(100)
             {
                 std::thread::sleep(wait - SPACED_SPIN);

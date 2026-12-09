@@ -12,6 +12,7 @@ use std::collections::BTreeSet;
 use std::time::Duration;
 
 use aarnn_an231::client::{ClientError, PikaClient};
+use aarnn_an231::routing::Io5Pin;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use thiserror::Error;
@@ -99,6 +100,11 @@ fn is_zero(v: &f64) -> bool {
 pub struct SlotOffer {
     pub slot: FpaaSlot,
     pub rank: u32,
+    /// The IO5 pin the slot is measured on (`None`: the chip's only
+    /// measured output, IO5P). Slots on different pins of one chip are
+    /// measured apart, so each can carry its own rhythm.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pin: Option<Io5Pin>,
 }
 
 /// Where a chip the orchestrator addresses physically is. A pool numbers
@@ -154,7 +160,10 @@ pub trait FpaaBoard: Send {
     /// once per slot before its first rhythm.
     fn prepare(&mut self, slot: FpaaSlot, lo_hz: f64, hi_hz: f64) -> Result<(), BoardError>;
     fn set_rhythm(&mut self, slot: FpaaSlot, hz: f64) -> Result<RhythmApplied, BoardError>;
-    fn measure(&mut self, chip: usize, expected_hz: f64) -> Result<Measurement, BoardError>;
+    /// Measure `slot`'s oscillator on the output it is routed to (a chip
+    /// has one measured output with Okika `4osc`, two with the two-slot
+    /// primary).
+    fn measure(&mut self, slot: FpaaSlot, expected_hz: f64) -> Result<Measurement, BoardError>;
     fn describe(&self) -> String;
     /// True for a physical FPAA; circuits on a simulated board are logged
     /// as simulated, never as hardware.
@@ -221,8 +230,8 @@ pub struct SimulatedBoard {
     rng: Rng,
     bias: Vec<f64>,
     drift: Vec<f64>,
-    /// Frequency each chip's oscillator is producing (None until set).
-    running: Vec<Option<f64>>,
+    /// Frequency each slot's oscillator is producing (absent until set).
+    running: std::collections::BTreeMap<FpaaSlot, f64>,
     prepared: BTreeSet<FpaaSlot>,
     /// Clock pair (prescaler, Clock0, f_CAB) chosen for each slot's band.
     clocks: std::collections::BTreeMap<FpaaSlot, (u8, u8, f64)>,
@@ -241,7 +250,7 @@ impl SimulatedBoard {
         Self {
             bias,
             drift: vec![0.0; cfg.chips],
-            running: vec![None; cfg.chips],
+            running: std::collections::BTreeMap::new(),
             prepared: BTreeSet::new(),
             clocks: std::collections::BTreeMap::new(),
             needs_heal: false,
@@ -253,9 +262,18 @@ impl SimulatedBoard {
         }
     }
 
-    /// The frequency the chip is producing, for tests.
+    /// The frequency the chip's lowest running slot is producing, for
+    /// tests.
     pub fn true_hz(&self, chip: usize) -> Option<f64> {
-        self.running.get(chip).copied().flatten()
+        self.running
+            .iter()
+            .find(|(s, _)| s.chip == chip)
+            .map(|(_, hz)| *hz)
+    }
+
+    /// The frequency `slot` is producing, for tests.
+    pub fn true_slot_hz(&self, slot: FpaaSlot) -> Option<f64> {
+        self.running.get(&slot).copied()
     }
 
     pub fn set_ready(&mut self, ready: bool) {
@@ -325,7 +343,7 @@ impl FpaaBoard for SimulatedBoard {
             ));
         }
         let actual = hz * (1.0 + self.bias[slot.chip] + self.drift[slot.chip]);
-        self.running[slot.chip] = Some(actual);
+        self.running.insert(slot, actual);
         Ok(RhythmApplied {
             requested_hz: hz,
             expected_hz: hz,
@@ -337,18 +355,22 @@ impl FpaaBoard for SimulatedBoard {
         })
     }
 
-    fn measure(&mut self, chip: usize, expected_hz: f64) -> Result<Measurement, BoardError> {
+    fn measure(&mut self, slot: FpaaSlot, expected_hz: f64) -> Result<Measurement, BoardError> {
+        let chip = slot.chip;
         self.check_chip(chip)?;
         let _ = expected_hz;
-        let Some(base) = self.running[chip] else {
-            return Err(BoardError::Refused(format!("chip {chip} output is idle")));
+        let Some(&base) = self.running.get(&slot) else {
+            return Err(BoardError::Refused(format!(
+                "chip {chip} CAB {} output is idle",
+                slot.cab
+            )));
         };
         self.measurements += 1;
         // Slow drift moves the oscillator itself.
         let step = self.cfg.drift_sd * self.rng.normal();
         self.drift[chip] += step;
         let actual = base * (1.0 + step);
-        self.running[chip] = Some(actual);
+        self.running.insert(slot, actual);
         let hz = actual * (1.0 + self.cfg.measure_sd * self.rng.normal());
         Ok(Measurement {
             hz,
@@ -375,6 +397,8 @@ impl FpaaBoard for SimulatedBoard {
 /// The real Pi.Ka through `pika serve` (crates/aarnn-an231). Only status,
 /// band, rhythm and measure requests are sent: no programming, no heal,
 /// no routing or clock pokes beyond the service's own `band` operation.
+/// A slot is measured by its CAB: the service reads the pin its record
+/// routes that CAB to and names it in the reply.
 pub struct PikaServeBoard {
     client: PikaClient,
     addr: String,
@@ -502,11 +526,19 @@ impl FpaaBoard for PikaServeBoard {
         parse_rhythm(hz, &v)
     }
 
-    fn measure(&mut self, chip: usize, expected_hz: f64) -> Result<Measurement, BoardError> {
-        let hz = self
+    fn measure(&mut self, slot: FpaaSlot, expected_hz: f64) -> Result<Measurement, BoardError> {
+        let (hz, pin) = self
             .client
-            .measure(chip, expected_hz)
+            .measure_cab(slot.chip, slot.cab, expected_hz)
             .map_err(|e| map_client("measure", e))?;
+        // A service older than routes reads IO5P whatever CAB was named:
+        // right for CAB 1 of Okika `4osc` only.
+        if pin.is_none() && slot.cab != 1 {
+            return Err(BoardError::Unsupported(format!(
+                "measuring chip {} CAB {} (the service names no pin)",
+                slot.chip, slot.cab
+            )));
+        }
         if !(hz.is_finite() && hz > 0.0) {
             return Err(BoardError::Protocol(format!("measured {hz} Hz")));
         }
@@ -546,10 +578,22 @@ mod tests {
         b.prepare(slot, 1.0, 100.0).unwrap();
         let applied = b.set_rhythm(slot, 10.0).unwrap();
         assert_eq!(applied.requested_hz, 10.0);
-        let m = b.measure(2, 10.0).unwrap();
+        let m = b.measure(slot, 10.0).unwrap();
         assert!((m.hz - 10.0).abs() / 10.0 < 0.03, "{}", m.hz);
         assert!(m.uncertainty_hz > 0.0);
-        assert!(b.measure(1, 10.0).is_err(), "idle chip");
+        assert!(
+            b.measure(FpaaSlot { chip: 1, cab: 1 }, 10.0).is_err(),
+            "idle chip"
+        );
+        // A second slot on the chip runs and is measured on its own.
+        let other = FpaaSlot { chip: 2, cab: 3 };
+        b.prepare(other, 1.0, 100.0).unwrap();
+        b.set_rhythm(other, 40.0).unwrap();
+        let m3 = b.measure(other, 40.0).unwrap();
+        assert!((m3.hz / 40.0 - 1.0).abs() < 0.03, "{}", m3.hz);
+        let m2 = b.measure(slot, 10.0).unwrap();
+        assert!((m2.hz / 10.0 - 1.0).abs() < 0.03, "{}", m2.hz);
+        assert!(b.true_slot_hz(other).is_some_and(|h| h > 30.0));
         assert!(b.prepare(slot, 0.01, 100.0).is_err());
         b.set_needs_heal(true);
         assert!(b.status().unwrap().usable().is_err());

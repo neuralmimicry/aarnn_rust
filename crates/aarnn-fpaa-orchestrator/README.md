@@ -317,9 +317,16 @@ researched and `crates/aarnn-an231` is unchanged.
 **Resources, not chips.** Capacity is counted in CABs (four per chip;
 op-amps, capacitor banks, comparators and IO cells as the routing decode
 exposes them). `FPAA_GATEWAY_CABS` lists, per board, which CABs hold which
-circuit and which one drives the chip's measured output (one per chip:
-`pika serve` measures one output). Today's primary puts a measured
-`sine_oscillator` in CAB 1 of each chip; composed primaries add more. Each
+circuit and which drive a measured output. A chip has one measured output
+per IO5 pin its primary routes a comparator to, so at most one measured CAB
+per (chip, pin): Okika `4osc` (the production primary today) puts a measured
+`sine_oscillator` in CAB 1 of each chip on IO5P; the two-slot primary
+(`aarnn_an231::routing::two_slot_primary`, `FPAA_GATEWAY_CABS=two-slot`)
+puts one in CAB 2 on IO5P and one in CAB 3 on IO5N, so a Pi.Ka offers eight
+measured rhythms. `pika serve` measures each CAB on the pin its record
+routes it to and names that pin in its reply; the gateway refuses a reply
+that does not confirm a configured pin (a service older than pins reads
+IO5P whatever is asked). Each
 kernel declares what an instance consumes (`catalogue::ResourceDemand`):
 `fpaa_rhythm` needs one `sine_oscillator` CAB with a measured output and is
 shareable; the seven analogue kernels are whole-chip primaries no gateway
@@ -372,8 +379,8 @@ heartbeats; `fpaa:control` revokes any lease or stops all leasing
 | `DELETE /fpaa/v1/leases/{id}` | owner, or `fpaa:control` (revoke) | → `{released, revoked}` |
 | `POST /fpaa/v1/leases/{id}/band` | owner, leased CAB | `{chip, cab, lo_hz, hi_hz}` → `{applied, ...}`; 409 `band_conflict` |
 | `POST /fpaa/v1/leases/{id}/rhythm` | owner, leased CAB, Hz within the lease's band | `{chip, cab, hz, tolerance_pct?}` → `pika serve`'s rhythm report + `gateway_ms`, `board_id`, or `{kept_shared_setpoint, expected_hz}`; 409 `share_conflict` (`alternative`) |
-| `POST /fpaa/v1/leases/{id}/measure` | owner, leased measured CAB | `{chip, expected_hz}` → `{chip, hz, uncertainty_hz, gateway_ms, board_id, cached_age_ms?}` |
-| `GET /fpaa/v1/status` | `fpaa:observe` | `boards` (usability, packing), `slots` (board, local chip, circuit, measurable, state, consumers, setpoint), leases, queue, `resources_total`/`resources_in_use`, `packing_efficiency`, `consumers`, `shared_leases`, `stack_positions_used`/`max`, policy, counters |
+| `POST /fpaa/v1/leases/{id}/measure` | owner, leased measured CAB | `{chip, cab?, expected_hz}` (`cab` required when the lease holds both measured CABs of the chip; send it only to a gateway whose status lists `pin`) → `{chip, cab, pin, hz, uncertainty_hz, gateway_ms, board_id, cached_age_ms?}` |
+| `GET /fpaa/v1/status` | `fpaa:observe` | `boards` (usability, packing), `slots` (board, local chip, circuit, measurable, `pin` of a measured CAB, state, consumers, setpoint), leases, queue, `resources_total`/`resources_in_use`, `packing_efficiency`, `consumers`, `shared_leases`, `stack_positions_used`/`max`, policy, counters |
 | `POST /fpaa/v1/admin/stop`, `/resume` | `fpaa:control` | emergency stop: revoke all, refuse new leases |
 | `GET /healthz`, `GET /metrics` | none | `{"ok":true}`; Prometheus text (`fpaa_gateway_*{host,board}`, including `fpaa_gateway_packing_efficiency`, `fpaa_gateway_circuit_consumers`, `fpaa_gateway_stack_positions`) |
 
@@ -412,7 +419,7 @@ Gateway environment:
 | `FPAA_GATEWAY_BACKEND` | `pika` | `sim[:SEED]`: built-in simulated boards (`FPAA_GATEWAY_SIM_BOARDS`, default 1); the gateway then reports `hardware: false` |
 | `FPAA_GATEWAY_HOST` | this host's short name | board ids are `host:index` |
 | `FPAA_GATEWAY_ADVERTISE_URL` | `http://<host>:<port>` | the URL nodes use |
-| `FPAA_GATEWAY_CABS` | `0:1,1:1,2:1,3:1` | per board: `chip:cab[=circuit[:measured]]` (bare = measured `sine_oscillator`); `FPAA_GATEWAY_SLOTS` is the older name |
+| `FPAA_GATEWAY_CABS` | `0:1,1:1,2:1,3:1` | per board: `chip:cab[=circuit[:measured\|:io5p\|:io5n]]` (bare = measured `sine_oscillator` on IO5P; `io5n` for a chip's second measured CAB), or `two-slot` (CAB 2 on IO5P and CAB 3 on IO5N of four chips; needs a `pika serve` with pins and the two-slot primary); `FPAA_GATEWAY_SLOTS` is the older name |
 | `FPAA_GATEWAY_REACH_HZ` | `0.5,120` | bands and rhythms are limited to this |
 | `FPAA_GATEWAY_ALLOW_BAND` | off | forward `band` (sets the chip's CAB clock through `pika serve`) |
 | `FPAA_GATEWAY_LEASE_TTL_S`, `FPAA_GATEWAY_RENEW_S`, `FPAA_GATEWAY_RESERVE_S` | 30, 10, 20 | lease timing |
@@ -454,7 +461,9 @@ means anything to it).
   re-read every 30 s in the background; boards of one stack share an
   endpoint and are one member);
 - only CABs holding the kernel's circuit (with a measured output when it
-  needs one) are offered;
+  needs one) are offered, each with the pin it is measured on; the slot
+  table gives one rhythm per measured output (two per chip on a two-slot
+  board, one otherwise);
 - each member's chips get global ids once (best first), so the
   orchestrator core is unchanged; `locate` maps an id back to the physical
   board (`host:index`) and its own chip, and circuit records carry

@@ -13,6 +13,12 @@
 //!
 //! Each chip has its own random stream, so a chip's answers depend only on
 //! the requests for that chip, whatever other nodes do to other chips.
+//!
+//! With `routes` the stand-in's record routes those CABs to IO5 pins (the
+//! two-slot primary: CAB 2 on IO5P, CAB 3 on IO5N), lists them as `slots`
+//! in its status and measures by `cab` or `pin` as the real service does,
+//! naming the pin in the reply. Without routes it answers as a service
+//! with Okika `4osc`: every measurement reads CAB 1 on IO5P.
 //! Every operation received is recorded ([`MockPika::ops`]), including
 //! ones the real service has and a gateway must never forward (`program`,
 //! `heal`, `sweep`, ...): those are refused here.
@@ -24,6 +30,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
+use aarnn_an231::routing::Io5Pin;
 use serde_json::{Value, json};
 
 use crate::board::{FpaaBoard, FpaaSlot, SimulatedBoard, SimulatedBoardConfig};
@@ -37,6 +44,13 @@ pub struct MockPikaConfig {
     /// Band every CAB starts with (the real service keeps the chip's last
     /// clock band).
     pub band_hz: (f64, f64),
+    /// Oscillator CABs routed to a measured pin, the same on every chip
+    /// (empty: no routes, CAB 1 on IO5P).
+    pub routes: Vec<(u8, Io5Pin)>,
+    /// Answer as a service older than pins: `measure` ignores `cab` and
+    /// `pin`, reads the first of `cabs` (the one on IO5P) and names no pin;
+    /// the status lists no slots.
+    pub legacy: bool,
 }
 
 impl Default for MockPikaConfig {
@@ -47,12 +61,17 @@ impl Default for MockPikaConfig {
             cabs: vec![1],
             reject_probability: 0.0,
             band_hz: (1.0, 100.0),
+            routes: Vec::new(),
+            legacy: false,
         }
     }
 }
 
 struct State {
     chips: Vec<SimulatedBoard>,
+    routes: Vec<(u8, Io5Pin)>,
+    /// `Some(cab)`: a service older than pins, reading `cab` (IO5P).
+    legacy: Option<u8>,
     ready: bool,
     needs_heal: bool,
     updates: u64,
@@ -73,12 +92,11 @@ impl State {
                 .map(|c| c as usize)
                 .ok_or_else(|| "missing chip".to_string())
         };
-        let cab = || {
-            req.get("cab")
-                .and_then(Value::as_u64)
-                .and_then(|c| u8::try_from(c).ok())
-                .unwrap_or(1)
-        };
+        let named_cab = req
+            .get("cab")
+            .and_then(Value::as_u64)
+            .and_then(|c| u8::try_from(c).ok());
+        let cab = || named_cab.unwrap_or(1);
         let f = |k: &str| {
             req.get(k)
                 .and_then(Value::as_f64)
@@ -92,6 +110,13 @@ impl State {
                 "auto_heals": 0,
                 "needs_heal": self.needs_heal,
                 "primary": "fnv1a64:simulated",
+                "slots": (0..if self.legacy.is_some() { 0 } else { self.chips.len() })
+                    .flat_map(|chip| {
+                        self.routes
+                            .iter()
+                            .map(move |(cab, pin)| json!({"chip": chip, "pin": pin, "cab": cab}))
+                    })
+                    .collect::<Vec<_>>(),
             })),
             "band" => {
                 let (chip, cab, lo, hi) = (chip()?, cab(), f("lo")?, f("hi")?);
@@ -128,11 +153,67 @@ impl State {
             }
             "measure" => {
                 let (chip, expected) = (chip()?, f("expected_hz")?);
+                if let Some(cab) = self.legacy {
+                    let board = self.chips.get_mut(chip).ok_or("no such chip")?;
+                    let m = board
+                        .measure(FpaaSlot { chip, cab }, expected)
+                        .map_err(|e| e.to_string())?;
+                    return Ok(json!({"chip": chip, "freq_hz": m.hz, "elapsed_ms": 0}));
+                }
+                let pin = match req.get("pin") {
+                    None | Some(Value::Null) => None,
+                    Some(p) => Some(
+                        serde_json::from_value::<Io5Pin>(p.clone())
+                            .map_err(|e| format!("bad request: pin: {e}"))?,
+                    ),
+                };
+                let (cab, pin) = self.measured_slot(named_cab, pin)?;
                 let board = self.chips.get_mut(chip).ok_or("no such chip")?;
-                let m = board.measure(chip, expected).map_err(|e| e.to_string())?;
-                Ok(json!({"chip": chip, "freq_hz": m.hz, "elapsed_ms": 0}))
+                let m = board
+                    .measure(FpaaSlot { chip, cab }, expected)
+                    .map_err(|e| e.to_string())?;
+                Ok(json!({"chip": chip, "cab": cab, "pin": pin, "freq_hz": m.hz, "elapsed_ms": 0}))
             }
             other => Err(format!("bad request: unknown variant `{other}`")),
+        }
+    }
+
+    /// The oscillator CAB and pin a measurement reads, as the service
+    /// resolves them through its record.
+    fn measured_slot(&self, cab: Option<u8>, pin: Option<Io5Pin>) -> Result<(u8, Io5Pin), String> {
+        if self.routes.is_empty() {
+            // Okika 4osc: IO5P is CAB1's analogue output.
+            return match (cab.unwrap_or(1), pin.unwrap_or_default()) {
+                (1, Io5Pin::P) => Ok((1, Io5Pin::P)),
+                (1, Io5Pin::N) => Err("no oscillator is routed to IO5N".into()),
+                (c, _) => Err(format!("CAB {c} reaches no IO5 pin in this design")),
+            };
+        }
+        let by_cab = cab.map(|c| {
+            self.routes
+                .iter()
+                .find(|(rc, _)| *rc == c)
+                .copied()
+                .ok_or_else(|| format!("CAB {c} is not routed to a measured pin"))
+        });
+        let by_pin = |p: Io5Pin| {
+            self.routes
+                .iter()
+                .find(|(_, rp)| *rp == p)
+                .copied()
+                .ok_or_else(|| format!("no oscillator is routed to {p}"))
+        };
+        match (by_cab, pin) {
+            (Some(r), None) => r,
+            (Some(r), Some(p)) => {
+                let r = r?;
+                if r.1 == p {
+                    Ok(r)
+                } else {
+                    Err(format!("CAB {} is on {}, not {p}", r.0, r.1))
+                }
+            }
+            (None, p) => by_pin(p.unwrap_or_default()),
         }
     }
 }
@@ -170,6 +251,8 @@ impl MockPika {
             .collect();
         let state = Arc::new(Mutex::new(State {
             chips,
+            routes: cfg.routes.clone(),
+            legacy: cfg.legacy.then(|| cfg.cabs.first().copied().unwrap_or(1)),
             ready: true,
             needs_heal: false,
             updates: 0,
@@ -297,12 +380,48 @@ mod tests {
         let hz = c.measure(1, 10.0).unwrap();
         assert!((hz / 10.0 - 1.0).abs() < 0.03, "{hz}");
         assert!(c.measure(2, 10.0).is_err(), "idle chip");
+        // Without routes, CAB 1 on IO5P only.
+        assert_eq!(c.measure_cab(1, 1, 10.0).unwrap().1, Some(Io5Pin::P));
+        assert!(c.measure_pin(1, Io5Pin::N, 10.0).is_err());
         assert!(c.request(&json!({"op": "program", "file": "x"})).is_err());
         assert_eq!(
             mock.ops(),
-            vec!["status", "rhythm", "measure", "measure", "program"]
+            vec![
+                "status", "rhythm", "measure", "measure", "measure", "measure", "program"
+            ]
         );
         mock.set_ready(false);
         assert!(!c.ready().unwrap());
+    }
+
+    #[test]
+    fn two_routed_oscillators_per_chip_are_measured_apart() {
+        let mock = MockPika::start(MockPikaConfig {
+            cabs: vec![2, 3],
+            routes: vec![(2, Io5Pin::P), (3, Io5Pin::N)],
+            ..MockPikaConfig::default()
+        })
+        .unwrap();
+        let mut c = PikaClient::new(&mock.addr(), Duration::from_secs(2));
+        assert_eq!(c.slots().unwrap().len(), 8);
+        c.rhythm(0, 2, 10.0).unwrap();
+        c.rhythm(0, 3, 40.0).unwrap();
+        let p = c.measure_pin(0, Io5Pin::P, 10.0).unwrap();
+        let n = c.measure_pin(0, Io5Pin::N, 40.0).unwrap();
+        assert!(
+            (p / 10.0 - 1.0).abs() < 0.03 && (n / 40.0 - 1.0).abs() < 0.03,
+            "{p} {n}"
+        );
+        let (hz, pin) = c.measure_cab(0, 3, 40.0).unwrap();
+        assert_eq!(pin, Some(Io5Pin::N));
+        assert!((hz / 40.0 - 1.0).abs() < 0.03);
+        // A CAB without a route, or a pin that disagrees with the CAB: refused.
+        assert!(c.measure_cab(0, 1, 10.0).is_err());
+        assert!(
+            c.request(
+                &json!({"op": "measure", "chip": 0, "cab": 2, "pin": "N", "expected_hz": 10.0})
+            )
+            .is_err()
+        );
     }
 }
