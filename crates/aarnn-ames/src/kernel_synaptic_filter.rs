@@ -769,6 +769,10 @@ pub(crate) struct SectionSpec<'a> {
     /// receiving a block sum, and the host-write sampling rules do not
     /// apply. Its full scale is then `input_fs / onchip_block_gain`.
     pub on_chip: bool,
+    /// Put the state rail at the steady state of a held full-scale input
+    /// (Cin = Cout, so g / (1 - p) = 1): the state can then clip only when
+    /// the input does. `state_max` is unused.
+    pub rail_at_input_ss: bool,
 }
 
 /// Engine-equivalent deposit of one tick of a decimated section that
@@ -846,14 +850,22 @@ pub(crate) fn synth_section(
     };
     let mut input_fs = s.input_max * s.headroom * kfac;
     let mut state_fs = s.state_max * s.headroom;
-    let want_cin = input_fs / state_fs / per_cin;
-    let cin = util::finite_or(want_cin, 1.0).round().clamp(1.0, 255.0);
-    if want_cin < 0.5 {
-        // Even Cin = 1 deposits too much: widen the input range.
-        input_fs = state_fs * per_cin * cin;
-    } else if want_cin > 255.5 {
-        state_fs = input_fs / (per_cin * cin);
-    }
+    let cin = if s.rail_at_input_ss {
+        // A held full-scale input settles at g / (1 - p) = Cin / Cout of
+        // the rail, per clock or per decimated tick alike.
+        state_fs = input_fs / (per_cin * co);
+        co
+    } else {
+        let want_cin = input_fs / state_fs / per_cin;
+        let cin = util::finite_or(want_cin, 1.0).round().clamp(1.0, 255.0);
+        if want_cin < 0.5 {
+            // Even Cin = 1 deposits too much: widen the input range.
+            input_fs = state_fs * per_cin * cin;
+        } else if want_cin > 255.5 {
+            state_fs = input_fs / (per_cin * cin);
+        }
+        cin
+    };
     let nominal = per_cin * cin;
     let host_gain_correction = (input_fs / state_fs) / nominal;
     let codes = BilinearFilter {
@@ -917,6 +929,7 @@ pub fn synthesize(
                 f_want,
                 host_sync: g.host_sync,
                 on_chip: false,
+                rail_at_input_ss: false,
             },
             r.dt_ms,
             hold_ms,

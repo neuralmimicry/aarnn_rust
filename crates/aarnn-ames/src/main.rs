@@ -324,7 +324,19 @@ enum KernelCmd {
         /// Host write/read timing jitter, 1 sigma, microseconds (ASSUMED).
         #[arg(long, default_value_t = 20.0)]
         host_jitter_us: f64,
+        /// Calcium full scale: from the training maximum, from the input
+        /// full scale (steady state of a held full-scale input), or both
+        /// (each class twice, the second suffixed /ca-input).
+        #[arg(long, value_enum, default_value_t = CaRangeArg::Both)]
+        ca_range: CaRangeArg,
     },
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum CaRangeArg {
+    Training,
+    Input,
+    Both,
 }
 
 #[derive(Subcommand)]
@@ -476,7 +488,9 @@ fn run(cli: Cli) -> Result<()> {
                 tau_ms,
                 branching_gain,
                 host_jitter_us,
+                ca_range,
             } => {
+                use kernel_active_dendrite::CaRange;
                 let mut bio = aarnn_rust::config::AarnnBioParams::default();
                 if let Some(t) = tau_ms {
                     if t.len() != 2
@@ -494,6 +508,11 @@ fn run(cli: Cli) -> Result<()> {
                     device_seeds,
                     threads,
                     host_jitter_us,
+                    ca_ranges: match ca_range {
+                        CaRangeArg::Training => vec![CaRange::Training],
+                        CaRangeArg::Input => vec![CaRange::InputFs],
+                        CaRangeArg::Both => vec![CaRange::Training, CaRange::InputFs],
+                    },
                 };
                 let rep = kernel_active_dendrite::run(
                     &bio,

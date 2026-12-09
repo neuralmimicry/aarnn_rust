@@ -104,7 +104,7 @@ cargo run -p aarnn-ames --bin ames -- compile --variant b --backend an231e04 --o
 cargo run -p aarnn-ames --bin ames -- experiment first --budget full --out D --registry R
 cargo run -p aarnn-ames --bin ames -- registry --root R list|verify|show ID|rebuild-index
 cargo run -p aarnn-ames --bin ames -- --device pika-measured kernel synaptic-filter --out D [--tau-ms 5,300,10]
-cargo run -p aarnn-ames --bin ames -- --device pika-measured kernel active-dendrite --out D [--tau-ms 400,1200]
+cargo run -p aarnn-ames --bin ames -- --device pika-measured kernel active-dendrite --out D [--tau-ms 400,1200] [--ca-range training|input|both]
 ```
 
 Heavy runs belong in a memory-capped scope, for example `systemd-run --user --scope -p MemoryMax=12G ames experiment first ...`. Rerun the same command to resume a cancelled search.

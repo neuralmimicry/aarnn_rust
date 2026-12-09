@@ -419,6 +419,30 @@ pub enum TriggerSite {
     Dither,
 }
 
+/// How the calcium section's full scale is set. Both come from the
+/// training suite only; they trade resolution for headroom.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum CaRange {
+    /// The largest calcium on the training suite, times the headroom. Finer
+    /// steps near the threshold, but drive the training never held long
+    /// enough can clip calcium while the input still has room.
+    Training,
+    /// The steady state of a held full-scale input, influx * drive_fs /
+    /// (1 - d_ca) (Cin = Cout): calcium can clip only when the input DAC
+    /// does.
+    InputFs,
+}
+
+impl CaRange {
+    pub fn suffix(self) -> &'static str {
+        match self {
+            CaRange::Training => "",
+            CaRange::InputFs => "/ca-input",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AdGenome {
     pub trigger: TriggerSite,
@@ -426,8 +450,10 @@ pub struct AdGenome {
     pub ca_m: f64,
     /// Plateau section clocks per step (lut-trigger only).
     pub plateau_m: f64,
-    /// Calcium range as a multiple of the training maximum.
+    /// Input range (and, with `CaRange::Training`, calcium range) as a
+    /// multiple of the training maximum.
     pub headroom: f64,
+    pub ca_range: CaRange,
     pub dac_bits: u8,
     /// ADC bits (host-trigger and lut-trigger).
     pub adc_bits: u8,
@@ -475,12 +501,16 @@ impl AdGenome {
 pub struct AdScales {
     pub deposit_max: f64,
     pub ca_max: f64,
+    /// Calcium for the largest deposit held: deposit_max / (1 - d_ca), the
+    /// input-ranged calcium full scale at headroom 1.
+    pub ca_input_ss: f64,
 }
 
 pub fn scales(r: &AdReference, train: &[AdStimulus]) -> AdScales {
     let mut sc = AdScales {
         deposit_max: 1e-9,
         ca_max: 1e-9,
+        ca_input_ss: 0.0,
     };
     for s in train {
         let tr = engine(r, s);
@@ -489,6 +519,7 @@ pub fn scales(r: &AdReference, train: &[AdStimulus]) -> AdScales {
             sc.ca_max = sc.ca_max.max(tr.ca[k]);
         }
     }
+    sc.ca_input_ss = sc.deposit_max / (1.0 - r.ca_decay);
     sc
 }
 
@@ -565,6 +596,7 @@ pub fn synthesize(
             f_want: g.ca_m / dt_s,
             host_sync: g.host_sync,
             on_chip: false,
+            rail_at_input_ss: g.ca_range == CaRange::InputFs,
         },
         r.dt_ms,
         hold_ms,
@@ -629,6 +661,7 @@ pub fn synthesize(
                     f_want: g.plateau_m / dt_s,
                     host_sync: true,
                     on_chip: true,
+                    rail_at_input_ss: false,
                 },
                 r.dt_ms,
                 hold_ms,
@@ -1167,6 +1200,8 @@ pub struct AdExperimentConfig {
     pub device_seeds: usize,
     pub threads: usize,
     pub host_jitter_us: f64,
+    /// Calcium ranging schemes; each class is run once per scheme.
+    pub ca_ranges: Vec<CaRange>,
 }
 
 impl Default for AdExperimentConfig {
@@ -1176,6 +1211,7 @@ impl Default for AdExperimentConfig {
             device_seeds: 8,
             threads: 0,
             host_jitter_us: 20.0,
+            ca_ranges: vec![CaRange::Training, CaRange::InputFs],
         }
     }
 }
@@ -1188,13 +1224,39 @@ const DITHER_CLOCKS: [f64; 3] = [250.0e3, 1.0e6, 4.0e6];
 const TUNE_INSTANCES: u64 = 8;
 const TUNE_PASSES: usize = 3;
 
-/// The candidate classes compared, each tuned on the training suite only.
-fn classes() -> Vec<(&'static str, &'static str, AdGenome)> {
+/// The candidate classes compared, each tuned on the training suite only,
+/// once per calcium ranging scheme.
+fn classes(ranges: &[CaRange]) -> Vec<(String, String, AdGenome)> {
+    base_classes()
+        .into_iter()
+        .flat_map(|(name, description, g)| {
+            ranges.iter().map(move |&ca_range| {
+                let description = match ca_range {
+                    CaRange::Training => description.to_string(),
+                    CaRange::InputFs => format!(
+                        "{description}; calcium ranged from the input full scale (clips only when the input does)"
+                    ),
+                };
+                (
+                    format!("{name}{}", ca_range.suffix()),
+                    description,
+                    AdGenome {
+                        ca_range,
+                        ..g.clone()
+                    },
+                )
+            })
+        })
+        .collect()
+}
+
+fn base_classes() -> Vec<(&'static str, &'static str, AdGenome)> {
     let base = |trigger, dac, adc, sync, k| AdGenome {
         trigger,
         ca_m: 2.0,
         plateau_m: 0.5,
         headroom: 1.5,
+        ca_range: CaRange::Training,
         dac_bits: dac,
         adc_bits: adc,
         host_sync: sync,
@@ -1400,7 +1462,10 @@ pub fn run(
         .collect();
     let sc = scales(&r, &train);
     let mut candidates = Vec::new();
-    for (name, description, g0) in classes() {
+    if cfg.ca_ranges.is_empty() {
+        return Err(AmesError::invalid("no calcium ranging scheme to run"));
+    }
+    for (name, description, g0) in classes(&cfg.ca_ranges) {
         log(&format!("tuning {name} on the training suite"));
         let g = tune(&r, &g0, &train, dev, &tune_cfg, cfg.threads)?;
         let design = synthesize(&r, &g, &sc, dev, cfg.host_jitter_us)?;
@@ -1428,8 +1493,8 @@ pub fn run(
             v = design.violations.len()
         ));
         candidates.push(AdCandidate {
-            name: name.into(),
-            description: description.into(),
+            name,
+            description,
             design,
             train: train_m,
             heldout: held,
@@ -1537,6 +1602,18 @@ pub fn summary(rep: &AdReport) -> String {
             _ => String::new(),
         };
         for b in std::iter::once(&d.ca).chain(d.plateau.as_ref()) {
+            // The calcium row also gives its rail in engine units (the
+            // threshold is 1 unit by default).
+            let other = if std::ptr::eq(b, &d.ca) {
+                let rail = format!("calcium rail {:.2}", ca_units(d));
+                if other.is_empty() {
+                    rail
+                } else {
+                    format!("{rail}; {other}")
+                }
+            } else {
+                other.clone()
+            };
             s.push_str(&format!(
                 "| {} | {} | {:.1} | {}/{} | {} | {} | {} | {} | {:.6} / {:.6} | {} | {} |\n",
                 c.name,
@@ -1611,6 +1688,7 @@ mod tests {
             ca_m: 2.0,
             plateau_m: 0.5,
             headroom: 1.5,
+            ca_range: CaRange::Training,
             dac_bits: 16,
             adc_bits: 16,
             host_sync: true,
@@ -1755,6 +1833,51 @@ mod tests {
         };
         let (n1, n16) = (noise(1), noise(16));
         assert!(n1 > 1.5 * n16, "k=1 {n1}, k=16 {n16}");
+    }
+
+    #[test]
+    fn an_input_ranged_calcium_section_clips_only_with_its_input() {
+        // Ranged from the input, the calcium rail is the steady state of a
+        // held full-scale input (Cin = Cout), at every clock including a
+        // decimated one. Ranged from the training maximum, a drive above
+        // anything the training held (12 onset currents here) clips calcium
+        // while the input still has room, and the plateau falls short.
+        let r = reference();
+        let dev = An231e04::pika_measured().model;
+        let train = suite(&r, Split::Train, 3);
+        let sc = scales(&r, &train);
+        for ca_m in [2.0, 1.0, 0.5] {
+            let g = AdGenome {
+                ca_m,
+                ca_range: CaRange::InputFs,
+                ..genome(TriggerSite::Host, 1)
+            };
+            let d = synthesize(&r, &g, &sc, &dev, 20.0).unwrap();
+            assert!(d.violations.is_empty(), "m {ca_m}: {:?}", d.violations);
+            assert_eq!(d.ca.codes.cin, d.ca.codes.cout, "m {ca_m}");
+            let p_update = d.ca.step_decay.powi(d.ca.steps_per_update as i32);
+            let rail = d.ca.input_fs / (1.0 - p_update);
+            assert!((ca_units(&d) / rail - 1.0).abs() < 1e-9, "m {ca_m}");
+        }
+        // Calcium at 1 kHz (Cout 2), where the training-range Cin rounds to
+        // a rail of about 8.4; at 2 kHz (Cout 1) Cin = 1 already widens it.
+        let design = |ca_range| {
+            let g = AdGenome {
+                ca_m: 1.0,
+                ca_range,
+                ..genome(TriggerSite::Host, 1)
+            };
+            synthesize(&r, &g, &sc, &dev, 20.0).unwrap()
+        };
+        let (dt, di) = (design(CaRange::Training), design(CaRange::InputFs));
+        // At headroom 1.5 the input reaches 1.5 * 8.4 onset currents.
+        let (ct, ci) = (ca_units(&dt), ca_units(&di));
+        assert!(ct < 12.0 && ci > 12.0, "rails: training {ct}, input {ci}");
+        let s = vec![stepped(&r, "t", Split::HeldOut, &[2.0, 12.0])];
+        let et = evaluate(&dt, &r, &s, &dev, &ideal()).unwrap();
+        let ei = evaluate(&di, &r, &s, &dev, &ideal()).unwrap();
+        assert!(et.curve_err > 0.02, "training range {et:?}");
+        assert!(ei.curve_err < 0.01, "input range {ei:?}");
     }
 
     #[test]
