@@ -24,6 +24,7 @@ use aarnn_ames::fpaa_calibration::{self, TonicTrim};
 use aarnn_ames::fpaa_resource_model::{An231e04, FpaaDevice};
 use aarnn_ames::gnat_analysis::{self, GnatConfig};
 use aarnn_ames::hardware_compiler::{An231e04Backend, HardwareBackend, SimulatedBackend};
+use aarnn_ames::kernel_active_dendrite;
 use aarnn_ames::kernel_synaptic_filter;
 use aarnn_ames::morphology_extractor::ProceduralLayout;
 use aarnn_ames::optimisation_engine::{self, ConstraintMode, NoSurrogate, OptimiserConfig};
@@ -307,6 +308,47 @@ enum KernelCmd {
         #[arg(long, default_value_t = 20.0)]
         host_jitter_us: f64,
     },
+    /// The active dendritic compartment
+    /// (`aarnn::dynamics::apply_active_dendritic_compartment`): a calcium
+    /// FilterBilinear section with the plateau trigger on the host, in a
+    /// LUT, at a comparator or at a dithered comparator; tuned on a
+    /// training suite, judged on held-out inputs over several device
+    /// instances.
+    ActiveDendrite {
+        #[arg(long)]
+        out: PathBuf,
+        #[arg(long, default_value_t = 1)]
+        seed: u64,
+        /// Engine step (ms).
+        #[arg(long, default_value_t = 1.0)]
+        dt_ms: f64,
+        #[arg(long, default_value_t = 8)]
+        device_seeds: usize,
+        #[arg(long, default_value_t = 0)]
+        threads: usize,
+        /// Calcium,plateau time constants in ms, overriding the engine
+        /// defaults (120,350); the GA's ranges reach 400 and 1200.
+        #[arg(long, value_delimiter = ',')]
+        tau_ms: Option<Vec<f64>>,
+        /// Morphology's branching factor in [1, 3] (1 without morphology).
+        #[arg(long, default_value_t = 1.0)]
+        branching_gain: f64,
+        /// Host write/read timing jitter, 1 sigma, microseconds (ASSUMED).
+        #[arg(long, default_value_t = 20.0)]
+        host_jitter_us: f64,
+        /// Calcium full scale: from the training maximum, from the input
+        /// full scale (steady state of a held full-scale input), or both
+        /// (each class twice, the second suffixed /ca-input).
+        #[arg(long, value_enum, default_value_t = CaRangeArg::Both)]
+        ca_range: CaRangeArg,
+    },
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum CaRangeArg {
+    Training,
+    Input,
+    Both,
 }
 
 #[derive(Subcommand)]
@@ -446,6 +488,55 @@ fn run(cli: Cli) -> Result<()> {
                 std::fs::create_dir_all(&out).map_err(|e| AmesError::io(&out, e))?;
                 util::write_json(&out.join("report.json"), &rep)?;
                 let md = kernel_synaptic_filter::summary(&rep);
+                util::atomic_write(&out.join("summary.md"), md.as_bytes())?;
+                print!("{md}");
+            }
+            KernelCmd::ActiveDendrite {
+                out,
+                seed,
+                dt_ms,
+                device_seeds,
+                threads,
+                tau_ms,
+                branching_gain,
+                host_jitter_us,
+                ca_range,
+            } => {
+                use kernel_active_dendrite::CaRange;
+                let mut bio = aarnn_rust::config::AarnnBioParams::default();
+                if let Some(t) = tau_ms {
+                    if t.len() != 2
+                        || t.iter()
+                            .any(|x| !(x.is_finite() && *x > 0.0 && *x <= 10_000.0))
+                    {
+                        return Err(AmesError::invalid(
+                            "--tau-ms takes two values in (0, 10000], e.g. 120,350",
+                        ));
+                    }
+                    (bio.dendritic_ca_tau_ms, bio.dendritic_plateau_tau_ms) = (t[0], t[1]);
+                }
+                let cfg = kernel_active_dendrite::AdExperimentConfig {
+                    seed,
+                    device_seeds,
+                    threads,
+                    host_jitter_us,
+                    ca_ranges: match ca_range {
+                        CaRangeArg::Training => vec![CaRange::Training],
+                        CaRangeArg::Input => vec![CaRange::InputFs],
+                        CaRangeArg::Both => vec![CaRange::Training, CaRange::InputFs],
+                    },
+                };
+                let rep = kernel_active_dendrite::run(
+                    &bio,
+                    dt_ms,
+                    branching_gain,
+                    &device.model,
+                    &cfg,
+                    &mut |m| eprintln!("[ames] {m}"),
+                )?;
+                std::fs::create_dir_all(&out).map_err(|e| AmesError::io(&out, e))?;
+                util::write_json(&out.join("report.json"), &rep)?;
+                let md = kernel_active_dendrite::summary(&rep);
                 util::atomic_write(&out.join("summary.md"), md.as_bytes())?;
                 print!("{md}");
             }
