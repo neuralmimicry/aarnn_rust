@@ -1386,11 +1386,19 @@ fn tune(
         if !d.violations.is_empty() {
             return Ok(1.0e6 + d.violations.len() as f64);
         }
+        // Functional failures rank last (see the synaptic-filter refine).
         let mut w = 0.0f64;
+        let mut functional = true;
         for c in &cfgs {
-            w = w.max(evaluate(&d, r, train, dev, c)?.worst_ratio(&th));
+            let m = evaluate(&d, r, train, dev, c)?;
+            functional &= m.functional(&th);
+            w = w.max(m.worst_ratio(&th));
         }
-        Ok(w)
+        Ok(if functional {
+            w
+        } else {
+            sf::FUNCTIONAL_FAIL_RANK + w
+        })
     };
     let pick = |gs: Vec<AdGenome>, best: (f64, AdGenome)| -> Result<(f64, AdGenome)> {
         let scored = sf::par_map(&gs, threads, worst)?;

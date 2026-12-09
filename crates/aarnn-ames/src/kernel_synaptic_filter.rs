@@ -2010,6 +2010,10 @@ fn tune(
 /// namespace, never from the held-out seeds.
 const REFINE_INSTANCES: u64 = 8;
 const REFINE_PASSES: usize = 2;
+/// Added to the refinement score of a design that fails the functional
+/// verdict on a tuning instance (scores of passing designs stay below it
+/// unless a ratio exceeds it).
+pub(crate) const FUNCTIONAL_FAIL_RANK: f64 = 1.0e3;
 
 /// Coordinate descent on the training suite: each branch's clock, then the
 /// headroom, chosen to minimise the worst metric-to-threshold ratio over a
@@ -2037,11 +2041,23 @@ fn refine(
         if !d.violations.is_empty() {
             return Ok(f64::INFINITY);
         }
+        // A design that fails the functional verdict on any tuning instance
+        // ranks below every design that passes it: otherwise, when the
+        // biological verdict is out of reach (12-bit readouts on slow
+        // kernels), the descent can trade the functional verdict for a lower
+        // worst ratio.
         let mut w = 0.0f64;
+        let mut functional = true;
         for c in &cfgs {
-            w = w.max(evaluate(&d, r, train, dev, c)?.worst_ratio(&th));
+            let m = evaluate(&d, r, train, dev, c)?;
+            functional &= m.functional(&th);
+            w = w.max(m.worst_ratio(&th));
         }
-        Ok(w)
+        Ok(if functional {
+            w
+        } else {
+            FUNCTIONAL_FAIL_RANK + w
+        })
     };
     let pick = |gs: Vec<SfGenome>, best: (f64, SfGenome)| -> Result<(f64, SfGenome)> {
         let scored = par_map(&gs, threads, worst)?;
