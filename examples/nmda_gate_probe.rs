@@ -212,7 +212,10 @@ impl LayerStats {
 
 /// Accumulate the NMDA share of one layer after a step. `v_pre` is the
 /// potential the synaptic stage saw; `filtered` says whether the layer ran
-/// the temporal filter (depth >= 1).
+/// the temporal filter (depth >= 1). `cell_params` are the cells' own
+/// synaptic parameters (designed circuits mix NMDA-free and NMDA cell types);
+/// cells past its end use `default_params`.
+#[allow(clippy::too_many_arguments)]
 fn accumulate_drive(
     st: &mut LayerStats,
     gate: NmdaGate,
@@ -220,7 +223,8 @@ fn accumulate_drive(
     v_pre: &[f64],
     ampa: &[f64],
     nmda: &[f64],
-    params: SynapticDriveParams,
+    cell_params: &[SynapticDriveParams],
+    default_params: SynapticDriveParams,
 ) {
     for (j, v) in v_pre.iter().enumerate() {
         let factor = gate.charge_factor(Some(*v));
@@ -243,6 +247,7 @@ fn accumulate_drive(
             st.ampa_sum += a.max(0.0);
             st.nmda_sum += current;
         } else {
+            let params = cell_params.get(j).copied().unwrap_or(default_params);
             let sum = |d: f64| 1.0 / (1.0 - d.clamp(0.0, 1.0 - 1.0e-9));
             let a = (1.0 - params.nmda_ratio) * sum(params.decay_ampa);
             let n = params.nmda_ratio * factor * sum(params.decay_nmda);
@@ -267,6 +272,31 @@ fn main() -> Result<(), String> {
         &runner.net.aarnn_bio,
         precalculate_decays(dt, &runner.net.aarnn_bio),
     );
+    // Per-cell parameters (only needed for the depth-0 estimate).
+    let per_cell = |bio: &[aarnn_rust::config::AarnnBioParams]| -> Vec<SynapticDriveParams> {
+        if filtered {
+            return Vec::new();
+        }
+        bio.iter()
+            .map(|b| SynapticDriveParams::from_bio(b, precalculate_decays(dt, b)))
+            .collect()
+    };
+    #[cfg(feature = "growth3d")]
+    let (cell_params_h, cell_params_o): (
+        Vec<Vec<SynapticDriveParams>>,
+        Vec<SynapticDriveParams>,
+    ) = (
+        runner.bio_h.iter().map(|b| per_cell(b)).collect(),
+        per_cell(&runner.bio_o),
+    );
+    #[cfg(not(feature = "growth3d"))]
+    let (cell_params_h, cell_params_o): (
+        Vec<Vec<SynapticDriveParams>>,
+        Vec<SynapticDriveParams>,
+    ) = {
+        let _ = per_cell;
+        (Vec::new(), Vec::new())
+    };
     let s_count = runner.net.num_sensory_neurons;
     let layers = runner.v_h.len();
     let started = std::time::Instant::now();
@@ -328,6 +358,7 @@ fn main() -> Result<(), String> {
                         .get(l)
                         .and_then(|x| x.as_slice())
                         .unwrap_or(&[]),
+                    cell_params_h.get(l).map_or(&[], |c| c.as_slice()),
                     params,
                 );
             }
@@ -353,6 +384,7 @@ fn main() -> Result<(), String> {
                 &v_pre_o[..n],
                 runner.syn_ampa_o.as_slice().unwrap_or(&[]),
                 runner.syn_nmda_o.as_slice().unwrap_or(&[]),
+                &cell_params_o,
                 params,
             );
         }
