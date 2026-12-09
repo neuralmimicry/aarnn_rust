@@ -228,10 +228,12 @@ fn bilinear_filter_holds_on_slower_clocks() {
 /// its window's 250 Hz level: unchanged within the noise at 125 Hz, 0.68 %
 /// lower at 62.7 Hz. Read as a leak across the filter's integrator, an extra
 /// Cout-equivalent capacitor G / f_clk, both clocks give G near 9-13 units
-/// x Hz: about 0.2 units of Cout at 62.7 Hz. That is Inferred: the
-/// oscillator's amplitude or the band passes could move the level too.
+/// x Hz: about 0.2 units of Cout at 62.7 Hz. Timing CAB4's filter the same
+/// evening ruled that reading out (G = 2 +- 2, `tests/leak_timing.rs`), so
+/// the fall has another cause: the 62.7 Hz readout's clock quantisation, the
+/// band passes or CAB1's filter (open).
 #[test]
-fn slower_clock_level_falls_like_a_small_leak() {
+fn slower_clock_level_falls_slightly_at_62_hz() {
     let (_, levels) = points();
     let level = |w: u8, clock: f64| -> f64 {
         levels

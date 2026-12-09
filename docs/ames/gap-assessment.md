@@ -157,14 +157,27 @@ and 62.7 Hz CAB clocks, where Cout 1 and Cint 255 give tau 2.04 s and 4.07 s
   0.21 %, max 0.51 %, all inside the comparator's clock quantisation.
   `PIKA_MEASURED_CAB_CLOCK_MIN_HZ` is now 62.7 Hz (SYS1 prescaler 250, Clock0
   255), and `--device pika-measured` uses it.
-- **A small slow-clock effect is now resolved.** The chain's level fell
-  0.68 ± 0.13 % at 62.7 Hz against 250 Hz (0.16 ± 0.13 % at 125 Hz).
-  - Read as a leak across the filter's integrator, it is about 13 Cout units x Hz.
-  - That would make tau at Cout 1 about 17 % shorter at 62.7 Hz (10 % at 125 Hz,
-    5 % at 250 Hz), and tau at Cout 12 under 2 % shorter.
-  - This is DERIVED, not measured: tau at Cout 1 on slow clocks has not been timed.
-  - AMES lists it as a Derived fact (`ames --device pika-measured device`) and does
-    not model it.
+- **A small slow-clock effect in the level, then timed: no leak of that size.**
+  - The chain's level fell 0.68 ± 0.13 % at 62.7 Hz against 250 Hz (0.16 ± 0.13 %
+    at 125 Hz). Read as a leak across the filter's integrator, that would be about
+    13 Cout units x Hz, and tau at Cout 1 about 17 % shorter at 62.7 Hz.
+  - The same evening the filter's phase was timed at Cout 1 and 2 against the design,
+    on 1 kHz, 250 Hz, 125 Hz and 62.7 Hz clocks ([routing.md](../an231/routing.md),
+    "The slow-clock leak, timed").
+  - The leak is G = 2 ± 2 Cout units x Hz (MEASURED, CAB4 of chip 0, SoC 53-56 C).
+    13 is excluded: that leak would have moved the Cout 1 lag by 4.7 degrees on
+    62.7 Hz, and the measured move was under 1 degree.
+  - So tau at Cint 255, Cout 1 (4.07 s on 62.7 Hz) is within 3 ± 3 % of the model,
+    about 0.8 % per second of tau. The gain law held within 0.7 % on 125 Hz-1 kHz.
+  - AMES now lists the leak as a Measured fact (`ames --device pika-measured
+    device`). It does not model it, since it is within the capacitor quantisation
+    of a 1-2 unit Cout.
+  - Still open: what made the level fall (possibly the 62.7 Hz readout's clock
+    quantisation), and how the leak depends on temperature, the chip and the other
+    CABs.
+  - One more hardware finding: on chip 0 an oscillator in CAB3 stops below 250 Hz,
+    while the same codes in CAB2 or CAB4 run to 62.7 Hz. A slow-clock kernel's
+    oscillator belongs in CAB2 or CAB4.
 - **The first experiment's structure (b) does not change.**
   - Re-running `ames --device pika-measured evaluate --budget full --heldout
     --variant b --seed 1` with the new floor gives the table row above to every
@@ -172,9 +185,9 @@ and 62.7 Hz CAB clocks, where Cout 1 and Cint 255 give tau 2.04 s and 4.07 s
   - This neuron's slowest stage, the 350 ms plateau, needs 490 Hz at time scale 1,
     so the planner never uses a floor below 250 Hz.
   - The searches and the full experiment were not re-run.
-- **Where the lower floor matters.** Kernels with tau beyond about 1 s (STP
-  recovery, 2 s homeostasis) now fit one capacitor ratio in real time, within the
-  leak caveat above.
+- **Where the lower floor matters.** Kernels with tau beyond about 1 s now fit one
+  capacitor ratio in real time, within a few per cent at the measured leak: STP
+  recovery, a 1.2 s kernel (about 1 %) and 2 s homeostasis (about 1.6 %).
 
 ## 1. Headline findings
 
@@ -258,7 +271,7 @@ The same table ships in code as `An231e04::facts()` (`ames device`).
 
 What this means for AARNN:
 
-- **Real-time slow dynamics.** At the datasheet's 1 kHz minimum clock, a single 8-bit ratio realises time constants up to 255 ms, so AARNN's dendritic plateau (350 ms) and homeostasis (2 s) could not be realised by one capacitor ratio in real time. *Update, 9 December 2026:* the 1 kHz figure is a guarantee at 25 C, not a limit of the switched-capacitor law. On the Pi.Ka a FilterBilinear section followed its model on CAB clocks down to 250 Hz (tau up to 1.02 s, no measurable leak; [docs/an231/routing.md](../an231/routing.md), "Slow CAB clocks"). The plateau fits in real time on that profile. 2 s homeostasis needs about 128 Hz. A later run on 9 December held the peak ratios at 125 Hz and 62.7 Hz (tau up to 4.07 s; "Slower CAB clocks"), and `--device pika-measured` now uses 62.7 Hz as the floor. At 62.7 Hz the chain's level fell 0.68 %. Read as a leak, that would make tau at Cout 1 about 17 % shorter there; this is derived, not timed.
+- **Real-time slow dynamics.** At the datasheet's 1 kHz minimum clock, a single 8-bit ratio realises time constants up to 255 ms, so AARNN's dendritic plateau (350 ms) and homeostasis (2 s) could not be realised by one capacitor ratio in real time. *Update, 9 December 2026:* the 1 kHz figure is a guarantee at 25 C, not a limit of the switched-capacitor law. On the Pi.Ka a FilterBilinear section followed its model on CAB clocks down to 250 Hz (tau up to 1.02 s, no measurable leak; [docs/an231/routing.md](../an231/routing.md), "Slow CAB clocks"). The plateau fits in real time on that profile. 2 s homeostasis needs about 128 Hz. A later run on 9 December held the peak ratios at 125 Hz and 62.7 Hz (tau up to 4.07 s; "Slower CAB clocks"), and `--device pika-measured` now uses 62.7 Hz as the floor. At 62.7 Hz the chain's level fell 0.68 %, which read as a leak would have made tau at Cout 1 about 17 % shorter there; timing the filter's phase the same evening measured the leak at 2 ± 2 Cout units x Hz instead, so tau at Cout 1 is within 3 ± 3 % of the model on 62.7 Hz ("The slow-clock leak, timed").
 - **Multipliers and LUTs are scarce.** A chip has 4 multipliers or comparators and 1 LUT. Each NMDA gate or active-dendrite trigger realised as a LUT needs its own chip.
 - **Offsets dominate the soma.** Without auto-null, the 3 mV op-amp offset, scaled by the soma integrator's input coefficient, shifts rheobase. In the AMES attribution (section 6) this was the largest single source of biological error.
 

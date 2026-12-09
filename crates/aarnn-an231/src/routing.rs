@@ -927,9 +927,11 @@ pub fn adjust_cap(v: f64) -> u8 {
 /// Measured on crowpi2 through [`bilinear_probe`]: magnitude ratios over
 /// Cint, Cin and Cout match this model (see there), at a 4 MHz CAB clock and
 /// on prescaled clocks of 51.3 kHz-62.7 Hz with tau from 5 ms to 4.07 s.
-/// On the slowest clock the chain's level fell 0.68 %, which a leak of about
-/// 0.2 units of Cout would explain (Inferred): tau at Cout 1 may then be up to
-/// about 17 % shorter than this model at 62.7 Hz.
+/// The phase and gain at Cout 1-2 (CAB4, timed on 1 kHz-62.7 Hz) follow this
+/// model with a leak across the integrator of G = 2 +- 2 Cout units x Hz
+/// (the `*_leaky` methods take it as G / f_clk extra Cout): tau at Cint 255,
+/// Cout 1 is within 3 +- 3 % of the model at 62.7 Hz (docs/an231/routing.md,
+/// "The slow-clock leak, timed").
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BilinearFilter {
     pub cin: u8,
@@ -976,10 +978,25 @@ impl BilinearFilter {
 
     /// |H| at `f_hz` for a CAB clock `f_clk`.
     pub fn magnitude(&self, f_hz: f64, f_clk: f64) -> f64 {
+        self.magnitude_leaky(f_hz, f_clk, 0.0)
+    }
+
+    /// Phase of H (radians, the sign inversion left out) at `f_hz` for a
+    /// CAB clock `f_clk`: the lag of the output behind the input, negative
+    /// (same H as [`Self::magnitude`]).
+    pub fn phase(&self, f_hz: f64, f_clk: f64) -> f64 {
+        self.phase_leaky(f_hz, f_clk, 0.0)
+    }
+
+    /// [`Self::magnitude`] with `leak` extra units of Cout. A leak across the
+    /// integrator of G (Cout units x Hz) removes as much charge each clock
+    /// as G / f_clk more units of Cout would, so pass `leak = G / f_clk`; it
+    /// matters only for a small Cout on a slow clock.
+    pub fn magnitude_leaky(&self, f_hz: f64, f_clk: f64, leak: f64) -> f64 {
         let w = 2.0 * PI * f_hz / f_clk;
         let (ci, co, cn) = (
             f64::from(self.cint),
-            f64::from(self.cout),
+            f64::from(self.cout) + leak,
             f64::from(self.cin),
         );
         // numerator (Cin/2)(1 + e^-jw), denominator (Cint+Cout) - Cint e^-jw
@@ -988,15 +1005,26 @@ impl BilinearFilter {
         num / den
     }
 
-    /// Phase of H (radians, the sign inversion left out) at `f_hz` for a
-    /// CAB clock `f_clk`: the lag of the output behind the input, negative
-    /// (same H as [`Self::magnitude`]).
-    pub fn phase(&self, f_hz: f64, f_clk: f64) -> f64 {
+    /// [`Self::phase`] with `leak` extra units of Cout (see
+    /// [`Self::magnitude_leaky`]).
+    pub fn phase_leaky(&self, f_hz: f64, f_clk: f64, leak: f64) -> f64 {
         let w = 2.0 * PI * f_hz / f_clk;
-        let (ci, co) = (f64::from(self.cint), f64::from(self.cout));
+        let (ci, co) = (f64::from(self.cint), f64::from(self.cout) + leak);
         // numerator (1 + e^-jw): phase -w/2; denominator (Cint+Cout) - Cint e^-jw
         let den = (ci * w.sin()).atan2(ci + co - ci * w.cos());
         -0.5 * w - den
+    }
+
+    /// [`Self::tau_s`] with `leak` extra units of Cout:
+    /// (2 Cint + Cout + leak) / (2 f_clk (Cout + leak)).
+    pub fn tau_s_leaky(&self, f_clk: f64, leak: f64) -> f64 {
+        let (ci, co) = (f64::from(self.cint), f64::from(self.cout) + leak);
+        (2.0 * ci + co) / (2.0 * f_clk * co)
+    }
+
+    /// DC gain with `leak` extra units of Cout: Cin / (Cout + leak).
+    pub fn gain_leaky(&self, leak: f64) -> f64 {
+        f64::from(self.cin) / (f64::from(self.cout) + leak)
     }
 
     /// The continuous equivalent for a PCB/SPICE model: an inverting active
