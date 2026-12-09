@@ -39,6 +39,11 @@
 //!   (default), `none`, or a comma list of the seven analogue kernels this
 //!   node counts as wanted, one instance per hidden layer; kernels the
 //!   network config routes to the FPAA always count).
+//! - Circuit records (modes `pika` and `pool`, when a hub URL is known) are
+//!   named `<node>-<configuration>-<hash>` and pushed to the hub through a
+//!   persistent retry queue; the records already on disk are sent at
+//!   start-up. `AARNN_FPAA_CIRCUIT_PUSH=off` keeps them local,
+//!   `AARNN_FPAA_CIRCUIT_BACKFILL=off` skips the start-up backfill.
 //! - `AARNN_FPAA_ORCHESTRATOR_LOG`: append applied events here (JSONL).
 //! - `AARNN_FPAA_REPLAY`: replay a log instead of running the orchestrator.
 //! - `AARNN_FPAA_AMPLITUDE_MAX`: largest rhythm drive (membrane units per
@@ -556,6 +561,26 @@ mod imp {
         })
     }
 
+    /// Pushing circuit records to the hub, when a hub is known and pushing
+    /// is not switched off (`AARNN_FPAA_CIRCUIT_PUSH=off`). The records
+    /// already on disk are sent at start-up unless
+    /// `AARNN_FPAA_CIRCUIT_BACKFILL=off`.
+    fn circuit_push_config(
+        hub: Option<String>,
+        ident: &NodeIdentity,
+    ) -> Option<orch::CircuitPushConfig> {
+        let off = |name: &str| env(name).is_some_and(|v| v.eq_ignore_ascii_case("off") || v == "0");
+        if off("AARNN_FPAA_CIRCUIT_PUSH") {
+            return None;
+        }
+        let hub = hub.or_else(|| env("AMES_HUB_URL"))?;
+        let mut cfg = orch::CircuitPushConfig::new(hub);
+        cfg.token_file = env("AMES_HUB_TOKEN_FILE").map(std::path::PathBuf::from);
+        cfg.host = Some(ident.host.clone());
+        cfg.backfill = !off("AARNN_FPAA_CIRCUIT_BACKFILL");
+        Some(cfg)
+    }
+
     fn pool_board(
         arg: &str,
         ident: &NodeIdentity,
@@ -741,6 +766,15 @@ mod imp {
             }
         };
         let mut runtime = runtime_config(runner);
+        // Records are named by this node, so their ids are unique across
+        // the estate.
+        runtime.node_id = Some(ident.node_id.clone());
+        runtime.host = Some(ident.host.clone());
+        // Circuits configured on real hardware are pushed to the hub (a
+        // pool may hold hardware); a simulated board's stay local.
+        if kind_lc == "pika" || kind_lc == "pool" {
+            runtime.circuit_push = circuit_push_config(hub.clone(), &ident);
+        }
         // A simulated board's demand is not the estate's business; a real
         // board's, a pool's and a node without FPAAs (software) are.
         if kind_lc != "sim" {
@@ -774,7 +808,12 @@ mod imp {
             .circuit_dir
             .as_ref()
             .map(|d| format!(", circuit records in {}", d.display()))
-            .unwrap_or_default();
+            .unwrap_or_default()
+            + &runtime
+                .circuit_push
+                .as_ref()
+                .map(|p| format!(" pushed to {}", p.hub_url))
+                .unwrap_or_default();
         let handle = orch::OrchestratorHandle::spawn(cfg, board, runtime)
             .map_err(|error| format!("orchestrator thread failed to start: {error}"))?;
         let source = OrchestratorFieldSource::new(handle, log)

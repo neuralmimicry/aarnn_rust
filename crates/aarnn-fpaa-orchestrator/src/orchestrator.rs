@@ -1450,6 +1450,9 @@ impl Orchestrator {
             },
             spice,
             spice_check: None,
+            // The runtime gives the record its global id and origin when
+            // it is written (the decision log keeps this local id).
+            origin: None,
         };
         let mut d = Decision::new(
             self.now,
