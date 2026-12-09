@@ -23,6 +23,7 @@ use aarnn_ames::fidelity_evaluator::{AcceptanceThresholds, EvalContext, evaluate
 use aarnn_ames::fpaa_resource_model::{An231e04, FpaaDevice};
 use aarnn_ames::gnat_analysis::{self, GnatConfig};
 use aarnn_ames::hardware_compiler::{An231e04Backend, HardwareBackend, SimulatedBackend};
+use aarnn_ames::kernel_synaptic_filter;
 use aarnn_ames::morphology_extractor::ProceduralLayout;
 use aarnn_ames::optimisation_engine::{self, ConstraintMode, NoSurrogate, OptimiserConfig};
 use aarnn_ames::phenotype_registry::Registry;
@@ -188,6 +189,12 @@ enum Cmd {
         #[command(subcommand)]
         which: ExperimentCmd,
     },
+    /// Standalone kernel syntheses: one AARNN kernel as an FPAA circuit,
+    /// scored against the Runner's own kernel function (SIMULATED).
+    Kernel {
+        #[command(subcommand)]
+        which: KernelCmd,
+    },
     /// Phenotype registry.
     Registry {
         #[arg(long)]
@@ -256,6 +263,33 @@ enum ExperimentCmd {
         restore_file: Option<String>,
         #[arg(long)]
         out: PathBuf,
+    },
+}
+
+#[derive(Subcommand)]
+enum KernelCmd {
+    /// The synaptic filter (`aarnn::dynamics::apply_synaptic_filter`) as
+    /// FilterBilinear branch sections: clock plans, NMDA gate and summing
+    /// sites, converters; tuned on a training suite, judged on held-out
+    /// inputs over several device instances.
+    SynapticFilter {
+        #[arg(long)]
+        out: PathBuf,
+        #[arg(long, default_value_t = 1)]
+        seed: u64,
+        /// Engine step (ms).
+        #[arg(long, default_value_t = 1.0)]
+        dt_ms: f64,
+        /// NMDA gate sensitivity per mV (engine default 0.04).
+        #[arg(long, default_value_t = 0.04)]
+        nmda_sensitivity: f64,
+        #[arg(long, default_value_t = 8)]
+        device_seeds: usize,
+        #[arg(long, default_value_t = 0)]
+        threads: usize,
+        /// Host write/read timing jitter, 1 sigma, microseconds (ASSUMED).
+        #[arg(long, default_value_t = 20.0)]
+        host_jitter_us: f64,
     },
 }
 
@@ -356,6 +390,37 @@ fn run(cli: Cli) -> Result<()> {
                 None => print_json(&rf)?,
             }
         }
+        Cmd::Kernel { which } => match which {
+            KernelCmd::SynapticFilter {
+                out,
+                seed,
+                dt_ms,
+                nmda_sensitivity,
+                device_seeds,
+                threads,
+                host_jitter_us,
+            } => {
+                let cfg = kernel_synaptic_filter::SfExperimentConfig {
+                    seed,
+                    device_seeds,
+                    threads,
+                    host_jitter_us,
+                };
+                let rep = kernel_synaptic_filter::run(
+                    &aarnn_rust::config::AarnnBioParams::default(),
+                    dt_ms,
+                    nmda_sensitivity,
+                    &device.model,
+                    &cfg,
+                    &mut |m| eprintln!("[ames] {m}"),
+                )?;
+                std::fs::create_dir_all(&out).map_err(|e| AmesError::io(&out, e))?;
+                util::write_json(&out.join("report.json"), &rep)?;
+                let md = kernel_synaptic_filter::summary(&rep);
+                util::atomic_write(&out.join("summary.md"), md.as_bytes())?;
+                print!("{md}");
+            }
+        },
         Cmd::Device => print_json(&serde_json::json!({
             "model": device.model(),
             "facts": device.facts(),

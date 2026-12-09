@@ -8,6 +8,7 @@ Related documents:
 
 - [gap-assessment.md](gap-assessment.md): what existed, what this phase adds, the AN231E04's real limits, the estate hardware and follow-ups.
 - [first-experiment.md](first-experiment.md): spec section 8, with results (SIMULATED).
+- [kernel-synaptic-filter.md](kernel-synaptic-filter.md): the engine's AMPA/NMDA/GABA synaptic filter on the AN231E04, with results (SIMULATED).
 
 ## Pipeline
 
@@ -101,6 +102,7 @@ cargo run -p aarnn-ames --bin ames -- optimise --checkpoint-dir D --population 3
 cargo run -p aarnn-ames --bin ames -- compile --variant b --backend an231e04 --out D
 cargo run -p aarnn-ames --bin ames -- experiment first --budget full --out D --registry R
 cargo run -p aarnn-ames --bin ames -- registry --root R list|verify|show ID|rebuild-index
+cargo run -p aarnn-ames --bin ames -- --device pika-measured kernel synaptic-filter --out D
 ```
 
 Heavy runs belong in a memory-capped scope, for example `systemd-run --user --scope -p MemoryMax=12G ames experiment first ...`. Rerun the same command to resume a cancelled search.
@@ -126,3 +128,4 @@ Heavy runs belong in a memory-capped scope, for example `systemd-run --user --sc
 | distributed-scheduler | `src/distributed_scheduler.rs` | local working; Slurm scaffolded |
 | phenotype-registry | `src/phenotype_registry.rs` | working |
 | first experiment | `src/experiment.rs`, `tests/first_experiment.rs` | working |
+| synaptic-filter kernel | `src/kernel_synaptic_filter.rs` | working (simulated) |
