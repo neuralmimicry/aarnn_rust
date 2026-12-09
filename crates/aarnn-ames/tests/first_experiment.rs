@@ -139,3 +139,35 @@ fn compiler_calibration_and_hil_contracts() {
         .is_err()
     );
 }
+
+/// The canonical neuron's slow stages (350 ms plateau, 120 ms calcium,
+/// 200 ms threshold adaptation) need CAB clocks below the datasheet's
+/// 1 kHz floor at real time. The Pi.Ka's measured floor (250 Hz, crowpi2
+/// 7 Dec 2026) removes those clock violations; nothing else changes.
+#[test]
+fn measured_clock_floor_fits_the_slow_stages_in_real_time() {
+    let r = canonical(&CanonicalOptions::default()).unwrap();
+    let violations = |dev: &An231e04| -> Vec<String> {
+        generate(
+            &r,
+            &Genome::all_analogue(&r.spec),
+            &GeneratorOptions::default(),
+            Some(dev.model()),
+            "b",
+        )
+        .unwrap()
+        .constraints
+        .into_iter()
+        .filter(|c| c.kind == "clock-violation")
+        .map(|c| c.detail)
+        .collect()
+    };
+    let datasheet = violations(&An231e04::default());
+    let measured = violations(&An231e04::pika_measured());
+    eprintln!("datasheet: {datasheet:#?}\nmeasured: {measured:#?}");
+    assert!(
+        !datasheet.is_empty(),
+        "the 1 kHz floor should be too fast for a 350 ms stage"
+    );
+    assert!(measured.len() < datasheet.len(), "{measured:?}");
+}
