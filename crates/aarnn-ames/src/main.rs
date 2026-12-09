@@ -287,6 +287,10 @@ enum KernelCmd {
         device_seeds: usize,
         #[arg(long, default_value_t = 0)]
         threads: usize,
+        /// AMPA,NMDA,GABA time constants in ms, overriding the engine
+        /// defaults (5,100,10); for example the GA's NMDA range reaches 300.
+        #[arg(long, value_delimiter = ',')]
+        tau_ms: Option<Vec<f64>>,
         /// Host write/read timing jitter, 1 sigma, microseconds (ASSUMED).
         #[arg(long, default_value_t = 20.0)]
         host_jitter_us: f64,
@@ -398,8 +402,21 @@ fn run(cli: Cli) -> Result<()> {
                 nmda_sensitivity,
                 device_seeds,
                 threads,
+                tau_ms,
                 host_jitter_us,
             } => {
+                let mut bio = aarnn_rust::config::AarnnBioParams::default();
+                if let Some(t) = tau_ms {
+                    if t.len() != 3
+                        || t.iter()
+                            .any(|x| !(x.is_finite() && *x > 0.0 && *x <= 10_000.0))
+                    {
+                        return Err(AmesError::invalid(
+                            "--tau-ms takes three values in (0, 10000], e.g. 5,100,10",
+                        ));
+                    }
+                    (bio.ampa_tau_ms, bio.nmda_tau_ms, bio.gaba_tau_ms) = (t[0], t[1], t[2]);
+                }
                 let cfg = kernel_synaptic_filter::SfExperimentConfig {
                     seed,
                     device_seeds,
@@ -407,7 +424,7 @@ fn run(cli: Cli) -> Result<()> {
                     host_jitter_us,
                 };
                 let rep = kernel_synaptic_filter::run(
-                    &aarnn_rust::config::AarnnBioParams::default(),
+                    &bio,
                     dt_ms,
                     nmda_sensitivity,
                     &device.model,

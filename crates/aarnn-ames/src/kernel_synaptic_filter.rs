@@ -570,6 +570,13 @@ impl SfGenome {
                 {
                     return Err(AmesError::invalid("clocks per step outside (0, 4096]"));
                 }
+                if m.iter()
+                    .any(|x| *x < 1.0 && ((1.0 / x) - (1.0 / x).round()).abs() > 1e-6)
+                {
+                    return Err(AmesError::invalid(
+                        "fewer than one clock per step must be 1/K for a whole K",
+                    ));
+                }
             }
             ClockPlan::Shared { f_hz } => {
                 if !(f_hz.is_finite() && *f_hz > 0.0) {
@@ -629,6 +636,10 @@ pub fn scales(r: &SfReference, train: &[SfStimulus]) -> SfScales {
 pub struct BranchDesign {
     pub branch: String,
     pub f_clk_hz: f64,
+    /// Engine steps per CAB clock: 1, or K > 1 for a decimated branch whose
+    /// clock runs K times slower than the step. The host then writes the sum
+    /// of the K deposits once per block, phase-locked to the tick.
+    pub steps_per_update: u32,
     pub sys_div: u32,
     pub cab_div: u32,
     pub codes: BilinearFilter,
@@ -763,14 +774,25 @@ pub fn synthesize(
                 BRANCHES[b], dev.cab_clock_min_hz, dev.cab_clock_max_hz
             ));
         }
-        if 1000.0 / f >= hold_ms {
+        let clocks_per_step = f * dt_s;
+        let decimated = clocks_per_step < 1.0 - 1e-9;
+        let k = if decimated {
+            (1.0 / clocks_per_step).round().max(2.0)
+        } else {
+            1.0
+        };
+        if decimated && !g.host_sync {
+            violations.push(format!(
+                "{}: a clock {k:.0}x slower than the step needs host writes phase-locked to it (the host sums the deposits between ticks)",
+                BRANCHES[b]
+            ));
+        } else if !decimated && !g.host_sync && 1000.0 / f >= hold_ms {
             violations.push(format!(
                 "{}: CAB clock period {:.3} ms is not shorter than the {hold_ms:.3} ms a host input is surely held: an input can fall between ticks",
                 BRANCHES[b],
                 1000.0 / f
             ));
         }
-        let clocks_per_step = f * dt_s;
         let p_t = r.decay[b].powf(1.0 / clocks_per_step);
         let (cint, cout, clamped) = pole_codes(p_t);
         if clamped {
@@ -785,8 +807,13 @@ pub fn synthesize(
         // Per-step gain from a held normalised input to the output:
         // g (1 - P) / (1 - p), g = Cin / (Cint + Cout). The engine deposits
         // the input once per step, so it must equal X / S.
-        let per_cin = (1.0 - step_decay) / ((1.0 - p) * (ci + co));
-        let mut input_fs = sc.input_max[b] * g.headroom;
+        // A decimated branch takes each block's summed input in one tick.
+        let per_cin = if decimated {
+            1.0 / (ci + co)
+        } else {
+            (1.0 - step_decay) / ((1.0 - p) * (ci + co))
+        };
+        let mut input_fs = sc.input_max[b] * g.headroom * k;
         let mut state_fs = sc.state_max[b] * g.headroom;
         let want_cin = input_fs / state_fs / per_cin;
         let cin = util::finite_or(want_cin, 1.0).round().clamp(1.0, 255.0);
@@ -807,6 +834,7 @@ pub fn synthesize(
         branches.push(BranchDesign {
             branch: BRANCHES[b].into(),
             f_clk_hz: f,
+            steps_per_update: k as u32,
             sys_div,
             cab_div,
             codes,
@@ -1038,25 +1066,37 @@ pub fn simulate(
         };
         // Tick phase: random (independent clocks) or half a period after
         // the nominal write (phase-locked host), so jitter smaller than
-        // half a period never moves a write across a tick.
-        let mut t = if d.genome.host_sync {
-            lat + 0.5 * period_ms
-        } else {
+        // half a period never moves a write across a tick. A decimated
+        // branch ticks half a step after the write that ends each block.
+        let k_up = bd.steps_per_update.max(1) as usize;
+        let mut t = if !d.genome.host_sync {
             trng.f64() * period_ms
+        } else if k_up > 1 {
+            lat + (k_up as f64 - 0.5) * dt
+        } else {
+            lat + 0.5 * period_ms
         };
         // Start at the zero-input operating point (offset only).
         let mut y = if p < 1.0 { g * os / (1.0 - p) } else { 0.0 };
         operating[b] = y;
         baselines[b] = quantise(y, d.genome.adc_bits, cfg.converters);
-        let v_in: Vec<f64> = inputs
+        // What each host write sets the input to. A decimated branch is
+        // written once per block, at its last step, with the block's sum.
+        let mut acc = 0.0;
+        let v_in: Vec<Option<f64>> = inputs
             .iter()
-            .map(|x| {
-                let v = x[b] / bd.input_fs;
+            .enumerate()
+            .map(|(k, x)| {
+                acc += x[b];
+                if (k + 1) % k_up != 0 {
+                    return None;
+                }
+                let v = std::mem::take(&mut acc) / bd.input_fs;
                 samples += 1;
                 if v.abs() > 1.0 {
                     railed += 1;
                 }
-                quantise(v, d.genome.dac_bits, cfg.converters)
+                Some(quantise(v, d.genome.dac_bits, cfg.converters))
             })
             .collect();
         // Index of the next host write and the value the input holds.
@@ -1067,7 +1107,9 @@ pub fn simulate(
         for &read in &read_t {
             while t <= read {
                 while next < n && write_t[next] <= t {
-                    held = v_in[next];
+                    if let Some(v) = v_in[next] {
+                        held = v;
+                    }
                     next += 1;
                 }
                 let u = held + os;
@@ -1195,6 +1237,24 @@ pub struct SfMetrics {
 impl SfMetrics {
     pub fn functional(&self, th: &SfThresholds) -> bool {
         self.nrmse_max <= th.max_nrmse
+    }
+
+    /// The worst metric as a fraction of its threshold, over both verdicts
+    /// (E_bio in the AMES README): at most 1 when both pass.
+    pub fn worst_ratio(&self, th: &SfThresholds) -> f64 {
+        let tau = self
+            .tau_err
+            .map_or(0.0, |t| t.iter().cloned().fold(0.0, f64::max));
+        [
+            self.nrmse_max / th.max_nrmse,
+            self.charge_err / th.max_charge_err,
+            self.shape_err / th.max_shape_err,
+            self.gate_err / th.max_gate_err,
+            self.summation_err / th.max_summation_err,
+            tau / th.max_tau_err,
+        ]
+        .into_iter()
+        .fold(0.0, f64::max)
     }
     pub fn biological(&self, th: &SfThresholds) -> bool {
         self.charge_err <= th.max_charge_err
@@ -1449,7 +1509,10 @@ fn par_map<T: Sync, U: Send>(
     Ok(out)
 }
 
-const M_OPTIONS: [f64; 7] = [1.0, 2.0, 4.0, 8.0, 16.0, 32.0, 64.0];
+/// Clocks per step tried for each branch. Below one, the branch is
+/// decimated: one tick every 4, 3 or 2 steps (250 Hz is the measured floor
+/// at dt = 1 ms).
+const M_OPTIONS: [f64; 10] = [0.25, 1.0 / 3.0, 0.5, 1.0, 2.0, 4.0, 8.0, 16.0, 32.0, 64.0];
 const HEADROOMS: [f64; 3] = [1.5, 3.0, 6.0];
 
 /// The candidate classes compared, each tuned on the training suite only.
@@ -1674,7 +1737,95 @@ fn tune(
     let i = (0..scored.len())
         .min_by(|&a, &b| scored[a].total_cmp(&scored[b]))
         .unwrap_or(0);
-    Ok(gs[i].clone())
+    let g = gs[i].clone();
+    if matches!(g.clocks, ClockPlan::StepLocked { .. }) {
+        return refine(r, g, train, dev, cfg, threads);
+    }
+    Ok(g)
+}
+
+/// Tuning device instances for the refinement: drawn from the training
+/// namespace, never from the held-out seeds.
+const REFINE_INSTANCES: u64 = 8;
+const REFINE_PASSES: usize = 2;
+
+/// Coordinate descent on the training suite: each branch's clock, then the
+/// headroom, chosen to minimise the worst metric-to-threshold ratio over a
+/// few tuning instances. The branch-error choice above is a functional
+/// proxy; at 12 bits it can prefer a clock whose readout floor fails the
+/// biological metrics.
+fn refine(
+    r: &SfReference,
+    g0: SfGenome,
+    train: &[SfStimulus],
+    dev: &DeviceModel,
+    cfg: &SfSimConfig,
+    threads: usize,
+) -> Result<SfGenome> {
+    let sc = scales(r, train);
+    let th = SfThresholds::default();
+    let cfgs: Vec<SfSimConfig> = (0..REFINE_INSTANCES)
+        .map(|i| SfSimConfig {
+            mismatch_seed: util::mix(cfg.mismatch_seed, util::tag("sf-refine") ^ i),
+            ..*cfg
+        })
+        .collect();
+    let worst = |g: &SfGenome| -> Result<f64> {
+        let d = synthesize(r, g, &sc, dev, cfg.host_jitter_us)?;
+        if !d.violations.is_empty() {
+            return Ok(f64::INFINITY);
+        }
+        let mut w = 0.0f64;
+        for c in &cfgs {
+            w = w.max(evaluate(&d, r, train, dev, c)?.worst_ratio(&th));
+        }
+        Ok(w)
+    };
+    let pick = |gs: Vec<SfGenome>, best: (f64, SfGenome)| -> Result<(f64, SfGenome)> {
+        let scored = par_map(&gs, threads, worst)?;
+        let mut best = best;
+        for (g, w) in gs.into_iter().zip(scored) {
+            if w < best.0 - 1e-9 {
+                best = (w, g);
+            }
+        }
+        Ok(best)
+    };
+    let mut best = (worst(&g0)?, g0);
+    for _ in 0..REFINE_PASSES {
+        let before = best.0;
+        for b in 0..3 {
+            let ClockPlan::StepLocked { m } = &best.1.clocks else {
+                break;
+            };
+            let gs = M_OPTIONS
+                .iter()
+                .filter(|&&x| x != m[b])
+                .map(|&x| {
+                    let mut mm = *m;
+                    mm[b] = x;
+                    SfGenome {
+                        clocks: ClockPlan::StepLocked { m: mm },
+                        ..best.1.clone()
+                    }
+                })
+                .collect();
+            best = pick(gs, best)?;
+        }
+        let gs = HEADROOMS
+            .iter()
+            .filter(|&&h| h != best.1.headroom)
+            .map(|&h| SfGenome {
+                headroom: h,
+                ..best.1.clone()
+            })
+            .collect();
+        best = pick(gs, best)?;
+        if best.0 >= before - 1e-9 {
+            break;
+        }
+    }
+    Ok(best.1)
 }
 
 pub fn run(
@@ -1981,6 +2132,42 @@ mod tests {
         let locked = (1..=64).map(|seed| worst(true, seed)).fold(0.0, f64::max);
         assert!(free > 0.4, "unlocked worst event error {free}");
         assert!(locked < 0.01, "locked worst event error {locked}");
+    }
+
+    #[test]
+    fn a_decimated_branch_realises_a_slow_nmda_kernel() {
+        // The GA's NMDA range reaches 300 ms. Per step 1 - d = 1/300 is below
+        // the codes' 1/256, so no clock of one or more ticks per step can
+        // hold it. One tick every two steps, with the host writing each
+        // block's sum, can.
+        let bio = AarnnBioParams {
+            nmda_tau_ms: 300.0,
+            ..AarnnBioParams::default()
+        };
+        let r = SfReference::from_bio(&bio, 1.0, 0.04).unwrap();
+        let dev = An231e04::pika_measured().model;
+        let train = suite(&r, Split::Train, 3);
+        let sc = scales(&r, &train);
+        let design = |m: f64, sync: bool| {
+            let g = SfGenome {
+                clocks: ClockPlan::StepLocked { m: [32.0, m, 8.0] },
+                gate: GateSite::Host,
+                sum: SumSite::Host,
+                headroom: 3.0,
+                dac_bits: 16,
+                adc_bits: 16,
+                host_sync: sync,
+            };
+            synthesize(&r, &g, &sc, &dev, 20.0).unwrap()
+        };
+        assert!(design(1.0, true).branches[1].clamped);
+        assert!(!design(0.5, false).violations.is_empty());
+        let d = design(0.5, true);
+        assert!(d.violations.is_empty(), "{:?}", d.violations);
+        assert_eq!(d.branches[1].steps_per_update, 2);
+        let m = evaluate(&d, &r, &train, &dev, &ideal()).unwrap();
+        assert!(m.charge_err < 0.02, "{m:?}");
+        assert!(m.tau_err.unwrap()[1] < 0.02, "{m:?}");
     }
 
     #[test]
