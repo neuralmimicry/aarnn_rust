@@ -20,7 +20,8 @@
 use ndarray::Array1;
 use std::collections::HashMap;
 
-use crate::config::{AarnnBioParams, IzhikevichParams};
+use crate::config::{AarnnBioParams, IzhikevichParams, NetworkConfig, NmdaGateModel};
+use crate::neuron_kernels::izh_resting_state;
 
 /// Precomputed exponential decays and derived gains for one biological parameter set.
 ///
@@ -171,22 +172,299 @@ pub fn precalculate_decays(dt_ms: f64, bio: &AarnnBioParams) -> AarnnDecays {
     }
 }
 
+/// Dissociation constant of the NMDA Mg2+ block at 0 mV (mM), Jahr & Stevens (1990).
+pub const NMDA_MG_KD_MM: f64 = 3.57;
+
+/// Peak inward drive `B(V) (E - V)` of the reference block
+/// ([`MgBlock::JAHR_STEVENS`]: 1 mM Mg2+, 0.062 per mV, E = 0 mV), in mV.
+///
+/// The Mg2+-block current is divided by this constant, so a fully conducting
+/// NMDA state carries at most its own value (at [`NMDA_MG_PEAK_MV`]), as the
+/// legacy gate did when open. The constant is fixed rather than recomputed
+/// for each parameter set: lowering [Mg2+] or moving the reversal then
+/// changes the current as it does in a neuron, instead of being renormalised
+/// away.
+pub const NMDA_MG_PEAK_DRIVE_MV: f64 = 10.826_154_443_360_835;
+
+/// Membrane potential of the reference block's peak inward drive (mV).
+pub const NMDA_MG_PEAK_MV: f64 = -26.955_186_458_068_88;
+
+/// Bounds applied to the configured extracellular Mg2+ (mM). 0 is Mg2+-free
+/// saline; 10 mM covers high-Mg2+ salines and invertebrate haemolymph.
+pub const NMDA_MG_MM_BOUNDS: (f64, f64) = (0.0, 10.0);
+
+/// Bounds applied to the configured block slope (per mV). Woodhull fits put
+/// the slope at `2 delta F / RT` with an electrical distance `delta` of about
+/// 0.5-1.0, i.e. 0.04-0.08 per mV near body temperature.
+pub const NMDA_MG_SLOPE_BOUNDS_PER_MV: (f64, f64) = (0.03, 0.12);
+
+/// Bounds applied to the configured NMDA reversal potential (mV).
+pub const NMDA_E_REV_BOUNDS_MV: (f64, f64) = (-10.0, 10.0);
+
+/// Membrane potentials are clamped to this range (mV) before the block is
+/// evaluated, so the exponential stays finite.
+pub const NMDA_V_EVAL_BOUNDS_MV: (f64, f64) = (-200.0, 200.0);
+
+/// Membrane potential used by the Mg2+ block when the caller passes none
+/// (mV): the resting state of the regular-spiking Izhikevich cell.
+pub const NMDA_DEFAULT_REST_MV: f64 = -70.0;
+
+/// Mg2+ block of the NMDA receptor channel (Jahr & Stevens 1990).
+///
+/// `B(V) = 1 / (1 + [Mg2+] / 3.57 exp(-k V))` is the unblocked fraction of
+/// the channels, and the current per unit conductance is `B(V) (E - V)`. It
+/// peaks near -27 mV, falls to 0 at the reversal potential and turns outward
+/// above it. Between rest and the peak the current-voltage curve has the
+/// negative slope that makes NMDA spikes and plateaus regenerative.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MgBlock {
+    /// Extracellular Mg2+ (mM).
+    pub mg_mm: f64,
+    /// Voltage slope `k` (per mV).
+    pub slope_per_mv: f64,
+    /// Reversal potential `E` (mV).
+    pub e_rev_mv: f64,
+}
+
+impl MgBlock {
+    /// 1 mM Mg2+, 0.062 per mV, E = 0 mV: half the channels unblocked at
+    /// -20.5 mV.
+    pub const JAHR_STEVENS: Self = Self {
+        mg_mm: 1.0,
+        slope_per_mv: 0.062,
+        e_rev_mv: 0.0,
+    };
+
+    /// Build a block from configured values, clamped to the biological
+    /// bounds above. A non-finite value takes the reference value.
+    pub fn bounded(mg_mm: f64, slope_per_mv: f64, e_rev_mv: f64) -> Self {
+        let pick = |v: f64, reference: f64, (lo, hi): (f64, f64)| {
+            if v.is_finite() {
+                v.clamp(lo, hi)
+            } else {
+                reference
+            }
+        };
+        let r = Self::JAHR_STEVENS;
+        Self {
+            mg_mm: pick(mg_mm, r.mg_mm, NMDA_MG_MM_BOUNDS),
+            slope_per_mv: pick(slope_per_mv, r.slope_per_mv, NMDA_MG_SLOPE_BOUNDS_PER_MV),
+            e_rev_mv: pick(e_rev_mv, r.e_rev_mv, NMDA_E_REV_BOUNDS_MV),
+        }
+    }
+
+    /// `[Mg2+] / K_d`, the factor device kernels receive.
+    #[inline]
+    pub fn mg_over_kd(&self) -> f64 {
+        self.mg_mm / NMDA_MG_KD_MM
+    }
+
+    /// Unblocked fraction `B(V)` at `v_mv`.
+    #[inline]
+    pub fn unblocked_fraction(&self, v_mv: f64) -> f64 {
+        1.0 / (1.0 + self.mg_over_kd() * (-self.slope_per_mv * v_mv).exp())
+    }
+
+    /// Current per unit conductance `B(V) (E - V)` (mV); positive is inward
+    /// (depolarising).
+    #[inline]
+    pub fn drive_mv(&self, v_mv: f64) -> f64 {
+        self.unblocked_fraction(v_mv) * (self.e_rev_mv - v_mv)
+    }
+
+    /// The drive in units of the reference peak: the factor that turns the
+    /// NMDA state into its current. 1 at the reference peak (about -27 mV),
+    /// 0.29 at -70 mV, 0 at the reversal potential, negative above it.
+    #[inline]
+    pub fn conductance_gate(&self, v_mv: f64) -> f64 {
+        let v = v_mv.clamp(NMDA_V_EVAL_BOUNDS_MV.0, NMDA_V_EVAL_BOUNDS_MV.1);
+        self.drive_mv(v) / NMDA_MG_PEAK_DRIVE_MV
+    }
+
+    /// Membrane potential at which half the channels are unblocked (mV).
+    pub fn half_block_mv(&self) -> f64 {
+        (self.mg_mm / NMDA_MG_KD_MM).ln() / self.slope_per_mv
+    }
+}
+
+impl Default for MgBlock {
+    fn default() -> Self {
+        Self::JAHR_STEVENS
+    }
+}
+
+/// The legacy NMDA input gate: `1 / (1 + exp(-s (V + 40)))`, or 1 when
+/// `s <= 0`.
+#[inline]
+pub fn legacy_nmda_input_gate(sensitivity: f64, v_mv: f64) -> f64 {
+    if sensitivity > 0.0 {
+        let x = (sensitivity * (v_mv + 40.0)).clamp(-60.0, 60.0);
+        1.0 / (1.0 + (-x).exp())
+    } else {
+        1.0
+    }
+}
+
+/// Voltage dependence of the NMDA branch of [`apply_synaptic_filter`].
+///
+/// - [`NmdaGate::MgBlock`] (the default): the NMDA state integrates the
+///   ungated excitatory input, and each step its current is the state times
+///   [`MgBlock::conductance_gate`] at that step's membrane potential. A
+///   depolarisation after the input still raises the current, as in neurons.
+/// - [`NmdaGate::InputSigmoid`] (legacy): each deposit is scaled once, at the
+///   step it arrives, by [`legacy_nmda_input_gate`]; the current is the
+///   state. A sensitivity of 0 is the ungated branch.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum NmdaGate {
+    MgBlock {
+        block: MgBlock,
+        /// Potential used when the caller passes no membrane potential or a
+        /// non-finite one (mV): the cell's resting potential. The legacy
+        /// fallback of 0 mV would be the reversal potential here and silence
+        /// the NMDA current.
+        v_rest_mv: f64,
+    },
+    InputSigmoid {
+        /// Slope per mV around -40 mV; 0 disables the gate. Without a
+        /// membrane potential the legacy form evaluates the gate at 0 mV,
+        /// as it always did.
+        sensitivity: f64,
+    },
+}
+
+impl Default for NmdaGate {
+    fn default() -> Self {
+        Self::MgBlock {
+            block: MgBlock::JAHR_STEVENS,
+            v_rest_mv: NMDA_DEFAULT_REST_MV,
+        }
+    }
+}
+
+impl NmdaGate {
+    /// The gate a network is configured with. The Mg2+ block uses the
+    /// bounded block parameters and the resting state of the network's
+    /// Izhikevich preset as its fallback potential.
+    pub fn from_network(net: &NetworkConfig) -> Self {
+        match net.aarnn_nmda_gate_model {
+            NmdaGateModel::MgBlock => Self::MgBlock {
+                block: MgBlock::bounded(
+                    net.aarnn_nmda_mg_mm,
+                    net.aarnn_nmda_mg_slope_per_mv,
+                    net.aarnn_nmda_e_rev_mv,
+                ),
+                v_rest_mv: resting_potential_mv(&net.aarnn_bio),
+            },
+            NmdaGateModel::LegacyInputSigmoid => Self::InputSigmoid {
+                sensitivity: f64::from(net.aarnn_nmda_voltage_sensitivity.max(0.0)),
+            },
+            NmdaGateModel::Ungated => Self::ungated(),
+        }
+    }
+
+    /// The legacy input sigmoid with slope `sensitivity` (per mV).
+    pub fn legacy(sensitivity: f64) -> Self {
+        Self::InputSigmoid {
+            sensitivity: sensitivity.max(0.0),
+        }
+    }
+
+    /// No voltage dependence.
+    pub fn ungated() -> Self {
+        Self::InputSigmoid { sensitivity: 0.0 }
+    }
+
+    /// The factor applied to the NMDA charge of an event at a constant
+    /// membrane potential `vm` (`None`: the form's fallback potential).
+    pub fn charge_factor(&self, vm: Option<f64>) -> f64 {
+        match *self {
+            Self::MgBlock { block, v_rest_mv } => block.conductance_gate(finite_or(vm, v_rest_mv)),
+            Self::InputSigmoid { sensitivity } => {
+                legacy_nmda_input_gate(sensitivity, vm.unwrap_or(0.0))
+            }
+        }
+    }
+
+    /// Flat arguments for the device `syn_filter` kernels.
+    pub fn device_args(&self) -> NmdaGateDeviceArgs {
+        match *self {
+            Self::MgBlock { block, v_rest_mv } => NmdaGateDeviceArgs {
+                model: NmdaGateDeviceArgs::MODEL_MG_BLOCK,
+                sensitivity: 0.0,
+                mg_over_kd: block.mg_over_kd(),
+                slope_per_mv: block.slope_per_mv,
+                e_rev_mv: block.e_rev_mv,
+                peak_drive_mv: NMDA_MG_PEAK_DRIVE_MV,
+                v_rest_mv,
+            },
+            Self::InputSigmoid { sensitivity } => NmdaGateDeviceArgs {
+                model: NmdaGateDeviceArgs::MODEL_INPUT_SIGMOID,
+                sensitivity,
+                mg_over_kd: 0.0,
+                slope_per_mv: 0.0,
+                e_rev_mv: 0.0,
+                peak_drive_mv: 1.0,
+                v_rest_mv: 0.0,
+            },
+        }
+    }
+}
+
+/// [`NmdaGate`] as the scalar arguments of the device `syn_filter` kernels
+/// (`src/cl_compute.rs`), in the order the kernels declare them.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct NmdaGateDeviceArgs {
+    pub model: i32,
+    pub sensitivity: f64,
+    pub mg_over_kd: f64,
+    pub slope_per_mv: f64,
+    pub e_rev_mv: f64,
+    pub peak_drive_mv: f64,
+    pub v_rest_mv: f64,
+}
+
+impl NmdaGateDeviceArgs {
+    pub const MODEL_INPUT_SIGMOID: i32 = 0;
+    pub const MODEL_MG_BLOCK: i32 = 1;
+}
+
+/// Resting potential of the Izhikevich cell `bio` configures (mV).
+pub fn resting_potential_mv(bio: &AarnnBioParams) -> f64 {
+    let (v, _) = izh_resting_state(IzhikevichParams::from_preset(&bio.izh_preset, 1.0));
+    if v.is_finite() {
+        v
+    } else {
+        NMDA_DEFAULT_REST_MV
+    }
+}
+
+#[inline]
+fn finite_or(v: Option<f64>, fallback: f64) -> f64 {
+    match v {
+        Some(x) if x.is_finite() => x,
+        _ => fallback,
+    }
+}
+
 /// Apply AMPA/NMDA/GABA filtering to a raw synaptic current vector.
 ///
 /// Each index is updated independently so callers can provide either one shared site
 /// configuration or a different configuration per neuron. The three state vectors are
-/// updated in-place and the combined current is returned.
+/// updated in-place and the combined current is returned. `nmda_gate` selects how the
+/// membrane potential acts on the NMDA branch (see [`NmdaGate`]); `vmem` is the
+/// membrane potential at this step in mV.
 ///
 /// An FPAA implementation would typically realize this block as three parallel analog
-/// filters with weighted injection into a summing node, plus a voltage-sensitive NMDA
-/// gate driven by the local membrane potential.
+/// filters with weighted injection into a summing node. With the Mg2+ block the NMDA
+/// section holds the ungated conductance and the block multiplies its output, so the
+/// voltage dependence can sit on the host after the readout (AMES `bio/host`).
 pub fn apply_synaptic_filter<F>(
     raw: &Array1<f64>,
     ampa: &mut Array1<f64>,
     nmda: &mut Array1<f64>,
     gaba: &mut Array1<f64>,
     vmem: Option<&Array1<f64>>,
-    nmda_voltage_sensitivity: f64,
+    nmda_gate: NmdaGate,
     mut params_for_index: F,
 ) -> Array1<f64>
 where
@@ -198,17 +476,21 @@ where
         let val = raw[i];
         let exc = val.max(0.0);
         let inh = (-val).max(0.0);
-        let nmda_gate = if nmda_voltage_sensitivity > 0.0 {
-            let vm = vmem.and_then(|v| v.get(i)).copied().unwrap_or(0.0);
-            let x = (nmda_voltage_sensitivity * (vm + 40.0)).clamp(-60.0, 60.0);
-            1.0 / (1.0 + (-x).exp())
-        } else {
-            1.0
-        };
+        let vm = vmem.and_then(|v| v.get(i)).copied();
         ampa[i] = ampa[i] * params.decay_ampa + exc * (1.0 - params.nmda_ratio);
-        nmda[i] = nmda[i] * params.decay_nmda + exc * params.nmda_ratio * nmda_gate;
+        let nmda_current = match nmda_gate {
+            NmdaGate::InputSigmoid { sensitivity } => {
+                let gate = legacy_nmda_input_gate(sensitivity, vm.unwrap_or(0.0));
+                nmda[i] = nmda[i] * params.decay_nmda + exc * params.nmda_ratio * gate;
+                nmda[i]
+            }
+            NmdaGate::MgBlock { block, v_rest_mv } => {
+                nmda[i] = nmda[i] * params.decay_nmda + exc * params.nmda_ratio;
+                nmda[i] * block.conductance_gate(finite_or(vm, v_rest_mv))
+            }
+        };
         gaba[i] = gaba[i] * params.decay_gaba + inh;
-        out[i] = (ampa[i] + nmda[i] - gaba[i])
+        out[i] = (ampa[i] + nmda_current - gaba[i])
             * params.synaptic_gain
             * params.neuromod_excitability_gain;
     }
@@ -220,15 +502,18 @@ where
 ///
 /// The filtered path holds a state that decays by `d` per step, so a unit
 /// excitatory sample deposits `(1 - r) / (1 - d_ampa) + r g / (1 - d_nmda)`
-/// step-currents in total (`g` is the NMDA gate at the present membrane
-/// potential) and a unit inhibitory sample `1 / (1 - d_gaba)`. Without this
-/// scaling an unfiltered (depth 0) synapse carried only `dt` worth of charge
-/// per spike, ~14x less than the same weight at depth >= 1 with default time
-/// constants, so the detail levels did not approximate the same synapse.
+/// step-currents in total and a unit inhibitory sample `1 / (1 - d_gaba)`.
+/// `g` is [`NmdaGate::charge_factor`] at the present membrane potential: the
+/// legacy gate of the deposit, or the Mg2+ block, which the filtered path
+/// applies at every step of the kernel and which equals this when the
+/// potential holds still over the kernel. Without this scaling an unfiltered
+/// (depth 0) synapse carried only `dt` worth of charge per spike, ~14x less
+/// than the same weight at depth >= 1 with default time constants, so the
+/// detail levels did not approximate the same synapse.
 pub fn instantaneous_synaptic_charge<F>(
     raw: &Array1<f64>,
     vmem: Option<&Array1<f64>>,
-    nmda_voltage_sensitivity: f64,
+    nmda_gate: NmdaGate,
     mut params_for_index: F,
 ) -> Array1<f64>
 where
@@ -240,17 +525,11 @@ where
         let val = raw[i];
         let exc = val.max(0.0);
         let inh = (-val).max(0.0);
-        let nmda_gate = if nmda_voltage_sensitivity > 0.0 {
-            let vm = vmem.and_then(|v| v.get(i)).copied().unwrap_or(0.0);
-            let x = (nmda_voltage_sensitivity * (vm + 40.0)).clamp(-60.0, 60.0);
-            1.0 / (1.0 + (-x).exp())
-        } else {
-            1.0
-        };
+        let nmda_factor = nmda_gate.charge_factor(vmem.and_then(|v| v.get(i)).copied());
         let sum = |d: f64| 1.0 / (1.0 - d.clamp(0.0, 1.0 - 1.0e-9));
         let charge = exc
             * ((1.0 - params.nmda_ratio) * sum(params.decay_ampa)
-                + params.nmda_ratio * nmda_gate * sum(params.decay_nmda))
+                + params.nmda_ratio * nmda_factor * sum(params.decay_nmda))
             - inh * sum(params.decay_gaba);
         out[i] = charge * params.synaptic_gain * params.neuromod_excitability_gain;
     }
@@ -555,6 +834,385 @@ pub fn apply_active_dendritic_compartment(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn nmda_only(d_nmda: f64) -> SynapticDriveParams {
+        SynapticDriveParams {
+            nmda_ratio: 1.0,
+            synaptic_gain: 1.0,
+            decay_ampa: 0.5,
+            decay_nmda: d_nmda,
+            decay_gaba: 0.5,
+            neuromod_excitability_gain: 1.0,
+        }
+    }
+
+    /// NMDA charge of one unit input at step 50 over 400 steps, with the
+    /// membrane potential `vm(step)` (all of the input is NMDA).
+    fn nmda_probe_charge(gate: NmdaGate, vm: impl Fn(usize) -> f64) -> f64 {
+        let p = nmda_only((-1.0f64 / 100.0).exp());
+        let (mut a, mut n, mut g) = (Array1::zeros(1), Array1::zeros(1), Array1::zeros(1));
+        let mut charge = 0.0;
+        for step in 0..400 {
+            let raw = Array1::from(vec![if step == 50 { 1.0 } else { 0.0 }]);
+            let v = Array1::from(vec![vm(step)]);
+            charge += apply_synaptic_filter(&raw, &mut a, &mut n, &mut g, Some(&v), gate, |_| p)[0];
+        }
+        charge
+    }
+
+    #[test]
+    fn mg_block_matches_jahr_stevens() {
+        let b = MgBlock::JAHR_STEVENS;
+        // B(V) = 1 / (1 + [Mg] / 3.57 exp(-0.062 V)), [Mg] = 1 mM.
+        let expect = |v: f64| 1.0 / (1.0 + (1.0 / 3.57) * (-0.062 * v).exp());
+        assert!((b.unblocked_fraction(-70.0) - 0.044_470_7).abs() < 1e-6);
+        assert!((b.unblocked_fraction(-70.0) - expect(-70.0)).abs() < 1e-15);
+        assert!((b.unblocked_fraction(-20.5) - 0.5).abs() < 1e-3);
+        assert!((b.half_block_mv() - (-20.525)).abs() < 1e-3);
+        assert!((b.unblocked_fraction(b.half_block_mv()) - 0.5).abs() < 1e-12);
+        // At 0 mV: 3.57 / 4.57.
+        assert!((b.unblocked_fraction(0.0) - 3.57 / 4.57).abs() < 1e-15);
+        // More Mg2+ blocks more; a steeper slope unblocks faster.
+        let high = MgBlock::bounded(2.0, 0.062, 0.0);
+        assert!(high.unblocked_fraction(-60.0) < b.unblocked_fraction(-60.0));
+        assert!(high.half_block_mv() > b.half_block_mv());
+    }
+
+    #[test]
+    fn mg_block_driving_force_and_normalisation() {
+        let b = MgBlock::JAHR_STEVENS;
+        // The current reverses at E = 0 mV and is outward above it.
+        assert_eq!(b.conductance_gate(0.0), 0.0);
+        assert!(b.conductance_gate(10.0) < 0.0);
+        assert!(b.conductance_gate(30.0) < b.conductance_gate(10.0));
+        assert!(b.conductance_gate(-10.0) > 0.0);
+        let shifted = MgBlock::bounded(1.0, 0.062, 5.0);
+        assert!(shifted.conductance_gate(4.0) > 0.0);
+        assert!(shifted.conductance_gate(6.0) < 0.0);
+        assert!(shifted.conductance_gate(5.0).abs() < 1e-15);
+        // Normalised to the reference peak: 1 at about -27 mV, never above
+        // it, 0.288 at -70 mV (AMES kernel-nmda-gate finding 4).
+        assert!((b.conductance_gate(NMDA_MG_PEAK_MV) - 1.0).abs() < 1e-12);
+        assert!((b.conductance_gate(-70.0) - 0.287_54).abs() < 1e-4);
+        let mut best = (f64::NEG_INFINITY, 0.0);
+        for i in 0..=200_000 {
+            let v = -100.0 + f64::from(i) * 0.0005;
+            let g = b.conductance_gate(v);
+            assert!(g <= 1.0 + 1e-12, "{v} mV: {g}");
+            if g > best.0 {
+                best = (g, v);
+            }
+        }
+        assert!(
+            (best.1 - NMDA_MG_PEAK_MV).abs() < 1e-3,
+            "peak at {}",
+            best.1
+        );
+        // The negative-slope region: the inward current grows with
+        // depolarisation from rest up to the peak.
+        assert!(b.conductance_gate(-60.0) > b.conductance_gate(-70.0));
+        assert!(b.conductance_gate(-40.0) > b.conductance_gate(-60.0));
+        // Lower Mg2+ unblocks more current at rest, above the reference.
+        let low = MgBlock::bounded(0.5, 0.062, 0.0);
+        assert!(low.conductance_gate(-70.0) > b.conductance_gate(-70.0));
+        // Extreme or non-finite inputs stay finite.
+        for v in [-1.0e9, 1.0e9, -200.0, 200.0] {
+            assert!(b.conductance_gate(v).is_finite(), "{v}");
+        }
+    }
+
+    #[test]
+    fn mg_block_parameters_are_bounded() {
+        let b = MgBlock::bounded(50.0, 1.0, -40.0);
+        assert_eq!(b.mg_mm, NMDA_MG_MM_BOUNDS.1);
+        assert_eq!(b.slope_per_mv, NMDA_MG_SLOPE_BOUNDS_PER_MV.1);
+        assert_eq!(b.e_rev_mv, NMDA_E_REV_BOUNDS_MV.0);
+        let b = MgBlock::bounded(-1.0, 0.0, 40.0);
+        assert_eq!(b.mg_mm, 0.0);
+        assert_eq!(b.slope_per_mv, NMDA_MG_SLOPE_BOUNDS_PER_MV.0);
+        assert_eq!(b.e_rev_mv, NMDA_E_REV_BOUNDS_MV.1);
+        let b = MgBlock::bounded(f64::NAN, f64::INFINITY, f64::NAN);
+        assert_eq!(b, MgBlock::JAHR_STEVENS);
+        // Mg2+-free: every channel conducts.
+        assert_eq!(
+            MgBlock::bounded(0.0, 0.062, 0.0).unblocked_fraction(-90.0),
+            1.0
+        );
+    }
+
+    #[test]
+    fn network_config_selects_the_gate() {
+        let mut net = NetworkConfig::default();
+        net.aarnn_nmda_voltage_sensitivity = 0.04;
+        match NmdaGate::from_network(&net) {
+            NmdaGate::MgBlock { block, v_rest_mv } => {
+                assert_eq!(block, MgBlock::JAHR_STEVENS);
+                // Regular-spiking Izhikevich rest.
+                assert!((v_rest_mv - (-70.0)).abs() < 1e-9, "{v_rest_mv}");
+            }
+            other => panic!("default gate is {other:?}"),
+        }
+        net.aarnn_nmda_gate_model = NmdaGateModel::LegacyInputSigmoid;
+        assert_eq!(
+            NmdaGate::from_network(&net),
+            NmdaGate::InputSigmoid {
+                sensitivity: f64::from(0.04f32)
+            }
+        );
+        net.aarnn_nmda_gate_model = NmdaGateModel::Ungated;
+        assert_eq!(NmdaGate::from_network(&net), NmdaGate::ungated());
+        net.aarnn_nmda_gate_model = NmdaGateModel::MgBlock;
+        net.aarnn_nmda_mg_mm = 1.5;
+        net.aarnn_bio.izh_preset = "CH".into();
+        match NmdaGate::from_network(&net) {
+            NmdaGate::MgBlock { block, v_rest_mv } => {
+                assert_eq!(block.mg_mm, 1.5);
+                assert!(v_rest_mv < -50.0 && v_rest_mv > -80.0, "{v_rest_mv}");
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// The legacy form is the engine function as it was before the Mg2+
+    /// block, bit for bit.
+    #[test]
+    fn legacy_gate_reproduces_the_old_filter_exactly() {
+        fn old_filter(
+            raw: f64,
+            st: &mut [f64; 3],
+            vm: Option<f64>,
+            s: f64,
+            p: SynapticDriveParams,
+        ) -> f64 {
+            let exc = raw.max(0.0);
+            let inh = (-raw).max(0.0);
+            let nmda_gate = if s > 0.0 {
+                let vm = vm.unwrap_or(0.0);
+                let x = (s * (vm + 40.0)).clamp(-60.0, 60.0);
+                1.0 / (1.0 + (-x).exp())
+            } else {
+                1.0
+            };
+            st[0] = st[0] * p.decay_ampa + exc * (1.0 - p.nmda_ratio);
+            st[1] = st[1] * p.decay_nmda + exc * p.nmda_ratio * nmda_gate;
+            st[2] = st[2] * p.decay_gaba + inh;
+            (st[0] + st[1] - st[2]) * p.synaptic_gain * p.neuromod_excitability_gain
+        }
+        let p = SynapticDriveParams {
+            nmda_ratio: 0.25,
+            synaptic_gain: 1.3,
+            decay_ampa: (-1.0f64 / 5.0).exp(),
+            decay_nmda: (-1.0f64 / 100.0).exp(),
+            decay_gaba: (-1.0f64 / 10.0).exp(),
+            neuromod_excitability_gain: 0.9,
+        };
+        for s in [0.0, 0.02, 0.04, 0.15] {
+            for with_vm in [true, false] {
+                let mut st = [0.0; 3];
+                let (mut a, mut n, mut g) = (Array1::zeros(1), Array1::zeros(1), Array1::zeros(1));
+                for step in 0..300 {
+                    let raw = [1.5, 0.0, -0.7, 0.3, 0.0, 2.0][step % 6];
+                    let vm = -80.0 + (step as f64 * 0.37) % 90.0;
+                    let vm_opt = with_vm.then_some(vm);
+                    let want = old_filter(raw, &mut st, vm_opt, s, p);
+                    let v = Array1::from(vec![vm]);
+                    let got = apply_synaptic_filter(
+                        &Array1::from(vec![raw]),
+                        &mut a,
+                        &mut n,
+                        &mut g,
+                        with_vm.then_some(&v),
+                        NmdaGate::legacy(s),
+                        |_| p,
+                    )[0];
+                    assert_eq!(got.to_bits(), want.to_bits(), "s {s} step {step}");
+                    assert_eq!(n[0].to_bits(), st[1].to_bits());
+                }
+            }
+        }
+    }
+
+    /// The NMDA state integrates the ungated input; the block multiplies
+    /// the current at every step.
+    #[test]
+    fn mg_block_gates_the_current_not_the_deposit() {
+        let p = nmda_only(0.9);
+        let gate = NmdaGate::default();
+        let (mut a, mut n, mut g) = (Array1::zeros(1), Array1::zeros(1), Array1::zeros(1));
+        let raw = Array1::from(vec![2.0]);
+        let v = Array1::from(vec![-70.0]);
+        let out = apply_synaptic_filter(&raw, &mut a, &mut n, &mut g, Some(&v), gate, |_| p)[0];
+        assert_eq!(n[0], 2.0, "state holds the ungated deposit");
+        let b = MgBlock::JAHR_STEVENS;
+        assert!((out - 2.0 * b.conductance_gate(-70.0)).abs() < 1e-15);
+        // The same state read at another potential on the next step.
+        let zero = Array1::from(vec![0.0]);
+        let v = Array1::from(vec![-30.0]);
+        let out = apply_synaptic_filter(&zero, &mut a, &mut n, &mut g, Some(&v), gate, |_| p)[0];
+        assert!((out - 2.0 * 0.9 * b.conductance_gate(-30.0)).abs() < 1e-15);
+        // At and above the reversal the NMDA current is zero, then outward.
+        let v = Array1::from(vec![0.0]);
+        let out = apply_synaptic_filter(&zero, &mut a, &mut n, &mut g, Some(&v), gate, |_| p)[0];
+        assert_eq!(out, 0.0);
+        let v = Array1::from(vec![15.0]);
+        let out = apply_synaptic_filter(&zero, &mut a, &mut n, &mut g, Some(&v), gate, |_| p)[0];
+        assert!(out < 0.0);
+        // AMPA and GABA are unchanged by the form.
+        let mixed = SynapticDriveParams {
+            nmda_ratio: 0.0,
+            ..p
+        };
+        let mut st = [Array1::zeros(1), Array1::zeros(1), Array1::zeros(1)];
+        let mut st2 = st.clone();
+        let raw = Array1::from(vec![1.0]);
+        let v = Array1::from(vec![-55.0]);
+        let [a1, n1, g1] = &mut st;
+        let [a2, n2, g2] = &mut st2;
+        let x = apply_synaptic_filter(&raw, a1, n1, g1, Some(&v), gate, |_| mixed)[0];
+        let y = apply_synaptic_filter(&raw, a2, n2, g2, Some(&v), NmdaGate::legacy(0.04), |_| {
+            mixed
+        })[0];
+        assert_eq!(x, y);
+    }
+
+    /// Without a membrane potential the block is evaluated at the cell's
+    /// resting potential, not at 0 mV (its reversal, where it would carry
+    /// nothing).
+    #[test]
+    fn mg_block_without_vmem_uses_rest() {
+        let p = nmda_only(0.9);
+        let gate = NmdaGate::MgBlock {
+            block: MgBlock::JAHR_STEVENS,
+            v_rest_mv: -65.0,
+        };
+        let raw = Array1::from(vec![1.0]);
+        let (mut a, mut n, mut g) = (Array1::zeros(1), Array1::zeros(1), Array1::zeros(1));
+        let none = apply_synaptic_filter(&raw, &mut a, &mut n, &mut g, None, gate, |_| p)[0];
+        let (mut a, mut n, mut g) = (Array1::zeros(1), Array1::zeros(1), Array1::zeros(1));
+        let rest = Array1::from(vec![-65.0]);
+        let at_rest =
+            apply_synaptic_filter(&raw, &mut a, &mut n, &mut g, Some(&rest), gate, |_| p)[0];
+        assert_eq!(none, at_rest);
+        assert!(none > 0.3);
+        // A non-finite potential falls back to rest too.
+        let (mut a, mut n, mut g) = (Array1::zeros(1), Array1::zeros(1), Array1::zeros(1));
+        let bad = Array1::from(vec![f64::NAN]);
+        let nan = apply_synaptic_filter(&raw, &mut a, &mut n, &mut g, Some(&bad), gate, |_| p)[0];
+        assert_eq!(nan, at_rest);
+        // Depth 0 follows the same rule.
+        assert_eq!(
+            instantaneous_synaptic_charge(&raw, None, gate, |_| p)[0],
+            instantaneous_synaptic_charge(&raw, Some(&rest), gate, |_| p)[0]
+        );
+    }
+
+    /// Coincidence detection: a depolarisation 25 ms AFTER the input raises
+    /// the NMDA charge under the Mg2+ block (x1.72 for 50 ms at -20 mV with
+    /// a 100 ms NMDA time constant; the AMES biology gives x1.71) and does
+    /// nothing under the legacy input gate. Before the input both raise it.
+    #[test]
+    fn depolarisation_after_the_input_increases_nmda_drive() {
+        let rest = |_: usize| -70.0;
+        let after = |t: usize| if (75..125).contains(&t) { -20.0 } else { -70.0 };
+        let before = |t: usize| if (25..75).contains(&t) { -20.0 } else { -70.0 };
+
+        let mg = NmdaGate::default();
+        let base = nmda_probe_charge(mg, rest);
+        let gain_after = nmda_probe_charge(mg, after) / base;
+        let gain_before = nmda_probe_charge(mg, before) / base;
+        assert!((gain_after - 1.7156).abs() < 1e-3, "after x{gain_after}");
+        assert!((gain_before - 1.5165).abs() < 1e-3, "before x{gain_before}");
+        // Causal order (input, then depolarisation) gains the most.
+        assert!(gain_after > gain_before);
+
+        let legacy = NmdaGate::legacy(0.04);
+        let base = nmda_probe_charge(legacy, rest);
+        let gain_after = nmda_probe_charge(legacy, after) / base;
+        let gain_before = nmda_probe_charge(legacy, before) / base;
+        assert!(
+            (gain_after - 1.0).abs() < 1e-12,
+            "legacy after x{gain_after}"
+        );
+        assert!(
+            (gain_before - 2.9808).abs() < 1e-3,
+            "legacy before x{gain_before}"
+        );
+    }
+
+    /// Depth 0 uses the same factor as one step of the filtered path, and
+    /// its charge equals the filtered integral at a constant potential.
+    #[test]
+    fn depth0_charge_follows_the_gate() {
+        let p = SynapticDriveParams {
+            nmda_ratio: 0.3,
+            synaptic_gain: 1.0,
+            decay_ampa: (-1.0f64 / 5.0).exp(),
+            decay_nmda: (-1.0f64 / 100.0).exp(),
+            decay_gaba: (-1.0f64 / 10.0).exp(),
+            neuromod_excitability_gain: 1.0,
+        };
+        let raw = Array1::from(vec![0.8, -0.5, 0.8]);
+        let v = Array1::from(vec![-62.0, -62.0, -35.0]);
+        for gate in [
+            NmdaGate::default(),
+            NmdaGate::legacy(0.04),
+            NmdaGate::ungated(),
+        ] {
+            let instant = instantaneous_synaptic_charge(&raw, Some(&v), gate, |_| p);
+            let (mut a, mut n, mut g) = (Array1::zeros(3), Array1::zeros(3), Array1::zeros(3));
+            let mut total = Array1::<f64>::zeros(3);
+            let mut input = raw.clone();
+            for _ in 0..20_000 {
+                total +=
+                    &apply_synaptic_filter(&input, &mut a, &mut n, &mut g, Some(&v), gate, |_| p);
+                input.fill(0.0);
+            }
+            for i in 0..3 {
+                assert!(
+                    (instant[i] - total[i]).abs() < 1e-6 * total[i].abs().max(1.0),
+                    "{gate:?} {i}: {} vs {}",
+                    instant[i],
+                    total[i]
+                );
+            }
+        }
+        // The depolarised site gets more NMDA charge under the block.
+        let instant = instantaneous_synaptic_charge(&raw, Some(&v), NmdaGate::default(), |_| p);
+        assert!(instant[2] > instant[0]);
+    }
+
+    #[test]
+    fn reference_peak_constant_is_the_maximum() {
+        // Golden-section search on the reference drive.
+        let b = MgBlock::JAHR_STEVENS;
+        let (mut lo, mut hi) = (-60.0f64, 0.0f64);
+        let r = (5.0f64.sqrt() - 1.0) / 2.0;
+        for _ in 0..200 {
+            let c = hi - r * (hi - lo);
+            let d = lo + r * (hi - lo);
+            if b.drive_mv(c) > b.drive_mv(d) {
+                hi = d;
+            } else {
+                lo = c;
+            }
+        }
+        let v = 0.5 * (lo + hi);
+        assert!((v - NMDA_MG_PEAK_MV).abs() < 1e-6, "{v}");
+        assert!((b.drive_mv(v) - NMDA_MG_PEAK_DRIVE_MV).abs() < 1e-12);
+    }
+
+    #[test]
+    fn device_args_carry_the_gate() {
+        let a = NmdaGate::default().device_args();
+        assert_eq!(a.model, NmdaGateDeviceArgs::MODEL_MG_BLOCK);
+        assert_eq!(a.mg_over_kd, 1.0 / NMDA_MG_KD_MM);
+        assert_eq!(a.slope_per_mv, 0.062);
+        assert_eq!(a.peak_drive_mv, NMDA_MG_PEAK_DRIVE_MV);
+        assert_eq!(a.v_rest_mv, NMDA_DEFAULT_REST_MV);
+        let a = NmdaGate::legacy(0.05).device_args();
+        assert_eq!(a.model, NmdaGateDeviceArgs::MODEL_INPUT_SIGMOID);
+        assert_eq!(a.sensitivity, 0.05);
+    }
 
     #[test]
     fn test_local_gap_coupling_prefers_neighbors() {

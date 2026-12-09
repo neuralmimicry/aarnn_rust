@@ -34,8 +34,8 @@ use crate::aer::decode_events;
 #[cfg(feature = "ui")]
 use crate::config::{
     ClumpingDesign, FpaaKernelRoute, FpaaStartupMode, FpaaTransportPreference, IzhikevichParams,
-    LIFParams, NetworkConfig, NeuromodSignal, STDPParams, apply_aarnn_human_biomimicry_defaults,
-    apply_clumping_design, apply_clumping_layer_defaults,
+    LIFParams, NetworkConfig, NeuromodSignal, NmdaGateModel, STDPParams,
+    apply_aarnn_human_biomimicry_defaults, apply_clumping_design, apply_clumping_layer_defaults,
 };
 #[cfg(feature = "ui")]
 use crate::distributed::{
@@ -19872,8 +19872,35 @@ impl eframe::App for App {
                                         .on_hover_text("Locality radius for gap-junction coupling in normalized space; 0 falls back to global mean coupling").changed();
                                     changed |= ui.checkbox(&mut net.aarnn_gap_junction_inhibitory_only, "Gap junctions inhibitory-only")
                                         .on_hover_text("Restrict electrical coupling to inhibitory/interneuron-like neuron types").changed();
-                                    changed |= ui.add(egui::Slider::new(&mut net.aarnn_nmda_voltage_sensitivity, 0.0..=0.2).text("NMDA voltage sensitivity"))
-                                        .on_hover_text("Voltage-dependent NMDA gating strength (0 disables voltage gating)").changed();
+                                    ui.horizontal(|ui| {
+                                        ui.label("NMDA voltage gate");
+                                        egui::ComboBox::from_id_salt("aarnn_nmda_gate_model")
+                                            .selected_text(match net.aarnn_nmda_gate_model {
+                                                NmdaGateModel::MgBlock => "Mg2+ block",
+                                                NmdaGateModel::LegacyInputSigmoid => "Legacy input sigmoid",
+                                                NmdaGateModel::Ungated => "Ungated",
+                                            })
+                                            .show_ui(ui, |ui| {
+                                                changed |= ui.selectable_value(&mut net.aarnn_nmda_gate_model, NmdaGateModel::MgBlock, "Mg2+ block").changed();
+                                                changed |= ui.selectable_value(&mut net.aarnn_nmda_gate_model, NmdaGateModel::LegacyInputSigmoid, "Legacy input sigmoid").changed();
+                                                changed |= ui.selectable_value(&mut net.aarnn_nmda_gate_model, NmdaGateModel::Ungated, "Ungated").changed();
+                                            });
+                                    });
+                                    match net.aarnn_nmda_gate_model {
+                                        NmdaGateModel::MgBlock => {
+                                            changed |= ui.add(egui::Slider::new(&mut net.aarnn_nmda_mg_mm, 0.0..=10.0).text("NMDA [Mg2+]o (mM)"))
+                                                .on_hover_text("Extracellular Mg2+ for the NMDA Mg2+ block (1 mM physiological; lower unblocks more current at rest)").changed();
+                                            changed |= ui.add(egui::Slider::new(&mut net.aarnn_nmda_mg_slope_per_mv, 0.03..=0.12).text("NMDA Mg2+ block slope (/mV)"))
+                                                .on_hover_text("Voltage slope of the Mg2+ block (Jahr & Stevens 1990: 0.062 per mV)").changed();
+                                            changed |= ui.add(egui::Slider::new(&mut net.aarnn_nmda_e_rev_mv, -10.0..=10.0).text("NMDA reversal (mV)"))
+                                                .on_hover_text("NMDA reversal potential; the current turns outward above it").changed();
+                                        }
+                                        NmdaGateModel::LegacyInputSigmoid => {
+                                            changed |= ui.add(egui::Slider::new(&mut net.aarnn_nmda_voltage_sensitivity, 0.0..=0.2).text("NMDA voltage sensitivity"))
+                                                .on_hover_text("Legacy input sigmoid slope around -40 mV (0 disables voltage gating)").changed();
+                                        }
+                                        NmdaGateModel::Ungated => {}
+                                    }
                                     changed |= ui.checkbox(&mut net.volume_transmission_enabled, "Enable volume transmission")
                                         .on_hover_text("Enable local neuromodulator diffusion-like gain fields around active neuromodulatory neurons").changed();
                                     ui.add_enabled_ui(net.volume_transmission_enabled, |ui| {

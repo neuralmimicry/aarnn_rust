@@ -27,7 +27,7 @@
 use ndarray::{Array1, Array2, s};
 
 use crate::aarnn::dynamics::{
-    AarnnDecays, ActiveDendriteSpec, DendriteStructureSignal, SynapticDriveParams,
+    AarnnDecays, ActiveDendriteSpec, DendriteStructureSignal, NmdaGate, SynapticDriveParams,
     apply_active_dendritic_compartment, apply_gap_junction_mean_field,
     apply_synaptic_filter as apply_aarnn_synaptic_filter, precalculate_decays,
     sanitize_current_array as sanitize_current_array_ref,
@@ -57,6 +57,7 @@ use crate::aarnn::transmission::{
 #[cfg(feature = "opencl")]
 use crate::cl_compute::{
     Buffer, CL_MEM_READ_ONLY, CL_MEM_READ_WRITE, CL_TRUE, CLBuffers, ExecuteKernel, OpenCLManager,
+    SetNmdaGateArgs,
 };
 use crate::config::{
     AarnnBioParams, AarnnBiomimicryProfile, apply_clumping_layer_defaults,
@@ -3015,11 +3016,11 @@ impl Runner {
         nmda: &mut Array1<f64>,
         gaba: &mut Array1<f64>,
         vmem: Option<&Array1<f64>>,
-        nmda_voltage_sensitivity: f64,
+        nmda_gate: NmdaGate,
         bio_vec: Option<&Vec<crate::config::AarnnBioParams>>,
         default_decays: &PrecalculatedDecays,
     ) -> Array1<f64> {
-        apply_aarnn_synaptic_filter(raw, ampa, nmda, gaba, vmem, nmda_voltage_sensitivity, |i| {
+        apply_aarnn_synaptic_filter(raw, ampa, nmda, gaba, vmem, nmda_gate, |i| {
             let (bio, d) = if let Some(bv) = bio_vec {
                 let b = &bv[i];
                 (b, Self::get_decays_static(dt, b))
@@ -3037,26 +3038,21 @@ impl Runner {
         default_bio: &crate::config::AarnnBioParams,
         raw: &Array1<f64>,
         vmem: Option<&Array1<f64>>,
-        nmda_voltage_sensitivity: f64,
+        nmda_gate: NmdaGate,
         bio_vec: Option<&Vec<crate::config::AarnnBioParams>>,
         default_decays: &PrecalculatedDecays,
     ) -> Array1<f64> {
-        crate::aarnn::dynamics::instantaneous_synaptic_charge(
-            raw,
-            vmem,
-            nmda_voltage_sensitivity,
-            |i| {
-                let (bio, d) = if let Some(b) = bio_vec.and_then(|bv| bv.get(i)) {
-                    (b, Self::get_decays_static(dt, b))
-                } else {
-                    (default_bio, *default_decays)
-                };
-                let mut params = SynapticDriveParams::from_bio(bio, d);
-                // Neuromodulation is a depth >= 1 feature.
-                params.neuromod_excitability_gain = 1.0;
-                params
-            },
-        )
+        crate::aarnn::dynamics::instantaneous_synaptic_charge(raw, vmem, nmda_gate, |i| {
+            let (bio, d) = if let Some(b) = bio_vec.and_then(|bv| bv.get(i)) {
+                (b, Self::get_decays_static(dt, b))
+            } else {
+                (default_bio, *default_decays)
+            };
+            let mut params = SynapticDriveParams::from_bio(bio, d);
+            // Neuromodulation is a depth >= 1 feature.
+            params.neuromod_excitability_gain = 1.0;
+            params
+        })
     }
 
     /// Baseline modulator levels.
@@ -13225,8 +13221,10 @@ impl Runner {
         let syn_decay_nmda = default_decays.syn_decay_nmda;
         #[allow(unused_variables)]
         let syn_decay_gaba = default_decays.syn_decay_gaba;
+        // NMDA voltage dependence for this step (Mg2+ block by default).
+        let nmda_gate = NmdaGate::from_network(&self.net);
         #[allow(unused_variables)]
-        let nmda_voltage_sensitivity = self.net.aarnn_nmda_voltage_sensitivity.max(0.0) as f64;
+        let nmda_gate_device = nmda_gate.device_args();
         let homeo_decay = default_decays.homeo_decay;
         let base_homeo_target = default_decays.base_homeo_target;
         let izh_refractory_steps = default_decays.izh_refractory_steps;
@@ -14084,7 +14082,7 @@ impl Runner {
                                             .set_arg(&mut *n_ptr)
                                             .set_arg(&mut *g_ptr)
                                             .set_arg(&h0_buf.v)
-                                            .set_arg(&nmda_voltage_sensitivity)
+                                            .set_nmda_gate_args(&nmda_gate_device)
                                             .set_arg(&syn_decay_ampa)
                                             .set_arg(&syn_decay_nmda)
                                             .set_arg(&syn_decay_gaba)
@@ -14485,7 +14483,7 @@ impl Runner {
                                                 .set_arg(&mut *n_ptr)
                                                 .set_arg(&mut *g_ptr)
                                                 .set_arg(&h0_buf.v)
-                                                .set_arg(&nmda_voltage_sensitivity)
+                                                .set_nmda_gate_args(&nmda_gate_device)
                                                 .set_arg(&syn_decay_ampa)
                                                 .set_arg(&syn_decay_nmda)
                                                 .set_arg(&syn_decay_gaba)
@@ -15004,7 +15002,7 @@ impl Runner {
                         &self.net.aarnn_bio,
                         &raw,
                         Some(&self.v_h[0]),
-                        self.net.aarnn_nmda_voltage_sensitivity.max(0.0) as f64,
+                        nmda_gate,
                         #[cfg(feature = "growth3d")]
                         Some(&self.bio_h[0]),
                         #[cfg(not(feature = "growth3d"))]
@@ -15030,7 +15028,7 @@ impl Runner {
                     &mut self.syn_nmda_h[0],
                     &mut self.syn_gaba_h[0],
                     Some(&self.v_h[0]),
-                    self.net.aarnn_nmda_voltage_sensitivity.max(0.0) as f64,
+                    nmda_gate,
                     #[cfg(feature = "growth3d")]
                     Some(&self.bio_h[0]),
                     #[cfg(not(feature = "growth3d"))]
@@ -15043,7 +15041,7 @@ impl Runner {
                     &self.net.aarnn_bio,
                     &i_h0,
                     Some(&self.v_h[0]),
-                    self.net.aarnn_nmda_voltage_sensitivity.max(0.0) as f64,
+                    nmda_gate,
                     #[cfg(feature = "growth3d")]
                     Some(&self.bio_h[0]),
                     #[cfg(not(feature = "growth3d"))]
@@ -15553,7 +15551,7 @@ impl Runner {
                                                 .set_arg(n)
                                                 .set_arg(g)
                                                 .set_arg(&buf_cur.v)
-                                                .set_arg(&nmda_voltage_sensitivity)
+                                                .set_nmda_gate_args(&nmda_gate_device)
                                                 .set_arg(&syn_decay_ampa)
                                                 .set_arg(&syn_decay_nmda)
                                                 .set_arg(&syn_decay_gaba)
@@ -15723,7 +15721,7 @@ impl Runner {
                                                         .set_arg(n)
                                                         .set_arg(g)
                                                         .set_arg(&buf_cur.v)
-                                                        .set_arg(&nmda_voltage_sensitivity)
+                                                        .set_nmda_gate_args(&nmda_gate_device)
                                                         .set_arg(&syn_decay_ampa)
                                                         .set_arg(&syn_decay_nmda)
                                                         .set_arg(&syn_decay_gaba)
@@ -15999,7 +15997,7 @@ impl Runner {
                                                     .set_arg(&mut *n_ptr)
                                                     .set_arg(&mut *g_ptr)
                                                     .set_arg(&buf_cur.v)
-                                                    .set_arg(&nmda_voltage_sensitivity)
+                                                    .set_nmda_gate_args(&nmda_gate_device)
                                                     .set_arg(&syn_decay_ampa)
                                                     .set_arg(&syn_decay_nmda)
                                                     .set_arg(&syn_decay_gaba)
@@ -16372,7 +16370,7 @@ impl Runner {
                                                             .set_arg(&mut *n_ptr)
                                                             .set_arg(&mut *g_ptr)
                                                             .set_arg(&buf_cur.v)
-                                                            .set_arg(&nmda_voltage_sensitivity)
+                                                            .set_nmda_gate_args(&nmda_gate_device)
                                                             .set_arg(&syn_decay_ampa)
                                                             .set_arg(&syn_decay_nmda)
                                                             .set_arg(&syn_decay_gaba)
@@ -17223,7 +17221,7 @@ impl Runner {
                             &self.net.aarnn_bio,
                             &raw,
                             Some(&self.v_h[l]),
-                            self.net.aarnn_nmda_voltage_sensitivity.max(0.0) as f64,
+                            nmda_gate,
                             #[cfg(feature = "growth3d")]
                             Some(&self.bio_h[l]),
                             #[cfg(not(feature = "growth3d"))]
@@ -17247,7 +17245,7 @@ impl Runner {
                         &mut self.syn_nmda_h[l],
                         &mut self.syn_gaba_h[l],
                         Some(&self.v_h[l]),
-                        self.net.aarnn_nmda_voltage_sensitivity.max(0.0) as f64,
+                        nmda_gate,
                         #[cfg(feature = "growth3d")]
                         Some(&self.bio_h[l]),
                         #[cfg(not(feature = "growth3d"))]
@@ -17266,7 +17264,7 @@ impl Runner {
                         &self.net.aarnn_bio,
                         &combined,
                         Some(&self.v_h[l]),
-                        self.net.aarnn_nmda_voltage_sensitivity.max(0.0) as f64,
+                        nmda_gate,
                         #[cfg(feature = "growth3d")]
                         Some(&self.bio_h[l]),
                         #[cfg(not(feature = "growth3d"))]
@@ -17884,7 +17882,7 @@ impl Runner {
                                             .set_arg(&mut *n_ptr)
                                             .set_arg(&mut *g_ptr)
                                             .set_arg(&buf_o.v)
-                                            .set_arg(&nmda_voltage_sensitivity)
+                                            .set_nmda_gate_args(&nmda_gate_device)
                                             .set_arg(&syn_decay_ampa)
                                             .set_arg(&syn_decay_nmda)
                                             .set_arg(&syn_decay_gaba)
@@ -18135,7 +18133,7 @@ impl Runner {
                                             .set_arg(&mut *n_ptr)
                                             .set_arg(&mut *g_ptr)
                                             .set_arg(&o_buf.v)
-                                            .set_arg(&nmda_voltage_sensitivity)
+                                            .set_nmda_gate_args(&nmda_gate_device)
                                             .set_arg(&syn_decay_ampa)
                                             .set_arg(&syn_decay_nmda)
                                             .set_arg(&syn_decay_gaba)
@@ -18577,7 +18575,7 @@ impl Runner {
                     &self.net.aarnn_bio,
                     &raw,
                     Some(&self.v_o),
-                    self.net.aarnn_nmda_voltage_sensitivity.max(0.0) as f64,
+                    nmda_gate,
                     #[cfg(feature = "growth3d")]
                     Some(&self.bio_o),
                     #[cfg(not(feature = "growth3d"))]
@@ -18597,7 +18595,7 @@ impl Runner {
                 &mut self.syn_nmda_o,
                 &mut self.syn_gaba_o,
                 Some(&self.v_o),
-                self.net.aarnn_nmda_voltage_sensitivity.max(0.0) as f64,
+                nmda_gate,
                 #[cfg(feature = "growth3d")]
                 Some(&self.bio_o),
                 #[cfg(not(feature = "growth3d"))]
@@ -18610,7 +18608,7 @@ impl Runner {
                 &self.net.aarnn_bio,
                 &i_o,
                 Some(&self.v_o),
-                self.net.aarnn_nmda_voltage_sensitivity.max(0.0) as f64,
+                nmda_gate,
                 #[cfg(feature = "growth3d")]
                 Some(&self.bio_o),
                 #[cfg(not(feature = "growth3d"))]
@@ -28512,77 +28510,84 @@ mod tests {
         if std::env::var("NM_ENABLE_OPENCL_IN_TESTS").ok().as_deref() != Some("1") {
             return;
         }
-        let lif = LIFParams::default();
-        let stdp = STDPParams::default();
-        let mut net = NetworkConfig::default();
-        net.clumping_design = crate::config::ClumpingDesign::None;
-        net.brain_regions = Vec::new();
-        net.num_sensory_neurons = 4;
-        net.num_hidden_layers = 1;
-        net.num_hidden_per_layer_initial = 2;
-        net.num_output_neurons = 2;
-        net.growth_enabled = false;
-        net.use_morphology = false;
-        net.use_aarnn_delays = false;
-        net.aarnn_synaptic_energy_randomness = 0.0;
-        // Exercise the voltage dependent NMDA branch through the actual runner
-        // dispatch, rather than only through the standalone kernel gate.
-        net.aarnn_nmda_voltage_sensitivity = 0.05;
+        for model in [
+            crate::config::NmdaGateModel::MgBlock,
+            crate::config::NmdaGateModel::LegacyInputSigmoid,
+        ] {
+            let lif = LIFParams::default();
+            let stdp = STDPParams::default();
+            let mut net = NetworkConfig::default();
+            net.clumping_design = crate::config::ClumpingDesign::None;
+            net.brain_regions = Vec::new();
+            net.num_sensory_neurons = 4;
+            net.num_hidden_layers = 1;
+            net.num_hidden_per_layer_initial = 2;
+            net.num_output_neurons = 2;
+            net.growth_enabled = false;
+            net.use_morphology = false;
+            net.use_aarnn_delays = false;
+            net.aarnn_synaptic_energy_randomness = 0.0;
+            // Exercise the voltage dependent NMDA branch through the actual runner
+            // dispatch, rather than only through the standalone kernel gate:
+            // the Mg2+ block (default) and the legacy input sigmoid.
+            net.aarnn_nmda_gate_model = model;
+            net.aarnn_nmda_voltage_sensitivity = 0.05;
 
-        let mut gpu = Runner::new(lif, stdp, net.clone(), NeuronModel::Aarnn, Learning::Aarnn);
-        assert!(
-            gpu.cl.is_some(),
-            "opt-in parity test requires an accelerator"
-        );
-        let snapshot = gpu
-            .export_network_json()
-            .expect("GPU runner snapshot should serialize");
-        let mut cpu = Runner::new(lif, stdp, net, NeuronModel::Aarnn, Learning::Aarnn);
-        cpu.import_network_json(&snapshot)
-            .expect("reference runner should import the GPU snapshot");
-        cpu.cl = None;
-        let input = [1i8, 0, 1, 0];
-        let gpu_out = gpu.step(Some(&input));
-        let cpu_out = cpu.step(Some(&input));
-        assert_eq!(gpu_out.spk_h, cpu_out.spk_h);
-        assert_eq!(gpu_out.spk_o, cpu_out.spk_o);
-        for (gpu_v, cpu_v) in gpu.v_h.iter().zip(cpu.v_h.iter()) {
-            for (a, b) in gpu_v.iter().zip(cpu_v.iter()) {
-                assert!(
-                    (a - b).abs() <= 1.0e-4,
-                    "hidden voltage diverged: {a} vs {b}"
-                );
-            }
-        }
-        for (layer, (gpu_u, cpu_u)) in gpu
-            .u_h
-            .as_ref()
-            .unwrap()
-            .iter()
-            .zip(cpu.u_h.as_ref().unwrap())
-            .enumerate()
-        {
-            for (index, (a, b)) in gpu_u.iter().zip(cpu_u.iter()).enumerate() {
-                assert!(
-                    (a - b).abs() <= 1.0e-4,
-                    "hidden recovery diverged at ({layer},{index}): {a} vs {b}; currents {:?} / {:?}; spikes {:?} / {:?}",
-                    gpu.last_i_h0,
-                    cpu.last_i_h0,
-                    gpu.last_spk_h,
-                    cpu.last_spk_h
-                );
-            }
-        }
-        for (a, b) in gpu.thr_offset_h[0].iter().zip(cpu.thr_offset_h[0].iter()) {
+            let mut gpu = Runner::new(lif, stdp, net.clone(), NeuronModel::Aarnn, Learning::Aarnn);
             assert!(
-                (a - b).abs() <= 1.0e-10,
-                "adaptive threshold diverged: {a} vs {b}"
+                gpu.cl.is_some(),
+                "opt-in parity test requires an accelerator"
+            );
+            let snapshot = gpu
+                .export_network_json()
+                .expect("GPU runner snapshot should serialize");
+            let mut cpu = Runner::new(lif, stdp, net, NeuronModel::Aarnn, Learning::Aarnn);
+            cpu.import_network_json(&snapshot)
+                .expect("reference runner should import the GPU snapshot");
+            cpu.cl = None;
+            let input = [1i8, 0, 1, 0];
+            let gpu_out = gpu.step(Some(&input));
+            let cpu_out = cpu.step(Some(&input));
+            assert_eq!(gpu_out.spk_h, cpu_out.spk_h);
+            assert_eq!(gpu_out.spk_o, cpu_out.spk_o);
+            for (gpu_v, cpu_v) in gpu.v_h.iter().zip(cpu.v_h.iter()) {
+                for (a, b) in gpu_v.iter().zip(cpu_v.iter()) {
+                    assert!(
+                        (a - b).abs() <= 1.0e-4,
+                        "hidden voltage diverged: {a} vs {b}"
+                    );
+                }
+            }
+            for (layer, (gpu_u, cpu_u)) in gpu
+                .u_h
+                .as_ref()
+                .unwrap()
+                .iter()
+                .zip(cpu.u_h.as_ref().unwrap())
+                .enumerate()
+            {
+                for (index, (a, b)) in gpu_u.iter().zip(cpu_u.iter()).enumerate() {
+                    assert!(
+                        (a - b).abs() <= 1.0e-4,
+                        "hidden recovery diverged at ({layer},{index}): {a} vs {b}; currents {:?} / {:?}; spikes {:?} / {:?}",
+                        gpu.last_i_h0,
+                        cpu.last_i_h0,
+                        gpu.last_spk_h,
+                        cpu.last_spk_h
+                    );
+                }
+            }
+            for (a, b) in gpu.thr_offset_h[0].iter().zip(cpu.thr_offset_h[0].iter()) {
+                assert!(
+                    (a - b).abs() <= 1.0e-10,
+                    "adaptive threshold diverged: {a} vs {b}"
+                );
+            }
+            assert_eq!(
+                gpu.izh_refr_h.as_ref().unwrap()[0],
+                cpu.izh_refr_h.as_ref().unwrap()[0]
             );
         }
-        assert_eq!(
-            gpu.izh_refr_h.as_ref().unwrap()[0],
-            cpu.izh_refr_h.as_ref().unwrap()[0]
-        );
     }
 
     #[test]
@@ -33761,9 +33766,10 @@ mod tests {
         net.p_release_default = 1.0;
         net.aarnn_release_prob_heterogeneity = 0.0;
         // Unit gain, no NMDA voltage gate and no short-term depression, so
-        // the charge per unit weight is fixed (about 29 step-currents).
+        // the charge per unit weight is fixed (about 29 step-currents). The
+        // Mg2+ block would make it depend on the membrane potential.
         net.aarnn_bio.synaptic_gain = 1.0;
-        net.aarnn_nmda_voltage_sensitivity = 0.0;
+        net.aarnn_nmda_gate_model = crate::config::NmdaGateModel::Ungated;
         net.aarnn_bio.stp_enabled = false;
         // The production weight maintenance: 2 % per step toward a summed
         // input strength of 1.0, plus the rate homeostat (fast here).
@@ -33990,50 +33996,52 @@ mod tests {
     }
 
     /// Depth 0 delivers the same synaptic charge per event as the filtered
-    /// AMPA/NMDA/GABA path (summed over the kernel), only without its shape.
+    /// AMPA/NMDA/GABA path (summed over the kernel), only without its shape,
+    /// under every NMDA gate form (at a constant membrane potential).
     #[test]
     fn depth0_charge_matches_filtered_kernel_integral() {
         let bio = AarnnBioParams::default();
         let d = Runner::get_decays_static(1.0, &bio);
         let raw = Array1::from_vec(vec![0.7, -0.4]);
         let v = Array1::from_vec(vec![-65.0, -65.0]);
-        let sens = 0.02;
-        let instant =
-            Runner::apply_depth0_synaptic_charge(1.0, &bio, &raw, Some(&v), sens, None, &d);
-        let mut ampa = Array1::zeros(2);
-        let mut nmda = Array1::zeros(2);
-        let mut gaba = Array1::zeros(2);
-        let mut total = Array1::<f64>::zeros(2);
-        let mut input = raw.clone();
-        for _ in 0..20_000 {
-            let out = Runner::apply_synaptic_filter(
-                1.0,
-                &bio,
-                &input,
-                &mut ampa,
-                &mut nmda,
-                &mut gaba,
-                Some(&v),
-                sens,
-                None,
-                &d,
-            );
-            total += &out;
-            input.fill(0.0);
-        }
-        // Neuromodulation is a depth >= 1 feature; remove its static gain.
-        let neuromod = if bio.neuromodulation_enabled {
-            bio.acetylcholine_gain
-        } else {
-            1.0
-        };
-        for i in 0..2 {
-            assert!(
-                (instant[i] - total[i] / neuromod).abs() < 1.0e-6 * total[i].abs().max(1.0),
-                "{} vs {}",
-                instant[i],
-                total[i]
-            );
+        for gate in [NmdaGate::default(), NmdaGate::legacy(0.02)] {
+            let instant =
+                Runner::apply_depth0_synaptic_charge(1.0, &bio, &raw, Some(&v), gate, None, &d);
+            let mut ampa = Array1::zeros(2);
+            let mut nmda = Array1::zeros(2);
+            let mut gaba = Array1::zeros(2);
+            let mut total = Array1::<f64>::zeros(2);
+            let mut input = raw.clone();
+            for _ in 0..20_000 {
+                let out = Runner::apply_synaptic_filter(
+                    1.0,
+                    &bio,
+                    &input,
+                    &mut ampa,
+                    &mut nmda,
+                    &mut gaba,
+                    Some(&v),
+                    gate,
+                    None,
+                    &d,
+                );
+                total += &out;
+                input.fill(0.0);
+            }
+            // Neuromodulation is a depth >= 1 feature; remove its static gain.
+            let neuromod = if bio.neuromodulation_enabled {
+                bio.acetylcholine_gain
+            } else {
+                1.0
+            };
+            for i in 0..2 {
+                assert!(
+                    (instant[i] - total[i] / neuromod).abs() < 1.0e-6 * total[i].abs().max(1.0),
+                    "{gate:?}: {} vs {}",
+                    instant[i],
+                    total[i]
+                );
+            }
         }
     }
 

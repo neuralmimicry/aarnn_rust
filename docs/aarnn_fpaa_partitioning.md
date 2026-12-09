@@ -47,7 +47,7 @@ The AARNN path differs from the plain LIF/Izh path in these algorithm families:
 
 1. Synaptic front-end filtering
 - AMPA, NMDA, and GABA state variables
-- NMDA voltage sensitivity
+- NMDA Mg2+ block and driving force (or the legacy input sigmoid)
 - per-neuron synaptic gain and neuromodulated excitability gain
 
 2. Short-term plasticity (STP)

@@ -7,7 +7,12 @@
 //! The Runner's synaptic filter (`aarnn::dynamics::apply_synaptic_filter`)
 //! is three first-order discrete filters (AMPA, NMDA, GABA). They are fed
 //! by the rectified raw synaptic input, with the NMDA deposit gated by a
-//! sigmoid of the membrane potential, then summed and scaled. On the
+//! sigmoid of the membrane potential, then summed and scaled. That is the
+//! engine's legacy NMDA form (`aarnn_nmda_gate_model =
+//! legacy_input_sigmoid`), which this harness pins so its results stay
+//! reproducible. The engine's default is now the Mg2+ block: the NMDA
+//! section holds the ungated conductance (`nmda_sensitivity = 0` here) and
+//! the block scales its readout on the host. On the
 //! AN231E04 each branch maps onto a FilterBilinear low-pass section. That
 //! is the one analogue stage of this kernel measured on a Pi.Ka (crowpi2,
 //! 7 Dec 2026: tau 5 ms-1.02 s on prescaled CAB clocks of 51.3 kHz-250 Hz,
@@ -53,7 +58,7 @@ use serde::{Deserialize, Serialize};
 
 use aarnn_an231::routing::BilinearFilter;
 use aarnn_rust::aarnn::dynamics::{
-    SynapticDriveParams, apply_synaptic_filter, precalculate_decays,
+    NmdaGate, SynapticDriveParams, apply_synaptic_filter, precalculate_decays,
 };
 use aarnn_rust::config::AarnnBioParams;
 
@@ -150,7 +155,8 @@ pub struct SfTrace {
     pub branch: [Vec<f64>; 3],
 }
 
-/// The Runner's kernel step by step: the engine function itself.
+/// The Runner's kernel step by step: the engine function itself, with the
+/// legacy input-sigmoid NMDA gate.
 pub fn engine(r: &SfReference, s: &SfStimulus) -> SfTrace {
     let p = r.params();
     let (mut a, mut n, mut g) = (Array1::zeros(1), Array1::zeros(1), Array1::zeros(1));
@@ -166,7 +172,7 @@ pub fn engine(r: &SfReference, s: &SfStimulus) -> SfTrace {
             &mut n,
             &mut g,
             Some(&vm),
-            r.nmda_sensitivity,
+            NmdaGate::legacy(r.nmda_sensitivity),
             |_| p,
         );
         tr.out.push(out[0]);
