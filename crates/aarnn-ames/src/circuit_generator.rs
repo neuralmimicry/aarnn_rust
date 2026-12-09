@@ -882,7 +882,10 @@ pub fn generate(
                 Primitive::Product,
                 0.0,
                 cur_sc,
-                vec![(format!("ADgain_{sn}"), 1.0), (format!("ADmix_{sn}"), 1.0)],
+                // The multiplier's SAR digitises its second operand. The
+                // gain is bounded in [0, 2] on 1 unit/V, so it loses far
+                // less to 8 bits than the mixed current does.
+                vec![(format!("ADmix_{sn}"), 1.0), (format!("ADgain_{sn}"), 1.0)],
             );
             // Calcium: dca/dt = influx * 0.75 * rect(I) - ca / tau. The
             // engine drives it with the summed current; for a lumped node
