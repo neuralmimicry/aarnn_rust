@@ -305,6 +305,10 @@ fn io_overflow((analogue, digital): (u32, u32), d: &DeviceModel) -> u32 {
         + digital.saturating_sub(d.digital_io)
 }
 
+/// Bumped when a change to partitioning or costing can change a search's
+/// scores, so old search checkpoints are not resumed.
+pub const ESTIMATOR_REVISION: u32 = 2;
+
 /// Upper bound on partition moves tried by the I/O repair.
 const MAX_PARTITION_MOVES: usize = 200_000;
 

@@ -131,7 +131,9 @@ enum Cmd {
         #[arg(long, value_enum, default_value_t = Budget::Small)]
         budget: Budget,
         /// Switch off switched-capacitor non-idealities (comma list of
-        /// quantisation, mismatch, offsets, noise) to attribute errors.
+        /// quantisation, mismatch, offsets, noise, or one quantisation
+        /// class: ratios, sar, lut, events, converters, fixed-point) to
+        /// attribute errors.
         #[arg(long, value_delimiter = ',')]
         disable: Vec<String>,
         /// Simulate the genome as an ideal continuous-time circuit.
@@ -416,6 +418,7 @@ fn run(cli: Cli) -> Result<()> {
                     "mismatch" => cfg.mismatch = false,
                     "offsets" => cfg.offsets = false,
                     "noise" => cfg.noise = false,
+                    other if cfg.quantisation_classes.disable(other) => {}
                     other => {
                         return Err(AmesError::invalid(format!(
                             "unknown non-ideality `{other}`"
