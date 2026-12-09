@@ -137,6 +137,10 @@ enum Cmd {
         /// Simulate the genome as an ideal continuous-time circuit.
         #[arg(long)]
         ideal: bool,
+        /// Give each FPGA source its own DAC channel instead of summing the
+        /// FPGA inputs of an analogue block in the FPGA (attribution).
+        #[arg(long)]
+        no_fpga_presum: bool,
     },
     /// GNAT analysis inside the neuron and AMES verification of candidates.
     Gnat {
@@ -370,6 +374,7 @@ fn run(cli: Cli) -> Result<()> {
             budget,
             disable,
             ideal: ideal_flag,
+            no_fpga_presum,
         } => {
             let rf = reference(&r)?;
             let split = if heldout {
@@ -395,13 +400,11 @@ fn run(cli: Cli) -> Result<()> {
             }
             let g = genome_for(&rf, variant, &genome)?;
             let ideal = matches!(variant, Variant::Ideal) || ideal_flag;
-            let c = generate(
-                &rf,
-                &g,
-                &GeneratorOptions::default(),
-                (!ideal).then(|| device.model()),
-                "cli",
-            )?;
+            let opts = GeneratorOptions {
+                fpga_presum: !no_fpga_presum,
+                ..GeneratorOptions::default()
+            };
+            let c = generate(&rf, &g, &opts, (!ideal).then(|| device.model()), "cli")?;
             let mut cfg = if ideal {
                 CircuitSimConfig::ideal()
             } else {
