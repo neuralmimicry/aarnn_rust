@@ -171,3 +171,18 @@ fn measured_clock_floor_fits_the_slow_stages_in_real_time() {
     );
     assert!(measured.len() < datasheet.len(), "{measured:?}");
 }
+
+/// `--device pika-measured` must reach every variant and search: the
+/// experiment used to build the datasheet device whatever the CLI said.
+#[test]
+fn experiment_runs_on_the_selected_device() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = ExperimentConfig::small(dir.path().join("out"));
+    assert_eq!(cfg.device().model().cab_clock_min_hz, 1.0e3);
+    cfg.pika_measured_device = true;
+    cfg.functional_search = false;
+    cfg.threads = 2;
+    let rep = run(&cfg, &CancelToken::new(), |_| {}).unwrap();
+    let measured = An231e04::pika_measured();
+    assert_eq!(rep.capacity.device, measured.model().name);
+}
