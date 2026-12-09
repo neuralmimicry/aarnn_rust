@@ -11,6 +11,7 @@ Related documents:
 - [kernel-synaptic-filter.md](kernel-synaptic-filter.md): the engine's AMPA/NMDA/GABA synaptic filter on the AN231E04, with results (SIMULATED).
 - [kernel-active-dendrite.md](kernel-active-dendrite.md): the engine's calcium/plateau active dendrite on the AN231E04, with results (SIMULATED).
 - [kernel-adaptive-threshold.md](kernel-adaptive-threshold.md): the engine's adaptive threshold and rate homeostasis on the AN231E04, open loop and with a neuron in the loop, with results (SIMULATED).
+- [kernel-stp.md](kernel-stp.md): the engine's short-term plasticity (Tsodyks–Markram) on the AN231E04, and how far the depression-only reduction departs from it, with results (SIMULATED).
 
 ## Pipeline
 
@@ -107,6 +108,7 @@ cargo run -p aarnn-ames --bin ames -- registry --root R list|verify|show ID|rebu
 cargo run -p aarnn-ames --bin ames -- --device pika-measured kernel synaptic-filter --out D [--tau-ms 5,300,10]
 cargo run -p aarnn-ames --bin ames -- --device pika-measured kernel active-dendrite --out D [--tau-ms 400,1200] [--ca-range training|input|both]
 cargo run -p aarnn-ames --bin ames -- --device pika-measured kernel adaptive-threshold --out D [--tau-ms 1000,3500]
+cargo run -p aarnn-ames --bin ames -- --device pika-measured kernel stp --out D [--tau-ms 200,3500] [--u 0.2]
 ```
 
 Heavy runs belong in a memory-capped scope, for example `systemd-run --user --scope -p MemoryMax=12G ames experiment first ...`. Rerun the same command to resume a cancelled search.
@@ -135,3 +137,4 @@ Heavy runs belong in a memory-capped scope, for example `systemd-run --user --sc
 | synaptic-filter kernel | `src/kernel_synaptic_filter.rs` | working (simulated) |
 | active-dendrite kernel | `src/kernel_active_dendrite.rs` | working (simulated) |
 | adaptive-threshold kernel | `src/kernel_adaptive_threshold.rs` | working (simulated) |
+| short-term plasticity kernel | `src/kernel_stp.rs` | working (simulated) |

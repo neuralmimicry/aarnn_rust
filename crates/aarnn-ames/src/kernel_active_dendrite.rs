@@ -1129,8 +1129,14 @@ pub fn evaluate(
                         noise_ss.1 += 1;
                     }
                     if level < 1.0 {
-                        for k in (a + settle).min(b)..b {
-                            m.leak = m.leak.max(c.plateau[k] - e.plateau[k]);
+                        // Zipped slices, not indices: rustc 1.92 (LLVM 21)
+                        // crashed vectorising this max reduction with the
+                        // index live out of its bounds-check exit
+                        // (`VPIRPhi::execute`) once the crate's codegen
+                        // units were repartitioned. Same values.
+                        let lo = (a + settle).min(b);
+                        for (x, y) in c.plateau[lo..b].iter().zip(&e.plateau[lo..b]) {
+                            m.leak = m.leak.max(x - y);
                         }
                     }
                 }
