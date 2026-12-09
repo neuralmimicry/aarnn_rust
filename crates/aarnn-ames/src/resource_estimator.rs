@@ -423,6 +423,50 @@ fn partition(
                 improved = true;
             }
         }
+        if !improved && best.0 > 0 {
+            // No single move helps: try exchanging a unit on an overflowing
+            // chip with a unit on another chip.
+            let without = |unit_chip: &[usize], c: usize, out: usize| {
+                let mut l = Usage::default();
+                for (v, &cv) in unit_chip.iter().enumerate() {
+                    if cv == c && v != out {
+                        l += units[v].1;
+                    }
+                }
+                l
+            };
+            'swap: for u in 0..units.len() {
+                let a = unit_chip[u];
+                if io_overflow(io[a], d) == 0 {
+                    continue;
+                }
+                for v in 0..units.len() {
+                    let b = unit_chip[v];
+                    if b == a || moves >= MAX_PARTITION_MOVES {
+                        continue;
+                    }
+                    let mut la = without(&unit_chip, a, u);
+                    la += units[v].1;
+                    let mut lb = without(&unit_chip, b, v);
+                    lb += units[u].1;
+                    if !fits(&la, d) || !fits(&lb, d) {
+                        continue;
+                    }
+                    unit_chip[u] = b;
+                    unit_chip[v] = a;
+                    let (c, cio) = cost(&unit_chip);
+                    moves += 1;
+                    if c < best {
+                        best = c;
+                        io = cio;
+                        improved = true;
+                        break 'swap;
+                    }
+                    unit_chip[u] = a;
+                    unit_chip[v] = b;
+                }
+            }
+        }
         if !improved {
             break;
         }
@@ -816,6 +860,26 @@ mod tests {
         let board = estimate(&c, &dev, &e, 4);
         assert!(board.chips <= 4, "{} chips", board.chips);
         assert!(!io_violations(&board).is_empty());
+    }
+
+    #[test]
+    fn io_repair_fits_the_all_analogue_neuron() {
+        use crate::biological_reference::{CanonicalOptions, canonical};
+        use crate::circuit_generator::{GeneratorOptions, Genome, generate};
+        let r = canonical(&CanonicalOptions::default()).unwrap();
+        let dev = crate::fpaa_resource_model::An231e04::pika_measured();
+        let c = generate(
+            &r,
+            &Genome::all_analogue(&r.spec),
+            &GeneratorOptions::default(),
+            Some(dev.model()),
+            "b",
+        )
+        .unwrap();
+        let est = estimate(&c, &dev, &EnergyModel::default(), u32::MAX);
+        // Swaps clear the overflow single moves leave on the soma chip.
+        assert!(io_violations(&est).is_empty(), "{:?}", est.violations);
+        assert!(est.feasible, "{:?}", est.violations);
     }
 
     #[test]
