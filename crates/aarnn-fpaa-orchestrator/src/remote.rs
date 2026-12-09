@@ -121,6 +121,10 @@ pub struct SlotInfo {
     pub local_chip: usize,
     pub circuit: String,
     pub measurable: bool,
+    /// The IO5 pin a measurement of this CAB reads. Gateways older than
+    /// pins do not list it (and refuse a `cab` in a measure request).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pin: Option<aarnn_an231::routing::Io5Pin>,
     /// Nodes holding it now.
     pub nodes: Vec<String>,
     pub shared: bool,
@@ -220,6 +224,9 @@ pub fn parse_gateway_status(v: &Value) -> Result<GatewayInfo, String> {
                             .unwrap_or(crate::catalogue::SINE_OSCILLATOR)
                             .to_string(),
                         measurable: x.get("measurable").and_then(Value::as_bool).unwrap_or(true),
+                        pin: x
+                            .get("pin")
+                            .and_then(|p| serde_json::from_value(p.clone()).ok()),
                         nodes: x
                             .get("nodes")
                             .and_then(Value::as_array)
@@ -602,18 +609,6 @@ impl RemoteFpaaBoard {
         }
     }
 
-    fn lease_on_chip(&self, chip: usize) -> Result<String, BoardError> {
-        let slot = lock(&self.book)
-            .held
-            .keys()
-            .copied()
-            .find(|s| s.chip == chip)
-            .ok_or_else(|| {
-                BoardError::Refused(format!("{}: no lease on chip {chip}", self.name()))
-            })?;
-        self.live(slot)
-    }
-
     fn mark_lost(&self, slot: FpaaSlot, why: &str) {
         let mut guard = lock(&self.book);
         let b = &mut *guard;
@@ -904,10 +899,23 @@ impl FpaaBoard for RemoteFpaaBoard {
         }
     }
 
-    fn measure(&mut self, chip: usize, expected_hz: f64) -> Result<Measurement, BoardError> {
-        let id = self.lease_on_chip(chip)?;
+    fn measure(&mut self, slot: FpaaSlot, expected_hz: f64) -> Result<Measurement, BoardError> {
+        let chip = slot.chip;
+        let id = self.live(slot)?;
         let timeout = self.cfg.client.measure_timeout;
-        let body = json!({"chip": chip, "expected_hz": expected_hz});
+        // Name the CAB to a gateway that lists pins (it measures each of a
+        // chip's two outputs apart); an older one refuses the field and has
+        // one measured CAB per chip anyway.
+        let pin_aware = self
+            .info
+            .as_ref()
+            .and_then(|i| i.slots.iter().find(|x| x.slot == slot))
+            .is_some_and(|x| x.pin.is_some());
+        let body = if pin_aware {
+            json!({"chip": chip, "cab": slot.cab, "expected_hz": expected_hz})
+        } else {
+            json!({"chip": chip, "expected_hz": expected_hz})
+        };
         let (v, elapsed_ms) = match self.call(
             Method::POST,
             &format!("/fpaa/v1/leases/{id}/measure"),
@@ -920,9 +928,9 @@ impl FpaaBoard for RemoteFpaaBoard {
                 if e.lease_gone() {
                     let slots: Vec<FpaaSlot> = lock(&self.book)
                         .held
-                        .keys()
-                        .copied()
-                        .filter(|s| s.chip == chip)
+                        .iter()
+                        .filter(|(_, h)| h.id == id)
+                        .map(|(s, _)| *s)
                         .collect();
                     for s in slots {
                         self.mark_lost(s, "the gateway no longer knows the lease");
@@ -1085,6 +1093,10 @@ mod tests {
         let i = parse_gateway_status(&v).unwrap();
         assert_eq!(i.gateway_id, "crowpi2");
         assert_eq!(i.slots.len(), 2);
+        assert!(
+            i.slots.iter().all(|s| s.pin.is_none()),
+            "an older gateway lists no pins"
+        );
         assert!(i.hardware && i.ready && !i.needs_heal);
         assert_eq!(i.reach_hz, Some((0.5, 120.0)));
         assert_eq!(i.slot(4).unwrap().local_chip, 0);
