@@ -723,7 +723,7 @@ How the readout works:
    | 255 | 21.8 ms | 236.13 deg | +8.6 deg | +8.8 deg |
 
    - Every burst stayed locked: the circular mean's resultant length was 1.000 over 18
-     periods. Repeats and heals agreed within 0.3 deg.
+     periods. Repeats and heals were within 0.3 deg of their mean.
    - `BilinearFilter::phase`, with no fitted parameter, matches the shifts within 0.8 deg (3 %).
    - What remains is a constant 184.2 deg (rms 0.4 deg): an inversion plus 4.2 deg, about 1.2
      CAB clock periods at 9.51 Hz. Inferred: the two comparators' paths differ by about a
