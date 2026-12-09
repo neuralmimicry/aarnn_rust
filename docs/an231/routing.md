@@ -90,7 +90,7 @@ rebuild byte for byte.
 | OscillatorSawSqr | `4osc_sawsq` CAB4 | caps, A17 |
 | OscillatorTriSqr | `4osc_sq` CAB1 | caps, clock |
 | FilterBiquad | sonar CAB2, CAB3 | caps, input A25 |
-| GainBilinearComparator | sonar FPAA1 CAB4, FPAA3 CAB1 | caps, filter input B6, comparator input B29 |
+| GainBilinearComparator | sonar FPAA1 CAB4, FPAA3 CAB1 | caps, comparator input B6, filter input B29 (decoded 9 Dec) |
 | GainWaveComparator | sonar FPAA1 CAB1, FPAA3 CAB4 | caps, gain input A25 + B17, B1-B8 (vary with the IO channel) |
 
 Layouts relocate: Okika moved the oscillator from CAB1 to CAB4 with every byte equal, and
@@ -99,8 +99,9 @@ designs; `layouts_relocate_between_cabs`).
 
 ### Input selects
 
-An input select is a byte of the form `1N` (or `N0`) whose nibble N names the source. Codes
-seen, by layout and destination CAB:
+An input select is a byte of the form `1N` (or `N0`) whose nibble N names the source; the
+GainBilinearComparator's comparator input (bank B byte 6) is instead one bit per op-amp of
+each other CAB. Codes known, by layout and destination CAB:
 
 | Layout, input | In CAB | Code | Source | Seen in |
 | --- | --- | --- | --- | --- |
@@ -108,25 +109,48 @@ seen, by layout and destination CAB:
 | FilterBiquad (A25) | 2 | B | CAB1 | sonar FPAA3 |
 | FilterBiquad (A25) | 3 | 8 | CAB2 | all sonar states |
 | Comparator (A17) | 1 | C | CAB4 (oscillator) | `4osc_comp` |
-| GainBilinearComparator, comparator (B29) | 4 | A | CAB3 | sonar FPAA1/2/4/5 |
-| GainBilinearComparator, comparator (B29) | 1 | C | CAB3 | sonar FPAA3 |
-| GainBilinearComparator, filter (B6, whole byte) | 4 | 08 | CAB1 | sonar FPAA1/2/4/5 |
-| GainBilinearComparator, filter (B6, whole byte) | 1 | 20 | CAB4 | sonar FPAA3 |
+| Comparator (A17) | 1 | D | CAB4, its other op-amp | crowpi2 9 Dec |
+| Comparator (A17) | 1 | A, B | CAB3 | crowpi2 9 Dec |
+| Comparator (A17) | 1 | E, F | CAB2 | crowpi2 9 Dec |
+| GainBilinearComparator, comparator (B6, one bit per op-amp) | 1 | 20, 10 | CAB3 | 20: sonar FPAA3; 10: crowpi2 9 Dec |
+| GainBilinearComparator, comparator (B6) | 1 | 01, 02 | CAB2 | crowpi2 9 Dec |
+| GainBilinearComparator, comparator (B6) | 1 | 04, 08 | CAB4 | crowpi2 9 Dec |
+| GainBilinearComparator, comparator (B6) | 4 | 08, 04 | CAB3 | 08: sonar FPAA1/2/4/5; 04: crowpi2 9 Dec |
+| GainBilinearComparator, comparator (B6) | 4 | 40, 80 | CAB2 | crowpi2 9 Dec |
+| GainBilinearComparator, comparator (B6) | 4 | 10, 20 | CAB1 | 10: crowpi2 7 Dec (LUT) and 9 Dec; 20: 9 Dec |
+| GainBilinearComparator, filter (B29) | 4 | A | CAB1 | sonar FPAA1/2/4/5 |
+| GainBilinearComparator, filter (B29) | 4 | 8 | CAB2 | crowpi2 9 Dec |
+| GainBilinearComparator, filter (B29) | 4 | C | CAB3 | crowpi2 9 Dec |
+| GainBilinearComparator, filter (B29) | 1 | C | CAB4 | sonar FPAA3 |
 | GainWaveComparator, gain (A25 high, B17 low) | 1 | 9 | IO line (IO2 or IO1) | sonar FPAA1, FPAA4 |
 | GainWaveComparator, gain | 1 | 7 | IO line (IO3 or IO7) | sonar FPAA2, FPAA5 |
 | GainWaveComparator, gain | 4 | F | IO line (IO4) | sonar FPAA3 |
-| GainBilinearComparator, B6 | 4 | 10 | CAB1's LUT, to the comparator without the filter | crowpi2 7 Dec only |
-| GainBilinearComparator, comparator (B29) | 4 | B | a DC-coupled node after the filter (unidentified) | crowpi2 7 Dec only |
 
-Confidence: Inferred for the biquad and comparator rows (each code follows its source when
-the sonar moves it); Hypothesis for B6 (the only other byte that changes in the swap), except
-that FPAA1's 08 is Hardware since 7 Dec: it carries CAB1's PeriodicWave (LUT) output into the
-filter (below). The two rows marked "crowpi2 7 Dec only" are unseen values found by
-one-byte probes.
-Codes depend on the destination and on the input port (CAB1 reads CAB4 as C at A17 and CAB3
-as C at B29), so there is no general formula yet. `CabConfig::set_input` accepts only the
-pairs in this table. An external input shares one CAB-side code between two IO cells; bank
-02 completes the path.
+Confidence: Hardware for every "crowpi2" row and for the public rows of the Comparator and
+the GainBilinearComparator (9 Dec 2026, below: each candidate source CAB ran an oscillator
+of its own frequency, so the frequency on IO5 named the source); Inferred for the biquad rows
+(each code follows its source when the sonar moves it). Codes not in the table that were
+tried gave a static output: A17 = 10-19 (15 high, the others low), B6 = 40/80 in CAB1 and
+01/02 in CAB4 (presumably the layout's own op-amps, not shown), B29 = 1E in CAB4.
+
+**Correction (9 Dec 2026).** Until 9 Dec this document read bank B byte 6 as the filter's
+input and byte 29 as the comparator's: the sonar changes both bytes together when it swaps
+CAB1 and CAB4, so the public designs could not tell them apart. The scans show the reverse:
+byte 6 moves the comparator from source to source while byte 29 leaves it alone, and with a
+comparator on the filter's output byte 29 moves the filter's input. Every probe built so far
+is the same circuit under either reading (the sonar's chain: the filter reads the LUT or the
+oscillator, the band passes follow the filter, the comparator reads the last band pass), so
+no earlier measurement changes; only the labels do. The 7 Dec finding "B6 = 10 sends the LUT
+to the comparator without the filter" is simply the comparator reading CAB1, and the 7 Dec
+"B29 = 1B, a DC-coupled node after the filter" is the filter reading CAB1's other op-amp.
+
+Codes depend on the destination and on the input port, and within a port each source CAB has
+two codes (one per op-amp), so there is no general formula yet. Within a CAB, both ports list
+the sources in the same order, nibble pairs ascending and B6 bit pairs descending: in CAB1 CAB3,
+CAB4, CAB2 (A17 A-F; B6 20/10, 08/04, 02/01), in CAB4 CAB2, CAB1, CAB3 (B29 8, A, C; B6 80/40,
+20/10, 08/04). `CabConfig::set_input`
+accepts only the pairs in this table (`SOURCE_CODES`, `GBC_COMPARATOR_INPUT_CODES`). An external
+input shares one CAB-side code between two IO cells; bank 02 completes the path.
 
 ### CAM models
 
@@ -220,21 +244,24 @@ IO) and a layout per CAB; `primary_stream` frames several chips as a primary. It
   or analogue output the chip does not have.
 
 `ChipComposition::measurable_oscillators` lists, for a composition, each oscillator that a
-comparator can put on IO5P (directly, or through a band pass) and the IO5P selector for it;
-`select_io5p` switches the selector, a one-byte live update. The paths that worked on
-crowpi2:
+comparator can put on IO5P or IO5N (directly, or through a band pass) and the selector for
+it; `routed_paths` gives the ones the two selectors route now, and `select_io5(pin, cab)`
+switches a selector, a one-byte live update. The paths that worked on crowpi2:
 
-| Oscillator | Read by | IO5P selector |
+| Oscillator | Read by | Selector |
 | --- | --- | --- |
-| CAB4 | Comparator layout in CAB1 (`4osc_comp`) | A1 |
-| CAB3 | GainBilinearComparator's comparator in CAB1 | A1 |
-| CAB3 | GainBilinearComparator's comparator in CAB4 | A4 |
-| CAB2 | CAB3's band pass, then CAB1's comparator | A1 |
+| CAB4 | Comparator layout in CAB1 (`4osc_comp`) | IO5P A1 |
+| CAB3 | GainBilinearComparator's comparator in CAB1 | IO5P A1 |
+| CAB3 | GainBilinearComparator's comparator in CAB4 | IO5P A4, IO5N A4 |
+| CAB2 | CAB3's band pass, then CAB1's comparator | IO5P A1 |
+| CAB2 | GainBilinearComparator's comparator in CAB1 (B6 = 01) | IO5P A1 |
+| CAB2 | Comparator layout in CAB1 (A17 = 1E) | IO5P A1 |
+| CAB2 | GainBilinearComparator's comparator in CAB4 (B6 = 40/80) | IO5N A4 |
 | CAB1 | (IO5 analogue output, `4osc`) | none |
 
 So every CAB can hold a working oscillator, several run together without disturbing the
-measured one, and one oscillator per chip is measured at a time. The known input codes do
-not yet let two comparators read two different oscillators on one chip.
+measured one, and since 9 Dec two oscillators per chip are measured at once, one per IO5 pin
+(below): 8 per Pi.Ka. `routing::two_oscillator_chip` builds that chip.
 
 All 21 public chips recompose byte for byte with no warnings. On hardware (below), an
 oscillator built into CAB4 next to `4osc`'s CAB1 oscillator, and band passes built into
@@ -249,7 +276,7 @@ programmed as a primary.
 | Bank 02 byte 22 | IO5 mode: 08 analogue bypass out (`4osc`, `4osc_sq`, `4osc_sawsq`), 50 digital out (`4osc_dig`, `4osc_comp`), A0 in the sonar (IO5P = trigger input) | Inferred |
 | Bank 01 byte 14, low nibble | IO5P digital source | Hardware |
 | Bank 01 byte 13, low nibble | IO5N digital source | Hardware |
-| Source codes | 1-4 comparator of CAB1-4, A-F Clock0-Clock5; the manual lists the six clocks, comparator/ADC outputs and a transfer-done flag | Hardware for 1 and 4 (CAB1's and CAB4's comparators, switched live), A (Clock0) and D (Clock3); 2, 3, B, C, E, F Inferred from the pattern |
+| Source codes | 1-4 comparator of CAB1-4, A-F Clock0-Clock5; the manual lists the six clocks, comparator/ADC outputs and a transfer-done flag | Hardware for 1 and 4 (CAB1's and CAB4's comparators, switched live on IO5P; 4 on IO5N while IO5P carried 1, 9 Dec), A (Clock0) and D (Clock3); 2, 3, B, C, E, F Inferred from the pattern |
 | Bank 01 bytes 13-14, high nibbles | E/A and A in every design | unknown |
 | Bank 02 bytes 9-20 | IO4, IO3, IO2, IO1 in three-byte slots (9-11, 12-14, 15-17, 18-20): `56 03` the sonar's output cell, `00 40` its input cell (bypass), `00 08` the unused ones, `46 03` IO1-3 in the IO6/IO7 state; byte 20 is 08 in every state | Hypothesis (slot order from the five channel states) |
 | Bank 02 bytes 0-8 | IO-to-CAB connections, one byte per (CAB, pair of IO cells), one nibble per cell: byte 7 = CAB1 with IO1 (high) and IO2 (low), byte 3 = CAB1 with IO3/IO4, byte 1 = CAB4 with IO3/IO4; nibble 1 = input from the cell, C = output to it (FPAA1 `C1`: out IO1, in IO2; FPAA3 byte 1 `C1`: out IO3, in IO4; FPAA2 byte 7 `0C`: out IO2; FPAA4 byte 7 `10`: in IO1), 5 for the farther pair (FPAA2 byte 3 `50`: in IO3; FPAA4 byte 3 `05`: out IO4). Byte 6 high nibble = CAB1 to IO5 (80 for the sine oscillator, 50 for TriSqr); byte 2 `50` in the IO6/IO7 state | Hypothesis: fits all ten designs, but each code is seen once or twice and the bytes for CAB2/CAB3 and IO6/IO7 are not identified |
@@ -295,7 +322,7 @@ stayed in a public configuration; chips 1-3 kept `4osc_comp`.
 | F3: the same layout in CAB4 (FPAA1 bytes), oscillators in CAB3 and CAB1; selector A1 -> A4 -> A1 live | A1 static (no comparator in CAB1), A4 80.13 kHz (CAB4's comparator reading CAB3), A1 static again |
 | G1, G2: oscillator in CAB2, band pass in CAB3, comparator in CAB1 | 80.15 kHz and 270-273 kHz: CAB2 holds a working oscillator, read through the band pass |
 | The probe programmed as a primary | IO5P 80.13 kHz: the chain carries the oscillator. The live byte-by-byte build stayed silent, probably because partly built switched-capacitor loops saturated and stayed there without a reset |
-| Filter input byte (B6) 20 -> 08, 10, 40, 80, 04, 02, 01, back to 20 between | 40 and 80 silence the chain; the others change its amplitude (duty 0.28-0.44 against 0.48 at 20). Not decoded further |
+| Filter input byte (B6; the comparator input, see the 9 Dec correction) 20 -> 08, 10, 40, 80, 04, 02, 01, back to 20 between | 40 and 80 silence the chain; the others change its amplitude (duty 0.28-0.44 against 0.48 at 20). Not decoded further |
 | FilterBilinear magnitude: band passes at gain 1 (Cp 0D), comparator reference set by the GainInv (Cin 10-98), Cint 46/92/185/255 at 40/80/120 kHz, Cin 10/14/18 and Cout 8/10/14/18 at 40 kHz, one-value `pika sweep`s restored after each | peak ratios follow `BilinearFilter::magnitude` (table below); the comparator reference scales with the GainInv's Cin (halving Cin doubled peak / threshold: 2.52/1.27) |
 
 | f | Change (against Cint 185, Cin = Cout = 12) | Measured peak ratio | Model | Error |
@@ -391,6 +418,10 @@ the full log is `~/slowtau-exp/exp.log` on crowpi2.
 
 ## LUT input into the filter (crowpi2, 7 Dec 2026)
 
+(Labels in this section follow the reading of the time, B6 the filter's input and B29 the
+comparator's; on 9 Dec they turned out the other way round. See the correction under "Input
+selects"; the circuit and the measurements are unchanged.)
+
 `synaptic_filter`'s remaining blocker was a spike input: the Pi.Ka gives a kernel no
 analogue input, and IO5 must never be driven. The one on-chip source a host can shape is
 the PeriodicWave LUT (256 samples, banks 10-17, written like any configuration data).
@@ -477,24 +508,204 @@ together), the GainInv gain as a comparator reference, oscillators
 in all four CABs, several circuits per chip running together, and a host-written LUT
 (PeriodicWave) reaching the FilterBilinear through FPAA1's B6 = 08 (gain within 0.9 %).
 
+## Comparator inputs and two measured outputs per chip (crowpi2, 9 Dec 2026)
+
+Goal: two measured oscillators per chip, IO5P on one comparator and IO5N on another, each
+reading a different oscillator and each retunable without disturbing the other.
+
+Procedure (window 1, 06:56:11-07:08:08 UTC, `pika serve` stopped after its record and
+`caps.json` were backed up): a separate CLI build of this branch (`~/pika/an231-mux` on
+crowpi2) with its own record (`~/mux-exp/board.json`), chips 1-3 on Okika `4osc_comp`,
+chip 0 composed from public layouts over `4osc_comp`'s banks 00-02 (`examples/mux_probe.rs`).
+Each probe was one `pika poke` of one byte, followed by a status-pin, throttle and temperature
+check and two chunked measurements of all eight IO5 lines, then healed back to the design value
+(`mux_steps_fpaa0.csv` logs every step). Only bank B bytes 6 and 29 and bank A byte 17 of a
+comparator CAB, and capacitor bytes, were probed; banks 00-02 only took whole public designs
+plus the IO5 selector A4 on IO5N.
+
+1. **Source scans** (`mux_scans_fpaa0.csv`). Oscillators of distinct frequencies sat in the
+   other CABs (40 kHz in CAB1, 150 kHz in CAB2, 80 kHz in CAB3, 277 kHz in CAB4), so the
+   frequency on IO5P named the comparator's source.
+   - GainBilinearComparator bank B byte 29, every value 10-1F, in CAB4 (`muxA`) and CAB1
+     (`muxB`): the comparator stayed on CAB3 (80.1 kHz) throughout. So byte 29 is not the
+     comparator's input.
+   - Bank B byte 6, each single bit: in CAB4, 04/08 = CAB3, 10/20 = CAB1 (40.2 kHz), 40/80 =
+     CAB2 (147-148 kHz), 01/02 static; in CAB1, 01/02 = CAB2, 04/08 = CAB4 (271-272 kHz),
+     10/20 = CAB3, 40/80 static. So byte 6 is the comparator's input, a bit per op-amp.
+   - Okika's Comparator layout in CAB1, bank A byte 17 (`muxD`): 1A/1B = CAB3, 1C/1D = CAB4,
+     1E/1F = CAB2; 10-19 static (15 high, the others low).
+   - Diagnostics in `muxA`: raising CAB3's coupling capacitor (bank 07 byte 3, 3C -> 50) moved
+     IO5P from 80.1 to 92.3 kHz, the same byte in CAB2 did not; CAB4's GainInv Cin (bank 09
+     byte 3, 99 -> 60) raised the comparator's duty from 0.37 to 0.42, as a threshold
+     proportional to Cin predicts (0.420).
+2. **The filter's input** (`muxF`, scans `F1*_B29`). Okika's comparator in CAB1 on CAB4's
+   second op-amp (A17 = 1D) reads CAB4's FilterBilinear output once its threshold is lowered
+   (bank 03 byte 1 = 20): bank B byte 29 of CAB4 = 18 gave CAB2's 149 kHz, 1C CAB3's 80.1 kHz,
+   1E and FPAA1's 1A (CAB1, a comparator, no signal) nothing. A17 = 1C (CAB4's first op-amp)
+   stayed high (a DC level, presumably the GainInv). At the default threshold the filter
+   output never crossed. So byte 29 is the filter's input, and this is the direct filter
+   readout that the LUT work lacked (amplitude only so far).
+3. **Two measured oscillators** (`mux_two_slots_fpaa0.csv`). `muxG`: FPAA3's
+   GainBilinearComparator in CAB1 with B6 = 01 (CAB2), Okika's 150 kHz oscillator in CAB2, its
+   80 kHz oscillator in CAB3, FPAA1's GainBilinearComparator in CAB4 (B6 = 08, CAB3),
+   IO5P = A1, IO5N = A4 (bank 01 byte 13). `muxK`: the same with Okika's Comparator in CAB1
+   (A17 = 1E). Each pin was then retuned alone with a capacitor-only update frame (eight
+   bytes of one oscillator, synthesised for the target):
+
+   | Design, step | IO5P (CAB2) | IO5N (CAB3) |
+   | --- | --- | --- |
+   | muxG base | 148.38 kHz | 80.13 kHz |
+   | muxG, CAB2 to 120 / 180 kHz | 118.4-119.2 / 176.7-178.2 kHz | 80.13 kHz (one read 78.7, an interrupted burst) |
+   | muxG, CAB3 to 60 / 100 kHz | 148.40 / 146.5-148.3 kHz | 59.97 / 98.5-99.3 kHz |
+   | muxK base | 148.40 kHz | 80.12 kHz |
+   | muxK, CAB2 to 120 / 180 kHz | 119.13 / 176.8-177.4 kHz | 80.12-80.13 kHz |
+   | muxK, CAB3 to 60 / 100 kHz | 148.39 kHz | 59.94 / 99.3-100.0 kHz |
+
+   Both pins were read by the same chunked measurement. A retune moved its own pin to within
+   1.6 % of the oscillator model's prediction for the nominal codes (the model's open-loop
+   accuracy on Okika's designs; 120/180/60/100 kHz read -0.7 to -1.4, -1.4 to -1.6, -0.1,
+   -0.4 to -1.1 %) and left the other pin within 0.1 % (chunks the scheduler interrupted read
+   up to 2 % low, on either pin).
+
+Result (Hardware): two oscillators per chip are measured at once, so a Pi.Ka gives 8 measured
+oscillators (it was 4), each retunable live and independently. The 7 Dec LUT finding fits
+the new reading too: B6 = 10 in CAB4 is the comparator reading CAB1 (the LUT) directly, and
+FPAA1's B6 = 08 is the comparator reading the end of the chain (CAB3).
+
+What `pika serve` and the pool need to use IO5N slots (not done here): the service's
+`measure`/`rhythm` operations take a pin per slot (today they read IO5P only), the record of a
+chip's layout must say which oscillator each pin carries (`ChipComposition::routed_paths`),
+and the lease code (`aarnn-fpaa-orchestrator` `lease.rs`, one `needs_measured_output` slot per
+chip) must allow two per chip, one per pin. The primary configuration itself must be a
+two-comparator design such as `two_oscillator_chip`'s; Okika's `4osc_comp` routes only one.
+
+## Band-pass biquad (crowpi2, 9 Dec 2026)
+
+Goal: measure FPAASonar's FilterBiquad band pass against `BandPassBiquad`'s model (f0, Q, G)
+with capacitor-only changes, at 4 MHz and on theta/gamma-rate clocks.
+
+Probe (`routing::biquad_probe`, `examples/biquad_probe.rs`): chip 0 over `4osc_comp`'s banks
+00-02 with an oscillator in CAB2, the sonar's FilterBiquad in CAB3 reading it (A25 = 18, as in
+every sonar state) with Cp = C4 (gain 1: CB 140, C4 13, C3 9, CA 296, C2 19; f0 40.90 kHz,
+Q 0.692 at 4 MHz), FPAA3's GainBilinearComparator in CAB1 reading the band pass (B6 = 20) on
+IO5P, and FPAA1's GainBilinearComparator in CAB4 reading the oscillator (B6 = 40) on IO5N as an
+amplitude reference. Both comparators keep the sonar's GainInv (Cin 99), so their thresholds
+are nominally equal; a duty gives peak / threshold = 1 / cos(pi duty). Window 1 ran the
+oscillator sweep (06:56-07:08, below); window 2 (07:28:24-07:33:47 UTC, the same procedure,
+the temperature baseline taken with `pika serve` running and every series paced and cooled)
+ran the capacitor pokes, the other op-amps and the slow clocks. Data:
+`biquad_bandpass_fpaa0.csv`, `prescaled_spaced_fpaa0.csv`; tests in
+`tests/biquad_band_pass.rs`.
+
+1. **Capacitors at a fixed 40.19 kHz input** (one byte at a time, each healed; ratio of the
+   band-pass level to the mean of that byte's healed reads, against `magnitude` at the same
+   frequency). C3 (3-30) and C2 (6-60) moved f0 from 23 to 75 kHz past the input, C4 (8-26)
+   set Q and gain, Cp (6-24) the gain, CB2 (35, 140) and CA1 (74, 208) f0 and Q.
+   - The 27 pokes that keep the band pass at or below its design level and C2 / CA (the
+     coupling into the second integrator) at or below the design's follow the model with a
+     mean error of 0.76 % (max 1.9 %): C3 alone traces |H| from 1.00 down to 0.51 (f/f0 from
+     1.0 to 0.54 and 1.7), and Cp 6/8/10 against 13 read 0.462/0.613/0.767 (model
+     0.462/0.615/0.769), a pure gain.
+   - The other 11 all read below the model. Cp 16-24 and C4 8-10 (gain 1.23-1.85) read 6-17 %
+     low: the band pass compresses above about 1.2 times its design level with this input (the
+     design level is 2.5 comparator thresholds), an output limit (Inferred). C2 24-60 and CA1
+     74 (C2 / CA 1.26-3.2 times the design's, band pass at or below its design level) read
+     2-12 % low. That is not the low-pass node's level: the same node read correctly at 1.42
+     times that level at 16 kHz (item 2). The cause is open (Hypothesis: incomplete settling
+     of the larger coupling charge in a 4 MHz clock phase).
+2. **The second op-amp is the low pass** (comparator 1 on CAB3's other op-amp, B6 = 10,
+   oscillator retuned). Its level follows V_lp = C2 / (CA w T) V_bp, a second-order low pass
+   with DC gain Cp / C3 at the same f0 and Q: 1.446/1.332/1.018/0.581 against 1.418/1.333/
+   1.017/0.599 at 16/25/40/60 kHz (within 3 %); at 100 kHz its predicted peak, 0.6 of the
+   threshold, never crossed, and the comparator stayed silent. So one FilterBiquad gives a band pass and a resonant low pass
+   at once, on two comparators.
+3. **Oscillator sweep, fixed capacitors** (16-120 kHz, ratio to the reference comparator,
+   relative to the model): within 2.1 % at 16, 40 and 45 kHz but up to 12.5 % off elsewhere
+   (mean 5.6 %), and with the reference on the oscillator's other op-amp (B6 = 80, 9
+   frequencies) mean 3.2 %, range -7.5 to +2.7 %. Two frequencies (30, 80 kHz) read different
+   band-pass levels in the two windows with the same codes. The synthesised oscillator codes
+   change the amplitude-control ratios from one frequency to the next, so the waveform (and
+   its harmonics, which the comparator's sine assumption ignores) changes with them; a
+   reference on the oscillator cannot cancel that exactly. Moving f0 past a fixed input
+   (item 1) is the clean measurement; this sweep is consistent with it but not a test of it.
+4. **Theta and gamma clocks.** The whole chip prescaled with WRITE_DATA_CLK pokes (SYS1 250,
+   Clock0 4 then 20; set back explicitly to 0/2 afterwards and checked at 4 MHz): CAB clocks
+   of 4 kHz and 800 Hz put the oscillator at 40.155 and 8.031 Hz and the band pass's centre at
+   40.9 and 8.18 Hz. Read with the sleep-based spaced sampler (duty over whole periods),
+   C3 5 / C3 16 / Cp 8 against the design gave 0.957/0.879/0.614 at 4 kHz and
+   0.953/0.878/0.617 at 800 Hz, against 0.961/0.868/0.615 from the model and
+   0.955/0.884/0.613 at 4 MHz: within 1.4 % of both. The band pass keeps its shape at
+   rhythm rates.
+
+Confidence: Hardware for the centre, Q and gain relations of `BandPassBiquad` (C2 C3 / (CA CB)
+sets f0, CB w0T / C4 sets Q, Cp / C4 the gain) within the range above, at 4 MHz, 4 kHz and 800
+Hz; Hardware for the low-pass output of the second op-amp; Inferred for the band pass's
+compression, Hypothesis for the large-C2 deviation. `BandPassBiquad::magnitude` is the analogue
+prototype at the warped centre (27 ratios: mean 0.76 %, max 1.9 %). `sampled_magnitude`, a
+sampled-data two-integrator loop with the damping capacitor switched without delay, fits them
+closer (mean 0.38 %, max 0.97 %; with the damping delayed by a clock 1.41 %, 3.2 %); its
+topology is a Hypothesis chosen by that fit, since the vendor code gives only the design
+equations. The two forms agree at the centre (gain Cp / C4) and differ by 3-4 % at 2-3 % of the
+clock, where the oscillator sweep cannot tell them apart.
+
+What it gives AARNN: a frequency-selective stage (centre 8-41 Hz measured, any centre the
+clock and C2 C3 / (CA CB) reach) with a resonant low pass on the same CAB, for resonance or
+band-limited coupling between layer rhythms. No kernel uses it yet, so no circuit record was
+logged (the provenance rule asks for a kernel it serves better).
+
+### Two measured oscillators on rhythm clocks (window 2)
+
+`muxG` (above) with chip 0 prescaled to a 1 kHz CAB clock (SYS1 250, Clock0 16) and then
+250 Hz (Clock0 64), both pins read by one spaced burst:
+
+| Clock | IO5P (CAB2) | IO5N (CAB3) | One-byte retune (coupling capacitor) | The other pin |
+| --- | --- | --- | --- | --- |
+| 1 kHz | 37.51 Hz | 19.61 Hz | CAB3 3C -> 50: IO5N 23.09 Hz (model 23.06 from the healed 19.97) | IO5P 37.51-37.55 |
+| 1 kHz | | | CAB2 78 -> 5A: IO5P 32.48 Hz (model 32.48) | IO5N 19.61-19.65 |
+| 250 Hz | 9.39 Hz | 4.10 Hz | CAB3 3C -> 50: IO5N 5.78 Hz (model 5.78 from the 4 MHz ratio) | IO5P 9.39 |
+
+So both slots also run, and retune independently, at beta/theta rates. One caveat: Okika's
+80 kHz codes in CAB3 ran slow on the slow clocks (19.61 Hz at 1 kHz, 2.1 % below 0.025 of the
+clock, and 19.97 Hz after a poke and heal; 4.10 Hz at 250 Hz, 18 % slow, with its comparator
+duty down from 0.35 to 0.31, so a smaller amplitude), while CAB2's 150 kHz codes ran 1.1-1.2 %
+fast and the biquad probe's 40 kHz oscillator held its ratio within 0.1 %. With a larger
+coupling capacitor (50) the CAB3 oscillator ran at the model's frequency. So a weakly
+regenerating code set can drift on slow clocks; pika serve's measured calibration
+(CapTable at the working clock) covers this, open-loop synthesis does not. After the clock was
+set back, chip 0's oscillators read 1.7-1.8 % low in the next chunked measurement, but so did
+the three untouched chips (a sampler timing artefact), and the band-pass probe read its exact
+4 MHz frequency after its own clock restore.
+
+The board was restored after window 2 at 07:33:47 UTC (`pika heal` of the service's record
+with the production binary, then `pika serve`): record and `caps.json` matched the backups,
+status ready, the gateway reported the board usable, and chips 0-2 ran their rhythms again
+(5.83, 6.80, 7.94 Hz). The window 1 restore (07:08:08) was the same, with rhythms of 14.49,
+18.51 and 7.94 Hz. Window 1 ended on the temperature guard (57.4 C against a 53.0 C idle
+baseline at 07:07:30, after the CLI had been rebuilt on the Pi in the window); window 2 peaked
+at 56.4 C against 53.5 C. No throttling and no status-pin change at any of the 370 steps.
+
 ## What is still unknown
 
 - The meaning of the switch bytes inside a layout. New CAM combinations (SumFilter,
   Integrator, Multiplier, Hold, DelayLine and others) cannot be built until a public design
   shows them or the four-byte switch groups are understood.
-- A general input-select formula. Only the eleven (layout, destination, source) pairs above
-  are known (four of them now also checked on hardware).
+- A general input-select formula. Only the pairs in the input-select table are known (most
+  now checked on hardware); CAB2 and CAB3 have no comparator layout placed and probed yet, and
+  each port's codes were mapped in one placement only.
 - The IO routing in bank 02 bytes 0-8 and most of bank 01, so an external input or an
   analogue output cannot be routed to a new place.
 - Bank 00 bytes 11-16.
 - On the Pi.Ka, a kernel has no analogue input (the Pi only reads IO5P/IO5N), so any
   hardware kernel must take its input from an on-chip source (the LUT through
   PeriodicWave, an oscillator, or a reference changed by reconfiguration), and its output
-  must reach IO5 through a comparator (CAB1 or CAB4 shown; codes 2 and 3 untried).
-- A direct readout of the filter output, so the tau of a LUT spike or step can be measured;
-  why the LUT path's Cint/Cout ratios deviate from the model (up to 17 % on slow clocks).
-- The meaning of the filter-input byte (bank B byte 6) beyond `20`, `08` and `10`, and why a live
-  byte-by-byte build of the probe stayed silent where the same bytes as a primary work.
+  must reach IO5 through a comparator (CAB1 or CAB4 shown, on either pin since 9 Dec; codes
+  2 and 3 untried).
+- A timed readout of the filter output: since 9 Dec a comparator in CAB1 reads CAB4's
+  filter output (A17 = 1D, low threshold), but only its amplitude was checked, not the tau
+  of a LUT spike or step; why the LUT path's Cint/Cout ratios deviate from the model (up to
+  17 % on slow clocks).
+- Why a live byte-by-byte build of the probe stayed silent where the same bytes as a
+  primary work.
 - The FilterBilinear frequency response at a fixed slow clock: the probe's oscillator and
   band passes share the filter's clock, so the slow-clock run compared it at one signal
   frequency (0.01 of the clock) only, and not below 250 Hz.
@@ -507,11 +718,14 @@ in all four CABs, several circuits per chip running together, and a host-written
    clock; (b) the 130 Hz clock (codes 250, 123) for 2 s leaks. First make the spaced burst
    sleep most of each wait instead of spinning, so a long burst does not warm the SoC
    into the temperature guard.
-2. **A spike input.** Found: the LUT reaches the filter through FPAA1's B6 = 08 (above).
-   Open: a readout of the filter output itself (the B29 = 1B node, or a comparator in
-   another CAB reading CAB4), a model of the LUT path (why its ratios deviate), and a spike
+2. **A spike input.** Found: the LUT reaches the filter (FPAA1's B29 = 1A; the comparator
+   reads the chain's end through B6 = 08), and a comparator in CAB1 reads CAB4's filter output
+   directly (A17 = 1D, 9 Dec). Open: timing the filter output of a LUT step or spike with that
+   comparator (an equivalent-time readout: sweep its threshold, log crossing times with
+   `pika measure --trace`), a model of the LUT path (why its ratios deviate), and a spike
    train written as LUT data and tracked against the Runner's synaptic kernel.
-3. **Two measured oscillators per chip.** Find a comparator input code that reads CAB2 or
-   CAB4 from a GainBilinearComparator, so comparators 1 and 4 can watch different CABs.
+3. **Two measured oscillators per chip.** Done on hardware (9 Dec, above). Open: the
+   service, pool and lease support for IO5N slots, and a primary for the production board
+   built with `two_oscillator_chip`.
 4. **More public designs**, particularly any exported `.ahf` with SumFilter, Integrator or
    Multiplier CAMs under a clear licence.

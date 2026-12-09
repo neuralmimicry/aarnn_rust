@@ -18,8 +18,9 @@
 //! What this module does not know: the meaning of the switch bytes inside a
 //! layout (they are reproduced as templates), and the IO-cell routing in
 //! banks 01-02 beyond the IO5 output selector. So a configuration can only be
-//! built from layouts and input codes that occur in a public design, and
-//! [`CabConfig::set_input`] refuses a source no public design used.
+//! built from layouts and input codes that occur in a public design or were
+//! identified on the Pi.Ka (crowpi2), and [`CabConfig::set_input`] refuses
+//! any other source.
 
 use crate::cam::{CamError, cab_bank_a};
 use crate::config::BANK_BYTES;
@@ -459,10 +460,19 @@ impl CabLayout {
     }
 }
 
-/// Input codes seen in public designs: (layout, input slot, destination CAB,
-/// code, source, design). The code is the low nibble of the slot byte (high
-/// nibble of bank A byte 25 in [`CabLayout::GainWaveComparator`]); the other
-/// nibble is fixed by the layout.
+/// Input codes: (layout, input slot, destination CAB, code, source,
+/// evidence). The code is the low nibble of the slot byte (high nibble of
+/// bank A byte 25 in [`CabLayout::GainWaveComparator`]); the other nibble is
+/// fixed by the layout. Rows whose evidence starts with "crowpi2" were
+/// identified on the Pi.Ka on 9 Dec 2026 by the frequency that arrived (each
+/// candidate source CAB ran an oscillator of its own frequency; data:
+/// `tests/data/sweeps/mux_*`); the others are public designs' values. Where a
+/// source has two codes (one per op-amp of the source CAB), the first listed
+/// is the one used.
+///
+/// Slot 1 of [`CabLayout::GainBilinearComparator`] (bank B byte 29) is the
+/// FilterBilinear's input; its comparator's input is bank B byte 6
+/// ([`GBC_COMPARATOR_INPUT_CODES`]).
 pub const SOURCE_CODES: &[(CabLayout, u8, u8, u8, Source, &str)] = &[
     (
         CabLayout::FilterBiquad,
@@ -497,19 +507,75 @@ pub const SOURCE_CODES: &[(CabLayout, u8, u8, u8, Source, &str)] = &[
         "okika 4osc_comp",
     ),
     (
+        CabLayout::Comparator,
+        0,
+        1,
+        0xD,
+        Source::Cab(4),
+        "crowpi2 9 Dec (CAB4's other op-amp)",
+    ),
+    (
+        CabLayout::Comparator,
+        0,
+        1,
+        0xE,
+        Source::Cab(2),
+        "crowpi2 9 Dec",
+    ),
+    (
+        CabLayout::Comparator,
+        0,
+        1,
+        0xF,
+        Source::Cab(2),
+        "crowpi2 9 Dec",
+    ),
+    (
+        CabLayout::Comparator,
+        0,
+        1,
+        0xA,
+        Source::Cab(3),
+        "crowpi2 9 Dec",
+    ),
+    (
+        CabLayout::Comparator,
+        0,
+        1,
+        0xB,
+        Source::Cab(3),
+        "crowpi2 9 Dec",
+    ),
+    (
         CabLayout::GainBilinearComparator,
         1,
         4,
         0xA,
-        Source::Cab(3),
+        Source::Cab(1),
         "sonar FPAA1/2/4/5",
+    ),
+    (
+        CabLayout::GainBilinearComparator,
+        1,
+        4,
+        0x8,
+        Source::Cab(2),
+        "crowpi2 9 Dec",
+    ),
+    (
+        CabLayout::GainBilinearComparator,
+        1,
+        4,
+        0xC,
+        Source::Cab(3),
+        "crowpi2 9 Dec",
     ),
     (
         CabLayout::GainBilinearComparator,
         1,
         1,
         0xC,
-        Source::Cab(3),
+        Source::Cab(4),
         "sonar FPAA3",
     ),
     (
@@ -538,12 +604,33 @@ pub const SOURCE_CODES: &[(CabLayout, u8, u8, u8, Source, &str)] = &[
     ),
 ];
 
-/// [`CabLayout::GainBilinearComparator`] bank B byte 6, the filter input
-/// (whole byte): 08 with the GainInv driving it in CAB1 and the layout in
-/// CAB4, 20 with them swapped. A hypothesis: it is the only other byte that
-/// changes when the sonar moves its CAMs between CAB1 and CAB4.
-pub const BILINEAR_INPUT_CODES: &[(u8, u8, Source)] =
-    &[(4, 0x08, Source::Cab(1)), (1, 0x20, Source::Cab(4))];
+/// [`CabLayout::GainBilinearComparator`] bank B byte 6 (slot 0, whole
+/// byte): the comparator's input, one bit per op-amp of each other CAB:
+/// (destination CAB, code, source, evidence). Public values: 08 in CAB4
+/// (FPAASonar FPAA1/2/4/5) and 20 in CAB1 (FPAA3), both the band pass in
+/// CAB3, as the sonar's data flow (band pass, then comparator) has it. The
+/// other codes were identified on crowpi2 on 9 Dec 2026 by frequency (each
+/// other CAB ran an oscillator of its own frequency, or, for 10 in CAB4, the
+/// LUT of CAB1 on 7 Dec); the remaining pair (40/80 in CAB1, 01/02 in CAB4)
+/// gave a static output, as the layout's own op-amps would (Inferred).
+/// Within a pair the first listed is the one used. Until 9 Dec this byte
+/// was taken for the filter input and byte 29 for the comparator's: the
+/// public designs could not tell them apart, and every probe built on them
+/// is the same chain under either reading.
+pub const GBC_COMPARATOR_INPUT_CODES: &[(u8, u8, Source, &str)] = &[
+    (1, 0x20, Source::Cab(3), "sonar FPAA3"),
+    (1, 0x10, Source::Cab(3), "crowpi2 9 Dec"),
+    (1, 0x01, Source::Cab(2), "crowpi2 9 Dec"),
+    (1, 0x02, Source::Cab(2), "crowpi2 9 Dec"),
+    (1, 0x04, Source::Cab(4), "crowpi2 9 Dec"),
+    (1, 0x08, Source::Cab(4), "crowpi2 9 Dec"),
+    (4, 0x08, Source::Cab(3), "sonar FPAA1/2/4/5"),
+    (4, 0x04, Source::Cab(3), "crowpi2 9 Dec"),
+    (4, 0x40, Source::Cab(2), "crowpi2 9 Dec"),
+    (4, 0x80, Source::Cab(2), "crowpi2 9 Dec"),
+    (4, 0x10, Source::Cab(1), "crowpi2 7 and 9 Dec"),
+    (4, 0x20, Source::Cab(1), "crowpi2 9 Dec"),
+];
 
 /// A CAB decoded against a layout: the layout plus its variable bytes.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -668,10 +755,10 @@ impl CabConfig {
     pub fn input_source(&self, slot: u8, dest: u8) -> Option<Source> {
         let code = self.input_code(slot)?;
         if self.layout == CabLayout::GainBilinearComparator && slot == 0 {
-            return BILINEAR_INPUT_CODES
+            return GBC_COMPARATOR_INPUT_CODES
                 .iter()
-                .find(|(d, c, _)| *d == dest && *c == code)
-                .map(|(_, _, s)| *s);
+                .find(|(d, c, _, _)| *d == dest && *c == code)
+                .map(|(_, _, s, _)| *s);
         }
         SOURCE_CODES
             .iter()
@@ -680,7 +767,8 @@ impl CabConfig {
     }
 
     /// Point input `slot` at `source` for the layout placed in CAB `dest`.
-    /// Only (destination, source) pairs a public design used are accepted.
+    /// Only (destination, source) pairs of [`SOURCE_CODES`] and
+    /// [`GBC_COMPARATOR_INPUT_CODES`] are accepted.
     pub fn set_input(&mut self, slot: u8, dest: u8, source: Source) -> Result<(), RoutingError> {
         let unseen = RoutingError::UnseenSource {
             layout: self.layout,
@@ -689,9 +777,9 @@ impl CabConfig {
             wanted: source,
         };
         if self.layout == CabLayout::GainBilinearComparator && slot == 0 {
-            let (_, code, _) = BILINEAR_INPUT_CODES
+            let (_, code, _, _) = GBC_COMPARATOR_INPUT_CODES
                 .iter()
-                .find(|(d, _, s)| *d == dest && *s == source)
+                .find(|(d, _, s, _)| *d == dest && *s == source)
                 .ok_or(unseen)?;
             let j = self.index(Role::Input(0)).expect("slot 0");
             self.values[j] = Some(*code);
@@ -746,7 +834,9 @@ pub const IO5P_SELECT: (u8, u8) = (0x01, 14);
 /// IO5N unchanged; and the dual-input comparator of the
 /// GainBilinearComparator layout reached IO5P through code 1 in CAB1 and
 /// code 4 in CAB4, switched live (A1 <-> A4) while both CABs were
-/// configured. Codes 2, 3, B, C, E, F are inferred from the pattern.
+/// configured. On 9 Dec 2026 IO5N carried comparator 4 (bank 01 byte 13 =
+/// A4) while IO5P carried comparator 1, each reading its own oscillator, both
+/// measured at once. Codes 2, 3, B, C, E, F are inferred from the pattern.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum DigitalSignal {
     Comparator(u8),
@@ -895,6 +985,17 @@ impl BilinearFilter {
         num / den
     }
 
+    /// Phase of H (radians, the sign inversion left out) at `f_hz` for a
+    /// CAB clock `f_clk`: the lag of the output behind the input, negative
+    /// (same H as [`Self::magnitude`]).
+    pub fn phase(&self, f_hz: f64, f_clk: f64) -> f64 {
+        let w = 2.0 * PI * f_hz / f_clk;
+        let (ci, co) = (f64::from(self.cint), f64::from(self.cout));
+        // numerator (1 + e^-jw): phase -w/2; denominator (Cint+Cout) - Cint e^-jw
+        let den = (ci * w.sin()).atan2(ci + co - ci * w.cos());
+        -0.5 * w - den
+    }
+
     /// The continuous equivalent for a PCB/SPICE model: an inverting active
     /// low pass with R_in = 1/(f_clk Cin), R_f = 1/(f_clk Cout) and
     /// C_f = Cint (in the same capacitance unit as the codes), so
@@ -1019,6 +1120,49 @@ impl BandPassBiquad {
 
     pub fn gain(&self) -> f64 {
         f64::from(self.cp) / f64::from(self.c4)
+    }
+
+    /// |H| at `f_hz` for a CAB clock `f_clk`: the band-pass prototype
+    /// G / sqrt(1 + Q^2 (f/f0 - f0/f)^2) at the warped centre
+    /// [`Self::center_hz`]. On crowpi2 (9 Dec 2026, 27 one-capacitor
+    /// changes at 1 % of the clock) it matched the measured ratios with a
+    /// mean error of 0.76 % (max 1.9 %); see [`Self::sampled_magnitude`].
+    pub fn magnitude(&self, f_hz: f64, f_clk: f64) -> f64 {
+        let f0 = self.center_hz(f_clk);
+        let x = f_hz / f0 - f0 / f_hz;
+        self.gain() / (1.0 + (self.q() * x).powi(2)).sqrt()
+    }
+
+    /// |H| of a sampled-data two-integrator loop with the damping
+    /// capacitor switched without delay:
+    ///
+    /// ```text
+    /// CA (V1[n+1] - V1[n]) = C2 V2[n]
+    /// CB (V2[n+1] - V2[n]) = -C3 V1[n+1] - C4 V2[n+1] - Cp Vin[n+1]
+    /// H(z) = -(Cp/CB) z (z - 1) / ((1 + d) z^2 - (2 + d - k) z + 1)
+    /// d = C4/CB, k = C2 C3 / (CA CB)
+    /// ```
+    ///
+    /// Exactly Cp/C4 at [`Self::center_hz`] (cos w0T = 1 - k/2), as the
+    /// prototype; the shapes differ by a few per cent at 2-3 % of the
+    /// clock. The topology is a Hypothesis chosen by fit: on
+    /// crowpi2 (9 Dec 2026) it fitted the 27 capacitor ratios with a mean
+    /// error of 0.38 % (max 0.97 %), against 0.76 % (1.9 %) for the
+    /// prototype and 1.41 % (3.2 %) with the damping delayed by a clock.
+    /// The vendor's generated code gives only the design equations.
+    pub fn sampled_magnitude(&self, f_hz: f64, f_clk: f64) -> f64 {
+        let w = 2.0 * PI * f_hz / f_clk;
+        let (ca, cb) = (f64::from(self.ca), f64::from(self.cb));
+        let d = f64::from(self.c4) / cb;
+        let k = f64::from(self.c2) * f64::from(self.c3) / (ca * cb);
+        let g = f64::from(self.cp) / cb;
+        // |z (z - 1)| = 2 sin(w / 2); denominator at z = e^{jw}
+        let num = g * 2.0 * (0.5 * w).sin();
+        let (c1, s1, c2, s2) = (w.cos(), w.sin(), (2.0 * w).cos(), (2.0 * w).sin());
+        let b = 2.0 + d - k;
+        let re = (1.0 + d) * c2 - b * c1 + 1.0;
+        let im = (1.0 + d) * s2 - b * s1;
+        num / (re * re + im * im).sqrt()
     }
 }
 
@@ -1257,27 +1401,37 @@ impl CabLayout {
     }
 
     /// The input slot that feeds this layout's comparator, if it has one
-    /// with a known input.
+    /// with a known input (GainBilinearComparator: bank B byte 6, decoded on
+    /// crowpi2 on 9 Dec 2026).
     pub fn comparator_input(self) -> Option<u8> {
         match self {
-            Self::Comparator => Some(0),
-            Self::GainBilinearComparator => Some(1),
+            Self::Comparator | Self::GainBilinearComparator => Some(0),
             _ => None,
         }
     }
 }
 
-/// How one oscillator of a composition can be measured on IO5P: the
-/// comparator in `comparator_cab` reads it (directly, or through the band
-/// pass in `relay_cab`), and bank 01 byte 14 = A0 | `selector` routes that
-/// comparator to IO5P. One path is measured at a time per chip; switching is
-/// a one-byte live update (measured on crowpi2: selector A1 <-> A4).
+/// How one oscillator of a composition can be measured: the comparator in
+/// `comparator_cab` reads it (directly, or through the band pass in
+/// `relay_cab`), and selector code `selector` in bank 01 byte 14 (IO5P) or
+/// byte 13 (IO5N) routes that comparator to that pin. Two paths with
+/// different comparators can be measured at once, one per pin (crowpi2,
+/// 9 Dec 2026: comparator 1 on IO5P and comparator 4 on IO5N, each retuned
+/// with capacitor-only updates without moving the other); switching a pin
+/// is a one-byte live update (measured: IO5P A1 <-> A4).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MeasurePath {
     pub oscillator_cab: u8,
     pub comparator_cab: u8,
     pub relay_cab: Option<u8>,
     pub selector: u8,
+}
+
+/// The two IO5 pins of a chip (the Pi.Ka reads both).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum Io5Pin {
+    P,
+    N,
 }
 
 impl CabConfig {
@@ -1422,8 +1576,9 @@ impl ChipComposition {
         notes
     }
 
-    /// Oscillators that can be measured on IO5P, each through a comparator
-    /// whose input path a public design or a hardware check established.
+    /// Oscillators that can be measured on IO5P or IO5N, each through a
+    /// comparator whose input path a public design or a hardware check
+    /// established ([`Self::routed_paths`]: the ones the selectors route).
     pub fn measurable_oscillators(&self) -> Vec<MeasurePath> {
         let layout = |cab: u8| self.cabs[usize::from(cab - 1)].as_ref();
         let mut out = Vec::new();
@@ -1462,13 +1617,43 @@ impl ChipComposition {
         out
     }
 
+    /// The paths the IO5 selectors measure now: for each pin carrying a
+    /// comparator, the path through that comparator (at most one per pin,
+    /// so up to two oscillators per chip at once).
+    pub fn routed_paths(&self) -> Vec<(Io5Pin, MeasurePath)> {
+        let Some(io) = Io5Output::decode(&self.base) else {
+            return Vec::new();
+        };
+        let paths = self.measurable_oscillators();
+        [(Io5Pin::P, io.p), (Io5Pin::N, io.n)]
+            .into_iter()
+            .filter_map(|(pin, sig)| match sig {
+                DigitalSignal::Comparator(c) => paths
+                    .iter()
+                    .find(|p| p.comparator_cab == c)
+                    .map(|p| (pin, *p)),
+                _ => None,
+            })
+            .collect()
+    }
+
     /// Point IO5P at comparator `cab` (bank 01 byte 14), keeping IO5N.
     /// The chip must already be in IO5 digital-output mode.
     pub fn select_io5p(&mut self, cab: u8) -> Result<(), RoutingError> {
+        self.select_io5(Io5Pin::P, cab)
+    }
+
+    /// Point `pin` at comparator `cab` (bank 01 byte 14 for IO5P, 13 for
+    /// IO5N), keeping the other pin. The chip must already be in IO5
+    /// digital-output mode.
+    pub fn select_io5(&mut self, pin: Io5Pin, cab: u8) -> Result<(), RoutingError> {
         let mut io = Io5Output::decode(&self.base).ok_or(RoutingError::Composition(
             CompositionNote::Io5AnalogWithoutSource,
         ))?;
-        io.p = DigitalSignal::Comparator(cab);
+        match pin {
+            Io5Pin::P => io.p = DigitalSignal::Comparator(cab),
+            Io5Pin::N => io.n = DigitalSignal::Comparator(cab),
+        }
         io.apply(&mut self.base)?;
         Ok(())
     }
@@ -1519,7 +1704,8 @@ pub fn primary_stream(chips: &[ConfigImage]) -> Result<crate::config::ConfigStre
 // ---------------------------------------------------------------------------
 
 /// Build the bilinear-filter probe on one chip from public layouts only:
-/// CAB1 = GainBilinearComparator (filter reads CAB4, comparator reads CAB3),
+/// CAB1 = GainBilinearComparator (filter reads CAB4 through bank B byte 29 =
+/// 1C, comparator reads CAB3 through bank B byte 6 = 20),
 /// CAB2 = FilterBiquad reading CAB1, CAB3 = FilterBiquad reading CAB2,
 /// i.e. FPAASonar FPAA3's CAB1-3, over `base`, which must hold the sine
 /// oscillator in CAB4 and route comparator 1 to IO5P (Okika `4osc_comp`).
@@ -1569,8 +1755,8 @@ pub fn bilinear_probe(
         }
     }
     let mut lp = CabConfig::reference(CabLayout::GainBilinearComparator);
-    lp.set_input(0, 1, Source::Cab(4))?;
-    lp.set_input(1, 1, Source::Cab(3))?;
+    lp.set_input(0, 1, Source::Cab(3))?;
+    lp.set_input(1, 1, Source::Cab(4))?;
     for (byte, code) in BilinearFilter::BYTES
         .iter()
         .zip([filter.cin, filter.cint, filter.cout])
@@ -1589,14 +1775,23 @@ pub fn bilinear_probe(
     Ok(out)
 }
 
-/// CAB bank B byte that selects the FilterBilinear's input in
-/// [`CabLayout::GainBilinearComparator`] (public values: 08 = CAB1 in
-/// FPAASonar FPAA1-2/4-5 with the layout in CAB4, 20 = CAB4 in FPAA3 with it
-/// in CAB1). On crowpi2 (7 Dec 2026), in FPAA1's placement, 08 carries
-/// CAB1's PeriodicWave (LUT) output into the filter, and the unseen value 10
-/// sends the LUT to CAB4's comparator without the filter; 00, 01, 02, 04,
-/// 20, 40 and 80 gave no output.
-pub const FILTER_INPUT_BYTE: u8 = 6;
+/// CAB bank B byte that selects the comparator's input in
+/// [`CabLayout::GainBilinearComparator`] ([`GBC_COMPARATOR_INPUT_CODES`]).
+/// On crowpi2 (7 Dec 2026), in FPAA1's placement (CAB4) with CAB1 playing
+/// the LUT, 08 (CAB3: the end of the filter and band-pass chain) carried
+/// the LUT pattern, 10 (CAB1) carried the LUT without the filter, and 00,
+/// 01, 02, 04, 20, 40 and 80 gave no output; the 9 Dec scans with
+/// oscillators in the other CABs showed that the byte picks the
+/// comparator's input (two codes per source CAB).
+pub const COMPARATOR_INPUT_BYTE: u8 = 6;
+
+/// CAB bank B byte whose low nibble selects the FilterBilinear's input in
+/// [`CabLayout::GainBilinearComparator`] (slot 1 of [`SOURCE_CODES`]):
+/// public 1A = CAB1 with the layout in CAB4, 1C = CAB4 with it in CAB1;
+/// on crowpi2 (9 Dec 2026, layout in CAB4) 18 = CAB2, 1C = CAB3, and 1E
+/// gave no signal (its own CAB, Inferred), read through a comparator on the
+/// filter's output.
+pub const FILTER_INPUT_BYTE: u8 = 29;
 
 /// A probe for a LUT-driven input into the FilterBilinear, built from
 /// FPAASonar FPAA1 over `base` (Okika `4osc_comp`, whose banks 00-02 keep
@@ -1604,31 +1799,31 @@ pub const FILTER_INPUT_BYTE: u8 = 6;
 ///
 /// - CAB1-4 exactly as FPAA1: CAB1 = GainWaveComparator (GainInv,
 ///   PeriodicWave playing the LUT on Clock2, comparator), CAB2-3 = band
-///   passes, CAB4 = GainBilinearComparator whose filter reads CAB1 (B6 = 08)
-///   and whose comparator reads CAB3;
+///   passes, CAB4 = GainBilinearComparator whose filter reads CAB1 (B29 =
+///   1A) and whose comparator reads CAB3 (B6 = 08);
 /// - FPAA1's LUT (banks 10-17: two 40 kHz periods at 2 MHz, then silence)
 ///   and its bank 01 bytes except the IO5 selectors (the LUT counter and
 ///   IO input select);
 /// - bank 00 byte 8 (clock power-ups) from FPAA1 (1D), so Clock2 runs;
 /// - IO5P = comparator 4 (hardware-verified selector), IO5N as `base`;
-/// - CAB4's filter-input byte set to `filter_input`.
+/// - CAB4's comparator-input byte (B6) set to `comparator_input`.
 ///
 /// Bank 02 stays `base`'s, so no IO cell is an input or an output: the
 /// GainInv in CAB1 has no signal, and anything the comparator sees must
 /// come from the LUT. Every byte is a public design's value at that bank
 /// and byte, except IO5P (A4, checked on hardware on 5 Dec) and
-/// `filter_input` when it is not 08.
+/// `comparator_input` when it is not 08.
 ///
 /// On crowpi2 (7 Dec 2026) the LUT played without FPAA1's IO5 trigger, and
 /// with 08 it reached the comparator through the filter and both band
-/// passes once the GainInv threshold was lowered: the pattern followed the
+/// passes once the GainInv threshold (the comparator's) was lowered: the pattern followed the
 /// LUT data, and the filter's Cin scaled a LUT sine within 0.9 % of the
 /// model (Cint/Cout ratios up to 6.9 % off at 4 MHz and 17 % on prescaled
 /// clocks). Data: `tests/data/sweeps/lut_filter_*`, docs/an231/routing.md.
 pub fn lut_filter_probe(
     base: &ConfigImage,
     sonar_fpaa1: &ConfigImage,
-    filter_input: u8,
+    comparator_input: u8,
 ) -> Result<ConfigImage, RoutingError> {
     if Io5Output::decode(base).is_none() {
         return Err(RoutingError::Cam(CamError::BadCab(1)));
@@ -1675,9 +1870,113 @@ pub fn lut_filter_probe(
         n: io.n,
     }
     .apply(&mut out)?;
-    out.set(cab_bank_a(4)? + 1, FILTER_INPUT_BYTE, filter_input)
+    out.set(cab_bank_a(4)? + 1, COMPARATOR_INPUT_BYTE, comparator_input)
         .map_err(CamError::from)?;
     Ok(out)
+}
+
+/// Two oscillators measured at once on one chip (crowpi2, 9 Dec 2026),
+/// composed over `base` (Okika `4osc_comp`: banks 00-02 keep every IO cell
+/// unused and IO5 a digital output):
+///
+/// - CAB1: a comparator reading CAB2, either FPAASonar FPAA3's
+///   GainBilinearComparator (`first` = that layout; bank B byte 6 = 01) or
+///   `base`'s own Comparator (`first` = [`CabLayout::Comparator`]; bank A
+///   byte 17 = 1E), on IO5P;
+/// - CAB2: a sine oscillator with codes `osc_p`;
+/// - CAB3: a sine oscillator with codes `osc_n`;
+/// - CAB4: FPAASonar FPAA1's GainBilinearComparator, whose comparator
+///   reads CAB3 (bank B byte 6 = 08, FPAA1's own value), on IO5N.
+///
+/// Every byte is a public design's value or one of the input codes
+/// identified on crowpi2 on 9 Dec 2026, plus IO5N = A4 (comparator 4).
+/// Measured there (both layouts for CAB1): IO5P followed CAB2 at 150 kHz
+/// and IO5N CAB3 at 80 kHz, read together by one chunked measurement; a
+/// capacitor-only update of one oscillator (120/180 kHz in CAB2, 60/100 kHz
+/// in CAB3) moved its own pin only (data:
+/// `tests/data/sweeps/mux_two_slots_fpaa0.csv`).
+pub fn two_oscillator_chip(
+    base: &ConfigImage,
+    sonar_fpaa1: &ConfigImage,
+    sonar_fpaa3: &ConfigImage,
+    first: CabLayout,
+    osc_p: [u8; 8],
+    osc_n: [u8; 8],
+) -> Result<ChipComposition, RoutingError> {
+    let pick = |img: &ConfigImage, cab: u8, want: CabLayout| {
+        CabConfig::identify(&CabImage::read(img, cab)?)
+            .filter(|c| c.layout == want)
+            .ok_or(RoutingError::Cam(CamError::BadCab(cab)))
+    };
+    let mut cmp1 = match first {
+        CabLayout::GainBilinearComparator => pick(sonar_fpaa3, 1, first)?,
+        CabLayout::Comparator => pick(base, 1, first)?,
+        _ => return Err(RoutingError::Cam(CamError::BadCab(1))),
+    };
+    cmp1.set_input(0, 1, Source::Cab(2))?;
+    let mut cmp4 = pick(sonar_fpaa1, 4, CabLayout::GainBilinearComparator)?;
+    cmp4.set_input(0, 4, Source::Cab(3))?;
+    let mut chip = ChipComposition::from_base(base)?;
+    chip.place(1, cmp1)?;
+    chip.place(2, CabConfig::oscillator(osc_p))?;
+    chip.place(3, CabConfig::oscillator(osc_n))?;
+    chip.place(4, cmp4)?;
+    chip.select_io5(Io5Pin::P, 1)?;
+    chip.select_io5(Io5Pin::N, 4)?;
+    Ok(chip)
+}
+
+/// The band-pass biquad probe (crowpi2, 9 Dec 2026), built over `base`
+/// (Okika `4osc_comp`: banks 00-02 keep every IO cell unused and IO5 a
+/// digital output) from public layouts:
+///
+/// - CAB2: a sine oscillator at `osc_hz` for a CAB clock `f_clk`;
+/// - CAB3: FPAASonar's FilterBiquad (reading CAB2, as in every sonar
+///   state) with Cp = C4 (gain 1, so the oscillator stays inside the
+///   comparator's range);
+/// - CAB1: FPAASonar FPAA3's GainBilinearComparator, whose comparator reads
+///   CAB3 (bank B byte 6 = 20, FPAA3's): the band pass, on IO5P;
+/// - CAB4: FPAASonar FPAA1's GainBilinearComparator with its comparator on
+///   CAB2 (bank B byte 6 = 40, found on 9 Dec): the oscillator itself, on
+///   IO5N, as the amplitude reference;
+/// - IO5P = comparator 1, IO5N = comparator 4.
+///
+/// Each comparator's duty gives its input's peak over its threshold
+/// (`1 / cos(pi duty)`); the ratio of the two cancels the oscillator's
+/// amplitude, so a frequency sweep of the oscillator traces |H(f)| of the
+/// band pass up to one constant (the two thresholds).
+pub fn biquad_probe(
+    base: &ConfigImage,
+    sonar_fpaa1: &ConfigImage,
+    sonar_fpaa3: &ConfigImage,
+    osc_hz: f64,
+    f_clk: f64,
+) -> Result<ConfigImage, RoutingError> {
+    let pick = |img: &ConfigImage, cab: u8, want: CabLayout| {
+        CabConfig::identify(&CabImage::read(img, cab)?)
+            .filter(|c| c.layout == want)
+            .ok_or(RoutingError::Cam(CamError::BadCab(cab)))
+    };
+    let cmp1 = pick(sonar_fpaa3, 1, CabLayout::GainBilinearComparator)?;
+    let mut bq = pick(sonar_fpaa3, 3, CabLayout::FilterBiquad)?;
+    let cmp4 = pick(sonar_fpaa1, 4, CabLayout::GainBilinearComparator)?;
+    let c4 = bq.caps()[2];
+    bq.set_cap(4, c4)?;
+    let osc = crate::cam::SineOscillator::synthesize(osc_hz, f_clk)?;
+    let mut chip = ChipComposition::from_base(base)?;
+    chip.place(1, cmp1)?;
+    chip.place(2, CabConfig::oscillator(osc.caps))?;
+    chip.place(3, bq)?;
+    chip.place(4, cmp4)?;
+    let io = Io5Output {
+        p: DigitalSignal::Comparator(1),
+        n: DigitalSignal::Comparator(4),
+    };
+    io.apply(&mut chip.base)?;
+    let mut img = chip.image()?;
+    img.set(cab_bank_a(4)? + 1, 6, 0x40)
+        .map_err(CamError::from)?;
+    Ok(img)
 }
 
 // ---------------------------------------------------------------------------
@@ -1917,11 +2216,48 @@ mod tests {
             biquad.set_input(0, 4, Source::Cab(1)),
             Err(RoutingError::UnseenSource { .. })
         ));
+        // GainBilinearComparator in CAB1 as FPAASonar FPAA3: comparator on
+        // CAB3 (B6 = 20), filter on CAB4 (B29 = 1C).
         let mut b = CabConfig::reference(CabLayout::GainBilinearComparator);
-        b.set_input(0, 1, Source::Cab(4)).unwrap();
-        b.set_input(1, 1, Source::Cab(3)).unwrap();
+        b.set_input(0, 1, Source::Cab(3)).unwrap();
+        b.set_input(1, 1, Source::Cab(4)).unwrap();
         assert_eq!(b.image().b[6], Some(0x20));
         assert_eq!(b.image().b[29], Some(0x1C));
+        assert_eq!(b.layout.comparator_input(), Some(0));
+        // Hardware-identified codes (9 Dec): the first of each pair.
+        b.set_input(0, 1, Source::Cab(2)).unwrap();
+        assert_eq!(b.image().b[6], Some(0x01));
+        b.set_input(0, 4, Source::Cab(2)).unwrap();
+        assert_eq!(b.input_source(0, 4), Some(Source::Cab(2)));
+        assert_eq!(b.image().b[6], Some(0x40));
+        // its own CAB is not a source; nor is an IO line
+        assert!(b.set_input(0, 1, Source::Cab(1)).is_err());
+        assert!(b.set_input(0, 4, Source::IoLine).is_err());
+        assert!(b.set_input(1, 4, Source::Cab(4)).is_err());
         assert!(b.set_clock(3).is_err());
+    }
+
+    #[test]
+    fn every_input_code_names_another_cab_once() {
+        // A code means one source per placement, and no layout reads itself.
+        for (layout, slot, dest, code, src, _) in SOURCE_CODES {
+            if let Source::Cab(c) = src {
+                assert_ne!(c, dest, "{layout:?} {code:X}");
+            }
+            let same: Vec<_> = SOURCE_CODES
+                .iter()
+                .filter(|r| r.0 == *layout && r.1 == *slot && r.2 == *dest && r.3 == *code)
+                .collect();
+            assert_eq!(same.len(), 1, "{layout:?} slot {slot} CAB{dest} {code:X}");
+        }
+        for (dest, code, src, _) in GBC_COMPARATOR_INPUT_CODES {
+            assert_ne!(*src, Source::Cab(*dest));
+            assert_eq!(code.count_ones(), 1, "one op-amp per code");
+            let n = GBC_COMPARATOR_INPUT_CODES
+                .iter()
+                .filter(|r| r.0 == *dest && r.1 == *code)
+                .count();
+            assert_eq!(n, 1);
+        }
     }
 }

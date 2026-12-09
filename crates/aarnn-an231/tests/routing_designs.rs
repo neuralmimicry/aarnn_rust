@@ -12,7 +12,7 @@ use aarnn_an231::config::{ConfigStream, ahf_bytes};
 use aarnn_an231::image::ConfigImage;
 use aarnn_an231::routing::{
     BandPassBiquad, BilinearFilter, CabConfig, CabImage, CabLayout, ChipClocks, ChipDecode,
-    DigitalSignal, InvertingGain, Io5Output, PeriodicWave, Source,
+    DigitalSignal, InvertingGain, Io5Output, Io5Pin, PeriodicWave, Source,
 };
 
 const OKIKA: [&str; 5] = [
@@ -101,16 +101,19 @@ fn layouts_relocate_between_cabs() {
     let (a, b) = (cab(&f1, 4), cab(&f3, 1));
     assert_eq!(a.layout, CabLayout::GainBilinearComparator);
     assert_eq!(a.caps(), b.caps());
-    assert_eq!(a.input_source(0, 4), Some(Source::Cab(1)));
-    assert_eq!(b.input_source(0, 1), Some(Source::Cab(4)));
-    assert_eq!(a.input_source(1, 4), Some(Source::Cab(3)));
-    assert_eq!(b.input_source(1, 1), Some(Source::Cab(3)));
+    // Slot 0 (bank B byte 6) feeds the comparator: the second band pass
+    // (CAB3) in both. Slot 1 (byte 29) feeds the filter: the LUT CAB
+    // (CAB1 in FPAA1, CAB4 in FPAA3). Decoded on crowpi2 on 9 Dec 2026.
+    assert_eq!(a.input_source(0, 4), Some(Source::Cab(3)));
+    assert_eq!(b.input_source(0, 1), Some(Source::Cab(3)));
+    assert_eq!(a.input_source(1, 4), Some(Source::Cab(1)));
+    assert_eq!(b.input_source(1, 1), Some(Source::Cab(4)));
     // Re-pointing FPAA1's CAB4 config for CAB1 gives FPAA3's CAB1 bytes,
     // apart from capacitor 0, which the exporter wrote in one and not the
     // other (unused, reset value 0).
     let mut relocated = a.clone();
-    relocated.set_input(0, 1, Source::Cab(4)).unwrap();
-    relocated.set_input(1, 1, Source::Cab(3)).unwrap();
+    relocated.set_input(0, 1, Source::Cab(3)).unwrap();
+    relocated.set_input(1, 1, Source::Cab(4)).unwrap();
     let (mut x, mut y) = (relocated.image(), b.image());
     x.a[0] = None;
     y.a[0] = None;
@@ -606,6 +609,10 @@ fn measure_paths_of_the_configurations_run_on_crowpi2() {
     c.place(1, cab(&comp, 1)).unwrap();
     c.place(4, cab(&comp, 4)).unwrap();
     assert_eq!(c.measurable_oscillators()[0].oscillator_cab, 4);
+    assert_eq!(
+        c.routed_paths().iter().map(|(p, _)| *p).collect::<Vec<_>>(),
+        vec![Io5Pin::P]
+    );
 }
 
 #[test]
@@ -794,7 +801,7 @@ fn slow_tau_run_stopped_at_its_temperature_limit() {
 
 #[test]
 fn lut_filter_probe_is_built_from_public_bytes_only() {
-    use aarnn_an231::routing::{FILTER_INPUT_BYTE, IO5P_SELECT, lut_filter_probe};
+    use aarnn_an231::routing::{COMPARATOR_INPUT_BYTE, IO5P_SELECT, lut_filter_probe};
     let comp = chips("okika_4osc_comp.ahf").remove(0);
     let sonar1 = chips("okika_sonar_fpaa1.ahf").remove(0);
     let probe = lut_filter_probe(&comp, &sonar1, 0x08).unwrap();
@@ -825,11 +832,11 @@ fn lut_filter_probe_is_built_from_public_bytes_only() {
             "bank {bank:02X} byte {byte} = {v:02X}"
         );
     }
-    // The filter input is the only other byte a probe changes.
+    // The comparator input is the only other byte a probe changes.
     let p10 = lut_filter_probe(&comp, &sonar1, 0x10).unwrap();
     let diff = probe.changes(&p10);
     assert_eq!(diff.len(), 1);
-    assert_eq!((diff[0].0, diff[0].1), (0x0A, FILTER_INPUT_BYTE));
+    assert_eq!((diff[0].0, diff[0].1), (0x0A, COMPARATOR_INPUT_BYTE));
     // A base without a digital IO5 is refused.
     assert!(lut_filter_probe(&chips("okika_4osc.ahf")[0], &sonar1, 0x08).is_err());
 }
