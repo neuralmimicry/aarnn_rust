@@ -27,6 +27,7 @@ use aarnn_ames::hardware_compiler::{An231e04Backend, HardwareBackend, SimulatedB
 use aarnn_ames::kernel_active_dendrite;
 use aarnn_ames::kernel_adaptive_threshold;
 use aarnn_ames::kernel_nmda_gate;
+use aarnn_ames::kernel_registry;
 use aarnn_ames::kernel_stp;
 use aarnn_ames::kernel_synaptic_filter;
 use aarnn_ames::morphology_extractor::ProceduralLayout;
@@ -522,7 +523,16 @@ fn reference_traces(
         .collect()
 }
 
+/// The `--device` profile as the kernel registry names it.
+fn profile_name(p: DeviceProfile) -> &'static str {
+    match p {
+        DeviceProfile::Datasheet => "datasheet",
+        DeviceProfile::PikaMeasured => "pika-measured",
+    }
+}
+
 fn run(cli: Cli) -> Result<()> {
+    let profile = profile_name(cli.device);
     let device = match cli.device {
         DeviceProfile::Datasheet => An231e04::default(),
         DeviceProfile::PikaMeasured => An231e04::pika_measured(),
@@ -574,6 +584,21 @@ fn run(cli: Cli) -> Result<()> {
                 )?;
                 std::fs::create_dir_all(&out).map_err(|e| AmesError::io(&out, e))?;
                 util::write_json(&out.join("report.json"), &rep)?;
+                util::write_json(
+                    &out.join("digest.json"),
+                    &kernel_registry::synaptic_filter(
+                        &rep,
+                        profile,
+                        seed,
+                        &[
+                            (
+                                "tau_ms",
+                                vec![bio.ampa_tau_ms, bio.nmda_tau_ms, bio.gaba_tau_ms],
+                            ),
+                            ("nmda_sensitivity", vec![nmda_sensitivity]),
+                        ],
+                    ),
+                )?;
                 let md = kernel_synaptic_filter::summary(&rep);
                 util::atomic_write(&out.join("summary.md"), md.as_bytes())?;
                 print!("{md}");
@@ -623,6 +648,21 @@ fn run(cli: Cli) -> Result<()> {
                 )?;
                 std::fs::create_dir_all(&out).map_err(|e| AmesError::io(&out, e))?;
                 util::write_json(&out.join("report.json"), &rep)?;
+                util::write_json(
+                    &out.join("digest.json"),
+                    &kernel_registry::active_dendrite(
+                        &rep,
+                        profile,
+                        seed,
+                        &[
+                            (
+                                "tau_ms",
+                                vec![bio.dendritic_ca_tau_ms, bio.dendritic_plateau_tau_ms],
+                            ),
+                            ("branching_gain", vec![branching_gain]),
+                        ],
+                    ),
+                )?;
                 let md = kernel_active_dendrite::summary(&rep);
                 util::atomic_write(&out.join("summary.md"), md.as_bytes())?;
                 print!("{md}");
@@ -660,6 +700,18 @@ fn run(cli: Cli) -> Result<()> {
                     })?;
                 std::fs::create_dir_all(&out).map_err(|e| AmesError::io(&out, e))?;
                 util::write_json(&out.join("report.json"), &rep)?;
+                util::write_json(
+                    &out.join("digest.json"),
+                    &kernel_registry::adaptive_threshold(
+                        &rep,
+                        profile,
+                        seed,
+                        &[(
+                            "tau_ms",
+                            vec![bio.adaptive_threshold_tau_ms, bio.homeostasis_tau_ms],
+                        )],
+                    ),
+                )?;
                 let md = kernel_adaptive_threshold::summary(&rep);
                 util::atomic_write(&out.join("summary.md"), md.as_bytes())?;
                 print!("{md}");
@@ -700,6 +752,18 @@ fn run(cli: Cli) -> Result<()> {
                 })?;
                 std::fs::create_dir_all(&out).map_err(|e| AmesError::io(&out, e))?;
                 util::write_json(&out.join("report.json"), &rep)?;
+                util::write_json(
+                    &out.join("digest.json"),
+                    &kernel_registry::stp(
+                        &rep,
+                        profile,
+                        seed,
+                        &[
+                            ("tau_ms", vec![bio.stp_tau_facil_ms, bio.stp_tau_rec_ms]),
+                            ("u", vec![bio.stp_u]),
+                        ],
+                    ),
+                )?;
                 let md = kernel_stp::summary(&rep);
                 util::atomic_write(&out.join("summary.md"), md.as_bytes())?;
                 print!("{md}");
@@ -737,6 +801,18 @@ fn run(cli: Cli) -> Result<()> {
                 )?;
                 std::fs::create_dir_all(&out).map_err(|e| AmesError::io(&out, e))?;
                 util::write_json(&out.join("report.json"), &rep)?;
+                util::write_json(
+                    &out.join("digest.json"),
+                    &kernel_registry::nmda_gate(
+                        &rep,
+                        profile,
+                        seed,
+                        &[
+                            ("sensitivity", vec![sensitivity]),
+                            ("tau_ms", vec![bio.nmda_tau_ms]),
+                        ],
+                    ),
+                )?;
                 let md = kernel_nmda_gate::summary(&rep);
                 util::atomic_write(&out.join("summary.md"), md.as_bytes())?;
                 print!("{md}");

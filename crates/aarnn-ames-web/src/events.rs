@@ -4,8 +4,9 @@
 // Licensed under the MIT License. See LICENSE in the project root.
 //! Live events pushed to the UI over server-sent events: `circuit` (a new or
 //! changed record), `experiment` (a new or changed result file), `job` (a
-//! waveform or PCB job changed state) and `fleet` (a board heartbeat or a
-//! node demand report).
+//! waveform or PCB job changed state), `fleet` (a board heartbeat or a
+//! node demand report) and `discovery` (the discovery loop queued, ran,
+//! ranked or promoted something).
 
 use serde_json::{Value, json};
 
@@ -44,6 +45,19 @@ impl Event {
         Self {
             name: "fleet",
             data: json!({"kind": kind, "id": id, "host": host}),
+        }
+    }
+
+    pub fn discovery(kind: &str, data: Value) -> Self {
+        let mut d = json!({"kind": kind});
+        if let Value::Object(map) = data {
+            for (k, v) in map {
+                d[k] = v;
+            }
+        }
+        Self {
+            name: "discovery",
+            data: d,
         }
     }
 }

@@ -1,0 +1,259 @@
+# AMES autonomous circuit discovery
+
+AMES decides which FPAA circuits to search for next and runs the searches. It ranks the results, keeps the best-known design for each kernel and context, and asks a person to approve each hardware window. It also learns the device model's error from hardware measurements. It does this with intelligence that already exists in the NeuralMimicry estate:
+
+- live pool demand and capacity from the AMES hub;
+- spare cluster time from Slurm;
+- memory alerts from Prometheus;
+- Gail as a design adviser;
+- Conductor for decisions only a person may take.
+
+Two goals stand above everything else:
+
+- the biomimicry of real neurons, never a simplification passed off as one;
+- FPAAs as first-class compute, packed before more hardware is bought.
+
+The loop runs in `aarnn-ames-web` (the hub) as one background task. It is off by default.
+
+## What runs on its own, and what waits for someone
+
+| Part | v1 state |
+|---|---|
+| Node records reach the hub (push queue, global ids, backfill) | Runs on every pool or Pi.Ka node with `AARNN_FPAA_HUB_URL` set |
+| Prioritise from demand, packing, verdict gaps and borderline seeds | Runs (`plan` or `run`) |
+| Submit harness runs (local or Slurm), poll, ingest, retry, yield | Runs in `run` mode once the owner enables a provider |
+| Rank: functional-first Pareto fronts, two verdicts kept apart | Runs |
+| Promote a new best-known design and publish `/discovery/best` | Runs |
+| Hardware-in-the-loop (HIL) windows | **Asks only.** AMES files a request that waits for a person; it never touches a board |
+| Recalibrate the device model from hardware records, track drift | Runs. It reports measured/predicted per board, chip and clock, and drift per day; folding these into the harness device model is an open item |
+| Gail adviser | **Off until the owner provisions a token** |
+| Conductor work items | **Off until the owner provisions a token** and adds the human-only tag to policy |
+| NMC and Tracey signals | Interface specified below, not implemented |
+
+## 1. Records reach the hub
+
+Before this change, nodes wrote provenance records only to their local circuit directory. Ids were unique only on one node: the same id appeared on different nodes, and repeats got `-2` suffixes.
+
+Now:
+
+- **Global ids.** When the orchestrator runtime writes a record, it assigns the id `<node>-<local id>-<12 hex of the body hash>`. `<node>` is the node id (falling back to the host name) cut to 32 characters, and the whole id is at most 128 characters, which passes the hub's id rule. `origin {node_id, host, local_id}` keeps the local id. The decision log still uses the local id, so runs stay deterministic. The body hash leaves out `id` and `origin`, so the same logged event always has the same hash.
+- **Push queue.** `aarnn-fpaa-orchestrator::hub_sync::CircuitPusher` is one background thread per runtime. It uses a bounded channel (256) and `try_send`, so the simulation never waits. It POSTs each record to `POST /api/ames/v1/circuits`, and the ledger `<circuit dir>/.hub-sync.jsonl` remembers what was sent. The queue is the circuit directory itself, so an overflow or a restart loses nothing: a rescan every 300 s picks up anything not in the ledger.
+  - 201 means stored; any other 2xx means the hub already had it.
+  - 400, 413, 415 and 422 mean refused. The refusal is written to the ledger and never retried.
+  - 401 and 403 back off for 10 minutes.
+  - Anything else backs off exponentially, up to 10 minutes.
+- **Backfill.** At start-up the pusher offers every record already in the directory. A legacy record is given a global id at send time; files on disk are never changed.
+- **Idempotent hub.** The hub's ingest dedupes by body hash. A record that was copied by hand and then pushed again under its global id is reported as a duplicate, not stored twice.
+- **Switches.** `AARNN_FPAA_CIRCUIT_PUSH=off` and `AARNN_FPAA_CIRCUIT_BACKFILL=off` turn these off. The token comes from `AARNN_FPAA_HUB_TOKEN_FILE` (the same one the demand reports use). The `fpaa-orchestrator hil` binary reads `AMES_HUB_URL` and `AMES_HUB_TOKEN_FILE`.
+- **Counters.** The runtime's `RuntimeStats` gains `circuits_pushed`, `circuits_push_duplicates`, `circuits_push_rejected`, `circuits_push_errors`, `circuits_push_pending`, `circuits_push_dropped` and `circuits_push_last_error`.
+
+## 2. The loop
+
+`AMES_DISCOVERY` is `off` (the default), `plan` or `run`. Each tick (30 s by default) does these steps in order:
+
+1. **Demand.** It reads the hub's capacity view: instances of each catalogue kernel wanted by live nodes, and `decode_or_build_kernel` recommendations.
+2. **Take in.** It polls running jobs, reads `<work dir>/<task>/out/digest.json`, and checks that the kernel, device, seed and context match the task. It also imports digests found in `AMES_DISCOVERY_IMPORT_DIRS`, from runs made by hand.
+3. **Prioritise.** Tiers are lexicographic, with no weighted score:
+   - 0: wanted, and no functional design yet;
+   - 1: wanted, and no biological design yet;
+   - 2: wanted, with contexts still untested;
+   - 3: not wanted now, with contexts still untested;
+   - 4: nothing left to run (new hypotheses are needed).
+
+   Within a tier, the order is: decode-or-build first, then the most instances wanted, then the most work left. A kernel's work is each registered context (plus accepted adviser proposals) on each device model, with the measured Pi.Ka model first. A context and device get another seed only while the best candidate's verdict is borderline, up to `max_seeds` (3); this is the value-of-information rule. Every priority carries its reasons: demand, best so far, packing ("fits N per chip, so the demand needs M chips") and work left.
+4. **Queue.** It queues one task per kernel per pass, round robin, up to 12 open tasks. A task that has failed `max_attempts` times is not queued again.
+5. **Submit** (only in `run` mode). It submits at most one task per tick, and only when every gate passes:
+   - a provider and a work directory are configured;
+   - fewer than `max_concurrent` (1) jobs are running;
+   - fewer than `max_jobs_per_day` (24) have been submitted today;
+   - a capacity signal is working (Prometheus), unless `AMES_DISCOVERY_REQUIRE_SIGNALS=off`;
+   - the provider reports room.
+
+   When the gate is closed, the reason is logged once, as a decision.
+6. **Yield.** If another user's Slurm job has been pending for `AMES_DISCOVERY_SLURM_YIELD_S` (60 s), it cancels its own jobs and queues them again, without counting an attempt.
+7. **Promote.** A result that changes the best candidate for its (kernel, context, device) becomes a promotion, provided the candidate passes the functional verdict.
+8. **Adviser and Conductor.** These start in the background when they are due, and the tick never waits for them.
+9. **Persist.** It writes `<state dir>/discovery.json` atomically when anything changed. Tasks, results, decisions (the last 1000), promotions, approvals, proposals and adviser notes are each capped.
+
+The searches are the existing AMES kernel harnesses (`ames --device <model> kernel <harness> --out D --seed S --threads N --device-seeds K <params>`). Each run now also writes `digest.json` (`ames.kernel-digest/1`): every candidate's two verdict counts over the held-out device instances, the worst metric-to-threshold ratio, instances per chip, host I/O per step and notes. The digest is always marked `SIMULATED`.
+
+### Kernel registry
+
+`crates/aarnn-ames-web/assets/kernel-registry.json` lists for each kernel:
+
+- the harness;
+- the catalogue kernel names the pool asks for;
+- the bounded parameters (flag, labels, default, min, max), taken from the engine defaults and the GA's ranges;
+- the seed contexts;
+- the hardware path (`hil.possible`, `path`, `requires`, or a `blocker`).
+
+It also lists the catalogue kernels that have no harness yet (gap junction field, morphology transmission, triplet scaling).
+
+A new kernel or device plugs in through one registry entry. The harness must then write a digest. `AMES_DISCOVERY_REGISTRY` points the hub at a different registry file. A test in `aarnn-ames` (`kernel_registry::tests`) fails if the registry and the harnesses that write digests drift apart. The soma harness and the subthreshold floating-gate device being built on other branches plug in the same way.
+
+## 3. Ranking
+
+These rules come from `discovery/registry.rs`:
+
+- **Verdicts.** `biological` means every held-out instance passed both verdicts. `functional_only` means every instance passed the functional verdict but not the biological one; it is labelled "functionally equivalent only: not biological mimicry" everywhere it appears. `fails` means some instance failed the functional verdict. `invalid` means the design broke a device constraint. A functional-only design is never presented as biological mimicry.
+- **Functional-first.** Every candidate that passes the functional verdict ranks before every candidate that fails it. Within the passing candidates, biological ranks before functional-only.
+- **Pareto, not a weighted score.** Within a verdict class, the objectives are:
+  - the worst ratio (lower is better);
+  - instances per chip (higher is better; this is the pack-first rule);
+  - host reads and writes per step (lower is better).
+
+  `rank` is the front number. `functional_front` and `biological_front` mark the non-dominated sets, which are computed separately.
+- **Borderline.** A candidate is borderline when only some held-out instances pass the functional verdict, or when all pass it and only some pass the biological one. When the best candidate is borderline, its context and device earn another seed.
+
+## 4. Hardware windows (validation)
+
+**v1 stops at asking.** This is the safe option: AMES never configures, pokes or heals a board, and never takes a lease.
+
+A promotion asks for a window only when all of the following hold:
+
+- the kernel has a hardware path;
+- the result came from the measured Pi.Ka device model;
+- nodes want the kernel now;
+- no other window for the same kernel is waiting;
+- fewer than 3 windows are waiting in total.
+
+Otherwise the promotion says why not: `recorded`, `hil_blocked` or `hil_deferred`.
+
+A request (`hil-N`, `awaiting_approval`) contains:
+
+- **A board hint.** This is the live, healthy board with the fewest consumers, together with the number of consumers it has now. Taking a board with consumers is the operator's call. Layers fall back to software by themselves when a board stops being usable, but the plan says to pick a window when there are no consumers.
+- **A plan.** At most 45 minutes. Back up `board.json` and `caps.json`. Write the candidate's section codes one decoded bank-A byte at a time, on prescaled clocks. Measure each section's time constant and leak against the simulated design. Heal the board, restore the design and check the gateway heartbeat. Write a hardware provenance record only if the measurement matches.
+- **The Pi.Ka safety rules.** At most one decoded byte off design at a time. Never drive IO5. No guessed frame headers or ids. No probing of undecoded bank 01/02 bytes. One-byte pokes on prescaled clocks only. Heal after each window. Watch the temperature. Back up before any change.
+
+To decide: `POST /api/ames/v1/discovery/approvals/{id}` with `{"decision": "approve"|"reject", "note": "..."}`. It needs `ames:control`. Auth-off mode never grants control, so approval always fails there. Approval only records the decision. The operator then runs the window with the Pi.Ka tooling, and the measured record comes back through the record push as `fpaa_hardware`.
+
+**Later (v2, needs the owner's agreement).** An approved window could run itself through the fleet's lease path: an exclusive lease on a slot with zero consumers, heartbeat-gated, cancelled when a consumer appears, restore-and-heal on exit. It could do so only after the Pi.Ka update-stall on prescaled clocks is fixed, and with a hardware watchdog. This is not built.
+
+## 5. Records and the best-known registry
+
+- Kernel designs from discovery are **simulated** results and are always labelled so. A provenance record is `fpaa_hardware` only when it was measured on a chip; this is the record push of section 1.
+- `GET /api/ames/v1/discovery/best` is what node orchestrators pull. It returns:
+  - `kernels`: the best simulated design for each kernel, context and device, with its verdict label, worst ratio and instances per chip;
+  - `hardware`: the best measured rhythm circuit for each orchestrator context (highest reward), with its board and origin node.
+
+## 6. Calibration
+
+`GET /api/ames/v1/discovery/calibration` uses only hardware records. It groups them by board, chip and CAB clock band, and computes for each group:
+
+- the ratio of measured to predicted frequency: mean, spread and last;
+- the drift per day: a least-squares slope over at least 3 records spanning at least an hour.
+
+A group is flagged when its mean offset exceeds 2 % or its drift exceeds 0.5 % per day. These are the leak, capacitor-code and clock errors of the device model. They show where the model needs measuring again, and where a board is drifting. Feeding them back into the harness device profile is an open item; for now, recalibration is a person's change to `pika-measured`.
+
+## 7. Interfaces
+
+### Slurm (`AMES_DISCOVERY_PROVIDER=slurm`)
+
+- **Room.**
+  - `squeue -h --partition=P -t PENDING -o %i|%j`: pending jobs not named `ames-disc-*`. If any are pending, AMES does not submit. If they wait longer than the yield time, AMES cancels its own jobs.
+  - `sinfo -h -N --partition=P -o %N|%T|%m`: only IDLE nodes on the owner's allow-list (`AMES_DISCOVERY_SLURM_NODES`) with enough memory, and not under memory pressure. **An empty allow-list refuses every submission.** At least `AMES_DISCOVERY_SLURM_MIN_IDLE` (1) allowed nodes must be idle. Gail's dispatcher also takes only IDLE nodes, so the owner reserves capacity for it by leaving nodes off the allow-list.
+- **Submit.** `sbatch --parsable --partition=P --job-name=ames-disc-<task> --nice=5000 --nodelist=<node> --cpus-per-task=C --mem=<M>M --time=<T> --chdir=<dir> --output=<dir>/job.log --export=NONE --wrap "exec nice -n 10 'ames' …"`.
+- **Poll.** `squeue -h -j ID -o %T`, then `scontrol show job ID` (there is no accounting database). Cancel with `scancel ID`.
+- **Requirements (owner).**
+  - The hub's service user must exist with the same UID on the submit host and the compute nodes, and needs munge.
+  - The work directory must be shared storage that the hub can read.
+  - `ProtectSystem`/`ProtectHome` in the ames-web unit must allow the Slurm binaries, the munge socket and the work directory.
+  - The `ames` binary must be on the nodes' path or set with `AMES_DISCOVERY_AMES_BIN`.
+
+### Local (`AMES_DISCOVERY_PROVIDER=local`)
+
+For a single host or for tests. It runs one job at a time under `nice -n 19` with an address-space limit of twice `AMES_DISCOVERY_MEM_MB`.
+
+### Capacity signals
+
+- **Prometheus** (`AMES_DISCOVERY_PROMETHEUS_URL`, optional `AMES_DISCOVERY_PROMETHEUS_TOKEN_FILE`): `ALERTS{alertstate="firing",alertname=~"HostMemory.*|HostOomKills"}`. Hosts with a firing alert get nothing. If Prometheus cannot be reached, the gate stays closed while signals are required. Through the ingress this needs a Customers bearer with `prometheus:observe`.
+- **NMC (specified, not built).** `GET /api/v1/hosts/health` (or its equivalent), giving per host: `reachable`, `ipmi_state`, `maintenance` and `recent_restart_unix_s`. AMES would exclude hosts that are in maintenance, were restarted in the last hour, or are unreachable. Claim: `nmc:observe`.
+- **Tracey (specified, not built).** `GET /api/status/hosts`, giving per host: `anomaly_score`, `quarantined` and the active response. AMES would exclude quarantined hosts and hosts with a score above the policy threshold. Claim: `tracey:observe` (Tracey's auth must be on before this surface is used).
+
+Both would join `pressure_hosts` and change nothing else.
+
+### Gail adviser (off without a token)
+
+- **Configuration.** `AMES_GAIL_URL` and `AMES_GAIL_TOKEN_FILE`; both are required.
+  - The model is `gail-auto`, or `AMES_GAIL_MODEL`.
+  - At least `AMES_GAIL_MIN_INTERVAL_S` (3600 s, never below 300) between calls.
+  - At most `AMES_GAIL_MAX_PER_DAY` (12) calls a day.
+  - After a failure, it backs off for 6 hours.
+- **Low priority.** Before each call, AMES reads `GET /v1/status/orchestration`. It calls only when the dispatch load is at most `AMES_GAIL_MAX_LOAD` (0, meaning idle). This never takes capacity from the trading advisers or the shared-brain mirror.
+- **Request.** `POST /v1/chat/completions` with `workflow: "ames_design_batch"`, `role: "designer"`, `request_category: "ames_design"`, `response_format: json_object`, `max_tokens` 1200 and `max_candidates: 1`. This lands in the Solver pool, not the trading pool. A prompt that contains any of Gail's trading-classifier words is never sent. A degraded answer is discarded.
+- **What it may do.** It may critique the front and propose up to 3 new parameter contexts inside the registry's bounds. Each proposal is simulated like any other context before it counts. Out-of-bounds proposals are refused and listed. Its text is shown as "LLM commentary", never as evidence.
+- **Credential (owner).** Gail has no `gail:use` claim; its auth is a static `api_tokens` list. Add an entry, for example `client_id: ames-discovery` with scopes `["llm", "status"]`, and give the hub the token in a file readable only by its user. AMES does not create it.
+
+### Conductor (off without a token)
+
+- **Configuration.** `AMES_CONDUCTOR_URL` and `AMES_CONDUCTOR_TOKEN_FILE`; `AMES_CONDUCTOR_HUMAN_TAG` defaults to `human-only`.
+- **Request.** For each waiting hardware window, AMES sends `POST /api/v1/work-items` with:
+  - status `on_hold`, `execution_approved: false`, `admin_override: false`, `verification_required: true`;
+  - tags `ames`, `hil-window` and the human tag;
+  - the plan and safety rules;
+  - `dedupe_key: ames-hil:<id>`.
+
+  It makes up to 3 attempts. The approval in AMES stays the source of truth.
+- **Policy (owner).** Conductor's AI review approves items automatically unless a policy keyword blocks them. Add the human tag to `blocked_action_keywords`, so that only a person can approve these. Conductor's API takes an admin token today; a token scoped to creating work items would be better. AMES does not create it.
+
+### Pool and fleet
+
+AMES reads the fleet's heartbeats and demand reports in-process, through the hub's capacity view. It writes nothing to boards or leases.
+
+## 8. Safety rules
+
+- Off by default. `plan` never submits.
+- Nothing on the request path waits for the loop. Every external command has a 15 s timeout, and HTTP calls have 10 to 120 s timeouts. Gail and Conductor calls run in the background.
+- Cluster work is capped: `nice` 5000 in Slurm and `nice` 10 inside the job, the memory cap, `cpus`, the time limit and the daily budget. It runs only on owner-allowed, idle nodes free of memory alerts, leaves a minimum number of nodes idle, and yields to waiting users.
+- Gail training and the shared brain come first. AMES consults Gail only when it is idle, never uses trading words, and never sends more than 12 calls a day.
+- No hardware action without a person. v1 never runs hardware at all.
+- Every decision is logged with its reasons: queued, submitted, deferred, result, promotion, adviser, approval.
+- Simulated results are labelled simulated, and a functional-only design is never labelled biological.
+- The loop creates no credentials and never reads any other service's secrets.
+
+## 9. Rollout
+
+1. Merge the record-push PR. Redeploy the AARNN pool nodes. Check `circuits_pushed` and the hub's circuit count, and check that duplicates are reported for records copied earlier.
+2. Merge the discovery PR. Set `AMES_DISCOVERY=plan` on the hub. Check the Discovery tab: the priorities follow live demand, and the queue makes sense.
+3. Owner: Slurm prerequisites (fixed UID, munge, shared work directory, unit hardening, node allow-list). Then set `AMES_DISCOVERY=run` with `max_concurrent=1` and `max_jobs_per_day=6`, and watch it for a week alongside Gail training.
+4. Owner: a Prometheus token, then remove `AMES_DISCOVERY_REQUIRE_SIGNALS=off` if it was used.
+5. Owner: a Gail `api_tokens` entry, then the adviser.
+6. Owner: the Conductor human-only keyword and a token, then Conductor filing.
+7. Later: the NMC and Tracey signals; folding calibration into the device profile; the v2 automatic hardware window (needs the owner's agreement and the Pi.Ka update-stall fix).
+
+## Configuration
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `AMES_DISCOVERY` | `off` | `off`, `plan` or `run` |
+| `AMES_DISCOVERY_TICK_S` | 30 | Loop period |
+| `AMES_DISCOVERY_REGISTRY` | built in | Kernel registry file |
+| `AMES_DISCOVERY_WORK_DIR` | `<state dir>/discovery-jobs` | Job directories (shared storage for Slurm) |
+| `AMES_DISCOVERY_IMPORT_DIRS` | unset | Directories of hand-made runs (`*/digest.json`) |
+| `AMES_DISCOVERY_PROVIDER` | `none` | `none`, `local` or `slurm` |
+| `AMES_DISCOVERY_AMES_BIN` | `ames` | Harness binary |
+| `AMES_DISCOVERY_CPUS` / `_MEM_MB` / `_TIME_LIMIT_S` | 4 / 4096 / 1800 | Per job |
+| `AMES_DISCOVERY_DEVICE_SEEDS` | 8 | Held-out device instances per run |
+| `AMES_DISCOVERY_MAX_CONCURRENT` / `_MAX_JOBS_PER_DAY` | 1 / 24 | Budgets |
+| `AMES_DISCOVERY_SLURM_PARTITION` | `compute` | |
+| `AMES_DISCOVERY_SLURM_NODES` | empty (refuse) | Allowed nodes, comma-separated |
+| `AMES_DISCOVERY_SLURM_NICE` / `_MIN_IDLE` / `_YIELD_S` | 5000 / 1 / 60 | |
+| `AMES_DISCOVERY_SLURM_BIN_DIR` | `PATH` | Directory of the Slurm commands |
+| `AMES_DISCOVERY_REQUIRE_SIGNALS` | on | Refuse to submit without a working capacity signal |
+| `AMES_DISCOVERY_PROMETHEUS_URL` / `_TOKEN_FILE` | unset | Memory alerts |
+| `AMES_GAIL_URL` / `AMES_GAIL_TOKEN_FILE` | unset | Adviser (both required) |
+| `AMES_GAIL_MODEL` / `_MIN_INTERVAL_S` / `_MAX_PER_DAY` / `_MAX_LOAD` | `gail-auto` / 3600 / 12 / 0 | |
+| `AMES_CONDUCTOR_URL` / `AMES_CONDUCTOR_TOKEN_FILE` / `AMES_CONDUCTOR_HUMAN_TAG` | unset / unset / `human-only` | Human-only work items |
+
+## Endpoints
+
+- `GET /api/ames/v1/discovery` returns the mode, configuration, gates, priorities, queue, running and finished tasks, decisions, promotions, approvals, proposals and adviser notes.
+- `GET /api/ames/v1/discovery/fronts` returns the ranked candidates for each kernel, context and device.
+- `GET /api/ames/v1/discovery/best` returns the best-known registry.
+- `GET /api/ames/v1/discovery/calibration` returns measured over predicted, and drift.
+- `GET /api/ames/v1/discovery/registry` returns the kernel registry in use.
+- `POST /api/ames/v1/discovery/approvals/{id}` records approve or reject, and needs `ames:control`.
+- The SSE `discovery` event fires on queue, task, result, gate, adviser and approval changes.
+- Metrics: `ames_discovery_mode`, `ames_discovery_tasks{state}`, `ames_discovery_results_total`, `ames_discovery_approvals_waiting`, `ames_discovery_adviser_calls_today` and `ames_discovery_kernel_tier{kernel}`.
+
+The Discovery tab in the AMES web UI shows all of this. It refreshes every 10 s at most and keeps the reader's place.
