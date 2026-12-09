@@ -230,6 +230,14 @@ pub struct GeneratorOptions {
     pub fpga_bits: u8,
     /// Event amplitude resolution (pulse width or DAC code). ASSUMED.
     pub event_amplitude_bits: u8,
+    /// Sum the FPGA inputs of each analogue block in the FPGA so they cross
+    /// as one DAC channel (one I/O cell) instead of one per source.
+    #[serde(default = "default_true")]
+    pub fpga_presum: bool,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 impl Default for GeneratorOptions {
@@ -240,6 +248,7 @@ impl Default for GeneratorOptions {
             fpga_period_hw_s: 20.0e-6,
             fpga_bits: 24,
             event_amplitude_bits: 8,
+            fpga_presum: true,
         }
     }
 }
@@ -321,6 +330,9 @@ fn build_nodes(spec: &NeuronSpec, g: &Genome) -> Vec<Node> {
     nodes
 }
 
+/// A named input and its gain.
+type Input = (String, f64);
+
 struct Builder {
     blocks: Vec<Block>,
     names: HashMap<String, usize>,
@@ -361,6 +373,62 @@ impl Builder {
             .get(name)
             .copied()
             .ok_or_else(|| AmesError::invalid(format!("generator: unknown block {name}")))
+    }
+
+    /// Sums the FPGA (digital) inputs of each analogue block in the FPGA,
+    /// so they cross into the FPAA as one DAC channel instead of one channel
+    /// per source. The weights move into the FPGA's fixed point and the
+    /// analogue block keeps one unit-gain input. Each DAC channel costs an
+    /// I/O cell, which is the AN231E04's binding resource. The new block's
+    /// scale covers the full range of every summed input.
+    fn presum_digital_inputs(&mut self) {
+        for i in 0..self.blocks.len() {
+            if !self.blocks[i].domain.is_analogue() {
+                continue;
+            }
+            let digital_src = |name: &str| {
+                self.names
+                    .get(name)
+                    .copied()
+                    .filter(|&j| !self.blocks[j].domain.is_analogue())
+            };
+            let (dig, keep): (Vec<Input>, Vec<Input>) = self.pending[i]
+                .iter()
+                .filter(|(_, g)| *g != 0.0)
+                .cloned()
+                .partition(|(n, _)| digital_src(n).is_some());
+            if dig.len() < 2 {
+                continue;
+            }
+            let first = digital_src(&dig[0].0).expect("partitioned as digital");
+            let domain = self.blocks[first].domain;
+            let (mut upv, mut offset) = (0.0, 0.0);
+            for (n, g) in &dig {
+                let s = self.blocks[self.names[n]].scale;
+                upv += g.abs() * s.units_per_volt;
+                offset += g * s.offset;
+            }
+            let site = match &self.blocks[i].role {
+                BioRole::DendriticMembrane { compartments } => compartments
+                    .first()
+                    .map(|&c| Target::Compartment(c))
+                    .unwrap_or(Target::Soma),
+                _ => Target::Soma,
+            };
+            let name = format!("fpga_sum_{}", self.blocks[i].id);
+            self.add(
+                name.clone(),
+                BioRole::SynapticCurrent { site },
+                domain,
+                Primitive::Sum,
+                0.0,
+                sc(upv.max(f64::MIN_POSITIVE), offset),
+                dig,
+            );
+            let mut ins = keep;
+            ins.push((name, 1.0));
+            self.pending[i] = ins;
+        }
     }
 
     fn finish(mut self) -> Result<(Vec<Block>, HashMap<String, usize>)> {
@@ -1035,6 +1103,9 @@ pub fn generate(
         );
     }
 
+    if opts.fpga_presum {
+        b.presum_digital_inputs();
+    }
     let (blocks, names) = b.finish()?;
     let path = if g.event_path_fpga {
         EventPath::Fpga {
