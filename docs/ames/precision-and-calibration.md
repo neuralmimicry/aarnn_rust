@@ -76,6 +76,17 @@ Functional error over all 16: 0.63 uncalibrated, 0.49 calibrated.
 - **Per instance it is noisy.** Over all 16 the paired test is not significant (p = 0.15), because the perturbation response flips either way on small changes (see section 5). Seed 2 got worse (1.14 to 1.82), and seed 5 lost margin (0.50 to 0.93) but still passes.
 - **What remains** is spike coincidence (1.03-1.82x) and perturbation-response flips (up to 4.01x).
 
+**It does not help the hybrid (c).** The same 16 instances, `--variant c` (6 chips, digital synapses, traces and slow state on the FPGA), held-out:
+
+| | Mean bio | Biological passes | Functional passes |
+|---|---|---|---|
+| uncalibrated | 4.21 | 0 / 16 | **10 / 16** |
+| calibrated | 2.42 | 0 / 16 | 6 / 16 |
+
+The hybrid's trims were large (-0.95 to +0.53). Its training-split count errors do not come from a rheobase shift alone, so forcing the counts to match distorts spike timing. Calibration lowered its biological error but cost four functional passes. `--calibrate` is therefore an option, not a default, and the trim objective suits the all-analogue soma only.
+
+**The correction of section 2 also changes the hybrid's robustness.** With it, the hybrid is functionally equivalent on 10 of 16 held-out instances. The first experiment's "4 of 5 instances" ([first-experiment.md](first-experiment.md)) used the old simulator.
+
 **On a board,** the trim needs a way to drive the neuron with known current and to count its spikes. The Pi.Ka offers no analogue input (gap assessment, section 7), so this is simulated only.
 
 ## 5. A proposed change to the perturbation-response metric (not made)
