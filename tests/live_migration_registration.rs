@@ -787,7 +787,10 @@ async fn failed_remote_activation_gate_preserves_source_authority_and_placement(
             .dispatch(operation, group)
             .await
     });
-    tokio::time::timeout(std::time::Duration::from_secs(1), async {
+    // The dispatch transfers two shards and a checkpoint before it reaches
+    // the gate. The loop ends as soon as the gate fires, so a generous bound
+    // costs nothing when it passes; 1 s timed out on a loaded CI runner.
+    tokio::time::timeout(std::time::Duration::from_secs(15), async {
         while !gate_called.load(std::sync::atomic::Ordering::SeqCst) {
             tokio::time::sleep(std::time::Duration::from_millis(2)).await;
         }
