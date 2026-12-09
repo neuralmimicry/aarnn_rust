@@ -42,6 +42,7 @@ pub mod circuit;
 pub mod demand;
 pub mod evolution;
 pub mod gateway;
+pub mod hub_sync;
 pub mod lease;
 pub mod mock_pika;
 pub mod orchestrator;
@@ -58,6 +59,7 @@ pub mod telemetry;
 pub use board::{FpaaBoard, FpaaSlot, PikaServeBoard, SimulatedBoard, SimulatedBoardConfig};
 pub use catalogue::{Catalogue, KernelId, MigrationStage};
 pub use demand::DemandReportConfig;
+pub use hub_sync::CircuitPushConfig;
 pub use orchestrator::{
     Command, Decision, DecisionEvent, DemandSnapshot, Orchestrator, OrchestratorConfig,
     RhythmSource, decision_digest,

@@ -388,9 +388,25 @@ fn hil(
             .map_or("memory only".to_string(), |d| d.display().to_string()),
         spice.as_deref().unwrap_or("off")
     );
+    // Records are named by this host, and pushed to the hub when one is
+    // named (AMES_HUB_URL, AMES_HUB_TOKEN_FILE).
+    let host = aarnn_fpaa_orchestrator::gateway::local_hostname();
+    let circuit_push = std::env::var("AMES_HUB_URL")
+        .ok()
+        .filter(|u| !u.trim().is_empty())
+        .map(|url| {
+            let mut p = aarnn_fpaa_orchestrator::CircuitPushConfig::new(url.trim());
+            p.token_file = std::env::var_os("AMES_HUB_TOKEN_FILE")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from);
+            p.host = Some(host.clone());
+            p
+        });
     let runtime = RuntimeConfig {
         circuit_dir,
         spice_simulator: spice,
+        host: Some(host),
+        circuit_push,
         ..RuntimeConfig::default()
     };
     let handle = match OrchestratorHandle::spawn(cfg, board, runtime) {

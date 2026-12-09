@@ -42,6 +42,17 @@ pub struct RuntimeConfig {
     /// ([`crate::demand`]); `None` reports nothing.
     #[serde(default)]
     pub demand: Option<crate::demand::DemandReportConfig>,
+    /// This node's id and host: they name its circuit records, so ids are
+    /// unique across the estate ([`crate::circuit::assign_global_id`]).
+    /// `None` for both keeps the orchestrator's local ids.
+    #[serde(default)]
+    pub node_id: Option<String>,
+    #[serde(default)]
+    pub host: Option<String>,
+    /// Push circuit records to the AMES hub ([`crate::hub_sync`]); `None`
+    /// keeps them local.
+    #[serde(default)]
+    pub circuit_push: Option<crate::hub_sync::CircuitPushConfig>,
 }
 
 impl Default for RuntimeConfig {
@@ -53,6 +64,9 @@ impl Default for RuntimeConfig {
             circuit_dir: None,
             spice_simulator: None,
             demand: None,
+            node_id: None,
+            host: None,
+            circuit_push: None,
         }
     }
 }
@@ -86,6 +100,23 @@ pub struct RuntimeStats {
     pub demand_report_errors: u64,
     #[serde(default)]
     pub demand_last_error: Option<String>,
+    /// Circuit records the hub stored, already had, refused as invalid;
+    /// failed attempts (sent again later); records waiting; announcements
+    /// dropped by a full queue (found again by the next directory scan).
+    #[serde(default)]
+    pub circuits_pushed: u64,
+    #[serde(default)]
+    pub circuits_push_duplicates: u64,
+    #[serde(default)]
+    pub circuits_push_rejected: u64,
+    #[serde(default)]
+    pub circuits_push_errors: u64,
+    #[serde(default)]
+    pub circuits_push_pending: u64,
+    #[serde(default)]
+    pub circuits_push_dropped: u64,
+    #[serde(default)]
+    pub circuits_push_last_error: Option<String>,
 }
 
 #[derive(Default)]
@@ -101,6 +132,7 @@ struct Shared {
     /// The latest demand snapshot (refreshed after every plan).
     demand: Arc<Mutex<Option<crate::orchestrator::DemandSnapshot>>>,
     demand_stats: Arc<crate::demand::DemandStats>,
+    push_stats: Arc<crate::hub_sync::PushStats>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -115,6 +147,7 @@ pub struct OrchestratorHandle {
     shared: Arc<Shared>,
     thread: Option<JoinHandle<()>>,
     _reporter: Option<crate::demand::DemandReporter>,
+    _pusher: Option<crate::hub_sync::CircuitPusher>,
 }
 
 impl OrchestratorHandle {
@@ -135,15 +168,25 @@ impl OrchestratorHandle {
             )?),
             None => None,
         };
+        let pusher = match runtime.circuit_push.clone() {
+            Some(p) => Some(crate::hub_sync::CircuitPusher::spawn(
+                p,
+                runtime.circuit_dir.clone(),
+                Arc::clone(&shared.push_stats),
+            )?),
+            None => None,
+        };
+        let push = pusher.as_ref().map(crate::hub_sync::CircuitPusher::sender);
         let worker_shared = Arc::clone(&shared);
         let thread = std::thread::Builder::new()
             .name("fpaa-orchestrator".into())
-            .spawn(move || worker(cfg, board, runtime, rx, worker_shared))?;
+            .spawn(move || worker(cfg, board, runtime, rx, worker_shared, push))?;
         Ok(Self {
             frames: Some(tx),
             shared,
             thread: Some(thread),
             _reporter: reporter,
+            _pusher: pusher,
         })
     }
 
@@ -192,6 +235,14 @@ impl OrchestratorHandle {
         s.demand_reports_sent = d.sent.load(Ordering::Relaxed);
         s.demand_report_errors = d.failed.load(Ordering::Relaxed);
         s.demand_last_error = lock(&d.last_error).clone();
+        let p = &self.shared.push_stats;
+        s.circuits_pushed = p.pushed.load(Ordering::Relaxed);
+        s.circuits_push_duplicates = p.duplicates.load(Ordering::Relaxed);
+        s.circuits_push_rejected = p.rejected.load(Ordering::Relaxed);
+        s.circuits_push_errors = p.errors.load(Ordering::Relaxed);
+        s.circuits_push_pending = p.pending.load(Ordering::Relaxed);
+        s.circuits_push_dropped = p.dropped.load(Ordering::Relaxed);
+        s.circuits_push_last_error = lock(&p.last_error).clone();
         s
     }
 
@@ -268,12 +319,14 @@ fn publish_decisions(shared: &Shared, decisions: Vec<Decision>, cap: usize) {
 }
 
 /// Completes and stores circuit records on the worker thread: the wall
-/// time, the SPICE check (a short simulator run) and the files. A failure
-/// is reported in the stats and never stops the orchestrator.
+/// time, the SPICE check (a short simulator run), the global id and the
+/// files, then offers each to the hub pusher (never blocking). A failure is
+/// reported in the stats and never stops the orchestrator.
 fn write_circuits(
     shared: &Arc<Shared>,
     runtime: &RuntimeConfig,
     circuits: Vec<crate::circuit::CircuitRecord>,
+    push: Option<&crate::hub_sync::PushSender>,
 ) {
     let log = runtime
         .circuit_dir
@@ -298,16 +351,37 @@ fn write_circuits(
                 Duration::from_secs(60),
             ));
         }
+        // Last, so the id's body hash covers the finished record.
+        crate::circuit::assign_global_id(
+            &mut record,
+            runtime.node_id.as_deref(),
+            runtime.host.as_deref(),
+        );
         let written = match &log {
-            Some(Ok(log)) => log.write(&record).map(|p| p.display().to_string()),
+            Some(Ok(log)) => log.write(&record).map(Some),
             Some(Err(e)) => Err(std::io::Error::new(e.kind(), e.to_string())),
-            None => Ok(record.id.clone()),
+            None => Ok(None),
         };
+        if let Some(push) = push {
+            match &written {
+                Ok(Some(path)) => {
+                    push.offer_file(path);
+                }
+                Ok(None) => {
+                    push.offer_record(&record);
+                }
+                // Not on disk: send it from memory.
+                Err(_) => {
+                    push.offer_record(&record);
+                }
+            }
+        }
         let mut stats = lock(&shared.stats);
         match written {
             Ok(where_) => {
                 stats.circuits_logged += 1;
-                stats.last_circuit = Some(where_);
+                stats.last_circuit =
+                    Some(where_.map_or_else(|| record.id.clone(), |p| p.display().to_string()));
             }
             Err(e) => stats.last_error = Some(format!("circuit log: {e}")),
         }
@@ -326,6 +400,7 @@ fn worker(
     runtime: RuntimeConfig,
     rx: Receiver<ActivityFrame>,
     shared: Arc<Shared>,
+    push: Option<crate::hub_sync::PushSender>,
 ) {
     let margin = cfg.latency_margin_ticks;
     let mut orch = Orchestrator::new(cfg, board);
@@ -356,7 +431,7 @@ fn worker(
                 *lock(&shared.demand) = Some(orch.demand_snapshot());
                 let circuits = orch.drain_circuits();
                 if !circuits.is_empty() {
-                    write_circuits(&shared, &runtime, circuits);
+                    write_circuits(&shared, &runtime, circuits, push.as_ref());
                 }
             }
             // After the plan's output is published, so a lock-step driver
