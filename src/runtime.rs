@@ -4167,11 +4167,34 @@ mod persistence_race_tests {
     use super::*;
 
     async fn runtime(root: &Path, tick_ms: u64, autosave_steps: u64) -> Arc<RuntimeManager> {
+        runtime_with_background(root, tick_ms, autosave_steps, 0, 100).await
+    }
+
+    /// For tests that call `refresh_from_disk_blocking` themselves and
+    /// assert on one particular pass: the runtime's own maintenance pass
+    /// makes the same call every reconcile interval and could apply (or
+    /// collide with) that pass. Its first scheduler tick and maintenance
+    /// pass are an hour away here.
+    async fn runtime_without_background(
+        root: &Path,
+        tick_ms: u64,
+        autosave_steps: u64,
+    ) -> Arc<RuntimeManager> {
+        runtime_with_background(root, tick_ms, autosave_steps, 3_600_000, 3_600_000).await
+    }
+
+    async fn runtime_with_background(
+        root: &Path,
+        tick_ms: u64,
+        autosave_steps: u64,
+        initial_reconcile_delay_ms: u64,
+        reconcile_interval_ms: u64,
+    ) -> Arc<RuntimeManager> {
         RuntimeManager::new(RuntimeConfig {
             root_dir: root.to_path_buf(),
             tick_interval_ms: tick_ms,
-            reconcile_interval_ms: 100,
-            initial_reconcile_delay_ms: 0,
+            reconcile_interval_ms,
+            initial_reconcile_delay_ms,
             autosave_steps,
             autosave_min_interval_ms: 0,
             continuum: None,
@@ -4295,7 +4318,7 @@ mod persistence_race_tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_autosave_captured_before_an_import_does_not_overwrite_it() {
         let root = temp_root("import");
-        let runtime = runtime(&root, 1000, u64::MAX).await;
+        let runtime = runtime_without_background(&root, 1000, u64::MAX).await;
         let handle = workspace(&runtime, "imp").await;
         let (snapshot, generation) = {
             let mut engine = handle.engine.lock().unwrap();
@@ -4370,7 +4393,7 @@ mod persistence_race_tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_foreign_manifest_skipped_for_a_newer_memory_one_is_retried() {
         let root = temp_root("manifest");
-        let runtime = runtime(&root, 1000, u64::MAX).await;
+        let runtime = runtime_without_background(&root, 1000, u64::MAX).await;
         let handle = workspace(&runtime, "mf").await;
         handle.running.store(true, Ordering::SeqCst);
         let mut manifest = handle.manifest.read().await.clone();
