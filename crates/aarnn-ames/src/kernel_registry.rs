@@ -22,8 +22,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::{
-    kernel_active_dendrite as ad, kernel_adaptive_threshold as at, kernel_nmda_gate as ng,
-    kernel_stp as stp, kernel_synaptic_filter as sf,
+    kernel_active_dendrite as ad, kernel_adaptive_threshold as at, kernel_gap_junction as gj,
+    kernel_nmda_gate as ng, kernel_stp as stp, kernel_synaptic_filter as sf, kernel_triplet as tp,
 };
 
 pub const DIGEST_SCHEMA: &str = "ames.kernel-digest/1";
@@ -35,6 +35,8 @@ pub const HARNESSES: &[(&str, &str)] = &[
     ("adaptive_threshold", "adaptive-threshold"),
     ("stp", "stp"),
     ("nmda_gate", "nmda-gate"),
+    ("gap_junction_field", "gap-junction-field"),
+    ("triplet_scaling_dale_hybrid", "triplet-scaling-dale"),
 ];
 
 /// One candidate design, as the hub ranks it.
@@ -303,6 +305,156 @@ pub fn nmda_gate(
         &rep.train_suite_hash,
         &rep.heldout_suite_hash,
         "the Mg2+ block of real neurons (Jahr-Stevens), g B(V) (E - V)",
+        cands,
+    )
+}
+
+/// A candidate scored twice from the same simulations: functional against
+/// the engine, biological against a literature reference. The worst ratio
+/// per instance is the larger of the functional ratio (against the engine)
+/// and the biological ratio (against the biology).
+#[allow(clippy::too_many_arguments)]
+fn two_verdict_candidate(
+    name: &str,
+    description: &str,
+    functional_pass: usize,
+    biological_pass: usize,
+    ratios: Vec<f64>,
+    violations: usize,
+    opamps: u32,
+    per_chip: u32,
+    limited_by: &str,
+    host_writes_per_step: u32,
+    host_reads_per_step: u32,
+    notes: Vec<String>,
+) -> CandidateDigest {
+    CandidateDigest {
+        name: name.into(),
+        description: description.into(),
+        devices: ratios.len(),
+        functional_pass,
+        biological_pass,
+        worst_ratio_max: finite(ratios.iter().cloned().fold(0.0, f64::max)),
+        worst_ratio_median: finite(median(ratios)),
+        violations,
+        opamps,
+        per_chip,
+        limited_by: limited_by.into(),
+        host_writes_per_step,
+        host_reads_per_step,
+        notes,
+    }
+}
+
+/// Gap junctions and the volume-transmission field: functional against the
+/// engine's coupling and field, biological against ohmic reciprocal
+/// junctions and a cleared field.
+pub fn gap_junction_field(
+    rep: &gj::GjReport,
+    device_profile: &str,
+    seed: u64,
+    params: &[(&str, Vec<f64>)],
+) -> KernelDigest {
+    let th = &rep.thresholds;
+    let cands = rep
+        .candidates
+        .iter()
+        .map(|c| {
+            let ratios = c
+                .heldout_engine
+                .iter()
+                .zip(&c.heldout_biology)
+                .map(|(e, b)| e.functional_ratio(th).max(b.biological_ratio(th)))
+                .collect();
+            let r = &c.design.resources;
+            let notes = vec![format!(
+                "realises the {:?} form; functional against its own form: {}/{}",
+                c.design.genome.form,
+                c.own_form_functional_pass,
+                c.heldout_engine.len()
+            )];
+            two_verdict_candidate(
+                &c.name,
+                &c.description,
+                c.functional_pass,
+                c.biological_pass,
+                ratios,
+                c.design.violations.len(),
+                r.opamps,
+                r.per_chip,
+                &r.limited_by,
+                r.host_writes_per_step,
+                r.host_reads_per_step,
+                notes,
+            )
+        })
+        .collect();
+    digest(
+        "gap_junction_field",
+        &rep.device,
+        device_profile,
+        seed,
+        params,
+        &rep.train_suite_hash,
+        &rep.heldout_suite_hash,
+        "ohmic reciprocal gap junctions, I_j = sum_i G_ij (V_i - V_j), and a volume-transmission field cleared by first-order uptake",
+        cands,
+    )
+}
+
+/// Triplet metaplasticity, scaling and Dale: functional against the
+/// engine's weights, biological against the minimal triplet rule (Pfister &
+/// Gerstner 2006), scaling over hours and a strict Dale's principle.
+pub fn triplet_scaling_dale_hybrid(
+    rep: &tp::TpReport,
+    device_profile: &str,
+    seed: u64,
+    params: &[(&str, Vec<f64>)],
+) -> KernelDigest {
+    let th = &rep.thresholds;
+    let cands = rep
+        .candidates
+        .iter()
+        .map(|c| {
+            let ratios = c
+                .heldout_engine
+                .iter()
+                .zip(&c.heldout_biology)
+                .map(|(e, b)| e.functional_ratio(th).max(b.biological_ratio(th)))
+                .collect();
+            let r = &c.design.resources;
+            let notes = vec![format!(
+                "realises the {:?} form; functional against its own form: {}/{}; the weights, \
+                 the network gain, the scaling and the Dale blend stay on the host",
+                c.design.genome.form,
+                c.own_form_functional_pass,
+                c.heldout_engine.len()
+            )];
+            two_verdict_candidate(
+                &c.name,
+                &c.description,
+                c.functional_pass,
+                c.biological_pass,
+                ratios,
+                c.design.violations.len(),
+                r.opamps,
+                r.per_chip,
+                &r.limited_by,
+                r.host_writes_per_step,
+                r.host_reads_per_step,
+                notes,
+            )
+        })
+        .collect();
+    digest(
+        "triplet_scaling_dale_hybrid",
+        &rep.device,
+        device_profile,
+        seed,
+        params,
+        &rep.train_suite_hash,
+        &rep.heldout_suite_hash,
+        "the minimal triplet STDP rule (Pfister & Gerstner 2006, visual cortex), synaptic scaling over hours and a strict Dale's principle",
         cands,
     )
 }

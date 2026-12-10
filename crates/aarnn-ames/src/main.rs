@@ -26,11 +26,13 @@ use aarnn_ames::gnat_analysis::{self, GnatConfig};
 use aarnn_ames::hardware_compiler::{An231e04Backend, HardwareBackend, SimulatedBackend};
 use aarnn_ames::kernel_active_dendrite;
 use aarnn_ames::kernel_adaptive_threshold;
+use aarnn_ames::kernel_gap_junction;
 use aarnn_ames::kernel_nmda_gate;
 use aarnn_ames::kernel_registry;
 use aarnn_ames::kernel_soma;
 use aarnn_ames::kernel_stp;
 use aarnn_ames::kernel_synaptic_filter;
+use aarnn_ames::kernel_triplet;
 use aarnn_ames::morphology_extractor::ProceduralLayout;
 use aarnn_ames::optimisation_engine::{self, ConstraintMode, NoSurrogate, OptimiserConfig};
 use aarnn_ames::phenotype_registry::Registry;
@@ -428,6 +430,75 @@ enum KernelCmd {
         device_seeds: usize,
         #[arg(long, default_value_t = 0)]
         threads: usize,
+        /// Host write/read timing jitter, 1 sigma, microseconds (ASSUMED).
+        #[arg(long, default_value_t = 20.0)]
+        host_jitter_us: f64,
+    },
+    /// Gap-junction coupling and the volume-transmission field
+    /// (`aarnn::dynamics::apply_local_gap_junction_coupling`,
+    /// `volume_transmission_factors_from_positions`) for a three-cell
+    /// cluster: SumInv coupling stages, field clearance sections or both;
+    /// functional against the engine, biological against ohmic reciprocal
+    /// junctions and a cleared field; tuned on a training suite, judged on
+    /// held-out inputs over several device instances.
+    GapJunctionField {
+        #[arg(long)]
+        out: PathBuf,
+        #[arg(long, default_value_t = 1)]
+        seed: u64,
+        /// Engine step (ms).
+        #[arg(long, default_value_t = 1.0)]
+        dt_ms: f64,
+        #[arg(long, default_value_t = 8)]
+        device_seeds: usize,
+        #[arg(long, default_value_t = 0)]
+        threads: usize,
+        /// Gap-junction strength g (the human profile's 0.02; the GA draws
+        /// 0-0.08).
+        #[arg(long, default_value_t = 0.02)]
+        strength: f64,
+        /// Volume-transmission strength s (the human profile's 0.1; the GA
+        /// draws 0-0.3).
+        #[arg(long, default_value_t = 0.1)]
+        field_strength: f64,
+        /// Clearance time constant of the biological field (ms).
+        #[arg(long, default_value_t = 50.0)]
+        clearance_ms: f64,
+        /// Host write/read timing jitter, 1 sigma, microseconds (ASSUMED).
+        #[arg(long, default_value_t = 20.0)]
+        host_jitter_us: f64,
+    },
+    /// Triplet metaplasticity, STDP, row-sum scaling and Dale's principle
+    /// (`triplet_eta_scale`, `weight_delta`, `slow_maintenance_rows`) for
+    /// one excitatory and one inhibitory synapse: the traces as
+    /// FilterBilinear sections, the supervisory rest on the host;
+    /// functional against the engine, biological against the minimal
+    /// triplet rule (Pfister & Gerstner 2006); tuned on a training suite,
+    /// judged on held-out spike trains over several device instances.
+    TripletScalingDale {
+        #[arg(long)]
+        out: PathBuf,
+        #[arg(long, default_value_t = 1)]
+        seed: u64,
+        /// Engine step (ms).
+        #[arg(long, default_value_t = 1.0)]
+        dt_ms: f64,
+        #[arg(long, default_value_t = 8)]
+        device_seeds: usize,
+        #[arg(long, default_value_t = 0)]
+        threads: usize,
+        /// Triplet LTP gain (the human profile's 0.25; the GA draws
+        /// 0.05-1).
+        #[arg(long, default_value_t = 0.25)]
+        ltp_gain: f64,
+        /// Triplet LTD gain (the human profile's 0.15; the GA draws
+        /// 0.03-0.8).
+        #[arg(long, default_value_t = 0.15)]
+        ltd_gain: f64,
+        /// Row-sum scaling strength per step (the human profile's 0.02;
+        /// the GA draws 0.002-0.12).
+        #[arg(long, default_value_t = 0.02)]
+        scaling_strength: f64,
         /// Host write/read timing jitter, 1 sigma, microseconds (ASSUMED).
         #[arg(long, default_value_t = 20.0)]
         host_jitter_us: f64,
@@ -841,6 +912,95 @@ fn run(cli: Cli) -> Result<()> {
                     ),
                 )?;
                 let md = kernel_nmda_gate::summary(&rep);
+                util::atomic_write(&out.join("summary.md"), md.as_bytes())?;
+                print!("{md}");
+            }
+            KernelCmd::GapJunctionField {
+                out,
+                seed,
+                dt_ms,
+                device_seeds,
+                threads,
+                strength,
+                field_strength,
+                clearance_ms,
+                host_jitter_us,
+            } => {
+                let p = kernel_gap_junction::GjParams {
+                    strength,
+                    field_strength,
+                    clearance_ms,
+                    ..Default::default()
+                };
+                let cfg = kernel_gap_junction::GjExperimentConfig {
+                    seed,
+                    device_seeds,
+                    threads,
+                    host_jitter_us,
+                };
+                let rep = kernel_gap_junction::run(&p, dt_ms, &device.model, &cfg, &mut |m| {
+                    eprintln!("[ames] {m}")
+                })?;
+                std::fs::create_dir_all(&out).map_err(|e| AmesError::io(&out, e))?;
+                util::write_json(&out.join("report.json"), &rep)?;
+                util::write_json(
+                    &out.join("digest.json"),
+                    &kernel_registry::gap_junction_field(
+                        &rep,
+                        profile,
+                        seed,
+                        &[
+                            ("strength", vec![strength]),
+                            ("field_strength", vec![field_strength]),
+                        ],
+                    ),
+                )?;
+                let md = kernel_gap_junction::summary(&rep);
+                util::atomic_write(&out.join("summary.md"), md.as_bytes())?;
+                print!("{md}");
+            }
+            KernelCmd::TripletScalingDale {
+                out,
+                seed,
+                dt_ms,
+                device_seeds,
+                threads,
+                ltp_gain,
+                ltd_gain,
+                scaling_strength,
+                host_jitter_us,
+            } => {
+                let p = kernel_triplet::TpParams {
+                    ltp_gain,
+                    ltd_gain,
+                    scaling_strength,
+                    ..Default::default()
+                };
+                let cfg = kernel_triplet::TpExperimentConfig {
+                    seed,
+                    device_seeds,
+                    threads,
+                    host_jitter_us,
+                };
+                let rep = kernel_triplet::run(&p, dt_ms, &device.model, &cfg, &mut |m| {
+                    eprintln!("[ames] {m}")
+                })?;
+                std::fs::create_dir_all(&out).map_err(|e| AmesError::io(&out, e))?;
+                util::write_json(&out.join("report.json"), &rep)?;
+                util::write_json(
+                    &out.join("digest.json"),
+                    &kernel_registry::triplet_scaling_dale_hybrid(
+                        &rep,
+                        profile,
+                        seed,
+                        &[
+                            ("ltp_gain", vec![ltp_gain]),
+                            ("ltd_gain", vec![ltd_gain]),
+                            ("scaling_strength", vec![scaling_strength]),
+                        ],
+                    ),
+                )?;
+                let md = kernel_triplet::summary(&rep);
                 util::atomic_write(&out.join("summary.md"), md.as_bytes())?;
                 print!("{md}");
             }
