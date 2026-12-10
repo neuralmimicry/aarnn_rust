@@ -1737,7 +1737,10 @@ fn network_deployment_from_payload(payload: &str) -> Option<DeploymentConfig> {
     network_deployment_from_config_payload(payload)
 }
 
-fn payload_with_updated_deployment(payload: &str, deployment: &DeploymentConfig) -> Option<String> {
+pub(crate) fn payload_with_updated_deployment(
+    payload: &str,
+    deployment: &DeploymentConfig,
+) -> Option<String> {
     if payload.trim().is_empty() {
         return None;
     }
@@ -17193,6 +17196,69 @@ mod tests {
             single_target_loading_node(Some("w1"), Some(&recent), &gone, now, grace).is_empty()
         );
         assert!(single_target_loading_node(None, None, &nodes, now, grace).is_empty());
+    }
+
+    /// A deployment written into a held snapshot (as the orchestrator does
+    /// for one its startup spec sets) is the one placement reads back, and
+    /// eight such single-target networks placed in one pass spread evenly
+    /// over two equal nodes.
+    #[tokio::test]
+    async fn a_spec_deployment_in_the_snapshot_places_networks_whole_and_spread() {
+        let (_, snapshot_json) =
+            fresh_single_neuron_snapshot(1, NeuronModel::Aarnn, Learning::Aarnn)
+                .expect("fresh snapshot");
+        let individual = DeploymentConfig {
+            modes: vec![crate::deployment::ExecutionMode::Individual],
+            ..DeploymentConfig::default()
+        };
+        let patched =
+            payload_with_updated_deployment(&snapshot_json, &individual).expect("patched");
+        let read = network_deployment_from_payload(&patched).expect("deployment");
+        assert!(!should_shard_across_nodes(&read));
+
+        let node = DistributedNode::new("orch".to_string(), true);
+        {
+            let mut state = node.state.write().await;
+            for node_id in ["node-a", "node-b"] {
+                state.nodes.insert(
+                    node_id.to_string(),
+                    NodeStatus {
+                        node_id: node_id.to_string(),
+                        address: format!("{node_id}:50051"),
+                        resources: Some(Resources::default()),
+                        ..Default::default()
+                    },
+                );
+            }
+            for index in 0..8 {
+                let net_id = format!("net-{index}");
+                state.network_registry.insert(
+                    net_id.clone(),
+                    NetworkStatus {
+                        network_id: net_id.clone(),
+                        num_layers: 1,
+                        ..Default::default()
+                    },
+                );
+                state.network_snapshots.insert(net_id, patched.clone());
+            }
+        }
+        node.rebalance_networks().await;
+        let state = node.state.read().await;
+        let mut per_node: HashMap<String, usize> = HashMap::new();
+        for status in state.network_registry.values() {
+            assert_eq!(
+                status.distribution.len(),
+                1,
+                "{} placed whole",
+                status.network_id
+            );
+            for node_id in status.distribution.keys() {
+                *per_node.entry(node_id.clone()).or_default() += 1;
+            }
+        }
+        assert_eq!(per_node.get("node-a"), Some(&4));
+        assert_eq!(per_node.get("node-b"), Some(&4));
     }
 
     /// A network the policy moved is loaded whole on its new node, also

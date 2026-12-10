@@ -1693,6 +1693,8 @@ fn build_orchestrator_startup_networks(
                 apply_cli_deployment_overrides(&mut cfg, args);
                 apply_spec_deployment_overrides(&mut cfg, &spec);
                 apply_deployment_autodetect(&mut cfg, args);
+                let spec_sets_deployment =
+                    !spec.execution_modes.is_empty() || spec.execution_scope.is_some();
 
                 let config_io_contract = match spec.config_path.as_deref().map(str::trim) {
                     Some(path) if !path.is_empty() => {
@@ -1724,6 +1726,18 @@ fn build_orchestrator_startup_networks(
                 .with_context(|| {
                     format!("failed to align startup I/O for network '{}'", network_id)
                 })?;
+                // Placement reads a network's deployment from the snapshot the
+                // orchestrator holds, so a deployment the spec sets must reach
+                // the snapshot too. Otherwise the file's deployment wins (and
+                // loading turns an individual-only one into sharded).
+                let snapshot_json = if spec_sets_deployment {
+                    snapshot_json.map(|json| {
+                        crate::distributed::payload_with_updated_deployment(&json, &cfg.deployment)
+                            .unwrap_or(json)
+                    })
+                } else {
+                    snapshot_json
+                };
 
                 let cfg_json = serde_json::to_string(&cfg).unwrap_or_default();
                 startup_networks.push(OrchestratorStartupNetwork {
