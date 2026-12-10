@@ -262,6 +262,7 @@ fn run_pattern(
         .collect();
     let mut rng = SplitMix(args.seed ^ 0xC0FFEE ^ trial.wrapping_mul(0x9E37_79B9_7F4A_7C15));
     let w_out_before = w_out_row_sums(&r);
+    let initial_sizes: Vec<usize> = (0..n_layers).map(|l| r.layer_size(l)).collect();
 
     // Warm-up uses the same pattern but is not measured.
     let total = args.warmup + args.steps;
@@ -421,6 +422,8 @@ fn run_pattern(
         "output_saturated": output_saturated,
         "nonfinite_steps": nonfinite_steps,
         "v_abs_max": v_abs_max,
+        "initial_layer_sizes": initial_sizes,
+        "newborns": newborns(&r, &initial_sizes),
         "output_rate_hz": out_rates,
         "output_rate_hz_mean": mean(&out_rates),
         "output_active": spikes_o.iter().filter(|&&c| c > 0).count(),
@@ -514,6 +517,33 @@ fn adapt(src: &Source, args: &Args) -> Result<(String, Vec<serde_json::Value>), 
     }
     let snap = serde_json::to_string(&r.snapshot()).map_err(|e| e.to_string())?;
     Ok((snap, trace))
+}
+
+/// Cells grown since the import, per hidden layer and per hemisphere
+/// (soma x < 0 is the left hemisphere), as in `growth_balance_probe`.
+#[cfg(feature = "growth3d")]
+fn newborns(r: &Runner, initial: &[usize]) -> serde_json::Value {
+    let mut per_layer = Vec::new();
+    let (mut left, mut right) = (0usize, 0usize);
+    for (layer, nodes) in r.topo.layers.iter().enumerate() {
+        let first_new = initial.get(layer).copied().unwrap_or(0);
+        let mut n = 0usize;
+        for node in nodes.iter().skip(first_new) {
+            n += 1;
+            if node.x < 0.0 {
+                left += 1;
+            } else {
+                right += 1;
+            }
+        }
+        per_layer.push(n);
+    }
+    serde_json::json!({ "per_layer": per_layer, "left": left, "right": right })
+}
+
+#[cfg(not(feature = "growth3d"))]
+fn newborns(_r: &Runner, _initial: &[usize]) -> serde_json::Value {
+    serde_json::Value::Null
 }
 
 fn l1_distance(a: &[f64], b: &[f64]) -> f64 {

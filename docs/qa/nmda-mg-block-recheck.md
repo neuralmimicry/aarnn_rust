@@ -104,6 +104,41 @@ Only if time remains; synchrony and numerical health are reported.
 Overall PASS only if A passes and B and C do not fail. If A passes and B/C could
 not be run, the verdict is "A PASS, B/C not run".
 
+### Amendment 1 (10 Dec, 23:50 UTC, before any comparison run)
+
+Made after two legacy-only timing runs (input seed 99, not one of the test
+seeds) and before any mg_block run. The pass criteria do not change.
+
+- **Compute moved.** The plan was Slurm on qc00. qc00 became unreachable a few
+  minutes into the build job, so everything runs on the laptop, one heavy
+  process at a time (12 GB scope cap).
+- **Morphology scheduling: asynchronous**, `NM_MORPHO_ASYNC=1`, not 0. The
+  production `--all-features` build compiles in `ui`, which makes asynchronous
+  morphology evolution the default, so this matches production. Synchronous
+  evolution cost 11-16 s per call and 2.0 s per step (timing run 1); with async
+  the step costs about 0.7 s (timing run 2). Async makes a run depend on
+  wall-clock timing as well as on its seed. That noise is in both arms and in
+  the legacy seed range.
+- **Cost.** One import of the snapshot takes about 150 s and one step about
+  0.7 s, so a full 3 seeds x 5 patterns x 2 arms at several simulated seconds
+  is not possible in the time available (about 10 h at 1.5 s per run).
+- **Reduced design.**
+  - Stage 1 (required): pattern `uniform` (20 Hz on every sensory channel), 3 input
+    seeds (1, 2, 3) x 2 arms, warm-up 1200 steps + measured 300 steps (1.5 s
+    simulated, rates over the last 20 %). Arms run interleaved per seed.
+  - Stage 2 (if time remains): pattern `sparse_a`, same design.
+  - Further patterns only if time remains. The patterns not run are reported
+    as not run.
+- **Growth balance (criterion 4)** is measured inside the stage-1 runs, not by
+  separate `growth_balance_probe` runs. The output-silence probe now also
+  reports the newborns per hidden layer and per hemisphere at the end of each
+  run (same rule as `growth_balance_probe`). The input is the same uniform
+  20 Hz drive. In 1.5 s with `global_growth_cooldown_ms` 200, only a handful
+  of cells can be born, so this is a weak test; it is reported as such.
+- **Homeostat.** The snapshot carries the production set points (gain 1, tau
+  1 s, synaptic budgets on). 1.5 s is about 1.5 homeostat time constants, so
+  the rates are partly, not fully, settled.
+
 ---
 
 ## Results
