@@ -37,6 +37,7 @@ use aarnn_ames::phenotype_registry::Registry;
 use aarnn_ames::resource_estimator::{EnergyModel, estimate};
 use aarnn_ames::rhythm_hil::{self, PikaServeBoard, RhythmBand, RhythmConfig};
 use aarnn_ames::stimulus::{Split, SuiteSize, build_suite};
+use aarnn_ames::time_multiplex::{self, Kernel as TmKernel, TmExperimentConfig};
 use aarnn_ames::util::{self, CancelToken};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 
@@ -281,6 +282,33 @@ enum ExperimentCmd {
         restore_file: Option<String>,
         #[arg(long)]
         out: PathBuf,
+    },
+    /// Faster than biological time and time-multiplexing (SIMULATED): each
+    /// kernel harness reruns unchanged on the time-scaled device for
+    /// K = 1, 2, 4, ...; then state save/restore and temporal batching are
+    /// costed, and a human-brain bill of materials is drawn up. Use with
+    /// `--device pika-measured`.
+    TimeMultiplex {
+        /// Directory for report.json and summary.md (default: print the
+        /// summary only).
+        #[arg(long)]
+        out: Option<PathBuf>,
+        #[arg(long, default_value_t = 1)]
+        seed: u64,
+        #[arg(long, default_value_t = 8)]
+        device_seeds: usize,
+        #[arg(long, default_value_t = 0)]
+        threads: usize,
+        /// Largest acceleration tried (powers of two from 1).
+        #[arg(long, default_value_t = time_multiplex::K_MAX)]
+        k_max: f64,
+        /// Kernels to sweep (repeatable; default: all six).
+        #[arg(long = "kernel")]
+        kernels: Vec<String>,
+        /// Re-analyse the sweeps of a saved report.json (multiplexing,
+        /// scale-up, summary) instead of running them.
+        #[arg(long)]
+        from_report: Option<PathBuf>,
     },
 }
 
@@ -599,6 +627,7 @@ fn run(cli: Cli) -> Result<()> {
                     device_seeds,
                     threads,
                     host_jitter_us,
+                    ..Default::default()
                 };
                 let rep = kernel_synaptic_filter::run(
                     &bio,
@@ -663,6 +692,7 @@ fn run(cli: Cli) -> Result<()> {
                         CaRangeArg::Input => vec![CaRange::InputFs],
                         CaRangeArg::Both => vec![CaRange::Training, CaRange::InputFs],
                     },
+                    ..Default::default()
                 };
                 let rep = kernel_active_dendrite::run(
                     &bio,
@@ -719,6 +749,7 @@ fn run(cli: Cli) -> Result<()> {
                     device_seeds,
                     threads,
                     host_jitter_us,
+                    ..Default::default()
                 };
                 let rep =
                     kernel_adaptive_threshold::run(&bio, dt_ms, &device.model, &cfg, &mut |m| {
@@ -772,6 +803,7 @@ fn run(cli: Cli) -> Result<()> {
                     device_seeds,
                     threads,
                     host_jitter_us,
+                    ..Default::default()
                 };
                 let rep = kernel_stp::run(&bio, dt_ms, &device.model, &cfg, &mut |m| {
                     eprintln!("[ames] {m}")
@@ -816,6 +848,7 @@ fn run(cli: Cli) -> Result<()> {
                     device_seeds,
                     threads,
                     host_jitter_us,
+                    ..Default::default()
                 };
                 let rep = kernel_nmda_gate::run(
                     &bio,
@@ -1204,6 +1237,63 @@ fn run(cli: Cli) -> Result<()> {
                 println!("functional: {}", rep.functional_verdict);
                 println!("fidelity:   {}", rep.fidelity_verdict);
                 println!("report: {}", out.display());
+            }
+            ExperimentCmd::TimeMultiplex {
+                out,
+                seed,
+                device_seeds,
+                threads,
+                k_max,
+                kernels,
+                from_report,
+            } => {
+                let kernels = if kernels.is_empty() {
+                    TmKernel::ALL.to_vec()
+                } else {
+                    kernels
+                        .iter()
+                        .map(|k| {
+                            TmKernel::from_name(k).ok_or_else(|| {
+                                AmesError::invalid(format!(
+                                    "unknown kernel {k}; one of: {}",
+                                    TmKernel::ALL.map(TmKernel::name).join(", ")
+                                ))
+                            })
+                        })
+                        .collect::<Result<_>>()?
+                };
+                let cfg = TmExperimentConfig {
+                    seed,
+                    device_seeds,
+                    threads,
+                    kernels,
+                    k_max,
+                };
+                let rep: time_multiplex::TmReport = match from_report {
+                    Some(p) => {
+                        let saved: time_multiplex::TmReport = util::read_json(&p, 64 << 20)?;
+                        if saved.device != device.model.name {
+                            return Err(AmesError::invalid(format!(
+                                "the report is for {}, not {}",
+                                saved.device, device.model.name
+                            )));
+                        }
+                        time_multiplex::analyse(&device.model, saved.hosts, saved.sweeps)
+                    }
+                    None => {
+                        let bio = aarnn_rust::config::AarnnBioParams::default();
+                        time_multiplex::run(&bio, &device.model, &cfg, &mut |m| {
+                            eprintln!("[ames] {m}")
+                        })?
+                    }
+                };
+                let md = time_multiplex::summary(&rep);
+                if let Some(out) = out {
+                    std::fs::create_dir_all(&out).map_err(|e| AmesError::io(&out, e))?;
+                    util::write_json(&out.join("report.json"), &rep)?;
+                    util::atomic_write(&out.join("summary.md"), md.as_bytes())?;
+                }
+                print!("{md}");
             }
         },
         Cmd::Registry { root, op } => {

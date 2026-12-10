@@ -15,6 +15,7 @@ Related documents:
 - [kernel-stp.md](kernel-stp.md): the engine's short-term plasticity (Tsodyks–Markram) on the AN231E04, and how far the depression-only reduction departs from it, with results (SIMULATED).
 - [autonomous-discovery.md](autonomous-discovery.md): how AMES picks, runs, ranks and promotes kernel circuit searches on its own, with the infrastructure it draws on (pool demand, Slurm, Prometheus, Gail, Conductor), the safety rules and the rollout.
 - [kernel-soma.md](kernel-soma.md): the engine's Izhikevich soma with its adaptive threshold on the AN231E04, how far it departs from a conductance-based neuron (Pospischil et al. 2008), and that model on chips, with results (SIMULATED).
+- [time-multiplex.md](time-multiplex.md): running the six kernels faster than biological time, how many neurons one circuit can serve once state save and restore are costed, and a human-brain bill of materials, with results (SIMULATED).
 
 ## Pipeline
 
@@ -114,6 +115,7 @@ cargo run -p aarnn-ames --bin ames -- --device pika-measured kernel adaptive-thr
 cargo run -p aarnn-ames --bin ames -- --device pika-measured kernel nmda-gate --out D [--sensitivity 0.04] [--tau-ms 100]
 cargo run -p aarnn-ames --bin ames -- --device pika-measured kernel stp --out D [--tau-ms 200,3500] [--u 0.2]
 cargo run -p aarnn-ames --bin ames -- --device pika-measured kernel soma --out D [--preset RS|FS|IB]
+cargo run -p aarnn-ames --bin ames -- --device pika-measured experiment time-multiplex --out D [--kernel soma] [--from-report D/report.json]
 ```
 
 Heavy runs belong in a memory-capped scope, for example `systemd-run --user --scope -p MemoryMax=12G ames experiment first ...`. Rerun the same command to resume a cancelled search.
