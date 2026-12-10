@@ -5743,11 +5743,19 @@ async fn start_distributed(args: &Cli) -> anyhow::Result<crate::distributed::Dis
                             {
                                 // Capacity policy: networks whose depth must
                                 // not be lowered while compute is added.
-                                let hold = std::mem::take(&mut resp.aarnn_depth_hold_networks)
+                                let hold = crate::distributed::DepthHold {
+                                    networks: std::mem::take(&mut resp.aarnn_depth_hold_networks)
+                                        .into_iter()
+                                        .collect(),
+                                    all: resp.aarnn_depth_hold_all,
+                                    permitted: std::mem::take(
+                                        &mut resp.aarnn_depth_permit_networks,
+                                    )
                                     .into_iter()
-                                    .collect::<std::collections::HashSet<_>>();
-                                node_inner.state.write().await.aarnn_depth_hold =
-                                    Some((hold, std::time::Instant::now()));
+                                    .collect(),
+                                    at: std::time::Instant::now(),
+                                };
+                                node_inner.state.write().await.aarnn_depth_hold = Some(hold);
                             }
                             if !resp.peers.is_empty() || !resp.network_peers.is_empty() {
                                 let mut state = node_inner.state.write().await;

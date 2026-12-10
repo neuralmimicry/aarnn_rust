@@ -218,6 +218,11 @@ about each. Every change is off or behaviour-preserving unless stated.
 | All networks on a worker share one Rayon pool | a heavy network's parallel jobs queue ahead of a light network's many times per step; measured below: a 50-fold slowdown and 40 s stalls of a 302-cell network beside a 2,032-cell one | opt-in per-network pools `NM_NETWORK_THREAD_POOLS=1`, sized by `NM_NETWORK_THREADS` (`N` or `id=N,...`) |
 | Rayon worker threads draw from unseeded random generators | a network's run is not reproducible, and in the shared pool one network's draws shift another's | a network given a one-thread pool (`NM_NETWORK_THREADS=<id>=1`) runs its whole step on the thread the Runner seeds |
 | The heartbeat's step-time average is sampled at random points of a spiky series (a few long morphology or growth steps) | it over-states load several times (hexapod: 114 ms median sample, 20 ms true mean) | the policy uses the mean step compute between its ticks (cumulative compute over steps) |
+| (Round 2) A handoff's live-snapshot request had 2 s to open its stream | the source must finish its current step and export the whole state first; both handoffs of hexapod in E2a timed out | a handoff gets `NM_HANDOFF_SNAPSHOT_TIMEOUT_S` (default 120 s); ordinary live snapshots keep 2 s |
+| (Round 2) The placement override for a moved network applied only to single-target networks | networks with the default or a sharded deployment (all the test and production files: `distributed`, `sharded`, 1 shard) stayed on the old node after a successful handoff, paused there | a moved network is placed whole on its new node whatever its deployment |
+| (Round 2) Nothing checked that a moved network started on its new node | a failed load would leave it stopped | after a handoff the orchestrator waits up to `NM_HANDOFF_LAND_TIMEOUT_S` (default 180 s) for the new node to report it (`landed` event), else places it back on the old node from the state it holds |
+| (Round 2) The depth hold came after the policy's sustain window and only for networks it had seen over target | workers lowered depth 9-13 times per network in E2a without any permit | while the policy acts, the heartbeat holds every network's depth except those the policy permitted (`aarnn_depth_hold_all`, `aarnn_depth_permit_networks`); a worker started with `NM_AARNN_DEPTH_HOLD_DEFAULT=1` holds from its first step, before its first heartbeat |
+| (Round 2) Nothing stopped placement during a measurement | networks moved while E3 measured | `NM_PLACEMENT_FREEZE_FILE`: while the file exists, the orchestrator places, moves and reloads nothing and the policy acts on nothing |
 | No safe way to try the policy on a live cluster | | `NM_AUTOSCALE_DRY_RUN=1`: proposals are logged as `proposed_<action>` events; nothing moves and no depth is held |
 
 The probe tool `src/bin/aarnn-multinet-probe.rs` records, compares, injects
@@ -592,6 +597,16 @@ needs its own measurement before a fix is chosen; the cheapest to test are
   step compute alone is 9.8-10.1 ms on qc00 and 24-35 ms on the busier
   qc04, against the 10 ms target, because of A's own occasional morphology
   and growth steps. Co-resident it is 16-18 ms with per-network pools.
+- **qc00 also runs the organisation's ARM64 GitHub Actions runner**
+  (outside Slurm). Its journal shows a `Package Linux (ubuntu25.04 arm64)`
+  job from 21:54 to 00:27 UTC and `Verify (ARM64)` jobs from 00:28 on
+  9-10 Dec. Every round-1 qc00 run overlapped one of them: E1 pooled
+  (P-a1 to P-c1, 23:02-23:30), E2a and E2b (23:30-23:53), E4 (23:53-00:10)
+  and the F runs (00:10-00:48). The alone and co-resident E1 runs share the
+  same background job, so the comparisons between them stand, but absolute
+  rates and step times on qc00 (including A's 0.6 rate ratio) may be lower
+  than on a quiet host. qc04 has no runner; round-1 E1 (shared pool), E1d
+  and E3 ran there. Round 2 runs every timing measurement on qc04.
 - **Hosts were shared with production.** qc00 and qc04 ran their production
   workers and a language model during every run. Timings vary with that
   load; the comparisons are within runs made close together.

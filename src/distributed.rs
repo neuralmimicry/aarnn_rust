@@ -3722,6 +3722,45 @@ fn choose_single_node_target(
         .map(|(node_id, _)| node_id.clone())
 }
 
+/// How long a live snapshot request may take to open its stream. An
+/// ordinary live snapshot must answer at once (2 s); a handoff waits for the
+/// network's current step and the export of its whole state, so it gets
+/// `NM_HANDOFF_SNAPSHOT_TIMEOUT_S` (default 120 s).
+fn snapshot_open_timeout(pause_for_handoff: bool) -> Duration {
+    if !pause_for_handoff {
+        return Duration::from_secs(2);
+    }
+    Duration::from_secs(
+        std::env::var("NM_HANDOFF_SNAPSHOT_TIMEOUT_S")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .filter(|v| *v > 0)
+            .unwrap_or(120),
+    )
+}
+
+fn handoff_land_timeout() -> Duration {
+    Duration::from_secs(
+        std::env::var("NM_HANDOFF_LAND_TIMEOUT_S")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .filter(|v| *v > 0)
+            .unwrap_or(180),
+    )
+}
+
+/// Placement is frozen while the file named by `NM_PLACEMENT_FREEZE_FILE`
+/// exists: no network is placed, moved or reloaded and the capacity policy
+/// acts on nothing. Used to hold placement still during a measurement.
+fn placement_frozen() -> bool {
+    placement_frozen_by(std::env::var_os("NM_PLACEMENT_FREEZE_FILE").as_deref())
+}
+
+fn placement_frozen_by(path: Option<&std::ffi::OsStr>) -> bool {
+    path.filter(|path| !path.is_empty())
+        .is_some_and(|path| std::path::Path::new(path).exists())
+}
+
 /// Placement quorum (`NM_PLACEMENT_MIN_NODES`, default 1): after the
 /// orchestrator starts, placement waits until this many nodes have joined,
 /// for at most `NM_PLACEMENT_QUORUM_WAIT_S` (default 60 s). Without it the
@@ -6895,7 +6934,7 @@ pub struct NodeState {
 
     /// Worker: networks whose automatic depth reduction the orchestrator's
     /// capacity policy holds, and when that list last arrived.
-    pub aarnn_depth_hold: Option<(HashSet<String>, std::time::Instant)>,
+    pub aarnn_depth_hold: Option<DepthHold>,
     /// Orchestrator: capacity policy state (crate::autoscale).
     pub capacity: CapacityState,
     /// Orchestrator: networks whose snapshot it does not hold (too large;
@@ -6916,6 +6955,9 @@ pub struct CapacityState {
     /// Per (network, node): the step and cumulative compute counters at the
     /// previous policy tick, and the mean step compute since then.
     pub compute_windows: HashMap<(String, String), ComputeWindow>,
+    /// The policy acts (enabled, not a dry run): every network's depth is
+    /// held unless the policy permitted it to fall.
+    pub hold_all: bool,
 }
 
 /// Mean step computation of one network on one node between two policy
@@ -6952,19 +6994,45 @@ impl ComputeWindow {
 /// or no longer runs the policy); the worker's controller decides again.
 const AARNN_DEPTH_HOLD_TTL: Duration = Duration::from_secs(30);
 
-fn depth_hold_active(
-    hold: Option<&(HashSet<String>, std::time::Instant)>,
-    network_id: &str,
-) -> bool {
-    hold.is_some_and(|(networks, at)| {
-        at.elapsed() < AARNN_DEPTH_HOLD_TTL && networks.contains(network_id)
-    })
+/// The orchestrator's depth hold as a worker last received it.
+#[derive(Clone, Debug)]
+pub struct DepthHold {
+    /// Networks held by name.
+    pub networks: HashSet<String>,
+    /// Hold every network except the permitted ones (the capacity policy is
+    /// on: depth falls only when the policy permits it).
+    pub all: bool,
+    /// Networks whose depth the policy has permitted to fall.
+    pub permitted: HashSet<String>,
+    pub at: std::time::Instant,
+}
+
+/// Whether a network's automatic depth reduction must wait. A fresh hold
+/// from the orchestrator decides; without one (before the first heartbeat
+/// response, or after the lease ran out) the worker's default decides
+/// (`NM_AARNN_DEPTH_HOLD_DEFAULT=1`: hold, so no depth falls from the first
+/// step until the policy permits it).
+fn depth_hold_active(hold: Option<&DepthHold>, network_id: &str, default_hold: bool) -> bool {
+    match hold.filter(|hold| hold.at.elapsed() < AARNN_DEPTH_HOLD_TTL) {
+        Some(hold) if hold.all => !hold.permitted.contains(network_id),
+        Some(hold) => hold.networks.contains(network_id),
+        None => default_hold,
+    }
+}
+
+fn depth_hold_default() -> bool {
+    static DEFAULT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *DEFAULT.get_or_init(|| env_flag("NM_AARNN_DEPTH_HOLD_DEFAULT").unwrap_or(false))
 }
 
 impl NodeState {
     /// Whether the orchestrator currently holds this network's depth.
     pub fn aarnn_depth_held(&self, network_id: &str) -> bool {
-        depth_hold_active(self.aarnn_depth_hold.as_ref(), network_id)
+        depth_hold_active(
+            self.aarnn_depth_hold.as_ref(),
+            network_id,
+            depth_hold_default(),
+        )
     }
 
     /// Register a local managed brain together with its independently locked
@@ -9352,7 +9420,7 @@ impl DistributedNode {
         let mut request = request;
         request.set_timeout(Duration::from_secs(6 * 60 * 60));
         let snapshot_result = tokio::time::timeout(
-            Duration::from_secs(2),
+            snapshot_open_timeout(pause_for_handoff),
             client.stream_network_snapshot(request),
         )
         .await;
@@ -11429,6 +11497,9 @@ impl DistributedNode {
             std::env::var("NM_AUTOSCALE_NODE_PREFIX").unwrap_or_else(|_| "auto".to_owned());
         let brain_id = std::env::var("NM_BRAIN_ID").unwrap_or_default();
         let mut dry_run_logged: HashMap<String, std::time::Instant> = HashMap::new();
+        // While the policy acts, no worker lowers depth on its own: depth
+        // falls only for networks the policy permits (last in its order).
+        self.state.write().await.capacity.hold_all = !config.dry_run;
         nm_log!(
             "[autoscale] capacity policy on: target {:.1} ms/step, sustain {} s, nodes {}..{}, provider {}, FPAA units {}, order: other node > new node > FPAA > depth{}",
             config.target_step_ms,
@@ -11458,6 +11529,9 @@ impl DistributedNode {
                     if *shutdown.borrow() { break; }
                 }
                 _ = tokio::time::sleep(tick) => {}
+            }
+            if placement_frozen() {
+                continue;
             }
             let actions = {
                 let mut state = self.state.write().await;
@@ -11785,6 +11859,74 @@ impl DistributedNode {
             );
         }
         self.rebalance_networks().await;
+        self.confirm_handoff_landed(network, from, to, started)
+            .await;
+    }
+
+    /// Cut-over check after a handoff: the network must be reported running
+    /// on its new node within `NM_HANDOFF_LAND_TIMEOUT_S` (default 180 s).
+    /// Otherwise it is placed back on its old node from the state the
+    /// orchestrator holds, so a failed load never leaves it stopped.
+    async fn confirm_handoff_landed(
+        &self,
+        network: String,
+        from: String,
+        to: String,
+        started: std::time::Instant,
+    ) {
+        let deadline = handoff_land_timeout();
+        let waited = std::time::Instant::now();
+        loop {
+            {
+                let state = self.state.read().await;
+                let landed = state
+                    .nodes
+                    .get(&to)
+                    .is_some_and(|node| node.active_networks.iter().any(|id| id == &network));
+                if landed {
+                    drop(state);
+                    let mut state = self.state.write().await;
+                    state.capacity.policy.record(
+                        "landed",
+                        &network,
+                        &to,
+                        &format!(
+                            "running on {} {} ms after the handoff began",
+                            to,
+                            started.elapsed().as_millis()
+                        ),
+                    );
+                    return;
+                }
+                if state.capacity.placement_override.get(&network) != Some(&to) {
+                    return;
+                }
+            }
+            if waited.elapsed() >= deadline {
+                break;
+            }
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+        {
+            let mut state = self.state.write().await;
+            state
+                .capacity
+                .placement_override
+                .insert(network.clone(), from.clone());
+            state.capacity.policy.migrating.remove(&network);
+            state.capacity.policy.record(
+                "error",
+                &network,
+                &to,
+                &format!(
+                    "not running on {} {} s after the handoff; placing it back on {} from the held state",
+                    to,
+                    deadline.as_secs(),
+                    from
+                ),
+            );
+        }
+        self.rebalance_networks().await;
     }
 
     /// Prometheus text endpoint for the capacity policy
@@ -11906,6 +12048,11 @@ impl DistributedNode {
         if let Some(remaining) = placement_quorum_wait(node_ids.len()) {
             drop(state);
             self.schedule_quorum_rebalance(remaining);
+            return;
+        }
+        if placement_frozen() {
+            // A measurement window: nothing is placed, moved or reloaded
+            // until the freeze file is removed (the next pass then runs).
             return;
         }
         let ipc_node_ids = std::env::var("NM_IPC_NODE_IDS")
@@ -12196,7 +12343,13 @@ impl DistributedNode {
                 .get(net_id)
                 .cloned()
                 .unwrap_or_default();
-            let shard_across_nodes = should_shard_across_nodes(&deployment);
+            // A network the capacity policy moved runs whole on its new node,
+            // even if its configuration would allow sharding (the default
+            // when no deployment mode is set).
+            let moved_to = placement_override
+                .get(net_id)
+                .filter(|target| node_capacity_map.contains_key(*target));
+            let shard_across_nodes = should_shard_across_nodes(&deployment) && moved_to.is_none();
             let config_source = config_payload.unwrap_or_else(|| {
                 Arc::new(HeldNetworkPayload::new(net_status.config_json.clone()))
             });
@@ -14773,12 +14926,20 @@ impl DistributedNeuromorphic for DistributedNode {
             .and_then(|handler| handler.clone());
         let registration_node_id = req.node_id.clone();
         let aarnn_depth_hold_networks = state.capacity.policy.hold.iter().cloned().collect();
+        let aarnn_depth_hold_all = state.capacity.hold_all;
+        let aarnn_depth_permit_networks = if aarnn_depth_hold_all {
+            state.capacity.policy.permitted.iter().cloned().collect()
+        } else {
+            Vec::new()
+        };
         let response = Ok(Response::new(HeartbeatResponse {
             acknowledged: true,
             commands,
             peers: peer_map,
             network_peers,
             aarnn_depth_hold_networks,
+            aarnn_depth_hold_all,
+            aarnn_depth_permit_networks,
         }));
         drop(state);
         if let Some(handler) = registration_handler {
@@ -16383,16 +16544,58 @@ mod tests {
     /// lapses after the TTL, so a dead orchestrator cannot pin depth.
     #[test]
     fn depth_hold_binds_listed_networks_until_it_lapses() {
-        assert!(!depth_hold_active(None, "a"));
-        let held: HashSet<String> = std::iter::once("a".to_string()).collect();
-        let fresh = (held.clone(), std::time::Instant::now());
-        assert!(depth_hold_active(Some(&fresh), "a"));
-        assert!(!depth_hold_active(Some(&fresh), "b"));
+        assert!(!depth_hold_active(None, "a", false));
+        let listed = DepthHold {
+            networks: std::iter::once("a".to_string()).collect(),
+            all: false,
+            permitted: HashSet::new(),
+            at: std::time::Instant::now(),
+        };
+        assert!(depth_hold_active(Some(&listed), "a", false));
+        assert!(!depth_hold_active(Some(&listed), "b", false));
         if let Some(at) =
             std::time::Instant::now().checked_sub(AARNN_DEPTH_HOLD_TTL + Duration::from_secs(1))
         {
-            assert!(!depth_hold_active(Some(&(held, at)), "a"));
+            let lapsed = DepthHold { at, ..listed };
+            assert!(!depth_hold_active(Some(&lapsed), "a", false));
+            // A lapsed lease falls back to the worker's default.
+            assert!(depth_hold_active(Some(&lapsed), "a", true));
         }
+    }
+
+    /// With the policy acting, every network is held from the first step
+    /// (worker default) and after each heartbeat (hold all), except the
+    /// networks the policy permitted.
+    #[test]
+    fn policy_holds_every_network_unless_permitted() {
+        assert!(depth_hold_active(None, "any", true));
+        let all = DepthHold {
+            networks: HashSet::new(),
+            all: true,
+            permitted: std::iter::once("p".to_string()).collect(),
+            at: std::time::Instant::now(),
+        };
+        assert!(depth_hold_active(Some(&all), "any", false));
+        assert!(!depth_hold_active(Some(&all), "p", true));
+    }
+
+    #[test]
+    fn a_handoff_gets_a_longer_snapshot_deadline() {
+        assert_eq!(snapshot_open_timeout(false), Duration::from_secs(2));
+        assert!(snapshot_open_timeout(true) >= Duration::from_secs(30));
+    }
+
+    #[test]
+    fn placement_freezes_while_the_freeze_file_exists() {
+        let path = std::env::temp_dir().join(format!("nm-freeze-test-{}", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        assert!(!placement_frozen_by(None));
+        assert!(!placement_frozen_by(Some(std::ffi::OsStr::new(""))));
+        assert!(!placement_frozen_by(Some(path.as_os_str())));
+        std::fs::write(&path, b"").unwrap();
+        assert!(placement_frozen_by(Some(path.as_os_str())));
+        std::fs::remove_file(&path).unwrap();
+        assert!(!placement_frozen_by(Some(path.as_os_str())));
     }
 
     /// The probe stimulus is a pure function of (seed, step, index): the
@@ -16819,6 +17022,74 @@ mod tests {
         assert!(
             held.deployment.get().is_some() && held.metadata.get().is_some(),
             "the checkpoint was parsed once and its projection kept"
+        );
+    }
+
+    /// A network the policy moved is loaded whole on its new node, also
+    /// when its configuration sets no deployment mode (which otherwise means
+    /// "may shard", where the published assignment kept it on the old node).
+    #[tokio::test]
+    async fn a_moved_network_is_loaded_on_its_new_node() {
+        let node = DistributedNode::new("orch".to_string(), true);
+        let (_, snapshot_json) =
+            fresh_single_neuron_snapshot(1, NeuronModel::Aarnn, Learning::Aarnn)
+                .expect("fresh snapshot");
+        {
+            let mut state = node.state.write().await;
+            for node_id in ["node-a", "node-b"] {
+                state.nodes.insert(
+                    node_id.to_string(),
+                    NodeStatus {
+                        node_id: node_id.to_string(),
+                        address: format!("{node_id}:50051"),
+                        resources: Some(Resources::default()),
+                        active_networks: if node_id == "node-a" {
+                            vec!["moved".to_string()]
+                        } else {
+                            Vec::new()
+                        },
+                        ..Default::default()
+                    },
+                );
+            }
+            let mut status = NetworkStatus {
+                network_id: "moved".to_string(),
+                num_layers: 1,
+                ..Default::default()
+            };
+            status.distribution.insert(
+                "node-a".to_string(),
+                LayerRange {
+                    layers: vec![0],
+                    layer_neuron_counts: HashMap::new(),
+                    backup_layers: Vec::new(),
+                },
+            );
+            state.network_registry.insert("moved".to_string(), status);
+            state
+                .network_snapshots
+                .insert("moved".to_string(), snapshot_json.clone());
+            state
+                .capacity
+                .placement_override
+                .insert("moved".to_string(), "node-b".to_string());
+        }
+        node.rebalance_networks().await;
+        let state = node.state.read().await;
+        let distribution = &state.network_registry["moved"].distribution;
+        assert_eq!(
+            distribution.keys().cloned().collect::<Vec<_>>(),
+            vec!["node-b".to_string()]
+        );
+        assert!(
+            state
+                .pending_commands
+                .get("node-b")
+                .into_iter()
+                .flatten()
+                .any(|command| command.network_id == "moved"
+                    && command.r#type == proto::network_command::CommandType::LoadNetwork as i32),
+            "the new node is told to load the network"
         );
     }
 

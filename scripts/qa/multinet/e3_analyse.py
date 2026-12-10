@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """e3_analyse.py: strong and weak scaling with 95 % CIs over repeats."""
-import glob, json, math, os
+import glob, json, math, os, sys
 
-R = os.path.expanduser("~/aarnn-cluster-test/multinet/results/e3")
+R = os.path.expanduser(sys.argv[1] if len(sys.argv) > 1 else "~/aarnn-cluster-test/multinet/results/e3")
 T975 = {1: 12.706, 2: 4.303, 3: 3.182, 4: 2.776, 5: 2.571}
 
 
@@ -42,7 +42,7 @@ def ratio(a, b, k=1.0):
 
 
 rows = {}
-for cfg in ("s1", "s2", "s4", "w1", "w2"):
+for cfg in ("s1", "s2", "s4", "w1", "w2", "w4"):
     runs = load(cfg)
     if not runs:
         continue
@@ -62,7 +62,7 @@ for n, cfg in ((2, "s2"), (4, "s4")):
         s = ratio(rows[cfg]["agg"], rows["s1"]["agg"])
         e = ratio(rows[cfg]["agg"], rows["s1"]["agg"], n)
         print(f"strong n={n}: speedup {s[0]:.2f} [{s[1]:.2f}, {s[2]:.2f}]  efficiency {e[0]:.2f} [{e[1]:.2f}, {e[2]:.2f}]")
-for n, cfg in ((2, "w2"), (4, "s4")):
+for n, cfg in ((2, "w2"), (4, "w4")):
     if cfg in rows and "w1" in rows:
         w = ratio(rows[cfg]["per"], rows["w1"]["per"])
         print(f"weak n={n}: efficiency {w[0]:.2f} [{w[1]:.2f}, {w[2]:.2f}]")

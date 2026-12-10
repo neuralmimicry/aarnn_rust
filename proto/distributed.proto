@@ -485,6 +485,10 @@ message HeartbeatResponse {
   // (another node, the FPAA pool). Absent or empty: the worker's own depth
   // controller decides, as before.
   repeated string aarnn_depth_hold_networks = 5;
+  // The capacity policy acts: hold every network's depth except those in
+  // aarnn_depth_permit_networks. False: only the networks listed above.
+  bool aarnn_depth_hold_all = 6;
+  repeated string aarnn_depth_permit_networks = 7;
 }
 
 message NetworkPeerList {

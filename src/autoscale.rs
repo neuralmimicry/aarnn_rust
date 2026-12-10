@@ -790,10 +790,17 @@ impl CapacityPolicy {
                 self.hold.insert(net.id.clone());
                 continue;
             }
-            let over_by = format!(
-                "step compute {:.1} ms > target {:.1} ms (depth {}/{})",
-                net.compute_ms, config.target_step_ms, net.current_depth, net.desired_depth
-            );
+            let over_by = if net.compute_ms > config.target_step_ms {
+                format!(
+                    "step compute {:.1} ms > target {:.1} ms (depth {}/{})",
+                    net.compute_ms, config.target_step_ms, net.current_depth, net.desired_depth
+                )
+            } else {
+                format!(
+                    "depth {}/{} lowered by its worker (step compute {:.1} ms, target {:.1} ms)",
+                    net.current_depth, net.desired_depth, net.compute_ms, config.target_step_ms
+                )
+            };
             let owner = net.owners.first().cloned().unwrap_or_default();
             let owner_view = nodes.iter().find(|node| node.id == owner);
             let co_resident: Vec<&NetworkView> = owner_view

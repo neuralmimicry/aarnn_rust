@@ -12,4 +12,10 @@ nodes = {node["node"] for node in st.get("nodes", [])}
 want_nodes = set(sys.argv[2:])
 missing = [n for n in spec if n not in loaded]
 print(f"loaded {len(spec) - len(missing)}/{len(spec)} nodes {sorted(nodes)}", file=sys.stderr)
-sys.exit(0 if not missing and want_nodes <= nodes else 1)
+# READY_MIN_PER_NODE=k: also wait until every wanted node runs k networks,
+# so a measurement starts from an even placement.
+import os
+k = int(os.environ.get("READY_MIN_PER_NODE", "0") or 0)
+per_node = {node["node"]: len(node.get("networks", [])) for node in st.get("nodes", [])}
+short = [n for n in want_nodes if per_node.get(n, 0) < k]
+sys.exit(0 if not missing and want_nodes <= nodes and not short else 1)
