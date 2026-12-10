@@ -28,6 +28,8 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use aarnn_fpaa_orchestrator::working::{self, Use};
+
 use crate::App;
 use crate::events::Event;
 use crate::store::now_unix;
@@ -105,6 +107,17 @@ pub struct DiscoveryConfig {
     pub gail: Option<GailConfig>,
     pub conductor: Option<ConductorConfig>,
     pub hil_max_open: usize,
+    /// Usefulness weights (PROPOSED): which results the bounded state keeps
+    /// when it is full (set from `AMES_USEFULNESS_WEIGHTS`).
+    #[serde(default)]
+    pub weights: crate::usefulness::Weights,
+    /// Results kept in the state at most (`AMES_DISCOVERY_MAX_RESULTS`).
+    #[serde(default = "default_max_results")]
+    pub max_results: usize,
+}
+
+fn default_max_results() -> usize {
+    MAX_RESULTS
 }
 
 impl Default for DiscoveryConfig {
@@ -133,6 +146,8 @@ impl Default for DiscoveryConfig {
             gail: None,
             conductor: None,
             hil_max_open: 3,
+            weights: crate::usefulness::Weights::default(),
+            max_results: MAX_RESULTS,
         }
     }
 }
@@ -217,6 +232,8 @@ impl DiscoveryConfig {
         c.slurm.min_idle = pos("AMES_DISCOVERY_SLURM_MIN_IDLE", 1.0)? as u32;
         c.slurm.bin_dir = var("AMES_DISCOVERY_SLURM_BIN_DIR").map(PathBuf::from);
         c.slurm.ames_bin = c.ames_bin.clone();
+        c.max_results =
+            pos("AMES_DISCOVERY_MAX_RESULTS", MAX_RESULTS as f64)?.clamp(1.0, 1e6) as usize;
         c.require_signals = !matches!(
             var("AMES_DISCOVERY_REQUIRE_SIGNALS").as_deref(),
             Some("0" | "off" | "false")
@@ -314,6 +331,17 @@ pub struct ResultEntry {
     pub source: String,
     pub path: Option<String>,
     pub digest: Digest,
+    /// The run's files were deleted under storage pressure; the digest here
+    /// stays, so the result still ranks and is never run again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pruned: Option<Pruned>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Pruned {
+    pub unix_s: f64,
+    pub bytes: u64,
+    pub files: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -344,6 +372,10 @@ pub struct Promotion {
     pub state: String,
     pub detail: String,
     pub approval: Option<String>,
+    /// The uses the promoted design is working for (`functional`,
+    /// `biological`): the gate it passed.
+    #[serde(default)]
+    pub working_for: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -457,7 +489,51 @@ impl State {
         });
     }
 
-    fn trim(&mut self) {
+    /// Bounds the state. Results beyond `max_results` go least useful
+    /// first; a result with a working design, or a promoted one, is kept
+    /// (its run files are left on disk: only storage pressure deletes them).
+    fn trim(&mut self, max_results: usize, w: &crate::usefulness::Weights) {
+        if self.results.len() > max_results {
+            let promoted: BTreeSet<String> = self
+                .promotions
+                .iter()
+                .map(|p| p.result_id.clone())
+                .collect();
+            let mut scored: Vec<(bool, f64, f64, String)> = self
+                .results
+                .iter()
+                .map(|r| {
+                    let rows: Vec<crate::usefulness::Row> = r
+                        .digest
+                        .candidates
+                        .iter()
+                        .map(|c| crate::usefulness::design_row(r, c, false, w))
+                        .collect();
+                    let keep = promoted.contains(&r.id) || rows.iter().any(|x| x.working());
+                    let best = rows.iter().map(|x| x.usefulness.score).fold(0.0, f64::max);
+                    (keep, best, r.ingested_unix_s, r.id.clone())
+                })
+                .filter(|x| !x.0)
+                .collect();
+            scored.sort_by(|a, b| {
+                a.1.total_cmp(&b.1)
+                    .then(a.2.total_cmp(&b.2))
+                    .then(a.3.cmp(&b.3))
+            });
+            let excess = self.results.len() - max_results;
+            let drop: BTreeSet<String> = scored.into_iter().take(excess).map(|x| x.3).collect();
+            if !drop.is_empty() {
+                self.results.retain(|r| !drop.contains(&r.id));
+                let n = drop.len();
+                self.decide(
+                    "trim",
+                    None,
+                    None,
+                    format!("dropped the {n} least useful non-working result(s) from the state (cap {max_results})"),
+                    vec!["their run files stay on disk until storage pressure; working and promoted results are always kept".into()],
+                );
+            }
+        }
         if self.tasks.len() > MAX_TASKS {
             let excess = self.tasks.len() - MAX_TASKS;
             let mut dropped = 0;
@@ -469,9 +545,6 @@ impl State {
                     true
                 }
             });
-        }
-        if self.results.len() > MAX_RESULTS {
-            self.results.drain(..self.results.len() - MAX_RESULTS);
         }
         if self.promotions.len() > MAX_PROMOTIONS {
             self.promotions
@@ -925,7 +998,7 @@ impl Discovery {
         }
         let bytes = {
             let mut s = lock(&self.state);
-            s.trim();
+            s.trim(self.cfg.max_results, &self.cfg.weights);
             serde_json::to_vec(&*s).map_err(std::io::Error::other)?
         };
         if let Some(dir) = path.parent() {
@@ -1107,6 +1180,7 @@ fn ingest(
         source: source.into(),
         path,
         digest: dg,
+        pruned: None,
     });
     s.decide(
         "result",
@@ -1123,7 +1197,10 @@ fn ingest(
         let improved = before
             .as_ref()
             .is_none_or(|b| b.candidate.name != best.candidate.name);
-        if improved && best.verdict.passes_functional() {
+        // Only a working design is promoted: the functional verdict on every
+        // held-out instance and no design-rule violation.
+        let ev = crate::usefulness::design_evidence(&best.candidate);
+        if improved && working::design_working(&ev, Use::Functional) {
             promote(
                 app,
                 &mut s,
@@ -1291,6 +1368,10 @@ fn promote(
         state: state.into(),
         detail,
         approval,
+        working_for: working::design_uses(&crate::usefulness::design_evidence(&best.candidate))
+            .into_iter()
+            .map(|u| u.name().to_string())
+            .collect(),
     });
 }
 
@@ -1979,11 +2060,55 @@ pub fn decide_approval(
 
 // ---------------------------------------------------------------- views
 
+/// The gate `/discovery/best` applies, in words.
+pub const BEST_GATE: &str = "Only working circuits: a kernel design needs the verdict its use needs (functional, or biological for a biomimetic use) on every held-out instance and no design-rule violation; a hardware entry needs the provenance-log acceptance (healthy, within tolerance, reward beating the bar plus margin) on a physical FPAA. Nodes recheck every entry from the counts and evidence given here.";
+
+/// The fields a node needs to recheck a design itself.
+fn design_entry(
+    k: &str,
+    catalogue: Option<Vec<String>>,
+    c: &str,
+    dev: &str,
+    best: &Ranked,
+    w: &crate::usefulness::Weights,
+) -> Value {
+    let ev = crate::usefulness::design_evidence(&best.candidate);
+    let axes = crate::usefulness::design_axes(&best.candidate, ev.hardware_validated);
+    json!({
+        "kernel": k,
+        "catalogue": catalogue,
+        "context": c,
+        "device": dev,
+        "substrate": "simulated",
+        "status": "SIMULATED",
+        "hardware_validated": ev.hardware_validated,
+        "candidate": best.candidate.name,
+        "description": best.candidate.description,
+        "verdict": best.verdict,
+        "verdict_label": best.verdict_label,
+        "devices": best.candidate.devices,
+        "functional_pass": best.candidate.functional_pass,
+        "biological_pass": best.candidate.biological_pass,
+        "violations": best.candidate.violations,
+        "functional": format!("{}/{}", best.candidate.functional_pass, best.candidate.devices),
+        "biological": format!("{}/{}", best.candidate.biological_pass, best.candidate.devices),
+        "worst_ratio": best.candidate.worst_ratio_max,
+        "per_chip": best.candidate.per_chip,
+        "result_id": best.result_id,
+        "working_for": working::design_uses(&ev).into_iter().map(Use::name).collect::<Vec<_>>(),
+        "usefulness": crate::usefulness::score(&axes, w),
+    })
+}
+
 /// The best-known design per kernel, context and device (simulated), and
 /// the best hardware rhythm circuit per orchestrator context (measured):
-/// what node orchestrators pull.
-pub fn best_known(app: &App) -> Value {
+/// what node orchestrators pull. By default only circuits working for `u`
+/// are returned (the best-ranked working candidate of each group; a group
+/// with none is withheld); `include_all` returns the best-ranked candidate
+/// whatever its verdict, for AMES-internal views.
+pub fn best_known(app: &App, u: Use, include_all: bool) -> Value {
     let d = &app.discovery;
+    let w = &d.cfg.weights;
     let s = lock(&d.state);
     let mut keys: BTreeSet<(String, String, String)> = BTreeSet::new();
     for r in &s.results {
@@ -1993,34 +2118,49 @@ pub fn best_known(app: &App) -> Value {
             r.device_profile.clone(),
         ));
     }
-    let kernels: Vec<Value> = keys
-        .into_iter()
-        .filter_map(|(k, c, dev)| {
-            let best = s.ranked(&k, &c, &dev).into_iter().next()?;
-            let spec = d.registry.kernel(&k);
-            Some(json!({
-                "kernel": k,
-                "catalogue": spec.map(|x| x.catalogue.clone()),
-                "context": c,
-                "device": dev,
-                "substrate": "simulated",
-                "candidate": best.candidate.name,
-                "description": best.candidate.description,
-                "verdict": best.verdict,
-                "verdict_label": best.verdict_label,
-                "functional": format!("{}/{}", best.candidate.functional_pass, best.candidate.devices),
-                "biological": format!("{}/{}", best.candidate.biological_pass, best.candidate.devices),
-                "worst_ratio": best.candidate.worst_ratio_max,
-                "per_chip": best.candidate.per_chip,
-                "result_id": best.result_id,
-            }))
-        })
-        .collect();
+    let mut withheld: Vec<Value> = Vec::new();
+    let mut kernels: Vec<Value> = Vec::new();
+    for (k, c, dev) in keys {
+        let ranked = s.ranked(&k, &c, &dev);
+        let catalogue = d.registry.kernel(&k).map(|x| x.catalogue.clone());
+        let pick = if include_all {
+            ranked.first()
+        } else {
+            ranked.iter().find(|r| {
+                working::design_working(&crate::usefulness::design_evidence(&r.candidate), u)
+            })
+        };
+        match pick {
+            Some(best) => kernels.push(design_entry(&k, catalogue, &c, &dev, best, w)),
+            None => {
+                if let Some(top) = ranked.first() {
+                    withheld.push(json!({
+                        "kernel": k, "context": c, "device": dev,
+                        "candidates": ranked.len(),
+                        "best_ranked": top.candidate.name,
+                        "why": working::design_refusals(&crate::usefulness::design_evidence(&top.candidate), u),
+                    }));
+                }
+            }
+        }
+    }
     drop(s);
+    // Hardware entries are for physical FPAAs: the hardware form of the use.
+    let hw_use = if u.biological() {
+        Use::HardwareBiological
+    } else {
+        Use::Hardware
+    };
     let mut rhythm: BTreeMap<String, (f64, Value)> = BTreeMap::new();
+    let mut hw_withheld = 0usize;
     for e in app.store.all() {
         let r = &e.record;
         if r.substrate != aarnn_fpaa_orchestrator::circuit::Substrate::FpaaHardware {
+            continue;
+        }
+        let ok = working::record_working(r, hw_use);
+        if !ok && !include_all {
+            hw_withheld += 1;
             continue;
         }
         let key = r.aarnn.context.clone();
@@ -2036,6 +2176,9 @@ pub fn best_known(app: &App) -> Value {
                         "kernel": r.aarnn.kernel, "context": key, "substrate": "fpaa_hardware",
                         "circuit": e.id, "reward": r.evidence.reward, "measured_hz": r.behaviour.measured_hz,
                         "board": r.fpaa.board_id, "node_id": r.origin.as_ref().and_then(|o| o.node_id.clone()),
+                        "hardware_validated": ok,
+                        "working_for": working::record_uses(r).into_iter().map(Use::name).collect::<Vec<_>>(),
+                        "evidence": working::RecordEvidence::to_json(r),
                     }),
                 ),
             );
@@ -2043,14 +2186,21 @@ pub fn best_known(app: &App) -> Value {
     }
     json!({
         "generated_unix_s": now_unix(),
+        "use": u.name(),
+        "include": if include_all { "all" } else { "working" },
+        "gate": if include_all { "none: AMES-internal view, NOT for deployment (include=all)" } else { BEST_GATE },
         "kernels": kernels,
         "hardware": rhythm.into_values().map(|(_, v)| v).collect::<Vec<_>>(),
+        "withheld": withheld,
+        "hardware_withheld": hw_withheld,
         "note": "Kernel designs are SIMULATED results of the AMES harnesses; only `hardware` entries were measured on a chip. A functional-only design is never biological mimicry.",
     })
 }
 
-/// Fronts per kernel, context and device.
-pub fn fronts(app: &App) -> Value {
+/// Fronts per kernel, context and device. By default only candidates
+/// working for some use are listed (`include_all` lists every candidate
+/// for the AMES research views); counts always cover everything.
+pub fn fronts(app: &App, include_all: bool) -> Value {
     let d = &app.discovery;
     let s = lock(&d.state);
     let mut groups: BTreeMap<(String, String, String), usize> = BTreeMap::new();
@@ -2067,16 +2217,95 @@ pub fn fronts(app: &App) -> Value {
         .into_iter()
         .map(|((k, c, dev), n)| {
             let ranked = s.ranked(&k, &c, &dev);
+            let total = ranked.len();
+            let biological = ranked
+                .iter()
+                .filter(|r| r.verdict == Verdict::Biological)
+                .count();
+            let functional_only = ranked
+                .iter()
+                .filter(|r| r.verdict == Verdict::FunctionalOnly)
+                .count();
+            let shown: Vec<Value> = ranked
+                .into_iter()
+                .filter_map(|r| {
+                    let uses =
+                        working::design_uses(&crate::usefulness::design_evidence(&r.candidate));
+                    if uses.is_empty() && !include_all {
+                        return None;
+                    }
+                    let mut v = json!(r);
+                    v["working_for"] = json!(uses.into_iter().map(Use::name).collect::<Vec<_>>());
+                    Some(v)
+                })
+                .take(24)
+                .collect();
             json!({
                 "kernel": k, "context": c, "device": dev, "results": n,
-                "candidates": ranked.len(),
-                "biological": ranked.iter().filter(|r| r.verdict == Verdict::Biological).count(),
-                "functional_only": ranked.iter().filter(|r| r.verdict == Verdict::FunctionalOnly).count(),
-                "ranked": ranked.into_iter().take(24).collect::<Vec<_>>(),
+                "candidates": total,
+                "biological": biological,
+                "functional_only": functional_only,
+                "ranked": shown,
             })
         })
         .collect();
-    json!({"groups": list, "objectives": ["worst metric-to-threshold ratio (lower)", "instances per chip (higher)", "host reads and writes per step (lower)"], "rule": "functional-first: a candidate failing the functional verdict ranks after every one that passes; biological and functional fronts are kept apart"})
+    json!({"groups": list, "include": if include_all { "all" } else { "working" }, "objectives": ["worst metric-to-threshold ratio (lower)", "instances per chip (higher)", "host reads and writes per step (lower)"], "rule": "functional-first: a candidate failing the functional verdict ranks after every one that passes; biological and functional fronts are kept apart"})
+}
+
+/// What a storage pass needs from the discovery state (cloned under the
+/// lock, so the pass itself never holds it).
+pub fn storage_view(
+    app: &App,
+) -> (
+    Vec<ResultEntry>,
+    BTreeSet<String>,
+    BTreeMap<String, String>,
+    Vec<Promotion>,
+) {
+    let s = lock(&app.discovery.state);
+    let open = s
+        .tasks
+        .iter()
+        .filter(|t| t.state.open())
+        .map(|t| t.id.clone())
+        .collect();
+    let kernels = s
+        .tasks
+        .iter()
+        .map(|t| (t.id.clone(), t.kernel.clone()))
+        .collect();
+    (s.results.clone(), open, kernels, s.promotions.clone())
+}
+
+/// Marks results whose run files a storage pass deleted. Their digests
+/// stay, so they still rank and are never run again.
+pub fn mark_pruned(app: &App, pruned: &[(String, u64, u64)]) {
+    if pruned.is_empty() {
+        return;
+    }
+    let now = now_unix();
+    {
+        let mut s = lock(&app.discovery.state);
+        for (id, bytes, files) in pruned {
+            if let Some(r) = s.results.iter_mut().find(|r| &r.id == id) {
+                let prev = r.pruned.take();
+                r.pruned = Some(Pruned {
+                    unix_s: now,
+                    bytes: prev.as_ref().map_or(0, |p| p.bytes) + bytes,
+                    files: prev.as_ref().map_or(0, |p| p.files) + files,
+                });
+            }
+        }
+        let n = pruned.len();
+        s.decide(
+            "storage_prune",
+            None,
+            None,
+            format!("storage pressure: run files of {n} result(s) deleted, least useful first"),
+            vec!["digests kept: the results still rank and are not run again".into()],
+        );
+    }
+    app.discovery.touch();
 }
 
 pub fn overview(app: &App) -> Value {
@@ -2262,6 +2491,7 @@ mod tests {
             source: "test".into(),
             path: None,
             digest: dg,
+            pruned: None,
         });
     }
 

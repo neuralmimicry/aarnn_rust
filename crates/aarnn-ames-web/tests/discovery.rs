@@ -175,8 +175,9 @@ async fn the_loop_queues_runs_ranks_promotes_and_asks_for_approval() {
     );
     assert_eq!(a["conductor"]["state"], "off", "no Conductor configured");
 
-    // Ranking: the failing candidate never outranks the passing one.
-    let (_, fr) = call(&r, "GET", "/api/ames/v1/discovery/fronts", None).await;
+    // Ranking: the failing candidate never outranks the passing one (the
+    // research view lists every candidate).
+    let (_, fr) = call(&r, "GET", "/api/ames/v1/discovery/fronts?include=all", None).await;
     let g = fr["groups"]
         .as_array()
         .unwrap()
@@ -186,6 +187,25 @@ async fn the_loop_queues_runs_ranks_promotes_and_asks_for_approval() {
     assert_eq!(g["ranked"][0]["candidate"]["name"], "good");
     assert_eq!(g["ranked"][0]["verdict"], "biological");
     assert_eq!(g["ranked"][1]["verdict"], "fails");
+    // By default only working candidates leave AMES.
+    let (_, fr) = call(&r, "GET", "/api/ames/v1/discovery/fronts", None).await;
+    let g = fr["groups"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|g| g["kernel"] == "stp" && g["device"] == "pika-measured")
+        .unwrap();
+    let shown = g["ranked"].as_array().unwrap();
+    assert_eq!(shown.len(), 1, "{shown:#?}");
+    assert_eq!(shown[0]["candidate"]["name"], "good");
+    assert_eq!(shown[0]["working_for"], json!(["functional", "biological"]));
+    // Every promotion is of a working design.
+    let promos = ov["promotions"].as_array().unwrap();
+    assert!(!promos.is_empty());
+    assert!(
+        promos.iter().all(|p| p["candidate"] == "good"
+            && p["working_for"].as_array().is_some_and(|w| !w.is_empty()))
+    );
 
     // Published best-known registry: simulated, labelled so.
     let (_, best) = call(&r, "GET", "/api/ames/v1/discovery/best", None).await;
@@ -197,6 +217,13 @@ async fn the_loop_queues_runs_ranks_promotes_and_asks_for_approval() {
         .unwrap();
     assert_eq!(k["substrate"], "simulated");
     assert_eq!(k["candidate"], "good");
+    // A node rechecks every entry from the counts before using it.
+    let checked = aarnn_fpaa_orchestrator::working::accept_best_known(
+        &best,
+        aarnn_fpaa_orchestrator::working::Use::Functional,
+    );
+    assert!(checked.refused.is_empty(), "{:?}", checked.refused);
+    assert!(checked.kernels.iter().any(|k| k["kernel"] == "stp"));
 
     // Approval needs ames:control; auth-off mode never has it.
     let id = a["id"].as_str().unwrap();

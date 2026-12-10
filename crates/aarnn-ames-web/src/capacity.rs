@@ -18,6 +18,7 @@ use std::sync::Arc;
 
 use aarnn_fpaa_orchestrator::catalogue::{Catalogue, KernelStatus, Substrate as KernelSubstrate};
 use aarnn_fpaa_orchestrator::circuit::Substrate;
+use aarnn_fpaa_orchestrator::working::{self, Use};
 use serde::Serialize;
 use serde_json::{Value, json};
 
@@ -392,9 +393,11 @@ pub fn compute(
             })
             .expect("group has members");
         for e in members {
+            // Only a working circuit is recommended in place of another.
             if e.id != in_use.id
                 && e.record.evidence.reward
                     > in_use.record.evidence.reward + in_use.record.evidence.margin
+                && working::record_working(&e.record, Use::Functional)
             {
                 alternatives.push(json!({
                     "circuit": e.id,
@@ -416,7 +419,8 @@ pub fn compute(
         let improvement = refv.map(|r| e.record.evidence.reward - r);
         let spice_ok = e.record.spice_check.as_ref().is_some_and(|c| c.ok);
         let stable = improvement.is_some_and(|i| i >= e.record.evidence.margin);
-        if stable && spice_ok {
+        // A dedicated PCB is a physical deployment: hardware-validated only.
+        if stable && spice_ok && working::record_working(&e.record, Use::Hardware) {
             pcb_candidates.push(json!({
                 "circuit": e.id,
                 "context": ctx,

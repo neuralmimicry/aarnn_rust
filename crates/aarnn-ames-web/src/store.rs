@@ -313,6 +313,11 @@ impl Store {
             .collect()
     }
 
+    /// Drops a record whose file storage pruning deleted.
+    pub fn forget(&self, id: &str) -> Option<Arc<CircuitEntry>> {
+        self.circuits.write().expect("store lock").remove(id)
+    }
+
     pub fn len(&self) -> usize {
         self.circuits.read().expect("store lock").len()
     }

@@ -71,9 +71,9 @@ Now:
 
    When the gate is closed, the reason is logged once, as a decision.
 6. **Yield.** If another user's Slurm job has been pending for `AMES_DISCOVERY_SLURM_YIELD_S` (60 s), it cancels its own jobs and queues them again, without counting an attempt.
-7. **Promote.** A result that changes the best candidate for its (kernel, context, device) becomes a promotion, provided the candidate passes the functional verdict.
+7. **Promote.** A result that changes the best candidate for its (kernel, context, device) becomes a promotion, provided the candidate is working: the functional verdict on every held-out instance and no design-rule violation (`working::design_working`, see [hub-retention-and-ranking.md](hub-retention-and-ranking.md)). The promotion records the uses it is working for.
 8. **Adviser and Conductor.** These start in the background when they are due, and the tick never waits for them.
-9. **Persist.** It writes `<state dir>/discovery.json` atomically when anything changed. Tasks, results, decisions (the last 1000), promotions, approvals, proposals and adviser notes are each capped.
+9. **Persist.** It writes `<state dir>/discovery.json` atomically when anything changed. Tasks, results, decisions (the last 1000), promotions, approvals, proposals and adviser notes are each capped. Results beyond `AMES_DISCOVERY_MAX_RESULTS` (2000) leave the state least useful first; working and promoted results always stay, and run files are only ever deleted by storage pruning ([hub-retention-and-ranking.md](hub-retention-and-ranking.md)).
 
 The searches are the existing AMES kernel harnesses (`ames --device <model> kernel <harness> --out D --seed S --threads N --device-seeds K <params>`). Each run now also writes `digest.json` (`ames.kernel-digest/1`): every candidate's two verdict counts over the held-out device instances, the worst metric-to-threshold ratio, instances per chip, host I/O per step and notes. The digest is always marked `SIMULATED`.
 
@@ -132,9 +132,10 @@ To decide: `POST /api/ames/v1/discovery/approvals/{id}` with `{"decision": "appr
 ## 5. Records and the best-known registry
 
 - Kernel designs from discovery are **simulated** results and are always labelled so. A provenance record is `fpaa_hardware` only when it was measured on a chip; this is the record push of section 1.
-- `GET /api/ames/v1/discovery/best` is what node orchestrators pull. It returns:
-  - `kernels`: the best simulated design for each kernel, context and device, with its verdict label, worst ratio and instances per chip;
-  - `hardware`: the best measured rhythm circuit for each orchestrator context (highest reward), with its board and origin node.
+- `GET /api/ames/v1/discovery/best` is what node orchestrators pull. It returns only working circuits for the use asked (`use=functional` by default; `biological`, `hardware`, `hardware_biological`):
+  - `kernels`: the best-ranked working simulated design for each kernel, context and device, with its verdict label, the verdict counts a node rechecks (`devices`, `functional_pass`, `biological_pass`, `violations`), `status`, worst ratio, instances per chip, `working_for` and usefulness (PROPOSED); groups with no working design are listed in `withheld` with the reasons;
+  - `hardware`: the best measured rhythm circuit for each orchestrator context (highest reward) among those passing the provenance-log acceptance on a chip, with its board, origin node and `evidence`.
+- Nodes recheck every entry with `aarnn_fpaa_orchestrator::working::accept_best_known` (or fetch with `fetch_best_known`). `include=all` returns the best-ranked candidate whatever its verdict, for AMES-internal views only.
 
 ## 6. Calibration
 
@@ -248,8 +249,8 @@ AMES reads the fleet's heartbeats and demand reports in-process, through the hub
 ## Endpoints
 
 - `GET /api/ames/v1/discovery` returns the mode, configuration, gates, priorities, queue, running and finished tasks, decisions, promotions, approvals, proposals and adviser notes.
-- `GET /api/ames/v1/discovery/fronts` returns the ranked candidates for each kernel, context and device.
-- `GET /api/ames/v1/discovery/best` returns the best-known registry.
+- `GET /api/ames/v1/discovery/fronts` returns the ranked working candidates for each kernel, context and device (`include=all` for every candidate).
+- `GET /api/ames/v1/discovery/best` returns the best-known registry: working circuits only (`use=`, `include=all`).
 - `GET /api/ames/v1/discovery/calibration` returns measured over predicted, and drift.
 - `GET /api/ames/v1/discovery/registry` returns the kernel registry in use.
 - `POST /api/ames/v1/discovery/approvals/{id}` records approve or reject, and needs `ames:control`.

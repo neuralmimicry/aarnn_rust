@@ -5,8 +5,9 @@
 //! Live events pushed to the UI over server-sent events: `circuit` (a new or
 //! changed record), `experiment` (a new or changed result file), `job` (a
 //! waveform or PCB job changed state), `fleet` (a board heartbeat or a
-//! node demand report) and `discovery` (the discovery loop queued, ran,
-//! ranked or promoted something).
+//! node demand report), `discovery` (the discovery loop queued, ran,
+//! ranked or promoted something) and `storage` (a storage pass ran or
+//! pruned under pressure).
 
 use serde_json::{Value, json};
 
@@ -45,6 +46,19 @@ impl Event {
         Self {
             name: "fleet",
             data: json!({"kind": kind, "id": id, "host": host}),
+        }
+    }
+
+    pub fn storage(kind: &str, data: Value) -> Self {
+        let mut d = json!({"kind": kind});
+        if let Value::Object(map) = data {
+            for (k, v) in map {
+                d[k] = v;
+            }
+        }
+        Self {
+            name: "storage",
+            data: d,
         }
     }
 

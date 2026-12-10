@@ -16,6 +16,7 @@ Related documents:
 - [kernel-gap-junction-field.md](kernel-gap-junction-field.md): the engine's gap-junction coupling and volume-transmission field on the AN231E04, how far they depart from ohmic reciprocal junctions and a cleared field, and where the host is their honest home, with results (SIMULATED).
 - [kernel-triplet-scaling-dale.md](kernel-triplet-scaling-dale.md): the engine's triplet metaplastic gain, pair STDP, row-sum scaling and Dale blend on the AN231E04, how far they depart from the triplet rule, synaptic scaling and Dale's principle, and where the host is their honest home, with results (SIMULATED).
 - [autonomous-discovery.md](autonomous-discovery.md): how AMES picks, runs, ranks and promotes kernel circuit searches on its own, with the infrastructure it draws on (pool demand, Slurm, Prometheus, Gail, Conductor), the safety rules and the rollout.
+- [hub-retention-and-ranking.md](hub-retention-and-ranking.md): the AMES hub gives the rest of the infrastructure only working circuits (the gate per use, on every consumer path, rechecked by consumers); it accounts for the storage circuit permutations and logs take and prunes the least useful only under tight pressure; and it orders the circuit table by a usefulness score (PROPOSED) spread across kernels and circuit types.
 - [kernel-soma.md](kernel-soma.md): the engine's Izhikevich soma with its adaptive threshold on the AN231E04, how far it departs from a conductance-based neuron (Pospischil et al. 2008), and that model on chips, with results (SIMULATED).
 
 ## Pipeline
