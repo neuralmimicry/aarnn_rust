@@ -692,6 +692,7 @@ fn profile_name(p: DeviceProfile) -> &'static str {
     match p {
         DeviceProfile::Datasheet => "datasheet",
         DeviceProfile::PikaMeasured => "pika-measured",
+        DeviceProfile::RaspSubthreshold => "rasp-subthreshold",
     }
 }
 
