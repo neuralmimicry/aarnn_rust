@@ -564,6 +564,37 @@ async fn ingest_validates_and_stores_atomically() {
     assert_eq!(v["duplicate"], true);
     // The index tail does not report it twice.
     assert!(e.app.store.tail_index().is_empty());
+    // The same event under its global id (a node pushing a record that was
+    // backfilled by hand under its legacy id) is stored once.
+    let mut typed: aarnn_fpaa_orchestrator::circuit::CircuitRecord =
+        serde_json::from_value(rec.clone()).unwrap();
+    aarnn_fpaa_orchestrator::circuit::assign_global_id(&mut typed, Some("qc01_mpi0"), None);
+    assert_ne!(typed.id, "osc-c9-cab1-0000000000000001");
+    let (s, v) = post_json(
+        &e.router,
+        "/api/ames/v1/circuits",
+        &serde_json::to_value(&typed).unwrap(),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["duplicate"], true);
+    assert_eq!(v["id"], "osc-c9-cab1-0000000000000001");
+    // The same configuration logged by another node is another event.
+    let mut other = rec.clone();
+    other["logged_unix_s"] = json!(1_900_000_100.0);
+    let mut other: aarnn_fpaa_orchestrator::circuit::CircuitRecord =
+        serde_json::from_value(other).unwrap();
+    aarnn_fpaa_orchestrator::circuit::assign_global_id(&mut other, Some("qc04_mpi0"), None);
+    let (s, v) = post_json(
+        &e.router,
+        "/api/ames/v1/circuits",
+        &serde_json::to_value(&other).unwrap(),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{v}");
+    assert_eq!(v["id"], json!(other.id));
+    let (_, got) = get(&e.router, &format!("/api/ames/v1/circuits/{}", other.id)).await;
+    assert_eq!(got["origin"]["node_id"], "qc04_mpi0");
     // Refusals.
     let mut bad = rec.clone();
     bad["schema"] = json!(2);

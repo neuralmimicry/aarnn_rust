@@ -180,6 +180,105 @@ pub struct CircuitRecord {
     pub evidence: Evidence,
     pub spice: Option<SpiceCircuit>,
     pub spice_check: Option<SpiceCheck>,
+    /// Who logged the record, and the configuration id the orchestrator
+    /// gave it (its decision log names that id). Absent in records from
+    /// before records were pushed to the hub; never serialised when absent,
+    /// so their content hashes do not change.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<RecordOrigin>,
+}
+
+/// Where a record was made.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecordOrigin {
+    /// The AARNN node (`AARNN_FPAA_NODE_ID`, else the distributed runtime's
+    /// node id); `None` for a record logged before nodes named themselves.
+    #[serde(default)]
+    pub node_id: Option<String>,
+    /// The host whose circuit directory held the record.
+    #[serde(default)]
+    pub host: Option<String>,
+    /// The orchestrator's own id for the configuration (board, chip, CAB,
+    /// codes, clocks): the same configuration logged twice, or on two
+    /// nodes, has the same local id and different global ids.
+    pub local_id: String,
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+/// SHA-256 of the record's content without its identity (`id` and
+/// `origin`): two copies of one logged event hash the same whatever ids
+/// they were given, so the hub can store an event once even when it
+/// arrives under a legacy id and again under its global id.
+pub fn body_hash(record: &CircuitRecord) -> String {
+    let mut r = record.clone();
+    r.id = String::new();
+    r.origin = None;
+    sha256_hex(&serde_json::to_vec(&r).unwrap_or_default())
+}
+
+/// Longest node or host prefix kept in a global id.
+const ID_PREFIX_MAX: usize = 32;
+/// Hex digits of the body hash in a global id (48 bits).
+const ID_HASH_HEX: usize = 12;
+/// Longest id the hub accepts.
+pub const ID_MAX: usize = 128;
+
+/// A globally unique record id: `<node or host>-<local id>-<body hash>`.
+///
+/// The node (or, for a legacy record without one, the host) keeps two
+/// nodes that log the same configuration apart; the body hash (which
+/// includes the logging time and the evidence) keeps two events of one
+/// configuration on one node apart; and the same event always gets the
+/// same id, so sending it twice is idempotent. At most [`ID_MAX`]
+/// characters of `[A-Za-z0-9._-]`.
+pub fn global_id(prefix: &str, local_id: &str, body_hash: &str) -> String {
+    let mut prefix = id_safe(prefix);
+    prefix.truncate(ID_PREFIX_MAX);
+    let prefix = prefix.trim_start_matches('.');
+    let prefix = if prefix.is_empty() { "node" } else { prefix };
+    let hash: String = body_hash.chars().take(ID_HASH_HEX).collect();
+    let room = ID_MAX - prefix.len() - hash.len() - 2;
+    let local: String = local_id
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .take(room)
+        .collect();
+    format!("{prefix}-{local}-{hash}")
+}
+
+/// Gives `record` its global id and origin, once: a record that already
+/// has an origin is left as it is. The node names the record when it is
+/// known, else the host.
+pub fn assign_global_id(record: &mut CircuitRecord, node_id: Option<&str>, host: Option<&str>) {
+    if record.origin.is_some() {
+        return;
+    }
+    let node_id = node_id.map(str::trim).filter(|n| !n.is_empty());
+    let host = host.map(str::trim).filter(|h| !h.is_empty());
+    let Some(prefix) = node_id.or(host) else {
+        return;
+    };
+    let local_id = record.id.clone();
+    let hash = body_hash(record);
+    record.id = global_id(prefix, &local_id, &hash);
+    record.origin = Some(RecordOrigin {
+        node_id: node_id.map(str::to_string),
+        host: host.map(str::to_string),
+        local_id,
+    });
 }
 
 fn fnv1a64(bytes: &[u8]) -> u64 {
@@ -876,6 +975,7 @@ impl CircuitLog {
             .open(self.dir.join("index.jsonl"))?;
         let line = serde_json::json!({
             "id": record.id,
+            "node_id": record.origin.as_ref().and_then(|o| o.node_id.clone()),
             "file": format!("{stem}.json"),
             "substrate": record.substrate,
             "logged_unix_s": record.logged_unix_s,
@@ -1080,20 +1180,11 @@ mod tests {
         assert!(check.ok, "{check:?}");
     }
 
-    #[test]
-    fn log_writes_record_netlist_and_index_without_overwriting() {
-        let dir = std::env::temp_dir().join(format!(
-            "aarnn-circuit-log-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        let log = CircuitLog::new(&dir).unwrap();
+    /// A logged record of the test configuration.
+    pub(crate) fn sample_record() -> CircuitRecord {
         let c = cfg();
         let f_cab = c.f_cab_hz.unwrap();
-        let record = CircuitRecord {
+        CircuitRecord {
             schema: SCHEMA,
             id: config_id(0, 1, &c),
             substrate: Substrate::FpaaSimulated,
@@ -1136,7 +1227,22 @@ mod tests {
             },
             spice: oscillator_circuit(&c, f_cab, "t"),
             spice_check: None,
-        };
+            origin: None,
+        }
+    }
+
+    #[test]
+    fn log_writes_record_netlist_and_index_without_overwriting() {
+        let dir = std::env::temp_dir().join(format!(
+            "aarnn-circuit-log-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let log = CircuitLog::new(&dir).unwrap();
+        let record = sample_record();
         let first = log.write(&record).unwrap();
         let second = log.write(&record).unwrap();
         assert_ne!(first, second);
@@ -1146,5 +1252,72 @@ mod tests {
         let index = std::fs::read_to_string(dir.join("index.jsonl")).unwrap();
         assert_eq!(index.lines().count(), 2);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn global_ids_are_unique_per_node_and_event_and_stable_per_event() {
+        let r = sample_record();
+        let local = r.id.clone();
+        let mut a = r.clone();
+        assign_global_id(&mut a, Some("qc01_mpi0"), Some("qc01"));
+        let mut b = r.clone();
+        assign_global_id(&mut b, Some("qc04_mpi0"), Some("qc04"));
+        assert_ne!(a.id, b.id, "two nodes, one configuration");
+        let mut later = r.clone();
+        later.logged_unix_s = 1.0;
+        assign_global_id(&mut later, Some("qc01_mpi0"), Some("qc01"));
+        assert_ne!(a.id, later.id, "one node, two events of one configuration");
+        let mut again = r.clone();
+        assign_global_id(&mut again, Some("qc01_mpi0"), Some("qc01"));
+        assert_eq!(a.id, again.id, "the same event gets the same id");
+        let origin = a.origin.clone().unwrap();
+        assert_eq!(origin.local_id, local);
+        assert_eq!(origin.node_id.as_deref(), Some("qc01_mpi0"));
+        // Assigned once: a second call keeps the id.
+        let id = a.id.clone();
+        assign_global_id(&mut a, Some("other"), None);
+        assert_eq!(a.id, id);
+        // Legacy records are named by the host.
+        let mut legacy = r.clone();
+        assign_global_id(&mut legacy, None, Some("qc05"));
+        assert!(legacy.id.starts_with("qc05-"), "{}", legacy.id);
+        assert_eq!(legacy.origin.unwrap().node_id, None);
+        // Nothing to name it by: unchanged.
+        let mut anon = r.clone();
+        assign_global_id(&mut anon, None, Some("  "));
+        assert_eq!(anon.id, local);
+        assert!(anon.origin.is_none());
+    }
+
+    #[test]
+    fn global_ids_fit_the_hub_id_rule() {
+        let long = "n".repeat(200);
+        let id = global_id(&format!("..{long}/x y"), &long, &"f".repeat(64));
+        assert!(id.len() <= ID_MAX, "{}", id.len());
+        assert!(!id.starts_with('.'));
+        assert!(
+            id.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-')),
+            "{id}"
+        );
+        assert!(id.ends_with("-ffffffffffff"));
+        assert_eq!(global_id("", "osc", "abc"), "node-osc-abc");
+    }
+
+    #[test]
+    fn body_hash_ignores_identity_only() {
+        let r = sample_record();
+        let mut g = r.clone();
+        assign_global_id(&mut g, Some("qc01_mpi0"), None);
+        assert_ne!(g.id, r.id);
+        assert_eq!(body_hash(&g), body_hash(&r));
+        let mut other = r.clone();
+        other.evidence.reward += 0.5;
+        assert_ne!(body_hash(&other), body_hash(&r));
+        // A record without an origin serialises exactly as before.
+        let v = serde_json::to_value(&r).unwrap();
+        assert!(v.get("origin").is_none());
+        let back: CircuitRecord = serde_json::from_value(v).unwrap();
+        assert_eq!(back, r);
     }
 }
