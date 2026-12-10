@@ -128,10 +128,29 @@
         "path": "the field's clearance FilterBilinear section, one at a time on a spare CAB; the SumInv coupling stages are in no decoded design and cannot be measured",
         "requires": "a primary design that holds a FilterBilinear CAB, programmed by the operator"
       }
+    },
+    {
+      "id": "triplet_scaling_dale_hybrid",
+      "harness": "triplet-scaling-dale",
+      "catalogue": ["triplet_scaling_dale_hybrid"],
+      "description": "triplet metaplastic gain, pair STDP, row-sum scaling and the Dale blend for one excitatory and one inhibitory synapse: the leaky traces as FilterBilinear sections, the supervisory rest on the host; judged against the minimal triplet rule",
+      "params": [
+        {"name": "ltp_gain", "flag": "--ltp-gain", "labels": ["A_ltp"], "default": [0.25], "min": [0.05], "max": [1.0]},
+        {"name": "ltd_gain", "flag": "--ltd-gain", "labels": ["A_ltd"], "default": [0.15], "min": [0.03], "max": [0.8]},
+        {"name": "scaling_strength", "flag": "--scaling-strength", "labels": ["per step"], "default": [0.02], "min": [0.002], "max": [0.12]}
+      ],
+      "contexts": [
+        {"ltp_gain": [0.25]},
+        {"scaling_strength": [0.002]}
+      ],
+      "hil": {
+        "possible": true,
+        "path": "one trace FilterBilinear section at a time on a spare CAB; the gain, weights, scaling and Dale blend stay on the host",
+        "requires": "a primary design that holds a FilterBilinear CAB, programmed by the operator"
+      }
     }
   ],
   "without_harness": {
-    "morphology_transmission": "no AMES harness yet: build one before discovery can search it",
-    "triplet_scaling_dale_hybrid": "no AMES harness yet: build one before discovery can search it"
+    "morphology_transmission": "no AMES harness yet: build one before discovery can search it"
   }
 }

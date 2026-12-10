@@ -35,6 +35,7 @@ pub mod kernel_nmda_gate;
 pub mod kernel_registry;
 pub mod kernel_stp;
 pub mod kernel_synaptic_filter;
+pub mod kernel_triplet;
 pub mod morphology_extractor;
 pub mod optimisation_engine;
 pub mod phenotype_registry;
