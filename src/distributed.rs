@@ -4409,6 +4409,28 @@ fn primary_still_loading(
     }
 }
 
+/// The node a single-target network that no node reports yet must keep: the
+/// node it was given less than `grace` ago, while that node builds it. A busy
+/// worker can take minutes to build a network; placing it again elsewhere in
+/// the meantime starts a second copy and, pass after pass, churns placement.
+/// Empty (any node) once the grace has passed or the node has gone.
+fn single_target_loading_node(
+    primary: Option<&str>,
+    assigned: Option<&(String, std::time::Instant)>,
+    node_capacity_map: &HashMap<String, f32>,
+    now: std::time::Instant,
+    grace: Duration,
+) -> Vec<(String, f32)> {
+    primary
+        .filter(|primary| primary_still_loading(assigned, Some(primary), now, grace))
+        .and_then(|primary| {
+            node_capacity_map
+                .get(primary)
+                .map(|capacity| vec![(primary.to_string(), *capacity)])
+        })
+        .unwrap_or_default()
+}
+
 fn primary_owner_missing_from_network_affinity(
     primary_node: Option<&str>,
     active_network_nodes: &[String],
@@ -12446,6 +12468,14 @@ impl DistributedNode {
                 } else {
                     node_capacities.clone()
                 }
+            } else if affinity_node_capacities.is_empty() {
+                single_target_loading_node(
+                    existing_primary_nodes.get(net_id).map(String::as_str),
+                    primary_assigned_at.get(net_id),
+                    &node_capacity_map,
+                    primary_now,
+                    primary_load_grace,
+                )
             } else {
                 affinity_node_capacities
             };
@@ -17141,6 +17171,28 @@ mod tests {
             held.deployment.get().is_some() && held.metadata.get().is_some(),
             "the checkpoint was parsed once and its projection kept"
         );
+    }
+
+    /// A single-target network still being built keeps its node for the load
+    /// grace, and is free to go anywhere once the grace passes or the node
+    /// leaves.
+    #[test]
+    fn a_loading_single_target_network_keeps_its_node() {
+        let now = std::time::Instant::now();
+        let grace = Duration::from_secs(600);
+        let nodes: HashMap<String, f32> = [("w1".to_string(), 1.0), ("w2".to_string(), 2.0)].into();
+        let recent = ("w1".to_string(), now - Duration::from_secs(300));
+        assert_eq!(
+            single_target_loading_node(Some("w1"), Some(&recent), &nodes, now, grace),
+            vec![("w1".to_string(), 1.0)]
+        );
+        let old = ("w1".to_string(), now - Duration::from_secs(700));
+        assert!(single_target_loading_node(Some("w1"), Some(&old), &nodes, now, grace).is_empty());
+        let gone: HashMap<String, f32> = [("w2".to_string(), 2.0)].into();
+        assert!(
+            single_target_loading_node(Some("w1"), Some(&recent), &gone, now, grace).is_empty()
+        );
+        assert!(single_target_loading_node(None, None, &nodes, now, grace).is_empty());
     }
 
     /// A network the policy moved is loaded whole on its new node, also

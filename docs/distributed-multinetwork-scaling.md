@@ -223,6 +223,9 @@ about each. Every change is off or behaviour-preserving unless stated.
 | (Round 2) Nothing checked that a moved network started on its new node | a failed load would leave it stopped | after a handoff the orchestrator waits up to `NM_HANDOFF_LAND_TIMEOUT_S` (default 180 s) for the new node to report it (`landed` event), else places it back on the old node from the state it holds |
 | (Round 2) The depth hold came after the policy's sustain window and only for networks it had seen over target | workers lowered depth 9-13 times per network in E2a without any permit | while the policy acts, the heartbeat holds every network's depth except those the policy permitted (`aarnn_depth_hold_all`, `aarnn_depth_permit_networks`); a worker started with `NM_AARNN_DEPTH_HOLD_DEFAULT=1` holds from its first step, before its first heartbeat |
 | (Round 2) Nothing stopped placement during a measurement | networks moved while E3 measured | `NM_PLACEMENT_FREEZE_FILE`: while the file exists, the orchestrator places, moves and reloads nothing and the policy acts on nothing |
+| (Round 2) A network placed on one worker ran on others as well once a slow load finished | the same network stepped on up to three workers | a worker that runs a network placed whole on another node that runs it gets `UnloadNetwork`; after a handoff lands, the old node unloads its paused copy |
+| (Round 2) A single-target network still loading was placed again on each pass | copies on several workers, none on others, placement never settled | a single-target network that no node reports yet keeps its node for the primary load grace (`NM_PRIMARY_LOAD_GRACE_SECS`) |
+| (Round 2) The modelled FPAA pool did not count units in use; a just-released node could be a migration target | one unit served four networks; a drain chose a released node | `free_units` takes the number already offloaded; released nodes are not targets |
 | No safe way to try the policy on a live cluster | | `NM_AUTOSCALE_DRY_RUN=1`: proposals are logged as `proposed_<action>` events; nothing moves and no depth is held |
 
 The probe tool `src/bin/aarnn-multinet-probe.rs` records, compares, injects
@@ -656,7 +659,60 @@ the workers nor held still while measuring. The engine changes are the
   assigned node runs it (unit test), and E3 measures only once every
   network runs on exactly one worker.
 
-ROUND2_E2_PLACEHOLDER
+- **E2a5, target 10 ms, build with all fixes above:** every move landed and
+  none failed.
+  - `scale_out` for `hexapod-2` (25.9 ms); `hexapod-2`, `nao-1` and `nao-2`
+    were handed to the added node (49.3, 25.2 and 25.3 MB in 1.0-2.9 s) and
+    `landed` 50-56 s after their handoffs began.
+  - A second `scale_out`; the same three moved on to node 2 (5.6-8.3 MB,
+    0.2-0.4 s) and `landed` within 7.3-10.3 s.
+  - 6 `migrate`, 6 handoffs, 6 `landed`, 0 `error`, 0 export failures
+    (E2a3: 18, E2a4: 15). `nao-1` and `nao-2` kept their depth (0
+    reductions); depth fell only for the two hexapods after `depth_permit`.
+  - Drain and scale-in were not reached: the load did not drop within the
+    300 s tail.
+  - **The test networks were not single-target.** `hexapod-1` was never
+    moved, but the planner split it over `w1` and the first added node
+    (480 + 308 neurons). The two parts ran at different step counts (50,167
+    and 36,554) and spike forwarding between them timed out at 120 ms, so
+    the sharded mode's parts do not run in lock step. The cause is in the
+    loader: `migrate_legacy_import` turns an individual-only deployment in
+    a network file back into `distributed` + `sharded`, so the `_ind`
+    copies used in E2a4, E2a5 and the first round-2 E3 attempt were
+    sharded networks. The moved networks were single-target only because
+    a move forces it. Single-target placement has to be set in the
+    orchestrator's network spec (`"execution_modes": ["individual"]`,
+    applied after loading); E2a6 and E3 use that.
+
+- **E2a6, target 10 ms, single-target networks set in the spec:** no
+  network was split (0 plans over 2 nodes, against every hot network in
+  E2a5).
+  - `scale_out` for `nao-2` (10.8 ms); `nao-2` (25.2 MB, 0.8 s) and
+    `hexapod-2` (49.3 MB, 3.8 s) handed over and `landed` on the added node
+    after 55 s and 51 s.
+  - A second `scale_out`; both moved on to node 2 (6.5 and 9.7 MB,
+    0.2-0.4 s) and `landed` within 9.3 s and 9.5 s.
+  - 4 `migrate`, 4 handoffs, 4 `landed`, 0 `error`, 0 export failures.
+    At the end each network ran on exactly one node (`w1`: `nao-1`; node 1:
+    `hexapod-1`; node 2: `hexapod-2`, `nao-2`) and kept stepping.
+  - Depth fell only after a permit: `nao-1` (alone on `w1` at 14.6 ms, so
+    no node could help it; 85 reductions), `hexapod-1` and `hexapod-2` (4
+    each). `nao-2` had no permit and kept its depth (0 reductions, 41
+    holds).
+  - One defect showed: `hexapod-1` had not started stepping on `w1` when
+    node 1 joined, so the ordinary planner placed it afresh on node 1. Its
+    never-stepped copy on `w1` (step 0) stayed loaded for about 200 s
+    before it was unloaded. It lost no state and took no compute. The same
+    defect stopped the first single-target E3 attempt: with 8 networks
+    building on two 4-CPU workers, the planner placed each still-loading
+    network again on every pass, and after 15 minutes `hexapod-1` ran on
+    both workers and other networks on neither. Fixed: a single-target
+    network that no node reports yet keeps the node it was given for the
+    primary load grace (`NM_PRIMARY_LOAD_GRACE_SECS`, default 60 s; E3 uses
+    600 s), and goes anywhere once the grace passes or the node leaves (unit
+    test).
+  - Drain and scale-in were not reached in E2a5 or E2a6 (the load stayed
+    near the target); E2a4 showed both.
 
 ROUND2_E3_PLACEHOLDER
 

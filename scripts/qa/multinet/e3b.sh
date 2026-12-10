@@ -15,7 +15,7 @@ ORCH=${IPS[$H]}:51051
 log() { echo "{\"t\": $(date +%s%3N), \"event\": \"$1\"}" | tee -a "$OUT/events.jsonl"; }
 n=$(echo $WORKERS | wc -w)
 o=$(sbatch --parsable -J mn-orch -w $H -c 2 --mem=3G -t 01:00:00 -o "$OUT/orch.log" \
-    --export=ALL,NM_PLACEMENT_MIN_NODES=$n,NM_PLACEMENT_QUORUM_WAIT_S=600,NM_PLACEMENT_FREEZE_FILE=$OUT/freeze${ORCH_ENV:+,$ORCH_ENV} \
+    --export=ALL,NM_PLACEMENT_MIN_NODES=$n,NM_PLACEMENT_QUORUM_WAIT_S=600,NM_PLACEMENT_FREEZE_FILE=$OUT/freeze,NM_PRIMARY_LOAD_GRACE_SECS=${LOAD_GRACE_S:-600}${ORCH_ENV:+,$ORCH_ENV} \
     run/orch.sh 51051 ${IPS[$H]} 2800 "specs/$SPEC")
 jobs="$o"; ids=""; port=51061
 for spec in $WORKERS; do
