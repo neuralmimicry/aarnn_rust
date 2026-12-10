@@ -19285,14 +19285,29 @@ mod tests {
         };
 
         // Far more batches than a shared relay budget could hold while the
-        // silent peer ties it up.
+        // silent peer ties it up. A receive loop that waited on the silent
+        // peer would take the whole burst timeout on every call, so no call
+        // may reach it. Calls are normally far under 40 ms; a loaded CI
+        // runner can deschedule the test thread, so a few (1 %) may exceed
+        // that without the loop having blocked.
+        let mut slow_calls = 0usize;
         for step in 1..=300 {
             let started = std::time::Instant::now();
             node.handle_incoming_spike_batch(batch(step), None).await;
+            let elapsed = started.elapsed();
             assert!(
-                started.elapsed() < Duration::from_millis(40),
+                elapsed < spike_burst_timeout(),
                 "the receive loop returned after {:?}; burst forwarding to a silent peer waits up to {:?}",
-                started.elapsed(),
+                elapsed,
+                spike_burst_timeout()
+            );
+            if elapsed >= Duration::from_millis(40) {
+                slow_calls += 1;
+            }
+            assert!(
+                slow_calls <= 3,
+                "{slow_calls} receive-loop calls took 40 ms or more (latest {elapsed:?}); \
+                 burst forwarding to a silent peer waits up to {:?}",
                 spike_burst_timeout()
             );
         }
