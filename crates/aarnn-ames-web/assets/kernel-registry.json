@@ -1,0 +1,119 @@
+{
+  "schema": "ames.kernel-registry/1",
+  "note": "Kernel harnesses AMES discovery may run (`ames --device <device> kernel <harness>`), their searchable parameters with biological bounds, the contexts studied so far, and the device models. A new kernel or device plugs in here; crates/aarnn-ames/src/kernel_registry.rs checks the harness list.",
+  "devices": [
+    {
+      "id": "pika-measured",
+      "description": "AN231E04 on the Okika Pi.Ka with the host path measured on crowpi2 (reconfiguration costs, decoded CAMs, measured slow-clock leak)",
+      "status": "measured"
+    },
+    {
+      "id": "datasheet",
+      "description": "AN231E04 datasheet figures",
+      "status": "datasheet"
+    }
+  ],
+  "kernels": [
+    {
+      "id": "synaptic_filter",
+      "harness": "synaptic-filter",
+      "catalogue": ["synaptic_filter"],
+      "description": "AMPA/NMDA/GABA synaptic filter as FilterBilinear branch sections with the NMDA gate and summing sites",
+      "params": [
+        {"name": "tau_ms", "flag": "--tau-ms", "labels": ["AMPA", "NMDA", "GABA"], "default": [5, 100, 10], "min": [1, 50, 5], "max": [20, 300, 50]},
+        {"name": "nmda_sensitivity", "flag": "--nmda-sensitivity", "labels": ["per mV"], "default": [0.04], "min": [0.01], "max": [0.15]}
+      ],
+      "contexts": [
+        {"tau_ms": [5, 100, 10]},
+        {"tau_ms": [5, 300, 10]},
+        {"tau_ms": [20, 300, 50]}
+      ],
+      "hil": {
+        "possible": true,
+        "path": "one FilterBilinear low-pass section at a time on a spare CAB (the section type was measured on the Pi.Ka on 5 Dec 2026, docs/an231/routing.md)",
+        "requires": "a primary design that holds a FilterBilinear CAB, programmed by the operator with the Pi.Ka tooling; the gateway never programs a board"
+      }
+    },
+    {
+      "id": "active_dendrite",
+      "harness": "active-dendrite",
+      "catalogue": ["active_dendrite"],
+      "description": "calcium/plateau active dendritic compartment: a calcium FilterBilinear section with the plateau trigger on the host, in a LUT or at a comparator",
+      "params": [
+        {"name": "tau_ms", "flag": "--tau-ms", "labels": ["calcium", "plateau"], "default": [120, 350], "min": [40, 100], "max": [400, 1200]},
+        {"name": "branching_gain", "flag": "--branching-gain", "labels": ["factor"], "default": [1], "min": [1], "max": [3]}
+      ],
+      "contexts": [
+        {"tau_ms": [120, 350]},
+        {"tau_ms": [400, 1200]}
+      ],
+      "hil": {
+        "possible": true,
+        "path": "the calcium FilterBilinear section on a spare CAB; the plateau trigger stays on the host",
+        "requires": "a primary design that holds a FilterBilinear CAB, programmed by the operator; comparator and LUT layouts are not decoded"
+      }
+    },
+    {
+      "id": "adaptive_threshold",
+      "harness": "adaptive-threshold",
+      "catalogue": ["adaptive_threshold_homeostasis"],
+      "description": "adaptive threshold and rate homeostasis as FilterBilinear sections in cascade or in parallel",
+      "params": [
+        {"name": "tau_ms", "flag": "--tau-ms", "labels": ["threshold", "homeostasis"], "default": [200, 2000], "min": [50, 500], "max": [1000, 10000]}
+      ],
+      "contexts": [
+        {"tau_ms": [200, 2000]},
+        {"tau_ms": [1000, 3500]}
+      ],
+      "hil": {
+        "possible": true,
+        "path": "the threshold and rate FilterBilinear sections, one section on a spare CAB at a time, on prescaled clocks",
+        "requires": "a primary design that holds a FilterBilinear CAB, programmed by the operator"
+      }
+    },
+    {
+      "id": "stp",
+      "harness": "stp",
+      "catalogue": ["short_term_plasticity"],
+      "description": "Tsodyks-Markram short-term plasticity: utilisation and resource sections with the release and jumps on the host",
+      "params": [
+        {"name": "tau_ms", "flag": "--tau-ms", "labels": ["facilitation", "recovery"], "default": [200, 800], "min": [50, 200], "max": [2000, 5000]},
+        {"name": "u", "flag": "--u", "labels": ["baseline utilisation"], "default": [0.2], "min": [0.05], "max": [0.6]}
+      ],
+      "contexts": [
+        {"tau_ms": [200, 800]},
+        {"tau_ms": [200, 3500]}
+      ],
+      "hil": {
+        "possible": true,
+        "path": "the utilisation and resource FilterBilinear sections, one at a time on a spare CAB",
+        "requires": "a primary design that holds a FilterBilinear CAB, programmed by the operator"
+      }
+    },
+    {
+      "id": "nmda_gate",
+      "harness": "nmda-gate",
+      "catalogue": ["synaptic_filter"],
+      "description": "the NMDA voltage (Mg2+ block) gate of the synaptic filter's NMDA branch, judged against the Mg2+ block of real neurons",
+      "params": [
+        {"name": "sensitivity", "flag": "--sensitivity", "labels": ["per mV"], "default": [0.04], "min": [0.01], "max": [0.15]},
+        {"name": "tau_ms", "flag": "--tau-ms", "labels": ["NMDA"], "default": [100], "min": [50], "max": [300]}
+      ],
+      "contexts": [
+        {"sensitivity": [0.04]},
+        {"sensitivity": [0.01]},
+        {"sensitivity": [0.15]},
+        {"tau_ms": [300]}
+      ],
+      "hil": {
+        "possible": false,
+        "blocker": "the gate needs a LUT, multiplier or comparator stage whose layout is not decoded (banks 01/02); only the host form can be measured"
+      }
+    }
+  ],
+  "without_harness": {
+    "gap_junction_field": "no AMES harness yet: build one before discovery can search it",
+    "morphology_transmission": "no AMES harness yet: build one before discovery can search it",
+    "triplet_scaling_dale_hybrid": "no AMES harness yet: build one before discovery can search it"
+  }
+}

@@ -118,7 +118,15 @@
   async function api(path, opts) {
     const headers = Object.assign({ Accept: "application/json" }, (opts && opts.headers) || {});
     if (token) headers.Authorization = "Bearer " + token;
-    const res = await fetch(API + path, { credentials: "same-origin", headers });
+    const init = { credentials: "same-origin", headers };
+    if (opts && opts.method) {
+      init.method = opts.method;
+      if (opts.json !== undefined) {
+        headers["Content-Type"] = "application/json";
+        init.body = JSON.stringify(opts.json);
+      }
+    }
+    const res = await fetch(API + path, init);
     if (res.status === 202) return { pending: true, body: await res.json().catch(() => ({})) };
     const type = res.headers.get("content-type") || "";
     const body = type.includes("json") ? await res.json().catch(() => null) : await res.text();
@@ -175,13 +183,14 @@
     const v = parts[0] || "circuits";
     if (v === "circuits" && parts[1]) return { view: "circuit", id: parts[1], tab: parts[2] || "overview" };
     if (v === "experiments" && parts[1]) return { view: "experiment", name: parts[1] };
-    if (["circuits", "experiments", "fleet", "capacity"].includes(v)) return { view: v };
+    if (["circuits", "experiments", "fleet", "capacity", "discovery"].includes(v)) return { view: v };
     return { view: "circuits" };
   }
 
   const VIEWS = {
     circuits: renderCircuits, circuit: renderCircuit, experiments: renderExperiments,
     experiment: renderExperiment, fleet: renderFleet, capacity: renderCapacity,
+    discovery: renderDiscovery,
   };
 
   // Navigation: a new view. The old content keeps its height while the new
@@ -223,7 +232,7 @@
   // <details>, focus and caret. It waits while the reader is typing,
   // choosing, dragging or selecting text, and runs at most every few seconds
   // per view (a fleet sends an event for every heartbeat and demand report).
-  const MIN_REFRESH_MS = { circuits: 3000, experiments: 3000, fleet: 10000, capacity: 10000 };
+  const MIN_REFRESH_MS = { circuits: 3000, experiments: 3000, fleet: 10000, capacity: 10000, discovery: 10000 };
   const IDLE_BEFORE_REFRESH_MS = 6000;
   const refreshState = { inFlight: false, again: false, last: 0, timer: null, dirty: false, lastHtml: null, activity: 0, pointerDown: false, feed: "" };
 
@@ -1087,6 +1096,116 @@
     live.refresh = true;
   }
 
+  // ---------------------------------------------------------------- discovery
+  function verdictBadge(v, label) {
+    const cls = v === "biological" ? "pass" : v === "functional_only" ? "kind" : "fail";
+    const text = v === "biological" ? "biological" : v === "functional_only" ? "functional only" : String(v || "–");
+    return h("span", { class: "badge " + cls, title: label || "" }, text);
+  }
+  function reasonList(rs) {
+    return rs && rs.length ? h("ul", { class: "obs small" }, rs.map((x) => h("li", {}, x))) : h("span", { class: "muted" }, "–");
+  }
+  function taskTable(rows, caption) {
+    return rows.length ? table([
+      { label: "Task", key: "id" }, { label: "Kernel", key: "kernel" }, { label: "Context", key: "context" },
+      { label: "Device", key: "device" }, { label: "Seed", key: "seed", num: true, digits: 0 },
+      { label: "State", render: (t) => h("span", { class: "badge kind" }, t.state) },
+      { label: "Why", key: "reason" }, { label: "Source", key: "source" },
+      { label: "Job", render: (t) => t.handle ? (t.provider || "") + " " + t.handle : "–" },
+      { label: "Error", render: (t) => t.error || "–" },
+    ], rows, caption) : h("p", { class: "muted" }, "None.");
+  }
+  async function decideApproval(id, decision) {
+    try {
+      await api("/discovery/approvals/" + encodeURIComponent(id), { method: "POST", json: { decision } });
+      refresh(true);
+    } catch (e) {
+      const box = document.getElementById("approval-msg");
+      if (box) fill(box, notice("Not recorded: " + (e instanceof HttpError ? e.status + ": " + e.message : String(e)), "bad"));
+    }
+  }
+  async function renderDiscovery(seq, target) {
+    const [r, f, cal] = await Promise.all([api("/discovery"), api("/discovery/fronts"), api("/discovery/calibration")]);
+    if (seq !== renderSeq) return;
+    setStatus("auth-status", "Access ok", "ok");
+    const d = r.body, fr = f.body, c = cal.body, g = d.gates || {}, cfg = d.config || {};
+    const waiting = d.approvals.filter((a) => a.state === "awaiting_approval");
+    fill(target,
+      h("div", { class: "section-head" }, h("h2", { class: "section-title" }, "Discovery"), h("button", { class: "secondary", type: "button", onclick: () => refresh(true) }, "Refresh")),
+      d.mode === "off" ? notice("Discovery is off (AMES_DISCOVERY=off). Set plan to prioritise and rank without submitting jobs, or run to submit them.", "warn") : null,
+      d.registry_error ? notice("Kernel registry: " + d.registry_error, "bad") : null,
+      h("div", { class: "cards" },
+        card("Mode", d.mode, "provider " + cfg.provider + (cfg.allowed_nodes && cfg.allowed_nodes.length ? " · nodes " + cfg.allowed_nodes.join(", ") : "")),
+        card("Gate", g.ok ? "open" : "closed", g.reason || "not checked yet"),
+        card("Queued / running", d.queue.length + " / " + d.running.length, "cap " + cfg.max_concurrent + " at once, " + (g.jobs_today || 0) + " of " + cfg.max_jobs_per_day + " today"),
+        card("Results", String(d.counts.results), "SIMULATED harness digests"),
+        card("Waiting for a person", String(waiting.length), "hardware windows; AMES never runs hardware itself"),
+        card("Adviser (Gail)", d.adviser.configured ? String(d.adviser.calls_today) + " today" : "off", d.adviser.configured ? "low priority, rate limited" : "no token configured")),
+      h("h3", {}, "Capacity signal"), kv([["Signal", g.signal || "–"], ["Hosts under memory pressure", (g.pressure_hosts || []).join(", ") || "none"], ["Room", g.room ? g.room.reason : "–"], ["Other users' jobs waiting", g.room ? g.room.foreign_pending : "–"]]),
+      h("h3", {}, "Priorities"), table([
+        { label: "Kernel", key: "kernel" }, { label: "Tier", render: (p) => p.tier + " · " + p.tier_label },
+        { label: "Wanted", key: "wanted", num: true, digits: 0 },
+        { label: "Best", render: (p) => p.best_verdict ? verdictBadge(p.best_verdict) : h("span", { class: "muted" }, "none") },
+        { label: "Per chip", render: (p) => p.best_per_chip === null || p.best_per_chip === undefined ? "–" : String(p.best_per_chip) },
+        { label: "Left", render: (p) => p.work_left + " / " + p.work_total },
+        { label: "Why", render: (p) => reasonList(p.reasons) },
+      ], d.priorities, "Priorities"),
+      d.without_harness.length ? h("p", { class: "muted small" }, "No harness yet: " + d.without_harness.map((k) => k.kernel + (k.wanted ? " (wanted " + k.wanted + ")" : "")).join(", ")) : null,
+      h("h3", {}, "Hardware windows"), h("div", { id: "approval-msg" }),
+      d.approvals.length ? h("div", {}, d.approvals.map((a) => h("details", { class: "approval", open: a.state === "awaiting_approval" ? "" : null },
+        h("summary", {}, a.id + " · " + a.kernel + " · " + a.candidate + " · ", h("span", { class: "badge " + (a.state === "approved" ? "pass" : a.state === "rejected" ? "fail" : "kind") }, a.state)),
+        kv([["Context", a.context], ["Device model", a.device], ["Result", a.result_id], ["Board", a.board || "none live now"], ["Consumers on it now", a.board_consumers],
+          ["Window", "at most " + a.window_max_min + " min"], ["Conductor", a.conductor.state + (a.conductor.work_item ? " " + a.conductor.work_item : "") + (a.conductor.error ? " (" + a.conductor.error + ")" : "")],
+          ["Decided", a.decided_by ? a.decided_by + " " + when(a.decided_unix_s) + (a.note ? " · " + a.note : "") : "–"]]),
+        h("h4", {}, "Plan"), h("ol", { class: "small" }, a.plan.map((x) => h("li", {}, x))),
+        h("h4", {}, "Pi.Ka safety rules"), h("ul", { class: "obs small" }, a.safety.map((x) => h("li", {}, x))),
+        a.state === "awaiting_approval" ? h("div", { class: "actions" },
+          h("button", { type: "button", onclick: () => decideApproval(a.id, "approve") }, "Approve (needs ames:control)"),
+          h("button", { class: "secondary", type: "button", onclick: () => decideApproval(a.id, "reject") }, "Reject")) : null))) : h("p", { class: "muted" }, "None asked yet."),
+      h("h3", {}, "Promotions"), d.promotions.length ? table([
+        { label: "When", render: (p) => when(p.unix_s) }, { label: "Kernel", key: "kernel" }, { label: "Context", key: "context" }, { label: "Device", key: "device" },
+        { label: "Design", key: "candidate" }, { label: "Verdict", render: (p) => verdictBadge(p.verdict, p.verdict_label) },
+        { label: "Worst ratio", key: "worst_ratio", num: true, digits: 3 }, { label: "Per chip", key: "per_chip", num: true, digits: 0 },
+        { label: "Replaces", render: (p) => p.previous || "–" }, { label: "Next", key: "state" }, { label: "Why", key: "detail" },
+      ], d.promotions, "Promotions") : h("p", { class: "muted" }, "None yet."),
+      h("h3", {}, "Queue"), taskTable(d.queue, "Queued"),
+      h("h3", {}, "Running"), taskTable(d.running, "Running"),
+      h("h3", {}, "Pareto fronts"), h("p", { class: "muted small" }, fr.rule),
+      fr.groups.length ? h("div", {}, fr.groups.map((grp) => h("details", {},
+        h("summary", {}, grp.kernel + " · " + grp.context + " · " + grp.device + " · " + grp.biological + " biological, " + grp.functional_only + " functional only, " + grp.candidates + " candidates"),
+        table([
+          { label: "Rank", key: "rank", num: true, digits: 0 }, { label: "Design", render: (x) => x.candidate.name },
+          { label: "Verdict", render: (x) => verdictBadge(x.verdict, x.verdict_label) },
+          { label: "Functional", render: (x) => x.candidate.functional_pass + "/" + x.candidate.devices },
+          { label: "Biological", render: (x) => x.candidate.biological_pass + "/" + x.candidate.devices },
+          { label: "Worst ratio", render: (x) => fmt(x.candidate.worst_ratio_max, 3) },
+          { label: "Per chip", render: (x) => String(x.candidate.per_chip) },
+          { label: "Host IO", render: (x) => x.candidate.host_writes_per_step + "w " + x.candidate.host_reads_per_step + "r" },
+          { label: "Front", render: (x) => (x.biological_front ? "biological " : "") + (x.functional_front ? "functional" : "") || "–" },
+          { label: "Seed", key: "seed", num: true, digits: 0 },
+        ], grp.ranked, "Ranked candidates")))) : h("p", { class: "muted" }, "No results yet."),
+      h("h3", {}, "Decisions"), d.decisions.length ? table([
+        { label: "When", render: (x) => when(x.unix_s) }, { label: "Kind", render: (x) => h("span", { class: "badge kind" }, x.kind) },
+        { label: "Kernel", render: (x) => x.kernel || "–" }, { label: "What", key: "summary" }, { label: "Why", render: (x) => reasonList(x.reasons) },
+      ], d.decisions.slice(0, 60), "Decisions") : h("p", { class: "muted" }, "None yet."),
+      h("h3", {}, "Device-model calibration"), h("p", { class: "muted small" }, c.note),
+      c.groups.length ? table([
+        { label: "Board", key: "board" }, { label: "Chip", key: "chip", num: true, digits: 0 },
+        { label: "CAB clock Hz", render: (x) => x.f_cab_hz === null ? "–" : fmt(x.f_cab_hz, 4) },
+        { label: "Records", key: "n", num: true, digits: 0 }, { label: "Measured / predicted", key: "mean_ratio", num: true, digits: 4 },
+        { label: "Spread", key: "sd_ratio", num: true, digits: 4 }, { label: "Last", key: "last_ratio", num: true, digits: 4 },
+        { label: "Drift / day", render: (x) => x.drift_per_day === null ? "–" : signed(100 * x.drift_per_day, 3) + " %" },
+        { label: "Flags", render: (x) => x.flags.length ? x.flags.join("; ") : "–" },
+      ], c.groups, "Calibration") : h("p", { class: "muted" }, "No hardware records with a prediction yet."),
+      h("h3", {}, "Adviser notes"), h("p", { class: "muted small" }, "LLM commentary from Gail: hypotheses to simulate, never evidence."),
+      d.adviser.notes.length ? h("div", {}, d.adviser.notes.map((n) => h("details", {},
+        h("summary", {}, when(n.unix_s) + " · " + n.kernel + " · " + n.outcome + " · " + n.detail),
+        kv([["Model", n.model || "–"], ["Critique", n.critique || "–"], ["Explanation", n.explanation || "–"], ["Refused", n.refused.join("; ") || "–"]]),
+        n.proposals.length ? h("ul", { class: "obs small" }, n.proposals.map((p) => h("li", {}, JSON.stringify(p.params) + ": " + p.hypothesis))) : null))) : h("p", { class: "muted" }, d.adviser.configured ? "No consultations yet." : "The adviser is off."),
+      h("details", {}, h("summary", {}, "Raw discovery JSON"), h("pre", { class: "code" }, JSON.stringify(d, null, 2))));
+    live.refresh = true;
+  }
+
   // ---------------------------------------------------------------- live feed
   function connect() {
     if (token || typeof EventSource === "undefined") {
@@ -1100,6 +1219,7 @@
     es.addEventListener("circuit", () => { if (route.view === "circuits" || route.view === "capacity") scheduleRefresh(); });
     es.addEventListener("experiment", () => { if (route.view === "experiments") scheduleRefresh(); });
     es.addEventListener("fleet", () => { if (route.view === "fleet" || route.view === "capacity") scheduleRefresh(); });
+    es.addEventListener("discovery", () => { if (route.view === "discovery") scheduleRefresh(); });
     es.addEventListener("job", (ev) => {
       try {
         const d = JSON.parse(ev.data);
