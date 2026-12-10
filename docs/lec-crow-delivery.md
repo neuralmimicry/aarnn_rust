@@ -2196,7 +2196,10 @@ The legacy hand-made Webots `HexapodRobot.proto` is not updated. The native Webo
 - Pacing in every network worker (`monitor::Pacer`):
   - warn: steps slow down (1-50 ms) and structural growth pauses;
   - critical: steps hold;
-  - critical for 30 s (`NM_PRESSURE_CRITICAL_GRACE_S`): the network pauses with its state kept.
+  - critical for 30 s (`NM_PRESSURE_CRITICAL_GRACE_S`): the network pauses with its state kept;
+  - below critical again for 30 s (`NM_PRESSURE_RESUME_AFTER_S`): the pacer resumes a network it paused. A Start, Stop or other control command in the meantime takes precedence;
+  - a pause within 10 minutes of a resume doubles that wait, up to 30 minutes (`NM_PRESSURE_RESUME_MAX_S`), so a node too small for its networks does not flap.
+  - Until 10 Dec nothing resumed a paused network: its own retained state kept headroom in the warning band. The shared brain on sm01 stayed paused from 12:06 to 18:56. A manual Start then held for six minutes before stepping took sm01 back under its 12 GB cap's 1 GB reserve. Resuming cannot replace capacity.
 - Heartbeats report RSS, limit, headroom, level, PSI, load, threads and free disk (proto fields 48-56). Capacity is scaled by the level (critical: 0), and placement uses the reported headroom.
 - Disk:
   - snapshot autosaves and `runtime snapshot` writes check free disk (`NM_DISK_RESERVE_MB`, default 2 GB);

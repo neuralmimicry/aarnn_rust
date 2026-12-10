@@ -928,6 +928,9 @@ fn apply_control_to_managed_network(
     net: &mut ManagedNetwork,
     action: proto::control_update::Action,
 ) {
+    // A control command decides the playing state from here on; a pending
+    // resource resume must not undo it.
+    net.resource_paused = false;
     match action {
         proto::control_update::Action::Start => {
             net.playing = true;
@@ -1024,6 +1027,33 @@ fn apply_control_to_managed_network(
             net.initial_stdp = stdp;
         }
     }
+}
+
+/// Pause a playing network because memory stayed critical. Its state stays
+/// in memory and it is marked so the pacer can start it again later.
+fn pause_for_resources(net: &mut ManagedNetwork, reason: &str) {
+    if net.playing {
+        net.playing = false;
+        net.resource_paused = true;
+        lock_external_sensory_ingress(&net.external_sensory_ingress).sync_network_metadata(net);
+        nm_err!("[error] {}", reason);
+    }
+}
+
+/// Start a network again once memory has recovered, but only if the pacer
+/// paused it and no control command has decided its state since.
+fn resume_after_resources(net: &mut ManagedNetwork, reason: &str) -> bool {
+    if !net.resource_paused {
+        return false;
+    }
+    net.resource_paused = false;
+    if net.playing {
+        return false;
+    }
+    net.playing = true;
+    lock_external_sensory_ingress(&net.external_sensory_ingress).sync_network_metadata(net);
+    nm_log!("[info] {}", reason);
+    true
 }
 
 fn split_host_port(addr: &str) -> Option<(String, u16)> {
@@ -5517,6 +5547,10 @@ pub struct ManagedNetwork {
     pub avg_step_time_ms: f32,
     pub desired_aarnn_depth: u32,
     pub playing: bool,
+    /// The resource pacer, not a control command, paused this network. Only
+    /// then does the pacer start it again once memory recovers; any control
+    /// command clears the flag, so an operator's stop is never overridden.
+    pub resource_paused: bool,
     pub initial_config: NetworkConfig,
     pub initial_model: NeuronModel,
     pub initial_learning: Learning,
@@ -5673,6 +5707,7 @@ impl ManagedNetwork {
             avg_step_time_ms: 0.0,
             desired_aarnn_depth: initial_config.aarnn_layer_depth as u32,
             playing: false,
+            resource_paused: false,
             initial_config,
             initial_model,
             initial_learning,
@@ -12274,6 +12309,7 @@ impl DistributedNode {
                             avg_step_time_ms: 0.0,
                             desired_aarnn_depth: desired_depth,
                             playing,
+                            resource_paused: false,
                             initial_config,
                             initial_model: model,
                             initial_learning: learning,
@@ -12600,13 +12636,13 @@ impl DistributedNode {
                 }
                 crate::monitor::PaceAction::Pause(reason) => {
                     let mut net = net_arc.write().await;
-                    if net.playing {
-                        net.playing = false;
-                        lock_external_sensory_ingress(&sensory_ingress).sync_network_metadata(&net);
-                        nm_err!("[error] {}", reason);
-                    }
+                    pause_for_resources(&mut net, &reason);
                     net.publish_activity();
                     continue;
+                }
+                crate::monitor::PaceAction::Resume(reason) => {
+                    let mut net = net_arc.write().await;
+                    resume_after_resources(&mut net, &reason);
                 }
             }
             let current = {
@@ -17621,6 +17657,7 @@ mod tests {
             avg_step_time_ms: 0.0,
             desired_aarnn_depth: 0,
             playing: true,
+            resource_paused: false,
             initial_config: config,
             initial_model: model,
             initial_learning: learning,
@@ -17712,6 +17749,7 @@ mod tests {
             avg_step_time_ms: 0.0,
             desired_aarnn_depth: 0,
             playing: false,
+            resource_paused: false,
             initial_config: config,
             initial_model: NeuronModel::Lif,
             initial_learning: Learning::Stdp,
@@ -21627,6 +21665,7 @@ mod tests {
             avg_step_time_ms: 0.0,
             desired_aarnn_depth: 1,
             playing: true,
+            resource_paused: false,
             initial_config: config,
             initial_model: NeuronModel::Lif,
             initial_learning: Learning::Stdp,
@@ -21967,5 +22006,87 @@ mod worker_supervision_tests {
         assert!(workers.contains_key("running"));
         assert_eq!(reap_finished_workers(&mut workers).await, None);
         workers.remove("running").unwrap().worker.abort();
+    }
+}
+
+#[cfg(test)]
+mod resource_pause_tests {
+    use super::*;
+
+    fn playing_network() -> ManagedNetwork {
+        let cfg = NetworkConfig::default();
+        let runner = Runner::new(
+            LIFParams::default(),
+            STDPParams::default(),
+            cfg.clone(),
+            NeuronModel::Lif,
+            Learning::Stdp,
+        );
+        let mut net = ManagedNetwork::new(
+            "resource-pause-test".to_owned(),
+            runner,
+            cfg,
+            NeuronModel::Lif,
+            Learning::Stdp,
+            LIFParams::default(),
+            STDPParams::default(),
+        );
+        net.playing = true;
+        lock_external_sensory_ingress(&net.external_sensory_ingress).sync_network_metadata(&net);
+        net
+    }
+
+    fn ingress_playing(net: &ManagedNetwork) -> bool {
+        lock_external_sensory_ingress(&net.external_sensory_ingress).playing
+    }
+
+    #[test]
+    fn a_resource_pause_is_undone_when_memory_recovers() {
+        let mut net = playing_network();
+        pause_for_resources(&mut net, "test: memory critical");
+        assert!(!net.playing);
+        assert!(net.resource_paused);
+        assert!(!ingress_playing(&net), "sensory input must see the pause");
+
+        assert!(resume_after_resources(&mut net, "test: memory recovered"));
+        assert!(net.playing);
+        assert!(!net.resource_paused);
+        assert!(ingress_playing(&net), "sensory input must see the resume");
+    }
+
+    #[test]
+    fn an_operator_stop_during_a_resource_pause_is_kept() {
+        let mut net = playing_network();
+        pause_for_resources(&mut net, "test: memory critical");
+        apply_control_to_managed_network(&mut net, proto::control_update::Action::Stop);
+
+        assert!(!resume_after_resources(&mut net, "test: memory recovered"));
+        assert!(!net.playing);
+        assert!(!ingress_playing(&net));
+    }
+
+    #[test]
+    fn a_stopped_network_is_not_started_by_the_pacer() {
+        let mut net = playing_network();
+        apply_control_to_managed_network(&mut net, proto::control_update::Action::Stop);
+        pause_for_resources(&mut net, "test: memory critical");
+        assert!(!net.resource_paused);
+
+        assert!(!resume_after_resources(&mut net, "test: memory recovered"));
+        assert!(!net.playing);
+    }
+
+    #[test]
+    fn an_operator_start_during_a_resource_pause_clears_the_pending_resume() {
+        let mut net = playing_network();
+        pause_for_resources(&mut net, "test: memory critical");
+        apply_control_to_managed_network(&mut net, proto::control_update::Action::Start);
+        assert!(net.playing);
+        assert!(!net.resource_paused);
+
+        // A later operator stop must then survive the pacer's resume.
+        apply_control_to_managed_network(&mut net, proto::control_update::Action::Stop);
+        assert!(!resume_after_resources(&mut net, "test: memory recovered"));
+        assert!(!net.playing);
     }
 }
