@@ -1547,6 +1547,8 @@ pub struct StpExperimentConfig {
     pub device_seeds: usize,
     pub threads: usize,
     pub host_jitter_us: f64,
+    /// Host write latency (MEASURED default, see `HOST_WRITE_LATENCY_US`).
+    pub host_latency_us: f64,
 }
 
 impl Default for StpExperimentConfig {
@@ -1556,6 +1558,7 @@ impl Default for StpExperimentConfig {
             device_seeds: 8,
             threads: 0,
             host_jitter_us: 20.0,
+            host_latency_us: HOST_WRITE_LATENCY_US,
         }
     }
 }
@@ -1781,6 +1784,7 @@ pub fn run(
     let th = StpThresholds::default();
     let tune_cfg = SfSimConfig {
         host_jitter_us: cfg.host_jitter_us,
+        host_latency_us: cfg.host_latency_us,
         ..SfSimConfig::device(util::mix(cfg.seed, util::tag("stp-train-device")))
     };
     let seeds: Vec<u64> = (0..cfg.device_seeds as u64)
@@ -1804,6 +1808,7 @@ pub fn run(
         let train_m = evaluate(&design, &r, &train, dev, &tune_cfg, target)?;
         let held_cfg = |s: u64| SfSimConfig {
             host_jitter_us: cfg.host_jitter_us,
+            host_latency_us: cfg.host_latency_us,
             ..SfSimConfig::device(s)
         };
         let held: Vec<StpMetrics> = sf::par_map(&seeds, cfg.threads, |&s| {
@@ -1855,7 +1860,8 @@ pub fn run(
         thresholds: th,
         assumptions: vec![
             format!(
-                "host write latency {HOST_WRITE_LATENCY_US} us (MEASURED, pika serve on crowpi2); jitter {} us 1-sigma (ASSUMED)",
+                "host write latency {} us (MEASURED, pika serve on crowpi2); jitter {} us 1-sigma (ASSUMED)",
+                cfg.host_latency_us,
                 cfg.host_jitter_us
             ),
             "12- and 16-bit converters are ASSUMED external parts".into(),

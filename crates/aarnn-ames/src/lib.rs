@@ -43,4 +43,5 @@ pub mod phenotype_registry;
 pub mod resource_estimator;
 pub mod rhythm_hil;
 pub mod stimulus;
+pub mod time_multiplex;
 pub mod util;

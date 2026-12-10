@@ -1722,6 +1722,8 @@ pub struct SfExperimentConfig {
     pub device_seeds: usize,
     pub threads: usize,
     pub host_jitter_us: f64,
+    /// Host write latency (MEASURED default, see `HOST_WRITE_LATENCY_US`).
+    pub host_latency_us: f64,
 }
 
 impl Default for SfExperimentConfig {
@@ -1731,6 +1733,7 @@ impl Default for SfExperimentConfig {
             device_seeds: 8,
             threads: 0,
             host_jitter_us: 20.0,
+            host_latency_us: HOST_WRITE_LATENCY_US,
         }
     }
 }
@@ -2134,6 +2137,7 @@ pub fn run(
     let th = SfThresholds::default();
     let tune_cfg = SfSimConfig {
         host_jitter_us: cfg.host_jitter_us,
+        host_latency_us: cfg.host_latency_us,
         ..SfSimConfig::device(util::mix(cfg.seed, util::tag("sf-train-device")))
     };
     let seeds: Vec<u64> = (0..cfg.device_seeds as u64)
@@ -2154,6 +2158,7 @@ pub fn run(
                 dev,
                 &SfSimConfig {
                     host_jitter_us: cfg.host_jitter_us,
+                    host_latency_us: cfg.host_latency_us,
                     ..SfSimConfig::device(s)
                 },
             )
@@ -2183,7 +2188,8 @@ pub fn run(
         thresholds: th,
         assumptions: vec![
             format!(
-                "host write latency {HOST_WRITE_LATENCY_US} us (MEASURED, pika serve on crowpi2); jitter {} us 1-sigma (ASSUMED)",
+                "host write latency {} us (MEASURED, pika serve on crowpi2); jitter {} us 1-sigma (ASSUMED)",
+                cfg.host_latency_us,
                 cfg.host_jitter_us
             ),
             "12-, 14- and 16-bit converters are ASSUMED external parts; the 8-bit input uses the chip's LUT path (measured gain within 0.9 %), the 10-bit ADC is ASSUMED (MCP3008 class)".into(),
