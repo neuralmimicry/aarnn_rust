@@ -22,6 +22,7 @@ use aarnn_ames::experiment::{self, CircuitEvaluator, ExperimentConfig, reduced_s
 use aarnn_ames::fidelity_evaluator::{AcceptanceThresholds, EvalContext, evaluate};
 use aarnn_ames::fpaa_calibration::{self, TonicTrim};
 use aarnn_ames::fpaa_resource_model::{An231e04, FpaaDevice};
+use aarnn_ames::fpaa_subthreshold::RaspSubthreshold;
 use aarnn_ames::gnat_analysis::{self, GnatConfig};
 use aarnn_ames::hardware_compiler::{An231e04Backend, HardwareBackend, SimulatedBackend};
 use aarnn_ames::kernel_active_dendrite;
@@ -31,6 +32,7 @@ use aarnn_ames::kernel_nmda_gate;
 use aarnn_ames::kernel_registry;
 use aarnn_ames::kernel_soma;
 use aarnn_ames::kernel_stp;
+use aarnn_ames::kernel_subthreshold;
 use aarnn_ames::kernel_synaptic_filter;
 use aarnn_ames::kernel_triplet;
 use aarnn_ames::morphology_extractor::ProceduralLayout;
@@ -62,6 +64,9 @@ struct Cli {
 enum DeviceProfile {
     Datasheet,
     PikaMeasured,
+    /// Subthreshold floating-gate FPAA (RASP 3.0 class): `device` and
+    /// `experiment subthreshold` only.
+    RaspSubthreshold,
 }
 
 #[derive(Args, Clone)]
@@ -311,6 +316,39 @@ enum ExperimentCmd {
         /// scale-up, summary) instead of running them.
         #[arg(long)]
         from_report: Option<PathBuf>,
+    },
+    /// The AARNN kernels (synaptic filter, NMDA gate, active dendrite,
+    /// adaptive threshold, STP, a conductance-based soma) as weak-inversion
+    /// circuits on a floating-gate FPAA (RASP 3.0 class): tuned on training
+    /// instances, judged on held-out instances, with time scale, kernels per
+    /// chip, power and temperature sensitivity. SIMULATED; select the
+    /// device with --device rasp-subthreshold (the default device is also
+    /// accepted).
+    Subthreshold {
+        #[arg(long)]
+        out: PathBuf,
+        #[arg(long, default_value_t = 1)]
+        seed: u64,
+        #[arg(long, default_value_t = 8)]
+        device_seeds: usize,
+        #[arg(long, default_value_t = 0)]
+        threads: usize,
+        /// Engine step (ms).
+        #[arg(long, default_value_t = 1.0)]
+        dt_ms: f64,
+        /// NMDA gate sensitivity per mV.
+        #[arg(long, default_value_t = 0.04)]
+        nmda_sensitivity: f64,
+        /// Active dendrite branching gain in [1, 3].
+        #[arg(long, default_value_t = 1.0)]
+        branching_gain: f64,
+        /// Temperature step either side of the programming temperature (K).
+        #[arg(long, default_value_t = 10.0)]
+        temp_delta_k: f64,
+        /// Kernels (comma separated; default all): synaptic-filter,
+        /// nmda-gate, active-dendrite, adaptive-threshold, stp, soma.
+        #[arg(long, value_delimiter = ',')]
+        kernels: Option<Vec<String>>,
     },
 }
 
@@ -660,9 +698,30 @@ fn profile_name(p: DeviceProfile) -> &'static str {
 fn run(cli: Cli) -> Result<()> {
     let profile = profile_name(cli.device);
     let device = match cli.device {
-        DeviceProfile::Datasheet => An231e04::default(),
+        DeviceProfile::Datasheet | DeviceProfile::RaspSubthreshold => An231e04::default(),
         DeviceProfile::PikaMeasured => An231e04::pika_measured(),
     };
+    if matches!(cli.device, DeviceProfile::RaspSubthreshold) {
+        match &cli.cmd {
+            Cmd::Device => {
+                let d = RaspSubthreshold::default();
+                return print_json(&serde_json::json!({
+                    "model": d.sub,
+                    "generic_model": d.model(),
+                    "facts": d.facts(),
+                    "status": "RASP 3.0 class subthreshold FG FPAA; figures as cited, many ASSUMED; all AMES results SIMULATED",
+                }));
+            }
+            Cmd::Experiment {
+                which: ExperimentCmd::Subthreshold { .. },
+            } => {}
+            _ => {
+                return Err(AmesError::invalid(
+                    "--device rasp-subthreshold supports `device` and `experiment subthreshold` (e.g. `ames experiment subthreshold --kernels stp --out DIR`)",
+                ));
+            }
+        }
+    }
     match cli.cmd {
         Cmd::Reference { r, out } => {
             let rf = reference(&r)?;
@@ -1305,6 +1364,45 @@ fn run(cli: Cli) -> Result<()> {
             }
         }
         Cmd::Experiment { which } => match which {
+            ExperimentCmd::Subthreshold {
+                out,
+                seed,
+                device_seeds,
+                threads,
+                dt_ms,
+                nmda_sensitivity,
+                branching_gain,
+                temp_delta_k,
+                kernels,
+            } => {
+                let kernels = match kernels {
+                    None => kernel_subthreshold::SubKernel::ALL.to_vec(),
+                    Some(v) => v
+                        .iter()
+                        .map(|k| kernel_subthreshold::SubKernel::from_name(k.trim()))
+                        .collect::<Result<Vec<_>>>()?,
+                };
+                let cfg = kernel_subthreshold::SubthConfig {
+                    seed,
+                    device_seeds,
+                    threads,
+                    dt_ms,
+                    nmda_sensitivity,
+                    branching_gain,
+                    temp_delta_k,
+                    kernels,
+                };
+                let bio = aarnn_rust::config::AarnnBioParams::default();
+                let dev = RaspSubthreshold::default();
+                let rep = kernel_subthreshold::run(&bio, &dev.sub, &cfg, &mut |m| {
+                    eprintln!("[ames] {m}")
+                })?;
+                std::fs::create_dir_all(&out).map_err(|e| AmesError::io(&out, e))?;
+                util::write_json(&out.join("report.json"), &rep)?;
+                let md = kernel_subthreshold::summary(&rep);
+                util::atomic_write(&out.join("summary.md"), md.as_bytes())?;
+                print!("{md}");
+            }
             ExperimentCmd::First {
                 r,
                 out,
