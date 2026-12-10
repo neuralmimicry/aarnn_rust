@@ -199,6 +199,7 @@ async fn fetch_biological_topology_witness(
         NetworkSnapshotRequest {
             network_id: network_id.clone(),
             cut_epoch: 0,
+            ..Default::default()
         },
         bearer_token.as_deref(),
     )?;

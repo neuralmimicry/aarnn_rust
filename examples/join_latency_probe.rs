@@ -107,6 +107,7 @@ async fn main() {
                     layer_neuron_counts: HashMap::from([(0, 70), (1, 70), (2, 75)]),
                     avg_step_time_ms: 2.0,
                     load_fingerprint: 0,
+                    ..Default::default()
                 },
             )]),
             stable_executors: Vec::new(),
