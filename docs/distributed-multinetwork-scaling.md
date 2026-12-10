@@ -283,18 +283,26 @@ and samples; all numbers below come from it.
   fell from 127 to 0 median steps/s). With per-network pools the stalls are
   gone, but A runs at 0.6 of its alone rate, because morphology still uses
   the global pool and the CPUs are over-subscribed.
-- **Autoscaling: the policy and the provider work; moving networks does
-  not yet.** The policy asked for a node before anything else, the Slurm
-  provider started a worker that joined in about 24 s, an idle provisioned
-  node was drained and released, FPAA came before depth when no node could
-  be added, and every action is in the metrics. But no network ended up
-  running on an added node (2 live-snapshot timeouts, 1 handoff that did
-  not complete), and the workers' depth controllers still lowered depth
-  without a permit.
-- **Scaling is not established.** When networks did spread over more
-  workers, aggregate throughput rose 4.4-5 times; but placement did not
-  spread them reliably, and the efficiency intervals are too wide to meet
-  the registered bounds.
+- **Autoscaling works end to end (round 2).** The policy asked for a node
+  before anything else. The Slurm provider started workers that joined in
+  under 30 s, and networks were handed over (25-49 MB in 1-4 s) and ran on
+  the added nodes. Every move in the last two runs landed (10 of 10, 0
+  errors), and idle added nodes were drained and released. FPAA came before
+  depth when no node could be added, and depth fell only for networks
+  given a permit: with the policy on, no worker lowered depth without one.
+  In round 1 no network ended up on an added node, and workers lowered
+  depth on their own.
+- **Scaling: linear to 2 workers, then limited by the networks (round
+  2).** With per-network pools and an even, frozen placement, the same 8
+  networks ran at 225, 449 and 504 steps/s on 1, 2 and 4 workers: E(2) =
+  1.00 [0.89, 1.10], but **E(4) = 0.56 [0.48, 0.64], below the registered
+  0.7**. Weak scaling reached **W(4) = 0.82 [0.62, 1.02]**, at the
+  registered 0.8 as a point estimate but not with confidence. The limit is
+  the networks, not the engine: a whole network's step is mostly serial,
+  so it gained only 12 % from a second CPU. At 4 workers it ran at 0.88 of
+  its rate with the same load on one worker. Scaling a fixed set of
+  networks further needs networks split across workers in lock step, which
+  the sharded mode does not do yet.
 - **BANC runs in the distributed engine** within 16 GB (7.8 GB steady with
   real-time IPC, 2.6 steps/s; 9.7 GB as deployed, no completed step in
   2 min). FAFB was not tried.
@@ -715,7 +723,90 @@ the workers nor held still while measuring. The engine changes are the
   - Drain and scale-in were not reached in E2a5 or E2a6 (the load stayed
     near the target); E2a4 showed both.
 
-ROUND2_E3_PLACEHOLDER
+### E3, round 2 (qc04, per-network pools, single-target, placement frozen)
+
+Build 8e1dfc65 (all round-2 fixes, 147 unit tests pass). Every worker is a
+Slurm job on qc04 with 4 CPUs (`NM_NETWORK_THREAD_POOLS=1`, depth control
+off). Networks are single-target (set in the spec). Measurement starts only
+once every network runs on exactly one worker and every worker runs its
+share (N/n); placement is then frozen. qc04 has 46 CPUs and no CI runner,
+but its production worker and a language model ran throughout (load
+average 32-42).
+
+Three earlier attempts were discarded before any rates were compared (in
+`results/e3b-sharded`, `e3b-loadchurn` and `e3b-unscored`): the networks
+were still sharded, loading networks were placed again, and the first
+placement put all 8 networks on one worker. The last two are the engine
+fixes in the changes table.
+
+| Configuration | Placement (networks per worker) | Moved while measuring | Aggregate steps/s, mean [95 % CI] | Per-network steps/s |
+|---|---|---|---|---|
+| strong, n = 1 (8 networks) | 8 | 0, 0, 0 | 224.9 [204.0, 245.8] | 28.1 |
+| strong, n = 2 | 4/4 in all three | 0, 0, 0 | 448.9 [428.1, 469.7] | 56.1 |
+| strong, n = 4 | 2/2/2/2 in all three | 0, 0, 0 | 503.9 [451.1, 556.7] | 63.0 |
+| weak, n = 1 (2 networks) | 2 | 0, 0, 0 | 143.3 [126.8, 159.9] | 71.7 |
+| weak, n = 2 (4 networks) | 3/1, 2/2, 2/2 | 0, 0, 0 | 231.5 [128.8, 334.3] | 57.9 |
+| weak, n = 4 (8 networks) | 2/2/2/2 in all three | 0, 0, 0 | 468.1 [366.7, 569.5] | 58.5 |
+
+Placement balances the count of networks, not their cost: in some runs one
+worker held two hexapods (about 20 ms of compute per step each) and
+another two naos (about 10 ms). Run `w2-r1` reached the 900 s readiness
+limit with 3/1 and was measured anyway; it is kept in the registered
+numbers and left out in a sensitivity line below.
+
+- **Strong scaling:** speedup S(2) = 2.00 [1.79, 2.20], E(2) = 1.00
+  [0.89, 1.10]; S(4) = 2.24 [1.93, 2.55], **E(4) = 0.56 [0.48, 0.64]**.
+  The registered bound E(4) at least 0.7 is **not met**: the whole interval
+  is below it.
+- **Weak scaling:** W(2) = 0.81 [0.44, 1.18]; **W(4) = 0.82 [0.62, 1.02]**.
+  The point estimate meets the registered bound W(4) at least 0.8, but the
+  interval reaches 0.62, so it is **not shown with confidence**. Without
+  `w2-r1`, W(2) = 0.89 [0.47, 1.31].
+- **Why strong scaling stops at about 2 workers (not registered; read from
+  the same runs).** Each network runs whole on one worker, so it can use at
+  most the CPUs its worker gives it, and its step is mostly serial. Going
+  from 1 to 2 workers took each network from about half a CPU to one CPU,
+  and its rate doubled (2.00 [1.79, 2.20]). Going to 4 workers gave each
+  network 2 CPUs, and its rate rose only 1.12 [0.99, 1.25]. At n = 4 each
+  network ran at 0.88 [0.74, 1.02] of its rate in the weak n = 1 runs,
+  which have the same load per worker (2 networks on 4 CPUs) on a single
+  worker. So the engine's own cost of spreading 8 networks over 4 workers
+  is small (0 to 26 %); the limit is that 8 networks of this size cannot
+  use 16 CPUs. Strong scaling of a fixed set of whole networks ends at
+  about one CPU per network. Beyond that, a network must be split across
+  workers, and the sharded mode does not yet run its parts in lock step
+  (E2a5).
+- **Verdict.** Adding workers adds throughput. Aggregate steps/s rose from
+  225 to 449 to 504 for the same 8 networks, and from 143 to 232 to 468
+  when the networks grew with the workers. Scaling was linear to 2 workers
+  (E(2) = 1.00). The registered n = 4 bound fails for strong scaling, and
+  weak scaling meets its bound only as a point estimate. A fully
+  distributed engine with many networks scales by networks, up to about
+  one CPU per network; it is not shown to scale beyond that.
+
+**Placement dynamics (join and leave).** All 8 networks start on `w1` with
+the policy on (no provider, so it can only move networks). `w2`, `w3` and
+`w4` join at 90, 180 and 270 s, and `w4` is cancelled at 480 s.
+
+- `join-r1`, target 40 ms: no network went over 40 ms (step compute at
+  most about 27 ms), so the policy correctly moved nothing. The run tested
+  nothing.
+- `join-r2`, target 15 ms, sustain 100 s:
+  - Before `w2` joined, 3-4 hexapods were over target and no node existed,
+    so the policy issued `depth_permit` for them. No depth was lowered
+    before they moved (0 reductions; every network kept full depth).
+  - `w2` joined at 90 s. All four hexapods moved to it at 95.7, 99.4,
+    102.7 and 108.1 s (6-18 s after the join; 49-51 MB handoffs in
+    2.6-4.0 s, each `landed` 10-12 s after it began). After that no
+    network was over target.
+  - `w3` (180 s) and `w4` (270 s) joined while no network was over target,
+    so nothing moved. That is correct, but it means the registered "a move
+    within 120 s of each join" holds only for `w2`.
+  - At 697 s `nao-4` went over target and moved to `w3` within 4 s.
+  - `w4` left at 480 s with no network on it, so re-placement after a
+    leave was not exercised. Every network kept stepping.
+  - 5 `migrate`, 5 `landed`, 0 `error`. Final placement: `w1` 3, `w2` 4,
+    `w3` 1.
 
 ## Limits and what was not proven
 
@@ -752,26 +843,34 @@ ROUND2_E3_PLACEHOLDER
 - **The FPAA pool was modelled** (a count of free units), not exercised on
   hardware. The policy's order (other node, new node, FPAA, depth) is shown;
   an actual FPAA offload of a network's kernel is not.
-- **E3 used the shared pool** (it was queued on qc04 with the earlier
-  build), so its efficiencies include the pool coupling within each worker.
-  More importantly, placement did not spread the networks reliably, so E3
-  does not give a valid scaling curve.
+- **Round-1 E3 is superseded.** It used the shared pool and, as round 2
+  found, the networks were sharded and the first placement put every
+  network on one worker; its numbers are kept above only as history.
+- **Round-2 E3 ran on one host.** All workers were Slurm jobs on qc04
+  (4 CPUs each, 16 of 46), beside its production worker and a language
+  model. Workers on separate hosts add network latency that these runs do
+  not include, but the networks did not exchange spikes, so it matters
+  only for control traffic.
+- **Placement balances counts, not cost.** One worker could hold two
+  hexapods and another two naos. A cost-weighted placement (by step
+  compute) would even out per-worker load.
+- **Strong scaling past one CPU per network is not available.** A whole
+  network's step uses about one CPU. Splitting a network across workers
+  (sharded mode) runs its parts at different step counts, with spike
+  forwarding timeouts (E2a5), so it is not a sound way to scale one
+  network yet.
+- **Network files cannot ask for single-target placement**: loading turns
+  an individual-only deployment into `distributed` + `sharded`. The startup
+  spec (`execution_modes`) works and now reaches placement.
 - **Scale-out stayed on the test hosts.** The Slurm provider added workers
   on qc00; NMC as the production provider is specified (below) but not
   built.
-
-- **Moving a network onto an added node did not work in E2** (live
-  snapshot RPC timeouts, and one handoff that exported state but did not
-  leave the network running on the target). Until it does, an added node
-  only helps networks placed after it joins.
-- **The depth hold does not stop the workers' depth controllers.** It comes
-  after the policy's sustain window and only for networks it has seen over
-  target. Holding depth by default whenever the policy is on (and letting
-  only `depth_permit` lower it) is the simple fix.
-- **Morphology still runs in the global pool.** Moving it into a
-  one-thread network pool made that network about 100 times slower (F
-  runs), so it was reverted; a separate per-network morphology pool or core
-  pinning is needed.
+- **Morphology still runs in the global pool, and per-network pools are
+  not pinned to cores.** Moving morphology into a one-thread network pool
+  made that network about 100 times slower (F runs), so it was reverted.
+  Pinning was not done in round 2: per-network pools have as many threads
+  as the worker has CPUs, so pinning them would need a core-set planner
+  rather than `core_affinity` calls.
 - **FAFB not tried**, and BANC as deployed did not complete a step within
   2 minutes.
 - **The heartbeat reports a stale status for a network in a long step**
@@ -779,13 +878,14 @@ ROUND2_E3_PLACEHOLDER
   network's lock); `zebrafish` showed "0 steps, not playing" for minutes
   while computing.
 
-**Next steps**, in order: (1) fix handoff to an added node and re-run E2a;
-(2) hold depth by default under the policy; (3) make initial placement
-wait for every worker and stop rebalancing during measurement, then re-run
-E3 with per-network pools, including n = 4 weak scaling and the
-join/leave run; (4) a per-network morphology pool or per-network core sets,
-then re-run E1b for I5; (5) BANC (a) first-step time, `MALLOC_ARENA_MAX=2`,
-then FAFB on qc00.
+**Next steps** (after round 2), in order: (1) cost-weighted single-target
+placement, then repeat weak scaling at n = 4 and 8 across hosts (qc04,
+qc05, sm01); (2) lock-step sharding, so one network can use more than one
+worker, which is the only way past E(4) for a fixed set of networks;
+(3) a per-network morphology pool or per-network core sets, then re-run
+E1b for I5; (4) BANC (a) first-step time, `MALLOC_ARENA_MAX=2`, then FAFB
+on qc00. Round 1's steps (handoff, depth hold, placement quorum and
+freeze) are done.
 
 ## Production rollout proposal
 
