@@ -1129,16 +1129,16 @@ pub fn synthesize(
 
 /// One device instance of the gate stage (normalised units).
 #[derive(Debug, Clone, Copy)]
-struct StageInstance {
+pub(crate) struct StageInstance {
     /// SAR (or comparator) input offset, in x.
-    sar_off: f64,
+    pub(crate) sar_off: f64,
     /// Offset at the stage's output, before the multiplier's SAR.
-    stage_os: f64,
-    mult_gain: f64,
+    pub(crate) stage_os: f64,
+    pub(crate) mult_gain: f64,
     /// Offset at the multiplier's (or gain switch's) output.
-    mult_os: f64,
-    pwl_slope: f64,
-    pwl_level: f64,
+    pub(crate) mult_os: f64,
+    pub(crate) pwl_slope: f64,
+    pub(crate) pwl_level: f64,
 }
 
 impl Default for StageInstance {
@@ -1154,7 +1154,7 @@ impl Default for StageInstance {
     }
 }
 
-fn stage_instance(
+pub(crate) fn stage_instance(
     gate: GateImpl,
     dev: &DeviceModel,
     cfg: &SfSimConfig,
@@ -1193,7 +1193,7 @@ fn stage_instance(
 
 impl StageInstance {
     /// The gate this instance applies at normalised membrane potential `x`.
-    fn gate(&self, st: &GateStage, x: f64) -> f64 {
+    pub(crate) fn gate(&self, st: &GateStage, x: f64) -> f64 {
         if !st.lut.is_empty() {
             q_lut(st.lut[sar_code(x + self.sar_off)] + self.stage_os)
         } else if let Some((a, c)) = st.pwl {
@@ -1538,6 +1538,17 @@ pub fn evaluate(
     dev: &DeviceModel,
     cfg: &SfSimConfig,
 ) -> Result<Vec<NgMetrics>> {
+    metrics_with(r, stims, targets, &mut |s| simulate(d, r, s, dev, cfg))
+}
+
+/// Score a source of traces (a design of any device family) on a suite
+/// against each set of target traces.
+pub fn metrics_with(
+    r: &NgReference,
+    stims: &[NgStimulus],
+    targets: &[&[NgTrace]],
+    run: &mut dyn FnMut(&NgStimulus) -> Result<(NgTrace, f64)>,
+) -> Result<Vec<NgMetrics>> {
     if targets.iter().any(|t| t.len() != stims.len()) {
         return Err(AmesError::invalid("one target trace per stimulus"));
     }
@@ -1545,7 +1556,7 @@ pub fn evaluate(
     let mut nr: Vec<Vec<f64>> = vec![Vec::new(); targets.len()];
     let mut sat: f64 = 0.0;
     for (i, s) in stims.iter().enumerate() {
-        let (c, f) = simulate(d, r, s, dev, cfg)?;
+        let (c, f) = run(s)?;
         sat = sat.max(f);
         for (j, t) in targets.iter().enumerate() {
             score(&mut ms[j], &mut nr[j], r, s, &c, &t[i]);

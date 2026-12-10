@@ -529,7 +529,11 @@ pub fn curve_err(
     worst
 }
 
-fn finish_steps(m: &mut SomaMetrics, steps: &[(f64, f64, StepFeatures, StepFeatures)], l: &Limits) {
+pub(crate) fn finish_steps(
+    m: &mut SomaMetrics,
+    steps: &[(f64, f64, StepFeatures, StepFeatures)],
+    l: &Limits,
+) {
     if steps.is_empty() {
         return;
     }
@@ -717,7 +721,7 @@ impl SomaMetrics {
 
 /// Score `cand` against `target` on one stimulus, folding into `m`; step
 /// features go to `steps` for [`finish_steps`].
-fn score_one(
+pub(crate) fn score_one(
     m: &mut SomaMetrics,
     steps: &mut Vec<(f64, f64, StepFeatures, StepFeatures)>,
     s: &SomaStimulus,
@@ -1482,28 +1486,28 @@ pub fn synthesize(
 
 /// One device instance of an on-chip membrane.
 #[derive(Debug, Clone)]
-struct Inst {
-    g_u: f64,
-    g_i: f64,
-    g_f: f64,
-    g_c: f64,
-    g_s: f64,
-    g_gain: f64,
-    g_k: Vec<f64>,
-    k_off: Vec<f64>,
-    g_kick: f64,
-    reset_mv: f64,
-    lut_os: f64,
-    sar_off: f64,
-    gain_os: f64,
+pub(crate) struct Inst {
+    pub(crate) g_u: f64,
+    pub(crate) g_i: f64,
+    pub(crate) g_f: f64,
+    pub(crate) g_c: f64,
+    pub(crate) g_s: f64,
+    pub(crate) g_gain: f64,
+    pub(crate) g_k: Vec<f64>,
+    pub(crate) k_off: Vec<f64>,
+    pub(crate) g_kick: f64,
+    pub(crate) reset_mv: f64,
+    pub(crate) lut_os: f64,
+    pub(crate) sar_off: f64,
+    pub(crate) gain_os: f64,
     /// Input-referred integrator offset (current units).
-    i_os: f64,
-    cmp_off_mv: f64,
-    p_leak_v: f64,
-    u_p: f64,
-    u_g: f64,
-    u_os: f64,
-    noise_mv: f64,
+    pub(crate) i_os: f64,
+    pub(crate) cmp_off_mv: f64,
+    pub(crate) p_leak_v: f64,
+    pub(crate) u_p: f64,
+    pub(crate) u_g: f64,
+    pub(crate) u_os: f64,
+    pub(crate) noise_mv: f64,
 }
 
 fn leak_draw(dev: &DeviceModel, cfg: &SfSimConfig, tag: &str) -> f64 {
@@ -1516,7 +1520,7 @@ fn leak_draw(dev: &DeviceModel, cfg: &SfSimConfig, tag: &str) -> f64 {
     (g + util::truncated_normal(&mut rng, sigma, sigma)).max(0.0)
 }
 
-fn instance(cd: &ChipDesign, dev: &DeviceModel, cfg: &SfSimConfig) -> Inst {
+pub(crate) fn instance(cd: &ChipDesign, dev: &DeviceModel, cfg: &SfSimConfig) -> Inst {
     let mut rng =
         fastrand::Rng::with_seed(util::mix(cfg.mismatch_seed, util::tag("soma-instance")));
     let half_rail = dev.rail_v / 2.0;
@@ -1586,7 +1590,7 @@ fn instance(cd: &ChipDesign, dev: &DeviceModel, cfg: &SfSimConfig) -> Inst {
 }
 
 /// F as one instance of the stage makes it.
-fn f_chip(cd: &ChipDesign, inst: &Inst, v: f64) -> f64 {
+pub(crate) fn f_chip(cd: &ChipDesign, inst: &Inst, v: f64) -> f64 {
     let st = &cd.stage;
     let mut f = (st.f_mid + st.c0 + st.s0 * cd.v_mid) * cd.e_c * inst.g_c
         + st.s0 * cd.e_s * inst.g_s * (v - cd.v_mid);
