@@ -489,6 +489,123 @@ impl Circuit {
     }
 }
 
+// ---------------------------------------------------------------- subthreshold
+
+/// Continuous-time weak-inversion primitives of a floating-gate FPAA
+/// (RASP-class). Kept apart from [`Primitive`]: these are transistor-level
+/// building blocks with their own physics (exponential currents, log-domain
+/// states), simulated by [`crate::subthreshold_simulator`], not by the
+/// switched-capacitor block semantics above.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum SubthresholdPrimitive {
+    /// Differential-pair integrator (log-domain low-pass, Bartolozzi and
+    /// Indiveri 2007): `tau (1 + I_th / I) dI/dt + I = I_th I_in / I_tau -
+    /// I_th`, tau = C U_T / (kappa I_tau). With a constant pedestal input it
+    /// is linear around its operating point.
+    Dpi,
+    /// Differential pair: a tail current split as a logistic of the input
+    /// voltage difference, slope kappa / U_T (a Boltzmann function).
+    DiffPairSigmoid,
+    /// FG-input (capacitively attenuated) wide-linear-range OTA: a
+    /// transconductance with tanh compression, I = G V_L tanh(dV / V_L).
+    WideRangeOta,
+    /// Translinear loop: a product of currents over a unit current.
+    TranslinearMultiplier,
+    /// Translinear normaliser `I_unit I_x / (I_unit + I_x)`.
+    TranslinearNormaliser,
+    /// FG current mirror: a programmed current ratio (sums and subtractions
+    /// are free by Kirchhoff's current law; a mirror inverts or scales).
+    CurrentMirror,
+    /// Integrating capacitor (a membrane or a slow state).
+    Capacitor,
+    /// Open-loop OTA comparator with FG-trimmed offset.
+    Comparator,
+}
+
+/// Elements one subthreshold primitive uses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct SubthresholdElements {
+    pub transistors: u32,
+    pub otas: u32,
+    /// Capacitor units of the CAB size.
+    pub caps: u32,
+    pub fg_biases: u32,
+}
+
+impl std::ops::AddAssign for SubthresholdElements {
+    fn add_assign(&mut self, o: Self) {
+        self.transistors += o.transistors;
+        self.otas += o.otas;
+        self.caps += o.caps;
+        self.fg_biases += o.fg_biases;
+    }
+}
+
+impl std::ops::Mul<u32> for SubthresholdElements {
+    type Output = Self;
+    fn mul(self, k: u32) -> Self {
+        Self {
+            transistors: self.transistors * k,
+            otas: self.otas * k,
+            caps: self.caps * k,
+            fg_biases: self.fg_biases * k,
+        }
+    }
+}
+
+impl SubthresholdPrimitive {
+    pub const ALL: [SubthresholdPrimitive; 8] = [
+        SubthresholdPrimitive::Dpi,
+        SubthresholdPrimitive::DiffPairSigmoid,
+        SubthresholdPrimitive::WideRangeOta,
+        SubthresholdPrimitive::TranslinearMultiplier,
+        SubthresholdPrimitive::TranslinearNormaliser,
+        SubthresholdPrimitive::CurrentMirror,
+        SubthresholdPrimitive::Capacitor,
+        SubthresholdPrimitive::Comparator,
+    ];
+
+    /// Element count of one instance (transistor counts from the standard
+    /// circuits: DPI 4 + pedestal source + readout mirror; differential pair
+    /// 2 + tail; translinear loop 4 + output mirror).
+    pub fn elements(self) -> SubthresholdElements {
+        let e = |transistors, otas, caps, fg_biases| SubthresholdElements {
+            transistors,
+            otas,
+            caps,
+            fg_biases,
+        };
+        match self {
+            SubthresholdPrimitive::Dpi => e(6, 0, 2, 3),
+            SubthresholdPrimitive::DiffPairSigmoid => e(3, 0, 0, 2),
+            SubthresholdPrimitive::WideRangeOta => e(0, 1, 2, 2),
+            SubthresholdPrimitive::TranslinearMultiplier => e(6, 0, 0, 2),
+            SubthresholdPrimitive::TranslinearNormaliser => e(5, 0, 0, 2),
+            SubthresholdPrimitive::CurrentMirror => e(2, 0, 0, 1),
+            SubthresholdPrimitive::Capacitor => e(0, 0, 2, 0),
+            SubthresholdPrimitive::Comparator => e(0, 1, 0, 1),
+        }
+    }
+
+    pub fn description(self) -> &'static str {
+        match self {
+            SubthresholdPrimitive::Dpi => "DPI log-domain low-pass (synapse, trace, slow state)",
+            SubthresholdPrimitive::DiffPairSigmoid => "differential-pair sigmoid (Boltzmann gate)",
+            SubthresholdPrimitive::WideRangeOta => {
+                "wide-linear-range FG-OTA (conductance x driving force)"
+            }
+            SubthresholdPrimitive::TranslinearMultiplier => "translinear product of currents",
+            SubthresholdPrimitive::TranslinearNormaliser => "translinear normaliser x / (1 + x)",
+            SubthresholdPrimitive::CurrentMirror => {
+                "FG current mirror (ratio, inversion, rectification)"
+            }
+            SubthresholdPrimitive::Capacitor => "integrating capacitor (membrane)",
+            SubthresholdPrimitive::Comparator => "OTA comparator",
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

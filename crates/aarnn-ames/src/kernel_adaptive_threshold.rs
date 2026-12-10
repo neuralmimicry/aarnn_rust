@@ -1516,13 +1516,23 @@ pub fn evaluate(
     dev: &DeviceModel,
     cfg: &SfSimConfig,
 ) -> Result<AtMetrics> {
+    metrics_with(r, stims, &mut |s| simulate(d, r, s, dev, cfg))
+}
+
+/// Score a source of traces (a design of any device family) on a suite;
+/// `run` is also called on the isolated stimulus with its spikes removed.
+pub fn metrics_with(
+    r: &AtReference,
+    stims: &[AtStimulus],
+    run: &mut dyn FnMut(&AtStimulus) -> Result<(AtTrace, f64)>,
+) -> Result<AtMetrics> {
     let mut m = AtMetrics::default();
     let mut nrmse = Vec::new();
     let mut homeo: Option<f64> = None;
     let mut cl_rates = Vec::new();
     for s in stims {
         let e = engine(r, s);
-        let (c, sat) = simulate(d, r, s, dev, cfg)?;
+        let (c, sat) = run(s)?;
         m.saturation = m.saturation.max(sat);
         let oe = occupancy(&e);
         m.clamp_occ_engine = m.clamp_occ_engine.max(oe);
@@ -1545,7 +1555,7 @@ pub fn evaluate(
                     spikes: vec![false; s.spikes.len()],
                     ..s.clone()
                 };
-                let (c0, _) = simulate(d, r, &quiet, dev, cfg)?;
+                let (c0, _) = run(&quiet)?;
                 let e0 = engine(r, &quiet);
                 let kc = kernel(&c.used, &c0.used, &s.events, s.window);
                 let ke = kernel(&e.used, &e0.used, &s.events, s.window);
