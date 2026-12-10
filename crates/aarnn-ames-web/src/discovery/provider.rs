@@ -76,14 +76,29 @@ pub trait Provider: Send + Sync {
 }
 
 /// Runs a command with a timeout; stdout capped at 256 KiB.
+///
+/// A spawn that fails with "text file busy" is retried briefly: a process
+/// forked while the executable was still open for writing (an install of a
+/// new harness, or another thread writing a script) holds it until that
+/// process execs, which takes milliseconds.
 pub fn run_cmd(program: &Path, args: &[String]) -> Result<String, String> {
-    let mut child = Command::new(program)
-        .args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| format!("{}: {e}", program.display()))?;
+    let mut attempt = 0u32;
+    let mut child = loop {
+        match Command::new(program)
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+        {
+            Ok(child) => break child,
+            Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy && attempt < 20 => {
+                attempt += 1;
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(e) => return Err(format!("{}: {e}", program.display())),
+        }
+    };
     let deadline = Instant::now() + CMD_TIMEOUT;
     loop {
         match child.try_wait() {
