@@ -437,6 +437,7 @@ jobs:
       artifact_version: ${{ steps.meta.outputs.artifact_version }}
       release_tag: ${{ steps.meta.outputs.release_tag }}
       publish_release: ${{ steps.meta.outputs.publish_release }}
+      package_matrix: ${{ steps.package-targets.outputs.matrix }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
@@ -504,6 +505,43 @@ jobs:
             echo "publish_release=$publish_release"
           } >> "$GITHUB_OUTPUT"
 
+      # The estate has one ARM64 runner (qc00), which also hosts a production
+      # AARNN node. Each ARM64 package build takes one to two and a half
+      # hours, so packaging ARM64 for every pull request queued the next
+      # pull request's ARM64 verification behind it and competed with the
+      # live brain. Pull requests package X64 only; a push to main, a manual
+      # run, or a pull request labelled `package-arm64` packages everything.
+      - name: Select package targets
+        id: package-targets
+        shell: bash
+        env:
+          PR_LABELS: ${{ toJSON(github.event.pull_request.labels.*.name) }}
+        run: |
+          set -euo pipefail
+          python3 - <<'EOF' >> "$GITHUB_OUTPUT"
+          import json, os
+          targets = []
+          for arch, triple, platform, deb in (
+              ("X64", "x86_64-unknown-linux-gnu", "linux-x86_64", "amd64"),
+              ("ARM64", "aarch64-unknown-linux-gnu", "linux-aarch64", "arm64"),
+          ):
+              for series in ("24.04", "25.04"):
+                  targets.append({
+                      "runner_arch": arch,
+                      "runs_on": json.dumps(["self-hosted", "Linux", arch]),
+                      "ubuntu_series": series,
+                      "ubuntu_label": f"ubuntu{series}",
+                      "rust_target": triple,
+                      "platform": platform,
+                      "deb_arch": deb,
+                      "container_platform": deb,
+                  })
+          labels = json.loads(os.environ.get("PR_LABELS") or "null") or []
+          if os.environ["GITHUB_EVENT_NAME"] == "pull_request" and "package-arm64" not in labels:
+              targets = [t for t in targets if t["runner_arch"] != "ARM64"]
+          print("matrix=" + json.dumps(targets, separators=(",", ":")))
+          EOF
+
   package-linux:
     name: Package Linux (${{ matrix.ubuntu_label }} ${{ matrix.deb_arch }})
     needs:
@@ -525,43 +563,14 @@ jobs:
       # The architecture concurrency group below remains the resource lock;
       # this limit lets the X64 and ARM64 groups make progress in parallel.
       max-parallel: 4
+      # Release Metadata's "Select package targets" step builds the target
+      # list (X64 and ARM64 on Ubuntu 24.04 and 25.04). ARM64 runs on the
+      # estate's native runner (qc00: 46 cores, 64 GB), because the hosted
+      # arm runner lost contact about 70 minutes into this build (v0.1.37,
+      # twice). Pull requests package X64 only unless labelled
+      # `package-arm64`.
       matrix:
-        include:
-          - runner_arch: X64
-            runs_on: '["self-hosted", "Linux", "X64"]'
-            ubuntu_series: "24.04"
-            ubuntu_label: ubuntu24.04
-            rust_target: x86_64-unknown-linux-gnu
-            platform: linux-x86_64
-            deb_arch: amd64
-            container_platform: amd64
-          - runner_arch: X64
-            runs_on: '["self-hosted", "Linux", "X64"]'
-            ubuntu_series: "25.04"
-            ubuntu_label: ubuntu25.04
-            rust_target: x86_64-unknown-linux-gnu
-            platform: linux-x86_64
-            deb_arch: amd64
-            container_platform: amd64
-          - runner_arch: ARM64
-            runs_on: '["self-hosted", "Linux", "ARM64"]'
-            ubuntu_series: "24.04"
-            ubuntu_label: ubuntu24.04
-            rust_target: aarch64-unknown-linux-gnu
-            platform: linux-aarch64
-            deb_arch: arm64
-            container_platform: arm64
-          - runner_arch: ARM64
-            # The hosted arm runner loses contact ~70 min into this build
-            # (v0.1.37, twice); the estate's native arm64 runner (qc00:
-            # 46 cores, 64 GB) has the headroom and podman this job needs.
-            runs_on: '["self-hosted", "Linux", "ARM64"]'
-            ubuntu_series: "25.04"
-            ubuntu_label: ubuntu25.04
-            rust_target: aarch64-unknown-linux-gnu
-            platform: linux-aarch64
-            deb_arch: arm64
-            container_platform: arm64
+        include: ${{ fromJSON(needs.release-meta.outputs.package_matrix) }}
     defaults:
       run:
         working-directory: repo-build-release
