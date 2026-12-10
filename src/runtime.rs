@@ -3909,11 +3909,37 @@ mod persistence_tests {
     use super::*;
 
     async fn runtime(root: &Path, tick_ms: u64, autosave_steps: u64) -> Arc<RuntimeManager> {
+        runtime_with_background(root, tick_ms, autosave_steps, 0, 100).await
+    }
+
+    /// For tests that drive the workspace by hand and call
+    /// `maybe_refresh_workspace_from_disk` themselves. The maintenance pass
+    /// makes the same call every reconcile interval, and both back off on
+    /// contention (writer `try_lock`, engine `try_lock`). When they collide,
+    /// both skip that pass, and a test that asserts right after its own call
+    /// sees nothing loaded; a loaded CI runner widens that window. Here the
+    /// first scheduler tick and maintenance pass are an hour away, so neither
+    /// runs during the test.
+    async fn runtime_without_background(
+        root: &Path,
+        tick_ms: u64,
+        autosave_steps: u64,
+    ) -> Arc<RuntimeManager> {
+        runtime_with_background(root, tick_ms, autosave_steps, 3_600_000, 3_600_000).await
+    }
+
+    async fn runtime_with_background(
+        root: &Path,
+        tick_ms: u64,
+        autosave_steps: u64,
+        initial_reconcile_delay_ms: u64,
+        reconcile_interval_ms: u64,
+    ) -> Arc<RuntimeManager> {
         RuntimeManager::new(RuntimeConfig {
             root_dir: root.to_path_buf(),
             tick_interval_ms: tick_ms,
-            reconcile_interval_ms: 100,
-            initial_reconcile_delay_ms: 0,
+            reconcile_interval_ms,
+            initial_reconcile_delay_ms,
             autosave_steps,
             autosave_min_interval_ms: 0,
             continuum: None,
@@ -4038,7 +4064,7 @@ mod persistence_tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn own_files_are_not_reloaded_whatever_the_clocks_say() {
         let root = temp_root("own");
-        let runtime = runtime(&root, 1000, u64::MAX).await;
+        let runtime = runtime_without_background(&root, 1000, u64::MAX).await;
         let handle = workspace(&runtime, "own").await;
         runtime.step_workspace_once(handle.clone()).await.unwrap();
         let saved = engine_step(&handle);
@@ -4064,7 +4090,7 @@ mod persistence_tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn another_writers_files_are_loaded_once() {
         let root = temp_root("foreign");
-        let runtime = runtime(&root, 1000, u64::MAX).await;
+        let runtime = runtime_without_background(&root, 1000, u64::MAX).await;
         let handle = workspace(&runtime, "shared").await;
         runtime.step_workspace_once(handle.clone()).await.unwrap();
         let foreign_json = handle
