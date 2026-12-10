@@ -747,8 +747,9 @@ mod resource_tests {
 // Auto-pacing: a step loop (a whole network or one node's shard) asks its
 // Pacer before each step. Under memory pressure it sheds optional structural
 // work (growth), slows down, holds, and as a last resort pauses the network
-// (state kept in memory, resumable) instead of being OOM-killed or taking the
-// host down with it. `NM_RESOURCE_PACING=0` disables it.
+// (state kept in memory) instead of being OOM-killed or taking the host down
+// with it. Once memory has stayed below critical for a settling period it
+// resumes the network it paused. `NM_RESOURCE_PACING=0` disables it.
 // ---------------------------------------------------------------------------
 
 static SHED_OPTIONAL: AtomicBool = AtomicBool::new(false);
@@ -769,6 +770,10 @@ pub enum PaceAction {
     Hold(Duration),
     /// Critical for longer than the grace period: pause the network.
     Pause(String),
+    /// Memory has stayed below critical for the settling period since a
+    /// pause: resume the network if the pause is still the pacer's own. Step
+    /// now.
+    Resume(String),
 }
 
 pub struct Pacer {
@@ -780,6 +785,20 @@ pub struct Pacer {
     max_delay: Duration,
     grace: Duration,
     critical_since: Option<Instant>,
+    /// How long memory must stay below critical before a pause is undone.
+    resume_after: Duration,
+    /// The settling period after a first pause.
+    base_resume_after: Duration,
+    /// Ceiling of the settling period while the network keeps relapsing.
+    max_resume_after: Duration,
+    /// A pause this soon after a resume doubles the settling period.
+    relapse_window: Duration,
+    /// When this pacer last resumed the network.
+    last_resume: Option<Instant>,
+    /// This pacer paused the network and has not resumed it yet.
+    paused: bool,
+    /// Since when memory has been below critical while paused.
+    calm_since: Option<Instant>,
 }
 
 impl Pacer {
@@ -800,6 +819,13 @@ impl Pacer {
             max_delay: Duration::from_millis(env_ms("NM_PACE_MAX_DELAY_MS", 50)),
             grace: Duration::from_secs(env_ms("NM_PRESSURE_CRITICAL_GRACE_S", 30)),
             critical_since: None,
+            resume_after: Duration::from_secs(env_ms("NM_PRESSURE_RESUME_AFTER_S", 30)),
+            base_resume_after: Duration::from_secs(env_ms("NM_PRESSURE_RESUME_AFTER_S", 30)),
+            max_resume_after: Duration::from_secs(env_ms("NM_PRESSURE_RESUME_MAX_S", 1800)),
+            relapse_window: Duration::from_secs(600),
+            last_resume: None,
+            paused: false,
+            calm_since: None,
         }
     }
 
@@ -865,22 +891,56 @@ impl Pacer {
     }
 
     fn action(&mut self) -> PaceAction {
-        match self.level {
-            PressureLevel::Normal => PaceAction::Continue,
-            PressureLevel::Warn => PaceAction::Delay(self.delay),
-            PressureLevel::Critical => {
-                let since = self.critical_since.get_or_insert_with(Instant::now);
-                if since.elapsed() >= self.grace {
-                    self.critical_since = None;
-                    PaceAction::Pause(format!(
-                        "{}: memory critical for {} s; paused (state kept, resume once memory is freed)",
-                        self.label,
-                        self.grace.as_secs()
-                    ))
+        if self.level == PressureLevel::Critical {
+            self.calm_since = None;
+            let since = self.critical_since.get_or_insert_with(Instant::now);
+            if since.elapsed() >= self.grace {
+                self.critical_since = None;
+                self.paused = true;
+                // A network that runs out of memory again soon after a
+                // resume waits twice as long next time, so a node that is
+                // simply too small does not flap between running and paused.
+                let relapsed = self
+                    .last_resume
+                    .is_some_and(|at| at.elapsed() < self.relapse_window);
+                self.resume_after = if relapsed {
+                    (self.resume_after * 2)
+                        .max(self.base_resume_after)
+                        .min(self.max_resume_after)
                 } else {
-                    PaceAction::Hold(Duration::from_millis(500))
-                }
+                    self.base_resume_after
+                };
+                return PaceAction::Pause(format!(
+                    "{}: memory critical for {} s; paused (state kept, resumes after {} s below critical)",
+                    self.label,
+                    self.grace.as_secs(),
+                    self.resume_after.as_secs()
+                ));
             }
+            return PaceAction::Hold(Duration::from_millis(500));
+        }
+        if self.paused {
+            // Below critical the paused network holds no more memory than it
+            // did when it was paused, so waiting for the normal band could
+            // wait for ever: its own retained state keeps headroom in the
+            // warning band. Resume after a settling period instead; the
+            // warning band still slows it and sheds growth.
+            let calm = *self.calm_since.get_or_insert_with(Instant::now);
+            if calm.elapsed() >= self.resume_after {
+                self.paused = false;
+                self.calm_since = None;
+                self.last_resume = Some(Instant::now());
+                return PaceAction::Resume(format!(
+                    "{}: memory below critical for {} s; resumed ({})",
+                    self.label,
+                    self.resume_after.as_secs(),
+                    self.level.as_str()
+                ));
+            }
+        }
+        match self.level {
+            PressureLevel::Warn => PaceAction::Delay(self.delay),
+            _ => PaceAction::Continue,
         }
     }
 }
@@ -889,8 +949,16 @@ impl Pacer {
 mod pacer_tests {
     use super::*;
 
+    /// The pacers share the process-wide shed flag; run them one at a time.
+    static PACER_TESTS: Mutex<()> = Mutex::new(());
+
+    fn serial() -> std::sync::MutexGuard<'static, ()> {
+        PACER_TESTS.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     #[test]
     fn pacer_slows_holds_and_pauses_under_pressure_then_recovers() {
+        let _serial = serial();
         let mut p = Pacer::new("test");
         p.enabled = true;
         p.grace = Duration::ZERO;
@@ -903,9 +971,82 @@ mod pacer_tests {
         assert!(shed_optional_work());
         p.apply(PressureLevel::Critical, "");
         assert!(matches!(p.action(), PaceAction::Pause(_)));
+        p.resume_after = Duration::ZERO;
         p.apply(PressureLevel::Normal, "");
+        assert!(matches!(p.action(), PaceAction::Resume(_)));
         assert_eq!(p.action(), PaceAction::Continue);
         assert!(!shed_optional_work());
+    }
+
+    #[test]
+    fn a_pause_is_undone_only_after_a_calm_period_below_critical() {
+        let _serial = serial();
+        let mut p = Pacer::new("test");
+        p.enabled = true;
+        p.grace = Duration::ZERO;
+        p.base_resume_after = Duration::from_secs(3600);
+        p.apply(PressureLevel::Critical, "");
+        assert!(matches!(p.action(), PaceAction::Pause(_)));
+
+        // Back in the warning band but not yet settled: keep the pause.
+        p.apply(PressureLevel::Warn, "");
+        assert!(matches!(p.action(), PaceAction::Delay(_)));
+        assert!(p.calm_since.is_some());
+
+        // A relapse restarts the settling period.
+        p.apply(PressureLevel::Critical, "");
+        assert!(matches!(p.action(), PaceAction::Pause(_)));
+        assert!(p.calm_since.is_none());
+
+        // Settled in the warning band: resume once, then pace as usual.
+        p.resume_after = Duration::ZERO;
+        p.apply(PressureLevel::Warn, "");
+        match p.action() {
+            PaceAction::Resume(reason) => assert!(reason.contains("resumed (warn)"), "{reason}"),
+            other => panic!("expected a resume, got {other:?}"),
+        }
+        assert!(matches!(p.action(), PaceAction::Delay(_)));
+        p.apply(PressureLevel::Normal, "");
+    }
+
+    #[test]
+    fn repeated_relapses_back_off_the_resume_up_to_a_ceiling() {
+        let _serial = serial();
+        let mut p = Pacer::new("test");
+        p.enabled = true;
+        p.grace = Duration::ZERO;
+        p.base_resume_after = Duration::from_secs(30);
+        p.max_resume_after = Duration::from_secs(100);
+        let pause = |p: &mut Pacer| {
+            p.apply(PressureLevel::Critical, "");
+            assert!(matches!(p.action(), PaceAction::Pause(_)));
+            p.resume_after
+        };
+
+        assert_eq!(pause(&mut p), Duration::from_secs(30));
+        // Each relapse soon after a resume doubles the wait, up to the cap.
+        p.last_resume = Some(Instant::now());
+        assert_eq!(pause(&mut p), Duration::from_secs(60));
+        p.last_resume = Some(Instant::now());
+        assert_eq!(pause(&mut p), Duration::from_secs(100));
+        p.last_resume = Some(Instant::now());
+        assert_eq!(pause(&mut p), Duration::from_secs(100));
+        // A pause long after the last resume starts from the base again.
+        p.relapse_window = Duration::ZERO;
+        assert_eq!(pause(&mut p), Duration::from_secs(30));
+        p.apply(PressureLevel::Normal, "");
+    }
+
+    #[test]
+    fn a_pacer_that_never_paused_never_resumes() {
+        let _serial = serial();
+        let mut p = Pacer::new("test");
+        p.enabled = true;
+        p.resume_after = Duration::ZERO;
+        p.apply(PressureLevel::Warn, "");
+        assert!(matches!(p.action(), PaceAction::Delay(_)));
+        p.apply(PressureLevel::Normal, "");
+        assert_eq!(p.action(), PaceAction::Continue);
     }
 }
 
