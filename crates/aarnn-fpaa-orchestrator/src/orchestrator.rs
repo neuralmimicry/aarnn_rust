@@ -1035,6 +1035,7 @@ impl Orchestrator {
             prior_sd: self.cfg.prior_sd,
             noise_floor: self.cfg.es.noise_floor,
             switch_margin: self.cfg.switch_margin,
+            hardware_board: self.board.is_hardware(),
         };
         let sel = selection::select(&input, &mut self.rng);
         let chosen = sel.chosen;

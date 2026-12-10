@@ -76,6 +76,12 @@ These variables tune the service:
 | `AMES_FPAA_RTT_THRESHOLD_MS` | 5 | Boards further than this from a node do not count as reachable for it |
 | `AMES_FPAA_PACK_THRESHOLD` | 0.85 | Packing efficiency at which a board counts as fully exploited |
 | `AMES_FPAA_UNMET_WINDOW_S` | 120 | How long unmet demand must persist before a board is recommended |
+| `AMES_USEFULNESS_WEIGHTS` | `possible=0.3,effective=0.3,practical=0.15,efficient=0.15,cost=0.1` | Usefulness weights (PROPOSED): the circuit table order and the pruning order |
+| `AMES_STORAGE_INTERVAL_S` / `AMES_STORAGE_PRUNE` | 300 / `on` | Storage pass period; `on`, `dry_run` or `off` |
+| `AMES_STORAGE_TIGHT_FREE_PCT` / `AMES_STORAGE_TARGET_FREE_PCT` | 10 / 15 | Tight below this free percentage on the store or discovery filesystem; prune until the target (hysteresis) |
+| `AMES_STORAGE_QUOTA_BYTES` / `AMES_STORAGE_QUOTA_TARGET_PCT` | unset / 90 | Optional quota on the bytes AMES owns (`20G`); prune to this share of it |
+| `AMES_STORAGE_KEEP_PER_KERNEL` / `AMES_STORAGE_KEEP_PER_TYPE` | 5 / 2 | Most useful circuits never pruned per kernel and per circuit type |
+| `AMES_STORAGE_MAX_ACTIONS` / `AMES_STORAGE_GRACE_S` | 1000 / 3600 | Deletions per pass; files newer than this are never pruned. Policy and protections: [docs/ames/hub-retention-and-ranking.md](../../docs/ames/hub-retention-and-ranking.md) |
 | `AMES_DISCOVERY` | `off` | Autonomous discovery: `off`, `plan` (prioritise, queue, rank, publish; submit nothing) or `run`. All `AMES_DISCOVERY_*`, `AMES_GAIL_*` and `AMES_CONDUCTOR_*` settings are in [docs/ames/autonomous-discovery.md](../../docs/ames/autonomous-discovery.md) |
 
 ## Auth
@@ -97,13 +103,15 @@ Service-account tokens work with their explicit grants only, and get no human fa
 
 All `/api/ames/v1/*` routes need auth. Errors are JSON, `{"error": code, "message": text}`, with proper status codes.
 
+Only working circuits leave AMES: the paths consumers use return or accept only circuits working for the use asked (`use=functional` by default), and refuse others with 409 `not_working` and the `reasons`. `include=all` lists everything for the AMES-internal views (the GUI, research). Fabrication paths (`pcb*`, `bom`) need the hardware form of the use. See [docs/ames/hub-retention-and-ranking.md](../../docs/ames/hub-retention-and-ranking.md).
+
 | Method and path | Access | Returns |
 |---|---|---|
 | `GET /healthz` | public | `{"ok":true}` |
 | `GET /readyz` | public | 200 once the circuit directory has been scanned, else 503 |
 | `GET /metrics` | public | Prometheus text |
-| `GET /circuits?substrate=&layer=&limit=` | observe | Summaries, newest first |
-| `GET /circuits/{id}` | observe | The full `CircuitRecord` |
+| `GET /circuits?substrate=&layer=&limit=&sort=&kernel=&type=&include=&use=` | observe | Summaries of working records, ordered by usefulness (PROPOSED) across kernels and circuit types; `sort=global\|newest`; `include=all` for every record |
+| `GET /circuits/{id}` | observe | The full `CircuitRecord` (409 `not_working` unless working, or `include=all`) |
 | `GET /circuits/{id}/netlist` | observe | `.cir` text |
 | `GET /circuits/{id}/waveforms?periods=N` | observe | 202 `{"status":"pending"}` until ready, then traces V1 to V3, `freq_hz` and `vpp` |
 | `GET /circuits/{id}/pcb` | observe | 202 until ready, then the layout JSON |
@@ -116,12 +124,14 @@ All `/api/ames/v1/*` routes need auth. Errors are JSON, `{"error": code, "messag
 | `GET /experiments/{name}` | observe | One of them |
 | `GET /capacity` | observe | Slots, unmet demand, unavailable kernels, PCB candidates, alternatives, BOM costs, `by_host`, `by_node`, `migration`, `recommendations` |
 | `GET /discovery` | observe | Discovery loop: mode, gates, priorities with reasons, queue, running, decisions, promotions, hardware windows waiting for approval, adviser notes |
-| `GET /discovery/fronts` | observe | Ranked candidates (Pareto fronts, functional-first, verdicts apart) per kernel, context and device |
-| `GET /discovery/best` | observe | Best-known design per kernel and context (simulated) and best measured rhythm circuit per context: what orchestrators pull |
+| `GET /discovery/fronts` | observe | Ranked working candidates (Pareto fronts, functional-first, verdicts apart) per kernel, context and device; `include=all` for every candidate |
+| `GET /discovery/best?use=` | observe | Best-known working design per kernel and context (simulated) and best working measured rhythm circuit per context, with the counts and evidence nodes recheck: what orchestrators pull |
+| `GET /usefulness?include=&use=&sort=&kernel=&type=&kind=&limit=` | observe | The circuit table: every record and kernel design with usefulness (PROPOSED), `working_for`, circuit type and rank, interleaved across kernels and types |
+| `GET /storage` | observe | Storage accounting, pressure, protections and the pruning audit |
 | `GET /discovery/calibration` | observe | Measured over predicted per board, chip and CAB clock from hardware records, with drift per day |
 | `GET /discovery/registry` | observe | The kernel registry the loop plans from |
 | `POST /discovery/approvals/{id}` | control | `{"decision": "approve"\|"reject", "note"}` for a waiting hardware window; refused with auth off. Records the decision only |
-| `GET /events` | observe | SSE: `hello`, `circuit`, `experiment`, `job`, `fleet` |
+| `GET /events` | observe | SSE: `hello`, `circuit`, `experiment`, `job`, `fleet`, `discovery`, `storage` |
 | `GET /fpaa/boards` | observe | The registry, with liveness and leases |
 | `POST /circuits` | use | Ingest a record: validated, stored atomically; identical content is idempotent |
 | `POST /fpaa/boards/heartbeat` | use | Gateway heartbeat |
@@ -148,6 +158,8 @@ FPAA capacity and recommendations:
 - `ames_fpaa_pcb_candidates`
 - `ames_fpaa_alternative_circuits`
 - `ames_fpaa_pcb_bom_cost_gbp{circuit}`
+
+Storage and usefulness (additive): `ames_storage_bytes{area,kind,category,kernel}`, `ames_storage_files{...}`, `ames_storage_category_bytes{category}`, `ames_storage_owned_bytes`, `ames_storage_quota_bytes`, `ames_storage_fs_size_bytes{area}`, `ames_storage_fs_avail_bytes{area}`, `ames_storage_fs_free_ratio{area}`, `ames_storage_pressure_tight`, `ames_storage_pruning`, `ames_storage_protected{guard}`, `ames_storage_pruned_bytes_total{kind}`, `ames_storage_prune_actions_total{action}`, `ames_storage_last_pass_unix_s`, `ames_circuit_usefulness_best{kernel,circuit_type,label="PROPOSED"}`, `ames_circuits_held{kernel}` and `ames_circuits_working{kernel,use}`.
 
 Service internals:
 
@@ -212,8 +224,9 @@ Service internals:
 
 The UI is a single page embedded in the binary: vanilla JavaScript, no CDN, a strict Content-Security-Policy. It uses the NeuralMimicry look (the Conductor header, palette, cards and icon). It works under `AMES_BASE_PATH`. Tabs and controls support the keyboard, and status regions are announced.
 
-- **Circuits.** Filters (substrate, layer, search) and a table with a substrate badge on every row: FPAA hardware, or simulated board.
-- **Circuit detail.** The substrate shows prominently, with a notice on simulated records. Tabs:
+- **Circuits.** Every circuit permutation (provenance records and kernel designs) ordered by usefulness (PROPOSED) across kernels and circuit types, with filters (order, kernel, type, kind, working, substrate, search). Each row has its substrate badge, the uses it is working for (or why not) and whether it was promoted or pruned.
+- **Storage.** Pressure, filesystems, bytes by category, kind and kernel, protections and the pruning audit.
+- **Circuit detail.** The substrate shows prominently, with a notice on simulated records, and the consumer gate for each use (with a notice when consumers never receive the circuit). Tabs:
   - **Overview:** description, the AARNN kernel portion, the runner interface, evidence, the FPAA reproduction bytes and the SPICE check.
   - **SPICE:** the netlist (copy and download), the components table and the connections table.
   - **Oscilloscope:**

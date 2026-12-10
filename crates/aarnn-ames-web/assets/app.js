@@ -183,14 +183,14 @@
     const v = parts[0] || "circuits";
     if (v === "circuits" && parts[1]) return { view: "circuit", id: parts[1], tab: parts[2] || "overview" };
     if (v === "experiments" && parts[1]) return { view: "experiment", name: parts[1] };
-    if (["circuits", "experiments", "fleet", "capacity", "discovery"].includes(v)) return { view: v };
+    if (["circuits", "experiments", "fleet", "capacity", "discovery", "storage"].includes(v)) return { view: v };
     return { view: "circuits" };
   }
 
   const VIEWS = {
     circuits: renderCircuits, circuit: renderCircuit, experiments: renderExperiments,
     experiment: renderExperiment, fleet: renderFleet, capacity: renderCapacity,
-    discovery: renderDiscovery,
+    discovery: renderDiscovery, storage: renderStorage,
   };
 
   // Navigation: a new view. The old content keeps its height while the new
@@ -232,7 +232,7 @@
   // <details>, focus and caret. It waits while the reader is typing,
   // choosing, dragging or selecting text, and runs at most every few seconds
   // per view (a fleet sends an event for every heartbeat and demand report).
-  const MIN_REFRESH_MS = { circuits: 3000, experiments: 3000, fleet: 10000, capacity: 10000, discovery: 10000 };
+  const MIN_REFRESH_MS = { circuits: 5000, experiments: 3000, fleet: 10000, capacity: 10000, discovery: 10000, storage: 10000 };
   const IDLE_BEFORE_REFRESH_MS = 6000;
   const refreshState = { inFlight: false, again: false, last: 0, timer: null, dirty: false, lastHtml: null, activity: 0, pointerDown: false, feed: "" };
 
@@ -356,52 +356,88 @@
   });
 
   // ---------------------------------------------------------------- circuits
-  const listState = { substrate: "", layer: "", search: "" };
+  // Every circuit permutation AMES holds (provenance records and kernel
+  // designs), ordered by usefulness (PROPOSED) interleaved across kernels and
+  // circuit types. This is the AMES-internal view, so it lists everything
+  // (include=all); consumers only ever get working circuits.
+  const listState = { sort: "usefulness", kernel: "", type: "", kind: "", working: "", substrate: "", search: "" };
+
+  function usefulnessCell(u) {
+    const a = u.axes;
+    return h("span", {
+      class: "mono",
+      title: "PROPOSED usefulness: possible " + fmt(a.possible, 2) + ", effective " + fmt(a.effective, 2) + ", practical " + fmt(a.practical, 2) + ", efficient " + fmt(a.efficient, 2) + ", lowest cost " + fmt(a.cost, 2),
+    }, fmt(u.score, 3));
+  }
+  function workingBadges(w, why) {
+    if (!w || !w.length) return h("span", { class: "badge fail", title: (why || []).join("; ") || "not working for any use" }, "not working");
+    return h("span", {}, w.map((u) => h("span", { class: "badge pass", title: "working for " + u + " use" }, u.replace("_", " "))));
+  }
 
   async function renderCircuits(seq, target) {
-    const q = new URLSearchParams();
-    if (listState.substrate) q.set("substrate", listState.substrate);
-    if (listState.layer !== "") q.set("layer", listState.layer);
-    const r = await api("/circuits" + (q.toString() ? "?" + q : ""));
+    const q = new URLSearchParams({ include: "all" });
+    if (listState.sort !== "usefulness") q.set("sort", listState.sort);
+    if (listState.kernel) q.set("kernel", listState.kernel);
+    if (listState.type) q.set("type", listState.type);
+    if (listState.kind) q.set("kind", listState.kind);
+    // Totals and the filter options come from the unfiltered table.
+    const filtered = listState.kernel || listState.type || listState.kind;
+    const [r, all] = await Promise.all([api("/usefulness?" + q), filtered ? api("/usefulness?include=all&limit=1") : null]);
     if (seq !== renderSeq) return;
     setStatus("auth-status", "Access ok", "ok");
-    const all = r.body;
-    const hw = all.filter((c) => c.substrate === "fpaa_hardware").length;
-    const sub = h("select", { id: "f-sub", onchange: (e) => { listState.substrate = e.target.value; refresh(true); } },
-      h("option", { value: "" }, "All substrates"),
-      h("option", { value: "fpaa_hardware" }, "FPAA hardware"),
-      h("option", { value: "fpaa_simulated" }, "Simulated board"));
-    sub.value = listState.substrate;
-    const layer = h("input", { id: "f-layer", type: "number", min: "0", value: listState.layer, placeholder: "any" });
-    layer.addEventListener("change", (e) => { listState.layer = e.target.value.trim(); refresh(true); });
-    const search = h("input", { id: "f-search", type: "search", value: listState.search, placeholder: "title, id or demand" });
+    const t = r.body, every = all ? all.body : t;
+    const rows0 = t.rows;
+    const select = (id, opts, value, on) => {
+      const el = h("select", { id, onchange: (e) => on(e.target.value) }, opts.map(([v, l]) => h("option", { value: v }, l)));
+      el.value = value;
+      return el;
+    };
+    const sortSel = select("f-sort", [["usefulness", "Usefulness, across kernels and types"], ["global", "Usefulness, one list"], ["newest", "Newest first"]], listState.sort, (v) => { listState.sort = v; refresh(true); });
+    const kernelSel = select("f-kernel", [["", "All kernels"]].concat(every.kernels.map((k) => [k.name, k.name + " (" + k.working + "/" + k.circuits + " working)"])), listState.kernel, (v) => { listState.kernel = v; refresh(true); });
+    const typeSel = select("f-type", [["", "All circuit types"]].concat(every.types.map((k) => [k.name, k.name + " (" + k.circuits + ")"])), listState.type, (v) => { listState.type = v; refresh(true); });
+    const kindSel = select("f-kind", [["", "Records and designs"], ["record", "Provenance records"], ["design", "Kernel designs (simulated)"]], listState.kind, (v) => { listState.kind = v; refresh(true); });
+    const workSel = select("f-working", [["", "Working or not"], ["working", "Working only"], ["not", "Not working only"]], listState.working, (v) => { listState.working = v; drawRows(); });
+    const subSel = select("f-sub", [["", "All substrates"], ["fpaa_hardware", "FPAA hardware"], ["fpaa_simulated", "Simulated board"], ["simulated", "Simulated design"]], listState.substrate, (v) => { listState.substrate = v; drawRows(); });
+    const search = h("input", { id: "f-search", type: "search", value: listState.search, placeholder: "title, id, kernel or type" });
     search.addEventListener("input", (e) => { listState.search = e.target.value; drawRows(); });
     const tableHost = h("div");
     function drawRows() {
-      const rows = all.filter((c) => !listState.search || (c.title + " " + c.id + " " + c.demand).toLowerCase().includes(listState.search.toLowerCase()));
+      const needle = listState.search.toLowerCase();
+      const rows = rows0.filter((c) => (!needle || (c.title + " " + c.id + " " + c.kernel + " " + c.circuit_type).toLowerCase().includes(needle))
+        && (!listState.substrate || c.substrate === listState.substrate)
+        && (listState.working === "" || (listState.working === "working") === (c.working_for.length > 0)));
       fill(tableHost, rows.length ? table([
-        { label: "Circuit", render: (c) => h("div", {}, h("a", { class: "row-link", href: "#/circuits/" + encodeURIComponent(c.id) }, c.title), h("div", { class: "muted small mono" }, c.id)) },
-        { label: "Substrate", render: (c) => substrateBadge(c.substrate) },
-        { label: "Measured Hz", key: "measured_hz", num: true, digits: 4 },
-        { label: "Error %", key: "error_vs_requested_pct", num: true, digits: 3 },
-        { label: "Layer", key: "layer", num: true, digits: 0 },
-        { label: "Demand", key: "demand" },
-        { label: "Reward", key: "reward", num: true, digits: 3 },
-        { label: "SPICE", render: (c) => c.spice_ok === null ? h("span", { class: "muted" }, "none") : h("span", { class: "badge " + (c.spice_ok ? "pass" : "fail") }, c.spice_ok ? "ok" : "off") },
-        { label: "Logged", render: (c) => when(c.logged_unix_s) },
-      ], rows, "FPAA circuits") : h("p", { class: "muted" }, "No circuits match. Records appear here as orchestrators log them (index.jsonl tail and periodic rescan)."));
+        { label: "#", key: "rank", num: true, digits: 0 },
+        { label: "Circuit", render: (c) => h("div", {},
+          c.kind === "record" ? h("a", { class: "row-link", href: "#/circuits/" + encodeURIComponent(c.id) }, c.title) : h("a", { class: "row-link", href: "#/discovery" }, c.title),
+          h("div", { class: "muted small mono" }, c.id)) },
+        { label: "Kind", render: (c) => h("span", { class: "badge kind" }, c.kind) },
+        { label: "Kernel", render: (c) => h("span", {}, c.kernel, h("span", { class: "muted small" }, " #" + c.kernel_rank)) },
+        { label: "Type", key: "circuit_type" },
+        { label: "Substrate", render: (c) => c.substrate === "simulated" ? h("span", { class: "badge sim", title: "SIMULATED harness result" }, "Simulated design") : substrateBadge(c.substrate) },
+        { label: "Usefulness (PROPOSED)", render: (c) => usefulnessCell(c.usefulness), num: true },
+        { label: "Working for", render: (c) => workingBadges(c.working_for, c.detail && c.detail.not_working_because) },
+        { label: "Stored", render: (c) => c.pruned ? h("span", { class: "badge stale", title: "run files pruned under storage pressure; the digest stays" }, "pruned") : c.promoted ? h("span", { class: "badge pass" }, "promoted") : "–" },
+        { label: "Logged", render: (c) => c.logged_unix_s ? when(c.logged_unix_s) : "–" },
+      ], rows, "Circuits") : h("p", { class: "muted" }, "No circuits match. Records appear as orchestrators log them; kernel designs as discovery results arrive."));
     }
     drawRows();
-    fill(target, 
+    fill(target,
       h("div", { class: "section-head" }, h("h2", { class: "section-title" }, "Circuits"),
         h("button", { class: "secondary", type: "button", onclick: () => refresh(true) }, "Refresh")),
       h("div", { class: "cards" },
-        card("Circuits", String(all.length), "newest first"),
-        card("FPAA hardware", String(hw), "measured on a chip"),
-        card("Simulated board", String(all.length - hw), "models, never hardware evidence")),
+        card("Circuits held", String(every.total), every.kernels.length + " kernels, " + every.types.length + " circuit types"),
+        card("Working", String(every.working), "only these leave AMES"),
+        card("Shown", String(t.matching), t.order === "usefulness_interleaved" ? "best of every kernel and type first" : t.order === "usefulness_global" ? "one usefulness list" : "newest first")),
+      notice("Usefulness is PROPOSED: a weighted mean of possible, effective, practical, efficient and lowest cost (weights " +
+        Object.entries(t.weights).map(([k, v]) => k + " " + v).join(", ") + "). It orders this table and decides which circuits storage pruning drops first; it never changes a verdict. Consumers (nodes, orchestrators, PCB and BOM downloads) only ever get working circuits.", "info"),
       h("div", { class: "filters" },
-        h("label", { for: "f-sub" }, "Substrate", sub),
-        h("label", { for: "f-layer" }, "Layer", layer),
+        h("label", { for: "f-sort" }, "Order", sortSel),
+        h("label", { for: "f-kernel" }, "Kernel", kernelSel),
+        h("label", { for: "f-type" }, "Type", typeSel),
+        h("label", { for: "f-kind" }, "Kind", kindSel),
+        h("label", { for: "f-working" }, "Working", workSel),
+        h("label", { for: "f-sub" }, "Substrate", subSel),
         h("label", { for: "f-search" }, "Search", search)),
       tableHost);
     live.refresh = true;
@@ -417,7 +453,11 @@
 
   async function renderCircuit(seq) {
     const id = route.id;
-    const r = await api("/circuits/" + encodeURIComponent(id));
+    const enc = encodeURIComponent(id);
+    // The record itself (internal view), and what a consumer would get for
+    // each use: the same gate every consumer path applies.
+    const gate = (use) => api("/circuits/" + enc + "?use=" + use).then(() => ({ use, ok: true })).catch((e) => ({ use, ok: false, why: e.body && e.body.reasons ? e.body.reasons : [e.message] }));
+    const [r, ...gates] = await Promise.all([api("/circuits/" + enc + "?include=all"), gate("functional"), gate("hardware"), gate("biological")]);
     if (seq !== renderSeq) return;
     setStatus("auth-status", "Access ok", "ok");
     const rec = r.body;
@@ -454,6 +494,9 @@
         substrateBadge(rec.substrate, true)),
       h("div", { class: "muted small mono" }, id + " · logged " + when(rec.logged_unix_s) + " · " + rec.board),
       hw ? null : notice("Simulated board: this record is a model of the FPAA, never evidence about hardware.", ""),
+      h("div", { class: "gate-row small" }, h("span", { class: "muted" }, "Consumer gate: "),
+        gates.map((g) => h("span", { class: "badge " + (g.ok ? "pass" : "fail"), title: g.ok ? "consumers may use it for " + g.use + " use" : g.why.join("; ") }, g.use + (g.ok ? " ok" : " refused")))),
+      gates[0].ok ? null : notice("Not working: consumers never receive this circuit (" + gates[0].why.join("; ") + "). Shown here because this is the AMES-internal view.", "warn"),
       tablist, panel);
     const fns = { overview: tabOverview, spice: tabSpice, scope: tabScope, pcb: tabPcb, compare: tabCompare };
     await fns[tab](rec, panel, seq, id);
@@ -502,7 +545,7 @@
       h("div", { class: "detail-grid" },
         h("div", { class: "block wide" },
           h("div", { class: "section-head" }, h("h3", {}, "Netlist"),
-            h("div", { class: "actions" }, copy, h("a", { class: "button secondary", href: API + "/circuits/" + encodeURIComponent(id) + "/netlist", download: id + ".cir" }, "Download .cir"))),
+            h("div", { class: "actions" }, copy, h("a", { class: "button secondary", href: API + "/circuits/" + encodeURIComponent(id) + "/netlist?include=all", download: id + ".cir" }, "Download .cir"))),
           h("pre", { class: "code", tabindex: "0", "aria-label": "SPICE netlist" }, s.netlist)),
         h("div", { class: "block" }, h("h3", {}, "Components"),
           table([
@@ -549,7 +592,7 @@
     periodsSel.addEventListener("change", () => { scopeState.periods = periodsSel.value; load(); });
     function load() {
       fill(host, pendingNote("Simulating in ngspice (queued on the worker pool)…"));
-      pollJob("/circuits/" + encodeURIComponent(id) + "/waveforms?periods=" + scopeState.periods, seq,
+      pollJob("/circuits/" + encodeURIComponent(id) + "/waveforms?include=all&periods=" + scopeState.periods, seq,
         () => fill(host, pendingNote("Simulating in ngspice (queued on the worker pool)…")),
         (w) => drawScope(host, w, rec),
         (e) => fill(host, errorBlock(e)));
@@ -717,19 +760,19 @@
     const host = h("div");
     const bomHost = h("div");
     fill(panel, host, bomHost);
-    pollJob("/circuits/" + encodeURIComponent(id) + "/pcb", seq,
+    pollJob("/circuits/" + encodeURIComponent(id) + "/pcb?include=all", seq,
       () => fill(host, pendingNote("Placing and autorouting (worker pool)…")),
       async (layout) => {
         let svgText = "";
         try {
-          const r = await fetch(API + "/circuits/" + encodeURIComponent(id) + "/pcb.svg", { credentials: "same-origin", headers: token ? { Authorization: "Bearer " + token } : {} });
+          const r = await fetch(API + "/circuits/" + encodeURIComponent(id) + "/pcb.svg?include=all", { credentials: "same-origin", headers: token ? { Authorization: "Bearer " + token } : {} });
           svgText = r.ok ? await r.text() : "";
         } catch (_) { svgText = ""; }
         if (seq !== renderSeq) return;
         drawPcb(host, layout, svgText, id);
       },
       (e) => fill(host, errorBlock(e)));
-    api("/circuits/" + encodeURIComponent(id) + "/bom").then((r) => { if (seq === renderSeq) drawBom(bomHost, r.body); }).catch((e) => fill(bomHost, errorBlock(e)));
+    api("/circuits/" + encodeURIComponent(id) + "/bom?include=all").then((r) => { if (seq === renderSeq) drawBom(bomHost, r.body); }).catch((e) => fill(bomHost, errorBlock(e)));
   }
 
   function drawPcb(host, L, svgText, id) {
@@ -802,9 +845,9 @@
             h("button", { type: "button", class: "secondary", "aria-label": "Zoom out", onclick: () => zoom(1.25, vb[0] + vb[2] / 2, vb[1] + vb[3] / 2) }, "−"),
             h("button", { type: "button", class: "secondary", onclick: () => { vb = vb0.slice(); apply(); } }, "Fit")),
           h("div", { class: "actions" },
-            h("a", { class: "button secondary", href: API + "/circuits/" + enc + "/pcb.svg", download: id + ".svg" }, "SVG"),
-            h("a", { class: "button secondary", href: API + "/circuits/" + enc + "/pcb.kicad.net", download: id + ".net" }, "KiCad .net"),
-            h("a", { class: "button secondary", href: API + "/circuits/" + enc + "/pcb", download: id + "-layout.json" }, "Layout JSON")),
+            h("a", { class: "button secondary", href: API + "/circuits/" + enc + "/pcb.svg?include=all", download: id + ".svg" }, "SVG"),
+            h("a", { class: "button secondary", href: API + "/circuits/" + enc + "/pcb.kicad.net?include=all", download: id + ".net" }, "KiCad .net"),
+            h("a", { class: "button secondary", href: API + "/circuits/" + enc + "/pcb?include=all", download: id + "-layout.json" }, "Layout JSON")),
           L.unrouted.length ? notice("Unrouted: " + L.unrouted.map((u) => u.net + " (" + u.pads.join(", ") + "): " + u.reason).join("; "), "bad") : h("div", { class: "muted small" }, "Every net is routed."),
           drc.ok ? null : h("ul", { class: "obs" }, drc.violations.slice(0, 20).map((v) => h("li", {}, v.kind + " " + v.nets.join("/") + " at (" + v.x + ", " + v.y + ") " + v.distance_mm + " < " + v.required_mm + " mm"))))),
       h("details", {}, h("summary", {}, "Placement and notes"),
@@ -827,7 +870,7 @@
 
   // ---------------------------------------------------------------- compare
   async function tabCompare(rec, panel, seq, id) {
-    const r = await api("/circuits/" + encodeURIComponent(id) + "/comparison");
+    const r = await api("/circuits/" + encodeURIComponent(id) + "/comparison?include=all");
     if (seq !== renderSeq) return;
     const c = r.body;
     const f = c.fpaa, s = c.software, d = c.deltas;
@@ -1125,7 +1168,7 @@
     }
   }
   async function renderDiscovery(seq, target) {
-    const [r, f, cal] = await Promise.all([api("/discovery"), api("/discovery/fronts"), api("/discovery/calibration")]);
+    const [r, f, cal] = await Promise.all([api("/discovery"), api("/discovery/fronts?include=all"), api("/discovery/calibration")]);
     if (seq !== renderSeq) return;
     setStatus("auth-status", "Access ok", "ok");
     const d = r.body, fr = f.body, c = cal.body, g = d.gates || {}, cfg = d.config || {};
@@ -1182,6 +1225,7 @@
           { label: "Per chip", render: (x) => String(x.candidate.per_chip) },
           { label: "Host IO", render: (x) => x.candidate.host_writes_per_step + "w " + x.candidate.host_reads_per_step + "r" },
           { label: "Front", render: (x) => (x.biological_front ? "biological " : "") + (x.functional_front ? "functional" : "") || "–" },
+          { label: "Working for", render: (x) => workingBadges(x.working_for) },
           { label: "Seed", key: "seed", num: true, digits: 0 },
         ], grp.ranked, "Ranked candidates")))) : h("p", { class: "muted" }, "No results yet."),
       h("h3", {}, "Decisions"), d.decisions.length ? table([
@@ -1206,6 +1250,63 @@
     live.refresh = true;
   }
 
+  // ---------------------------------------------------------------- storage
+  function bytes(n) {
+    if (n === null || n === undefined) return "–";
+    const u = ["B", "KiB", "MiB", "GiB", "TiB"];
+    let i = 0, v = n;
+    while (v >= 1024 && i < u.length - 1) { v /= 1024; i += 1; }
+    return (i ? v.toFixed(1) : String(v)) + " " + u[i];
+  }
+
+  async function renderStorage(seq, target) {
+    const r = await api("/storage");
+    if (seq !== renderSeq) return;
+    setStatus("auth-status", "Access ok", "ok");
+    const s = r.body, cfg = s.config, last = s.last;
+    if (!s.ready || !last) {
+      fill(target, h("h2", { class: "section-title" }, "Storage"), pendingNote("The first storage pass has not run yet."));
+      live.refresh = true;
+      return;
+    }
+    const a = last.accounting, p = last.pressure_after || last.pressure_before;
+    const usage = (m) => Object.entries(m).map(([k, v]) => ({ name: k, bytes: v.bytes, files: v.files })).sort((x, y) => y.bytes - x.bytes);
+    fill(target,
+      h("div", { class: "section-head" }, h("h2", { class: "section-title" }, "Storage"), h("button", { class: "secondary", type: "button", onclick: () => refresh(true) }, "Refresh")),
+      p && p.tight ? notice("Storage pressure is tight: " + p.reasons.join("; ") + ". The least useful circuits are pruned, heavy artefacts first.", "bad") : null,
+      cfg.prune !== "on" ? notice("Pruning is " + cfg.prune + " (AMES_STORAGE_PRUNE).", "warn") : null,
+      h("div", { class: "cards" },
+        card("AMES owns", bytes(a.owned_bytes), a.truncated ? "walk stopped at its file cap" : "store, discovery runs, state"),
+        card("Pressure", p ? (p.tight ? "tight" : "ok") : "–", "tight below " + cfg.tight_free_pct + " % free" + (cfg.quota_bytes ? " or over " + bytes(cfg.quota_bytes) : "") + "; prune to " + cfg.target_free_pct + " %"),
+        card("Pruning", s.episode ? "under way" : "idle", "never without tight pressure"),
+        card("Pruned since start", bytes(Object.values(s.pruned_bytes_total).reduce((x, y) => x + y, 0)), Object.entries(s.prune_actions_total).map(([k, v]) => v + " " + k).join(", ") || "nothing"),
+        card("Last pass", when(last.unix_s), s.passes + " passes, every " + cfg.interval_s + " s")),
+      h("p", { class: "muted small" }, s.policy),
+      h("h3", {}, "Filesystems"), p ? table([
+        { label: "Area", key: "area" }, { label: "Path", render: (f) => h("span", { class: "mono small" }, f.path) },
+        { label: "Size", render: (f) => f.stat ? bytes(f.stat.total_bytes) : "–" },
+        { label: "Free", render: (f) => f.stat ? bytes(f.stat.avail_bytes) : "–" },
+        { label: "Free %", render: (f) => f.free_pct === null ? "–" : fmt(f.free_pct, 1) },
+        { label: "State", render: (f) => h("span", { class: "badge " + (f.tight ? "fail" : "pass") }, f.tight ? "tight" : "ok") },
+      ], p.filesystems, "Filesystems") : null,
+      h("div", { class: "detail-grid" },
+        h("div", { class: "block" }, h("h3", {}, "By category"), table([{ label: "Category", key: "name" }, { label: "Bytes", render: (x) => bytes(x.bytes) }, { label: "Files", key: "files", num: true, digits: 0 }], usage(a.by_category), "By category")),
+        h("div", { class: "block" }, h("h3", {}, "By kind"), table([{ label: "Kind", key: "name" }, { label: "Bytes", render: (x) => bytes(x.bytes) }, { label: "Files", key: "files", num: true, digits: 0 }], usage(a.by_kind), "By kind")),
+        h("div", { class: "block" }, h("h3", {}, "By kernel"), table([{ label: "Kernel", key: "name" }, { label: "Bytes", render: (x) => bytes(x.bytes) }, { label: "Files", key: "files", num: true, digits: 0 }], usage(a.by_kernel), "By kernel")),
+        h("div", { class: "block" }, h("h3", {}, "Protected in the last pass"), kv(Object.entries(last.protected).map(([k, v]) => [k.replace("_", " "), v])))),
+      h("h3", {}, "Pruning audit"), s.recent_actions.length ? table([
+        { label: "When", render: (x) => when(x.unix_s) }, { label: "Action", render: (x) => h("span", { class: "badge " + (x.dry_run ? "kind" : "stale") }, x.action) },
+        { label: "Circuit", render: (x) => h("span", { class: "mono small" }, x.unit) }, { label: "Kernel", key: "kernel" },
+        { label: "Kind", key: "kind" }, { label: "Bytes", render: (x) => bytes(x.bytes) },
+        { label: "Usefulness", key: "usefulness", num: true, digits: 3 }, { label: "Why", key: "why" },
+      ], s.recent_actions, "Pruning audit") : h("p", { class: "muted" }, "Nothing pruned."),
+      h("details", {}, h("summary", {}, "Accounting by area, kind and kernel"), table([
+        { label: "Area", key: "area" }, { label: "Kind", key: "kind" }, { label: "Category", key: "category" }, { label: "Kernel", key: "kernel" },
+        { label: "Bytes", render: (x) => bytes(x.bytes) }, { label: "Files", key: "files", num: true, digits: 0 },
+      ], a.entries, "Accounting")));
+    live.refresh = true;
+  }
+
   // ---------------------------------------------------------------- live feed
   function connect() {
     if (token || typeof EventSource === "undefined") {
@@ -1219,7 +1320,8 @@
     es.addEventListener("circuit", () => { if (route.view === "circuits" || route.view === "capacity") scheduleRefresh(); });
     es.addEventListener("experiment", () => { if (route.view === "experiments") scheduleRefresh(); });
     es.addEventListener("fleet", () => { if (route.view === "fleet" || route.view === "capacity") scheduleRefresh(); });
-    es.addEventListener("discovery", () => { if (route.view === "discovery") scheduleRefresh(); });
+    es.addEventListener("discovery", () => { if (route.view === "discovery" || route.view === "circuits") scheduleRefresh(); });
+    es.addEventListener("storage", () => { if (route.view === "storage" || route.view === "circuits") scheduleRefresh(); });
     es.addEventListener("job", (ev) => {
       try {
         const d = JSON.parse(ev.data);

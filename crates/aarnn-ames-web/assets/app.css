@@ -117,6 +117,8 @@ tbody tr:hover { background: rgba(255, 255, 255, 0.03); }
 .badge.sim { background: rgba(245, 191, 88, 0.16); color: #ffd27a; border-color: rgba(245, 191, 88, 0.45); }
 .badge.stale, .badge.fail { background: rgba(239, 111, 89, 0.16); color: #ff9c8a; border-color: rgba(239, 111, 89, 0.4); }
 .badge.kind { background: var(--accent-soft); color: #f5d79a; border-color: rgba(217, 164, 65, 0.3); }
+.gate-row { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; margin: 8px 0 12px; }
+td .badge + .badge { margin-left: 4px; }
 .badge.big { font-size: 0.88rem; padding: 6px 14px; }
 .detail-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; }
 .block { padding: 14px; border-radius: 16px; border: 1px solid var(--line); background: rgba(255, 255, 255, 0.03); min-width: 0; }
