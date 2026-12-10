@@ -15,17 +15,23 @@
 * 01: AMPA/NMDA/GABA front-end. RAW is signed; positive drive is excitatory and
 * negative drive is inhibitory. AMPA/NMDA/GABA are state voltages and OUT is the
 * summed current-domain equivalent expressed as a voltage.
+* NMDA_MODEL=1 (default, the engine's Mg2+ block): the NMDA state integrates the
+* ungated input and OUT scales it by B(V) (E_NMDA - V) / NMDA_PEAK with
+* B(V) = 1 / (1 + MG_MM/3.57 exp(-MG_SLOPE V)) (Jahr & Stevens 1990).
+* NMDA_MODEL=0: the legacy input sigmoid with slope NMDA_SENS (0 = ungated).
 .subckt AARNN_SYNAPTIC_FILTER RAW VM AMPA NMDA GABA OUT VSS params:
 + TAU_AMPA=5m TAU_NMDA=100m TAU_GABA=10m NMDA_RATIO=0.25
 + SYN_GAIN=1 NMDA_SENS=0.04 ACH_GAIN=1 CSTATE=1u
++ NMDA_MODEL=1 MG_MM=1 MG_SLOPE=0.062 E_NMDA=0 NMDA_PEAK=10.826154443360835
 BEXC EXC VSS V={max(V(RAW,VSS),0)}
 BINH INH VSS V={max(-V(RAW,VSS),0)}
-* The membrane input is scaled from volts to mV before applying the software slope.
-BNMDAG NMDA_GATE VSS V={1/(1+exp(-NMDA_SENS*(V(VM,VSS)/1m+40)))}
+* The membrane input is scaled from volts to mV before applying the software slopes.
+BNMDAG NMDA_GATE VSS V={(NMDA_MODEL < 0.5 && NMDA_SENS > 0) ? 1/(1+exp(-NMDA_SENS*(V(VM,VSS)/1m+40))) : 1}
+BNMDAB NMDA_BLOCK VSS V={NMDA_MODEL > 0.5 ? (E_NMDA-V(VM,VSS)/1m)/(1+MG_MM/3.57*exp(-MG_SLOPE*V(VM,VSS)/1m))/NMDA_PEAK : 1}
 BAMPA_DRV AMPA VSS I={CSTATE*((1-NMDA_RATIO)*V(EXC,VSS)-V(AMPA,VSS))/TAU_AMPA}
 BNMDA_DRV NMDA VSS I={CSTATE*(NMDA_RATIO*V(EXC,VSS)*V(NMDA_GATE,VSS)-V(NMDA,VSS))/TAU_NMDA}
 BGABA_DRV GABA VSS I={CSTATE*(V(INH,VSS)-V(GABA,VSS))/TAU_GABA}
-BOUT OUT VSS V={SYN_GAIN*ACH_GAIN*(V(AMPA,VSS)+V(NMDA,VSS)-V(GABA,VSS))}
+BOUT OUT VSS V={SYN_GAIN*ACH_GAIN*(V(AMPA,VSS)+V(NMDA,VSS)*V(NMDA_BLOCK,VSS)-V(GABA,VSS))}
 RSTATE_A AMPA VSS 1G
 RSTATE_N NMDA VSS 1G
 RSTATE_G GABA VSS 1G

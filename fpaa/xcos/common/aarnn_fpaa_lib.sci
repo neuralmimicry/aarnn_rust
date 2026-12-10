@@ -22,7 +22,24 @@ function s = aarnn_signal(time_s, values)
     s = struct("time", time_s, "values", values);
 endfunction
 
-function [ampa, nmda, gaba, out] = aarnn_synaptic_filter(raw, vmem, dt_ms, ampa_tau_ms, nmda_tau_ms, gaba_tau_ms, nmda_ratio, synaptic_gain, nmda_voltage_sensitivity, ach_gain)
+// NMDA current factor of the Mg2+ block (src/aarnn/dynamics.rs
+// MgBlock::conductance_gate): B(V) (E - V) over the peak inward drive of the
+// 1 mM reference block, B(V) = 1 / (1 + [Mg]/3.57 exp(-k V)).
+function g = aarnn_nmda_mg_gate(v, mg_mm, slope_per_mv, e_rev_mv)
+    v = aarnn_clamp(v, -200.0, 200.0);
+    b = 1.0 / (1.0 + (mg_mm / 3.57) * exp(-slope_per_mv * v));
+    g = b * (e_rev_mv - v) / 10.826154443360835;
+endfunction
+
+// nmda_gate_model (optional, default 1): 1 is the engine's default Mg2+
+// block on the NMDA current ([Mg2+] 1 mM, 0.062 / mV, E 0 mV; the state
+// integrates ungated input and nmda_voltage_sensitivity is unused); 0 is the
+// legacy input sigmoid with slope nmda_voltage_sensitivity (0 = ungated).
+// The returned nmda is the state; out carries the gated current.
+function [ampa, nmda, gaba, out] = aarnn_synaptic_filter(raw, vmem, dt_ms, ampa_tau_ms, nmda_tau_ms, gaba_tau_ms, nmda_ratio, synaptic_gain, nmda_voltage_sensitivity, ach_gain, nmda_gate_model)
+    if argn(2) < 11 then
+        nmda_gate_model = 1;
+    end
     n = size(raw, 1);
     ampa = zeros(n, 1);
     nmda = zeros(n, 1);
@@ -40,16 +57,20 @@ function [ampa, nmda, gaba, out] = aarnn_synaptic_filter(raw, vmem, dt_ms, ampa_
         exc = max(val, 0.0);
         inh = max(-val, 0.0);
         gate = 1.0;
-        if nmda_voltage_sensitivity > 0.0 then
+        if nmda_gate_model == 0 & nmda_voltage_sensitivity > 0.0 then
             gate = aarnn_sigmoid(nmda_voltage_sensitivity * (vmem(i) + 40.0));
         end
         state_ampa = state_ampa * decay_ampa + exc * (1.0 - nmda_ratio);
         state_nmda = state_nmda * decay_nmda + exc * nmda_ratio * gate;
         state_gaba = state_gaba * decay_gaba + inh;
+        nmda_current = state_nmda;
+        if nmda_gate_model == 1 then
+            nmda_current = state_nmda * aarnn_nmda_mg_gate(vmem(i), 1.0, 0.062, 0.0);
+        end
         ampa(i) = state_ampa;
         nmda(i) = state_nmda;
         gaba(i) = state_gaba;
-        out(i) = (state_ampa + state_nmda - state_gaba) * synaptic_gain * ach_gain;
+        out(i) = (state_ampa + nmda_current - state_gaba) * synaptic_gain * ach_gain;
     end
 endfunction
 

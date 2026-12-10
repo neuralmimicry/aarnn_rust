@@ -19,6 +19,9 @@
 
 #![cfg(feature = "opencl")]
 
+use crate::aarnn::dynamics::{
+    NmdaGate, NmdaGateDeviceArgs, SynapticDriveParams, apply_synaptic_filter,
+};
 use crate::aarnn::plasticity::{
     ShortTermPlasticityParams, ShortTermPlasticityState, apply_weight_delta, release_draw,
     release_probability, stp_step,
@@ -29,6 +32,7 @@ use crate::gpu_api::{
     cl_device_id, cl_device_type,
 };
 use crate::neuron_kernels::{izh_transition, lif_transition};
+use ndarray::Array1;
 use opencl3::platform::get_platforms;
 use std::ptr;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -60,6 +64,29 @@ pub use crate::gpu_api::{
     Buffer, CL_INVALID_VALUE, CL_MEM_READ_ONLY, CL_MEM_READ_WRITE, CL_TRUE, ClError, ExecuteKernel,
     Result as ClResult,
 };
+
+/// Sets the NMDA gate arguments of the `syn_filter` kernels in the order the
+/// kernel sources declare them (after `vmem`).
+pub trait SetNmdaGateArgs<'a>: Sized {
+    /// # Safety
+    /// As [`ExecuteKernel::set_arg`]: the kernel must declare these
+    /// arguments at this position.
+    unsafe fn set_nmda_gate_args(self, gate: &'a NmdaGateDeviceArgs) -> Self;
+}
+
+impl<'a> SetNmdaGateArgs<'a> for ExecuteKernel<'a> {
+    unsafe fn set_nmda_gate_args(self, gate: &'a NmdaGateDeviceArgs) -> Self {
+        unsafe {
+            self.set_arg(&gate.model)
+                .set_arg(&gate.sensitivity)
+                .set_arg(&gate.mg_over_kd)
+                .set_arg(&gate.slope_per_mv)
+                .set_arg(&gate.e_rev_mv)
+                .set_arg(&gate.peak_drive_mv)
+                .set_arg(&gate.v_rest_mv)
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OpenCLExecutionTarget {
@@ -913,14 +940,39 @@ kernel void syn_acc_sparse_delay_release_stp(
     else i_acc[j] = acc;
 }
 
-// Synaptic filtering (AMPA/NMDA/GABA) applied in-place to i_acc
+// NMDA current factor of the Mg2+ block (aarnn::dynamics::MgBlock::conductance_gate):
+// B(V) (E - V) / peak_drive with B(V) = 1 / (1 + [Mg]/Kd exp(-k V)).
+inline double nmda_mg_gate(
+    double v,
+    double v_rest,
+    double mg_over_kd,
+    double slope,
+    double e_rev,
+    double peak_drive
+) {
+    if (!isfinite(v)) v = v_rest;
+    v = fmin(fmax(v, -200.0), 200.0);
+    double b = 1.0 / (1.0 + mg_over_kd * exp(-slope * v));
+    return b * (e_rev - v) / peak_drive;
+}
+
+// Synaptic filtering (AMPA/NMDA/GABA) applied in-place to i_acc.
+// NMDA gate arguments follow aarnn::dynamics::NmdaGateDeviceArgs: model 1 is
+// the Mg2+ block on the current (the state integrates ungated input), model 0
+// the legacy input sigmoid (sensitivity 0 = ungated).
 kernel void syn_filter(
     global double* i_acc,
     global double* ampa,
     global double* nmda,
     global double* gaba,
     global const double* vmem,
+    const int nmda_gate_model,
     const double nmda_voltage_sensitivity,
+    const double nmda_mg_over_kd,
+    const double nmda_mg_slope,
+    const double nmda_e_rev,
+    const double nmda_peak_drive,
+    const double nmda_v_rest,
     const double decay_ampa,
     const double decay_nmda,
     const double decay_gaba,
@@ -931,15 +983,23 @@ kernel void syn_filter(
     double val = i_acc[id];
     double exc = val > 0.0 ? val : 0.0;
     double inh = val < 0.0 ? -val : 0.0;
-    double nmda_gate = 1.0;
-    if (nmda_voltage_sensitivity > 0.0) {
-        double x = clamp(nmda_voltage_sensitivity * (vmem[id] + 40.0), -60.0, 60.0);
-        nmda_gate = 1.0 / (1.0 + exp(-x));
-    }
     ampa[id] = ampa[id] * decay_ampa + exc * (1.0 - nmda_ratio);
-    nmda[id] = nmda[id] * decay_nmda + exc * nmda_ratio * nmda_gate;
+    double nmda_current;
+    if (nmda_gate_model == 1) {
+        nmda[id] = nmda[id] * decay_nmda + exc * nmda_ratio;
+        nmda_current = nmda[id] * nmda_mg_gate(vmem[id], nmda_v_rest, nmda_mg_over_kd,
+                                               nmda_mg_slope, nmda_e_rev, nmda_peak_drive);
+    } else {
+        double nmda_gate = 1.0;
+        if (nmda_voltage_sensitivity > 0.0) {
+            double x = clamp(nmda_voltage_sensitivity * (vmem[id] + 40.0), -60.0, 60.0);
+            nmda_gate = 1.0 / (1.0 + exp(-x));
+        }
+        nmda[id] = nmda[id] * decay_nmda + exc * nmda_ratio * nmda_gate;
+        nmda_current = nmda[id];
+    }
     gaba[id] = gaba[id] * decay_gaba + inh;
-    i_acc[id] = (ampa[id] + nmda[id] - gaba[id]) * syn_gain;
+    i_acc[id] = (ampa[id] + nmda_current - gaba[id]) * syn_gain;
 }
 
 // Short-term plasticity (STP) update kernel
@@ -1555,13 +1615,33 @@ extern "C" __global__ void syn_acc_sparse_delay_release_stp(
     else i_acc[j] = acc;
 }
 
+__device__ __forceinline__ double nmda_mg_gate(
+    double v,
+    double v_rest,
+    double mg_over_kd,
+    double slope,
+    double e_rev,
+    double peak_drive
+) {
+    if (!isfinite(v)) v = v_rest;
+    v = clampd(v, -200.0, 200.0);
+    double b = 1.0 / (1.0 + mg_over_kd * exp(-slope * v));
+    return b * (e_rev - v) / peak_drive;
+}
+
 extern "C" __global__ void syn_filter(
     double* i_acc,
     double* ampa,
     double* nmda,
     double* gaba,
     const double* vmem,
+    const int nmda_gate_model,
     const double nmda_voltage_sensitivity,
+    const double nmda_mg_over_kd,
+    const double nmda_mg_slope,
+    const double nmda_e_rev,
+    const double nmda_peak_drive,
+    const double nmda_v_rest,
     const double decay_ampa,
     const double decay_nmda,
     const double decay_gaba,
@@ -1574,15 +1654,23 @@ extern "C" __global__ void syn_filter(
     double val = i_acc[id];
     double exc = val > 0.0 ? val : 0.0;
     double inh = val < 0.0 ? -val : 0.0;
-    double nmda_gate = 1.0;
-    if (nmda_voltage_sensitivity > 0.0) {
-        double x = clampd(nmda_voltage_sensitivity * (vmem[id] + 40.0), -60.0, 60.0);
-        nmda_gate = 1.0 / (1.0 + exp(-x));
-    }
     ampa[id] = ampa[id] * decay_ampa + exc * (1.0 - nmda_ratio);
-    nmda[id] = nmda[id] * decay_nmda + exc * nmda_ratio * nmda_gate;
+    double nmda_current;
+    if (nmda_gate_model == 1) {
+        nmda[id] = nmda[id] * decay_nmda + exc * nmda_ratio;
+        nmda_current = nmda[id] * nmda_mg_gate(vmem[id], nmda_v_rest, nmda_mg_over_kd,
+                                               nmda_mg_slope, nmda_e_rev, nmda_peak_drive);
+    } else {
+        double nmda_gate = 1.0;
+        if (nmda_voltage_sensitivity > 0.0) {
+            double x = clampd(nmda_voltage_sensitivity * (vmem[id] + 40.0), -60.0, 60.0);
+            nmda_gate = 1.0 / (1.0 + exp(-x));
+        }
+        nmda[id] = nmda[id] * decay_nmda + exc * nmda_ratio * nmda_gate;
+        nmda_current = nmda[id];
+    }
     gaba[id] = gaba[id] * decay_gaba + inh;
-    i_acc[id] = (ampa[id] + nmda[id] - gaba[id]) * syn_gain;
+    i_acc[id] = (ampa[id] + nmda_current - gaba[id]) * syn_gain;
 }
 
 extern "C" __global__ void stp_update(
@@ -2813,117 +2901,174 @@ impl OpenCLManager {
             }
         }
 
-        let mut filter_i = [2.0f64, -1.0];
-        let mut filter_ampa = [0.1f64, 0.2];
-        let mut filter_nmda = [0.3f64, 0.4];
-        let mut filter_gaba = [0.5f64, 0.6];
-        let filter_vmem = [-60.0f64, -20.0];
-        let decay_ampa = 0.9;
-        let decay_nmda = 0.8;
-        let decay_gaba = 0.7;
-        let nmda_ratio = 0.25;
-        let syn_gain = 1.2;
-        let nmda_voltage_sensitivity = 0.05;
-        let mut filter_i_buf = unsafe {
-            Buffer::create(
-                &self.context,
-                CL_MEM_READ_WRITE,
-                filter_i.len() * std::mem::size_of::<f64>(),
-                ptr::null_mut(),
-            )
-        }?;
-        let mut filter_ampa_buf = unsafe {
-            Buffer::create(
-                &self.context,
-                CL_MEM_READ_WRITE,
-                filter_ampa.len() * std::mem::size_of::<f64>(),
-                ptr::null_mut(),
-            )
-        }?;
-        let mut filter_nmda_buf = unsafe {
-            Buffer::create(
-                &self.context,
-                CL_MEM_READ_WRITE,
-                filter_nmda.len() * std::mem::size_of::<f64>(),
-                ptr::null_mut(),
-            )
-        }?;
-        let mut filter_gaba_buf = unsafe {
-            Buffer::create(
-                &self.context,
-                CL_MEM_READ_WRITE,
-                filter_gaba.len() * std::mem::size_of::<f64>(),
-                ptr::null_mut(),
-            )
-        }?;
-        let mut filter_vmem_buf = unsafe {
-            Buffer::create(
-                &self.context,
-                CL_MEM_READ_ONLY,
-                filter_vmem.len() * std::mem::size_of::<f64>(),
-                ptr::null_mut(),
-            )
-        }?;
-        unsafe {
-            self.queue
-                .enqueue_write_buffer(&mut filter_i_buf, CL_TRUE, 0, &filter_i, &[])?;
-            self.queue
-                .enqueue_write_buffer(&mut filter_ampa_buf, CL_TRUE, 0, &filter_ampa, &[])?;
-            self.queue
-                .enqueue_write_buffer(&mut filter_nmda_buf, CL_TRUE, 0, &filter_nmda, &[])?;
-            self.queue
-                .enqueue_write_buffer(&mut filter_gaba_buf, CL_TRUE, 0, &filter_gaba, &[])?;
-            self.queue
-                .enqueue_write_buffer(&mut filter_vmem_buf, CL_TRUE, 0, &filter_vmem, &[])?;
-            let kernel = self.kernel_syn_filter.lock().unwrap();
-            ExecuteKernel::new(&kernel)
-                .set_arg(&filter_i_buf)
-                .set_arg(&filter_ampa_buf)
-                .set_arg(&filter_nmda_buf)
-                .set_arg(&filter_gaba_buf)
-                .set_arg(&filter_vmem_buf)
-                .set_arg(&nmda_voltage_sensitivity)
-                .set_arg(&decay_ampa)
-                .set_arg(&decay_nmda)
-                .set_arg(&decay_gaba)
-                .set_arg(&nmda_ratio)
-                .set_arg(&syn_gain)
-                .set_global_work_size(filter_i.len())
-                .enqueue_nd_range(&self.queue)?;
-            self.queue
-                .enqueue_read_buffer(&filter_i_buf, CL_TRUE, 0, &mut filter_i, &[])?;
-            self.queue
-                .enqueue_read_buffer(&filter_ampa_buf, CL_TRUE, 0, &mut filter_ampa, &[])?;
-            self.queue
-                .enqueue_read_buffer(&filter_nmda_buf, CL_TRUE, 0, &mut filter_nmda, &[])?;
-            self.queue
-                .enqueue_read_buffer(&filter_gaba_buf, CL_TRUE, 0, &mut filter_gaba, &[])?;
-        }
-        let nmda_gate = 1.0 / (1.0 + 1.0f64.exp());
-        let expected_filter = [
-            (
-                1.59,
-                0.24 + 0.5 * nmda_gate,
-                0.35,
-                (1.59 + 0.24 + 0.5 * nmda_gate - 0.35) * 1.2,
-            ),
-            (0.18, 0.32, 1.42, -1.104),
-        ];
-        for (index, ((&actual_i, &actual_a), (&actual_n, &actual_g))) in filter_i
-            .iter()
-            .zip(filter_ampa.iter())
-            .zip(filter_nmda.iter().zip(filter_gaba.iter()))
-            .enumerate()
-        {
-            let (expected_a, expected_n, expected_g, expected_i) = expected_filter[index];
-            if (actual_a - expected_a).abs() > 1.0e-12
-                || (actual_n - expected_n).abs() > 1.0e-12
-                || (actual_g - expected_g).abs() > 1.0e-12
-                || (actual_i - expected_i).abs() > 1.0e-12
-            {
-                anyhow::bail!(
-                    "device synaptic filter mismatch at index {index}: actual=({actual_a:.17e}, {actual_n:.17e}, {actual_g:.17e}, {actual_i:.17e}) expected=({expected_a:.17e}, {expected_n:.17e}, {expected_g:.17e}, {expected_i:.17e})"
-                );
+        // Synaptic filter under both NMDA gate forms, against the CPU
+        // reference: the legacy input sigmoid and the Mg2+ block (the
+        // default), at rest, depolarised and above the NMDA reversal.
+        let filter_i0 = [2.0f64, -1.0, 1.5];
+        let filter_ampa0 = [0.1f64, 0.2, 0.15];
+        let filter_nmda0 = [0.3f64, 0.4, 0.5];
+        let filter_gaba0 = [0.5f64, 0.6, 0.05];
+        let filter_vmem = [-60.0f64, -20.0, 12.0];
+        let filter_params = SynapticDriveParams {
+            nmda_ratio: 0.25,
+            synaptic_gain: 1.2,
+            decay_ampa: 0.9,
+            decay_nmda: 0.8,
+            decay_gaba: 0.7,
+            neuromod_excitability_gain: 1.0,
+        };
+        let filter_len = filter_i0.len();
+        let filter_bytes = filter_len * std::mem::size_of::<f64>();
+        for gate in [NmdaGate::legacy(0.05), NmdaGate::default()] {
+            let gate_args = gate.device_args();
+            let mut filter_i = filter_i0;
+            let mut filter_ampa = filter_ampa0;
+            let mut filter_nmda = filter_nmda0;
+            let mut filter_gaba = filter_gaba0;
+            let mut filter_i_buf = unsafe {
+                Buffer::create(
+                    &self.context,
+                    CL_MEM_READ_WRITE,
+                    filter_bytes,
+                    ptr::null_mut(),
+                )
+            }?;
+            let mut filter_ampa_buf = unsafe {
+                Buffer::create(
+                    &self.context,
+                    CL_MEM_READ_WRITE,
+                    filter_bytes,
+                    ptr::null_mut(),
+                )
+            }?;
+            let mut filter_nmda_buf = unsafe {
+                Buffer::create(
+                    &self.context,
+                    CL_MEM_READ_WRITE,
+                    filter_bytes,
+                    ptr::null_mut(),
+                )
+            }?;
+            let mut filter_gaba_buf = unsafe {
+                Buffer::create(
+                    &self.context,
+                    CL_MEM_READ_WRITE,
+                    filter_bytes,
+                    ptr::null_mut(),
+                )
+            }?;
+            let mut filter_vmem_buf = unsafe {
+                Buffer::create(
+                    &self.context,
+                    CL_MEM_READ_ONLY,
+                    filter_bytes,
+                    ptr::null_mut(),
+                )
+            }?;
+            unsafe {
+                self.queue
+                    .enqueue_write_buffer(&mut filter_i_buf, CL_TRUE, 0, &filter_i, &[])?;
+                self.queue.enqueue_write_buffer(
+                    &mut filter_ampa_buf,
+                    CL_TRUE,
+                    0,
+                    &filter_ampa,
+                    &[],
+                )?;
+                self.queue.enqueue_write_buffer(
+                    &mut filter_nmda_buf,
+                    CL_TRUE,
+                    0,
+                    &filter_nmda,
+                    &[],
+                )?;
+                self.queue.enqueue_write_buffer(
+                    &mut filter_gaba_buf,
+                    CL_TRUE,
+                    0,
+                    &filter_gaba,
+                    &[],
+                )?;
+                self.queue.enqueue_write_buffer(
+                    &mut filter_vmem_buf,
+                    CL_TRUE,
+                    0,
+                    &filter_vmem,
+                    &[],
+                )?;
+                let kernel = self.kernel_syn_filter.lock().unwrap();
+                ExecuteKernel::new(&kernel)
+                    .set_arg(&filter_i_buf)
+                    .set_arg(&filter_ampa_buf)
+                    .set_arg(&filter_nmda_buf)
+                    .set_arg(&filter_gaba_buf)
+                    .set_arg(&filter_vmem_buf)
+                    .set_nmda_gate_args(&gate_args)
+                    .set_arg(&filter_params.decay_ampa)
+                    .set_arg(&filter_params.decay_nmda)
+                    .set_arg(&filter_params.decay_gaba)
+                    .set_arg(&filter_params.nmda_ratio)
+                    .set_arg(&filter_params.synaptic_gain)
+                    .set_global_work_size(filter_len)
+                    .enqueue_nd_range(&self.queue)?;
+                self.queue
+                    .enqueue_read_buffer(&filter_i_buf, CL_TRUE, 0, &mut filter_i, &[])?;
+                self.queue.enqueue_read_buffer(
+                    &filter_ampa_buf,
+                    CL_TRUE,
+                    0,
+                    &mut filter_ampa,
+                    &[],
+                )?;
+                self.queue.enqueue_read_buffer(
+                    &filter_nmda_buf,
+                    CL_TRUE,
+                    0,
+                    &mut filter_nmda,
+                    &[],
+                )?;
+                self.queue.enqueue_read_buffer(
+                    &filter_gaba_buf,
+                    CL_TRUE,
+                    0,
+                    &mut filter_gaba,
+                    &[],
+                )?;
+            }
+            let mut ref_ampa = Array1::from(filter_ampa0.to_vec());
+            let mut ref_nmda = Array1::from(filter_nmda0.to_vec());
+            let mut ref_gaba = Array1::from(filter_gaba0.to_vec());
+            let ref_i = apply_synaptic_filter(
+                &Array1::from(filter_i0.to_vec()),
+                &mut ref_ampa,
+                &mut ref_nmda,
+                &mut ref_gaba,
+                Some(&Array1::from(filter_vmem.to_vec())),
+                gate,
+                |_| filter_params,
+            );
+            for index in 0..filter_len {
+                let actual = [
+                    filter_ampa[index],
+                    filter_nmda[index],
+                    filter_gaba[index],
+                    filter_i[index],
+                ];
+                let expected = [
+                    ref_ampa[index],
+                    ref_nmda[index],
+                    ref_gaba[index],
+                    ref_i[index],
+                ];
+                if actual
+                    .iter()
+                    .zip(expected.iter())
+                    .any(|(a, e)| !(a - e).is_finite() || (a - e).abs() > 1.0e-12)
+                {
+                    anyhow::bail!(
+                        "device synaptic filter mismatch ({gate:?}) at index {index}: actual={actual:.17?} expected={expected:.17?}"
+                    );
+                }
             }
         }
 

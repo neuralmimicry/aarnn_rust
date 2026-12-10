@@ -496,6 +496,32 @@ pub struct AarnnBioParams {
     pub tonic_current: f64,
 }
 
+/// How the membrane potential acts on the NMDA branch of the synaptic filter
+/// (`aarnn::dynamics::NmdaGate`).
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum NmdaGateModel {
+    /// The Mg2+ block of real neurons (Jahr & Stevens 1990). The NMDA state
+    /// integrates the ungated excitatory input, and every step its current is
+    /// the state times `B(V) (E - V)`, normalised to the peak inward drive of
+    /// the 1 mM reference block. Parameters: `aarnn_nmda_mg_mm`,
+    /// `aarnn_nmda_mg_slope_per_mv`, `aarnn_nmda_e_rev_mv`.
+    #[default]
+    #[serde(alias = "mg")]
+    MgBlock,
+    /// The engine's form before December 2026: each excitatory deposit is
+    /// scaled once, when it arrives, by `1 / (1 + exp(-s (V + 40)))` with
+    /// `s = aarnn_nmda_voltage_sensitivity` (0 disables the gate). Kept so
+    /// earlier results can be reproduced.
+    #[serde(alias = "legacy")]
+    LegacyInputSigmoid,
+    /// No voltage dependence: the NMDA current is its state. The knockout
+    /// control for the voltage gate (the same arithmetic as the legacy form
+    /// with a sensitivity of 0, the earlier default).
+    #[serde(alias = "none")]
+    Ungated,
+}
+
 /// Selectable signal sources for neuromodulator dynamics (AARNN).
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -2131,6 +2157,10 @@ pub fn backfill_aarnn_biomimicry_profile_missing_fields(
     backfill!(aarnn_gap_junction_radius);
     backfill!(aarnn_gap_junction_inhibitory_only);
     backfill!(aarnn_nmda_voltage_sensitivity);
+    backfill!(aarnn_nmda_gate_model);
+    backfill!(aarnn_nmda_mg_mm);
+    backfill!(aarnn_nmda_mg_slope_per_mv);
+    backfill!(aarnn_nmda_e_rev_mv);
     backfill!(aarnn_distance_attenuation_per_unit);
     backfill!(aarnn_release_prob_heterogeneity);
 
@@ -3233,8 +3263,24 @@ pub struct NetworkConfig {
     pub aarnn_gap_junction_radius: f32,
     /// If true, electrical coupling is applied only among inhibitory-like neuron types.
     pub aarnn_gap_junction_inhibitory_only: bool,
-    /// Voltage sensitivity of NMDA gating (0 disables voltage dependence).
+    /// Slope (per mV) of the legacy NMDA input sigmoid centred at -40 mV.
+    /// Used only when `aarnn_nmda_gate_model` is `legacy_input_sigmoid`
+    /// (0 disables that gate); the Mg2+ block ignores it. Kept in presets and
+    /// snapshots so the legacy form reproduces them unchanged.
     pub aarnn_nmda_voltage_sensitivity: f32,
+    /// Voltage dependence of the NMDA branch: `mg_block` (default),
+    /// `legacy_input_sigmoid` or `ungated`.
+    pub aarnn_nmda_gate_model: NmdaGateModel,
+    /// Extracellular Mg2+ for the NMDA Mg2+ block (mM). Default 1.0 (Jahr &
+    /// Stevens 1990); bounded to 0..10 mM when used. Lower values unblock
+    /// more NMDA current at rest.
+    pub aarnn_nmda_mg_mm: f64,
+    /// Voltage slope of the Mg2+ block (per mV). Default 0.062 (Jahr &
+    /// Stevens 1990); bounded to 0.03..0.12 per mV when used.
+    pub aarnn_nmda_mg_slope_per_mv: f64,
+    /// NMDA reversal potential (mV). Default 0; bounded to -10..10 mV when
+    /// used.
+    pub aarnn_nmda_e_rev_mv: f64,
     /// Enable neuromodulator volume transmission (diffusive local field).
     pub volume_transmission_enabled: bool,
     /// Spatial radius for local neuromodulator diffusion.
@@ -3647,6 +3693,10 @@ impl Default for NetworkConfig {
             aarnn_gap_junction_radius: 0.0,
             aarnn_gap_junction_inhibitory_only: false,
             aarnn_nmda_voltage_sensitivity: 0.0,
+            aarnn_nmda_gate_model: NmdaGateModel::MgBlock,
+            aarnn_nmda_mg_mm: 1.0,
+            aarnn_nmda_mg_slope_per_mv: 0.062,
+            aarnn_nmda_e_rev_mv: 0.0,
             volume_transmission_enabled: false,
             volume_transmission_radius: 0.3,
             volume_transmission_strength: 0.0,
@@ -4194,5 +4244,40 @@ mod tests {
         // Missing fields are filled from profile defaults.
         assert!((cfg.aarnn_import_topology_rewire_keep_fraction - 0.78).abs() < 1.0e-6);
         assert!((cfg.aarnn_import_topology_rewire_region_bias - 0.24).abs() < 1.0e-6);
+    }
+
+    /// Configs and snapshots written before the gate model existed still
+    /// load: they take the Mg2+ block and keep their legacy sensitivity,
+    /// which then only matters if the legacy form is selected.
+    #[test]
+    fn nmda_gate_model_defaults_and_old_configs() {
+        let cfg = NetworkConfig::default();
+        assert_eq!(cfg.aarnn_nmda_gate_model, NmdaGateModel::MgBlock);
+        assert_eq!(cfg.aarnn_nmda_mg_mm, 1.0);
+        assert_eq!(cfg.aarnn_nmda_mg_slope_per_mv, 0.062);
+        assert_eq!(cfg.aarnn_nmda_e_rev_mv, 0.0);
+
+        let old: NetworkConfig =
+            serde_json::from_str(r#"{"aarnn_nmda_voltage_sensitivity": 0.04}"#).unwrap();
+        assert_eq!(old.aarnn_nmda_gate_model, NmdaGateModel::MgBlock);
+        assert_eq!(old.aarnn_nmda_voltage_sensitivity, 0.04);
+        assert_eq!(old.aarnn_nmda_mg_mm, 1.0);
+
+        for (text, model) in [
+            ("\"mg_block\"", NmdaGateModel::MgBlock),
+            ("\"mg\"", NmdaGateModel::MgBlock),
+            (
+                "\"legacy_input_sigmoid\"",
+                NmdaGateModel::LegacyInputSigmoid,
+            ),
+            ("\"legacy\"", NmdaGateModel::LegacyInputSigmoid),
+            ("\"ungated\"", NmdaGateModel::Ungated),
+            ("\"none\"", NmdaGateModel::Ungated),
+        ] {
+            let parsed: NmdaGateModel = serde_json::from_str(text).unwrap();
+            assert_eq!(parsed, model, "{text}");
+        }
+        let json = serde_json::to_value(NetworkConfig::default()).unwrap();
+        assert_eq!(json["aarnn_nmda_gate_model"], "mg_block");
     }
 }

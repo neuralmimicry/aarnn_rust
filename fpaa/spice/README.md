@@ -16,7 +16,7 @@ files useful for three jobs:
 
 | Subcircuit | Project kernel | Analog implementation | Exactness boundary |
 |---|---|---|---|
-| `AARNN_SYNAPTIC_FILTER` | AMPA/NMDA/GABA filter | three OTA-C leaky states, signed split, NMDA bias gate, summer | NMDA gate is a logistic approximation |
+| `AARNN_SYNAPTIC_FILTER` | AMPA/NMDA/GABA filter | three OTA-C leaky states, signed split, NMDA Mg2+ block x driving force on the state (`NMDA_MODEL=1`, default) or legacy input sigmoid (`NMDA_MODEL=0`), summer | the block is an exact behavioural expression here; a CAM needs a piecewise approximation |
 | `AARNN_STP` | short-term plasticity | two slow capacitors plus `u*x` multiplier | spike impulse and clamps need calibration |
 | `AARNN_ADAPTIVE_HOMEOSTASIS` | adaptive threshold/homeostasis | two integrators and error OTA | target and rail clamps are biases/rails |
 | `AARNN_ACTIVE_DENDRITE` | calcium/plateau dendrite | calcium integrator, trigger, plateau integrator, gain path | branch structure is a bias, not topology |

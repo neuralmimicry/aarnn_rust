@@ -21,7 +21,7 @@ use ndarray::{Array1, Array2, s};
 use rand::{Rng, RngExt};
 
 use crate::aarnn::dynamics::{
-    SynapticDriveParams, apply_synaptic_filter as apply_aarnn_synaptic_filter,
+    NmdaGate, SynapticDriveParams, apply_synaptic_filter as apply_aarnn_synaptic_filter,
 };
 use crate::aarnn::plasticity::{
     PlasticityRule, ShortTermPlasticityParams, apply_weight_delta, stp_update_slice, weight_delta,
@@ -247,24 +247,33 @@ pub fn theta_input_patterns(
     (spikes, pattern_id, groups)
 }
 
+/// The Runner's synaptic filter with one parameter set for every site.
+/// `vmem` is the layer's membrane potential before this step's update, as in
+/// the Runner. (This batch path passed no potential and no NMDA gate before
+/// the Mg2+ block became the default.)
+#[allow(clippy::too_many_arguments)]
 fn apply_synaptic_filter(
     raw: &Array1<f64>,
     ampa: &mut Array1<f64>,
     nmda: &mut Array1<f64>,
     gaba: &mut Array1<f64>,
+    vmem: Option<&Array1<f64>>,
+    nmda_gate: NmdaGate,
     decay_ampa: f64,
     decay_nmda: f64,
     decay_gaba: f64,
     nmda_ratio: f64,
     syn_gain: f64,
 ) -> Array1<f64> {
-    apply_aarnn_synaptic_filter(raw, ampa, nmda, gaba, None, 0.0, |_| SynapticDriveParams {
-        nmda_ratio,
-        synaptic_gain: syn_gain,
-        decay_ampa,
-        decay_nmda,
-        decay_gaba,
-        neuromod_excitability_gain: 1.0,
+    apply_aarnn_synaptic_filter(raw, ampa, nmda, gaba, vmem, nmda_gate, |_| {
+        SynapticDriveParams {
+            nmda_ratio,
+            synaptic_gain: syn_gain,
+            decay_ampa,
+            decay_nmda,
+            decay_gaba,
+            neuromod_excitability_gain: 1.0,
+        }
     })
 }
 
@@ -821,6 +830,7 @@ pub fn run_snn(
             }
         }
     }
+    let nmda_gate = NmdaGate::from_network(cfg);
     let syn_decay_ampa = if use_synaptic_filter {
         (-dt / bio.ampa_tau_ms.max(1e-6)).exp()
     } else {
@@ -1009,6 +1019,8 @@ pub fn run_snn(
                 &mut syn_ampa_h[0],
                 &mut syn_nmda_h[0],
                 &mut syn_gaba_h[0],
+                Some(&hidden_membrane_potentials[0]),
+                nmda_gate,
                 syn_decay_ampa,
                 syn_decay_nmda,
                 syn_decay_gaba,
@@ -1210,6 +1222,8 @@ pub fn run_snn(
                     &mut syn_ampa_h[l],
                     &mut syn_nmda_h[l],
                     &mut syn_gaba_h[l],
+                    Some(&hidden_membrane_potentials[l]),
+                    nmda_gate,
                     syn_decay_ampa,
                     syn_decay_nmda,
                     syn_decay_gaba,
@@ -1367,6 +1381,8 @@ pub fn run_snn(
                 &mut syn_ampa_o,
                 &mut syn_nmda_o,
                 &mut syn_gaba_o,
+                Some(&output_membrane_potentials),
+                nmda_gate,
                 syn_decay_ampa,
                 syn_decay_nmda,
                 syn_decay_gaba,
@@ -1650,8 +1666,20 @@ mod tests {
         let mut ampa = Array1::zeros(2);
         let mut nmda = Array1::zeros(2);
         let mut gaba = Array1::zeros(2);
+        // The ungated NMDA branch, whose arithmetic the comments below spell
+        // out (the Mg2+ block is covered in aarnn::dynamics).
         let out = apply_synaptic_filter(
-            &raw, &mut ampa, &mut nmda, &mut gaba, 0.9, 0.9, 0.9, 0.25, 1.0,
+            &raw,
+            &mut ampa,
+            &mut nmda,
+            &mut gaba,
+            None,
+            NmdaGate::ungated(),
+            0.9,
+            0.9,
+            0.9,
+            0.25,
+            1.0,
         );
 
         // Index 0: raw=1.0 (excitatory)

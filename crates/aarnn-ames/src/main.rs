@@ -297,7 +297,8 @@ enum KernelCmd {
         /// Engine step (ms).
         #[arg(long, default_value_t = 1.0)]
         dt_ms: f64,
-        /// NMDA gate sensitivity per mV (engine default 0.04).
+        /// Slope per mV of the engine's legacy NMDA input sigmoid (0.04 in
+        /// the human preset; 0 is the ungated section the Mg2+ block reads).
         #[arg(long, default_value_t = 0.04)]
         nmda_sensitivity: f64,
         #[arg(long, default_value_t = 8)]

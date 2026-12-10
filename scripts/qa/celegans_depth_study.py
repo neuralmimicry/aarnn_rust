@@ -56,7 +56,8 @@ FACTORS = {
     'homeostasis': ('aarnn_bio.homeostasis_gain', '0.25', '0.0'),
     'izh_refractory': ('aarnn_bio.izh_refractory_ms', '2.0', '0.0'),
     'active_dendrites': ('aarnn_bio.dendritic_active_enabled', 'true', 'false'),
-    'nmda_voltage_gate': ('aarnn_nmda_voltage_sensitivity', '0.02', '0.0'),
+    # Mg2+ block (the engine default) against no voltage dependence.
+    'nmda_voltage_gate': ('aarnn_nmda_gate_model', '"mg_block"', '"ungated"'),
     'neuromodulation': ('aarnn_bio.neuromodulation_enabled', 'true', 'false'),
 }
 # Adult C. elegans on agar (forward crawling), literature ranges.

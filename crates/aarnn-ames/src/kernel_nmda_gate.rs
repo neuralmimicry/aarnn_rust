@@ -32,7 +32,7 @@ use ndarray::Array1;
 use serde::{Deserialize, Serialize};
 
 use aarnn_rust::aarnn::dynamics::{
-    SynapticDriveParams, apply_synaptic_filter, precalculate_decays,
+    NmdaGate, SynapticDriveParams, apply_synaptic_filter, precalculate_decays,
 };
 use aarnn_rust::config::AarnnBioParams;
 
@@ -230,7 +230,9 @@ pub fn engine(r: &NgReference, s: &NgStimulus) -> NgTrace {
             &mut n,
             &mut g,
             Some(&vm),
-            r.sensitivity,
+            // The engine reference is pinned to the legacy input gate; the
+            // Mg2+ block is this harness's biological comparison.
+            NmdaGate::legacy(r.sensitivity),
             |_| p,
         );
         tr.state.push(n[0]);

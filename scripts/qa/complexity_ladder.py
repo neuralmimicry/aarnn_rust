@@ -68,13 +68,13 @@ SDK = Path.home() / "Developer/mujoco-3.17.0"
 
 # --- tiers -----------------------------------------------------------------
 BASE_FLAGS = {"aarnn_bio.stp_enabled": True, "aarnn_bio.adaptive_threshold_enabled": True,
-              "aarnn_bio.dendritic_active_enabled": False, "aarnn_nmda_voltage_sensitivity": 0.0}
+              "aarnn_bio.dendritic_active_enabled": False, "aarnn_nmda_gate_model": "ungated"}
 TIERS = {
     "T0": (0, {}),
     "T1": (1, {}),
     "T2": (2, {}),
     "T3": (3, {}),
-    "T4": (3, {"aarnn_bio.dendritic_active_enabled": True, "aarnn_nmda_voltage_sensitivity": 0.02}),
+    "T4": (3, {"aarnn_bio.dendritic_active_enabled": True, "aarnn_nmda_gate_model": "mg_block"}),
 }
 # Learning: long-term plasticity with neuromodulation; graded (analogue)
 # cells take part through their expected spikes (runtime flag added for the
