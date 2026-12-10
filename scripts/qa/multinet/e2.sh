@@ -17,7 +17,7 @@ else
 fi
 OENV="ALL,$COMMON,NM_AUTOSCALE=1,NM_AUTOSCALE_TARGET_STEP_MS=$T,NM_AUTOSCALE_SUSTAIN_S=15,NM_AUTOSCALE_HEADROOM=0.6,NM_AUTOSCALE_COOLDOWN_S=30,NM_AUTOSCALE_SCALE_IN_AFTER_S=90,NM_AUTOSCALE_MIN_RESIDENCE_S=30,NM_AUTOSCALE_TICK_MS=2000,NM_AUTOSCALE_ORCHESTRATOR_ADDR=$ORCH,NM_AUTOSCALE_METRICS_ADDR=0.0.0.0:51151,NM_AUTOSCALE_NODE_PREFIX=auto-$RUN,$POLICY"
 o=$(sbatch --parsable -J mn-orch -w qc00 -c 2 --mem=3G -t 02:00:00 -o "$OUT/orch.log" --export="$OENV" \
-    run/orch.sh 51051 192.168.1.60 2800 specs/e2.json)
+    run/orch.sh 51051 192.168.1.60 2800 specs/${E2_SPEC:-e2.json})
 w=$(sbatch --parsable -J mn-w1 -w qc00 -c 4 --mem=6G -t 02:00:00 -o "$OUT/w1.log" \
     --export="ALL,$COMMON,NM_AUTO_AARNN_DEPTH=1" run/worker.sh w1 51061 192.168.1.60 "$ORCH" 5500)
 echo "$o $w" > "$OUT/jobs"
@@ -33,7 +33,7 @@ cleanup() {
 trap cleanup EXIT
 log submitted
 for i in $(seq 1 600); do
-  $PROBE status --orch $ORCH 2>/dev/null | python3 run/ready.py specs/e2.json w1 2>/dev/null && break
+  $PROBE status --orch $ORCH 2>/dev/null | python3 run/ready.py specs/${E2_SPEC:-e2.json} w1 2>/dev/null && break
   sleep 1
 done
 log loaded

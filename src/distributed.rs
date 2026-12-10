@@ -3722,6 +3722,34 @@ fn choose_single_node_target(
         .map(|(node_id, _)| node_id.clone())
 }
 
+/// Networks `node_id` reports that are placed whole on one other node (no
+/// backup layers) which already reports them running: copies to unload.
+fn leftover_network_copies(
+    state: &NodeState,
+    node_id: &str,
+    reported: &HashSet<String>,
+) -> Vec<String> {
+    let mut copies = reported
+        .iter()
+        .filter(|net_id| !state.stable_network_ids.contains(*net_id))
+        .filter(|net_id| {
+            state.network_registry.get(*net_id).is_some_and(|status| {
+                status.distribution.len() == 1
+                    && status.distribution.iter().all(|(owner, range)| {
+                        owner != node_id
+                            && range.backup_layers.is_empty()
+                            && state.nodes.get(owner).is_some_and(|node| {
+                                node.active_networks.iter().any(|id| id == *net_id)
+                            })
+                    })
+            })
+        })
+        .cloned()
+        .collect::<Vec<_>>();
+    copies.sort();
+    copies
+}
+
 /// How long a live snapshot request may take to open its stream. An
 /// ordinary live snapshot must answer at once (2 s); a handoff waits for the
 /// network's current step and the export of its whole state, so it gets
@@ -11768,6 +11796,7 @@ impl DistributedNode {
                         let policy = &mut state.capacity.policy;
                         policy.provisioned.remove(&node);
                         policy.draining.remove(&node);
+                        policy.released.insert(node.clone());
                         policy.scale_in_releases += 1;
                         policy.record(
                             "scale_in",
@@ -11877,6 +11906,14 @@ impl DistributedNode {
         let deadline = handoff_land_timeout();
         let waited = std::time::Instant::now();
         loop {
+            // Until it lands (and for the residence time after), the network
+            // counts as just placed, so the policy does not move it again.
+            self.state
+                .write()
+                .await
+                .capacity
+                .placed_at
+                .insert(network.clone(), std::time::Instant::now());
             {
                 let state = self.state.read().await;
                 let landed = state
@@ -11886,6 +11923,19 @@ impl DistributedNode {
                 if landed {
                     drop(state);
                     let mut state = self.state.write().await;
+                    // The old node keeps the paused copy until told; the
+                    // network now runs on its new node only.
+                    if from != to {
+                        enqueue_pending_command(
+                            &mut state.pending_commands,
+                            from.clone(),
+                            NetworkCommand {
+                                r#type: proto::network_command::CommandType::UnloadNetwork as i32,
+                                network_id: network.clone(),
+                                ..Default::default()
+                            },
+                        );
+                    }
                     state.capacity.policy.record(
                         "landed",
                         &network,
@@ -14734,6 +14784,40 @@ impl DistributedNeuromorphic for DistributedNode {
                     needs_rebalance = true;
                 }
             }
+            // A copy of a whole-network placement (one node, no backup
+            // layers) running on another node is left over: the network was
+            // placed again while this node was still loading it, or it moved
+            // away. Once the assigned node runs it, unload the copy here, so
+            // a network never steps twice.
+            for net_id in leftover_network_copies(&state, &req.node_id, &reported_network_ids) {
+                let queue = state
+                    .pending_commands
+                    .entry(req.node_id.clone())
+                    .or_default();
+                let unload = proto::network_command::CommandType::UnloadNetwork as i32;
+                let load = proto::network_command::CommandType::LoadNetwork as i32;
+                queue.retain(|pending| !(pending.network_id == net_id && pending.r#type == load));
+                if queue
+                    .iter()
+                    .any(|pending| pending.network_id == net_id && pending.r#type == unload)
+                {
+                    continue;
+                }
+                nm_err!(
+                    "[warn] Node {} runs a copy of network {} that is placed elsewhere; unloading the copy",
+                    req.node_id,
+                    net_id
+                );
+                enqueue_pending_command(
+                    &mut state.pending_commands,
+                    req.node_id.clone(),
+                    NetworkCommand {
+                        r#type: unload,
+                        network_id: net_id,
+                        ..Default::default()
+                    },
+                );
+            }
             if let Some(node) = state.nodes.get_mut(&req.node_id) {
                 node.resources = req.resources;
                 node.active_networks = req.network_resources.keys().cloned().collect();
@@ -16577,6 +16661,40 @@ mod tests {
         };
         assert!(depth_hold_active(Some(&all), "any", false));
         assert!(!depth_hold_active(Some(&all), "p", true));
+    }
+
+    #[tokio::test]
+    async fn a_copy_is_left_over_only_once_the_assigned_node_runs_it() {
+        let node = DistributedNode::new("orch".to_string(), true);
+        let mut state = node.state.write().await;
+        let mut status = NetworkStatus {
+            network_id: "n".to_string(),
+            num_layers: 1,
+            ..Default::default()
+        };
+        status.distribution.insert(
+            "a".to_string(),
+            LayerRange {
+                layers: vec![0],
+                layer_neuron_counts: HashMap::new(),
+                backup_layers: Vec::new(),
+            },
+        );
+        state.network_registry.insert("n".to_string(), status);
+        state.nodes.insert(
+            "a".to_string(),
+            NodeStatus {
+                node_id: "a".to_string(),
+                ..Default::default()
+            },
+        );
+        let reported: HashSet<String> = std::iter::once("n".to_string()).collect();
+        // The assigned node does not run it yet: keep the copy on b.
+        assert!(leftover_network_copies(&state, "b", &reported).is_empty());
+        state.nodes.get_mut("a").unwrap().active_networks = vec!["n".to_string()];
+        assert_eq!(leftover_network_copies(&state, "b", &reported), vec!["n"]);
+        // The assigned node itself never unloads it.
+        assert!(leftover_network_copies(&state, "a", &reported).is_empty());
     }
 
     #[test]

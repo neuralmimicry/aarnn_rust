@@ -468,8 +468,9 @@ pub fn provider_from_env() -> Result<Option<Box<dyn CapacityProvider>>, String> 
 /// FPAA offload capacity (step 3 of the order).
 pub trait OffloadSource: Send + Sync {
     fn name(&self) -> &str;
-    /// Units free for another network's analogue kernels.
-    fn free_units(&self) -> u32;
+    /// Units free for another network's analogue kernels, given how many
+    /// networks this policy has already offloaded to the source.
+    fn free_units(&self, already_offloaded: usize) -> u32;
 }
 
 /// Fixed number of free units (`NM_AUTOSCALE_FPAA_UNITS`). It models the
@@ -484,8 +485,9 @@ impl OffloadSource for ModelledFpaaPool {
         "fpaa-pool (modelled)"
     }
 
-    fn free_units(&self) -> u32 {
-        self.units
+    fn free_units(&self, already_offloaded: usize) -> u32 {
+        // A fixed pool: every network offloaded takes one unit.
+        self.units.saturating_sub(already_offloaded as u32)
     }
 }
 
@@ -626,6 +628,9 @@ pub struct CapacityPolicy {
     pub provisioned: BTreeMap<String, CapacityTicket>,
     /// Provisioned nodes being emptied before release.
     pub draining: BTreeSet<String>,
+    /// Provisioned nodes already released; they take no work while they
+    /// still appear in the views (until their heartbeat lapses).
+    pub released: BTreeSet<String>,
     /// Network migrations in progress (network -> target node).
     pub migrating: BTreeMap<String, String>,
     last_scale_out: Option<Instant>,
@@ -692,7 +697,10 @@ impl CapacityPolicy {
         node: &NodeView,
         networks: &HashMap<&str, &NetworkView>,
     ) -> bool {
-        if self.draining.contains(&node.id) || node.host_cpu_pct >= config.host_cpu_pct {
+        if self.draining.contains(&node.id)
+            || self.released.contains(&node.id)
+            || node.host_cpu_pct >= config.host_cpu_pct
+        {
             return false;
         }
         // A node that is already the target of a migration is spoken for.
@@ -743,6 +751,8 @@ impl CapacityPolicy {
                 "requested node did not join before NM_AUTOSCALE_PENDING_TIMEOUT_S",
             );
         }
+        self.released
+            .retain(|id| nodes.iter().any(|node| &node.id == id));
         // Migrations finish when the target owns the network alone.
         self.migrating.retain(|network, target| {
             by_id
@@ -931,7 +941,7 @@ impl CapacityPolicy {
                 self.hold.insert(net.id.clone());
                 continue;
             }
-            let units = offload.free_units();
+            let units = offload.free_units(self.offloaded.len());
             if units > 0 {
                 self.offloaded.insert(net.id.clone());
                 self.hold.insert(net.id.clone());
@@ -1272,9 +1282,17 @@ mod tests {
         fn name(&self) -> &str {
             "pool"
         }
-        fn free_units(&self) -> u32 {
-            self.0
+        fn free_units(&self, already_offloaded: usize) -> u32 {
+            self.0.saturating_sub(already_offloaded as u32)
         }
+    }
+
+    #[test]
+    fn a_modelled_pool_unit_serves_one_network() {
+        let pool = ModelledFpaaPool { units: 1 };
+        assert_eq!(pool.free_units(0), 1);
+        assert_eq!(pool.free_units(1), 0);
+        assert_eq!(pool.free_units(5), 0);
     }
 
     #[test]
@@ -1351,6 +1369,33 @@ mod tests {
                 if network == "n1" && *min_memory_bytes == (3u64 << 30) + (1 << 30)),
             "{actions:?}"
         );
+    }
+
+    #[test]
+    fn a_released_node_is_not_a_target() {
+        let mut policy = CapacityPolicy::default();
+        let t0 = Instant::now();
+        let nodes = [node("a", &["n1", "n2"]), node("gone", &[])];
+        let nets = [net("n1", "a", 20.0), net("n2", "a", 12.0)];
+        policy.released.insert("gone".to_owned());
+        policy.evaluate(&config(), t0, &nodes, &nets, false, &Pool(0));
+        let actions = policy.evaluate(
+            &config(),
+            t0 + Duration::from_secs(11),
+            &nodes,
+            &nets,
+            false,
+            &Pool(0),
+        );
+        assert!(
+            !actions
+                .iter()
+                .any(|a| matches!(a, Action::Migrate { to, .. } if to == "gone")),
+            "{actions:?}"
+        );
+        // Once the node has left the views it is forgotten.
+        policy.evaluate(&config(), t0, &nodes[..1], &nets, false, &Pool(0));
+        assert!(policy.released.is_empty());
     }
 
     #[test]

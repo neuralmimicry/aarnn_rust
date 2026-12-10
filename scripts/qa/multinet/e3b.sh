@@ -29,7 +29,7 @@ cleanup() { scancel $jobs 2>/dev/null; log end; }
 trap cleanup EXIT
 log submitted
 N=$(python3 -c "import json;print(len(json.load(open('specs/$SPEC'))))")
-export READY_MIN_PER_NODE=$((N / n))
+export READY_MIN_PER_NODE=$((N / n)) READY_UNIQUE=1
 for i in $(seq 1 900); do
   $PROBE status --orch $ORCH 2>/dev/null | python3 run/ready.py "specs/$SPEC" $ids 2>/dev/null && break
   sleep 1

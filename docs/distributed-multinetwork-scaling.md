@@ -584,6 +584,82 @@ peak (2.3-2.4 GB above steady); 1, 3, 7 and 8 explain the steady gap. Each
 needs its own measurement before a fix is chosen; the cheapest to test are
 `MALLOC_ARENA_MAX=2` and dropping the load strings after the build.
 
+## Round 2 (10 Dec): fixes and reruns
+
+Round 1 left three gaps: moved networks did not run on added nodes, workers
+lowered depth without a permit, and placement neither spread networks over
+the workers nor held still while measuring. The engine changes are the
+"(Round 2)" rows of the table above. All round-2 timing runs are on qc04
+(no CI runner); the E2 runs on qc00 are functional, not timed.
+
+### E2, round 2 (qc00, per-network pools, depth held by default)
+
+- **E2a2, target 50 ms:** with depth held, no network went over 50 ms
+  (step compute 11-33 ms), so the policy correctly did nothing: no
+  scale-out, no permit, and no worker lowered depth (0 reductions,
+  10-11 holds for the two hexapods). In round 1 the same run had 9-13
+  reductions per network.
+- **E2a3, target 10 ms, networks as configured (`distributed`, `sharded`,
+  1 shard):** the policy scaled out twice (Slurm jobs joined in under
+  30 s), handed `hexapod-1` over (49 MB in 1.2 s, then 5.9 MB in 0.5 s) and
+  the orchestrator logged `landed`: it ran on the added node 7.7 s after
+  the handoff began and kept stepping (41,098 steps by the end). Depth fell
+  only after `depth_permit`, issued once the node limit (3) was reached and
+  the modelled FPAA pool had no unit. Two problems showed:
+  (a) for networks with a sharded deployment, the hierarchical planner
+  also loaded copies of other networks on the added node while the
+  originals kept running (`nao-1` stepped on two nodes at once), and the
+  source copy of a moved network stayed loaded, paused; (b) 18 further
+  handoffs of `hexapod-1` from the first added node failed at export.
+  Fixed for (a): after `landed`, the old node is told to unload its copy.
+  The duplicate placement by the sharded planner is not fixed: the policy
+  is meant for single-target networks, so round 2 runs E2 and E3 with the
+  same networks set to `individual` (single target) deployment.
+- **E2b3, one node, 1 modelled FPAA unit:** depth stayed held (0
+  reductions, 49-71 holds) and no permit was issued, but the policy
+  offloaded all four networks to the one unit: the modelled pool did not
+  count units in use. Fixed (`free_units` takes the number already
+  offloaded; unit test).
+
+- **E2a4, target 10 ms, single-target networks, build with the FPAA fix:**
+  the whole order worked on real Slurm nodes.
+  - `scale_out` for `nao-1`; the node joined; `nao-2` (25.0 MB) and `nao-1`
+    (25.5 MB) were handed over in 1.4 s and 0.9 s and both `landed` on the
+    added node (91 s and 107 s after the handoff began: the new worker
+    built each network from the 25 MB state).
+  - A second `scale_out`; both nao networks moved on to node 2 (4.5-4.7 MB
+    live state, 1.2-1.5 s) and `landed` there within 9.3 s and 10.6 s.
+  - With 3 nodes (the maximum) and no FPAA unit, `depth_permit` for
+    `hexapod-1` and `hexapod-2` only; depth fell only for these two (43 and
+    42 reductions); `nao-1` and `nao-2` kept their depth (0 reductions).
+  - After the load dropped: `drain` and `scale_in` of node 1 (Slurm job
+    released), `drain` of node 2 with its two networks handed over, and
+    `scale_in` of node 2. Every network kept running.
+  - Defects seen and fixed in the next build: the drain of node 2 chose
+    node 1, which had just been released (the landing check then put the
+    network back after 180 s: nothing was lost, but it waited); and a
+    network still loading on its new node was picked to move again (15
+    export failures, each handled by resuming it where it was). Released
+    nodes are now excluded as targets (unit test), and a network counts as
+    just placed until it lands.
+- **E2b4, one node, 1 modelled FPAA unit:** `fpaa` for `nao-2` (the unit),
+  then `depth_permit` for `hexapod-2`, `nao-1`, `hexapod-1`; depth fell only
+  for those three; `nao-2` kept its depth (0 reductions, 81 holds). The
+  order other node, new node, FPAA, depth holds, and depth falls only after
+  a permit.
+- **Duplicate copies (found in the round-2 E3 runs, fixed).** When a worker
+  took minutes to load several networks, the orchestrator placed a network
+  again on another worker and the first worker, finishing its load, ran it
+  too: the same network stepped on up to three workers at once, so the
+  first round-2 E3 runs counted copies and were discarded. Workers now get
+  `UnloadNetwork` for any copy of a whole-network placement once the
+  assigned node runs it (unit test), and E3 measures only once every
+  network runs on exactly one worker.
+
+ROUND2_E2_PLACEHOLDER
+
+ROUND2_E3_PLACEHOLDER
+
 ## Limits and what was not proven
 
 - **No bit-identity.** One network alone is not reproducible step for step
