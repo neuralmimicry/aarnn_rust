@@ -43,6 +43,7 @@ use aarnn_ames::rhythm_hil::{self, PikaServeBoard, RhythmBand, RhythmConfig};
 use aarnn_ames::stimulus::{Split, SuiteSize, build_suite};
 use aarnn_ames::time_multiplex::{self, Kernel as TmKernel, TmExperimentConfig};
 use aarnn_ames::util::{self, CancelToken};
+use aarnn_ames::whole_brain;
 use clap::{Args, Parser, Subcommand, ValueEnum};
 
 #[derive(Parser)]
@@ -316,6 +317,26 @@ enum ExperimentCmd {
         /// scale-up, summary) instead of running them.
         #[arg(long)]
         from_report: Option<PathBuf>,
+    },
+    /// The whole brain in hardware circuits (SIMULATED): where to cut a
+    /// neuron's circuit on the traversal path, which stages share exactly,
+    /// the harnesses' designs fused into one chain per neuron (filters, NMDA
+    /// gate, adaptive threshold, soma) judged end to end on held-out
+    /// instances, synapse bounds and a human-brain bill of materials. Use
+    /// with `--device pika-measured`.
+    WholeBrain {
+        #[arg(long)]
+        out: PathBuf,
+        #[arg(long, default_value_t = 1)]
+        seed: u64,
+        #[arg(long, default_value_t = 8)]
+        device_seeds: usize,
+        #[arg(long, default_value_t = 0)]
+        threads: usize,
+        /// Use the pinned harness genomes instead of rerunning the soma and
+        /// synaptic-filter harnesses.
+        #[arg(long)]
+        pinned: bool,
     },
     /// The AARNN kernels (synaptic filter, NMDA gate, active dendrite,
     /// adaptive threshold, STP, a conductance-based soma) as weak-inversion
@@ -1497,6 +1518,28 @@ fn run(cli: Cli) -> Result<()> {
                 println!("functional: {}", rep.functional_verdict);
                 println!("fidelity:   {}", rep.fidelity_verdict);
                 println!("report: {}", out.display());
+            }
+            ExperimentCmd::WholeBrain {
+                out,
+                seed,
+                device_seeds,
+                threads,
+                pinned,
+            } => {
+                let cfg = whole_brain::WbExperimentConfig {
+                    seed,
+                    device_seeds,
+                    threads,
+                    harness: !pinned,
+                };
+                let bio = aarnn_rust::config::AarnnBioParams::default();
+                let rep =
+                    whole_brain::run(&bio, &device.model, &cfg, &mut |m| eprintln!("[ames] {m}"))?;
+                let md = whole_brain::summary(&rep);
+                std::fs::create_dir_all(&out).map_err(|e| AmesError::io(&out, e))?;
+                util::write_json(&out.join("report.json"), &rep)?;
+                util::atomic_write(&out.join("summary.md"), md.as_bytes())?;
+                print!("{md}");
             }
             ExperimentCmd::TimeMultiplex {
                 out,

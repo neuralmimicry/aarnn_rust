@@ -19,6 +19,7 @@ Related documents:
 - [kernel-soma.md](kernel-soma.md): the engine's Izhikevich soma with its adaptive threshold on the AN231E04, how far it departs from a conductance-based neuron (Pospischil et al. 2008), and that model on chips, with results (SIMULATED).
 - [time-multiplex.md](time-multiplex.md): running the six kernels faster than biological time, how many neurons one circuit can serve once state save and restore are costed, and a human-brain bill of materials, with results (SIMULATED).
 - [subthreshold-fpaa.md](subthreshold-fpaa.md): the same kernels plus a conductance-based soma as weak-inversion circuits on a floating-gate FPAA (RASP 3.0 class), compared with the AN231E04, with the device fact table and hardware options (SIMULATED).
+- [whole-brain.md](whole-brain.md): the whole brain in hardware circuits: where to cut a neuron's circuit on the stimulus path, which stages share exactly, a neuron's kernels fused into one analogue chain judged end to end, synapses, and a bill of materials with a derived chip spec, with results (SIMULATED).
 
 ## Pipeline
 
@@ -120,6 +121,7 @@ cargo run -p aarnn-ames --bin ames -- --device pika-measured kernel stp --out D 
 cargo run -p aarnn-ames --bin ames -- --device pika-measured kernel soma --out D [--preset RS|FS|IB]
 cargo run -p aarnn-ames --bin ames -- --device pika-measured experiment time-multiplex --out D [--kernel soma] [--from-report D/report.json]
 cargo run -p aarnn-ames --bin ames -- --device rasp-subthreshold experiment subthreshold --out D [--kernels stp,soma] [--temp-delta-k 10]
+cargo run -p aarnn-ames --bin ames -- --device pika-measured experiment whole-brain --out D [--pinned]
 ```
 
 Heavy runs belong in a memory-capped scope, for example `systemd-run --user --scope -p MemoryMax=12G ames experiment first ...`. Rerun the same command to resume a cancelled search.
@@ -154,3 +156,4 @@ Heavy runs belong in a memory-capped scope, for example `systemd-run --user --sc
 | subthreshold FG FPAA device | `src/fpaa_subthreshold.rs` | RASP 3.0 class model with cited facts (many assumed) |
 | subthreshold primitives and simulator | `src/circuit_ir.rs` (`SubthresholdPrimitive`), `src/subthreshold_simulator.rs` | working (simulated) |
 | subthreshold kernel harness | `src/kernel_subthreshold.rs`, `src/kernel_subthreshold_soma.rs` | working (simulated) |
+| whole-brain study (fused neuron chain) | `src/whole_brain.rs` | working (simulated) |

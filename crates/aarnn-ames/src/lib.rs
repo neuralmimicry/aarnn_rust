@@ -49,3 +49,4 @@ pub mod stimulus;
 pub mod subthreshold_simulator;
 pub mod time_multiplex;
 pub mod util;
+pub mod whole_brain;
