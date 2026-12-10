@@ -4,19 +4,19 @@ Reference: the Runner's `apply_synaptic_filter` at dt = 1 ms, tau AMPA/NMDA/GABA
 
 | Design | Clocks (Hz) | Functional | Biological | NRMSE max | Charge | Shape | Gate | Sum | tau max | Rest offset | Per chip |
 |---|---|---|---|---|---|---|---|---|---|---|---|
-| step-locked/host-sum/12-bit | 4000 / 333 / 4000 | 8/8 | 0/8 | 2.49 % | 8.21 % | 1.26 % | 0.130 | 2.06 % | 108.09 % | 0.48 % | 1 (analogue I/O cells) |
-| step-locked/host-sum/12-bit/synced | 1000 / 500 / 4000 | 8/8 | 1/8 | 1.67 % | 9.27 % | 1.48 % | 0.059 | 0.41 % | 103.53 % | 0.96 % | 1 (analogue I/O cells) |
-| step-locked/analogue-sum/12-bit/synced | 4000 / 333 / 250 | 8/8 | 3/8 | 4.74 % | 8.66 % | 4.71 % | 0.095 | 0.47 % | n/a | 0.56 % | 1 (analogue I/O cells) |
-| step-locked/host-sum/16-bit | 4000 / 500 / 4000 | 8/8 | 4/8 | 3.95 % | 14.27 % | 1.59 % | 0.242 | 1.96 % | 3.69 % | 0.10 % | 1 (analogue I/O cells) |
-| step-locked/host-sum/16-bit/synced | 1000 / 250 / 2000 | 8/8 | 8/8 | 1.78 % | 1.02 % | 1.56 % | 0.012 | 0.20 % | 2.96 % | 0.08 % | 1 (analogue I/O cells) |
-| step-locked/analogue-sum/16-bit/synced | 1000 / 500 / 4000 | 8/8 | 8/8 | 1.55 % | 1.85 % | 1.42 % | 0.018 | 0.13 % | n/a | 0.09 % | 1 (analogue I/O cells) |
-| step-locked/analogue-sum/12-16-bit/synced | 1000 / 500 / 4000 | 8/8 | 8/8 | 1.55 % | 1.84 % | 1.42 % | 0.019 | 0.13 % | n/a | 0.09 % | 1 (analogue I/O cells) |
-| step-locked/analogue-sum/14-bit/synced | 4000 / 250 / 2000 | 8/8 | 8/8 | 1.17 % | 2.37 % | 0.98 % | 0.017 | 0.23 % | n/a | 0.31 % | 1 (analogue I/O cells) |
-| step-locked/host-sum/8-10-bit | 4000 / 500 / 4000 | 8/8 | 0/8 | 3.91 % | 38.93 % | 2.28 % | 0.406 | 2.08 % | 1141.42 % | 0.58 % | 1 (analogue I/O cells) |
-| step-locked/analogue-sum/12-bit | 4000 / 333 / 4000 | 8/8 | 1/8 | 2.44 % | 12.29 % | 1.34 % | 0.099 | 2.02 % | n/a | 0.55 % | 1 (analogue I/O cells) |
-| shared-clock/host-sum/12-bit | 1000 / 1000 / 1000 | 4/8 | 0/8 | 7.40 % | 17.92 % | 1.98 % | 0.194 | 2.80 % | 225.11 % | 1.68 % | 1 (analogue I/O cells) |
+| step-locked/host-sum/12-bit | 4000 / 500 / 4000 | 8/8 | 0/8 | 4.00 % | 15.89 % | 1.64 % | 0.222 | 1.99 % | 87.43 % | 0.66 % | 1 (analogue I/O cells) |
+| step-locked/host-sum/12-bit/synced | 250 / 333 / 4000 | 0/8 | 0/8 | 5.52 % | 14.59 % | 4.61 % | 0.121 | 1.50 % | 165.94 % | 0.77 % | 1 (analogue I/O cells) |
+| step-locked/analogue-sum/12-bit/synced | 4000 / 333 / 500 | 8/8 | 3/8 | 2.97 % | 12.36 % | 2.92 % | 0.107 | 0.50 % | n/a | 0.53 % | 1 (analogue I/O cells) |
+| step-locked/host-sum/16-bit | 4000 / 500 / 4000 | 8/8 | 5/8 | 3.93 % | 14.16 % | 1.58 % | 0.235 | 1.96 % | 3.30 % | 0.10 % | 1 (analogue I/O cells) |
+| step-locked/host-sum/16-bit/synced | 1000 / 167 / 2000 | 8/8 | 8/8 | 1.91 % | 1.48 % | 1.48 % | 0.011 | 0.20 % | 2.03 % | 0.08 % | 1 (analogue I/O cells) |
+| step-locked/analogue-sum/16-bit/synced | 1000 / 500 / 4000 | 8/8 | 8/8 | 1.55 % | 2.10 % | 1.42 % | 0.013 | 0.13 % | n/a | 0.10 % | 1 (analogue I/O cells) |
+| step-locked/analogue-sum/12-16-bit/synced | 1000 / 500 / 4000 | 8/8 | 8/8 | 1.55 % | 2.09 % | 1.42 % | 0.014 | 0.13 % | n/a | 0.10 % | 1 (analogue I/O cells) |
+| step-locked/analogue-sum/14-bit/synced | 1000 / 167 / 4000 | 8/8 | 8/8 | 1.91 % | 3.37 % | 1.48 % | 0.018 | 0.23 % | n/a | 0.24 % | 1 (analogue I/O cells) |
+| step-locked/host-sum/8-10-bit | 4000 / 500 / 4000 | 8/8 | 0/8 | 3.91 % | 36.62 % | 2.23 % | 0.397 | 2.08 % | 957.92 % | 0.58 % | 1 (analogue I/O cells) |
+| step-locked/analogue-sum/12-bit | 4000 / 500 / 4000 | 8/8 | 0/8 | 4.01 % | 17.14 % | 1.71 % | 0.240 | 2.00 % | n/a | 0.63 % | 1 (analogue I/O cells) |
+| shared-clock/host-sum/12-bit | 1000 / 1000 / 1000 | 4/8 | 0/8 | 7.40 % | 18.20 % | 1.98 % | 0.194 | 2.80 % | 208.65 % | 1.67 % | 1 (analogue I/O cells) |
 | fast-clock/host-sum/12-bit | 1000000 / 1000000 / 1000000 | 0/8 | 0/8 | 53.96 % | 110.50 % | 13.82 % | 1.298 | 2.17 % | inf % | 1.18 % | 1 (analogue I/O cells) |
-| step-locked/ungated/12-bit | 4000 / 4000 / 4000 | 0/8 | 0/8 | 12.03 % | 47.66 % | 3.79 % | 0.633 | 2.06 % | 81.72 % | 1.76 % | 1 (analogue I/O cells) |
+| step-locked/ungated/12-bit | 4000 / 4000 / 4000 | 0/8 | 0/8 | 12.04 % | 47.93 % | 3.79 % | 0.633 | 2.06 % | 81.72 % | 1.75 % | 1 (analogue I/O cells) |
 
 Thresholds: functional NRMSE <= 5 %; biological charge, shape, summation and tau <= 5 %, gate error <= 0.05 of the open-gate NMDA charge.
 
@@ -24,45 +24,45 @@ Thresholds: functional NRMSE <= 5 %; biological charge, shape, summation and tau
 
 | Design | Branch | f_clk (Hz) | SYS/CAB div | Cin | Cint | Cout | step decay (engine / codes) | violations |
 |---|---|---|---|---|---|---|---|---|
-| step-locked/host-sum/12-bit | ampa | 4000.0 | 8/500 | 6 | 200 | 1 | 0.980199 / 0.980248 | 0 |
-| step-locked/host-sum/12-bit | nmda | 333.3 | 128/375 | 15 | 199 | 2 | 0.996672 / 0.996672 | 1 |
-| step-locked/host-sum/12-bit | gaba | 4000.0 | 8/500 | 14 | 200 | 1 | 0.980199 / 0.980248 | 0 |
-| step-locked/host-sum/12-bit/synced | ampa | 1000.0 | 32/500 | 22 | 198 | 4 | 0.980199 / 0.980198 | 0 |
-| step-locked/host-sum/12-bit/synced | nmda | 500.0 | 64/500 | 7 | 150 | 1 | 0.996672 / 0.996683 | 0 |
-| step-locked/host-sum/12-bit/synced | gaba | 4000.0 | 8/500 | 14 | 200 | 1 | 0.980199 / 0.980248 | 0 |
-| step-locked/analogue-sum/12-bit/synced | ampa | 4000.0 | 8/500 | 6 | 200 | 1 | 0.980199 / 0.980248 | 0 |
-| step-locked/analogue-sum/12-bit/synced | nmda | 333.3 | 128/375 | 15 | 199 | 2 | 0.996672 / 0.996672 | 0 |
-| step-locked/analogue-sum/12-bit/synced | gaba | 250.0 | 128/500 | 255 | 252 | 21 | 0.980199 / 0.980188 | 0 |
-| step-locked/host-sum/16-bit | ampa | 4000.0 | 8/500 | 6 | 200 | 1 | 0.980199 / 0.980248 | 0 |
-| step-locked/host-sum/16-bit | nmda | 500.0 | 64/500 | 7 | 150 | 1 | 0.996672 / 0.996683 | 1 |
-| step-locked/host-sum/16-bit | gaba | 4000.0 | 8/500 | 14 | 200 | 1 | 0.980199 / 0.980248 | 0 |
-| step-locked/host-sum/16-bit/synced | ampa | 1000.0 | 32/500 | 22 | 198 | 4 | 0.980199 / 0.980198 | 0 |
-| step-locked/host-sum/16-bit/synced | nmda | 250.0 | 128/500 | 15 | 149 | 2 | 0.996672 / 0.996672 | 0 |
-| step-locked/host-sum/16-bit/synced | gaba | 2000.0 | 16/500 | 27 | 199 | 2 | 0.980199 / 0.980199 | 0 |
-| step-locked/analogue-sum/16-bit/synced | ampa | 1000.0 | 32/500 | 22 | 198 | 4 | 0.980199 / 0.980198 | 0 |
-| step-locked/analogue-sum/16-bit/synced | nmda | 500.0 | 64/500 | 7 | 150 | 1 | 0.996672 / 0.996683 | 0 |
-| step-locked/analogue-sum/16-bit/synced | gaba | 4000.0 | 8/500 | 14 | 200 | 1 | 0.980199 / 0.980248 | 0 |
-| step-locked/analogue-sum/12-16-bit/synced | ampa | 1000.0 | 32/500 | 22 | 198 | 4 | 0.980199 / 0.980198 | 0 |
-| step-locked/analogue-sum/12-16-bit/synced | nmda | 500.0 | 64/500 | 7 | 150 | 1 | 0.996672 / 0.996683 | 0 |
-| step-locked/analogue-sum/12-16-bit/synced | gaba | 4000.0 | 8/500 | 14 | 200 | 1 | 0.980199 / 0.980248 | 0 |
-| step-locked/analogue-sum/14-bit/synced | ampa | 4000.0 | 8/500 | 6 | 200 | 1 | 0.980199 / 0.980248 | 0 |
-| step-locked/analogue-sum/14-bit/synced | nmda | 250.0 | 128/500 | 15 | 149 | 2 | 0.996672 / 0.996672 | 0 |
-| step-locked/analogue-sum/14-bit/synced | gaba | 2000.0 | 16/500 | 27 | 199 | 2 | 0.980199 / 0.980199 | 0 |
-| step-locked/host-sum/8-10-bit | ampa | 4000.0 | 8/500 | 6 | 200 | 1 | 0.980199 / 0.980248 | 0 |
-| step-locked/host-sum/8-10-bit | nmda | 500.0 | 64/500 | 7 | 150 | 1 | 0.996672 / 0.996683 | 1 |
-| step-locked/host-sum/8-10-bit | gaba | 4000.0 | 8/500 | 14 | 200 | 1 | 0.980199 / 0.980248 | 0 |
-| step-locked/analogue-sum/12-bit | ampa | 4000.0 | 8/500 | 6 | 200 | 1 | 0.980199 / 0.980248 | 0 |
-| step-locked/analogue-sum/12-bit | nmda | 333.3 | 128/375 | 15 | 199 | 2 | 0.996672 / 0.996672 | 1 |
-| step-locked/analogue-sum/12-bit | gaba | 4000.0 | 8/500 | 14 | 200 | 1 | 0.980199 / 0.980248 | 0 |
-| shared-clock/host-sum/12-bit | ampa | 1000.0 | 32/500 | 22 | 198 | 4 | 0.980199 / 0.980198 | 1 |
-| shared-clock/host-sum/12-bit | nmda | 1000.0 | 32/500 | 6 | 255 | 1 | 0.996672 / 0.996094 | 2 |
-| shared-clock/host-sum/12-bit | gaba | 1000.0 | 32/500 | 55 | 198 | 4 | 0.980199 / 0.980198 | 1 |
-| fast-clock/host-sum/12-bit | ampa | 1000000.0 | 1/16 | 1 | 255 | 1 | 0.980199 / 0.019963 | 1 |
-| fast-clock/host-sum/12-bit | nmda | 1000000.0 | 1/16 | 1 | 255 | 1 | 0.996672 / 0.019963 | 1 |
-| fast-clock/host-sum/12-bit | gaba | 1000000.0 | 1/16 | 1 | 255 | 1 | 0.980199 / 0.019963 | 1 |
-| step-locked/ungated/12-bit | ampa | 4000.0 | 8/500 | 6 | 200 | 1 | 0.980199 / 0.980248 | 0 |
-| step-locked/ungated/12-bit | nmda | 4000.0 | 8/500 | 2 | 255 | 1 | 0.996672 / 0.984466 | 1 |
-| step-locked/ungated/12-bit | gaba | 4000.0 | 8/500 | 14 | 200 | 1 | 0.980199 / 0.980248 | 0 |
+| step-locked/host-sum/12-bit | ampa | 4000.0 | 8/500 | 6 | 200 | 1 | 0.980199 / 0.980238 | 0 |
+| step-locked/host-sum/12-bit | nmda | 500.0 | 64/500 | 7 | 150 | 1 | 0.996672 / 0.996670 | 1 |
+| step-locked/host-sum/12-bit | gaba | 4000.0 | 8/500 | 14 | 200 | 1 | 0.980199 / 0.980238 | 0 |
+| step-locked/host-sum/12-bit/synced | ampa | 250.0 | 128/500 | 120 | 252 | 21 | 0.980199 / 0.980181 | 0 |
+| step-locked/host-sum/12-bit/synced | nmda | 333.3 | 96/500 | 7 | 100 | 1 | 0.996672 / 0.996669 | 0 |
+| step-locked/host-sum/12-bit/synced | gaba | 4000.0 | 8/500 | 14 | 200 | 1 | 0.980199 / 0.980238 | 0 |
+| step-locked/analogue-sum/12-bit/synced | ampa | 4000.0 | 8/500 | 6 | 200 | 1 | 0.980199 / 0.980238 | 0 |
+| step-locked/analogue-sum/12-bit/synced | nmda | 333.3 | 96/500 | 7 | 100 | 1 | 0.996672 / 0.996669 | 0 |
+| step-locked/analogue-sum/12-bit/synced | gaba | 500.0 | 64/500 | 138 | 245 | 10 | 0.980199 / 0.980188 | 0 |
+| step-locked/host-sum/16-bit | ampa | 4000.0 | 8/500 | 6 | 200 | 1 | 0.980199 / 0.980238 | 0 |
+| step-locked/host-sum/16-bit | nmda | 500.0 | 64/500 | 7 | 150 | 1 | 0.996672 / 0.996670 | 1 |
+| step-locked/host-sum/16-bit | gaba | 4000.0 | 8/500 | 14 | 200 | 1 | 0.980199 / 0.980238 | 0 |
+| step-locked/host-sum/16-bit/synced | ampa | 1000.0 | 32/500 | 22 | 198 | 4 | 0.980199 / 0.980188 | 0 |
+| step-locked/host-sum/16-bit/synced | nmda | 166.7 | 192/500 | 37 | 248 | 5 | 0.996672 / 0.996671 | 0 |
+| step-locked/host-sum/16-bit/synced | gaba | 2000.0 | 16/500 | 27 | 199 | 2 | 0.980199 / 0.980189 | 0 |
+| step-locked/analogue-sum/16-bit/synced | ampa | 1000.0 | 32/500 | 22 | 198 | 4 | 0.980199 / 0.980188 | 0 |
+| step-locked/analogue-sum/16-bit/synced | nmda | 500.0 | 64/500 | 7 | 150 | 1 | 0.996672 / 0.996670 | 0 |
+| step-locked/analogue-sum/16-bit/synced | gaba | 4000.0 | 8/500 | 14 | 200 | 1 | 0.980199 / 0.980238 | 0 |
+| step-locked/analogue-sum/12-16-bit/synced | ampa | 1000.0 | 32/500 | 22 | 198 | 4 | 0.980199 / 0.980188 | 0 |
+| step-locked/analogue-sum/12-16-bit/synced | nmda | 500.0 | 64/500 | 7 | 150 | 1 | 0.996672 / 0.996670 | 0 |
+| step-locked/analogue-sum/12-16-bit/synced | gaba | 4000.0 | 8/500 | 14 | 200 | 1 | 0.980199 / 0.980238 | 0 |
+| step-locked/analogue-sum/14-bit/synced | ampa | 1000.0 | 32/500 | 22 | 198 | 4 | 0.980199 / 0.980188 | 0 |
+| step-locked/analogue-sum/14-bit/synced | nmda | 166.7 | 192/500 | 37 | 248 | 5 | 0.996672 / 0.996671 | 0 |
+| step-locked/analogue-sum/14-bit/synced | gaba | 4000.0 | 8/500 | 14 | 200 | 1 | 0.980199 / 0.980238 | 0 |
+| step-locked/host-sum/8-10-bit | ampa | 4000.0 | 8/500 | 6 | 200 | 1 | 0.980199 / 0.980238 | 0 |
+| step-locked/host-sum/8-10-bit | nmda | 500.0 | 64/500 | 7 | 150 | 1 | 0.996672 / 0.996670 | 1 |
+| step-locked/host-sum/8-10-bit | gaba | 4000.0 | 8/500 | 14 | 200 | 1 | 0.980199 / 0.980238 | 0 |
+| step-locked/analogue-sum/12-bit | ampa | 4000.0 | 8/500 | 6 | 200 | 1 | 0.980199 / 0.980238 | 0 |
+| step-locked/analogue-sum/12-bit | nmda | 500.0 | 64/500 | 7 | 150 | 1 | 0.996672 / 0.996670 | 1 |
+| step-locked/analogue-sum/12-bit | gaba | 4000.0 | 8/500 | 14 | 200 | 1 | 0.980199 / 0.980238 | 0 |
+| shared-clock/host-sum/12-bit | ampa | 1000.0 | 32/500 | 22 | 198 | 4 | 0.980199 / 0.980188 | 1 |
+| shared-clock/host-sum/12-bit | nmda | 1000.0 | 32/500 | 6 | 255 | 1 | 0.996672 / 0.996086 | 2 |
+| shared-clock/host-sum/12-bit | gaba | 1000.0 | 32/500 | 55 | 198 | 4 | 0.980199 / 0.980188 | 1 |
+| fast-clock/host-sum/12-bit | ampa | 1000000.0 | 1/16 | 1 | 255 | 1 | 0.980199 / 0.019962 | 1 |
+| fast-clock/host-sum/12-bit | nmda | 1000000.0 | 1/16 | 1 | 255 | 1 | 0.996672 / 0.019962 | 1 |
+| fast-clock/host-sum/12-bit | gaba | 1000000.0 | 1/16 | 1 | 255 | 1 | 0.980199 / 0.019962 | 1 |
+| step-locked/ungated/12-bit | ampa | 4000.0 | 8/500 | 6 | 200 | 1 | 0.980199 / 0.980238 | 0 |
+| step-locked/ungated/12-bit | nmda | 4000.0 | 8/500 | 2 | 255 | 1 | 0.996672 / 0.984459 | 1 |
+| step-locked/ungated/12-bit | gaba | 4000.0 | 8/500 | 14 | 200 | 1 | 0.980199 / 0.980238 | 0 |
 
 ## Assumptions
 
