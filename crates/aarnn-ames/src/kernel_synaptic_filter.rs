@@ -75,9 +75,13 @@ const BRANCH_SIGN: [f64; 3] = [1.0, 1.0, -1.0];
 /// Host-to-effect latency of one parameter write through `pika serve`
 /// (MEASURED on crowpi2, 5 Dec 2026: about 25 us at 32 MHz SPI).
 pub const HOST_WRITE_LATENCY_US: f64 = 25.0;
-/// Clock dividers: SYS divider options and the CAB divider range, as in
-/// `fpaa_resource_model::plan_clocks`.
-const SYS_OPTIONS: [u32; 10] = [1, 2, 4, 8, 16, 32, 64, 128, 255, 510];
+/// Clock dividers as decoded on the Pi.Ka (`aarnn_an231::cam`): the
+/// system prescaler divides ACLK by 1 (code 0) or 2 x its code (1-255), and
+/// Clock0 by 2 x its code, so both take even divisors up to 510. The
+/// datasheet model's odd dividers are not used.
+fn sys_divisors() -> impl Iterator<Item = u32> {
+    std::iter::once(1).chain((1..=255).map(|c| 2 * c))
+}
 pub(crate) const MAX_STEPS: usize = 200_000;
 
 // ---------------------------------------------------------------- reference
@@ -717,11 +721,11 @@ pub struct SfDesign {
 
 /// The realisable CAB clock nearest `f` (relative error), as (f, sys, div).
 pub fn realise_clock(f: f64, dev: &DeviceModel) -> (f64, u32, u32) {
-    let mut best = (f64::INFINITY, (dev.aclk_hz, 1, 1));
-    for &s in &SYS_OPTIONS {
-        let d = (dev.aclk_hz / (f64::from(s) * f)).round();
-        for dd in [d - 1.0, d, d + 1.0] {
-            if dd < 1.0 || dd > f64::from(dev.div_max) {
+    let mut best = (f64::INFINITY, (dev.aclk_hz / 2.0, 1, 2));
+    for s in sys_divisors() {
+        let d = 2.0 * (dev.aclk_hz / (2.0 * f64::from(s) * f)).round();
+        for dd in [d - 2.0, d, d + 2.0] {
+            if dd < 2.0 || dd > f64::from(dev.div_max) {
                 continue;
             }
             let fr = dev.aclk_hz / (f64::from(s) * dd);
@@ -734,20 +738,23 @@ pub fn realise_clock(f: f64, dev: &DeviceModel) -> (f64, u32, u32) {
     best.1
 }
 
-/// Codes whose discrete pole Cint/(Cint+Cout) is nearest `p` (log error);
-/// ties keep the larger sum (finer input-gain resolution).
-pub(crate) fn pole_codes(p: f64) -> (u8, u8, bool) {
-    let clamped = !(p > 1.0 / 256.0 && p < 255.0 / 256.0);
+/// Codes whose discrete pole Cint/(Cint+Cout+leak) is nearest `p` (log
+/// error); ties keep the larger sum (finer input-gain resolution). `leak` is
+/// the integrator leak in Cout units (G / f_clk, see
+/// [`DeviceModel::integrator_leak_cout_hz`]).
+pub(crate) fn pole_codes(p: f64, leak: f64) -> (u8, u8, bool) {
+    let leak = leak.max(0.0);
+    let clamped = !(p > 1.0 / (256.0 + leak) && p < 255.0 / (256.0 + leak));
     let mut best = (f64::INFINITY, 0u32, 1u8, 1u8);
     for cint in 1u32..=255 {
-        let want = f64::from(cint) * (1.0 - p) / p.max(1e-12);
+        let want = f64::from(cint) * (1.0 - p) / p.max(1e-12) - leak;
         let c0 = want.round();
         for c in [c0 - 1.0, c0, c0 + 1.0] {
             if !(1.0..=255.0).contains(&c) {
                 continue;
             }
             let cout = c as u32;
-            let pr = f64::from(cint) / f64::from(cint + cout);
+            let pr = f64::from(cint) / (f64::from(cint + cout) + leak);
             let e = (pr.ln() - p.ln()).abs();
             let sum = cint + cout;
             if e < best.0 - 1e-15 || ((e - best.0).abs() <= 1e-15 && sum > best.1) {
@@ -830,14 +837,17 @@ pub(crate) fn synth_section(
         ));
     }
     let p_t = s.decay.powf(1.0 / clocks_per_step);
-    let (cint, cout, clamped) = pole_codes(p_t);
+    // The nominal integrator leak acts as more Cout: size the pole for it.
+    let leak = dev.integrator_leak_cout_hz.max(0.0) / f;
+    let (cint, cout, clamped) = pole_codes(p_t, leak);
     if clamped {
         violations.push(format!(
             "{}: per-clock pole {p_t:.6} needs a ratio outside 1/255..255",
             s.name
         ));
     }
-    let (ci, co) = (f64::from(cint), f64::from(cout));
+    // The leak adds to Cout in the pole and the input gain alike.
+    let (ci, co) = (f64::from(cint), f64::from(cout) + leak);
     let p = ci / (ci + co);
     let step_decay = p.powf(clocks_per_step);
     // Per-step gain from a held normalised input to the output:
@@ -858,9 +868,10 @@ pub(crate) fn synth_section(
     let mut state_fs = s.state_max * s.headroom;
     let cin = if s.rail_at_input_ss {
         // A held full-scale input settles at g / (1 - p) = Cin / Cout of
-        // the rail, per clock or per decimated tick alike.
+        // the rail, per clock or per decimated tick alike (Cout with the
+        // leak, Cin the nearest code).
         state_fs = input_fs / (per_cin * co);
-        co
+        f64::from(cout)
     } else {
         let want_cin = input_fs / state_fs / per_cin;
         let cin = util::finite_or(want_cin, 1.0).round().clamp(1.0, 255.0);
@@ -890,7 +901,7 @@ pub(crate) fn synth_section(
         pole_target: p_t,
         pole: p,
         tau_ms: s.tau_ms,
-        tau_realised_ms: codes.tau_s(f) * 1000.0,
+        tau_realised_ms: codes.tau_s_leaky(f, leak) * 1000.0,
         step_decay_target: s.decay,
         step_decay,
         clamped,
@@ -1154,6 +1165,23 @@ impl SectionInstance {
     }
 }
 
+/// One section's integrator leak (Cout units x Hz): the nominal value, and
+/// with mismatch a per-instance draw of 1 sigma clipped to nominal +- sigma
+/// (2 +- 2 on the Pi.Ka: the measured bound). Drawn from its own stream so
+/// that a device without a leak keeps every other draw.
+pub(crate) fn section_leak(bd: &BranchDesign, dev: &DeviceModel, cfg: &SfSimConfig) -> f64 {
+    let g = dev.integrator_leak_cout_hz.max(0.0);
+    let sigma = dev.integrator_leak_sigma_cout_hz.max(0.0);
+    if !cfg.mismatch || sigma == 0.0 {
+        return g;
+    }
+    let mut rng = fastrand::Rng::with_seed(util::mix(
+        cfg.mismatch_seed,
+        util::tag(&format!("sf-leak:{}", bd.branch)),
+    ));
+    (g + util::truncated_normal(&mut rng, sigma, sigma)).max(0.0)
+}
+
 /// Draw a section's mismatch and offset (in that order, from `rng`).
 pub(crate) fn section_instance(
     bd: &BranchDesign,
@@ -1166,7 +1194,8 @@ pub(crate) fn section_instance(
         f64::from(bd.codes.cout),
         f64::from(bd.codes.cin),
     );
-    let out_ratio = co / ci * cap_mismatch(cfg, dev, rng);
+    let out_ratio =
+        (co + section_leak(bd, dev, cfg) / bd.f_clk_hz) / ci * cap_mismatch(cfg, dev, rng);
     let in_ratio = cn / ci * cap_mismatch(cfg, dev, rng);
     let os = opamp_offset(cfg, dev, rng);
     let noise_sigma = if cfg.noise {
@@ -1493,12 +1522,12 @@ impl SfMetrics {
 /// Steps before an event whose mean is its baseline: tens of
 /// milliseconds, as a patch-clamp baseline is taken, so a readout that
 /// toggles between converter codes at rest does not bias the charge.
-const PRE_STEPS: usize = 50;
+pub(crate) const PRE_STEPS: usize = 50;
 
 /// The resting level of a kernel stimulus: the mean over every pre-event
 /// window, so one well-estimated baseline serves all its events (a
 /// per-event baseline's error is multiplied by the window length).
-fn rest_level(x: &[f64], events: &[usize]) -> f64 {
+pub(crate) fn rest_level(x: &[f64], events: &[usize]) -> f64 {
     let (mut sum, mut n) = (0.0, 0usize);
     for &e in events {
         let lo = e.saturating_sub(PRE_STEPS);
@@ -1510,7 +1539,12 @@ fn rest_level(x: &[f64], events: &[usize]) -> f64 {
 
 /// Event-averaged kernel relative to the stimulus's resting level, as a
 /// postsynaptic current is measured.
-fn mean_kernel(x: &[f64], events: &[usize], w: usize, pick: impl Fn(usize) -> bool) -> Vec<f64> {
+pub(crate) fn mean_kernel(
+    x: &[f64],
+    events: &[usize],
+    w: usize,
+    pick: impl Fn(usize) -> bool,
+) -> Vec<f64> {
     let mut k = vec![0.0; w];
     let mut c = 0usize;
     let base = rest_level(x, events);
@@ -1733,9 +1767,25 @@ pub(crate) fn par_map<T: Sync, U: Send>(
 }
 
 /// Clocks per step tried for each branch. Below one, the branch is
-/// decimated: one tick every 4, 3 or 2 steps (250 Hz is the measured floor
-/// at dt = 1 ms).
-const M_OPTIONS: [f64; 10] = [0.25, 1.0 / 3.0, 0.5, 1.0, 2.0, 4.0, 8.0, 16.0, 32.0, 64.0];
+/// decimated: one tick every 15, 12, 8, 6, 4, 3 or 2 steps (62.7 Hz is the
+/// measured floor; at dt = 1 ms, 16 steps would need 62.5 Hz, which the
+/// dividers cannot make above it).
+pub(crate) const M_OPTIONS: [f64; 14] = [
+    1.0 / 15.0,
+    1.0 / 12.0,
+    0.125,
+    1.0 / 6.0,
+    0.25,
+    1.0 / 3.0,
+    0.5,
+    1.0,
+    2.0,
+    4.0,
+    8.0,
+    16.0,
+    32.0,
+    64.0,
+];
 const HEADROOMS: [f64; 3] = [1.5, 3.0, 6.0];
 
 /// The candidate classes compared, each tuned on the training suite only.
@@ -1971,6 +2021,10 @@ fn tune(
 /// namespace, never from the held-out seeds.
 const REFINE_INSTANCES: u64 = 8;
 const REFINE_PASSES: usize = 2;
+/// Added to the refinement score of a design that fails the functional
+/// verdict on a tuning instance (scores of passing designs stay below it
+/// unless a ratio exceeds it).
+pub(crate) const FUNCTIONAL_FAIL_RANK: f64 = 1.0e3;
 
 /// Coordinate descent on the training suite: each branch's clock, then the
 /// headroom, chosen to minimise the worst metric-to-threshold ratio over a
@@ -1998,11 +2052,23 @@ fn refine(
         if !d.violations.is_empty() {
             return Ok(f64::INFINITY);
         }
+        // A design that fails the functional verdict on any tuning instance
+        // ranks below every design that passes it: otherwise, when the
+        // biological verdict is out of reach (12-bit readouts on slow
+        // kernels), the descent can trade the functional verdict for a lower
+        // worst ratio.
         let mut w = 0.0f64;
+        let mut functional = true;
         for c in &cfgs {
-            w = w.max(evaluate(&d, r, train, dev, c)?.worst_ratio(&th));
+            let m = evaluate(&d, r, train, dev, c)?;
+            functional &= m.functional(&th);
+            w = w.max(m.worst_ratio(&th));
         }
-        Ok(w)
+        Ok(if functional {
+            w
+        } else {
+            FUNCTIONAL_FAIL_RANK + w
+        })
     };
     let pick = |gs: Vec<SfGenome>, best: (f64, SfGenome)| -> Result<(f64, SfGenome)> {
         let scored = par_map(&gs, threads, worst)?;
@@ -2244,7 +2310,7 @@ mod tests {
     fn pole_codes_hit_the_engine_decay() {
         let r = reference();
         for b in 0..3 {
-            let (ci, co, clamped) = pole_codes(r.decay[b]);
+            let (ci, co, clamped) = pole_codes(r.decay[b], 0.0);
             assert!(!clamped || b == 1, "branch {b}");
             let p = f64::from(ci) / f64::from(u32::from(ci) + u32::from(co));
             if !clamped {
@@ -2256,11 +2322,30 @@ mod tests {
     #[test]
     fn clocks_are_realisable_multiples_of_the_step() {
         let dev = An231e04::pika_measured().model;
-        for f in [1000.0, 2000.0, 8000.0, 32000.0] {
+        // Down to one tick every 15 steps (66.7 Hz): exact on the decoded
+        // even dividers, at or above the measured floor.
+        for f in [
+            1000.0 / 15.0,
+            1000.0 / 12.0,
+            125.0,
+            1000.0,
+            2000.0,
+            8000.0,
+            32000.0,
+        ] {
             let (fr, s, d) = realise_clock(f, &dev);
-            assert!((fr / f - 1.0).abs() < 1e-3, "{f}: {fr}");
-            assert!(SYS_OPTIONS.contains(&s) && d >= 1 && d <= dev.div_max);
+            assert!((fr / f - 1.0).abs() < 1e-9, "{f}: {fr}");
+            assert!(fr >= dev.cab_clock_min_hz, "{f}");
+            assert!(sys_divisors().any(|x| x == s) && d % 2 == 0 && d >= 2 && d <= dev.div_max);
         }
+        // One tick every 16 steps would need 62.5 Hz: the nearest divider
+        // pair is neither exact (it would drift off the step) nor above the
+        // measured floor.
+        let (fr, _, _) = realise_clock(62.5, &dev);
+        assert!(
+            (fr / 62.5 - 1.0).abs() > 1e-6 && fr < dev.cab_clock_min_hz,
+            "{fr}"
+        );
     }
 
     #[test]

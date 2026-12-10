@@ -4,23 +4,23 @@ Reference: the Runner's `apply_active_dendritic_compartment` at dt = 1 ms, calci
 
 | Design | Clocks (Hz) | Functional | Biological | Boost NRMSE max | Curve | Onset | Leak | Ca tau | Plateau tau | Gain | Plateau noise | Per chip | Violations |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| host-trigger/12-bit | 2000 | 0/8 | 0/8 | 46.92 % | 0.533 | 100.00 % | 0.000 | 68.14 % | 0.00 % | 0.240 | 0.308 | 3 (analogue I/O cells) | 1 |
-| host-trigger/12-bit/ca-input | 2000 | 0/8 | 0/8 | 46.92 % | 0.532 | 100.00 % | 0.000 | 68.12 % | 0.00 % | 0.240 | 0.307 | 3 (analogue I/O cells) | 1 |
-| host-trigger/12-bit/synced | 250 | 8/8 | 8/8 | 1.22 % | 0.035 | 0.68 % | 0.000 | 0.24 % | 0.00 % | 0.014 | 0.014 | 3 (analogue I/O cells) | 0 |
-| host-trigger/12-bit/synced/ca-input | 500 | 8/8 | 8/8 | 0.45 % | 0.009 | 0.68 % | 0.000 | 0.55 % | 0.00 % | 0.004 | 0.004 | 3 (analogue I/O cells) | 0 |
-| host-trigger/16-bit/synced | 250 | 8/8 | 8/8 | 0.38 % | 0.005 | 0.56 % | 0.000 | 0.15 % | 0.00 % | 0.002 | 0.002 | 3 (analogue I/O cells) | 0 |
-| host-trigger/16-bit/synced/ca-input | 250 | 8/8 | 8/8 | 1.82 % | 0.036 | 0.56 % | 0.000 | 0.14 % | 0.00 % | 0.014 | 0.014 | 3 (analogue I/O cells) | 0 |
-| lut-trigger/12-bit/synced | 250 / 500 | 0/8 | 0/8 | 26.44 % | 0.545 | 3.89 % | 0.001 | n/a | 57.49 % | 0.218 | 0.343 | 1 (the chip's one LUT) | 1 |
-| lut-trigger/12-bit/synced/ca-input | 250 / 500 | 0/8 | 0/8 | 26.42 % | 0.528 | 6.49 % | 0.001 | n/a | 57.48 % | 0.211 | 0.339 | 1 (the chip's one LUT) | 1 |
-| lut-trigger/16-bit/synced | 250 / 500 | 0/8 | 0/8 | 26.43 % | 0.545 | 3.85 % | 0.000 | n/a | 57.39 % | 0.218 | 0.342 | 1 (the chip's one LUT) | 1 |
-| lut-trigger/16-bit/synced/ca-input | 250 / 500 | 0/8 | 0/8 | 26.43 % | 0.528 | 6.26 % | 0.000 | n/a | 57.38 % | 0.211 | 0.339 | 1 (the chip's one LUT) | 1 |
+| host-trigger/12-bit | 2000 | 0/8 | 0/8 | 46.92 % | 0.534 | 100.00 % | 0.000 | 68.19 % | 0.00 % | 0.240 | 0.308 | 3 (analogue I/O cells) | 1 |
+| host-trigger/12-bit/ca-input | 2000 | 0/8 | 0/8 | 46.92 % | 0.533 | 100.00 % | 0.000 | 68.17 % | 0.00 % | 0.240 | 0.308 | 3 (analogue I/O cells) | 1 |
+| host-trigger/12-bit/synced | 500 | 8/8 | 8/8 | 2.11 % | 0.036 | 0.57 % | 0.000 | 0.57 % | 0.00 % | 0.015 | 0.014 | 3 (analogue I/O cells) | 0 |
+| host-trigger/12-bit/synced/ca-input | 500 | 8/8 | 8/8 | 2.11 % | 0.036 | 0.57 % | 0.000 | 0.57 % | 0.00 % | 0.015 | 0.014 | 3 (analogue I/O cells) | 0 |
+| host-trigger/16-bit/synced | 500 | 8/8 | 8/8 | 0.38 % | 0.005 | 0.54 % | 0.000 | 0.68 % | 0.00 % | 0.002 | 0.002 | 3 (analogue I/O cells) | 0 |
+| host-trigger/16-bit/synced/ca-input | 500 | 8/8 | 8/8 | 0.38 % | 0.005 | 0.54 % | 0.000 | 0.68 % | 0.00 % | 0.002 | 0.002 | 3 (analogue I/O cells) | 0 |
+| lut-trigger/12-bit/synced | 500 / 67 | 8/8 | 8/8 | 2.36 % | 0.044 | 1.27 % | 0.000 | n/a | 1.27 % | 0.018 | 0.018 | 1 (the chip's one LUT) | 0 |
+| lut-trigger/12-bit/synced/ca-input | 250 / 67 | 8/8 | 8/8 | 2.07 % | 0.044 | 1.11 % | 0.000 | n/a | 1.24 % | 0.018 | 0.018 | 1 (the chip's one LUT) | 0 |
+| lut-trigger/16-bit/synced | 500 / 67 | 8/8 | 8/8 | 2.37 % | 0.044 | 1.19 % | 0.000 | n/a | 1.13 % | 0.018 | 0.018 | 1 (the chip's one LUT) | 0 |
+| lut-trigger/16-bit/synced/ca-input | 250 / 67 | 8/8 | 8/8 | 2.07 % | 0.044 | 1.11 % | 0.000 | n/a | 1.12 % | 0.018 | 0.018 | 1 (the chip's one LUT) | 0 |
 | comparator/k1 | 2000 | 0/8 | 0/8 | 46.92 % | 0.498 | 100.00 % | 0.000 | n/a | 0.00 % | 0.240 | 0.226 | 1 (the chip's one LUT) | 1 |
 | comparator/k1/ca-input | 2000 | 0/8 | 0/8 | 46.92 % | 0.498 | 100.00 % | 0.000 | n/a | 0.00 % | 0.240 | 0.226 | 1 (the chip's one LUT) | 1 |
 | comparator/k4 | 2000 | 0/8 | 0/8 | 46.92 % | 0.498 | 100.00 % | 0.000 | n/a | 0.00 % | 0.240 | 0.226 | 1 (the chip's one LUT) | 1 |
 | comparator/k4/ca-input | 2000 | 0/8 | 0/8 | 46.92 % | 0.498 | 100.00 % | 0.000 | n/a | 0.00 % | 0.240 | 0.226 | 1 (the chip's one LUT) | 1 |
 | comparator/k16 | 2000 | 0/8 | 0/8 | 46.92 % | 0.498 | 100.00 % | 0.000 | n/a | 0.00 % | 0.240 | 0.226 | 1 (the chip's one LUT) | 1 |
 | comparator/k16/ca-input | 2000 | 0/8 | 0/8 | 46.92 % | 0.498 | 100.00 % | 0.000 | n/a | 0.00 % | 0.240 | 0.226 | 1 (the chip's one LUT) | 1 |
-| comparator/k16/synced | 250 | 0/8 | 0/8 | 65.88 % | 0.829 | 8.98 % | 0.000 | n/a | 0.00 % | 0.332 | 0.383 | 1 (the chip's one LUT) | 0 |
+| comparator/k16/synced | 500 | 0/8 | 0/8 | 65.93 % | 0.829 | 9.10 % | 0.000 | n/a | 0.00 % | 0.332 | 0.383 | 1 (the chip's one LUT) | 0 |
 | comparator/k16/synced/ca-input | 500 | 0/8 | 0/8 | 65.93 % | 0.829 | 9.10 % | 0.000 | n/a | 0.00 % | 0.332 | 0.383 | 1 (the chip's one LUT) | 0 |
 | dither/k1 | 2000 / wave 1000000 | 0/8 | 0/8 | 46.92 % | 0.538 | 100.00 % | 0.000 | n/a | 0.00 % | 0.240 | 0.309 | 2 (IO5 lines to the Pi) | 1 |
 | dither/k1/ca-input | 2000 / wave 1000000 | 0/8 | 0/8 | 46.92 % | 0.532 | 100.00 % | 0.000 | n/a | 0.00 % | 0.240 | 0.307 | 2 (IO5 lines to the Pi) | 1 |
@@ -28,8 +28,8 @@ Reference: the Runner's `apply_active_dendritic_compartment` at dt = 1 ms, calci
 | dither/k4/ca-input | 2000 / wave 1000000 | 0/8 | 0/8 | 46.92 % | 0.535 | 100.00 % | 0.000 | n/a | 0.00 % | 0.240 | 0.308 | 2 (IO5 lines to the Pi) | 1 |
 | dither/k16 | 2000 / wave 1000000 | 0/8 | 0/8 | 46.92 % | 0.541 | 100.00 % | 0.000 | n/a | 0.00 % | 0.240 | 0.309 | 2 (IO5 lines to the Pi) | 1 |
 | dither/k16/ca-input | 2000 / wave 1000000 | 0/8 | 0/8 | 46.92 % | 0.533 | 100.00 % | 0.000 | n/a | 0.00 % | 0.240 | 0.308 | 2 (IO5 lines to the Pi) | 1 |
-| dither/k16/synced | 250 / wave 4000000 | 8/8 | 8/8 | 1.20 % | 0.035 | 1.37 % | 0.000 | n/a | 0.00 % | 0.015 | 0.015 | 2 (IO5 lines to the Pi) | 0 |
-| dither/k16/synced/ca-input | 500 / wave 4000000 | 8/8 | 8/8 | 2.02 % | 0.036 | 1.35 % | 0.000 | n/a | 0.00 % | 0.015 | 0.014 | 2 (IO5 lines to the Pi) | 0 |
+| dither/k16/synced | 250 / wave 4000000 | 8/8 | 8/8 | 1.20 % | 0.035 | 1.73 % | 0.000 | n/a | 0.00 % | 0.015 | 0.015 | 2 (IO5 lines to the Pi) | 0 |
+| dither/k16/synced/ca-input | 500 / wave 250000 | 8/8 | 8/8 | 2.15 % | 0.039 | 1.12 % | 0.000 | n/a | 0.00 % | 0.016 | 0.015 | 2 (IO5 lines to the Pi) | 0 |
 
 Thresholds: functional boost NRMSE <= 5 %; biological plateau curve <= 0.05, onset <= 5 %, leak below threshold <= 0.05, calcium and plateau tau <= 5 %, gain <= 0.05. A design with a violation passes nothing.
 
@@ -37,45 +37,41 @@ Thresholds: functional boost NRMSE <= 5 %; biological plateau curve <= 0.05, ons
 
 | Design | Section | f_clk (Hz) | SYS/CAB div | Steps per tick | Cin | Cint | Cout | step decay (engine / codes) | headroom | other |
 |---|---|---|---|---|---|---|---|---|---|---|
-| host-trigger/12-bit | calcium | 2000.0 | 16/500 | 1 | 1 | 255 | 1 | 0.997503 / 0.992203 | 1.5 | calcium rail 9.00 |
-| host-trigger/12-bit/ca-input | calcium | 2000.0 | 16/500 | 1 | 1 | 255 | 1 | 0.997503 / 0.992203 | 1.5 | calcium rail 4.02 |
-| host-trigger/12-bit/synced | calcium | 250.0 | 128/500 | 4 | 3 | 199 | 2 | 0.997503 / 0.997503 | 1.5 | calcium rail 8.41 |
-| host-trigger/12-bit/synced/ca-input | calcium | 500.0 | 64/500 | 2 | 1 | 200 | 1 | 0.997503 / 0.997509 | 1.5 | calcium rail 12.61 |
-| host-trigger/16-bit/synced | calcium | 250.0 | 128/500 | 4 | 3 | 199 | 2 | 0.997503 / 0.997503 | 3 | calcium rail 16.82 |
-| host-trigger/16-bit/synced/ca-input | calcium | 250.0 | 128/500 | 4 | 2 | 199 | 2 | 0.997503 / 0.997503 | 1 | calcium rail 8.41 |
-| lut-trigger/12-bit/synced | calcium | 250.0 | 128/500 | 4 | 3 | 199 | 2 | 0.997503 / 0.997503 | 1.5 | calcium rail 8.41 |
-| lut-trigger/12-bit/synced | plateau | 500.0 | 64/500 | 2 | 1 | 255 | 1 | 0.999167 / 0.998045 | 1.5 |  |
-| lut-trigger/12-bit/synced/ca-input | calcium | 250.0 | 128/500 | 4 | 2 | 199 | 2 | 0.997503 / 0.997503 | 1.5 | calcium rail 12.61 |
-| lut-trigger/12-bit/synced/ca-input | plateau | 500.0 | 64/500 | 2 | 1 | 255 | 1 | 0.999167 / 0.998045 | 1.5 |  |
-| lut-trigger/16-bit/synced | calcium | 250.0 | 128/500 | 4 | 3 | 199 | 2 | 0.997503 / 0.997503 | 1.5 | calcium rail 8.41 |
-| lut-trigger/16-bit/synced | plateau | 500.0 | 64/500 | 2 | 1 | 255 | 1 | 0.999167 / 0.998045 | 1.5 |  |
-| lut-trigger/16-bit/synced/ca-input | calcium | 250.0 | 128/500 | 4 | 2 | 199 | 2 | 0.997503 / 0.997503 | 1.5 | calcium rail 12.61 |
-| lut-trigger/16-bit/synced/ca-input | plateau | 500.0 | 64/500 | 2 | 1 | 255 | 1 | 0.999167 / 0.998045 | 1.5 |  |
-| comparator/k1 | calcium | 2000.0 | 16/500 | 1 | 1 | 255 | 1 | 0.997503 / 0.992203 | 1.5 | calcium rail 9.00; threshold 0.1111 of full scale |
-| comparator/k1/ca-input | calcium | 2000.0 | 16/500 | 1 | 1 | 255 | 1 | 0.997503 / 0.992203 | 1.5 | calcium rail 4.02; threshold 0.2485 of full scale |
-| comparator/k4 | calcium | 2000.0 | 16/500 | 1 | 1 | 255 | 1 | 0.997503 / 0.992203 | 1.5 | calcium rail 9.00; threshold 0.1111 of full scale |
-| comparator/k4/ca-input | calcium | 2000.0 | 16/500 | 1 | 1 | 255 | 1 | 0.997503 / 0.992203 | 1.5 | calcium rail 4.02; threshold 0.2485 of full scale |
-| comparator/k16 | calcium | 2000.0 | 16/500 | 1 | 1 | 255 | 1 | 0.997503 / 0.992203 | 1.5 | calcium rail 9.00; threshold 0.1111 of full scale |
-| comparator/k16/ca-input | calcium | 2000.0 | 16/500 | 1 | 1 | 255 | 1 | 0.997503 / 0.992203 | 1.5 | calcium rail 4.02; threshold 0.2485 of full scale |
-| comparator/k16/synced | calcium | 250.0 | 128/500 | 4 | 3 | 199 | 2 | 0.997503 / 0.997503 | 1.5 | calcium rail 8.41; threshold 0.1189 of full scale |
-| comparator/k16/synced/ca-input | calcium | 500.0 | 64/500 | 2 | 1 | 200 | 1 | 0.997503 / 0.997509 | 1.5 | calcium rail 12.61; threshold 0.0793 of full scale |
-| dither/k1 | calcium | 2000.0 | 16/500 | 1 | 1 | 255 | 1 | 0.997503 / 0.992203 | 1.5 | calcium rail 9.00; wave from 0.1111 of full scale, 1 reads per step |
-| dither/k1/ca-input | calcium | 2000.0 | 16/500 | 1 | 1 | 255 | 1 | 0.997503 / 0.992203 | 1.5 | calcium rail 4.02; wave from 0.2485 of full scale, 1 reads per step |
-| dither/k4 | calcium | 2000.0 | 16/500 | 1 | 1 | 255 | 1 | 0.997503 / 0.992203 | 1.5 | calcium rail 9.00; wave from 0.1111 of full scale, 4 reads per step |
-| dither/k4/ca-input | calcium | 2000.0 | 16/500 | 1 | 1 | 255 | 1 | 0.997503 / 0.992203 | 1.5 | calcium rail 4.02; wave from 0.2485 of full scale, 4 reads per step |
-| dither/k16 | calcium | 2000.0 | 16/500 | 1 | 1 | 255 | 1 | 0.997503 / 0.992203 | 1.5 | calcium rail 9.00; wave from 0.1111 of full scale, 16 reads per step |
-| dither/k16/ca-input | calcium | 2000.0 | 16/500 | 1 | 1 | 255 | 1 | 0.997503 / 0.992203 | 1.5 | calcium rail 4.02; wave from 0.2485 of full scale, 16 reads per step |
-| dither/k16/synced | calcium | 250.0 | 128/500 | 4 | 3 | 199 | 2 | 0.997503 / 0.997503 | 1.5 | calcium rail 8.41; wave from 0.1189 of full scale, 16 reads per step |
-| dither/k16/synced/ca-input | calcium | 500.0 | 64/500 | 2 | 1 | 200 | 1 | 0.997503 / 0.997509 | 1 | calcium rail 8.41; wave from 0.1189 of full scale, 16 reads per step |
+| host-trigger/12-bit | calcium | 2000.0 | 16/500 | 1 | 1 | 255 | 1 | 0.997503 / 0.992195 | 1.5 | calcium rail 9.00 |
+| host-trigger/12-bit/ca-input | calcium | 2000.0 | 16/500 | 1 | 1 | 255 | 1 | 0.997503 / 0.992195 | 1.5 | calcium rail 4.02 |
+| host-trigger/12-bit/synced | calcium | 500.0 | 64/500 | 2 | 1 | 200 | 1 | 0.997503 / 0.997499 | 1 | calcium rail 8.41 |
+| host-trigger/12-bit/synced/ca-input | calcium | 500.0 | 64/500 | 2 | 1 | 200 | 1 | 0.997503 / 0.997499 | 1 | calcium rail 8.41 |
+| host-trigger/16-bit/synced | calcium | 500.0 | 64/500 | 2 | 1 | 200 | 1 | 0.997503 / 0.997499 | 3 | calcium rail 25.23 |
+| host-trigger/16-bit/synced/ca-input | calcium | 500.0 | 64/500 | 2 | 1 | 200 | 1 | 0.997503 / 0.997499 | 3 | calcium rail 25.23 |
+| lut-trigger/12-bit/synced | calcium | 500.0 | 64/500 | 2 | 1 | 200 | 1 | 0.997503 / 0.997499 | 1 | calcium rail 8.41 |
+| lut-trigger/12-bit/synced | plateau | 66.7 | 480/500 | 15 | 3 | 241 | 3 | 0.999167 / 0.999167 | 1 |  |
+| lut-trigger/12-bit/synced/ca-input | calcium | 250.0 | 128/500 | 4 | 2 | 200 | 2 | 0.997503 / 0.997506 | 1 | calcium rail 8.45 |
+| lut-trigger/12-bit/synced/ca-input | plateau | 66.7 | 480/500 | 15 | 3 | 241 | 3 | 0.999167 / 0.999167 | 1 |  |
+| lut-trigger/16-bit/synced | calcium | 500.0 | 64/500 | 2 | 1 | 200 | 1 | 0.997503 / 0.997499 | 1 | calcium rail 8.41 |
+| lut-trigger/16-bit/synced | plateau | 66.7 | 480/500 | 15 | 3 | 241 | 3 | 0.999167 / 0.999167 | 1 |  |
+| lut-trigger/16-bit/synced/ca-input | calcium | 250.0 | 128/500 | 4 | 2 | 200 | 2 | 0.997503 / 0.997506 | 1 | calcium rail 8.45 |
+| lut-trigger/16-bit/synced/ca-input | plateau | 66.7 | 480/500 | 15 | 3 | 241 | 3 | 0.999167 / 0.999167 | 1 |  |
+| comparator/k1 | calcium | 2000.0 | 16/500 | 1 | 1 | 255 | 1 | 0.997503 / 0.992195 | 1.5 | calcium rail 9.00; threshold 0.1111 of full scale |
+| comparator/k1/ca-input | calcium | 2000.0 | 16/500 | 1 | 1 | 255 | 1 | 0.997503 / 0.992195 | 1.5 | calcium rail 4.02; threshold 0.2485 of full scale |
+| comparator/k4 | calcium | 2000.0 | 16/500 | 1 | 1 | 255 | 1 | 0.997503 / 0.992195 | 1.5 | calcium rail 9.00; threshold 0.1111 of full scale |
+| comparator/k4/ca-input | calcium | 2000.0 | 16/500 | 1 | 1 | 255 | 1 | 0.997503 / 0.992195 | 1.5 | calcium rail 4.02; threshold 0.2485 of full scale |
+| comparator/k16 | calcium | 2000.0 | 16/500 | 1 | 1 | 255 | 1 | 0.997503 / 0.992195 | 1.5 | calcium rail 9.00; threshold 0.1111 of full scale |
+| comparator/k16/ca-input | calcium | 2000.0 | 16/500 | 1 | 1 | 255 | 1 | 0.997503 / 0.992195 | 1.5 | calcium rail 4.02; threshold 0.2485 of full scale |
+| comparator/k16/synced | calcium | 500.0 | 64/500 | 2 | 1 | 200 | 1 | 0.997503 / 0.997499 | 1.5 | calcium rail 12.61; threshold 0.0793 of full scale |
+| comparator/k16/synced/ca-input | calcium | 500.0 | 64/500 | 2 | 1 | 200 | 1 | 0.997503 / 0.997499 | 1.5 | calcium rail 12.61; threshold 0.0793 of full scale |
+| dither/k1 | calcium | 2000.0 | 16/500 | 1 | 1 | 255 | 1 | 0.997503 / 0.992195 | 1.5 | calcium rail 9.00; wave from 0.1111 of full scale, 1 reads per step |
+| dither/k1/ca-input | calcium | 2000.0 | 16/500 | 1 | 1 | 255 | 1 | 0.997503 / 0.992195 | 1.5 | calcium rail 4.02; wave from 0.2485 of full scale, 1 reads per step |
+| dither/k4 | calcium | 2000.0 | 16/500 | 1 | 1 | 255 | 1 | 0.997503 / 0.992195 | 1.5 | calcium rail 9.00; wave from 0.1111 of full scale, 4 reads per step |
+| dither/k4/ca-input | calcium | 2000.0 | 16/500 | 1 | 1 | 255 | 1 | 0.997503 / 0.992195 | 1.5 | calcium rail 4.02; wave from 0.2485 of full scale, 4 reads per step |
+| dither/k16 | calcium | 2000.0 | 16/500 | 1 | 1 | 255 | 1 | 0.997503 / 0.992195 | 1.5 | calcium rail 9.00; wave from 0.1111 of full scale, 16 reads per step |
+| dither/k16/ca-input | calcium | 2000.0 | 16/500 | 1 | 1 | 255 | 1 | 0.997503 / 0.992195 | 1.5 | calcium rail 4.02; wave from 0.2485 of full scale, 16 reads per step |
+| dither/k16/synced | calcium | 250.0 | 128/500 | 4 | 3 | 200 | 2 | 0.997503 / 0.997506 | 1.5 | calcium rail 8.45; wave from 0.1183 of full scale, 16 reads per step |
+| dither/k16/synced/ca-input | calcium | 500.0 | 64/500 | 2 | 1 | 200 | 1 | 0.997503 / 0.997499 | 1 | calcium rail 8.41; wave from 0.1189 of full scale, 16 reads per step |
 
 ## Violations
 
 - host-trigger/12-bit: calcium: per-clock pole 0.998751 needs a ratio outside 1/255..255
 - host-trigger/12-bit/ca-input: calcium: per-clock pole 0.998751 needs a ratio outside 1/255..255
-- lut-trigger/12-bit/synced: plateau: per-clock pole 0.998335 needs a ratio outside 1/255..255
-- lut-trigger/12-bit/synced/ca-input: plateau: per-clock pole 0.998335 needs a ratio outside 1/255..255
-- lut-trigger/16-bit/synced: plateau: per-clock pole 0.998335 needs a ratio outside 1/255..255
-- lut-trigger/16-bit/synced/ca-input: plateau: per-clock pole 0.998335 needs a ratio outside 1/255..255
 - comparator/k1: calcium: per-clock pole 0.998751 needs a ratio outside 1/255..255
 - comparator/k1/ca-input: calcium: per-clock pole 0.998751 needs a ratio outside 1/255..255
 - comparator/k4: calcium: per-clock pole 0.998751 needs a ratio outside 1/255..255
