@@ -1930,9 +1930,9 @@ fn resolved_advertise_addr(args: &Cli) -> Option<String> {
 }
 
 fn configured_orchestrator_endpoints(args: &Cli) -> Vec<String> {
-    let mut values = Vec::new();
+    let mut explicit = Vec::new();
     if let Some(value) = args.orchestrator_addr.as_deref() {
-        values.push(value.to_string());
+        explicit.push(value.to_string());
     }
     for key in [
         "NM_ORCHESTRATOR_ADDRS",
@@ -1941,13 +1941,27 @@ fn configured_orchestrator_endpoints(args: &Cli) -> Vec<String> {
         "AARNN_ORCHESTRATOR_ADDR",
     ] {
         if let Ok(value) = std::env::var(key) {
-            values.push(value);
+            explicit.push(value);
         }
     }
-    if let Some(value) = autodetected_orchestrator_addr(args) {
-        values.push(value);
+    explicit_or_autodetected_endpoints(explicit, || autodetected_orchestrator_addr(args))
+}
+
+/// The orchestrators a node may join. An explicit address (flag or
+/// environment) is the whole list: the orchestrator recommended by the
+/// infrastructure tree on this host is only a default for a node given none.
+/// Merging it in as well made a node pointed at a private or test
+/// orchestrator also accept the estate's orchestrator, both as a heartbeat
+/// fail-over target and as an admissible discovery beacon.
+fn explicit_or_autodetected_endpoints(
+    explicit: Vec<String>,
+    autodetected: impl FnOnce() -> Option<String>,
+) -> Vec<String> {
+    let explicit = crate::distributed::merge_orchestrator_endpoints(explicit);
+    if !explicit.is_empty() {
+        return explicit;
     }
-    crate::distributed::merge_orchestrator_endpoints(values)
+    crate::distributed::merge_orchestrator_endpoints(autodetected())
 }
 
 fn autodetected_orchestrator_addr(args: &Cli) -> Option<String> {
@@ -5989,6 +6003,56 @@ mod management_startup_tests {
         assert!(apply_io_contract(&mut snapshot_cfg, &contract));
         assert_eq!(snapshot_cfg.num_sensory_neurons, 4);
         assert_eq!(snapshot_cfg.num_output_neurons, 12);
+    }
+}
+
+#[cfg(test)]
+mod orchestrator_endpoint_tests {
+    use super::explicit_or_autodetected_endpoints;
+    use crate::distributed::discovered_orchestrator_admissible;
+
+    const ESTATE: &str = "http://192.168.1.65:50051";
+
+    #[test]
+    fn an_explicit_orchestrator_excludes_the_autodetected_one() {
+        let endpoints =
+            explicit_or_autodetected_endpoints(vec!["127.0.0.1:50061".to_string()], || {
+                Some(ESTATE.to_string())
+            });
+        assert_eq!(endpoints, vec!["http://127.0.0.1:50061".to_string()]);
+        // The estate's beacon is therefore not admissible either.
+        assert!(!discovered_orchestrator_admissible(
+            &endpoints, ESTATE, false
+        ));
+        assert!(discovered_orchestrator_admissible(
+            &endpoints,
+            "127.0.0.1:50061",
+            false
+        ));
+    }
+
+    #[test]
+    fn the_autodetected_orchestrator_is_the_default_without_an_explicit_one() {
+        let endpoints = explicit_or_autodetected_endpoints(Vec::new(), || Some(ESTATE.to_string()));
+        assert_eq!(endpoints, vec![ESTATE.to_string()]);
+        let blank =
+            explicit_or_autodetected_endpoints(vec!["  ".to_string()], || Some(ESTATE.to_string()));
+        assert_eq!(blank, vec![ESTATE.to_string()]);
+    }
+
+    #[test]
+    fn autodetection_is_not_consulted_when_an_address_is_given() {
+        let endpoints = explicit_or_autodetected_endpoints(
+            vec!["http://10.0.0.5:50051,10.0.0.6:50051".to_string()],
+            || panic!("autodetection must not run"),
+        );
+        assert_eq!(
+            endpoints,
+            vec![
+                "http://10.0.0.5:50051".to_string(),
+                "http://10.0.0.6:50051".to_string()
+            ]
+        );
     }
 }
 
