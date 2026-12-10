@@ -63,7 +63,7 @@ use crate::util;
 
 pub const AT_SCHEMA: u32 = 1;
 /// Largest Izhikevich integration sub-step (`neuron_kernels::IZH_MAX_SUBSTEP_MS`).
-const IZH_MAX_SUBSTEP_MS: f64 = 0.5;
+pub(crate) const IZH_MAX_SUBSTEP_MS: f64 = 0.5;
 
 // ---------------------------------------------------------------- reference
 
@@ -237,7 +237,7 @@ pub struct Neuron {
 }
 
 /// `neuron_kernels::izh_resting_state`.
-fn izh_resting_state(p: IzhikevichParams) -> (f64, f64) {
+pub(crate) fn izh_resting_state(p: IzhikevichParams) -> (f64, f64) {
     let b = p.recovery_sensitivity_b;
     let c = if p.membrane_reset_potential_c.is_finite() {
         p.membrane_reset_potential_c
@@ -254,7 +254,7 @@ fn izh_resting_state(p: IzhikevichParams) -> (f64, f64) {
 }
 
 /// `neuron_kernels::sanitize_state`.
-fn sanitize_state(v: f64, u: f64, p: IzhikevichParams) -> (f64, f64, bool) {
+pub(crate) fn sanitize_state(v: f64, u: f64, p: IzhikevichParams) -> (f64, f64, bool) {
     let rest_v = if p.membrane_reset_potential_c.is_finite() {
         p.membrane_reset_potential_c
     } else {
@@ -273,7 +273,12 @@ fn sanitize_state(v: f64, u: f64, p: IzhikevichParams) -> (f64, f64, bool) {
 
 /// `neuron_kernels::integrate` (forward Euler in sub-steps of at most
 /// 0.5 ms, stopping at the peak).
-fn integrate(v0: f64, u0: f64, current: f64, p: IzhikevichParams) -> (f64, f64, bool, bool) {
+pub(crate) fn integrate(
+    v0: f64,
+    u0: f64,
+    current: f64,
+    p: IzhikevichParams,
+) -> (f64, f64, bool, bool) {
     let (mut v, mut u, reset0) = sanitize_state(v0, u0, p);
     let current = if current.is_finite() { current } else { 0.0 };
     let n = if p.dt.is_finite() && p.dt > 0.0 {

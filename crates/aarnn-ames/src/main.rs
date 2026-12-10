@@ -28,6 +28,7 @@ use aarnn_ames::kernel_active_dendrite;
 use aarnn_ames::kernel_adaptive_threshold;
 use aarnn_ames::kernel_nmda_gate;
 use aarnn_ames::kernel_registry;
+use aarnn_ames::kernel_soma;
 use aarnn_ames::kernel_stp;
 use aarnn_ames::kernel_synaptic_filter;
 use aarnn_ames::morphology_extractor::ProceduralLayout;
@@ -431,6 +432,31 @@ enum KernelCmd {
         #[arg(long, default_value_t = 20.0)]
         host_jitter_us: f64,
     },
+    /// The soma membrane (the engine's Izhikevich neuron with its
+    /// adaptive-threshold offset): host baselines, the quadratic in the LUT
+    /// (whole range or subthreshold with PWL upstroke), PWL quadratics and
+    /// a LIF-like control, with on-chip or host reset; judged against the
+    /// engine and the converged model, and compared with conductance-based
+    /// (Pospischil 2008) RS/FS cells, including FPAA realisations of those.
+    Soma {
+        #[arg(long)]
+        out: PathBuf,
+        #[arg(long, default_value_t = 1)]
+        seed: u64,
+        /// Engine step (ms).
+        #[arg(long, default_value_t = 1.0)]
+        dt_ms: f64,
+        /// Izhikevich preset (RS, FS, IB, CH, LTS).
+        #[arg(long, default_value = "RS")]
+        preset: String,
+        #[arg(long, default_value_t = 8)]
+        device_seeds: usize,
+        #[arg(long, default_value_t = 0)]
+        threads: usize,
+        /// Host write/read timing jitter, 1 sigma, microseconds (ASSUMED).
+        #[arg(long, default_value_t = 20.0)]
+        host_jitter_us: f64,
+    },
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -815,6 +841,35 @@ fn run(cli: Cli) -> Result<()> {
                     ),
                 )?;
                 let md = kernel_nmda_gate::summary(&rep);
+                util::atomic_write(&out.join("summary.md"), md.as_bytes())?;
+                print!("{md}");
+            }
+            KernelCmd::Soma {
+                out,
+                seed,
+                dt_ms,
+                preset,
+                device_seeds,
+                threads,
+                host_jitter_us,
+            } => {
+                let bio = aarnn_rust::config::AarnnBioParams {
+                    izh_preset: preset,
+                    ..Default::default()
+                };
+                let cfg = kernel_soma::SomaExperimentConfig {
+                    seed,
+                    device_seeds,
+                    threads,
+                    host_jitter_us,
+                    ..Default::default()
+                };
+                let rep = kernel_soma::run(&bio, dt_ms, &device.model, &cfg, &mut |m| {
+                    eprintln!("[ames] {m}")
+                })?;
+                std::fs::create_dir_all(&out).map_err(|e| AmesError::io(&out, e))?;
+                util::write_json(&out.join("report.json"), &rep)?;
+                let md = kernel_soma::summary(&rep);
                 util::atomic_write(&out.join("summary.md"), md.as_bytes())?;
                 print!("{md}");
             }
