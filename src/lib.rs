@@ -75,6 +75,9 @@ pub mod fpv_render_jobs;
 pub mod generated_management;
 /// Measured neuron transfer curves for Evelyn knowledge regions.
 pub mod knowledge;
+/// Many knowledge regions (the experts of mixture-of-experts layers) served
+/// by one process.
+pub mod knowledge_bank;
 /// Transformer feed-forward layers executed as AARNN neuron meshes.
 pub mod knowledge_region;
 /// Out-of-band, framed delivery of large `LoadNetwork` payloads.
