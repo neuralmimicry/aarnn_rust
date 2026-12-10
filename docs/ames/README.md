@@ -13,6 +13,7 @@ Related documents:
 - [kernel-adaptive-threshold.md](kernel-adaptive-threshold.md): the engine's adaptive threshold and rate homeostasis on the AN231E04, open loop and with a neuron in the loop, with results (SIMULATED).
 - [kernel-nmda-gate.md](kernel-nmda-gate.md): the engine's NMDA voltage gate on the AN231E04, how far it departs from the Mg2+ block of real neurons, and a chip design for the biological form, with results (SIMULATED).
 - [kernel-stp.md](kernel-stp.md): the engine's short-term plasticity (Tsodyks–Markram) on the AN231E04, and how far the depression-only reduction departs from it, with results (SIMULATED).
+- [kernel-gap-junction-field.md](kernel-gap-junction-field.md): the engine's gap-junction coupling and volume-transmission field on the AN231E04, how far they depart from ohmic reciprocal junctions and a cleared field, and where the host is their honest home, with results (SIMULATED).
 - [autonomous-discovery.md](autonomous-discovery.md): how AMES picks, runs, ranks and promotes kernel circuit searches on its own, with the infrastructure it draws on (pool demand, Slurm, Prometheus, Gail, Conductor), the safety rules and the rollout.
 
 ## Pipeline

@@ -87,7 +87,7 @@ The searches are the existing AMES kernel harnesses (`ames --device <model> kern
 - the seed contexts;
 - the hardware path (`hil.possible`, `path`, `requires`, or a `blocker`).
 
-It also lists the catalogue kernels that have no harness yet (gap junction field, morphology transmission, triplet scaling).
+It also lists the catalogue kernels that have no harness yet (morphology transmission, triplet scaling).
 
 A new kernel or device plugs in through one registry entry. The harness must then write a digest. `AMES_DISCOVERY_REGISTRY` points the hub at a different registry file. A test in `aarnn-ames` (`kernel_registry::tests`) fails if the registry and the harnesses that write digests drift apart. The soma harness and the subthreshold floating-gate device being built on other branches plug in the same way.
 

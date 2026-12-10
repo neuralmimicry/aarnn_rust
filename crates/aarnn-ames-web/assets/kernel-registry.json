@@ -109,10 +109,28 @@
         "possible": false,
         "blocker": "the gate needs a LUT, multiplier or comparator stage whose layout is not decoded (banks 01/02); only the host form can be measured"
       }
+    },
+    {
+      "id": "gap_junction_field",
+      "harness": "gap-junction-field",
+      "catalogue": ["gap_junction_field"],
+      "description": "gap-junction coupling of a three-cell cluster as SumInv stages and the volume-transmission field as clearance sections, judged against ohmic reciprocal junctions and a cleared field",
+      "params": [
+        {"name": "strength", "flag": "--strength", "labels": ["gap g"], "default": [0.02], "min": [0.005], "max": [0.08]},
+        {"name": "field_strength", "flag": "--field-strength", "labels": ["volume transmission s"], "default": [0.1], "min": [0.02], "max": [0.3]}
+      ],
+      "contexts": [
+        {"strength": [0.02]},
+        {"strength": [0.08], "field_strength": [0.3]}
+      ],
+      "hil": {
+        "possible": true,
+        "path": "the field's clearance FilterBilinear section, one at a time on a spare CAB; the SumInv coupling stages are in no decoded design and cannot be measured",
+        "requires": "a primary design that holds a FilterBilinear CAB, programmed by the operator"
+      }
     }
   ],
   "without_harness": {
-    "gap_junction_field": "no AMES harness yet: build one before discovery can search it",
     "morphology_transmission": "no AMES harness yet: build one before discovery can search it",
     "triplet_scaling_dale_hybrid": "no AMES harness yet: build one before discovery can search it"
   }

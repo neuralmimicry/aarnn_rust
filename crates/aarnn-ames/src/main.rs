@@ -26,6 +26,7 @@ use aarnn_ames::gnat_analysis::{self, GnatConfig};
 use aarnn_ames::hardware_compiler::{An231e04Backend, HardwareBackend, SimulatedBackend};
 use aarnn_ames::kernel_active_dendrite;
 use aarnn_ames::kernel_adaptive_threshold;
+use aarnn_ames::kernel_gap_junction;
 use aarnn_ames::kernel_nmda_gate;
 use aarnn_ames::kernel_registry;
 use aarnn_ames::kernel_stp;
@@ -431,6 +432,40 @@ enum KernelCmd {
         #[arg(long, default_value_t = 20.0)]
         host_jitter_us: f64,
     },
+    /// Gap-junction coupling and the volume-transmission field
+    /// (`aarnn::dynamics::apply_local_gap_junction_coupling`,
+    /// `volume_transmission_factors_from_positions`) for a three-cell
+    /// cluster: SumInv coupling stages, field clearance sections or both;
+    /// functional against the engine, biological against ohmic reciprocal
+    /// junctions and a cleared field; tuned on a training suite, judged on
+    /// held-out inputs over several device instances.
+    GapJunctionField {
+        #[arg(long)]
+        out: PathBuf,
+        #[arg(long, default_value_t = 1)]
+        seed: u64,
+        /// Engine step (ms).
+        #[arg(long, default_value_t = 1.0)]
+        dt_ms: f64,
+        #[arg(long, default_value_t = 8)]
+        device_seeds: usize,
+        #[arg(long, default_value_t = 0)]
+        threads: usize,
+        /// Gap-junction strength g (the human profile's 0.02; the GA draws
+        /// 0-0.08).
+        #[arg(long, default_value_t = 0.02)]
+        strength: f64,
+        /// Volume-transmission strength s (the human profile's 0.1; the GA
+        /// draws 0-0.3).
+        #[arg(long, default_value_t = 0.1)]
+        field_strength: f64,
+        /// Clearance time constant of the biological field (ms).
+        #[arg(long, default_value_t = 50.0)]
+        clearance_ms: f64,
+        /// Host write/read timing jitter, 1 sigma, microseconds (ASSUMED).
+        #[arg(long, default_value_t = 20.0)]
+        host_jitter_us: f64,
+    },
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -815,6 +850,50 @@ fn run(cli: Cli) -> Result<()> {
                     ),
                 )?;
                 let md = kernel_nmda_gate::summary(&rep);
+                util::atomic_write(&out.join("summary.md"), md.as_bytes())?;
+                print!("{md}");
+            }
+            KernelCmd::GapJunctionField {
+                out,
+                seed,
+                dt_ms,
+                device_seeds,
+                threads,
+                strength,
+                field_strength,
+                clearance_ms,
+                host_jitter_us,
+            } => {
+                let p = kernel_gap_junction::GjParams {
+                    strength,
+                    field_strength,
+                    clearance_ms,
+                    ..Default::default()
+                };
+                let cfg = kernel_gap_junction::GjExperimentConfig {
+                    seed,
+                    device_seeds,
+                    threads,
+                    host_jitter_us,
+                };
+                let rep = kernel_gap_junction::run(&p, dt_ms, &device.model, &cfg, &mut |m| {
+                    eprintln!("[ames] {m}")
+                })?;
+                std::fs::create_dir_all(&out).map_err(|e| AmesError::io(&out, e))?;
+                util::write_json(&out.join("report.json"), &rep)?;
+                util::write_json(
+                    &out.join("digest.json"),
+                    &kernel_registry::gap_junction_field(
+                        &rep,
+                        profile,
+                        seed,
+                        &[
+                            ("strength", vec![strength]),
+                            ("field_strength", vec![field_strength]),
+                        ],
+                    ),
+                )?;
+                let md = kernel_gap_junction::summary(&rep);
                 util::atomic_write(&out.join("summary.md"), md.as_bytes())?;
                 print!("{md}");
             }
