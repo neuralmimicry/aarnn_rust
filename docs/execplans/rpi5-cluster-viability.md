@@ -203,6 +203,7 @@ For the shared brain's mix (about 2.26 k synapses per neuron) that is about 40 K
 - [x] `2026-12-10 ~19:40Z` Memory audit of the production shared brain completed (findings 1-6 and 8 above); harness kept locally, to be committed in M0.
 - [x] `2026-12-10 23:49Z` Rolling restart of all six native workers on release 388aa55 with `MALLOC_ARENA_MAX=2` (swarmhpc #381). Anonymous memory per worker was 1.75-2.10 GiB right after the restarts; the settled value is pending, so do not attribute the drop yet.
 - [x] `2026-12-11 ~02:40Z` 30 minutes after the rolling restart, the median `Runner::step` per node had fallen 5-40x (for example qc02 123 → 7.8 ms, sm01 306 → 7.2 ms). Before the restart every node but qc04 was in swap at its cgroup `MemoryHigh` (1-4.5 GiB each), mostly from glibc arena retention. The shared brain was restored from its persisted state. Anonymous memory per worker was 1.96-2.42 GiB at +2 h.
+- [x] `2026-12-11 05:54Z` At +6 h: anonymous memory 2.23-3.03 GiB per worker, swap 0-0.30 GiB, but median step time back up to 27-42 ms on the qc workers and 88-95 ms on sm00/sm01, rising linearly since the restart. Cause: each worker's local copy grows independently (see Surprises, 11 Dec, corrected).
 - [ ] M0 and M2 (with part of M3's import transient) are in review as aarnn_rust #124. Not merged. Measured on the shared snapshot with a counting allocator:
   - live after import 2423 → 814 MiB;
   - import peak 4787 → 2025 MiB, import time 67.7 → 1.4 s;
@@ -210,7 +211,13 @@ For the shared brain's mix (about 2.26 k synapses per neuron) that is about 40 K
   - estimate within +11 % (steady), +11 % (import) and +1 % (export) of measured.
   - Bit-identical against main on four runs, including the shared brain for 200 steps with a birth and morphology events.
   - Dense weights (667 of 814 MiB) remain for the rest of M2; the pretty-JSON export string remains for M3.
-- [ ] M1, M3-M6 not started.
+- [ ] M5 is in review as aarnn_rust #127 (draft). Not merged.
+  - `NM_SPIKE_ROUTING=consumers` sends a layer's batch only to the hosts that read it; the default stays `broadcast`.
+  - Bit-identical to broadcast in every test, including warm replicas and the displayed activity.
+  - Mean bytes per host per step fall 5.5x on 16 in-process hosts (4.2x with the display feed on), 2.9x on 8.
+  - **Production saves nothing yet.** Routing falls back to broadcast for networks with growth or morphology growth on, which is every deployed network, because growth is not shard-local. M4 is therefore the precondition for M5's savings in production.
+  - Triplet plasticity (on in every biomimicry profile) makes every host read every layer's spikes, so plastic networks save only membrane voltages until the triplet means are reduced to one value per layer.
+- [ ] M1, M3, M4 and M6 not started.
 
 ## Validation and acceptance
 
@@ -248,10 +255,15 @@ The criteria are fixed before any data. Every run records the release SHA, flags
 - 10 Dec: the largest memory consumer was allocator retention (about two thirds of sm01's worker), not the network.
 - 10 Dec: warm copies are stepped, so a node with no active neurons burns CPU on every network it hosts.
 - 10 Dec: the byte estimate used by the planner is wrong in both directions (−59 % and +336 % in two measurements).
-- 11 Dec: memory pressure, not network size, made the shared brain slow. Workers sat at `MemoryHigh` and in swap, and a restart with capped malloc arenas cut step time 5-40x.
+- 11 Dec, corrected at +6 h: the 5-40x step-time drop after the restart had two causes, not one.
+  - Swap: workers sat at `MemoryHigh` and in swap before the restart, and capped malloc arenas keep them out of it (anonymous memory 2.2-3.0 GiB per worker at +6 h, no meaningful swap).
+  - **Independent growth on copies.** Before the restart each worker's local runner had grown to 7.7-9.7 thousand neurons, including workers that own almost no active shared-brain neurons (qc00 16, qc03/qc04/sm01 0). The restart dropped those local neurons. Since then they regrow, by about 400-600 neurons per hour on the qc workers, while the orchestrator's network totals stay flat. Step time climbs with them: qc03 5.6 → 30.5 ms and sm01 8.3 → 83.8 ms median over 6 h. Gap junctions (25x), learning (21x), weight maintenance (10x) and connection presence (100x) grew most.
+  - So growth on stepped copies, not swap alone, made the shared brain slow, and it will return to the pre-restart step times within about a day. M1 (warm copies are not stepped) and M4 (growth through topology transactions, shard-local) remove it.
 - 11 Dec (#124): the point-only morphology reconstruction built a 2.4 GiB edge list over about 60 s, only to then reject it for exceeding its 50k-edge budget. That was most of the import peak.
 - 11 Dec (#124): a network built without morphology draws its initial weights from an unseeded RNG, so two runs of the same config differ. The reproducibility tests work around it by exporting a start state.
 - 10 Dec: spike batches go to every hosting node, not just consumers.
+- 11 Dec (#127): many reads are brain-wide (neuromodulator signal, drive pools, superdense resonance, volume transmission, world model, plasticity gate, triplet trace means). Each shard derives them from its own copy of every layer, so routing cannot cut traffic to the synaptic boundary alone without changing results.
+- 11 Dec: faster workers cost CI time. After the arena fix each worker uses 5-6 cores, and the X64 verify job on the same hosts went over its 90-minute limit twice (#126).
 
 ## Decision Log
 
