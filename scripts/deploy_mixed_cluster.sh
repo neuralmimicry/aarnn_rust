@@ -1043,7 +1043,10 @@ ${gpu_container_security_yaml}
               CORES="\$(nproc --all 2>/dev/null || nproc || echo 1)"
               export RAYON_NUM_THREADS="\${CORES}"
               export TOKIO_WORKER_THREADS="\${CORES}"
-              exec ./web_ui --listen 0.0.0.0:8080 --orchestrator http://orchestrator:50051
+              # Lab deployment without web sign-in: web_ui refuses --auth-mode none
+              # beyond loopback unless told so explicitly.
+              exec ./web_ui --listen 0.0.0.0:8080 --orchestrator http://orchestrator:50051 \\
+                --insecure-allow-unauthenticated
 ${gpu_container_mounts_yaml}
           ports:
             - containerPort: 8080
