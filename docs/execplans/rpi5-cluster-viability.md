@@ -282,6 +282,7 @@ The criteria are fixed before any data. Every run records the release SHA, flags
 - **D6 (11 Dec 2026):** A76 calibration and the real-hardware runs use the estate's CM5 nodes (dpslot1-5) rather than new boards.
 - **D7 (11 Dec 2026, owner directive):** every running network is backed up centrally and periodically, from the owners' live state, streamed from remote owner nodes to the loader/store node, so a network restart restores from a recent central copy. M1 must not leave any backup reading a copy that is no longer stepped. Design: `docs/design/streaming-shard-load.md` section 5.
 - **D8 (11 Dec 2026, owner directive):** saving must scale to an 86-billion-neuron network spread across many nodes. No node (owner, store or orchestrator) ever holds the whole network to save or restore it. Owners stream blocks from live state without cloning. The central backup is one manifest per cut over blocks sharded across store nodes. Checkpoints are incremental, and restore is the streaming load in reverse.
+- **D9 (11 Dec 2026, owner directive):** a network restores to the nodes available at that time, never to its original node set. Backups are node-independent (addressed by shard, row group and block, with stable neuron IDs). Restore re-plans and can re-partition onto more, fewer or different nodes with identical results. Store blocks are replicated across store nodes, so losing one loses no backup.
 
 ## Outcomes & Retrospective
 

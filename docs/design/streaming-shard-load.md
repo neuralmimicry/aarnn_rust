@@ -342,6 +342,14 @@ The spatial summary feeds `area_layer_units` / `NeuralUnit` (`src/hierarchical_s
 - **Restore is the reverse streaming load** (section 2), per shard, from whichever store nodes hold the blocks.
 - **Whole-network single-file export is optional and derived** (5.3 assembler, streamed). Backup and restore never require it.
 
+**Owner directive (11 Dec 2026): restore onto the nodes available at that time.** "The number of nodes may grow/shrink fail/maintenance/available so do not expect to be able to restore the neural network to exactly the same node, instead the neural network must restore to nodes that are actually available at that time." So:
+
+- **Backups are node-independent.** Blocks are addressed by network, cut, shard or row group and block, with stable neuron IDs (spec 13.1). A node id appears only as provenance.
+- **Restore re-plans placement.** It uses the manifest sizes against the nodes available at restore time (section 4: capacity, memory budget, latency, placement order) and can re-partition: a saved shard may be split across several nodes, or several merged onto one. The result is identical to the saved state, bit-identical where deterministic.
+- **A restarted, failed or drained owner's shard is restored to whichever node the planner picks.** The original machine, when it rejoins, takes whatever it is then assigned.
+- **The store follows the same rule.** Blocks are replicated or erasure-coded across store nodes, so losing or draining one store node loses no backup, and restore reads from whichever store nodes are available.
+- **Tests:** restore onto fewer nodes, more nodes, and a node set disjoint from the one saved; kill a store node holding blocks; drain a node mid-run and confirm its shard continues elsewhere from the latest cut.
+
 ### 5.1 Owner shard checkpoints
 
 - **Trigger.** The orchestrator picks a cut epoch E and tick T, reusing the consistent-cut machinery: `cut_epoch`, `ParticipantReport`, `ChannelMarker` (`distributed.rs:2804-2847`, `NM_CONSISTENT_CUT_ROOT`).
