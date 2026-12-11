@@ -285,6 +285,12 @@ fn run_pattern(
     // non-finite membrane potential, and the largest |V| seen.
     let mut nonfinite_steps = 0u64;
     let mut v_abs_max = 0.0f64;
+    let (mut v_min, mut v_max) = (f64::INFINITY, f64::NEG_INFINITY);
+    // Cell-steps above 0 mV (the NMDA reversal potential) in the measured
+    // window, per hidden layer and for the output stage.
+    let mut above0_h = vec![0u64; n_layers];
+    let mut cells_h = vec![0u64; n_layers];
+    let (mut above0_o, mut cells_o) = (0u64, 0u64);
     // Per-cell spike counts in the measured window (grown cells included).
     let mut cell_spikes_h: Vec<Vec<u32>> = vec![Vec::new(); n_layers];
     let t_run = std::time::Instant::now();
@@ -298,6 +304,8 @@ fn run_pattern(
         for v in r.v_h.iter().flatten().chain(r.v_o.iter()) {
             if v.is_finite() {
                 v_abs_max = v_abs_max.max(v.abs());
+                v_min = v_min.min(*v);
+                v_max = v_max.max(*v);
             } else {
                 finite = false;
             }
@@ -316,6 +324,12 @@ fn run_pattern(
         if step < args.warmup {
             continue;
         }
+        for (l, v) in r.v_h.iter().enumerate().take(n_layers) {
+            above0_h[l] += v.iter().filter(|x| **x > 0.0).count() as u64;
+            cells_h[l] += v.len() as u64;
+        }
+        above0_o += r.v_o.iter().filter(|x| **x > 0.0).count() as u64;
+        cells_o += r.v_o.len() as u64;
         for (l, spk) in r.last_spk_h.iter().enumerate().take(n_layers) {
             let counts = &mut cell_spikes_h[l];
             if counts.len() < spk.len() {
@@ -422,6 +436,10 @@ fn run_pattern(
         "output_saturated": output_saturated,
         "nonfinite_steps": nonfinite_steps,
         "v_abs_max": v_abs_max,
+        "v_min": v_min,
+        "v_max": v_max,
+        "hidden_v_above_0_fraction": above0_h.iter().zip(&cells_h).map(|(a, c)| *a as f64 / (*c).max(1) as f64).collect::<Vec<_>>(),
+        "output_v_above_0_fraction": above0_o as f64 / cells_o.max(1) as f64,
         "initial_layer_sizes": initial_sizes,
         "newborns": newborns(&r, &initial_sizes),
         "output_rate_hz": out_rates,
