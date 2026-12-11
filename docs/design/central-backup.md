@@ -1,10 +1,11 @@
 # Central backup of running networks (D7)
 
-Status: design and phase plan. Phase 0 (the interim fetch tool) is implemented
-on this branch. The block format, loader and streaming load it builds on are
-specified in `docs/design/streaming-shard-load.md` (sections 2, 3 and 5; PR
-#122). This document states what the central backup must guarantee, how it
-does so at any network size, and in which order it is built.
+Status: design and phase plan. Phase 0 (the interim fetch tool) and phase 1
+(per-owner backups with per-layer restore, section 8) are implemented on this
+branch. The block format, loader and streaming load that later phases build
+on are specified in `docs/design/streaming-shard-load.md` (sections 2, 3 and
+5; PR #122). This document states what the central backup must guarantee,
+how it does so at any network size, and in which order it is built.
 
 ## 1. Why: what production does today (11 Dec 2026)
 
@@ -35,7 +36,7 @@ does so at any network size, and in which order it is built.
 3. **Owners never clone a shard to save it.** They encode blocks directly from
    the live runner through a bounded window; the pause is bounded by the
    window, not by the shard's size. `Runner::snapshot()` plus JSON is
-   acceptable only as an interim tool at today's sizes (phase 0).
+   acceptable only as an interim tool at today's sizes (phases 0 and 1).
 4. **Logically central, physically sharded.** One catalog (cluster manifest)
    per network and cut; the blocks go to one or more store nodes chosen by
    capacity. Today that is qc01 alone, and the interfaces allow many.
@@ -113,7 +114,7 @@ does so at any network size, and in which order it is built.
 
 Prerequisites in the runner: per-row-group dirty tracking at every mutation
 site, and per-row-group block encoders and decoders that read and write the
-runner's storage in place (no `Snapshot` struct). Until those exist, phase 1
+runner's storage in place (no `Snapshot` struct). Until those exist, phase 2
 (below) captures with a step pause instead of copy-on-write.
 
 ### 3.3 Store
@@ -157,10 +158,10 @@ runner's storage in place (no `Snapshot` struct). Until those exist, phase 1
   payload's bytes and reloads any worker whose reported fingerprint differs
   (`assignment_ready` in the rebalance pass). Simply replacing the held
   payload with a newer backup would therefore reload every worker, owners
-  included. Phase 1 separates the two: a running worker's assignment is
-  identified by network, layers and placement generation; the restore
-  source (a cut) is consulted only when a worker loads an assignment it does
-  not already run.
+  included. Phase 1 separates the two (section 8.3): the orchestrator
+  records the load it issued to each worker and expects that load's
+  fingerprint; the restore source is consulted only when a worker loads an
+  assignment it does not already run.
 - **An orchestrator restart** reads the latest complete cluster manifest root
   from the store (a small pointer file, rewritten by rename on publication) and
   restores from it. It never reads blocks.
@@ -171,7 +172,8 @@ runner's storage in place (no `Snapshot` struct). Until those exist, phase 1
 
 ### 3.5 The web UI and single-node workspaces
 
-- A workspace bound to a cluster network stops stepping its own copy. The
+- A workspace bound to a cluster network stops stepping its own copy
+  (implemented in phase 1, section 8.6). The
   runtime already reloads a workspace when another writer replaces its files
   (`refresh_from_disk_blocking`) and adopts the manifest's `desired_running`.
   For a cluster-bound workspace the web UI becomes a viewer: display
@@ -237,26 +239,29 @@ Time:
    - The node side is today's `snapshot()` copy plus JSON (stepping waits for
      the copy only). It is acceptable at today's sizes only, and it is not
      the D7 mechanism.
-   - The copy-discipline PR's opt-in owner backups (`NM_OWNER_BACKUP_DIR` on
-     the orchestrator) run the same transfer periodically: one verified JSON
-     file per network, taken from the owner of most layers. They are complete
-     only while one worker actively owns every layer; production's shared
-     brain has two owners. Phase 1 replaces them.
-1. **Block format and store (single store node).**
+1. **Per-owner backups and per-layer restore (this branch, section 8).**
+   One compact JSON file per owner and backup, a per-network catalog of the
+   layers each file is authoritative for, restore of each layer from its
+   newest authoritative backup on owner, orchestrator and whole-cluster
+   restarts, warm copies refreshed from the backups, the stale alert, and the
+   web UI no longer stepping or saving cluster networks. It still uses
+   `Runner::snapshot()` plus JSON (stepping waits for the copy only) and one
+   whole runner per file, so it is bounded by today's sizes, not by
+   requirement 2.
+2. **Block format and store (single store node).**
    - The container and block codecs of load design §3, with an encoder over a
      paused runner. This phase pauses for the whole encode: no copy, no JSON.
-   - The block service on qc01, the cluster manifest and its publication, and
-     a restart of a single owner or of the orchestrator restoring from the
-     latest complete cut instead of the held payload.
-   - The web UI stops stepping cluster-bound workspaces.
-2. **Incremental checkpoints**: dirty tracking, `HasBlocks` and
+   - The block service on qc01, the cluster manifest and its publication;
+     the phase 1 catalog becomes the cluster manifest.
+3. **Incremental checkpoints**: dirty tracking, `HasBlocks` and
    reference-counted retention.
-3. **Copy-on-write cut** (3.2 steps 2-4), so the pause is bounded by the
+4. **Copy-on-write cut** (3.2 steps 2-4), so the pause is bounded by the
    window.
-4. **Placement-aware restore**: re-plan onto the available nodes and
-   re-partition by row groups (needs M4's row-group shards and per-row-group
-   random streams for bit-identity).
-5. **Replicated store**: rendezvous placement over several store nodes,
+5. **Placement-aware restore**: re-plan onto the available nodes and
+   re-partition by row groups, assembling one runner from several owners'
+   layers (needs M4's row-group shards and per-row-group random streams for
+   bit-identity).
+6. **Replicated store**: rendezvous placement over several store nodes,
    repair, then erasure coding.
 
 ## 6. Tests
@@ -264,7 +269,7 @@ Time:
 - Round trip: a cut restored onto the same partition is bit-identical to the
   saved runners (growth, morphology, plasticity and neuromodulation on).
 - Restore onto fewer nodes, more nodes, and a node set disjoint from the one
-  saved; the result matches the saved state (bit-identical once phase 4's
+  saved; the result matches the saved state (bit-identical once phase 5's
   random streams exist).
 - Kill a store node holding blocks: the restore still completes from replicas,
   and repair restores the replica count.
@@ -283,5 +288,164 @@ Time:
   block service; new optional fields). Old workers keep the legacy load path
   and are never sent new command types; a network with an old host stays on
   the legacy path.
-- The JSON restore file remains readable by old releases until phase 1 is
+- The JSON restore file remains readable by old releases until phase 2 is
   deployed everywhere; the assembler can always derive it.
+
+## 8. Phase 1 as implemented (per-owner backups)
+
+Phase 1 meets the D7 and D9 directives of 11 Dec at today's sizes with
+whole-runner JSON files, one per owner. The block format (phase 2 onward)
+replaces the file format and the capture, not the rules below.
+
+### 8.1 Store and catalog
+
+- One switch: `NM_OWNER_BACKUP_DIR` on the orchestrator (today a directory on
+  the qc01 PVC). Unset, nothing changes.
+- Per network `<dir>/<network>/`:
+  - `b<seq>-l<layers>.snapshot.json`: one owner's runner, compact JSON,
+    written by temp file plus rename, with its size and SHA-256 recorded.
+  - `catalog.json`: one entry per file with the execution layers it is
+    **authoritative** for (the layers its owner actively ran), step,
+    simulated time, write and confirm times, bytes, SHA-256, the load
+    fingerprint seed, the source node (provenance only) and an `invalid`
+    flag.
+  - `load-sources.json`: the load the orchestrator last issued to each node
+    (8.3).
+- A layer's **restore point** is the newest valid entry naming it. Entries
+  from before an operator replacement (`New`, a config update or an API
+  replace of the payload) are never restore points.
+- Retention: each layer's restore point, `NM_OWNER_BACKUP_GENERATIONS`
+  (default 2) older generations per layer group, and every file a node's
+  issued or queued load still references.
+
+### 8.2 Backups
+
+- One backup at a time per orchestrator, scheduled per (network, owner)
+  and most overdue first, every `NM_OWNER_BACKUP_SECS` (default 900, minimum
+  60). After a restart the cadence continues from the newest backup's age.
+- The owner exports its live runner through `StreamNetworkSnapshot` with
+  `compact_json`. On the worker, stepping waits only for the copy under the
+  read lock, serialisation runs outside it, and one export runs at a time
+  per node (the existing export gate). The orchestrator streams the frames
+  to the file, computing SHA-256 and the load seed on the way, and bounds an
+  export by `NM_OWNER_BACKUP_TIMEOUT_SECS` (default 1800).
+- An owner is exported only while it runs the load issued to it, with those
+  layers active: a node that is reloading or changing placement is skipped,
+  so a backup never comes from a stale copy.
+- A paused network is not exported again: its last backup is confirmed.
+
+### 8.3 Restore source decoupled from the running workers
+
+The orchestrator records the load it issues to each node (assignment, payload
+source, fingerprint) and expects that load's fingerprint back. A new backup
+therefore never reloads a healthy worker. Per node and network:
+
+| Situation | Load |
+|---|---|
+| Reports the issued load for its current assignment | none |
+| The same load is queued | none (wait) |
+| Healthy owner whose placement changed | the same bytes again (placement-only change on the worker); gained layers keep the node's replica state (logged) |
+| Anything else (restart, new node, lost state) | each active layer's restore point; warm-only nodes, their hosted layers' |
+| Layers with different restore points | the restore point of most of them (logged; per-layer assembly into one runner is M4) |
+| No valid backup | the held payload, logged loudly |
+
+A backup file that cannot be served is marked invalid, loads still queued
+from it are dropped, and those nodes are planned again from the next best
+source.
+
+### 8.4 Orchestrator and whole-cluster restarts
+
+- At start the orchestrator holds the catalog's primary backup (the restore
+  point of most layers, checked against its size and SHA-256; a damaged file
+  is marked invalid and the next tried) instead of the configured restore
+  file, and logs every layer's restore point. With no valid backup it logs an
+  `[alert]` and uses the configured file (the pre-D7 path).
+  `NM_OWNER_BACKUP_RESTORE=0` turns restoring off and keeps the backups.
+- It resumes the placement recorded in `load-sources.json`, so workers that
+  kept running are not reloaded.
+- Workers that restarted too are loaded per 8.3: each layer group from its
+  own owner's backup, not by merging whole runners.
+- D9: restore depends on layers, never on nodes. When the recorded nodes are
+  gone, the planner places the network on the nodes available now and each
+  node loads its layers' restore points.
+
+### 8.5 Warm copies (the cost of #130's refresh)
+
+With the backups on, warm-only copies are refreshed by the orchestrator from
+the latest backup on the store, never by asking an owner for a new export.
+Each heartbeat tells workers so, and they stop their own owner-export
+refreshes. A copy is reloaded only when a newer backup of its layers exists
+and its last load is older than `NM_OWNER_BACKUP_COPY_REFRESH_SECS` (default
+1800; 0 = never). Only one copy refresh per network runs at a time, and none
+while any other load of it is queued.
+
+Load for the shared brain (two owners, five copies). Backups are compact
+JSON. The held payload, 647 MB, is compact; the 2.7 GB export streamed from
+qc02 on 11 Dec (about 10 min) was pretty JSON. A backup is therefore
+estimated at about 0.65-0.7 GB and a few minutes per export, to be measured
+on the first one.
+
+- Owners: one compact export per owner per 15 min (qc02 for layers 0-1,
+  qc00 for layer 2). If an export takes about a quarter of the 10 min, each
+  owner spends about 2-3 min of every 15 on it, on one thread beside the
+  stepping. Stepping waits only for the in-memory copy.
+- Copies: no owner load. The orchestrator streams one backup file from the
+  store to one copy at a time per network, each copy at most every 30 min:
+  5 × about 0.65 GB per 30 min, about 1.8 MB/s on average, plus one decode
+  and import on each copy.
+- Before this, #130's owner-export refresh had five copies each asking an
+  owner for a full export every 30 min.
+
+### 8.6 The web UI
+
+A runtime with an orchestrator address (production passes `--orchestrator`)
+asks the orchestrator every 30 s which networks it runs and remembers the
+answer in `<root>/coordination/cluster-networks.json`. For a workspace whose
+id is one of them, the runtime:
+
+- does not step its local copy;
+- never writes `latest.snapshot.json` (autosave, explicit save and the
+  shutdown flush);
+- refuses Step, Save, Reset, New and Repeat. Start and Stop only record the
+  desired state.
+
+Until the first answer (or the first failure, with nothing remembered)
+nothing is stepped. Genuinely local workspaces are unchanged.
+`NM_RUNTIME_STEP_CLUSTER_NETWORKS=1` restores the old behaviour (rollback
+only).
+
+### 8.7 Age and alert
+
+Every 60 s each network's worst backup age (the oldest restore point over
+its layers) is published in `NetworkStatus.backup_worst_age_ms` and
+`backup_stale` (heartbeats carry the age to workers too). Past
+`NM_OWNER_BACKUP_STALE_SECS` (default 3 × the interval) the orchestrator logs
+`[alert]`, repeated every stale period, and a recovery line when fresh
+again. A layer with no backup at all counts after one stale period from when
+the orchestrator first saw the network.
+
+### 8.8 Rollout
+
+1. Seed the store from the running owners before the release, so that the
+   first start does not fall back to the held payload. For each owner:
+   `aarnn_rust --fetch-network-snapshot <owner addr> <network> <file>`, then
+   `aarnn_rust --register-owner-backup <dir> <network> <file> <layers> <owner>`.
+   The first start has no load records yet, so every worker is loaded once
+   from these backups (minutes old). Later restarts reload nobody who kept
+   running.
+2. Deploy the orchestrator with `NM_OWNER_BACKUP_DIR` set, and the web UI.
+   The web UI guard does not depend on the switch, so deploy the two
+   together.
+3. Watch for `[alert]` lines and `backup_worst_age_ms`.
+
+### 8.9 Limitations
+
+- Operator config updates and live deployment transitions still reload from
+  the held payload, as before D7.
+- A node whose layers have different restore points loads the restore point
+  of most of them; the rest come from that file's replicas (logged).
+  Assembling one runner from several owners' layers is M4 (phase 5).
+- File-backed loads need workers that fetch payloads by reference (the
+  release that added `FetchLoadPayload`).
+- Requirement 2 (no node holds the whole network) is not met: each file is
+  a whole runner, and the orchestrator streams files without holding them.
