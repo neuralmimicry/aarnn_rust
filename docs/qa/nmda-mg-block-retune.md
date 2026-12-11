@@ -242,6 +242,10 @@ given in Results.
 
 ## Results
 
+Round 1 (the band rule). The refit, its pre-registration and its results
+are in [Amendment 2](#amendment-2-refit-from-measured-operating-points) at
+the end.
+
 **Outcome (11 Dec 2026, 13:20 UTC): Check A failed, so the release is not
 recommended.** The shared brain fails criterion 1 on one seed: a single output
 spike under legacy, none under the retune, with the drive into the output
@@ -552,3 +556,238 @@ compile cache `~/.cache/aarnn-targets/nmda-retune` was deleted):
   `logs/`.
 - Reproduce a run with `docs/qa/nmda-mg-block-retune/scripts/run_silence.sh`.
   Summarise the operating points with `scheduler/oppt.py RUN.json...`.
+
+---
+
+## Amendment 2: refit from measured operating points
+
+Status: **pre-registration of the refit's validation**, written 11 Dec 2026,
+15:50 UTC, after the refit's fit phase and before any of its validation runs.
+Everything above is unchanged and stays the record of round 1. This
+amendment's results go under "Amendment 2 results" at the end.
+
+### Why
+
+Round 1 failed Check A (criterion 1: the shared brain's output stage lost its
+one spike on seed 3, with its drive 85-90 % lower in every seed) and Check D
+(`nao_0` L0 -20.8 %, `zebrafish_0` output +105.6 %). The owner asked for a
+refit that every network passes, grounded in biology: [Mg2+] and the block's
+slope stay physiological, kinetics, weights and GABA stay as they are, the
+per-type NMDA/AMPA ratio is the parameter, and a per-type synaptic gain only
+if the ratio alone cannot do it. The band rule averaged both gates uniformly
+from rest to threshold. The refit uses each type's measured operating point
+instead.
+
+### The potential the block sees around spikes (a bug, fixed)
+
+The synaptic filter evaluates the block once per step, at the potential the
+previous step left, and the membrane holds that current for the whole 1 ms
+step (two 0.5 ms Euler sub-steps). After a spike that potential is the reset
+value. On the step after an upstroke sub-step it is the upstroke potential,
+between the NMDA reversal potential (0 mV) and the +30 mV peak, where the
+block's current is outward. The probe now records these steps per type:
+whether they cross the peak in the next step, the potential they end at, and
+the steps since the last spike of every sample below -90 mV.
+
+- Under the legacy gate the NMDA current is never outward, and every such
+  step crossed the peak in every legacy run (0.2-6.3 % of all cell-steps).
+  Round 1's retuned runs crossed too.
+- With larger NMDA ratios in the saturated networks, the outward current of
+  their large ungated NMDA states (means of 90-106 in `nao_0` pyramidal and
+  sensory cells and in `zebrafish_0`) **aborted spikes and drove the membrane
+  through the reversal potential to the integrator's -185 mV floor within one
+  step**. Seed-99 runs with the first refit candidate (below): 559 of 1 882
+  upstroke steps in `nao_0` and 9 575 of 30 720 in `zebrafish_0` did not
+  cross; 27 % of `zebrafish_0`'s cell-steps sat below -90 mV (legacy 0 %).
+- A conductance cannot carry the membrane past its own reversal potential:
+  its current vanishes there. The real upstroke spends a fraction of a
+  millisecond above 0 mV; holding its outward current for the full step is a
+  discretisation artefact.
+- **Fix:** `MgBlock::step_gate`, the block's factor without its outward part
+  (0 at and above the reversal potential), is what the synaptic filter, the
+  depth-0 charge path and the OpenCL and CUDA `syn_filter` kernels now apply.
+  `conductance_gate` keeps the full current-voltage curve. The legacy gate
+  is unchanged. Tests: `neuron_kernels::spike_upstroke_crosses_with_the_step_gate`
+  (the held outward current aborts upstrokes and carries the membrane to the
+  floor; with the step gate every preset crosses and resets, fired or
+  refractory-blocked) and `dynamics::mg_block_gates_the_current_not_the_deposit`.
+- Effect on seed 99 (`nao_0`, same ratios): every upstroke crosses, the
+  lowest potential is -106.5 mV instead of -185 mV, and L0 moves from -7.5 %
+  to -8.9 % (within the run-to-run spread of the legacy arm).
+- The remaining potentials below -90 mV (about 3 % of `nao_0` L0 cell-steps,
+  16-63 ms after a spike) are the after-hyperpolarisation of cells bursting
+  near 200 Hz: the recovery variable is large and the block closes at those
+  potentials while the legacy gate's deposits did not. That is the model's
+  dynamics, not an artefact, and is kept.
+
+### The refit (method, fixed here)
+
+- **What changes:** as in round 1, only each cell type's NMDA ratio and the
+  network default's; no per-type synaptic gain (the ratio alone was enough
+  on the fit seed, see the fit record). [Mg2+] 1 mM, slope 0.062/mV,
+  reversal 0 mV, kinetics, gains, weights, thresholds and homeostatic state
+  are unchanged. Plus the step-gate fix above, which applies to every
+  network under the block.
+- **Operating point, measured.** For each network family the platform ships,
+  a legacy-gate run on fit seed 99 (`uniform` 20 Hz, the stage-1 length of
+  its check) with the probe, which replays every cell's own NMDA input
+  through both gates on the cell's legacy voltage trajectory. Per type:
+  - `q_legacy`: the NMDA current under the legacy gate (each deposit scaled
+    once at its arrival potential), `q_mg`: under the block's step gate at
+    every step of the deposit's decay;
+  - counted on the steps whose current reaches the membrane (all but the
+    upstroke steps that cross the peak);
+  - weighted by how closely the step preceded a spike of the same cell:
+    `sum over later spikes of exp(-(t_spike - t) / tau_w)`, per spike.
+- **Rule:** `r' = r q_legacy / q_mg`: the NMDA charge that leads up to the
+  type's spikes is the same under both gates.
+- **Why spike-triggered.** The first refit candidate kept the total
+  glutamatergic charge of every step (occupancy-weighted, as the owner's
+  brief describes it). It overshot C. elegans by 14-31 % on the fit seed:
+  its cells rest at -68 to -70 mV, where the block passes 15-20 % less than
+  the legacy gate, so the all-step charge asked for ratios of 0.27-0.30, but
+  they fire on volleys whose depolarisation the block amplifies. What
+  decides firing is the charge ahead of a spike. For a cell firing near
+  saturation that is its whole interspike interval, including the
+  after-hyperpolarisation where the block passes little; for a cell resting
+  between volleys it is the approach to threshold. The weighting gives both
+  without a regime switch.
+- **Why the NMDA charge, not AMPA + NMDA.** The gate change acts on the NMDA
+  conductance alone. Over a 10-20 ms window AMPA and NMDA charges are of the
+  same size, so changing the ratio barely changes their sum and keeping the
+  sum is ill-conditioned (it gave negative ratios for several C. elegans
+  types). The AMPA share follows the ratio, `(1 - r') / (1 - r)`.
+- **Families and fallback** (family = clumping design and legacy
+  sensitivity):
+  - (HumanBrain, 0.04): production shared brain (also the tenant startup
+    template, which is HumanBrain at the default 0.04);
+  - (HumanBrain, 0.06): the NAO fleet network, pooled over `nao_0`
+    (`network_nao.json`), `nao_webots_body` (#128) and `nao_plus_body`
+    (#129, not on `main`);
+  - (ZebraFish, 0.025): `zebrafish_0`;
+  - (NematodeWorm, 0.02): `celegans_0` and the frozen depth-study network,
+    pooled.
+  A type with fewer than 20 spikes in its family's fit runs takes the
+  family's pooled entry (`*`); the network default biology takes its own
+  entry, else `*`. Families not measured keep round 1's band rule: the
+  designed circuits (None, 0.02, Check C), the fly connectomes
+  (FruitFly, 0.03), Hexapod and the other repository configs.
+- **Where it runs:** unchanged (load-time conversion of a configuration
+  without the gate field). The table is `MEASURED_OPERATING_POINTS` in
+  `src/aarnn/nmda_retune.rs`; `occupancy_fit.py` turns probe outputs into it.
+  The repository configs of measured families (`config.json`,
+  `nao_config.json`, `webots_world/configs/config_nao_webots.json`,
+  `config_celegans_mujoco.json`, `config_celegans_webots.json`) are
+  rewritten with the refit's explicit values. The biomimicry profiles, when
+  they build a new network under the block, use the same table
+  (`retune_profile_nmda_for_mg_block`): a new human, zebrafish or C. elegans
+  network gets the ratios a legacy network of its family converts to (round
+  1 gave them the band; the fly and hexapod profiles keep it).
+
+### Validation design (fixed here)
+
+Arms, criteria 1-4 and the verdict rule are round 1's, unchanged. Every arm
+is run again, legacy included: the legacy arm is not bit-reproducible across
+processes (the same `nao_0` seed gave 199.0 and 201.4 Hz), and the step-gate
+fix changes the retuned arm. Same build for both arms (below), laptop only,
+at most two probe processes at a time, each under a 6 GB scope (4 GB for the
+C. elegans probe), `NM_DISABLE_OPENCL=1 NM_MORPHO_ASYNC=1`, growth on as
+stored.
+
+- **Check A (decides the deploy):** the same read-only production snapshot
+  copy as round 1 (sha256 `b373f6aa50f74fe2...`). Stage 1 `uniform`, seeds
+  1-3 x 2 arms, 1200 + 300 steps; stage 2 `sparse_a`, same design, if time
+  remains (counts only if all six runs complete). The output stage is
+  reported per seed: rate, active cells, mean drive and its AMPA/NMDA/GABA
+  states.
+- **Check B:** as round 1 (depth probe, scripted protocol, 4000 ms, seeds 7,
+  11, 13, depths 5 and 3, frozen and `celegans_0`). Growth is off in both
+  files and the network sits at its 302 + I/O cap, so growth adds no cell;
+  run as stored, as in round 1.
+- **Check C:** as round 1 (four designed circuits, five patterns, seeds 1-3,
+  1000 + 4000 steps, `--set growth_enabled=true` in both arms). Their family
+  is not measured, so their conversion is round 1's; the check covers the
+  step-gate fix.
+- **Check D:** `nao_0`, `zebrafish_0`, and now also `nao_webots_body` (#128)
+  and `nao_plus_body` (#129, from its branch), `uniform` seeds 1-3 x 2 arms,
+  1000 + 250 steps. The fly connectomes are not run (too slow, as in round
+  1); they keep the band rule and are reported as not run.
+- **Repository configs and tests:** the five rewritten configs reload
+  unchanged; `cargo test --lib` for `nmda`, `dynamics`, `neuron_kernels`,
+  `mg_block` and `config::tests` passes; the table regenerates from the
+  committed fit outputs (`amend2/fit/`) exactly.
+
+### Fit record (amendment 2)
+
+Fit seed 99 only, `uniform` 20 Hz, each network at its check's length
+(shared brain 1200 + 300 steps, the others 1000 + 250), one legacy run per
+network (two for the NAO and C. elegans families, pooled as above), then each
+candidate as fixed per-type ratio files (`--no-nmda-migration --set
+aarnn_nmda_gate_model="mg_block" --nmda-ratios FILE`, written by
+`occupancy_fit.py` and expanded to every type with the `*` fallback, exactly
+as the conversion applies them). Percentages are against the legacy run of
+the same build. Outputs: `nmda-mg-block-retune/amend2/fit/` (voltage
+histograms reduced to quantiles): `F_*` legacy and `K_*` candidate-1 runs
+(build 2, before the step gate); `F3_*` legacy runs with the spike-triggered
+traces, from which the table is fitted, and `K3_*` candidates 2 and 3 plus
+the `nao_0` step-gate check (`nao0_band`, `nao0_feltfix`) (build 3);
+`R_repro` the repeated legacy run; `ratios/` the candidates' ratio files.
+Network keys: `shared`, `nao0`, `naowb`/`naopb` (`nao_webots_body`,
+`nao_plus_body`), `zf`, `cewb`/`cewe` (`celegans_0`), `cefz`/`cefr` (frozen).
+
+| candidate | shared brain L0 / L1 | shared output drive (legacy -> candidate) | `nao_0` / `nao_webots_body` / `nao_plus_body` L0 | `zebrafish_0` L0 / output | `celegans_0` hidden / output | C. elegans frozen hidden / output | sum of squared rel. errors |
+|---|---|---|---|---|---|---|---|
+| 1: all-step occupancy, AMPA + NMDA charge (no step gate yet) | +9.4 % / +10.6 % | 0.233 -> **-0.599** | -7.5 / -8.4 / -7.3 % | -6.7 % / +45.7 % | **+30.6 %** / +28.2 % | **+20.0 %** / +14.4 % | 0.49 |
+| 2: spike-triggered NMDA charge, tau_w 10 ms | -1.0 % / +15.8 % | 0.334 -> 0.346 | -8.2 / -8.6 / -9.4 % | -8.1 % / +22.2 % | -1.8 % / -9.9 % | -3.3 % / -10.6 % | **0.126** |
+| 3: spike-triggered NMDA charge, tau_w 20 ms | +2.7 % / +10.0 % | 0.334 -> **0.026** | -5.8 / -8.5 / -6.7 % | -7.4 % / +41.7 % | +5.0 % / -1.7 % | +2.1 % / -10.4 % | 0.219 |
+| round 1 band (for reference, with the step gate) | - | - | -21.3 % (`nao_0`) | - | - | - | - |
+
+- Every shared-brain arm had a silent output stage on seed 99 (legacy too),
+  so its output enters as the mean drive into the output cells, not as a
+  rate. Candidate 1 turned that drive negative (output GABA state 0.29 ->
+  0.77, and the output weights depressed by plasticity during the run,
+  90.3 -> 79.9, where legacy potentiated them, 90.3 -> 95.3); round 1's
+  uniform 0.172 and 0.188 did the same. Candidate 2 keeps it at legacy
+  (output weights 90.3 -> 96.0, legacy 91.2). Candidate 3 kept the hidden
+  layers closer but left the output stage almost no drive (0.334 -> 0.026,
+  output GABA state 0.30 -> 0.36, output weights 90.3 -> 90.7). The
+  output drive is a small difference of large excitatory and inhibitory
+  terms and moves a lot with small changes upstream; seeds 1-3 test it.
+- The sum runs over every hidden layer with a legacy rate above 0 and every
+  output stage that fires under legacy (seven networks; shared brain output
+  excluded, as above). Candidate 1 was run before the step-gate fix and
+  against the build-2 legacy runs; the fix alone moves `nao_0` from -7.5 % to
+  -8.9 % with the same ratios.
+- **Chosen: candidate 2, tau_w = 10 ms** (smallest sum). The table is
+  `MEASURED_OPERATING_POINTS` (30 entries).
+- **Per-type gain: not used.** The ratio alone keeps every hidden layer
+  within 10 % on the fit seed except the shared brain's L1 (2 Hz, +15.8 %
+  here; its legacy seeds spread 1.81-2.49 Hz in round 1). The residual is
+  `zebrafish_0`'s output stage, +22 %: its 32 cells get almost no NMDA of
+  their own (state 0.01-0.05), and the zebrafish profile's output gain floor
+  rescales the whole output current to a fixed peak every step, so a gain on
+  the output type would be divided out; its rate moves against L0's
+  (L0 -8 %, output +22 %; round 1 L0 -15 %, output +106 %). Raising the L0
+  types' ratios or gains to close the last 8 % would be a fitted correction
+  without a measurement behind it. Expected risk for validation:
+  `zebrafish_0` criterion 2 (output), and the C. elegans muscles (ratio
+  0.200 against round 1's 0.2203, which left `celegans_0`'s muscles 12.7 %
+  below legacy in Check B).
+
+Refit ratios (legacy 0.25 everywhere; the conversion computes
+`0.25 q_legacy / q_mg` from the table):
+
+| family | round 1 (band) | refit per type | pooled `*` (default biology and unlisted types) |
+|---|---|---|---|
+| shared brain (HumanBrain 0.04) | 0.1643 (LTS 0.1644) | L2/3 0.1459, L5 0.1495, L6 0.1434, PV 0.1759, SOM 0.1583, VIP 0.1418, Interneuron 0.1484, Pyramidal 0.1528 | 0.1571 (incl. the output stage) |
+| NAO fleet (HumanBrain 0.06) | 0.1173 | Pyramidal 0.2765, Sensory 0.3011, Interneuron 0.1445, Motor 0.1413, Neuromodulatory 0.1593 | 0.1896 |
+| `zebrafish_0` (ZebraFish 0.025) | 0.2056 | Sensory 0.2863, Motor 0.2584, Interneuron 0.1931 | 0.2412 |
+| C. elegans (NematodeWorm 0.02) | 0.2203 | 0.190-0.244 per type (body-wall muscle 0.1999, motor ACh 0.2173, motor GABA 0.1904, sensory glutamate 0.2252, interneuron ACh 0.2246) | 0.2160 |
+| designed circuits, flies, others | band, unchanged | - | - |
+
+Every validation run uses code `8652f8b6` (table, step gate, profiles,
+probes), built with the features above; this record is committed on top of
+it. Binaries (sha256): `output_silence_probe` `26c4ef2fdee26f29...`,
+`celegans_depth_probe` `e1358db113239ed0...`, `nmda_retune_configs`
+`158ddb5a93194cc4...`. Run order: one slot runs Check A stage 1, then B, C
+and D; the other runs B, C and D, then A; stage 2 last.
