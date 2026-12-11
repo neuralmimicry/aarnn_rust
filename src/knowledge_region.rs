@@ -302,18 +302,80 @@ impl FfnRegion {
         (value, neurons)
     }
 
-    /// Evaluate the region on one input vector, split into `shards` parallel
-    /// shards of hidden channels (0 = one per available core).
-    pub fn run(&self, x: &[f32], shards: usize) -> io::Result<(Vec<f32>, RegionStats)> {
+    /// Hidden channels (gate/up neuron pairs) of the region.
+    pub fn hidden(&self) -> usize {
+        self.gate.outputs
+    }
+
+    /// Simulation steps of each neuron of this region, warm-up included.
+    pub fn steps_per_neuron(&self) -> u64 {
+        (self.mesh.steps + self.mesh.warmup) as u64
+    }
+
+    /// Dendritic summation: the gate and up currents of every hidden channel
+    /// for presynaptic activity `x`.
+    pub fn currents(&self, x: &[f32]) -> io::Result<(Vec<f32>, Vec<f32>)> {
         if x.len() != self.inputs() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "input width mismatch",
             ));
         }
-        let z = self.gate.forward(x);
-        let u = self.up.forward(x);
-        let hidden = z.len();
+        Ok((self.gate.forward(x), self.up.forward(x)))
+    }
+
+    /// Simulate the gate and up populations of hidden `channels` for the
+    /// currents `z` and `u` (from [`FfnRegion::currents`]) and multiply them
+    /// in each channel's active dendrite. Returns those channels' `h` and the
+    /// number of neurons simulated.
+    ///
+    /// Each neuron's membrane-noise stream is seeded from its channel, its
+    /// unit and `salt`, so the result does not depend on how the channels
+    /// are split into shards. Regions that run side by side (an expert bank)
+    /// use different salts, so their neurons get independent noise.
+    pub fn channels(
+        &self,
+        z: &[f32],
+        u: &[f32],
+        channels: std::ops::Range<usize>,
+        salt: u64,
+    ) -> (Vec<f32>, u64) {
+        let mut h = Vec::with_capacity(channels.len());
+        let mut neurons = 0u64;
+        for i in channels {
+            let seed = (0xA5A5_0000_0000_0000 ^ ((i as u64) << 20)) ^ salt;
+            let (g, ng) = self.decode(&self.mesh.gate_code, z[i], seed);
+            let scale = self.up_scale.as_ref().map_or(1.0, |s| s[i]);
+            let (v, nu) = self.decode(&self.mesh.up_code, u[i] / scale, seed ^ 0x5A5A);
+            let v = v * scale; // synaptic scaling restores magnitude
+            h.push(g * v); // active dendritic multiplication
+            neurons += ng + nu;
+        }
+        (h, neurons)
+    }
+
+    /// Readout: the down synapses sum the hidden activity `h` into the
+    /// region output.
+    pub fn readout(&self, h: &[f32]) -> Vec<f32> {
+        self.down.forward(h)
+    }
+
+    /// Evaluate the region on one input vector, split into `shards` parallel
+    /// shards of hidden channels (0 = one per available core).
+    pub fn run(&self, x: &[f32], shards: usize) -> io::Result<(Vec<f32>, RegionStats)> {
+        self.run_salted(x, shards, 0)
+    }
+
+    /// [`FfnRegion::run`] with the neurons' noise streams salted by `salt`
+    /// (see [`FfnRegion::channels`]). Salt 0 is [`FfnRegion::run`].
+    pub fn run_salted(
+        &self,
+        x: &[f32],
+        shards: usize,
+        salt: u64,
+    ) -> io::Result<(Vec<f32>, RegionStats)> {
+        let (z, u) = self.currents(x)?;
+        let hidden = self.hidden();
         let shards = if shards == 0 {
             crate::affinity::process_parallelism()
         } else {
@@ -326,20 +388,9 @@ impl FfnRegion {
                 .map(|sh| {
                     let (z, u) = (&z, &u);
                     s.spawn(move || {
-                        let (start, end) = (sh * chunk, ((sh + 1) * chunk).min(hidden));
-                        let mut h = Vec::with_capacity(end.saturating_sub(start));
-                        let mut neurons = 0u64;
-                        for i in start..end {
-                            let seed = 0xA5A5_0000_0000_0000 ^ ((i as u64) << 20);
-                            let (g, ng) = self.decode(&self.mesh.gate_code, z[i], seed);
-                            let scale = self.up_scale.as_ref().map_or(1.0, |s| s[i]);
-                            let (v, nu) =
-                                self.decode(&self.mesh.up_code, u[i] / scale, seed ^ 0x5A5A);
-                            let v = v * scale; // synaptic scaling restores magnitude
-                            h.push(g * v); // active dendritic multiplication
-                            neurons += ng + nu;
-                        }
-                        (h, neurons)
+                        let start = (sh * chunk).min(hidden);
+                        let end = ((sh + 1) * chunk).min(hidden);
+                        self.channels(z, u, start..end, salt)
                     })
                 })
                 .collect();
@@ -352,9 +403,9 @@ impl FfnRegion {
         let h: Vec<f32> = parts.into_iter().flat_map(|p| p.0).collect();
         let stats = RegionStats {
             neurons,
-            neuron_steps: neurons * (self.mesh.steps + self.mesh.warmup) as u64,
+            neuron_steps: neurons * self.steps_per_neuron(),
             shards,
         };
-        Ok((self.down.forward(&h), stats))
+        Ok((self.readout(&h), stats))
     }
 }
