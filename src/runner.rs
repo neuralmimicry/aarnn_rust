@@ -10652,90 +10652,128 @@ impl Runner {
             )?);
         }
 
+        // Every connection of the dense weights, in matrix order: a non-zero
+        // weight between two known cells. Enumerated twice: first counted,
+        // so an import above the budget is refused without building the list
+        // (the shared brain's 21.6M connections took a 2.4 GB transient only
+        // to be refused), then collected.
+        let visit_edges = |f: &mut dyn FnMut(
+            crate::deterministic::NeuronId,
+            crate::deterministic::NeuronId,
+            &'static str,
+        )|
+         -> Result<(), crate::morphology_contract::MorphologyError> {
+            for ((target, source), weight) in self.w_in.indexed_iter() {
+                if *weight != 0.0 {
+                    if !weight.is_finite() {
+                        return Err(crate::morphology_contract::MorphologyError::InvalidConnectome);
+                    }
+                    if let (Some(&pre), Some(&post)) = (
+                        ids_by_sensory.get(source),
+                        ids_by_hidden.first().and_then(|layer| layer.get(target)),
+                    ) {
+                        f(pre, post, "input");
+                    }
+                }
+            }
+            for (layer, matrix) in self.w_hh_fwd.iter().enumerate() {
+                for ((target, source), weight) in matrix.indexed_iter() {
+                    if *weight != 0.0 {
+                        if !weight.is_finite() {
+                            return Err(
+                                crate::morphology_contract::MorphologyError::InvalidConnectome,
+                            );
+                        }
+                        if let (Some(&pre), Some(&post)) = (
+                            ids_by_hidden.get(layer).and_then(|items| items.get(source)),
+                            ids_by_hidden
+                                .get(layer + 1)
+                                .and_then(|items| items.get(target)),
+                        ) {
+                            f(pre, post, "forward");
+                        }
+                    }
+                }
+            }
+            for (layer, matrix) in self.w_hh_bwd.iter().enumerate() {
+                for ((source, target), weight) in matrix.indexed_iter() {
+                    if *weight != 0.0 {
+                        if !weight.is_finite() {
+                            return Err(
+                                crate::morphology_contract::MorphologyError::InvalidConnectome,
+                            );
+                        }
+                        if let (Some(&pre), Some(&post)) = (
+                            ids_by_hidden
+                                .get(layer + 1)
+                                .and_then(|items| items.get(target)),
+                            ids_by_hidden.get(layer).and_then(|items| items.get(source)),
+                        ) {
+                            f(pre, post, "backward");
+                        }
+                    }
+                }
+            }
+            for (layer, matrix) in self.w_hh_rec.iter().enumerate() {
+                for ((target, source), weight) in matrix.indexed_iter() {
+                    if *weight != 0.0 {
+                        if !weight.is_finite() {
+                            return Err(
+                                crate::morphology_contract::MorphologyError::InvalidConnectome,
+                            );
+                        }
+                        if let (Some(&pre), Some(&post)) = (
+                            ids_by_hidden.get(layer).and_then(|items| items.get(source)),
+                            ids_by_hidden.get(layer).and_then(|items| items.get(target)),
+                        ) {
+                            f(pre, post, "recurrent");
+                        }
+                    }
+                }
+            }
+            if let Some(last_hidden) = ids_by_hidden.last() {
+                for ((target, source), weight) in self.w_out.indexed_iter() {
+                    if *weight != 0.0 {
+                        if !weight.is_finite() {
+                            return Err(
+                                crate::morphology_contract::MorphologyError::InvalidConnectome,
+                            );
+                        }
+                        if let (Some(&pre), Some(&post)) =
+                            (last_hidden.get(source), ids_by_output.get(target))
+                        {
+                            f(pre, post, "output");
+                        }
+                    }
+                }
+            }
+            Ok(())
+        };
+        let mut count = 0usize;
+        visit_edges(&mut |_, _, _| count += 1)?;
+        // Route checks against every routed path and soma scale with the
+        // number of connections squared: a 915k-connection FAFB import spent
+        // hours here and never reached the simulator. Above the budget the
+        // import stays executable without derived anatomy (the error path
+        // below logs it), as for any other unavailable reconstruction.
+        let budget = std::env::var("NM_POINT_RECONSTRUCTION_MAX_CONNECTIONS")
+            .ok()
+            .and_then(|value| value.trim().parse::<usize>().ok())
+            .unwrap_or(POINT_RECONSTRUCTION_DEFAULT_MAX_CONNECTIONS);
+        if budget > 0 && count > budget {
+            return Err(
+                crate::morphology_contract::MorphologyError::ReconstructionBudgetExceeded {
+                    connections: count,
+                    budget,
+                },
+            );
+        }
         let mut edges = Vec::<(
             crate::deterministic::NeuronId,
             crate::deterministic::NeuronId,
             String,
-        )>::new();
-        let mut add_edge = |pre, post, kind: &str| {
-            edges.push((pre, post, kind.to_owned()));
-        };
-        for ((target, source), weight) in self.w_in.indexed_iter() {
-            if *weight != 0.0 {
-                if !weight.is_finite() {
-                    return Err(crate::morphology_contract::MorphologyError::InvalidConnectome);
-                }
-                if let (Some(&pre), Some(&post)) = (
-                    ids_by_sensory.get(source),
-                    ids_by_hidden.first().and_then(|layer| layer.get(target)),
-                ) {
-                    add_edge(pre, post, "input");
-                }
-            }
-        }
-        for (layer, matrix) in self.w_hh_fwd.iter().enumerate() {
-            for ((target, source), weight) in matrix.indexed_iter() {
-                if *weight != 0.0 {
-                    if !weight.is_finite() {
-                        return Err(crate::morphology_contract::MorphologyError::InvalidConnectome);
-                    }
-                    if let (Some(&pre), Some(&post)) = (
-                        ids_by_hidden.get(layer).and_then(|items| items.get(source)),
-                        ids_by_hidden
-                            .get(layer + 1)
-                            .and_then(|items| items.get(target)),
-                    ) {
-                        add_edge(pre, post, "forward");
-                    }
-                }
-            }
-        }
-        for (layer, matrix) in self.w_hh_bwd.iter().enumerate() {
-            for ((source, target), weight) in matrix.indexed_iter() {
-                if *weight != 0.0 {
-                    if !weight.is_finite() {
-                        return Err(crate::morphology_contract::MorphologyError::InvalidConnectome);
-                    }
-                    if let (Some(&pre), Some(&post)) = (
-                        ids_by_hidden
-                            .get(layer + 1)
-                            .and_then(|items| items.get(target)),
-                        ids_by_hidden.get(layer).and_then(|items| items.get(source)),
-                    ) {
-                        add_edge(pre, post, "backward");
-                    }
-                }
-            }
-        }
-        for (layer, matrix) in self.w_hh_rec.iter().enumerate() {
-            for ((target, source), weight) in matrix.indexed_iter() {
-                if *weight != 0.0 {
-                    if !weight.is_finite() {
-                        return Err(crate::morphology_contract::MorphologyError::InvalidConnectome);
-                    }
-                    if let (Some(&pre), Some(&post)) = (
-                        ids_by_hidden.get(layer).and_then(|items| items.get(source)),
-                        ids_by_hidden.get(layer).and_then(|items| items.get(target)),
-                    ) {
-                        add_edge(pre, post, "recurrent");
-                    }
-                }
-            }
-        }
-        if let Some(last_hidden) = ids_by_hidden.last() {
-            for ((target, source), weight) in self.w_out.indexed_iter() {
-                if *weight != 0.0 {
-                    if !weight.is_finite() {
-                        return Err(crate::morphology_contract::MorphologyError::InvalidConnectome);
-                    }
-                    if let (Some(&pre), Some(&post)) =
-                        (last_hidden.get(source), ids_by_output.get(target))
-                    {
-                        add_edge(pre, post, "output");
-                    }
-                }
-            }
-        }
+        )>::with_capacity(count);
+        visit_edges(&mut |pre, post, kind| edges.push((pre, post, kind.to_owned())))?;
         edges.sort_by_key(|(pre, post, kind)| (*pre, *post, kind.clone()));
         let connections = edges
             .into_iter()
@@ -10747,23 +10785,6 @@ impl Runner {
                 kind,
             })
             .collect::<Vec<_>>();
-        // Route checks against every routed path and soma scale with the
-        // number of connections squared: a 915k-connection FAFB import spent
-        // hours here and never reached the simulator. Above the budget the
-        // import stays executable without derived anatomy (the error path
-        // below logs it), as for any other unavailable reconstruction.
-        let budget = std::env::var("NM_POINT_RECONSTRUCTION_MAX_CONNECTIONS")
-            .ok()
-            .and_then(|value| value.trim().parse::<usize>().ok())
-            .unwrap_or(POINT_RECONSTRUCTION_DEFAULT_MAX_CONNECTIONS);
-        if budget > 0 && connections.len() > budget {
-            return Err(
-                crate::morphology_contract::MorphologyError::ReconstructionBudgetExceeded {
-                    connections: connections.len(),
-                    budget,
-                },
-            );
-        }
         let mut connectome = PointOnlyConnectome {
             neurons,
             connections,
