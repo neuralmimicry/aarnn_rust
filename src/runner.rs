@@ -148,6 +148,12 @@ fn nd_from_mat_owned(mut matrix: Matrix2) -> anyhow::Result<Array2<f64>> {
     }
     matrix.data.resize(expected, 0.0);
     matrix.data.truncate(expected);
+    // The JSON decoder grows the vector by doubling, so up to half of its
+    // allocation is spare capacity the matrix would otherwise keep for its
+    // lifetime (the shared brain's recurrent matrix: 512 MiB allocated for
+    // 300 MiB of weights). Shrinking a large (mmapped) block in place is a
+    // remap, not a copy.
+    matrix.data.shrink_to_fit();
     Array2::from_shape_vec((matrix.rows, matrix.cols), matrix.data)
         .map_err(|error| anyhow::anyhow!("invalid snapshot matrix shape: {error}"))
 }
