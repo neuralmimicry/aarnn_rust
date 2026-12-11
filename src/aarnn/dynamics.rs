@@ -307,7 +307,8 @@ pub fn legacy_nmda_input_gate(sensitivity: f64, v_mv: f64) -> f64 {
 
 /// Voltage dependence of the NMDA branch of [`apply_synaptic_filter`].
 ///
-/// - [`NmdaGate::MgBlock`] (the default): the NMDA state integrates the
+/// - [`NmdaGate::MgBlock`] (`NmdaGate::default()`; a network selects it by
+///   naming `mg_block`, see [`NmdaGateModel`]): the NMDA state integrates the
 ///   ungated excitatory input, and each step its current is the state times
 ///   [`MgBlock::conductance_gate`] at that step's membrane potential. A
 ///   depolarisation after the input still raises the current, as in neurons.
@@ -946,13 +947,21 @@ mod tests {
             aarnn_nmda_voltage_sensitivity: 0.04,
             ..NetworkConfig::default()
         };
+        // Interim default: the legacy input sigmoid at the stored sensitivity.
+        assert_eq!(
+            NmdaGate::from_network(&net),
+            NmdaGate::InputSigmoid {
+                sensitivity: f64::from(0.04f32)
+            }
+        );
+        net.aarnn_nmda_gate_model = NmdaGateModel::MgBlock;
         match NmdaGate::from_network(&net) {
             NmdaGate::MgBlock { block, v_rest_mv } => {
                 assert_eq!(block, MgBlock::JAHR_STEVENS);
                 // Regular-spiking Izhikevich rest.
                 assert!((v_rest_mv - (-70.0)).abs() < 1e-9, "{v_rest_mv}");
             }
-            other => panic!("default gate is {other:?}"),
+            other => panic!("mg_block gate is {other:?}"),
         }
         net.aarnn_nmda_gate_model = NmdaGateModel::LegacyInputSigmoid;
         assert_eq!(

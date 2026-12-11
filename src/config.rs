@@ -498,6 +498,12 @@ pub struct AarnnBioParams {
 
 /// How the membrane potential acts on the NMDA branch of the synaptic filter
 /// (`aarnn::dynamics::NmdaGate`).
+///
+/// Interim default (11 Dec 2026): `legacy_input_sigmoid`, so that networks,
+/// presets and snapshots that do not name a gate run exactly as before the
+/// Mg2+ block landed. The block stays available by naming `mg_block`; it
+/// becomes the default again together with the per-type NMDA/AMPA retune
+/// that keeps existing networks' behaviour (draft PR #133).
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum NmdaGateModel {
@@ -506,13 +512,13 @@ pub enum NmdaGateModel {
     /// the state times `B(V) (E - V)`, normalised to the peak inward drive of
     /// the 1 mM reference block. Parameters: `aarnn_nmda_mg_mm`,
     /// `aarnn_nmda_mg_slope_per_mv`, `aarnn_nmda_e_rev_mv`.
-    #[default]
     #[serde(alias = "mg")]
     MgBlock,
     /// The engine's form before December 2026: each excitatory deposit is
     /// scaled once, when it arrives, by `1 / (1 + exp(-s (V + 40)))` with
     /// `s = aarnn_nmda_voltage_sensitivity` (0 disables the gate). Kept so
-    /// earlier results can be reproduced.
+    /// earlier results can be reproduced. The interim default (see above).
+    #[default]
     #[serde(alias = "legacy")]
     LegacyInputSigmoid,
     /// No voltage dependence: the NMDA current is its state. The knockout
@@ -3268,8 +3274,8 @@ pub struct NetworkConfig {
     /// (0 disables that gate); the Mg2+ block ignores it. Kept in presets and
     /// snapshots so the legacy form reproduces them unchanged.
     pub aarnn_nmda_voltage_sensitivity: f32,
-    /// Voltage dependence of the NMDA branch: `mg_block` (default),
-    /// `legacy_input_sigmoid` or `ungated`.
+    /// Voltage dependence of the NMDA branch: `legacy_input_sigmoid`
+    /// (interim default), `mg_block` or `ungated`.
     pub aarnn_nmda_gate_model: NmdaGateModel,
     /// Extracellular Mg2+ for the NMDA Mg2+ block (mM). Default 1.0 (Jahr &
     /// Stevens 1990); bounded to 0..10 mM when used. Lower values unblock
@@ -3693,7 +3699,7 @@ impl Default for NetworkConfig {
             aarnn_gap_junction_radius: 0.0,
             aarnn_gap_junction_inhibitory_only: false,
             aarnn_nmda_voltage_sensitivity: 0.0,
-            aarnn_nmda_gate_model: NmdaGateModel::MgBlock,
+            aarnn_nmda_gate_model: NmdaGateModel::LegacyInputSigmoid,
             aarnn_nmda_mg_mm: 1.0,
             aarnn_nmda_mg_slope_per_mv: 0.062,
             aarnn_nmda_e_rev_mv: 0.0,
@@ -4252,14 +4258,15 @@ mod tests {
     #[test]
     fn nmda_gate_model_defaults_and_old_configs() {
         let cfg = NetworkConfig::default();
-        assert_eq!(cfg.aarnn_nmda_gate_model, NmdaGateModel::MgBlock);
+        assert_eq!(cfg.aarnn_nmda_gate_model, NmdaGateModel::LegacyInputSigmoid);
+        assert_eq!(NmdaGateModel::default(), NmdaGateModel::LegacyInputSigmoid);
         assert_eq!(cfg.aarnn_nmda_mg_mm, 1.0);
         assert_eq!(cfg.aarnn_nmda_mg_slope_per_mv, 0.062);
         assert_eq!(cfg.aarnn_nmda_e_rev_mv, 0.0);
 
         let old: NetworkConfig =
             serde_json::from_str(r#"{"aarnn_nmda_voltage_sensitivity": 0.04}"#).unwrap();
-        assert_eq!(old.aarnn_nmda_gate_model, NmdaGateModel::MgBlock);
+        assert_eq!(old.aarnn_nmda_gate_model, NmdaGateModel::LegacyInputSigmoid);
         assert_eq!(old.aarnn_nmda_voltage_sensitivity, 0.04);
         assert_eq!(old.aarnn_nmda_mg_mm, 1.0);
 
@@ -4278,6 +4285,6 @@ mod tests {
             assert_eq!(parsed, model, "{text}");
         }
         let json = serde_json::to_value(NetworkConfig::default()).unwrap();
-        assert_eq!(json["aarnn_nmda_gate_model"], "mg_block");
+        assert_eq!(json["aarnn_nmda_gate_model"], "legacy_input_sigmoid");
     }
 }

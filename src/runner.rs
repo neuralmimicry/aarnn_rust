@@ -13221,7 +13221,8 @@ impl Runner {
         let syn_decay_nmda = default_decays.syn_decay_nmda;
         #[allow(unused_variables)]
         let syn_decay_gaba = default_decays.syn_decay_gaba;
-        // NMDA voltage dependence for this step (Mg2+ block by default).
+        // NMDA voltage dependence for this step (legacy input sigmoid by
+        // default until the retune lands; Mg2+ block when selected).
         let nmda_gate = NmdaGate::from_network(&self.net);
         #[allow(unused_variables)]
         let nmda_gate_device = nmda_gate.device_args();
@@ -28529,7 +28530,7 @@ mod tests {
             net.aarnn_synaptic_energy_randomness = 0.0;
             // Exercise the voltage dependent NMDA branch through the actual runner
             // dispatch, rather than only through the standalone kernel gate:
-            // the Mg2+ block (default) and the legacy input sigmoid.
+            // the Mg2+ block and the legacy input sigmoid (the interim default).
             net.aarnn_nmda_gate_model = model;
             net.aarnn_nmda_voltage_sensitivity = 0.05;
 
