@@ -1114,24 +1114,58 @@ where
     endpoints
 }
 
-/// Whether a worker may join an orchestrator it heard on UDP discovery.
-///
-/// Discovery rescues a worker that was given no orchestrator. Any process on
-/// the host or subnet can beacon, so a worker with configured endpoints only
-/// accepts a beacon naming one of them. Otherwise a host that also runs
-/// private test clusters captures its production worker whenever a configured
-/// join times out: on 28 Nov 2026 the sm01 shared-brain worker joined a
-/// replicate run's loopback orchestrator and left the production brain.
-/// `NM_DISCOVERY_ACCEPT_UNLISTED=1` restores the permissive behaviour.
+/// Whether a worker may join an orchestrator it heard on an unsigned UDP
+/// discovery beacon. See [`discovery_admissible`].
 pub fn discovered_orchestrator_admissible(
     configured: &[String],
     discovered: &str,
     accept_unlisted: bool,
 ) -> bool {
-    if accept_unlisted || configured.is_empty() {
+    discovery_admissible(
+        configured,
+        &crate::cluster_auth::DiscoveredOrchestrator {
+            endpoint: discovered.to_owned(),
+            authenticated: false,
+        },
+        accept_unlisted,
+        false,
+    )
+}
+
+/// Whether a worker may join an orchestrator it heard on UDP discovery.
+///
+/// Any process on the host or subnet can beacon, and joining hands the
+/// orchestrator this worker's cluster bearer, so a beacon grants no trust
+/// (APP-INV-002):
+/// - A worker with configured endpoints accepts only a beacon naming one of
+///   them. Otherwise a host that also runs private test clusters captures
+///   its production worker whenever a configured join times out: on
+///   28 Nov 2026 the sm01 shared-brain worker joined a replicate run's
+///   loopback orchestrator and left the production brain.
+/// - A worker with no configured endpoint accepts only a signed beacon that
+///   verified against its own cluster bearer (AARNN_RUST-G03; see
+///   `cluster_auth::parse_discovery_beacon`). Before this, it joined any
+///   host that beaconed.
+///
+/// `NM_DISCOVERY_ACCEPT_UNLISTED=1` (`accept_unlisted`) admits any beacon,
+/// for an isolated lab network. `NM_INSECURE_TRUSTED_NETWORK=1`
+/// (`trusted_network`) restores only the pre-G03 behaviour of a worker with
+/// no configured endpoint (any beacon); it never widens a configured list,
+/// so the same flag that keeps a rolling upgrade open cannot let a
+/// production worker drift to a private test orchestrator.
+pub fn discovery_admissible(
+    configured: &[String],
+    discovered: &crate::cluster_auth::DiscoveredOrchestrator,
+    accept_unlisted: bool,
+    trusted_network: bool,
+) -> bool {
+    if accept_unlisted {
         return true;
     }
-    merge_orchestrator_endpoints([discovered])
+    if configured.is_empty() {
+        return discovered.authenticated || trusted_network;
+    }
+    merge_orchestrator_endpoints([discovered.endpoint.as_str()])
         .first()
         .is_some_and(|endpoint| configured.contains(endpoint))
 }
@@ -9327,14 +9361,30 @@ impl DistributedNode {
         let advertised = advertise_addr
             .filter(|value| !value.trim().is_empty())
             .unwrap_or(grpc_addr);
-        let msg = format!("NEUROMORPHIC_ORCHESTRATOR:{}", advertised.trim());
+        let advertised = advertised.trim().to_owned();
+        let msg = format!("{}{}", crate::cluster_auth::BEACON_PREFIX, advertised);
         let targets = resolve_discovery_targets().await;
         anyhow::ensure!(!targets.is_empty(), "no valid UDP discovery targets");
+        // AARNN_RUST-G03: with a cluster bearer, also send a signed beacon
+        // so workers without a configured orchestrator can trust it. The
+        // legacy beacon stays for workers that predate signing.
+        let signing_token = crate::cluster_auth::cluster_bearer_token();
+        if signing_token.is_some() && !crate::cluster_auth::beacon_addr_is_signable(&advertised) {
+            nm_err!(
+                "[warn] Discovery beacon {} names no concrete host, so it is sent unsigned; set NM_ADVERTISE_ADDR so workers without a configured orchestrator can verify it",
+                advertised
+            );
+        }
 
         nm_log!(
-            "[info] Discovery beacon advertising {} to {} target(s)",
+            "[info] Discovery beacon advertising {} to {} target(s){}",
             advertised,
-            targets.len()
+            targets.len(),
+            if signing_token.is_some() {
+                " (signed)"
+            } else {
+                ""
+            }
         );
 
         tokio::spawn(async move {
@@ -9342,8 +9392,18 @@ impl DistributedNode {
                 if *shutdown.borrow() {
                     break;
                 }
+                let signed = signing_token.as_deref().and_then(|token| {
+                    crate::cluster_auth::signed_beacon(
+                        &advertised,
+                        token,
+                        crate::cluster_auth::unix_now_secs(),
+                    )
+                });
                 for &target in &targets {
                     let _ = socket.send_to(msg.as_bytes(), target).await;
+                    if let Some(signed) = signed.as_deref() {
+                        let _ = socket.send_to(signed.as_bytes(), target).await;
+                    }
                 }
                 tokio::select! {
                     _ = shutdown.changed() => {
@@ -9356,28 +9416,49 @@ impl DistributedNode {
         Ok(())
     }
 
-    pub async fn discover_orchestrator() -> anyhow::Result<String> {
+    /// Listens for discovery beacons on UDP 50050 and returns the first
+    /// orchestrator this worker may join ([`discovery_admissible`]). Beacons
+    /// that are not admissible are logged once each and ignored.
+    pub async fn discover_orchestrator(
+        configured: &[String],
+        accept_unlisted: bool,
+    ) -> anyhow::Result<String> {
         let socket = UdpSocket::bind("0.0.0.0:50050").await?;
         nm_log!("[info] Waiting for orchestrator discovery beacon...");
+        let token = crate::cluster_auth::cluster_bearer_token();
+        let trusted_network = crate::cluster_auth::insecure_trusted_network();
 
+        let mut ignored = HashSet::new();
         let mut buf = [0u8; 1024];
         loop {
             if let Ok((len, src_addr)) = socket.recv_from(&mut buf).await {
                 let msg = String::from_utf8_lossy(&buf[..len]);
-                if msg.starts_with("NEUROMORPHIC_ORCHESTRATOR:") {
-                    let mut addr = msg
-                        .trim_start_matches("NEUROMORPHIC_ORCHESTRATOR:")
-                        .to_string();
-                    if addr.starts_with("0.0.0.0") {
-                        addr = addr.replace("0.0.0.0", &src_addr.ip().to_string());
-                    }
-                    let full_addr = if addr.starts_with("http") {
-                        addr
-                    } else {
-                        format!("http://{}", addr)
-                    };
-                    nm_log!("[info] Discovered orchestrator at {}", full_addr);
-                    return Ok(full_addr);
+                let Some(discovered) = crate::cluster_auth::parse_discovery_beacon(
+                    &msg,
+                    src_addr.ip(),
+                    token.as_deref(),
+                    crate::cluster_auth::unix_now_secs(),
+                ) else {
+                    continue;
+                };
+                if discovery_admissible(configured, &discovered, accept_unlisted, trusted_network) {
+                    nm_log!(
+                        "[info] Discovered orchestrator at {}{}",
+                        discovered.endpoint,
+                        if discovered.authenticated {
+                            " (signed beacon)"
+                        } else {
+                            ""
+                        }
+                    );
+                    return Ok(discovered.endpoint);
+                }
+                if ignored.insert(discovered.endpoint.clone()) {
+                    nm_err!(
+                        "[warn] Ignoring discovered orchestrator {}: it is not a configured endpoint {:?} and its beacon is not signed with this node's cluster bearer (set NM_DISCOVERY_ACCEPT_UNLISTED=1 to allow on a trusted network)",
+                        discovered.endpoint,
+                        configured
+                    );
                 }
             }
         }
@@ -18519,12 +18600,41 @@ mod tests {
             "http://127.0.0.1:46995",
             true
         ));
-        // A worker given no orchestrator still relies on discovery.
-        assert!(discovered_orchestrator_admissible(
+        // AARNN_RUST-G03: a worker given no orchestrator no longer joins
+        // whichever host beacons first; it needs a beacon signed with its
+        // cluster bearer, or the explicit opt-out.
+        assert!(!discovered_orchestrator_admissible(
             &[],
             "http://127.0.0.1:46995",
             false
         ));
+        assert!(discovered_orchestrator_admissible(
+            &[],
+            "http://127.0.0.1:46995",
+            true
+        ));
+        let signed = crate::cluster_auth::DiscoveredOrchestrator {
+            endpoint: "http://192.168.1.70:50051".to_owned(),
+            authenticated: true,
+        };
+        assert!(discovery_admissible(&[], &signed, false, false));
+        // A signature does not override a configured endpoint list.
+        assert!(!discovery_admissible(&configured, &signed, false, false));
+
+        // NM_INSECURE_TRUSTED_NETWORK=1 (the rolling-upgrade flag) admits an
+        // unsigned beacon only for a worker with no configured endpoint; a
+        // configured worker still refuses a replicate run's orchestrator.
+        let unsigned = crate::cluster_auth::DiscoveredOrchestrator {
+            endpoint: "http://127.0.0.1:46995".to_owned(),
+            authenticated: false,
+        };
+        assert!(discovery_admissible(&[], &unsigned, false, true));
+        assert!(!discovery_admissible(&configured, &unsigned, false, true));
+        let listed = crate::cluster_auth::DiscoveredOrchestrator {
+            endpoint: "http://192.168.1.65:50051".to_owned(),
+            authenticated: false,
+        };
+        assert!(discovery_admissible(&configured, &listed, false, true));
     }
 
     #[test]
@@ -21758,6 +21868,207 @@ mod tests {
             "retry must not mutate biological bytes"
         );
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// Serves `node` the way `start_distributed` does when
+    /// NM_ORCHESTRATOR_BEARER_TOKEN is set: wrapped in `ClusterAuthService`
+    /// with the bearer enforced. Returns its `http://` address.
+    async fn serve_with_enforced_cluster_bearer(
+        node: DistributedNode,
+        token: &str,
+    ) -> (String, tokio::sync::oneshot::Sender<()>) {
+        use proto::distributed_neuromorphic_server::DistributedNeuromorphicServer;
+        use tokio_stream::wrappers::TcpListenerStream;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind bearer-protected listener");
+        let address = format!(
+            "http://{}",
+            listener.local_addr().expect("listener address")
+        );
+        let policy = Arc::new(crate::cluster_auth::ClusterAuthPolicy::from_parts(
+            false,
+            Some(token),
+            false,
+        ));
+        assert!(matches!(
+            policy.mode(),
+            crate::cluster_auth::ClusterAuthMode::SharedBearer(_)
+        ));
+        let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+        tokio::spawn(async move {
+            tonic::transport::Server::builder()
+                .add_service(crate::cluster_auth::ClusterAuthService::new(
+                    DistributedNeuromorphicServer::new(node),
+                    policy,
+                ))
+                .serve_with_incoming_shutdown(TcpListenerStream::new(listener), async move {
+                    let _ = shutdown_rx.await;
+                })
+                .await
+                .expect("serve bearer-protected node");
+        });
+        (address, shutdown_tx)
+    }
+
+    fn refused_unauthenticated<T>(result: &Result<T, Status>) -> bool {
+        result
+            .as_ref()
+            .err()
+            .is_some_and(|status| status.code() == tonic::Code::Unauthenticated)
+    }
+
+    /// With NM_ORCHESTRATOR_BEARER_TOKEN set on every process, every
+    /// internal client path reaches a listener that enforces the bearer, and
+    /// without it every one is refused (AARNN_RUST-G03 rollout check). The
+    /// calls below are the production call sites, not hand-built requests.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cluster_bearer_reaches_bearer_protected_peers_on_every_internal_path() {
+        const TOKEN: &str = "unit-test-cluster-bearer";
+        const NETWORK: &str = "bearer-brain";
+        // Start with no bearer, whatever the environment holds.
+        let bearer = crate::cluster_auth::test_bearer::set(None);
+
+        let worker = DistributedNode::new("worker-a".to_owned(), false);
+        let (_, json) = fresh_single_neuron_snapshot(1, NeuronModel::Lif, Learning::Stdp).unwrap();
+        worker
+            .handle_command(load_command(
+                NETWORK,
+                json.into_bytes(),
+                vec![0, 1],
+                Vec::new(),
+                1,
+            ))
+            .await;
+        assert!(worker.state.read().await.networks.contains_key(NETWORK));
+        let (worker_addr, _stop_worker) =
+            serve_with_enforced_cluster_bearer(worker.clone(), TOKEN).await;
+        let orchestrator = DistributedNode::new("orchestrator-a".to_owned(), true);
+        let (orchestrator_addr, _stop_orchestrator) =
+            serve_with_enforced_cluster_bearer(orchestrator.clone(), TOKEN).await;
+        // A second worker as the sender of node-to-node spike streams.
+        let peer = DistributedNode::new("worker-b".to_owned(), false);
+
+        let snapshot_source = LiveSnapshotSource {
+            network_id: NETWORK.to_owned(),
+            primary_node_id: None,
+            peer_addr: Some(worker_addr.clone()),
+            local: false,
+        };
+        let sensory_frame = proto::SensoryInputFrame {
+            schema_version: SENSORY_INPUT_FRAME_SCHEMA_VERSION,
+            network_id: NETWORK.to_owned(),
+            source_node_id: "orchestrator-a".to_owned(),
+            session_id: "bearer-session".to_owned(),
+            frame_sequence: 0,
+            step_index: 0,
+            spikes: vec![1],
+            ..Default::default()
+        };
+
+        for token in [None, Some(TOKEN)] {
+            bearer.replace(token);
+            let authorised = token.is_some();
+            let phase = if authorised {
+                "with the bearer"
+            } else {
+                "without the bearer"
+            };
+
+            // Node -> orchestrator: Join and Heartbeat, built as
+            // `start_distributed` builds them (attach_node_metadata).
+            let mut orchestrator_client = connect_peer(&orchestrator_addr)
+                .await
+                .expect("connect to orchestrator");
+            let join = orchestrator_client
+                .join(
+                    authenticated_request(
+                        JoinRequest {
+                            node_id: "worker-b".to_owned(),
+                            address: "127.0.0.1:9".to_owned(),
+                            ..Default::default()
+                        },
+                        "worker-b",
+                    )
+                    .expect("join request"),
+                )
+                .await;
+            assert_eq!(
+                refused_unauthenticated(&join),
+                !authorised,
+                "{phase}: {join:?}"
+            );
+            let heartbeat = orchestrator_client
+                .heartbeat(
+                    authenticated_request(
+                        HeartbeatRequest {
+                            node_id: "worker-b".to_owned(),
+                            ..Default::default()
+                        },
+                        "worker-b",
+                    )
+                    .expect("heartbeat request"),
+                )
+                .await;
+            assert_eq!(
+                refused_unauthenticated(&heartbeat),
+                !authorised,
+                "{phase}: {heartbeat:?}"
+            );
+
+            // Orchestrator -> node: live snapshot pull.
+            assert_eq!(
+                orchestrator
+                    .fetch_live_network_snapshot(&snapshot_source)
+                    .await
+                    .is_some(),
+                authorised,
+                "{phase}: live snapshot pull"
+            );
+
+            // Orchestrator -> sensory bridge: prepare. With the bearer the
+            // call reaches the handler, which may still decline the frame.
+            // The error text carries tonic's UNAUTHENTICATED description.
+            let prepared = orchestrator
+                .prepare_remote_sensory_frame("worker-a", &worker_addr, sensory_frame.clone())
+                .await;
+            assert_eq!(
+                prepared.as_ref().err().is_some_and(|error| {
+                    error.contains("does not have valid authentication credentials")
+                }),
+                !authorised,
+                "{phase}: sensory prepare {prepared:?}"
+            );
+
+            // Node -> node: the burst spike transport.
+            let burst = peer
+                .send_spike_batches_burst(
+                    &format!("burst-{authorised}"),
+                    &worker_addr,
+                    vec![SpikeBatch {
+                        network_id: NETWORK.to_owned(),
+                        ..Default::default()
+                    }],
+                )
+                .await;
+            assert_eq!(burst.is_ok(), authorised, "{phase}: burst stream {burst:?}");
+
+            // Node -> node: the persistent spike stream.
+            let key = format!("persistent-{authorised}");
+            peer.request_spike_stream(key.clone(), worker_addr.clone())
+                .await;
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+            let mut opened = false;
+            while tokio::time::Instant::now() < deadline {
+                opened = peer.state.read().await.spike_streams.contains_key(&key);
+                if opened {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            assert_eq!(opened, authorised, "{phase}: persistent spike stream");
+        }
     }
 }
 
