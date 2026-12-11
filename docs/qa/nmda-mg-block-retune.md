@@ -1587,3 +1587,194 @@ repository:
 - `snap/shared.snapshot.json`: kept because Check A failed again.
 
 Deleted: the compile cache `~/.cache/aarnn-targets/nmda-retune3`.
+
+---
+
+## Amendment 4: network-level fit
+
+Status: **pre-registration**, written 11 Dec 2026 (from about 21:55 UTC),
+before any amendment-4 search or validation run. The commit that adds this
+section is pushed to the side branch `qa/nmda-amend4-prereg` for an
+external timestamp. The owner chose this option on 11 Dec, about 21:50 UTC:
+the ratios are fitted jointly per network, with the network's layer balance
+as the target, instead of per-type charge matching in isolation. Everything
+above is unchanged.
+
+What was looked at before writing this:
+- the results of rounds 1-3 above;
+- **the legacy arm against itself.** Amendments 2 and 3 each ran the legacy
+  arm of Check A (`uniform`, seeds 1-3) and of `zebrafish_0`, with
+  different builds whose legacy code path is identical. Scored with the
+  Check A criteria, one legacy arm against the other:
+
+  | network | comparison | criterion 1 | criterion 2 | criterion 4 |
+  |---|---|---|---|---|
+  | shared brain | amendment 3's legacy runs as "retuned" against amendment 2's | **fails** (seed 2: 3.125 Hz -> 0; seed 3: 0.417 Hz -> 0) | passes (L1 -13.0 %) | **fails** (left 6.67 vs [5, 6]; right 0 vs [1, 2]) |
+  | shared brain | amendment 2's against amendment 3's | passes | **fails** (L1 +15.0 %; output 0 -> 1.18 Hz) | **fails** (left 5.33 vs [6, 7]; right 1.33 vs [0, 0]) |
+  | `zebrafish_0` | either way | passes | passes (output +9.1 %) | passes |
+
+  **The legacy arm does not pass Check A against itself.** The probe is not
+  reproducible across processes. The output stage is near all-or-none per
+  seed, the newborn counts are small integers, and L1 moves by up to 23 %
+  between two runs of the same seed. A retune that matched legacy exactly
+  would therefore fail criteria 1, 2 (L1) or 4 often by chance. The
+  criteria stay unchanged as instructed; this caveat is part of the verdict.
+
+### Parameter space (fixed here)
+
+Only NMDA ratios move. [Mg2+], slope, reversal, kinetics, gains, weights,
+GABA and thresholds are unchanged; there is no per-type gain; growth stays
+on as stored; the step gate stays.
+
+- **Base point.** Each type's open-loop ratio `r_0` from amendment 3:
+  - the type's measured charges at its interspike-interval window;
+  - all-step charges for rarely firing types and the network default;
+  - no closed loop.
+- **Group factors.** A ratio is `r_0 x s_group`, bounded to [0.10, 0.40].
+  The fit moves one factor per functional group, so the measured per-type
+  differences within a group are kept.
+- **Shared brain** (HumanBrain 0.04), three factors:
+  - `s_E`, excitatory: `L2_3_Pyramidal`, `L5_Pyramidal`,
+    `L6_Corticothalamic`, `Pyramidal`;
+  - `s_I`, inhibitory: `PV_Interneuron`, `SOM_Interneuron`,
+    `VIP_Interneuron`, `Interneuron`;
+  - `s_D`, the network default biology `<default>`. In the shared brain
+    this is the output stage, whose cells are untyped.
+- **`zebrafish_0`** (ZebraFish 0.025), two factors:
+  - `s_E`: `Sensory`, `Motor` (L0 and the output stage share `Motor`);
+  - `s_I`: `Interneuron`.
+- **Design and selection box (no extrapolation).**
+  - Shared brain: `s_E` in [0.80, 1.00], `s_I` in [0.85, 1.15], `s_D` in
+    [0.75, 1.25].
+  - `zebrafish_0`: `s_E` in [1.00, 1.30], `s_I` in [0.85, 1.15].
+  - The boxes were chosen from rounds 2 and 3:
+    - The shared brain's hidden layers were at legacy with factors near
+      (0.83, 0.9) and 9-15 % above it near (1.1, 1.1).
+    - The zebrafish output fell from +106 % to +33 % to +24 % as its
+      excitatory ratios rose from factors about 0.77 to 1.01 to 1.08.
+- **The network default and templates.**
+  - The shared brain's `<default>` is `0.2083 x s_D`, so it lies in
+    [0.156, 0.260]. No closed-loop value can become the default; amendment
+    3's 0.59 is outside the box.
+  - That value is also what a HumanBrain 0.04 template gives the types its
+    clumping design adds after load. A profile-built network gives named
+    types their own table entries.
+  - Families without a `<default>` entry (zebrafish, NAO, C. elegans) take
+    `*` for the default.
+  - `*` (types with no cells in the fit runs) is `r_0(*)` unscaled for the
+    shared brain (0.1700) and the zebrafish (0.2361).
+- **Other families.**
+  - **NAO and C. elegans keep amendment 3's table entries unchanged.**
+    They passed every criterion under amendment 3, and their results did
+    not depend on the shared brain or zebrafish entries.
+  - The designed circuits, flies and hexapod keep the band rule.
+  - Every family is validated again.
+
+### Objective (fixed here)
+
+**Conditions.** Each family has three fit conditions, with seeds disjoint
+from every validation seed (1-3, and 7, 11, 13):
+- shared brain: (101, `uniform`), (102, `uniform`), (103, `sparse_a`), at
+  1200 + 300 steps;
+- `zebrafish_0`: 101, 102 and 103, all `uniform`, at 1000 + 250 steps.
+
+**Legacy reference.** Two legacy replicates per condition, six runs per
+family. The reference for an observable is the mean of the two
+replicates.
+
+**Observables, and per run `y` against that condition's reference.**
+
+| observable | `y` | scale | weight |
+|---|---|---|---|
+| L0 rate | ln(cand / leg) | ln 1.15 | 1 |
+| L1 rate (shared brain) | ln(cand / leg) | ln 1.15 | 1 |
+| output rate, shared brain | cand - leg (Hz) | max(0.5 Hz, SD of the six legacy runs) | 1 |
+| output rate, `zebrafish_0` | ln(cand / leg), floored at 0.125 Hz | ln 1.15 | 1 |
+| output drive (mean synaptic current into the output cells) | cand - leg | max(0.1, SD of the six legacy runs) | 1 (shared brain), 0.5 (zebrafish) |
+| output AMPA state (shared brain) | ln ratio | ln 1.5 | 0.5 |
+| output effective NMDA (shared brain) | ln ratio | ln 1.5 | 0.5 |
+| output GABA state (shared brain) | ln ratio | ln 1.5 | 0.5 |
+| newborns in L0, L1, left and right (shared brain) | cand - leg | 1 newborn | 0.25 each |
+
+The effective NMDA is the output type's NMDA state under legacy, which is
+gated at deposit, and the state times the gate's time mean under the block.
+
+**Model.** For each observable, `y` is fitted by ordinary least squares
+over all candidate runs of the family:
+- an intercept;
+- linear and pure quadratic terms in `x_k = ln s_k`;
+- condition fixed effects.
+
+The prediction at θ averages the condition effects.
+
+**The objective** is `J(θ) = sum_o w_o (ŷ_o(θ) / scale_o)²`.
+
+**Health.** Any candidate run with a non-finite potential, or with a
+saturated fraction more than 0.02 above its reference, excludes the
+selection box within half a design step of its point.
+
+### Search method, budget and stopping rule (fixed here)
+
+**Design.** A full factorial; each point is run on two of the three
+conditions, rotated so that point `i` gets conditions `i mod 3` and
+`(i + 1) mod 3`.
+- Shared brain: 3 x 3 x 3 = 27 points, levels `s_E` {0.80, 0.90, 1.00},
+  `s_I` {0.85, 1.00, 1.15}, `s_D` {0.75, 1.00, 1.25}. That is 54 runs,
+  plus 6 legacy.
+- `zebrafish_0`: 4 x 4 = 16 points, levels `s_E` {1.00, 1.10, 1.20, 1.30},
+  `s_I` {0.85, 0.95, 1.05, 1.15}. That is 32 runs, plus 6 legacy.
+- Binary: amendment 3's `output_silence_probe` (`bin6`, `4a780c61...`) with
+  explicit ratio files. No rebuild is needed during the search.
+
+**Selection.**
+- θ* minimises the fitted `J` on a 0.01 grid inside the box.
+- Among grid points with `J` at most `1.05 J_min + 0.05`, the one closest
+  to the base point (smallest `sum (ln s_k)²`) is chosen.
+
+**Stopping.** The design is fixed. No adaptive step, no further runs and
+no change of the selection after the search. If a run fails, it is
+repeated once, then left out.
+
+**Budget, on the laptop.**
+
+| item | count | duration | slot-hours |
+|---|---|---|---|
+| shared-brain runs | 60 | about 16 min | about 16 |
+| zebrafish runs | 38 | about 9.5 min | about 6 |
+| build and tests of the validation binaries | | | about 0.5 |
+| validation | | | about 5 |
+| **total** | | | **about 27.5** |
+
+**Scheduling.**
+- Two slots run until 02:30 UTC. The second slot starts no new job after
+  02:10 or before 08:30, so from 02:30 to 08:30 at most one job runs.
+- Every job runs at nice 10.
+- Expected end of validation: about 16:00 UTC on 12 Dec, within the 24 h
+  window.
+
+**Output.** The table gets `r_0` with the group factor as its correction.
+The field `closed_loop` is renamed `correction`; it is still amendment 3's
+closed loop for NAO and C. elegans. The script is
+`scripts/network_fit.py`; the candidate and legacy runs are committed,
+slimmed.
+
+### Validation design (fixed here)
+
+Unchanged from amendment 3:
+- Checks A-D, with the same networks, patterns, seeds (A, C and D seeds
+  1-3; B seeds 7, 11 and 13), lengths, criteria and verdict rule.
+- Every arm runs again with one new build.
+- Check A stage 2 (`sparse_a`) runs if time remains and counts only if
+  all six of its runs complete.
+
+**Calibration, reported but outside the verdict.** This validation's
+legacy arm is the third independent legacy arm on seeds 1-3. The three
+legacy arms are scored pairwise with the Check A criteria to show how often
+legacy fails against itself.
+
+**Expected risks.**
+- **Noise.** Criteria 1, 2 (L1) and 4 can fail by chance, as above.
+- **Model fit.** The response surface may not reach an optimum that
+  satisfies every observable at once. Hidden rates and output drive may
+  pull in different directions.
+- **Zebrafish output.** It may not follow L0 inside the box.
