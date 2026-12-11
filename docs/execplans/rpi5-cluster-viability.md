@@ -174,6 +174,7 @@ For the shared brain's mix (about 2.26 k synapses per neuron) that is about 40 K
 **M3 — Streaming state.**
 - Chunked binary shard checkpoints with a manifest, replacing whole-network pretty JSON.
 - Streaming import and export with a transient of at most +10 % of the shard.
+- Periodic central backup of every running network from its owners (D7), with a bounded worst-case age reported in heartbeats.
 - The orchestrator stores and forwards manifests and chunks and never decodes a whole network.
 - **Streaming shard load (owner directive, 11 Dec 2026).** The node that loads a network reads the file incrementally and streams each shard's data directly to the node that will own it (and to that shard's one warm replica), with back-pressure. No process ever holds the whole network, and only the loading node needs the shared file store, so fully remote nodes need no access to it. Existing JSON snapshots load through the same path with an incremental parser. Design: `docs/design/streaming-shard-load.md`.
 - Acceptance: the shared brain exports and imports on a 12 GB-capped worker with peak at most 1.1× live; orchestrator memory independent of network size.
@@ -279,6 +280,7 @@ The criteria are fixed before any data. Every run records the release SHA, flags
 - **D4 (11 Dec 2026, owner directive):** growth stays on for every AARNN network. C. elegans growth stays on too, capped at its 302-neuron connectome: a neuron that dies or is pruned is replaced up to 302. The copy-growth cost is therefore fixed by M1 (copies are not stepped) and owner-authoritative growth (M4 topology transactions), never by turning growth off, not even on copies.
 - **D5 (11 Dec 2026, owner directive):** large networks load by streaming each shard from the loading node straight to its owner (M3). No whole-file load on any node, and no shared-store access needed on remote nodes.
 - **D6 (11 Dec 2026):** A76 calibration and the real-hardware runs use the estate's CM5 nodes (dpslot1-5) rather than new boards.
+- **D7 (11 Dec 2026, owner directive):** every running network is backed up centrally and periodically, from the owners' live state, streamed from remote owner nodes to the loader/store node, so a network restart restores from a recent central copy. M1 must not leave any backup reading a copy that is no longer stepped. Design: `docs/design/streaming-shard-load.md` section 5.
 
 ## Outcomes & Retrospective
 

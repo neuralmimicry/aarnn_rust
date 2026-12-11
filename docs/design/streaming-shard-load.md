@@ -324,6 +324,15 @@ The spatial summary feeds `area_layer_units` / `NeuralUnit` (`src/hierarchical_s
 
 ## 5. Checkpoints the other way
 
+**Owner directive (11 Dec 2026): every running network is backed up centrally and periodically.** Each running AARNN network (the shared brain, tenant networks, embodied fleet networks such as `nao_0`) must have a periodic central backup, taken from the owners' live state and streamed from the remote owner nodes to the loader/store node, so that a network restart always restores from a recent central copy. Therefore:
+
+- The store-node sink in 5.1 is **mandatory** for every running network, not optional; local disk and replica sinks are accelerators.
+- The backup reflects the **owners'** state, including growth and pruning since the last cut. A backup is never taken from a stale copy: after M1, copies are not stepped, so a copy-based backup would freeze.
+- Cadence has a wall-clock ceiling per network (default: at most 10 minutes of simulated progress or 15 minutes of wall time, whichever comes first, tunable per network) so the worst-case loss on restart is bounded and reported in heartbeats (`last_central_backup_age`).
+- Retention on the store: the latest complete cluster manifest plus a rolling set of older generations; the offline copies in `/srv/aarnn-offline-backups` continue from these.
+- Restore precedence on a network restart: the latest **complete** central cluster manifest. A node's local shard checkpoint is used only when its digest matches that manifest's entry; a partially published cut is never restored.
+- A network whose central backup is older than its ceiling raises an alert rather than silently continuing.
+
 ### 5.1 Owner shard checkpoints
 
 - **Trigger.** The orchestrator picks a cut epoch E and tick T, reusing the consistent-cut machinery: `cut_epoch`, `ParticipantReport`, `ChannelMarker` (`distributed.rs:2804-2847`, `NM_CONSISTENT_CUT_ROOT`).
