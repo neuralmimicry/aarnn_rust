@@ -1627,10 +1627,37 @@ fn build_orchestrator_startup_networks(
             let specs: Vec<OrchestratorNetworkSpec> = serde_json::from_str(trimmed)
                 .context("Failed to parse NM_ORCHESTRATOR_NETWORK_SPECS JSON payload")?;
             let mut seen = std::collections::HashSet::new();
-            for spec in specs {
+            for mut spec in specs {
                 let network_id = spec.network_id.trim().to_string();
                 if network_id.is_empty() {
                     continue;
+                }
+                // NM_OWNER_BACKUP_RESTORE=1: restore a complete owner backup
+                // that is newer than the network's restore file.
+                if std::env::var("NM_OWNER_BACKUP_RESTORE")
+                    .is_ok_and(|value| matches!(value.trim(), "1" | "true" | "yes" | "on"))
+                    && let Some(dir) = crate::distributed::owner_backup_dir()
+                {
+                    let restore_path = spec
+                        .network_path
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|path| !path.is_empty())
+                        .map(std::path::Path::new);
+                    if let Some((backup, meta)) = crate::distributed::newer_complete_owner_backup(
+                        &dir,
+                        &network_id,
+                        restore_path,
+                    ) {
+                        nm_log!(
+                            "[startup] restoring network {} from the owner backup {} (owner {}, step {})",
+                            network_id,
+                            backup.display(),
+                            meta.source_node,
+                            meta.step
+                        );
+                        spec.network_path = Some(backup.to_string_lossy().into_owned());
+                    }
                 }
                 if !seen.insert(network_id.clone()) {
                     return Err(anyhow::anyhow!(
@@ -5413,6 +5440,10 @@ async fn start_distributed(args: &Cli) -> anyhow::Result<crate::distributed::Dis
     tokio::spawn(async move {
         node_sim.run_simulation(shutdown_rx_sim).await;
     });
+    if is_orchestrator {
+        // Central backup of the owners' state (opt-in NM_OWNER_BACKUP_DIR).
+        node.spawn_owner_backup_task(shutdown_rx.clone());
+    }
 
     // Partial stable workers have an independent bounded lifecycle. Keep it
     // separate from the compatibility simulation loop so a slow data-plane
@@ -5749,6 +5780,7 @@ async fn start_distributed(args: &Cli) -> anyhow::Result<crate::distributed::Dis
                                 let mut network_peers = std::collections::HashMap::new();
                                 let mut network_sensory_ingress_node =
                                     std::collections::HashMap::new();
+                                let mut network_layer_owners = std::collections::HashMap::new();
                                 for (network_id, route) in resp.network_peers.drain() {
                                     if !route.sensory_ingress_node_id.is_empty() {
                                         network_sensory_ingress_node.insert(
@@ -5756,10 +5788,15 @@ async fn start_distributed(args: &Cli) -> anyhow::Result<crate::distributed::Dis
                                             route.sensory_ingress_node_id,
                                         );
                                     }
+                                    if !route.layer_owners.is_empty() {
+                                        network_layer_owners
+                                            .insert(network_id.clone(), route.layer_owners);
+                                    }
                                     network_peers.insert(network_id, route.node_ids);
                                 }
                                 state.network_peers = network_peers;
                                 state.network_sensory_ingress_node = network_sensory_ingress_node;
+                                state.network_layer_owners = network_layer_owners;
                                 state.prune_peer_maps(
                                     std::time::Instant::now(),
                                     crate::distributed::PEER_STALE_AFTER,
@@ -5768,6 +5805,7 @@ async fn start_distributed(args: &Cli) -> anyhow::Result<crate::distributed::Dis
                                 let mut state = node_inner.state.write().await;
                                 state.network_peers.clear();
                                 state.network_sensory_ingress_node.clear();
+                                state.network_layer_owners.clear();
                             }
                             for command in resp.commands {
                                 queue_received_worker_command(

@@ -453,6 +453,12 @@ message NetworkPeerList {
   // Direct sensory-I/O bridge for this network. The workstation resolves this
   // route through the orchestrator, then sends frame payloads to this node.
   string sensory_ingress_node_id = 2;
+  // Active owner of each execution layer (layer -> node id). A warm copy is
+  // not stepped; it refreshes its state from the owner of its layers.
+  // Additive: older workers ignore it, and a worker that receives none from
+  // an older orchestrator keeps its warm copy without refreshing it.
+  // Field 3 is reserved for routed spike delivery (peer_layers, PR #127).
+  map<uint32, string> layer_owners = 4;
 }
 
 message NetworkCommand {

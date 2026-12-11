@@ -1872,24 +1872,93 @@ fn configured_execution_layer_count(config: &NetworkConfig) -> u32 {
 }
 
 fn total_neurons_from_distribution(distribution: &HashMap<String, LayerRange>) -> u64 {
-    // A layer may be present on both its active owner and a warm replica.  Keep
-    // the largest observed value for each layer rather than the first value we
-    // happen to encounter.  HashMap iteration order is deliberately unstable,
-    // and a transient zero-valued report must never make the network appear to
-    // lose neurons.
-    let mut layer_counts = HashMap::<u32, u64>::new();
+    // A layer may be present on both its active owner and a warm replica.
+    // Count each layer once, as its active owner holds it: a warm copy can
+    // trail the owner (it is refreshed periodically) and the owner's pruning
+    // legitimately shrinks a layer. Without an active owner's report the
+    // largest observed value stands. HashMap iteration order is deliberately
+    // unstable, and a transient zero-valued report must never make the
+    // network appear to lose neurons.
+    let mut observed = LayerCountObservations::default();
     for range in distribution.values() {
-        for (&layer, &count) in &range.layer_neuron_counts {
-            layer_counts
-                .entry(layer)
-                .and_modify(|known| *known = (*known).max(count))
-                .or_insert(count);
-        }
+        observed.observe(Some(range), &range.layer_neuron_counts);
     }
-    layer_counts
+    observed
+        .resolve()
         .values()
         .copied()
         .fold(0u64, u64::saturating_add)
+}
+
+/// Whether `range` holds `layer` as its active owner rather than as a backup.
+fn range_owns_layer_actively(range: &LayerRange, layer: u32) -> bool {
+    range.layers.contains(&layer) && !range.backup_layers.contains(&layer)
+}
+
+/// Per-layer neuron counts gathered from several reports, resolved in favour
+/// of each layer's active owner (see [`total_neurons_from_distribution`]).
+#[derive(Default)]
+struct LayerCountObservations {
+    owner: HashMap<u32, u64>,
+    any: HashMap<u32, u64>,
+}
+
+impl LayerCountObservations {
+    /// Record `counts` reported by the node placed as `range` (`None`: a node
+    /// outside the placement). Zero counts are unknown observations.
+    fn observe(&mut self, range: Option<&LayerRange>, counts: &HashMap<u32, u64>) {
+        for (&layer, &count) in counts {
+            if count == 0 {
+                continue;
+            }
+            let any = self.any.entry(layer).or_default();
+            *any = (*any).max(count);
+            if range.is_some_and(|range| range_owns_layer_actively(range, layer)) {
+                let owner = self.owner.entry(layer).or_default();
+                *owner = (*owner).max(count);
+            }
+        }
+    }
+
+    fn resolve(self) -> HashMap<u32, u64> {
+        let owner = self.owner;
+        self.any
+            .into_iter()
+            .map(|(layer, count)| (layer, owner.get(&layer).copied().unwrap_or(count)))
+            .collect()
+    }
+}
+
+/// The network total as its active owners hold it, once every execution
+/// layer has an active owner in the placement; `None` while it has not (a
+/// node is down or placement is incomplete), or while nothing was reported.
+/// A layer its owner holds empty (an output stage without output cells, a
+/// fully pruned layer) adds zero rather than withholding the total.
+fn owner_reported_total_neurons(
+    distribution: &HashMap<String, LayerRange>,
+    num_layers: u32,
+) -> Option<u64> {
+    let placed = (0..num_layers).all(|layer| {
+        distribution
+            .values()
+            .any(|range| range_owns_layer_actively(range, layer))
+    });
+    if num_layers == 0 || !placed {
+        return None;
+    }
+    let total = total_neurons_from_distribution(distribution);
+    (total > 0).then_some(total)
+}
+
+/// Record a worker's heartbeat counts for the layers it hosts: its latest
+/// report replaces its previous one, so pruning and refreshed warm copies are
+/// seen. An empty report or a zero count is unknown and changes nothing.
+fn record_layer_neuron_counts(destination: &mut HashMap<u32, u64>, incoming: &HashMap<u32, u64>) {
+    for (&layer, &count) in incoming {
+        if count > 0 {
+            destination.insert(layer, count);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1924,16 +1993,16 @@ fn known_layer_neuron_counts(
     distribution: &HashMap<String, LayerRange>,
     runtime_metrics: Option<&HashMap<String, NetworkResources>>,
 ) -> HashMap<u32, u64> {
-    let mut counts = HashMap::new();
+    let mut observed = LayerCountObservations::default();
     for range in distribution.values() {
-        merge_layer_neuron_counts(&mut counts, &range.layer_neuron_counts);
+        observed.observe(Some(range), &range.layer_neuron_counts);
     }
     if let Some(runtime_metrics) = runtime_metrics {
-        for resources in runtime_metrics.values() {
-            merge_layer_neuron_counts(&mut counts, &resources.layer_neuron_counts);
+        for (node_id, resources) in runtime_metrics {
+            observed.observe(distribution.get(node_id), &resources.layer_neuron_counts);
         }
     }
-    counts
+    observed.resolve()
 }
 
 fn counts_for_layers(layers: &[u32], known: &HashMap<u32, u64>) -> HashMap<u32, u64> {
@@ -4378,6 +4447,36 @@ fn layer_range_for_active_layers(active_layers: &[u32]) -> Option<std::ops::Rang
     Some(min..max.saturating_add(1))
 }
 
+/// Active owner of every execution layer in `distribution`, limited to the
+/// nodes `reachable` accepts. Backup layers never make a node an owner. If a
+/// transient placement lists two active owners for one layer, the smaller
+/// node id is reported so every worker picks the same refresh source.
+fn active_layer_owners(
+    distribution: &HashMap<String, LayerRange>,
+    reachable: impl Fn(&str) -> bool,
+) -> HashMap<u32, String> {
+    let mut owners = HashMap::<u32, String>::new();
+    for (node_id, range) in distribution {
+        if !reachable(node_id) {
+            continue;
+        }
+        for &layer in &range.layers {
+            if range.backup_layers.contains(&layer) {
+                continue;
+            }
+            owners
+                .entry(layer)
+                .and_modify(|owner| {
+                    if node_id < owner {
+                        *owner = node_id.clone();
+                    }
+                })
+                .or_insert_with(|| node_id.clone());
+        }
+    }
+    owners
+}
+
 /// Make every policy-selected worker visible in the executable placement.
 ///
 /// The compatibility LoadNetwork command owns complete biological layers. A
@@ -5564,6 +5663,9 @@ pub struct ManagedNetwork {
     /// FPAA orchestrator link of this network's runner, kept by the step
     /// itself (see [`ManagedNetwork::ensure_fpaa_link`]).
     fpaa_link: FpaaLinkState,
+    /// Copy discipline of a warm-only copy: it is not stepped and is
+    /// refreshed from its active owner (see [`WarmCopyState`]).
+    warm_copy: WarmCopyState,
 }
 
 /// How long a node waits before trying again to attach the FPAA
@@ -5586,6 +5688,291 @@ struct FpaaLinkState {
     retry_at: Option<std::time::Instant>,
     /// When the attached orchestrator's next summary is logged.
     report_at: Option<std::time::Instant>,
+}
+
+/// Copy discipline (rpi5 plan, milestone M1): a node steps only the layers
+/// it owns.
+///
+/// A warm-only copy (backup layers and no active layer) used to be stepped
+/// like an owner. Its runner range covers the hosted backup layers, so it
+/// grew, pruned and learned those layers on its own and diverged from the
+/// owner while its step time climbed with its private growth (11 Dec 2026:
+/// workers that owned no shared-brain neuron grew 400-600 neurons an hour,
+/// median `Runner::step` 5.6 -> 30.5 ms on qc03 and 8.3 -> 84 ms on sm01 in
+/// six hours). A warm-only copy is now held: it is never stepped, so it never
+/// develops, and it is refreshed from its active owner's live state (the
+/// owner's growth, pruning, morphology and learning included) every
+/// `NM_WARM_REFRESH_SECS`, so a promotion continues from the owner's recent
+/// state. `NM_STEP_WARM_COPIES=1` restores the previous behaviour (stepped,
+/// never refreshed) for a rollback.
+#[derive(Debug, Default)]
+struct WarmCopyState {
+    /// When the next refresh from the owner is due.
+    next_refresh_at: Option<std::time::Instant>,
+    /// A refresh task is fetching or applying the owner's state.
+    refresh_in_flight: bool,
+    /// The owner's simulation step captured by the last refresh.
+    refreshed_step: Option<u64>,
+    /// Node the last refresh came from.
+    refreshed_from: Option<String>,
+    /// The held note has been logged for the current warm period.
+    held_logged: bool,
+}
+
+/// `NM_STEP_WARM_COPIES=1`: step warm-only copies as before (rollback).
+fn step_warm_copies_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| env_flag("NM_STEP_WARM_COPIES").unwrap_or(false))
+}
+
+/// Default interval between two refreshes of a warm copy from its owner.
+const WARM_REFRESH_DEFAULT_SECS: u64 = 1800;
+/// Retry delay after a refresh that could not run or failed.
+const WARM_REFRESH_RETRY: Duration = Duration::from_secs(300);
+/// Earliest first refresh after a warm copy is loaded.
+const WARM_REFRESH_FIRST_MIN: Duration = Duration::from_secs(60);
+/// Latest first refresh after a warm copy is loaded (spread over the
+/// window so the copies of one owner do not all export at once).
+const WARM_REFRESH_FIRST_MAX: Duration = Duration::from_secs(600);
+/// How often a held warm copy checks for work.
+const WARM_COPY_IDLE_POLL: Duration = Duration::from_millis(100);
+
+/// `NM_WARM_REFRESH_SECS` (default 1800): interval between refreshes of a
+/// warm copy from its owner; 0 disables refreshing.
+fn warm_refresh_interval() -> Option<Duration> {
+    let secs = std::env::var("NM_WARM_REFRESH_SECS")
+        .ok()
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .unwrap_or(WARM_REFRESH_DEFAULT_SECS);
+    (secs > 0).then(|| Duration::from_secs(secs))
+}
+
+/// `NM_WARM_REFRESH_TIMEOUT_SECS` (default 1800): bound on fetching one
+/// refresh, the owner's export included.
+fn warm_refresh_timeout() -> Duration {
+    Duration::from_secs(
+        std::env::var("NM_WARM_REFRESH_TIMEOUT_SECS")
+            .ok()
+            .and_then(|value| value.trim().parse::<u64>().ok())
+            .filter(|secs| *secs > 0)
+            .unwrap_or(1800),
+    )
+}
+
+/// Delay before a warm copy's first refresh: between one and ten minutes
+/// (never beyond the interval), spread deterministically by node and network
+/// so the warm copies of one owner reach it at different times.
+fn warm_refresh_first_delay(interval: Duration, node_id: &str, network_id: &str) -> Duration {
+    let max = WARM_REFRESH_FIRST_MAX
+        .min(interval)
+        .max(WARM_REFRESH_FIRST_MIN);
+    let span = max.saturating_sub(WARM_REFRESH_FIRST_MIN).as_millis() as u64;
+    if span == 0 {
+        return WARM_REFRESH_FIRST_MIN;
+    }
+    let hash = format!("{node_id}/{network_id}")
+        .bytes()
+        .fold(0xcbf2_9ce4_8422_2325u64, |hash, byte| {
+            (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3)
+        });
+    WARM_REFRESH_FIRST_MIN + Duration::from_millis(hash % (span + 1))
+}
+
+/// A refresh of a held warm copy, captured when it was scheduled.
+#[derive(Clone, Debug)]
+struct WarmRefreshRequest {
+    network_id: String,
+    /// The backup layers the copy hosts.
+    hosted: Vec<u32>,
+    /// The configuration the copy held; a reload meanwhile voids the refresh.
+    config: Option<ConfigFingerprint>,
+    interval: Duration,
+}
+
+/// Install an owner's live snapshot in a held warm copy (blocking: decode and
+/// import). Returns `Ok(None)` when the copy is no longer a held warm copy of
+/// the same layers and configuration, so the snapshot no longer applies.
+fn install_warm_copy_refresh(
+    net_arc: &Arc<RwLock<ManagedNetwork>>,
+    refresh: &WarmRefreshRequest,
+    source: &str,
+    snapshot_json: String,
+) -> Result<Option<String>, String> {
+    let still_applies = |net: &ManagedNetwork| {
+        !net.owns_active_layers()
+            && net.redundant_layers == refresh.hosted
+            && net.last_config_fingerprint == refresh.config
+    };
+    if !still_applies(&net_arc.blocking_read()) {
+        return Ok(None);
+    }
+    let snapshot = crate::runner::decode_snapshot_with_profile_backfill(&snapshot_json)
+        .map_err(|error| format!("owner {source} snapshot does not decode: {error}"))?;
+    drop(snapshot_json);
+    let owner_step = snapshot.t as u64;
+    let mut net = net_arc.blocking_write();
+    if !still_applies(&net) {
+        return Ok(None);
+    }
+    let held_step = net.runner.t as u64;
+    let held_neurons = net.runner.total_neurons();
+    net.runner
+        .import_snapshot(snapshot)
+        .map_err(|error| format!("owner {source} snapshot does not import: {error}"))?;
+    // The snapshot carries the owner's execution range; a warm copy keeps
+    // its hosted range, which a promotion replaces with its active layers.
+    net.runner.layer_range = layer_range_for_active_layers(&refresh.hosted);
+    #[cfg(feature = "superdense_executor")]
+    net.superdense.reset();
+    net.remote_spikes_fwd.clear();
+    net.remote_spikes_bwd.clear();
+    net.remote_spike_steps_fwd.clear();
+    net.remote_spike_steps_bwd.clear();
+    net.remote_membrane_v.clear();
+    discard_staged_remote_layers(&net.external_sensory_ingress);
+    net.shard_lockstep_origin = None;
+    net.warm_copy.refreshed_step = Some(owner_step);
+    net.warm_copy.refreshed_from = Some(source.to_owned());
+    lock_external_sensory_ingress(&net.external_sensory_ingress).sync_network_metadata(&net);
+    Ok(Some(format!(
+        "warm copy refreshed from owner {source}: step {held_step} -> {owner_step}, neurons {held_neurons} -> {}",
+        net.runner.total_neurons()
+    )))
+}
+
+/// Central backup of every running network as its active owners hold it
+/// (`NM_OWNER_BACKUP_DIR`, orchestrator only). The orchestrator streams the
+/// owner's live snapshot straight to `<dir>/<network>.owner.snapshot.json`
+/// (one atomic file per network, checked against the transfer's SHA-256) and
+/// describes it in `<network>.owner.meta.json`. A network whose layers have a
+/// single active owner is backed up completely; with several owners the file
+/// is the primary owner's runner (authoritative for its own layers, its
+/// replica of the others) and the metadata says `complete: false`: a merged
+/// multi-owner cut needs owner-authoritative shard merging (plan M4).
+/// `NM_OWNER_BACKUP_RESTORE=1` makes a restarted orchestrator restore a
+/// complete owner backup that is newer than the network's restore file.
+pub fn owner_backup_dir() -> Option<PathBuf> {
+    std::env::var("NM_OWNER_BACKUP_DIR")
+        .ok()
+        .map(|dir| dir.trim().to_owned())
+        .filter(|dir| !dir.is_empty())
+        .map(PathBuf::from)
+}
+
+/// `NM_OWNER_BACKUP_SECS` (default 1800, at least 60): backup interval.
+fn owner_backup_interval() -> Duration {
+    Duration::from_secs(
+        std::env::var("NM_OWNER_BACKUP_SECS")
+            .ok()
+            .and_then(|value| value.trim().parse::<u64>().ok())
+            .unwrap_or(1800)
+            .max(60),
+    )
+}
+
+/// `(snapshot, metadata)` paths of a network's owner backup.
+pub fn owner_backup_paths(dir: &std::path::Path, network_id: &str) -> (PathBuf, PathBuf) {
+    let safe = network_id
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect::<String>();
+    (
+        dir.join(format!("{safe}.owner.snapshot.json")),
+        dir.join(format!("{safe}.owner.meta.json")),
+    )
+}
+
+/// What an owner backup holds.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct OwnerBackupMeta {
+    pub network_id: String,
+    /// Node whose live runner was written.
+    pub source_node: String,
+    pub step: u64,
+    pub sim_time_ms: f64,
+    pub written_at_ms: u64,
+    /// Every execution layer is actively owned by `source_node`.
+    pub complete: bool,
+    /// Layers `source_node` actively owns (authoritative in the file).
+    pub authoritative_layers: Vec<u32>,
+    /// Layers owned elsewhere (a replica in the file), by owner.
+    pub other_owners: BTreeMap<u32, String>,
+    pub snapshot_bytes: u64,
+    pub snapshot_sha256: String,
+}
+
+/// Which node a network's owner backup is taken from: the active owner of
+/// most layers (ties to the smaller id), with the layers it owns and those
+/// owned elsewhere. `None` while no layer has a reachable active owner.
+fn owner_backup_source(
+    layer_owners: &HashMap<u32, String>,
+) -> Option<(String, Vec<u32>, BTreeMap<u32, String>)> {
+    let layers = layer_owners.keys().copied().collect::<Vec<_>>();
+    let source = warm_refresh_source(layer_owners, &layers, "")?;
+    let mut authoritative = Vec::new();
+    let mut others = BTreeMap::new();
+    for (&layer, owner) in layer_owners {
+        if *owner == source {
+            authoritative.push(layer);
+        } else {
+            others.insert(layer, owner.clone());
+        }
+    }
+    authoritative.sort_unstable();
+    Some((source, authoritative, others))
+}
+
+/// A complete owner backup of `network_id` that is newer than `restore_path`
+/// (or `restore_path` is missing), for `NM_OWNER_BACKUP_RESTORE=1`.
+pub fn newer_complete_owner_backup(
+    dir: &std::path::Path,
+    network_id: &str,
+    restore_path: Option<&std::path::Path>,
+) -> Option<(PathBuf, OwnerBackupMeta)> {
+    let (snapshot, meta_path) = owner_backup_paths(dir, network_id);
+    let meta: OwnerBackupMeta = serde_json::from_slice(&std::fs::read(&meta_path).ok()?).ok()?;
+    if !meta.complete || meta.network_id != network_id {
+        return None;
+    }
+    let snapshot_metadata = std::fs::metadata(&snapshot).ok()?;
+    if snapshot_metadata.len() != meta.snapshot_bytes {
+        return None;
+    }
+    let backup_modified = snapshot_metadata.modified().ok()?;
+    let restore_modified = restore_path
+        .and_then(|path| std::fs::metadata(path).ok())
+        .and_then(|metadata| metadata.modified().ok());
+    if restore_modified.is_some_and(|restore| restore >= backup_modified) {
+        return None;
+    }
+    Some((snapshot, meta))
+}
+
+/// The node a warm copy hosting `hosted` layers refreshes from: the active
+/// owner of most of them (ties go to the smaller node id), never this node.
+fn warm_refresh_source(
+    layer_owners: &HashMap<u32, String>,
+    hosted: &[u32],
+    self_node_id: &str,
+) -> Option<String> {
+    let mut counts = BTreeMap::<&str, usize>::new();
+    for layer in hosted {
+        if let Some(owner) = layer_owners.get(layer)
+            && owner != self_node_id
+        {
+            *counts.entry(owner.as_str()).or_default() += 1;
+        }
+    }
+    counts
+        .into_iter()
+        .max_by(|left, right| left.1.cmp(&right.1).then_with(|| right.0.cmp(left.0)))
+        .map(|(owner, _)| owner.to_owned())
 }
 
 /// Adapter that binds one explicitly registered stable runtime to the
@@ -5716,6 +6103,7 @@ impl ManagedNetwork {
             last_config_fingerprint: None,
             workspace_binding: None,
             fpaa_link: FpaaLinkState::default(),
+            warm_copy: WarmCopyState::default(),
         }
     }
 
@@ -6689,6 +7077,10 @@ pub struct NodeState {
     /// The orchestrator supplies this route, while external frame payloads
     /// travel directly to the selected bridge.
     pub network_sensory_ingress_node: HashMap<String, String>,
+    /// Orchestrator-published active owner of each execution layer, per
+    /// network (`NetworkPeerList::layer_owners`). A warm copy refreshes its
+    /// state from the owner of its layers; empty from older orchestrators.
+    pub network_layer_owners: HashMap<String, HashMap<u32, String>>,
     pub peer_last_seen: HashMap<String, std::time::Instant>,
     pub clients: HashMap<
         String,
@@ -7188,6 +7580,7 @@ impl DistributedNode {
                 peers: HashMap::new(),
                 network_peers: HashMap::new(),
                 network_sensory_ingress_node: HashMap::new(),
+                network_layer_owners: HashMap::new(),
                 peer_last_seen: HashMap::new(),
                 clients: HashMap::new(),
                 _orchestrator_addr: None,
@@ -8631,6 +9024,371 @@ impl DistributedNode {
         let frame = state.committed.clone();
         state.in_flight = frame.as_ref().map(|frame| frame.identity.clone());
         frame
+    }
+
+    /// One idle pass of a held warm-only copy (copy discipline). Nothing is
+    /// stepped: boundary state and any input addressed to it are released,
+    /// its FPAA link is given back, and it reports no step time. Returns the
+    /// refresh to start when one is due.
+    fn hold_warm_copy(
+        &self,
+        net: &mut ManagedNetwork,
+        sensory_ingress: &ExternalSensoryIngressHandle,
+        node_id: &str,
+    ) -> Option<WarmRefreshRequest> {
+        net.remote_spikes_fwd.clear();
+        net.remote_spikes_bwd.clear();
+        net.remote_spike_steps_fwd.clear();
+        net.remote_spike_steps_bwd.clear();
+        net.remote_membrane_v.clear();
+        net.shard_lockstep_origin = None;
+        // Sensory ingress is routed only to the active owner of the target
+        // layer; a frame that still reaches a warm copy (a placement change
+        // in flight) is released rather than left blocking its sender.
+        net.external_sensory_spikes = None;
+        let frame = Self::start_committed_sensory_frame(sensory_ingress);
+        self.finish_local_sensory_step(
+            sensory_ingress,
+            frame.as_ref().map(|frame| &frame.identity),
+        );
+        net.ensure_fpaa_link();
+        net.avg_step_time_ms = 0.0;
+        if !net.warm_copy.held_logged {
+            net.warm_copy.held_logged = true;
+            nm_log!(
+                "[info] Network {} is a warm copy of layers {:?} on node {}: not stepped, refreshed from the active owner{}",
+                net.id,
+                net.redundant_layers,
+                node_id,
+                match warm_refresh_interval() {
+                    Some(interval) => format!(" every {} s", interval.as_secs()),
+                    None => " never (NM_WARM_REFRESH_SECS=0)".to_owned(),
+                }
+            );
+        }
+        net.publish_activity();
+
+        let interval = warm_refresh_interval()?;
+        let now = std::time::Instant::now();
+        let due = *net
+            .warm_copy
+            .next_refresh_at
+            .get_or_insert_with(|| now + warm_refresh_first_delay(interval, node_id, &net.id));
+        if now < due || net.warm_copy.refresh_in_flight {
+            return None;
+        }
+        #[cfg(feature = "replicated_durability")]
+        if net.durable_owner.is_some() {
+            // A durable owner restores its authoritative state itself.
+            net.warm_copy.next_refresh_at = Some(now + interval);
+            return None;
+        }
+        if crate::monitor::shed_optional_work() {
+            net.warm_copy.next_refresh_at = Some(now + WARM_REFRESH_RETRY);
+            return None;
+        }
+        net.warm_copy.refresh_in_flight = true;
+        Some(WarmRefreshRequest {
+            network_id: net.id.clone(),
+            hosted: net.redundant_layers.clone(),
+            config: net.last_config_fingerprint,
+            interval,
+        })
+    }
+
+    /// Fetch the active owner's live state and install it in a held warm
+    /// copy. The network lock is taken only to install the decoded state,
+    /// and the result is discarded if the copy was promoted or reloaded
+    /// meanwhile.
+    async fn refresh_warm_copy(
+        &self,
+        net_arc: Arc<RwLock<ManagedNetwork>>,
+        refresh: WarmRefreshRequest,
+    ) {
+        let fetched = self.fetch_warm_copy_source(&refresh).await;
+        let network_id = refresh.network_id.clone();
+        let outcome = match fetched {
+            Ok((source, snapshot_json)) => {
+                let net_arc = net_arc.clone();
+                let refresh = refresh.clone();
+                tokio::task::spawn_blocking(move || {
+                    install_warm_copy_refresh(&net_arc, &refresh, &source, snapshot_json)
+                })
+                .await
+                .unwrap_or_else(|error| Err(format!("refresh task failed: {error}")))
+            }
+            Err(error) => Err(error),
+        };
+        let mut net = net_arc.write().await;
+        net.warm_copy.refresh_in_flight = false;
+        let now = std::time::Instant::now();
+        match outcome {
+            Ok(Some(note)) => {
+                net.warm_copy.next_refresh_at = Some(now + refresh.interval);
+                nm_log!("[info] Network {}: {}", network_id, note);
+            }
+            Ok(None) => {}
+            Err(error) => {
+                net.warm_copy.next_refresh_at = Some(now + WARM_REFRESH_RETRY);
+                nm_err!(
+                    "[warn] Warm copy of network {} not refreshed (retry in {} s): {}",
+                    network_id,
+                    WARM_REFRESH_RETRY.as_secs(),
+                    error
+                );
+            }
+        }
+    }
+
+    /// The active owner chosen for a refresh and its live snapshot.
+    async fn fetch_warm_copy_source(
+        &self,
+        refresh: &WarmRefreshRequest,
+    ) -> Result<(String, String), String> {
+        let (source, client, addr, sender) = {
+            let state = self.state.read().await;
+            let owners = state
+                .network_layer_owners
+                .get(&refresh.network_id)
+                .ok_or_else(|| {
+                    "the orchestrator has not reported layer owners (older orchestrator?)"
+                        .to_owned()
+                })?;
+            let source =
+                warm_refresh_source(owners, &refresh.hosted, &state.node_id).ok_or_else(|| {
+                    format!("no reachable active owner of layers {:?}", refresh.hosted)
+                })?;
+            (
+                source.clone(),
+                state.clients.get(&source).cloned(),
+                connect_addr_for_node(&state, &source),
+                state.node_id.clone(),
+            )
+        };
+        let timeout = warm_refresh_timeout();
+        let mut client = match client {
+            Some(client) => client,
+            None => {
+                let addr = addr.ok_or_else(|| format!("no address for owner {source}"))?;
+                connect_peer_with_timeout(&addr, Duration::from_secs(10)).await?
+            }
+        };
+        let mut request = authenticated_request(
+            NetworkSnapshotRequest {
+                network_id: refresh.network_id.clone(),
+                cut_epoch: 0,
+            },
+            &sender,
+        )?;
+        request.set_timeout(timeout);
+        let response = tokio::time::timeout(timeout, async {
+            let mut stream = client
+                .stream_network_snapshot(request)
+                .await
+                .map_err(|status| format!("owner {source} refused the export: {status}"))?
+                .into_inner();
+            let mut assembler = crate::snapshot_transfer::SnapshotChunkAssembler::default();
+            let mut first = true;
+            while let Some(chunk) = stream
+                .message()
+                .await
+                .map_err(|status| format!("owner {source} export stream failed: {status}"))?
+            {
+                if first {
+                    first = false;
+                    // Decoding and importing a snapshot transiently needs
+                    // several times its size; refuse before receiving it
+                    // rather than push this node into the OOM killer.
+                    let bytes = chunk
+                        .metadata
+                        .as_ref()
+                        .map_or(0, |meta| meta.snapshot_bytes);
+                    crate::monitor::admit_allocation(
+                        &format!("warm copy refresh of {}", refresh.network_id),
+                        crate::monitor::runtime_peak_transient_bytes(0, bytes),
+                    )?;
+                }
+                let last = chunk.final_chunk;
+                assembler.push(chunk)?;
+                if last {
+                    break;
+                }
+            }
+            assembler.finish()
+        })
+        .await
+        .map_err(|_| format!("owner {source} export exceeded {} s", timeout.as_secs()))??;
+        if response.snapshot_json.is_empty() {
+            return Err(format!("owner {source} returned an empty snapshot"));
+        }
+        Ok((source, response.snapshot_json))
+    }
+
+    /// Orchestrator: back up every network's owner state to
+    /// `NM_OWNER_BACKUP_DIR` every `NM_OWNER_BACKUP_SECS` (see
+    /// [`owner_backup_dir`]). Nothing runs when the directory is unset.
+    pub fn spawn_owner_backup_task(&self, mut shutdown: watch::Receiver<bool>) {
+        let Some(dir) = owner_backup_dir() else {
+            return;
+        };
+        let interval = owner_backup_interval();
+        nm_log!(
+            "[info] Owner backups of every network to {} every {} s",
+            dir.display(),
+            interval.as_secs()
+        );
+        let node = self.clone();
+        tokio::spawn(async move {
+            let mut last_step = HashMap::<String, u64>::new();
+            loop {
+                tokio::select! {
+                    _ = shutdown.changed() => {
+                        if *shutdown.borrow() {
+                            break;
+                        }
+                        continue;
+                    }
+                    _ = tokio::time::sleep(interval) => {}
+                }
+                node.backup_owner_states(&dir, &mut last_step).await;
+            }
+        });
+    }
+
+    /// One pass of the owner backup over every registered network, one
+    /// network at a time.
+    async fn backup_owner_states(
+        &self,
+        dir: &std::path::Path,
+        last_step: &mut HashMap<String, u64>,
+    ) {
+        let plans = {
+            let state = self.state.read().await;
+            let now = std::time::Instant::now();
+            let fresh = |node_id: &str| {
+                node_id == state.node_id
+                    || state
+                        .last_heartbeat
+                        .get(node_id)
+                        .is_some_and(|seen| now.duration_since(*seen) <= PEER_STALE_AFTER)
+            };
+            state
+                .network_registry
+                .iter()
+                .filter_map(|(network_id, status)| {
+                    let owners = active_layer_owners(&status.distribution, &fresh);
+                    let execution_layers = status.num_layers.max(1);
+                    let covered = (0..execution_layers).all(|layer| owners.contains_key(&layer));
+                    let (source, authoritative, others) = owner_backup_source(&owners)?;
+                    let client = state.clients.get(&source).cloned();
+                    let addr = connect_addr_for_node(&state, &source);
+                    Some((
+                        network_id.clone(),
+                        source,
+                        authoritative,
+                        others,
+                        covered,
+                        client,
+                        addr,
+                    ))
+                })
+                .collect::<Vec<_>>()
+        };
+        let sender = self.state.read().await.node_id.clone();
+        for (network_id, source, authoritative, others, covered, client, addr) in plans {
+            let complete = covered && others.is_empty();
+            let result = async {
+                let mut client = match client {
+                    Some(client) => client,
+                    None => {
+                        let addr = addr.ok_or_else(|| format!("no address for owner {source}"))?;
+                        connect_peer_with_timeout(&addr, Duration::from_secs(10)).await?
+                    }
+                };
+                let timeout = warm_refresh_timeout();
+                let mut request = authenticated_request(
+                    NetworkSnapshotRequest {
+                        network_id: network_id.clone(),
+                        cut_epoch: 0,
+                    },
+                    &sender,
+                )?;
+                request.set_timeout(timeout);
+                let (snapshot_path, meta_path) = owner_backup_paths(dir, &network_id);
+                let previous = last_step.get(&network_id).copied();
+                let transfer = tokio::time::timeout(timeout, async {
+                    let stream = client
+                        .stream_network_snapshot(request)
+                        .await
+                        .map_err(|status| format!("owner {source} refused the export: {status}"))?
+                        .into_inner();
+                    crate::snapshot_transfer::write_snapshot_stream_to_file(
+                        stream,
+                        &snapshot_path,
+                        |metadata| previous == Some(metadata.step),
+                    )
+                    .await
+                })
+                .await
+                .map_err(|_| format!("owner {source} export exceeded {} s", timeout.as_secs()))??;
+                let Some(transfer) = transfer else {
+                    return Ok::<_, String>(None);
+                };
+                let meta = OwnerBackupMeta {
+                    network_id: network_id.clone(),
+                    source_node: source.clone(),
+                    step: transfer.step,
+                    sim_time_ms: f64::from_bits(transfer.sim_time_ms_bits),
+                    written_at_ms: now_ms(),
+                    complete,
+                    authoritative_layers: authoritative.clone(),
+                    other_owners: others.clone(),
+                    snapshot_bytes: transfer.snapshot_bytes,
+                    snapshot_sha256: transfer
+                        .snapshot_sha256
+                        .iter()
+                        .map(|byte| format!("{byte:02x}"))
+                        .collect(),
+                };
+                let meta_json = serde_json::to_vec_pretty(&meta).map_err(|e| e.to_string())?;
+                tokio::task::spawn_blocking(move || {
+                    atomic_write_workspace_snapshot(&meta_path.to_string_lossy(), &meta_json)
+                })
+                .await
+                .map_err(|error| error.to_string())?
+                .map_err(|error| error.to_string())?;
+                Ok(Some(meta))
+            }
+            .await;
+            match result {
+                Ok(Some(meta)) => {
+                    last_step.insert(network_id.clone(), meta.step);
+                    nm_log!(
+                        "[info] Owner backup of network {} from {} at step {} ({} bytes{})",
+                        network_id,
+                        source,
+                        meta.step,
+                        meta.snapshot_bytes,
+                        if complete {
+                            String::new()
+                        } else {
+                            format!(
+                                "; partial: layers {:?} are owned by {:?}",
+                                others.keys().collect::<Vec<_>>(),
+                                others.values().collect::<BTreeSet<_>>()
+                            )
+                        }
+                    );
+                }
+                Ok(None) => {}
+                Err(error) => nm_err!(
+                    "[warn] Owner backup of network {} from {} failed: {}",
+                    network_id,
+                    source,
+                    error
+                ),
+            }
+        }
     }
 
     async fn prepare_remote_sensory_frame(
@@ -11322,11 +12080,13 @@ impl DistributedNode {
             // Startup status is intentionally published before workers have
             // reported their first heartbeat.  Seed the projection from the
             // immutable config/snapshot dimensions so that interval cannot be
-            // rendered as a zero-neuron network.  Later runtime observations
-            // may increase these values as biological growth occurs.
+            // rendered as a zero-neuron network.  Runtime observations of a
+            // layer replace its configured size (growth and pruning).
             let configured_counts =
                 configured_counts.unwrap_or_else(|| configured_layer_neuron_counts(&config_json));
-            merge_layer_neuron_counts(&mut known_counts, &configured_counts);
+            for (layer, count) in configured_counts {
+                known_counts.entry(layer).or_insert(count);
+            }
             let mut hierarchical_plan_telemetry = None;
 
             net_status.distribution.clear();
@@ -12318,6 +13078,7 @@ impl DistributedNode {
                             last_config_fingerprint,
                             workspace_binding,
                             fpaa_link: FpaaLinkState::default(),
+                            warm_copy: WarmCopyState::default(),
                         })),
                     );
                     if config_payload_valid {
@@ -12744,6 +13505,34 @@ impl DistributedNode {
                 // fabricated or discarded here.
                 drop(net);
                 continue;
+            }
+
+            // Copy discipline: a warm-only copy is not stepped, so it neither
+            // learns nor grows on its own; it is refreshed from its owner.
+            if !net.owns_active_layers() && !step_warm_copies_enabled() {
+                if let Some(refresh) = self.hold_warm_copy(&mut net, &sensory_ingress, &node_id) {
+                    let node = self.clone();
+                    let net_arc = net_arc.clone();
+                    tokio::spawn(async move {
+                        node.refresh_warm_copy(net_arc, refresh).await;
+                    });
+                }
+                drop(net);
+                tokio::select! {
+                    _ = shutdown.changed() => {}
+                    _ = tokio::time::sleep(WARM_COPY_IDLE_POLL) => {}
+                }
+                continue;
+            }
+            if net.warm_copy.held_logged || net.warm_copy.next_refresh_at.is_some() {
+                // Promoted (or never held): the next warm period starts
+                // afresh. A refresh still in flight sees the promotion and
+                // discards its result.
+                let in_flight = net.warm_copy.refresh_in_flight;
+                net.warm_copy = WarmCopyState {
+                    refresh_in_flight: in_flight,
+                    ..WarmCopyState::default()
+                };
             }
 
             // Opt-in lock-step layer sharding (`NM_SHARD_LOCKSTEP=1`): step
@@ -13494,15 +14283,23 @@ impl DistributedNeuromorphic for DistributedNode {
                         // unload and its replacement LoadNetwork command.  An
                         // empty report is therefore an unknown observation,
                         // not evidence that the assigned shard has zero
-                        // neurons.  Valid reports merge monotonically so a
-                        // later heartbeat cannot erase a known count.
-                        merge_layer_neuron_counts(
+                        // neurons, and leaves the known counts unchanged.
+                        record_layer_neuron_counts(
                             &mut range.layer_neuron_counts,
                             &net_res.layer_neuron_counts,
                         );
-                        let reported_total =
-                            total_neurons_from_distribution(&net_status.distribution);
-                        net_status.total_neurons = net_status.total_neurons.max(reported_total);
+                        // Once every layer has an active owner, the total is
+                        // what the owners hold (pruning included); while the
+                        // placement is incomplete it only grows.
+                        net_status.total_neurons = match owner_reported_total_neurons(
+                            &net_status.distribution,
+                            net_status.num_layers,
+                        ) {
+                            Some(total) => total,
+                            None => net_status
+                                .total_neurons
+                                .max(total_neurons_from_distribution(&net_status.distribution)),
+                        };
                         // A worker heartbeat reports legacy executable layer
                         // ranges. Preserve the last successful hierarchical
                         // planner result until the next rebalance refreshes
@@ -13593,11 +14390,15 @@ impl DistributedNeuromorphic for DistributedNode {
                     .flatten()
                     .filter(|owner| sensory_ingress_owner_is_ready(&state, net_id, owner))
                     .unwrap_or_default();
+                let layer_owners = active_layer_owners(&net.distribution, |node_id| {
+                    peer_map.contains_key(node_id)
+                });
                 network_peers.insert(
                     net_id.clone(),
                     proto::NetworkPeerList {
                         node_ids: nodes,
                         sensory_ingress_node_id,
+                        layer_owners,
                     },
                 );
             }
@@ -17666,6 +18467,7 @@ mod tests {
             last_config_fingerprint: None,
             workspace_binding: None,
             fpaa_link: FpaaLinkState::default(),
+            warm_copy: WarmCopyState::default(),
         };
         let before = network
             .runner
@@ -17758,6 +18560,7 @@ mod tests {
             last_config_fingerprint: None,
             workspace_binding: None,
             fpaa_link: FpaaLinkState::default(),
+            warm_copy: WarmCopyState::default(),
         };
         let (snapshot, _, step, _) = local_shard_snapshot(&net).expect("authoritative snapshot");
         assert_eq!(step, 0);
@@ -21674,6 +22477,7 @@ mod tests {
             last_config_fingerprint: None,
             workspace_binding: None,
             fpaa_link: FpaaLinkState::default(),
+            warm_copy: WarmCopyState::default(),
         };
         let node = DistributedNode::new("node-b".to_owned(), false);
         {
@@ -22088,5 +22892,521 @@ mod resource_pause_tests {
         apply_control_to_managed_network(&mut net, proto::control_update::Action::Stop);
         assert!(!resume_after_resources(&mut net, "test: memory recovered"));
         assert!(!net.playing);
+    }
+}
+
+/// Copy discipline, owner-authoritative totals and owner backups.
+#[cfg(test)]
+mod copy_discipline_tests {
+    use super::*;
+
+    fn range(layers: &[u32], backup: &[u32], counts: &[(u32, u64)]) -> LayerRange {
+        LayerRange {
+            layers: layers.to_vec(),
+            layer_neuron_counts: counts.iter().copied().collect(),
+            backup_layers: backup.to_vec(),
+        }
+    }
+
+    #[test]
+    fn active_layer_owners_ignore_backups_and_unreachable_nodes() {
+        let distribution = HashMap::from([
+            ("qc02".to_owned(), range(&[0, 1], &[], &[])),
+            ("qc00".to_owned(), range(&[2], &[0, 1], &[])),
+            ("qc03".to_owned(), range(&[], &[0, 1, 2], &[])),
+            ("gone".to_owned(), range(&[3], &[], &[])),
+        ]);
+        let owners = active_layer_owners(&distribution, |node| node != "gone");
+        assert_eq!(
+            owners,
+            HashMap::from([
+                (0, "qc02".to_owned()),
+                (1, "qc02".to_owned()),
+                (2, "qc00".to_owned()),
+            ])
+        );
+        // Two transient active owners: every worker picks the same one.
+        let doubled = HashMap::from([
+            ("b".to_owned(), range(&[0], &[], &[])),
+            ("a".to_owned(), range(&[0], &[], &[])),
+        ]);
+        assert_eq!(
+            active_layer_owners(&doubled, |_| true),
+            HashMap::from([(0, "a".to_owned())])
+        );
+    }
+
+    #[test]
+    fn warm_copies_refresh_from_the_owner_of_most_of_their_layers() {
+        let owners = HashMap::from([
+            (0, "qc02".to_owned()),
+            (1, "qc02".to_owned()),
+            (2, "qc00".to_owned()),
+        ]);
+        assert_eq!(
+            warm_refresh_source(&owners, &[0, 1, 2], "qc03").as_deref(),
+            Some("qc02")
+        );
+        assert_eq!(
+            warm_refresh_source(&owners, &[2], "qc03").as_deref(),
+            Some("qc00")
+        );
+        // Never from itself, and nothing without an owner.
+        assert_eq!(
+            warm_refresh_source(&owners, &[0, 1, 2], "qc02").as_deref(),
+            Some("qc00")
+        );
+        assert_eq!(warm_refresh_source(&owners, &[7], "qc03"), None);
+        // Ties go to the smaller node id.
+        let tied = HashMap::from([(0, "b".to_owned()), (1, "a".to_owned())]);
+        assert_eq!(
+            warm_refresh_source(&tied, &[0, 1], "c").as_deref(),
+            Some("a")
+        );
+    }
+
+    #[test]
+    fn first_warm_refresh_is_spread_inside_its_window() {
+        let interval = Duration::from_secs(1800);
+        let mut seen = HashSet::new();
+        for node in ["qc00", "qc02", "qc03", "qc04", "sm00", "sm01"] {
+            let delay = warm_refresh_first_delay(interval, node, "neuralmimicry-shared-snn");
+            assert!(delay >= WARM_REFRESH_FIRST_MIN && delay <= WARM_REFRESH_FIRST_MAX);
+            assert_eq!(
+                delay,
+                warm_refresh_first_delay(interval, node, "neuralmimicry-shared-snn")
+            );
+            seen.insert(delay);
+        }
+        assert!(seen.len() > 1, "copies of one owner are spread");
+        assert_eq!(
+            warm_refresh_first_delay(Duration::from_secs(30), "a", "b"),
+            WARM_REFRESH_FIRST_MIN
+        );
+    }
+
+    #[test]
+    fn totals_count_each_layer_as_its_active_owner_holds_it() {
+        // The owner pruned layer 0 to 90; a stale warm copy still has 120.
+        let distribution = HashMap::from([
+            ("owner".to_owned(), range(&[0, 1], &[], &[(0, 90), (1, 64)])),
+            ("warm".to_owned(), range(&[], &[0, 1], &[(0, 120), (1, 70)])),
+        ]);
+        assert_eq!(total_neurons_from_distribution(&distribution), 154);
+        assert_eq!(owner_reported_total_neurons(&distribution, 2), Some(154));
+        // Without an owner's report the largest observation stands, and the
+        // owner total is unknown.
+        let warm_only = HashMap::from([
+            ("warm-a".to_owned(), range(&[], &[0], &[(0, 120)])),
+            ("warm-b".to_owned(), range(&[], &[0], &[(0, 100)])),
+        ]);
+        assert_eq!(total_neurons_from_distribution(&warm_only), 120);
+        assert_eq!(owner_reported_total_neurons(&warm_only, 1), None);
+        assert_eq!(owner_reported_total_neurons(&distribution, 3), None);
+        // A transient zero from the owner is unknown, not a loss.
+        let zero = HashMap::from([
+            ("owner".to_owned(), range(&[0], &[], &[(0, 0)])),
+            ("warm".to_owned(), range(&[], &[0], &[(0, 75)])),
+        ]);
+        assert_eq!(total_neurons_from_distribution(&zero), 75);
+        assert_eq!(owner_reported_total_neurons(&zero, 1), Some(75));
+        // A layer its owner holds empty (here an output stage without output
+        // cells) adds zero instead of withholding the total.
+        let empty_output = HashMap::from([(
+            "owner".to_owned(),
+            range(&[0, 1, 2], &[], &[(0, 17), (1, 6), (2, 0)]),
+        )]);
+        assert_eq!(owner_reported_total_neurons(&empty_output, 3), Some(23));
+        // Nothing reported yet: unknown.
+        let unreported = HashMap::from([("owner".to_owned(), range(&[0], &[], &[]))]);
+        assert_eq!(owner_reported_total_neurons(&unreported, 1), None);
+    }
+
+    #[test]
+    fn heartbeat_counts_follow_the_latest_report() {
+        let mut counts = HashMap::from([(0, 120), (1, 64)]);
+        record_layer_neuron_counts(&mut counts, &HashMap::from([(0, 90), (1, 0)]));
+        assert_eq!(counts, HashMap::from([(0, 90), (1, 64)]));
+        record_layer_neuron_counts(&mut counts, &HashMap::new());
+        assert_eq!(counts, HashMap::from([(0, 90), (1, 64)]));
+    }
+
+    #[test]
+    fn rebalance_counts_prefer_the_owners_runtime_report() {
+        let distribution = HashMap::from([
+            ("owner".to_owned(), range(&[0], &[], &[(0, 100)])),
+            ("warm".to_owned(), range(&[], &[0], &[(0, 130)])),
+        ]);
+        let runtime = HashMap::from([
+            (
+                "owner".to_owned(),
+                NetworkResources {
+                    layer_neuron_counts: HashMap::from([(0, 95)]),
+                    ..Default::default()
+                },
+            ),
+            (
+                "warm".to_owned(),
+                NetworkResources {
+                    layer_neuron_counts: HashMap::from([(0, 140)]),
+                    ..Default::default()
+                },
+            ),
+        ]);
+        // Both owner observations agree on the owner's side of the max.
+        assert_eq!(
+            known_layer_neuron_counts(&distribution, Some(&runtime)),
+            HashMap::from([(0, 100)])
+        );
+        let mut owner_now = distribution.clone();
+        owner_now.get_mut("owner").unwrap().layer_neuron_counts = HashMap::from([(0, 95)]);
+        assert_eq!(
+            known_layer_neuron_counts(&owner_now, Some(&runtime)),
+            HashMap::from([(0, 95)])
+        );
+    }
+
+    fn managed(id: &str, runner: Runner, active: &[u32], backup: &[u32]) -> ManagedNetwork {
+        let cfg = runner.net.clone();
+        let mut net = ManagedNetwork::new(
+            id.to_owned(),
+            runner,
+            cfg,
+            NeuronModel::Aarnn,
+            Learning::Aarnn,
+            LIFParams::default(),
+            STDPParams::default(),
+        );
+        net.assigned_layers = active.to_vec();
+        net.redundant_layers = backup.to_vec();
+        net.playing = true;
+        net
+    }
+
+    #[tokio::test]
+    async fn a_held_warm_copy_is_not_stepped_and_schedules_one_refresh() {
+        let node = DistributedNode::new("qc03".to_owned(), false);
+        let runner = Runner::new(
+            LIFParams::default(),
+            STDPParams::default(),
+            NetworkConfig::default(),
+            NeuronModel::Aarnn,
+            Learning::Aarnn,
+        );
+        let mut net = managed("net", runner, &[], &[0, 1]);
+        net.avg_step_time_ms = 42.0;
+        net.remote_spikes_fwd.insert(0, vec![1, 0, 1]);
+        let ingress = net.external_sensory_ingress.clone();
+        let t = net.runner.t;
+        let neurons = net.runner.total_neurons();
+        assert!(!net.owns_active_layers());
+        assert!(node.hold_warm_copy(&mut net, &ingress, "qc03").is_none());
+        assert_eq!(net.runner.t, t, "a warm copy is never stepped");
+        assert_eq!(net.runner.total_neurons(), neurons);
+        assert_eq!(
+            net.avg_step_time_ms, 0.0,
+            "a warm copy reports no step time"
+        );
+        assert!(net.remote_spikes_fwd.is_empty());
+        assert!(net.warm_copy.held_logged);
+        let first = net
+            .warm_copy
+            .next_refresh_at
+            .expect("first refresh scheduled");
+        assert!(first > std::time::Instant::now() + Duration::from_secs(50));
+
+        net.warm_copy.next_refresh_at = Some(std::time::Instant::now());
+        let refresh = node
+            .hold_warm_copy(&mut net, &ingress, "qc03")
+            .expect("refresh due");
+        assert_eq!(refresh.hosted, vec![0, 1]);
+        assert!(net.warm_copy.refresh_in_flight);
+        assert!(
+            node.hold_warm_copy(&mut net, &ingress, "qc03").is_none(),
+            "one refresh at a time"
+        );
+        assert_eq!(net.runner.t, t);
+    }
+
+    #[test]
+    fn owner_backup_source_names_complete_and_partial_backups() {
+        let single = HashMap::from([(0, "qc02".to_owned()), (1, "qc02".to_owned())]);
+        let (source, authoritative, others) = owner_backup_source(&single).unwrap();
+        assert_eq!(source, "qc02");
+        assert_eq!(authoritative, vec![0, 1]);
+        assert!(others.is_empty());
+        let split = HashMap::from([
+            (0, "qc02".to_owned()),
+            (1, "qc02".to_owned()),
+            (2, "qc00".to_owned()),
+        ]);
+        let (source, authoritative, others) = owner_backup_source(&split).unwrap();
+        assert_eq!(source, "qc02");
+        assert_eq!(authoritative, vec![0, 1]);
+        assert_eq!(others, BTreeMap::from([(2, "qc00".to_owned())]));
+        assert!(owner_backup_source(&HashMap::new()).is_none());
+        let (snapshot, meta) = owner_backup_paths(std::path::Path::new("/b"), "tenant/../x y");
+        assert_eq!(
+            snapshot,
+            PathBuf::from("/b/tenant_.._x_y.owner.snapshot.json")
+        );
+        assert_eq!(meta, PathBuf::from("/b/tenant_.._x_y.owner.meta.json"));
+    }
+
+    fn transfer(snapshot_json: &str) -> Vec<Result<NetworkSnapshotChunk, Status>> {
+        crate::snapshot_transfer::SnapshotChunkEncoder::new(NetworkSnapshotResponse {
+            network_id: "net".to_owned(),
+            snapshot_json: snapshot_json.to_owned(),
+            step: 77,
+            channel_state_json: "{\"queued\":1}".to_owned(),
+            ..Default::default()
+        })
+        .map(Ok)
+        .collect()
+    }
+
+    #[tokio::test]
+    async fn owner_backups_stream_to_disk_verified_and_restore_only_when_newer() {
+        let dir = std::env::temp_dir().join(format!("nm-owner-backup-{}", fastrand::u64(..)));
+        let (snapshot_path, meta_path) = owner_backup_paths(&dir, "net");
+        // Several transfer frames.
+        let payload = "x".repeat(crate::snapshot_transfer::SNAPSHOT_TRANSFER_CHUNK_BYTES * 2 + 17);
+        let metadata = crate::snapshot_transfer::write_snapshot_stream_to_file(
+            tokio_stream::iter(transfer(&payload)),
+            &snapshot_path,
+            |_| false,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(metadata.step, 77);
+        assert_eq!(std::fs::read_to_string(&snapshot_path).unwrap(), payload);
+
+        // An unchanged step is skipped before anything is written.
+        let skipped = crate::snapshot_transfer::write_snapshot_stream_to_file(
+            tokio_stream::iter(transfer("other")),
+            &snapshot_path,
+            |metadata| metadata.step == 77,
+        )
+        .await
+        .unwrap();
+        assert!(skipped.is_none());
+        assert_eq!(std::fs::read_to_string(&snapshot_path).unwrap(), payload);
+
+        // A corrupted frame fails and leaves the previous backup in place.
+        let mut corrupted = transfer("abcdefgh");
+        if let Ok(chunk) = corrupted[0].as_mut() {
+            chunk.payload[0] = b'z';
+        }
+        assert!(
+            crate::snapshot_transfer::write_snapshot_stream_to_file(
+                tokio_stream::iter(corrupted),
+                &snapshot_path,
+                |_| false
+            )
+            .await
+            .is_err()
+        );
+        assert_eq!(std::fs::read_to_string(&snapshot_path).unwrap(), payload);
+        assert_eq!(
+            std::fs::read_dir(&dir).unwrap().count(),
+            1,
+            "no temporary file left"
+        );
+
+        let meta = OwnerBackupMeta {
+            network_id: "net".to_owned(),
+            source_node: "qc02".to_owned(),
+            step: 77,
+            sim_time_ms: 77.0,
+            written_at_ms: 1,
+            complete: true,
+            authoritative_layers: vec![0, 1],
+            other_owners: BTreeMap::new(),
+            snapshot_bytes: payload.len() as u64,
+            snapshot_sha256: String::new(),
+        };
+        std::fs::write(&meta_path, serde_json::to_vec(&meta).unwrap()).unwrap();
+        assert!(newer_complete_owner_backup(&dir, "net", None).is_some());
+        let older_restore = dir.join("older.json");
+        std::fs::write(&older_restore, "{}").unwrap();
+        let old = std::time::SystemTime::now() - Duration::from_secs(3600);
+        std::fs::File::options()
+            .write(true)
+            .open(&older_restore)
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+        assert!(newer_complete_owner_backup(&dir, "net", Some(&older_restore)).is_some());
+        let newer_restore = dir.join("newer.json");
+        std::fs::write(&newer_restore, "{}").unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&newer_restore)
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() + Duration::from_secs(3600))
+            .unwrap();
+        assert!(newer_complete_owner_backup(&dir, "net", Some(&newer_restore)).is_none());
+        let partial = OwnerBackupMeta {
+            complete: false,
+            ..meta
+        };
+        std::fs::write(&meta_path, serde_json::to_vec(&partial).unwrap()).unwrap();
+        assert!(
+            newer_complete_owner_backup(&dir, "net", None).is_none(),
+            "a partial multi-owner backup is never restored automatically"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Distributed execution with copy discipline against a single node:
+    /// one active owner of every layer plus a held warm copy, with growth,
+    /// morphology growth, pruning, plasticity and neuromodulation on.
+    #[cfg(all(feature = "growth3d", feature = "morpho"))]
+    #[test]
+    fn owner_with_held_warm_copy_matches_single_node_through_growth_and_pruning() {
+        use crate::runner::ownership_tests::{
+            comparable, comparable_simulation, drive, growth_heavy_snapshot, runner_from_snapshot,
+        };
+        let json = growth_heavy_snapshot();
+        let mut reference = runner_from_snapshot(&json, None);
+        // One worker actively owns every execution layer (the output stage
+        // included when I/O is biological); another holds a warm copy.
+        let layers = configured_execution_layer_count(&reference.net);
+        let all = (0..layers).collect::<Vec<_>>();
+        let owner = runner_from_snapshot(&json, Some(0..layers as usize));
+        let warm = runner_from_snapshot(&json, Some(0..layers as usize));
+        let mut owner = managed("net", owner, &all, &[]);
+        let warm = Arc::new(RwLock::new(managed("net", warm, &[], &all)));
+        let initial = reference.total_neurons();
+        let (mut grew, mut pruned) = (false, false);
+        for step in 0..80 {
+            let sensory = drive(step, 6);
+            let before = reference.total_neurons();
+            let layer_sizes = (0..2).map(|l| reference.layer_size(l)).collect::<Vec<_>>();
+            // Placement jitter and some synapse sampling draw from the
+            // thread-local generator, which every node seeds on its own:
+            // both runners get the same stream for each step.
+            fastrand::seed(0x5eed_0000 + step as u64);
+            let expected = reference.step(Some(&sensory));
+            fastrand::seed(0x5eed_0000 + step as u64);
+            let actual = owner.runner.step(Some(&sensory));
+            assert_eq!(actual.spk_h, expected.spk_h, "step {step}: hidden spikes");
+            assert_eq!(actual.spk_o, expected.spk_o, "step {step}: output spikes");
+            grew |= reference.total_neurons() > before;
+            pruned |= (0..2).any(|l| reference.layer_size(l) < layer_sizes[l]);
+        }
+        assert!(grew, "growth events happened");
+        assert!(pruned, "pruning events happened");
+        assert_ne!(reference.total_neurons(), initial);
+        assert_eq!(
+            comparable(&owner.runner),
+            comparable(&reference),
+            "the owner is bit-identical to the single node"
+        );
+
+        // The warm copy was never stepped: it still holds the loaded state,
+        // and the orchestrator counts each layer as the owner holds it.
+        let owner_report = managed_network_resource_snapshot(&owner, 0).network;
+        let warm_report = managed_network_resource_snapshot(&warm.blocking_read(), 0).network;
+        assert_eq!(warm.blocking_read().runner.total_neurons(), initial);
+        let distribution = HashMap::from([
+            (
+                "owner".to_owned(),
+                range(
+                    &all,
+                    &[],
+                    &owner_report
+                        .layer_neuron_counts
+                        .into_iter()
+                        .collect::<Vec<_>>(),
+                ),
+            ),
+            (
+                "warm".to_owned(),
+                range(
+                    &[],
+                    &all,
+                    &warm_report
+                        .layer_neuron_counts
+                        .into_iter()
+                        .collect::<Vec<_>>(),
+                ),
+            ),
+        ]);
+        let owner_holds = (0..2)
+            .map(|l| owner.runner.layer_size(l) as u64)
+            .sum::<u64>()
+            + if owner.runner.net.io_channels_are_biological {
+                owner.runner.net.num_output_neurons as u64
+            } else {
+                0
+            };
+        assert_eq!(owner_report.num_neurons, owner_holds);
+        assert_eq!(total_neurons_from_distribution(&distribution), owner_holds);
+        assert_eq!(
+            owner_reported_total_neurons(&distribution, layers),
+            Some(owner_holds)
+        );
+
+        // A refresh installs the owner's state; a promoted copy then
+        // continues exactly as the owner does.
+        let owner_json = serde_json::to_string(&owner.runner.snapshot()).unwrap();
+        let request = WarmRefreshRequest {
+            network_id: "net".to_owned(),
+            hosted: all.clone(),
+            config: None,
+            interval: Duration::from_secs(1800),
+        };
+        let imported = runner_from_snapshot(&owner_json, Some(0..layers as usize));
+        let note = install_warm_copy_refresh(&warm, &request, "owner", owner_json).unwrap();
+        assert!(note.is_some());
+        {
+            let warm = warm.blocking_read();
+            assert_eq!(
+                warm.runner.layer_range,
+                Some(0..layers as usize),
+                "hosted range kept"
+            );
+            // Exactly what loading the owner's snapshot gives, and the
+            // owner's simulated state (the import also rebuilds the derived
+            // point-only anatomy, which stepping leaves as loaded).
+            assert_eq!(comparable(&warm.runner), comparable(&imported));
+            assert_eq!(
+                comparable_simulation(&warm.runner),
+                comparable_simulation(&owner.runner)
+            );
+            assert_eq!(warm.warm_copy.refreshed_from.as_deref(), Some("owner"));
+        }
+        let mut promoted = warm.blocking_write();
+        promoted.assigned_layers = all.clone();
+        promoted.redundant_layers.clear();
+        // The morphology energy index is a cache built at the start of each
+        // morphology update and not carried by snapshots: until its next
+        // update a restored runner places newborns with the index-free
+        // energy estimate. Give the copy the owner's cache so the rest of
+        // its state can be compared bit for bit.
+        promoted.runner.morph.spatial_index = owner.runner.morph.spatial_index.clone();
+        for step in 80..120 {
+            let sensory = drive(step, 6);
+            fastrand::seed(0x5eed_0000 + step as u64);
+            let expected = owner.runner.step(Some(&sensory));
+            fastrand::seed(0x5eed_0000 + step as u64);
+            let actual = promoted.runner.step(Some(&sensory));
+            assert_eq!(actual.spk_h, expected.spk_h, "step {step}: promoted copy");
+            assert_eq!(actual.spk_o, expected.spk_o, "step {step}: promoted copy");
+        }
+        assert_eq!(
+            comparable_simulation(&promoted.runner),
+            comparable_simulation(&owner.runner)
+        );
+
+        // A refresh for a copy promoted meanwhile is discarded.
+        drop(promoted);
+        let stale = serde_json::to_string(&reference.snapshot()).unwrap();
+        assert_eq!(
+            install_warm_copy_refresh(&warm, &request, "owner", stale).unwrap(),
+            None
+        );
     }
 }
