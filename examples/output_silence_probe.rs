@@ -195,8 +195,16 @@ fn w_out_row_sums(r: &Runner) -> Vec<f64> {
         .collect()
 }
 
+/// Where every pattern's fresh network comes from: the snapshot file, read
+/// again for each pattern (keeps a multi-GB JSON out of memory between
+/// imports), or the in-memory state left by the adaptation phase.
+enum Source {
+    File(PathBuf),
+    Raw(String),
+}
+
 fn load(
-    raw: &str,
+    src: &Source,
     freeze: bool,
     overrides: &[(String, serde_json::Value)],
 ) -> Result<Runner, String> {
@@ -207,9 +215,15 @@ fn load(
         NeuronModel::Aarnn,
         Learning::Aarnn,
     );
-    runner
-        .import_network_json(raw)
-        .map_err(|e| format!("import failed: {e}"))?;
+    match src {
+        Source::Raw(raw) => runner.import_network_json(raw),
+        Source::File(path) => {
+            let file = std::fs::File::open(path).map_err(|e| format!("open snapshot: {e}"))?;
+            let mut reader = std::io::BufReader::with_capacity(1 << 22, file);
+            runner.import_network_reader(&mut reader)
+        }
+    }
+    .map_err(|e| format!("import failed: {e}"))?;
     if freeze {
         runner.net.aarnn_plasticity_enabled = false;
     }
@@ -228,13 +242,13 @@ fn load(
 }
 
 fn run_pattern(
-    raw: &str,
+    src: &Source,
     args: &Args,
     name: &str,
     trial: u64,
 ) -> Result<serde_json::Value, String> {
     let t_load = std::time::Instant::now();
-    let mut r = load(raw, args.freeze_plasticity, &args.overrides)?;
+    let mut r = load(src, args.freeze_plasticity, &args.overrides)?;
     let load_s = t_load.elapsed().as_secs_f64();
     let channels = r.net.num_sensory_neurons;
     let n_out = r.net.num_output_neurons;
@@ -248,6 +262,7 @@ fn run_pattern(
         .collect();
     let mut rng = SplitMix(args.seed ^ 0xC0FFEE ^ trial.wrapping_mul(0x9E37_79B9_7F4A_7C15));
     let w_out_before = w_out_row_sums(&r);
+    let initial_sizes: Vec<usize> = (0..n_layers).map(|l| r.layer_size(l)).collect();
 
     // Warm-up uses the same pattern but is not measured.
     let total = args.warmup + args.steps;
@@ -266,6 +281,18 @@ fn run_pattern(
     let mut active_h_cells: Vec<Vec<bool>> = (0..n_layers)
         .map(|l| vec![false; r.layer_size(l)])
         .collect();
+    // Numerical health over the whole run (warm-up included): steps with a
+    // non-finite membrane potential, and the largest |V| seen.
+    let mut nonfinite_steps = 0u64;
+    let mut v_abs_max = 0.0f64;
+    let (mut v_min, mut v_max) = (f64::INFINITY, f64::NEG_INFINITY);
+    // Cell-steps above 0 mV (the NMDA reversal potential) in the measured
+    // window, per hidden layer and for the output stage.
+    let mut above0_h = vec![0u64; n_layers];
+    let mut cells_h = vec![0u64; n_layers];
+    let (mut above0_o, mut cells_o) = (0u64, 0u64);
+    // Per-cell spike counts in the measured window (grown cells included).
+    let mut cell_spikes_h: Vec<Vec<u32>> = vec![Vec::new(); n_layers];
     let t_run = std::time::Instant::now();
     for step in 0..total {
         let s: Vec<i8> = p_spike
@@ -273,8 +300,46 @@ fn run_pattern(
             .map(|p| i8::from(*p > 0.0 && rng.next_f64() < *p))
             .collect();
         r.step(Some(&s));
+        let mut finite = true;
+        for v in r.v_h.iter().flatten().chain(r.v_o.iter()) {
+            if v.is_finite() {
+                v_abs_max = v_abs_max.max(v.abs());
+                v_min = v_min.min(*v);
+                v_max = v_max.max(*v);
+            } else {
+                finite = false;
+            }
+        }
+        if !finite {
+            nonfinite_steps += 1;
+        }
+        if (step + 1) % args.report_every == 0 {
+            eprintln!(
+                "{name} trial {trial}: step {} of {total}, {:.0} s wall, layers {:?}",
+                step + 1,
+                t_run.elapsed().as_secs_f64(),
+                (0..n_layers).map(|l| r.layer_size(l)).collect::<Vec<_>>()
+            );
+        }
         if step < args.warmup {
             continue;
+        }
+        for (l, v) in r.v_h.iter().enumerate().take(n_layers) {
+            above0_h[l] += v.iter().filter(|x| **x > 0.0).count() as u64;
+            cells_h[l] += v.len() as u64;
+        }
+        above0_o += r.v_o.iter().filter(|x| **x > 0.0).count() as u64;
+        cells_o += r.v_o.len() as u64;
+        for (l, spk) in r.last_spk_h.iter().enumerate().take(n_layers) {
+            let counts = &mut cell_spikes_h[l];
+            if counts.len() < spk.len() {
+                counts.resize(spk.len(), 0);
+            }
+            for (j, v) in spk.iter().enumerate() {
+                if *v != 0 {
+                    counts[j] += 1;
+                }
+            }
         }
         spikes_s += s.iter().filter(|&&v| v != 0).count() as u64;
         for l in 0..n_layers.min(r.last_spk_h.len()) {
@@ -337,6 +402,24 @@ fn run_pattern(
         .map(|c| c.iter().filter(|&&a| a).count() as f64 / c.len().max(1) as f64)
         .collect();
     let out_rates: Vec<f64> = spikes_o.iter().map(|&c| c as f64 / secs).collect();
+    // A cell is silent with no spike in the measured window and saturated at
+    // or above 200 Hz.
+    let frac = |counts: &[u32], pred: &dyn Fn(f64) -> bool| -> f64 {
+        let n = counts
+            .iter()
+            .filter(|&&c| pred(f64::from(c) / secs))
+            .count();
+        n as f64 / counts.len().max(1) as f64
+    };
+    let hidden_silent_fraction: Vec<f64> = cell_spikes_h
+        .iter()
+        .map(|c| frac(c, &|hz| hz == 0.0))
+        .collect();
+    let hidden_saturated_fraction: Vec<f64> = cell_spikes_h
+        .iter()
+        .map(|c| frac(c, &|hz| hz >= 200.0))
+        .collect();
+    let output_saturated = out_rates.iter().filter(|&&hz| hz >= 200.0).count();
     let w_out_after = w_out_row_sums(&r);
     let thr_o: Vec<f64> = r.thr_offset_o.iter().copied().collect();
     let out = serde_json::json!({
@@ -348,6 +431,17 @@ fn run_pattern(
         "layer_sizes": (0..n_layers).map(|l| r.layer_size(l)).collect::<Vec<_>>(),
         "hidden_rate_hz": layer_rates,
         "hidden_active_fraction": layer_active_frac,
+        "hidden_silent_fraction": hidden_silent_fraction,
+        "hidden_saturated_fraction": hidden_saturated_fraction,
+        "output_saturated": output_saturated,
+        "nonfinite_steps": nonfinite_steps,
+        "v_abs_max": v_abs_max,
+        "v_min": v_min,
+        "v_max": v_max,
+        "hidden_v_above_0_fraction": above0_h.iter().zip(&cells_h).map(|(a, c)| *a as f64 / (*c).max(1) as f64).collect::<Vec<_>>(),
+        "output_v_above_0_fraction": above0_o as f64 / cells_o.max(1) as f64,
+        "initial_layer_sizes": initial_sizes,
+        "newborns": newborns(&r, &initial_sizes),
         "output_rate_hz": out_rates,
         "output_rate_hz_mean": mean(&out_rates),
         "output_active": spikes_o.iter().filter(|&&c| c > 0).count(),
@@ -389,8 +483,8 @@ const MIXED: [&str; 6] = [
     "sparse_b",
 ];
 
-fn adapt(raw: &str, args: &Args) -> Result<(String, Vec<serde_json::Value>), String> {
-    let mut r = load(raw, args.freeze_plasticity, &args.overrides)?;
+fn adapt(src: &Source, args: &Args) -> Result<(String, Vec<serde_json::Value>), String> {
+    let mut r = load(src, args.freeze_plasticity, &args.overrides)?;
     let channels = r.net.num_sensory_neurons;
     let dt = r.lif.dt.max(1.0e-6);
     let mut rng = SplitMix(args.seed ^ 0xADA7);
@@ -443,6 +537,33 @@ fn adapt(raw: &str, args: &Args) -> Result<(String, Vec<serde_json::Value>), Str
     Ok((snap, trace))
 }
 
+/// Cells grown since the import, per hidden layer and per hemisphere
+/// (soma x < 0 is the left hemisphere), as in `growth_balance_probe`.
+#[cfg(feature = "growth3d")]
+fn newborns(r: &Runner, initial: &[usize]) -> serde_json::Value {
+    let mut per_layer = Vec::new();
+    let (mut left, mut right) = (0usize, 0usize);
+    for (layer, nodes) in r.topo.layers.iter().enumerate() {
+        let first_new = initial.get(layer).copied().unwrap_or(0);
+        let mut n = 0usize;
+        for node in nodes.iter().skip(first_new) {
+            n += 1;
+            if node.x < 0.0 {
+                left += 1;
+            } else {
+                right += 1;
+            }
+        }
+        per_layer.push(n);
+    }
+    serde_json::json!({ "per_layer": per_layer, "left": left, "right": right })
+}
+
+#[cfg(not(feature = "growth3d"))]
+fn newborns(_r: &Runner, _initial: &[usize]) -> serde_json::Value {
+    serde_json::Value::Null
+}
+
 fn l1_distance(a: &[f64], b: &[f64]) -> f64 {
     a.iter().zip(b).map(|(x, y)| (x - y).abs()).sum::<f64>()
 }
@@ -455,19 +576,13 @@ fn main() {
             std::process::exit(2);
         }
     };
-    let raw = match std::fs::read_to_string(&args.snapshot) {
-        Ok(s) => s,
-        Err(e) => {
-            eprintln!("failed to read {}: {e}", args.snapshot.display());
-            std::process::exit(2);
-        }
-    };
     let mut adapt_trace = Vec::new();
-    let raw = if args.adapt_steps > 0 {
-        match adapt(&raw, &args) {
+    let file = Source::File(args.snapshot.clone());
+    let src = if args.adapt_steps > 0 {
+        match adapt(&file, &args) {
             Ok((snap, trace)) => {
                 adapt_trace = trace;
-                snap
+                Source::Raw(snap)
             }
             Err(e) => {
                 eprintln!("adaptation: {e}");
@@ -475,12 +590,12 @@ fn main() {
             }
         }
     } else {
-        raw
+        file
     };
     let mut results = Vec::new();
     for name in &args.patterns {
         for trial in 0..args.trials {
-            match run_pattern(&raw, &args, name, trial) {
+            match run_pattern(&src, &args, name, trial) {
                 Ok(v) => {
                     println!("{}", serde_json::to_string(&v).unwrap_or_default());
                     results.push(v);
