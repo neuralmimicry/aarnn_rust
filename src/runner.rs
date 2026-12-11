@@ -1798,6 +1798,84 @@ pub trait LayerFieldSource: Send + Sync {
     }
 }
 
+/// Morphology synapse index of every `(post, pre)` cell pair of one
+/// connection class that has a reconstructed synapse.
+///
+/// It replaces a dense `[post][pre] -> index or usize::MAX` grid: only the
+/// pairs that own a synapse are stored, so the memory follows the number of
+/// morphology synapses, not the square of the layer sizes (the shared brain
+/// held 648 MiB of `usize::MAX` for 48 synapses). Lookups and the recorded
+/// `(rows, cols)` bounds behave as the grid did: a pair outside the bounds
+/// is never stored, and when two synapses claim one pair the later one (the
+/// higher index) wins, as the later write into the grid did.
+#[cfg(all(feature = "morpho", feature = "growth3d"))]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct SynapseIndexMap {
+    rows: usize,
+    cols: usize,
+    /// `(post, pre)` keys in ascending order, one entry per key.
+    entries: Vec<((u32, u32), usize)>,
+}
+
+#[cfg(all(feature = "morpho", feature = "growth3d"))]
+impl SynapseIndexMap {
+    /// Build a `rows x cols` (post x pre) map from `(post, pre, synapse)`
+    /// records in synapse order. Records outside the bounds are dropped; a
+    /// repeated pair keeps its last record.
+    fn from_records(
+        rows: usize,
+        cols: usize,
+        records: impl IntoIterator<Item = (usize, usize, usize)>,
+    ) -> Self {
+        let mut entries: Vec<((u32, u32), usize)> = records
+            .into_iter()
+            .filter(|&(post, pre, _)| post < rows && pre < cols)
+            .filter_map(|(post, pre, si)| {
+                Some(((u32::try_from(post).ok()?, u32::try_from(pre).ok()?), si))
+            })
+            .collect();
+        // Stable: records of one pair stay in synapse order, so keeping the
+        // last of each run is the grid's last write.
+        entries.sort_by_key(|&(key, _)| key);
+        let mut kept: Vec<((u32, u32), usize)> = Vec::with_capacity(entries.len());
+        for entry in entries {
+            match kept.last_mut() {
+                Some(last) if last.0 == entry.0 => *last = entry,
+                _ => kept.push(entry),
+            }
+        }
+        Self {
+            rows,
+            cols,
+            entries: kept,
+        }
+    }
+
+    /// Post-synaptic rows the map covers (the grid's row count).
+    fn rows(&self) -> usize {
+        self.rows
+    }
+
+    /// Synapse index of the pair, `None` when it has none or lies outside
+    /// the bounds.
+    fn get(&self, post: usize, pre: usize) -> Option<usize> {
+        if post >= self.rows || pre >= self.cols {
+            return None;
+        }
+        let key = (u32::try_from(post).ok()?, u32::try_from(pre).ok()?);
+        self.entries
+            .binary_search_by_key(&key, |&(k, _)| k)
+            .ok()
+            .map(|i| self.entries[i].1)
+    }
+
+    /// Stored synapse indices, in key order.
+    #[cfg(feature = "opencl")]
+    fn indices(&self) -> impl Iterator<Item = usize> + '_ {
+        self.entries.iter().map(|&(_, si)| si)
+    }
+}
+
 /// Interactive executor holding parameters, weights, membrane state, and
 /// optional morphology/routing caches. See module docs for an overview.
 pub struct Runner {
@@ -1979,15 +2057,15 @@ pub struct Runner {
     #[cfg(all(feature = "morpho", feature = "growth3d"))]
     pub morph: Morphology,
     #[cfg(all(feature = "morpho", feature = "growth3d"))]
-    syn_in_map: Vec<Vec<usize>>, // [H0][S] -> syn index or usize::MAX
+    syn_in_map: SynapseIndexMap, // (H_in j, S i) -> syn index
     #[cfg(all(feature = "morpho", feature = "growth3d"))]
-    syn_fwd_map: Vec<Vec<Vec<usize>>>, // [l][H(l+1)][H(l)] -> syn idx or MAX
+    syn_fwd_map: Vec<SynapseIndexMap>, // [l] (H(l+1) j, H(l) i) -> syn idx
     #[cfg(all(feature = "morpho", feature = "growth3d"))]
-    syn_bwd_map: Vec<Vec<Vec<usize>>>, // [l][H(l)][H(l+1)] -> syn idx or MAX
+    syn_bwd_map: Vec<SynapseIndexMap>, // [l] (H(l) i, H(l+1) j) -> syn idx
     #[cfg(all(feature = "morpho", feature = "growth3d"))]
-    syn_rec_map: Vec<Vec<Vec<usize>>>, // [l][H(l)][H(l)] -> syn idx or MAX
+    syn_rec_map: Vec<SynapseIndexMap>, // [l] (H(l) post, H(l) pre) -> syn idx
     #[cfg(all(feature = "morpho", feature = "growth3d"))]
-    pub syn_out_map: Vec<Vec<usize>>, // [O][H_last] -> syn idx or MAX
+    syn_out_map: SynapseIndexMap, // (O k, H_out j) -> syn idx
     #[cfg(all(feature = "morpho", feature = "growth3d"))]
     pub syn_ax_len: Vec<f32>, // per-synapse axonal path length (exact)
     #[cfg(all(feature = "morpho", feature = "growth3d"))]
@@ -3712,14 +3790,11 @@ impl Runner {
         if matches!(self.neuron_model, NeuronModel::Aarnn) {
             let max_synapse = self
                 .syn_in_map
-                .iter()
-                .flatten()
-                .chain(self.syn_out_map.iter().flatten())
-                .chain(self.syn_fwd_map.iter().flatten().flatten())
-                .chain(self.syn_bwd_map.iter().flatten().flatten())
-                .chain(self.syn_rec_map.iter().flatten().flatten())
-                .copied()
-                .filter(|index| *index != usize::MAX)
+                .indices()
+                .chain(self.syn_out_map.indices())
+                .chain(self.syn_fwd_map.iter().flat_map(SynapseIndexMap::indices))
+                .chain(self.syn_bwd_map.iter().flat_map(SynapseIndexMap::indices))
+                .chain(self.syn_rec_map.iter().flat_map(SynapseIndexMap::indices))
                 .max();
             if let (Some(max_synapse), Some(cl)) = (max_synapse, self.cl.clone()) {
                 if let Ok(decisions) = cl.release_decisions(
@@ -7449,7 +7524,7 @@ impl Runner {
             #[cfg(all(feature = "morpho", feature = "growth3d"))]
             morph: Morphology::default(),
             #[cfg(all(feature = "morpho", feature = "growth3d"))]
-            syn_in_map: Vec::new(),
+            syn_in_map: SynapseIndexMap::default(),
             #[cfg(all(feature = "morpho", feature = "growth3d"))]
             syn_fwd_map: Vec::new(),
             #[cfg(all(feature = "morpho", feature = "growth3d"))]
@@ -7457,7 +7532,7 @@ impl Runner {
             #[cfg(all(feature = "morpho", feature = "growth3d"))]
             syn_rec_map: Vec::new(),
             #[cfg(all(feature = "morpho", feature = "growth3d"))]
-            syn_out_map: Vec::new(),
+            syn_out_map: SynapseIndexMap::default(),
             #[cfg(all(feature = "morpho", feature = "growth3d"))]
             syn_ax_len: Vec::new(),
             #[cfg(all(feature = "morpho", feature = "growth3d"))]
@@ -20100,34 +20175,20 @@ impl Runner {
                         Some(syn_idx)
                     } else {
                         match ev.kind {
-                            ReleasedKind::In => self
-                                .syn_in_map
-                                .get(ev.post_id)
-                                .and_then(|v| v.get(ev.pre_id))
-                                .copied(),
+                            ReleasedKind::In => self.syn_in_map.get(ev.post_id, ev.pre_id),
                             ReleasedKind::Fwd { layer } => self
                                 .syn_fwd_map
                                 .get(layer)
-                                .and_then(|v| v.get(ev.post_id))
-                                .and_then(|v| v.get(ev.pre_id))
-                                .copied(),
+                                .and_then(|m| m.get(ev.post_id, ev.pre_id)),
                             ReleasedKind::Bwd { layer } => self
                                 .syn_bwd_map
                                 .get(layer)
-                                .and_then(|v| v.get(ev.post_id))
-                                .and_then(|v| v.get(ev.pre_id))
-                                .copied(),
+                                .and_then(|m| m.get(ev.post_id, ev.pre_id)),
                             ReleasedKind::HiddenRec { layer } => self
                                 .syn_rec_map
                                 .get(layer)
-                                .and_then(|v| v.get(ev.post_id))
-                                .and_then(|v| v.get(ev.pre_id))
-                                .copied(),
-                            ReleasedKind::Out => self
-                                .syn_out_map
-                                .get(ev.post_id)
-                                .and_then(|v| v.get(ev.pre_id))
-                                .copied(),
+                                .and_then(|m| m.get(ev.post_id, ev.pre_id)),
+                            ReleasedKind::Out => self.syn_out_map.get(ev.post_id, ev.pre_id),
                         }
                     }
                     .unwrap_or(usize::MAX);
@@ -21248,8 +21309,8 @@ impl Runner {
         {
             return false;
         }
-        self.syn_in_map.len() == self.layer_size(in_layer)
-            && self.syn_out_map.len() == self.net.num_output_neurons
+        self.syn_in_map.rows() == self.layer_size(in_layer)
+            && self.syn_out_map.rows() == self.net.num_output_neurons
             && self.syn_fwd_map.len() == self.net.num_hidden_layers.saturating_sub(1)
             && self.syn_bwd_map.len() == self.net.num_hidden_layers.saturating_sub(1)
             && self.syn_rec_map.len() == self.net.num_hidden_layers
@@ -21257,17 +21318,17 @@ impl Runner {
                 .syn_fwd_map
                 .iter()
                 .enumerate()
-                .all(|(l, rows)| rows.len() == self.layer_size(l + 1))
+                .all(|(l, map)| map.rows() == self.layer_size(l + 1))
             && self
                 .syn_bwd_map
                 .iter()
                 .enumerate()
-                .all(|(l, rows)| rows.len() == self.layer_size(l))
+                .all(|(l, map)| map.rows() == self.layer_size(l))
             && self
                 .syn_rec_map
                 .iter()
                 .enumerate()
-                .all(|(l, rows)| rows.len() == self.layer_size(l))
+                .all(|(l, map)| map.rows() == self.layer_size(l))
             && out_layer < self.net.num_hidden_layers
     }
 
@@ -21337,35 +21398,20 @@ impl Runner {
     /// from the current morphology snapshot. Used by per‑segment AARNN routing.
     fn rebuild_syn_maps_from_morph(&mut self) {
         observe_time!("morphology/rebuild_syn_maps");
-        // Initialize maps to MAX (meaning: missing)
         let l_count_hidden = self.net.num_hidden_layers;
         let (h_in_layer, h_out_layer) = self.get_io_layers();
 
         let h_in_size = self.layer_size(h_in_layer);
         let h_out_size = self.layer_size(h_out_layer);
 
-        self.syn_in_map = vec![vec![usize::MAX; self.net.num_sensory_neurons]; h_in_size];
-        self.syn_fwd_map = (0..l_count_hidden.saturating_sub(1))
-            .map(|l| {
-                let rows = self.layer_size(l + 1);
-                let cols = self.layer_size(l);
-                vec![vec![usize::MAX; cols]; rows]
-            })
-            .collect();
-        self.syn_bwd_map = (0..l_count_hidden.saturating_sub(1))
-            .map(|l| {
-                let rows = self.layer_size(l);
-                let cols = self.layer_size(l + 1);
-                vec![vec![usize::MAX; cols]; rows]
-            })
-            .collect();
-        self.syn_rec_map = (0..l_count_hidden)
-            .map(|l| {
-                let n = self.layer_size(l);
-                vec![vec![usize::MAX; n]; n]
-            })
-            .collect();
-        self.syn_out_map = vec![vec![usize::MAX; h_out_size]; self.net.num_output_neurons];
+        // (post, pre, synapse) records of each map, in synapse order; the
+        // maps keep the last record of a pair (see `SynapseIndexMap`).
+        let n_between = l_count_hidden.saturating_sub(1);
+        let mut in_records: Vec<(usize, usize, usize)> = Vec::new();
+        let mut fwd_records: Vec<Vec<(usize, usize, usize)>> = vec![Vec::new(); n_between];
+        let mut bwd_records: Vec<Vec<(usize, usize, usize)>> = vec![Vec::new(); n_between];
+        let mut rec_records: Vec<Vec<(usize, usize, usize)>> = vec![Vec::new(); l_count_hidden];
+        let mut out_records: Vec<(usize, usize, usize)> = Vec::new();
         self.syn_ax_len.clear();
         self.syn_den_len.clear();
         self.syn_ax_len.resize(self.morph.synapses.len(), 0.0);
@@ -21442,9 +21488,7 @@ impl Runner {
                     {
                         let j = syn.post_id as usize;
                         let i = syn.pre_id as usize;
-                        if j < self.syn_in_map.len() && i < self.syn_in_map[j].len() {
-                            self.syn_in_map[j][i] = si;
-                        }
+                        in_records.push((j, i, si));
                         if j < self.recv_in.len() {
                             self.recv_in[j].push((i, si));
                         }
@@ -21456,16 +21500,8 @@ impl Runner {
                         if syn.post_layer == (l + 1) as isize {
                             let i = syn.pre_id as usize;
                             let j = syn.post_id as usize;
-                            if l < self.syn_fwd_map.len() {
-                                let rows = self.syn_fwd_map[l].len();
-                                let cols = if rows > 0 {
-                                    self.syn_fwd_map[l][0].len()
-                                } else {
-                                    0
-                                };
-                                if j < rows && i < cols {
-                                    self.syn_fwd_map[l][j][i] = si;
-                                }
+                            if let Some(records) = fwd_records.get_mut(l) {
+                                records.push((j, i, si));
                             }
                             if l < self.recv_fwd.len() {
                                 let rows = self.recv_fwd[l].len();
@@ -21482,16 +21518,8 @@ impl Runner {
                         if syn.pre_layer == (l + 1) as isize {
                             let i = syn.post_id as usize;
                             let j = syn.pre_id as usize;
-                            if l < self.syn_bwd_map.len() {
-                                let rows = self.syn_bwd_map[l].len();
-                                let cols = if rows > 0 {
-                                    self.syn_bwd_map[l][0].len()
-                                } else {
-                                    0
-                                };
-                                if i < rows && j < cols {
-                                    self.syn_bwd_map[l][i][j] = si;
-                                }
+                            if let Some(records) = bwd_records.get_mut(l) {
+                                records.push((i, j, si));
                             }
                             if l < self.recv_bwd.len() {
                                 let rows = self.recv_bwd[l].len();
@@ -21506,16 +21534,8 @@ impl Runner {
                     let l = syn.pre_layer as usize;
                     let i = syn.pre_id as usize;
                     let j = syn.post_id as usize;
-                    if l < self.syn_rec_map.len() {
-                        let rows = self.syn_rec_map[l].len();
-                        let cols = if rows > 0 {
-                            self.syn_rec_map[l][0].len()
-                        } else {
-                            0
-                        };
-                        if j < rows && i < cols {
-                            self.syn_rec_map[l][j][i] = si;
-                        }
+                    if let Some(records) = rec_records.get_mut(l) {
+                        records.push((j, i, si));
                     }
                     if l < self.recv_rec.len() {
                         let rows = self.recv_rec[l].len();
@@ -21530,9 +21550,7 @@ impl Runner {
                     {
                         let j = syn.pre_id as usize;
                         let k = syn.post_id as usize;
-                        if k < self.syn_out_map.len() && j < self.syn_out_map[k].len() {
-                            self.syn_out_map[k][j] = si;
-                        }
+                        out_records.push((k, j, si));
                         if k < self.recv_out.len() {
                             self.recv_out[k].push((j, si));
                         }
@@ -21667,6 +21685,33 @@ impl Runner {
             };
             self.syn_den_len[si] = den_len;
         }
+
+        self.syn_in_map =
+            SynapseIndexMap::from_records(h_in_size, self.net.num_sensory_neurons, in_records);
+        self.syn_fwd_map = fwd_records
+            .into_iter()
+            .enumerate()
+            .map(|(l, records)| {
+                SynapseIndexMap::from_records(self.layer_size(l + 1), self.layer_size(l), records)
+            })
+            .collect();
+        self.syn_bwd_map = bwd_records
+            .into_iter()
+            .enumerate()
+            .map(|(l, records)| {
+                SynapseIndexMap::from_records(self.layer_size(l), self.layer_size(l + 1), records)
+            })
+            .collect();
+        self.syn_rec_map = rec_records
+            .into_iter()
+            .enumerate()
+            .map(|(l, records)| {
+                let n = self.layer_size(l);
+                SynapseIndexMap::from_records(n, n, records)
+            })
+            .collect();
+        self.syn_out_map =
+            SynapseIndexMap::from_records(self.net.num_output_neurons, h_out_size, out_records);
 
         self.refresh_syn_path_len_scale();
 
@@ -35041,5 +35086,62 @@ mod slow_maintenance_tests {
             assert_eq!(fast.w_hh_bwd[l], reference.w_hh_bwd[l], "round {round}");
         }
         assert!(rounds_with_changes > 0);
+    }
+}
+
+#[cfg(all(test, feature = "morpho", feature = "growth3d"))]
+mod synapse_index_map_tests {
+    use super::SynapseIndexMap;
+
+    /// The dense grid the map replaces: `[post][pre] -> index or MAX`,
+    /// written in record order with the bounds check of the old rebuild.
+    fn dense(rows: usize, cols: usize, records: &[(usize, usize, usize)]) -> Vec<Vec<usize>> {
+        let mut grid = vec![vec![usize::MAX; cols]; rows];
+        for &(post, pre, si) in records {
+            if post < rows && pre < cols {
+                grid[post][pre] = si;
+            }
+        }
+        grid
+    }
+
+    #[test]
+    fn lookups_match_the_dense_grid() {
+        // Out-of-bounds records, a repeated pair (the later synapse wins)
+        // and an unsorted record order.
+        let records = [
+            (2, 1, 0),
+            (0, 0, 1),
+            (2, 1, 2),
+            (3, 0, 3),
+            (1, 4, 4),
+            (0, 3, 5),
+            (1, 2, 6),
+            (0, 0, 7),
+        ];
+        let (rows, cols) = (3, 4);
+        let map = SynapseIndexMap::from_records(rows, cols, records);
+        let grid = dense(rows, cols, &records);
+        assert_eq!(map.rows(), rows);
+        for post in 0..rows + 2 {
+            for pre in 0..cols + 2 {
+                let want = grid
+                    .get(post)
+                    .and_then(|row| row.get(pre))
+                    .copied()
+                    .filter(|&si| si != usize::MAX);
+                assert_eq!(map.get(post, pre), want, "pair ({post}, {pre})");
+            }
+        }
+        assert_eq!(map.get(0, 0), Some(7));
+        assert_eq!(map.get(2, 1), Some(2));
+        assert_eq!(map.get(3, 0), None);
+    }
+
+    #[test]
+    fn empty_map_has_no_rows() {
+        let map = SynapseIndexMap::default();
+        assert_eq!(map.rows(), 0);
+        assert_eq!(map.get(0, 0), None);
     }
 }
