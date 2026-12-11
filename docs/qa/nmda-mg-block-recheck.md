@@ -207,7 +207,9 @@ every seed.
 ("n/a": the V-range and above-0 mV fields were added to the probe after those
 runs had started; stepping is unchanged.)
 
-What changes under mg_block, in all three seeds:
+What changes under mg_block at 1.5 s, in all three seeds. The 4 s pair below
+shows which of these persist: the rate increase does, the output silence and
+the growth skew do not.
 - **Layer 0 fires about 32 % faster** (84 against 64 Hz). The PR measured
   +14 % open loop on the tenant startup config (2 x 128 hidden cells), not on
   this grown network.
@@ -218,16 +220,40 @@ What changes under mg_block, in all three seeds:
   +0.43 to +0.91). Its potential never rises above -66.9 mV, so it cannot fire.
   Under legacy it reached +19, -24 and -64 mV.
 - **Outward NMDA current is not the cause.** L1 cells spend 0.07 % of
-  cell-steps above 0 mV under both gates. The negative mean current is
-  therefore net inhibition (or a loss of excitation) onto the readout layer.
-  The probe does not separate the two.
+  cell-steps above 0 mV under both gates. The negative mean current means
+  inhibitory input to the readout layer outweighs excitatory input. The probe
+  does not separate the two components.
 - **Deeper hyperpolarisation.** The most negative potential reaches -169 and
   -175 mV under mg_block, against -108 mV under legacy.
 - **The output weights do not compensate within 1.5 s.** Their row sums
   (homeostat budgets plus plasticity) grow by 36-44 % under legacy and by 2-5 %
   under mg_block.
 - **Growth moves to the left hemisphere and to layer 1.** 18 of 19 mg_block
-  newborns were left, against 10 of 19 under legacy.
+  newborns were left, against 10 of 19 under legacy. This is not seen in the
+  4 s pair.
+
+### Check A, exploratory 4 s pair (amendment 2; not part of the verdict)
+
+`uniform`, seed 1, warm-up 3200 + measured 800 steps (rates over 3.2-4.0 s).
+
+| arm | L0 Hz | L1 Hz | out Hz (active cells) | L1 active fraction | mean input current, L1 | mean input current, output | output V max (mV) | V min (mV) | L1 time above 0 mV | `w_out` row sum, start → end | newborns L0/L1 (left/right) | L0 saturated | non-finite |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| legacy | 62.23 | 2.536 | 0 (0) | 0.581 | +1.329 | -0.342 | -65.8 | -109.1 | 0.068 % | 75.9 → 77.3 | 10/7 (11/6) | 0.011 | 0 |
+| mg_block | 82.80 (+33 %) | 3.292 (+30 %) | 1.02 (11) | 0.555 | +0.245 | +0.748 | +17.9 | -175.0 | 0.085 % | 75.9 → 87.3 | 9/9 (12/6) | 0.018 | 0 |
+
+- **The output-stage difference reverses.** At 4 s the legacy output is silent
+  (drive -0.34, V never above -65.8 mV) and the mg_block output fires (1.02 Hz,
+  11 of 16 cells, drive +0.75). So the output stage under this input goes
+  through slow volleys and silences under both gates. The mg_block silence at
+  1.5 s was a difference in time course, not a lasting loss of output.
+  - With a single seed, this does not show that mg_block fires more at 4 s.
+  - It does show that the stage-1 output silence is not persistent.
+- **The hemisphere skew does not persist.** Newborns are 12 left / 6 right
+  under mg_block against 11 / 6 under legacy, so the stage-1 growth skew is
+  not confirmed at 4 s.
+- **The rate increase persists and is not absorbed.** At 4 s, L0 is still
+  +33 % and L1 is +30 % above legacy. The homeostat did not bring the hidden
+  rates back within 4 s.
 
 ### Checks B and C: closed loop not run; the gate is inert on both networks
 
@@ -284,3 +310,54 @@ study's default network), scripted protocol, 4000 ms, seeds 7, 11 and 13,
 - Healthy under both gates: no synchrony, no non-finite values, no saturation.
   Hidden activity is about 11 % higher under mg_block, as the PR measured
   (+10 to +13 %). The C. elegans closed loop (gait) was not run.
+
+## Verdict
+
+**FAIL.** Check A fails pre-registered criteria 1, 2 and 4. Criterion 2 is
+the robust one: hidden rates rise 16-33 %, outside legacy's seed range, and
+are not absorbed within 4 s. B and C were not run in closed loop. By the
+verdict rule, the release that contains #105 should not be rolled out to the
+shared brain as it stands.
+
+| check | verdict |
+|---|---|
+| A. shared brain | **FAIL** (1 FAIL, 2 FAIL, 3 PASS, 4 FAIL) |
+| B. NAO closed loop | not run; the gate is inert on its network |
+| C. VX-001 closed loop | not run; the gate is inert on its networks |
+| D. C. elegans depth probe | healthy, hidden +10.8 % (not a gate) |
+
+How robust each failure is:
+- **Criterion 2 (L0 +31.7 %, L1 +16.4 %): robust.** It decides the verdict on
+  its own.
+  - The three mg_block seeds and the three legacy seeds do not overlap for
+    either layer.
+  - The exploratory 4 s pair shows the same: L0 +33 %, L1 +30 %.
+- **Criterion 4 (growth): not confirmed at 4 s.**
+  - At 1.5 s, 18 of 19 mg_block newborns were left against 10 of 19 under
+    legacy, and L1 got 4 in every mg_block seed against 2 in every legacy seed.
+  - In the 4 s pair the split was the same under both gates (12/6 against
+    11/6).
+  - Counts are small (1-18 per run).
+- **Criterion 1 (output silent where legacy fires): not persistent.**
+  - It rests on one seed. The output stage fires in rare volleys, and legacy
+    itself was silent in two of the three 0.3 s windows.
+  - At 1.5 s the output drive was negative in every mg_block run and positive
+    in every legacy run.
+  - In the exploratory 4 s pair it reversed: legacy silent, mg_block firing.
+  - The pre-registered result stands, but it should be read as a time-course
+    difference, not a lasting loss of output.
+
+What this does **not** show:
+- Closed-loop behaviour with the real NAO and Gail inputs. The probe drives the
+  32 sensory channels with uniform 20 Hz Bernoulli trains.
+- Whether the homeostat absorbs the change over minutes. These runs cover 1.5 s
+  (and 4 s for one exploratory pair, which shows no absorption yet).
+
+Options (the user's decision; none was tried here):
+- **Pin the legacy gate for the shared brain.** Deploy with
+  `aarnn_nmda_gate_model: legacy_input_sigmoid` set for the shared brain, in its
+  snapshot or the tenant config. #105 says that form is bit-exact with the old
+  filter, so the rest of the release can ship.
+- **Retune under mg_block, then recheck.** Layer 0 excitability and the
+  readout-layer drive are the quantities to bring back. The PR's own list
+  suggests `nmda_ratio`, `synaptic_gain` or [Mg2+].
