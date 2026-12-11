@@ -579,6 +579,21 @@ struct Cli {
     #[arg(long, value_parser = ["start", "stop", "reset", "repeat", "new"])]
     cluster_control_action: Option<String>,
 
+    /// Stream one node's live snapshot of a network into a NEW file, then
+    /// exit: `--fetch-network-snapshot <ADDR> <NETWORK> <OUT>`. ADDR is the
+    /// node's gRPC address (`host:port` or a URL). The file holds that node's
+    /// runner: its active layers are live, other layers are its replicas.
+    /// Frames go straight to disk (client memory stays at one 1 MiB frame),
+    /// the size and SHA-256 are checked against the transfer metadata, and
+    /// the file is renamed into place only when complete. OUT must not exist.
+    /// `<OUT>.meta.json` records the source, step and digest. The node copies
+    /// its runner under the read lock (stepping waits for the copy only) and
+    /// serialises it after releasing the lock; consistent-cut evidence is not
+    /// requested (`cut_epoch` 0). Uses --orchestrator-bearer-token or
+    /// NM_ORCHESTRATOR_BEARER_TOKEN when the node requires a token.
+    #[arg(long, num_args = 3, value_names = ["ADDR", "NETWORK", "OUT"])]
+    fetch_network_snapshot: Option<Vec<String>>,
+
     /// Submit a versioned, proposal-only placement command JSON file to the
     /// orchestrator and print the verified placement plan. Applying a plan
     /// remains an authorised management operation behind the phase gates.
@@ -2804,6 +2819,120 @@ fn runtime_workspace_required(args: &Cli) -> anyhow::Result<String> {
         .ok_or_else(|| anyhow::anyhow!("--runtime-workspace is required for this action"))
 }
 
+/// `--fetch-network-snapshot <ADDR> <NETWORK> <OUT>`: stream one node's live
+/// snapshot of a network to a new file (see the flag's documentation).
+fn handle_fetch_network_snapshot(args: &Cli) -> anyhow::Result<()> {
+    use crate::distributed::proto::{
+        NetworkSnapshotRequest, distributed_neuromorphic_client::DistributedNeuromorphicClient,
+    };
+
+    let [addr, network_id, out] = args
+        .fetch_network_snapshot
+        .as_deref()
+        .and_then(|values| <&[String; 3]>::try_from(values).ok())
+        .ok_or_else(|| anyhow::anyhow!("--fetch-network-snapshot takes ADDR NETWORK OUT"))?;
+    let addr = normalize_runtime_url(addr.trim());
+    let network_id = network_id.trim().to_owned();
+    anyhow::ensure!(!network_id.is_empty(), "the network id is empty");
+    let out = std::path::PathBuf::from(out);
+    // Never replace an existing file, a restore file included: a fetched
+    // snapshot is a separate copy for the owner to decide about.
+    anyhow::ensure!(
+        !out.exists(),
+        "{} already exists; choose a new file name",
+        out.display()
+    );
+    let meta_path = {
+        let mut name = out.as_os_str().to_owned();
+        name.push(".meta.json");
+        std::path::PathBuf::from(name)
+    };
+    anyhow::ensure!(
+        !meta_path.exists(),
+        "{} already exists; choose a new file name",
+        meta_path.display()
+    );
+    let bearer_token = args
+        .orchestrator_bearer_token
+        .clone()
+        .or_else(|| std::env::var("NM_ORCHESTRATOR_BEARER_TOKEN").ok())
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty())
+        .map(|value| {
+            value
+                .strip_prefix("Bearer ")
+                .or_else(|| value.strip_prefix("bearer "))
+                .unwrap_or(&value)
+                .to_owned()
+        });
+
+    let rt = tokio::runtime::Runtime::new()?;
+    rt.block_on(async move {
+        let endpoint = crate::management::grpc_client_endpoint(&addr)
+            .map_err(|error| anyhow::anyhow!(error))?
+            .connect_timeout(std::time::Duration::from_secs(10));
+        // The URL actually used (https:// when gRPC TLS is configured).
+        let addr = endpoint.uri().to_string();
+        let mut client = DistributedNeuromorphicClient::connect(endpoint)
+            .await
+            .with_context(|| format!("failed to connect to {addr}"))?
+            // Frames are at most 1 MiB; leave room for the metadata frame.
+            .max_decoding_message_size(64 * 1024 * 1024);
+        let mut request = tonic::Request::new(NetworkSnapshotRequest {
+            network_id: network_id.clone(),
+            cut_epoch: 0,
+        });
+        // A multi-GB network takes minutes to serialise and send.
+        request.set_timeout(std::time::Duration::from_secs(6 * 60 * 60));
+        if let Some(token) = bearer_token.as_deref() {
+            request.metadata_mut().insert(
+                "authorization",
+                format!("Bearer {token}")
+                    .parse()
+                    .map_err(|error| anyhow::anyhow!("invalid bearer token: {error}"))?,
+            );
+        }
+        let started = std::time::Instant::now();
+        let stream = client
+            .stream_network_snapshot(request)
+            .await
+            .with_context(|| format!("{addr} refused the snapshot of {network_id}"))?
+            .into_inner();
+        let metadata =
+            crate::snapshot_transfer::write_snapshot_stream_to_file(stream, &out, |_| false)
+                .await
+                .map_err(|error| anyhow::anyhow!(error))?
+                .ok_or_else(|| anyhow::anyhow!("the snapshot stream was skipped"))?;
+        let summary = serde_json::json!({
+            "network_id": metadata.network_id,
+            "source": addr,
+            "path": out.display().to_string(),
+            "bytes": metadata.snapshot_bytes,
+            "sha256": crate::snapshot_transfer::hex_digest(&metadata.snapshot_sha256),
+            "step": metadata.step,
+            "sim_time_ms": f64::from_bits(metadata.sim_time_ms_bits),
+            "fetched_at_unix_ms": std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|elapsed| elapsed.as_millis() as u64)
+                .unwrap_or(0),
+            "elapsed_s": started.elapsed().as_secs_f64(),
+            "note": "One node's runner: its active layers are live, other layers are its \
+                     replicas. The file keeps the node's layer_range; set it to null before \
+                     using the file as a single-runner restore source.",
+        });
+        let meta_temp = {
+            let mut name = meta_path.as_os_str().to_owned();
+            name.push(format!(".partial-{}", std::process::id()));
+            std::path::PathBuf::from(name)
+        };
+        std::fs::write(&meta_temp, serde_json::to_vec_pretty(&summary)?)
+            .with_context(|| format!("cannot write {}", meta_temp.display()))?;
+        std::fs::rename(&meta_temp, &meta_path)
+            .with_context(|| format!("cannot rename to {}", meta_path.display()))?;
+        print_json_pretty(&summary)
+    })
+}
+
 fn print_json_pretty<T: serde::Serialize>(value: &T) -> anyhow::Result<()> {
     println!("{}", serde_json::to_string_pretty(value)?);
     Ok(())
@@ -3292,6 +3421,10 @@ fn main() -> anyhow::Result<()> {
 
     if args.cluster_control_network.is_some() || args.cluster_control_action.is_some() {
         return handle_cluster_control(&args);
+    }
+
+    if args.fetch_network_snapshot.is_some() {
+        return handle_fetch_network_snapshot(&args);
     }
 
     if args.placement_command_json.is_some() {
