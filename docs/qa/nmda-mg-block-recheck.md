@@ -139,6 +139,71 @@ seeds) and before any mg_block run. The pass criteria do not change.
   1 s, synaptic budgets on). 1.5 s is about 1.5 homeostat time constants, so
   the rates are partly, not fully, settled.
 
+### Amendment 2 (11 Dec, 01:05 UTC, after stage-1 seeds 1 and 2)
+
+Stage 2 (`sparse_a`) is dropped. In its place, one exploratory pair (not part
+of the verdict): `uniform`, seed 1, both arms, 4 s simulated (warm-up 3200 +
+measured 800 steps). Reason: after two seeds the output stage was silent in
+both mg_block runs, so the deploy question became whether the homeostat
+restores it given more time, which a second 1.5 s pattern cannot answer. The
+verdict uses stage 1 only, with the criteria above unchanged.
+
 ---
 
 ## Results
+
+### Checks B and C: closed loop not run; the gate is inert on both networks
+
+**The closed-loop protocols were not run.**
+- One NAO closed-loop run (`nao_learn_closedloop.py`, 800 s) took 3114 s of
+  wall time on 23 Nov (`cl6_learn`). A VX-001 run (400 s of care plus 12
+  releases of 36 s) is of the same order.
+- 4 seeds x 2 arms of each is 16 runs, about 14 h on one machine, one at a
+  time. qc00 went down and qc04 was withdrawn, and check A had priority.
+- Verdict wording for B and C is therefore "not run". The measurement below
+  shows why they cannot differ, but it does not replace the closed loop.
+
+**What was measured instead: is the gate able to act on these networks at
+all?** The output-silence probe ran each network open loop under both gates:
+5 input patterns, seed 1, 1000 warm-up + 4000 measured steps.
+
+| network (closed-loop use) | hidden / output cells | cells of an NMDA-carrying type | legacy vs mg_block, all 5 patterns |
+|---|---|---|---|
+| `network_nao_teach_1.json` (check B, `cl6_learn`) | 72 / 40 | none (only the 250 sensory cells, type `Sensory:tonic`, nmda_ratio 0.25) | every reported field bit-identical |
+| `network_d1_mod.json` (check C, neuromodulated) | 143 / 48 | none (428 sensory cells only) | bit-identical |
+| `network_d1_nonmod.json` (check C, control) | 143 / 48 | none (428 sensory cells only) | bit-identical |
+| `network_gnatc.json` (check C, GNAT candidate C) | 139 / 48 | none (428 sensory cells only) | bit-identical |
+
+- "Bit-identical" covers the per-cell output rates, the hidden-layer input
+  current (nonzero and different between patterns), the output current and
+  potential, the weights' row sums and the threshold state.
+- Every hidden and output cell type in these networks has `nmda_ratio` 0. The
+  only types with an NMDA share are `Sensory:tonic` (sensory channels, which
+  receive no synaptic input) and, in the fly networks, `Growth:newborn`
+  (growth is off in all of them). So neither gate has an NMDA current to act
+  on, in open or in closed loop.
+- This matches the PR's own open-loop result for the designed circuits
+  (identical spike counts).
+- Consequence: run for run, the closed loop under mg_block should reproduce
+  legacy exactly. The closed-loop criteria of B and C are expected to pass
+  trivially, but this was not run.
+
+### Check D: C. elegans depth probe (open loop)
+
+`examples/celegans_depth_probe`, `network_celegans_frozen.json` (the depth
+study's default network), scripted protocol, 4000 ms, seeds 7, 11 and 13,
+`--set aarnn_nmda_gate_model=...` per arm.
+
+| depth | gate | hidden mean (Hz) | output mean (Hz) | silent / saturated hidden | synchronous frames | non-finite | V range (mV) |
+|---|---|---|---|---|---|---|---|
+| 5 | legacy (s 0.02) | 4.99 | 14.54 | 0.007 / 0 | 0 | 0 | -185.0 to 29.98 |
+| 5 | mg_block | 5.53 (+10.8 %) | 14.45 (-0.7 %) | 0.007 / 0 | 0 | 0 | -185.0 to 29.98 |
+| 3 | legacy | 4.99 | 14.54 | 0.007 / 0 | 0 | 0 | -185.0 to 29.98 |
+| 3 | mg_block | 5.53 (+10.8 %) | 14.45 (-0.7 %) | 0.007 / 0 | 0 | 0 | -185.0 to 29.98 |
+
+- The three seeds gave identical numbers: the scripted protocol is
+  deterministic, so the seed changes nothing here.
+- Depth 3 gave the same numbers as depth 5 for this frozen network.
+- Healthy under both gates: no synchrony, no non-finite values, no saturation.
+  Hidden activity is about 11 % higher under mg_block, as the PR measured
+  (+10 to +13 %). The C. elegans closed loop (gait) was not run.
