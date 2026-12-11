@@ -71,6 +71,48 @@ pub fn chunks(command: Arc<NetworkCommand>) -> impl Iterator<Item = LoadPayloadC
     })
 }
 
+/// Streams a payload file in bounded frames (blocking: run it on a blocking
+/// thread). The file must still have `expected_bytes`; frames stop quietly
+/// when the receiver goes away.
+pub fn stream_file_chunks(
+    path: &std::path::Path,
+    expected_bytes: u64,
+    sender: &tokio::sync::mpsc::Sender<Result<LoadPayloadChunk, Status>>,
+) -> Result<(), String> {
+    use std::io::Read;
+    let mut file = std::fs::File::open(path)
+        .map_err(|error| format!("cannot open {}: {error}", path.display()))?;
+    let len = file
+        .metadata()
+        .map_err(|error| format!("cannot stat {}: {error}", path.display()))?
+        .len();
+    if len != expected_bytes {
+        return Err(format!(
+            "{} has {len} bytes, not the {expected_bytes} recorded",
+            path.display()
+        ));
+    }
+    let frames = len.div_ceil(LOAD_PAYLOAD_CHUNK_BYTES as u64).max(1);
+    let mut offset = 0u64;
+    for frame in 0..frames {
+        let size = (len - offset).min(LOAD_PAYLOAD_CHUNK_BYTES as u64) as usize;
+        let mut payload = vec![0u8; size];
+        file.read_exact(&mut payload)
+            .map_err(|error| format!("cannot read {}: {error}", path.display()))?;
+        let chunk = LoadPayloadChunk {
+            offset,
+            total_bytes: len,
+            payload,
+            final_chunk: frame + 1 == frames,
+        };
+        offset += size as u64;
+        if sender.blocking_send(Ok(chunk)).is_err() {
+            return Ok(());
+        }
+    }
+    Ok(())
+}
+
 /// Reassembles a streamed payload, checking that the frames are contiguous,
 /// agree on the total, and end with a final frame of exactly
 /// `expected_bytes`.

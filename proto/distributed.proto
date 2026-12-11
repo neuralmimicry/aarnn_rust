@@ -166,6 +166,10 @@ message NetworkSnapshotRequest {
   // Non-zero values request a marker-captured snapshot for this asynchronous
   // consistent-cut epoch. Zero preserves the legacy single-node projection.
   uint64 cut_epoch = 2;
+  // Serialise the snapshot without indentation (several times smaller than
+  // the pretty form; central owner backups ask for it). Additive: an
+  // older node ignores it and sends the pretty form, which decodes the same.
+  bool compact_json = 3;
 }
 
 message NetworkSnapshotResponse {
@@ -459,6 +463,13 @@ message NetworkPeerList {
   // an older orchestrator keeps its warm copy without refreshing it.
   // Field 3 is reserved for routed spike delivery (peer_layers, PR #127).
   map<uint32, string> layer_owners = 4;
+  // The orchestrator refreshes this network's warm copies from the central
+  // owner backups (D7) with LoadNetwork commands; a worker then does not ask
+  // the owner for exports of its own. Older workers ignore it.
+  bool copies_refresh_from_backups = 5;
+  // Age of the oldest per-layer restore point in the central owner backups
+  // (0 when the network has none or backups are off).
+  uint64 backup_worst_age_ms = 6;
 }
 
 message NetworkCommand {
@@ -754,6 +765,11 @@ message NetworkStatus {
   // render the area -> layer -> sub-shard hierarchy and use distribution as
   // the compatibility projection for older consumers.
   repeated HierarchicalPlacementShard hierarchical_shards = 19;
+  // Central owner backups (D7): age of the oldest per-layer restore point
+  // (0 when the network has none or backups are off), and whether it is
+  // older than the staleness bound or some execution layer has none.
+  uint64 backup_worst_age_ms = 20;
+  bool backup_stale = 21;
 }
 
 message LayerRange {

@@ -258,10 +258,27 @@ pub async fn collect_snapshot_stream(
 /// frame; returning `true` stops before anything is written (`Ok(None)`). An
 /// existing `path` is replaced only by the final rename, never partially.
 pub async fn write_snapshot_stream_to_file<S>(
-    mut stream: S,
+    stream: S,
     path: &std::path::Path,
     skip: impl FnOnce(&NetworkSnapshotTransferMetadata) -> bool,
 ) -> Result<Option<NetworkSnapshotTransferMetadata>, String>
+where
+    S: tokio_stream::Stream<Item = Result<NetworkSnapshotChunk, Status>> + Unpin,
+{
+    Ok(write_snapshot_stream_to_file_seeded(stream, path, skip)
+        .await?
+        .map(|(metadata, _)| metadata))
+}
+
+/// [`write_snapshot_stream_to_file`], also returning the load-command
+/// fingerprint seed of the written bytes
+/// ([`crate::central_backup::LoadSeed`]), computed on the way so a central
+/// backup never rereads its file to describe it.
+pub async fn write_snapshot_stream_to_file_seeded<S>(
+    mut stream: S,
+    path: &std::path::Path,
+    skip: impl FnOnce(&NetworkSnapshotTransferMetadata) -> bool,
+) -> Result<Option<(NetworkSnapshotTransferMetadata, u64)>, String>
 where
     S: tokio_stream::Stream<Item = Result<NetworkSnapshotChunk, Status>> + Unpin,
 {
@@ -305,6 +322,7 @@ where
             .await
             .map_err(|error| format!("cannot create {}: {error}", temp.display()))?;
         let mut hasher = Sha256::new();
+        let mut seed = crate::central_backup::LoadSeed::new(metadata.snapshot_bytes);
         let mut written = 0u64;
         let mut expected_sequence = 0u64;
         let mut chunk = first;
@@ -329,6 +347,7 @@ where
                     ));
                 }
                 hasher.update(&chunk.payload);
+                seed.update(&chunk.payload);
                 file.write_all(&chunk.payload)
                     .await
                     .map_err(|error| format!("cannot write {}: {error}", temp.display()))?;
@@ -358,14 +377,16 @@ where
         if let Ok(directory) = tokio::fs::File::open(parent).await {
             let _ = directory.sync_all().await;
         }
-        Ok(())
+        Ok(seed.finish())
     }
     .await;
-    if let Err(error) = result {
-        let _ = tokio::fs::remove_file(&temp).await;
-        return Err(error);
+    match result {
+        Ok(seed) => Ok(Some((metadata, seed))),
+        Err(error) => {
+            let _ = tokio::fs::remove_file(&temp).await;
+            Err(error)
+        }
     }
-    Ok(Some(metadata))
 }
 
 async fn next_frame<S>(stream: &mut S) -> Result<NetworkSnapshotChunk, String>

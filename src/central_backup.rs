@@ -1,0 +1,1772 @@
+// SPDX-FileCopyrightText: masterkiga
+// SPDX-License-Identifier: MIT
+//
+// Licensed under the MIT License. See LICENSE in the project root.
+//! Central backup of the owners' state (D7 phase 1).
+//!
+//! The orchestrator streams every active owner's live snapshot of every
+//! running network into a store directory (`NM_OWNER_BACKUP_DIR`, one
+//! directory per network) and records it in that network's catalog. An entry
+//! is authoritative for the execution layers its source actively ran when it
+//! was taken. For each layer, the newest valid entry that names it is the
+//! layer's restore point.
+//!
+//! Entries are addressed by network, sequence number and layers, never by
+//! node: the source node is provenance only. A layer therefore restores onto
+//! whatever node the placement chooses at the time (D9), and a saved group of
+//! layers can be split across several nodes, each loading the same entry with
+//! its own runner range.
+//!
+//! The catalog is small (one record per file) and is replaced atomically.
+//! Snapshot files are written by the transfer to a temporary name and renamed
+//! into place only after their size and SHA-256 match the transfer metadata.
+
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+/// Catalog file name inside a network's backup directory.
+pub const CATALOG_FILE: &str = "catalog.json";
+/// Issued load sources inside a network's backup directory.
+pub const LOAD_SOURCES_FILE: &str = "load-sources.json";
+/// Current catalog format.
+pub const CATALOG_VERSION: u32 = 1;
+/// Generations kept per distinct layer group (besides every restore point).
+pub const DEFAULT_GENERATIONS: usize = 2;
+
+/// One backup file: the live snapshot of one owner's runner.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct BackupEntry {
+    /// Monotonic per network; a larger sequence is newer.
+    pub seq: u64,
+    /// File name inside the network's backup directory.
+    pub file: String,
+    /// Execution layers the source actively owned: authoritative here. The
+    /// file also holds the source's replicas of other layers, which are not.
+    pub layers: Vec<u32>,
+    /// Simulation step and time of the captured runner.
+    pub step: u64,
+    pub sim_time_ms: f64,
+    /// Wall clock when the file was complete (ms since the Unix epoch).
+    pub written_at_ms: u64,
+    /// Last time the owner was found still at `step` (a paused network):
+    /// the file is still its current state, so it does not age.
+    #[serde(default)]
+    pub confirmed_at_ms: u64,
+    pub bytes: u64,
+    /// SHA-256 of the file, lower-case hex.
+    pub sha256: String,
+    /// Load-command fingerprint seed of the file's bytes (the payload part
+    /// of `network_load_command_fingerprint`), so a placement pass never
+    /// rereads the file to fingerprint a load command carrying it.
+    pub load_seed: u64,
+    /// Node the snapshot came from (provenance only).
+    pub source_node: String,
+    /// Set when the file was found missing or corrupt; never selected again.
+    #[serde(default)]
+    pub invalid: bool,
+}
+
+/// All backups of one network.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct BackupCatalog {
+    pub version: u32,
+    pub network_id: String,
+    pub next_seq: u64,
+    pub entries: Vec<BackupEntry>,
+    /// When an operator last replaced the network's payload (a snapshot
+    /// import, `New`, or a configuration update): backups written before it
+    /// are no restore points, and loads issued before it are reissued.
+    #[serde(default)]
+    pub replaced_at_ms: u64,
+}
+
+impl BackupCatalog {
+    pub fn new(network_id: &str) -> Self {
+        Self {
+            version: CATALOG_VERSION,
+            network_id: network_id.to_owned(),
+            next_seq: 1,
+            entries: Vec::new(),
+            replaced_at_ms: 0,
+        }
+    }
+
+    /// Entries that can be restored: intact, and newer than the last
+    /// operator replacement of the network.
+    fn valid(&self) -> impl Iterator<Item = &BackupEntry> {
+        self.entries
+            .iter()
+            .filter(|entry| !entry.invalid && entry.written_at_ms > self.replaced_at_ms)
+    }
+
+    /// Whether a load issued at `issued_at_ms` predates the last operator
+    /// replacement of the network.
+    pub fn superseded(&self, issued_at_ms: u64) -> bool {
+        issued_at_ms < self.replaced_at_ms
+    }
+
+    pub fn entry(&self, seq: u64) -> Option<&BackupEntry> {
+        self.entries.iter().find(|entry| entry.seq == seq)
+    }
+
+    /// The restore point of `layer`: the newest valid entry naming it.
+    pub fn latest_for_layer(&self, layer: u32) -> Option<&BackupEntry> {
+        self.valid()
+            .filter(|entry| entry.layers.contains(&layer))
+            .max_by_key(|entry| entry.seq)
+    }
+
+    /// Whether `entry` is the restore point of `layer`.
+    pub fn is_restore_point(&self, entry: &BackupEntry, layer: u32) -> bool {
+        self.latest_for_layer(layer)
+            .is_some_and(|latest| latest.seq == entry.seq)
+    }
+
+    /// The entry that is the restore point of every layer in `layers`
+    /// (`None` for an empty set, or when their restore points differ).
+    pub fn restore_point_for(&self, layers: &[u32]) -> Option<&BackupEntry> {
+        let first = *layers.first()?;
+        let entry = self.latest_for_layer(first)?;
+        layers
+            .iter()
+            .all(|layer| self.is_restore_point(entry, *layer))
+            .then_some(entry)
+    }
+
+    /// For a set of layers whose restore points differ: the entry that is the
+    /// restore point of most of them (ties go to the newer entry), and the
+    /// layers it holds only as a replica.
+    pub fn best_partial_restore_point(&self, layers: &[u32]) -> Option<(&BackupEntry, Vec<u32>)> {
+        let mut best: Option<(&BackupEntry, usize)> = None;
+        for layer in layers {
+            let Some(entry) = self.latest_for_layer(*layer) else {
+                continue;
+            };
+            let covered = layers
+                .iter()
+                .filter(|other| self.is_restore_point(entry, **other))
+                .count();
+            if best.is_none_or(|(current, count)| {
+                covered > count || (covered == count && entry.seq > current.seq)
+            }) {
+                best = Some((entry, covered));
+            }
+        }
+        let (entry, _) = best?;
+        let replicas = layers
+            .iter()
+            .copied()
+            .filter(|layer| !self.is_restore_point(entry, *layer))
+            .collect();
+        Some((entry, replicas))
+    }
+
+    /// The entry to hold as a network's whole-network payload after an
+    /// orchestrator restart: the restore point of most layers, newest first.
+    pub fn primary(&self, num_layers: u32) -> Option<&BackupEntry> {
+        let layers = (0..num_layers.max(1)).collect::<Vec<_>>();
+        self.best_partial_restore_point(&layers)
+            .map(|(entry, _)| entry)
+            .or_else(|| self.valid().max_by_key(|entry| entry.seq))
+    }
+
+    /// Age of the oldest restore point over execution layers
+    /// `0..num_layers`, and the layers that have none.
+    pub fn worst_age_ms(&self, num_layers: u32, now_ms: u64) -> (Option<u64>, Vec<u32>) {
+        let mut worst = None::<u64>;
+        let mut missing = Vec::new();
+        for layer in 0..num_layers.max(1) {
+            match self.latest_for_layer(layer) {
+                Some(entry) => {
+                    let age = now_ms.saturating_sub(entry.written_at_ms.max(entry.confirmed_at_ms));
+                    worst = Some(worst.map_or(age, |current| current.max(age)));
+                }
+                None => missing.push(layer),
+            }
+        }
+        (worst, missing)
+    }
+
+    /// Reserve the next sequence number and the file name for a backup of
+    /// `layers`.
+    pub fn reserve(&mut self, layers: &[u32]) -> (u64, String) {
+        let seq = self.next_seq.max(1);
+        self.next_seq = seq + 1;
+        (seq, backup_file_name(seq, layers))
+    }
+
+    /// Record a complete backup.
+    pub fn record(&mut self, entry: BackupEntry) {
+        self.next_seq = self.next_seq.max(entry.seq + 1);
+        self.entries.retain(|existing| existing.seq != entry.seq);
+        self.entries.push(entry);
+        self.entries.sort_by_key(|entry| entry.seq);
+    }
+
+    /// The owner is still at the entry's step: its file is current.
+    pub fn confirm(&mut self, seq: u64, now_ms: u64) {
+        if let Some(entry) = self.entries.iter_mut().find(|entry| entry.seq == seq) {
+            entry.confirmed_at_ms = entry.confirmed_at_ms.max(now_ms);
+        }
+    }
+
+    /// Mark an entry unusable; returns whether it was valid before.
+    pub fn invalidate(&mut self, seq: u64) -> bool {
+        match self.entries.iter_mut().find(|entry| entry.seq == seq) {
+            Some(entry) if !entry.invalid => {
+                entry.invalid = true;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Drop entries that are no longer needed and return them (their files
+    /// can be deleted). Kept: every restore point, the newest `generations`
+    /// valid entries of each distinct layer group, and `pinned` entries
+    /// (files an in-flight load still streams).
+    pub fn prune(&mut self, generations: usize, pinned: &HashSet<u64>) -> Vec<BackupEntry> {
+        let mut keep = pinned.clone();
+        let mut layers = BTreeSet::new();
+        for entry in &self.entries {
+            layers.extend(entry.layers.iter().copied());
+        }
+        for layer in layers {
+            if let Some(entry) = self.latest_for_layer(layer) {
+                keep.insert(entry.seq);
+            }
+        }
+        let mut by_group = BTreeMap::<Vec<u32>, Vec<u64>>::new();
+        // Backups from before an operator replacement keep their
+        // generations until newer ones replace them (a mistaken replacement
+        // can still be undone by hand).
+        for entry in self.entries.iter().filter(|entry| !entry.invalid) {
+            let mut group = entry.layers.clone();
+            group.sort_unstable();
+            by_group.entry(group).or_default().push(entry.seq);
+        }
+        for seqs in by_group.values_mut() {
+            seqs.sort_unstable_by(|a, b| b.cmp(a));
+            keep.extend(seqs.iter().take(generations.max(1)).copied());
+        }
+        let (kept, dropped): (Vec<_>, Vec<_>) = std::mem::take(&mut self.entries)
+            .into_iter()
+            .partition(|entry| keep.contains(&entry.seq));
+        self.entries = kept;
+        dropped
+    }
+}
+
+/// `b00000012-l0-1.snapshot.json`: sequence and authoritative layers.
+pub fn backup_file_name(seq: u64, layers: &[u32]) -> String {
+    let mut sorted = layers.to_vec();
+    sorted.sort_unstable();
+    let layers = sorted
+        .iter()
+        .map(u32::to_string)
+        .collect::<Vec<_>>()
+        .join("-");
+    format!("b{seq:08}-l{layers}.snapshot.json")
+}
+
+/// A network id as a directory name.
+pub fn safe_name(network_id: &str) -> String {
+    network_id
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect()
+}
+
+pub fn network_dir(root: &Path, network_id: &str) -> PathBuf {
+    root.join(safe_name(network_id))
+}
+
+pub fn entry_path(root: &Path, network_id: &str, entry: &BackupEntry) -> PathBuf {
+    network_dir(root, network_id).join(&entry.file)
+}
+
+/// Write `bytes` to `path` through a temporary file in the same directory,
+/// flushed and renamed into place, then flush the directory.
+pub fn atomic_write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(parent)?;
+    let name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let temp = parent.join(format!(
+        ".{name}.partial-{}-{}",
+        std::process::id(),
+        fastrand::u32(..)
+    ));
+    let result = (|| {
+        let mut file = std::fs::File::create(&temp)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(&temp, path)?;
+        if let Ok(directory) = std::fs::File::open(parent) {
+            let _ = directory.sync_all();
+        }
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&temp);
+    }
+    result
+}
+
+/// Read a network's catalog (`Ok(None)` when it has none yet).
+pub fn load_catalog(root: &Path, network_id: &str) -> Result<Option<BackupCatalog>, String> {
+    let path = network_dir(root, network_id).join(CATALOG_FILE);
+    let bytes = match std::fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(format!("cannot read {}: {error}", path.display())),
+    };
+    let catalog: BackupCatalog = serde_json::from_slice(&bytes)
+        .map_err(|error| format!("cannot parse {}: {error}", path.display()))?;
+    if catalog.network_id != network_id {
+        return Err(format!(
+            "{} belongs to network {}, not {network_id}",
+            path.display(),
+            catalog.network_id
+        ));
+    }
+    Ok(Some(catalog))
+}
+
+pub fn save_catalog(root: &Path, catalog: &BackupCatalog) -> Result<(), String> {
+    let path = network_dir(root, &catalog.network_id).join(CATALOG_FILE);
+    let bytes = serde_json::to_vec_pretty(catalog).map_err(|error| error.to_string())?;
+    atomic_write(&path, &bytes).map_err(|error| format!("cannot write {}: {error}", path.display()))
+}
+
+/// Every catalog under `root` (unreadable ones are reported, not fatal).
+pub fn load_catalogs(root: &Path) -> (Vec<BackupCatalog>, Vec<String>) {
+    let mut catalogs = Vec::new();
+    let mut errors = Vec::new();
+    let Ok(directories) = std::fs::read_dir(root) else {
+        return (catalogs, errors);
+    };
+    for directory in directories.flatten() {
+        let path = directory.path().join(CATALOG_FILE);
+        let Ok(bytes) = std::fs::read(&path) else {
+            continue;
+        };
+        match serde_json::from_slice::<BackupCatalog>(&bytes) {
+            Ok(catalog) => catalogs.push(catalog),
+            Err(error) => errors.push(format!("cannot parse {}: {error}", path.display())),
+        }
+    }
+    catalogs.sort_by(|a, b| a.network_id.cmp(&b.network_id));
+    (catalogs, errors)
+}
+
+/// The load the orchestrator issued to one worker: what it carries and how
+/// the worker's reported fingerprint is recognised. Persisted so a restarted
+/// orchestrator does not reload healthy workers.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct LoadSourceRecord {
+    pub hosted: Vec<u32>,
+    pub redundant: Vec<u32>,
+    pub desired_aarnn_depth: u32,
+    pub neuron_model: String,
+    pub learning_rule: String,
+    /// Fingerprint seed of the payload bytes.
+    pub seed: u64,
+    /// Fingerprint of the complete load command.
+    pub fingerprint: u64,
+    /// Backup entry the payload came from; `None` for the held payload.
+    pub backup_seq: Option<u64>,
+    pub issued_at_ms: u64,
+}
+
+impl LoadSourceRecord {
+    pub fn describes(
+        &self,
+        hosted: &[u32],
+        redundant: &[u32],
+        desired_aarnn_depth: u32,
+        neuron_model: &str,
+        learning_rule: &str,
+    ) -> bool {
+        self.hosted == hosted
+            && self.redundant == redundant
+            && self.desired_aarnn_depth == desired_aarnn_depth
+            && self.neuron_model == neuron_model
+            && self.learning_rule == learning_rule
+    }
+}
+
+pub fn load_load_sources(root: &Path, network_id: &str) -> BTreeMap<String, LoadSourceRecord> {
+    let path = network_dir(root, network_id).join(LOAD_SOURCES_FILE);
+    std::fs::read(&path)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or_default()
+}
+
+pub fn save_load_sources(
+    root: &Path,
+    network_id: &str,
+    records: &BTreeMap<String, LoadSourceRecord>,
+) -> Result<(), String> {
+    let path = network_dir(root, network_id).join(LOAD_SOURCES_FILE);
+    let bytes = serde_json::to_vec_pretty(records).map_err(|error| error.to_string())?;
+    atomic_write(&path, &bytes).map_err(|error| format!("cannot write {}: {error}", path.display()))
+}
+
+/// Streaming form of the payload part of the load-command fingerprint
+/// (FNV-1a over the length prefix, then the bytes).
+#[derive(Clone, Copy, Debug)]
+pub struct LoadSeed {
+    state: u64,
+}
+
+impl LoadSeed {
+    pub fn new(len: u64) -> Self {
+        let mut seed = Self {
+            state: 0xcbf2_9ce4_8422_2325,
+        };
+        seed.update(&len.to_le_bytes());
+        seed
+    }
+
+    pub fn update(&mut self, bytes: &[u8]) {
+        for byte in bytes {
+            self.state ^= u64::from(*byte);
+            self.state = self.state.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    }
+
+    pub fn finish(self) -> u64 {
+        self.state
+    }
+}
+
+/// Size, SHA-256 and load seed of a file, read once in bounded chunks.
+pub fn digest_file(path: &Path) -> Result<(u64, String, u64), String> {
+    let mut file = std::fs::File::open(path)
+        .map_err(|error| format!("cannot open {}: {error}", path.display()))?;
+    let len = file
+        .metadata()
+        .map_err(|error| format!("cannot stat {}: {error}", path.display()))?
+        .len();
+    let mut seed = LoadSeed::new(len);
+    let mut hasher = Sha256::new();
+    let mut buffer = vec![0u8; 1024 * 1024];
+    let mut read_total = 0u64;
+    loop {
+        let read = file
+            .read(&mut buffer)
+            .map_err(|error| format!("cannot read {}: {error}", path.display()))?;
+        if read == 0 {
+            break;
+        }
+        seed.update(&buffer[..read]);
+        hasher.update(&buffer[..read]);
+        read_total += read as u64;
+    }
+    if read_total != len {
+        return Err(format!("{} changed while it was read", path.display()));
+    }
+    Ok((
+        len,
+        crate::snapshot_transfer::hex_digest(&hasher.finalize()),
+        seed.finish(),
+    ))
+}
+
+/// Check an entry's file against its recorded size and SHA-256.
+pub fn verify_entry(root: &Path, network_id: &str, entry: &BackupEntry) -> Result<(), String> {
+    let path = entry_path(root, network_id, entry);
+    let (len, sha256, _) = digest_file(&path)?;
+    if len != entry.bytes || sha256 != entry.sha256 {
+        return Err(format!(
+            "{} does not match its catalog entry ({len} of {} bytes, SHA-256 {})",
+            path.display(),
+            entry.bytes,
+            if sha256 == entry.sha256 {
+                "equal"
+            } else {
+                "different"
+            }
+        ));
+    }
+    Ok(())
+}
+
+/// Register an existing snapshot file (for example one fetched with
+/// `--fetch-network-snapshot` from an owner) as a backup authoritative for
+/// `layers`: the file is copied into the network's directory under its
+/// sequence name, digested on the way, and recorded in the catalog.
+pub fn register_file(
+    root: &Path,
+    network_id: &str,
+    source: &Path,
+    layers: &[u32],
+    source_node: &str,
+    now_ms: u64,
+) -> Result<BackupEntry, String> {
+    if layers.is_empty() {
+        return Err("a backup must be authoritative for at least one layer".to_owned());
+    }
+    let metadata = crate::runner::decode_snapshot_metadata_from_path(source)
+        .map_err(|error| format!("{} is not a network snapshot: {error}", source.display()))?;
+    let mut catalog =
+        load_catalog(root, network_id)?.unwrap_or_else(|| BackupCatalog::new(network_id));
+    let (seq, file) = catalog.reserve(layers);
+    let target = network_dir(root, network_id).join(&file);
+    std::fs::create_dir_all(network_dir(root, network_id))
+        .map_err(|error| format!("cannot create the backup directory: {error}"))?;
+    let temp = target.with_extension(format!("partial-{}", std::process::id()));
+    let copy = (|| -> Result<(), String> {
+        let mut input = std::fs::File::open(source)
+            .map_err(|error| format!("cannot open {}: {error}", source.display()))?;
+        let mut output = std::fs::File::create(&temp)
+            .map_err(|error| format!("cannot create {}: {error}", temp.display()))?;
+        std::io::copy(&mut input, &mut output)
+            .map_err(|error| format!("cannot copy {}: {error}", source.display()))?;
+        output
+            .sync_all()
+            .map_err(|error| format!("cannot flush {}: {error}", temp.display()))?;
+        Ok(())
+    })();
+    if let Err(error) = copy {
+        let _ = std::fs::remove_file(&temp);
+        return Err(error);
+    }
+    let digest = digest_file(&temp);
+    let (bytes, sha256, load_seed) = match digest {
+        Ok(digest) => digest,
+        Err(error) => {
+            let _ = std::fs::remove_file(&temp);
+            return Err(error);
+        }
+    };
+    std::fs::rename(&temp, &target)
+        .map_err(|error| format!("cannot rename to {}: {error}", target.display()))?;
+    let mut sorted = layers.to_vec();
+    sorted.sort_unstable();
+    sorted.dedup();
+    let entry = BackupEntry {
+        seq,
+        file,
+        layers: sorted,
+        step: metadata.t as u64,
+        sim_time_ms: metadata.t_ms,
+        written_at_ms: now_ms,
+        confirmed_at_ms: 0,
+        bytes,
+        sha256,
+        load_seed,
+        source_node: source_node.to_owned(),
+        invalid: false,
+    };
+    catalog.record(entry.clone());
+    save_catalog(root, &catalog)?;
+    Ok(entry)
+}
+
+/// Settings of the central owner backups, from the environment.
+#[derive(Clone, Debug, PartialEq)]
+pub struct OwnerBackupConfig {
+    /// `NM_OWNER_BACKUP_DIR`: the store. Setting it is the one switch that
+    /// turns backups, restores and copy refreshes from backups on.
+    pub root: PathBuf,
+    /// `NM_OWNER_BACKUP_SECS` (default 900, at least 60): wall time between
+    /// two backups of one owner's layers.
+    pub interval: std::time::Duration,
+    /// `NM_OWNER_BACKUP_STALE_SECS` (default three intervals): age of the
+    /// oldest per-layer restore point that raises the stale alert.
+    pub stale_after: std::time::Duration,
+    /// `NM_OWNER_BACKUP_COPY_REFRESH_SECS` (default 1800, 0 = never): how
+    /// long a warm copy keeps its state before the orchestrator reloads it
+    /// from a newer owner backup.
+    pub copy_refresh: Option<std::time::Duration>,
+    /// `NM_OWNER_BACKUP_GENERATIONS` (default 2): backups kept per layer
+    /// group besides every restore point and every file a load still uses.
+    pub generations: usize,
+    /// `NM_OWNER_BACKUP_RESTORE` (default on): load restarted owners, newly
+    /// placed layers and a restarted orchestrator from the backups. Off
+    /// keeps taking backups but loads from the held payload as before.
+    pub restore: bool,
+}
+
+pub const DEFAULT_INTERVAL_SECS: u64 = 900;
+pub const MIN_INTERVAL_SECS: u64 = 60;
+pub const DEFAULT_COPY_REFRESH_SECS: u64 = 1800;
+
+fn env_u64(name: &str) -> Option<u64> {
+    std::env::var(name)
+        .ok()
+        .and_then(|value| value.trim().parse::<u64>().ok())
+}
+
+impl OwnerBackupConfig {
+    pub fn from_env() -> Option<Self> {
+        let root = std::env::var("NM_OWNER_BACKUP_DIR")
+            .ok()
+            .map(|dir| dir.trim().to_owned())
+            .filter(|dir| !dir.is_empty())
+            .map(PathBuf::from)?;
+        let interval = env_u64("NM_OWNER_BACKUP_SECS")
+            .unwrap_or(DEFAULT_INTERVAL_SECS)
+            .max(MIN_INTERVAL_SECS);
+        let stale_after = env_u64("NM_OWNER_BACKUP_STALE_SECS")
+            .filter(|secs| *secs > 0)
+            .unwrap_or(interval * 3)
+            .max(interval);
+        let copy_refresh =
+            env_u64("NM_OWNER_BACKUP_COPY_REFRESH_SECS").unwrap_or(DEFAULT_COPY_REFRESH_SECS);
+        let restore = std::env::var("NM_OWNER_BACKUP_RESTORE").map_or(true, |value| {
+            !matches!(
+                value.trim().to_ascii_lowercase().as_str(),
+                "0" | "false" | "no" | "off"
+            )
+        });
+        Some(Self {
+            root,
+            interval: std::time::Duration::from_secs(interval),
+            stale_after: std::time::Duration::from_secs(stale_after),
+            copy_refresh: (copy_refresh > 0)
+                .then(|| std::time::Duration::from_secs(copy_refresh.max(MIN_INTERVAL_SECS))),
+            generations: env_u64("NM_OWNER_BACKUP_GENERATIONS")
+                .map_or(DEFAULT_GENERATIONS, |value| value.clamp(1, 64) as usize),
+            restore,
+        })
+    }
+
+    /// Defaults for `root` (tests and tools; unused by the binary's own
+    /// copy of this module).
+    #[allow(dead_code)]
+    pub fn with_root(root: PathBuf) -> Self {
+        Self {
+            root,
+            interval: std::time::Duration::from_secs(DEFAULT_INTERVAL_SECS),
+            stale_after: std::time::Duration::from_secs(DEFAULT_INTERVAL_SECS * 3),
+            copy_refresh: Some(std::time::Duration::from_secs(DEFAULT_COPY_REFRESH_SECS)),
+            generations: DEFAULT_GENERATIONS,
+            restore: true,
+        }
+    }
+}
+
+/// The orchestrator's view of the store: every network's catalog and the
+/// loads it issued, kept in memory and written back when they change.
+#[derive(Debug)]
+pub struct OwnerBackupStore {
+    pub config: OwnerBackupConfig,
+    pub catalogs: HashMap<String, BackupCatalog>,
+    pub load_sources: HashMap<String, BTreeMap<String, LoadSourceRecord>>,
+    /// Networks whose load-source records changed since they were written.
+    pub dirty_load_sources: BTreeSet<String>,
+    /// Networks with an active stale alert, and when it was last logged.
+    pub stale_alerts: HashMap<String, std::time::Instant>,
+    /// When the orchestrator first saw each network (grace before a network
+    /// without any backup counts as stale).
+    pub first_seen: HashMap<String, std::time::Instant>,
+    load_source_generation: u64,
+    /// Newest generation written per network (writes may finish out of
+    /// order; an older one never replaces a newer file).
+    load_sources_written: Arc<std::sync::Mutex<HashMap<String, u64>>>,
+}
+
+/// Load-source files to write, taken from the store under its lock.
+#[derive(Debug)]
+pub struct LoadSourceWrites {
+    root: PathBuf,
+    generation: u64,
+    files: Vec<(String, BTreeMap<String, LoadSourceRecord>)>,
+    written: Arc<std::sync::Mutex<HashMap<String, u64>>>,
+}
+
+impl LoadSourceWrites {
+    /// Write the files (blocking), skipping any a newer write already
+    /// replaced.
+    pub fn write(self) -> Vec<String> {
+        let mut errors = Vec::new();
+        let mut written = self
+            .written
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for (network_id, records) in self.files {
+            if written
+                .get(&network_id)
+                .is_some_and(|generation| *generation >= self.generation)
+            {
+                continue;
+            }
+            match save_load_sources(&self.root, &network_id, &records) {
+                Ok(()) => {
+                    written.insert(network_id, self.generation);
+                }
+                Err(error) => errors.push(error),
+            }
+        }
+        errors
+    }
+}
+
+impl OwnerBackupStore {
+    /// Read every catalog and load-source file under the store (blocking).
+    pub fn open(config: OwnerBackupConfig) -> (Self, Vec<String>) {
+        let (catalogs, errors) = load_catalogs(&config.root);
+        let mut load_sources = HashMap::new();
+        for catalog in &catalogs {
+            let records = load_load_sources(&config.root, &catalog.network_id);
+            if !records.is_empty() {
+                load_sources.insert(catalog.network_id.clone(), records);
+            }
+        }
+        (
+            Self {
+                catalogs: catalogs
+                    .into_iter()
+                    .map(|catalog| (catalog.network_id.clone(), catalog))
+                    .collect(),
+                load_sources,
+                config,
+                dirty_load_sources: BTreeSet::new(),
+                stale_alerts: HashMap::new(),
+                first_seen: HashMap::new(),
+                load_source_generation: 0,
+                load_sources_written: Arc::default(),
+            },
+            errors,
+        )
+    }
+
+    /// Whether loads use the backups as their source.
+    pub fn restores(&self) -> bool {
+        self.config.restore
+    }
+
+    /// Catalog of `network_id` used for loads (`None` when restore is off).
+    pub fn restore_catalog(&self, network_id: &str) -> Option<&BackupCatalog> {
+        self.restores()
+            .then(|| self.catalogs.get(network_id))
+            .flatten()
+    }
+
+    pub fn record(&self, network_id: &str, node_id: &str) -> Option<&LoadSourceRecord> {
+        self.load_sources.get(network_id)?.get(node_id)
+    }
+
+    pub fn set_record(&mut self, network_id: &str, node_id: &str, record: LoadSourceRecord) {
+        let records = self.load_sources.entry(network_id.to_owned()).or_default();
+        if records.get(node_id) != Some(&record) {
+            records.insert(node_id.to_owned(), record);
+            self.dirty_load_sources.insert(network_id.to_owned());
+        }
+    }
+
+    /// Forget the issued load of one node, so the next plan restores it
+    /// from the best remaining source.
+    pub fn forget_record(&mut self, network_id: &str, node_id: &str) {
+        if let Some(records) = self.load_sources.get_mut(network_id)
+            && records.remove(node_id).is_some()
+        {
+            self.dirty_load_sources.insert(network_id.to_owned());
+        }
+    }
+
+    /// Forget the issued loads of nodes no longer placed for `network_id`.
+    pub fn retain_records(&mut self, network_id: &str, placed: &HashSet<&str>) {
+        if let Some(records) = self.load_sources.get_mut(network_id) {
+            let before = records.len();
+            records.retain(|node_id, _| placed.contains(node_id.as_str()));
+            if records.len() != before {
+                self.dirty_load_sources.insert(network_id.to_owned());
+            }
+        }
+    }
+
+    /// Backup sequences that loads still reference: never pruned.
+    pub fn referenced_seqs(&self, network_id: &str) -> HashSet<u64> {
+        self.load_sources
+            .get(network_id)
+            .into_iter()
+            .flat_map(|records| records.values())
+            .filter_map(|record| record.backup_seq)
+            .collect()
+    }
+
+    /// The load-source files to write, cleared from the dirty set. Write
+    /// them with [`LoadSourceWrites::write`] (off the cluster lock).
+    pub fn take_dirty_load_sources(&mut self) -> Option<LoadSourceWrites> {
+        if self.dirty_load_sources.is_empty() {
+            return None;
+        }
+        self.load_source_generation += 1;
+        let files = std::mem::take(&mut self.dirty_load_sources)
+            .into_iter()
+            .map(|network_id| {
+                let records = self
+                    .load_sources
+                    .get(&network_id)
+                    .cloned()
+                    .unwrap_or_default();
+                (network_id, records)
+            })
+            .collect();
+        Some(LoadSourceWrites {
+            root: self.config.root.clone(),
+            generation: self.load_source_generation,
+            files,
+            written: Arc::clone(&self.load_sources_written),
+        })
+    }
+
+    /// Where `network_id` was placed when its loads were last issued, from
+    /// the records: `node -> (active layers, warm layers)`. A restarted
+    /// orchestrator resumes this placement, so healthy workers keep running.
+    pub fn recorded_placement(&self, network_id: &str) -> BTreeMap<String, (Vec<u32>, Vec<u32>)> {
+        self.load_sources
+            .get(network_id)
+            .into_iter()
+            .flatten()
+            .map(|(node_id, record)| (node_id.clone(), (record.active(), record.redundant.clone())))
+            .collect()
+    }
+
+    /// An operator replaced the network's payload: earlier backups are no
+    /// restore points and every node is sent the new payload, as before D7.
+    /// Returns the catalog to write.
+    pub fn mark_replaced(&mut self, network_id: &str, now_ms: u64) -> BackupCatalog {
+        if self.load_sources.remove(network_id).is_some() {
+            self.dirty_load_sources.insert(network_id.to_owned());
+        }
+        let catalog = self
+            .catalogs
+            .entry(network_id.to_owned())
+            .or_insert_with(|| BackupCatalog::new(network_id));
+        catalog.replaced_at_ms = catalog.replaced_at_ms.max(now_ms);
+        catalog.clone()
+    }
+}
+
+/// The backup a restarted orchestrator holds as `network_id`'s payload: the
+/// restore point of most execution layers, checked against its size and
+/// SHA-256 (a damaged file is marked invalid and the next is tried). Each
+/// layer's own restore point is logged. `None` (logged loudly) means no
+/// valid backup: the caller keeps the pre-D7 restore file.
+pub fn startup_restore_path(config: &OwnerBackupConfig, network_id: &str) -> Option<PathBuf> {
+    if !config.restore {
+        nm_err!(
+            "[startup] network {}: NM_OWNER_BACKUP_RESTORE=0, not restoring from the owner backups",
+            network_id
+        );
+        return None;
+    }
+    let mut catalog = match load_catalog(&config.root, network_id) {
+        Ok(Some(catalog)) => catalog,
+        Ok(None) => {
+            nm_err!(
+                "[alert] network {}: no owner backups in {}; restoring from the configured file (pre-D7 path)",
+                network_id,
+                config.root.display()
+            );
+            return None;
+        }
+        Err(error) => {
+            nm_err!(
+                "[alert] network {}: owner backups unreadable ({}); restoring from the configured file (pre-D7 path)",
+                network_id,
+                error
+            );
+            return None;
+        }
+    };
+    let layers = catalog
+        .entries
+        .iter()
+        .flat_map(|entry| entry.layers.iter().copied())
+        .max()
+        .map_or(1, |layer| layer + 1);
+    let mut invalidated = false;
+    let chosen = loop {
+        let Some(entry) = catalog.primary(layers).cloned() else {
+            break None;
+        };
+        match verify_entry(&config.root, network_id, &entry) {
+            Ok(()) => break Some(entry),
+            Err(error) => {
+                nm_err!(
+                    "[alert] network {}: owner backup {} is not usable ({}); trying the next",
+                    network_id,
+                    entry.seq,
+                    error
+                );
+                catalog.invalidate(entry.seq);
+                invalidated = true;
+            }
+        }
+    };
+    if invalidated && let Err(error) = save_catalog(&config.root, &catalog) {
+        nm_err!("[warn] network {}: {}", network_id, error);
+    }
+    let Some(entry) = chosen else {
+        nm_err!(
+            "[alert] network {}: no valid owner backup; restoring from the configured file (pre-D7 path)",
+            network_id
+        );
+        return None;
+    };
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_millis() as u64);
+    for layer in 0..layers {
+        match catalog.latest_for_layer(layer) {
+            Some(point) => nm_err!(
+                "[startup] network {}: layer {} restores from owner backup {} ({} at step {}, {} s old)",
+                network_id,
+                layer,
+                point.seq,
+                point.source_node,
+                point.step,
+                now.saturating_sub(point.written_at_ms.max(point.confirmed_at_ms)) / 1000
+            ),
+            None => nm_err!(
+                "[alert] network {}: layer {} has no owner backup; nodes load it from the held payload",
+                network_id,
+                layer
+            ),
+        }
+    }
+    let path = entry_path(&config.root, network_id, &entry);
+    nm_err!(
+        "[startup] network {}: holding owner backup {} ({}) instead of the configured file",
+        network_id,
+        entry.seq,
+        path.display()
+    );
+    Some(path)
+}
+
+/// Where a load's payload comes from.
+#[derive(Clone, Debug, PartialEq)]
+pub enum PlannedSource {
+    /// The orchestrator's held payload (the pre-D7 source).
+    Held,
+    /// A central owner backup.
+    Backup(BackupEntry),
+}
+
+/// Why a load is sent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LoadReason {
+    /// The node has no live state of these layers (new placement, restarted
+    /// node or orchestrator, promoted warm copy): restore from backups.
+    Restore,
+    /// A running owner's placement changed: resend the bytes it runs, so
+    /// the worker changes placement only and keeps its live state.
+    KeepLiveState,
+    /// A held warm copy is reloaded from a newer owner backup.
+    CopyRefresh,
+}
+
+/// What the scheduler does for one node's assignment of a network.
+#[derive(Clone, Debug, PartialEq)]
+pub enum LoadPlan {
+    /// The node runs exactly this load: nothing to send.
+    Ready { fingerprint: u64 },
+    /// The load issued for this assignment is still queued.
+    Queued { fingerprint: u64 },
+    /// Send a load from `source` and record it.
+    Issue {
+        source: PlannedSource,
+        record: LoadSourceRecord,
+        reason: LoadReason,
+        /// Something an operator must know (logged loudly).
+        warning: Option<String>,
+    },
+}
+
+impl LoadPlan {
+    pub fn fingerprint(&self) -> u64 {
+        match self {
+            Self::Ready { fingerprint } | Self::Queued { fingerprint } => *fingerprint,
+            Self::Issue { record, .. } => record.fingerprint,
+        }
+    }
+}
+
+/// One node's assignment of a network, and what the scheduler knows of it.
+pub struct LoadPlanInput<'a> {
+    pub hosted: &'a [u32],
+    pub redundant: &'a [u32],
+    pub desired_aarnn_depth: u32,
+    pub neuron_model: &'a str,
+    pub learning_rule: &'a str,
+    /// The load last issued to this node for this network.
+    pub record: Option<&'a LoadSourceRecord>,
+    /// The load fingerprint the node reports for this network.
+    pub reported: Option<u64>,
+    /// Fingerprint of the load queued for this node and network.
+    pub queued: Option<u64>,
+    /// Load seed of the orchestrator's held payload (computed on demand:
+    /// one pass over the payload, cached by the payload).
+    pub held_seed: &'a dyn Fn() -> u64,
+    pub catalog: Option<&'a BackupCatalog>,
+    /// A warm copy may be refreshed now (interval and per-network slot
+    /// checked by the caller).
+    pub copy_refresh_after: Option<std::time::Duration>,
+    pub copy_refresh_slot_free: bool,
+    pub now_ms: u64,
+}
+
+impl LoadPlanInput<'_> {
+    fn active(&self) -> Vec<u32> {
+        self.hosted
+            .iter()
+            .copied()
+            .filter(|layer| !self.redundant.contains(layer))
+            .collect()
+    }
+
+    fn record_for(
+        &self,
+        source: PlannedSource,
+        reason: LoadReason,
+        warning: Option<String>,
+    ) -> LoadPlan {
+        let (seed, backup_seq) = match &source {
+            PlannedSource::Held => ((self.held_seed)(), None),
+            PlannedSource::Backup(entry) => (entry.load_seed, Some(entry.seq)),
+        };
+        let record = LoadSourceRecord {
+            hosted: self.hosted.to_vec(),
+            redundant: self.redundant.to_vec(),
+            desired_aarnn_depth: self.desired_aarnn_depth,
+            neuron_model: self.neuron_model.to_owned(),
+            learning_rule: self.learning_rule.to_owned(),
+            seed,
+            fingerprint: crate::distributed::network_load_command_fingerprint_from_seed(
+                seed,
+                self.hosted,
+                self.redundant,
+                self.desired_aarnn_depth,
+                self.neuron_model,
+                self.learning_rule,
+            ),
+            backup_seq,
+            issued_at_ms: self.now_ms,
+        };
+        LoadPlan::Issue {
+            source,
+            record,
+            reason,
+            warning,
+        }
+    }
+}
+
+impl LoadSourceRecord {
+    /// Layers the node actively owns under this load.
+    pub fn active(&self) -> Vec<u32> {
+        self.hosted
+            .iter()
+            .copied()
+            .filter(|layer| !self.redundant.contains(layer))
+            .collect()
+    }
+}
+
+/// Decide one node's load of a network from the central backups (D7).
+///
+/// The fingerprint a worker must report is the one of the load issued to
+/// it, not one derived from whatever the restore source is now: a new
+/// backup never reloads a healthy worker. A node without live state of its
+/// layers loads each from its newest authoritative backup; a running owner
+/// whose placement changes is sent the same bytes again, which the worker
+/// applies as a placement-only change; a held warm copy is reloaded from a
+/// newer backup at most once per `copy_refresh_after`.
+pub fn plan_load(input: &LoadPlanInput<'_>) -> LoadPlan {
+    let record = input.record.filter(|record| {
+        !input
+            .catalog
+            .is_some_and(|catalog| catalog.superseded(record.issued_at_ms))
+    });
+    let describes = record.is_some_and(|record| {
+        record.describes(
+            input.hosted,
+            input.redundant,
+            input.desired_aarnn_depth,
+            input.neuron_model,
+            input.learning_rule,
+        )
+    });
+    let healthy = record.is_some_and(|record| input.reported == Some(record.fingerprint));
+    let active = input.active();
+    let mut warning = None;
+    if let Some(record) = record {
+        if describes && healthy {
+            if active.is_empty()
+                && input.copy_refresh_slot_free
+                && input.copy_refresh_after.is_some_and(|after| {
+                    input.now_ms.saturating_sub(record.issued_at_ms) >= after.as_millis() as u64
+                })
+                && let Some(catalog) = input.catalog
+                && let Some(entry) = catalog.restore_point_for(input.hosted).or_else(|| {
+                    catalog
+                        .best_partial_restore_point(input.hosted)
+                        .map(|(entry, _)| entry)
+                })
+                && record.backup_seq.is_none_or(|seq| entry.seq > seq)
+            {
+                return input.record_for(
+                    PlannedSource::Backup(entry.clone()),
+                    LoadReason::CopyRefresh,
+                    None,
+                );
+            }
+            return LoadPlan::Ready {
+                fingerprint: record.fingerprint,
+            };
+        }
+        if describes && input.queued == Some(record.fingerprint) {
+            return LoadPlan::Queued {
+                fingerprint: record.fingerprint,
+            };
+        }
+        let live = record.active();
+        if healthy && !live.is_empty() {
+            let gained = active
+                .iter()
+                .copied()
+                .filter(|layer| !live.contains(layer))
+                .collect::<Vec<_>>();
+            let same_bytes = match record.backup_seq {
+                Some(seq) => input
+                    .catalog
+                    .and_then(|catalog| catalog.entry(seq))
+                    .filter(|entry| !entry.invalid)
+                    .map(|entry| PlannedSource::Backup(entry.clone())),
+                None => (record.seed == (input.held_seed)()).then_some(PlannedSource::Held),
+            };
+            if let Some(source) = same_bytes {
+                let behind = input.catalog.map_or_else(Vec::new, |catalog| {
+                    gained
+                        .iter()
+                        .copied()
+                        .filter(|layer| {
+                            catalog
+                                .latest_for_layer(*layer)
+                                .is_some_and(|latest| Some(latest.seq) != record.backup_seq)
+                        })
+                        .collect::<Vec<_>>()
+                });
+                let warning = (!behind.is_empty()).then(|| {
+                    format!(
+                        "keeps its live state of layers {live:?}; newly owned layers {behind:?} continue from its own replica, not from their newer owner backups (per-layer merge into a running runner is M4)"
+                    )
+                });
+                return input.record_for(source, LoadReason::KeepLiveState, warning);
+            }
+            warning = Some(format!(
+                "runs layers {live:?} but the bytes it loaded are gone: reloading it from the backups loses what it learned since"
+            ));
+        }
+    }
+    let load_layers = if active.is_empty() {
+        input.hosted.to_vec()
+    } else {
+        active
+    };
+    if let Some(catalog) = input.catalog {
+        if let Some(entry) = catalog.restore_point_for(&load_layers) {
+            return input.record_for(
+                PlannedSource::Backup(entry.clone()),
+                LoadReason::Restore,
+                warning,
+            );
+        }
+        if let Some((entry, replicas)) = catalog.best_partial_restore_point(&load_layers) {
+            let note = format!(
+                "layers {load_layers:?} have different restore points: loading backup {} (authoritative for {:?}); layers {replicas:?} come from its replicas (per-layer assembly into one runner is M4)",
+                entry.seq, entry.layers
+            );
+            return input.record_for(
+                PlannedSource::Backup(entry.clone()),
+                LoadReason::Restore,
+                Some(warning.map_or(note.clone(), |warning| format!("{warning}; {note}"))),
+            );
+        }
+        let note = format!(
+            "no owner backup holds layers {load_layers:?}: loading the held payload (the pre-D7 source)"
+        );
+        warning = Some(warning.map_or(note.clone(), |warning| format!("{warning}; {note}")));
+    }
+    input.record_for(PlannedSource::Held, LoadReason::Restore, warning)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn entry(seq: u64, layers: &[u32], written_at_ms: u64) -> BackupEntry {
+        BackupEntry {
+            seq,
+            file: backup_file_name(seq, layers),
+            layers: layers.to_vec(),
+            step: seq * 100,
+            sim_time_ms: seq as f64,
+            written_at_ms,
+            confirmed_at_ms: 0,
+            bytes: 10,
+            sha256: String::new(),
+            load_seed: seq,
+            source_node: format!("node-{seq}"),
+            invalid: false,
+        }
+    }
+
+    fn catalog(entries: Vec<BackupEntry>) -> BackupCatalog {
+        let mut catalog = BackupCatalog::new("net");
+        for entry in entries {
+            catalog.record(entry);
+        }
+        catalog
+    }
+
+    #[test]
+    fn each_layer_restores_from_its_newest_authoritative_backup() {
+        // Two owners: {0, 1} and {2}; then {0, 1} again.
+        let catalog = catalog(vec![
+            entry(1, &[0, 1], 1_000),
+            entry(2, &[2], 2_000),
+            entry(3, &[0, 1], 3_000),
+        ]);
+        assert_eq!(catalog.latest_for_layer(0).map(|e| e.seq), Some(3));
+        assert_eq!(catalog.latest_for_layer(2).map(|e| e.seq), Some(2));
+        assert_eq!(catalog.restore_point_for(&[0, 1]).map(|e| e.seq), Some(3));
+        assert_eq!(catalog.restore_point_for(&[1]).map(|e| e.seq), Some(3));
+        assert_eq!(catalog.restore_point_for(&[2]).map(|e| e.seq), Some(2));
+        // Spanning two owners' groups: no single restore point.
+        assert_eq!(catalog.restore_point_for(&[1, 2]), None);
+        let (best, replicas) = catalog.best_partial_restore_point(&[0, 1, 2]).unwrap();
+        assert_eq!((best.seq, replicas), (3, vec![2]));
+        assert_eq!(catalog.primary(3).map(|e| e.seq), Some(3));
+        assert_eq!(catalog.restore_point_for(&[]), None);
+        assert_eq!(catalog.restore_point_for(&[7]), None);
+    }
+
+    #[test]
+    fn a_repartition_moves_restore_points_with_the_layers() {
+        // {0, 1} saved together, then the placement split them.
+        let catalog = catalog(vec![
+            entry(1, &[0, 1], 1_000),
+            entry(2, &[1], 2_000),
+            entry(3, &[0], 3_000),
+        ]);
+        assert_eq!(catalog.restore_point_for(&[0, 1]), None);
+        assert_eq!(catalog.restore_point_for(&[0]).map(|e| e.seq), Some(3));
+        assert_eq!(catalog.restore_point_for(&[1]).map(|e| e.seq), Some(2));
+    }
+
+    #[test]
+    fn invalid_entries_are_never_selected() {
+        let mut catalog = catalog(vec![entry(1, &[0], 1_000), entry(2, &[0], 2_000)]);
+        assert!(catalog.invalidate(2));
+        assert!(!catalog.invalidate(2));
+        assert_eq!(catalog.restore_point_for(&[0]).map(|e| e.seq), Some(1));
+        assert!(catalog.invalidate(1));
+        assert_eq!(catalog.restore_point_for(&[0]), None);
+    }
+
+    #[test]
+    fn worst_age_is_the_oldest_restore_point() {
+        let catalog = catalog(vec![entry(1, &[0, 1], 1_000), entry(2, &[2], 5_000)]);
+        assert_eq!(catalog.worst_age_ms(3, 10_000), (Some(9_000), vec![]));
+        assert_eq!(catalog.worst_age_ms(4, 10_000), (Some(9_000), vec![3]));
+        assert_eq!(
+            BackupCatalog::new("x").worst_age_ms(2, 10),
+            (None, vec![0, 1])
+        );
+    }
+
+    #[test]
+    fn pruning_keeps_restore_points_generations_and_pinned_files() {
+        let mut catalog = catalog(vec![
+            entry(1, &[0, 1], 1),
+            entry(2, &[2], 2),
+            entry(3, &[0, 1], 3),
+            entry(4, &[0, 1], 4),
+            entry(5, &[0, 1], 5),
+        ]);
+        let dropped = catalog.prune(2, &HashSet::from([1]));
+        assert_eq!(dropped.iter().map(|e| e.seq).collect::<Vec<_>>(), vec![3]);
+        assert_eq!(
+            catalog.entries.iter().map(|e| e.seq).collect::<Vec<_>>(),
+            vec![1, 2, 4, 5]
+        );
+        // The only backup of layer 2 is always kept.
+        let dropped = catalog.prune(1, &HashSet::new());
+        assert_eq!(
+            dropped.iter().map(|e| e.seq).collect::<Vec<_>>(),
+            vec![1, 4]
+        );
+        assert_eq!(catalog.restore_point_for(&[2]).map(|e| e.seq), Some(2));
+    }
+
+    #[test]
+    fn the_streaming_seed_matches_the_load_command_fingerprint_seed() {
+        let payload = b"{\"net\":{}}".repeat(1000);
+        let mut seed = LoadSeed::new(payload.len() as u64);
+        for chunk in payload.chunks(333) {
+            seed.update(chunk);
+        }
+        assert_eq!(
+            seed.finish(),
+            crate::distributed::network_load_command_fingerprint_seed(&payload)
+        );
+    }
+
+    #[test]
+    fn catalogs_round_trip_and_files_are_named_by_sequence_and_layers() {
+        let root = std::env::temp_dir().join(format!("nm-catalog-{}", fastrand::u64(..)));
+        let mut catalog = BackupCatalog::new("shared brain/1");
+        let (seq, file) = catalog.reserve(&[1, 0]);
+        assert_eq!((seq, file.as_str()), (1, "b00000001-l0-1.snapshot.json"));
+        catalog.record(entry(seq, &[0, 1], 7));
+        save_catalog(&root, &catalog).unwrap();
+        assert!(root.join("shared_brain_1").join(CATALOG_FILE).exists());
+        assert_eq!(
+            load_catalog(&root, "shared brain/1").unwrap(),
+            Some(catalog.clone())
+        );
+        assert_eq!(load_catalog(&root, "other").unwrap(), None);
+        let (catalogs, errors) = load_catalogs(&root);
+        assert_eq!((catalogs, errors.len()), (vec![catalog], 0));
+        let mut records = BTreeMap::new();
+        records.insert(
+            "qc02".to_owned(),
+            LoadSourceRecord {
+                hosted: vec![0, 1],
+                redundant: vec![],
+                desired_aarnn_depth: 5,
+                neuron_model: "aarnn".to_owned(),
+                learning_rule: "aarnn".to_owned(),
+                seed: 1,
+                fingerprint: 2,
+                backup_seq: Some(1),
+                issued_at_ms: 3,
+            },
+        );
+        save_load_sources(&root, "shared brain/1", &records).unwrap();
+        assert_eq!(load_load_sources(&root, "shared brain/1"), records);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    const MODEL: &str = "aarnn";
+    const HELD_SEED: u64 = 0xbeef;
+
+    fn held_seed() -> u64 {
+        HELD_SEED
+    }
+
+    fn input<'a>(
+        hosted: &'a [u32],
+        redundant: &'a [u32],
+        record: Option<&'a LoadSourceRecord>,
+        reported: Option<u64>,
+        catalog: Option<&'a BackupCatalog>,
+        now_ms: u64,
+    ) -> LoadPlanInput<'a> {
+        LoadPlanInput {
+            hosted,
+            redundant,
+            desired_aarnn_depth: 5,
+            neuron_model: MODEL,
+            learning_rule: MODEL,
+            record,
+            reported,
+            queued: None,
+            held_seed: &held_seed,
+            catalog,
+            copy_refresh_after: Some(std::time::Duration::from_secs(1800)),
+            copy_refresh_slot_free: true,
+            now_ms,
+        }
+    }
+
+    fn issued(plan: LoadPlan) -> (PlannedSource, LoadSourceRecord, LoadReason, Option<String>) {
+        match plan {
+            LoadPlan::Issue {
+                source,
+                record,
+                reason,
+                warning,
+            } => (source, record, reason, warning),
+            other => panic!("expected a load, got {other:?}"),
+        }
+    }
+
+    fn seq_of(source: &PlannedSource) -> Option<u64> {
+        match source {
+            PlannedSource::Held => None,
+            PlannedSource::Backup(entry) => Some(entry.seq),
+        }
+    }
+
+    /// The shared brain today: qc02 owns layers 0-1, qc00 layer 2.
+    fn two_owner_catalog() -> BackupCatalog {
+        catalog(vec![
+            entry(1, &[0, 1], 1_000),
+            entry(2, &[2], 2_000),
+            entry(3, &[0, 1], 3_000),
+            entry(4, &[2], 4_000),
+        ])
+    }
+
+    #[test]
+    fn a_node_without_live_state_loads_its_layers_newest_authoritative_backup() {
+        let catalog = two_owner_catalog();
+        // A restarted owner (the record of its old load, nothing reported).
+        let old = issued(plan_load(&input(
+            &[0, 1],
+            &[],
+            None,
+            None,
+            Some(&catalog),
+            0,
+        )))
+        .1;
+        let restarted = plan_load(&input(&[0, 1], &[], Some(&old), None, Some(&catalog), 9));
+        let (source, record, reason, warning) = issued(restarted);
+        assert_eq!(
+            (seq_of(&source), reason, warning),
+            (Some(3), LoadReason::Restore, None)
+        );
+        assert_eq!(record.backup_seq, Some(3));
+        assert_eq!(record.seed, 3, "the backup's load seed");
+        assert_eq!(
+            record.fingerprint,
+            crate::distributed::network_load_command_fingerprint_from_seed(
+                3,
+                &[0, 1],
+                &[],
+                5,
+                MODEL,
+                MODEL
+            )
+        );
+        // The output stage restores from its own owner's backup.
+        let (source, ..) = issued(plan_load(&input(&[2], &[], None, None, Some(&catalog), 9)));
+        assert_eq!(seq_of(&source), Some(4));
+        // A warm-only copy restores the restore point of its hosted layers.
+        let (source, _, reason, _) =
+            issued(plan_load(&input(&[2], &[2], None, None, Some(&catalog), 9)));
+        assert_eq!((seq_of(&source), reason), (Some(4), LoadReason::Restore));
+    }
+
+    #[test]
+    fn restores_place_layers_on_any_node_set() {
+        // Backups taken on qc02 and qc00 restore onto sm00 and qc03 (D9):
+        // only the layers matter, never the node a backup came from.
+        let catalog = two_owner_catalog();
+        for (hosted, expected) in [
+            (&[0u32, 1][..], 3),
+            (&[0][..], 3),
+            (&[1][..], 3),
+            (&[2][..], 4),
+        ] {
+            let (source, ..) = issued(plan_load(&input(
+                hosted,
+                &[],
+                None,
+                None,
+                Some(&catalog),
+                9,
+            )));
+            assert_eq!(seq_of(&source), Some(expected), "layers {hosted:?}");
+        }
+        // One node given every layer: the restore point of most of them,
+        // loudly, with the replicas named.
+        let (source, _, _, warning) = issued(plan_load(&input(
+            &[0, 1, 2],
+            &[],
+            None,
+            None,
+            Some(&catalog),
+            9,
+        )));
+        assert_eq!(seq_of(&source), Some(3));
+        assert!(
+            warning
+                .unwrap()
+                .contains("layers [2] come from its replicas")
+        );
+    }
+
+    #[test]
+    fn a_newer_backup_never_reloads_a_healthy_worker() {
+        let mut catalog = catalog(vec![entry(1, &[0, 1], 1_000)]);
+        let (_, record, ..) = issued(plan_load(&input(
+            &[0, 1],
+            &[],
+            None,
+            None,
+            Some(&catalog),
+            1,
+        )));
+        catalog.record(entry(2, &[0, 1], 2_000));
+        assert_eq!(
+            plan_load(&input(
+                &[0, 1],
+                &[],
+                Some(&record),
+                Some(record.fingerprint),
+                Some(&catalog),
+                99_000_000
+            )),
+            LoadPlan::Ready {
+                fingerprint: record.fingerprint
+            }
+        );
+        // A load still queued is waited for, not reissued.
+        let mut queued = input(&[0, 1], &[], Some(&record), None, Some(&catalog), 5);
+        queued.queued = Some(record.fingerprint);
+        assert_eq!(
+            plan_load(&queued),
+            LoadPlan::Queued {
+                fingerprint: record.fingerprint
+            }
+        );
+    }
+
+    #[test]
+    fn a_running_owner_whose_placement_changes_keeps_its_live_state() {
+        let catalog = two_owner_catalog();
+        let (_, record, ..) = issued(plan_load(&input(
+            &[0, 1],
+            &[],
+            None,
+            None,
+            Some(&catalog),
+            1,
+        )));
+        // qc00 failed: qc02 now also owns layer 2. It is sent the same bytes
+        // (a placement-only change on the worker), and told layer 2 lags.
+        let (source, moved, reason, warning) = issued(plan_load(&input(
+            &[0, 1, 2],
+            &[],
+            Some(&record),
+            Some(record.fingerprint),
+            Some(&catalog),
+            5,
+        )));
+        assert_eq!(
+            (seq_of(&source), reason),
+            (Some(3), LoadReason::KeepLiveState)
+        );
+        assert_eq!(moved.seed, record.seed);
+        assert!(warning.unwrap().contains("newly owned layers [2]"));
+        // Its bytes were pruned: reloaded from the backups, loudly.
+        let pruned = self::catalog(vec![entry(5, &[0, 1], 5_000)]);
+        let (source, _, reason, warning) = issued(plan_load(&input(
+            &[0, 1, 2],
+            &[],
+            Some(&record),
+            Some(record.fingerprint),
+            Some(&pruned),
+            6,
+        )));
+        assert_eq!((seq_of(&source), reason), (Some(5), LoadReason::Restore));
+        assert!(warning.unwrap().contains("bytes it loaded are gone"));
+    }
+
+    #[test]
+    fn warm_copies_refresh_from_newer_backups_at_most_once_per_interval() {
+        let mut catalog = catalog(vec![entry(1, &[0, 1], 1_000)]);
+        let all = [0u32, 1];
+        let (_, record, ..) = issued(plan_load(&input(
+            &all,
+            &all,
+            None,
+            None,
+            Some(&catalog),
+            1_000,
+        )));
+        let fp = Some(record.fingerprint);
+        catalog.record(entry(2, &[0, 1], 2_000));
+        let ready = LoadPlan::Ready {
+            fingerprint: record.fingerprint,
+        };
+        // Before the interval: kept.
+        assert_eq!(
+            plan_load(&input(
+                &all,
+                &all,
+                Some(&record),
+                fp,
+                Some(&catalog),
+                1_000 + 1_799_000
+            )),
+            ready
+        );
+        // After it: reloaded from the newer backup.
+        let later = 1_000 + 1_800_000;
+        let (source, refreshed, reason, _) = issued(plan_load(&input(
+            &all,
+            &all,
+            Some(&record),
+            fp,
+            Some(&catalog),
+            later,
+        )));
+        assert_eq!(
+            (seq_of(&source), reason),
+            (Some(2), LoadReason::CopyRefresh)
+        );
+        assert_eq!(refreshed.issued_at_ms, later);
+        // One refresh at a time per network, and never for an owner.
+        let mut busy = input(&all, &all, Some(&record), fp, Some(&catalog), later);
+        busy.copy_refresh_slot_free = false;
+        assert_eq!(plan_load(&busy), ready);
+        let (_, owner, ..) = issued(plan_load(&input(
+            &all,
+            &[],
+            None,
+            None,
+            Some(&catalog),
+            1_000,
+        )));
+        assert_eq!(
+            plan_load(&input(
+                &all,
+                &[],
+                Some(&owner),
+                Some(owner.fingerprint),
+                Some(&catalog),
+                later + 9_000_000
+            )),
+            LoadPlan::Ready {
+                fingerprint: owner.fingerprint
+            }
+        );
+        // Nothing newer: nothing to do.
+        let (_, current, ..) = issued(plan_load(&input(
+            &all,
+            &all,
+            None,
+            None,
+            Some(&catalog),
+            later,
+        )));
+        assert_eq!(
+            plan_load(&input(
+                &all,
+                &all,
+                Some(&current),
+                Some(current.fingerprint),
+                Some(&catalog),
+                later * 10
+            )),
+            LoadPlan::Ready {
+                fingerprint: current.fingerprint
+            }
+        );
+    }
+
+    #[test]
+    fn without_a_backup_the_held_payload_is_loaded_loudly() {
+        let (source, record, _, warning) =
+            issued(plan_load(&input(&[0], &[], None, None, None, 1)));
+        assert_eq!(
+            (source, record.seed, record.backup_seq, warning),
+            (PlannedSource::Held, HELD_SEED, None, None)
+        );
+        let empty = BackupCatalog::new("net");
+        let (source, _, _, warning) =
+            issued(plan_load(&input(&[0], &[], None, None, Some(&empty), 1)));
+        assert_eq!(source, PlannedSource::Held);
+        assert!(
+            warning
+                .unwrap()
+                .contains("no owner backup holds layers [0]")
+        );
+    }
+
+    #[test]
+    fn an_operator_replacement_supersedes_backups_and_issued_loads() {
+        let mut catalog = two_owner_catalog();
+        let (_, record, ..) = issued(plan_load(&input(
+            &[0, 1],
+            &[],
+            None,
+            None,
+            Some(&catalog),
+            4_500,
+        )));
+        catalog.replaced_at_ms = 5_000;
+        // Every node is sent the operator's payload, healthy or not.
+        let (source, ..) = issued(plan_load(&input(
+            &[0, 1],
+            &[],
+            Some(&record),
+            Some(record.fingerprint),
+            Some(&catalog),
+            5_001,
+        )));
+        assert_eq!(source, PlannedSource::Held);
+        assert_eq!(catalog.primary(3), None);
+        // Backups after the replacement are restore points again.
+        catalog.record(entry(5, &[0, 1], 6_000));
+        let (source, ..) = issued(plan_load(&input(
+            &[0, 1],
+            &[],
+            None,
+            None,
+            Some(&catalog),
+            7_000,
+        )));
+        assert_eq!(seq_of(&source), Some(5));
+    }
+
+    #[test]
+    fn registered_files_are_copied_digested_and_restorable() {
+        let root = std::env::temp_dir().join(format!("nm-register-{}", fastrand::u64(..)));
+        std::fs::create_dir_all(&root).unwrap();
+        let source = root.join("qc02.snapshot.json");
+        let snapshot = crate::runner::Runner::new(
+            crate::config::LIFParams::default(),
+            crate::config::STDPParams::default(),
+            crate::config::NetworkConfig::default(),
+            crate::sim::NeuronModel::Aarnn,
+            crate::sim::Learning::Aarnn,
+        )
+        .export_network_json()
+        .unwrap();
+        std::fs::write(&source, &snapshot).unwrap();
+        let entry = register_file(&root, "shared", &source, &[1, 0], "native-qc02", 42).unwrap();
+        assert_eq!(entry.layers, vec![0, 1]);
+        assert_eq!(entry.bytes, snapshot.len() as u64);
+        assert_eq!(
+            entry.load_seed,
+            crate::distributed::network_load_command_fingerprint_seed(snapshot.as_bytes())
+        );
+        verify_entry(&root, "shared", &entry).unwrap();
+        let catalog = load_catalog(&root, "shared").unwrap().unwrap();
+        assert_eq!(catalog.restore_point_for(&[0, 1]), Some(&entry));
+        assert!(register_file(&root, "shared", &source, &[], "x", 1).is_err());
+        std::fs::write(entry_path(&root, "shared", &entry), "{}").unwrap();
+        assert!(verify_entry(&root, "shared", &entry).is_err());
+        let _ = std::fs::remove_dir_all(root);
+    }
+}
