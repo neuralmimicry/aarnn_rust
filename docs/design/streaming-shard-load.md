@@ -333,6 +333,15 @@ The spatial summary feeds `area_layer_units` / `NeuralUnit` (`src/hierarchical_s
 - Restore precedence on a network restart: the latest **complete** central cluster manifest. A node's local shard checkpoint is used only when its digest matches that manifest's entry; a partially published cut is never restored.
 - A network whose central backup is older than its ceiling raises an alert rather than silently continuing.
 
+**Owner directive (11 Dec 2026): saving must scale to a whole-brain network.** "This must ensure a path whereby in the future with a larger neural network spread across many nodes that an 86 billion neuron network could still manage to be saved without a single node having to attempt to retain the whole network in its memory to save it." At about 2-7 thousand synapses per neuron and about 16 B per synapse, 86 × 10⁹ neurons is roughly 3-10 PB of state. So:
+
+- **No node holds the whole network to save it**, neither an owner, a store node nor the orchestrator. Every component's memory is bounded by its own shard plus a fixed window, independent of network size.
+- **Owners never clone a shard to save it.** They encode blocks straight from the live runner through a bounded window (5.1). The pause is bounded by the window and the consistent cut, not by shard size. Today's `snapshot()` plus pretty JSON per node is acceptable only as an interim tool at today's sizes.
+- **The central backup is logically central and physically sharded.** Each network and cut has one cluster manifest (the catalog, O(row groups), kilobytes to megabytes). The blocks themselves go to one or more store nodes chosen by capacity. Today that is qc01 alone; the interfaces must allow many.
+- **Checkpoints are incremental.** Only blocks whose content hash changed since the last published cut are written, so periodic backup cost scales with change, not size.
+- **Restore is the reverse streaming load** (section 2), per shard, from whichever store nodes hold the blocks.
+- **Whole-network single-file export is optional and derived** (5.3 assembler, streamed). Backup and restore never require it.
+
 ### 5.1 Owner shard checkpoints
 
 - **Trigger.** The orchestrator picks a cut epoch E and tick T, reusing the consistent-cut machinery: `cut_epoch`, `ParticipantReport`, `ChannelMarker` (`distributed.rs:2804-2847`, `NM_CONSISTENT_CUT_ROOT`).

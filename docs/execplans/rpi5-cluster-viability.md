@@ -281,6 +281,7 @@ The criteria are fixed before any data. Every run records the release SHA, flags
 - **D5 (11 Dec 2026, owner directive):** large networks load by streaming each shard from the loading node straight to its owner (M3). No whole-file load on any node, and no shared-store access needed on remote nodes.
 - **D6 (11 Dec 2026):** A76 calibration and the real-hardware runs use the estate's CM5 nodes (dpslot1-5) rather than new boards.
 - **D7 (11 Dec 2026, owner directive):** every running network is backed up centrally and periodically, from the owners' live state, streamed from remote owner nodes to the loader/store node, so a network restart restores from a recent central copy. M1 must not leave any backup reading a copy that is no longer stepped. Design: `docs/design/streaming-shard-load.md` section 5.
+- **D8 (11 Dec 2026, owner directive):** saving must scale to an 86-billion-neuron network spread across many nodes. No node (owner, store or orchestrator) ever holds the whole network to save or restore it. Owners stream blocks from live state without cloning. The central backup is one manifest per cut over blocks sharded across store nodes. Checkpoints are incremental, and restore is the streaming load in reverse.
 
 ## Outcomes & Retrospective
 
