@@ -1047,3 +1047,189 @@ Deleted:
 - the compile cache `~/.cache/aarnn-targets/nmda-retune2`;
 - `bin4/`, a pre-final build that produced no recorded run;
 - the partial outputs of the stopped stage-2 seed-2 run.
+
+---
+
+## Amendment 3: windows tied to the interspike interval, own charge for rarely firing stages, closed loop
+
+Status: **pre-registration**, written 11 Dec 2026 before any amendment-3
+ratio was computed and before any of its fit or validation runs. The commit
+that adds this section is pushed to the side branch `qa/nmda-amend3-prereg`
+for an external timestamp. The owner approved amendment 3 on 11 Dec, about
+18:15 UTC. Everything above is unchanged and stays the record of rounds 1
+and 2. This amendment's fit record and results are added below it later.
+
+What was looked at before writing this:
+- the amendment-2 results above;
+- the per-type ratios of the 2, 5, 10, 20 and 50 ms windows on the fit-seed
+  legacy runs (`out2/F3_*`, listed in the amendment-2 results);
+- on the same fit-seed runs, each type's firing rate per population;
+- on the amendment-2 candidate runs of the fit seed (`K3_*`, candidate 2),
+  the NMDA charge the block passed on its own trajectory.
+
+No validation seed was run.
+
+### Why
+
+Amendment 2 failed three networks, each for a reason its results traced:
+- **Shared brain, output stage.** It fired no spike on the fit seed, so it
+  took the family's pooled spike-triggered point (0.157). Its own all-step
+  NMDA charge asks for 0.20-0.24.
+- **`celegans_0` muscles.** They fire at 4-17 Hz, so the charge that leads
+  up to their spikes spreads over 60-250 ms. The 10 ms window saw a tenth of
+  it, and the ratios came out low (muscles 0.200; at 50 ms, 0.237).
+- **`zebrafish_0` output.** It moves opposite to its input layer through
+  the output gain floor, and L0 stayed about 8 % low, as did the NAO L0s.
+
+**The NMDA charge the block actually passes, measured on the fit seed.**
+On the candidate-2 runs, the charge the block passed on the network's own
+block trajectory is lower than the replay on the legacy trajectory
+predicted, per spike and per unit ratio:
+
+| network | types | own-trajectory charge / replayed charge (10 ms window) |
+|---|---|---|
+| NAO | pyramidal, sensory | 0.81, 0.74 |
+| `zebrafish_0` | motor, sensory | 0.85, 0.85 |
+| shared brain | its types | 0.83-0.95 |
+| C. elegans | muscles | 0.85 |
+
+The types with the largest shortfalls also lost the most rate: NAO pyramidal
+-14 % and sensory -20 % (L0 -8 %). The replay holds the voltage trajectory
+fixed. Under the block, a saturated cell's after-hyperpolarisation deepens
+and its recurrent input falls, so the block passes less than the replay
+says. This is what keeps the saturated layers about 8 % low.
+
+### The refit (method, fixed here)
+
+Unchanged from amendment 2:
+- **What changes.** Only each cell type's NMDA ratio and the network
+  default's, plus the step gate, which stays.
+- **What stays.** [Mg2+], slope, reversal, kinetics, gains, weights, GABA,
+  thresholds and homeostatic state; no per-type gain; growth on as stored.
+- **The matched quantity.** The NMDA charge, not AMPA + NMDA, counted on
+  the steps whose current reaches the membrane, per unit ratio.
+- **Families and fit runs.**
+  - The four measured families and their pooling.
+  - The fit-seed legacy runs (`out2/F3_*`: seed 99, `uniform` 20 Hz, each
+    network at its check's length). No new legacy run is made.
+  - Unmeasured families keep the band rule: the designed circuits, the
+    flies, Hexapod and the other configs.
+- **Where it runs.** The same load-time conversion. The profiles use the
+  same table.
+
+New:
+
+1. **Window tied to each type's interspike interval.**
+   - **Each group's interval.** For each (population, type) group of a type
+     in the family's fit runs: spikes `s_p`, rate `f_p` (spikes per
+     cell-step, in Hz), mean interval `ISI_p = 1000 / f_p` ms.
+   - **The type's window.** `tau_T` is the spike-weighted geometric mean of
+     the groups' `ISI_p`, `exp(sum s_p ln ISI_p / sum s_p)`, clamped to
+     [2, 50] ms. These are the shortest and longest windows the fit runs
+     recorded.
+   - **Charges at the window.** `q_legacy` and `q_mg` at `tau_T` are
+     interpolated linearly in `ln tau` between the two recorded windows
+     that bracket it (exact at a recorded window).
+   - **Open-loop ratio.** `r_0 = r q_legacy / q_mg`.
+   - **Why geometric.** A type's spikes can come from populations firing at
+     very different rates (shared brain L2/3: L0 at 35 Hz, L1 at 0.8 Hz).
+     An arithmetic mean of intervals would follow the slow minority. The
+     geometric mean matches the interpolation in `ln tau`.
+   - **Limitations.**
+     - A group's rate counts its silent cells too: the probe has no
+       per-cell counts.
+     - Types whose interval exceeds 50 ms, all of C. elegans, use the
+       50 ms window.
+2. **Rarely firing types use their own subthreshold charge.**
+   - **Who.** A type with fewer than 20 spikes in its family's fit runs
+     (unchanged threshold), and the network default biology (`<default>`)
+     on the same terms.
+   - **Rule.** It is fitted on its own all-step NMDA charge:
+     `r_0 = r L_felt / M_felt`, the sums over all its cell-steps whose
+     current reaches the membrane, under the legacy gate and under the
+     block.
+   - **Threshold.** This needs at least 10 units of pooled NMDA input
+     (unchanged); otherwise the type takes the family entry.
+   - **The family entry `*`.** It is for types with no cells in the fit
+     runs. It pools every cell of the family, spike-triggered, with the
+     window computed as in 1 over all of the family's groups.
+3. **Closed loop: the charge is matched on each gate's own trajectory.**
+   This is how the saturated layers are matched; the same rule applies to
+   every entry.
+   - **The block runs.** Run the family's fit networks under the block
+     with the ratios `r_k` (every entry as above, applied as the conversion
+     applies them, unlisted types at `*`). The runs use seed 99, `uniform`
+     20 Hz and the fit lengths, with the amendment-2 binary
+     (`output_silence_probe` `26c4ef2f...`, `--no-nmda-migration --set
+     aarnn_nmda_gate_model="mg_block" --nmda-ratios FILE`).
+   - **The matched charges.** For each entry, `Q_L = r q_legacy` on the
+     legacy run, and `Q_M,k = r_k q_mg,k`, the block's charge on its own
+     trajectory in that run. Both use the entry's basis (spike-triggered
+     at `tau_T`, or all-step) and the family's pooling.
+   - **Update.** A half step in log ratio:
+     `r_(k+1) = r_k (Q_L / Q_M,k)^(1/2)`, bounded to [0, 1].
+     - A spike-triggered entry with fewer than 20 spikes in the block run
+       uses the all-step charges of both runs for that step.
+     - An entry with no input in the block run keeps `r_k`.
+   - **How many steps.** Exactly two block runs per network (k = 0, 1),
+     and the final ratio is `r_2`. No further step is taken, whatever the
+     runs show. Both runs are reported in the fit record and are not part
+     of the verdict.
+   - **Why a half step.** Raising a ratio moves the trajectory back toward
+     legacy, which shrinks the shortfall. So a full step overshoots, and a
+     half step is the plain damped fixed-point update.
+   - **Why not the alternatives.**
+     - Matching AMPA + NMDA stays out: it is ill-conditioned over short
+       windows. For NAO pyramidal cells it would change the ratio only from
+       0.265 to 0.270 at their window.
+     - No per-type gain.
+   - **The table.** Each entry of `MEASURED_OPERATING_POINTS` stores its
+     window, basis, `q_legacy` and `q_mg` (open loop) and the closed-loop
+     factor `c = r_2 / r_0`.
+     - The conversion gives `r' = r_bio (q_legacy / q_mg) c`, bounded to
+       [0, 1].
+     - The repository configs of measured families are rewritten with
+       these values, as in amendment 2.
+     - The fit script (`scripts/isi_fit.py`) regenerates the table from the
+       committed fit outputs.
+
+### Validation design (fixed here)
+
+Arms, criteria 1-4, Check B's criteria and the verdict rule are round 1's,
+unchanged. The checks are amendment 2's, with the same networks, patterns,
+seeds and lengths:
+- **A:** the same snapshot copy (sha256 `b373f6aa50f74fe2...`, checked
+  again). Stage 1 is `uniform`, seeds 1-3. Stage 2 is `sparse_a`, if time
+  remains; it counts only if all six runs complete.
+- **B:** seeds 7, 11 and 13, depths 5 and 3, frozen and `celegans_0`.
+- **C:** four designed circuits, five patterns, seeds 1-3, with
+  `--set growth_enabled=true`.
+- **D:** `nao_0`, `nao_webots_body`, `nao_plus_body` and `zebrafish_0`,
+  seeds 1-3. The flies are not run.
+
+**How the runs are made.**
+- Every arm is run again, legacy included, with one new build for both arms.
+- `NM_DISABLE_OPENCL=1 NM_MORPHO_ASYNC=1`, growth on as stored, laptop only.
+- At most two probe processes at a time, each under a 6 GB memory scope
+  (4 GB for the C. elegans probe). From 02:30 to 08:30 UTC, at most one.
+- The repository configs reload unchanged.
+- `cargo test --lib` passes for `nmda`, `dynamics`, `neuron_kernels`,
+  `mg_block` and `config::tests`.
+
+**Not independent of the design.**
+- Rule 2 was motivated by the output stage's all-step charge on the legacy
+  runs of seeds 1-3.
+- Rule 1 was motivated by Check B's deterministic protocol.
+- So a pass on these seeds is weaker evidence than a pass on unseen seeds.
+  The same seeds are kept so that the results compare with rounds 1 and 2
+  and no failing seed is dropped.
+
+**Expected risks.**
+- **Shared brain.**
+  - Longer windows raise most of its types' ratios (about 0.15 to
+    0.17-0.19), and its output stage rises to about 0.2.
+  - Amendment 2's 20 ms candidate cut the output drive on the fit seed.
+  - The output stage is near all-or-none, so criteria 1 and 4 stay at risk.
+- **`zebrafish_0` output.** It depends on the pattern of L0's activity
+  through the output gain floor. Matching L0 may not match it.
+- **Closed loop.** Two half steps may not reach the fixed point.
