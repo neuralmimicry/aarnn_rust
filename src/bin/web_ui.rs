@@ -299,9 +299,16 @@ struct Args {
     #[arg(long, default_value_t = false)]
     disable_fpv_workers: bool,
 
-    /// Auth mode: none, local, oidc.
+    /// Auth mode: none, local, oidc. `none` gives every caller aarnn:control,
+    /// so it is refused on a non-loopback `--listen` unless
+    /// `--insecure-allow-unauthenticated` is also given.
     #[arg(long, default_value = "none")]
     auth_mode: String,
+
+    /// Let `--auth-mode none` listen beyond loopback. Local development and
+    /// lab networks only; also NM_WEB_UI_INSECURE_ALLOW_UNAUTHENTICATED=1.
+    #[arg(long, default_value_t = false)]
+    insecure_allow_unauthenticated: bool,
 
     /// User database file path.
     #[arg(long, default_value = "data/users.json")]
@@ -446,11 +453,14 @@ enum AuthMode {
 }
 
 impl AuthMode {
-    fn parse(raw: &str) -> Self {
-        match raw.to_lowercase().as_str() {
-            "local" => AuthMode::Local,
-            "oidc" => AuthMode::Oidc,
-            _ => AuthMode::None,
+    /// `None` for an unrecognised mode, which used to fall back to `none`
+    /// (no auth) silently.
+    fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "none" => Some(AuthMode::None),
+            "local" => Some(AuthMode::Local),
+            "oidc" => Some(AuthMode::Oidc),
+            _ => None,
         }
     }
     fn as_str(&self) -> &'static str {
@@ -1392,6 +1402,46 @@ fn validate_production_web_auth(args: &Args) -> anyhow::Result<()> {
         anyhow::bail!("NM_PRODUCTION_CUTOVER requires OIDC issuer, client ID and redirect URL");
     }
     Ok(())
+}
+
+/// Environment form of `--insecure-allow-unauthenticated`.
+const INSECURE_ALLOW_UNAUTHENTICATED_ENV: &str = "NM_WEB_UI_INSECURE_ALLOW_UNAUTHENTICATED";
+
+/// Whether `--listen` binds only a loopback interface. Any host name other
+/// than `localhost` counts as reachable from elsewhere.
+fn listen_binds_loopback_only(listen: &str) -> bool {
+    let listen = listen.trim();
+    if let Ok(addr) = listen.parse::<std::net::SocketAddr>() {
+        return addr.ip().is_loopback();
+    }
+    listen
+        .rsplit_once(':')
+        .is_some_and(|(host, _)| host.eq_ignore_ascii_case("localhost"))
+}
+
+/// Refuses `--auth-mode none` on a non-loopback listener (ExecPlan G6).
+///
+/// `none` gives every caller that reaches the listener `aarnn:control`, and
+/// the default `--listen` is `0.0.0.0:8080`. Without an explicit opt-in the
+/// web UI therefore runs unauthenticated only on loopback. Returns whether
+/// the opt-in is what let it start, so the caller can warn.
+fn check_unauthenticated_listen(
+    mode: AuthMode,
+    listen: &str,
+    insecure_allow_unauthenticated: bool,
+) -> anyhow::Result<bool> {
+    if mode != AuthMode::None || listen_binds_loopback_only(listen) {
+        return Ok(false);
+    }
+    if insecure_allow_unauthenticated {
+        return Ok(true);
+    }
+    anyhow::bail!(
+        "refusing --auth-mode none on {listen}: every caller that reaches it would get \
+         aarnn:control. Use --auth-mode local or oidc, listen on loopback (127.0.0.1:8080), \
+         or, for local development only, pass --insecure-allow-unauthenticated (or set \
+         {INSECURE_ALLOW_UNAUTHENTICATED_ENV}=1)"
+    )
 }
 
 async fn cors_middleware(
@@ -2397,7 +2447,26 @@ async fn main() -> anyhow::Result<()> {
         unsafe { std::env::set_var("NM_ORCHESTRATOR_BEARER_TOKEN", token) };
     }
     validate_production_web_auth(&args)?;
-    let auth_mode_val = AuthMode::parse(&args.auth_mode);
+    let auth_mode_val = AuthMode::parse(&args.auth_mode).ok_or_else(|| {
+        anyhow::anyhow!(
+            "unknown --auth-mode '{}': use none, local or oidc",
+            args.auth_mode.trim()
+        )
+    })?;
+    let insecure_flag = args.insecure_allow_unauthenticated;
+    let insecure_allow_unauthenticated =
+        insecure_flag || env_bool(&[INSECURE_ALLOW_UNAUTHENTICATED_ENV]).unwrap_or(false);
+    if check_unauthenticated_listen(auth_mode_val, &args.listen, insecure_allow_unauthenticated)? {
+        eprintln!(
+            "[web_ui] WARNING: --auth-mode none on {} ({}): every caller that reaches this listener gets aarnn:control. Local development and lab networks only.",
+            args.listen,
+            if insecure_flag {
+                "--insecure-allow-unauthenticated"
+            } else {
+                INSECURE_ALLOW_UNAUTHENTICATED_ENV
+            }
+        );
+    }
     let central_auth = match args.central_auth_api_base.clone() {
         Some(base_url) if !base_url.trim().is_empty() => Some(Arc::new(
             CentralAuthClient::new(
@@ -12664,5 +12733,50 @@ mod tests {
         let response = neuron_cap_error_response(&err, Some(&entitlement)).unwrap();
         assert_eq!(response.status(), StatusCode::FORBIDDEN);
         assert!(neuron_cap_error_response(&anyhow::anyhow!("other"), None).is_none());
+    }
+
+    #[test]
+    fn auth_mode_parse_refuses_unknown_modes() {
+        assert_eq!(AuthMode::parse("none"), Some(AuthMode::None));
+        assert_eq!(AuthMode::parse(" Local "), Some(AuthMode::Local));
+        assert_eq!(AuthMode::parse("OIDC"), Some(AuthMode::Oidc));
+        // A typo used to mean `none`, with no auth at all.
+        assert_eq!(AuthMode::parse("odic"), None);
+        assert_eq!(AuthMode::parse(""), None);
+    }
+
+    #[test]
+    fn listen_loopback_detection() {
+        for listen in [
+            "127.0.0.1:8080",
+            "127.0.0.2:8080",
+            "[::1]:8080",
+            "localhost:8080",
+        ] {
+            assert!(listen_binds_loopback_only(listen), "{listen}");
+        }
+        for listen in ["0.0.0.0:8080", "[::]:8080", "10.0.0.5:8080", "spirit:8080"] {
+            assert!(!listen_binds_loopback_only(listen), "{listen}");
+        }
+    }
+
+    #[test]
+    fn auth_mode_none_needs_loopback_or_explicit_opt_in() {
+        // The defaults (`--listen 0.0.0.0:8080 --auth-mode none`) are refused.
+        let defaults = Args::parse_from(["web_ui"]);
+        let mode = AuthMode::parse(&defaults.auth_mode).unwrap();
+        let err = check_unauthenticated_listen(mode, &defaults.listen, false).unwrap_err();
+        assert!(err.to_string().contains("refusing --auth-mode none"));
+
+        assert!(!check_unauthenticated_listen(AuthMode::None, "127.0.0.1:8080", false).unwrap());
+        // The opt-in lets it start, and says so so the caller warns.
+        assert!(check_unauthenticated_listen(AuthMode::None, "0.0.0.0:8080", true).unwrap());
+        // Authenticated modes listen anywhere.
+        for mode in [AuthMode::Local, AuthMode::Oidc] {
+            assert!(!check_unauthenticated_listen(mode, "0.0.0.0:8080", false).unwrap());
+        }
+
+        let opted_in = Args::parse_from(["web_ui", "--insecure-allow-unauthenticated"]);
+        assert!(opted_in.insecure_allow_unauthenticated);
     }
 }
