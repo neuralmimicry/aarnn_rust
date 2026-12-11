@@ -794,3 +794,256 @@ it. Binaries (sha256): `output_silence_probe` `26c4ef2fdee26f29...`,
 `celegans_depth_probe` `e1358db113239ed0...`, `nmda_retune_configs`
 `158ddb5a93194cc4...`. Run order: one slot runs Check A stage 1, then B, C
 and D; the other runs B, C and D, then A; stage 2 last.
+
+---
+
+## Amendment 2 results
+
+**Outcome (11 Dec 2026, 18:20 UTC): the refit fails, so the release is not
+recommended.**
+- It fails Check A, the shared brain, on criterion 1 (seed 2: the output
+  stage fires under legacy and is silent under the refit) and on criterion 4
+  (newborns shift towards the left hemisphere).
+- It fails Check B for `celegans_0`: muscle output -16.4 %, against a limit
+  of +/-15 %.
+- It fails Check D for `zebrafish_0`: output stage +33.3 %.
+- It passes the three NAO networks, which round 1 failed (L0 -8.3 to -8.8 %,
+  against -20.8 % in round 1). It also passes the frozen C. elegans network
+  and the designed circuits.
+- The spike-time fix works: every upstroke step crossed the peak in every
+  run, and no output-silence run reached the -185 mV floor.
+
+Runs: 11 Dec 2026, 15:45:45-18:06:36 UTC, laptop, at most two probe
+processes at a time. Code `8652f8b6`, binaries as pre-registered
+(`output_silence_probe` `26c4ef2f...`, `celegans_depth_probe` `e1358db1...`).
+Check A used the same snapshot copy as round 1 (sha256 `b373f6aa50f74fe2...`,
+checked again before the runs). Data: `nmda-mg-block-retune/amend2/`.
+
+### Check A: production shared brain (retuned + failed: criteria 1 and 4)
+
+Stage 1: pattern `uniform`, seeds 1-3 x 2 arms, warm-up 1200 + measured 300
+steps; all six runs completed (15:45-17:52 UTC, 18-26 min each).
+
+| series | legacy per seed | retuned per seed | legacy mean | retuned mean | change | inside legacy range | criterion 2 |
+|---|---|---|---|---|---|---|---|
+| L0 (3 155-3 157 cells) | 61.22, 62.82, 61.80 | 60.91, 60.84, 61.30 | 61.95 | 61.02 | -1.5 % | no | pass |
+| L1 (6 499-6 501 cells) | 2.160, 2.550, 2.304 | 1.913, 2.036, 2.712 | 2.338 | 2.220 | -5.0 % | yes | pass |
+| output (16 cells) | 0.000, 3.125, 0.417 | 0.208, **0.000**, 3.125 | 1.181 | 1.111 | -5.9 % | yes | pass |
+
+| criterion | result |
+|---|---|
+| 1. output never silent where legacy fires | **fail**: seed 2, legacy output 3.125 Hz (15 of 16 cells), retuned 0 Hz. Seed 1: legacy silent (no constraint), retuned one cell. Seed 3: legacy 0.42 Hz (2 cells), retuned 3.1 Hz (15 cells). |
+| 2. rates within +/-15 % or inside the legacy range | pass (table above) |
+| 3. numerical health | pass: no non-finite potential; L0 saturated fraction 0.020-0.023 legacy, 0-0.001 retuned; lowest potential -107 to -109 mV in both arms; every upstroke step crossed the peak |
+| 4. growth balance | **fail**: per layer pass (L0 2.33 in [2, 3], L1 4.67 in [3, 5]), but left 6.33 outside [5, 6] and right 0.67 outside [1, 2]: of about 7 newborns per run, the refit puts 6-7 on the left, where legacy puts 5-6 |
+
+Output stage per seed. "Mean drive" is the mean synaptic current into the
+output cells; g is the time mean of the run's gate.
+
+| seed | arm | output Hz | active cells | mean drive | output weights before -> after | AMPA state | NMDA state | GABA state | g |
+|---|---|---|---|---|---|---|---|---|---|
+| 1 | legacy | 0.000 | 0 | 0.351 | 90.3 -> 102.2 | 0.222 | 0.374 | 0.248 | 0.236 |
+| 1 | retuned | 0.208 | 1 | 0.138 | 90.3 -> 99.5 | 0.228 | 0.766 | 0.317 | 0.292 |
+| 2 | legacy | 3.125 | 15 | 1.155 | 90.3 -> 92.9 | 0.477 | 0.911 | 0.251 | 0.230 |
+| 2 | retuned | 0.000 | 0 | 0.068 | 90.3 -> 96.6 | 0.203 | 0.713 | 0.347 | 0.292 |
+| 3 | legacy | 0.417 | 2 | 0.786 | 90.3 -> 102.5 | 0.363 | 0.635 | 0.221 | 0.237 |
+| 3 | retuned | 3.125 | 15 | 0.225 | 90.3 -> 90.5 | 0.390 | 0.728 | 0.383 | 0.292 |
+
+- **The drive into the output stage is still 60-94 % lower in every seed**
+  (round 1: 85-90 %). On the fit seed it matched (0.334 -> 0.346), but that
+  did not carry over. The output rate is near all-or-none: legacy fires 0,
+  15 and 2 cells; the refit fires 1, 0 and 15. So the seed-mean rate passes
+  criterion 2 while seed 2 fails criterion 1.
+- **Why: the refit never measured the output stage.** Its 16 cells (network
+  default biology, `<untyped>`) fired no spike in the fit run, so under the
+  20-spike rule they took the family's pooled point. That pool is the charge
+  ahead of L0 and L1 spikes, and it gives 0.1571. A stage that rarely fires
+  is driven by its subthreshold charge, not by charge ahead of spikes. Its
+  own all-step NMDA charge gives ratios of 0.208 on the fit seed and 0.201,
+  0.241 and 0.211 on the three legacy runs here. At 0.1571 its NMDA current
+  is about a quarter below legacy (state 0.71-0.77 times g 0.29, against
+  0.37-0.91 under legacy). Its GABA state is also higher (0.32-0.38 against
+  0.22-0.25). The fallback rule, not the
+  measurement, is what failed here.
+- The left-right shift of newborns is small in absolute terms (about one
+  newborn per run moves to the left). It is outside the legacy range of
+  three seeds, so criterion 4 fails as pre-registered.
+
+Stage 2 (`sparse_a`) was cut back to seed 1 after stage 1 failed (it cannot
+change the verdict; a seed-2 legacy run already started was stopped). It
+does not count. Seed 1 (legacy -> retuned): L0 61.4 -> 61.3 Hz (-0.1 %), L1
+2.20 -> 2.24 Hz (+2.0 %), output silent -> one cell at 0.21 Hz, mean drive
+into the output stage 0.160 -> 0.384, newborns left/right 7/0 -> 6/1,
+every upstroke crossed. Under this pattern the drive rose rather than fell,
+so the output stage's drive depends on the pattern and on plasticity during
+the run, not only on its ratio.
+
+### Check B: C. elegans (frozen retuned + passed; `celegans_0` retuned + failed)
+
+Depth probe, scripted protocol, 4000 ms, seeds 7, 11, 13 (identical, as in
+round 1), depths 5 and 3 (identical). Data: `amend2/check_b_celegans/`.
+
+| network | arm | hidden Hz | output Hz | silent / saturated hidden | synchronous frames | non-finite | V range (mV) |
+|---|---|---|---|---|---|---|---|
+| frozen | legacy | 4.99 | 14.54 | 0.007 / 0 | 0 | 0 | -185.0 to 29.98 |
+| frozen | retuned | 4.90 (-1.8 %) | 12.67 (-12.9 %) | 0.007 / 0 | 0 | 0 | -185.0 to 30.00 |
+| webots (`celegans_0`) | legacy | 5.00 | 15.29 | 0.007 / 0 | 0 | 0 | -185.0 to 30.00 |
+| webots (`celegans_0`) | retuned | 4.91 (-1.8 %) | 12.78 (**-16.4 %**) | 0.010 / 0 | 0 | 0 | -185.0 to 30.00 |
+
+- The depth probe's potential range reaches the -185 mV floor in both arms,
+  legacy included, as in round 1.
+- **Frozen passes; `celegans_0` fails** the output criterion (+/-15 %) at
+  -16.4 %, at both depths and every seed. This is the risk the fit record
+  named: the body-wall muscles' refit ratio is 0.1999 (round 1 0.2203, which
+  gave -12.7 %). The mean positive current into the muscles falls 24-27 %
+  (legacy 3.24-3.40, retuned 2.47).
+- Per muscle row (`celegans_0`): ventral -17.6 to -19.3 %, dorsal -12.3 to
+  -14.6 %. Upstream, the cholinergic motor neurons fire 1-3 % less and the
+  GABAergic ones (VD, DD; ratio 0.1904) 10-12 % less, so the loss is mostly
+  the muscles' own NMDA share.
+- **Exploratory, outside the verdict** (run after the failure was seen,
+  `celegans_0`, depth 5, seed 7, every other type at its refit ratio):
+
+  | `Muscle:body_wall` ratio | output Hz | vs legacy |
+  |---|---|---|
+  | 0.1999 (refit, explicit file) | 12.78 | -16.4 % |
+  | 0.2203 (round 1) | 13.34 | -12.8 % |
+  | 0.25 (unconverted) | 14.09 | -7.8 % |
+
+  Even with the muscles unconverted the output stays 7.8 % low, so the
+  motor and interneuron ratios carry part of the loss too. Data:
+  `amend2/exploratory_celegans_muscle/`.
+- Why the fit undershoots here: C. elegans cells fire at 4-17 Hz, so the
+  charge that leads up to a spike is spread over an interspike interval of
+  60-250 ms, ten times the 10 ms window. On the fit runs the muscles' ratio
+  rises with the window: 0.154 (2 ms), 0.179 (5), 0.200 (10), 0.219 (20),
+  0.237 (50 ms); the motor neurons' likewise (cholinergic 0.185 -> 0.250). The
+  fit seed already showed the undershoot (`celegans_0` output -9.9 %); the
+  scripted protocol, with its volleys, deepens it. A longer window does not
+  suit the shared brain, whose output drive collapsed at 20 ms (fit record,
+  candidate 3). A window scaled to each type's interspike interval would
+  give both, but it is a new rule and has not been fitted or validated.
+
+### Check C: designed circuits with growth on (retuned + passed)
+
+Output-silence probe, `--set growth_enabled=true` in both arms, five
+patterns, seeds 1-3, 1000 + 4000 steps. Data: `amend2/check_c_designed/`.
+All four circuits pass every criterion; every rate is identical between the
+arms to the printed precision for every pattern and seed, as in round 1.
+
+| network | hidden rate (all patterns, both arms) | output rate legacy = retuned | newborns per run | newborn type | max newborn NMDA state | identical pattern runs |
+|---|---|---|---|---|---|---|
+| `nao_teach_1` | 0.013 Hz | 217.4 Hz | 4 | network default (`<untyped>`) | 0 | 9 of 15 |
+| `d1_mod` | 0 Hz | 69.8-84.0 Hz | 4 | `Growth:newborn` | 0.0002 | 0 of 15 (currents differ in the fourth decimal) |
+| `d1_nonmod` | 0 Hz | 71.1-76.1 Hz | 4 | `Growth:newborn` | 0.0002 | 0 of 15 |
+| `gnatc` | 0 Hz | 69.4-83.6 Hz | 4 | `Growth:newborn` | 0.0004 | 0 of 15 |
+
+### Check D: fleet networks (`nao_0`, `nao_webots_body`, `nao_plus_body` retuned + passed; `zebrafish_0` retuned + failed)
+
+Output-silence probe, `uniform` 20 Hz, seeds 1-3, 1000 + 250 steps. Data:
+`amend2/check_d_fleet/`.
+
+| network | series | legacy per seed | retuned per seed | legacy mean | retuned mean | change | criteria 1-4 |
+|---|---|---|---|---|---|---|---|
+| `nao_0` | L0 | 198.7, 198.7, 198.5 | 180.5, 180.1, 182.7 | 198.6 | 181.1 | -8.8 % | pass |
+| `nao_webots_body` (#128) | L0 | 197.2, 197.5, 197.1 | 180.2, 180.7, 181.6 | 197.3 | 180.8 | -8.3 % | pass |
+| `nao_plus_body` (#129) | L0 | 197.1, 197.6, 197.0 | 179.8, 181.0, 179.4 | 197.2 | 180.1 | -8.7 % | pass |
+| all three | L1-L3, output | 0 | 0 | 0 | 0 | equal | pass |
+| `zebrafish_0` | L0 | 178.8, 179.6, 179.2 | 164.6, 164.8, 164.6 | 179.2 | 164.7 | -8.1 % | pass |
+| `zebrafish_0` | output | 4.13, 4.25, 4.00 | 4.75, 5.63, 6.13 | 4.13 | 5.50 | **+33.3 %** | **fails 2** |
+
+- NAO networks: no non-finite potential; L0 saturated fraction 0.33-0.35
+  legacy, 0.333 retuned; 5 L0 newborns (all left) per run in both arms.
+  Round 1 gave `nao_0` -20.8 %.
+- **`zebrafish_0` fails criterion 2 on its output stage**, +33.3 % (15-16
+  -> 21-23 active output cells; legacy range 4.00-4.25 Hz). L0 (-8.1 %)
+  passes; saturated fraction 0.198 in both arms; no newborns in either arm;
+  no non-finite potential. Round 1: L0 -14.6 %, output +105.6 %. As in round
+  1 and on the fit seed (+22 %), the output moves against L0: the zebrafish
+  profile's output gain floor rescales the output current to a fixed peak
+  every step, and the mean drive into the output cells rises 3.5-4.5 times
+  (0.24-0.43 -> 1.08-1.68). Closing it needs L0 itself matched, not a change
+  at the output cells.
+- **Spike upstrokes.** In every output-silence run of both arms (Checks A and
+  D), every step that started on an upstroke crossed the peak (`nao_0` retuned:
+  2 199-2 236 such steps per run, of which 1 109-1 141 were refractory-blocked
+  and reset without a spike, as under legacy). In the NAO networks the
+  lowest potential is -106.4 to -106.6 mV retuned (legacy -89.5 to -90.2 mV);
+  2.6-2.9 % of the sampled cell-steps lie below -90 mV, the after-hyperpolarisation described in
+  the pre-registration. Before the step-gate fix, the first candidate drove
+  `nao_0` cells to -185 mV.
+- **`zebrafish_0` spends far more time hyperpolarised.** No cell reaches the
+  floor (lowest -106.2 mV) and every upstroke crosses, but 27 % of its
+  sampled cell-steps lie between -106 and -90 mV under the block (legacy
+  none; NAO 2.6-2.9 %). These are the after-hyperpolarisations of cells
+  firing near 165 Hz with a large recovery variable: there the block passes
+  almost no NMDA current, where the legacy gate's deposits, scaled at their
+  arrival potential, kept depolarising the cell. It is the model's dynamics,
+  not an artefact, and no criterion covers it, but it is a large change in
+  the operating point and belongs with the zebrafish follow-up. (The
+  pre-registration listed the 27 % seen with candidate 1 under the upstroke
+  bug. That was wrong: the fix removed the -185 mV floor, not this, and the
+  fit-seed run of the chosen candidate, made after the fix, already showed
+  27 %; the fit record missed it.)
+
+### Verdicts (amendment 2)
+
+| network | verdict | failed criteria / notes |
+|---|---|---|
+| Shared brain `neuralmimicry-shared-snn` (Check A) | **retuned + failed** | criterion 1 (`uniform` seed 2: output 3.1 Hz -> silent) and criterion 4 (newborns left 6.33 vs [5, 6], right 0.67 vs [1, 2]). L0 -1.5 %, L1 -5.0 %, output seed mean -5.9 %, health passes; output drive -60 to -94 %. |
+| C. elegans frozen (Check B) | **retuned + passed** | hidden -1.8 %, output -12.9 % |
+| `celegans_0` (Check B) | **retuned + failed** | output (muscles) -16.4 % (limit +/-15 %); hidden -1.8 % |
+| Designed circuits `nao_teach_1`, `d1_mod`, `d1_nonmod`, `gnatc` (Check C) | **retuned + passed** | identical rates; family not measured, so its conversion is round 1's |
+| `nao_0` (Check D) | **retuned + passed** | L0 -8.8 % (round 1 -20.8 %) |
+| `nao_webots_body` (#128, Check D) | **retuned + passed** | L0 -8.3 % |
+| `nao_plus_body` (#129, Check D) | **retuned + passed** | L0 -8.7 % |
+| `zebrafish_0` (Check D) | **retuned + failed** | criterion 2: output +33.3 % (L0 -8.1 % passes); 27 % of cell-steps below -90 mV |
+| `drosophila_banc_0`, `drosophila_fafb_0` | **not run** | too slow; band rule, unchanged from round 1 |
+| Tenant startup template | not run separately | HumanBrain at 0.04: converts with the shared brain's table |
+
+**Release decision under the pre-registered rule: not recommended.** Check A
+fails, and `celegans_0` and `zebrafish_0` fail. Nothing was deployed;
+production keeps 388aa55 and the legacy gate. "What the #105 deploy needs"
+in round 1 still applies whenever a retune passes.
+
+**What amendment 2 shows, for the next iteration** (each item would need its
+own pre-registered amendment and a full rerun):
+- **Measured operating points fix the saturated NAO networks.** Their L0
+  went from -20.8 % to -8.3 to -8.8 %. The step-gate fix is a bug fix in
+  its own right and should stay whatever the ratios become.
+- **A stage that rarely fires needs its own subthreshold charge, not the
+  family's spike pool.** This covers the shared brain's output stage: from
+  0.157 to about 0.20-0.24, measured on legacy runs.
+- **The 10 ms window is too short for slowly firing cells.** C. elegans
+  fires at 4-17 Hz. A window tied to each type's interspike interval would
+  serve both C. elegans and the fast networks, but it is untested.
+- **Saturated layers stay about 8 % low** (NAO, zebrafish L0). Through its
+  output gain floor, the zebrafish output moves opposite to L0, so it needs
+  L0 matched more closely. The zebrafish network also spends 27 % of its
+  time below -90 mV under the block.
+
+### Kept for the next iteration (amendment 2)
+
+Laptop, `~/.cache/aarnn-nmda-retune/`. None of this is in the repository.
+- `bin5/`: the validation binaries built from `8652f8b6`, with `SHA256SUMS`.
+  Also kept: `bin2/`, `bin3a/` and `bin3b/`, the fit-phase builds that
+  produced the fit record's runs (from the working tree before `8652f8b6`),
+  and the round-1 binaries in `bin/`.
+- `snap/shared.snapshot.json`: the production snapshot copy (2.6 GB, sha256
+  `b373f6aa50f74fe2...`), kept because Check A failed again.
+- `nets/` and `nets2/`: the fleet, C. elegans and designed networks as
+  tested. `nets2/` holds `nao_webots_body` and `nao_plus_body`.
+- `nets_x/`: the exploratory muscle-ratio files.
+- `out2/`: the fit runs. `out3/`: the validation runs, the stage-2 seed-1
+  pair and the muscle sweep. Both have the full per-type voltage histograms
+  and the spike-triggered traces at 2, 5, 10, 20 and 50 ms, so another
+  window or fallback rule can be fitted without new runs.
+- `ratios2/`, `ratios3/` and `ratios_x/`: per-type ratios for every window,
+  from `occupancy_fit.py`.
+- `scheduler2/` (slot scripts, job lists, `cmp.py`, `outstage.py`,
+  `upcheck.py`) and `logs3/`.
+
+Deleted:
+- the compile cache `~/.cache/aarnn-targets/nmda-retune2`;
+- `bin4/`, a pre-final build that produced no recorded run;
+- the partial outputs of the stopped stage-2 seed-2 run.
