@@ -329,7 +329,7 @@
       "bio_params": {
         "izh_preset": "RS",
         "synaptic_gain": 1.05,
-        "nmda_ratio": 0.2765
+        "nmda_ratio": 0.3009
       }
     },
     {
@@ -337,7 +337,7 @@
       "bio_params": {
         "izh_preset": "RS",
         "synaptic_gain": 1.0,
-        "nmda_ratio": 0.3011
+        "nmda_ratio": 0.3333
       }
     },
     {
@@ -345,7 +345,7 @@
       "bio_params": {
         "izh_preset": "FS",
         "synaptic_gain": 0.95,
-        "nmda_ratio": 0.1445
+        "nmda_ratio": 0.1513
       }
     },
     {
@@ -353,7 +353,7 @@
       "bio_params": {
         "izh_preset": "CH",
         "synaptic_gain": 1.15,
-        "nmda_ratio": 0.1413
+        "nmda_ratio": 0.1375
       }
     },
     {
@@ -362,7 +362,7 @@
         "izh_preset": "IB",
         "neuromodulation_enabled": true,
         "synaptic_gain": 0.9,
-        "nmda_ratio": 0.1593
+        "nmda_ratio": 0.1555
       }
     }
   ],
@@ -519,7 +519,7 @@
     "ampa_tau_ms": 5.0,
     "nmda_tau_ms": 100.0,
     "gaba_tau_ms": 10.0,
-    "nmda_ratio": 0.1896,
+    "nmda_ratio": 0.1928,
     "synaptic_gain": 1.0,
     "dendritic_active_enabled": true,
     "dendritic_ca_tau_ms": 120.0,

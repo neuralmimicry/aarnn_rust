@@ -62,17 +62,27 @@
 //! input-layer firing) and for output stages that rest between volleys. For
 //! the network families the platform ships, the conversion therefore uses
 //! the operating point measured on a legacy-gate run of the network
-//! ([`MEASURED_OPERATING_POINTS`], amendment 2 of the QA record): the NMDA
-//! charge that led up to each type's spikes, weighted by how closely it
-//! preceded them, under the legacy gate and under the block on the same
-//! voltage trajectory, and `r' = r q_legacy / q_mg` keeps it. This covers
-//! the after-hyperpolarisation of a cell firing near 200 Hz, where the block
-//! passes little, and only the approach to threshold of a cell resting
-//! between volleys, where it passes more. A type of a measured family with
-//! too few spikes in the measured run takes the family's pooled point; a
-//! family that was not measured keeps the band. A biomimicry profile applied
-//! to a new network under the block ([`retune_profile_nmda_for_mg_block`])
-//! takes the same ratios as a legacy network of its family.
+//! ([`MEASURED_OPERATING_POINTS`], amendment 3 of the QA record): the NMDA
+//! charge each type receives under the legacy gate and under the block,
+//! and `r' = r q_legacy / q_mg`, corrected by a closed loop, keeps it.
+//! - A type that fires counts the charge that led up to its spikes,
+//!   weighted by how closely it preceded them over a window of the type's
+//!   own interspike interval: the whole interval of a cell firing near
+//!   200 Hz (including its after-hyperpolarisation, where the block passes
+//!   little), and the approach to threshold of a slowly firing cell.
+//! - A type that rarely fires (a resting output stage) counts its whole
+//!   subthreshold charge.
+//! - The charges are first measured on the legacy run's voltage trajectory.
+//!   Under the block the trajectory moves (a saturated cell's
+//!   after-hyperpolarisation deepens and its recurrent input falls), so two
+//!   damped steps of a closed loop then match the charge the block passes
+//!   on its own trajectory.
+//!
+//! A type of a measured family with no entry of its own takes the family's
+//! pooled point; a family that was not measured keeps the band. A
+//! biomimicry profile applied to a new network under the block
+//! ([`retune_profile_nmda_for_mg_block`]) takes the same ratios as a legacy
+//! network of its family.
 //!
 //! # When it runs
 //!
@@ -115,35 +125,50 @@ pub const NETWORK_DEFAULT_TYPE: &str = "<default>";
 /// input in the measured run to fit it).
 pub const FAMILY_WIDE_TYPE: &str = "*";
 
-/// Time constant of the spike-triggered window the measured operating
-/// points were taken with (ms); see [`MeasuredOperatingPoint`].
-pub const MEASURED_WINDOW_MS: f64 = 10.0;
+/// How a [`MeasuredOperatingPoint`] counts a type's NMDA charge.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OperatingBasis {
+    /// The charge that led up to the type's spikes, per spike: each step's
+    /// current counts with weight `sum over the cell's later spikes of
+    /// exp(-(t_spike - t) / window_ms)`.
+    SpikeTriggered,
+    /// The whole charge, per cell-step: for a type that fired too few spikes
+    /// in the measured run (fewer than 20), whose firing its subthreshold
+    /// charge decides.
+    AllSteps,
+}
 
-/// Measured legacy operating point of one cell type of a network family.
+/// Measured operating point of one cell type of a network family.
 ///
-/// The NMDA charge that led up to the type's spikes on a legacy-gate run of
-/// the network, per spike and per unit `nmda_ratio`, pooled over every
-/// population the type occurs in. Each step's NMDA current counts with
-/// weight `sum over the cell's later spikes of exp(-(t_spike - t) / tau)`,
-/// `tau` = [`MEASURED_WINDOW_MS`]:
+/// The NMDA charge the type received on a legacy-gate run of the network,
+/// per unit `nmda_ratio`, pooled over every population the type occurs in,
+/// counted as [`OperatingBasis`] says:
 /// - `legacy_nmda_charge`: under the legacy gate, which scaled each deposit
-///   once by the sigmoid at the potential it arrived at (deposits that
-///   arrive while a volley or a burst has depolarised the cell count with
-///   their larger gate);
+///   once by the sigmoid at the potential it arrived at;
 /// - `mg_nmda_charge`: what the Mg2+ block ([`MgBlock::step_gate`]) passes
 ///   on the same voltage trajectory, applied at every step of each
 ///   deposit's decay.
 ///
 /// Steps that start on a spike upstroke and cross the spike peak are left
 /// out: the cell is reset within the step, so their current never reaches
-/// the membrane, whichever gate. The window weights the charge by how
-/// closely it preceded a spike, so it covers the whole interspike interval
-/// of a cell firing near saturation (including its after-hyperpolarisation,
-/// where the block passes little) and only the approach to threshold of a
-/// cell that rests between input volleys (where the block passes more than
-/// the legacy gate). The measurement is `examples/output_silence_probe`
-/// (`pre_spike`), fit seed 99, recorded in
-/// `docs/qa/nmda-mg-block-retune.md` (amendment 2).
+/// the membrane, whichever gate.
+///
+/// `window_ms` is the type's interspike interval (the spike-weighted
+/// geometric mean over its populations, bounded to the 2-50 ms the probe
+/// records): it covers the whole interval of a cell firing near saturation
+/// (including its after-hyperpolarisation, where the block passes little)
+/// and the approach to threshold of a slowly firing cell.
+///
+/// `closed_loop` corrects for the trajectory moving under the block: two
+/// runs of the network under the block, each followed by a half step
+/// `r <- r (Q_legacy / Q_mg)^(1/2)` that matches the charge the block
+/// passes on its own trajectory (`Q_mg`) to the legacy charge (`Q_legacy`).
+/// It is the final ratio over the open-loop one.
+///
+/// The measurement is `examples/output_silence_probe` (`pre_spike`,
+/// `fit_sums`), fit seed 99, and the fit is
+/// `docs/qa/nmda-mg-block-retune/scripts/isi_fit.py`, recorded in
+/// `docs/qa/nmda-mg-block-retune.md` (amendment 3).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct MeasuredOperatingPoint {
     /// Clumping design of the network family.
@@ -152,15 +177,19 @@ pub struct MeasuredOperatingPoint {
     pub sensitivity: f32,
     /// Cell type, or [`NETWORK_DEFAULT_TYPE`], or [`FAMILY_WIDE_TYPE`].
     pub cell_type: &'static str,
+    pub basis: OperatingBasis,
+    /// Spike-triggered window (ms); 0 for [`OperatingBasis::AllSteps`].
+    pub window_ms: f64,
     pub legacy_nmda_charge: f64,
     pub mg_nmda_charge: f64,
+    pub closed_loop: f64,
 }
 
 impl MeasuredOperatingPoint {
     /// The NMDA ratio that gives a type with legacy ratio `legacy_ratio` the
-    /// same NMDA charge ahead of its spikes under the block as under the
-    /// legacy gate: `r' = r q_legacy / q_mg`. Bounded to [0, 1]; `None` when
-    /// the block passes no charge here.
+    /// same NMDA charge under the block as under the legacy gate:
+    /// `r' = r (q_legacy / q_mg) closed_loop`. Bounded to [0, 1]; `None`
+    /// when the block passes no charge here.
     ///
     /// The gate change acts on the NMDA conductance only, so it is the NMDA
     /// charge that is kept; the AMPA share changes with the ratio by
@@ -169,29 +198,44 @@ impl MeasuredOperatingPoint {
     /// size and the ratio barely changes their sum.)
     pub fn equivalent_ratio(&self, legacy_ratio: f64) -> Option<f64> {
         let (q_legacy, q_mg) = (self.legacy_nmda_charge, self.mg_nmda_charge);
-        if !(legacy_ratio.is_finite() && q_legacy.is_finite() && q_mg.is_finite() && q_mg > 0.0) {
+        if !(legacy_ratio.is_finite()
+            && q_legacy.is_finite()
+            && q_mg.is_finite()
+            && q_mg > 0.0
+            && self.closed_loop.is_finite()
+            && self.closed_loop > 0.0)
+        {
             return None;
         }
-        let r = legacy_ratio * q_legacy / q_mg;
+        let r = legacy_ratio * q_legacy / q_mg * self.closed_loop;
         r.is_finite().then(|| r.clamp(0.0, 1.0))
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 const fn point(
     design: ClumpingDesign,
     sensitivity: f32,
     cell_type: &'static str,
+    basis: OperatingBasis,
+    window_ms: f64,
     legacy_nmda_charge: f64,
     mg_nmda_charge: f64,
+    closed_loop: f64,
 ) -> MeasuredOperatingPoint {
     MeasuredOperatingPoint {
         design,
         sensitivity,
         cell_type,
+        basis,
+        window_ms,
         legacy_nmda_charge,
         mg_nmda_charge,
+        closed_loop,
     }
 }
+
+use OperatingBasis::{AllSteps, SpikeTriggered};
 
 /// Legacy operating points measured on the networks the platform ships
 /// (see [`MeasuredOperatingPoint`]). A cell type of a family listed here is
@@ -200,10 +244,11 @@ const fn point(
 /// keeps the operating band ([`mg_equivalent_nmda_ratio`]).
 ///
 /// Legacy-gate runs of `examples/output_silence_probe`, pattern `uniform`
-/// (20 Hz), fit seed 99, window [`MEASURED_WINDOW_MS`]; types with fewer
-/// than 20 spikes are pooled into `*` only. Generated by
-/// `docs/qa/nmda-mg-block-retune/scripts/occupancy_fit.py --form pre:10
-/// --match nmda --rust-family DESIGN:SENSITIVITY` (amendment 2):
+/// (20 Hz), fit seed 99, then two closed-loop runs per network under the
+/// block. Types with too little NMDA input in the measured runs are pooled
+/// into `*` only. Generated by
+/// `docs/qa/nmda-mg-block-retune/scripts/isi_fit.py --legacy ... --block0
+/// ... --block1 ... --rust-family DESIGN:SENSITIVITY` (amendment 3):
 /// - HumanBrain 0.04: the production shared brain (`neuralmimicry-shared-snn`);
 /// - HumanBrain 0.06: the NAO fleet network (`nao_0`, `nao_webots_body`,
 ///   `nao_plus_body`, pooled);
@@ -213,39 +258,43 @@ const fn point(
 #[rustfmt::skip]
 pub const MEASURED_OPERATING_POINTS: &[MeasuredOperatingPoint] = &[
     // HumanBrain, legacy sensitivity 0.04
-    point(ClumpingDesign::HumanBrain, 0.04, "*", 310.4047, 494.0592),
-    point(ClumpingDesign::HumanBrain, 0.04, "Interneuron", 159.5883, 268.9014),
-    point(ClumpingDesign::HumanBrain, 0.04, "L2_3_Pyramidal", 245.0467, 419.7570),
-    point(ClumpingDesign::HumanBrain, 0.04, "L5_Pyramidal", 296.7756, 496.1507),
-    point(ClumpingDesign::HumanBrain, 0.04, "L6_Corticothalamic", 242.5011, 422.6791),
-    point(ClumpingDesign::HumanBrain, 0.04, "PV_Interneuron", 406.6950, 577.8629),
-    point(ClumpingDesign::HumanBrain, 0.04, "Pyramidal", 185.0308, 302.8170),
-    point(ClumpingDesign::HumanBrain, 0.04, "SOM_Interneuron", 310.6551, 490.5752),
-    point(ClumpingDesign::HumanBrain, 0.04, "VIP_Interneuron", 282.0913, 497.1653),
+    point(ClumpingDesign::HumanBrain, 0.04, "*", SpikeTriggered, 16.862, 532.914, 783.668, 1.110109),
+    point(ClumpingDesign::HumanBrain, 0.04, "<default>", AllSteps, 0.000, 1.78783, 2.14605, 2.835212),
+    point(ClumpingDesign::HumanBrain, 0.04, "Interneuron", SpikeTriggered, 50.000, 767.045, 1042.35, 1.154209),
+    point(ClumpingDesign::HumanBrain, 0.04, "L2_3_Pyramidal", SpikeTriggered, 32.233, 846.671, 1159.84, 1.110720),
+    point(ClumpingDesign::HumanBrain, 0.04, "L5_Pyramidal", SpikeTriggered, 16.673, 504.885, 766.849, 1.056618),
+    point(ClumpingDesign::HumanBrain, 0.04, "L6_Corticothalamic", SpikeTriggered, 35.360, 907.655, 1247.09, 1.104732),
+    point(ClumpingDesign::HumanBrain, 0.04, "PV_Interneuron", SpikeTriggered, 7.042, 308.057, 445.333, 1.112264),
+    point(ClumpingDesign::HumanBrain, 0.04, "Pyramidal", SpikeTriggered, 50.000, 869.851, 1129.91, 1.228383),
+    point(ClumpingDesign::HumanBrain, 0.04, "SOM_Interneuron", SpikeTriggered, 15.601, 499.439, 738.95, 1.084637),
+    point(ClumpingDesign::HumanBrain, 0.04, "VIP_Interneuron", SpikeTriggered, 27.423, 828.854, 1193.84, 1.089114),
     // HumanBrain, legacy sensitivity 0.06
-    point(ClumpingDesign::HumanBrain, 0.06, "*", 1027.5020, 1355.0495),
-    point(ClumpingDesign::HumanBrain, 0.06, "Interneuron", 851.8443, 1474.1876),
-    point(ClumpingDesign::HumanBrain, 0.06, "Motor", 1205.3847, 2132.7959),
-    point(ClumpingDesign::HumanBrain, 0.06, "Neuromodulatory", 1072.8562, 1683.8926),
-    point(ClumpingDesign::HumanBrain, 0.06, "Pyramidal", 1066.4819, 964.1074),
-    point(ClumpingDesign::HumanBrain, 0.06, "Sensory", 1102.4303, 915.2506),
+    point(ClumpingDesign::HumanBrain, 0.06, "*", SpikeTriggered, 4.858, 543.147, 735.89, 1.045092),
+    point(ClumpingDesign::HumanBrain, 0.06, "Interneuron", SpikeTriggered, 3.753, 377.94, 669.744, 1.072424),
+    point(ClumpingDesign::HumanBrain, 0.06, "Motor", SpikeTriggered, 3.942, 555.714, 998.18, 0.987932),
+    point(ClumpingDesign::HumanBrain, 0.06, "Neuromodulatory", SpikeTriggered, 5.550, 661.452, 1066.61, 1.002796),
+    point(ClumpingDesign::HumanBrain, 0.06, "Pyramidal", SpikeTriggered, 5.935, 696.44, 646.997, 1.118182),
+    point(ClumpingDesign::HumanBrain, 0.06, "Sensory", SpikeTriggered, 6.170, 745.209, 633.739, 1.133793),
     // ZebraFish, legacy sensitivity 0.025
-    point(ClumpingDesign::ZebraFish, 0.025, "*", 1253.0041, 1298.8470),
-    point(ClumpingDesign::ZebraFish, 0.025, "Interneuron", 1233.4882, 1597.1358),
-    point(ClumpingDesign::ZebraFish, 0.025, "Motor", 1235.2071, 1194.9094),
-    point(ClumpingDesign::ZebraFish, 0.025, "Sensory", 1286.7437, 1123.6811),
+    point(ClumpingDesign::ZebraFish, 0.025, "*", SpikeTriggered, 5.364, 733.363, 776.457, 1.064000),
+    point(ClumpingDesign::ZebraFish, 0.025, "Interneuron", SpikeTriggered, 3.441, 509.168, 671.521, 1.032988),
+    point(ClumpingDesign::ZebraFish, 0.025, "Motor", SpikeTriggered, 6.576, 894.971, 879.996, 1.093364),
+    point(ClumpingDesign::ZebraFish, 0.025, "Sensory", SpikeTriggered, 6.660, 940.448, 836.339, 1.118658),
     // NematodeWorm, legacy sensitivity 0.02
-    point(ClumpingDesign::NematodeWorm, 0.02, "*", 9.6519, 11.1710),
-    point(ClumpingDesign::NematodeWorm, 0.02, "Interneuron:acetylcholine", 18.2365, 20.3031),
-    point(ClumpingDesign::NematodeWorm, 0.02, "Interneuron:glutamate", 17.3152, 19.0833),
-    point(ClumpingDesign::NematodeWorm, 0.02, "Motor:GABA", 21.5657, 28.3229),
-    point(ClumpingDesign::NematodeWorm, 0.02, "Motor:acetylcholine", 16.0081, 18.4154),
-    point(ClumpingDesign::NematodeWorm, 0.02, "Muscle:body_wall", 0.6085, 0.7611),
-    point(ClumpingDesign::NematodeWorm, 0.02, "Neuromodulatory:dopamine", 23.0255, 24.9908),
-    point(ClumpingDesign::NematodeWorm, 0.02, "Neuromodulatory:serotonin", 28.7467, 29.4330),
-    point(ClumpingDesign::NematodeWorm, 0.02, "Pharyngeal:acetylcholine", 7.3964, 8.2149),
-    point(ClumpingDesign::NematodeWorm, 0.02, "Pharyngeal:glutamate", 12.8794, 15.3754),
-    point(ClumpingDesign::NematodeWorm, 0.02, "Sensory:glutamate", 15.6758, 17.4020),
+    point(ClumpingDesign::NematodeWorm, 0.02, "*", SpikeTriggered, 50.000, 28.5997, 29.5563, 1.019265),
+    point(ClumpingDesign::NematodeWorm, 0.02, "Interneuron:acetylcholine", SpikeTriggered, 50.000, 47.6523, 47.226, 0.956565),
+    point(ClumpingDesign::NematodeWorm, 0.02, "Interneuron:glutamate", SpikeTriggered, 50.000, 46.6964, 46.1015, 0.989389),
+    point(ClumpingDesign::NematodeWorm, 0.02, "Interneuron:neuropeptide", AllSteps, 0.000, 0.239609, 0.224254, 1.067083),
+    point(ClumpingDesign::NematodeWorm, 0.02, "Motor:GABA", SpikeTriggered, 50.000, 76.0648, 91.3467, 1.139511),
+    point(ClumpingDesign::NematodeWorm, 0.02, "Motor:acetylcholine", SpikeTriggered, 50.000, 46.9206, 46.8994, 1.043700),
+    point(ClumpingDesign::NematodeWorm, 0.02, "Muscle:body_wall", SpikeTriggered, 50.000, 2.70053, 2.84305, 1.156787),
+    point(ClumpingDesign::NematodeWorm, 0.02, "Neuromodulatory:dopamine", SpikeTriggered, 50.000, 72.1163, 70.2905, 1.031054),
+    point(ClumpingDesign::NematodeWorm, 0.02, "Neuromodulatory:serotonin", SpikeTriggered, 50.000, 99.6149, 93.014, 1.055157),
+    point(ClumpingDesign::NematodeWorm, 0.02, "Pharyngeal:acetylcholine", SpikeTriggered, 50.000, 12.9788, 13.5779, 0.865955),
+    point(ClumpingDesign::NematodeWorm, 0.02, "Pharyngeal:glutamate", SpikeTriggered, 50.000, 24.8213, 26.5373, 0.891209),
+    point(ClumpingDesign::NematodeWorm, 0.02, "Pharyngeal:unknown", AllSteps, 0.000, 0.344923, 0.290654, 1.070452),
+    point(ClumpingDesign::NematodeWorm, 0.02, "Sensory:acetylcholine", AllSteps, 0.000, 0.186693, 0.162083, 1.041413),
+    point(ClumpingDesign::NematodeWorm, 0.02, "Sensory:glutamate", SpikeTriggered, 50.000, 40.614, 39.6934, 0.977332),
 ];
 
 /// The measured operating point of `cell_type` (`None`: the network default)
@@ -796,20 +845,29 @@ mod tests {
         assert!(som.nmda_ratio < 0.25, "{}", som.nmda_ratio);
         let want = |name, bio| family_equivalent(ClumpingDesign::HumanBrain, 0.04, name, bio);
         assert!((pyr.nmda_ratio - want(Some("Pyramidal"), pyr)).abs() < 1e-12);
-        // SOM has no point of its own, nor has the network default: both
-        // take the family-wide point.
+        // SOM has no point of its own: it takes the family-wide point. The
+        // network default has its own (all-step) point.
         assert!((som.nmda_ratio - want(Some("SOM"), som)).abs() < 1e-12);
-        assert_eq!(cfg.aarnn_bio.nmda_ratio, som.nmda_ratio);
+        let default_bio = &cfg.aarnn_bio;
+        assert!((default_bio.nmda_ratio - want(None, default_bio)).abs() < 1e-12);
         assert_ne!(pyr.nmda_ratio, som.nmda_ratio);
         assert_eq!(cfg.neuron_types[2].bio_params.nmda_ratio, 0.0);
-        // Saved and loaded again: the field is present, nothing changes.
+        // Saved and loaded again: the field is present, nothing changes. (The
+        // reference is the same text read without the conversion: serde_json
+        // may read a float back one ulp off.)
+        let plain = |text: &str| serde_json::from_str::<NetworkConfig>(text).unwrap();
         let saved = serde_json::to_string(&cfg).unwrap();
         let again = network_config_from_json_str(&saved).unwrap();
-        assert_eq!(again, cfg);
+        assert_eq!(again, plain(&saved));
+        assert!((again.neuron_types[0].bio_params.nmda_ratio - pyr.nmda_ratio).abs() < 1e-12);
         cfg.aarnn_nmda_gate_model = NmdaGateModel::LegacyInputSigmoid;
         let explicit = serde_json::to_string(&cfg).unwrap();
         let kept = network_config_from_json_str(&explicit).unwrap();
-        assert_eq!(kept, cfg);
+        assert_eq!(kept, plain(&explicit));
+        assert_eq!(
+            kept.aarnn_nmda_gate_model,
+            NmdaGateModel::LegacyInputSigmoid
+        );
     }
 
     #[test]
@@ -831,7 +889,14 @@ mod tests {
         .unwrap();
         assert_eq!(cfg.aarnn_nmda_gate_model, NmdaGateModel::MgBlock);
         let r = cfg.aarnn_bio.nmda_ratio;
-        assert!(r > 0.1 && r < 0.25, "{r}");
+        let want = family_equivalent(
+            ClumpingDesign::HumanBrain,
+            0.04,
+            None,
+            &AarnnBioParams::default(),
+        );
+        assert!((r - want).abs() < 1e-12, "{r}");
+        assert_ne!(r, LEGACY_PROFILE_NMDA_RATIO);
         crate::config::apply_clumping_design(&mut cfg, crate::config::ClumpingDesign::HumanBrain);
         assert!(!cfg.neuron_types.is_empty());
         for t in &cfg.neuron_types {
@@ -854,7 +919,7 @@ mod tests {
             let r = t.bio_params.nmda_ratio;
             let want = family_equivalent(design, s, Some(&t.name), &t.bio_params);
             assert!((r - want).abs() < 1e-12, "{} {r} {want}", t.name);
-            assert!(r > 0.1 && r < 0.2, "{} {r}", t.name);
+            assert!(r > 0.1 && r < 0.3, "{} {r}", t.name);
         }
         // The C. elegans profile is a measured family too.
         let mut worm = NetworkConfig {
@@ -926,13 +991,27 @@ mod tests {
             design: ClumpingDesign::HumanBrain,
             sensitivity: 0.04,
             cell_type: "Pyramidal",
+            basis: OperatingBasis::SpikeTriggered,
+            window_ms: 10.0,
             legacy_nmda_charge: 27.0,
             mg_nmda_charge: 31.0,
+            closed_loop: 1.0,
         };
         let r = 0.25;
         let r2 = p.equivalent_ratio(r).unwrap();
         assert!((r * p.legacy_nmda_charge - r2 * p.mg_nmda_charge).abs() < 1e-12);
         assert!(r2 < r);
+        // The closed loop scales the open-loop ratio.
+        let looped = MeasuredOperatingPoint {
+            closed_loop: 1.1,
+            ..p
+        };
+        assert!((looped.equivalent_ratio(r).unwrap() - 1.1 * r2).abs() < 1e-12);
+        let broken = MeasuredOperatingPoint {
+            closed_loop: f64::NAN,
+            ..p
+        };
+        assert_eq!(broken.equivalent_ratio(r), None);
         // A block that passes less ahead of the spikes needs a larger ratio,
         // bounded to 1.
         let weak = MeasuredOperatingPoint {
@@ -952,6 +1031,39 @@ mod tests {
         };
         assert_eq!(none.equivalent_ratio(r), None);
         assert_eq!(p.equivalent_ratio(f64::NAN), None);
+    }
+
+    #[test]
+    fn measured_operating_points_are_well_formed() {
+        // Every measured family has a family-wide entry; spike-triggered
+        // windows lie in the 2-50 ms the probe records; all-step entries have
+        // none; the closed loop is a finite positive factor; no entry is
+        // listed twice.
+        let mut seen = HashSet::new();
+        for p in MEASURED_OPERATING_POINTS {
+            assert!(
+                seen.insert((
+                    format!("{:?}", p.design),
+                    p.sensitivity.to_bits(),
+                    p.cell_type
+                )),
+                "{} listed twice",
+                p.cell_type
+            );
+            assert!(
+                measured_operating_point(p.design, p.sensitivity, Some("<no such type>"))
+                    .is_some_and(|q| q.cell_type == FAMILY_WIDE_TYPE)
+            );
+            match p.basis {
+                OperatingBasis::SpikeTriggered => {
+                    assert!((2.0..=50.0).contains(&p.window_ms), "{}", p.cell_type)
+                }
+                OperatingBasis::AllSteps => assert_eq!(p.window_ms, 0.0),
+            }
+            assert!(p.closed_loop.is_finite() && p.closed_loop > 0.0);
+            let r = p.equivalent_ratio(LEGACY_PROFILE_NMDA_RATIO).unwrap();
+            assert!(r > 0.0 && r < 1.0, "{} {r}", p.cell_type);
+        }
     }
 
     #[test]
