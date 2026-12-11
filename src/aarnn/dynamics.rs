@@ -281,6 +281,25 @@ impl MgBlock {
         self.drive_mv(v) / NMDA_MG_PEAK_DRIVE_MV
     }
 
+    /// The factor the synaptic filter applies to the NMDA state over one
+    /// integration step that starts at `v_mv`: [`Self::conductance_gate`]
+    /// without its outward part, i.e. 0 at and above the reversal potential.
+    ///
+    /// The filter evaluates the block once, at the potential the step starts
+    /// from, and the membrane holds that current for the whole step. The
+    /// only potentials above the reversal (0 mV) a spiking cell reaches are
+    /// spike upstrokes, which pass the +30 mV peak in a fraction of a
+    /// millisecond. Held for the full step, the upstroke's outward current
+    /// of a large NMDA state aborted spikes and then drove the membrane far
+    /// past the reversal potential, to the integrator's -150 to -185 mV
+    /// floor within one step, which a conductance cannot do: its current
+    /// vanishes at its reversal potential. `docs/qa/nmda-mg-block-retune.md`,
+    /// amendment 2.
+    #[inline]
+    pub fn step_gate(&self, v_mv: f64) -> f64 {
+        self.conductance_gate(v_mv).max(0.0)
+    }
+
     /// Membrane potential at which half the channels are unblocked (mV).
     pub fn half_block_mv(&self) -> f64 {
         (self.mg_mm / NMDA_MG_KD_MM).ln() / self.slope_per_mv
@@ -309,8 +328,10 @@ pub fn legacy_nmda_input_gate(sensitivity: f64, v_mv: f64) -> f64 {
 ///
 /// - [`NmdaGate::MgBlock`] (the default): the NMDA state integrates the
 ///   ungated excitatory input, and each step its current is the state times
-///   [`MgBlock::conductance_gate`] at that step's membrane potential. A
-///   depolarisation after the input still raises the current, as in neurons.
+///   [`MgBlock::step_gate`] at that step's membrane potential (the block's
+///   current, with no outward current on a step that starts above the
+///   reversal potential). A depolarisation after the input still raises the
+///   current, as in neurons.
 /// - [`NmdaGate::InputSigmoid`] (legacy): each deposit is scaled once, at the
 ///   step it arrives, by [`legacy_nmda_input_gate`]; the current is the
 ///   state. A sensitivity of 0 is the ungated branch.
@@ -378,7 +399,7 @@ impl NmdaGate {
     /// membrane potential `vm` (`None`: the form's fallback potential).
     pub fn charge_factor(&self, vm: Option<f64>) -> f64 {
         match *self {
-            Self::MgBlock { block, v_rest_mv } => block.conductance_gate(finite_or(vm, v_rest_mv)),
+            Self::MgBlock { block, v_rest_mv } => block.step_gate(finite_or(vm, v_rest_mv)),
             Self::InputSigmoid { sensitivity } => {
                 legacy_nmda_input_gate(sensitivity, vm.unwrap_or(0.0))
             }
@@ -486,7 +507,7 @@ where
             }
             NmdaGate::MgBlock { block, v_rest_mv } => {
                 nmda[i] = nmda[i] * params.decay_nmda + exc * params.nmda_ratio;
-                nmda[i] * block.conductance_gate(finite_or(vm, v_rest_mv))
+                nmda[i] * block.step_gate(finite_or(vm, v_rest_mv))
             }
         };
         gaba[i] = gaba[i] * params.decay_gaba + inh;
@@ -1052,13 +1073,23 @@ mod tests {
         let v = Array1::from(vec![-30.0]);
         let out = apply_synaptic_filter(&zero, &mut a, &mut n, &mut g, Some(&v), gate, |_| p)[0];
         assert!((out - 2.0 * 0.9 * b.conductance_gate(-30.0)).abs() < 1e-15);
-        // At and above the reversal the NMDA current is zero, then outward.
+        // At the reversal the NMDA current is zero, and a step that starts
+        // above it (a spike upstroke) carries no outward NMDA current.
         let v = Array1::from(vec![0.0]);
         let out = apply_synaptic_filter(&zero, &mut a, &mut n, &mut g, Some(&v), gate, |_| p)[0];
         assert_eq!(out, 0.0);
-        let v = Array1::from(vec![15.0]);
-        let out = apply_synaptic_filter(&zero, &mut a, &mut n, &mut g, Some(&v), gate, |_| p)[0];
-        assert!(out < 0.0);
+        assert!(
+            b.conductance_gate(15.0) < 0.0,
+            "the block's current is outward there"
+        );
+        for v in [0.5, 15.0, 29.0, 60.0] {
+            let v = Array1::from(vec![v]);
+            let out =
+                apply_synaptic_filter(&zero, &mut a, &mut n, &mut g, Some(&v), gate, |_| p)[0];
+            assert_eq!(out, 0.0);
+        }
+        assert_eq!(gate.charge_factor(Some(15.0)), 0.0);
+        assert!((gate.charge_factor(Some(-70.0)) - b.conductance_gate(-70.0)).abs() < 1e-15);
         // AMPA and GABA are unchanged by the form.
         let mixed = SynapticDriveParams {
             nmda_ratio: 0.0,

@@ -55,6 +55,25 @@
 //! rest) left the network 14 % too excitable (`docs/qa/nmda-mg-block-retune.md`,
 //! fit record).
 //!
+//! # Measured operating points
+//!
+//! The band is an assumption about where a type operates, and it was wrong
+//! for cells driven near saturation (the NAO fleet network lost 21 % of its
+//! input-layer firing) and for output stages that rest between volleys. For
+//! the network families the platform ships, the conversion therefore uses
+//! the operating point measured on a legacy-gate run of the network
+//! ([`MEASURED_OPERATING_POINTS`], amendment 2 of the QA record): the NMDA
+//! charge that led up to each type's spikes, weighted by how closely it
+//! preceded them, under the legacy gate and under the block on the same
+//! voltage trajectory, and `r' = r q_legacy / q_mg` keeps it. This covers
+//! the after-hyperpolarisation of a cell firing near 200 Hz, where the block
+//! passes little, and only the approach to threshold of a cell resting
+//! between volleys, where it passes more. A type of a measured family with
+//! too few spikes in the measured run takes the family's pooled point; a
+//! family that was not measured keeps the band. A biomimicry profile applied
+//! to a new network under the block ([`retune_profile_nmda_for_mg_block`])
+//! takes the same ratios as a legacy network of its family.
+//!
 //! # When it runs
 //!
 //! A network configuration that has no `aarnn_nmda_gate_model` field was
@@ -70,7 +89,9 @@ use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::aarnn::dynamics::{MgBlock, legacy_nmda_input_gate};
-use crate::config::{AarnnBioParams, IzhikevichParams, NetworkConfig, NmdaGateModel};
+use crate::config::{
+    AarnnBioParams, ClumpingDesign, IzhikevichParams, NetworkConfig, NmdaGateModel,
+};
 
 /// Top-level `NetworkConfig` field whose absence marks a configuration tuned
 /// under the legacy NMDA gate.
@@ -83,6 +104,169 @@ pub const OPERATING_BAND_BELOW_REST_MV: f64 = 0.0;
 
 /// Number of evaluation points of the gate averages over the operating band.
 const BAND_POINTS: usize = 401;
+
+/// Name under which [`MEASURED_OPERATING_POINTS`] lists the network default
+/// biology (`aarnn_bio`), which cells without a cell type use.
+pub const NETWORK_DEFAULT_TYPE: &str = "<default>";
+
+/// Name under which [`MEASURED_OPERATING_POINTS`] lists a family's operating
+/// point pooled over all its cell types and populations. It stands in for a
+/// type of the family that has no entry of its own (no cells, or too little
+/// input in the measured run to fit it).
+pub const FAMILY_WIDE_TYPE: &str = "*";
+
+/// Time constant of the spike-triggered window the measured operating
+/// points were taken with (ms); see [`MeasuredOperatingPoint`].
+pub const MEASURED_WINDOW_MS: f64 = 10.0;
+
+/// Measured legacy operating point of one cell type of a network family.
+///
+/// The NMDA charge that led up to the type's spikes on a legacy-gate run of
+/// the network, per spike and per unit `nmda_ratio`, pooled over every
+/// population the type occurs in. Each step's NMDA current counts with
+/// weight `sum over the cell's later spikes of exp(-(t_spike - t) / tau)`,
+/// `tau` = [`MEASURED_WINDOW_MS`]:
+/// - `legacy_nmda_charge`: under the legacy gate, which scaled each deposit
+///   once by the sigmoid at the potential it arrived at (deposits that
+///   arrive while a volley or a burst has depolarised the cell count with
+///   their larger gate);
+/// - `mg_nmda_charge`: what the Mg2+ block ([`MgBlock::step_gate`]) passes
+///   on the same voltage trajectory, applied at every step of each
+///   deposit's decay.
+///
+/// Steps that start on a spike upstroke and cross the spike peak are left
+/// out: the cell is reset within the step, so their current never reaches
+/// the membrane, whichever gate. The window weights the charge by how
+/// closely it preceded a spike, so it covers the whole interspike interval
+/// of a cell firing near saturation (including its after-hyperpolarisation,
+/// where the block passes little) and only the approach to threshold of a
+/// cell that rests between input volleys (where the block passes more than
+/// the legacy gate). The measurement is `examples/output_silence_probe`
+/// (`pre_spike`), fit seed 99, recorded in
+/// `docs/qa/nmda-mg-block-retune.md` (amendment 2).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MeasuredOperatingPoint {
+    /// Clumping design of the network family.
+    pub design: ClumpingDesign,
+    /// Legacy gate sensitivity the family was tuned with (per mV).
+    pub sensitivity: f32,
+    /// Cell type, or [`NETWORK_DEFAULT_TYPE`], or [`FAMILY_WIDE_TYPE`].
+    pub cell_type: &'static str,
+    pub legacy_nmda_charge: f64,
+    pub mg_nmda_charge: f64,
+}
+
+impl MeasuredOperatingPoint {
+    /// The NMDA ratio that gives a type with legacy ratio `legacy_ratio` the
+    /// same NMDA charge ahead of its spikes under the block as under the
+    /// legacy gate: `r' = r q_legacy / q_mg`. Bounded to [0, 1]; `None` when
+    /// the block passes no charge here.
+    ///
+    /// The gate change acts on the NMDA conductance only, so it is the NMDA
+    /// charge that is kept; the AMPA share changes with the ratio by
+    /// `(1 - r') / (1 - r)`. (Keeping the AMPA + NMDA sum instead is
+    /// ill-conditioned over a short window, where the two are of similar
+    /// size and the ratio barely changes their sum.)
+    pub fn equivalent_ratio(&self, legacy_ratio: f64) -> Option<f64> {
+        let (q_legacy, q_mg) = (self.legacy_nmda_charge, self.mg_nmda_charge);
+        if !(legacy_ratio.is_finite() && q_legacy.is_finite() && q_mg.is_finite() && q_mg > 0.0) {
+            return None;
+        }
+        let r = legacy_ratio * q_legacy / q_mg;
+        r.is_finite().then(|| r.clamp(0.0, 1.0))
+    }
+}
+
+const fn point(
+    design: ClumpingDesign,
+    sensitivity: f32,
+    cell_type: &'static str,
+    legacy_nmda_charge: f64,
+    mg_nmda_charge: f64,
+) -> MeasuredOperatingPoint {
+    MeasuredOperatingPoint {
+        design,
+        sensitivity,
+        cell_type,
+        legacy_nmda_charge,
+        mg_nmda_charge,
+    }
+}
+
+/// Legacy operating points measured on the networks the platform ships
+/// (see [`MeasuredOperatingPoint`]). A cell type of a family listed here is
+/// converted from its measured operating point (its own entry, else the
+/// family's pooled [`FAMILY_WIDE_TYPE`] entry); a family that is not listed
+/// keeps the operating band ([`mg_equivalent_nmda_ratio`]).
+///
+/// Legacy-gate runs of `examples/output_silence_probe`, pattern `uniform`
+/// (20 Hz), fit seed 99, window [`MEASURED_WINDOW_MS`]; types with fewer
+/// than 20 spikes are pooled into `*` only. Generated by
+/// `docs/qa/nmda-mg-block-retune/scripts/occupancy_fit.py --form pre:10
+/// --match nmda --rust-family DESIGN:SENSITIVITY` (amendment 2):
+/// - HumanBrain 0.04: the production shared brain (`neuralmimicry-shared-snn`);
+/// - HumanBrain 0.06: the NAO fleet network (`nao_0`, `nao_webots_body`,
+///   `nao_plus_body`, pooled);
+/// - ZebraFish 0.025: `zebrafish_0`;
+/// - NematodeWorm 0.02: `celegans_0` and the frozen depth-study network,
+///   pooled.
+#[rustfmt::skip]
+pub const MEASURED_OPERATING_POINTS: &[MeasuredOperatingPoint] = &[
+    // HumanBrain, legacy sensitivity 0.04
+    point(ClumpingDesign::HumanBrain, 0.04, "*", 310.4047, 494.0592),
+    point(ClumpingDesign::HumanBrain, 0.04, "Interneuron", 159.5883, 268.9014),
+    point(ClumpingDesign::HumanBrain, 0.04, "L2_3_Pyramidal", 245.0467, 419.7570),
+    point(ClumpingDesign::HumanBrain, 0.04, "L5_Pyramidal", 296.7756, 496.1507),
+    point(ClumpingDesign::HumanBrain, 0.04, "L6_Corticothalamic", 242.5011, 422.6791),
+    point(ClumpingDesign::HumanBrain, 0.04, "PV_Interneuron", 406.6950, 577.8629),
+    point(ClumpingDesign::HumanBrain, 0.04, "Pyramidal", 185.0308, 302.8170),
+    point(ClumpingDesign::HumanBrain, 0.04, "SOM_Interneuron", 310.6551, 490.5752),
+    point(ClumpingDesign::HumanBrain, 0.04, "VIP_Interneuron", 282.0913, 497.1653),
+    // HumanBrain, legacy sensitivity 0.06
+    point(ClumpingDesign::HumanBrain, 0.06, "*", 1027.5020, 1355.0495),
+    point(ClumpingDesign::HumanBrain, 0.06, "Interneuron", 851.8443, 1474.1876),
+    point(ClumpingDesign::HumanBrain, 0.06, "Motor", 1205.3847, 2132.7959),
+    point(ClumpingDesign::HumanBrain, 0.06, "Neuromodulatory", 1072.8562, 1683.8926),
+    point(ClumpingDesign::HumanBrain, 0.06, "Pyramidal", 1066.4819, 964.1074),
+    point(ClumpingDesign::HumanBrain, 0.06, "Sensory", 1102.4303, 915.2506),
+    // ZebraFish, legacy sensitivity 0.025
+    point(ClumpingDesign::ZebraFish, 0.025, "*", 1253.0041, 1298.8470),
+    point(ClumpingDesign::ZebraFish, 0.025, "Interneuron", 1233.4882, 1597.1358),
+    point(ClumpingDesign::ZebraFish, 0.025, "Motor", 1235.2071, 1194.9094),
+    point(ClumpingDesign::ZebraFish, 0.025, "Sensory", 1286.7437, 1123.6811),
+    // NematodeWorm, legacy sensitivity 0.02
+    point(ClumpingDesign::NematodeWorm, 0.02, "*", 9.6519, 11.1710),
+    point(ClumpingDesign::NematodeWorm, 0.02, "Interneuron:acetylcholine", 18.2365, 20.3031),
+    point(ClumpingDesign::NematodeWorm, 0.02, "Interneuron:glutamate", 17.3152, 19.0833),
+    point(ClumpingDesign::NematodeWorm, 0.02, "Motor:GABA", 21.5657, 28.3229),
+    point(ClumpingDesign::NematodeWorm, 0.02, "Motor:acetylcholine", 16.0081, 18.4154),
+    point(ClumpingDesign::NematodeWorm, 0.02, "Muscle:body_wall", 0.6085, 0.7611),
+    point(ClumpingDesign::NematodeWorm, 0.02, "Neuromodulatory:dopamine", 23.0255, 24.9908),
+    point(ClumpingDesign::NematodeWorm, 0.02, "Neuromodulatory:serotonin", 28.7467, 29.4330),
+    point(ClumpingDesign::NematodeWorm, 0.02, "Pharyngeal:acetylcholine", 7.3964, 8.2149),
+    point(ClumpingDesign::NematodeWorm, 0.02, "Pharyngeal:glutamate", 12.8794, 15.3754),
+    point(ClumpingDesign::NematodeWorm, 0.02, "Sensory:glutamate", 15.6758, 17.4020),
+];
+
+/// The measured operating point of `cell_type` (`None`: the network default)
+/// in the family of `design` tuned at legacy `sensitivity`: the type's own
+/// entry, else the family-wide one ([`FAMILY_WIDE_TYPE`]); `None` for a
+/// family that was not measured.
+pub fn measured_operating_point(
+    design: ClumpingDesign,
+    sensitivity: f32,
+    cell_type: Option<&str>,
+) -> Option<&'static MeasuredOperatingPoint> {
+    let name = cell_type.unwrap_or(NETWORK_DEFAULT_TYPE);
+    let in_family = |p: &&MeasuredOperatingPoint| {
+        p.design == design && (p.sensitivity - sensitivity).abs() <= 1.0e-6
+    };
+    let mut family = MEASURED_OPERATING_POINTS.iter().filter(in_family);
+    family
+        .clone()
+        .find(|p| p.cell_type == name)
+        .or_else(|| family.find(|p| p.cell_type == FAMILY_WIDE_TYPE))
+}
 
 static MIGRATION_ENABLED: AtomicBool = AtomicBool::new(true);
 
@@ -185,11 +369,16 @@ pub struct NmdaRatioChange {
     pub cell_type: Option<String>,
     pub from: f64,
     pub to: f64,
-    /// Mean legacy and Mg2+-block gate factors over the operating band.
+    /// Operating band: the mean legacy and Mg2+-block gate factors over the
+    /// band. Measured operating point: the NMDA charge per spike that led up
+    /// to the type's spikes under each gate (see [`MeasuredOperatingPoint`]).
     pub g_legacy: f64,
     pub g_mg: f64,
     /// The operating band (mV).
     pub band_mv: (f64, f64),
+    /// Whether the ratio comes from the type's measured operating point
+    /// ([`MEASURED_OPERATING_POINTS`]); otherwise from the operating band.
+    pub measured: bool,
 }
 
 /// What [`migrate_legacy_nmda_tuning`] changed.
@@ -211,9 +400,12 @@ impl NmdaGateMigration {
             }
             parts.push(format!("{name} {:.4}->{:.4}", c.from, c.to));
         }
+        let measured = self.changes.iter().filter(|c| c.measured).count();
         let mut summary = format!(
-            "legacy NMDA gate (s={:.3}/mV) -> Mg2+ block; NMDA ratio {}",
+            "legacy NMDA gate (s={:.3}/mV) -> Mg2+ block ({measured} of {} from measured \
+             operating points); NMDA ratio {}",
             self.sensitivity,
+            self.changes.len(),
             if parts.is_empty() {
                 "unchanged".to_string()
             } else {
@@ -258,12 +450,30 @@ impl NmdaGateMigration {
 fn convert(
     bio: &mut AarnnBioParams,
     name: Option<&str>,
+    family: (ClumpingDesign, f32),
     sensitivity: f64,
     block: MgBlock,
 ) -> NmdaRatioChange {
     let from = bio.nmda_ratio;
-    let (g_legacy, g_mg) = mean_gate_factors(bio, sensitivity, block);
-    let to = mg_equivalent_nmda_ratio(bio, sensitivity, block);
+    let measured = measured_operating_point(family.0, family.1, name).and_then(|p| {
+        if !(from.is_finite() && from > 0.0) {
+            return None;
+        }
+        p.equivalent_ratio(from)
+            .map(|to| (to, p.legacy_nmda_charge, p.mg_nmda_charge))
+    });
+    let (to, g_legacy, g_mg, is_measured) = match measured {
+        Some((to, gl, gm)) => (to, gl, gm, true),
+        None => {
+            let (gl, gm) = mean_gate_factors(bio, sensitivity, block);
+            (
+                mg_equivalent_nmda_ratio(bio, sensitivity, block),
+                gl,
+                gm,
+                false,
+            )
+        }
+    };
     bio.nmda_ratio = to;
     NmdaRatioChange {
         cell_type: name.map(str::to_string),
@@ -272,6 +482,7 @@ fn convert(
         g_legacy,
         g_mg,
         band_mv: operating_range_mv(bio),
+        measured: is_measured,
     }
 }
 
@@ -308,10 +519,23 @@ fn migrate_legacy_nmda_tuning_if(
         cfg.aarnn_nmda_mg_slope_per_mv,
         cfg.aarnn_nmda_e_rev_mv,
     );
-    let mut changes = vec![convert(&mut cfg.aarnn_bio, None, sensitivity, block)];
+    let family = (cfg.clumping_design, cfg.aarnn_nmda_voltage_sensitivity);
+    let mut changes = vec![convert(
+        &mut cfg.aarnn_bio,
+        None,
+        family,
+        sensitivity,
+        block,
+    )];
     for t in &mut cfg.neuron_types {
         let name = t.name.clone();
-        changes.push(convert(&mut t.bio_params, Some(&name), sensitivity, block));
+        changes.push(convert(
+            &mut t.bio_params,
+            Some(&name),
+            family,
+            sensitivity,
+            block,
+        ));
     }
     cfg.aarnn_nmda_gate_model = NmdaGateModel::MgBlock;
     Some(NmdaGateMigration {
@@ -362,11 +586,15 @@ pub fn prepare_legacy_nmda_fields(cfg: &mut NetworkConfig, present_net_fields: &
 /// (`aarnn_nmda_voltage_sensitivity`: 0.04 human, 0.03 fly, 0.028 hexapod,
 /// 0.025 zebrafish, 0.02 C. elegans) with every cell type at
 /// [`LEGACY_PROFILE_NMDA_RATIO`]. The network default biology and every cell
-/// type still at that ratio get its Mg2+-block equivalent at the profile's
-/// sensitivity; types with another ratio (set on purpose) are kept. The
-/// sensitivity stays as it is: it is the legacy gate's parameter, used only
-/// when that gate is selected. A configuration that selects the legacy gate
-/// keeps the legacy ratios.
+/// type still at that ratio get its Mg2+-block equivalent, by the same rule
+/// as the load-time conversion: from the measured operating point when the
+/// profile's family (clumping design and sensitivity) is listed in
+/// [`MEASURED_OPERATING_POINTS`], else from the operating band at the
+/// profile's sensitivity. A new network built from a profile thus gets the
+/// ratios a legacy network of its family is converted to. Types with another
+/// ratio (set on purpose) are kept. The sensitivity stays as it is: it is the
+/// legacy gate's parameter, used only when that gate is selected. A
+/// configuration that selects the legacy gate keeps the legacy ratios.
 pub fn retune_profile_nmda_for_mg_block(cfg: &mut NetworkConfig) {
     if cfg.aarnn_nmda_gate_model != NmdaGateModel::MgBlock {
         return;
@@ -377,14 +605,14 @@ pub fn retune_profile_nmda_for_mg_block(cfg: &mut NetworkConfig) {
         cfg.aarnn_nmda_mg_slope_per_mv,
         cfg.aarnn_nmda_e_rev_mv,
     );
-    let retune = |bio: &mut AarnnBioParams| {
-        if bio.nmda_ratio == LEGACY_PROFILE_NMDA_RATIO {
-            bio.nmda_ratio = mg_equivalent_nmda_ratio(bio, sensitivity, block);
-        }
-    };
-    retune(&mut cfg.aarnn_bio);
+    let family = (cfg.clumping_design, cfg.aarnn_nmda_voltage_sensitivity);
+    if cfg.aarnn_bio.nmda_ratio == LEGACY_PROFILE_NMDA_RATIO {
+        convert(&mut cfg.aarnn_bio, None, family, sensitivity, block);
+    }
     for t in &mut cfg.neuron_types {
-        retune(&mut t.bio_params);
+        if t.bio_params.nmda_ratio == LEGACY_PROFILE_NMDA_RATIO {
+            convert(&mut t.bio_params, Some(&t.name), family, sensitivity, block);
+        }
     }
 }
 
@@ -437,6 +665,20 @@ mod tests {
             ..bio.clone()
         };
         mg_equivalent_nmda_ratio(&legacy, s, MgBlock::JAHR_STEVENS)
+    }
+
+    /// Block ratio of a type `name` (`None`: the network default) that had
+    /// the legacy 0.25 in the family (`design`, `s`): its measured operating
+    /// point where the family was measured, else its operating band.
+    fn family_equivalent(
+        design: ClumpingDesign,
+        s: f32,
+        name: Option<&str>,
+        bio: &AarnnBioParams,
+    ) -> f64 {
+        measured_operating_point(design, s, name)
+            .and_then(|p| p.equivalent_ratio(LEGACY_PROFILE_NMDA_RATIO))
+            .unwrap_or_else(|| legacy_equivalent(bio, f64::from(s)))
     }
 
     fn legacy_config(s: f32) -> serde_json::Value {
@@ -540,18 +782,26 @@ mod tests {
         let v = legacy_config(0.04);
         let mut cfg = network_config_from_json_str(&v.to_string()).unwrap();
         assert_eq!(cfg.aarnn_nmda_gate_model, NmdaGateModel::MgBlock);
+        // A human-profile network at 0.04: a measured family.
+        assert_eq!(cfg.clumping_design, ClumpingDesign::HumanBrain);
         let pyr = &cfg.neuron_types[0].bio_params;
         let som = &cfg.neuron_types[1].bio_params;
-        // The block passes more current than the s = 0.04 sigmoid over the
-        // subthreshold band, so the NMDA share goes down.
+        // The block passes more NMDA charge ahead of these cells' spikes
+        // than the s = 0.04 sigmoid did, so the NMDA share goes down.
         assert!(
             pyr.nmda_ratio < 0.25 && pyr.nmda_ratio > 0.05,
             "{}",
             pyr.nmda_ratio
         );
         assert!(som.nmda_ratio < 0.25, "{}", som.nmda_ratio);
+        let want = |name, bio| family_equivalent(ClumpingDesign::HumanBrain, 0.04, name, bio);
+        assert!((pyr.nmda_ratio - want(Some("Pyramidal"), pyr)).abs() < 1e-12);
+        // SOM has no point of its own, nor has the network default: both
+        // take the family-wide point.
+        assert!((som.nmda_ratio - want(Some("SOM"), som)).abs() < 1e-12);
+        assert_eq!(cfg.aarnn_bio.nmda_ratio, som.nmda_ratio);
+        assert_ne!(pyr.nmda_ratio, som.nmda_ratio);
         assert_eq!(cfg.neuron_types[2].bio_params.nmda_ratio, 0.0);
-        assert_eq!(cfg.aarnn_bio.nmda_ratio, pyr.nmda_ratio);
         // Saved and loaded again: the field is present, nothing changes.
         let saved = serde_json::to_string(&cfg).unwrap();
         let again = network_config_from_json_str(&saved).unwrap();
@@ -591,16 +841,32 @@ mod tests {
 
     #[test]
     fn profiles_give_block_equivalent_ratios_only_under_the_block() {
-        // NetworkConfig::default() applies the human profile.
+        // NetworkConfig::default() applies the human profile: the ratios a
+        // legacy network of its family (HumanBrain, 0.04) is converted to.
         let cfg = NetworkConfig::default();
-        // The sensitivity is an f32 0.04 in the config.
-        let expected = legacy_equivalent(&cfg.aarnn_bio, f64::from(0.04_f32));
+        let (design, s) = (cfg.clumping_design, cfg.aarnn_nmda_voltage_sensitivity);
+        assert_eq!(design, ClumpingDesign::HumanBrain);
+        assert!(measured_operating_point(design, s, None).is_some());
+        let expected = family_equivalent(design, s, None, &cfg.aarnn_bio);
         assert!((cfg.aarnn_bio.nmda_ratio - expected).abs() < 1e-12);
         assert!(!cfg.neuron_types.is_empty());
         for t in &cfg.neuron_types {
             let r = t.bio_params.nmda_ratio;
-            assert!(r > 0.15 && r < 0.2, "{} {r}", t.name);
+            let want = family_equivalent(design, s, Some(&t.name), &t.bio_params);
+            assert!((r - want).abs() < 1e-12, "{} {r} {want}", t.name);
+            assert!(r > 0.1 && r < 0.2, "{} {r}", t.name);
         }
+        // The C. elegans profile is a measured family too.
+        let mut worm = NetworkConfig {
+            neuron_types: Vec::new(),
+            ..NetworkConfig::default()
+        };
+        crate::config::apply_aarnn_celegans_biomimicry_defaults(&mut worm);
+        let (design, s) = (worm.clumping_design, worm.aarnn_nmda_voltage_sensitivity);
+        assert_eq!(design, ClumpingDesign::NematodeWorm);
+        let point = measured_operating_point(design, s, None).expect("measured family");
+        let want = point.equivalent_ratio(LEGACY_PROFILE_NMDA_RATIO).unwrap();
+        assert!((worm.aarnn_bio.nmda_ratio - want).abs() < 1e-12);
         let mut legacy = NetworkConfig {
             aarnn_nmda_gate_model: NmdaGateModel::LegacyInputSigmoid,
             neuron_types: Vec::new(),
@@ -623,11 +889,12 @@ mod tests {
         // 0.25 everywhere; the result must match an explicit 0.25 header.
         let bare =
             network_config_from_json_str(r#"{"aarnn_nmda_voltage_sensitivity": 0.04}"#).unwrap();
-        let expected = legacy_equivalent(&bare.aarnn_bio, f64::from(0.04_f32));
+        let design = bare.clumping_design;
+        let expected = family_equivalent(design, 0.04, None, &bare.aarnn_bio);
         assert!((bare.aarnn_bio.nmda_ratio - expected).abs() < 1e-12);
         assert!(!bare.neuron_types.is_empty());
         for t in &bare.neuron_types {
-            let want = legacy_equivalent(&t.bio_params, f64::from(0.04_f32));
+            let want = family_equivalent(design, 0.04, Some(&t.name), &t.bio_params);
             assert!((t.bio_params.nmda_ratio - want).abs() < 1e-12, "{}", t.name);
         }
     }
@@ -651,5 +918,109 @@ mod tests {
         assert!(migrate_legacy_nmda_tuning_if(&mut cfg, &present, false).is_none());
         assert_eq!(cfg, before);
         assert!(legacy_nmda_migration_enabled());
+    }
+
+    #[test]
+    fn measured_ratio_keeps_the_nmda_charge_ahead_of_spikes() {
+        let p = MeasuredOperatingPoint {
+            design: ClumpingDesign::HumanBrain,
+            sensitivity: 0.04,
+            cell_type: "Pyramidal",
+            legacy_nmda_charge: 27.0,
+            mg_nmda_charge: 31.0,
+        };
+        let r = 0.25;
+        let r2 = p.equivalent_ratio(r).unwrap();
+        assert!((r * p.legacy_nmda_charge - r2 * p.mg_nmda_charge).abs() < 1e-12);
+        assert!(r2 < r);
+        // A block that passes less ahead of the spikes needs a larger ratio,
+        // bounded to 1.
+        let weak = MeasuredOperatingPoint {
+            mg_nmda_charge: 20.0,
+            ..p
+        };
+        assert!(weak.equivalent_ratio(r).unwrap() > r);
+        let tiny = MeasuredOperatingPoint {
+            mg_nmda_charge: 1.0,
+            ..p
+        };
+        assert_eq!(tiny.equivalent_ratio(r), Some(1.0));
+        // No block charge, or no legacy ratio: no answer.
+        let none = MeasuredOperatingPoint {
+            mg_nmda_charge: 0.0,
+            ..p
+        };
+        assert_eq!(none.equivalent_ratio(r), None);
+        assert_eq!(p.equivalent_ratio(f64::NAN), None);
+    }
+
+    #[test]
+    fn measured_families_convert_from_their_operating_points() {
+        // Every listed operating point converts its type in a legacy config
+        // of its family; a type of the family that is not listed takes the
+        // family-wide point (or the operating band without one), and the
+        // same types in another family take the operating band.
+        for p in MEASURED_OPERATING_POINTS {
+            let mut cfg = NetworkConfig {
+                clumping_design: p.design,
+                aarnn_nmda_voltage_sensitivity: p.sensitivity,
+                ..NetworkConfig::default()
+            };
+            cfg.aarnn_bio.nmda_ratio = LEGACY_PROFILE_NMDA_RATIO;
+            let unlisted = "<type that no table lists>";
+            cfg.neuron_types = vec![NeuronTypeConfig {
+                name: unlisted.into(),
+                bio_params: AarnnBioParams::default(),
+            }];
+            if p.cell_type != NETWORK_DEFAULT_TYPE {
+                cfg.neuron_types.push(NeuronTypeConfig {
+                    name: p.cell_type.into(),
+                    bio_params: AarnnBioParams::default(),
+                });
+            }
+            let present: HashSet<String> = ["aarnn_bio", "neuron_types"]
+                .iter()
+                .map(|s| s.to_string())
+                .collect();
+            let mut other = cfg.clone();
+            let m = migrate_legacy_nmda_tuning_if(&mut cfg, &present, true).unwrap();
+            let want = p.equivalent_ratio(LEGACY_PROFILE_NMDA_RATIO).unwrap();
+            let name = (p.cell_type != NETWORK_DEFAULT_TYPE).then_some(p.cell_type);
+            let change = m.changes.iter().find(|c| c.cell_type.as_deref() == name);
+            let change = change.expect("listed type converted");
+            assert!(change.measured, "{}", p.cell_type);
+            assert!(
+                (change.to - want).abs() < 1e-12,
+                "{} {}",
+                p.cell_type,
+                change.to
+            );
+            // The unlisted type takes the family-wide point, or the band
+            // when the family has none.
+            let fallback = m
+                .changes
+                .iter()
+                .find(|c| c.cell_type.as_deref() == Some(unlisted));
+            let fallback = fallback.unwrap();
+            let family_wide = MEASURED_OPERATING_POINTS.iter().find(|q| {
+                q.design == p.design
+                    && q.sensitivity == p.sensitivity
+                    && q.cell_type == FAMILY_WIDE_TYPE
+            });
+            let want = match family_wide {
+                Some(q) => q.equivalent_ratio(LEGACY_PROFILE_NMDA_RATIO).unwrap(),
+                None => legacy_equivalent(&AarnnBioParams::default(), f64::from(p.sensitivity)),
+            };
+            assert_eq!(fallback.measured, family_wide.is_some());
+            assert!((fallback.to - want).abs() < 1e-12);
+            // Another clumping design at the same sensitivity is not this family.
+            other.clumping_design = if p.design == ClumpingDesign::Hexapod {
+                ClumpingDesign::None
+            } else {
+                ClumpingDesign::Hexapod
+            };
+            let m = migrate_legacy_nmda_tuning_if(&mut other, &present, true).unwrap();
+            assert!(m.changes.iter().all(|c| !c.measured));
+        }
     }
 }

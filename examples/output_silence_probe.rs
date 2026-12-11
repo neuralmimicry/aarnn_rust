@@ -278,6 +278,12 @@ fn load(
 /// Bins of the membrane-potential histograms (1 mV wide, from -200 mV).
 const V_HIST_LO_MV: f64 = -200.0;
 const V_HIST_BINS: usize = 280;
+/// Time constants (ms) of the spike-triggered windows: each felt step's
+/// replayed currents enter a per-cell trace that decays with this time
+/// constant, and every spike adds the trace to its type's pre-spike sums. A
+/// step therefore counts with weight `sum over later spikes of
+/// exp(-(t_spike - t) / tau)`: the charge that led up to the cell's spikes.
+const PRE_SPIKE_TAU_MS: [f64; 5] = [2.0, 5.0, 10.0, 20.0, 50.0];
 
 /// NMDA operating point of one cell type in one population, accumulated
 /// over the measured window.
@@ -304,6 +310,39 @@ struct TypeStats {
     i_legacy_sum: f64,
     i_mg_sum: f64,
     u_sum: f64,
+    /// Ungated input weighted by the legacy gate at its arrival potential:
+    /// `ul_sum / u_sum` is the legacy gate per deposit.
+    ul_sum: f64,
+    /// Replayed AMPA current per unit `1 - nmda_ratio`, all steps.
+    a_all_sum: f64,
+    /// The replayed AMPA, legacy-NMDA and Mg2+-block NMDA currents on the
+    /// steps whose current reaches the membrane: every step except those
+    /// that start on a spike upstroke (at or above the NMDA reversal
+    /// potential) and cross the spike peak, where the cell crosses within
+    /// the first sub-step and is reset, so the step's current is discarded.
+    a_felt_sum: f64,
+    l_felt_sum: f64,
+    m_felt_sum: f64,
+    /// Steps that start at or above the NMDA reversal potential, those of
+    /// them that fire, those that cross the spike peak (fire or are reset by
+    /// a refractory-blocked crossing), and those that do not fire (with the
+    /// potential they end at).
+    up_n: u64,
+    up_fired: u64,
+    up_crossed: u64,
+    up_not_fired: u64,
+    up_not_fired_v_after_sum: f64,
+    up_not_fired_v_after_min: f64,
+    /// Potential the filter saw on the steps that fired, in bins
+    /// `< -60, -60..-40, -40..-20, -20..0, >= 0` mV.
+    spike_from_hist: [u64; 5],
+    /// Steps that start below -90 mV, by steps since the cell last fired:
+    /// `0-1, 2-3, 4-7, 8-15, 16-63, >= 64` (never fired counts as >= 64).
+    deep_n: u64,
+    deep_since_spike_hist: [u64; 6],
+    /// Spike-triggered sums of the replayed AMPA, legacy-NMDA and
+    /// Mg2+-block NMDA currents, one triple per [`PRE_SPIKE_TAU_MS`] entry.
+    pre_spike_sums: [[f64; 3]; PRE_SPIKE_TAU_MS.len()],
 }
 
 /// Per-cell replay state for [`TypeStats`].
@@ -313,6 +352,11 @@ struct CellTrace {
     s_prev: f64,
     shadow_legacy: f64,
     shadow_mg: f64,
+    shadow_ampa: f64,
+    since_spike: u32,
+    /// Exponentially weighted felt currents (AMPA, legacy NMDA, Mg2+-block
+    /// NMDA) per [`PRE_SPIKE_TAU_MS`] entry.
+    pre: [[f64; 3]; PRE_SPIKE_TAU_MS.len()],
 }
 
 struct NmdaProbe {
@@ -357,8 +401,10 @@ impl NmdaProbe {
         aarnn_rust::aarnn::dynamics::legacy_nmda_input_gate(self.sensitivity, v)
     }
 
+    /// The block's factor as the filter applies it over a step
+    /// ([`aarnn_rust::aarnn::dynamics::MgBlock::step_gate`]).
     fn g_mg(&self, v: f64) -> f64 {
-        self.block.conductance_gate(v)
+        self.block.step_gate(v)
     }
 
     /// One cell after a step: `v` and `syn` are the values the step left;
@@ -375,8 +421,10 @@ impl NmdaProbe {
     ) {
         let (ampa, nmda, gaba) = syn;
         let tau = bio.map(|b| b.nmda_tau_ms).unwrap_or(100.0).max(1.0e-6);
+        let tau_a = bio.map(|b| b.ampa_tau_ms).unwrap_or(5.0).max(1.0e-6);
         let ratio = bio.map(|b| b.nmda_ratio).unwrap_or(0.25);
         let d = (-self.dt / tau).exp();
+        let d_a = (-self.dt / tau_a).exp();
         let v_used = trace.v_prev;
         let (gl, gm) = (self.g_legacy(v_used), self.g_mg(v_used));
         let deposit = (nmda - d * trace.s_prev).max(0.0);
@@ -393,6 +441,30 @@ impl NmdaProbe {
         };
         trace.shadow_legacy = d * trace.shadow_legacy + u * gl;
         trace.shadow_mg = d * trace.shadow_mg + u;
+        trace.shadow_ampa = d_a * trace.shadow_ampa + u;
+        // A step that crosses the spike peak ends at the reset potential,
+        // whether it fires or is blocked by the refractory period.
+        let v_reset = bio
+            .filter(|b| !b.graded_enabled)
+            .map(|b| {
+                aarnn_rust::config::IzhikevichParams::from_preset(&b.izh_preset, self.dt)
+                    .membrane_reset_potential_c
+            })
+            .unwrap_or(-65.0);
+        let crossed = spiked || (v - v_reset).abs() < 1.0e-9;
+        let upstroke = v_used >= self.block.e_rev_mv;
+        let felt = !(upstroke && crossed);
+        let step_currents = if felt {
+            [trace.shadow_ampa, trace.shadow_legacy, trace.shadow_mg * gm]
+        } else {
+            [0.0; 3]
+        };
+        for (w, tau_w) in trace.pre.iter_mut().zip(PRE_SPIKE_TAU_MS) {
+            let dw = (-self.dt / tau_w).exp();
+            for (acc, c) in w.iter_mut().zip(step_currents) {
+                *acc = dw * *acc + c;
+            }
+        }
         if measure && v_used.is_finite() {
             let st = self.stats.entry(key).or_default();
             if st.v_hist.is_empty() {
@@ -411,7 +483,60 @@ impl NmdaProbe {
             st.i_legacy_sum += trace.shadow_legacy;
             st.i_mg_sum += trace.shadow_mg * gm;
             st.u_sum += u;
+            st.ul_sum += u * gl;
+            st.a_all_sum += trace.shadow_ampa;
+            if felt {
+                st.a_felt_sum += trace.shadow_ampa;
+                st.l_felt_sum += trace.shadow_legacy;
+                st.m_felt_sum += trace.shadow_mg * gm;
+            }
+            if upstroke {
+                st.up_n += 1;
+                st.up_crossed += u64::from(crossed);
+                if spiked {
+                    st.up_fired += 1;
+                } else {
+                    if st.up_not_fired == 0 {
+                        st.up_not_fired_v_after_min = f64::INFINITY;
+                    }
+                    st.up_not_fired += 1;
+                    st.up_not_fired_v_after_sum += v;
+                    st.up_not_fired_v_after_min = st.up_not_fired_v_after_min.min(v);
+                }
+            }
+            if spiked {
+                for (sum, w) in st.pre_spike_sums.iter_mut().zip(trace.pre.iter()) {
+                    for (acc, c) in sum.iter_mut().zip(w) {
+                        *acc += c;
+                    }
+                }
+                let bin = match v_used {
+                    x if x < -60.0 => 0,
+                    x if x < -40.0 => 1,
+                    x if x < -20.0 => 2,
+                    x if x < 0.0 => 3,
+                    _ => 4,
+                };
+                st.spike_from_hist[bin] += 1;
+            }
+            if v_used < -90.0 {
+                st.deep_n += 1;
+                let bin = match trace.since_spike {
+                    0..=1 => 0,
+                    2..=3 => 1,
+                    4..=7 => 2,
+                    8..=15 => 3,
+                    16..=63 => 4,
+                    _ => 5,
+                };
+                st.deep_since_spike_hist[bin] += 1;
+            }
         }
+        trace.since_spike = if spiked {
+            0
+        } else {
+            trace.since_spike.saturating_add(1)
+        };
         trace.v_prev = v;
         trace.s_prev = nmda;
     }
@@ -419,6 +544,7 @@ impl NmdaProbe {
     fn observe(&mut self, r: &Runner, measure: bool) {
         let fresh = CellTrace {
             v_prev: -70.0,
+            since_spike: u32::MAX,
             ..Default::default()
         };
         let n_layers = r.v_h.len();
@@ -516,6 +642,45 @@ impl NmdaProbe {
                     "replay_i_mg_mean": st.i_mg_sum / n,
                     "replay_u_mean": st.u_sum / n,
                     "replay_legacy_over_mg": ratio,
+                    "samples": st.cells,
+                    "spikes": st.spikes,
+                    "fit_sums": {
+                        "u": st.u_sum,
+                        "u_g_legacy": st.ul_sum,
+                        "ampa_all": st.a_all_sum,
+                        "legacy_all": st.i_legacy_sum,
+                        "mg_all": st.i_mg_sum,
+                        "ampa_felt": st.a_felt_sum,
+                        "legacy_felt": st.l_felt_sum,
+                        "mg_felt": st.m_felt_sum,
+                    },
+                    "upstroke": {
+                        "steps": st.up_n,
+                        "fired": st.up_fired,
+                        "crossed": st.up_crossed,
+                        "not_fired": st.up_not_fired,
+                        "not_fired_v_after_mean": if st.up_not_fired > 0 {
+                            st.up_not_fired_v_after_sum / st.up_not_fired as f64
+                        } else {
+                            f64::NAN
+                        },
+                        "not_fired_v_after_min": if st.up_not_fired > 0 {
+                            st.up_not_fired_v_after_min
+                        } else {
+                            f64::NAN
+                        },
+                    },
+                    "spike_from_v_hist": st.spike_from_hist,
+                    "deep_below_90": {
+                        "steps": st.deep_n,
+                        "since_spike_hist": st.deep_since_spike_hist,
+                    },
+                    "pre_spike": {
+                        "tau_ms": PRE_SPIKE_TAU_MS,
+                        "ampa": st.pre_spike_sums.iter().map(|w| w[0]).collect::<Vec<_>>(),
+                        "legacy": st.pre_spike_sums.iter().map(|w| w[1]).collect::<Vec<_>>(),
+                        "mg": st.pre_spike_sums.iter().map(|w| w[2]).collect::<Vec<_>>(),
+                    },
                 })
             })
             .collect();

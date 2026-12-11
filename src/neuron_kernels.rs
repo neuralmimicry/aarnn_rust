@@ -636,4 +636,60 @@ mod tests {
             assert!(after_reset - p.v_rest < 1.0, "reset: {after_reset}");
         }
     }
+
+    /// The Mg2+ block sees the potential a step starts from, and the
+    /// membrane holds the resulting current for the whole step. A step that
+    /// starts on a spike upstroke (between the NMDA reversal potential, 0 mV,
+    /// and the +30 mV peak, where the 0.5 ms Euler sub-steps often leave a
+    /// driven cell) would carry the block's outward current. With the NMDA
+    /// states the refit gives saturated cells (about 100, more at peaks) and
+    /// a recovery variable from bursting, that current aborted the spike and
+    /// drove the membrane through the reversal potential to the integrator's
+    /// floor within the step (the probe saw upstroke steps end at -185 mV).
+    /// The filter's [`MgBlock::step_gate`] carries no outward current there,
+    /// so the cell crosses the peak and is reset (fired, or reset by a
+    /// refractory-blocked crossing). Every preset the profiles use.
+    /// `docs/qa/nmda-mg-block-retune.md`, amendment 2.
+    #[test]
+    fn spike_upstroke_crosses_with_the_step_gate() {
+        use crate::aarnn::dynamics::MgBlock;
+        let block = MgBlock::JAHR_STEVENS;
+        let (mut aborted, mut past_floor) = (0, 0);
+        for preset in ["RS", "FS", "IB", "CH", "LTS"] {
+            let p = IzhikevichParams::from_preset(preset, 1.0);
+            for u0 in [p.recovery_sensitivity_b * -65.0, 60.0, 120.0] {
+                for nmda_state in [20.0, 100.0, 250.0] {
+                    for v0 in [0.0, 2.0, 5.0, 10.0, 15.0, 20.0, 25.0, 29.0] {
+                        // The block's own current there is outward.
+                        let held = nmda_state * block.conductance_gate(v0);
+                        assert!(held <= 0.0);
+                        let t =
+                            izh_transition(v0, u0, held, p, 0.0, false, 0.0, 0.0, 0.0, Some(0), 2);
+                        if !t.fired {
+                            aborted += 1;
+                            // Through the reversal potential, to the floor.
+                            if t.voltage <= p.membrane_reset_potential_c - 85.0 {
+                                past_floor += 1;
+                            }
+                        }
+                        let current = nmda_state * block.step_gate(v0);
+                        assert_eq!(current, 0.0);
+                        for refractory in [Some(0), Some(2)] {
+                            let t = izh_transition(
+                                v0, u0, current, p, 0.0, false, 0.0, 0.0, 0.0, refractory, 2,
+                            );
+                            assert_eq!(
+                                t.voltage, p.membrane_reset_potential_c,
+                                "{preset} v0={v0} u0={u0} state={nmda_state} {refractory:?}"
+                            );
+                            assert_eq!(t.fired, refractory == Some(0));
+                        }
+                    }
+                }
+            }
+        }
+        // Held over the step, the upstroke's outward current aborts spikes and
+        // carries the membrane far past the reversal potential.
+        assert!(aborted > 0 && past_floor > 0, "{aborted} {past_floor}");
+    }
 }
