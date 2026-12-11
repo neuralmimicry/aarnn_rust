@@ -596,6 +596,18 @@ pub struct PendingCommand {
     /// When the full payload last went out inline, for a worker that cannot
     /// fetch payloads by reference.
     last_inline_delivery: Option<std::time::Instant>,
+    /// The payload is a central owner backup file, streamed from disk by
+    /// `FetchLoadPayload` (D7): the orchestrator never holds it in memory.
+    payload_file: Option<Arc<BackupPayloadFile>>,
+}
+
+/// A `LoadNetwork` payload that is a central owner backup on disk.
+#[derive(Clone, Debug, PartialEq)]
+pub struct BackupPayloadFile {
+    pub path: PathBuf,
+    pub bytes: u64,
+    pub network_id: String,
+    pub seq: u64,
 }
 
 impl PendingCommand {
@@ -622,7 +634,34 @@ impl PendingCommand {
             command: Arc::new(command),
             load_fingerprint: Some(load_fingerprint),
             last_inline_delivery: None,
+            payload_file: None,
         }
+    }
+
+    /// Queues a `LoadNetwork` command whose payload is a backup file. The
+    /// command carries no payload bytes; it always goes by reference.
+    fn with_payload_file(
+        mut command: NetworkCommand,
+        file: BackupPayloadFile,
+        load_fingerprint: u64,
+    ) -> Self {
+        debug_assert_eq!(
+            command.r#type,
+            proto::network_command::CommandType::LoadNetwork as i32
+        );
+        command.config_json = Vec::new();
+        command.payload_bytes = file.bytes;
+        command.load_fingerprint = load_fingerprint;
+        Self {
+            command: Arc::new(command),
+            load_fingerprint: Some(load_fingerprint),
+            last_inline_delivery: None,
+            payload_file: Some(Arc::new(file)),
+        }
+    }
+
+    pub fn payload_file(&self) -> Option<&BackupPayloadFile> {
+        self.payload_file.as_deref()
     }
 
     pub fn load_fingerprint(&self) -> Option<u64> {
@@ -660,6 +699,7 @@ impl From<NetworkCommand> for PendingCommand {
             command: Arc::new(command),
             load_fingerprint,
             last_inline_delivery: None,
+            payload_file: None,
         }
     }
 }
@@ -684,6 +724,22 @@ fn pending_load_delivery(
     worker_fetches_payloads: bool,
     now: std::time::Instant,
 ) -> Option<NetworkCommand> {
+    if let Some(file) = pending.payload_file() {
+        // A backup file is never read under the cluster lock: a worker that
+        // cannot fetch by reference (releases before 0.1.40) does not get it.
+        if !worker_fetches_payloads {
+            nm_err!(
+                "[warn] Worker cannot fetch load payloads by reference: backup {} of network {} not sent",
+                file.seq,
+                file.network_id
+            );
+            return None;
+        }
+        let fingerprint = pending.load_fingerprint()?;
+        let mut command = crate::load_payload::by_reference(pending.command(), fingerprint);
+        command.payload_bytes = file.bytes;
+        return Some(command);
+    }
     let payload_len = pending.config_json.len();
     if payload_len <= crate::load_payload::LOAD_PAYLOAD_INLINE_MAX_BYTES {
         return Some(pending.command().clone());
@@ -742,6 +798,156 @@ fn pending_load_command_matches(
                 && command.r#type == proto::network_command::CommandType::LoadNetwork as i32
                 && command.load_fingerprint() == Some(expected_load_fingerprint)
         })
+}
+
+/// D7: an operator replaced a network's payload. Earlier owner backups stop
+/// being restore points and every node is sent the new payload, as before.
+fn mark_network_replaced(
+    owner_backups: &mut Option<crate::central_backup::OwnerBackupStore>,
+    network_id: &str,
+) {
+    let Some(store) = owner_backups.as_mut() else {
+        return;
+    };
+    let catalog = store.mark_replaced(network_id, now_ms());
+    let root = store.config.root.clone();
+    nm_log!(
+        "[info] Network {} replaced by an operator: its earlier owner backups are no longer restore points",
+        network_id
+    );
+    let save = move || {
+        if let Err(error) = crate::central_backup::save_catalog(&root, &catalog) {
+            nm_err!("[warn] Owner backups: {}", error);
+        }
+    };
+    match tokio::runtime::Handle::try_current() {
+        Ok(handle) => {
+            handle.spawn_blocking(save);
+        }
+        Err(_) => save(),
+    }
+}
+
+/// Fingerprint of the `LoadNetwork` queued for a node and network.
+fn queued_load_fingerprint(
+    pending_commands: &HashMap<String, Vec<PendingCommand>>,
+    node_id: &str,
+    network_id: &str,
+) -> Option<u64> {
+    pending_commands
+        .get(node_id)
+        .into_iter()
+        .flatten()
+        .find(|command| {
+            command.network_id == network_id
+                && command.r#type == proto::network_command::CommandType::LoadNetwork as i32
+        })
+        .and_then(PendingCommand::load_fingerprint)
+}
+
+/// D7: the load fingerprint a node must report for its assignment of a
+/// network, and the command to queue when it must load
+/// ([`crate::central_backup::plan_load`]). The issued load is recorded, so
+/// a newer backup never changes what a healthy worker is expected to run.
+#[allow(clippy::too_many_arguments)]
+fn plan_backed_node_load(
+    store: &mut crate::central_backup::OwnerBackupStore,
+    network_id: &str,
+    node_id: &str,
+    hosted: &[u32],
+    redundant: &[u32],
+    status: &proto::NetworkStatus,
+    held: &HeldNetworkPayload,
+    reported: Option<u64>,
+    queued: Option<u64>,
+    copy_refresh_slot_free: &mut bool,
+) -> (u64, Option<PendingCommand>) {
+    use crate::central_backup::{LoadPlan, LoadPlanInput, LoadReason, PlannedSource};
+    let held_seed = || held.load_command_seed();
+    let plan = crate::central_backup::plan_load(&LoadPlanInput {
+        hosted,
+        redundant,
+        desired_aarnn_depth: status.desired_aarnn_depth,
+        neuron_model: &status.neuron_model,
+        learning_rule: &status.learning_rule,
+        record: store.record(network_id, node_id),
+        reported,
+        queued,
+        held_seed: &held_seed,
+        catalog: store.restore_catalog(network_id),
+        copy_refresh_after: store.config.copy_refresh,
+        copy_refresh_slot_free: *copy_refresh_slot_free,
+        now_ms: now_ms(),
+    });
+    let LoadPlan::Issue {
+        source,
+        record,
+        reason,
+        warning,
+    } = plan
+    else {
+        return (plan.fingerprint(), None);
+    };
+    if reason == LoadReason::CopyRefresh {
+        *copy_refresh_slot_free = false;
+    }
+    let fingerprint = record.fingerprint;
+    let command = NetworkCommand {
+        r#type: proto::network_command::CommandType::LoadNetwork as i32,
+        network_id: network_id.to_owned(),
+        config_json: Vec::new(),
+        layers: hosted.to_vec(),
+        redundant_layers: redundant.to_vec(),
+        desired_aarnn_depth: status.desired_aarnn_depth,
+        neuron_model: status.neuron_model.clone(),
+        learning_rule: status.learning_rule.clone(),
+        payload_bytes: 0,
+        load_fingerprint: 0,
+    };
+    let (pending, described) = match &source {
+        PlannedSource::Held => {
+            let mut command = command;
+            command.config_json = held.payload().as_bytes().to_vec();
+            (
+                PendingCommand::with_load_fingerprint(command, fingerprint),
+                format!("the held payload ({} bytes)", held.payload().len()),
+            )
+        }
+        PlannedSource::Backup(entry) => (
+            PendingCommand::with_payload_file(
+                command,
+                BackupPayloadFile {
+                    path: crate::central_backup::entry_path(&store.config.root, network_id, entry),
+                    bytes: entry.bytes,
+                    network_id: network_id.to_owned(),
+                    seq: entry.seq,
+                },
+                fingerprint,
+            ),
+            format!(
+                "owner backup {} (layers {:?} from {}, step {}, {} bytes)",
+                entry.seq, entry.layers, entry.source_node, entry.step, entry.bytes
+            ),
+        ),
+    };
+    nm_log!(
+        "[info] Network {} on {}: load layers {:?} (warm {:?}) from {} [{}]",
+        network_id,
+        node_id,
+        hosted,
+        redundant,
+        described,
+        match reason {
+            LoadReason::Restore => "restore",
+            LoadReason::KeepLiveState => "placement change, live state kept",
+            LoadReason::CopyRefresh => "warm copy refresh",
+        }
+    );
+    if let Some(warning) = warning {
+        nm_err!("[warn] Network {} on {}: {}", network_id, node_id, warning);
+    }
+    store.set_record(network_id, node_id, record);
+    (fingerprint, Some(pending))
 }
 
 fn fresh_single_neuron_config(desired_depth: u32) -> NetworkConfig {
@@ -1665,6 +1871,13 @@ impl HeldNetworkPayload {
             .clone()
     }
 
+    /// The payload part of a load command's fingerprint, computed once.
+    fn load_command_seed(&self) -> u64 {
+        *self
+            .load_command_seed
+            .get_or_init(|| network_load_command_fingerprint_seed(self.payload.as_bytes()))
+    }
+
     /// Same answer as [`network_load_command_fingerprint`] for a load command
     /// carrying this payload; the pass over the payload bytes is made once.
     fn load_command_fingerprint(
@@ -1675,11 +1888,8 @@ impl HeldNetworkPayload {
         neuron_model: &str,
         learning_rule: &str,
     ) -> u64 {
-        let seed = *self
-            .load_command_seed
-            .get_or_init(|| network_load_command_fingerprint_seed(self.payload.as_bytes()));
         network_load_command_fingerprint_from_seed(
-            seed,
+            self.load_command_seed(),
             layers,
             redundant_layers,
             desired_aarnn_depth,
@@ -2826,9 +3036,14 @@ fn capture_local_shard_snapshot(net: &ManagedNetwork) -> Result<CapturedShardSna
 
 impl CapturedShardSnapshot {
     /// `(snapshot_json, channel_state_json, step, sim_time_ms_bits)`, exactly
-    /// as `Runner::export_network_json` would have produced them.
-    fn into_json(self) -> Result<(String, String, u64, u64), String> {
+    /// as `Runner::export_network_json` would have produced them, or without
+    /// indentation when `compact` (several times fewer bytes for the same
+    /// value: central owner backups ask for it).
+    fn into_json(self, compact: bool) -> Result<(String, String, u64, u64), String> {
         let snapshot_json = match self.snapshot {
+            CapturedSnapshotBody::Runner(snapshot) if compact => {
+                serde_json::to_string(&*snapshot).map_err(|error| error.to_string())?
+            }
             CapturedSnapshotBody::Runner(snapshot) => {
                 serde_json::to_string_pretty(&*snapshot).map_err(|error| error.to_string())?
             }
@@ -2851,7 +3066,7 @@ impl CapturedShardSnapshot {
 }
 
 fn local_shard_snapshot(net: &ManagedNetwork) -> Result<(String, String, u64, u64), String> {
-    capture_local_shard_snapshot(net)?.into_json()
+    capture_local_shard_snapshot(net)?.into_json(false)
 }
 
 /// Return the complete sealed shard boundary for a durable managed network.
@@ -5717,6 +5932,9 @@ struct WarmCopyState {
     refreshed_from: Option<String>,
     /// The held note has been logged for the current warm period.
     held_logged: bool,
+    /// The note that the orchestrator refreshes this copy from the owner
+    /// backups has been logged.
+    backup_refresh_logged: bool,
 }
 
 /// `NM_STEP_WARM_COPIES=1`: step warm-only copies as before (rollback).
@@ -5840,118 +6058,103 @@ fn install_warm_copy_refresh(
     )))
 }
 
-/// Central backup of every running network as its active owners hold it
-/// (`NM_OWNER_BACKUP_DIR`, orchestrator only). The orchestrator streams the
-/// owner's live snapshot straight to `<dir>/<network>.owner.snapshot.json`
-/// (one atomic file per network, checked against the transfer's SHA-256) and
-/// describes it in `<network>.owner.meta.json`. A network whose layers have a
-/// single active owner is backed up completely; with several owners the file
-/// is the primary owner's runner (authoritative for its own layers, its
-/// replica of the others) and the metadata says `complete: false`: a merged
-/// multi-owner cut needs owner-authoritative shard merging (plan M4).
-/// `NM_OWNER_BACKUP_RESTORE=1` makes a restarted orchestrator restore a
-/// complete owner backup that is newer than the network's restore file.
-pub fn owner_backup_dir() -> Option<PathBuf> {
-    std::env::var("NM_OWNER_BACKUP_DIR")
-        .ok()
-        .map(|dir| dir.trim().to_owned())
-        .filter(|dir| !dir.is_empty())
-        .map(PathBuf::from)
-}
+/// How often the owner backups' age is published and checked.
+const OWNER_BACKUP_HEALTH_EVERY: Duration = Duration::from_secs(60);
+/// How often the backup scheduler looks for due work when nothing is due.
+const OWNER_BACKUP_IDLE_POLL: Duration = Duration::from_secs(15);
+/// Retry delay after a failed backup (bounded by the interval).
+const OWNER_BACKUP_RETRY: Duration = Duration::from_secs(300);
+/// Earliest backup of an owner after the orchestrator starts.
+const OWNER_BACKUP_FIRST_DELAY: Duration = Duration::from_secs(60);
 
-/// `NM_OWNER_BACKUP_SECS` (default 1800, at least 60): backup interval.
-fn owner_backup_interval() -> Duration {
+/// `NM_OWNER_BACKUP_TIMEOUT_SECS` (default 1800): bound on one owner export.
+fn owner_backup_timeout() -> Duration {
     Duration::from_secs(
-        std::env::var("NM_OWNER_BACKUP_SECS")
+        std::env::var("NM_OWNER_BACKUP_TIMEOUT_SECS")
             .ok()
             .and_then(|value| value.trim().parse::<u64>().ok())
-            .unwrap_or(1800)
-            .max(60),
+            .filter(|secs| *secs > 0)
+            .unwrap_or(1800),
     )
 }
 
-/// `(snapshot, metadata)` paths of a network's owner backup.
-pub fn owner_backup_paths(dir: &std::path::Path, network_id: &str) -> (PathBuf, PathBuf) {
-    let safe = network_id
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') {
-                c
-            } else {
-                '_'
-            }
-        })
-        .collect::<String>();
-    (
-        dir.join(format!("{safe}.owner.snapshot.json")),
-        dir.join(format!("{safe}.owner.meta.json")),
+/// When each network's owners are next backed up.
+#[derive(Debug, Default)]
+struct OwnerBackupSchedule {
+    /// (network, owner node) -> when its next backup is due.
+    due: HashMap<(String, String), std::time::Instant>,
+    /// Last wall time (ms) each network was seen playing.
+    last_playing_ms: HashMap<String, u64>,
+}
+
+/// One owner's layers of one network, to back up.
+#[derive(Clone, Debug)]
+struct OwnerBackupJob {
+    network_id: String,
+    owner: String,
+    /// Layers `owner` actively owns: the backup is authoritative for them.
+    layers: Vec<u32>,
+    /// Export (true) or only confirm the last backup of a paused network.
+    playing: bool,
+}
+
+/// A reserved owner backup file.
+struct OwnerBackupReservation {
+    root: PathBuf,
+    path: PathBuf,
+    seq: u64,
+    file: String,
+    /// The owner's current restore point of these layers: `(seq, step)`.
+    previous: Option<(u64, u64)>,
+    client: Option<
+        proto::distributed_neuromorphic_client::DistributedNeuromorphicClient<
+            tonic::transport::Channel,
+        >,
+    >,
+    addr: Option<String>,
+    sender: String,
+}
+
+enum OwnerBackupStart {
+    /// Nothing to export (the outcome: whether the store is current).
+    Done(bool),
+    Export(OwnerBackupReservation),
+}
+
+/// Stream an owner's export into its reserved file; an export still at the
+/// step of the owner's current restore point is not written again.
+async fn write_owner_backup<S>(
+    reservation: &OwnerBackupReservation,
+    stream: S,
+) -> Result<Option<(proto::NetworkSnapshotTransferMetadata, u64)>, String>
+where
+    S: tokio_stream::Stream<Item = Result<NetworkSnapshotChunk, Status>> + Unpin,
+{
+    let previous_step = reservation.previous.map(|(_, step)| step);
+    crate::snapshot_transfer::write_snapshot_stream_to_file_seeded(
+        stream,
+        &reservation.path,
+        |metadata| previous_step == Some(metadata.step),
     )
+    .await
 }
 
-/// What an owner backup holds.
-#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
-pub struct OwnerBackupMeta {
-    pub network_id: String,
-    /// Node whose live runner was written.
-    pub source_node: String,
-    pub step: u64,
-    pub sim_time_ms: f64,
-    pub written_at_ms: u64,
-    /// Every execution layer is actively owned by `source_node`.
-    pub complete: bool,
-    /// Layers `source_node` actively owns (authoritative in the file).
-    pub authoritative_layers: Vec<u32>,
-    /// Layers owned elsewhere (a replica in the file), by owner.
-    pub other_owners: BTreeMap<u32, String>,
-    pub snapshot_bytes: u64,
-    pub snapshot_sha256: String,
-}
-
-/// Which node a network's owner backup is taken from: the active owner of
-/// most layers (ties to the smaller id), with the layers it owns and those
-/// owned elsewhere. `None` while no layer has a reachable active owner.
-fn owner_backup_source(
-    layer_owners: &HashMap<u32, String>,
-) -> Option<(String, Vec<u32>, BTreeMap<u32, String>)> {
-    let layers = layer_owners.keys().copied().collect::<Vec<_>>();
-    let source = warm_refresh_source(layer_owners, &layers, "")?;
-    let mut authoritative = Vec::new();
-    let mut others = BTreeMap::new();
-    for (&layer, owner) in layer_owners {
-        if *owner == source {
-            authoritative.push(layer);
-        } else {
-            others.insert(layer, owner.clone());
-        }
+/// Why a network's owner backups are stale (`None`: they are current).
+/// Layers without any backup count only after the startup grace.
+fn owner_backup_health(
+    worst_age_ms: Option<u64>,
+    missing_layers: &[u32],
+    grace_over: bool,
+    stale_after_ms: u64,
+) -> Option<String> {
+    let mut reasons = Vec::new();
+    if grace_over && !missing_layers.is_empty() {
+        reasons.push(format!("layers {missing_layers:?} have no backup"));
     }
-    authoritative.sort_unstable();
-    Some((source, authoritative, others))
-}
-
-/// A complete owner backup of `network_id` that is newer than `restore_path`
-/// (or `restore_path` is missing), for `NM_OWNER_BACKUP_RESTORE=1`.
-pub fn newer_complete_owner_backup(
-    dir: &std::path::Path,
-    network_id: &str,
-    restore_path: Option<&std::path::Path>,
-) -> Option<(PathBuf, OwnerBackupMeta)> {
-    let (snapshot, meta_path) = owner_backup_paths(dir, network_id);
-    let meta: OwnerBackupMeta = serde_json::from_slice(&std::fs::read(&meta_path).ok()?).ok()?;
-    if !meta.complete || meta.network_id != network_id {
-        return None;
+    if let Some(age) = worst_age_ms.filter(|age| *age > stale_after_ms) {
+        reasons.push(format!("the oldest restore point is {} s old", age / 1000));
     }
-    let snapshot_metadata = std::fs::metadata(&snapshot).ok()?;
-    if snapshot_metadata.len() != meta.snapshot_bytes {
-        return None;
-    }
-    let backup_modified = snapshot_metadata.modified().ok()?;
-    let restore_modified = restore_path
-        .and_then(|path| std::fs::metadata(path).ok())
-        .and_then(|metadata| metadata.modified().ok());
-    if restore_modified.is_some_and(|restore| restore >= backup_modified) {
-        return None;
-    }
-    Some((snapshot, meta))
+    (!reasons.is_empty()).then(|| reasons.join("; "))
 }
 
 /// The node a warm copy hosting `hosted` layers refreshes from: the active
@@ -6890,7 +7093,7 @@ fn feed_load_command_fingerprint(fingerprint: &mut u64, bytes: &[u8]) {
 /// The fingerprint state after the command's payload, which is by far its
 /// largest component. A held payload keeps it (`HeldNetworkPayload`), so a
 /// placement pass does not hash the same checkpoint once per worker.
-fn network_load_command_fingerprint_seed(config_json: &[u8]) -> u64 {
+pub(crate) fn network_load_command_fingerprint_seed(config_json: &[u8]) -> u64 {
     // Fingerprint the exact command in one streaming pass. In particular, do
     // not decode a snapshot here: checkpoint payloads can be hundreds of MiB.
     // Length prefixes keep adjacent components unambiguous.
@@ -6899,7 +7102,7 @@ fn network_load_command_fingerprint_seed(config_json: &[u8]) -> u64 {
     fingerprint
 }
 
-fn network_load_command_fingerprint_from_seed(
+pub(crate) fn network_load_command_fingerprint_from_seed(
     seed: u64,
     layers: &[u32],
     redundant_layers: &[u32],
@@ -7081,6 +7284,12 @@ pub struct NodeState {
     /// network (`NetworkPeerList::layer_owners`). A warm copy refreshes its
     /// state from the owner of its layers; empty from older orchestrators.
     pub network_layer_owners: HashMap<String, HashMap<u32, String>>,
+    /// Networks whose warm copies the orchestrator refreshes from the
+    /// central owner backups (`NetworkPeerList::copies_refresh_from_backups`):
+    /// such a copy never asks its owner for an export.
+    pub network_copies_refreshed_from_backups: HashSet<String>,
+    /// Orchestrator: the central owner backups (`NM_OWNER_BACKUP_DIR`, D7).
+    pub owner_backups: Option<crate::central_backup::OwnerBackupStore>,
     pub peer_last_seen: HashMap<String, std::time::Instant>,
     pub clients: HashMap<
         String,
@@ -7158,6 +7367,40 @@ impl NodeState {
     /// sensory ingress metadata. Callers should use this instead of inserting
     /// directly into `networks`, which would leave the dashboard and RPC
     /// bridge without the brain's sensory contract.
+    /// D7: a restarted orchestrator resumes the placement its issued loads
+    /// describe, so the workers that still run them are kept (the placement
+    /// pass replans only when a recorded node does not come back).
+    pub fn resume_recorded_placement(&mut self, network_id: &str) {
+        let Some(store) = self.owner_backups.as_ref() else {
+            return;
+        };
+        let placement = store.recorded_placement(network_id);
+        let Some(status) = self.network_registry.get_mut(network_id) else {
+            return;
+        };
+        if placement.is_empty() || !status.distribution.is_empty() {
+            return;
+        }
+        nm_log!(
+            "[startup] network {}: resuming the recorded placement {:?}",
+            network_id,
+            placement
+        );
+        status.distribution = placement
+            .into_iter()
+            .map(|(node_id, (layers, backup_layers))| {
+                (
+                    node_id,
+                    LayerRange {
+                        layers,
+                        layer_neuron_counts: HashMap::new(),
+                        backup_layers,
+                    },
+                )
+            })
+            .collect();
+    }
+
     pub fn insert_managed_network(&mut self, network_id: String, mut network: ManagedNetwork) {
         lock_external_sensory_ingress(&network.external_sensory_ingress)
             .sync_network_metadata(&network);
@@ -7581,6 +7824,8 @@ impl DistributedNode {
                 network_peers: HashMap::new(),
                 network_sensory_ingress_node: HashMap::new(),
                 network_layer_owners: HashMap::new(),
+                network_copies_refreshed_from_backups: HashSet::new(),
+                owner_backups: None,
                 peer_last_seen: HashMap::new(),
                 clients: HashMap::new(),
                 _orchestrator_addr: None,
@@ -9105,6 +9350,27 @@ impl DistributedNode {
         net_arc: Arc<RwLock<ManagedNetwork>>,
         refresh: WarmRefreshRequest,
     ) {
+        if self
+            .state
+            .read()
+            .await
+            .network_copies_refreshed_from_backups
+            .contains(&refresh.network_id)
+        {
+            // D7: the orchestrator reloads this copy from the central owner
+            // backups; asking the owner for an export would only load it.
+            let mut net = net_arc.write().await;
+            net.warm_copy.refresh_in_flight = false;
+            net.warm_copy.next_refresh_at = Some(std::time::Instant::now() + refresh.interval);
+            if !net.warm_copy.backup_refresh_logged {
+                net.warm_copy.backup_refresh_logged = true;
+                nm_log!(
+                    "[info] Warm copy of network {} is refreshed by the orchestrator from the owner backups",
+                    refresh.network_id
+                );
+            }
+            return;
+        }
         let fetched = self.fetch_warm_copy_source(&refresh).await;
         let network_id = refresh.network_id.clone();
         let outcome = match fetched {
@@ -9177,6 +9443,7 @@ impl DistributedNode {
             NetworkSnapshotRequest {
                 network_id: refresh.network_id.clone(),
                 cut_epoch: 0,
+                compact_json: false,
             },
             &sender,
         )?;
@@ -9224,169 +9491,525 @@ impl DistributedNode {
         Ok((source, response.snapshot_json))
     }
 
-    /// Orchestrator: back up every network's owner state to
-    /// `NM_OWNER_BACKUP_DIR` every `NM_OWNER_BACKUP_SECS` (see
-    /// [`owner_backup_dir`]). Nothing runs when the directory is unset.
-    pub fn spawn_owner_backup_task(&self, mut shutdown: watch::Receiver<bool>) {
-        let Some(dir) = owner_backup_dir() else {
-            return;
+    /// Orchestrator: open the central owner backups (`NM_OWNER_BACKUP_DIR`,
+    /// D7) before any network is placed. From then on every running
+    /// network's active owners are backed up per layer group, restarted or
+    /// newly placed nodes load from the backups, and warm copies are
+    /// refreshed from them.
+    pub async fn enable_owner_backups(&self, config: crate::central_backup::OwnerBackupConfig) {
+        let opened = tokio::task::spawn_blocking(move || {
+            crate::central_backup::OwnerBackupStore::open(config)
+        })
+        .await;
+        let (store, errors) = match opened {
+            Ok(opened) => opened,
+            Err(error) => {
+                nm_err!("[alert] Owner backups not opened: {}", error);
+                return;
+            }
         };
-        let interval = owner_backup_interval();
+        for error in errors {
+            nm_err!("[alert] Owner backups: {}", error);
+        }
         nm_log!(
-            "[info] Owner backups of every network to {} every {} s",
-            dir.display(),
-            interval.as_secs()
+            "[info] Owner backups in {}: {} networks, {} backups; every {} s per owner, stale after {} s, warm copies refreshed {}, restore {}",
+            store.config.root.display(),
+            store.catalogs.len(),
+            store
+                .catalogs
+                .values()
+                .map(|catalog| catalog.entries.len())
+                .sum::<usize>(),
+            store.config.interval.as_secs(),
+            store.config.stale_after.as_secs(),
+            store
+                .config
+                .copy_refresh
+                .map_or("never".to_owned(), |every| format!(
+                    "from backups every {} s",
+                    every.as_secs()
+                )),
+            if store.restores() {
+                "on"
+            } else {
+                "off (NM_OWNER_BACKUP_RESTORE=0)"
+            }
         );
+        self.state.write().await.owner_backups = Some(store);
+    }
+
+    /// Orchestrator: take the owner backups and watch their age (see
+    /// [`Self::enable_owner_backups`]). Nothing runs without the store.
+    pub fn spawn_owner_backup_task(&self, mut shutdown: watch::Receiver<bool>) {
         let node = self.clone();
         tokio::spawn(async move {
-            let mut last_step = HashMap::<String, u64>::new();
-            loop {
-                tokio::select! {
-                    _ = shutdown.changed() => {
-                        if *shutdown.borrow() {
-                            break;
+            if node.state.read().await.owner_backups.is_none() {
+                return;
+            }
+            let monitor = node.clone();
+            let mut monitor_shutdown = shutdown.clone();
+            tokio::spawn(async move {
+                loop {
+                    monitor.update_owner_backup_health().await;
+                    tokio::select! {
+                        _ = monitor_shutdown.changed() => {
+                            if *monitor_shutdown.borrow() {
+                                break;
+                            }
                         }
-                        continue;
+                        _ = tokio::time::sleep(OWNER_BACKUP_HEALTH_EVERY) => {}
                     }
-                    _ = tokio::time::sleep(interval) => {}
                 }
-                node.backup_owner_states(&dir, &mut last_step).await;
+            });
+            let mut schedule = OwnerBackupSchedule::default();
+            loop {
+                if *shutdown.borrow() {
+                    break;
+                }
+                let waited = match node.next_owner_backup(&mut schedule).await {
+                    Some(job) => {
+                        let key = (job.network_id.clone(), job.owner.clone());
+                        let succeeded = node.run_owner_backup(&job).await;
+                        let (interval, retry) =
+                            node.state.read().await.owner_backups.as_ref().map_or(
+                                (OWNER_BACKUP_RETRY, OWNER_BACKUP_RETRY),
+                                |store| {
+                                    (
+                                        store.config.interval,
+                                        store.config.interval.min(OWNER_BACKUP_RETRY),
+                                    )
+                                },
+                            );
+                        schedule.due.insert(
+                            key,
+                            std::time::Instant::now() + if succeeded { interval } else { retry },
+                        );
+                        None
+                    }
+                    None => Some(OWNER_BACKUP_IDLE_POLL),
+                };
+                if let Some(wait) = waited {
+                    tokio::select! {
+                        _ = shutdown.changed() => {}
+                        _ = tokio::time::sleep(wait) => {}
+                    }
+                }
             }
         });
     }
 
-    /// One pass of the owner backup over every registered network, one
-    /// network at a time.
-    async fn backup_owner_states(
+    /// The most overdue owner backup, if any is due. One runs at a time, so
+    /// no node ever exports two networks at once for the backups.
+    async fn next_owner_backup(
         &self,
-        dir: &std::path::Path,
-        last_step: &mut HashMap<String, u64>,
-    ) {
-        let plans = {
-            let state = self.state.read().await;
-            let now = std::time::Instant::now();
-            let fresh = |node_id: &str| {
-                node_id == state.node_id
-                    || state
-                        .last_heartbeat
-                        .get(node_id)
-                        .is_some_and(|seen| now.duration_since(*seen) <= PEER_STALE_AFTER)
-            };
-            state
-                .network_registry
-                .iter()
-                .filter_map(|(network_id, status)| {
-                    let owners = active_layer_owners(&status.distribution, &fresh);
-                    let execution_layers = status.num_layers.max(1);
-                    let covered = (0..execution_layers).all(|layer| owners.contains_key(&layer));
-                    let (source, authoritative, others) = owner_backup_source(&owners)?;
-                    let client = state.clients.get(&source).cloned();
-                    let addr = connect_addr_for_node(&state, &source);
-                    Some((
-                        network_id.clone(),
-                        source,
-                        authoritative,
-                        others,
-                        covered,
-                        client,
-                        addr,
-                    ))
-                })
-                .collect::<Vec<_>>()
+        schedule: &mut OwnerBackupSchedule,
+    ) -> Option<OwnerBackupJob> {
+        let state = self.state.read().await;
+        let store = state.owner_backups.as_ref()?;
+        let now = std::time::Instant::now();
+        let now_wall = now_ms();
+        let fresh = |node_id: &str| {
+            node_id == state.node_id
+                || state
+                    .last_heartbeat
+                    .get(node_id)
+                    .is_some_and(|seen| now.duration_since(*seen) <= PEER_STALE_AFTER)
         };
-        let sender = self.state.read().await.node_id.clone();
-        for (network_id, source, authoritative, others, covered, client, addr) in plans {
-            let complete = covered && others.is_empty();
-            let result = async {
-                let mut client = match client {
-                    Some(client) => client,
-                    None => {
-                        let addr = addr.ok_or_else(|| format!("no address for owner {source}"))?;
-                        connect_peer_with_timeout(&addr, Duration::from_secs(10)).await?
-                    }
-                };
-                let timeout = warm_refresh_timeout();
-                let mut request = authenticated_request(
-                    NetworkSnapshotRequest {
-                        network_id: network_id.clone(),
-                        cut_epoch: 0,
-                    },
-                    &sender,
-                )?;
-                request.set_timeout(timeout);
-                let (snapshot_path, meta_path) = owner_backup_paths(dir, &network_id);
-                let previous = last_step.get(&network_id).copied();
-                let transfer = tokio::time::timeout(timeout, async {
-                    let stream = client
-                        .stream_network_snapshot(request)
-                        .await
-                        .map_err(|status| format!("owner {source} refused the export: {status}"))?
-                        .into_inner();
-                    crate::snapshot_transfer::write_snapshot_stream_to_file(
-                        stream,
-                        &snapshot_path,
-                        |metadata| previous == Some(metadata.step),
-                    )
-                    .await
-                })
-                .await
-                .map_err(|_| format!("owner {source} export exceeded {} s", timeout.as_secs()))??;
-                let Some(transfer) = transfer else {
-                    return Ok::<_, String>(None);
-                };
-                let meta = OwnerBackupMeta {
-                    network_id: network_id.clone(),
-                    source_node: source.clone(),
-                    step: transfer.step,
-                    sim_time_ms: f64::from_bits(transfer.sim_time_ms_bits),
-                    written_at_ms: now_ms(),
-                    complete,
-                    authoritative_layers: authoritative.clone(),
-                    other_owners: others.clone(),
-                    snapshot_bytes: transfer.snapshot_bytes,
-                    snapshot_sha256: transfer
-                        .snapshot_sha256
-                        .iter()
-                        .map(|byte| format!("{byte:02x}"))
-                        .collect(),
-                };
-                let meta_json = serde_json::to_vec_pretty(&meta).map_err(|e| e.to_string())?;
-                tokio::task::spawn_blocking(move || {
-                    atomic_write_workspace_snapshot(&meta_path.to_string_lossy(), &meta_json)
-                })
-                .await
-                .map_err(|error| error.to_string())?
-                .map_err(|error| error.to_string())?;
-                Ok(Some(meta))
+        let mut jobs = Vec::new();
+        for (network_id, status) in &state.network_registry {
+            if state.stable_network_ids.contains(network_id) {
+                continue;
             }
+            if status.playing {
+                schedule
+                    .last_playing_ms
+                    .insert(network_id.clone(), now_wall);
+            }
+            let mut groups = BTreeMap::<String, Vec<u32>>::new();
+            for (layer, owner) in active_layer_owners(&status.distribution, &fresh) {
+                groups.entry(owner).or_default().push(layer);
+            }
+            for (owner, mut layers) in groups {
+                layers.sort_unstable();
+                // Only an owner that runs the load issued to it, with these
+                // layers active, holds their live state. A node that is
+                // (re)loading or changing placement is skipped until it
+                // reports that load, so a backup never comes from a stale
+                // copy and never becomes a restore point by mistake.
+                let runs_issued_load =
+                    store.record(network_id, &owner).is_some_and(|record| {
+                        let active = record.active();
+                        layers.iter().all(|layer| active.contains(layer))
+                            && state
+                                .network_runtime_metrics
+                                .get(network_id)
+                                .and_then(|metrics| metrics.get(&owner))
+                                .map(|metrics| metrics.load_fingerprint)
+                                == Some(record.fingerprint)
+                    }) && queued_load_fingerprint(&state.pending_commands, &owner, network_id)
+                        .is_none();
+                if !runs_issued_load {
+                    continue;
+                }
+                jobs.push(OwnerBackupJob {
+                    network_id: network_id.clone(),
+                    owner,
+                    layers,
+                    playing: status.playing,
+                });
+            }
+        }
+        let live = jobs
+            .iter()
+            .map(|job| (job.network_id.clone(), job.owner.clone()))
+            .collect::<HashSet<_>>();
+        schedule.due.retain(|key, _| live.contains(key));
+        let mut chosen: Option<(std::time::Instant, OwnerBackupJob)> = None;
+        for job in jobs {
+            let key = (job.network_id.clone(), job.owner.clone());
+            let due = *schedule.due.entry(key).or_insert_with(|| {
+                // After a restart, continue the cadence from the newest
+                // backup of these layers rather than exporting at once.
+                let age = store
+                    .catalogs
+                    .get(&job.network_id)
+                    .and_then(|catalog| catalog.restore_point_for(&job.layers))
+                    .map(|entry| {
+                        Duration::from_millis(
+                            now_wall.saturating_sub(entry.written_at_ms.max(entry.confirmed_at_ms)),
+                        )
+                    });
+                now + age.map_or(OWNER_BACKUP_FIRST_DELAY, |age| {
+                    store
+                        .config
+                        .interval
+                        .saturating_sub(age)
+                        .max(OWNER_BACKUP_FIRST_DELAY)
+                })
+            });
+            if due <= now && chosen.as_ref().is_none_or(|(best, _)| due < *best) {
+                chosen = Some((due, job));
+            }
+        }
+        let (_, mut job) = chosen?;
+        // A paused network does not change: confirm its last backup instead
+        // of exporting the same state again, unless it ran since.
+        if !job.playing {
+            let last_playing = schedule.last_playing_ms.get(&job.network_id).copied();
+            let unchanged = store
+                .catalogs
+                .get(&job.network_id)
+                .and_then(|catalog| catalog.restore_point_for(&job.layers))
+                .is_some_and(|entry| {
+                    entry.source_node == job.owner
+                        && last_playing.is_none_or(|playing| entry.written_at_ms > playing)
+                });
+            job.playing = !unchanged;
+        } else {
+            job.playing = true;
+        }
+        Some(job)
+    }
+
+    /// Back up one owner's layers of one network into the store. Returns
+    /// whether the store now holds its current state.
+    async fn run_owner_backup(&self, job: &OwnerBackupJob) -> bool {
+        let started = std::time::Instant::now();
+        let reservation = match self.start_owner_backup(job).await {
+            OwnerBackupStart::Done(done) => return done,
+            OwnerBackupStart::Export(reservation) => reservation,
+        };
+        let timeout = owner_backup_timeout();
+        let transfer = async {
+            let mut client = match reservation.client.clone() {
+                Some(client) => client,
+                None => {
+                    let addr = reservation
+                        .addr
+                        .clone()
+                        .ok_or_else(|| format!("no address for owner {}", job.owner))?;
+                    connect_peer_with_timeout(&addr, Duration::from_secs(10)).await?
+                }
+            };
+            let mut request = authenticated_request(
+                NetworkSnapshotRequest {
+                    network_id: job.network_id.clone(),
+                    cut_epoch: 0,
+                    compact_json: true,
+                },
+                &reservation.sender,
+            )?;
+            request.set_timeout(timeout);
+            tokio::time::timeout(timeout, async {
+                let stream = client
+                    .stream_network_snapshot(request)
+                    .await
+                    .map_err(|status| format!("owner {} refused the export: {status}", job.owner))?
+                    .into_inner();
+                write_owner_backup(&reservation, stream).await
+            })
+            .await
+            .map_err(|_| {
+                format!(
+                    "owner {} export exceeded {} s",
+                    job.owner,
+                    timeout.as_secs()
+                )
+            })?
+        }
+        .await;
+        self.finish_owner_backup(job, reservation, transfer, started)
+            .await
+    }
+
+    /// Reserve the next backup file of `job`, or settle it without an
+    /// export (a paused network whose last backup is current).
+    async fn start_owner_backup(&self, job: &OwnerBackupJob) -> OwnerBackupStart {
+        let mut state = self.state.write().await;
+        let client = state.clients.get(&job.owner).cloned();
+        let addr = connect_addr_for_node(&state, &job.owner);
+        let sender = state.node_id.clone();
+        let Some(store) = state.owner_backups.as_mut() else {
+            return OwnerBackupStart::Done(false);
+        };
+        let root = store.config.root.clone();
+        let catalog = store
+            .catalogs
+            .entry(job.network_id.clone())
+            .or_insert_with(|| crate::central_backup::BackupCatalog::new(&job.network_id));
+        let previous = catalog
+            .restore_point_for(&job.layers)
+            .filter(|entry| entry.source_node == job.owner)
+            .map(|entry| (entry.seq, entry.step));
+        if !job.playing
+            && let Some((seq, _)) = previous
+        {
+            catalog.confirm(seq, now_ms());
+            let catalog = catalog.clone();
+            drop(state);
+            let _ = tokio::task::spawn_blocking(move || {
+                crate::central_backup::save_catalog(&root, &catalog)
+            })
             .await;
-            match result {
-                Ok(Some(meta)) => {
-                    last_step.insert(network_id.clone(), meta.step);
-                    nm_log!(
-                        "[info] Owner backup of network {} from {} at step {} ({} bytes{})",
-                        network_id,
-                        source,
-                        meta.step,
-                        meta.snapshot_bytes,
-                        if complete {
-                            String::new()
-                        } else {
-                            format!(
-                                "; partial: layers {:?} are owned by {:?}",
-                                others.keys().collect::<Vec<_>>(),
-                                others.values().collect::<BTreeSet<_>>()
-                            )
-                        }
+            return OwnerBackupStart::Done(true);
+        }
+        let (seq, file) = catalog.reserve(&job.layers);
+        OwnerBackupStart::Export(OwnerBackupReservation {
+            path: crate::central_backup::network_dir(&root, &job.network_id).join(&file),
+            root,
+            seq,
+            file,
+            previous,
+            client,
+            addr,
+            sender,
+        })
+    }
+
+    /// Record a finished transfer in the catalog, prune it and write it.
+    async fn finish_owner_backup(
+        &self,
+        job: &OwnerBackupJob,
+        reservation: OwnerBackupReservation,
+        transfer: Result<Option<(proto::NetworkSnapshotTransferMetadata, u64)>, String>,
+        started: std::time::Instant,
+    ) -> bool {
+        let OwnerBackupReservation {
+            root,
+            seq,
+            file,
+            previous,
+            ..
+        } = reservation;
+        let mut state = self.state.write().await;
+        let pinned_by_pending = state
+            .pending_commands
+            .values()
+            .flatten()
+            .filter_map(|pending| pending.payload_file())
+            .filter(|file| file.network_id == job.network_id)
+            .map(|file| file.seq)
+            .collect::<HashSet<_>>();
+        let Some(store) = state.owner_backups.as_mut() else {
+            return false;
+        };
+        let generations = store.config.generations;
+        let mut pinned = store.referenced_seqs(&job.network_id);
+        pinned.extend(pinned_by_pending);
+        let catalog = store
+            .catalogs
+            .entry(job.network_id.clone())
+            .or_insert_with(|| crate::central_backup::BackupCatalog::new(&job.network_id));
+        let (dropped, outcome) = match transfer {
+            Ok(Some((metadata, load_seed))) => {
+                let entry = crate::central_backup::BackupEntry {
+                    seq,
+                    file,
+                    layers: job.layers.clone(),
+                    step: metadata.step,
+                    sim_time_ms: f64::from_bits(metadata.sim_time_ms_bits),
+                    written_at_ms: now_ms(),
+                    confirmed_at_ms: 0,
+                    bytes: metadata.snapshot_bytes,
+                    sha256: crate::snapshot_transfer::hex_digest(&metadata.snapshot_sha256),
+                    load_seed,
+                    source_node: job.owner.clone(),
+                    invalid: false,
+                };
+                nm_log!(
+                    "[info] Owner backup {} of network {}: layers {:?} from {} at step {} ({} bytes in {:.1} s)",
+                    seq,
+                    job.network_id,
+                    job.layers,
+                    job.owner,
+                    entry.step,
+                    entry.bytes,
+                    started.elapsed().as_secs_f64()
+                );
+                catalog.record(entry);
+                (catalog.prune(generations, &pinned), true)
+            }
+            Ok(None) => {
+                if let Some((previous_seq, _)) = previous {
+                    catalog.confirm(previous_seq, now_ms());
+                }
+                (Vec::new(), true)
+            }
+            Err(error) => {
+                nm_err!(
+                    "[warn] Owner backup of network {} (layers {:?}) from {} failed: {}",
+                    job.network_id,
+                    job.layers,
+                    job.owner,
+                    error
+                );
+                (Vec::new(), false)
+            }
+        };
+        let catalog = catalog.clone();
+        drop(state);
+        let network_id = job.network_id.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            if let Err(error) = crate::central_backup::save_catalog(&root, &catalog) {
+                nm_err!("[alert] Owner backups: {}", error);
+            }
+            for entry in dropped {
+                let path = crate::central_backup::entry_path(&root, &network_id, &entry);
+                if let Err(error) = std::fs::remove_file(&path)
+                    && error.kind() != std::io::ErrorKind::NotFound
+                {
+                    nm_err!(
+                        "[warn] Owner backups: cannot remove {}: {}",
+                        path.display(),
+                        error
                     );
                 }
-                Ok(None) => {}
-                Err(error) => nm_err!(
-                    "[warn] Owner backup of network {} from {} failed: {}",
-                    network_id,
-                    source,
-                    error
-                ),
+            }
+        })
+        .await;
+        outcome
+    }
+
+    /// A backup file could not be served: never use it again. Loads still
+    /// queued from it are dropped and their nodes' records forgotten, so
+    /// the next rebalance restores those nodes from the best remaining
+    /// source. Nodes that already run from it keep running.
+    async fn invalidate_owner_backup(&self, network_id: &str, seq: u64) {
+        let mut state = self.state.write().await;
+        let state = &mut *state;
+        let Some(store) = state.owner_backups.as_mut() else {
+            return;
+        };
+        let root = store.config.root.clone();
+        let Some(catalog) = store.catalogs.get_mut(network_id) else {
+            return;
+        };
+        let catalog = catalog.invalidate(seq).then(|| catalog.clone());
+        for (node_id, commands) in state.pending_commands.iter_mut() {
+            let before = commands.len();
+            commands.retain(|pending| {
+                pending.network_id != network_id
+                    || pending
+                        .payload_file
+                        .as_ref()
+                        .is_none_or(|file| file.seq != seq)
+            });
+            if commands.len() != before {
+                store.forget_record(network_id, node_id);
+            }
+        }
+        let writes = store.take_dirty_load_sources();
+        let _ = tokio::task::spawn_blocking(move || {
+            if let Some(catalog) = catalog
+                && let Err(error) = crate::central_backup::save_catalog(&root, &catalog)
+            {
+                nm_err!("[warn] Owner backups: {}", error);
+            }
+            if let Some(writes) = writes {
+                for error in writes.write() {
+                    nm_err!("[warn] Owner backups: {}", error);
+                }
+            }
+        })
+        .await;
+    }
+
+    /// Publish each running network's backup age and raise the stale alert.
+    async fn update_owner_backup_health(&self) {
+        let mut state = self.state.write().await;
+        let state = &mut *state;
+        let Some(store) = state.owner_backups.as_mut() else {
+            return;
+        };
+        let now = std::time::Instant::now();
+        let now_wall = now_ms();
+        let stale_after_ms = store.config.stale_after.as_millis() as u64;
+        store
+            .first_seen
+            .retain(|network_id, _| state.network_registry.contains_key(network_id));
+        for (network_id, status) in state.network_registry.iter_mut() {
+            if state.stable_network_ids.contains(network_id) || status.distribution.is_empty() {
+                status.backup_worst_age_ms = 0;
+                status.backup_stale = false;
+                continue;
+            }
+            let first_seen = *store.first_seen.entry(network_id.clone()).or_insert(now);
+            let (worst, missing) = store.catalogs.get(network_id).map_or_else(
+                || (None, (0..status.num_layers.max(1)).collect::<Vec<_>>()),
+                |catalog| catalog.worst_age_ms(status.num_layers, now_wall),
+            );
+            let health = owner_backup_health(
+                worst,
+                &missing,
+                now.duration_since(first_seen) >= store.config.stale_after,
+                stale_after_ms,
+            );
+            status.backup_worst_age_ms = worst.unwrap_or(0);
+            status.backup_stale = health.is_some();
+            match health {
+                Some(reason) => {
+                    let due = store.stale_alerts.get(network_id).is_none_or(|logged| {
+                        now.duration_since(*logged) >= store.config.stale_after
+                    });
+                    if due {
+                        store.stale_alerts.insert(network_id.clone(), now);
+                        nm_err!(
+                            "[alert] Owner backups of network {} are stale: {} (bound {} s)",
+                            network_id,
+                            reason,
+                            store.config.stale_after.as_secs()
+                        );
+                    }
+                }
+                None => {
+                    if store.stale_alerts.remove(network_id).is_some() {
+                        nm_log!(
+                            "[info] Owner backups of network {} are current again (oldest restore point {} s)",
+                            network_id,
+                            worst.unwrap_or(0) / 1000
+                        );
+                    }
+                }
             }
         }
     }
@@ -9752,6 +10375,7 @@ impl DistributedNode {
             NetworkSnapshotRequest {
                 network_id: source.network_id.clone(),
                 cut_epoch: 0,
+                compact_json: false,
             },
             &sender_node_id,
         ) {
@@ -9933,13 +10557,20 @@ impl DistributedNode {
             }
         }
 
-        let (network_registry, network_snapshots, pending_commands, last_deployment_transition) = {
+        let (
+            network_registry,
+            network_snapshots,
+            pending_commands,
+            last_deployment_transition,
+            owner_backups,
+        ) = {
             let state = &mut *state;
             (
                 &mut state.network_registry,
                 &mut state.network_snapshots,
                 &mut state.pending_commands,
                 &mut state.last_deployment_transition,
+                &mut state.owner_backups,
             )
         };
 
@@ -9975,6 +10606,7 @@ impl DistributedNode {
                     net_status.learning_rule = learning.to_str().to_string();
                 }
                 network_snapshots.insert(network_id.to_string(), fresh_json.clone());
+                mark_network_replaced(owner_backups, network_id);
                 sync_network_status_deployment(net_status, &fresh_cfg.deployment);
                 sync_network_status_transition(net_status, None);
                 last_deployment_transition.remove(network_id);
@@ -11836,6 +12468,7 @@ impl DistributedNode {
             network_snapshots,
             pending_commands,
             network_expected_load_fingerprints,
+            owner_backups,
         ) = {
             let state = &mut *state;
             (
@@ -11843,8 +12476,12 @@ impl DistributedNode {
                 &mut state.network_snapshots,
                 &mut state.pending_commands,
                 &mut state.network_expected_load_fingerprints,
+                &mut state.owner_backups,
             )
         };
+        // D7: with the central owner backups, each node's load is planned
+        // from the backups and the loads issued so far (plan_load).
+        let mut backed_loads = owner_backups.as_mut().filter(|store| store.restores());
 
         for (net_id, net_status) in network_registry.iter_mut() {
             if stable_network_ids.contains(net_id) {
@@ -12088,6 +12725,12 @@ impl DistributedNode {
                 known_counts.entry(layer).or_insert(count);
             }
             let mut hierarchical_plan_telemetry = None;
+            // One warm-copy refresh at a time per network, and none while
+            // any other load of it is queued.
+            let mut copy_refresh_slot_free = !pending_commands.values().flatten().any(|pending| {
+                pending.network_id == *net_id
+                    && pending.r#type == proto::network_command::CommandType::LoadNetwork as i32
+            });
 
             net_status.distribution.clear();
 
@@ -12109,13 +12752,33 @@ impl DistributedNode {
                 };
 
                 let layers: Vec<u32> = (0..total_layers).collect();
-                let expected_load_fingerprint = config_source.load_command_fingerprint(
-                    &layers,
-                    &[],
-                    net_status.desired_aarnn_depth,
-                    &net_status.neuron_model,
-                    &net_status.learning_rule,
-                );
+                let backed_load = backed_loads.as_deref_mut().map(|store| {
+                    plan_backed_node_load(
+                        store,
+                        net_id,
+                        &node_id,
+                        &layers,
+                        &[],
+                        net_status,
+                        &config_source,
+                        runtime_metrics_snapshot
+                            .get(net_id)
+                            .and_then(|metrics| metrics.get(&node_id))
+                            .map(|metrics| metrics.load_fingerprint),
+                        queued_load_fingerprint(pending_commands, &node_id, net_id),
+                        &mut copy_refresh_slot_free,
+                    )
+                });
+                let expected_load_fingerprint = match &backed_load {
+                    Some((fingerprint, _)) => *fingerprint,
+                    None => config_source.load_command_fingerprint(
+                        &layers,
+                        &[],
+                        net_status.desired_aarnn_depth,
+                        &net_status.neuron_model,
+                        &net_status.learning_rule,
+                    ),
+                };
                 network_expected_load_fingerprints
                     .entry(net_id.clone())
                     .or_default()
@@ -12144,7 +12807,11 @@ impl DistributedNode {
                     net_id,
                     expected_load_fingerprint,
                 );
-                if !assignment_ready && !pending_load_exists {
+                if let Some((_, command)) = backed_load {
+                    if let Some(command) = command.filter(|_| !pending_load_exists) {
+                        all_pending.push((node_id.clone(), command));
+                    }
+                } else if !assignment_ready && !pending_load_exists {
                     let cmd = NetworkCommand {
                         r#type: proto::network_command::CommandType::LoadNetwork as i32,
                         network_id: net_id.clone(),
@@ -12240,13 +12907,33 @@ impl DistributedNode {
 
                 for (node_id, layers, redundant) in node_assignments {
                     let hosted_layers = hosted_layers_for_assignment(&layers, &redundant);
-                    let expected_load_fingerprint = config_source.load_command_fingerprint(
-                        &hosted_layers,
-                        &redundant,
-                        net_status.desired_aarnn_depth,
-                        &net_status.neuron_model,
-                        &net_status.learning_rule,
-                    );
+                    let backed_load = backed_loads.as_deref_mut().map(|store| {
+                        plan_backed_node_load(
+                            store,
+                            net_id,
+                            &node_id,
+                            &hosted_layers,
+                            &redundant,
+                            net_status,
+                            &config_source,
+                            runtime_metrics_snapshot
+                                .get(net_id)
+                                .and_then(|metrics| metrics.get(&node_id))
+                                .map(|metrics| metrics.load_fingerprint),
+                            queued_load_fingerprint(pending_commands, &node_id, net_id),
+                            &mut copy_refresh_slot_free,
+                        )
+                    });
+                    let expected_load_fingerprint = match &backed_load {
+                        Some((fingerprint, _)) => *fingerprint,
+                        None => config_source.load_command_fingerprint(
+                            &hosted_layers,
+                            &redundant,
+                            net_status.desired_aarnn_depth,
+                            &net_status.neuron_model,
+                            &net_status.learning_rule,
+                        ),
+                    };
                     network_expected_load_fingerprints
                         .entry(net_id.clone())
                         .or_default()
@@ -12282,7 +12969,11 @@ impl DistributedNode {
                         net_id,
                         expected_load_fingerprint,
                     );
-                    if !assignment_ready && !pending_load_exists {
+                    if let Some((_, command)) = backed_load {
+                        if let Some(command) = command.filter(|_| !pending_load_exists) {
+                            all_pending.push((node_id.clone(), command));
+                        }
+                    } else if !assignment_ready && !pending_load_exists {
                         let cmd = NetworkCommand {
                             r#type: proto::network_command::CommandType::LoadNetwork as i32,
                             network_id: net_id.clone(),
@@ -12319,6 +13010,12 @@ impl DistributedNode {
                 }
             }
 
+            if let Some(store) = backed_loads.as_deref_mut() {
+                store.retain_records(
+                    net_id,
+                    &net_status.distribution.keys().map(String::as_str).collect(),
+                );
+            }
             let new_nodes: HashSet<String> = net_status.distribution.keys().cloned().collect();
             // A legacy LoadNetwork command is deliberately at-least-once and
             // has no writer lease of its own. Keep the previous source serving
@@ -12401,6 +13098,16 @@ impl DistributedNode {
 
         for (node_id, cmd) in all_pending {
             enqueue_pending_command(pending_commands, node_id, cmd);
+        }
+        if let Some(writes) = owner_backups
+            .as_mut()
+            .and_then(|store| store.take_dirty_load_sources())
+        {
+            tokio::task::spawn_blocking(move || {
+                for error in writes.write() {
+                    nm_err!("[warn] Owner backups: {}", error);
+                }
+            });
         }
 
         // Remember when this pass gave a network a new primary, so the next
@@ -12737,6 +13444,15 @@ impl DistributedNode {
                                             net.runner.rebuild_default_topology();
                                         }
                                     }
+                                } else if config_applied && !cmd.layers.is_empty() {
+                                    // A held warm copy reloaded from an owner
+                                    // backup (D7): the file carries its
+                                    // owner's range; the copy keeps its own.
+                                    net.runner.layer_range =
+                                        layer_range_for_active_layers(&cmd.layers);
+                                    net.warm_copy.refreshed_step = Some(net.runner.t as u64);
+                                    net.warm_copy.refreshed_from =
+                                        Some("an owner backup".to_owned());
                                 }
                             }
                             Some(ConfigPayload::Config(new_cfg)) => {
@@ -14378,6 +15094,12 @@ impl DistributedNeuromorphic for DistributedNode {
                     peer_map.insert(node_id.clone(), addr.clone());
                 }
             }
+            // D7: warm copies are reloaded from the owner backups by the
+            // orchestrator, so workers stop asking owners for exports.
+            let copies_refresh_from_backups = state
+                .owner_backups
+                .as_ref()
+                .is_some_and(|store| store.restores() && store.config.copy_refresh.is_some());
             for (net_id, net) in &state.network_registry {
                 let nodes = net
                     .distribution
@@ -14399,6 +15121,8 @@ impl DistributedNeuromorphic for DistributedNode {
                         node_ids: nodes,
                         sensory_ingress_node_id,
                         layer_owners,
+                        copies_refresh_from_backups,
+                        backup_worst_age_ms: net.backup_worst_age_ms,
                     },
                 );
             }
@@ -14505,7 +15229,7 @@ impl DistributedNeuromorphic for DistributedNode {
                         && pending.network_id == req.network_id
                         && pending.load_fingerprint() == Some(req.load_fingerprint)
                 })
-                .map(PendingCommand::shared)
+                .map(|pending| (pending.shared(), pending.payload_file.clone()))
         }
         .ok_or_else(|| {
             Status::not_found(format!(
@@ -14514,13 +15238,40 @@ impl DistributedNeuromorphic for DistributedNode {
             ))
         })?;
         let (sender, receiver) = mpsc::channel(4);
-        tokio::spawn(async move {
-            for chunk in crate::load_payload::chunks(command) {
-                if sender.send(Ok(chunk)).await.is_err() {
-                    break;
-                }
+        match command {
+            (_, Some(file)) => {
+                let node = self.clone();
+                tokio::task::spawn_blocking(move || {
+                    if let Err(error) =
+                        crate::load_payload::stream_file_chunks(&file.path, file.bytes, &sender)
+                    {
+                        nm_err!(
+                            "[alert] Owner backup {} of network {} cannot be served ({}): it is no longer used",
+                            file.seq,
+                            file.network_id,
+                            error
+                        );
+                        let _ = sender.blocking_send(Err(Status::not_found(format!(
+                            "backup {} of network {} is unreadable",
+                            file.seq, file.network_id
+                        ))));
+                        tokio::runtime::Handle::current().spawn(async move {
+                            node.invalidate_owner_backup(&file.network_id, file.seq)
+                                .await;
+                        });
+                    }
+                });
             }
-        });
+            (command, None) => {
+                tokio::spawn(async move {
+                    for chunk in crate::load_payload::chunks(command) {
+                        if sender.send(Ok(chunk)).await.is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+        }
         Ok(Response::new(tokio_stream::wrappers::ReceiverStream::new(
             receiver,
         )))
@@ -14799,13 +15550,20 @@ impl DistributedNeuromorphic for DistributedNode {
         let local_net_arc_candidate = state.networks.get(&network_id).cloned();
 
         let response = {
-            let (network_registry, network_snapshots, pending_commands, last_deployment_transition) = {
+            let (
+                network_registry,
+                network_snapshots,
+                pending_commands,
+                last_deployment_transition,
+                owner_backups,
+            ) = {
                 let state = &mut *state;
                 (
                     &mut state.network_registry,
                     &mut state.network_snapshots,
                     &mut state.pending_commands,
                     &mut state.last_deployment_transition,
+                    &mut state.owner_backups,
                 )
             };
             if let Some(net_status) = network_registry.get_mut(&network_id) {
@@ -14847,6 +15605,10 @@ impl DistributedNeuromorphic for DistributedNode {
                                     )));
                                 }
                                 net_status.config_json = effective_cfg_json.clone();
+                                // Every node is sent the operator's payload,
+                                // as before D7 (owner backups older than this
+                                // are no restore points).
+                                mark_network_replaced(owner_backups, &network_id);
                                 sync_network_status_deployment(net_status, &next_deployment);
                                 if let Ok(snap) =
                                     crate::runner::decode_snapshot_with_profile_backfill(
@@ -14970,6 +15732,7 @@ impl DistributedNeuromorphic for DistributedNode {
                                     net_status.learning_rule = learning.to_str().to_string();
                                 }
                                 network_snapshots.insert(network_id.clone(), fresh_json);
+                                mark_network_replaced(owner_backups, &network_id);
                                 sync_network_status_deployment(net_status, &fresh_cfg.deployment);
                                 sync_network_status_transition(net_status, None);
                                 last_deployment_transition.remove(&network_id);
@@ -15211,6 +15974,7 @@ impl DistributedNeuromorphic for DistributedNode {
         let req = request.into_inner();
         let net_id = req.network_id.clone();
         let cut_epoch = req.cut_epoch;
+        let compact_json = req.compact_json;
         let net_id_for_cut = net_id.clone();
         let net_arc = {
             let state = self.state.read().await;
@@ -15249,7 +16013,7 @@ impl DistributedNeuromorphic for DistributedNode {
                     )
                 };
                 let (snapshot_json, channel_state_json, step, sim_time_ms_bits) =
-                    captured.into_json()?;
+                    captured.into_json(compact_json)?;
                 let cut_evidence = if cut_epoch == 0 {
                     None
                 } else {
@@ -15636,6 +16400,7 @@ impl DistributedNeuromorphic for DistributedNode {
                     NetworkSnapshotRequest {
                         network_id: network_id_for_task.clone(),
                         cut_epoch,
+                        compact_json: false,
                     },
                     &sender_node_id,
                 )
@@ -19190,6 +19955,7 @@ mod tests {
                 node.get_network_snapshot(Request::new(NetworkSnapshotRequest {
                     network_id: "alpha".to_owned(),
                     cut_epoch: 0,
+                    compact_json: false,
                 }))
                 .await
             }
@@ -23128,31 +23894,6 @@ mod copy_discipline_tests {
         assert_eq!(net.runner.t, t);
     }
 
-    #[test]
-    fn owner_backup_source_names_complete_and_partial_backups() {
-        let single = HashMap::from([(0, "qc02".to_owned()), (1, "qc02".to_owned())]);
-        let (source, authoritative, others) = owner_backup_source(&single).unwrap();
-        assert_eq!(source, "qc02");
-        assert_eq!(authoritative, vec![0, 1]);
-        assert!(others.is_empty());
-        let split = HashMap::from([
-            (0, "qc02".to_owned()),
-            (1, "qc02".to_owned()),
-            (2, "qc00".to_owned()),
-        ]);
-        let (source, authoritative, others) = owner_backup_source(&split).unwrap();
-        assert_eq!(source, "qc02");
-        assert_eq!(authoritative, vec![0, 1]);
-        assert_eq!(others, BTreeMap::from([(2, "qc00".to_owned())]));
-        assert!(owner_backup_source(&HashMap::new()).is_none());
-        let (snapshot, meta) = owner_backup_paths(std::path::Path::new("/b"), "tenant/../x y");
-        assert_eq!(
-            snapshot,
-            PathBuf::from("/b/tenant_.._x_y.owner.snapshot.json")
-        );
-        assert_eq!(meta, PathBuf::from("/b/tenant_.._x_y.owner.meta.json"));
-    }
-
     fn transfer(snapshot_json: &str) -> Vec<Result<NetworkSnapshotChunk, Status>> {
         crate::snapshot_transfer::SnapshotChunkEncoder::new(NetworkSnapshotResponse {
             network_id: "net".to_owned(),
@@ -23166,12 +23907,12 @@ mod copy_discipline_tests {
     }
 
     #[tokio::test]
-    async fn owner_backups_stream_to_disk_verified_and_restore_only_when_newer() {
+    async fn owner_backup_files_stream_to_disk_verified_with_their_load_seed() {
         let dir = std::env::temp_dir().join(format!("nm-owner-backup-{}", fastrand::u64(..)));
-        let (snapshot_path, meta_path) = owner_backup_paths(&dir, "net");
+        let snapshot_path = dir.join("b00000001-l0-1.snapshot.json");
         // Several transfer frames.
         let payload = "x".repeat(crate::snapshot_transfer::SNAPSHOT_TRANSFER_CHUNK_BYTES * 2 + 17);
-        let metadata = crate::snapshot_transfer::write_snapshot_stream_to_file(
+        let (metadata, seed) = crate::snapshot_transfer::write_snapshot_stream_to_file_seeded(
             tokio_stream::iter(transfer(&payload)),
             &snapshot_path,
             |_| false,
@@ -23181,6 +23922,18 @@ mod copy_discipline_tests {
         .unwrap();
         assert_eq!(metadata.step, 77);
         assert_eq!(std::fs::read_to_string(&snapshot_path).unwrap(), payload);
+        assert_eq!(
+            seed,
+            network_load_command_fingerprint_seed(payload.as_bytes())
+        );
+        assert_eq!(
+            crate::central_backup::digest_file(&snapshot_path).unwrap(),
+            (
+                payload.len() as u64,
+                crate::snapshot_transfer::hex_digest(&metadata.snapshot_sha256),
+                seed
+            )
+        );
 
         // An unchanged step is skipped before anything is written.
         let skipped = crate::snapshot_transfer::write_snapshot_stream_to_file(
@@ -23214,48 +23967,6 @@ mod copy_discipline_tests {
             "no temporary file left"
         );
 
-        let meta = OwnerBackupMeta {
-            network_id: "net".to_owned(),
-            source_node: "qc02".to_owned(),
-            step: 77,
-            sim_time_ms: 77.0,
-            written_at_ms: 1,
-            complete: true,
-            authoritative_layers: vec![0, 1],
-            other_owners: BTreeMap::new(),
-            snapshot_bytes: payload.len() as u64,
-            snapshot_sha256: String::new(),
-        };
-        std::fs::write(&meta_path, serde_json::to_vec(&meta).unwrap()).unwrap();
-        assert!(newer_complete_owner_backup(&dir, "net", None).is_some());
-        let older_restore = dir.join("older.json");
-        std::fs::write(&older_restore, "{}").unwrap();
-        let old = std::time::SystemTime::now() - Duration::from_secs(3600);
-        std::fs::File::options()
-            .write(true)
-            .open(&older_restore)
-            .unwrap()
-            .set_modified(old)
-            .unwrap();
-        assert!(newer_complete_owner_backup(&dir, "net", Some(&older_restore)).is_some());
-        let newer_restore = dir.join("newer.json");
-        std::fs::write(&newer_restore, "{}").unwrap();
-        std::fs::File::options()
-            .write(true)
-            .open(&newer_restore)
-            .unwrap()
-            .set_modified(std::time::SystemTime::now() + Duration::from_secs(3600))
-            .unwrap();
-        assert!(newer_complete_owner_backup(&dir, "net", Some(&newer_restore)).is_none());
-        let partial = OwnerBackupMeta {
-            complete: false,
-            ..meta
-        };
-        std::fs::write(&meta_path, serde_json::to_vec(&partial).unwrap()).unwrap();
-        assert!(
-            newer_complete_owner_backup(&dir, "net", None).is_none(),
-            "a partial multi-owner backup is never restored automatically"
-        );
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -23408,5 +24119,790 @@ mod copy_discipline_tests {
             install_warm_copy_refresh(&warm, &request, "owner", stale).unwrap(),
             None
         );
+    }
+}
+
+/// Central owner backups (D7): restores keep what the owners learned.
+#[cfg(test)]
+mod central_backup_tests {
+    use super::*;
+    use crate::central_backup::{BackupCatalog, OwnerBackupConfig};
+    use proto::distributed_neuromorphic_server::DistributedNeuromorphic;
+
+    fn temp_root(name: &str) -> PathBuf {
+        let root = std::env::temp_dir().join(format!("nm-d7-{name}-{}", fastrand::u64(..)));
+        std::fs::create_dir_all(&root).unwrap();
+        root
+    }
+
+    async fn orchestrator_with_backups(root: &std::path::Path) -> DistributedNode {
+        let node = DistributedNode::new("orch".to_owned(), true);
+        node.enable_owner_backups(OwnerBackupConfig::with_root(root.to_path_buf()))
+            .await;
+        node
+    }
+
+    /// Register a network as the orchestrator holds it at start: its
+    /// payload, the workers and (optionally) a published placement.
+    async fn register_network(
+        orchestrator: &DistributedNode,
+        network_id: &str,
+        payload: &str,
+        layers: u32,
+        nodes: &[&str],
+        placement: &[(&str, &[u32], &[u32])],
+    ) {
+        let depth = crate::runner::decode_snapshot_metadata_with_profile_backfill(payload)
+            .map_or(0, |metadata| metadata.net.aarnn_layer_depth as u32);
+        let mut state = orchestrator.state.write().await;
+        let now = std::time::Instant::now();
+        for node_id in nodes {
+            state.nodes.insert(
+                (*node_id).to_owned(),
+                NodeStatus {
+                    node_id: (*node_id).to_owned(),
+                    address: format!("{node_id}:50051"),
+                    resources: Some(Resources::default()),
+                    ..Default::default()
+                },
+            );
+            state.last_heartbeat.insert((*node_id).to_owned(), now);
+        }
+        state.network_registry.insert(
+            network_id.to_owned(),
+            NetworkStatus {
+                network_id: network_id.to_owned(),
+                num_layers: layers,
+                desired_aarnn_depth: depth,
+                neuron_model: "aarnn".to_owned(),
+                learning_rule: "aarnn".to_owned(),
+                playing: true,
+                distribution: placement
+                    .iter()
+                    .map(|(node_id, active, backup)| {
+                        (
+                            (*node_id).to_owned(),
+                            LayerRange {
+                                layers: active.to_vec(),
+                                layer_neuron_counts: HashMap::new(),
+                                backup_layers: backup.to_vec(),
+                            },
+                        )
+                    })
+                    .collect(),
+                ..Default::default()
+            },
+        );
+        state
+            .network_snapshots
+            .insert(network_id.to_owned(), payload.to_owned());
+    }
+
+    fn queued_load(state: &NodeState, node_id: &str, network_id: &str) -> Option<PendingCommand> {
+        state
+            .pending_commands
+            .get(node_id)
+            .into_iter()
+            .flatten()
+            .find(|command| {
+                command.network_id == network_id
+                    && command.r#type == proto::network_command::CommandType::LoadNetwork as i32
+            })
+            .cloned()
+    }
+
+    /// Deliver the queued load to `worker` exactly as a heartbeat and a
+    /// `FetchLoadPayload` do, apply it, and report the worker's fingerprint
+    /// back as its next heartbeat would. Returns the payload's backup.
+    async fn deliver_load(
+        orchestrator: &DistributedNode,
+        worker: &DistributedNode,
+        node_id: &str,
+        network_id: &str,
+    ) -> Option<u64> {
+        let pending = queued_load(&*orchestrator.state.read().await, node_id, network_id)
+            .unwrap_or_else(|| panic!("a load of {network_id} is queued for {node_id}"));
+        let fingerprint = pending.load_fingerprint().expect("fingerprint");
+        let mut command =
+            pending_load_delivery(&pending, true, std::time::Instant::now()).expect("delivered");
+        if crate::load_payload::needs_fetch(&command) {
+            let stream = orchestrator
+                .fetch_load_payload(Request::new(LoadPayloadRequest {
+                    node_id: node_id.to_owned(),
+                    network_id: network_id.to_owned(),
+                    load_fingerprint: fingerprint,
+                }))
+                .await
+                .expect("payload served")
+                .into_inner();
+            command.config_json = crate::load_payload::assemble(
+                stream,
+                command.payload_bytes,
+                Duration::from_secs(60),
+            )
+            .await
+            .expect("payload assembled");
+            command.payload_bytes = 0;
+            command.load_fingerprint = 0;
+        }
+        worker.handle_command(command).await;
+        let reported = worker
+            .state
+            .read()
+            .await
+            .network_load_fingerprints
+            .get(network_id)
+            .copied();
+        assert_eq!(
+            reported,
+            Some(fingerprint),
+            "{node_id} applied the load and reports the issued fingerprint"
+        );
+        let mut state = orchestrator.state.write().await;
+        if let Some(queue) = state.pending_commands.get_mut(node_id) {
+            queue.retain(|command| command.load_fingerprint() != Some(fingerprint));
+        }
+        state
+            .network_runtime_metrics
+            .entry(network_id.to_owned())
+            .or_default()
+            .insert(
+                node_id.to_owned(),
+                NetworkResources {
+                    load_fingerprint: fingerprint,
+                    ..Default::default()
+                },
+            );
+        pending.payload_file().map(|file| file.seq)
+    }
+
+    /// Take one owner backup through the orchestrator's path, the owner's
+    /// export coming from its real `StreamNetworkSnapshot` handler.
+    async fn backup_owner(
+        orchestrator: &DistributedNode,
+        owner: &DistributedNode,
+        network_id: &str,
+        owner_id: &str,
+        layers: &[u32],
+    ) -> crate::central_backup::BackupEntry {
+        let job = OwnerBackupJob {
+            network_id: network_id.to_owned(),
+            owner: owner_id.to_owned(),
+            layers: layers.to_vec(),
+            playing: true,
+        };
+        let OwnerBackupStart::Export(reservation) = orchestrator.start_owner_backup(&job).await
+        else {
+            panic!("an export is due");
+        };
+        let stream = owner
+            .stream_network_snapshot(Request::new(NetworkSnapshotRequest {
+                network_id: network_id.to_owned(),
+                cut_epoch: 0,
+                compact_json: true,
+            }))
+            .await
+            .expect("owner exports")
+            .into_inner();
+        let transfer = write_owner_backup(&reservation, stream).await;
+        assert!(
+            orchestrator
+                .finish_owner_backup(&job, reservation, transfer, std::time::Instant::now())
+                .await
+        );
+        let state = orchestrator.state.read().await;
+        state
+            .owner_backups
+            .as_ref()
+            .and_then(|store| store.catalogs.get(network_id))
+            .and_then(|catalog| catalog.restore_point_for(layers))
+            .cloned()
+            .expect("the backup is the layers' restore point")
+    }
+
+    async fn network(worker: &DistributedNode, network_id: &str) -> Arc<RwLock<ManagedNetwork>> {
+        worker
+            .state
+            .read()
+            .await
+            .networks
+            .get(network_id)
+            .cloned()
+            .expect("network hosted")
+    }
+
+    async fn wait_for_records(root: &std::path::Path, network_id: &str, nodes: &[&str]) {
+        for _ in 0..200 {
+            let records = crate::central_backup::load_load_sources(root, network_id);
+            if nodes.iter().all(|node| records.contains_key(*node)) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("load sources of {nodes:?} were not written");
+    }
+
+    #[cfg(all(feature = "growth3d", feature = "morpho"))]
+    fn step_runner(runner: &mut Runner, steps: std::ops::Range<usize>, salt: u64) {
+        use crate::runner::ownership_tests::drive;
+        for step in steps {
+            let sensory = drive(step + salt as usize, 6);
+            fastrand::seed(0x5eed_0000 + salt * 1_000_003 + step as u64);
+            runner.step(Some(&sensory));
+        }
+    }
+
+    #[cfg(all(feature = "growth3d", feature = "morpho"))]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_owner_restart_restores_its_learning_bit_identical_at_the_backup_cut() {
+        use crate::runner::ownership_tests::{
+            comparable, comparable_simulation, drive, growth_heavy_snapshot, runner_from_snapshot,
+        };
+        let root = temp_root("owner-restart");
+        let json = growth_heavy_snapshot();
+        let layers = configured_execution_layer_count(&runner_from_snapshot(&json, None).net);
+        let all = (0..layers).collect::<Vec<_>>();
+        let orchestrator = orchestrator_with_backups(&root).await;
+        register_network(&orchestrator, "net", &json, layers, &["qc02"], &[]).await;
+        orchestrator.rebalance_networks().await;
+        let owner = DistributedNode::new("qc02".to_owned(), false);
+        assert_eq!(
+            deliver_load(&orchestrator, &owner, "qc02", "net").await,
+            None,
+            "no backup yet: the held payload"
+        );
+        let owner_net = network(&owner, "net").await;
+        let initial = {
+            let mut net = owner_net.write().await;
+            net.runner.set_morpho_async(false);
+            let initial = comparable(&net.runner);
+            step_runner(&mut net.runner, 0..80, 0);
+            assert_ne!(comparable(&net.runner), initial, "the owner learned");
+            initial
+        };
+
+        let entry = backup_owner(&orchestrator, &owner, "net", "qc02", &all).await;
+        assert_eq!(entry.layers, all);
+        assert_eq!(entry.source_node, "qc02");
+        let cut = std::fs::read_to_string(crate::central_backup::entry_path(&root, "net", &entry))
+            .unwrap();
+        assert!(!cut.contains("\n  "), "owner backups are compact JSON");
+        assert_eq!(entry.step, owner_net.read().await.runner.t as u64);
+
+        // The newer backup does not reload the healthy owner.
+        orchestrator.rebalance_networks().await;
+        assert!(queued_load(&*orchestrator.state.read().await, "qc02", "net").is_none());
+
+        // The owner restarts and reports without the network: it is loaded
+        // from its backup, not from the held payload.
+        orchestrator
+            .state
+            .write()
+            .await
+            .network_runtime_metrics
+            .remove("net");
+        orchestrator.rebalance_networks().await;
+        let restarted = DistributedNode::new("qc02".to_owned(), false);
+        assert_eq!(
+            deliver_load(&orchestrator, &restarted, "qc02", "net").await,
+            Some(entry.seq)
+        );
+        let restored_net = network(&restarted, "net").await;
+        let mut restored = restored_net.write().await;
+        let mut original = owner_net.write().await;
+        restored.runner.set_morpho_async(false);
+        assert_ne!(comparable(&restored.runner), initial);
+        assert_eq!(
+            comparable_simulation(&restored.runner),
+            comparable_simulation(&original.runner),
+            "bit-identical to the owner at the backup cut"
+        );
+        assert_eq!(
+            comparable(&restored.runner),
+            comparable(&runner_from_snapshot(&cut, None)),
+            "exactly the backup's state"
+        );
+        // And it goes on exactly as the owner would have.
+        restored.runner.morph.spatial_index = original.runner.morph.spatial_index.clone();
+        for step in 80..110 {
+            let sensory = drive(step, 6);
+            fastrand::seed(0x5eed_0000 + step as u64);
+            let expected = original.runner.step(Some(&sensory));
+            fastrand::seed(0x5eed_0000 + step as u64);
+            let actual = restored.runner.step(Some(&sensory));
+            assert_eq!(actual.spk_h, expected.spk_h, "step {step}: hidden spikes");
+            assert_eq!(actual.spk_o, expected.spk_o, "step {step}: output spikes");
+        }
+        assert_eq!(
+            comparable_simulation(&restored.runner),
+            comparable_simulation(&original.runner)
+        );
+        drop((restored, original));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[cfg(all(feature = "growth3d", feature = "morpho"))]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_orchestrator_restart_restores_each_layer_from_its_owners_backup() {
+        use crate::runner::ownership_tests::{
+            comparable_simulation, growth_heavy_snapshot, runner_from_snapshot,
+        };
+        let root = temp_root("orchestrator-restart");
+        let json = growth_heavy_snapshot();
+        let layers = configured_execution_layer_count(&runner_from_snapshot(&json, None).net);
+        assert!(layers >= 2, "a two-owner network");
+        let a_layers = (0..layers - 1).collect::<Vec<_>>();
+        let b_layers = vec![layers - 1];
+        let placement: [(&str, &[u32], &[u32]); 2] =
+            [("qc02", &a_layers, &[]), ("qc00", &b_layers, &[])];
+
+        // Two owners learn independently and are backed up.
+        let first = orchestrator_with_backups(&root).await;
+        register_network(&first, "net", &json, layers, &["qc02", "qc00"], &placement).await;
+        first.rebalance_networks().await;
+        let qc02 = DistributedNode::new("qc02".to_owned(), false);
+        let qc00 = DistributedNode::new("qc00".to_owned(), false);
+        deliver_load(&first, &qc02, "qc02", "net").await;
+        deliver_load(&first, &qc00, "qc00", "net").await;
+        for (worker, salt) in [(&qc02, 1), (&qc00, 2)] {
+            let net = network(worker, "net").await;
+            let mut net = net.write().await;
+            net.runner.set_morpho_async(false);
+            step_runner(&mut net.runner, 0..60, salt);
+        }
+        let a = backup_owner(&first, &qc02, "net", "qc02", &a_layers).await;
+        let b = backup_owner(&first, &qc00, "net", "qc00", &b_layers).await;
+        assert_ne!(a.seq, b.seq);
+        first.rebalance_networks().await;
+        assert!(queued_load(&*first.state.read().await, "qc02", "net").is_none());
+        assert!(queued_load(&*first.state.read().await, "qc00", "net").is_none());
+        wait_for_records(&root, "net", &["qc02", "qc00"]).await;
+        let reported = [
+            ("qc02", network(&qc02, "net").await),
+            ("qc00", network(&qc00, "net").await),
+        ];
+        let fingerprint = |worker: &DistributedNode| {
+            let worker = worker.clone();
+            async move {
+                worker
+                    .state
+                    .read()
+                    .await
+                    .network_load_fingerprints
+                    .get("net")
+                    .copied()
+                    .unwrap()
+            }
+        };
+        let (fp02, fp00) = (fingerprint(&qc02).await, fingerprint(&qc00).await);
+        drop(first);
+
+        // The orchestrator restarts; the owners keep running. It holds the
+        // backup that is the restore point of most layers, resumes the
+        // recorded placement and reloads nobody.
+        let config = OwnerBackupConfig::with_root(root.clone());
+        let held_path = crate::central_backup::startup_restore_path(&config, "net")
+            .expect("restored from the owner backups");
+        assert!(
+            held_path == crate::central_backup::entry_path(&root, "net", &a)
+                || held_path == crate::central_backup::entry_path(&root, "net", &b)
+        );
+        let held = std::fs::read_to_string(&held_path).unwrap();
+        let second = orchestrator_with_backups(&root).await;
+        register_network(&second, "net", &held, layers, &["qc02", "qc00"], &[]).await;
+        {
+            let mut state = second.state.write().await;
+            state.resume_recorded_placement("net");
+            let metrics = state
+                .network_runtime_metrics
+                .entry("net".to_owned())
+                .or_default();
+            for (node_id, fingerprint) in [("qc02", fp02), ("qc00", fp00)] {
+                metrics.insert(
+                    node_id.to_owned(),
+                    NetworkResources {
+                        load_fingerprint: fingerprint,
+                        ..Default::default()
+                    },
+                );
+            }
+        }
+        second.rebalance_networks().await;
+        {
+            let state = second.state.read().await;
+            assert!(queued_load(&state, "qc02", "net").is_none(), "qc02 kept");
+            assert!(queued_load(&state, "qc00", "net").is_none(), "qc00 kept");
+            let distribution = &state.network_registry["net"].distribution;
+            assert_eq!(distribution["qc02"].layers, a_layers);
+            assert_eq!(distribution["qc00"].layers, b_layers);
+        }
+        drop(second);
+
+        // The whole cluster restarts: every layer is assembled from its own
+        // owner's backup (not by merging runners), each bit-identical to
+        // its owner at the cut.
+        let third = orchestrator_with_backups(&root).await;
+        register_network(&third, "net", &held, layers, &["qc02", "qc00"], &[]).await;
+        third.state.write().await.resume_recorded_placement("net");
+        third.rebalance_networks().await;
+        let qc02_restarted = DistributedNode::new("qc02".to_owned(), false);
+        let qc00_restarted = DistributedNode::new("qc00".to_owned(), false);
+        assert_eq!(
+            deliver_load(&third, &qc02_restarted, "qc02", "net").await,
+            Some(a.seq)
+        );
+        assert_eq!(
+            deliver_load(&third, &qc00_restarted, "qc00", "net").await,
+            Some(b.seq)
+        );
+        for ((node_id, original), restarted) in
+            reported.iter().zip([&qc02_restarted, &qc00_restarted])
+        {
+            let restored = network(restarted, "net").await;
+            assert_eq!(
+                comparable_simulation(&restored.read().await.runner),
+                comparable_simulation(&original.read().await.runner),
+                "{node_id} restored bit-identical to its state at the cut"
+            );
+        }
+        drop(third);
+
+        // D9: the same backups restore onto a different set of nodes.
+        let fourth = orchestrator_with_backups(&root).await;
+        register_network(
+            &fourth,
+            "net",
+            &held,
+            layers,
+            &["sm00", "qc03", "qc04"],
+            &[],
+        )
+        .await;
+        fourth.state.write().await.resume_recorded_placement("net");
+        fourth.rebalance_networks().await;
+        let (distribution, catalog) = {
+            let state = fourth.state.read().await;
+            (
+                state.network_registry["net"].distribution.clone(),
+                state.owner_backups.as_ref().unwrap().catalogs["net"].clone(),
+            )
+        };
+        assert!(
+            distribution
+                .keys()
+                .all(|node| ["sm00", "qc03", "qc04"].contains(&node.as_str())),
+            "placed on the nodes available now: {distribution:?}"
+        );
+        let mut covered = BTreeSet::new();
+        for (node_id, range) in &distribution {
+            covered.extend(range.layers.iter().copied());
+            let hosted = hosted_layers_for_assignment(&range.layers, &range.backup_layers);
+            let load_layers = if range.layers.is_empty() {
+                &hosted
+            } else {
+                &range.layers
+            };
+            let expected = expected_restore_point(&catalog, load_layers);
+            let worker = DistributedNode::new(node_id.clone(), false);
+            assert_eq!(
+                deliver_load(&fourth, &worker, node_id, "net").await,
+                Some(expected),
+                "{node_id} (layers {:?}, warm {:?})",
+                range.layers,
+                range.backup_layers
+            );
+            if !range.layers.is_empty() && range.layers.iter().all(|layer| a_layers.contains(layer))
+            {
+                assert_eq!(
+                    comparable_simulation(&network(&worker, "net").await.read().await.runner),
+                    comparable_simulation(&reported[0].1.read().await.runner)
+                );
+            }
+            if range.layers == b_layers {
+                assert_eq!(
+                    comparable_simulation(&network(&worker, "net").await.read().await.runner),
+                    comparable_simulation(&reported[1].1.read().await.runner)
+                );
+            }
+        }
+        assert_eq!(covered, (0..layers).collect::<BTreeSet<_>>());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    fn expected_restore_point(catalog: &BackupCatalog, layers: &[u32]) -> u64 {
+        catalog
+            .restore_point_for(layers)
+            .or_else(|| {
+                catalog
+                    .best_partial_restore_point(layers)
+                    .map(|(entry, _)| entry)
+            })
+            .map(|entry| entry.seq)
+            .expect("a restore point")
+    }
+
+    #[tokio::test]
+    async fn stale_owner_backups_raise_the_alert_and_show_their_age() {
+        let root = temp_root("stale");
+        let orchestrator = orchestrator_with_backups(&root).await;
+        let (_, payload) = fresh_single_neuron_snapshot(1, NeuronModel::Aarnn, Learning::Aarnn)
+            .expect("fresh snapshot");
+        register_network(
+            &orchestrator,
+            "net",
+            &payload,
+            2,
+            &["qc02"],
+            &[("qc02", &[0, 1], &[])],
+        )
+        .await;
+        let now = now_ms();
+        let stale_after = OwnerBackupConfig::with_root(root.clone()).stale_after;
+        let entry = |seq: u64, written_at_ms: u64| crate::central_backup::BackupEntry {
+            seq,
+            file: crate::central_backup::backup_file_name(seq, &[0, 1]),
+            layers: vec![0, 1],
+            step: seq,
+            sim_time_ms: 0.0,
+            written_at_ms,
+            confirmed_at_ms: 0,
+            bytes: 1,
+            sha256: String::new(),
+            load_seed: seq,
+            source_node: "qc02".to_owned(),
+            invalid: false,
+        };
+        let status = |orchestrator: &DistributedNode| {
+            let orchestrator = orchestrator.clone();
+            async move {
+                let state = orchestrator.state.read().await;
+                let status = &state.network_registry["net"];
+                (status.backup_stale, status.backup_worst_age_ms)
+            }
+        };
+
+        // No backup yet: not stale during the startup grace.
+        orchestrator.update_owner_backup_health().await;
+        assert_eq!(status(&orchestrator).await, (false, 0));
+        // After the grace, a layer without any backup is stale.
+        {
+            let mut state = orchestrator.state.write().await;
+            let store = state.owner_backups.as_mut().unwrap();
+            let long_ago = std::time::Instant::now()
+                .checked_sub(stale_after + Duration::from_secs(1))
+                .unwrap();
+            store.first_seen.insert("net".to_owned(), long_ago);
+        }
+        orchestrator.update_owner_backup_health().await;
+        assert_eq!(status(&orchestrator).await, (true, 0));
+
+        // An old restore point is stale and shows its age.
+        let old = now - stale_after.as_millis() as u64 * 2;
+        {
+            let mut state = orchestrator.state.write().await;
+            let store = state.owner_backups.as_mut().unwrap();
+            let mut catalog = BackupCatalog::new("net");
+            catalog.record(entry(1, old));
+            store.catalogs.insert("net".to_owned(), catalog);
+        }
+        orchestrator.update_owner_backup_health().await;
+        let (stale, age) = status(&orchestrator).await;
+        assert!(stale);
+        assert!(age >= stale_after.as_millis() as u64 * 2);
+        assert!(
+            orchestrator
+                .state
+                .read()
+                .await
+                .owner_backups
+                .as_ref()
+                .unwrap()
+                .stale_alerts
+                .contains_key("net"),
+            "the alert is raised"
+        );
+        // A paused network's confirmed backup, or a fresh one, is current.
+        {
+            let mut state = orchestrator.state.write().await;
+            let store = state.owner_backups.as_mut().unwrap();
+            store.catalogs.get_mut("net").unwrap().confirm(1, now_ms());
+        }
+        orchestrator.update_owner_backup_health().await;
+        let (stale, age) = status(&orchestrator).await;
+        assert!(!stale);
+        assert!(age < 60_000);
+        assert!(
+            !orchestrator
+                .state
+                .read()
+                .await
+                .owner_backups
+                .as_ref()
+                .unwrap()
+                .stale_alerts
+                .contains_key("net"),
+            "the alert clears"
+        );
+        assert_eq!(
+            owner_backup_health(Some(10), &[2], false, 5),
+            Some("the oldest restore point is 0 s old".to_owned())
+        );
+        assert_eq!(owner_backup_health(Some(1), &[2], false, 5), None);
+        assert!(
+            owner_backup_health(None, &[2], true, 5)
+                .unwrap()
+                .contains("layers [2] have no backup")
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn a_vanished_backup_file_is_invalidated_and_replaced_by_another_source() {
+        let root = temp_root("vanished");
+        let orchestrator = orchestrator_with_backups(&root).await;
+        let (_, payload) = fresh_single_neuron_snapshot(1, NeuronModel::Aarnn, Learning::Aarnn)
+            .expect("fresh snapshot");
+        let file = root.join("owner.snapshot.json");
+        std::fs::write(&file, &payload).unwrap();
+        let entry =
+            crate::central_backup::register_file(&root, "net", &file, &[0], "qc02", now_ms())
+                .unwrap();
+        orchestrator
+            .enable_owner_backups(OwnerBackupConfig::with_root(root.clone()))
+            .await;
+        register_network(&orchestrator, "net", &payload, 1, &["qc02"], &[]).await;
+        orchestrator.rebalance_networks().await;
+        let pending = queued_load(&*orchestrator.state.read().await, "qc02", "net").unwrap();
+        assert_eq!(pending.payload_file().map(|file| file.seq), Some(entry.seq));
+        std::fs::remove_file(crate::central_backup::entry_path(&root, "net", &entry)).unwrap();
+        let mut stream = orchestrator
+            .fetch_load_payload(Request::new(LoadPayloadRequest {
+                node_id: "qc02".to_owned(),
+                network_id: "net".to_owned(),
+                load_fingerprint: pending.load_fingerprint().unwrap(),
+            }))
+            .await
+            .expect("the request is accepted")
+            .into_inner();
+        let error = tokio_stream::StreamExt::next(&mut stream)
+            .await
+            .expect("a frame")
+            .expect_err("the file is gone");
+        assert_eq!(error.code(), tonic::Code::NotFound);
+        for _ in 0..200 {
+            let invalid = orchestrator
+                .state
+                .read()
+                .await
+                .owner_backups
+                .as_ref()
+                .unwrap()
+                .catalogs["net"]
+                .entry(entry.seq)
+                .is_some_and(|entry| entry.invalid);
+            if invalid {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        orchestrator.rebalance_networks().await;
+        let pending = queued_load(&*orchestrator.state.read().await, "qc02", "net").unwrap();
+        assert!(pending.payload_file().is_none(), "the held payload instead");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// Requirement 1: a backup is never taken from a stale copy. An owner
+    /// that has not yet applied the load issued to it is not exported.
+    #[tokio::test]
+    async fn an_owner_is_backed_up_only_while_it_runs_its_issued_load() {
+        let root = temp_root("issued");
+        let orchestrator = orchestrator_with_backups(&root).await;
+        let (_, payload) = fresh_single_neuron_snapshot(1, NeuronModel::Aarnn, Learning::Aarnn)
+            .expect("fresh snapshot");
+        register_network(&orchestrator, "net", &payload, 1, &["qc02"], &[]).await;
+        orchestrator.rebalance_networks().await;
+        assert!(queued_load(&*orchestrator.state.read().await, "qc02", "net").is_some());
+        let mut schedule = OwnerBackupSchedule::default();
+        assert!(
+            orchestrator
+                .next_owner_backup(&mut schedule)
+                .await
+                .is_none()
+        );
+        assert!(schedule.due.is_empty(), "a loading owner is not scheduled");
+
+        let worker = DistributedNode::new("qc02".to_owned(), false);
+        deliver_load(&orchestrator, &worker, "qc02", "net").await;
+        assert!(
+            orchestrator
+                .next_owner_backup(&mut schedule)
+                .await
+                .is_none()
+        );
+        let key = ("net".to_owned(), "qc02".to_owned());
+        assert!(schedule.due.contains_key(&key), "scheduled once it runs");
+        schedule.due.insert(key, std::time::Instant::now());
+        let job = orchestrator
+            .next_owner_backup(&mut schedule)
+            .await
+            .expect("due");
+        let placed = orchestrator.state.read().await.network_registry["net"].distribution["qc02"]
+            .layers
+            .clone();
+        assert!(!placed.is_empty());
+        assert_eq!((job.owner.as_str(), job.layers.clone()), ("qc02", placed));
+
+        // It restarts and reports without the network: skipped again.
+        orchestrator
+            .state
+            .write()
+            .await
+            .network_runtime_metrics
+            .remove("net");
+        assert!(
+            orchestrator
+                .next_owner_backup(&mut schedule)
+                .await
+                .is_none()
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn workers_are_told_that_copies_refresh_from_the_backups() {
+        let root = temp_root("peers");
+        let orchestrator = orchestrator_with_backups(&root).await;
+        let (_, payload) = fresh_single_neuron_snapshot(1, NeuronModel::Aarnn, Learning::Aarnn)
+            .expect("fresh snapshot");
+        register_network(
+            &orchestrator,
+            "net",
+            &payload,
+            1,
+            &["qc02", "qc03"],
+            &[("qc02", &[0], &[]), ("qc03", &[], &[0])],
+        )
+        .await;
+        orchestrator
+            .state
+            .write()
+            .await
+            .network_registry
+            .get_mut("net")
+            .unwrap()
+            .backup_worst_age_ms = 1234;
+        let response = orchestrator
+            .heartbeat(Request::new(HeartbeatRequest {
+                node_id: "qc03".to_owned(),
+                load_payload_fetch: true,
+                ..Default::default()
+            }))
+            .await
+            .expect("heartbeat")
+            .into_inner();
+        let route = &response.network_peers["net"];
+        assert!(route.copies_refresh_from_backups);
+        assert_eq!(route.backup_worst_age_ms, 1234);
+        let _ = std::fs::remove_dir_all(root);
     }
 }

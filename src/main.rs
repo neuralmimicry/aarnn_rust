@@ -28,6 +28,7 @@ mod brain_migration_session;
 mod bridge;
 mod causal;
 mod causal_transport;
+mod central_backup;
 mod checkpoint_transfer;
 #[cfg(feature = "opencl")]
 mod cl_compute;
@@ -593,6 +594,22 @@ struct Cli {
     /// NM_ORCHESTRATOR_BEARER_TOKEN when the node requires a token.
     #[arg(long, num_args = 3, value_names = ["ADDR", "NETWORK", "OUT"])]
     fetch_network_snapshot: Option<Vec<String>>,
+
+    /// Register a snapshot file as a central owner backup (D7), then exit:
+    /// `--register-owner-backup <DIR> <NETWORK> <FILE> <LAYERS> <NODE>`. DIR
+    /// is the store (`NM_OWNER_BACKUP_DIR`), FILE a snapshot of NODE's runner
+    /// (for example from --fetch-network-snapshot), LAYERS the comma-separated
+    /// execution layers NODE actively owned when it was taken: the backup is
+    /// authoritative for those only. The file is copied into the store and
+    /// recorded in the network's catalog; the next orchestrator start
+    /// restores each layer from its newest authoritative backup. Seeds the
+    /// store before the first orchestrator start with backups enabled.
+    #[arg(
+        long,
+        num_args = 5,
+        value_names = ["DIR", "NETWORK", "FILE", "LAYERS", "NODE"]
+    )]
+    register_owner_backup: Option<Vec<String>>,
 
     /// Submit a versioned, proposal-only placement command JSON file to the
     /// orchestrator and print the verified placement plan. Applying a plan
@@ -1599,6 +1616,14 @@ fn stable_snapshot_seed(snapshot_json: &str) -> u64 {
         })
 }
 
+/// D7: the owner backup a restarted orchestrator holds for `network_id`
+/// (`None`: keep the configured file, the pre-D7 path).
+fn owner_backup_restore_path(network_id: &str) -> Option<String> {
+    let config = crate::central_backup::OwnerBackupConfig::from_env()?;
+    crate::central_backup::startup_restore_path(&config, network_id)
+        .map(|path| path.to_string_lossy().into_owned())
+}
+
 fn build_orchestrator_startup_networks(
     args: &Cli,
     fallback_cfg: &NetworkConfig,
@@ -1647,32 +1672,12 @@ fn build_orchestrator_startup_networks(
                 if network_id.is_empty() {
                     continue;
                 }
-                // NM_OWNER_BACKUP_RESTORE=1: restore a complete owner backup
-                // that is newer than the network's restore file.
-                if std::env::var("NM_OWNER_BACKUP_RESTORE")
-                    .is_ok_and(|value| matches!(value.trim(), "1" | "true" | "yes" | "on"))
-                    && let Some(dir) = crate::distributed::owner_backup_dir()
-                {
-                    let restore_path = spec
-                        .network_path
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|path| !path.is_empty())
-                        .map(std::path::Path::new);
-                    if let Some((backup, meta)) = crate::distributed::newer_complete_owner_backup(
-                        &dir,
-                        &network_id,
-                        restore_path,
-                    ) {
-                        nm_log!(
-                            "[startup] restoring network {} from the owner backup {} (owner {}, step {})",
-                            network_id,
-                            backup.display(),
-                            meta.source_node,
-                            meta.step
-                        );
-                        spec.network_path = Some(backup.to_string_lossy().into_owned());
-                    }
+                // D7: a restarted orchestrator restores the network from the
+                // central owner backups. The held payload is the backup that
+                // is the restore point of most layers; each node then loads
+                // the restore point of its own layers (plan_load).
+                if let Some(path) = owner_backup_restore_path(&network_id) {
+                    spec.network_path = Some(path);
                 }
                 if !seen.insert(network_id.clone()) {
                     return Err(anyhow::anyhow!(
@@ -2819,6 +2824,37 @@ fn runtime_workspace_required(args: &Cli) -> anyhow::Result<String> {
         .ok_or_else(|| anyhow::anyhow!("--runtime-workspace is required for this action"))
 }
 
+/// `--register-owner-backup <DIR> <NETWORK> <FILE> <LAYERS> <NODE>` (see the
+/// flag's documentation).
+fn handle_register_owner_backup(values: &[String]) -> anyhow::Result<()> {
+    let [dir, network_id, file, layers, node] = <&[String; 5]>::try_from(values).map_err(|_| {
+        anyhow::anyhow!("--register-owner-backup takes DIR NETWORK FILE LAYERS NODE")
+    })?;
+    let layers = layers
+        .split(',')
+        .map(str::trim)
+        .filter(|layer| !layer.is_empty())
+        .map(|layer| {
+            layer
+                .parse::<u32>()
+                .with_context(|| format!("layer '{layer}' is not a number"))
+        })
+        .collect::<anyhow::Result<Vec<_>>>()?;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_millis() as u64);
+    let entry = crate::central_backup::register_file(
+        std::path::Path::new(dir.trim()),
+        network_id.trim(),
+        std::path::Path::new(file.trim()),
+        &layers,
+        node.trim(),
+        now,
+    )
+    .map_err(|error| anyhow::anyhow!(error))?;
+    print_json_pretty(&entry)
+}
+
 /// `--fetch-network-snapshot <ADDR> <NETWORK> <OUT>`: stream one node's live
 /// snapshot of a network to a new file (see the flag's documentation).
 fn handle_fetch_network_snapshot(args: &Cli) -> anyhow::Result<()> {
@@ -2881,6 +2917,8 @@ fn handle_fetch_network_snapshot(args: &Cli) -> anyhow::Result<()> {
         let mut request = tonic::Request::new(NetworkSnapshotRequest {
             network_id: network_id.clone(),
             cut_epoch: 0,
+            // Several times smaller than the pretty form; older nodes send that form.
+            compact_json: true,
         });
         // A multi-GB network takes minutes to serialise and send.
         request.set_timeout(std::time::Duration::from_secs(6 * 60 * 60));
@@ -3426,6 +3464,9 @@ fn main() -> anyhow::Result<()> {
     if args.fetch_network_snapshot.is_some() {
         return handle_fetch_network_snapshot(&args);
     }
+    if let Some(values) = args.register_owner_backup.as_deref() {
+        return handle_register_owner_backup(values);
+    }
 
     if args.placement_command_json.is_some() {
         return handle_placement_plan(&args);
@@ -3824,6 +3865,7 @@ fn main() -> anyhow::Result<()> {
                                 );
                             }
                             state.network_registry.insert(network_id.clone(), status);
+                            state.resume_recorded_placement(&network_id);
                             if let Some(snapshot_json) = startup.snapshot_json {
                                 let hold = distribute_startup_snapshot.unwrap_or_else(|| {
                                     let large = nodes_preload
@@ -5573,8 +5615,10 @@ async fn start_distributed(args: &Cli) -> anyhow::Result<crate::distributed::Dis
     tokio::spawn(async move {
         node_sim.run_simulation(shutdown_rx_sim).await;
     });
-    if is_orchestrator {
-        // Central backup of the owners' state (opt-in NM_OWNER_BACKUP_DIR).
+    if is_orchestrator && let Some(config) = crate::central_backup::OwnerBackupConfig::from_env() {
+        // Central backup of the owners' state (D7, NM_OWNER_BACKUP_DIR): open
+        // the store before any network is placed, then back up and watch.
+        node.enable_owner_backups(config).await;
         node.spawn_owner_backup_task(shutdown_rx.clone());
     }
 
@@ -5914,7 +5958,12 @@ async fn start_distributed(args: &Cli) -> anyhow::Result<crate::distributed::Dis
                                 let mut network_sensory_ingress_node =
                                     std::collections::HashMap::new();
                                 let mut network_layer_owners = std::collections::HashMap::new();
+                                let mut copies_refreshed_from_backups =
+                                    std::collections::HashSet::new();
                                 for (network_id, route) in resp.network_peers.drain() {
+                                    if route.copies_refresh_from_backups {
+                                        copies_refreshed_from_backups.insert(network_id.clone());
+                                    }
                                     if !route.sensory_ingress_node_id.is_empty() {
                                         network_sensory_ingress_node.insert(
                                             network_id.clone(),
@@ -5930,6 +5979,8 @@ async fn start_distributed(args: &Cli) -> anyhow::Result<crate::distributed::Dis
                                 state.network_peers = network_peers;
                                 state.network_sensory_ingress_node = network_sensory_ingress_node;
                                 state.network_layer_owners = network_layer_owners;
+                                state.network_copies_refreshed_from_backups =
+                                    copies_refreshed_from_backups;
                                 state.prune_peer_maps(
                                     std::time::Instant::now(),
                                     crate::distributed::PEER_STALE_AFTER,
@@ -5939,6 +5990,7 @@ async fn start_distributed(args: &Cli) -> anyhow::Result<crate::distributed::Dis
                                 state.network_peers.clear();
                                 state.network_sensory_ingress_node.clear();
                                 state.network_layer_owners.clear();
+                                state.network_copies_refreshed_from_backups.clear();
                             }
                             for command in resp.commands {
                                 queue_received_worker_command(

@@ -7634,6 +7634,7 @@ async fn snapshot(
             authenticated_grpc_request(NetworkSnapshotRequest {
                 network_id: network_id.clone(),
                 cut_epoch: 0,
+                compact_json: false,
             }),
         )
         .await;
@@ -8911,6 +8912,7 @@ async fn export(
             authenticated_grpc_request(NetworkSnapshotRequest {
                 network_id: network_id.clone(),
                 cut_epoch: 0,
+                compact_json: false,
             }),
         )
         .await
@@ -9220,6 +9222,7 @@ async fn fetch_network_config(
         authenticated_grpc_request(NetworkSnapshotRequest {
             network_id: network_id.to_string(),
             cut_epoch: 0,
+            compact_json: false,
         }),
     )
     .await
