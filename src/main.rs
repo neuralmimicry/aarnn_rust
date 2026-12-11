@@ -23,6 +23,7 @@ mod aer;
 mod aer_transport;
 mod affinity;
 mod authoritative_shard;
+mod autoscale;
 mod brain_migration_session;
 #[cfg(feature = "robot_io")]
 mod bridge;
@@ -1035,6 +1036,9 @@ struct OrchestratorStartupNetwork {
     snapshot_json: Option<String>,
     neuron_model: String,
     learning_rule: String,
+    /// The orchestrator read only the configuration of a large snapshot;
+    /// the network's state exists only where workers preloaded the file.
+    preload_only: bool,
 }
 
 fn selected_infrastructure_roots(
@@ -1640,10 +1644,12 @@ fn build_orchestrator_startup_networks(
                 }
 
                 let mut loaded: Option<(NetworkConfig, Option<String>)> = None;
+                let mut preload_only = false;
                 if let Some(path) = spec.network_path.as_deref().map(str::trim) {
                     if !path.is_empty() {
                         if let Some(cfg) = startup_config_only_for_large_snapshot(path)? {
                             loaded = Some((cfg, None));
+                            preload_only = true;
                         }
                     }
                     if !path.is_empty() && loaded.is_none() {
@@ -1661,6 +1667,7 @@ fn build_orchestrator_startup_networks(
                         if !path.is_empty() {
                             if let Some(cfg) = startup_config_only_for_large_snapshot(path)? {
                                 loaded = Some((cfg, None));
+                                preload_only = true;
                             }
                         }
                         if !path.is_empty() && loaded.is_none() {
@@ -1686,6 +1693,8 @@ fn build_orchestrator_startup_networks(
                 apply_cli_deployment_overrides(&mut cfg, args);
                 apply_spec_deployment_overrides(&mut cfg, &spec);
                 apply_deployment_autodetect(&mut cfg, args);
+                let spec_sets_deployment =
+                    !spec.execution_modes.is_empty() || spec.execution_scope.is_some();
 
                 let config_io_contract = match spec.config_path.as_deref().map(str::trim) {
                     Some(path) if !path.is_empty() => {
@@ -1717,6 +1726,18 @@ fn build_orchestrator_startup_networks(
                 .with_context(|| {
                     format!("failed to align startup I/O for network '{}'", network_id)
                 })?;
+                // Placement reads a network's deployment from the snapshot the
+                // orchestrator holds, so a deployment the spec sets must reach
+                // the snapshot too. Otherwise the file's deployment wins (and
+                // loading turns an individual-only one into sharded).
+                let snapshot_json = if spec_sets_deployment {
+                    snapshot_json.map(|json| {
+                        crate::distributed::payload_with_updated_deployment(&json, &cfg.deployment)
+                            .unwrap_or(json)
+                    })
+                } else {
+                    snapshot_json
+                };
 
                 let cfg_json = serde_json::to_string(&cfg).unwrap_or_default();
                 startup_networks.push(OrchestratorStartupNetwork {
@@ -1727,6 +1748,7 @@ fn build_orchestrator_startup_networks(
                     snapshot_json,
                     neuron_model,
                     learning_rule,
+                    preload_only,
                 });
             }
         }
@@ -1764,6 +1786,7 @@ fn build_orchestrator_startup_networks(
             snapshot_json,
             neuron_model: default_model,
             learning_rule: default_learning,
+            preload_only: false,
         });
     }
 
@@ -3622,8 +3645,12 @@ fn main() -> anyhow::Result<()> {
                         let mut state = node.state.write().await;
                         state.network_registry.clear();
                         state.network_snapshots.clear();
+                        state.preload_only_networks.clear();
                         for startup in startup_networks {
                             let network_id = startup.network_id.clone();
+                            if startup.preload_only {
+                                state.preload_only_networks.insert(network_id.clone());
+                            }
                             let startup_payload = startup
                                 .snapshot_json
                                 .as_deref()
@@ -3681,6 +3708,8 @@ fn main() -> anyhow::Result<()> {
                                 });
                                 if hold {
                                     state.network_snapshots.insert(network_id, snapshot_json);
+                                } else {
+                                    state.preload_only_networks.insert(network_id);
                                 }
                             }
                         }
@@ -5414,6 +5443,16 @@ async fn start_distributed(args: &Cli) -> anyhow::Result<crate::distributed::Dis
         node_sim.run_simulation(shutdown_rx_sim).await;
     });
 
+    // Orchestrator capacity policy (NM_AUTOSCALE=1; returns at once when off
+    // or on a worker): other node, new node and FPAA before any depth cut.
+    let node_capacity = node.clone();
+    let shutdown_rx_capacity = shutdown_rx.clone();
+    tokio::spawn(async move {
+        node_capacity
+            .run_capacity_policy(shutdown_rx_capacity)
+            .await;
+    });
+
     // Partial stable workers have an independent bounded lifecycle. Keep it
     // separate from the compatibility simulation loop so a slow data-plane
     // peer cannot delay legacy networks or unrelated shard workers.
@@ -5729,6 +5768,23 @@ async fn start_distributed(args: &Cli) -> anyhow::Result<crate::distributed::Dis
                             // next heartbeat.
                             command_results.clear();
                             let mut resp = resp.into_inner();
+                            {
+                                // Capacity policy: networks whose depth must
+                                // not be lowered while compute is added.
+                                let hold = crate::distributed::DepthHold {
+                                    networks: std::mem::take(&mut resp.aarnn_depth_hold_networks)
+                                        .into_iter()
+                                        .collect(),
+                                    all: resp.aarnn_depth_hold_all,
+                                    permitted: std::mem::take(
+                                        &mut resp.aarnn_depth_permit_networks,
+                                    )
+                                    .into_iter()
+                                    .collect(),
+                                    at: std::time::Instant::now(),
+                                };
+                                node_inner.state.write().await.aarnn_depth_hold = Some(hold);
+                            }
                             if !resp.peers.is_empty() || !resp.network_peers.is_empty() {
                                 let mut state = node_inner.state.write().await;
                                 if !resp.peers.is_empty() {

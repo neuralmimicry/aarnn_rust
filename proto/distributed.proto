@@ -166,6 +166,10 @@ message NetworkSnapshotRequest {
   // Non-zero values request a marker-captured snapshot for this asynchronous
   // consistent-cut epoch. Zero preserves the legacy single-node projection.
   uint64 cut_epoch = 2;
+  // Stop the network on this node before the export so the snapshot is its
+  // final state: a migration hands it to the new owner with no lost or
+  // repeated steps. The orchestrator restarts it here if the handoff fails.
+  bool pause_for_handoff = 3;
 }
 
 message NetworkSnapshotResponse {
@@ -299,6 +303,22 @@ message NetworkActivityResponse {
   uint32 sensory_target_layer = 12;
   // Global neuromodulator state of this worker's runner (latest sample).
   NeuromodState neuromod = 13;
+  // Newest first, the same bounded window as output_history: per-step
+  // digests of this worker's hidden, output and sensory spikes, so a reader
+  // can compare whole activity trajectories step by step.
+  repeated StepActivityDigest step_digests = 14;
+}
+
+message StepActivityDigest {
+  uint64 step = 1;
+  repeated uint32 hidden_spike_counts = 2;
+  fixed64 hidden_digest = 3;
+  fixed64 output_digest = 4;
+  fixed64 sensory_digest = 5;
+  uint32 aarnn_depth = 6;
+  // Digest of the external frame fed into this step (injected or probe
+  // stimulus; 0 when none), as opposed to the sensory neurons' own spikes.
+  fixed64 input_digest = 7;
 }
 
 // Global neuromodulator levels against external stimuli and synaptic energy
@@ -335,6 +355,20 @@ message NetworkResources {
   // Lets the orchestrator distinguish a warm worker from one that needs a
   // changed checkpoint or placement without retransmitting large snapshots.
   uint64 load_fingerprint = 4;
+  // Average computation time of one step (the AARNN depth controller's own
+  // measure: Runner work only, no lock waits), the network's AARNN depth now
+  // and as configured, and its step counter. The orchestrator's capacity
+  // policy reads these to add compute before any depth is lowered.
+  float compute_ms = 5;
+  uint32 current_aarnn_depth = 6;
+  uint32 desired_aarnn_depth = 7;
+  uint64 steps = 8;
+  // Cumulative step computation on this node (ms) and the number of depth
+  // reductions the worker made or held back for the capacity policy.
+  double compute_ms_total = 9;
+  uint64 depth_reductions = 10;
+  uint64 depth_holds = 11;
+  bool playing = 12;
 }
 message JoinRequest {
   string node_id = 1;
@@ -446,6 +480,15 @@ message HeartbeatResponse {
   map<string, string> peers = 3;
   // network_id -> participating node ids
   map<string, NetworkPeerList> network_peers = 4;
+  // Networks whose automatic AARNN depth reduction must wait: the
+  // orchestrator's capacity policy is adding or freeing compute for them
+  // (another node, the FPAA pool). Absent or empty: the worker's own depth
+  // controller decides, as before.
+  repeated string aarnn_depth_hold_networks = 5;
+  // The capacity policy acts: hold every network's depth except those in
+  // aarnn_depth_permit_networks. False: only the networks listed above.
+  bool aarnn_depth_hold_all = 6;
+  repeated string aarnn_depth_permit_networks = 7;
 }
 
 message NetworkPeerList {
@@ -652,6 +695,41 @@ message StatusRequest {}
 message StatusResponse {
   repeated NodeStatus nodes = 1;
   repeated NetworkStatus networks = 2;
+  // Capacity policy state (orchestrator only; absent when disabled).
+  AutoscaleStatus autoscale = 3;
+}
+
+// Orchestrator capacity policy: what it measured, what it decided and why.
+message AutoscaleStatus {
+  bool enabled = 1;
+  string provider = 2;
+  uint32 nodes = 3;
+  uint32 min_nodes = 4;
+  uint32 max_nodes = 5;
+  // Networks over their step-compute target right now.
+  repeated string overloaded_networks = 6;
+  // Networks whose depth reduction is held while capacity is added.
+  repeated string depth_hold_networks = 7;
+  // Outstanding capacity requests (provider tickets) and draining nodes.
+  repeated string pending_tickets = 8;
+  repeated string draining_nodes = 9;
+  repeated string provisioned_nodes = 10;
+  // Most recent decisions, newest last.
+  repeated AutoscaleEvent events = 11;
+  double cluster_utilisation = 12;
+  uint64 scale_out_requests = 13;
+  uint64 scale_in_releases = 14;
+  uint64 migrations = 15;
+  uint64 depth_reductions_permitted = 16;
+}
+
+message AutoscaleEvent {
+  uint64 ts_ms = 1;
+  // rebalance | migrate | scale_out | fpaa | depth_permit | scale_in | drain | error
+  string action = 2;
+  string network_id = 3;
+  string node_id = 4;
+  string reason = 5;
 }
 
 message NodeStatus {
@@ -659,6 +737,9 @@ message NodeStatus {
   string address = 2;
   Resources resources = 3;
   repeated string active_networks = 4;
+  // Latest per-network observations from this node's heartbeat
+  // (compute, depth, steps), for placement and capacity accounting.
+  map<string, NetworkResources> network_resources = 7;
   // Last accepted stable executor capability observations for this node.
   // Their presence never authorises a writer or makes a plan active.
   repeated StableExecutorRegistration stable_executors = 5;

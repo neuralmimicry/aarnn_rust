@@ -1767,7 +1767,10 @@ fn network_deployment_from_payload(payload: &str) -> Option<DeploymentConfig> {
     network_deployment_from_config_payload(payload)
 }
 
-fn payload_with_updated_deployment(payload: &str, deployment: &DeploymentConfig) -> Option<String> {
+pub(crate) fn payload_with_updated_deployment(
+    payload: &str,
+    deployment: &DeploymentConfig,
+) -> Option<String> {
     if payload.trim().is_empty() {
         return None;
     }
@@ -3752,6 +3755,131 @@ fn choose_single_node_target(
         .map(|(node_id, _)| node_id.clone())
 }
 
+/// Networks `node_id` reports that are placed whole on one other node (no
+/// backup layers) which already reports them running: copies to unload.
+fn leftover_network_copies(
+    state: &NodeState,
+    node_id: &str,
+    reported: &HashSet<String>,
+) -> Vec<String> {
+    let mut copies = reported
+        .iter()
+        .filter(|net_id| !state.stable_network_ids.contains(*net_id))
+        .filter(|net_id| {
+            state.network_registry.get(*net_id).is_some_and(|status| {
+                status.distribution.len() == 1
+                    && status.distribution.iter().all(|(owner, range)| {
+                        owner != node_id
+                            && range.backup_layers.is_empty()
+                            && state.nodes.get(owner).is_some_and(|node| {
+                                node.active_networks.iter().any(|id| id == *net_id)
+                            })
+                    })
+            })
+        })
+        .cloned()
+        .collect::<Vec<_>>();
+    copies.sort();
+    copies
+}
+
+/// How long a live snapshot request may take to open its stream. An
+/// ordinary live snapshot must answer at once (2 s); a handoff waits for the
+/// network's current step and the export of its whole state, so it gets
+/// `NM_HANDOFF_SNAPSHOT_TIMEOUT_S` (default 120 s).
+fn snapshot_open_timeout(pause_for_handoff: bool) -> Duration {
+    if !pause_for_handoff {
+        return Duration::from_secs(2);
+    }
+    Duration::from_secs(
+        std::env::var("NM_HANDOFF_SNAPSHOT_TIMEOUT_S")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .filter(|v| *v > 0)
+            .unwrap_or(120),
+    )
+}
+
+fn handoff_land_timeout() -> Duration {
+    Duration::from_secs(
+        std::env::var("NM_HANDOFF_LAND_TIMEOUT_S")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .filter(|v| *v > 0)
+            .unwrap_or(180),
+    )
+}
+
+/// Placement is frozen while the file named by `NM_PLACEMENT_FREEZE_FILE`
+/// exists: no network is placed, moved or reloaded and the capacity policy
+/// acts on nothing. Used to hold placement still during a measurement.
+fn placement_frozen() -> bool {
+    placement_frozen_by(std::env::var_os("NM_PLACEMENT_FREEZE_FILE").as_deref())
+}
+
+fn placement_frozen_by(path: Option<&std::ffi::OsStr>) -> bool {
+    path.filter(|path| !path.is_empty())
+        .is_some_and(|path| std::path::Path::new(path).exists())
+}
+
+/// Placement quorum (`NM_PLACEMENT_MIN_NODES`, default 1): after the
+/// orchestrator starts, placement waits until this many nodes have joined,
+/// for at most `NM_PLACEMENT_QUORUM_WAIT_S` (default 60 s). Without it the
+/// first node to (re)join takes every network, and single-target networks
+/// keep that node when the others arrive. Returns the time left to wait.
+fn placement_quorum_wait(joined_nodes: usize) -> Option<Duration> {
+    static FIRST_PLACEMENT: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    let min_nodes = std::env::var("NM_PLACEMENT_MIN_NODES")
+        .ok()
+        .and_then(|value| value.trim().parse::<usize>().ok())
+        .unwrap_or(1);
+    let wait = Duration::from_secs(
+        std::env::var("NM_PLACEMENT_QUORUM_WAIT_S")
+            .ok()
+            .and_then(|value| value.trim().parse::<u64>().ok())
+            .unwrap_or(60),
+    );
+    let started = *FIRST_PLACEMENT.get_or_init(std::time::Instant::now);
+    let remaining = quorum_wait_remaining(joined_nodes, min_nodes, wait, started.elapsed())?;
+    nm_log!(
+        "[placement] {} of {} nodes joined; placement waits up to {:.0} s more for the quorum",
+        joined_nodes,
+        min_nodes,
+        remaining.as_secs_f64()
+    );
+    Some(remaining)
+}
+
+fn quorum_wait_remaining(
+    joined_nodes: usize,
+    min_nodes: usize,
+    wait: Duration,
+    elapsed: Duration,
+) -> Option<Duration> {
+    (joined_nodes < min_nodes && elapsed < wait).then(|| wait - elapsed)
+}
+
+/// Candidates for a single-target network's placement, scaled down by the
+/// number of networks each node will already run. A network that is already
+/// running somewhere keeps its candidates unchanged (affinity decides), so
+/// only new placements are spread.
+fn balance_single_target_candidates(
+    candidates: &[(String, f32)],
+    projected_networks: &HashMap<String, usize>,
+    existing_affinity_nodes: &HashSet<String>,
+) -> Vec<(String, f32)> {
+    if !existing_affinity_nodes.is_empty() {
+        return candidates.to_vec();
+    }
+    candidates
+        .iter()
+        .map(|(node_id, capacity)| {
+            let load = projected_networks.get(node_id).copied().unwrap_or(0) as f32;
+            (node_id.clone(), capacity / (1.0 + load))
+        })
+        .collect()
+}
+
 fn build_sharded_node_assignments(
     target_node_capacities: &[(String, f32)],
     total_layers: u32,
@@ -4312,6 +4440,28 @@ fn primary_still_loading(
         }
         _ => false,
     }
+}
+
+/// The node a single-target network that no node reports yet must keep: the
+/// node it was given less than `grace` ago, while that node builds it. A busy
+/// worker can take minutes to build a network; placing it again elsewhere in
+/// the meantime starts a second copy and, pass after pass, churns placement.
+/// Empty (any node) once the grace has passed or the node has gone.
+fn single_target_loading_node(
+    primary: Option<&str>,
+    assigned: Option<&(String, std::time::Instant)>,
+    node_capacity_map: &HashMap<String, f32>,
+    now: std::time::Instant,
+    grace: Duration,
+) -> Vec<(String, f32)> {
+    primary
+        .filter(|primary| primary_still_loading(assigned, Some(primary), now, grace))
+        .and_then(|primary| {
+            node_capacity_map
+                .get(primary)
+                .map(|capacity| vec![(primary.to_string(), *capacity)])
+        })
+        .unwrap_or_default()
 }
 
 fn primary_owner_missing_from_network_affinity(
@@ -5310,6 +5460,7 @@ struct NetworkActivityProjection {
     sensory_target_layer: u32,
     sensory_stage_assigned: bool,
     neuromod_sample: crate::aarnn::neuromodulation::NeuromodSample,
+    step_digests: Vec<proto::StepActivityDigest>,
 }
 
 impl NetworkActivityProjection {
@@ -5431,6 +5582,7 @@ impl NetworkActivityProjection {
             sensory_target_layer: sensory_target_layer_u32,
             sensory_stage_assigned,
             neuromod_sample: net.runner.neuromod_sample,
+            step_digests: net.capacity.step_digests.iter().cloned().collect(),
         }
     }
 
@@ -5443,6 +5595,7 @@ impl NetworkActivityProjection {
         self.output_stage_assigned = false;
         self.output.clear();
         self.output_history.clear();
+        self.step_digests.clear();
     }
 
     fn into_response(self, network_id: String) -> NetworkActivityResponse {
@@ -5499,6 +5652,7 @@ impl NetworkActivityProjection {
             sensory_stage_assigned: self.sensory_stage_assigned,
             sensory_target_layer: self.sensory_target_layer,
             neuromod: Some(neuromod_state_proto(&self.neuromod_sample)),
+            step_digests: self.step_digests,
         }
     }
 }
@@ -5564,6 +5718,111 @@ pub struct ManagedNetwork {
     /// FPAA orchestrator link of this network's runner, kept by the step
     /// itself (see [`ManagedNetwork::ensure_fpaa_link`]).
     fpaa_link: FpaaLinkState,
+    /// Per-network compute and depth accounting reported to the
+    /// orchestrator's capacity policy, and per-step activity digests.
+    capacity: NetworkCapacityStats,
+}
+
+/// Per-network accounting the capacity policy and activity readers use.
+#[derive(Debug, Default)]
+struct NetworkCapacityStats {
+    /// Average step computation (ms), the depth controller's own measure.
+    compute_ewma_ms: f32,
+    /// Cumulative step computation on this node (ms).
+    compute_ms_total: f64,
+    depth_reductions: u64,
+    depth_holds: u64,
+    last_hold_log: Option<std::time::Instant>,
+    /// Newest first, bounded to `DISPLAY_ACTIVITY_HISTORY_STEPS`.
+    step_digests: VecDeque<proto::StepActivityDigest>,
+}
+
+/// 64-bit FNV-1a over the non-zero entries of a spike vector.
+fn spike_digest(seed: u64, spikes: impl Iterator<Item = (usize, i8)>) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64 ^ seed;
+    for (index, spike) in spikes {
+        if spike == 0 {
+            continue;
+        }
+        for byte in (index as u64)
+            .to_le_bytes()
+            .into_iter()
+            .chain(std::iter::once(spike as u8))
+        {
+            hash ^= u64::from(byte);
+            hash = hash.wrapping_mul(0x0100_0000_01b3);
+        }
+    }
+    hash
+}
+
+/// Digest of the step the runner just completed (hidden, output, sensory).
+fn runner_step_digest(runner: &Runner) -> proto::StepActivityDigest {
+    let mut hidden_digest = 0xcbf2_9ce4_8422_2325u64;
+    let mut hidden_spike_counts = Vec::with_capacity(runner.last_spk_h.len());
+    for (layer, spikes) in runner.last_spk_h.iter().enumerate() {
+        hidden_spike_counts.push(spikes.iter().filter(|&&spike| spike != 0).count() as u32);
+        hidden_digest = spike_digest(
+            hidden_digest.rotate_left(17) ^ layer as u64,
+            spikes.iter().copied().enumerate(),
+        );
+    }
+    proto::StepActivityDigest {
+        step: runner.t as u64,
+        hidden_spike_counts,
+        hidden_digest,
+        output_digest: spike_digest(0, runner.last_spk_o.iter().copied().enumerate()),
+        sensory_digest: spike_digest(
+            0,
+            runner
+                .spk_hist_s
+                .front()
+                .into_iter()
+                .flat_map(|frame| frame.iter().copied().enumerate()),
+        ),
+        aarnn_depth: runner.net.aarnn_layer_depth as u32,
+        input_digest: 0,
+    }
+}
+
+/// Opt-in deterministic sensory drive for reproducibility probes
+/// (`NM_PROBE_STIMULUS=network=seed:permille[,network=seed:permille...]`).
+/// On a step without an external frame, sensory neuron `i` of a listed
+/// network spikes when `splitmix64(seed, step, i) % 1000 < permille`. The
+/// input is a pure function of the network's own step index, so two runs of
+/// the same network see the same input whatever else the node runs.
+fn probe_stimulus_frame(network_id: &str, step: usize, width: usize) -> Option<Vec<i8>> {
+    static SPEC: std::sync::OnceLock<HashMap<String, (u64, u64)>> = std::sync::OnceLock::new();
+    let spec = SPEC.get_or_init(|| {
+        std::env::var("NM_PROBE_STIMULUS")
+            .unwrap_or_default()
+            .split(',')
+            .filter_map(|entry| {
+                let (network, rest) = entry.trim().split_once('=')?;
+                let (seed, permille) = rest.split_once(':')?;
+                Some((
+                    network.trim().to_owned(),
+                    (seed.trim().parse().ok()?, permille.trim().parse().ok()?),
+                ))
+            })
+            .collect()
+    });
+    let (seed, permille) = *spec.get(network_id)?;
+    (width > 0).then(|| probe_stimulus_bits(seed, permille, step, width))
+}
+
+/// The spike vector of [`probe_stimulus_frame`] for one step.
+fn probe_stimulus_bits(seed: u64, permille: u64, step: usize, width: usize) -> Vec<i8> {
+    let mix = |mut z: u64| {
+        z = z.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^ (z >> 31)
+    };
+    let base = mix(seed ^ mix(step as u64));
+    (0..width)
+        .map(|index| i8::from(mix(base ^ index as u64) % 1000 < permille))
+        .collect()
 }
 
 /// How long a node waits before trying again to attach the FPAA
@@ -5716,6 +5975,7 @@ impl ManagedNetwork {
             last_config_fingerprint: None,
             workspace_binding: None,
             fpaa_link: FpaaLinkState::default(),
+            capacity: NetworkCapacityStats::default(),
         }
     }
 
@@ -6759,9 +7019,110 @@ pub struct NodeState {
     pub ga_total_evaluations: u64,
     pub ga_active_eval_seed: u64,
     pub ga_inflight_by_peer: HashMap<String, usize>,
+
+    /// Worker: networks whose automatic depth reduction the orchestrator's
+    /// capacity policy holds, and when that list last arrived.
+    pub aarnn_depth_hold: Option<DepthHold>,
+    /// Orchestrator: capacity policy state (crate::autoscale).
+    pub capacity: CapacityState,
+    /// Orchestrator: networks whose snapshot it does not hold (too large;
+    /// workers preload the file). They are placed only on workers that
+    /// report them: any other worker would receive a bare configuration
+    /// and build an empty network in place of the connectome.
+    pub preload_only_networks: HashSet<String>,
+}
+
+/// Orchestrator-side capacity policy state.
+#[derive(Default)]
+pub struct CapacityState {
+    pub policy: crate::autoscale::CapacityPolicy,
+    /// Single-target networks the policy moved, pinned to their new node.
+    pub placement_override: HashMap<String, String>,
+    /// When each network last changed node.
+    pub placed_at: HashMap<String, std::time::Instant>,
+    /// Per (network, node): the step and cumulative compute counters at the
+    /// previous policy tick, and the mean step compute since then.
+    pub compute_windows: HashMap<(String, String), ComputeWindow>,
+    /// The policy acts (enabled, not a dry run): every network's depth is
+    /// held unless the policy permitted it to fall.
+    pub hold_all: bool,
+}
+
+/// Mean step computation of one network on one node between two policy
+/// ticks (cumulative compute over steps). The heartbeat's moving average is
+/// sampled at random points of a spiky series (a few long morphology or
+/// growth steps among short ones) and over-states the load several times;
+/// the windowed mean does not.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ComputeWindow {
+    pub steps: u64,
+    pub compute_ms_total: f64,
+    pub mean_ms: Option<f32>,
+}
+
+impl ComputeWindow {
+    /// Fold in new counters; a counter that went back (reload, reset)
+    /// restarts the window.
+    pub fn update(&mut self, steps: u64, compute_ms_total: f64) {
+        if steps > self.steps && compute_ms_total >= self.compute_ms_total && self.steps > 0 {
+            self.mean_ms = Some(
+                ((compute_ms_total - self.compute_ms_total) / (steps - self.steps) as f64) as f32,
+            );
+        } else if steps < self.steps {
+            self.mean_ms = None;
+        }
+        if steps != self.steps || steps == 0 {
+            self.steps = steps;
+            self.compute_ms_total = compute_ms_total;
+        }
+    }
+}
+
+/// A depth hold list older than this is ignored (the orchestrator is gone
+/// or no longer runs the policy); the worker's controller decides again.
+const AARNN_DEPTH_HOLD_TTL: Duration = Duration::from_secs(30);
+
+/// The orchestrator's depth hold as a worker last received it.
+#[derive(Clone, Debug)]
+pub struct DepthHold {
+    /// Networks held by name.
+    pub networks: HashSet<String>,
+    /// Hold every network except the permitted ones (the capacity policy is
+    /// on: depth falls only when the policy permits it).
+    pub all: bool,
+    /// Networks whose depth the policy has permitted to fall.
+    pub permitted: HashSet<String>,
+    pub at: std::time::Instant,
+}
+
+/// Whether a network's automatic depth reduction must wait. A fresh hold
+/// from the orchestrator decides; without one (before the first heartbeat
+/// response, or after the lease ran out) the worker's default decides
+/// (`NM_AARNN_DEPTH_HOLD_DEFAULT=1`: hold, so no depth falls from the first
+/// step until the policy permits it).
+fn depth_hold_active(hold: Option<&DepthHold>, network_id: &str, default_hold: bool) -> bool {
+    match hold.filter(|hold| hold.at.elapsed() < AARNN_DEPTH_HOLD_TTL) {
+        Some(hold) if hold.all => !hold.permitted.contains(network_id),
+        Some(hold) => hold.networks.contains(network_id),
+        None => default_hold,
+    }
+}
+
+fn depth_hold_default() -> bool {
+    static DEFAULT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *DEFAULT.get_or_init(|| env_flag("NM_AARNN_DEPTH_HOLD_DEFAULT").unwrap_or(false))
 }
 
 impl NodeState {
+    /// Whether the orchestrator currently holds this network's depth.
+    pub fn aarnn_depth_held(&self, network_id: &str) -> bool {
+        depth_hold_active(
+            self.aarnn_depth_hold.as_ref(),
+            network_id,
+            depth_hold_default(),
+        )
+    }
+
     /// Register a local managed brain together with its independently locked
     /// sensory ingress metadata. Callers should use this instead of inserting
     /// directly into `networks`, which would leave the dashboard and RPC
@@ -7064,31 +7425,34 @@ pub const EXIT_WORKER_PANICKED: i32 = 70;
 /// Take out the workers whose task has ended. One that ended normally (its
 /// network was unloaded or replaced, or its output queue closed) is started
 /// again by the supervisor while its network is still hosted. Returns the
-/// first one that panicked, with the panic message.
+/// ones that panicked, with the panic messages.
 ///
 /// A panicked worker cannot be resumed: the panic left its network
-/// half-stepped. Meanwhile the node keeps heartbeating, so the orchestrator
-/// never moves the network's layers and the network stalls (7 Dec 2026: the
-/// shared brain on qc02 and qc03, until the nodes were restarted by hand).
-/// The supervisor therefore exits the node; see [`EXIT_WORKER_PANICKED`].
+/// half-stepped. If the node kept heartbeating it, the orchestrator would
+/// never move the network's layers and the network would stall (7 Dec 2026:
+/// the shared brain on qc02 and qc03, until the nodes were restarted by
+/// hand). The supervisor therefore unloads that network alone, so the
+/// orchestrator sees it vanish and places it again, while co-resident
+/// networks keep running. `NM_EXIT_ON_NETWORK_PANIC=1` restores the former
+/// whole-node exit ([`EXIT_WORKER_PANICKED`]).
 async fn reap_finished_workers(
     workers: &mut HashMap<String, NetworkWorkerHandles>,
-) -> Option<(String, String)> {
+) -> Vec<(String, String)> {
     let finished: Vec<String> = workers
         .iter()
         .filter(|(_, handles)| handles.worker.is_finished())
         .map(|(network_id, _)| network_id.clone())
         .collect();
-    let mut panicked = None;
+    let mut panicked = Vec::new();
     for network_id in finished {
         let Some(handles) = workers.remove(&network_id) else {
             continue;
         };
         match handles.worker.await {
             Err(error) if error.is_panic() => {
-                if panicked.is_none() {
-                    panicked = Some((network_id, panic_message(error.into_panic())));
-                }
+                panicked.push((network_id, panic_message(error.into_panic())));
+                handles.output.abort();
+                handles.autosave.abort();
             }
             _ => {
                 let _ = handles.output.await;
@@ -7097,6 +7461,120 @@ async fn reap_finished_workers(
         }
     }
     panicked
+}
+
+/// Per-network compute threads (`NM_NETWORK_THREAD_POOLS=1`): each network
+/// runs its step in its own Rayon pool (`NM_NETWORK_THREADS` threads, default
+/// the process's CPU count) instead of the process-wide pool. In the shared
+/// pool a heavy network's parallel jobs queue ahead of a light network's, so
+/// the light one waits behind them many times per step (measured: a 302-cell
+/// network slowed 50-fold beside a 2,032-cell one on the same worker). With
+/// a pool each, the operating system shares the CPUs between the networks'
+/// threads instead.
+#[cfg(feature = "parallel")]
+fn network_thread_pool(network_id: &str) -> Option<rayon::ThreadPool> {
+    if !env_flag("NM_NETWORK_THREAD_POOLS").unwrap_or(false) {
+        return None;
+    }
+    let threads = network_thread_count(
+        &std::env::var("NM_NETWORK_THREADS").unwrap_or_default(),
+        network_id,
+    )
+    .unwrap_or_else(rayon::current_num_threads);
+    let short: String = network_id.chars().take(8).collect();
+    match rayon::ThreadPoolBuilder::new()
+        .num_threads(threads)
+        .thread_name(move |index| format!("nm-{short}-{index}"))
+        .build()
+    {
+        Ok(pool) => {
+            nm_log!(
+                "[info] Network {} computes in its own pool of {} threads",
+                network_id,
+                threads
+            );
+            Some(pool)
+        }
+        Err(error) => {
+            nm_err!(
+                "[warn] Network {} keeps the shared pool: {}",
+                network_id,
+                error
+            );
+            None
+        }
+    }
+}
+
+/// `NM_NETWORK_THREADS`: `N` for every network, or `id=N` entries with an
+/// optional bare `N` default (`celegans=1,4`). With one thread the whole
+/// step runs on the thread the Runner seeds, so parallel sections no longer
+/// draw from unseeded worker-thread generators.
+fn network_thread_count(spec: &str, network_id: &str) -> Option<usize> {
+    let mut default = None;
+    for entry in spec.split(',').map(str::trim).filter(|e| !e.is_empty()) {
+        match entry.split_once('=') {
+            Some((id, n)) if id.trim() == network_id => {
+                return n.trim().parse().ok().filter(|n| *n > 0);
+            }
+            Some(_) => {}
+            None => default = entry.parse().ok().filter(|n: &usize| *n > 0),
+        }
+    }
+    default
+}
+
+#[cfg(feature = "parallel")]
+fn in_network_pool<R: Send>(
+    pool: Option<&rayon::ThreadPool>,
+    step: impl FnOnce() -> R + Send,
+) -> R {
+    match pool {
+        Some(pool) => pool.install(step),
+        None => step(),
+    }
+}
+
+#[cfg(not(feature = "parallel"))]
+enum NoPool {}
+
+#[cfg(not(feature = "parallel"))]
+fn in_network_pool<R>(_pool: Option<&NoPool>, step: impl FnOnce() -> R) -> R {
+    step()
+}
+
+/// Opt-in fault injection for isolation tests: the named network's worker
+/// panics when it is about to compute a step. `NM_FAULT_PANIC_AT=network:step`
+/// fires at that step; `NM_FAULT_PANIC_FILE=path` fires once when that file
+/// appears and holds the network id (the file is removed). Inert unless set.
+fn fault_panic_due(network_id: &str, step: usize) -> bool {
+    static AT: std::sync::OnceLock<Option<(String, usize)>> = std::sync::OnceLock::new();
+    static FILE: std::sync::OnceLock<Option<std::path::PathBuf>> = std::sync::OnceLock::new();
+    let at = AT.get_or_init(|| {
+        let raw = std::env::var("NM_FAULT_PANIC_AT").ok()?;
+        let (network, step) = raw.trim().rsplit_once(':')?;
+        Some((network.trim().to_owned(), step.trim().parse().ok()?))
+    });
+    if at
+        .as_ref()
+        .is_some_and(|(network, at)| network == network_id && *at == step)
+    {
+        return true;
+    }
+    let Some(path) = FILE
+        .get_or_init(|| {
+            std::env::var_os("NM_FAULT_PANIC_FILE")
+                .filter(|value| !value.is_empty())
+                .map(std::path::PathBuf::from)
+        })
+        .as_ref()
+    else {
+        return false;
+    };
+    match std::fs::read_to_string(path) {
+        Ok(content) if content.trim() == network_id => std::fs::remove_file(path).is_ok(),
+        _ => false,
+    }
 }
 
 fn panic_message(payload: Box<dyn std::any::Any + Send>) -> String {
@@ -7153,6 +7631,14 @@ fn managed_network_resource_snapshot(
             layer_neuron_counts,
             avg_step_time_ms: network.avg_step_time_ms,
             load_fingerprint,
+            compute_ms: network.capacity.compute_ewma_ms,
+            current_aarnn_depth: network.runner.net.aarnn_layer_depth as u32,
+            desired_aarnn_depth: network.desired_aarnn_depth,
+            steps: network.runner.t as u64,
+            compute_ms_total: network.capacity.compute_ms_total,
+            depth_reductions: network.capacity.depth_reductions,
+            depth_holds: network.capacity.depth_holds,
+            playing: network.playing,
         },
         redundant_neurons,
         current_depth: network.runner.net.aarnn_layer_depth as u32,
@@ -7222,6 +7708,9 @@ impl DistributedNode {
                 ga_total_evaluations: 0,
                 ga_active_eval_seed: 0,
                 ga_inflight_by_peer: HashMap::new(),
+                aarnn_depth_hold: None,
+                capacity: CapacityState::default(),
+                preload_only_networks: HashSet::new(),
             })),
             system: Arc::new(RwLock::new(System::new_with_specifics(
                 RefreshKind::nothing()
@@ -8935,6 +9424,14 @@ impl DistributedNode {
     }
 
     async fn fetch_live_network_snapshot(&self, source: &LiveSnapshotSource) -> Option<String> {
+        self.fetch_live_network_snapshot_with(source, false).await
+    }
+
+    async fn fetch_live_network_snapshot_with(
+        &self,
+        source: &LiveSnapshotSource,
+        pause_for_handoff: bool,
+    ) -> Option<String> {
         if source.local {
             let net_arc = {
                 let state = self.state.read().await;
@@ -8994,6 +9491,7 @@ impl DistributedNode {
             NetworkSnapshotRequest {
                 network_id: source.network_id.clone(),
                 cut_epoch: 0,
+                pause_for_handoff,
             },
             &sender_node_id,
         ) {
@@ -9010,7 +9508,7 @@ impl DistributedNode {
         let mut request = request;
         request.set_timeout(Duration::from_secs(6 * 60 * 60));
         let snapshot_result = tokio::time::timeout(
-            Duration::from_secs(2),
+            snapshot_open_timeout(pause_for_handoff),
             client.stream_network_snapshot(request),
         )
         .await;
@@ -10872,6 +11370,726 @@ impl DistributedNode {
         }
     }
 
+    /// Node and network views for the capacity policy (orchestrator).
+    fn refresh_compute_windows(state: &mut NodeState) {
+        let mut seen = HashSet::new();
+        for (net_id, per_node) in &state.network_runtime_metrics {
+            for (node_id, metrics) in per_node {
+                let key = (net_id.clone(), node_id.clone());
+                state
+                    .capacity
+                    .compute_windows
+                    .entry(key.clone())
+                    .or_default()
+                    .update(metrics.steps, metrics.compute_ms_total);
+                seen.insert(key);
+            }
+        }
+        state
+            .capacity
+            .compute_windows
+            .retain(|key, _| seen.contains(key));
+    }
+
+    fn capacity_views(
+        state: &NodeState,
+    ) -> (
+        Vec<crate::autoscale::NodeView>,
+        Vec<crate::autoscale::NetworkView>,
+    ) {
+        let now = std::time::Instant::now();
+        let mut node_networks: HashMap<String, Vec<String>> = state
+            .nodes
+            .keys()
+            .map(|node_id| (node_id.clone(), Vec::new()))
+            .collect();
+        let mut networks = Vec::new();
+        for (net_id, status) in &state.network_registry {
+            if state.stable_network_ids.contains(net_id) {
+                continue;
+            }
+            let mut owners: Vec<String> = status
+                .distribution
+                .iter()
+                .filter(|(node_id, range)| {
+                    !range.layers.is_empty() && state.nodes.contains_key(*node_id)
+                })
+                .map(|(node_id, _)| node_id.clone())
+                .collect();
+            owners.sort();
+            for owner in &owners {
+                node_networks
+                    .entry(owner.clone())
+                    .or_default()
+                    .push(net_id.clone());
+            }
+            let metrics = state.network_runtime_metrics.get(net_id);
+            let owner_metrics = || {
+                owners
+                    .iter()
+                    .filter_map(move |owner| metrics.and_then(|m| m.get(owner)))
+            };
+            // Mean step compute since the previous tick (see
+            // `ComputeWindow`), else the heartbeat's moving average.
+            let compute_ms = owners
+                .iter()
+                .filter_map(|owner| {
+                    state
+                        .capacity
+                        .compute_windows
+                        .get(&(net_id.clone(), owner.clone()))
+                        .and_then(|window| window.mean_ms)
+                        .or_else(|| metrics.and_then(|m| m.get(owner)).map(|m| m.compute_ms))
+                })
+                .fold(0.0f32, f32::max);
+            let current_depth = owner_metrics()
+                .map(|m| m.current_aarnn_depth)
+                .filter(|depth| *depth > 0)
+                .min()
+                .unwrap_or(status.desired_aarnn_depth);
+            let desired_depth = owner_metrics()
+                .map(|m| m.desired_aarnn_depth)
+                .max()
+                .unwrap_or(status.desired_aarnn_depth)
+                .max(status.desired_aarnn_depth);
+            let playing = status.playing && owner_metrics().any(|m| m.playing);
+            let deployment =
+                network_status_deployment(&state.network_snapshots, net_id, &status.config_json)
+                    .unwrap_or_default();
+            let can_shard_further = should_shard_across_nodes(&deployment)
+                && status.num_layers as usize > owners.len()
+                && deployment.requested_shard_count(state.nodes.len() + 1) > owners.len();
+            networks.push(crate::autoscale::NetworkView {
+                id: net_id.clone(),
+                owners,
+                compute_ms,
+                current_depth,
+                desired_depth,
+                playing,
+                can_shard_further,
+                resident_for: state
+                    .capacity
+                    .placed_at
+                    .get(net_id)
+                    .map(|at| now.duration_since(*at)),
+            });
+        }
+        networks.sort_by(|lhs, rhs| lhs.id.cmp(&rhs.id));
+        let mut nodes = state
+            .nodes
+            .iter()
+            .map(|(node_id, status)| {
+                let resources = status.resources.clone().unwrap_or_default();
+                let (_, available) = node_usable_memory(&resources);
+                let headroom = if resources.memory_headroom_bytes > 0 {
+                    resources.memory_headroom_bytes.min(available.max(1))
+                } else {
+                    available
+                };
+                crate::autoscale::NodeView {
+                    id: node_id.clone(),
+                    host_cpu_pct: resources.cpu_usage,
+                    memory_headroom_bytes: headroom,
+                    rss_bytes: resources.process_rss_bytes,
+                    networks: node_networks.remove(node_id).unwrap_or_default(),
+                }
+            })
+            .collect::<Vec<_>>();
+        nodes.sort_by(|lhs, rhs| lhs.id.cmp(&rhs.id));
+        (nodes, networks)
+    }
+
+    /// Capacity policy status for `GetSystemStatus`.
+    fn autoscale_status(
+        state: &NodeState,
+        config: &crate::autoscale::AutoscaleConfig,
+        provider: &str,
+    ) -> proto::AutoscaleStatus {
+        let policy = &state.capacity.policy;
+        proto::AutoscaleStatus {
+            enabled: config.enabled,
+            provider: provider.to_owned(),
+            nodes: state.nodes.len() as u32,
+            min_nodes: config.min_nodes as u32,
+            max_nodes: config.max_nodes as u32,
+            overloaded_networks: policy.overloaded.iter().cloned().collect(),
+            depth_hold_networks: policy.hold.iter().cloned().collect(),
+            pending_tickets: policy
+                .pending
+                .iter()
+                .map(|pending| {
+                    format!(
+                        "{}:{}",
+                        pending.node_id,
+                        pending
+                            .ticket
+                            .as_ref()
+                            .map(|ticket| ticket.ticket.as_str())
+                            .unwrap_or("-")
+                    )
+                })
+                .collect(),
+            draining_nodes: policy.draining.iter().cloned().collect(),
+            provisioned_nodes: policy.provisioned.keys().cloned().collect(),
+            events: policy
+                .events
+                .iter()
+                .map(|event| proto::AutoscaleEvent {
+                    ts_ms: event.ts_ms,
+                    action: event.action.clone(),
+                    network_id: event.network_id.clone(),
+                    node_id: event.node_id.clone(),
+                    reason: event.reason.clone(),
+                })
+                .collect(),
+            cluster_utilisation: policy.utilisation,
+            scale_out_requests: policy.scale_out_requests,
+            scale_in_releases: policy.scale_in_releases,
+            migrations: policy.migrations,
+            depth_reductions_permitted: policy.depth_permits,
+        }
+    }
+
+    /// Run the orchestrator capacity policy (`NM_AUTOSCALE=1`) until
+    /// shutdown: evaluate every few seconds and carry out its decisions
+    /// (migrate, request or release a node, permit a depth reduction).
+    pub async fn run_capacity_policy(&self, mut shutdown: watch::Receiver<bool>) {
+        let config = crate::autoscale::AutoscaleConfig::from_env();
+        if !config.enabled || !self.state.read().await.is_orchestrator {
+            return;
+        }
+        let provider: Option<Arc<dyn crate::autoscale::CapacityProvider>> =
+            match crate::autoscale::provider_from_env() {
+                Ok(provider) => provider.map(Arc::from),
+                Err(error) => {
+                    nm_err!("[autoscale] provider disabled: {}", error);
+                    None
+                }
+            };
+        let provider_name = provider
+            .as_ref()
+            .map(|p| p.name().to_owned())
+            .unwrap_or_else(|| "none".to_owned());
+        let offload = crate::autoscale::ModelledFpaaPool {
+            units: config.fpaa_units,
+        };
+        let tick = Duration::from_millis(
+            std::env::var("NM_AUTOSCALE_TICK_MS")
+                .ok()
+                .and_then(|v| v.trim().parse::<u64>().ok())
+                .unwrap_or(5_000)
+                .max(250),
+        );
+        let advertise = std::env::var("NM_AUTOSCALE_ORCHESTRATOR_ADDR").unwrap_or_default();
+        let node_prefix =
+            std::env::var("NM_AUTOSCALE_NODE_PREFIX").unwrap_or_else(|_| "auto".to_owned());
+        let brain_id = std::env::var("NM_BRAIN_ID").unwrap_or_default();
+        let mut dry_run_logged: HashMap<String, std::time::Instant> = HashMap::new();
+        // While the policy acts, no worker lowers depth on its own: depth
+        // falls only for networks the policy permits (last in its order).
+        self.state.write().await.capacity.hold_all = !config.dry_run;
+        nm_log!(
+            "[autoscale] capacity policy on: target {:.1} ms/step, sustain {} s, nodes {}..{}, provider {}, FPAA units {}, order: other node > new node > FPAA > depth{}",
+            config.target_step_ms,
+            config.sustain.as_secs(),
+            config.min_nodes,
+            config.max_nodes,
+            provider_name,
+            config.fpaa_units,
+            if config.dry_run {
+                " (dry run: proposals only)"
+            } else {
+                ""
+            }
+        );
+        if let Some(addr) = config.metrics_addr.clone() {
+            let node = self.clone();
+            let config = config.clone();
+            let provider_name = provider_name.clone();
+            tokio::spawn(async move {
+                node.serve_capacity_metrics(addr, config, provider_name)
+                    .await;
+            });
+        }
+        loop {
+            tokio::select! {
+                _ = shutdown.changed() => {
+                    if *shutdown.borrow() { break; }
+                }
+                _ = tokio::time::sleep(tick) => {}
+            }
+            if placement_frozen() {
+                continue;
+            }
+            let actions = {
+                let mut state = self.state.write().await;
+                Self::refresh_compute_windows(&mut state);
+                let (nodes, networks) = Self::capacity_views(&state);
+                let now = std::time::Instant::now();
+                state.capacity.policy.evaluate(
+                    &config,
+                    now,
+                    &nodes,
+                    &networks,
+                    provider.is_some(),
+                    &offload,
+                )
+            };
+            if config.dry_run {
+                // Log each proposal once a minute per (action, target); act
+                // on nothing and send no depth hold.
+                let mut state = self.state.write().await;
+                state.capacity.policy.hold.clear();
+                let now = std::time::Instant::now();
+                for action in actions {
+                    let (network, node, reason) = action.describe();
+                    let key = format!("{}|{network}|{node}", action.kind());
+                    if dry_run_logged
+                        .get(&key)
+                        .is_some_and(|at: &std::time::Instant| {
+                            now.duration_since(*at) < Duration::from_secs(60)
+                        })
+                    {
+                        continue;
+                    }
+                    dry_run_logged.insert(key, now);
+                    let kind = format!("proposed_{}", action.kind());
+                    let (network, node, reason) =
+                        (network.to_owned(), node.to_owned(), reason.to_owned());
+                    state
+                        .capacity
+                        .policy
+                        .record(&kind, &network, &node, &reason);
+                }
+                continue;
+            }
+            for action in actions {
+                self.apply_capacity_action(
+                    action,
+                    provider.clone(),
+                    &advertise,
+                    &node_prefix,
+                    &brain_id,
+                )
+                .await;
+            }
+        }
+    }
+
+    async fn apply_capacity_action(
+        &self,
+        action: crate::autoscale::Action,
+        provider: Option<Arc<dyn crate::autoscale::CapacityProvider>>,
+        advertise: &str,
+        node_prefix: &str,
+        brain_id: &str,
+    ) {
+        use crate::autoscale::Action;
+        match action {
+            Action::Migrate {
+                network,
+                from,
+                to,
+                reason,
+            } => {
+                {
+                    let mut state = self.state.write().await;
+                    state.capacity.policy.migrations += 1;
+                    state.capacity.policy.record(
+                        "migrate",
+                        &network,
+                        &to,
+                        &format!("from {from}: {reason}"),
+                    );
+                }
+                let node = self.clone();
+                tokio::spawn(async move {
+                    node.migrate_network(network, from, to).await;
+                });
+            }
+            Action::ScaleOut {
+                network,
+                min_memory_bytes,
+                reason,
+            } => {
+                let Some(provider) = provider else {
+                    return;
+                };
+                let (node_id, request_id) = {
+                    let mut state = self.state.write().await;
+                    let ids = state.capacity.policy.next_node_id(node_prefix);
+                    state.capacity.policy.scale_out_requests += 1;
+                    state
+                        .capacity
+                        .policy
+                        .pending
+                        .push(crate::autoscale::Pending {
+                            node_id: ids.0.clone(),
+                            network_id: network.clone(),
+                            requested_at: std::time::Instant::now(),
+                            ticket: None,
+                        });
+                    state
+                        .capacity
+                        .policy
+                        .record("scale_out", &network, &ids.0, &reason);
+                    ids
+                };
+                let request = crate::autoscale::CapacityRequest {
+                    request_id,
+                    node_id: node_id.clone(),
+                    brain_id: brain_id.to_owned(),
+                    orchestrator: advertise.to_owned(),
+                    network_id: network.clone(),
+                    reason,
+                    min_memory_bytes,
+                };
+                let result = tokio::task::spawn_blocking(move || provider.request(&request)).await;
+                let mut state = self.state.write().await;
+                match result {
+                    Ok(Ok(ticket)) => {
+                        let policy = &mut state.capacity.policy;
+                        if let Some(pending) =
+                            policy.pending.iter_mut().find(|p| p.node_id == node_id)
+                        {
+                            pending.ticket = Some(ticket.clone());
+                        }
+                        policy
+                            .provisioned
+                            .insert(ticket.node_id.clone(), ticket.clone());
+                        policy.record(
+                            "scale_out_ticket",
+                            &network,
+                            &ticket.node_id,
+                            &format!("{} ticket {}", ticket.provider, ticket.ticket),
+                        );
+                    }
+                    Ok(Err(error)) => {
+                        let policy = &mut state.capacity.policy;
+                        policy.pending.retain(|p| p.node_id != node_id);
+                        policy.record("error", &network, &node_id, &error);
+                    }
+                    Err(error) => {
+                        let policy = &mut state.capacity.policy;
+                        policy.pending.retain(|p| p.node_id != node_id);
+                        policy.record("error", &network, &node_id, &error.to_string());
+                    }
+                }
+            }
+            Action::FpaaOffload { network, reason } => {
+                let mut state = self.state.write().await;
+                state.capacity.policy.fpaa_offloads += 1;
+                state.capacity.policy.record("fpaa", &network, "", &reason);
+            }
+            Action::PermitDepth { network, reason } => {
+                let mut state = self.state.write().await;
+                state.capacity.policy.depth_permits += 1;
+                state
+                    .capacity
+                    .policy
+                    .record("depth_permit", &network, "", &reason);
+            }
+            Action::Drain { node, reason } => {
+                // Move every single-target network off the draining node to
+                // the least busy remaining node.
+                let moves = {
+                    let mut state = self.state.write().await;
+                    state.capacity.policy.record("drain", "", &node, &reason);
+                    let (nodes, networks) = Self::capacity_views(&state);
+                    let draining = state.capacity.policy.draining.clone();
+                    let mut load: HashMap<String, usize> = nodes
+                        .iter()
+                        .filter(|n| !draining.contains(&n.id))
+                        .map(|n| (n.id.clone(), n.networks.len()))
+                        .collect();
+                    let mut moves = Vec::new();
+                    for net in networks
+                        .iter()
+                        .filter(|net| net.owners.len() == 1 && net.owners[0] == node)
+                    {
+                        let Some(target) = load
+                            .iter()
+                            .min_by(|a, b| a.1.cmp(b.1).then(a.0.cmp(b.0)))
+                            .map(|(id, _)| id.clone())
+                        else {
+                            break;
+                        };
+                        *load.entry(target.clone()).or_default() += 1;
+                        state
+                            .capacity
+                            .policy
+                            .migrating
+                            .insert(net.id.clone(), target.clone());
+                        state.capacity.policy.migrations += 1;
+                        state.capacity.policy.record(
+                            "migrate",
+                            &net.id,
+                            &target,
+                            &format!("from {node}: draining under-used node"),
+                        );
+                        moves.push((net.id.clone(), target));
+                    }
+                    moves
+                };
+                for (network, target) in moves {
+                    let node_ref = self.clone();
+                    let from = node.clone();
+                    tokio::spawn(async move {
+                        node_ref.migrate_network(network, from, target).await;
+                    });
+                }
+            }
+            Action::Release { node, reason } => {
+                let ticket = {
+                    let state = self.state.read().await;
+                    state.capacity.policy.provisioned.get(&node).cloned()
+                };
+                let (Some(provider), Some(ticket)) = (provider, ticket) else {
+                    return;
+                };
+                let release_ticket = ticket.clone();
+                let result =
+                    tokio::task::spawn_blocking(move || provider.release(&release_ticket)).await;
+                let mut state = self.state.write().await;
+                match result {
+                    Ok(Ok(())) => {
+                        let policy = &mut state.capacity.policy;
+                        policy.provisioned.remove(&node);
+                        policy.draining.remove(&node);
+                        policy.released.insert(node.clone());
+                        policy.scale_in_releases += 1;
+                        policy.record(
+                            "scale_in",
+                            "",
+                            &node,
+                            &format!(
+                                "{reason}; released {} ticket {}",
+                                ticket.provider, ticket.ticket
+                            ),
+                        );
+                    }
+                    Ok(Err(error)) => state.capacity.policy.record("error", "", &node, &error),
+                    Err(error) => {
+                        state
+                            .capacity
+                            .policy
+                            .record("error", "", &node, &error.to_string())
+                    }
+                }
+            }
+        }
+    }
+
+    /// Move a single-target network from `from` to `to` with an exact
+    /// stop-copy-start handoff: the source stops the network and exports its
+    /// final state, the orchestrator holds that state as the network's
+    /// payload and pins the placement to `to`, and the next placement pass
+    /// loads it there and unloads the source. If the export fails the source
+    /// is told to resume.
+    pub async fn migrate_network(&self, network: String, from: String, to: String) {
+        let started = std::time::Instant::now();
+        let source = {
+            let state = self.state.read().await;
+            connect_addr_for_node(&state, &from).map(|peer_addr| LiveSnapshotSource {
+                network_id: network.clone(),
+                primary_node_id: Some(from.clone()),
+                peer_addr: Some(peer_addr),
+                local: false,
+            })
+        };
+        let snapshot = match source {
+            Some(source) => self.fetch_live_network_snapshot_with(&source, true).await,
+            None => None,
+        };
+        let Some(snapshot) = snapshot else {
+            let mut state = self.state.write().await;
+            state.capacity.policy.migrating.remove(&network);
+            state.capacity.policy.record(
+                "error",
+                &network,
+                &from,
+                "migration handoff export failed; resuming the network on its node",
+            );
+            enqueue_pending_command(
+                &mut state.pending_commands,
+                from.clone(),
+                NetworkCommand {
+                    r#type: proto::network_command::CommandType::Start as i32,
+                    network_id: network.clone(),
+                    ..Default::default()
+                },
+            );
+            return;
+        };
+        let bytes = snapshot.len();
+        {
+            let mut state = self.state.write().await;
+            state.network_snapshots.insert(network.clone(), snapshot);
+            // The orchestrator now holds the full state and can place it.
+            state.preload_only_networks.remove(&network);
+            state
+                .capacity
+                .placement_override
+                .insert(network.clone(), to.clone());
+            state
+                .capacity
+                .placed_at
+                .insert(network.clone(), std::time::Instant::now());
+            state.capacity.policy.record(
+                "handoff",
+                &network,
+                &to,
+                &format!(
+                    "{} byte final state from {} after {} ms",
+                    bytes,
+                    from,
+                    started.elapsed().as_millis()
+                ),
+            );
+        }
+        self.rebalance_networks().await;
+        self.confirm_handoff_landed(network, from, to, started)
+            .await;
+    }
+
+    /// Cut-over check after a handoff: the network must be reported running
+    /// on its new node within `NM_HANDOFF_LAND_TIMEOUT_S` (default 180 s).
+    /// Otherwise it is placed back on its old node from the state the
+    /// orchestrator holds, so a failed load never leaves it stopped.
+    async fn confirm_handoff_landed(
+        &self,
+        network: String,
+        from: String,
+        to: String,
+        started: std::time::Instant,
+    ) {
+        let deadline = handoff_land_timeout();
+        let waited = std::time::Instant::now();
+        loop {
+            // Until it lands (and for the residence time after), the network
+            // counts as just placed, so the policy does not move it again.
+            self.state
+                .write()
+                .await
+                .capacity
+                .placed_at
+                .insert(network.clone(), std::time::Instant::now());
+            {
+                let state = self.state.read().await;
+                let landed = state
+                    .nodes
+                    .get(&to)
+                    .is_some_and(|node| node.active_networks.iter().any(|id| id == &network));
+                if landed {
+                    drop(state);
+                    let mut state = self.state.write().await;
+                    // The old node keeps the paused copy until told; the
+                    // network now runs on its new node only.
+                    if from != to {
+                        enqueue_pending_command(
+                            &mut state.pending_commands,
+                            from.clone(),
+                            NetworkCommand {
+                                r#type: proto::network_command::CommandType::UnloadNetwork as i32,
+                                network_id: network.clone(),
+                                ..Default::default()
+                            },
+                        );
+                    }
+                    state.capacity.policy.record(
+                        "landed",
+                        &network,
+                        &to,
+                        &format!(
+                            "running on {} {} ms after the handoff began",
+                            to,
+                            started.elapsed().as_millis()
+                        ),
+                    );
+                    return;
+                }
+                if state.capacity.placement_override.get(&network) != Some(&to) {
+                    return;
+                }
+            }
+            if waited.elapsed() >= deadline {
+                break;
+            }
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+        {
+            let mut state = self.state.write().await;
+            state
+                .capacity
+                .placement_override
+                .insert(network.clone(), from.clone());
+            state.capacity.policy.migrating.remove(&network);
+            state.capacity.policy.record(
+                "error",
+                &network,
+                &to,
+                &format!(
+                    "not running on {} {} s after the handoff; placing it back on {} from the held state",
+                    to,
+                    deadline.as_secs(),
+                    from
+                ),
+            );
+        }
+        self.rebalance_networks().await;
+    }
+
+    /// Prometheus text endpoint for the capacity policy
+    /// (`NM_AUTOSCALE_METRICS_ADDR`).
+    async fn serve_capacity_metrics(
+        &self,
+        addr: String,
+        config: crate::autoscale::AutoscaleConfig,
+        provider: String,
+    ) {
+        let listener = match tokio::net::TcpListener::bind(&addr).await {
+            Ok(listener) => listener,
+            Err(error) => {
+                nm_err!(
+                    "[autoscale] metrics endpoint {} unavailable: {}",
+                    addr,
+                    error
+                );
+                return;
+            }
+        };
+        nm_log!("[autoscale] Prometheus metrics on http://{}/metrics", addr);
+        let config = Arc::new(config);
+        let provider = Arc::new(provider);
+        let node = self.clone();
+        let app = axum::Router::new().route(
+            "/metrics",
+            axum::routing::get(move || {
+                let node = node.clone();
+                let config = Arc::clone(&config);
+                let provider = Arc::clone(&provider);
+                async move {
+                    let state = node.state.read().await;
+                    let (nodes, networks) = Self::capacity_views(&state);
+                    let body = state
+                        .capacity
+                        .policy
+                        .prometheus(&config, &provider, &nodes, &networks);
+                    (
+                        [(
+                            axum::http::header::CONTENT_TYPE,
+                            "text/plain; version=0.0.4",
+                        )],
+                        body,
+                    )
+                }
+            }),
+        );
+        if let Err(error) = axum::serve(listener, app).await {
+            nm_err!("[autoscale] metrics endpoint stopped: {}", error);
+        }
+    }
+
     pub async fn rebalance_networks(&self) {
         let _guard = self.rebalance_gate.clone().lock_owned().await;
         self.rebalance_networks_locked().await;
@@ -10889,6 +12107,20 @@ impl DistributedNode {
         tokio::spawn(async move {
             let _guard = guard;
             node.rebalance_networks_locked().await;
+        });
+    }
+
+    /// Place again once the placement quorum's wait is over, in case no
+    /// further node joins to trigger it.
+    fn schedule_quorum_rebalance(&self, remaining: Duration) {
+        static SCHEDULED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if SCHEDULED.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            return;
+        }
+        let node = self.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(remaining + Duration::from_millis(100)).await;
+            node.rebalance_networks().await;
         });
     }
 
@@ -10921,6 +12153,16 @@ impl DistributedNode {
 
         let node_ids: Vec<String> = state.nodes.keys().cloned().collect();
         if node_ids.is_empty() {
+            return;
+        }
+        if let Some(remaining) = placement_quorum_wait(node_ids.len()) {
+            drop(state);
+            self.schedule_quorum_rebalance(remaining);
+            return;
+        }
+        if placement_frozen() {
+            // A measurement window: nothing is placed, moved or reloaded
+            // until the freeze file is removed (the next pass then runs).
             return;
         }
         let ipc_node_ids = std::env::var("NM_IPC_NODE_IDS")
@@ -10992,6 +12234,19 @@ impl DistributedNode {
                 .unwrap_or(1.0);
             node_capacities.push((node_id.clone(), cap));
         }
+        // Capacity policy (crate::autoscale): nodes being drained take no new
+        // work while another node can, and moved networks stay where the
+        // policy put them.
+        let draining_nodes = state.capacity.policy.draining.clone();
+        let placement_override = state.capacity.placement_override.clone();
+        let preload_only_networks = state.preload_only_networks.clone();
+        if !draining_nodes.is_empty()
+            && node_capacities
+                .iter()
+                .any(|(node_id, _)| !draining_nodes.contains(node_id))
+        {
+            node_capacities.retain(|(node_id, _)| !draining_nodes.contains(node_id));
+        }
         let node_capacity_map: HashMap<String, f32> = node_capacities.iter().cloned().collect();
         let mut network_affinity: HashMap<String, Vec<String>> = HashMap::new();
         for (node_id, status) in &state.nodes {
@@ -11007,6 +12262,10 @@ impl DistributedNode {
             .iter()
             .map(|(node_id, status)| (node_id.clone(), status.active_networks.len()))
             .collect();
+        // Networks each node will run after this pass, so a pass that places
+        // several networks spreads them instead of stacking every one on the
+        // node with the best score.
+        let mut projected_networks: HashMap<String, usize> = active_network_counts.clone();
 
         let existing_primary_nodes: HashMap<String, String> = state
             .network_registry
@@ -11194,7 +12453,13 @@ impl DistributedNode {
                 .get(net_id)
                 .cloned()
                 .unwrap_or_default();
-            let shard_across_nodes = should_shard_across_nodes(&deployment);
+            // A network the capacity policy moved runs whole on its new node,
+            // even if its configuration would allow sharding (the default
+            // when no deployment mode is set).
+            let moved_to = placement_override
+                .get(net_id)
+                .filter(|target| node_capacity_map.contains_key(*target));
+            let shard_across_nodes = should_shard_across_nodes(&deployment) && moved_to.is_none();
             let config_source = config_payload.unwrap_or_else(|| {
                 Arc::new(HeldNetworkPayload::new(net_status.config_json.clone()))
             });
@@ -11241,6 +12506,14 @@ impl DistributedNode {
                 } else {
                     node_capacities.clone()
                 }
+            } else if affinity_node_capacities.is_empty() {
+                single_target_loading_node(
+                    existing_primary_nodes.get(net_id).map(String::as_str),
+                    primary_assigned_at.get(net_id),
+                    &node_capacity_map,
+                    primary_now,
+                    primary_load_grace,
+                )
             } else {
                 affinity_node_capacities
             };
@@ -11250,6 +12523,20 @@ impl DistributedNode {
                 // snapshot stream framing, not by silently starving the
                 // network until a worker happens to advertise it.
                 target_node_capacities = node_capacities.clone();
+            }
+            if preload_only_networks.contains(net_id) {
+                // Only workers that preloaded the snapshot hold this
+                // network's state; any other would build an empty network
+                // from the bare configuration and silently replace it.
+                target_node_capacities
+                    .retain(|(node_id, _)| active_network_nodes.contains(node_id));
+                if target_node_capacities.is_empty() {
+                    nm_err!(
+                        "[warn] Not placing network {}: the orchestrator holds only its configuration and no worker reports a preloaded copy",
+                        net_id
+                    );
+                    continue;
+                }
             }
             let existing_affinity_nodes: HashSet<String> = network_affinity
                 .get(net_id)
@@ -11336,9 +12623,18 @@ impl DistributedNode {
                     && node_capacity_map.contains_key(&ipc_owner_id)
                 {
                     ipc_owner_id.clone()
+                } else if let Some(target) = placement_override
+                    .get(net_id)
+                    .filter(|target| node_capacity_map.contains_key(*target))
+                {
+                    target.clone()
                 } else if let Some(node_id) = choose_single_node_target(
                     net_id,
-                    &target_node_capacities,
+                    &balance_single_target_candidates(
+                        &target_node_capacities,
+                        &projected_networks,
+                        &existing_affinity_nodes,
+                    ),
                     &deployment,
                     &deployment_by_network,
                     &existing_primary_nodes,
@@ -11347,6 +12643,9 @@ impl DistributedNode {
                 } else {
                     continue;
                 };
+                if !existing_affinity_nodes.contains(&node_id) {
+                    *projected_networks.entry(node_id.clone()).or_default() += 1;
+                }
 
                 let layers: Vec<u32> = (0..total_layers).collect();
                 let expected_load_fingerprint = config_source.load_command_fingerprint(
@@ -11659,6 +12958,10 @@ impl DistributedNode {
             .retain(|net_id, (node_id, _)| new_primaries.get(net_id) == Some(node_id));
         for (net_id, primary) in new_primaries {
             if existing_primary_nodes.get(&net_id) != Some(&primary) {
+                state
+                    .capacity
+                    .placed_at
+                    .insert(net_id.clone(), assigned_now);
                 state
                     .primary_assigned_at
                     .insert(net_id, (primary, assigned_now));
@@ -12318,6 +13621,7 @@ impl DistributedNode {
                             last_config_fingerprint,
                             workspace_binding,
                             fpaa_link: FpaaLinkState::default(),
+                            capacity: NetworkCapacityStats::default(),
                         })),
                     );
                     if config_payload_valid {
@@ -12452,7 +13756,9 @@ impl DistributedNode {
             // away past PEER_STALE_AFTER the orchestrator fails its networks
             // over and rebalances. No final snapshot is written, so the
             // half-stepped state is never persisted.
-            if let Some((network_id, reason)) = reap_finished_workers(&mut workers).await {
+            let panicked = reap_finished_workers(&mut workers).await;
+            if !panicked.is_empty() && env_flag("NM_EXIT_ON_NETWORK_PANIC").unwrap_or(false) {
+                let (network_id, reason) = &panicked[0];
                 nm_err!(
                     "[fatal] Node {} network {} worker panicked ({}); exiting with status {} so \
                      the network fails over and a fresh node rejoins and is rebalanced",
@@ -12463,6 +13769,26 @@ impl DistributedNode {
                 );
                 crate::obs::flush_log();
                 std::process::exit(EXIT_WORKER_PANICKED);
+            }
+            if !panicked.is_empty() {
+                let mut state = self.state.write().await;
+                for (network_id, reason) in &panicked {
+                    // Unload this network only: its half-stepped state is
+                    // discarded, the orchestrator sees it vanish from this
+                    // node's heartbeat and places it again, and co-resident
+                    // networks keep stepping.
+                    state.networks.remove(network_id);
+                    state.sensory_ingress_mailboxes.remove(network_id);
+                    state.network_load_fingerprints.remove(network_id);
+                    state.provisional_networks.remove(network_id);
+                    nm_err!(
+                        "[error] Node {} network {} worker panicked ({}); unloaded that network \
+                         only, co-resident networks continue and the orchestrator places it again",
+                        node_id,
+                        network_id,
+                        reason
+                    );
+                }
             }
 
             let networks = {
@@ -12610,6 +13936,10 @@ impl DistributedNode {
         let mut pacer = crate::monitor::Pacer::new(format!("node {node_id} network {network_id}"));
         let depth_config = aarnn_depth_controller_config();
         let mut depth_controller = AarnnDepthController::default();
+        #[cfg(feature = "parallel")]
+        let network_pool = network_thread_pool(&network_id);
+        #[cfg(not(feature = "parallel"))]
+        let network_pool: Option<NoPool> = None;
         loop {
             if *shutdown.borrow() {
                 break;
@@ -12645,9 +13975,12 @@ impl DistributedNode {
                     resume_after_resources(&mut net, &reason);
                 }
             }
-            let current = {
+            let (current, depth_hold) = {
                 let state = self.state.read().await;
-                state.networks.get(&network_id).cloned()
+                (
+                    state.networks.get(&network_id).cloned(),
+                    state.aarnn_depth_held(&network_id),
+                )
             };
             if current
                 .as_ref()
@@ -12777,6 +14110,13 @@ impl DistributedNode {
                 }
             }
 
+            if fault_panic_due(&net.id, net.runner.t) {
+                panic!(
+                    "fault injection: NM_FAULT_PANIC_AT reached step {} of network {}",
+                    net.runner.t, net.id
+                );
+            }
+
             // The depth controller measures the step's own work, not the
             // waits for the Runner lock above.
             let compute_start = std::time::Instant::now();
@@ -12829,14 +14169,21 @@ impl DistributedNode {
                 }
             }
 
-            let external_sensory = net.external_sensory_spikes.take();
+            let external_sensory = net.external_sensory_spikes.take().or_else(|| {
+                probe_stimulus_frame(&net.id, net.runner.t, net.runner.net.num_sensory_neurons)
+            });
+            let input_digest = external_sensory.as_deref().map_or(0, |frame| {
+                spike_digest(0, frame.iter().copied().enumerate()) | 1
+            });
             #[cfg(feature = "replicated_durability")]
-            let (_out, durable_batches) = match net.step_and_commit_durable_with_outbox(
-                external_sensory.as_deref(),
-                previous_channel_state.clone(),
-                &live_outbox_peers,
-                consumed_sensory_identity.as_ref(),
-            ) {
+            let (_out, durable_batches) = match in_network_pool(network_pool.as_ref(), || {
+                net.step_and_commit_durable_with_outbox(
+                    external_sensory.as_deref(),
+                    previous_channel_state.clone(),
+                    &live_outbox_peers,
+                    consumed_sensory_identity.as_ref(),
+                )
+            }) {
                 Ok(result) => result,
                 Err(error) => {
                     nm_err!(
@@ -12849,7 +14196,9 @@ impl DistributedNode {
             };
             #[cfg(not(feature = "replicated_durability"))]
             #[cfg(feature = "superdense_executor")]
-            let out = match net.step_with_superdense(external_sensory.as_deref()) {
+            let out = match in_network_pool(network_pool.as_ref(), || {
+                net.step_with_superdense(external_sensory.as_deref())
+            }) {
                 Ok(out) => out,
                 Err(error) => {
                     restore_channel_state(&mut net, previous_channel_state.clone());
@@ -12869,11 +14218,9 @@ impl DistributedNode {
                 if net.runner.neuromod_trace_label.is_none() {
                     net.runner.neuromod_trace_label = Some(net.id.clone());
                 }
-                if let Some(ref sensory) = external_sensory {
-                    net.runner.step(Some(sensory.as_slice()))
-                } else {
-                    net.runner.step(None)
-                }
+                in_network_pool(network_pool.as_ref(), || {
+                    net.runner.step(external_sensory.as_deref())
+                })
             };
 
             // Complete admission only after the biological state transition
@@ -12925,6 +14272,26 @@ impl DistributedNode {
             let (sensory_frame, output_frame) =
                 DisplayActivityHistory::runner_step_frames(&net.runner);
             net.display_activity.record(sensory_frame, output_frame);
+            let mut digest = runner_step_digest(&net.runner);
+            digest.input_digest = input_digest;
+            {
+                let stats = &mut net.capacity;
+                if stats
+                    .step_digests
+                    .front()
+                    .is_some_and(|previous| previous.step.checked_add(1) != Some(digest.step))
+                {
+                    stats.step_digests.clear();
+                }
+                stats.step_digests.push_front(digest);
+                stats.step_digests.truncate(DISPLAY_ACTIVITY_HISTORY_STEPS);
+                stats.compute_ms_total += f64::from(compute_ms);
+                stats.compute_ewma_ms = if stats.compute_ewma_ms == 0.0 {
+                    compute_ms
+                } else {
+                    0.9 * stats.compute_ewma_ms + 0.1 * compute_ms
+                };
+            }
             net.publish_activity();
 
             if let (Some(identity), Some(sensory)) = (
@@ -12982,20 +14349,43 @@ impl DistributedNode {
                 net.desired_aarnn_depth as usize,
                 std::time::Instant::now(),
             ) {
-                nm_log!(
-                    "[info] Node {} auto-adjusting AARNN depth {} to {} for network {} (step compute {:.1} ms average, target {:.1} ms)",
-                    node_id,
-                    if depth < net.runner.net.aarnn_layer_depth {
-                        "down"
-                    } else {
-                        "up"
-                    },
-                    depth,
-                    net.id,
-                    compute_ewma_ms,
-                    depth_config.target_ms
-                );
-                net.runner.net.aarnn_layer_depth = depth;
+                let lowering = depth < net.runner.net.aarnn_layer_depth;
+                if lowering && depth_hold {
+                    // The orchestrator's capacity policy is adding compute
+                    // (another node, the FPAA pool); biology is lowered only
+                    // once it has none left (see crate::autoscale).
+                    net.capacity.depth_holds += 1;
+                    let log_due = net
+                        .capacity
+                        .last_hold_log
+                        .is_none_or(|at| at.elapsed() >= Duration::from_secs(30));
+                    if log_due {
+                        net.capacity.last_hold_log = Some(std::time::Instant::now());
+                        nm_log!(
+                            "[autoscale] Node {} holding AARNN depth {} for network {} (step compute {:.1} ms average, target {:.1} ms): the orchestrator is adding compute first ({} hold(s) so far)",
+                            node_id,
+                            net.runner.net.aarnn_layer_depth,
+                            net.id,
+                            compute_ewma_ms,
+                            depth_config.target_ms,
+                            net.capacity.depth_holds
+                        );
+                    }
+                } else {
+                    nm_log!(
+                        "[info] Node {} auto-adjusting AARNN depth {} to {} for network {} (step compute {:.1} ms average, target {:.1} ms)",
+                        node_id,
+                        if lowering { "down" } else { "up" },
+                        depth,
+                        net.id,
+                        compute_ewma_ms,
+                        depth_config.target_ms
+                    );
+                    if lowering {
+                        net.capacity.depth_reductions += 1;
+                    }
+                    net.runner.net.aarnn_layer_depth = depth;
+                }
             }
 
             drop(net);
@@ -13189,6 +14579,7 @@ impl DistributedNeuromorphic for DistributedNode {
             active_networks,
             stable_executors: stable_executors.clone(),
             stable_executor_capabilities: stable_executor_capabilities.clone(),
+            ..Default::default()
         };
 
         state.nodes.insert(node_id.clone(), node_status);
@@ -13436,9 +14827,70 @@ impl DistributedNeuromorphic for DistributedNode {
 
             let reported_network_ids: HashSet<String> =
                 req.network_resources.keys().cloned().collect();
+            // A network this worker ran and still owns layers of, but no
+            // longer reports, was lost there (for example its worker
+            // panicked and the node unloaded it): place it again.
+            if let Some(node) = state.nodes.get(&req.node_id) {
+                let vanished = node
+                    .active_networks
+                    .iter()
+                    .filter(|net_id| !reported_network_ids.contains(*net_id))
+                    .filter(|net_id| {
+                        state
+                            .network_registry
+                            .get(*net_id)
+                            .and_then(|status| status.distribution.get(&req.node_id))
+                            .is_some_and(|range| !range.layers.is_empty())
+                    })
+                    .cloned()
+                    .collect::<Vec<_>>();
+                for net_id in vanished {
+                    nm_err!(
+                        "[warn] Node {} no longer reports assigned network {}; placing it again",
+                        req.node_id,
+                        net_id
+                    );
+                    needs_rebalance = true;
+                }
+            }
+            // A copy of a whole-network placement (one node, no backup
+            // layers) running on another node is left over: the network was
+            // placed again while this node was still loading it, or it moved
+            // away. Once the assigned node runs it, unload the copy here, so
+            // a network never steps twice.
+            for net_id in leftover_network_copies(&state, &req.node_id, &reported_network_ids) {
+                let queue = state
+                    .pending_commands
+                    .entry(req.node_id.clone())
+                    .or_default();
+                let unload = proto::network_command::CommandType::UnloadNetwork as i32;
+                let load = proto::network_command::CommandType::LoadNetwork as i32;
+                queue.retain(|pending| !(pending.network_id == net_id && pending.r#type == load));
+                if queue
+                    .iter()
+                    .any(|pending| pending.network_id == net_id && pending.r#type == unload)
+                {
+                    continue;
+                }
+                nm_err!(
+                    "[warn] Node {} runs a copy of network {} that is placed elsewhere; unloading the copy",
+                    req.node_id,
+                    net_id
+                );
+                enqueue_pending_command(
+                    &mut state.pending_commands,
+                    req.node_id.clone(),
+                    NetworkCommand {
+                        r#type: unload,
+                        network_id: net_id,
+                        ..Default::default()
+                    },
+                );
+            }
             if let Some(node) = state.nodes.get_mut(&req.node_id) {
                 node.resources = req.resources;
                 node.active_networks = req.network_resources.keys().cloned().collect();
+                node.network_resources = req.network_resources.clone();
                 node.stable_executors = stable_executors;
                 node.stable_executor_capabilities = stable_executor_capabilities;
 
@@ -13626,11 +15078,21 @@ impl DistributedNeuromorphic for DistributedNode {
             .ok()
             .and_then(|handler| handler.clone());
         let registration_node_id = req.node_id.clone();
+        let aarnn_depth_hold_networks = state.capacity.policy.hold.iter().cloned().collect();
+        let aarnn_depth_hold_all = state.capacity.hold_all;
+        let aarnn_depth_permit_networks = if aarnn_depth_hold_all {
+            state.capacity.policy.permitted.iter().cloned().collect()
+        } else {
+            Vec::new()
+        };
         let response = Ok(Response::new(HeartbeatResponse {
             acknowledged: true,
             commands,
             peers: peer_map,
             network_peers,
+            aarnn_depth_hold_networks,
+            aarnn_depth_hold_all,
+            aarnn_depth_permit_networks,
         }));
         drop(state);
         if let Some(handler) = registration_handler {
@@ -14243,9 +15705,18 @@ impl DistributedNeuromorphic for DistributedNode {
                 state.last_deployment_transition.get(&status.network_id),
             );
         }
+        let autoscale_config = crate::autoscale::AutoscaleConfig::from_env();
+        let autoscale = autoscale_config.enabled.then(|| {
+            let provider = std::env::var("NM_AUTOSCALE_PROVIDER")
+                .ok()
+                .filter(|value| !value.trim().is_empty())
+                .unwrap_or_else(|| "none".to_owned());
+            Self::autoscale_status(&state, &autoscale_config, &provider)
+        });
         Ok(Response::new(StatusResponse {
             nodes: state.nodes.values().cloned().collect(),
             networks,
+            autoscale,
         }))
     }
 
@@ -14420,6 +15891,23 @@ impl DistributedNeuromorphic for DistributedNode {
             return Err(Status::not_found("network not hosted on this node"));
         };
         let local_node_id = self.state.read().await.node_id.clone();
+        if req.pause_for_handoff {
+            // Migration handoff: stop here first, so the export is the
+            // network's final state on this node and the new owner resumes
+            // from exactly that step (no lost or repeated steps).
+            let mut net = net_arc.write().await;
+            if net.playing {
+                net.playing = false;
+                lock_external_sensory_ingress(&net.external_sensory_ingress)
+                    .sync_network_metadata(&net);
+            }
+            nm_log!(
+                "[autoscale] Network {} paused at step {} on node {} for a migration handoff",
+                net.id,
+                net.runner.t,
+                local_node_id
+            );
+        }
 
         let (
             snapshot_json,
@@ -14835,6 +16323,7 @@ impl DistributedNeuromorphic for DistributedNode {
                     NetworkSnapshotRequest {
                         network_id: network_id_for_task.clone(),
                         cut_epoch,
+                        ..Default::default()
                     },
                     &sender_node_id,
                 )
@@ -15111,6 +16600,230 @@ mod tests {
     use std::collections::BTreeMap;
 
     const GIB: u64 = 1 << 30;
+
+    /// New single-target placements are spread: each network already
+    /// projected onto a node divides that node's score, so equal nodes take
+    /// turns instead of one node taking every network (the old harness put
+    /// all three networks on sm01).
+    #[test]
+    fn new_single_target_networks_are_spread_over_equal_nodes() {
+        let candidates = vec![("a".to_string(), 10.0f32), ("b".to_string(), 10.0f32)];
+        let mut projected = HashMap::new();
+        projected.insert("a".to_string(), 2usize);
+        let balanced = balance_single_target_candidates(&candidates, &projected, &HashSet::new());
+        assert!((balanced[0].1 - 10.0 / 3.0).abs() < 1e-5);
+        assert!((balanced[1].1 - 10.0).abs() < 1e-5);
+
+        // A network that already runs somewhere keeps the raw scores, so
+        // affinity, not spreading, decides and it does not move.
+        let affinity: HashSet<String> = std::iter::once("a".to_string()).collect();
+        assert_eq!(
+            balance_single_target_candidates(&candidates, &projected, &affinity),
+            candidates
+        );
+    }
+
+    /// A network pool runs the step on its own threads; without one the step
+    /// runs where it is called.
+    #[cfg(feature = "parallel")]
+    #[test]
+    fn network_pool_runs_the_step_on_its_own_threads() {
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(2)
+            .thread_name(|index| format!("nm-test-{index}"))
+            .build()
+            .unwrap();
+        let inside = in_network_pool(Some(&pool), || {
+            (
+                rayon::current_num_threads(),
+                std::thread::current().name().map(str::to_owned),
+            )
+        });
+        assert_eq!(inside.0, 2);
+        assert!(inside.1.unwrap_or_default().starts_with("nm-test-"));
+        let caller = std::thread::current().id();
+        assert_eq!(
+            in_network_pool(None, || std::thread::current().id()),
+            caller
+        );
+    }
+
+    #[test]
+    fn network_thread_count_takes_a_default_and_per_network_entries() {
+        assert_eq!(network_thread_count("", "a"), None);
+        assert_eq!(network_thread_count("4", "a"), Some(4));
+        assert_eq!(network_thread_count("a=1,4", "a"), Some(1));
+        assert_eq!(network_thread_count("a=1,4", "b"), Some(4));
+        assert_eq!(network_thread_count("a=1", "b"), None);
+        assert_eq!(network_thread_count("a=0,3", "a"), None);
+    }
+
+    /// The policy's load signal is the mean step compute between ticks; a
+    /// counter that goes back (reload) restarts the window.
+    #[test]
+    fn compute_window_is_the_mean_between_ticks() {
+        let mut window = ComputeWindow::default();
+        window.update(100, 1_000.0);
+        assert_eq!(window.mean_ms, None);
+        window.update(200, 3_000.0);
+        assert_eq!(window.mean_ms, Some(20.0));
+        // No new step: the last mean stands.
+        window.update(200, 3_000.0);
+        assert_eq!(window.mean_ms, Some(20.0));
+        window.update(10, 50.0);
+        assert_eq!(window.mean_ms, None);
+        window.update(60, 550.0);
+        assert_eq!(window.mean_ms, Some(10.0));
+    }
+
+    /// Placement waits for the quorum only while it is short and the wait
+    /// has not run out; the default quorum of one never waits.
+    #[test]
+    fn placement_quorum_waits_only_while_short_and_in_time() {
+        let wait = Duration::from_secs(60);
+        assert_eq!(
+            quorum_wait_remaining(1, 4, wait, Duration::from_secs(10)),
+            Some(Duration::from_secs(50))
+        );
+        assert_eq!(quorum_wait_remaining(4, 4, wait, Duration::ZERO), None);
+        assert_eq!(
+            quorum_wait_remaining(1, 4, wait, Duration::from_secs(61)),
+            None
+        );
+        assert_eq!(quorum_wait_remaining(1, 1, wait, Duration::ZERO), None);
+    }
+
+    /// The orchestrator's depth hold binds only the listed networks and
+    /// lapses after the TTL, so a dead orchestrator cannot pin depth.
+    #[test]
+    fn depth_hold_binds_listed_networks_until_it_lapses() {
+        assert!(!depth_hold_active(None, "a", false));
+        let listed = DepthHold {
+            networks: std::iter::once("a".to_string()).collect(),
+            all: false,
+            permitted: HashSet::new(),
+            at: std::time::Instant::now(),
+        };
+        assert!(depth_hold_active(Some(&listed), "a", false));
+        assert!(!depth_hold_active(Some(&listed), "b", false));
+        if let Some(at) =
+            std::time::Instant::now().checked_sub(AARNN_DEPTH_HOLD_TTL + Duration::from_secs(1))
+        {
+            let lapsed = DepthHold { at, ..listed };
+            assert!(!depth_hold_active(Some(&lapsed), "a", false));
+            // A lapsed lease falls back to the worker's default.
+            assert!(depth_hold_active(Some(&lapsed), "a", true));
+        }
+    }
+
+    /// With the policy acting, every network is held from the first step
+    /// (worker default) and after each heartbeat (hold all), except the
+    /// networks the policy permitted.
+    #[test]
+    fn policy_holds_every_network_unless_permitted() {
+        assert!(depth_hold_active(None, "any", true));
+        let all = DepthHold {
+            networks: HashSet::new(),
+            all: true,
+            permitted: std::iter::once("p".to_string()).collect(),
+            at: std::time::Instant::now(),
+        };
+        assert!(depth_hold_active(Some(&all), "any", false));
+        assert!(!depth_hold_active(Some(&all), "p", true));
+    }
+
+    #[tokio::test]
+    async fn a_copy_is_left_over_only_once_the_assigned_node_runs_it() {
+        let node = DistributedNode::new("orch".to_string(), true);
+        let mut state = node.state.write().await;
+        let mut status = NetworkStatus {
+            network_id: "n".to_string(),
+            num_layers: 1,
+            ..Default::default()
+        };
+        status.distribution.insert(
+            "a".to_string(),
+            LayerRange {
+                layers: vec![0],
+                layer_neuron_counts: HashMap::new(),
+                backup_layers: Vec::new(),
+            },
+        );
+        state.network_registry.insert("n".to_string(), status);
+        state.nodes.insert(
+            "a".to_string(),
+            NodeStatus {
+                node_id: "a".to_string(),
+                ..Default::default()
+            },
+        );
+        let reported: HashSet<String> = std::iter::once("n".to_string()).collect();
+        // The assigned node does not run it yet: keep the copy on b.
+        assert!(leftover_network_copies(&state, "b", &reported).is_empty());
+        state.nodes.get_mut("a").unwrap().active_networks = vec!["n".to_string()];
+        assert_eq!(leftover_network_copies(&state, "b", &reported), vec!["n"]);
+        // The assigned node itself never unloads it.
+        assert!(leftover_network_copies(&state, "a", &reported).is_empty());
+    }
+
+    #[test]
+    fn a_handoff_gets_a_longer_snapshot_deadline() {
+        assert_eq!(snapshot_open_timeout(false), Duration::from_secs(2));
+        assert!(snapshot_open_timeout(true) >= Duration::from_secs(30));
+    }
+
+    #[test]
+    fn placement_freezes_while_the_freeze_file_exists() {
+        let path = std::env::temp_dir().join(format!("nm-freeze-test-{}", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        assert!(!placement_frozen_by(None));
+        assert!(!placement_frozen_by(Some(std::ffi::OsStr::new(""))));
+        assert!(!placement_frozen_by(Some(path.as_os_str())));
+        std::fs::write(&path, b"").unwrap();
+        assert!(placement_frozen_by(Some(path.as_os_str())));
+        std::fs::remove_file(&path).unwrap();
+        assert!(!placement_frozen_by(Some(path.as_os_str())));
+    }
+
+    /// The probe stimulus is a pure function of (seed, step, index): the
+    /// same every run, different per step and per seed, near the rate.
+    #[test]
+    fn probe_stimulus_is_deterministic_per_step() {
+        let a = probe_stimulus_bits(7, 200, 41, 4096);
+        assert_eq!(a, probe_stimulus_bits(7, 200, 41, 4096));
+        assert_ne!(a, probe_stimulus_bits(7, 200, 42, 4096));
+        assert_ne!(a, probe_stimulus_bits(8, 200, 41, 4096));
+        let rate = a.iter().filter(|&&bit| bit != 0).count() as f64 / a.len() as f64;
+        assert!((rate - 0.2).abs() < 0.03, "{rate}");
+        assert!(
+            probe_stimulus_bits(7, 0, 41, 64)
+                .iter()
+                .all(|&bit| bit == 0)
+        );
+    }
+
+    /// The spike digest depends on which neurons spiked and with what sign,
+    /// not on the silent ones.
+    #[test]
+    fn spike_digest_tracks_active_neurons_only() {
+        let base = spike_digest(0, [0i8, 1, 0, -1].into_iter().enumerate());
+        assert_eq!(
+            base,
+            spike_digest(0, [0i8, 1, 0, -1, 0, 0].into_iter().enumerate())
+        );
+        assert_ne!(
+            base,
+            spike_digest(0, [1i8, 0, 0, -1].into_iter().enumerate())
+        );
+        assert_ne!(
+            base,
+            spike_digest(0, [0i8, 1, 0, 1].into_iter().enumerate())
+        );
+        assert_ne!(
+            base,
+            spike_digest(1, [0i8, 1, 0, -1].into_iter().enumerate())
+        );
+    }
 
     /// A 12 GiB pod on a 128 GiB host is OOM-killed at 12 GiB: placement,
     /// pressure and capacity must see the budget, not the host.
@@ -15499,6 +17212,159 @@ mod tests {
         );
     }
 
+    /// A single-target network still being built keeps its node for the load
+    /// grace, and is free to go anywhere once the grace passes or the node
+    /// leaves.
+    #[test]
+    fn a_loading_single_target_network_keeps_its_node() {
+        let now = std::time::Instant::now();
+        let grace = Duration::from_secs(600);
+        let nodes: HashMap<String, f32> = [("w1".to_string(), 1.0), ("w2".to_string(), 2.0)].into();
+        let recent = ("w1".to_string(), now - Duration::from_secs(300));
+        assert_eq!(
+            single_target_loading_node(Some("w1"), Some(&recent), &nodes, now, grace),
+            vec![("w1".to_string(), 1.0)]
+        );
+        let old = ("w1".to_string(), now - Duration::from_secs(700));
+        assert!(single_target_loading_node(Some("w1"), Some(&old), &nodes, now, grace).is_empty());
+        let gone: HashMap<String, f32> = [("w2".to_string(), 2.0)].into();
+        assert!(
+            single_target_loading_node(Some("w1"), Some(&recent), &gone, now, grace).is_empty()
+        );
+        assert!(single_target_loading_node(None, None, &nodes, now, grace).is_empty());
+    }
+
+    /// A deployment written into a held snapshot (as the orchestrator does
+    /// for one its startup spec sets) is the one placement reads back, and
+    /// eight such single-target networks placed in one pass spread evenly
+    /// over two equal nodes.
+    #[tokio::test]
+    async fn a_spec_deployment_in_the_snapshot_places_networks_whole_and_spread() {
+        let (_, snapshot_json) =
+            fresh_single_neuron_snapshot(1, NeuronModel::Aarnn, Learning::Aarnn)
+                .expect("fresh snapshot");
+        let individual = DeploymentConfig {
+            modes: vec![crate::deployment::ExecutionMode::Individual],
+            ..DeploymentConfig::default()
+        };
+        let patched =
+            payload_with_updated_deployment(&snapshot_json, &individual).expect("patched");
+        let read = network_deployment_from_payload(&patched).expect("deployment");
+        assert!(!should_shard_across_nodes(&read));
+
+        let node = DistributedNode::new("orch".to_string(), true);
+        {
+            let mut state = node.state.write().await;
+            for node_id in ["node-a", "node-b"] {
+                state.nodes.insert(
+                    node_id.to_string(),
+                    NodeStatus {
+                        node_id: node_id.to_string(),
+                        address: format!("{node_id}:50051"),
+                        resources: Some(Resources::default()),
+                        ..Default::default()
+                    },
+                );
+            }
+            for index in 0..8 {
+                let net_id = format!("net-{index}");
+                state.network_registry.insert(
+                    net_id.clone(),
+                    NetworkStatus {
+                        network_id: net_id.clone(),
+                        num_layers: 1,
+                        ..Default::default()
+                    },
+                );
+                state.network_snapshots.insert(net_id, patched.clone());
+            }
+        }
+        node.rebalance_networks().await;
+        let state = node.state.read().await;
+        let mut per_node: HashMap<String, usize> = HashMap::new();
+        for status in state.network_registry.values() {
+            assert_eq!(
+                status.distribution.len(),
+                1,
+                "{} placed whole",
+                status.network_id
+            );
+            for node_id in status.distribution.keys() {
+                *per_node.entry(node_id.clone()).or_default() += 1;
+            }
+        }
+        assert_eq!(per_node.get("node-a"), Some(&4));
+        assert_eq!(per_node.get("node-b"), Some(&4));
+    }
+
+    /// A network the policy moved is loaded whole on its new node, also
+    /// when its configuration sets no deployment mode (which otherwise means
+    /// "may shard", where the published assignment kept it on the old node).
+    #[tokio::test]
+    async fn a_moved_network_is_loaded_on_its_new_node() {
+        let node = DistributedNode::new("orch".to_string(), true);
+        let (_, snapshot_json) =
+            fresh_single_neuron_snapshot(1, NeuronModel::Aarnn, Learning::Aarnn)
+                .expect("fresh snapshot");
+        {
+            let mut state = node.state.write().await;
+            for node_id in ["node-a", "node-b"] {
+                state.nodes.insert(
+                    node_id.to_string(),
+                    NodeStatus {
+                        node_id: node_id.to_string(),
+                        address: format!("{node_id}:50051"),
+                        resources: Some(Resources::default()),
+                        active_networks: if node_id == "node-a" {
+                            vec!["moved".to_string()]
+                        } else {
+                            Vec::new()
+                        },
+                        ..Default::default()
+                    },
+                );
+            }
+            let mut status = NetworkStatus {
+                network_id: "moved".to_string(),
+                num_layers: 1,
+                ..Default::default()
+            };
+            status.distribution.insert(
+                "node-a".to_string(),
+                LayerRange {
+                    layers: vec![0],
+                    layer_neuron_counts: HashMap::new(),
+                    backup_layers: Vec::new(),
+                },
+            );
+            state.network_registry.insert("moved".to_string(), status);
+            state
+                .network_snapshots
+                .insert("moved".to_string(), snapshot_json.clone());
+            state
+                .capacity
+                .placement_override
+                .insert("moved".to_string(), "node-b".to_string());
+        }
+        node.rebalance_networks().await;
+        let state = node.state.read().await;
+        let distribution = &state.network_registry["moved"].distribution;
+        assert_eq!(
+            distribution.keys().cloned().collect::<Vec<_>>(),
+            vec!["node-b".to_string()]
+        );
+        assert!(
+            state
+                .pending_commands
+                .get("node-b")
+                .into_iter()
+                .flatten()
+                .any(|command| command.network_id == "moved"
+                    && command.r#type == proto::network_command::CommandType::LoadNetwork as i32),
+            "the new node is told to load the network"
+        );
+    }
+
     #[tokio::test]
     async fn placement_shares_the_held_checkpoint_and_fingerprints_it_as_workers_do() {
         let node = DistributedNode::new("orch".to_string(), true);
@@ -15699,6 +17565,7 @@ mod tests {
                     layer_neuron_counts: HashMap::from([(0, 2)]),
                     avg_step_time_ms: 1.0,
                     load_fingerprint: 0,
+                    ..Default::default()
                 },
             )]),
             load_payload_fetch: false,
@@ -15731,6 +17598,7 @@ mod tests {
                     layer_neuron_counts: HashMap::from([(0, 70), (1, 70), (2, 75)]),
                     avg_step_time_ms: 2.0,
                     load_fingerprint: 0,
+                    ..Default::default()
                 },
             )]),
             stable_executors: Vec::new(),
@@ -15980,6 +17848,7 @@ mod tests {
                             layer_neuron_counts: HashMap::from([(0, 1)]),
                             avg_step_time_ms: 1.0,
                             load_fingerprint,
+                            ..Default::default()
                         },
                     )])
                 })
@@ -16087,6 +17956,7 @@ mod tests {
                             layer_neuron_counts: HashMap::from([(0, 1)]),
                             avg_step_time_ms: 1.0,
                             load_fingerprint,
+                            ..Default::default()
                         },
                     )])
                 })
@@ -16281,6 +18151,7 @@ mod tests {
                     layer_neuron_counts: HashMap::from([(0, 2)]),
                     avg_step_time_ms: 1.0,
                     load_fingerprint: 0,
+                    ..Default::default()
                 },
             )]),
             stable_executors: vec![stable_registration_wire("alpha", vec![1, 2])],
@@ -16325,6 +18196,7 @@ mod tests {
                     layer_neuron_counts: HashMap::from([(0, 2)]),
                     avg_step_time_ms: 1.0,
                     load_fingerprint: 0,
+                    ..Default::default()
                 },
             )]),
             stable_executors: vec![stable_registration_wire("alpha", vec![1, 2])],
@@ -16384,6 +18256,7 @@ mod tests {
                     layer_neuron_counts: HashMap::from([(0, 2)]),
                     avg_step_time_ms: 1.0,
                     load_fingerprint: 0,
+                    ..Default::default()
                 },
             )]),
             stable_executors: vec![stable_registration_wire("alpha", vec![1, 2])],
@@ -16417,6 +18290,7 @@ mod tests {
                     layer_neuron_counts: HashMap::from([(0, 2)]),
                     avg_step_time_ms: 1.0,
                     load_fingerprint: 0,
+                    ..Default::default()
                 },
             )]),
             stable_executors: vec![stable_registration_wire("alpha", vec![1, 2])],
@@ -16547,6 +18421,7 @@ mod tests {
                     layer_neuron_counts: HashMap::from([(0, 2)]),
                     avg_step_time_ms: 1.0,
                     load_fingerprint: 0,
+                    ..Default::default()
                 },
             )]),
             stable_executors: Vec::new(),
@@ -16598,6 +18473,7 @@ mod tests {
                     layer_neuron_counts: HashMap::from([(0, 2)]),
                     avg_step_time_ms: 1.0,
                     load_fingerprint: 0,
+                    ..Default::default()
                 },
             )]),
             stable_executors: vec![first],
@@ -16617,6 +18493,7 @@ mod tests {
                     layer_neuron_counts: HashMap::from([(0, 2)]),
                     avg_step_time_ms: 1.0,
                     load_fingerprint: 0,
+                    ..Default::default()
                 },
             )]),
             stable_executors: Vec::new(),
@@ -16663,6 +18540,7 @@ mod tests {
                     layer_neuron_counts: HashMap::from([(0, 2)]),
                     avg_step_time_ms: 1.0,
                     load_fingerprint: 0,
+                    ..Default::default()
                 },
             )]),
             stable_executors: vec![second],
@@ -16701,6 +18579,7 @@ mod tests {
                     layer_neuron_counts: HashMap::from([(0, 2)]),
                     avg_step_time_ms: 1.0,
                     load_fingerprint: 0,
+                    ..Default::default()
                 },
             )]),
             stable_executors: Vec::new(),
@@ -16739,6 +18618,7 @@ mod tests {
                 layer_neuron_counts: HashMap::from([(0, 2)]),
                 avg_step_time_ms: 1.0,
                 load_fingerprint: 0,
+                ..Default::default()
             },
         )]);
         let first = JoinRequest {
@@ -16797,6 +18677,7 @@ mod tests {
                     layer_neuron_counts: HashMap::from([(0, 2)]),
                     avg_step_time_ms: 1.0,
                     load_fingerprint: 0,
+                    ..Default::default()
                 },
             )])
         };
@@ -16860,6 +18741,7 @@ mod tests {
                 layer_neuron_counts: HashMap::from([(0, 2)]),
                 avg_step_time_ms: 1.0,
                 load_fingerprint: 0,
+                ..Default::default()
             },
         )]);
         node.join(Request::new(JoinRequest {
@@ -16929,6 +18811,7 @@ mod tests {
                     layer_neuron_counts: HashMap::from([(0, 2)]),
                     avg_step_time_ms: 1.0,
                     load_fingerprint: 0,
+                    ..Default::default()
                 },
             )]),
             stable_executors: vec![update],
@@ -17666,6 +19549,7 @@ mod tests {
             last_config_fingerprint: None,
             workspace_binding: None,
             fpaa_link: FpaaLinkState::default(),
+            capacity: NetworkCapacityStats::default(),
         };
         let before = network
             .runner
@@ -17758,6 +19642,7 @@ mod tests {
             last_config_fingerprint: None,
             workspace_binding: None,
             fpaa_link: FpaaLinkState::default(),
+            capacity: NetworkCapacityStats::default(),
         };
         let (snapshot, _, step, _) = local_shard_snapshot(&net).expect("authoritative snapshot");
         assert_eq!(step, 0);
@@ -18387,6 +20272,7 @@ mod tests {
                 node.get_network_snapshot(Request::new(NetworkSnapshotRequest {
                     network_id: "alpha".to_owned(),
                     cut_epoch: 0,
+                    ..Default::default()
                 }))
                 .await
             }
@@ -18703,6 +20589,7 @@ mod tests {
                             .unwrap_or_default(),
                         stable_executors: Vec::new(),
                         stable_executor_capabilities: Vec::new(),
+                        ..Default::default()
                     },
                 );
             }
@@ -18765,6 +20652,7 @@ mod tests {
                         active_networks,
                         stable_executors: Vec::new(),
                         stable_executor_capabilities: Vec::new(),
+                        ..Default::default()
                     },
                 );
             }
@@ -18827,6 +20715,7 @@ mod tests {
                         active_networks,
                         stable_executors: Vec::new(),
                         stable_executor_capabilities: Vec::new(),
+                        ..Default::default()
                     },
                 );
             }
@@ -21674,6 +23563,7 @@ mod tests {
             last_config_fingerprint: None,
             workspace_binding: None,
             fpaa_link: FpaaLinkState::default(),
+            capacity: NetworkCapacityStats::default(),
         };
         let node = DistributedNode::new("node-b".to_owned(), false);
         {
@@ -21995,16 +23885,16 @@ mod worker_supervision_tests {
         let reaped = reap_finished_workers(&mut workers).await;
         assert_eq!(
             reaped,
-            Some((
+            vec![(
                 "panicked".to_owned(),
                 "index out of bounds: the len is 3 but the index is 3".to_owned()
-            ))
+            )]
         );
         // The normally finished worker is taken out so the supervisor starts
         // it again; the running one is untouched.
         assert!(!workers.contains_key("done"));
         assert!(workers.contains_key("running"));
-        assert_eq!(reap_finished_workers(&mut workers).await, None);
+        assert!(reap_finished_workers(&mut workers).await.is_empty());
         workers.remove("running").unwrap().worker.abort();
     }
 }

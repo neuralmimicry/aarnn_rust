@@ -33,6 +33,9 @@ pub mod aer_transport;
 pub mod auth_store;
 /// Single-writer authoritative shard boundary for durable causal execution.
 pub mod authoritative_shard;
+/// Orchestrator capacity policy: more nodes and FPAA offload before any
+/// automatic AARNN depth reduction.
+pub mod autoscale;
 /// Whole-brain transfer session composing stable executor sources, durable
 /// destination reconstruction, group fencing and placement publication.
 pub mod brain_migration_session;
