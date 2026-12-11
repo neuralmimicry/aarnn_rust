@@ -27,6 +27,8 @@ pub mod dynamics;
 pub mod maintenance;
 /// Dopamine / serotonin / noradrenaline / acetylcholine modulation of synaptic transmission.
 pub mod neuromodulation;
+/// Retuning of NMDA synapses tuned under the legacy gate for the Mg2+ block.
+pub mod nmda_retune;
 /// Synaptic resource updates, release modeling, and long-timescale plasticity constraints.
 pub mod plasticity;
 /// Morphology-aware conduction delay and attenuation utilities.

@@ -40,6 +40,9 @@ struct Args {
     freeze_plasticity: bool,
     /// `key=json` overrides applied to the imported `NetworkConfig`.
     overrides: Vec<(String, serde_json::Value)>,
+    /// Per-type NMDA ratios (`{"<type>": r, "<default>": r}`) applied after
+    /// the overrides.
+    nmda_ratios: Option<PathBuf>,
     /// Steps of mixed input run once, before the probe patterns, from which
     /// every pattern then starts (lets homeostasis act first).
     adapt_steps: usize,
@@ -62,6 +65,7 @@ fn parse_args() -> Result<Args, String> {
     let mut json = None;
     let mut freeze_plasticity = false;
     let mut overrides = Vec::new();
+    let mut nmda_ratios = None;
     let mut adapt_steps = 0usize;
     let mut report_every = 1000usize;
     let mut trials = 1u64;
@@ -101,6 +105,13 @@ fn parse_args() -> Result<Args, String> {
                     .unwrap_or_else(|_| serde_json::Value::String(v.to_string()));
                 overrides.push((k.to_string(), v));
             }
+            // Load a network written before the NMDA gate was selectable with
+            // its stored (legacy-tuned) NMDA ratios instead of converting them
+            // for the Mg2+ block: the reference arm of a legacy comparison.
+            "--no-nmda-migration" => {
+                aarnn_rust::aarnn::nmda_retune::set_legacy_nmda_migration_enabled(false)
+            }
+            "--nmda-ratios" => nmda_ratios = Some(PathBuf::from(value("--nmda-ratios")?)),
             "--help" | "-h" => {
                 return Err(
                     "usage: --snapshot <path> [--steps N] [--warmup N] [--rate-hz R] \
@@ -121,6 +132,7 @@ fn parse_args() -> Result<Args, String> {
         json,
         freeze_plasticity,
         overrides,
+        nmda_ratios,
         adapt_steps,
         report_every: report_every.max(1),
         trials: trials.max(1),
@@ -207,6 +219,7 @@ fn load(
     src: &Source,
     freeze: bool,
     overrides: &[(String, serde_json::Value)],
+    nmda_ratios: Option<&std::path::Path>,
 ) -> Result<Runner, String> {
     let mut runner = Runner::new(
         LIFParams::default(),
@@ -238,7 +251,280 @@ fn load(
         }
         runner.net = serde_json::from_value(v).map_err(|e| e.to_string())?;
     }
+    if let Some(path) = nmda_ratios {
+        let text = std::fs::read_to_string(path).map_err(|e| format!("nmda ratios: {e}"))?;
+        let map: std::collections::HashMap<String, f64> =
+            serde_json::from_str(&text).map_err(|e| format!("nmda ratios: {e}"))?;
+        if let Some(r) = map.get("<default>") {
+            runner.net.aarnn_bio.nmda_ratio = *r;
+        }
+        for t in &mut runner.net.neuron_types {
+            if let Some(r) = map.get(&t.name) {
+                t.bio_params.nmda_ratio = *r;
+            }
+        }
+    }
+    if !overrides.is_empty() || nmda_ratios.is_some() {
+        // Per-cell biology is resolved from the cell types at import; resolve
+        // it again so overrides of `neuron_types` or `aarnn_bio` (e.g. NMDA
+        // ratios) reach the cells. Without such overrides this rebuilds the
+        // same values.
+        #[cfg(feature = "growth3d")]
+        runner.sync_bio_from_topo();
+    }
     Ok(runner)
+}
+
+/// Bins of the membrane-potential histograms (1 mV wide, from -200 mV).
+const V_HIST_LO_MV: f64 = -200.0;
+const V_HIST_BINS: usize = 280;
+
+/// NMDA operating point of one cell type in one population, accumulated
+/// over the measured window.
+///
+/// Besides the time-sampled membrane-potential distribution, it rebuilds the
+/// run's own ungated NMDA input from the state the filter leaves each step
+/// (`S_t - d S_(t-1)`, divided by the legacy gate when the run used it) and
+/// replays it through both gates on the same voltage trajectory. The ratio of
+/// the two currents is the NMDA scale that makes the Mg2+ block carry the
+/// legacy current on this trajectory.
+#[derive(Default)]
+struct TypeStats {
+    cells: u64,
+    spikes: u64,
+    v_hist: Vec<u64>,
+    v_sum: f64,
+    ampa_sum: f64,
+    nmda_sum: f64,
+    gaba_sum: f64,
+    /// Time-sampled mean of each gate's factor.
+    g_legacy_sum: f64,
+    g_mg_sum: f64,
+    /// Replayed NMDA currents per unit `nmda_ratio`, and the ungated input.
+    i_legacy_sum: f64,
+    i_mg_sum: f64,
+    u_sum: f64,
+}
+
+/// Per-cell replay state for [`TypeStats`].
+#[derive(Clone, Copy, Default)]
+struct CellTrace {
+    v_prev: f64,
+    s_prev: f64,
+    shadow_legacy: f64,
+    shadow_mg: f64,
+}
+
+struct NmdaProbe {
+    sensitivity: f64,
+    block: aarnn_rust::aarnn::dynamics::MgBlock,
+    run_gate: &'static str,
+    dt: f64,
+    hidden: Vec<Vec<CellTrace>>,
+    output: Vec<CellTrace>,
+    stats: std::collections::BTreeMap<(String, String), TypeStats>,
+}
+
+/// Synaptic state of one cell after a step: AMPA, NMDA, GABA.
+type SynState = (f64, f64, f64);
+
+impl NmdaProbe {
+    fn new(r: &Runner) -> Self {
+        use aarnn_rust::config::NmdaGateModel;
+        let net = &r.net;
+        let s = f64::from(net.aarnn_nmda_voltage_sensitivity.max(0.0));
+        let run_gate = match net.aarnn_nmda_gate_model {
+            NmdaGateModel::MgBlock => "mg_block",
+            NmdaGateModel::LegacyInputSigmoid if s > 0.0 => "legacy_input_sigmoid",
+            _ => "ungated",
+        };
+        Self {
+            sensitivity: s,
+            block: aarnn_rust::aarnn::dynamics::MgBlock::bounded(
+                net.aarnn_nmda_mg_mm,
+                net.aarnn_nmda_mg_slope_per_mv,
+                net.aarnn_nmda_e_rev_mv,
+            ),
+            run_gate,
+            dt: r.lif.dt.max(1.0e-6),
+            hidden: Vec::new(),
+            output: Vec::new(),
+            stats: Default::default(),
+        }
+    }
+
+    fn g_legacy(&self, v: f64) -> f64 {
+        aarnn_rust::aarnn::dynamics::legacy_nmda_input_gate(self.sensitivity, v)
+    }
+
+    fn g_mg(&self, v: f64) -> f64 {
+        self.block.conductance_gate(v)
+    }
+
+    /// One cell after a step: `v` and `syn` are the values the step left;
+    /// the filter of this step saw `trace.v_prev`.
+    fn cell(
+        &mut self,
+        key: (String, String),
+        trace: &mut CellTrace,
+        v: f64,
+        syn: SynState,
+        bio: Option<&aarnn_rust::config::AarnnBioParams>,
+        spiked: bool,
+        measure: bool,
+    ) {
+        let (ampa, nmda, gaba) = syn;
+        let tau = bio.map(|b| b.nmda_tau_ms).unwrap_or(100.0).max(1.0e-6);
+        let ratio = bio.map(|b| b.nmda_ratio).unwrap_or(0.25);
+        let d = (-self.dt / tau).exp();
+        let v_used = trace.v_prev;
+        let (gl, gm) = (self.g_legacy(v_used), self.g_mg(v_used));
+        let deposit = (nmda - d * trace.s_prev).max(0.0);
+        // Ungated NMDA input per unit nmda_ratio.
+        let u = if ratio > 0.0 {
+            let ungated = if self.run_gate == "legacy_input_sigmoid" {
+                if gl > 1.0e-12 { deposit / gl } else { 0.0 }
+            } else {
+                deposit
+            };
+            ungated / ratio
+        } else {
+            0.0
+        };
+        trace.shadow_legacy = d * trace.shadow_legacy + u * gl;
+        trace.shadow_mg = d * trace.shadow_mg + u;
+        if measure && v_used.is_finite() {
+            let st = self.stats.entry(key).or_default();
+            if st.v_hist.is_empty() {
+                st.v_hist = vec![0; V_HIST_BINS];
+            }
+            st.cells += 1;
+            st.spikes += u64::from(spiked);
+            let bin = ((v_used - V_HIST_LO_MV).floor().max(0.0) as usize).min(V_HIST_BINS - 1);
+            st.v_hist[bin] += 1;
+            st.v_sum += v_used;
+            st.ampa_sum += ampa;
+            st.nmda_sum += nmda;
+            st.gaba_sum += gaba;
+            st.g_legacy_sum += gl;
+            st.g_mg_sum += gm;
+            st.i_legacy_sum += trace.shadow_legacy;
+            st.i_mg_sum += trace.shadow_mg * gm;
+            st.u_sum += u;
+        }
+        trace.v_prev = v;
+        trace.s_prev = nmda;
+    }
+
+    fn observe(&mut self, r: &Runner, measure: bool) {
+        let fresh = CellTrace {
+            v_prev: -70.0,
+            ..Default::default()
+        };
+        let n_layers = r.v_h.len();
+        if self.hidden.len() < n_layers {
+            self.hidden.resize(n_layers, Vec::new());
+        }
+        for l in 0..n_layers {
+            let n = r.v_h[l].len();
+            if self.hidden[l].len() != n {
+                self.hidden[l].resize(n, fresh);
+            }
+            for j in 0..n {
+                let ty = r
+                    .topo
+                    .layers
+                    .get(l)
+                    .and_then(|nodes| nodes.get(j))
+                    .and_then(|node| node.type_name.clone())
+                    .unwrap_or_else(|| "<untyped>".to_string());
+                let at = |a: &[ndarray::Array1<f64>]| {
+                    a.get(l).and_then(|x| x.get(j)).copied().unwrap_or(0.0)
+                };
+                let syn = (at(&r.syn_ampa_h), at(&r.syn_nmda_h), at(&r.syn_gaba_h));
+                let spiked = r
+                    .last_spk_h
+                    .get(l)
+                    .and_then(|a| a.get(j))
+                    .is_some_and(|s| *s != 0);
+                let mut trace = self.hidden[l][j];
+                let bio = r.bio_h.get(l).and_then(|b| b.get(j));
+                let key = (format!("L{l}"), ty);
+                self.cell(key, &mut trace, r.v_h[l][j], syn, bio, spiked, measure);
+                self.hidden[l][j] = trace;
+            }
+        }
+        let n_out = r.v_o.len();
+        if self.output.len() != n_out {
+            self.output.resize(n_out, fresh);
+        }
+        for k in 0..n_out {
+            let ty = r
+                .topo
+                .output_nodes
+                .get(k)
+                .and_then(|node| node.type_name.clone())
+                .unwrap_or_else(|| "<untyped>".to_string());
+            let syn = (
+                r.syn_ampa_o.get(k).copied().unwrap_or(0.0),
+                r.syn_nmda_o.get(k).copied().unwrap_or(0.0),
+                r.syn_gaba_o.get(k).copied().unwrap_or(0.0),
+            );
+            let spiked = r.last_spk_o.get(k).is_some_and(|s| *s != 0);
+            let mut trace = self.output[k];
+            let key = ("out".to_string(), ty);
+            self.cell(
+                key,
+                &mut trace,
+                r.v_o[k],
+                syn,
+                r.bio_o.get(k),
+                spiked,
+                measure,
+            );
+            self.output[k] = trace;
+        }
+    }
+
+    fn report(&self, steps: usize) -> serde_json::Value {
+        let secs = steps as f64 * self.dt / 1000.0;
+        let rows: Vec<serde_json::Value> = self
+            .stats
+            .iter()
+            .map(|((pop, ty), st)| {
+                let n = st.cells.max(1) as f64;
+                let cells = st.cells as f64 / steps.max(1) as f64;
+                let ratio = if st.i_mg_sum.abs() > 0.0 {
+                    st.i_legacy_sum / st.i_mg_sum
+                } else {
+                    f64::NAN
+                };
+                serde_json::json!({
+                    "population": pop,
+                    "type": ty,
+                    "cells": cells,
+                    "rate_hz": if cells > 0.0 { st.spikes as f64 / (cells * secs) } else { 0.0 },
+                    "v_mean": st.v_sum / n,
+                    "v_hist_lo_mv": V_HIST_LO_MV,
+                    "v_hist": st.v_hist,
+                    "ampa_state_mean": st.ampa_sum / n,
+                    "nmda_state_mean": st.nmda_sum / n,
+                    "gaba_state_mean": st.gaba_sum / n,
+                    "g_legacy_time_mean": st.g_legacy_sum / n,
+                    "g_mg_time_mean": st.g_mg_sum / n,
+                    "replay_i_legacy_mean": st.i_legacy_sum / n,
+                    "replay_i_mg_mean": st.i_mg_sum / n,
+                    "replay_u_mean": st.u_sum / n,
+                    "replay_legacy_over_mg": ratio,
+                })
+            })
+            .collect();
+        serde_json::json!({
+            "sensitivity": self.sensitivity,
+            "run_gate": self.run_gate,
+            "types": rows,
+        })
+    }
 }
 
 fn run_pattern(
@@ -248,7 +534,12 @@ fn run_pattern(
     trial: u64,
 ) -> Result<serde_json::Value, String> {
     let t_load = std::time::Instant::now();
-    let mut r = load(src, args.freeze_plasticity, &args.overrides)?;
+    let mut r = load(
+        src,
+        args.freeze_plasticity,
+        &args.overrides,
+        args.nmda_ratios.as_deref(),
+    )?;
     let load_s = t_load.elapsed().as_secs_f64();
     let channels = r.net.num_sensory_neurons;
     let n_out = r.net.num_output_neurons;
@@ -293,6 +584,7 @@ fn run_pattern(
     let (mut above0_o, mut cells_o) = (0u64, 0u64);
     // Per-cell spike counts in the measured window (grown cells included).
     let mut cell_spikes_h: Vec<Vec<u32>> = vec![Vec::new(); n_layers];
+    let mut nmda_probe = NmdaProbe::new(&r);
     let t_run = std::time::Instant::now();
     for step in 0..total {
         let s: Vec<i8> = p_spike
@@ -300,6 +592,7 @@ fn run_pattern(
             .map(|p| i8::from(*p > 0.0 && rng.next_f64() < *p))
             .collect();
         r.step(Some(&s));
+        nmda_probe.observe(&r, step >= args.warmup);
         let mut finite = true;
         for v in r.v_h.iter().flatten().chain(r.v_o.iter()) {
             if v.is_finite() {
@@ -422,7 +715,7 @@ fn run_pattern(
     let output_saturated = out_rates.iter().filter(|&&hz| hz >= 200.0).count();
     let w_out_after = w_out_row_sums(&r);
     let thr_o: Vec<f64> = r.thr_offset_o.iter().copied().collect();
-    let out = serde_json::json!({
+    let mut out = serde_json::json!({
         "pattern": name,
         "trial": trial,
         "sensory_rate_hz_mean": mean(&rates),
@@ -469,6 +762,8 @@ fn run_pattern(
         "load_s": load_s,
         "run_s": run_s,
     });
+    out["nmda_gate"] = serde_json::json!(format!("{:?}", r.net.aarnn_nmda_gate_model));
+    out["nmda_operating_point"] = nmda_probe.report(args.steps);
     Ok(out)
 }
 
@@ -484,7 +779,12 @@ const MIXED: [&str; 6] = [
 ];
 
 fn adapt(src: &Source, args: &Args) -> Result<(String, Vec<serde_json::Value>), String> {
-    let mut r = load(src, args.freeze_plasticity, &args.overrides)?;
+    let mut r = load(
+        src,
+        args.freeze_plasticity,
+        &args.overrides,
+        args.nmda_ratios.as_deref(),
+    )?;
     let channels = r.net.num_sensory_neurons;
     let dt = r.lif.dt.max(1.0e-6);
     let mut rng = SplitMix(args.seed ^ 0xADA7);
@@ -664,6 +964,8 @@ fn main() {
         "seed": args.seed,
         "freeze_plasticity": args.freeze_plasticity,
         "overrides": args.overrides.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>(),
+        "nmda_migration": aarnn_rust::aarnn::nmda_retune::legacy_nmda_migration_enabled(),
+        "nmda_ratios_file": args.nmda_ratios.as_ref().map(|p| p.display().to_string()),
         "adapt_steps": args.adapt_steps,
         "adapt_trace": adapt_trace,
         "patterns": results,

@@ -855,7 +855,7 @@ impl RunnerEngine {
     }
 
     pub fn import_config_json(&mut self, config_json: &str) -> anyhow::Result<()> {
-        let mut cfg: crate::config::NetworkConfig = serde_json::from_str(config_json)?;
+        let mut cfg = crate::aarnn::nmda_retune::network_config_from_json_str(config_json)?;
         cfg.deployment.migrate_legacy_import();
         // A config import may change the physical network shape. The old
         // path only replaced Runner::net, leaving hidden-layer matrices and

@@ -1313,8 +1313,9 @@ fn load_network_config_or_snapshot(path: &str) -> anyhow::Result<(NetworkConfig,
         };
         Ok((snapshot.net, Some(canonical)))
     } else {
-        let mut cfg: NetworkConfig = serde_json::from_str(&payload)
-            .with_context(|| format!("Failed to parse network config JSON: {}", path))?;
+        let mut cfg: NetworkConfig =
+            crate::aarnn::nmda_retune::network_config_from_json_str(&payload)
+                .with_context(|| format!("Failed to parse network config JSON: {}", path))?;
         if cfg.clumping_design != crate::config::ClumpingDesign::None && cfg.num_hidden_layers <= 1
         {
             apply_clumping_layer_defaults(&mut cfg);
@@ -1341,7 +1342,7 @@ fn load_io_contract_from_path(path: &str) -> Option<NetworkConfig> {
     if let Ok(metadata) = crate::runner::decode_snapshot_metadata_with_profile_backfill(&payload) {
         return Some(metadata.net);
     }
-    serde_json::from_str::<NetworkConfig>(&payload).ok()
+    crate::aarnn::nmda_retune::network_config_from_json_str(&payload).ok()
 }
 
 fn load_required_io_contract_from_path(path: &str) -> anyhow::Result<NetworkConfig> {
@@ -4771,7 +4772,9 @@ async fn start_distributed(args: &Cli) -> anyhow::Result<crate::distributed::Dis
                         if let Ok(snap) = crate::runner::decode_snapshot_with_profile_backfill(&s) {
                             preload_snapshot_json = Some(s);
                             preload_cfg = Some(snap.net);
-                        } else if let Ok(cfg) = serde_json::from_str::<NetworkConfig>(&s) {
+                        } else if let Ok(cfg) =
+                            crate::aarnn::nmda_retune::network_config_from_json_str(&s)
+                        {
                             preload_cfg = Some(cfg);
                         }
                     }

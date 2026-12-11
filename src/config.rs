@@ -1988,6 +1988,12 @@ pub fn brain_region_space_scale(regions: &[BrainRegionConfig]) -> f32 {
 /// Apply the baseline AARNN biomimicry profile used by UI defaults:
 /// human-brain clumping + core AARNN growth/morphology/delay settings.
 pub fn apply_aarnn_human_biomimicry_defaults(cfg: &mut NetworkConfig) {
+    human_biomimicry_tuning(cfg);
+    crate::aarnn::nmda_retune::retune_profile_nmda_for_mg_block(cfg);
+}
+
+/// The human profile's settings, which the other species profiles start from.
+fn human_biomimicry_tuning(cfg: &mut NetworkConfig) {
     cfg.spike_io.profile = NetworkIoProfileSelector::Generic;
     cfg.growth_io_ratio_policy = GrowthIoRatioPolicy::human_cns();
     cfg.growth_enabled = true;
@@ -2221,7 +2227,7 @@ pub fn backfill_aarnn_biomimicry_profile_missing_fields(
 /// Apply a C. elegans profile tuned for compact, unmyelinated circuitry with strong
 /// local coupling and restrained structural development.
 pub fn apply_aarnn_celegans_biomimicry_defaults(cfg: &mut NetworkConfig) {
-    apply_aarnn_human_biomimicry_defaults(cfg);
+    human_biomimicry_tuning(cfg);
     cfg.growth_io_ratio_policy = GrowthIoRatioPolicy::celegans();
     cfg.spike_io.profile = NetworkIoProfileSelector::Celegans;
     // C. elegans imports contain 302 biological neurons. Sensory channels and
@@ -2292,12 +2298,13 @@ pub fn apply_aarnn_celegans_biomimicry_defaults(cfg: &mut NetworkConfig) {
     cfg.aarnn_import_topology_rewire_region_bias = 0.30;
 
     apply_clumping_design(cfg, ClumpingDesign::NematodeWorm);
+    crate::aarnn::nmda_retune::retune_profile_nmda_for_mg_block(cfg);
 }
 
 /// Apply an adult Drosophila profile with strong compartmental regional structure,
 /// active plasticity, and restrained developmental growth.
 pub fn apply_aarnn_drosophila_biomimicry_defaults(cfg: &mut NetworkConfig) {
-    apply_aarnn_human_biomimicry_defaults(cfg);
+    human_biomimicry_tuning(cfg);
     cfg.growth_io_ratio_policy = GrowthIoRatioPolicy::drosophila();
     cfg.spike_io.profile = NetworkIoProfileSelector::Drosophila;
 
@@ -2367,12 +2374,13 @@ pub fn apply_aarnn_drosophila_biomimicry_defaults(cfg: &mut NetworkConfig) {
     cfg.aarnn_import_topology_rewire_region_bias = 0.24;
 
     apply_clumping_design(cfg, ClumpingDesign::FruitFly);
+    crate::aarnn::nmda_retune::retune_profile_nmda_for_mg_block(cfg);
 }
 
 /// Apply a six-legged hexapod profile aligned with Freenove-style locomotion:
 /// compact thoracic coordination loops, no myelination, and 18 motor outputs.
 pub fn apply_aarnn_hexapod_biomimicry_defaults(cfg: &mut NetworkConfig) {
-    apply_aarnn_human_biomimicry_defaults(cfg);
+    human_biomimicry_tuning(cfg);
     cfg.growth_io_ratio_policy = GrowthIoRatioPolicy::hexapod();
     cfg.spike_io.profile = NetworkIoProfileSelector::Hexapod;
 
@@ -2442,6 +2450,7 @@ pub fn apply_aarnn_hexapod_biomimicry_defaults(cfg: &mut NetworkConfig) {
     cfg.aarnn_import_topology_rewire_region_bias = 0.26;
 
     apply_clumping_design(cfg, ClumpingDesign::Hexapod);
+    crate::aarnn::nmda_retune::retune_profile_nmda_for_mg_block(cfg);
 }
 
 /// Apply a larval zebrafish (*Danio rerio*) profile: myelinated vertebrate axons,
@@ -2450,7 +2459,7 @@ pub fn apply_aarnn_hexapod_biomimicry_defaults(cfg: &mut NetworkConfig) {
 /// spontaneous-discharge encoding and smooth CPG motor decoding are selected
 /// automatically by `encode_profile_inputs_with` / `decode_profile_outputs`.
 pub fn apply_aarnn_zebrafish_biomimicry_defaults(cfg: &mut NetworkConfig) {
-    apply_aarnn_human_biomimicry_defaults(cfg);
+    human_biomimicry_tuning(cfg);
     cfg.growth_io_ratio_policy = GrowthIoRatioPolicy::zebrafish();
     cfg.spike_io.profile = NetworkIoProfileSelector::ZebraFish;
 
@@ -2526,6 +2535,7 @@ pub fn apply_aarnn_zebrafish_biomimicry_defaults(cfg: &mut NetworkConfig) {
     cfg.aarnn_import_topology_rewire_region_bias = 0.35;
 
     apply_clumping_design(cfg, ClumpingDesign::ZebraFish);
+    crate::aarnn::nmda_retune::retune_profile_nmda_for_mg_block(cfg);
 }
 
 /// Infer the closest biomimicry profile from a resolved network configuration.

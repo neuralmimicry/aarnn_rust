@@ -85,6 +85,11 @@ mod probe {
                 "--seed" => args.seed = value()?.parse().map_err(|e| format!("{e}"))?,
                 "--json" => args.json = Some(PathBuf::from(value()?)),
                 "--relayout" => args.relayout = true,
+                // Keep a legacy-tuned network's stored NMDA ratios instead
+                // of converting them for the Mg2+ block.
+                "--no-nmda-migration" => {
+                    aarnn_rust::aarnn::nmda_retune::set_legacy_nmda_migration_enabled(false)
+                }
                 "--set" => {
                     let kv = value()?;
                     let (k, v) = kv.split_once('=').ok_or("--set expects key=json")?;
