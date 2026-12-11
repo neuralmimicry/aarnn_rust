@@ -27301,6 +27301,239 @@ impl Runner {
                 .any(|j| self.graded_params_h(layer, j).is_some())
     }
 
+    /// Why routed spike delivery must give every shard of this network every
+    /// layer (`None`: [`crate::layer_shard::LayerReadModel`] is exact).
+    ///
+    /// With structural plasticity on, each layer shard runs the structural
+    /// processes on its own copy of every layer: morphology evolution and
+    /// synapse stabilisation read every layer's activity, and neuron
+    /// removal takes the first eligible cell across all layers, which
+    /// reshapes the boundary weights of the owned layers. A shard with a
+    /// stale copy of a layer it does not otherwise read would take
+    /// different structural decisions. Frozen structure (growth and
+    /// morphological growth off) leaves the bouton counts that drive neuron
+    /// removal fixed, so removal no longer depends on activity.
+    pub fn layer_shard_routing_blocker(&self) -> Option<&'static str> {
+        if self.neuron_shard.is_some() {
+            Some("neuron shards exchange cell rows, not layers")
+        } else if self.net.growth_enabled {
+            Some(
+                "structural growth is enabled: every shard's copy of every layer takes part in neurogenesis, I/O formation and neuron removal",
+            )
+        } else if self.net.morpho_growth_enabled {
+            Some(
+                "morphological growth is enabled: morphology evolution and synapse stabilisation read every layer's activity and drive neuron removal",
+            )
+        } else {
+            None
+        }
+    }
+
+    /// What a layer shard that does not compute the output stage reads of
+    /// the output source layer.
+    ///
+    /// Every shard runs its own copy of the output stage. Without the
+    /// output stage, its synaptic current is skipped, but graded release of
+    /// the source layer (a function of membrane voltage) still drives it,
+    /// and the AARNN output gain floor scales its current by whether the
+    /// source layer spiked. That local output feeds sensory feedback, the
+    /// perceptual loop, output-driven neuromodulation, output plasticity
+    /// traces, the superdense output rate and morphology, so its inputs are
+    /// delivered to every shard whatever reads it.
+    pub fn layer_shard_output_stage_input(&self) -> crate::layer_shard::RemoteLayerRead {
+        use crate::layer_shard::RemoteLayerRead;
+        let (_, out_l) = self.get_io_layers();
+        if out_l >= self.net.num_hidden_layers || self.net.num_output_neurons == 0 {
+            RemoteLayerRead::None
+        } else if self.layer_boundary_carries_membrane(out_l) {
+            RemoteLayerRead::SpikesAndMembrane
+        } else if matches!(self.neuron_model, NeuronModel::Aarnn)
+            && self.net.aarnn_output_gain_floor_enabled
+        {
+            RemoteLayerRead::Spikes
+        } else {
+            RemoteLayerRead::None
+        }
+    }
+
+    /// Classify, per hidden layer, the cells whose activity a brain-wide
+    /// reduction of this kernel reads on every shard (see
+    /// [`Runner::layer_shard_brain_wide_reads`]), exactly as the kernel's
+    /// next step will classify them:
+    /// - modulatory-pool cells from the kernel's own cache
+    ///   (`rebuild_neuromod_caches`, rebuilt when a layer size changes), or
+    ///   classified afresh when that cache is about to be rebuilt;
+    /// - neuromodulatory-type cells (volume transmission sources), which the
+    ///   kernel classifies on every step, only while volume transmission is
+    ///   on.
+    pub fn layer_shard_cell_roles(&self) -> crate::layer_shard::LayerShardCellRoles {
+        let layers = self.net.num_hidden_layers;
+        let mut modulatory_pool = vec![false; layers];
+        #[allow(unused_mut)]
+        let mut neuromod_type = vec![false; layers];
+        let pools_current = self.neuromod_cell_pools.len() == self.last_spk_h.len()
+            && self
+                .neuromod_cell_pools
+                .iter()
+                .zip(self.last_spk_h.iter())
+                .all(|(p, s)| p.len() == s.len());
+        if pools_current {
+            for (flag, pools) in modulatory_pool.iter_mut().zip(&self.neuromod_cell_pools) {
+                *flag = pools.iter().any(Option::is_some);
+            }
+        } else {
+            #[cfg(feature = "growth3d")]
+            for (l, nodes) in self.topo.layers.iter().enumerate().take(layers) {
+                let size = self.last_spk_h.get(l).map_or(0, |s| s.len());
+                modulatory_pool[l] = nodes.iter().take(size).any(|node| {
+                    crate::aarnn::neuromodulation::classify_modulatory_cell(
+                        node.type_name.as_deref().unwrap_or(""),
+                        node.region_name.as_deref().unwrap_or(""),
+                    )
+                    .is_some()
+                });
+            }
+        }
+        #[cfg(feature = "growth3d")]
+        if self.net.volume_transmission_enabled {
+            for (l, nodes) in self.topo.layers.iter().enumerate().take(layers) {
+                neuromod_type[l] = nodes.iter().any(|node| {
+                    node.type_name
+                        .as_deref()
+                        .is_some_and(Self::is_neuromod_type_name)
+                });
+            }
+        }
+        let mask = &self.net.aarnn_modulatory_cells;
+        let modulatory_mask = (0..layers)
+            .map(|l| {
+                mask.hidden
+                    .get(l)
+                    .is_some_and(|cells| cells.contains(&true))
+            })
+            .collect();
+        crate::layer_shard::LayerShardCellRoles {
+            modulatory_pool,
+            neuromod_type,
+            modulatory_mask,
+        }
+    }
+
+    /// Per hidden layer, what every layer shard reads of it whatever layers
+    /// the shard computes, with the reasons.
+    ///
+    /// The kernel derives some network-wide quantities on each shard from
+    /// that shard's copy of every hidden layer (spec 6.5 asks for these to
+    /// become explicit field events; here they are still implicit):
+    /// - neuromodulator targets from the hidden spike rate
+    ///   (`NeuromodSignal::HiddenSpikes`) and, with the environmental drive,
+    ///   from the spikes of modulatory-pool cells (`update_neuromod_drives`);
+    /// - the superdense resonance field, whose target is the hidden rate;
+    /// - volume transmission from active neuromodulatory-type cells;
+    /// - the world-model state (`world_model_enabled`);
+    /// - with plasticity on, the triplet learning-rate scale (means of every
+    ///   layer's plasticity traces) and the modulatory-cell gate.
+    ///
+    /// A shard with a stale copy of such a layer would compute a different
+    /// value, so every shard must receive those layers. Readers of
+    /// plasticity traces or activity also read graded release, a function of
+    /// membrane voltage, when graded plasticity is on. Everything else the
+    /// kernel reads of another shard's layer is the synaptic boundary
+    /// (`crate::layer_shard::LayerReadModel::reads`).
+    pub fn layer_shard_brain_wide_reads(
+        &self,
+        cells: &crate::layer_shard::LayerShardCellRoles,
+    ) -> (Vec<crate::layer_shard::RemoteLayerRead>, Vec<&'static str>) {
+        use crate::layer_shard::RemoteLayerRead;
+        let layers = self.net.num_hidden_layers;
+        let mut reads = vec![RemoteLayerRead::None; layers];
+        let mut reasons = Vec::new();
+        let mut mark =
+            |selected: &dyn Fn(usize) -> bool, level: RemoteLayerRead, reason: &'static str| {
+                let mut any = false;
+                for (l, read) in reads.iter_mut().enumerate() {
+                    if selected(l) {
+                        *read = (*read).max(level);
+                        any = true;
+                    }
+                }
+                if any {
+                    reasons.push(reason);
+                }
+            };
+        let flag = |v: &[bool], l: usize| v.get(l).copied().unwrap_or(false);
+        let every = |_: usize| true;
+        let is_aarnn = matches!(self.neuron_model, NeuronModel::Aarnn);
+        let trace_level = if self.net.aarnn_graded_plasticity_enabled {
+            RemoteLayerRead::SpikesAndMembrane
+        } else {
+            RemoteLayerRead::Spikes
+        };
+        if is_aarnn {
+            if [
+                self.net.aarnn_neuromod_dopamine_signal,
+                self.net.aarnn_neuromod_ach_signal,
+                self.net.aarnn_neuromod_serotonin_signal,
+            ]
+            .contains(&NeuromodSignal::HiddenSpikes)
+            {
+                mark(
+                    &every,
+                    RemoteLayerRead::Spikes,
+                    "a neuromodulator signal reads the hidden spike rate",
+                );
+            }
+            if self.net.aarnn_neuromod_env_enabled {
+                mark(
+                    &|l| flag(&cells.modulatory_pool, l),
+                    RemoteLayerRead::Spikes,
+                    "the environmental neuromodulator drive reads modulatory-pool cells",
+                );
+            }
+            if cfg!(feature = "superdense_executor") && self.net.aarnn_resonance_gain > 0.0 {
+                mark(
+                    &every,
+                    RemoteLayerRead::Spikes,
+                    "the superdense resonance field follows the hidden spike rate",
+                );
+            }
+            if self.net.volume_transmission_enabled && self.net.volume_transmission_strength > 0.0 {
+                mark(
+                    &|l| flag(&cells.neuromod_type, l),
+                    RemoteLayerRead::Spikes,
+                    "volume transmission sources are active neuromodulatory cells",
+                );
+            }
+            if self.net.world_model_enabled {
+                mark(
+                    &every,
+                    RemoteLayerRead::Spikes,
+                    "the world model projects every hidden layer",
+                );
+            }
+        }
+        if self.net.aarnn_plasticity_enabled {
+            if self.net.aarnn_modulatory_cells.enabled {
+                mark(
+                    &|l| flag(&cells.modulatory_mask, l),
+                    trace_level,
+                    "the plasticity gate reads modulatory-mask cells",
+                );
+            }
+            if is_aarnn
+                && matches!(self.learning, Learning::Stdp | Learning::Aarnn)
+                && (self.net.aarnn_triplet_ltp_gain > 0.0 || self.net.aarnn_triplet_ltd_gain > 0.0)
+            {
+                mark(
+                    &every,
+                    trace_level,
+                    "triplet plasticity scales by every layer's trace means",
+                );
+            }
+        }
+        (reads, reasons)
+    }
+
     /// Admit staged downstream layers and a remote output stage (previous
     /// step of their owners) before this step's first phase.
     fn admit_staged_downstream_state(&mut self) {
