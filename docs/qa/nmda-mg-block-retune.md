@@ -561,8 +561,11 @@ compile cache `~/.cache/aarnn-targets/nmda-retune` was deleted):
 
 ## Amendment 2: refit from measured operating points
 
-Status: **pre-registration of the refit's validation**, written 11 Dec 2026,
-15:50 UTC, after the refit's fit phase and before any of its validation runs.
+Status: **pre-registration of the refit's validation**, written 11 Dec 2026
+after the refit's fit phase and before any of its validation runs: committed
+as `7f18b2a2` at 15:45:29 UTC, and the first validation run started at
+15:45:45 UTC. (This line first gave an estimated 15:50; corrected before any
+validation result existed.)
 Everything above is unchanged and stays the record of round 1. This
 amendment's results go under "Amendment 2 results" at the end.
 
