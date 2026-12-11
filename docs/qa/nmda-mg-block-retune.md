@@ -173,7 +173,70 @@ network that ran fails. Networks that could not be run are listed as not run.
 
 ## Fit record
 
-(Written after the fit phase and before any validation run.)
+Written 11 Dec 2026, 10:25 UTC, after the fit phase and before any
+validation run. Runs: production shared brain copy (below), pattern `uniform`
+20 Hz, input seed 99, 1200 + 300 steps, one process per run under a 6 GB
+scope, `NM_DISABLE_OPENCL=1 NM_MORPHO_ASYNC=1`, `RAYON_NUM_THREADS=6`. Raw
+outputs: `nmda-mg-block-retune/fit/`. The candidates were run as fixed
+per-type ratio files (`--no-nmda-migration --set aarnn_nmda_gate_model="mg_block"
+--nmda-ratios FILE`, written by `scripts/nmda_retune_model.py`, the Python
+replica of the closed form), so the fit does not depend on the conversion
+code; the legacy arm is the pre-registered one. Probe binary sha256
+`c67d06f0574e4bd1...` (built from the tree of `c2faae60` before its last
+two edits, which touch only configs that omit fields and the profile path).
+
+**Legacy operating point (seed 99).** Hidden rates L0 61.69 Hz, L1 2.13 Hz,
+output 0 Hz. Membrane potentials sit mostly at or below rest, not across
+the rest-to-threshold band the closed form averages over: L0 pyramidal
+types have interquartile ranges of about -78 to -66 mV (L5 -77 to -55),
+L0 PV/Interneuron -65 to -44 mV with spike excursions to near 0 mV, L1 types
+-70 to -66 mV. Time-mean gate factors: legacy/block 0.84-0.91 in L0,
+0.76-0.79 in L1 (the closed form's band at D = 0 gives 0.69); replaying the
+run's own NMDA input through both gates on its voltage trajectory gives a
+legacy/block current ratio of 0.83-0.89 (L0) and 0.79-0.86 (L1). Charge
+matched on these time-mean factors would need ratios of about 0.20-0.22 (L0)
+and 0.18-0.19 (L1), above anything the pre-registered form reaches in
+D in [0, 40] (0.164-0.188).
+
+**Form revision (the one allowed).** Because of that, one candidate used a
+revised band, from D below rest up to rest (form C), which matches those
+time-mean factors (D = 10: ratio 0.206; LTS 0.188). It was the worst
+candidate, and the revision is rejected: the pre-registered form stays.
+
+**Candidates** (ratio = the regular-spiking types' value; LTS differs in the
+fourth decimal under form A):
+
+| Candidate | Ratio | L0 Hz (vs legacy) | L1 Hz (vs legacy) | Sum of squared rel. errors | L0 saturated | Newborns L0/L1 (L/R) |
+|---|---|---|---|---|---|---|
+| legacy | 0.25 under legacy gate | 61.69 | 2.127 | - | 0.0187 | 1/6 (6/1) |
+| form A, D = 40 | 0.1880 | 67.56 (+9.5 %) | 2.283 (+7.4 %) | 0.0144 | 0.0019 | 4/3 (4/3) |
+| form C, D = 10 | 0.2057 | 70.16 (+13.7 %) | 2.437 (+14.6 %) | 0.0401 | 0.0054 | 3/4 (5/2) |
+| **form A, D = 0** | **0.1643** | **63.14 (+2.3 %)** | **2.342 (+10.1 %)** | **0.0108** | 0.0000 | 1/5 (5/1) |
+| form A, D = 10 | 0.1719 | 63.93 (+3.6 %) | 2.649 (+24.6 %) | 0.0616 | 0.0010 | 1/4 (4/1) |
+
+No run had a non-finite potential; output was 0 Hz in every arm (as in
+legacy). L0 rises monotonically with the ratio; L1 (2 Hz, most cells
+silent) does not (D = 0: +10 %, D = 10: +25 %, D = 40: +7 %), so on one seed
+its differences of this size are within its noise.
+
+**Chosen: form A, D = 0** (band from the resting potential to the spike or
+half-release threshold), the smallest sum of squared relative errors. This
+is the value already in `OPERATING_BAND_BELOW_REST_MV`; no code change
+follows from the fit. Why the near-threshold band, not the time-mean, is the
+right weighting: the block acts on the NMDA conductance every step, so its
+current grows as summed EPSPs carry the cell toward threshold (the
+regenerative NMDA boost), whereas the legacy gate fixed each deposit's share
+on arrival. Equal mean charge therefore fires the cell more under the block;
+matching the charge where firing is decided reproduces legacy firing.
+
+Retuned ratios at D = 0 (closed form, `src/aarnn/nmda_retune.rs`): s = 0.04
+(shared brain, human profile) 0.1643 (LTS 0.1644); s = 0.02 (C. elegans and
+designed circuits) 0.2203; s = 0.025 (zebrafish) 0.2056; s = 0.03
+(Drosophila) 0.1913; s = 0.06 (NAO fleet network) 0.1173.
+
+The code that the validation runs use is frozen at `b401f726` (conversion,
+profiles, probes; the record is committed on top of it). Binary hashes are
+given in Results.
 
 ---
 
