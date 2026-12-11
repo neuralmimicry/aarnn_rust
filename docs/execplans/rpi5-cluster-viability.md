@@ -76,7 +76,7 @@ What the 10 Dec measurements show (production release 388aa55, three networks: s
 4. **Transients dwarf the live state.**
    - Import peaks at about 55 B/cell (about 4.7 GB for the shared brain).
    - Export peaks at about 62 B/cell: a `snapshot()` clone plus about 2.4 GB of pretty JSON.
-   - `estimate_runner_bytes` (`src/runner.rs:738`) under-reports live memory by about 59 %, so the planner cannot budget bytes.
+   - `estimate_runner_bytes` (`src/runner.rs:738`) is unreliable in both directions. The 10 Dec audit found it about 59 % low. A counting-allocator measurement on the 2.6 GB JSON snapshot found its steady estimate 336 % high (10.3 GiB against 2.4 GiB live), because it scales with payload bytes. The planner therefore cannot budget bytes.
 5. **The allocator retained freed memory.**
    - sm01 had 226 glibc arena heaps; about 8 of its ~12 GiB anonymous memory was freed but retained, and `malloc_trim(0)` returned it.
    - Fixed operationally on 10 Dec by `MALLOC_ARENA_MAX=2`. Right after the rolling restart each node held 1.75-2.10 GiB anonymous memory; the settled value is being measured (see Progress).
@@ -202,7 +202,14 @@ For the shared brain's mix (about 2.26 k synapses per neuron) that is about 40 K
 
 - [x] `2026-12-10 ~19:40Z` Memory audit of the production shared brain completed (findings 1-6 and 8 above); harness kept locally, to be committed in M0.
 - [x] `2026-12-10 23:49Z` Rolling restart of all six native workers on release 388aa55 with `MALLOC_ARENA_MAX=2` (swarmhpc #381). Anonymous memory per worker was 1.75-2.10 GiB right after the restarts; the settled value is pending, so do not attribute the drop yet.
-- [ ] M0-M2 work in progress on a separate branch (representation-only, bit-identical); not yet reviewed.
+- [x] `2026-12-11 ~02:40Z` 30 minutes after the rolling restart, the median `Runner::step` per node had fallen 5-40x (for example qc02 123 → 7.8 ms, sm01 306 → 7.2 ms). Before the restart every node but qc04 was in swap at its cgroup `MemoryHigh` (1-4.5 GiB each), mostly from glibc arena retention. The shared brain was restored from its persisted state. Anonymous memory per worker was 1.96-2.42 GiB at +2 h.
+- [ ] M0 and M2 (with part of M3's import transient) are in review as aarnn_rust #124. Not merged. Measured on the shared snapshot with a counting allocator:
+  - live after import 2423 → 814 MiB;
+  - import peak 4787 → 2025 MiB, import time 67.7 → 1.4 s;
+  - export peak 7528 → 5918 MiB;
+  - estimate within +11 % (steady), +11 % (import) and +1 % (export) of measured.
+  - Bit-identical against main on four runs, including the shared brain for 200 steps with a birth and morphology events.
+  - Dense weights (667 of 814 MiB) remain for the rest of M2; the pretty-JSON export string remains for M3.
 - [ ] M1, M3-M6 not started.
 
 ## Validation and acceptance
@@ -240,7 +247,10 @@ The criteria are fixed before any data. Every run records the release SHA, flags
 
 - 10 Dec: the largest memory consumer was allocator retention (about two thirds of sm01's worker), not the network.
 - 10 Dec: warm copies are stepped, so a node with no active neurons burns CPU on every network it hosts.
-- 10 Dec: the byte estimate used by the planner under-reports by about 59 %.
+- 10 Dec: the byte estimate used by the planner is wrong in both directions (−59 % and +336 % in two measurements).
+- 11 Dec: memory pressure, not network size, made the shared brain slow. Workers sat at `MemoryHigh` and in swap, and a restart with capped malloc arenas cut step time 5-40x.
+- 11 Dec (#124): the point-only morphology reconstruction built a 2.4 GiB edge list over about 60 s, only to then reject it for exceeding its 50k-edge budget. That was most of the import peak.
+- 11 Dec (#124): a network built without morphology draws its initial weights from an unseeded RNG, so two runs of the same config differ. The reproducibility tests work around it by exporting a start state.
 - 10 Dec: spike batches go to every hosting node, not just consumers.
 
 ## Decision Log
