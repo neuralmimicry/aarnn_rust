@@ -4875,6 +4875,24 @@ async fn start_distributed(args: &Cli) -> anyhow::Result<crate::distributed::Dis
                                     args.brain_id,
                                     e
                                 );
+                            } else {
+                                // What the loaded copy holds, next to the
+                                // admission estimate logged above.
+                                let mut held = runner.heap_bytes_breakdown();
+                                held.sort_by(|a, b| b.1.cmp(&a.1));
+                                let total: usize = held.iter().map(|(_, b)| b).sum();
+                                let largest: Vec<String> = held
+                                    .iter()
+                                    .take(4)
+                                    .map(|(name, b)| format!("{name} {} MB", b >> 20))
+                                    .collect();
+                                nm_log!(
+                                    "[startup] node {} runner holds ~{} MB in its large containers \
+                                     ({})",
+                                    args.brain_id,
+                                    total >> 20,
+                                    largest.join(", ")
+                                );
                             }
                         }
                         Err(e) => nm_err!(

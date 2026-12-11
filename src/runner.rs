@@ -2197,6 +2197,11 @@ impl SynapseIndexMap {
     fn indices(&self) -> impl Iterator<Item = usize> + '_ {
         self.entries.iter().map(|&(_, si)| si)
     }
+
+    /// Heap bytes held.
+    fn heap_bytes(&self) -> usize {
+        self.entries.capacity() * std::mem::size_of::<((u32, u32), usize)>()
+    }
 }
 
 /// Interactive executor holding parameters, weights, membrane state, and
@@ -2791,6 +2796,17 @@ struct PresenceLedger {
 }
 
 impl PresenceLedger {
+    fn heap_bytes(&self) -> usize {
+        let track = |t: &Option<PresenceTrack>| t.as_ref().map_or(0, PresenceTrack::heap_bytes);
+        track(&self.w_in)
+            + track(&self.out)
+            + [&self.fwd, &self.bwd, &self.rec]
+                .iter()
+                .flat_map(|v| v.iter())
+                .map(track)
+                .sum::<usize>()
+    }
+
     fn track(&self, m: WeightMatrix) -> Option<&PresenceTrack> {
         match m {
             WeightMatrix::In => self.w_in.as_ref(),
@@ -28101,6 +28117,84 @@ impl Runner {
                 .flat_map(|layer| layer.iter())
                 .map(|routes| routes.len() * 16)
                 .sum::<usize>()
+    }
+
+    /// Heap bytes held by the runner's large containers, by field: the
+    /// weight matrices, presence counters and their ledger, electrical
+    /// routes, per-cell state and spike history, and (with morphology) the
+    /// synapse routing caches and morphology synapses. For memory audits
+    /// and planning (`examples/mem_audit.rs` compares the total with the
+    /// allocator's count); the small fields are not listed.
+    pub fn heap_bytes_breakdown(&self) -> Vec<(&'static str, usize)> {
+        let f = |m: &Array2<f64>| m.len() * std::mem::size_of::<f64>();
+        let fs = |v: &[Array2<f64>]| v.iter().map(f).sum::<usize>();
+        let p = |v: &[PresenceCounts]| v.iter().map(PresenceCounts::heap_bytes).sum::<usize>();
+        #[allow(unused_mut)]
+        let mut out = vec![
+            ("w_in", f(&self.w_in)),
+            ("w_hh_fwd", fs(&self.w_hh_fwd)),
+            ("w_hh_bwd", fs(&self.w_hh_bwd)),
+            ("w_hh_rec", fs(&self.w_hh_rec)),
+            ("w_out", f(&self.w_out)),
+            ("w_gap", fs(&self.w_gap)),
+            ("conn_presence_in", self.conn_presence_in.heap_bytes()),
+            ("conn_presence_fwd", p(&self.conn_presence_fwd)),
+            ("conn_presence_bwd", p(&self.conn_presence_bwd)),
+            ("conn_presence_rec", p(&self.conn_presence_rec)),
+            ("conn_presence_out", self.conn_presence_out.heap_bytes()),
+            (
+                "presence ledger",
+                self.slow_maintenance.presence.heap_bytes(),
+            ),
+            (
+                "gap_routes",
+                self.gap_routes
+                    .iter()
+                    .flatten()
+                    .map(|r| r.capacity() * std::mem::size_of::<(usize, f64)>())
+                    .sum(),
+            ),
+            (
+                "per-cell state and spike history",
+                self.resident_state_bytes(),
+            ),
+        ];
+        #[cfg(all(feature = "morpho", feature = "growth3d"))]
+        {
+            let maps = self.syn_in_map.heap_bytes()
+                + self.syn_out_map.heap_bytes()
+                + [&self.syn_fwd_map, &self.syn_bwd_map, &self.syn_rec_map]
+                    .iter()
+                    .flat_map(|v| v.iter())
+                    .map(SynapseIndexMap::heap_bytes)
+                    .sum::<usize>();
+            let lists = |v: &[Vec<(usize, usize)>]| {
+                v.iter()
+                    .map(|r| r.capacity() * std::mem::size_of::<(usize, usize)>())
+                    .sum::<usize>()
+            };
+            let recv = lists(&self.recv_in)
+                + lists(&self.recv_out)
+                + [&self.recv_fwd, &self.recv_bwd, &self.recv_rec]
+                    .iter()
+                    .flat_map(|v| v.iter())
+                    .map(|rows| lists(rows))
+                    .sum::<usize>();
+            let paths = (self.syn_ax_len.capacity()
+                + self.syn_den_len.capacity()
+                + self.syn_myelin.capacity())
+                * std::mem::size_of::<f32>()
+                + (self.syn_ax_steps.capacity() + self.syn_den_steps.capacity())
+                    * std::mem::size_of::<usize>();
+            out.push(("synapse index maps", maps));
+            out.push(("synapse receive lists", recv));
+            out.push(("synapse path caches", paths));
+            out.push((
+                "morphology synapses",
+                self.morph.synapses.capacity() * std::mem::size_of::<crate::morphology::Synapse>(),
+            ));
+        }
+        out
     }
 
     /// Approximate bytes of per-cell dynamic state (membranes, synaptic

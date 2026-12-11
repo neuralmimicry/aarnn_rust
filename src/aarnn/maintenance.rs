@@ -551,6 +551,11 @@ impl PresenceTrack {
         (self.words.nrows(), self.cols)
     }
 
+    /// Heap bytes held (one bit per synapse slot plus a clock per row).
+    pub fn heap_bytes(&self) -> usize {
+        (self.words.len() + self.credited.len()) * std::mem::size_of::<u64>()
+    }
+
     /// Presence of a synapse at its row's last flush.
     #[inline]
     pub fn was_present(&self, row: usize, col: usize) -> bool {
