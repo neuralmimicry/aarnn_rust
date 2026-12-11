@@ -1233,3 +1233,136 @@ seeds and lengths:
 - **`zebrafish_0` output.** It depends on the pattern of L0's activity
   through the output gain floor. Matching L0 may not match it.
 - **Closed loop.** Two half steps may not reach the fixed point.
+
+### Fit record (amendment 3)
+
+Written after the fit and before any validation result. The method is
+exactly as pre-registered and has no deviation.
+
+**Timeline (11 Dec 2026, UTC).**
+
+| time | event |
+|---|---|
+| 18:31:42 | pre-registration committed as `7b4859eb` (pushed 18:31:46) |
+| 18:32 | open-loop ratios `r_0` computed from the legacy fit runs (`amend2/fit/F3_*`) |
+| 18:33-18:48 | block runs at `r_0` (`B0_*`) |
+| 18:49-19:06 | block runs at `r_1` (`B1_*`) |
+| 19:06 | `r_2` computed, table written, binaries built |
+| 19:20:42 | first validation run started |
+
+**Fit runs.**
+- All fit runs use seed 99, `uniform` 20 Hz, the fit lengths, and the
+  amendment-2 probe binary `26c4ef2f...` with explicit ratio files.
+- Outputs are in `nmda-mg-block-retune/amend3/fit/`:
+  - `B0_*`, `B1_*`: the block runs, with voltage histograms reduced to
+    quantiles;
+  - `ratios/*_r0.json`, `*_r1.json`: the ratio files the runs used;
+  - `ratios/*_r2_table.json`: the fit with every closed-loop step.
+- The table regenerates exactly from the committed outputs (`isi_fit.py
+  --legacy amend2/fit/F3_... --block0 amend3/fit/B0_... --block1
+  amend3/fit/B1_...`).
+
+Fit seed against the legacy run of the same network (`F3_*`). Candidate 2
+is amendment 2's table, for reference.
+
+| network | series | candidate 2 | block run at `r_0` | block run at `r_1` |
+|---|---|---|---|---|
+| shared brain | L0 / L1 | -1.0 % / +15.8 % | +4.7 % / +13.5 % | +6.6 % / +11.5 % |
+| shared brain | output drive (legacy 0.334); output silent in every run, legacy too | 0.346 | **-0.087** | **-0.626** |
+| `nao_0` / `nao_webots_body` / `nao_plus_body` | L0 | -8.2 / -8.6 / -9.4 % | -9.0 / -9.2 / -9.2 % | -5.5 / -6.0 / -6.0 % |
+| `zebrafish_0` | L0 / output | -8.1 % / +22.2 % | -8.3 % / +30.6 % | -6.2 % / +33.3 % |
+| `celegans_0` | hidden / output | -1.8 % / -9.9 % | +14.7 % / +8.8 % | +15.9 % / +13.6 % |
+| C. elegans frozen | hidden / output | -3.3 % / -10.6 % | +10.0 % / -5.4 % | +12.1 % / +3.7 % |
+
+**Ratios.** Every family uses legacy 0.25. The window is each type's
+spike-weighted geometric-mean interspike interval, bounded to 2-50 ms;
+"all-step" marks types fitted on their whole subthreshold charge.
+`Q_mg / Q_legacy` is the charge the block passed on its own trajectory in
+the `r_0` and `r_1` runs, against the legacy charge.
+
+| family | entry | window | `r_0` | `r_1` | `r_2` (final) | `Q_mg / Q_legacy` at `r_0`, `r_1` |
+|---|---|---|---|---|---|---|
+| shared brain (HumanBrain 0.04) | `*` | 16.9 ms | 0.1700 | 0.1825 | 0.1887 | 0.868, 0.935 |
+| | `<default>` (the output stage) | all-step | 0.2083 | 0.3002 | **0.5905** | **0.481, 0.258** |
+| | Interneuron | 50 ms | 0.1840 | 0.2013 | 0.2123 | 0.835, 0.899 |
+| | L2/3 pyramidal | 32.2 ms | 0.1825 | 0.1960 | 0.2027 | 0.867, 0.935 |
+| | L5 pyramidal | 16.7 ms | 0.1646 | 0.1711 | 0.1739 | 0.925, 0.968 |
+| | L6 corticothalamic | 35.4 ms | 0.1820 | 0.1947 | 0.2010 | 0.873, 0.938 |
+| | PV | 7.0 ms | 0.1729 | 0.1859 | 0.1924 | 0.866, 0.934 |
+| | Pyramidal | 50 ms | 0.1925 | 0.2427 | 0.2364 | 0.629, 1.054 |
+| | SOM | 15.6 ms | 0.1690 | 0.1782 | 0.1833 | 0.899, 0.945 |
+| | VIP | 27.4 ms | 0.1736 | 0.1818 | 0.1890 | 0.912, 0.925 |
+| NAO fleet (HumanBrain 0.06) | `*` | 4.9 ms | 0.1845 | 0.1907 | 0.1928 | 0.936, 0.978 |
+| | Pyramidal | 5.9 ms | 0.2691 | 0.2949 | 0.3009 | 0.833, 0.961 |
+| | Sensory | 6.2 ms | 0.2940 | 0.3280 | 0.3333 | 0.803, 0.969 |
+| | Interneuron | 3.8 ms | 0.1411 | 0.1484 | 0.1513 | 0.904, 0.962 |
+| | Motor | 3.9 ms | 0.1392 | 0.1380 | 0.1375 | 1.017, 1.008 |
+| | Neuromodulatory | 5.5 ms | 0.1550 | 0.1553 | 0.1555 | 0.996, 0.998 |
+| `zebrafish_0` (ZebraFish 0.025) | `*` | 5.4 ms | 0.2361 | 0.2476 | 0.2512 | 0.909, 0.971 |
+| | Sensory | 6.7 ms | 0.2811 | 0.3045 | 0.3145 | 0.852, 0.938 |
+| | Motor (L0 and the output stage) | 6.6 ms | 0.2543 | 0.2743 | 0.2780 | 0.859, 0.973 |
+| | Interneuron | 3.4 ms | 0.1896 | 0.1938 | 0.1958 | 0.956, 0.980 |
+| C. elegans (NematodeWorm 0.02) | `*` | 50 ms | 0.2419 | 0.2452 | 0.2466 | 0.974, 0.989 |
+| | body-wall muscle | 50 ms | 0.2375 | 0.2626 | 0.2747 | 0.818, 0.914 |
+| | motor ACh / GABA | 50 ms | 0.2501 / 0.2082 | 0.2585 / 0.2293 | 0.2610 / 0.2372 | 0.936, 0.981 / 0.824, 0.934 |
+| | interneuron ACh / glutamate | 50 ms | 0.2523 / 0.2532 | 0.2449 / 0.2561 | 0.2413 / 0.2505 | 1.061, 1.030 / 0.978, 1.045 |
+| | sensory glutamate | 50 ms | 0.2558 | 0.2507 | 0.2500 | 1.041, 1.006 |
+| | pharyngeal ACh / glutamate | 50 ms | 0.2390 / 0.2338 | 0.2178 / 0.2159 | 0.2069 / 0.2084 | 1.203, 1.108 / 1.173, 1.073 |
+| | others (6 entries) | 50 ms or all-step | 0.257-0.297 | | 0.265-0.318 | |
+
+**What the fit shows.**
+- **The closed loop converges for every entry but one.** After the `r_1`
+  run, every entry's charge is within 11 % of legacy, most within 5 %, all
+  but the shared brain's output stage.
+- **The shared brain's output stage diverges.** Its charge fell as its
+  ratio rose (0.48 of legacy at 0.208, then 0.26 at 0.300). The drive into
+  it went negative (0.334 under legacy, then -0.087, then -0.626), because
+  the hidden layers fire more and inhibit it more. The pre-registered rule
+  then gives 0.5905, and no further step is taken.
+  - That ratio compensates for less input, not for the gate.
+  - Check A decides whether it holds.
+- **Consequence outside the checks.** The shared brain family's `<default>`
+  entry is also what the conversion gives the network default biology of
+  any HumanBrain 0.04 config. Two kinds of network get 0.5905 for the
+  network default and for every type added after load:
+  - a template config whose clumping types are added after load (the
+    tenant startup template);
+  - a new human network built from `NetworkConfig::default()` under the
+    block.
+  - If amendment 3 passes, this needs a decision before deploy.
+- **The saturated NAO L0s move from about -9 % to about -6 %.**
+- **The `zebrafish_0` output does not follow L0.** L0 moves from -8.3 % to
+  -6.2 %, but the output rises from +30.6 % to +33.3 % (pre-registered
+  risk).
+- **C. elegans is now above legacy on the fit seed** (hidden +12 to +16 %).
+  Check B uses the scripted protocol, which amendment 2 found deeper than
+  the fit seed in the other direction.
+
+**Code and binaries.**
+- The code is `6d515263`: the table, `isi_fit.py`, the configs and tests.
+- The validation binaries (`~/.cache/aarnn-nmda-retune/bin6`, sha256):
+  - `output_silence_probe` `4a780c61cfa771c8...`;
+  - `celegans_depth_probe` `343218999330fe72...`;
+  - `nmda_retune_configs` `b2625701516644ba...`.
+- They were built from the working tree whose `src/` and `examples/`
+  equal `6d515263` except for three tests, which were edited after the
+  build and do not enter the binaries.
+
+**Tests.**
+- `cargo test --lib` for `nmda`, `dynamics`, `neuron_kernels`,
+  `mg_block` and `config::tests`: 53 passed, including the 12
+  `nmda_retune` tests.
+- Three `nmda_retune` tests asserted amendment 2's values and were updated:
+  - the network default now has its own entry;
+  - a profile type's ratio is now below 0.3, not 0.2;
+  - a save/load equality no longer depends on serde_json reading a float
+    back to the last ulp.
+- The first test run reused a stale test binary from another worktree
+  that shared the target directory. It was deleted and rebuilt before the
+  run reported here.
+
+**Repository configs.**
+- The five configs were rewritten from their state before the retune.
+- Only the NMDA ratios change against amendment 2, and they reload
+  unchanged (`nmda_retune_configs` reports the gate field and the fitted
+  ratios).

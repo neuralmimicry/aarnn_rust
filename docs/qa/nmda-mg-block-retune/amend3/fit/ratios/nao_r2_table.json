@@ -1,0 +1,230 @@
+{
+  "block0_runs": [
+    "out4/B0_nao/nao0_b0_s99.json",
+    "out4/B0_nao/naowb_b0_s99.json",
+    "out4/B0_nao/naopb_b0_s99.json"
+  ],
+  "block1_runs": [
+    "out4/B1_nao/nao0_b1_s99.json",
+    "out4/B1_nao/naowb_b1_s99.json",
+    "out4/B1_nao/naopb_b1_s99.json"
+  ],
+  "entries": {
+    "*": {
+      "basis": "spike",
+      "closed_loop": 1.0450917466197516,
+      "legacy_nmda_charge": 543.1468527079847,
+      "mg_nmda_charge": 735.8897774565156,
+      "r0": 0.1845204503945157,
+      "ratio": 0.19284079978986762,
+      "samples": 235381.0,
+      "spikes": 10229.0,
+      "steps": [
+        {
+          "Q_legacy": 135.7867131769962,
+          "Q_mg_k": 127.16051647765131,
+          "basis": "spike",
+          "block_rate_hz": 39.46965963737701,
+          "block_samples": 235396.0,
+          "block_spikes": 9291.0,
+          "r_k": 0.1845204503945157,
+          "r_next": 0.1906764257418199,
+          "stage": "block0"
+        },
+        {
+          "Q_legacy": 135.7867131769962,
+          "Q_mg_k": 132.75577819117615,
+          "basis": "spike",
+          "block_rate_hz": 40.93624397746488,
+          "block_samples": 235366.0,
+          "block_spikes": 9635.0,
+          "r_k": 0.1906764257418199,
+          "r_next": 0.19284079978986762,
+          "stage": "block1"
+        }
+      ],
+      "window_ms": 4.857870925093849
+    },
+    "Interneuron": {
+      "basis": "spike",
+      "closed_loop": 1.072423552470881,
+      "legacy_nmda_charge": 377.9400260903512,
+      "mg_nmda_charge": 669.7439657220366,
+      "r0": 0.1410763087961913,
+      "ratio": 0.15129355624869045,
+      "samples": 40750.0,
+      "spikes": 3064.0,
+      "steps": [
+        {
+          "Q_legacy": 94.4850065225878,
+          "Q_mg_k": 85.40265646224795,
+          "basis": "spike",
+          "block_rate_hz": 71.61584773742474,
+          "block_samples": 41192.0,
+          "block_spikes": 2950.0,
+          "r_k": 0.1410763087961913,
+          "r_next": 0.14838836405028086,
+          "stage": "block0"
+        },
+        {
+          "Q_legacy": 94.4850065225878,
+          "Q_mg_k": 90.89117720846865,
+          "basis": "spike",
+          "block_rate_hz": 72.83002250709463,
+          "block_samples": 40876.0,
+          "block_spikes": 2977.0,
+          "r_k": 0.14838836405028086,
+          "r_next": 0.15129355624869045,
+          "stage": "block1"
+        }
+      ],
+      "window_ms": 3.753257977352665
+    },
+    "Motor": {
+      "basis": "spike",
+      "closed_loop": 0.9879322539324107,
+      "legacy_nmda_charge": 555.7143219247322,
+      "mg_nmda_charge": 998.1804258012356,
+      "r0": 0.1391818321519034,
+      "ratio": 0.1375022211442724,
+      "samples": 66000.0,
+      "spikes": 1522.0,
+      "steps": [
+        {
+          "Q_legacy": 138.92858048118305,
+          "Q_mg_k": 141.24589496414532,
+          "basis": "spike",
+          "block_rate_hz": 21.59090909090909,
+          "block_samples": 66000.0,
+          "block_spikes": 1425.0,
+          "r_k": 0.1391818321519034,
+          "r_next": 0.1380353849995497,
+          "stage": "block0"
+        },
+        {
+          "Q_legacy": 138.92858048118305,
+          "Q_mg_k": 140.00805837168298,
+          "basis": "spike",
+          "block_rate_hz": 21.651515151515152,
+          "block_samples": 66000.0,
+          "block_spikes": 1429.0,
+          "r_k": 0.1380353849995497,
+          "r_next": 0.1375022211442724,
+          "stage": "block1"
+        }
+      ],
+      "window_ms": 3.942097899078959
+    },
+    "Neuromodulatory": {
+      "basis": "spike",
+      "closed_loop": 1.0027957023258571,
+      "legacy_nmda_charge": 661.4515542983527,
+      "mg_nmda_charge": 1066.614730228951,
+      "r0": 0.15503525676894853,
+      "ratio": 0.15546868919688733,
+      "samples": 19000.0,
+      "spikes": 991.0,
+      "steps": [
+        {
+          "Q_legacy": 165.36288857458817,
+          "Q_mg_k": 164.75773844057198,
+          "basis": "spike",
+          "block_rate_hz": 51.48051948051948,
+          "block_samples": 19250.0,
+          "block_spikes": 991.0,
+          "r_k": 0.15503525676894853,
+          "r_next": 0.15531971568423608,
+          "stage": "block0"
+        },
+        {
+          "Q_legacy": 165.36288857458817,
+          "Q_mg_k": 165.04613170541253,
+          "basis": "spike",
+          "block_rate_hz": 51.87409401532408,
+          "block_samples": 19316.0,
+          "block_spikes": 1002.0,
+          "r_k": 0.15531971568423608,
+          "r_next": 0.15546868919688733,
+          "stage": "block1"
+        }
+      ],
+      "window_ms": 5.549926823465897
+    },
+    "Pyramidal": {
+      "basis": "spike",
+      "closed_loop": 1.118182112213838,
+      "legacy_nmda_charge": 696.440048935839,
+      "mg_nmda_charge": 646.9970748837256,
+      "r0": 0.2691047904123055,
+      "ratio": 0.300908162950094,
+      "samples": 89810.0,
+      "spikes": 3506.0,
+      "steps": [
+        {
+          "Q_legacy": 174.11001223395974,
+          "Q_mg_k": 144.96320012108382,
+          "basis": "spike",
+          "block_rate_hz": 33.34674804927673,
+          "block_samples": 89454.0,
+          "block_spikes": 2983.0,
+          "r_k": 0.2691047904123055,
+          "r_next": 0.2949201309182049,
+          "stage": "block0"
+        },
+        {
+          "Q_legacy": 174.11001223395974,
+          "Q_mg_k": 167.2494288870003,
+          "basis": "spike",
+          "block_rate_hz": 35.47146179996422,
+          "block_samples": 89424.0,
+          "block_spikes": 3172.0,
+          "r_k": 0.2949201309182049,
+          "r_next": 0.300908162950094,
+          "stage": "block1"
+        }
+      ],
+      "window_ms": 5.9354988881769
+    },
+    "Sensory": {
+      "basis": "spike",
+      "closed_loop": 1.1337927851937064,
+      "legacy_nmda_charge": 745.2089841535967,
+      "mg_nmda_charge": 633.7388911806253,
+      "r0": 0.2939731940568252,
+      "ratio": 0.3333046864619778,
+      "samples": 19821.0,
+      "spikes": 1146.0,
+      "steps": [
+        {
+          "Q_legacy": 186.30224603839918,
+          "Q_mg_k": 149.63328419976227,
+          "basis": "spike",
+          "block_rate_hz": 48.30769230769231,
+          "block_samples": 19500.0,
+          "block_spikes": 942.0,
+          "r_k": 0.2939731940568252,
+          "r_next": 0.32802177353411544,
+          "stage": "block0"
+        },
+        {
+          "Q_legacy": 186.30224603839918,
+          "Q_mg_k": 180.44323113638913,
+          "basis": "spike",
+          "block_rate_hz": 53.41772151898734,
+          "block_samples": 19750.0,
+          "block_spikes": 1055.0,
+          "r_k": 0.32802177353411544,
+          "r_next": 0.3333046864619778,
+          "stage": "block1"
+        }
+      ],
+      "window_ms": 6.169687985866959
+    }
+  },
+  "legacy_ratio": 0.25,
+  "legacy_runs": [
+    "out2/F3_nao/nao0_legacy_s99.json",
+    "out2/F3_nao/naowb_legacy_s99.json",
+    "out2/F3_nao/naopb_legacy_s99.json"
+  ]
+}
