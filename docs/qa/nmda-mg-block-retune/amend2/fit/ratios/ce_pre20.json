@@ -1,0 +1,13 @@
+{
+  "*": 0.227057,
+  "Interneuron:acetylcholine": 0.236256,
+  "Interneuron:glutamate": 0.2362,
+  "Motor:GABA": 0.19799,
+  "Motor:acetylcholine": 0.231686,
+  "Muscle:body_wall": 0.218915,
+  "Neuromodulatory:dopamine": 0.242435,
+  "Neuromodulatory:serotonin": 0.257649,
+  "Pharyngeal:acetylcholine": 0.229519,
+  "Pharyngeal:glutamate": 0.21785,
+  "Sensory:glutamate": 0.237713
+}

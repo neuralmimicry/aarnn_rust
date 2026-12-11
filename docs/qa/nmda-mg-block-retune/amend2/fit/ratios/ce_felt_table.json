@@ -1,0 +1,150 @@
+{
+  "form": "felt",
+  "legacy_ratio": 0.25,
+  "runs": [
+    "F_ce/cewb_legacy_s99.json",
+    "F_ce/cefz_legacy_s99.json"
+  ],
+  "types": {
+    "*": {
+      "ampa_charge": 5.334010518246683,
+      "deposits": 1656.6354138024394,
+      "g_legacy_per_deposit": 0.3644797155733814,
+      "legacy_nmda_charge": 39.6268697965298,
+      "mg_nmda_charge": 35.94936141130934,
+      "ratio": 0.28002993823315747,
+      "upstroke_fired_fraction": 0.9248291571753986,
+      "upstroke_fraction": 0.0022060301507537687
+    },
+    "Interneuron:acetylcholine": {
+      "ampa_charge": 5.487260651673822,
+      "deposits": 315.7539856922923,
+      "g_legacy_per_deposit": 0.3675916915535117,
+      "legacy_nmda_charge": 36.21105733920374,
+      "mg_nmda_charge": 33.50816421317503,
+      "ratio": 0.2741149711687233,
+      "upstroke_fired_fraction": 0.7948717948717948,
+      "upstroke_fraction": 0.002108108108108108
+    },
+    "Interneuron:glutamate": {
+      "ampa_charge": 5.150458116074515,
+      "deposits": 72.63343990222629,
+      "g_legacy_per_deposit": 0.36342805079972074,
+      "legacy_nmda_charge": 38.6390763026732,
+      "mg_nmda_charge": 34.15941705708914,
+      "ratio": 0.28860582565796983,
+      "upstroke_fired_fraction": 0.5714285714285714,
+      "upstroke_fraction": 0.0005833333333333334
+    },
+    "Interneuron:neuropeptide": {
+      "ampa_charge": 5.3560833619410815,
+      "deposits": 22.809356421715567,
+      "g_legacy_per_deposit": 0.36406124534312917,
+      "legacy_nmda_charge": 31.514575635266567,
+      "mg_nmda_charge": 29.495027228899733,
+      "ratio": 0.2709158737173583,
+      "upstroke_fired_fraction": 0.0,
+      "upstroke_fraction": 0.0003333333333333333
+    },
+    "Motor:GABA": {
+      "ampa_charge": 5.2809300699995045,
+      "deposits": 105.19992463849476,
+      "g_legacy_per_deposit": 0.3781498673449185,
+      "legacy_nmda_charge": 47.61675855733652,
+      "mg_nmda_charge": 52.28162716462071,
+      "ratio": 0.22518723712813804,
+      "upstroke_fired_fraction": 0.9722222222222222,
+      "upstroke_fraction": 0.00288
+    },
+    "Motor:acetylcholine": {
+      "ampa_charge": 5.425693801646861,
+      "deposits": 553.1294741916295,
+      "g_legacy_per_deposit": 0.36191585808077226,
+      "legacy_nmda_charge": 38.930319386833375,
+      "mg_nmda_charge": 34.620389830155396,
+      "ratio": 0.2869067856749506,
+      "upstroke_fired_fraction": 0.9456521739130435,
+      "upstroke_fraction": 0.001978494623655914
+    },
+    "Muscle:body_wall": {
+      "ampa_charge": 5.288808519209435,
+      "deposits": 22.44254793497867,
+      "g_legacy_per_deposit": 0.4022445381259599,
+      "legacy_nmda_charge": 57.574097231155505,
+      "mg_nmda_charge": 49.941806317117646,
+      "ratio": 0.29273112271532303,
+      "upstroke_fired_fraction": 0.9946524064171123,
+      "upstroke_fraction": 0.003936842105263158
+    },
+    "Neuromodulatory:dopamine": {
+      "ampa_charge": 5.294727552922903,
+      "deposits": 63.83881303009262,
+      "g_legacy_per_deposit": 0.36468160653364334,
+      "legacy_nmda_charge": 43.450048439673935,
+      "mg_nmda_charge": 39.311324686100555,
+      "ratio": 0.28041694424467234,
+      "upstroke_fired_fraction": 0.5,
+      "upstroke_fraction": 0.002
+    },
+    "Neuromodulatory:serotonin": {
+      "ampa_charge": 5.252059426488897,
+      "deposits": 61.729299300494745,
+      "g_legacy_per_deposit": 0.35332939932923,
+      "legacy_nmda_charge": 25.36485001703594,
+      "mg_nmda_charge": 22.19279701182246,
+      "ratio": 0.2968110226788425,
+      "upstroke_fired_fraction": 0.875,
+      "upstroke_fraction": 0.004
+    },
+    "Pharyngeal:acetylcholine": {
+      "ampa_charge": 4.330787093715214,
+      "deposits": 48.31800316911055,
+      "g_legacy_per_deposit": 0.3592911205781566,
+      "legacy_nmda_charge": 29.05790281346381,
+      "mg_nmda_charge": 24.890910957660395,
+      "ratio": 0.3006683700372882,
+      "upstroke_fired_fraction": 0.8333333333333334,
+      "upstroke_fraction": 0.0013333333333333333
+    },
+    "Pharyngeal:glutamate": {
+      "ampa_charge": 5.655563603743135,
+      "deposits": 45.62746460350834,
+      "g_legacy_per_deposit": 0.3563862046576422,
+      "legacy_nmda_charge": 38.53496355373252,
+      "mg_nmda_charge": 32.84857744762492,
+      "ratio": 0.30227800547186306,
+      "upstroke_fired_fraction": 0.8888888888888888,
+      "upstroke_fraction": 0.003
+    },
+    "Pharyngeal:unknown": {
+      "ampa_charge": 5.227042165497172,
+      "deposits": 23.778635332290854,
+      "g_legacy_per_deposit": 0.35814266393546396,
+      "legacy_nmda_charge": 21.7584012953175,
+      "mg_nmda_charge": 18.334981000448686,
+      "ratio": 0.31529287971920644,
+      "upstroke_fired_fraction": 1.0,
+      "upstroke_fraction": 0.0026666666666666666
+    },
+    "Sensory:acetylcholine": {
+      "ampa_charge": 5.19977014763031,
+      "deposits": 25.3950835181773,
+      "g_legacy_per_deposit": 0.3584717292237847,
+      "legacy_nmda_charge": 51.460697637502705,
+      "mg_nmda_charge": 44.67709661756745,
+      "ratio": 0.29295884262261984,
+      "upstroke_fired_fraction": 1.0,
+      "upstroke_fraction": 0.0008571428571428571
+    },
+    "Sensory:glutamate": {
+      "ampa_charge": 5.217304328352826,
+      "deposits": 278.1617504429605,
+      "g_legacy_per_deposit": 0.3632057978377841,
+      "legacy_nmda_charge": 43.48839868847283,
+      "mg_nmda_charge": 38.36508686500088,
+      "ratio": 0.28863992876301475,
+      "upstroke_fired_fraction": 0.8,
+      "upstroke_fraction": 0.0014
+    }
+  }
+}

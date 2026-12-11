@@ -796,8 +796,18 @@ fn decode_snapshot_metadata_from_reader<R: Read>(reader: R) -> anyhow::Result<Sn
     }
     let profile_source = serde_json::Value::Object(profile_source);
     let mut net: crate::config::NetworkConfig = serde_json::from_value(net_value)?;
+    crate::aarnn::nmda_retune::prepare_legacy_nmda_fields(&mut net, &present_net_fields);
     if let Some(profile) = infer_snapshot_biomimicry_profile(&profile_source) {
         backfill_aarnn_biomimicry_profile_missing_fields(&mut net, profile, &present_net_fields);
+    }
+    // A snapshot written before the NMDA gate became selectable was tuned
+    // and trained under the legacy gate: give its cell types the NMDA ratios
+    // that carry the same charge under the Mg2+ block (after the profile
+    // backfill, which may supply the legacy sensitivity).
+    if let Some(migration) =
+        crate::aarnn::nmda_retune::migrate_legacy_nmda_tuning(&mut net, &present_net_fields)
+    {
+        migration.log_once();
     }
     // Snapshots without explicit sensory modality tags: classify the
     // connectome's sensory channel names (e.g. `celegans_s_08_light_left`)
@@ -7808,7 +7818,7 @@ impl Runner {
     /// Import a `NetworkConfig` from JSON and reset internal caches safely.
     #[allow(dead_code)]
     pub fn import_config_json(&mut self, s: &str) -> anyhow::Result<()> {
-        let mut cfg: crate::config::NetworkConfig = serde_json::from_str(s)?;
+        let mut cfg = crate::aarnn::nmda_retune::network_config_from_json_str(s)?;
         cfg.deployment.migrate_legacy_import();
         // Apply config and reset runner keeping current weights/topology
         self.net = cfg;

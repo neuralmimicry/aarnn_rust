@@ -1985,7 +1985,7 @@ fn payload_with_updated_deployment(payload: &str, deployment: &DeploymentConfig)
         snapshot.net.deployment = deployment.clone();
         return serde_json::to_string(&snapshot).ok();
     }
-    if let Ok(mut cfg) = serde_json::from_str::<NetworkConfig>(payload) {
+    if let Ok(mut cfg) = crate::aarnn::nmda_retune::network_config_from_json_str(payload) {
         cfg.deployment = deployment.clone();
         return serde_json::to_string(&cfg).ok();
     }
@@ -1999,7 +1999,7 @@ fn network_config_from_config_payload(payload: &str) -> Option<NetworkConfig> {
     if crate::runner::decode_snapshot_metadata_with_profile_backfill(payload).is_ok() {
         return None;
     }
-    serde_json::from_str::<NetworkConfig>(payload).ok()
+    crate::aarnn::nmda_retune::network_config_from_json_str(payload).ok()
 }
 
 fn network_config_from_payload(payload: &str) -> Option<NetworkConfig> {
@@ -2009,7 +2009,7 @@ fn network_config_from_payload(payload: &str) -> Option<NetworkConfig> {
     if let Ok(snapshot) = crate::runner::decode_snapshot_metadata_with_profile_backfill(payload) {
         return Some(snapshot.net);
     }
-    serde_json::from_str::<NetworkConfig>(payload).ok()
+    crate::aarnn::nmda_retune::network_config_from_json_str(payload).ok()
 }
 
 fn network_config_shape_compatible(
@@ -6960,27 +6960,29 @@ fn decode_config_payload(bytes: &[u8]) -> (ConfigFingerprint, ConfigPayload) {
                 ConfigPayload::Snapshot(Box::new(snapshot)),
             )
         }
-        Err(snapshot_error) => match serde_json::from_slice::<NetworkConfig>(bytes) {
-            Ok(config) => (
-                ConfigFingerprint {
-                    raw,
-                    config: network_config_fingerprint(&config),
-                    snapshot: None,
-                },
-                ConfigPayload::Config(Box::new(config)),
-            ),
-            Err(config_error) => (
-                ConfigFingerprint {
-                    raw,
-                    // Domain-separated from every decoded config hash.
-                    config: raw,
-                    snapshot: None,
-                },
-                ConfigPayload::Invalid(format!(
-                    "not a snapshot ({snapshot_error}) and not a network config ({config_error})"
-                )),
-            ),
-        },
+        Err(snapshot_error) => {
+            match crate::aarnn::nmda_retune::network_config_from_json_slice(bytes) {
+                Ok(config) => (
+                    ConfigFingerprint {
+                        raw,
+                        config: network_config_fingerprint(&config),
+                        snapshot: None,
+                    },
+                    ConfigPayload::Config(Box::new(config)),
+                ),
+                Err(config_error) => (
+                    ConfigFingerprint {
+                        raw,
+                        // Domain-separated from every decoded config hash.
+                        config: raw,
+                        snapshot: None,
+                    },
+                    ConfigPayload::Invalid(format!(
+                        "not a snapshot ({snapshot_error}) and not a network config ({config_error})"
+                    )),
+                ),
+            }
+        }
     }
 }
 
@@ -15822,7 +15824,7 @@ impl DistributedNeuromorphic for DistributedNode {
         }
         let req = request.into_inner();
         let req_json = req.config_json;
-        let config: crate::config::NetworkConfig = serde_json::from_str(&req_json)
+        let config = crate::aarnn::nmda_retune::network_config_from_json_str(&req_json)
             .map_err(|e| Status::invalid_argument(format!("Invalid config JSON: {}", e)))?;
 
         let sim_time_ms = req.sim_time_ms;
