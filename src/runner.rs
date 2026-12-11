@@ -796,6 +796,7 @@ fn decode_snapshot_metadata_from_reader<R: Read>(reader: R) -> anyhow::Result<Sn
     }
     let profile_source = serde_json::Value::Object(profile_source);
     let mut net: crate::config::NetworkConfig = serde_json::from_value(net_value)?;
+    crate::aarnn::nmda_retune::prepare_legacy_nmda_fields(&mut net, &present_net_fields);
     if let Some(profile) = infer_snapshot_biomimicry_profile(&profile_source) {
         backfill_aarnn_biomimicry_profile_missing_fields(&mut net, profile, &present_net_fields);
     }

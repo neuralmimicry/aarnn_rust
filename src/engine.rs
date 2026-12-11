@@ -36,7 +36,12 @@ pub struct EngineSpec {
     pub lif: LIFParams,
     #[serde(default)]
     pub stdp: STDPParams,
-    #[serde(default)]
+    /// Converted from a legacy NMDA tuning on read, like every other
+    /// configuration the engine loads (workspace manifests persist this).
+    #[serde(
+        default,
+        deserialize_with = "crate::aarnn::nmda_retune::deserialize_network_config"
+    )]
     pub net: NetworkConfig,
     #[serde(default = "default_model_name")]
     pub neuron_model: String,

@@ -2560,6 +2560,21 @@ pub fn infer_biomimicry_profile(cfg: &NetworkConfig) -> AarnnBiomimicryProfile {
 }
 
 fn ensure_default_neuron_types(cfg: &mut NetworkConfig) {
+    let existing = cfg.neuron_types.len();
+    add_default_neuron_types(cfg);
+    // Under the Mg2+ block the cell types added here take the network's NMDA
+    // ratio: a legacy-tuned configuration converted at load (or a profile)
+    // has already set it to the block-equivalent value, which the 0.25
+    // default (tuned under the legacy gate) is not.
+    if cfg.aarnn_nmda_gate_model == NmdaGateModel::MgBlock {
+        let ratio = cfg.aarnn_bio.nmda_ratio;
+        for t in &mut cfg.neuron_types[existing..] {
+            t.bio_params.nmda_ratio = ratio;
+        }
+    }
+}
+
+fn add_default_neuron_types(cfg: &mut NetworkConfig) {
     if !cfg.neuron_types.iter().any(|t| t.name == "Pyramidal") {
         cfg.neuron_types.push(NeuronTypeConfig {
             name: "Pyramidal".to_string(),

@@ -70,6 +70,11 @@ fn main() {
             "sensitivity": cfg.aarnn_nmda_voltage_sensitivity,
             "gate": cfg.aarnn_nmda_gate_model,
             "ratios": ratios,
+            "type_ratios": cfg
+                .neuron_types
+                .iter()
+                .map(|t| (t.name.clone(), t.bio_params.nmda_ratio))
+                .collect::<Vec<_>>(),
         });
         println!("{row}");
     }

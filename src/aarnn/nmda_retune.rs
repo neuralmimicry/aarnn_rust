@@ -40,12 +40,20 @@
 //! development and experience in real neurons; it is the parameter through
 //! which neurons themselves set how much NMDA current their synapses carry.
 //!
-//! The operating point of a type is the band of membrane potentials its NMDA
-//! input arrives at, from [`operating_range_mv`]: from below the resting
-//! potential, where synaptic inhibition holds quiet cells, up to the
-//! potential where the cell starts to fire (spiking types) or releases
-//! transmitter half-maximally (graded types). The gate factors are averaged
-//! over that band.
+//! The operating point of a type is the band of membrane potentials over
+//! which its NMDA input decides whether it fires, from
+//! [`operating_range_mv`]: from the resting potential up to the potential
+//! where the cell starts to fire (spiking types) or releases transmitter
+//! half-maximally (graded types). The gate factors are averaged over that
+//! band. The band is where the two gates differ in what matters: the block
+//! acts on the NMDA conductance at every step, so its current grows as an
+//! EPSP depolarises the cell toward threshold (the regenerative NMDA boost of
+//! real neurons), while the legacy gate fixed each deposit's share when it
+//! arrived. Matching the charge over the band from rest to threshold matched
+//! the production shared brain's legacy firing (input layer within 2.3 %);
+//! matching it over the potentials the cells spend most time at (at and below
+//! rest) left the network 14 % too excitable (`docs/qa/nmda-mg-block-retune.md`,
+//! fit record).
 //!
 //! # When it runs
 //!
@@ -69,8 +77,8 @@ use crate::config::{AarnnBioParams, IzhikevichParams, NetworkConfig, NmdaGateMod
 pub const NMDA_GATE_FIELD: &str = "aarnn_nmda_gate_model";
 
 /// Depth (mV) below the resting potential that the operating band of a type
-/// starts at: the hyperpolarisation synaptic inhibition holds quiet cells at
-/// in a driven network.
+/// starts at. Fitted on the production shared brain (11 Dec 2026, candidates
+/// 0, 10 and 40 mV): 0, the band starts at rest.
 pub const OPERATING_BAND_BELOW_REST_MV: f64 = 0.0;
 
 /// Number of evaluation points of the gate averages over the operating band.
@@ -203,7 +211,7 @@ impl NmdaGateMigration {
             }
             parts.push(format!("{name} {:.4}->{:.4}", c.from, c.to));
         }
-        format!(
+        let mut summary = format!(
             "legacy NMDA gate (s={:.3}/mV) -> Mg2+ block; NMDA ratio {}",
             self.sensitivity,
             if parts.is_empty() {
@@ -211,7 +219,24 @@ impl NmdaGateMigration {
             } else {
                 parts.join(", ")
             }
-        )
+        );
+        if self.removes_nmda() {
+            summary.push_str(
+                "; WARNING: this legacy gate passed less charge below threshold than the \
+                 block passes with AMPA alone, so the conversion leaves no NMDA share; \
+                 rebuild the network for the Mg2+ block",
+            );
+        }
+        summary
+    }
+
+    /// True when a cell type that had NMDA receptors ends with none: the
+    /// legacy gate was so steep (s >= ~0.12 per mV) that below threshold it
+    /// delivered less glutamatergic charge per event than AMPA alone does.
+    /// No NMDA share reproduces that under the block; the network has to be
+    /// rebuilt (or retuned by other means) rather than converted.
+    pub fn removes_nmda(&self) -> bool {
+        self.changes.iter().any(|c| c.from > 0.0 && c.to <= 0.0)
     }
 
     /// Log [`Self::summary`] the first time this process converts a network
@@ -224,7 +249,8 @@ impl NmdaGateMigration {
         if logged.contains(&summary) {
             return;
         }
-        crate::nm_log!("[info] NMDA gate migration: {summary}");
+        let level = if self.removes_nmda() { "warn" } else { "info" };
+        crate::nm_log!("[{level}] NMDA gate migration: {summary}");
         logged.push(summary);
     }
 }
@@ -269,7 +295,11 @@ fn migrate_legacy_nmda_tuning_if(
     present_net_fields: &HashSet<String>,
     enabled: bool,
 ) -> Option<NmdaGateMigration> {
-    if present_net_fields.contains(NMDA_GATE_FIELD) || !enabled {
+    if present_net_fields.contains(NMDA_GATE_FIELD) {
+        return None;
+    }
+    restore_omitted_legacy_ratios(cfg, present_net_fields);
+    if !enabled {
         return None;
     }
     let sensitivity = f64::from(cfg.aarnn_nmda_voltage_sensitivity).max(0.0);
@@ -293,6 +323,38 @@ fn migrate_legacy_nmda_tuning_if(
 /// NMDA ratio the built-in profiles and default cell types were tuned with
 /// under the legacy gate (`AarnnBioParams::default`).
 pub const LEGACY_PROFILE_NMDA_RATIO: f64 = 0.25;
+
+/// A legacy document that left out `aarnn_bio` or `neuron_types` got them
+/// from `NetworkConfig::default()`, whose ratios are now the Mg2+-block ones.
+/// Under the legacy release those defaults were [`LEGACY_PROFILE_NMDA_RATIO`];
+/// put that back so the conversion starts from what the network ran with.
+fn restore_omitted_legacy_ratios(cfg: &mut NetworkConfig, present_net_fields: &HashSet<String>) {
+    if !present_net_fields.contains("aarnn_bio") {
+        cfg.aarnn_bio.nmda_ratio = LEGACY_PROFILE_NMDA_RATIO;
+    }
+    if !present_net_fields.contains("neuron_types") {
+        for t in &mut cfg.neuron_types {
+            t.bio_params.nmda_ratio = LEGACY_PROFILE_NMDA_RATIO;
+        }
+    }
+}
+
+/// First step of loading a snapshot header that may predate the gate field,
+/// run right after deserialisation and before any profile backfill. A
+/// document without [`NMDA_GATE_FIELD`] gets the legacy defaults for the NMDA
+/// ratios it left out and, while the conversion is enabled, the legacy gate,
+/// so that profile code applied before [`migrate_legacy_nmda_tuning`] treats
+/// it as the legacy network it is (no profile retune, no inherited ratios).
+/// With the conversion disabled the gate stays the deserialised default.
+pub fn prepare_legacy_nmda_fields(cfg: &mut NetworkConfig, present_net_fields: &HashSet<String>) {
+    if present_net_fields.contains(NMDA_GATE_FIELD) {
+        return;
+    }
+    restore_omitted_legacy_ratios(cfg, present_net_fields);
+    if legacy_nmda_migration_enabled() {
+        cfg.aarnn_nmda_gate_model = NmdaGateModel::LegacyInputSigmoid;
+    }
+}
 
 /// Give a freshly applied biomimicry profile its Mg2+-block NMDA ratios.
 ///
@@ -337,6 +399,18 @@ pub fn network_config_from_json_slice(payload: &[u8]) -> serde_json::Result<Netw
     network_config_from_json_value(serde_json::from_slice(payload)?)
 }
 
+/// Serde `deserialize_with` for a `NetworkConfig` embedded in another
+/// document (e.g. a workspace manifest's engine spec): the same conversion
+/// as [`network_config_from_json_str`].
+pub fn deserialize_network_config<'de, D>(deserializer: D) -> Result<NetworkConfig, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    use serde::Deserialize;
+    let value = serde_json::Value::deserialize(deserializer)?;
+    network_config_from_json_value(value).map_err(serde::de::Error::custom)
+}
+
 fn network_config_from_json_value(value: serde_json::Value) -> serde_json::Result<NetworkConfig> {
     let present: HashSet<String> = value
         .as_object()
@@ -356,9 +430,19 @@ mod tests {
     use crate::config::NeuronTypeConfig;
     use ndarray::Array1;
 
+    /// Block-equivalent ratio of `bio`'s cell with the legacy 0.25 ratio.
+    fn legacy_equivalent(bio: &AarnnBioParams, s: f64) -> f64 {
+        let legacy = AarnnBioParams {
+            nmda_ratio: LEGACY_PROFILE_NMDA_RATIO,
+            ..bio.clone()
+        };
+        mg_equivalent_nmda_ratio(&legacy, s, MgBlock::JAHR_STEVENS)
+    }
+
     fn legacy_config(s: f32) -> serde_json::Value {
         let mut cfg = NetworkConfig::default();
         cfg.aarnn_nmda_voltage_sensitivity = s;
+        cfg.aarnn_bio.nmda_ratio = LEGACY_PROFILE_NMDA_RATIO;
         cfg.neuron_types = vec![
             NeuronTypeConfig {
                 name: "Pyramidal".into(),
@@ -484,6 +568,78 @@ mod tests {
         // potential; the block passes ~30-60 % of it below threshold.
         let r = mg_equivalent_nmda_ratio(&AarnnBioParams::default(), 0.0, MgBlock::JAHR_STEVENS);
         assert!(r > 0.25 && r <= 1.0, "{r}");
+    }
+
+    #[test]
+    fn clumping_types_added_after_conversion_take_the_converted_ratio() {
+        // A template config (no types yet) converted at load: the clumping
+        // design adds its types later, at the network's converted ratio.
+        let mut cfg = network_config_from_json_str(
+            r#"{"clumping_design": "HumanBrain", "aarnn_nmda_voltage_sensitivity": 0.04,
+                "neuron_types": []}"#,
+        )
+        .unwrap();
+        assert_eq!(cfg.aarnn_nmda_gate_model, NmdaGateModel::MgBlock);
+        let r = cfg.aarnn_bio.nmda_ratio;
+        assert!(r > 0.1 && r < 0.25, "{r}");
+        crate::config::apply_clumping_design(&mut cfg, crate::config::ClumpingDesign::HumanBrain);
+        assert!(!cfg.neuron_types.is_empty());
+        for t in &cfg.neuron_types {
+            assert_eq!(t.bio_params.nmda_ratio, r, "{}", t.name);
+        }
+    }
+
+    #[test]
+    fn profiles_give_block_equivalent_ratios_only_under_the_block() {
+        // NetworkConfig::default() applies the human profile.
+        let cfg = NetworkConfig::default();
+        // The sensitivity is an f32 0.04 in the config.
+        let expected = legacy_equivalent(&cfg.aarnn_bio, f64::from(0.04_f32));
+        assert!((cfg.aarnn_bio.nmda_ratio - expected).abs() < 1e-12);
+        assert!(!cfg.neuron_types.is_empty());
+        for t in &cfg.neuron_types {
+            let r = t.bio_params.nmda_ratio;
+            assert!(r > 0.15 && r < 0.2, "{} {r}", t.name);
+        }
+        let mut legacy = NetworkConfig {
+            aarnn_nmda_gate_model: NmdaGateModel::LegacyInputSigmoid,
+            neuron_types: Vec::new(),
+            ..NetworkConfig::default()
+        };
+        crate::config::apply_aarnn_celegans_biomimicry_defaults(&mut legacy);
+        assert_eq!(legacy.aarnn_bio.nmda_ratio, LEGACY_PROFILE_NMDA_RATIO);
+        for t in &legacy.neuron_types {
+            assert_eq!(
+                t.bio_params.nmda_ratio, LEGACY_PROFILE_NMDA_RATIO,
+                "{}",
+                t.name
+            );
+        }
+    }
+
+    #[test]
+    fn omitted_ratios_convert_from_the_legacy_defaults() {
+        // A legacy header that leaves out aarnn_bio and neuron_types ran with
+        // 0.25 everywhere; the result must match an explicit 0.25 header.
+        let bare =
+            network_config_from_json_str(r#"{"aarnn_nmda_voltage_sensitivity": 0.04}"#).unwrap();
+        let expected = legacy_equivalent(&bare.aarnn_bio, f64::from(0.04_f32));
+        assert!((bare.aarnn_bio.nmda_ratio - expected).abs() < 1e-12);
+        assert!(!bare.neuron_types.is_empty());
+        for t in &bare.neuron_types {
+            let want = legacy_equivalent(&t.bio_params, f64::from(0.04_f32));
+            assert!((t.bio_params.nmda_ratio - want).abs() < 1e-12, "{}", t.name);
+        }
+    }
+
+    #[test]
+    fn engine_spec_converts_its_embedded_network() {
+        let spec: crate::engine::EngineSpec = serde_json::from_value(serde_json::json!({
+            "net": legacy_config(0.04),
+        }))
+        .unwrap();
+        assert_eq!(spec.net.aarnn_nmda_gate_model, NmdaGateModel::MgBlock);
+        assert!(spec.net.neuron_types[0].bio_params.nmda_ratio < 0.25);
     }
 
     #[test]
