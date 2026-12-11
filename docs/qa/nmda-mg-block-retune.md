@@ -1778,3 +1778,152 @@ legacy fails against itself.
   satisfies every observable at once. Hidden rates and output drive may
   pull in different directions.
 - **Zebrafish output.** It may not follow L0 inside the box.
+
+### Amendment 4 addendum: shared-brain Check A against legacy's own spread (fixed here)
+
+Status: **pre-registration addendum**, written 11 Dec 2026 from about 22:30
+UTC, after the owner's decision at about 22:25 UTC, and before any
+amendment-4 validation run. The search runs had started; they do not use
+these criteria.
+
+**Why.** The shared brain's legacy arm fails its own Check A. Three legacy
+arms exist on seeds 1-3 (`uniform`, 1200 + 300 steps, the same snapshot
+copy `b373f6aa...`). Their code paths for the legacy gate are identical:
+- round 1 is built from `b401f726`;
+- amendment 2 is built from `8652f8b6`;
+- amendment 3 is built from `6d515263`.
+
+`git diff b401f726 6d515263` touches only the Mg2+ block, the conversion
+and the probe's recording. Scored with the fixed criteria, arm against
+arm, **all six ordered pairs fail**:
+
+| reference | tested | criterion 1 | criterion 2 | criterion 3 | criterion 4 |
+|---|---|---|---|---|---|
+| round 1 | amendment 2 | pass | **fail** (out +240 %) | pass | pass |
+| round 1 | amendment 3 | **fail** (s2, s3) | pass | pass | **fail** (left, right) |
+| amendment 2 | round 1 | pass | pass | pass | **fail** (L0) |
+| amendment 2 | amendment 3 | **fail** (s2, s3) | pass | pass | **fail** (left, right) |
+| amendment 3 | round 1 | pass | **fail** (out +inf) | pass | **fail** (L0, L1, left, right) |
+| amendment 3 | amendment 2 | pass | **fail** (L1 +15.0 %, out +inf) | pass | **fail** (left, right) |
+
+The same holds within one build and one seed. The two amendment-4
+legacy references of fit seed 101 (`bin6`) fire their output at 0 and
+2.71 Hz.
+
+The other networks are reproducible. Their legacy arms of amendments 2
+and 3 pass criteria 1, 2 and 4 against each other:
+- `zebrafish_0`;
+- `nao_0`;
+- `nao_webots_body`;
+- `nao_plus_body`. Its own legacy arm has a layer mean of 200 Hz or more at
+  seed 2, so it fails criterion 3 on its own.
+
+So criteria 1, 2 (output; L1 at the margin) and 4 are noise-dominated on
+the shared brain. Criterion 3 is not.
+
+**Legacy replicates.** Every legacy-arm run of Check A on this snapshot
+copy counts as one replicate:
+
+| pattern | round 1 | amendment 2 | amendment 3 | this validation | replicates per seed |
+|---|---|---|---|---|---|
+| `uniform` | seeds 1-3 | seeds 1-3 | seeds 1-3 | legacy arm, seeds 1-3 | 4 |
+| `sparse_a` (stage 2) | seed 1 | seed 1 | seeds 1-3 | legacy arm, seeds 1-3, plus a second fresh legacy run on seeds 2 and 3 | seed 1: 4; seeds 2 and 3: 3 |
+
+Stage 2 therefore has 8 runs. It counts only if all 8 complete.
+
+A pattern is scored only if every seed has at least three replicates.
+
+**How the spread is computed.** This is `scripts/noise_calibrated.py`,
+committed with this addendum. For each series `o`:
+- `m_o` is the mean over seeds of the mean of that seed's legacy
+  replicates;
+- `y_o` is the mean over seeds of the retune;
+- `spread_o` is the mean over seeds of (maximum - minimum) of that seed's
+  replicates.
+
+`spread_o` is the largest difference between the seed means of any two
+legacy arms that can be assembled from the replicates, taking one replicate
+per seed. It is the maximum pairwise legacy-vs-legacy deviation of the
+quantity the criteria test.
+
+**Noise-calibrated criteria (shared brain, Check A).**
+- **Criterion 1.** A seed fails only if every legacy replicate fires
+  there and the retune is silent.
+  - Silent means 0 output spikes in the 300 measured steps.
+  - Firing means at least one spike. One spike from the 16 output cells
+    over 0.3 s is 0.208 Hz, the smallest non-zero rate.
+- **Criterion 2.** `|y_o - m_o| <= max(0.15 m_o, spread_o)` for L0, L1 and
+  the output rate.
+  - Rates are compared in absolute Hz, so silent runs enter as 0 Hz and no
+    ratio of zeros arises.
+  - Where legacy's spread is below 15 % (L0: about 0.7 Hz on 62 Hz), the
+    fixed threshold applies unchanged. Only noise-dominated series widen.
+- **Criterion 3.** Unchanged (non-finite steps, layer mean of 200 Hz or
+  more, saturated fraction more than 0.02 above legacy). The reference is
+  the pooled legacy mean.
+- **Criterion 4.** `|y_o - m_o| <= max(spread_o, 1/3)` for newborns in L0,
+  L1, left and right. 1/3 is one newborn at one of three seeds, the
+  resolution of the count.
+
+**Scope.** These criteria apply only to the shared brain's Check A. Checks
+B, C and D, including `zebrafish_0` and the NAO networks, keep the fixed
+criteria, since their legacy arms pass against each other.
+
+**Reporting.**
+- Both scorings appear side by side:
+  - the fixed criteria, as before: this validation's legacy arm against
+    its retuned arm, `analyse.py`;
+  - the noise-calibrated criteria.
+- **The noise-calibrated scoring decides the shared brain's Check A
+  verdict.**
+- Every complete legacy arm is also scored against the remaining
+  replicates (leave one out, report only).
+
+**Disclosure: how lenient this is.**
+- Applied for information to amendment 3's retune on `uniform`, against
+  the three existing legacy arms, **all four calibrated criteria pass**:
+  - L0 +5.5 Hz, against a tolerance of 9.3 Hz;
+  - L1 +0.17 Hz, against 0.38 Hz;
+  - output 0 Hz, against 0.51 ± 1.18 Hz;
+  - every newborn series within 1.33.
+- Its `sparse_a` runs cannot be scored, because seeds 2 and 3 have one
+  replicate each.
+- These criteria cannot detect an output stage that is silent on every
+  seed, because one legacy arm was silent on every seed.
+- They detect only seed-mean shifts larger than about the per-seed
+  replicate range: about 17 % for L1, about 1.2 Hz for the output, and
+  about 1.3 for each newborn series.
+- The output-stage drive and its AMPA/NMDA/GABA composition are not Check A
+  criteria. They are reported next to the verdict.
+
+**The owner's question (fixed here).** "Does the shared brain reach
+biological NMDA ratios with function inside the noise-calibrated
+criteria?" The answer is **yes** only if both of these hold:
+- **(a) Function.** The shared brain's Check A passes under the
+  noise-calibrated criteria: stage 1, and stage 2 if it counts.
+- **(b) Biological ratios.** Every converted shared-brain ratio (each
+  table type, `<default>` and `*`) lies inside the range of converted
+  ratios of the biologically grounded families in this amendment:
+  - the NAO fleet (HumanBrain 0.06) and C. elegans, both unchanged, which
+    together span 0.1375-0.3333;
+  - the refitted zebrafish.
+
+Reported whatever the answer, as evidence on the shared brain's
+construction:
+- **Legacy run-to-run spread on seeds 1-3, per network.** This covers the
+  shared brain, `nao_0`, `nao_webots_body`, `nao_plus_body` and
+  `zebrafish_0`, using their legacy arms of amendments 2-4. It gives the
+  coefficient of variation of each layer and output rate across
+  replicates at a seed, and how often the output is all-or-none across
+  replicates.
+- **Legacy output-stage drive per cell.** The net drive and the AMPA, NMDA
+  and GABA state means, for the shared brain against the NAO and zebrafish
+  output stages.
+- **Correction size.** The shared brain's fitted group factors, against the
+  closed-loop corrections the NAO fleet and C. elegans needed (0.87-1.16)
+  and the zebrafish factors.
+- **Fit residual.** The network fit's residual: `J` at θ*, and the
+  observables no point in the box matches.
+
+All of this is analysis of the read-only snapshot copy. The live shared
+brain and its snapshots are not touched.
