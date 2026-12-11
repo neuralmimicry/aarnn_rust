@@ -997,6 +997,17 @@ impl PresenceCounts {
         self.data.capacity() * std::mem::size_of::<PresenceRow>()
             + self.data.iter().map(PresenceRow::heap_bytes).sum::<usize>()
     }
+
+    /// Heap bytes [`PresenceCounts::from_dense`] gives a row of `cols`
+    /// counters of which `nonzero` are non-zero (for memory estimates).
+    pub fn row_bytes(cols: usize, nonzero: usize) -> usize {
+        std::mem::size_of::<PresenceRow>()
+            + if PresenceRow::sparse_is_smaller(cols, nonzero) {
+                nonzero * std::mem::size_of::<(u32, u32)>()
+            } else {
+                cols * std::mem::size_of::<u32>()
+            }
+    }
 }
 
 impl PartialEq for PresenceCounts {

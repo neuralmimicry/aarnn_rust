@@ -4720,28 +4720,36 @@ async fn start_distributed(args: &Cli) -> anyhow::Result<crate::distributed::Dis
                 let path = std::path::Path::new(network_path);
                 if let Ok(metadata) = crate::runner::decode_snapshot_metadata_from_path(path) {
                     let payload_bytes = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
-                    let estimate = crate::runner::estimate_runner_bytes(&metadata, payload_bytes);
+                    let memory = crate::runner::estimate_runner_memory(&metadata, payload_bytes);
+                    // Admission covers the load itself: the snapshot text and
+                    // its decoded copy, then the import, at its high-water mark.
+                    let load_peak = memory.load_peak_with_text(payload_bytes);
                     let sample = crate::monitor::admit_allocation(
                         &format!("node {} preload of {}", args.brain_id, network_path),
-                        estimate,
+                        load_peak,
                     )
                     .map_err(|e| anyhow::anyhow!(e))?;
                     nm_log!(
-                        "[startup] node {} admits {} (~{} MB estimated; {})",
+                        "[startup] node {} admits {} (~{} MB steady, ~{} MB load peak, ~{} MB \
+                         export peak estimated; {})",
                         args.brain_id,
                         network_path,
-                        estimate / (1024 * 1024),
+                        memory.steady / (1024 * 1024),
+                        load_peak / (1024 * 1024),
+                        memory.export_peak / (1024 * 1024),
                         sample.summary()
                     );
-                    // Admission covers the steady state. Warn (run_sim.sh
-                    // echoes this line) when the headroom leaves no room for
-                    // the transient copy a re-import or full snapshot export
-                    // needs later; that peak is what OOM-killed FAFB.
-                    let transient =
-                        crate::monitor::runtime_peak_transient_bytes(estimate, payload_bytes);
+                    // Warn (run_sim.sh echoes this line) when the headroom
+                    // leaves no room for the transient a re-import or full
+                    // snapshot export needs later; that peak is what
+                    // OOM-killed FAFB.
+                    let transient = memory
+                        .export_peak
+                        .max(load_peak)
+                        .saturating_sub(memory.steady);
                     if let Some(shortfall) = crate::monitor::peak_shortfall_bytes(
                         sample.headroom_bytes,
-                        estimate,
+                        memory.steady,
                         transient,
                     ) {
                         nm_err!(
@@ -4751,7 +4759,7 @@ async fn start_distributed(args: &Cli) -> anyhow::Result<crate::distributed::Dis
                              export may be OOM-killed. Free memory, close other applications or \
                              shard across more nodes.",
                             args.brain_id,
-                            estimate / (1024 * 1024),
+                            memory.steady / (1024 * 1024),
                             transient / (1024 * 1024),
                             sample.headroom_bytes.unwrap_or(0) / (1024 * 1024),
                             shortfall / (1024 * 1024)

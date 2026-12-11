@@ -700,6 +700,15 @@ pub struct SnapshotMetadata {
     pub input_rows: usize,
     pub hidden_weight_shapes: Vec<(usize, usize)>,
     pub output_rows: usize,
+    /// Columns of the input (`w_in`) and output (`w_out`) projections.
+    pub input_cols: usize,
+    pub output_cols: usize,
+    /// Shapes of the electrical-synapse matrices (`w_gap`), if any.
+    pub gap_weight_shapes: Vec<(usize, usize)>,
+    /// Heap bytes the snapshot's connection-presence counters take once
+    /// imported (`PresenceCounts`), counted from their non-zero entries
+    /// while the decoder skips them; `None` when it carries none.
+    pub presence_bytes: Option<u64>,
 }
 
 #[derive(Default, serde::Deserialize)]
@@ -712,6 +721,12 @@ struct SnapshotMetadataRaw {
     w_in: SnapshotMatrixMetadata,
     w_hh_fwd: Vec<SnapshotMatrixMetadata>,
     w_out: SnapshotMatrixMetadata,
+    w_gap: Vec<SnapshotMatrixMetadata>,
+    p_in: Option<SnapshotPresenceMetadata>,
+    p_fwd: Option<Vec<SnapshotPresenceMetadata>>,
+    p_bwd: Option<Vec<SnapshotPresenceMetadata>>,
+    p_rec: Option<Vec<SnapshotPresenceMetadata>>,
+    p_out: Option<SnapshotPresenceMetadata>,
 }
 
 #[derive(Default, serde::Deserialize)]
@@ -719,6 +734,99 @@ struct SnapshotMetadataRaw {
 struct SnapshotMatrixMetadata {
     rows: usize,
     cols: usize,
+}
+
+/// A serialized presence matrix reduced to the heap bytes its rows take in
+/// a runner ([`PresenceCounts::row_bytes`]). The counters are counted, not
+/// stored; they are integers, so this costs the decoder no more than
+/// skipping them.
+#[derive(Default)]
+struct SnapshotPresenceMetadata {
+    bytes: u64,
+}
+
+impl<'de> Deserialize<'de> for SnapshotPresenceMetadata {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        use serde::de::{DeserializeSeed, IgnoredAny, MapAccess, SeqAccess, Visitor};
+
+        /// Non-zero counters per row of `cols` (all in one row when the
+        /// width is not known yet), and whether the width was known.
+        struct RowCounts {
+            cols: Option<usize>,
+        }
+        impl<'de> DeserializeSeed<'de> for RowCounts {
+            type Value = (Vec<usize>, bool);
+            fn deserialize<D: serde::Deserializer<'de>>(
+                self,
+                deserializer: D,
+            ) -> Result<Self::Value, D::Error> {
+                deserializer.deserialize_seq(self)
+            }
+        }
+        impl<'de> Visitor<'de> for RowCounts {
+            type Value = (Vec<usize>, bool);
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a sequence of presence counters")
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                let width = self.cols.filter(|&c| c > 0).unwrap_or(usize::MAX);
+                let mut rows = vec![0usize];
+                let mut in_row = 0usize;
+                while let Some(v) = seq.next_element::<u64>()? {
+                    if in_row == width {
+                        rows.push(0);
+                        in_row = 0;
+                    }
+                    if v != 0 {
+                        *rows.last_mut().expect("one row") += 1;
+                    }
+                    in_row += 1;
+                }
+                Ok((rows, self.cols.is_some()))
+            }
+        }
+
+        struct Matrix;
+        impl<'de> Visitor<'de> for Matrix {
+            type Value = SnapshotPresenceMetadata;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a presence matrix")
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let (mut rows, mut cols) = (None::<usize>, None::<usize>);
+                let mut counts: Option<(Vec<usize>, bool)> = None;
+                while let Some(key) = map.next_key::<String>()? {
+                    match key.as_str() {
+                        "rows" => rows = Some(map.next_value()?),
+                        "cols" => cols = Some(map.next_value()?),
+                        "data" => counts = Some(map.next_value_seed(RowCounts { cols })?),
+                        _ => {
+                            map.next_value::<IgnoredAny>()?;
+                        }
+                    }
+                }
+                let (rows, cols) = (rows.unwrap_or(0), cols.unwrap_or(0));
+                let (per_row, by_row) = counts.unwrap_or((Vec::new(), true));
+                let bytes = if by_row {
+                    // Rows the import pads with zeros cost a header only.
+                    (0..rows)
+                        .map(|j| {
+                            PresenceCounts::row_bytes(cols, per_row.get(j).copied().unwrap_or(0))
+                        })
+                        .sum::<usize>()
+                } else {
+                    // `data` came before `cols`: spread its non-zero
+                    // counters evenly over the rows.
+                    let nonzero: usize = per_row.iter().sum();
+                    rows * PresenceCounts::row_bytes(cols, nonzero.div_ceil(rows.max(1)))
+                };
+                Ok(SnapshotPresenceMetadata {
+                    bytes: bytes as u64,
+                })
+            }
+        }
+        deserializer.deserialize_map(Matrix)
+    }
 }
 
 /// Decode snapshot configuration and matrix dimensions without allocating the
@@ -745,50 +853,185 @@ pub fn decode_snapshot_metadata_from_path(
     decode_snapshot_metadata_from_reader(std::io::BufReader::with_capacity(1 << 20, file))
 }
 
-/// Conservative estimate (bytes) of the memory a Runner built from this
-/// snapshot needs, for admission control before loading it. Dense f64
-/// matrices dominate: per hidden layer of n cells the recurrent and gap
-/// matrices (n^2 each, plus one more each for conduction delays and
-/// plasticity traces when enabled), the inter-layer forward/backward pairs,
-/// input and output projections; plus the transient decode of the payload
-/// (~3x its size) and anatomy (~4x the payload) when morphology is on.
-pub fn estimate_runner_bytes(meta: &SnapshotMetadata, payload_bytes: u64) -> u64 {
-    let mut sizes: Vec<u64> = Vec::new();
-    let first = if meta.input_rows > 0 {
-        meta.input_rows
+/// Memory (bytes) a runner built from a snapshot needs, estimated from the
+/// snapshot's metadata alone ([`estimate_runner_memory`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RunnerMemoryEstimate {
+    /// Live heap of the loaded runner.
+    pub steady: u64,
+    /// High-water mark of the load: the decoded snapshot, the runner built
+    /// from its configuration and the import's rebuild, on top of which
+    /// the loaded runner ends up.
+    pub import_peak: u64,
+    /// High-water mark while the loaded runner writes a full snapshot
+    /// (`export_network_json`: the `snapshot()` copy plus its pretty JSON).
+    pub export_peak: u64,
+}
+
+impl RunnerMemoryEstimate {
+    /// High-water mark of a load that first reads the snapshot's
+    /// `payload_bytes` of text: the text and its decoded copy, then (text
+    /// freed) the import on top of the decoded copy.
+    pub fn load_peak_with_text(&self, payload_bytes: u64) -> u64 {
+        self.import_peak
+            .saturating_sub(self.steady)
+            .saturating_add(self.steady.max(payload_bytes))
+    }
+}
+
+/// Per hidden-layer cell: membrane and synaptic state, traces, thresholds,
+/// spike history, biology parameters, topology and morphology. Generous:
+/// the shared brain's 9 342 cells held ~10 MiB of these right after a load
+/// and ~30 MiB on a running node (10-11 Dec 2026 audits).
+const ESTIMATE_BYTES_PER_CELL: u64 = 4096;
+/// Configuration, caches and allocator overhead of any runner.
+const ESTIMATE_BASE_BYTES: u64 = 64 << 20;
+
+/// Shapes `(rows, cols)` of the dense weight matrices a runner holds for
+/// this snapshot, and its hidden-layer sizes.
+fn snapshot_weight_shapes(meta: &SnapshotMetadata) -> (Vec<(u64, u64)>, Vec<u64>) {
+    let shapes = &meta.hidden_weight_shapes;
+    let sizes: Vec<u64> = if shapes.is_empty() {
+        let n = if meta.input_rows > 0 {
+            meta.input_rows
+        } else {
+            meta.net.num_hidden_per_layer_initial
+        };
+        vec![n as u64]
     } else {
-        meta.net.num_hidden_per_layer_initial
-    } as u64;
-    sizes.push(first.max(1));
-    for (rows, _cols) in &meta.hidden_weight_shapes {
-        sizes.push((*rows as u64).max(1));
-    }
-    let square_copies =
-        2 + u64::from(meta.net.use_aarnn_delays) + u64::from(meta.net.aarnn_plasticity_enabled);
-    let mut cells: u64 = 0;
-    for n in &sizes {
-        cells = cells.saturating_add(n.saturating_mul(*n).saturating_mul(square_copies));
-    }
+        std::iter::once(shapes[0].1 as u64)
+            .chain(shapes.iter().map(|&(rows, _)| rows as u64))
+            .collect()
+    };
+    let mut out: Vec<(u64, u64)> = Vec::new();
+    let input = if meta.input_rows > 0 {
+        (meta.input_rows as u64, meta.input_cols as u64)
+    } else {
+        (sizes[0], meta.net.num_sensory_neurons as u64)
+    };
+    out.push(input);
     for pair in sizes.windows(2) {
-        cells = cells.saturating_add(pair[0].saturating_mul(pair[1]).saturating_mul(2));
+        out.push((pair[1], pair[0])); // forward
+        out.push((pair[0], pair[1])); // backward
     }
-    let sensory = meta.net.num_sensory_neurons as u64;
-    let outputs = meta.net.num_output_neurons.max(meta.output_rows) as u64;
-    cells = cells
-        .saturating_add(sizes[0].saturating_mul(sensory))
-        .saturating_add(sizes.last().copied().unwrap_or(0).saturating_mul(outputs));
-    let neurons: u64 = sizes.iter().sum();
-    let anatomy = if meta.net.use_morphology {
-        payload_bytes.saturating_mul(4)
+    out.extend(sizes.iter().map(|&n| (n, n))); // recurrent
+    let output = if meta.output_rows > 0 {
+        (meta.output_rows as u64, meta.output_cols as u64)
+    } else {
+        (
+            meta.net.num_output_neurons as u64,
+            sizes.last().copied().unwrap_or(0),
+        )
+    };
+    out.push(output);
+    (out, sizes)
+}
+
+/// Memory a runner built from this snapshot needs, for admission control
+/// and placement before loading it. The model follows the representation:
+///
+/// - steady: the dense f64 weight matrices (input, forward and backward
+///   between layers, recurrent, output, and electrical ones if the snapshot
+///   has them), the connection-presence counters as the import stores them
+///   (counted from the snapshot, [`SnapshotMetadata::presence_bytes`]), the
+///   presence ledger (one bit per synapse slot), and per-cell state;
+/// - import peak: the decoded snapshot (the JSON decoder holds every matrix
+///   in a vector grown by doubling), the runner built from the snapshot's
+///   configuration before the import replaces its matrices, and the
+///   loaded runner's structures besides the weights (which reuse the
+///   decoded buffers);
+/// - export peak: steady plus the snapshot copy (weights and dense presence
+///   counters) and its pretty JSON text, in a buffer grown by doubling (at
+///   least the payload, if that was pretty, and at least 20 bytes a cell).
+///
+/// On the shared brain's 2.6 GB snapshot (11 Dec 2026), against a counting
+/// allocator (`examples/mem_audit.rs`): steady +11.0 %, import peak
+/// +10.8 %, export peak +1.4 %.
+pub fn estimate_runner_memory(meta: &SnapshotMetadata, payload_bytes: u64) -> RunnerMemoryEstimate {
+    let (shapes, sizes) = snapshot_weight_shapes(meta);
+    let gap_cells: u64 = meta
+        .gap_weight_shapes
+        .iter()
+        .map(|&(r, c)| (r as u64).saturating_mul(c as u64))
+        .sum();
+    let cells: u64 = shapes
+        .iter()
+        .map(|&(r, c)| r.saturating_mul(c))
+        .sum::<u64>()
+        .saturating_add(gap_cells);
+    let weights = cells.saturating_mul(8);
+    let row_header = std::mem::size_of::<PresenceCounts>() as u64;
+    let presence = meta.presence_bytes.unwrap_or_else(|| {
+        shapes
+            .iter()
+            .map(|&(r, c)| r.saturating_mul(PresenceCounts::row_bytes(c as usize, 0) as u64))
+            .sum::<u64>()
+    }) + row_header.saturating_mul(shapes.len() as u64);
+    let ledger: u64 = shapes
+        .iter()
+        .map(|&(r, c)| {
+            r.saturating_mul(c.div_ceil(64).saturating_add(1))
+                .saturating_mul(8)
+        })
+        .sum();
+    let cells_hidden: u64 = sizes.iter().sum();
+    let steady = weights
+        .saturating_add(presence)
+        .saturating_add(ledger)
+        .saturating_add(cells_hidden.saturating_mul(ESTIMATE_BYTES_PER_CELL))
+        .saturating_add(ESTIMATE_BASE_BYTES);
+
+    // The decoded snapshot: each matrix in a vector grown by doubling.
+    let decoded_matrix = |cells: u64, bytes: u64| cells.next_power_of_two().saturating_mul(bytes);
+    let decoded_weights: u64 = shapes
+        .iter()
+        .map(|&(r, c)| decoded_matrix(r.saturating_mul(c), 8))
+        .sum::<u64>()
+        .saturating_add(
+            meta.gap_weight_shapes
+                .iter()
+                .map(|&(r, c)| decoded_matrix((r as u64).saturating_mul(c as u64), 8))
+                .sum::<u64>(),
+        );
+    let decoded_presence: u64 = if meta.presence_bytes.is_some() {
+        shapes
+            .iter()
+            .map(|&(r, c)| decoded_matrix(r.saturating_mul(c), 4))
+            .sum()
     } else {
         0
     };
-    cells
-        .saturating_mul(8)
-        .saturating_add(neurons.saturating_mul(4096))
-        .saturating_add(payload_bytes.saturating_mul(3))
-        .saturating_add(anatomy)
-        .saturating_add(64 * 1024 * 1024)
+    // The runner `LoadNetwork` builds from the configuration before the
+    // import: dense weights at the configured initial layer size.
+    let initial = {
+        let n = meta.net.num_hidden_per_layer_initial as u64;
+        let layers = meta.net.num_hidden_layers.max(1) as u64;
+        let square = n.saturating_mul(n);
+        square
+            .saturating_mul(layers.saturating_add(2 * layers.saturating_sub(1)))
+            .saturating_mul(8)
+    };
+    // The import moves the decoded weight buffers into the runner (their
+    // spare capacity is dropped), so at its high-water mark the decoded
+    // snapshot, the configured runner and the runner's other structures
+    // are live together.
+    let import_peak = decoded_weights
+        .saturating_add(decoded_presence)
+        .saturating_add(initial)
+        .saturating_add(steady.saturating_sub(weights));
+    // The export: a copy of the weights and dense presence counters, and
+    // the pretty JSON text in a buffer grown by doubling. Pretty JSON costs
+    // at least 20 bytes a cell (`      0.0,` and `      0,` lines).
+    let pretty_text = payload_bytes.max(cells.saturating_mul(20));
+    let export_peak = steady
+        .saturating_add(weights)
+        .saturating_add(cells.saturating_sub(gap_cells).saturating_mul(4))
+        .saturating_add(pretty_text.next_power_of_two());
+    RunnerMemoryEstimate {
+        steady,
+        import_peak,
+        export_peak,
+    }
 }
 
 fn decode_snapshot_metadata_from_reader<R: Read>(reader: R) -> anyhow::Result<SnapshotMetadata> {
@@ -842,6 +1085,23 @@ fn decode_snapshot_metadata_from_reader<R: Read>(reader: R) -> anyhow::Result<Sn
         }
     }
 
+    let presence_bytes = {
+        let one = |m: &Option<SnapshotPresenceMetadata>| m.as_ref().map(|m| m.bytes);
+        let many = |v: &Option<Vec<SnapshotPresenceMetadata>>| {
+            v.as_ref().map(|v| v.iter().map(|m| m.bytes).sum::<u64>())
+        };
+        let parts = [
+            one(&raw.p_in),
+            many(&raw.p_fwd),
+            many(&raw.p_bwd),
+            many(&raw.p_rec),
+            one(&raw.p_out),
+        ];
+        parts
+            .iter()
+            .any(Option::is_some)
+            .then(|| parts.iter().flatten().sum::<u64>())
+    };
     Ok(SnapshotMetadata {
         net,
         t: raw.t,
@@ -853,6 +1113,10 @@ fn decode_snapshot_metadata_from_reader<R: Read>(reader: R) -> anyhow::Result<Sn
             .map(|matrix| (matrix.rows, matrix.cols))
             .collect(),
         output_rows: raw.w_out.rows,
+        input_cols: raw.w_in.cols,
+        output_cols: raw.w_out.cols,
+        gap_weight_shapes: raw.w_gap.iter().map(|m| (m.rows, m.cols)).collect(),
+        presence_bytes,
     })
 }
 
@@ -996,14 +1260,56 @@ mod snapshot_payload_tests {
         meta.input_rows = 20_048; // FAFB-sized single hidden layer
         meta.net.use_aarnn_delays = true;
         meta.net.aarnn_plasticity_enabled = true;
-        let big = estimate_runner_bytes(&meta, 700 << 20);
-        // four dense 20k x 20k f64 matrices alone are ~12.9 GB
-        assert!(big > 12 * (1u64 << 30), "estimate {big}");
+        let n = 20_048u64;
+        let big = estimate_runner_memory(&meta, 700 << 20);
+        // the dense 20k x 20k f64 recurrent weights alone are ~3 GiB
+        assert!(big.steady > n * n * 8, "estimate {big:?}");
+        // the import holds the decoded matrix (grown by doubling), which
+        // becomes the runner's, besides the runner's other structures
+        assert!(
+            big.import_peak >= (n * n).next_power_of_two() * 8 + (big.steady - n * n * 8),
+            "estimate {big:?}"
+        );
+        assert!(big.import_peak > big.steady, "estimate {big:?}");
+        // the export holds a weight copy and the pretty JSON as well
+        assert!(
+            big.export_peak >= big.steady + n * n * 8 + (700 << 20),
+            "estimate {big:?}"
+        );
         meta.input_rows = 78; // the NAO learning circuit
         meta.net.use_aarnn_delays = false;
         meta.net.aarnn_plasticity_enabled = false;
-        let small = estimate_runner_bytes(&meta, 2 << 20);
-        assert!(small < 256 * (1u64 << 20), "estimate {small}");
+        let small = estimate_runner_memory(&meta, 2 << 20);
+        assert!(small.steady < 256 * (1u64 << 20), "estimate {small:?}");
+        assert!(small.import_peak < 512 * (1u64 << 20), "estimate {small:?}");
+    }
+
+    /// Presence counted from the snapshot: sparse rows cost their entries,
+    /// rows more than half full cost a dense row, absent counters nothing.
+    #[test]
+    fn snapshot_metadata_counts_presence_rows() {
+        let payload = serde_json::json!({
+            "net": NetworkConfig::default(),
+            "w_in": {"rows": 2, "cols": 4, "data": vec![0.0; 8]},
+            "p_in": {"rows": 2, "cols": 4, "data": [0, 3, 0, 0, 1, 2, 3, 0]},
+            "p_rec": [{"rows": 1, "cols": 2, "data": [0, 0]}],
+        })
+        .to_string();
+        let meta = decode_snapshot_metadata_from_slice(payload.as_bytes()).expect("metadata");
+        let expected = PresenceCounts::row_bytes(4, 1)
+            + PresenceCounts::row_bytes(4, 3)
+            + PresenceCounts::row_bytes(2, 0);
+        assert_eq!(meta.presence_bytes, Some(expected as u64));
+        let counts = PresenceCounts::from_dense(
+            Array2::from_shape_vec((2, 4), vec![0, 3, 0, 0, 1, 2, 3, 0]).expect("shape"),
+        );
+        assert_eq!(
+            counts.heap_bytes(),
+            PresenceCounts::row_bytes(4, 1) + PresenceCounts::row_bytes(4, 3)
+        );
+        let bare = serde_json::json!({"net": NetworkConfig::default()}).to_string();
+        let meta = decode_snapshot_metadata_from_slice(bare.as_bytes()).expect("metadata");
+        assert_eq!(meta.presence_bytes, None);
     }
 
     #[test]
