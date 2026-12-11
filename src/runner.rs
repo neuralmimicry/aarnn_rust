@@ -38,8 +38,8 @@ use crate::aarnn::dynamics::{
     SpatialPoint3, apply_local_gap_junction_coupling, volume_transmission_factors_for_layer,
 };
 use crate::aarnn::maintenance::{
-    PRESENCE_EPSILON, PlasticityTerms, PresenceTrack, RowDale, RowParallelism, RowScaling,
-    apply_matrix_plasticity, dale_strictness_over, enforce_dale_cols_with_mask_par,
+    PRESENCE_EPSILON, PlasticityTerms, PresenceCounts, PresenceTrack, RowDale, RowParallelism,
+    RowScaling, apply_matrix_plasticity, dale_strictness_over, enforce_dale_cols_with_mask_par,
     homeostatic_scale_rows_tracked_par, slow_maintenance_rows,
 };
 use crate::aarnn::plasticity::{
@@ -159,12 +159,23 @@ pub struct Matrix2U32 {
     pub data: Vec<u32>,
 }
 
-fn mat_from_nd_u32(a: &Array2<u32>) -> Matrix2U32 {
-    Matrix2U32 {
-        rows: a.nrows(),
-        cols: a.ncols(),
-        data: a.iter().copied().collect(),
-    }
+/// Row-major snapshot matrix from an owned array, reusing its buffer when
+/// it is already in row-major order (no second copy of the matrix).
+fn mat_from_nd_u32_owned(a: Array2<u32>) -> Matrix2U32 {
+    let (rows, cols) = a.dim();
+    let data = if a.is_standard_layout() {
+        // Row-major and contiguous from the first element's offset.
+        let (data, offset) = a.into_raw_vec_and_offset();
+        let start = offset.unwrap_or(0);
+        if start == 0 && data.len() == rows * cols {
+            data
+        } else {
+            data[start..start + rows * cols].to_vec()
+        }
+    } else {
+        a.iter().copied().collect()
+    };
+    Matrix2U32 { rows, cols, data }
 }
 
 #[allow(dead_code)]
@@ -2200,12 +2211,14 @@ pub struct Runner {
     #[cfg(any(feature = "ui", feature = "growth3d"))]
     pub last_i_o: Option<Array1<f64>>, // len = O
 
-    // Connection presence tracking (for longterm connection calculation)
-    pub conn_presence_in: Array2<u32>,
-    pub conn_presence_fwd: Vec<Array2<u32>>,
-    pub conn_presence_bwd: Vec<Array2<u32>>,
-    pub conn_presence_rec: Vec<Array2<u32>>,
-    pub conn_presence_out: Array2<u32>,
+    // Connection presence tracking (for longterm connection calculation):
+    // per synapse slot of each weight matrix, the steps it ended present.
+    // Rows keep only their non-zero counters when that is smaller.
+    pub conn_presence_in: PresenceCounts,
+    pub conn_presence_fwd: Vec<PresenceCounts>,
+    pub conn_presence_bwd: Vec<PresenceCounts>,
+    pub conn_presence_rec: Vec<PresenceCounts>,
+    pub conn_presence_out: PresenceCounts,
 
     /// Range of layers assigned to this runner in a distributed setup.
     /// If None, it handles all layers.
@@ -2507,7 +2520,7 @@ impl PresenceLedger {
         &mut self,
         m: WeightMatrix,
         weights: &Array2<f64>,
-        counters: &mut Array2<u32>,
+        counters: &mut PresenceCounts,
         rows: Option<&[usize]>,
         credit: bool,
         parallel: bool,
@@ -4823,7 +4836,10 @@ impl Runner {
     }
 
     /// The weights and presence counters of one matrix.
-    fn presence_pair_mut(&mut self, m: WeightMatrix) -> Option<(&Array2<f64>, &mut Array2<u32>)> {
+    fn presence_pair_mut(
+        &mut self,
+        m: WeightMatrix,
+    ) -> Option<(&Array2<f64>, &mut PresenceCounts)> {
         match m {
             WeightMatrix::In => Some((&self.w_in, &mut self.conn_presence_in)),
             WeightMatrix::Fwd(l) => {
@@ -4915,16 +4931,16 @@ impl Runner {
     /// flush would leave), as an owned copy.
     fn effective_presence_matrix(
         &self,
-        counters: &Array2<u32>,
+        counters: &PresenceCounts,
         weights: &Array2<f64>,
         m: WeightMatrix,
     ) -> Array2<u32> {
         let ledger = &self.slow_maintenance.presence;
         let Some(track) = ledger.track(m) else {
-            return counters.clone();
+            return counters.to_dense();
         };
         let clock = ledger.clock;
-        let mut out = counters.clone();
+        let mut out = counters.to_dense();
         let cols = weights.ncols();
         let row = |j: usize, mut counts: ndarray::ArrayViewMut1<'_, u32>| {
             if j >= weights.nrows() || track.pending(j, clock) == 0 {
@@ -4953,13 +4969,13 @@ impl Runner {
     /// One connection-presence counter including its pending steps.
     fn presence_count(
         &self,
-        counters: Option<&Array2<u32>>,
+        counters: Option<&PresenceCounts>,
         weights: &Array2<f64>,
         m: WeightMatrix,
         j: usize,
         i: usize,
     ) -> Option<u32> {
-        let stored = *counters?.get((j, i))?;
+        let stored = counters?.get(j, i)?;
         let ledger = &self.slow_maintenance.presence;
         let Some(track) = ledger.track(m) else {
             return Some(stored);
@@ -4990,7 +5006,7 @@ impl Runner {
             .enumerate()
             .map(|(l, c)| match self.w_hh_fwd.get(l) {
                 Some(w) => self.effective_presence_matrix(c, w, WeightMatrix::Fwd(l)),
-                None => c.clone(),
+                None => c.to_dense(),
             })
             .collect();
         let p_bwd = self
@@ -4999,7 +5015,7 @@ impl Runner {
             .enumerate()
             .map(|(l, c)| match self.w_hh_bwd.get(l) {
                 Some(w) => self.effective_presence_matrix(c, w, WeightMatrix::Bwd(l)),
-                None => c.clone(),
+                None => c.to_dense(),
             })
             .collect();
         let p_rec = self
@@ -5008,7 +5024,7 @@ impl Runner {
             .enumerate()
             .map(|(l, c)| match self.w_hh_rec.get(l) {
                 Some(w) => self.effective_presence_matrix(c, w, WeightMatrix::Rec(l)),
-                None => c.clone(),
+                None => c.to_dense(),
             })
             .collect();
         let p_out =
@@ -7386,23 +7402,23 @@ impl Runner {
             net: net_actual.clone(),
             neuron_model,
             learning,
-            conn_presence_in: Array2::zeros(built.w_in.dim()),
+            conn_presence_in: PresenceCounts::zeros(built.w_in.dim()),
             conn_presence_fwd: built
                 .w_hh_fwd
                 .iter()
-                .map(|m| Array2::zeros(m.dim()))
+                .map(|m| PresenceCounts::zeros(m.dim()))
                 .collect(),
             conn_presence_bwd: built
                 .w_hh_bwd
                 .iter()
-                .map(|m| Array2::zeros(m.dim()))
+                .map(|m| PresenceCounts::zeros(m.dim()))
                 .collect(),
             conn_presence_rec: built
                 .w_hh_rec
                 .iter()
-                .map(|m| Array2::zeros(m.dim()))
+                .map(|m| PresenceCounts::zeros(m.dim()))
                 .collect(),
-            conn_presence_out: Array2::zeros(built.w_out.dim()),
+            conn_presence_out: PresenceCounts::zeros(built.w_out.dim()),
 
             w_in: built.w_in,
             w_hh_fwd: built.w_hh_fwd,
@@ -8051,11 +8067,11 @@ impl Runner {
             w_hh_rec: self.w_hh_rec.iter().map(mat_from_nd).collect(),
             w_out: mat_from_nd(&self.w_out),
             w_gap: self.w_gap.iter().map(mat_from_nd).collect(),
-            p_in: Some(mat_from_nd_u32(&p_in)),
-            p_fwd: Some(p_fwd.iter().map(mat_from_nd_u32).collect()),
-            p_bwd: Some(p_bwd.iter().map(mat_from_nd_u32).collect()),
-            p_rec: Some(p_rec.iter().map(mat_from_nd_u32).collect()),
-            p_out: Some(mat_from_nd_u32(&p_out)),
+            p_in: Some(mat_from_nd_u32_owned(p_in)),
+            p_fwd: Some(p_fwd.into_iter().map(mat_from_nd_u32_owned).collect()),
+            p_bwd: Some(p_bwd.into_iter().map(mat_from_nd_u32_owned).collect()),
+            p_rec: Some(p_rec.into_iter().map(mat_from_nd_u32_owned).collect()),
+            p_out: Some(mat_from_nd_u32_owned(p_out)),
             layer_range: self.layer_range.as_ref().map(|r| (r.start, r.end)),
             runtime_state: Some(self.snapshot_runtime_state()),
         }
@@ -8374,7 +8390,7 @@ impl Runner {
     #[cfg(feature = "growth3d")]
     fn apply_import_topology_sparse_rewiring_matrix(
         mat: &mut Array2<f64>,
-        presence: Option<&mut Array2<u32>>,
+        presence: Option<&mut PresenceCounts>,
         post_nodes: &[Node3D],
         pre_nodes: &[Node3D],
         keep_fraction: f32,
@@ -8486,21 +8502,27 @@ impl Runner {
 
         let mut kept = 0usize;
         if let Some(p) = presence {
+            // Edges come in score order: write the counters densely (sparse
+            // rows would take random-order inserts), then store them back.
+            let mut counts = p.to_dense();
+            let (rows, cols) = counts.dim();
+            let in_bounds = |r: usize, c: usize| r < rows && c < cols;
             for (idx, edge) in edges.iter().enumerate() {
+                let (r, c) = (edge.row, edge.col);
                 if keep_mask[idx] {
-                    mat[(edge.row, edge.col)] = edge.adjusted_weight;
-                    if edge.row < p.nrows() && edge.col < p.ncols() && p[(edge.row, edge.col)] == 0
-                    {
-                        p[(edge.row, edge.col)] = 1;
+                    mat[(r, c)] = edge.adjusted_weight;
+                    if in_bounds(r, c) && counts[(r, c)] == 0 {
+                        counts[(r, c)] = 1;
                     }
                     kept += 1;
                 } else {
-                    mat[(edge.row, edge.col)] = 0.0;
-                    if edge.row < p.nrows() && edge.col < p.ncols() {
-                        p[(edge.row, edge.col)] = 0;
+                    mat[(r, c)] = 0.0;
+                    if in_bounds(r, c) {
+                        counts[(r, c)] = 0;
                     }
                 }
             }
+            *p = PresenceCounts::from_dense(counts);
         } else {
             for (idx, edge) in edges.iter().enumerate() {
                 if keep_mask[idx] {
@@ -8995,29 +9017,30 @@ impl Runner {
         // after the final topology/state dimensions exist; restoring before
         // reset made an additional import lose counters and broke replay
         // idempotence.
+        let counts = |m: Matrix2U32| nd_from_mat_u32_owned(m).map(PresenceCounts::from_dense);
         if let Some(presence) = snapshot_presence_in {
-            self.conn_presence_in = nd_from_mat_u32_owned(presence)?;
+            self.conn_presence_in = counts(presence)?;
         }
         if let Some(presence) = snapshot_presence_fwd {
             self.conn_presence_fwd = presence
                 .into_iter()
-                .map(nd_from_mat_u32_owned)
+                .map(counts)
                 .collect::<anyhow::Result<_>>()?;
         }
         if let Some(presence) = snapshot_presence_bwd {
             self.conn_presence_bwd = presence
                 .into_iter()
-                .map(nd_from_mat_u32_owned)
+                .map(counts)
                 .collect::<anyhow::Result<_>>()?;
         }
         if let Some(presence) = snapshot_presence_rec {
             self.conn_presence_rec = presence
                 .into_iter()
-                .map(nd_from_mat_u32_owned)
+                .map(counts)
                 .collect::<anyhow::Result<_>>()?;
         }
         if let Some(presence) = snapshot_presence_out {
-            self.conn_presence_out = nd_from_mat_u32_owned(presence)?;
+            self.conn_presence_out = counts(presence)?;
         }
         self.sync_presence_sizes();
         // The imported counters hold every step so far; the first step's
@@ -9055,8 +9078,8 @@ impl Runner {
             }
             let hidden_index = output % hidden;
             self.w_out[(output, hidden_index)] = 0.1;
-            if self.conn_presence_out.shape() == self.w_out.shape() {
-                self.conn_presence_out[(output, hidden_index)] = 1;
+            if self.conn_presence_out.dim() == self.w_out.dim() {
+                self.conn_presence_out.set(output, hidden_index, 1);
             }
             repaired += 1;
         }
@@ -23489,7 +23512,7 @@ impl Runner {
         let mut longterm = 0;
         let mut total = 0;
         let mut count =
-            |weights: &Array2<f64>, counters: Option<&Array2<u32>>, m_id: WeightMatrix| {
+            |weights: &Array2<f64>, counters: Option<&PresenceCounts>, m_id: WeightMatrix| {
                 for ((j, i), &w) in weights.indexed_iter() {
                     if w.abs() > 1e-8 {
                         total += 1;
@@ -23602,96 +23625,22 @@ impl Runner {
         if self.shard_rows.is_some() {
             return;
         }
-        // Sensory -> H0
-        let target_in = self.w_in.dim();
-        if self.conn_presence_in.dim() != target_in {
-            let mut next = Array2::<u32>::zeros(target_in);
-            let rs = target_in.0.min(self.conn_presence_in.nrows());
-            let cs = target_in.1.min(self.conn_presence_in.ncols());
-            for j in 0..rs {
-                for i in 0..cs {
-                    next[(j, i)] = self.conn_presence_in[(j, i)];
+        // Every counter keeps its overlapping rows and columns; new cells
+        // start at zero.
+        fn sync(counters: &mut Vec<PresenceCounts>, weights: &[Array2<f64>]) {
+            for (l, w) in weights.iter().enumerate() {
+                match counters.get_mut(l) {
+                    Some(c) => c.resize(w.dim()),
+                    None => counters.push(PresenceCounts::zeros(w.dim())),
                 }
             }
-            self.conn_presence_in = next;
+            counters.truncate(weights.len());
         }
-
-        // Hidden Forward
-        for l in 0..self.w_hh_fwd.len() {
-            let target = self.w_hh_fwd[l].dim();
-            if l >= self.conn_presence_fwd.len() || self.conn_presence_fwd[l].dim() != target {
-                let mut next = Array2::<u32>::zeros(target);
-                if l < self.conn_presence_fwd.len() {
-                    let rs = target.0.min(self.conn_presence_fwd[l].nrows());
-                    let cs = target.1.min(self.conn_presence_fwd[l].ncols());
-                    for j in 0..rs {
-                        for i in 0..cs {
-                            next[(j, i)] = self.conn_presence_fwd[l][(j, i)];
-                        }
-                    }
-                    self.conn_presence_fwd[l] = next;
-                } else {
-                    self.conn_presence_fwd.push(next);
-                }
-            }
-        }
-        self.conn_presence_fwd.truncate(self.w_hh_fwd.len());
-
-        // Hidden Backward
-        for l in 0..self.w_hh_bwd.len() {
-            let target = self.w_hh_bwd[l].dim();
-            if l >= self.conn_presence_bwd.len() || self.conn_presence_bwd[l].dim() != target {
-                let mut next = Array2::<u32>::zeros(target);
-                if l < self.conn_presence_bwd.len() {
-                    let rs = target.0.min(self.conn_presence_bwd[l].nrows());
-                    let cs = target.1.min(self.conn_presence_bwd[l].ncols());
-                    for j in 0..rs {
-                        for i in 0..cs {
-                            next[(j, i)] = self.conn_presence_bwd[l][(j, i)];
-                        }
-                    }
-                    self.conn_presence_bwd[l] = next;
-                } else {
-                    self.conn_presence_bwd.push(next);
-                }
-            }
-        }
-        self.conn_presence_bwd.truncate(self.w_hh_bwd.len());
-
-        // Hidden Recurrent
-        for l in 0..self.w_hh_rec.len() {
-            let target = self.w_hh_rec[l].dim();
-            if l >= self.conn_presence_rec.len() || self.conn_presence_rec[l].dim() != target {
-                let mut next = Array2::<u32>::zeros(target);
-                if l < self.conn_presence_rec.len() {
-                    let rs = target.0.min(self.conn_presence_rec[l].nrows());
-                    let cs = target.1.min(self.conn_presence_rec[l].ncols());
-                    for j in 0..rs {
-                        for i in 0..cs {
-                            next[(j, i)] = self.conn_presence_rec[l][(j, i)];
-                        }
-                    }
-                    self.conn_presence_rec[l] = next;
-                } else {
-                    self.conn_presence_rec.push(next);
-                }
-            }
-        }
-        self.conn_presence_rec.truncate(self.w_hh_rec.len());
-
-        // Hidden -> Output
-        let target_out = self.w_out.dim();
-        if self.conn_presence_out.dim() != target_out {
-            let mut next = Array2::<u32>::zeros(target_out);
-            let rs = target_out.0.min(self.conn_presence_out.nrows());
-            let cs = target_out.1.min(self.conn_presence_out.ncols());
-            for j in 0..rs {
-                for i in 0..cs {
-                    next[(j, i)] = self.conn_presence_out[(j, i)];
-                }
-            }
-            self.conn_presence_out = next;
-        }
+        self.conn_presence_in.resize(self.w_in.dim());
+        sync(&mut self.conn_presence_fwd, &self.w_hh_fwd);
+        sync(&mut self.conn_presence_bwd, &self.w_hh_bwd);
+        sync(&mut self.conn_presence_rec, &self.w_hh_rec);
+        self.conn_presence_out.resize(self.w_out.dim());
     }
 
     /// Ensure weight matrices match current layer sizes to avoid out-of-bounds indexing.
@@ -26972,34 +26921,34 @@ impl Runner {
         let (in_l, out_l) = self.get_io_layers();
         if l == in_l {
             self.w_in = Self::remove_row(&self.w_in, j);
-            self.conn_presence_in = Self::remove_row(&self.conn_presence_in, j);
+            self.conn_presence_in.remove_row(j);
         }
         if l == out_l {
             self.w_out = Self::remove_col(&self.w_out, j);
-            self.conn_presence_out = Self::remove_col(&self.conn_presence_out, j);
+            self.conn_presence_out.remove_col(j);
         }
         if l > 0 {
             // neuron j in layer l is a receiver for layer l-1
             self.w_hh_fwd[l - 1] = Self::remove_row(&self.w_hh_fwd[l - 1], j);
             self.w_hh_bwd[l - 1] = Self::remove_col(&self.w_hh_bwd[l - 1], j);
 
-            self.conn_presence_fwd[l - 1] = Self::remove_row(&self.conn_presence_fwd[l - 1], j);
-            self.conn_presence_bwd[l - 1] = Self::remove_col(&self.conn_presence_bwd[l - 1], j);
+            self.conn_presence_fwd[l - 1].remove_row(j);
+            self.conn_presence_bwd[l - 1].remove_col(j);
         }
         if l < self.net.num_hidden_layers - 1 {
             // neuron j in layer l is a sender for layer l+1
             self.w_hh_fwd[l] = Self::remove_col(&self.w_hh_fwd[l], j);
             self.w_hh_bwd[l] = Self::remove_row(&self.w_hh_bwd[l], j);
 
-            self.conn_presence_fwd[l] = Self::remove_col(&self.conn_presence_fwd[l], j);
-            self.conn_presence_bwd[l] = Self::remove_row(&self.conn_presence_bwd[l], j);
+            self.conn_presence_fwd[l].remove_col(j);
+            self.conn_presence_bwd[l].remove_row(j);
         }
         // Recurrent
         self.w_hh_rec[l] = Self::remove_row(&self.w_hh_rec[l], j);
         self.w_hh_rec[l] = Self::remove_col(&self.w_hh_rec[l], j);
 
-        self.conn_presence_rec[l] = Self::remove_row(&self.conn_presence_rec[l], j);
-        self.conn_presence_rec[l] = Self::remove_col(&self.conn_presence_rec[l], j);
+        self.conn_presence_rec[l].remove_row(j);
+        self.conn_presence_rec[l].remove_col(j);
 
         // 4. Topology
         if let Some(layer) = self.topo.layers.get_mut(l) {
@@ -27763,8 +27712,8 @@ impl Runner {
         // The implicit electrical solve uses the sparse routes of the whole
         // layer; the dense conductance matrix is not needed after import.
         self.w_gap = Vec::new();
-        self.conn_presence_in = Array2::zeros((0, 0));
-        self.conn_presence_out = Array2::zeros((0, 0));
+        self.conn_presence_in = PresenceCounts::default();
+        self.conn_presence_out = PresenceCounts::default();
         self.conn_presence_fwd = Vec::new();
         self.conn_presence_bwd = Vec::new();
         self.conn_presence_rec = Vec::new();
@@ -27784,7 +27733,7 @@ impl Runner {
     /// Bytes held by weights, presence counters and electrical routes.
     pub fn resident_weight_bytes(&self) -> usize {
         let f = |m: &Array2<f64>| m.len() * 8;
-        let u = |m: &Array2<u32>| m.len() * 4;
+        let u = PresenceCounts::heap_bytes;
         f(&self.w_in)
             + f(&self.w_out)
             + self.w_hh_rec.iter().map(f).sum::<usize>()
@@ -29996,6 +29945,82 @@ mod tests {
             .expect("import snapshot with persisted morphology");
 
         assert_eq!(runner.morph.somas[0][0].pos.x, persisted_soma_x);
+    }
+
+    /// Removing a cell drops its row and column from every presence matrix
+    /// exactly as the dense counters' row/column removal did, whichever form
+    /// (sparse or dense) the rows take.
+    #[test]
+    fn neuron_removal_drops_presence_rows_and_columns() {
+        let net = NetworkConfig {
+            clumping_design: crate::config::ClumpingDesign::None,
+            brain_regions: Vec::new(),
+            num_hidden_layers: 3,
+            num_hidden_per_layer_initial: 9,
+            ..NetworkConfig::default()
+        };
+        let mut r = Runner::new(
+            LIFParams::default(),
+            STDPParams::default(),
+            net,
+            NeuronModel::Lif,
+            Learning::Stdp,
+        );
+        // Distinct counters; every third row dense, the others sparse.
+        let pattern = |p: &mut PresenceCounts, salt: u32| {
+            let (rows, cols) = p.dim();
+            *p = PresenceCounts::from_dense(Array2::from_shape_fn((rows, cols), |(j, i)| {
+                if j % 3 == 0 || (i + j) % 4 == 0 {
+                    salt + (j * cols + i) as u32 + 1
+                } else {
+                    0
+                }
+            }));
+        };
+        pattern(&mut r.conn_presence_in, 1000);
+        pattern(&mut r.conn_presence_out, 2000);
+        for (l, p) in r.conn_presence_fwd.iter_mut().enumerate() {
+            pattern(p, 3000 + 100 * l as u32);
+        }
+        for (l, p) in r.conn_presence_bwd.iter_mut().enumerate() {
+            pattern(p, 4000 + 100 * l as u32);
+        }
+        for (l, p) in r.conn_presence_rec.iter_mut().enumerate() {
+            pattern(p, 5000 + 100 * l as u32);
+        }
+        let dense = |v: &[PresenceCounts]| v.iter().map(PresenceCounts::to_dense).collect();
+        for (l, j) in [(1usize, 4usize), (0, 0), (2, 8)] {
+            let (in_l, out_l) = r.get_io_layers();
+            let layers = r.net.num_hidden_layers;
+            let mut p_in = r.conn_presence_in.to_dense();
+            let mut p_out = r.conn_presence_out.to_dense();
+            let mut p_fwd: Vec<Array2<u32>> = dense(&r.conn_presence_fwd);
+            let mut p_bwd: Vec<Array2<u32>> = dense(&r.conn_presence_bwd);
+            let mut p_rec: Vec<Array2<u32>> = dense(&r.conn_presence_rec);
+            // The dense removal `remove_neuron_in_layer` applied before.
+            if l == in_l {
+                p_in = Runner::remove_row(&p_in, j);
+            }
+            if l == out_l {
+                p_out = Runner::remove_col(&p_out, j);
+            }
+            if l > 0 {
+                p_fwd[l - 1] = Runner::remove_row(&p_fwd[l - 1], j);
+                p_bwd[l - 1] = Runner::remove_col(&p_bwd[l - 1], j);
+            }
+            if l < layers - 1 {
+                p_fwd[l] = Runner::remove_col(&p_fwd[l], j);
+                p_bwd[l] = Runner::remove_row(&p_bwd[l], j);
+            }
+            p_rec[l] = Runner::remove_col(&Runner::remove_row(&p_rec[l], j), j);
+
+            r.remove_neuron_in_layer(l, j);
+            assert_eq!(r.conn_presence_in.to_dense(), p_in, "in after ({l},{j})");
+            assert_eq!(r.conn_presence_out.to_dense(), p_out, "out after ({l},{j})");
+            assert_eq!(dense(&r.conn_presence_fwd), p_fwd, "fwd after ({l},{j})");
+            assert_eq!(dense(&r.conn_presence_bwd), p_bwd, "bwd after ({l},{j})");
+            assert_eq!(dense(&r.conn_presence_rec), p_rec, "rec after ({l},{j})");
+        }
     }
 
     #[test]
@@ -33645,7 +33670,8 @@ mod tests {
         );
 
         r.w_in = Array2::from_shape_vec((1, 2), vec![1.0, 1.0]).unwrap();
-        r.conn_presence_in = Array2::from_shape_vec((1, 2), vec![1, 1]).unwrap();
+        r.conn_presence_in =
+            PresenceCounts::from_dense(Array2::from_shape_vec((1, 2), vec![1, 1]).unwrap());
         r.topo.layers = vec![vec![Node3D {
             x: 0.0,
             y: 0.0,
@@ -33678,8 +33704,8 @@ mod tests {
             r.w_in[(0, 0)] > r.w_in[(0, 1)],
             "near sensory edge should retain higher weight than distant edge"
         );
-        assert!(r.conn_presence_in[(0, 0)] > 0);
-        assert!(r.conn_presence_in[(0, 1)] > 0);
+        assert!(r.conn_presence_in.get(0, 0).is_some_and(|c| c > 0));
+        assert!(r.conn_presence_in.get(0, 1).is_some_and(|c| c > 0));
     }
 
     #[cfg(feature = "growth3d")]
@@ -33714,8 +33740,8 @@ mod tests {
         let w_in_values = vec![0.9, 0.8, 0.7, 0.6, 0.5, 0.4];
         a.w_in = Array2::from_shape_vec((2, 3), w_in_values.clone()).unwrap();
         b.w_in = Array2::from_shape_vec((2, 3), w_in_values).unwrap();
-        a.conn_presence_in = Array2::from_elem((2, 3), 1);
-        b.conn_presence_in = Array2::from_elem((2, 3), 1);
+        a.conn_presence_in = PresenceCounts::from_dense(Array2::from_elem((2, 3), 1));
+        b.conn_presence_in = PresenceCounts::from_dense(Array2::from_elem((2, 3), 1));
 
         let hidden_nodes = vec![
             Node3D {
@@ -35143,5 +35169,71 @@ mod synapse_index_map_tests {
         let map = SynapseIndexMap::default();
         assert_eq!(map.rows(), 0);
         assert_eq!(map.get(0, 0), None);
+    }
+}
+
+#[cfg(all(test, feature = "growth3d"))]
+mod import_rewiring_presence_tests {
+    use super::{PresenceCounts, Runner};
+    use crate::topology::Node3D;
+    use ndarray::Array2;
+
+    /// Import rewiring keeps the strongest edges: kept edges get a presence
+    /// count of at least 1, dropped edges lose theirs, and absent edges keep
+    /// whatever history they had, exactly as on the dense counters.
+    #[test]
+    fn rewiring_updates_presence_like_the_dense_counters() {
+        let node = |i: usize| Node3D {
+            x: i as f32,
+            y: (i % 3) as f32,
+            ..Node3D::default()
+        };
+        let post: Vec<Node3D> = (0..6).map(node).collect();
+        let pre: Vec<Node3D> = (0..8).map(node).collect();
+        let weights = Array2::from_shape_fn((6, 8), |(r, c)| {
+            if (r + 2 * c) % 3 == 0 {
+                0.0
+            } else {
+                0.1 + 0.05 * ((r * 8 + c) % 7) as f64
+            }
+        });
+        let history = Array2::from_shape_fn((6, 8), |(r, c)| ((r * 8 + c) % 4) as u32 * 5);
+
+        let mut mat = weights.clone();
+        let mut presence = PresenceCounts::from_dense(history.clone());
+        let (kept, total) = Runner::apply_import_topology_sparse_rewiring_matrix(
+            &mut mat,
+            Some(&mut presence),
+            &post,
+            &pre,
+            0.5,
+            0.15,
+            0.0,
+        );
+        assert!(0 < kept && kept < total, "kept {kept} of {total}");
+        let mut unchanged = weights.clone();
+        let (k2, t2) = Runner::apply_import_topology_sparse_rewiring_matrix(
+            &mut unchanged,
+            None,
+            &post,
+            &pre,
+            0.5,
+            0.15,
+            0.0,
+        );
+        assert_eq!((k2, t2), (kept, total));
+        assert_eq!(mat, unchanged, "presence must not change the weights");
+
+        let counts = presence.to_dense();
+        for ((r, c), &w0) in weights.indexed_iter() {
+            let expected = if w0.abs() <= f64::EPSILON {
+                history[(r, c)]
+            } else if mat[(r, c)] != 0.0 {
+                history[(r, c)].max(1)
+            } else {
+                0
+            };
+            assert_eq!(counts[(r, c)], expected, "presence at ({r},{c})");
+        }
     }
 }
