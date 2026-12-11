@@ -175,6 +175,7 @@ For the shared brain's mix (about 2.26 k synapses per neuron) that is about 40 K
 - Chunked binary shard checkpoints with a manifest, replacing whole-network pretty JSON.
 - Streaming import and export with a transient of at most +10 % of the shard.
 - The orchestrator stores and forwards manifests and chunks and never decodes a whole network.
+- **Streaming shard load (owner directive, 11 Dec 2026).** The node that loads a network reads the file incrementally and streams each shard's data directly to the node that will own it (and to that shard's one warm replica), with back-pressure. No process ever holds the whole network, and only the loading node needs the shared file store, so fully remote nodes need no access to it. Existing JSON snapshots load through the same path with an incremental parser. Design: `docs/design/streaming-shard-load.md`.
 - Acceptance: the shared brain exports and imports on a 12 GB-capped worker with peak at most 1.1× live; orchestrator memory independent of network size.
 
 **M4 — Full-biology sub-layer shards.**
@@ -195,7 +196,7 @@ For the shared brain's mix (about 2.26 k synapses per neuron) that is about 40 K
 - **Ratio-scaled emulated nodes** for 128-256 nodes:
   - memory, CPU and bandwidth all scaled by the same factor (for example 1/8: 1.5 GB, 0.5 CPU, 125 Mbit/s) with proportionally smaller shards;
   - the fixed overhead O and the link latency measured separately and added back analytically, because they do not scale.
-- **Real A76 boards** to calibrate E and the per-neuron step cost (see Risks).
+- **Real A76 boards**: the CM5 nodes dpslot1-5 (see Risks) calibrate E and the per-neuron step cost, run a full-size slice of V1-V7, and are the fully remote nodes for the streaming load (they do not mount the shared store). Binaries are copied in; nothing is built there.
 - Acceptance: the V1-V7 report.
 
 ## Progress
@@ -217,7 +218,9 @@ For the shared brain's mix (about 2.26 k synapses per neuron) that is about 40 K
   - Mean bytes per host per step fall 5.5x on 16 in-process hosts (4.2x with the display feed on), 2.9x on 8.
   - **Production saves nothing yet.** Routing falls back to broadcast for networks with growth or morphology growth on, which is every deployed network, because growth is not shard-local. M4 is therefore the precondition for M5's savings in production.
   - Triplet plasticity (on in every biomimicry profile) makes every host read every layer's spikes, so plastic networks save only membrane voltages until the triplet means are reduced to one value per layer.
-- [ ] M1, M3, M4 and M6 not started.
+- [ ] M1 with owner-authoritative growth: started 11 Dec 2026 (branch fix/copy-discipline-growth-authority).
+- [ ] M3: design started 11 Dec 2026 for the streaming shard load (D5).
+- [ ] M4 and M6 not started.
 
 ## Validation and acceptance
 
@@ -243,8 +246,11 @@ The criteria are fixed before any data. Every run records the release SHA, flags
 ## Risks and mitigations
 
 - **A76 speed is unknown.** Calibrate on real A76 hardware.
-  - None of the hosts available today is a Pi 5. rk1 (RK3588, A76 cores) is the Kubernetes control host and must not take compute load without the owner's approval.
-  - Recommendation for the owner: two to four Pi 5 16 GB boards for calibration and for the V7 run on real hardware.
+  - The estate already has Pi 5 class nodes: dpslot1-5 are Raspberry Pi Compute Module 5 boards on a DeskPi Super6C cluster board (swarmhpc inventory group `deskpi_super6c`, 192.168.1.221-225). No boards need to be bought for calibration.
+  - State on 11 Dec 2026: dpslot3 is up (CM5 8 GB, Ubuntu 24.10, kernel 6.11 raspi, 4 KB pages, k3s agent). dpslot1 (CM5 16 GB) answers but presents a changed ssh host key, which the owner must confirm before use. dpslot2, dpslot4 and dpslot5 do not answer (2 and 5 have never booted an OS).
+  - These nodes run 4 KB pages, not the 16 KB Pi OS default, so a 16 KB-page kernel needs one separate check.
+  - One power control serves the whole Super6C board: power-cycling it reboots every slot.
+  - rk1 (RK3588) stays the Kubernetes control host and takes no compute load.
 - **Emulating hundreds of full-size nodes needs more than 1.2 TB of RAM**, which the estate does not have. Use ratio-scaled nodes with fixed costs measured and added back (Decision D2), and state this limitation in the report.
 - **Bit-identity slows representation work.** It stays mandatory: an unnoticed numeric change would invalidate every biological result.
 - **qc host hard locks under heavy load.** Cap emulation jobs, keep builds off the qc hosts, and run one heavy job per host.
@@ -270,6 +276,9 @@ The criteria are fixed before any data. Every run records the release SHA, flags
 - **D1 (10 Dec 2026, owner directive):** scale by distribution, never by simplifying neurons or kernels to fit small nodes.
 - **D2 (10 Dec 2026):** hundreds of nodes are demonstrated with ratio-scaled emulation plus calibration on real A76 boards, because full-size emulation needs more than 1.2 TB of RAM.
 - **D3 (10 Dec 2026):** warm redundancy is one anti-affine replica per shard (phase 6), replacing one copy per node.
+- **D4 (11 Dec 2026, owner directive):** growth stays on for every AARNN network. C. elegans growth stays on too, capped at its 302-neuron connectome: a neuron that dies or is pruned is replaced up to 302. The copy-growth cost is therefore fixed by M1 (copies are not stepped) and owner-authoritative growth (M4 topology transactions), never by turning growth off, not even on copies.
+- **D5 (11 Dec 2026, owner directive):** large networks load by streaming each shard from the loading node straight to its owner (M3). No whole-file load on any node, and no shared-store access needed on remote nodes.
+- **D6 (11 Dec 2026):** A76 calibration and the real-hardware runs use the estate's CM5 nodes (dpslot1-5) rather than new boards.
 
 ## Outcomes & Retrospective
 
