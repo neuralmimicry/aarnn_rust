@@ -242,6 +242,17 @@ given in Results.
 
 ## Results
 
+**Outcome (11 Dec 2026, 13:20 UTC): Check A failed, so the release is not
+recommended.** The shared brain fails criterion 1 on one seed: a single output
+spike under legacy, none under the retune, with the drive into the output
+stage 85-90 % lower in every seed. L0 (+2.2 %) and L1 (+8.7 %) are
+restored, against +32 % and +16 % unconverted.
+- C. elegans (B) and the designed circuits (C) pass.
+- `nao_0` and `zebrafish_0` (D) fail. The owner has accepted both as known
+  failures, to be retuned separately.
+- The fly connectomes were not run.
+- See [Verdicts](#verdicts) for the full table and the next iteration.
+
 Runs: 11 Dec 2026, 10:26 UTC onwards, laptop, at most two probe processes at
 a time, each under a 6 GB memory scope (4 GB for the C. elegans probe).
 Code `b401f726`. Binaries (sha256): `output_silence_probe` `bed6cbea...`,
@@ -398,10 +409,146 @@ correction the follow-up's operating-point fit should reproduce from the
 biology, rather than a ratio chosen from this sweep. Data:
 `check_d_fleet/nao_0_ratio_sweep_amendment/`.
 
-### Check A: production shared brain
+### Check A: production shared brain (retuned + failed: criterion 1, seed 3)
 
-CHECK_A
+Stage 1: pattern `uniform`, seeds 1-3 x 2 arms, warm-up 1200 + measured 300
+steps, all six runs complete (10:43-13:17 UTC, 19-35 min each). Data:
+`nmda-mg-block-retune/check_a_shared/uniform/`.
+
+| series | legacy per seed | retuned per seed | legacy mean | retuned mean | change | inside legacy range | criterion 2 |
+|---|---|---|---|---|---|---|---|
+| L0 (3 155-3 157 cells) | 61.10, 61.55, 62.23 | 62.89, 62.98, 63.13 | 61.63 | 63.00 | +2.2 % | no | pass |
+| L1 (6 499-6 501 cells) | 1.806, 2.489, 2.100 | 2.305, 2.241, 2.402 | 2.132 | 2.316 | +8.7 % | yes | pass |
+| output (16 cells) | 0.000, 0.833, 0.208 | 0.000, 0.417, **0.000** | 0.347 | 0.139 | -60.0 % | yes | pass |
+
+| criterion | result |
+|---|---|
+| 1. output never silent where legacy fires | **fail**: seed 3, legacy output 0.208 Hz (one cell, one spike in the window), retuned 0 Hz (highest output potential -58.7 mV). Seed 1: legacy silent, so no constraint; seed 2: both arms fire. |
+| 2. rates within +/-15 % or inside the legacy range | pass (see the table) |
+| 3. numerical health | pass: no non-finite potential; L0 saturated fraction 0.022-0.024 legacy, 0.0003-0.0006 retuned; no layer mean near 200 Hz |
+| 4. growth balance | pass: retuned seed means L0 2.67 [2, 4], L1 4.33 [3, 5], left 5.00 [5, 6], right 2.00 [1, 2] |
+
+**Check A fails** on criterion 1, which the pre-registration applies to every
+seed. Stage 2 (`sparse_a`) was stopped after the failure: it cannot change
+the verdict, and only one of its six runs had completed, so it does not
+count. The 4 s exploratory pair was not run.
+
+How narrow the failure is, and why it is not only chance:
+- The output stage of the production brain is near silence in both arms:
+  across the three seeds legacy fires 0, 4 and 1 of 16 output cells, the
+  retune 0, 1 and 0 (the output-silence problem of draft PR #51).
+  The failing seed turns on a single spike.
+- The drive behind it is a systematic change, not a seed effect. The mean
+  synaptic current into the output cells falls from 0.41-0.53 (legacy) to
+  0.05-0.08 (retuned) in every seed, -85 to -90 %. Excitation and
+  inhibition nearly cancel there, so a modest loss of excitation shows up
+  large in the net current. The AMPA state into the output cells is about
+  unchanged (0.21-0.26 legacy, 0.19-0.24 retuned). The NMDA current falls
+  from 0.43-0.57 (legacy: the state is the current) to about 0.21 (retuned:
+  state 0.70-0.75 times the time-mean block factor 0.29).
+- Mechanism, for the retune's next iteration. The output cells sit at rest
+  (-72 to -68 mV for 90 % of their steps) and fire only on input volleys.
+  At -70 mV the legacy gate passes 0.23 and the block 0.29, so the rule's
+  ratio (0.1643) gives the block 18 % less NMDA charge than legacy for a
+  cell held at rest. On top of that, the legacy gate is sampled when each
+  deposit arrives, and deposits arrive when the volley has already
+  depolarised the cell. From the arms' NMDA/AMPA state ratios, the legacy
+  gate per deposit averages about 0.31-0.42 here, against a time mean of
+  0.23 (an estimate: the effective kernel ratio varies by seed). The band
+  rule weights all potentials from rest to threshold equally and
+  misses both. L0 and L1 are driven well above rest and match.
 
 ### Verdicts
 
-VERDICTS
+| network | verdict | failed criteria / notes |
+|---|---|---|
+| Shared brain `neuralmimicry-shared-snn` (Check A) | **retuned + failed** | criterion 1, `uniform` seed 3: one output spike under legacy, none under the retune; output drive -85 to -90 % in every seed. L0 +2.2 %, L1 +8.7 %, health and growth pass. Stage 2 stopped (does not count). |
+| C. elegans frozen and `celegans_0` (Check B) | **retuned + passed** | hidden +0.5 % / +0.8 %; output (muscles) -9.2 % / -12.7 %, inside +/-15 % |
+| Designed circuits `nao_teach_1`, `d1_mod`, `d1_nonmod`, `gnatc` (Check C) | **retuned + passed** | identical rates; newborns carry almost no NMDA in 5 s |
+| `nao_0` (Check D) | **retuned + failed** | criterion 2: L0 -20.8 %. Accepted by the owner as a known failure, to be retuned separately; not in production |
+| `zebrafish_0` (Check D) | **retuned + failed** | criterion 2: output +105.6 %. Accepted by the owner as a known failure, to be retuned separately; not in production |
+| `drosophila_banc_0`, `drosophila_fafb_0` | **not run** | too slow for the session (see Check D) |
+| `nao_webots_body.network.json` (#128, after the freeze) | **not run** | converts at load as `nao_0`; belongs with the `nao_0` follow-up |
+| Tenant startup template | not run separately | same default profile and conversion as the shared brain (0.1643) |
+
+**Release decision under the pre-registered rule: not recommended.** Check A
+fails, and `nao_0` and `zebrafish_0` fail. The owner's decision of 11 Dec
+(ship with the D7 release once Check A passes; retune `nao_0` and
+`zebrafish_0` separately) was conditional on Check A passing, so #105 and
+this conversion stay undeployed. Production keeps 388aa55 and the legacy
+gate. If the owner chooses to ship anyway, on the grounds that the failure
+is one spike of a near-silent output stage, the requirements below apply.
+The measured cost is a 60 % lower mean output rate in this check (0.35 to
+0.14 Hz) and much weaker drive into the output stage.
+
+**What the next retune iteration should do (one fit, all networks).**
+- Match charge at the potentials each cell type actually occupies, taken
+  from the probe's per-type voltage histograms (kept, see below), not a
+  uniform band.
+- Weight the legacy gate as it was applied, once per deposit at its arrival
+  potential.
+- Check the outcome per population, including output stages near rest and
+  layers driven near saturation (Check D).
+
+The three failures point the same way. The band rule under-weights the
+potentials where the legacy gate mattered: the depolarised arrival
+potential of volleys for cells at rest, and potentials at or above 0 mV for
+saturated cells.
+
+### What the #105 deploy needs
+
+- **Ship in one release with #105 and the D7 backup fix (#130/#131)**, whenever
+  it ships. #105 is already on `main`; without this conversion the production
+  snapshot runs under the block with its legacy ratios (shared brain L0
+  +32 %, the #123 failure). The branch merges cleanly with `main` and with
+  #131's head (checked 11 Dec).
+- **Production 388aa55 must not load anything this release has written.**
+  388aa55 predates #105: it does not know `aarnn_nmda_gate_model` and
+  ignores it. It would run the converted ratios (for example 0.1643 instead
+  of 0.25) under the legacy gate, which leaves the network under-driven. This
+  covers:
+  - the new explicit configs (`config.json`, `nao_config.json`,
+    `webots_world/configs/*.json`);
+  - any snapshot or backup saved by the new release. The first save after
+    the upgrade writes the gate field and the converted ratios.
+- **Rollback:** keep a copy of the last 388aa55 snapshot from before the
+  upgrade. A rollback restores that copy, not a snapshot saved by the new
+  release.
+- **No mixed releases on one network.** A new process converts a legacy
+  payload on decode, but an old worker sent a converted payload by a new
+  orchestrator would run it under the legacy gate. With one host restarted
+  at a time, upgrade the workers before the orchestrator, or hold the
+  network paused until every node runs the new release.
+- **Check after the upgrade:**
+  - The process log has `[info] NMDA gate migration: legacy NMDA gate
+    (s=0.040/mV) -> Mg2+ block; NMDA ratio <default> 0.2500->0.1643, ...`
+    once per process, and no `[warn]` line. A warning means a type's NMDA
+    share would drop to 0, which happens only for a legacy sensitivity of
+    about 0.12/mV or more; none of the deployed networks is that steep.
+  - Shared-brain L0 and L1 rates stay within the Check A bands.
+- **Fleet networks stay held back:** `continuum_tenant_aarnn_fleet_networks_enable: false`.
+  `nao_0` and `zebrafish_0` failed and will be retuned separately (owner
+  decision). The fly networks were not run. `celegans_0` passed Check B,
+  with its muscle output 12.7 % below legacy.
+
+### Kept for the follow-up
+
+Laptop, `~/.cache/aarnn-nmda-retune/` (not in the repository; the
+compile cache `~/.cache/aarnn-targets/nmda-retune` was deleted):
+- `bin/val/`: `output_silence_probe`, `celegans_depth_probe`,
+  `growth_balance_probe` and `nmda_retune_configs`, built from `b401f726`, with
+  `SHA256SUMS`. `bin/fit/` holds the fit-phase build.
+- `nets/`: `network_nao.json` (`nao_0`), `network_zebrafish.json`, the two
+  C. elegans files and the designed circuits, as tested.
+- `out/`: every run's full probe output, including the per-type voltage
+  histograms that the repository copies drop. That covers `D_nao`,
+  `D_nao_expl` and `D_zebrafish` (both arms), `A_uniform`, the fit runs, B
+  and C. `A_sparse_a/legacy_s1.json` is the one stage-2 run that completed.
+- `snap/shared.snapshot.json`: the read-only production snapshot copy used by
+  Check A (2.6 GB, sha256 `b373f6aa50f74fe2...`), and `manifest.json`, kept
+  because Check A failed and the next iteration refits the shared brain.
+  Delete it if a fresh copy is preferred.
+- `ratios/` (the sweep's ratio files), `scheduler/` (the slot scripts), and
+  `logs/`.
+- Reproduce a run with `docs/qa/nmda-mg-block-retune/scripts/run_silence.sh`.
+  Summarise the operating points with `scheduler/oppt.py RUN.json...`.
