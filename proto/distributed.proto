@@ -423,6 +423,11 @@ message Resources {
   float load1 = 54;
   uint32 threads = 55;
   uint64 disk_free_bytes = 56;         // filesystem of the working directory
+  // Spike batches this node's network workers sent to peers (encoded bytes,
+  // counted once per destination), in total and per second since the
+  // previous heartbeat.
+  uint64 spike_out_bytes_total = 57;
+  double spike_out_bytes_per_s = 58;
 }
 message HeartbeatRequest {
   string node_id = 1;
@@ -453,6 +458,11 @@ message NetworkPeerList {
   // Direct sensory-I/O bridge for this network. The workstation resolves this
   // route through the orchestrator, then sends frame payloads to this node.
   string sensory_ingress_node_id = 2;
+  // Placement role (active and warm backup layers, no neuron counts) of each
+  // node hosting this network, for routed spike delivery
+  // (NM_SPIKE_ROUTING=consumers). A worker routes a peer's batches by its
+  // role and sends every batch to a peer without one.
+  map<string, LayerRange> peer_layers = 3;
 }
 
 message NetworkCommand {

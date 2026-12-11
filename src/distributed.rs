@@ -1429,6 +1429,253 @@ fn env_flag(name: &str) -> Option<bool> {
     }
 }
 
+/// How a worker delivers its layers' spike batches to the other hosts of a
+/// network (`NM_SPIKE_ROUTING`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SpikeRoutingMode {
+    /// Every batch to every host of the network (the default).
+    Broadcast,
+    /// Each batch only to the hosts whose shards read that layer
+    /// (`crate::layer_shard::LayerReadModel`), with membrane voltages only
+    /// where they are read. Results are unchanged; see
+    /// `docs/design/routed-spike-delivery.md`.
+    Consumers,
+}
+
+/// Routed spike delivery settings, read once from the environment:
+/// - `NM_SPIKE_ROUTING`: `broadcast` (default) or `consumers`;
+/// - `NM_SPIKE_ROUTING_SETTLE_MS`: after the network's placement changes,
+///   deliver every layer to every host for this long (default 60000);
+/// - `NM_SPIKE_ROUTING_DISPLAY`: keep delivering every layer, as broadcast
+///   does, to the output-stage owner, whose activity projection (all hidden
+///   layers) the web UI, the Gail mirror and the NAO bridge read
+///   (default on).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SpikeRoutingConfig {
+    pub mode: SpikeRoutingMode,
+    pub settle: Duration,
+    pub display_feed: bool,
+}
+
+impl Default for SpikeRoutingConfig {
+    fn default() -> Self {
+        Self {
+            mode: SpikeRoutingMode::Broadcast,
+            settle: Duration::from_millis(60_000),
+            display_feed: true,
+        }
+    }
+}
+
+impl SpikeRoutingConfig {
+    pub fn from_env() -> Self {
+        Self::parse(
+            std::env::var("NM_SPIKE_ROUTING").ok().as_deref(),
+            std::env::var("NM_SPIKE_ROUTING_SETTLE_MS").ok().as_deref(),
+            std::env::var("NM_SPIKE_ROUTING_DISPLAY").ok().as_deref(),
+        )
+    }
+
+    fn parse(mode: Option<&str>, settle_ms: Option<&str>, display: Option<&str>) -> Self {
+        let mut config = Self::default();
+        match mode.map(|m| m.trim().to_ascii_lowercase()).as_deref() {
+            None | Some("") | Some("broadcast") => {}
+            Some("consumers") | Some("routed") => config.mode = SpikeRoutingMode::Consumers,
+            Some(other) => nm_err!(
+                "[warn] NM_SPIKE_ROUTING={} is not broadcast or consumers; broadcasting spikes",
+                other
+            ),
+        }
+        if let Some(ms) = settle_ms.and_then(|ms| ms.trim().parse::<u64>().ok()) {
+            config.settle = Duration::from_millis(ms);
+        }
+        if matches!(
+            display.map(|d| d.trim().to_ascii_lowercase()).as_deref(),
+            Some("0" | "false" | "no" | "off")
+        ) {
+            config.display_feed = false;
+        }
+        config
+    }
+
+    pub fn routed(&self) -> bool {
+        self.mode == SpikeRoutingMode::Consumers
+    }
+}
+
+/// What a host of a network with `role` (its active and warm layers) must
+/// receive of each hidden layer, or `None` when its role is unknown (it then
+/// receives every batch):
+/// - what its shard reads, `model.reads` over the runner range its worker
+///   uses (the active layers, or a warm-only host's backup layers);
+/// - its warm backup layers in full: the warm copy admits them as they are
+///   (a warm-only host mirrors their spikes before stepping, an active host
+///   stages the ones outside its range), so warm state follows them;
+/// - with `display_feed`, every layer in full on the output-stage owner.
+pub(crate) fn peer_layer_reads(
+    model: &crate::layer_shard::LayerReadModel,
+    role: &LayerRange,
+    display_feed: bool,
+) -> Option<Vec<crate::layer_shard::RemoteLayerRead>> {
+    use crate::layer_shard::RemoteLayerRead;
+    let range = layer_range_for_active_layers(&role.layers)
+        .or_else(|| layer_range_for_active_layers(&role.backup_layers))?;
+    let mut reads = model.reads(&range);
+    for &layer in &role.backup_layers {
+        if let Some(read) = reads.get_mut(layer as usize) {
+            *read = RemoteLayerRead::SpikesAndMembrane;
+        }
+    }
+    let output_stage = u32::try_from(model.output_stage_layer).unwrap_or(u32::MAX);
+    if display_feed && role.layers.contains(&output_stage) {
+        for (layer, read) in reads.iter_mut().enumerate() {
+            if !range.contains(&layer) {
+                *read = RemoteLayerRead::SpikesAndMembrane;
+            }
+        }
+    }
+    Some(reads)
+}
+
+/// The batches a host reading `reads` receives of one step's `batches`:
+/// unread layers are dropped and membrane voltages are dropped where only
+/// spikes are read. `None` (unknown reads) keeps every batch.
+pub(crate) fn routed_spike_batches(
+    reads: Option<&[crate::layer_shard::RemoteLayerRead]>,
+    batches: &[SpikeBatch],
+) -> Vec<SpikeBatch> {
+    use crate::layer_shard::RemoteLayerRead;
+    let Some(reads) = reads else {
+        return batches.to_vec();
+    };
+    batches
+        .iter()
+        .filter_map(|batch| match reads.get(batch.layer_index as usize) {
+            // Not a hidden layer of this model: deliver unchanged.
+            None | Some(RemoteLayerRead::SpikesAndMembrane) => Some(batch.clone()),
+            Some(RemoteLayerRead::None) => None,
+            Some(RemoteLayerRead::Spikes) => {
+                let mut batch = batch.clone();
+                batch.membrane_v.clear();
+                Some(batch)
+            }
+        })
+        .collect()
+}
+
+/// Placement roles in a comparable form: node -> (active, backup) layers.
+type SpikePeerRoles = BTreeMap<String, (Vec<u32>, Vec<u32>)>;
+
+fn spike_peer_roles(distribution: &HashMap<String, LayerRange>) -> SpikePeerRoles {
+    distribution
+        .iter()
+        .map(|(node, range)| {
+            let mut active = range.layers.clone();
+            let mut backup = range.backup_layers.clone();
+            active.sort_unstable();
+            backup.sort_unstable();
+            (node.clone(), (active, backup))
+        })
+        .collect()
+}
+
+/// One step's spike batches from a network worker to its output task, with
+/// the read model of the network as stepped when routing is on.
+pub(crate) struct WorkerSpikeOutput {
+    pub batches: Vec<SpikeBatch>,
+    pub reads: Option<Arc<crate::layer_shard::LayerReadModel>>,
+}
+
+/// Per-network routing state of an output task.
+#[derive(Default)]
+pub(crate) struct SpikeRouteState {
+    /// Placement roles the last routing decision used.
+    roles: Option<SpikePeerRoles>,
+    /// Deliver every layer to every host until then (placement settling).
+    settle_until: Option<std::time::Instant>,
+    /// Newest batch sent per layer, for catch-up after a placement change.
+    last_batches: BTreeMap<u32, SpikeBatch>,
+    last_model: Option<Arc<crate::layer_shard::LayerReadModel>>,
+    /// What each host was last sent of each layer.
+    delivered: HashMap<String, Vec<crate::layer_shard::RemoteLayerRead>>,
+    /// Why routing last fell back to broadcast (logged once per reason).
+    fallback_logged: Option<&'static str>,
+}
+
+impl SpikeRouteState {
+    /// Record the placement roles in use; a change (or the first
+    /// observation) starts the settle window. Returns whether they changed.
+    fn observe_roles(
+        &mut self,
+        roles: SpikePeerRoles,
+        settle: Duration,
+        now: std::time::Instant,
+    ) -> bool {
+        if self.roles.as_ref() == Some(&roles) {
+            return false;
+        }
+        self.roles = Some(roles);
+        self.settle_until = Some(now + settle);
+        true
+    }
+
+    fn settling(&self, now: std::time::Instant) -> bool {
+        self.settle_until.is_some_and(|until| now < until)
+    }
+}
+
+/// How long a lock-step wait under routed delivery reuses the layers it
+/// derived it is sent, so a placement or configuration change during a wait
+/// is picked up.
+const ROUTED_WAIT_REFRESH: Duration = Duration::from_millis(250);
+
+/// How often a routing output task checks the placement between steps.
+const SPIKE_ROUTE_TICK: Duration = Duration::from_secs(1);
+
+/// Outbound spike traffic of this node, for heartbeats.
+#[derive(Default)]
+pub(crate) struct SpikeOutMeter {
+    bytes: std::sync::atomic::AtomicU64,
+    last_sample: std::sync::Mutex<Option<(std::time::Instant, u64)>>,
+}
+
+impl SpikeOutMeter {
+    fn record(&self, batches: &[SpikeBatch], targets: usize) {
+        if targets == 0 {
+            return;
+        }
+        let bytes: usize = batches.iter().map(prost::Message::encoded_len).sum();
+        self.bytes.fetch_add(
+            (bytes as u64).saturating_mul(targets as u64),
+            std::sync::atomic::Ordering::Relaxed,
+        );
+    }
+
+    pub(crate) fn total_bytes(&self) -> u64 {
+        self.bytes.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Bytes per second since the previous call (0 on the first).
+    fn rate_since_last_sample(&self) -> f64 {
+        let now = std::time::Instant::now();
+        let total = self.total_bytes();
+        let mut last = self
+            .last_sample
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let rate = last.map_or(0.0, |(at, bytes)| {
+            let elapsed = now.duration_since(at).as_secs_f64();
+            if elapsed > 0.0 {
+                total.saturating_sub(bytes) as f64 / elapsed
+            } else {
+                0.0
+            }
+        });
+        *last = Some((now, total));
+        rate
+    }
+}
+
 /// Production cutover is a deployment gate, not an alias for enabling the
 /// migration features.  Keep this check in the distributed startup path so a
 /// binary cannot silently run the legacy SpikeBatch/Runner path while an
@@ -5719,6 +5966,55 @@ impl ManagedNetwork {
         }
     }
 
+    /// Apply the newest state admitted for layers owned by other shards,
+    /// just before a step. A layer shard stages it (spikes plus graded-cell
+    /// voltages) for the kernel to replay where single-node execution
+    /// evaluates that layer: downstream layers before the step, upstream
+    /// layers at their position (`layer_shard`). A warm copy of a layer this
+    /// runner itself evaluates keeps the legacy mirror of the active owner's
+    /// spike vector.
+    fn apply_remote_layer_state(&mut self) {
+        let fwd_spikes = std::mem::take(&mut self.remote_spikes_fwd);
+        let bwd_spikes = std::mem::take(&mut self.remote_spikes_bwd);
+        let remote_membrane_v = std::mem::take(&mut self.remote_membrane_v);
+        for (l, spikes) in fwd_spikes.into_iter().chain(bwd_spikes) {
+            let li = l as usize;
+            if li >= self.runner.last_spk_h.len() {
+                continue;
+            }
+            if !self.runner.is_layer_assigned(li) {
+                let membrane_v = remote_membrane_v.get(&l).map(Vec::as_slice);
+                self.runner.stage_remote_layer(li, &spikes, membrane_v);
+                continue;
+            }
+            let sz = self.runner.layer_size(li);
+            if let Some(dst) = self.runner.last_spk_h[li].as_slice_mut() {
+                // Topology mismatch copies the common prefix (rare path).
+                let n = sz.min(spikes.len()).min(dst.len());
+                dst[..n].copy_from_slice(&spikes[..n]);
+                for v in dst[n..].iter_mut() {
+                    *v = 0;
+                }
+            }
+        }
+    }
+
+    /// What routed delivery sends this host of each hidden layer, from its
+    /// own placement role ([`peer_layer_reads`]); `None` when it hosts no
+    /// layer range.
+    fn routed_layer_reads(
+        &self,
+        display_feed: bool,
+    ) -> Option<Vec<crate::layer_shard::RemoteLayerRead>> {
+        let model = crate::layer_shard::LayerReadModel::from_runner(&self.runner);
+        let role = LayerRange {
+            layers: self.assigned_layers.clone(),
+            layer_neuron_counts: HashMap::new(),
+            backup_layers: self.redundant_layers.clone(),
+        };
+        peer_layer_reads(&model, &role, display_feed)
+    }
+
     /// Apply the input staged in the ingress mailbox since the last step:
     /// remote layer batches in arrival order, and a legacy sensory frame when
     /// the Runner input slot is free. Called by the network worker at step
@@ -6149,49 +6445,59 @@ impl ManagedNetwork {
 /// this pure with respect to the managed network lets the commit intent record
 /// the exact causal batches that correspond to the biological boundary.
 fn managed_spike_batches(net: &ManagedNetwork, step_index: i64) -> Vec<SpikeBatch> {
-    let ts_us = (net.runner.t_ms * 1000.0) as u64;
-    let num_hidden = net.runner.net.num_hidden_layers as u32;
-    let mut batches = Vec::new();
     // Publish the state produced by layers this worker actively owns. Warm
     // backup layers are not stepped by this Runner and cannot carry the causal
     // output of the active shard to its downstream owners.
-    for &layer in &net.assigned_layers {
-        if layer >= num_hidden {
-            continue;
-        }
-        let layer_idx = layer as usize;
-        if layer_idx >= net.runner.last_spk_h.len() {
-            continue;
-        }
-        let layer_spikes: Vec<i8> = net.runner.last_spk_h[layer_idx].iter().copied().collect();
-        // Graded cells release as a function of voltage, not spikes.
-        let membrane_v = if net.runner.layer_boundary_carries_membrane(layer_idx) {
-            net.runner.v_h[layer_idx]
-                .as_slice()
-                .map(crate::layer_shard::encode_membrane_v)
-                .unwrap_or_default()
-        } else {
-            Vec::new()
-        };
-        let exchange = encode_exchange(ts_us, 0, &layer_spikes);
-        let indices = exchange.spike_indices;
-        let mut aer_payload = exchange.aer_payload;
-        if aer_payload.is_empty() {
-            aer_payload.extend_from_slice(b"AER1");
-            aer_payload.extend_from_slice(&ts_us.to_le_bytes());
-        }
-        batches.push(SpikeBatch {
-            network_id: net.id.clone(),
-            layer_index: layer,
-            step_index,
-            spike_indices: indices,
-            is_backward: false,
-            aer_payload,
-            aer_base: 0,
-            membrane_v,
-        });
+    net.assigned_layers
+        .iter()
+        .filter_map(|&layer| layer_spike_batch(&net.runner, &net.id, layer, step_index))
+        .collect()
+}
+
+/// The transport batch of one hidden layer's newest state: its spikes and,
+/// for a layer with graded cells, its membrane voltages.
+fn layer_spike_batch(
+    runner: &Runner,
+    network_id: &str,
+    layer: u32,
+    step_index: i64,
+) -> Option<SpikeBatch> {
+    let ts_us = (runner.t_ms * 1000.0) as u64;
+    let num_hidden = runner.net.num_hidden_layers as u32;
+    if layer >= num_hidden {
+        return None;
     }
-    batches
+    let layer_idx = layer as usize;
+    if layer_idx >= runner.last_spk_h.len() {
+        return None;
+    }
+    let layer_spikes: Vec<i8> = runner.last_spk_h[layer_idx].iter().copied().collect();
+    // Graded cells release as a function of voltage, not spikes.
+    let membrane_v = if runner.layer_boundary_carries_membrane(layer_idx) {
+        runner.v_h[layer_idx]
+            .as_slice()
+            .map(crate::layer_shard::encode_membrane_v)
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    let exchange = encode_exchange(ts_us, 0, &layer_spikes);
+    let indices = exchange.spike_indices;
+    let mut aer_payload = exchange.aer_payload;
+    if aer_payload.is_empty() {
+        aer_payload.extend_from_slice(b"AER1");
+        aer_payload.extend_from_slice(&ts_us.to_le_bytes());
+    }
+    Some(SpikeBatch {
+        network_id: network_id.to_owned(),
+        layer_index: layer,
+        step_index,
+        spike_indices: indices,
+        is_backward: false,
+        aer_payload,
+        aer_base: 0,
+        membrane_v,
+    })
 }
 
 /// Fingerprint of the biology carried by a `LoadNetwork` configuration payload.
@@ -6685,6 +6991,12 @@ pub struct NodeState {
     pub workspace_bindings: HashMap<String, NetworkWorkspaceBinding>,
     pub peers: HashMap<String, String>, // node_id -> address
     pub network_peers: HashMap<String, Vec<String>>, // network_id -> node ids
+    /// Placement roles of each network's hosts as the orchestrator last
+    /// published them (network_id -> node_id -> layers), for routed spike
+    /// delivery. Empty from an orchestrator that does not publish them.
+    pub network_peer_layers: HashMap<String, HashMap<String, LayerRange>>,
+    /// Spike batch delivery (`NM_SPIKE_ROUTING`).
+    pub spike_routing: SpikeRoutingConfig,
     /// Orchestrator-discovered direct I/O bridge for each cluster network.
     /// The orchestrator supplies this route, while external frame payloads
     /// travel directly to the selected bridge.
@@ -6796,6 +7108,9 @@ impl NodeState {
             peers.retain(|node_id| self.peers.contains_key(node_id) && node_id != &self.node_id);
         }
         self.network_peers.retain(|_, peers| !peers.is_empty());
+        for roles in self.network_peer_layers.values_mut() {
+            roles.retain(|node_id, _| self.peers.contains_key(node_id) || node_id == &self.node_id);
+        }
     }
 
     fn choose_spike_transport(
@@ -7011,6 +7326,8 @@ pub struct DistributedNode {
     spike_relay_queues: Arc<std::sync::Mutex<HashMap<String, SpikeRelayTarget>>>,
     /// Relayed batches refused by a full per-target queue.
     spike_relays_dropped: Arc<std::sync::atomic::AtomicU64>,
+    /// Spike batch bytes this node's network workers sent to peers.
+    spike_out: Arc<SpikeOutMeter>,
     /// Node-owned management dispatch registry. Keeping this handle on the
     /// node makes live-runtime registration explicit and prevents `main` from
     /// accidentally creating a registry disconnected from worker state.
@@ -7187,6 +7504,8 @@ impl DistributedNode {
                 workspace_bindings: load_workspace_bindings_from_env(),
                 peers: HashMap::new(),
                 network_peers: HashMap::new(),
+                network_peer_layers: HashMap::new(),
+                spike_routing: SpikeRoutingConfig::from_env(),
                 network_sensory_ingress_node: HashMap::new(),
                 peer_last_seen: HashMap::new(),
                 clients: HashMap::new(),
@@ -7233,6 +7552,7 @@ impl DistributedNode {
             snapshot_export_gate: Arc::new(tokio::sync::Semaphore::new(1)),
             spike_relay_queues: Arc::new(std::sync::Mutex::new(HashMap::new())),
             spike_relays_dropped: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            spike_out: Arc::new(SpikeOutMeter::default()),
             migration_executor_registry:
                 crate::migration_executor::MigrationExecutorRegistry::default(),
             stable_shard_data_plane,
@@ -9732,6 +10052,8 @@ impl DistributedNode {
             load1: own.load1.unwrap_or(0.0),
             threads: own.threads.unwrap_or(0),
             disk_free_bytes: disk_free,
+            spike_out_bytes_total: self.spike_out.total_bytes(),
+            spike_out_bytes_per_s: self.spike_out.rate_since_last_sample(),
         }
     }
 
@@ -10633,6 +10955,173 @@ impl DistributedNode {
                 }
             });
         }
+    }
+
+    /// Placement roles of `network_id`'s hosts for routed delivery: the
+    /// orchestrator's own distribution, or the roles it last published to
+    /// this worker.
+    async fn spike_route_roles(
+        &self,
+        network_id: &str,
+    ) -> (SpikeRoutingConfig, HashMap<String, LayerRange>) {
+        let state = self.state.read().await;
+        let roles = if state.is_orchestrator {
+            state
+                .network_registry
+                .get(network_id)
+                .map(|net| net.distribution.clone())
+        } else {
+            state.network_peer_layers.get(network_id).cloned()
+        };
+        (state.spike_routing, roles.unwrap_or_default())
+    }
+
+    /// Deliver one step of a network worker's spike batches. Without a read
+    /// model (routing off) every host gets every batch, as before routed
+    /// delivery existed. With one, each host gets the layers its role reads
+    /// ([`peer_layer_reads`]), except:
+    /// - every host gets every batch when the model cannot bound the reads
+    ///   ([`crate::layer_shard::LayerReadModel::broadcast_reason`]) or the
+    ///   live causal transport is selected;
+    /// - a host whose role is unknown gets every batch;
+    /// - every host gets every batch for `NM_SPIKE_ROUTING_SETTLE_MS` after a
+    ///   placement change, so hosts still on the old placement keep what
+    ///   they read.
+    async fn send_worker_spike_output(
+        &self,
+        network_id: &str,
+        output: WorkerSpikeOutput,
+        route: &mut SpikeRouteState,
+    ) {
+        let WorkerSpikeOutput { batches, reads } = output;
+        let targets = self.spike_targets_for_network(network_id, None).await;
+        let Some(model) = reads else {
+            self.spike_out.record(&batches, targets.len());
+            self.send_spike_batches_to(network_id, &batches, targets)
+                .await;
+            return;
+        };
+        route.last_batches = batches
+            .iter()
+            .map(|batch| (batch.layer_index, batch.clone()))
+            .collect();
+        route.last_model = Some(Arc::clone(&model));
+        let everything =
+            vec![crate::layer_shard::RemoteLayerRead::SpikesAndMembrane; model.num_hidden_layers];
+        let fallback = if live_causal_transport_enabled() {
+            Some("the live causal transport carries every boundary")
+        } else {
+            model.broadcast_reason
+        };
+        if let Some(reason) = fallback {
+            if route.fallback_logged != Some(reason) {
+                route.fallback_logged = Some(reason);
+                nm_log!(
+                    "[info] Spike routing for network {} delivers every layer to every host: {}",
+                    network_id,
+                    reason
+                );
+            }
+            route.delivered = targets
+                .iter()
+                .map(|(key, _)| (key.clone(), everything.clone()))
+                .collect();
+            self.spike_out.record(&batches, targets.len());
+            self.send_spike_batches_to(network_id, &batches, targets)
+                .await;
+            return;
+        }
+        route.fallback_logged = None;
+        let (config, roles) = self.spike_route_roles(network_id).await;
+        let now = std::time::Instant::now();
+        if route.observe_roles(spike_peer_roles(&roles), config.settle, now) {
+            nm_log!(
+                "[info] Spike routing for network {}: placement changed, delivering every layer for {:?}",
+                network_id,
+                config.settle
+            );
+        }
+        let settling = route.settling(now);
+        let mut sends = Vec::with_capacity(targets.len());
+        for (key, addr) in targets {
+            let reads = if settling {
+                None
+            } else {
+                roles
+                    .get(&key)
+                    .and_then(|role| peer_layer_reads(&model, role, config.display_feed))
+            };
+            let routed = routed_spike_batches(reads.as_deref(), &batches);
+            route
+                .delivered
+                .insert(key.clone(), reads.unwrap_or_else(|| everything.clone()));
+            if !routed.is_empty() {
+                sends.push((key, addr, routed));
+            }
+        }
+        futures_util::future::join_all(sends.into_iter().map(|(key, addr, routed)| async move {
+            self.spike_out.record(&routed, 1);
+            self.send_spike_batches_to(network_id, &routed, vec![(key, addr)])
+                .await;
+        }))
+        .await;
+    }
+
+    /// Periodic check of a routing output task between steps. When the
+    /// placement changed, start the settle window and send each host the
+    /// newest batch of every layer it was not sent at that step: a lock-step
+    /// worker that took its new range first may be waiting for one, while
+    /// this worker waits for it. A host never gets a step of a layer twice
+    /// (an equal step would be admitted again).
+    async fn spike_route_tick(&self, network_id: &str, route: &mut SpikeRouteState) {
+        let Some(model) = route.last_model.clone() else {
+            return;
+        };
+        if model.broadcast_reason.is_some() || live_causal_transport_enabled() {
+            return;
+        }
+        let (config, roles) = self.spike_route_roles(network_id).await;
+        let now = std::time::Instant::now();
+        if !route.observe_roles(spike_peer_roles(&roles), config.settle, now) {
+            return;
+        }
+        nm_log!(
+            "[info] Spike routing for network {}: placement changed between steps, catching hosts up and delivering every layer for {:?}",
+            network_id,
+            config.settle
+        );
+        let targets = self.spike_targets_for_network(network_id, None).await;
+        let mut sends = Vec::new();
+        for (key, addr) in targets {
+            let delivered = route.delivered.get(&key);
+            let missing: Vec<SpikeBatch> = route
+                .last_batches
+                .values()
+                .filter(|batch| {
+                    delivered.is_none_or(|reads| {
+                        reads.get(batch.layer_index as usize)
+                            == Some(&crate::layer_shard::RemoteLayerRead::None)
+                    })
+                })
+                .cloned()
+                .collect();
+            route.delivered.insert(
+                key.clone(),
+                vec![
+                    crate::layer_shard::RemoteLayerRead::SpikesAndMembrane;
+                    model.num_hidden_layers
+                ],
+            );
+            if !missing.is_empty() {
+                sends.push((key, addr, missing));
+            }
+        }
+        futures_util::future::join_all(sends.into_iter().map(|(key, addr, missing)| async move {
+            self.spike_out.record(&missing, 1);
+            self.send_spike_batches_to(network_id, &missing, vec![(key, addr)])
+                .await;
+        }))
+        .await;
     }
 
     async fn send_spike_batches(
@@ -12498,19 +12987,36 @@ impl DistributedNode {
                         let _ = handles.autosave.await;
                     }
                 }
-                let (output_tx, mut output_rx) = mpsc::channel::<Vec<SpikeBatch>>(output_capacity);
+                let (output_tx, mut output_rx) =
+                    mpsc::channel::<WorkerSpikeOutput>(output_capacity);
                 let (autosave_tx, autosave_rx) =
                     mpsc::channel::<WorkspaceAutosaveJob>(autosave_capacity);
                 let output_node = self.clone();
                 let output_network_id = network_id.clone();
                 let output_task = tokio::spawn(async move {
-                    while let Some(batches) = output_rx.recv().await {
-                        if batches.is_empty() {
-                            continue;
+                    let mut route = SpikeRouteState::default();
+                    let mut placement_check = tokio::time::interval(SPIKE_ROUTE_TICK);
+                    placement_check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                    loop {
+                        tokio::select! {
+                            output = output_rx.recv() => {
+                                let Some(output) = output else {
+                                    break;
+                                };
+                                if output.batches.is_empty() {
+                                    continue;
+                                }
+                                output_node
+                                    .send_worker_spike_output(&output_network_id, output, &mut route)
+                                    .await;
+                            }
+                            // Routing only: broadcast output never sets a model.
+                            _ = placement_check.tick(), if route.last_model.is_some() => {
+                                output_node
+                                    .spike_route_tick(&output_network_id, &mut route)
+                                    .await;
+                            }
                         }
-                        output_node
-                            .send_spike_batches(&output_network_id, &batches, None)
-                            .await;
                     }
                 });
                 let autosave_task = tokio::spawn(run_workspace_autosave_writer(
@@ -12597,7 +13103,7 @@ impl DistributedNode {
         net_arc: Arc<RwLock<ManagedNetwork>>,
         sensory_ingress: ExternalSensoryIngressHandle,
         autosave_tx: mpsc::Sender<WorkspaceAutosaveJob>,
-        output_tx: mpsc::Sender<Vec<SpikeBatch>>,
+        output_tx: mpsc::Sender<WorkerSpikeOutput>,
         mut shutdown: watch::Receiver<bool>,
     ) {
         let node_id = self.state.read().await.node_id.clone();
@@ -12610,6 +13116,13 @@ impl DistributedNode {
         let mut pacer = crate::monitor::Pacer::new(format!("node {node_id} network {network_id}"));
         let depth_config = aarnn_depth_controller_config();
         let mut depth_controller = AarnnDepthController::default();
+        // Lock-step under routed delivery: the layers this host is sent, as
+        // of (tick, derived at).
+        let mut routed_wait: Option<(
+            i64,
+            std::time::Instant,
+            Option<Vec<crate::layer_shard::RemoteLayerRead>>,
+        )> = None;
         loop {
             if *shutdown.borrow() {
                 break;
@@ -12645,9 +13158,12 @@ impl DistributedNode {
                     resume_after_resources(&mut net, &reason);
                 }
             }
-            let current = {
+            let (current, spike_routing) = {
                 let state = self.state.read().await;
-                state.networks.get(&network_id).cloned()
+                (
+                    state.networks.get(&network_id).cloned(),
+                    state.spike_routing,
+                )
             };
             if current
                 .as_ref()
@@ -12759,14 +13275,43 @@ impl DistributedNode {
                 let t = net.runner.t as i64;
                 let origin = *net.shard_lockstep_origin.get_or_insert(t);
                 let hidden = net.runner.net.num_hidden_layers;
-                let ready =
-                    crate::layer_shard::lockstep_boundary_ready(&range, hidden, t, origin, |l| {
-                        let key = l as u32;
-                        net.remote_spike_steps_fwd
-                            .get(&key)
-                            .copied()
-                            .max(net.remote_spike_steps_bwd.get(&key).copied())
-                    });
+                let received = |l: usize| {
+                    let key = l as u32;
+                    net.remote_spike_steps_fwd
+                        .get(&key)
+                        .copied()
+                        .max(net.remote_spike_steps_bwd.get(&key).copied())
+                };
+                let ready = if spike_routing.routed() {
+                    // Wait only for the layers routed delivery sends here,
+                    // re-derived per step and while a wait lasts.
+                    let now = std::time::Instant::now();
+                    if routed_wait.as_ref().is_none_or(|(at_t, at, _)| {
+                        *at_t != t || now.duration_since(*at) >= ROUTED_WAIT_REFRESH
+                    }) {
+                        routed_wait =
+                            Some((t, now, net.routed_layer_reads(spike_routing.display_feed)));
+                    }
+                    let delivered = routed_wait
+                        .as_ref()
+                        .and_then(|(_, _, reads)| reads.as_ref());
+                    crate::layer_shard::lockstep_boundary_ready_for(
+                        &range,
+                        hidden,
+                        t,
+                        origin,
+                        |l| {
+                            delivered.is_none_or(|reads| {
+                                reads.get(l).is_none_or(|read| {
+                                    *read != crate::layer_shard::RemoteLayerRead::None
+                                })
+                            })
+                        },
+                        received,
+                    )
+                } else {
+                    crate::layer_shard::lockstep_boundary_ready(&range, hidden, t, origin, received)
+                };
                 if !ready {
                     drop(net);
                     tokio::select! {
@@ -12798,36 +13343,7 @@ impl DistributedNode {
             #[cfg(any(feature = "superdense_executor", feature = "replicated_durability"))]
             let previous_channel_state = capture_channel_state(&net);
 
-            // Admit the newest state received for layers owned by other
-            // shards. A layer shard stages it (spikes plus graded-cell
-            // voltages) for the kernel to replay where single-node execution
-            // evaluates that layer: downstream layers before the step,
-            // upstream layers at their position (`layer_shard`). A warm copy
-            // of a layer this runner itself evaluates keeps the legacy
-            // mirror of the active owner's spike vector.
-            let fwd_spikes = std::mem::take(&mut net.remote_spikes_fwd);
-            let bwd_spikes = std::mem::take(&mut net.remote_spikes_bwd);
-            let remote_membrane_v = std::mem::take(&mut net.remote_membrane_v);
-            for (l, spikes) in fwd_spikes.into_iter().chain(bwd_spikes) {
-                let li = l as usize;
-                if li >= net.runner.last_spk_h.len() {
-                    continue;
-                }
-                if !net.runner.is_layer_assigned(li) {
-                    let membrane_v = remote_membrane_v.get(&l).map(Vec::as_slice);
-                    net.runner.stage_remote_layer(li, &spikes, membrane_v);
-                    continue;
-                }
-                let sz = net.runner.layer_size(li);
-                if let Some(dst) = net.runner.last_spk_h[li].as_slice_mut() {
-                    // Topology mismatch copies the common prefix (rare path).
-                    let n = sz.min(spikes.len()).min(dst.len());
-                    dst[..n].copy_from_slice(&spikes[..n]);
-                    for v in dst[n..].iter_mut() {
-                        *v = 0;
-                    }
-                }
-            }
+            net.apply_remote_layer_state();
 
             let external_sensory = net.external_sensory_spikes.take();
             #[cfg(feature = "replicated_durability")]
@@ -12888,6 +13404,9 @@ impl DistributedNode {
             let batches = durable_batches;
             #[cfg(not(feature = "replicated_durability"))]
             let batches = managed_spike_batches(&net, step_index);
+            // Routed delivery reads the network as its hosts will step it.
+            let spike_reads = (spike_routing.routed() && !batches.is_empty())
+                .then(|| Arc::new(crate::layer_shard::LayerReadModel::from_runner(&net.runner)));
 
             #[cfg(feature = "replicated_durability")]
             if let Some(owner) = net.durable_owner.as_ref() {
@@ -13008,7 +13527,11 @@ impl DistributedNode {
                 }
             }
             if !batches.is_empty() {
-                if output_tx.send(batches).await.is_err() {
+                let output = WorkerSpikeOutput {
+                    batches,
+                    reads: spike_reads,
+                };
+                if output_tx.send(output).await.is_err() {
                     nm_err!(
                         "[warn] Output queue closed for network {}; committed output was not forwarded",
                         net_id
@@ -13593,11 +14116,26 @@ impl DistributedNeuromorphic for DistributedNode {
                     .flatten()
                     .filter(|owner| sensory_ingress_owner_is_ready(&state, net_id, owner))
                     .unwrap_or_default();
+                let peer_layers = net
+                    .distribution
+                    .iter()
+                    .map(|(node_id, range)| {
+                        (
+                            node_id.clone(),
+                            LayerRange {
+                                layers: range.layers.clone(),
+                                layer_neuron_counts: HashMap::new(),
+                                backup_layers: range.backup_layers.clone(),
+                            },
+                        )
+                    })
+                    .collect();
                 network_peers.insert(
                     net_id.clone(),
                     proto::NetworkPeerList {
                         node_ids: nodes,
                         sensory_ingress_node_id,
+                        peer_layers,
                     },
                 );
             }
@@ -22088,5 +22626,616 @@ mod resource_pause_tests {
         apply_control_to_managed_network(&mut net, proto::control_update::Action::Stop);
         assert!(!resume_after_resources(&mut net, "test: memory recovered"));
         assert!(!net.playing);
+    }
+}
+
+/// Routed spike delivery (`NM_SPIKE_ROUTING=consumers`) against broadcast,
+/// over the production worker path: batches built by
+/// `managed_spike_batches`, staged by `stage_incoming_spike_batch`, admitted
+/// by `admit_staged_ingress` and `apply_remote_layer_state`, stepped as the
+/// network worker steps.
+#[cfg(all(test, feature = "growth3d"))]
+mod routed_spike_delivery_tests {
+    use super::*;
+    use crate::layer_shard::tests::{
+        Features, PLAIN, runner_from, sensory_frame, snapshot_with_layers, snapshot_with_shape,
+    };
+    use crate::layer_shard::{LayerReadModel, RemoteLayerRead};
+    use std::hash::Hash;
+
+    const NETWORK: &str = "routed-brain";
+
+    struct Host {
+        node: String,
+        role: LayerRange,
+        net: ManagedNetwork,
+    }
+
+    fn role(active: &[u32], backup: &[u32]) -> LayerRange {
+        LayerRange {
+            layers: active.to_vec(),
+            layer_neuron_counts: HashMap::new(),
+            backup_layers: backup.to_vec(),
+        }
+    }
+
+    /// A host as `LoadNetwork` sets one up: the runner range covers the
+    /// active layers, or a warm-only host's backup layers.
+    fn host(
+        json: &str,
+        node: &str,
+        active: &[u32],
+        backup: &[u32],
+        biology: &dyn Fn(&mut Runner),
+    ) -> Host {
+        let mut runner = runner_from(json);
+        biology(&mut runner);
+        let hosted = hosted_layers_for_assignment(active, backup);
+        runner.layer_range = layer_range_for_active_layers(if active.is_empty() {
+            &hosted[..]
+        } else {
+            active
+        });
+        let config = runner.net.clone();
+        let (model, learning) = (runner.neuron_model, runner.learning);
+        let (lif, stdp) = (runner.lif.clone(), runner.stdp.clone());
+        let mut net = ManagedNetwork::new(
+            NETWORK.to_owned(),
+            runner,
+            config,
+            model,
+            learning,
+            lif,
+            stdp,
+        );
+        net.assigned_layers = active.to_vec();
+        net.redundant_layers = backup.to_vec();
+        Host {
+            node: node.to_owned(),
+            role: role(active, backup),
+            net,
+        }
+    }
+
+    /// One worker step as `run_network_worker` takes it; returns the
+    /// batches it publishes.
+    fn step(host: &mut Host, sensory: &[i8]) -> Vec<SpikeBatch> {
+        let net = &mut host.net;
+        net.admit_staged_ingress();
+        net.apply_remote_layer_state();
+        #[cfg(feature = "superdense_executor")]
+        let out = net.step_with_superdense(Some(sensory)).expect("step");
+        #[cfg(not(feature = "superdense_executor"))]
+        let out = net.runner.step(Some(sensory));
+        managed_spike_batches(net, out.t as i64)
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    enum Delivery {
+        Broadcast,
+        /// Routed; `warm` false withholds backup layers from their warm
+        /// copies (the warm-replica dependence probe).
+        Routed {
+            display: bool,
+            warm: bool,
+        },
+    }
+
+    #[derive(Default, Debug)]
+    struct Traffic {
+        /// Encoded bytes each host sent.
+        sent: Vec<u64>,
+        skipped: u64,
+        stripped: u64,
+    }
+
+    fn hash_f64s<'a>(h: &mut impl Hasher, values: impl IntoIterator<Item = &'a f64>) {
+        for v in values {
+            v.to_bits().hash(h);
+        }
+    }
+
+    /// Hash of what `host` computes: its active layers (spikes, membranes,
+    /// plasticity traces, weights onto them), its output stage and sensory
+    /// weights when it owns them, its brain-wide neuromodulator state, its
+    /// warm copies of its backup layers and, on the output-stage owner, the
+    /// spikes of every hidden layer that its activity projection shows.
+    fn host_state_hash(host: &Host) -> (u64, u64, u64) {
+        let r = &host.net.runner;
+        let mut owned = std::collections::hash_map::DefaultHasher::new();
+        for &layer in &host.net.assigned_layers {
+            let l = layer as usize;
+            if l >= r.net.num_hidden_layers {
+                continue;
+            }
+            r.last_spk_h[l].to_vec().hash(&mut owned);
+            hash_f64s(&mut owned, r.v_h[l].iter());
+            hash_f64s(&mut owned, r.x_pre_h[l].iter());
+            hash_f64s(&mut owned, r.x_post_h[l].iter());
+            if let Some(w) = r.w_hh_rec.get(l) {
+                hash_f64s(&mut owned, w.iter());
+            }
+            if let Some(w) = r.w_hh_bwd.get(l) {
+                hash_f64s(&mut owned, w.iter());
+            }
+            if let Some(w) = l.checked_sub(1).and_then(|p| r.w_hh_fwd.get(p)) {
+                hash_f64s(&mut owned, w.iter());
+            }
+        }
+        if r.owns_output_stage() {
+            r.last_spk_o.to_vec().hash(&mut owned);
+            hash_f64s(&mut owned, r.v_o.iter());
+            hash_f64s(&mut owned, r.w_out.iter());
+        }
+        if host
+            .net
+            .assigned_layers
+            .contains(&(r.get_io_layers().0 as u32))
+        {
+            hash_f64s(&mut owned, r.w_in.iter());
+        }
+        for level in [
+            r.neuromod_dopamine,
+            r.neuromod_ach,
+            r.neuromod_serotonin,
+            r.neuromod_noradrenaline,
+        ] {
+            level.to_bits().hash(&mut owned);
+        }
+        let mut warm = std::collections::hash_map::DefaultHasher::new();
+        for &layer in &host.net.redundant_layers {
+            let l = layer as usize;
+            r.last_spk_h[l].to_vec().hash(&mut warm);
+            hash_f64s(&mut warm, r.v_h[l].iter());
+            hash_f64s(&mut warm, r.x_pre_h[l].iter());
+            hash_f64s(&mut warm, r.x_post_h[l].iter());
+        }
+        let mut display = std::collections::hash_map::DefaultHasher::new();
+        if r.owns_output_stage() {
+            for spikes in &r.last_spk_h {
+                spikes.to_vec().hash(&mut display);
+            }
+        }
+        (owned.finish(), warm.finish(), display.finish())
+    }
+
+    /// Lock-step run of `hosts` (sorted by the first layer of their runner
+    /// range, so upstream layers are delivered before their readers step,
+    /// as `NM_SHARD_LOCKSTEP` admits them). Returns per-host rolling hashes
+    /// (owned, warm, display) over every step and the traffic.
+    fn run(
+        mut hosts: Vec<Host>,
+        delivery: Delivery,
+        steps: usize,
+    ) -> (Vec<(String, u64, u64, u64)>, Traffic) {
+        hosts.sort_by_key(|h| h.net.runner.layer_range.as_ref().map_or(0, |r| r.start));
+        let mut rolling: Vec<_> = hosts
+            .iter()
+            .map(|_| {
+                (
+                    std::collections::hash_map::DefaultHasher::new(),
+                    std::collections::hash_map::DefaultHasher::new(),
+                    std::collections::hash_map::DefaultHasher::new(),
+                )
+            })
+            .collect();
+        let mut traffic = Traffic {
+            sent: vec![0; hosts.len()],
+            ..Traffic::default()
+        };
+        for t in 0..steps {
+            let sensory = sensory_frame(t);
+            for i in 0..hosts.len() {
+                let batches = step(&mut hosts[i], &sensory);
+                let model = LayerReadModel::from_runner(&hosts[i].net.runner);
+                for j in 0..hosts.len() {
+                    if i == j {
+                        continue;
+                    }
+                    let delivered = match delivery {
+                        Delivery::Broadcast => batches.clone(),
+                        Delivery::Routed { display, warm } => {
+                            let target = &hosts[j];
+                            let mut reads = peer_layer_reads(&model, &target.role, display)
+                                .expect("every host has a role");
+                            if !warm {
+                                let range = target.net.runner.layer_range.clone().unwrap();
+                                let synaptic = model.reads(&range);
+                                for &b in &target.role.backup_layers {
+                                    reads[b as usize] = synaptic[b as usize];
+                                }
+                            }
+                            for batch in &batches {
+                                match reads[batch.layer_index as usize] {
+                                    RemoteLayerRead::None => traffic.skipped += 1,
+                                    RemoteLayerRead::Spikes if !batch.membrane_v.is_empty() => {
+                                        traffic.stripped += 1
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            routed_spike_batches(Some(&reads), &batches)
+                        }
+                    };
+                    traffic.sent[i] += delivered
+                        .iter()
+                        .map(|b| prost::Message::encoded_len(b) as u64)
+                        .sum::<u64>();
+                    let ingress = hosts[j].net.external_sensory_ingress.clone();
+                    for batch in delivered {
+                        stage_incoming_spike_batch(&ingress, batch);
+                    }
+                }
+            }
+            for (host, (owned, warm, display)) in hosts.iter().zip(rolling.iter_mut()) {
+                let (o, w, d) = host_state_hash(host);
+                o.hash(owned);
+                w.hash(warm);
+                d.hash(display);
+            }
+        }
+        let hashes = hosts
+            .iter()
+            .zip(rolling)
+            .map(|(h, (o, w, d))| (h.node.clone(), o.finish(), w.finish(), d.finish()))
+            .collect();
+        (hashes, traffic)
+    }
+
+    /// Plastic, neuromodulated biology with a brain-wide read: a tonically
+    /// spiking dopaminergic cell in layer 2 drives the environmental
+    /// neuromodulator drive on every shard. The profile's triplet rule
+    /// stays on (it reads every layer's traces, so every host is sent every
+    /// layer's spikes) unless `pair_only`.
+    fn plastic_neuromodulated(r: &mut Runner, pair_only: bool) {
+        r.net.aarnn_plasticity_enabled = true;
+        r.net.aarnn_plasticity_eta = 0.02;
+        r.stdp.eta = 0.02;
+        if pair_only {
+            r.net.aarnn_triplet_ltp_gain = 0.0;
+            r.net.aarnn_triplet_ltd_gain = 0.0;
+        }
+        r.net.aarnn_rate_homeostasis_gain = 0.5;
+        r.net.aarnn_rate_homeostasis_warmup_ms = 0.0;
+        r.net.aarnn_rate_homeostasis_target_hz = 20.0;
+        for t in r.net.neuron_types.iter_mut() {
+            t.bio_params.neuromodulation_enabled = true;
+        }
+        r.net.aarnn_bio.neuromodulation_enabled = true;
+        r.net.aarnn_neuromod_env_enabled = true;
+        r.topo.layers[2][2].region_name = Some("VTA dopamine".into());
+        r.sync_bio_from_topo();
+    }
+
+    /// Four active workers and a warm-only replica over six hidden layers
+    /// with graded cells (membrane at the boundaries), feed-forward,
+    /// backward and recurrent synapses, plasticity and a brain-wide
+    /// neuromodulator read. Every active worker also keeps a warm backup of
+    /// a layer outside its range.
+    fn placement(json: &str, pair_only: bool) -> Vec<Host> {
+        let b = move |r: &mut Runner| plastic_neuromodulated(r, pair_only);
+        vec![
+            host(json, "n0", &[0, 1], &[4], &b),
+            host(json, "n1", &[2], &[5], &b),
+            host(json, "n2", &[3], &[0], &b),
+            host(json, "n3", &[4, 5], &[1], &b),
+            host(json, "warm", &[], &[2, 3], &b),
+        ]
+    }
+
+    fn graded_six_layers() -> String {
+        snapshot_with_layers(
+            Features {
+                graded: true,
+                tonic: true,
+                ..PLAIN
+            },
+            3,
+            6,
+        )
+    }
+
+    const STEPS: usize = 240;
+
+    fn assert_same(
+        broadcast: &[(String, u64, u64, u64)],
+        routed: &[(String, u64, u64, u64)],
+        display: bool,
+        what: &str,
+    ) {
+        for (b, r) in broadcast.iter().zip(routed) {
+            assert_eq!(b.0, r.0);
+            assert_eq!(b.1, r.1, "{what}, {}: computed state differs", b.0);
+            assert_eq!(b.2, r.2, "{what}, {}: warm state differs", b.0);
+            if display {
+                assert_eq!(b.3, r.3, "{what}, {}: displayed activity differs", b.0);
+            }
+        }
+    }
+
+    /// Routed delivery leaves every worker's computed state, every warm
+    /// copy and the output owner's view of every layer bit-identical to
+    /// broadcast over 240 lock-step steps, while it withholds layer frames
+    /// and membrane payloads. Withholding backup layers from their warm
+    /// copies changes the warm state: warm replicas depend on the batches of
+    /// the layers they back up, so routing keeps sending them.
+    #[test]
+    fn routed_delivery_matches_broadcast_on_workers_and_warm_replicas() {
+        let json = graded_six_layers();
+        let model = {
+            let mut r = runner_from(&json);
+            plastic_neuromodulated(&mut r, true);
+            LayerReadModel::from_runner(&r)
+        };
+        assert_eq!(model.broadcast_reason, None);
+        assert!(model.has_brain_wide_reads(), "{model:?}");
+        let (broadcast, _) = run(placement(&json, true), Delivery::Broadcast, STEPS);
+        for display in [true, false] {
+            let (routed, traffic) = run(
+                placement(&json, true),
+                Delivery::Routed {
+                    display,
+                    warm: true,
+                },
+                STEPS,
+            );
+            assert_same(&broadcast, &routed, display, "pair plasticity");
+            assert!(traffic.skipped > 0, "routing withheld nothing: {traffic:?}");
+            eprintln!("pair plasticity, routed (display feed {display}): {traffic:?}");
+            if !display {
+                // The output owner's copies of layers it does not read go
+                // stale without the display feed.
+                let owner = broadcast.iter().position(|h| h.0 == "n3").unwrap();
+                assert_ne!(broadcast[owner].3, routed[owner].3);
+            }
+        }
+        // Warm copies follow the batches of their backup layers.
+        let (cold, _) = run(
+            placement(&json, true),
+            Delivery::Routed {
+                display: true,
+                warm: false,
+            },
+            STEPS,
+        );
+        let differs: Vec<_> = broadcast
+            .iter()
+            .zip(&cold)
+            .map(|(b, c)| (b.0.as_str(), b.1 != c.1, b.2 != c.2))
+            .collect();
+        eprintln!("withheld warm feeds, (host, computed differs, warm differs): {differs:?}");
+        for &(node, computed, warm) in &differs {
+            if node == "warm" {
+                // A warm-only host computes no layer of its own: its
+                // neuromodulator levels come from its warm copy of the
+                // dopaminergic layer, so they follow the feeds too.
+                assert!(computed, "warm: neuromodulator state ignores its feeds");
+            } else {
+                assert!(!computed, "{node}: computed state depends on warm feeds");
+            }
+            if node == "warm" || node == "n2" {
+                assert!(warm, "{node}: warm state does not follow its batches");
+            }
+        }
+    }
+
+    /// With the profile's triplet rule on, every host reads every layer's
+    /// spikes (trace means of all layers scale learning), so routing only
+    /// withholds membrane voltages. Results are still bit-identical.
+    #[test]
+    fn routed_delivery_matches_broadcast_with_triplet_plasticity() {
+        let json = graded_six_layers();
+        let model = {
+            let mut r = runner_from(&json);
+            plastic_neuromodulated(&mut r, false);
+            LayerReadModel::from_runner(&r)
+        };
+        assert!(
+            model
+                .brain_wide
+                .iter()
+                .all(|read| *read == RemoteLayerRead::Spikes),
+            "{model:?}"
+        );
+        let (broadcast, _) = run(placement(&json, false), Delivery::Broadcast, STEPS);
+        let (routed, traffic) = run(
+            placement(&json, false),
+            Delivery::Routed {
+                display: true,
+                warm: true,
+            },
+            STEPS,
+        );
+        assert_same(&broadcast, &routed, true, "triplet plasticity");
+        assert!(
+            traffic.stripped > 0,
+            "routing withheld nothing: {traffic:?}"
+        );
+        eprintln!("triplet plasticity, routed: {traffic:?}");
+    }
+
+    /// The layers a lock-step worker waits for are exactly the layers its
+    /// peers send it, so routing cannot stall the lock step.
+    #[test]
+    fn a_worker_waits_only_for_what_its_peers_send_it() {
+        let json = snapshot_with_layers(
+            Features {
+                graded: true,
+                tonic: true,
+                ..PLAIN
+            },
+            3,
+            6,
+        );
+        let hosts = placement(&json, true);
+        for display in [true, false] {
+            for sender in &hosts {
+                let model = LayerReadModel::from_runner(&sender.net.runner);
+                for receiver in &hosts {
+                    assert_eq!(
+                        receiver.net.routed_layer_reads(display),
+                        peer_layer_reads(&model, &receiver.role, display),
+                        "{} -> {}",
+                        sender.node,
+                        receiver.node
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn peer_roles_select_what_a_host_receives() {
+        let json = snapshot_with_layers(PLAIN, 3, 6);
+        let mut r = runner_from(&json);
+        r.net.aarnn_output_gain_floor_enabled = false;
+        let model = LayerReadModel::from_runner(&r);
+        use RemoteLayerRead::{None as N, SpikesAndMembrane as M};
+        // An active middle layer reads its neighbours.
+        assert_eq!(
+            peer_layer_reads(&model, &role(&[2], &[]), true),
+            Some(vec![N, M, N, M, N, N])
+        );
+        // Its warm backup of layer 5 adds that layer.
+        assert_eq!(
+            peer_layer_reads(&model, &role(&[2], &[5]), true),
+            Some(vec![N, M, N, M, N, M])
+        );
+        // A warm-only host reads around its backup range plus the backups.
+        assert_eq!(
+            peer_layer_reads(&model, &role(&[], &[2, 3]), true),
+            Some(vec![N, M, M, M, M, N])
+        );
+        // The output-stage owner gets every layer for its activity view.
+        assert_eq!(
+            peer_layer_reads(&model, &role(&[5], &[]), true),
+            Some(vec![M, M, M, M, M, N])
+        );
+        assert_eq!(
+            peer_layer_reads(&model, &role(&[5], &[]), false),
+            Some(vec![N, N, N, N, M, N])
+        );
+        // No role: unknown, every batch.
+        assert_eq!(peer_layer_reads(&model, &role(&[], &[]), true), None);
+
+        let batch = |layer: u32, membrane: bool| SpikeBatch {
+            network_id: NETWORK.to_owned(),
+            layer_index: layer,
+            step_index: 3,
+            membrane_v: if membrane { vec![0; 16] } else { Vec::new() },
+            ..SpikeBatch::default()
+        };
+        let batches = vec![batch(0, true), batch(1, true), batch(3, true)];
+        let reads = [N, RemoteLayerRead::Spikes, M, N, N, N];
+        let routed = routed_spike_batches(Some(&reads), &batches);
+        assert_eq!(routed.len(), 1);
+        assert_eq!(routed[0].layer_index, 1);
+        assert!(routed[0].membrane_v.is_empty());
+        assert_eq!(routed_spike_batches(None, &batches), batches);
+    }
+
+    #[test]
+    fn spike_routing_defaults_to_broadcast() {
+        let default = SpikeRoutingConfig::parse(None, None, None);
+        assert_eq!(default, SpikeRoutingConfig::default());
+        assert_eq!(default.mode, SpikeRoutingMode::Broadcast);
+        assert!(!default.routed());
+        assert!(default.display_feed);
+        assert!(!SpikeRoutingConfig::parse(Some("sideways"), None, None).routed());
+        let routed = SpikeRoutingConfig::parse(Some(" Consumers "), Some("2500"), Some("off"));
+        assert!(routed.routed());
+        assert_eq!(routed.settle, Duration::from_millis(2500));
+        assert!(!routed.display_feed);
+    }
+
+    #[test]
+    fn a_placement_change_starts_the_settle_window() {
+        let mut route = SpikeRouteState::default();
+        let now = std::time::Instant::now();
+        let roles = |layers: &[u32]| {
+            spike_peer_roles(&HashMap::from([("n0".to_owned(), role(layers, &[]))]))
+        };
+        let settle = Duration::from_secs(60);
+        assert!(route.observe_roles(roles(&[0]), settle, now));
+        assert!(route.settling(now));
+        let later = now + Duration::from_secs(61);
+        assert!(!route.settling(later));
+        assert!(!route.observe_roles(roles(&[0]), settle, later));
+        assert!(route.observe_roles(roles(&[1]), settle, later));
+        assert!(route.settling(later));
+    }
+
+    /// Bytes per host per step, broadcast against routed, on one-layer
+    /// hosts. Spiking-only and graded networks, 8 and 16 hosts.
+    #[test]
+    fn routed_delivery_bytes_per_host() {
+        for (name, features) in [
+            ("spiking", PLAIN),
+            (
+                "graded",
+                Features {
+                    graded: true,
+                    tonic: true,
+                    ..PLAIN
+                },
+            ),
+        ] {
+            for hosts in [8usize, 16] {
+                let json = snapshot_with_shape(features, 3, hosts, 64);
+                let mut runner = runner_from(&json);
+                let model = LayerReadModel::from_runner(&runner);
+                assert_eq!(model.broadcast_reason, None);
+                let roles: Vec<LayerRange> = (0..hosts as u32).map(|l| role(&[l], &[])).collect();
+                const STEPS: usize = 200;
+                let mut broadcast = vec![0u64; hosts];
+                let mut routed = vec![0u64; hosts];
+                let mut routed_display = vec![0u64; hosts];
+                let mut spikes = 0usize;
+                for t in 0..STEPS {
+                    let out = runner.step(Some(&sensory_frame(t)));
+                    spikes += out.spk_h.iter().flatten().filter(|s| **s != 0).count();
+                    for sender in 0..hosts {
+                        let batch = layer_spike_batch(&runner, NETWORK, sender as u32, t as i64)
+                            .expect("layer batch");
+                        let batches = [batch];
+                        let len = |b: &[SpikeBatch]| {
+                            b.iter()
+                                .map(|b| prost::Message::encoded_len(b) as u64)
+                                .sum::<u64>()
+                        };
+                        for (receiver, target) in roles.iter().enumerate() {
+                            if receiver == sender {
+                                continue;
+                            }
+                            broadcast[sender] += len(&batches);
+                            for (display, total) in
+                                [(false, &mut routed), (true, &mut routed_display)]
+                            {
+                                let reads = peer_layer_reads(&model, target, display);
+                                total[sender] +=
+                                    len(&routed_spike_batches(reads.as_deref(), &batches));
+                            }
+                        }
+                    }
+                }
+                let per_step = |v: &[u64]| {
+                    let mean = v.iter().sum::<u64>() as f64 / (hosts * STEPS) as f64;
+                    let max = *v.iter().max().unwrap() as f64 / STEPS as f64;
+                    (mean, max)
+                };
+                let (b_mean, b_max) = per_step(&broadcast);
+                let (r_mean, r_max) = per_step(&routed);
+                let (d_mean, d_max) = per_step(&routed_display);
+                eprintln!(
+                    "{name} x{hosts} hosts (64 cells/layer, {:.1} hidden spikes/step): bytes/host/step broadcast mean {b_mean:.0} max {b_max:.0}; routed mean {r_mean:.0} max {r_max:.0} (factor {:.2} mean, {:.2} max); routed+display mean {d_mean:.0} max {d_max:.0} (factor {:.2} mean, {:.2} max)",
+                    spikes as f64 / STEPS as f64,
+                    b_mean / r_mean,
+                    b_max / r_max,
+                    b_mean / d_mean,
+                    b_max / d_max,
+                );
+                assert!(b_mean / d_mean > 1.0 && b_mean / r_mean > b_mean / d_mean);
+            }
+        }
     }
 }

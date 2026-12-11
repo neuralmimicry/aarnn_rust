@@ -5749,6 +5749,7 @@ async fn start_distributed(args: &Cli) -> anyhow::Result<crate::distributed::Dis
                                 let mut network_peers = std::collections::HashMap::new();
                                 let mut network_sensory_ingress_node =
                                     std::collections::HashMap::new();
+                                let mut network_peer_layers = std::collections::HashMap::new();
                                 for (network_id, route) in resp.network_peers.drain() {
                                     if !route.sensory_ingress_node_id.is_empty() {
                                         network_sensory_ingress_node.insert(
@@ -5756,9 +5757,14 @@ async fn start_distributed(args: &Cli) -> anyhow::Result<crate::distributed::Dis
                                             route.sensory_ingress_node_id,
                                         );
                                     }
+                                    if !route.peer_layers.is_empty() {
+                                        network_peer_layers
+                                            .insert(network_id.clone(), route.peer_layers);
+                                    }
                                     network_peers.insert(network_id, route.node_ids);
                                 }
                                 state.network_peers = network_peers;
+                                state.network_peer_layers = network_peer_layers;
                                 state.network_sensory_ingress_node = network_sensory_ingress_node;
                                 state.prune_peer_maps(
                                     std::time::Instant::now(),
@@ -5767,6 +5773,7 @@ async fn start_distributed(args: &Cli) -> anyhow::Result<crate::distributed::Dis
                             } else {
                                 let mut state = node_inner.state.write().await;
                                 state.network_peers.clear();
+                                state.network_peer_layers.clear();
                                 state.network_sensory_ingress_node.clear();
                             }
                             for command in resp.commands {
