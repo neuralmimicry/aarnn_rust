@@ -249,6 +249,141 @@ pub async fn collect_snapshot_stream(
     assembler.finish()
 }
 
+/// Stream a snapshot transfer's biological payload (kind
+/// [`SNAPSHOT_PAYLOAD_JSON`]) into a new file at `path` without holding it in
+/// memory: frames go to a temporary file next to `path`, the size and
+/// SHA-256 are checked against the transfer metadata, the file is flushed and
+/// renamed into place, and the directory is flushed. Memory stays at one
+/// frame whatever the network's size. `skip` sees the metadata from the first
+/// frame; returning `true` stops before anything is written (`Ok(None)`). An
+/// existing `path` is replaced only by the final rename, never partially.
+pub async fn write_snapshot_stream_to_file<S>(
+    mut stream: S,
+    path: &std::path::Path,
+    skip: impl FnOnce(&NetworkSnapshotTransferMetadata) -> bool,
+) -> Result<Option<NetworkSnapshotTransferMetadata>, String>
+where
+    S: tokio_stream::Stream<Item = Result<NetworkSnapshotChunk, Status>> + Unpin,
+{
+    use tokio::io::AsyncWriteExt;
+    let first = next_frame(&mut stream).await?;
+    if first.sequence != 0 {
+        return Err("snapshot chunk sequence is invalid".to_owned());
+    }
+    let metadata = first
+        .metadata
+        .clone()
+        .ok_or_else(|| "snapshot stream omitted transfer metadata".to_owned())?;
+    if metadata.network_id.trim().is_empty() {
+        return Err("snapshot transfer has an empty network ID".to_owned());
+    }
+    if skip(&metadata) {
+        return Ok(None);
+    }
+    if metadata.snapshot_bytes == 0 {
+        return Err("the node returned an empty snapshot".to_owned());
+    }
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| std::path::Path::new("."));
+    tokio::fs::create_dir_all(parent)
+        .await
+        .map_err(|error| format!("cannot create {}: {error}", parent.display()))?;
+    let file_name = path
+        .file_name()
+        .ok_or_else(|| format!("{} is not a file path", path.display()))?
+        .to_string_lossy()
+        .into_owned();
+    let temp = parent.join(format!(
+        ".{file_name}.partial-{}-{}",
+        std::process::id(),
+        fastrand::u32(..)
+    ));
+    let result = async {
+        let mut file = tokio::fs::File::create(&temp)
+            .await
+            .map_err(|error| format!("cannot create {}: {error}", temp.display()))?;
+        let mut hasher = Sha256::new();
+        let mut written = 0u64;
+        let mut expected_sequence = 0u64;
+        let mut chunk = first;
+        loop {
+            if chunk.sequence != expected_sequence
+                || (expected_sequence > 0 && chunk.metadata.is_some())
+            {
+                return Err("snapshot chunk sequence is invalid".to_owned());
+            }
+            expected_sequence = expected_sequence.saturating_add(1);
+            if chunk.payload.len() > SNAPSHOT_TRANSFER_CHUNK_BYTES {
+                return Err("snapshot chunk bounds are invalid".to_owned());
+            }
+            if chunk.payload_kind == SNAPSHOT_PAYLOAD_JSON {
+                if chunk.offset != written
+                    || chunk.total_bytes != metadata.snapshot_bytes
+                    || written + chunk.payload.len() as u64 > metadata.snapshot_bytes
+                {
+                    return Err(format!(
+                        "snapshot frame at offset {} does not follow {written} of {} bytes",
+                        chunk.offset, metadata.snapshot_bytes
+                    ));
+                }
+                hasher.update(&chunk.payload);
+                file.write_all(&chunk.payload)
+                    .await
+                    .map_err(|error| format!("cannot write {}: {error}", temp.display()))?;
+                written += chunk.payload.len() as u64;
+            }
+            if chunk.final_chunk {
+                break;
+            }
+            chunk = next_frame(&mut stream).await?;
+        }
+        if written != metadata.snapshot_bytes
+            || hasher.finalize()[..] != metadata.snapshot_sha256[..]
+        {
+            return Err(format!(
+                "snapshot transfer failed verification ({written} of {} bytes, SHA-256 checked)",
+                metadata.snapshot_bytes
+            ));
+        }
+        file.sync_all()
+            .await
+            .map_err(|error| format!("cannot flush {}: {error}", temp.display()))?;
+        drop(file);
+        tokio::fs::rename(&temp, path)
+            .await
+            .map_err(|error| format!("cannot rename to {}: {error}", path.display()))?;
+        // Make the rename itself durable.
+        if let Ok(directory) = tokio::fs::File::open(parent).await {
+            let _ = directory.sync_all().await;
+        }
+        Ok(())
+    }
+    .await;
+    if let Err(error) = result {
+        let _ = tokio::fs::remove_file(&temp).await;
+        return Err(error);
+    }
+    Ok(Some(metadata))
+}
+
+async fn next_frame<S>(stream: &mut S) -> Result<NetworkSnapshotChunk, String>
+where
+    S: tokio_stream::Stream<Item = Result<NetworkSnapshotChunk, Status>> + Unpin,
+{
+    stream
+        .next()
+        .await
+        .ok_or_else(|| "snapshot stream ended before its final frame".to_owned())?
+        .map_err(|status| format!("snapshot stream failed: {status}"))
+}
+
+/// Lower-case hexadecimal form of a digest.
+pub fn hex_digest(digest: &[u8]) -> String {
+    digest.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -283,6 +418,67 @@ mod tests {
             assembler.push(chunk).expect("valid snapshot chunk");
         }
         assert_eq!(assembler.finish().expect("complete snapshot"), expected);
+    }
+
+    fn temp_dir(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "aarnn-snapshot-file-{tag}-{}-{}",
+            std::process::id(),
+            fastrand::u32(..)
+        ));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        dir
+    }
+
+    #[tokio::test]
+    async fn a_snapshot_stream_is_written_to_disk_and_verified() {
+        let expected = response("y".repeat(2 * SNAPSHOT_TRANSFER_CHUNK_BYTES + 5));
+        let dir = temp_dir("ok");
+        let path = dir.join("fetched.snapshot.json");
+        let chunks = SnapshotChunkEncoder::new(expected.clone()).map(Ok::<_, Status>);
+        let metadata = write_snapshot_stream_to_file(tokio_stream::iter(chunks), &path, |_| false)
+            .await
+            .expect("stream written")
+            .expect("not skipped");
+        assert_eq!(metadata.step, 42);
+        assert_eq!(
+            std::fs::read_to_string(&path).expect("file"),
+            expected.snapshot_json
+        );
+        assert_eq!(
+            hex_digest(&metadata.snapshot_sha256),
+            hex_digest(&Sha256::digest(expected.snapshot_json.as_bytes()))
+        );
+        // Only the snapshot is left in the directory.
+        assert_eq!(std::fs::read_dir(&dir).expect("dir").count(), 1);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn a_corrupt_or_truncated_stream_leaves_no_file() {
+        let expected = response("z".repeat(SNAPSHOT_TRANSFER_CHUNK_BYTES + 9));
+        let dir = temp_dir("bad");
+        let path = dir.join("fetched.snapshot.json");
+        let mut corrupt = SnapshotChunkEncoder::new(expected.clone()).collect::<Vec<_>>();
+        corrupt[1].payload[0] ^= 1;
+        let error = write_snapshot_stream_to_file(
+            tokio_stream::iter(corrupt.into_iter().map(Ok::<_, Status>)),
+            &path,
+            |_| false,
+        )
+        .await
+        .expect_err("digest mismatch");
+        assert!(error.contains("verification"), "{error}");
+        let truncated = SnapshotChunkEncoder::new(expected)
+            .take(1)
+            .map(Ok::<_, Status>);
+        let error = write_snapshot_stream_to_file(tokio_stream::iter(truncated), &path, |_| false)
+            .await
+            .expect_err("truncated");
+        assert!(error.contains("ended"), "{error}");
+        assert!(!path.exists());
+        assert_eq!(std::fs::read_dir(&dir).expect("dir").count(), 0);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

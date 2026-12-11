@@ -3294,3 +3294,117 @@ network, but it could not tell one apart from a primary that was still loading.
   judged at once. `sharded_rebalance_replaces_a_primary_that_no_longer_hosts_the_network`
   still passes. `sharded_rebalance_lets_a_just_assigned_primary_finish_loading`
   covers the new case.
+
+## Progress update — 2026-12-11: copy discipline, owner-decided structure and owner backups
+
+Production evidence (release 388aa55, shared brain of about 10.1k neurons):
+every worker grew its own copy by 400-600 neurons an hour, including workers
+that owned no layer, and median `Runner::step` rose from 5.6 to 30.5 ms on qc03
+and from 8.3 to 84 ms on sm01 in six hours. A restart reset it. The cause: a
+warm-only copy (backup layers, no active layer) got a runner range covering
+its backup layers. The worker loop stepped it like an owner, so it grew,
+pruned and learned those layers on its own and drifted away from the owner.
+
+- [x] Copy discipline (rpi5 plan, milestone M1). A warm-only copy is held: it
+  is not stepped, reports 0 ms step time, releases boundary input and its FPAA
+  link, and gets no developmental events of its own. It is refreshed from its
+  active owner's live snapshot. Refreshes run every `NM_WARM_REFRESH_SECS`
+  (default 1800; 0 = never). The first one comes 1 to 10 minutes after load,
+  spread by node and network. A refresh only starts when the node has
+  headroom for about four times the snapshot size. A copy promoted while a
+  refresh is in flight discards the result. `NM_STEP_WARM_COPIES=1` restores
+  the old behaviour: copies are stepped and never refreshed.
+- [x] The orchestrator reports each layer's active owner in
+  `NetworkPeerList.layer_owners` (field 4, additive; field 3 is kept for
+  `peer_layers` from the routed spike delivery work). An orchestrator that
+  does not send it leaves held copies unrefreshed. They then promote from the
+  state they were loaded with.
+- [x] Owner-decided structure. Removing a hidden neuron, forming a sensory
+  channel and forming an output channel are decided only by the shard that
+  owns the layer (or the output stage). Neuron formation was already
+  owner-only (`growth_may_enter_next_layer`, spontaneous formation in layer 0).
+- [x] Totals. Each layer is counted as its active owner reports it. The
+  heartbeat keeps a worker's latest non-zero report, not the largest ever
+  seen. Once every execution layer has an active owner in the placement, the
+  network total is what the owners hold, so pruning shows; a layer its owner
+  holds empty adds zero. While the placement is incomplete the total only
+  grows. Configured sizes only fill layers nobody has reported.
+- [x] Snapshot restore keeps migrating cells. `import_snapshot` cleared
+  `topo.early_cells` in its reset although the restored early-cell id counter
+  already accounted for them, so every restore (autosave, LoadNetwork,
+  migration, refresh) dropped the cells still migrating towards their layer.
+  A full-state import now keeps them when the topology is kept. A layer shard
+  advances and matures only the migrating cells of layers it executes (the
+  rule that already governs forming them), so a whole-network snapshot
+  loaded into a shard does not grow other owners' layers.
+- [x] Owner backups (`NM_OWNER_BACKUP_DIR`, `NM_OWNER_BACKUP_SECS` default
+  1800, orchestrator only). The orchestrator streams the active owner's live
+  snapshot into `<network>.owner.snapshot.json`, checked against the
+  transfer's SHA-256, and writes `<network>.owner.meta.json` next to it. A
+  network whose layers all have one owner gets a complete backup. A
+  multi-owner network gets the primary owner's runner, marked
+  `complete: false` and listing the layers owned elsewhere. With
+  `NM_OWNER_BACKUP_RESTORE=1`, a restarted orchestrator restores a complete
+  owner backup that is newer than the network's restore file. Large
+  snapshots that nodes preload from their own `--network` file are outside
+  this path.
+- [x] Tests:
+  - `owner_with_held_warm_copy_matches_single_node_through_growth_and_pruning`:
+    with growth, morphology growth, pruning, plasticity and neuromodulation on,
+    an owner of every layer is bit-identical to a single node over 80 steps; a
+    held copy is not stepped; a refreshed copy equals a fresh load of the
+    owner's snapshot and the owner's simulated state; a promoted copy
+    continues bit-identically for 40 more steps; a stale refresh is
+    discarded; totals equal what the owner holds. Two caches are excluded or
+    shared: the point-only reconstruction (rebuilt by every import, never by
+    stepping) and the morphology energy index (built at the start of each
+    morphology update, not carried by snapshots; the test gives the promoted
+    copy the owner's).
+  - `a_layer_shard_advances_only_its_own_migrating_cells`.
+  - `only_the_owner_of_a_layer_removes_its_neurons`.
+  - `celegans_growth_refills_to_302_and_never_exceeds_it`.
+  - Unit tests for owners, refresh source and timing, totals, the held loop,
+    and backup streaming and restore.
+
+What remains for full owner-authoritative growth across several active owners
+(milestone M4, phase 3.5 topology transactions):
+
+1. Structural events as transactions. Today the owner of layer L spawns or
+   removes a neuron only in its own runner. Every other shard keeps a stale
+   replica of L. Those replicas miss the new cell's input and output columns
+   in the matrices the other shards own (`w_hh_fwd[L]` and `w_hh_bwd[L-1]`
+   rows, `w_out` columns, gap and recurrent maps). They also miss its
+   morphology and the index shift after a removal, so prefix admission
+   misaligns from the removed index on. An owner must publish
+   `(step, layer, spawn{parent, cell params, morphology, own-row weights} |
+   remove{index})`, and every shard must apply it deterministically at the
+   same step boundary.
+2. Per-shard randomness. One fastrand stream is reseeded once per step from
+   the runner, and growth draws from it after a global argmax over owned
+   layers. Several owners therefore cannot reproduce single-node draws
+   bit-for-bit. Growth candidates, spawn placement and morphology need
+   per-layer (or per-cell) streams derived from the step and the layer.
+3. Morphology evolution, contact detection and pruning bookkeeping
+   (`since_last_bouton_ms`) still run over the whole morphology on every
+   shard. They must be partitioned by owner, with cross-shard synapses
+   resolved by the post-synaptic owner.
+4. Deepening. A sliced runner never adds layers (`ensure_layer_exists`), so a
+   sharded network cannot grow a new layer. A new layer needs a placement
+   transaction.
+5. A merged multi-owner checkpoint: the owners' layers assembled at a
+   consistent cut (`cluster_snapshot` provides the cut), so the central backup
+   of a multi-owner network is complete.
+6. Restore fidelity of the morphology energy index. It is a cache built at
+   the start of each morphology update and skipped by serde. Until a restored
+   runner's first update it places newborns with the index-free estimate
+   (synapses only), so placement right after any restore can differ from the
+   runner the snapshot came from. Persisting the index's entities (or the
+   step they were taken at) would close it.
+7. Backup layers on a node that also owns active layers lie outside its
+   runner range, so they are not stepped, but they are not refreshed either:
+   they keep the state the node loaded. Only warm-only copies are refreshed.
+   A layer-level refresh (the owner's layers spliced into a mixed node's
+   runner) needs the transactions of item 1.
+
+Until then, a network keeps bit-identical single-node behaviour only while one
+worker actively owns all its layers; any number of held warm copies is fine.
