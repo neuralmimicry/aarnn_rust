@@ -241,3 +241,95 @@ given in Results.
 ---
 
 ## Results
+
+Runs: 11 Dec 2026, 10:26 UTC onwards, laptop, at most two probe processes at
+a time, each under a 6 GB memory scope (4 GB for the C. elegans probe).
+Code `b401f726`. Binaries (sha256): `output_silence_probe` `bed6cbea...`,
+`celegans_depth_probe` `6d22ca15...`, `nmda_retune_configs` `ee099dea...`.
+Shared brain: read-only copy of production `latest.snapshot.json` (2 760 063 999
+bytes, written 07:48 UTC by 388aa55, sha256 `b373f6aa50f74fe2...`), legacy
+sensitivity 0.04, no gate field, 25 cell types all at ratio 0.25, growth and
+plasticity on.
+
+### Inventory
+
+| Network | Source | Legacy s (/mV) | NMDA-carrying cells | Growth adds NMDA cells | Treatment |
+|---|---|---|---|---|---|
+| Shared brain `neuralmimicry-shared-snn` | production orchestrator store on qc01: snapshot by 388aa55 and the workspace manifest's engine spec | 0.04 | all 25 types (hidden and output), ratio 0.25 | yes (growth on; newborns take laminar types) | converted at load, both snapshot and manifest; ratio 0.1643 (LTS 0.1644) |
+| Tenant startup template (`aarnn-startup-network` ConfigMap, swarmhpc `continuum_tenant_aarnn_startup_*`) | bare config, used only when a workspace has no snapshot | not stated; `NetworkConfig::default()` (human profile) gives 0.04 | default biology and the 25 default types | yes | converted at load from the legacy defaults: 0.1643 |
+| Fleet `nao_0` | `network_nao.json` (swarmhpc #349 pin d98e16...) | 0.06 | Pyramidal, Sensory, Interneuron, Motor, Neuromodulatory, 0.25 | yes (max 874) | converted at load: 0.1173 |
+| Fleet `celegans_0` | `network_celegans_webots.json` (pin 12731f...) | 0.02 | 23 connectome types incl. muscles, 0.25 | no (growth off in the file; 302 + I/O cap) | converted at load: 0.2203 |
+| Fleet `zebrafish_0` | `network_zebrafish.json` (pin 2baa2d...) | 0.025 | Sensory, Interneuron, Motor, 0.25 | yes (max 2032) | converted at load: 0.2056 |
+| Fleet `drosophila_banc_0`, `drosophila_fafb_0` | `network_drosophila_banc.json`, `_fafb.json` | 0.03 | Sensory, Interneuron, Motor, Neuromodulatory, 0.25 | yes (max 20466) | converted at load: 0.1913 |
+| C. elegans depth-study network | `network_celegans_frozen.json` | 0.02 | all types, 0.25 | no | converted at load: 0.2203 |
+| Designed circuits (NAO learner `nao_teach_1`, VX-001 `d1_mod`/`d1_nonmod`/`gnatc`, the Webots designs) | `network_*.json`, `webots_world/configs/*` | 0.02 | only `Sensory:tonic` (no synaptic input) and, with growth on, the newborns (`Growth:newborn` or the network default), 0.25 | yes, when growth is on | converted at load: 0.2203; designed types (ratio 0) untouched |
+| Repo configs | `config.json`, `nao_config.json`, 42 `webots_world/configs/*.json` | 0.02-0.06 | profile types, 0.25 | per file | explicit retuned ratios and `"aarnn_nmda_gate_model": "mg_block"` written (they reload unchanged) |
+| `nao_network.json` (tracked) | April 2026 build, 58 sensory channels | 0.2 | 4 types, 0.25 | yes | **retired** (removed): stale against the current NAO contract (250/40); its 0.2/mV gate would convert to ratio 0; the launcher rebuilds it with the current builder (0.06 -> 0.1173) |
+
+Production today holds only the shared brain (and old backups) in the
+orchestrator store; the fleet networks are held back
+(`continuum_tenant_aarnn_fleet_networks_enable: false`).
+
+### Check B: C. elegans (retuned + passed)
+
+`examples/celegans_depth_probe`, scripted protocol, 4000 ms, seeds 7, 11, 13,
+depths 5 and 3. Data: `nmda-mg-block-retune/check_b_celegans/`.
+
+| network | depth | arm | hidden Hz | output Hz | silent / saturated hidden | synchronous frames | non-finite | V range (mV) |
+|---|---|---|---|---|---|---|---|---|
+| frozen | 5 | legacy | 4.99 | 14.54 | 0.007 / 0 | 0 | 0 | -185.0 to 29.98 |
+| frozen | 5 | retuned | 5.01 (+0.5 %) | 13.21 (**-9.2 %**) | 0.007 / 0 | 0 | 0 | -185.0 to 29.99 |
+| frozen | 3 | legacy | 4.99 | 14.54 | 0.007 / 0 | 0 | 0 | -185.0 to 29.98 |
+| frozen | 3 | retuned | 5.01 (+0.5 %) | 13.21 (**-9.2 %**) | 0.007 / 0 | 0 | 0 | -185.0 to 29.99 |
+| webots (`celegans_0`) | 5 | legacy | 5.00 | 15.29 | 0.007 / 0 | 0 | 0 | -185.0 to 30.00 |
+| webots (`celegans_0`) | 5 | retuned | 5.04 (+0.8 %) | 13.35 (**-12.7 %**) | 0.010 / 0 | 0 | 0 | -185.0 to 29.98 |
+| webots (`celegans_0`) | 3 | legacy | 5.00 | 15.29 | 0.007 / 0 | 0 | 0 | -185.0 to 30.00 |
+| webots (`celegans_0`) | 3 | retuned | 5.04 (+0.8 %) | 13.35 (**-12.7 %**) | 0.010 / 0 | 0 | 0 | -185.0 to 29.98 |
+
+- **Pass** on every criterion. The protocol is deterministic, so the three
+  seeds give the same numbers.
+- The retune moves the hidden layer back to legacy: +0.5 % and +0.8 %, against
+  +10.8 % for the unconverted block in #123.
+- **It leaves the output (muscle) stage 9.2 % (frozen) and 12.7 % (Webots)
+  below legacy.** The unconverted block gave -0.7 % in #123. Both values are
+  inside the +/-15 % criterion, but the Webots network sits near its edge.
+  The muscles fire less because their ratio fell from 0.25 to 0.2203 while
+  their inputs barely changed. The pre-registered rule is one ratio per type
+  from the type's band, and muscle cells have the same band as interneurons.
+  This shortfall is the first thing to check in the closed-loop gait, which
+  was not run.
+- Growth: the C. elegans files have growth off and the network is at its 302
+  cap, so growth would add no cell here (the brief keeps growth on, capped at
+  302). The pre-registered design ran them as stored.
+
+### Check C: designed circuits with growth on (retuned + passed)
+
+Output-silence probe, `--set growth_enabled=true` in both arms, all five
+patterns, seeds 1-3, 1000 + 4000 steps. Data: `nmda-mg-block-retune/check_c_designed/`.
+
+| network | hidden rate (all patterns, both arms) | output rate legacy = retuned | newborns per run | newborn type | max newborn NMDA state | criteria 1-4 |
+|---|---|---|---|---|---|---|
+| `nao_teach_1` | 0.013 Hz | 217.4 Hz | 4 | network default (`<untyped>`) | 0 | pass |
+| `d1_mod` | 0 Hz | 69.8-84.0 Hz | 4 | `Growth:newborn` | 0.0002 | pass |
+| `d1_nonmod` | 0 Hz | 71.1-76.1 Hz | 4 | `Growth:newborn` | 0.0002 | pass |
+| `gnatc` | 0 Hz | 72.5 Hz (uniform) | 4 | `Growth:newborn` | 0.0004 | pass |
+
+- Every rate is identical between the arms to the printed precision, for
+  every pattern and seed; only currents and potential extremes differ in the
+  fourth decimal (9 of 15 `nao_teach_1` pattern runs are bit-identical).
+- The NMDA-carrying cells in these circuits are the four newborns per run,
+  and in 5 s they receive almost no glutamate (NMDA state at most 0.0004),
+  so the gate barely touches them. They are **retuned + passed**; over
+  longer growth they become gate-sensitive, which this check cannot see.
+
+### Check D: fleet networks
+
+CHECK_D
+
+### Check A: production shared brain
+
+CHECK_A
+
+### Verdicts
+
+VERDICTS
