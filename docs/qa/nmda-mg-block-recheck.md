@@ -152,6 +152,83 @@ verdict uses stage 1 only, with the criteria above unchanged.
 
 ## Results
 
+### Check A: production shared brain, stage 1 — FAIL
+
+**Network.** A read-only copy of production `neuralmimicry-shared-snn`
+`latest.snapshot.json`, read from the orchestrator's NFS volume (qc01, PVC
+`aarnn-web-ui-data`).
+- Written 2026-12-10 23:12:41 UTC by release 388aa55; 2,584,144,096 bytes;
+  sha256 `17558fd7bdda436c3d6e707cd9418d4aaf777cabfbb7962278165290fa8ee167`.
+- 32 sensory, hidden layers [3009, 6333], 16 outputs; depth 6;
+  `aarnn_nmda_voltage_sensitivity` 0.04; no `aarnn_nmda_gate_model` field (so
+  the new release would load it as mg_block); growth on, plasticity on, rate
+  homeostat gain 1 with stored set points and synaptic budgets.
+- Both hidden layers are io layers [1, 1]: sensory ingress and readout are both
+  layer 1.
+
+**Runs.** Uniform 20 Hz input, seeds 1-3, 1200 + 300 steps, laptop, one run at
+a time, 3.58 GB peak RSS per run, about 17-20 min per run.
+
+#### Pre-registered criteria
+
+| criterion | result | numbers |
+|---|---|---|
+| 1. output never silent where legacy fires | **FAIL** | seed 1: legacy 2.92 Hz (14 of 16 cells), mg_block 0 Hz (0 of 16). Legacy was itself silent in the seed 2 and 3 windows; mg_block was silent in all three. |
+| 2. rates within ±15 % or inside the legacy seed range | **FAIL** | L0 63.82 → 84.06 Hz (+31.7 %; legacy range 63.26-64.29). L1 2.424 → 2.822 Hz (+16.4 %; legacy range 2.340-2.508). Output 0.97 → 0 Hz, inside the legacy range [0, 2.92], so the output series passes this criterion. |
+| 3. numerical health | PASS | No non-finite potential in any run. L0 saturated fraction 0.023 → 0.029 (+0.005; limit +0.02); L1 0 → 0. No layer mean at 200 Hz. |
+| 4. growth balance inside the legacy seed range | **FAIL** | Newborns L0 4.33 → 2.33 (legacy 4-5); L1 2.00 → 4.00 (legacy 2-2); left hemisphere 3.33 → 6.00 (legacy 2-5); right 3.00 → 0.33 (legacy 2-4). Counts are small (1.5 s), but every mg_block seed put 0 or 1 newborn on the right. |
+
+**Check A fails** on criteria 1, 2 and 4.
+
+#### Rates per seed
+
+| series | legacy s1, s2, s3 | mg_block s1, s2, s3 | legacy mean | mg_block mean | change |
+|---|---|---|---|---|---|
+| L0 (Hz) | 63.263, 64.290, 63.891 | 83.969, 84.112, 84.090 | 63.815 | 84.057 | +31.7 % |
+| L1 (Hz) | 2.508, 2.424, 2.340 | 2.848, 2.829, 2.789 | 2.424 | 2.822 | +16.4 % |
+| output (Hz) | 2.917, 0, 0 | 0, 0, 0 | 0.972 | 0 | -100 % |
+
+#### Per-run detail
+
+The output stage fires in rare volleys: in legacy seed 1 each of 14 cells
+fired exactly once in the 0.3 s window. Spike counts in a 0.3 s window are
+therefore a coarse measure. The continuous measures below move the same way in
+every seed.
+
+| arm | seed | L0 Hz | L1 Hz | out Hz (active cells) | L1 active fraction | mean input current, L1 | mean input current, output | output V max (mV) | V min (mV) | L1 time above 0 mV | `w_out` row sum, start → end | newborns L0/L1 (left/right) |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| legacy | 1 | 63.26 | 2.508 | 2.92 (14) | 0.329 | +0.695 | +0.906 | +19.0 | n/a | n/a | 75.9 → 108.2 | 4/2 (2/4) |
+| legacy | 2 | 64.29 | 2.424 | 0 (0) | 0.280 | +0.748 | +0.427 | -24.4 | n/a | n/a | 75.9 → 109.4 | 4/2 (3/3) |
+| legacy | 3 | 63.89 | 2.340 | 0 (0) | 0.291 | +0.947 | +0.533 | -63.6 | -108.0 | 0.06 % | 75.9 → 103.4 | 5/2 (5/2) |
+| mg_block | 1 | 83.97 | 2.848 | 0 (0) | 0.191 | -0.803 | -0.590 | -67.0 | n/a | n/a | 75.9 → 79.6 | 1/4 (5/0) |
+| mg_block | 2 | 84.11 | 2.829 | 0 (0) | 0.183 | -0.866 | -0.738 | -68.4 | -168.6 | 0.07 % | 75.9 → 77.5 | 3/4 (7/0) |
+| mg_block | 3 | 84.09 | 2.789 | 0 (0) | 0.183 | -0.843 | -0.527 | -66.9 | -175.0 | 0.07 % | 75.9 → 79.6 | 3/4 (6/1) |
+
+("n/a": the V-range and above-0 mV fields were added to the probe after those
+runs had started; stepping is unchanged.)
+
+What changes under mg_block, in all three seeds:
+- **Layer 0 fires about 32 % faster** (84 against 64 Hz). The PR measured
+  +14 % open loop on the tenant startup config (2 x 128 hidden cells), not on
+  this grown network.
+- **The readout layer's mean input current turns negative** (-0.80 to -0.87
+  against +0.70 to +0.95). L1 fires 16 % more in total, but from fewer cells
+  (18-19 % active against 28-33 %).
+- **The output stage's mean drive turns negative** (-0.53 to -0.74 against
+  +0.43 to +0.91). Its potential never rises above -66.9 mV, so it cannot fire.
+  Under legacy it reached +19, -24 and -64 mV.
+- **Outward NMDA current is not the cause.** L1 cells spend 0.07 % of
+  cell-steps above 0 mV under both gates. The negative mean current is
+  therefore net inhibition (or a loss of excitation) onto the readout layer.
+  The probe does not separate the two.
+- **Deeper hyperpolarisation.** The most negative potential reaches -169 and
+  -175 mV under mg_block, against -108 mV under legacy.
+- **The output weights do not compensate within 1.5 s.** Their row sums
+  (homeostat budgets plus plasticity) grow by 36-44 % under legacy and by 2-5 %
+  under mg_block.
+- **Growth moves to the left hemisphere and to layer 1.** 18 of 19 mg_block
+  newborns were left, against 10 of 19 under legacy.
+
 ### Checks B and C: closed loop not run; the gate is inert on both networks
 
 **The closed-loop protocols were not run.**
