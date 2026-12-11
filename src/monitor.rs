@@ -442,6 +442,82 @@ impl ResourceSample {
     }
 }
 
+/// Default minimum wall time between two rate-limited heap trims
+/// ([`release_free_heap`]); `NM_MALLOC_TRIM_INTERVAL_MS` overrides it and
+/// `0` turns the rate-limited trims off.
+pub const MALLOC_TRIM_INTERVAL_MS_DEFAULT: u64 = 10_000;
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn malloc_trim_interval() -> Option<Duration> {
+    static VALUE: OnceLock<Option<Duration>> = OnceLock::new();
+    *VALUE.get_or_init(|| {
+        let ms = std::env::var("NM_MALLOC_TRIM_INTERVAL_MS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(MALLOC_TRIM_INTERVAL_MS_DEFAULT);
+        (ms > 0).then(|| Duration::from_millis(ms))
+    })
+}
+
+/// Hand the free pages the allocator keeps in its arenas back to the kernel
+/// after a large transient (a snapshot import or export, a structural
+/// change). glibc keeps freed memory in per-thread arenas: after loading
+/// the shared brain's 2.6 GB snapshot (10 Dec 2026) the resident set stayed
+/// 0.1-0.5 GiB above what the runner held until `malloc_trim(0)` returned
+/// the free pages.
+///
+/// `rate_limited` calls (the stepping path) run at most once per
+/// [`MALLOC_TRIM_INTERVAL_MS_DEFAULT`] ms (`NM_MALLOC_TRIM_INTERVAL_MS`; `0`
+/// disables them), on a short-lived helper thread so the step never waits
+/// for the trim; they return whether a trim was started. The others run
+/// inline and return whether memory was released. Only glibc Linux has
+/// `malloc_trim`; elsewhere this does nothing. It never changes what the
+/// simulation computes.
+pub fn release_free_heap(rate_limited: bool) -> bool {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        fn trim() -> bool {
+            unsafe extern "C" {
+                fn malloc_trim(pad: usize) -> std::os::raw::c_int;
+            }
+            // SAFETY: malloc_trim only returns free arena pages to the
+            // kernel; it takes the allocator's own locks and touches no live
+            // memory.
+            unsafe { malloc_trim(0) != 0 }
+        }
+        static LAST: Mutex<Option<Instant>> = Mutex::new(None);
+        let now = Instant::now();
+        {
+            let Ok(mut last) = LAST.lock() else {
+                return false;
+            };
+            if rate_limited {
+                let Some(interval) = malloc_trim_interval() else {
+                    return false;
+                };
+                if last.is_some_and(|t| now.duration_since(t) < interval) {
+                    return false;
+                }
+            }
+            *last = Some(now);
+        }
+        if rate_limited {
+            return std::thread::Builder::new()
+                .name("malloc-trim".to_owned())
+                .spawn(|| {
+                    trim();
+                })
+                .is_ok();
+        }
+        trim()
+    }
+    #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+    {
+        let _ = rate_limited;
+        false
+    }
+}
+
 /// Reserve (MB) kept free for the host and the other processes; below it the
 /// level is critical, below twice it (or 10 % of the limit) it is a warning.
 /// `NM_MEM_RESERVE_MB` (default 1024).
@@ -673,6 +749,15 @@ pub fn peak_shortfall_bytes(headroom: Option<u64>, steady: u64, transient: u64) 
 #[cfg(test)]
 mod resource_tests {
     use super::*;
+
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    #[test]
+    fn rate_limited_heap_trims_wait_for_the_interval() {
+        // An inline trim restarts the interval, so a rate-limited one right
+        // after it is skipped (and with the interval off, always skipped).
+        release_free_heap(false);
+        assert!(!release_free_heap(true));
+    }
 
     #[test]
     fn peak_check_flags_an_admitted_load_without_room_for_a_second_copy() {

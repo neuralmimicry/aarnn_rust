@@ -8391,8 +8391,11 @@ impl Runner {
 
     pub fn export_network_json(&self) -> anyhow::Result<String> {
         let snap = self.snapshot();
-        let s = serde_json::to_string_pretty(&snap)?;
-        Ok(s)
+        let s = serde_json::to_string_pretty(&snap);
+        // The snapshot copy is gone; hand its pages back to the kernel.
+        drop(snap);
+        crate::monitor::release_free_heap(false);
+        Ok(s?)
     }
 
     fn apply_snapshot_runtime_state(&mut self, state: SnapshotRuntimeState) {
@@ -8997,7 +9000,15 @@ impl Runner {
     /// fingerprint a large payload decode it once and pass it here, so the
     /// JSON text can be dropped before the runner state is rebuilt (peak
     /// memory: decoded snapshot + this runner, never a second decode).
-    pub fn import_snapshot(&mut self, mut snap: Snapshot) -> anyhow::Result<()> {
+    /// The decode and rebuild transients are handed back to the kernel
+    /// afterwards ([`crate::monitor::release_free_heap`]).
+    pub fn import_snapshot(&mut self, snap: Snapshot) -> anyhow::Result<()> {
+        let imported = self.import_snapshot_inner(snap);
+        crate::monitor::release_free_heap(false);
+        imported
+    }
+
+    fn import_snapshot_inner(&mut self, mut snap: Snapshot) -> anyhow::Result<()> {
         snap.net.deployment.migrate_legacy_import();
         // Morphology reconstruction and route selection draw from the
         // thread-local `fastrand` generator. Seed it from the snapshot so the
@@ -20878,6 +20889,12 @@ impl Runner {
             }
         } else {
             self.slow_maintenance.written_rows.clear();
+        }
+        // A structural change reallocates rows of the weight, presence and
+        // routing structures, often on another worker thread's arena: hand
+        // the freed pages back to the kernel (rate-limited, off this thread).
+        if structure_changed {
+            crate::monitor::release_free_heap(true);
         }
 
         // Update world-model phase-space state
