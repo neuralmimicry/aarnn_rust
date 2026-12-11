@@ -11,6 +11,20 @@ Goal:
   - Produce a deterministic, multi-layer AARNN snapshot for embodied control.
   - Enable 3D growth + morphology + biological dynamics by default.
   - Reverse-engineer sensor/actuator labels from the NAO proto when available.
+  - With --body-io webots_body, also give the network a channel for every other
+    physical device of the Webots NAO that the DeviceMapper channel set leaves
+    out (the inertial unit and the LEDs). Those channels are appended after the
+    mapper channels, so the mapper labels keep their names and order.
+
+The full-body network for the shared Webots world (its second NAO, nao_0) is
+committed as configs/networks/nao_webots_body.network.json and regenerates
+byte for byte from itself:
+
+  python3 scripts/build_nao_network_json.py --body-io webots_body \
+    --template configs/networks/nao_webots_body.network.json \
+    --output configs/networks/nao_webots_body.network.json \
+    --config-output /tmp/config_nao_webots_body.json \
+    --nao-proto https://raw.githubusercontent.com/cyberbotics/webots/R2025a/projects/robots/softbank/nao/protos/Nao.proto
 """
 
 from __future__ import annotations
@@ -54,6 +68,36 @@ NAO_HARDWARE_FOOT_BUMPERS = 4
 
 # Webots NAO mapper base channels excluding camera event pixels.
 NAO_BASE_NON_CAMERA_SENSORY = 58
+
+# --body-io modes. "mapper" is the DeviceMapper channel set (the historical
+# 250/40 network). "webots_body" appends the physical devices the mapper does
+# not read: the inertial unit (roll, pitch, yaw) and every LED (one channel per
+# colour component for an RGB LED, one intensity channel for a single-colour
+# LED). Devices with no NAO V6 counterpart are not given neurons: GPS (world
+# position) and the radio emitter/receiver nodes Webots uses for messaging.
+BODY_IO_MODES = ("mapper", "webots_body")
+INERTIAL_UNIT_AXES = ("roll", "pitch", "yaw")
+LED_RGB_COMPONENTS = ("r", "g", "b")
+SIMULATION_ONLY_DEVICE_NODES = {
+    "GPS": "absolute world position; the NAO V6 has no such sensor",
+    "Receiver": "Webots radio messaging, not a body sensor",
+    "Emitter": "Webots radio messaging, not a body actuator",
+}
+# NAO V6 devices that Nao.proto (Webots R2025a) does not model; a Webots body
+# can never drive them, so they are listed for the record only.
+NAO_V6_DEVICES_ABSENT_IN_WEBOTS = {
+    "microphones": f"{NAO_HARDWARE_MICROPHONES} (Webots has no microphone device)",
+    "loudspeakers": "2 (Nao.proto has no Speaker node)",
+    "head_tactile": f"{NAO_HARDWARE_HEAD_TACTILE} (not in Nao.proto R2025a)",
+    "hand_tactile": f"{2 * NAO_HARDWARE_HAND_TACTILE_PER_HAND} (not in Nao.proto R2025a)",
+    "chest_button": "1 (not in Nao.proto R2025a)",
+    "foot_fsr_cells": (
+        f"{NAO_HARDWARE_FSR_PER_FOOT} per foot (Nao.proto models one 3-axis force sensor per foot, "
+        "read as <foot>Fsr.x/y/z)"
+    ),
+}
+LED_COLOR_RE = re.compile(r"\bcolor\s*\[([^\]]*)\]")
+LED_GRADUAL_RE = re.compile(r"\bgradual\s+(TRUE|FALSE)\b")
 
 # Small-primate profile defaults (lower visual bandwidth, smaller hidden stack).
 DEFAULT_CAMERA_RETINA_WIDTH = 8
@@ -254,14 +298,8 @@ def resolve_externproto_ref(base_source: str, ref: str) -> str:
     return str((base_path.parent / ref).resolve())
 
 
-def parse_nao_channels_recursive(
-    proto_source: str,
-    camera_retina_width: int,
-    camera_retina_height: int,
-    max_depth: int = 6,
-) -> Tuple[List[str], List[str]]:
-    all_sensory: List[str] = []
-    all_output: List[str] = []
+def iter_proto_texts_recursive(proto_source: str, max_depth: int = 6) -> Iterable[str]:
+    """Yield the text of a proto and of every EXTERNPROTO it pulls in."""
     visited: set[str] = set()
     stack: List[Tuple[str, int]] = [(proto_source, 0)]
 
@@ -275,9 +313,7 @@ def parse_nao_channels_recursive(
         visited.add(key)
 
         text = read_proto_source_text(source)
-        sensory, output = parse_nao_channels_text(text, camera_retina_width, camera_retina_height)
-        all_sensory.extend(sensory)
-        all_output.extend(output)
+        yield text
 
         if depth >= max_depth:
             continue
@@ -287,7 +323,81 @@ def parse_nao_channels_recursive(
                 continue
             stack.append((resolve_externproto_ref(source, ref), depth + 1))
 
+
+def parse_nao_channels_recursive(
+    proto_source: str,
+    camera_retina_width: int,
+    camera_retina_height: int,
+    max_depth: int = 6,
+) -> Tuple[List[str], List[str]]:
+    all_sensory: List[str] = []
+    all_output: List[str] = []
+    for text in iter_proto_texts_recursive(proto_source, max_depth):
+        sensory, output = parse_nao_channels_text(text, camera_retina_width, camera_retina_height)
+        all_sensory.extend(sensory)
+        all_output.extend(output)
+
     return sort_sensor_channels_for_mapper(all_sensory), sorted(dedupe_keep_order(all_output))
+
+
+def led_output_channels(name: str, block: str) -> Tuple[List[str], str]:
+    """Output channels for one LED node and how the controller drives them.
+
+    Webots LED semantics: a gradual LED with an empty color list takes an RGB
+    value (one channel per colour component here); a gradual LED with one
+    colour takes an intensity 0..255; a non-gradual LED selects colour k with
+    value k (one channel per colour, or one on/off channel). An absent color
+    field defaults to one colour, and gradual defaults to FALSE.
+    """
+    color_match = LED_COLOR_RE.search(block)
+    if color_match is None:
+        colours = 1
+    else:
+        values = color_match.group(1).replace(",", " ").split()
+        colours = len(values) // 3
+    gradual_match = LED_GRADUAL_RE.search(block)
+    gradual = bool(gradual_match and gradual_match.group(1) == "TRUE")
+    if gradual and colours == 0:
+        return [f"{name}.{c}" for c in LED_RGB_COMPONENTS], "rgb"
+    if gradual:
+        return [name], "intensity"
+    if colours > 1:
+        return [f"{name}.colour{i + 1}" for i in range(colours)], "colour_select"
+    return [name], "on_off"
+
+
+def parse_nao_body_extras_recursive(
+    proto_source: str,
+    max_depth: int = 6,
+) -> Tuple[List[str], List[str], Dict[str, str], Dict[str, str]]:
+    """Physical devices the DeviceMapper channel set does not read.
+
+    Returns (sensory channels, output channels, LED drive kind per LED,
+    excluded simulation-only devices with the reason).
+    """
+    sensory_devices: Dict[str, List[str]] = {}
+    output_devices: Dict[str, List[str]] = {}
+    led_kinds: Dict[str, str] = {}
+    excluded: Dict[str, str] = {}
+    for text in iter_proto_texts_recursive(proto_source, max_depth):
+        for block in iter_node_blocks(text, "InertialUnit"):
+            name = first_name(block) or "inertial unit"
+            sensory_devices.setdefault(name, [f"{name}.{axis}" for axis in INERTIAL_UNIT_AXES])
+        for block in iter_node_blocks(text, "LED"):
+            name = first_name(block)
+            if not name or name in output_devices:
+                continue
+            channels, kind = led_output_channels(name, block)
+            output_devices[name] = channels
+            led_kinds[name] = kind
+        for node_type, reason in SIMULATION_ONLY_DEVICE_NODES.items():
+            for block in iter_node_blocks(text, node_type):
+                default_name = {"GPS": "gps", "Receiver": "receiver", "Emitter": "emitter"}[node_type]
+                excluded.setdefault(first_name(block) or default_name, f"{node_type}: {reason}")
+
+    sensory = [c for name in sorted(sensory_devices) for c in sensory_devices[name]]
+    outputs = [c for name in sorted(output_devices) for c in output_devices[name]]
+    return sensory, outputs, dict(sorted(led_kinds.items())), dict(sorted(excluded.items()))
 
 
 def find_nao_proto(explicit: str | None) -> Path | None:
@@ -469,6 +579,19 @@ def resize_channels(
     return out, mode
 
 
+def topographic_position(index: int, segments: Sequence[Tuple[int, int]]) -> Tuple[int, int]:
+    """(position, count) of a channel inside its topographic segment.
+
+    The mapper channels form one segment and channels appended for the rest of
+    the body another, so appending never moves an existing channel's
+    projection.
+    """
+    for start, count in segments:
+        if start <= index < start + count:
+            return index - start, count
+    raise ValueError(f"channel {index} is outside the topographic segments {list(segments)}")
+
+
 def remap_index(index: int, src_size: int, dst_size: int) -> int:
     if dst_size <= 1:
         return 0
@@ -512,6 +635,8 @@ def classify_sensor_channel(name: str, index: int, total: int) -> str:
 
 def classify_actuator_channel(name: str, index: int, total: int) -> str:
     n = name.lower()
+    if "/led" in n:
+        return "display"
     if any(k in n for k in ("head", "yaw", "pitch")):
         return "head_gaze"
     if any(k in n for k in ("shoulder", "elbow", "wrist", "arm", "hand", "finger")):
@@ -1107,6 +1232,8 @@ def build_weights(
     output_groups: Dict[str, List[int]],
     sensory_target_layer: int,
     output_source_layer: int,
+    sensory_segments: Sequence[Tuple[int, int]] | None = None,
+    output_segments: Sequence[Tuple[int, int]] | None = None,
 ) -> Tuple[
     List[List[float]],
     List[List[int]],
@@ -1120,6 +1247,8 @@ def build_weights(
     List[List[int]],
 ]:
     layer_sizes = [hidden_per_layer for _ in range(hidden_layers)]
+    sensory_segments = sensory_segments or [(0, sensory_count)]
+    output_segments = output_segments or [(0, output_count)]
 
     in_rows = layer_sizes[sensory_target_layer]
     out_cols = layer_sizes[output_source_layer]
@@ -1145,7 +1274,8 @@ def build_weights(
         role = sensory_role_for_idx.get(s_idx, "proprioception")
         start, end = modality_band(role, in_rows)
         band_len = max(1, end - start)
-        center = start + remap_index(s_idx, sensory_count, band_len)
+        position, segment_count = topographic_position(s_idx, sensory_segments)
+        center = start + remap_index(position, segment_count, band_len)
         for offset, base in in_kernel:
             h_idx = start + ((center - start + offset) % band_len)
             wobble = 0.05 * math.sin((s_idx + 1) * (offset + 13))
@@ -1213,7 +1343,8 @@ def build_weights(
         role = output_role_for_idx.get(o_idx, "locomotion")
         start, end = modality_band(role, out_cols)
         band_len = max(1, end - start)
-        center = start + remap_index(o_idx, output_count, band_len)
+        position, segment_count = topographic_position(o_idx, output_segments)
+        center = start + remap_index(position, segment_count, band_len)
 
         for offset, base in out_kernel:
             pre = start + ((center - start + offset) % band_len)
@@ -1317,6 +1448,16 @@ def main() -> None:
         default=DEFAULT_GROWTH_HEADROOM,
         help=f"Growth budget multiplier over initial neurons (>= 1.0, default: {DEFAULT_GROWTH_HEADROOM})",
     )
+    parser.add_argument(
+        "--body-io",
+        choices=BODY_IO_MODES,
+        default="mapper",
+        help=(
+            "mapper (default): the DeviceMapper channel set. webots_body: also a channel for every "
+            "other physical device of the Webots NAO (inertial unit, LEDs), appended after the "
+            "mapper channels; needs the NAO proto"
+        ),
+    )
     args = parser.parse_args()
 
     template_path = Path(args.template)
@@ -1382,6 +1523,35 @@ def main() -> None:
         output_names = synthetic_names("nao_o", args.expected_output, 2)
         label_mode = "synthetic_counts"
 
+    body_io: Dict[str, object] | None = None
+    sensory_segments: List[Tuple[int, int]] | None = None
+    output_segments: List[Tuple[int, int]] | None = None
+    if args.body_io == "webots_body":
+        if label_mode != "proto_exact" or proto_source is None:
+            raise SystemExit(
+                "--body-io webots_body needs the NAO proto and an exact mapper label set "
+                f"(label mode {label_mode}{'; ' + parse_error if parse_error else ''})"
+            )
+        extra_s, extra_o, led_kinds, excluded = parse_nao_body_extras_recursive(proto_source)
+        clash = sorted(set(extra_s) & set(sensory_names)) + sorted(set(extra_o) & set(output_names))
+        if clash:
+            raise SystemExit(f"body channels already in the mapper set: {clash}")
+        body_io = {
+            "mode": "webots_body",
+            "mapper_counts": {"sensory": len(sensory_names), "output": len(output_names)},
+            "appended_sensory": {"first_index": len(sensory_names), "labels": extra_s},
+            "appended_outputs": {"first_index": len(output_names), "labels": extra_o},
+            "inertial_unit_encoding": "roll/pitch/yaw in rad, normalised (v + pi) / (2 pi) like the mapper's angle ranges",
+            "led_drive": led_kinds,
+            "excluded_simulation_devices": excluded,
+            "nao_v6_devices_absent_in_webots": dict(NAO_V6_DEVICES_ABSENT_IN_WEBOTS),
+        }
+        sensory_segments = [(0, len(sensory_names)), (len(sensory_names), len(extra_s))]
+        output_segments = [(0, len(output_names)), (len(output_names), len(extra_o))]
+        body_io["topographic_segments"] = {"sensory": sensory_segments, "output": output_segments}
+        sensory_names = list(sensory_names) + extra_s
+        output_names = list(output_names) + extra_o
+
     sensory_count = len(sensory_names)
     output_count = len(output_names)
     hidden_per_layer = int(args.hidden_per_layer)
@@ -1416,6 +1586,8 @@ def main() -> None:
         output_groups=output_groups,
         sensory_target_layer=sensory_target_layer,
         output_source_layer=output_source_layer,
+        sensory_segments=sensory_segments,
+        output_segments=output_segments,
     )
 
     # Core shape
@@ -1602,6 +1774,7 @@ def main() -> None:
             "nao_proto_path": str(proto_source) if proto_source is not None else None,
             "parsed_counts": {"sensory": len(parsed_s), "output": len(parsed_o)},
             "expected_counts": {"sensory": args.expected_sensory, "output": args.expected_output},
+            **({"body_io": body_io} if body_io is not None else {}),
             "camera_event_encoder": {
                 "retina_width": int(args.camera_retina_width),
                 "retina_height": int(args.camera_retina_height),
@@ -1667,6 +1840,12 @@ def main() -> None:
         f"headroom={float(args.growth_headroom):.2f} "
         f"(edges in/fwd/bwd/rec/out={in_edges}/{fwd_edges}/{bwd_edges}/{rec_edges}/{out_edges}) "
         f"labels={label_mode}"
+        + (
+            f" body_io=webots_body (+{sensory_count - args.expected_sensory} sensory, "
+            f"+{output_count - args.expected_output} output)"
+            if body_io is not None
+            else ""
+        )
     )
     if proto_source is not None:
         print(f"NAO proto source: {proto_source} (parsed S={len(parsed_s)} O={len(parsed_o)})")
