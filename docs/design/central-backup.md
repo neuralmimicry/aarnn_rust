@@ -462,9 +462,13 @@ lost a layer's live state, and lowered the desired AARNN depth. The fixes:
   1. the spec's `desired_aarnn_depth` (recorded);
   2. `NM_ORCHESTRATOR_DESIRED_AARNN_DEPTH` (a whole number, every network;
      never recorded, so removing it falls back to the operator's own depth);
-  3. the configured file's depth (`network_path`, else `config_path`, read
-     before a backup takes its place) when it is readable and a network
-     configuration (recorded);
+  3. the configured file's depth: the first of `network_path` and
+     `config_path` (read before a backup takes its place) that is readable
+     and a network configuration, so a snapshot as the network file does not
+     hide a configuration as the config file (recorded). A spec naming
+     neither has the orchestrator's own configuration, a runtime depth (5,
+     never recorded) when it came from a snapshot (`--network`, or `--config`
+     naming one);
   4. the depth recorded at an earlier start (`<network>/desired.json` beside
      the catalog), when the configured file is gone, unreadable, or a snapshot
      (a backup's or an autosave's runtime state);
@@ -477,7 +481,12 @@ lost a layer's live state, and lowered the desired AARNN depth. The fixes:
   With neither (no spec, no `desired.json`, no variable) it runs at its
   newest intact backup's runtime depth, never below `NM_AARNN_MIN_DEPTH`
   (default 1, never below 1), or at that floor without a backup, with an
-  `[alert]`; that depth is never written to `desired.json`.
+  `[alert]`; that depth is never written to `desired.json`. Each entry
+  records its runtime depth (`aarnn_depth`) when the backup is written or
+  registered; an older entry's is read only then, once, from the leading
+  `net` object of its file (at most 16 MiB, never the weights). Opening the
+  store reads no backup file, so with the variable set a start reads none
+  beyond what restores need.
 - **Startup gate and settle window.** No placement pass runs, and no
   reported network is auto-registered, until the startup networks are
   registered (joins are accepted meanwhile). Opening the gate resets every
@@ -487,10 +496,15 @@ lost a layer's live state, and lowered the desired AARNN depth. The fixes:
   by a layer pin has joined, or `NM_ORCHESTRATOR_PLACEMENT_SETTLE_SECS`
   (default 120, 0 = off) has passed (`[alert]` listing the missing nodes).
   This includes networks known only from their owner backups. With backups
-  on, a network the orchestrator holds no payload of and has no backup for is
-  not placed (one `[alert]` per network while it stays so), and an empty held
-  payload is never sent as a restore (`LoadPlan::Unavailable`, one `[alert]`
-  per network and node until its plan changes).
+  on, a network the orchestrator holds no payload of and has no backup for
+  (one only workers run, from `NM_BRAINS` without a spec) is placed on the
+  nodes that report running it, each keeping its live state: its record is
+  adopted from the reported fingerprint and it gets a placement-only load,
+  so the network has a distribution, expected fingerprints, ingress and then
+  backups, as before D7. With no such node it is not placed (one `[alert]`
+  per network while it stays so). An empty held payload is never sent as a
+  restore (`LoadPlan::Unavailable`, one `[alert]` per network and node until
+  its plan changes).
 - **Networks known only from their backups.** A network with an owner backup
   catalog that is not in the startup spec (for example `drosophila_banc_0`,
   auto-registered when sm00's worker joins) counts as known: its pins and
@@ -534,10 +548,15 @@ lost a layer's live state, and lowered the desired AARNN depth. The fixes:
   changes before then, the load is planned again from the same entry. Pin
   the layer to the node as well: a single-node network placed by the nodes
   that report it may move while the node is unloaded, and the directive then
-  stays pending. Once confirmed it is recorded in the catalog
-  (`forced_restores`, keyed by node and seq, or node and SHA-256 for an
-  import) and skipped on every later start, even if the variable is still
-  set. Only malformed JSON fails
+  stays pending. The forced load's record names its backup
+  (`forced_seq`): an orchestrator restarted after the node applied it and
+  before it was confirmed confirms it when the node reports that load,
+  without unloading and applying it again. Once confirmed it is recorded in
+  the catalog (`forced_restores`, keyed by node and seq, or node and SHA-256
+  for an import) and skipped on every later start, even if the variable is
+  still set. A failed write of that catalog is an `[alert]`; the
+  confirmation stays in memory and the placement pass writes the catalog
+  again every 30 s until it lands. Only malformed JSON fails
   startup; an entry that is neither a seq nor an import, an unknown network,
   or a backup the catalog does not hold is logged as an `[alert]` and
   ignored.
@@ -557,7 +576,9 @@ lost a layer's live state, and lowered the desired AARNN depth. The fixes:
   once registered or applied: it is recognised by its SHA-256 when given or
   known, else by its path, size and modification time (by its path once
   moved), recorded in the catalog's `imports`, and the newest entry with its
-  digest is reused. A missing file or a digest mismatch is an `[alert]`;
+  digest is reused. A file more than one network names is copied for each
+  (a rename could serve one). A symbolic link is refused, never renamed or
+  followed. A missing file, a link or a digest mismatch is an `[alert]`;
   that directive is skipped and the file is left where it is. The entry is
   never pruned while its forced restore is pending.
 - **Placement-only changes send no payload.** A node that runs its issued
