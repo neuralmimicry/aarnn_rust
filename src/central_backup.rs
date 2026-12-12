@@ -83,17 +83,22 @@ pub struct BackupCatalog {
     #[serde(default)]
     pub replaced_at_ms: u64,
     /// Operator forced restores already applied (`NM_OWNER_BACKUP_FORCE_RESTORE`):
-    /// each (node, seq) is applied once, never again on a later start.
+    /// each (node, seq), or (node, SHA-256) for an import, is applied once,
+    /// never again on a later start.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub forced_restores: Vec<AppliedForcedRestore>,
 }
 
-/// A forced restore that was issued.
+/// A forced restore the node applied (it reported the forced load).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct AppliedForcedRestore {
     pub node: String,
     pub seq: u64,
     pub applied_at_ms: u64,
+    /// An import's SHA-256: the directive's key, so a re-deploy with the
+    /// variable still set neither imports nor applies it again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
 }
 
 impl BackupCatalog {
@@ -113,6 +118,31 @@ impl BackupCatalog {
         self.forced_restores
             .iter()
             .find(|applied| applied.node == node && applied.seq == seq)
+    }
+
+    /// Whether the forced restore of `node` from the import with this
+    /// SHA-256 was already applied.
+    pub fn forced_import_applied(&self, node: &str, sha256: &str) -> Option<&AppliedForcedRestore> {
+        self.forced_restores
+            .iter()
+            .find(|applied| applied.node == node && applied.sha256.as_deref() == Some(sha256))
+    }
+
+    /// The newest intact entry with this SHA-256.
+    pub fn newest_with_sha256(&self, sha256: &str) -> Option<&BackupEntry> {
+        self.entries
+            .iter()
+            .filter(|entry| !entry.invalid && entry.sha256 == sha256)
+            .max_by_key(|entry| entry.seq)
+    }
+
+    /// Execution layers the catalog's entries name (at least one).
+    pub fn layer_count(&self) -> u32 {
+        self.entries
+            .iter()
+            .flat_map(|entry| entry.layers.iter().copied())
+            .max()
+            .map_or(1, |layer| layer + 1)
     }
 
     /// Entries that can be restored: intact, and newer than the last
@@ -536,6 +566,9 @@ pub fn save_desired(root: &Path, network_id: &str, desired: &NetworkDesired) -> 
 /// Operator pin of every network's desired AARNN depth.
 pub const DESIRED_DEPTH_ENV: &str = "NM_ORCHESTRATOR_DESIRED_AARNN_DEPTH";
 
+/// A plan warning starting with this is logged as an `[alert]`.
+pub const ALERT_PREFIX: &str = "[alert] ";
+
 /// `NM_ORCHESTRATOR_DESIRED_AARNN_DEPTH`: `Ok(None)` when unset or empty,
 /// an error for anything but a whole number.
 pub fn desired_depth_env_pin() -> Result<Option<u32>, String> {
@@ -549,46 +582,85 @@ pub fn desired_depth_env_pin() -> Result<Option<u32>, String> {
     }
 }
 
+/// The depth a startup network's configured file (`network_path`, else
+/// `config_path`) names.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConfiguredDepth {
+    /// A network configuration: the operator's depth.
+    Config(u32),
+    /// A snapshot (a backup's or an autosave's runtime state): the depth
+    /// its depth controller was running at, not the operator's.
+    RuntimeState(u32),
+}
+
+/// The desired AARNN depth of a startup network.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DesiredDepth {
+    pub depth: u32,
+    pub source: &'static str,
+    /// Record it in `desired.json` (only a spec's or a configuration's).
+    pub record: bool,
+    /// No operator depth is known: a runtime depth is used.
+    pub alert: bool,
+}
+
 /// The desired AARNN depth of a startup network, and where it came from.
 ///
 /// Precedence, first match wins:
-/// 1. the network spec's `desired_aarnn_depth` (per-network operator pin);
-/// 2. `NM_ORCHESTRATOR_DESIRED_AARNN_DEPTH` (operator pin for every network);
-/// 3. without an owner backup in its place: the configured file's own depth
-///    (the pre-D7 behaviour, `loaded`);
-/// 4. with an owner backup held instead: the depth recorded at an earlier
-///    start (`desired.json`), else the configured file's depth (`configured`,
-///    read on demand).
+/// 1. the network spec's `desired_aarnn_depth` (recorded);
+/// 2. `NM_ORCHESTRATOR_DESIRED_AARNN_DEPTH` (every network; never recorded);
+/// 3. the configured file, when it is readable and a network configuration
+///    (recorded);
+/// 4. the depth recorded at an earlier start (`desired.json`), used when the
+///    configured file is gone, unreadable or a snapshot;
+/// 5. a configured snapshot's runtime depth (`[alert]`, not recorded);
+/// 6. the loaded payload's runtime depth (`[alert]`, not recorded).
 ///
-/// A backup's runtime depth is never used while any of these is known; if
-/// none is (the configured file is gone or unreadable), `loaded` is used and
-/// the caller alerts.
+/// `configured` is read only when neither pin is set.
 pub fn resolve_desired_aarnn_depth(
     spec: Option<u32>,
     env: Option<u32>,
-    restored_from_backup: bool,
+    configured: impl FnOnce() -> Option<ConfiguredDepth>,
     recorded: Option<u32>,
-    configured: impl FnOnce() -> Option<u32>,
     loaded: u32,
-) -> (u32, &'static str) {
+) -> DesiredDepth {
+    let pick = |depth, source, record, alert| DesiredDepth {
+        depth,
+        source,
+        record,
+        alert,
+    };
     if let Some(depth) = spec {
-        return (depth, "network spec desired_aarnn_depth");
+        return pick(depth, "network spec desired_aarnn_depth", true, false);
     }
     if let Some(depth) = env {
-        return (depth, DESIRED_DEPTH_ENV);
+        return pick(depth, DESIRED_DEPTH_ENV, false, false);
     }
-    if !restored_from_backup {
-        return (loaded, "configured file");
+    let configured = configured();
+    if let Some(ConfiguredDepth::Config(depth)) = configured {
+        return pick(depth, "configured file", true, false);
     }
     if let Some(depth) = recorded {
-        return (depth, "recorded configured depth (desired.json)");
+        return pick(
+            depth,
+            "recorded configured depth (desired.json)",
+            false,
+            false,
+        );
     }
-    if let Some(depth) = configured() {
-        return (depth, "configured file");
+    if let Some(ConfiguredDepth::RuntimeState(depth)) = configured {
+        return pick(
+            depth,
+            "configured snapshot's runtime depth (configured depth unknown)",
+            false,
+            true,
+        );
     }
-    (
+    pick(
         loaded,
-        "owner backup runtime depth (configured depth unknown)",
+        "loaded payload's runtime depth (configured depth unknown)",
+        false,
+        true,
     )
 }
 
@@ -687,61 +759,107 @@ pub fn register_file(
     if layers.is_empty() {
         return Err("a backup must be authoritative for at least one layer".to_owned());
     }
-    let metadata = crate::runner::decode_snapshot_metadata_from_path(source)
-        .map_err(|error| format!("{} is not a network snapshot: {error}", source.display()))?;
     let mut catalog =
         load_catalog(root, network_id)?.unwrap_or_else(|| BackupCatalog::new(network_id));
-    let (seq, file) = catalog.reserve(layers);
-    let target = network_dir(root, network_id).join(&file);
-    std::fs::create_dir_all(network_dir(root, network_id))
-        .map_err(|error| format!("cannot create the backup directory: {error}"))?;
-    let temp = target.with_extension(format!("partial-{}", std::process::id()));
-    let copy = (|| -> Result<(), String> {
-        let mut input = std::fs::File::open(source)
-            .map_err(|error| format!("cannot open {}: {error}", source.display()))?;
-        let mut output = std::fs::File::create(&temp)
-            .map_err(|error| format!("cannot create {}: {error}", temp.display()))?;
-        std::io::copy(&mut input, &mut output)
-            .map_err(|error| format!("cannot copy {}: {error}", source.display()))?;
-        output
-            .sync_all()
-            .map_err(|error| format!("cannot flush {}: {error}", temp.display()))?;
-        Ok(())
-    })();
-    if let Err(error) = copy {
-        let _ = std::fs::remove_file(&temp);
-        return Err(error);
-    }
-    let digest = digest_file(&temp);
-    let (bytes, sha256, load_seed) = match digest {
-        Ok(digest) => digest,
-        Err(error) => {
-            let _ = std::fs::remove_file(&temp);
-            return Err(error);
-        }
-    };
-    std::fs::rename(&temp, &target)
-        .map_err(|error| format!("cannot rename to {}: {error}", target.display()))?;
-    let mut sorted = layers.to_vec();
-    sorted.sort_unstable();
-    sorted.dedup();
-    let entry = BackupEntry {
-        seq,
-        file,
-        layers: sorted,
-        step: metadata.t as u64,
-        sim_time_ms: metadata.t_ms,
-        written_at_ms: now_ms,
-        confirmed_at_ms: 0,
-        bytes,
-        sha256,
-        load_seed,
-        source_node: source_node.to_owned(),
-        invalid: false,
-    };
-    catalog.record(entry.clone());
+    let copy = CopiedSnapshot::copy(root, network_id, source)?;
+    let entry = copy.register(root, &mut catalog, layers, source_node, now_ms)?;
     save_catalog(root, &catalog)?;
     Ok(entry)
+}
+
+/// A snapshot copied into a network's backup directory under a temporary
+/// name and digested on the way, not yet in the catalog.
+struct CopiedSnapshot {
+    temp: PathBuf,
+    step: u64,
+    sim_time_ms: f64,
+    bytes: u64,
+    sha256: String,
+    load_seed: u64,
+}
+
+impl CopiedSnapshot {
+    fn copy(root: &Path, network_id: &str, source: &Path) -> Result<Self, String> {
+        let metadata = crate::runner::decode_snapshot_metadata_from_path(source)
+            .map_err(|error| format!("{} is not a network snapshot: {error}", source.display()))?;
+        let dir = network_dir(root, network_id);
+        std::fs::create_dir_all(&dir)
+            .map_err(|error| format!("cannot create the backup directory: {error}"))?;
+        let temp = dir.join(format!(
+            "copy-{}-{}.partial",
+            std::process::id(),
+            fastrand::u64(..)
+        ));
+        let copy = (|| -> Result<(), String> {
+            let mut input = std::fs::File::open(source)
+                .map_err(|error| format!("cannot open {}: {error}", source.display()))?;
+            let mut output = std::fs::File::create(&temp)
+                .map_err(|error| format!("cannot create {}: {error}", temp.display()))?;
+            std::io::copy(&mut input, &mut output)
+                .map_err(|error| format!("cannot copy {}: {error}", source.display()))?;
+            output
+                .sync_all()
+                .map_err(|error| format!("cannot flush {}: {error}", temp.display()))?;
+            Ok(())
+        })();
+        let digest = copy.and_then(|()| digest_file(&temp));
+        let (bytes, sha256, load_seed) = match digest {
+            Ok(digest) => digest,
+            Err(error) => {
+                let _ = std::fs::remove_file(&temp);
+                return Err(error);
+            }
+        };
+        Ok(Self {
+            temp,
+            step: metadata.t as u64,
+            sim_time_ms: metadata.t_ms,
+            bytes,
+            sha256,
+            load_seed,
+        })
+    }
+
+    fn discard(self) {
+        let _ = std::fs::remove_file(&self.temp);
+    }
+
+    /// Move the copy to its sequence name and record it in `catalog` as
+    /// the backup of `layers` (the caller writes the catalog).
+    fn register(
+        self,
+        root: &Path,
+        catalog: &mut BackupCatalog,
+        layers: &[u32],
+        source_node: &str,
+        now_ms: u64,
+    ) -> Result<BackupEntry, String> {
+        let (seq, file) = catalog.reserve(layers);
+        let target = network_dir(root, &catalog.network_id).join(&file);
+        if let Err(error) = std::fs::rename(&self.temp, &target) {
+            let _ = std::fs::remove_file(&self.temp);
+            return Err(format!("cannot rename to {}: {error}", target.display()));
+        }
+        let mut sorted = layers.to_vec();
+        sorted.sort_unstable();
+        sorted.dedup();
+        let entry = BackupEntry {
+            seq,
+            file,
+            layers: sorted,
+            step: self.step,
+            sim_time_ms: self.sim_time_ms,
+            written_at_ms: now_ms,
+            confirmed_at_ms: 0,
+            bytes: self.bytes,
+            sha256: self.sha256,
+            load_seed: self.load_seed,
+            source_node: source_node.to_owned(),
+            invalid: false,
+        };
+        catalog.record(entry.clone());
+        Ok(entry)
+    }
 }
 
 /// Settings of the central owner backups, from the environment.
@@ -829,43 +947,160 @@ impl OwnerBackupConfig {
 }
 
 /// One-shot operator restores (`NM_OWNER_BACKUP_FORCE_RESTORE`, JSON
-/// `{"network": {"node": seq}}`): at the node's first placement after the
-/// start, it loads exactly that backup with its planned layers, overriding
-/// its live state. Applied once: the catalog records it and a later start
-/// skips it even if the variable is still set.
+/// `{"network": {"node": <seq> | <import>}}`): at the node's placement it
+/// loads exactly that backup with its planned layers, overriding its live
+/// state. The directive stays pending until the node reports that load;
+/// then the catalog records it and a later start skips it even if the
+/// variable is still set. An import (`{"import": "<path under
+/// NM_OWNER_BACKUP_DIR>", "layers": [..], "source_node": "..", "sha256":
+/// ".."}`) is registered as a backup at startup first.
 pub const FORCE_RESTORE_ENV: &str = "NM_OWNER_BACKUP_FORCE_RESTORE";
+
+/// A preserved snapshot the orchestrator registers at startup.
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ForceRestoreImport {
+    /// Path relative to `NM_OWNER_BACKUP_DIR`.
+    pub import: String,
+    /// The layers it is the restore point of (the worker runs the
+    /// command's layers, whatever the file's own layer range).
+    pub layers: Vec<u32>,
+    pub source_node: String,
+    /// Checked when given; lower-case hex.
+    #[serde(default)]
+    pub sha256: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum ForceRestoreTarget {
+    Seq(u64),
+    Import(ForceRestoreImport),
+}
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ForceRestores {
-    pub networks: BTreeMap<String, BTreeMap<String, u64>>,
+    pub networks: BTreeMap<String, BTreeMap<String, ForceRestoreTarget>>,
+    /// Entries that were not understood (logged as `[alert]`s, ignored).
+    pub rejected: Vec<String>,
 }
 
 impl ForceRestores {
+    /// Malformed JSON is an error; a bad entry is rejected and ignored.
     pub fn parse(json: &str) -> Result<Self, String> {
-        let raw: BTreeMap<String, BTreeMap<String, u64>> =
-            serde_json::from_str(json).map_err(|error| {
-                format!("{FORCE_RESTORE_ENV} is not {{\"network\": {{\"node\": seq}}}}: {error}")
+        let raw: BTreeMap<String, BTreeMap<String, serde_json::Value>> = serde_json::from_str(json)
+            .map_err(|error| {
+                format!(
+                    "{FORCE_RESTORE_ENV} is not {{\"network\": {{\"node\": seq or import}}}}: {error}"
+                )
             })?;
-        let mut networks = BTreeMap::new();
+        let mut parsed = Self::default();
         for (network_id, nodes) in raw {
             let network_id = network_id.trim().to_owned();
-            let nodes = nodes
-                .into_iter()
-                .map(|(node, seq)| (node.trim().to_owned(), seq))
-                .collect::<BTreeMap<_, _>>();
-            if network_id.is_empty() || nodes.keys().any(String::is_empty) {
-                return Err(format!("{FORCE_RESTORE_ENV}: empty network or node id"));
+            for (node, value) in nodes {
+                let node = node.trim().to_owned();
+                if network_id.is_empty() || node.is_empty() {
+                    parsed.rejected.push(format!(
+                        "{FORCE_RESTORE_ENV}: empty network or node id ({network_id:?}, {node:?})"
+                    ));
+                    continue;
+                }
+                let target = if let Some(seq) = value.as_u64() {
+                    Ok(ForceRestoreTarget::Seq(seq))
+                } else {
+                    serde_json::from_value::<ForceRestoreImport>(value.clone())
+                        .map_err(|error| error.to_string())
+                        .and_then(|import| {
+                            if import.layers.is_empty() || import.source_node.trim().is_empty() {
+                                return Err("an import needs layers and a source_node".to_owned());
+                            }
+                            let path = Path::new(import.import.trim());
+                            if import.import.trim().is_empty()
+                                || path.is_absolute()
+                                || path
+                                    .components()
+                                    .any(|part| matches!(part, std::path::Component::ParentDir))
+                            {
+                                return Err(format!(
+                                    "import {:?} is not a path inside NM_OWNER_BACKUP_DIR",
+                                    import.import
+                                ));
+                            }
+                            Ok(ForceRestoreTarget::Import(ForceRestoreImport {
+                                import: import.import.trim().to_owned(),
+                                source_node: import.source_node.trim().to_owned(),
+                                sha256: import
+                                    .sha256
+                                    .map(|sha256| sha256.trim().to_ascii_lowercase())
+                                    .filter(|sha256| !sha256.is_empty()),
+                                layers: import.layers,
+                            }))
+                        })
+                };
+                match target {
+                    Ok(target) => {
+                        parsed
+                            .networks
+                            .entry(network_id.clone())
+                            .or_default()
+                            .insert(node, target);
+                    }
+                    Err(error) => parsed.rejected.push(format!(
+                        "{FORCE_RESTORE_ENV}: network {network_id}, node {node}: {value} is neither a backup seq nor an import ({error})"
+                    )),
+                }
             }
-            networks.insert(network_id, nodes);
         }
-        Ok(Self { networks })
+        Ok(parsed)
     }
 
+    /// `NM_OWNER_BACKUP_FORCE_RESTORE` (empty when unset); rejected entries
+    /// are logged.
     pub fn from_env() -> Result<Self, String> {
-        match std::env::var(FORCE_RESTORE_ENV) {
-            Ok(json) if !json.trim().is_empty() => Self::parse(&json),
-            _ => Ok(Self::default()),
+        let parsed = match std::env::var(FORCE_RESTORE_ENV) {
+            Ok(json) if !json.trim().is_empty() => Self::parse(&json)?,
+            _ => Self::default(),
+        };
+        for rejected in &parsed.rejected {
+            nm_err!("[alert] {}; ignored", rejected);
         }
+        Ok(parsed)
+    }
+}
+
+/// A forced restore waiting to be applied: the backup, and an import's
+/// SHA-256 (its key in `forced_restores`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct PendingForcedRestore {
+    pub seq: u64,
+    pub sha256: Option<String>,
+}
+
+/// A catalog to write, taken from the store under its lock. Writes of one
+/// store are serialised and an older catalog never replaces a newer one.
+#[derive(Debug)]
+pub struct CatalogWrite {
+    root: PathBuf,
+    generation: u64,
+    catalog: BackupCatalog,
+    written: Arc<std::sync::Mutex<HashMap<String, u64>>>,
+}
+
+impl CatalogWrite {
+    /// Write it (blocking), unless a newer one was already written.
+    pub fn write(self) -> Result<(), String> {
+        let mut written = self
+            .written
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if written
+            .get(&self.catalog.network_id)
+            .is_some_and(|generation| *generation >= self.generation)
+        {
+            return Ok(());
+        }
+        save_catalog(&self.root, &self.catalog)?;
+        written.insert(self.catalog.network_id.clone(), self.generation);
+        Ok(())
     }
 }
 
@@ -886,8 +1121,19 @@ pub struct OwnerBackupStore {
     /// Recorded operator settings per network (`desired.json`), so a network
     /// a worker reports before it is registered never gets depth 0.
     pub desired: HashMap<String, NetworkDesired>,
-    /// Forced restores not yet taken in this process ([`ForceRestores`]).
-    pub force_restores: BTreeMap<String, BTreeMap<String, u64>>,
+    /// Forced restores not yet applied ([`ForceRestores`]): network ->
+    /// node -> backup.
+    pub force_restores: BTreeMap<String, BTreeMap<String, PendingForcedRestore>>,
+    /// Forced loads issued and not yet reported: (network, node) -> (seq,
+    /// load fingerprint).
+    forced_inflight: HashMap<(String, String), (u64, u64)>,
+    /// Forced restores refused for a placement, already alerted.
+    forced_refusals: HashSet<(String, String, Vec<u32>)>,
+    /// Nodes whose load is unavailable, already alerted.
+    pub unavailable_alerts: HashSet<(String, String)>,
+    catalog_generation: u64,
+    /// Newest catalog generation written per network.
+    catalogs_written: Arc<std::sync::Mutex<HashMap<String, u64>>>,
     load_source_generation: u64,
     /// Newest generation written per network (writes may finish out of
     /// order; an older one never replaces a newer file).
@@ -958,6 +1204,11 @@ impl OwnerBackupStore {
                 first_seen: HashMap::new(),
                 desired,
                 force_restores: BTreeMap::new(),
+                forced_inflight: HashMap::new(),
+                forced_refusals: HashSet::new(),
+                unavailable_alerts: HashSet::new(),
+                catalog_generation: 0,
+                catalogs_written: Arc::default(),
                 load_source_generation: 0,
                 load_sources_written: Arc::default(),
             },
@@ -1022,110 +1273,290 @@ impl OwnerBackupStore {
                 self.force_restores
                     .get(network_id)
                     .into_iter()
-                    .flat_map(|nodes| nodes.values().copied()),
+                    .flat_map(|nodes| nodes.values().map(|pending| pending.seq)),
             )
             .collect()
     }
 
-    /// Accept the forced restores of this start: every network must be one
-    /// the orchestrator knows; a directive already applied is dropped
-    /// (logged), an unknown backup is an error.
+    /// The catalog of `network_id` to write (see [`CatalogWrite`]).
+    pub fn catalog_write(&mut self, network_id: &str) -> Option<CatalogWrite> {
+        let catalog = self.catalogs.get(network_id)?.clone();
+        self.catalog_generation += 1;
+        Some(CatalogWrite {
+            root: self.config.root.clone(),
+            generation: self.catalog_generation,
+            catalog,
+            written: Arc::clone(&self.catalogs_written),
+        })
+    }
+
+    /// Accept the forced restores of this start (blocking: imports are
+    /// copied and digested). A directive for a network the orchestrator
+    /// neither runs nor holds backups of, of a backup the catalog does not
+    /// hold, or of an import that is missing or does not match its SHA-256
+    /// is logged as an `[alert]` and ignored. One already applied is
+    /// skipped (logged).
     pub fn set_force_restores(
         &mut self,
         directives: ForceRestores,
         known: &BTreeSet<String>,
-    ) -> Result<(), String> {
+        now_ms: u64,
+    ) {
         let mut pending = BTreeMap::new();
         for (network_id, nodes) in directives.networks {
-            if !known.contains(&network_id) {
-                return Err(format!("{FORCE_RESTORE_ENV}: unknown network {network_id}"));
-            }
-            let catalog = self.catalogs.get(&network_id);
-            for (node, seq) in nodes {
-                if let Some(applied) =
-                    catalog.and_then(|catalog| catalog.forced_restore_applied(&node, seq))
-                {
-                    nm_err!(
-                        "[startup] network {}: forced restore of {} from backup {} was applied at {} ms; skipped",
-                        network_id,
-                        node,
-                        seq,
-                        applied.applied_at_ms
-                    );
-                    continue;
-                }
-                if catalog
-                    .and_then(|catalog| catalog.entry(seq))
-                    .is_none_or(|entry| entry.invalid)
-                {
-                    return Err(format!(
-                        "{FORCE_RESTORE_ENV}: network {network_id} has no valid backup {seq}"
-                    ));
-                }
+            if !known.contains(&network_id) && !self.catalogs.contains_key(&network_id) {
                 nm_err!(
-                    "[startup] network {}: {} will be restored from backup {} at its first placement",
+                    "[alert] {}: network {} is neither configured nor in the owner backups; its directives are ignored",
+                    FORCE_RESTORE_ENV,
+                    network_id
+                );
+                continue;
+            }
+            for (node, target) in nodes {
+                let resolved = match target {
+                    ForceRestoreTarget::Seq(seq) => {
+                        let catalog = self.catalogs.get(&network_id);
+                        if let Some(applied) =
+                            catalog.and_then(|catalog| catalog.forced_restore_applied(&node, seq))
+                        {
+                            nm_err!(
+                                "[startup] network {}: forced restore of {} from backup {} was applied at {} ms; skipped",
+                                network_id,
+                                node,
+                                seq,
+                                applied.applied_at_ms
+                            );
+                            continue;
+                        }
+                        if catalog
+                            .and_then(|catalog| catalog.entry(seq))
+                            .is_none_or(|entry| entry.invalid)
+                        {
+                            nm_err!(
+                                "[alert] {}: network {} has no valid backup {}; the directive for {} is ignored",
+                                FORCE_RESTORE_ENV,
+                                network_id,
+                                seq,
+                                node
+                            );
+                            continue;
+                        }
+                        PendingForcedRestore { seq, sha256: None }
+                    }
+                    ForceRestoreTarget::Import(import) => {
+                        match self.import_forced(&network_id, &node, &import, now_ms) {
+                            Ok(Some(resolved)) => resolved,
+                            Ok(None) => continue,
+                            Err(error) => {
+                                nm_err!(
+                                    "[alert] {}: network {}, node {}: import {} not registered ({}); the directive is ignored",
+                                    FORCE_RESTORE_ENV,
+                                    network_id,
+                                    node,
+                                    import.import,
+                                    error
+                                );
+                                continue;
+                            }
+                        }
+                    }
+                };
+                nm_err!(
+                    "[startup] network {}: {} will be restored from backup {} at its placement (pending until it reports that load)",
                     network_id,
                     node,
-                    seq
+                    resolved.seq
                 );
                 pending
                     .entry(network_id.clone())
                     .or_insert_with(BTreeMap::new)
-                    .insert(node, seq);
+                    .insert(node, resolved);
             }
         }
         self.force_restores = pending;
-        Ok(())
     }
 
-    /// The forced restore of `node_id` at its first placement: the entry to
-    /// load and the catalog to write, or `None` (no directive, or refused
-    /// because the entry does not cover every planned active layer; logged).
-    /// Taken at most once per process; applied ones are recorded.
-    pub fn take_forced_restore(
+    /// Register an import as a backup (once per SHA-256) and return the
+    /// forced restore it becomes, or `None` if it was already applied.
+    fn import_forced(
+        &mut self,
+        network_id: &str,
+        node: &str,
+        import: &ForceRestoreImport,
+        now_ms: u64,
+    ) -> Result<Option<PendingForcedRestore>, String> {
+        let known = |store: &Self, sha256: &str| -> Option<Option<PendingForcedRestore>> {
+            let catalog = store.catalogs.get(network_id)?;
+            if let Some(applied) = catalog.forced_import_applied(node, sha256) {
+                nm_err!(
+                    "[startup] network {}: forced restore of {} from import {} (SHA-256 {}) was applied at {} ms; skipped",
+                    network_id,
+                    node,
+                    import.import,
+                    sha256,
+                    applied.applied_at_ms
+                );
+                return Some(None);
+            }
+            let entry = catalog.newest_with_sha256(sha256)?;
+            nm_err!(
+                "[startup] network {}: import {} is already backup {} (SHA-256 {}); not registered again",
+                network_id,
+                import.import,
+                entry.seq,
+                sha256
+            );
+            Some(Some(PendingForcedRestore {
+                seq: entry.seq,
+                sha256: Some(sha256.to_owned()),
+            }))
+        };
+        if let Some(sha256) = import.sha256.as_deref()
+            && let Some(resolved) = known(self, sha256)
+        {
+            return Ok(resolved);
+        }
+        let source = self.config.root.join(&import.import);
+        if !source.is_file() {
+            return Err(format!("{} is missing", source.display()));
+        }
+        let copy = CopiedSnapshot::copy(&self.config.root, network_id, &source)?;
+        if let Some(expected) = import.sha256.as_deref()
+            && copy.sha256 != expected
+        {
+            let actual = copy.sha256.clone();
+            copy.discard();
+            return Err(format!(
+                "{} has SHA-256 {actual}, not {expected}",
+                source.display()
+            ));
+        }
+        if let Some(resolved) = known(self, &copy.sha256.clone()) {
+            copy.discard();
+            return Ok(resolved);
+        }
+        let root = self.config.root.clone();
+        let catalog = self
+            .catalogs
+            .entry(network_id.to_owned())
+            .or_insert_with(|| BackupCatalog::new(network_id));
+        let entry = copy.register(&root, catalog, &import.layers, &import.source_node, now_ms)?;
+        if let Some(write) = self.catalog_write(network_id) {
+            write.write()?;
+        }
+        nm_err!(
+            "[startup] network {}: imported {} as backup {} (layers {:?} from {}, step {}, SHA-256 {}); the import file was copied and can be removed",
+            network_id,
+            source.display(),
+            entry.seq,
+            entry.layers,
+            entry.source_node,
+            entry.step,
+            entry.sha256
+        );
+        Ok(Some(PendingForcedRestore {
+            seq: entry.seq,
+            sha256: Some(entry.sha256),
+        }))
+    }
+
+    /// The backup `node_id` must load now under a pending forced restore,
+    /// or `None`: no directive, or (alerted once per placement) the backup
+    /// does not hold every planned active layer, in which case the node is
+    /// handled normally and the directive stays pending.
+    pub fn forced_restore_for(
         &mut self,
         network_id: &str,
         node_id: &str,
         active: &[u32],
-        now_ms: u64,
-    ) -> Option<(BackupEntry, BackupCatalog)> {
-        let seq = self.force_restores.get_mut(network_id)?.remove(node_id)?;
-        let catalog = self.catalogs.get_mut(network_id)?;
-        let Some(entry) = catalog.entry(seq).filter(|entry| !entry.invalid).cloned() else {
+    ) -> Option<BackupEntry> {
+        let pending = self.force_restores.get(network_id)?.get(node_id)?.clone();
+        let entry = self
+            .catalogs
+            .get(network_id)
+            .and_then(|catalog| catalog.entry(pending.seq))
+            .filter(|entry| !entry.invalid)
+            .cloned();
+        let Some(entry) = entry else {
             nm_err!(
-                "[alert] network {}: forced restore of {} refused: backup {} is gone or invalid",
+                "[alert] network {}: forced restore of {} dropped: backup {} is gone or invalid",
                 network_id,
                 node_id,
-                seq
+                pending.seq
             );
+            if let Some(nodes) = self.force_restores.get_mut(network_id) {
+                nodes.remove(node_id);
+            }
             return None;
         };
         if active.is_empty() || !active.iter().all(|layer| entry.layers.contains(layer)) {
-            nm_err!(
-                "[alert] network {}: forced restore of {} refused: backup {} holds layers {:?}, its planned active layers are {:?}; normal handling",
-                network_id,
-                node_id,
-                seq,
-                entry.layers,
-                active
-            );
+            if self.forced_refusals.insert((
+                network_id.to_owned(),
+                node_id.to_owned(),
+                active.to_vec(),
+            )) {
+                nm_err!(
+                    "[alert] network {}: forced restore of {} not applied: backup {} holds layers {:?}, its planned active layers are {:?}; handled normally, the directive stays pending",
+                    network_id,
+                    node_id,
+                    pending.seq,
+                    entry.layers,
+                    active
+                );
+            }
             return None;
         }
+        Some(entry)
+    }
+
+    /// A forced load of `node_id` was issued (or is still queued).
+    pub fn note_forced_issued(
+        &mut self,
+        network_id: &str,
+        node_id: &str,
+        seq: u64,
+        fingerprint: u64,
+    ) {
+        self.forced_inflight.insert(
+            (network_id.to_owned(), node_id.to_owned()),
+            (seq, fingerprint),
+        );
+    }
+
+    /// `node_id` reports `reported` for `network_id`: if that is its forced
+    /// load, the directive is applied: recorded in the catalog (returned to
+    /// write) and never applied again.
+    pub fn confirm_forced_restore(
+        &mut self,
+        network_id: &str,
+        node_id: &str,
+        reported: u64,
+        now_ms: u64,
+    ) -> Option<CatalogWrite> {
+        let key = (network_id.to_owned(), node_id.to_owned());
+        let (seq, fingerprint) = *self.forced_inflight.get(&key)?;
+        if fingerprint != reported {
+            return None;
+        }
+        self.forced_inflight.remove(&key);
+        let pending = self
+            .force_restores
+            .get_mut(network_id)
+            .and_then(|nodes| nodes.remove(node_id))?;
+        let catalog = self.catalogs.get_mut(network_id)?;
         catalog.forced_restores.push(AppliedForcedRestore {
             node: node_id.to_owned(),
             seq,
             applied_at_ms: now_ms,
+            sha256: pending.sha256,
         });
         nm_err!(
-            "[info] network {}: forced restore of {} from backup {} (layers {:?}, step {}) applied to its active layers {:?}",
+            "[info] network {}: forced restore of {} from backup {} applied (it reports the load); recorded, never applied again",
             network_id,
             node_id,
-            seq,
-            entry.layers,
-            entry.step,
-            active
+            seq
         );
-        Some((entry, catalog.clone()))
+        self.catalog_write(network_id)
     }
 
     /// The load-source files to write, cleared from the dirty set. Write
@@ -1169,7 +1600,7 @@ impl OwnerBackupStore {
     /// An operator replaced the network's payload: earlier backups are no
     /// restore points and every node is sent the new payload, as before D7.
     /// Returns the catalog to write.
-    pub fn mark_replaced(&mut self, network_id: &str, now_ms: u64) -> BackupCatalog {
+    pub fn mark_replaced(&mut self, network_id: &str, now_ms: u64) -> Option<CatalogWrite> {
         if self.load_sources.remove(network_id).is_some() {
             self.dirty_load_sources.insert(network_id.to_owned());
         }
@@ -1178,7 +1609,7 @@ impl OwnerBackupStore {
             .entry(network_id.to_owned())
             .or_insert_with(|| BackupCatalog::new(network_id));
         catalog.replaced_at_ms = catalog.replaced_at_ms.max(now_ms);
-        catalog.clone()
+        self.catalog_write(network_id)
     }
 }
 
@@ -1465,10 +1896,9 @@ impl LoadPlanInput<'_> {
         let catalog = self.catalog?;
         let active = self.active();
         if active.is_empty()
-            || !self.reported_layers.is_empty()
-                && !active
-                    .iter()
-                    .all(|layer| self.reported_layers.contains(layer))
+            || !active
+                .iter()
+                .all(|layer| self.reported_layers.contains(layer))
         {
             return None;
         }
@@ -1482,13 +1912,8 @@ impl LoadPlanInput<'_> {
             }
         }
         let newest = newest?;
-        let hosted = if self.reported_layers.is_empty() {
-            active.clone()
-        } else {
-            let mut hosted = self.reported_layers.to_vec();
-            hosted.sort_unstable();
-            hosted
-        };
+        let mut hosted = self.reported_layers.to_vec();
+        hosted.sort_unstable();
         Some(LoadSourceRecord {
             hosted,
             redundant: Vec::new(),
@@ -1553,24 +1978,83 @@ impl LoadPlanInput<'_> {
         record.backup_seq = previous.backup_seq;
         record.issued_at_ms = previous.issued_at_ms;
         record.placement_base = Some(base);
-        // Layers it already ran keep their line; a gained layer continues
-        // from its replica, which holds that line only if it came from the
-        // layer's restore point.
+        // Layers it already ran keep their line. A layer it gains as the
+        // planned active owner while it holds a warm copy of it continues
+        // from that copy: from when the change applies (backups wait for the
+        // node to report it), its live state is the layer's truth. A copy is
+        // trusted unless it came from an empty held payload (a legacy
+        // record). A gained layer it did not hold warm keeps its line only
+        // if its replica came from the layer's restore point.
         let kept = previous.authoritative_layers();
-        record.authoritative = Some(
-            record
-                .active()
-                .into_iter()
-                .filter(|layer| {
-                    kept.contains(layer)
-                        || !previous.active().contains(layer)
-                            && self.catalog.is_some_and(|catalog| {
-                                catalog.latest_for_layer(*layer).map(|entry| entry.seq)
-                                    == previous.backup_seq
-                            })
+        let previously_active = previous.active();
+        let trusted_copy = previous.authoritative.is_some()
+            || previous.backup_seq.is_some()
+            || previous.seed != empty_payload_seed();
+        let mut promoted = Vec::new();
+        let mut replica = Vec::new();
+        let authoritative = record
+            .active()
+            .into_iter()
+            .filter(|layer| {
+                if kept.contains(layer) {
+                    return true;
+                }
+                if previously_active.contains(layer) {
+                    return false;
+                }
+                if trusted_copy && previous.hosted.contains(layer) {
+                    promoted.push(*layer);
+                    return true;
+                }
+                let latest = self
+                    .catalog
+                    .and_then(|catalog| catalog.latest_for_layer(*layer))
+                    .map(|entry| entry.seq);
+                if latest.is_some() && latest != previous.backup_seq {
+                    replica.push(*layer);
+                }
+                self.catalog.is_some() && latest == previous.backup_seq
+            })
+            .collect();
+        record.authoritative = Some(authoritative);
+        let note = (!replica.is_empty()).then(|| {
+            format!(
+                "newly owned layers {replica:?} continue from its own replica, not from their newer owner backups, and are not backed up from it (per-layer merge into a running runner is M4)"
+            )
+        });
+        let warning = match (note, warning) {
+            (Some(note), Some(warning)) => Some(format!("{warning}; {note}")),
+            (note, warning) => note.or(warning),
+        };
+        let alert = (!promoted.is_empty()).then(|| {
+            let copy = previous.backup_seq.map_or_else(
+                || "the held payload".to_owned(),
+                |seq| format!("backup {seq}"),
+            );
+            let points = promoted
+                .iter()
+                .map(|layer| {
+                    match self
+                        .catalog
+                        .and_then(|catalog| catalog.latest_for_layer(*layer))
+                    {
+                        Some(point) => format!(
+                            "layer {layer} diverges from its restore point {} ({} at step {})",
+                            point.seq, point.source_node, point.step
+                        ),
+                        None => format!("layer {layer} has no restore point"),
+                    }
                 })
-                .collect(),
-        );
+                .collect::<Vec<_>>()
+                .join("; ");
+            format!(
+                "{ALERT_PREFIX}promotes its warm copy of layers {promoted:?} (last loaded from {copy}): they are authoritative here once the change applies; {points}"
+            )
+        });
+        let warning = match (alert, warning) {
+            (Some(alert), Some(warning)) => Some(format!("{alert}; {warning}")),
+            (alert, warning) => alert.or(warning),
+        };
         LoadPlan::Issue {
             source,
             record,
@@ -1651,7 +2135,7 @@ pub fn plan_load(input: &LoadPlanInput<'_>) -> LoadPlan {
     let active = input.active();
     let mut warning = overtaken.map(|(layer, source)| {
         format!(
-            "its live state of layer {layer} is behind the backup {source} wrote since its load: restored"
+            "{ALERT_PREFIX}its live state of layer {layer} is behind the backup {source} wrote since its load: restored"
         )
     });
     if let Some(record) = record {
@@ -1687,33 +2171,12 @@ pub fn plan_load(input: &LoadPlanInput<'_>) -> LoadPlan {
         let live = record.active();
         let base = input.reported.unwrap_or(record.fingerprint);
         if healthy && !live.is_empty() {
-            let gained = active
-                .iter()
-                .copied()
-                .filter(|layer| !live.contains(layer))
-                .collect::<Vec<_>>();
-            let behind = input.catalog.map_or_else(Vec::new, |catalog| {
-                gained
-                    .iter()
-                    .copied()
-                    .filter(|layer| {
-                        catalog
-                            .latest_for_layer(*layer)
-                            .is_some_and(|latest| Some(latest.seq) != record.backup_seq)
-                    })
-                    .collect::<Vec<_>>()
-            });
-            let warning = (!behind.is_empty()).then(|| {
-                format!(
-                    "keeps its live state of layers {live:?}; newly owned layers {behind:?} continue from its own replica, not from their newer owner backups (per-layer merge into a running runner is M4)"
-                )
-            });
             let reason = if adopted.is_some() {
                 LoadReason::AdoptLiveState
             } else {
                 LoadReason::KeepLiveState
             };
-            return input.placement_only(record, base, reason, warning);
+            return input.placement_only(record, base, reason, None);
         }
         if healthy && active.is_empty() {
             // A warm copy that stays warm: its held state is kept (a copy
@@ -2382,7 +2845,7 @@ mod tests {
     }
 
     #[test]
-    fn a_forced_restore_is_taken_once_and_only_if_it_covers_the_active_layers() {
+    fn a_forced_restore_stays_pending_until_the_node_reports_it() {
         let root = std::env::temp_dir().join(format!("nm-forced-{}", fastrand::u64(..)));
         let mut catalog = catalog(vec![entry(1, &[0, 1], 1_000), entry(5, &[0], 5_000)]);
         catalog.network_id = "shared".to_owned();
@@ -2391,54 +2854,94 @@ mod tests {
         let known = BTreeSet::from(["shared".to_owned()]);
         let directives =
             ForceRestores::parse(r#"{"shared":{"native-qc02":5,"native-qc00":5}}"#).unwrap();
-        store
-            .set_force_restores(directives.clone(), &known)
-            .unwrap();
+        store.set_force_restores(directives.clone(), &known, 9);
         assert!(store.referenced_seqs("shared").contains(&5));
-        // qc00 is planned to own layer 1, which backup 5 does not hold.
+        // qc00 is planned to own layer 1, which backup 5 does not hold: it
+        // is handled normally and the directive stays pending...
         assert!(
             store
-                .take_forced_restore("shared", "native-qc00", &[1], 9)
+                .forced_restore_for("shared", "native-qc00", &[1])
                 .is_none()
         );
-        let (entry, written) = store
-            .take_forced_restore("shared", "native-qc02", &[0], 9)
-            .expect("applied");
+        assert!(store.force_restores["shared"].contains_key("native-qc00"));
+        // ...until a placement the backup covers.
+        assert_eq!(
+            store
+                .forced_restore_for("shared", "native-qc00", &[0])
+                .map(|entry| entry.seq),
+            Some(5)
+        );
+        let entry = store
+            .forced_restore_for("shared", "native-qc02", &[0])
+            .expect("forced");
         assert_eq!(entry.seq, 5);
-        assert!(written.forced_restore_applied("native-qc02", 5).is_some());
+        // Planned is not applied: only the forced load's fingerprint
+        // confirms it.
+        store.note_forced_issued("shared", "native-qc02", 5, 77);
+        assert!(
+            store
+                .confirm_forced_restore("shared", "native-qc02", 76, 10)
+                .is_none()
+        );
+        assert!(
+            store
+                .forced_restore_for("shared", "native-qc02", &[0])
+                .is_some()
+        );
+        let write = store
+            .confirm_forced_restore("shared", "native-qc02", 77, 11)
+            .expect("applied");
         // One-shot within the process...
         assert!(
             store
-                .take_forced_restore("shared", "native-qc02", &[0], 10)
+                .forced_restore_for("shared", "native-qc02", &[0])
                 .is_none()
         );
-        // ...and across a restart once recorded.
-        save_catalog(&root, &written).unwrap();
+        assert!(
+            store
+                .confirm_forced_restore("shared", "native-qc02", 77, 12)
+                .is_none()
+        );
+        write.write().unwrap();
+        let written = load_catalog(&root, "shared").unwrap().unwrap();
+        assert_eq!(
+            written
+                .forced_restore_applied("native-qc02", 5)
+                .map(|applied| applied.applied_at_ms),
+            Some(11)
+        );
+        // ...and across a restart once recorded; qc00 never reported it.
         let (mut store, _) = OwnerBackupStore::open(OwnerBackupConfig::with_root(root.clone()));
-        store.set_force_restores(directives, &known).unwrap();
+        store.set_force_restores(directives, &known, 13);
         assert!(
             store
-                .take_forced_restore("shared", "native-qc02", &[0], 11)
+                .forced_restore_for("shared", "native-qc02", &[0])
                 .is_none()
         );
-        // Unknown networks and backups fail loudly.
         assert!(
             store
-                .set_force_restores(
-                    ForceRestores::parse(r#"{"other":{"a":1}}"#).unwrap(),
-                    &known
-                )
-                .is_err()
+                .forced_restore_for("shared", "native-qc00", &[0])
+                .is_some()
         );
-        assert!(
-            store
-                .set_force_restores(
-                    ForceRestores::parse(r#"{"shared":{"a":99}}"#).unwrap(),
-                    &known
-                )
-                .is_err()
+        // Unknown networks and backups are ignored, never fatal.
+        store.set_force_restores(
+            ForceRestores::parse(r#"{"other":{"a":1},"shared":{"a":99}}"#).unwrap(),
+            &known,
+            14,
         );
-        assert!(ForceRestores::parse(r#"{"shared":{"a":"five"}}"#).is_err());
+        assert!(store.force_restores.is_empty());
+        // A bad entry is rejected (and ignored); malformed JSON fails.
+        let parsed = ForceRestores::parse(
+            r#"{"shared":{"a":"five","b":{"import":"../x","layers":[0],"source_node":"n"},
+                "c":{"import":"x","layers":[],"source_node":"n"},"d":3}}"#,
+        )
+        .unwrap();
+        assert_eq!(parsed.rejected.len(), 3);
+        assert_eq!(
+            parsed.networks["shared"].get("d"),
+            Some(&ForceRestoreTarget::Seq(3))
+        );
+        assert!(ForceRestores::parse("{\"shared\":").is_err());
         // A forced plan loads the entry whatever the node runs.
         let healthy = issued(plan_load(&input(&[0], &[], None, None, Some(&catalog), 1))).1;
         let mut plan = input(
@@ -2455,6 +2958,136 @@ mod tests {
             (seq_of(&source), reason),
             (Some(5), LoadReason::ForcedRestore)
         );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_forced_import_is_registered_once_by_digest_and_checked() {
+        let root = std::env::temp_dir().join(format!("nm-import-{}", fastrand::u64(..)));
+        std::fs::create_dir_all(root.join("imports")).unwrap();
+        let snapshot = crate::runner::Runner::new(
+            crate::config::LIFParams::default(),
+            crate::config::STDPParams::default(),
+            crate::config::NetworkConfig::default(),
+            crate::sim::NeuronModel::Aarnn,
+            crate::sim::Learning::Aarnn,
+        )
+        .export_network_json()
+        .unwrap();
+        let source = root.join("imports/l0-qc02.snapshot.json");
+        std::fs::write(&source, &snapshot).unwrap();
+        let sha256 = digest_file(&source).unwrap().1;
+        let known = BTreeSet::from(["shared".to_owned()]);
+        let directive = |file: &str, sha256: Option<&str>| {
+            let sha256 = sha256.map_or(String::new(), |sha256| {
+                format!(r#","sha256":"{}""#, sha256.to_ascii_uppercase())
+            });
+            ForceRestores::parse(&format!(
+                r#"{{"shared":{{"native-qc02":{{"import":"{file}","layers":[0],"source_node":"native-qc02"{sha256}}}}}}}"#
+            ))
+            .unwrap()
+        };
+        let entries = |store: &OwnerBackupStore| {
+            store
+                .catalogs
+                .get("shared")
+                .map_or(0, |catalog| catalog.entries.len())
+        };
+        let leftovers = || {
+            std::fs::read_dir(network_dir(&root, "shared"))
+                .map(|dir| {
+                    dir.filter_map(Result::ok)
+                        .filter(|file| file.file_name().to_string_lossy().ends_with(".partial"))
+                        .count()
+                })
+                .unwrap_or(0)
+        };
+        let (mut store, _) = OwnerBackupStore::open(OwnerBackupConfig::with_root(root.clone()));
+        // A digest mismatch or a missing file: [alert], skipped, running.
+        store.set_force_restores(
+            directive("imports/l0-qc02.snapshot.json", Some(&"0".repeat(64))),
+            &known,
+            1,
+        );
+        store.set_force_restores(directive("imports/gone.snapshot.json", None), &known, 1);
+        assert!(store.force_restores.is_empty());
+        assert_eq!((entries(&store), leftovers()), (0, 0));
+        // A matching import is a backup of the given layers only, pending.
+        store.set_force_restores(
+            directive("imports/l0-qc02.snapshot.json", Some(&sha256)),
+            &known,
+            2,
+        );
+        let pending = store.force_restores["shared"]["native-qc02"].clone();
+        assert_eq!(pending.sha256.as_deref(), Some(sha256.as_str()));
+        let entry = store.catalogs["shared"].entry(pending.seq).unwrap().clone();
+        assert_eq!(
+            (entry.layers.as_slice(), entry.source_node.as_str()),
+            (&[0][..], "native-qc02")
+        );
+        assert_eq!(entry.sha256, sha256);
+        verify_entry(&root, "shared", &entry).unwrap();
+        // Never pruned before it is applied; the operator's file is kept.
+        assert!(store.referenced_seqs("shared").contains(&pending.seq));
+        assert!(source.is_file());
+        assert_eq!(leftovers(), 0);
+        // A restart reuses the entry, with or without the digest given.
+        for sha256 in [None, Some(sha256.as_str())] {
+            let (mut store, _) = OwnerBackupStore::open(OwnerBackupConfig::with_root(root.clone()));
+            store.set_force_restores(
+                directive("imports/l0-qc02.snapshot.json", sha256),
+                &known,
+                3,
+            );
+            assert_eq!(store.force_restores["shared"]["native-qc02"], pending);
+            assert_eq!((entries(&store), leftovers()), (1, 0));
+        }
+        // Applied once the node reports it; never again after a restart.
+        store.note_forced_issued("shared", "native-qc02", pending.seq, 5);
+        store
+            .confirm_forced_restore("shared", "native-qc02", 5, 4)
+            .expect("applied")
+            .write()
+            .unwrap();
+        for sha256 in [None, Some(sha256.as_str())] {
+            let (mut store, _) = OwnerBackupStore::open(OwnerBackupConfig::with_root(root.clone()));
+            store.set_force_restores(
+                directive("imports/l0-qc02.snapshot.json", sha256),
+                &known,
+                6,
+            );
+            assert!(store.force_restores.is_empty());
+            assert_eq!((entries(&store), leftovers()), (1, 0));
+        }
+        let applied = load_catalog(&root, "shared").unwrap().unwrap();
+        assert_eq!(
+            applied
+                .forced_import_applied("native-qc02", &sha256)
+                .map(|applied| applied.seq),
+            Some(pending.seq)
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn an_older_catalog_write_never_replaces_a_newer_one() {
+        let root = std::env::temp_dir().join(format!("nm-catalog-gen-{}", fastrand::u64(..)));
+        let mut catalog = catalog(vec![entry(1, &[0], 1_000)]);
+        catalog.network_id = "shared".to_owned();
+        save_catalog(&root, &catalog).unwrap();
+        let (mut store, _) = OwnerBackupStore::open(OwnerBackupConfig::with_root(root.clone()));
+        let older = store.catalog_write("shared").unwrap();
+        store
+            .catalogs
+            .get_mut("shared")
+            .unwrap()
+            .record(entry(2, &[0], 2_000));
+        let newer = store.catalog_write("shared").unwrap();
+        // The newer write finishes first; the older one is skipped.
+        newer.write().unwrap();
+        older.write().unwrap();
+        let written = load_catalog(&root, "shared").unwrap().unwrap();
+        assert!(written.entry(2).is_some());
         let _ = std::fs::remove_dir_all(root);
     }
 
@@ -2618,6 +3251,75 @@ mod tests {
         assert!(legacy.authoritative_layers().is_empty());
     }
 
+    // Fix 1: a layer a running node gains as its planned active owner, from
+    // a warm copy it holds, continues from that copy: authoritative once the
+    // change applies, with one alert naming the restore point it leaves.
+    #[test]
+    fn a_warm_copy_promoted_placement_only_is_authoritative_and_alerted() {
+        let catalog = two_owner_catalog();
+        // node-3 owns [0, 1] (restored from backup 3) and holds 2 warm.
+        let (_, owner, ..) = issued(plan_load(&input(
+            &[0, 1, 2],
+            &[2],
+            None,
+            None,
+            Some(&catalog),
+            1,
+        )));
+        assert_eq!(owner.authoritative_layers(), vec![0, 1]);
+        // Layer 2's owner failed: node-3 owns it now.
+        let (source, promoted, reason, warning) = issued(plan_load(&input(
+            &[0, 1, 2],
+            &[],
+            Some(&owner),
+            Some(owner.fingerprint),
+            Some(&catalog),
+            2,
+        )));
+        assert_eq!(
+            (source, reason),
+            (PlannedSource::PlacementOnly, LoadReason::KeepLiveState)
+        );
+        assert_eq!(promoted.authoritative_layers(), vec![0, 1, 2]);
+        let warning = warning.expect("alerted");
+        assert!(warning.starts_with(ALERT_PREFIX), "{warning}");
+        assert!(
+            warning.contains("promotes its warm copy of layers [2] (last loaded from backup 3)"),
+            "{warning}"
+        );
+        assert!(
+            warning.contains("layer 2 diverges from its restore point 4 (node-4 at step 400)"),
+            "{warning}"
+        );
+        // The E guard stays for a copy an empty held payload made (legacy).
+        let mut legacy = owner.clone();
+        legacy.authoritative = None;
+        legacy.backup_seq = None;
+        legacy.seed = empty_payload_seed();
+        let (_, from_legacy, ..) = issued(plan_load(&input(
+            &[0, 1, 2],
+            &[],
+            Some(&legacy),
+            Some(legacy.fingerprint),
+            Some(&catalog),
+            2,
+        )));
+        assert!(from_legacy.authoritative_layers().is_empty());
+        // A pure warm copy made the owner has no live layer to continue: it
+        // is restored from the restore point, not promoted.
+        let (_, warm, ..) = issued(plan_load(&input(&[2], &[2], None, None, Some(&catalog), 1)));
+        let (source, restored, reason, _) = issued(plan_load(&input(
+            &[2],
+            &[],
+            Some(&warm),
+            Some(warm.fingerprint),
+            Some(&catalog),
+            2,
+        )));
+        assert_eq!((seq_of(&source), reason), (Some(4), LoadReason::Restore));
+        assert_eq!(restored.authoritative_layers(), vec![2]);
+    }
+
     #[test]
     fn an_empty_held_payload_is_never_sent_as_a_restore() {
         let mut plan = input(&[0], &[], None, None, None, 1_000);
@@ -2633,36 +3335,47 @@ mod tests {
 
     #[test]
     fn desired_depth_never_comes_from_a_backups_runtime_depth() {
-        let unread = || -> Option<u32> { panic!("the configured file is not read") };
-        // Operator pins win, the spec's over the environment's.
+        use ConfiguredDepth::{Config, RuntimeState};
+        let resolve = |spec, env, configured: Option<ConfiguredDepth>, recorded| {
+            let got = resolve_desired_aarnn_depth(spec, env, || configured, recorded, 1);
+            (got.depth, got.record, got.alert)
+        };
+        // The spec's pin wins and is recorded.
         assert_eq!(
-            resolve_desired_aarnn_depth(Some(6), Some(4), true, Some(3), unread, 0).0,
-            6
+            resolve(Some(6), Some(4), Some(Config(5)), Some(3)),
+            (6, true, false)
+        );
+        // The environment's applies to every network and is never recorded
+        // (the configured file is not even read).
+        let env = resolve_desired_aarnn_depth(
+            None,
+            Some(6),
+            || panic!("the configured file is not read"),
+            Some(3),
+            0,
         );
         assert_eq!(
-            resolve_desired_aarnn_depth(None, Some(6), true, Some(3), unread, 0),
-            (6, DESIRED_DEPTH_ENV)
+            (env.depth, env.source, env.record, env.alert),
+            (6, DESIRED_DEPTH_ENV, false, false)
         );
-        // Without a backup in its place the configured file is what loads.
+        // A readable configuration beats desired.json, and is recorded.
         assert_eq!(
-            resolve_desired_aarnn_depth(None, None, false, Some(3), unread, 6).0,
-            6
+            resolve(None, None, Some(Config(5)), Some(3)),
+            (5, true, false)
         );
-        // A held backup ran at depth 0 or 1: the recorded configured depth
-        // is kept, else the configured file is read for it.
+        // desired.json when the configured file is gone or a snapshot.
+        assert_eq!(resolve(None, None, None, Some(3)), (3, false, false));
         assert_eq!(
-            resolve_desired_aarnn_depth(None, None, true, Some(6), unread, 0).0,
-            6
+            resolve(None, None, Some(RuntimeState(0)), Some(3)),
+            (3, false, false)
         );
+        // Only when no operator depth is known is a runtime depth used,
+        // with an [alert].
         assert_eq!(
-            resolve_desired_aarnn_depth(None, None, true, None, || Some(6), 1),
-            (6, "configured file")
+            resolve(None, None, Some(RuntimeState(0)), None),
+            (0, false, true)
         );
-        // Only when nothing else is known is the runtime depth used (the
-        // caller alerts).
-        let (depth, source) = resolve_desired_aarnn_depth(None, None, true, None, || None, 1);
-        assert_eq!(depth, 1);
-        assert!(source.starts_with("owner backup"));
+        assert_eq!(resolve(None, None, None, None), (1, false, true));
     }
 
     #[test]

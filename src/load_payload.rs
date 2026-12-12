@@ -164,11 +164,13 @@ pub async fn send_frame(
 /// Forwards `frames` to the worker, asking `wanted` before each one: a
 /// superseded payload stops mid-flight instead of finishing a transfer the
 /// worker would discard, and a worker that stops taking frames frees the
-/// stream after `send_timeout`.
+/// stream after `send_timeout`. `sent` is told the bytes of each frame the
+/// worker took.
 pub async fn forward_frames<S>(
     mut frames: S,
     sender: &tokio::sync::mpsc::Sender<Result<LoadPayloadChunk, Status>>,
     mut wanted: impl FnMut() -> bool,
+    mut sent: impl FnMut(u64),
     send_timeout: Duration,
 ) -> StreamEnd
 where
@@ -186,6 +188,7 @@ where
         if !send_frame(sender, frame, send_timeout).await {
             return StreamEnd::ReceiverGone;
         }
+        sent(bytes);
         sent_bytes += bytes;
         if last {
             return StreamEnd::Complete;
@@ -408,6 +411,7 @@ mod tests {
                 asked += 1;
                 asked <= 2
             },
+            |_| {},
             LOAD_PAYLOAD_SEND_TIMEOUT,
         )
         .await;
@@ -426,8 +430,17 @@ mod tests {
 
         // Wanted throughout: every frame goes out.
         let (sender, mut receiver) = tokio::sync::mpsc::channel(8);
-        let end = forward_frames(frames(), &sender, || true, LOAD_PAYLOAD_SEND_TIMEOUT).await;
+        let mut taken = Vec::new();
+        let end = forward_frames(
+            frames(),
+            &sender,
+            || true,
+            |bytes| taken.push(bytes),
+            LOAD_PAYLOAD_SEND_TIMEOUT,
+        )
+        .await;
         assert_eq!(end, StreamEnd::Complete);
+        assert_eq!(taken, vec![LOAD_PAYLOAD_CHUNK_BYTES as u64; 4]);
         drop(sender);
         let mut received = 0;
         while receiver.recv().await.is_some() {
@@ -437,7 +450,14 @@ mod tests {
 
         // A worker that takes no frame frees the stream.
         let (sender, receiver) = tokio::sync::mpsc::channel(1);
-        let end = forward_frames(frames(), &sender, || true, Duration::from_millis(20)).await;
+        let end = forward_frames(
+            frames(),
+            &sender,
+            || true,
+            |_| {},
+            Duration::from_millis(20),
+        )
+        .await;
         assert_eq!(end, StreamEnd::ReceiverGone);
         drop(receiver);
 
@@ -449,6 +469,7 @@ mod tests {
             stream_of(partial),
             &sender,
             || true,
+            |_| {},
             LOAD_PAYLOAD_SEND_TIMEOUT,
         )
         .await;

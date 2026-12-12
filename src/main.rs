@@ -1628,19 +1628,24 @@ fn owner_backup_restore_path(network_id: &str) -> Option<String> {
         .map(|path| path.to_string_lossy().into_owned())
 }
 
-/// The configured depth of a startup network file: a snapshot's or a bare
-/// configuration's `aarnn_layer_depth`, streamed without loading weights.
-fn configured_file_aarnn_depth(path: &str) -> Option<u32> {
+/// The depth a startup network file names: a bare configuration's
+/// `aarnn_layer_depth` (the operator's), or a snapshot's (runtime state: the
+/// depth its depth controller ran at), streamed without loading weights.
+/// `None` when the file is gone or unreadable.
+fn configured_file_aarnn_depth(path: &str) -> Option<crate::central_backup::ConfiguredDepth> {
+    use crate::central_backup::ConfiguredDepth;
     let path = std::path::Path::new(path);
     if let Ok(metadata) = crate::runner::decode_snapshot_metadata_from_path(path) {
-        return Some(metadata.net.aarnn_layer_depth as u32);
+        return Some(ConfiguredDepth::RuntimeState(
+            metadata.net.aarnn_layer_depth as u32,
+        ));
     }
     let small = std::fs::metadata(path).is_ok_and(|meta| meta.len() <= 64 * 1024 * 1024);
     small
         .then(|| std::fs::read(path).ok())
         .flatten()
         .and_then(|bytes| serde_json::from_slice::<NetworkConfig>(&bytes).ok())
-        .map(|cfg| cfg.aarnn_layer_depth as u32)
+        .map(|cfg| ConfiguredDepth::Config(cfg.aarnn_layer_depth as u32))
 }
 
 /// Desired AARNN depth of a startup network (precedence in
@@ -1662,19 +1667,21 @@ fn startup_desired_aarnn_depth(
     let recorded = backups
         .as_ref()
         .and_then(|config| crate::central_backup::load_desired(&config.root, network_id));
-    let (depth, source) = crate::central_backup::resolve_desired_aarnn_depth(
+    let resolved = crate::central_backup::resolve_desired_aarnn_depth(
         spec_pin,
         env_pin,
-        restored_from_backup,
+        || match configured_path {
+            Some(path) => configured_file_aarnn_depth(path),
+            None => Some(crate::central_backup::ConfiguredDepth::Config(
+                fallback_cfg.aarnn_layer_depth as u32,
+            )),
+        },
         recorded
             .as_ref()
             .map(|recorded| recorded.desired_aarnn_depth),
-        || match configured_path {
-            Some(path) => configured_file_aarnn_depth(path),
-            None => Some(fallback_cfg.aarnn_layer_depth as u32),
-        },
         loaded_depth,
     );
+    let (depth, source) = (resolved.depth, resolved.source);
     if restored_from_backup && depth != loaded_depth {
         nm_err!(
             "[startup] network {}: desired AARNN depth {} from the {} (the held owner backup ran at depth {})",
@@ -1691,13 +1698,18 @@ fn startup_desired_aarnn_depth(
             source
         );
     }
-    if source.starts_with("owner backup") {
+    if resolved.alert {
         nm_err!(
-            "[alert] network {}: the configured AARNN depth is unknown; using the backup's runtime depth {} (pin it with the spec's desired_aarnn_depth or {})",
+            "[alert] network {}: the configured AARNN depth is unknown; using the {} {} (pin it with the spec's desired_aarnn_depth or {})",
             network_id,
+            source,
             depth,
             crate::central_backup::DESIRED_DEPTH_ENV
         );
+    }
+    // Only an operator's depth is recorded: the spec's or a configuration's
+    // (never the environment pin's, nor a runtime depth).
+    if !resolved.record {
         return depth;
     }
     if let Some(config) = backups {
@@ -3944,7 +3956,9 @@ fn main() -> anyhow::Result<()> {
                     .map(|v| !(v == "0" || v.eq_ignore_ascii_case("false")))
                     .unwrap_or(true);
                 let distribute_startup_snapshot = distribute_startup_snapshot_setting();
-                let layer_pins = crate::distributed::LayerPins::from_env()
+                // Malformed JSON stops the start; a bad entry is ignored
+                // with an [alert].
+                let mut layer_pins = crate::distributed::LayerPins::from_env()
                     .map_err(|error| anyhow::anyhow!(error))?;
                 let force_restores = crate::central_backup::ForceRestores::from_env()
                     .map_err(|error| anyhow::anyhow!(error))?;
@@ -4016,34 +4030,39 @@ fn main() -> anyhow::Result<()> {
                                 }
                             }
                         }
-                        // Pins name networks this orchestrator runs: its
-                        // startup networks and those it holds backups of.
-                        let mut known = state
+                        // Pins and forced restores name networks this
+                        // orchestrator runs: its startup networks, and those
+                        // it holds backups of (registered when a worker
+                        // reports them). Bad entries are ignored with an
+                        // [alert]; they never stop the orchestrator.
+                        let configured = state
                             .network_registry
                             .iter()
                             .map(|(network_id, status)| (network_id.clone(), status.num_layers))
                             .collect::<std::collections::BTreeMap<_, _>>();
-                        if let Some(store) = state.owner_backups.as_ref() {
-                            for (network_id, catalog) in &store.catalogs {
-                                let layers = catalog
-                                    .entries
-                                    .iter()
-                                    .flat_map(|entry| entry.layers.iter().copied())
-                                    .max()
-                                    .map_or(1, |layer| layer + 1);
-                                known.entry(network_id.clone()).or_insert(layers);
-                            }
-                        }
-                        layer_pins
-                            .validate(&known)
-                            .map_err(|error| anyhow::anyhow!(error))?;
+                        let backed_up = state
+                            .owner_backups
+                            .as_ref()
+                            .map(|store| {
+                                store
+                                    .catalogs
+                                    .keys()
+                                    .cloned()
+                                    .collect::<std::collections::BTreeSet<_>>()
+                            })
+                            .unwrap_or_default();
+                        layer_pins.validate(&configured, &backed_up);
                         match state.owner_backups.as_mut() {
-                            Some(store) => store
-                                .set_force_restores(force_restores, &known.keys().cloned().collect())
-                                .map_err(|error| anyhow::anyhow!(error))?,
+                            Some(store) => store.set_force_restores(
+                                force_restores,
+                                &configured.keys().cloned().collect(),
+                                std::time::SystemTime::now()
+                                    .duration_since(std::time::UNIX_EPOCH)
+                                    .map_or(0, |elapsed| elapsed.as_millis() as u64),
+                            ),
                             None if !force_restores.networks.is_empty() => {
-                                anyhow::bail!(
-                                    "{} needs the owner backups (NM_OWNER_BACKUP_DIR)",
+                                nm_err!(
+                                    "[alert] {} needs the owner backups (NM_OWNER_BACKUP_DIR); ignored",
                                     crate::central_backup::FORCE_RESTORE_ENV
                                 );
                             }
