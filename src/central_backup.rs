@@ -449,6 +449,14 @@ pub struct LoadSourceRecord {
     /// live state it changes, which the node reports until it applies it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub placement_base: Option<u64>,
+    /// Active layers whose live state on the node continues their
+    /// authoritative line: restored from their restore point (or from the
+    /// held payload when they had none), forced by an operator, adopted from
+    /// the node the restore point came from, or kept through placement-only
+    /// changes. Only these are backed up from the node. `None` for records
+    /// written before 12 Dec 2026 (see [`LoadSourceRecord::authoritative_layers`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub authoritative: Option<Vec<u32>>,
 }
 
 impl LoadSourceRecord {
@@ -1306,6 +1314,9 @@ pub enum LoadReason {
     /// An operator forced this backup onto the node
     /// (`NM_OWNER_BACKUP_FORCE_RESTORE`), whatever it runs.
     ForcedRestore,
+    /// A node without a record that the catalog names as the source of its
+    /// layers' restore points keeps what it runs (placement-only).
+    AdoptLiveState,
 }
 
 /// What the scheduler does for one node's assignment of a network.
@@ -1361,6 +1372,9 @@ pub struct LoadPlanInput<'a> {
     /// An operator's forced restore of this node, already checked to hold
     /// every planned active layer: loaded whatever the node runs.
     pub forced: Option<&'a BackupEntry>,
+    /// The node, and the layers it reports hosting (empty: unknown).
+    pub node_id: &'a str,
+    pub reported_layers: &'a [u32],
     pub catalog: Option<&'a BackupCatalog>,
     /// A warm copy may be refreshed now (interval and per-network slot
     /// checked by the caller).
@@ -1407,6 +1421,31 @@ impl LoadPlanInput<'_> {
             backup_seq,
             issued_at_ms: self.now_ms,
             placement_base: None,
+            authoritative: None,
+        };
+        let active = record.active();
+        let authoritative = match (&source, reason) {
+            (_, LoadReason::CopyRefresh) | (PlannedSource::PlacementOnly, _) => Vec::new(),
+            (PlannedSource::Backup(_), LoadReason::ForcedRestore) => active,
+            (PlannedSource::Backup(entry), _) => active
+                .into_iter()
+                .filter(|layer| {
+                    self.catalog
+                        .is_none_or(|catalog| catalog.is_restore_point(entry, *layer))
+                })
+                .collect(),
+            // The held payload is the source of layers without a backup.
+            (PlannedSource::Held, _) => active
+                .into_iter()
+                .filter(|layer| {
+                    self.catalog
+                        .is_none_or(|catalog| catalog.latest_for_layer(*layer).is_none())
+                })
+                .collect(),
+        };
+        let record = LoadSourceRecord {
+            authoritative: Some(authoritative),
+            ..record
         };
         LoadPlan::Issue {
             source,
@@ -1416,12 +1455,63 @@ impl LoadPlanInput<'_> {
         }
     }
 
+    /// The record of a node without one that runs the restore points of its
+    /// planned active layers: the catalog names it as their source, it
+    /// reports a load, and hosts them. Its placement is not known (it is
+    /// corrected by a placement-only load); its state is the restore point's
+    /// age or newer.
+    fn adopted(&self) -> Option<LoadSourceRecord> {
+        let reported = self.reported.filter(|fingerprint| *fingerprint != 0)?;
+        let catalog = self.catalog?;
+        let active = self.active();
+        if active.is_empty()
+            || !self.reported_layers.is_empty()
+                && !active
+                    .iter()
+                    .all(|layer| self.reported_layers.contains(layer))
+        {
+            return None;
+        }
+        let mut newest: Option<&BackupEntry> = None;
+        for layer in &active {
+            let entry = catalog
+                .latest_for_layer(*layer)
+                .filter(|entry| entry.source_node == self.node_id)?;
+            if newest.is_none_or(|current| entry.seq > current.seq) {
+                newest = Some(entry);
+            }
+        }
+        let newest = newest?;
+        let hosted = if self.reported_layers.is_empty() {
+            active.clone()
+        } else {
+            let mut hosted = self.reported_layers.to_vec();
+            hosted.sort_unstable();
+            hosted
+        };
+        Some(LoadSourceRecord {
+            hosted,
+            redundant: Vec::new(),
+            // Unknown: never describes a plan, so the placement is corrected.
+            desired_aarnn_depth: u32::MAX,
+            neuron_model: String::new(),
+            learning_rule: String::new(),
+            seed: 0,
+            fingerprint: reported,
+            backup_seq: Some(newest.seq),
+            issued_at_ms: newest.written_at_ms,
+            placement_base: None,
+            authoritative: Some(active),
+        })
+    }
+
     /// A placement-only load of a node that runs `previous` (or its base):
     /// the record keeps where the live state came from and when.
     fn placement_only(
         &self,
         previous: &LoadSourceRecord,
         base: u64,
+        reason: LoadReason,
         warning: Option<String>,
     ) -> LoadPlan {
         let LoadPlan::Issue {
@@ -1429,17 +1519,31 @@ impl LoadPlanInput<'_> {
             mut record,
             reason,
             warning,
-        } = self.record_for(
-            PlannedSource::PlacementOnly,
-            LoadReason::KeepLiveState,
-            warning,
-        )
+        } = self.record_for(PlannedSource::PlacementOnly, reason, warning)
         else {
             unreachable!("record_for always issues");
         };
         record.backup_seq = previous.backup_seq;
         record.issued_at_ms = previous.issued_at_ms;
         record.placement_base = Some(base);
+        // Layers it already ran keep their line; a gained layer continues
+        // from its replica, which holds that line only if it came from the
+        // layer's restore point.
+        let kept = previous.authoritative_layers();
+        record.authoritative = Some(
+            record
+                .active()
+                .into_iter()
+                .filter(|layer| {
+                    kept.contains(layer)
+                        || !previous.active().contains(layer)
+                            && self.catalog.is_some_and(|catalog| {
+                                catalog.latest_for_layer(*layer).map(|entry| entry.seq)
+                                    == previous.backup_seq
+                            })
+                })
+                .collect(),
+        );
         LoadPlan::Issue {
             source,
             record,
@@ -1457,6 +1561,22 @@ impl LoadSourceRecord {
             .copied()
             .filter(|layer| !self.redundant.contains(layer))
             .collect()
+    }
+
+    /// Active layers the node may be backed up for (see `authoritative`).
+    /// A record from before 12 Dec 2026 is trusted for its active layers if
+    /// it carried a payload; an empty "held payload" restore made whatever
+    /// copy the worker held the owner, so it is not.
+    pub fn authoritative_layers(&self) -> Vec<u32> {
+        let active = self.active();
+        match &self.authoritative {
+            Some(layers) => active
+                .into_iter()
+                .filter(|layer| layers.contains(layer))
+                .collect(),
+            None if self.backup_seq.is_some() || self.seed != empty_payload_seed() => active,
+            None => Vec::new(),
+        }
     }
 }
 
@@ -1477,7 +1597,8 @@ pub fn plan_load(input: &LoadPlanInput<'_>) -> LoadPlan {
             None,
         );
     }
-    let record = input.record.filter(|record| {
+    let adopted = input.record.is_none().then(|| input.adopted()).flatten();
+    let record = input.record.or(adopted.as_ref()).filter(|record| {
         !input
             .catalog
             .is_some_and(|catalog| catalog.superseded(record.issued_at_ms))
@@ -1554,12 +1675,17 @@ pub fn plan_load(input: &LoadPlanInput<'_>) -> LoadPlan {
                     "keeps its live state of layers {live:?}; newly owned layers {behind:?} continue from its own replica, not from their newer owner backups (per-layer merge into a running runner is M4)"
                 )
             });
-            return input.placement_only(record, base, warning);
+            let reason = if adopted.is_some() {
+                LoadReason::AdoptLiveState
+            } else {
+                LoadReason::KeepLiveState
+            };
+            return input.placement_only(record, base, reason, warning);
         }
         if healthy && active.is_empty() {
             // A warm copy that stays warm: its held state is kept (a copy
             // refresh replaces it when one is due).
-            return input.placement_only(record, base, None);
+            return input.placement_only(record, base, LoadReason::KeepLiveState, None);
         }
     }
     let load_layers = if active.is_empty() {
@@ -1753,6 +1879,7 @@ mod tests {
                 backup_seq: Some(1),
                 issued_at_ms: 3,
                 placement_base: None,
+                authoritative: None,
             },
         );
         save_load_sources(&root, "shared brain/1", &records).unwrap();
@@ -1787,6 +1914,8 @@ mod tests {
             held_seed: &held_seed,
             held_empty: false,
             forced: None,
+            node_id: "node-3",
+            reported_layers: &[],
             catalog,
             copy_refresh_after: Some(std::time::Duration::from_secs(1800)),
             copy_refresh_slot_free: true,
@@ -2311,6 +2440,88 @@ mod tests {
             "layer 3 has no backup: it joins the node with most layers (tie: smallest id)"
         );
         assert!(BackupCatalog::new("x").seed_placement(3).is_empty());
+    }
+
+    #[test]
+    fn the_catalog_source_keeps_its_live_state_without_a_record() {
+        // two_owner_catalog: entries 3 ([0, 1], node-3) and 4 ([2], node-4).
+        let catalog = two_owner_catalog();
+        let mut plan = input(&[0, 1, 2], &[2], None, Some(77), Some(&catalog), 9_000);
+        plan.reported_layers = &[0, 1, 2];
+        let (source, record, reason, _) = issued(plan_load(&plan));
+        assert_eq!(
+            (source, reason),
+            (PlannedSource::PlacementOnly, LoadReason::AdoptLiveState)
+        );
+        assert_eq!(record.placement_base, Some(77));
+        assert_eq!(record.backup_seq, Some(3));
+        assert_eq!(record.authoritative_layers(), vec![0, 1]);
+        // Not the source of every active layer, no load reported, or not
+        // hosting them: restored as before.
+        for (hosted, redundant, reported, layers) in [
+            (&[0u32, 1, 2][..], &[][..], Some(77), &[0u32, 1, 2][..]),
+            (&[0, 1], &[], Some(0), &[0, 1]),
+            (&[0, 1], &[], Some(77), &[2]),
+        ] {
+            let mut plan = input(hosted, redundant, None, reported, Some(&catalog), 9_000);
+            plan.reported_layers = layers;
+            let (_, _, reason, _) = issued(plan_load(&plan));
+            assert_eq!(reason, LoadReason::Restore);
+        }
+    }
+
+    #[test]
+    fn only_layers_with_an_authoritative_line_are_backed_up() {
+        let catalog = two_owner_catalog();
+        // Restored from the restore point of [0, 1]: both are authoritative.
+        let (_, restored, ..) = issued(plan_load(&input(
+            &[0, 1],
+            &[],
+            None,
+            None,
+            Some(&catalog),
+            1,
+        )));
+        assert_eq!(restored.authoritative_layers(), vec![0, 1]);
+        // A partial restore: layer 2 comes from a replica.
+        let (_, partial, ..) = issued(plan_load(&input(
+            &[0, 1, 2],
+            &[],
+            None,
+            None,
+            Some(&catalog),
+            1,
+        )));
+        assert_eq!(partial.authoritative_layers(), vec![0, 1]);
+        // Kept through a placement-only change; gained layer 2's restore
+        // point is another entry, so it is not authoritative here.
+        let (_, moved, ..) = issued(plan_load(&input(
+            &[0, 1, 2],
+            &[],
+            Some(&restored),
+            Some(restored.fingerprint),
+            Some(&catalog),
+            2,
+        )));
+        assert_eq!(moved.authoritative_layers(), vec![0, 1]);
+        // A warm copy refresh is never authoritative.
+        let (_, warm, ..) = issued(plan_load(&input(
+            &[0, 1],
+            &[0, 1],
+            None,
+            None,
+            Some(&catalog),
+            1,
+        )));
+        assert!(warm.authoritative_layers().is_empty());
+        // Legacy records: trusted if they carried a payload, not if they
+        // were an empty held payload.
+        let mut legacy = restored.clone();
+        legacy.authoritative = None;
+        assert_eq!(legacy.authoritative_layers(), vec![0, 1]);
+        legacy.backup_seq = None;
+        legacy.seed = empty_payload_seed();
+        assert!(legacy.authoritative_layers().is_empty());
     }
 
     #[test]

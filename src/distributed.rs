@@ -886,10 +886,22 @@ fn plan_backed_node_load(
     redundant: &[u32],
     status: &proto::NetworkStatus,
     held: &HeldNetworkPayload,
-    reported: Option<u64>,
+    reported: Option<&NetworkResources>,
     queued: Option<u64>,
     copy_refresh_slot_free: &mut bool,
 ) -> (u64, Option<PendingCommand>) {
+    let reported_layers = reported
+        .map(|metrics| {
+            let mut layers = metrics
+                .layer_neuron_counts
+                .keys()
+                .copied()
+                .collect::<Vec<_>>();
+            layers.sort_unstable();
+            layers
+        })
+        .unwrap_or_default();
+    let reported = reported.map(|metrics| metrics.load_fingerprint);
     use crate::central_backup::{LoadPlan, LoadPlanInput, LoadReason, PlannedSource};
     let held_seed = || held.load_command_seed();
     let active = hosted
@@ -918,6 +930,8 @@ fn plan_backed_node_load(
         held_seed: &held_seed,
         held_empty: held.payload().is_empty(),
         forced: forced.as_ref(),
+        node_id,
+        reported_layers: &reported_layers,
         catalog: store.restore_catalog(network_id),
         copy_refresh_after: store.config.copy_refresh,
         copy_refresh_slot_free: *copy_refresh_slot_free,
@@ -996,6 +1010,7 @@ fn plan_backed_node_load(
             LoadReason::KeepLiveState => "placement change, live state kept",
             LoadReason::CopyRefresh => "warm copy refresh",
             LoadReason::ForcedRestore => "operator forced restore, live state replaced",
+            LoadReason::AdoptLiveState => "catalog source adopted, live state kept",
         }
     );
     if let Some(warning) = warning {
@@ -6233,6 +6248,8 @@ fn owner_backup_timeout() -> Duration {
 /// When each network's owners are next backed up.
 #[derive(Debug, Default)]
 struct OwnerBackupSchedule {
+    /// (network, owner, layers) already alerted as not backed up (E).
+    provenance_logged: HashSet<(String, String, Vec<u32>)>,
     /// (network, owner node) -> when its next backup is due.
     due: HashMap<(String, String), std::time::Instant>,
     /// Last wall time (ms) each network was seen playing.
@@ -10121,19 +10138,44 @@ impl DistributedNode {
                 // (re)loading or changing placement is skipped until it
                 // reports that load, so a backup never comes from a stale
                 // copy and never becomes a restore point by mistake.
-                let runs_issued_load =
-                    store.record(network_id, &owner).is_some_and(|record| {
-                        let active = record.active();
-                        layers.iter().all(|layer| active.contains(layer))
-                            && state
-                                .network_runtime_metrics
-                                .get(network_id)
-                                .and_then(|metrics| metrics.get(&owner))
-                                .map(|metrics| metrics.load_fingerprint)
-                                == Some(record.fingerprint)
-                    }) && queued_load_fingerprint(&state.pending_commands, &owner, network_id)
+                let Some(record) = store.record(network_id, &owner) else {
+                    continue;
+                };
+                let active = record.active();
+                let runs_issued_load = layers.iter().all(|layer| active.contains(layer))
+                    && state
+                        .network_runtime_metrics
+                        .get(network_id)
+                        .and_then(|metrics| metrics.get(&owner))
+                        .map(|metrics| metrics.load_fingerprint)
+                        == Some(record.fingerprint)
+                    && queued_load_fingerprint(&state.pending_commands, &owner, network_id)
                         .is_none();
                 if !runs_issued_load {
+                    continue;
+                }
+                // Only layers whose live state on the owner continues their
+                // authoritative line (E): a copy promoted by an empty
+                // payload, or a replica, never becomes a restore point.
+                let authoritative = record.authoritative_layers();
+                let (layers, excluded): (Vec<u32>, Vec<u32>) = layers
+                    .into_iter()
+                    .partition(|layer| authoritative.contains(layer));
+                if !excluded.is_empty()
+                    && schedule.provenance_logged.insert((
+                        network_id.clone(),
+                        owner.clone(),
+                        excluded.clone(),
+                    ))
+                {
+                    nm_err!(
+                        "[alert] Network {}: {} runs layers {:?} from a copy, not from their restore point: they are not backed up from it",
+                        network_id,
+                        owner,
+                        excluded
+                    );
+                }
+                if layers.is_empty() {
                     continue;
                 }
                 jobs.push(OwnerBackupJob {
@@ -13288,8 +13330,7 @@ impl DistributedNode {
                         &config_source,
                         runtime_metrics_snapshot
                             .get(net_id)
-                            .and_then(|metrics| metrics.get(&node_id))
-                            .map(|metrics| metrics.load_fingerprint),
+                            .and_then(|metrics| metrics.get(&node_id)),
                         queued_load_fingerprint(pending_commands, &node_id, net_id),
                         &mut copy_refresh_slot_free,
                     )
@@ -13470,8 +13511,7 @@ impl DistributedNode {
                             &config_source,
                             runtime_metrics_snapshot
                                 .get(net_id)
-                                .and_then(|metrics| metrics.get(&node_id))
-                                .map(|metrics| metrics.load_fingerprint),
+                                .and_then(|metrics| metrics.get(&node_id)),
                             queued_load_fingerprint(pending_commands, &node_id, net_id),
                             &mut copy_refresh_slot_free,
                         )
@@ -25471,6 +25511,7 @@ mod central_backup_tests {
             backup_seq: None,
             issued_at_ms: 1,
             placement_base: None,
+            authoritative: None,
         }
     }
 
@@ -26007,6 +26048,62 @@ mod central_backup_tests {
         let newcomer = &state.network_registry[NET].distribution["qc09"];
         assert!(newcomer.layers.is_empty() && !newcomer.backup_layers.is_empty());
         drop(state);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    // E, 12 Dec 2026: an empty "held payload" restore made a warm copy the
+    // owner, and its state became the first owner backup.
+    #[tokio::test]
+    async fn an_owner_promoted_by_an_empty_payload_is_never_backed_up() {
+        let root = temp_root("provenance");
+        let orchestrator = orchestrator_with_backups(&root).await;
+        let (_, payload) = fresh_single_neuron_snapshot(1, NeuronModel::Aarnn, Learning::Aarnn)
+            .expect("fresh snapshot");
+        register_network(
+            &orchestrator,
+            "net",
+            &payload,
+            1,
+            &["qc02"],
+            &[("qc02", &[0], &[])],
+        )
+        .await;
+        let due = |schedule: &mut OwnerBackupSchedule| {
+            for due in schedule.due.values_mut() {
+                *due = std::time::Instant::now();
+            }
+        };
+        for (legacy_seed, backed_up) in [
+            (crate::central_backup::empty_payload_seed(), false),
+            (12345, true),
+        ] {
+            {
+                let mut state = orchestrator.state.write().await;
+                let mut record = test_record(&[0], &[], 77);
+                record.seed = legacy_seed;
+                state
+                    .owner_backups
+                    .as_mut()
+                    .unwrap()
+                    .set_record("net", "qc02", record);
+                state
+                    .network_runtime_metrics
+                    .entry("net".to_owned())
+                    .or_default()
+                    .insert(
+                        "qc02".to_owned(),
+                        NetworkResources {
+                            load_fingerprint: 77,
+                            ..Default::default()
+                        },
+                    );
+            }
+            let mut schedule = OwnerBackupSchedule::default();
+            let _ = orchestrator.next_owner_backup(&mut schedule).await;
+            due(&mut schedule);
+            let job = orchestrator.next_owner_backup(&mut schedule).await;
+            assert_eq!(job.is_some(), backed_up, "seed {legacy_seed}");
+        }
         let _ = std::fs::remove_dir_all(root);
     }
 

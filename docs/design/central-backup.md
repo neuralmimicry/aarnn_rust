@@ -524,3 +524,17 @@ lost a layer's live state, and lowered the desired AARNN depth. The fixes:
   last backup). `NM_PLACEMENT_REPLAN_ON_GROWTH=1` restores the old replan.
   Nodes are taken in sorted order, so the planner's home node and every tie
   are deterministic.
+- **Adopting live state.** A node without a load record that the catalog
+  names as the source of the restore points of all its planned active
+  layers, that reports a non-zero load fingerprint and hosts those layers,
+  keeps what it runs: its record is built from the reported fingerprint and
+  it gets a placement-only load that corrects its layers and depth. A forced
+  restore wins over adoption.
+- **Backup provenance.** Each record lists its `authoritative` layers: those
+  restored from their restore point (or from the held payload when they had
+  none), forced by an operator, adopted, or kept through placement-only
+  changes (a gained layer only if its replica came from its restore point).
+  A warm copy refresh is never authoritative. Only these layers are backed up
+  from an owner; others get one `[alert]`. Records written before this
+  change are trusted for their active layers if they carried a payload, not
+  if they were an empty held payload.
