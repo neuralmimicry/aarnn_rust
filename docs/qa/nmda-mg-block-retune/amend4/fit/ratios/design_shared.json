@@ -1,0 +1,600 @@
+{
+ "family": "shared",
+ "base": "amend3/r0/shared_full.json",
+ "points": [
+  {
+   "tag": "c_shared_E0.80_I0.85_D0.75_s101",
+   "factors": {
+    "E": 0.8,
+    "I": 0.85,
+    "D": 0.75
+   },
+   "seed": 101,
+   "pattern": "uniform",
+   "ratios": "/home/pbisaacs/.cache/aarnn-nmda-retune/amend4/ratios/shared_E0.80_I0.85_D0.75.json"
+  },
+  {
+   "tag": "c_shared_E0.80_I0.85_D0.75_s102",
+   "factors": {
+    "E": 0.8,
+    "I": 0.85,
+    "D": 0.75
+   },
+   "seed": 102,
+   "pattern": "uniform",
+   "ratios": "/home/pbisaacs/.cache/aarnn-nmda-retune/amend4/ratios/shared_E0.80_I0.85_D0.75.json"
+  },
+  {
+   "tag": "c_shared_E0.80_I0.85_D1.00_s102",
+   "factors": {
+    "E": 0.8,
+    "I": 0.85,
+    "D": 1.0
+   },
+   "seed": 102,
+   "pattern": "uniform",
+   "ratios": "/home/pbisaacs/.cache/aarnn-nmda-retune/amend4/ratios/shared_E0.80_I0.85_D1.00.json"
+  },
+  {
+   "tag": "c_shared_E0.80_I0.85_D1.00_s103",
+   "factors": {
+    "E": 0.8,
+    "I": 0.85,
+    "D": 1.0
+   },
+   "seed": 103,
+   "pattern": "sparse_a",
+   "ratios": "/home/pbisaacs/.cache/aarnn-nmda-retune/amend4/ratios/shared_E0.80_I0.85_D1.00.json"
+  },
+  {
+   "tag": "c_shared_E0.80_I0.85_D1.25_s103",
+   "factors": {
+    "E": 0.8,
+    "I": 0.85,
+    "D": 1.25
+   },
+   "seed": 103,
+   "pattern": "sparse_a",
+   "ratios": "/home/pbisaacs/.cache/aarnn-nmda-retune/amend4/ratios/shared_E0.80_I0.85_D1.25.json"
+  },
+  {
+   "tag": "c_shared_E0.80_I0.85_D1.25_s101",
+   "factors": {
+    "E": 0.8,
+    "I": 0.85,
+    "D": 1.25
+   },
+   "seed": 101,
+   "pattern": "uniform",
+   "ratios": "/home/pbisaacs/.cache/aarnn-nmda-retune/amend4/ratios/shared_E0.80_I0.85_D1.25.json"
+  },
+  {
+   "tag": "c_shared_E0.80_I1.00_D0.75_s102",
+   "factors": {
+    "E": 0.8,
+    "I": 1.0,
+    "D": 0.75
+   },
+   "seed": 102,
+   "pattern": "uniform",
+   "ratios": "/home/pbisaacs/.cache/aarnn-nmda-retune/amend4/ratios/shared_E0.80_I1.00_D0.75.json"
+  },
+  {
+   "tag": "c_shared_E0.80_I1.00_D0.75_s103",
+   "factors": {
+    "E": 0.8,
+    "I": 1.0,
+    "D": 0.75
+   },
+   "seed": 103,
+   "pattern": "sparse_a",
+   "ratios": "/home/pbisaacs/.cache/aarnn-nmda-retune/amend4/ratios/shared_E0.80_I1.00_D0.75.json"
+  },
+  {
+   "tag": "c_shared_E0.80_I1.00_D1.00_s103",
+   "factors": {
+    "E": 0.8,
+    "I": 1.0,
+    "D": 1.0
+   },
+   "seed": 103,
+   "pattern": "sparse_a",
+   "ratios": "/home/pbisaacs/.cache/aarnn-nmda-retune/amend4/ratios/shared_E0.80_I1.00_D1.00.json"
+  },
+  {
+   "tag": "c_shared_E0.80_I1.00_D1.00_s101",
+   "factors": {
+    "E": 0.8,
+    "I": 1.0,
+    "D": 1.0
+   },
+   "seed": 101,
+   "pattern": "uniform",
+   "ratios": "/home/pbisaacs/.cache/aarnn-nmda-retune/amend4/ratios/shared_E0.80_I1.00_D1.00.json"
+  },
+  {
+   "tag": "c_shared_E0.80_I1.00_D1.25_s101",
+   "factors": {
+    "E": 0.8,
+    "I": 1.0,
+    "D": 1.25
+   },
+   "seed": 101,
+   "pattern": "uniform",
+   "ratios": "/home/pbisaacs/.cache/aarnn-nmda-retune/amend4/ratios/shared_E0.80_I1.00_D1.25.json"
+  },
+  {
+   "tag": "c_shared_E0.80_I1.00_D1.25_s102",
+   "factors": {
+    "E": 0.8,
+    "I": 1.0,
+    "D": 1.25
+   },
+   "seed": 102,
+   "pattern": "uniform",
+   "ratios": "/home/pbisaacs/.cache/aarnn-nmda-retune/amend4/ratios/shared_E0.80_I1.00_D1.25.json"
+  },
+  {
+   "tag": "c_shared_E0.80_I1.15_D0.75_s103",
+   "factors": {
+    "E": 0.8,
+    "I": 1.15,
+    "D": 0.75
+   },
+   "seed": 103,
+   "pattern": "sparse_a",
+   "ratios": "/home/pbisaacs/.cache/aarnn-nmda-retune/amend4/ratios/shared_E0.80_I1.15_D0.75.json"
+  },
+  {
+   "tag": "c_shared_E0.80_I1.15_D0.75_s101",
+   "factors": {
+    "E": 0.8,
+    "I": 1.15,
+    "D": 0.75
+   },
+   "seed": 101,
+   "pattern": "uniform",
+   "ratios": "/home/pbisaacs/.cache/aarnn-nmda-retune/amend4/ratios/shared_E0.80_I1.15_D0.75.json"
+  },
+  {
+   "tag": "c_shared_E0.80_I1.15_D1.00_s101",
+   "factors": {
+    "E": 0.8,
+    "I": 1.15,
+    "D": 1.0
+   },
+   "seed": 101,
+   "pattern": "uniform",
+   "ratios": "/home/pbisaacs/.cache/aarnn-nmda-retune/amend4/ratios/shared_E0.80_I1.15_D1.00.json"
+  },
+  {
+   "tag": "c_shared_E0.80_I1.15_D1.00_s102",
+   "factors": {
+    "E": 0.8,
+    "I": 1.15,
+    "D": 1.0
+   },
+   "seed": 102,
+   "pattern": "uniform",
+   "ratios": "/home/pbisaacs/.cache/aarnn-nmda-retune/amend4/ratios/shared_E0.80_I1.15_D1.00.json"
+  },
+  {
+   "tag": "c_shared_E0.80_I1.15_D1.25_s102",
+   "factors": {
+    "E": 0.8,
+    "I": 1.15,
+    "D": 1.25
+   },
+   "seed": 102,
+   "pattern": "uniform",
+   "ratios": "/home/pbisaacs/.cache/aarnn-nmda-retune/amend4/ratios/shared_E0.80_I1.15_D1.25.json"
+  },
+  {
+   "tag": "c_shared_E0.80_I1.15_D1.25_s103",
+   "factors": {
+    "E": 0.8,
+    "I": 1.15,
+    "D": 1.25
+   },
+   "seed": 103,
+   "pattern": "sparse_a",
+   "ratios": "/home/pbisaacs/.cache/aarnn-nmda-retune/amend4/ratios/shared_E0.80_I1.15_D1.25.json"
+  },
+  {
+   "tag": "c_shared_E0.90_I0.85_D0.75_s102",
+   "factors": {
+    "E": 0.9,
+    "I": 0.85,
+    "D": 0.75
+   },
+   "seed": 102,
+   "pattern": "uniform",
+   "ratios": "/home/pbisaacs/.cache/aarnn-nmda-retune/amend4/ratios/shared_E0.90_I0.85_D0.75.json"
+  },
+  {
+   "tag": "c_shared_E0.90_I0.85_D0.75_s103",
+   "factors": {
+    "E": 0.9,
+    "I": 0.85,
+    "D": 0.75
+   },
+   "seed": 103,
+   "pattern": "sparse_a",
+   "ratios": "/home/pbisaacs/.cache/aarnn-nmda-retune/amend4/ratios/shared_E0.90_I0.85_D0.75.json"
+  },
+  {
+   "tag": "c_shared_E0.90_I0.85_D1.00_s103",
+   "factors": {
+    "E": 0.9,
+    "I": 0.85,
+    "D": 1.0
+   },
+   "seed": 103,
+   "pattern": "sparse_a",
+   "ratios": "/home/pbisaacs/.cache/aarnn-nmda-retune/amend4/ratios/shared_E0.90_I0.85_D1.00.json"
+  },
+  {
+   "tag": "c_shared_E0.90_I0.85_D1.00_s101",
+   "factors": {
+    "E": 0.9,
+    "I": 0.85,
+    "D": 1.0
+   },
+   "seed": 101,
+   "pattern": "uniform",
+   "ratios": "/home/pbisaacs/.cache/aarnn-nmda-retune/amend4/ratios/shared_E0.90_I0.85_D1.00.json"
+  },
+  {
+   "tag": "c_shared_E0.90_I0.85_D1.25_s101",
+   "factors": {
+    "E": 0.9,
+    "I": 0.85,
+    "D": 1.25
+   },
+   "seed": 101,
+   "pattern": "uniform",
+   "ratios": "/home/pbisaacs/.cache/aarnn-nmda-retune/amend4/ratios/shared_E0.90_I0.85_D1.25.json"
+  },
+  {
+   "tag": "c_shared_E0.90_I0.85_D1.25_s102",
+   "factors": {
+    "E": 0.9,
+    "I": 0.85,
+    "D": 1.25
+   },
+   "seed": 102,
+   "pattern": "uniform",
+   "ratios": "/home/pbisaacs/.cache/aarnn-nmda-retune/amend4/ratios/shared_E0.90_I0.85_D1.25.json"
+  },
+  {
+   "tag": "c_shared_E0.90_I1.00_D0.75_s103",
+   "factors": {
+    "E": 0.9,
+    "I": 1.0,
+    "D": 0.75
+   },
+   "seed": 103,
+   "pattern": "sparse_a",
+   "ratios": "/home/pbisaacs/.cache/aarnn-nmda-retune/amend4/ratios/shared_E0.90_I1.00_D0.75.json"
+  },
+  {
+   "tag": "c_shared_E0.90_I1.00_D0.75_s101",
+   "factors": {
+    "E": 0.9,
+    "I": 1.0,
+    "D": 0.75
+   },
+   "seed": 101,
+   "pattern": "uniform",
+   "ratios": "/home/pbisaacs/.cache/aarnn-nmda-retune/amend4/ratios/shared_E0.90_I1.00_D0.75.json"
+  },
+  {
+   "tag": "c_shared_E0.90_I1.00_D1.00_s101",
+   "factors": {
+    "E": 0.9,
+    "I": 1.0,
+    "D": 1.0
+   },
+   "seed": 101,
+   "pattern": "uniform",
+   "ratios": "/home/pbisaacs/.cache/aarnn-nmda-retune/amend4/ratios/shared_E0.90_I1.00_D1.00.json"
+  },
+  {
+   "tag": "c_shared_E0.90_I1.00_D1.00_s102",
+   "factors": {
+    "E": 0.9,
+    "I": 1.0,
+    "D": 1.0
+   },
+   "seed": 102,
+   "pattern": "uniform",
+   "ratios": "/home/pbisaacs/.cache/aarnn-nmda-retune/amend4/ratios/shared_E0.90_I1.00_D1.00.json"
+  },
+  {
+   "tag": "c_shared_E0.90_I1.00_D1.25_s102",
+   "factors": {
+    "E": 0.9,
+    "I": 1.0,
+    "D": 1.25
+   },
+   "seed": 102,
+   "pattern": "uniform",
+   "ratios": "/home/pbisaacs/.cache/aarnn-nmda-retune/amend4/ratios/shared_E0.90_I1.00_D1.25.json"
+  },
+  {
+   "tag": "c_shared_E0.90_I1.00_D1.25_s103",
+   "factors": {
+    "E": 0.9,
+    "I": 1.0,
+    "D": 1.25
+   },
+   "seed": 103,
+   "pattern": "sparse_a",
+   "ratios": "/home/pbisaacs/.cache/aarnn-nmda-retune/amend4/ratios/shared_E0.90_I1.00_D1.25.json"
+  },
+  {
+   "tag": "c_shared_E0.90_I1.15_D0.75_s101",
+   "factors": {
+    "E": 0.9,
+    "I": 1.15,
+    "D": 0.75
+   },
+   "seed": 101,
+   "pattern": "uniform",
+   "ratios": "/home/pbisaacs/.cache/aarnn-nmda-retune/amend4/ratios/shared_E0.90_I1.15_D0.75.json"
+  },
+  {
+   "tag": "c_shared_E0.90_I1.15_D0.75_s102",
+   "factors": {
+    "E": 0.9,
+    "I": 1.15,
+    "D": 0.75
+   },
+   "seed": 102,
+   "pattern": "uniform",
+   "ratios": "/home/pbisaacs/.cache/aarnn-nmda-retune/amend4/ratios/shared_E0.90_I1.15_D0.75.json"
+  },
+  {
+   "tag": "c_shared_E0.90_I1.15_D1.00_s102",
+   "factors": {
+    "E": 0.9,
+    "I": 1.15,
+    "D": 1.0
+   },
+   "seed": 102,
+   "pattern": "uniform",
+   "ratios": "/home/pbisaacs/.cache/aarnn-nmda-retune/amend4/ratios/shared_E0.90_I1.15_D1.00.json"
+  },
+  {
+   "tag": "c_shared_E0.90_I1.15_D1.00_s103",
+   "factors": {
+    "E": 0.9,
+    "I": 1.15,
+    "D": 1.0
+   },
+   "seed": 103,
+   "pattern": "sparse_a",
+   "ratios": "/home/pbisaacs/.cache/aarnn-nmda-retune/amend4/ratios/shared_E0.90_I1.15_D1.00.json"
+  },
+  {
+   "tag": "c_shared_E0.90_I1.15_D1.25_s103",
+   "factors": {
+    "E": 0.9,
+    "I": 1.15,
+    "D": 1.25
+   },
+   "seed": 103,
+   "pattern": "sparse_a",
+   "ratios": "/home/pbisaacs/.cache/aarnn-nmda-retune/amend4/ratios/shared_E0.90_I1.15_D1.25.json"
+  },
+  {
+   "tag": "c_shared_E0.90_I1.15_D1.25_s101",
+   "factors": {
+    "E": 0.9,
+    "I": 1.15,
+    "D": 1.25
+   },
+   "seed": 101,
+   "pattern": "uniform",
+   "ratios": "/home/pbisaacs/.cache/aarnn-nmda-retune/amend4/ratios/shared_E0.90_I1.15_D1.25.json"
+  },
+  {
+   "tag": "c_shared_E1.00_I0.85_D0.75_s103",
+   "factors": {
+    "E": 1.0,
+    "I": 0.85,
+    "D": 0.75
+   },
+   "seed": 103,
+   "pattern": "sparse_a",
+   "ratios": "/home/pbisaacs/.cache/aarnn-nmda-retune/amend4/ratios/shared_E1.00_I0.85_D0.75.json"
+  },
+  {
+   "tag": "c_shared_E1.00_I0.85_D0.75_s101",
+   "factors": {
+    "E": 1.0,
+    "I": 0.85,
+    "D": 0.75
+   },
+   "seed": 101,
+   "pattern": "uniform",
+   "ratios": "/home/pbisaacs/.cache/aarnn-nmda-retune/amend4/ratios/shared_E1.00_I0.85_D0.75.json"
+  },
+  {
+   "tag": "c_shared_E1.00_I0.85_D1.00_s101",
+   "factors": {
+    "E": 1.0,
+    "I": 0.85,
+    "D": 1.0
+   },
+   "seed": 101,
+   "pattern": "uniform",
+   "ratios": "/home/pbisaacs/.cache/aarnn-nmda-retune/amend4/ratios/shared_E1.00_I0.85_D1.00.json"
+  },
+  {
+   "tag": "c_shared_E1.00_I0.85_D1.00_s102",
+   "factors": {
+    "E": 1.0,
+    "I": 0.85,
+    "D": 1.0
+   },
+   "seed": 102,
+   "pattern": "uniform",
+   "ratios": "/home/pbisaacs/.cache/aarnn-nmda-retune/amend4/ratios/shared_E1.00_I0.85_D1.00.json"
+  },
+  {
+   "tag": "c_shared_E1.00_I0.85_D1.25_s102",
+   "factors": {
+    "E": 1.0,
+    "I": 0.85,
+    "D": 1.25
+   },
+   "seed": 102,
+   "pattern": "uniform",
+   "ratios": "/home/pbisaacs/.cache/aarnn-nmda-retune/amend4/ratios/shared_E1.00_I0.85_D1.25.json"
+  },
+  {
+   "tag": "c_shared_E1.00_I0.85_D1.25_s103",
+   "factors": {
+    "E": 1.0,
+    "I": 0.85,
+    "D": 1.25
+   },
+   "seed": 103,
+   "pattern": "sparse_a",
+   "ratios": "/home/pbisaacs/.cache/aarnn-nmda-retune/amend4/ratios/shared_E1.00_I0.85_D1.25.json"
+  },
+  {
+   "tag": "c_shared_E1.00_I1.00_D0.75_s101",
+   "factors": {
+    "E": 1.0,
+    "I": 1.0,
+    "D": 0.75
+   },
+   "seed": 101,
+   "pattern": "uniform",
+   "ratios": "/home/pbisaacs/.cache/aarnn-nmda-retune/amend4/ratios/shared_E1.00_I1.00_D0.75.json"
+  },
+  {
+   "tag": "c_shared_E1.00_I1.00_D0.75_s102",
+   "factors": {
+    "E": 1.0,
+    "I": 1.0,
+    "D": 0.75
+   },
+   "seed": 102,
+   "pattern": "uniform",
+   "ratios": "/home/pbisaacs/.cache/aarnn-nmda-retune/amend4/ratios/shared_E1.00_I1.00_D0.75.json"
+  },
+  {
+   "tag": "c_shared_E1.00_I1.00_D1.00_s102",
+   "factors": {
+    "E": 1.0,
+    "I": 1.0,
+    "D": 1.0
+   },
+   "seed": 102,
+   "pattern": "uniform",
+   "ratios": "/home/pbisaacs/.cache/aarnn-nmda-retune/amend4/ratios/shared_E1.00_I1.00_D1.00.json"
+  },
+  {
+   "tag": "c_shared_E1.00_I1.00_D1.00_s103",
+   "factors": {
+    "E": 1.0,
+    "I": 1.0,
+    "D": 1.0
+   },
+   "seed": 103,
+   "pattern": "sparse_a",
+   "ratios": "/home/pbisaacs/.cache/aarnn-nmda-retune/amend4/ratios/shared_E1.00_I1.00_D1.00.json"
+  },
+  {
+   "tag": "c_shared_E1.00_I1.00_D1.25_s103",
+   "factors": {
+    "E": 1.0,
+    "I": 1.0,
+    "D": 1.25
+   },
+   "seed": 103,
+   "pattern": "sparse_a",
+   "ratios": "/home/pbisaacs/.cache/aarnn-nmda-retune/amend4/ratios/shared_E1.00_I1.00_D1.25.json"
+  },
+  {
+   "tag": "c_shared_E1.00_I1.00_D1.25_s101",
+   "factors": {
+    "E": 1.0,
+    "I": 1.0,
+    "D": 1.25
+   },
+   "seed": 101,
+   "pattern": "uniform",
+   "ratios": "/home/pbisaacs/.cache/aarnn-nmda-retune/amend4/ratios/shared_E1.00_I1.00_D1.25.json"
+  },
+  {
+   "tag": "c_shared_E1.00_I1.15_D0.75_s102",
+   "factors": {
+    "E": 1.0,
+    "I": 1.15,
+    "D": 0.75
+   },
+   "seed": 102,
+   "pattern": "uniform",
+   "ratios": "/home/pbisaacs/.cache/aarnn-nmda-retune/amend4/ratios/shared_E1.00_I1.15_D0.75.json"
+  },
+  {
+   "tag": "c_shared_E1.00_I1.15_D0.75_s103",
+   "factors": {
+    "E": 1.0,
+    "I": 1.15,
+    "D": 0.75
+   },
+   "seed": 103,
+   "pattern": "sparse_a",
+   "ratios": "/home/pbisaacs/.cache/aarnn-nmda-retune/amend4/ratios/shared_E1.00_I1.15_D0.75.json"
+  },
+  {
+   "tag": "c_shared_E1.00_I1.15_D1.00_s103",
+   "factors": {
+    "E": 1.0,
+    "I": 1.15,
+    "D": 1.0
+   },
+   "seed": 103,
+   "pattern": "sparse_a",
+   "ratios": "/home/pbisaacs/.cache/aarnn-nmda-retune/amend4/ratios/shared_E1.00_I1.15_D1.00.json"
+  },
+  {
+   "tag": "c_shared_E1.00_I1.15_D1.00_s101",
+   "factors": {
+    "E": 1.0,
+    "I": 1.15,
+    "D": 1.0
+   },
+   "seed": 101,
+   "pattern": "uniform",
+   "ratios": "/home/pbisaacs/.cache/aarnn-nmda-retune/amend4/ratios/shared_E1.00_I1.15_D1.00.json"
+  },
+  {
+   "tag": "c_shared_E1.00_I1.15_D1.25_s101",
+   "factors": {
+    "E": 1.0,
+    "I": 1.15,
+    "D": 1.25
+   },
+   "seed": 101,
+   "pattern": "uniform",
+   "ratios": "/home/pbisaacs/.cache/aarnn-nmda-retune/amend4/ratios/shared_E1.00_I1.15_D1.25.json"
+  },
+  {
+   "tag": "c_shared_E1.00_I1.15_D1.25_s102",
+   "factors": {
+    "E": 1.0,
+    "I": 1.15,
+    "D": 1.25
+   },
+   "seed": 102,
+   "pattern": "uniform",
+   "ratios": "/home/pbisaacs/.cache/aarnn-nmda-retune/amend4/ratios/shared_E1.00_I1.15_D1.25.json"
+  }
+ ]
+}

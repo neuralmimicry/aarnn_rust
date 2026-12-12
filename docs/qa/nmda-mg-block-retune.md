@@ -1927,3 +1927,105 @@ construction:
 
 All of this is analysis of the read-only snapshot copy. The live shared
 brain and its snapshots are not touched.
+
+### Fit record (amendment 4)
+
+**How the runs were made.**
+- Binary: `bin6`'s `output_silence_probe` (`4a780c61...`), with explicit
+  ratio files.
+- Settings: `NM_DISABLE_OPENCL=1 NM_MORPHO_ASYNC=1`, growth on as stored,
+  every run at nice 10.
+- Two slots ran from 21:59 to 02:14 UTC. One ran from 02:14 to 08:30, while
+  the second slot held. Two ran again from 08:30 until 12:52.
+- The scripts and the condition rotation were committed (`4713201d`,
+  22:01 UTC) before the first candidate run started at 23:26.
+- **All 12 legacy references and all 86 candidate runs completed.** None
+  failed, none was retried, and no run tripped the health exclusion.
+- Records (slimmed): `nmda-mg-block-retune/amend4/fit/`. It holds
+  `ref_*`, `cand_*`, the ratio file of every design point, `design_*.json`
+  and the fit outputs `fit_shared.json` and `fit_zf.json`.
+
+**Legacy references.** Mean of the two replicates per condition:
+
+| network | seed | L0 (Hz) | L1 (Hz) | output (Hz), replicates | output drive | newborns L0 / L1 / left / right |
+|---|---|---|---|---|---|---|
+| shared brain | 101 `uniform` | 61.52 | 2.285 | 0, 2.71 | 0.551 | 3.5 / 3.5 / 5 / 2 |
+| shared brain | 102 `uniform` | 61.30 | 2.213 | 0, 0 | 0.209 | 3 / 4 / 4.5 / 2.5 |
+| shared brain | 103 `sparse_a` | 61.75 | 2.150 | 1.67, 0 | 0.500 | 3.5 / 3.5 / 5.5 / 1.5 |
+| `zebrafish_0` | 101 | 179.22 | | 4.75, 4.38 | 0.872 | none |
+| `zebrafish_0` | 102 | 179.13 | | 4.25, 4.13 | 0.941 | none |
+| `zebrafish_0` | 103 | 179.17 | | 4.00, 4.50 | 0.442 | none |
+
+The scales taken from the six legacy runs:
+- shared brain: output rate 1.074 Hz, output drive 0.225;
+- `zebrafish_0`: output drive 0.281.
+
+**Shared brain fit.**
+
+| observable | R² | residual SD | at the base point (s = 1) | at θ* |
+|---|---|---|---|---|
+| L0 (log ratio) | 0.99 | 0.004 | +0.042 | -0.004 |
+| L1 (log ratio) | 0.59 | 0.057 | +0.094 | +0.078 |
+| output rate (Hz) | 0.57 | 0.68 | -0.29 | +0.08 |
+| output drive | 0.73 | 0.21 | -0.51 | -0.08 |
+| output AMPA (log ratio) | 0.63 | 0.34 | -0.39 | +0.06 |
+| output effective NMDA (log ratio) | 0.81 | 0.25 | -0.75 | -0.16 |
+| output GABA (log ratio) | 0.62 | 0.21 | +0.50 | +0.06 |
+| newborns L0 | 0.41 | 0.91 | -0.72 | -0.89 |
+| newborns L1 | 0.43 | 0.84 | +0.82 | +0.82 |
+| newborns left | 0.37 | 1.03 | +0.50 | +0.78 |
+| newborns right | 0.37 | 0.99 | -0.41 | -0.85 |
+
+- `J` is 8.99 at the base point.
+- `J_min` is 1.222 at (s_E, s_I, s_D) = (0.80, 1.00, 1.03).
+- 141 grid points lie within the tie band (`J` ≤ 1.333). The selection is
+  **θ* = (0.80, 1.00, 1.00)**, with `J` = 1.229.
+- θ* sits **on the lower bound of `s_E`**. The fitted L1 is still 8 %
+  above legacy there and falls with `s_E`. The box allows no lower value,
+  as pre-registered.
+- Among the design points, the three with `s_E` = 0.80 and `s_I` = 1.00
+  have the lowest `J` (1.23, 1.86 and 2.40). The worst points have
+  `s_E` ≥ 0.9 with `s_I` = 1.15 (`J` 20-24).
+- Under the block, newborns shift from L0 to L1 and from the right
+  hemisphere to the left by about 0.8 per run, whatever the factors.
+
+**`zebrafish_0` fit.**
+
+| observable | R² | residual SD | at the base point | at θ* |
+|---|---|---|---|---|
+| L0 (log ratio) | 1.00 | 0.001 | -0.089 | -0.087 |
+| output rate (log ratio) | 0.31 | 0.15 | +0.154 | +0.109 |
+| output drive | 0.46 | 0.48 | +0.46 | +0.19 |
+
+- `J` is 2.99 at the base point.
+- `J_min` is 1.127 at (s_E, s_I) = (1.00, 1.15). Six grid points lie
+  within the tie band, and the selection is **θ* = (1.00, 1.13)**, with
+  `J` = 1.230.
+- L0 and the output pull in opposite directions in `s_E`:
+  - L0 reaches legacy only near `s_E` = 1.3;
+  - the output rate rises with `s_E`.
+
+**Resulting table.**
+- The new corrections are the group factors. The charges are amendment
+  3's.
+- Converted ratios (legacy ratio 0.25):
+
+| family | type | ratio |
+|---|---|---|
+| shared brain | `L2_3_Pyramidal` | 0.1460 |
+| shared brain | `L5_Pyramidal` | 0.1317 |
+| shared brain | `L6_Corticothalamic` | 0.1456 |
+| shared brain | `Pyramidal` | 0.1540 |
+| shared brain | `Interneuron` | 0.1840 |
+| shared brain | `PV_Interneuron` | 0.1729 |
+| shared brain | `SOM_Interneuron` | 0.1690 |
+| shared brain | `VIP_Interneuron` | 0.1736 |
+| shared brain | `<default>` (output stage) | 0.2083 |
+| shared brain | `*` | 0.1700 |
+| `zebrafish_0` | `Sensory` | 0.2811 |
+| `zebrafish_0` | `Motor` | 0.2543 |
+| `zebrafish_0` | `Interneuron` | 0.2142 |
+| `zebrafish_0` | `*` | 0.2361 |
+
+- The shared brain's `<default>` ratio is 0.2083, inside the
+  pre-registered bounds [0.156, 0.260]. Amendment 3 had set it to 0.5905.

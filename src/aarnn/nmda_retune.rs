@@ -62,9 +62,9 @@
 //! input-layer firing) and for output stages that rest between volleys. For
 //! the network families the platform ships, the conversion therefore uses
 //! the operating point measured on a legacy-gate run of the network
-//! ([`MEASURED_OPERATING_POINTS`], amendment 3 of the QA record): the NMDA
-//! charge each type receives under the legacy gate and under the block,
-//! and `r' = r q_legacy / q_mg`, corrected by a closed loop, keeps it.
+//! ([`MEASURED_OPERATING_POINTS`], amendments 3 and 4 of the QA record): the
+//! NMDA charge each type receives under the legacy gate and under the
+//! block, and `r' = r q_legacy / q_mg`, times a correction, keeps it.
 //! - A type that fires counts the charge that led up to its spikes,
 //!   weighted by how closely it preceded them over a window of the type's
 //!   own interspike interval: the whole interval of a cell firing near
@@ -74,9 +74,13 @@
 //!   subthreshold charge.
 //! - The charges are first measured on the legacy run's voltage trajectory.
 //!   Under the block the trajectory moves (a saturated cell's
-//!   after-hyperpolarisation deepens and its recurrent input falls), so two
-//!   damped steps of a closed loop then match the charge the block passes
-//!   on its own trajectory.
+//!   after-hyperpolarisation deepens and its recurrent input falls). For the
+//!   NAO fleet and C. elegans, two damped steps of a closed loop then match
+//!   the charge the block passes on its own trajectory. For the shared
+//!   brain and the zebrafish, where matching each type in isolation upset
+//!   the balance between layers, one factor per role group (excitatory,
+//!   inhibitory, the network default) is fitted jointly to the network's
+//!   layer rates, output-stage drive and newborn balance.
 //!
 //! A type of a measured family with no entry of its own takes the family's
 //! pooled point; a family that was not measured keeps the band. A
@@ -159,16 +163,23 @@ pub enum OperatingBasis {
 /// (including its after-hyperpolarisation, where the block passes little)
 /// and the approach to threshold of a slowly firing cell.
 ///
-/// `closed_loop` corrects for the trajectory moving under the block: two
-/// runs of the network under the block, each followed by a half step
-/// `r <- r (Q_legacy / Q_mg)^(1/2)` that matches the charge the block
-/// passes on its own trajectory (`Q_mg`) to the legacy charge (`Q_legacy`).
-/// It is the final ratio over the open-loop one.
+/// `correction` scales the open-loop ratio, for the trajectory moving
+/// under the block:
+/// - HumanBrain 0.06 (NAO) and NematodeWorm 0.02 (C. elegans): the closed
+///   loop. Two runs of the network under the block, each followed by a half
+///   step `r <- r (Q_legacy / Q_mg)^(1/2)` that matches the charge the
+///   block passes on its own trajectory (`Q_mg`) to the legacy charge
+///   (`Q_legacy`); the final ratio over the open-loop one (amendment 3).
+/// - HumanBrain 0.04 (the shared brain) and ZebraFish 0.025: one factor per
+///   role group (excitatory, inhibitory, the network default), fitted
+///   jointly so that the network's layer rates, output-stage drive and
+///   newborn balance match its legacy runs; 1 for `*` (amendment 4).
 ///
 /// The measurement is `examples/output_silence_probe` (`pre_spike`,
 /// `fit_sums`), fit seed 99, and the fit is
-/// `docs/qa/nmda-mg-block-retune/scripts/isi_fit.py`, recorded in
-/// `docs/qa/nmda-mg-block-retune.md` (amendment 3).
+/// `docs/qa/nmda-mg-block-retune/scripts/isi_fit.py`; the network-level
+/// factors come from `network_fit.py` on fit seeds 101-103. Both are
+/// recorded in `docs/qa/nmda-mg-block-retune.md` (amendments 3 and 4).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct MeasuredOperatingPoint {
     /// Clumping design of the network family.
@@ -182,13 +193,13 @@ pub struct MeasuredOperatingPoint {
     pub window_ms: f64,
     pub legacy_nmda_charge: f64,
     pub mg_nmda_charge: f64,
-    pub closed_loop: f64,
+    pub correction: f64,
 }
 
 impl MeasuredOperatingPoint {
     /// The NMDA ratio that gives a type with legacy ratio `legacy_ratio` the
     /// same NMDA charge under the block as under the legacy gate:
-    /// `r' = r (q_legacy / q_mg) closed_loop`. Bounded to [0, 1]; `None`
+    /// `r' = r (q_legacy / q_mg) correction`. Bounded to [0, 1]; `None`
     /// when the block passes no charge here.
     ///
     /// The gate change acts on the NMDA conductance only, so it is the NMDA
@@ -202,12 +213,12 @@ impl MeasuredOperatingPoint {
             && q_legacy.is_finite()
             && q_mg.is_finite()
             && q_mg > 0.0
-            && self.closed_loop.is_finite()
-            && self.closed_loop > 0.0)
+            && self.correction.is_finite()
+            && self.correction > 0.0)
         {
             return None;
         }
-        let r = legacy_ratio * q_legacy / q_mg * self.closed_loop;
+        let r = legacy_ratio * q_legacy / q_mg * self.correction;
         r.is_finite().then(|| r.clamp(0.0, 1.0))
     }
 }
@@ -221,7 +232,7 @@ const fn point(
     window_ms: f64,
     legacy_nmda_charge: f64,
     mg_nmda_charge: f64,
-    closed_loop: f64,
+    correction: f64,
 ) -> MeasuredOperatingPoint {
     MeasuredOperatingPoint {
         design,
@@ -231,7 +242,7 @@ const fn point(
         window_ms,
         legacy_nmda_charge,
         mg_nmda_charge,
-        closed_loop,
+        correction,
     }
 }
 
@@ -244,11 +255,15 @@ use OperatingBasis::{AllSteps, SpikeTriggered};
 /// keeps the operating band ([`mg_equivalent_nmda_ratio`]).
 ///
 /// Legacy-gate runs of `examples/output_silence_probe`, pattern `uniform`
-/// (20 Hz), fit seed 99, then two closed-loop runs per network under the
-/// block. Types with too little NMDA input in the measured runs are pooled
-/// into `*` only. Generated by
+/// (20 Hz), fit seed 99. Types with too little NMDA input in the measured
+/// runs are pooled into `*` only. The charges are generated by
 /// `docs/qa/nmda-mg-block-retune/scripts/isi_fit.py --legacy ... --block0
-/// ... --block1 ... --rust-family DESIGN:SENSITIVITY` (amendment 3):
+/// ... --block1 ... --rust-family DESIGN:SENSITIVITY` (amendment 3). The
+/// last column is the correction: for HumanBrain 0.06 and NematodeWorm
+/// 0.02 the closed loop of two runs per network under the block
+/// (amendment 3); for HumanBrain 0.04 and ZebraFish 0.025 the group
+/// factors of the network-level fit, `network_fit.py` on fit seeds 101-103,
+/// and 1 for `*` (amendment 4). The families:
 /// - HumanBrain 0.04: the production shared brain (`neuralmimicry-shared-snn`);
 /// - HumanBrain 0.06: the NAO fleet network (`nao_0`, `nao_webots_body`,
 ///   `nao_plus_body`, pooled);
@@ -258,16 +273,16 @@ use OperatingBasis::{AllSteps, SpikeTriggered};
 #[rustfmt::skip]
 pub const MEASURED_OPERATING_POINTS: &[MeasuredOperatingPoint] = &[
     // HumanBrain, legacy sensitivity 0.04
-    point(ClumpingDesign::HumanBrain, 0.04, "*", SpikeTriggered, 16.862, 532.914, 783.668, 1.110109),
-    point(ClumpingDesign::HumanBrain, 0.04, "<default>", AllSteps, 0.000, 1.78783, 2.14605, 2.835212),
-    point(ClumpingDesign::HumanBrain, 0.04, "Interneuron", SpikeTriggered, 50.000, 767.045, 1042.35, 1.154209),
-    point(ClumpingDesign::HumanBrain, 0.04, "L2_3_Pyramidal", SpikeTriggered, 32.233, 846.671, 1159.84, 1.110720),
-    point(ClumpingDesign::HumanBrain, 0.04, "L5_Pyramidal", SpikeTriggered, 16.673, 504.885, 766.849, 1.056618),
-    point(ClumpingDesign::HumanBrain, 0.04, "L6_Corticothalamic", SpikeTriggered, 35.360, 907.655, 1247.09, 1.104732),
-    point(ClumpingDesign::HumanBrain, 0.04, "PV_Interneuron", SpikeTriggered, 7.042, 308.057, 445.333, 1.112264),
-    point(ClumpingDesign::HumanBrain, 0.04, "Pyramidal", SpikeTriggered, 50.000, 869.851, 1129.91, 1.228383),
-    point(ClumpingDesign::HumanBrain, 0.04, "SOM_Interneuron", SpikeTriggered, 15.601, 499.439, 738.95, 1.084637),
-    point(ClumpingDesign::HumanBrain, 0.04, "VIP_Interneuron", SpikeTriggered, 27.423, 828.854, 1193.84, 1.089114),
+    point(ClumpingDesign::HumanBrain, 0.04, "*", SpikeTriggered, 16.862, 532.914, 783.668, 1.000000),
+    point(ClumpingDesign::HumanBrain, 0.04, "<default>", AllSteps, 0.000, 1.78783, 2.14605, 1.000000),
+    point(ClumpingDesign::HumanBrain, 0.04, "Interneuron", SpikeTriggered, 50.000, 767.045, 1042.35, 1.000000),
+    point(ClumpingDesign::HumanBrain, 0.04, "L2_3_Pyramidal", SpikeTriggered, 32.233, 846.671, 1159.84, 0.800000),
+    point(ClumpingDesign::HumanBrain, 0.04, "L5_Pyramidal", SpikeTriggered, 16.673, 504.885, 766.849, 0.800000),
+    point(ClumpingDesign::HumanBrain, 0.04, "L6_Corticothalamic", SpikeTriggered, 35.360, 907.655, 1247.09, 0.800000),
+    point(ClumpingDesign::HumanBrain, 0.04, "PV_Interneuron", SpikeTriggered, 7.042, 308.057, 445.333, 1.000000),
+    point(ClumpingDesign::HumanBrain, 0.04, "Pyramidal", SpikeTriggered, 50.000, 869.851, 1129.91, 0.800000),
+    point(ClumpingDesign::HumanBrain, 0.04, "SOM_Interneuron", SpikeTriggered, 15.601, 499.439, 738.95, 1.000000),
+    point(ClumpingDesign::HumanBrain, 0.04, "VIP_Interneuron", SpikeTriggered, 27.423, 828.854, 1193.84, 1.000000),
     // HumanBrain, legacy sensitivity 0.06
     point(ClumpingDesign::HumanBrain, 0.06, "*", SpikeTriggered, 4.858, 543.147, 735.89, 1.045092),
     point(ClumpingDesign::HumanBrain, 0.06, "Interneuron", SpikeTriggered, 3.753, 377.94, 669.744, 1.072424),
@@ -276,10 +291,10 @@ pub const MEASURED_OPERATING_POINTS: &[MeasuredOperatingPoint] = &[
     point(ClumpingDesign::HumanBrain, 0.06, "Pyramidal", SpikeTriggered, 5.935, 696.44, 646.997, 1.118182),
     point(ClumpingDesign::HumanBrain, 0.06, "Sensory", SpikeTriggered, 6.170, 745.209, 633.739, 1.133793),
     // ZebraFish, legacy sensitivity 0.025
-    point(ClumpingDesign::ZebraFish, 0.025, "*", SpikeTriggered, 5.364, 733.363, 776.457, 1.064000),
-    point(ClumpingDesign::ZebraFish, 0.025, "Interneuron", SpikeTriggered, 3.441, 509.168, 671.521, 1.032988),
-    point(ClumpingDesign::ZebraFish, 0.025, "Motor", SpikeTriggered, 6.576, 894.971, 879.996, 1.093364),
-    point(ClumpingDesign::ZebraFish, 0.025, "Sensory", SpikeTriggered, 6.660, 940.448, 836.339, 1.118658),
+    point(ClumpingDesign::ZebraFish, 0.025, "*", SpikeTriggered, 5.364, 733.363, 776.457, 1.000000),
+    point(ClumpingDesign::ZebraFish, 0.025, "Interneuron", SpikeTriggered, 3.441, 509.168, 671.521, 1.130000),
+    point(ClumpingDesign::ZebraFish, 0.025, "Motor", SpikeTriggered, 6.576, 894.971, 879.996, 1.000000),
+    point(ClumpingDesign::ZebraFish, 0.025, "Sensory", SpikeTriggered, 6.660, 940.448, 836.339, 1.000000),
     // NematodeWorm, legacy sensitivity 0.02
     point(ClumpingDesign::NematodeWorm, 0.02, "*", SpikeTriggered, 50.000, 28.5997, 29.5563, 1.019265),
     point(ClumpingDesign::NematodeWorm, 0.02, "Interneuron:acetylcholine", SpikeTriggered, 50.000, 47.6523, 47.226, 0.956565),
@@ -995,20 +1010,20 @@ mod tests {
             window_ms: 10.0,
             legacy_nmda_charge: 27.0,
             mg_nmda_charge: 31.0,
-            closed_loop: 1.0,
+            correction: 1.0,
         };
         let r = 0.25;
         let r2 = p.equivalent_ratio(r).unwrap();
         assert!((r * p.legacy_nmda_charge - r2 * p.mg_nmda_charge).abs() < 1e-12);
         assert!(r2 < r);
-        // The closed loop scales the open-loop ratio.
+        // The correction scales the open-loop ratio.
         let looped = MeasuredOperatingPoint {
-            closed_loop: 1.1,
+            correction: 1.1,
             ..p
         };
         assert!((looped.equivalent_ratio(r).unwrap() - 1.1 * r2).abs() < 1e-12);
         let broken = MeasuredOperatingPoint {
-            closed_loop: f64::NAN,
+            correction: f64::NAN,
             ..p
         };
         assert_eq!(broken.equivalent_ratio(r), None);
@@ -1037,7 +1052,7 @@ mod tests {
     fn measured_operating_points_are_well_formed() {
         // Every measured family has a family-wide entry; spike-triggered
         // windows lie in the 2-50 ms the probe records; all-step entries have
-        // none; the closed loop is a finite positive factor; no entry is
+        // none; the correction is a finite positive factor; no entry is
         // listed twice.
         let mut seen = HashSet::new();
         for p in MEASURED_OPERATING_POINTS {
@@ -1060,7 +1075,7 @@ mod tests {
                 }
                 OperatingBasis::AllSteps => assert_eq!(p.window_ms, 0.0),
             }
-            assert!(p.closed_loop.is_finite() && p.closed_loop > 0.0);
+            assert!(p.correction.is_finite() && p.correction > 0.0);
             let r = p.equivalent_ratio(LEGACY_PROFILE_NMDA_RATIO).unwrap();
             assert!(r > 0.0 && r < 1.0, "{} {r}", p.cell_type);
         }
