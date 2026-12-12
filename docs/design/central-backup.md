@@ -467,3 +467,12 @@ lost a layer's live state, and lowered the desired AARNN depth. The fixes:
   used, with an `[alert]`. The resolved depth, model and rule are written to
   `desired.json`. A network a worker reports before it is registered takes the
   pin or the recorded settings, never depth 0.
+- **Startup gate and settle window.** No placement pass runs, and no
+  reported network is auto-registered, until the startup networks are
+  registered (joins are accepted meanwhile). Then placement waits until every
+  node named by the load records, by the restore points' `source_node`s, or
+  by a layer pin has joined, or `NM_ORCHESTRATOR_PLACEMENT_SETTLE_SECS`
+  (default 120, 0 = off) has passed (`[alert]` listing the missing nodes).
+  With backups on, a network the orchestrator holds no payload of and has no
+  backup for is not placed, and an empty held payload is never sent as a
+  restore (`LoadPlan::Unavailable`).

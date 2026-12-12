@@ -874,19 +874,25 @@ fn plan_backed_node_load(
         reported,
         queued,
         held_seed: &held_seed,
+        held_empty: held.payload().is_empty(),
         catalog: store.restore_catalog(network_id),
         copy_refresh_after: store.config.copy_refresh,
         copy_refresh_slot_free: *copy_refresh_slot_free,
         now_ms: now_ms(),
     });
-    let LoadPlan::Issue {
-        source,
-        record,
-        reason,
-        warning,
-    } = plan
-    else {
-        return (plan.fingerprint(), None);
+    let (source, record, reason, warning) = match plan {
+        LoadPlan::Issue {
+            source,
+            record,
+            reason,
+            warning,
+        } => (source, record, reason, warning),
+        LoadPlan::Unavailable { warning } => {
+            nm_err!("[alert] Network {} on {}: {}", network_id, node_id, warning);
+            // No expected fingerprint: the node is not ready for ingress.
+            return (0, None);
+        }
+        plan => return (plan.fingerprint(), None),
     };
     if reason == LoadReason::CopyRefresh {
         *copy_refresh_slot_free = false;
@@ -7296,6 +7302,45 @@ struct SpikeTransportStats {
     burst_fail_streak: u32,
 }
 
+/// When the orchestrator may run placement passes.
+///
+/// 12 Dec 2026: the first D7 orchestrator start accepted joins while it was
+/// still reading a multi-GB backup to register its networks. Each join
+/// auto-registered the network with default settings and queued a placement
+/// pass, every pass started from scratch because the eligible set had grown,
+/// and the issued loads replaced the recorded ones, so every worker was
+/// reloaded. Placement now waits until the startup networks are registered,
+/// then until the nodes the records, the catalog and the layer pins name
+/// have joined, or the settle window ends.
+#[derive(Debug, Default)]
+pub struct PlacementHold {
+    /// The startup networks are not registered yet: no placement, and a
+    /// reported network is not auto-registered.
+    pub startup: bool,
+    /// After registration: the nodes placement waits for, until `until`.
+    pub settle: Option<PlacementSettle>,
+}
+
+#[derive(Debug)]
+pub struct PlacementSettle {
+    pub until: std::time::Instant,
+    pub expected: BTreeSet<String>,
+    /// Missing nodes last logged (each change is logged once).
+    logged_missing: BTreeSet<String>,
+}
+
+/// `NM_ORCHESTRATOR_PLACEMENT_SETTLE_SECS` (default 120, 0 = off): how long
+/// a starting orchestrator waits for the nodes its records, catalog and pins
+/// name before it places without them.
+const PLACEMENT_SETTLE_DEFAULT: Duration = Duration::from_secs(120);
+
+pub fn placement_settle_window() -> Duration {
+    std::env::var("NM_ORCHESTRATOR_PLACEMENT_SETTLE_SECS")
+        .ok()
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .map_or(PLACEMENT_SETTLE_DEFAULT, Duration::from_secs)
+}
+
 pub struct NodeState {
     pub node_id: String,
     pub networks: HashMap<String, Arc<RwLock<ManagedNetwork>>>,
@@ -7326,6 +7371,9 @@ pub struct NodeState {
     pub network_copies_refreshed_from_backups: HashSet<String>,
     /// Orchestrator: the central owner backups (`NM_OWNER_BACKUP_DIR`, D7).
     pub owner_backups: Option<crate::central_backup::OwnerBackupStore>,
+    /// Orchestrator: when placement passes may run (startup gate and settle
+    /// window).
+    pub placement_hold: PlacementHold,
     pub peer_last_seen: HashMap<String, std::time::Instant>,
     pub clients: HashMap<
         String,
@@ -7435,6 +7483,88 @@ impl NodeState {
                 )
             })
             .collect();
+    }
+
+    /// Nodes a starting orchestrator waits for before it places: those its
+    /// load records place, the sources of the layers' restore points, and
+    /// the nodes layers are pinned to.
+    pub fn placement_settle_nodes(&self) -> BTreeSet<String> {
+        let mut nodes = BTreeSet::new();
+        if let Some(store) = self.owner_backups.as_ref() {
+            for (network_id, status) in &self.network_registry {
+                nodes.extend(store.recorded_placement(network_id).into_keys());
+                if let Some(catalog) = store.restore_catalog(network_id) {
+                    for layer in 0..status.num_layers.max(1) {
+                        if let Some(entry) = catalog.latest_for_layer(layer) {
+                            nodes.insert(entry.source_node.clone());
+                        }
+                    }
+                }
+            }
+        }
+        nodes.retain(|node_id| !node_id.is_empty());
+        nodes
+    }
+
+    /// The startup networks are registered: placement may run once the
+    /// nodes it waits for have joined, or after `settle_for`.
+    pub fn release_startup_placement_hold(&mut self, settle_for: Duration) {
+        self.placement_hold.startup = false;
+        let expected = self.placement_settle_nodes();
+        if expected.is_empty() || settle_for.is_zero() {
+            self.placement_hold.settle = None;
+            return;
+        }
+        nm_log!(
+            "[startup] placement waits up to {} s for nodes {:?} to join",
+            settle_for.as_secs(),
+            expected
+        );
+        self.placement_hold.settle = Some(PlacementSettle {
+            until: std::time::Instant::now() + settle_for,
+            expected,
+            logged_missing: BTreeSet::new(),
+        });
+    }
+
+    /// Whether a placement pass must wait now; ends the settle window when
+    /// every expected node has joined or its time is up.
+    pub fn placement_held(&mut self, now: std::time::Instant) -> bool {
+        if self.placement_hold.startup {
+            return true;
+        }
+        let Some(settle) = self.placement_hold.settle.as_mut() else {
+            return false;
+        };
+        let missing = settle
+            .expected
+            .iter()
+            .filter(|node_id| !self.nodes.contains_key(*node_id))
+            .cloned()
+            .collect::<BTreeSet<_>>();
+        if missing.is_empty() {
+            nm_log!(
+                "[startup] every expected node has joined; placement starts ({:?})",
+                settle.expected
+            );
+        } else if now >= settle.until {
+            nm_err!(
+                "[alert] placement settle window over: placing without {:?}",
+                missing
+            );
+        } else {
+            if missing != settle.logged_missing {
+                nm_log!(
+                    "[startup] placement waits for {:?} ({} s left)",
+                    missing,
+                    settle.until.saturating_duration_since(now).as_secs()
+                );
+                settle.logged_missing = missing;
+            }
+            return true;
+        }
+        self.placement_hold.settle = None;
+        false
     }
 
     pub fn insert_managed_network(&mut self, network_id: String, mut network: ManagedNetwork) {
@@ -7862,6 +7992,7 @@ impl DistributedNode {
                 network_layer_owners: HashMap::new(),
                 network_copies_refreshed_from_backups: HashSet::new(),
                 owner_backups: None,
+                placement_hold: PlacementHold::default(),
                 peer_last_seen: HashMap::new(),
                 clients: HashMap::new(),
                 _orchestrator_addr: None,
@@ -12303,6 +12434,13 @@ impl DistributedNode {
         self.rebalance_networks_locked().await;
     }
 
+    /// Orchestrator start: hold placement (and auto-registration of reported
+    /// networks) until the startup networks are registered
+    /// ([`NodeState::release_startup_placement_hold`]).
+    pub async fn hold_placement_for_startup(&self) {
+        self.state.write().await.placement_hold.startup = true;
+    }
+
     /// Queue a single placement pass without putting it on the worker's
     /// heartbeat response path. The gate is acquired before spawning so
     /// repeated worker reports cannot create a backlog of full placement
@@ -12320,6 +12458,9 @@ impl DistributedNode {
 
     async fn rebalance_networks_locked(&self) {
         let transition_now = std::time::Instant::now();
+        if self.state.write().await.placement_held(transition_now) {
+            return;
+        }
         let autonomous_transition_plans: Vec<_> = {
             let state = self.state.read().await;
             if !state.is_orchestrator {
@@ -12630,6 +12771,26 @@ impl DistributedNode {
                 Arc::new(HeldNetworkPayload::new(net_status.config_json.clone()))
             });
             let config_json = config_source.payload();
+            // D7: a network the orchestrator holds no payload of and has no
+            // owner backup for (one a worker reported before it was
+            // configured) is not placed: its only load would be an empty
+            // payload, which a worker applies as a placement-only change to
+            // whatever copy it holds.
+            if config_json.is_empty()
+                && let Some(store) = backed_loads.as_deref()
+                && !store.restore_catalog(net_id).is_some_and(|catalog| {
+                    (0..total_layers).any(|layer| catalog.latest_for_layer(layer).is_some())
+                })
+            {
+                if net_status.distribution.is_empty() {
+                    continue;
+                }
+                nm_err!(
+                    "[alert] Network {}: no payload and no owner backup; its placement is kept and nothing is loaded",
+                    net_id
+                );
+                continue;
+            }
             let affinity_node_capacities: Vec<(String, f32)> = network_affinity
                 .get(net_id)
                 .into_iter()
@@ -12815,10 +12976,12 @@ impl DistributedNode {
                         &net_status.learning_rule,
                     ),
                 };
-                network_expected_load_fingerprints
-                    .entry(net_id.clone())
-                    .or_default()
-                    .insert(node_id.clone(), expected_load_fingerprint);
+                if expected_load_fingerprint != 0 {
+                    network_expected_load_fingerprints
+                        .entry(net_id.clone())
+                        .or_default()
+                        .insert(node_id.clone(), expected_load_fingerprint);
+                }
                 net_status.distribution.insert(
                     node_id.clone(),
                     LayerRange {
@@ -12970,10 +13133,12 @@ impl DistributedNode {
                             &net_status.learning_rule,
                         ),
                     };
-                    network_expected_load_fingerprints
-                        .entry(net_id.clone())
-                        .or_default()
-                        .insert(node_id.clone(), expected_load_fingerprint);
+                    if expected_load_fingerprint != 0 {
+                        network_expected_load_fingerprints
+                            .entry(net_id.clone())
+                            .or_default()
+                            .insert(node_id.clone(), expected_load_fingerprint);
+                    }
                     net_status.distribution.insert(
                         node_id.clone(),
                         LayerRange {
@@ -14750,7 +14915,9 @@ impl DistributedNeuromorphic for DistributedNode {
             // orchestrator does not already know about (e.g. the worker was
             // configured via NM_BRAINS but the orchestrator was not given a
             // matching NM_ORCHESTRATOR_NETWORK_SPECS entry).
-            if !state.network_registry.contains_key(&net_id) {
+            // Not while the startup networks are being registered: they
+            // carry the configured settings and replace the registry.
+            if !state.placement_hold.startup && !state.network_registry.contains_key(&net_id) {
                 let status = auto_registered_network_status(&state, &net_id, &net_res);
                 state.network_registry.insert(net_id.clone(), status);
             }
@@ -14995,7 +15162,7 @@ impl DistributedNeuromorphic for DistributedNode {
             // orchestrator has not seen yet (handles workers that started
             // before NM_ORCHESTRATOR_NETWORK_SPECS was populated).
             for (net_id, net_res) in req.network_resources {
-                if !state.network_registry.contains_key(&net_id) {
+                if !state.placement_hold.startup && !state.network_registry.contains_key(&net_id) {
                     let status = auto_registered_network_status(&state, &net_id, &net_res);
                     state.network_registry.insert(net_id.clone(), status);
                     needs_rebalance = true;
@@ -24144,7 +24311,7 @@ mod copy_discipline_tests {
 #[cfg(test)]
 mod central_backup_tests {
     use super::*;
-    use crate::central_backup::{BackupCatalog, OwnerBackupConfig};
+    use crate::central_backup::{BackupCatalog, LoadSourceRecord, OwnerBackupConfig};
     use proto::distributed_neuromorphic_server::DistributedNeuromorphic;
 
     fn temp_root(name: &str) -> PathBuf {
@@ -24883,6 +25050,138 @@ mod central_backup_tests {
                 .await
                 .is_none()
         );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    fn worker_join(node_id: &str, network_id: &str) -> JoinRequest {
+        JoinRequest {
+            node_id: node_id.to_owned(),
+            address: "127.0.0.1:65534".to_owned(),
+            resources: Some(Resources::default()),
+            network_resources: HashMap::from([(
+                network_id.to_owned(),
+                NetworkResources {
+                    num_neurons: 3,
+                    layer_neuron_counts: HashMap::from([(0, 3)]),
+                    avg_step_time_ms: 1.0,
+                    load_fingerprint: 0,
+                },
+            )]),
+            ..Default::default()
+        }
+    }
+
+    fn test_record(hosted: &[u32], redundant: &[u32], fingerprint: u64) -> LoadSourceRecord {
+        LoadSourceRecord {
+            hosted: hosted.to_vec(),
+            redundant: redundant.to_vec(),
+            desired_aarnn_depth: 1,
+            neuron_model: "aarnn".to_owned(),
+            learning_rule: "aarnn".to_owned(),
+            seed: 1,
+            fingerprint,
+            backup_seq: None,
+            issued_at_ms: 1,
+        }
+    }
+
+    fn queued_nodes(state: &NodeState, network_id: &str) -> Vec<String> {
+        let mut nodes = state
+            .pending_commands
+            .iter()
+            .filter(|(_, queue)| {
+                queue.iter().any(|command| {
+                    command.network_id == network_id
+                        && command.r#type == proto::network_command::CommandType::LoadNetwork as i32
+                })
+            })
+            .map(|(node_id, _)| node_id.clone())
+            .collect::<Vec<_>>();
+        nodes.sort();
+        nodes
+    }
+
+    // 12 Dec 2026: joins during startup auto-registered the network with
+    // defaults and placed it before the configured network was registered.
+    #[tokio::test]
+    async fn placement_waits_for_registration_and_the_recorded_nodes() {
+        let root = temp_root("settle");
+        let orchestrator = orchestrator_with_backups(&root).await;
+        orchestrator.hold_placement_for_startup().await;
+        let (_, payload) = fresh_single_neuron_snapshot(1, NeuronModel::Aarnn, Learning::Aarnn)
+            .expect("fresh snapshot");
+        // A worker joins while the startup networks are still being read.
+        orchestrator
+            .join(Request::new(worker_join("qc02", "other")))
+            .await
+            .expect("joined");
+        orchestrator.rebalance_networks().await;
+        {
+            let state = orchestrator.state.read().await;
+            assert!(!state.network_registry.contains_key("other"));
+            assert!(state.pending_commands.values().all(Vec::is_empty));
+        }
+        // Registered: qc02 and qc03 ran it before the restart.
+        register_network(&orchestrator, "net", &payload, 1, &["qc02"], &[]).await;
+        {
+            let mut state = orchestrator.state.write().await;
+            let store = state.owner_backups.as_mut().unwrap();
+            store.set_record("net", "qc02", test_record(&[0], &[], 11));
+            store.set_record("net", "qc03", test_record(&[0], &[0], 12));
+            state.release_startup_placement_hold(Duration::from_secs(60));
+        }
+        orchestrator.rebalance_networks().await;
+        assert!(
+            queued_nodes(&*orchestrator.state.read().await, "net").is_empty(),
+            "qc03 has not joined: placement waits"
+        );
+        register_network(&orchestrator, "net", &payload, 1, &["qc02", "qc03"], &[]).await;
+        orchestrator.rebalance_networks().await;
+        assert!(
+            !queued_nodes(&*orchestrator.state.read().await, "net").is_empty(),
+            "every recorded node joined: placed"
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn placement_starts_without_a_missing_node_after_the_settle_window() {
+        let root = temp_root("settle-timeout");
+        let orchestrator = orchestrator_with_backups(&root).await;
+        let (_, payload) = fresh_single_neuron_snapshot(1, NeuronModel::Aarnn, Learning::Aarnn)
+            .expect("fresh snapshot");
+        register_network(&orchestrator, "net", &payload, 1, &["qc02"], &[]).await;
+        {
+            let mut state = orchestrator.state.write().await;
+            state.owner_backups.as_mut().unwrap().set_record(
+                "net",
+                "gone",
+                test_record(&[0], &[], 11),
+            );
+            state.release_startup_placement_hold(Duration::from_millis(1));
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        orchestrator.rebalance_networks().await;
+        assert_eq!(
+            queued_nodes(&*orchestrator.state.read().await, "net"),
+            vec!["qc02".to_owned()]
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn a_network_without_payload_or_backup_is_not_placed() {
+        let root = temp_root("no-payload");
+        let orchestrator = orchestrator_with_backups(&root).await;
+        orchestrator
+            .join(Request::new(worker_join("qc02", "reported")))
+            .await
+            .expect("joined");
+        orchestrator.rebalance_networks().await;
+        let state = orchestrator.state.read().await;
+        assert!(state.network_registry.contains_key("reported"));
+        assert!(queued_nodes(&state, "reported").is_empty());
+        assert!(state.network_registry["reported"].distribution.is_empty());
         let _ = std::fs::remove_dir_all(root);
     }
 

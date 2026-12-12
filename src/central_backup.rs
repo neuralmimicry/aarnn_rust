@@ -1093,6 +1093,11 @@ pub enum LoadPlan {
     Ready { fingerprint: u64 },
     /// The load issued for this assignment is still queued.
     Queued { fingerprint: u64 },
+    /// Nothing can be sent: the layers have no owner backup and the
+    /// orchestrator holds no payload. An empty "held payload" is never sent
+    /// as a restore: a worker applies an empty payload as a placement-only
+    /// change, so whatever copy it holds would become the owner.
+    Unavailable { warning: String },
     /// Send a load from `source` and record it.
     Issue {
         source: PlannedSource,
@@ -1107,6 +1112,7 @@ impl LoadPlan {
     pub fn fingerprint(&self) -> u64 {
         match self {
             Self::Ready { fingerprint } | Self::Queued { fingerprint } => *fingerprint,
+            Self::Unavailable { .. } => 0,
             Self::Issue { record, .. } => record.fingerprint,
         }
     }
@@ -1128,6 +1134,8 @@ pub struct LoadPlanInput<'a> {
     /// Load seed of the orchestrator's held payload (computed on demand:
     /// one pass over the payload, cached by the payload).
     pub held_seed: &'a dyn Fn() -> u64,
+    /// The orchestrator holds no payload for the network.
+    pub held_empty: bool,
     pub catalog: Option<&'a BackupCatalog>,
     /// A warm copy may be refreshed now (interval and per-network slot
     /// checked by the caller).
@@ -1318,6 +1326,13 @@ pub fn plan_load(input: &LoadPlanInput<'_>) -> LoadPlan {
         );
         warning = Some(warning.map_or(note.clone(), |warning| format!("{warning}; {note}")));
     }
+    if input.held_empty {
+        return LoadPlan::Unavailable {
+            warning: format!(
+                "no owner backup holds layers {load_layers:?} and the orchestrator holds no payload: nothing is loaded"
+            ),
+        };
+    }
     input.record_for(PlannedSource::Held, LoadReason::Restore, warning)
 }
 
@@ -1504,6 +1519,7 @@ mod tests {
             reported,
             queued: None,
             held_seed: &held_seed,
+            held_empty: false,
             catalog,
             copy_refresh_after: Some(std::time::Duration::from_secs(1800)),
             copy_refresh_slot_free: true,
@@ -1874,6 +1890,19 @@ mod tests {
         std::fs::write(entry_path(&root, "shared", &entry), "{}").unwrap();
         assert!(verify_entry(&root, "shared", &entry).is_err());
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn an_empty_held_payload_is_never_sent_as_a_restore() {
+        let mut plan = input(&[0], &[], None, None, None, 1_000);
+        plan.held_empty = true;
+        assert!(matches!(plan_load(&plan), LoadPlan::Unavailable { .. }));
+        // A layer with a backup still restores from it.
+        let catalog = catalog(vec![entry(1, &[0], 500)]);
+        let mut plan = input(&[0], &[], None, None, Some(&catalog), 1_000);
+        plan.held_empty = true;
+        let (source, ..) = issued(plan_load(&plan));
+        assert_eq!(seq_of(&source), Some(1));
     }
 
     #[test]

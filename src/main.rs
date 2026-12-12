@@ -4012,6 +4012,9 @@ fn main() -> anyhow::Result<()> {
                                 }
                             }
                         }
+                        state.release_startup_placement_hold(
+                            crate::distributed::placement_settle_window(),
+                        );
                     }
                     node.rebalance_networks().await;
                 });
@@ -4987,6 +4990,9 @@ async fn start_distributed(args: &Cli) -> anyhow::Result<crate::distributed::Dis
         .map_err(|error| anyhow::anyhow!(error))?;
     let node = DistributedNode::new(node_id.clone(), args.orchestrator);
     if args.orchestrator {
+        // No placement until the startup networks are registered (after
+        // this returns): joins are accepted from the moment gRPC is up.
+        node.hold_placement_for_startup().await;
         if let Some(address) = args.orchestrator_addr.as_deref() {
             node.state.write().await._orchestrator_addr = Some(address.to_string());
         }
