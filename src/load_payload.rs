@@ -31,6 +31,15 @@ pub const LOAD_PAYLOAD_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 /// Largest payload a worker accepts, as a guard against a corrupt length.
 pub const LOAD_PAYLOAD_MAX_BYTES: u64 = 64 * 1024 * 1024 * 1024;
 
+/// While a fetch waits for a serving slot, an empty frame goes out this
+/// often, so the worker's [`LOAD_PAYLOAD_IDLE_TIMEOUT`] (the same on every
+/// release) does not abort it.
+pub const LOAD_PAYLOAD_KEEPALIVE: Duration = Duration::from_secs(10);
+
+/// A worker that takes no frame for this long has given up (its own idle
+/// timeout is shorter): the stream ends and frees its serving slot.
+pub const LOAD_PAYLOAD_SEND_TIMEOUT: Duration = Duration::from_secs(60);
+
 /// Whether a `LoadNetwork` command arrived by reference and still needs its
 /// payload fetched.
 pub fn needs_fetch(command: &NetworkCommand) -> bool {
@@ -111,6 +120,81 @@ pub fn stream_file_chunks(
         }
     }
     Ok(())
+}
+
+/// An empty frame that only shows the stream is alive. Every release's
+/// [`assemble`] accepts it: it follows the `offset` bytes received so far,
+/// agrees on the total and is not final.
+pub fn keepalive_chunk(offset: u64, total_bytes: u64) -> LoadPayloadChunk {
+    LoadPayloadChunk {
+        offset,
+        total_bytes,
+        payload: Vec::new(),
+        final_chunk: false,
+    }
+}
+
+/// How a forwarded payload stream ended.
+#[derive(Debug, PartialEq, Eq)]
+pub enum StreamEnd {
+    /// The final frame (or an error frame) went out.
+    Complete,
+    /// The worker went away, or took no frame within the send timeout.
+    ReceiverGone,
+    /// The payload is no longer wanted (its assignment was superseded)
+    /// after `sent_bytes` went out.
+    Superseded { sent_bytes: u64 },
+    /// The source ended before its final frame (a file read failed).
+    SourceEnded { sent_bytes: u64 },
+}
+
+/// Sends one frame; false if the worker is gone or takes none within
+/// `timeout`.
+pub async fn send_frame(
+    sender: &tokio::sync::mpsc::Sender<Result<LoadPayloadChunk, Status>>,
+    frame: Result<LoadPayloadChunk, Status>,
+    timeout: Duration,
+) -> bool {
+    matches!(
+        tokio::time::timeout(timeout, sender.send(frame)).await,
+        Ok(Ok(()))
+    )
+}
+
+/// Forwards `frames` to the worker, asking `wanted` before each one: a
+/// superseded payload stops mid-flight instead of finishing a transfer the
+/// worker would discard, and a worker that stops taking frames frees the
+/// stream after `send_timeout`. `sent` is told the bytes of each frame the
+/// worker took.
+pub async fn forward_frames<S>(
+    mut frames: S,
+    sender: &tokio::sync::mpsc::Sender<Result<LoadPayloadChunk, Status>>,
+    mut wanted: impl FnMut() -> bool,
+    mut sent: impl FnMut(u64),
+    send_timeout: Duration,
+) -> StreamEnd
+where
+    S: Stream<Item = Result<LoadPayloadChunk, Status>> + Unpin,
+{
+    let mut sent_bytes = 0u64;
+    while let Some(frame) = frames.next().await {
+        if !wanted() {
+            return StreamEnd::Superseded { sent_bytes };
+        }
+        let (bytes, last) = match &frame {
+            Ok(chunk) => (chunk.payload.len() as u64, chunk.final_chunk),
+            Err(_) => (0, true),
+        };
+        if !send_frame(sender, frame, send_timeout).await {
+            return StreamEnd::ReceiverGone;
+        }
+        sent(bytes);
+        sent_bytes += bytes;
+        if last {
+            return StreamEnd::Complete;
+        }
+    }
+    StreamEnd::SourceEnded { sent_bytes }
 }
 
 /// Reassembles a streamed payload, checking that the frames are contiguous,
@@ -288,6 +372,112 @@ mod tests {
             assemble(failed, payload.len() as u64, LOAD_PAYLOAD_IDLE_TIMEOUT)
                 .await
                 .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn keepalive_frames_never_disturb_assembly() {
+        // A queued fetch first gets empty frames at offset 0; a stream may
+        // also carry them between data frames.
+        let payload = vec![3u8; 2 * LOAD_PAYLOAD_CHUNK_BYTES + 9];
+        let total = payload.len() as u64;
+        let mut frames = vec![keepalive_chunk(0, total), keepalive_chunk(0, total)];
+        for frame in chunks(Arc::new(command(payload.clone()))) {
+            let next = frame.offset + frame.payload.len() as u64;
+            let last = frame.final_chunk;
+            frames.push(frame);
+            if !last {
+                frames.push(keepalive_chunk(next, total));
+            }
+        }
+        let assembled = assemble(stream_of(frames), total, LOAD_PAYLOAD_IDLE_TIMEOUT)
+            .await
+            .expect("keepalives are accepted");
+        assert_eq!(assembled, payload);
+    }
+
+    #[tokio::test]
+    async fn a_superseded_payload_stops_mid_flight() {
+        let payload = vec![5u8; 4 * LOAD_PAYLOAD_CHUNK_BYTES];
+        let frames = || tokio_stream::iter(chunks(Arc::new(command(payload.clone()))).map(Ok));
+
+        // Wanted for two frames, then superseded.
+        let (sender, mut receiver) = tokio::sync::mpsc::channel(8);
+        let mut asked = 0;
+        let end = forward_frames(
+            frames(),
+            &sender,
+            || {
+                asked += 1;
+                asked <= 2
+            },
+            |_| {},
+            LOAD_PAYLOAD_SEND_TIMEOUT,
+        )
+        .await;
+        assert_eq!(
+            end,
+            StreamEnd::Superseded {
+                sent_bytes: 2 * LOAD_PAYLOAD_CHUNK_BYTES as u64
+            }
+        );
+        drop(sender);
+        let mut received = 0;
+        while receiver.recv().await.is_some() {
+            received += 1;
+        }
+        assert_eq!(received, 2);
+
+        // Wanted throughout: every frame goes out.
+        let (sender, mut receiver) = tokio::sync::mpsc::channel(8);
+        let mut taken = Vec::new();
+        let end = forward_frames(
+            frames(),
+            &sender,
+            || true,
+            |bytes| taken.push(bytes),
+            LOAD_PAYLOAD_SEND_TIMEOUT,
+        )
+        .await;
+        assert_eq!(end, StreamEnd::Complete);
+        assert_eq!(taken, vec![LOAD_PAYLOAD_CHUNK_BYTES as u64; 4]);
+        drop(sender);
+        let mut received = 0;
+        while receiver.recv().await.is_some() {
+            received += 1;
+        }
+        assert_eq!(received, 4);
+
+        // A worker that takes no frame frees the stream.
+        let (sender, receiver) = tokio::sync::mpsc::channel(1);
+        let end = forward_frames(
+            frames(),
+            &sender,
+            || true,
+            |_| {},
+            Duration::from_millis(20),
+        )
+        .await;
+        assert_eq!(end, StreamEnd::ReceiverGone);
+        drop(receiver);
+
+        // A source that ends early is reported, not taken as complete.
+        let (sender, _receiver) = tokio::sync::mpsc::channel(8);
+        let mut partial = chunks(Arc::new(command(payload.clone()))).collect::<Vec<_>>();
+        partial.truncate(1);
+        let end = forward_frames(
+            stream_of(partial),
+            &sender,
+            || true,
+            |_| {},
+            LOAD_PAYLOAD_SEND_TIMEOUT,
+        )
+        .await;
+        assert_eq!(
+            end,
+            StreamEnd::SourceEnded {
+                sent_bytes: LOAD_PAYLOAD_CHUNK_BYTES as u64
+            }
         );
     }
 
