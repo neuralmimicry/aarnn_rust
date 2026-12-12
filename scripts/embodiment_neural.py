@@ -328,7 +328,7 @@ def nao_hearing():
 NAO_SONAR_RAD=.35
 
 # NAO V6 sensors (Aldebaran NAO6 technical docs; poses from the NAO V50 URDF
-# and the Webots R2025a Nao.proto, V5):
+# and the Webots Nao.proto, V5, unchanged R2025a-R2027a):
 # - sonar: chest transducers at (0.0477, +-0.0416, 0.0509) m in the torso
 #   frame, axis 25.8 deg out and 13.6 deg down (Webots US2/US4 rotation),
 #   60 deg cone (aperture 1.04 rad), V6 range 0.20-0.80 m (below 0.20 m only
