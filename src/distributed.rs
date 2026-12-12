@@ -770,6 +770,320 @@ fn pending_load_delivery(
     due.then(|| pending.command().clone())
 }
 
+/// `NM_LOAD_PAYLOAD_FETCH_CONCURRENCY` (default 2): how many load payloads
+/// the orchestrator streams at once (F). A restarted cluster used to start
+/// every node's multi-GB fetch together, which starved the heartbeats and
+/// got nodes evicted mid-fetch (12 Dec 2026).
+const LOAD_PAYLOAD_CONCURRENCY_ENV: &str = "NM_LOAD_PAYLOAD_FETCH_CONCURRENCY";
+const LOAD_PAYLOAD_CONCURRENCY_DEFAULT: usize = 2;
+/// How often a waiting warm-copy fetch checks for a free serving slot.
+const WARM_FETCH_POLL: Duration = Duration::from_millis(250);
+
+fn parse_load_payload_concurrency(value: Option<&str>) -> usize {
+    value
+        .and_then(|value| value.trim().parse::<usize>().ok())
+        .filter(|permits| *permits > 0)
+        .unwrap_or(LOAD_PAYLOAD_CONCURRENCY_DEFAULT)
+}
+
+/// Whether a `LoadNetwork` command makes its node an owner (it has an
+/// active layer, or it is a whole-network load) rather than a warm copy.
+fn load_owns_layers(command: &NetworkCommand) -> bool {
+    if command.layers.is_empty() {
+        return command.redundant_layers.is_empty();
+    }
+    command
+        .layers
+        .iter()
+        .any(|layer| !command.redundant_layers.contains(layer))
+}
+
+/// Open payload streams of one node, and when one last took a data frame.
+struct ActivePayloadFetches {
+    open: usize,
+    progressed: std::time::Instant,
+}
+
+/// Bounds how many load payloads are streamed at once (F): owners take a
+/// serving slot before any warm copy, and the open streams show which
+/// nodes are busy taking a payload (G: alive even if heartbeats lag).
+#[derive(Clone)]
+struct LoadPayloadGate {
+    permits: Arc<tokio::sync::Semaphore>,
+    owners_waiting: Arc<std::sync::atomic::AtomicUsize>,
+    active: Arc<std::sync::Mutex<HashMap<String, ActivePayloadFetches>>>,
+}
+
+/// Counts an owner waiting for a serving slot while it exists.
+struct OwnerWaiting(Arc<std::sync::atomic::AtomicUsize>);
+
+impl Drop for OwnerWaiting {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+    }
+}
+
+/// One open payload stream of a node (see [`LoadPayloadGate::track`]).
+struct PayloadFetchGuard {
+    active: Arc<std::sync::Mutex<HashMap<String, ActivePayloadFetches>>>,
+    node_id: String,
+}
+
+impl PayloadFetchGuard {
+    /// The worker took a data frame.
+    fn progressed(&self) {
+        let mut active = self
+            .active
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(fetches) = active.get_mut(&self.node_id) {
+            fetches.progressed = std::time::Instant::now();
+        }
+    }
+}
+
+impl Drop for PayloadFetchGuard {
+    fn drop(&mut self) {
+        let mut active = self
+            .active
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(fetches) = active.get_mut(&self.node_id) {
+            fetches.open = fetches.open.saturating_sub(1);
+            if fetches.open == 0 {
+                active.remove(&self.node_id);
+            }
+        }
+    }
+}
+
+impl LoadPayloadGate {
+    fn new(permits: usize) -> Self {
+        Self {
+            permits: Arc::new(tokio::sync::Semaphore::new(permits.max(1))),
+            owners_waiting: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            active: Arc::new(std::sync::Mutex::new(HashMap::new())),
+        }
+    }
+
+    fn from_env() -> Self {
+        Self::new(parse_load_payload_concurrency(
+            std::env::var(LOAD_PAYLOAD_CONCURRENCY_ENV).ok().as_deref(),
+        ))
+    }
+
+    /// A serving slot. Owners queue in order; a warm copy takes a slot only
+    /// while no owner waits for one.
+    async fn acquire(&self, owner: bool) -> tokio::sync::OwnedSemaphorePermit {
+        if owner {
+            self.owners_waiting
+                .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            let _waiting = OwnerWaiting(self.owners_waiting.clone());
+            return self
+                .permits
+                .clone()
+                .acquire_owned()
+                .await
+                .expect("the load payload gate is never closed");
+        }
+        loop {
+            if self
+                .owners_waiting
+                .load(std::sync::atomic::Ordering::Acquire)
+                == 0
+                && let Ok(permit) = self.permits.clone().try_acquire_owned()
+            {
+                return permit;
+            }
+            tokio::time::sleep(WARM_FETCH_POLL).await;
+        }
+    }
+
+    /// Registers an open payload stream of `node_id` until the guard drops.
+    fn track(&self, node_id: &str) -> PayloadFetchGuard {
+        let mut active = self
+            .active
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let fetches = active
+            .entry(node_id.to_owned())
+            .or_insert_with(|| ActivePayloadFetches {
+                open: 0,
+                progressed: std::time::Instant::now(),
+            });
+        fetches.open += 1;
+        fetches.progressed = std::time::Instant::now();
+        PayloadFetchGuard {
+            active: self.active.clone(),
+            node_id: node_id.to_owned(),
+        }
+    }
+
+    /// Nodes with an open payload stream that took a data frame within
+    /// `within` (keepalives of a queued fetch do not count: a dead worker's
+    /// connection can absorb those for hours).
+    fn progressing_nodes(&self, within: Duration) -> HashSet<String> {
+        let active = self
+            .active
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        active
+            .iter()
+            .filter(|(_, fetches)| fetches.open > 0 && fetches.progressed.elapsed() <= within)
+            .map(|(node_id, _)| node_id.clone())
+            .collect()
+    }
+}
+
+impl DistributedNode {
+    /// Streams the payload of one pending load to its worker (F). It waits
+    /// for a serving slot (owners first), keeping the worker's stream alive
+    /// meanwhile, and stops as soon as the assignment is superseded.
+    async fn serve_load_payload(
+        &self,
+        request: LoadPayloadRequest,
+        command: Arc<NetworkCommand>,
+        file: Option<Arc<BackupPayloadFile>>,
+        sender: mpsc::Sender<Result<LoadPayloadChunk, Status>>,
+    ) {
+        use crate::load_payload::{
+            LOAD_PAYLOAD_KEEPALIVE, LOAD_PAYLOAD_SEND_TIMEOUT, StreamEnd, forward_frames,
+            keepalive_chunk, send_frame,
+        };
+        let node_id = request.node_id;
+        let network_id = request.network_id;
+        let fingerprint = request.load_fingerprint;
+        let total_bytes = file
+            .as_ref()
+            .map_or(command.config_json.len() as u64, |file| file.bytes);
+        let owner = load_owns_layers(&command);
+        let fetch = self.load_payload_gate.track(&node_id);
+        let still_pending = || match self.state.try_read() {
+            Ok(state) => state.load_pending(&node_id, &network_id, fingerprint),
+            // Busy: assume so; the next frame asks again.
+            Err(_) => true,
+        };
+        let superseded = || {
+            Err(Status::aborted(format!(
+                "the load of network {network_id} with fingerprint {fingerprint} was superseded"
+            )))
+        };
+
+        let queued_at = std::time::Instant::now();
+        let acquire = self.load_payload_gate.acquire(owner);
+        tokio::pin!(acquire);
+        let permit = loop {
+            tokio::select! {
+                permit = &mut acquire => break permit,
+                _ = tokio::time::sleep(LOAD_PAYLOAD_KEEPALIVE) => {
+                    if !still_pending() {
+                        nm_log!(
+                            "[info] Load payload of network {} for {} not sent: superseded while it waited {:?} for a serving slot",
+                            network_id,
+                            node_id,
+                            queued_at.elapsed()
+                        );
+                        send_frame(&sender, superseded(), LOAD_PAYLOAD_SEND_TIMEOUT).await;
+                        return;
+                    }
+                    if !send_frame(
+                        &sender,
+                        Ok(keepalive_chunk(0, total_bytes)),
+                        LOAD_PAYLOAD_SEND_TIMEOUT,
+                    )
+                    .await
+                    {
+                        return;
+                    }
+                }
+            }
+        };
+        if queued_at.elapsed() >= LOAD_PAYLOAD_KEEPALIVE {
+            nm_log!(
+                "[info] Load payload of network {} for {} ({}) waited {:?} for a serving slot",
+                network_id,
+                node_id,
+                if owner { "owner" } else { "warm copy" },
+                queued_at.elapsed()
+            );
+        }
+        let wanted = || {
+            fetch.progressed();
+            still_pending()
+        };
+        let end = match file {
+            Some(file) => {
+                // The file is read on a blocking thread one frame ahead;
+                // when the forwarder stops, the reader stops with it.
+                let (frames, received) = mpsc::channel(2);
+                let reader = {
+                    let file = file.clone();
+                    tokio::task::spawn_blocking(move || {
+                        crate::load_payload::stream_file_chunks(&file.path, file.bytes, &frames)
+                    })
+                };
+                let end = forward_frames(
+                    tokio_stream::wrappers::ReceiverStream::new(received),
+                    &sender,
+                    wanted,
+                    LOAD_PAYLOAD_SEND_TIMEOUT,
+                )
+                .await;
+                if let Ok(Err(error)) = reader.await {
+                    drop(permit);
+                    nm_err!(
+                        "[alert] Owner backup {} of network {} cannot be served ({}): it is no longer used",
+                        file.seq,
+                        file.network_id,
+                        error
+                    );
+                    send_frame(
+                        &sender,
+                        Err(Status::not_found(format!(
+                            "backup {} of network {} is unreadable",
+                            file.seq, file.network_id
+                        ))),
+                        LOAD_PAYLOAD_SEND_TIMEOUT,
+                    )
+                    .await;
+                    self.invalidate_owner_backup(&file.network_id, file.seq)
+                        .await;
+                    return;
+                }
+                end
+            }
+            None => {
+                forward_frames(
+                    tokio_stream::iter(crate::load_payload::chunks(command).map(Ok)),
+                    &sender,
+                    wanted,
+                    LOAD_PAYLOAD_SEND_TIMEOUT,
+                )
+                .await
+            }
+        };
+        drop(permit);
+        match end {
+            StreamEnd::Superseded { sent_bytes } => {
+                nm_log!(
+                    "[info] Load payload of network {} for {} stopped at {} of {} bytes: the assignment was superseded",
+                    network_id,
+                    node_id,
+                    sent_bytes,
+                    total_bytes
+                );
+                send_frame(&sender, superseded(), LOAD_PAYLOAD_SEND_TIMEOUT).await;
+            }
+            StreamEnd::ReceiverGone => nm_log!(
+                "[info] Load payload of network {} for {} ended: the worker stopped taking frames",
+                network_id,
+                node_id
+            ),
+            StreamEnd::Complete | StreamEnd::SourceEnded { .. } => {}
+        }
+    }
+}
+
 fn enqueue_pending_command(
     pending_commands: &mut HashMap<String, Vec<PendingCommand>>,
     node_id: String,
@@ -7758,6 +8072,20 @@ impl NodeState {
     /// sensory ingress metadata. Callers should use this instead of inserting
     /// directly into `networks`, which would leave the dashboard and RPC
     /// bridge without the brain's sensory contract.
+    /// Whether `node_id` still has the exact load `fingerprint` of
+    /// `network_id` queued: a superseded load is replaced or removed.
+    fn load_pending(&self, node_id: &str, network_id: &str, fingerprint: u64) -> bool {
+        self.pending_commands
+            .get(node_id)
+            .into_iter()
+            .flatten()
+            .any(|pending| {
+                pending.r#type == proto::network_command::CommandType::LoadNetwork as i32
+                    && pending.network_id == network_id
+                    && pending.load_fingerprint() == Some(fingerprint)
+            })
+    }
+
     /// D7: a restarted orchestrator resumes the placement its issued loads
     /// describe, so the workers that still run them are kept (the placement
     /// pass replans only when a recorded node does not come back).
@@ -8140,6 +8468,9 @@ pub struct DistributedNode {
     /// the worker was OOM-killed (29 Nov 2026). Waiting requests stay
     /// cancellable; only the running export holds the permit.
     snapshot_export_gate: Arc<tokio::sync::Semaphore>,
+    /// Orchestrator: bounds the load payloads streamed at once, owners
+    /// first (`NM_LOAD_PAYLOAD_FETCH_CONCURRENCY`, F).
+    load_payload_gate: LoadPayloadGate,
     /// The orchestrator's relay queues of received spike batches, one per
     /// target node (see [`SpikeRelayTarget`]).
     spike_relay_queues: Arc<std::sync::Mutex<HashMap<String, SpikeRelayTarget>>>,
@@ -8371,6 +8702,7 @@ impl DistributedNode {
             network_resource_cache: Arc::new(std::sync::RwLock::new(HashMap::new())),
             rebalance_gate: Arc::new(tokio::sync::Mutex::new(())),
             snapshot_export_gate: Arc::new(tokio::sync::Semaphore::new(1)),
+            load_payload_gate: LoadPayloadGate::from_env(),
             spike_relay_queues: Arc::new(std::sync::Mutex::new(HashMap::new())),
             spike_relays_dropped: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             migration_executor_registry:
@@ -15830,7 +16162,7 @@ impl DistributedNeuromorphic for DistributedNode {
         // Serve only the exact command still queued for this worker. A
         // superseded assignment is not found, so the worker drops it and
         // takes the replacement from a later heartbeat.
-        let command = {
+        let (command, file) = {
             let state = self.state.read().await;
             state
                 .pending_commands
@@ -15850,41 +16182,13 @@ impl DistributedNeuromorphic for DistributedNode {
                 req.network_id, req.load_fingerprint, req.node_id
             ))
         })?;
+        // F: the stream opens at once; the payload follows when a serving
+        // slot is free (owners first), with keepalive frames meanwhile.
         let (sender, receiver) = mpsc::channel(4);
-        match command {
-            (_, Some(file)) => {
-                let node = self.clone();
-                tokio::task::spawn_blocking(move || {
-                    if let Err(error) =
-                        crate::load_payload::stream_file_chunks(&file.path, file.bytes, &sender)
-                    {
-                        nm_err!(
-                            "[alert] Owner backup {} of network {} cannot be served ({}): it is no longer used",
-                            file.seq,
-                            file.network_id,
-                            error
-                        );
-                        let _ = sender.blocking_send(Err(Status::not_found(format!(
-                            "backup {} of network {} is unreadable",
-                            file.seq, file.network_id
-                        ))));
-                        tokio::runtime::Handle::current().spawn(async move {
-                            node.invalidate_owner_backup(&file.network_id, file.seq)
-                                .await;
-                        });
-                    }
-                });
-            }
-            (command, None) => {
-                tokio::spawn(async move {
-                    for chunk in crate::load_payload::chunks(command) {
-                        if sender.send(Ok(chunk)).await.is_err() {
-                            break;
-                        }
-                    }
-                });
-            }
-        }
+        let node = self.clone();
+        tokio::spawn(async move {
+            node.serve_load_payload(req, command, file, sender).await;
+        });
         Ok(Response::new(tokio_stream::wrappers::ReceiverStream::new(
             receiver,
         )))
@@ -18340,6 +18644,145 @@ mod tests {
                 .get("worker-a")
                 .is_none_or(Vec::is_empty)
         );
+    }
+
+    #[test]
+    fn load_payload_fetch_concurrency_and_owner_detection() {
+        assert_eq!(parse_load_payload_concurrency(None), 2);
+        assert_eq!(parse_load_payload_concurrency(Some(" 3 ")), 3);
+        assert_eq!(parse_load_payload_concurrency(Some("0")), 2);
+        assert_eq!(parse_load_payload_concurrency(Some("many")), 2);
+        let owns = |layers: Vec<u32>, redundant_layers: Vec<u32>| {
+            load_owns_layers(&NetworkCommand {
+                layers,
+                redundant_layers,
+                ..Default::default()
+            })
+        };
+        assert!(owns(vec![], vec![]));
+        assert!(owns(vec![0, 1], vec![1]));
+        assert!(!owns(vec![0, 1], vec![0, 1]));
+    }
+
+    #[tokio::test]
+    async fn owners_take_load_payload_slots_before_warm_copies() {
+        let gate = LoadPayloadGate::new(1);
+        let held = gate.acquire(false).await;
+        let order = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let waiter = |owner: bool| {
+            let gate = gate.clone();
+            let order = order.clone();
+            tokio::spawn(async move {
+                let permit = gate.acquire(owner).await;
+                order
+                    .lock()
+                    .unwrap()
+                    .push(if owner { "owner" } else { "warm" });
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                drop(permit);
+            })
+        };
+        // The warm copy asked first, but an owner waiting goes first.
+        let warm = waiter(false);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let owner = waiter(true);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        drop(held);
+        owner.await.unwrap();
+        warm.await.unwrap();
+        assert_eq!(*order.lock().unwrap(), vec!["owner", "warm"]);
+    }
+
+    #[tokio::test]
+    async fn a_load_payload_waits_for_a_slot_and_stops_when_superseded() {
+        use crate::load_payload::{LOAD_PAYLOAD_CHUNK_BYTES, LOAD_PAYLOAD_IDLE_TIMEOUT, assemble};
+        use proto::distributed_neuromorphic_server::DistributedNeuromorphic;
+        use tokio_stream::StreamExt;
+
+        let mut node = DistributedNode::new("orch".to_string(), true);
+        node.load_payload_gate = LoadPayloadGate::new(1);
+        let total = 16 * LOAD_PAYLOAD_CHUNK_BYTES;
+        let enqueue = |fill: u8| {
+            let node = node.clone();
+            async move {
+                let mut state = node.state.write().await;
+                enqueue_pending_command(
+                    &mut state.pending_commands,
+                    "worker-a".to_owned(),
+                    NetworkCommand {
+                        r#type: proto::network_command::CommandType::LoadNetwork as i32,
+                        network_id: "alpha".to_owned(),
+                        config_json: vec![fill; total],
+                        layers: vec![0],
+                        desired_aarnn_depth: 3,
+                        ..Default::default()
+                    },
+                );
+                state.pending_commands["worker-a"]
+                    .last()
+                    .and_then(PendingCommand::load_fingerprint)
+                    .expect("load fingerprint")
+            }
+        };
+        let fetch = |load_fingerprint: u64| {
+            Request::new(LoadPayloadRequest {
+                node_id: "worker-a".to_owned(),
+                network_id: "alpha".to_owned(),
+                load_fingerprint,
+            })
+        };
+
+        // Every slot busy: the stream opens and the payload follows when
+        // the slot frees.
+        let fingerprint = enqueue(1).await;
+        let held = node.load_payload_gate.acquire(true).await;
+        let frames = node
+            .fetch_load_payload(fetch(fingerprint))
+            .await
+            .expect("fetch accepted")
+            .into_inner();
+        let fetched = tokio::spawn(assemble(frames, total as u64, LOAD_PAYLOAD_IDLE_TIMEOUT));
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(!fetched.is_finished(), "no payload without a slot");
+        drop(held);
+        let fetched = fetched
+            .await
+            .unwrap()
+            .expect("the payload streams once the slot frees");
+        assert_eq!(fetched, vec![1; total]);
+
+        // A newer assignment supersedes the stream mid-flight: it ends
+        // with an error before its final frame and frees the slot.
+        let first = enqueue(2).await;
+        let mut frames = node
+            .fetch_load_payload(fetch(first))
+            .await
+            .expect("fetch accepted")
+            .into_inner();
+        let frame = frames.next().await.expect("a frame").expect("data");
+        let mut received = frame.payload.len();
+        let second = enqueue(3).await;
+        assert_ne!(first, second);
+        let mut ended = None;
+        while let Some(frame) = frames.next().await {
+            match frame {
+                Ok(frame) => {
+                    assert!(!frame.final_chunk, "a superseded payload never completes");
+                    received += frame.payload.len();
+                }
+                Err(status) => {
+                    ended = Some(status);
+                    break;
+                }
+            }
+        }
+        let status = ended.expect("the superseded stream ends with an error");
+        assert_eq!(status.code(), tonic::Code::Aborted);
+        assert!(received < total, "stopped at {received} of {total} bytes");
+        let _slot =
+            tokio::time::timeout(Duration::from_secs(5), node.load_payload_gate.acquire(true))
+                .await
+                .expect("the slot is free again");
     }
 
     #[tokio::test]

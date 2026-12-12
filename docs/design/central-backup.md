@@ -538,3 +538,13 @@ lost a layer's live state, and lowered the desired AARNN depth. The fixes:
   from an owner; others get one `[alert]`. Records written before this
   change are trusted for their active layers if they carried a payload, not
   if they were an empty held payload.
+- **Bounded payload fan-out.** The orchestrator streams at most
+  `NM_LOAD_PAYLOAD_FETCH_CONCURRENCY` (default 2) load payloads at once.
+  A load with an active layer (or a whole-network load) takes a free slot
+  before any warm copy. A queued fetch's stream opens at once and gets an
+  empty keepalive frame every 10 s, which every worker release (388aa55
+  included) accepts, so its 30 s idle timeout does not fire. Before each
+  frame the stream checks that its exact load is still queued: a superseded
+  stream stops mid-flight with `ABORTED`, and the worker takes the
+  replacement from a later heartbeat. A worker that takes no frame for 60 s
+  frees its slot.
