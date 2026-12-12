@@ -518,6 +518,18 @@ lost a layer's live state, and lowered the desired AARNN depth. The fixes:
   than the newest backup was promoted, another node reloaded, and the
   restarted worker became a warm copy (local end-to-end run against 388aa55
   workers, 12 Dec 2026). Without restore points the rule is unchanged.
+  The restore keeps the layers for `NM_PRIMARY_LOAD_GRACE_SECS` (default
+  60 s, the same grace a newly assigned primary gets to load), counted from
+  the first restore issued since the node last reported the network, not
+  from when it became primary. Only a report of the network closes the
+  window (or the layers moving): a rejoin does not open a new one. A primary
+  that is still not reporting the network after the grace (its restore was
+  refused for memory, it ran out of memory, its backup could not be read or
+  fetched, or it crashed while importing and restarted before eviction) is
+  stale: the rule moves its layers to the nodes still running the network
+  (a node that holds a layer warm beside live layers is promoted
+  placement-only), the primary is unloaded, and the expiry is logged once
+  as an `[alert]`.
 - **Networks known only from their backups.** A network with an owner backup
   catalog that is not in the startup spec (for example `drosophila_banc_0`,
   auto-registered when sm00's worker joins) counts as known: its pins and
