@@ -410,9 +410,14 @@ pub struct LoadSourceRecord {
     pub seed: u64,
     /// Fingerprint of the complete load command.
     pub fingerprint: u64,
-    /// Backup entry the payload came from; `None` for the held payload.
+    /// Backup entry the payload came from; `None` for the held payload. For
+    /// a placement-only load, the entry the live state it keeps came from.
     pub backup_seq: Option<u64>,
     pub issued_at_ms: u64,
+    /// A placement-only load (empty payload): the load fingerprint of the
+    /// live state it changes, which the node reports until it applies it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub placement_base: Option<u64>,
 }
 
 impl LoadSourceRecord {
@@ -1243,6 +1248,16 @@ pub enum PlannedSource {
     Held,
     /// A central owner backup.
     Backup(BackupEntry),
+    /// No payload: a placement-only change the worker applies to the
+    /// network it runs, keeping its live state (supported by every release
+    /// that fetches payloads by reference: an empty payload is never decoded).
+    PlacementOnly,
+}
+
+/// Load seed of an empty payload: the fingerprint seed of a placement-only
+/// load, as a worker computes it over the empty bytes it receives.
+pub fn empty_payload_seed() -> u64 {
+    LoadSeed::new(0).finish()
 }
 
 /// Why a load is sent.
@@ -1251,8 +1266,9 @@ pub enum LoadReason {
     /// The node has no live state of these layers (new placement, restarted
     /// node or orchestrator, promoted warm copy): restore from backups.
     Restore,
-    /// A running owner's placement changed: resend the bytes it runs, so
-    /// the worker changes placement only and keeps its live state.
+    /// A running node's placement changed: an empty payload, so the worker
+    /// changes placement only and keeps its live state (owner, or a warm
+    /// copy that stays warm).
     KeepLiveState,
     /// A held warm copy is reloaded from a newer owner backup.
     CopyRefresh,
@@ -1340,6 +1356,7 @@ impl LoadPlanInput<'_> {
         let (seed, backup_seq) = match &source {
             PlannedSource::Held => ((self.held_seed)(), None),
             PlannedSource::Backup(entry) => (entry.load_seed, Some(entry.seq)),
+            PlannedSource::PlacementOnly => (empty_payload_seed(), None),
         };
         let record = LoadSourceRecord {
             hosted: self.hosted.to_vec(),
@@ -1358,7 +1375,40 @@ impl LoadPlanInput<'_> {
             ),
             backup_seq,
             issued_at_ms: self.now_ms,
+            placement_base: None,
         };
+        LoadPlan::Issue {
+            source,
+            record,
+            reason,
+            warning,
+        }
+    }
+
+    /// A placement-only load of a node that runs `previous` (or its base):
+    /// the record keeps where the live state came from and when.
+    fn placement_only(
+        &self,
+        previous: &LoadSourceRecord,
+        base: u64,
+        warning: Option<String>,
+    ) -> LoadPlan {
+        let LoadPlan::Issue {
+            source,
+            mut record,
+            reason,
+            warning,
+        } = self.record_for(
+            PlannedSource::PlacementOnly,
+            LoadReason::KeepLiveState,
+            warning,
+        )
+        else {
+            unreachable!("record_for always issues");
+        };
+        record.backup_seq = previous.backup_seq;
+        record.issued_at_ms = previous.issued_at_ms;
+        record.placement_base = Some(base);
         LoadPlan::Issue {
             source,
             record,
@@ -1410,11 +1460,17 @@ pub fn plan_load(input: &LoadPlanInput<'_>) -> LoadPlan {
             input.learning_rule,
         )
     });
-    let healthy = record.is_some_and(|record| input.reported == Some(record.fingerprint));
+    // The node runs the issued load, or still runs the live state an issued
+    // placement-only change applies to.
+    let runs_record = record.is_some_and(|record| input.reported == Some(record.fingerprint));
+    let healthy = runs_record
+        || record.is_some_and(|record| {
+            record.placement_base.is_some() && input.reported == record.placement_base
+        });
     let active = input.active();
     let mut warning = None;
     if let Some(record) = record {
-        if describes && healthy {
+        if describes && runs_record {
             if active.is_empty()
                 && input.copy_refresh_slot_free
                 && input.copy_refresh_after.is_some_and(|after| {
@@ -1444,42 +1500,35 @@ pub fn plan_load(input: &LoadPlanInput<'_>) -> LoadPlan {
             };
         }
         let live = record.active();
+        let base = input.reported.unwrap_or(record.fingerprint);
         if healthy && !live.is_empty() {
             let gained = active
                 .iter()
                 .copied()
                 .filter(|layer| !live.contains(layer))
                 .collect::<Vec<_>>();
-            let same_bytes = match record.backup_seq {
-                Some(seq) => input
-                    .catalog
-                    .and_then(|catalog| catalog.entry(seq))
-                    .filter(|entry| !entry.invalid)
-                    .map(|entry| PlannedSource::Backup(entry.clone())),
-                None => (record.seed == (input.held_seed)()).then_some(PlannedSource::Held),
-            };
-            if let Some(source) = same_bytes {
-                let behind = input.catalog.map_or_else(Vec::new, |catalog| {
-                    gained
-                        .iter()
-                        .copied()
-                        .filter(|layer| {
-                            catalog
-                                .latest_for_layer(*layer)
-                                .is_some_and(|latest| Some(latest.seq) != record.backup_seq)
-                        })
-                        .collect::<Vec<_>>()
-                });
-                let warning = (!behind.is_empty()).then(|| {
-                    format!(
-                        "keeps its live state of layers {live:?}; newly owned layers {behind:?} continue from its own replica, not from their newer owner backups (per-layer merge into a running runner is M4)"
-                    )
-                });
-                return input.record_for(source, LoadReason::KeepLiveState, warning);
-            }
-            warning = Some(format!(
-                "runs layers {live:?} but the bytes it loaded are gone: reloading it from the backups loses what it learned since"
-            ));
+            let behind = input.catalog.map_or_else(Vec::new, |catalog| {
+                gained
+                    .iter()
+                    .copied()
+                    .filter(|layer| {
+                        catalog
+                            .latest_for_layer(*layer)
+                            .is_some_and(|latest| Some(latest.seq) != record.backup_seq)
+                    })
+                    .collect::<Vec<_>>()
+            });
+            let warning = (!behind.is_empty()).then(|| {
+                format!(
+                    "keeps its live state of layers {live:?}; newly owned layers {behind:?} continue from its own replica, not from their newer owner backups (per-layer merge into a running runner is M4)"
+                )
+            });
+            return input.placement_only(record, base, warning);
+        }
+        if healthy && active.is_empty() {
+            // A warm copy that stays warm: its held state is kept (a copy
+            // refresh replaces it when one is due).
+            return input.placement_only(record, base, None);
         }
     }
     let load_layers = if active.is_empty() {
@@ -1672,6 +1721,7 @@ mod tests {
                 fingerprint: 2,
                 backup_seq: Some(1),
                 issued_at_ms: 3,
+                placement_base: None,
             },
         );
         save_load_sources(&root, "shared brain/1", &records).unwrap();
@@ -1727,7 +1777,7 @@ mod tests {
 
     fn seq_of(source: &PlannedSource) -> Option<u64> {
         match source {
-            PlannedSource::Held => None,
+            PlannedSource::Held | PlannedSource::PlacementOnly => None,
             PlannedSource::Backup(entry) => Some(entry.seq),
         }
     }
@@ -1869,8 +1919,8 @@ mod tests {
             Some(&catalog),
             1,
         )));
-        // qc00 failed: qc02 now also owns layer 2. It is sent the same bytes
-        // (a placement-only change on the worker), and told layer 2 lags.
+        // qc00 failed: qc02 now also owns layer 2. It is sent no payload (a
+        // placement-only change on the worker), and told layer 2 lags.
         let (source, moved, reason, warning) = issued(plan_load(&input(
             &[0, 1, 2],
             &[],
@@ -1880,14 +1930,35 @@ mod tests {
             5,
         )));
         assert_eq!(
-            (seq_of(&source), reason),
-            (Some(3), LoadReason::KeepLiveState)
+            (&source, reason),
+            (&PlannedSource::PlacementOnly, LoadReason::KeepLiveState)
         );
-        assert_eq!(moved.seed, record.seed);
+        assert_eq!(moved.seed, empty_payload_seed());
+        assert_eq!(
+            moved.seed,
+            crate::distributed::network_load_command_fingerprint_seed(&[])
+        );
+        assert_eq!(
+            (moved.backup_seq, moved.issued_at_ms, moved.placement_base),
+            (Some(3), record.issued_at_ms, Some(record.fingerprint)),
+            "the live state's origin and age are kept"
+        );
         assert!(warning.unwrap().contains("newly owned layers [2]"));
-        // Its bytes were pruned: reloaded from the backups, loudly.
+        // Placement changes again before it applied the first: it still runs
+        // the base state, so it is not reloaded.
+        let (source, again, ..) = issued(plan_load(&input(
+            &[0, 1],
+            &[1],
+            Some(&moved),
+            Some(record.fingerprint),
+            Some(&catalog),
+            6,
+        )));
+        assert_eq!(source, PlannedSource::PlacementOnly);
+        assert_eq!(again.placement_base, Some(record.fingerprint));
+        // Its bytes were pruned: no bytes are needed to keep the live state.
         let pruned = self::catalog(vec![entry(5, &[0, 1], 5_000)]);
-        let (source, _, reason, warning) = issued(plan_load(&input(
+        let (source, _, reason, _) = issued(plan_load(&input(
             &[0, 1, 2],
             &[],
             Some(&record),
@@ -1895,8 +1966,41 @@ mod tests {
             Some(&pruned),
             6,
         )));
-        assert_eq!((seq_of(&source), reason), (Some(5), LoadReason::Restore));
-        assert!(warning.unwrap().contains("bytes it loaded are gone"));
+        assert_eq!(
+            (source, reason),
+            (PlannedSource::PlacementOnly, LoadReason::KeepLiveState)
+        );
+        // Demoted to a warm copy, and a warm copy whose warm layers change:
+        // placement-only too.
+        let (source, demoted, ..) = issued(plan_load(&input(
+            &[0, 1],
+            &[0, 1],
+            Some(&record),
+            Some(record.fingerprint),
+            Some(&catalog),
+            7,
+        )));
+        assert_eq!(source, PlannedSource::PlacementOnly);
+        let (source, ..) = issued(plan_load(&input(
+            &[0, 1, 2],
+            &[0, 1, 2],
+            Some(&demoted),
+            Some(demoted.fingerprint),
+            Some(&catalog),
+            8,
+        )));
+        assert_eq!(source, PlannedSource::PlacementOnly);
+        // A restarted node (it reports neither) is restored from the backups.
+        let (source, _, reason, _) = issued(plan_load(&input(
+            &[0, 1, 2],
+            &[],
+            Some(&moved),
+            Some(0),
+            Some(&catalog),
+            9,
+        )));
+        assert_eq!(reason, LoadReason::Restore);
+        assert!(matches!(source, PlannedSource::Backup(_)));
     }
 
     #[test]

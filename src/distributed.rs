@@ -599,6 +599,11 @@ pub struct PendingCommand {
     /// The payload is a central owner backup file, streamed from disk by
     /// `FetchLoadPayload` (D7): the orchestrator never holds it in memory.
     payload_file: Option<Arc<BackupPayloadFile>>,
+    /// A placement-only load (empty payload): the load fingerprint of the
+    /// live state it changes. It is delivered only while the worker still
+    /// reports that state: a restarted worker would apply an empty payload
+    /// to whatever copy it holds, or to a fresh network.
+    placement_base: Option<u64>,
 }
 
 /// A `LoadNetwork` payload that is a central owner backup on disk.
@@ -635,6 +640,7 @@ impl PendingCommand {
             load_fingerprint: Some(load_fingerprint),
             last_inline_delivery: None,
             payload_file: None,
+            placement_base: None,
         }
     }
 
@@ -657,7 +663,13 @@ impl PendingCommand {
             load_fingerprint: Some(load_fingerprint),
             last_inline_delivery: None,
             payload_file: Some(Arc::new(file)),
+            placement_base: None,
         }
+    }
+
+    /// The live state a placement-only load changes (see `placement_base`).
+    pub fn placement_base(&self) -> Option<u64> {
+        self.placement_base
     }
 
     pub fn payload_file(&self) -> Option<&BackupPayloadFile> {
@@ -700,6 +712,7 @@ impl From<NetworkCommand> for PendingCommand {
             load_fingerprint,
             last_inline_delivery: None,
             payload_file: None,
+            placement_base: None,
         }
     }
 }
@@ -941,6 +954,11 @@ fn plan_backed_node_load(
         load_fingerprint: 0,
     };
     let (pending, described) = match &source {
+        PlannedSource::PlacementOnly => {
+            let mut pending = PendingCommand::with_load_fingerprint(command, fingerprint);
+            pending.placement_base = record.placement_base;
+            (pending, "no payload".to_owned())
+        }
         PlannedSource::Held => {
             let mut command = command;
             command.config_json = held.payload().as_bytes().to_vec();
@@ -15487,6 +15505,7 @@ impl DistributedNeuromorphic for DistributedNode {
                 .network_runtime_metrics
                 .retain(|_, metrics| !metrics.is_empty());
 
+            let mut stale_placement_only = Vec::new();
             if let Some(pending) = state.pending_commands.get_mut(&req.node_id) {
                 // Legacy control commands retain their existing one-shot
                 // heartbeat behaviour. Load commands are idempotent and stay
@@ -15510,6 +15529,21 @@ impl DistributedNeuromorphic for DistributedNode {
                         if applied {
                             continue;
                         }
+                        if let Some(base) = command.placement_base()
+                            && reported_load_fingerprints.get(&command.network_id) != Some(&base)
+                        {
+                            // The worker no longer runs the state this
+                            // placement-only change applies to (it
+                            // restarted or reloaded): drop it and let the
+                            // next pass plan a real load.
+                            nm_err!(
+                                "[warn] Network {} on {}: placement-only load dropped, the worker no longer runs the state it changes",
+                                command.network_id,
+                                req.node_id
+                            );
+                            stale_placement_only.push(command.network_id.clone());
+                            continue;
+                        }
                         if let Some(delivery) =
                             pending_load_delivery(&command, worker_fetches_payloads, now)
                         {
@@ -15527,6 +15561,14 @@ impl DistributedNeuromorphic for DistributedNode {
                     }
                 }
                 *pending = retained;
+            }
+            if !stale_placement_only.is_empty() {
+                if let Some(store) = state.owner_backups.as_mut() {
+                    for network_id in &stale_placement_only {
+                        store.forget_record(network_id, &req.node_id);
+                    }
+                }
+                needs_rebalance = true;
             }
 
             for (node_id, addr) in &state.peers {
@@ -25342,6 +25384,7 @@ mod central_backup_tests {
             fingerprint,
             backup_seq: None,
             issued_at_ms: 1,
+            placement_base: None,
         }
     }
 
@@ -25556,6 +25599,104 @@ mod central_backup_tests {
         assert!(distribution["qc04"].layers.contains(&0));
         assert!(!distribution["qc02"].layers.contains(&0));
         assert!(distribution["qc02"].backup_layers.contains(&0));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    // H: a placement change of a running node is an empty payload the
+    // worker applies without touching its runner, and it is never delivered
+    // to a worker that no longer runs the state it changes.
+    #[tokio::test]
+    async fn placement_changes_send_no_payload_and_keep_the_runner() {
+        let root = temp_root("placement-only");
+        let orchestrator = orchestrator_with_backups(&root).await;
+        let (_, payload) = fresh_single_neuron_snapshot(1, NeuronModel::Aarnn, Learning::Aarnn)
+            .expect("fresh snapshot");
+        register_network(&orchestrator, "net", &payload, 1, &["qc02", "qc03"], &[]).await;
+        orchestrator.rebalance_networks().await;
+        let qc02 = DistributedNode::new("qc02".to_owned(), false);
+        let qc03 = DistributedNode::new("qc03".to_owned(), false);
+        deliver_load(&orchestrator, &qc02, "qc02", "net").await;
+        deliver_load(&orchestrator, &qc03, "qc03", "net").await;
+        let owner = {
+            let state = orchestrator.state.read().await;
+            let distribution = &state.network_registry["net"].distribution;
+            assert!(
+                queued_nodes(&state, "net").is_empty(),
+                "both run their loads"
+            );
+            if distribution["qc02"].layers.contains(&0) {
+                "qc02"
+            } else {
+                "qc03"
+            }
+        };
+        let (owner_node, other) = if owner == "qc02" {
+            (&qc02, "qc03")
+        } else {
+            (&qc03, "qc02")
+        };
+        network(owner_node, "net").await.write().await.runner.t = 4242;
+        // Layer 0 is pinned to the other node: the owner keeps it warm.
+        orchestrator.state.write().await.layer_pins =
+            LayerPins::parse(&format!(r#"{{"net":{{"0":"{other}"}}}}"#)).unwrap();
+        orchestrator.rebalance_networks().await;
+        let pending = queued_load(&*orchestrator.state.read().await, owner, "net")
+            .expect("a placement change is queued");
+        assert!(pending.config_json.is_empty() && pending.payload_file().is_none());
+        assert!(pending.placement_base().is_some());
+        deliver_load(&orchestrator, owner_node, owner, "net").await;
+        let net = network(owner_node, "net").await;
+        let net = net.read().await;
+        assert_eq!(net.runner.t, 4242, "the runner was not replaced");
+        assert!(!net.assigned_layers.contains(&0));
+        assert!(net.redundant_layers.contains(&0));
+        drop(net);
+
+        // Another placement change, but the worker restarted before taking it.
+        orchestrator.state.write().await.layer_pins =
+            LayerPins::parse(&format!(r#"{{"net":{{"0":"{owner}"}}}}"#)).unwrap();
+        orchestrator.rebalance_networks().await;
+        let pending = queued_load(&*orchestrator.state.read().await, owner, "net")
+            .expect("a second placement change is queued");
+        assert!(pending.placement_base().is_some());
+        {
+            let response = orchestrator
+                .heartbeat(Request::new(HeartbeatRequest {
+                    node_id: owner.to_owned(),
+                    load_payload_fetch: true,
+                    network_resources: HashMap::from([(
+                        "net".to_owned(),
+                        NetworkResources {
+                            load_fingerprint: 0,
+                            ..Default::default()
+                        },
+                    )]),
+                    ..Default::default()
+                }))
+                .await
+                .expect("heartbeat")
+                .into_inner();
+            assert!(
+                response
+                    .commands
+                    .iter()
+                    .all(|command| command.network_id != "net"
+                        || !command.config_json.is_empty()
+                        || command.payload_bytes > 0),
+                "no empty payload reaches a restarted worker"
+            );
+            let state = orchestrator.state.read().await;
+            assert!(queued_load(&state, owner, "net").is_none());
+            assert!(
+                state
+                    .owner_backups
+                    .as_ref()
+                    .unwrap()
+                    .record("net", owner)
+                    .is_none(),
+                "its record is forgotten: the next pass restores it"
+            );
+        }
         let _ = std::fs::remove_dir_all(root);
     }
 

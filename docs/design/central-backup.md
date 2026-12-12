@@ -502,3 +502,16 @@ lost a layer's live state, and lowered the desired AARNN depth. The fixes:
   backup the catalog does not hold (unless already applied). To restore a
   preserved file, register it first (`--register-owner-backup`, a new entry
   with its layers and source node) and force that seq.
+- **Placement-only changes send no payload.** A node that runs its issued
+  load and keeps live layers (an owner gaining, losing or demoting layers),
+  or a warm copy that stays warm, is sent an empty payload: every worker
+  release with `FetchLoadPayload` (including 388aa55) applies an empty payload
+  to an existing network as a placement-only change and reports the
+  fingerprint over the empty bytes. Before, the gigabytes it had loaded were
+  resent. The record keeps the live state's backup and age, and the
+  fingerprint it changes (`placement_base`): the node counts as running while
+  it still reports that, so a second change before it applied the first is
+  placement-only too. A placement-only load is delivered only while the
+  worker still reports `placement_base`; otherwise (it restarted and would
+  apply the empty payload to a fresh or provisional network) it is dropped,
+  the record forgotten and the node restored.
