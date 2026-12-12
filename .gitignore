@@ -110,3 +110,8 @@ venv/
 !crates/aarnn-ames-web/assets/*.png
 !crates/aarnn-ames-web/tests/data/
 !crates/aarnn-ames-web/tests/data/**
+
+# Runtime copies the run_*_combo_webots.py launchers write next to the worlds.
+webots_world/worlds/*.combo-*.wbt
+webots_world/worlds/.*.combo-*.wbproj
+webots_world/worlds/..*_probe.wbproj
