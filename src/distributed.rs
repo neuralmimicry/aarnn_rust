@@ -828,6 +828,21 @@ fn mark_network_replaced(
     }
 }
 
+/// Write a catalog off the async workers (and off the cluster lock).
+fn spawn_catalog_save(root: PathBuf, catalog: crate::central_backup::BackupCatalog) {
+    let save = move || {
+        if let Err(error) = crate::central_backup::save_catalog(&root, &catalog) {
+            nm_err!("[warn] Owner backups: {}", error);
+        }
+    };
+    match tokio::runtime::Handle::try_current() {
+        Ok(handle) => {
+            handle.spawn_blocking(save);
+        }
+        Err(_) => save(),
+    }
+}
+
 /// Fingerprint of the `LoadNetwork` queued for a node and network.
 fn queued_load_fingerprint(
     pending_commands: &HashMap<String, Vec<PendingCommand>>,
@@ -864,6 +879,20 @@ fn plan_backed_node_load(
 ) -> (u64, Option<PendingCommand>) {
     use crate::central_backup::{LoadPlan, LoadPlanInput, LoadReason, PlannedSource};
     let held_seed = || held.load_command_seed();
+    let active = hosted
+        .iter()
+        .copied()
+        .filter(|layer| !redundant.contains(layer))
+        .collect::<Vec<_>>();
+    let forced = store
+        .restores()
+        .then(|| store.take_forced_restore(network_id, node_id, &active, now_ms()))
+        .flatten()
+        .map(|(entry, catalog)| {
+            let root = store.config.root.clone();
+            spawn_catalog_save(root, catalog);
+            entry
+        });
     let plan = crate::central_backup::plan_load(&LoadPlanInput {
         hosted,
         redundant,
@@ -875,6 +904,7 @@ fn plan_backed_node_load(
         queued,
         held_seed: &held_seed,
         held_empty: held.payload().is_empty(),
+        forced: forced.as_ref(),
         catalog: store.restore_catalog(network_id),
         copy_refresh_after: store.config.copy_refresh,
         copy_refresh_slot_free: *copy_refresh_slot_free,
@@ -947,6 +977,7 @@ fn plan_backed_node_load(
             LoadReason::Restore => "restore",
             LoadReason::KeepLiveState => "placement change, live state kept",
             LoadReason::CopyRefresh => "warm copy refresh",
+            LoadReason::ForcedRestore => "operator forced restore, live state replaced",
         }
     );
     if let Some(warning) = warning {

@@ -82,6 +82,18 @@ pub struct BackupCatalog {
     /// are no restore points, and loads issued before it are reissued.
     #[serde(default)]
     pub replaced_at_ms: u64,
+    /// Operator forced restores already applied (`NM_OWNER_BACKUP_FORCE_RESTORE`):
+    /// each (node, seq) is applied once, never again on a later start.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub forced_restores: Vec<AppliedForcedRestore>,
+}
+
+/// A forced restore that was issued.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct AppliedForcedRestore {
+    pub node: String,
+    pub seq: u64,
+    pub applied_at_ms: u64,
 }
 
 impl BackupCatalog {
@@ -92,7 +104,15 @@ impl BackupCatalog {
             next_seq: 1,
             entries: Vec::new(),
             replaced_at_ms: 0,
+            forced_restores: Vec::new(),
         }
+    }
+
+    /// Whether the forced restore of `node` from `seq` was already applied.
+    pub fn forced_restore_applied(&self, node: &str, seq: u64) -> Option<&AppliedForcedRestore> {
+        self.forced_restores
+            .iter()
+            .find(|applied| applied.node == node && applied.seq == seq)
     }
 
     /// Entries that can be restored: intact, and newer than the last
@@ -764,6 +784,47 @@ impl OwnerBackupConfig {
     }
 }
 
+/// One-shot operator restores (`NM_OWNER_BACKUP_FORCE_RESTORE`, JSON
+/// `{"network": {"node": seq}}`): at the node's first placement after the
+/// start, it loads exactly that backup with its planned layers, overriding
+/// its live state. Applied once: the catalog records it and a later start
+/// skips it even if the variable is still set.
+pub const FORCE_RESTORE_ENV: &str = "NM_OWNER_BACKUP_FORCE_RESTORE";
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ForceRestores {
+    pub networks: BTreeMap<String, BTreeMap<String, u64>>,
+}
+
+impl ForceRestores {
+    pub fn parse(json: &str) -> Result<Self, String> {
+        let raw: BTreeMap<String, BTreeMap<String, u64>> =
+            serde_json::from_str(json).map_err(|error| {
+                format!("{FORCE_RESTORE_ENV} is not {{\"network\": {{\"node\": seq}}}}: {error}")
+            })?;
+        let mut networks = BTreeMap::new();
+        for (network_id, nodes) in raw {
+            let network_id = network_id.trim().to_owned();
+            let nodes = nodes
+                .into_iter()
+                .map(|(node, seq)| (node.trim().to_owned(), seq))
+                .collect::<BTreeMap<_, _>>();
+            if network_id.is_empty() || nodes.keys().any(String::is_empty) {
+                return Err(format!("{FORCE_RESTORE_ENV}: empty network or node id"));
+            }
+            networks.insert(network_id, nodes);
+        }
+        Ok(Self { networks })
+    }
+
+    pub fn from_env() -> Result<Self, String> {
+        match std::env::var(FORCE_RESTORE_ENV) {
+            Ok(json) if !json.trim().is_empty() => Self::parse(&json),
+            _ => Ok(Self::default()),
+        }
+    }
+}
+
 /// The orchestrator's view of the store: every network's catalog and the
 /// loads it issued, kept in memory and written back when they change.
 #[derive(Debug)]
@@ -781,6 +842,8 @@ pub struct OwnerBackupStore {
     /// Recorded operator settings per network (`desired.json`), so a network
     /// a worker reports before it is registered never gets depth 0.
     pub desired: HashMap<String, NetworkDesired>,
+    /// Forced restores not yet taken in this process ([`ForceRestores`]).
+    pub force_restores: BTreeMap<String, BTreeMap<String, u64>>,
     load_source_generation: u64,
     /// Newest generation written per network (writes may finish out of
     /// order; an older one never replaces a newer file).
@@ -850,6 +913,7 @@ impl OwnerBackupStore {
                 stale_alerts: HashMap::new(),
                 first_seen: HashMap::new(),
                 desired,
+                force_restores: BTreeMap::new(),
                 load_source_generation: 0,
                 load_sources_written: Arc::default(),
             },
@@ -902,14 +966,122 @@ impl OwnerBackupStore {
         }
     }
 
-    /// Backup sequences that loads still reference: never pruned.
+    /// Backup sequences that loads still reference, or a forced restore
+    /// still has to load: never pruned.
     pub fn referenced_seqs(&self, network_id: &str) -> HashSet<u64> {
         self.load_sources
             .get(network_id)
             .into_iter()
             .flat_map(|records| records.values())
             .filter_map(|record| record.backup_seq)
+            .chain(
+                self.force_restores
+                    .get(network_id)
+                    .into_iter()
+                    .flat_map(|nodes| nodes.values().copied()),
+            )
             .collect()
+    }
+
+    /// Accept the forced restores of this start: every network must be one
+    /// the orchestrator knows; a directive already applied is dropped
+    /// (logged), an unknown backup is an error.
+    pub fn set_force_restores(
+        &mut self,
+        directives: ForceRestores,
+        known: &BTreeSet<String>,
+    ) -> Result<(), String> {
+        let mut pending = BTreeMap::new();
+        for (network_id, nodes) in directives.networks {
+            if !known.contains(&network_id) {
+                return Err(format!("{FORCE_RESTORE_ENV}: unknown network {network_id}"));
+            }
+            let catalog = self.catalogs.get(&network_id);
+            for (node, seq) in nodes {
+                if let Some(applied) =
+                    catalog.and_then(|catalog| catalog.forced_restore_applied(&node, seq))
+                {
+                    nm_err!(
+                        "[startup] network {}: forced restore of {} from backup {} was applied at {} ms; skipped",
+                        network_id,
+                        node,
+                        seq,
+                        applied.applied_at_ms
+                    );
+                    continue;
+                }
+                if catalog
+                    .and_then(|catalog| catalog.entry(seq))
+                    .is_none_or(|entry| entry.invalid)
+                {
+                    return Err(format!(
+                        "{FORCE_RESTORE_ENV}: network {network_id} has no valid backup {seq}"
+                    ));
+                }
+                nm_err!(
+                    "[startup] network {}: {} will be restored from backup {} at its first placement",
+                    network_id,
+                    node,
+                    seq
+                );
+                pending
+                    .entry(network_id.clone())
+                    .or_insert_with(BTreeMap::new)
+                    .insert(node, seq);
+            }
+        }
+        self.force_restores = pending;
+        Ok(())
+    }
+
+    /// The forced restore of `node_id` at its first placement: the entry to
+    /// load and the catalog to write, or `None` (no directive, or refused
+    /// because the entry does not cover every planned active layer; logged).
+    /// Taken at most once per process; applied ones are recorded.
+    pub fn take_forced_restore(
+        &mut self,
+        network_id: &str,
+        node_id: &str,
+        active: &[u32],
+        now_ms: u64,
+    ) -> Option<(BackupEntry, BackupCatalog)> {
+        let seq = self.force_restores.get_mut(network_id)?.remove(node_id)?;
+        let catalog = self.catalogs.get_mut(network_id)?;
+        let Some(entry) = catalog.entry(seq).filter(|entry| !entry.invalid).cloned() else {
+            nm_err!(
+                "[alert] network {}: forced restore of {} refused: backup {} is gone or invalid",
+                network_id,
+                node_id,
+                seq
+            );
+            return None;
+        };
+        if active.is_empty() || !active.iter().all(|layer| entry.layers.contains(layer)) {
+            nm_err!(
+                "[alert] network {}: forced restore of {} refused: backup {} holds layers {:?}, its planned active layers are {:?}; normal handling",
+                network_id,
+                node_id,
+                seq,
+                entry.layers,
+                active
+            );
+            return None;
+        }
+        catalog.forced_restores.push(AppliedForcedRestore {
+            node: node_id.to_owned(),
+            seq,
+            applied_at_ms: now_ms,
+        });
+        nm_err!(
+            "[info] network {}: forced restore of {} from backup {} (layers {:?}, step {}) applied to its active layers {:?}",
+            network_id,
+            node_id,
+            seq,
+            entry.layers,
+            entry.step,
+            active
+        );
+        Some((entry, catalog.clone()))
     }
 
     /// The load-source files to write, cleared from the dirty set. Write
@@ -1084,6 +1256,9 @@ pub enum LoadReason {
     KeepLiveState,
     /// A held warm copy is reloaded from a newer owner backup.
     CopyRefresh,
+    /// An operator forced this backup onto the node
+    /// (`NM_OWNER_BACKUP_FORCE_RESTORE`), whatever it runs.
+    ForcedRestore,
 }
 
 /// What the scheduler does for one node's assignment of a network.
@@ -1136,6 +1311,9 @@ pub struct LoadPlanInput<'a> {
     pub held_seed: &'a dyn Fn() -> u64,
     /// The orchestrator holds no payload for the network.
     pub held_empty: bool,
+    /// An operator's forced restore of this node, already checked to hold
+    /// every planned active layer: loaded whatever the node runs.
+    pub forced: Option<&'a BackupEntry>,
     pub catalog: Option<&'a BackupCatalog>,
     /// A warm copy may be refreshed now (interval and per-network slot
     /// checked by the caller).
@@ -1211,6 +1389,13 @@ impl LoadSourceRecord {
 /// applies as a placement-only change; a held warm copy is reloaded from a
 /// newer backup at most once per `copy_refresh_after`.
 pub fn plan_load(input: &LoadPlanInput<'_>) -> LoadPlan {
+    if let Some(entry) = input.forced {
+        return input.record_for(
+            PlannedSource::Backup(entry.clone()),
+            LoadReason::ForcedRestore,
+            None,
+        );
+    }
     let record = input.record.filter(|record| {
         !input
             .catalog
@@ -1520,6 +1705,7 @@ mod tests {
             queued: None,
             held_seed: &held_seed,
             held_empty: false,
+            forced: None,
             catalog,
             copy_refresh_after: Some(std::time::Duration::from_secs(1800)),
             copy_refresh_slot_free: true,
@@ -1889,6 +2075,83 @@ mod tests {
         assert!(register_file(&root, "shared", &source, &[], "x", 1).is_err());
         std::fs::write(entry_path(&root, "shared", &entry), "{}").unwrap();
         assert!(verify_entry(&root, "shared", &entry).is_err());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_forced_restore_is_taken_once_and_only_if_it_covers_the_active_layers() {
+        let root = std::env::temp_dir().join(format!("nm-forced-{}", fastrand::u64(..)));
+        let mut catalog = catalog(vec![entry(1, &[0, 1], 1_000), entry(5, &[0], 5_000)]);
+        catalog.network_id = "shared".to_owned();
+        save_catalog(&root, &catalog).unwrap();
+        let (mut store, _) = OwnerBackupStore::open(OwnerBackupConfig::with_root(root.clone()));
+        let known = BTreeSet::from(["shared".to_owned()]);
+        let directives =
+            ForceRestores::parse(r#"{"shared":{"native-qc02":5,"native-qc00":5}}"#).unwrap();
+        store
+            .set_force_restores(directives.clone(), &known)
+            .unwrap();
+        assert!(store.referenced_seqs("shared").contains(&5));
+        // qc00 is planned to own layer 1, which backup 5 does not hold.
+        assert!(
+            store
+                .take_forced_restore("shared", "native-qc00", &[1], 9)
+                .is_none()
+        );
+        let (entry, written) = store
+            .take_forced_restore("shared", "native-qc02", &[0], 9)
+            .expect("applied");
+        assert_eq!(entry.seq, 5);
+        assert!(written.forced_restore_applied("native-qc02", 5).is_some());
+        // One-shot within the process...
+        assert!(
+            store
+                .take_forced_restore("shared", "native-qc02", &[0], 10)
+                .is_none()
+        );
+        // ...and across a restart once recorded.
+        save_catalog(&root, &written).unwrap();
+        let (mut store, _) = OwnerBackupStore::open(OwnerBackupConfig::with_root(root.clone()));
+        store.set_force_restores(directives, &known).unwrap();
+        assert!(
+            store
+                .take_forced_restore("shared", "native-qc02", &[0], 11)
+                .is_none()
+        );
+        // Unknown networks and backups fail loudly.
+        assert!(
+            store
+                .set_force_restores(
+                    ForceRestores::parse(r#"{"other":{"a":1}}"#).unwrap(),
+                    &known
+                )
+                .is_err()
+        );
+        assert!(
+            store
+                .set_force_restores(
+                    ForceRestores::parse(r#"{"shared":{"a":99}}"#).unwrap(),
+                    &known
+                )
+                .is_err()
+        );
+        assert!(ForceRestores::parse(r#"{"shared":{"a":"five"}}"#).is_err());
+        // A forced plan loads the entry whatever the node runs.
+        let healthy = issued(plan_load(&input(&[0], &[], None, None, Some(&catalog), 1))).1;
+        let mut plan = input(
+            &[0, 2],
+            &[2],
+            Some(&healthy),
+            Some(healthy.fingerprint),
+            Some(&catalog),
+            2,
+        );
+        plan.forced = Some(&entry);
+        let (source, _, reason, _) = issued(plan_load(&plan));
+        assert_eq!(
+            (seq_of(&source), reason),
+            (Some(5), LoadReason::ForcedRestore)
+        );
         let _ = std::fs::remove_dir_all(root);
     }
 

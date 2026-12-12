@@ -489,3 +489,16 @@ lost a layer's live state, and lowered the desired AARNN depth. The fixes:
   is not a whole number, an empty node, a network the orchestrator neither
   runs nor holds backups of, or a layer beyond the network's layers: give
   each orchestrator only the pins of its own networks.
+- **One-shot forced restore.** `NM_OWNER_BACKUP_FORCE_RESTORE` is JSON
+  `{"<network>": {"<node>": <catalog seq>}}`, for example
+  `{"neuralmimicry-shared-snn":{"native-qc02":5}}`. At the node's first
+  placement after the start it loads exactly that backup with its planned
+  layers, replacing its live state (it wins over keeping or adopting live
+  state). The entry must hold every planned active layer of the node, else
+  the directive is refused with an `[alert]` and the node is handled
+  normally. An applied directive is recorded in the catalog
+  (`forced_restores`) and skipped on every later start, even if the variable
+  is still set. Startup fails on malformed JSON, an unknown network, or a
+  backup the catalog does not hold (unless already applied). To restore a
+  preserved file, register it first (`--register-owner-backup`, a new entry
+  with its layers and source node) and force that seq.

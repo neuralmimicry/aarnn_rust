@@ -3946,6 +3946,8 @@ fn main() -> anyhow::Result<()> {
                 let distribute_startup_snapshot = distribute_startup_snapshot_setting();
                 let layer_pins = crate::distributed::LayerPins::from_env()
                     .map_err(|error| anyhow::anyhow!(error))?;
+                let force_restores = crate::central_backup::ForceRestores::from_env()
+                    .map_err(|error| anyhow::anyhow!(error))?;
                 rt.block_on(async move {
                     {
                         let mut state = node.state.write().await;
@@ -4035,6 +4037,18 @@ fn main() -> anyhow::Result<()> {
                         layer_pins
                             .validate(&known)
                             .map_err(|error| anyhow::anyhow!(error))?;
+                        match state.owner_backups.as_mut() {
+                            Some(store) => store
+                                .set_force_restores(force_restores, &known.keys().cloned().collect())
+                                .map_err(|error| anyhow::anyhow!(error))?,
+                            None if !force_restores.networks.is_empty() => {
+                                anyhow::bail!(
+                                    "{} needs the owner backups (NM_OWNER_BACKUP_DIR)",
+                                    crate::central_backup::FORCE_RESTORE_ENV
+                                );
+                            }
+                            None => {}
+                        }
                         if !layer_pins.networks.is_empty() {
                             nm_err!("[startup] layer pins: {:?}", layer_pins.networks);
                         }
