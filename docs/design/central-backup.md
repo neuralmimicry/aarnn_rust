@@ -548,3 +548,16 @@ lost a layer's live state, and lowered the desired AARNN depth. The fixes:
   stream stops mid-flight with `ABORTED`, and the worker takes the
   replacement from a later heartbeat. A worker that takes no frame for 60 s
   frees its slot.
+- **Liveness.** A worker is evicted after `NM_ORCHESTRATOR_PEER_EVICT_SECS`
+  (default 60, never below 20) without a heartbeat. Before, the limit was
+  20 s, while a heartbeat RPC times out after 8 s and a multi-GB fetch can
+  delay several in a row. A node whose payload stream took a data frame
+  within that window is not evicted (keepalives of a queued fetch do not
+  count). Peer maps and backup freshness keep the 20 s limit. An evicted
+  node's load records are kept for `NM_ORCHESTRATOR_EVICTED_RECORD_GRACE_SECS`
+  (default 600, 0 = off). A node back within the grace that still runs its
+  load gets a placement-only change and keeps its live state instead of a
+  reload. A record is not trusted, and the node is restored as if it had
+  none, when a layer the plan keeps active on it, and whose authoritative
+  line it holds, has a restore point written since by another node (not the
+  backup it loaded): its live state of that layer has diverged.

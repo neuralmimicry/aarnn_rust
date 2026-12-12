@@ -1505,6 +1505,33 @@ impl LoadPlanInput<'_> {
         })
     }
 
+    /// The first layer the plan keeps active here whose authoritative line
+    /// this record holds, but whose restore point another node has written
+    /// since the record was issued (not the backup it loaded), with that
+    /// node. The node's live state of that layer has diverged from the
+    /// backups (its record outlived an eviction, G, or a record write was
+    /// lost), so the record is not trusted. An owner's own backups never
+    /// overtake it.
+    fn overtaken(&self, record: &LoadSourceRecord) -> Option<(u32, String)> {
+        let catalog = self.catalog?;
+        let active = self.active();
+        record
+            .authoritative_layers()
+            .into_iter()
+            .filter(|layer| active.contains(layer))
+            .find_map(|layer| {
+                catalog
+                    .latest_for_layer(layer)
+                    .filter(|entry| {
+                        !entry.source_node.is_empty()
+                            && entry.source_node != self.node_id
+                            && Some(entry.seq) != record.backup_seq
+                            && entry.written_at_ms > record.issued_at_ms
+                    })
+                    .map(|entry| (layer, entry.source_node.clone()))
+            })
+    }
+
     /// A placement-only load of a node that runs `previous` (or its base):
     /// the record keeps where the live state came from and when.
     fn placement_only(
@@ -1598,10 +1625,12 @@ pub fn plan_load(input: &LoadPlanInput<'_>) -> LoadPlan {
         );
     }
     let adopted = input.record.is_none().then(|| input.adopted()).flatten();
+    let overtaken = input.record.and_then(|record| input.overtaken(record));
     let record = input.record.or(adopted.as_ref()).filter(|record| {
         !input
             .catalog
             .is_some_and(|catalog| catalog.superseded(record.issued_at_ms))
+            && overtaken.is_none()
     });
     let describes = record.is_some_and(|record| {
         record.describes(
@@ -1620,7 +1649,11 @@ pub fn plan_load(input: &LoadPlanInput<'_>) -> LoadPlan {
             record.placement_base.is_some() && input.reported == record.placement_base
         });
     let active = input.active();
-    let mut warning = None;
+    let mut warning = overtaken.map(|(layer, source)| {
+        format!(
+            "its live state of layer {layer} is behind the backup {source} wrote since its load: restored"
+        )
+    });
     if let Some(record) = record {
         if describes && runs_record {
             if active.is_empty()
@@ -2043,7 +2076,10 @@ mod tests {
             Some(&catalog),
             1,
         )));
-        catalog.record(entry(2, &[0, 1], 2_000));
+        // The owner's own newer backup.
+        let mut own = entry(2, &[0, 1], 2_000);
+        own.source_node = "node-3".to_owned();
+        catalog.record(own);
         assert_eq!(
             plan_load(&input(
                 &[0, 1],
@@ -2116,8 +2152,11 @@ mod tests {
         )));
         assert_eq!(source, PlannedSource::PlacementOnly);
         assert_eq!(again.placement_base, Some(record.fingerprint));
-        // Its bytes were pruned: no bytes are needed to keep the live state.
-        let pruned = self::catalog(vec![entry(5, &[0, 1], 5_000)]);
+        // Its bytes were pruned (only its own newer backup is left): no
+        // bytes are needed to keep the live state.
+        let mut own = entry(5, &[0, 1], 5_000);
+        own.source_node = "node-3".to_owned();
+        let pruned = self::catalog(vec![own]);
         let (source, _, reason, _) = issued(plan_load(&input(
             &[0, 1, 2],
             &[],
@@ -2468,6 +2507,61 @@ mod tests {
             let (_, _, reason, _) = issued(plan_load(&plan));
             assert_eq!(reason, LoadReason::Restore);
         }
+    }
+
+    #[test]
+    fn a_record_overtaken_by_another_nodes_backup_is_not_trusted() {
+        // node-3 restored layers 0-1 from entry 3 at 3.5 s.
+        let mut catalog = two_owner_catalog();
+        let (_, record, ..) = issued(plan_load(&input(
+            &[0, 1],
+            &[],
+            None,
+            None,
+            Some(&catalog),
+            3_500,
+        )));
+        let plan = |catalog: &BackupCatalog, hosted: &[u32], redundant: &[u32]| {
+            plan_load(&input(
+                hosted,
+                redundant,
+                Some(&record),
+                Some(record.fingerprint),
+                Some(catalog),
+                9_000,
+            ))
+        };
+        assert!(matches!(
+            plan(&catalog, &[0, 1], &[]),
+            LoadPlan::Ready { .. }
+        ));
+        // Its own newer backup changes nothing.
+        let mut own = entry(5, &[0, 1], 5_000);
+        own.source_node = "node-3".to_owned();
+        catalog.record(own);
+        assert!(matches!(
+            plan(&catalog, &[0, 1], &[]),
+            LoadPlan::Ready { .. }
+        ));
+        // While it was away (evicted), node-6 owned layer 0 and backed it
+        // up: kept active, it restores instead of keeping a diverged line.
+        catalog.record(entry(6, &[0], 6_000));
+        let (source, _, reason, warning) = issued(plan(&catalog, &[0, 1], &[]));
+        assert_eq!(reason, LoadReason::Restore);
+        assert!(matches!(source, PlannedSource::Backup(_)));
+        assert!(warning.is_some_and(|warning| warning.contains("layer 0")));
+        // Kept only as a warm copy, its held state stays.
+        let (source, _, reason, _) = issued(plan(&catalog, &[0, 1], &[0, 1]));
+        assert_eq!(
+            (source, reason),
+            (PlannedSource::PlacementOnly, LoadReason::KeepLiveState)
+        );
+        // Kept active for layer 1 only, whose line is still its own.
+        let (source, _, reason, _) = issued(plan(&catalog, &[0, 1], &[0]));
+        assert_eq!(
+            (source, reason),
+            (PlannedSource::PlacementOnly, LoadReason::KeepLiveState)
+        );
     }
 
     #[test]

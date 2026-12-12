@@ -7957,6 +7957,44 @@ pub fn placement_settle_window() -> Duration {
         .map_or(PLACEMENT_SETTLE_DEFAULT, Duration::from_secs)
 }
 
+/// `NM_ORCHESTRATOR_PEER_EVICT_SECS` (default 60, never below
+/// [`PEER_STALE_AFTER`]): how long a worker may miss heartbeats before the
+/// orchestrator evicts it and moves its layers (G). A worker's heartbeat RPC
+/// times out after 8 s, and a multi-GB payload fetch or a slow placement
+/// pass can delay several in a row: at 20 s nodes were evicted mid-fetch
+/// (12 Dec 2026).
+const PEER_EVICT_ENV: &str = "NM_ORCHESTRATOR_PEER_EVICT_SECS";
+const PEER_EVICT_DEFAULT: Duration = Duration::from_secs(60);
+
+fn parse_peer_evict_after(value: Option<&str>) -> Duration {
+    value
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .map_or(PEER_EVICT_DEFAULT, Duration::from_secs)
+        .max(PEER_STALE_AFTER)
+}
+
+pub fn peer_evict_after() -> Duration {
+    parse_peer_evict_after(std::env::var(PEER_EVICT_ENV).ok().as_deref())
+}
+
+/// `NM_ORCHESTRATOR_EVICTED_RECORD_GRACE_SECS` (default 600, 0 = off): how
+/// long an evicted node's load records are kept (G). A node back within the
+/// grace that still runs its load keeps its live state (a placement-only
+/// change) instead of reloading; a layer another node has backed up since
+/// is restored (`plan_load` drops an overtaken record).
+const EVICTED_RECORD_GRACE_ENV: &str = "NM_ORCHESTRATOR_EVICTED_RECORD_GRACE_SECS";
+const EVICTED_RECORD_GRACE_DEFAULT: Duration = Duration::from_secs(600);
+
+fn parse_evicted_record_grace(value: Option<&str>) -> Duration {
+    value
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .map_or(EVICTED_RECORD_GRACE_DEFAULT, Duration::from_secs)
+}
+
+pub fn evicted_record_grace() -> Duration {
+    parse_evicted_record_grace(std::env::var(EVICTED_RECORD_GRACE_ENV).ok().as_deref())
+}
+
 pub struct NodeState {
     pub node_id: String,
     pub networks: HashMap<String, Arc<RwLock<ManagedNetwork>>>,
@@ -7995,6 +8033,9 @@ pub struct NodeState {
     pub layer_pins: LayerPins,
     /// Pins whose node is missing, already alerted (one alert per change).
     layer_pin_alerts: BTreeSet<(String, u32, String)>,
+    /// Orchestrator: nodes evicted for missing heartbeats, and when. Their
+    /// load records are kept for `NM_ORCHESTRATOR_EVICTED_RECORD_GRACE_SECS`.
+    pub recently_evicted: HashMap<String, std::time::Instant>,
     pub peer_last_seen: HashMap<String, std::time::Instant>,
     pub clients: HashMap<
         String,
@@ -8659,6 +8700,7 @@ impl DistributedNode {
                 placement_hold: PlacementHold::default(),
                 layer_pins: LayerPins::default(),
                 layer_pin_alerts: BTreeSet::new(),
+                recently_evicted: HashMap::new(),
                 peer_last_seen: HashMap::new(),
                 clients: HashMap::new(),
                 _orchestrator_addr: None,
@@ -13337,6 +13379,14 @@ impl DistributedNode {
         let runtime_metrics_snapshot = state.network_runtime_metrics.clone();
         let node_statuses_snapshot = state.nodes.clone();
         let transport_stats_snapshot = state.spike_transport_stats.clone();
+        // G: an evicted node's load records outlive its eviction by a grace,
+        // so a node that comes back still running its load keeps it.
+        let record_grace = evicted_record_grace();
+        let grace_now = std::time::Instant::now();
+        state
+            .recently_evicted
+            .retain(|_, evicted_at| grace_now.duration_since(*evicted_at) < record_grace);
+        let record_grace_nodes: Vec<String> = state.recently_evicted.keys().cloned().collect();
         let (
             network_registry,
             network_snapshots,
@@ -13939,7 +13989,12 @@ impl DistributedNode {
             if let Some(store) = backed_loads.as_deref_mut() {
                 store.retain_records(
                     net_id,
-                    &net_status.distribution.keys().map(String::as_str).collect(),
+                    &net_status
+                        .distribution
+                        .keys()
+                        .chain(&record_grace_nodes)
+                        .map(String::as_str)
+                        .collect(),
                 );
             }
             let new_nodes: HashSet<String> = net_status.distribution.keys().cloned().collect();
@@ -15838,16 +15893,29 @@ impl DistributedNeuromorphic for DistributedNode {
                 new_activation_results.push(result.clone());
             }
 
+            // G: a node is evicted after NM_ORCHESTRATOR_PEER_EVICT_SECS
+            // without a heartbeat, unless it is still taking the frames of a
+            // load payload (a multi-GB fetch can starve its heartbeats).
+            let evict_after = peer_evict_after();
+            let fetching = self.load_payload_gate.progressing_nodes(evict_after);
             let stale_nodes: Vec<String> = state
                 .last_heartbeat
                 .iter()
                 .filter_map(|(node_id, last)| {
-                    (now.duration_since(*last) > PEER_STALE_AFTER).then_some(node_id.clone())
+                    (now.duration_since(*last) > evict_after && !fetching.contains(node_id))
+                        .then_some(node_id.clone())
                 })
                 .collect();
             if !stale_nodes.is_empty() {
                 needs_rebalance = true;
                 for node_id in stale_nodes {
+                    nm_err!(
+                        "[warn] Node {} evicted: no heartbeat for over {:?} ({})",
+                        node_id,
+                        evict_after,
+                        PEER_EVICT_ENV
+                    );
+                    state.recently_evicted.insert(node_id.clone(), now);
                     state.last_heartbeat.remove(&node_id);
                     state.nodes.remove(&node_id);
                     state.peers.remove(&node_id);
@@ -18643,6 +18711,70 @@ mod tests {
                 .pending_commands
                 .get("worker-a")
                 .is_none_or(Vec::is_empty)
+        );
+    }
+
+    #[test]
+    fn eviction_window_and_record_grace_come_from_the_environment() {
+        assert_eq!(parse_peer_evict_after(None), Duration::from_secs(60));
+        assert_eq!(parse_peer_evict_after(Some("90")), Duration::from_secs(90));
+        assert_eq!(parse_peer_evict_after(Some("5")), PEER_STALE_AFTER);
+        assert_eq!(
+            parse_peer_evict_after(Some("soon")),
+            Duration::from_secs(60)
+        );
+        assert_eq!(parse_evicted_record_grace(None), Duration::from_secs(600));
+        assert_eq!(parse_evicted_record_grace(Some("0")), Duration::ZERO);
+    }
+
+    #[tokio::test]
+    async fn a_silent_node_is_evicted_after_the_window_unless_it_takes_a_payload() {
+        use proto::distributed_neuromorphic_server::DistributedNeuromorphic;
+
+        let node = DistributedNode::new("orch".to_string(), true);
+        let now = std::time::Instant::now();
+        let ago = |secs: u64| now.checked_sub(Duration::from_secs(secs)).unwrap();
+        let window = peer_evict_after().as_secs();
+        {
+            let mut state = node.state.write().await;
+            for (worker, seen) in [
+                ("qc00", now),
+                ("qc01", ago(30)),
+                ("qc02", ago(window + 1)),
+                ("qc03", ago(window + 1)),
+            ] {
+                state.nodes.insert(
+                    worker.to_owned(),
+                    NodeStatus {
+                        node_id: worker.to_owned(),
+                        address: "127.0.0.1:65534".to_owned(),
+                        ..Default::default()
+                    },
+                );
+                state.last_heartbeat.insert(worker.to_owned(), seen);
+            }
+        }
+        // qc03 is taking a payload: alive though its heartbeats lag.
+        let fetch = node.load_payload_gate.track("qc03");
+        fetch.progressed();
+        node.heartbeat(Request::new(HeartbeatRequest {
+            node_id: "qc00".to_owned(),
+            resources: Some(Resources::default()),
+            ..Default::default()
+        }))
+        .await
+        .expect("heartbeat");
+        let state = node.state.read().await;
+        let mut kept = state.nodes.keys().cloned().collect::<Vec<_>>();
+        kept.sort();
+        assert_eq!(kept, ["qc00", "qc01", "qc03"]);
+        assert!(state.recently_evicted.contains_key("qc02"));
+        drop(state);
+        drop(fetch);
+        assert!(
+            node.load_payload_gate
+                .progressing_nodes(Duration::MAX)
+                .is_empty()
         );
     }
 
@@ -26265,6 +26397,137 @@ mod central_backup_tests {
                     .record("net", owner)
                     .is_none(),
                 "its record is forgotten: the next pass restores it"
+            );
+        }
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn an_evicted_node_back_within_the_grace_keeps_its_live_state() {
+        let root = temp_root("evicted-grace");
+        let orchestrator = orchestrator_with_backups(&root).await;
+        let (_, payload) = fresh_single_neuron_snapshot(1, NeuronModel::Aarnn, Learning::Aarnn)
+            .expect("fresh snapshot");
+        register_network(&orchestrator, "net", &payload, 1, &["qc02", "qc03"], &[]).await;
+        orchestrator.rebalance_networks().await;
+        let qc02 = DistributedNode::new("qc02".to_owned(), false);
+        let qc03 = DistributedNode::new("qc03".to_owned(), false);
+        deliver_load(&orchestrator, &qc02, "qc02", "net").await;
+        deliver_load(&orchestrator, &qc03, "qc03", "net").await;
+        let qc03_fingerprint = *qc03
+            .state
+            .read()
+            .await
+            .network_load_fingerprints
+            .get("net")
+            .unwrap();
+        network(&qc03, "net").await.write().await.runner.t = 777;
+        let heartbeat = |node_id: &str, load_fingerprint: u64| HeartbeatRequest {
+            node_id: node_id.to_owned(),
+            resources: Some(Resources::default()),
+            load_payload_fetch: true,
+            network_resources: HashMap::from([(
+                "net".to_owned(),
+                NetworkResources {
+                    load_fingerprint,
+                    ..Default::default()
+                },
+            )]),
+            ..Default::default()
+        };
+        let qc02_fingerprint = *qc02
+            .state
+            .read()
+            .await
+            .network_load_fingerprints
+            .get("net")
+            .unwrap();
+
+        // qc03 goes silent past the eviction window.
+        orchestrator.state.write().await.last_heartbeat.insert(
+            "qc03".to_owned(),
+            std::time::Instant::now()
+                .checked_sub(peer_evict_after() + Duration::from_secs(1))
+                .unwrap(),
+        );
+        orchestrator
+            .heartbeat(Request::new(heartbeat("qc02", qc02_fingerprint)))
+            .await
+            .expect("heartbeat");
+        orchestrator.rebalance_networks().await;
+        {
+            let state = orchestrator.state.read().await;
+            assert!(!state.nodes.contains_key("qc03"), "qc03 was evicted");
+            assert!(
+                !state.network_registry["net"]
+                    .distribution
+                    .contains_key("qc03")
+            );
+            assert!(
+                state
+                    .owner_backups
+                    .as_ref()
+                    .unwrap()
+                    .record("net", "qc03")
+                    .is_some(),
+                "its record is kept through the grace"
+            );
+        }
+        if queued_load(&*orchestrator.state.read().await, "qc02", "net").is_some() {
+            deliver_load(&orchestrator, &qc02, "qc02", "net").await;
+        }
+
+        // Back within the grace, still running its load: it keeps it.
+        let mut join = worker_join("qc03", "net");
+        join.network_resources
+            .get_mut("net")
+            .unwrap()
+            .load_fingerprint = qc03_fingerprint;
+        orchestrator.join(Request::new(join)).await.expect("rejoin");
+        orchestrator
+            .heartbeat(Request::new(heartbeat("qc03", qc03_fingerprint)))
+            .await
+            .expect("heartbeat");
+        orchestrator.rebalance_networks().await;
+        let load = queued_load(&*orchestrator.state.read().await, "qc03", "net")
+            .expect("qc03 is placed again");
+        assert!(
+            load.config_json.is_empty() && load.payload_file().is_none(),
+            "no payload: its live state is kept"
+        );
+        assert_eq!(load.placement_base(), Some(qc03_fingerprint));
+        deliver_load(&orchestrator, &qc03, "qc03", "net").await;
+        assert_eq!(network(&qc03, "net").await.read().await.runner.t, 777);
+
+        // After the grace, an evicted node's record is forgotten.
+        {
+            let mut state = orchestrator.state.write().await;
+            state.recently_evicted.insert(
+                "qc03".to_owned(),
+                std::time::Instant::now()
+                    .checked_sub(evicted_record_grace() + Duration::from_secs(1))
+                    .unwrap(),
+            );
+            state.nodes.remove("qc03");
+            state.last_heartbeat.remove("qc03");
+            state
+                .network_registry
+                .get_mut("net")
+                .unwrap()
+                .distribution
+                .remove("qc03");
+        }
+        orchestrator.rebalance_networks().await;
+        {
+            let state = orchestrator.state.read().await;
+            assert!(state.recently_evicted.is_empty());
+            assert!(
+                state
+                    .owner_backups
+                    .as_ref()
+                    .unwrap()
+                    .record("net", "qc03")
+                    .is_none()
             );
         }
         let _ = std::fs::remove_dir_all(root);
