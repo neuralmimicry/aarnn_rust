@@ -518,18 +518,32 @@ lost a layer's live state, and lowered the desired AARNN depth. The fixes:
   than the newest backup was promoted, another node reloaded, and the
   restarted worker became a warm copy (local end-to-end run against 388aa55
   workers, 12 Dec 2026). Without restore points the rule is unchanged.
-  The restore keeps the layers for `NM_PRIMARY_LOAD_GRACE_SECS` (default
-  60 s, the same grace a newly assigned primary gets to load), counted from
-  the first restore issued since the node last reported the network, not
-  from when it became primary. Only a report of the network closes the
-  window (or the layers moving): a rejoin does not open a new one. A primary
-  that is still not reporting the network after the grace (its restore was
-  refused for memory, it ran out of memory, its backup could not be read or
-  fetched, or it crashed while importing and restarted before eviction) is
-  stale: the rule moves its layers to the nodes still running the network
-  (a node that holds a layer warm beside live layers is promoted
-  placement-only), the primary is unloaded, and the expiry is logged once
-  as an `[alert]`.
+  The restore keeps the layers for a window sized by the restore payload the
+  node was issued: its bytes at 8 MB/s plus 120 s, never less than
+  `NM_PRIMARY_LOAD_GRACE_SECS` (default 60 s) or the optional floor
+  `NM_PRIMARY_RESTORE_GRACE_SECS` (unset in production). The rate and the
+  allowance come from the 12 Dec 2026 measurements: owner backups of
+  1.4-2.93 GB (shared L1 from qc00 2.93 GB, L0+L2 from qc02 1.85 GB, banc
+  and tenant from sm01 about 1.4 GB each) take 72-113 s to write, about
+  26 MB/s, relayed through the orchestrator over one 1 GbE link from NFS on
+  qc01. A restore takes that relay the other way and the worker then parses
+  the JSON, so the window assumes a third of that rate, and the 120 s cover
+  the worker's start and rejoin, the command's delivery, a serving slot and
+  building the runner. The shared brain's L1 gets 487 s (about 8 min), L0+L2
+  352 s, banc and tenant 295 s (about 5 min); a small network gets 120 s.
+  While the node takes data frames of that network's payload, the window
+  stays open until 120 s after the last frame, up to twice its length, so a
+  slow fetch is not cut off and a stuck one cannot hold the layers forever.
+  The window counts from the first restore issued since the node last
+  reported the network, not from when it became primary. Only a report of
+  the network closes it (or the layers moving): a rejoin does not open a new
+  one. A primary that is still not reporting the network when the window
+  ends (its restore was refused for memory, it ran out of memory, its backup
+  could not be read or fetched, or it crashed while importing and restarted
+  before eviction) is stale: the rule moves its layers to the nodes still
+  running the network (a node that holds a layer warm beside live layers is
+  promoted placement-only), the primary is unloaded, and the expiry is
+  logged once as an `[alert]`.
 - **Networks known only from their backups.** A network with an owner backup
   catalog that is not in the startup spec (for example `drosophila_banc_0`,
   auto-registered when sm00's worker joins) counts as known: its pins and
