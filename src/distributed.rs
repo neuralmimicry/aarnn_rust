@@ -798,6 +798,50 @@ fn load_owns_layers(command: &NetworkCommand) -> bool {
         .any(|layer| !command.redundant_layers.contains(layer))
 }
 
+/// The monotonic clock of payload progress and restore windows. Tests move
+/// it forward ([`test_clock`]) rather than moving instants back, which would
+/// need as much host uptime as the time skipped.
+fn monotonic_now() -> std::time::Instant {
+    let now = std::time::Instant::now();
+    #[cfg(test)]
+    let now = now + test_clock::offset();
+    now
+}
+
+/// A per-thread offset on [`monotonic_now`] (a `#[tokio::test]` runs its
+/// tasks on its own thread).
+#[cfg(test)]
+mod test_clock {
+    use std::cell::Cell;
+    use std::time::Duration;
+
+    thread_local! {
+        static OFFSET: Cell<Duration> = const { Cell::new(Duration::ZERO) };
+    }
+
+    pub(super) fn offset() -> Duration {
+        OFFSET.with(Cell::get)
+    }
+
+    pub(super) fn set(offset: Duration) {
+        OFFSET.with(|cell| cell.set(offset));
+    }
+
+    /// Puts the offset back to zero when dropped, also when a test panics.
+    pub(super) struct Reset;
+
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            set(Duration::ZERO);
+        }
+    }
+
+    pub(super) fn reset_on_drop() -> Reset {
+        set(Duration::ZERO);
+        Reset
+    }
+}
+
 /// Open payload streams of one node, and when one last took a data frame
 /// (`None` until one did).
 struct ActivePayloadFetches {
@@ -842,7 +886,7 @@ impl PayloadFetchGuard {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(fetches) = active.get_mut(&self.node_id) {
-            let now = std::time::Instant::now();
+            let now = monotonic_now();
             fetches.progressed = Some(now);
             if let Some((_, progressed)) = fetches.networks.get_mut(&self.network_id) {
                 *progressed = Some(now);
@@ -971,13 +1015,14 @@ impl LoadPayloadGate {
             .active
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let now = monotonic_now();
         active
             .iter()
             .filter(|(_, fetches)| {
                 fetches.open > 0
-                    && fetches
-                        .progressed
-                        .is_some_and(|progressed| progressed.elapsed() <= within)
+                    && fetches.progressed.is_some_and(|progressed| {
+                        now.saturating_duration_since(progressed) <= within
+                    })
             })
             .map(|(node_id, _)| node_id.clone())
             .collect()
@@ -1263,6 +1308,40 @@ fn queued_load_fingerprint(
         .and_then(PendingCommand::load_fingerprint)
 }
 
+/// D7: per node of a network's planned `assignments` (node, active layers,
+/// warm layers), whether every layer it reports hosting but is not planned
+/// to own is reported by a planned owner of that layer on another node (see
+/// [`crate::central_backup::LoadPlanInput::reported_layers_owned`]).
+fn reported_layers_keep_an_owner(
+    assignments: &[(String, Vec<u32>, Vec<u32>)],
+    reported: Option<&HashMap<String, NetworkResources>>,
+) -> HashMap<String, bool> {
+    let reports = |node_id: &str, layer: u32| {
+        reported
+            .and_then(|metrics| metrics.get(node_id))
+            .is_some_and(|metrics| metrics.layer_neuron_counts.contains_key(&layer))
+    };
+    assignments
+        .iter()
+        .map(|(node_id, active, _)| {
+            let owned = reported
+                .and_then(|metrics| metrics.get(node_id))
+                .is_none_or(|metrics| {
+                    metrics
+                        .layer_neuron_counts
+                        .keys()
+                        .filter(|layer| !active.contains(layer))
+                        .all(|layer| {
+                            assignments.iter().any(|(owner, owned, _)| {
+                                owner != node_id && owned.contains(layer) && reports(owner, *layer)
+                            })
+                        })
+                });
+            (node_id.clone(), owned)
+        })
+        .collect()
+}
+
 /// D7: the load fingerprint a node must report for its assignment of a
 /// network, and the command to queue when it must load
 /// ([`crate::central_backup::plan_load`]). The issued load is recorded, so
@@ -1277,6 +1356,7 @@ fn plan_backed_node_load(
     status: &proto::NetworkStatus,
     held: &HeldNetworkPayload,
     reported: Option<&NetworkResources>,
+    reported_layers_owned: bool,
     queued: Option<u64>,
     copy_refresh_slot_free: &mut bool,
     allow_placement_only: bool,
@@ -1324,6 +1404,7 @@ fn plan_backed_node_load(
         forced: forced.as_ref(),
         node_id,
         reported_layers: &reported_layers,
+        reported_layers_owned,
         catalog: store.restore_catalog(network_id),
         copy_refresh_after: store.config.copy_refresh,
         copy_refresh_slot_free: *copy_refresh_slot_free,
@@ -5318,7 +5399,8 @@ fn primary_restore_grace_floor() -> Duration {
 /// operator `floor`.
 fn primary_restore_window(restore_bytes: u64, load_grace: Duration, floor: Duration) -> Duration {
     let transfer = Duration::from_secs(restore_bytes.div_ceil(PRIMARY_RESTORE_BYTES_PER_SEC));
-    (transfer + PRIMARY_RESTORE_IMPORT_ALLOWANCE)
+    transfer
+        .saturating_add(PRIMARY_RESTORE_IMPORT_ALLOWANCE)
         .max(load_grace)
         .max(floor)
 }
@@ -5350,9 +5432,11 @@ struct PrimaryRestoreClock {
 }
 
 /// D7: whether a restarted primary keeps its layers to be restored in place.
-/// The window opens at the first restore issued since `primary` last reported
-/// the network and lasts `primary_restore_window` of the restore it was
-/// issued. While it is fetching that restore (a data frame within
+/// The window opens on the first pass that finds `primary` connected and
+/// restorable but not running the network (normally the pass that issues its
+/// restore; after a `join`, which keeps the node's last metrics, the restore
+/// follows its first heartbeat) and lasts `primary_restore_window` of the
+/// restore it was issued. While it is fetching that restore (a data frame within
 /// `PRIMARY_RESTORE_IMPORT_ALLOWANCE`), it stays open up to
 /// `PRIMARY_RESTORE_FETCH_CAP` times that length. Only a report of the network
 /// (or another primary) closes it: a rejoin does not re-arm it, so a primary
@@ -5362,13 +5446,13 @@ fn primary_restore_in_place(
     windows: &mut HashMap<String, PrimaryRestoreWindow>,
     network_id: &str,
     primary: Option<&str>,
-    reports_network: bool,
+    running_nodes: &[String],
     restorable: bool,
     fetch_progress: Option<std::time::Instant>,
     clock: PrimaryRestoreClock,
 ) -> bool {
     let primary = match primary {
-        Some(primary) if !reports_network => primary,
+        Some(primary) if !running_nodes.iter().any(|node_id| node_id == primary) => primary,
         _ => {
             windows.remove(network_id);
             return false;
@@ -5393,7 +5477,7 @@ fn primary_restore_in_place(
         window.fetch_progress = window.fetch_progress.max(Some(progress));
     }
     let length = primary_restore_window(window.restore_bytes, clock.load_grace, clock.floor);
-    let cap = length * PRIMARY_RESTORE_FETCH_CAP;
+    let cap = length.saturating_mul(PRIMARY_RESTORE_FETCH_CAP);
     let elapsed = now.saturating_duration_since(window.since);
     let fetching = window.fetch_progress.is_some_and(|progress| {
         now.saturating_duration_since(progress) < PRIMARY_RESTORE_IMPORT_ALLOWANCE
@@ -5401,14 +5485,20 @@ fn primary_restore_in_place(
     let in_place = elapsed < length || (fetching && elapsed < cap);
     if !in_place && !window.expired_alerted {
         window.expired_alerted = true;
+        let outcome = if running_nodes.is_empty() {
+            "no other node runs the network, so its layers stay placed on it"
+        } else {
+            "its layers move to the nodes still running the network"
+        };
         nm_err!(
-            "[alert] Network {}: primary {} has not reported the network {} s after its in-place restore of {} bytes (window {} s, up to {} s while fetching); its layers move to the nodes still running it",
+            "[alert] Network {}: primary {} has not reported the network {} s after its in-place restore of {} bytes (window {} s, up to {} s while fetching); {}",
             network_id,
             primary,
             elapsed.as_secs(),
             window.restore_bytes,
             length.as_secs(),
-            cap.as_secs()
+            cap.as_secs(),
+            outcome
         );
     }
     in_place
@@ -13792,7 +13882,7 @@ impl DistributedNode {
         // Only primaries this orchestrator assigned recently get a load grace
         // (recorded at the end of the pass that chose them). A primary found
         // already in place, for example after a restart, is judged at once.
-        let primary_now = std::time::Instant::now();
+        let primary_now = monotonic_now();
         let primary_assigned_at = state.primary_assigned_at.clone();
         let primary_load_grace = primary_load_grace();
         let mut primary_restore_since = state.primary_restore_since.clone();
@@ -14061,9 +14151,15 @@ impl DistributedNode {
             // 388aa55 workers, 12 Dec 2026). The restore holds its layers
             // only for a window sized by the restore it was issued, from the
             // first unanswered restore (`primary_restore_in_place`); after
-            // that the stale rule below moves them as before.
+            // that the stale rule below moves them as before. Only a node
+            // that fetches payloads by reference can be sent a backup, and
+            // only one restore point for all its active layers restores
+            // them all as their authoritative line: a restore from several
+            // loads one and runs the others from its replicas, which are
+            // then never backed up (M4 assembles layers from several).
             let restorable_primary = existing_primary_nodes.get(net_id).is_some_and(|primary| {
                 node_capacity_map.contains_key(primary)
+                    && !inline_only_nodes.contains(primary)
                     && backed_loads
                         .as_deref()
                         .and_then(|store| store.restore_catalog(net_id))
@@ -14071,10 +14167,16 @@ impl DistributedNode {
                         .is_some_and(|(catalog, range)| {
                             let hosted =
                                 hosted_layers_for_assignment(&range.layers, &range.backup_layers);
-                            !hosted.is_empty()
-                                && hosted
-                                    .iter()
-                                    .all(|layer| catalog.latest_for_layer(*layer).is_some())
+                            let active = range
+                                .layers
+                                .iter()
+                                .copied()
+                                .filter(|layer| !range.backup_layers.contains(layer))
+                                .collect::<Vec<_>>();
+                            hosted
+                                .iter()
+                                .all(|layer| catalog.latest_for_layer(*layer).is_some())
+                                && catalog.restore_point_for(&active).is_some()
                         })
             });
             let primary = existing_primary_nodes.get(net_id).map(String::as_str);
@@ -14082,11 +14184,7 @@ impl DistributedNode {
                 &mut primary_restore_since,
                 net_id,
                 primary,
-                primary.is_some_and(|primary| {
-                    active_network_nodes
-                        .iter()
-                        .any(|node_id| node_id == primary)
-                }),
+                active_network_nodes,
                 restorable_primary,
                 primary.and_then(|primary| {
                     restore_fetches
@@ -14284,6 +14382,7 @@ impl DistributedNode {
                         runtime_metrics_snapshot
                             .get(net_id)
                             .and_then(|metrics| metrics.get(&node_id)),
+                        true,
                         queued_load_fingerprint(pending_commands, &node_id, net_id),
                         &mut copy_refresh_slot_free,
                         !inline_only_nodes.contains(&node_id),
@@ -14471,6 +14570,10 @@ impl DistributedNode {
                     }
                 }
 
+                let reported_layers_owned = reported_layers_keep_an_owner(
+                    &node_assignments,
+                    runtime_metrics_snapshot.get(net_id),
+                );
                 for (node_id, layers, redundant) in node_assignments {
                     let hosted_layers = hosted_layers_for_assignment(&layers, &redundant);
                     let backed_load = backed_loads.as_deref_mut().map(|store| {
@@ -14485,6 +14588,7 @@ impl DistributedNode {
                             runtime_metrics_snapshot
                                 .get(net_id)
                                 .and_then(|metrics| metrics.get(&node_id)),
+                            reported_layers_owned.get(&node_id).copied().unwrap_or(true),
                             queued_load_fingerprint(pending_commands, &node_id, net_id),
                             &mut copy_refresh_slot_free,
                             !inline_only_nodes.contains(&node_id),
@@ -14725,7 +14829,7 @@ impl DistributedNode {
 
         // Remember when this pass gave a network a new primary, so the next
         // passes let it load before treating it as stale.
-        let assigned_now = std::time::Instant::now();
+        let assigned_now = monotonic_now();
         let new_primaries = state
             .network_registry
             .iter()
@@ -28254,9 +28358,11 @@ mod central_backup_tests {
                 state.network_registry[NET].distribution["qc09"].clone(),
             )
         };
-        // qc01 still runs the network (it reports it) without a placement.
+        // qc09 owns layer 0 live; qc01 still runs the network (it reports
+        // it) but owns nothing.
         assert!(before.1.layers.contains(&0) && !before.1.backup_layers.contains(&0));
         let before = before.0;
+        assert!(!before.contains_key("qc01"));
         // qc09's worker restarts and rejoins without the network.
         {
             let mut state = orchestrator.state.write().await;
@@ -28337,6 +28443,8 @@ mod central_backup_tests {
                         .max()
                         .unwrap_or(1),
                 );
+                // Issued after every backup: none overtakes it.
+                record.issued_at_ms = 1_000_000;
                 state
                     .owner_backups
                     .as_mut()
@@ -28408,18 +28516,46 @@ mod central_backup_tests {
             .insert(node.to_owned(), std::time::Instant::now());
     }
 
-    /// Opens the network's restore window `elapsed` ago.
+    /// Moves the test clock forward until the network's restore window has
+    /// been open for `elapsed` (instants are never moved back: that would
+    /// need as much host uptime).
     async fn set_restore_elapsed(
         orchestrator: &DistributedNode,
         network_id: &str,
         elapsed: Duration,
     ) {
-        let mut state = orchestrator.state.write().await;
-        let window = state
-            .primary_restore_since
-            .get_mut(network_id)
-            .expect("a restore window is open");
-        window.since = std::time::Instant::now().checked_sub(elapsed).unwrap();
+        let since = orchestrator.state.read().await.primary_restore_since[network_id].since;
+        let ahead = (since + elapsed).saturating_duration_since(monotonic_now());
+        test_clock::set(test_clock::offset() + ahead);
+    }
+
+    /// `node`'s worker restarts: it joins again without the network and
+    /// sends its first heartbeat, through the RPCs. The placement passes they
+    /// schedule hold the pass gate, so the caller's next
+    /// `rebalance_networks` runs after them.
+    async fn rejoin_without_network(orchestrator: &DistributedNode, node: &str) {
+        let resources = Resources {
+            capacity_score: 1.0,
+            ..Default::default()
+        };
+        orchestrator
+            .join(Request::new(JoinRequest {
+                node_id: node.to_owned(),
+                address: "127.0.0.1:65534".to_owned(),
+                resources: Some(resources.clone()),
+                ..Default::default()
+            }))
+            .await
+            .expect("rejoin");
+        orchestrator
+            .heartbeat(Request::new(HeartbeatRequest {
+                node_id: node.to_owned(),
+                resources: Some(resources),
+                load_payload_fetch: true,
+                ..Default::default()
+            }))
+            .await
+            .expect("heartbeat");
     }
 
     /// The length of the network's open restore window.
@@ -28480,6 +28616,7 @@ mod central_backup_tests {
     #[tokio::test]
     async fn a_restarted_primary_that_never_reports_its_restore_is_replaced_after_the_grace() {
         const NET: &str = "net";
+        let _clock = test_clock::reset_on_drop();
         let (orchestrator, root) = settled_restorable_network(
             "primary-restore-timeout",
             NET,
@@ -28568,10 +28705,14 @@ mod central_backup_tests {
 
     // A primary that crashes and rejoins again and again without ever
     // loading does not re-arm its restore window: it is judged stale when
-    // the window from its first unanswered restore ends.
+    // the window from its first unanswered restore ends. Each restart goes
+    // through `join` and a heartbeat (`join` keeps the node's last metrics,
+    // so the window opens on its pass and the restore follows the
+    // heartbeat).
     #[tokio::test]
     async fn a_primary_rejoining_without_loading_is_stale_after_its_first_restore_grace() {
         const NET: &str = "net";
+        let _clock = test_clock::reset_on_drop();
         let (orchestrator, root) = settled_restorable_network(
             "primary-restore-rejoin",
             NET,
@@ -28582,11 +28723,17 @@ mod central_backup_tests {
         )
         .await;
         let before = active_layers(&*orchestrator.state.read().await, NET);
-        restart_without_network(&orchestrator, "qc09", NET).await;
+        rejoin_without_network(&orchestrator, "qc09").await;
         orchestrator.rebalance_networks().await;
-        let opened = orchestrator.state.read().await.primary_restore_since[NET].since;
+        let opened = {
+            let state = orchestrator.state.read().await;
+            assert_eq!(active_layers(&state, NET), before, "restored in place");
+            let window = &state.primary_restore_since[NET];
+            assert_eq!(window.restore_bytes, 1, "the restore was issued");
+            window.since
+        };
         for _ in 0..3 {
-            restart_without_network(&orchestrator, "qc09", NET).await;
+            rejoin_without_network(&orchestrator, "qc09").await;
             orchestrator.rebalance_networks().await;
             let state = orchestrator.state.read().await;
             assert_eq!(active_layers(&state, NET), before, "still in its window");
@@ -28596,9 +28743,17 @@ mod central_backup_tests {
         // The window from the first restore passes; qc09 rejoins once more.
         let length = restore_window_length(&orchestrator, NET).await;
         set_restore_elapsed(&orchestrator, NET, length + Duration::from_secs(1)).await;
-        restart_without_network(&orchestrator, "qc09", NET).await;
+        rejoin_without_network(&orchestrator, "qc09").await;
         orchestrator.rebalance_networks().await;
-        assert_primary_replaced(&orchestrator, NET).await;
+        let state = orchestrator.state.read().await;
+        let after = active_layers(&state, NET);
+        assert!(!after.contains_key("qc09"), "qc09 is stale: {after:?}");
+        assert_eq!(after.get("qc05"), Some(&vec![0, 1, 2]));
+        // Still connected, qc09 may come back only as a warm copy.
+        if let Some(load) = queued_load(&state, "qc09", NET) {
+            assert_eq!(load.layers, load.redundant_layers, "warm only");
+        }
+        drop(state);
         let _ = std::fs::remove_dir_all(root);
     }
 
@@ -28630,6 +28785,7 @@ mod central_backup_tests {
     async fn a_multi_gb_restore_keeps_its_primary_in_place_for_its_window() {
         const NET: &str = "net";
         const BYTES: u64 = 2_930_000_000;
+        let _clock = test_clock::reset_on_drop();
         let (orchestrator, root) = settled_restorable_network(
             "primary-restore-size",
             NET,
@@ -28648,11 +28804,11 @@ mod central_backup_tests {
             assert_eq!(restore.payload_file().map(|file| file.bytes), Some(BYTES));
             assert_eq!(state.primary_restore_since[NET].restore_bytes, BYTES);
         }
+        // 487 s by default; the environment can only lengthen it.
         let length = restore_window_length(&orchestrator, NET).await;
-        assert!(length >= primary_restore_window(BYTES, Duration::ZERO, Duration::ZERO));
-        assert!(length > primary_load_grace() * 2, "{length:?}");
+        assert!(length >= Duration::from_secs(487), "{length:?}");
         for elapsed in [
-            primary_load_grace() + Duration::from_secs(1),
+            PRIMARY_LOAD_GRACE_DEFAULT + Duration::from_secs(1),
             length - Duration::from_secs(1),
         ] {
             set_restore_elapsed(&orchestrator, NET, elapsed).await;
@@ -28673,6 +28829,7 @@ mod central_backup_tests {
     async fn an_active_restore_fetch_defers_the_stale_verdict_up_to_the_cap() {
         const NET: &str = "net";
         for restore_fetch in [false, true] {
+            let _clock = test_clock::reset_on_drop();
             let (orchestrator, root) = settled_restorable_network(
                 "primary-restore-fetch",
                 NET,
@@ -28686,7 +28843,7 @@ mod central_backup_tests {
             restart_without_network(&orchestrator, "qc09", NET).await;
             orchestrator.rebalance_networks().await;
             let length = restore_window_length(&orchestrator, NET).await;
-            let cap = length * PRIMARY_RESTORE_FETCH_CAP;
+            let cap = length.saturating_mul(PRIMARY_RESTORE_FETCH_CAP);
             let gate = &orchestrator.load_payload_gate;
             let fetch = gate.track("qc09", if restore_fetch { NET } else { "other" });
             let second = Duration::from_secs(1);
@@ -28697,20 +28854,288 @@ mod central_backup_tests {
                 Vec::new()
             };
             for elapsed in deferred {
-                fetch.progressed();
                 set_restore_elapsed(&orchestrator, NET, elapsed).await;
+                fetch.progressed();
                 orchestrator.rebalance_networks().await;
                 assert_restoring_in_place(&orchestrator, NET, &before, &format!("{elapsed:?}"))
                     .await;
             }
-            fetch.progressed();
             let end = if restore_fetch { cap } else { length };
             set_restore_elapsed(&orchestrator, NET, end + second).await;
+            fetch.progressed();
             orchestrator.rebalance_networks().await;
             assert_primary_replaced(&orchestrator, NET).await;
             drop(fetch);
             let _ = std::fs::remove_dir_all(root);
         }
+    }
+
+    // A restore stream that is open but takes no frame for longer than the
+    // import allowance is stuck: past the window it holds the layers only
+    // until 120 s after its last frame, not up to the cap.
+    #[tokio::test]
+    async fn a_stuck_restore_fetch_expires_at_its_last_frame_not_the_cap() {
+        const NET: &str = "net";
+        let _clock = test_clock::reset_on_drop();
+        let (orchestrator, root) = settled_restorable_network(
+            "primary-restore-stuck",
+            NET,
+            3,
+            RESTART_PLACEMENT,
+            RESTART_BACKUPS,
+            1_400_000_000,
+        )
+        .await;
+        let before = active_layers(&*orchestrator.state.read().await, NET);
+        restart_without_network(&orchestrator, "qc09", NET).await;
+        orchestrator.rebalance_networks().await;
+        let length = restore_window_length(&orchestrator, NET).await;
+        let fetch = orchestrator.load_payload_gate.track("qc09", NET);
+        // Its last frame, 100 s before the window ends.
+        let last_frame = length - Duration::from_secs(100);
+        set_restore_elapsed(&orchestrator, NET, last_frame).await;
+        fetch.progressed();
+        orchestrator.rebalance_networks().await;
+        assert_restoring_in_place(&orchestrator, NET, &before, "within the window").await;
+        // 101 s after it, past the window: still within the allowance.
+        set_restore_elapsed(&orchestrator, NET, length + Duration::from_secs(1)).await;
+        orchestrator.rebalance_networks().await;
+        assert_restoring_in_place(&orchestrator, NET, &before, "after the window").await;
+        // 121 s after it, the stream still open: stuck, long before the cap.
+        let stuck = last_frame + PRIMARY_RESTORE_IMPORT_ALLOWANCE + Duration::from_secs(1);
+        assert!(stuck < length.saturating_mul(PRIMARY_RESTORE_FETCH_CAP));
+        set_restore_elapsed(&orchestrator, NET, stuck).await;
+        orchestrator.rebalance_networks().await;
+        assert_primary_replaced(&orchestrator, NET).await;
+        drop(fetch);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    // Review, item 2: a primary that cannot fetch payloads by reference
+    // (before 0.1.40) can never be sent a backup, so it is not restored in
+    // place: the stale rule moves its layers at once.
+    #[tokio::test]
+    async fn an_inline_only_primary_is_not_restored_in_place() {
+        const NET: &str = "net";
+        let (orchestrator, root) = settled_restorable_network(
+            "primary-restore-inline",
+            NET,
+            3,
+            RESTART_PLACEMENT,
+            RESTART_BACKUPS,
+            1,
+        )
+        .await;
+        orchestrator
+            .state
+            .write()
+            .await
+            .inline_only_nodes
+            .insert("qc09".to_owned());
+        restart_without_network(&orchestrator, "qc09", NET).await;
+        orchestrator.rebalance_networks().await;
+        assert_primary_replaced(&orchestrator, NET).await;
+        assert!(
+            orchestrator
+                .state
+                .read()
+                .await
+                .primary_restore_since
+                .is_empty()
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    // Review, item 3: qc09's live layers have different restore points
+    // (layer 1 was promoted on it after qc05's backup and before its own
+    // next one). A restore would load one entry and run layer 1 from its
+    // replica, which is then never backed up (only a restore point's layers
+    // are authoritative), so qc09 is not restored in place.
+    #[tokio::test]
+    async fn a_primary_whose_live_layers_span_restore_points_is_not_restored_in_place() {
+        const NET: &str = "net";
+        let (orchestrator, root) = settled_restorable_network(
+            "primary-restore-span",
+            NET,
+            3,
+            RESTART_PLACEMENT,
+            &[(&[0], "qc09"), (&[1, 2], "qc05")],
+            1,
+        )
+        .await;
+        restart_without_network(&orchestrator, "qc09", NET).await;
+        orchestrator.rebalance_networks().await;
+        assert_primary_replaced(&orchestrator, NET).await;
+        assert!(
+            orchestrator
+                .state
+                .read()
+                .await
+                .primary_restore_since
+                .is_empty()
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    // Review of 52150b38: qc07 runs layers [0, 1] of a network only workers
+    // run and is planned as a warm copy of [0]; qc06, planned owner of [1],
+    // runs only [0]. Adopting qc07 would stop the only live copy of layer 1,
+    // so it is left running as it is until qc06 runs layer 1.
+    #[tokio::test]
+    async fn a_worker_only_node_with_the_only_live_copy_of_a_layer_is_not_adopted() {
+        const NET: &str = "brain";
+        let root = temp_root("worker-only-last-copy");
+        let orchestrator = orchestrator_with_backups(&root).await;
+        let placement: &[(&str, &[u32], &[u32])] = &[
+            ("qc05", &[0], &[]),
+            ("qc06", &[1], &[]),
+            ("qc07", &[], &[0]),
+        ];
+        register_network(
+            &orchestrator,
+            NET,
+            "",
+            2,
+            &["qc05", "qc06", "qc07"],
+            placement,
+        )
+        .await;
+        {
+            let mut state = orchestrator.state.write().await;
+            for (index, (node, layers)) in
+                [("qc05", vec![0]), ("qc06", vec![0]), ("qc07", vec![0, 1])]
+                    .into_iter()
+                    .enumerate()
+            {
+                let status = state.nodes.get_mut(node).unwrap();
+                status.active_networks = vec![NET.to_owned()];
+                status.resources.as_mut().unwrap().capacity_score = 1.0;
+                state
+                    .network_runtime_metrics
+                    .entry(NET.to_owned())
+                    .or_default()
+                    .insert(
+                        node.to_owned(),
+                        NetworkResources {
+                            num_neurons: 3,
+                            layer_neuron_counts: layers.iter().map(|layer| (*layer, 3)).collect(),
+                            avg_step_time_ms: 1.0,
+                            load_fingerprint: 900 + index as u64,
+                        },
+                    );
+            }
+        }
+        orchestrator.rebalance_networks().await;
+        {
+            let state = orchestrator.state.read().await;
+            let distribution = &state.network_registry[NET].distribution;
+            let qc07 = &distribution["qc07"];
+            assert!(
+                !qc07.backup_layers.is_empty()
+                    && qc07
+                        .layers
+                        .iter()
+                        .all(|layer| qc07.backup_layers.contains(layer)),
+                "qc07 is planned as a warm copy"
+            );
+            assert_eq!(distribution["qc06"].layers, vec![1]);
+            assert!(
+                queued_load(&state, "qc07", NET).is_none(),
+                "qc07 keeps running layer 1"
+            );
+            let store = state.owner_backups.as_ref().unwrap();
+            assert!(store.record(NET, "qc07").is_none());
+            assert!(store.record(NET, "qc05").is_some(), "qc05 is adopted");
+        }
+        // Once qc06 runs layer 1, qc07 is adopted (placement-only).
+        orchestrator
+            .state
+            .write()
+            .await
+            .network_runtime_metrics
+            .get_mut(NET)
+            .unwrap()
+            .get_mut("qc06")
+            .unwrap()
+            .layer_neuron_counts
+            .insert(1, 3);
+        orchestrator.rebalance_networks().await;
+        let state = orchestrator.state.read().await;
+        let load = load_of(&state, "qc07", NET);
+        assert!(load.config_json.is_empty() && load.payload_file().is_none());
+        assert_eq!(load.placement_base(), Some(902), "it keeps its state");
+        let store = state.owner_backups.as_ref().unwrap();
+        assert!(store.record(NET, "qc07").is_some());
+        drop(state);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn reported_layers_need_a_reporting_planned_owner() {
+        let assignments = vec![
+            ("qc05".to_owned(), vec![0], vec![]),
+            ("qc06".to_owned(), vec![1], vec![]),
+            ("qc07".to_owned(), vec![], vec![0]),
+        ];
+        let metrics = |layers: &[u32]| NetworkResources {
+            layer_neuron_counts: layers.iter().map(|layer| (*layer, 3)).collect(),
+            ..Default::default()
+        };
+        let mut reported = HashMap::from([
+            ("qc05".to_owned(), metrics(&[0])),
+            ("qc06".to_owned(), metrics(&[0])),
+            ("qc07".to_owned(), metrics(&[0, 1])),
+        ]);
+        let owned = reported_layers_keep_an_owner(&assignments, Some(&reported));
+        assert_eq!(
+            owned,
+            HashMap::from([
+                ("qc05".to_owned(), true),
+                ("qc06".to_owned(), true),
+                ("qc07".to_owned(), false),
+            ])
+        );
+        // Once qc06 runs layer 1, qc07 may stop running it live.
+        reported.insert("qc06".to_owned(), metrics(&[0, 1]));
+        let owned = reported_layers_keep_an_owner(&assignments, Some(&reported));
+        assert!(owned.values().all(|owned| *owned));
+        // The e2e case: an owner and a warm copy that both run layer 0.
+        let pair = vec![
+            ("qc02".to_owned(), vec![0], vec![]),
+            ("qc03".to_owned(), vec![], vec![0]),
+        ];
+        let reported = HashMap::from([
+            ("qc02".to_owned(), metrics(&[0])),
+            ("qc03".to_owned(), metrics(&[0])),
+        ]);
+        let owned = reported_layers_keep_an_owner(&pair, Some(&reported));
+        assert!(owned.values().all(|owned| *owned));
+    }
+
+    // Two streams of one network, and a second network on the same node.
+    #[test]
+    fn payload_fetch_progress_is_kept_per_network() {
+        let gate = LoadPayloadGate::new(1);
+        let key = |network_id: &str| ("qc09".to_owned(), network_id.to_owned());
+        let keys =
+            |gate: &LoadPayloadGate| gate.fetch_progress().into_keys().collect::<BTreeSet<_>>();
+        let first = gate.track("qc09", "net");
+        let second = gate.track("qc09", "net");
+        let other = gate.track("qc09", "other");
+        assert!(gate.fetch_progress().is_empty(), "no frame yet");
+        first.progressed();
+        assert_eq!(keys(&gate), BTreeSet::from([key("net")]));
+        other.progressed();
+        // One of the network's two streams ends; the other keeps it open.
+        drop(first);
+        assert_eq!(keys(&gate), BTreeSet::from([key("net"), key("other")]));
+        // Another network's stream ends; this one's entry stays.
+        drop(other);
+        assert_eq!(keys(&gate), BTreeSet::from([key("net")]));
+        assert!(gate.progressing_nodes(Duration::MAX).contains("qc09"));
+        drop(second);
+        assert!(gate.fetch_progress().is_empty());
+        assert!(gate.progressing_nodes(Duration::MAX).is_empty());
     }
 
     #[tokio::test]

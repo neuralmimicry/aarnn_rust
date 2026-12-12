@@ -2483,6 +2483,13 @@ pub struct LoadPlanInput<'a> {
     /// The node, and the layers it reports hosting (empty: unknown).
     pub node_id: &'a str,
     pub reported_layers: &'a [u32],
+    /// Every layer the node reports but is not planned to own is reported by
+    /// its planned owner on another node (worked out by the caller across
+    /// the network's nodes). A node of a network only workers run is adopted
+    /// only then: its placement-only change stops it running those layers
+    /// live, and without a payload or a backup the owner's copy is the only
+    /// other one.
+    pub reported_layers_owned: bool,
     pub catalog: Option<&'a BackupCatalog>,
     /// A warm copy may be refreshed now (interval and per-network slot
     /// checked by the caller).
@@ -2608,7 +2615,9 @@ impl LoadPlanInput<'_> {
                 .iter()
                 .all(|layer| self.reported_layers.contains(layer))
         };
-        if !adoptable {
+        // Never the only live copy of a layer (left as it is until the
+        // planned owners of the layers it reports run them).
+        if !adoptable || (worker_only && !self.reported_layers_owned) {
             return None;
         }
         let (backup_seq, issued_at_ms) = if worker_only {
@@ -3019,9 +3028,14 @@ pub fn plan_load(input: &LoadPlanInput<'_>) -> LoadPlan {
         warning = Some(warning.map_or(note.clone(), |warning| format!("{warning}; {note}")));
     }
     if input.held_empty {
+        let left = if input.record.is_none() && !input.reported_layers_owned {
+            "; it keeps running what it runs: adopting it would stop the only live copy of layers it reports whose planned owners do not run them"
+        } else {
+            ""
+        };
         return LoadPlan::Unavailable {
             warning: format!(
-                "no owner backup holds layers {load_layers:?} and the orchestrator holds no payload: nothing is loaded"
+                "no owner backup holds layers {load_layers:?} and the orchestrator holds no payload: nothing is loaded{left}"
             ),
         };
     }
@@ -3221,6 +3235,7 @@ mod tests {
             forced: None,
             node_id: "node-3",
             reported_layers: &[],
+            reported_layers_owned: true,
             catalog,
             copy_refresh_after: Some(std::time::Duration::from_secs(1800)),
             copy_refresh_slot_free: true,
@@ -4539,6 +4554,31 @@ mod tests {
         )));
         assert_eq!((seq_of(&source), reason), (Some(4), LoadReason::Restore));
         assert_eq!(restored.authoritative_layers(), vec![2]);
+    }
+
+    // A warm copy of a network only workers run that reports a layer whose
+    // planned owner does not run it is not adopted: its placement-only
+    // change would stop the only live copy of that layer.
+    #[test]
+    fn a_worker_only_warm_copy_is_adopted_only_when_its_layers_keep_an_owner() {
+        for owned in [false, true] {
+            let mut plan_input = input(&[0], &[0], None, Some(77), None, 1);
+            plan_input.held_empty = true;
+            plan_input.reported_layers = &[0, 1];
+            plan_input.reported_layers_owned = owned;
+            match plan_load(&plan_input) {
+                LoadPlan::Issue { source, reason, .. } if owned => {
+                    assert_eq!(
+                        (source, reason),
+                        (PlannedSource::PlacementOnly, LoadReason::AdoptLiveState)
+                    );
+                }
+                LoadPlan::Unavailable { warning } if !owned => {
+                    assert!(warning.contains("only live copy"), "{warning}");
+                }
+                other => panic!("owned {owned}: {other:?}"),
+            }
+        }
     }
 
     // Fix 5: a worker that cannot fetch payloads by reference (before
