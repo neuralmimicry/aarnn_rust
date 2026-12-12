@@ -474,9 +474,15 @@ lost a layer's live state, and lowered the desired AARNN depth. The fixes:
   Only a spec's or a configuration's depth is written to `desired.json`
   (with the model and rule). A network a worker reports before it is
   registered takes the variable or the recorded settings, never depth 0.
+  With neither (no spec, no `desired.json`, no variable) it runs at its
+  newest intact backup's runtime depth, never below `NM_AARNN_MIN_DEPTH`
+  (default 1, never below 1), or at that floor without a backup, with an
+  `[alert]`; that depth is never written to `desired.json`.
 - **Startup gate and settle window.** No placement pass runs, and no
   reported network is auto-registered, until the startup networks are
-  registered (joins are accepted meanwhile). Then placement waits until every
+  registered (joins are accepted meanwhile). Opening the gate resets every
+  peer's last-heartbeat and last-seen time, so a held lock or a slow start
+  evicts nobody for the gap. Then placement waits until every
   node named by the load records, by the restore points' `source_node`s, or
   by a layer pin has joined, or `NM_ORCHESTRATOR_PLACEMENT_SETTLE_SECS`
   (default 120, 0 = off) has passed (`[alert]` listing the missing nodes).
@@ -512,27 +518,47 @@ lost a layer's live state, and lowered the desired AARNN depth. The fixes:
   that backup with its planned layers, replacing its live state (it wins
   over keeping or adopting live state). The entry must hold every planned
   active layer of the node; otherwise the node is handled normally, with one
-  `[alert]` per placement, and the directive stays pending. The directive
-  stays pending until the worker reports the forced load's fingerprint; if
-  the placement changes before then, the load is planned again from the same
-  entry. Only then is it recorded in the catalog (`forced_restores`, keyed by
-  node and seq, or node and SHA-256 for an import) and skipped on every later
-  start, even if the variable is still set. Only malformed JSON fails
+  `[alert]` per placement, and the directive stays pending. The forced load
+  must be delivered and applied, never confirmed from what the node already
+  ran. A node that may already run the forced bytes (its record's payload is
+  that entry, an entry or held payload with the same bytes, or it reports the
+  forced load's fingerprint) is first sent `UnloadNetwork`, and the forced
+  load once it no longer reports the network. Salting the fingerprint is not
+  possible: every worker release (388aa55 included) verifies a fetched
+  payload against `network_load_command_fingerprint(payload, layers,
+  redundant, depth, model, rule)`, so a salted fingerprint fails the fetch,
+  and a worker never re-applies the bytes it last loaded, so an identical
+  load would change placement only. Every release supports `UnloadNetwork`.
+  The directive is confirmed only by a report of the forced load's
+  fingerprint after the node was seen not running it; if the placement
+  changes before then, the load is planned again from the same entry. Pin
+  the layer to the node as well: a single-node network placed by the nodes
+  that report it may move while the node is unloaded, and the directive then
+  stays pending. Once confirmed it is recorded in the catalog
+  (`forced_restores`, keyed by node and seq, or node and SHA-256 for an
+  import) and skipped on every later start, even if the variable is still
+  set. Only malformed JSON fails
   startup; an entry that is neither a seq nor an import, an unknown network,
   or a backup the catalog does not hold is logged as an `[alert]` and
   ignored.
 
   An import registers a preserved snapshot first:
   `{"import":"<path relative to NM_OWNER_BACKUP_DIR>","layers":[0],"source_node":"native-qc02","sha256":"<hex, optional but checked>"}`.
-  At startup, after the store opens and before any placement pass, each
-  import goes through the same path as `--register-owner-backup` (copied
-  into the network's directory, digested, a new catalog entry that is the
-  restore point of the given layers only), under the startup state lock
-  (joins wait during the copy). It is idempotent by SHA-256: the newest
-  existing entry with that digest is reused, and a given digest that was
-  already applied or registered skips reading the file. A missing file or a
-  digest mismatch is an `[alert]`; that directive is skipped. The file is
-  copied, never moved (the log says it can be removed), and the entry is
+  At startup, after the store opens and before any placement pass, the
+  imports are resolved without the cluster lock, in a blocking task: a file
+  on the store's filesystem (`imports/` inside the store is) is digested
+  where it is; one elsewhere is copied into the network's directory and
+  digested. Under a short lock the result is installed (the file or its copy
+  renamed to its sequence name: a new catalog entry that is the restore point
+  of the given layers only) and the catalogs are written after it. A file on
+  the store's filesystem is therefore moved into the store, and the log says
+  so (a copy's log says the original can be removed); a failure or a crash
+  before the install leaves it where it is. An import is never read again
+  once registered or applied: it is recognised by its SHA-256 when given or
+  known, else by its path, size and modification time (by its path once
+  moved), recorded in the catalog's `imports`, and the newest entry with its
+  digest is reused. A missing file or a digest mismatch is an `[alert]`;
+  that directive is skipped and the file is left where it is. The entry is
   never pruned while its forced restore is pending.
 - **Placement-only changes send no payload.** A node that runs its issued
   load and keeps live layers (an owner gaining, losing or demoting layers),
@@ -541,12 +567,20 @@ lost a layer's live state, and lowered the desired AARNN depth. The fixes:
   to an existing network as a placement-only change and reports the
   fingerprint over the empty bytes. Before, the gigabytes it had loaded were
   resent. The record keeps the live state's backup and age, and the
-  fingerprint it changes (`placement_base`): the node counts as running while
-  it still reports that, so a second change before it applied the first is
-  placement-only too. A placement-only load is delivered only while the
-  worker still reports `placement_base`; otherwise (it restarted and would
-  apply the empty payload to a fresh or provisional network) it is dropped,
-  the record forgotten and the node restored.
+  fingerprint it changes (`placement_base`) with up to eight earlier
+  fingerprints of the same live state (`placement_chain`): the node counts
+  as running while it reports any of them, so a second change planned before
+  it applied the first is placement-only too, and is delivered whichever of
+  them the worker reports when it applies the first. A placement-only load
+  is dropped when the worker reports none of them (it restarted and would
+  apply the empty payload to a fresh or provisional network); its record is
+  kept and the next pass plans from what the worker reports. A worker that
+  cannot fetch payloads by reference (before 0.1.40) is never sent an empty
+  payload: it is sent the bytes its live state came from again (identical
+  bytes change its placement only), and a placement-only load queued before
+  that was known is dropped and resent so. Such a worker never receives a
+  backup file (no file is read under the cluster lock), so a live state
+  restored from a backup keeps its old placement there, with a `[warn]`.
 - **Sticky placement.** With restores on, a network without load records
   starts each layer on its restore point's `source_node` (an entry's layers
   stay together; layers without a backup join the node holding most layers).
@@ -575,7 +609,12 @@ lost a layer's live state, and lowered the desired AARNN depth. The fixes:
   that copy: it is authoritative from when the change applies (backups wait
   until the node reports it), with one `[alert]` naming the restore point it
   diverges from (seq, source node, step) and the backup the copy was last
-  loaded from. A gained layer the node did not hold warm is authoritative
+  loaded from. The promoted layer's line starts when the change is issued
+  (`promoted_at_ms`): a backup another node wrote of it before then (the old
+  owner's last one) never overtakes it, so the next pass keeps the node and
+  its other live layers. A layer pin moving a layer onto a warm holder is the
+  same case. An old owner's backup that finishes after its layers moved
+  off it is discarded, or recorded for the layers it still owns only. A gained layer the node did not hold warm is authoritative
   only if its replica came from the layer's restore point. Never
   authoritative: a warm copy refresh, a copy an empty held payload made (a
   legacy record), and a layer run only from a replica while another node is
