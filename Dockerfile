@@ -3,7 +3,10 @@
 #
 # Licensed under the MIT License. See LICENSE in the project root.
 ARG TARGET_PAGE_SIZE=4k
-FROM cyberbotics/webots.cloud:R2022b-ubuntu20.04
+# webots.cloud builds this file to run the repository's worlds; it must start
+# from a cyberbotics/webots.cloud image of the Webots release the worlds
+# declare (R2027a). The cluster's Webots runs elsewhere (simulation_environment).
+FROM cyberbotics/webots.cloud:R2027a-ubuntu26.04
 ARG PROJECT_PATH=webots-project
 ARG TARGET_PAGE_SIZE
 LABEL org.opencontainers.image.page-size="${TARGET_PAGE_SIZE}"
