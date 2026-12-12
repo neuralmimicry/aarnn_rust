@@ -1635,6 +1635,11 @@ fn owner_backup_restore_path(network_id: &str) -> Option<String> {
 fn configured_file_aarnn_depth(path: &str) -> Option<crate::central_backup::ConfiguredDepth> {
     use crate::central_backup::ConfiguredDepth;
     let path = std::path::Path::new(path);
+    // A snapshot's leading `net` object is enough (its weights are not
+    // read); one that does not start with it is decoded as before.
+    if let Some(depth) = crate::central_backup::snapshot_aarnn_depth(path) {
+        return Some(ConfiguredDepth::RuntimeState(depth));
+    }
     if let Ok(metadata) = crate::runner::decode_snapshot_metadata_from_path(path) {
         return Some(ConfiguredDepth::RuntimeState(
             metadata.net.aarnn_layer_depth as u32,
@@ -1657,8 +1662,9 @@ fn startup_desired_aarnn_depth(
     spec_pin: Option<u32>,
     env_pin: Option<u32>,
     restored_from_backup: bool,
-    configured_path: Option<&str>,
+    configured_paths: &[String],
     fallback_cfg: &NetworkConfig,
+    fallback_from_snapshot: bool,
     loaded_depth: u32,
     neuron_model: &str,
     learning_rule: &str,
@@ -1670,11 +1676,20 @@ fn startup_desired_aarnn_depth(
     let resolved = crate::central_backup::resolve_desired_aarnn_depth(
         spec_pin,
         env_pin,
-        || match configured_path {
-            Some(path) => configured_file_aarnn_depth(path),
-            None => Some(crate::central_backup::ConfiguredDepth::Config(
-                fallback_cfg.aarnn_layer_depth as u32,
-            )),
+        || {
+            // The orchestrator's own configuration came from a snapshot
+            // (`--network`, or `--config` naming one): its depth is a
+            // runtime depth, never recorded.
+            let fallback_depth = fallback_cfg.aarnn_layer_depth as u32;
+            crate::central_backup::configured_startup_depth(
+                configured_paths,
+                configured_file_aarnn_depth,
+                if fallback_from_snapshot {
+                    crate::central_backup::ConfiguredDepth::RuntimeState(fallback_depth)
+                } else {
+                    crate::central_backup::ConfiguredDepth::Config(fallback_depth)
+                },
+            )
         },
         recorded
             .as_ref()
@@ -1787,14 +1802,16 @@ fn build_orchestrator_startup_networks(
                 if network_id.is_empty() {
                     continue;
                 }
-                // The operator's configured file, before an owner backup
-                // takes its place below: its depth is the desired depth.
-                let configured_path = [spec.network_path.as_deref(), spec.config_path.as_deref()]
+                // The operator's configured files, before an owner backup
+                // takes the network file's place below: a configuration's
+                // depth is the desired depth.
+                let configured_paths = [spec.network_path.as_deref(), spec.config_path.as_deref()]
                     .into_iter()
                     .flatten()
                     .map(str::trim)
-                    .find(|path| !path.is_empty())
-                    .map(str::to_owned);
+                    .filter(|path| !path.is_empty())
+                    .map(str::to_owned)
+                    .collect::<Vec<_>>();
                 // D7: a restarted orchestrator restores the network from the
                 // central owner backups. The held payload is the backup that
                 // is the restore point of most layers; each node then loads
@@ -1897,8 +1914,9 @@ fn build_orchestrator_startup_networks(
                     spec.desired_aarnn_depth,
                     depth_env_pin,
                     restored_from_backup,
-                    configured_path.as_deref(),
+                    &configured_paths,
                     fallback_cfg,
+                    fallback_snapshot_json.is_some(),
                     cfg.aarnn_layer_depth as u32,
                     &neuron_model,
                     &learning_rule,

@@ -1176,6 +1176,32 @@ fn spawn_catalog_write(write: crate::central_backup::CatalogWrite) {
     }
 }
 
+/// How long an applied forced restore's catalog write may stay unconfirmed
+/// before it is written again.
+const FORCED_CONFIRMATION_RETRY: Duration = Duration::from_secs(30);
+
+/// Write the catalog recording an applied forced restore (off the cluster
+/// lock). A failure is an `[alert]`; the store keeps the confirmation and
+/// the placement pass writes it again
+/// ([`crate::central_backup::OwnerBackupStore::unwritten_confirmations`]).
+fn spawn_confirmation_write(write: crate::central_backup::CatalogWrite) {
+    let save = move || {
+        if let Err(error) = write.write() {
+            nm_err!(
+                "[alert] Owner backups: an applied forced restore is not recorded yet ({}); it is written again within {} s",
+                error,
+                FORCED_CONFIRMATION_RETRY.as_secs()
+            );
+        }
+    };
+    match tokio::runtime::Handle::try_current() {
+        Ok(handle) => {
+            handle.spawn_blocking(save);
+        }
+        Err(_) => save(),
+    }
+}
+
 /// Fingerprint of the `LoadNetwork` queued for a node and network.
 fn queued_load_fingerprint(
     pending_commands: &HashMap<String, Vec<PendingCommand>>,
@@ -1234,7 +1260,7 @@ fn plan_backed_node_load(
     if let Some(reported) = reported
         && let Some(write) = store.confirm_forced_restore(network_id, node_id, reported, now_ms())
     {
-        spawn_catalog_write(write);
+        spawn_confirmation_write(write);
     }
     let forced = store
         .restores()
@@ -1323,7 +1349,7 @@ fn plan_backed_node_load(
                 && let Some(write) =
                     store.confirm_forced_restore(network_id, node_id, fingerprint, now_ms())
             {
-                spawn_catalog_write(write);
+                spawn_confirmation_write(write);
             }
             return (fingerprint, None);
         }
@@ -1383,7 +1409,7 @@ fn plan_backed_node_load(
             LoadReason::KeepLiveState => "placement change, live state kept",
             LoadReason::CopyRefresh => "warm copy refresh",
             LoadReason::ForcedRestore => "operator forced restore, live state replaced",
-            LoadReason::AdoptLiveState => "catalog source adopted, live state kept",
+            LoadReason::AdoptLiveState => "live state adopted and kept",
         }
     );
     if let Some(warning) = warning {
@@ -1444,27 +1470,28 @@ fn forget_unavailable_alert(
 /// backups has at least the layers its catalog holds (a worker reports only
 /// the layers it hosts).
 fn auto_registered_network_status(
-    state: &NodeState,
+    state: &mut NodeState,
     network_id: &str,
     reported: &NetworkResources,
 ) -> NetworkStatus {
     let recorded = state
         .owner_backups
         .as_ref()
-        .and_then(|store| store.desired.get(network_id));
+        .and_then(|store| store.desired.get(network_id))
+        .cloned();
     let depth = crate::central_backup::desired_depth_env_pin()
         .ok()
         .flatten()
-        .or_else(|| recorded.map(|recorded| recorded.desired_aarnn_depth))
+        .or_else(|| recorded.as_ref().map(|recorded| recorded.desired_aarnn_depth))
         .unwrap_or_else(|| {
-            // Nothing an operator set: the newest backup's runtime depth,
-            // never below NM_AARNN_MIN_DEPTH (never recorded).
+            // Nothing an operator set: the newest backup's runtime depth
+            // (looked up only now), never below NM_AARNN_MIN_DEPTH (never
+            // recorded).
             let minimum = crate::central_backup::minimum_fallback_depth();
             let runtime = state
                 .owner_backups
-                .as_ref()
-                .and_then(|store| store.runtime_depths.get(network_id))
-                .copied();
+                .as_mut()
+                .and_then(|store| store.fallback_runtime_depth(network_id));
             let depth = runtime.unwrap_or(minimum).max(minimum);
             nm_err!(
                 "[alert] Network {} reported by a worker has no configured depth (no spec, desired.json or {}): desired AARNN depth {} ({})",
@@ -1491,6 +1518,7 @@ fn auto_registered_network_status(
         total_neurons: reported.num_neurons,
         desired_aarnn_depth: depth,
         neuron_model: recorded
+            .as_ref()
             .map(|recorded| recorded.neuron_model.clone())
             .unwrap_or_default(),
         learning_rule: recorded
@@ -10916,6 +10944,19 @@ impl DistributedNode {
         transfer: Result<Option<(proto::NetworkSnapshotTransferMetadata, u64)>, String>,
         started: std::time::Instant,
     ) -> bool {
+        // The depth the owner ran at, from the start of the file only.
+        let aarnn_depth = match &transfer {
+            Ok(Some(_)) => {
+                let path = reservation.path.clone();
+                tokio::task::spawn_blocking(move || {
+                    crate::central_backup::snapshot_aarnn_depth(&path)
+                })
+                .await
+                .ok()
+                .flatten()
+            }
+            _ => None,
+        };
         let OwnerBackupReservation {
             root,
             seq,
@@ -10976,6 +11017,7 @@ impl DistributedNode {
                     load_seed,
                     source_node: job.owner.clone(),
                     invalid: false,
+                    aarnn_depth,
                 };
                 if layers.is_empty() {
                     nm_err!(
@@ -13437,7 +13479,11 @@ impl DistributedNode {
 
     async fn rebalance_networks_locked(&self) {
         let transition_now = std::time::Instant::now();
-        if self.state.write().await.placement_held(transition_now) {
+        let hold_active = {
+            let state = self.state.read().await;
+            state.placement_hold.startup || state.placement_hold.settle.is_some()
+        };
+        if hold_active && self.state.write().await.placement_held(transition_now) {
             return;
         }
         let autonomous_transition_plans: Vec<_> = {
@@ -13652,6 +13698,13 @@ impl DistributedNode {
                 &mut state.owner_backups,
             )
         };
+        // J: an applied forced restore whose catalog write failed is
+        // written again.
+        if let Some(store) = owner_backups.as_mut() {
+            for write in store.unwritten_confirmations(FORCED_CONFIRMATION_RETRY) {
+                spawn_confirmation_write(write);
+            }
+        }
         // D7: with the central owner backups, each node's load is planned
         // from the backups and the loads issued so far (plan_load).
         let mut backed_loads = owner_backups.as_mut().filter(|store| store.restores());
@@ -13768,21 +13821,36 @@ impl DistributedNode {
             });
             let config_json = config_source.payload();
             // D7: a network the orchestrator holds no payload of and has no
-            // owner backup for (one a worker reported before it was
-            // configured) is not placed: its only load would be an empty
-            // payload, which a worker applies as a placement-only change to
-            // whatever copy it holds.
+            // owner backup for (one only workers run: NM_BRAINS without a
+            // spec) is placed on the nodes that report running it, which
+            // keep and adopt their live state (placement-only loads, as
+            // before D7); nothing can be loaded anywhere else. Without such a
+            // node it is not placed (one [alert]).
+            let mut worker_only_nodes: Option<HashSet<String>> = None;
             if config_json.is_empty()
                 && let Some(store) = backed_loads.as_deref()
                 && !store.restore_catalog(net_id).is_some_and(|catalog| {
                     (0..total_layers).any(|layer| catalog.latest_for_layer(layer).is_some())
                 })
             {
-                if net_status.distribution.is_empty() {
+                let running = runtime_metrics_snapshot
+                    .get(net_id)
+                    .map(|metrics| {
+                        metrics
+                            .iter()
+                            .filter(|(node_id, metrics)| {
+                                metrics.load_fingerprint != 0
+                                    && node_capacity_map.contains_key(*node_id)
+                            })
+                            .map(|(node_id, _)| node_id.clone())
+                            .collect::<HashSet<_>>()
+                    })
+                    .unwrap_or_default();
+                if running.is_empty() {
+                    unplaceable.insert(net_id.clone());
                     continue;
                 }
-                unplaceable.insert(net_id.clone());
-                continue;
+                worker_only_nodes = Some(running);
             }
             let affinity_node_capacities: Vec<(String, f32)> = network_affinity
                 .get(net_id)
@@ -13836,6 +13904,13 @@ impl DistributedNode {
                 // network until a worker happens to advertise it.
                 target_node_capacities = node_capacities.clone();
             }
+            if let Some(running) = &worker_only_nodes {
+                target_node_capacities = node_capacities
+                    .iter()
+                    .filter(|(node_id, _)| running.contains(node_id))
+                    .cloned()
+                    .collect();
+            }
             let existing_affinity_nodes: HashSet<String> = network_affinity
                 .get(net_id)
                 .into_iter()
@@ -13887,6 +13962,12 @@ impl DistributedNode {
             if shard_across_nodes {
                 for node_id in &previous_nodes {
                     if stale_primary_owner && !active_network_nodes.contains(node_id) {
+                        continue;
+                    }
+                    if worker_only_nodes
+                        .as_ref()
+                        .is_some_and(|running| !running.contains(node_id))
+                    {
                         continue;
                     }
                     if target_node_capacities
@@ -14397,7 +14478,7 @@ impl DistributedNode {
         state.layer_pin_range_alerts = pins_out_of_range;
         for network_id in unplaceable.difference(&state.unplaceable_alerts) {
             nm_err!(
-                "[alert] Network {}: no payload and no owner backup; its placement is kept and nothing is loaded",
+                "[alert] Network {}: no payload, no owner backup and no connected node reports running it: nothing is loaded (a placement it has is kept)",
                 network_id
             );
         }
@@ -16021,7 +16102,7 @@ impl DistributedNeuromorphic for DistributedNode {
             // Not while the startup networks are being registered: they
             // carry the configured settings and replace the registry.
             if !state.placement_hold.startup && !state.network_registry.contains_key(&net_id) {
-                let status = auto_registered_network_status(&state, &net_id, &net_res);
+                let status = auto_registered_network_status(&mut state, &net_id, &net_res);
                 state.network_registry.insert(net_id.clone(), status);
                 // A network known from its owner backups resumes its recorded
                 // placement (C), as a configured one does at startup.
@@ -16282,7 +16363,7 @@ impl DistributedNeuromorphic for DistributedNode {
             // before NM_ORCHESTRATOR_NETWORK_SPECS was populated).
             for (net_id, net_res) in req.network_resources {
                 if !state.placement_hold.startup && !state.network_registry.contains_key(&net_id) {
-                    let status = auto_registered_network_status(&state, &net_id, &net_res);
+                    let status = auto_registered_network_status(&mut state, &net_id, &net_res);
                     state.network_registry.insert(net_id.clone(), status);
                     state.resume_recorded_placement(&net_id);
                     needs_rebalance = true;
@@ -16463,7 +16544,7 @@ impl DistributedNeuromorphic for DistributedNode {
                         *fingerprint,
                         now_ms(),
                     ) {
-                        spawn_catalog_write(write);
+                        spawn_confirmation_write(write);
                     }
                 }
             }
@@ -26236,6 +26317,7 @@ mod central_backup_tests {
             load_seed: seq,
             source_node: "qc02".to_owned(),
             invalid: false,
+            aarnn_depth: None,
         };
         let status = |orchestrator: &DistributedNode| {
             let orchestrator = orchestrator.clone();
@@ -26466,6 +26548,7 @@ mod central_backup_tests {
             authoritative: None,
             placement_chain: Vec::new(),
             promoted_at_ms: BTreeMap::new(),
+            forced_seq: None,
         }
     }
 
@@ -27134,6 +27217,7 @@ mod central_backup_tests {
                 load_seed: 7_000 + seq,
                 source_node: (*source).to_owned(),
                 invalid: false,
+                aarnn_depth: None,
             });
         }
         crate::central_backup::save_catalog(&root, &catalog).unwrap();
@@ -27264,6 +27348,7 @@ mod central_backup_tests {
                 load_seed: 9,
                 source_node: source.to_owned(),
                 invalid: false,
+                aarnn_depth: None,
             });
         }
         crate::central_backup::save_catalog(&root, &catalog).unwrap();
@@ -27703,6 +27788,54 @@ mod central_backup_tests {
         let _ = std::fs::remove_dir_all(root);
     }
 
+    // Third review, fix 1: a network only workers run (NM_BRAINS, no spec,
+    // no backup) is placed on the node running it, which keeps and adopts
+    // its live state (placement-only), gets an expected fingerprint and is
+    // then backed up.
+    #[tokio::test]
+    async fn a_worker_only_network_is_placed_and_adopted() {
+        let root = temp_root("worker-only");
+        let orchestrator = orchestrator_with_backups(&root).await;
+        orchestrator
+            .join(Request::new(join_running("qc02", "brain", 9)))
+            .await
+            .expect("joined");
+        orchestrator.rebalance_networks().await;
+        let fingerprint = {
+            let state = orchestrator.state.read().await;
+            assert!(state.unplaceable_alerts.is_empty());
+            assert_eq!(
+                state.network_registry["brain"].distribution["qc02"].layers,
+                vec![0]
+            );
+            let load = load_of(&state, "qc02", "brain");
+            assert!(load.config_json.is_empty() && load.payload_file().is_none());
+            assert_eq!(load.placement_base(), Some(9), "its live state is kept");
+            let fingerprint = load.load_fingerprint().expect("fingerprint");
+            assert_eq!(
+                state.network_expected_load_fingerprints["brain"].get("qc02"),
+                Some(&fingerprint)
+            );
+            let record = state
+                .owner_backups
+                .as_ref()
+                .unwrap()
+                .record("brain", "qc02")
+                .cloned()
+                .expect("adopted");
+            assert_eq!(record.authoritative_layers(), vec![0]);
+            fingerprint
+        };
+        report_load(&orchestrator, "qc02", "brain", fingerprint).await;
+        orchestrator.rebalance_networks().await;
+        assert!(queued_load(&*orchestrator.state.read().await, "qc02", "brain").is_none());
+        assert_eq!(
+            backup_owners(&orchestrator).await,
+            vec![("qc02".to_owned(), vec![0])]
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
     #[tokio::test]
     async fn the_tenant_pin_restores_its_node_from_the_newest_backup() {
         const NET: &str = "tenant-aarnn";
@@ -27747,6 +27880,7 @@ mod central_backup_tests {
             load_seed: 7_000 + seq,
             source_node: source.to_owned(),
             invalid: false,
+            aarnn_depth: None,
         }
     }
 

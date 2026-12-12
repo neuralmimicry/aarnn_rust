@@ -68,6 +68,10 @@ pub struct BackupEntry {
     /// Set when the file was found missing or corrupt; never selected again.
     #[serde(default)]
     pub invalid: bool,
+    /// AARNN depth the snapshot's depth controller ran at, recorded when the
+    /// backup was written or registered (absent in older entries).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub aarnn_depth: Option<u32>,
 }
 
 /// All backups of one network.
@@ -582,6 +586,10 @@ pub struct LoadSourceRecord {
     /// layer written before then does not overtake the record.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub promoted_at_ms: BTreeMap<u32, u64>,
+    /// The operator's forced restore from this backup issued this load: a
+    /// restarted orchestrator confirms it when the node reports the load.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub forced_seq: Option<u64>,
 }
 
 /// How many earlier fingerprints a placement-only record remembers.
@@ -712,17 +720,44 @@ pub struct DesiredDepth {
     pub alert: bool,
 }
 
-/// Runtime AARNN depth of the newest intact backup of a network (its
-/// metadata, streamed without loading weights).
-fn newest_runtime_depth(root: &Path, catalog: &BackupCatalog) -> Option<u32> {
-    let entry = catalog
-        .entries
-        .iter()
-        .filter(|entry| !entry.invalid)
-        .max_by_key(|entry| entry.seq)?;
-    crate::runner::decode_snapshot_metadata_from_path(&entry_path(root, &catalog.network_id, entry))
-        .ok()
-        .map(|metadata| metadata.net.aarnn_layer_depth as u32)
+/// Bytes of a snapshot's leading `net` object read at most to find its
+/// AARNN depth.
+const NET_PREFIX_MAX_BYTES: u64 = 16 * 1024 * 1024;
+
+/// The AARNN depth a snapshot ran at, read from its leading `net` object
+/// only (a snapshot writes `net` first): the weights after it are never
+/// read. `None` when the file does not start with `net` or its `net` names
+/// no depth (a full decode backfills one from its profile).
+pub fn snapshot_aarnn_depth(path: &Path) -> Option<u32> {
+    use serde::de::{Deserializer as _, MapAccess, Visitor};
+    use std::io::Read as _;
+    #[derive(Deserialize)]
+    struct Net {
+        aarnn_layer_depth: Option<u64>,
+    }
+    struct LeadingNet<'a>(&'a mut Option<u32>);
+    impl<'de> Visitor<'de> for LeadingNet<'_> {
+        type Value = ();
+        fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+            formatter.write_str("a snapshot object")
+        }
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+            if map.next_key::<String>()?.as_deref() == Some("net") {
+                let net = map.next_value::<Net>()?;
+                *self.0 = net
+                    .aarnn_layer_depth
+                    .and_then(|depth| u32::try_from(depth).ok());
+            }
+            // Stop: the rest of the file is never read.
+            Err(serde::de::Error::custom("stop after net"))
+        }
+    }
+    let file = std::fs::File::open(path).ok()?;
+    let reader = std::io::BufReader::with_capacity(64 * 1024, file).take(NET_PREFIX_MAX_BYTES);
+    let mut depth = None;
+    let mut deserializer = serde_json::Deserializer::from_reader(reader);
+    let _ = (&mut deserializer).deserialize_map(LeadingNet(&mut depth));
+    depth
 }
 
 /// `NM_AARNN_MIN_DEPTH` as the floor of a fallback desired depth (default
@@ -733,6 +768,32 @@ pub fn minimum_fallback_depth() -> u32 {
         .and_then(|value| value.trim().parse::<u32>().ok())
         .unwrap_or(1)
         .max(1)
+}
+
+/// The configured depth of a startup network (step 3 below): the first of
+/// its configured files (`network_path`, then `config_path`) that is a
+/// network configuration, else the first snapshot's runtime depth (`None`
+/// when none is readable). A spec naming no file has the orchestrator's own
+/// configuration (`fallback`: a runtime depth when it came from a snapshot).
+pub fn configured_startup_depth(
+    paths: &[String],
+    depth_of: impl Fn(&str) -> Option<ConfiguredDepth>,
+    fallback: ConfiguredDepth,
+) -> Option<ConfiguredDepth> {
+    if paths.is_empty() {
+        return Some(fallback);
+    }
+    let mut runtime = None;
+    for path in paths {
+        match depth_of(path) {
+            Some(ConfiguredDepth::Config(depth)) => return Some(ConfiguredDepth::Config(depth)),
+            Some(state) => {
+                runtime.get_or_insert(state);
+            }
+            None => {}
+        }
+    }
+    runtime
 }
 
 /// The desired AARNN depth of a startup network, and where it came from.
@@ -928,6 +989,7 @@ pub struct CopiedSnapshot {
     bytes: u64,
     sha256: String,
     load_seed: u64,
+    aarnn_depth: u32,
 }
 
 impl CopiedSnapshot {
@@ -970,17 +1032,28 @@ impl CopiedSnapshot {
             bytes,
             sha256,
             load_seed,
+            aarnn_depth: metadata.net.aarnn_layer_depth as u32,
         })
     }
 
     /// Digest `source` where it is when it is on the network directory's
     /// filesystem (the store's `imports/` is): registering renames it into
-    /// place. Otherwise copy it into the directory first.
-    fn take(root: &Path, network_id: &str, source: &Path) -> Result<Self, String> {
+    /// place. Otherwise, or when another directive claims the same file
+    /// (`shared`), copy it into the directory first. A symbolic link is
+    /// refused: it is never renamed or followed.
+    fn take(root: &Path, network_id: &str, source: &Path, shared: bool) -> Result<Self, String> {
+        let link = std::fs::symlink_metadata(source)
+            .map_err(|error| format!("cannot read {}: {error}", source.display()))?;
+        if link.file_type().is_symlink() {
+            return Err(format!(
+                "{} is a symbolic link; an import must be a regular file",
+                source.display()
+            ));
+        }
         let dir = network_dir(root, network_id);
         std::fs::create_dir_all(&dir)
             .map_err(|error| format!("cannot create the backup directory: {error}"))?;
-        if !same_filesystem(source, &dir) {
+        if shared || !same_filesystem(source, &dir) {
             return Self::copy(root, network_id, source);
         }
         let metadata = crate::runner::decode_snapshot_metadata_from_path(source)
@@ -994,6 +1067,7 @@ impl CopiedSnapshot {
             bytes,
             sha256,
             load_seed,
+            aarnn_depth: metadata.net.aarnn_layer_depth as u32,
         })
     }
 
@@ -1036,6 +1110,7 @@ impl CopiedSnapshot {
             load_seed: self.load_seed,
             source_node: source_node.to_owned(),
             invalid: false,
+            aarnn_depth: Some(self.aarnn_depth),
         };
         catalog.record(entry.clone());
         Ok(entry)
@@ -1296,6 +1371,19 @@ pub fn prepare_force_restores(
     directives: ForceRestores,
 ) -> PreparedForceRestores {
     let mut prepared = PreparedForceRestores::default();
+    // A file more than one network names is copied for each: a rename
+    // could serve only one of them.
+    let mut claims = HashMap::<String, BTreeSet<String>>::new();
+    for (network_id, nodes) in &directives.networks {
+        for target in nodes.values() {
+            if let ForceRestoreTarget::Import(import) = target {
+                claims
+                    .entry(import.import.clone())
+                    .or_default()
+                    .insert(network_id.clone());
+            }
+        }
+    }
     for (network_id, nodes) in directives.networks {
         let catalog = catalogs.get(&network_id);
         if !known.contains(&network_id) && catalog.is_none() {
@@ -1313,7 +1401,16 @@ pub fn prepare_force_restores(
                 ForceRestoreTarget::Seq(seq) => Some(PreparedTarget::Seq(seq)),
                 ForceRestoreTarget::Import(import) => {
                     let file = import.import.clone();
-                    match prepare_import(root, &network_id, &node, catalog, import, &mut batch) {
+                    let shared = claims.get(&file).is_some_and(|networks| networks.len() > 1);
+                    match prepare_import(
+                        root,
+                        &network_id,
+                        &node,
+                        catalog,
+                        import,
+                        shared,
+                        &mut batch,
+                    ) {
                         Ok(target) => target,
                         Err(error) => {
                             nm_err!(
@@ -1347,6 +1444,7 @@ fn prepare_import(
     node: &str,
     catalog: Option<&BackupCatalog>,
     import: ForceRestoreImport,
+    shared: bool,
     batch: &mut HashMap<String, String>,
 ) -> Result<Option<PreparedTarget>, String> {
     let now = ImportSource::stat(root, &import.import);
@@ -1401,7 +1499,7 @@ fn prepare_import(
             root.join(&import.import).display()
         ));
     };
-    let copy = CopiedSnapshot::take(root, network_id, &root.join(&import.import))?;
+    let copy = CopiedSnapshot::take(root, network_id, &root.join(&import.import), shared)?;
     if let Some(expected) = import.sha256.as_deref()
         && copy.sha256 != expected
     {
@@ -1502,15 +1600,17 @@ pub struct OwnerBackupStore {
     /// Recorded operator settings per network (`desired.json`), so a network
     /// a worker reports before it is registered never gets depth 0.
     pub desired: HashMap<String, NetworkDesired>,
-    /// Runtime AARNN depth of the newest backup of each network without
-    /// recorded settings (read at open): the last resort for a network a
-    /// worker reports before it is registered.
-    pub runtime_depths: HashMap<String, u32>,
+    /// Runtime AARNN depths read from older backups that do not record
+    /// theirs (`None`: unknown), looked up only when needed.
+    pub runtime_depths: HashMap<String, Option<u32>>,
     /// Forced restores not yet applied ([`ForceRestores`]): network ->
     /// node -> backup.
     pub force_restores: BTreeMap<String, BTreeMap<String, PendingForcedRestore>>,
     /// Forced loads in progress, not yet confirmed: (network, node).
     forced_inflight: HashMap<(String, String), ForcedInflight>,
+    /// Catalogs holding an applied forced restore not known to be written
+    /// yet: network -> (the write generation holding it, last attempt).
+    confirmations_unwritten: HashMap<String, (u64, std::time::Instant)>,
     /// Forced restores refused for a placement, already alerted.
     forced_refusals: HashSet<(String, String, Vec<u32>)>,
     /// Nodes whose load is unavailable, already alerted.
@@ -1566,7 +1666,8 @@ impl OwnerBackupStore {
         let (catalogs, errors) = load_catalogs(&config.root);
         let mut load_sources = HashMap::new();
         let mut desired = HashMap::new();
-        let mut runtime_depths = HashMap::new();
+        // No backup file is read here: a runtime depth is looked up only
+        // when a network a worker reports needs it.
         for catalog in &catalogs {
             let records = load_load_sources(&config.root, &catalog.network_id);
             if !records.is_empty() {
@@ -1574,8 +1675,6 @@ impl OwnerBackupStore {
             }
             if let Some(recorded) = load_desired(&config.root, &catalog.network_id) {
                 desired.insert(catalog.network_id.clone(), recorded);
-            } else if let Some(depth) = newest_runtime_depth(&config.root, catalog) {
-                runtime_depths.insert(catalog.network_id.clone(), depth);
             }
         }
         (
@@ -1590,9 +1689,10 @@ impl OwnerBackupStore {
                 stale_alerts: HashMap::new(),
                 first_seen: HashMap::new(),
                 desired,
-                runtime_depths,
+                runtime_depths: HashMap::new(),
                 force_restores: BTreeMap::new(),
                 forced_inflight: HashMap::new(),
+                confirmations_unwritten: HashMap::new(),
                 forced_refusals: HashSet::new(),
                 unavailable_alerts: HashSet::new(),
                 catalog_generation: 0,
@@ -1607,6 +1707,77 @@ impl OwnerBackupStore {
     /// Whether loads use the backups as their source.
     pub fn restores(&self) -> bool {
         self.config.restore
+    }
+
+    /// The AARNN depth the newest intact backup of `network_id` ran at: as
+    /// its entry records it, else read once from the leading `net` object
+    /// of an older entry's file (bounded, no weights). The last resort for
+    /// a network a worker reports without a configured depth.
+    pub fn fallback_runtime_depth(&mut self, network_id: &str) -> Option<u32> {
+        let entry = self
+            .catalogs
+            .get(network_id)?
+            .entries
+            .iter()
+            .filter(|entry| !entry.invalid)
+            .max_by_key(|entry| entry.seq)?;
+        if let Some(depth) = entry.aarnn_depth {
+            return Some(depth);
+        }
+        let path = entry_path(&self.config.root, network_id, entry);
+        *self
+            .runtime_depths
+            .entry(network_id.to_owned())
+            .or_insert_with(|| snapshot_aarnn_depth(&path))
+    }
+
+    /// Catalog writes to try again: an applied forced restore whose catalog
+    /// was not written within `retry_after` of its last attempt (a write
+    /// failed). Ones written since are forgotten.
+    pub fn unwritten_confirmations(
+        &mut self,
+        retry_after: std::time::Duration,
+    ) -> Vec<CatalogWrite> {
+        if self.confirmations_unwritten.is_empty() {
+            return Vec::new();
+        }
+        let written = self
+            .catalogs_written
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        self.confirmations_unwritten
+            .retain(|network_id, (generation, _)| {
+                written
+                    .get(network_id)
+                    .is_none_or(|written| written < generation)
+            });
+        let now = std::time::Instant::now();
+        let due = self
+            .confirmations_unwritten
+            .iter()
+            .filter(|(_, (_, tried))| now.duration_since(*tried) >= retry_after)
+            .map(|(network_id, _)| network_id.clone())
+            .collect::<Vec<_>>();
+        due.into_iter()
+            .filter_map(|network_id| {
+                nm_err!(
+                    "[alert] network {}: the catalog recording its applied forced restore is not written yet; writing it again",
+                    network_id
+                );
+                let write = self.catalog_write(&network_id)?;
+                self.confirmations_unwritten
+                    .insert(network_id, (write.generation, now));
+                Some(write)
+            })
+            .collect()
+    }
+
+    /// Whether an applied forced restore of `network_id` is not yet known
+    /// to be written to its catalog.
+    #[cfg(test)]
+    pub fn confirmation_unwritten(&self, network_id: &str) -> bool {
+        self.confirmations_unwritten.contains_key(network_id)
     }
 
     /// Catalog of `network_id` used for loads (`None` when restore is off).
@@ -1972,6 +2143,31 @@ impl OwnerBackupStore {
             }
             return ForcedStep::Load;
         }
+        // The node applied this forced load before the orchestrator
+        // restarted (its persisted record is that load and it reports it):
+        // confirmed, never unloaded and applied again.
+        if running == Some(fingerprint)
+            && self.record(network_id, node_id).is_some_and(|record| {
+                record.forced_seq == Some(seq) && record.fingerprint == fingerprint
+            })
+        {
+            nm_err!(
+                "[info] network {}: {} reports the forced load of backup {} its record holds; confirmed without loading again",
+                network_id,
+                node_id,
+                seq
+            );
+            self.forced_inflight.insert(
+                key,
+                ForcedInflight {
+                    seq,
+                    fingerprint,
+                    unloading: false,
+                    cleared: true,
+                },
+            );
+            return ForcedStep::Load;
+        }
         let unload = running.is_some() && (same_bytes || running == Some(fingerprint));
         if unload {
             nm_err!(
@@ -2032,7 +2228,12 @@ impl OwnerBackupStore {
             node_id,
             inflight.seq
         );
-        self.catalog_write(network_id)
+        let write = self.catalog_write(network_id)?;
+        self.confirmations_unwritten.insert(
+            network_id.to_owned(),
+            (write.generation, std::time::Instant::now()),
+        );
+        Some(write)
     }
 
     /// The load-source files to write, cleared from the dirty set. Write
@@ -2336,6 +2537,10 @@ impl LoadPlanInput<'_> {
             authoritative: None,
             placement_chain: Vec::new(),
             promoted_at_ms: BTreeMap::new(),
+            forced_seq: match (&source, reason) {
+                (PlannedSource::Backup(entry), LoadReason::ForcedRestore) => Some(entry.seq),
+                _ => None,
+            },
         };
         let active = record.active();
         let authoritative = match (&source, reason) {
@@ -2376,7 +2581,6 @@ impl LoadPlanInput<'_> {
     /// age or newer.
     fn adopted(&self) -> Option<LoadSourceRecord> {
         let reported = self.reported.filter(|fingerprint| *fingerprint != 0)?;
-        let catalog = self.catalog?;
         let active = self.active();
         if active.is_empty()
             || !active
@@ -2385,16 +2589,31 @@ impl LoadPlanInput<'_> {
         {
             return None;
         }
-        let mut newest: Option<&BackupEntry> = None;
-        for layer in &active {
-            let entry = catalog
-                .latest_for_layer(*layer)
-                .filter(|entry| entry.source_node == self.node_id)?;
-            if newest.is_none_or(|current| entry.seq > current.seq) {
-                newest = Some(entry);
+        // A network only workers hold (no payload, no backup of any planned
+        // layer: NM_BRAINS without a spec): the running node's live state is
+        // the only one there is.
+        let worker_only = self.held_empty
+            && self.catalog.is_none_or(|catalog| {
+                self.hosted
+                    .iter()
+                    .all(|layer| catalog.latest_for_layer(*layer).is_none())
+            });
+        let (backup_seq, issued_at_ms) = if worker_only {
+            (None, self.now_ms)
+        } else {
+            let catalog = self.catalog?;
+            let mut newest: Option<&BackupEntry> = None;
+            for layer in &active {
+                let entry = catalog
+                    .latest_for_layer(*layer)
+                    .filter(|entry| entry.source_node == self.node_id)?;
+                if newest.is_none_or(|current| entry.seq > current.seq) {
+                    newest = Some(entry);
+                }
             }
-        }
-        let newest = newest?;
+            let newest = newest?;
+            (Some(newest.seq), newest.written_at_ms)
+        };
         let mut hosted = self.reported_layers.to_vec();
         hosted.sort_unstable();
         Some(LoadSourceRecord {
@@ -2406,12 +2625,13 @@ impl LoadPlanInput<'_> {
             learning_rule: String::new(),
             seed: 0,
             fingerprint: reported,
-            backup_seq: Some(newest.seq),
-            issued_at_ms: newest.written_at_ms,
+            backup_seq,
+            issued_at_ms,
             placement_base: None,
             authoritative: Some(active),
             placement_chain: Vec::new(),
             promoted_at_ms: BTreeMap::new(),
+            forced_seq: None,
         })
     }
 
@@ -2813,6 +3033,7 @@ mod tests {
             load_seed: seq,
             source_node: format!("node-{seq}"),
             invalid: false,
+            aarnn_depth: None,
         }
     }
 
@@ -2950,6 +3171,7 @@ mod tests {
                 authoritative: None,
                 placement_chain: vec![4],
                 promoted_at_ms: BTreeMap::from([(1, 5)]),
+                forced_seq: Some(6),
             },
         );
         save_load_sources(&root, "shared brain/1", &records).unwrap();
@@ -3710,6 +3932,301 @@ mod tests {
         assert_eq!(store.force_restores["shared"]["native-qc02"], second);
         assert_eq!(entries(&store), 2);
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    fn snapshot_with_depth(depth: usize) -> String {
+        let net = crate::config::NetworkConfig {
+            aarnn_layer_depth: depth,
+            ..crate::config::NetworkConfig::default()
+        };
+        crate::runner::Runner::new(
+            crate::config::LIFParams::default(),
+            crate::config::STDPParams::default(),
+            net,
+            crate::sim::NeuronModel::Aarnn,
+            crate::sim::Learning::Aarnn,
+        )
+        .export_network_json()
+        .unwrap()
+    }
+
+    fn import_directive(network_node: &[(&str, &str)], file: &str) -> ForceRestores {
+        let networks = network_node
+            .iter()
+            .map(|(network, node)| {
+                format!(
+                    r#""{network}":{{"{node}":{{"import":"{file}","layers":[0],"source_node":"{node}"}}}}"#
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(",");
+        ForceRestores::parse(&format!("{{{networks}}}")).unwrap()
+    }
+
+    // Third review, fix 4: a symbolic link is never renamed (or followed).
+    #[cfg(unix)]
+    #[test]
+    fn a_symlinked_import_is_refused() {
+        let root = std::env::temp_dir().join(format!("nm-import-link-{}", fastrand::u64(..)));
+        std::fs::create_dir_all(root.join("imports")).unwrap();
+        let target = root.join("elsewhere.snapshot.json");
+        std::fs::write(&target, snapshot_with_depth(3)).unwrap();
+        let link = root.join("imports/link.snapshot.json");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let (mut store, _) = OwnerBackupStore::open(OwnerBackupConfig::with_root(root.clone()));
+        store.set_force_restores(
+            import_directive(&[("shared", "native-qc02")], "imports/link.snapshot.json"),
+            &BTreeSet::from(["shared".to_owned()]),
+            1,
+        );
+        assert!(store.force_restores.is_empty());
+        assert!(
+            store
+                .catalogs
+                .get("shared")
+                .is_none_or(|catalog| catalog.entries.is_empty())
+        );
+        assert!(
+            std::fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert!(target.is_file());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    // Third review, fix 6: a file two networks name is copied for each (a
+    // rename could serve only one); each entry records its runtime depth.
+    #[test]
+    fn an_import_two_networks_name_is_copied_for_each() {
+        let root = std::env::temp_dir().join(format!("nm-import-shared-{}", fastrand::u64(..)));
+        std::fs::create_dir_all(root.join("imports")).unwrap();
+        let source = root.join("imports/shared.snapshot.json");
+        std::fs::write(&source, snapshot_with_depth(3)).unwrap();
+        let (mut store, _) = OwnerBackupStore::open(OwnerBackupConfig::with_root(root.clone()));
+        store.set_force_restores(
+            import_directive(&[("a", "n1"), ("b", "n2")], "imports/shared.snapshot.json"),
+            &BTreeSet::from(["a".to_owned(), "b".to_owned()]),
+            1,
+        );
+        for (network, node) in [("a", "n1"), ("b", "n2")] {
+            let seq = store.force_restores[network][node].seq;
+            let entry = store.catalogs[network].entry(seq).unwrap().clone();
+            verify_entry(&root, network, &entry).unwrap();
+            assert_eq!(entry.aarnn_depth, Some(3));
+        }
+        assert!(source.is_file(), "copied: the operator's file stays");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    // Third review, fix 5: the orchestrator restarted after the node applied
+    // its forced load and before it was confirmed. Its persisted record is
+    // that load and the node reports it: confirmed, never unloaded and
+    // applied again. A normal load of the same bytes is still unloaded.
+    #[test]
+    fn a_forced_load_applied_before_a_restart_is_confirmed_from_its_record() {
+        let root = std::env::temp_dir().join(format!("nm-forced-restart-{}", fastrand::u64(..)));
+        let mut catalog = catalog(vec![entry(1, &[0], 1_000), entry(5, &[0], 5_000)]);
+        catalog.network_id = "shared".to_owned();
+        save_catalog(&root, &catalog).unwrap();
+        let (mut store, _) = OwnerBackupStore::open(OwnerBackupConfig::with_root(root.clone()));
+        store.set_force_restores(
+            ForceRestores::parse(r#"{"shared":{"native-qc02":5,"native-qc00":5}}"#).unwrap(),
+            &BTreeSet::from(["shared".to_owned()]),
+            9,
+        );
+        let forced = store
+            .forced_restore_for("shared", "native-qc02", &[0])
+            .expect("forced");
+        let mut plan = input(&[0], &[], None, None, Some(&catalog), 10);
+        plan.forced = Some(&forced);
+        let (_, record, ..) = issued(plan_load(&plan));
+        assert_eq!(record.forced_seq, Some(5));
+        let fingerprint = record.fingerprint;
+        let mut normal = record.clone();
+        store.set_record("shared", "native-qc02", record);
+        assert_eq!(
+            store.forced_step(
+                "shared",
+                "native-qc02",
+                5,
+                fingerprint,
+                Some(fingerprint),
+                true
+            ),
+            ForcedStep::Load
+        );
+        assert!(
+            store
+                .confirm_forced_restore("shared", "native-qc02", fingerprint, 11)
+                .is_some()
+        );
+        normal.forced_seq = None;
+        store.set_record("shared", "native-qc00", normal);
+        assert_eq!(
+            store.forced_step(
+                "shared",
+                "native-qc00",
+                5,
+                fingerprint,
+                Some(fingerprint),
+                true
+            ),
+            ForcedStep::Unload
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    // Third review, fix 5: an applied forced restore whose catalog write
+    // fails stays pending in memory and is written again until it lands.
+    #[test]
+    fn an_applied_forced_restore_is_written_again_until_its_catalog_is() {
+        let root = std::env::temp_dir().join(format!("nm-forced-write-{}", fastrand::u64(..)));
+        let mut catalog = catalog(vec![entry(5, &[0], 5_000)]);
+        catalog.network_id = "shared".to_owned();
+        save_catalog(&root, &catalog).unwrap();
+        let (mut store, _) = OwnerBackupStore::open(OwnerBackupConfig::with_root(root.clone()));
+        store.set_force_restores(
+            ForceRestores::parse(r#"{"shared":{"native-qc02":5}}"#).unwrap(),
+            &BTreeSet::from(["shared".to_owned()]),
+            9,
+        );
+        assert_eq!(
+            store.forced_step("shared", "native-qc02", 5, 77, None, false),
+            ForcedStep::Load
+        );
+        let write = store
+            .confirm_forced_restore("shared", "native-qc02", 77, 11)
+            .expect("applied");
+        assert!(store.confirmation_unwritten("shared"));
+        // The write fails: the catalog's path is a directory.
+        let catalog_path = network_dir(&root, "shared").join(CATALOG_FILE);
+        std::fs::remove_file(&catalog_path).unwrap();
+        std::fs::create_dir_all(catalog_path.join("blocked")).unwrap();
+        assert!(write.write().is_err());
+        let hour = std::time::Duration::from_secs(3_600);
+        assert!(
+            store.unwritten_confirmations(hour).is_empty(),
+            "not yet due"
+        );
+        assert!(store.confirmation_unwritten("shared"));
+        let retry = store.unwritten_confirmations(std::time::Duration::ZERO);
+        assert_eq!(retry.len(), 1);
+        std::fs::remove_dir_all(&catalog_path).unwrap();
+        for write in retry {
+            write.write().unwrap();
+        }
+        assert!(
+            store
+                .unwritten_confirmations(std::time::Duration::ZERO)
+                .is_empty()
+        );
+        assert!(!store.confirmation_unwritten("shared"));
+        assert!(
+            load_catalog(&root, "shared")
+                .unwrap()
+                .unwrap()
+                .forced_restore_applied("native-qc02", 5)
+                .is_some()
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    // Third review, fix 8: opening the store reads no backup file. A runtime
+    // depth is the entry's own, else read once, only when needed, from the
+    // leading `net` object of an older entry's file (never its weights).
+    #[test]
+    fn runtime_depths_are_read_only_when_needed_and_only_from_the_net_prefix() {
+        let root = std::env::temp_dir().join(format!("nm-depths-{}", fastrand::u64(..)));
+        let mut old = catalog(vec![entry(1, &[0], 1_000), entry(2, &[0], 2_000)]);
+        old.network_id = "old".to_owned();
+        let file = entry_path(&root, "old", &old.entries[1]);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        // The rest of the file is not even JSON: it is never read.
+        std::fs::write(
+            &file,
+            r#"{"net":{"num_hidden_layers":2,"aarnn_layer_depth":4},"weights":[1,2,"#,
+        )
+        .unwrap();
+        save_catalog(&root, &old).unwrap();
+        let mut new = catalog(vec![entry(1, &[0], 1_000)]);
+        new.network_id = "new".to_owned();
+        new.entries[0].aarnn_depth = Some(6);
+        save_catalog(&root, &new).unwrap();
+        let (mut store, _) = OwnerBackupStore::open(OwnerBackupConfig::with_root(root.clone()));
+        assert!(store.runtime_depths.is_empty(), "nothing read at open");
+        // Recorded in the entry: its file (absent here) is not read.
+        assert_eq!(store.fallback_runtime_depth("new"), Some(6));
+        assert!(store.runtime_depths.is_empty());
+        assert_eq!(store.fallback_runtime_depth("old"), Some(4));
+        assert_eq!(store.runtime_depths.get("old"), Some(&Some(4)));
+        assert_eq!(store.fallback_runtime_depth("unknown"), None);
+        // A real snapshot: the prefix agrees with the full decode.
+        let real = root.join("real.snapshot.json");
+        std::fs::write(&real, snapshot_with_depth(3)).unwrap();
+        assert_eq!(snapshot_aarnn_depth(&real), Some(3));
+        assert_eq!(
+            crate::runner::decode_snapshot_metadata_from_path(&real)
+                .unwrap()
+                .net
+                .aarnn_layer_depth,
+            3
+        );
+        // `net` not first, or naming no depth: unknown.
+        std::fs::write(&real, r#"{"t":1,"net":{"aarnn_layer_depth":2}}"#).unwrap();
+        assert_eq!(snapshot_aarnn_depth(&real), None);
+        std::fs::write(&real, r#"{"net":{"num_hidden_layers":2},"t":1}"#).unwrap();
+        assert_eq!(snapshot_aarnn_depth(&real), None);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    // Third review, fixes 2 and 3: a configuration's depth wins over a
+    // snapshot's (the network file may be a snapshot, the config file not);
+    // a spec naming no file has the orchestrator's own configuration, a
+    // runtime depth (never recorded) when it came from a snapshot.
+    #[test]
+    fn the_configured_depth_prefers_a_configuration_over_a_snapshot() {
+        use ConfiguredDepth::{Config, RuntimeState};
+        let files = |path: &str| match path {
+            "snapshot" => Some(RuntimeState(1)),
+            "config" => Some(Config(6)),
+            _ => None,
+        };
+        let paths = |list: &[&str]| {
+            list.iter()
+                .map(|path| (*path).to_owned())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            configured_startup_depth(&paths(&["snapshot", "config"]), files, Config(5)),
+            Some(Config(6))
+        );
+        assert_eq!(
+            configured_startup_depth(&paths(&["gone", "config"]), files, Config(5)),
+            Some(Config(6))
+        );
+        assert_eq!(
+            configured_startup_depth(&paths(&["snapshot", "gone"]), files, Config(5)),
+            Some(RuntimeState(1))
+        );
+        assert_eq!(
+            configured_startup_depth(&paths(&["gone"]), files, Config(5)),
+            None
+        );
+        assert_eq!(
+            configured_startup_depth(&[], files, Config(5)),
+            Some(Config(5))
+        );
+        let from_snapshot = resolve_desired_aarnn_depth(
+            None,
+            None,
+            || configured_startup_depth(&[], files, RuntimeState(1)),
+            None,
+            1,
+        );
+        assert_eq!(from_snapshot.depth, 1);
+        assert!(!from_snapshot.record && from_snapshot.alert);
     }
 
     #[test]
