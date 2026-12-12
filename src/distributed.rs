@@ -950,6 +950,42 @@ fn plan_backed_node_load(
     (fingerprint, Some(pending))
 }
 
+/// Status of a network a worker reports that the orchestrator was not
+/// configured with. Its desired AARNN depth, model and rule come from the
+/// operator pin (`NM_ORCHESTRATOR_DESIRED_AARNN_DEPTH`) or the settings
+/// recorded beside its owner backups: a default status carries depth 0,
+/// which a placement-only load would apply to the worker, letting its depth
+/// controller drop the network to depth 0.
+fn auto_registered_network_status(
+    state: &NodeState,
+    network_id: &str,
+    reported: &NetworkResources,
+) -> NetworkStatus {
+    let recorded = state
+        .owner_backups
+        .as_ref()
+        .and_then(|store| store.desired.get(network_id));
+    let depth = crate::central_backup::desired_depth_env_pin()
+        .ok()
+        .flatten()
+        .or_else(|| recorded.map(|recorded| recorded.desired_aarnn_depth))
+        .unwrap_or(0);
+    NetworkStatus {
+        network_id: network_id.to_owned(),
+        num_layers: (reported.layer_neuron_counts.len() as u32).max(1),
+        total_neurons: reported.num_neurons,
+        desired_aarnn_depth: depth,
+        neuron_model: recorded
+            .map(|recorded| recorded.neuron_model.clone())
+            .unwrap_or_default(),
+        learning_rule: recorded
+            .map(|recorded| recorded.learning_rule.clone())
+            .unwrap_or_default(),
+        playing: true,
+        ..Default::default()
+    }
+}
+
 fn fresh_single_neuron_config(desired_depth: u32) -> NetworkConfig {
     let mut cfg = NetworkConfig::default();
     if desired_depth > 0 {
@@ -14715,17 +14751,8 @@ impl DistributedNeuromorphic for DistributedNode {
             // configured via NM_BRAINS but the orchestrator was not given a
             // matching NM_ORCHESTRATOR_NETWORK_SPECS entry).
             if !state.network_registry.contains_key(&net_id) {
-                let num_layers = (net_res.layer_neuron_counts.len() as u32).max(1);
-                state.network_registry.insert(
-                    net_id.clone(),
-                    proto::NetworkStatus {
-                        network_id: net_id.clone(),
-                        num_layers,
-                        total_neurons: net_res.num_neurons,
-                        playing: true,
-                        ..Default::default()
-                    },
-                );
+                let status = auto_registered_network_status(&state, &net_id, &net_res);
+                state.network_registry.insert(net_id.clone(), status);
             }
             state
                 .network_runtime_metrics
@@ -14969,17 +14996,8 @@ impl DistributedNeuromorphic for DistributedNode {
             // before NM_ORCHESTRATOR_NETWORK_SPECS was populated).
             for (net_id, net_res) in req.network_resources {
                 if !state.network_registry.contains_key(&net_id) {
-                    let num_layers = (net_res.layer_neuron_counts.len() as u32).max(1);
-                    state.network_registry.insert(
-                        net_id.clone(),
-                        proto::NetworkStatus {
-                            network_id: net_id.clone(),
-                            num_layers,
-                            total_neurons: net_res.num_neurons,
-                            playing: true,
-                            ..Default::default()
-                        },
-                    );
+                    let status = auto_registered_network_status(&state, &net_id, &net_res);
+                    state.network_registry.insert(net_id.clone(), status);
                     needs_rebalance = true;
                 }
                 state
@@ -24865,6 +24883,53 @@ mod central_backup_tests {
                 .await
                 .is_none()
         );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn a_reported_network_gets_its_recorded_depth_not_zero() {
+        let root = temp_root("auto-depth");
+        let orchestrator = orchestrator_with_backups(&root).await;
+        orchestrator
+            .state
+            .write()
+            .await
+            .owner_backups
+            .as_mut()
+            .unwrap()
+            .desired
+            .insert(
+                "net".to_owned(),
+                crate::central_backup::NetworkDesired {
+                    desired_aarnn_depth: 6,
+                    neuron_model: "aarnn".to_owned(),
+                    learning_rule: "aarnn".to_owned(),
+                    source: "configured file".to_owned(),
+                    recorded_at_ms: 0,
+                },
+            );
+        orchestrator
+            .join(Request::new(JoinRequest {
+                node_id: "qc02".to_owned(),
+                address: "127.0.0.1:65534".to_owned(),
+                resources: Some(Resources::default()),
+                network_resources: HashMap::from([(
+                    "net".to_owned(),
+                    NetworkResources {
+                        num_neurons: 3,
+                        layer_neuron_counts: HashMap::from([(0, 3)]),
+                        avg_step_time_ms: 1.0,
+                        load_fingerprint: 9,
+                    },
+                )]),
+                ..Default::default()
+            }))
+            .await
+            .expect("joined");
+        let state = orchestrator.state.read().await;
+        let status = &state.network_registry["net"];
+        assert_eq!(status.desired_aarnn_depth, 6);
+        assert_eq!(status.neuron_model, "aarnn");
         let _ = std::fs::remove_dir_all(root);
     }
 

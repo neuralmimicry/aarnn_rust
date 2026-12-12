@@ -449,3 +449,21 @@ the orchestrator first saw the network.
   release that added `FetchLoadPayload`).
 - Requirement 2 (no node holds the whole network) is not met: each file is
   a whole runner, and the orchestrator streams files without holding them.
+
+### 8.10 First-start stability (12 Dec 2026 incident)
+
+The first D7 orchestrator start (12 Dec 08:10 UTC) reloaded every worker,
+lost a layer's live state, and lowered the desired AARNN depth. The fixes:
+
+- **Desired depth never ratchets.** A held owner backup carries the depth
+  the worker's automatic depth controller was running at (1, or 0), not the
+  configured one. The desired depth of a startup network is, first match
+  wins: the spec's `desired_aarnn_depth`; `NM_ORCHESTRATOR_DESIRED_AARNN_DEPTH`
+  (a whole number, every network); without a backup in its place the
+  configured file's depth (pre-D7); with a backup held, the depth recorded at
+  an earlier start (`<network>/desired.json` beside the catalog), else the
+  configured file's depth (`network_path`, else `config_path`, read before the
+  backup takes its place). Only if none is known is the backup's runtime depth
+  used, with an `[alert]`. The resolved depth, model and rule are written to
+  `desired.json`. A network a worker reports before it is registered takes the
+  pin or the recorded settings, never depth 0.

@@ -430,6 +430,104 @@ pub fn save_load_sources(
     atomic_write(&path, &bytes).map_err(|error| format!("cannot write {}: {error}", path.display()))
 }
 
+/// The operator-configured settings of a network, recorded beside its
+/// backups (`desired.json`) when the orchestrator registers it.
+///
+/// A restarted orchestrator holds an owner backup instead of the configured
+/// file, and a backup's `aarnn_layer_depth` is the depth the worker's
+/// automatic depth controller was running at (1, or even 0, while it lags),
+/// not the configured one. Taking the desired depth from it ratcheted the
+/// configured depth down on every restart; this record keeps the configured
+/// value instead (see [`resolve_desired_aarnn_depth`]).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct NetworkDesired {
+    pub desired_aarnn_depth: u32,
+    #[serde(default)]
+    pub neuron_model: String,
+    #[serde(default)]
+    pub learning_rule: String,
+    /// Where the depth came from (for the operator).
+    #[serde(default)]
+    pub source: String,
+    #[serde(default)]
+    pub recorded_at_ms: u64,
+}
+
+/// Desired settings file inside a network's backup directory.
+pub const DESIRED_FILE: &str = "desired.json";
+
+pub fn load_desired(root: &Path, network_id: &str) -> Option<NetworkDesired> {
+    let path = network_dir(root, network_id).join(DESIRED_FILE);
+    std::fs::read(&path)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+}
+
+pub fn save_desired(root: &Path, network_id: &str, desired: &NetworkDesired) -> Result<(), String> {
+    let path = network_dir(root, network_id).join(DESIRED_FILE);
+    let bytes = serde_json::to_vec_pretty(desired).map_err(|error| error.to_string())?;
+    atomic_write(&path, &bytes).map_err(|error| format!("cannot write {}: {error}", path.display()))
+}
+
+/// Operator pin of every network's desired AARNN depth.
+pub const DESIRED_DEPTH_ENV: &str = "NM_ORCHESTRATOR_DESIRED_AARNN_DEPTH";
+
+/// `NM_ORCHESTRATOR_DESIRED_AARNN_DEPTH`: `Ok(None)` when unset or empty,
+/// an error for anything but a whole number.
+pub fn desired_depth_env_pin() -> Result<Option<u32>, String> {
+    match std::env::var(DESIRED_DEPTH_ENV) {
+        Ok(value) if !value.trim().is_empty() => value
+            .trim()
+            .parse::<u32>()
+            .map(Some)
+            .map_err(|_| format!("{DESIRED_DEPTH_ENV}={value:?} is not a whole number")),
+        _ => Ok(None),
+    }
+}
+
+/// The desired AARNN depth of a startup network, and where it came from.
+///
+/// Precedence, first match wins:
+/// 1. the network spec's `desired_aarnn_depth` (per-network operator pin);
+/// 2. `NM_ORCHESTRATOR_DESIRED_AARNN_DEPTH` (operator pin for every network);
+/// 3. without an owner backup in its place: the configured file's own depth
+///    (the pre-D7 behaviour, `loaded`);
+/// 4. with an owner backup held instead: the depth recorded at an earlier
+///    start (`desired.json`), else the configured file's depth (`configured`,
+///    read on demand).
+///
+/// A backup's runtime depth is never used while any of these is known; if
+/// none is (the configured file is gone or unreadable), `loaded` is used and
+/// the caller alerts.
+pub fn resolve_desired_aarnn_depth(
+    spec: Option<u32>,
+    env: Option<u32>,
+    restored_from_backup: bool,
+    recorded: Option<u32>,
+    configured: impl FnOnce() -> Option<u32>,
+    loaded: u32,
+) -> (u32, &'static str) {
+    if let Some(depth) = spec {
+        return (depth, "network spec desired_aarnn_depth");
+    }
+    if let Some(depth) = env {
+        return (depth, DESIRED_DEPTH_ENV);
+    }
+    if !restored_from_backup {
+        return (loaded, "configured file");
+    }
+    if let Some(depth) = recorded {
+        return (depth, "recorded configured depth (desired.json)");
+    }
+    if let Some(depth) = configured() {
+        return (depth, "configured file");
+    }
+    (
+        loaded,
+        "owner backup runtime depth (configured depth unknown)",
+    )
+}
+
 /// Streaming form of the payload part of the load-command fingerprint
 /// (FNV-1a over the length prefix, then the bytes).
 #[derive(Clone, Copy, Debug)]
@@ -680,6 +778,9 @@ pub struct OwnerBackupStore {
     /// When the orchestrator first saw each network (grace before a network
     /// without any backup counts as stale).
     pub first_seen: HashMap<String, std::time::Instant>,
+    /// Recorded operator settings per network (`desired.json`), so a network
+    /// a worker reports before it is registered never gets depth 0.
+    pub desired: HashMap<String, NetworkDesired>,
     load_source_generation: u64,
     /// Newest generation written per network (writes may finish out of
     /// order; an older one never replaces a newer file).
@@ -727,10 +828,14 @@ impl OwnerBackupStore {
     pub fn open(config: OwnerBackupConfig) -> (Self, Vec<String>) {
         let (catalogs, errors) = load_catalogs(&config.root);
         let mut load_sources = HashMap::new();
+        let mut desired = HashMap::new();
         for catalog in &catalogs {
             let records = load_load_sources(&config.root, &catalog.network_id);
             if !records.is_empty() {
                 load_sources.insert(catalog.network_id.clone(), records);
+            }
+            if let Some(recorded) = load_desired(&config.root, &catalog.network_id) {
+                desired.insert(catalog.network_id.clone(), recorded);
             }
         }
         (
@@ -744,6 +849,7 @@ impl OwnerBackupStore {
                 dirty_load_sources: BTreeSet::new(),
                 stale_alerts: HashMap::new(),
                 first_seen: HashMap::new(),
+                desired,
                 load_source_generation: 0,
                 load_sources_written: Arc::default(),
             },
@@ -1767,6 +1873,62 @@ mod tests {
         assert!(register_file(&root, "shared", &source, &[], "x", 1).is_err());
         std::fs::write(entry_path(&root, "shared", &entry), "{}").unwrap();
         assert!(verify_entry(&root, "shared", &entry).is_err());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn desired_depth_never_comes_from_a_backups_runtime_depth() {
+        let unread = || -> Option<u32> { panic!("the configured file is not read") };
+        // Operator pins win, the spec's over the environment's.
+        assert_eq!(
+            resolve_desired_aarnn_depth(Some(6), Some(4), true, Some(3), unread, 0).0,
+            6
+        );
+        assert_eq!(
+            resolve_desired_aarnn_depth(None, Some(6), true, Some(3), unread, 0),
+            (6, DESIRED_DEPTH_ENV)
+        );
+        // Without a backup in its place the configured file is what loads.
+        assert_eq!(
+            resolve_desired_aarnn_depth(None, None, false, Some(3), unread, 6).0,
+            6
+        );
+        // A held backup ran at depth 0 or 1: the recorded configured depth
+        // is kept, else the configured file is read for it.
+        assert_eq!(
+            resolve_desired_aarnn_depth(None, None, true, Some(6), unread, 0).0,
+            6
+        );
+        assert_eq!(
+            resolve_desired_aarnn_depth(None, None, true, None, || Some(6), 1),
+            (6, "configured file")
+        );
+        // Only when nothing else is known is the runtime depth used (the
+        // caller alerts).
+        let (depth, source) = resolve_desired_aarnn_depth(None, None, true, None, || None, 1);
+        assert_eq!(depth, 1);
+        assert!(source.starts_with("owner backup"));
+    }
+
+    #[test]
+    fn desired_settings_round_trip_beside_the_backups() {
+        let root = std::env::temp_dir().join(format!("nm-desired-{}", fastrand::u64(..)));
+        assert_eq!(load_desired(&root, "shared"), None);
+        let desired = NetworkDesired {
+            desired_aarnn_depth: 6,
+            neuron_model: "aarnn".to_owned(),
+            learning_rule: "aarnn".to_owned(),
+            source: "configured file".to_owned(),
+            recorded_at_ms: 7,
+        };
+        save_desired(&root, "shared", &desired).unwrap();
+        assert_eq!(load_desired(&root, "shared"), Some(desired.clone()));
+        let mut catalog = BackupCatalog::new("shared");
+        catalog.record(entry(1, &[0], 10));
+        save_catalog(&root, &catalog).unwrap();
+        let (store, errors) = OwnerBackupStore::open(OwnerBackupConfig::with_root(root.clone()));
+        assert!(errors.is_empty());
+        assert_eq!(store.desired.get("shared"), Some(&desired));
         let _ = std::fs::remove_dir_all(root);
     }
 }

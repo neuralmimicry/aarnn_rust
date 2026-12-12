@@ -1056,6 +1056,10 @@ struct OrchestratorNetworkSpec {
     desired_shards: Option<usize>,
     #[serde(default)]
     infrastructure_roots: Vec<String>,
+    /// Operator pin of this network's desired AARNN depth (highest
+    /// precedence, see `central_backup::resolve_desired_aarnn_depth`).
+    #[serde(default)]
+    desired_aarnn_depth: Option<u32>,
 }
 
 #[derive(Debug, Clone)]
@@ -1624,6 +1628,103 @@ fn owner_backup_restore_path(network_id: &str) -> Option<String> {
         .map(|path| path.to_string_lossy().into_owned())
 }
 
+/// The configured depth of a startup network file: a snapshot's or a bare
+/// configuration's `aarnn_layer_depth`, streamed without loading weights.
+fn configured_file_aarnn_depth(path: &str) -> Option<u32> {
+    let path = std::path::Path::new(path);
+    if let Ok(metadata) = crate::runner::decode_snapshot_metadata_from_path(path) {
+        return Some(metadata.net.aarnn_layer_depth as u32);
+    }
+    let small = std::fs::metadata(path).is_ok_and(|meta| meta.len() <= 64 * 1024 * 1024);
+    small
+        .then(|| std::fs::read(path).ok())
+        .flatten()
+        .and_then(|bytes| serde_json::from_slice::<NetworkConfig>(&bytes).ok())
+        .map(|cfg| cfg.aarnn_layer_depth as u32)
+}
+
+/// Desired AARNN depth of a startup network (precedence in
+/// `central_backup::resolve_desired_aarnn_depth`), logged with its source
+/// and recorded beside the owner backups so the next start keeps it.
+#[allow(clippy::too_many_arguments)]
+fn startup_desired_aarnn_depth(
+    network_id: &str,
+    spec_pin: Option<u32>,
+    env_pin: Option<u32>,
+    restored_from_backup: bool,
+    configured_path: Option<&str>,
+    fallback_cfg: &NetworkConfig,
+    loaded_depth: u32,
+    neuron_model: &str,
+    learning_rule: &str,
+) -> u32 {
+    let backups = crate::central_backup::OwnerBackupConfig::from_env();
+    let recorded = backups
+        .as_ref()
+        .and_then(|config| crate::central_backup::load_desired(&config.root, network_id));
+    let (depth, source) = crate::central_backup::resolve_desired_aarnn_depth(
+        spec_pin,
+        env_pin,
+        restored_from_backup,
+        recorded
+            .as_ref()
+            .map(|recorded| recorded.desired_aarnn_depth),
+        || match configured_path {
+            Some(path) => configured_file_aarnn_depth(path),
+            None => Some(fallback_cfg.aarnn_layer_depth as u32),
+        },
+        loaded_depth,
+    );
+    if restored_from_backup && depth != loaded_depth {
+        nm_err!(
+            "[startup] network {}: desired AARNN depth {} from the {} (the held owner backup ran at depth {})",
+            network_id,
+            depth,
+            source,
+            loaded_depth
+        );
+    } else {
+        nm_err!(
+            "[startup] network {}: desired AARNN depth {} from the {}",
+            network_id,
+            depth,
+            source
+        );
+    }
+    if source.starts_with("owner backup") {
+        nm_err!(
+            "[alert] network {}: the configured AARNN depth is unknown; using the backup's runtime depth {} (pin it with the spec's desired_aarnn_depth or {})",
+            network_id,
+            depth,
+            crate::central_backup::DESIRED_DEPTH_ENV
+        );
+        return depth;
+    }
+    if let Some(config) = backups {
+        let desired = crate::central_backup::NetworkDesired {
+            desired_aarnn_depth: depth,
+            neuron_model: neuron_model.to_owned(),
+            learning_rule: learning_rule.to_owned(),
+            source: source.to_owned(),
+            recorded_at_ms: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |elapsed| elapsed.as_millis() as u64),
+        };
+        let unchanged = recorded.as_ref().is_some_and(|recorded| {
+            recorded.desired_aarnn_depth == desired.desired_aarnn_depth
+                && recorded.neuron_model == desired.neuron_model
+                && recorded.learning_rule == desired.learning_rule
+        });
+        if !unchanged
+            && let Err(error) =
+                crate::central_backup::save_desired(&config.root, network_id, &desired)
+        {
+            nm_err!("[warn] network {}: {}", network_id, error);
+        }
+    }
+    depth
+}
+
 fn build_orchestrator_startup_networks(
     args: &Cli,
     fallback_cfg: &NetworkConfig,
@@ -1660,6 +1761,8 @@ fn build_orchestrator_startup_networks(
     })
     .transpose()?;
 
+    let depth_env_pin =
+        crate::central_backup::desired_depth_env_pin().map_err(|error| anyhow::anyhow!(error))?;
     let mut startup_networks = Vec::new();
     if let Ok(raw_specs) = std::env::var("NM_ORCHESTRATOR_NETWORK_SPECS") {
         let trimmed = raw_specs.trim();
@@ -1672,13 +1775,25 @@ fn build_orchestrator_startup_networks(
                 if network_id.is_empty() {
                     continue;
                 }
+                // The operator's configured file, before an owner backup
+                // takes its place below: its depth is the desired depth.
+                let configured_path = [spec.network_path.as_deref(), spec.config_path.as_deref()]
+                    .into_iter()
+                    .flatten()
+                    .map(str::trim)
+                    .find(|path| !path.is_empty())
+                    .map(str::to_owned);
                 // D7: a restarted orchestrator restores the network from the
                 // central owner backups. The held payload is the backup that
                 // is the restore point of most layers; each node then loads
                 // the restore point of its own layers (plan_load).
-                if let Some(path) = owner_backup_restore_path(&network_id) {
-                    spec.network_path = Some(path);
-                }
+                let restored_from_backup = match owner_backup_restore_path(&network_id) {
+                    Some(path) => {
+                        spec.network_path = Some(path);
+                        true
+                    }
+                    None => false,
+                };
                 if !seen.insert(network_id.clone()) {
                     return Err(anyhow::anyhow!(
                         "Duplicate network_id '{}' in NM_ORCHESTRATOR_NETWORK_SPECS",
@@ -1765,11 +1880,22 @@ fn build_orchestrator_startup_networks(
                     format!("failed to align startup I/O for network '{}'", network_id)
                 })?;
 
+                let desired_aarnn_depth = startup_desired_aarnn_depth(
+                    &network_id,
+                    spec.desired_aarnn_depth,
+                    depth_env_pin,
+                    restored_from_backup,
+                    configured_path.as_deref(),
+                    fallback_cfg,
+                    cfg.aarnn_layer_depth as u32,
+                    &neuron_model,
+                    &learning_rule,
+                );
                 let cfg_json = serde_json::to_string(&cfg).unwrap_or_default();
                 startup_networks.push(OrchestratorStartupNetwork {
                     network_id,
                     num_layers: (cfg.num_hidden_layers + 1) as u32,
-                    desired_aarnn_depth: cfg.aarnn_layer_depth as u32,
+                    desired_aarnn_depth,
                     config_json: cfg_json,
                     snapshot_json,
                     neuron_model,
@@ -1802,7 +1928,7 @@ fn build_orchestrator_startup_networks(
         startup_networks.push(OrchestratorStartupNetwork {
             network_id,
             num_layers: (cfg.num_hidden_layers + 1) as u32,
-            desired_aarnn_depth: cfg.aarnn_layer_depth as u32,
+            desired_aarnn_depth: depth_env_pin.unwrap_or(cfg.aarnn_layer_depth as u32),
             config_json: fallback_config_json
                 .filter(|_| cfg == *fallback_cfg)
                 .map(ToOwned::to_owned)
