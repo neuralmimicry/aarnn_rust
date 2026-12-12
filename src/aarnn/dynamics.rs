@@ -294,7 +294,7 @@ impl MgBlock {
     /// past the reversal potential, to the integrator's -150 to -185 mV
     /// floor within one step, which a conductance cannot do: its current
     /// vanishes at its reversal potential. Found by the NMDA Mg-block retune
-    /// QA (draft PR #133, amendment 2).
+    /// QA (amendment 2, `docs/qa/nmda-mg-block-retune.md`).
     #[inline]
     pub fn step_gate(&self, v_mv: f64) -> f64 {
         self.conductance_gate(v_mv).max(0.0)
@@ -968,7 +968,7 @@ mod tests {
             aarnn_nmda_voltage_sensitivity: 0.04,
             ..NetworkConfig::default()
         };
-        // Interim default: the legacy input sigmoid at the stored sensitivity.
+        // Default: the legacy input sigmoid at the stored sensitivity.
         assert_eq!(
             NmdaGate::from_network(&net),
             NmdaGate::InputSigmoid {

@@ -650,7 +650,8 @@ mod tests {
     /// The filter's [`MgBlock::step_gate`] carries no outward current there,
     /// so the cell crosses the peak and is reset (fired, or reset by a
     /// refractory-blocked crossing). Every preset the profiles use. Found by
-    /// the NMDA Mg-block retune QA (draft PR #133, amendment 2).
+    /// the NMDA Mg-block retune QA (amendment 2,
+    /// `docs/qa/nmda-mg-block-retune.md`).
     #[test]
     fn spike_upstroke_crosses_with_the_step_gate() {
         use crate::aarnn::dynamics::MgBlock;
