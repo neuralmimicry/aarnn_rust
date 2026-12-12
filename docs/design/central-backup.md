@@ -515,3 +515,12 @@ lost a layer's live state, and lowered the desired AARNN depth. The fixes:
   worker still reports `placement_base`; otherwise (it restarted and would
   apply the empty payload to a fresh or provisional network) it is dropped,
   the record forgotten and the node restored.
+- **Sticky placement.** With restores on, a network without load records
+  starts each layer on its restore point's `source_node` (an entry's layers
+  stay together; layers without a backup join the node holding most layers).
+  A complete active placement is kept when the eligible set only grows: the
+  newcomers get warm copies, and a layer without a warm copy gets one on
+  another eligible node instead of a replan (a moved owner restores from its
+  last backup). `NM_PLACEMENT_REPLAN_ON_GROWTH=1` restores the old replan.
+  Nodes are taken in sorted order, so the planner's home node and every tie
+  are deterministic.

@@ -4594,6 +4594,27 @@ fn preserve_sharded_node_assignments(
     eligible_nodes: &HashSet<String>,
     total_layers: u32,
 ) -> Option<Vec<(String, Vec<u32>, Vec<u32>)>> {
+    preserve_sharded_node_assignments_with(previous, eligible_nodes, total_layers, false)
+}
+
+/// `NM_PLACEMENT_REPLAN_ON_GROWTH=1`: with the owner backups on, replan a
+/// complete placement when a node joins (the behaviour before 12 Dec 2026).
+fn placement_replans_on_growth() -> bool {
+    env_flag("NM_PLACEMENT_REPLAN_ON_GROWTH").unwrap_or(false)
+}
+
+/// [`preserve_sharded_node_assignments`]; `sticky` (D7 restores on) keeps a
+/// complete active placement when the eligible set only grows (newcomers
+/// are added as warm copies by `ensure_selected_targets_represented`), and
+/// gives layers without a warm copy one on another eligible node instead of
+/// replanning: a replan moves owners, and a moved owner restores from its
+/// layers' last backup, losing what it learned since.
+fn preserve_sharded_node_assignments_with(
+    previous: &HashMap<String, LayerRange>,
+    eligible_nodes: &HashSet<String>,
+    total_layers: u32,
+    sticky: bool,
+) -> Option<Vec<(String, Vec<u32>, Vec<u32>)>> {
     if previous.is_empty() || total_layers == 0 {
         return None;
     }
@@ -4605,7 +4626,7 @@ fn preserve_sharded_node_assignments(
     // target set has already been reduced by desired_shards and placement
     // policy, so this only fires when the active policy admits an additional
     // target.
-    if eligible_nodes.len() > previous.len() {
+    if !sticky && eligible_nodes.len() > previous.len() {
         return None;
     }
 
@@ -4647,10 +4668,50 @@ fn preserve_sharded_node_assignments(
         assignments.push((node_id.clone(), active, backups));
     }
 
-    if active_coverage.iter().any(|count| *count != 1)
-        || (eligible_nodes.len() > 1 && backup_coverage.iter().any(|count| *count == 0))
-    {
+    if active_coverage.iter().any(|count| *count != 1) {
         return None;
+    }
+    if eligible_nodes.len() > 1 && backup_coverage.iter().any(|count| *count == 0) {
+        if !sticky {
+            return None;
+        }
+        // Each uncovered layer gets a warm copy on the eligible node, other
+        // than its owner, holding the fewest copies (ties: smallest id).
+        let mut candidates = eligible_nodes.iter().cloned().collect::<Vec<_>>();
+        candidates.sort();
+        for layer in 0..total_layers {
+            if backup_coverage[layer as usize] > 0 {
+                continue;
+            }
+            let owner = assignments
+                .iter()
+                .find(|(_, active, _)| active.contains(&layer))
+                .map(|(node_id, _, _)| node_id.clone());
+            let Some(target) = candidates
+                .iter()
+                .filter(|node_id| Some(*node_id) != owner.as_ref())
+                .min_by_key(|node_id| {
+                    assignments
+                        .iter()
+                        .find(|(assigned, _, _)| assigned == *node_id)
+                        .map_or(0, |(_, _, backup)| backup.len())
+                })
+                .cloned()
+            else {
+                continue;
+            };
+            match assignments
+                .iter_mut()
+                .find(|(node_id, _, _)| *node_id == target)
+            {
+                Some((_, _, backup)) => {
+                    backup.push(layer);
+                    backup.sort_unstable();
+                }
+                None => assignments.push((target, Vec::new(), vec![layer])),
+            }
+        }
+        assignments.sort_by(|left, right| left.0.cmp(&right.0));
     }
     Some(assignments)
 }
@@ -7687,18 +7748,39 @@ impl NodeState {
         let Some(store) = self.owner_backups.as_ref() else {
             return;
         };
-        let placement = store.recorded_placement(network_id);
+        let mut placement = store.recorded_placement(network_id);
         let Some(status) = self.network_registry.get_mut(network_id) else {
             return;
         };
-        if placement.is_empty() || !status.distribution.is_empty() {
+        if !status.distribution.is_empty() {
             return;
         }
-        nm_log!(
-            "[startup] network {}: resuming the recorded placement {:?}",
-            network_id,
-            placement
-        );
+        if placement.is_empty() {
+            // No issued loads (a seeded store): each layer starts on the node
+            // its restore point came from, so the owners that still run it
+            // keep their live state.
+            placement = store
+                .restore_catalog(network_id)
+                .map(|catalog| catalog.seed_placement(status.num_layers))
+                .unwrap_or_default()
+                .into_iter()
+                .map(|(node_id, layers)| (node_id, (layers, Vec::new())))
+                .collect();
+            if placement.is_empty() {
+                return;
+            }
+            nm_log!(
+                "[startup] network {}: no recorded loads; placing each layer on its restore point's source {:?}",
+                network_id,
+                placement
+            );
+        } else {
+            nm_log!(
+                "[startup] network {}: resuming the recorded placement {:?}",
+                network_id,
+                placement
+            );
+        }
         status.distribution = placement
             .into_iter()
             .map(|(node_id, (layers, backup_layers))| {
@@ -12722,7 +12804,10 @@ impl DistributedNode {
             return;
         }
 
-        let node_ids: Vec<String> = state.nodes.keys().cloned().collect();
+        // Sorted: the planner's home node and every tie are deterministic,
+        // never the HashMap's order.
+        let mut node_ids: Vec<String> = state.nodes.keys().cloned().collect();
+        node_ids.sort();
         if node_ids.is_empty() {
             return;
         }
@@ -13328,10 +13413,11 @@ impl DistributedNode {
                 // workers, racing the LoadNetwork commands and erasing the
                 // biological projection. Replan only when the current map is
                 // incomplete or the eligible target set has changed.
-                let mut node_assignments = preserve_sharded_node_assignments(
+                let mut node_assignments = preserve_sharded_node_assignments_with(
                     &previous_distribution,
                     &eligible_nodes,
                     total_layers,
+                    backed_loads.is_some() && !placement_replans_on_growth(),
                 );
                 if node_assignments.is_none() {
                     if let Some((assignments, telemetry)) = plan_active_layer_assignments(
@@ -25697,6 +25783,369 @@ mod central_backup_tests {
                 "its record is forgotten: the next pass restores it"
             );
         }
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    fn layered_snapshot(layers: usize) -> String {
+        let mut cfg = NetworkConfig::default();
+        cfg.num_hidden_layers = layers;
+        cfg.io_channels_are_biological = false;
+        Runner::new(
+            LIFParams::default(),
+            STDPParams::default(),
+            cfg,
+            NeuronModel::Aarnn,
+            Learning::Aarnn,
+        )
+        .export_network_json()
+        .expect("snapshot")
+    }
+
+    /// One network of the 12 Dec recovery: its current placement, each node
+    /// running its recorded load (at the depth the incident left, 1), its
+    /// backups, a preserved file registered as a new entry, and the
+    /// operator's pins and forced restores. Placement runs once with the
+    /// desired depth pinned to 6. Returns the orchestrator and the seq the
+    /// preserved file was registered as.
+    async fn recovery_pass(
+        name: &str,
+        network_id: &str,
+        layers: usize,
+        placement: &[(&str, &[u32], &[u32])],
+        backups: &[(&[u32], &str)],
+        preserved: Option<(&[u32], &str)>,
+        pins: &str,
+        force: &str,
+    ) -> (DistributedNode, PathBuf, Option<u64>) {
+        let root = temp_root(name);
+        let payload = layered_snapshot(layers);
+        let mut catalog = BackupCatalog::new(network_id);
+        for (index, (backup_layers, source)) in backups.iter().enumerate() {
+            let seq = index as u64 + 1;
+            catalog.record(crate::central_backup::BackupEntry {
+                seq,
+                file: crate::central_backup::backup_file_name(seq, backup_layers),
+                layers: backup_layers.to_vec(),
+                step: seq * 100,
+                sim_time_ms: 0.0,
+                written_at_ms: 1_000 * seq,
+                confirmed_at_ms: 0,
+                bytes: 1,
+                sha256: String::new(),
+                load_seed: 7_000 + seq,
+                source_node: (*source).to_owned(),
+                invalid: false,
+            });
+        }
+        crate::central_backup::save_catalog(&root, &catalog).unwrap();
+        let registered = preserved.map(|(file_layers, source)| {
+            let file = root.join("preserved.snapshot.json");
+            std::fs::write(&file, &payload).unwrap();
+            crate::central_backup::register_file(
+                &root,
+                network_id,
+                &file,
+                file_layers,
+                source,
+                1_000_000,
+            )
+            .expect("registered")
+            .seq
+        });
+        let orchestrator = orchestrator_with_backups(&root).await;
+        let nodes = placement.iter().map(|(node, ..)| *node).collect::<Vec<_>>();
+        register_network(
+            &orchestrator,
+            network_id,
+            &payload,
+            layers as u32,
+            &nodes,
+            placement,
+        )
+        .await;
+        {
+            let mut state = orchestrator.state.write().await;
+            state
+                .network_registry
+                .get_mut(network_id)
+                .unwrap()
+                .desired_aarnn_depth = 6;
+            for (index, (node, active, backup)) in placement.iter().enumerate() {
+                let hosted = hosted_layers_for_assignment(active, backup);
+                let mut record = test_record(&hosted, backup, 500 + index as u64);
+                record.backup_seq = Some(1);
+                state
+                    .owner_backups
+                    .as_mut()
+                    .unwrap()
+                    .set_record(network_id, node, record);
+                state
+                    .network_runtime_metrics
+                    .entry(network_id.to_owned())
+                    .or_default()
+                    .insert(
+                        (*node).to_owned(),
+                        NetworkResources {
+                            load_fingerprint: 500 + index as u64,
+                            ..Default::default()
+                        },
+                    );
+            }
+            state.layer_pins = LayerPins::parse(pins).unwrap();
+            let known = BTreeSet::from([network_id.to_owned()]);
+            state
+                .owner_backups
+                .as_mut()
+                .unwrap()
+                .set_force_restores(
+                    crate::central_backup::ForceRestores::parse(force).unwrap(),
+                    &known,
+                )
+                .unwrap();
+        }
+        orchestrator.rebalance_networks().await;
+        (orchestrator, root, registered)
+    }
+
+    fn load_of(state: &NodeState, node_id: &str, network_id: &str) -> PendingCommand {
+        queued_load(state, node_id, network_id)
+            .unwrap_or_else(|| panic!("a load of {network_id} is queued for {node_id}"))
+    }
+
+    fn assert_placement_only(load: &PendingCommand, hosted: &[u32], redundant: &[u32]) {
+        assert!(
+            load.config_json.is_empty() && load.payload_file().is_none(),
+            "no payload"
+        );
+        assert!(load.placement_base().is_some(), "keeps the live state");
+        assert_eq!(
+            (load.layers.as_slice(), load.redundant_layers.as_slice()),
+            (hosted, redundant)
+        );
+        assert_eq!(load.desired_aarnn_depth, 6);
+    }
+
+    fn active_layers(state: &NodeState, network_id: &str) -> BTreeMap<String, Vec<u32>> {
+        state.network_registry[network_id]
+            .distribution
+            .iter()
+            .filter(|(_, range)| !range.layers.is_empty())
+            .map(|(node_id, range)| {
+                let mut layers = range.layers.clone();
+                layers.sort_unstable();
+                (node_id.clone(), layers)
+            })
+            .collect()
+    }
+
+    // C: without records, each layer starts on its restore point's source;
+    // a node that joins later is added as a warm copy, owners stay.
+    #[tokio::test]
+    async fn a_seeded_store_places_layers_on_their_sources_and_newcomers_join_warm() {
+        const NET: &str = "net";
+        let root = temp_root("sticky");
+        let mut catalog = BackupCatalog::new(NET);
+        for (seq, layers, source) in [(1, vec![0, 1], "qc02"), (2, vec![2], "qc00")] {
+            catalog.record(crate::central_backup::BackupEntry {
+                seq,
+                file: crate::central_backup::backup_file_name(seq, &layers),
+                layers,
+                step: 1,
+                sim_time_ms: 0.0,
+                written_at_ms: 1_000 * seq,
+                confirmed_at_ms: 0,
+                bytes: 1,
+                sha256: String::new(),
+                load_seed: 9,
+                source_node: source.to_owned(),
+                invalid: false,
+            });
+        }
+        crate::central_backup::save_catalog(&root, &catalog).unwrap();
+        let orchestrator = orchestrator_with_backups(&root).await;
+        register_network(
+            &orchestrator,
+            NET,
+            &layered_snapshot(3),
+            3,
+            &["qc00", "qc01", "qc02"],
+            &[],
+        )
+        .await;
+        orchestrator
+            .state
+            .write()
+            .await
+            .resume_recorded_placement(NET);
+        orchestrator.rebalance_networks().await;
+        let seeded = BTreeMap::from([
+            ("qc00".to_owned(), vec![2]),
+            ("qc02".to_owned(), vec![0, 1]),
+        ]);
+        assert_eq!(
+            active_layers(&*orchestrator.state.read().await, NET),
+            seeded
+        );
+        {
+            let mut state = orchestrator.state.write().await;
+            state.nodes.insert(
+                "qc09".to_owned(),
+                NodeStatus {
+                    node_id: "qc09".to_owned(),
+                    address: "qc09:50051".to_owned(),
+                    resources: Some(Resources::default()),
+                    ..Default::default()
+                },
+            );
+            state
+                .last_heartbeat
+                .insert("qc09".to_owned(), std::time::Instant::now());
+        }
+        orchestrator.rebalance_networks().await;
+        let state = orchestrator.state.read().await;
+        assert_eq!(active_layers(&state, NET), seeded, "owners are kept");
+        let newcomer = &state.network_registry[NET].distribution["qc09"];
+        assert!(newcomer.layers.is_empty() && !newcomer.backup_layers.is_empty());
+        drop(state);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    // The planned 12 Dec recovery, as the operator will run it.
+    #[tokio::test]
+    async fn the_shared_brain_recovery_reloads_only_the_forced_layer() {
+        const NET: &str = "neuralmimicry-shared-snn";
+        // Today: qc02 owns [0, 2], qc00 owns [1]; qc03 holds a warm copy.
+        let (orchestrator, root, seed_seq) = recovery_pass(
+            "recover-shared",
+            NET,
+            3,
+            &[
+                ("native-qc00", &[1], &[0, 2]),
+                ("native-qc02", &[0, 2], &[1]),
+                ("native-qc03", &[], &[0]),
+            ],
+            &[(&[0, 2], "native-qc02"), (&[1], "native-qc00")],
+            // The preserved seed file runs layers [0, 1]; it is registered as
+            // the restore point of layer 0, from qc02.
+            Some((&[0], "native-qc02")),
+            r#"{"neuralmimicry-shared-snn":{"0":"native-qc02","1":"native-qc00","2":"native-qc00"}}"#,
+            r#"{"neuralmimicry-shared-snn":{"native-qc02":3}}"#,
+        )
+        .await;
+        assert_eq!(seed_seq, Some(3));
+        let state = orchestrator.state.read().await;
+        let distribution = &state.network_registry[NET].distribution;
+        assert_eq!(distribution["native-qc02"].layers, vec![0]);
+        assert_eq!(distribution["native-qc02"].backup_layers, vec![1, 2]);
+        assert_eq!(distribution["native-qc00"].layers, vec![1, 2]);
+        assert_eq!(distribution["native-qc00"].backup_layers, vec![0]);
+        assert_eq!(distribution["native-qc03"].backup_layers, vec![0]);
+        // qc02 reloads exactly the registered seed with active [0].
+        let qc02 = load_of(&state, "native-qc02", NET);
+        assert_eq!(qc02.payload_file().map(|file| file.seq), Some(3));
+        assert_eq!(
+            (qc02.layers.clone(), qc02.redundant_layers.clone()),
+            (vec![0, 1, 2], vec![1, 2])
+        );
+        assert_eq!(qc02.desired_aarnn_depth, 6);
+        // qc00 keeps its live layer 1 and promotes its warm layer 2.
+        assert_placement_only(&load_of(&state, "native-qc00", NET), &[0, 1, 2], &[0]);
+        // qc03 stays warm (only its depth changes).
+        assert_placement_only(&load_of(&state, "native-qc03", NET), &[0], &[0]);
+        let store = state.owner_backups.as_ref().unwrap();
+        assert!(
+            store.catalogs[NET]
+                .forced_restore_applied("native-qc02", 3)
+                .is_some()
+        );
+        drop(state);
+        // The next pass issues nothing new and does not force again.
+        orchestrator.rebalance_networks().await;
+        let state = orchestrator.state.read().await;
+        assert_eq!(
+            load_of(&state, "native-qc02", NET)
+                .payload_file()
+                .map(|file| file.seq),
+            Some(3)
+        );
+        drop(state);
+        wait_for_catalog_forced(&root, NET, "native-qc02", 3).await;
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    async fn wait_for_catalog_forced(
+        root: &std::path::Path,
+        network_id: &str,
+        node: &str,
+        seq: u64,
+    ) {
+        for _ in 0..200 {
+            if crate::central_backup::load_catalog(root, network_id)
+                .ok()
+                .flatten()
+                .is_some_and(|catalog| catalog.forced_restore_applied(node, seq).is_some())
+            {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("the applied forced restore was not written to the catalog");
+    }
+
+    #[tokio::test]
+    async fn the_banc_recovery_restores_the_rescue_file_and_demotes_sm01() {
+        const NET: &str = "drosophila_banc_0";
+        let (orchestrator, root, rescue_seq) = recovery_pass(
+            "recover-banc",
+            NET,
+            1,
+            &[("native-sm00", &[], &[0]), ("native-sm01", &[0], &[])],
+            &[(&[0], "native-sm01")],
+            Some((&[0], "native-sm00")),
+            r#"{"drosophila_banc_0":{"0":"native-sm00"}}"#,
+            r#"{"drosophila_banc_0":{"native-sm00":2}}"#,
+        )
+        .await;
+        assert_eq!(rescue_seq, Some(2));
+        let state = orchestrator.state.read().await;
+        let sm00 = load_of(&state, "native-sm00", NET);
+        assert_eq!(sm00.payload_file().map(|file| file.seq), Some(2));
+        assert_eq!(
+            (sm00.layers.clone(), sm00.redundant_layers.clone()),
+            (vec![0], Vec::new())
+        );
+        assert_placement_only(&load_of(&state, "native-sm01", NET), &[0], &[0]);
+        drop(state);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn the_tenant_pin_restores_its_node_from_the_newest_backup() {
+        const NET: &str = "tenant-aarnn";
+        let (orchestrator, root, _) = recovery_pass(
+            "recover-tenant",
+            NET,
+            1,
+            &[
+                ("tenant-aarnn-qc01", &[], &[0]),
+                ("tenant-aarnn-qc02", &[0], &[]),
+            ],
+            &[(&[0], "tenant-aarnn-qc02"), (&[0], "tenant-aarnn-qc02")],
+            None,
+            r#"{"tenant-aarnn":{"0":"tenant-aarnn-qc01"}}"#,
+            "{}",
+        )
+        .await;
+        let state = orchestrator.state.read().await;
+        let qc01 = load_of(&state, "tenant-aarnn-qc01", NET);
+        assert_eq!(
+            qc01.payload_file().map(|file| file.seq),
+            Some(2),
+            "a warm copy promoted to owner restores from the newest backup"
+        );
+        assert_eq!(qc01.redundant_layers, Vec::<u32>::new());
+        assert_placement_only(&load_of(&state, "tenant-aarnn-qc02", NET), &[0], &[0]);
+        drop(state);
         let _ = std::fs::remove_dir_all(root);
     }
 

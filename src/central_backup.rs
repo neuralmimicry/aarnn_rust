@@ -185,6 +185,37 @@ impl BackupCatalog {
         Some((entry, replicas))
     }
 
+    /// Active layers per node for a network without issued loads: each layer
+    /// on its restore point's source node (an entry's layers stay
+    /// together); layers without a restore point go to the node holding most
+    /// layers (ties: smallest id). Empty when no layer has a restore point.
+    pub fn seed_placement(&self, num_layers: u32) -> BTreeMap<String, Vec<u32>> {
+        let mut placement = BTreeMap::<String, Vec<u32>>::new();
+        let mut orphans = Vec::new();
+        for layer in 0..num_layers.max(1) {
+            match self
+                .latest_for_layer(layer)
+                .filter(|entry| !entry.source_node.is_empty())
+            {
+                Some(entry) => placement
+                    .entry(entry.source_node.clone())
+                    .or_default()
+                    .push(layer),
+                None => orphans.push(layer),
+            }
+        }
+        if let Some(home) = placement
+            .iter()
+            .max_by(|left, right| left.1.len().cmp(&right.1.len()).then(right.0.cmp(left.0)))
+            .map(|(node_id, _)| node_id.clone())
+            && let Some(layers) = placement.get_mut(&home)
+        {
+            layers.extend(orphans);
+            layers.sort_unstable();
+        }
+        placement
+    }
+
     /// The entry to hold as a network's whole-network payload after an
     /// orchestrator restart: the restore point of most layers, newest first.
     pub fn primary(&self, num_layers: u32) -> Option<&BackupEntry> {
@@ -2257,6 +2288,29 @@ mod tests {
             (Some(5), LoadReason::ForcedRestore)
         );
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn without_records_each_layer_is_seeded_on_its_restore_points_source() {
+        let mut entries = vec![
+            entry(1, &[0, 1], 1_000),
+            entry(2, &[2], 2_000),
+            entry(3, &[0], 3_000),
+        ];
+        entries[0].source_node = "qc02".to_owned();
+        entries[1].source_node = "qc00".to_owned();
+        entries[2].source_node = "qc03".to_owned();
+        let catalog = catalog(entries);
+        assert_eq!(
+            catalog.seed_placement(4),
+            BTreeMap::from([
+                ("qc00".to_owned(), vec![2, 3]),
+                ("qc02".to_owned(), vec![1]),
+                ("qc03".to_owned(), vec![0]),
+            ]),
+            "layer 3 has no backup: it joins the node with most layers (tie: smallest id)"
+        );
+        assert!(BackupCatalog::new("x").seed_placement(3).is_empty());
     }
 
     #[test]
