@@ -1056,6 +1056,10 @@ struct OrchestratorNetworkSpec {
     desired_shards: Option<usize>,
     #[serde(default)]
     infrastructure_roots: Vec<String>,
+    /// Operator pin of this network's desired AARNN depth (highest
+    /// precedence, see `central_backup::resolve_desired_aarnn_depth`).
+    #[serde(default)]
+    desired_aarnn_depth: Option<u32>,
 }
 
 #[derive(Debug, Clone)]
@@ -1624,6 +1628,130 @@ fn owner_backup_restore_path(network_id: &str) -> Option<String> {
         .map(|path| path.to_string_lossy().into_owned())
 }
 
+/// The depth a startup network file names: a bare configuration's
+/// `aarnn_layer_depth` (the operator's), or a snapshot's (runtime state: the
+/// depth its depth controller ran at), streamed without loading weights.
+/// `None` when the file is gone or unreadable.
+fn configured_file_aarnn_depth(path: &str) -> Option<crate::central_backup::ConfiguredDepth> {
+    use crate::central_backup::ConfiguredDepth;
+    let path = std::path::Path::new(path);
+    // A snapshot's leading `net` object is enough (its weights are not
+    // read); one that does not start with it is decoded as before.
+    if let Some(depth) = crate::central_backup::snapshot_aarnn_depth(path) {
+        return Some(ConfiguredDepth::RuntimeState(depth));
+    }
+    if let Ok(metadata) = crate::runner::decode_snapshot_metadata_from_path(path) {
+        return Some(ConfiguredDepth::RuntimeState(
+            metadata.net.aarnn_layer_depth as u32,
+        ));
+    }
+    let small = std::fs::metadata(path).is_ok_and(|meta| meta.len() <= 64 * 1024 * 1024);
+    small
+        .then(|| std::fs::read(path).ok())
+        .flatten()
+        .and_then(|bytes| serde_json::from_slice::<NetworkConfig>(&bytes).ok())
+        .map(|cfg| ConfiguredDepth::Config(cfg.aarnn_layer_depth as u32))
+}
+
+/// Desired AARNN depth of a startup network (precedence in
+/// `central_backup::resolve_desired_aarnn_depth`), logged with its source
+/// and recorded beside the owner backups so the next start keeps it.
+#[allow(clippy::too_many_arguments)]
+fn startup_desired_aarnn_depth(
+    network_id: &str,
+    spec_pin: Option<u32>,
+    env_pin: Option<u32>,
+    restored_from_backup: bool,
+    configured_paths: &[String],
+    fallback_cfg: &NetworkConfig,
+    fallback_from_snapshot: bool,
+    loaded_depth: u32,
+    neuron_model: &str,
+    learning_rule: &str,
+) -> u32 {
+    let backups = crate::central_backup::OwnerBackupConfig::from_env();
+    let recorded = backups
+        .as_ref()
+        .and_then(|config| crate::central_backup::load_desired(&config.root, network_id));
+    let resolved = crate::central_backup::resolve_desired_aarnn_depth(
+        spec_pin,
+        env_pin,
+        || {
+            // The orchestrator's own configuration came from a snapshot
+            // (`--network`, or `--config` naming one): its depth is a
+            // runtime depth, never recorded.
+            let fallback_depth = fallback_cfg.aarnn_layer_depth as u32;
+            crate::central_backup::configured_startup_depth(
+                configured_paths,
+                configured_file_aarnn_depth,
+                if fallback_from_snapshot {
+                    crate::central_backup::ConfiguredDepth::RuntimeState(fallback_depth)
+                } else {
+                    crate::central_backup::ConfiguredDepth::Config(fallback_depth)
+                },
+            )
+        },
+        recorded
+            .as_ref()
+            .map(|recorded| recorded.desired_aarnn_depth),
+        loaded_depth,
+    );
+    let (depth, source) = (resolved.depth, resolved.source);
+    if restored_from_backup && depth != loaded_depth {
+        nm_err!(
+            "[startup] network {}: desired AARNN depth {} from the {} (the held owner backup ran at depth {})",
+            network_id,
+            depth,
+            source,
+            loaded_depth
+        );
+    } else {
+        nm_err!(
+            "[startup] network {}: desired AARNN depth {} from the {}",
+            network_id,
+            depth,
+            source
+        );
+    }
+    if resolved.alert {
+        nm_err!(
+            "[alert] network {}: the configured AARNN depth is unknown; using the {} {} (pin it with the spec's desired_aarnn_depth or {})",
+            network_id,
+            source,
+            depth,
+            crate::central_backup::DESIRED_DEPTH_ENV
+        );
+    }
+    // Only an operator's depth is recorded: the spec's or a configuration's
+    // (never the environment pin's, nor a runtime depth).
+    if !resolved.record {
+        return depth;
+    }
+    if let Some(config) = backups {
+        let desired = crate::central_backup::NetworkDesired {
+            desired_aarnn_depth: depth,
+            neuron_model: neuron_model.to_owned(),
+            learning_rule: learning_rule.to_owned(),
+            source: source.to_owned(),
+            recorded_at_ms: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |elapsed| elapsed.as_millis() as u64),
+        };
+        let unchanged = recorded.as_ref().is_some_and(|recorded| {
+            recorded.desired_aarnn_depth == desired.desired_aarnn_depth
+                && recorded.neuron_model == desired.neuron_model
+                && recorded.learning_rule == desired.learning_rule
+        });
+        if !unchanged
+            && let Err(error) =
+                crate::central_backup::save_desired(&config.root, network_id, &desired)
+        {
+            nm_err!("[warn] network {}: {}", network_id, error);
+        }
+    }
+    depth
+}
+
 fn build_orchestrator_startup_networks(
     args: &Cli,
     fallback_cfg: &NetworkConfig,
@@ -1660,6 +1788,8 @@ fn build_orchestrator_startup_networks(
     })
     .transpose()?;
 
+    let depth_env_pin =
+        crate::central_backup::desired_depth_env_pin().map_err(|error| anyhow::anyhow!(error))?;
     let mut startup_networks = Vec::new();
     if let Ok(raw_specs) = std::env::var("NM_ORCHESTRATOR_NETWORK_SPECS") {
         let trimmed = raw_specs.trim();
@@ -1672,13 +1802,27 @@ fn build_orchestrator_startup_networks(
                 if network_id.is_empty() {
                     continue;
                 }
+                // The operator's configured files, before an owner backup
+                // takes the network file's place below: a configuration's
+                // depth is the desired depth.
+                let configured_paths = [spec.network_path.as_deref(), spec.config_path.as_deref()]
+                    .into_iter()
+                    .flatten()
+                    .map(str::trim)
+                    .filter(|path| !path.is_empty())
+                    .map(str::to_owned)
+                    .collect::<Vec<_>>();
                 // D7: a restarted orchestrator restores the network from the
                 // central owner backups. The held payload is the backup that
                 // is the restore point of most layers; each node then loads
                 // the restore point of its own layers (plan_load).
-                if let Some(path) = owner_backup_restore_path(&network_id) {
-                    spec.network_path = Some(path);
-                }
+                let restored_from_backup = match owner_backup_restore_path(&network_id) {
+                    Some(path) => {
+                        spec.network_path = Some(path);
+                        true
+                    }
+                    None => false,
+                };
                 if !seen.insert(network_id.clone()) {
                     return Err(anyhow::anyhow!(
                         "Duplicate network_id '{}' in NM_ORCHESTRATOR_NETWORK_SPECS",
@@ -1765,11 +1909,23 @@ fn build_orchestrator_startup_networks(
                     format!("failed to align startup I/O for network '{}'", network_id)
                 })?;
 
+                let desired_aarnn_depth = startup_desired_aarnn_depth(
+                    &network_id,
+                    spec.desired_aarnn_depth,
+                    depth_env_pin,
+                    restored_from_backup,
+                    &configured_paths,
+                    fallback_cfg,
+                    fallback_snapshot_json.is_some(),
+                    cfg.aarnn_layer_depth as u32,
+                    &neuron_model,
+                    &learning_rule,
+                );
                 let cfg_json = serde_json::to_string(&cfg).unwrap_or_default();
                 startup_networks.push(OrchestratorStartupNetwork {
                     network_id,
                     num_layers: (cfg.num_hidden_layers + 1) as u32,
-                    desired_aarnn_depth: cfg.aarnn_layer_depth as u32,
+                    desired_aarnn_depth,
                     config_json: cfg_json,
                     snapshot_json,
                     neuron_model,
@@ -1802,7 +1958,7 @@ fn build_orchestrator_startup_networks(
         startup_networks.push(OrchestratorStartupNetwork {
             network_id,
             num_layers: (cfg.num_hidden_layers + 1) as u32,
-            desired_aarnn_depth: cfg.aarnn_layer_depth as u32,
+            desired_aarnn_depth: depth_env_pin.unwrap_or(cfg.aarnn_layer_depth as u32),
             config_json: fallback_config_json
                 .filter(|_| cfg == *fallback_cfg)
                 .map(ToOwned::to_owned)
@@ -3818,8 +3974,62 @@ fn main() -> anyhow::Result<()> {
                     .map(|v| !(v == "0" || v.eq_ignore_ascii_case("false")))
                     .unwrap_or(true);
                 let distribute_startup_snapshot = distribute_startup_snapshot_setting();
+                // Malformed JSON stops the start; a bad entry is ignored
+                // with an [alert].
+                let mut layer_pins = crate::distributed::LayerPins::from_env()
+                    .map_err(|error| anyhow::anyhow!(error))?;
+                let force_restores = crate::central_backup::ForceRestores::from_env()
+                    .map_err(|error| anyhow::anyhow!(error))?;
                 rt.block_on(async move {
-                    {
+                    // Imports of forced restores are digested (and copied
+                    // when they are not on the store's filesystem) before the
+                    // cluster lock is taken: a multi-GB file read under it
+                    // stalled every heartbeat (12 Dec 2026).
+                    let startup_ids = startup_networks
+                        .iter()
+                        .map(|startup| startup.network_id.clone())
+                        .collect::<std::collections::BTreeSet<_>>();
+                    let store_view = {
+                        let state = node.state.read().await;
+                        state
+                            .owner_backups
+                            .as_ref()
+                            .map(|store| (store.config.root.clone(), store.catalogs.clone()))
+                    };
+                    let prepared = match store_view {
+                        Some((root, catalogs)) => {
+                            let known = startup_ids.clone();
+                            Some(
+                                tokio::task::spawn_blocking(move || {
+                                    crate::central_backup::prepare_force_restores(
+                                        &root,
+                                        &catalogs,
+                                        &known,
+                                        force_restores,
+                                    )
+                                })
+                                .await
+                                .unwrap_or_else(|error| {
+                                    nm_err!(
+                                        "[alert] {}: not prepared ({}); ignored",
+                                        crate::central_backup::FORCE_RESTORE_ENV,
+                                        error
+                                    );
+                                    Default::default()
+                                }),
+                            )
+                        }
+                        None => {
+                            if !force_restores.networks.is_empty() {
+                                nm_err!(
+                                    "[alert] {} needs the owner backups (NM_OWNER_BACKUP_DIR); ignored",
+                                    crate::central_backup::FORCE_RESTORE_ENV
+                                );
+                            }
+                            None
+                        }
+                    };
+                    let catalog_writes = {
                         let mut state = node.state.write().await;
                         state.network_registry.clear();
                         state.network_snapshots.clear();
@@ -3886,9 +4096,57 @@ fn main() -> anyhow::Result<()> {
                                 }
                             }
                         }
-                    }
+                        // Pins and forced restores name networks this
+                        // orchestrator runs: its startup networks, and those
+                        // it holds backups of (registered when a worker
+                        // reports them). Bad entries are ignored with an
+                        // [alert]; they never stop the orchestrator.
+                        let configured = state
+                            .network_registry
+                            .iter()
+                            .map(|(network_id, status)| (network_id.clone(), status.num_layers))
+                            .collect::<std::collections::BTreeMap<_, _>>();
+                        let backed_up = state
+                            .owner_backups
+                            .as_ref()
+                            .map(|store| {
+                                store
+                                    .catalogs
+                                    .keys()
+                                    .cloned()
+                                    .collect::<std::collections::BTreeSet<_>>()
+                            })
+                            .unwrap_or_default();
+                        layer_pins.validate(&configured, &backed_up);
+                        let catalog_writes = match (state.owner_backups.as_mut(), prepared) {
+                            (Some(store), Some(prepared)) => store.install_force_restores(
+                                prepared,
+                                std::time::SystemTime::now()
+                                    .duration_since(std::time::UNIX_EPOCH)
+                                    .map_or(0, |elapsed| elapsed.as_millis() as u64),
+                            ),
+                            _ => Vec::new(),
+                        };
+                        if !layer_pins.networks.is_empty() {
+                            nm_err!("[startup] layer pins: {:?}", layer_pins.networks);
+                        }
+                        state.layer_pins = layer_pins;
+                        state.release_startup_placement_hold(
+                            crate::distributed::placement_settle_window(),
+                        );
+                        catalog_writes
+                    };
+                    let _ = tokio::task::spawn_blocking(move || {
+                        for write in catalog_writes {
+                            if let Err(error) = write.write() {
+                                nm_err!("[alert] Owner backups: {}", error);
+                            }
+                        }
+                    })
+                    .await;
                     node.rebalance_networks().await;
-                });
+                    anyhow::Ok(())
+                })?;
             }
         }
     }
@@ -4861,6 +5119,9 @@ async fn start_distributed(args: &Cli) -> anyhow::Result<crate::distributed::Dis
         .map_err(|error| anyhow::anyhow!(error))?;
     let node = DistributedNode::new(node_id.clone(), args.orchestrator);
     if args.orchestrator {
+        // No placement until the startup networks are registered (after
+        // this returns): joins are accepted from the moment gRPC is up.
+        node.hold_placement_for_startup().await;
         if let Some(address) = args.orchestrator_addr.as_deref() {
             node.state.write().await._orchestrator_addr = Some(address.to_string());
         }
