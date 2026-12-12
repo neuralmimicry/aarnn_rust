@@ -339,8 +339,11 @@ def reference_world(kind, proto_name, proto_ref, controller_args=None):
     rotation='1 0 0 1.570796' if robot_kind in {'celegans','drosophila'} else '0 0 1 0'
     physics = 'basicTimeStep 8' if robot_kind == 'drosophila' else 'basicTimeStep 32'
     if robot_kind == 'zebrafish':
+        # coulombFriction is an MFFloat: one value (symmetric friction) needs
+        # no brackets, three would. The unbracketed "0.05 0.05 0.05" this
+        # replaced was a syntax error, so the world never loaded.
         physics += ''' gravity 9.81 contactProperties [ ContactProperties {
-          material1 "water_body" coulombFriction 0.05 0.05 0.05 bounce 0.1 bounceVelocity 0.02
+          material1 "water_body" coulombFriction 0.05 bounce 0.1 bounceVelocity 0.02
         } ]'''
     # The named Fluid and ImmersionProperties supply buoyancy and drag; reducing
     # gravity as well would count buoyancy twice. No CFD is claimed.
