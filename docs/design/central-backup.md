@@ -476,3 +476,16 @@ lost a layer's live state, and lowered the desired AARNN depth. The fixes:
   With backups on, a network the orchestrator holds no payload of and has no
   backup for is not placed, and an empty held payload is never sent as a
   restore (`LoadPlan::Unavailable`).
+- **Operator layer pins.** `NM_ORCHESTRATOR_LAYER_PINS` is JSON
+  `{"<network>": {"<layer>": "<node>"}}`, for example
+  `{"neuralmimicry-shared-snn":{"0":"native-qc02","1":"native-qc00","2":"native-qc00"}}`.
+  A pinned layer is actively owned by its node whenever that node is
+  connected, overriding the records, the catalog seeding and the planner; the
+  previous owner keeps it as a warm copy and every other node hosting the
+  network keeps its warm copies. A single-node network goes to the connected
+  node pinned for most of its layers. Pinned nodes are waited for in the
+  settle window; a missing one gets an `[alert]` and its layers are placed
+  normally until it joins. Startup fails on malformed JSON, a layer key that
+  is not a whole number, an empty node, a network the orchestrator neither
+  runs nor holds backups of, or a layer beyond the network's layers: give
+  each orchestrator only the pins of its own networks.

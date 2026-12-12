@@ -7302,6 +7302,181 @@ struct SpikeTransportStats {
     burst_fail_streak: u32,
 }
 
+/// Operator pins of execution layers to nodes, per network
+/// (`NM_ORCHESTRATOR_LAYER_PINS`, JSON `{"network": {"layer": "node"}}`).
+///
+/// A pinned layer is actively owned by its node whenever that node is
+/// connected: this overrides the recorded placement, the catalog seeding and
+/// the planner. The previous owner keeps the layer as a warm copy (a
+/// placement-only change), and every other node hosting the network keeps
+/// its warm copies. A missing pinned node is waited for in the startup
+/// settle window, then the layer is placed normally with an `[alert]`.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct LayerPins {
+    pub networks: BTreeMap<String, BTreeMap<u32, String>>,
+}
+
+pub const LAYER_PINS_ENV: &str = "NM_ORCHESTRATOR_LAYER_PINS";
+
+impl LayerPins {
+    /// Parse the JSON form; layer keys must be whole numbers and nodes
+    /// non-empty.
+    pub fn parse(json: &str) -> Result<Self, String> {
+        let raw: BTreeMap<String, BTreeMap<String, String>> =
+            serde_json::from_str(json).map_err(|error| {
+                format!("{LAYER_PINS_ENV} is not {{\"network\": {{\"layer\": \"node\"}}}}: {error}")
+            })?;
+        let mut networks = BTreeMap::new();
+        for (network_id, layers) in raw {
+            let network_id = network_id.trim().to_owned();
+            if network_id.is_empty() {
+                return Err(format!("{LAYER_PINS_ENV}: empty network id"));
+            }
+            let mut pins = BTreeMap::new();
+            for (layer, node_id) in layers {
+                let index = layer.trim().parse::<u32>().map_err(|_| {
+                    format!("{LAYER_PINS_ENV}: network {network_id}: layer {layer:?} is not a layer index")
+                })?;
+                let node_id = node_id.trim().to_owned();
+                if node_id.is_empty() {
+                    return Err(format!(
+                        "{LAYER_PINS_ENV}: network {network_id}: layer {index} names no node"
+                    ));
+                }
+                pins.insert(index, node_id);
+            }
+            networks.insert(network_id, pins);
+        }
+        Ok(Self { networks })
+    }
+
+    /// `NM_ORCHESTRATOR_LAYER_PINS` (empty when unset).
+    pub fn from_env() -> Result<Self, String> {
+        match std::env::var(LAYER_PINS_ENV) {
+            Ok(json) if !json.trim().is_empty() => Self::parse(&json),
+            _ => Ok(Self::default()),
+        }
+    }
+
+    /// Every pinned network must be one this orchestrator knows, with its
+    /// number of execution layers, and every pinned layer must exist.
+    pub fn validate(&self, known: &BTreeMap<String, u32>) -> Result<(), String> {
+        for (network_id, pins) in &self.networks {
+            let Some(layers) = known.get(network_id) else {
+                return Err(format!(
+                    "{LAYER_PINS_ENV}: unknown network {network_id} (known: {:?})",
+                    known.keys().collect::<Vec<_>>()
+                ));
+            };
+            if let Some(layer) = pins.keys().find(|layer| **layer >= (*layers).max(1)) {
+                return Err(format!(
+                    "{LAYER_PINS_ENV}: network {network_id} has {layers} execution layers; layer {layer} does not exist"
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    pub fn for_network(&self, network_id: &str) -> Option<&BTreeMap<u32, String>> {
+        self.networks
+            .get(network_id)
+            .filter(|pins| !pins.is_empty())
+    }
+}
+
+/// Apply a network's layer pins to a sharded assignment: each pinned layer
+/// whose node is `connected` becomes that node's active layer, its previous
+/// owner keeps it as a warm copy, and every layer keeps a warm copy on
+/// another node. Returns the pins whose node is not connected.
+fn apply_layer_pins(
+    assignments: &mut Vec<(String, Vec<u32>, Vec<u32>)>,
+    pins: &BTreeMap<u32, String>,
+    connected: impl Fn(&str) -> bool,
+    total_layers: u32,
+) -> Vec<(u32, String)> {
+    let mut missing = Vec::new();
+    for (&layer, pinned) in pins {
+        if layer >= total_layers {
+            continue;
+        }
+        if !connected(pinned) {
+            missing.push((layer, pinned.clone()));
+            continue;
+        }
+        let mut present = false;
+        for (node_id, active, backup) in assignments.iter_mut() {
+            if node_id == pinned {
+                present = true;
+                if !active.contains(&layer) {
+                    active.push(layer);
+                }
+                backup.retain(|held| *held != layer);
+            } else if let Some(index) = active.iter().position(|owned| *owned == layer) {
+                active.remove(index);
+                if !backup.contains(&layer) {
+                    backup.push(layer);
+                }
+            }
+        }
+        if !present {
+            assignments.push((pinned.clone(), vec![layer], Vec::new()));
+        }
+    }
+    if pins.keys().any(|layer| *layer < total_layers) && assignments.len() > 1 {
+        // A layer whose warm copy was on its new owner gets one elsewhere.
+        for layer in 0..total_layers {
+            let Some(owner) = assignments
+                .iter()
+                .find(|(_, active, _)| active.contains(&layer))
+                .map(|(node_id, _, _)| node_id.clone())
+            else {
+                continue;
+            };
+            if assignments
+                .iter()
+                .any(|(node_id, _, backup)| *node_id != owner && backup.contains(&layer))
+            {
+                continue;
+            }
+            if let Some((_, _, backup)) = assignments
+                .iter_mut()
+                .filter(|(node_id, _, _)| *node_id != owner)
+                .min_by(|left, right| left.2.len().cmp(&right.2.len()).then(left.0.cmp(&right.0)))
+            {
+                backup.push(layer);
+            }
+        }
+    }
+    for (_, active, backup) in assignments.iter_mut() {
+        active.sort_unstable();
+        active.dedup();
+        backup.sort_unstable();
+        backup.dedup();
+    }
+    assignments.retain(|(_, active, backup)| !active.is_empty() || !backup.is_empty());
+    assignments.sort_by(|left, right| left.0.cmp(&right.0));
+    missing
+}
+
+/// The node a single-node network is pinned to: the connected node pinned
+/// for most of its layers (ties: the lowest layer's).
+fn pinned_single_node(
+    pins: &BTreeMap<u32, String>,
+    connected: impl Fn(&str) -> bool,
+) -> Option<String> {
+    let mut counts = BTreeMap::<&str, (usize, u32)>::new();
+    for (layer, node_id) in pins {
+        if connected(node_id) {
+            let entry = counts.entry(node_id.as_str()).or_insert((0, *layer));
+            entry.0 += 1;
+        }
+    }
+    counts
+        .into_iter()
+        .max_by(|left, right| left.1.0.cmp(&right.1.0).then(right.1.1.cmp(&left.1.1)))
+        .map(|(node_id, _)| node_id.to_owned())
+}
+
 /// When the orchestrator may run placement passes.
 ///
 /// 12 Dec 2026: the first D7 orchestrator start accepted joins while it was
@@ -7374,6 +7549,11 @@ pub struct NodeState {
     /// Orchestrator: when placement passes may run (startup gate and settle
     /// window).
     pub placement_hold: PlacementHold,
+    /// Orchestrator: operator pins of layers to nodes
+    /// (`NM_ORCHESTRATOR_LAYER_PINS`).
+    pub layer_pins: LayerPins,
+    /// Pins whose node is missing, already alerted (one alert per change).
+    layer_pin_alerts: BTreeSet<(String, u32, String)>,
     pub peer_last_seen: HashMap<String, std::time::Instant>,
     pub clients: HashMap<
         String,
@@ -7500,6 +7680,11 @@ impl NodeState {
                         }
                     }
                 }
+            }
+        }
+        for (network_id, pins) in &self.layer_pins.networks {
+            if self.network_registry.contains_key(network_id) {
+                nodes.extend(pins.values().cloned());
             }
         }
         nodes.retain(|node_id| !node_id.is_empty());
@@ -7993,6 +8178,8 @@ impl DistributedNode {
                 network_copies_refreshed_from_backups: HashSet::new(),
                 owner_backups: None,
                 placement_hold: PlacementHold::default(),
+                layer_pins: LayerPins::default(),
+                layer_pin_alerts: BTreeSet::new(),
                 peer_last_seen: HashMap::new(),
                 clients: HashMap::new(),
                 _orchestrator_addr: None,
@@ -12634,6 +12821,8 @@ impl DistributedNode {
             .collect();
 
         let mut all_pending = Vec::new();
+        let layer_pins = state.layer_pins.clone();
+        let mut missing_pins = BTreeSet::<(String, u32, String)>::new();
         // The registry is mutably rebuilt below.  Take a consistent snapshot of
         // the latest worker observations first so count hydration does not
         // borrow the state through two incompatible paths.
@@ -12932,7 +13121,12 @@ impl DistributedNode {
             net_status.distribution.clear();
 
             if !shard_across_nodes {
-                let node_id = if ipc_node_ids.contains(&ipc_owner_id)
+                let pinned = layer_pins.for_network(net_id).and_then(|pins| {
+                    pinned_single_node(pins, |node_id| node_capacity_map.contains_key(node_id))
+                });
+                let node_id = if let Some(pinned) = pinned {
+                    pinned
+                } else if ipc_node_ids.contains(&ipc_owner_id)
                     && node_capacity_map.contains_key(&ipc_owner_id)
                 {
                     ipc_owner_id.clone()
@@ -13045,6 +13239,20 @@ impl DistributedNode {
                     all_pending.push((node_id_clone, stop_cmd.into()));
                 }
             } else {
+                // A connected pinned node is always a target.
+                for pinned in layer_pins
+                    .for_network(net_id)
+                    .into_iter()
+                    .flat_map(|pins| pins.values())
+                {
+                    if !target_node_capacities
+                        .iter()
+                        .any(|(node_id, _)| node_id == pinned)
+                        && let Some(capacity) = node_capacity_map.get(pinned)
+                    {
+                        target_node_capacities.push((pinned.clone(), *capacity));
+                    }
+                }
                 let eligible_nodes = target_node_capacities
                     .iter()
                     .map(|(node_id, _)| node_id.clone())
@@ -13103,6 +13311,16 @@ impl DistributedNode {
                     &target_node_capacities,
                     total_layers,
                 );
+                if let Some(pins) = layer_pins.for_network(net_id) {
+                    for (layer, node_id) in apply_layer_pins(
+                        &mut node_assignments,
+                        pins,
+                        |node_id| node_capacity_map.contains_key(node_id),
+                        total_layers,
+                    ) {
+                        missing_pins.insert((net_id.clone(), layer, node_id));
+                    }
+                }
 
                 for (node_id, layers, redundant) in node_assignments {
                     let hosted_layers = hosted_layers_for_assignment(&layers, &redundant);
@@ -13310,6 +13528,17 @@ impl DistributedNode {
                 }
             });
         }
+
+        for (network_id, layer, node_id) in missing_pins.difference(&state.layer_pin_alerts) {
+            nm_err!(
+                "[alert] Network {}: layer {} is pinned to {}, which is not connected; it is placed normally until {} joins",
+                network_id,
+                layer,
+                node_id,
+                node_id
+            );
+        }
+        state.layer_pin_alerts = missing_pins;
 
         // Remember when this pass gave a network a new primary, so the next
         // passes let it load before treating it as stale.
@@ -25182,6 +25411,120 @@ mod central_backup_tests {
         assert!(state.network_registry.contains_key("reported"));
         assert!(queued_nodes(&state, "reported").is_empty());
         assert!(state.network_registry["reported"].distribution.is_empty());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn layer_pins_parse_and_fail_loudly() {
+        let pins = LayerPins::parse(
+            r#"{"shared":{"0":"native-qc02","1":"native-qc00","2":"native-qc00"},"banc":{"0":"native-sm00"}}"#,
+        )
+        .expect("valid pins");
+        assert_eq!(pins.networks["shared"][&2], "native-qc00");
+        let known = BTreeMap::from([("shared".to_owned(), 3), ("banc".to_owned(), 1)]);
+        pins.validate(&known).expect("known networks and layers");
+        assert!(
+            pins.validate(&BTreeMap::from([("shared".to_owned(), 3)]))
+                .is_err(),
+            "unknown network"
+        );
+        assert!(
+            pins.validate(&BTreeMap::from([
+                ("shared".to_owned(), 2),
+                ("banc".to_owned(), 1)
+            ]))
+            .is_err(),
+            "layer 2 of a two-layer network"
+        );
+        assert!(LayerPins::parse(r#"{"shared":{"zero":"qc02"}}"#).is_err());
+        assert!(LayerPins::parse(r#"{"shared":{"0":" "}}"#).is_err());
+        assert!(LayerPins::parse(r#"{"shared":["qc02"]}"#).is_err());
+    }
+
+    #[test]
+    fn pinned_layers_move_to_their_node_and_the_old_owner_keeps_a_warm_copy() {
+        let mut assignments = vec![
+            ("qc00".to_owned(), vec![1], vec![0, 2]),
+            ("qc02".to_owned(), vec![0, 2], vec![1]),
+            ("qc03".to_owned(), vec![], vec![0]),
+        ];
+        let pins = BTreeMap::from([
+            (0, "qc02".to_owned()),
+            (1, "qc00".to_owned()),
+            (2, "qc00".to_owned()),
+            (5, "qc09".to_owned()),
+        ]);
+        let missing = apply_layer_pins(&mut assignments, &pins, |_| true, 3);
+        assert!(missing.is_empty(), "layer 5 does not exist: ignored");
+        assert_eq!(
+            assignments,
+            vec![
+                ("qc00".to_owned(), vec![1, 2], vec![0]),
+                ("qc02".to_owned(), vec![0], vec![1, 2]),
+                ("qc03".to_owned(), vec![], vec![0]),
+            ]
+        );
+        // A pinned node that is not connected is reported, nothing moves.
+        let before = assignments.clone();
+        let missing = apply_layer_pins(
+            &mut assignments,
+            &BTreeMap::from([(1, "qc07".to_owned())]),
+            |node_id| node_id != "qc07",
+            3,
+        );
+        assert_eq!(missing, vec![(1, "qc07".to_owned())]);
+        assert_eq!(assignments, before);
+        assert_eq!(
+            pinned_single_node(
+                &BTreeMap::from([
+                    (0, "a".to_owned()),
+                    (1, "b".to_owned()),
+                    (2, "b".to_owned())
+                ]),
+                |_| true
+            ),
+            Some("b".to_owned())
+        );
+    }
+
+    #[tokio::test]
+    async fn pinned_nodes_are_waited_for_and_then_own_their_layers() {
+        let root = temp_root("pins");
+        let orchestrator = orchestrator_with_backups(&root).await;
+        let (_, payload) = fresh_single_neuron_snapshot(1, NeuronModel::Aarnn, Learning::Aarnn)
+            .expect("fresh snapshot");
+        register_network(
+            &orchestrator,
+            "net",
+            &payload,
+            1,
+            &["qc02", "qc03"],
+            &[("qc02", &[0], &[]), ("qc03", &[], &[0])],
+        )
+        .await;
+        {
+            let mut state = orchestrator.state.write().await;
+            state.layer_pins = LayerPins::parse(r#"{"net":{"0":"qc04"}}"#).expect("valid pins");
+            state.release_startup_placement_hold(Duration::from_secs(60));
+            assert!(state.placement_settle_nodes().contains("qc04"));
+        }
+        orchestrator.rebalance_networks().await;
+        assert!(queued_nodes(&*orchestrator.state.read().await, "net").is_empty());
+        register_network(
+            &orchestrator,
+            "net",
+            &payload,
+            1,
+            &["qc02", "qc03", "qc04"],
+            &[("qc02", &[0], &[]), ("qc03", &[], &[0])],
+        )
+        .await;
+        orchestrator.rebalance_networks().await;
+        let state = orchestrator.state.read().await;
+        let distribution = &state.network_registry["net"].distribution;
+        assert!(distribution["qc04"].layers.contains(&0));
+        assert!(!distribution["qc02"].layers.contains(&0));
+        assert!(distribution["qc02"].backup_layers.contains(&0));
         let _ = std::fs::remove_dir_all(root);
     }
 

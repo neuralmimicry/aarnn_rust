@@ -3944,6 +3944,8 @@ fn main() -> anyhow::Result<()> {
                     .map(|v| !(v == "0" || v.eq_ignore_ascii_case("false")))
                     .unwrap_or(true);
                 let distribute_startup_snapshot = distribute_startup_snapshot_setting();
+                let layer_pins = crate::distributed::LayerPins::from_env()
+                    .map_err(|error| anyhow::anyhow!(error))?;
                 rt.block_on(async move {
                     {
                         let mut state = node.state.write().await;
@@ -4012,12 +4014,38 @@ fn main() -> anyhow::Result<()> {
                                 }
                             }
                         }
+                        // Pins name networks this orchestrator runs: its
+                        // startup networks and those it holds backups of.
+                        let mut known = state
+                            .network_registry
+                            .iter()
+                            .map(|(network_id, status)| (network_id.clone(), status.num_layers))
+                            .collect::<std::collections::BTreeMap<_, _>>();
+                        if let Some(store) = state.owner_backups.as_ref() {
+                            for (network_id, catalog) in &store.catalogs {
+                                let layers = catalog
+                                    .entries
+                                    .iter()
+                                    .flat_map(|entry| entry.layers.iter().copied())
+                                    .max()
+                                    .map_or(1, |layer| layer + 1);
+                                known.entry(network_id.clone()).or_insert(layers);
+                            }
+                        }
+                        layer_pins
+                            .validate(&known)
+                            .map_err(|error| anyhow::anyhow!(error))?;
+                        if !layer_pins.networks.is_empty() {
+                            nm_err!("[startup] layer pins: {:?}", layer_pins.networks);
+                        }
+                        state.layer_pins = layer_pins;
                         state.release_startup_placement_hold(
                             crate::distributed::placement_settle_window(),
                         );
                     }
                     node.rebalance_networks().await;
-                });
+                    anyhow::Ok(())
+                })?;
             }
         }
     }
