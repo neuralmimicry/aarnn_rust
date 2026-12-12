@@ -458,24 +458,39 @@ lost a layer's live state, and lowered the desired AARNN depth. The fixes:
 - **Desired depth never ratchets.** A held owner backup carries the depth
   the worker's automatic depth controller was running at (1, or 0), not the
   configured one. The desired depth of a startup network is, first match
-  wins: the spec's `desired_aarnn_depth`; `NM_ORCHESTRATOR_DESIRED_AARNN_DEPTH`
-  (a whole number, every network); without a backup in its place the
-  configured file's depth (pre-D7); with a backup held, the depth recorded at
-  an earlier start (`<network>/desired.json` beside the catalog), else the
-  configured file's depth (`network_path`, else `config_path`, read before the
-  backup takes its place). Only if none is known is the backup's runtime depth
-  used, with an `[alert]`. The resolved depth, model and rule are written to
-  `desired.json`. A network a worker reports before it is registered takes the
-  pin or the recorded settings, never depth 0.
+  wins:
+  1. the spec's `desired_aarnn_depth` (recorded);
+  2. `NM_ORCHESTRATOR_DESIRED_AARNN_DEPTH` (a whole number, every network;
+     never recorded, so removing it falls back to the operator's own depth);
+  3. the configured file's depth (`network_path`, else `config_path`, read
+     before a backup takes its place) when it is readable and a network
+     configuration (recorded);
+  4. the depth recorded at an earlier start (`<network>/desired.json` beside
+     the catalog), when the configured file is gone, unreadable, or a snapshot
+     (a backup's or an autosave's runtime state);
+  5. a configured snapshot's runtime depth (`[alert]`, not recorded);
+  6. the loaded payload's runtime depth (`[alert]`, not recorded).
+
+  Only a spec's or a configuration's depth is written to `desired.json`
+  (with the model and rule). A network a worker reports before it is
+  registered takes the variable or the recorded settings, never depth 0.
 - **Startup gate and settle window.** No placement pass runs, and no
   reported network is auto-registered, until the startup networks are
   registered (joins are accepted meanwhile). Then placement waits until every
   node named by the load records, by the restore points' `source_node`s, or
   by a layer pin has joined, or `NM_ORCHESTRATOR_PLACEMENT_SETTLE_SECS`
   (default 120, 0 = off) has passed (`[alert]` listing the missing nodes).
-  With backups on, a network the orchestrator holds no payload of and has no
-  backup for is not placed, and an empty held payload is never sent as a
-  restore (`LoadPlan::Unavailable`).
+  This includes networks known only from their owner backups. With backups
+  on, a network the orchestrator holds no payload of and has no backup for is
+  not placed (one `[alert]` per network while it stays so), and an empty held
+  payload is never sent as a restore (`LoadPlan::Unavailable`, one `[alert]`
+  per network and node until its plan changes).
+- **Networks known only from their backups.** A network with an owner backup
+  catalog that is not in the startup spec (for example `drosophila_banc_0`,
+  auto-registered when sm00's worker joins) counts as known: its pins and
+  forced restores are accepted at startup, it is registered with at least
+  the layers its catalog holds, it resumes its recorded placement (or its
+  restore points' sources), and it is placed from its backups.
 - **Operator layer pins.** `NM_ORCHESTRATOR_LAYER_PINS` is JSON
   `{"<network>": {"<layer>": "<node>"}}`, for example
   `{"neuralmimicry-shared-snn":{"0":"native-qc02","1":"native-qc00","2":"native-qc00"}}`.
@@ -485,23 +500,40 @@ lost a layer's live state, and lowered the desired AARNN depth. The fixes:
   network keeps its warm copies. A single-node network goes to the connected
   node pinned for most of its layers. Pinned nodes are waited for in the
   settle window; a missing one gets an `[alert]` and its layers are placed
-  normally until it joins. Startup fails on malformed JSON, a layer key that
-  is not a whole number, an empty node, a network the orchestrator neither
-  runs nor holds backups of, or a layer beyond the network's layers: give
-  each orchestrator only the pins of its own networks.
+  normally until it joins. Only malformed JSON fails startup. An entry whose
+  layer key is not a whole number or whose node is not a non-empty string, a
+  network the orchestrator neither runs nor holds backups of, and a layer
+  beyond the network's layers are each logged as an `[alert]` and ignored
+  (a network known only from its backups has its layers checked when it
+  registers). Give each orchestrator only the pins of its own networks.
 - **One-shot forced restore.** `NM_OWNER_BACKUP_FORCE_RESTORE` is JSON
-  `{"<network>": {"<node>": <catalog seq>}}`, for example
-  `{"neuralmimicry-shared-snn":{"native-qc02":5}}`. At the node's first
-  placement after the start it loads exactly that backup with its planned
-  layers, replacing its live state (it wins over keeping or adopting live
-  state). The entry must hold every planned active layer of the node, else
-  the directive is refused with an `[alert]` and the node is handled
-  normally. An applied directive is recorded in the catalog
-  (`forced_restores`) and skipped on every later start, even if the variable
-  is still set. Startup fails on malformed JSON, an unknown network, or a
-  backup the catalog does not hold (unless already applied). To restore a
-  preserved file, register it first (`--register-owner-backup`, a new entry
-  with its layers and source node) and force that seq.
+  `{"<network>": {"<node>": <catalog seq or import>}}`, for example
+  `{"neuralmimicry-shared-snn":{"native-qc02":5}}`. The node loads exactly
+  that backup with its planned layers, replacing its live state (it wins
+  over keeping or adopting live state). The entry must hold every planned
+  active layer of the node; otherwise the node is handled normally, with one
+  `[alert]` per placement, and the directive stays pending. The directive
+  stays pending until the worker reports the forced load's fingerprint; if
+  the placement changes before then, the load is planned again from the same
+  entry. Only then is it recorded in the catalog (`forced_restores`, keyed by
+  node and seq, or node and SHA-256 for an import) and skipped on every later
+  start, even if the variable is still set. Only malformed JSON fails
+  startup; an entry that is neither a seq nor an import, an unknown network,
+  or a backup the catalog does not hold is logged as an `[alert]` and
+  ignored.
+
+  An import registers a preserved snapshot first:
+  `{"import":"<path relative to NM_OWNER_BACKUP_DIR>","layers":[0],"source_node":"native-qc02","sha256":"<hex, optional but checked>"}`.
+  At startup, after the store opens and before any placement pass, each
+  import goes through the same path as `--register-owner-backup` (copied
+  into the network's directory, digested, a new catalog entry that is the
+  restore point of the given layers only), under the startup state lock
+  (joins wait during the copy). It is idempotent by SHA-256: the newest
+  existing entry with that digest is reused, and a given digest that was
+  already applied or registered skips reading the file. A missing file or a
+  digest mismatch is an `[alert]`; that directive is skipped. The file is
+  copied, never moved (the log says it can be removed), and the entry is
+  never pruned while its forced restore is pending.
 - **Placement-only changes send no payload.** A node that runs its issued
   load and keeps live layers (an owner gaining, losing or demoting layers),
   or a warm copy that stays warm, is sent an empty payload: every worker
@@ -523,21 +555,38 @@ lost a layer's live state, and lowered the desired AARNN depth. The fixes:
   another eligible node instead of a replan (a moved owner restores from its
   last backup). `NM_PLACEMENT_REPLAN_ON_GROWTH=1` restores the old replan.
   Nodes are taken in sorted order, so the planner's home node and every tie
-  are deterministic.
+  are deterministic. Owners are never spread onto late joiners
+  automatically: when a kept placement's active layers sit on fewer nodes
+  than the eligible nodes (connected pinned nodes included) could carry, one
+  `[alert]` per network names `NM_PLACEMENT_REPLAN_ON_GROWTH=1` as the
+  opt-in.
 - **Adopting live state.** A node without a load record that the catalog
   names as the source of the restore points of all its planned active
   layers, that reports a non-zero load fingerprint and hosts those layers,
   keeps what it runs: its record is built from the reported fingerprint and
-  it gets a placement-only load that corrects its layers and depth. A forced
-  restore wins over adoption.
+  it gets a placement-only load that corrects its layers and depth. It must
+  report hosting every planned active layer (an empty report is unknown and
+  never adopted). A forced restore wins over adoption.
 - **Backup provenance.** Each record lists its `authoritative` layers: those
   restored from their restore point (or from the held payload when they had
   none), forced by an operator, adopted, or kept through placement-only
-  changes (a gained layer only if its replica came from its restore point).
-  A warm copy refresh is never authoritative. Only these layers are backed up
-  from an owner; others get one `[alert]`. Records written before this
-  change are trusted for their active layers if they carried a payload, not
-  if they were an empty held payload.
+  changes. A layer a running node gains placement-only because it is now the
+  layer's planned active owner and still holds a warm copy continues from
+  that copy: it is authoritative from when the change applies (backups wait
+  until the node reports it), with one `[alert]` naming the restore point it
+  diverges from (seq, source node, step) and the backup the copy was last
+  loaded from. A gained layer the node did not hold warm is authoritative
+  only if its replica came from the layer's restore point. Never
+  authoritative: a warm copy refresh, a copy an empty held payload made (a
+  legacy record), and a layer run only from a replica while another node is
+  its planned owner. A pure warm copy made the owner has no live layer to
+  continue and is restored from the restore point; churn before settle
+  cannot promote anything because no pass runs before settle. Only
+  authoritative layers are backed up from an owner; others get one
+  `[alert]`. Records written before this change are trusted for their
+  active layers if they carried a payload, not if they were an empty held
+  payload. Catalog writes are serialised per network by a generation
+  counter, so an older catalog never replaces a newer one.
 - **Bounded payload fan-out.** The orchestrator streams at most
   `NM_LOAD_PAYLOAD_FETCH_CONCURRENCY` (default 2) load payloads at once.
   A load with an active layer (or a whole-network load) takes a free slot
@@ -552,8 +601,8 @@ lost a layer's live state, and lowered the desired AARNN depth. The fixes:
   (default 60, never below 20) without a heartbeat. Before, the limit was
   20 s, while a heartbeat RPC times out after 8 s and a multi-GB fetch can
   delay several in a row. A node whose payload stream took a data frame
-  within that window is not evicted (keepalives of a queued fetch do not
-  count). Peer maps and backup freshness keep the 20 s limit. An evicted
+  within that window is not evicted (opening a stream and the keepalives of
+  a queued fetch do not count; only frames with payload bytes do). Peer maps and backup freshness keep the 20 s limit. An evicted
   node's load records are kept for `NM_ORCHESTRATOR_EVICTED_RECORD_GRACE_SECS`
   (default 600, 0 = off). A node back within the grace that still runs its
   load gets a placement-only change and keeps its live state instead of a
