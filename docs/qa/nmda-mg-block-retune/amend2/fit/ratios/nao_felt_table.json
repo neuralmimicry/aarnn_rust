@@ -1,0 +1,61 @@
+{
+  "form": "felt",
+  "legacy_ratio": 0.25,
+  "runs": [
+    "F_nao/nao0_legacy_s99.json",
+    "F_nao/naowb_legacy_s99.json",
+    "F_nao/naopb_legacy_s99.json"
+  ],
+  "types": {
+    "Interneuron": {
+      "ampa_charge": 5.17462441230171,
+      "deposits": 45772.91195150334,
+      "g_legacy_per_deposit": 0.25701087204299267,
+      "legacy_nmda_charge": 19.272230112606625,
+      "mg_nmda_charge": 34.630069613552585,
+      "ratio": 0.11965194893494799,
+      "upstroke_fired_fraction": 0.7397660818713451,
+      "upstroke_fraction": 0.016888888888888887
+    },
+    "Motor": {
+      "ampa_charge": 5.443687077425746,
+      "deposits": 24319.4417329769,
+      "g_legacy_per_deposit": 0.36559469892506274,
+      "legacy_nmda_charge": 27.323346242260765,
+      "mg_nmda_charge": 47.801580262285796,
+      "ratio": 0.12913566704880078,
+      "upstroke_fired_fraction": 0.6654275092936803,
+      "upstroke_fraction": 0.0040757575757575755
+    },
+    "Neuromodulatory": {
+      "ampa_charge": 5.216066877761444,
+      "deposits": 22333.82792732453,
+      "g_legacy_per_deposit": 0.33325122195793644,
+      "legacy_nmda_charge": 25.062210148991536,
+      "mg_nmda_charge": 36.5397337885609,
+      "ratio": 0.15839575334319922,
+      "upstroke_fired_fraction": 0.7061611374407583,
+      "upstroke_fraction": 0.011105263157894736
+    },
+    "Pyramidal": {
+      "ampa_charge": 3.9561937204057487,
+      "deposits": 86809.33056260252,
+      "g_legacy_per_deposit": 0.4531053197225695,
+      "legacy_nmda_charge": 29.0713347204949,
+      "mg_nmda_charge": 24.462021967769253,
+      "ratio": 0.3061951545814576,
+      "upstroke_fired_fraction": 0.3873904248145651,
+      "upstroke_fraction": 0.032842431624404825
+    },
+    "Sensory": {
+      "ampa_charge": 3.726551669948694,
+      "deposits": 27977.186097801765,
+      "g_legacy_per_deposit": 0.4821457467801548,
+      "legacy_nmda_charge": 30.500152385433104,
+      "mg_nmda_charge": 23.641595499828593,
+      "ratio": 0.3360976875596195,
+      "upstroke_fired_fraction": 0.3585253456221198,
+      "upstroke_fraction": 0.05542501021659175
+    }
+  }
+}

@@ -1,0 +1,54 @@
+{
+  "form": "pre:20",
+  "legacy_ratio": 0.25,
+  "match": "nmda",
+  "runs": [
+    "/home/pbisaacs/.cache/aarnn-nmda-retune/out2/F3_zf/zf_legacy_s99.json"
+  ],
+  "types": {
+    "*": {
+      "ampa_charge": 464.7240669985188,
+      "deposits": 1813877.9105998373,
+      "g_legacy_per_deposit": 0.4197100980852253,
+      "legacy_nmda_charge": 2380.8927523034886,
+      "mg_nmda_charge": 2441.7324717951674,
+      "ratio": 0.2437708450665206,
+      "spikes": 89502.0,
+      "upstroke_fired_fraction": 0.40536317039629954,
+      "upstroke_fraction": 0.06298425196850393
+    },
+    "Interneuron": {
+      "ampa_charge": 401.30927811404155,
+      "deposits": 359179.6453534637,
+      "g_legacy_per_deposit": 0.3801310633172379,
+      "legacy_nmda_charge": 2372.396561764211,
+      "mg_nmda_charge": 3079.67915273823,
+      "ratio": 0.19258471776636585,
+      "spikes": 28771.0,
+      "upstroke_fired_fraction": 0.695424013434089,
+      "upstroke_fraction": 0.04812121212121212
+    },
+    "Motor": {
+      "ampa_charge": 522.8870824696036,
+      "deposits": 684797.9723824727,
+      "g_legacy_per_deposit": 0.4052544321675241,
+      "legacy_nmda_charge": 2313.952375339103,
+      "mg_nmda_charge": 2196.1286348868302,
+      "ratio": 0.26341266383268397,
+      "spikes": 28864.0,
+      "upstroke_fired_fraction": 0.4624546866908338,
+      "upstroke_fraction": 0.049072426937738244
+    },
+    "Sensory": {
+      "ampa_charge": 469.2958689390184,
+      "deposits": 769900.2928639009,
+      "g_legacy_per_deposit": 0.4510325882892151,
+      "legacy_nmda_charge": 2449.195728382365,
+      "mg_nmda_charge": 2088.2239893873284,
+      "ratio": 0.2932151604460955,
+      "spikes": 31867.0,
+      "upstroke_fired_fraction": 0.29538601581612334,
+      "upstroke_fraction": 0.08281272084805653
+    }
+  }
+}

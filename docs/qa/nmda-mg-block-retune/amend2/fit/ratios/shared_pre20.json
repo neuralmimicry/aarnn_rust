@@ -1,0 +1,11 @@
+{
+  "*": 0.172383,
+  "Interneuron": 0.166126,
+  "L2_3_Pyramidal": 0.168798,
+  "L5_Pyramidal": 0.167678,
+  "L6_Corticothalamic": 0.166306,
+  "PV_Interneuron": 0.181157,
+  "Pyramidal": 0.174075,
+  "SOM_Interneuron": 0.172297,
+  "VIP_Interneuron": 0.163282
+}

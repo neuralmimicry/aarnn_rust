@@ -587,28 +587,32 @@
       "name": "Sensory",
       "bio_params": {
         "izh_preset": "RS",
-        "synaptic_gain": 1.0
+        "synaptic_gain": 1.0,
+        "nmda_ratio": 0.1913
       }
     },
     {
       "name": "Interneuron",
       "bio_params": {
         "izh_preset": "FS",
-        "synaptic_gain": 1.0
+        "synaptic_gain": 1.0,
+        "nmda_ratio": 0.1913
       }
     },
     {
       "name": "Motor",
       "bio_params": {
         "izh_preset": "RS",
-        "synaptic_gain": 1.2
+        "synaptic_gain": 1.2,
+        "nmda_ratio": 0.1913
       }
     },
     {
       "name": "Neuromodulatory",
       "bio_params": {
         "izh_preset": "RS",
-        "synaptic_gain": 1.1
+        "synaptic_gain": 1.1,
+        "nmda_ratio": 0.1913
       }
     }
   ],
@@ -620,7 +624,7 @@
     "ampa_tau_ms": 5.0,
     "nmda_tau_ms": 100.0,
     "gaba_tau_ms": 10.0,
-    "nmda_ratio": 0.25,
+    "nmda_ratio": 0.1913,
     "synaptic_gain": 1.0,
     "adaptive_threshold_enabled": true,
     "adaptive_threshold_tau_ms": 200.0,
@@ -653,6 +657,7 @@
   "aarnn_gap_junction_radius": 0.22,
   "aarnn_gap_junction_inhibitory_only": false,
   "aarnn_nmda_voltage_sensitivity": 0.03,
+  "aarnn_nmda_gate_model": "mg_block",
   "aarnn_distance_attenuation_per_unit": 0.2,
   "aarnn_release_prob_heterogeneity": 0.1,
   "volume_transmission_enabled": true,

@@ -1,0 +1,109 @@
+{
+  "form": "felt",
+  "legacy_ratio": 0.25,
+  "runs": [
+    "F_shared/shared_legacy_s99.json"
+  ],
+  "types": {
+    "*": {
+      "ampa_charge": 5.3909338736940615,
+      "deposits": 1201302.7997599621,
+      "g_legacy_per_deposit": 0.2735462216128021,
+      "legacy_nmda_charge": 27.353213159772125,
+      "mg_nmda_charge": 34.673816755526595,
+      "ratio": 0.1875009999417077,
+      "upstroke_fired_fraction": 0.9978947368421053,
+      "upstroke_fraction": 0.005893525703526707
+    },
+    "<default>": {
+      "ampa_charge": 5.63012678059474,
+      "deposits": 233.4225038205276,
+      "g_legacy_per_deposit": 0.2358112618174399,
+      "legacy_nmda_charge": 26.00484294602445,
+      "mg_nmda_charge": 32.16887684865968,
+      "ratio": 0.19193364526563894,
+      "upstroke_fired_fraction": 0.0,
+      "upstroke_fraction": 0.0
+    },
+    "Interneuron": {
+      "ampa_charge": 5.541316581819579,
+      "deposits": 40828.89237946566,
+      "g_legacy_per_deposit": 0.2635639084908923,
+      "legacy_nmda_charge": 28.296488414873618,
+      "mg_nmda_charge": 35.488640282370355,
+      "ratio": 0.18995997823200758,
+      "upstroke_fired_fraction": 1.0,
+      "upstroke_fraction": 0.00043525277101919436
+    },
+    "L2_3_Pyramidal": {
+      "ampa_charge": 5.438913156910815,
+      "deposits": 390454.5767041188,
+      "g_legacy_per_deposit": 0.24361765019984408,
+      "legacy_nmda_charge": 24.457970094181977,
+      "mg_nmda_charge": 30.2154172147265,
+      "ratio": 0.19190617946836258,
+      "upstroke_fired_fraction": 1.0,
+      "upstroke_fraction": 0.003721983786361469
+    },
+    "L5_Pyramidal": {
+      "ampa_charge": 5.341703169118793,
+      "deposits": 294681.50408319524,
+      "g_legacy_per_deposit": 0.2885266156903122,
+      "legacy_nmda_charge": 28.77411361459853,
+      "mg_nmda_charge": 37.034539846160854,
+      "ratio": 0.18483995834975162,
+      "upstroke_fired_fraction": 0.993590917414393,
+      "upstroke_fraction": 0.008859664919393434
+    },
+    "L6_Corticothalamic": {
+      "ampa_charge": 5.443408075806381,
+      "deposits": 176936.69892243968,
+      "g_legacy_per_deposit": 0.24209081197887158,
+      "legacy_nmda_charge": 24.28286684687219,
+      "mg_nmda_charge": 30.022507981047184,
+      "ratio": 0.19162071479119563,
+      "upstroke_fired_fraction": 1.0,
+      "upstroke_fraction": 0.003419773095623987
+    },
+    "PV_Interneuron": {
+      "ampa_charge": 5.23742286191763,
+      "deposits": 115515.25648037108,
+      "g_legacy_per_deposit": 0.3642457388138131,
+      "legacy_nmda_charge": 35.14212235340704,
+      "mg_nmda_charge": 46.44117416504428,
+      "ratio": 0.1814440344975347,
+      "upstroke_fired_fraction": 0.9997696383321816,
+      "upstroke_fraction": 0.0175820170109356
+    },
+    "Pyramidal": {
+      "ampa_charge": 5.554485173797082,
+      "deposits": 9163.548109041652,
+      "g_legacy_per_deposit": 0.24954068613299565,
+      "legacy_nmda_charge": 26.761554670124646,
+      "mg_nmda_charge": 33.75992530175141,
+      "ratio": 0.18796967358177563,
+      "upstroke_fired_fraction": 1.0,
+      "upstroke_fraction": 0.0002653927813163482
+    },
+    "SOM_Interneuron": {
+      "ampa_charge": 5.328230996315792,
+      "deposits": 90017.02344944903,
+      "g_legacy_per_deposit": 0.31100289850897117,
+      "legacy_nmda_charge": 31.25044358581529,
+      "mg_nmda_charge": 40.393423397744286,
+      "ratio": 0.18481441861733144,
+      "upstroke_fired_fraction": 1.0,
+      "upstroke_fraction": 0.00969601677148847
+    },
+    "VIP_Interneuron": {
+      "ampa_charge": 5.416951294029498,
+      "deposits": 83471.87712806015,
+      "g_legacy_per_deposit": 0.2690459426736274,
+      "legacy_nmda_charge": 27.0138579647643,
+      "mg_nmda_charge": 34.31019579313252,
+      "ratio": 0.18686813340922362,
+      "upstroke_fired_fraction": 1.0,
+      "upstroke_fraction": 0.005156342182890856
+    }
+  }
+}

@@ -940,8 +940,9 @@ kernel void syn_acc_sparse_delay_release_stp(
     else i_acc[j] = acc;
 }
 
-// NMDA current factor of the Mg2+ block (aarnn::dynamics::MgBlock::conductance_gate):
-// B(V) (E - V) / peak_drive with B(V) = 1 / (1 + [Mg]/Kd exp(-k V)).
+// NMDA current factor of the Mg2+ block over one step (aarnn::dynamics::MgBlock::step_gate):
+// B(V) (E - V) / peak_drive with B(V) = 1 / (1 + [Mg]/Kd exp(-k V)), and no
+// outward current on a step that starts above the reversal potential.
 inline double nmda_mg_gate(
     double v,
     double v_rest,
@@ -953,7 +954,7 @@ inline double nmda_mg_gate(
     if (!isfinite(v)) v = v_rest;
     v = fmin(fmax(v, -200.0), 200.0);
     double b = 1.0 / (1.0 + mg_over_kd * exp(-slope * v));
-    return b * (e_rev - v) / peak_drive;
+    return fmax(b * (e_rev - v) / peak_drive, 0.0);
 }
 
 // Synaptic filtering (AMPA/NMDA/GABA) applied in-place to i_acc.
@@ -1615,6 +1616,7 @@ extern "C" __global__ void syn_acc_sparse_delay_release_stp(
     else i_acc[j] = acc;
 }
 
+// NMDA current factor of the Mg2+ block over one step (aarnn::dynamics::MgBlock::step_gate).
 __device__ __forceinline__ double nmda_mg_gate(
     double v,
     double v_rest,
@@ -1626,7 +1628,7 @@ __device__ __forceinline__ double nmda_mg_gate(
     if (!isfinite(v)) v = v_rest;
     v = clampd(v, -200.0, 200.0);
     double b = 1.0 / (1.0 + mg_over_kd * exp(-slope * v));
-    return b * (e_rev - v) / peak_drive;
+    return fmax(b * (e_rev - v) / peak_drive, 0.0);
 }
 
 extern "C" __global__ void syn_filter(

@@ -416,35 +416,40 @@
       "name": "Pyramidal",
       "bio_params": {
         "izh_preset": "RS",
-        "synaptic_gain": 1.0
+        "synaptic_gain": 1.0,
+        "nmda_ratio": 0.197
       }
     },
     {
       "name": "Sensory",
       "bio_params": {
         "izh_preset": "RS",
-        "synaptic_gain": 0.95
+        "synaptic_gain": 0.95,
+        "nmda_ratio": 0.197
       }
     },
     {
       "name": "Interneuron",
       "bio_params": {
         "izh_preset": "FS",
-        "synaptic_gain": 0.92
+        "synaptic_gain": 0.92,
+        "nmda_ratio": 0.197
       }
     },
     {
       "name": "Motor",
       "bio_params": {
         "izh_preset": "CH",
-        "synaptic_gain": 1.08
+        "synaptic_gain": 1.08,
+        "nmda_ratio": 0.197
       }
     },
     {
       "name": "Neuromodulatory",
       "bio_params": {
         "izh_preset": "IB",
-        "synaptic_gain": 0.88
+        "synaptic_gain": 0.88,
+        "nmda_ratio": 0.197
       }
     }
   ],
@@ -535,6 +540,7 @@
   "aarnn_gap_junction_radius": 0.24,
   "aarnn_gap_junction_inhibitory_only": false,
   "aarnn_nmda_voltage_sensitivity": 0.028,
+  "aarnn_nmda_gate_model": "mg_block",
   "volume_transmission_enabled": true,
   "volume_transmission_radius": 0.22,
   "volume_transmission_strength": 0.07,
@@ -600,7 +606,7 @@
     "ampa_tau_ms": 5.0,
     "nmda_tau_ms": 100.0,
     "gaba_tau_ms": 10.0,
-    "nmda_ratio": 0.25,
+    "nmda_ratio": 0.197,
     "synaptic_gain": 1.0,
     "dendritic_active_enabled": true,
     "dendritic_ca_tau_ms": 120.0,

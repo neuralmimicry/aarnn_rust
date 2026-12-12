@@ -91,6 +91,11 @@ fn parse() -> Result<Args, String> {
             // runtime state, so later loads (all depth variants) share one
             // anatomy instead of regrowing dendrites with thread-local RNGs.
             "--export-frozen" => a.export_frozen = Some(PathBuf::from(v()?)),
+            // Keep a legacy-tuned network's stored NMDA ratios instead of
+            // converting them for the Mg2+ block (legacy reference arm).
+            "--no-nmda-migration" => {
+                aarnn_rust::aarnn::nmda_retune::set_legacy_nmda_migration_enabled(false)
+            }
             // --set net.field=json  (applied to the imported NetworkConfig)
             "--set" => {
                 let kv = v()?;
