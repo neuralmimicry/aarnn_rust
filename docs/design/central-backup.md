@@ -501,10 +501,23 @@ lost a layer's live state, and lowered the desired AARNN depth. The fixes:
   nodes that report running it, each keeping its live state: its record is
   adopted from the reported fingerprint and it gets a placement-only load,
   so the network has a distribution, expected fingerprints, ingress and then
-  backups, as before D7. With no such node it is not placed (one `[alert]`
+  backups, as before D7. Every such node is adopted, a node planned as a
+  warm copy too (demoted placement-only), so none keeps stepping a layer it
+  owned beside its new owner. A worker's report names the layers it hosts,
+  not which of them are warm, so the planner, not the report, picks the
+  owners: a layer whose owner becomes a warm copy continues from the new
+  owner's copy. With no such node it is not placed (one `[alert]`
   per network while it stays so). An empty held payload is never sent as a
   restore (`LoadPlan::Unavailable`, one `[alert]` per network and node until
   its plan changes).
+- **A restarted primary stays.** A connected primary owner that rejoins
+  without the network (its worker restarted) is restored where it is from
+  the restore points of the layers it hosted, when owner backups restore and
+  every one of those layers has one. Before, the pre-D7 stale-primary rule
+  moved its layers to the nodes still running the network: a warm copy older
+  than the newest backup was promoted, another node reloaded, and the
+  restarted worker became a warm copy (local end-to-end run against 388aa55
+  workers, 12 Dec 2026). Without restore points the rule is unchanged.
 - **Networks known only from their backups.** A network with an owner backup
   catalog that is not in the startup spec (for example `drosophila_banc_0`,
   auto-registered when sm00's worker joins) counts as known: its pins and
