@@ -2029,3 +2029,235 @@ The scales taken from the six legacy runs:
 
 - The shared brain's `<default>` ratio is 0.2083, inside the
   pre-registered bounds [0.156, 0.260]. Amendment 3 had set it to 0.5905.
+
+---
+
+## Amendment 4 results
+
+**Code and binaries.**
+- The code is `9e4fcaaa` (table, field rename, docs), with `config.json`
+  in `617b8eef`.
+- The validation binaries (`~/.cache/aarnn-nmda-retune/bin7`, sha256):
+  - `output_silence_probe` `16fc89fefcd9931b...`;
+  - `celegans_depth_probe` `220b766c6ab5419e...`;
+  - `nmda_retune_configs` `6ecb4ee82906fc2b...`.
+- They were built with the features above in a fresh target directory.
+- `cargo test --lib` for `nmda`, `dynamics`, `neuron_kernels`, `mg_block`
+  and `config::tests`: 53 passed, including the 12 `nmda_retune` tests.
+- Every arm ran with this one build, from 13:05 to 16:01 UTC on 12 Dec,
+  two slots, nice 10. The snapshot copy was unchanged
+  (`b373f6aa50f74fe2...`).
+- **Repository configs.** Rewritten from their state before the retune.
+  Only `config.json` changes against amendment 3 (the shared brain's
+  ratios). The NAO and C. elegans configs regenerate byte for byte.
+
+### Check A: production shared brain (retuned + passed under the noise-calibrated criteria; fails the fixed criteria)
+
+Stage 1 (`uniform`) and stage 2 (`sparse_a`) both completed, all 6 + 8
+runs, so both count.
+
+**Fixed criteria** (this validation's legacy arm against its retuned arm,
+`analyse.py`):
+
+| pattern | series | legacy per seed | retuned per seed | change | ok |
+|---|---|---|---|---|---|
+| `uniform` | L0 | 61.22, 61.65, 61.45 | 61.30, 61.46, 60.96 | -0.3 % | yes |
+| `uniform` | L1 | 1.933, 2.713, 2.276 | 2.320, 2.307, 2.207 | -1.3 % | yes |
+| `uniform` | output | 2.083, 3.750, 0.208 | 0.208, 0.208, 0 | -93.1 % | **no** |
+| `sparse_a` | L0 | 61.63, 61.97, 61.23 | 61.31, 61.17, 61.38 | -0.5 % | yes |
+| `sparse_a` | L1 | 2.239, 1.942, 2.711 | 2.205, 2.256, 2.322 | -1.6 % | yes |
+| `sparse_a` | output | 0, 0, 3.333 | 0, 0.417, 0.417 | -75.0 % | yes (inside the legacy range) |
+
+Fixed-criteria verdicts:
+- `uniform`:
+  - criterion 1 **fails** at seed 3 (legacy 0.208 Hz, retune 0);
+  - criterion 2 **fails** on the output (-93.1 %);
+  - criteria 3 and 4 pass.
+- `sparse_a`:
+  - criterion 4 **fails** on L0 newborns (2.33 against [3, 4]);
+  - criteria 1, 2 and 3 pass.
+
+**Noise-calibrated criteria** (`noise_calibrated.py`, deciding):
+
+| pattern | series | legacy mean (replicates) | retune mean | deviation | tolerance | ok |
+|---|---|---|---|---|---|---|
+| `uniform` | L0 (Hz) | 61.642 (4 per seed) | 61.239 | -0.403 | 9.246 (15 %) | yes |
+| `uniform` | L1 (Hz) | 2.203 | 2.278 | +0.075 | 0.434 | yes |
+| `uniform` | output (Hz) | 0.885 | 0.139 | -0.747 | 2.083 | yes |
+| `uniform` | newborns L0 / L1 / left / right | 2.58 / 4.25 / 5.83 / 1.00 | 2.67 / 4.33 / 6.00 / 1.00 | +0.08 / +0.08 / +0.17 / 0 | 1.33 / 1.33 / 1.67 / 1.67 | yes |
+| `sparse_a` | L0 (Hz) | 61.597 (4, 3, 3) | 61.287 | -0.309 | 9.239 (15 %) | yes |
+| `sparse_a` | L1 (Hz) | 2.198 | 2.261 | +0.063 | 0.497 | yes |
+| `sparse_a` | output (Hz) | 0.370 | 0.278 | -0.093 | 1.111 | yes |
+| `sparse_a` | newborns L0 / L1 / left / right | 3.22 / 3.67 / 5.39 / 1.50 | 2.33 / 4.00 / 4.67 / 1.67 | -0.89 / +0.33 / -0.72 / +0.17 | 2.00 / 2.00 / 1.33 / 1.00 | yes |
+
+- Criterion 1 passes. No seed has every legacy replicate firing, in either
+  pattern.
+- Criterion 3 passes: no non-finite step, no layer at 200 Hz or more, and
+  no rise in the saturated fraction.
+- **All four noise-calibrated criteria pass in both patterns.**
+
+**The output stage, reported next to the verdict.** Means over seeds 1-3,
+`uniform`:
+
+| arm | output (Hz) | drive per cell | AMPA state | effective NMDA | GABA state |
+|---|---|---|---|---|---|
+| legacy, round 1 | 0.347 | 0.474 | 0.241 | 0.510 | 0.284 |
+| legacy, amendment 2 | 1.181 | 0.764 | 0.354 | 0.640 | 0.240 |
+| legacy, amendment 3 | 0 | 0.283 | 0.180 | 0.410 | 0.311 |
+| legacy, amendment 4 | 2.014 | 0.911 | 0.404 | 0.710 | 0.214 |
+| retuned, amendment 3 | 0 | -0.759 | 0.028 | 0.207 | 0.991 |
+| **retuned, amendment 4** | **0.139** | **0.143** | **0.205** | **0.286** | **0.353** |
+
+- The output drive is positive again in every retuned run (0.32, 0.07,
+  0.04 by seed).
+- It sits below every legacy arm's mean. The effective NMDA is about half
+  of legacy's (0.29 against 0.41-0.71), and the GABA state is a little
+  above legacy's range.
+- The fit had predicted -15 % for the effective NMDA.
+- The output fires one spike at seeds 1 and 2 of `uniform`, and at seeds 2
+  and 3 of `sparse_a`.
+
+**Calibration (report only).**
+- With four legacy arms on `uniform`, **1 of the 12 ordered legacy-vs-legacy
+  pairs passes all four fixed criteria** (amendment 2 as reference against
+  amendment 4).
+- Every other pair fails criterion 1, 2 or 4. Criterion 3 passes in all
+  twelve.
+- Leave one out under the calibrated criteria (each arm against the other
+  three replicates per seed, whose spread is smaller):
+  - amendment 2's arm passes;
+  - round 1's arm fails criterion 4 (L0 newborns);
+  - amendment 3's arm fails criteria 1 and 4;
+  - amendment 4's arm fails criterion 2 (output +1.5 Hz against 1.18).
+- Leave one out is not scored on `sparse_a`, because seeds 2 and 3 have
+  three replicates.
+
+### Check B: C. elegans (frozen retuned + passed; `celegans_0` retuned + passed)
+
+Identical to amendment 3, as the NematodeWorm entries are unchanged and
+the protocol is deterministic:
+
+| network | hidden | output |
+|---|---|---|
+| frozen, depths 3 and 5 | +11.0 % | +4.3 % |
+| `celegans_0`, depths 3 and 5 | +12.0 % | +3.5 % |
+
+All criteria pass.
+
+### Check C: designed circuits with growth on (retuned + passed)
+
+`nao_teach_1`, `d1_mod`, `d1_nonmod` and `gnatc`: output rates are equal
+in both arms, and all criteria pass. They use the band rule, which is
+unchanged.
+
+### Check D: fleet networks (all retuned + passed)
+
+| network | L0 | output | other criteria |
+|---|---|---|---|
+| `nao_0` | -5.5 % | silent in both arms | pass |
+| `nao_webots_body` | -5.9 % | silent in both arms | pass |
+| `nao_plus_body` | -5.6 % | silent in both arms | pass |
+| `zebrafish_0` | -8.2 % | +14.0 %, inside the legacy range | pass (amendment 3: output +24.1 %) |
+
+- Every spike upstroke crossed, in every retuned run of A and D.
+- Cell-steps below -90 mV under the block:
+
+| network | legacy | retuned |
+|---|---|---|
+| shared brain | 0.51 % | 0.69 % |
+| `nao_0` | 0 % | 3.3 % |
+| `zebrafish_0` | 0 % | 27 % (amendment 3: 29 %) |
+
+  This is the after-hyperpolarisation of near-saturated cells under the
+  block (amendment 2). It is not a criterion.
+
+### Verdicts (amendment 4)
+
+| network | verdict | notes |
+|---|---|---|
+| Shared brain `neuralmimicry-shared-snn` (Check A) | **retuned + passed** (noise-calibrated, deciding) | Fixed criteria fail: `uniform` 1 (s3) and 2 (output -93.1 %); `sparse_a` 4 (L0 newborns). L0 -0.3 % / -0.5 %, L1 -1.3 % / -1.6 %. Output weak: 0.14 / 0.28 Hz against a pooled legacy 0.89 / 0.37 Hz. |
+| C. elegans frozen (Check B) | **retuned + passed** | hidden +11.0 %, output +4.3 % |
+| `celegans_0` (Check B) | **retuned + passed** | hidden +12.0 %, output +3.5 % |
+| Designed circuits (Check C) | **retuned + passed** | band rule, unchanged |
+| `nao_0`, `nao_webots_body`, `nao_plus_body` (Check D) | **retuned + passed** | L0 -5.5 / -5.9 / -5.6 % |
+| `zebrafish_0` (Check D) | **retuned + passed** | L0 -8.2 %, output +14.0 % |
+| `drosophila_banc_0`, `drosophila_fafb_0` | **not run** | band rule, unchanged |
+| Tenant startup template | not run | gets the shared brain family's `<default>` 0.2083 for its default and every clumping type |
+
+**Release decision under the pre-registered rule: recommended.**
+- Check A passes under the noise-calibrated criteria, which decide by the
+  addendum, and no network that ran fails.
+- Under the fixed criteria Check A would fail, as legacy fails against
+  itself in 11 of 12 pairs.
+- Nothing was deployed. That decision, and the CI hold, rest with the
+  owner.
+
+### The owner's question: biological NMDA ratios with function?
+
+**No, narrowly, by the pre-registered definition.**
+- **(a) Function: yes.** The shared brain passes Check A under the
+  noise-calibrated criteria in both patterns.
+- **(b) Biological ratios: no, by one type.**
+  - The biologically grounded families span 0.1375-0.3333:
+    - NAO fleet 0.1375-0.3333;
+    - C. elegans 0.2069-0.3176;
+    - refitted zebrafish 0.2142-0.2811.
+  - Nine of the shared brain's ten converted ratios lie inside that range.
+  - `L5_Pyramidal` is 0.1317, 0.006 (4 %) below the lowest biological value
+    (NAO `Motor`, 0.1375).
+
+**What the evidence says about the shared brain's construction** (analysis
+of the read-only snapshot copy; nothing live was touched):
+- **Its excitatory cells need less NMDA than biophysical equivalence
+  gives.**
+  - Holding its hidden layers at legacy needed the excitatory ratios at
+    0.80 of the per-type charge match: 0.132-0.154. That is the lowest of
+    any family:
+    - NAO pyramidal and sensory 0.30-0.33;
+    - zebrafish 0.25-0.28;
+    - C. elegans 0.21-0.32.
+  - Even at the box's lower bound, the fitted L1 stays 8 % above legacy.
+    The fit would have gone lower if allowed.
+  - The NAO fleet and C. elegans needed corrections of only 0.87-1.16, and
+    the zebrafish 1.00-1.13.
+  - Its inhibitory cells (0.169-0.184) and its output stage (0.208) sit
+    inside the biological range at a factor of 1.
+  - This points to recurrent excitation in its hidden layers that is
+    strong for its cell types. That is consistent with growth by
+    stimulation without a connectome or resets, though this data cannot
+    prove the cause.
+- **Its legacy behaviour is not reproducible run to run.**
+  - Every seed mixes silent and firing outputs across replicates. The
+    output's within-seed coefficient of variation is 0.7-1.7.
+  - 75 % of L1 cells are silent, and L1 varies by 7 % within a seed.
+  - The 16-cell output stage is driven near threshold by a 2.2 Hz L1, so a
+    run fires a few spikes or none.
+  - The other networks reproduce, but because they are saturated or
+    silent:
+    - the NAO L0s run at 198 Hz, and their L1-L3 and output are silent in
+      every run;
+    - the zebrafish L0 runs at 179 Hz.
+  - So they are not a reference for working multi-layer function in this
+    probe. Their reproducibility comes from saturation, not better
+    construction.
+- **What no ratio in the box matched.**
+  - Under the block, newborns shift by about 0.8 per run from L0 to L1 and
+    from right to left at every point.
+  - The output's effective NMDA stays below legacy.
+  - The fit's residual (`J` = 1.23) comes almost entirely from these two.
+- A regrown shared brain under the current growth algorithms and these
+  ratios would need its own legacy-free baseline. These criteria compare
+  against the old brain's own legacy behaviour.
+
+### Kept (amendment 4)
+
+On the laptop in `~/.cache/aarnn-nmda-retune/`, not in the repository:
+- `bin7/` (with `SHA256SUMS`);
+- `out6/`: the fit runs;
+- `out7/`: the validation runs;
+- `amend4/`: the job lists, `slot4.sh`, `apply_table.py`, the build and test
+  logs, and `cfg_rows.jsonl`;
+- `snap/shared.snapshot.json`: kept for the owner's decision on the shared
+  brain.
+
+Deleted: the compile cache `~/.cache/aarnn-targets/nmda-retune4`.
