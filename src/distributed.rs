@@ -4917,7 +4917,9 @@ fn build_sharded_node_assignments_preferred(
 /// `UnloadNetwork` also discards the worker's in-memory growth state, so this
 /// oscillation looked like a network that could never grow. Preserve the last
 /// complete assignment until an assigned worker disappears or the placement
-/// no longer covers every layer.
+/// no longer covers every layer. (The placement pass calls
+/// [`preserve_sharded_node_assignments_with`]; this is the non-sticky form.)
+#[cfg(test)]
 fn preserve_sharded_node_assignments(
     previous: &HashMap<String, LayerRange>,
     eligible_nodes: &HashSet<String>,
