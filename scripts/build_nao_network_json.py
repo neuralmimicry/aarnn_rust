@@ -31,7 +31,7 @@ byte for byte from itself:
     --template configs/networks/nao_webots_body.network.json \
     --output configs/networks/nao_webots_body.network.json \
     --config-output /tmp/config_nao_webots_body.json \
-    --nao-proto https://raw.githubusercontent.com/cyberbotics/webots/R2025a/projects/robots/softbank/nao/protos/Nao.proto
+    --nao-proto https://raw.githubusercontent.com/cyberbotics/webots/R2027a/projects/robots/softbank/nao/protos/Nao.proto
 
 The NAO+ network for nao_0 is configs/networks/nao_plus_body.network.json:
 
@@ -39,7 +39,7 @@ The NAO+ network for nao_0 is configs/networks/nao_plus_body.network.json:
     --template configs/networks/nao_plus_body.network.json \
     --output configs/networks/nao_plus_body.network.json \
     --config-output /tmp/config_nao_plus_body.json \
-    --nao-proto https://raw.githubusercontent.com/cyberbotics/webots/R2025a/projects/robots/softbank/nao/protos/Nao.proto \
+    --nao-proto https://raw.githubusercontent.com/cyberbotics/webots/R2027a/projects/robots/softbank/nao/protos/Nao.proto \
     --naoplus-proto ../simulation_environment/webots_world/protos/NaoPlus.proto
 """
 
@@ -99,14 +99,14 @@ SIMULATION_ONLY_DEVICE_NODES = {
     "Receiver": "Webots radio messaging, not a body sensor",
     "Emitter": "Webots radio messaging, not a body actuator",
 }
-# NAO V6 devices that Nao.proto (Webots R2025a) does not model; a Webots body
-# can never drive them, so they are listed for the record only.
+# NAO V6 devices that Nao.proto (Webots R2027a, as R2025a) does not model; a
+# Webots body can never drive them, so they are listed for the record only.
 NAO_V6_DEVICES_ABSENT_IN_WEBOTS = {
     "microphones": f"{NAO_HARDWARE_MICROPHONES} (Webots has no microphone device)",
     "loudspeakers": "2 (Nao.proto has no Speaker node)",
-    "head_tactile": f"{NAO_HARDWARE_HEAD_TACTILE} (not in Nao.proto R2025a)",
-    "hand_tactile": f"{2 * NAO_HARDWARE_HAND_TACTILE_PER_HAND} (not in Nao.proto R2025a)",
-    "chest_button": "1 (not in Nao.proto R2025a)",
+    "head_tactile": f"{NAO_HARDWARE_HEAD_TACTILE} (not in Nao.proto R2027a)",
+    "hand_tactile": f"{2 * NAO_HARDWARE_HAND_TACTILE_PER_HAND} (not in Nao.proto R2027a)",
+    "chest_button": "1 (not in Nao.proto R2027a)",
     "foot_fsr_cells": (
         f"{NAO_HARDWARE_FSR_PER_FOOT} per foot (Nao.proto models one 3-axis force sensor per foot, "
         "read as <foot>Fsr.x/y/z)"
