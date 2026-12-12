@@ -506,14 +506,29 @@ lost a layer's live state, and lowered the desired AARNN depth. The fixes:
   owned beside its new owner. A worker's report names the layers it hosts,
   not which of them are warm, so the planner, not the report, picks the
   owners: a layer whose owner becomes a warm copy continues from the new
-  owner's copy. With no such node it is not placed (one `[alert]`
+  owner's copy. Adopting a node stops it running live every layer it reports
+  but is not planned to own, and such a network has no other copy, so a node
+  is adopted only when each of those layers is reported by its planned owner
+  on another node. Otherwise it is left running as it is
+  (`LoadPlan::Unavailable`, one `[alert]`) until those owners run the
+  layers: for example a node running [0, 1] planned as a warm copy of [0],
+  while the planned owner of [1] runs only [0], keeps running layer 1 rather
+  than dropping its only live copy. With no such node it is not placed (one `[alert]`
   per network while it stays so). An empty held payload is never sent as a
   restore (`LoadPlan::Unavailable`, one `[alert]` per network and node until
   its plan changes).
 - **A restarted primary stays.** A connected primary owner that rejoins
   without the network (its worker restarted) is restored where it is from
-  the restore points of the layers it hosted, when owner backups restore and
-  every one of those layers has one. Before, the pre-D7 stale-primary rule
+  the restore points of the layers it hosted, when owner backups restore,
+  every one of those layers has one, its active layers share one restore
+  point and it fetches payloads by reference. A node before 0.1.40 can never
+  be sent a backup, and a restore from several restore points loads one and
+  runs the other active layers from its replicas, which are then never
+  backed up (only a restore point's layers are authoritative; assembling
+  layers from several backups is M4): it happens, for example, when a layer
+  was promoted on the primary after the previous owner's backup and before
+  the primary's own next backup. In both cases the rule below applies at
+  once. Before, the pre-D7 stale-primary rule
   moved its layers to the nodes still running the network: a warm copy older
   than the newest backup was promoted, another node reloaded, and the
   restarted worker became a warm copy (local end-to-end run against 388aa55
@@ -534,16 +549,39 @@ lost a layer's live state, and lowered the desired AARNN depth. The fixes:
   While the node takes data frames of that network's payload, the window
   stays open until 120 s after the last frame, up to twice its length, so a
   slow fetch is not cut off and a stuck one cannot hold the layers forever.
-  The window counts from the first restore issued since the node last
-  reported the network, not from when it became primary. Only a report of
-  the network closes it (or the layers moving): a rejoin does not open a new
-  one. A primary that is still not reporting the network when the window
-  ends (its restore was refused for memory, it ran out of memory, its backup
-  could not be read or fetched, or it crashed while importing and restarted
-  before eviction) is stale: the rule moves its layers to the nodes still
-  running the network (a node that holds a layer warm beside live layers is
-  promoted placement-only), the primary is unloaded, and the expiry is
-  logged once as an `[alert]`.
+  The window opens on the first pass that finds the primary connected but
+  not running the network since it last reported it, not when it became
+  primary. That is normally the pass that issues its restore; after a
+  `join`, which keeps the node's last metrics, the window can open a
+  heartbeat before the restore is issued (the next heartbeat clears them),
+  and the 120 s minimum covers that gap. Only a report of the network closes
+  it (or the layers moving): a rejoin does not open a new one. A primary
+  that is still not reporting the network when the window ends (its restore
+  was refused for memory, it ran out of memory, its backup could not be read
+  or fetched, or it crashed while importing and restarted before eviction)
+  is stale: the rule moves its layers to the nodes still running the network
+  (a node that holds a layer warm beside live layers is promoted
+  placement-only), the primary is unloaded, and the expiry is logged once
+  as an `[alert]`. When no other node runs the network the layers stay
+  placed on the primary, and the alert says so.
+
+  Accepted limits:
+  - *The pause.* While a window is open the primary's layers have no live
+    owner: they do not step until the restore applies or the window ends,
+    even when a warm copy of them exists on another node. That lasts up to
+    the window, or twice it while the fetch progresses: about 8 to 16 min
+    for the shared brain's L1 (2.93 GB). The trade is a pause instead of
+    moving the layers onto older warm copies and churning every node that
+    hosts them. A drain or handover hook for planned restarts (the owner
+    hands its layers to a warm copy that it first brings up to date, then
+    restarts) is the follow-up that removes the pause.
+  - *A late finish.* A window that ends while the worker is still parsing
+    (near the cap) makes the stale rule promote another node and queue an
+    `UnloadNetwork` for the primary. If its import completes first, the
+    primary steps as an owner beside the new one for about one heartbeat,
+    until the unload applies: the race the stale rule has always had.
+  - *Orchestrator restarts.* The windows are kept in memory only: an
+    orchestrator restart opens a new window for a primary still restoring.
 - **Networks known only from their backups.** A network with an owner backup
   catalog that is not in the startup spec (for example `drosophila_banc_0`,
   auto-registered when sm00's worker joins) counts as known: its pins and
