@@ -1100,8 +1100,12 @@ fn enqueue_pending_command(
 ) {
     let cmd = cmd.into();
     let queue = pending_commands.entry(node_id.clone()).or_default();
+    let unload = cmd.r#type == proto::network_command::CommandType::UnloadNetwork as i32;
     queue.retain(|existing| {
-        !(existing.network_id == cmd.network_id && existing.r#type == cmd.r#type)
+        existing.network_id != cmd.network_id
+            || (existing.r#type != cmd.r#type
+                && !(unload
+                    && existing.r#type == proto::network_command::CommandType::LoadNetwork as i32))
     });
     queue.push(cmd);
     if queue.len() > MAX_PENDING_COMMANDS_PER_NODE {
@@ -1205,6 +1209,7 @@ fn plan_backed_node_load(
     reported: Option<&NetworkResources>,
     queued: Option<u64>,
     copy_refresh_slot_free: &mut bool,
+    allow_placement_only: bool,
 ) -> (u64, Option<PendingCommand>) {
     let reported_layers = reported
         .map(|metrics| {
@@ -1252,6 +1257,7 @@ fn plan_backed_node_load(
         catalog: store.restore_catalog(network_id),
         copy_refresh_after: store.config.copy_refresh,
         copy_refresh_slot_free: *copy_refresh_slot_free,
+        allow_placement_only,
         now_ms: now_ms(),
     });
     let (source, record, reason, warning) = match plan {
@@ -1284,8 +1290,33 @@ fn plan_backed_node_load(
     if reason == LoadReason::ForcedRestore
         && let PlannedSource::Backup(entry) = &source
     {
-        // The directive stays pending until the node reports this load.
-        store.note_forced_issued(network_id, node_id, entry.seq, fingerprint);
+        // The directive stays pending until the node reports this load. A
+        // node that may run these bytes already unloads first: no release
+        // re-applies the bytes it last loaded.
+        let same_bytes = forced_bytes_may_be_loaded(store, network_id, node_id, entry, held);
+        if store.forced_step(
+            network_id,
+            node_id,
+            entry.seq,
+            fingerprint,
+            reported,
+            same_bytes,
+        ) == crate::central_backup::ForcedStep::Unload
+        {
+            let unload = NetworkCommand {
+                r#type: proto::network_command::CommandType::UnloadNetwork as i32,
+                network_id: network_id.to_owned(),
+                config_json: Vec::new(),
+                layers: Vec::new(),
+                redundant_layers: Vec::new(),
+                desired_aarnn_depth: status.desired_aarnn_depth,
+                neuron_model: String::new(),
+                learning_rule: String::new(),
+                payload_bytes: 0,
+                load_fingerprint: 0,
+            };
+            return (fingerprint, Some(unload.into()));
+        }
         if reported == Some(fingerprint) || queued == Some(fingerprint) {
             store.set_record(network_id, node_id, record);
             if reported == Some(fingerprint)
@@ -1365,6 +1396,32 @@ fn plan_backed_node_load(
     (fingerprint, Some(pending))
 }
 
+/// Whether `node_id` may already run the bytes of the forced backup
+/// `entry`: its record's payload is that entry, an entry with the same
+/// bytes, or a held payload with them, or it has no record (unknown).
+fn forced_bytes_may_be_loaded(
+    store: &crate::central_backup::OwnerBackupStore,
+    network_id: &str,
+    node_id: &str,
+    entry: &crate::central_backup::BackupEntry,
+    held: &HeldNetworkPayload,
+) -> bool {
+    let Some(record) = store.record(network_id, node_id) else {
+        return true;
+    };
+    let seed_of = |seq: u64| {
+        store
+            .catalogs
+            .get(network_id)
+            .and_then(|catalog| catalog.entry(seq))
+            .map(|entry| entry.load_seed)
+    };
+    record.backup_seq == Some(entry.seq)
+        || record.seed == entry.load_seed
+        || record.backup_seq.and_then(seed_of) == Some(entry.load_seed)
+        || (record.backup_seq.is_none() && held.load_command_seed() == entry.load_seed)
+}
+
 /// The node's load is available again: a later unavailability alerts anew.
 fn forget_unavailable_alert(
     store: &mut crate::central_backup::OwnerBackupStore,
@@ -1399,7 +1456,28 @@ fn auto_registered_network_status(
         .ok()
         .flatten()
         .or_else(|| recorded.map(|recorded| recorded.desired_aarnn_depth))
-        .unwrap_or(0);
+        .unwrap_or_else(|| {
+            // Nothing an operator set: the newest backup's runtime depth,
+            // never below NM_AARNN_MIN_DEPTH (never recorded).
+            let minimum = crate::central_backup::minimum_fallback_depth();
+            let runtime = state
+                .owner_backups
+                .as_ref()
+                .and_then(|store| store.runtime_depths.get(network_id))
+                .copied();
+            let depth = runtime.unwrap_or(minimum).max(minimum);
+            nm_err!(
+                "[alert] Network {} reported by a worker has no configured depth (no spec, desired.json or {}): desired AARNN depth {} ({})",
+                network_id,
+                crate::central_backup::DESIRED_DEPTH_ENV,
+                depth,
+                match runtime {
+                    Some(runtime) => format!("its newest backup ran at {runtime}, floor {minimum}"),
+                    None => format!("the NM_AARNN_MIN_DEPTH floor {minimum}"),
+                }
+            );
+            depth
+        });
     let catalog_layers = state
         .owner_backups
         .as_ref()
@@ -8126,6 +8204,9 @@ pub struct NodeState {
     layer_pin_range_alerts: BTreeSet<(String, u32, String)>,
     /// Networks without payload or backup, already alerted.
     unplaceable_alerts: BTreeSet<String>,
+    /// Workers whose heartbeats say they cannot fetch load payloads by
+    /// reference (before 0.1.40): never sent a placement-only load.
+    inline_only_nodes: HashSet<String>,
     /// Networks whose sticky owners are fewer than the eligible nodes could
     /// be: (owners, eligible) last alerted.
     spread_alerts: BTreeMap<String, (Vec<String>, Vec<String>)>,
@@ -8316,6 +8397,15 @@ impl NodeState {
     /// nodes it waits for have joined, or after `settle_for`.
     pub fn release_startup_placement_hold(&mut self, settle_for: Duration) {
         self.placement_hold.startup = false;
+        // Heartbeats may have waited for the startup (a held lock, a slow
+        // registration): nobody is evicted for that gap.
+        let now = std::time::Instant::now();
+        for seen in self.last_heartbeat.values_mut() {
+            *seen = now;
+        }
+        for seen in self.peer_last_seen.values_mut() {
+            *seen = now;
+        }
         let expected = self.placement_settle_nodes();
         if expected.is_empty() || settle_for.is_zero() {
             self.placement_hold.settle = None;
@@ -8810,6 +8900,7 @@ impl DistributedNode {
                 layer_pin_alerts: BTreeSet::new(),
                 layer_pin_range_alerts: BTreeSet::new(),
                 unplaceable_alerts: BTreeSet::new(),
+                inline_only_nodes: HashSet::new(),
                 spread_alerts: BTreeMap::new(),
                 recently_evicted: HashMap::new(),
                 peer_last_seen: HashMap::new(),
@@ -10841,6 +10932,15 @@ impl DistributedNode {
             .filter(|file| file.network_id == job.network_id)
             .map(|file| file.seq)
             .collect::<HashSet<_>>();
+        // Layers the placement moved off the owner while the transfer ran
+        // are no restore points from it: their new owner's line is the
+        // authoritative one (a promoted warm copy would be overtaken).
+        let still_owned = state
+            .network_registry
+            .get(&job.network_id)
+            .and_then(|status| status.distribution.get(&job.owner))
+            .map(|range| range.layers.clone())
+            .unwrap_or_default();
         let Some(store) = state.owner_backups.as_mut() else {
             return false;
         };
@@ -10853,10 +10953,20 @@ impl DistributedNode {
             .or_insert_with(|| crate::central_backup::BackupCatalog::new(&job.network_id));
         let (dropped, outcome) = match transfer {
             Ok(Some((metadata, load_seed))) => {
+                let layers = job
+                    .layers
+                    .iter()
+                    .copied()
+                    .filter(|layer| still_owned.contains(layer))
+                    .collect::<Vec<_>>();
                 let entry = crate::central_backup::BackupEntry {
                     seq,
                     file,
-                    layers: job.layers.clone(),
+                    layers: if layers.is_empty() {
+                        job.layers.clone()
+                    } else {
+                        layers.clone()
+                    },
                     step: metadata.step,
                     sim_time_ms: f64::from_bits(metadata.sim_time_ms_bits),
                     written_at_ms: now_ms(),
@@ -10867,18 +10977,39 @@ impl DistributedNode {
                     source_node: job.owner.clone(),
                     invalid: false,
                 };
-                nm_log!(
-                    "[info] Owner backup {} of network {}: layers {:?} from {} at step {} ({} bytes in {:.1} s)",
-                    seq,
-                    job.network_id,
-                    job.layers,
-                    job.owner,
-                    entry.step,
-                    entry.bytes,
-                    started.elapsed().as_secs_f64()
-                );
-                catalog.record(entry);
-                (catalog.prune(generations, &pinned), true)
+                if layers.is_empty() {
+                    nm_err!(
+                        "[warn] Owner backup {} of network {} discarded: {} no longer owns layers {:?}",
+                        seq,
+                        job.network_id,
+                        job.owner,
+                        job.layers
+                    );
+                    (vec![entry], false)
+                } else {
+                    if layers != job.layers {
+                        nm_err!(
+                            "[warn] Owner backup {} of network {}: layers {:?} moved off {} during the transfer; it is the restore point of {:?} only",
+                            seq,
+                            job.network_id,
+                            job.layers,
+                            job.owner,
+                            layers
+                        );
+                    }
+                    nm_log!(
+                        "[info] Owner backup {} of network {}: layers {:?} from {} at step {} ({} bytes in {:.1} s)",
+                        seq,
+                        job.network_id,
+                        layers,
+                        job.owner,
+                        entry.step,
+                        entry.bytes,
+                        started.elapsed().as_secs_f64()
+                    );
+                    catalog.record(entry);
+                    (catalog.prune(generations, &pinned), true)
+                }
             }
             Ok(None) => {
                 if let Some((previous_seq, _)) = previous {
@@ -13504,6 +13635,7 @@ impl DistributedNode {
             .recently_evicted
             .retain(|_, evicted_at| grace_now.duration_since(*evicted_at) < record_grace);
         let record_grace_nodes: Vec<String> = state.recently_evicted.keys().cloned().collect();
+        let inline_only_nodes = state.inline_only_nodes.clone();
         let (
             network_registry,
             network_snapshots,
@@ -13845,6 +13977,7 @@ impl DistributedNode {
                             .and_then(|metrics| metrics.get(&node_id)),
                         queued_load_fingerprint(pending_commands, &node_id, net_id),
                         &mut copy_refresh_slot_free,
+                        !inline_only_nodes.contains(&node_id),
                     )
                 });
                 let expected_load_fingerprint = match &backed_load {
@@ -14045,6 +14178,7 @@ impl DistributedNode {
                                 .and_then(|metrics| metrics.get(&node_id)),
                             queued_load_fingerprint(pending_commands, &node_id, net_id),
                             &mut copy_refresh_slot_free,
+                            !inline_only_nodes.contains(&node_id),
                         )
                     });
                     let expected_load_fingerprint = match &backed_load {
@@ -16215,6 +16349,29 @@ impl DistributedNeuromorphic for DistributedNode {
 
             let mut stale_placement_only = Vec::new();
             let mut applied_loads = Vec::new();
+            if req.load_payload_fetch {
+                state.inline_only_nodes.remove(&req.node_id);
+            } else {
+                state.inline_only_nodes.insert(req.node_id.clone());
+            }
+            // Every fingerprint of the live state each of this node's records
+            // describes: a placement-only load is delivered while the worker
+            // reports any of them (an earlier change may have applied).
+            let live_states: HashMap<String, crate::central_backup::LoadSourceRecord> = state
+                .owner_backups
+                .as_ref()
+                .map(|store| {
+                    store
+                        .load_sources
+                        .iter()
+                        .filter_map(|(network_id, records)| {
+                            records
+                                .get(&req.node_id)
+                                .map(|record| (network_id.clone(), record.clone()))
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
             if let Some(pending) = state.pending_commands.get_mut(&req.node_id) {
                 // Legacy control commands retain their existing one-shot
                 // heartbeat behaviour. Load commands are idempotent and stay
@@ -16239,20 +16396,40 @@ impl DistributedNeuromorphic for DistributedNode {
                             applied_loads.push((command.network_id.clone(), fingerprint));
                             continue;
                         }
-                        if let Some(base) = command.placement_base()
-                            && reported_load_fingerprints.get(&command.network_id) != Some(&base)
-                        {
-                            // The worker no longer runs the state this
-                            // placement-only change applies to (it
-                            // restarted or reloaded): drop it and let the
-                            // next pass plan a real load.
-                            nm_err!(
-                                "[warn] Network {} on {}: placement-only load dropped, the worker no longer runs the state it changes",
-                                command.network_id,
-                                req.node_id
-                            );
-                            stale_placement_only.push(command.network_id.clone());
-                            continue;
+                        if let Some(base) = command.placement_base() {
+                            let reported =
+                                reported_load_fingerprints.get(&command.network_id).copied();
+                            let runs_live_state = reported.is_some_and(|reported| {
+                                reported == base
+                                    || live_states
+                                        .get(&command.network_id)
+                                        .is_some_and(|record| record.runs_live_state(reported))
+                            });
+                            if !runs_live_state {
+                                // The worker no longer runs the state this
+                                // placement-only change applies to (it
+                                // restarted or reloaded): drop the load and
+                                // let the next pass plan from what it reports
+                                // (its record is kept).
+                                nm_err!(
+                                    "[warn] Network {} on {}: placement-only load dropped, the worker no longer runs the state it changes",
+                                    command.network_id,
+                                    req.node_id
+                                );
+                                stale_placement_only.push(command.network_id.clone());
+                                continue;
+                            }
+                            if !worker_fetches_payloads {
+                                // Before 0.1.40 a worker cannot take an empty
+                                // payload: the next pass resends its bytes.
+                                nm_err!(
+                                    "[warn] Network {} on {}: the worker cannot fetch payloads by reference; its placement change is resent with its payload",
+                                    command.network_id,
+                                    req.node_id
+                                );
+                                stale_placement_only.push(command.network_id.clone());
+                                continue;
+                            }
                         }
                         if let Some(delivery) =
                             pending_load_delivery(&command, worker_fetches_payloads, now)
@@ -16273,11 +16450,6 @@ impl DistributedNeuromorphic for DistributedNode {
                 *pending = retained;
             }
             if !stale_placement_only.is_empty() {
-                if let Some(store) = state.owner_backups.as_mut() {
-                    for network_id in &stale_placement_only {
-                        store.forget_record(network_id, &req.node_id);
-                    }
-                }
                 needs_rebalance = true;
             }
             // A forced restore is applied once the node reports its load (J).
@@ -26292,6 +26464,8 @@ mod central_backup_tests {
             issued_at_ms: 1,
             placement_base: None,
             authoritative: None,
+            placement_chain: Vec::new(),
+            promoted_at_ms: BTreeMap::new(),
         }
     }
 
@@ -26608,10 +26782,175 @@ mod central_backup_tests {
                     .as_ref()
                     .unwrap()
                     .record("net", owner)
-                    .is_none(),
-                "its record is forgotten: the next pass restores it"
+                    .is_some(),
+                "its record is kept"
             );
         }
+        // The next pass plans from what it reports: it runs nothing, so it
+        // is sent its payload.
+        orchestrator.rebalance_networks().await;
+        let pending = queued_load(&*orchestrator.state.read().await, owner, "net")
+            .expect("a load with its payload is queued");
+        assert!(pending.placement_base().is_none());
+        assert!(!pending.config_json.is_empty() || pending.payload_file().is_some());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    // Fix 3: a second placement change is planned while the worker still
+    // reports the state before the first; then the worker applies the
+    // first. The second is still delivered (the record keeps every
+    // fingerprint of that live state), the record is never forgotten and the
+    // node is never reloaded.
+    #[tokio::test]
+    async fn a_second_placement_change_before_the_first_applies_is_delivered() {
+        const NET: &str = "net";
+        let (orchestrator, root, _) = recovery_pass(
+            "placement-chain",
+            NET,
+            2,
+            &[("qc02", &[0, 1], &[]), ("qc03", &[], &[0, 1])],
+            &[(&[0, 1], "qc02")],
+            None,
+            r#"{"net":{"0":"qc02","1":"qc03"}}"#,
+            "{}",
+        )
+        .await;
+        // P1: qc02 keeps a warm copy of layer 1 (it reports 500, its load
+        // before).
+        let p1 = load_of(&*orchestrator.state.read().await, "qc02", NET);
+        assert_placement_only(&p1, &[0, 1], &[1]);
+        assert_eq!(p1.placement_base(), Some(500));
+        let f1 = p1.load_fingerprint().expect("fingerprint");
+        // P2 before P1 applied: layer 1 goes back to qc02.
+        orchestrator.state.write().await.layer_pins =
+            LayerPins::parse(r#"{"net":{"0":"qc02","1":"qc02"}}"#).unwrap();
+        orchestrator.rebalance_networks().await;
+        let p2 = load_of(&*orchestrator.state.read().await, "qc02", NET);
+        assert_placement_only(&p2, &[0, 1], &[]);
+        assert_eq!(p2.placement_base(), Some(500));
+        let f2 = p2.load_fingerprint().expect("fingerprint");
+        assert!(f2 != f1 && f2 != 500);
+        // The worker applies P1 and reports F1: P2 is delivered, not dropped.
+        let response = orchestrator
+            .heartbeat(Request::new(HeartbeatRequest {
+                node_id: "qc02".to_owned(),
+                resources: Some(Resources::default()),
+                load_payload_fetch: true,
+                network_resources: HashMap::from([(
+                    NET.to_owned(),
+                    NetworkResources {
+                        num_neurons: 3,
+                        layer_neuron_counts: HashMap::from([(0, 3)]),
+                        avg_step_time_ms: 1.0,
+                        load_fingerprint: f1,
+                    },
+                )]),
+                ..Default::default()
+            }))
+            .await
+            .expect("heartbeat")
+            .into_inner();
+        let delivered = response
+            .commands
+            .iter()
+            .filter(|command| command.network_id == NET)
+            .collect::<Vec<_>>();
+        assert_eq!(delivered.len(), 1, "P2 is delivered");
+        assert!(delivered[0].config_json.is_empty() && delivered[0].payload_bytes == 0);
+        assert_eq!(
+            (
+                delivered[0].layers.as_slice(),
+                delivered[0].redundant_layers.as_slice()
+            ),
+            (&[0, 1][..], &[][..])
+        );
+        {
+            let state = orchestrator.state.read().await;
+            assert_eq!(
+                queued_load(&state, "qc02", NET).and_then(|load| load.load_fingerprint()),
+                Some(f2)
+            );
+            let record = state
+                .owner_backups
+                .as_ref()
+                .unwrap()
+                .record(NET, "qc02")
+                .cloned()
+                .expect("the record is kept");
+            assert_eq!(record.fingerprint, f2);
+            assert!(record.runs_live_state(f1) && record.runs_live_state(500));
+        }
+        // The next pass waits for it: no reload.
+        orchestrator.rebalance_networks().await;
+        let queued = load_of(&*orchestrator.state.read().await, "qc02", NET);
+        assert_placement_only(&queued, &[0, 1], &[]);
+        assert_eq!(queued.load_fingerprint(), Some(f2));
+        // It applies P2: done.
+        report_load(&orchestrator, "qc02", NET, f2).await;
+        orchestrator.rebalance_networks().await;
+        assert!(queued_load(&*orchestrator.state.read().await, "qc02", NET).is_none());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    // Fix 5: a worker that cannot fetch payloads by reference (before
+    // 0.1.40) is never sent an empty payload: a queued placement change is
+    // dropped and resent with the bytes its live state came from.
+    #[tokio::test]
+    async fn an_inline_worker_never_gets_a_placement_only_load() {
+        const NET: &str = "net";
+        let (orchestrator, root, _) = recovery_pass(
+            "inline-worker",
+            NET,
+            1,
+            &[("qc02", &[0], &[]), ("qc03", &[], &[0])],
+            &[(&[0], "qc02")],
+            None,
+            "{}",
+            "{}",
+        )
+        .await;
+        // Planned before it was known: a placement-only depth change.
+        let queued = load_of(&*orchestrator.state.read().await, "qc02", NET);
+        assert_placement_only(&queued, &[0], &[]);
+        let response = orchestrator
+            .heartbeat(Request::new(HeartbeatRequest {
+                node_id: "qc02".to_owned(),
+                resources: Some(Resources::default()),
+                load_payload_fetch: false,
+                network_resources: HashMap::from([(
+                    NET.to_owned(),
+                    NetworkResources {
+                        num_neurons: 3,
+                        layer_neuron_counts: HashMap::from([(0, 3)]),
+                        avg_step_time_ms: 1.0,
+                        load_fingerprint: 500,
+                    },
+                )]),
+                ..Default::default()
+            }))
+            .await
+            .expect("heartbeat")
+            .into_inner();
+        assert!(
+            response
+                .commands
+                .iter()
+                .all(|command| command.network_id != NET),
+            "no empty payload is sent"
+        );
+        orchestrator.rebalance_networks().await;
+        let state = orchestrator.state.read().await;
+        let resent = load_of(&state, "qc02", NET);
+        assert!(resent.placement_base().is_none());
+        assert_eq!(
+            resent.payload_file().map(|file| file.seq),
+            Some(1),
+            "the backup its live state came from"
+        );
+        assert_eq!(resent.desired_aarnn_depth, 6);
+        // A worker that fetches is still sent placement-only loads.
+        assert_placement_only(&load_of(&state, "qc03", NET), &[0], &[0]);
+        drop(state);
         let _ = std::fs::remove_dir_all(root);
     }
 
@@ -26833,7 +27172,17 @@ mod central_backup_tests {
             for (index, (node, active, backup)) in placement.iter().enumerate() {
                 let hosted = hosted_layers_for_assignment(active, backup);
                 let mut record = test_record(&hosted, backup, 500 + index as u64);
-                record.backup_seq = Some(1);
+                // Its live state came from its newest own backup (or the
+                // first one).
+                record.backup_seq = Some(
+                    backups
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, (_, source))| source == node)
+                        .map(|(index, _)| index as u64 + 1)
+                        .max()
+                        .unwrap_or(1),
+                );
                 state
                     .owner_backups
                     .as_mut()
@@ -27081,13 +27430,32 @@ mod central_backup_tests {
         );
         assert!(store.force_restores[NET].contains_key("native-qc02"));
         let forced = qc02.load_fingerprint().expect("fingerprint");
+        let promoted = load_of(&state, "native-qc00", NET)
+            .load_fingerprint()
+            .expect("fingerprint");
         drop(state);
-        // The next pass issues nothing new and does not force again.
+        // qc00 applies its change. The next pass issues nothing new and
+        // does not force again; qc02's backup 1 of layer 2, older than the
+        // promotion, does not overtake qc00's layer 2 (fix 1): no reload.
+        report_load(&orchestrator, "native-qc00", NET, promoted).await;
         orchestrator.rebalance_networks().await;
         let state = orchestrator.state.read().await;
         let queued = load_of(&state, "native-qc02", NET);
         assert_eq!(queued.payload_file().map(|file| file.seq), Some(3));
         assert_eq!(queued.load_fingerprint(), Some(forced));
+        assert!(
+            queued_load(&state, "native-qc00", NET).is_none(),
+            "no reload"
+        );
+        let qc00 = state
+            .owner_backups
+            .as_ref()
+            .unwrap()
+            .record(NET, "native-qc00")
+            .unwrap();
+        assert_eq!(qc00.fingerprint, promoted);
+        assert_eq!(qc00.backup_seq, Some(2));
+        assert_eq!(qc00.authoritative_layers(), vec![1, 2]);
         drop(state);
         // qc02 reports the forced load: applied, recorded and persisted.
         report_load(&orchestrator, "native-qc02", NET, forced).await;
@@ -27175,6 +27543,163 @@ mod central_backup_tests {
         );
         assert_placement_only(&load_of(&state, "native-sm01", NET), &[0], &[0]);
         drop(state);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    // Fix 2: a forced restore of a node that may run the forced bytes
+    // already (its load came from that backup) is delivered and applied, not
+    // confirmed from what the node ran before. Every worker release skips
+    // bytes it already runs and verifies a fetched payload against the
+    // command's fingerprint, so the load cannot be salted: the node unloads
+    // the network first, is sent the forced load once it reports the network
+    // gone, and only its report of that load confirms the directive.
+    #[tokio::test]
+    async fn a_forced_restore_of_the_bytes_a_node_runs_unloads_it_first() {
+        const NET: &str = "drosophila_banc_0";
+        let (orchestrator, root, _) = recovery_pass(
+            "forced-unload",
+            NET,
+            1,
+            &[("native-sm00", &[0], &[]), ("native-sm01", &[], &[0])],
+            &[(&[0], "native-sm01"), (&[0], "native-sm00")],
+            None,
+            r#"{"drosophila_banc_0":{"0":"native-sm00"}}"#,
+            r#"{"drosophila_banc_0":{"native-sm00":2}}"#,
+        )
+        .await;
+        let unloads = |state: &NodeState| {
+            state
+                .pending_commands
+                .get("native-sm00")
+                .into_iter()
+                .flatten()
+                .filter(|command| {
+                    command.network_id == NET
+                        && command.r#type
+                            == proto::network_command::CommandType::UnloadNetwork as i32
+                })
+                .count()
+        };
+        {
+            let state = orchestrator.state.read().await;
+            assert_eq!(unloads(&state), 1, "it unloads first");
+            assert!(queued_load(&state, "native-sm00", NET).is_none());
+            let store = state.owner_backups.as_ref().unwrap();
+            assert_eq!(
+                store.record(NET, "native-sm00").unwrap().backup_seq,
+                Some(2)
+            );
+        }
+        // Still running it: the unload stays the only command.
+        report_load(&orchestrator, "native-sm00", NET, 500).await;
+        orchestrator.rebalance_networks().await;
+        {
+            let state = orchestrator.state.read().await;
+            assert!(queued_load(&state, "native-sm00", NET).is_none());
+            assert!(
+                state.owner_backups.as_ref().unwrap().force_restores[NET]
+                    .contains_key("native-sm00")
+            );
+        }
+        // It unloaded: the forced load is sent.
+        let response = orchestrator
+            .heartbeat(Request::new(HeartbeatRequest {
+                node_id: "native-sm00".to_owned(),
+                resources: Some(Resources::default()),
+                load_payload_fetch: true,
+                ..Default::default()
+            }))
+            .await
+            .expect("heartbeat")
+            .into_inner();
+        assert!(response.commands.iter().any(|command| {
+            command.network_id == NET
+                && command.r#type == proto::network_command::CommandType::UnloadNetwork as i32
+        }));
+        orchestrator.rebalance_networks().await;
+        let forced = {
+            let state = orchestrator.state.read().await;
+            assert_eq!(unloads(&state), 0);
+            let load = load_of(&state, "native-sm00", NET);
+            assert_eq!(load.payload_file().map(|file| file.seq), Some(2));
+            assert!(
+                state.owner_backups.as_ref().unwrap().catalogs[NET]
+                    .forced_restore_applied("native-sm00", 2)
+                    .is_none()
+            );
+            load.load_fingerprint().expect("fingerprint")
+        };
+        // Its report of the forced load applies the directive.
+        report_load(&orchestrator, "native-sm00", NET, forced).await;
+        wait_for_catalog_forced(&root, NET, "native-sm00", 2).await;
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    // Fix 4: a held lock or a slow start delays heartbeats; opening the
+    // startup gate forgets that gap, so nobody is evicted for it.
+    #[tokio::test]
+    async fn opening_the_startup_gate_evicts_nobody_for_the_startup_gap() {
+        let root = temp_root("gate-seen");
+        let orchestrator = orchestrator_with_backups(&root).await;
+        register_network(
+            &orchestrator,
+            "net",
+            &layered_snapshot(1),
+            1,
+            &["qc02", "qc03"],
+            &[],
+        )
+        .await;
+        orchestrator.hold_placement_for_startup().await;
+        {
+            let mut state = orchestrator.state.write().await;
+            let long_ago = std::time::Instant::now()
+                .checked_sub(Duration::from_secs(600))
+                .expect("uptime");
+            for seen in state.last_heartbeat.values_mut() {
+                *seen = long_ago;
+            }
+            state.release_startup_placement_hold(Duration::ZERO);
+        }
+        report_load(&orchestrator, "qc02", "net", 1).await;
+        let state = orchestrator.state.read().await;
+        assert!(state.nodes.contains_key("qc03"), "qc03 is not evicted");
+        assert!(state.last_heartbeat.contains_key("qc03"));
+        assert!(state.recently_evicted.is_empty());
+        drop(state);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    // Fix 6: a network only workers report (no spec, desired.json or depth
+    // pin) runs at its newest backup's runtime depth, never below
+    // NM_AARNN_MIN_DEPTH (default 1); that depth is never recorded.
+    #[tokio::test]
+    async fn a_reported_network_without_a_configured_depth_never_gets_depth_0() {
+        let root = temp_root("fallback-depth");
+        let (_, snapshot) = fresh_single_neuron_snapshot(4, NeuronModel::Aarnn, Learning::Aarnn)
+            .expect("fresh snapshot");
+        let file = root.join("old.snapshot.json");
+        std::fs::write(&file, &snapshot).unwrap();
+        crate::central_backup::register_file(&root, "backed", &file, &[0], "qc02", 1_000)
+            .expect("registered");
+        let orchestrator = orchestrator_with_backups(&root).await;
+        let mut join = worker_join("qc02", "backed");
+        let reported = join.network_resources["backed"].clone();
+        join.network_resources.insert("bare".to_owned(), reported);
+        orchestrator.join(Request::new(join)).await.expect("joined");
+        let state = orchestrator.state.read().await;
+        assert_eq!(state.network_registry["backed"].desired_aarnn_depth, 4);
+        assert_eq!(state.network_registry["bare"].desired_aarnn_depth, 1);
+        let store = state.owner_backups.as_ref().unwrap();
+        assert!(store.desired.is_empty());
+        drop(state);
+        for network_id in ["backed", "bare"] {
+            assert!(
+                !crate::central_backup::network_dir(&root, network_id)
+                    .join(crate::central_backup::DESIRED_FILE)
+                    .exists()
+            );
+        }
         let _ = std::fs::remove_dir_all(root);
     }
 
@@ -27464,7 +27989,7 @@ mod central_backup_tests {
                 .map(|applied| applied.seq),
             Some(2)
         );
-        assert!(rescue.is_file(), "the operator's file is kept");
+        assert!(!rescue.is_file(), "the file was moved into the store");
         let _ = std::fs::remove_dir_all(root);
     }
 

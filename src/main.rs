@@ -3963,7 +3963,55 @@ fn main() -> anyhow::Result<()> {
                 let force_restores = crate::central_backup::ForceRestores::from_env()
                     .map_err(|error| anyhow::anyhow!(error))?;
                 rt.block_on(async move {
-                    {
+                    // Imports of forced restores are digested (and copied
+                    // when they are not on the store's filesystem) before the
+                    // cluster lock is taken: a multi-GB file read under it
+                    // stalled every heartbeat (12 Dec 2026).
+                    let startup_ids = startup_networks
+                        .iter()
+                        .map(|startup| startup.network_id.clone())
+                        .collect::<std::collections::BTreeSet<_>>();
+                    let store_view = {
+                        let state = node.state.read().await;
+                        state
+                            .owner_backups
+                            .as_ref()
+                            .map(|store| (store.config.root.clone(), store.catalogs.clone()))
+                    };
+                    let prepared = match store_view {
+                        Some((root, catalogs)) => {
+                            let known = startup_ids.clone();
+                            Some(
+                                tokio::task::spawn_blocking(move || {
+                                    crate::central_backup::prepare_force_restores(
+                                        &root,
+                                        &catalogs,
+                                        &known,
+                                        force_restores,
+                                    )
+                                })
+                                .await
+                                .unwrap_or_else(|error| {
+                                    nm_err!(
+                                        "[alert] {}: not prepared ({}); ignored",
+                                        crate::central_backup::FORCE_RESTORE_ENV,
+                                        error
+                                    );
+                                    Default::default()
+                                }),
+                            )
+                        }
+                        None => {
+                            if !force_restores.networks.is_empty() {
+                                nm_err!(
+                                    "[alert] {} needs the owner backups (NM_OWNER_BACKUP_DIR); ignored",
+                                    crate::central_backup::FORCE_RESTORE_ENV
+                                );
+                            }
+                            None
+                        }
+                    };
+                    let catalog_writes = {
                         let mut state = node.state.write().await;
                         state.network_registry.clear();
                         state.network_snapshots.clear();
@@ -4052,22 +4100,15 @@ fn main() -> anyhow::Result<()> {
                             })
                             .unwrap_or_default();
                         layer_pins.validate(&configured, &backed_up);
-                        match state.owner_backups.as_mut() {
-                            Some(store) => store.set_force_restores(
-                                force_restores,
-                                &configured.keys().cloned().collect(),
+                        let catalog_writes = match (state.owner_backups.as_mut(), prepared) {
+                            (Some(store), Some(prepared)) => store.install_force_restores(
+                                prepared,
                                 std::time::SystemTime::now()
                                     .duration_since(std::time::UNIX_EPOCH)
                                     .map_or(0, |elapsed| elapsed.as_millis() as u64),
                             ),
-                            None if !force_restores.networks.is_empty() => {
-                                nm_err!(
-                                    "[alert] {} needs the owner backups (NM_OWNER_BACKUP_DIR); ignored",
-                                    crate::central_backup::FORCE_RESTORE_ENV
-                                );
-                            }
-                            None => {}
-                        }
+                            _ => Vec::new(),
+                        };
                         if !layer_pins.networks.is_empty() {
                             nm_err!("[startup] layer pins: {:?}", layer_pins.networks);
                         }
@@ -4075,7 +4116,16 @@ fn main() -> anyhow::Result<()> {
                         state.release_startup_placement_hold(
                             crate::distributed::placement_settle_window(),
                         );
-                    }
+                        catalog_writes
+                    };
+                    let _ = tokio::task::spawn_blocking(move || {
+                        for write in catalog_writes {
+                            if let Err(error) = write.write() {
+                                nm_err!("[alert] Owner backups: {}", error);
+                            }
+                        }
+                    })
+                    .await;
                     node.rebalance_networks().await;
                     anyhow::Ok(())
                 })?;
