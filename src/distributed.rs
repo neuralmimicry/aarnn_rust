@@ -13867,6 +13867,28 @@ impl DistributedNode {
                 .get(net_id)
                 .map(Vec::as_slice)
                 .unwrap_or_default();
+            // D7: a connected primary that no longer reports the network
+            // (its worker restarted) is restored where it is from the
+            // restore points of the layers it hosted, rather than replaced
+            // by nodes that still run the network: their warm copies are
+            // only as new as their last load or refresh, and moving the
+            // layers changes every node that hosts them (local e2e against
+            // 388aa55 workers, 12 Dec 2026).
+            let restorable_primary = existing_primary_nodes.get(net_id).is_some_and(|primary| {
+                node_capacity_map.contains_key(primary)
+                    && backed_loads
+                        .as_deref()
+                        .and_then(|store| store.restore_catalog(net_id))
+                        .zip(net_status.distribution.get(primary))
+                        .is_some_and(|(catalog, range)| {
+                            let hosted =
+                                hosted_layers_for_assignment(&range.layers, &range.backup_layers);
+                            !hosted.is_empty()
+                                && hosted
+                                    .iter()
+                                    .all(|layer| catalog.latest_for_layer(*layer).is_some())
+                        })
+            });
             let stale_primary_owner = primary_owner_missing_from_network_affinity(
                 existing_primary_nodes.get(net_id).map(String::as_str),
                 active_network_nodes,
@@ -13875,7 +13897,7 @@ impl DistributedNode {
                 existing_primary_nodes.get(net_id).map(String::as_str),
                 primary_now,
                 primary_load_grace,
-            );
+            ) && !restorable_primary;
             // Affinity preserves placement for single-target networks, but it
             // must not prevent a sharded network from expanding onto workers
             // that joined or restarted after the initial assignment.
@@ -27833,6 +27855,188 @@ mod central_backup_tests {
             backup_owners(&orchestrator).await,
             vec![("qc02".to_owned(), vec![0])]
         );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    // Local e2e against 388aa55 workers (12 Dec 2026): a worker-only
+    // network ran on two workers. The node planned as its warm copy was not
+    // adopted, got no load and kept stepping the layer it had owned beside
+    // the new owner until the first backup restored it. Every running node
+    // is adopted now, the warm copy demoted placement-only.
+    #[tokio::test]
+    async fn every_node_running_a_worker_only_network_is_adopted() {
+        let root = temp_root("worker-only-copies");
+        let orchestrator = orchestrator_with_backups(&root).await;
+        for (node, fingerprint) in [("qc02", 9), ("qc03", 11)] {
+            orchestrator
+                .join(Request::new(join_running(node, "brain", fingerprint)))
+                .await
+                .expect("joined");
+        }
+        orchestrator.rebalance_networks().await;
+        let mut owners = Vec::new();
+        let mut reported = Vec::new();
+        {
+            let state = orchestrator.state.read().await;
+            let store = state.owner_backups.as_ref().unwrap();
+            let distribution = &state.network_registry["brain"].distribution;
+            assert_eq!(distribution.len(), 2, "both running nodes are placed");
+            for (node, base) in [("qc02", 9), ("qc03", 11)] {
+                let load = load_of(&state, node, "brain");
+                assert!(
+                    load.config_json.is_empty() && load.payload_file().is_none(),
+                    "{node}: placement-only"
+                );
+                assert_eq!(load.placement_base(), Some(base), "{node} keeps its state");
+                assert_eq!(load.layers, vec![0]);
+                let record = store.record("brain", node).expect("adopted");
+                if load.redundant_layers.is_empty() {
+                    assert_eq!(record.authoritative_layers(), vec![0]);
+                    owners.push((node.to_owned(), vec![0]));
+                } else {
+                    assert_eq!(load.redundant_layers, vec![0]);
+                    assert!(record.authoritative_layers().is_empty());
+                }
+                reported.push((node, load.load_fingerprint().expect("fingerprint")));
+            }
+        }
+        assert_eq!(owners.len(), 1, "one owner, one warm copy");
+        for (node, fingerprint) in reported {
+            report_load(&orchestrator, node, "brain", fingerprint).await;
+        }
+        orchestrator.rebalance_networks().await;
+        {
+            let state = orchestrator.state.read().await;
+            assert!(queued_load(&state, "qc02", "brain").is_none());
+            assert!(queued_load(&state, "qc03", "brain").is_none());
+            assert!(state.unplaceable_alerts.is_empty());
+        }
+        assert_eq!(backup_owners(&orchestrator).await, owners);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    // Local e2e against 388aa55 workers (12 Dec 2026): the primary owner's
+    // worker was killed and restarted within seconds. It rejoined without
+    // the network, so placement moved its layers to the nodes still running
+    // it (a warm copy older than the newest backup was promoted, another
+    // node reloaded) and the restarted worker became a warm copy. With
+    // restore points for the layers it hosted it keeps its placement and is
+    // restored from them; nothing else changes.
+    #[tokio::test]
+    async fn a_restarted_primary_is_restored_in_place_from_its_backups() {
+        const NET: &str = "net";
+        let root = temp_root("primary-restart");
+        let mut catalog = BackupCatalog::new(NET);
+        let mut entry = banc_entry(1, "qc09");
+        entry.layers = vec![0, 1];
+        entry.file = crate::central_backup::backup_file_name(1, &[0, 1]);
+        catalog.record(entry);
+        crate::central_backup::save_catalog(&root, &catalog).unwrap();
+        let orchestrator = orchestrator_with_backups(&root).await;
+        let placement: &[(&str, &[u32], &[u32])] =
+            &[("qc09", &[0, 1], &[]), ("qc01", &[0, 1], &[0, 1])];
+        register_network(
+            &orchestrator,
+            NET,
+            &layered_snapshot(2),
+            2,
+            &["qc09", "qc01"],
+            placement,
+        )
+        .await;
+        {
+            let mut state = orchestrator.state.write().await;
+            state
+                .network_registry
+                .get_mut(NET)
+                .unwrap()
+                .desired_aarnn_depth = 1;
+            for (index, (node, active, backup)) in placement.iter().enumerate() {
+                let fingerprint = 500 + index as u64;
+                let mut record = test_record(
+                    &hosted_layers_for_assignment(active, backup),
+                    backup,
+                    fingerprint,
+                );
+                record.backup_seq = Some(1);
+                state
+                    .owner_backups
+                    .as_mut()
+                    .unwrap()
+                    .set_record(NET, node, record);
+                let status = state.nodes.get_mut(*node).unwrap();
+                status.active_networks = vec![NET.to_owned()];
+                status.resources.as_mut().unwrap().capacity_score = 1.0;
+                state
+                    .network_runtime_metrics
+                    .entry(NET.to_owned())
+                    .or_default()
+                    .insert(
+                        (*node).to_owned(),
+                        NetworkResources {
+                            load_fingerprint: fingerprint,
+                            ..Default::default()
+                        },
+                    );
+            }
+        }
+        // Every node runs what it was issued.
+        for _ in 0..3 {
+            orchestrator.rebalance_networks().await;
+            let mut state = orchestrator.state.write().await;
+            let issued = ["qc09", "qc01"]
+                .into_iter()
+                .filter_map(|node| {
+                    queued_load(&state, node, NET)
+                        .and_then(|load| load.load_fingerprint())
+                        .map(|fingerprint| (node.to_owned(), fingerprint))
+                })
+                .collect::<Vec<_>>();
+            for (node, fingerprint) in issued {
+                state.network_runtime_metrics.get_mut(NET).unwrap().insert(
+                    node,
+                    NetworkResources {
+                        load_fingerprint: fingerprint,
+                        ..Default::default()
+                    },
+                );
+            }
+            state.pending_commands.clear();
+        }
+        orchestrator.rebalance_networks().await;
+        let before = {
+            let state = orchestrator.state.read().await;
+            assert!(queued_load(&state, "qc09", NET).is_none(), "settled");
+            assert!(queued_load(&state, "qc01", NET).is_none(), "settled");
+            (
+                active_layers(&state, NET),
+                state.network_registry[NET].distribution["qc09"].clone(),
+            )
+        };
+        // qc01 still runs the network (it reports it) without a placement.
+        assert!(before.1.layers.contains(&0) && !before.1.backup_layers.contains(&0));
+        let before = before.0;
+        // qc09's worker restarts and rejoins without the network.
+        {
+            let mut state = orchestrator.state.write().await;
+            state
+                .network_runtime_metrics
+                .get_mut(NET)
+                .unwrap()
+                .remove("qc09");
+            state.nodes.get_mut("qc09").unwrap().active_networks.clear();
+        }
+        orchestrator.rebalance_networks().await;
+        let state = orchestrator.state.read().await;
+        assert_eq!(active_layers(&state, NET), before, "placement unchanged");
+        assert!(queued_load(&state, "qc01", NET).is_none(), "qc01 untouched");
+        let load = load_of(&state, "qc09", NET);
+        assert_eq!(
+            load.payload_file().map(|file| file.seq),
+            Some(1),
+            "restored from its own backup"
+        );
+        drop(state);
         let _ = std::fs::remove_dir_all(root);
     }
 

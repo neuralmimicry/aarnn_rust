@@ -2578,17 +2578,11 @@ impl LoadPlanInput<'_> {
     /// planned active layers: the catalog names it as their source, it
     /// reports a load, and hosts them. Its placement is not known (it is
     /// corrected by a placement-only load); its state is the restore point's
-    /// age or newer.
+    /// age or newer. For a network only workers run, every node that reports
+    /// running it and hosts its planned layers is adopted, warm copies too.
     fn adopted(&self) -> Option<LoadSourceRecord> {
         let reported = self.reported.filter(|fingerprint| *fingerprint != 0)?;
         let active = self.active();
-        if active.is_empty()
-            || !active
-                .iter()
-                .all(|layer| self.reported_layers.contains(layer))
-        {
-            return None;
-        }
         // A network only workers hold (no payload, no backup of any planned
         // layer: NM_BRAINS without a spec): the running node's live state is
         // the only one there is.
@@ -2598,6 +2592,25 @@ impl LoadPlanInput<'_> {
                     .iter()
                     .all(|layer| catalog.latest_for_layer(*layer).is_none())
             });
+        // A node planned as a warm copy of such a network is adopted too:
+        // nothing could load it, and left alone it would keep running the
+        // layers it owned before beside their new owner. Anything else
+        // planned as a warm copy is loaded from its backups.
+        let adoptable = if active.is_empty() {
+            worker_only
+                && !self.hosted.is_empty()
+                && self
+                    .hosted
+                    .iter()
+                    .all(|layer| self.reported_layers.contains(layer))
+        } else {
+            active
+                .iter()
+                .all(|layer| self.reported_layers.contains(layer))
+        };
+        if !adoptable {
+            return None;
+        }
         let (backup_seq, issued_at_ms) = if worker_only {
             (None, self.now_ms)
         } else {
