@@ -100,10 +100,17 @@ Before the new network is registered:
 4. **This branch merged and released**, so the orchestrator carries the
    shadow feed.
 
-This branch does not depend on #136 at build time: the seed names its gate
-explicitly, and #136's load-time migration never touches a configuration that
-names its gate. It is based on `origin/main` (`6f98bc9a`), not stacked on
-`feat/nmda-amend4-release`.
+The seed names its gate explicitly, and #136's load-time migration never
+touches a configuration that names its gate. The branch was first based on
+`6f98bc9a`; on 13 Dec 2026 it was rebased on `main` `c80d3593`, which carries
+#136, and the seed now takes its ratios from #136's
+`nmda_retune::mg_equivalent_nmda_ratio` instead of a copy of the same rule
+(the committed seed is unchanged byte for byte).
+
+Status 13 Dec 2026: #136 is merged (`c80d3593`) and its release goes to the
+orchestrator and every native node, owners included, in the swarmhpc pin
+deploy of that day, which covers items 1 and 2. This branch merges after
+that deploy (owner's instruction).
 
 ## Scope
 
@@ -202,10 +209,11 @@ What is copied, and when:
   sits ahead of the source's relays.
 - Each copy is reduced to the source's first `sensory_channels` channels and
   decoded the way the source's bridge decodes it (`spikes_from_transport` at
-  the source's width), then sent in sparse form. Gail's text pattern is 128
-  channels wide and the shared brain 32: the source keeps channels 0..32 and
-  so does the copy. A shadow with more sensory channels (a NAO+ body) gets
-  nothing on the extra channels from the feed.
+  the source's width), then sent in sparse form. A sender wider than the
+  source is cut to the source's channels, and so is its copy (Gail's mirror
+  sends 32 channels, its configured `sensory_size`, matching the shared
+  brain). A shadow with more sensory channels (a NAO+ body) gets nothing on
+  the extra channels from the feed.
 
 Residual coupling, stated plainly: the copies use the orchestrator's CPU, its
 state lock (reads; the relay drain's transport bookkeeping takes the write
@@ -318,6 +326,10 @@ release; keep the M0 archive and the final owner backups.
   `feat/shared-brain-regrow-alongside` (draft PR). Shadow feed, seed, tests,
   this plan. Nothing deployed; no cluster state changed. Read-only look at the
   orchestrator status at 00:20 UTC (below).
+- 2026-12-13 ~09:00 UTC: owner accepted the recommended decisions O1-O10 and
+  said to merge after the #136 pin deploy. Rebased on `main` `c80d3593`
+  (#136); the seed reuses #136's operating-band rule; the Gail-width claim
+  corrected (Surprises).
 
 ## Validation and acceptance
 
@@ -326,7 +338,7 @@ release; keep the M0 archive and the final owner backups.
 All with `--features growth3d`, debug, on the laptop:
 
 - `shadow_feed::tests` (12): parsing and rejection rules, width checks,
-  frame and batch copies (a 128-wide Gail batch reduced to 32 channels; a
+  frame and batch copies (a 128-wide AER batch reduced to 32 channels; a
   wider shadow sees only the source's channels), 1,000 offers into a full
   queue return at once (2 enqueued, 998 counted), frames never crowd out
   batches, closed queues, capacity bounds.
@@ -495,11 +507,13 @@ seed is inert unless a startup spec names it.
 
 ## Surprises & Discoveries
 
-- Gail's text pattern is 128 channels wide and the shared brain 32:
-  `spikes_from_transport` drops out-of-range indices, so about three quarters
-  of the text spikes never reach the brain today. In a NAO+ brain the same
-  indices would land on body channels. The shadow feed reproduces exactly
-  what the source sees; widening Gail's input is a separate decision (O4).
+- Corrected 13 Dec 2026: an earlier draft said Gail's text pattern is 128
+  channels wide and three quarters of it is dropped. It is not: Gail's
+  `text_to_spikes` encodes at the transport's `sensory_size`, 32 by the code
+  default (`gail/src/config.rs`) and by the swarmhpc role default
+  (`continuum_tenant_gail_aarnn_sensory_size: 32`), with no live override.
+  The mirror fills the shared brain's 32 channels exactly. Giving Gail its own
+  channels in a NAO+ brain is still an O4 follow-up.
 - The orchestrator's startup loader expands a clumped configuration with one
   hidden layer to the design's default (six for HumanBrain), so a literal
   one-founder HumanBrain seed would start as six layers of one founder. The
@@ -544,7 +558,16 @@ Decided in this branch:
   source's width; it is checked against the configuration and logged).
 - Base on `origin/main`, not on #136.
 
-Open owner decisions, O1-O10 (recommendation first):
+Owner decisions, O1-O10. On 13 Dec 2026 the owner accepted the recommended
+option of each ("merge #137 with the recommended decisions after the
+deploy"): O1 (a) two hidden layers of one founder; O2 `shared-brain-gen2`;
+O3 (a) `mg_block` with the operating-band rule; O4 (a) 32/16 during the
+shadow period, NAO+ at or after the switch; O5 the operator route is enough
+for the shadow period (see O5); O6 all layers on native-qc03, warm copy on
+qc04, no growth cap, review at about 2,000 hidden neurons; O7 P1-P5 for at
+least seven days with two consecutive daily passes; O8 M2 and M3 in the next
+release window after step E; O9 seven days with the old brain fed; O10 (a)
+the hot-reloaded brain-id alias (separate PR). The options as they were put:
 
 - **O1. Seed shape.** (a) Two hidden layers, one founder each: the old
   brain's shape, works on today's engine. Recommended. (b) Six layers, one
@@ -565,10 +588,16 @@ Open owner decisions, O1-O10 (recommendation first):
   at or after the switch, at a restart (the startup I/O alignment resizes a
   snapshot to a new contract). Recommended. (b) NAO+ from the start: the
   shadow feed fills only the first 32 channels, the rest stay silent until a
-  NAO+ body drives it. Either way, decide whether Gail's 128-wide text
-  pattern should get its own channels.
+  NAO+ body drives it. Either way, decide whether Gail's text input should
+  get its own channels in a NAO+ brain.
 - **O5. INV-017.** Is the operator-set shadow route enough, or should the
-  shadow also carry a grant record?
+  shadow also carry a grant record? Recommended and accepted: the route is
+  enough for the shadow period. It is explicit (a named route in the
+  operator's file), scoped (one source to one target, the source's channels,
+  input only; the shadow has no output binding), revocable without a restart
+  (remove the route) and visible (logged when installed, with delivered and
+  dropped counters). The peripheral grants that M3 adds for the new brain
+  serve the switch-over, when clients send to it directly.
 - **O6. Placement.** All layers pinned to native-qc03 (owns nothing today,
   43 GB free), one shard while small so each backup is a whole network; warm
   copy on qc04; scale out before any depth cut. Whether to cap its growth

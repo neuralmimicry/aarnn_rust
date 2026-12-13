@@ -21,10 +21,11 @@
 //!   layer, so the layer count is fixed here; two is the old brain's.
 //!   (A configuration with one hidden layer is expanded to the HumanBrain
 //!   default of six layers by the orchestrator's startup loader.)
-//! - the Mg2+ block (`mg_block`) with NMDA ratios set by the operating-band
-//!   rule ([`band_rule_nmda_ratio`]): under the block each type's synapses
-//!   pass the glutamatergic charge per event that the human profile's ratio
-//!   passes under the legacy gate it was tuned with;
+//! - the Mg2+ block (`mg_block`) with NMDA ratios set by the NMDA retune's
+//!   operating-band rule ([`mg_equivalent_nmda_ratio`], #136; a regrown
+//!   network has no measured operating point): under the block each type's
+//!   synapses pass the glutamatergic charge per event that the human
+//!   profile's ratio passes under the legacy gate it was tuned with;
 //! - an explicit laminar axis (depth along z, both hemispheres in every
 //!   layer) and an explicit distributed, sharded policy with one shard, so
 //!   the startup loader never rewrites the file (`migrate_legacy_import`).
@@ -32,11 +33,9 @@
 //! Growth stays on and no kernel is simplified: the seed only fixes the
 //! starting shape, the I/O contract and the NMDA gate.
 
-use crate::aarnn::dynamics::{MgBlock, legacy_nmda_input_gate};
-use crate::config::{
-    AarnnBioParams, AarnnLaminarAxis, ClumpingDesign, IzhikevichParams, NetworkConfig,
-    NmdaGateModel,
-};
+use crate::aarnn::dynamics::MgBlock;
+use crate::aarnn::nmda_retune::mg_equivalent_nmda_ratio;
+use crate::config::{AarnnLaminarAxis, ClumpingDesign, NetworkConfig, NmdaGateModel};
 use crate::deployment::{ExecutionMode, ExecutionScope};
 
 /// Proposed network id of the regrown shared brain (an owner decision).
@@ -65,9 +64,6 @@ pub const SEED_AARNN_DEPTH: usize = 6;
 /// zebrafish 0.2142-0.2811; docs/qa/nmda-mg-block-retune.md). Every type of
 /// the seed must lie inside it.
 pub const BIOLOGICAL_NMDA_RATIO_SPAN: (f64, f64) = (0.1375, 0.3333);
-
-/// Evaluation points of the gate averages over an operating band.
-const BAND_POINTS: usize = 401;
 
 /// The regrown shared brain's seed configuration.
 pub fn regrow_seed_config() -> NetworkConfig {
@@ -101,9 +97,9 @@ pub fn regrow_seed_config() -> NetworkConfig {
     );
     for neuron_type in &mut cfg.neuron_types {
         neuron_type.bio_params.nmda_ratio =
-            band_rule_nmda_ratio(&neuron_type.bio_params, sensitivity, block);
+            mg_equivalent_nmda_ratio(&neuron_type.bio_params, sensitivity, block);
     }
-    cfg.aarnn_bio.nmda_ratio = band_rule_nmda_ratio(&cfg.aarnn_bio, sensitivity, block);
+    cfg.aarnn_bio.nmda_ratio = mg_equivalent_nmda_ratio(&cfg.aarnn_bio, sensitivity, block);
     cfg.aarnn_nmda_gate_model = NmdaGateModel::MgBlock;
 
     cfg.deployment.modes.clear();
@@ -123,82 +119,15 @@ pub fn regrow_seed_json() -> String {
     json
 }
 
-/// Membrane potentials (mV) over which a type's NMDA input decides whether
-/// it fires: for a spiking type, from its resting potential to the
-/// potential where it starts to fire (the two fixed points of the
-/// Izhikevich model with the type's preset and tonic current); for a graded
-/// type, from rest to half-maximal release.
-pub fn operating_band_mv(bio: &AarnnBioParams) -> (f64, f64) {
-    if bio.graded_enabled {
-        // A graded cell: from rest to half-maximal release.
-        let (rest, top) = (bio.graded_v_rest_mv, bio.graded_release_v_half_mv);
-        return if rest.is_finite() && top.is_finite() && top > rest {
-            (rest, top)
-        } else {
-            (-70.0, -50.0)
-        };
-    }
-    let preset = IzhikevichParams::from_preset(&bio.izh_preset, 1.0);
-    let k = 5.0 - preset.recovery_sensitivity_b;
-    let tonic = if bio.tonic_current.is_finite() {
-        bio.tonic_current
-    } else {
-        0.0
-    };
-    let discriminant = k * k - 4.0 * 0.04 * (140.0 + tonic);
-    if discriminant > 1.0e-9 && k.is_finite() {
-        let root = discriminant.sqrt();
-        ((-k - root) / 0.08, (-k + root) / 0.08)
-    } else {
-        let apex = -k / 0.08;
-        if apex.is_finite() {
-            (apex - 20.0, apex)
-        } else {
-            (-70.0, -50.0)
-        }
-    }
-}
-
-/// The NMDA ratio that gives `bio`'s synapses under `block` the
-/// glutamatergic charge per event they have under the legacy gate at
-/// `sensitivity` with their current ratio, averaged over the type's
-/// operating band ([`operating_band_mv`]).
-///
-/// The charge of one event per unit weight is
-/// `Q = (1 - r) tau_AMPA + r g tau_NMDA`, with `g` the mean gate factor over
-/// the band, so `r' = (Q_legacy - tau_AMPA) / (g_mg tau_NMDA - tau_AMPA)`.
-/// This is the rule of the NMDA retune (draft PR #136) for a network with no
-/// measured operating point; a regrown network has none. Bounded to [0, 1];
-/// a type without NMDA keeps 0.
-pub fn band_rule_nmda_ratio(bio: &AarnnBioParams, sensitivity: f64, block: MgBlock) -> f64 {
-    let r = bio.nmda_ratio;
-    if !(r.is_finite() && r > 0.0) {
-        return r;
-    }
-    let (lo, hi) = operating_band_mv(bio);
-    let s = sensitivity.max(0.0);
-    let (mut g_legacy, mut g_mg) = (0.0, 0.0);
-    for k in 0..BAND_POINTS {
-        let v = lo + (hi - lo) * k as f64 / (BAND_POINTS - 1) as f64;
-        g_legacy += legacy_nmda_input_gate(s, v);
-        g_mg += block.conductance_gate(v);
-    }
-    g_legacy /= BAND_POINTS as f64;
-    g_mg /= BAND_POINTS as f64;
-    let tau_a = bio.ampa_tau_ms.max(1.0e-6);
-    let tau_n = bio.nmda_tau_ms.max(1.0e-6);
-    let q_legacy = (1.0 - r) * tau_a + r * g_legacy * tau_n;
-    let denominator = g_mg * tau_n - tau_a;
-    if !(denominator.is_finite() && denominator > 0.0) {
-        return r;
-    }
-    ((q_legacy - tau_a) / denominator).clamp(0.0, 1.0)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{LIFParams, STDPParams};
+    use crate::aarnn::dynamics::legacy_nmda_input_gate;
+    use crate::aarnn::nmda_retune::operating_range_mv;
+    use crate::config::{AarnnBioParams, LIFParams, STDPParams};
+
+    /// Evaluation points of this test's own gate averages.
+    const BAND_POINTS: usize = 401;
     use crate::runner::Runner;
     use crate::sim::{Learning, NeuronModel};
 
@@ -308,8 +237,8 @@ mod tests {
         for neuron_type in &profile.neuron_types {
             let bio = &neuron_type.bio_params;
             let r = bio.nmda_ratio;
-            let r2 = band_rule_nmda_ratio(bio, s, block);
-            let (lo, hi) = operating_band_mv(bio);
+            let r2 = mg_equivalent_nmda_ratio(bio, s, block);
+            let (lo, hi) = operating_range_mv(bio);
             assert!(lo < hi, "{}: band {lo}..{hi}", neuron_type.name);
             let mean = |f: &dyn Fn(f64) -> f64| {
                 (0..BAND_POINTS)
@@ -333,7 +262,7 @@ mod tests {
             izh_preset: "RS".to_owned(),
             ..AarnnBioParams::default()
         };
-        let (rest, top) = operating_band_mv(&rs);
+        let (rest, top) = operating_range_mv(&rs);
         assert!((rest + 70.0).abs() < 0.5 && (top + 50.0).abs() < 0.5);
     }
 

@@ -747,8 +747,9 @@ mod tests {
 
     #[test]
     fn a_batch_copy_is_decoded_like_the_source_bridge_decodes_it() {
-        // Gail's mirror encodes a 128-channel text pattern as AER; a 32-wide
-        // source keeps only its first 32 channels, and so does the copy.
+        // A sender wider than the source (a 128-channel AER pattern; Gail's
+        // mirror sends 32, its configured sensory_size) is decoded to the
+        // source's 32 channels, and so is the copy.
         let mut pattern = vec![0i8; 128];
         for index in [1usize, 5, 31, 32, 64, 127] {
             pattern[index] = 1;
