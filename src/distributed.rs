@@ -2109,28 +2109,58 @@ async fn resolve_discovery_targets() -> Vec<SocketAddr> {
     resolved
 }
 
-fn peer_id_from_remote_addr(state: &NodeState, remote_addr: Option<SocketAddr>) -> Option<String> {
-    let remote = remote_addr?;
-    for (node_id, addr) in &state.peers {
-        if let Some((host, port)) = split_host_port(addr) {
-            if port != remote.port() {
-                continue;
-            }
-            if host == remote.ip().to_string() {
-                return Some(node_id.clone());
-            }
-            if host == "0.0.0.0" {
-                return Some(node_id.clone());
-            }
-            if host.eq_ignore_ascii_case("localhost") && remote.ip().is_loopback() {
-                return Some(node_id.clone());
-            }
-            if host == "127.0.0.1" && remote.ip().is_loopback() {
-                return Some(node_id.clone());
-            }
-        }
+/// Identify the registered peer that opened an incoming legacy spike stream,
+/// so that the orchestrator does not relay the sender's own batches back to
+/// it.
+///
+/// The TCP source port of the stream is ephemeral, so only the remote IP can
+/// be compared with a peer's registered listen address, and an IP alone does
+/// not name the sender: several nodes can share a host, and a NATed or
+/// masqueraded client (such as a pod-network web UI streaming sensory frames)
+/// can arrive from a worker host's address. The stream's sender hint is
+/// therefore required, and it is accepted only when the peer it names is
+/// registered at the stream's remote IP. Anything else excludes nobody,
+/// which costs one redundant relay; a wrong exclusion would withhold the
+/// sender's batches from another node.
+fn spike_stream_sender_peer_id(
+    peers: &HashMap<String, String>,
+    remote_addr: Option<SocketAddr>,
+    sender_hint: Option<&str>,
+) -> Option<String> {
+    let remote_ip = remote_addr?.ip().to_canonical();
+    let hint = sender_hint.map(str::trim).filter(|hint| !hint.is_empty())?;
+    let (host, _listen_port) = split_host_port(peers.get(hint)?)?;
+    registered_host_is_remote_ip(&host, remote_ip).then(|| hint.to_owned())
+}
+
+/// Whether a peer's registered listen host is the given remote IP. A
+/// loopback registration matches any loopback remote. Wildcard
+/// registrations (`0.0.0.0`, `::`) and unresolved host names never match.
+fn registered_host_is_remote_ip(host: &str, remote_ip: std::net::IpAddr) -> bool {
+    if host.eq_ignore_ascii_case("localhost") {
+        return remote_ip.is_loopback();
     }
-    None
+    let Ok(registered) = host.parse::<std::net::IpAddr>() else {
+        return false;
+    };
+    let registered = registered.to_canonical();
+    if registered.is_unspecified() {
+        false
+    } else if registered.is_loopback() {
+        remote_ip.is_loopback()
+    } else {
+        registered == remote_ip
+    }
+}
+
+/// Build a legacy spike stream request. It carries the live node session
+/// when that profile is on, and otherwise the sender's plain node ID hint,
+/// so that the orchestrator can skip relaying the sender's batches back to
+/// it (see `spike_stream_sender_peer_id`).
+fn spike_stream_request<T>(payload: T, sender_node_id: &str) -> Result<Request<T>, String> {
+    let mut request = authenticated_request(payload, sender_node_id)?;
+    crate::node_auth::attach_node_id_hint(&mut request, sender_node_id);
+    Ok(request)
 }
 
 #[cfg(feature = "openmpi")]
@@ -8515,6 +8545,14 @@ struct SpikeStreamHandle {
     tx: mpsc::Sender<SpikeBatch>,
 }
 
+/// The persistent spike stream to a peer, as seen under a read lock.
+enum SpikeStreamLookup {
+    Open(mpsc::Sender<SpikeBatch>),
+    /// The stored stream has closed and must be evicted under a write lock.
+    Closed,
+    Missing,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SpikeTransportMethod {
     Mpi,
@@ -8895,7 +8933,11 @@ pub struct NodeState {
     /// Serialises durable outbox reservation and acknowledgement of each
     /// causal batch. A sender must not append the same peer concurrently.
     causal_send_guard: std::sync::Arc<tokio::sync::Mutex<()>>,
-    spike_transport_stats: HashMap<String, SpikeTransportStats>,
+    /// Per-peer spike transport latency and failure statistics. They have
+    /// their own lock so that recording the outcome of a send needs only a
+    /// read lock on the node state: legacy sends run once per target per
+    /// step, and heartbeats and incoming batches read the same state.
+    spike_transport_stats: std::sync::Mutex<HashMap<String, SpikeTransportStats>>,
     #[cfg(feature = "openmpi")]
     mpi_receiver_started: bool,
 
@@ -9169,6 +9211,40 @@ impl NodeState {
         self.network_peers.retain(|_, peers| !peers.is_empty());
     }
 
+    fn lock_spike_transport_stats(
+        &self,
+    ) -> std::sync::MutexGuard<'_, HashMap<String, SpikeTransportStats>> {
+        self.spike_transport_stats
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Look up the persistent spike stream to `key` without mutating the
+    /// state, so that the common case of an open stream needs only a read
+    /// lock.
+    fn spike_stream_sender(&self, key: &str) -> SpikeStreamLookup {
+        match self.spike_streams.get(key) {
+            Some(handle) if !handle.tx.is_closed() => SpikeStreamLookup::Open(handle.tx.clone()),
+            Some(_) => SpikeStreamLookup::Closed,
+            None => SpikeStreamLookup::Missing,
+        }
+    }
+
+    /// Evict the persistent spike stream to `key` if it has closed. The
+    /// stream is checked again here because another task may have replaced
+    /// it since it was seen closed under a read lock; an open replacement is
+    /// kept and returned.
+    fn evict_closed_spike_stream(&mut self, key: &str) -> Option<mpsc::Sender<SpikeBatch>> {
+        match self.spike_stream_sender(key) {
+            SpikeStreamLookup::Open(sender) => Some(sender),
+            SpikeStreamLookup::Closed => {
+                self.spike_streams.remove(key);
+                None
+            }
+            SpikeStreamLookup::Missing => None,
+        }
+    }
+
     fn choose_spike_transport(
         &self,
         key: &str,
@@ -9183,7 +9259,8 @@ impl NodeState {
             available.push(SpikeTransportMethod::Mpi);
         }
 
-        let Some(stats) = self.spike_transport_stats.get(key) else {
+        let stats_by_peer = self.lock_spike_transport_stats();
+        let Some(stats) = stats_by_peer.get(key) else {
             return if has_mpi {
                 SpikeTransportMethod::Mpi
             } else if has_stream {
@@ -9249,7 +9326,7 @@ impl NodeState {
     }
 
     fn record_spike_transport_success(
-        &mut self,
+        &self,
         key: &str,
         method: SpikeTransportMethod,
         elapsed: Duration,
@@ -9264,10 +9341,8 @@ impl NodeState {
         }
 
         let sample_us = elapsed.as_micros() as f64;
-        let stats = self
-            .spike_transport_stats
-            .entry(key.to_string())
-            .or_default();
+        let mut stats_by_peer = self.lock_spike_transport_stats();
+        let stats = stats_by_peer.entry(key.to_string()).or_default();
         let prev_pref = stats.preferred;
 
         match method {
@@ -9312,11 +9387,9 @@ impl NodeState {
         }
     }
 
-    fn record_spike_transport_failure(&mut self, key: &str, method: SpikeTransportMethod) {
-        let stats = self
-            .spike_transport_stats
-            .entry(key.to_string())
-            .or_default();
+    fn record_spike_transport_failure(&self, key: &str, method: SpikeTransportMethod) {
+        let mut stats_by_peer = self.lock_spike_transport_stats();
+        let stats = stats_by_peer.entry(key.to_string()).or_default();
         match method {
             SpikeTransportMethod::Mpi => {
                 stats.mpi_fail_streak = stats.mpi_fail_streak.saturating_add(1);
@@ -9591,7 +9664,7 @@ impl DistributedNode {
                 spike_stream_backoff: HashMap::new(),
                 spike_drop_counts: HashMap::new(),
                 causal_send_guard: std::sync::Arc::new(tokio::sync::Mutex::new(())),
-                spike_transport_stats: HashMap::new(),
+                spike_transport_stats: std::sync::Mutex::new(HashMap::new()),
                 #[cfg(feature = "openmpi")]
                 mpi_receiver_started: false,
                 nodes: HashMap::new(),
@@ -13344,7 +13417,7 @@ impl DistributedNode {
         let (tx, rx) = mpsc::channel::<SpikeBatch>(batches.len().clamp(1, 256));
         let outbound = tokio_stream::wrappers::ReceiverStream::new(rx);
         let sender_node_id = self.state.read().await.node_id.clone();
-        let request = authenticated_request(outbound, &sender_node_id)?;
+        let request = spike_stream_request(outbound, &sender_node_id)?;
         let response = client
             .stream_spikes(request)
             .await
@@ -13393,7 +13466,7 @@ impl DistributedNode {
             let (tx, rx) = mpsc::channel::<SpikeBatch>(256);
             let outbound = tokio_stream::wrappers::ReceiverStream::new(rx);
             let sender_node_id = node.state.read().await.node_id.clone();
-            let request = match authenticated_request(outbound, &sender_node_id) {
+            let request = match spike_stream_request(outbound, &sender_node_id) {
                 Ok(request) => request,
                 Err(error) => {
                     nm_err!(
@@ -13975,24 +14048,32 @@ impl DistributedNode {
                 #[cfg(not(feature = "openmpi"))]
                 let mpi_rank_opt: Option<i32> = None;
 
+                // Sending on an open stream is the steady state, once per
+                // target per step. It holds only read locks on the node
+                // state, which heartbeats and incoming batches also read; the
+                // write lock is taken only to evict a closed stream.
+                let has_mpi = mpi_rank_opt.is_some();
                 let (sender_opt, preferred_transport) = {
-                    let mut state = node.state.write().await;
-                    let sender_opt = if let Some(handle) = state.spike_streams.get(&key) {
-                        if !handle.tx.is_closed() {
-                            Some(handle.tx.clone())
-                        } else {
-                            state.spike_streams.remove(&key);
-                            None
+                    let state = node.state.read().await;
+                    let lookup = state.spike_stream_sender(&key);
+                    match lookup {
+                        SpikeStreamLookup::Open(sender) => {
+                            let preferred = state.choose_spike_transport(&key, true, has_mpi);
+                            (Some(sender), preferred)
                         }
-                    } else {
-                        None
-                    };
-                    let preferred = state.choose_spike_transport(
-                        &key,
-                        sender_opt.is_some(),
-                        mpi_rank_opt.is_some(),
-                    );
-                    (sender_opt, preferred)
+                        SpikeStreamLookup::Missing => {
+                            let preferred = state.choose_spike_transport(&key, false, has_mpi);
+                            (None, preferred)
+                        }
+                        SpikeStreamLookup::Closed => {
+                            drop(state);
+                            let mut state = node.state.write().await;
+                            let sender_opt = state.evict_closed_spike_stream(&key);
+                            let preferred =
+                                state.choose_spike_transport(&key, sender_opt.is_some(), has_mpi);
+                            (sender_opt, preferred)
+                        }
+                    }
                 };
 
                 let mut methods = vec![preferred_transport];
@@ -14020,7 +14101,7 @@ impl DistributedNode {
                     match method {
                         SpikeTransportMethod::Mpi => {
                             let Some(dest_rank) = mpi_rank_opt else {
-                                let mut state = node.state.write().await;
+                                let state = node.state.read().await;
                                 state.record_spike_transport_failure(&key, method);
                                 continue;
                             };
@@ -14030,7 +14111,7 @@ impl DistributedNode {
                                 .await
                             {
                                 Ok(()) => {
-                                    let mut state = node.state.write().await;
+                                    let state = node.state.read().await;
                                     state.record_spike_transport_success(
                                         &key,
                                         method,
@@ -14042,14 +14123,14 @@ impl DistributedNode {
                                 }
                                 Err(e) => {
                                     nm_err!("[warn] MPI spike forwarding to {} failed: {}", key, e);
-                                    let mut state = node.state.write().await;
+                                    let state = node.state.read().await;
                                     state.record_spike_transport_failure(&key, method);
                                 }
                             }
                         }
                         SpikeTransportMethod::PersistentStream => {
                             let Some(sender) = sender_opt.clone() else {
-                                let mut state = node.state.write().await;
+                                let state = node.state.read().await;
                                 state.record_spike_transport_failure(&key, method);
                                 continue;
                             };
@@ -14068,7 +14149,7 @@ impl DistributedNode {
                             }
 
                             if sent_count == remaining.len() {
-                                let mut state = node.state.write().await;
+                                let state = node.state.read().await;
                                 state.record_spike_transport_success(
                                     &key,
                                     method,
@@ -14079,14 +14160,17 @@ impl DistributedNode {
                             }
 
                             remaining = remaining.split_off(sent_count);
-                            let mut state = node.state.write().await;
-                            state.record_spike_transport_failure(&key, method);
                             if stream_closed {
-                                state.spike_streams.remove(&key);
+                                let mut state = node.state.write().await;
+                                state.record_spike_transport_failure(&key, method);
+                                state.evict_closed_spike_stream(&key);
                                 state.spike_stream_backoff.insert(
                                     key.clone(),
                                     std::time::Instant::now() + Duration::from_secs(2),
                                 );
+                            } else {
+                                let state = node.state.read().await;
+                                state.record_spike_transport_failure(&key, method);
                             }
                         }
                         SpikeTransportMethod::BurstStream => {
@@ -14099,7 +14183,7 @@ impl DistributedNode {
                             .await;
                             match burst_result {
                                 Ok(Ok(())) => {
-                                    let mut state = node.state.write().await;
+                                    let state = node.state.read().await;
                                     state.record_spike_transport_success(
                                         &key,
                                         method,
@@ -14115,7 +14199,7 @@ impl DistributedNode {
                                         key,
                                         e
                                     );
-                                    let mut state = node.state.write().await;
+                                    let state = node.state.read().await;
                                     state.record_spike_transport_failure(&key, method);
                                 }
                                 Err(_) => {
@@ -14124,7 +14208,7 @@ impl DistributedNode {
                                         key,
                                         spike_burst_timeout()
                                     );
-                                    let mut state = node.state.write().await;
+                                    let state = node.state.read().await;
                                     state.record_spike_transport_failure(&key, method);
                                 }
                             }
@@ -14374,7 +14458,7 @@ impl DistributedNode {
         // borrow the state through two incompatible paths.
         let runtime_metrics_snapshot = state.network_runtime_metrics.clone();
         let node_statuses_snapshot = state.nodes.clone();
-        let transport_stats_snapshot = state.spike_transport_stats.clone();
+        let transport_stats_snapshot = state.lock_spike_transport_stats().clone();
         // G: an evicted node's load records outlive its eviction by a grace,
         // so a node that comes back still running its load keeps it.
         let record_grace = evicted_record_grace();
@@ -17669,6 +17753,8 @@ impl DistributedNeuromorphic for DistributedNode {
             ));
         }
         let remote_addr = request.remote_addr();
+        // Metadata does not survive `into_inner`.
+        let sender_hint = crate::node_auth::node_id_hint(request.metadata());
         let mut stream = request.into_inner();
         let node = self.clone();
 
@@ -17685,7 +17771,11 @@ impl DistributedNeuromorphic for DistributedNode {
                 let exclude_node = {
                     let state_lock = node.state.read().await;
                     if state_lock.is_orchestrator {
-                        peer_id_from_remote_addr(&state_lock, remote_addr)
+                        spike_stream_sender_peer_id(
+                            &state_lock.peers,
+                            remote_addr,
+                            sender_hint.as_deref(),
+                        )
                     } else {
                         None
                     }
@@ -23793,6 +23883,174 @@ mod tests {
         std::fs::remove_dir_all(&directory).expect("remove test directory");
     }
 
+    /// A worker that falls back to the orchestrator names itself on its spike
+    /// stream. The orchestrator relays the batch to the network's other
+    /// shards but not back to the sender, although both workers share the
+    /// loopback address and the stream's source port is ephemeral.
+    #[tokio::test]
+    async fn orchestrator_does_not_relay_a_batch_back_to_its_sender() {
+        use proto::distributed_neuromorphic_server::DistributedNeuromorphicServer;
+        use tokio_stream::wrappers::TcpListenerStream;
+
+        async fn serve(
+            node: DistributedNode,
+        ) -> (
+            String,
+            tokio::sync::oneshot::Sender<()>,
+            tokio::task::JoinHandle<()>,
+        ) {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind node");
+            let address = format!("http://{}", listener.local_addr().expect("address"));
+            let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+            let server = tokio::spawn(async move {
+                tonic::transport::Server::builder()
+                    .add_service(DistributedNeuromorphicServer::new(node))
+                    .serve_with_incoming_shutdown(TcpListenerStream::new(listener), async move {
+                        let _ = shutdown_rx.await;
+                    })
+                    .await
+                    .expect("serve node");
+            });
+            (address, shutdown_tx, server)
+        }
+
+        // The receiving shard hosts the network.
+        let receiver = DistributedNode::new("receiver-worker".to_owned(), false);
+        let config = NetworkConfig::default();
+        receiver.state.write().await.insert_managed_network(
+            "relay-brain".to_owned(),
+            ManagedNetwork::new(
+                "relay-brain".to_owned(),
+                Runner::new(
+                    LIFParams::default(),
+                    STDPParams::default(),
+                    config.clone(),
+                    NeuronModel::Lif,
+                    Learning::Stdp,
+                ),
+                config,
+                NeuronModel::Lif,
+                Learning::Stdp,
+                LIFParams::default(),
+                STDPParams::default(),
+            ),
+        );
+        let receiver_mailbox = receiver
+            .state
+            .read()
+            .await
+            .sensory_ingress_mailboxes
+            .get("relay-brain")
+            .cloned()
+            .expect("receiver mailbox");
+        let (receiver_address, receiver_shutdown, receiver_server) = serve(receiver).await;
+
+        // The sender's registered listen address only accepts TCP, so a
+        // relay back to the sender shows up as a connection to it.
+        let sender_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind sender listen address");
+        let sender_address = format!(
+            "http://{}",
+            sender_listener.local_addr().expect("sender address")
+        );
+
+        let orchestrator = DistributedNode::new("orchestrator".to_owned(), true);
+        {
+            let mut state = orchestrator.state.write().await;
+            state
+                .peers
+                .insert("sender-worker".to_owned(), sender_address);
+            state
+                .peers
+                .insert("receiver-worker".to_owned(), receiver_address);
+            let layer = |index: u32| LayerRange {
+                layers: vec![index],
+                ..Default::default()
+            };
+            state.network_registry.insert(
+                "relay-brain".to_owned(),
+                NetworkStatus {
+                    distribution: HashMap::from([
+                        ("sender-worker".to_owned(), layer(0)),
+                        ("receiver-worker".to_owned(), layer(1)),
+                    ]),
+                    ..Default::default()
+                },
+            );
+        }
+        let (orchestrator_address, orchestrator_shutdown, orchestrator_server) =
+            serve(orchestrator.clone()).await;
+
+        let sender = DistributedNode::new("sender-worker".to_owned(), false);
+        sender
+            .send_spike_batches_to(
+                "relay-brain",
+                &[SpikeBatch {
+                    network_id: "relay-brain".to_owned(),
+                    layer_index: 0,
+                    step_index: 5,
+                    spike_indices: vec![1],
+                    is_backward: false,
+                    aer_payload: Vec::new(),
+                    aer_base: 0,
+                    membrane_v: Vec::new(),
+                }],
+                vec![("orchestrator".to_owned(), orchestrator_address)],
+            )
+            .await;
+
+        let newest_at_receiver = || {
+            lock_external_sensory_ingress(&receiver_mailbox)
+                .remote_layers
+                .batches
+                .get(&(false, 0))
+                .map(|(_, batch)| batch.step_index)
+        };
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while newest_at_receiver() != Some(5) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the receiving shard got {:?}",
+                newest_at_receiver()
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        // The relay queues every target before the first send, so a relay
+        // back to the sender would already be connecting.
+        assert!(
+            tokio::time::timeout(Duration::from_millis(500), sender_listener.accept())
+                .await
+                .is_err(),
+            "the orchestrator relayed the sender's own batch back to it"
+        );
+        assert!(
+            !orchestrator
+                .spike_relay_queues
+                .lock()
+                .expect("relay queues")
+                .contains_key("sender-worker")
+        );
+        assert!(
+            orchestrator
+                .state
+                .read()
+                .await
+                .lock_spike_transport_stats()
+                .get("sender-worker")
+                .is_none()
+        );
+
+        // Streams stay open; do not wait for a graceful shutdown.
+        drop(orchestrator_shutdown);
+        drop(receiver_shutdown);
+        orchestrator_server.abort();
+        receiver_server.abort();
+    }
+
     /// Graded (non-spiking) cells release transmitter as a function of
     /// voltage, so a boundary layer containing them carries its membrane
     /// voltages; the receiving shard admits them with the layer's spikes.
@@ -25833,7 +26091,7 @@ mod tests {
     #[tokio::test]
     async fn spike_transport_fails_over_after_stream_failures() {
         let node = DistributedNode::new("test-node".to_string(), false);
-        let mut state = node.state.write().await;
+        let state = node.state.read().await;
         for _ in 0..SPIKE_FAILOVER_STREAK {
             state.record_spike_transport_failure("peer-b", SpikeTransportMethod::PersistentStream);
         }
@@ -25846,7 +26104,7 @@ mod tests {
     #[tokio::test]
     async fn spike_transport_prefers_lower_latency_path() {
         let node = DistributedNode::new("test-node".to_string(), false);
-        let mut state = node.state.write().await;
+        let state = node.state.read().await;
         state.record_spike_transport_success(
             "peer-c",
             SpikeTransportMethod::PersistentStream,
@@ -25866,7 +26124,7 @@ mod tests {
     #[tokio::test]
     async fn spike_transport_prefers_mpi_when_lowest_latency() {
         let node = DistributedNode::new("test-node".to_string(), false);
-        let mut state = node.state.write().await;
+        let state = node.state.read().await;
         state.record_spike_transport_success(
             "peer-d",
             SpikeTransportMethod::PersistentStream,
@@ -25886,6 +26144,258 @@ mod tests {
             state.choose_spike_transport("peer-d", true, true),
             SpikeTransportMethod::Mpi
         );
+    }
+
+    fn registered_peers(entries: &[(&str, &str)]) -> HashMap<String, String> {
+        entries
+            .iter()
+            .map(|(node_id, address)| ((*node_id).to_owned(), (*address).to_owned()))
+            .collect()
+    }
+
+    fn stream_from(address: &str) -> Option<SocketAddr> {
+        Some(address.parse().expect("socket address"))
+    }
+
+    /// The orchestrator sees a stream's ephemeral source port, never the
+    /// sender's registered listen port, so the port takes no part.
+    #[test]
+    fn spike_stream_sender_matches_hinted_peer_despite_ephemeral_port() {
+        let peers = registered_peers(&[
+            ("worker-a", "http://10.0.0.5:50051"),
+            ("worker-b", "http://10.0.0.6:50051"),
+        ]);
+        assert_eq!(
+            spike_stream_sender_peer_id(&peers, stream_from("10.0.0.5:43122"), Some("worker-a"))
+                .as_deref(),
+            Some("worker-a")
+        );
+    }
+
+    /// An IP alone does not name the sender: a masqueraded client, such as
+    /// the web UI streaming sensory frames, can arrive from a worker host's
+    /// address, and excluding that worker would starve it of the frames.
+    #[test]
+    fn spike_stream_sender_needs_a_hint_even_on_a_unique_ip() {
+        let peers = registered_peers(&[("worker-a", "http://10.0.0.5:50051")]);
+        let from = stream_from("10.0.0.5:43122");
+        assert_eq!(spike_stream_sender_peer_id(&peers, from, None), None);
+        assert_eq!(spike_stream_sender_peer_id(&peers, from, Some("  ")), None);
+        assert_eq!(
+            spike_stream_sender_peer_id(&peers, None, Some("worker-a")),
+            None
+        );
+    }
+
+    #[test]
+    fn spike_stream_sender_never_matches_a_wildcard_registration() {
+        // The registered port even equals the stream's source port.
+        let peers = registered_peers(&[
+            ("worker-v4", "http://0.0.0.0:43122"),
+            ("worker-v6", "http://[::]:43122"),
+        ]);
+        for from in ["10.0.0.5:43122", "127.0.0.1:43122", "[::1]:43122"] {
+            for hint in ["worker-v4", "worker-v6"] {
+                assert_eq!(
+                    spike_stream_sender_peer_id(&peers, stream_from(from), Some(hint)),
+                    None,
+                    "{hint} from {from}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn spike_stream_sender_on_a_shared_ip_is_only_the_hinted_candidate() {
+        let peers = registered_peers(&[
+            ("worker-a", "http://10.0.0.5:50051"),
+            ("worker-b", "http://10.0.0.5:50052"),
+            ("worker-c", "http://10.0.0.9:50051"),
+            ("worker-d", "http://worker-d.example:50051"),
+        ]);
+        let from = stream_from("10.0.0.5:40000");
+        assert_eq!(spike_stream_sender_peer_id(&peers, from, None), None);
+        for hint in ["worker-a", "worker-b"] {
+            assert_eq!(
+                spike_stream_sender_peer_id(&peers, from, Some(hint)).as_deref(),
+                Some(hint)
+            );
+        }
+        // Registered at another IP, by host name, or not at all.
+        for hint in ["worker-c", "worker-d", "worker-unknown"] {
+            assert_eq!(
+                spike_stream_sender_peer_id(&peers, from, Some(hint)),
+                None,
+                "{hint}"
+            );
+        }
+    }
+
+    #[test]
+    fn spike_stream_sender_on_loopback_matches_loopback_registrations_only() {
+        let peers = registered_peers(&[
+            ("worker-v4", "http://127.0.0.1:50051"),
+            ("worker-v6", "http://[::1]:50052"),
+            ("worker-name", "localhost:50053"),
+            ("worker-lan", "http://10.0.0.5:50054"),
+        ]);
+        for from in ["127.0.0.1:40000", "[::1]:40000", "[::ffff:127.0.0.1]:40000"] {
+            for hint in ["worker-v4", "worker-v6", "worker-name"] {
+                assert_eq!(
+                    spike_stream_sender_peer_id(&peers, stream_from(from), Some(hint)).as_deref(),
+                    Some(hint),
+                    "{hint} from {from}"
+                );
+            }
+            // A loopback stream does not show that the sender is the node
+            // registered at a host address.
+            assert_eq!(
+                spike_stream_sender_peer_id(&peers, stream_from(from), Some("worker-lan")),
+                None,
+                "worker-lan from {from}"
+            );
+        }
+        // A remote stream never matches a loopback registration.
+        for hint in ["worker-v4", "worker-v6", "worker-name"] {
+            assert_eq!(
+                spike_stream_sender_peer_id(&peers, stream_from("10.0.0.5:40000"), Some(hint)),
+                None,
+                "{hint}"
+            );
+        }
+    }
+
+    /// A dual-stack listener reports an IPv4 client as IPv4-mapped IPv6.
+    #[test]
+    fn spike_stream_sender_matches_an_ipv4_mapped_remote() {
+        let peers = registered_peers(&[("worker-a", "http://10.0.0.5:50051")]);
+        assert_eq!(
+            spike_stream_sender_peer_id(
+                &peers,
+                stream_from("[::ffff:10.0.0.5]:40000"),
+                Some("worker-a")
+            )
+            .as_deref(),
+            Some("worker-a")
+        );
+    }
+
+    fn lock_test_batch(step: i64) -> SpikeBatch {
+        SpikeBatch {
+            network_id: "lock-brain".to_owned(),
+            layer_index: 0,
+            step_index: step,
+            spike_indices: vec![1],
+            is_backward: false,
+            aer_payload: Vec::new(),
+            aer_base: 0,
+            membrane_v: Vec::new(),
+        }
+    }
+
+    /// Sending on an open persistent stream, the per-step steady state, needs
+    /// no write lock on the node state: it completes, and records its
+    /// outcome, while another task holds a read lock as a heartbeat or an
+    /// incoming batch does.
+    #[tokio::test]
+    async fn spike_send_on_an_open_stream_takes_no_state_write_lock() {
+        let node = DistributedNode::new("sender".to_owned(), false);
+        let (tx, mut rx) = mpsc::channel::<SpikeBatch>(8);
+        node.state
+            .write()
+            .await
+            .spike_streams
+            .insert("peer-a".to_owned(), SpikeStreamHandle { tx });
+
+        let reader = node.state.read().await;
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            node.send_spike_batches_to(
+                "lock-brain",
+                &[lock_test_batch(7)],
+                vec![("peer-a".to_owned(), "http://127.0.0.1:9".to_owned())],
+            ),
+        )
+        .await
+        .expect("a send on an open stream waited for the state write lock");
+        let stats = reader
+            .lock_spike_transport_stats()
+            .get("peer-a")
+            .cloned()
+            .expect("the send outcome is recorded");
+        assert!(reader.spike_streams.contains_key("peer-a"));
+        drop(reader);
+
+        assert_eq!(rx.try_recv().expect("batch on the stream").step_index, 7);
+        assert!(stats.stream_ewma_us.is_some());
+        assert_eq!(stats.stream_fail_streak, 0);
+        assert_eq!(
+            stats.preferred,
+            Some(SpikeTransportMethod::PersistentStream)
+        );
+    }
+
+    /// A closed persistent stream is still evicted, and the send falls back
+    /// to a burst stream; with no peer listening the batch counts as dropped.
+    #[tokio::test]
+    async fn spike_send_evicts_a_closed_stream_and_counts_the_drop() {
+        let node = DistributedNode::new("sender".to_owned(), false);
+        let (tx, rx) = mpsc::channel::<SpikeBatch>(8);
+        drop(rx);
+        node.state
+            .write()
+            .await
+            .spike_streams
+            .insert("peer-a".to_owned(), SpikeStreamHandle { tx });
+        let unused = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let address = format!("http://{}", unused.local_addr().expect("address"));
+        drop(unused);
+
+        node.send_spike_batches_to(
+            "lock-brain",
+            &[lock_test_batch(8)],
+            vec![("peer-a".to_owned(), address)],
+        )
+        .await;
+
+        let state = node.state.read().await;
+        assert!(!state.spike_streams.contains_key("peer-a"));
+        assert_eq!(state.spike_drop_counts.get("peer-a"), Some(&1));
+        let stats = state
+            .lock_spike_transport_stats()
+            .get("peer-a")
+            .cloned()
+            .expect("the failed burst is recorded");
+        assert!(stats.burst_fail_streak >= 1);
+    }
+
+    /// The write-locked eviction checks the stream again: another task may
+    /// have replaced the closed stream with an open one in the meantime.
+    #[tokio::test]
+    async fn closed_spike_stream_eviction_keeps_an_open_replacement() {
+        let node = DistributedNode::new("sender".to_owned(), false);
+        let mut state = node.state.write().await;
+        let (open_tx, _open_rx) = mpsc::channel::<SpikeBatch>(1);
+        state.spike_streams.insert(
+            "peer-a".to_owned(),
+            SpikeStreamHandle {
+                tx: open_tx.clone(),
+            },
+        );
+        let kept = state
+            .evict_closed_spike_stream("peer-a")
+            .expect("the open replacement is kept");
+        assert!(kept.same_channel(&open_tx));
+        assert!(state.spike_streams.contains_key("peer-a"));
+
+        let (closed_tx, closed_rx) = mpsc::channel::<SpikeBatch>(1);
+        drop(closed_rx);
+        state
+            .spike_streams
+            .insert("peer-a".to_owned(), SpikeStreamHandle { tx: closed_tx });
+        assert!(state.evict_closed_spike_stream("peer-a").is_none());
+        assert!(!state.spike_streams.contains_key("peer-a"));
+        assert!(state.evict_closed_spike_stream("peer-a").is_none());
     }
 
     #[test]
@@ -25951,7 +26461,7 @@ mod tests {
             .await
             .choose_spike_transport("fixture-peer", true, false)
             .as_str();
-        let mut state = node.state.write().await;
+        let state = node.state.read().await;
         for _ in 0..SPIKE_FAILOVER_STREAK {
             state.record_spike_transport_failure(
                 "fixture-peer",
