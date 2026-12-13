@@ -499,11 +499,16 @@ pub struct AarnnBioParams {
 /// How the membrane potential acts on the NMDA branch of the synaptic filter
 /// (`aarnn::dynamics::NmdaGate`).
 ///
-/// Interim default (11 Dec 2026): `legacy_input_sigmoid`, so that networks,
-/// presets and snapshots that do not name a gate run exactly as before the
-/// Mg2+ block landed. The block stays available by naming `mg_block`; it
-/// becomes the default again together with the per-type NMDA/AMPA retune
-/// that keeps existing networks' behaviour (draft PR #133).
+/// Default: `legacy_input_sigmoid` (since 11 Dec 2026), so that a network,
+/// preset or snapshot that does not name a gate runs as it was tuned. A
+/// configuration written before this field existed is handled once, at
+/// load, by `aarnn::nmda_retune::migrate_legacy_nmda_tuning`: the families
+/// whose Mg2+-block retune passed validation (the NAO fleet, the zebrafish,
+/// C. elegans and the designed circuits; `nmda_retune::RETUNED_FAMILIES`)
+/// move to `mg_block` with retuned NMDA ratios, and every other family,
+/// including the production shared brain's (`nmda_retune::SHARED_BRAIN_FAMILY`,
+/// the human profile at 0.04 per mV), keeps this legacy gate. A
+/// configuration that names its gate is never changed.
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum NmdaGateModel {
@@ -517,7 +522,7 @@ pub enum NmdaGateModel {
     /// The engine's form before December 2026: each excitatory deposit is
     /// scaled once, when it arrives, by `1 / (1 + exp(-s (V + 40)))` with
     /// `s = aarnn_nmda_voltage_sensitivity` (0 disables the gate). Kept so
-    /// earlier results can be reproduced. The interim default (see above).
+    /// earlier results can be reproduced. The default (see above).
     #[default]
     #[serde(alias = "legacy")]
     LegacyInputSigmoid,
@@ -1994,6 +1999,12 @@ pub fn brain_region_space_scale(regions: &[BrainRegionConfig]) -> f32 {
 /// Apply the baseline AARNN biomimicry profile used by UI defaults:
 /// human-brain clumping + core AARNN growth/morphology/delay settings.
 pub fn apply_aarnn_human_biomimicry_defaults(cfg: &mut NetworkConfig) {
+    human_biomimicry_tuning(cfg);
+    crate::aarnn::nmda_retune::retune_profile_nmda_for_mg_block(cfg);
+}
+
+/// The human profile's settings, which the other species profiles start from.
+fn human_biomimicry_tuning(cfg: &mut NetworkConfig) {
     cfg.spike_io.profile = NetworkIoProfileSelector::Generic;
     cfg.growth_io_ratio_policy = GrowthIoRatioPolicy::human_cns();
     cfg.growth_enabled = true;
@@ -2227,7 +2238,7 @@ pub fn backfill_aarnn_biomimicry_profile_missing_fields(
 /// Apply a C. elegans profile tuned for compact, unmyelinated circuitry with strong
 /// local coupling and restrained structural development.
 pub fn apply_aarnn_celegans_biomimicry_defaults(cfg: &mut NetworkConfig) {
-    apply_aarnn_human_biomimicry_defaults(cfg);
+    human_biomimicry_tuning(cfg);
     cfg.growth_io_ratio_policy = GrowthIoRatioPolicy::celegans();
     cfg.spike_io.profile = NetworkIoProfileSelector::Celegans;
     // C. elegans imports contain 302 biological neurons. Sensory channels and
@@ -2298,12 +2309,13 @@ pub fn apply_aarnn_celegans_biomimicry_defaults(cfg: &mut NetworkConfig) {
     cfg.aarnn_import_topology_rewire_region_bias = 0.30;
 
     apply_clumping_design(cfg, ClumpingDesign::NematodeWorm);
+    crate::aarnn::nmda_retune::retune_profile_nmda_for_mg_block(cfg);
 }
 
 /// Apply an adult Drosophila profile with strong compartmental regional structure,
 /// active plasticity, and restrained developmental growth.
 pub fn apply_aarnn_drosophila_biomimicry_defaults(cfg: &mut NetworkConfig) {
-    apply_aarnn_human_biomimicry_defaults(cfg);
+    human_biomimicry_tuning(cfg);
     cfg.growth_io_ratio_policy = GrowthIoRatioPolicy::drosophila();
     cfg.spike_io.profile = NetworkIoProfileSelector::Drosophila;
 
@@ -2373,12 +2385,13 @@ pub fn apply_aarnn_drosophila_biomimicry_defaults(cfg: &mut NetworkConfig) {
     cfg.aarnn_import_topology_rewire_region_bias = 0.24;
 
     apply_clumping_design(cfg, ClumpingDesign::FruitFly);
+    crate::aarnn::nmda_retune::retune_profile_nmda_for_mg_block(cfg);
 }
 
 /// Apply a six-legged hexapod profile aligned with Freenove-style locomotion:
 /// compact thoracic coordination loops, no myelination, and 18 motor outputs.
 pub fn apply_aarnn_hexapod_biomimicry_defaults(cfg: &mut NetworkConfig) {
-    apply_aarnn_human_biomimicry_defaults(cfg);
+    human_biomimicry_tuning(cfg);
     cfg.growth_io_ratio_policy = GrowthIoRatioPolicy::hexapod();
     cfg.spike_io.profile = NetworkIoProfileSelector::Hexapod;
 
@@ -2448,6 +2461,7 @@ pub fn apply_aarnn_hexapod_biomimicry_defaults(cfg: &mut NetworkConfig) {
     cfg.aarnn_import_topology_rewire_region_bias = 0.26;
 
     apply_clumping_design(cfg, ClumpingDesign::Hexapod);
+    crate::aarnn::nmda_retune::retune_profile_nmda_for_mg_block(cfg);
 }
 
 /// Apply a larval zebrafish (*Danio rerio*) profile: myelinated vertebrate axons,
@@ -2456,7 +2470,7 @@ pub fn apply_aarnn_hexapod_biomimicry_defaults(cfg: &mut NetworkConfig) {
 /// spontaneous-discharge encoding and smooth CPG motor decoding are selected
 /// automatically by `encode_profile_inputs_with` / `decode_profile_outputs`.
 pub fn apply_aarnn_zebrafish_biomimicry_defaults(cfg: &mut NetworkConfig) {
-    apply_aarnn_human_biomimicry_defaults(cfg);
+    human_biomimicry_tuning(cfg);
     cfg.growth_io_ratio_policy = GrowthIoRatioPolicy::zebrafish();
     cfg.spike_io.profile = NetworkIoProfileSelector::ZebraFish;
 
@@ -2532,6 +2546,7 @@ pub fn apply_aarnn_zebrafish_biomimicry_defaults(cfg: &mut NetworkConfig) {
     cfg.aarnn_import_topology_rewire_region_bias = 0.35;
 
     apply_clumping_design(cfg, ClumpingDesign::ZebraFish);
+    crate::aarnn::nmda_retune::retune_profile_nmda_for_mg_block(cfg);
 }
 
 /// Infer the closest biomimicry profile from a resolved network configuration.
@@ -2556,6 +2571,21 @@ pub fn infer_biomimicry_profile(cfg: &NetworkConfig) -> AarnnBiomimicryProfile {
 }
 
 fn ensure_default_neuron_types(cfg: &mut NetworkConfig) {
+    let existing = cfg.neuron_types.len();
+    add_default_neuron_types(cfg);
+    // Under the Mg2+ block the cell types added here take the network's NMDA
+    // ratio: a legacy-tuned configuration converted at load (or a profile)
+    // has already set it to the block-equivalent value, which the 0.25
+    // default (tuned under the legacy gate) is not.
+    if cfg.aarnn_nmda_gate_model == NmdaGateModel::MgBlock {
+        let ratio = cfg.aarnn_bio.nmda_ratio;
+        for t in &mut cfg.neuron_types[existing..] {
+            t.bio_params.nmda_ratio = ratio;
+        }
+    }
+}
+
+fn add_default_neuron_types(cfg: &mut NetworkConfig) {
     if !cfg.neuron_types.iter().any(|t| t.name == "Pyramidal") {
         cfg.neuron_types.push(NeuronTypeConfig {
             name: "Pyramidal".to_string(),
@@ -3275,7 +3305,7 @@ pub struct NetworkConfig {
     /// snapshots so the legacy form reproduces them unchanged.
     pub aarnn_nmda_voltage_sensitivity: f32,
     /// Voltage dependence of the NMDA branch: `legacy_input_sigmoid`
-    /// (interim default), `mg_block` or `ungated`.
+    /// (the default; see [`NmdaGateModel`]), `mg_block` or `ungated`.
     pub aarnn_nmda_gate_model: NmdaGateModel,
     /// Extracellular Mg2+ for the NMDA Mg2+ block (mM). Default 1.0 (Jahr &
     /// Stevens 1990); bounded to 0..10 mM when used. Lower values unblock
@@ -4253,8 +4283,9 @@ mod tests {
     }
 
     /// Configs and snapshots written before the gate model existed still
-    /// load: they take the Mg2+ block and keep their legacy sensitivity,
-    /// which then only matters if the legacy form is selected.
+    /// deserialise: they take the legacy gate and keep their sensitivity.
+    /// (The loaders then convert the retuned families; see
+    /// `aarnn::nmda_retune`.)
     #[test]
     fn nmda_gate_model_defaults_and_old_configs() {
         let cfg = NetworkConfig::default();
