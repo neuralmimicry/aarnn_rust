@@ -799,6 +799,10 @@ fn thorax_bristles(th: &Mesh, lo: V3, hi: V3) -> Mesh {
 const PROBOSCIS_LIFT: f64 = 0.20;
 const PROBOSCIS_ROSTRUM: f64 = -0.15;
 const PROBOSCIS_HAUSTELLUM: f64 = -0.55;
+/// Extra retraction range (rad) below flybody's rostrum and haustellum stops (D33): flybody's
+/// stops sit 0.05 and 0.15 rad from the retracted rest pose, but MN2V alone retracts the
+/// rostrum 5 deg (0.087 rad) from rest (McKellar et al. 2020).
+const PROBOSCIS_RETRACTION_EXTRA: f64 = 0.10;
 /// Share of the labellum mass on the labellar base (the pitch link); the lobes share the
 /// rest equally (D28).
 const LABELLUM_BASE_SHARE: f64 = 0.2;
@@ -873,6 +877,14 @@ fn proboscis(a: &Assets, out: &mut Out, prov: &str) -> io::Result<Part> {
             None => fit_range(n - 0.3, n + 0.3, n, "default +-0.3 rad"),
         }
     };
+    // flybody's range with the retraction (lower) stop moved down (D33)
+    let retract = |(lo, hi, how): (f64, f64, String)| -> (f64, f64, String) {
+        (
+            lo - PROBOSCIS_RETRACTION_EXTRA,
+            hi,
+            format!("{how}; retraction stop -{PROBOSCIS_RETRACTION_EXTRA} rad (D33)"),
+        )
+    };
     let y: V3 = [0.0, 1.0, 0.0];
 
     // --- rostrum: hinged to the head at the oral opening; + swings it down and forward
@@ -894,7 +906,7 @@ fn proboscis(a: &Assets, out: &mut Out, prov: &str) -> io::Result<Part> {
             s,
             ax_r,
             PROBOSCIS_ROSTRUM,
-            rng(ax_r, "rostrum", PROBOSCIS_ROSTRUM),
+            retract(rng(ax_r, "rostrum", PROBOSCIS_ROSTRUM)),
             param(a, "c_head-c_rostrum-pitch"),
             "proboscis",
         ),
@@ -993,7 +1005,7 @@ fn proboscis(a: &Assets, out: &mut Out, prov: &str) -> io::Result<Part> {
             s2,
             y,
             PROBOSCIS_HAUSTELLUM,
-            rng(y, "haustellum", PROBOSCIS_HAUSTELLUM),
+            retract(rng(y, "haustellum", PROBOSCIS_HAUSTELLUM)),
             param(a, "c_rostrum-c_haustellum-pitch"),
             "proboscis",
         ),
@@ -3063,6 +3075,14 @@ mod tests {
         assert!((r.hi - 1.24).abs() < 0.01 && r.pos == PROBOSCIS_ROSTRUM);
         let h = find(&root, "haustellum").joint.as_ref().unwrap().dofs()[1].clone();
         assert!((h.hi - 1.59).abs() < 0.01 && h.pos == PROBOSCIS_HAUSTELLUM);
+        // retraction room below the rest pose: at least MN2V's 5 deg (McKellar 2020, D33)
+        for d in [r, &h] {
+            assert!(
+                d.pos - d.lo >= 5f64.to_radians(),
+                "retraction room {}",
+                d.pos - d.lo
+            );
+        }
         // the lobes are the TouchSensors and open outward (mirror axes)
         let l = find(&root, "labellum_l");
         let rr = find(&root, "labellum_r");

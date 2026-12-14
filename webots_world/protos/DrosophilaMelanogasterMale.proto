@@ -377,7 +377,7 @@ PROTO DrosophilaMelanogasterMale [
                           jointParameters HingeJointParameters {
                             axis 0 -1 0
                             anchor 0.0030272 0 -5.209600e-4
-                            minStop -0.05
+                            minStop -0.15
                             maxStop 1.39
                             springConstant 7.369057e-6
                             dampingConstant 6.517439e-7
@@ -387,7 +387,7 @@ PROTO DrosophilaMelanogasterMale [
                               name "rostrum_pitch"
                               maxTorque 2.456352e-5
                               maxVelocity 11.3066754
-                              minPosition -0.05
+                              minPosition -0.15
                               maxPosition 1.39
                             }
                             PositionSensor { name "rostrum_pitch_sensor" }
@@ -437,7 +437,7 @@ PROTO DrosophilaMelanogasterMale [
                                       jointParameters HingeJointParameters {
                                         axis 0 1 0
                                         anchor -0.0026118 0 -1.379840e-4
-                                        minStop -0.15
+                                        minStop -0.25
                                         maxStop 2.14
                                         springConstant 7.369057e-6
                                         dampingConstant 6.517439e-7
@@ -447,7 +447,7 @@ PROTO DrosophilaMelanogasterMale [
                                           name "haustellum_pitch"
                                           maxTorque 2.456352e-5
                                           maxVelocity 11.3066754
-                                          minPosition -0.15
+                                          minPosition -0.25
                                           maxPosition 2.14
                                         }
                                         PositionSensor { name "haustellum_pitch_sensor" }

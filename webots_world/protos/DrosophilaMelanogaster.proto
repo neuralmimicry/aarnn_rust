@@ -377,7 +377,7 @@ PROTO DrosophilaMelanogaster [
                           jointParameters HingeJointParameters {
                             axis 0 -1 0
                             anchor 0.00344 0 -5.920000e-4
-                            minStop -0.05
+                            minStop -0.15
                             maxStop 1.39
                             springConstant 1.228800e-5
                             dampingConstant 1.158524e-6
@@ -387,7 +387,7 @@ PROTO DrosophilaMelanogaster [
                               name "rostrum_pitch"
                               maxTorque 4.096000e-5
                               maxVelocity 10.6066017
-                              minPosition -0.05
+                              minPosition -0.15
                               maxPosition 1.39
                             }
                             PositionSensor { name "rostrum_pitch_sensor" }
@@ -437,7 +437,7 @@ PROTO DrosophilaMelanogaster [
                                       jointParameters HingeJointParameters {
                                         axis 0 1 0
                                         anchor -0.002968 0 -1.568000e-4
-                                        minStop -0.15
+                                        minStop -0.25
                                         maxStop 2.14
                                         springConstant 1.228800e-5
                                         dampingConstant 1.158524e-6
@@ -447,7 +447,7 @@ PROTO DrosophilaMelanogaster [
                                           name "haustellum_pitch"
                                           maxTorque 4.096000e-5
                                           maxVelocity 10.6066017
-                                          minPosition -0.15
+                                          minPosition -0.25
                                           maxPosition 2.14
                                         }
                                         PositionSensor { name "haustellum_pitch_sensor" }
