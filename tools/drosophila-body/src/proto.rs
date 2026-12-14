@@ -220,16 +220,27 @@ impl<'a> W<'a> {
         self.ln(d, "}");
     }
 
-    fn params(&mut self, d: usize, kind: &str, dof: &Dof, anchor: Option<V3>, physical: bool) {
+    /// Joint parameters. Webots joint springs pull toward position 0, so the joint zero is
+    /// the neutral pose: `position` stays at its default 0, the endPoint is already posed at
+    /// neutral, and the stops are written relative to the neutral angle (D17). `axis` is the
+    /// axis in the parent frame at the neutral pose.
+    fn params(
+        &mut self,
+        d: usize,
+        kind: &str,
+        dof: &Dof,
+        axis: V3,
+        anchor: Option<V3>,
+        physical: bool,
+    ) {
         self.ln(d, &format!("{kind} {{"));
-        self.ln(d + 1, &format!("position {}", g(dof.pos)));
-        self.ln(d + 1, &format!("axis {}", v3(dof.axis)));
+        self.ln(d + 1, &format!("axis {}", v3(axis)));
         if let Some(a) = anchor {
             self.ln(d + 1, &format!("anchor {}", v3(a.map(|x| self.cfg.len(x)))));
         }
         if physical {
-            self.ln(d + 1, &format!("minStop {}", g(dof.lo)));
-            self.ln(d + 1, &format!("maxStop {}", g(dof.hi)));
+            self.ln(d + 1, &format!("minStop {}", g(dof.lo - dof.pos)));
+            self.ln(d + 1, &format!("maxStop {}", g(dof.hi - dof.pos)));
             if dof.k > 0.0 {
                 self.ln(d + 1, &format!("springConstant {}", g(self.cfg.k(dof.k))));
             }
@@ -247,8 +258,8 @@ impl<'a> W<'a> {
             self.ln(d + 2, &format!("name \"{m}\""));
             self.ln(d + 2, &format!("maxTorque {}", g(self.cfg.tau(dof.tau))));
             self.ln(d + 2, &format!("maxVelocity {}", g(self.cfg.vel(dof.vmax))));
-            self.ln(d + 2, &format!("minPosition {}", g(dof.lo)));
-            self.ln(d + 2, &format!("maxPosition {}", g(dof.hi)));
+            self.ln(d + 2, &format!("minPosition {}", g(dof.lo - dof.pos)));
+            self.ln(d + 2, &format!("maxPosition {}", g(dof.hi - dof.pos)));
             self.ln(d + 1, "}");
         }
         self.ln(
@@ -258,7 +269,9 @@ impl<'a> W<'a> {
         self.ln(d, "]");
     }
 
-    fn solid_fields(&mut self, d: usize, p: &Part) {
+    /// Solid fields; `mass_frac` is the share of the part's inertial written on it (the rest
+    /// sits on a split-joint link, see `joint`).
+    fn solid_fields(&mut self, d: usize, p: &Part, mass_frac: f64) {
         self.ln(d, &format!("name \"{}\"", p.name));
         self.ln(d, "children [");
         self.visuals(d + 1, p);
@@ -268,8 +281,22 @@ impl<'a> W<'a> {
         self.ln(d, "]");
         self.bounding(d, p);
         if p.physics {
-            self.physics(d, &p.inertial);
+            self.physics(d, &p.inertial.scaled(mass_frac));
         }
+    }
+
+    fn end_point(&mut self, d: usize, c: &Part, mass_frac: f64) {
+        self.ln(
+            d,
+            &format!("endPoint DEF {} Solid {{", c.name.to_uppercase()),
+        );
+        self.ln(
+            d + 1,
+            &format!("translation {}", v3(c.pose.t.map(|x| self.cfg.len(x)))),
+        );
+        self.ln(d + 1, &format!("rotation {}", rotation(&c.pose.r)));
+        self.solid_fields(d + 1, c, mass_frac);
+        self.ln(d, "}");
     }
 
     fn joint(&mut self, d: usize, c: &Part) {
@@ -283,10 +310,52 @@ impl<'a> W<'a> {
                     d + 1,
                     "jointParameters HingeJointParameters",
                     dof,
+                    dof.axis,
                     Some(*anchor),
                     c.physics,
                 );
                 self.devices(d + 1, "device", dof);
+                self.end_point(d + 1, c, 1.0);
+                self.ln(d, "}");
+            }
+            Joint::Hinge2 { anchor, d1, d2 } if c.physics => {
+                // Webots Hinge2Joint applies its axis-2 stops with the opposite sign to its
+                // axis-2 position, so a joint pushed past a stop runs away (D18). A physical
+                // 2-DOF joint is therefore two HingeJoints through a light link that carries
+                // HINGE2_LINK_SHARE of the part's inertial (total mass and inertia kept).
+                let a2 = mvec(&rot(d1.axis, d1.pos), d2.axis);
+                self.ln(d, "HingeJoint {");
+                self.params(
+                    d + 1,
+                    "jointParameters HingeJointParameters",
+                    d1,
+                    d1.axis,
+                    Some(*anchor),
+                    true,
+                );
+                self.devices(d + 1, "device", d1);
+                self.ln(d + 1, "endPoint Solid {");
+                self.ln(d + 2, &format!("name \"{}_axis1\"", c.name));
+                self.ln(d + 2, "children [");
+                self.ln(d + 3, "HingeJoint {");
+                self.params(
+                    d + 4,
+                    "jointParameters HingeJointParameters",
+                    d2,
+                    a2,
+                    Some(*anchor),
+                    true,
+                );
+                self.devices(d + 4, "device", d2);
+                self.end_point(d + 4, c, 1.0 - HINGE2_LINK_SHARE);
+                self.ln(d + 3, "}");
+                self.ln(d + 2, "]");
+                self.physics(
+                    d + 2,
+                    &c.inertial.scaled(HINGE2_LINK_SHARE).transformed(&c.pose),
+                );
+                self.ln(d + 1, "}");
+                self.ln(d, "}");
             }
             Joint::Hinge2 { anchor, d1, d2 } => {
                 self.ln(d, "Hinge2Joint {");
@@ -294,34 +363,31 @@ impl<'a> W<'a> {
                     d + 1,
                     "jointParameters HingeJointParameters",
                     d1,
+                    d1.axis,
                     Some(*anchor),
-                    c.physics,
+                    false,
                 );
+                // axis 2 at the neutral pose: the zero-configuration axis turned by axis 1
                 self.params(
                     d + 1,
                     "jointParameters2 JointParameters",
                     d2,
+                    mvec(&rot(d1.axis, d1.pos), d2.axis),
                     None,
-                    c.physics,
+                    false,
                 );
                 self.devices(d + 1, "device", d1);
                 self.devices(d + 1, "device2", d2);
+                self.end_point(d + 1, c, 1.0);
+                self.ln(d, "}");
             }
         }
-        self.ln(
-            d + 1,
-            &format!("endPoint DEF {} Solid {{", c.name.to_uppercase()),
-        );
-        self.ln(
-            d + 2,
-            &format!("translation {}", v3(c.pose.t.map(|x| self.cfg.len(x)))),
-        );
-        self.ln(d + 2, &format!("rotation {}", rotation(&c.pose.r)));
-        self.solid_fields(d + 2, c);
-        self.ln(d + 1, "}");
-        self.ln(d, "}");
     }
 }
+
+/// Share of a split 2-DOF joint's child inertial carried by the link between its hinges
+/// (the ThC link already splits the coxa 50/50 in the same way).
+pub const HINGE2_LINK_SHARE: f64 = 0.5;
 
 /// Largest allowed ratio of principal moments (Webots warns above 15 for light solids).
 pub const MAX_INERTIA_RATIO: f64 = 12.0;
@@ -355,6 +421,9 @@ pub struct ProtoText<'a> {
     pub header: &'a str,
     pub stand_z: f64,
     pub mesh_dir: &'a str,
+    /// Tethered preparation: the thorax is fixed in the world through a locked hinge from a
+    /// static Robot, while the head, abdomen and legs stay dynamic (single-MN probes).
+    pub tethered: bool,
 }
 
 pub fn write(root: &Part, apps: &[App], cfg: Cfg, t: &ProtoText) -> String {
@@ -405,14 +474,39 @@ pub fn write(root: &Part, apps: &[App], cfg: Cfg, t: &ProtoText) -> String {
     }
     w.ln(2, "name IS name");
     w.ln(2, "children [");
-    w.visuals(3, root);
+    // Tethered probe variant: the Robot is static and holds the thorax through a hinge
+    // locked by stops, like a tether glued to the notum. Webots needs a Physics node on
+    // the parent of every multi-axis joint, so the thorax keeps its own physics.
+    let d = if t.tethered {
+        w.ln(3, "HingeJoint {");
+        w.ln(
+            4,
+            "jointParameters HingeJointParameters { axis 0 1 0 minStop -1e-4 maxStop 1e-4 }",
+        );
+        w.ln(4, "endPoint Solid {");
+        w.ln(5, "name \"thorax\"");
+        w.ln(5, "children [");
+        6
+    } else {
+        3
+    };
+    w.visuals(d, root);
     for c in &root.children {
-        w.joint(3, c);
+        w.joint(d, c);
+    }
+    if t.tethered {
+        w.ln(5, "]");
+        w.bounding(5, root);
+        w.physics(5, &root.inertial);
+        w.ln(4, "}");
+        w.ln(3, "}");
     }
     w.ln(3, "Group { children IS extensionSlot }");
     w.ln(2, "]");
-    w.bounding(2, root);
-    w.physics(2, &root.inertial);
+    if !t.tethered {
+        w.bounding(2, root);
+        w.physics(2, &root.inertial);
+    }
     w.ln(1, "}");
     w.s.push_str("}\n");
     w.s

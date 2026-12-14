@@ -432,6 +432,9 @@ pub struct Out {
     pub textures: Vec<(String, Img, bool)>,
     pub apps: Vec<App>,
     pub notes: Vec<String>,
+    /// Left wing outline for the aerodynamic model: span coordinates of the base and tip
+    /// from the hinge (mm) and (span, chord) strips (mm).
+    pub wing: Option<(f64, f64, Vec<(f64, f64)>)>,
 }
 
 impl Out {
@@ -1365,6 +1368,11 @@ fn wing(
             s1 - s0,
             c1 - c0
         ));
+        out.wing = Some((
+            s0,
+            s1,
+            (0..n).map(|i| (span_at(i), lead[i] - trail[i])).collect(),
+        ));
     }
     // The NeuroMechFly wing is a thin closed plate whose simplification left folded fins
     // along the margins; drawn with the venation they show as dark zigzags. The visual is
@@ -1887,9 +1895,10 @@ pub fn count_rows(p: &Part, contacts: usize) -> (usize, usize, usize) {
     fn walk(p: &Part, acc: &mut (usize, usize)) {
         if let (Some(j), true) = (&p.joint, p.physics) {
             let ds = j.dofs();
+            // a physical 2-DOF joint is written as two hinges through a link (proto.rs, D18)
             let base = match j {
                 Joint::Hinge { .. } => 5,
-                Joint::Hinge2 { .. } => 4,
+                Joint::Hinge2 { .. } => 10,
             };
             let springs = ds.iter().filter(|d| d.k > 0.0 || d.c > 0.0).count();
             let motors = ds.iter().filter(|d| d.motor.is_some()).count();

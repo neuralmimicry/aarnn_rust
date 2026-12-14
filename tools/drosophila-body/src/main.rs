@@ -9,19 +9,20 @@
 //! ```text
 //! drosophila-body --assets <flygym checkout> --repo <aarnn_rust root>
 //!                 [--scale 8] [--mass-rule l3|l2] [--proto-name NAME]
-//!                 [--proto-out FILE] [--proto-only] [--report]
+//!                 [--proto-out FILE] [--proto-only] [--tethered] [--report]
 //! ```
 
 mod fly;
 mod math;
 mod mesh;
 mod mjcf;
+mod muscle;
 mod proto;
 mod texture;
 
 use fly::{Geom, Joint, Part};
 use math::*;
-use serde_json::json;
+use serde_json::{json, Value};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -36,6 +37,7 @@ struct Args {
     proto_name: String,
     proto_out: Option<PathBuf>,
     proto_only: bool,
+    tethered: bool,
     report: bool,
 }
 
@@ -48,6 +50,7 @@ fn parse_args() -> Result<Args, String> {
         proto_name: "DrosophilaMelanogaster".into(),
         proto_out: None,
         proto_only: false,
+        tethered: false,
         report: false,
     };
     let mut it = std::env::args().skip(1);
@@ -67,10 +70,11 @@ fn parse_args() -> Result<Args, String> {
             "--proto-name" => a.proto_name = val()?,
             "--proto-out" => a.proto_out = Some(PathBuf::from(val()?)),
             "--proto-only" => a.proto_only = true,
+            "--tethered" => a.tethered = true,
             "--report" => a.report = true,
             "-h" | "--help" => {
                 return Err("usage: drosophila-body --assets DIR --repo DIR [--scale S] \
-                     [--mass-rule l2|l3] [--proto-name N] [--proto-out FILE] [--proto-only] [--report]"
+                     [--mass-rule l2|l3] [--proto-name N] [--proto-out FILE] [--proto-only] [--tethered] [--report]"
                     .into())
             }
             o => return Err(format!("unknown argument {o}")),
@@ -78,6 +82,9 @@ fn parse_args() -> Result<Args, String> {
     }
     if a.assets.as_os_str().is_empty() {
         return Err("--assets is required".into());
+    }
+    if a.tethered && !a.proto_only {
+        return Err("--tethered writes a probe variant: use it with --proto-only".into());
     }
     Ok(a)
 }
@@ -279,13 +286,22 @@ fn run(args: &Args) -> io::Result<()> {
         line(n.clone());
     }
     let mut dofs = Vec::new();
+    let mut ranges = Vec::new();
     for (p, _) in &parts {
         if let Some(j) = &p.joint {
             let kind = match j {
                 Joint::Hinge { .. } => "HingeJoint",
-                Joint::Hinge2 { .. } => "Hinge2Joint",
+                Joint::Hinge2 { .. } => "HingeJoint+link+HingeJoint",
             };
             for d in j.dofs() {
+                if let Some(m) = &d.motor {
+                    ranges.push(muscle::DofRange {
+                        motor: m.clone(),
+                        neutral: d.pos,
+                        lo: d.lo,
+                        hi: d.hi,
+                    });
+                }
                 dofs.push(json!({
                     "motor": d.motor,
                     "sensor": d.sensor,
@@ -363,8 +379,47 @@ fn run(args: &Args) -> io::Result<()> {
             );
             fs::write(&reuse, generic)?;
         }
+        let msk_rel =
+            "src/flygym/assets/model/musculoskeletal/best_combined_arm_damping_stiff_cvt3.xml";
+        let msk = fs::read_to_string(args.assets.join(msk_rel))?;
+        let muscles = muscle::muscles(&msk, msk_rel, &ranges);
+        let hinge = |n: &str| {
+            parts
+                .iter()
+                .find(|(p, _)| p.name == n)
+                .map(|(_, w)| w.t)
+                .unwrap_or([f64::NAN; 3])
+        };
+        let wing = match &out.wing {
+            Some((s0, s1, strips)) => {
+                // trapezoid moments of the chord distribution about the hinge (r from the hinge)
+                let (mut area, mut m1, mut m2) = (0.0, 0.0, 0.0);
+                for w in strips.windows(2) {
+                    let (r, c) = (0.5 * (w[0].0 + w[1].0), 0.5 * (w[0].1 + w[1].1));
+                    let dr = w[1].0 - w[0].0;
+                    area += c * dr;
+                    m1 += c * r * dr;
+                    m2 += c * r * r * dr;
+                }
+                json!({
+                    "source": "convex hull of the NeuroMechFly wing outline (left wing; the right is its mirror)",
+                    "span_base_tip_from_hinge_real_mm": [s0, s1],
+                    "length_real_mm": s1,
+                    "area_real_mm2": area,
+                    "r1_hat": m1 / (area * s1),
+                    "r2_hat": (m2 / (area * s1 * s1)).sqrt(),
+                    "strips_real_mm": strips,
+                    "hinge_left_real_mm": hinge("lw_stroke_link"),
+                    "hinge_right_real_mm": hinge("rw_stroke_link"),
+                })
+            }
+            None => Value::Null,
+        };
         let spec = json!({
             "generator": "tools/drosophila-body",
+            "com_real_mm": com,
+            "muscles": muscles,
+            "wing": wing,
             "flygym_commit": assets.source_commit,
             "units": "real-fly values in mm, g, N m; *_model values are SI after scaling",
             "scale": args.scale,
@@ -374,6 +429,7 @@ fn run(args: &Args) -> io::Result<()> {
             "rows_position_hold": rows_pos,
             "rows_torque_mode": rows_torque,
             "contacts_assumed": contacts,
+            "joint_zero": "neutral: Webots position = anatomical angle - neutral_rad (D17)",
             "dofs": dofs,
         });
         write_with_sidecar(
@@ -392,6 +448,7 @@ fn run(args: &Args) -> io::Result<()> {
             header: &header,
             stand_z,
             mesh_dir: MESH_SUBDIR,
+            tethered: args.tethered,
         },
     );
     let ppath = args
@@ -444,10 +501,13 @@ fn proto_header(
          \n\
          Frame: ENU, x forward, z up. Geometric scale {s} x real fly; masses scale with L^{p};\n\
          torques, stiffness and damping are Froude-scaled (see body_spec.json).\n\
-         Multi-axis joints: Hinge2Joint + HingeJoint through a light link solid (Webots\n\
-         BallJoint mis-maps motor axes when the parent is rotated, so it is not used).\n\
+         Multi-axis joints: HingeJoints in series through light link solids (Webots BallJoint\n\
+         mis-maps motor axes when the parent is rotated; Hinge2Joint applies its axis-2 stops\n\
+         with the wrong sign, so neither is used).\n\
          Wings are kinematic (no physics; mass lumped in the thorax). Halteres and antennae\n\
          are rigid. ODE rows: {rows_pos} under position hold, {rows_torque} with motors in torque mode.\n\
+         Joint zero is the neutral pose (Webots springs pull toward 0): a joint position is the\n\
+         anatomical angle minus neutral_rad in body_spec.json.\n\
          \n\
          Motors ({n} RotationalMotor, each with PositionSensor \"<motor>_sensor\"):\n",
         s = args.scale,
@@ -485,6 +545,9 @@ fn notice(commit: &str) -> String {
          \n\
          Joint ranges and passive parameters were taken from flybody (as packaged in flygym)\n\
          and from the NeuroMechFly musculoskeletal front-leg model in the same commit.\n\
+         body_spec.json also lists that model's muscle-tendon paths as computed tendon\n\
+         lengths and moment arms, with its Hill-type muscle parameters\n\
+         (musculoskeletal/best_combined_arm_damping_stiff_cvt3.xml).\n\
          \n\
          Textures (textures/*.png), bristles, hairs, claws, pulvilli, ocelli and arista\n\
          branches are original procedural work (MIT), generated by tools/drosophila-body.\n\
