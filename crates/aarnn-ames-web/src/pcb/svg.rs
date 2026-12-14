@@ -113,7 +113,8 @@ pub fn render(layout: &Layout) -> String {
     for c in &layout.components {
         // Packages whose pads lie outside the body show the body; chips
         // and diodes show the courtyard so the outline clears the pads.
-        let (bw, bh) = if c.footprint == "SOIC-14" || c.footprint == "PinHeader_2x03" {
+        let shows_body = c.footprint == "SOIC-14" || c.footprint.starts_with("PinHeader_2x");
+        let (bw, bh) = if shows_body {
             (c.body[0], c.body[1])
         } else {
             (c.courtyard[0] - 0.3, c.courtyard[1] - 0.3)
@@ -128,7 +129,7 @@ pub fn render(layout: &Layout) -> String {
         );
         // Pin 1 / cathode marker.
         if let Some(p1) = c.pads.iter().find(|p| p.name == "1")
-            && (c.footprint == "SOIC-14" || c.footprint == "PinHeader_2x03")
+            && shows_body
         {
             let _ = write!(
                 s,

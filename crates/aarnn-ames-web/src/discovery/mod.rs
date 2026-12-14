@@ -16,6 +16,7 @@
 
 pub mod calibration;
 pub mod intel;
+pub mod interweave;
 pub mod provider;
 pub mod registry;
 
@@ -105,6 +106,8 @@ pub struct DiscoveryConfig {
     pub gail: Option<GailConfig>,
     pub conductor: Option<ConductorConfig>,
     pub hil_max_open: usize,
+    /// Interwoven merging of compatible circuits (`AMES_INTERWEAVE*`).
+    pub interweave: interweave::InterweaveConfig,
 }
 
 impl Default for DiscoveryConfig {
@@ -133,6 +136,7 @@ impl Default for DiscoveryConfig {
             gail: None,
             conductor: None,
             hil_max_open: 3,
+            interweave: interweave::InterweaveConfig::default(),
         }
     }
 }
@@ -247,6 +251,7 @@ impl DiscoveryConfig {
                 human_tag: var("AMES_CONDUCTOR_HUMAN_TAG").unwrap_or_else(|| "human-only".into()),
             });
         }
+        c.interweave = interweave::InterweaveConfig::from_env()?;
         Ok(c)
     }
 }
@@ -428,6 +433,9 @@ pub struct State {
     pub imported: BTreeSet<String>,
     pub jobs_day: u64,
     pub jobs_today: u32,
+    /// Interwoven merging: passes, decisions per membership, evaluations.
+    #[serde(default, deserialize_with = "interweave::lenient")]
+    pub interweave: interweave::InterweaveState,
 }
 
 impl State {
@@ -857,6 +865,8 @@ pub struct Discovery {
     pub demand: Mutex<DemandView>,
     foreign_since: Mutex<Option<Instant>>,
     conductor_in_flight: AtomicBool,
+    /// An interweave pass is running (never two at once).
+    pub interweave_in_flight: AtomicBool,
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -902,6 +912,7 @@ impl Discovery {
             demand: Mutex::new(DemandView::default()),
             foreign_since: Mutex::new(None),
             conductor_in_flight: AtomicBool::new(false),
+            interweave_in_flight: AtomicBool::new(false),
         }
     }
 
@@ -995,6 +1006,7 @@ pub async fn tick(app: &Arc<App>) {
     }
     adviser(app);
     conductor(app);
+    interweave::maybe_start(app);
     let a = app.clone();
     if let Ok(Err(e)) = tokio::task::spawn_blocking(move || a.discovery.save_if_dirty()).await {
         eprintln!("ames-web: discovery state: {e}");
@@ -2137,6 +2149,7 @@ pub fn overview(app: &App) -> Value {
             "backoff_until_unix_s": a.backoff_until_unix_s,
             "notes": a.notes.iter().rev().take(20).collect::<Vec<_>>(),
         },
+        "interweave": interweave::overview_section(app, &s),
         "counts": {
             "results": s.results.len(),
             "tasks": s.tasks.len(),
@@ -2189,6 +2202,7 @@ pub fn metrics(app: &App) -> String {
         "ames_discovery_adviser_calls_today {}\n",
         s.adviser.calls_today
     ));
+    interweave::metrics(app, &s, &mut out);
     drop(s);
     out.push_str("# HELP ames_discovery_kernel_tier Priority tier per kernel (0 most urgent, 4 nothing to run).\n# TYPE ames_discovery_kernel_tier gauge\n");
     for p in lock(&d.priorities).iter() {

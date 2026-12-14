@@ -29,6 +29,7 @@ dependencies = [
 name = "aarnn-ames-web"
 version = "0.1.0"
 dependencies = [
+ "aarnn-an231",
  "aarnn-fpaa-orchestrator",
  "async-stream",
  "axum",

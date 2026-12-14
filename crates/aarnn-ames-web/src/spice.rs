@@ -181,6 +181,24 @@ pub fn trace_nets(record: &CircuitRecord) -> Vec<String> {
     let Some(spice) = &record.spice else {
         return Vec::new();
     };
+    // A combined board: each member's primary output.
+    if let Some(members) = record
+        .interwoven
+        .as_ref()
+        .and_then(|iw| iw.get("members"))
+        .and_then(|m| m.as_array())
+    {
+        let mut nets: Vec<String> = members
+            .iter()
+            .filter_map(|m| m.pointer("/map/primary").and_then(|p| p.as_str()))
+            .filter(|n| spice.nets.contains_key(*n) && valid_node(n))
+            .map(str::to_string)
+            .collect();
+        if !nets.is_empty() {
+            nets.truncate(4);
+            return nets;
+        }
+    }
     let mut nets: Vec<String> = ["V1", "V2", "V3"]
         .iter()
         .filter(|n| spice.nets.contains_key(**n))
@@ -313,7 +331,6 @@ pub fn simulate(
     let tstep = period / STEPS_PER_PERIOD;
     let tstart = period * f64::from(SETTLE_PERIODS);
     let tstop = tstart + period * f64::from(periods);
-    let work = WorkDir::new().map_err(|e| SpiceError::Failed(format!("work dir: {e}")))?;
     let vectors: Vec<String> = nets.iter().map(|n| format!("v({n})")).collect();
     let mut deck = format!(
         "* AMES waveform deck for {}\n",
@@ -329,8 +346,36 @@ pub fn simulate(
          wrdata out.dat {}\nquit\n.endc\n.end\n",
         vectors.join(" ")
     ));
+    let (t, cols) = run_deck(&deck, &vectors, binary, timeout, cancel)?;
+    Ok(build(
+        record,
+        circuit,
+        content_hash,
+        &nets,
+        periods,
+        tstep,
+        &t,
+        &cols,
+    ))
+}
+
+/// Run a complete deck in a fresh private directory and return the time
+/// axis and one column per vector. The deck must be built only from
+/// [`sanitize`]d element lines plus our own analysis, and must end with a
+/// `.control` block that writes `wrdata out.dat <vectors>`. ngspice runs
+/// with `HOME` pointed at the private directory (no `~/.spiceinit`), is
+/// killed on `timeout` or when `cancel` is set, and the directory is
+/// removed afterwards. Blocking: call from a worker thread.
+pub fn run_deck(
+    deck: &str,
+    vectors: &[String],
+    binary: &str,
+    timeout: Duration,
+    cancel: &AtomicBool,
+) -> Result<(Vec<f64>, Vec<Vec<f64>>), SpiceError> {
+    let work = WorkDir::new().map_err(|e| SpiceError::Failed(format!("work dir: {e}")))?;
     let deck_path = work.0.join("deck.cir");
-    std::fs::write(&deck_path, &deck).map_err(|e| SpiceError::Failed(format!("deck: {e}")))?;
+    std::fs::write(&deck_path, deck).map_err(|e| SpiceError::Failed(format!("deck: {e}")))?;
     let log_path = work.0.join("ngspice.log");
     let log =
         std::fs::File::create(&log_path).map_err(|e| SpiceError::Failed(format!("log: {e}")))?;
@@ -373,7 +418,7 @@ pub fn simulate(
         }
     }
     let data = work.0.join("out.dat");
-    let (t, cols) = parse_wrdata(&data, &vectors).map_err(|e| {
+    parse_wrdata(&data, vectors).map_err(|e| {
         let tail = std::fs::read_to_string(&log_path)
             .unwrap_or_default()
             .lines()
@@ -382,17 +427,7 @@ pub fn simulate(
             .collect::<Vec<_>>()
             .join(" | ");
         SpiceError::Failed(format!("{e}; ngspice: {tail}"))
-    })?;
-    Ok(build(
-        record,
-        circuit,
-        content_hash,
-        &nets,
-        periods,
-        tstep,
-        &t,
-        &cols,
-    ))
+    })
 }
 
 fn parse_wrdata(path: &Path, vectors: &[String]) -> Result<(Vec<f64>, Vec<Vec<f64>>), String> {

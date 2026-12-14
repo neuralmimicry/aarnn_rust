@@ -201,3 +201,22 @@ the exact behaviour.
   cached. Customers' `can_use` flag is read for the `use` level; Gail reads
   only `can_observe` and `can_control` because its dashboard has no `use`
   level.
+- **Interwoven merging.** `GET /api/ames/v1/discovery/interweave` (observe)
+  publishes the interweave pass of the discovery loop: its decisions,
+  selection physics, verification and benefit numbers. A circuit record may
+  carry an optional `interwoven` section (schema `ames.interwoven/1`). Ingest
+  validates it: at least two members, a passive selector for each, and a
+  passing verification. A record with `aarnn.kernel = "interwoven"` must
+  carry the section. Records without it are unchanged: their PCB layout,
+  SVG, BOM and KiCad netlist are byte for byte as before (the 2xN header
+  with `IN` and the `header_2xn` price row appear only on records with the
+  section). New metrics:
+  - `ames_interweave_passes_total`;
+  - `ames_interweave_last_pass_unix_s`;
+  - `ames_interweave_in_flight`;
+  - `ames_interweave_memberships{verdict}`;
+  - `ames_interweave_merged_total`;
+  - `ames_interweave_candidates`;
+  - `ames_interweave_groups`.
+
+  See section 6a of `docs/ames/autonomous-discovery.md`.
