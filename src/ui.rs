@@ -199,6 +199,7 @@ async fn fetch_biological_topology_witness(
         NetworkSnapshotRequest {
             network_id: network_id.clone(),
             cut_epoch: 0,
+            compact_json: false,
         },
         bearer_token.as_deref(),
     )?;
@@ -1262,7 +1263,7 @@ fn network_config_from_payload(payload: &str) -> Option<NetworkConfig> {
     if payload.trim().is_empty() {
         return None;
     }
-    serde_json::from_str::<NetworkConfig>(payload)
+    crate::aarnn::nmda_retune::network_config_from_json_str(payload)
         .ok()
         .or_else(|| {
             crate::runner::decode_snapshot_with_profile_backfill(payload)
@@ -17241,7 +17242,8 @@ impl eframe::App for App {
                         };
                         match kind {
                             FileTaskKind::LoadConfig => {
-                                match serde_json::from_str::<NetworkConfig>(&data) {
+                                match crate::aarnn::nmda_retune::network_config_from_json_str(&data)
+                                {
                                     Ok(mut net) => {
                                         if net.clumping_design != ClumpingDesign::None
                                             && net.num_hidden_layers <= 1
