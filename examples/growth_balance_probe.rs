@@ -52,6 +52,9 @@ mod probe {
         seed: u64,
         json: Option<PathBuf>,
         relayout: bool,
+        /// `key=json` overrides applied to the imported `NetworkConfig`
+        /// (for example `aarnn_nmda_gate_model="legacy_input_sigmoid"`).
+        overrides: Vec<(String, serde_json::Value)>,
     }
 
     fn parse_args() -> Result<Args, String> {
@@ -63,6 +66,7 @@ mod probe {
             seed: 0x5eed,
             json: None,
             relayout: false,
+            overrides: Vec::new(),
         };
         let mut have_snapshot = false;
         let mut it = std::env::args().skip(1);
@@ -81,6 +85,13 @@ mod probe {
                 "--seed" => args.seed = value()?.parse().map_err(|e| format!("{e}"))?,
                 "--json" => args.json = Some(PathBuf::from(value()?)),
                 "--relayout" => args.relayout = true,
+                "--set" => {
+                    let kv = value()?;
+                    let (k, v) = kv.split_once('=').ok_or("--set expects key=json")?;
+                    let v: serde_json::Value = serde_json::from_str(v)
+                        .unwrap_or_else(|_| serde_json::Value::String(v.to_string()));
+                    args.overrides.push((k.to_string(), v));
+                }
                 other => return Err(format!("unknown flag {other}")),
             }
         }
@@ -153,6 +164,17 @@ mod probe {
         r.import_network_reader(&mut reader)
             .map_err(|e| format!("import failed: {e}"))?;
         drop(reader);
+        if !args.overrides.is_empty() {
+            let mut v = serde_json::to_value(&r.net).map_err(|e| e.to_string())?;
+            let obj = v.as_object_mut().ok_or("net is not an object")?;
+            for (k, val) in &args.overrides {
+                if !obj.contains_key(k) {
+                    return Err(format!("unknown net field {k}"));
+                }
+                obj.insert(k.clone(), val.clone());
+            }
+            r.net = serde_json::from_value(v).map_err(|e| e.to_string())?;
+        }
         let relayout = if args.relayout {
             let report = r
                 .relayout_laminae()
@@ -177,13 +199,43 @@ mod probe {
         let p_spike = (args.rate_hz * dt_ms / 1000.0).clamp(0.0, 1.0);
         let mut rng = SplitMix(args.seed);
         let mut reports = Vec::new();
+        let mut win_h: Vec<u64> = Vec::new();
+        let mut win_o = 0u64;
+        let mut win_steps = 0u64;
+        let mut nonfinite_steps = 0u64;
         let t_run = std::time::Instant::now();
         for step in 1..=args.steps {
             let s: Vec<i8> = (0..channels)
                 .map(|_| i8::from(rng.next_f64() < p_spike))
                 .collect();
             r.step(Some(&s));
+            if win_h.len() < r.last_spk_h.len() {
+                win_h.resize(r.last_spk_h.len(), 0);
+            }
+            for (l, spk) in r.last_spk_h.iter().enumerate() {
+                win_h[l] += spk.iter().filter(|&&v| v != 0).count() as u64;
+            }
+            win_o += r.last_spk_o.iter().filter(|&&v| v != 0).count() as u64;
+            win_steps += 1;
+            if r.v_h
+                .iter()
+                .flatten()
+                .chain(r.v_o.iter())
+                .any(|v| !v.is_finite())
+            {
+                nonfinite_steps += 1;
+            }
             if step % args.report_every == 0 || step == args.steps {
+                let win_s = (win_steps as f64 * dt_ms / 1000.0).max(1.0e-9);
+                let hidden_hz: Vec<f64> = win_h
+                    .iter()
+                    .enumerate()
+                    .map(|(l, c)| *c as f64 / (r.layer_size(l).max(1) as f64 * win_s))
+                    .collect();
+                let output_hz = win_o as f64 / (r.net.num_output_neurons.max(1) as f64 * win_s);
+                win_h.iter_mut().for_each(|c| *c = 0);
+                win_o = 0;
+                win_steps = 0;
                 let sizes: Vec<usize> = (0..r.net.num_hidden_layers)
                     .map(|l| r.layer_size(l))
                     .collect();
@@ -202,6 +254,9 @@ mod probe {
                     "newborns": born,
                     "newborn_x_range": [x_range.0, x_range.1],
                     "early_cells": flows,
+                    "hidden_rate_hz": hidden_hz,
+                    "output_rate_hz_mean": output_hz,
+                    "nonfinite_steps": nonfinite_steps,
                 }));
             }
         }
@@ -220,6 +275,7 @@ mod probe {
                     "early_cells_dropped": report.early_cells_dropped,
                 })),
                 "steps": args.steps,
+                "overrides": args.overrides.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>(),
                 "reports": reports,
             });
             std::fs::write(

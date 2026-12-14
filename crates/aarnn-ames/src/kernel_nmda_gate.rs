@@ -1538,6 +1538,17 @@ pub fn evaluate(
     dev: &DeviceModel,
     cfg: &SfSimConfig,
 ) -> Result<Vec<NgMetrics>> {
+    metrics_with(r, stims, targets, &mut |s| simulate(d, r, s, dev, cfg))
+}
+
+/// Score a source of traces (a design of any device family) on a suite
+/// against each set of target traces.
+pub fn metrics_with(
+    r: &NgReference,
+    stims: &[NgStimulus],
+    targets: &[&[NgTrace]],
+    run: &mut dyn FnMut(&NgStimulus) -> Result<(NgTrace, f64)>,
+) -> Result<Vec<NgMetrics>> {
     if targets.iter().any(|t| t.len() != stims.len()) {
         return Err(AmesError::invalid("one target trace per stimulus"));
     }
@@ -1545,7 +1556,7 @@ pub fn evaluate(
     let mut nr: Vec<Vec<f64>> = vec![Vec::new(); targets.len()];
     let mut sat: f64 = 0.0;
     for (i, s) in stims.iter().enumerate() {
-        let (c, f) = simulate(d, r, s, dev, cfg)?;
+        let (c, f) = run(s)?;
         sat = sat.max(f);
         for (j, t) in targets.iter().enumerate() {
             score(&mut ms[j], &mut nr[j], r, s, &c, &t[i]);

@@ -1,0 +1,122 @@
+{
+  "adapt_steps": 0,
+  "adapt_trace": [],
+  "freeze_plasticity": false,
+  "overrides": [
+    "aarnn_nmda_gate_model=\"mg_block\""
+  ],
+  "patterns": [
+    {
+      "hidden_active_fraction": [
+        1.0,
+        0.19106268750986893
+      ],
+      "hidden_rate_hz": [
+        83.96899224806202,
+        2.848350954710431
+      ],
+      "hidden_saturated_fraction": [
+        0.030564784053156147,
+        0.0
+      ],
+      "hidden_silent_fraction": [
+        0.0,
+        0.8090579138393562
+      ],
+      "i_hidden_max": [
+        10.831413440109412,
+        58.71516804643591
+      ],
+      "i_hidden_mean": [
+        1.0045078859946164,
+        -0.8026789116640602
+      ],
+      "i_out_max": 1.7198242934311174,
+      "i_out_mean": -0.590385784876538,
+      "i_source_layer_max": 58.71516804643591,
+      "i_source_layer_mean": -0.8026789116640602,
+      "initial_layer_sizes": [
+        3009,
+        6333
+      ],
+      "io_layers": [
+        1,
+        1
+      ],
+      "layer_sizes": [
+        3010,
+        6337
+      ],
+      "load_s": 144.954270015,
+      "neuromod": {
+        "acetylcholine": 1.0,
+        "dopamine": 1.000113844871521,
+        "noradrenaline": 1.0224995613098145,
+        "serotonin": 1.0
+      },
+      "newborns": {
+        "left": 5,
+        "per_layer": [
+          1,
+          4
+        ],
+        "right": 0
+      },
+      "nonfinite_steps": 0,
+      "output_active": 0,
+      "output_rate_hz": [
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0
+      ],
+      "output_rate_hz_mean": 0.0,
+      "output_saturated": 0,
+      "pattern": "uniform",
+      "release_factor_mean": 1.0047684597904463,
+      "run_s": 898.331246136,
+      "sensory_rate_hz_mean": 20.0,
+      "sensory_spikes": 185,
+      "thr_offset_hidden_mean": [
+        4.890216405498026,
+        0.2661122582950826
+      ],
+      "thr_offset_out_mean": -0.10435156605671271,
+      "trial": 0,
+      "v_abs_max": 175.0,
+      "v_out_max": -67.03617484704193,
+      "v_out_mean": -70.52512367216707,
+      "w_fwd_row_sum_mean": [
+        57.84779555721464
+      ],
+      "w_in_row_sum_mean": 2.188416129521307,
+      "w_out_row_sum_after": 79.63772487412551,
+      "w_out_row_sum_before": 75.8702800256915
+    }
+  ],
+  "per_pattern": [
+    {
+      "output_rate_hz_mean": 0.0,
+      "pattern": "uniform",
+      "trial_l1_hz_mean": 0.0
+    }
+  ],
+  "rate_hz": 20.0,
+  "responsiveness": [],
+  "seed": 1,
+  "snapshot": "~/.cache/aarnn-nmda-recheck/snap/shared.snapshot.json",
+  "steps": 300,
+  "warmup": 1200
+}

@@ -14,7 +14,7 @@ use std::sync::Arc;
 use aarnn_fpaa_orchestrator::catalogue::{
     FPAA_RHYTHM_MAX_ERR_PCT, FPAA_RHYTHM_MEAN_ERR_PCT, FPAA_RHYTHM_WRITE_US, RHYTHM_CPU_NS_PER_TICK,
 };
-use aarnn_fpaa_orchestrator::circuit::Substrate;
+use aarnn_fpaa_orchestrator::circuit::{CircuitRecord, Substrate};
 use serde_json::{Value, json};
 
 use crate::experiments::{DecisionSummary, Experiment, arm_comparisons};
@@ -22,6 +22,40 @@ use crate::store::{CircuitEntry, substrate_name};
 
 fn r3(v: f64) -> f64 {
     (v * 1000.0).round() / 1000.0
+}
+
+/// The three tests of the functional verdict, from the record alone:
+/// `(within, healthy, improved)`. Within: the measured frequency is inside
+/// the record's tolerance of the requested one. Healthy: the layer it
+/// served was healthy. Improved: the reward beat the previous best (or the
+/// undriven baseline) by at least the margin.
+pub fn functional_tests(r: &CircuitRecord) -> (bool, bool, bool) {
+    let health = serde_json::to_value(r.evidence.fitness.health)
+        .ok()
+        .and_then(|v| v.as_str().map(str::to_string))
+        .unwrap_or_default();
+    let reference = r.evidence.previous_best.or(r.evidence.baseline_reward);
+    (
+        r.behaviour.error_vs_requested_pct.abs() <= r.behaviour.tolerance_pct,
+        health == "healthy",
+        reference.is_some_and(|x| r.evidence.reward - x >= r.evidence.margin),
+    )
+}
+
+/// Why the record fails the functional verdict (empty when it passes).
+pub fn functional_failures(r: &CircuitRecord) -> Vec<&'static str> {
+    let (within, healthy, improved) = functional_tests(r);
+    let mut why = Vec::new();
+    if !within {
+        why.push("frequency outside tolerance");
+    }
+    if !healthy {
+        why.push("layer not healthy");
+    }
+    if !improved {
+        why.push("no improvement beyond the margin");
+    }
+    why
 }
 
 pub fn compare(
@@ -66,10 +100,7 @@ pub fn compare(
         (None, None) => (None, "unknown".to_string()),
     };
     let reward_delta = sw_reward.map(|s| r.evidence.reward - s);
-    let reference = r.evidence.previous_best.or(r.evidence.baseline_reward);
-    let within = r.behaviour.error_vs_requested_pct.abs() <= r.behaviour.tolerance_pct;
-    let improved = reference.is_some_and(|x| r.evidence.reward - x >= r.evidence.margin);
-    let healthy = health == "healthy";
+    let (within, healthy, improved) = functional_tests(r);
     let arms = arm_comparisons(experiments);
 
     let mut observations = vec![
@@ -166,17 +197,7 @@ pub fn compare(
             r.evidence.margin
         )
     } else {
-        let mut why = Vec::new();
-        if !within {
-            why.push("frequency outside tolerance");
-        }
-        if !healthy {
-            why.push("layer not healthy");
-        }
-        if !improved {
-            why.push("no improvement beyond the margin");
-        }
-        format!("FAIL: {}", why.join(", "))
+        format!("FAIL: {}", functional_failures(r).join(", "))
     };
 
     json!({
