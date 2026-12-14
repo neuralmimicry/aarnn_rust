@@ -97,6 +97,7 @@ struct W<'a> {
     apps: HashMap<&'a str, &'a App>,
     defined: HashSet<String>,
     mesh_dir: String,
+    physical_hinge2: bool,
 }
 
 impl<'a> W<'a> {
@@ -318,11 +319,13 @@ impl<'a> W<'a> {
                 self.end_point(d + 1, c, 1.0);
                 self.ln(d, "}");
             }
-            Joint::Hinge2 { anchor, d1, d2 } if c.physics => {
-                // Webots Hinge2Joint applies its axis-2 stops with the opposite sign to its
-                // axis-2 position, so a joint pushed past a stop runs away (D18). A physical
-                // 2-DOF joint is therefore two HingeJoints through a light link that carries
-                // HINGE2_LINK_SHARE of the part's inertial (total mass and inertia kept).
+            Joint::Hinge2 { anchor, d1, d2 } if c.physics && !self.physical_hinge2 => {
+                // Webots up to nm-r2027a-acoustics-1 (and upstream R2027a) applies Hinge2Joint
+                // axis-2 stops with the opposite sign to the axis-2 constraint row, so a joint
+                // pushed past a stop runs away (D18; fixed by cyberbotics/webots#7191). Unless
+                // `physical_hinge2` says the engine has the fix, a physical 2-DOF joint is two
+                // HingeJoints through a light link that carries HINGE2_LINK_SHARE of the part's
+                // inertial (total mass and inertia kept).
                 let a2 = mvec(&rot(d1.axis, d1.pos), d2.axis);
                 self.ln(d, "HingeJoint {");
                 self.params(
@@ -358,6 +361,8 @@ impl<'a> W<'a> {
                 self.ln(d, "}");
             }
             Joint::Hinge2 { anchor, d1, d2 } => {
+                // a kinematic 2-DOF joint, or a physical one on a Webots with the axis-2 stop
+                // fix (`physical_hinge2`): stops, springs and dampers on both axes
                 self.ln(d, "Hinge2Joint {");
                 self.params(
                     d + 1,
@@ -365,7 +370,7 @@ impl<'a> W<'a> {
                     d1,
                     d1.axis,
                     Some(*anchor),
-                    false,
+                    c.physics,
                 );
                 // axis 2 at the neutral pose: the zero-configuration axis turned by axis 1
                 self.params(
@@ -374,7 +379,7 @@ impl<'a> W<'a> {
                     d2,
                     mvec(&rot(d1.axis, d1.pos), d2.axis),
                     None,
-                    false,
+                    c.physics,
                 );
                 self.devices(d + 1, "device", d1);
                 self.devices(d + 1, "device2", d2);
@@ -424,6 +429,9 @@ pub struct ProtoText<'a> {
     /// Tethered preparation: the thorax is fixed in the world through a locked hinge from a
     /// static Robot, while the head, abdomen and legs stay dynamic (single-MN probes).
     pub tethered: bool,
+    /// Physical 2-DOF joints as Hinge2Joint (needs a Webots with the axis-2 stop fix,
+    /// cyberbotics/webots#7191, nm-r2027a-acoustics-2 or later) instead of hinge pairs.
+    pub physical_hinge2: bool,
 }
 
 pub fn write(root: &Part, apps: &[App], cfg: Cfg, t: &ProtoText) -> String {
@@ -433,6 +441,7 @@ pub fn write(root: &Part, apps: &[App], cfg: Cfg, t: &ProtoText) -> String {
         apps: apps.iter().map(|a| (a.key.as_str(), a)).collect(),
         defined: HashSet::new(),
         mesh_dir: t.mesh_dir.to_string(),
+        physical_hinge2: t.physical_hinge2,
     };
     w.s.push_str("#VRML_SIM R2027a utf8\n");
     for l in t.header.lines() {

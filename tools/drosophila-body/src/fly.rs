@@ -1891,13 +1891,15 @@ fn leg_uv(m: &mut Mesh, right: bool) {
 }
 
 /// ODE constraint rows under position control (and with motors off, as in torque control).
-pub fn count_rows(p: &Part, contacts: usize) -> (usize, usize, usize) {
-    fn walk(p: &Part, acc: &mut (usize, usize)) {
+pub fn count_rows(p: &Part, contacts: usize, physical_hinge2: bool) -> (usize, usize, usize) {
+    fn walk(p: &Part, acc: &mut (usize, usize), physical_hinge2: bool) {
         if let (Some(j), true) = (&p.joint, p.physics) {
             let ds = j.dofs();
-            // a physical 2-DOF joint is written as two hinges through a link (proto.rs, D18)
+            // a physical 2-DOF joint is a Hinge2Joint (3 ball rows + 1 hinge row) on a Webots
+            // with the axis-2 stop fix, otherwise two hinges through a link (proto.rs, D18)
             let base = match j {
                 Joint::Hinge { .. } => 5,
+                Joint::Hinge2 { .. } if physical_hinge2 => 4,
                 Joint::Hinge2 { .. } => 10,
             };
             let springs = ds.iter().filter(|d| d.k > 0.0 || d.c > 0.0).count();
@@ -1906,11 +1908,11 @@ pub fn count_rows(p: &Part, contacts: usize) -> (usize, usize, usize) {
             acc.1 += base + springs;
         }
         for c in &p.children {
-            walk(c, acc);
+            walk(c, acc, physical_hinge2);
         }
     }
     let mut acc = (0, 0);
-    walk(p, &mut acc);
+    walk(p, &mut acc, physical_hinge2);
     (acc.0 + 3 * contacts, acc.1 + 3 * contacts, acc.0)
 }
 

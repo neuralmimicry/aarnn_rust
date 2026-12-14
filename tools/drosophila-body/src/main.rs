@@ -10,6 +10,7 @@
 //! drosophila-body --assets <flygym checkout> --repo <aarnn_rust root>
 //!                 [--scale 8] [--mass-rule l3|l2] [--proto-name NAME]
 //!                 [--proto-out FILE] [--proto-only] [--tethered] [--report]
+//!                 [--physical-hinge2]
 //! ```
 
 mod fly;
@@ -39,6 +40,9 @@ struct Args {
     proto_only: bool,
     tethered: bool,
     report: bool,
+    /// Physical 2-DOF joints as Hinge2Joint: only for a Webots with the axis-2 stop fix
+    /// (cyberbotics/webots#7191, nm-r2027a-acoustics-2 or later).
+    physical_hinge2: bool,
 }
 
 fn parse_args() -> Result<Args, String> {
@@ -52,6 +56,7 @@ fn parse_args() -> Result<Args, String> {
         proto_only: false,
         tethered: false,
         report: false,
+        physical_hinge2: false,
     };
     let mut it = std::env::args().skip(1);
     while let Some(k) = it.next() {
@@ -72,9 +77,11 @@ fn parse_args() -> Result<Args, String> {
             "--proto-only" => a.proto_only = true,
             "--tethered" => a.tethered = true,
             "--report" => a.report = true,
+            "--physical-hinge2" => a.physical_hinge2 = true,
             "-h" | "--help" => {
                 return Err("usage: drosophila-body --assets DIR --repo DIR [--scale S] \
-                     [--mass-rule l2|l3] [--proto-name N] [--proto-out FILE] [--proto-only] [--tethered] [--report]"
+                     [--mass-rule l2|l3] [--proto-name N] [--proto-out FILE] [--proto-only] [--tethered] [--report] \
+                     [--physical-hinge2]"
                     .into())
             }
             o => return Err(format!("unknown argument {o}")),
@@ -217,7 +224,8 @@ fn run(args: &Args) -> io::Result<()> {
         .fold(f64::INFINITY, f64::min);
     let stand_z = -min_tip + 0.002;
     let contacts = tips.len();
-    let (rows_pos, rows_torque, joint_rows) = fly::count_rows(&root, contacts);
+    let (rows_pos, rows_torque, joint_rows) =
+        fly::count_rows(&root, contacts, args.physical_hinge2);
     let est = |rows: usize| 2.0 + 48.7 * (rows as f64 / 454.0).powi(3);
 
     let mut report = String::new();
@@ -291,6 +299,7 @@ fn run(args: &Args) -> io::Result<()> {
         if let Some(j) = &p.joint {
             let kind = match j {
                 Joint::Hinge { .. } => "HingeJoint",
+                Joint::Hinge2 { .. } if args.physical_hinge2 => "Hinge2Joint",
                 Joint::Hinge2 { .. } => "HingeJoint+link+HingeJoint",
             };
             for d in j.dofs() {
@@ -449,6 +458,7 @@ fn run(args: &Args) -> io::Result<()> {
             stand_z,
             mesh_dir: MESH_SUBDIR,
             tethered: args.tethered,
+            physical_hinge2: args.physical_hinge2,
         },
     );
     let ppath = args
@@ -485,6 +495,16 @@ fn proto_header(
             }
         }
     }
+    let multi = if args.physical_hinge2 {
+        "Multi-axis joints: Hinge2Joint for two axes (needs a Webots with the axis-2 stop fix,\n\
+         cyberbotics/webots#7191: nm-r2027a-acoustics-2 or later), plus a HingeJoint through\n\
+         a light link solid for a third (Webots BallJoint mis-maps motor axes when the\n\
+         parent is rotated, so it is not used)."
+    } else {
+        "Multi-axis joints: HingeJoints in series through light link solids (Webots BallJoint\n\
+         mis-maps motor axes when the parent is rotated; Hinge2Joint applies its axis-2 stops\n\
+         with the wrong sign, so neither is used)."
+    };
     let mut h = String::new();
     h.push_str(&format!(
         "license: MIT AND Apache-2.0\n\
@@ -501,9 +521,7 @@ fn proto_header(
          \n\
          Frame: ENU, x forward, z up. Geometric scale {s} x real fly; masses scale with L^{p};\n\
          torques, stiffness and damping are Froude-scaled (see body_spec.json).\n\
-         Multi-axis joints: HingeJoints in series through light link solids (Webots BallJoint\n\
-         mis-maps motor axes when the parent is rotated; Hinge2Joint applies its axis-2 stops\n\
-         with the wrong sign, so neither is used).\n\
+         {multi}\n\
          Wings are kinematic (no physics; mass lumped in the thorax). Halteres and antennae\n\
          are rigid. ODE rows: {rows_pos} under position hold, {rows_torque} with motors in torque mode.\n\
          Joint zero is the neutral pose (Webots springs pull toward 0): a joint position is the\n\
