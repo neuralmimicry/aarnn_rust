@@ -671,9 +671,12 @@ fn client(token: &str, quantum_ms: f64) -> ClientConfig {
 #[test]
 fn remote_board_leases_renews_measures_and_gives_back() {
     let pika = mock(9);
+    // The lease must outlive a late renewal on a loaded CI runner: with a
+    // 600 ms TTL and 150 ms renewals, a renewal more than 450 ms late lost
+    // the lease (two concurrent test processes, 11 Dec 2026).
     let gw = gateway(&pika, "crowpi2", |c| {
-        c.lease.ttl_ms = 600;
-        c.lease.renew_ms = 150;
+        c.lease.ttl_ms = 2000;
+        c.lease.renew_ms = 250;
     });
     let mut b = RemoteFpaaBoard::new(RemoteBoardConfig {
         endpoint: gw.url(),
@@ -698,7 +701,7 @@ fn remote_board_leases_renews_measures_and_gives_back() {
     assert!((m.hz / 10.0 - 1.0).abs() < 0.03);
     assert!(m.age_ms >= 5.0 && m.age_ms % 5.0 == 0.0, "age {}", m.age_ms);
     // Held well past the TTL by the background renewals.
-    std::thread::sleep(Duration::from_millis(1500));
+    std::thread::sleep(Duration::from_millis(4500));
     b.set_rhythm(slot, 11.0).unwrap();
     assert!(b.stats().renewals >= 3, "{:?}", b.stats());
     let loc = b.locate(3).unwrap();
@@ -963,7 +966,11 @@ fn pool_prefers_the_same_host_then_the_lowest_round_trip() {
     let near = gateway(&p1, "qc01", |_| {});
     let fast = gateway(&p2, "qc02", |_| {});
     let slow_gw = gateway(&p3, "qc03", |_| {});
-    let (slow_addr, stop) = delay_proxy(slow_gw.addr, Duration::from_millis(40));
+    // Chips are numbered once, from each gateway's first probe, and that
+    // probe includes connection setup. On a loaded CI runner a loopback
+    // first probe has taken more than 40 ms (sm00, 11 Dec 2026), which ranked
+    // the "fast" gateway behind the slow one, so the margin is wide.
+    let (slow_addr, stop) = delay_proxy(slow_gw.addr, Duration::from_millis(250));
     let mut cfg = PoolConfig::new("qc01_node", "qc01");
     cfg.client = client(NODE_A, 5.0);
     // Listed worst first: the order must not matter.
