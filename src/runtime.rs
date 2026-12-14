@@ -761,18 +761,10 @@ impl ContinuumAutoscaler {
             .await
             .context("failed to connect to orchestrator for autoscaler telemetry")?;
         let mut request = Request::new(StatusRequest {});
-        if let Some(token) = std::env::var("NM_ORCHESTRATOR_BEARER_TOKEN")
-            .ok()
-            .map(|value| value.trim().to_owned())
-            .filter(|value| !value.is_empty())
-            .map(|value| {
-                value
-                    .strip_prefix("Bearer ")
-                    .or_else(|| value.strip_prefix("bearer "))
-                    .unwrap_or(&value)
-                    .to_owned()
-            })
-        {
+        // The cluster bearer the orchestrator's listener checks
+        // (`cluster_auth`: NM_ORCHESTRATOR_BEARER_TOKEN, else
+        // NM_MANAGEMENT_BEARER_TOKEN).
+        if let Some(token) = crate::cluster_auth::cluster_bearer_token() {
             let metadata = format!("Bearer {token}")
                 .parse()
                 .map_err(|error| anyhow::anyhow!("invalid orchestrator bearer token: {error}"))?;

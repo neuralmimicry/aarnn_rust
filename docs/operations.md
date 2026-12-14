@@ -412,6 +412,109 @@ Telemetry warning interpretation:
 - Runtime code now clears this message automatically after telemetry recovers
   (`src/runtime.rs`, `clear_stale_cluster_telemetry_error`).
 
+## Distributed gRPC authentication
+
+The orchestrator and every node serve the `DistributedNeuromorphic` gRPC
+service on `--grpc-addr`. It carries `Join`, `Heartbeat`, `UpdateNetwork`
+(load, replace, start and stop networks), `RunGAEvaluation`, the snapshot
+exports and the spike streams. `src/cluster_auth.rs` authenticates every call.
+It picks one mode at startup and logs it:
+
+| Mode | When | Who is served |
+|---|---|---|
+| Mutual TLS | `NM_GRPC_TLS_CERT`, `NM_GRPC_TLS_KEY` and `NM_GRPC_TLS_CA` are set (management and stable profiles) | Peers presenting a client certificate signed by the CA |
+| Bearer not enforced (rollout) | The shared bearer below **and** `NM_INSECURE_TRUSTED_NETWORK=1` | Everyone; each caller and method that sends no valid bearer is logged once (`carried no valid cluster bearer`) |
+| Shared bearer | `NM_ORCHESTRATOR_BEARER_TOKEN` is set (else `NM_MANAGEMENT_BEARER_TOKEN`) | Calls carrying `authorization: Bearer <token>`, from any host, loopback included |
+| Insecure trusted network | `NM_INSECURE_TRUSTED_NETWORK=1` | Everyone (logged as a warning; isolated lab networks only) |
+| Loopback only (default) | None of the above | Same-host callers (`127.0.0.0/8`, `::1`); remote calls get `UNAUTHENTICATED` |
+
+The precedence is top to bottom. With the shared bearer, set the same value on
+the orchestrator, every node and every web UI or client. Every client attaches
+it whenever it is set, in every mode:
+- Nodes attach it to `Join`, heartbeats, spikes (burst and persistent
+  streams), sensory frames, GA forwarding and snapshot transfers.
+- The web UI and control API, the CLI (`--orchestrator-bearer-token`, else
+  the variables above), the runtime autoscaler and remote GA send it.
+- The desktop UI sends the token typed into **Remote Orchestrators**, else
+  `NM_UI_REMOTE_ORCHESTRATOR_BEARER_TOKEN`.
+
+`CausalDataPlane`, `StableShardDataPlane` and `StableCheckpointTransfer` share
+the listener but are not wrapped; they are used by the live (mTLS) profile.
+
+**Rolling upgrade.** Processes that predate this change send no bearer, so
+enabling enforcement while any of them still runs cuts them off. Upgrade in
+two phases:
+1. Set the bearer **and** `NM_INSECURE_TRUSTED_NETWORK=1` everywhere, then
+   roll out the new binaries. Nothing is refused. Each listener logs every
+   caller and method that sent no valid bearer once.
+2. When every process runs the new binaries and the listeners log no
+   `carried no valid cluster bearer` warnings, remove
+   `NM_INSECURE_TRUSTED_NETWORK` everywhere. The bearer is then enforced.
+
+Single-host runs (`scripts/run_sim.sh`, the combo scripts, local `run_webot.sh`)
+use loopback addresses and need no setting. `run_webot.sh`'s multi-host remote
+mode sets `NM_INSECURE_TRUSTED_NETWORK=1` for the processes it starts.
+`scripts/deploy_mixed_cluster.sh` creates an `aarnn-cluster-auth` Secret and
+gives the bearer to the orchestrator, the nodes and the web UI.
+
+**SwarmHPC (`continuum_tenant_aarnn`, `aarnn_native_node`).** The ordinary
+profile (`continuum_tenant_aarnn_stable_migration_enable: false`) runs plaintext
+gRPC between pods and LAN hosts. Without a credential an image with this change
+refuses every worker and the web UI, so SwarmHPC wires one bearer everywhere
+from the `nm-webots-sensory-ingress` Secret (`continuum_tenant_aarnn_cluster_bearer_*`
+in `group_vars/all.yml`): `secretKeyRef` on the orchestrator, engines, web UI
+and control API (with a `checksum/cluster-bearer` pod annotation so a rotation
+restarts them), and a root-only `NM_ORCHESTRATOR_BEARER_TOKEN` line in each
+native worker's `/etc/default/aarnn-node`. `continuum_tenant_aarnn_cluster_auth_enforce`
+selects the phase: `false` (default) also sets `NM_INSECURE_TRUSTED_NETWORK=1`
+everywhere (phase 1 above), `true` removes it (phase 2).
+`-e continuum_tenant_aarnn_cluster_bearer_rotate=true` generates a new bearer
+on the control host and patches the Secret; run the full site playbook after it
+so the native workers get the new value.
+
+The stable profile already uses mTLS, so it needs no change.
+
+**Discovery.** Workers with a configured orchestrator (`--orchestrator-addr`,
+`NM_ORCHESTRATOR_ADDRS`) behave as before: they accept only beacons naming one
+of their endpoints. A worker with no configured orchestrator used to join
+whichever host beaconed first. It now joins only an orchestrator whose signed
+beacon verifies against its own bearer.
+
+An orchestrator holding the bearer sends a signed beacon,
+`NEUROMORPHIC_ORCHESTRATOR_SIGNED:v1:<unix secs>:<hmac-sha256>:<addr>`,
+alongside the legacy one, which older workers still read. Signed beacons must
+name a concrete address, so set `NM_ADVERTISE_ADDR`. They are rejected more
+than 300 s from the receiver's clock. `NM_DISCOVERY_ACCEPT_UNLISTED=1` admits
+any beacon. `NM_INSECURE_TRUSTED_NETWORK=1` lets a worker with no configured
+orchestrator accept unsigned beacons again; it never widens a configured
+endpoint list, so the rollout flag cannot move a production worker to a
+private test orchestrator on the same LAN.
+
+**Web UI with `--auth-mode none`.** Every caller gets `aarnn:control`, and
+the web UI warns at startup when it listens beyond loopback. The
+`x-nm-runtime-user` header, which picks the workspace namespace, is honoured
+only from `NM_WEB_UI_TRUSTED_PROXIES`:
+- The value is comma-separated IPs or CIDRs.
+- The default is loopback; `none` trusts no peer.
+- Other callers act as `NM_WEB_UI_DEFAULT_RUNTIME_USER`, or `anonymous`.
+
+List a reverse proxy only if it overwrites client copies of the header.
+
+**In-repo manifests (`deploy/base`).** The web UI runs with OIDC, secure
+cookies and `NM_PRODUCTION_CUTOVER=1`, behind an edge-TLS Route. The
+orchestrator has no public Route. All three workloads read the bearer from a
+Secret. Create the Secrets before `kubectl apply -k deploy/base`:
+
+```bash
+kubectl -n neuromorphic create secret generic aarnn-cluster-auth \
+  --from-literal=NM_ORCHESTRATOR_BEARER_TOKEN="$(openssl rand -hex 32)"
+kubectl -n neuromorphic create secret generic aarnn-web-ui-oidc \
+  --from-literal=NM_OIDC_ISSUER=https://id.example \
+  --from-literal=NM_OIDC_CLIENT_ID=aarnn \
+  --from-literal=NM_OIDC_CLIENT_SECRET='<secret>' \
+  --from-literal=NM_OIDC_REDIRECT_URI=https://aarnn.example/auth/oidc/callback
+```
+
 ## Authenticated Web UI Workspace Flow
 
 In authenticated mode, the `NETWORK` and `NODE` selectors are driven by

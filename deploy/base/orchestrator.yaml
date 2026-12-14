@@ -2,6 +2,11 @@
 # SPDX-License-Identifier: MIT
 #
 # Licensed under the MIT License. See LICENSE in the project root.
+#
+# The orchestrator's gRPC port stays inside the cluster: no Route. Every
+# remote caller (nodes, the web UI) must present the shared cluster bearer
+# from the aarnn-cluster-auth Secret (AARNN_RUST-G03). External clients go
+# through the web UI.
 apiVersion: v1
 kind: Service
 metadata:
@@ -45,10 +50,27 @@ spec:
         - name: neuromorphic
           image: ghcr.io/neuralmimicry/aarnn_rust:main-orchestrator
           args: ["--orchestrator", "--grpc-addr", "0.0.0.0:50051"]
+          env:
+            - name: NM_ORCHESTRATOR_BEARER_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: aarnn-cluster-auth
+                  key: NM_ORCHESTRATOR_BEARER_TOKEN
           ports:
-            - containerPort: 50051
+            - name: grpc
+              containerPort: 50051
             - containerPort: 50050
               protocol: UDP
+          readinessProbe:
+            tcpSocket:
+              port: grpc
+            initialDelaySeconds: 10
+            periodSeconds: 10
+          livenessProbe:
+            tcpSocket:
+              port: grpc
+            initialDelaySeconds: 30
+            periodSeconds: 20
           resources:
             requests:
               cpu: "500m"
@@ -56,20 +78,3 @@ spec:
             limits:
               cpu: "1000m"
               memory: "2Gi"
----
-apiVersion: route.openshift.io/v1
-kind: Route
-metadata:
-  name: orchestrator
-  labels:
-    app: neuromorphic
-    role: orchestrator
-spec:
-  to:
-    kind: Service
-    name: orchestrator
-    weight: 100
-  port:
-    targetPort: grpc
-  tls:
-    termination: passthrough

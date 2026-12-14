@@ -52,6 +52,11 @@ struct GatewayOptions {
     export_mirror_activity: bool,
     /// Peer gateways to read mirror state from (`--mirror-activity-peers`).
     mirror_activity_peers: Vec<String>,
+    /// Serve `--auth-mode none` instead of local sessions.
+    auth_none: bool,
+    default_runtime_user: Option<String>,
+    /// `None` keeps the loopback default.
+    trusted_proxies: Option<TrustedProxies>,
 }
 
 /// A web UI gateway served from [`build_app`] on `127.0.0.1:<ephemeral>`.
@@ -105,9 +110,17 @@ impl TestGateway {
             cluster_targets,
             default_network: None,
             default_node: None,
-            default_runtime_user: None,
+            default_runtime_user: options.default_runtime_user.clone(),
+            trusted_proxies: options
+                .trusted_proxies
+                .clone()
+                .unwrap_or_else(TrustedProxies::loopback),
             auth: AuthConfig {
-                mode: AuthMode::Local,
+                mode: if options.auth_none {
+                    AuthMode::None
+                } else {
+                    AuthMode::Local
+                },
                 users_file: root.0.join("users.json").display().to_string(),
                 allow_signup: false,
                 session_ttl_secs: 3600,
@@ -150,7 +163,7 @@ impl TestGateway {
         let addr = listener.local_addr().expect("gateway address");
         let app = build_app(state.clone());
         tokio::spawn(async move {
-            let _ = axum::serve(listener, app).await;
+            let _ = serve_app(listener, app, std::future::pending()).await;
         });
         let http = reqwest::Client::builder()
             .no_proxy()
@@ -1147,4 +1160,92 @@ async fn activity_scan_overlaps_reads_and_keeps_candidate_order() {
         .await;
     assert!(candidates.is_empty());
     assert_eq!(last_error.as_deref(), Some("unreachable e"));
+}
+
+/// Sends `GET /api/runtime/workspaces` with an `x-nm-runtime-user` header
+/// and returns the owners of the workspaces the gateway listed.
+async fn listed_owners(gateway: &TestGateway, header_user: &str) -> Vec<String> {
+    let response = gateway
+        .http
+        .get(format!("{}/api/runtime/workspaces", gateway.base))
+        .header("x-nm-runtime-user", header_user)
+        .send()
+        .await
+        .expect("list workspaces");
+    assert!(response.status().is_success());
+    let body: Value =
+        serde_json::from_str(&response.text().await.unwrap_or_default()).expect("json");
+    body.as_array()
+        .expect("workspace list")
+        .iter()
+        .filter_map(|workspace| workspace["owner_id"].as_str().map(str::to_string))
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn auth_none_ignores_identity_header_from_untrusted_peers() {
+    // The test client connects from loopback; trusting only 10.0.0.0/8
+    // makes it an untrusted peer, as a caller behind a Kubernetes Service
+    // or on the LAN would be.
+    let gateway = TestGateway::start(GatewayOptions {
+        auth_none: true,
+        default_runtime_user: Some("lab".to_string()),
+        trusted_proxies: Some(TrustedProxies::parse(Some("10.0.0.0/8")).unwrap()),
+        ..GatewayOptions::default()
+    })
+    .await;
+    create_workspace(&gateway, "alice", "alpha").await;
+    create_workspace(&gateway, "lab", "bench").await;
+    // Claiming to be alice does not reveal alice's workspace; the caller
+    // acts as the configured default runtime user.
+    assert_eq!(listed_owners(&gateway, "alice").await, vec!["lab"]);
+    gateway.state.runtime.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn auth_none_honours_identity_header_from_trusted_peers() {
+    let gateway = TestGateway::start(GatewayOptions {
+        auth_none: true,
+        ..GatewayOptions::default()
+    })
+    .await;
+    create_workspace(&gateway, "alice", "alpha").await;
+    // Loopback is trusted by default (same-machine browser or desktop UI).
+    assert_eq!(listed_owners(&gateway, "alice").await, vec!["alice"]);
+    gateway.state.runtime.shutdown().await;
+}
+
+#[test]
+fn trusted_proxies_parse_and_match() {
+    let default = TrustedProxies::parse(None).unwrap();
+    assert_eq!(default, TrustedProxies::loopback());
+    assert!(default.contains("127.0.0.1".parse().unwrap()));
+    assert!(default.contains("127.10.0.1".parse().unwrap()));
+    assert!(default.contains("::1".parse().unwrap()));
+    assert!(default.contains("::ffff:127.0.0.1".parse().unwrap()));
+    assert!(!default.contains("10.0.0.1".parse().unwrap()));
+
+    let none = TrustedProxies::parse(Some("none")).unwrap();
+    assert!(!none.contains("127.0.0.1".parse().unwrap()));
+
+    let listed = TrustedProxies::parse(Some("10.42.0.0/16, 192.168.1.5,fd00::/8")).unwrap();
+    assert!(listed.contains("10.42.7.9".parse().unwrap()));
+    assert!(!listed.contains("10.43.0.1".parse().unwrap()));
+    assert!(listed.contains("192.168.1.5".parse().unwrap()));
+    assert!(!listed.contains("192.168.1.6".parse().unwrap()));
+    assert!(listed.contains("fd12::1".parse().unwrap()));
+    assert!(!listed.contains("127.0.0.1".parse().unwrap()));
+
+    for invalid in ["10.0.0.0/33", "proxy.internal", "::1/129", "10.0.0.0/x"] {
+        assert!(TrustedProxies::parse(Some(invalid)).is_err(), "{invalid}");
+    }
+}
+
+#[test]
+fn listen_loopback_detection() {
+    assert!(listen_is_loopback("127.0.0.1:8080"));
+    assert!(listen_is_loopback("[::1]:8080"));
+    assert!(listen_is_loopback("localhost:8080"));
+    assert!(!listen_is_loopback("0.0.0.0:8080"));
+    assert!(!listen_is_loopback("192.168.1.5:8080"));
 }
