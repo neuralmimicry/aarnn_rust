@@ -1099,6 +1099,7 @@
   "aarnn_gap_junction_radius": 0.2,
   "aarnn_gap_junction_inhibitory_only": true,
   "aarnn_nmda_voltage_sensitivity": 0.04,
+  "aarnn_nmda_gate_model": "legacy_input_sigmoid",
   "volume_transmission_enabled": true,
   "volume_transmission_radius": 0.35,
   "volume_transmission_strength": 0.1,

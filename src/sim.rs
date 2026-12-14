@@ -250,7 +250,7 @@ pub fn theta_input_patterns(
 /// The Runner's synaptic filter with one parameter set for every site.
 /// `vmem` is the layer's membrane potential before this step's update, as in
 /// the Runner. (This batch path passed no potential and no NMDA gate before
-/// the Mg2+ block became the default.)
+/// the Mg2+ block landed.)
 #[allow(clippy::too_many_arguments)]
 fn apply_synaptic_filter(
     raw: &Array1<f64>,

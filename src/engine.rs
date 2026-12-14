@@ -36,7 +36,12 @@ pub struct EngineSpec {
     pub lif: LIFParams,
     #[serde(default)]
     pub stdp: STDPParams,
-    #[serde(default)]
+    /// Converted from a legacy NMDA tuning on read, like every other
+    /// configuration the engine loads (workspace manifests persist this).
+    #[serde(
+        default,
+        deserialize_with = "crate::aarnn::nmda_retune::deserialize_network_config"
+    )]
     pub net: NetworkConfig,
     #[serde(default = "default_model_name")]
     pub neuron_model: String,
@@ -855,7 +860,7 @@ impl RunnerEngine {
     }
 
     pub fn import_config_json(&mut self, config_json: &str) -> anyhow::Result<()> {
-        let mut cfg: crate::config::NetworkConfig = serde_json::from_str(config_json)?;
+        let mut cfg = crate::aarnn::nmda_retune::network_config_from_json_str(config_json)?;
         cfg.deployment.migrate_legacy_import();
         // A config import may change the physical network shape. The old
         // path only replaced Runner::net, leaving hidden-layer matrices and
