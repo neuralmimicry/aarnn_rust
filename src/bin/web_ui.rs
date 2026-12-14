@@ -7635,6 +7635,7 @@ async fn snapshot(
                 network_id: network_id.clone(),
                 cut_epoch: 0,
                 compact_json: false,
+                ..Default::default()
             }),
         )
         .await;
@@ -8913,6 +8914,7 @@ async fn export(
                 network_id: network_id.clone(),
                 cut_epoch: 0,
                 compact_json: false,
+                ..Default::default()
             }),
         )
         .await
@@ -9223,6 +9225,7 @@ async fn fetch_network_config(
             network_id: network_id.to_string(),
             cut_epoch: 0,
             compact_json: false,
+            ..Default::default()
         }),
     )
     .await

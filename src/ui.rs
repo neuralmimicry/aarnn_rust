@@ -200,6 +200,7 @@ async fn fetch_biological_topology_witness(
             network_id: network_id.clone(),
             cut_epoch: 0,
             compact_json: false,
+            ..Default::default()
         },
         bearer_token.as_deref(),
     )?;
