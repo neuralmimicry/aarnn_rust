@@ -150116,7 +150116,7 @@
       "sensory": "exact",
       "output": "exact"
     },
-    "nao_proto_path": "https://raw.githubusercontent.com/cyberbotics/webots/R2025a/projects/robots/softbank/nao/protos/Nao.proto",
+    "nao_proto_path": "https://raw.githubusercontent.com/cyberbotics/webots/R2027a/projects/robots/softbank/nao/protos/Nao.proto",
     "parsed_counts": {
       "sensory": 250,
       "output": 40
@@ -150340,7 +150340,7 @@
       },
       "naoplus": {
         "proto": "simulation_environment webots_world/protos/NaoPlus.proto",
-        "proto_sha256": "08687c5977d4f625bf5fed579f4e53d1d333755590edb920a7af57c3e1ad6957",
+        "proto_sha256": "bcb50be598526e063c65ef185d3e731facdbd2e2b37ef6c8b644ac5143d893a5",
         "touch": [
           "ChestBoard/Button",
           "Head/Touch/Front",

@@ -1,4 +1,4 @@
-#VRML_SIM R2025a utf8
+#VRML_SIM R2027a utf8
 
 # Collision bounding boxes for the long acrylic leg links are intentionally thicker/heavier than their visual geometry to avoid Webots light-oblong inertia edge-case warnings.
 
@@ -23,7 +23,7 @@ PROTO HexapodRobot [
     controllerArgs IS controllerArgs
     customData "{\"network\":\"../../network_hexapod.json\",\"config\":\"../configs/config_hexapod_webots.json\"}"
     children [
-      Transform {
+      Pose {
         translation 0 0 0
         children [
           Shape {
@@ -39,7 +39,7 @@ PROTO HexapodRobot [
           }
         ]
       }
-      Transform {
+      Pose {
         translation 0 0 0.022
         children [
           Shape {
@@ -59,7 +59,7 @@ PROTO HexapodRobot [
       # brass standoffs, servo casings and simplified wiring. These are deliberately
       # Shape/Solid visuals only, so the NN sensor/actuator ownership regexes and
       # auto-detected device counts are not changed.
-      Transform {
+      Pose {
         translation 0 0 0.058
         children [
           Shape {
@@ -71,7 +71,7 @@ PROTO HexapodRobot [
         ]
       }
       # Vent slots on the upper acrylic cover.
-      Transform {
+      Pose {
         translation 0.035 0.000 0.063
         children [
           Shape {
@@ -84,12 +84,12 @@ PROTO HexapodRobot [
           }
         ]
       }
-      Transform { translation 0.065 0.000 0.063 children [ Shape { appearance USE HEX_SLOT_APP geometry Box { size 0.012 0.112 0.002 } } ] }
-      Transform { translation -0.035 0.000 0.063 children [ Shape { appearance USE HEX_SLOT_APP geometry Box { size 0.012 0.112 0.002 } } ] }
-      Transform { translation -0.065 0.000 0.063 children [ Shape { appearance USE HEX_SLOT_APP geometry Box { size 0.012 0.112 0.002 } } ] }
+      Pose { translation 0.065 0.000 0.063 children [ Shape { appearance USE HEX_SLOT_APP geometry Box { size 0.012 0.112 0.002 } } ] }
+      Pose { translation -0.035 0.000 0.063 children [ Shape { appearance USE HEX_SLOT_APP geometry Box { size 0.012 0.112 0.002 } } ] }
+      Pose { translation -0.065 0.000 0.063 children [ Shape { appearance USE HEX_SLOT_APP geometry Box { size 0.012 0.112 0.002 } } ] }
 
       # Raspberry-Pi-like controller board visible between the chassis plates.
-      Transform {
+      Pose {
         translation 0.000 -0.012 0.037
         children [
           Shape {
@@ -102,17 +102,17 @@ PROTO HexapodRobot [
           }
         ]
       }
-      Transform { translation 0.035 -0.048 0.043 children [ Shape { appearance DEF HEX_USB_APP PBRAppearance { baseColor 0.50 0.52 0.54 roughness 0.30 metalness 0.65 } geometry Box { size 0.030 0.014 0.014 } } ] }
-      Transform { translation -0.020 -0.047 0.043 children [ Shape { appearance USE HEX_USB_APP geometry Box { size 0.024 0.012 0.012 } } ] }
+      Pose { translation 0.035 -0.048 0.043 children [ Shape { appearance DEF HEX_USB_APP PBRAppearance { baseColor 0.50 0.52 0.54 roughness 0.30 metalness 0.65 } geometry Box { size 0.030 0.014 0.014 } } ] }
+      Pose { translation -0.020 -0.047 0.043 children [ Shape { appearance USE HEX_USB_APP geometry Box { size 0.024 0.012 0.012 } } ] }
 
       # Brass/gold standoffs at the corners of the stacked body.
-      Transform { translation 0.105 0.065 0.039 children [ Shape { appearance DEF HEX_BRASS_APP PBRAppearance { baseColor 0.95 0.67 0.22 roughness 0.25 metalness 0.75 } geometry Cylinder { radius 0.004 height 0.052 } } ] }
-      Transform { translation 0.105 -0.065 0.039 children [ Shape { appearance USE HEX_BRASS_APP geometry Cylinder { radius 0.004 height 0.052 } } ] }
-      Transform { translation -0.105 0.065 0.039 children [ Shape { appearance USE HEX_BRASS_APP geometry Cylinder { radius 0.004 height 0.052 } } ] }
-      Transform { translation -0.105 -0.065 0.039 children [ Shape { appearance USE HEX_BRASS_APP geometry Cylinder { radius 0.004 height 0.052 } } ] }
+      Pose { translation 0.105 0.065 0.039 children [ Shape { appearance DEF HEX_BRASS_APP PBRAppearance { baseColor 0.95 0.67 0.22 roughness 0.25 metalness 0.75 } geometry Cylinder { radius 0.004 height 0.052 } } ] }
+      Pose { translation 0.105 -0.065 0.039 children [ Shape { appearance USE HEX_BRASS_APP geometry Cylinder { radius 0.004 height 0.052 } } ] }
+      Pose { translation -0.105 0.065 0.039 children [ Shape { appearance USE HEX_BRASS_APP geometry Cylinder { radius 0.004 height 0.052 } } ] }
+      Pose { translation -0.105 -0.065 0.039 children [ Shape { appearance USE HEX_BRASS_APP geometry Cylinder { radius 0.004 height 0.052 } } ] }
 
       # Front face plate carrying ultrasonic transducers and a small camera.
-      Transform {
+      Pose {
         translation 0.164 0 0.040
         rotation 0 0 1 1.5708
         children [
@@ -122,7 +122,7 @@ PROTO HexapodRobot [
           }
         ]
       }
-      Transform {
+      Pose {
         translation 0.171 0.020 0.050
         rotation 0 0 1 1.5708
         children [
@@ -136,22 +136,22 @@ PROTO HexapodRobot [
           }
         ]
       }
-      Transform { translation 0.171 -0.020 0.050 rotation 0 0 1 1.5708 children [ Shape { appearance USE HEX_ULTRASONIC_RING_APP geometry Cylinder { radius 0.011 height 0.006 } } ] }
-      Transform { translation 0.174 0.020 0.050 rotation 0 0 1 1.5708 children [ Shape { appearance DEF HEX_SENSOR_DARK_APP PBRAppearance { baseColor 0.020 0.021 0.022 roughness 0.36 metalness 0.12 } geometry Cylinder { radius 0.007 height 0.004 } } ] }
-      Transform { translation 0.174 -0.020 0.050 rotation 0 0 1 1.5708 children [ Shape { appearance USE HEX_SENSOR_DARK_APP geometry Cylinder { radius 0.007 height 0.004 } } ] }
-      Transform { translation 0.176 0.000 0.025 rotation 0 0 1 1.5708 children [ Shape { appearance USE HEX_SENSOR_DARK_APP geometry Box { size 0.018 0.006 0.014 } } ] }
+      Pose { translation 0.171 -0.020 0.050 rotation 0 0 1 1.5708 children [ Shape { appearance USE HEX_ULTRASONIC_RING_APP geometry Cylinder { radius 0.011 height 0.006 } } ] }
+      Pose { translation 0.174 0.020 0.050 rotation 0 0 1 1.5708 children [ Shape { appearance DEF HEX_SENSOR_DARK_APP PBRAppearance { baseColor 0.020 0.021 0.022 roughness 0.36 metalness 0.12 } geometry Cylinder { radius 0.007 height 0.004 } } ] }
+      Pose { translation 0.174 -0.020 0.050 rotation 0 0 1 1.5708 children [ Shape { appearance USE HEX_SENSOR_DARK_APP geometry Cylinder { radius 0.007 height 0.004 } } ] }
+      Pose { translation 0.176 0.000 0.025 rotation 0 0 1 1.5708 children [ Shape { appearance USE HEX_SENSOR_DARK_APP geometry Box { size 0.018 0.006 0.014 } } ] }
 
       # Camera mast and raised camera module above the body.
-      Transform { translation -0.020 0.036 0.105 children [ Shape { appearance USE HEX_BODY_APP geometry Cylinder { radius 0.003 height 0.090 } } ] }
-      Transform { translation -0.020 -0.036 0.105 children [ Shape { appearance USE HEX_BODY_APP geometry Cylinder { radius 0.003 height 0.090 } } ] }
-      Transform {
+      Pose { translation -0.020 0.036 0.105 children [ Shape { appearance USE HEX_BODY_APP geometry Cylinder { radius 0.003 height 0.090 } } ] }
+      Pose { translation -0.020 -0.036 0.105 children [ Shape { appearance USE HEX_BODY_APP geometry Cylinder { radius 0.003 height 0.090 } } ] }
+      Pose {
         translation 0.015 0 0.158
         children [
           Shape { appearance USE HEX_BODY_APP geometry Box { size 0.038 0.018 0.032 } }
         ]
       }
-      Transform { translation 0.036 0 0.158 rotation 0 0 1 1.5708 children [ Shape { appearance USE HEX_SENSOR_DARK_APP geometry Cylinder { radius 0.009 height 0.006 } } ] }
-      Transform { translation 0.039 0 0.158 rotation 0 0 1 1.5708 children [ Shape { appearance USE HEX_ULTRASONIC_RING_APP geometry Cylinder { radius 0.005 height 0.003 } } ] }
+      Pose { translation 0.036 0 0.158 rotation 0 0 1 1.5708 children [ Shape { appearance USE HEX_SENSOR_DARK_APP geometry Cylinder { radius 0.009 height 0.006 } } ] }
+      Pose { translation 0.039 0 0.158 rotation 0 0 1 1.5708 children [ Shape { appearance USE HEX_ULTRASONIC_RING_APP geometry Cylinder { radius 0.005 height 0.003 } } ] }
 
       # Active camera/ultrasonic devices aligned with the visual front module.
       # Camera channels are event-encoded by DeviceMapper as:
@@ -191,19 +191,19 @@ PROTO HexapodRobot [
       }
 
       # Simplified black servo blocks around the chassis, matching the Freenove kit silhouette.
-      Transform { translation 0.125 0.115 0.004 rotation 0 0 1 0.785 children [ Shape { appearance DEF HEX_SERVO_APP PBRAppearance { baseColor 0.018 0.018 0.020 roughness 0.42 metalness 0.05 } geometry Box { size 0.045 0.030 0.028 } } ] }
-      Transform { translation 0.125 -0.115 0.004 rotation 0 0 1 -0.785 children [ Shape { appearance USE HEX_SERVO_APP geometry Box { size 0.045 0.030 0.028 } } ] }
-      Transform { translation 0.000 0.142 0.004 children [ Shape { appearance USE HEX_SERVO_APP geometry Box { size 0.050 0.030 0.028 } } ] }
-      Transform { translation 0.000 -0.142 0.004 children [ Shape { appearance USE HEX_SERVO_APP geometry Box { size 0.050 0.030 0.028 } } ] }
-      Transform { translation -0.125 0.115 0.004 rotation 0 0 1 -0.785 children [ Shape { appearance USE HEX_SERVO_APP geometry Box { size 0.045 0.030 0.028 } } ] }
-      Transform { translation -0.125 -0.115 0.004 rotation 0 0 1 0.785 children [ Shape { appearance USE HEX_SERVO_APP geometry Box { size 0.045 0.030 0.028 } } ] }
+      Pose { translation 0.125 0.115 0.004 rotation 0 0 1 0.785 children [ Shape { appearance DEF HEX_SERVO_APP PBRAppearance { baseColor 0.018 0.018 0.020 roughness 0.42 metalness 0.05 } geometry Box { size 0.045 0.030 0.028 } } ] }
+      Pose { translation 0.125 -0.115 0.004 rotation 0 0 1 -0.785 children [ Shape { appearance USE HEX_SERVO_APP geometry Box { size 0.045 0.030 0.028 } } ] }
+      Pose { translation 0.000 0.142 0.004 children [ Shape { appearance USE HEX_SERVO_APP geometry Box { size 0.050 0.030 0.028 } } ] }
+      Pose { translation 0.000 -0.142 0.004 children [ Shape { appearance USE HEX_SERVO_APP geometry Box { size 0.050 0.030 0.028 } } ] }
+      Pose { translation -0.125 0.115 0.004 rotation 0 0 1 -0.785 children [ Shape { appearance USE HEX_SERVO_APP geometry Box { size 0.045 0.030 0.028 } } ] }
+      Pose { translation -0.125 -0.115 0.004 rotation 0 0 1 0.785 children [ Shape { appearance USE HEX_SERVO_APP geometry Box { size 0.045 0.030 0.028 } } ] }
 
       # Coarse orange/brown wire runs. They are intentionally approximate visual cables.
-      Transform { translation 0.084 0.102 0.039 rotation 1 0 0 1.5708 children [ Shape { appearance DEF HEX_WIRE_APP PBRAppearance { baseColor 0.90 0.24 0.03 roughness 0.52 metalness 0.00 } geometry Cylinder { radius 0.0020 height 0.095 } } ] }
-      Transform { translation 0.084 -0.102 0.039 rotation 1 0 0 1.5708 children [ Shape { appearance USE HEX_WIRE_APP geometry Cylinder { radius 0.0020 height 0.095 } } ] }
-      Transform { translation -0.084 0.102 0.039 rotation 1 0 0 1.5708 children [ Shape { appearance USE HEX_WIRE_APP geometry Cylinder { radius 0.0020 height 0.095 } } ] }
-      Transform { translation -0.084 -0.102 0.039 rotation 1 0 0 1.5708 children [ Shape { appearance USE HEX_WIRE_APP geometry Cylinder { radius 0.0020 height 0.095 } } ] }
-      Transform { translation 0.104 0.000 0.026 rotation 0 0 1 1.5708 children [ Shape { appearance DEF HEX_RIBBON_APP PBRAppearance { baseColor 0.88 0.88 0.82 roughness 0.65 metalness 0.00 } geometry Box { size 0.012 0.120 0.003 } } ] }
+      Pose { translation 0.084 0.102 0.039 rotation 1 0 0 1.5708 children [ Shape { appearance DEF HEX_WIRE_APP PBRAppearance { baseColor 0.90 0.24 0.03 roughness 0.52 metalness 0.00 } geometry Cylinder { radius 0.0020 height 0.095 } } ] }
+      Pose { translation 0.084 -0.102 0.039 rotation 1 0 0 1.5708 children [ Shape { appearance USE HEX_WIRE_APP geometry Cylinder { radius 0.0020 height 0.095 } } ] }
+      Pose { translation -0.084 0.102 0.039 rotation 1 0 0 1.5708 children [ Shape { appearance USE HEX_WIRE_APP geometry Cylinder { radius 0.0020 height 0.095 } } ] }
+      Pose { translation -0.084 -0.102 0.039 rotation 1 0 0 1.5708 children [ Shape { appearance USE HEX_WIRE_APP geometry Cylinder { radius 0.0020 height 0.095 } } ] }
+      Pose { translation 0.104 0.000 0.026 rotation 0 0 1 1.5708 children [ Shape { appearance DEF HEX_RIBBON_APP PBRAppearance { baseColor 0.88 0.88 0.82 roughness 0.65 metalness 0.00 } geometry Box { size 0.012 0.120 0.003 } } ] }
 
       Accelerometer {
         name "hex_s_24_body_accel"
@@ -213,7 +213,7 @@ PROTO HexapodRobot [
       }
 
       # Left-front leg
-      Transform {
+      Pose {
         translation 0.1050 0.0850 -0.006
         rotation 0 0 1 1.1000
         children [
@@ -237,7 +237,7 @@ PROTO HexapodRobot [
             endPoint Solid {
               name "hex_lf_coxa_link"
               children [
-                Transform {
+                Pose {
                   translation 0.0165 0 0
                   children [
                     Shape {
@@ -274,7 +274,7 @@ PROTO HexapodRobot [
                   endPoint Solid {
                     name "hex_lf_femur_link"
                     children [
-                      Transform {
+                      Pose {
                         translation 0.0450 0 0
                         children [
                           Shape {
@@ -306,7 +306,7 @@ PROTO HexapodRobot [
                         endPoint Solid {
                           name "hex_lf_tibia_link"
                           children [
-                            Transform {
+                            Pose {
                               translation 0.0550 0 0
                               children [
                                 Shape {
@@ -342,7 +342,7 @@ PROTO HexapodRobot [
                               }
                             }
                           ]
-                          boundingObject Transform {
+                          boundingObject Pose {
                             translation 0.0550 0 0
                             children [
                               Box {
@@ -357,7 +357,7 @@ PROTO HexapodRobot [
                         }
                       }
                     ]
-                    boundingObject Transform {
+                    boundingObject Pose {
                       translation 0.0450 0 0
                       children [
                         Box {
@@ -372,7 +372,7 @@ PROTO HexapodRobot [
                   }
                 }
               ]
-              boundingObject Transform {
+              boundingObject Pose {
                 translation 0.0165 0 0
                 children [
                   Box {
@@ -390,7 +390,7 @@ PROTO HexapodRobot [
       }
 
       # Left-mid leg
-      Transform {
+      Pose {
         translation 0.0000 0.0850 -0.006
         rotation 0 0 1 1.5708
         children [
@@ -414,7 +414,7 @@ PROTO HexapodRobot [
             endPoint Solid {
               name "hex_lm_coxa_link"
               children [
-                Transform {
+                Pose {
                   translation 0.0165 0 0
                   children [
                     Shape {
@@ -446,7 +446,7 @@ PROTO HexapodRobot [
                   endPoint Solid {
                     name "hex_lm_femur_link"
                     children [
-                      Transform {
+                      Pose {
                         translation 0.0450 0 0
                         children [
                           Shape {
@@ -478,7 +478,7 @@ PROTO HexapodRobot [
                         endPoint Solid {
                           name "hex_lm_tibia_link"
                           children [
-                            Transform {
+                            Pose {
                               translation 0.0550 0 0
                               children [
                                 Shape {
@@ -510,7 +510,7 @@ PROTO HexapodRobot [
                               }
                             }
                           ]
-                          boundingObject Transform {
+                          boundingObject Pose {
                             translation 0.0550 0 0
                             children [
                               Box {
@@ -525,7 +525,7 @@ PROTO HexapodRobot [
                         }
                       }
                     ]
-                    boundingObject Transform {
+                    boundingObject Pose {
                       translation 0.0450 0 0
                       children [
                         Box {
@@ -540,7 +540,7 @@ PROTO HexapodRobot [
                   }
                 }
               ]
-              boundingObject Transform {
+              boundingObject Pose {
                 translation 0.0165 0 0
                 children [
                   Box {
@@ -558,7 +558,7 @@ PROTO HexapodRobot [
       }
 
       # Left-rear leg
-      Transform {
+      Pose {
         translation -0.1050 0.0850 -0.006
         rotation 0 0 1 2.0416
         children [
@@ -582,7 +582,7 @@ PROTO HexapodRobot [
             endPoint Solid {
               name "hex_lr_coxa_link"
               children [
-                Transform {
+                Pose {
                   translation 0.0165 0 0
                   children [
                     Shape {
@@ -614,7 +614,7 @@ PROTO HexapodRobot [
                   endPoint Solid {
                     name "hex_lr_femur_link"
                     children [
-                      Transform {
+                      Pose {
                         translation 0.0450 0 0
                         children [
                           Shape {
@@ -646,7 +646,7 @@ PROTO HexapodRobot [
                         endPoint Solid {
                           name "hex_lr_tibia_link"
                           children [
-                            Transform {
+                            Pose {
                               translation 0.0550 0 0
                               children [
                                 Shape {
@@ -678,7 +678,7 @@ PROTO HexapodRobot [
                               }
                             }
                           ]
-                          boundingObject Transform {
+                          boundingObject Pose {
                             translation 0.0550 0 0
                             children [
                               Box {
@@ -693,7 +693,7 @@ PROTO HexapodRobot [
                         }
                       }
                     ]
-                    boundingObject Transform {
+                    boundingObject Pose {
                       translation 0.0450 0 0
                       children [
                         Box {
@@ -708,7 +708,7 @@ PROTO HexapodRobot [
                   }
                 }
               ]
-              boundingObject Transform {
+              boundingObject Pose {
                 translation 0.0165 0 0
                 children [
                   Box {
@@ -726,7 +726,7 @@ PROTO HexapodRobot [
       }
 
       # Right-front leg
-      Transform {
+      Pose {
         translation 0.1050 -0.0850 -0.006
         rotation 0 0 1 -1.1000
         children [
@@ -750,7 +750,7 @@ PROTO HexapodRobot [
             endPoint Solid {
               name "hex_rf_coxa_link"
               children [
-                Transform {
+                Pose {
                   translation 0.0165 0 0
                   children [
                     Shape {
@@ -782,7 +782,7 @@ PROTO HexapodRobot [
                   endPoint Solid {
                     name "hex_rf_femur_link"
                     children [
-                      Transform {
+                      Pose {
                         translation 0.0450 0 0
                         children [
                           Shape {
@@ -814,7 +814,7 @@ PROTO HexapodRobot [
                         endPoint Solid {
                           name "hex_rf_tibia_link"
                           children [
-                            Transform {
+                            Pose {
                               translation 0.0550 0 0
                               children [
                                 Shape {
@@ -846,7 +846,7 @@ PROTO HexapodRobot [
                               }
                             }
                           ]
-                          boundingObject Transform {
+                          boundingObject Pose {
                             translation 0.0550 0 0
                             children [
                               Box {
@@ -861,7 +861,7 @@ PROTO HexapodRobot [
                         }
                       }
                     ]
-                    boundingObject Transform {
+                    boundingObject Pose {
                       translation 0.0450 0 0
                       children [
                         Box {
@@ -876,7 +876,7 @@ PROTO HexapodRobot [
                   }
                 }
               ]
-              boundingObject Transform {
+              boundingObject Pose {
                 translation 0.0165 0 0
                 children [
                   Box {
@@ -894,7 +894,7 @@ PROTO HexapodRobot [
       }
 
       # Right-mid leg
-      Transform {
+      Pose {
         translation 0.0000 -0.0850 -0.006
         rotation 0 0 1 -1.5708
         children [
@@ -918,7 +918,7 @@ PROTO HexapodRobot [
             endPoint Solid {
               name "hex_rm_coxa_link"
               children [
-                Transform {
+                Pose {
                   translation 0.0165 0 0
                   children [
                     Shape {
@@ -950,7 +950,7 @@ PROTO HexapodRobot [
                   endPoint Solid {
                     name "hex_rm_femur_link"
                     children [
-                      Transform {
+                      Pose {
                         translation 0.0450 0 0
                         children [
                           Shape {
@@ -982,7 +982,7 @@ PROTO HexapodRobot [
                         endPoint Solid {
                           name "hex_rm_tibia_link"
                           children [
-                            Transform {
+                            Pose {
                               translation 0.0550 0 0
                               children [
                                 Shape {
@@ -1014,7 +1014,7 @@ PROTO HexapodRobot [
                               }
                             }
                           ]
-                          boundingObject Transform {
+                          boundingObject Pose {
                             translation 0.0550 0 0
                             children [
                               Box {
@@ -1029,7 +1029,7 @@ PROTO HexapodRobot [
                         }
                       }
                     ]
-                    boundingObject Transform {
+                    boundingObject Pose {
                       translation 0.0450 0 0
                       children [
                         Box {
@@ -1044,7 +1044,7 @@ PROTO HexapodRobot [
                   }
                 }
               ]
-              boundingObject Transform {
+              boundingObject Pose {
                 translation 0.0165 0 0
                 children [
                   Box {
@@ -1062,7 +1062,7 @@ PROTO HexapodRobot [
       }
 
       # Right-rear leg
-      Transform {
+      Pose {
         translation -0.1050 -0.0850 -0.006
         rotation 0 0 1 -2.0416
         children [
@@ -1086,7 +1086,7 @@ PROTO HexapodRobot [
             endPoint Solid {
               name "hex_rr_coxa_link"
               children [
-                Transform {
+                Pose {
                   translation 0.0165 0 0
                   children [
                     Shape {
@@ -1118,7 +1118,7 @@ PROTO HexapodRobot [
                   endPoint Solid {
                     name "hex_rr_femur_link"
                     children [
-                      Transform {
+                      Pose {
                         translation 0.0450 0 0
                         children [
                           Shape {
@@ -1150,7 +1150,7 @@ PROTO HexapodRobot [
                         endPoint Solid {
                           name "hex_rr_tibia_link"
                           children [
-                            Transform {
+                            Pose {
                               translation 0.0550 0 0
                               children [
                                 Shape {
@@ -1182,7 +1182,7 @@ PROTO HexapodRobot [
                               }
                             }
                           ]
-                          boundingObject Transform {
+                          boundingObject Pose {
                             translation 0.0550 0 0
                             children [
                               Box {
@@ -1197,7 +1197,7 @@ PROTO HexapodRobot [
                         }
                       }
                     ]
-                    boundingObject Transform {
+                    boundingObject Pose {
                       translation 0.0450 0 0
                       children [
                         Box {
@@ -1212,7 +1212,7 @@ PROTO HexapodRobot [
                   }
                 }
               ]
-              boundingObject Transform {
+              boundingObject Pose {
                 translation 0.0165 0 0
                 children [
                   Box {

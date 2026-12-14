@@ -22,6 +22,7 @@ ROOT=Path(__file__).resolve().parents[1]
 sys.path.insert(0,str(ROOT/'scripts'))
 from embodiment import NEW, LEGACY, OUT, digest
 from embodiment_graph import fixed_clusters, joint_maps, relative as shared_relative
+from webots_content_upgrade import WORLD_HEADER, light_intensity
 DEST=ROOT/'sim/content/embodiments/webots'
 
 def numbers(v):return ' '.join(format(float(x),'.17g') for x in v)
@@ -149,7 +150,7 @@ def emit(profile,instance=None,offset=(0,0,0),controller='aarnn_webots',args=())
         if o['cue'] in ('light','heat'):
             p=[o['position'][0]+offset[0],o['position'][1]+offset[1],o['position'][2]+max(.06,record['scene']['half_extent_m']*.12)]
             colour=[.9,.28,.08] if o['cue']=='heat' else [.9,.85,.62]
-            robots+=f'\nPointLight {{ location {numbers(p)} color {numbers(colour)} intensity .8 attenuation 1 0 1 radius {record["scene"]["half_extent_m"]*2} }}'
+            robots+=f'\nPointLight {{ location {numbers(p)} color {numbers(colour)} intensity {light_intensity(.8)} attenuation 1 0 1 radius {record["scene"]["half_extent_m"]*2} }}'
     meta=dict(schema_version=1,profile_id=profile,model_digest=record['digest'],io_digest=record['io']['digest'],targets=targets,constraints=constraints,fixed_world_bodies=fixed,composite_mass_kg=sum(c[0] for c in composite.values()),controller_transfer=record['controller_transfer'],calibration='ODE contact/constraint response not calibrated; all self-collision suppressed; mesh collisions use Webots dynamic convex policy; fixed-link masses merged exactly',coordinates='X-forward Y-left Z-up; SI',scope='native articulated source; runtime and learned task gates independent')
     meta['scene']=record.get('scene')
     meta['world_geometry_count']=len(scenery)
@@ -157,7 +158,7 @@ def emit(profile,instance=None,offset=(0,0,0),controller='aarnn_webots',args=())
     return robots,meta
 
 def world(robots):
-    return '#VRML_SIM R2025a utf8\nWorldInfo { basicTimeStep 2 coordinateSystem "ENU" gravity 9.81 }\nViewpoint { orientation .57735 -.57735 -.57735 2.0944 position 3 -3 2 }\nBackground { skyColor [.3 .4 .5] }\nDirectionalLight { direction -1 1 -2 intensity 1 }\nSolid { translation 0 0 -.05 children [ Shape { appearance PBRAppearance { baseColor .4 .4 .4 roughness 1 metalness 0 } geometry Box { size 200 200 .1 } } ] boundingObject Box { size 200 200 .1 } }\n'+robots+'\n'
+    return WORLD_HEADER+'\nWorldInfo { basicTimeStep 2 coordinateSystem "ENU" gravity 9.81 }\nViewpoint { orientation .57735 -.57735 -.57735 2.0944 position 3 -3 2 }\nBackground { skyColor [.3 .4 .5] }\nDirectionalLight { direction -1 1 -2 intensity 1 }\nSolid { translation 0 0 -.05 children [ Shape { appearance PBRAppearance { baseColor .4 .4 .4 roughness 1 metalness 0 } geometry Box { size 200 200 .1 } } ] boundingObject Box { size 200 200 .1 } }\n'+robots+'\n'
 
 def products():
     result={}

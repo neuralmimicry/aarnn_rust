@@ -15,6 +15,7 @@ Outputs:
 from __future__ import annotations
 
 from sim_content import worm_segment_details, reference_world
+from webots_content_upgrade import WORLD_HEADER
 
 import argparse
 import json
@@ -180,7 +181,7 @@ def _spine_segment_solid(
 {indent}  name "celegans_spine_seg_{seg_idx + 1:02d}"
 {indent}  translation {translate_x:.5f} 0.0 0.0
 {indent}  children [
-{indent}    Transform {{
+{indent}    Pose {{
 {indent}      rotation 0 0 1 1.5708
 {indent}      children [
 {indent}        Shape {{
@@ -199,7 +200,7 @@ def _spine_segment_solid(
 {indent}    }}
 {indent}    # Lateral alae-like ridges improve directional traction during
 {indent}    # dorsoventral undulation on flat surfaces.
-{indent}    Transform {{
+{indent}    Pose {{
 {indent}      translation 0.0 0.0 {ridge_offset:.5f}
 {indent}      children [
 {indent}        Shape {{
@@ -214,7 +215,7 @@ def _spine_segment_solid(
 {indent}        }}
 {indent}      ]
 {indent}    }}
-{indent}    Transform {{
+{indent}    Pose {{
 {indent}      translation 0.0 0.0 {-ridge_offset:.5f}
 {indent}      children [
 {indent}        Shape {{
@@ -405,7 +406,7 @@ def generate_proto(
     )
     sensor_block = build_sensor_block()
     spine_block = build_spine_block()
-    proto = f"""#VRML_SIM R2025a utf8
+    proto = f"""{WORLD_HEADER}
 
 PROTO CelegansRobot [
   field SFVec3f     translation 0 0.038 0
