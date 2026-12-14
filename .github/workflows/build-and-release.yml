@@ -400,19 +400,23 @@ jobs:
         # Ubuntu images immediately afterwards; repeating both release links
         # on the live ARM runner consumes several GiB and can evict the
         # runner before the package/container matrix starts.
-        if: matrix.runner_arch != 'ARM64'
+        # Pull requests skip it: it took about 39 of the 85 minutes of the
+        # self-hosted X64 verify, the release profile has no LTO or other
+        # release-only settings, and every push to main still runs it (and
+        # the packaging jobs) before anything is released.
+        if: matrix.runner_arch != 'ARM64' && github.event_name != 'pull_request'
         run: cargo build --locked --release --all-features --bin aarnn_rust --bin web_ui --bin aarnn-knowledge-serve
 
       - name: Smoke test CLI help
-        if: matrix.runner_arch != 'ARM64'
+        if: matrix.runner_arch != 'ARM64' && github.event_name != 'pull_request'
         run: cargo run --locked --release --all-features --bin aarnn_rust -- --help
 
       - name: Smoke test web UI help
-        if: matrix.runner_arch != 'ARM64'
+        if: matrix.runner_arch != 'ARM64' && github.event_name != 'pull_request'
         run: cargo run --locked --release --all-features --bin web_ui -- --help
 
       - name: Smoke test knowledge service help
-        if: matrix.runner_arch != 'ARM64'
+        if: matrix.runner_arch != 'ARM64' && github.event_name != 'pull_request'
         run: cargo run --locked --release --all-features --bin aarnn-knowledge-serve -- --help
 
       - name: Validate release script

@@ -1,0 +1,27 @@
+joint,n_MN,MNs,actions_available,current_hash_outputs
+wing_left_flap,2,o033 PSn_u;o036 i2,tonic wing steering;wing tension,o003 DNa03;o017 DNp06
+wing_right_flap,3,o007 PS1;o023 i2;o026 b2,phasic wing steering;tonic wing steering;wing tension,o011 DNa02;o029 DNg16
+leg_left_front_coxa,2,o041 sternal_anterior_rotator;o043 sternal_anterior_rotator,ThC promotion / anterior rotation,o005 tibia_extensor_SETi;o019 DNa02
+leg_left_front_femur,2,o013 trochanter_extensor;o040 sternotrochanter_extensor,CTr extension = femur depression,o016 DNg97;o022 DNg108
+leg_left_front_tibia,0,NONE,none,o027 DNa15;o025 DNbe001
+leg_left_front_tarsus,0,NONE,none,o038 DNa13;o028 DNg97
+leg_left_mid_coxa,1,o046 sternal_anterior_rotator_MesoLN_ventral_2,ThC promotion / anterior rotation,o012 tibia_extensor_FETi;o032 DNa01
+leg_left_mid_femur,1,o021 sternotrochanter_extensor_MesoLN_dorsal_3,CTr extension = femur depression,o023 i2;o035 DNg100
+leg_left_mid_tibia,0,NONE,none,o034 DNg75;o038 DNa13
+leg_left_mid_tarsus,0,NONE,none,o045 DNa15;o041 sternal_anterior_rotator
+leg_left_rear_coxa,0,NONE,none,o019 DNa02;o045 DNa15
+leg_left_rear_femur,0,NONE,none,o030 sternotrochanter_extensor;o000 DNa03
+leg_left_rear_tibia,2,o005 tibia_extensor_SETi;o015 tibia_extensor_FETi,FTi extension,o041 sternal_anterior_rotator;o003 DNa03
+leg_left_rear_tarsus,0,NONE,none,o004 DNp103;o006 DNg74_a
+leg_right_front_coxa,2,o037 sternal_anterior_rotator_miller_31;o042 pleural_remotor_and_abductor_miller_29,ThC promotion / anterior rotation;ThC remotion,o026 b2;o010 DNg75
+leg_right_front_femur,2,o020 trochanter_extensor;o030 sternotrochanter_extensor,CTr extension = femur depression,o037 sternal_anterior_rotator_miller_31;o013 trochanter_extensor
+leg_right_front_tibia,1,o012 tibia_extensor_FETi,FTi extension,o000 DNa03;o016 DNg97
+leg_right_front_tarsus,0,NONE,none,o011 DNa02;o019 DNa02
+leg_right_mid_coxa,0,NONE,none,o033 PSn_u;o023 i2
+leg_right_mid_femur,0,NONE,none,o044 DNp35;o026 b2
+leg_right_mid_tibia,1,o039 tibia_extensor_SETi,FTi extension,o007 PS1;o029 DNg16
+leg_right_mid_tarsus,0,NONE,none,o018 DNp31;o032 DNa01
+leg_right_rear_coxa,0,NONE,none,o040 sternotrochanter_extensor;o036 i2
+leg_right_rear_femur,0,NONE,none,o003 DNa03;o039 tibia_extensor_SETi
+leg_right_rear_tibia,2,o014 tibia_extensor_FETi;o047 tibia_extensor_SETi,FTi extension,o014 tibia_extensor_FETi;o042 pleural_remotor_and_abductor_miller_29
+leg_right_rear_tarsus,0,NONE,none,o025 DNbe001;o045 DNa15

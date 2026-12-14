@@ -19,6 +19,7 @@ Related documents:
 - [hub-retention-and-ranking.md](hub-retention-and-ranking.md): the AMES hub gives the rest of the infrastructure only working circuits (the gate per use, on every consumer path, rechecked by consumers); it accounts for the storage circuit permutations and logs take and prunes the least useful only under tight pressure; and it orders the circuit table by a usefulness score (PROPOSED) spread across kernels and circuit types.
 - [kernel-soma.md](kernel-soma.md): the engine's Izhikevich soma with its adaptive threshold on the AN231E04, how far it departs from a conductance-based neuron (Pospischil et al. 2008), and that model on chips, with results (SIMULATED).
 - [time-multiplex.md](time-multiplex.md): running the six kernels faster than biological time, how many neurons one circuit can serve once state save and restore are costed, and a human-brain bill of materials, with results (SIMULATED).
+- [subthreshold-fpaa.md](subthreshold-fpaa.md): the same kernels plus a conductance-based soma as weak-inversion circuits on a floating-gate FPAA (RASP 3.0 class), compared with the AN231E04, with the device fact table and hardware options (SIMULATED).
 
 ## Pipeline
 
@@ -119,6 +120,7 @@ cargo run -p aarnn-ames --bin ames -- --device pika-measured kernel nmda-gate --
 cargo run -p aarnn-ames --bin ames -- --device pika-measured kernel stp --out D [--tau-ms 200,3500] [--u 0.2]
 cargo run -p aarnn-ames --bin ames -- --device pika-measured kernel soma --out D [--preset RS|FS|IB]
 cargo run -p aarnn-ames --bin ames -- --device pika-measured experiment time-multiplex --out D [--kernel soma] [--from-report D/report.json]
+cargo run -p aarnn-ames --bin ames -- --device rasp-subthreshold experiment subthreshold --out D [--kernels stp,soma] [--temp-delta-k 10]
 ```
 
 Heavy runs belong in a memory-capped scope, for example `systemd-run --user --scope -p MemoryMax=12G ames experiment first ...`. Rerun the same command to resume a cancelled search.
@@ -150,3 +152,6 @@ Heavy runs belong in a memory-capped scope, for example `systemd-run --user --sc
 | NMDA voltage-gate kernel | `src/kernel_nmda_gate.rs` | working (simulated) |
 | short-term plasticity kernel | `src/kernel_stp.rs` | working (simulated) |
 | soma kernel | `src/kernel_soma.rs` | working (simulated) |
+| subthreshold FG FPAA device | `src/fpaa_subthreshold.rs` | RASP 3.0 class model with cited facts (many assumed) |
+| subthreshold primitives and simulator | `src/circuit_ir.rs` (`SubthresholdPrimitive`), `src/subthreshold_simulator.rs` | working (simulated) |
+| subthreshold kernel harness | `src/kernel_subthreshold.rs`, `src/kernel_subthreshold_soma.rs` | working (simulated) |
