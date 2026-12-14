@@ -772,6 +772,13 @@ pub async fn discovery_best(State(app): AppState) -> Response {
     discovery_view(app, crate::discovery::best_known).await
 }
 
+/// Interwoven merging: mode, the last pass (candidates, exclusions with
+/// reasons, groups), every recent evaluation with its selection physics,
+/// verification and benefit numbers, and the combined records.
+pub async fn discovery_interweave(State(app): AppState) -> Response {
+    discovery_view(app, crate::discovery::interweave::view).await
+}
+
 /// Measured-over-predicted history and drift from hardware records.
 pub async fn discovery_calibration(State(app): AppState) -> Response {
     discovery_view(app, |a| {
