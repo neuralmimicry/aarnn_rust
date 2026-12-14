@@ -83,29 +83,42 @@ Observable checks are listed under Validation and acceptance below.
     - a twitch fallback (`NM_DROS_TWITCH_FALLBACK`, on by default);
     - an activity-scaled lift force from an altitude controller.
   - The NAO+ work is the model to follow for label contracts: `nao_label_contract.hpp`, `nao_body.hpp` and `nao_senses.hpp`.
+- aarnn_rust, added in M1:
+  - `tools/drosophila-body/` is a standalone Rust crate (its own `[workspace]`) that reads a pinned flygym checkout as untrusted data and writes the body. Build and run:
+
+    ```bash
+    cd tools/drosophila-body
+    CARGO_TARGET_DIR=$HOME/.cache/aarnn-targets/fly-body cargo build --release --offline
+    $HOME/.cache/aarnn-targets/fly-body/release/drosophila-body --assets <flygym checkout at a63dc91a> --repo ../..
+    ```
+
+    The defaults are S = 8 and L³ density. `--report` prints masses, stance, rows and the DOF table; `--proto-only --proto-out <file>` writes a variant PROTO for sweeps.
+  - `webots_world/protos/DrosophilaMelanogaster.proto` and `webots_world/protos/meshes/drosophila_melanogaster/` (OBJ meshes, `textures/`, `LICENSE`, `NOTICE`, `body_spec.json`) are its outputs. Do not edit them by hand.
+  - `webots_world/controllers/drosophila_hold_neutral/` is the M1 test controller. It only holds the neutral pose: `mode=hold` (position hold at `torque_frac` × maxTorque), `mode=pd` (torque mode, a PD law to the neutral angles) and `mode=passive` (zero torque).
   - `webots_world/worlds/shared_fleet_neuroworld.wbt` places the BANC fly at `translation -5.1 0 0.028 rotation 1 0 0 1.5708`. The PROTO is Y-up, rotated into the ENU world, and stands nose-up on its wing tips.
 
 ## Architecture and safety constraints
 
-- **Body.** NeuroMechFly v2 geometry: 46 meshes simplified to at most 2000 faces each, decimated further for the fleet view. Rigging comes from `rigging.yaml`, colours from `visuals.yaml`.
+- **Body.** NeuroMechFly v2 geometry: the simplified meshes, fused per rigid body and thinned by vertex clustering to keep the repository small (82 OBJ files, about 5.4 MB, plus 11 PNG textures, about 2.5 MB). Rigging comes from `rigging.yaml`, colours from `visuals.yaml`. Bristles, leg hairs, claws, pulvilli and all textures are procedural (original work, MIT).
   - Webots-native ENU frame, X forward. No world rotation is needed.
-- **Scale.** Geometric scale S ≈ 8–10, because ODE at 8 ms is unstable at real scale (about 1 mg).
-  - Density follows L², so weight relative to muscle force stays as in the fly.
-  - The final choice comes from milestone M1's stability sweep (decision D3).
-- **Joints.** For each leg:
-  - ThC: a BallJoint with 3 motors (promotion/remotion, rotation, adduction/abduction);
-  - CTr: a Hinge2Joint (pitch, roll);
-  - FTi: a hinge;
-  - TiTa: a hinge;
-  - one passive tarsal hinge with a spring, carrying claws and pulvillus contact.
+  - Collision uses primitives only (capsules, and spheres at the tarsal tips). Meshes are visual only. Wings and bristles have no boundingObject.
+- **Scale.** Geometric scale S = 8 with real (L³) density, and Froude-scaled torques, stiffness and damping (decision D3, from the M1 sweep). ODE at 8 ms is unstable at real scale (about 1 mg).
+  - Lengths × S, masses × S³, inertias × S⁵, torques and stiffness × S⁴, damping × S^4.5, speeds ÷ √S. The model's time runs √8 ≈ 2.8× slower than the real fly's.
+  - The generator also writes S = 10/12 and the L² density rule (`--scale`, `--mass-rule l2`) for comparison.
+- **Joints.** Webots `BallJoint` mis-maps its motor axes when the parent is rotated and ignores initial positions, so no BallJoint is used (decision D5). A 3-DOF joint is a `Hinge2Joint` → a light link solid → a `HingeJoint`. For each leg:
+  - ThC: 3 motors (`thc_yaw`, `thc_pitch` = promotion/remotion, `thc_roll` = rotation), as Hinge2 (yaw, pitch) + link + Hinge (roll);
+  - CTr: a Hinge2Joint (`ctr_pitch`, `ctr_roll`); the trochanter is fused with the femur, as in the NeuroMechFly mesh;
+  - FTi: a hinge (`fti`);
+  - TiTa: a hinge (`tita`);
+  - one passive sprung hinge between tarsomere 1 and the fused tarsomeres 2–5 (`tata`, sensor only), carrying the claws, the pulvilli and the contact sphere.
 
   Elsewhere:
-  - neck: a BallJoint with 3 motors;
-  - abdomen: pitch;
-  - wing hinges: BallJoints with 3 motors (stroke, deviation, pitch).
-  - Halteres and antennae are rigid visuals with sensor models.
+  - neck: 3 motors, as Hinge2 (yaw, pitch) + link + Hinge (roll);
+  - abdomen: one pitch motor; flybody's seven abdominal joints are lumped in series (range × 7, stiffness and damping ÷ 7);
+  - wings: 3 motors each (stroke, deviation, pitch) on a kinematic chain of physics-less hinges; the wing mass is lumped into the thorax (D2, D6);
+  - halteres, antennae and proboscis: rigid visuals; their sensor models come in M3.
 
-  This comes to about 200 joint rows plus about 18 contact rows, against 444 today. At the measured cubic cost, the estimate is 8 ms per step on the laptop and 17–21 ms on soak hosts. M1 measures it.
+  Measured: 280 joint rows; 298 rows with the motors in position hold and 6 contacts; 252 rows with the motors in torque mode (the M2 muscle mode). The legacy fly has 444 joint rows.
 - **Muscles.**
   - Each MN drives one muscle model.
   - Activation dynamics: rise and decay constants by MN class (slow/tonic SETi, fast/phasic FETi).
@@ -196,7 +209,80 @@ Each milestone is independently verifiable. None changes the running fleet befor
   - flybody `fruitfly.xml`;
   - the musculoskeletal leg model.
 - [x] 2026-12-14 07:32Z: M0 evidence record: `docs/research/drosophila-io-map-2026-12-14.md` (I/O map, physics profile, asset licence) and its tables in `docs/research/drosophila-io-map-2026-12-14/`.
-- [ ] M1 body.
+- [x] 2026-12-14 07:37Z: M1 assets. flygym pinned at commit `a63dc91a7ce432452e6521c2f3dcc1a7c2c7c6bc` (NeLy-EPFL/flygym, Apache-2.0), copied as untrusted data to `~/.cache/aarnn-assets/flygym-<sha>/` (outside the repository; `SOURCE_COMMIT` records the SHA). Nothing from it is executed; the Rust generator parses it.
+- [x] 2026-12-14 07:48Z: Webots joint tests. `BallJoint` mis-maps motor axes under a rotated parent; `Hinge2Joint` and `HingeJoint` behave as documented (D5).
+- [x] 2026-12-14 08:26Z: Generator `tools/drosophila-body` and `DrosophilaMelanogaster.proto` written (82 meshes, 11 textures, `LICENSE`, `NOTICE`, `.license` sidecars, `LICENSES/Apache-2.0.txt`, `LICENSING-EXCEPTIONS.md` entry).
+- [x] 2026-12-14 08:29Z: Smoke run (S = 10, L²) stands on six tarsi. It showed Webots "light and oblong" warnings on the leg solids, fixed by bounding the principal-moment ratio at 12 (D8). No warnings since.
+- [x] 2026-12-14 08:30–08:41Z: Scale/density sweep in position hold (S ∈ {8, 10, 12} × {L², L³}, 125 s each).
+- [x] 2026-12-14 08:41–08:47Z: The same sweep with the motors in torque mode (PD to the neutral pose).
+- [x] 2026-12-14 08:47–08:52Z: S = 8, L³ repeats: no controller, passive, hold and PD repeats.
+- [x] 2026-12-14 08:53Z: Legacy `DrosophilaBancRobot` re-measured in the same session: 63.71 ms median, 71.88 ms p95 (50.7 ms on 13 December under a lighter load).
+- [x] 2026-12-14 08:55–09:01Z: Renders of the new and the legacy fly from the same viewpoints, in `docs/research/drosophila-body-renders/`.
+- [x] 2026-12-14 09:03Z: Generator dead code removed; the regenerated outputs are byte-identical.
+- [x] M1 body, on the laptop. D3 decided. **Not done:** the soak-class host measurement (the cluster is off limits during the 24 h soak; move it to M6), and the owner's review of the renders.
+
+### M1 results (2026-12-14, laptop)
+
+All runs: Webots R2027a in the soak container image (`--network=none --cpus=2 --memory=3g`), `basicTimeStep` 8, one fly on a flat floor, auto-disable off. Timing is ms of wall time per 32 ms agent step, median and p95 over simulated 5–35 s. Stability is measured over 5–125 s. The laptop load average was about 6.5 throughout.
+
+Scale/density sweep, motors in position hold at 0.25 × maxTorque (`mode=hold`):
+
+| S | density | median / p95 ms | result | height (real mm) | tilt | joint drift max |
+|---|---|---|---|---|---|---|
+| 8 | L² | (14.6 / 17.5, invalid) | NaN explosion before the 5 s warm-up ended | – | – | – |
+| 8 | L³ | 25.04 / 28.64 (repeat 24.97 / 28.42) | stable, 6 contacts | 1.183 | 0.048° | 0.0057 rad |
+| 10 | L² | 25.90 / 29.55 | stable, 6 contacts | 1.183 | 0.043° | 0.0052 rad |
+| 10 | L³ | 23.95 / 27.43 | stable, 6 contacts | 1.183 | 0.047° | 0.0057 rad |
+| 12 | L² | 23.48 / 27.27 | stable, 6 contacts | 1.182 | 0.042° | 0.0050 rad |
+| 12 | L³ | 25.11 / 28.86 | stable, 6 contacts | 1.182 | 0.047° | 0.0058 rad |
+
+The same sweep with the motors in torque mode and a PD law to the neutral angles (`mode=pd`, gain 2, clamp 0.25 × maxTorque):
+
+| S | density | median / p95 ms | tilt | joint drift max / mean |
+|---|---|---|---|---|
+| 8 | L² | 12.37 / 15.83 | 1.02° | 0.084 / 0.024 rad |
+| 8 | L³ | 12.47 / 18.59 (repeat 10.65 / 12.96) | 0.94° | 0.085 / 0.024 rad |
+| 10 | L² | 11.43 / 14.13 | 0.99° | 0.085 / 0.024 rad |
+| 10 | L³ | 11.84 / 13.90 | 0.89° | 0.086 / 0.024 rad |
+| 12 | L² | 10.66 / 13.02 | 0.94° | 0.086 / 0.024 rad |
+| 12 | L³ | 12.00 / 13.92 | 0.84° | 0.087 / 0.024 rad |
+
+Every stable run: 6 contacts (one per tarsal tip) at every step, no horizontal drift (< 0.001 real mm), velocity RMS 0, no ODE or Webots warnings. The largest joint drift is always the passive tarsal joints settling under load; the motorised joints drift less.
+
+S = 8, L³ (the chosen body) in other modes:
+
+| mode | median / p95 ms | result |
+|---|---|---|
+| no controller (motors hold at full maxTorque) | 18.73 / 22.07 | stable, 6 contacts, height 1.198 real mm, tilt 0.20° |
+| passive (zero torque everywhere) | 12.63 / 16.24 | collapses at 3.0 s (tilt 73°, up to 31 contacts), as expected without muscle tone |
+| legacy `DrosophilaBancRobot`, same session | 63.71 / 71.88 | 3.2 contacts on average, wanders 68 mm, tilts up to 30° |
+
+Against the budgets: in torque mode, the M2 muscle mode, the new body costs 10.7–12.5 ms median on the laptop. That meets the 12.8 ms target and is 5–6× cheaper than the legacy fly under the same load (4–5× against the 50.7 ms recorded on 13 December). Position hold costs 25 ms, inside the 32 ms budget but over 12.8 ms. That mode is only for this test and for no-controller runs.
+
+Mass (S = 8, L³): 1.0043 mg real (5.14 × 10⁻⁴ kg model). Fractions: thorax with wings and halteres 31.4 %, head 14.8 %, abdomen 44.8 %, legs 1.51 % each. The masses are NeuroMechFly v2's. At flybody's densities the head would be 0.122 mg (NeuroMechFly 0.150), the abdomen 0.382 mg (0.450), the thorax 0.340 mg (0.307) and three legs 0.056 mg (0.043). Stance height is 1.18 real mm at the thorax origin.
+
+Renders (1280 × 960, software GL under xvfb), in `docs/research/drosophila-body-renders/`: `new_{side,top,front,threequarter,head}.jpg` and `legacy_{side,top,front,threequarter,head}.jpg`, from the same camera positions.
+
+Anatomy checklist (new body):
+
+| feature | status | gap |
+|---|---|---|
+| Proportions | NeuroMechFly v2 meshes (micro-CT of an adult female), scaled uniformly | none at this level of detail |
+| Head: compound eyes | red, hexagonal ommatidial texture, 721 facets per eye (the NeuroMechFly count) | the facets are a texture with a normal map, not geometry |
+| Head: antennae, arista | pedicel and funiculus meshes, feathery arista with procedural branches | rigid; Johnston's organ comes with M3 |
+| Head: proboscis | rostrum and haustellum meshes | rigid; no labellum |
+| Head: ocelli, head bristles | ocellar triangle in the head texture; dark head bristles | the ocelli read as a dark patch, not three lenses; the simplified head mesh shows thin flaps in close-up |
+| Thorax | tan, with dark macrochaetae (12 sites per side) and microchaetae dots in the texture | bristle sites are approximate, not checked one by one against the named chaetotaxy |
+| Abdomen | NeuroMechFly segment meshes (A1+A2, A3–A6), black tergite bands on tan | one pitch joint (flybody's seven are lumped); the terminal segment's colour (from `visuals.yaml`) looks too orange; sex is not modelled |
+| Wings | clear membrane (alpha 0.16) with costa, L1–L6, humeral, anterior and posterior crossveins and a marginal fringe; folded flat over the abdomen at rest; 3 motors each | the venation is drawn procedurally on the NeuroMechFly wing outline, not traced from a specimen; the wings are faint at fleet distance; kinematic (no physics); no aerodynamics yet (M2/M5) |
+| Halteres | knobbed NeuroMechFly meshes | rigid; sensor model in M3 |
+| Legs | coxa, trochanter-femur, tibia, tarsomere 1, tarsomeres 2–5; hairy; 7 motors and 1 passive joint each | the trochanter is fused with the femur and tarsomeres 2–5 are fused (one passive joint instead of four) |
+| Claws, pulvilli | dark curved claws and pale pulvilli on every leg | visual only; contact is a sphere at the tarsal tip |
+| Neck | 3 motors | none |
+| Joint ranges | front legs from the musculoskeletal model (Özdil 2026); middle and hind ThC and all TiTa from flybody widths centred on the neutral pose | the middle and hind CTr and FTi reuse the front-leg (T1) ranges until T2/T3 data are used |
+| Neutral pose | NeuroMechFly neutral pose on six tarsi | the mid-leg FTi neutral is 99.3° instead of 103.0° so that all six tips touch the floor (D7) |
+
+The legacy fly, for comparison, is built from primitives: spheres and capsules, legs as separate capsules with gaps, eyes as clusters of red spheres, bands as boxes. It is Y-up and rotated into the world.
 
 ## Validation and acceptance
 
@@ -211,13 +297,14 @@ New names (`DrosophilaMelanogaster`, `network_drosophila_*_bio.json`) sit beside
 
 ## Risks and mitigations
 
-- **Physics cost.** If the M1 measurement misses the budget, options in order:
+- **Physics cost.** M1 measured 10.7–12.5 ms per agent step on the laptop with the motors in torque mode, and 25 ms in position hold (see M1 results). The 13 December profile put the soak hosts at about 2.1–2.6× the laptop's cost, which would give roughly 22–33 ms in torque mode: at or just under the 32 ms budget. Not yet measured (M6). Keep the motors in torque mode once the muscles drive them (M2); do not leave a fleet fly in position hold. If a soak host misses the budget, options in order:
   1. Fewer passive tarsal joints.
   2. A two-DOF ThC.
   3. A sparse tree solver in the Webots fork (engine work).
 
   `basicTimeStep` changes only with the owner's approval.
-- **Scale effects.** A scaled-up fly is not dynamically identical to a real one. The L² density rule and scaled passive stiffness keep proprioceptive dynamics close (passive forces dominate in small insects). This is documented as a known approximation (D3).
+- **Scale effects.** A scaled-up fly is not dynamically identical to a real one. D3 keeps real density and Froude-scales torques, stiffness and damping, so gravity, inertia and passive forces keep their real ratios and only the time scale stretches (√8 ≈ 2.8×). The proprioceptive and muscle time constants in M2/M3 must be stretched by the same factor, or the model's reflexes will run fast relative to its body. This is documented as a known approximation (D3).
+- **Passive collapse.** With zero torque the body falls over in 3 s. That is physical (a real fly also needs muscle tone), but it means M2 must give the leg muscles resting tone from the start, or a silent network drops the fly.
 - **Wing-beat approximation (D2).** The neurons control amplitude, frequency, deviation and pitch, as real MNs do. The 200 Hz cycle itself is averaged.
 - **Swap OOM.** The 14 December soak found two out-of-memory kills of an amd64 worker (3 GB cap), about 3 s after a fly was swapped onto it. Root cause pending. Re-test with the new body in M6.
 - **Lost learning.** Re-importing the networks discards the current fly brains' learned state. They are archived, and the owner approves at M7.
@@ -226,14 +313,27 @@ New names (`DrosophilaMelanogaster`, `network_drosophila_*_bio.json`) sit beside
 
 - 2026-12-14: The deployed fly network has 418 inputs, not 428, and none is a sensory neuron. The accelerometer drives a mushroom-body neuron (APL), and the proximity sensors drive olfactory projection neurons.
 - 2026-12-14: The current PROTO is Y-up and rotated into the ENU world. It stands nose-up on its wing tips with the hind legs off the ground.
+- 2026-12-14 (M1): Webots `BallJoint` mis-maps its three motor axes when the parent solid is rotated, and it ignores the initial positions. Hinge2Joint (axis 2 given in the parent frame at the zero configuration) and HingeJoint behave as documented, so 3-DOF joints are Hinge2 + link + Hinge (D5).
+- 2026-12-14 (M1): Torque mode roughly halves the cost. A motor in position control adds one ODE row per motor; `setTorque` turns that off. Position hold costs 25 ms per step, torque mode 10.7–12.5 ms, for the same body. M2's force-mode muscles are therefore also the cheap mode.
+- 2026-12-14 (M1): With no controller, Webots motors start in position control at the joint position with full maxTorque, so the fly stands (18.7 ms). Zero torque collapses it in 3 s.
+- 2026-12-14 (M1): S = 8 with L² density exploded to NaN within the first 5 s in position hold, but was stable in torque mode. Every other variant was stable in both modes. L³ (8× the mass at S = 8) gives the margin.
+- 2026-12-14 (M1): Webots flags a solid as "light and oblong" when its smallest inertia is below 1e-5 and the ratio of the largest to the smallest exceeds 15. The real leg segments trip it at every scale. Bounding each principal moment at ≥ 1/12 of the largest removes the warnings (D8).
+- 2026-12-14 (M1): The NeuroMechFly neutral pose does not put the six tarsal tips in one plane with the thorax level: the front tips sit 0.27 mm higher than the hind tips. The robot frame is the front–hind tip plane (thorax 5.4° nose-down in it), and the middle legs' FTi neutral moves 3.7° (D7).
+- 2026-12-14 (M1): The NeuroMechFly masses differ from flybody's: head 0.150 vs 0.122 mg, abdomen 0.450 vs 0.382 mg, thorax 0.307 vs 0.340 mg. The implied NeuroMechFly densities are 0.65–0.92 g/cm³. The body keeps the NeuroMechFly masses, so its fractions (head 14.8 %, thorax 31.4 %, abdomen 44.8 %) are NeuroMechFly's, not a textbook split.
+- 2026-12-14 (M1): The legacy fly costs 63.7 ms per step under today's laptop load (50.7 ms on 13 December). Compare costs within one session only.
 
 ## Decision Log
 
 - **D1 (2026-12-14, owner):** "the closest to biomimicry". Outputs are real MNs driving real muscles. DNs act through the VNC. Inputs are real sensory neurons.
 - **D2 (proposed):** a cycle-averaged wing beat at the 8 ms step. A stepped 200 Hz beat needs a cadence change the owner has not approved.
-- **D3 (proposed):** geometric scale about 8–10 with L² density, chosen by the M1 stability sweep.
+- **D3 (2026-12-14, decided in M1):** geometric scale S = 8, real (L³) density, Froude-scaled torques, stiffness and damping. Of the stable options it is the closest to the real fly: the smallest scale, the real density, and the shortest time stretch (√8 ≈ 2.8×). It was stable in position hold, torque mode and with no controller, with 6 contacts, tilt ≤ 0.05° (hold) or 0.94° (PD) and no drift; S = 8 with L² was not (NaN in hold). Cost: 10.7–12.5 ms per step in torque mode and 25 ms in hold, on the laptop. Larger scales were not cheaper by more than run-to-run noise.
 - **D4 (open, proposed):** FAFB is brain only. Give `AARNN_SLOT_09` a VNC from MANC, matched through DN/AN identities, or keep both flies on BANC (brain and VNC) and keep FAFB for brain-only studies.
+- **D5 (2026-12-14, M1):** no `BallJoint`. ThC and neck are Hinge2 (yaw, pitch) → a link solid (half the coxa mass for legs, 2 % of the head mass for the neck) → Hinge (roll). The yaw–pitch–roll order matches flygym's intrinsic joint order.
+- **D6 (2026-12-14, M1):** wings are a kinematic chain of three physics-less hinges with the wing mass lumped into the thorax. They cost no ODE rows and are held folded at rest. Wing forces come later as cycle-averaged forces at the wing bases (D2).
+- **D7 (2026-12-14, M1):** stance. The robot frame is the plane through the front and hind tarsal tips (thorax 5.43° nose-down in it), and the middle legs' FTi neutral changes from 103.00° to 99.32° so that all six tips touch (residual 3.5e-7 mm). This is the smallest change found to the NeuroMechFly neutral pose.
+- **D8 (2026-12-14, M1):** inertia regularisation. Each solid's principal moments are bounded at ≥ 1/12 of the largest (and the triangle inequality is kept). This changes only rotational inertia about the long axis of thin leg segments. It removes the Webots edge-case warnings and does not change masses or centres of mass.
+- **D9 (2026-12-14, M1):** joint ranges. Front legs use the musculoskeletal model (Özdil 2026), widened only where the neutral angle fell outside. Middle and hind ThC and all TiTa use flybody's range widths centred on the neutral pose. Middle and hind CTr and FTi reuse the front-leg ranges until T2/T3 musculoskeletal data are used. The passive tarsal joint uses flybody's ±0.36 rad. Neck and abdomen use flybody's ranges with the axis signs mapped. Passive stiffness and damping are flybody's values, Froude-scaled. The brief named Hooper et al. 2009 as the source; flybody's values were used as the nearest packaged per-joint set, and checking them against Hooper's measurements is open.
 
 ## Outcomes & Retrospective
 
-(none yet)
+- **M1 (2026-12-14, laptop):** the new body stands level on six tarsi for 120 s in every stable mode, with 52 anatomically named motors, 6 passive tarsal joints, primitive-only collision and textured NeuroMechFly meshes. In torque mode, the mode the muscles will use, it costs 10.7–12.5 ms per agent step against 63.7 ms for the legacy fly in the same session. Still open from M1: the soak-host measurement (M6), the owner's review of the renders, T2/T3-specific CTr and FTi ranges, and a check of the passive parameters against Hooper et al. 2009. Nothing in the fleet uses the body yet.
