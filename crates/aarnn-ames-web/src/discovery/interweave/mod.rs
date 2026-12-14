@@ -355,7 +355,8 @@ pub struct GroupBrief {
     pub key: String,
     pub membership_hash: String,
     pub members: Vec<String>,
-    /// `evaluated`, `skipped (<verdict>)`, `deferred` or `single`.
+    /// `evaluated`, `skipped (<verdict>)`, `deferred`, `cancelled` or
+    /// `single`.
     pub status: String,
 }
 
@@ -371,6 +372,11 @@ pub struct PassSummary {
     pub evaluated: usize,
     pub skipped: usize,
     pub deferred: usize,
+    /// The hub began shutting down during the pass: groups it did not
+    /// finish are `cancelled` or `deferred`, and the pass does not count
+    /// towards the interval, so the next start runs it again.
+    #[serde(default)]
+    pub cancelled: bool,
     pub wall_s: f64,
     pub note: Option<String>,
 }
@@ -617,6 +623,26 @@ pub fn membership_hash(members: &[Candidate], cfg: &InterweaveConfig) -> String 
     bodies.sort_unstable();
     let doc = json!({"algorithm": ALGORITHM, "members": bodies, "knobs": cfg.knobs()});
     hex::encode(Sha256::digest(doc.to_string().as_bytes()))
+}
+
+/// The members a combined board actually carries, as one key: their
+/// sorted body hashes. Two boards with the same key are the same merge,
+/// whatever group they came from or which knobs were in force.
+pub fn members_key<'a>(bodies: impl IntoIterator<Item = &'a str>) -> String {
+    let mut v: Vec<&str> = bodies.into_iter().collect();
+    v.sort_unstable();
+    v.dedup();
+    v.join(",")
+}
+
+/// The members key of a combined record, from `interwoven.members[].body_hash`.
+pub fn record_members_key(r: &CircuitRecord) -> Option<String> {
+    let members = r.interwoven.as_ref()?.get("members")?.as_array()?;
+    let bodies = members
+        .iter()
+        .map(|m| m.get("body_hash")?.as_str())
+        .collect::<Option<Vec<&str>>>()?;
+    (!bodies.is_empty()).then(|| members_key(bodies))
 }
 
 /// Groups of compatible candidates, each at most `max_members` large: a
@@ -1018,6 +1044,8 @@ pub struct EvalContext<'a> {
     pub spice: Option<&'a str>,
     pub cancel: &'a AtomicBool,
     pub now: f64,
+    /// Combined records already in the store, by [`members_key`].
+    pub existing: &'a BTreeMap<String, String>,
 }
 
 pub struct Outcome {
@@ -1075,6 +1103,30 @@ fn finish(ev: &mut Evaluation, verdict: Verdict, summary: String, reasons: Vec<S
     ev.reasons = reasons;
 }
 
+/// Never lay out, verify or store the same merge twice: are these members
+/// already on one combined record (by [`members_key`])?
+fn already_combined(ev: &mut Evaluation, ctx: &EvalContext<'_>, members: &[&Candidate]) -> bool {
+    let key = members_key(members.iter().map(|c| c.entry.body.as_str()));
+    let Some(id) = ctx.existing.get(&key) else {
+        return false;
+    };
+    finish(
+        ev,
+        Verdict::AlreadyMerged,
+        format!(
+            "{} already share a combined board: {id}",
+            members
+                .iter()
+                .map(|c| c.entry.id.as_str())
+                .collect::<Vec<_>>()
+                .join(" + ")
+        ),
+        vec![format!("a combined record with these members exists: {id}")],
+    );
+    ev.record = Some(id.clone());
+    true
+}
+
 fn evaluate_into(
     group: &Group,
     ctx: &EvalContext<'_>,
@@ -1084,6 +1136,11 @@ fn evaluate_into(
     let cfg = ctx.cfg;
     let params = cfg.design_params();
     let names: Vec<&str> = group.members.iter().map(|c| c.entry.id.as_str()).collect();
+    // The whole group may share a board already (made under other knobs):
+    // checked before any SPICE.
+    if already_combined(ev, ctx, &group.members.iter().collect::<Vec<_>>()) {
+        return None;
+    }
     let mut phys = Vec::new();
     for c in &group.members {
         match MemberPhysics::from_record(&c.entry.id, &c.entry.record, c.topology.clone()) {
@@ -1153,6 +1210,11 @@ fn evaluate_into(
         .iter()
         .filter_map(|s| group.members.iter().find(|c| c.entry.id == s.member))
         .collect();
+    // The members the design keeps may share a board already, from a
+    // group that differed only in members the design drops.
+    if already_combined(ev, ctx, &kept) {
+        return None;
+    }
     let mut notes: Vec<String> = design
         .dropped
         .iter()
@@ -1200,18 +1262,30 @@ fn evaluate_into(
     };
     ev.netlist = Some(merged.spice.netlist.clone());
     // Benefit: every board laid out and priced.
+    // A layout that runs out of time or is cancelled is an error (retried
+    // up to `max_attempts`); only a board that cannot be made is
+    // `layout_failed`.
+    let layout_error = |ev: &mut Evaluation, board: String, e: benefit::BoardError| {
+        let (verdict, summary) = if e.retryable() {
+            (
+                Verdict::Error,
+                format!("{board} was not laid out in time (retried)"),
+            )
+        } else {
+            (
+                Verdict::LayoutFailed,
+                format!("{board} could not be laid out"),
+            )
+        };
+        finish(ev, verdict, summary, vec![e.message().to_string()]);
+    };
     let mut separate = Vec::new();
     for c in &kept {
         let spice = c.entry.record.spice.as_ref().expect("candidates have one");
         match benefit::board_stats(&c.entry.id, spice, false, cfg.layout_timeout, ctx.cancel) {
             Ok(b) => separate.push(b),
             Err(e) => {
-                finish(
-                    ev,
-                    Verdict::LayoutFailed,
-                    format!("{}'s own board could not be laid out", c.entry.id),
-                    vec![e],
-                );
+                layout_error(ev, format!("{}'s own board", c.entry.id), e);
                 return None;
             }
         }
@@ -1225,18 +1299,13 @@ fn evaluate_into(
     ) {
         Ok(b) => b,
         Err(e) => {
-            finish(
-                ev,
-                Verdict::LayoutFailed,
-                "the combined board could not be laid out".into(),
-                vec![e],
-            );
+            layout_error(ev, "the combined board".into(), e);
             return None;
         }
     };
     let b = benefit::assess(separate, combined, cfg.min_benefit_pct);
     ev.benefit = Some(b.clone());
-    if !b.combined.drc_ok {
+    if !b.combined.routes_cleanly() {
         finish(
             ev,
             Verdict::LayoutFailed,
@@ -1400,20 +1469,46 @@ fn evaluate_into(
 
 // ---------------------------------------------------------------- the pass
 
-/// Membership hashes of the combined records in the store.
-fn merged_in_store(entries: &[Arc<CircuitEntry>]) -> BTreeMap<String, String> {
-    entries
-        .iter()
-        .filter_map(|e| {
-            let h = e
-                .record
-                .interwoven
-                .as_ref()?
-                .get("membership_hash")?
-                .as_str()?;
-            Some((h.to_string(), e.id.clone()))
-        })
-        .collect()
+/// The combined records in the store, each under its group's membership
+/// hash and under the members it actually carries ([`members_key`]).
+#[derive(Debug, Default)]
+pub struct InStore {
+    pub by_membership: BTreeMap<String, String>,
+    pub by_members: BTreeMap<String, String>,
+}
+
+impl InStore {
+    /// The combined record this one would duplicate, if any.
+    pub fn duplicate_of(&self, r: &CircuitRecord) -> Option<String> {
+        let by_hash = r
+            .interwoven
+            .as_ref()
+            .and_then(|v| v.get("membership_hash")?.as_str())
+            .and_then(|h| self.by_membership.get(h));
+        by_hash
+            .or_else(|| {
+                record_members_key(r)
+                    .as_ref()
+                    .and_then(|k| self.by_members.get(k))
+            })
+            .cloned()
+    }
+}
+
+pub fn merged_in_store(entries: &[Arc<CircuitEntry>]) -> InStore {
+    let mut out = InStore::default();
+    for e in entries {
+        let Some(sec) = e.record.interwoven.as_ref() else {
+            continue;
+        };
+        if let Some(h) = sec.get("membership_hash").and_then(Value::as_str) {
+            out.by_membership.insert(h.to_string(), e.id.clone());
+        }
+        if let Some(k) = record_members_key(&e.record) {
+            out.by_members.insert(k, e.id.clone());
+        }
+    }
+    out
 }
 
 /// One pass over the store (blocking).
@@ -1447,12 +1542,13 @@ pub fn run_pass(app: &App, mode: Mode) -> (PassSummary, Vec<Outcome>) {
         spice: app.cfg.spice.as_deref(),
         cancel: &app.pool.cancel,
         now,
+        existing: &in_store.by_members,
     };
     for g in &all {
         let members: Vec<String> = g.members.iter().map(|c| c.entry.id.clone()).collect();
         let status = if g.members.len() < 2 {
             "single".to_string()
-        } else if let Some(id) = in_store.get(&g.hash) {
+        } else if let Some(id) = in_store.by_membership.get(&g.hash) {
             summary.skipped += 1;
             format!("skipped (already combined as {id})")
         } else if !needs_evaluation(seen.get(&g.hash), eff, cfg.max_attempts) {
@@ -1466,14 +1562,21 @@ pub fn run_pass(app: &App, mode: Mode) -> (PassSummary, Vec<Outcome>) {
             "deferred (max groups per pass)".to_string()
         } else if app.pool.cancel.load(Ordering::Relaxed) {
             summary.deferred += 1;
+            summary.cancelled = true;
             "deferred (shutting down)".to_string()
         } else {
-            summary.evaluated += 1;
             let out = evaluate(g, &ctx);
-            if !app.pool.cancel.load(Ordering::Relaxed) {
+            if app.pool.cancel.load(Ordering::Relaxed) {
+                // Cut short by the shutdown: nothing is decided, so nothing
+                // is recorded; the group is evaluated again next pass.
+                summary.deferred += 1;
+                summary.cancelled = true;
+                "cancelled (shutting down; evaluated again next pass)".to_string()
+            } else {
+                summary.evaluated += 1;
                 outcomes.push(out);
+                "evaluated".to_string()
             }
-            "evaluated".to_string()
         };
         summary.groups.push(GroupBrief {
             key: g.key.clone(),
@@ -1539,10 +1642,9 @@ pub async fn pass(app: &Arc<App>, mode: Mode) -> Option<PassSummary> {
         if let Some(record) = out.record.take() {
             let _g = app.store.ingest_lock.lock().await;
             let a = app.clone();
-            let hash = out.evaluation.membership_hash.clone();
             let res = tokio::task::spawn_blocking(move || {
-                if let Some(id) = merged_in_store(&a.store.all()).get(&hash) {
-                    return Ok((id.clone(), false));
+                if let Some(id) = merged_in_store(&a.store.all()).duplicate_of(&record) {
+                    return Ok((id, false));
                 }
                 a.store.ingest(record).map(|(e, new)| (e.id.clone(), new))
             })
@@ -1561,9 +1663,9 @@ pub async fn pass(app: &Arc<App>, mode: Mode) -> Option<PassSummary> {
                 Ok((id, false)) => {
                     out.evaluation.verdict = Verdict::AlreadyMerged;
                     out.evaluation.record = Some(id.clone());
-                    out.evaluation.reasons.push(format!(
-                        "a combined record with this membership exists: {id}"
-                    ));
+                    out.evaluation
+                        .reasons
+                        .push(format!("a combined record with these members exists: {id}"));
                 }
                 Err(e) => {
                     out.evaluation.verdict = Verdict::Error;
@@ -1578,7 +1680,7 @@ pub async fn pass(app: &Arc<App>, mode: Mode) -> Option<PassSummary> {
     {
         let d = &app.discovery;
         let mut s = lock(&d.state);
-        record_pass(&mut s, &summary, finished.clone());
+        record_pass(&mut s, &summary, &mut finished);
         d.touch();
     }
     for ev in &finished {
@@ -1610,12 +1712,17 @@ pub async fn pass(app: &Arc<App>, mode: Mode) -> Option<PassSummary> {
 }
 
 /// Fold a pass into the discovery state: evaluations, the membership map
-/// and one decision per evaluation.
-pub fn record_pass(s: &mut State, summary: &PassSummary, evaluations: Vec<Evaluation>) {
+/// and one decision per evaluation. Each evaluation gets its id here, in
+/// place, so the events sent afterwards carry it. A pass cut short by a
+/// shutdown does not count towards the interval: the next start runs it
+/// again (finished groups are skipped then by the membership map).
+pub fn record_pass(s: &mut State, summary: &PassSummary, evaluations: &mut [Evaluation]) {
     s.interweave.passes += 1;
-    s.interweave.last_pass_unix_s = summary.unix_s;
+    if !summary.cancelled {
+        s.interweave.last_pass_unix_s = summary.unix_s;
+    }
     s.interweave.last_pass = Some(summary.clone());
-    for mut ev in evaluations {
+    for ev in evaluations.iter_mut() {
         s.interweave.seq += 1;
         ev.id = format!("iw-{}", s.interweave.seq);
         let attempts = match s.interweave.seen.get(&ev.membership_hash) {
@@ -1646,7 +1753,7 @@ pub fn record_pass(s: &mut State, summary: &PassSummary, evaluations: Vec<Evalua
             format!("{}: {} ({})", ev.id, ev.summary, ev.verdict.name()),
             ev.reasons.iter().take(12).cloned().collect(),
         );
-        s.interweave.evaluations.push_back(ev);
+        s.interweave.evaluations.push_back(ev.clone());
     }
     s.interweave.trim();
 }

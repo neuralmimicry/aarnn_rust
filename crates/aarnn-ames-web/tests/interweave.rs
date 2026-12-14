@@ -102,11 +102,21 @@ async fn plan_mode_publishes_every_decision_and_stores_nothing() {
         c.discovery.mode = Mode::Plan;
     });
     let before = app.store.len();
+    let mut events = app.events.subscribe();
     let s = interweave::pass(&app, Mode::Plan).await.unwrap();
     assert_eq!((s.candidates, s.excluded), (4, 2), "{s:?}");
     assert_eq!(s.groups.len(), 2);
     assert_eq!(s.evaluated, 2);
+    assert!(!s.cancelled);
     assert_eq!(app.store.len(), before, "plan mode never stores");
+    // Every evaluation event names its evaluation.
+    let mut ids = Vec::new();
+    while let Ok(e) = events.try_recv() {
+        if e.name == "discovery" && e.data["kind"] == "interweave_evaluation" {
+            ids.push(e.data["evaluation"].as_str().unwrap().to_string());
+        }
+    }
+    assert_eq!(ids, vec!["iw-1", "iw-2"]);
 
     let (st, v, _) = get(&app, "/api/ames/v1/discovery/interweave").await;
     assert_eq!(st, StatusCode::OK);
@@ -199,4 +209,33 @@ async fn run_mode_stores_a_verified_board_once_and_keeps_its_members() {
             .iter()
             .any(|x| x.id == id && x.reason.contains("combined board itself"))
     );
+}
+
+#[tokio::test]
+async fn a_pass_cut_short_by_a_shutdown_runs_again_on_the_next_start() {
+    use std::sync::atomic::Ordering;
+    let app = app("cancel", &["circuits-hw", "circuits-sim"], |c| {
+        c.discovery.mode = Mode::Plan;
+    });
+    app.pool.cancel.store(true, Ordering::SeqCst);
+    let s = interweave::pass(&app, Mode::Plan).await.unwrap();
+    assert!(s.cancelled);
+    assert_eq!((s.evaluated, s.deferred), (0, 2), "{s:?}");
+    assert!(s.groups.iter().all(|g| g.status.contains("shutting down")));
+    let (_, v, _) = get(&app, "/api/ames/v1/discovery/interweave").await;
+    assert_eq!(v["passes"], 1);
+    assert_eq!(
+        v["last_pass_unix_s"], 0.0,
+        "not counted towards the interval"
+    );
+    assert_eq!(v["last_pass"]["cancelled"], true);
+    assert!(v["evaluations"].as_array().unwrap().is_empty());
+
+    // The next start evaluates the groups the shutdown cut off.
+    app.pool.cancel.store(false, Ordering::SeqCst);
+    let s = interweave::pass(&app, Mode::Plan).await.unwrap();
+    assert!(!s.cancelled);
+    assert_eq!((s.evaluated, s.deferred), (2, 0), "{s:?}");
+    let (_, v, _) = get(&app, "/api/ames/v1/discovery/interweave").await;
+    assert!(v["last_pass_unix_s"].as_f64().unwrap() > 0.0);
 }

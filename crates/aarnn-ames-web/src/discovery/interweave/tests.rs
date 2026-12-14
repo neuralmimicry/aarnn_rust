@@ -85,6 +85,9 @@ fn ngspice() -> Option<String> {
 /// losses): tests that must reach the end of the path use it.
 const ANY_SAVING: f64 = -100.0;
 
+/// No combined records in the store.
+static NO_RECORDS: BTreeMap<String, String> = BTreeMap::new();
+
 fn ctx<'a>(
     cfg: &'a InterweaveConfig,
     mode: Mode,
@@ -97,6 +100,7 @@ fn ctx<'a>(
         spice,
         cancel,
         now: 1_800_000_000.0,
+        existing: &NO_RECORDS,
     }
 }
 
@@ -275,16 +279,19 @@ fn passes_run_when_due_in_the_mode_discovery_allows() {
     assert!(parse_mode("yes").is_err());
 }
 
-#[test]
-fn decided_memberships_are_skipped_until_they_change() {
-    let seen = |verdict, mode, attempts| Seen {
+fn seen(verdict: Verdict, mode: Mode, attempts: u32) -> Seen {
+    Seen {
         verdict,
         mode,
         attempts,
         unix_s: 0.0,
         evaluation: "iw-1".into(),
         group: "g".into(),
-    };
+    }
+}
+
+#[test]
+fn decided_memberships_are_skipped_until_they_change() {
     assert!(needs_evaluation(None, Mode::Plan, 3));
     for v in [
         Verdict::Merged,
@@ -341,13 +348,20 @@ fn a_pass_is_recorded_with_one_decision_per_evaluation_and_survives_a_reload() {
         unix_s: 5.0,
         ..PassSummary::default()
     };
-    record_pass(&mut s, &summary, vec![ev(Verdict::Error)]);
-    record_pass(&mut s, &summary, vec![ev(Verdict::Error)]);
+    let mut first = [ev(Verdict::Error)];
+    record_pass(&mut s, &summary, &mut first);
+    // The caller's evaluation carries the id the state gave it (events are
+    // sent from it).
+    assert_eq!(first[0].id, "iw-1");
+    assert_eq!(s.interweave.evaluations[0].id, "iw-1");
+    assert_eq!(s.interweave.seen["h"].evaluation, "iw-1");
+    assert_eq!(s.interweave.last_pass_unix_s, 5.0);
+    record_pass(&mut s, &summary, &mut [ev(Verdict::Error)]);
     assert_eq!(s.interweave.seen["h"].attempts, 2);
     assert_eq!(s.interweave.passes, 2);
     assert_eq!(s.decisions.len(), 2);
     assert_eq!(s.decisions[0].kind, "interweave");
-    record_pass(&mut s, &summary, vec![ev(Verdict::Merged)]);
+    record_pass(&mut s, &summary, &mut [ev(Verdict::Merged)]);
     assert_eq!(s.interweave.seen["h"].attempts, 1);
     assert_eq!(s.interweave.merged_total, 1);
     let back: State = serde_json::from_slice(&serde_json::to_vec(&s).unwrap()).unwrap();
@@ -363,6 +377,180 @@ fn a_pass_is_recorded_with_one_decision_per_evaluation_and_survives_a_reload() {
     v.as_object_mut().unwrap().remove("interweave");
     let back: State = serde_json::from_value(v).unwrap();
     assert_eq!(back.interweave, InterweaveState::default());
+}
+
+#[test]
+fn a_pass_cut_short_by_a_shutdown_does_not_count_towards_the_interval() {
+    let mut s = State::default();
+    let done = PassSummary {
+        unix_s: 100.0,
+        ..PassSummary::default()
+    };
+    record_pass(&mut s, &done, &mut []);
+    assert_eq!(s.interweave.last_pass_unix_s, 100.0);
+    let cut = PassSummary {
+        unix_s: 200.0,
+        cancelled: true,
+        deferred: 2,
+        ..PassSummary::default()
+    };
+    record_pass(&mut s, &cut, &mut []);
+    // Recorded (so the view shows it), but the next start runs again.
+    assert_eq!(s.interweave.passes, 2);
+    assert_eq!(s.interweave.last_pass.as_ref().unwrap(), &cut);
+    assert_eq!(s.interweave.last_pass_unix_s, 100.0);
+    assert!(due(
+        s.interweave.last_pass_unix_s,
+        200.0,
+        Duration::from_secs(100)
+    ));
+    // A summary saved before the field existed loads as not cancelled.
+    let mut v = serde_json::to_value(&done).unwrap();
+    v.as_object_mut().unwrap().remove("cancelled");
+    let back: PassSummary = serde_json::from_value(v).unwrap();
+    assert!(!back.cancelled);
+}
+
+#[test]
+fn combined_records_are_found_by_the_members_they_carry() {
+    let base = entry("circuits-sim", SIM_LO).record.clone();
+    let mut combined = base.clone();
+    combined.interwoven = Some(json!({
+        "membership_hash": "a".repeat(64),
+        "members": [{"body_hash": "b2"}, {"body_hash": "b1"}],
+    }));
+    let entries = vec![entry_from(base, "m"), entry_from(combined, "c")];
+    let st = merged_in_store(&entries);
+    assert_eq!(st.by_membership[&"a".repeat(64)], "c");
+    assert_eq!(st.by_members[&members_key(["b1", "b2"])], "c");
+    assert_eq!(members_key(["b2", "b1"]), "b1,b2");
+    // Another group (other members dropped, other knobs) with the same
+    // members is a duplicate; a different set is not.
+    let mut other = entries[1].record.clone();
+    other.interwoven = Some(json!({
+        "membership_hash": "f".repeat(64),
+        "members": [{"body_hash": "b1"}, {"body_hash": "b2"}],
+    }));
+    assert_eq!(st.duplicate_of(&other).as_deref(), Some("c"));
+    other.interwoven = Some(json!({
+        "membership_hash": "f".repeat(64),
+        "members": [{"body_hash": "b1"}, {"body_hash": "b3"}],
+    }));
+    assert_eq!(st.duplicate_of(&other), None);
+    // Same group hash: a duplicate whatever it carries.
+    other.interwoven = Some(json!({
+        "membership_hash": "a".repeat(64),
+        "members": [{"body_hash": "b9"}, {"body_hash": "b8"}],
+    }));
+    assert_eq!(st.duplicate_of(&other).as_deref(), Some("c"));
+}
+
+#[test]
+fn members_already_on_a_combined_board_are_not_merged_again() {
+    // The pair is on a board made under other knobs (a different
+    // membership hash): found before any SPICE (the binary does not exist).
+    let cfg = InterweaveConfig {
+        min_benefit_pct: ANY_SAVING,
+        ..InterweaveConfig::default()
+    };
+    let (lo, hi) = (entry("circuits-sim", SIM_LO), entry("circuits-sim", SIM_HI));
+    let g = group_of(&[lo.clone(), hi.clone()], &cfg);
+    let existing: BTreeMap<String, String> = [(
+        members_key([lo.body.as_str(), hi.body.as_str()]),
+        "interwoven-earlier".to_string(),
+    )]
+    .into_iter()
+    .collect();
+    let cancel = AtomicBool::new(false);
+    let c = EvalContext {
+        existing: &existing,
+        ..ctx(&cfg, Mode::Run, Some("/nonexistent/ngspice"), &cancel)
+    };
+    let out = evaluate(&g, &c);
+    let ev = &out.evaluation;
+    assert_eq!(ev.verdict, Verdict::AlreadyMerged, "{ev:#?}");
+    assert_eq!(ev.record.as_deref(), Some("interwoven-earlier"));
+    assert!(out.record.is_none() && ev.benefit.is_none() && ev.verification.is_none());
+    assert!(!needs_evaluation(
+        Some(&seen(Verdict::AlreadyMerged, Mode::Run, 1)),
+        Mode::Run,
+        3
+    ));
+}
+
+#[test]
+fn a_group_whose_kept_members_share_a_board_is_not_merged_again() {
+    // 7.88, 8.44 and 28.47 Hz: one of the two close rhythms is dropped,
+    // and the two kept are on a board already. The group's membership
+    // hash differs from that board's, so only the kept members' bodies
+    // find it, before any layout.
+    let cfg = InterweaveConfig {
+        min_benefit_pct: ANY_SAVING,
+        ..InterweaveConfig::default()
+    };
+    let es = [
+        entry("circuits-hw", HW_ORG),
+        entry("circuits-hw", HW_ORG_OLD),
+        entry("circuits-hw", HW_ENT),
+    ];
+    let g = group_of(&es, &cfg);
+    let cancel = AtomicBool::new(false);
+    let first = evaluate(&g, &ctx(&cfg, Mode::Plan, None, &cancel)).evaluation;
+    let d = first.design.as_ref().unwrap();
+    assert!(d.separable && d.dropped.len() == 1, "{d:#?}");
+    let kept: Vec<&str> = d
+        .selections
+        .iter()
+        .map(|s| es.iter().find(|e| e.id == s.member).unwrap().body.as_str())
+        .collect();
+    let existing: BTreeMap<String, String> = [(members_key(kept), "interwoven-pair".to_string())]
+        .into_iter()
+        .collect();
+    let c = EvalContext {
+        existing: &existing,
+        ..ctx(&cfg, Mode::Plan, None, &cancel)
+    };
+    let out = evaluate(&g, &c);
+    let ev = &out.evaluation;
+    assert_eq!(ev.verdict, Verdict::AlreadyMerged, "{ev:#?}");
+    assert_eq!(ev.record.as_deref(), Some("interwoven-pair"));
+    assert!(ev.design.is_some() && ev.benefit.is_none() && ev.netlist.is_none());
+}
+
+#[test]
+fn a_layout_that_runs_out_of_time_or_is_cancelled_is_retried() {
+    let g = |cfg: &InterweaveConfig| {
+        group_of(
+            &[entry("circuits-sim", SIM_LO), entry("circuits-sim", SIM_HI)],
+            cfg,
+        )
+    };
+    // No time at all for place and route.
+    let cfg = InterweaveConfig {
+        layout_timeout: Duration::ZERO,
+        ..InterweaveConfig::default()
+    };
+    let cancel = AtomicBool::new(false);
+    let ev = evaluate(&g(&cfg), &ctx(&cfg, Mode::Plan, None, &cancel)).evaluation;
+    assert_eq!(ev.verdict, Verdict::Error, "{ev:#?}");
+    assert!(
+        ev.summary.contains("not laid out in time"),
+        "{}",
+        ev.summary
+    );
+    assert!(ev.reasons[0].contains("did not finish"), "{:?}", ev.reasons);
+    // Retried, up to the limit.
+    assert!(needs_evaluation(
+        Some(&seen(Verdict::Error, Mode::Plan, 1)),
+        Mode::Plan,
+        cfg.max_attempts
+    ));
+    // Shutting down: the same.
+    let cfg = InterweaveConfig::default();
+    let stopping = AtomicBool::new(true);
+    let ev = evaluate(&g(&cfg), &ctx(&cfg, Mode::Plan, None, &stopping)).evaluation;
+    assert_eq!(ev.verdict, Verdict::Error, "{ev:#?}");
+    assert!(ev.reasons[0].contains("cancelled"), "{:?}", ev.reasons);
 }
 
 // ---------------------------------------------------------------- evaluation
@@ -422,7 +610,7 @@ fn plan_mode_proposes_with_selection_and_benefit_but_never_simulates_or_stores()
     assert_eq!(couplings, vec![Coupling::Resistor, Coupling::Capacitor]);
     assert!(ev.netlist.as_deref().unwrap().contains("CINJ_M2 IN M2_B_N"));
     let b = ev.benefit.as_ref().unwrap();
-    assert!(b.combined.drc_ok && b.beneficial);
+    assert!(b.combined.routes_cleanly() && b.beneficial);
     assert_eq!(b.separate.len(), 2);
     assert_eq!(ev.verdict, Verdict::Proposed, "{ev:#?}");
     assert!(ev.reasons.iter().any(|r| r.contains("plan mode")));
@@ -479,7 +667,10 @@ fn a_merge_that_saves_too_little_is_rejected_with_its_numbers() {
     let b = ev.benefit.as_ref().unwrap();
     eprintln!("{}", serde_json::to_string_pretty(b).unwrap());
     assert!(!b.beneficial);
-    assert!(b.combined.drc_ok, "it routes: the verdict is about benefit");
+    assert!(
+        b.combined.routes_cleanly(),
+        "it routes: the verdict is about benefit"
+    );
     assert!(b.area_saved_pct < cfg.min_benefit_pct && b.parts_saved_pct < cfg.min_benefit_pct);
     assert_eq!((b.separate_total.parts, b.combined.parts), (28, 30));
     assert!(b.cost_saved_pct > 0.0, "one PCB and one header are cheaper");

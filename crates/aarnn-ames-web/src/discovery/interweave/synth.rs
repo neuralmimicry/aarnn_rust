@@ -63,6 +63,8 @@ pub struct Merged {
     /// What the members share, in words.
     pub shared: Vec<String>,
     pub packages: usize,
+    /// Op-amp packages on the members' own boards together.
+    pub separate_packages: usize,
     pub sections_used: usize,
     pub sum_output: bool,
 }
@@ -99,6 +101,19 @@ fn is_decoupling(c: &Component) -> bool {
         && c.pins.iter().any(|(_, n)| is_ground(n))
 }
 
+/// Quad packages a member's own board carries for these op-amp sections:
+/// one per package reference (`U1A` and `U1B` share `U1`), and never fewer
+/// than four sections need.
+pub fn own_packages(section_refs: &[&str]) -> usize {
+    let mut pkgs: Vec<&str> = section_refs
+        .iter()
+        .map(|r| r.char_indices().last().map_or("", |(i, _)| &r[..i]))
+        .collect();
+    pkgs.sort_unstable();
+    pkgs.dedup();
+    pkgs.len().max(section_refs.len().div_ceil(4))
+}
+
 /// Normalised `.model` text for comparing definitions.
 fn model_key(line: &str) -> String {
     line.split_whitespace()
@@ -122,6 +137,7 @@ pub fn synthesise(members: &[MemberInput<'_>], title: &str, sum: bool) -> Result
     let mut models: BTreeMap<String, (String, String)> = BTreeMap::new();
     let mut model_lines: Vec<String> = Vec::new();
     let mut slot = 0usize;
+    let mut separate_packages = 0usize;
     let mut supply: Option<(String, String)> = None;
     let mut selector_lines = vec![
         "* selectors: one resistor or capacitor per member from the shared input into its \
@@ -175,6 +191,12 @@ pub fn synthesise(members: &[MemberInput<'_>], title: &str, sum: bool) -> Result
             .filter(|c| c.kind.to_ascii_lowercase().contains("op-amp"))
             .collect();
         sections.sort_by(|a, b| a.reference.cmp(&b.reference));
+        separate_packages += own_packages(
+            &sections
+                .iter()
+                .map(|c| c.reference.as_str())
+                .collect::<Vec<_>>(),
+        );
         let mut section_map: BTreeMap<String, String> = BTreeMap::new();
         for c in &sections {
             let new_ref = format!("U{}{}", slot / 4 + 1, SECTIONS[slot % 4]);
@@ -434,8 +456,7 @@ pub fn synthesise(members: &[MemberInput<'_>], title: &str, sum: bool) -> Result
         ),
         format!(
             "{slot} op-amp sections in {packages} quad package(s) across members \
-             (separately: {} package(s))",
-            members.len()
+             (separately: {separate_packages} package(s))"
         ),
         format!(
             "decoupling: one 100 nF pair per package ({} capacitors instead of {})",
@@ -479,6 +500,7 @@ pub fn synthesise(members: &[MemberInput<'_>], title: &str, sum: bool) -> Result
         members: maps,
         shared,
         packages,
+        separate_packages,
         sections_used: slot,
         sum_output: sum,
     })
@@ -586,6 +608,15 @@ mod tests {
             .map(|c| c.reference.as_str())
             .collect();
         assert_eq!(caps, vec!["C_VCC1", "C_VEE1", "C_VCC2", "C_VEE2"]);
+        // Each member's own board has one quad: two packages separately.
+        assert_eq!((m.packages, m.separate_packages), (2, 2));
+        assert!(
+            m.shared
+                .iter()
+                .any(|x| x.ends_with("(separately: 2 package(s))")),
+            "{:?}",
+            m.shared
+        );
         assert_eq!(m.members[0].decoupling_removed, vec!["C_VCC", "C_VEE"]);
         // The PCB path takes it: two quads, a header with IN and the outputs.
         let (pkgs, _) = crate::pcb::packages(&m.spice, true).unwrap();
@@ -601,6 +632,18 @@ mod tests {
         assert_eq!(j1.footprint.pads.len(), 10, "VCC VEE GND IN + six outputs");
         assert_eq!(m.members[0].primary, "M1_V2");
         assert_eq!(m.members[1].inject_node, "M2_B_N");
+    }
+
+    #[test]
+    fn separate_packages_count_each_members_own_quads() {
+        // One quad for up to four sections of one package.
+        assert_eq!(own_packages(&["U1A", "U1B", "U1C"]), 1);
+        assert_eq!(own_packages(&["U1A", "U1B", "U1C", "U1D"]), 1);
+        // Sections spread over two packages need two, even if few.
+        assert_eq!(own_packages(&["U1A", "U2A"]), 2);
+        // Five sections never fit one quad.
+        assert_eq!(own_packages(&["U1A", "U1B", "U1C", "U1D", "U2A"]), 2);
+        assert_eq!(own_packages(&[]), 0);
     }
 
     #[test]

@@ -187,8 +187,10 @@ A record is a candidate only if all of the following hold. Every other record is
 - A group holds at most `AMES_INTERWEAVE_MAX_MEMBERS` (default 3). A larger set is sorted by frequency and dealt out in turn, so each group is as widely spaced as the set allows.
 - Each membership has a hash: SHA-256 of the algorithm version, the members' body hashes and every knob a decision depends on. A membership already decided is skipped until it changes. Two exceptions:
   - a plan-mode proposal is verified once run mode can verify it;
-  - an error (for example a SPICE timeout) is retried up to three times.
+  - an error (for example a SPICE or layout timeout) is retried up to three times.
+- Before any layout or SPICE, the members the design keeps are looked up among the combined records in the store by their sorted body hashes (`interwoven.members[].body_hash`). If they already share a board, made from another group or under other knobs, the verdict is `already_merged`. The same check runs again just before ingest.
 - At most `AMES_INTERWEAVE_MAX_GROUPS` groups (default 2) are evaluated per pass.
+- A pass cut short by a shutdown records nothing for the groups it did not finish (`cancelled` or `deferred`). It does not count towards the interval, so the next start runs it again.
 
 ### 3. Stimulus physics
 
@@ -295,15 +297,17 @@ Its behaviour is the lowest-frequency member's and its evidence the weakest memb
 |---|---|
 | `proposed` | Plan mode: separable and beneficial, published with its netlist |
 | `merged` | Verified, beneficial, stored |
-| `already_merged` | A combined record with this membership exists |
+| `already_merged` | The members kept already share a combined record |
 | `not_separable` | No passive stimulus physics tells the members apart within the margins (reasons per member and pair) |
 | `not_beneficial` | Separable, but the board does not save enough (numbers given) |
 | `verification_failed` | ngspice does not confirm the design (failures per run and member) |
-| `layout_failed` | A board could not be laid out or does not route cleanly |
+| `layout_failed` | A board cannot be made (an unplaceable part, no outline fits) or does not route cleanly; the reasons give the routed share, the unrouted nets and the DRC result separately |
 | `unsupported` | The netlists could not be combined |
-| `error` | Something failed to run (timeout, no simulator): retried up to three times |
+| `error` | Something failed to run (a SPICE or layout timeout, no simulator): retried up to three times |
 
-Each evaluation is also a discovery decision of kind `interweave`, with its reasons. It fires the SSE `discovery` events `interweave_evaluation` or `interweave_merged`, and `interweave_pass` once per pass.
+Each evaluation is also a discovery decision of kind `interweave`, with its reasons. It fires the SSE `discovery` events `interweave_evaluation` or `interweave_merged` (with its evaluation id), and `interweave_pass` once per pass.
+
+Only a record with an `interwoven` section gets the combined board's 2xN header with `IN`. Every other record keeps the 2x3 header, whatever its nets are called; a regression test holds its layout, SVG, BOM and KiCad netlist byte for byte to what they were before combined boards.
 
 ### Results on the test circuits
 
