@@ -588,7 +588,7 @@ mod tests {
         assert_eq!(caps, vec!["C_VCC1", "C_VEE1", "C_VCC2", "C_VEE2"]);
         assert_eq!(m.members[0].decoupling_removed, vec!["C_VCC", "C_VEE"]);
         // The PCB path takes it: two quads, a header with IN and the outputs.
-        let (pkgs, _) = crate::pcb::packages(&m.spice).unwrap();
+        let (pkgs, _) = crate::pcb::packages(&m.spice, true).unwrap();
         let quads: Vec<&str> = pkgs
             .iter()
             .filter(|p| p.kind == "op-amp")

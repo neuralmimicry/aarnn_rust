@@ -247,9 +247,16 @@ const QUAD_SECTIONS: [(&str, &str, &str); 4] = [
     ("14", "13", "12"),
 ];
 
-/// Map the record's components to packages. Errors name what cannot be
+/// Map the record's components to packages. `combined` is set for an AMES
+/// combined board (a record with an `interwoven` section): only then does
+/// the header grow past 2x3 to bring out the shared input `IN`, a summed
+/// output `SUM` and every member's outputs. Every other record keeps the
+/// 2x3 header whatever its nets are called. Errors name what cannot be
 /// placed.
-pub fn packages(spice: &SpiceCircuit) -> Result<(Vec<Package>, Vec<String>), String> {
+pub fn packages(
+    spice: &SpiceCircuit,
+    combined: bool,
+) -> Result<(Vec<Package>, Vec<String>), String> {
     let mut out = Vec::new();
     let mut notes = Vec::new();
     // op-amp sections grouped by package reference (U1A -> U1, section A).
@@ -392,11 +399,11 @@ pub fn packages(spice: &SpiceCircuit) -> Result<(Vec<Package>, Vec<String>), Str
             value_si: None,
         });
     }
-    // Header: VCC, VEE, GND and the outputs. A board with at most three
-    // op-amp outputs and no shared input gets the 2x3 header (power and the
-    // three outputs); a combined board (AMES interweaving) also brings out
-    // its shared stimulus input `IN`, a summed output `SUM` when it has one,
-    // and every member's outputs, on a 2xN header.
+    // Header: VCC, VEE, GND and up to three outputs on a 2x3 header. A
+    // combined board (AMES interweaving, flagged by the caller from the
+    // record, never guessed from net names) also brings out its shared
+    // stimulus input `IN`, a summed output `SUM` when it has one, and every
+    // member's outputs, on a 2xN header.
     let all_nets: std::collections::BTreeSet<String> =
         out.iter().flat_map(|p| p.nets.values().cloned()).collect();
     let mut header_nets: Vec<(String, String)> = Vec::new();
@@ -407,32 +414,39 @@ pub fn packages(spice: &SpiceCircuit) -> Result<(Vec<Package>, Vec<String>), Str
     }
     outputs.sort();
     outputs.dedup();
-    let extras: Vec<&str> = ["IN", "SUM"]
-        .into_iter()
-        .filter(|n| all_nets.contains(*n) && !outputs.iter().any(|o| o == n))
-        .collect();
-    let combined = outputs.len() > 3 || !extras.is_empty();
-    let max_outputs = if combined {
-        2 * MAX_HEADER_ROWS - header_nets.len() - extras.len()
+    if combined {
+        let extras: Vec<&str> = ["IN", "SUM"]
+            .into_iter()
+            .filter(|n| all_nets.contains(*n) && !outputs.iter().any(|o| o == n))
+            .collect();
+        let max_outputs = 2 * MAX_HEADER_ROWS - header_nets.len() - extras.len();
+        for n in &extras {
+            let function = if *n == "IN" {
+                "IN (shared stimulus)"
+            } else {
+                "SUM"
+            };
+            header_nets.push((n.to_string(), function.to_string()));
+        }
+        if outputs.len() > max_outputs {
+            notes.push(format!(
+                "only {max_outputs} of {} op-amp outputs fit the header",
+                outputs.len()
+            ));
+        }
+        for o in outputs.iter().take(max_outputs) {
+            header_nets.push((o.clone(), format!("OUT {o}")));
+        }
     } else {
-        3
-    };
-    for n in &extras {
-        let function = if *n == "IN" {
-            "IN (shared stimulus)"
-        } else {
-            "SUM"
-        };
-        header_nets.push((n.to_string(), function.to_string()));
-    }
-    if outputs.len() > max_outputs {
-        notes.push(format!(
-            "only {max_outputs} of {} op-amp outputs fit the header",
-            outputs.len()
-        ));
-    }
-    for o in outputs.iter().take(max_outputs) {
-        header_nets.push((o.clone(), format!("OUT {o}")));
+        if outputs.len() > 3 {
+            notes.push(format!(
+                "only three of {} op-amp outputs fit the 2x3 header",
+                outputs.len()
+            ));
+        }
+        for o in outputs.iter().take(3) {
+            header_nets.push((o.clone(), format!("OUT {o}")));
+        }
     }
     if !header_nets.is_empty() {
         let mut nets = BTreeMap::new();

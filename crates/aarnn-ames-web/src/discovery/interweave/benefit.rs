@@ -89,6 +89,7 @@ fn pct_saved(separate: f64, combined: f64) -> f64 {
 pub fn layout_within(
     name: &str,
     spice: &SpiceCircuit,
+    combined: bool,
     timeout: Duration,
     cancel: &AtomicBool,
 ) -> Result<Layout, String> {
@@ -105,7 +106,7 @@ pub fn layout_within(
                 std::thread::sleep(Duration::from_millis(20));
             }
         });
-        let r = crate::pcb::build_layout(name, "", spice, &stop);
+        let r = crate::pcb::build_layout(name, "", spice, combined, &stop);
         done.store(true, Ordering::Relaxed);
         r.map_err(|e| {
             if cancel.load(Ordering::Relaxed) {
@@ -119,15 +120,17 @@ pub fn layout_within(
     })
 }
 
-/// Lay out and price one board.
+/// Lay out and price one board. `combined` is set for the combined board
+/// (its header brings out `IN`), clear for a member's own board.
 pub fn board_stats(
     name: &str,
     spice: &SpiceCircuit,
+    combined: bool,
     timeout: Duration,
     cancel: &AtomicBool,
 ) -> Result<BoardStats, String> {
-    let bom = crate::bom::bom(name, spice)?;
-    let layout = layout_within(name, spice, timeout, cancel)?;
+    let bom = crate::bom::bom(name, spice, combined)?;
+    let layout = layout_within(name, spice, combined, timeout, cancel)?;
     let packages = layout
         .components
         .iter()

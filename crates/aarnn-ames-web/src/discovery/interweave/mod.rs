@@ -1203,7 +1203,7 @@ fn evaluate_into(
     let mut separate = Vec::new();
     for c in &kept {
         let spice = c.entry.record.spice.as_ref().expect("candidates have one");
-        match benefit::board_stats(&c.entry.id, spice, cfg.layout_timeout, ctx.cancel) {
+        match benefit::board_stats(&c.entry.id, spice, false, cfg.layout_timeout, ctx.cancel) {
             Ok(b) => separate.push(b),
             Err(e) => {
                 finish(
@@ -1216,19 +1216,24 @@ fn evaluate_into(
             }
         }
     }
-    let combined =
-        match benefit::board_stats("combined", &merged.spice, cfg.layout_timeout, ctx.cancel) {
-            Ok(b) => b,
-            Err(e) => {
-                finish(
-                    ev,
-                    Verdict::LayoutFailed,
-                    "the combined board could not be laid out".into(),
-                    vec![e],
-                );
-                return None;
-            }
-        };
+    let combined = match benefit::board_stats(
+        "combined",
+        &merged.spice,
+        true,
+        cfg.layout_timeout,
+        ctx.cancel,
+    ) {
+        Ok(b) => b,
+        Err(e) => {
+            finish(
+                ev,
+                Verdict::LayoutFailed,
+                "the combined board could not be laid out".into(),
+                vec![e],
+            );
+            return None;
+        }
+    };
     let b = benefit::assess(separate, combined, cfg.min_benefit_pct);
     ev.benefit = Some(b.clone());
     if !b.combined.drc_ok {

@@ -17,7 +17,7 @@ pub const PRICE_BASIS: &str = "Indicative GBP unit prices: single-quantity UK di
      ranking PCB candidates, not a quote.";
 
 /// (item, unit GBP, what it covers)
-pub const PRICE_TABLE: [(&str, f64, &str); 10] = [
+pub const PRICE_TABLE: [(&str, f64, &str); 9] = [
     ("resistor_0805", 0.05, "0805 thick/thin-film resistor, 1 %"),
     ("capacitor_c0g_small", 0.10, "0805 C0G/NP0 up to 10 nF"),
     (
@@ -39,20 +39,25 @@ pub const PRICE_TABLE: [(&str, f64, &str); 10] = [
     ),
     ("header_2x3", 0.25, "2x3 pin header, 2.54 mm"),
     (
-        "header_2xn",
-        0.05,
-        "2xN pin header, 2.54 mm, per pin (combined boards)",
-    ),
-    (
         "pcb_two_layer",
         1.00,
         "bare two-layer board, small prototype batch (per board)",
     ),
 ];
 
+/// The 2xN header of an AMES combined board, priced per pin. Listed in a
+/// BOM's price table only for combined boards, so every other BOM stays as
+/// it was.
+pub const HEADER_2XN_PRICE: (&str, f64, &str) = (
+    "header_2xn",
+    0.05,
+    "2xN pin header, 2.54 mm, per pin (combined boards)",
+);
+
 fn price(item: &str) -> f64 {
     PRICE_TABLE
         .iter()
+        .chain(std::iter::once(&HEADER_2XN_PRICE))
         .find(|(k, _, _)| *k == item)
         .map(|(_, p, _)| *p)
         .unwrap_or(0.0)
@@ -118,8 +123,10 @@ fn round2(v: f64) -> f64 {
     (v * 100.0).round() / 100.0
 }
 
-pub fn bom(circuit: &str, spice: &SpiceCircuit) -> Result<Bom, String> {
-    let (pkgs, _) = packages(spice)?;
+/// The BOM of a record's board. `combined` marks an AMES combined board
+/// (the record has an `interwoven` section), as for [`packages`].
+pub fn bom(circuit: &str, spice: &SpiceCircuit, combined: bool) -> Result<Bom, String> {
+    let (pkgs, _) = packages(spice, combined)?;
     let mut groups: BTreeMap<(String, String, String), Vec<&Package>> = BTreeMap::new();
     for p in &pkgs {
         groups
@@ -159,24 +166,24 @@ pub fn bom(circuit: &str, spice: &SpiceCircuit) -> Result<Bom, String> {
     lines.sort_by(|a, b| a.reference.cmp(&b.reference));
     let parts: f64 = lines.iter().map(|l| l.line_gbp).sum();
     let board = price("pcb_two_layer");
-    let quads = pkgs.iter().filter(|p| p.kind == "op-amp").count();
-    let mut notes = vec![
-        if quads > 1 {
+    let mut notes = if combined {
+        let quads = pkgs.iter().filter(|p| p.kind == "op-amp").count();
+        vec![
             format!(
-                "{quads} quad op-amps implement the record's op-amp sections, packed across its \
-                 circuits; spare sections are wired as grounded followers."
-            )
-        } else {
+                "{quads} quad op-amp(s) implement the members' op-amp sections, packed back to \
+                 back across members; spare sections are wired as grounded followers."
+            ),
+            "J1 carries VCC, VEE, GND, the shared stimulus input IN and every member's outputs."
+                .to_string(),
+        ]
+    } else {
+        vec![
             "U1 is one quad op-amp implementing the record's op-amp sections; the spare section \
              is wired as a grounded follower."
-                .to_string()
-        },
-        if pkgs.iter().any(|p| p.nets.values().any(|n| n == "IN")) {
-            "J1 carries VCC, VEE, GND, the shared stimulus input IN and the outputs.".to_string()
-        } else {
-            "J1 carries VCC, VEE, GND and the outputs.".into()
-        },
-    ];
+                .to_string(),
+            "J1 carries VCC, VEE, GND and the outputs.".into(),
+        ]
+    };
     if lines.iter().any(|l| l.price_item == "capacitor_c0g_large") {
         notes.push(
             "C0G capacitors above 100 nF are large and costly; the contract's 0805 footprint is \
@@ -194,6 +201,7 @@ pub fn bom(circuit: &str, spice: &SpiceCircuit) -> Result<Bom, String> {
         price_basis: PRICE_BASIS,
         price_table: PRICE_TABLE
             .iter()
+            .chain(combined.then_some(&HEADER_2XN_PRICE))
             .map(|(item, unit_gbp, covers)| PriceRow {
                 item,
                 unit_gbp: *unit_gbp,

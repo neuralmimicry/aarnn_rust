@@ -136,7 +136,7 @@ fn real_oscillator_records_route_completely_and_pass_drc() {
     let cancel = AtomicBool::new(false);
     for record in fixtures() {
         let spice = record.spice.as_ref().unwrap();
-        let layout = build_layout(&record.id, "h", spice, &cancel).unwrap();
+        let layout = build_layout(&record.id, "h", spice, false, &cancel).unwrap();
         assert_complete(&layout);
         // Every net of the oscillator netlist is on the board.
         for net in spice.nets.keys() {
@@ -158,8 +158,22 @@ fn real_oscillator_records_route_completely_and_pass_drc() {
 fn layout_is_deterministic() {
     let cancel = AtomicBool::new(false);
     let record = &fixtures()[0];
-    let a = build_layout(&record.id, "h", record.spice.as_ref().unwrap(), &cancel).unwrap();
-    let b = build_layout(&record.id, "h", record.spice.as_ref().unwrap(), &cancel).unwrap();
+    let a = build_layout(
+        &record.id,
+        "h",
+        record.spice.as_ref().unwrap(),
+        false,
+        &cancel,
+    )
+    .unwrap();
+    let b = build_layout(
+        &record.id,
+        "h",
+        record.spice.as_ref().unwrap(),
+        false,
+        &cancel,
+    )
+    .unwrap();
     assert_eq!(a, b);
     assert_eq!(svg::render(&a), svg::render(&b));
 }
@@ -182,7 +196,7 @@ fn generated_oscillators_across_the_code_range_route() {
             f_cab_hz: Some(f_cab),
         };
         let spice = oscillator_circuit(&cfg, f_cab, "generated").unwrap();
-        let layout = build_layout("generated", "h", &spice, &cancel).unwrap();
+        let layout = build_layout("generated", "h", &spice, false, &cancel).unwrap();
         assert_complete(&layout);
     }
 }
@@ -191,8 +205,14 @@ fn generated_oscillators_across_the_code_range_route() {
 fn drc_detects_a_short_and_a_clearance_violation() {
     let cancel = AtomicBool::new(false);
     let record = &fixtures()[0];
-    let mut layout =
-        build_layout(&record.id, "h", record.spice.as_ref().unwrap(), &cancel).unwrap();
+    let mut layout = build_layout(
+        &record.id,
+        "h",
+        record.spice.as_ref().unwrap(),
+        false,
+        &cancel,
+    )
+    .unwrap();
     assert!(layout.drc.ok);
     // A track of one net laid across a pad of another: a short.
     let u1 = layout
@@ -232,7 +252,7 @@ fn drc_detects_a_short_and_a_clearance_violation() {
 #[test]
 fn packages_map_sections_to_one_quad_and_add_the_header() {
     let record = &fixtures()[0];
-    let (pkgs, notes) = packages(record.spice.as_ref().unwrap()).unwrap();
+    let (pkgs, notes) = packages(record.spice.as_ref().unwrap(), false).unwrap();
     let u1 = pkgs.iter().find(|p| p.reference == "U1").unwrap();
     assert_eq!(u1.implements, vec!["U1A", "U1B", "U1C"]);
     assert_eq!(u1.nets["4"], "VCC");

@@ -304,9 +304,12 @@ fn layout_lookup(app: &Arc<App>, e: &Arc<CircuitEntry>) -> ApiResult<Lookup<pcb:
         .layouts
         .get_or_start(&app.pool, &e.hash, &e.id, move |cancel| {
             let spice = entry.record.spice.as_ref().expect("checked above");
-            pcb::build_layout(&entry.id, &entry.hash, spice, cancel).map_err(|m| JobError {
-                cache: m != "cancelled",
-                message: m,
+            let combined = entry.record.interwoven.is_some();
+            pcb::build_layout(&entry.id, &entry.hash, spice, combined, cancel).map_err(|m| {
+                JobError {
+                    cache: m != "cancelled",
+                    message: m,
+                }
             })
         }))
 }
@@ -372,7 +375,7 @@ pub async fn kicad(State(app): AppState, Path(id): Path<String>) -> ApiResult<Re
         .spice
         .as_ref()
         .ok_or_else(|| ApiError::not_found("no_netlist", "the record has no SPICE netlist"))?;
-    let (pkgs, _) = pcb::packages(spice)
+    let (pkgs, _) = pcb::packages(spice, e.record.interwoven.is_some())
         .map_err(|m| ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, "pcb_failed", m))?;
     let body = pcb::kicad::netlist(
         &e.id,
@@ -394,7 +397,7 @@ pub async fn bom(State(app): AppState, Path(id): Path<String>) -> ApiResult<Resp
         .spice
         .as_ref()
         .ok_or_else(|| ApiError::not_found("no_netlist", "the record has no SPICE netlist"))?;
-    let b = crate::bom::bom(&e.id, spice)
+    let b = crate::bom::bom(&e.id, spice, e.record.interwoven.is_some())
         .map_err(|m| ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, "pcb_failed", m))?;
     Ok(json_no_store(StatusCode::OK, json!(b)))
 }

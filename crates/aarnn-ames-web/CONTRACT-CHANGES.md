@@ -207,7 +207,10 @@ the exact behaviour.
   carry an optional `interwoven` section (schema `ames.interwoven/1`). Ingest
   validates it: at least two members, a passive selector for each, and a
   passing verification. A record with `aarnn.kernel = "interwoven"` must
-  carry the section. Records without it are unchanged. New metrics:
+  carry the section. Records without it are unchanged: their PCB layout,
+  SVG, BOM and KiCad netlist are byte for byte as before (the 2xN header
+  with `IN` and the `header_2xn` price row appear only on records with the
+  section). New metrics:
   - `ames_interweave_passes_total`;
   - `ames_interweave_last_pass_unix_s`;
   - `ames_interweave_in_flight`;

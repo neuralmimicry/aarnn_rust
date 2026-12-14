@@ -170,15 +170,18 @@ pub struct Layout {
 /// area); the first that routes completely is kept.
 const AREA_FACTORS: [f64; 5] = [2.6, 3.4, 4.4, 5.8, 7.6];
 
-/// Place and route the record's PCB equivalent.
+/// Place and route the record's PCB equivalent. `combined` marks an AMES
+/// combined board (the record has an `interwoven` section): see
+/// [`packages`].
 pub fn build_layout(
     circuit: &str,
     content_hash: &str,
     spice: &SpiceCircuit,
+    combined: bool,
     cancel: &AtomicBool,
 ) -> Result<Layout, String> {
     let rules = Rules::default();
-    let (pkgs, mut notes) = packages(spice)?;
+    let (pkgs, mut notes) = packages(spice, combined)?;
     let mut best: Option<(place::Placement, route::RouteResult)> = None;
     let mut tried = 0;
     'sizes: for factor in AREA_FACTORS {
@@ -275,12 +278,17 @@ pub fn build_layout(
          Deterministic: the same record always gives the same board."
             .into(),
     );
-    notes.push(
+    notes.push(if combined {
+        "Footprints: 0805 for R and C, SOD-123 for the diodes (pad 1 cathode), SOIC-14 for the \
+         quad op-amps (TL074/OPA4171 pinout, V+ pin 4, V- pin 11), a 2xN header for VCC, VEE, \
+         GND, the shared input IN and every member's outputs."
+            .into()
+    } else {
         "Footprints: 0805 for R and C, SOD-123 for the diodes (pad 1 cathode), SOIC-14 for the \
          quad op-amp (TL074/OPA4171 pinout, V+ pin 4, V- pin 11), 2x3 header for VCC, VEE, GND \
-         and the outputs (a 2xN header that adds the shared input IN on combined boards)."
-            .into(),
-    );
+         and the outputs."
+            .into()
+    });
     if !layout.unrouted.is_empty() {
         notes.push(format!(
             "{} net(s) not fully routed; the board needs manual completion or a larger outline",
