@@ -1,0 +1,139 @@
+# Whole-body fly network from BANC v888 (biomimetic Drosophila plan, M4).
+#
+# Regenerate (see docs/execplans/biomimetic-drosophila.md, M4):
+#   aarnn-connectome-import bio --config configs/connectome/drosophila_banc_bio.toml \
+#     --kind banc --meta <banc_888_meta.feather> --edges <banc_888_edgelist_simple_v3.feather> \
+#     --channels docs/research/drosophila-io-map-2026-12-14/sensory_channels.csv \
+#     --out network_drosophila_banc_bio.json \
+#     --report docs/research/drosophila-network-m4-2026-12-14/banc_bio.report.json \
+#     --tables docs/research/drosophila-network-m4-2026-12-14/banc
+#
+# Outputs are the motor neurons of the body's effectors. Inputs are the
+# channels of the sensory contract (drosophila_senses_v1), each driven by the
+# real afferents assigned to it. Hidden cells: every descending neuron, the
+# named feeding (PER) cells, then the VNC, ascending and central-brain cells
+# that exchange the most synapses with the selection, up to the size the dense
+# runner can execute with growth on (D35).
+
+schema_version = 1
+name = "drosophila_banc_bio"
+
+[dataset]
+name = "BANC"
+version = "v888"
+specimen = "adult female, brain and ventral nerve cord (one animal)"
+licence = "CC BY 4.0"
+citation = "Bates et al. 2026, Nature 656:957-970, doi:10.1038/s41586-026-10735-w; data doi:10.7910/DVN/7WTH1N"
+source_prefix = "banc_888"
+
+[selection]
+proofread_only = true
+# The body (DrosophilaMelanogaster PROTO) has legs, wings, neck, proboscis
+# (with pharynx pump) and abdomen pitch. No haltere, antenna, eye, crop,
+# uterus or salivary joints: those MNs are listed in the report (D36).
+output_effectors = ["front_leg", "middle_leg", "hind_leg", "wing", "neck", "proboscis", "pharynx", "abdomen"]
+hidden_super_classes = ["descending"]
+# PER chain (sugar GRN -> second order -> Fdg -> premotor -> MN9) and the leg
+# sugar relay AN13B002 (M1c).
+hidden_types = ["CB0616", "ANXXX462a", "CB0192", "CB0366", "CB0008", "CB0062", "DNg67", "CB0499", "CB0038", "CB0553", "DNge080", "CB0493", "AN13B002"]
+
+# Fill (D35): first the premotor cells (the most synapses onto the output
+# MNs: VNC, ascending and SEZ cells), then the VNC and ascending cells coupled
+# to the selection (afferent targets, DN targets), then the brain cells coupled
+# to it (DN inputs, antennal-lobe, AMMC and SEZ relays). Total hidden 12,000:
+# the dense runner's limit with growth on in an 8 GB worker.
+[[selection.fill]]
+name = "premotor"
+super_classes = ["ventral_nerve_cord_intrinsic", "ascending", "central_brain_intrinsic"]
+couple_to = "outputs"
+budget = 6000
+min_count = 3
+rounds = 12
+
+[[selection.fill]]
+name = "vnc"
+super_classes = ["ventral_nerve_cord_intrinsic", "ascending"]
+budget = 2000
+min_count = 3
+rounds = 8
+
+[[selection.fill]]
+name = "brain"
+super_classes = ["central_brain_intrinsic"]
+budget = 2669
+min_count = 3
+rounds = 12
+
+[channels]
+sex = "female"
+exclude_groups = ["eye_"]
+exclude_reason = "the eye's targets (lamina, medulla: 73k optic-lobe cells) do not fit the dense runner; vision needs the sparse backend (D-SW-003, D37)"
+
+[edges]
+min_count = 3
+
+# Sign per presynaptic transmitter (verified, else predicted). Aminergic cells
+# also act through the runner's neuromodulation (type Neuromodulatory:<nt>);
+# their wired synapses are kept as excitatory pending owner review (D38).
+[signs]
+acetylcholine = 1.0
+gaba = -1.0
+glutamate = -1.0
+glycine = -1.0
+histamine = -1.0
+dopamine = 1.0
+serotonin = 1.0
+octopamine = 1.0
+tyramine = 1.0
+unknown = 1.0
+
+[dynamics]
+# Explorer calibration of the BANC T1 extract (weight = count x 0.05).
+scale = 0.05
+izh_preset = "RS"
+use_morphology = false
+
+[growth]
+enabled = true
+headroom_fraction = 0.05
+newborn_scale = 0.0025
+new_edge_prob = 0.002
+
+[[pathways]]
+name = "PER: labellar sugar GRN -> MN9"
+[[pathways.stages]]
+name = "labellar sugar GRN"
+when = [{ field = "cell_sub_class", values = ["labellum_taste_bristle_gustatory_neuron", "labellum_taste_peg_gustatory_neuron"] }, { field = "cell_function_detailed", values = ["sugar, low_salt, Gr64f, Ir56b", "sugar, Gr64f", "sugar, Gr5a"] }]
+[[pathways.stages]]
+name = "second order (G2N-1, Clavicle, Zorro, FMIn, Usnea, Phantom, Fudog, Rattle)"
+types = ["CB0616", "ANXXX462a", "CB0192", "CB0366", "CB0008", "CB0062", "DNg67", "CB0499"]
+[[pathways.stages]]
+name = "Fdg"
+types = ["CB0038"]
+[[pathways.stages]]
+name = "premotor (Roundup, Rounddown, Roundtree)"
+types = ["CB0553", "DNge080", "CB0493"]
+[[pathways.stages]]
+name = "MN9"
+types = ["MN9"]
+
+[[pathways]]
+name = "Leg sugar: tarsal sugar GRN -> AN13B002 -> PER second order"
+[[pathways.stages]]
+name = "leg sugar GRN"
+when = [{ field = "cell_sub_class", values = ["front_leg_taste_bristle_gustatory_neuron", "middle_leg_taste_bristle_gustatory_neuron", "hind_leg_taste_bristle_gustatory_neuron"] }, { field = "cell_function_detailed", values = ["sugar, Gr5a", "sugar, low_salt, Gr64f, Ir56b"] }]
+[[pathways.stages]]
+name = "AN13B002"
+types = ["AN13B002"]
+[[pathways.stages]]
+name = "PER second order"
+types = ["CB0616", "ANXXX462a", "CB0192", "CB0366", "CB0008", "CB0062", "DNg67", "CB0499"]
+
+[[pathways]]
+name = "Food odour: ORN/HRN channels -> antennal lobe projection neurons"
+[[pathways.stages]]
+name = "ORN/HRN (Or42b DM1, Or92a VA2, Or59b DM4, Gr21a V, Ir68a VP5, Ir40a VP4, Or42a VM7d)"
+types = ["ORN_DM1", "ORN_VA2", "ORN_DM4", "ORN_V", "HRN_VP5", "HRN_VP4", "ORN_VM7d"]
+[[pathways.stages]]
+name = "antennal lobe projection neuron"
+when = [{ field = "cell_class", values = ["antennal_lobe_projection_neuron"] }]

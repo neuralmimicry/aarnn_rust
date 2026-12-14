@@ -1,0 +1,803 @@
+{
+  "checks": {
+    "channel_groups_failing": [
+      {
+        "afferents": 0,
+        "channels": 1,
+        "channels_with_afferents": 0,
+        "group": "co_lf_tita_flex",
+        "reason": "no afferent selected in this dataset"
+      },
+      {
+        "afferents": 0,
+        "channels": 1,
+        "channels_with_afferents": 0,
+        "group": "co_lf_tita_ext",
+        "reason": "no afferent selected in this dataset"
+      },
+      {
+        "afferents": 0,
+        "channels": 1,
+        "channels_with_afferents": 0,
+        "group": "tbt_lf_ta",
+        "reason": "no afferent selected in this dataset"
+      },
+      {
+        "afferents": 0,
+        "channels": 1,
+        "channels_with_afferents": 0,
+        "group": "grn_lf_ta1_ir52cd",
+        "reason": "no afferent selected in this dataset"
+      },
+      {
+        "afferents": 0,
+        "channels": 1,
+        "channels_with_afferents": 0,
+        "group": "tbt_lm_ta",
+        "reason": "no afferent selected in this dataset"
+      },
+      {
+        "afferents": 0,
+        "channels": 1,
+        "channels_with_afferents": 0,
+        "group": "tbt_lh_ta",
+        "reason": "no afferent selected in this dataset"
+      },
+      {
+        "afferents": 0,
+        "channels": 2,
+        "channels_with_afferents": 0,
+        "group": "hp_rf_cx_pro",
+        "reason": "no afferent selected in this dataset"
+      },
+      {
+        "afferents": 0,
+        "channels": 2,
+        "channels_with_afferents": 0,
+        "group": "hp_rf_cx_rem",
+        "reason": "no afferent selected in this dataset"
+      },
+      {
+        "afferents": 0,
+        "channels": 2,
+        "channels_with_afferents": 0,
+        "group": "hp_rf_tr_flex",
+        "reason": "no afferent selected in this dataset"
+      },
+      {
+        "afferents": 0,
+        "channels": 1,
+        "channels_with_afferents": 0,
+        "group": "co_rf_tita_flex",
+        "reason": "no afferent selected in this dataset"
+      },
+      {
+        "afferents": 0,
+        "channels": 1,
+        "channels_with_afferents": 0,
+        "group": "co_rf_tita_ext",
+        "reason": "no afferent selected in this dataset"
+      },
+      {
+        "afferents": 0,
+        "channels": 1,
+        "channels_with_afferents": 0,
+        "group": "tbt_rf_ta",
+        "reason": "no afferent selected in this dataset"
+      },
+      {
+        "afferents": 0,
+        "channels": 1,
+        "channels_with_afferents": 0,
+        "group": "grn_rf_ta1_ir52cd",
+        "reason": "no afferent selected in this dataset"
+      },
+      {
+        "afferents": 0,
+        "channels": 1,
+        "channels_with_afferents": 0,
+        "group": "tbt_rm_ta",
+        "reason": "no afferent selected in this dataset"
+      },
+      {
+        "afferents": 0,
+        "channels": 1,
+        "channels_with_afferents": 0,
+        "group": "tbt_rh_ta",
+        "reason": "no afferent selected in this dataset"
+      },
+      {
+        "afferents": 0,
+        "channels": 1,
+        "channels_with_afferents": 0,
+        "group": "jo_rant_d",
+        "reason": "no afferent selected in this dataset"
+      },
+      {
+        "afferents": 0,
+        "channels": 1,
+        "channels_with_afferents": 0,
+        "group": "brs_term",
+        "reason": "no afferent selected in this dataset"
+      },
+      {
+        "afferents": 0,
+        "channels": 2,
+        "channels_with_afferents": 0,
+        "group": "orn_lpalp_or42a",
+        "reason": "no afferent selected in this dataset"
+      },
+      {
+        "afferents": 0,
+        "channels": 2,
+        "channels_with_afferents": 0,
+        "group": "orn_rpalp_or42a",
+        "reason": "no afferent selected in this dataset"
+      }
+    ],
+    "devices_failing": [
+      "PositionSensor lf_tita_sensor",
+      "PositionSensor rf_ctr_pitch_sensor",
+      "PositionSensor rf_thc_pitch_sensor",
+      "PositionSensor rf_tita_sensor",
+      "contact of the lf tarsomere 1 collider x substance table",
+      "contact of the rf tarsomere 1 collider x substance table",
+      "contact points of the lf tarsus collider",
+      "contact points of the lh tarsus collider",
+      "contact points of the lm tarsus collider",
+      "contact points of the rf tarsus collider",
+      "contact points of the rh tarsus collider",
+      "contact points of the rm tarsus collider",
+      "contact points on the abdomen collider at the tip",
+      "odour/CO2/humidity concentration at the palp (steady diffusion from world sources; plumes in M3b)"
+    ],
+    "devices_pass": false,
+    "devices_total": 128,
+    "dn_hops_to_mn": {
+      "1": 1028,
+      "2": 286
+    },
+    "dn_total": 1316,
+    "dn_with_path_to_mn": 1314,
+    "dn_without_path": [
+      {
+        "id": "820142",
+        "side": null,
+        "type": null
+      },
+      {
+        "id": "830092",
+        "side": null,
+        "type": null
+      }
+    ],
+    "hidden_input_retention": {
+      "max": 0.9778890279516061,
+      "mean": 0.626693017871721,
+      "median": 0.6575708935259497,
+      "min": 0.0,
+      "n": 12007,
+      "p10": 0.3588709677419355,
+      "p90": 0.8443002780352178
+    },
+    "hidden_with_path_to_mn": 12004,
+    "mn_input_retention_all": {
+      "max": 0.9763528876762164,
+      "mean": 0.7927926777647524,
+      "median": 0.8524779990736452,
+      "min": 0.0,
+      "n": 764,
+      "p10": 0.5587989991659716,
+      "p90": 0.9408022130013831
+    },
+    "mn_input_share_direct_sensory_dropped": {
+      "max": 0.2744186046511628,
+      "mean": 0.017392082379006395,
+      "median": 0.005512121041678385,
+      "min": 0.0,
+      "n": 764,
+      "p10": 0.0,
+      "p90": 0.046922300706357216
+    },
+    "mn_premotor_input_retention": {
+      "max": 0.9830275229357798,
+      "mean": 0.8171290869324579,
+      "median": 0.893521897810219,
+      "min": 0.0,
+      "n": 764,
+      "p10": 0.5743243243243243,
+      "p90": 0.9562533074616334
+    },
+    "mn_premotor_input_retention_by_effector": {
+      "abdomen": {
+        "max": 0.9830275229357798,
+        "mean": 0.9085106401904001,
+        "median": 0.9409991386735572,
+        "min": 0.0,
+        "n": 214,
+        "p10": 0.875482377154618,
+        "p90": 0.9683839096683133
+      },
+      "leg_muscle": {
+        "max": 0.9625803090814378,
+        "mean": 0.7418387394557086,
+        "median": 0.793718772305496,
+        "min": 0.0,
+        "n": 387,
+        "p10": 0.48705501618122976,
+        "p90": 0.9313795568263045
+      },
+      "neck": {
+        "max": 0.9695890817386145,
+        "mean": 0.9033759325059091,
+        "median": 0.9128611898016997,
+        "min": 0.739413680781759,
+        "n": 43,
+        "p10": 0.8212947409225998,
+        "p90": 0.9584915897992403
+      },
+      "proboscis": {
+        "max": 0.9604567922277143,
+        "mean": 0.8173766701057369,
+        "median": 0.8526645768025078,
+        "min": 0.3316582914572864,
+        "n": 59,
+        "p10": 0.6761487964989059,
+        "p90": 0.9409044193216856
+      },
+      "wing": {
+        "max": 0.9642123607394038,
+        "mean": 0.913169911677057,
+        "median": 0.9248202222706472,
+        "min": 0.6346341463414634,
+        "n": 61,
+        "p10": 0.8582119470800481,
+        "p90": 0.9535714285714286
+      }
+    },
+    "pathways": [
+      {
+        "first_to_last_path_hops": 2,
+        "links": [
+          {
+            "from": "labellar sugar GRN (LB3b, LB3c, dorsal_tpGRN)",
+            "retention": 0.9689342403628118,
+            "synapses_in_dataset": 4410,
+            "synapses_kept": 4273,
+            "to": "later stages"
+          },
+          {
+            "from": "second order (G2N-1, Clavicle, Zorro, FMIn, Usnea, Phantom, Fudog, Rattle)",
+            "retention": 0.9461697722567288,
+            "synapses_in_dataset": 483,
+            "synapses_kept": 457,
+            "to": "later stages"
+          },
+          {
+            "from": "Fdg",
+            "retention": 0.0,
+            "synapses_in_dataset": 0,
+            "synapses_kept": 0,
+            "to": "later stages"
+          },
+          {
+            "from": "premotor (Roundup, Rounddown, Roundtree)",
+            "retention": 0.9980824544582934,
+            "synapses_in_dataset": 1043,
+            "synapses_kept": 1041,
+            "to": "later stages"
+          }
+        ],
+        "name": "PER: labellar sugar GRN -> MN9",
+        "stages": [
+          {
+            "in_dataset": 44,
+            "in_network": 43,
+            "output_share_kept": 0.5918329892177104,
+            "output_share_onto_vnc": 0.0809818765771966,
+            "output_synapses": 21795,
+            "stage": "labellar sugar GRN (LB3b, LB3c, dorsal_tpGRN)"
+          },
+          {
+            "in_dataset": 16,
+            "in_network": 16,
+            "output_share_kept": 0.7437106365011787,
+            "output_share_onto_vnc": 0.06607790014425953,
+            "output_synapses": 28421,
+            "stage": "second order (G2N-1, Clavicle, Zorro, FMIn, Usnea, Phantom, Fudog, Rattle)"
+          },
+          {
+            "in_dataset": 2,
+            "in_network": 2,
+            "output_share_kept": 0.8464827050136028,
+            "output_share_onto_vnc": 0.005441119315973571,
+            "output_synapses": 5146,
+            "stage": "Fdg"
+          },
+          {
+            "in_dataset": 6,
+            "in_network": 6,
+            "output_share_kept": 0.9339183619199575,
+            "output_share_onto_vnc": 0.2549749590036786,
+            "output_synapses": 22563,
+            "stage": "premotor (Roundup, Rounddown, Roundtree)"
+          },
+          {
+            "in_dataset": 2,
+            "in_network": 2,
+            "output_share_kept": 0.0,
+            "output_share_onto_vnc": 0.14325068870523416,
+            "output_synapses": 726,
+            "stage": "MN9"
+          }
+        ]
+      },
+      {
+        "first_to_last_path_hops": 1,
+        "links": [
+          {
+            "from": "leg sugar GRN (LgLG3 Gr5a, LgLG4 Gr64f)",
+            "retention": 0.9991186515368514,
+            "synapses_in_dataset": 9077,
+            "synapses_kept": 9069,
+            "to": "later stages"
+          },
+          {
+            "from": "AN13B002",
+            "retention": 0.8636363636363636,
+            "synapses_in_dataset": 44,
+            "synapses_kept": 38,
+            "to": "later stages"
+          }
+        ],
+        "name": "Leg sugar: tarsal sugar GRN -> AN13B002 -> PER second order",
+        "stages": [
+          {
+            "in_dataset": 205,
+            "in_network": 205,
+            "output_share_kept": 0.619287120052482,
+            "output_share_onto_vnc": 0.7369487571980465,
+            "output_synapses": 68595,
+            "stage": "leg sugar GRN (LgLG3 Gr5a, LgLG4 Gr64f)"
+          },
+          {
+            "in_dataset": 2,
+            "in_network": 2,
+            "output_share_kept": 0.7223156478600857,
+            "output_share_onto_vnc": 0.9175145043302784,
+            "output_synapses": 23786,
+            "stage": "AN13B002"
+          },
+          {
+            "in_dataset": 16,
+            "in_network": 16,
+            "output_share_kept": 0.7437106365011787,
+            "output_share_onto_vnc": 0.06607790014425953,
+            "output_synapses": 28421,
+            "stage": "PER second order"
+          }
+        ]
+      },
+      {
+        "first_to_last_path_hops": 1,
+        "links": [
+          {
+            "from": "ORN/HRN (Or42b DM1, Or92a VA2, Or59b DM4, Gr21a V, Ir68a VP5, Ir40a VP4, Or42a VM7d)",
+            "retention": 0.6290480863591756,
+            "synapses_in_dataset": 71330,
+            "synapses_kept": 44870,
+            "to": "later stages"
+          }
+        ],
+        "name": "Food odour: ORN/HRN channels -> antennal lobe projection neurons",
+        "stages": [
+          {
+            "in_dataset": 320,
+            "in_network": 273,
+            "output_share_kept": 0.5387675221562793,
+            "output_share_onto_vnc": 0.0,
+            "output_synapses": 188547,
+            "stage": "ORN/HRN (Or42b DM1, Or92a VA2, Or59b DM4, Gr21a V, Ir68a VP5, Ir40a VP4, Or42a VM7d)"
+          },
+          {
+            "in_dataset": 686,
+            "in_network": 179,
+            "output_share_kept": 0.22522440166566185,
+            "output_share_onto_vnc": 0.0012024171725810748,
+            "output_synapses": 1783075,
+            "stage": "antennal lobe projection neuron"
+          }
+        ]
+      }
+    ]
+  },
+  "config": {
+    "channels": {
+      "exclude_groups": [
+        "eye_"
+      ],
+      "exclude_reason": "the eye's targets (lamina, medulla: 73k optic-lobe cells) do not fit the dense runner; vision needs the sparse backend (D-SW-003, D37)",
+      "sex": "male"
+    },
+    "dataset": {
+      "citation": "Berg et al. 2026, Cell 189(18):5504-5526, doi:10.1016/j.cell.2026.08.015; https://male-cns.janelia.org/",
+      "licence": "CC BY 4.0",
+      "name": "male CNS",
+      "source_prefix": "male-cns-v1.0",
+      "specimen": "adult male, whole central nervous system (one animal)",
+      "version": "v1.0"
+    },
+    "dynamics": {
+      "izh_preset": "RS",
+      "scale": 0.05,
+      "use_morphology": false
+    },
+    "edges": {
+      "min_count": 3
+    },
+    "growth": {
+      "enabled": true,
+      "headroom_fraction": 0.05,
+      "new_edge_prob": 0.002,
+      "newborn_scale": 0.0025
+    },
+    "name": "drosophila_malecns_bio",
+    "pathways": [
+      {
+        "name": "PER: labellar sugar GRN -> MN9",
+        "stages": [
+          {
+            "name": "labellar sugar GRN (LB3b, LB3c, dorsal_tpGRN)",
+            "types": [
+              "LB3b",
+              "LB3c",
+              "dorsal_tpGRN"
+            ],
+            "when": []
+          },
+          {
+            "name": "second order (G2N-1, Clavicle, Zorro, FMIn, Usnea, Phantom, Fudog, Rattle)",
+            "types": [
+              "CB0616",
+              "ANXXX462a",
+              "CB0192",
+              "CB0366",
+              "CB0008",
+              "CB0062",
+              "DNg67",
+              "CB0499"
+            ],
+            "when": []
+          },
+          {
+            "name": "Fdg",
+            "types": [
+              "CB0038"
+            ],
+            "when": []
+          },
+          {
+            "name": "premotor (Roundup, Rounddown, Roundtree)",
+            "types": [
+              "CB0553",
+              "DNge080",
+              "CB0493"
+            ],
+            "when": []
+          },
+          {
+            "name": "MN9",
+            "types": [
+              "MN9"
+            ],
+            "when": []
+          }
+        ]
+      },
+      {
+        "name": "Leg sugar: tarsal sugar GRN -> AN13B002 -> PER second order",
+        "stages": [
+          {
+            "name": "leg sugar GRN (LgLG3 Gr5a, LgLG4 Gr64f)",
+            "types": [
+              "LgLG3",
+              "LgLG4"
+            ],
+            "when": []
+          },
+          {
+            "name": "AN13B002",
+            "types": [
+              "AN13B002"
+            ],
+            "when": []
+          },
+          {
+            "name": "PER second order",
+            "types": [
+              "CB0616",
+              "ANXXX462a",
+              "CB0192",
+              "CB0366",
+              "CB0008",
+              "CB0062",
+              "DNg67",
+              "CB0499"
+            ],
+            "when": []
+          }
+        ]
+      },
+      {
+        "name": "Food odour: ORN/HRN channels -> antennal lobe projection neurons",
+        "stages": [
+          {
+            "name": "ORN/HRN (Or42b DM1, Or92a VA2, Or59b DM4, Gr21a V, Ir68a VP5, Ir40a VP4, Or42a VM7d)",
+            "types": [
+              "ORN_DM1",
+              "ORN_VA2",
+              "ORN_DM4",
+              "ORN_V",
+              "HRN_VP5",
+              "HRN_VP4",
+              "ORN_VM7d"
+            ],
+            "when": []
+          },
+          {
+            "name": "antennal lobe projection neuron",
+            "types": [],
+            "when": [
+              {
+                "contains": false,
+                "field": "cell_class",
+                "values": [
+                  "ALPN"
+                ]
+              }
+            ]
+          }
+        ]
+      }
+    ],
+    "schema_version": 1,
+    "selection": {
+      "fill": [
+        {
+          "budget": 6000,
+          "couple_to": "outputs",
+          "min_count": 3,
+          "name": "premotor",
+          "rounds": 12,
+          "super_classes": [
+            "ventral_nerve_cord_intrinsic",
+            "ascending",
+            "central_brain_intrinsic"
+          ]
+        },
+        {
+          "budget": 2000,
+          "couple_to": "any",
+          "min_count": 3,
+          "name": "vnc",
+          "rounds": 8,
+          "super_classes": [
+            "ventral_nerve_cord_intrinsic",
+            "ascending"
+          ]
+        },
+        {
+          "budget": 2669,
+          "couple_to": "any",
+          "min_count": 3,
+          "name": "brain",
+          "rounds": 12,
+          "super_classes": [
+            "central_brain_intrinsic"
+          ]
+        }
+      ],
+      "hidden_super_classes": [
+        "descending"
+      ],
+      "hidden_types": [
+        "CB0616",
+        "ANXXX462a",
+        "CB0192",
+        "CB0366",
+        "CB0008",
+        "CB0062",
+        "DNg67",
+        "CB0499",
+        "CB0038",
+        "CB0553",
+        "DNge080",
+        "CB0493",
+        "AN13B002"
+      ],
+      "output_effectors": [
+        "front_leg",
+        "middle_leg",
+        "hind_leg",
+        "wing",
+        "neck",
+        "proboscis",
+        "pharynx",
+        "abdomen"
+      ],
+      "proofread_only": true,
+      "type_fields": [
+        "cell_type",
+        "xref_type"
+      ]
+    },
+    "signs": {
+      "acetylcholine": 1.0,
+      "dopamine": 1.0,
+      "gaba": -1.0,
+      "glutamate": -1.0,
+      "glycine": -1.0,
+      "histamine": -1.0,
+      "octopamine": 1.0,
+      "serotonin": 1.0,
+      "tyramine": 1.0,
+      "unknown": 1.0
+    }
+  },
+  "counts": {
+    "afferents": 6810,
+    "afferents_with_kept_synapse": 6657,
+    "channel_groups_skipped": {
+      "eye_l_r16": "excluded (eye_*): the eye's targets (lamina, medulla: 73k optic-lobe cells) do not fit the dense runner; vision needs the sparse backend (D-SW-003, D37)",
+      "eye_l_r7": "excluded (eye_*): the eye's targets (lamina, medulla: 73k optic-lobe cells) do not fit the dense runner; vision needs the sparse backend (D-SW-003, D37)",
+      "eye_l_r8": "excluded (eye_*): the eye's targets (lamina, medulla: 73k optic-lobe cells) do not fit the dense runner; vision needs the sparse backend (D-SW-003, D37)",
+      "eye_r_r16": "excluded (eye_*): the eye's targets (lamina, medulla: 73k optic-lobe cells) do not fit the dense runner; vision needs the sparse backend (D-SW-003, D37)",
+      "eye_r_r7": "excluded (eye_*): the eye's targets (lamina, medulla: 73k optic-lobe cells) do not fit the dense runner; vision needs the sparse backend (D-SW-003, D37)",
+      "eye_r_r8": "excluded (eye_*): the eye's targets (lamina, medulla: 73k optic-lobe cells) do not fit the dense runner; vision needs the sparse backend (D-SW-003, D37)"
+    },
+    "channels_driving_network": 475,
+    "channels_sharing_an_afferent": 34,
+    "channels_with_afferents": 478,
+    "fill_tiers": [
+      {
+        "added": 6000,
+        "tier": "premotor"
+      },
+      {
+        "added": 2000,
+        "tier": "vnc"
+      },
+      {
+        "added": 2669,
+        "tier": "brain"
+      }
+    ],
+    "hidden": 12007,
+    "hidden_by_reason": {
+      "coupling_fill": 10669,
+      "named_type": 22,
+      "super_class": 1316
+    },
+    "hidden_by_super_class": {
+      "ascending": 1014,
+      "central_brain_intrinsic": 3008,
+      "descending": 1316,
+      "ventral_nerve_cord_intrinsic": 6669
+    },
+    "inputs": 502,
+    "max_total_neurons": 13937,
+    "outputs": 764,
+    "outputs_by_effector": {
+      "abdomen": 214,
+      "leg_muscle": 387,
+      "neck": 43,
+      "proboscis": 59,
+      "wing": 61
+    },
+    "outputs_unresolved": {
+      "abdomen: unresolved: dorsal (raise) or ventral (lower) muscle not annotated": 214,
+      "leg_muscle: unresolved: muscle not annotated": 20,
+      "neck: unresolved per muscle: head yaw/pitch/roll action from Strausfeld et al. 1987 to be tabled": 43,
+      "wing: unresolved: flight class not annotated": 1
+    },
+    "total": 13273
+  },
+  "dataset": {
+    "citation": "Berg et al. 2026, Cell 189(18):5504-5526, doi:10.1016/j.cell.2026.08.015; https://male-cns.janelia.org/",
+    "licence": "CC BY 4.0",
+    "name": "male CNS",
+    "source_prefix": "male-cns-v1.0",
+    "specimen": "adult male, whole central nervous system (one animal)",
+    "version": "v1.0"
+  },
+  "edge_rows": 25568639,
+  "edge_rows_unknown_endpoint": 0,
+  "edges": {
+    "below_min_count": {
+      "edges": 1569746,
+      "synapses": 2054824
+    },
+    "dropped_mn_central_output": {
+      "edges": 3253,
+      "synapses": 42180
+    },
+    "dropped_onto_sensory_input": {
+      "edges": 65315,
+      "synapses": 537803
+    },
+    "dropped_sensory_to_mn_no_slot": {
+      "edges": 5608,
+      "synapses": 56282
+    },
+    "endpoint_not_selected": {
+      "edges": 22552324,
+      "synapses": 97677235
+    },
+    "kept_hidden_to_hidden": {
+      "edges": 1080464,
+      "synapses": 19136234
+    },
+    "kept_hidden_to_mn": {
+      "edges": 102475,
+      "synapses": 2552723
+    },
+    "kept_sensory_to_hidden": {
+      "edges": 189454,
+      "synapses": 1981799
+    }
+  },
+  "excluded": {
+    "motor: no body effector ()": 9,
+    "motor: no body effector (antenna)": 2,
+    "motor: no body effector (antenna, scape)": 6,
+    "motor: no body effector (crop)": 6,
+    "motor: no body effector (eye)": 4,
+    "motor: no body effector (haltere)": 16,
+    "motor: no body effector (multiple_segments)": 6,
+    "motor: no body effector (salivary_gland)": 2,
+    "sensory: no body channel (chemosensory)": 58,
+    "sensory: no body channel (gustatory)": 427,
+    "sensory: no body channel (hygrosensory)": 27,
+    "sensory: no body channel (mechanosensory)": 158,
+    "sensory: no body channel (mechanosensory_proprioceptive)": 286,
+    "sensory: no body channel (mechanosensory_tactile)": 729,
+    "sensory: no body channel (mechanosensory_tbc)": 11,
+    "sensory: no body channel (olfactory)": 2405,
+    "sensory: no body channel (thermosensory)": 25,
+    "sensory: no body channel (unannotated)": 157,
+    "sensory: no body channel (unknown_sensory)": 746,
+    "sensory: no body channel (visual)": 4108,
+    "sensory: not proofread": 1990
+  },
+  "matrix_entries": {
+    "dense_entries": 159368911,
+    "w_hh_rec": 1080464,
+    "w_in": 46684,
+    "w_out": 102475
+  },
+  "name": "drosophila_malecns_bio",
+  "network_bytes": 332969983,
+  "network_file": "network_drosophila_malecns_bio.json",
+  "network_sha256": "0bef7978f5e60d99f4b8a041718c88df35dfd74660b7c8e9b74fbbcc48f7526a",
+  "schema": "aarnn-fly-bio-import-report-v1",
+  "source_files": [
+    {
+      "file": "body-annotations-male-cns-v1.0-minconf-0.5.feather",
+      "role": "neurons",
+      "rows": 211577,
+      "sha256": "2177e246113e4cfbf1e7772ec37c6da1955ff22e8063d0b1f833101f99a9a3b2"
+    },
+    {
+      "file": "body-neurotransmitters-male-cns-v1.0.feather",
+      "role": "neurotransmitters",
+      "rows": 1835518,
+      "sha256": "95c9289220663abeb3409f3ad9e5a7f8a53f8093f5139d15502cd08da8879621"
+    },
+    {
+      "file": "connectome-weights-male-cns-v1.0-minconf-0.5-significant-only.feather",
+      "role": "connections",
+      "rows": 25568639,
+      "sha256": "5c536423a62a688e59e7b441f9c04d6272c9a1f017e35814cf561f8c275d9e9e"
+    }
+  ]
+}

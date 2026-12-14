@@ -301,6 +301,16 @@ Each milestone is independently verifiable. None changes the running fleet befor
 - [x] 2026-12-14 15:34–15:45Z: D33 (coordinator, under the owner's rule to take the option closest to biomimicry): the rostrum and haustellum retraction stops moved 0.10 rad down; both PROTOs regenerated and mirrored, parity, unit tests, the proboscis probe and the standing PD test of both sexes rerun.
 - [x] M1c, on the laptop. **Not done:** the male controller tables (M4), the wing base (M5b), labellum force sensing (M3 if needed), the soak-host cost (M6) and the owner's review of the renders.
 
+- [x] 2026-12-14 (evening): M4 data, read-only from the qc01 archive to `~/.cache/aarnn-assets/connectomes/` (0.98 GB, checksums verified): BANC v888 meta and edge list; male CNS v1.0 annotations, transmitters and the significant-only weights (the full 1.05 GB weights table was not copied). Importer modules `dataset.rs` (both releases into one neuron/edge model), `fly_motor.rs` (MN → muscle, action, DOFs, model units, class), `bio.rs` and the `inspect` subcommand.
+- [x] 2026-12-14 22:45Z: M3 contract fetched (`feat/fly-m3-senses` 31144050, `sensory_channels.csv`); inputs rewired to one node per channel (`channels.rs`, D39).
+- [x] 2026-12-14 22:50–23:05Z: Size benchmarks of the dense runner (8,175 / 12,175 / 15,996 hidden cells); the 16,000-cell VNC core is killed at 8 GB (D35).
+- [x] 2026-12-14 23:00–23:15Z: Fill sweep (VNC/brain splits, premotor-first tiers, edge threshold 3 vs 5); premotor-first 6,000/2,000/2,669 chosen (D35, D40).
+- [x] 2026-12-14 23:05–23:20Z: BANC growth run (900 steps: 5 spawns, 3 committed newborns); male CNS import with the BANC cross-reference for brain MNs (D42).
+- [x] 2026-12-14 23:20Z: Final networks `network_drosophila_banc_bio.json` and `network_drosophila_malecns_bio.json`, reports and tables.
+- [x] 2026-12-14 23:21–23:30Z: Final runner benches of both networks, growth on (M4 results).
+- [x] 2026-12-14 23:40Z: Male CNS R1–R6 completion table (D43).
+- [x] M4, on the laptop. **Not done:** vision (D37: needs the sparse backend with AARNN dynamics), the controller's `drosophila_mn_muscles_v1` decoder and slot change (M7, simulation_environment), the neck and abdominal direction tables, the M3 male-CNS selector fixes, the weight-scale calibration (M5) and the soak-host step time (M6).
+
 ### M1 results (2026-12-14, laptop)
 
 All runs: Webots R2027a in the soak container image (`--network=none --cpus=2 --memory=3g`), `basicTimeStep` 8, one fly on a flat floor, auto-disable off. Timing is ms of wall time per 32 ms agent step, median and p95 over simulated 5–35 s. Stability is measured over 5–125 s. The laptop load average was about 6.5 throughout.
@@ -597,6 +607,92 @@ Renders (1280 × 960) in `docs/research/drosophila-body-renders/`: `m1c_female_{
 
 **Unit tests.** `make test`: 1039 fly checks (M2: 847). New: the proboscis tables against `body_spec.json`, every unit within its maxTorque, the sign of each class's action, MN7's sidedness, the classes that move no joint, and the all-on clamp. Generator: `cargo test` (7 tests: the clipped remesh, Froude similarity of the male, the proboscis chain's motors, ranges and touch sensors, the gustatory sites against the taste record, the male variant's meshes, the landmark fit, and the PROTO's touch, site and motor nodes).
 
+### M4 results (2026-12-14, laptop)
+
+Importer: `aarnn-connectome-import bio` (new modules `dataset.rs`, `fly_motor.rs`, `channels.rs`, `bio.rs`; `inspect` and `malecns-r1r6` subcommands). Configs `configs/connectome/drosophila_banc_bio.toml` and `drosophila_malecns_bio.toml`. Reports, tables and the regeneration commands are in `docs/research/drosophila-network-m4-2026-12-14/`. The networks are not in git (`network_*.json` is ignored); they sit in `~/.cache/aarnn-assets/networks/` on the laptop, with their SHA-256 in the reports (D41).
+
+**Layout (D34).** One hidden layer, so every connectome edge between two hidden cells has a slot (`w_hh_rec[0]`). Inputs are the sensory channels of the M3 contract (`w_in`), outputs are MNs (`w_out`), there is no direct sensory → MN slot, MNs have no outgoing slot and inputs take no synapses. Those edges are counted, not silently lost. Weight = synapse count × 0.05 × the sign of the presynaptic transmitter (D38); edges below 3 synapses are left out (D40).
+
+**The two networks.**
+
+| | BANC v888 (female, slot 06) | male CNS v1.0 (male, slot 09) |
+|---|---|---|
+| Sensory channels | 498 (all 502 non-eye channels minus the 4 male-only) | 502 |
+| Afferents dealt to them | 9,878 (9,420 with a kept synapse) | 6,810 (6,657) |
+| Channels with an afferent / driving the network | 496 / 495 | 478 / 475 |
+| Hidden cells | 12,004: 1,312 DN, 914 AN, 6,815 VNC, 2,963 central brain | 12,007: 1,316 DN, 1,014 AN, 6,669 VNC, 3,008 central brain |
+| Output MNs | 729: 391 leg, 64 wing, 49 neck, 57 proboscis/pharynx, 168 abdomen | 764: 387 leg, 61 wing, 43 neck, 59 proboscis/pharynx, 214 abdomen |
+| Kept synapses (H→H, S→H, H→MN) | 7.46 M, 0.94 M, 1.40 M | 19.1 M, 1.98 M, 2.55 M |
+| Kept edges (H→H, S→H, H→MN) | 603,429; 39,694; 77,354 | 1,080,464; 46,684; 102,475 |
+| Network file | 327 MB | 333 MB |
+
+Hidden cells: every DN, the named PER cells, then a premotor-first fill to 12,000 (D35). Excluded MNs (no joint in the body, D36): BANC haltere 27, antenna 10, thoracic-abdominal 18, crop 7, uterus 6, eye 4, salivary 2, unknown 2; male CNS haltere 16, antenna 8, crop 6, multiple segments 6, eye 4, salivary 2, and 9 brain MNs with no BANC match and no class name.
+
+**Checks.**
+
+| Check | BANC | male CNS |
+|---|---|---|
+| Devices with a label-matched, driving neuron | 122 of 124 (fail: the mid-leg tarsal taste-bristle tactile channels; BANC v888 annotates none) | 114 of 128 (fails listed below) |
+| MN premotor input kept, median (p10–p90) | 0.85 (0.62–0.93) | 0.89 (0.57–0.96) |
+| — legs / wing / neck / proboscis / abdomen | 0.88 / 0.85 / 0.88 / 0.82 / 0.74 | 0.79 / 0.93 / 0.91 / 0.85 / 0.94 |
+| Direct sensory → MN input dropped (no slot), median (max) | 1.3 % (17.8 %) | 0.6 % (27.4 %) |
+| DNs with a path to an MN | 1,310 of 1,312 (DNg08_b R, DNp59 L have none) | 1,314 of 1,316 (two untyped DNs) |
+| Hidden cells with a path to an MN | 11,997 of 12,004 | 12,004 of 12,007 |
+| Runner load, growth on | yes (21 s load, 5.44 GB peak, 2 newborns in 900 steps) | yes (25 s load, 5.48 GB peak, 3 newborns in 900 steps) |
+
+Male CNS device failures: front-leg TiTa chordotonal (no SNpp44/48/49/55 enter ProLN), right front-leg hair plates (SNpp45/52 enter VProN/DProN, not ProLN), every tarsal taste-bristle tactile channel (the contract gives no male type), the Ir52c/d GRNs (not identified), the terminalia bristles, the right JO-D and the palp ORN (ORN_VM7d enters MxLbN, not AN). Most are contract selectors for the male CNS; they go back to M3 (Surprises).
+
+**Pathways.**
+- PER (BANC): 75 of 78 labellar sugar GRNs, all 16 second-order cells, the 3 Fdg, the 6 premotor cells and both MN9 are in the network. Synapses kept from each stage to the later stages: GRN 89 %, second order 90 %, premotor 100 %. Fdg makes only 3 synapses onto the later stages in BANC v888, all below the threshold (Surprises). Shortest kept path GRN → MN9: 2 hops. Male CNS: 43 of 44, 16, 2, 6, 2; links 97 %, 95 %, —, 99.8 %.
+- Leg sugar (BANC): 291 of 293 tarsal sugar GRNs; 79 % of their output synapses go onto VNC cells (the 94 % of the evidence counts VNC partners among all partners in the VNC); 98 % of their synapses onto AN13B002 and the PER second-order cells are kept, and 60 % of AN13B002's onto the second-order cells (25 synapses). Male CNS: 205 of 205, 99.9 %, 86 %.
+- Food odour (BANC): 381 of 415 ORN/HRN afferents of the seven odour classes, 287 of 699 antennal-lobe PNs; 85 % of the ORN → PN synapses are kept. Male CNS: 273 of 320, 179 of 686 PNs, 63 %.
+
+**Size and the runner (D35).** Measured with `runner_step_bench` (features growth3d, morpho; 16 Rayon threads; laptop; scope MemoryMax 8 G):
+
+| Hidden cells | Peak RSS | Steady RSS | ms per step (mean) | Result |
+|---|---|---|---|---|
+| 8,175 (S 1,815) | 2.65 GB | — | 112 | ok |
+| 12,175 (S 1,815) | 5.36 GB | 5.0 GB | 234 | ok |
+| 15,996 (DN + AN + whole VNC; S 1,815 or 8,033) | > 8 GB | — | — | killed at load |
+| 12,004 BANC bio (S 498) | 5.44 GB | | 262 (p50 210) | ok, growth committed 2 newborns (4 spawns) in 900 steps; hidden 152 Hz, MN 0.29 Hz |
+| 12,007 male CNS bio (S 502) | 5.48 GB | | 256 (p50 201) | ok, growth committed 3 newborns (6 spawns) in 900 steps; hidden 139 Hz, MN 0.39 Hz |
+
+The dense runner holds about 34 bytes per hidden² entry (weights, presence counters and more), and a newborn copies the whole recurrent matrix and its counters, so a 16,000-cell VNC does not fit 8 GB and the whole CNS (about 145,000 proofread neurons) would need about 700 GB. The step costs about 1.3–1.6 ns per hidden² entry. Under the 20 Hz Bernoulli drive of the bench the hidden layer fires at about 140 Hz on average: the 0.05 scale was calibrated on the T1 leg extract and is not yet right for a 12,000-cell recurrent network (M5).
+
+**R1–R6 (male CNS).** The completion table (`malecns_r1r6/`, D43; reconstruction, not connectome) has 1,767 cartridges with a column (875 left, 892 right). Of the 10,602 R1–R6 terminals they should receive, 1,383 are traced and assigned (495 left, 888 right); 9,219 are reconstructed. Template from 1,364 traced terminals with at least 20 lamina synapses, median synapses per terminal: L1 40, L2 42, L3 10, T1 1, none onto L4, L5, C2, C3 or Lawf. It is not wired into these networks: the lamina is not in them (D37).
+
+**Proposed fleet slots for M7** (simulation_environment `ansible/vars/neuralmimicry-site.yml`; not applied). New network ids, so the current fly brains are archived, not overwritten:
+
+```yaml
+AARNN_SLOT_06:
+  network_id: drosophila_banc_bio_0
+  robot_profile: drosophila_melanogaster_female
+  sensor_regex: '^dros_s_(feco|co|hp|cs|brs|tbt|tpt|phm|grn|hal|wingb|teg|abdpp|jo|orn|hrn)_[a-z0-9_]+$'
+  actuator_regex: '^MN:'
+  expected_sensory: 498
+  expected_outputs: 729
+  sensory_encoder: drosophila_senses_v1
+  motor_decoder: drosophila_mn_muscles_v1
+  channel_labels: <staged copy of banc/channel_labels.json>   # = the network's connectome_labels
+  inference_interval_ms: 250
+AARNN_SLOT_09:
+  network_id: drosophila_malecns_bio_0
+  robot_profile: drosophila_melanogaster_male
+  sensor_regex: '^dros_s_(feco|co|hp|cs|brs|tbt|tpt|phm|grn|hal|wingb|teg|abdpp|jo|orn|hrn)_[a-z0-9_]+$'
+  actuator_regex: '^MN:'
+  expected_sensory: 502
+  expected_outputs: 764
+  sensory_encoder: drosophila_senses_v1
+  motor_decoder: drosophila_mn_muscles_v1
+  channel_labels: <staged copy of malecns/channel_labels.json>
+  inference_interval_ms: 250
+```
+
+- The sensor regex takes every M3 organ except `eye`; it never matches a legacy `dros_s_<two digits>_` label. The network's sensory nodes are exactly the contract labels; the female network has no node for the 4 male-only channels.
+- Output labels are `MN:<type>[:<class>]:<L|R|C|U>:<body id>`. The decoder resolves each through `mn_outputs.csv` (label → muscle, DOFs, model units, class), not through the label text: the male CNS ids are short, and leg MNs carry no class token (D42).
+- `inference_interval_ms` stays 250 until M6 measures the runner on a soak host: the laptop steps these networks in 256–262 ms on average (p50 201–210 ms).
+- simulation_environment follow-ups: `drosophila_mn_muscles_v1` (load `mn_outputs.csv`; new muscles beyond `kLegMuscleMap`: femur reductor, tarsus depressor/levator, long tendon, the accessory flexors), the abdominal and neck direction tables, and the robot profiles of the two bodies.
+
 ## Validation and acceptance
 
 - **Biomimicry audit.** A script lists every output and its muscle, joint and direction, and every input and its sense organ. It fails if any output has no muscle, any device or sense organ has no neuron, any body motion has a non-neural source, or feeding or ingestion happens without MN activity.
@@ -624,7 +720,7 @@ New names (`DrosophilaMelanogaster`, `network_drosophila_*_bio.json`) sit beside
 - **Wing-beat approximation (D2).** The neurons control amplitude, frequency, deviation and pitch, as real MNs do. The 200 Hz cycle itself is averaged.
 - **Haltere loop rate (M5b).** The network sees the body once per 32 ms agent step, about 11 real-fly ms after the √8 stretch. The haltere-to-steering reflex in a fly takes 3–5 ms, so free-flight stability may be out of reach at the current cadence. A cadence change needs the owner's approval; it is not made in this plan.
 - **Male CNS connectome (D4).**
-  - R1–R6 photoreceptors are largely missing (about 893 right and 501 left, against roughly 6 per column with L1–L5 at about 880–900 per side). M4 completes them by type from the column structure and documents them as reconstruction, not connectome.
+  - R1–R6 photoreceptors are largely missing (about 893 right and 501 left, against roughly 6 per column with L1–L5 at about 880–900 per side). M4 completes them by type from the column structure and documents them as reconstruction, not connectome. M4 wrote the completion table (D43); it is wired with the optic lobe, which needs the sparse backend (D37).
   - Only 40 % of connections have both partners proofread.
   - 15 % of VNC sensory and efferent neurons are unmatched to MANC.
   - BANC cross-references point to male CNS v0.9, not v1.0.
@@ -662,6 +758,13 @@ New names (`DrosophilaMelanogaster`, `network_drosophila_*_bio.json`) sit beside
 - 2026-12-14 (M1c): The silent body now rests on its rostrum. In torque mode with no tone, the M1c body sags nose-down onto the rostrum (in contact on 84 % of steps), then the head, rolls 16° and passes 30° tilt at 34.3 s; the M2 body, whose proboscis was visual only, sags to 26° and stays. With tone (the PD test) both sexes stand level.
 - 2026-12-14 (M1c): Fitting Houle et al.'s mean female wing landmarks onto the NeuroMechFly outline needs a linear scale of 1.168: the NeuroMechFly wing is about 17 % longer than Houle's mean female wing, though 12 % smaller in area than Fry et al.'s (M2). The venation follows Houle's pattern, not Houle's size.
 - 2026-12-14 (M1c): flybody's retraction stops sit close to the rest pose (rostrum 0.05 rad, haustellum 0.15 rad), so the retractor MNs drive their joints onto the stops. McKellar et al. 2020 report MN2V retracting the rostrum 5° from rest, more than the range allows. D33 lowers both stops by 0.10 rad.
+- 2026-12-14 (M4): The dense runner holds about 34 bytes per hidden² entry, not the 12 of the weights and presence counters alone, and every newborn reallocates the whole recurrent matrix and its counters. A single-layer network of DN + AN + the whole VNC (16,000 cells) is killed at 8 GB during load; 12,000 cells peak at about 5.5 GB with growth. This, not the connectome, sets the network size (D35).
+- 2026-12-14 (M4): Under the bench's 20 Hz Bernoulli drive the 12,000-cell networks fire at about 140 Hz per hidden cell and 0.3–1 Hz per MN. The 0.05 weight scale came from the T1 leg extract (1,632 premotor cells); a recurrent network seven times larger needs its own calibration (M5).
+- 2026-12-14 (M4): Synapses onto afferent terminals, presynaptic inhibition among them, are common in the fly: 250,925 synapses onto the selected afferents in BANC and 537,803 in the male CNS. The runner has no slot for them (inputs take no synapses), so the networks lose afferent gating (D34).
+- 2026-12-14 (M4): In BANC v888 Fdg (CB0038) makes only 3 synapses onto Roundup, Rounddown and Roundtree, all in edges below the threshold; the PER chain of the evidence record is therefore not a chain of strong direct links in this release. Sugar GRNs still reach MN9 in 2 hops over kept edges.
+- 2026-12-14 (M4): The male CNS selectors of the M3 contract miss some afferents: the maxillary-palp ORNs (ORN_VM7d) enter through MxLbN, not AN; the front-leg hair plates (SNpp45/52) enter through VProN and DProN, not ProLN; no TiTa chordotonal type enters ProLN; the tarsal taste-bristle tactile channels name no male type. BANC v888 annotates no middle-leg taste-bristle tactile neuron. Reported to M3.
+- 2026-12-14 (M4): The greedy coupling fill, seeded with every DN, spends half its budget on central-brain cells presynaptic to DNs (brain → DN synapses are many), which halves the abdomen's and wing's premotor retention. Taking premotor cells first (synapses onto MNs only) fixes it (D35).
+- 2026-12-14 (M4): The male CNS has 3,377 R1–R6 bodies, of which only 1,394 are traced (893 right, 501 left), against 1,776 L1 cartridges. Only 1,383 of the 10,602 R1–R6 terminals that the 1,767 cartridges should receive are traced (13 %; 495 left, 888 right); the untraced fragments have no lamina synapse in the significant-only weights (D43).
 
 ## Decision Log
 
@@ -703,6 +806,16 @@ New names (`DrosophilaMelanogaster`, `network_drosophila_*_bio.json`) sit beside
 - **D31 (2026-12-14, M1c):** visual gaps of M1b. Venation: the Houle et al. 2017 landmark means (Dryad, CC0) fitted onto the NeuroMechFly outline by a similarity transform that puts the five vein tips on the margin; the veins are smooth curves through the landmarks; L6 and the fringe stay procedural. Ocelli: three lenses of radius 0.02 mm on a dark ocellar triangle draped on the vertex (lens positions and the 0.035 mm margin are estimates). Antennae: the funiculus is the remeshed NeuroMechFly scan instead of a fitted ellipsoid. The wing base is unchanged (M1c results).
 - **D32 (2026-12-14, M1c):** labellum contact sensors are bumper TouchSensors: each lobe reads 1 while its collider touches another solid, else 0. Webots measures the "force" and "force-3d" types only on the fixed joint between a TouchSensor and its parent solid, so a TouchSensor that is a joint endPoint (a lobe) never reports a force. A graded force would need a separate sensor body fixed to each lobe (6 more ODE rows each, and its own weight to subtract); M3 adds it only if the labellar mechanosensory neurons need force.
 - **D33 (2026-12-14, coordinator under the owner's rule to take the option closest to biomimicry):** the rostrum and haustellum retraction stops move 0.10 rad below flybody's (rostrum −0.15, haustellum −0.25 rad from rest), so the range holds McKellar et al. 2020's MN2V retraction of 5° (0.087 rad) from rest. The extension limits, the muscle drive (set by the extension excursion, D27) and the rest pose are unchanged. A single rostrum retractor or MN3 still reaches the new stop; MN1's haustellum flexion settles at its spring balance (M1c results).
+- **D34 (2026-12-14, M4):** network layout. One hidden layer (the designed-circuit layout of `scripts/aarnn_circuit.py`), so every connectome edge between two selected central cells has a slot in `w_hh_rec[0]`. A layered layout keeps only edges between adjacent layers, and the connectome is not layered. Sensory channels feed `w_in`, MNs are the output layer (`w_out`). The runner has no slot for sensory → MN synapses, for synapses onto afferents (presynaptic inhibition) or for MN central outputs; the import counts each in the report (Surprises).
+- **D35 (2026-12-14, M4):** size and selection. Under the rule "closest to biomimicry that the fleet can execute": 12,000 hidden cells, the dense runner's limit with growth on in an 8 GB worker (the current fly worker holds 7.8 GB). Measured: about 34 bytes per hidden² entry, plus a copy of the recurrent matrix and its counters at every birth, about 1.3–1.6 ns per hidden² entry per step (M4 results). DN + AN + the whole VNC (16,000) is killed at 8 GB; the whole CNS needs the sparse backend, which today runs only in the explorer with a non-AARNN neuron (open decision D-SW-003), so it is not proposed for M7. Selection: every DN (the brain's whole motor output; the check needs them), the named PER cells, then three coupling tiers: 6,000 premotor cells (the most synapses onto the output MNs; VNC, ascending and SEZ cells), 2,000 VNC and ascending cells coupled to the selection (afferent and DN targets), 2,669 central-brain cells coupled to it (DN inputs, antennal-lobe, AMMC and SEZ relays). A sweep of the split at 12,000 (BANC, MN premotor median): VNC-only fill 0.80 but proboscis 0.12 and no PN; VNC 9,000 + brain 1,669 0.76; premotor-first 3,000/6,000/1,669 0.79, 5,000/4,000/1,669 0.83, 7,000/2,000/1,669 0.86, 6,000/2,000/2,669 0.85 with the best PER, PN and proboscis retention: chosen. The whole VNC core (16,000) gave 0.86. Sources: M4 results; `runner_step_bench`.
+- **D36 (2026-12-14, M4):** output MNs are those of effectors the body has: legs, wings, neck, proboscis and pharynx (the pump), abdomen. Haltere (BANC 27, male 16), antenna, eye, crop, uterus, salivary and thoracic-abdominal MNs have no joint in the body and are listed in the report. Every MN keeps its muscle, action, body DOFs and model units in `mn_outputs.csv` (contract `drosophila_mn_muscles_v1`). Unresolved: abdominal MNs (dorsal vs ventral muscle not annotated) and neck MNs (per-muscle head action, Strausfeld et al. 1987, still to be tabled) drive `abdomen_pitch` and the neck DOFs without a direction; 4 BANC wing MNs have no flight class. Owner decisions (report): a haltere joint for the haltere MNs, and the neck/abdomen direction tables.
+- **D37 (2026-12-14, M4):** the eye channels (4,326 of the 4,828) are left out of both networks. Their targets are the lamina and medulla: 72,947 optic-lobe intrinsic and 7,316 visual projection cells in BANC, which do not fit the dense runner (D35). An eye channel without its targets would drive nothing. Vision needs the sparse backend with AARNN dynamics (D-SW-003). The male CNS R1–R6 completion (D43) is ready for that import.
+- **D38 (2026-12-14, M4):** signs. Acetylcholine +1; GABA, glutamate, glycine and histamine −1 (the explorer convention of the T1 extract). Dopamine, serotonin, octopamine and tyramine cells are typed `Neuromodulatory:<transmitter>`, so the runner's neuromodulation (`classify_modulatory_cell`) releases their modulator (the 25 November rule); their wired synapses are kept at +1, provisional, for the owner. Unknown +1. Transmitter: BANC verified, else predicted; male CNS ground truth, else the type consensus, else the prediction.
+- **D39 (2026-12-14, M4):** sensory inputs follow the M3 contract. One sensory node per channel. Channel groups with the same selector share one pool of afferents; the pool's proofread neurons, sorted by body id, are dealt round-robin to its channels, so each afferent feeds exactly one channel and the node's outgoing synapses are the sum of its afferents'. A pool with fewer afferents than channels lets channels share an afferent, each with an equal share of its synapses (34 male CNS channels; none in BANC). The contract's `NA` matches an unannotated field (the pharyngeal sugar and bitter GRNs). This deals afferents to range-fractionated channels without knowing each afferent's tuning (BANC does not annotate it): an assignment, not connectome, recorded per channel in `sensory_inputs.csv`.
+- **D40 (2026-12-14, M4):** edges of at least 3 synapses. Edges of 1–2 synapses are mostly detection noise and carry 1.9 M of the synapses between selected BANC cells; the threshold 5 of the T1 extract lowers the BANC MN premotor median from 0.76 to 0.70 and loses 6 DN paths (same fill). Weight scale 0.05 per synapse (explorer calibration of the T1 extract), `RS` cells, no morphology for now (the point-only reconstruction stops at 50,000 connections; the dense loop costs the same).
+- **D41 (2026-12-14, M4):** storage. The network files follow the repository convention (`network_*.json` is git-ignored). Committed: the importer, the configs, the reports with the files' SHA-256, the tables and the label files; the networks regenerate in under a minute. Where M7 stages them for the fleet is an owner call (report).
+- **D42 (2026-12-14, M4):** male CNS brain MNs take the effector, muscle and BANC type of their BANC match (BANC `malecns_cell_type`, which points at male CNS v0.9 names); without a match a proboscis class name (MN1–MN13, MNx, CEM) gives the proboscis and a cervical-nerve name (CvN) the neck. Male leg MNs carry short body ids, so the controller cannot resolve them by the BANC root-id rule: the M7 controller resolves every output through `mn_outputs.csv` (simulation_environment follow-up).
+- **D43 (2026-12-14, M4):** male CNS R1–R6 completion by lamina cartridge, documented as reconstruction, not connectome: six R1–R6 terminals per cartridge (one L1 per column); traced terminals go to the cartridge of their strongest L1/L2/L3 partner; each missing terminal gets the median synapses of the traced terminals onto each lamina type; untraced fragments in a cartridge are replaced, not added to. Result: 1,767 cartridges, 1,383 traced terminals assigned, 9,219 reconstructed; template L1 40, L2 42, L3 10, T1 1 synapses per terminal (`malecns_r1r6/`). The fragments carry no lamina synapse in the significant-only weights. To be wired with the optic lobe (D37); the M3 eye channels then map ommatidia onto cartridges (neural superposition), a further reconstruction step.
 
 ## Outcomes & Retrospective
 
@@ -710,3 +823,4 @@ New names (`DrosophilaMelanogaster`, `network_drosophila_*_bio.json`) sit beside
 - **M1b (2026-12-14, laptop):** appearance pass from the coordinator's review: glassy wings with dark veins folded over the abdomen, a female abdomen pattern, a duller palette, named bristles at the right thickness, three lens ocelli, and a head close-up without flaps or seam, with segmented antennae and a folded proboscis. The physics is unchanged (same report and physics nodes; same stance in the hold run). Still open: traced venation, an ocellar triangle, scanned antennal shapes, the wing base passing into the thorax side, the male variant, and the owner's review of the new renders.
 - **M2 (2026-12-14, laptop):** the 21 current MNs drive Hill-type muscles with musculoskeletal-model forces and moment arms (16 leg MNs) or the flight muscle classes (5 wing MNs); every other joint is passive, and there is no controller tone, hash, twitch or activity lift for the new body. In the tethered probe every leg MN moves its own joint in the documented direction (off-target motion only as passive coupling ≤ 2.4 %); the sternal anterior rotators are ambiguous (mostly ThC yaw, coxa tip medial). The flight model lifts 0.92 body weights at hover kinematics with correct steering signs. Two Webots behaviours found on the way changed the body: springs pull to position 0 (joint zero is now neutral, D17) and Hinge2 axis-2 stops act with the wrong sign (hinge pairs, D18, about 1.6× the physics cost). 847 unit checks pass. Open: the cost decision (D18), the soak-host measurement (M6), the ambiguous MN directions, the power and the remaining steering MNs (M4), and a free-flight run (M5b).
 - **M1c (2026-12-14, laptop):** the body has a jointed proboscis (rostrum, haustellum, labellum and two lobes; 6 motors), driven by the proboscis MN classes with McKellar's joint actions, and labellar contact sensors. In the tethered probe every proboscis MN alone moves its own joints in the documented direction (off-target ≤ 0.002 rad); the lobes report contact on a surface under the head and never without one. 53 named gustatory sites (52 in the male) sit on the labellum, pharynx, legs, wing margins and ovipositor, with counts and sources in `body_spec.json`. A Froude-similar male body (0.88 ×, dark A5–A6, rounded tip, terminalia, sex combs, male venation) is the second PROTO. Traced venation, the ocellar triangle and the scanned funiculus close three M1b gaps; the wing base stays open. The proboscis costs 36 ODE rows and about 1.2× in silent torque mode; both sexes stand level in the PD test. Open: the male controller tables and body selection (M4), the wing base (M5b), labellum force sensing (M3 if needed), the soak-host cost (M6) and the owner's review of the renders. Decided afterwards (coordinator, under the owner's rule to take the option closest to biomimicry): floor reach needs no anatomy change (the arena gets raised food drops; lowering the body or pitching the head is learned), the male tables come in M4, the wing base waits for M5b, the scanned funiculus stays, and the retraction stops move 0.10 rad down (D33).
+- **M4 (2026-12-14, laptop):** two whole-body fly networks from the connectome, generated reproducibly by `aarnn-connectome-import bio`: BANC v888 (498 sensory channels, 12,004 hidden cells, 729 MNs) and male CNS v1.0 (502, 12,007, 764). Outputs are MNs mapped to their muscles, inputs are the M3 sensory channels driven by their real afferents, and every DN acts through VNC cells (direct DN → MN synapses are real and kept). MN premotor input kept: median 0.85 (BANC) and 0.89 (male CNS); 1,310 of 1,312 and 1,314 of 1,316 DNs reach an MN; the PER, leg-sugar and odour pathways are in the network. Both load in the runner with growth on and commit newborns; the laptop steps them in about 190–260 ms with 5.5 GB peak. The size is set by the dense runner (D35): the whole VNC does not fit 8 GB, the whole CNS and vision need the sparse backend with AARNN dynamics (D37, D-SW-003). Open: the slot change and the MN decoder (M7), the neck and abdominal direction tables, the M3 male-CNS selector fixes, the weight-scale calibration (M5) and the soak-host step time (M6).
