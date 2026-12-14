@@ -19,7 +19,12 @@ doi:10.1038/s41586-026-10735-w; data doi:10.7910/DVN/7WTH1N) and the male CNS
 v1.0 (Berg et al. 2026, Cell 189(18):5504–5526, doi:10.1016/j.cell.2026.08.015),
 both CC BY 4.0. Derived tables, research use. The sensory channels are the M3
 contract `drosophila_senses_v1`
-(`docs/research/drosophila-io-map-2026-12-14/sensory_channels.csv`).
+(`docs/research/drosophila-io-map-2026-12-14/sensory_channels.csv`, 322 rows,
+as of commit 31144050 on `feat/fly-m3-senses`, SHA-256
+`01ac43165fdcd039f50de691821f277f972020f33cfc643bcce4c32b8b1d53a2`). M3's table
+is authoritative: if it changes, rerun the two `bio` commands below. The rows
+whose connectome class is shared, weak or missing are listed in the ExecPlan
+Surprises (M4).
 
 ## Files
 
