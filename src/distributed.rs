@@ -852,6 +852,25 @@ struct ActivePayloadFetches {
     networks: HashMap<String, (usize, Option<std::time::Instant>)>,
 }
 
+/// D7: one payload stream a node opened for a network: when, for which
+/// load, and when the orchestrator sent it the whole payload.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PayloadFetchAttempt {
+    started: std::time::Instant,
+    load_fingerprint: u64,
+    delivered: Option<std::time::Instant>,
+}
+
+/// D7: how many of a (node, network)'s latest payload streams the gate
+/// remembers. A restore window reads them every placement pass and keeps
+/// what it learns (`PrimaryRestoreWindow::restore_failed`), so a few are
+/// enough.
+const PAYLOAD_FETCH_ATTEMPTS_KEPT: usize = 8;
+
+type PayloadFetchAttempts = Arc<
+    std::sync::Mutex<HashMap<(String, String), std::collections::VecDeque<PayloadFetchAttempt>>>,
+>;
+
 /// Bounds how many load payloads are streamed at once (F): owners take a
 /// serving slot before any warm copy, and the open streams show which
 /// nodes are busy taking a payload (G: alive even if heartbeats lag).
@@ -860,6 +879,8 @@ struct LoadPayloadGate {
     permits: Arc<tokio::sync::Semaphore>,
     owners_waiting: Arc<std::sync::atomic::AtomicUsize>,
     active: Arc<std::sync::Mutex<HashMap<String, ActivePayloadFetches>>>,
+    /// D7: the latest streams of each (node, network), open or ended.
+    attempts: PayloadFetchAttempts,
 }
 
 /// Counts an owner waiting for a serving slot while it exists.
@@ -874,11 +895,32 @@ impl Drop for OwnerWaiting {
 /// One open payload stream of a node (see [`LoadPayloadGate::track`]).
 struct PayloadFetchGuard {
     active: Arc<std::sync::Mutex<HashMap<String, ActivePayloadFetches>>>,
+    attempts: PayloadFetchAttempts,
     node_id: String,
     network_id: String,
+    started: std::time::Instant,
 }
 
 impl PayloadFetchGuard {
+    /// D7: the whole payload went out (its final frame was sent).
+    fn delivered(&self) {
+        let mut attempts = self
+            .attempts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(attempt) = attempts
+            .get_mut(&(self.node_id.clone(), self.network_id.clone()))
+            .and_then(|attempts| {
+                attempts
+                    .iter_mut()
+                    .rev()
+                    .find(|attempt| attempt.started == self.started)
+            })
+        {
+            attempt.delivered = Some(monotonic_now());
+        }
+    }
+
     /// The worker took a data frame.
     fn progressed(&self) {
         let mut active = self
@@ -922,6 +964,7 @@ impl LoadPayloadGate {
             permits: Arc::new(tokio::sync::Semaphore::new(permits.max(1))),
             owners_waiting: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             active: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            attempts: Arc::new(std::sync::Mutex::new(HashMap::new())),
         }
     }
 
@@ -959,8 +1002,27 @@ impl LoadPayloadGate {
     }
 
     /// Registers an open payload stream of `network_id` to `node_id` until
-    /// the guard drops.
-    fn track(&self, node_id: &str, network_id: &str) -> PayloadFetchGuard {
+    /// the guard drops, and remembers it as an attempt at the load
+    /// `load_fingerprint`.
+    fn track(&self, node_id: &str, network_id: &str, load_fingerprint: u64) -> PayloadFetchGuard {
+        let started = monotonic_now();
+        {
+            let mut attempts = self
+                .attempts
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let attempts = attempts
+                .entry((node_id.to_owned(), network_id.to_owned()))
+                .or_default();
+            attempts.push_back(PayloadFetchAttempt {
+                started,
+                load_fingerprint,
+                delivered: None,
+            });
+            while attempts.len() > PAYLOAD_FETCH_ATTEMPTS_KEPT {
+                attempts.pop_front();
+            }
+        }
         let mut active = self
             .active
             .lock()
@@ -980,9 +1042,21 @@ impl LoadPayloadGate {
             .0 += 1;
         PayloadFetchGuard {
             active: self.active.clone(),
+            attempts: self.attempts.clone(),
             node_id: node_id.to_owned(),
             network_id: network_id.to_owned(),
+            started,
         }
+    }
+
+    /// D7: the latest payload streams of each (node, network), oldest first.
+    fn fetch_attempts(&self) -> HashMap<(String, String), Vec<PayloadFetchAttempt>> {
+        self.attempts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .map(|(key, attempts)| (key.clone(), attempts.iter().copied().collect()))
+            .collect()
     }
 
     /// D7: per (node, network) with an open payload stream, when one of its
@@ -1051,7 +1125,9 @@ impl DistributedNode {
             .as_ref()
             .map_or(command.config_json.len() as u64, |file| file.bytes);
         let owner = load_owns_layers(&command);
-        let fetch = self.load_payload_gate.track(&node_id, &network_id);
+        let fetch = self
+            .load_payload_gate
+            .track(&node_id, &network_id, fingerprint);
         let still_pending = || match self.state.try_read() {
             Ok(state) => state.load_pending(&node_id, &network_id, fingerprint),
             // Busy: assume so; the next frame asks again.
@@ -1177,7 +1253,8 @@ impl DistributedNode {
                 network_id,
                 node_id
             ),
-            StreamEnd::Complete | StreamEnd::SourceEnded { .. } => {}
+            StreamEnd::Complete => fetch.delivered(),
+            StreamEnd::SourceEnded { .. } => {}
         }
     }
 }
@@ -5403,24 +5480,58 @@ fn primary_still_loading(
 /// restore takes the same relay the other way and the worker then parses the
 /// JSON; a third of the measured rate leaves room for that parse and for the
 /// other streams sharing the link and the serving slots.
+///
+/// Those backups were pretty-printed JSON. Current packages write compact
+/// JSON, 2.6-3.8 times fewer bytes for the same network, while parsing it and
+/// building the runner cost much the same per neuron and synapse: this rate
+/// sizes the transfer, not the import. Measured 13 Dec 2026 from the
+/// aarnn-node restart to the node reporting the network: shared brain L0,
+/// 3.35 GB pretty, fetched 94 s after the start and reported at about 533 s
+/// of a 538 s window; shared L1/L2, 2.68 GB pretty, fetched in 30 s and
+/// reported at about 307 s; banc, 0.62 GB pretty, parsed for about 40 s after
+/// its fetch. Their compact backups (about 1.2 GB, 1.03 GB and 0.16 GB) give
+/// windows of about 270 s, 249 s and 140 s, shorter than those imports. So a
+/// primary that has taken its whole restore keeps its layers while it imports
+/// it (`primary_restore_in_place`), up to `primary_restore_import_cap`.
 const PRIMARY_RESTORE_BYTES_PER_SEC: u64 = 8_000_000;
 /// D7: the fixed part of a restore window: the worker's start and rejoin,
 /// the heartbeat that takes the command, a serving slot, building the runner
 /// after the parse. With the rate above: 2.93 GB gets 487 s (about 8 min),
 /// 1.85 GB 352 s, 1.4 GB 295 s (about 5 min). It is also how long after the
-/// last data frame of an active fetch the window stays open.
+/// last data frame of an active fetch the window stays open, and how recent
+/// an importing primary's last heartbeat must be.
 const PRIMARY_RESTORE_IMPORT_ALLOWANCE: Duration = Duration::from_secs(120);
 /// D7: an active fetch of the restore keeps the window open up to this many
 /// times its length, so a stuck fetch cannot hold the layers forever.
 const PRIMARY_RESTORE_FETCH_CAP: u32 = 2;
 /// D7: optional operator floor on a restore window, in seconds.
 const PRIMARY_RESTORE_GRACE_ENV: &str = "NM_PRIMARY_RESTORE_GRACE_SECS";
+/// D7: an import holds the layers for up to this many times its window...
+const PRIMARY_RESTORE_IMPORT_CAP_FACTOR: u32 = 3;
+/// D7: ...or this long, whichever is longer. The slowest restore measured
+/// (13 Dec 2026, shared brain L0 from 3.35 GB of pretty JSON) reported about
+/// 533 s after its node restarted, about 440 s of that after its fetch.
+/// Thirty minutes is more than three times that, for a host short of CPU or
+/// memory, and the factor keeps the cap growing with networks larger than any
+/// measured. The cap only ends an import that neither reports, fails nor
+/// stops heartbeating (a wedged one): a failed restore is judged by its
+/// window.
+const PRIMARY_RESTORE_IMPORT_CAP_MIN: Duration = Duration::from_secs(30 * 60);
+/// D7: optional operator import cap, in seconds; 0 turns the import hold off.
+const PRIMARY_RESTORE_IMPORT_CAP_ENV: &str = "NM_PRIMARY_RESTORE_IMPORT_CAP_SECS";
 
 fn primary_restore_grace_floor() -> Duration {
     std::env::var(PRIMARY_RESTORE_GRACE_ENV)
         .ok()
         .and_then(|value| value.trim().parse::<u64>().ok())
         .map_or(Duration::ZERO, Duration::from_secs)
+}
+
+fn primary_restore_import_cap_override() -> Option<Duration> {
+    std::env::var(PRIMARY_RESTORE_IMPORT_CAP_ENV)
+        .ok()
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .map(Duration::from_secs)
 }
 
 /// D7: how long a restarted primary keeps its layers for a restore of
@@ -5435,6 +5546,19 @@ fn primary_restore_window(restore_bytes: u64, load_grace: Duration, floor: Durat
         .max(floor)
 }
 
+/// D7: the longest a primary that has taken its whole restore keeps its
+/// layers while it imports it: `PRIMARY_RESTORE_IMPORT_CAP_FACTOR` times its
+/// window `length` and at least `PRIMARY_RESTORE_IMPORT_CAP_MIN`, or the
+/// operator's `cap`; never shorter than the window.
+fn primary_restore_import_cap(length: Duration, cap: Option<Duration>) -> Duration {
+    cap.unwrap_or_else(|| {
+        length
+            .saturating_mul(PRIMARY_RESTORE_IMPORT_CAP_FACTOR)
+            .max(PRIMARY_RESTORE_IMPORT_CAP_MIN)
+    })
+    .max(length)
+}
+
 /// D7: the in-place restore of a connected primary that stopped reporting its
 /// network (its worker restarted): which node, when its first unanswered
 /// restore was issued, how large a restore it was issued and when it last
@@ -5447,6 +5571,16 @@ struct PrimaryRestoreWindow {
     restore_bytes: u64,
     /// The last data frame of the network's payload it took in this window.
     fetch_progress: Option<std::time::Instant>,
+    /// Its last heartbeat in this window. A `join` does not count: it
+    /// refreshes `last_heartbeat` too, and a worker that crashes as it starts
+    /// joins again and again without heartbeating.
+    heartbeat: Option<std::time::Instant>,
+    /// An attempt at the restore failed in this window
+    /// (`RestoreProgress::Failed`). Never cleared: from then on the window
+    /// is judged by its length alone.
+    restore_failed: bool,
+    /// Holding the layers past the window for the import has been logged.
+    import_logged: bool,
     /// The expiry has been logged as an `[alert]`.
     expired_alerted: bool,
 }
@@ -5459,6 +5593,56 @@ struct PrimaryRestoreClock {
     load_grace: Duration,
     /// `NM_PRIMARY_RESTORE_GRACE_SECS` (zero when unset).
     floor: Duration,
+    /// `NM_PRIMARY_RESTORE_IMPORT_CAP_SECS` (`None` when unset).
+    import_cap: Option<Duration>,
+}
+
+/// D7: what a placement pass sees of a restarted primary's restore.
+#[derive(Clone, Copy, Debug)]
+struct PrimaryRestoreSeen<'a> {
+    /// When an open stream of the network's payload to it last took a data
+    /// frame.
+    fetch_progress: Option<std::time::Instant>,
+    /// Its latest streams of the network's payload, oldest first
+    /// (`LoadPayloadGate::fetch_attempts`).
+    attempts: &'a [PayloadFetchAttempt],
+    /// A load of the network is still queued for it: the orchestrator keeps
+    /// a load until the worker reports it applied.
+    queued: bool,
+}
+
+/// D7: where a restore stands, from the payload streams of its window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RestoreProgress {
+    /// No stream has taken the whole payload yet.
+    NotDelivered,
+    /// The latest stream took the whole payload: the worker is importing it.
+    Delivered,
+    /// The worker fetched again after taking the whole payload (its import
+    /// ended without a report: it failed, or the worker restarted and lost
+    /// it), or fetched the same load twice (a fetch failed, or the worker
+    /// restarted). A fetch of a changed load after an unfinished one is the
+    /// orchestrator superseding it, not a failure.
+    Failed,
+}
+
+fn restore_progress<'a>(
+    attempts: impl IntoIterator<Item = &'a PayloadFetchAttempt>,
+) -> RestoreProgress {
+    let mut fetched = Vec::new();
+    let mut delivered = false;
+    for attempt in attempts {
+        if delivered || fetched.contains(&attempt.load_fingerprint) {
+            return RestoreProgress::Failed;
+        }
+        fetched.push(attempt.load_fingerprint);
+        delivered = attempt.delivered.is_some();
+    }
+    if delivered {
+        RestoreProgress::Delivered
+    } else {
+        RestoreProgress::NotDelivered
+    }
 }
 
 /// D7: whether a restarted primary keeps its layers to be restored in place.
@@ -5468,17 +5652,29 @@ struct PrimaryRestoreClock {
 /// follows its first heartbeat) and lasts `primary_restore_window` of the
 /// restore it was issued. While it is fetching that restore (a data frame within
 /// `PRIMARY_RESTORE_IMPORT_ALLOWANCE`), it stays open up to
-/// `PRIMARY_RESTORE_FETCH_CAP` times that length. Only a report of the network
-/// (or another primary) closes it: a rejoin does not re-arm it, so a primary
-/// whose restore keeps failing (memory refusal, OOM, an unreadable backup, a
-/// crash and fast restart) is judged stale when it ends and its layers move.
+/// `PRIMARY_RESTORE_FETCH_CAP` times that length. Once it has taken the whole
+/// restore, it stays open while it imports it, however short the window its
+/// bytes give (compact JSON is a third of the bytes of pretty JSON for the
+/// same import), up to `primary_restore_import_cap`: while the restore is
+/// still queued for it, it heartbeats within the allowance and no attempt in
+/// the window has failed. Only a report of the network (or another primary)
+/// closes it: a rejoin does not re-arm it, so a primary whose restore keeps
+/// failing (memory refusal, OOM, an unreadable backup, a crash and fast
+/// restart) is judged stale when it ends and its layers move.
+///
+/// Load commands return no result, but a failure shows: the orchestrator
+/// redelivers a queued load with every heartbeat, so a worker whose import
+/// failed, or that restarted and lost it, fetches it again; a worker that
+/// died stops heartbeating. A `join` alone does not end the import: joins
+/// carry no process identity, and a live worker joins again after one failed
+/// or timed-out heartbeat, keeping its import.
 fn primary_restore_in_place(
     windows: &mut HashMap<String, PrimaryRestoreWindow>,
     network_id: &str,
     primary: Option<&str>,
     running_nodes: &[String],
     restorable: bool,
-    fetch_progress: Option<std::time::Instant>,
+    seen: PrimaryRestoreSeen<'_>,
     clock: PrimaryRestoreClock,
 ) -> bool {
     let primary = match primary {
@@ -5497,37 +5693,81 @@ fn primary_restore_in_place(
         since: now,
         restore_bytes: 0,
         fetch_progress: None,
+        heartbeat: None,
+        restore_failed: false,
+        import_logged: false,
         expired_alerted: false,
     };
     let window = windows.entry(network_id.to_owned()).or_insert_with(opened);
     if window.node_id != primary {
         *window = opened();
     }
-    if let Some(progress) = fetch_progress.filter(|progress| *progress >= window.since) {
+    if let Some(progress) = seen
+        .fetch_progress
+        .filter(|progress| *progress >= window.since)
+    {
         window.fetch_progress = window.fetch_progress.max(Some(progress));
     }
+    let since = window.since;
+    let progress = restore_progress(
+        seen.attempts
+            .iter()
+            .filter(|attempt| attempt.started >= since),
+    );
+    window.restore_failed |= progress == RestoreProgress::Failed;
     let length = primary_restore_window(window.restore_bytes, clock.load_grace, clock.floor);
     let cap = length.saturating_mul(PRIMARY_RESTORE_FETCH_CAP);
+    let import_cap = primary_restore_import_cap(length, clock.import_cap);
     let elapsed = now.saturating_duration_since(window.since);
-    let fetching = window.fetch_progress.is_some_and(|progress| {
-        now.saturating_duration_since(progress) < PRIMARY_RESTORE_IMPORT_ALLOWANCE
-    });
-    let in_place = elapsed < length || (fetching && elapsed < cap);
+    let recent = |at: Option<std::time::Instant>| {
+        at.is_some_and(|at| now.saturating_duration_since(at) < PRIMARY_RESTORE_IMPORT_ALLOWANCE)
+    };
+    let fetching = recent(window.fetch_progress);
+    let delivered = progress == RestoreProgress::Delivered && !window.restore_failed;
+    let alive = recent(window.heartbeat);
+    let importing = delivered && seen.queued && alive;
+    let in_window = elapsed < length || (fetching && elapsed < cap);
+    let in_place = in_window || (importing && elapsed < import_cap);
+    if in_place && !in_window && !window.import_logged {
+        window.import_logged = true;
+        nm_err!(
+            "[warn] Network {}: primary {} is still importing its in-place restore of {} bytes {} s after it was issued (window {} s); it keeps its layers until it reports the network, fails or stops heartbeating, at most {} s",
+            network_id,
+            primary,
+            window.restore_bytes,
+            elapsed.as_secs(),
+            length.as_secs(),
+            import_cap.as_secs()
+        );
+    }
     if !in_place && !window.expired_alerted {
         window.expired_alerted = true;
+        let reason = if window.restore_failed {
+            "; it fetched its restore again (a failed attempt or a restart)"
+        } else if !delivered {
+            ""
+        } else if elapsed >= import_cap {
+            "; its import reached the cap"
+        } else if !alive {
+            "; it stopped heartbeating while importing"
+        } else {
+            "; its restore is no longer queued"
+        };
         let outcome = if running_nodes.is_empty() {
             "no other node runs the network, so its layers stay placed on it"
         } else {
             "its layers move to the nodes still running the network"
         };
         nm_err!(
-            "[alert] Network {}: primary {} has not reported the network {} s after its in-place restore of {} bytes (window {} s, up to {} s while fetching); {}",
+            "[alert] Network {}: primary {} has not reported the network {} s after its in-place restore of {} bytes (window {} s, up to {} s while fetching, {} s while importing){}; {}",
             network_id,
             primary,
             elapsed.as_secs(),
             window.restore_bytes,
             length.as_secs(),
             cap.as_secs(),
+            import_cap.as_secs(),
+            reason,
             outcome
         );
     }
@@ -14401,8 +14641,10 @@ impl DistributedNode {
             now: primary_now,
             load_grace: primary_load_grace,
             floor: primary_restore_grace_floor(),
+            import_cap: primary_restore_import_cap_override(),
         };
         let restore_fetches = self.load_payload_gate.fetch_progress();
+        let restore_attempts = self.load_payload_gate.fetch_attempts();
         let stable_network_ids = state.stable_network_ids.clone();
         // Parse each large checkpoint once per rebalance into a compact
         // metadata projection. The placement loop below reuses it for layer
@@ -14661,8 +14903,9 @@ impl DistributedNode {
             // layers changes every node that hosts them (local e2e against
             // 388aa55 workers, 12 Dec 2026). The restore holds its layers
             // only for a window sized by the restore it was issued, from the
-            // first unanswered restore (`primary_restore_in_place`); after
-            // that the stale rule below moves them as before. Only a node
+            // first unanswered restore, or while it imports a restore it has
+            // taken whole (`primary_restore_in_place`); after that the stale
+            // rule below moves them as before. Only a node
             // that fetches payloads by reference can be sent a backup, and
             // only one restore point for all its active layers restores
             // them all as their authoritative line: a restore from several
@@ -14691,17 +14934,25 @@ impl DistributedNode {
                         })
             });
             let primary = existing_primary_nodes.get(net_id).map(String::as_str);
+            let restore_key = primary.map(|primary| (primary.to_owned(), net_id.clone()));
             let restore_in_place = primary_restore_in_place(
                 &mut primary_restore_since,
                 net_id,
                 primary,
                 active_network_nodes,
                 restorable_primary,
-                primary.and_then(|primary| {
-                    restore_fetches
-                        .get(&(primary.to_owned(), net_id.clone()))
-                        .copied()
-                }),
+                PrimaryRestoreSeen {
+                    fetch_progress: restore_key
+                        .as_ref()
+                        .and_then(|key| restore_fetches.get(key).copied()),
+                    attempts: restore_key
+                        .as_ref()
+                        .and_then(|key| restore_attempts.get(key))
+                        .map_or(&[], Vec::as_slice),
+                    queued: primary.is_some_and(|primary| {
+                        queued_load_fingerprint(pending_commands, primary, net_id).is_some()
+                    }),
+                },
                 restore_clock,
             );
             let stale_primary_owner =
@@ -17102,6 +17353,14 @@ impl DistributedNeuromorphic for DistributedNode {
         }
 
         state.last_heartbeat.insert(req.node_id.clone(), now);
+        // D7: a restarted primary importing its restore is alive while it
+        // heartbeats (`primary_restore_in_place`).
+        let heartbeat_at = monotonic_now();
+        for window in state.primary_restore_since.values_mut() {
+            if window.node_id == req.node_id {
+                window.heartbeat = Some(heartbeat_at);
+            }
+        }
 
         let mut commands = Vec::new();
         let mut connect_target: Option<String> = None;
@@ -20053,7 +20312,7 @@ mod tests {
         }
         // qc03 is taking a payload: alive though its heartbeats lag. An
         // open stream is not progress until a data frame is taken.
-        let fetch = node.load_payload_gate.track("qc03", "net");
+        let fetch = node.load_payload_gate.track("qc03", "net", 1);
         assert!(
             node.load_payload_gate
                 .progressing_nodes(Duration::MAX)
@@ -29861,28 +30120,73 @@ mod central_backup_tests {
     /// schedule hold the pass gate, so the caller's next
     /// `rebalance_networks` runs after them.
     async fn rejoin_without_network(orchestrator: &DistributedNode, node: &str) {
-        let resources = Resources {
-            capacity_score: 1.0,
-            ..Default::default()
-        };
+        join_without_network(orchestrator, node).await;
+        heartbeat_without_network(orchestrator, node).await;
+    }
+
+    /// `node`'s worker joins without the network, through the RPC.
+    async fn join_without_network(orchestrator: &DistributedNode, node: &str) {
         orchestrator
             .join(Request::new(JoinRequest {
                 node_id: node.to_owned(),
                 address: "127.0.0.1:65534".to_owned(),
-                resources: Some(resources.clone()),
+                resources: Some(Resources {
+                    capacity_score: 1.0,
+                    ..Default::default()
+                }),
                 ..Default::default()
             }))
             .await
             .expect("rejoin");
+    }
+
+    /// `node`'s worker heartbeats without the network, through the RPC.
+    async fn heartbeat_without_network(orchestrator: &DistributedNode, node: &str) {
         orchestrator
             .heartbeat(Request::new(HeartbeatRequest {
                 node_id: node.to_owned(),
-                resources: Some(resources),
+                resources: Some(Resources {
+                    capacity_score: 1.0,
+                    ..Default::default()
+                }),
                 load_payload_fetch: true,
                 ..Default::default()
             }))
             .await
             .expect("heartbeat");
+    }
+
+    /// `node` opens a stream of the restore queued for it, as
+    /// `serve_load_payload` records it; `whole` sends it the whole payload.
+    async fn fetch_restore(
+        orchestrator: &DistributedNode,
+        node: &str,
+        network_id: &str,
+        whole: bool,
+    ) -> PayloadFetchGuard {
+        let fingerprint = load_of(&*orchestrator.state.read().await, node, network_id)
+            .load_fingerprint()
+            .expect("fingerprint");
+        let fetch = orchestrator
+            .load_payload_gate
+            .track(node, network_id, fingerprint);
+        if whole {
+            fetch.progressed();
+            fetch.delivered();
+        }
+        fetch
+    }
+
+    /// At `elapsed` into the window, `node` heartbeats and a pass runs.
+    async fn heartbeat_pass_at(
+        orchestrator: &DistributedNode,
+        network_id: &str,
+        node: &str,
+        elapsed: Duration,
+    ) {
+        set_restore_elapsed(orchestrator, network_id, elapsed).await;
+        heartbeat_without_network(orchestrator, node).await;
+        orchestrator.rebalance_networks().await;
     }
 
     /// The length of the network's open restore window.
@@ -29893,6 +30197,47 @@ mod central_backup_tests {
             primary_load_grace(),
             primary_restore_grace_floor(),
         )
+    }
+
+    /// How long the network's open restore window holds an import.
+    async fn restore_import_cap(orchestrator: &DistributedNode, network_id: &str) -> Duration {
+        primary_restore_import_cap(
+            restore_window_length(orchestrator, network_id).await,
+            primary_restore_import_cap_override(),
+        )
+    }
+
+    /// A settled network whose primary qc09 restarted and was issued its
+    /// restore of `bytes`, then fetched it whole `fetched` into the window,
+    /// heartbeating. Returns the placement before the restart.
+    async fn restore_taken_whole(
+        name: &str,
+        network_id: &str,
+        bytes: u64,
+        fetched: Duration,
+    ) -> (DistributedNode, PathBuf, BTreeMap<String, Vec<u32>>) {
+        let (orchestrator, root) = settled_restorable_network(
+            name,
+            network_id,
+            3,
+            RESTART_PLACEMENT,
+            RESTART_BACKUPS,
+            bytes,
+        )
+        .await;
+        let before = active_layers(&*orchestrator.state.read().await, network_id);
+        restart_without_network(&orchestrator, "qc09", network_id).await;
+        orchestrator.rebalance_networks().await;
+        assert_eq!(
+            orchestrator.state.read().await.primary_restore_since[network_id].restore_bytes,
+            bytes
+        );
+        set_restore_elapsed(&orchestrator, network_id, fetched).await;
+        heartbeat_without_network(&orchestrator, "qc09").await;
+        drop(fetch_restore(&orchestrator, "qc09", network_id, true).await);
+        orchestrator.rebalance_networks().await;
+        assert_restoring_in_place(&orchestrator, network_id, &before, "fetched").await;
+        (orchestrator, root, before)
     }
 
     /// qc09's layers stay where they were and nothing moves.
@@ -30103,6 +30448,84 @@ mod central_backup_tests {
         assert_eq!(primary_restore_window(2_930_000_000, grace, floor), floor);
     }
 
+    // D7 (13 Dec 2026): an import is held for three windows, at least
+    // 30 minutes; the operator can set the cap (0 turns the hold off), never
+    // below the window.
+    #[test]
+    fn an_import_cap_is_three_windows_and_at_least_half_an_hour() {
+        let secs = |secs| Duration::from_secs(secs);
+        let cap = |length, cap| primary_restore_import_cap(secs(length), cap).as_secs();
+        assert_eq!(cap(270, None), 1800, "compact shared L0");
+        assert_eq!(cap(539, None), 1800, "pretty shared L0");
+        assert_eq!(cap(870, None), 2610);
+        assert_eq!(cap(270, Some(secs(3600))), 3600);
+        assert_eq!(cap(270, Some(Duration::ZERO)), 270);
+        assert_eq!(cap(270, Some(secs(100))), 270);
+    }
+
+    // What the payload streams of a window say about its restore.
+    #[test]
+    fn restore_progress_reads_failures_from_the_fetches() {
+        let start = std::time::Instant::now();
+        let attempt = |fingerprint, delivered: bool| PayloadFetchAttempt {
+            started: start,
+            load_fingerprint: fingerprint,
+            delivered: delivered.then_some(start),
+        };
+        let progress = |attempts: &[PayloadFetchAttempt]| restore_progress(attempts);
+        assert_eq!(progress(&[]), RestoreProgress::NotDelivered);
+        assert_eq!(
+            progress(&[attempt(1, false)]),
+            RestoreProgress::NotDelivered
+        );
+        assert_eq!(progress(&[attempt(1, true)]), RestoreProgress::Delivered);
+        // Superseded while fetching: the changed load is taken whole.
+        assert_eq!(
+            progress(&[attempt(1, false), attempt(2, true)]),
+            RestoreProgress::Delivered
+        );
+        // The same load fetched twice: a fetch failed or the worker restarted.
+        assert_eq!(
+            progress(&[attempt(1, false), attempt(1, true)]),
+            RestoreProgress::Failed
+        );
+        // Fetched again after taking it whole: the import ended unreported.
+        for again in [1, 2] {
+            assert_eq!(
+                progress(&[attempt(1, true), attempt(again, false)]),
+                RestoreProgress::Failed
+            );
+        }
+    }
+
+    // The gate remembers a node's latest streams of a network after they end,
+    // and which took the whole payload.
+    #[test]
+    fn payload_fetch_attempts_outlive_their_streams() {
+        let gate = LoadPayloadGate::new(1);
+        let key = ("qc09".to_owned(), "net".to_owned());
+        let first = gate.track("qc09", "net", 7);
+        first.progressed();
+        first.delivered();
+        drop(first);
+        drop(gate.track("qc09", "net", 7));
+        let attempts = gate.fetch_attempts().remove(&key).expect("remembered");
+        assert_eq!(
+            attempts
+                .iter()
+                .map(|attempt| (attempt.load_fingerprint, attempt.delivered.is_some()))
+                .collect::<Vec<_>>(),
+            [(7, true), (7, false)]
+        );
+        assert!(attempts[0].started <= attempts[1].started);
+        for _ in 0..PAYLOAD_FETCH_ATTEMPTS_KEPT {
+            drop(gate.track("qc09", "net", 8));
+        }
+        let attempts = gate.fetch_attempts().remove(&key).expect("remembered");
+        assert_eq!(attempts.len(), PAYLOAD_FETCH_ATTEMPTS_KEPT);
+        assert!(attempts.iter().all(|attempt| attempt.load_fingerprint == 8));
+    }
+
     // Real restores are GB-scale and relay through the orchestrator at tens
     // of MB/s before the worker parses them: a primary restoring 2.93 GB
     // (the shared brain's L1) keeps its layers well past the 60 s load
@@ -30172,7 +30595,7 @@ mod central_backup_tests {
             let length = restore_window_length(&orchestrator, NET).await;
             let cap = length.saturating_mul(PRIMARY_RESTORE_FETCH_CAP);
             let gate = &orchestrator.load_payload_gate;
-            let fetch = gate.track("qc09", if restore_fetch { NET } else { "other" });
+            let fetch = gate.track("qc09", if restore_fetch { NET } else { "other" }, 1);
             let second = Duration::from_secs(1);
             // The other network's stream defers nothing past the window.
             let deferred = if restore_fetch {
@@ -30217,7 +30640,7 @@ mod central_backup_tests {
         restart_without_network(&orchestrator, "qc09", NET).await;
         orchestrator.rebalance_networks().await;
         let length = restore_window_length(&orchestrator, NET).await;
-        let fetch = orchestrator.load_payload_gate.track("qc09", NET);
+        let fetch = orchestrator.load_payload_gate.track("qc09", NET, 1);
         // Its last frame, 100 s before the window ends.
         let last_frame = length - Duration::from_secs(100);
         set_restore_elapsed(&orchestrator, NET, last_frame).await;
@@ -30235,6 +30658,232 @@ mod central_backup_tests {
         orchestrator.rebalance_networks().await;
         assert_primary_replaced(&orchestrator, NET).await;
         drop(fetch);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    // A restore taken whole is imported however long that takes past the
+    // window its bytes give, and past the fetch cap: no result has come back
+    // for it, the worker heartbeats and the restore is still queued.
+    #[tokio::test]
+    async fn an_outstanding_restore_stays_in_place_past_its_window() {
+        const NET: &str = "net";
+        let _clock = test_clock::reset_on_drop();
+        let (orchestrator, root, before) = restore_taken_whole(
+            "primary-restore-outstanding",
+            NET,
+            1_400_000_000,
+            Duration::from_secs(60),
+        )
+        .await;
+        let length = restore_window_length(&orchestrator, NET).await;
+        let cap = length.saturating_mul(PRIMARY_RESTORE_FETCH_CAP);
+        let import_cap = restore_import_cap(&orchestrator, NET).await;
+        assert!(cap + Duration::from_secs(1) < import_cap);
+        for elapsed in [
+            length + Duration::from_secs(1),
+            cap + Duration::from_secs(1),
+        ] {
+            heartbeat_pass_at(&orchestrator, NET, "qc09", elapsed).await;
+            assert_restoring_in_place(&orchestrator, NET, &before, &format!("{elapsed:?}")).await;
+        }
+        {
+            let state = orchestrator.state.read().await;
+            let window = &state.primary_restore_since[NET];
+            assert!(window.import_logged && !window.expired_alerted);
+        }
+        // Withdrawn, the restore is no longer outstanding: the window ends.
+        orchestrator
+            .state
+            .write()
+            .await
+            .pending_commands
+            .remove("qc09");
+        heartbeat_pass_at(&orchestrator, NET, "qc09", cap + Duration::from_secs(2)).await;
+        assert_primary_replaced(&orchestrator, NET).await;
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    // 13 Dec 2026, shared brain L0: fetched 94 s after the node's start,
+    // reported about 533 s after it. Its compact backup (about 1.2 GB) gives
+    // a 270 s window; the import past it keeps the layers until the report,
+    // which closes the window with nothing moved.
+    #[tokio::test]
+    async fn a_compact_restore_with_a_long_import_keeps_its_layers() {
+        const NET: &str = "net";
+        let _clock = test_clock::reset_on_drop();
+        let (orchestrator, root, before) = restore_taken_whole(
+            "primary-restore-compact",
+            NET,
+            1_200_000_000,
+            Duration::from_secs(94),
+        )
+        .await;
+        let length = restore_window_length(&orchestrator, NET).await;
+        if primary_restore_grace_floor().is_zero() {
+            assert_eq!(length, Duration::from_secs(270));
+        }
+        for secs in [269, 271, 400, 533] {
+            let elapsed = Duration::from_secs(secs);
+            heartbeat_pass_at(&orchestrator, NET, "qc09", elapsed).await;
+            assert_restoring_in_place(&orchestrator, NET, &before, &format!("{secs} s")).await;
+        }
+        // qc09 reports the restored network.
+        {
+            let mut state = orchestrator.state.write().await;
+            let fingerprint = load_of(&state, "qc09", NET)
+                .load_fingerprint()
+                .expect("fingerprint");
+            state.nodes.get_mut("qc09").unwrap().active_networks = vec![NET.to_owned()];
+            state
+                .network_runtime_metrics
+                .entry(NET.to_owned())
+                .or_default()
+                .insert(
+                    "qc09".to_owned(),
+                    NetworkResources {
+                        load_fingerprint: fingerprint,
+                        ..Default::default()
+                    },
+                );
+            state.pending_commands.remove("qc09");
+        }
+        orchestrator.rebalance_networks().await;
+        assert_restoring_in_place(&orchestrator, NET, &before, "reported").await;
+        let state = orchestrator.state.read().await;
+        assert!(state.primary_restore_since.get(NET).is_none(), "closed");
+        drop(state);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    // The worker fetches its restore again after taking it whole: its import
+    // failed (memory refusal, an unreadable payload) and the orchestrator
+    // redelivered it. The window ends on its length; the retry does not get
+    // another import hold.
+    #[tokio::test]
+    async fn a_failed_import_expires_on_its_window() {
+        const NET: &str = "net";
+        let _clock = test_clock::reset_on_drop();
+        let (orchestrator, root, before) = restore_taken_whole(
+            "primary-restore-failed",
+            NET,
+            1_400_000_000,
+            Duration::from_secs(60),
+        )
+        .await;
+        let length = restore_window_length(&orchestrator, NET).await;
+        set_restore_elapsed(&orchestrator, NET, Duration::from_secs(100)).await;
+        let retry = fetch_restore(&orchestrator, "qc09", NET, false).await;
+        heartbeat_pass_at(&orchestrator, NET, "qc09", Duration::from_secs(100)).await;
+        assert_restoring_in_place(&orchestrator, NET, &before, "within the window").await;
+        assert!(orchestrator.state.read().await.primary_restore_since[NET].restore_failed);
+        // The retry is taken whole too: the failure is not forgotten.
+        retry.progressed();
+        retry.delivered();
+        drop(retry);
+        heartbeat_pass_at(&orchestrator, NET, "qc09", length + Duration::from_secs(1)).await;
+        assert_primary_replaced(&orchestrator, NET).await;
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    // The node of an importing primary joins again. A restarted worker has
+    // lost its import and fetches the restore again; one that crashes as it
+    // starts never heartbeats. Neither re-arms the window: it ends on its
+    // length. A live worker that only reconnected (one heartbeat timed out)
+    // keeps its import and heartbeats on without fetching: it keeps its
+    // layers.
+    #[tokio::test]
+    async fn a_rejoin_does_not_re_arm_an_import_and_expires() {
+        const NET: &str = "net";
+        for case in ["restart", "crash loop", "reconnect"] {
+            let _clock = test_clock::reset_on_drop();
+            let (orchestrator, root, before) = restore_taken_whole(
+                "primary-restore-import-rejoin",
+                NET,
+                1_400_000_000,
+                Duration::from_secs(60),
+            )
+            .await;
+            let since = orchestrator.state.read().await.primary_restore_since[NET].since;
+            let length = restore_window_length(&orchestrator, NET).await;
+            set_restore_elapsed(&orchestrator, NET, Duration::from_secs(120)).await;
+            join_without_network(&orchestrator, "qc09").await;
+            if case != "crash loop" {
+                heartbeat_without_network(&orchestrator, "qc09").await;
+            }
+            let refetch = if case == "restart" {
+                Some(fetch_restore(&orchestrator, "qc09", NET, false).await)
+            } else {
+                None
+            };
+            orchestrator.rebalance_networks().await;
+            assert_restoring_in_place(&orchestrator, NET, &before, case).await;
+            assert_eq!(
+                orchestrator.state.read().await.primary_restore_since[NET].since,
+                since,
+                "{case}: not re-armed"
+            );
+            set_restore_elapsed(&orchestrator, NET, length + Duration::from_secs(1)).await;
+            if case == "crash loop" {
+                join_without_network(&orchestrator, "qc09").await;
+            } else {
+                heartbeat_without_network(&orchestrator, "qc09").await;
+            }
+            orchestrator.rebalance_networks().await;
+            if case == "reconnect" {
+                assert_restoring_in_place(&orchestrator, NET, &before, case).await;
+            } else {
+                let state = orchestrator.state.read().await;
+                let after = active_layers(&state, NET);
+                assert!(
+                    !after.contains_key("qc09"),
+                    "{case}: qc09 is stale: {after:?}"
+                );
+                assert_eq!(after.get("qc05"), Some(&vec![0, 1, 2]), "{case}");
+                // Joined again, qc09 may come back only as a warm copy.
+                if let Some(load) = queued_load(&state, "qc09", NET) {
+                    assert_eq!(load.layers, load.redundant_layers, "{case}: warm only");
+                }
+            }
+            drop(refetch);
+            let _ = std::fs::remove_dir_all(root);
+        }
+    }
+
+    // An import that neither reports, fails nor stops heartbeating (a wedged
+    // one) holds the layers only up to the import cap.
+    #[tokio::test]
+    async fn an_import_expires_at_the_hard_cap() {
+        const NET: &str = "net";
+        let _clock = test_clock::reset_on_drop();
+        let (orchestrator, root, before) = restore_taken_whole(
+            "primary-restore-cap",
+            NET,
+            1_400_000_000,
+            Duration::from_secs(60),
+        )
+        .await;
+        let import_cap = restore_import_cap(&orchestrator, NET).await;
+        let mut elapsed = Duration::from_secs(60);
+        while elapsed + Duration::from_secs(100) < import_cap {
+            elapsed += Duration::from_secs(100);
+            heartbeat_pass_at(&orchestrator, NET, "qc09", elapsed).await;
+        }
+        heartbeat_pass_at(
+            &orchestrator,
+            NET,
+            "qc09",
+            import_cap - Duration::from_secs(1),
+        )
+        .await;
+        assert_restoring_in_place(&orchestrator, NET, &before, "below the cap").await;
+        heartbeat_pass_at(
+            &orchestrator,
+            NET,
+            "qc09",
+            import_cap + Duration::from_secs(1),
+        )
+        .await;
+        assert_primary_replaced(&orchestrator, NET).await;
         let _ = std::fs::remove_dir_all(root);
     }
 
@@ -30446,9 +31095,9 @@ mod central_backup_tests {
         let key = |network_id: &str| ("qc09".to_owned(), network_id.to_owned());
         let keys =
             |gate: &LoadPayloadGate| gate.fetch_progress().into_keys().collect::<BTreeSet<_>>();
-        let first = gate.track("qc09", "net");
-        let second = gate.track("qc09", "net");
-        let other = gate.track("qc09", "other");
+        let first = gate.track("qc09", "net", 1);
+        let second = gate.track("qc09", "net", 1);
+        let other = gate.track("qc09", "other", 2);
         assert!(gate.fetch_progress().is_empty(), "no frame yet");
         first.progressed();
         assert_eq!(keys(&gate), BTreeSet::from([key("net")]));

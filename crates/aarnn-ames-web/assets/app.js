@@ -1124,6 +1124,29 @@
       if (box) fill(box, notice("Not recorded: " + (e instanceof HttpError ? e.status + ": " + e.message : String(e)), "bad"));
     }
   }
+  // Interwoven merging: compatible circuits on one board, each selected by
+  // the stimulus alone. Details at /api/ames/v1/discovery/interweave.
+  function interweaveSection(iw) {
+    if (!iw) return null;
+    const pct = (x) => x === null || x === undefined ? "–" : fmt(x, 1) + " %";
+    const counts = Object.entries(iw.verdicts || {}).filter(([, n]) => n > 0).map(([v, n]) => v.replace(/_/g, " ") + " " + n).join(", ");
+    return h("div", {},
+      h("h3", {}, "Interwoven boards"),
+      kv([["Mode", iw.mode + (iw.mode === "run" && !iw.verifying ? " (no SPICE binary: proposals only)" : "")],
+        ["Passes", String(iw.passes) + (iw.in_flight ? " · one running" : "")],
+        ["Last / next pass", (iw.last_pass_unix_s ? when(iw.last_pass_unix_s) : "never") + " / " + (iw.next_pass_unix_s ? when(iw.next_pass_unix_s) : "–")],
+        ["Decisions", counts || "none yet"], ["Combined records", String(iw.merged_total)]]),
+      iw.recent && iw.recent.length ? table([
+        { label: "When", render: (e) => when(e.unix_s) },
+        { label: "Members", render: (e) => e.members.map((m) => fmt(m.f_pcb_hz, 2) + " Hz").join(" + ") },
+        { label: "Verdict", render: (e) => h("span", { class: "badge " + (e.verdict === "merged" ? "pass" : e.verdict === "proposed" ? "kind" : "fail") }, e.verdict.replace(/_/g, " ")) },
+        { label: "Area saved", render: (e) => pct(e.area_saved_pct) },
+        { label: "Parts saved", render: (e) => pct(e.parts_saved_pct) },
+        { label: "Worst crosstalk", render: (e) => e.worst_crosstalk === null || e.worst_crosstalk === undefined ? "–" : fmt(100 * e.worst_crosstalk, 2) + " %" },
+        { label: "Why", key: "summary" },
+      ], iw.recent, "Interweave evaluations") : h("p", { class: "muted" }, "No group evaluated yet."));
+  }
+
   async function renderDiscovery(seq, target) {
     const [r, f, cal] = await Promise.all([api("/discovery"), api("/discovery/fronts"), api("/discovery/calibration")]);
     if (seq !== renderSeq) return;
@@ -1168,6 +1191,7 @@
         { label: "Worst ratio", key: "worst_ratio", num: true, digits: 3 }, { label: "Per chip", key: "per_chip", num: true, digits: 0 },
         { label: "Replaces", render: (p) => p.previous || "–" }, { label: "Next", key: "state" }, { label: "Why", key: "detail" },
       ], d.promotions, "Promotions") : h("p", { class: "muted" }, "None yet."),
+      interweaveSection(d.interweave),
       h("h3", {}, "Queue"), taskTable(d.queue, "Queued"),
       h("h3", {}, "Running"), taskTable(d.running, "Running"),
       h("h3", {}, "Pareto fronts"), h("p", { class: "muted small" }, fr.rule),

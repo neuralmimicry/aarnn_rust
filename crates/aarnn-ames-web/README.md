@@ -120,6 +120,7 @@ All `/api/ames/v1/*` routes need auth. Errors are JSON, `{"error": code, "messag
 | `GET /discovery/best` | observe | Best-known design per kernel and context (simulated) and best measured rhythm circuit per context: what orchestrators pull |
 | `GET /discovery/calibration` | observe | Measured over predicted per board, chip and CAB clock from hardware records, with drift per day |
 | `GET /discovery/registry` | observe | The kernel registry the loop plans from |
+| `GET /discovery/interweave` | observe | Interwoven merging: last pass (candidates, exclusions, groups), evaluations with selection physics, ngspice verification and benefit numbers, combined records |
 | `POST /discovery/approvals/{id}` | control | `{"decision": "approve"\|"reject", "note"}` for a waiting hardware window; refused with auth off. Records the decision only |
 | `GET /events` | observe | SSE: `hello`, `circuit`, `experiment`, `job`, `fleet` |
 | `GET /fpaa/boards` | observe | The registry, with liveness and leases |
