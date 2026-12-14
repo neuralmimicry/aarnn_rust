@@ -135,7 +135,10 @@ jobs:
       (!inputs.run_version_bump && !inputs.sync_wiki && inputs.environment == '' &&
        !inputs.publish_only)
     runs-on: ${{ fromJSON(matrix.runs_on) }}
-    timeout-minutes: 90
+    # The self-hosted X64 verify took about 85 minutes on 10 Dec 2026 (39 of
+    # them in the release build at two jobs) and timed out at 90 twice on
+    # 11 Dec while the runner hosts also ran busy AARNN workers.
+    timeout-minutes: 150
     env:
       # Bound verification compilation while leaving release linking enough
       # parallelism to finish in the hosted job window.
