@@ -95,7 +95,7 @@ fn header(pkgs: &[pcb::Package]) -> Vec<(String, String)> {
 #[test]
 fn the_low_pass_board_brings_its_filter_input_out_on_j1() {
     let lp = lowpass();
-    let (pkgs, _) = pcb::packages(&lp).unwrap();
+    let (pkgs, _) = pcb::packages(&lp, false).unwrap();
     // The single op-amp on a SOIC-8, TL071/OPA171 pinout.
     let u1 = pkgs.iter().find(|p| p.reference == "U1").unwrap();
     assert_eq!(u1.footprint.name, "SOIC-8");
@@ -113,7 +113,7 @@ fn the_low_pass_board_brings_its_filter_input_out_on_j1() {
     assert_eq!(h[3].1, "IN (filter input)");
     // It routes completely and passes the DRC.
     let cancel = AtomicBool::new(false);
-    let layout = pcb::build_layout("lowpass", "h", &lp, &cancel).unwrap();
+    let layout = pcb::build_layout("lowpass", "h", &lp, false, &cancel).unwrap();
     assert!(layout.unrouted.is_empty(), "{:?}", layout.unrouted);
     assert!(layout.drc.ok, "{:?}", layout.drc.violations);
     let j1 = layout
@@ -136,7 +136,7 @@ fn the_low_pass_board_brings_its_filter_input_out_on_j1() {
     assert!(net.contains("IN (filter input)"));
     // BOM: the single op-amp priced, the input and the missing decoupling
     // named.
-    let b = bom::bom("lowpass", &lp).unwrap();
+    let b = bom::bom("lowpass", &lp, false).unwrap();
     let line = b.lines.iter().find(|l| l.reference == "U1").unwrap();
     assert_eq!(line.price_item, "opamp_single_soic8");
     assert!(b.price_table.iter().any(|r| r.item == "opamp_single_soic8"));
@@ -153,7 +153,7 @@ fn a_low_pass_on_a_quad_section_brings_its_input_out_too() {
             c.reference = "U1A".into();
         }
     }
-    let (pkgs, _) = pcb::packages(&lp).unwrap();
+    let (pkgs, _) = pcb::packages(&lp, false).unwrap();
     let h = header(&pkgs);
     assert!(h.iter().any(|(n, f)| n == "IN" && f == "IN (filter input)"));
     assert!(h.iter().any(|(n, _)| n == "OUT"));
@@ -167,7 +167,7 @@ fn a_lettered_low_pass_is_told_to_decouple_and_a_doubled_single_is_refused() {
             c.reference = "U1A".into();
         }
     }
-    let b = bom::bom("lp", &lp).unwrap();
+    let b = bom::bom("lp", &lp, false).unwrap();
     assert!(b.notes.iter().any(|n| n.contains("no supply decoupling")));
     let mut twice = lowpass();
     let u1 = twice
@@ -178,7 +178,7 @@ fn a_lettered_low_pass_is_told_to_decouple_and_a_doubled_single_is_refused() {
         .clone();
     twice.components.push(u1);
     assert_eq!(
-        pcb::packages(&twice).err().as_deref(),
+        pcb::packages(&twice, false).err().as_deref(),
         Some("op-amp U1 appears twice")
     );
 }
@@ -204,10 +204,10 @@ fn oscillator_boards_are_byte_identical_to_before() {
     for (r, want) in records.iter().zip(BEFORE) {
         assert_eq!(r.id, want.0);
         let spice = r.spice.as_ref().unwrap();
-        let layout = pcb::build_layout(&r.id, "h", spice, &cancel).unwrap();
+        let layout = pcb::build_layout(&r.id, "h", spice, false, &cancel).unwrap();
         let svg = pcb::svg::render(&layout);
-        let b = bom::bom(&r.id, spice).unwrap();
-        let (pkgs, notes) = pcb::packages(spice).unwrap();
+        let b = bom::bom(&r.id, spice, false).unwrap();
+        let (pkgs, notes) = pcb::packages(spice, false).unwrap();
         let kicad = pcb::kicad::netlist(&r.id, &r.title, "2026-12-14T00:00:00Z", &pkgs);
         let id = &r.id;
         assert_eq!(

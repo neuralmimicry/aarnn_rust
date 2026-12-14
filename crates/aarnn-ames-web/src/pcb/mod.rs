@@ -170,15 +170,18 @@ pub struct Layout {
 /// area); the first that routes completely is kept.
 const AREA_FACTORS: [f64; 5] = [2.6, 3.4, 4.4, 5.8, 7.6];
 
-/// Place and route the record's PCB equivalent.
+/// Place and route the record's PCB equivalent. `combined` marks an AMES
+/// combined board (the record has an `interwoven` section): see
+/// [`packages`].
 pub fn build_layout(
     circuit: &str,
     content_hash: &str,
     spice: &SpiceCircuit,
+    combined: bool,
     cancel: &AtomicBool,
 ) -> Result<Layout, String> {
     let rules = Rules::default();
-    let (pkgs, mut notes) = packages(spice)?;
+    let (pkgs, mut notes) = packages(spice, combined)?;
     let mut best: Option<(place::Placement, route::RouteResult)> = None;
     let mut tried = 0;
     'sizes: for factor in AREA_FACTORS {
@@ -280,7 +283,12 @@ pub fn build_layout(
     let input = pkgs.iter().any(|p| {
         p.reference == "J1" && p.functions.values().any(|f| f.ends_with("(filter input)"))
     });
-    notes.push(if !single && !input {
+    notes.push(if combined && !single {
+        "Footprints: 0805 for R and C, SOD-123 for the diodes (pad 1 cathode), SOIC-14 for the \
+         quad op-amps (TL074/OPA4171 pinout, V+ pin 4, V- pin 11), a 2xN header for VCC, VEE, \
+         GND, the shared input IN and every member's outputs."
+            .into()
+    } else if !combined && !single && !input {
         "Footprints: 0805 for R and C, SOD-123 for the diodes (pad 1 cathode), SOIC-14 for the \
          quad op-amp (TL074/OPA4171 pinout, V+ pin 4, V- pin 11), 2x3 header for VCC, VEE, GND \
          and the outputs."
@@ -289,7 +297,11 @@ pub fn build_layout(
         let mut t =
             String::from("Footprints: 0805 for R and C, SOD-123 for the diodes (pad 1 cathode), ");
         if quad {
-            t.push_str("SOIC-14 for the quad op-amp (TL074/OPA4171 pinout, V+ pin 4, V- pin 11), ");
+            t.push_str(if combined {
+                "SOIC-14 for the quad op-amps (TL074/OPA4171 pinout, V+ pin 4, V- pin 11), "
+            } else {
+                "SOIC-14 for the quad op-amp (TL074/OPA4171 pinout, V+ pin 4, V- pin 11), "
+            });
         }
         if single {
             t.push_str(
@@ -297,7 +309,9 @@ pub fn build_layout(
                  4, OUT pin 6, V+ pin 7), ",
             );
         }
-        t.push_str(if input {
+        t.push_str(if combined {
+            "a 2xN header for VCC, VEE, GND, the shared input IN and every member's outputs."
+        } else if input {
             "2x3 header for VCC, VEE, GND, the filter input and the outputs."
         } else {
             "2x3 header for VCC, VEE, GND and the outputs."
