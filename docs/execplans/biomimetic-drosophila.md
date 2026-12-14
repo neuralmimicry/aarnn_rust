@@ -99,6 +99,7 @@ Observable checks are listed under Validation and acceptance below.
 - aarnn_rust, changed in M2:
   - `tools/drosophila-body/src/muscle.rs` reads the musculoskeletal front-leg model (`musculoskeletal/best_combined_arm_damping_stiff_cvt3.xml` in flygym) and writes a `muscles` block into `body_spec.json`: each muscle's Hill parameters, its tendon length and moment arms r = −dL/dq on the body's own joints (13 samples per DOF over the body's range) and its action at neutral. `body_spec.json` also gains `wing` (span, area, r̂₁, r̂₂, chord strips, hinges), `com_real_mm` and `joint_zero`.
   - The PROTO puts joint zero at the neutral pose (D17) and writes every physical two-DOF joint as two HingeJoints through a light link (D18).
+  - `--physical-hinge2` writes those joints as `Hinge2Joint`s instead. They need a Webots with the axis-2 stop fix (cyberbotics/webots#7191; fork `nm-r2027a-acoustics-2` or later). Without the flag the output is unchanged.
   - `--tethered` (with `--proto-only`) writes the probe variant: a static Robot holds the thorax through a locked hinge, everything else stays dynamic.
 - simulation_environment, added in M2 (branch `feat/biomimetic-drosophila`):
   - `webots_world/protos/DrosophilaMelanogaster.proto` and `meshes/drosophila_melanogaster/` are mirrored from aarnn_rust; `scripts/check_aarnn_webots_parity.py` checks the PROTO, the whole mesh tree and `fly_data/mn_joint_map.csv` against aarnn_rust.
@@ -120,7 +121,7 @@ Observable checks are listed under Validation and acceptance below.
 - **Scale.** Geometric scale S = 8 with real (L³) density, and Froude-scaled torques, stiffness and damping (decision D3, from the M1 sweep). ODE at 8 ms is unstable at real scale (about 1 mg).
   - Lengths × S, masses × S³, inertias × S⁵, torques and stiffness × S⁴, damping × S^4.5, speeds ÷ √S. The model's time runs √8 ≈ 2.8× slower than the real fly's.
   - The generator also writes S = 10/12 and the L² density rule (`--scale`, `--mass-rule l2`) for comparison.
-- **Joints.** Webots `BallJoint` mis-maps its motor axes when the parent is rotated and ignores initial positions, so no BallJoint is used (decision D5). Webots `Hinge2Joint` applies its axis-2 stops with the wrong sign, so physical joints use no Hinge2Joint either (D18): a 2-DOF joint is a `HingeJoint` → a light link solid → a `HingeJoint`, and a 3-DOF joint adds one more link and hinge. Joint zero is the neutral pose, because Webots joint springs pull toward position 0 (D17). For each leg:
+- **Joints.** Webots `BallJoint` mis-maps its motor axes when the parent is rotated and ignores initial positions, so no BallJoint is used (decision D5). Webots `Hinge2Joint` applies its axis-2 stops with the wrong sign, so until the fixed Webots runs in the fleet, physical joints use no Hinge2Joint either (D18): a 2-DOF joint is a `HingeJoint` → a light link solid → a `HingeJoint`, and a 3-DOF joint adds one more link and hinge. Joint zero is the neutral pose, because Webots joint springs pull toward position 0 (D17). For each leg:
   - ThC: 3 motors (`thc_yaw`, `thc_pitch` = promotion/remotion, `thc_roll` = rotation), as three hinges in that order through two links;
   - CTr: 2 motors (`ctr_pitch`, `ctr_roll`), two hinges through a link; the trochanter is fused with the femur, as in the NeuroMechFly mesh;
   - FTi: a hinge (`fti`);
@@ -281,6 +282,10 @@ Each milestone is independently verifiable. None changes the running fleet befor
 - [x] 2026-12-14 11:30–11:45Z: Step cost (Hinge2 body vs hinge pairs, silent and with muscles) and the M1 standing checks on the revised PROTO; the proboscis MN table from the taste/feeding evidence record; unit tests (847 checks).
 - [x] 2026-12-14 11:52Z: ExecPlan updated (owner decisions, M1c, M3/M3b/M4/M5 extensions, M5b, risks, M2 results); M2 committed in aarnn_rust and simulation_environment, not pushed.
 - [x] M2, on the laptop. **Not done:** the soak-class cost measurement (M6), a Webots run of free flight (needs power MNs, M4), and the owner's calls on D18's cost and on the ambiguous MNs (M2 results).
+- [x] 2026-12-14: Owner chose the D18 option "fix it in the Webots fork and open the upstream PR".
+- [x] 2026-12-14 12:00–13:00Z: Root cause found in Webots' copy of ODE, fixed and tested (Surprises; D18). Upstream pull request cyberbotics/webots#7191 and fork PR neuralmimicry/webots#5. The generator gained `--physical-hinge2`.
+- [x] 2026-12-14 13:30–13:50Z: Hinge2 body re-measured on the laptop with the fixed `libode.so` mounted into the soak image (M2 results, "Hinge2 with the axis-2 stop fix").
+- [ ] Make `--physical-hinge2` the default and regenerate the committed PROTO once a fork release with the fix (`nm-r2027a-acoustics-2`) is the Webots the fly runs on. Until then the committed PROTO keeps the hinge pairs.
 
 ### M1 results (2026-12-14, laptop)
 
@@ -457,6 +462,20 @@ Ambiguous MNs, for M4 and the owner:
 
 The muscle layer itself costs nothing measurable; the hinge pairs (78 more ODE rows) cost about 1.6×. The standing results of M1 hold on the revised PROTO.
 
+**Hinge2 with the axis-2 stop fix** (13:30–13:50Z, same harness and image, `--physical-hinge2` PROTO, the patched `libode.so` mounted over the image's; hinge pairs re-run in the same session with the image's own library; load average about 8, with three runaway background virus scans holding about 3 cores, so compare within this table only):
+
+| body | controller | median / p95 | stability |
+|---|---|---|---|
+| Hinge2, fixed ODE | silent, torque mode | 16.53 / 26.55 | stays up 45 s, sags to 26.2° tilt |
+| hinge pairs | silent, torque mode | 26.94 / 39.73 | stays up 45 s, sags to 26.0° tilt |
+| Hinge2, fixed ODE | M1 PD test, torque mode | 15.60 / 19.39 | stable 120 s, 6 contacts, tilt 1.458°, joint drift max 0.062 rad (abdomen pitch) |
+| hinge pairs | M1 PD test, torque mode | 26.52 / 35.28 | stable 120 s, 6 contacts, tilt 1.462°, the same drift |
+| Hinge2, fixed ODE | M1 hold test, position hold | 30.71 / 42.27 | stable 120 s, 6 contacts, tilt 0.003°, joint drift 0.0008 rad |
+| Hinge2, fixed ODE | all 21 MNs cycling (`mode=cost`) | 12.79 / 19.48 | falls at 1.15 s (hinge pairs: 1.2 s; no posture control) |
+| Hinge2, unfixed ODE (control) | silent, torque mode | 13.62 / 19.20 | falls at 34.4 s, 30° tilt: the sagging joints reach an axis-2 stop and run away |
+
+With the fix, Hinge2 joints cost 0.59–0.61× the hinge pairs and behave the same. The tethered single-MN probe on the Hinge2 body matches the hinge-pair probe: every MN moves the same main joint in the same direction, and the largest difference in peak angle is 0.2 % (lm CTr pitch, 1.1433 vs 1.1453 rad).
+
 **Unit tests.** `make test` in `nm_api_robot_controller`: 847 fly checks in six groups, all passing, beside the unchanged legacy FlyEffectors checks:
 - the compiled tables match `mn_joint_map.csv` and `body_spec.json`;
 - the label contract: every CSV MN resolves by root id (renamed labels too), DNs and unknown ids drive nothing, flight and proboscis types resolve by token, effector counts, the io_alignment parser, the spike trace;
@@ -479,7 +498,7 @@ New names (`DrosophilaMelanogaster`, `network_drosophila_*_bio.json`) sit beside
 ## Risks and mitigations
 
 - **Physics cost.** M1 measured 10.7–12.5 ms per agent step on the laptop with the motors in torque mode, and 25 ms in position hold (see M1 results). The hinge pairs of D18 raise this: 22–23 ms in torque mode and 45 ms in hold on the laptop (M2 results), about 1.6× the Hinge2 body in the same session. At the 13 December ratio of 2.1–2.6× for the soak hosts that is about 47–60 ms, over the 32 ms budget. Not yet measured (M6). Keep the motors in torque mode once the muscles drive them (M2); do not leave a fleet fly in position hold. If a soak host misses the budget, options in order:
-  1. Fix the Hinge2Joint axis-2 stop sign in the Webots fork and go back to Hinge2 joints (engine work; restores about 14 ms on the laptop).
+  1. Fix the Hinge2Joint axis-2 stop sign in the Webots fork and go back to Hinge2 joints. Done in the engine (D18): 0.6× the hinge-pair cost in the same session (15.6–16.5 vs 26.5–26.9 ms on a loaded laptop). It applies once the fly runs on the fixed Webots release; the soak-host figure still comes from M6.
   2. Fewer passive tarsal joints.
   3. A two-DOF ThC.
   4. A sparse tree solver in the Webots fork (engine work).
@@ -516,6 +535,7 @@ New names (`DrosophilaMelanogaster`, `network_drosophila_*_bio.json`) sit beside
 - 2026-12-14 (M1b): `curved_hair` drew every hair 1.25× its set length (5 steps of `len / 4`). Fixed; the arista branches and claws were rescaled to keep their M1 size.
 - 2026-12-14 (M2): Webots joint springs pull toward position 0, not toward the initial `position`. The M1 PROTO wrote the neutral angle as the initial position, so every passive joint relaxed toward the rig's zero pose (overdamped, τ = c/k = 2.8 s, as traced) and the legs came to rest on their stops. This, as much as the lack of tone, is why the M1 passive body fell in 3 s (D17).
 - 2026-12-14 (M2): Webots Hinge2Joint applies its axis-2 stops with the opposite sign to its axis-2 angle: a joint pushed past an axis-2 stop runs away with an e-fold time of 0.04 s (the stop ERP over the step) and parks near π. Mirroring the stop values moves the run-away to the true bound. The M1 joint test (D5) never pushed a joint into an axis-2 stop. It affected every ThC pitch, every CTr roll and the neck pitch (D18).
+- 2026-12-14 (D18 follow-up): The axis-2 stop bug is in Webots' copy of ODE. `dxJointHinge2::getInfo1()` tested `limot2` against `measureAngle2()`, which increases in the opposite direction to the axis-2 row that `addLimot()` adds and to `dJointGetHinge2Angle2Rate()`. Upstream ODE never limits axis 2, so the sign was never checked. The fix tests the limit against `-measureAngle2()`. `WbHinge2Joint` already placed the stops for that convention. A second bug: Webots pre-estimated the axis-2 position from the rate with the wrong sign, so above about 1.7 rad per step the position jumped by 2π. That never happens in the fly.
 - 2026-12-14 (M2): Hinge pairs instead of Hinge2 joints add 78 ODE rows (252 → 330 in torque mode) and cost about 1.6× in the same session (silent torque mode 23.4 vs 14.4 ms). The muscle layer adds nothing measurable.
 - 2026-12-14 (M2): The musculoskeletal model's activation constants (0.1 and 0.4 ms) are 100× faster than MuJoCo's default and not physiological; Drosophila-derived constants are used instead.
 - 2026-12-14 (M2): In the musculoskeletal model the sternal anterior rotator acts mainly on ThC yaw and moves the coxa tip medially; its anterior component is small.
@@ -546,6 +566,7 @@ New names (`DrosophilaMelanogaster`, `network_drosophila_*_bio.json`) sit beside
 - **D16 (2026-12-14, M2):** the DNp31 power-gate interim is dropped. DNs drive no muscle (D1); flight power comes only from the DLM and DVM MNs, which M4 imports. Until then the flight motor is silent.
 - **D17 (2026-12-14, M2):** joint zero is the neutral pose. Webots joint springs pull toward position 0, so the PROTO leaves `position` at 0 with the endPoints posed at neutral, writes stops and motor limits relative to neutral, and gives each second hinge axis at the neutral pose. A Webots joint position is the anatomical angle minus `neutral_rad` (`body_spec.json` `joint_zero`); the controller converts both ways (`joint_zero()`), so muscles, sensors and wing poses work in anatomical angles. Until M3 the network's device channels still carry the raw Webots joint positions, which are now relative to neutral.
 - **D18 (2026-12-14, M2):** no Hinge2Joint for physical joints. Each 2-DOF joint is two HingeJoints through a light link that carries half of the child's inertial, so total mass and inertia are unchanged at neutral (the ThC link already split the coxa 50/50). Cost about 1.6× (M2 results). Owner options: accept the cost; fix the axis-2 stop sign in the Webots fork and return to Hinge2 (restores the M1 cost); or Hinge2 without axis-2 stops (cheap, but 13 DOFs then have no hard range).
+  - **Revised 2026-12-14 (owner: fix the fork and open the upstream PR):** fixed in Webots' ODE (Surprises), with a new test world: cyberbotics/webots#7191 and neuralmimicry/webots#5. `--physical-hinge2` returns the 13 two-axis joints to `Hinge2Joint`, with stops on both axes, at 0.6× the hinge-pair cost and the same mechanics (M2 results). The hinge pairs stay the default only until the fly's Webots has the fix (`nm-r2027a-acoustics-2` or later). Then the flag becomes the default.
 - **D19 (2026-12-14, M2):** middle and hind legs reuse the front-leg muscle geometry, with angles taken relative to each leg's own neutral pose and mirrored for the right side. The musculoskeletal model has front-leg muscles only; T2/T3 geometry is an estimate until such data exist.
 - **D20 (2026-12-14, M2):** force share per MN. SETi 0.1 and FETi 0.9 of the tibia extensor (single-spike forces below 0.1 µN for slow and about 10 µN for fast units, Azevedo et al. 2020; the tetanic split is an estimate). Other MNs take 1/n of their muscle, n from FANC Suppl. Table 1 where known, else 2.
 - **D21 (2026-12-14, M2):** the muscles apply active force only. Passive stiffness and damping are the PROTO joint springs and dampers (D9), so the musculoskeletal model's passive force is not added again.
