@@ -740,7 +740,7 @@ impl StpDesign {
 }
 
 /// Engine steps per tick for `m` clocks per step at the realised clock.
-fn block_len(m: f64, dt_ms: f64, dev: &DeviceModel) -> usize {
+pub(crate) fn block_len(m: f64, dt_ms: f64, dev: &DeviceModel) -> usize {
     let (f, _, _) = sf::realise_clock(m / (dt_ms / 1000.0), dev);
     let cps = f * dt_ms / 1000.0;
     if cps < 1.0 - 1e-9 {
@@ -882,7 +882,7 @@ pub fn synthesize(
 
 /// One section running alongside the host loop, tick by tick. All host
 /// quantities are in the section's coordinates, engine units.
-struct Live<'a> {
+pub(crate) struct Live<'a> {
     bd: &'a BranchDesign,
     si: SectionInstance,
     k_up: usize,
@@ -913,7 +913,7 @@ struct Live<'a> {
 
 impl<'a> Live<'a> {
     #[allow(clippy::too_many_arguments)]
-    fn new(
+    pub(crate) fn new(
         bd: &'a BranchDesign,
         si: SectionInstance,
         t0: f64,
@@ -954,7 +954,7 @@ impl<'a> Live<'a> {
 
     /// Settle at the steady state of the host's rest write (`rest`, engine
     /// units of state): the warm-up before the run.
-    fn settle(&mut self, rest: f64, dac_bits: u8) {
+    pub(crate) fn settle(&mut self, rest: f64, dac_bits: u8) {
         let x = rest * (1.0 - self.dk);
         let v = sf::quantise(x / self.bd.input_fs, dac_bits, self.conv);
         self.held = v;
@@ -968,7 +968,14 @@ impl<'a> Live<'a> {
 
     /// Step `k`'s deposit. A decimated section is written once per block,
     /// at its last step, with the block's decay-weighted sum.
-    fn deposit(&mut self, k: usize, x: f64, write_at: f64, dac_bits: u8, cnt: &mut RailCount) {
+    pub(crate) fn deposit(
+        &mut self,
+        k: usize,
+        x: f64,
+        write_at: f64,
+        dac_bits: u8,
+        cnt: &mut RailCount,
+    ) {
         self.pend = self.d * self.pend + x;
         self.since += 1;
         if !(k + 1).is_multiple_of(self.k_up) {
@@ -985,7 +992,7 @@ impl<'a> Live<'a> {
     }
 
     /// Run the ticks up to `until`.
-    fn advance(
+    pub(crate) fn advance(
         &mut self,
         until: f64,
         trng: &mut fastrand::Rng,
@@ -1027,7 +1034,7 @@ impl<'a> Live<'a> {
     }
 
     /// The host's estimate of the state after the current step.
-    fn estimate(&self, predict: bool) -> f64 {
+    pub(crate) fn estimate(&self, predict: bool) -> f64 {
         if !predict {
             return self.raw();
         }
@@ -1540,6 +1547,8 @@ pub struct StpExperimentConfig {
     pub device_seeds: usize,
     pub threads: usize,
     pub host_jitter_us: f64,
+    /// Host write latency (MEASURED default, see `HOST_WRITE_LATENCY_US`).
+    pub host_latency_us: f64,
 }
 
 impl Default for StpExperimentConfig {
@@ -1549,6 +1558,7 @@ impl Default for StpExperimentConfig {
             device_seeds: 8,
             threads: 0,
             host_jitter_us: 20.0,
+            host_latency_us: HOST_WRITE_LATENCY_US,
         }
     }
 }
@@ -1774,6 +1784,7 @@ pub fn run(
     let th = StpThresholds::default();
     let tune_cfg = SfSimConfig {
         host_jitter_us: cfg.host_jitter_us,
+        host_latency_us: cfg.host_latency_us,
         ..SfSimConfig::device(util::mix(cfg.seed, util::tag("stp-train-device")))
     };
     let seeds: Vec<u64> = (0..cfg.device_seeds as u64)
@@ -1797,6 +1808,7 @@ pub fn run(
         let train_m = evaluate(&design, &r, &train, dev, &tune_cfg, target)?;
         let held_cfg = |s: u64| SfSimConfig {
             host_jitter_us: cfg.host_jitter_us,
+            host_latency_us: cfg.host_latency_us,
             ..SfSimConfig::device(s)
         };
         let held: Vec<StpMetrics> = sf::par_map(&seeds, cfg.threads, |&s| {
@@ -1848,7 +1860,8 @@ pub fn run(
         thresholds: th,
         assumptions: vec![
             format!(
-                "host write latency {HOST_WRITE_LATENCY_US} us (MEASURED, pika serve on crowpi2); jitter {} us 1-sigma (ASSUMED)",
+                "host write latency {} us (MEASURED, pika serve on crowpi2); jitter {} us 1-sigma (ASSUMED)",
+                cfg.host_latency_us,
                 cfg.host_jitter_us
             ),
             "12- and 16-bit converters are ASSUMED external parts".into(),

@@ -1206,6 +1206,8 @@ pub struct AdExperimentConfig {
     pub device_seeds: usize,
     pub threads: usize,
     pub host_jitter_us: f64,
+    /// Host write latency (MEASURED default, see `HOST_WRITE_LATENCY_US`).
+    pub host_latency_us: f64,
     /// Calcium ranging schemes; each class is run once per scheme.
     pub ca_ranges: Vec<CaRange>,
 }
@@ -1217,6 +1219,7 @@ impl Default for AdExperimentConfig {
             device_seeds: 8,
             threads: 0,
             host_jitter_us: 20.0,
+            host_latency_us: HOST_WRITE_LATENCY_US,
             ca_ranges: vec![CaRange::Training, CaRange::InputFs],
         }
     }
@@ -1495,6 +1498,7 @@ pub fn run(
     let th = AdThresholds::default();
     let tune_cfg = SfSimConfig {
         host_jitter_us: cfg.host_jitter_us,
+        host_latency_us: cfg.host_latency_us,
         ..SfSimConfig::device(util::mix(cfg.seed, util::tag("ad-train-device")))
     };
     let seeds: Vec<u64> = (0..cfg.device_seeds as u64)
@@ -1518,6 +1522,7 @@ pub fn run(
                 dev,
                 &SfSimConfig {
                     host_jitter_us: cfg.host_jitter_us,
+                    host_latency_us: cfg.host_latency_us,
                     ..SfSimConfig::device(s)
                 },
             )
@@ -1550,7 +1555,8 @@ pub fn run(
         thresholds: th,
         assumptions: vec![
             format!(
-                "host write latency {HOST_WRITE_LATENCY_US} us (MEASURED, pika serve on crowpi2); jitter {} us 1-sigma (ASSUMED), also on each comparator read",
+                "host write latency {} us (MEASURED, pika serve on crowpi2); jitter {} us 1-sigma (ASSUMED), also on each comparator read",
+                cfg.host_latency_us,
                 cfg.host_jitter_us
             ),
             "12- and 16-bit converters are ASSUMED external parts; the comparator class's 8-bit input is the chip's LUT path (measured gain within 0.9 %)".into(),

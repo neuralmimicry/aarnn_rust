@@ -19,7 +19,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use crate::aarnn::dynamics::{
-    ActiveDendriteSpec, DendriteStructureSignal, SpatialPoint3, SynapticDriveParams,
+    ActiveDendriteSpec, DendriteStructureSignal, NmdaGate, SpatialPoint3, SynapticDriveParams,
     apply_active_dendritic_compartment, apply_local_gap_junction_coupling, apply_synaptic_filter,
     volume_transmission_factors_for_layer,
 };
@@ -651,7 +651,7 @@ fn run_kernel_sample_test(kernel: FpaaKernel) -> Result<(), String> {
                 &mut nmda,
                 &mut gaba,
                 Some(&vmem),
-                0.04,
+                NmdaGate::default(),
                 |_| SynapticDriveParams {
                     nmda_ratio: 0.25,
                     synaptic_gain: 1.0,
@@ -676,7 +676,7 @@ fn run_kernel_sample_test(kernel: FpaaKernel) -> Result<(), String> {
                 &mut nmda,
                 &mut gaba,
                 Some(&vmem),
-                0.04,
+                NmdaGate::default(),
                 |_| SynapticDriveParams {
                     nmda_ratio: 0.25,
                     synaptic_gain: 1.0,

@@ -29,6 +29,7 @@ mod brain_migration_session;
 mod bridge;
 mod causal;
 mod causal_transport;
+mod central_backup;
 mod checkpoint_transfer;
 #[cfg(feature = "opencl")]
 mod cl_compute;
@@ -100,6 +101,7 @@ mod runner;
 mod runtime;
 mod runtime_api;
 mod scientific_validation;
+mod shadow_feed;
 mod shard_executor;
 mod shared_fs;
 mod sim;
@@ -580,6 +582,37 @@ struct Cli {
     #[arg(long, value_parser = ["start", "stop", "reset", "repeat", "new"])]
     cluster_control_action: Option<String>,
 
+    /// Stream one node's live snapshot of a network into a NEW file, then
+    /// exit: `--fetch-network-snapshot <ADDR> <NETWORK> <OUT>`. ADDR is the
+    /// node's gRPC address (`host:port` or a URL). The file holds that node's
+    /// runner: its active layers are live, other layers are its replicas.
+    /// Frames go straight to disk (client memory stays at one 1 MiB frame),
+    /// the size and SHA-256 are checked against the transfer metadata, and
+    /// the file is renamed into place only when complete. OUT must not exist.
+    /// `<OUT>.meta.json` records the source, step and digest. The node copies
+    /// its runner under the read lock (stepping waits for the copy only) and
+    /// serialises it after releasing the lock; consistent-cut evidence is not
+    /// requested (`cut_epoch` 0). Uses --orchestrator-bearer-token or
+    /// NM_ORCHESTRATOR_BEARER_TOKEN when the node requires a token.
+    #[arg(long, num_args = 3, value_names = ["ADDR", "NETWORK", "OUT"])]
+    fetch_network_snapshot: Option<Vec<String>>,
+
+    /// Register a snapshot file as a central owner backup (D7), then exit:
+    /// `--register-owner-backup <DIR> <NETWORK> <FILE> <LAYERS> <NODE>`. DIR
+    /// is the store (`NM_OWNER_BACKUP_DIR`), FILE a snapshot of NODE's runner
+    /// (for example from --fetch-network-snapshot), LAYERS the comma-separated
+    /// execution layers NODE actively owned when it was taken: the backup is
+    /// authoritative for those only. The file is copied into the store and
+    /// recorded in the network's catalog; the next orchestrator start
+    /// restores each layer from its newest authoritative backup. Seeds the
+    /// store before the first orchestrator start with backups enabled.
+    #[arg(
+        long,
+        num_args = 5,
+        value_names = ["DIR", "NETWORK", "FILE", "LAYERS", "NODE"]
+    )]
+    register_owner_backup: Option<Vec<String>>,
+
     /// Submit a versioned, proposal-only placement command JSON file to the
     /// orchestrator and print the verified placement plan. Applying a plan
     /// remains an authorised management operation behind the phase gates.
@@ -1025,6 +1058,10 @@ struct OrchestratorNetworkSpec {
     desired_shards: Option<usize>,
     #[serde(default)]
     infrastructure_roots: Vec<String>,
+    /// Operator pin of this network's desired AARNN depth (highest
+    /// precedence, see `central_backup::resolve_desired_aarnn_depth`).
+    #[serde(default)]
+    desired_aarnn_depth: Option<u32>,
 }
 
 #[derive(Debug, Clone)]
@@ -1317,8 +1354,9 @@ fn load_network_config_or_snapshot(path: &str) -> anyhow::Result<(NetworkConfig,
         };
         Ok((snapshot.net, Some(canonical)))
     } else {
-        let mut cfg: NetworkConfig = serde_json::from_str(&payload)
-            .with_context(|| format!("Failed to parse network config JSON: {}", path))?;
+        let mut cfg: NetworkConfig =
+            crate::aarnn::nmda_retune::network_config_from_json_str(&payload)
+                .with_context(|| format!("Failed to parse network config JSON: {}", path))?;
         if cfg.clumping_design != crate::config::ClumpingDesign::None && cfg.num_hidden_layers <= 1
         {
             apply_clumping_layer_defaults(&mut cfg);
@@ -1345,7 +1383,7 @@ fn load_io_contract_from_path(path: &str) -> Option<NetworkConfig> {
     if let Ok(metadata) = crate::runner::decode_snapshot_metadata_with_profile_backfill(&payload) {
         return Some(metadata.net);
     }
-    serde_json::from_str::<NetworkConfig>(&payload).ok()
+    crate::aarnn::nmda_retune::network_config_from_json_str(&payload).ok()
 }
 
 fn load_required_io_contract_from_path(path: &str) -> anyhow::Result<NetworkConfig> {
@@ -1588,6 +1626,138 @@ fn stable_snapshot_seed(snapshot_json: &str) -> u64 {
         })
 }
 
+/// D7: the owner backup a restarted orchestrator holds for `network_id`
+/// (`None`: keep the configured file, the pre-D7 path).
+fn owner_backup_restore_path(network_id: &str) -> Option<String> {
+    let config = crate::central_backup::OwnerBackupConfig::from_env()?;
+    crate::central_backup::startup_restore_path(&config, network_id)
+        .map(|path| path.to_string_lossy().into_owned())
+}
+
+/// The depth a startup network file names: a bare configuration's
+/// `aarnn_layer_depth` (the operator's), or a snapshot's (runtime state: the
+/// depth its depth controller ran at), streamed without loading weights.
+/// `None` when the file is gone or unreadable.
+fn configured_file_aarnn_depth(path: &str) -> Option<crate::central_backup::ConfiguredDepth> {
+    use crate::central_backup::ConfiguredDepth;
+    let path = std::path::Path::new(path);
+    // A snapshot's leading `net` object is enough (its weights are not
+    // read); one that does not start with it is decoded as before.
+    if let Some(depth) = crate::central_backup::snapshot_aarnn_depth(path) {
+        return Some(ConfiguredDepth::RuntimeState(depth));
+    }
+    if let Ok(metadata) = crate::runner::decode_snapshot_metadata_from_path(path) {
+        return Some(ConfiguredDepth::RuntimeState(
+            metadata.net.aarnn_layer_depth as u32,
+        ));
+    }
+    let small = std::fs::metadata(path).is_ok_and(|meta| meta.len() <= 64 * 1024 * 1024);
+    small
+        .then(|| std::fs::read(path).ok())
+        .flatten()
+        .and_then(|bytes| serde_json::from_slice::<NetworkConfig>(&bytes).ok())
+        .map(|cfg| ConfiguredDepth::Config(cfg.aarnn_layer_depth as u32))
+}
+
+/// Desired AARNN depth of a startup network (precedence in
+/// `central_backup::resolve_desired_aarnn_depth`), logged with its source
+/// and recorded beside the owner backups so the next start keeps it.
+#[allow(clippy::too_many_arguments)]
+fn startup_desired_aarnn_depth(
+    network_id: &str,
+    spec_pin: Option<u32>,
+    env_pin: Option<u32>,
+    restored_from_backup: bool,
+    configured_paths: &[String],
+    fallback_cfg: &NetworkConfig,
+    fallback_from_snapshot: bool,
+    loaded_depth: u32,
+    neuron_model: &str,
+    learning_rule: &str,
+) -> u32 {
+    let backups = crate::central_backup::OwnerBackupConfig::from_env();
+    let recorded = backups
+        .as_ref()
+        .and_then(|config| crate::central_backup::load_desired(&config.root, network_id));
+    let resolved = crate::central_backup::resolve_desired_aarnn_depth(
+        spec_pin,
+        env_pin,
+        || {
+            // The orchestrator's own configuration came from a snapshot
+            // (`--network`, or `--config` naming one): its depth is a
+            // runtime depth, never recorded.
+            let fallback_depth = fallback_cfg.aarnn_layer_depth as u32;
+            crate::central_backup::configured_startup_depth(
+                configured_paths,
+                configured_file_aarnn_depth,
+                if fallback_from_snapshot {
+                    crate::central_backup::ConfiguredDepth::RuntimeState(fallback_depth)
+                } else {
+                    crate::central_backup::ConfiguredDepth::Config(fallback_depth)
+                },
+            )
+        },
+        recorded
+            .as_ref()
+            .map(|recorded| recorded.desired_aarnn_depth),
+        loaded_depth,
+    );
+    let (depth, source) = (resolved.depth, resolved.source);
+    if restored_from_backup && depth != loaded_depth {
+        nm_err!(
+            "[startup] network {}: desired AARNN depth {} from the {} (the held owner backup ran at depth {})",
+            network_id,
+            depth,
+            source,
+            loaded_depth
+        );
+    } else {
+        nm_err!(
+            "[startup] network {}: desired AARNN depth {} from the {}",
+            network_id,
+            depth,
+            source
+        );
+    }
+    if resolved.alert {
+        nm_err!(
+            "[alert] network {}: the configured AARNN depth is unknown; using the {} {} (pin it with the spec's desired_aarnn_depth or {})",
+            network_id,
+            source,
+            depth,
+            crate::central_backup::DESIRED_DEPTH_ENV
+        );
+    }
+    // Only an operator's depth is recorded: the spec's or a configuration's
+    // (never the environment pin's, nor a runtime depth).
+    if !resolved.record {
+        return depth;
+    }
+    if let Some(config) = backups {
+        let desired = crate::central_backup::NetworkDesired {
+            desired_aarnn_depth: depth,
+            neuron_model: neuron_model.to_owned(),
+            learning_rule: learning_rule.to_owned(),
+            source: source.to_owned(),
+            recorded_at_ms: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |elapsed| elapsed.as_millis() as u64),
+        };
+        let unchanged = recorded.as_ref().is_some_and(|recorded| {
+            recorded.desired_aarnn_depth == desired.desired_aarnn_depth
+                && recorded.neuron_model == desired.neuron_model
+                && recorded.learning_rule == desired.learning_rule
+        });
+        if !unchanged
+            && let Err(error) =
+                crate::central_backup::save_desired(&config.root, network_id, &desired)
+        {
+            nm_err!("[warn] network {}: {}", network_id, error);
+        }
+    }
+    depth
+}
+
 fn build_orchestrator_startup_networks(
     args: &Cli,
     fallback_cfg: &NetworkConfig,
@@ -1624,6 +1794,8 @@ fn build_orchestrator_startup_networks(
     })
     .transpose()?;
 
+    let depth_env_pin =
+        crate::central_backup::desired_depth_env_pin().map_err(|error| anyhow::anyhow!(error))?;
     let mut startup_networks = Vec::new();
     if let Ok(raw_specs) = std::env::var("NM_ORCHESTRATOR_NETWORK_SPECS") {
         let trimmed = raw_specs.trim();
@@ -1631,11 +1803,32 @@ fn build_orchestrator_startup_networks(
             let specs: Vec<OrchestratorNetworkSpec> = serde_json::from_str(trimmed)
                 .context("Failed to parse NM_ORCHESTRATOR_NETWORK_SPECS JSON payload")?;
             let mut seen = std::collections::HashSet::new();
-            for spec in specs {
+            for mut spec in specs {
                 let network_id = spec.network_id.trim().to_string();
                 if network_id.is_empty() {
                     continue;
                 }
+                // The operator's configured files, before an owner backup
+                // takes the network file's place below: a configuration's
+                // depth is the desired depth.
+                let configured_paths = [spec.network_path.as_deref(), spec.config_path.as_deref()]
+                    .into_iter()
+                    .flatten()
+                    .map(str::trim)
+                    .filter(|path| !path.is_empty())
+                    .map(str::to_owned)
+                    .collect::<Vec<_>>();
+                // D7: a restarted orchestrator restores the network from the
+                // central owner backups. The held payload is the backup that
+                // is the restore point of most layers; each node then loads
+                // the restore point of its own layers (plan_load).
+                let restored_from_backup = match owner_backup_restore_path(&network_id) {
+                    Some(path) => {
+                        spec.network_path = Some(path);
+                        true
+                    }
+                    None => false,
+                };
                 if !seen.insert(network_id.clone()) {
                     return Err(anyhow::anyhow!(
                         "Duplicate network_id '{}' in NM_ORCHESTRATOR_NETWORK_SPECS",
@@ -1739,11 +1932,23 @@ fn build_orchestrator_startup_networks(
                     snapshot_json
                 };
 
+                let desired_aarnn_depth = startup_desired_aarnn_depth(
+                    &network_id,
+                    spec.desired_aarnn_depth,
+                    depth_env_pin,
+                    restored_from_backup,
+                    &configured_paths,
+                    fallback_cfg,
+                    fallback_snapshot_json.is_some(),
+                    cfg.aarnn_layer_depth as u32,
+                    &neuron_model,
+                    &learning_rule,
+                );
                 let cfg_json = serde_json::to_string(&cfg).unwrap_or_default();
                 startup_networks.push(OrchestratorStartupNetwork {
                     network_id,
                     num_layers: (cfg.num_hidden_layers + 1) as u32,
-                    desired_aarnn_depth: cfg.aarnn_layer_depth as u32,
+                    desired_aarnn_depth,
                     config_json: cfg_json,
                     snapshot_json,
                     neuron_model,
@@ -1777,7 +1982,7 @@ fn build_orchestrator_startup_networks(
         startup_networks.push(OrchestratorStartupNetwork {
             network_id,
             num_layers: (cfg.num_hidden_layers + 1) as u32,
-            desired_aarnn_depth: cfg.aarnn_layer_depth as u32,
+            desired_aarnn_depth: depth_env_pin.unwrap_or(cfg.aarnn_layer_depth as u32),
             config_json: fallback_config_json
                 .filter(|_| cfg == *fallback_cfg)
                 .map(ToOwned::to_owned)
@@ -1953,9 +2158,9 @@ fn resolved_advertise_addr(args: &Cli) -> Option<String> {
 }
 
 fn configured_orchestrator_endpoints(args: &Cli) -> Vec<String> {
-    let mut values = Vec::new();
+    let mut explicit = Vec::new();
     if let Some(value) = args.orchestrator_addr.as_deref() {
-        values.push(value.to_string());
+        explicit.push(value.to_string());
     }
     for key in [
         "NM_ORCHESTRATOR_ADDRS",
@@ -1964,13 +2169,27 @@ fn configured_orchestrator_endpoints(args: &Cli) -> Vec<String> {
         "AARNN_ORCHESTRATOR_ADDR",
     ] {
         if let Ok(value) = std::env::var(key) {
-            values.push(value);
+            explicit.push(value);
         }
     }
-    if let Some(value) = autodetected_orchestrator_addr(args) {
-        values.push(value);
+    explicit_or_autodetected_endpoints(explicit, || autodetected_orchestrator_addr(args))
+}
+
+/// The orchestrators a node may join. An explicit address (flag or
+/// environment) is the whole list: the orchestrator recommended by the
+/// infrastructure tree on this host is only a default for a node given none.
+/// Merging it in as well made a node pointed at a private or test
+/// orchestrator also accept the estate's orchestrator, both as a heartbeat
+/// fail-over target and as an admissible discovery beacon.
+fn explicit_or_autodetected_endpoints(
+    explicit: Vec<String>,
+    autodetected: impl FnOnce() -> Option<String>,
+) -> Vec<String> {
+    let explicit = crate::distributed::merge_orchestrator_endpoints(explicit);
+    if !explicit.is_empty() {
+        return explicit;
     }
-    crate::distributed::merge_orchestrator_endpoints(values)
+    crate::distributed::merge_orchestrator_endpoints(autodetected())
 }
 
 fn autodetected_orchestrator_addr(args: &Cli) -> Option<String> {
@@ -2786,6 +3005,155 @@ fn runtime_workspace_required(args: &Cli) -> anyhow::Result<String> {
         .ok_or_else(|| anyhow::anyhow!("--runtime-workspace is required for this action"))
 }
 
+/// `--register-owner-backup <DIR> <NETWORK> <FILE> <LAYERS> <NODE>` (see the
+/// flag's documentation).
+fn handle_register_owner_backup(values: &[String]) -> anyhow::Result<()> {
+    let [dir, network_id, file, layers, node] = <&[String; 5]>::try_from(values).map_err(|_| {
+        anyhow::anyhow!("--register-owner-backup takes DIR NETWORK FILE LAYERS NODE")
+    })?;
+    let layers = layers
+        .split(',')
+        .map(str::trim)
+        .filter(|layer| !layer.is_empty())
+        .map(|layer| {
+            layer
+                .parse::<u32>()
+                .with_context(|| format!("layer '{layer}' is not a number"))
+        })
+        .collect::<anyhow::Result<Vec<_>>>()?;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_millis() as u64);
+    let entry = crate::central_backup::register_file(
+        std::path::Path::new(dir.trim()),
+        network_id.trim(),
+        std::path::Path::new(file.trim()),
+        &layers,
+        node.trim(),
+        now,
+    )
+    .map_err(|error| anyhow::anyhow!(error))?;
+    print_json_pretty(&entry)
+}
+
+/// `--fetch-network-snapshot <ADDR> <NETWORK> <OUT>`: stream one node's live
+/// snapshot of a network to a new file (see the flag's documentation).
+fn handle_fetch_network_snapshot(args: &Cli) -> anyhow::Result<()> {
+    use crate::distributed::proto::{
+        NetworkSnapshotRequest, distributed_neuromorphic_client::DistributedNeuromorphicClient,
+    };
+
+    let [addr, network_id, out] = args
+        .fetch_network_snapshot
+        .as_deref()
+        .and_then(|values| <&[String; 3]>::try_from(values).ok())
+        .ok_or_else(|| anyhow::anyhow!("--fetch-network-snapshot takes ADDR NETWORK OUT"))?;
+    let addr = normalize_runtime_url(addr.trim());
+    let network_id = network_id.trim().to_owned();
+    anyhow::ensure!(!network_id.is_empty(), "the network id is empty");
+    let out = std::path::PathBuf::from(out);
+    // Never replace an existing file, a restore file included: a fetched
+    // snapshot is a separate copy for the owner to decide about.
+    anyhow::ensure!(
+        !out.exists(),
+        "{} already exists; choose a new file name",
+        out.display()
+    );
+    let meta_path = {
+        let mut name = out.as_os_str().to_owned();
+        name.push(".meta.json");
+        std::path::PathBuf::from(name)
+    };
+    anyhow::ensure!(
+        !meta_path.exists(),
+        "{} already exists; choose a new file name",
+        meta_path.display()
+    );
+    let bearer_token = args
+        .orchestrator_bearer_token
+        .clone()
+        .or_else(|| std::env::var("NM_ORCHESTRATOR_BEARER_TOKEN").ok())
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty())
+        .map(|value| {
+            value
+                .strip_prefix("Bearer ")
+                .or_else(|| value.strip_prefix("bearer "))
+                .unwrap_or(&value)
+                .to_owned()
+        });
+
+    let rt = tokio::runtime::Runtime::new()?;
+    rt.block_on(async move {
+        let endpoint = crate::management::grpc_client_endpoint(&addr)
+            .map_err(|error| anyhow::anyhow!(error))?
+            .connect_timeout(std::time::Duration::from_secs(10));
+        // The URL actually used (https:// when gRPC TLS is configured).
+        let addr = endpoint.uri().to_string();
+        let mut client = DistributedNeuromorphicClient::connect(endpoint)
+            .await
+            .with_context(|| format!("failed to connect to {addr}"))?
+            // Frames are at most 1 MiB; leave room for the metadata frame.
+            .max_decoding_message_size(64 * 1024 * 1024);
+        let mut request = tonic::Request::new(NetworkSnapshotRequest {
+            network_id: network_id.clone(),
+            cut_epoch: 0,
+            // Several times smaller than the pretty form; older nodes send that form.
+            compact_json: true,
+            // A backup export must never stop the network.
+            pause_for_handoff: false,
+        });
+        // A multi-GB network takes minutes to serialise and send.
+        request.set_timeout(std::time::Duration::from_secs(6 * 60 * 60));
+        if let Some(token) = bearer_token.as_deref() {
+            request.metadata_mut().insert(
+                "authorization",
+                format!("Bearer {token}")
+                    .parse()
+                    .map_err(|error| anyhow::anyhow!("invalid bearer token: {error}"))?,
+            );
+        }
+        let started = std::time::Instant::now();
+        let stream = client
+            .stream_network_snapshot(request)
+            .await
+            .with_context(|| format!("{addr} refused the snapshot of {network_id}"))?
+            .into_inner();
+        let metadata =
+            crate::snapshot_transfer::write_snapshot_stream_to_file(stream, &out, |_| false)
+                .await
+                .map_err(|error| anyhow::anyhow!(error))?
+                .ok_or_else(|| anyhow::anyhow!("the snapshot stream was skipped"))?;
+        let summary = serde_json::json!({
+            "network_id": metadata.network_id,
+            "source": addr,
+            "path": out.display().to_string(),
+            "bytes": metadata.snapshot_bytes,
+            "sha256": crate::snapshot_transfer::hex_digest(&metadata.snapshot_sha256),
+            "step": metadata.step,
+            "sim_time_ms": f64::from_bits(metadata.sim_time_ms_bits),
+            "fetched_at_unix_ms": std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|elapsed| elapsed.as_millis() as u64)
+                .unwrap_or(0),
+            "elapsed_s": started.elapsed().as_secs_f64(),
+            "note": "One node's runner: its active layers are live, other layers are its \
+                     replicas. The file keeps the node's layer_range; set it to null before \
+                     using the file as a single-runner restore source.",
+        });
+        let meta_temp = {
+            let mut name = meta_path.as_os_str().to_owned();
+            name.push(format!(".partial-{}", std::process::id()));
+            std::path::PathBuf::from(name)
+        };
+        std::fs::write(&meta_temp, serde_json::to_vec_pretty(&summary)?)
+            .with_context(|| format!("cannot write {}", meta_temp.display()))?;
+        std::fs::rename(&meta_temp, &meta_path)
+            .with_context(|| format!("cannot rename to {}", meta_path.display()))?;
+        print_json_pretty(&summary)
+    })
+}
+
 fn print_json_pretty<T: serde::Serialize>(value: &T) -> anyhow::Result<()> {
     println!("{}", serde_json::to_string_pretty(value)?);
     Ok(())
@@ -3276,6 +3644,13 @@ fn main() -> anyhow::Result<()> {
         return handle_cluster_control(&args);
     }
 
+    if args.fetch_network_snapshot.is_some() {
+        return handle_fetch_network_snapshot(&args);
+    }
+    if let Some(values) = args.register_owner_backup.as_deref() {
+        return handle_register_owner_backup(values);
+    }
+
     if args.placement_command_json.is_some() {
         return handle_placement_plan(&args);
     }
@@ -3626,8 +4001,62 @@ fn main() -> anyhow::Result<()> {
                     .map(|v| !(v == "0" || v.eq_ignore_ascii_case("false")))
                     .unwrap_or(true);
                 let distribute_startup_snapshot = distribute_startup_snapshot_setting();
+                // Malformed JSON stops the start; a bad entry is ignored
+                // with an [alert].
+                let mut layer_pins = crate::distributed::LayerPins::from_env()
+                    .map_err(|error| anyhow::anyhow!(error))?;
+                let force_restores = crate::central_backup::ForceRestores::from_env()
+                    .map_err(|error| anyhow::anyhow!(error))?;
                 rt.block_on(async move {
-                    {
+                    // Imports of forced restores are digested (and copied
+                    // when they are not on the store's filesystem) before the
+                    // cluster lock is taken: a multi-GB file read under it
+                    // stalled every heartbeat (12 Dec 2026).
+                    let startup_ids = startup_networks
+                        .iter()
+                        .map(|startup| startup.network_id.clone())
+                        .collect::<std::collections::BTreeSet<_>>();
+                    let store_view = {
+                        let state = node.state.read().await;
+                        state
+                            .owner_backups
+                            .as_ref()
+                            .map(|store| (store.config.root.clone(), store.catalogs.clone()))
+                    };
+                    let prepared = match store_view {
+                        Some((root, catalogs)) => {
+                            let known = startup_ids.clone();
+                            Some(
+                                tokio::task::spawn_blocking(move || {
+                                    crate::central_backup::prepare_force_restores(
+                                        &root,
+                                        &catalogs,
+                                        &known,
+                                        force_restores,
+                                    )
+                                })
+                                .await
+                                .unwrap_or_else(|error| {
+                                    nm_err!(
+                                        "[alert] {}: not prepared ({}); ignored",
+                                        crate::central_backup::FORCE_RESTORE_ENV,
+                                        error
+                                    );
+                                    Default::default()
+                                }),
+                            )
+                        }
+                        None => {
+                            if !force_restores.networks.is_empty() {
+                                nm_err!(
+                                    "[alert] {} needs the owner backups (NM_OWNER_BACKUP_DIR); ignored",
+                                    crate::central_backup::FORCE_RESTORE_ENV
+                                );
+                            }
+                            None
+                        }
+                    };
+                    let catalog_writes = {
                         let mut state = node.state.write().await;
                         state.network_registry.clear();
                         state.network_snapshots.clear();
@@ -3677,6 +4106,7 @@ fn main() -> anyhow::Result<()> {
                                 );
                             }
                             state.network_registry.insert(network_id.clone(), status);
+                            state.resume_recorded_placement(&network_id);
                             if let Some(snapshot_json) = startup.snapshot_json {
                                 let hold = distribute_startup_snapshot.unwrap_or_else(|| {
                                     let large = nodes_preload
@@ -3699,9 +4129,61 @@ fn main() -> anyhow::Result<()> {
                                 }
                             }
                         }
-                    }
+                        // Pins and forced restores name networks this
+                        // orchestrator runs: its startup networks, and those
+                        // it holds backups of (registered when a worker
+                        // reports them). Bad entries are ignored with an
+                        // [alert]; they never stop the orchestrator.
+                        let configured = state
+                            .network_registry
+                            .iter()
+                            .map(|(network_id, status)| (network_id.clone(), status.num_layers))
+                            .collect::<std::collections::BTreeMap<_, _>>();
+                        let backed_up = state
+                            .owner_backups
+                            .as_ref()
+                            .map(|store| {
+                                store
+                                    .catalogs
+                                    .keys()
+                                    .cloned()
+                                    .collect::<std::collections::BTreeSet<_>>()
+                            })
+                            .unwrap_or_default();
+                        layer_pins.validate(&configured, &backed_up);
+                        let catalog_writes = match (state.owner_backups.as_mut(), prepared) {
+                            (Some(store), Some(prepared)) => store.install_force_restores(
+                                prepared,
+                                std::time::SystemTime::now()
+                                    .duration_since(std::time::UNIX_EPOCH)
+                                    .map_or(0, |elapsed| elapsed.as_millis() as u64),
+                            ),
+                            _ => Vec::new(),
+                        };
+                        if !layer_pins.networks.is_empty() {
+                            nm_err!("[startup] layer pins: {:?}", layer_pins.networks);
+                        }
+                        state.layer_pins = layer_pins;
+                        state.release_startup_placement_hold(
+                            crate::distributed::placement_settle_window(),
+                        );
+                        catalog_writes
+                    };
+                    let _ = tokio::task::spawn_blocking(move || {
+                        for write in catalog_writes {
+                            if let Err(error) = write.write() {
+                                nm_err!("[alert] Owner backups: {}", error);
+                            }
+                        }
+                    })
+                    .await;
+                    // Shadow feeds (off unless configured): copies of a
+                    // source network's external sensory input for networks
+                    // whose outputs drive nothing.
+                    node.install_shadow_feeds_from_env().await;
                     node.rebalance_networks().await;
-                });
+                    anyhow::Ok(())
+                })?;
             }
         }
     }
@@ -4674,6 +5156,9 @@ async fn start_distributed(args: &Cli) -> anyhow::Result<crate::distributed::Dis
         .map_err(|error| anyhow::anyhow!(error))?;
     let node = DistributedNode::new(node_id.clone(), args.orchestrator);
     if args.orchestrator {
+        // No placement until the startup networks are registered (after
+        // this returns): joins are accepted from the moment gRPC is up.
+        node.hold_placement_for_startup().await;
         if let Some(address) = args.orchestrator_addr.as_deref() {
             node.state.write().await._orchestrator_addr = Some(address.to_string());
         }
@@ -4786,7 +5271,9 @@ async fn start_distributed(args: &Cli) -> anyhow::Result<crate::distributed::Dis
                         if let Ok(snap) = crate::runner::decode_snapshot_with_profile_backfill(&s) {
                             preload_snapshot_json = Some(s);
                             preload_cfg = Some(snap.net);
-                        } else if let Ok(cfg) = serde_json::from_str::<NetworkConfig>(&s) {
+                        } else if let Ok(cfg) =
+                            crate::aarnn::nmda_retune::network_config_from_json_str(&s)
+                        {
                             preload_cfg = Some(cfg);
                         }
                     }
@@ -5428,6 +5915,12 @@ async fn start_distributed(args: &Cli) -> anyhow::Result<crate::distributed::Dis
     tokio::spawn(async move {
         node_sim.run_simulation(shutdown_rx_sim).await;
     });
+    if is_orchestrator && let Some(config) = crate::central_backup::OwnerBackupConfig::from_env() {
+        // Central backup of the owners' state (D7, NM_OWNER_BACKUP_DIR): open
+        // the store before any network is placed, then back up and watch.
+        node.enable_owner_backups(config).await;
+        node.spawn_owner_backup_task(shutdown_rx.clone());
+    }
 
     // Orchestrator capacity policy (NM_AUTOSCALE=1; returns at once when off
     // or on a worker): other node, new node and FPAA before any depth cut.
@@ -5791,17 +6284,30 @@ async fn start_distributed(args: &Cli) -> anyhow::Result<crate::distributed::Dis
                                 let mut network_peers = std::collections::HashMap::new();
                                 let mut network_sensory_ingress_node =
                                     std::collections::HashMap::new();
+                                let mut network_layer_owners = std::collections::HashMap::new();
+                                let mut copies_refreshed_from_backups =
+                                    std::collections::HashSet::new();
                                 for (network_id, route) in resp.network_peers.drain() {
+                                    if route.copies_refresh_from_backups {
+                                        copies_refreshed_from_backups.insert(network_id.clone());
+                                    }
                                     if !route.sensory_ingress_node_id.is_empty() {
                                         network_sensory_ingress_node.insert(
                                             network_id.clone(),
                                             route.sensory_ingress_node_id,
                                         );
                                     }
+                                    if !route.layer_owners.is_empty() {
+                                        network_layer_owners
+                                            .insert(network_id.clone(), route.layer_owners);
+                                    }
                                     network_peers.insert(network_id, route.node_ids);
                                 }
                                 state.network_peers = network_peers;
                                 state.network_sensory_ingress_node = network_sensory_ingress_node;
+                                state.network_layer_owners = network_layer_owners;
+                                state.network_copies_refreshed_from_backups =
+                                    copies_refreshed_from_backups;
                                 state.prune_peer_maps(
                                     std::time::Instant::now(),
                                     crate::distributed::PEER_STALE_AFTER,
@@ -5810,6 +6316,8 @@ async fn start_distributed(args: &Cli) -> anyhow::Result<crate::distributed::Dis
                                 let mut state = node_inner.state.write().await;
                                 state.network_peers.clear();
                                 state.network_sensory_ingress_node.clear();
+                                state.network_layer_owners.clear();
+                                state.network_copies_refreshed_from_backups.clear();
                             }
                             for command in resp.commands {
                                 queue_received_worker_command(
@@ -6045,6 +6553,56 @@ mod management_startup_tests {
         assert!(apply_io_contract(&mut snapshot_cfg, &contract));
         assert_eq!(snapshot_cfg.num_sensory_neurons, 4);
         assert_eq!(snapshot_cfg.num_output_neurons, 12);
+    }
+}
+
+#[cfg(test)]
+mod orchestrator_endpoint_tests {
+    use super::explicit_or_autodetected_endpoints;
+    use crate::distributed::discovered_orchestrator_admissible;
+
+    const ESTATE: &str = "http://192.168.1.65:50051";
+
+    #[test]
+    fn an_explicit_orchestrator_excludes_the_autodetected_one() {
+        let endpoints =
+            explicit_or_autodetected_endpoints(vec!["127.0.0.1:50061".to_string()], || {
+                Some(ESTATE.to_string())
+            });
+        assert_eq!(endpoints, vec!["http://127.0.0.1:50061".to_string()]);
+        // The estate's beacon is therefore not admissible either.
+        assert!(!discovered_orchestrator_admissible(
+            &endpoints, ESTATE, false
+        ));
+        assert!(discovered_orchestrator_admissible(
+            &endpoints,
+            "127.0.0.1:50061",
+            false
+        ));
+    }
+
+    #[test]
+    fn the_autodetected_orchestrator_is_the_default_without_an_explicit_one() {
+        let endpoints = explicit_or_autodetected_endpoints(Vec::new(), || Some(ESTATE.to_string()));
+        assert_eq!(endpoints, vec![ESTATE.to_string()]);
+        let blank =
+            explicit_or_autodetected_endpoints(vec!["  ".to_string()], || Some(ESTATE.to_string()));
+        assert_eq!(blank, vec![ESTATE.to_string()]);
+    }
+
+    #[test]
+    fn autodetection_is_not_consulted_when_an_address_is_given() {
+        let endpoints = explicit_or_autodetected_endpoints(
+            vec!["http://10.0.0.5:50051,10.0.0.6:50051".to_string()],
+            || panic!("autodetection must not run"),
+        );
+        assert_eq!(
+            endpoints,
+            vec![
+                "http://10.0.0.5:50051".to_string(),
+                "http://10.0.0.6:50051".to_string()
+            ]
+        );
     }
 }
 

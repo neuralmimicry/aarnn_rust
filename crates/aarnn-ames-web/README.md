@@ -76,6 +76,7 @@ These variables tune the service:
 | `AMES_FPAA_RTT_THRESHOLD_MS` | 5 | Boards further than this from a node do not count as reachable for it |
 | `AMES_FPAA_PACK_THRESHOLD` | 0.85 | Packing efficiency at which a board counts as fully exploited |
 | `AMES_FPAA_UNMET_WINDOW_S` | 120 | How long unmet demand must persist before a board is recommended |
+| `AMES_DISCOVERY` | `off` | Autonomous discovery: `off`, `plan` (prioritise, queue, rank, publish; submit nothing) or `run`. All `AMES_DISCOVERY_*`, `AMES_GAIL_*` and `AMES_CONDUCTOR_*` settings are in [docs/ames/autonomous-discovery.md](../../docs/ames/autonomous-discovery.md) |
 
 ## Auth
 
@@ -114,6 +115,12 @@ All `/api/ames/v1/*` routes need auth. Errors are JSON, `{"error": code, "messag
 | `GET /experiments` | observe | Loop arms, simulate reports and decision logs |
 | `GET /experiments/{name}` | observe | One of them |
 | `GET /capacity` | observe | Slots, unmet demand, unavailable kernels, PCB candidates, alternatives, BOM costs, `by_host`, `by_node`, `migration`, `recommendations` |
+| `GET /discovery` | observe | Discovery loop: mode, gates, priorities with reasons, queue, running, decisions, promotions, hardware windows waiting for approval, adviser notes |
+| `GET /discovery/fronts` | observe | Ranked candidates (Pareto fronts, functional-first, verdicts apart) per kernel, context and device |
+| `GET /discovery/best` | observe | Best-known design per kernel and context (simulated) and best measured rhythm circuit per context: what orchestrators pull |
+| `GET /discovery/calibration` | observe | Measured over predicted per board, chip and CAB clock from hardware records, with drift per day |
+| `GET /discovery/registry` | observe | The kernel registry the loop plans from |
+| `POST /discovery/approvals/{id}` | control | `{"decision": "approve"\|"reject", "note"}` for a waiting hardware window; refused with auth off. Records the decision only |
 | `GET /events` | observe | SSE: `hello`, `circuit`, `experiment`, `job`, `fleet` |
 | `GET /fpaa/boards` | observe | The registry, with liveness and leases |
 | `POST /circuits` | use | Ingest a record: validated, stored atomically; identical content is idempotent |

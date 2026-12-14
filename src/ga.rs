@@ -49,7 +49,9 @@ fn ga_sys_mb_from_raw(raw: u64) -> u64 {
 use crate::cl_compute::OpenCLManager;
 #[cfg(feature = "opencl")]
 use crate::cl_compute::gpu_device_ids_for_indices;
-use crate::config::{ClumpingDesign, NetworkConfig, NeuromodSignal, apply_clumping_design};
+use crate::config::{
+    ClumpingDesign, NetworkConfig, NeuromodSignal, NmdaGateModel, apply_clumping_design,
+};
 use crate::monitor::{
     self, MonitorHeuristics, SafetySnapshot, update_sys_cache, update_temp_cache,
 };
@@ -4717,13 +4719,24 @@ impl GASearch {
                 &mut hits,
                 &mut total,
             );
-            add_granular(
-                eval_config.aarnn_nmda_voltage_sensitivity as f64,
-                0.02,
-                0.12,
-                &mut hits,
-                &mut total,
-            );
+            match eval_config.aarnn_nmda_gate_model {
+                // Physiological extracellular Mg2+ (plasma to CSF).
+                NmdaGateModel::MgBlock => add_granular(
+                    eval_config.aarnn_nmda_mg_mm,
+                    0.7,
+                    1.2,
+                    &mut hits,
+                    &mut total,
+                ),
+                NmdaGateModel::LegacyInputSigmoid => add_granular(
+                    eval_config.aarnn_nmda_voltage_sensitivity as f64,
+                    0.02,
+                    0.12,
+                    &mut hits,
+                    &mut total,
+                ),
+                NmdaGateModel::Ungated => {}
+            }
             add_bool(
                 eval_config.volume_transmission_enabled,
                 &mut hits,
@@ -5119,6 +5132,10 @@ impl GASearch {
     }
 }
 
+/// GA range for extracellular Mg2+ under the NMDA Mg2+ block (mM): half to
+/// twice the physiological 1 mM, inside the bounds `aarnn::dynamics` applies.
+const GA_NMDA_MG_MM: std::ops::Range<f64> = 0.5..2.0;
+
 fn randomize_config(base: &NetworkConfig, rng: &mut StdRng) -> NetworkConfig {
     let mut cfg = base.clone();
     let design = pick_clumping_design(rng);
@@ -5217,7 +5234,16 @@ fn randomize_config(base: &NetworkConfig, rng: &mut StdRng) -> NetworkConfig {
     cfg.aarnn_gap_junction_strength = rng.random_range(0.0..0.08);
     cfg.aarnn_gap_junction_radius = rng.random_range(0.03..0.4);
     cfg.aarnn_gap_junction_inhibitory_only = rng.random_bool(0.7);
-    cfg.aarnn_nmda_voltage_sensitivity = rng.random_range(0.01..0.15);
+    // The NMDA gate's own parameter: [Mg2+]o for the Mg2+ block (the slope
+    // and reversal are receptor constants and stay at Jahr & Stevens), the
+    // slope for the legacy sigmoid. The gate model itself is the base's.
+    match cfg.aarnn_nmda_gate_model {
+        NmdaGateModel::MgBlock => cfg.aarnn_nmda_mg_mm = rng.random_range(GA_NMDA_MG_MM),
+        NmdaGateModel::LegacyInputSigmoid => {
+            cfg.aarnn_nmda_voltage_sensitivity = rng.random_range(0.01..0.15)
+        }
+        NmdaGateModel::Ungated => {}
+    }
     cfg.volume_transmission_enabled = rng.random_bool(0.6);
     cfg.volume_transmission_radius = rng.random_range(0.1..0.8);
     cfg.volume_transmission_strength = rng.random_range(0.0..0.3);
@@ -5408,7 +5434,14 @@ fn crossover(p1: &NetworkConfig, p2: &NetworkConfig, rng: &mut StdRng) -> Networ
     crossover_field!(aarnn_gap_junction_strength);
     crossover_field!(aarnn_gap_junction_radius);
     crossover_field!(aarnn_gap_junction_inhibitory_only);
-    crossover_field!(aarnn_nmda_voltage_sensitivity);
+    // One gene: the NMDA gate model with its parameters.
+    if rng.random_bool(0.5) {
+        child.aarnn_nmda_gate_model = p2.aarnn_nmda_gate_model;
+        child.aarnn_nmda_voltage_sensitivity = p2.aarnn_nmda_voltage_sensitivity;
+        child.aarnn_nmda_mg_mm = p2.aarnn_nmda_mg_mm;
+        child.aarnn_nmda_mg_slope_per_mv = p2.aarnn_nmda_mg_slope_per_mv;
+        child.aarnn_nmda_e_rev_mv = p2.aarnn_nmda_e_rev_mv;
+    }
     crossover_field!(volume_transmission_enabled);
     crossover_field!(volume_transmission_radius);
     crossover_field!(volume_transmission_strength);
@@ -5708,7 +5741,13 @@ fn mutate(cfg: &mut NetworkConfig, rate: f64, rng: &mut StdRng) {
         cfg.aarnn_gap_junction_inhibitory_only = rng.random_bool(0.7);
         changed = true;
     }
-    mutate_field!(aarnn_nmda_voltage_sensitivity, 0.01..0.15);
+    match cfg.aarnn_nmda_gate_model {
+        NmdaGateModel::MgBlock => mutate_field!(aarnn_nmda_mg_mm, GA_NMDA_MG_MM),
+        NmdaGateModel::LegacyInputSigmoid => {
+            mutate_field!(aarnn_nmda_voltage_sensitivity, 0.01..0.15)
+        }
+        NmdaGateModel::Ungated => {}
+    }
     if rng.random_bool(rate) {
         cfg.volume_transmission_enabled = rng.random_bool(0.6);
         changed = true;

@@ -32,7 +32,7 @@ use ndarray::Array1;
 use serde::{Deserialize, Serialize};
 
 use aarnn_rust::aarnn::dynamics::{
-    SynapticDriveParams, apply_synaptic_filter, precalculate_decays,
+    NmdaGate, SynapticDriveParams, apply_synaptic_filter, precalculate_decays,
 };
 use aarnn_rust::config::AarnnBioParams;
 
@@ -230,7 +230,9 @@ pub fn engine(r: &NgReference, s: &NgStimulus) -> NgTrace {
             &mut n,
             &mut g,
             Some(&vm),
-            r.sensitivity,
+            // The engine reference is pinned to the legacy input gate; the
+            // Mg2+ block is this harness's biological comparison.
+            NmdaGate::legacy(r.sensitivity),
             |_| p,
         );
         tr.state.push(n[0]);
@@ -841,17 +843,17 @@ pub fn scales(r: &NgReference, train: &[NgStimulus]) -> NgScales {
 }
 
 /// Normalised value of each 8-bit SAR code over the signed full scale.
-fn sar_level(i: usize) -> f64 {
+pub(crate) fn sar_level(i: usize) -> f64 {
     i as f64 / 255.0 * 2.0 - 1.0
 }
 
-fn sar_code(x: f64) -> usize {
+pub(crate) fn sar_code(x: f64) -> usize {
     (((x.clamp(-1.0, 1.0) + 1.0) / 2.0 * 255.0).round() as usize).min(255)
 }
 
 /// A value as the 8-bit LUT (and the multiplier's 8-bit SAR) hold it:
 /// 127 steps per sign.
-fn q_lut(x: f64) -> f64 {
+pub(crate) fn q_lut(x: f64) -> f64 {
     (x.clamp(-1.0, 1.0) * 127.0).round() / 127.0
 }
 
@@ -1741,6 +1743,8 @@ pub struct NgExperimentConfig {
     pub device_seeds: usize,
     pub threads: usize,
     pub host_jitter_us: f64,
+    /// Host write latency (MEASURED default, see `HOST_WRITE_LATENCY_US`).
+    pub host_latency_us: f64,
 }
 
 impl Default for NgExperimentConfig {
@@ -1750,6 +1754,7 @@ impl Default for NgExperimentConfig {
             device_seeds: 8,
             threads: 0,
             host_jitter_us: 20.0,
+            host_latency_us: sf::HOST_WRITE_LATENCY_US,
         }
     }
 }
@@ -1919,6 +1924,7 @@ pub fn run(
     let th = NgThresholds::default();
     let tune_cfg = SfSimConfig {
         host_jitter_us: cfg.host_jitter_us,
+        host_latency_us: cfg.host_latency_us,
         ..SfSimConfig::device(util::mix(cfg.seed, util::tag("ng-train-device")))
     };
     let seeds: Vec<u64> = (0..cfg.device_seeds as u64)
@@ -1952,6 +1958,7 @@ pub fn run(
                 dev,
                 &SfSimConfig {
                     host_jitter_us: cfg.host_jitter_us,
+                    host_latency_us: cfg.host_latency_us,
                     ..SfSimConfig::device(s)
                 },
             )
@@ -1994,7 +2001,7 @@ pub fn run(
         assumptions: vec![
             format!(
                 "host write latency {} us (MEASURED, pika serve on crowpi2); jitter {} us 1-sigma (ASSUMED)",
-                sf::HOST_WRITE_LATENCY_US,
+                cfg.host_latency_us,
                 cfg.host_jitter_us
             ),
             "12- and 16-bit converters are ASSUMED external parts".into(),

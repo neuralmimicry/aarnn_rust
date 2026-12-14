@@ -19,6 +19,7 @@ pub mod bom;
 pub mod capacity;
 pub mod comparison;
 pub mod config;
+pub mod discovery;
 pub mod error;
 pub mod events;
 pub mod experiments;
@@ -66,6 +67,7 @@ pub struct App {
     pub shutdown: watch::Receiver<bool>,
     pub http: reqwest::Client,
     pub auth_cache: auth::AuthCache,
+    pub discovery: discovery::Discovery,
 }
 
 impl App {
@@ -89,6 +91,7 @@ impl App {
             shutdown,
             http,
             auth_cache: auth::AuthCache::default(),
+            discovery: discovery::Discovery::new(cfg.discovery.clone(), cfg.state_dir.as_deref()),
             cfg,
         })
     }
@@ -120,6 +123,9 @@ impl App {
 pub async fn background(app: Arc<App>) {
     let a = app.clone();
     let _ = tokio::task::spawn_blocking(move || a.scan_all()).await;
+    if app.discovery.cfg.mode != discovery::Mode::Off {
+        tokio::spawn(discovery::run(app.clone()));
+    }
     let mut shutdown = app.shutdown.clone();
     let mut tail = tokio::time::interval(app.cfg.tail);
     let mut rescan = tokio::time::interval(app.cfg.rescan);
@@ -229,6 +235,21 @@ fn inner_router(app: &Arc<App>) -> Router<Arc<App>> {
         .route("/api/ames/v1/experiments", get(api::experiments))
         .route("/api/ames/v1/experiments/{name}", get(api::experiment))
         .route("/api/ames/v1/capacity", get(api::capacity))
+        .route("/api/ames/v1/discovery", get(api::discovery))
+        .route("/api/ames/v1/discovery/fronts", get(api::discovery_fronts))
+        .route("/api/ames/v1/discovery/best", get(api::discovery_best))
+        .route(
+            "/api/ames/v1/discovery/calibration",
+            get(api::discovery_calibration),
+        )
+        .route(
+            "/api/ames/v1/discovery/registry",
+            get(api::discovery_registry),
+        )
+        .route(
+            "/api/ames/v1/discovery/approvals/{id}",
+            post(api::discovery_approval).layer(fleet_limit),
+        )
         .route("/api/ames/v1/events", get(api::events))
         .route("/api/ames/v1/fpaa/boards", get(api::boards))
         .route(

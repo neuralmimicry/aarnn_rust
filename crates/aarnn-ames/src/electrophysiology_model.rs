@@ -12,8 +12,11 @@
 //!   from the new `v`, the adaptive-threshold offset subtracted from the input
 //!   current, absolute refractoriness that still resets a blocked crossing);
 //! - synapses: the engine's AMPA/NMDA/GABA filter
-//!   (`aarnn::dynamics::apply_synaptic_filter`), with the NMDA sigmoid gate
-//!   evaluated at the *local* compartment voltage instead of the soma;
+//!   (`aarnn::dynamics::apply_synaptic_filter`) in its legacy form, with the
+//!   NMDA sigmoid gate on each deposit evaluated at the *local* compartment
+//!   voltage instead of the soma (the engine's default is now the Mg2+
+//!   block on the NMDA current; this reference keeps the form its recorded
+//!   results were produced with);
 //! - active dendrites: the engine's calcium/plateau kernel
 //!   (`aarnn::dynamics::apply_active_dendritic_compartment`) applied per
 //!   compartment, in a step-size-independent form that equals the engine at
@@ -110,7 +113,8 @@ pub struct Trace {
     pub saturation_fraction: f64,
 }
 
-/// NMDA gate of `aarnn::dynamics::apply_synaptic_filter`.
+/// The legacy NMDA input gate of `aarnn::dynamics::apply_synaptic_filter`
+/// (`aarnn::dynamics::legacy_nmda_input_gate`).
 pub fn nmda_gate(sensitivity: f64, v_mv: f64) -> f64 {
     if sensitivity > 0.0 {
         let x = (sensitivity * (v_mv + 40.0)).clamp(-60.0, 60.0);
@@ -441,7 +445,7 @@ mod tests {
 
     #[test]
     fn synaptic_filter_matches_engine_at_native_step() {
-        use aarnn_rust::aarnn::dynamics::{SynapticDriveParams, apply_synaptic_filter};
+        use aarnn_rust::aarnn::dynamics::{NmdaGate, SynapticDriveParams, apply_synaptic_filter};
         use ndarray::Array1;
         let p = SynapticDriveParams {
             nmda_ratio: 0.25,
@@ -466,7 +470,8 @@ mod tests {
                 &mut n,
                 &mut g,
                 Some(&Array1::from(vec![vm])),
-                0.04,
+                // This model reproduces the legacy input gate.
+                NmdaGate::legacy(0.04),
                 |_| p,
             )[0];
             // AMES order: deposit, read current, decay at step end.

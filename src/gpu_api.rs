@@ -1419,12 +1419,19 @@ impl<'a> ExecuteKernel<'a> {
                 let mut vmem = get!(4, BufF64)
                     .cuda_lock()
                     .ok_or(ClError(CL_INVALID_VALUE))?;
-                let nmda_voltage_sensitivity = get!(5, F64);
-                let decay_ampa = get!(6, F64);
-                let decay_nmda = get!(7, F64);
-                let decay_gaba = get!(8, F64);
-                let nmda_ratio = get!(9, F64);
-                let syn_gain = get!(10, F64);
+                // NMDA gate (aarnn::dynamics::NmdaGateDeviceArgs).
+                let nmda_gate_model = get!(5, I32);
+                let nmda_voltage_sensitivity = get!(6, F64);
+                let nmda_mg_over_kd = get!(7, F64);
+                let nmda_mg_slope = get!(8, F64);
+                let nmda_e_rev = get!(9, F64);
+                let nmda_peak_drive = get!(10, F64);
+                let nmda_v_rest = get!(11, F64);
+                let decay_ampa = get!(12, F64);
+                let decay_nmda = get!(13, F64);
+                let decay_gaba = get!(14, F64);
+                let nmda_ratio = get!(15, F64);
+                let syn_gain = get!(16, F64);
                 unsafe {
                     stream
                         .launch_builder(kernel)
@@ -1433,7 +1440,13 @@ impl<'a> ExecuteKernel<'a> {
                         .arg(&mut *nmda)
                         .arg(&mut *gaba)
                         .arg(&mut *vmem)
+                        .arg(&nmda_gate_model)
                         .arg(&nmda_voltage_sensitivity)
+                        .arg(&nmda_mg_over_kd)
+                        .arg(&nmda_mg_slope)
+                        .arg(&nmda_e_rev)
+                        .arg(&nmda_peak_drive)
+                        .arg(&nmda_v_rest)
                         .arg(&decay_ampa)
                         .arg(&decay_nmda)
                         .arg(&decay_gaba)

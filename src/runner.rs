@@ -27,7 +27,7 @@
 use ndarray::{Array1, Array2, s};
 
 use crate::aarnn::dynamics::{
-    AarnnDecays, ActiveDendriteSpec, DendriteStructureSignal, SynapticDriveParams,
+    AarnnDecays, ActiveDendriteSpec, DendriteStructureSignal, NmdaGate, SynapticDriveParams,
     apply_active_dendritic_compartment, apply_gap_junction_mean_field,
     apply_synaptic_filter as apply_aarnn_synaptic_filter, precalculate_decays,
     sanitize_current_array as sanitize_current_array_ref,
@@ -57,6 +57,7 @@ use crate::aarnn::transmission::{
 #[cfg(feature = "opencl")]
 use crate::cl_compute::{
     Buffer, CL_MEM_READ_ONLY, CL_MEM_READ_WRITE, CL_TRUE, CLBuffers, ExecuteKernel, OpenCLManager,
+    SetNmdaGateArgs,
 };
 use crate::config::{
     AarnnBioParams, AarnnBiomimicryProfile, apply_clumping_layer_defaults,
@@ -795,8 +796,18 @@ fn decode_snapshot_metadata_from_reader<R: Read>(reader: R) -> anyhow::Result<Sn
     }
     let profile_source = serde_json::Value::Object(profile_source);
     let mut net: crate::config::NetworkConfig = serde_json::from_value(net_value)?;
+    crate::aarnn::nmda_retune::prepare_legacy_nmda_fields(&mut net, &present_net_fields);
     if let Some(profile) = infer_snapshot_biomimicry_profile(&profile_source) {
         backfill_aarnn_biomimicry_profile_missing_fields(&mut net, profile, &present_net_fields);
+    }
+    // A snapshot written before the NMDA gate became selectable was tuned
+    // and trained under the legacy gate: give its cell types the NMDA ratios
+    // that carry the same charge under the Mg2+ block (after the profile
+    // backfill, which may supply the legacy sensitivity).
+    if let Some(migration) =
+        crate::aarnn::nmda_retune::migrate_legacy_nmda_tuning(&mut net, &present_net_fields)
+    {
+        migration.log_once();
     }
     // Snapshots without explicit sensory modality tags: classify the
     // connectome's sensory channel names (e.g. `celegans_s_08_light_left`)
@@ -2744,6 +2755,14 @@ impl Runner {
         }
     }
 
+    /// Evolve morphology on the stepping thread (`false`) or in the
+    /// background (`true`, the UI default). Bit-identical comparisons need
+    /// the stepping thread.
+    #[cfg(all(test, feature = "morpho", feature = "growth3d"))]
+    pub(crate) fn set_morpho_async(&mut self, enabled: bool) {
+        self.morpho_async_enabled = enabled;
+    }
+
     /// External readout channels are driven by the hidden source layer. Legacy
     /// profiles retain the historical separate output-layer assignment.
     fn is_output_stage_assigned(&self, output_source_layer: usize) -> bool {
@@ -3015,11 +3034,11 @@ impl Runner {
         nmda: &mut Array1<f64>,
         gaba: &mut Array1<f64>,
         vmem: Option<&Array1<f64>>,
-        nmda_voltage_sensitivity: f64,
+        nmda_gate: NmdaGate,
         bio_vec: Option<&Vec<crate::config::AarnnBioParams>>,
         default_decays: &PrecalculatedDecays,
     ) -> Array1<f64> {
-        apply_aarnn_synaptic_filter(raw, ampa, nmda, gaba, vmem, nmda_voltage_sensitivity, |i| {
+        apply_aarnn_synaptic_filter(raw, ampa, nmda, gaba, vmem, nmda_gate, |i| {
             let (bio, d) = if let Some(bv) = bio_vec {
                 let b = &bv[i];
                 (b, Self::get_decays_static(dt, b))
@@ -3037,26 +3056,21 @@ impl Runner {
         default_bio: &crate::config::AarnnBioParams,
         raw: &Array1<f64>,
         vmem: Option<&Array1<f64>>,
-        nmda_voltage_sensitivity: f64,
+        nmda_gate: NmdaGate,
         bio_vec: Option<&Vec<crate::config::AarnnBioParams>>,
         default_decays: &PrecalculatedDecays,
     ) -> Array1<f64> {
-        crate::aarnn::dynamics::instantaneous_synaptic_charge(
-            raw,
-            vmem,
-            nmda_voltage_sensitivity,
-            |i| {
-                let (bio, d) = if let Some(b) = bio_vec.and_then(|bv| bv.get(i)) {
-                    (b, Self::get_decays_static(dt, b))
-                } else {
-                    (default_bio, *default_decays)
-                };
-                let mut params = SynapticDriveParams::from_bio(bio, d);
-                // Neuromodulation is a depth >= 1 feature.
-                params.neuromod_excitability_gain = 1.0;
-                params
-            },
-        )
+        crate::aarnn::dynamics::instantaneous_synaptic_charge(raw, vmem, nmda_gate, |i| {
+            let (bio, d) = if let Some(b) = bio_vec.and_then(|bv| bv.get(i)) {
+                (b, Self::get_decays_static(dt, b))
+            } else {
+                (default_bio, *default_decays)
+            };
+            let mut params = SynapticDriveParams::from_bio(bio, d);
+            // Neuromodulation is a depth >= 1 feature.
+            params.neuromod_excitability_gain = 1.0;
+            params
+        })
     }
 
     /// Baseline modulator levels.
@@ -7804,7 +7818,7 @@ impl Runner {
     /// Import a `NetworkConfig` from JSON and reset internal caches safely.
     #[allow(dead_code)]
     pub fn import_config_json(&mut self, s: &str) -> anyhow::Result<()> {
-        let mut cfg: crate::config::NetworkConfig = serde_json::from_str(s)?;
+        let mut cfg = crate::aarnn::nmda_retune::network_config_from_json_str(s)?;
         cfg.deployment.migrate_legacy_import();
         // Apply config and reset runner keeping current weights/topology
         self.net = cfg;
@@ -8877,8 +8891,13 @@ impl Runner {
             }
         }
 
+        // Cells still migrating towards their layer are part of the persisted
+        // developmental state; the reset below clears them.
+        #[cfg(feature = "growth3d")]
+        let imported_early_cells = std::mem::take(&mut self.topo.early_cells);
         // Clear all runtime state after structural update
-        self.reset_with_morphology_rebuild(!has_snapshot_morphology);
+        #[cfg_attr(not(feature = "growth3d"), allow(unused_variables))]
+        let topology_kept = self.reset_with_morphology_rebuild(!has_snapshot_morphology);
         #[cfg(feature = "growth3d")]
         // reset clears dynamic values but does not rebuild per-neuron biology;
         // restore it from the authoritative imported topology before applying
@@ -8887,6 +8906,13 @@ impl Runner {
         // Per-type presets are only known after the topology biology sync.
         self.settle_izh_resting_state();
         if let Some(runtime_state) = snapshot_runtime_state {
+            // A full-state restore resumes their migration (the restored
+            // early-cell id counter already accounts for them). They refer to
+            // the imported topology, so a rebuilt one drops them as before.
+            #[cfg(feature = "growth3d")]
+            if topology_kept {
+                self.topo.early_cells = imported_early_cells;
+            }
             self.apply_snapshot_runtime_state(runtime_state);
             // Restored route delays were quantised for the exporting run's
             // depth/dt; re-quantise them for this configuration on the next
@@ -9081,8 +9107,11 @@ impl Runner {
         self.reset_with_morphology_rebuild(true);
     }
 
+    /// Clears all runtime state. Returns whether the 3D topology was kept
+    /// (`false`: it no longer matched the state dimensions and was rebuilt).
     #[allow(unused_variables)]
-    fn reset_with_morphology_rebuild(&mut self, rebuild_morphology: bool) {
+    fn reset_with_morphology_rebuild(&mut self, rebuild_morphology: bool) -> bool {
+        let mut topology_kept = true;
         self.t = 0;
         self.t_ms = 0.0;
         self.theta_phase = 0.0;
@@ -9165,6 +9194,7 @@ impl Runner {
                 });
             if !topo_matches_state {
                 self.rebuild_default_topology();
+                topology_kept = false;
             }
             self.topo.early_cells.clear();
             // reset spike histories to one zero frame with current sizes
@@ -9293,6 +9323,7 @@ impl Runner {
         self.conn_presence_out.fill(0);
         self.reset_presence_ledger();
         self.note_structure_changed("structure_changed/reset_presence");
+        topology_kept
     }
 
     /// Switch learning rule and clear pre/post traces to avoid bias.
@@ -13225,8 +13256,11 @@ impl Runner {
         let syn_decay_nmda = default_decays.syn_decay_nmda;
         #[allow(unused_variables)]
         let syn_decay_gaba = default_decays.syn_decay_gaba;
+        // NMDA voltage dependence for this step (legacy input sigmoid by
+        // default until the retune lands; Mg2+ block when selected).
+        let nmda_gate = NmdaGate::from_network(&self.net);
         #[allow(unused_variables)]
-        let nmda_voltage_sensitivity = self.net.aarnn_nmda_voltage_sensitivity.max(0.0) as f64;
+        let nmda_gate_device = nmda_gate.device_args();
         let homeo_decay = default_decays.homeo_decay;
         let base_homeo_target = default_decays.base_homeo_target;
         let izh_refractory_steps = default_decays.izh_refractory_steps;
@@ -14084,7 +14118,7 @@ impl Runner {
                                             .set_arg(&mut *n_ptr)
                                             .set_arg(&mut *g_ptr)
                                             .set_arg(&h0_buf.v)
-                                            .set_arg(&nmda_voltage_sensitivity)
+                                            .set_nmda_gate_args(&nmda_gate_device)
                                             .set_arg(&syn_decay_ampa)
                                             .set_arg(&syn_decay_nmda)
                                             .set_arg(&syn_decay_gaba)
@@ -14485,7 +14519,7 @@ impl Runner {
                                                 .set_arg(&mut *n_ptr)
                                                 .set_arg(&mut *g_ptr)
                                                 .set_arg(&h0_buf.v)
-                                                .set_arg(&nmda_voltage_sensitivity)
+                                                .set_nmda_gate_args(&nmda_gate_device)
                                                 .set_arg(&syn_decay_ampa)
                                                 .set_arg(&syn_decay_nmda)
                                                 .set_arg(&syn_decay_gaba)
@@ -15004,7 +15038,7 @@ impl Runner {
                         &self.net.aarnn_bio,
                         &raw,
                         Some(&self.v_h[0]),
-                        self.net.aarnn_nmda_voltage_sensitivity.max(0.0) as f64,
+                        nmda_gate,
                         #[cfg(feature = "growth3d")]
                         Some(&self.bio_h[0]),
                         #[cfg(not(feature = "growth3d"))]
@@ -15030,7 +15064,7 @@ impl Runner {
                     &mut self.syn_nmda_h[0],
                     &mut self.syn_gaba_h[0],
                     Some(&self.v_h[0]),
-                    self.net.aarnn_nmda_voltage_sensitivity.max(0.0) as f64,
+                    nmda_gate,
                     #[cfg(feature = "growth3d")]
                     Some(&self.bio_h[0]),
                     #[cfg(not(feature = "growth3d"))]
@@ -15043,7 +15077,7 @@ impl Runner {
                     &self.net.aarnn_bio,
                     &i_h0,
                     Some(&self.v_h[0]),
-                    self.net.aarnn_nmda_voltage_sensitivity.max(0.0) as f64,
+                    nmda_gate,
                     #[cfg(feature = "growth3d")]
                     Some(&self.bio_h[0]),
                     #[cfg(not(feature = "growth3d"))]
@@ -15553,7 +15587,7 @@ impl Runner {
                                                 .set_arg(n)
                                                 .set_arg(g)
                                                 .set_arg(&buf_cur.v)
-                                                .set_arg(&nmda_voltage_sensitivity)
+                                                .set_nmda_gate_args(&nmda_gate_device)
                                                 .set_arg(&syn_decay_ampa)
                                                 .set_arg(&syn_decay_nmda)
                                                 .set_arg(&syn_decay_gaba)
@@ -15723,7 +15757,7 @@ impl Runner {
                                                         .set_arg(n)
                                                         .set_arg(g)
                                                         .set_arg(&buf_cur.v)
-                                                        .set_arg(&nmda_voltage_sensitivity)
+                                                        .set_nmda_gate_args(&nmda_gate_device)
                                                         .set_arg(&syn_decay_ampa)
                                                         .set_arg(&syn_decay_nmda)
                                                         .set_arg(&syn_decay_gaba)
@@ -15999,7 +16033,7 @@ impl Runner {
                                                     .set_arg(&mut *n_ptr)
                                                     .set_arg(&mut *g_ptr)
                                                     .set_arg(&buf_cur.v)
-                                                    .set_arg(&nmda_voltage_sensitivity)
+                                                    .set_nmda_gate_args(&nmda_gate_device)
                                                     .set_arg(&syn_decay_ampa)
                                                     .set_arg(&syn_decay_nmda)
                                                     .set_arg(&syn_decay_gaba)
@@ -16372,7 +16406,7 @@ impl Runner {
                                                             .set_arg(&mut *n_ptr)
                                                             .set_arg(&mut *g_ptr)
                                                             .set_arg(&buf_cur.v)
-                                                            .set_arg(&nmda_voltage_sensitivity)
+                                                            .set_nmda_gate_args(&nmda_gate_device)
                                                             .set_arg(&syn_decay_ampa)
                                                             .set_arg(&syn_decay_nmda)
                                                             .set_arg(&syn_decay_gaba)
@@ -17223,7 +17257,7 @@ impl Runner {
                             &self.net.aarnn_bio,
                             &raw,
                             Some(&self.v_h[l]),
-                            self.net.aarnn_nmda_voltage_sensitivity.max(0.0) as f64,
+                            nmda_gate,
                             #[cfg(feature = "growth3d")]
                             Some(&self.bio_h[l]),
                             #[cfg(not(feature = "growth3d"))]
@@ -17247,7 +17281,7 @@ impl Runner {
                         &mut self.syn_nmda_h[l],
                         &mut self.syn_gaba_h[l],
                         Some(&self.v_h[l]),
-                        self.net.aarnn_nmda_voltage_sensitivity.max(0.0) as f64,
+                        nmda_gate,
                         #[cfg(feature = "growth3d")]
                         Some(&self.bio_h[l]),
                         #[cfg(not(feature = "growth3d"))]
@@ -17266,7 +17300,7 @@ impl Runner {
                         &self.net.aarnn_bio,
                         &combined,
                         Some(&self.v_h[l]),
-                        self.net.aarnn_nmda_voltage_sensitivity.max(0.0) as f64,
+                        nmda_gate,
                         #[cfg(feature = "growth3d")]
                         Some(&self.bio_h[l]),
                         #[cfg(not(feature = "growth3d"))]
@@ -17884,7 +17918,7 @@ impl Runner {
                                             .set_arg(&mut *n_ptr)
                                             .set_arg(&mut *g_ptr)
                                             .set_arg(&buf_o.v)
-                                            .set_arg(&nmda_voltage_sensitivity)
+                                            .set_nmda_gate_args(&nmda_gate_device)
                                             .set_arg(&syn_decay_ampa)
                                             .set_arg(&syn_decay_nmda)
                                             .set_arg(&syn_decay_gaba)
@@ -18135,7 +18169,7 @@ impl Runner {
                                             .set_arg(&mut *n_ptr)
                                             .set_arg(&mut *g_ptr)
                                             .set_arg(&o_buf.v)
-                                            .set_arg(&nmda_voltage_sensitivity)
+                                            .set_nmda_gate_args(&nmda_gate_device)
                                             .set_arg(&syn_decay_ampa)
                                             .set_arg(&syn_decay_nmda)
                                             .set_arg(&syn_decay_gaba)
@@ -18577,7 +18611,7 @@ impl Runner {
                     &self.net.aarnn_bio,
                     &raw,
                     Some(&self.v_o),
-                    self.net.aarnn_nmda_voltage_sensitivity.max(0.0) as f64,
+                    nmda_gate,
                     #[cfg(feature = "growth3d")]
                     Some(&self.bio_o),
                     #[cfg(not(feature = "growth3d"))]
@@ -18597,7 +18631,7 @@ impl Runner {
                 &mut self.syn_nmda_o,
                 &mut self.syn_gaba_o,
                 Some(&self.v_o),
-                self.net.aarnn_nmda_voltage_sensitivity.max(0.0) as f64,
+                nmda_gate,
                 #[cfg(feature = "growth3d")]
                 Some(&self.bio_o),
                 #[cfg(not(feature = "growth3d"))]
@@ -18610,7 +18644,7 @@ impl Runner {
                 &self.net.aarnn_bio,
                 &i_o,
                 Some(&self.v_o),
-                self.net.aarnn_nmda_voltage_sensitivity.max(0.0) as f64,
+                nmda_gate,
                 #[cfg(feature = "growth3d")]
                 Some(&self.bio_o),
                 #[cfg(not(feature = "growth3d"))]
@@ -20279,12 +20313,17 @@ impl Runner {
                 let removal_delay = self.net.neuron_removal_delay_ms;
                 let mut to_remove: Option<(usize, usize)> = None;
                 for l in 0..num_h_layers {
+                    // Removal is a structural decision of the layer's owner.
+                    // A layer shard holds only a replica of the other layers
+                    // (applying their owners' removals to it is plan M4).
+                    let owned = self.is_layer_assigned(l);
                     for j in 0..bouton_counts[l].len() {
                         if bouton_counts[l][j] > 0 {
                             self.since_last_bouton_ms[l][j] = 0.0;
                         } else {
                             self.since_last_bouton_ms[l][j] += dt_ms;
-                            if self.since_last_bouton_ms[l][j] >= removal_delay
+                            if owned
+                                && self.since_last_bouton_ms[l][j] >= removal_delay
                                 && to_remove.is_none()
                             {
                                 // Only remove if it's not the last hidden neuron
@@ -20333,8 +20372,11 @@ impl Runner {
             let io_interval = (self.net.development_io_formation_interval_ms
                 * stage_policy.io_formation_interval_scale.max(0.0))
             .max(0.0) as f64;
-            // Sensory formation: target_in_layer exists
-            if self.net.num_hidden_layers > target_in_layer && self.layer_size(target_in_layer) > 0
+            // Sensory formation: target_in_layer exists. The owner of that
+            // layer decides it (the sensory weights are its input rows).
+            if self.net.num_hidden_layers > target_in_layer
+                && self.layer_size(target_in_layer) > 0
+                && self.is_layer_assigned(target_in_layer)
             {
                 let growth_capacity_available = self.net.max_total_neurons == 0
                     || !self.net.io_channels_are_biological
@@ -20355,9 +20397,11 @@ impl Runner {
                     }
                 }
             }
-            // Output formation: target_out_layer exists
+            // Output formation: target_out_layer exists. The output stage's
+            // owner decides it.
             if self.net.num_hidden_layers > target_out_layer
                 && self.layer_size(target_out_layer) > 0
+                && self.owns_output_stage()
             {
                 let growth_capacity_available = self.net.max_total_neurons == 0
                     || !self.net.io_channels_are_biological
@@ -24584,6 +24628,19 @@ impl Runner {
             && self.net.growth_enabled
     }
 
+    /// Whether this runner advances a migrating cell: it executes the cell's
+    /// layers (same rule as forming one; a layer shard never deepens).
+    #[cfg(feature = "growth3d")]
+    fn executes_early_cell(&self, cell: &EarlyCell3D) -> bool {
+        if self.layer_range.is_none() {
+            return true;
+        }
+        self.is_layer_assigned(cell.source_layer)
+            && (cell.target_layer == cell.source_layer
+                || (cell.target_layer < self.net.num_hidden_layers
+                    && self.is_layer_assigned(cell.target_layer)))
+    }
+
     #[cfg(feature = "growth3d")]
     #[inline]
     fn next_early_cell_id(&mut self) -> u64 {
@@ -24754,6 +24811,13 @@ impl Runner {
         let mut matured: Vec<EarlyCell3D> = Vec::new();
         let mut idx = 0usize;
         while idx < self.topo.early_cells.len() {
+            // A layer shard restored from a whole-network snapshot holds the
+            // other owners' migrating cells as a replica; their owners
+            // advance and mature them.
+            if !self.executes_early_cell(&self.topo.early_cells[idx]) {
+                idx += 1;
+                continue;
+            }
             let cell = &mut self.topo.early_cells[idx];
             let maturation = cell.maturation_ms.max(1.0);
             cell.age_ms = (cell.age_ms + dt).min(maturation);
@@ -28512,77 +28576,84 @@ mod tests {
         if std::env::var("NM_ENABLE_OPENCL_IN_TESTS").ok().as_deref() != Some("1") {
             return;
         }
-        let lif = LIFParams::default();
-        let stdp = STDPParams::default();
-        let mut net = NetworkConfig::default();
-        net.clumping_design = crate::config::ClumpingDesign::None;
-        net.brain_regions = Vec::new();
-        net.num_sensory_neurons = 4;
-        net.num_hidden_layers = 1;
-        net.num_hidden_per_layer_initial = 2;
-        net.num_output_neurons = 2;
-        net.growth_enabled = false;
-        net.use_morphology = false;
-        net.use_aarnn_delays = false;
-        net.aarnn_synaptic_energy_randomness = 0.0;
-        // Exercise the voltage dependent NMDA branch through the actual runner
-        // dispatch, rather than only through the standalone kernel gate.
-        net.aarnn_nmda_voltage_sensitivity = 0.05;
+        for model in [
+            crate::config::NmdaGateModel::MgBlock,
+            crate::config::NmdaGateModel::LegacyInputSigmoid,
+        ] {
+            let lif = LIFParams::default();
+            let stdp = STDPParams::default();
+            let mut net = NetworkConfig::default();
+            net.clumping_design = crate::config::ClumpingDesign::None;
+            net.brain_regions = Vec::new();
+            net.num_sensory_neurons = 4;
+            net.num_hidden_layers = 1;
+            net.num_hidden_per_layer_initial = 2;
+            net.num_output_neurons = 2;
+            net.growth_enabled = false;
+            net.use_morphology = false;
+            net.use_aarnn_delays = false;
+            net.aarnn_synaptic_energy_randomness = 0.0;
+            // Exercise the voltage dependent NMDA branch through the actual runner
+            // dispatch, rather than only through the standalone kernel gate:
+            // the Mg2+ block and the legacy input sigmoid (the default).
+            net.aarnn_nmda_gate_model = model;
+            net.aarnn_nmda_voltage_sensitivity = 0.05;
 
-        let mut gpu = Runner::new(lif, stdp, net.clone(), NeuronModel::Aarnn, Learning::Aarnn);
-        assert!(
-            gpu.cl.is_some(),
-            "opt-in parity test requires an accelerator"
-        );
-        let snapshot = gpu
-            .export_network_json()
-            .expect("GPU runner snapshot should serialize");
-        let mut cpu = Runner::new(lif, stdp, net, NeuronModel::Aarnn, Learning::Aarnn);
-        cpu.import_network_json(&snapshot)
-            .expect("reference runner should import the GPU snapshot");
-        cpu.cl = None;
-        let input = [1i8, 0, 1, 0];
-        let gpu_out = gpu.step(Some(&input));
-        let cpu_out = cpu.step(Some(&input));
-        assert_eq!(gpu_out.spk_h, cpu_out.spk_h);
-        assert_eq!(gpu_out.spk_o, cpu_out.spk_o);
-        for (gpu_v, cpu_v) in gpu.v_h.iter().zip(cpu.v_h.iter()) {
-            for (a, b) in gpu_v.iter().zip(cpu_v.iter()) {
-                assert!(
-                    (a - b).abs() <= 1.0e-4,
-                    "hidden voltage diverged: {a} vs {b}"
-                );
-            }
-        }
-        for (layer, (gpu_u, cpu_u)) in gpu
-            .u_h
-            .as_ref()
-            .unwrap()
-            .iter()
-            .zip(cpu.u_h.as_ref().unwrap())
-            .enumerate()
-        {
-            for (index, (a, b)) in gpu_u.iter().zip(cpu_u.iter()).enumerate() {
-                assert!(
-                    (a - b).abs() <= 1.0e-4,
-                    "hidden recovery diverged at ({layer},{index}): {a} vs {b}; currents {:?} / {:?}; spikes {:?} / {:?}",
-                    gpu.last_i_h0,
-                    cpu.last_i_h0,
-                    gpu.last_spk_h,
-                    cpu.last_spk_h
-                );
-            }
-        }
-        for (a, b) in gpu.thr_offset_h[0].iter().zip(cpu.thr_offset_h[0].iter()) {
+            let mut gpu = Runner::new(lif, stdp, net.clone(), NeuronModel::Aarnn, Learning::Aarnn);
             assert!(
-                (a - b).abs() <= 1.0e-10,
-                "adaptive threshold diverged: {a} vs {b}"
+                gpu.cl.is_some(),
+                "opt-in parity test requires an accelerator"
+            );
+            let snapshot = gpu
+                .export_network_json()
+                .expect("GPU runner snapshot should serialize");
+            let mut cpu = Runner::new(lif, stdp, net, NeuronModel::Aarnn, Learning::Aarnn);
+            cpu.import_network_json(&snapshot)
+                .expect("reference runner should import the GPU snapshot");
+            cpu.cl = None;
+            let input = [1i8, 0, 1, 0];
+            let gpu_out = gpu.step(Some(&input));
+            let cpu_out = cpu.step(Some(&input));
+            assert_eq!(gpu_out.spk_h, cpu_out.spk_h);
+            assert_eq!(gpu_out.spk_o, cpu_out.spk_o);
+            for (gpu_v, cpu_v) in gpu.v_h.iter().zip(cpu.v_h.iter()) {
+                for (a, b) in gpu_v.iter().zip(cpu_v.iter()) {
+                    assert!(
+                        (a - b).abs() <= 1.0e-4,
+                        "hidden voltage diverged: {a} vs {b}"
+                    );
+                }
+            }
+            for (layer, (gpu_u, cpu_u)) in gpu
+                .u_h
+                .as_ref()
+                .unwrap()
+                .iter()
+                .zip(cpu.u_h.as_ref().unwrap())
+                .enumerate()
+            {
+                for (index, (a, b)) in gpu_u.iter().zip(cpu_u.iter()).enumerate() {
+                    assert!(
+                        (a - b).abs() <= 1.0e-4,
+                        "hidden recovery diverged at ({layer},{index}): {a} vs {b}; currents {:?} / {:?}; spikes {:?} / {:?}",
+                        gpu.last_i_h0,
+                        cpu.last_i_h0,
+                        gpu.last_spk_h,
+                        cpu.last_spk_h
+                    );
+                }
+            }
+            for (a, b) in gpu.thr_offset_h[0].iter().zip(cpu.thr_offset_h[0].iter()) {
+                assert!(
+                    (a - b).abs() <= 1.0e-10,
+                    "adaptive threshold diverged: {a} vs {b}"
+                );
+            }
+            assert_eq!(
+                gpu.izh_refr_h.as_ref().unwrap()[0],
+                cpu.izh_refr_h.as_ref().unwrap()[0]
             );
         }
-        assert_eq!(
-            gpu.izh_refr_h.as_ref().unwrap()[0],
-            cpu.izh_refr_h.as_ref().unwrap()[0]
-        );
     }
 
     #[test]
@@ -33761,9 +33832,10 @@ mod tests {
         net.p_release_default = 1.0;
         net.aarnn_release_prob_heterogeneity = 0.0;
         // Unit gain, no NMDA voltage gate and no short-term depression, so
-        // the charge per unit weight is fixed (about 29 step-currents).
+        // the charge per unit weight is fixed (about 29 step-currents). The
+        // Mg2+ block would make it depend on the membrane potential.
         net.aarnn_bio.synaptic_gain = 1.0;
-        net.aarnn_nmda_voltage_sensitivity = 0.0;
+        net.aarnn_nmda_gate_model = crate::config::NmdaGateModel::Ungated;
         net.aarnn_bio.stp_enabled = false;
         // The production weight maintenance: 2 % per step toward a summed
         // input strength of 1.0, plus the rate homeostat (fast here).
@@ -33990,50 +34062,52 @@ mod tests {
     }
 
     /// Depth 0 delivers the same synaptic charge per event as the filtered
-    /// AMPA/NMDA/GABA path (summed over the kernel), only without its shape.
+    /// AMPA/NMDA/GABA path (summed over the kernel), only without its shape,
+    /// under every NMDA gate form (at a constant membrane potential).
     #[test]
     fn depth0_charge_matches_filtered_kernel_integral() {
         let bio = AarnnBioParams::default();
         let d = Runner::get_decays_static(1.0, &bio);
         let raw = Array1::from_vec(vec![0.7, -0.4]);
         let v = Array1::from_vec(vec![-65.0, -65.0]);
-        let sens = 0.02;
-        let instant =
-            Runner::apply_depth0_synaptic_charge(1.0, &bio, &raw, Some(&v), sens, None, &d);
-        let mut ampa = Array1::zeros(2);
-        let mut nmda = Array1::zeros(2);
-        let mut gaba = Array1::zeros(2);
-        let mut total = Array1::<f64>::zeros(2);
-        let mut input = raw.clone();
-        for _ in 0..20_000 {
-            let out = Runner::apply_synaptic_filter(
-                1.0,
-                &bio,
-                &input,
-                &mut ampa,
-                &mut nmda,
-                &mut gaba,
-                Some(&v),
-                sens,
-                None,
-                &d,
-            );
-            total += &out;
-            input.fill(0.0);
-        }
-        // Neuromodulation is a depth >= 1 feature; remove its static gain.
-        let neuromod = if bio.neuromodulation_enabled {
-            bio.acetylcholine_gain
-        } else {
-            1.0
-        };
-        for i in 0..2 {
-            assert!(
-                (instant[i] - total[i] / neuromod).abs() < 1.0e-6 * total[i].abs().max(1.0),
-                "{} vs {}",
-                instant[i],
-                total[i]
-            );
+        for gate in [NmdaGate::default(), NmdaGate::legacy(0.02)] {
+            let instant =
+                Runner::apply_depth0_synaptic_charge(1.0, &bio, &raw, Some(&v), gate, None, &d);
+            let mut ampa = Array1::zeros(2);
+            let mut nmda = Array1::zeros(2);
+            let mut gaba = Array1::zeros(2);
+            let mut total = Array1::<f64>::zeros(2);
+            let mut input = raw.clone();
+            for _ in 0..20_000 {
+                let out = Runner::apply_synaptic_filter(
+                    1.0,
+                    &bio,
+                    &input,
+                    &mut ampa,
+                    &mut nmda,
+                    &mut gaba,
+                    Some(&v),
+                    gate,
+                    None,
+                    &d,
+                );
+                total += &out;
+                input.fill(0.0);
+            }
+            // Neuromodulation is a depth >= 1 feature; remove its static gain.
+            let neuromod = if bio.neuromodulation_enabled {
+                bio.acetylcholine_gain
+            } else {
+                1.0
+            };
+            for i in 0..2 {
+                assert!(
+                    (instant[i] - total[i] / neuromod).abs() < 1.0e-6 * total[i].abs().max(1.0),
+                    "{gate:?}: {} vs {}",
+                    instant[i],
+                    total[i]
+                );
+            }
         }
     }
 
@@ -35033,5 +35107,263 @@ mod slow_maintenance_tests {
             assert_eq!(fast.w_hh_bwd[l], reference.w_hh_bwd[l], "round {round}");
         }
         assert!(rounds_with_changes > 0);
+    }
+}
+
+/// Structural ownership on layer shards, and the C. elegans population cap.
+#[cfg(all(test, feature = "growth3d", feature = "morpho"))]
+pub(crate) mod ownership_tests {
+    use super::*;
+
+    /// Hidden cell of layer 1 left without morphology, so pruning removes it.
+    pub(crate) const PRUNED_CELL: (usize, usize) = (1, 3);
+
+    /// A small shared-brain-like network with growth, morphology growth,
+    /// pruning, plasticity and neuromodulation on, exported as a snapshot.
+    /// [`PRUNED_CELL`] has no axon, dendrite or synapse.
+    pub(crate) fn growth_heavy_snapshot() -> String {
+        static BUILT: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+        BUILT
+            .get_or_init(|| {
+                let mut net = NetworkConfig::default();
+                crate::config::apply_aarnn_human_biomimicry_defaults(&mut net);
+                net.clumping_design = crate::config::ClumpingDesign::None;
+                net.brain_regions = Vec::new();
+                net.num_sensory_neurons = 6;
+                net.num_output_neurons = 4;
+                net.num_hidden_layers = 2;
+                net.num_hidden_per_layer_initial = 10;
+                net.max_layers = 2;
+                net.max_total_neurons = 0;
+                net.growth_enabled = true;
+                net.use_morphology = true;
+                net.morpho_growth_enabled = true;
+                net.saturation_threshold = 0.01;
+                net.saturation_window_ms = 10.0;
+                net.growth_cooldown_ms = 0.0;
+                net.global_growth_cooldown_ms = 0.0;
+                net.spontaneous_neuron_interval_ms = 15.0;
+                net.development_stage_mode = DevelopmentStageMode::Manual;
+                net.development_stage = DevelopmentStage::RefinementPruning;
+                net.development_growth_interval_ms = 2.0;
+                net.development_pruning_interval_ms = 2.0;
+                net.neuron_removal_delay_ms = 4.0;
+                net.aarnn_plasticity_enabled = true;
+                net.aarnn_neuromod_transmission_enabled = true;
+                net.aarnn_neuromod_env_enabled = true;
+                let mut r = Runner::new(
+                    LIFParams::default(),
+                    STDPParams::default(),
+                    net,
+                    NeuronModel::Aarnn,
+                    Learning::Aarnn,
+                );
+                r.set_dt(1.0);
+                let (l, j) = PRUNED_CELL;
+                if let Some(axon) = r.morph.axons.get_mut(l).and_then(|layer| layer.get_mut(j)) {
+                    axon.segments.clear();
+                }
+                if let Some(dendrite) = r
+                    .morph
+                    .dendrites
+                    .get_mut(l)
+                    .and_then(|layer| layer.get_mut(j))
+                {
+                    dendrite.tree.branches.clear();
+                }
+                r.morph.synapses.retain(|syn| {
+                    !((syn.pre_layer == l as isize && syn.pre_id == j)
+                        || (syn.post_layer == l as isize && syn.post_id == j))
+                });
+                r.rng = fastrand::Rng::with_seed(0x5eed);
+                serde_json::to_string(&r.snapshot()).expect("snapshot")
+            })
+            .clone()
+    }
+
+    /// A runner restored from `json`, executing `range` (`None`: a single
+    /// node), with morphology evolved on the stepping thread.
+    pub(crate) fn runner_from_snapshot(
+        json: &str,
+        range: Option<std::ops::Range<usize>>,
+    ) -> Runner {
+        let mut r = Runner::new(
+            LIFParams::default(),
+            STDPParams::default(),
+            NetworkConfig::default(),
+            NeuronModel::Aarnn,
+            Learning::Aarnn,
+        );
+        r.import_network_json(json).expect("import test network");
+        r.set_morpho_async(false);
+        r.layer_range = range;
+        r
+    }
+
+    pub(crate) fn drive(step: usize, n: usize) -> Vec<i8> {
+        (0..n)
+            .map(|i| i8::from((step * 7 + i * 3) % 5 < 2))
+            .collect()
+    }
+
+    /// The runner's complete state with its execution range left out.
+    pub(crate) fn comparable(r: &Runner) -> String {
+        let mut snapshot = r.snapshot();
+        snapshot.layer_range = None;
+        serde_json::to_string(&snapshot).expect("snapshot")
+    }
+
+    /// [`comparable`] without the derived point-only anatomy. Stepping never
+    /// updates that reconstruction; every snapshot import rebuilds it from
+    /// the imported topology, so a runner restored from another's snapshot
+    /// holds a newer one than the runner it was taken from.
+    pub(crate) fn comparable_simulation(r: &Runner) -> String {
+        let mut snapshot = r.snapshot();
+        snapshot.layer_range = None;
+        snapshot.procedural_reconstruction = None;
+        snapshot.procedural_reconstruction_error = None;
+        serde_json::to_string(&snapshot).expect("snapshot")
+    }
+
+    #[test]
+    fn a_layer_shard_advances_only_its_own_migrating_cells() {
+        let json = growth_heavy_snapshot();
+        let mut shard = runner_from_snapshot(&json, Some(0..1));
+        let cell = |id, source_layer, target_layer| EarlyCell3D {
+            id,
+            source_layer,
+            source_parent: 0,
+            target_layer,
+            x: 0.0,
+            y: 0.0,
+            z: 0.0,
+            start_x: 0.0,
+            start_y: 0.0,
+            start_z: 0.0,
+            target_x: 0.1,
+            target_y: 0.1,
+            target_z: 0.1,
+            age_ms: 0.0,
+            maturation_ms: 1_000.0,
+            phase: EarlyCellPhase::Specification,
+            region_name: None,
+            target_type_name: None,
+        };
+        // Its own layer, the next layer's owner's, and one growing out of
+        // the shard into a layer it does not execute.
+        shard.topo.early_cells = vec![cell(1, 0, 0), cell(2, 1, 1), cell(3, 0, 1)];
+        shard.advance_early_cells(10.0);
+        let ages = shard
+            .topo
+            .early_cells
+            .iter()
+            .map(|c| (c.id, c.age_ms))
+            .collect::<Vec<_>>();
+        assert_eq!(ages, vec![(1, 10.0), (2, 0.0), (3, 0.0)]);
+        // A single node advances every migrating cell.
+        let mut single = runner_from_snapshot(&json, None);
+        single.topo.early_cells = vec![cell(1, 0, 0), cell(2, 1, 1), cell(3, 0, 1)];
+        single.advance_early_cells(10.0);
+        assert!(single.topo.early_cells.iter().all(|c| c.age_ms == 10.0));
+    }
+
+    #[test]
+    fn only_the_owner_of_a_layer_removes_its_neurons() {
+        let json = growth_heavy_snapshot();
+        // Upstream owns layer 0; downstream owns layer 1 and the output stage.
+        let mut upstream = runner_from_snapshot(&json, Some(0..1));
+        let mut downstream = runner_from_snapshot(&json, Some(1..3));
+        let replica_size = upstream.layer_size(PRUNED_CELL.0);
+        let mut owner_removed = false;
+        for step in 0..60 {
+            upstream.step(Some(&drive(step, 6)));
+            let before = downstream.layer_size(PRUNED_CELL.0);
+            downstream.step(None);
+            owner_removed |= downstream.layer_size(PRUNED_CELL.0) < before;
+            assert_eq!(
+                upstream.layer_size(PRUNED_CELL.0),
+                replica_size,
+                "step {step}: a shard never prunes a layer it does not own"
+            );
+        }
+        assert!(owner_removed, "the layer's owner prunes the cell");
+    }
+
+    fn remove_and_resync(r: &mut Runner, l: usize, j: usize) {
+        r.remove_neuron_in_layer(l, j);
+        let (in_l, out_l) = r.get_io_layers();
+        r.ensure_state_dimensions();
+        r.ensure_weight_dimensions(in_l, out_l);
+        r.sync_presence_sizes();
+        for l in 0..r.net.num_hidden_layers {
+            let want = r.layer_size(l);
+            r.extend_history_frames(l, want);
+        }
+        r.recalc_hist_len_and_resize();
+    }
+
+    /// Steps until the population reaches `target`, checking the cap after
+    /// every step. Returns the steps taken.
+    fn grow_to(r: &mut Runner, target: usize, cap: usize, budget: usize) -> usize {
+        for step in 0..budget {
+            if r.total_neurons() >= target {
+                return step;
+            }
+            r.step(Some(&drive(step, r.net.num_sensory_neurons)));
+            assert!(
+                r.total_neurons() <= cap,
+                "step {step}: {} neurons exceed the cap of {cap}",
+                r.total_neurons()
+            );
+        }
+        panic!(
+            "population {} did not reach {target} in {budget} steps",
+            r.total_neurons()
+        );
+    }
+
+    #[test]
+    fn celegans_growth_refills_to_302_and_never_exceeds_it() {
+        let mut net = NetworkConfig::default();
+        crate::config::apply_aarnn_celegans_biomimicry_defaults(&mut net);
+        assert!(net.growth_enabled, "C. elegans keeps growth on");
+        assert_eq!(net.max_total_neurons, 302);
+        assert!(!net.io_channels_are_biological);
+        net.num_hidden_layers = 1;
+        net.num_hidden_per_layer_initial = 299;
+        net.num_sensory_neurons = 4;
+        net.num_output_neurons = 4;
+        // Growth decisions do not need morphology; it only slows the test.
+        net.use_morphology = false;
+        net.morpho_growth_enabled = false;
+        net.spontaneous_neuron_interval_ms = 1.0;
+        net.growth_cooldown_ms = 0.0;
+        net.global_growth_cooldown_ms = 0.0;
+        net.saturation_threshold = 0.01;
+        let mut r = Runner::new(
+            LIFParams::default(),
+            STDPParams::default(),
+            net,
+            NeuronModel::Aarnn,
+            Learning::Aarnn,
+        );
+        r.set_dt(1.0);
+        assert_eq!(r.total_neurons(), 299);
+        grow_to(&mut r, 302, 302, 4000);
+        assert_eq!(r.total_neurons(), 302, "growth fills the population");
+        // Growth stays on at the cap and adds nothing.
+        for step in 0..200 {
+            r.step(Some(&drive(step, 4)));
+            assert_eq!(r.total_neurons(), 302, "step {step} at the cap");
+        }
+        // Lost cells are replaced up to the cap, never beyond it.
+        remove_and_resync(&mut r, 0, 7);
+        remove_and_resync(&mut r, 0, 120);
+        assert_eq!(r.total_neurons(), 300);
+        grow_to(&mut r, 302, 302, 4000);
+        for step in 0..200 {
+            r.step(Some(&drive(step, 4)));
+            assert_eq!(r.total_neurons(), 302, "step {step} after replacement");
+        }
     }
 }

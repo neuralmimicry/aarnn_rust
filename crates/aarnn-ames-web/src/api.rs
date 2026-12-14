@@ -126,7 +126,7 @@ pub async fn metrics(State(app): AppState) -> Response {
                     .scan_errors
                     .load(std::sync::atomic::Ordering::Relaxed),
             },
-        )
+        ) + &crate::discovery::metrics(&app2)
     })
     .await
     .unwrap_or_default();
@@ -743,4 +743,100 @@ mod tests {
         assert_eq!(super::iso8601(0.0), "1970-01-01T00:00:00Z");
         assert_eq!(super::iso8601(1_796_465_885.2), "2026-12-05T10:18:05Z");
     }
+}
+
+// ---------------------------------------------------------------------------
+// autonomous discovery
+
+async fn discovery_view(app: Arc<App>, f: fn(&App) -> Value) -> Response {
+    match tokio::task::spawn_blocking(move || f(&app)).await {
+        Ok(v) => json_no_store(StatusCode::OK, v),
+        Err(e) => ApiError::internal(format!("discovery worker: {e}")).into_response(),
+    }
+}
+
+/// The loop's state: mode, gates, priorities, queue, decisions with
+/// reasons, promotions, hardware windows waiting for a person, adviser
+/// notes.
+pub async fn discovery(State(app): AppState) -> Response {
+    discovery_view(app, crate::discovery::overview).await
+}
+
+/// Ranked candidates per kernel, context and device (Pareto fronts).
+pub async fn discovery_fronts(State(app): AppState) -> Response {
+    discovery_view(app, crate::discovery::fronts).await
+}
+
+/// The best-known design per kernel and context: what orchestrators pull.
+pub async fn discovery_best(State(app): AppState) -> Response {
+    discovery_view(app, crate::discovery::best_known).await
+}
+
+/// Measured-over-predicted history and drift from hardware records.
+pub async fn discovery_calibration(State(app): AppState) -> Response {
+    discovery_view(app, |a| {
+        json!(crate::discovery::calibration::compute(&a.store.all()))
+    })
+    .await
+}
+
+/// The kernel registry the loop plans from.
+pub async fn discovery_registry(State(app): AppState) -> Response {
+    json_no_store(
+        StatusCode::OK,
+        json!({
+            "registry": app.discovery.registry,
+            "error": app.discovery.registry_error,
+        }),
+    )
+}
+
+#[derive(Deserialize)]
+struct ApprovalBody {
+    decision: String,
+    #[serde(default)]
+    note: Option<String>,
+}
+
+/// A person approves or rejects a hardware window (needs `ames:control`;
+/// refused when auth is off). Approval records the decision: an operator
+/// runs the window with the Pi.Ka tooling, AMES never does.
+pub async fn discovery_approval(
+    State(app): AppState,
+    access: Option<axum::Extension<crate::auth::Access>>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> ApiResult<Response> {
+    let Some(axum::Extension(access)) = access.filter(|a| a.can_control) else {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "ames_control_required",
+            "Approving a hardware window needs ames:control access (never granted with auth off).",
+        ));
+    };
+    let b: ApprovalBody = parse_json(&headers, &body, "approval")?;
+    let approve = match b.decision.as_str() {
+        "approve" => true,
+        "reject" => false,
+        _ => {
+            return Err(ApiError::bad_request(
+                "bad_decision",
+                "decision must be approve or reject",
+            ));
+        }
+    };
+    let a = crate::discovery::decide_approval(&app.discovery, &id, approve, &access.user, b.note)
+        .map_err(|e| {
+        if e == "no such approval" {
+            ApiError::not_found("not_found", e)
+        } else {
+            ApiError::new(StatusCode::CONFLICT, "conflict", e)
+        }
+    })?;
+    let _ = app.events.send(Event::discovery(
+        "approval",
+        json!({"id": a.id, "state": a.state}),
+    ));
+    Ok(json_no_store(StatusCode::OK, json!(a)))
 }

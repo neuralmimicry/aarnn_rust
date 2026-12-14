@@ -25,7 +25,9 @@ for i = 1:n
     end
 end
 
-[ampa, nmda, gaba, out] = aarnn_synaptic_filter(raw, vmem, dt_ms, 5.0, 100.0, 10.0, 0.25, 1.0, 0.04, 1.0);
+// Last argument 1: the Mg2+ block (engine default). Use 0 with the 0.04
+// slope for the legacy input sigmoid.
+[ampa, nmda, gaba, out] = aarnn_synaptic_filter(raw, vmem, dt_ms, 5.0, 100.0, 10.0, 0.25, 1.0, 0.04, 1.0, 1);
 t_s = t_ms / 1000.0;
 
 synaptic_filter_raw = aarnn_signal(t_s, raw);

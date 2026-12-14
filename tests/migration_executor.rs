@@ -131,8 +131,12 @@ async fn registered_executor_dispatches_and_commits_group_evidence() {
         aarnn_rust::migration_operation::MigrationPhase::Prepared
     );
 
+    // Bounded by wall time, not by a count of yields: the executor runs on
+    // another runtime thread, and on a loaded CI runner 128 bare yields can
+    // pass before that thread is scheduled at all.
     let mut committed = None;
-    for _ in 0..128 {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while std::time::Instant::now() < deadline {
         let response = <ManagementGrpcService as Management>::get_migration(
             &service,
             Request::new(MigrationLookup {
@@ -149,7 +153,7 @@ async fn registered_executor_dispatches_and_commits_group_evidence() {
             committed = Some(current);
             break;
         }
-        tokio::task::yield_now().await;
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
     }
     let committed = committed.expect("registered executor completed within bounded polling");
     assert_eq!(committed.progress.completed_shards, 2);

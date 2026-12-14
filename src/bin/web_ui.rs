@@ -7634,6 +7634,7 @@ async fn snapshot(
             authenticated_grpc_request(NetworkSnapshotRequest {
                 network_id: network_id.clone(),
                 cut_epoch: 0,
+                compact_json: false,
                 ..Default::default()
             }),
         )
@@ -8912,6 +8913,7 @@ async fn export(
             authenticated_grpc_request(NetworkSnapshotRequest {
                 network_id: network_id.clone(),
                 cut_epoch: 0,
+                compact_json: false,
                 ..Default::default()
             }),
         )
@@ -9222,6 +9224,7 @@ async fn fetch_network_config(
         authenticated_grpc_request(NetworkSnapshotRequest {
             network_id: network_id.to_string(),
             cut_epoch: 0,
+            compact_json: false,
             ..Default::default()
         }),
     )
@@ -9237,7 +9240,7 @@ async fn fetch_network_config(
     if let Ok(snapshot) = decode_snapshot_with_profile_backfill(&snapshot_json) {
         Ok(snapshot.net)
     } else {
-        serde_json::from_str::<NetworkConfig>(&snapshot_json).map_err(|e| {
+        aarnn_rust::aarnn::nmda_retune::network_config_from_json_str(&snapshot_json).map_err(|e| {
             (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 Json(json!({ "error": format!("failed to parse network snapshot: {}", e) })),

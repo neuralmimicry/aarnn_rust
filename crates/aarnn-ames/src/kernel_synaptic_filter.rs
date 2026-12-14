@@ -7,7 +7,12 @@
 //! The Runner's synaptic filter (`aarnn::dynamics::apply_synaptic_filter`)
 //! is three first-order discrete filters (AMPA, NMDA, GABA). They are fed
 //! by the rectified raw synaptic input, with the NMDA deposit gated by a
-//! sigmoid of the membrane potential, then summed and scaled. On the
+//! sigmoid of the membrane potential, then summed and scaled. That is the
+//! engine's legacy NMDA form (`aarnn_nmda_gate_model =
+//! legacy_input_sigmoid`), which this harness pins so its results stay
+//! reproducible. The engine's default is now the Mg2+ block: the NMDA
+//! section holds the ungated conductance (`nmda_sensitivity = 0` here) and
+//! the block scales its readout on the host. On the
 //! AN231E04 each branch maps onto a FilterBilinear low-pass section. That
 //! is the one analogue stage of this kernel measured on a Pi.Ka (crowpi2,
 //! 7 Dec 2026: tau 5 ms-1.02 s on prescaled CAB clocks of 51.3 kHz-250 Hz,
@@ -53,7 +58,7 @@ use serde::{Deserialize, Serialize};
 
 use aarnn_an231::routing::BilinearFilter;
 use aarnn_rust::aarnn::dynamics::{
-    SynapticDriveParams, apply_synaptic_filter, precalculate_decays,
+    NmdaGate, SynapticDriveParams, apply_synaptic_filter, precalculate_decays,
 };
 use aarnn_rust::config::AarnnBioParams;
 
@@ -154,7 +159,8 @@ pub struct SfTrace {
     pub branch: [Vec<f64>; 3],
 }
 
-/// The Runner's kernel step by step: the engine function itself.
+/// The Runner's kernel step by step: the engine function itself, with the
+/// legacy input-sigmoid NMDA gate.
 pub fn engine(r: &SfReference, s: &SfStimulus) -> SfTrace {
     let p = r.params();
     let (mut a, mut n, mut g) = (Array1::zeros(1), Array1::zeros(1), Array1::zeros(1));
@@ -170,7 +176,7 @@ pub fn engine(r: &SfReference, s: &SfStimulus) -> SfTrace {
             &mut n,
             &mut g,
             Some(&vm),
-            r.nmda_sensitivity,
+            NmdaGate::legacy(r.nmda_sensitivity),
             |_| p,
         );
         tr.out.push(out[0]);
@@ -1716,6 +1722,8 @@ pub struct SfExperimentConfig {
     pub device_seeds: usize,
     pub threads: usize,
     pub host_jitter_us: f64,
+    /// Host write latency (MEASURED default, see `HOST_WRITE_LATENCY_US`).
+    pub host_latency_us: f64,
 }
 
 impl Default for SfExperimentConfig {
@@ -1725,6 +1733,7 @@ impl Default for SfExperimentConfig {
             device_seeds: 8,
             threads: 0,
             host_jitter_us: 20.0,
+            host_latency_us: HOST_WRITE_LATENCY_US,
         }
     }
 }
@@ -2128,6 +2137,7 @@ pub fn run(
     let th = SfThresholds::default();
     let tune_cfg = SfSimConfig {
         host_jitter_us: cfg.host_jitter_us,
+        host_latency_us: cfg.host_latency_us,
         ..SfSimConfig::device(util::mix(cfg.seed, util::tag("sf-train-device")))
     };
     let seeds: Vec<u64> = (0..cfg.device_seeds as u64)
@@ -2148,6 +2158,7 @@ pub fn run(
                 dev,
                 &SfSimConfig {
                     host_jitter_us: cfg.host_jitter_us,
+                    host_latency_us: cfg.host_latency_us,
                     ..SfSimConfig::device(s)
                 },
             )
@@ -2177,7 +2188,8 @@ pub fn run(
         thresholds: th,
         assumptions: vec![
             format!(
-                "host write latency {HOST_WRITE_LATENCY_US} us (MEASURED, pika serve on crowpi2); jitter {} us 1-sigma (ASSUMED)",
+                "host write latency {} us (MEASURED, pika serve on crowpi2); jitter {} us 1-sigma (ASSUMED)",
+                cfg.host_latency_us,
                 cfg.host_jitter_us
             ),
             "12-, 14- and 16-bit converters are ASSUMED external parts; the 8-bit input uses the chip's LUT path (measured gain within 0.9 %), the 10-bit ADC is ASSUMED (MCP3008 class)".into(),
