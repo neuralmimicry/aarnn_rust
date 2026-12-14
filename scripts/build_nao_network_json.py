@@ -11,6 +11,36 @@ Goal:
   - Produce a deterministic, multi-layer AARNN snapshot for embodied control.
   - Enable 3D growth + morphology + biological dynamics by default.
   - Reverse-engineer sensor/actuator labels from the NAO proto when available.
+  - With --body-io webots_body, also give the network a channel for every other
+    physical device of the Webots NAO that the DeviceMapper channel set leaves
+    out (the inertial unit and the LEDs). Those channels are appended after the
+    mapper channels, so the mapper labels keep their names and order.
+  - With --body-io naoplus, the body is NAO+ (simulation_environment
+    webots_world/protos/NaoPlus.proto: the Webots NAO plus four head
+    microphones, two ear loudspeakers, three head and six hand touch pads and
+    the chest button). After the webots_body channels come a touch channel per
+    pad, the hearing channels (per microphone and cochlear band a sustained
+    level and an onset, then the binaural ITD/ILD channels) and the voice: one
+    output per vocal muscle. Everything before them is unchanged.
+
+The full-body network for the shared Webots world (its second NAO, nao_0) is
+committed as configs/networks/nao_webots_body.network.json and regenerates
+byte for byte from itself:
+
+  python3 scripts/build_nao_network_json.py --body-io webots_body \
+    --template configs/networks/nao_webots_body.network.json \
+    --output configs/networks/nao_webots_body.network.json \
+    --config-output /tmp/config_nao_webots_body.json \
+    --nao-proto https://raw.githubusercontent.com/cyberbotics/webots/R2025a/projects/robots/softbank/nao/protos/Nao.proto
+
+The NAO+ network for nao_0 is configs/networks/nao_plus_body.network.json:
+
+  python3 scripts/build_nao_network_json.py --body-io naoplus \
+    --template configs/networks/nao_plus_body.network.json \
+    --output configs/networks/nao_plus_body.network.json \
+    --config-output /tmp/config_nao_plus_body.json \
+    --nao-proto https://raw.githubusercontent.com/cyberbotics/webots/R2025a/projects/robots/softbank/nao/protos/Nao.proto \
+    --naoplus-proto ../simulation_environment/webots_world/protos/NaoPlus.proto
 """
 
 from __future__ import annotations
@@ -54,6 +84,64 @@ NAO_HARDWARE_FOOT_BUMPERS = 4
 
 # Webots NAO mapper base channels excluding camera event pixels.
 NAO_BASE_NON_CAMERA_SENSORY = 58
+
+# --body-io modes. "mapper" is the DeviceMapper channel set (the historical
+# 250/40 network). "webots_body" appends the physical devices the mapper does
+# not read: the inertial unit (roll, pitch, yaw) and every LED (one channel per
+# colour component for an RGB LED, one intensity channel for a single-colour
+# LED). Devices with no NAO V6 counterpart are not given neurons: GPS (world
+# position) and the radio emitter/receiver nodes Webots uses for messaging.
+BODY_IO_MODES = ("mapper", "webots_body", "naoplus")
+INERTIAL_UNIT_AXES = ("roll", "pitch", "yaw")
+LED_RGB_COMPONENTS = ("r", "g", "b")
+SIMULATION_ONLY_DEVICE_NODES = {
+    "GPS": "absolute world position; the NAO V6 has no such sensor",
+    "Receiver": "Webots radio messaging, not a body sensor",
+    "Emitter": "Webots radio messaging, not a body actuator",
+}
+# NAO V6 devices that Nao.proto (Webots R2025a) does not model; a Webots body
+# can never drive them, so they are listed for the record only.
+NAO_V6_DEVICES_ABSENT_IN_WEBOTS = {
+    "microphones": f"{NAO_HARDWARE_MICROPHONES} (Webots has no microphone device)",
+    "loudspeakers": "2 (Nao.proto has no Speaker node)",
+    "head_tactile": f"{NAO_HARDWARE_HEAD_TACTILE} (not in Nao.proto R2025a)",
+    "hand_tactile": f"{2 * NAO_HARDWARE_HAND_TACTILE_PER_HAND} (not in Nao.proto R2025a)",
+    "chest_button": "1 (not in Nao.proto R2025a)",
+    "foot_fsr_cells": (
+        f"{NAO_HARDWARE_FSR_PER_FOOT} per foot (Nao.proto models one 3-axis force sensor per foot, "
+        "read as <foot>Fsr.x/y/z)"
+    ),
+}
+# NAO+ (--body-io naoplus): what it adds to the Webots NAO, and how the
+# controller encodes it (simulation_environment nm_api_robot_controller
+# nao_hearing.hpp and nao_voice.hpp use the same constants).
+NAOPLUS_PROTO_REFERENCE = "simulation_environment webots_world/protos/NaoPlus.proto"
+NAOPLUS_PROVIDES = ("microphones", "loudspeakers", "head_tactile", "hand_tactile", "chest_button")
+DEFAULT_HEARING_BANDS = 16
+HEARING_LOW_HZ = 100.0
+HEARING_HIGH_HZ = 7000.0
+HEARING_SAMPLE_RATE_HZ = 16000
+HEARING_ITD_SPLIT_HZ = 500.0
+HEARING_ITD_LIMIT_HZ = 1400.0
+HEARING_DIRECTIONS = ("left", "right", "front", "rear")
+HEARING_BINAURAL_LABELS = (
+    [f"Hearing/ITD/{group}.{d}_leads" for group in ("low", "mid") for d in HEARING_DIRECTIONS]
+    + [f"Hearing/ILD/high.{d}_louder" for d in HEARING_DIRECTIONS]
+)
+VOICE_MUSCLE_LABELS = (
+    "Voice/Respiration/Expiration",
+    "Voice/Larynx/Adduction",
+    "Voice/Larynx/Cricothyroid",
+    "Voice/Larynx/Thyroarytenoid",
+    "Voice/Jaw/Opening",
+    "Voice/Tongue/Front",
+    "Voice/Tongue/Back",
+    "Voice/Lips/Rounding",
+)
+TRANSLATION_RE = re.compile(r"\btranslation\s+(\S+)\s+(\S+)\s+(\S+)")
+TOUCH_TYPE_RE = re.compile(r'\btype\s+"([^"]+)"')
+LED_COLOR_RE = re.compile(r"\bcolor\s*\[([^\]]*)\]")
+LED_GRADUAL_RE = re.compile(r"\bgradual\s+(TRUE|FALSE)\b")
 
 # Small-primate profile defaults (lower visual bandwidth, smaller hidden stack).
 DEFAULT_CAMERA_RETINA_WIDTH = 8
@@ -254,14 +342,8 @@ def resolve_externproto_ref(base_source: str, ref: str) -> str:
     return str((base_path.parent / ref).resolve())
 
 
-def parse_nao_channels_recursive(
-    proto_source: str,
-    camera_retina_width: int,
-    camera_retina_height: int,
-    max_depth: int = 6,
-) -> Tuple[List[str], List[str]]:
-    all_sensory: List[str] = []
-    all_output: List[str] = []
+def iter_proto_texts_recursive(proto_source: str, max_depth: int = 6) -> Iterable[str]:
+    """Yield the text of a proto and of every EXTERNPROTO it pulls in."""
     visited: set[str] = set()
     stack: List[Tuple[str, int]] = [(proto_source, 0)]
 
@@ -275,9 +357,7 @@ def parse_nao_channels_recursive(
         visited.add(key)
 
         text = read_proto_source_text(source)
-        sensory, output = parse_nao_channels_text(text, camera_retina_width, camera_retina_height)
-        all_sensory.extend(sensory)
-        all_output.extend(output)
+        yield text
 
         if depth >= max_depth:
             continue
@@ -287,7 +367,142 @@ def parse_nao_channels_recursive(
                 continue
             stack.append((resolve_externproto_ref(source, ref), depth + 1))
 
+
+def parse_nao_channels_recursive(
+    proto_source: str,
+    camera_retina_width: int,
+    camera_retina_height: int,
+    max_depth: int = 6,
+) -> Tuple[List[str], List[str]]:
+    all_sensory: List[str] = []
+    all_output: List[str] = []
+    for text in iter_proto_texts_recursive(proto_source, max_depth):
+        sensory, output = parse_nao_channels_text(text, camera_retina_width, camera_retina_height)
+        all_sensory.extend(sensory)
+        all_output.extend(output)
+
     return sort_sensor_channels_for_mapper(all_sensory), sorted(dedupe_keep_order(all_output))
+
+
+def led_output_channels(name: str, block: str) -> Tuple[List[str], str]:
+    """Output channels for one LED node and how the controller drives them.
+
+    Webots LED semantics: a gradual LED with an empty color list takes an RGB
+    value (one channel per colour component here); a gradual LED with one
+    colour takes an intensity 0..255; a non-gradual LED selects colour k with
+    value k (one channel per colour, or one on/off channel). An absent color
+    field defaults to one colour, and gradual defaults to FALSE.
+    """
+    color_match = LED_COLOR_RE.search(block)
+    if color_match is None:
+        colours = 1
+    else:
+        values = color_match.group(1).replace(",", " ").split()
+        colours = len(values) // 3
+    gradual_match = LED_GRADUAL_RE.search(block)
+    gradual = bool(gradual_match and gradual_match.group(1) == "TRUE")
+    if gradual and colours == 0:
+        return [f"{name}.{c}" for c in LED_RGB_COMPONENTS], "rgb"
+    if gradual:
+        return [name], "intensity"
+    if colours > 1:
+        return [f"{name}.colour{i + 1}" for i in range(colours)], "colour_select"
+    return [name], "on_off"
+
+
+def parse_nao_body_extras_recursive(
+    proto_source: str,
+    max_depth: int = 6,
+) -> Tuple[List[str], List[str], Dict[str, str], Dict[str, str]]:
+    """Physical devices the DeviceMapper channel set does not read.
+
+    Returns (sensory channels, output channels, LED drive kind per LED,
+    excluded simulation-only devices with the reason).
+    """
+    sensory_devices: Dict[str, List[str]] = {}
+    output_devices: Dict[str, List[str]] = {}
+    led_kinds: Dict[str, str] = {}
+    excluded: Dict[str, str] = {}
+    for text in iter_proto_texts_recursive(proto_source, max_depth):
+        for block in iter_node_blocks(text, "InertialUnit"):
+            name = first_name(block) or "inertial unit"
+            sensory_devices.setdefault(name, [f"{name}.{axis}" for axis in INERTIAL_UNIT_AXES])
+        for block in iter_node_blocks(text, "LED"):
+            name = first_name(block)
+            if not name or name in output_devices:
+                continue
+            channels, kind = led_output_channels(name, block)
+            output_devices[name] = channels
+            led_kinds[name] = kind
+        for node_type, reason in SIMULATION_ONLY_DEVICE_NODES.items():
+            for block in iter_node_blocks(text, node_type):
+                default_name = {"GPS": "gps", "Receiver": "receiver", "Emitter": "emitter"}[node_type]
+                excluded.setdefault(first_name(block) or default_name, f"{node_type}: {reason}")
+
+    sensory = [c for name in sorted(sensory_devices) for c in sensory_devices[name]]
+    outputs = [c for name in sorted(output_devices) for c in output_devices[name]]
+    return sensory, outputs, dict(sorted(led_kinds.items())), dict(sorted(excluded.items()))
+
+
+def erb_rate(hz: float) -> float:
+    return 21.4 * math.log10(4.37 * hz / 1000.0 + 1.0)
+
+
+def erb_rate_to_hz(rate: float) -> float:
+    return (10.0 ** (rate / 21.4) - 1.0) * 1000.0 / 4.37
+
+
+def hearing_band_centres(bands: int, low_hz: float, high_hz: float) -> List[float]:
+    """Cochlear band centres equally spaced on the ERB-rate scale (Glasberg and
+    Moore), low_hz and high_hz included; nao_hearing.hpp uses the same rule."""
+    lo, hi = erb_rate(low_hz), erb_rate(high_hz)
+    if bands == 1:
+        return [low_hz]
+    return [erb_rate_to_hz(lo + (hi - lo) * b / (bands - 1)) for b in range(bands)]
+
+
+def parse_naoplus_devices(proto_text: str) -> Dict[str, object]:
+    """The devices NaoPlus.proto adds to the Webots NAO (its own file only:
+    the base Nao comes through EXTERNPROTO and is not read here)."""
+    touch: List[str] = []
+    microphones: List[dict] = []
+    speakers: List[dict] = []
+
+    def position(block: str) -> List[float]:
+        match = TRANSLATION_RE.search(block)
+        return [float(v) for v in match.groups()] if match else [0.0, 0.0, 0.0]
+
+    for block in iter_node_blocks(proto_text, "TouchSensor"):
+        name = first_name(block)
+        if not name:
+            continue
+        kind_match = TOUCH_TYPE_RE.search(block)
+        kind = kind_match.group(1) if kind_match else "bumper"
+        touch.extend([f"{name}.{axis}" for axis in "xyz"] if kind == "force-3d" else [name])
+    for block in iter_node_blocks(proto_text, "Microphone"):
+        name = first_name(block)
+        if name:
+            microphones.append({"name": name, "position": position(block)})
+    for block in iter_node_blocks(proto_text, "Speaker"):
+        name = first_name(block)
+        if name:
+            speakers.append({"name": name, "position": position(block)})
+    return {
+        "touch": sorted(dedupe_keep_order(touch)),
+        "microphones": sorted(microphones, key=lambda m: m["name"]),
+        "speakers": sorted(speakers, key=lambda m: m["name"]),
+    }
+
+
+def naoplus_hearing_labels(microphones: Sequence[dict], bands: int) -> List[str]:
+    width = max(2, len(str(bands - 1)))
+    per_mic = [
+        f"{mic['name']}/erb{b:0{width}d}.{kind}"
+        for mic in microphones
+        for b in range(bands)
+        for kind in ("sustained", "onset")
+    ]
+    return per_mic + list(HEARING_BINAURAL_LABELS)
 
 
 def find_nao_proto(explicit: str | None) -> Path | None:
@@ -469,6 +684,19 @@ def resize_channels(
     return out, mode
 
 
+def topographic_position(index: int, segments: Sequence[Tuple[int, int]]) -> Tuple[int, int]:
+    """(position, count) of a channel inside its topographic segment.
+
+    The mapper channels form one segment and channels appended for the rest of
+    the body another, so appending never moves an existing channel's
+    projection.
+    """
+    for start, count in segments:
+        if start <= index < start + count:
+            return index - start, count
+    raise ValueError(f"channel {index} is outside the topographic segments {list(segments)}")
+
+
 def remap_index(index: int, src_size: int, dst_size: int) -> int:
     if dst_size <= 1:
         return 0
@@ -491,13 +719,19 @@ def aarnn_laminar_io_layers(hidden_layer_count: int) -> Tuple[int, int]:
 
 def classify_sensor_channel(name: str, index: int, total: int) -> str:
     n = name.lower()
+    # NAO+ hearing: cochlear channels per microphone, then the brainstem's
+    # binaural channels.
+    if n.startswith("hearing/"):
+        return "binaural"
+    if n.startswith("microphone/"):
+        return "audition"
     if any(k in n for k in ("camera", "image", "vision", "light")):
         return "vision"
     if any(k in n for k in ("gyro", "accel", "imu", "inertial")):
         return "vestibular"
     if any(k in n for k in ("sonar", "distance", "range", "ultra")):
         return "proximity"
-    if any(k in n for k in ("touch", "fsr", "bumper", "force")):
+    if any(k in n for k in ("touch", "fsr", "bumper", "force", "button")):
         return "touch"
     if any(k in n for k in ("position", "joint", "angle", "encoder")):
         return "proprioception"
@@ -512,6 +746,10 @@ def classify_sensor_channel(name: str, index: int, total: int) -> str:
 
 def classify_actuator_channel(name: str, index: int, total: int) -> str:
     n = name.lower()
+    if n.startswith("voice/"):
+        return "vocal"
+    if "/led" in n:
+        return "display"
     if any(k in n for k in ("head", "yaw", "pitch")):
         return "head_gaze"
     if any(k in n for k in ("shoulder", "elbow", "wrist", "arm", "hand", "finger")):
@@ -559,7 +797,13 @@ def modality_band(modality: str, layer_size: int) -> Tuple[int, int]:
             return (thirds // 2, min(layer_size, thirds + thirds // 2))
         return (thirds, min(layer_size, 2 * thirds))
 
-    if modality in {"head_gaze"}:
+    if modality in {"audition", "binaural"}:
+        # Hearing gets the part of the sensory layer no other sense uses: an
+        # auditory field of its own.
+        return (min(layer_size, 2 * thirds), layer_size)
+
+    if modality in {"head_gaze", "vocal"}:
+        # Larynx, tongue, jaw and lips sit with the head in the motor map.
         return (0, min(layer_size, thirds))
     if modality in {"manipulation"}:
         return (thirds, min(layer_size, 2 * thirds))
@@ -830,6 +1074,10 @@ def role_ap_bias(role: str) -> float | None:
         return 0.22
     if role in {"proprioception", "proximity_touch"}:
         return 0.58
+    if role in {"audition", "binaural"}:
+        return 0.40  # cochlear nuclei and superior olive, pontomedullary junction
+    if role == "vocal":
+        return 0.70  # nucleus ambiguus, hypoglossal and facial nuclei
     return None
 
 
@@ -956,6 +1204,12 @@ def sensory_region_candidates(role: str, side: str) -> List[Tuple[str, float]]:
         return [("thalamus", 0.44), (cortex_hemi, 0.32), ("brainstem", 0.24)]
     if role == "proprioception":
         return [("cerebellum", 0.40), ("brainstem", 0.25), ("thalamus", 0.23), (cortex_hemi, 0.12)]
+    if role == "audition":
+        # Cochlear nucleus -> medial geniculate -> auditory cortex.
+        return [(cortex_hemi, 0.42), ("thalamus", 0.38), ("brainstem", 0.20)]
+    if role == "binaural":
+        # Superior olive (MSO: time, LSO: level) and inferior colliculus.
+        return [("brainstem", 0.56), ("thalamus", 0.26), (cortex_hemi, 0.18)]
     return [("thalamus", 0.45), (cortex_hemi, 0.35), ("brainstem", 0.20)]
 
 
@@ -967,6 +1221,9 @@ def output_region_candidates(role: str, side: str) -> List[Tuple[str, float]]:
         return [(cortex_hemi, 0.40), ("cerebellum", 0.25), ("brainstem", 0.25), ("thalamus", 0.10)]
     if role == "locomotion":
         return [("brainstem", 0.45), ("cerebellum", 0.40), (cortex_hemi, 0.10), ("thalamus", 0.05)]
+    if role == "vocal":
+        # Brainstem vocal motor nuclei, laryngeal motor cortex, cerebellum.
+        return [("brainstem", 0.58), (cortex_hemi, 0.27), ("cerebellum", 0.15)]
     return [("brainstem", 0.40), ("cerebellum", 0.30), (cortex_hemi, 0.20), ("thalamus", 0.10)]
 
 
@@ -1107,6 +1364,8 @@ def build_weights(
     output_groups: Dict[str, List[int]],
     sensory_target_layer: int,
     output_source_layer: int,
+    sensory_segments: Sequence[Tuple[int, int]] | None = None,
+    output_segments: Sequence[Tuple[int, int]] | None = None,
 ) -> Tuple[
     List[List[float]],
     List[List[int]],
@@ -1120,6 +1379,8 @@ def build_weights(
     List[List[int]],
 ]:
     layer_sizes = [hidden_per_layer for _ in range(hidden_layers)]
+    sensory_segments = sensory_segments or [(0, sensory_count)]
+    output_segments = output_segments or [(0, output_count)]
 
     in_rows = layer_sizes[sensory_target_layer]
     out_cols = layer_sizes[output_source_layer]
@@ -1145,7 +1406,8 @@ def build_weights(
         role = sensory_role_for_idx.get(s_idx, "proprioception")
         start, end = modality_band(role, in_rows)
         band_len = max(1, end - start)
-        center = start + remap_index(s_idx, sensory_count, band_len)
+        position, segment_count = topographic_position(s_idx, sensory_segments)
+        center = start + remap_index(position, segment_count, band_len)
         for offset, base in in_kernel:
             h_idx = start + ((center - start + offset) % band_len)
             wobble = 0.05 * math.sin((s_idx + 1) * (offset + 13))
@@ -1213,7 +1475,8 @@ def build_weights(
         role = output_role_for_idx.get(o_idx, "locomotion")
         start, end = modality_band(role, out_cols)
         band_len = max(1, end - start)
-        center = start + remap_index(o_idx, output_count, band_len)
+        position, segment_count = topographic_position(o_idx, output_segments)
+        center = start + remap_index(position, segment_count, band_len)
 
         for offset, base in out_kernel:
             pre = start + ((center - start + offset) % band_len)
@@ -1317,6 +1580,31 @@ def main() -> None:
         default=DEFAULT_GROWTH_HEADROOM,
         help=f"Growth budget multiplier over initial neurons (>= 1.0, default: {DEFAULT_GROWTH_HEADROOM})",
     )
+    parser.add_argument(
+        "--body-io",
+        choices=BODY_IO_MODES,
+        default="mapper",
+        help=(
+            "mapper (default): the DeviceMapper channel set. webots_body: also a channel for every "
+            "other physical device of the Webots NAO (inertial unit, LEDs), appended after the "
+            "mapper channels; needs the NAO proto. naoplus: webots_body plus the NAO+ touch pads, "
+            "hearing and voice channels; needs --naoplus-proto too"
+        ),
+    )
+    parser.add_argument(
+        "--naoplus-proto",
+        default="",
+        help="Path to simulation_environment webots_world/protos/NaoPlus.proto (--body-io naoplus)",
+    )
+    parser.add_argument(
+        "--hearing-bands",
+        type=int,
+        default=DEFAULT_HEARING_BANDS,
+        help=(
+            f"Cochlear bands per microphone for --body-io naoplus (default: {DEFAULT_HEARING_BANDS}, "
+            f"{HEARING_LOW_HZ:g}-{HEARING_HIGH_HZ:g} Hz on the ERB-rate scale)"
+        ),
+    )
     args = parser.parse_args()
 
     template_path = Path(args.template)
@@ -1382,6 +1670,115 @@ def main() -> None:
         output_names = synthetic_names("nao_o", args.expected_output, 2)
         label_mode = "synthetic_counts"
 
+    body_io: Dict[str, object] | None = None
+    sensory_segments: List[Tuple[int, int]] | None = None
+    output_segments: List[Tuple[int, int]] | None = None
+    if args.body_io in ("webots_body", "naoplus"):
+        if label_mode != "proto_exact" or proto_source is None:
+            raise SystemExit(
+                f"--body-io {args.body_io} needs the NAO proto and an exact mapper label set "
+                f"(label mode {label_mode}{'; ' + parse_error if parse_error else ''})"
+            )
+        extra_s, extra_o, led_kinds, excluded = parse_nao_body_extras_recursive(proto_source)
+        clash = sorted(set(extra_s) & set(sensory_names)) + sorted(set(extra_o) & set(output_names))
+        if clash:
+            raise SystemExit(f"body channels already in the mapper set: {clash}")
+        body_io = {
+            "mode": "webots_body",
+            "mapper_counts": {"sensory": len(sensory_names), "output": len(output_names)},
+            "appended_sensory": {"first_index": len(sensory_names), "labels": extra_s},
+            "appended_outputs": {"first_index": len(output_names), "labels": extra_o},
+            "inertial_unit_encoding": "roll/pitch/yaw in rad, normalised (v + pi) / (2 pi) like the mapper's angle ranges",
+            "led_drive": led_kinds,
+            "excluded_simulation_devices": excluded,
+            "nao_v6_devices_absent_in_webots": dict(NAO_V6_DEVICES_ABSENT_IN_WEBOTS),
+        }
+        sensory_segments = [(0, len(sensory_names)), (len(sensory_names), len(extra_s))]
+        output_segments = [(0, len(output_names)), (len(output_names), len(extra_o))]
+        sensory_names = list(sensory_names) + extra_s
+        output_names = list(output_names) + extra_o
+        if args.body_io == "naoplus":
+            # NAO+ devices, each group its own topographic segment so nothing
+            # before it moves: touch pads, cochlear channels, binaural
+            # channels; then the vocal muscles.
+            if not args.naoplus_proto:
+                raise SystemExit("--body-io naoplus needs --naoplus-proto")
+            if args.hearing_bands < 2:
+                raise SystemExit("--hearing-bands must be >= 2")
+            naoplus_raw = Path(args.naoplus_proto).expanduser().read_bytes()
+            plus = parse_naoplus_devices(naoplus_raw.decode("utf-8"))
+            microphones = plus["microphones"]
+            speakers = plus["speakers"]
+            if len(microphones) != NAO_HARDWARE_MICROPHONES or len(speakers) != 2:
+                raise SystemExit(
+                    f"{args.naoplus_proto}: expected {NAO_HARDWARE_MICROPHONES} microphones and 2 "
+                    f"speakers, found {len(microphones)} and {len(speakers)}"
+                )
+            touch = list(plus["touch"])
+            hearing = naoplus_hearing_labels(microphones, args.hearing_bands)
+            cochlear = hearing[: -len(HEARING_BINAURAL_LABELS)]
+            binaural = hearing[-len(HEARING_BINAURAL_LABELS):]
+            voice = list(VOICE_MUSCLE_LABELS)
+            clash = sorted(set(touch + hearing) & set(sensory_names)) + sorted(set(voice) & set(output_names))
+            if clash:
+                raise SystemExit(f"NAO+ channels already in the body set: {clash}")
+            for group in (touch, cochlear, binaural):
+                sensory_segments.append((len(sensory_names), len(group)))
+                sensory_names = sensory_names + group
+            output_segments.append((len(output_names), len(voice)))
+            output_names = output_names + voice
+            centres = hearing_band_centres(args.hearing_bands, HEARING_LOW_HZ, HEARING_HIGH_HZ)
+            body_io["mode"] = "naoplus"
+            body_io["appended_sensory"]["labels"] = extra_s + touch + hearing
+            body_io["appended_outputs"]["labels"] = extra_o + voice
+            body_io["nao_v6_devices_absent_in_webots"] = {
+                key: value for key, value in NAO_V6_DEVICES_ABSENT_IN_WEBOTS.items()
+                if key not in NAOPLUS_PROVIDES
+            }
+            body_io["naoplus"] = {
+                "proto": NAOPLUS_PROTO_REFERENCE,
+                "proto_sha256": hashlib.sha256(naoplus_raw).hexdigest(),
+                "touch": touch,
+                "hearing": {
+                    "encoding": (
+                        "cochlea-like, in the controller from the microphones' PCM: per microphone a "
+                        "4th-order gammatone filterbank on the ERB-rate scale, each band a sustained "
+                        "level (dB FS) and an onset (rise over the adapted level, an event); then "
+                        "binaural channels: ITD in the low and mid bands as a two-channel "
+                        "(hemifield) code (medial superior olive) and ILD in the high bands "
+                        "(lateral superior olive)"
+                    ),
+                    "sample_rate_hz": HEARING_SAMPLE_RATE_HZ,
+                    "bands": int(args.hearing_bands),
+                    "low_hz": HEARING_LOW_HZ,
+                    "high_hz": HEARING_HIGH_HZ,
+                    "centres_hz": [round(c, 3) for c in centres],
+                    "itd_split_hz": HEARING_ITD_SPLIT_HZ,
+                    "itd_limit_hz": HEARING_ITD_LIMIT_HZ,
+                    "microphones": microphones,
+                    "position_frame": "NaoPlus headSlot (metres; the head frame raised 0.05353 m)",
+                    "binaural_labels": binaural,
+                },
+                "voice": {
+                    "model": (
+                        "source-filter vocal tract driven by motor neurons, no text to speech: "
+                        "Rosenberg glottal pulses and aspiration noise through three formant "
+                        "resonators and lip radiation; f0 from cricothyroid against "
+                        "thyroarytenoid, voicing from adduction, loudness from expiration, "
+                        "formants from jaw, tongue and lips"
+                    ),
+                    "muscles": voice,
+                    "drive": "decaying spike trace per muscle (tau 250 ms, cap 3); activation = trace / cap",
+                    "sample_rate_hz": HEARING_SAMPLE_RATE_HZ,
+                    "speakers": speakers,
+                    "speaker_coverage": (
+                        "one vocal tract radiating from both ear speakers; the muscles are the "
+                        "loudspeakers' motor channels"
+                    ),
+                },
+            }
+        body_io["topographic_segments"] = {"sensory": sensory_segments, "output": output_segments}
+
     sensory_count = len(sensory_names)
     output_count = len(output_names)
     hidden_per_layer = int(args.hidden_per_layer)
@@ -1416,6 +1813,8 @@ def main() -> None:
         output_groups=output_groups,
         sensory_target_layer=sensory_target_layer,
         output_source_layer=output_source_layer,
+        sensory_segments=sensory_segments,
+        output_segments=output_segments,
     )
 
     # Core shape
@@ -1602,6 +2001,7 @@ def main() -> None:
             "nao_proto_path": str(proto_source) if proto_source is not None else None,
             "parsed_counts": {"sensory": len(parsed_s), "output": len(parsed_o)},
             "expected_counts": {"sensory": args.expected_sensory, "output": args.expected_output},
+            **({"body_io": body_io} if body_io is not None else {}),
             "camera_event_encoder": {
                 "retina_width": int(args.camera_retina_width),
                 "retina_height": int(args.camera_retina_height),
@@ -1667,6 +2067,12 @@ def main() -> None:
         f"headroom={float(args.growth_headroom):.2f} "
         f"(edges in/fwd/bwd/rec/out={in_edges}/{fwd_edges}/{bwd_edges}/{rec_edges}/{out_edges}) "
         f"labels={label_mode}"
+        + (
+            f" body_io={args.body_io} (+{sensory_count - args.expected_sensory} sensory, "
+            f"+{output_count - args.expected_output} output)"
+            if body_io is not None
+            else ""
+        )
     )
     if proto_source is not None:
         print(f"NAO proto source: {proto_source} (parsed S={len(parsed_s)} O={len(parsed_o)})")

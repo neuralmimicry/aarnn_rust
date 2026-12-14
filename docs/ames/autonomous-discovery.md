@@ -29,6 +29,7 @@ The loop runs in `aarnn-ames-web` (the hub) as one background task. It is off by
 | Gail adviser | **Off until the owner provisions a token** |
 | Conductor work items | **Off until the owner provisions a token** and adds the human-only tag to policy |
 | NMC and Tracey signals | Interface specified below, not implemented |
+| Interwoven merging: compatible circuits on one board, selected by stimulus physics | Runs (`plan` proposes, `run` verifies in ngspice and stores); see section 6a |
 
 ## 1. Records reach the hub
 
@@ -146,6 +147,218 @@ To decide: `POST /api/ames/v1/discovery/approvals/{id}` with `{"decision": "appr
 
 A group is flagged when its mean offset exceeds 2 % or its drift exceeds 0.5 % per day. These are the leak, capacitor-code and clock errors of the device model. They show where the model needs measuring again, and where a board is drifting. Feeding them back into the harness device profile is an open item; for now, recalibration is a person's change to `pika-measured`.
 
+## 6a. Interwoven merging
+
+Owner directive (14 Dec 2026): AMES should periodically check whether several circuits of a similar type would be better combined on a single PCB, interwoven together, with each one selected only by the physics of the incoming stimulus.
+
+The discovery loop does this every few hours (`AMES_INTERWEAVE_EVERY_S`, 6 h by default). The code is in `crates/aarnn-ames-web/src/discovery/interweave/`:
+
+- `mod.rs`: the pass, grouping, verdicts, the combined record, views and metrics;
+- `physics.rs`: stimulus signatures and selector design;
+- `synth.rs`: the combined netlist;
+- `benefit.rs`: parts, area, cost and power;
+- `verify.rs`: ngspice verification.
+
+A pass runs on a worker thread, and at most one runs at a time. The request handlers only read its snapshot.
+
+### Modes
+
+The mode follows discovery's mode. `AMES_INTERWEAVE` can lower it but never raise it.
+
+| Mode | What a pass does |
+|---|---|
+| `off` | Nothing |
+| `plan` | Selection physics, synthesis, layout and benefit. It publishes the proposal with its netlist and never runs ngspice or stores a record. |
+| `run` | Everything in `plan`, then measures each member alone in ngspice, verifies the combined board, and ingests it when it passes and pays off. Without a SPICE binary, `run` acts as `plan` and says so. |
+
+### 1. Candidates
+
+A record is a candidate only if all of the following hold. Every other record is listed with its reason in `last_pass.exclusions`.
+
+- It passes the functional verdict: within tolerance, healthy, and improved beyond its margin.
+- It has a PCB equivalent whose own SPICE check passed.
+- It is the record in use for its substrate and context: the newest, the same one capacity planning picks. Superseded records stay out.
+- It is not a combined board itself.
+- Its circuit is not a duplicate of another candidate's (comment lines ignored).
+- The merger can rewrite its netlist. That means element lines and `.model`/`.ic` only, with ideal op-amp sections modelled as `E<section>` lines.
+
+### 2. Groups
+
+- Candidates group by kernel, substrate (hardware and simulated are never mixed), circuit class and op-amp supplies.
+- A group holds at most `AMES_INTERWEAVE_MAX_MEMBERS` (default 3). A larger set is sorted by frequency and dealt out in turn, so each group is as widely spaced as the set allows.
+- Each membership has a hash: SHA-256 of the algorithm version, the members' body hashes and every knob a decision depends on. A membership already decided is skipped until it changes. Two exceptions:
+  - a plan-mode proposal is verified once run mode can verify it;
+  - an error (for example a SPICE or layout timeout) is retried up to three times.
+- Before any layout or SPICE, the members the design keeps are looked up among the combined records in the store by their sorted body hashes (`interwoven.members[].body_hash`). If they already share a board, made from another group or under other knobs, the verdict is `already_merged`. The same check runs again just before ingest.
+- At most `AMES_INTERWEAVE_MAX_GROUPS` groups (default 2) are evaluated per pass.
+- A pass cut short by a shutdown records nothing for the groups it did not finish (`cancelled` or `deferred`). It does not count towards the interval, so the next start runs it again.
+
+### 3. Stimulus physics
+
+Every record today is a free-running quadrature oscillator: two integrators, an inverter, regeneration and a diode limiter (`fpaa_rhythm`). It has no input. Nothing about a stimulus can switch such a circuit on or off without changing what it is: gating would turn the pacemaker into a driven resonator, or need an analogue switch.
+
+What a stimulus can do is **capture** it. One passive part, from the shared input `IN` into the summing node of the integrator that carries the limiter, injects a small current. That node is a virtual ground, so the members do not load each other. When the stimulus frequency lies inside the member's lock range (Adler's equation), the member phase-locks to the stimulus. Elsewhere it keeps its own frequency and carries only a small forced response. With `IN` at 0 V (a 10 kΩ termination), every member runs exactly as it was validated.
+
+The selector is the member's own loop, a second-order resonator:
+
+- No switch, multiplexer or controller.
+- No passive LC filter either. At 5 to 30 Hz it would need inductors of about a hundred henries, and RC sections alone are too weak (Q at most 0.5).
+
+For each member, with lock half-range λ = Vs/(2·A·R·C·ω) for resistor injection or Vs·C_inj/(2·A·C) for capacitor injection:
+
+- **Required range**: λ_req = 1.25 × (|f_chip/f_pcb − 1| + 2u), at least 0.5 %. The stimulus at the chip's own frequency must capture the PCB equivalent, with twice the measurement uncertainty u. The 1.25 covers component spread.
+- **Upper bounds** on λ:
+  - **Tolerance**: a captured frequency stays inside the record's tolerance.
+  - **Amplitude**: the limiter amplitude rises by at most `AMES_INTERWEAVE_AMPLITUDE_TOL`. The model is 0.42·ln(1 + 2λ/d), with d the regeneration damping and 20 % held back.
+  - **Crosstalk**: the other members' loudest stimuli leave at most `AMES_INTERWEAVE_CROSSTALK_MAX` on this member's worse output, with a 1.2 model margin.
+- **Margin**: λ_max/(λ_req·s²) must be at least `AMES_INTERWEAVE_MARGIN` (1.25), where s is the level spread: a stimulus may arrive anywhere between Vs/s and Vs·s. The design value is the geometric mean, and the part is rounded to E96 (resistor) or E24 (C0G capacitor).
+- **Coupling**: away from lock, a stimulus at r = f_s/f leaves 2λ·r/|1−r²| on the injected integrator's output and 2λ/|1−r²| on the quadrature output. Integration favours stimuli below the member's frequency, so each member gets the coupling that leaves less on its worse output:
+  - a member threatened from below is injected through a capacitor, which takes a factor r off and blocks DC;
+  - a member threatened from above is injected through a resistor.
+- **Signature**: published per member, typed:
+  - required, nominal and widest capture bands;
+  - the amplitude window that keeps every bound;
+  - polarity (zero-mean AC);
+  - the DC window (resistor coupling) or "DC-blind" (capacitor coupling);
+  - the shortest capturing stimulus (five lock time constants);
+  - the selectivity order.
+
+  Selection is by frequency band. The other dimensions are given as windows a stimulus must keep.
+- **Pairs**: each pair is checked for:
+  - band gap: the widest lock ranges never overlap;
+  - predicted leak both ways at the loudest level;
+  - a flag for ratios within 3 % of 2:1, 3:1, 3:2 or 4:1, where subharmonic capture is a risk and SPICE decides.
+
+  A member without enough slack is dropped, worst first, while two remain.
+
+### 4. Synthesis
+
+- **One netlist**:
+  - in the store's conventions: element lines, ideal op-amp `E` lines, `.model` and `.ic`, so it passes the same sanitiser;
+  - every member's core kept element for element, renamed `M<k>_*`;
+  - op-amp sections packed back to back into quad packages across members;
+  - each member's own decoupling replaced by one 100 nF pair per package;
+  - identical `.model` lines shared;
+  - every selector part, `RTERM`, and one 2xN header carrying power, `IN` and every output.
+
+  An earlier variant started each member in a fresh package when that cost no extra package. The hub's router gave larger boards that way (1204 against 1083 mm² for two members), so it was dropped.
+- **Outputs**: per member. A passive summed output `SUM` is added when every member drives the same runner target (`AMES_INTERWEAVE_SUM=auto`, or `on`/`off`).
+- **Shared bias**: none to share. Every integrator's non-inverting input is at ground.
+
+### 5. Benefit
+
+- **Method**: each member's board and the combined board are laid out by the hub's own place and route (`pcb::build_layout`, bounded by `AMES_INTERWEAVE_LAYOUT_TIMEOUT_S`) and priced by its BOM. Power is op-amp quiescent current: 1.4 mA per section, 4 sections per package (spares draw it too), at ±5 V.
+- **Rule**: a board is beneficial when it routes with a clean DRC and saves at least `AMES_INTERWEAVE_MIN_BENEFIT_PCT` (15 %) of the parts or of the board area, while costing no more and drawing no more power.
+- **Order**: the benefit is assessed before verification, so a board that cannot pay off is never simulated.
+
+### 6. Verification (run mode)
+
+**Runs.** ngspice, with each run bounded by `AMES_INTERWEAVE_SPICE_TIMEOUT_S` and `AMES_INTERWEAVE_MAX_SIM_S`. The stimulus comes from a source with `AMES_INTERWEAVE_SOURCE_OHMS` output resistance into the terminated input. Its EMF is scaled for that load, and the amplitude actually measured at `IN` is reported, so loading is in the result. Settling is at least 20 periods and 8 lock time constants. The window resolves the closest two frequencies by 8 bins.
+
+- **baseline**: each member alone, free-running. This gives its frequency, amplitudes and quadrature, and the amplitude its selector is sized from.
+- **idle**: the board with `IN` undriven.
+- **capture**: each member at the weakest level of the spread, at the edge of its required band.
+- **loud**: each member at the loudest level, at its own frequency.
+- **pairs**: two stimuli at once, each at its member's chip frequency. This is the superposition test.
+
+**Tolerances.**
+
+| Check | Pass |
+|---|---|
+| Idle | Frequency within 0.05 %, amplitude within 1 %, quadrature within 1° of the member alone |
+| Captured member | Locked: frequency equal to the stimulus within 2·10⁻⁴, phase against the stimulus steady within 10°. Inside the record's tolerance. Amplitude within `AMES_INTERWEAVE_AMPLITUDE_TOL`, quadrature within 5° |
+| Every other member | Frequency within 0.1 %, amplitude within 5 %, quadrature within 5°. The stimulus left on each of its outputs at most `AMES_INTERWEAVE_CROSSTALK_MAX` of that output's full amplitude |
+
+Frequencies come from interpolated rising crossings. Amplitudes and phases come from a Hann-windowed single-frequency transform. Every number is reported per member and per run.
+
+### 7. The combined record
+
+An accepted board becomes a new record of kind `interwoven`:
+
+- `aarnn.kernel = "interwoven"`;
+- substrate `fpaa_simulated`: SPICE only, never built;
+- its own context, so it never replaces a member as the one in use.
+
+It carries:
+
+- the combined netlist, components and nets (so the PCB, BOM, KiCad and waveform views work on it as on any record);
+- a description;
+- a passing `spice_check` from the verification;
+- an `interwoven` section (schema `ames.interwoven/1`, validated at ingest) holding:
+  - the members' ids, content and body hashes, and where their parts went;
+  - each member's AARNN kernel portion and runner interface, verbatim (the provenance-log requirement);
+  - each member's selection physics and signature;
+  - the pair checks, the full verification report and the benefit numbers.
+
+Its behaviour is the lowest-frequency member's and its evidence the weakest member's, so it never claims more than its members. Members are never changed, replaced or deleted. Ranking decides between the board and its members. The waveform view shows each member's primary output.
+
+### Verdicts
+
+| Verdict | Meaning |
+|---|---|
+| `proposed` | Plan mode: separable and beneficial, published with its netlist |
+| `merged` | Verified, beneficial, stored |
+| `already_merged` | The members kept already share a combined record |
+| `not_separable` | No passive stimulus physics tells the members apart within the margins (reasons per member and pair) |
+| `not_beneficial` | Separable, but the board does not save enough (numbers given) |
+| `verification_failed` | ngspice does not confirm the design (failures per run and member) |
+| `layout_failed` | A board cannot be made (an unplaceable part, no outline fits) or does not route cleanly; the reasons give the routed share, the unrouted nets and the DRC result separately |
+| `unsupported` | The netlists could not be combined |
+| `error` | Something failed to run (a SPICE or layout timeout, no simulator): retried up to three times |
+
+Each evaluation is also a discovery decision of kind `interweave`, with its reasons. It fires the SSE `discovery` events `interweave_evaluation` or `interweave_merged` (with its evaluation id), and `interweave_pass` once per pass.
+
+Only a record with an `interwoven` section gets the combined board's 2xN header with `IN`. Every other record keeps the 2x3 header, whatever its nets are called; a regression test holds its layout, SVG, BOM and KiCad netlist byte for byte to what they were before combined boards.
+
+### Results on the test circuits
+
+These are the store's own records (`crates/aarnn-ames-web/tests/data`). In both the simulated pair and the hardware pair, the lower member gets a resistor and the upper member a capacitor.
+
+| | Simulated pair (13.41 + 24.97 Hz) | Hardware pair (7.88 + 28.47 Hz) |
+|---|---|---|
+| Selectors (plan-mode estimates) | 9.76 MΩ; 1.1 nF | resistor; capacitor |
+| Predicted crosstalk | 1.76 % / 2.34 % | about 0.76 % / 0.88 % |
+| Measured crosstalk, worst | 1.80 % / 2.43 % | 0.75 % / 0.85 % |
+| Idle | frequency +0.003 % / −0.000007 %, amplitude and quadrature unchanged | frequency +0.003 % |
+| Capture at the band edge, weakest level | locked: frequency error 3·10⁻⁶, phase spread 0.02 to 0.04°; amplitude +11 % / +10 % | locked in every run |
+| Loudest level | amplitude +17 % / +21 % | amplitude +18 % / +19 % |
+| Both stimuli at once | both locked: phase spread 1.6° / 1.2° | both locked: worst phase spread 0.7° / 0.2° |
+| Frequency pull on the other member | at most 0.011 % | at most 0.010 % |
+
+**Benefit.** Both pairs give the same numbers. Two separate boards have 14 parts each, measure 25 × 22 mm (550 mm²), cost £4.76 and draw 56 mW. The combined board has 30 parts, measures 38 × 30.5 mm (1159 mm²), costs £8.72 and draws 112 mW.
+
+| Measure | Saved |
+|---|---|
+| Area | −5.4 % |
+| Parts | −7.1 % |
+| Cost | 8.4 % |
+| Power | 0 % |
+
+The verdict is **`not_beneficial`**. The pairs are separable and verify, but at the default 15 % threshold one board is not worth it:
+
+- The router needs as much room per part on the combined board as on two.
+- The selectors and the termination outweigh the header saved.
+- Two three-section loops need two quads either way.
+
+**Larger groups (layout probe).**
+
+| Members | Board | Separate boards | Routing |
+|---|---|---|---|
+| 3 | 55 × 33 mm (1815 mm²) | 1650 mm² (−10 %) | Routes |
+| 4 | 63.5 × 48.5 mm | | Did not route completely: 96 % after 140 s |
+
+Hence the default of 3 members.
+
+**Non-separable pair.** The two Organise rhythms (7.88 and 8.44 Hz, 7 % apart) are rejected as `not_separable`. Forced onto one board with the smallest capturing lock ranges, ngspice shows 11.3 % and 14.7 % crosstalk and no lock (phase spread 12 to 16°), as the design predicted.
+
+### Limits
+
+- **Free-running oscillators only.** Driven circuits (low passes) are `not separable`: each responds to every stimulus in its passband, and their passbands are nested. A driven class with disjoint passbands (band passes) would need its own selector design.
+- **Ideal op-amps.** Verification uses ideal op-amps (gain 10⁶) and the records' own limiter models. Amplitude on the PCB is the limiter's, not the chip's.
+- **Benefit depends on the router.** The hub's autorouter decides the area. A better placer, or members with more shared parts, would change the verdicts, and the pass re-evaluates when the algorithm version or knobs change.
+- **Small lock ranges lock slowly.** A member with a small required range at a low frequency can need more simulated time than `AMES_INTERWEAVE_MAX_SIM_S`. That is reported as an `error` and retried, and it can be raised.
+- **Never built.** The combined board is SPICE only; building and measuring one is a person's decision.
+
 ## 7. Interfaces
 
 ### Slurm (`AMES_DISCOVERY_PROVIDER=slurm`)
@@ -208,6 +421,7 @@ AMES reads the fleet's heartbeats and demand reports in-process, through the hub
 - Cluster work is capped: `nice` 5000 in Slurm and `nice` 10 inside the job, the memory cap, `cpus`, the time limit and the daily budget. It runs only on owner-allowed, idle nodes free of memory alerts, leaves a minimum number of nodes idle, and yields to waiting users.
 - Gail training and the shared brain come first. AMES consults Gail only when it is idle, never uses trading words, and never sends more than 12 calls a day.
 - No hardware action without a person. v1 never runs hardware at all.
+- Interweaving never changes or deletes a member record, never builds anything, and runs at most one bounded pass at a time off the request path.
 - Every decision is logged with its reasons: queued, submitted, deferred, result, promotion, adviser, approval.
 - Simulated results are labelled simulated, and a functional-only design is never labelled biological.
 - The loop creates no credentials and never reads any other service's secrets.
@@ -245,6 +459,17 @@ AMES reads the fleet's heartbeats and demand reports in-process, through the hub
 | `AMES_GAIL_URL` / `AMES_GAIL_TOKEN_FILE` | unset | Adviser (both required) |
 | `AMES_GAIL_MODEL` / `_MIN_INTERVAL_S` / `_MAX_PER_DAY` / `_MAX_LOAD` | `gail-auto` / 3600 / 12 / 0 | |
 | `AMES_CONDUCTOR_URL` / `AMES_CONDUCTOR_TOKEN_FILE` / `AMES_CONDUCTOR_HUMAN_TAG` | unset / unset / `human-only` | Human-only work items |
+| `AMES_INTERWEAVE` | follows `AMES_DISCOVERY` | `off`, `plan` or `run`, capped at the discovery mode |
+| `AMES_INTERWEAVE_EVERY_S` | 21600 | Pass interval (at least 60) |
+| `AMES_INTERWEAVE_MAX_MEMBERS` / `_MAX_GROUPS` | 3 / 2 | Members per group (2 to 6), groups evaluated per pass |
+| `AMES_INTERWEAVE_CROSSTALK_MAX` | 0.05 | Largest stimulus response left on another member's outputs (fraction of full) |
+| `AMES_INTERWEAVE_MIN_BENEFIT_PCT` | 15 | Parts or board area that must be saved |
+| `AMES_INTERWEAVE_AMPLITUDE_TOL` | 0.30 | Largest amplitude change of a captured member |
+| `AMES_INTERWEAVE_LEVEL_SPREAD` / `_MARGIN` | 1.1 / 1.25 | Stimulus level spread; lock-range slack required beyond it |
+| `AMES_INTERWEAVE_STIMULUS_V` / `_SOURCE_OHMS` | 1.0 / 1000 | Nominal stimulus (V peak at `IN`); source resistance used in verification |
+| `AMES_INTERWEAVE_SPICE_TIMEOUT_S` / `_MAX_SIM_S` / `_LAYOUT_TIMEOUT_S` | 60 / 60 / 120 | Bounds per ngspice run, simulated time per run, per layout |
+| `AMES_INTERWEAVE_MAX_ATTEMPTS` | 3 | Retries of a membership that errored |
+| `AMES_INTERWEAVE_SUM` | `auto` | Summed output: `auto` (members drive the same target), `on`, `off` |
 
 ## Endpoints
 
@@ -253,8 +478,10 @@ AMES reads the fleet's heartbeats and demand reports in-process, through the hub
 - `GET /api/ames/v1/discovery/best` returns the best-known registry: working circuits only (`use=`, `include=all`).
 - `GET /api/ames/v1/discovery/calibration` returns measured over predicted, and drift.
 - `GET /api/ames/v1/discovery/registry` returns the kernel registry in use.
+- `GET /api/ames/v1/discovery/interweave` returns interwoven merging: mode, configuration, the last pass (candidates, exclusions with reasons, groups and their status), recent evaluations with selection physics, verification and benefit numbers, verdict counts, combined records and limits. The overview carries a short `interweave` section.
 - `POST /api/ames/v1/discovery/approvals/{id}` records approve or reject, and needs `ames:control`.
-- The SSE `discovery` event fires on queue, task, result, gate, adviser and approval changes.
+- The SSE `discovery` event fires on queue, task, result, gate, adviser, approval and interweave changes.
 - Metrics: `ames_discovery_mode`, `ames_discovery_tasks{state}`, `ames_discovery_results_total`, `ames_discovery_approvals_waiting`, `ames_discovery_adviser_calls_today` and `ames_discovery_kernel_tier{kernel}`.
+- Interweave metrics: `ames_interweave_passes_total`, `ames_interweave_last_pass_unix_s`, `ames_interweave_in_flight`, `ames_interweave_memberships{verdict}`, `ames_interweave_merged_total`, `ames_interweave_candidates` and `ames_interweave_groups`.
 
 The Discovery tab in the AMES web UI shows all of this. It refreshes every 10 s at most and keeps the reader's place.

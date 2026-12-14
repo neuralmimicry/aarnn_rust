@@ -45,9 +45,19 @@ pub const PRICE_TABLE: [(&str, f64, &str); 9] = [
     ),
 ];
 
+/// The 2xN header of an AMES combined board, priced per pin. Listed in a
+/// BOM's price table only for combined boards, so every other BOM stays as
+/// it was.
+pub const HEADER_2XN_PRICE: (&str, f64, &str) = (
+    "header_2xn",
+    0.05,
+    "2xN pin header, 2.54 mm, per pin (combined boards)",
+);
+
 fn price(item: &str) -> f64 {
     PRICE_TABLE
         .iter()
+        .chain(std::iter::once(&HEADER_2XN_PRICE))
         .find(|(k, _, _)| *k == item)
         .map(|(_, p, _)| *p)
         .unwrap_or(0.0)
@@ -65,6 +75,11 @@ fn price_item(pkg: &Package) -> &'static str {
         },
         "diode" => "diode_sod123",
         "op-amp" => "opamp_quad_soic14",
+        _ if pkg.footprint.name.starts_with("PinHeader_2x")
+            && pkg.footprint.name != "PinHeader_2x03" =>
+        {
+            "header_2xn"
+        }
         _ => "header_2x3",
     }
 }
@@ -108,8 +123,10 @@ fn round2(v: f64) -> f64 {
     (v * 100.0).round() / 100.0
 }
 
-pub fn bom(circuit: &str, spice: &SpiceCircuit) -> Result<Bom, String> {
-    let (pkgs, _) = packages(spice)?;
+/// The BOM of a record's board. `combined` marks an AMES combined board
+/// (the record has an `interwoven` section), as for [`packages`].
+pub fn bom(circuit: &str, spice: &SpiceCircuit, combined: bool) -> Result<Bom, String> {
+    let (pkgs, _) = packages(spice, combined)?;
     let mut groups: BTreeMap<(String, String, String), Vec<&Package>> = BTreeMap::new();
     for p in &pkgs {
         groups
@@ -127,7 +144,11 @@ pub fn bom(circuit: &str, spice: &SpiceCircuit) -> Result<Bom, String> {
             let mut refs: Vec<String> = ps.iter().map(|p| p.reference.clone()).collect();
             refs.sort();
             let item = price_item(ps[0]);
-            let unit = price(item);
+            let unit = if item == "header_2xn" {
+                round2(price(item) * ps[0].footprint.pads.len() as f64)
+            } else {
+                price(item)
+            };
             BomLine {
                 reference: refs.join(", "),
                 references: refs,
@@ -145,12 +166,24 @@ pub fn bom(circuit: &str, spice: &SpiceCircuit) -> Result<Bom, String> {
     lines.sort_by(|a, b| a.reference.cmp(&b.reference));
     let parts: f64 = lines.iter().map(|l| l.line_gbp).sum();
     let board = price("pcb_two_layer");
-    let mut notes = vec![
-        "U1 is one quad op-amp implementing the record's op-amp sections; the spare section is \
-         wired as a grounded follower."
-            .to_string(),
-        "J1 carries VCC, VEE, GND and the outputs.".into(),
-    ];
+    let mut notes = if combined {
+        let quads = pkgs.iter().filter(|p| p.kind == "op-amp").count();
+        vec![
+            format!(
+                "{quads} quad op-amp(s) implement the members' op-amp sections, packed back to \
+                 back across members; spare sections are wired as grounded followers."
+            ),
+            "J1 carries VCC, VEE, GND, the shared stimulus input IN and every member's outputs."
+                .to_string(),
+        ]
+    } else {
+        vec![
+            "U1 is one quad op-amp implementing the record's op-amp sections; the spare section \
+             is wired as a grounded follower."
+                .to_string(),
+            "J1 carries VCC, VEE, GND and the outputs.".into(),
+        ]
+    };
     if lines.iter().any(|l| l.price_item == "capacitor_c0g_large") {
         notes.push(
             "C0G capacitors above 100 nF are large and costly; the contract's 0805 footprint is \
@@ -168,6 +201,7 @@ pub fn bom(circuit: &str, spice: &SpiceCircuit) -> Result<Bom, String> {
         price_basis: PRICE_BASIS,
         price_table: PRICE_TABLE
             .iter()
+            .chain(combined.then_some(&HEADER_2XN_PRICE))
             .map(|(item, unit_gbp, covers)| PriceRow {
                 item,
                 unit_gbp: *unit_gbp,

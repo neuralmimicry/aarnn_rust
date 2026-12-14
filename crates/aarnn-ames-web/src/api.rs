@@ -560,9 +560,12 @@ fn layout_lookup(app: &Arc<App>, e: &Arc<CircuitEntry>) -> ApiResult<Lookup<pcb:
         .layouts
         .get_or_start(&app.pool, &e.hash, &e.id, move |cancel| {
             let spice = entry.record.spice.as_ref().expect("checked above");
-            pcb::build_layout(&entry.id, &entry.hash, spice, cancel).map_err(|m| JobError {
-                cache: m != "cancelled",
-                message: m,
+            let combined = entry.record.interwoven.is_some();
+            pcb::build_layout(&entry.id, &entry.hash, spice, combined, cancel).map_err(|m| {
+                JobError {
+                    cache: m != "cancelled",
+                    message: m,
+                }
             })
         }))
 }
@@ -640,7 +643,7 @@ pub async fn kicad(
         .spice
         .as_ref()
         .ok_or_else(|| ApiError::not_found("no_netlist", "the record has no SPICE netlist"))?;
-    let (pkgs, _) = pcb::packages(spice)
+    let (pkgs, _) = pcb::packages(spice, e.record.interwoven.is_some())
         .map_err(|m| ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, "pcb_failed", m))?;
     let body = pcb::kicad::netlist(
         &e.id,
@@ -666,7 +669,7 @@ pub async fn bom(
         .spice
         .as_ref()
         .ok_or_else(|| ApiError::not_found("no_netlist", "the record has no SPICE netlist"))?;
-    let b = crate::bom::bom(&e.id, spice)
+    let b = crate::bom::bom(&e.id, spice, e.record.interwoven.is_some())
         .map_err(|m| ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, "pcb_failed", m))?;
     Ok(json_no_store(StatusCode::OK, json!(b)))
 }
@@ -1064,6 +1067,13 @@ pub async fn discovery_best(
         Ok(v) => Ok(json_no_store(StatusCode::OK, v)),
         Err(e) => Err(ApiError::internal(format!("discovery worker: {e}"))),
     }
+}
+
+/// Interwoven merging: mode, the last pass (candidates, exclusions with
+/// reasons, groups), every recent evaluation with its selection physics,
+/// verification and benefit numbers, and the combined records.
+pub async fn discovery_interweave(State(app): AppState) -> Response {
+    discovery_view(app, crate::discovery::interweave::view).await
 }
 
 /// Measured-over-predicted history and drift from hardware records.

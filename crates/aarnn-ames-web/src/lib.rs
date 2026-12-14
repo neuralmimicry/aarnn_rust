@@ -303,6 +303,10 @@ fn inner_router(app: &Arc<App>) -> Router<Arc<App>> {
         .route("/api/ames/v1/discovery/fronts", get(api::discovery_fronts))
         .route("/api/ames/v1/discovery/best", get(api::discovery_best))
         .route(
+            "/api/ames/v1/discovery/interweave",
+            get(api::discovery_interweave),
+        )
+        .route(
             "/api/ames/v1/discovery/calibration",
             get(api::discovery_calibration),
         )

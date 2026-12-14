@@ -24,6 +24,7 @@ sha2 = "0.10"
 tokio = { version = "1", features = ["full"] }
 
 [dev-dependencies]
+aarnn-an231 = { path = "../aarnn-an231" }
 http-body-util = "0.1"
 tower = { version = "0.5", features = ["util"] }
 

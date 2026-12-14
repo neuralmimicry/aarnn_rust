@@ -325,7 +325,7 @@ pub fn record_row(e: &CircuitEntry, w: &Weights) -> Row {
     let bom = r
         .spice
         .as_ref()
-        .and_then(|s| crate::bom::bom(&e.id, s).ok())
+        .and_then(|s| crate::bom::bom(&e.id, s, r.interwoven.is_some()).ok())
         .map(|b| b.total_gbp);
     let ev = working::RecordEvidence::of(r);
     let refusals = working::record_refusals(&ev, Use::Functional);

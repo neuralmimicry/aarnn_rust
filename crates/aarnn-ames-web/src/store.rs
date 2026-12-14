@@ -246,6 +246,13 @@ pub fn validate_record(r: &CircuitRecord) -> Result<(), String> {
         finite("spice.ideal_hz", s.ideal_hz)?;
         finite("spice.predicted_hz", s.predicted_hz)?;
     }
+    match &r.interwoven {
+        Some(section) => crate::discovery::interweave::validate_section(section)?,
+        None if r.aarnn.kernel == crate::discovery::interweave::KIND => {
+            return Err("an interwoven record needs its interwoven section".into());
+        }
+        None => {}
+    }
     Ok(())
 }
 

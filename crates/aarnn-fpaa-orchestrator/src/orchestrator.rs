@@ -1454,6 +1454,7 @@ impl Orchestrator {
             // The runtime gives the record its global id and origin when
             // it is written (the decision log keeps this local id).
             origin: None,
+            interwoven: None,
         };
         let mut d = Decision::new(
             self.now,

@@ -375,7 +375,7 @@ pub fn compute(
             .unwrap_or_else(|| e.record.aarnn.context.clone());
         groups.entry((sub, ctx)).or_default().push(e);
         if let Some(spice) = &e.record.spice
-            && let Ok(b) = crate::bom::bom(&e.id, spice)
+            && let Ok(b) = crate::bom::bom(&e.id, spice, e.record.interwoven.is_some())
         {
             bom_cost.insert(e.id.clone(), b.total_gbp);
         }

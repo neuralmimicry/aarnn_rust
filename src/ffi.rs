@@ -110,7 +110,16 @@ fn parse_config(json: &str) -> anyhow::Result<(IoMapping, Runner, Quantizer)> {
     let raw: serde_json::Value = serde_json::from_str(json)?;
     let has_spike_io = raw.get("spike_io").is_some()
         || raw.get("net").and_then(|net| net.get("spike_io")).is_some();
+    let present: std::collections::HashSet<String> = raw
+        .as_object()
+        .map(|o| o.keys().cloned().collect())
+        .unwrap_or_default();
     let mut cfg: Cfg = serde_json::from_value(raw)?;
+    if let Some(migration) =
+        crate::aarnn::nmda_retune::migrate_legacy_nmda_tuning(&mut cfg.net, &present)
+    {
+        migration.log_once();
+    }
     if let Some(sensory) = cfg.sensory {
         cfg.net.num_sensory_neurons = sensory;
     }
