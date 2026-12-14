@@ -1,0 +1,84 @@
+{
+ "seeds": {
+  "uniform": [
+   1,
+   2,
+   3
+  ]
+ },
+ "rows": [
+  {
+   "pattern": "uniform",
+   "series": "L0",
+   "legacy": [
+    63.262529040823104,
+    64.29029759929196,
+    63.890732138907325
+   ],
+   "mg": [
+    83.96899224806202,
+    84.11243913235946,
+    84.09030544488712
+   ],
+   "legacy_mean": 63.81451959300746,
+   "mg_mean": 84.0572456084362,
+   "delta_pct": 31.721191579176065,
+   "inside_range": false,
+   "ok": false
+  },
+  {
+   "pattern": "uniform",
+   "series": "L1",
+   "legacy": [
+    2.507761115495922,
+    2.423572744014733,
+    2.3399105498553014
+   ],
+   "mg": [
+    2.848350954710431,
+    2.829414549471359,
+    2.789437693966651
+   ],
+   "legacy_mean": 2.423748136455319,
+   "mg_mean": 2.8224010660494803,
+   "delta_pct": 16.447786946096763,
+   "inside_range": false,
+   "ok": false
+  },
+  {
+   "pattern": "uniform",
+   "series": "out",
+   "legacy": [
+    2.916666666666667,
+    0.0,
+    0.0
+   ],
+   "mg": [
+    0.0,
+    0.0,
+    0.0
+   ],
+   "legacy_mean": 0.9722222222222223,
+   "mg_mean": 0.0,
+   "delta_pct": -100.0,
+   "inside_range": true,
+   "ok": true
+  }
+ ],
+ "fails": {
+  "1": [
+   "uniform s1"
+  ],
+  "2": [
+   "uniform L0 +31.7%",
+   "uniform L1 +16.4%"
+  ],
+  "3": [],
+  "4": [
+   "L0 mg mean 2.33 outside legacy [4, 5]",
+   "L1 mg mean 4.00 outside legacy [2, 2]",
+   "left mg mean 6.00 outside legacy [2, 5]",
+   "right mg mean 0.33 outside legacy [2, 4]"
+  ]
+ }
+}
