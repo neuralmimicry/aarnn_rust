@@ -1609,6 +1609,20 @@ pub fn evaluate(
     dev: &DeviceModel,
     cfg: &SfSimConfig,
 ) -> Result<SfMetrics> {
+    metrics_with(r, stims, d.sum.is_none(), &mut |s| {
+        simulate(d, r, s, dev, cfg)
+    })
+}
+
+/// Score a source of traces (a design of any device family) on a suite.
+/// `branch_taus`: the source exposes its branch states, so each branch's
+/// time constant is scored.
+pub fn metrics_with(
+    r: &SfReference,
+    stims: &[SfStimulus],
+    branch_taus: bool,
+    run: &mut dyn FnMut(&SfStimulus) -> Result<(SfTrace, f64)>,
+) -> Result<SfMetrics> {
     let mut m = SfMetrics::default();
     let mut nrmse = Vec::new();
     let mut sat: f64 = 0.0;
@@ -1616,7 +1630,7 @@ pub fn evaluate(
     let mut tau_seen = [false; 3];
     for s in stims {
         let e = engine(r, s);
-        let (c, sfrac) = simulate(d, r, s, dev, cfg)?;
+        let (c, sfrac) = run(s)?;
         sat = sat.max(sfrac);
         let lo = e.out.iter().cloned().fold(f64::INFINITY, f64::min);
         let hi = e.out.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
@@ -1634,7 +1648,7 @@ pub fn evaluate(
                 let off = (rest_level(&c.out, &s.events) - rest_level(&e.out, &s.events)).abs();
                 m.rest_offset = m.rest_offset.max(off / peak(&ke));
                 m.shape_err = m.shape_err.max(rms(&kc, &ke) / peak(&ke));
-                if d.sum.is_none() {
+                if branch_taus {
                     let branches: &[usize] = if *sign < 0 { &[2] } else { &[0, 1] };
                     for &b in branches {
                         let kb = mean_kernel(&c.branch[b], &s.events, w, |_| true);
@@ -1682,7 +1696,7 @@ pub fn evaluate(
     m.nrmse_mean = nrmse.iter().sum::<f64>() / nrmse.len().max(1) as f64;
     m.nrmse_max = nrmse.iter().cloned().fold(0.0, f64::max);
     m.saturation = sat;
-    if d.sum.is_none() {
+    if branch_taus {
         m.tau_err = Some([0, 1, 2].map(|b| if tau_seen[b] { tau[b] } else { f64::INFINITY }));
     }
     Ok(m)
