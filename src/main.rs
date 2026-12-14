@@ -100,6 +100,7 @@ mod runner;
 mod runtime;
 mod runtime_api;
 mod scientific_validation;
+mod shadow_feed;
 mod shard_executor;
 mod shared_fs;
 mod sim;
@@ -4145,6 +4146,10 @@ fn main() -> anyhow::Result<()> {
                         }
                     })
                     .await;
+                    // Shadow feeds (off unless configured): copies of a
+                    // source network's external sensory input for networks
+                    // whose outputs drive nothing.
+                    node.install_shadow_feeds_from_env().await;
                     node.rebalance_networks().await;
                     anyhow::Ok(())
                 })?;

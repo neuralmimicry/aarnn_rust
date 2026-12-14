@@ -5928,6 +5928,379 @@ struct SpikeRelayTarget {
     draining: bool,
 }
 
+/// Which relay queues of the orchestrator carry a batch: the source
+/// networks' own relays, or shadow-feed copies (`crate::shadow_feed`). Each
+/// lane has its own per-target queues and drain tasks, so shadow copies never
+/// wait ahead of, or delay, a source network's relays.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RelayLane {
+    Source,
+    Shadow,
+}
+
+impl RelayLane {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Source => "spike",
+            Self::Shadow => "shadow-feed spike",
+        }
+    }
+}
+
+/// Shadow feeds (`crate::shadow_feed`): the orchestrator copies each external
+/// sensory input of a source network to its shadow networks. The source's
+/// path only offers the copy to a bounded queue after its own handling; one
+/// drain task per route delivers it.
+impl DistributedNode {
+    /// Admit one gateway sensory frame (`InjectExternalSensoryFrame` after
+    /// its authorisation and orchestrator check), then offer the admitted
+    /// frame to its network's shadow feeds. A frame the source's I/O bridge
+    /// refused is not copied.
+    async fn admit_gateway_sensory_frame(
+        &self,
+        frame: proto::SensoryInputFrame,
+    ) -> Result<proto::SensoryInputFrameAck, Status> {
+        let result = if frame.active_spike_indices_present {
+            DistributedNode::inject_external_sensory_indices(
+                self,
+                &frame.network_id,
+                &frame.session_id,
+                frame.frame_sequence,
+                frame.step_index,
+                &frame.active_spike_indices,
+            )
+            .await
+        } else {
+            let spikes = frame
+                .spikes
+                .iter()
+                .map(|spike| *spike as i8)
+                .collect::<Vec<_>>();
+            DistributedNode::inject_external_sensory_frame(
+                self,
+                &frame.network_id,
+                &frame.session_id,
+                frame.frame_sequence,
+                frame.step_index,
+                &spikes,
+            )
+            .await
+        };
+        result.map_err(Status::unavailable)?;
+        let frame_sequence = frame.frame_sequence;
+        if self.is_shadow_feed_source(&frame.network_id) {
+            self.offer_shadow_input(crate::shadow_feed::ShadowInput::Frame(frame));
+        }
+        Ok(proto::SensoryInputFrameAck {
+            schema_version: SENSORY_INPUT_FRAME_SCHEMA_VERSION,
+            accepted: true,
+            already_applied: false,
+            frame_sequence,
+        })
+    }
+
+    /// Whether `network_id` feeds a shadow network.
+    fn is_shadow_feed_source(&self, network_id: &str) -> bool {
+        self.shadow_feeds
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_source(network_id)
+    }
+
+    /// Offer a source's input to its shadows. Never blocks: a full queue
+    /// drops the copy.
+    fn offer_shadow_input(&self, input: crate::shadow_feed::ShadowInput) {
+        self.shadow_feeds
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .offer(&input);
+    }
+
+    /// Counters of every installed shadow-feed route. The orchestrator
+    /// binary logs them (`run_shadow_route`); this reads them in place.
+    #[allow(dead_code)]
+    pub fn shadow_feed_stats(&self) -> Vec<crate::shadow_feed::ShadowRouteStats> {
+        self.shadow_feeds
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .stats()
+    }
+
+    /// Replace the installed shadow feeds by `config` and spawn one drain
+    /// task per route (needs a tokio runtime). The previous routes' drains
+    /// finish the copies already queued and end. Rejected entries are logged
+    /// as `[alert]`s.
+    pub fn install_shadow_feeds(
+        &self,
+        config: crate::shadow_feed::ShadowFeedConfig,
+        queue_capacity: usize,
+    ) {
+        for rejected in &config.rejected {
+            nm_err!("[alert] {}; ignored", rejected);
+        }
+        let routes = config
+            .routes
+            .iter()
+            .map(|route| {
+                format!(
+                    "{} -> {} (sensory channels 0..{})",
+                    route.source, route.shadow, route.sensory_channels
+                )
+            })
+            .collect::<Vec<_>>();
+        let (feeds, drains) = crate::shadow_feed::ShadowFeeds::build(config, queue_capacity);
+        let previous = std::mem::replace(
+            &mut *self
+                .shadow_feeds
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+            feeds,
+        );
+        let had_routes = !previous.config().is_empty();
+        drop(previous);
+        if !routes.is_empty() {
+            nm_err!(
+                "[shadow-feed] installed {} (queue {} per route)",
+                routes.join(", "),
+                queue_capacity.clamp(1, crate::shadow_feed::MAX_QUEUE_CAPACITY)
+            );
+        } else if had_routes {
+            nm_err!("[shadow-feed] every shadow feed is off");
+        }
+        for drain in drains {
+            let node = self.clone();
+            tokio::spawn(async move { node.run_shadow_route(drain).await });
+        }
+    }
+
+    /// Install the orchestrator's shadow feeds from the environment (off
+    /// when unset): `NM_ORCHESTRATOR_SHADOW_FEEDS_FILE`, watched for changes,
+    /// takes precedence over the inline `NM_ORCHESTRATOR_SHADOW_FEEDS`. Call
+    /// after the startup networks are registered.
+    pub async fn install_shadow_feeds_from_env(&self) {
+        let queue_capacity = crate::shadow_feed::queue_capacity_from_env();
+        let file = std::env::var(crate::shadow_feed::SHADOW_FEEDS_FILE_ENV)
+            .ok()
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty());
+        if let Some(file) = file {
+            if std::env::var_os(crate::shadow_feed::SHADOW_FEEDS_ENV).is_some() {
+                nm_err!(
+                    "[alert] {} is set; {} is ignored",
+                    crate::shadow_feed::SHADOW_FEEDS_FILE_ENV,
+                    crate::shadow_feed::SHADOW_FEEDS_ENV
+                );
+            }
+            self.watch_shadow_feeds_file(PathBuf::from(file), queue_capacity);
+            return;
+        }
+        let config = crate::shadow_feed::ShadowFeedConfig::from_env();
+        if config.is_empty() && config.rejected.is_empty() {
+            return;
+        }
+        self.alert_unmatched_shadow_routes(&config).await;
+        self.install_shadow_feeds(config, queue_capacity);
+    }
+
+    /// Log an `[alert]` for each route whose networks are not registered or
+    /// whose `sensory_channels` differs from the source's configured width.
+    async fn alert_unmatched_shadow_routes(&self, config: &crate::shadow_feed::ShadowFeedConfig) {
+        if config.is_empty() {
+            return;
+        }
+        let widths = {
+            let state = self.state.read().await;
+            state
+                .network_registry
+                .iter()
+                .map(|(network_id, status)| {
+                    let width = network_config_from_payload(&status.config_json)
+                        .map_or(0, |config| config.num_sensory_neurons);
+                    (network_id.clone(), width)
+                })
+                .collect::<BTreeMap<_, _>>()
+        };
+        for alert in config.check_against(&widths) {
+            nm_err!("[alert] {}", alert);
+        }
+    }
+
+    /// Install the shadow feeds from the file at `path`, then re-read it
+    /// every `FILE_POLL_INTERVAL` and reinstall on a change. An empty or
+    /// missing file switches every feed off; an unreadable file keeps the
+    /// installed feeds. The file is read off the async workers.
+    pub fn watch_shadow_feeds_file(&self, path: PathBuf, queue_capacity: usize) {
+        let node = self.clone();
+        tokio::spawn(async move {
+            let mut installed: Option<crate::shadow_feed::ShadowFeedConfig> = None;
+            let mut last_error: Option<String> = None;
+            loop {
+                let read_path = path.clone();
+                let read =
+                    tokio::task::spawn_blocking(move || std::fs::read_to_string(&read_path)).await;
+                let config = match read {
+                    Ok(Ok(json)) => Some(crate::shadow_feed::ShadowFeedConfig::parse(&json)),
+                    Ok(Err(error)) if error.kind() == std::io::ErrorKind::NotFound => {
+                        Some(crate::shadow_feed::ShadowFeedConfig::default())
+                    }
+                    Ok(Err(error)) => {
+                        let message = error.to_string();
+                        if last_error.as_deref() != Some(message.as_str()) {
+                            nm_err!(
+                                "[warn] {} {}: {}; the installed shadow feeds are kept",
+                                crate::shadow_feed::SHADOW_FEEDS_FILE_ENV,
+                                path.display(),
+                                message
+                            );
+                            last_error = Some(message);
+                        }
+                        None
+                    }
+                    Err(_) => None,
+                };
+                if let Some(config) = config {
+                    last_error = None;
+                    if installed.as_ref() != Some(&config) {
+                        node.alert_unmatched_shadow_routes(&config).await;
+                        node.install_shadow_feeds(config.clone(), queue_capacity);
+                        installed = Some(config);
+                    }
+                }
+                tokio::time::sleep(crate::shadow_feed::FILE_POLL_INTERVAL).await;
+            }
+        });
+    }
+
+    /// Deliver one route's copies (spike batches first, then frames, each
+    /// oldest first), each bounded by `DELIVERY_TIMEOUT`, until the route is
+    /// replaced or removed.
+    async fn run_shadow_route(&self, drain: crate::shadow_feed::ShadowRouteDrain) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let mut drain = drain;
+        let route = drain.route.clone();
+        let queue_capacity = drain.queue_capacity;
+        let counters = drain.counters.clone();
+        let mut last_summary = tokio::time::Instant::now();
+        let mut summarised_enqueued = 0u64;
+        while let Some(input) = drain.next().await {
+            let copy = input.for_shadow(&route.shadow, route.sensory_channels);
+            match tokio::time::timeout(
+                crate::shadow_feed::DELIVERY_TIMEOUT,
+                self.deliver_shadow_input(copy),
+            )
+            .await
+            {
+                Ok(Ok(true)) => {
+                    counters.delivered.fetch_add(1, Relaxed);
+                }
+                Ok(Ok(false)) => {
+                    counters.not_ready.fetch_add(1, Relaxed);
+                }
+                Ok(Err(error)) => {
+                    let failed = counters.failed.fetch_add(1, Relaxed) + 1;
+                    if failed.is_power_of_two() {
+                        nm_err!(
+                            "[warn] shadow feed {} -> {}: {} copies failed; latest: {}",
+                            route.source,
+                            route.shadow,
+                            failed,
+                            error
+                        );
+                    }
+                }
+                Err(_) => {
+                    let timed_out = counters.timed_out.fetch_add(1, Relaxed) + 1;
+                    if timed_out.is_power_of_two() {
+                        nm_err!(
+                            "[warn] shadow feed {} -> {}: {} copies timed out after {:?}",
+                            route.source,
+                            route.shadow,
+                            timed_out,
+                            crate::shadow_feed::DELIVERY_TIMEOUT
+                        );
+                    }
+                }
+            }
+            let enqueued = counters.enqueued.load(Relaxed);
+            if last_summary.elapsed() >= crate::shadow_feed::SUMMARY_INTERVAL
+                && enqueued != summarised_enqueued
+            {
+                nm_err!(
+                    "[shadow-feed] {}",
+                    crate::shadow_feed::route_stats(&route, queue_capacity, &counters).summary()
+                );
+                last_summary = tokio::time::Instant::now();
+                summarised_enqueued = enqueued;
+            }
+        }
+        nm_err!(
+            "[shadow-feed] stopped {}",
+            crate::shadow_feed::route_stats(&route, queue_capacity, &counters).summary()
+        );
+    }
+
+    /// Deliver one copy to its shadow network. `Ok(false)`: the shadow has
+    /// no ready owner, so nothing was sent.
+    async fn deliver_shadow_input(
+        &self,
+        copy: crate::shadow_feed::ShadowInput,
+    ) -> Result<bool, String> {
+        match copy {
+            crate::shadow_feed::ShadowInput::Frame(frame) => {
+                if !self.shadow_sensory_ingress_ready(&frame.network_id).await {
+                    return Ok(false);
+                }
+                self.inject_external_sensory_payload(frame)
+                    .await
+                    .map(|()| true)
+            }
+            crate::shadow_feed::ShadowInput::Batch(batch) => {
+                let local = self
+                    .state
+                    .read()
+                    .await
+                    .sensory_ingress_mailboxes
+                    .get(&batch.network_id)
+                    .cloned();
+                let staged_locally = local.is_some();
+                if let Some(ingress) = local {
+                    stage_incoming_spike_batch(&ingress, batch.clone());
+                }
+                let targets = self
+                    .relay_spike_batch_on(RelayLane::Shadow, batch, None)
+                    .await;
+                Ok(staged_locally || targets > 0)
+            }
+        }
+    }
+
+    /// Whether the orchestrator can admit a sensory frame of `network_id`
+    /// now: the same resolution as `external_sensory_participants`, without
+    /// its rejection log (a shadow that is not ready yet is counted, not
+    /// logged per frame).
+    async fn shadow_sensory_ingress_ready(&self, network_id: &str) -> bool {
+        let state = self.state.read().await;
+        if state.stable_network_ids.contains(network_id) {
+            return false;
+        }
+        let local_ready = state.networks.contains_key(network_id)
+            && state.sensory_ingress_mailboxes.contains_key(network_id);
+        match state.network_registry.get(network_id) {
+            Some(status) if !status.distribution.is_empty() => {
+                match resolve_network_sensory_ingress_owner(status) {
+                    Ok(Some(owner)) if owner == state.node_id => local_ready,
+                    Ok(Some(owner)) => {
+                        state.peers.contains_key(&owner)
+                            && sensory_ingress_owner_is_ready(&state, network_id, &owner)
+                    }
+                    _ => false,
+                }
+            }
+            _ => local_ready,
+        }
+    }
+}
+
 /// Discard remote layer batches staged before a channel reset, which would
 /// otherwise be applied after it.
 fn discard_staged_remote_layers(ingress: &ExternalSensoryIngressHandle) {
@@ -9012,6 +9385,16 @@ pub struct DistributedNode {
     spike_relay_queues: Arc<std::sync::Mutex<HashMap<String, SpikeRelayTarget>>>,
     /// Relayed batches refused by a full per-target queue.
     spike_relays_dropped: Arc<std::sync::atomic::AtomicU64>,
+    /// The orchestrator's shadow feeds (`crate::shadow_feed`): copies of
+    /// source networks' external sensory input for networks whose outputs
+    /// drive nothing. Empty unless configured.
+    shadow_feeds: Arc<std::sync::RwLock<crate::shadow_feed::ShadowFeeds>>,
+    /// Relay queues of shadow-feed batches, one per target node: separate
+    /// from `spike_relay_queues`, with their own drain tasks, so a shadow copy
+    /// never waits ahead of a source network's relays.
+    shadow_relay_queues: Arc<std::sync::Mutex<HashMap<String, SpikeRelayTarget>>>,
+    /// Shadow-feed relays refused by a full per-target queue.
+    shadow_relays_dropped: Arc<std::sync::atomic::AtomicU64>,
     /// Node-owned management dispatch registry. Keeping this handle on the
     /// node makes live-runtime registration explicit and prevents `main` from
     /// accidentally creating a registry disconnected from worker state.
@@ -9247,6 +9630,11 @@ impl DistributedNode {
             load_payload_gate: LoadPayloadGate::from_env(),
             spike_relay_queues: Arc::new(std::sync::Mutex::new(HashMap::new())),
             spike_relays_dropped: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            shadow_feeds: Arc::new(std::sync::RwLock::new(
+                crate::shadow_feed::ShadowFeeds::default(),
+            )),
+            shadow_relay_queues: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            shadow_relays_dropped: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             migration_executor_registry:
                 crate::migration_executor::MigrationExecutorRegistry::default(),
             stable_shard_data_plane,
@@ -13072,6 +13460,13 @@ impl DistributedNode {
             )
         };
 
+        // An external sensory batch (an LLM mirror exchange or an AER
+        // injection) of a shadow-feed source is copied for its shadows after
+        // the source's own staging and relay queueing (crate::shadow_feed).
+        let shadow = (is_orchestrator
+            && batch.layer_index == EXTERNAL_SENSORY_LAYER_INDEX
+            && self.is_shadow_feed_source(&batch.network_id))
+        .then(|| batch.clone());
         let relay = is_orchestrator.then(|| batch.clone());
         if let Some(ingress) = ingress {
             stage_incoming_spike_batch(&ingress, batch);
@@ -13080,19 +13475,49 @@ impl DistributedNode {
         if let Some(batch) = relay {
             self.relay_spike_batch(batch, exclude_node).await;
         }
+        if let Some(batch) = shadow {
+            self.offer_shadow_input(crate::shadow_feed::ShadowInput::Batch(batch));
+        }
     }
 
     /// Queue a received batch for the network's other shards. Each target's
     /// drain task does the sending, so the receive loop never waits on
     /// outbound transport (a burst fallback waits up to its timeout).
     async fn relay_spike_batch(&self, batch: SpikeBatch, exclude_node: Option<String>) {
+        self.relay_spike_batch_on(RelayLane::Source, batch, exclude_node)
+            .await;
+    }
+
+    /// The relay queues and drop counter of `lane`.
+    fn relay_lane(
+        &self,
+        lane: RelayLane,
+    ) -> (
+        &Arc<std::sync::Mutex<HashMap<String, SpikeRelayTarget>>>,
+        &Arc<std::sync::atomic::AtomicU64>,
+    ) {
+        match lane {
+            RelayLane::Source => (&self.spike_relay_queues, &self.spike_relays_dropped),
+            RelayLane::Shadow => (&self.shadow_relay_queues, &self.shadow_relays_dropped),
+        }
+    }
+
+    /// Queue `batch` on `lane` for every node hosting its network (but
+    /// `exclude_node`); returns the number of target nodes.
+    async fn relay_spike_batch_on(
+        &self,
+        lane: RelayLane,
+        batch: SpikeBatch,
+        exclude_node: Option<String>,
+    ) -> usize {
         let targets = self
             .spike_targets_for_network(&batch.network_id, exclude_node.as_deref())
             .await;
+        let target_count = targets.len();
+        let (lane_queues, lane_dropped) = self.relay_lane(lane);
         for (key, address) in targets {
             let (accepted, start_drain) = {
-                let mut queues = self
-                    .spike_relay_queues
+                let mut queues = lane_queues
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 let target = queues.entry(key.clone()).or_default();
@@ -13105,32 +13530,32 @@ impl DistributedNode {
                 (accepted, !std::mem::replace(&mut target.draining, true))
             };
             if !accepted {
-                let dropped = self
-                    .spike_relays_dropped
-                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-                    + 1;
+                let dropped = lane_dropped.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
                 if dropped.is_power_of_two() {
                     nm_err!(
-                        "[warn] dropped {} orchestrator spike relays beyond the {} channel bound of a target queue",
+                        "[warn] dropped {} orchestrator {} relays beyond the {} channel bound of a target queue",
                         dropped,
+                        lane.label(),
                         MAX_STAGED_REMOTE_LAYER_CHANNELS
                     );
                 }
             }
             if start_drain {
                 let node = self.clone();
-                tokio::spawn(async move { node.drain_spike_relay(key).await });
+                tokio::spawn(async move { node.drain_spike_relay(lane, key).await });
             }
         }
+        target_count
     }
 
-    /// Send one target's queued relays, oldest first, until its queue is
-    /// empty. Only this task sends relays to that target.
-    async fn drain_spike_relay(&self, key: String) {
+    /// Send one target's queued relays of `lane`, oldest first, until its
+    /// queue is empty. Only this task sends that lane's relays to that
+    /// target.
+    async fn drain_spike_relay(&self, lane: RelayLane, key: String) {
+        let (lane_queues, _) = self.relay_lane(lane);
         loop {
             let (address, rounds) = {
-                let mut queues = self
-                    .spike_relay_queues
+                let mut queues = lane_queues
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 let Some(target) = queues.get_mut(&key) else {
@@ -17085,39 +17510,9 @@ impl DistributedNeuromorphic for DistributedNode {
                 "external sensory frames must be admitted by the cluster orchestrator",
             ));
         }
-        let result = if frame.active_spike_indices_present {
-            DistributedNode::inject_external_sensory_indices(
-                self,
-                &frame.network_id,
-                &frame.session_id,
-                frame.frame_sequence,
-                frame.step_index,
-                &frame.active_spike_indices,
-            )
+        self.admit_gateway_sensory_frame(frame)
             .await
-        } else {
-            let spikes = frame
-                .spikes
-                .iter()
-                .map(|spike| *spike as i8)
-                .collect::<Vec<_>>();
-            DistributedNode::inject_external_sensory_frame(
-                self,
-                &frame.network_id,
-                &frame.session_id,
-                frame.frame_sequence,
-                frame.step_index,
-                &spikes,
-            )
-            .await
-        };
-        result.map_err(Status::unavailable)?;
-        Ok(Response::new(proto::SensoryInputFrameAck {
-            schema_version: SENSORY_INPUT_FRAME_SCHEMA_VERSION,
-            accepted: true,
-            already_applied: false,
-            frame_sequence: frame.frame_sequence,
-        }))
+            .map(Response::new)
     }
 
     async fn prepare_sensory_input(
@@ -22976,6 +23371,426 @@ mod tests {
         drop(shutdown_tx);
         server.abort();
         drop(silent);
+    }
+
+    /// Shadow feeds: the orchestrator copies a source network's admitted
+    /// external input (gateway frames and external sensory spike batches) to
+    /// its shadow, reduced to the source's sensory width. A frame the
+    /// source's bridge refused is not copied.
+    #[tokio::test]
+    async fn shadow_feed_copies_admitted_input_clipped_to_the_source_width() {
+        use proto::distributed_neuromorphic_server::DistributedNeuromorphicServer;
+        use tokio_stream::wrappers::TcpListenerStream;
+
+        // One worker hosts the source (2 sensory channels) and its shadow
+        // (4: a larger body).
+        let worker = DistributedNode::new("worker-a".to_owned(), false);
+        for (network_id, sensory) in [("source-brain", 2usize), ("shadow-brain", 4)] {
+            let mut config = NetworkConfig::default();
+            config.num_sensory_neurons = sensory;
+            config.sensory_target_layer = Some(0);
+            worker
+                .handle_command(NetworkCommand {
+                    r#type: proto::network_command::CommandType::LoadNetwork as i32,
+                    network_id: network_id.to_owned(),
+                    config_json: serde_json::to_vec(&config).expect("encode network config"),
+                    layers: vec![0],
+                    redundant_layers: Vec::new(),
+                    desired_aarnn_depth: 1,
+                    neuron_model: "aarnn".to_owned(),
+                    learning_rule: "aarnn".to_owned(),
+                    payload_bytes: 0,
+                    load_fingerprint: 0,
+                })
+                .await;
+            let state = worker.state.read().await;
+            let network = state.networks.get(network_id).expect("worker network");
+            network.write().await.playing = true;
+        }
+        let (source_mailbox, shadow_mailbox) = {
+            let state = worker.state.read().await;
+            (
+                state
+                    .sensory_ingress_mailboxes
+                    .get("source-brain")
+                    .cloned()
+                    .expect("source mailbox"),
+                state
+                    .sensory_ingress_mailboxes
+                    .get("shadow-brain")
+                    .cloned()
+                    .expect("shadow mailbox"),
+            )
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind worker");
+        let worker_address = listener.local_addr().expect("worker address");
+        let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+        let worker_for_server = worker.clone();
+        let server = tokio::spawn(async move {
+            tonic::transport::Server::builder()
+                .add_service(DistributedNeuromorphicServer::new(worker_for_server))
+                .serve_with_incoming_shutdown(TcpListenerStream::new(listener), async move {
+                    let _ = shutdown_rx.await;
+                })
+                .await
+                .expect("serve worker");
+        });
+
+        let orchestrator = DistributedNode::new("orchestrator-a".to_owned(), true);
+        {
+            let mut state = orchestrator.state.write().await;
+            state
+                .peers
+                .insert("worker-a".to_owned(), format!("http://{worker_address}"));
+            for network_id in ["source-brain", "shadow-brain"] {
+                state.network_registry.insert(
+                    network_id.to_owned(),
+                    NetworkStatus {
+                        network_id: network_id.to_owned(),
+                        distribution: HashMap::from([(
+                            "worker-a".to_owned(),
+                            LayerRange {
+                                layers: vec![0],
+                                ..Default::default()
+                            },
+                        )]),
+                        playing: true,
+                        ..Default::default()
+                    },
+                );
+                state.network_expected_load_fingerprints.insert(
+                    network_id.to_owned(),
+                    HashMap::from([("worker-a".to_owned(), 0)]),
+                );
+                state
+                    .network_runtime_metrics
+                    .entry(network_id.to_owned())
+                    .or_default()
+                    .insert("worker-a".to_owned(), NetworkResources::default());
+            }
+        }
+        orchestrator.install_shadow_feeds(
+            crate::shadow_feed::ShadowFeedConfig::parse(
+                r#"{"source-brain": [{"network": "shadow-brain", "sensory_channels": 2}]}"#,
+            ),
+            8,
+        );
+
+        let committed = |mailbox: &ExternalSensoryIngressHandle| {
+            lock_external_sensory_ingress(mailbox)
+                .committed
+                .as_ref()
+                .map(|frame| frame.spikes.clone())
+        };
+        let legacy = |mailbox: &ExternalSensoryIngressHandle| {
+            lock_external_sensory_ingress(mailbox).legacy_spikes.clone()
+        };
+        let stats = || orchestrator.shadow_feed_stats().remove(0);
+        async fn wait_for(what: &str, mut done: impl FnMut() -> bool) {
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            while !done() {
+                assert!(std::time::Instant::now() < deadline, "timed out: {what}");
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }
+
+        // A Webots-style sparse frame: the source admits it, then the shadow
+        // receives the same channels, its extra channels silent.
+        let frame = |sequence: u64, indices: Vec<u32>| proto::SensoryInputFrame {
+            schema_version: SENSORY_INPUT_FRAME_SCHEMA_VERSION,
+            network_id: "source-brain".to_owned(),
+            source_node_id: String::new(),
+            session_id: "webots".to_owned(),
+            frame_sequence: sequence,
+            step_index: sequence as i64,
+            spikes: Vec::new(),
+            active_spike_indices: indices,
+            active_spike_indices_present: true,
+        };
+        let ack = orchestrator
+            .admit_gateway_sensory_frame(frame(0, vec![1]))
+            .await
+            .expect("the source admits its frame");
+        assert!(ack.accepted);
+        assert_eq!(ack.frame_sequence, 0);
+        assert_eq!(committed(&source_mailbox), Some(vec![0, 1]));
+        wait_for("the shadow commits the copied frame", || {
+            committed(&shadow_mailbox) == Some(vec![0, 1, 0, 0])
+        })
+        .await;
+        wait_for("the copy is counted as delivered", || {
+            stats().delivered == 1
+        })
+        .await;
+
+        // Index 2 is outside the source's two channels: its bridge refuses
+        // the frame, so nothing is offered to the shadow.
+        orchestrator
+            .admit_gateway_sensory_frame(frame(1, vec![2]))
+            .await
+            .expect_err("the source's bridge refuses an out-of-range index");
+        assert_eq!(stats().offered, 1, "a refused frame is not copied");
+
+        // An LLM-mirror-style external batch, wider than the source: the
+        // source's bridge decodes channels 0..2, and so does the copy.
+        let mirror = SpikeBatch {
+            network_id: "source-brain".to_owned(),
+            layer_index: EXTERNAL_SENSORY_LAYER_INDEX,
+            step_index: 7,
+            spike_indices: vec![1, 3],
+            is_backward: false,
+            aer_payload: Vec::new(),
+            aer_base: 0,
+            membrane_v: Vec::new(),
+        };
+        orchestrator
+            .handle_incoming_spike_batch(mirror.clone(), None)
+            .await;
+        wait_for("the source stages the mirror batch", || {
+            legacy(&source_mailbox) == Some(vec![0, 1])
+        })
+        .await;
+        wait_for("the shadow stages the copied batch", || {
+            legacy(&shadow_mailbox) == Some(vec![0, 1, 0, 0])
+        })
+        .await;
+        wait_for("both copies are counted as delivered", || {
+            stats().delivered == 2
+        })
+        .await;
+        let settled = stats();
+        assert_eq!(
+            (settled.offered, settled.enqueued, settled.dropped_full),
+            (2, 2, 0)
+        );
+
+        // Switching the feeds off stops the copies; the source is unchanged.
+        orchestrator.install_shadow_feeds(Default::default(), 8);
+        assert!(orchestrator.shadow_feed_stats().is_empty());
+        assert!(!orchestrator.is_shadow_feed_source("source-brain"));
+        lock_external_sensory_ingress(&shadow_mailbox).legacy_spikes = None;
+        orchestrator
+            .handle_incoming_spike_batch(
+                SpikeBatch {
+                    step_index: 8,
+                    spike_indices: vec![0],
+                    ..mirror
+                },
+                None,
+            )
+            .await;
+        wait_for("the source still receives its input", || {
+            legacy(&source_mailbox) == Some(vec![1, 0])
+        })
+        .await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(legacy(&shadow_mailbox), None);
+
+        drop(shutdown_tx);
+        server.abort();
+    }
+
+    /// The source's path never waits for its shadow: with the shadow owned
+    /// by a peer that never answers, every receive call stays fast, the
+    /// source's owner receives the newest batch, nothing of the source is
+    /// dropped, and the shadow's relays wait on their own lane.
+    #[tokio::test]
+    async fn a_silent_shadow_owner_never_slows_the_source() {
+        use proto::distributed_neuromorphic_server::DistributedNeuromorphicServer;
+        use tokio_stream::wrappers::TcpListenerStream;
+
+        let healthy = DistributedNode::new("healthy-worker".to_owned(), false);
+        let mut config = NetworkConfig::default();
+        config.num_sensory_neurons = 2;
+        healthy.state.write().await.insert_managed_network(
+            "source-brain".to_owned(),
+            ManagedNetwork::new(
+                "source-brain".to_owned(),
+                Runner::new(
+                    LIFParams::default(),
+                    STDPParams::default(),
+                    config.clone(),
+                    NeuronModel::Lif,
+                    Learning::Stdp,
+                ),
+                config,
+                NeuronModel::Lif,
+                Learning::Stdp,
+                LIFParams::default(),
+                STDPParams::default(),
+            ),
+        );
+        let source_mailbox = healthy
+            .state
+            .read()
+            .await
+            .sensory_ingress_mailboxes
+            .get("source-brain")
+            .cloned()
+            .expect("source mailbox");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind healthy worker");
+        let healthy_address = format!("http://{}", listener.local_addr().expect("address"));
+        let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+        let healthy_for_server = healthy.clone();
+        let server = tokio::spawn(async move {
+            tonic::transport::Server::builder()
+                .add_service(DistributedNeuromorphicServer::new(healthy_for_server))
+                .serve_with_incoming_shutdown(TcpListenerStream::new(listener), async move {
+                    let _ = shutdown_rx.await;
+                })
+                .await
+                .expect("serve healthy worker");
+        });
+        // Accepts TCP (kernel backlog) but never speaks HTTP/2.
+        let silent = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind silent peer");
+        let silent_address = format!("http://{}", silent.local_addr().expect("silent address"));
+
+        let node = DistributedNode::new("orchestrator".to_owned(), true);
+        {
+            let mut state = node.state.write().await;
+            state
+                .peers
+                .insert("silent-worker".to_owned(), silent_address);
+            state
+                .peers
+                .insert("healthy-worker".to_owned(), healthy_address);
+            for (network_id, owner) in [
+                ("source-brain", "healthy-worker"),
+                ("shadow-brain", "silent-worker"),
+            ] {
+                state.network_registry.insert(
+                    network_id.to_owned(),
+                    NetworkStatus {
+                        distribution: HashMap::from([(
+                            owner.to_owned(),
+                            LayerRange {
+                                layers: vec![0],
+                                ..Default::default()
+                            },
+                        )]),
+                        ..Default::default()
+                    },
+                );
+            }
+        }
+        node.install_shadow_feeds(
+            crate::shadow_feed::ShadowFeedConfig::parse(
+                r#"{"source-brain": [{"network": "shadow-brain", "sensory_channels": 2}]}"#,
+            ),
+            4,
+        );
+
+        // Channel 0 throughout, channel 1 in the last batch only.
+        let batch = |step: i64| SpikeBatch {
+            network_id: "source-brain".to_owned(),
+            layer_index: EXTERNAL_SENSORY_LAYER_INDEX,
+            step_index: step,
+            spike_indices: if step == 300 { vec![1] } else { vec![0] },
+            is_backward: false,
+            aer_payload: Vec::new(),
+            aer_base: 0,
+            membrane_v: Vec::new(),
+        };
+        // As in orchestrator_relays_spikes_without_blocking_the_receive_loop:
+        // calls are normally far under 40 ms; a loaded runner may deschedule
+        // a few.
+        let mut slow_calls = 0usize;
+        for step in 1..=300 {
+            let started = std::time::Instant::now();
+            node.handle_incoming_spike_batch(batch(step), None).await;
+            let elapsed = started.elapsed();
+            assert!(
+                elapsed < spike_burst_timeout(),
+                "the receive loop returned after {elapsed:?}"
+            );
+            if elapsed >= Duration::from_millis(40) {
+                slow_calls += 1;
+            }
+            assert!(
+                slow_calls <= 3,
+                "{slow_calls} receive-loop calls took 40 ms or more (latest {elapsed:?})"
+            );
+        }
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while lock_external_sensory_ingress(&source_mailbox).legacy_spikes != Some(vec![0, 1]) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the source's owner never received its newest batch"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            node.spike_relays_dropped
+                .load(std::sync::atomic::Ordering::Relaxed),
+            0,
+            "nothing of the source is dropped"
+        );
+        assert!(
+            !node
+                .spike_relay_queues
+                .lock()
+                .expect("relay queues")
+                .contains_key("silent-worker"),
+            "shadow copies never enter the source's relay queues"
+        );
+        assert!(
+            node.shadow_relay_queues
+                .lock()
+                .expect("shadow relay queues")
+                .contains_key("silent-worker"),
+            "the shadow's relays wait on their own lane"
+        );
+        let stats = node.shadow_feed_stats().remove(0);
+        assert_eq!(stats.offered, 300);
+        assert_eq!(stats.enqueued + stats.dropped_full, 300);
+
+        drop(shutdown_tx);
+        server.abort();
+        drop(silent);
+    }
+
+    /// The file form is installed as soon as it is watched (and re-read
+    /// every FILE_POLL_INTERVAL after that).
+    #[tokio::test]
+    async fn shadow_feeds_follow_their_file() {
+        let directory = std::env::temp_dir().join(format!(
+            "aarnn-shadow-feed-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |elapsed| elapsed.as_nanos())
+        ));
+        std::fs::create_dir_all(&directory).expect("create test directory");
+        let path = directory.join("shadow-feeds.json");
+        std::fs::write(
+            &path,
+            r#"{"source-brain": [{"network": "shadow-brain", "sensory_channels": 32}]}"#,
+        )
+        .expect("write shadow feeds");
+        let node = DistributedNode::new("orchestrator".to_owned(), true);
+        node.watch_shadow_feeds_file(path.clone(), 4);
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !node.is_shadow_feed_source("source-brain") {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the file's feeds were not installed"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let stats = node.shadow_feed_stats();
+        assert_eq!(stats.len(), 1);
+        assert_eq!(
+            (stats[0].shadow.as_str(), stats[0].sensory_channels),
+            ("shadow-brain", 32)
+        );
+        std::fs::remove_dir_all(&directory).expect("remove test directory");
     }
 
     /// Graded (non-spiking) cells release transmitter as a function of

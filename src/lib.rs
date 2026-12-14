@@ -196,6 +196,11 @@ pub mod runner;
 pub mod runtime;
 /// Shared request/response models and clients for runtime-facing frontends.
 pub mod runtime_api;
+/// Shadow feeds: a live network's external sensory input copied to networks
+/// whose outputs drive nothing (orchestrator).
+pub mod shadow_feed;
+/// Seed configuration of the regrown shared brain.
+pub mod shared_brain_seed;
 /// Shared file/lease primitives for runtime coordination on PVC-backed deployments.
 pub mod shared_fs;
 /// Bounded-frame transfer for complete network snapshots.
