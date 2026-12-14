@@ -4,9 +4,9 @@
 // Licensed under the MIT License. See LICENSE in the project root.
 //! Footprints (KiCad standard library geometry, nominal IPC sizes) and the
 //! mapping from a record's SPICE components to board packages: 0805 for
-//! resistors and capacitors, SOD-123 for diodes, one SOIC-14 quad op-amp
-//! for the op-amp sections, and a 2x3 header for VCC, VEE, GND and the
-//! outputs.
+//! resistors and capacitors, SOD-123 for diodes, SOIC-14 quad op-amps for
+//! the op-amp sections, and a 2x3 header for VCC, VEE, GND and the outputs
+//! (a 2xN header, with the shared input `IN`, on combined boards).
 
 use std::collections::BTreeMap;
 
@@ -99,28 +99,116 @@ pub fn soic14() -> FootprintDef {
     }
 }
 
+/// The largest pin header a board gets (2x20).
+pub const MAX_HEADER_ROWS: usize = 20;
+
+/// Short and KiCad names of the 2xN headers, N = 3..=20.
+const HEADERS: [(&str, &str); MAX_HEADER_ROWS - 2] = [
+    (
+        "PinHeader_2x03",
+        "Connector_PinHeader_2.54mm:PinHeader_2x03_P2.54mm_Vertical",
+    ),
+    (
+        "PinHeader_2x04",
+        "Connector_PinHeader_2.54mm:PinHeader_2x04_P2.54mm_Vertical",
+    ),
+    (
+        "PinHeader_2x05",
+        "Connector_PinHeader_2.54mm:PinHeader_2x05_P2.54mm_Vertical",
+    ),
+    (
+        "PinHeader_2x06",
+        "Connector_PinHeader_2.54mm:PinHeader_2x06_P2.54mm_Vertical",
+    ),
+    (
+        "PinHeader_2x07",
+        "Connector_PinHeader_2.54mm:PinHeader_2x07_P2.54mm_Vertical",
+    ),
+    (
+        "PinHeader_2x08",
+        "Connector_PinHeader_2.54mm:PinHeader_2x08_P2.54mm_Vertical",
+    ),
+    (
+        "PinHeader_2x09",
+        "Connector_PinHeader_2.54mm:PinHeader_2x09_P2.54mm_Vertical",
+    ),
+    (
+        "PinHeader_2x10",
+        "Connector_PinHeader_2.54mm:PinHeader_2x10_P2.54mm_Vertical",
+    ),
+    (
+        "PinHeader_2x11",
+        "Connector_PinHeader_2.54mm:PinHeader_2x11_P2.54mm_Vertical",
+    ),
+    (
+        "PinHeader_2x12",
+        "Connector_PinHeader_2.54mm:PinHeader_2x12_P2.54mm_Vertical",
+    ),
+    (
+        "PinHeader_2x13",
+        "Connector_PinHeader_2.54mm:PinHeader_2x13_P2.54mm_Vertical",
+    ),
+    (
+        "PinHeader_2x14",
+        "Connector_PinHeader_2.54mm:PinHeader_2x14_P2.54mm_Vertical",
+    ),
+    (
+        "PinHeader_2x15",
+        "Connector_PinHeader_2.54mm:PinHeader_2x15_P2.54mm_Vertical",
+    ),
+    (
+        "PinHeader_2x16",
+        "Connector_PinHeader_2.54mm:PinHeader_2x16_P2.54mm_Vertical",
+    ),
+    (
+        "PinHeader_2x17",
+        "Connector_PinHeader_2.54mm:PinHeader_2x17_P2.54mm_Vertical",
+    ),
+    (
+        "PinHeader_2x18",
+        "Connector_PinHeader_2.54mm:PinHeader_2x18_P2.54mm_Vertical",
+    ),
+    (
+        "PinHeader_2x19",
+        "Connector_PinHeader_2.54mm:PinHeader_2x19_P2.54mm_Vertical",
+    ),
+    (
+        "PinHeader_2x20",
+        "Connector_PinHeader_2.54mm:PinHeader_2x20_P2.54mm_Vertical",
+    ),
+];
+
 /// 2x3 pin header, 2.54 mm pitch, odd pins in the left column.
 pub fn header_2x3() -> FootprintDef {
+    header_2xn(3)
+}
+
+/// 2xN pin header (N clamped to 3..=20), 2.54 mm pitch, odd pins in the
+/// left column, centred on the footprint origin.
+pub fn header_2xn(rows: usize) -> FootprintDef {
+    let rows = rows.clamp(3, MAX_HEADER_ROWS);
     let mut pads = Vec::new();
-    for n in 1..=6u32 {
+    let mid = (rows as f64 - 1.0) / 2.0;
+    for n in 1..=(2 * rows) as u32 {
         let col = f64::from((n - 1) % 2);
         let row = f64::from((n - 1) / 2);
         pads.push(PadDef {
             name: n.to_string(),
             x: col * 2.54 - 1.27,
-            y: row * 2.54 - 2.54,
+            y: (row - mid) * 2.54,
             w: 1.7,
             h: 1.7,
             drill: Some(1.0),
             round: n != 1,
         });
     }
+    let (name, kicad) = HEADERS[rows - 3];
     FootprintDef {
-        name: "PinHeader_2x03",
-        kicad: "Connector_PinHeader_2.54mm:PinHeader_2x03_P2.54mm_Vertical",
+        name,
+        kicad,
         pads,
-        body: (5.08, 7.62),
-        courtyard: (5.6, 8.2),
+        body: (5.08, rows as f64 * 2.54),
+        courtyard: (5.6, rows as f64 * 2.54 + 0.58),
     }
 }
 
@@ -304,7 +392,11 @@ pub fn packages(spice: &SpiceCircuit) -> Result<(Vec<Package>, Vec<String>), Str
             value_si: None,
         });
     }
-    // Header: VCC, VEE, GND and up to three outputs.
+    // Header: VCC, VEE, GND and the outputs. A board with at most three
+    // op-amp outputs and no shared input gets the 2x3 header (power and the
+    // three outputs); a combined board (AMES interweaving) also brings out
+    // its shared stimulus input `IN`, a summed output `SUM` when it has one,
+    // and every member's outputs, on a 2xN header.
     let all_nets: std::collections::BTreeSet<String> =
         out.iter().flat_map(|p| p.nets.values().cloned()).collect();
     let mut header_nets: Vec<(String, String)> = Vec::new();
@@ -315,13 +407,31 @@ pub fn packages(spice: &SpiceCircuit) -> Result<(Vec<Package>, Vec<String>), Str
     }
     outputs.sort();
     outputs.dedup();
-    if outputs.len() > 3 {
+    let extras: Vec<&str> = ["IN", "SUM"]
+        .into_iter()
+        .filter(|n| all_nets.contains(*n) && !outputs.iter().any(|o| o == n))
+        .collect();
+    let combined = outputs.len() > 3 || !extras.is_empty();
+    let max_outputs = if combined {
+        2 * MAX_HEADER_ROWS - header_nets.len() - extras.len()
+    } else {
+        3
+    };
+    for n in &extras {
+        let function = if *n == "IN" {
+            "IN (shared stimulus)"
+        } else {
+            "SUM"
+        };
+        header_nets.push((n.to_string(), function.to_string()));
+    }
+    if outputs.len() > max_outputs {
         notes.push(format!(
-            "only three of {} op-amp outputs fit the 2x3 header",
+            "only {max_outputs} of {} op-amp outputs fit the header",
             outputs.len()
         ));
     }
-    for o in outputs.iter().take(3) {
+    for o in outputs.iter().take(max_outputs) {
         header_nets.push((o.clone(), format!("OUT {o}")));
     }
     if !header_nets.is_empty() {
@@ -331,12 +441,26 @@ pub fn packages(spice: &SpiceCircuit) -> Result<(Vec<Package>, Vec<String>), Str
             nets.insert((i + 1).to_string(), net.clone());
             functions.insert((i + 1).to_string(), function.clone());
         }
+        let (footprint, value, part) = if combined {
+            let rows = header_nets.len().div_ceil(2).max(3);
+            (
+                header_2xn(rows),
+                format!("2x{rows} header"),
+                format!("2x{rows} pin header, 2.54 mm"),
+            )
+        } else {
+            (
+                header_2x3(),
+                "2x3 header".to_string(),
+                "2x3 pin header, 2.54 mm".to_string(),
+            )
+        };
         out.push(Package {
             reference: "J1".into(),
-            value: "2x3 header".into(),
+            value,
             kind: "connector".into(),
-            part: "2x3 pin header, 2.54 mm".into(),
-            footprint: header_2x3(),
+            part,
+            footprint,
             nets,
             functions,
             implements: Vec::new(),

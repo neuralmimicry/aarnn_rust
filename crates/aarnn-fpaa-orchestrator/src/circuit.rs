@@ -186,6 +186,15 @@ pub struct CircuitRecord {
     /// so their content hashes do not change.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub origin: Option<RecordOrigin>,
+    /// For a board that AMES combined from several logged circuits (an
+    /// interwoven merge): the members, how the physics of the stimulus
+    /// selects each one, the verification report and the benefit. The AMES
+    /// hub defines and validates the shape (`aarnn-ames-web`
+    /// `discovery::interweave::Section`). Absent on every circuit configured
+    /// on an FPAA; never serialised when absent, so their content hashes do
+    /// not change.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interwoven: Option<serde_json::Value>,
 }
 
 /// Where a record was made.
@@ -385,7 +394,8 @@ pub fn reproduction(
 // Standard values
 // ---------------------------------------------------------------------------
 
-const E96: [f64; 96] = [
+/// The E96 (1 %) resistor series, one decade.
+pub const E96: [f64; 96] = [
     1.00, 1.02, 1.05, 1.07, 1.10, 1.13, 1.15, 1.18, 1.21, 1.24, 1.27, 1.30, 1.33, 1.37, 1.40, 1.43,
     1.47, 1.50, 1.54, 1.58, 1.62, 1.65, 1.69, 1.74, 1.78, 1.82, 1.87, 1.91, 1.96, 2.00, 2.05, 2.10,
     2.15, 2.21, 2.26, 2.32, 2.37, 2.43, 2.49, 2.55, 2.61, 2.67, 2.74, 2.80, 2.87, 2.94, 3.01, 3.09,
@@ -416,7 +426,8 @@ pub fn snap(value: f64, series: &[f64]) -> f64 {
     best
 }
 
-fn eng(value: f64, unit: &str) -> String {
+/// A value with an engineering prefix (`36.5kOhm`, `150nF`).
+pub fn eng(value: f64, unit: &str) -> String {
     let prefixes = [
         (1e-12, "p"),
         (1e-9, "n"),
@@ -1228,6 +1239,7 @@ mod tests {
             spice: oscillator_circuit(&c, f_cab, "t"),
             spice_check: None,
             origin: None,
+            interwoven: None,
         }
     }
 

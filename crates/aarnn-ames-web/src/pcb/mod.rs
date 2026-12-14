@@ -278,7 +278,7 @@ pub fn build_layout(
     notes.push(
         "Footprints: 0805 for R and C, SOD-123 for the diodes (pad 1 cathode), SOIC-14 for the \
          quad op-amp (TL074/OPA4171 pinout, V+ pin 4, V- pin 11), 2x3 header for VCC, VEE, GND \
-         and the outputs."
+         and the outputs (a 2xN header that adds the shared input IN on combined boards)."
             .into(),
     );
     if !layout.unrouted.is_empty() {

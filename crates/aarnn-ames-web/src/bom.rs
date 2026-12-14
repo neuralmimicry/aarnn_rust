@@ -17,7 +17,7 @@ pub const PRICE_BASIS: &str = "Indicative GBP unit prices: single-quantity UK di
      ranking PCB candidates, not a quote.";
 
 /// (item, unit GBP, what it covers)
-pub const PRICE_TABLE: [(&str, f64, &str); 9] = [
+pub const PRICE_TABLE: [(&str, f64, &str); 10] = [
     ("resistor_0805", 0.05, "0805 thick/thin-film resistor, 1 %"),
     ("capacitor_c0g_small", 0.10, "0805 C0G/NP0 up to 10 nF"),
     (
@@ -38,6 +38,11 @@ pub const PRICE_TABLE: [(&str, f64, &str); 9] = [
         "quad op-amp in SOIC-14, TL074 class",
     ),
     ("header_2x3", 0.25, "2x3 pin header, 2.54 mm"),
+    (
+        "header_2xn",
+        0.05,
+        "2xN pin header, 2.54 mm, per pin (combined boards)",
+    ),
     (
         "pcb_two_layer",
         1.00,
@@ -65,6 +70,11 @@ fn price_item(pkg: &Package) -> &'static str {
         },
         "diode" => "diode_sod123",
         "op-amp" => "opamp_quad_soic14",
+        _ if pkg.footprint.name.starts_with("PinHeader_2x")
+            && pkg.footprint.name != "PinHeader_2x03" =>
+        {
+            "header_2xn"
+        }
         _ => "header_2x3",
     }
 }
@@ -127,7 +137,11 @@ pub fn bom(circuit: &str, spice: &SpiceCircuit) -> Result<Bom, String> {
             let mut refs: Vec<String> = ps.iter().map(|p| p.reference.clone()).collect();
             refs.sort();
             let item = price_item(ps[0]);
-            let unit = price(item);
+            let unit = if item == "header_2xn" {
+                round2(price(item) * ps[0].footprint.pads.len() as f64)
+            } else {
+                price(item)
+            };
             BomLine {
                 reference: refs.join(", "),
                 references: refs,
@@ -145,11 +159,23 @@ pub fn bom(circuit: &str, spice: &SpiceCircuit) -> Result<Bom, String> {
     lines.sort_by(|a, b| a.reference.cmp(&b.reference));
     let parts: f64 = lines.iter().map(|l| l.line_gbp).sum();
     let board = price("pcb_two_layer");
+    let quads = pkgs.iter().filter(|p| p.kind == "op-amp").count();
     let mut notes = vec![
-        "U1 is one quad op-amp implementing the record's op-amp sections; the spare section is \
-         wired as a grounded follower."
-            .to_string(),
-        "J1 carries VCC, VEE, GND and the outputs.".into(),
+        if quads > 1 {
+            format!(
+                "{quads} quad op-amps implement the record's op-amp sections, packed across its \
+                 circuits; spare sections are wired as grounded followers."
+            )
+        } else {
+            "U1 is one quad op-amp implementing the record's op-amp sections; the spare section \
+             is wired as a grounded follower."
+                .to_string()
+        },
+        if pkgs.iter().any(|p| p.nets.values().any(|n| n == "IN")) {
+            "J1 carries VCC, VEE, GND, the shared stimulus input IN and the outputs.".to_string()
+        } else {
+            "J1 carries VCC, VEE, GND and the outputs.".into()
+        },
     ];
     if lines.iter().any(|l| l.price_item == "capacitor_c0g_large") {
         notes.push(
