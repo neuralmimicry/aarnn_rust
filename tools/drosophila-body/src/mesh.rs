@@ -290,7 +290,7 @@ impl Mesh {
                 continue;
             }
             let z = l1 * a[2] + l2 * b[2] + l3 * c[2];
-            if best.map_or(true, |(p, _)| z > p[2]) {
+            if best.is_none_or(|(p, _)| z > p[2]) {
                 let mut n = normalize(cross(sub(b, a), sub(c, a)));
                 if n[2] < 0.0 {
                     n = scale(n, -1.0);
@@ -396,6 +396,19 @@ impl Mesh {
     /// relaxes it with Taubin smoothing, which keeps the volume. Visual use only: mass
     /// properties and colliders are always taken from the source mesh.
     pub fn remeshed(&self, target_faces: usize, smooth_iters: usize) -> Mesh {
+        self.remeshed_clipped(target_faces, smooth_iters, None)
+    }
+
+    /// `remeshed`, keeping only the part on one side of an axis-aligned plane: `clip` is
+    /// (axis, plane coordinate, side), and a sample is kept where side * (x[axis] - plane) is
+    /// not negative. The cut is closed by a flat face on the plane (used to split the
+    /// labellum into its two lobes, whose medial faces meet at the midline).
+    pub fn remeshed_clipped(
+        &self,
+        target_faces: usize,
+        smooth_iters: usize,
+        clip: Option<(usize, f64, f64)>,
+    ) -> Mesh {
         // surface nets give about 3 A / h^2 triangles for a surface of area A
         let a = self.area();
         let h = (3.0 * a / target_faces.max(64) as f64).sqrt();
@@ -468,7 +481,9 @@ impl Mesh {
                         wnd += line[c].1;
                         c += 1;
                     }
-                    inside[idx(i, j, k)] = wnd > 0;
+                    let kept =
+                        clip.is_none_or(|(ax, v, sd)| sd * (coord(ax, [i, j, k][ax]) - v) >= 0.0);
+                    inside[idx(i, j, k)] = wnd > 0 && kept;
                 }
             }
         }
@@ -476,14 +491,27 @@ impl Mesh {
         let crossing = |ax: usize, g: [usize; 3]| -> V3 {
             let (u, w) = ((ax + 1) % 3, (ax + 2) % 3);
             let line = &rays[ax][g[u] * n[w] + g[w]];
-            let (t0, t1) = (coord(ax, g[ax]), coord(ax, g[ax] + 1));
+            let (mut t0, mut t1) = (coord(ax, g[ax]), coord(ax, g[ax] + 1));
+            // an edge cut by the clip plane: only crossings on the kept side count, and
+            // with none the vertex lies on the plane
+            let mut plane = None;
+            if let Some((cax, v, sd)) = clip {
+                if cax == ax && v > t0 && v < t1 {
+                    plane = Some(v);
+                    if sd > 0.0 {
+                        t0 = v;
+                    } else {
+                        t1 = v;
+                    }
+                }
+            }
             let hits: Vec<f64> = line
                 .iter()
                 .filter(|c| c.0 >= t0 && c.0 <= t1)
                 .map(|c| c.0)
                 .collect();
             let t = if hits.is_empty() {
-                0.5 * (t0 + t1)
+                plane.unwrap_or(0.5 * (t0 + t1))
             } else {
                 hits.iter().sum::<f64>() / hits.len() as f64
             };
@@ -588,27 +616,6 @@ impl Mesh {
         }
         out
     }
-}
-
-/// Ellipsoid spanning the mesh's extent along its principal axes (a smooth stand-in for a
-/// small, badly simplified part; visual use only).
-pub fn pca_ellipsoid(m: &Mesh, shrink: f64, rings: usize, segs: usize) -> Mesh {
-    let (mean, mut axes, _) = m.pca();
-    if det(&axes) < 0.0 {
-        for r in axes.iter_mut() {
-            r[2] = -r[2];
-        }
-    }
-    let mut c = mean;
-    let mut radii = [0.0; 3];
-    for k in 0..3 {
-        let e = col(&axes, k);
-        let ts: Vec<f64> = m.v.iter().map(|&p| dot(sub(p, mean), e)).collect();
-        let (t0, t1) = minmax(&ts);
-        c = add(c, scale(e, 0.5 * (t0 + t1)));
-        radii[k] = 0.5 * (t1 - t0) * shrink;
-    }
-    ellipsoid([0.0; 3], radii, rings, segs).transformed(&Pose::new(axes, c))
 }
 
 pub fn minmax(x: &[f64]) -> (f64, f64) {

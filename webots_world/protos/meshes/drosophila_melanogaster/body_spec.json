@@ -1,8 +1,8 @@
 {
   "com_real_mm": [
-    -0.817421627759372,
-    0.0004820890749791021,
-    -0.03642890793922251
+    -0.8167009767392495,
+    0.0004774048269009074,
+    -0.02969403158643479
   ],
   "contacts_assumed": 6,
   "dofs": [
@@ -210,6 +210,144 @@
       "range_source": "flybody head_twist (same sign)",
       "sensor": "neck_roll_sensor",
       "solid": "head",
+      "stiffness_model": 0.000012288000000000002,
+      "stiffness_real_Nm_per_rad": 3.0000000000000004e-9
+    },
+    {
+      "axis": [
+        0.0,
+        -1.0,
+        0.0
+      ],
+      "damping_model": 1.1585237502960397e-6,
+      "damping_real_Nms_per_rad": 1.0000000000000002e-10,
+      "joint": "HingeJoint",
+      "kinematic": false,
+      "max_rad": 1.24,
+      "max_torque_model": 0.00004096,
+      "max_torque_real_Nm": 1e-8,
+      "max_velocity_model": 10.606601717798211,
+      "min_rad": -0.2,
+      "motor": "rostrum_pitch",
+      "neutral_rad": -0.15,
+      "range_source": "flybody rostrum (sign flipped), widened to hold the neutral angle",
+      "sensor": "rostrum_pitch_sensor",
+      "solid": "rostrum",
+      "stiffness_model": 0.000012288000000000002,
+      "stiffness_real_Nm_per_rad": 3.0000000000000004e-9
+    },
+    {
+      "axis": [
+        0.5385389065472009,
+        -4.479494555251664e-7,
+        0.8426006445136062
+      ],
+      "damping_model": 1.1585237502960397e-6,
+      "damping_real_Nms_per_rad": 1.0000000000000002e-10,
+      "joint": "HingeJoint+link+HingeJoint",
+      "kinematic": false,
+      "max_rad": 0.0873,
+      "max_torque_model": 0.00004096,
+      "max_torque_real_Nm": 1e-8,
+      "max_velocity_model": 10.606601717798211,
+      "min_rad": -0.0873,
+      "motor": "haustellum_yaw",
+      "neutral_rad": 0.0,
+      "range_source": "flybody haustellum_abduct (same sign)",
+      "sensor": "haustellum_yaw_sensor",
+      "solid": "haustellum",
+      "stiffness_model": 0.000012288000000000002,
+      "stiffness_real_Nm_per_rad": 3.0000000000000004e-9
+    },
+    {
+      "axis": [
+        0.0,
+        1.0,
+        0.0
+      ],
+      "damping_model": 1.1585237502960397e-6,
+      "damping_real_Nms_per_rad": 1.0000000000000002e-10,
+      "joint": "HingeJoint+link+HingeJoint",
+      "kinematic": false,
+      "max_rad": 1.59,
+      "max_torque_model": 0.00004096,
+      "max_torque_real_Nm": 1e-8,
+      "max_velocity_model": 10.606601717798211,
+      "min_rad": -0.7,
+      "motor": "haustellum_pitch",
+      "neutral_rad": -0.55,
+      "range_source": "flybody haustellum (sign flipped)",
+      "sensor": "haustellum_pitch_sensor",
+      "solid": "haustellum",
+      "stiffness_model": 0.000012288000000000002,
+      "stiffness_real_Nm_per_rad": 3.0000000000000004e-9
+    },
+    {
+      "axis": [
+        0.0,
+        1.0,
+        0.0
+      ],
+      "damping_model": 1.1585237502960397e-6,
+      "damping_real_Nms_per_rad": 1.0000000000000002e-10,
+      "joint": "HingeJoint",
+      "kinematic": false,
+      "max_rad": 0.7,
+      "max_torque_model": 0.00004096,
+      "max_torque_real_Nm": 1e-8,
+      "max_velocity_model": 10.606601717798211,
+      "min_rad": -0.35,
+      "motor": "labellum_pitch",
+      "neutral_rad": 0.0,
+      "range_source": "estimate: no published haustellum-labellum angle (D27)",
+      "sensor": "labellum_pitch_sensor",
+      "solid": "labellum",
+      "stiffness_model": 0.000012288000000000002,
+      "stiffness_real_Nm_per_rad": 3.0000000000000004e-9
+    },
+    {
+      "axis": [
+        0.9739290512009137,
+        0.0,
+        -0.22685282283209096
+      ],
+      "damping_model": 1.1585237502960397e-6,
+      "damping_real_Nms_per_rad": 1.0000000000000002e-10,
+      "joint": "HingeJoint",
+      "kinematic": false,
+      "max_rad": 1.05,
+      "max_torque_model": 0.00004096,
+      "max_torque_real_Nm": 1e-8,
+      "max_velocity_model": 10.606601717798211,
+      "min_rad": -0.05,
+      "motor": "labellum_l_open",
+      "neutral_rad": 0.0,
+      "range_source": "flybody labrum_left (same sign), widened to hold the neutral angle",
+      "sensor": "labellum_l_open_sensor",
+      "solid": "labellum_l",
+      "stiffness_model": 0.000012288000000000002,
+      "stiffness_real_Nm_per_rad": 3.0000000000000004e-9
+    },
+    {
+      "axis": [
+        -0.9739290512009137,
+        0.0,
+        0.22685282283209096
+      ],
+      "damping_model": 1.1585237502960397e-6,
+      "damping_real_Nms_per_rad": 1.0000000000000002e-10,
+      "joint": "HingeJoint",
+      "kinematic": false,
+      "max_rad": 1.05,
+      "max_torque_model": 0.00004096,
+      "max_torque_real_Nm": 1e-8,
+      "max_velocity_model": 10.606601717798211,
+      "min_rad": -0.05,
+      "motor": "labellum_r_open",
+      "neutral_rad": 0.0,
+      "range_source": "flybody labrum_right (same sign), widened to hold the neutral angle",
+      "sensor": "labellum_r_open_sensor",
+      "solid": "labellum_r",
       "stiffness_model": 0.000012288000000000002,
       "stiffness_real_Nm_per_rad": 3.0000000000000004e-9
     },
@@ -1343,7 +1481,920 @@
   ],
   "flygym_commit": "a63dc91a7ce432452e6521c2f3dcc1a7c2c7c6bc",
   "generator": "tools/drosophila-body",
+  "gustatory_sites": [
+    {
+      "confidence": "medium (count definitions disagree: per wing or per wing face)",
+      "def": "GUST_LW_MARGIN_TASTE",
+      "end_real_mm": [
+        0.20431776066069335,
+        2.1821585492551576,
+        -0.03569623614225832
+      ],
+      "grn_classes": "sweet and bitter responses; IR52a (fru+), Ir25a, Ir76b, ppk23/25/29 transcripts",
+      "grns_per_sensillum": "4",
+      "name": "lw_margin_taste",
+      "organ": "wing: anterior margin chemosensory bristles",
+      "pos_real_mm": [
+        0.14447760305118457,
+        0.23876223843368358,
+        0.0514225853040154
+      ],
+      "sensilla": 40,
+      "solid": "lw_blade",
+      "source": "Vosshall & Stocker 2007 Annu Rev Neurosci doi:10.1146/annurev.neuro.30.051606.094306; He et al. 2019 PLoS Biol doi:10.1371/journal.pbio.2006619"
+    },
+    {
+      "confidence": "medium (count definitions disagree: per wing or per wing face)",
+      "def": "GUST_RW_MARGIN_TASTE",
+      "end_real_mm": [
+        0.20431776066069335,
+        -2.1821585492551576,
+        -0.03569623614225832
+      ],
+      "grn_classes": "sweet and bitter responses; IR52a (fru+), Ir25a, Ir76b, ppk23/25/29 transcripts",
+      "grns_per_sensillum": "4",
+      "name": "rw_margin_taste",
+      "organ": "wing: anterior margin chemosensory bristles",
+      "pos_real_mm": [
+        0.14447760305118457,
+        -0.23876223843368358,
+        0.0514225853040154
+      ],
+      "sensilla": 40,
+      "solid": "rw_blade",
+      "source": "Vosshall & Stocker 2007 Annu Rev Neurosci doi:10.1146/annurev.neuro.30.051606.094306; He et al. 2019 PLoS Biol doi:10.1371/journal.pbio.2006619"
+    },
+    {
+      "confidence": "medium (sensillum count disagrees: 3 vs 2)",
+      "def": "GUST_PHARYNX_L_VCSO",
+      "end_real_mm": null,
+      "grn_classes": "sugar Gr43a; water ppk28; Ir76b",
+      "grns_per_sensillum": "8 GRNs in total",
+      "name": "pharynx_l_VCSO",
+      "organ": "pharynx: ventral cibarial sense organ (VCSO)",
+      "pos_real_mm": [
+        -0.12,
+        0.02,
+        -0.06
+      ],
+      "sensilla": 3,
+      "solid": "rostrum",
+      "source": "Chen & Dahanukar 2017 Cell Rep doi:10.1016/j.celrep.2017.11.041"
+    },
+    {
+      "confidence": "high",
+      "def": "GUST_PHARYNX_L_DCSO",
+      "end_real_mm": null,
+      "grn_classes": "no Gr-GAL4 expression; Ir76b in 2 of 3",
+      "grns_per_sensillum": "3",
+      "name": "pharynx_l_DCSO",
+      "organ": "pharynx: dorsal cibarial sense organ (DCSO)",
+      "pos_real_mm": [
+        -0.1,
+        0.02,
+        0.03
+      ],
+      "sensilla": 2,
+      "solid": "rostrum",
+      "source": "Chen & Dahanukar 2017 Cell Rep doi:10.1016/j.celrep.2017.11.041"
+    },
+    {
+      "confidence": "medium (sensillum count disagrees: 3 vs 2)",
+      "def": "GUST_PHARYNX_R_VCSO",
+      "end_real_mm": null,
+      "grn_classes": "sugar Gr43a; water ppk28; Ir76b",
+      "grns_per_sensillum": "8 GRNs in total",
+      "name": "pharynx_r_VCSO",
+      "organ": "pharynx: ventral cibarial sense organ (VCSO)",
+      "pos_real_mm": [
+        -0.12,
+        -0.02,
+        -0.06
+      ],
+      "sensilla": 3,
+      "solid": "rostrum",
+      "source": "Chen & Dahanukar 2017 Cell Rep doi:10.1016/j.celrep.2017.11.041"
+    },
+    {
+      "confidence": "high",
+      "def": "GUST_PHARYNX_R_DCSO",
+      "end_real_mm": null,
+      "grn_classes": "no Gr-GAL4 expression; Ir76b in 2 of 3",
+      "grns_per_sensillum": "3",
+      "name": "pharynx_r_DCSO",
+      "organ": "pharynx: dorsal cibarial sense organ (DCSO)",
+      "pos_real_mm": [
+        -0.1,
+        -0.02,
+        0.03
+      ],
+      "sensilla": 2,
+      "solid": "rostrum",
+      "source": "Chen & Dahanukar 2017 Cell Rep doi:10.1016/j.celrep.2017.11.041"
+    },
+    {
+      "confidence": "high",
+      "def": "GUST_PHARYNX_L_LSO",
+      "end_real_mm": null,
+      "grn_classes": "sugar Gr43a, Gr61a/Gr64d/Gr64e; water ppk28; bitter Gr66a; Ir76b",
+      "grns_per_sensillum": "#7: 8; #8, #9: 1 each; #1-6 mechanosensory only",
+      "name": "pharynx_l_LSO",
+      "organ": "pharynx: labral sense organ (LSO)",
+      "pos_real_mm": [
+        0.04684314350107976,
+        0.02,
+        0.012476176291527872
+      ],
+      "sensilla": 9,
+      "solid": "haustellum",
+      "source": "Chen & Dahanukar 2017 Cell Rep doi:10.1016/j.celrep.2017.11.041"
+    },
+    {
+      "confidence": "high",
+      "def": "GUST_PHARYNX_R_LSO",
+      "end_real_mm": null,
+      "grn_classes": "sugar Gr43a, Gr61a/Gr64d/Gr64e; water ppk28; bitter Gr66a; Ir76b",
+      "grns_per_sensillum": "#7: 8; #8, #9: 1 each; #1-6 mechanosensory only",
+      "name": "pharynx_r_LSO",
+      "organ": "pharynx: labral sense organ (LSO)",
+      "pos_real_mm": [
+        0.04684314350107976,
+        -0.02,
+        0.012476176291527872
+      ],
+      "sensilla": 9,
+      "solid": "haustellum",
+      "source": "Chen & Dahanukar 2017 Cell Rep doi:10.1016/j.celrep.2017.11.041"
+    },
+    {
+      "confidence": "high",
+      "def": "GUST_LABELLUM_L_LTYPE",
+      "end_real_mm": null,
+      "grn_classes": "sugar Gr64f; water ppk28; high salt Ppk23-glut/IR7c; Ir94e",
+      "grns_per_sensillum": "4",
+      "name": "labellum_l_Ltype",
+      "organ": "labellum: L-type taste bristles (L1-L9)",
+      "pos_real_mm": [
+        0.14696824479901685,
+        0.13371530204199295,
+        -0.08172528473495086
+      ],
+      "sensilla": 9,
+      "solid": "labellum_l",
+      "source": "Weiss et al. 2011 Neuron doi:10.1016/j.neuron.2011.01.001; Jaeger et al. 2018 eLife doi:10.7554/eLife.37167"
+    },
+    {
+      "confidence": "high (count); medium (subclass split)",
+      "def": "GUST_LABELLUM_L_ITYPE",
+      "end_real_mm": null,
+      "grn_classes": "sugar Gr64f; bitter Gr66a",
+      "grns_per_sensillum": "2",
+      "name": "labellum_l_Itype",
+      "organ": "labellum: I-type taste bristles (I0-I10)",
+      "pos_real_mm": [
+        0.13909097956530306,
+        0.10038908578953568,
+        -0.16563985052522553
+      ],
+      "sensilla": 11,
+      "solid": "labellum_l",
+      "source": "Weiss et al. 2011 Neuron doi:10.1016/j.neuron.2011.01.001; Jaeger et al. 2018 eLife doi:10.7554/eLife.37167"
+    },
+    {
+      "confidence": "high (count); medium (subclass split)",
+      "def": "GUST_LABELLUM_L_STYPE",
+      "end_real_mm": null,
+      "grn_classes": "water ppk28; sugar Gr64f; bitter Gr66a; Ppk23",
+      "grns_per_sensillum": "4",
+      "name": "labellum_l_Stype",
+      "organ": "labellum: S-type taste bristles (S0-S10)",
+      "pos_real_mm": [
+        0.198019471751762,
+        0.061813969856436266,
+        -0.1587770558762584
+      ],
+      "sensilla": 11,
+      "solid": "labellum_l",
+      "source": "Weiss et al. 2011 Neuron doi:10.1016/j.neuron.2011.01.001; Jaeger et al. 2018 eLife doi:10.7554/eLife.37167"
+    },
+    {
+      "confidence": "medium",
+      "def": "GUST_LABELLUM_L_PEGS",
+      "end_real_mm": null,
+      "grn_classes": "carbonation (E409); yeast / amino acid Ir76b; fatty acid Ir56d",
+      "grns_per_sensillum": "1",
+      "name": "labellum_l_pegs",
+      "organ": "labellum: taste pegs (oral surface, between pseudotracheae)",
+      "pos_real_mm": [
+        0.11319696013120464,
+        -0.02700359406792212,
+        -0.14052319480331704
+      ],
+      "sensilla": 30,
+      "solid": "labellum_l",
+      "source": "Vosshall & Stocker 2007 Annu Rev Neurosci doi:10.1146/annurev.neuro.30.051606.094306; Shanbhag et al. 2001 Cell Tissue Res doi:10.1007/s004410100388"
+    },
+    {
+      "confidence": "high",
+      "def": "GUST_LABELLUM_R_LTYPE",
+      "end_real_mm": null,
+      "grn_classes": "sugar Gr64f; water ppk28; high salt Ppk23-glut/IR7c; Ir94e",
+      "grns_per_sensillum": "4",
+      "name": "labellum_r_Ltype",
+      "organ": "labellum: L-type taste bristles (L1-L9)",
+      "pos_real_mm": [
+        0.1426086646650986,
+        -0.13636255277737433,
+        -0.08436498216063176
+      ],
+      "sensilla": 9,
+      "solid": "labellum_r",
+      "source": "Weiss et al. 2011 Neuron doi:10.1016/j.neuron.2011.01.001; Jaeger et al. 2018 eLife doi:10.7554/eLife.37167"
+    },
+    {
+      "confidence": "high (count); medium (subclass split)",
+      "def": "GUST_LABELLUM_R_ITYPE",
+      "end_real_mm": null,
+      "grn_classes": "sugar Gr64f; bitter Gr66a",
+      "grns_per_sensillum": "2",
+      "name": "labellum_r_Itype",
+      "organ": "labellum: I-type taste bristles (I0-I10)",
+      "pos_real_mm": [
+        0.13815545294828527,
+        -0.1054050404511053,
+        -0.1634288732856517
+      ],
+      "sensilla": 11,
+      "solid": "labellum_r",
+      "source": "Weiss et al. 2011 Neuron doi:10.1016/j.neuron.2011.01.001; Jaeger et al. 2018 eLife doi:10.7554/eLife.37167"
+    },
+    {
+      "confidence": "high (count); medium (subclass split)",
+      "def": "GUST_LABELLUM_R_STYPE",
+      "end_real_mm": null,
+      "grn_classes": "water ppk28; sugar Gr64f; bitter Gr66a; Ppk23",
+      "grns_per_sensillum": "4",
+      "name": "labellum_r_Stype",
+      "organ": "labellum: S-type taste bristles (S0-S10)",
+      "pos_real_mm": [
+        0.19675816329802837,
+        -0.0689233865641964,
+        -0.15755836258862022
+      ],
+      "sensilla": 11,
+      "solid": "labellum_r",
+      "source": "Weiss et al. 2011 Neuron doi:10.1016/j.neuron.2011.01.001; Jaeger et al. 2018 eLife doi:10.7554/eLife.37167"
+    },
+    {
+      "confidence": "medium",
+      "def": "GUST_LABELLUM_R_PEGS",
+      "end_real_mm": null,
+      "grn_classes": "carbonation (E409); yeast / amino acid Ir76b; fatty acid Ir56d",
+      "grns_per_sensillum": "1",
+      "name": "labellum_r_pegs",
+      "organ": "labellum: taste pegs (oral surface, between pseudotracheae)",
+      "pos_real_mm": [
+        0.1069877020413639,
+        0.02709951533941989,
+        -0.13996488115931333
+      ],
+      "sensilla": 30,
+      "solid": "labellum_r",
+      "source": "Vosshall & Stocker 2007 Annu Rev Neurosci doi:10.1146/annurev.neuro.30.051606.094306; Shanbhag et al. 2001 Cell Tissue Res doi:10.1007/s004410100388"
+    },
+    {
+      "confidence": "low",
+      "def": "GUST_OVIPOSITOR_TASTE",
+      "end_real_mm": null,
+      "grn_classes": "unverified (no receptor data found)",
+      "grns_per_sensillum": "'multiply innervated' (number unverified)",
+      "name": "ovipositor_taste",
+      "organ": "female genitalia: vaginal plates / hypogynium (ovipositor)",
+      "pos_real_mm": [
+        -1.2431014746971336,
+        0.0,
+        -0.06767104002143617
+      ],
+      "sensilla": 10,
+      "solid": "abdomen",
+      "source": "Vosshall & Stocker 2007 Annu Rev Neurosci doi:10.1146/annurev.neuro.30.051606.094306 (about 10 poorly characterised sensilla)"
+    },
+    {
+      "confidence": "low (10-12 presumptive)",
+      "def": "GUST_LF_TIBIA_TASTE",
+      "end_real_mm": null,
+      "grn_classes": "unverified",
+      "grns_per_sensillum": "unverified",
+      "name": "lf_tibia_taste",
+      "organ": "leg: tibia, presumptive taste sensilla",
+      "pos_real_mm": [
+        -0.023978793251444586,
+        0.004082908162672538,
+        -0.4195311921648681
+      ],
+      "sensilla": 11,
+      "solid": "lf_tibia",
+      "source": "Ling et al. 2014 J Neurosci doi:10.1523/JNEUROSCI.0649-14.2014"
+    },
+    {
+      "confidence": "high (total); medium (per-tarsomere split)",
+      "def": "GUST_LF_TARSOMERE1_TASTE",
+      "end_real_mm": null,
+      "grn_classes": "sugar Gr5a/Gr64f; bitter Gr33a/Gr66a; pheromone ppk23/ppk25/ppk29; Ir52a/b; amino acid Ir76b",
+      "grns_per_sensillum": "2-4",
+      "name": "lf_tarsomere1_taste",
+      "organ": "leg: tarsomere 1 taste bristles",
+      "pos_real_mm": [
+        -0.015884563254076056,
+        -0.008490599611832295,
+        -0.16477763711009175
+      ],
+      "sensilla": 7,
+      "solid": "lf_tarsus1",
+      "source": "Ling et al. 2014 J Neurosci doi:10.1523/JNEUROSCI.0649-14.2014"
+    },
+    {
+      "confidence": "high (total); medium (per-tarsomere split)",
+      "def": "GUST_LF_TARSOMERE2_TASTE",
+      "end_real_mm": null,
+      "grn_classes": "sugar Gr5a/Gr64f; bitter Gr33a/Gr66a; pheromone ppk23/ppk25/ppk29; Ir52a/b; amino acid Ir76b",
+      "grns_per_sensillum": "2-4",
+      "name": "lf_tarsomere2_taste",
+      "organ": "leg: tarsomere taste bristles",
+      "pos_real_mm": [
+        -0.012348573363851756,
+        -0.008663471817271784,
+        -0.11301407357677817
+      ],
+      "sensilla": 4,
+      "solid": "lf_tarsus_distal",
+      "source": "Ling et al. 2014 J Neurosci doi:10.1523/JNEUROSCI.0649-14.2014"
+    },
+    {
+      "confidence": "high (total); medium (per-tarsomere split)",
+      "def": "GUST_LF_TARSOMERE3_TASTE",
+      "end_real_mm": null,
+      "grn_classes": "sugar Gr5a/Gr64f; bitter Gr33a/Gr66a; pheromone ppk23/ppk25/ppk29; Ir52a/b; amino acid Ir76b",
+      "grns_per_sensillum": "2-4",
+      "name": "lf_tarsomere3_taste",
+      "organ": "leg: tarsomere taste bristles",
+      "pos_real_mm": [
+        -0.002941419022592655,
+        -0.011095361578322015,
+        -0.2288862382079609
+      ],
+      "sensilla": 4,
+      "solid": "lf_tarsus_distal",
+      "source": "Ling et al. 2014 J Neurosci doi:10.1523/JNEUROSCI.0649-14.2014"
+    },
+    {
+      "confidence": "high (total); medium (per-tarsomere split)",
+      "def": "GUST_LF_TARSOMERE4_TASTE",
+      "end_real_mm": null,
+      "grn_classes": "sugar Gr5a/Gr64f; bitter Gr33a/Gr66a; pheromone ppk23/ppk25/ppk29; Ir52a/b; amino acid Ir76b",
+      "grns_per_sensillum": "2-4",
+      "name": "lf_tarsomere4_taste",
+      "organ": "leg: tarsomere taste bristles",
+      "pos_real_mm": [
+        0.004659163526200907,
+        -0.008114624548878055,
+        -0.31412080549659815
+      ],
+      "sensilla": 5,
+      "solid": "lf_tarsus_distal",
+      "source": "Ling et al. 2014 J Neurosci doi:10.1523/JNEUROSCI.0649-14.2014"
+    },
+    {
+      "confidence": "high (total); medium (per-tarsomere split)",
+      "def": "GUST_LF_TARSOMERE5_TASTE",
+      "end_real_mm": null,
+      "grn_classes": "sugar Gr5a/Gr64f; bitter Gr33a/Gr66a; pheromone ppk23/ppk25/ppk29; Ir52a/b; amino acid Ir76b",
+      "grns_per_sensillum": "2-4",
+      "name": "lf_tarsomere5_taste",
+      "organ": "leg: tarsomere taste bristles",
+      "pos_real_mm": [
+        0.02811314967759021,
+        -0.012317479157106952,
+        -0.40338772276211987
+      ],
+      "sensilla": 8,
+      "solid": "lf_tarsus_distal",
+      "source": "Ling et al. 2014 J Neurosci doi:10.1523/JNEUROSCI.0649-14.2014"
+    },
+    {
+      "confidence": "low (10-12 presumptive)",
+      "def": "GUST_LM_TIBIA_TASTE",
+      "end_real_mm": null,
+      "grn_classes": "unverified",
+      "grns_per_sensillum": "unverified",
+      "name": "lm_tibia_taste",
+      "organ": "leg: tibia, presumptive taste sensilla",
+      "pos_real_mm": [
+        -0.023981327103683725,
+        0.032258427381748334,
+        -0.554734084289521
+      ],
+      "sensilla": 11,
+      "solid": "lm_tibia",
+      "source": "Ling et al. 2014 J Neurosci doi:10.1523/JNEUROSCI.0649-14.2014"
+    },
+    {
+      "confidence": "high (total); medium (per-tarsomere split)",
+      "def": "GUST_LM_TARSOMERE1_TASTE",
+      "end_real_mm": null,
+      "grn_classes": "sugar Gr5a/Gr64f; bitter Gr33a/Gr66a; pheromone ppk23/ppk25/ppk29; Ir52a/b; amino acid Ir76b",
+      "grns_per_sensillum": "2-4",
+      "name": "lm_tarsomere1_taste",
+      "organ": "leg: tarsomere 1 taste bristles",
+      "pos_real_mm": [
+        -0.03191985160810873,
+        0.0099186645456939,
+        -0.20374753512442112
+      ],
+      "sensilla": 6,
+      "solid": "lm_tarsus1",
+      "source": "Ling et al. 2014 J Neurosci doi:10.1523/JNEUROSCI.0649-14.2014"
+    },
+    {
+      "confidence": "high (total); medium (per-tarsomere split)",
+      "def": "GUST_LM_TARSOMERE2_TASTE",
+      "end_real_mm": null,
+      "grn_classes": "sugar Gr5a/Gr64f; bitter Gr33a/Gr66a; pheromone ppk23/ppk25/ppk29; Ir52a/b; amino acid Ir76b",
+      "grns_per_sensillum": "2-4",
+      "name": "lm_tarsomere2_taste",
+      "organ": "leg: tarsomere taste bristles",
+      "pos_real_mm": [
+        -0.03381564965820871,
+        0.022157979401526973,
+        -0.09163162758341059
+      ],
+      "sensilla": 4,
+      "solid": "lm_tarsus_distal",
+      "source": "Ling et al. 2014 J Neurosci doi:10.1523/JNEUROSCI.0649-14.2014"
+    },
+    {
+      "confidence": "high (total); medium (per-tarsomere split)",
+      "def": "GUST_LM_TARSOMERE3_TASTE",
+      "end_real_mm": null,
+      "grn_classes": "sugar Gr5a/Gr64f; bitter Gr33a/Gr66a; pheromone ppk23/ppk25/ppk29; Ir52a/b; amino acid Ir76b",
+      "grns_per_sensillum": "2-4",
+      "name": "lm_tarsomere3_taste",
+      "organ": "leg: tarsomere taste bristles",
+      "pos_real_mm": [
+        -0.01990969665091659,
+        0.02010746422543004,
+        -0.2199591586696934
+      ],
+      "sensilla": 1,
+      "solid": "lm_tarsus_distal",
+      "source": "Ling et al. 2014 J Neurosci doi:10.1523/JNEUROSCI.0649-14.2014"
+    },
+    {
+      "confidence": "high (total); medium (per-tarsomere split)",
+      "def": "GUST_LM_TARSOMERE4_TASTE",
+      "end_real_mm": null,
+      "grn_classes": "sugar Gr5a/Gr64f; bitter Gr33a/Gr66a; pheromone ppk23/ppk25/ppk29; Ir52a/b; amino acid Ir76b",
+      "grns_per_sensillum": "2-4",
+      "name": "lm_tarsomere4_taste",
+      "organ": "leg: tarsomere taste bristles",
+      "pos_real_mm": [
+        -0.012131394669569055,
+        0.017245864000910893,
+        -0.2950903469052164
+      ],
+      "sensilla": 4,
+      "solid": "lm_tarsus_distal",
+      "source": "Ling et al. 2014 J Neurosci doi:10.1523/JNEUROSCI.0649-14.2014"
+    },
+    {
+      "confidence": "high (total); medium (per-tarsomere split)",
+      "def": "GUST_LM_TARSOMERE5_TASTE",
+      "end_real_mm": null,
+      "grn_classes": "sugar Gr5a/Gr64f; bitter Gr33a/Gr66a; pheromone ppk23/ppk25/ppk29; Ir52a/b; amino acid Ir76b",
+      "grns_per_sensillum": "2-4",
+      "name": "lm_tarsomere5_taste",
+      "organ": "leg: tarsomere taste bristles",
+      "pos_real_mm": [
+        0.00954384789003333,
+        0.006485121818099078,
+        -0.36899489323591744
+      ],
+      "sensilla": 6,
+      "solid": "lm_tarsus_distal",
+      "source": "Ling et al. 2014 J Neurosci doi:10.1523/JNEUROSCI.0649-14.2014"
+    },
+    {
+      "confidence": "low (10-12 presumptive)",
+      "def": "GUST_LH_TIBIA_TASTE",
+      "end_real_mm": null,
+      "grn_classes": "unverified",
+      "grns_per_sensillum": "unverified",
+      "name": "lh_tibia_taste",
+      "organ": "leg: tibia, presumptive taste sensilla",
+      "pos_real_mm": [
+        -0.038456113543361425,
+        -0.02719334588618949,
+        -0.560329353902489
+      ],
+      "sensilla": 11,
+      "solid": "lh_tibia",
+      "source": "Ling et al. 2014 J Neurosci doi:10.1523/JNEUROSCI.0649-14.2014"
+    },
+    {
+      "confidence": "high (total); medium (per-tarsomere split)",
+      "def": "GUST_LH_TARSOMERE1_TASTE",
+      "end_real_mm": null,
+      "grn_classes": "sugar Gr5a/Gr64f; bitter Gr33a/Gr66a; pheromone ppk23/ppk25/ppk29; Ir52a/b; amino acid Ir76b",
+      "grns_per_sensillum": "2-4",
+      "name": "lh_tarsomere1_taste",
+      "organ": "leg: tarsomere 1 taste bristles",
+      "pos_real_mm": [
+        -0.04027251998195425,
+        -0.002606404450489208,
+        -0.23798085749149323
+      ],
+      "sensilla": 6,
+      "solid": "lh_tarsus1",
+      "source": "Ling et al. 2014 J Neurosci doi:10.1523/JNEUROSCI.0649-14.2014"
+    },
+    {
+      "confidence": "high (total); medium (per-tarsomere split)",
+      "def": "GUST_LH_TARSOMERE2_TASTE",
+      "end_real_mm": null,
+      "grn_classes": "sugar Gr5a/Gr64f; bitter Gr33a/Gr66a; pheromone ppk23/ppk25/ppk29; Ir52a/b; amino acid Ir76b",
+      "grns_per_sensillum": "2-4",
+      "name": "lh_tarsomere2_taste",
+      "organ": "leg: tarsomere taste bristles",
+      "pos_real_mm": [
+        -0.03757982267416082,
+        -0.00009861915373221564,
+        -0.10188265150645748
+      ],
+      "sensilla": 4,
+      "solid": "lh_tarsus_distal",
+      "source": "Ling et al. 2014 J Neurosci doi:10.1523/JNEUROSCI.0649-14.2014"
+    },
+    {
+      "confidence": "high (total); medium (per-tarsomere split)",
+      "def": "GUST_LH_TARSOMERE3_TASTE",
+      "end_real_mm": null,
+      "grn_classes": "sugar Gr5a/Gr64f; bitter Gr33a/Gr66a; pheromone ppk23/ppk25/ppk29; Ir52a/b; amino acid Ir76b",
+      "grns_per_sensillum": "2-4",
+      "name": "lh_tarsomere3_taste",
+      "organ": "leg: tarsomere taste bristles",
+      "pos_real_mm": [
+        -0.03250209328394874,
+        0.001282912112326012,
+        -0.2366337054402406
+      ],
+      "sensilla": 2,
+      "solid": "lh_tarsus_distal",
+      "source": "Ling et al. 2014 J Neurosci doi:10.1523/JNEUROSCI.0649-14.2014"
+    },
+    {
+      "confidence": "high (total); medium (per-tarsomere split)",
+      "def": "GUST_LH_TARSOMERE4_TASTE",
+      "end_real_mm": null,
+      "grn_classes": "sugar Gr5a/Gr64f; bitter Gr33a/Gr66a; pheromone ppk23/ppk25/ppk29; Ir52a/b; amino acid Ir76b",
+      "grns_per_sensillum": "2-4",
+      "name": "lh_tarsomere4_taste",
+      "organ": "leg: tarsomere taste bristles",
+      "pos_real_mm": [
+        -0.01642564868574327,
+        9.619385217298263e-6,
+        -0.31960704844663357
+      ],
+      "sensilla": 4,
+      "solid": "lh_tarsus_distal",
+      "source": "Ling et al. 2014 J Neurosci doi:10.1523/JNEUROSCI.0649-14.2014"
+    },
+    {
+      "confidence": "high (total); medium (per-tarsomere split)",
+      "def": "GUST_LH_TARSOMERE5_TASTE",
+      "end_real_mm": null,
+      "grn_classes": "sugar Gr5a/Gr64f; bitter Gr33a/Gr66a; pheromone ppk23/ppk25/ppk29; Ir52a/b; amino acid Ir76b",
+      "grns_per_sensillum": "2-4",
+      "name": "lh_tarsomere5_taste",
+      "organ": "leg: tarsomere taste bristles",
+      "pos_real_mm": [
+        0.004172679685354848,
+        0.0053362703193658035,
+        -0.40535234583434265
+      ],
+      "sensilla": 6,
+      "solid": "lh_tarsus_distal",
+      "source": "Ling et al. 2014 J Neurosci doi:10.1523/JNEUROSCI.0649-14.2014"
+    },
+    {
+      "confidence": "low (10-12 presumptive)",
+      "def": "GUST_RF_TIBIA_TASTE",
+      "end_real_mm": null,
+      "grn_classes": "unverified",
+      "grns_per_sensillum": "unverified",
+      "name": "rf_tibia_taste",
+      "organ": "leg: tibia, presumptive taste sensilla",
+      "pos_real_mm": [
+        -0.023978793251444586,
+        -0.004082908162672538,
+        -0.4195311921648681
+      ],
+      "sensilla": 11,
+      "solid": "rf_tibia",
+      "source": "Ling et al. 2014 J Neurosci doi:10.1523/JNEUROSCI.0649-14.2014"
+    },
+    {
+      "confidence": "high (total); medium (per-tarsomere split)",
+      "def": "GUST_RF_TARSOMERE1_TASTE",
+      "end_real_mm": null,
+      "grn_classes": "sugar Gr5a/Gr64f; bitter Gr33a/Gr66a; pheromone ppk23/ppk25/ppk29; Ir52a/b; amino acid Ir76b",
+      "grns_per_sensillum": "2-4",
+      "name": "rf_tarsomere1_taste",
+      "organ": "leg: tarsomere 1 taste bristles",
+      "pos_real_mm": [
+        -0.015884563254076056,
+        0.008490599611832295,
+        -0.16477763711009175
+      ],
+      "sensilla": 7,
+      "solid": "rf_tarsus1",
+      "source": "Ling et al. 2014 J Neurosci doi:10.1523/JNEUROSCI.0649-14.2014"
+    },
+    {
+      "confidence": "high (total); medium (per-tarsomere split)",
+      "def": "GUST_RF_TARSOMERE2_TASTE",
+      "end_real_mm": null,
+      "grn_classes": "sugar Gr5a/Gr64f; bitter Gr33a/Gr66a; pheromone ppk23/ppk25/ppk29; Ir52a/b; amino acid Ir76b",
+      "grns_per_sensillum": "2-4",
+      "name": "rf_tarsomere2_taste",
+      "organ": "leg: tarsomere taste bristles",
+      "pos_real_mm": [
+        -0.012348573363851756,
+        0.008663471817271784,
+        -0.11301407357677817
+      ],
+      "sensilla": 4,
+      "solid": "rf_tarsus_distal",
+      "source": "Ling et al. 2014 J Neurosci doi:10.1523/JNEUROSCI.0649-14.2014"
+    },
+    {
+      "confidence": "high (total); medium (per-tarsomere split)",
+      "def": "GUST_RF_TARSOMERE3_TASTE",
+      "end_real_mm": null,
+      "grn_classes": "sugar Gr5a/Gr64f; bitter Gr33a/Gr66a; pheromone ppk23/ppk25/ppk29; Ir52a/b; amino acid Ir76b",
+      "grns_per_sensillum": "2-4",
+      "name": "rf_tarsomere3_taste",
+      "organ": "leg: tarsomere taste bristles",
+      "pos_real_mm": [
+        -0.002941419022592655,
+        0.011095361578322015,
+        -0.2288862382079609
+      ],
+      "sensilla": 4,
+      "solid": "rf_tarsus_distal",
+      "source": "Ling et al. 2014 J Neurosci doi:10.1523/JNEUROSCI.0649-14.2014"
+    },
+    {
+      "confidence": "high (total); medium (per-tarsomere split)",
+      "def": "GUST_RF_TARSOMERE4_TASTE",
+      "end_real_mm": null,
+      "grn_classes": "sugar Gr5a/Gr64f; bitter Gr33a/Gr66a; pheromone ppk23/ppk25/ppk29; Ir52a/b; amino acid Ir76b",
+      "grns_per_sensillum": "2-4",
+      "name": "rf_tarsomere4_taste",
+      "organ": "leg: tarsomere taste bristles",
+      "pos_real_mm": [
+        0.004659163526200907,
+        0.008114624548878055,
+        -0.31412080549659815
+      ],
+      "sensilla": 5,
+      "solid": "rf_tarsus_distal",
+      "source": "Ling et al. 2014 J Neurosci doi:10.1523/JNEUROSCI.0649-14.2014"
+    },
+    {
+      "confidence": "high (total); medium (per-tarsomere split)",
+      "def": "GUST_RF_TARSOMERE5_TASTE",
+      "end_real_mm": null,
+      "grn_classes": "sugar Gr5a/Gr64f; bitter Gr33a/Gr66a; pheromone ppk23/ppk25/ppk29; Ir52a/b; amino acid Ir76b",
+      "grns_per_sensillum": "2-4",
+      "name": "rf_tarsomere5_taste",
+      "organ": "leg: tarsomere taste bristles",
+      "pos_real_mm": [
+        0.02811314967759021,
+        0.012317479157106952,
+        -0.40338772276211987
+      ],
+      "sensilla": 8,
+      "solid": "rf_tarsus_distal",
+      "source": "Ling et al. 2014 J Neurosci doi:10.1523/JNEUROSCI.0649-14.2014"
+    },
+    {
+      "confidence": "low (10-12 presumptive)",
+      "def": "GUST_RM_TIBIA_TASTE",
+      "end_real_mm": null,
+      "grn_classes": "unverified",
+      "grns_per_sensillum": "unverified",
+      "name": "rm_tibia_taste",
+      "organ": "leg: tibia, presumptive taste sensilla",
+      "pos_real_mm": [
+        -0.023981327103683725,
+        -0.032258427381748334,
+        -0.554734084289521
+      ],
+      "sensilla": 11,
+      "solid": "rm_tibia",
+      "source": "Ling et al. 2014 J Neurosci doi:10.1523/JNEUROSCI.0649-14.2014"
+    },
+    {
+      "confidence": "high (total); medium (per-tarsomere split)",
+      "def": "GUST_RM_TARSOMERE1_TASTE",
+      "end_real_mm": null,
+      "grn_classes": "sugar Gr5a/Gr64f; bitter Gr33a/Gr66a; pheromone ppk23/ppk25/ppk29; Ir52a/b; amino acid Ir76b",
+      "grns_per_sensillum": "2-4",
+      "name": "rm_tarsomere1_taste",
+      "organ": "leg: tarsomere 1 taste bristles",
+      "pos_real_mm": [
+        -0.03191985160810873,
+        -0.0099186645456939,
+        -0.20374753512442112
+      ],
+      "sensilla": 6,
+      "solid": "rm_tarsus1",
+      "source": "Ling et al. 2014 J Neurosci doi:10.1523/JNEUROSCI.0649-14.2014"
+    },
+    {
+      "confidence": "high (total); medium (per-tarsomere split)",
+      "def": "GUST_RM_TARSOMERE2_TASTE",
+      "end_real_mm": null,
+      "grn_classes": "sugar Gr5a/Gr64f; bitter Gr33a/Gr66a; pheromone ppk23/ppk25/ppk29; Ir52a/b; amino acid Ir76b",
+      "grns_per_sensillum": "2-4",
+      "name": "rm_tarsomere2_taste",
+      "organ": "leg: tarsomere taste bristles",
+      "pos_real_mm": [
+        -0.03381564965820871,
+        -0.022157979401526973,
+        -0.09163162758341059
+      ],
+      "sensilla": 4,
+      "solid": "rm_tarsus_distal",
+      "source": "Ling et al. 2014 J Neurosci doi:10.1523/JNEUROSCI.0649-14.2014"
+    },
+    {
+      "confidence": "high (total); medium (per-tarsomere split)",
+      "def": "GUST_RM_TARSOMERE3_TASTE",
+      "end_real_mm": null,
+      "grn_classes": "sugar Gr5a/Gr64f; bitter Gr33a/Gr66a; pheromone ppk23/ppk25/ppk29; Ir52a/b; amino acid Ir76b",
+      "grns_per_sensillum": "2-4",
+      "name": "rm_tarsomere3_taste",
+      "organ": "leg: tarsomere taste bristles",
+      "pos_real_mm": [
+        -0.01990969665091659,
+        -0.02010746422543004,
+        -0.2199591586696934
+      ],
+      "sensilla": 1,
+      "solid": "rm_tarsus_distal",
+      "source": "Ling et al. 2014 J Neurosci doi:10.1523/JNEUROSCI.0649-14.2014"
+    },
+    {
+      "confidence": "high (total); medium (per-tarsomere split)",
+      "def": "GUST_RM_TARSOMERE4_TASTE",
+      "end_real_mm": null,
+      "grn_classes": "sugar Gr5a/Gr64f; bitter Gr33a/Gr66a; pheromone ppk23/ppk25/ppk29; Ir52a/b; amino acid Ir76b",
+      "grns_per_sensillum": "2-4",
+      "name": "rm_tarsomere4_taste",
+      "organ": "leg: tarsomere taste bristles",
+      "pos_real_mm": [
+        -0.012131394669569055,
+        -0.017245864000910893,
+        -0.2950903469052164
+      ],
+      "sensilla": 4,
+      "solid": "rm_tarsus_distal",
+      "source": "Ling et al. 2014 J Neurosci doi:10.1523/JNEUROSCI.0649-14.2014"
+    },
+    {
+      "confidence": "high (total); medium (per-tarsomere split)",
+      "def": "GUST_RM_TARSOMERE5_TASTE",
+      "end_real_mm": null,
+      "grn_classes": "sugar Gr5a/Gr64f; bitter Gr33a/Gr66a; pheromone ppk23/ppk25/ppk29; Ir52a/b; amino acid Ir76b",
+      "grns_per_sensillum": "2-4",
+      "name": "rm_tarsomere5_taste",
+      "organ": "leg: tarsomere taste bristles",
+      "pos_real_mm": [
+        0.00954384789003333,
+        -0.006485121818099078,
+        -0.36899489323591744
+      ],
+      "sensilla": 6,
+      "solid": "rm_tarsus_distal",
+      "source": "Ling et al. 2014 J Neurosci doi:10.1523/JNEUROSCI.0649-14.2014"
+    },
+    {
+      "confidence": "low (10-12 presumptive)",
+      "def": "GUST_RH_TIBIA_TASTE",
+      "end_real_mm": null,
+      "grn_classes": "unverified",
+      "grns_per_sensillum": "unverified",
+      "name": "rh_tibia_taste",
+      "organ": "leg: tibia, presumptive taste sensilla",
+      "pos_real_mm": [
+        -0.038456113543361425,
+        0.02719334588618949,
+        -0.560329353902489
+      ],
+      "sensilla": 11,
+      "solid": "rh_tibia",
+      "source": "Ling et al. 2014 J Neurosci doi:10.1523/JNEUROSCI.0649-14.2014"
+    },
+    {
+      "confidence": "high (total); medium (per-tarsomere split)",
+      "def": "GUST_RH_TARSOMERE1_TASTE",
+      "end_real_mm": null,
+      "grn_classes": "sugar Gr5a/Gr64f; bitter Gr33a/Gr66a; pheromone ppk23/ppk25/ppk29; Ir52a/b; amino acid Ir76b",
+      "grns_per_sensillum": "2-4",
+      "name": "rh_tarsomere1_taste",
+      "organ": "leg: tarsomere 1 taste bristles",
+      "pos_real_mm": [
+        -0.04027251998195425,
+        0.002606404450489208,
+        -0.23798085749149323
+      ],
+      "sensilla": 6,
+      "solid": "rh_tarsus1",
+      "source": "Ling et al. 2014 J Neurosci doi:10.1523/JNEUROSCI.0649-14.2014"
+    },
+    {
+      "confidence": "high (total); medium (per-tarsomere split)",
+      "def": "GUST_RH_TARSOMERE2_TASTE",
+      "end_real_mm": null,
+      "grn_classes": "sugar Gr5a/Gr64f; bitter Gr33a/Gr66a; pheromone ppk23/ppk25/ppk29; Ir52a/b; amino acid Ir76b",
+      "grns_per_sensillum": "2-4",
+      "name": "rh_tarsomere2_taste",
+      "organ": "leg: tarsomere taste bristles",
+      "pos_real_mm": [
+        -0.03757982267416082,
+        0.00009861915373221564,
+        -0.10188265150645748
+      ],
+      "sensilla": 4,
+      "solid": "rh_tarsus_distal",
+      "source": "Ling et al. 2014 J Neurosci doi:10.1523/JNEUROSCI.0649-14.2014"
+    },
+    {
+      "confidence": "high (total); medium (per-tarsomere split)",
+      "def": "GUST_RH_TARSOMERE3_TASTE",
+      "end_real_mm": null,
+      "grn_classes": "sugar Gr5a/Gr64f; bitter Gr33a/Gr66a; pheromone ppk23/ppk25/ppk29; Ir52a/b; amino acid Ir76b",
+      "grns_per_sensillum": "2-4",
+      "name": "rh_tarsomere3_taste",
+      "organ": "leg: tarsomere taste bristles",
+      "pos_real_mm": [
+        -0.03250209328394874,
+        -0.001282912112326012,
+        -0.2366337054402406
+      ],
+      "sensilla": 2,
+      "solid": "rh_tarsus_distal",
+      "source": "Ling et al. 2014 J Neurosci doi:10.1523/JNEUROSCI.0649-14.2014"
+    },
+    {
+      "confidence": "high (total); medium (per-tarsomere split)",
+      "def": "GUST_RH_TARSOMERE4_TASTE",
+      "end_real_mm": null,
+      "grn_classes": "sugar Gr5a/Gr64f; bitter Gr33a/Gr66a; pheromone ppk23/ppk25/ppk29; Ir52a/b; amino acid Ir76b",
+      "grns_per_sensillum": "2-4",
+      "name": "rh_tarsomere4_taste",
+      "organ": "leg: tarsomere taste bristles",
+      "pos_real_mm": [
+        -0.01642564868574327,
+        -9.619385217298263e-6,
+        -0.31960704844663357
+      ],
+      "sensilla": 4,
+      "solid": "rh_tarsus_distal",
+      "source": "Ling et al. 2014 J Neurosci doi:10.1523/JNEUROSCI.0649-14.2014"
+    },
+    {
+      "confidence": "high (total); medium (per-tarsomere split)",
+      "def": "GUST_RH_TARSOMERE5_TASTE",
+      "end_real_mm": null,
+      "grn_classes": "sugar Gr5a/Gr64f; bitter Gr33a/Gr66a; pheromone ppk23/ppk25/ppk29; Ir52a/b; amino acid Ir76b",
+      "grns_per_sensillum": "2-4",
+      "name": "rh_tarsomere5_taste",
+      "organ": "leg: tarsomere taste bristles",
+      "pos_real_mm": [
+        0.004172679685354848,
+        -0.0053362703193658035,
+        -0.40535234583434265
+      ],
+      "sensilla": 6,
+      "solid": "rh_tarsus_distal",
+      "source": "Ling et al. 2014 J Neurosci doi:10.1523/JNEUROSCI.0649-14.2014"
+    }
+  ],
+  "gustatory_sites_source": "docs/research/drosophila-taste-feeding-2026-12-14/gustatory_sensilla.csv; positions by rule on the body (D29)",
   "joint_zero": "neutral: Webots position = anatomical angle - neutral_rad (D17)",
+  "length_ratio_to_female": 1.0,
   "mass_exponent": 3.0,
   "muscles": {
     "convention": "r = -dL/dq in the body's own joint coordinate (same rig as the PROTO); samples vary one DOF over its body range with the others at neutral",
@@ -3679,11 +4730,84 @@
     "source": "src/flygym/assets/model/musculoskeletal/best_combined_arm_damping_stiff_cvt3.xml",
     "units": "length mm, force uN (model g mm s^-2), torque = force x r in uN mm (1e-9 N m), real fly"
   },
-  "rows_position_hold": 376,
-  "rows_torque_mode": 330,
+  "proboscis": {
+    "activation": "intermediate class kinetics: tau_act 12.3 ms, tau_deact 49 ms (real), x sqrt(scale) in the model",
+    "dofs": [
+      {
+        "max_excursion_rad": 1.39,
+        "motor": "rostrum_pitch",
+        "muscle_torque_unit_model": 9.394176000000002e-6,
+        "muscle_torque_unit_real_Nm": 2.2935000000000004e-9,
+        "solid": "rostrum",
+        "stiffness_real_Nm_per_rad": 3.0000000000000004e-9
+      },
+      {
+        "max_excursion_rad": 0.0873,
+        "motor": "haustellum_yaw",
+        "muscle_torque_unit_model": 5.900083200000001e-7,
+        "muscle_torque_unit_real_Nm": 1.4404500000000002e-10,
+        "solid": "haustellum",
+        "stiffness_real_Nm_per_rad": 3.0000000000000004e-9
+      },
+      {
+        "max_excursion_rad": 2.14,
+        "motor": "haustellum_pitch",
+        "muscle_torque_unit_model": 0.000014462976000000003,
+        "muscle_torque_unit_real_Nm": 3.5310000000000007e-9,
+        "solid": "haustellum",
+        "stiffness_real_Nm_per_rad": 3.0000000000000004e-9
+      },
+      {
+        "max_excursion_rad": 0.7,
+        "motor": "labellum_pitch",
+        "muscle_torque_unit_model": 4.73088e-6,
+        "muscle_torque_unit_real_Nm": 1.155e-9,
+        "solid": "labellum",
+        "stiffness_real_Nm_per_rad": 3.0000000000000004e-9
+      },
+      {
+        "max_excursion_rad": 1.05,
+        "motor": "labellum_l_open",
+        "muscle_torque_unit_model": 7.0963200000000015e-6,
+        "muscle_torque_unit_real_Nm": 1.7325000000000004e-9,
+        "solid": "labellum_l",
+        "stiffness_real_Nm_per_rad": 3.0000000000000004e-9
+      },
+      {
+        "max_excursion_rad": 1.05,
+        "motor": "labellum_r_open",
+        "muscle_torque_unit_model": 7.0963200000000015e-6,
+        "muscle_torque_unit_real_Nm": 1.7325000000000004e-9,
+        "solid": "labellum_r",
+        "stiffness_real_Nm_per_rad": 3.0000000000000004e-9
+      }
+    ],
+    "rule": "one side's full drive per DOF = side_drive_fraction x stiffness x the largest excursion from neutral (a bilateral pair holds the far end at 110 %); a class's share is the unit / its motor neurons per side x its gain (D27); no force-length or force-velocity terms (no musculoskeletal proboscis data)",
+    "side_drive_fraction": 0.55,
+    "sign": "+ = protraction (rostrum), leftward yaw, extension (haustellum, labellum), opening (lobes)"
+  },
+  "rows_position_hold": 418,
+  "rows_torque_mode": 366,
   "scale": 8.0,
+  "sex": "female",
   "stand_height_real_mm": 1.1798633506343807,
   "total_mass_real_g": 0.0010042579999999996,
+  "touch_sensors": [
+    {
+      "def": "LABELLUM_L",
+      "name": "labellum_l_touch",
+      "solid": "labellum_l",
+      "type": "bumper",
+      "units": "1 while the solid's collider touches another solid, else 0 (binary contact, no force)"
+    },
+    {
+      "def": "LABELLUM_R",
+      "name": "labellum_r_touch",
+      "solid": "labellum_r",
+      "type": "bumper",
+      "units": "1 while the solid's collider touches another solid, else 0 (binary contact, no force)"
+    }
+  ],
   "units": "real-fly values in mm, g, N m; *_model values are SI after scaling",
   "wing": {
     "area_real_mm2": 1.891714230597736,

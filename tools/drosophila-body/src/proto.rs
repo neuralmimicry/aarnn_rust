@@ -98,6 +98,8 @@ struct W<'a> {
     defined: HashSet<String>,
     mesh_dir: String,
     physical_hinge2: bool,
+    /// Extra scale of the shared visual meshes (the male's length ratio, 1 for the female).
+    vis_scale: f64,
 }
 
 impl<'a> W<'a> {
@@ -149,7 +151,7 @@ impl<'a> W<'a> {
         if p.visuals.is_empty() {
             return;
         }
-        let k = g(self.cfg.len(1.0));
+        let k = g(self.cfg.len(self.vis_scale));
         self.ln(d, &format!("Transform {{ scale {k} {k} {k} children ["));
         for v in &p.visuals {
             self.ln(d + 1, "Shape {");
@@ -270,12 +272,35 @@ impl<'a> W<'a> {
         self.ln(d, "]");
     }
 
+    /// Gustatory sensillum sites as named empty Pose nodes (a segment site at its midpoint;
+    /// both ends are in body_spec.json).
+    fn sites(&mut self, d: usize, p: &Part) {
+        for st in &p.sites {
+            let at = match st.end {
+                Some(e) => scale(add(st.pos, e), 0.5),
+                None => st.pos,
+            };
+            self.ln(
+                d,
+                &format!(
+                    "DEF GUST_{} Pose {{ translation {} }}",
+                    st.name.to_uppercase(),
+                    v3(at.map(|x| self.cfg.len(x)))
+                ),
+            );
+        }
+    }
+
     /// Solid fields; `mass_frac` is the share of the part's inertial written on it (the rest
-    /// sits on a split-joint link, see `joint`).
+    /// sits on a split-joint link, see `joint`). A TouchSensor solid takes its device name.
     fn solid_fields(&mut self, d: usize, p: &Part, mass_frac: f64) {
-        self.ln(d, &format!("name \"{}\"", p.name));
+        self.ln(
+            d,
+            &format!("name \"{}\"", p.touch.as_deref().unwrap_or(&p.name)),
+        );
         self.ln(d, "children [");
         self.visuals(d + 1, p);
+        self.sites(d + 1, p);
         for c in &p.children {
             self.joint(d + 1, c);
         }
@@ -287,15 +312,25 @@ impl<'a> W<'a> {
     }
 
     fn end_point(&mut self, d: usize, c: &Part, mass_frac: f64) {
+        let node = if c.touch.is_some() {
+            "TouchSensor"
+        } else {
+            "Solid"
+        };
         self.ln(
             d,
-            &format!("endPoint DEF {} Solid {{", c.name.to_uppercase()),
+            &format!("endPoint DEF {} {node} {{", c.name.to_uppercase()),
         );
         self.ln(
             d + 1,
             &format!("translation {}", v3(c.pose.t.map(|x| self.cfg.len(x)))),
         );
         self.ln(d + 1, &format!("rotation {}", rotation(&c.pose.r)));
+        if c.touch.is_some() {
+            // binary contact: Webots measures "force"/"force-3d" on the fixed joint between a
+            // TouchSensor and its parent solid, so a joint endPoint never reports a force
+            self.ln(d + 1, "type \"bumper\"");
+        }
         self.solid_fields(d + 1, c, mass_frac);
         self.ln(d, "}");
     }
@@ -432,6 +467,8 @@ pub struct ProtoText<'a> {
     /// Physical 2-DOF joints as Hinge2Joint (needs a Webots with the axis-2 stop fix,
     /// cyberbotics/webots#7191, nm-r2027a-acoustics-2 or later) instead of hinge pairs.
     pub physical_hinge2: bool,
+    /// Scale of the shared visual meshes relative to the body (1, or the male length ratio).
+    pub vis_scale: f64,
 }
 
 pub fn write(root: &Part, apps: &[App], cfg: Cfg, t: &ProtoText) -> String {
@@ -442,6 +479,7 @@ pub fn write(root: &Part, apps: &[App], cfg: Cfg, t: &ProtoText) -> String {
         defined: HashSet::new(),
         mesh_dir: t.mesh_dir.to_string(),
         physical_hinge2: t.physical_hinge2,
+        vis_scale: t.vis_scale,
     };
     w.s.push_str("#VRML_SIM R2027a utf8\n");
     for l in t.header.lines() {
@@ -500,6 +538,7 @@ pub fn write(root: &Part, apps: &[App], cfg: Cfg, t: &ProtoText) -> String {
         3
     };
     w.visuals(d, root);
+    w.sites(d, root);
     for c in &root.children {
         w.joint(d, c);
     }

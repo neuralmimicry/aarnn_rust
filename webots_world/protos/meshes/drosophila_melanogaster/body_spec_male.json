@@ -1,0 +1,5078 @@
+{
+  "com_real_mm": [
+    -0.7171425537716185,
+    0.00041712668478410434,
+    -0.03099694043441995
+  ],
+  "contacts_assumed": 6,
+  "dofs": [
+    {
+      "axis": [
+        -0.0946468211487011,
+        0.0,
+        -0.9955109136752072
+      ],
+      "damping_model": 3.258719432928635e-7,
+      "damping_real_Nms_per_rad": 2.8128205676369853e-11,
+      "joint": "HingeJoint",
+      "kinematic": true,
+      "max_rad": 1.6,
+      "max_torque_model": 0.0000245635219456,
+      "max_torque_real_Nm": 5.9969536e-9,
+      "max_velocity_model": 376.8891807222045,
+      "min_rad": -1.5328493346698082,
+      "motor": "lw_stroke",
+      "neutral_rad": -1.4828493346698082,
+      "range_source": "folded rest to full forward stroke (flybody yaw width 3.0 rad)",
+      "sensor": "lw_stroke_sensor",
+      "solid": "lw_stroke_link",
+      "stiffness_model": 2.45635219456e-6,
+      "stiffness_real_Nm_per_rad": 5.9969536e-10
+    },
+    {
+      "axis": [
+        1.0,
+        0.0,
+        0.0
+      ],
+      "damping_model": 3.258719432928635e-7,
+      "damping_real_Nms_per_rad": 2.8128205676369853e-11,
+      "joint": "HingeJoint",
+      "kinematic": true,
+      "max_rad": 1.2,
+      "max_torque_model": 0.0000245635219456,
+      "max_torque_real_Nm": 5.9969536e-9,
+      "max_velocity_model": 376.8891807222045,
+      "min_rad": -1.2,
+      "motor": "lw_deviation",
+      "neutral_rad": 0.07481925309660609,
+      "range_source": "flybody roll width 2.5 rad",
+      "sensor": "lw_deviation_sensor",
+      "solid": "lw_deviation_link",
+      "stiffness_model": 2.45635219456e-6,
+      "stiffness_real_Nm_per_rad": 5.9969536e-10
+    },
+    {
+      "axis": [
+        0.0,
+        -1.0,
+        0.0
+      ],
+      "damping_model": 3.258719432928635e-7,
+      "damping_real_Nms_per_rad": 2.8128205676369853e-11,
+      "joint": "HingeJoint",
+      "kinematic": true,
+      "max_rad": 2.0,
+      "max_torque_model": 0.0000245635219456,
+      "max_torque_real_Nm": 5.9969536e-9,
+      "max_velocity_model": 376.8891807222045,
+      "min_rad": -2.0,
+      "motor": "lw_pitch",
+      "neutral_rad": 0.1460788101871196,
+      "range_source": "flybody pitch width 4.2 rad",
+      "sensor": "lw_pitch_sensor",
+      "solid": "lw_blade",
+      "stiffness_model": 2.45635219456e-6,
+      "stiffness_real_Nm_per_rad": 5.9969536e-10
+    },
+    {
+      "axis": [
+        0.0946468211487011,
+        0.0,
+        0.9955109136752072
+      ],
+      "damping_model": 3.258719432928635e-7,
+      "damping_real_Nms_per_rad": 2.8128205676369853e-11,
+      "joint": "HingeJoint",
+      "kinematic": true,
+      "max_rad": 1.6,
+      "max_torque_model": 0.0000245635219456,
+      "max_torque_real_Nm": 5.9969536e-9,
+      "max_velocity_model": 376.8891807222045,
+      "min_rad": -1.5578493346698083,
+      "motor": "rw_stroke",
+      "neutral_rad": -1.5078493346698083,
+      "range_source": "folded rest to full forward stroke (flybody yaw width 3.0 rad)",
+      "sensor": "rw_stroke_sensor",
+      "solid": "rw_stroke_link",
+      "stiffness_model": 2.45635219456e-6,
+      "stiffness_real_Nm_per_rad": 5.9969536e-10
+    },
+    {
+      "axis": [
+        -1.0,
+        0.0,
+        0.0
+      ],
+      "damping_model": 3.258719432928635e-7,
+      "damping_real_Nms_per_rad": 2.8128205676369853e-11,
+      "joint": "HingeJoint",
+      "kinematic": true,
+      "max_rad": 1.2,
+      "max_torque_model": 0.0000245635219456,
+      "max_torque_real_Nm": 5.9969536e-9,
+      "max_velocity_model": 376.8891807222045,
+      "min_rad": -1.2,
+      "motor": "rw_deviation",
+      "neutral_rad": -0.1001807469033939,
+      "range_source": "flybody roll width 2.5 rad",
+      "sensor": "rw_deviation_sensor",
+      "solid": "rw_deviation_link",
+      "stiffness_model": 2.45635219456e-6,
+      "stiffness_real_Nm_per_rad": 5.9969536e-10
+    },
+    {
+      "axis": [
+        0.0,
+        -1.0,
+        0.0
+      ],
+      "damping_model": 3.258719432928635e-7,
+      "damping_real_Nms_per_rad": 2.8128205676369853e-11,
+      "joint": "HingeJoint",
+      "kinematic": true,
+      "max_rad": 2.0,
+      "max_torque_model": 0.0000245635219456,
+      "max_torque_real_Nm": 5.9969536e-9,
+      "max_velocity_model": 376.8891807222045,
+      "min_rad": -2.0,
+      "motor": "rw_pitch",
+      "neutral_rad": -0.1539211898128804,
+      "range_source": "flybody pitch width 4.2 rad",
+      "sensor": "rw_pitch_sensor",
+      "solid": "rw_blade",
+      "stiffness_model": 2.45635219456e-6,
+      "stiffness_real_Nm_per_rad": 5.9969536e-10
+    },
+    {
+      "axis": [
+        0.0946468211487011,
+        0.0,
+        0.9955109136752072
+      ],
+      "damping_model": 6.51743886585727e-7,
+      "damping_real_Nms_per_rad": 5.6256411352739706e-11,
+      "joint": "HingeJoint+link+HingeJoint",
+      "kinematic": false,
+      "max_rad": 0.2,
+      "max_torque_model": 0.0000245635219456,
+      "max_torque_real_Nm": 5.9969536e-9,
+      "max_velocity_model": 11.306675421666135,
+      "min_rad": -0.2,
+      "motor": "neck_yaw",
+      "neutral_rad": 0.0,
+      "range_source": "flybody head_abduct (same sign)",
+      "sensor": "neck_yaw_sensor",
+      "solid": "neck_link",
+      "stiffness_model": 7.36905658368e-6,
+      "stiffness_real_Nm_per_rad": 1.79908608e-9
+    },
+    {
+      "axis": [
+        0.0,
+        1.0,
+        0.0
+      ],
+      "damping_model": 6.51743886585727e-7,
+      "damping_real_Nms_per_rad": 5.6256411352739706e-11,
+      "joint": "HingeJoint+link+HingeJoint",
+      "kinematic": false,
+      "max_rad": 0.5,
+      "max_torque_model": 0.0000245635219456,
+      "max_torque_real_Nm": 5.9969536e-9,
+      "max_velocity_model": 11.306675421666135,
+      "min_rad": -0.3,
+      "motor": "neck_pitch",
+      "neutral_rad": 0.0,
+      "range_source": "flybody head (sign flipped)",
+      "sensor": "neck_pitch_sensor",
+      "solid": "neck_link",
+      "stiffness_model": 7.36905658368e-6,
+      "stiffness_real_Nm_per_rad": 1.79908608e-9
+    },
+    {
+      "axis": [
+        1.0,
+        0.0,
+        0.0
+      ],
+      "damping_model": 6.51743886585727e-7,
+      "damping_real_Nms_per_rad": 5.6256411352739706e-11,
+      "joint": "HingeJoint",
+      "kinematic": false,
+      "max_rad": 3.0,
+      "max_torque_model": 0.0000245635219456,
+      "max_torque_real_Nm": 5.9969536e-9,
+      "max_velocity_model": 11.306675421666135,
+      "min_rad": -3.0,
+      "motor": "neck_roll",
+      "neutral_rad": 0.0,
+      "range_source": "flybody head_twist (same sign)",
+      "sensor": "neck_roll_sensor",
+      "solid": "head",
+      "stiffness_model": 7.36905658368e-6,
+      "stiffness_real_Nm_per_rad": 1.79908608e-9
+    },
+    {
+      "axis": [
+        0.0,
+        -1.0,
+        0.0
+      ],
+      "damping_model": 6.51743886585727e-7,
+      "damping_real_Nms_per_rad": 5.6256411352739706e-11,
+      "joint": "HingeJoint",
+      "kinematic": false,
+      "max_rad": 1.24,
+      "max_torque_model": 0.0000245635219456,
+      "max_torque_real_Nm": 5.9969536e-9,
+      "max_velocity_model": 11.306675421666135,
+      "min_rad": -0.2,
+      "motor": "rostrum_pitch",
+      "neutral_rad": -0.15,
+      "range_source": "flybody rostrum (sign flipped), widened to hold the neutral angle",
+      "sensor": "rostrum_pitch_sensor",
+      "solid": "rostrum",
+      "stiffness_model": 7.36905658368e-6,
+      "stiffness_real_Nm_per_rad": 1.79908608e-9
+    },
+    {
+      "axis": [
+        0.5385389065472009,
+        -4.479494555251664e-7,
+        0.8426006445136062
+      ],
+      "damping_model": 6.51743886585727e-7,
+      "damping_real_Nms_per_rad": 5.6256411352739706e-11,
+      "joint": "HingeJoint+link+HingeJoint",
+      "kinematic": false,
+      "max_rad": 0.0873,
+      "max_torque_model": 0.0000245635219456,
+      "max_torque_real_Nm": 5.9969536e-9,
+      "max_velocity_model": 11.306675421666135,
+      "min_rad": -0.0873,
+      "motor": "haustellum_yaw",
+      "neutral_rad": 0.0,
+      "range_source": "flybody haustellum_abduct (same sign)",
+      "sensor": "haustellum_yaw_sensor",
+      "solid": "haustellum",
+      "stiffness_model": 7.36905658368e-6,
+      "stiffness_real_Nm_per_rad": 1.79908608e-9
+    },
+    {
+      "axis": [
+        0.0,
+        1.0,
+        0.0
+      ],
+      "damping_model": 6.51743886585727e-7,
+      "damping_real_Nms_per_rad": 5.6256411352739706e-11,
+      "joint": "HingeJoint+link+HingeJoint",
+      "kinematic": false,
+      "max_rad": 1.59,
+      "max_torque_model": 0.0000245635219456,
+      "max_torque_real_Nm": 5.9969536e-9,
+      "max_velocity_model": 11.306675421666135,
+      "min_rad": -0.7,
+      "motor": "haustellum_pitch",
+      "neutral_rad": -0.55,
+      "range_source": "flybody haustellum (sign flipped)",
+      "sensor": "haustellum_pitch_sensor",
+      "solid": "haustellum",
+      "stiffness_model": 7.36905658368e-6,
+      "stiffness_real_Nm_per_rad": 1.79908608e-9
+    },
+    {
+      "axis": [
+        0.0,
+        1.0,
+        0.0
+      ],
+      "damping_model": 6.51743886585727e-7,
+      "damping_real_Nms_per_rad": 5.6256411352739706e-11,
+      "joint": "HingeJoint",
+      "kinematic": false,
+      "max_rad": 0.7,
+      "max_torque_model": 0.0000245635219456,
+      "max_torque_real_Nm": 5.9969536e-9,
+      "max_velocity_model": 11.306675421666135,
+      "min_rad": -0.35,
+      "motor": "labellum_pitch",
+      "neutral_rad": 0.0,
+      "range_source": "estimate: no published haustellum-labellum angle (D27)",
+      "sensor": "labellum_pitch_sensor",
+      "solid": "labellum",
+      "stiffness_model": 7.36905658368e-6,
+      "stiffness_real_Nm_per_rad": 1.79908608e-9
+    },
+    {
+      "axis": [
+        0.9739290512009137,
+        0.0,
+        -0.22685282283209096
+      ],
+      "damping_model": 6.51743886585727e-7,
+      "damping_real_Nms_per_rad": 5.6256411352739706e-11,
+      "joint": "HingeJoint",
+      "kinematic": false,
+      "max_rad": 1.05,
+      "max_torque_model": 0.0000245635219456,
+      "max_torque_real_Nm": 5.9969536e-9,
+      "max_velocity_model": 11.306675421666135,
+      "min_rad": -0.05,
+      "motor": "labellum_l_open",
+      "neutral_rad": 0.0,
+      "range_source": "flybody labrum_left (same sign), widened to hold the neutral angle",
+      "sensor": "labellum_l_open_sensor",
+      "solid": "labellum_l",
+      "stiffness_model": 7.36905658368e-6,
+      "stiffness_real_Nm_per_rad": 1.79908608e-9
+    },
+    {
+      "axis": [
+        -0.9739290512009137,
+        0.0,
+        0.22685282283209096
+      ],
+      "damping_model": 6.51743886585727e-7,
+      "damping_real_Nms_per_rad": 5.6256411352739706e-11,
+      "joint": "HingeJoint",
+      "kinematic": false,
+      "max_rad": 1.05,
+      "max_torque_model": 0.0000245635219456,
+      "max_torque_real_Nm": 5.9969536e-9,
+      "max_velocity_model": 11.306675421666135,
+      "min_rad": -0.05,
+      "motor": "labellum_r_open",
+      "neutral_rad": 0.0,
+      "range_source": "flybody labrum_right (same sign), widened to hold the neutral angle",
+      "sensor": "labellum_r_open_sensor",
+      "solid": "labellum_r",
+      "stiffness_model": 7.36905658368e-6,
+      "stiffness_real_Nm_per_rad": 1.79908608e-9
+    },
+    {
+      "axis": [
+        0.0,
+        1.0,
+        0.0
+      ],
+      "damping_model": 9.31062695122467e-7,
+      "damping_real_Nms_per_rad": 8.036630193248529e-11,
+      "joint": "HingeJoint",
+      "kinematic": false,
+      "max_rad": 0.7000000000000001,
+      "max_torque_model": 0.0000491270438912,
+      "max_torque_real_Nm": 1.19939072e-8,
+      "max_velocity_model": 3.7688918072220448,
+      "min_rad": -1.05,
+      "motor": "abdomen_pitch",
+      "neutral_rad": 0.0,
+      "range_source": "flybody abdomen x7 in series (same sign)",
+      "sensor": "abdomen_pitch_sensor",
+      "solid": "abdomen",
+      "stiffness_model": 1.7545372818285716e-6,
+      "stiffness_real_Nm_per_rad": 4.283538285714286e-10
+    },
+    {
+      "axis": [
+        0.9955109136752072,
+        0.0,
+        -0.0946468211487011
+      ],
+      "damping_model": 6.51743886585727e-6,
+      "damping_real_Nms_per_rad": 5.62564113527397e-10,
+      "joint": "HingeJoint+link+HingeJoint",
+      "kinematic": false,
+      "max_rad": 0.2745,
+      "max_torque_model": 0.00007369056583679999,
+      "max_torque_real_Nm": 1.7990860799999997e-8,
+      "max_velocity_model": 22.61335084333227,
+      "min_rad": -0.597,
+      "motor": "lf_thc_yaw",
+      "neutral_rad": -0.29670597283903605,
+      "range_source": "musculoskeletal LF Coxa_yaw (Ozdil et al.)",
+      "sensor": "lf_thc_yaw_sensor",
+      "solid": "lf_thc_link",
+      "stiffness_model": 2.45635219456e-6,
+      "stiffness_real_Nm_per_rad": 5.9969536e-10
+    },
+    {
+      "axis": [
+        0.0,
+        1.0,
+        0.0
+      ],
+      "damping_model": 6.51743886585727e-6,
+      "damping_real_Nms_per_rad": 5.62564113527397e-10,
+      "joint": "HingeJoint+link+HingeJoint",
+      "kinematic": false,
+      "max_rad": 0.7375,
+      "max_torque_model": 0.00007369056583679999,
+      "max_torque_real_Nm": 1.7990860799999997e-8,
+      "max_velocity_model": 22.61335084333227,
+      "min_rad": -0.5783,
+      "motor": "lf_thc_pitch",
+      "neutral_rad": 0.33161255787892263,
+      "range_source": "musculoskeletal LF Coxa_pitch (Ozdil et al.)",
+      "sensor": "lf_thc_pitch_sensor",
+      "solid": "lf_thc_link",
+      "stiffness_model": 2.45635219456e-6,
+      "stiffness_real_Nm_per_rad": 5.9969536e-10
+    },
+    {
+      "axis": [
+        0.0,
+        0.0,
+        1.0
+      ],
+      "damping_model": 6.51743886585727e-6,
+      "damping_real_Nms_per_rad": 5.62564113527397e-10,
+      "joint": "HingeJoint",
+      "kinematic": false,
+      "max_rad": 0.6259586531581288,
+      "max_torque_model": 0.00007369056583679999,
+      "max_torque_real_Nm": 1.7990860799999997e-8,
+      "max_velocity_model": 22.61335084333227,
+      "min_rad": 0.1436,
+      "motor": "lf_thc_roll",
+      "neutral_rad": 0.5759586531581288,
+      "range_source": "musculoskeletal LF Coxa_roll (Ozdil et al.), widened to hold the neutral angle",
+      "sensor": "lf_thc_roll_sensor",
+      "solid": "lf_coxa",
+      "stiffness_model": 2.45635219456e-6,
+      "stiffness_real_Nm_per_rad": 5.9969536e-10
+    },
+    {
+      "axis": [
+        0.0,
+        1.0,
+        0.0
+      ],
+      "damping_model": 6.51743886585727e-6,
+      "damping_real_Nms_per_rad": 5.62564113527397e-10,
+      "joint": "HingeJoint+link+HingeJoint",
+      "kinematic": false,
+      "max_rad": -1.217,
+      "max_torque_model": 0.00007369056583679999,
+      "max_torque_real_Nm": 1.7990860799999997e-8,
+      "max_velocity_model": 22.61335084333227,
+      "min_rad": -3.121592653589793,
+      "motor": "lf_ctr_pitch",
+      "neutral_rad": -2.426007660272118,
+      "range_source": "musculoskeletal LF Trochanter_pitch (Ozdil et al.)",
+      "sensor": "lf_ctr_pitch_sensor",
+      "solid": "lf_femur",
+      "stiffness_model": 2.45635219456e-6,
+      "stiffness_real_Nm_per_rad": 5.9969536e-10
+    },
+    {
+      "axis": [
+        0.0,
+        0.0,
+        1.0
+      ],
+      "damping_model": 6.51743886585727e-6,
+      "damping_real_Nms_per_rad": 5.62564113527397e-10,
+      "joint": "HingeJoint+link+HingeJoint",
+      "kinematic": false,
+      "max_rad": 1.384,
+      "max_torque_model": 0.00007369056583679999,
+      "max_torque_real_Nm": 1.7990860799999997e-8,
+      "max_velocity_model": 22.61335084333227,
+      "min_rad": -0.3117993877991494,
+      "motor": "lf_ctr_roll",
+      "neutral_rad": -0.2617993877991494,
+      "range_source": "musculoskeletal LF Trochanter_roll (Ozdil et al.), widened to hold the neutral angle",
+      "sensor": "lf_ctr_roll_sensor",
+      "solid": "lf_femur",
+      "stiffness_model": 2.45635219456e-6,
+      "stiffness_real_Nm_per_rad": 5.9969536e-10
+    },
+    {
+      "axis": [
+        0.0,
+        1.0,
+        0.0
+      ],
+      "damping_model": 2.606975546342908e-6,
+      "damping_real_Nms_per_rad": 2.2502564541095882e-10,
+      "joint": "HingeJoint",
+      "kinematic": false,
+      "max_rad": 2.502,
+      "max_torque_model": 0.0000491270438912,
+      "max_torque_real_Nm": 1.19939072e-8,
+      "max_velocity_model": 22.61335084333227,
+      "min_rad": 0.4789,
+      "motor": "lf_fti",
+      "neutral_rad": 1.361356816555577,
+      "range_source": "musculoskeletal LF Tibia_pitch (Ozdil et al.)",
+      "sensor": "lf_fti_sensor",
+      "solid": "lf_tibia",
+      "stiffness_model": 2.45635219456e-6,
+      "stiffness_real_Nm_per_rad": 5.9969536e-10
+    },
+    {
+      "axis": [
+        0.0,
+        1.0,
+        0.0
+      ],
+      "damping_model": 6.51743886585727e-6,
+      "damping_real_Nms_per_rad": 5.62564113527397e-10,
+      "joint": "HingeJoint",
+      "kinematic": false,
+      "max_rad": 0.775467074800567,
+      "max_torque_model": 0.0000122817609728,
+      "max_torque_real_Nm": 2.9984768e-9,
+      "max_velocity_model": 22.61335084333227,
+      "min_rad": -1.124532925199433,
+      "motor": "lf_tita",
+      "neutral_rad": -0.17453292519943295,
+      "range_source": "flybody width 1.90 rad centred on neutral",
+      "sensor": "lf_tita_sensor",
+      "solid": "lf_tarsus1",
+      "stiffness_model": 2.45635219456e-6,
+      "stiffness_real_Nm_per_rad": 5.9969536e-10
+    },
+    {
+      "axis": [
+        0.0,
+        1.0,
+        0.0
+      ],
+      "damping_model": 1.303487773171454e-6,
+      "damping_real_Nms_per_rad": 1.1251282270547941e-10,
+      "joint": "HingeJoint",
+      "kinematic": false,
+      "max_rad": 0.36,
+      "max_torque_model": 0.0,
+      "max_torque_real_Nm": 0.0,
+      "max_velocity_model": 0.0,
+      "min_rad": -0.36,
+      "motor": null,
+      "neutral_rad": -0.08726646259971647,
+      "range_source": "flybody tarsus2",
+      "sensor": "lf_tata_sensor",
+      "solid": "lf_tarsus_distal",
+      "stiffness_model": 0.000024563521945600003,
+      "stiffness_real_Nm_per_rad": 5.996953600000001e-9
+    },
+    {
+      "axis": [
+        0.9955109136752072,
+        0.0,
+        -0.0946468211487011
+      ],
+      "damping_model": 6.51743886585727e-6,
+      "damping_real_Nms_per_rad": 5.62564113527397e-10,
+      "joint": "HingeJoint+link+HingeJoint",
+      "kinematic": false,
+      "max_rad": 0.22546707480056707,
+      "max_torque_model": 0.00007369056583679999,
+      "max_torque_real_Nm": 1.7990860799999997e-8,
+      "max_velocity_model": 22.61335084333227,
+      "min_rad": -0.574532925199433,
+      "motor": "lm_thc_yaw",
+      "neutral_rad": -0.17453292519943295,
+      "range_source": "flybody width 0.80 rad centred on neutral",
+      "sensor": "lm_thc_yaw_sensor",
+      "solid": "lm_thc_link",
+      "stiffness_model": 2.45635219456e-6,
+      "stiffness_real_Nm_per_rad": 5.9969536e-10
+    },
+    {
+      "axis": [
+        0.0,
+        1.0,
+        0.0
+      ],
+      "damping_model": 6.51743886585727e-6,
+      "damping_real_Nms_per_rad": 5.62564113527397e-10,
+      "joint": "HingeJoint+link+HingeJoint",
+      "kinematic": false,
+      "max_rad": 0.6896263401595464,
+      "max_torque_model": 0.00007369056583679999,
+      "max_torque_real_Nm": 1.7990860799999997e-8,
+      "max_velocity_model": 22.61335084333227,
+      "min_rad": -0.4103736598404537,
+      "motor": "lm_thc_pitch",
+      "neutral_rad": 0.13962634015954636,
+      "range_source": "flybody width 1.10 rad centred on neutral",
+      "sensor": "lm_thc_pitch_sensor",
+      "solid": "lm_thc_link",
+      "stiffness_model": 2.45635219456e-6,
+      "stiffness_real_Nm_per_rad": 5.9969536e-10
+    },
+    {
+      "axis": [
+        0.0,
+        0.0,
+        1.0
+      ],
+      "damping_model": 6.51743886585727e-6,
+      "damping_real_Nms_per_rad": 5.62564113527397e-10,
+      "joint": "HingeJoint",
+      "kinematic": false,
+      "max_rad": 2.2934364492350667,
+      "max_torque_model": 0.00007369056583679999,
+      "max_torque_real_Nm": 1.7990860799999997e-8,
+      "max_velocity_model": 22.61335084333227,
+      "min_rad": 0.7434364492350666,
+      "motor": "lm_thc_roll",
+      "neutral_rad": 1.5184364492350666,
+      "range_source": "flybody width 1.55 rad centred on neutral",
+      "sensor": "lm_thc_roll_sensor",
+      "solid": "lm_coxa",
+      "stiffness_model": 2.45635219456e-6,
+      "stiffness_real_Nm_per_rad": 5.9969536e-10
+    },
+    {
+      "axis": [
+        0.0,
+        1.0,
+        0.0
+      ],
+      "damping_model": 6.51743886585727e-6,
+      "damping_real_Nms_per_rad": 5.62564113527397e-10,
+      "joint": "HingeJoint+link+HingeJoint",
+      "kinematic": false,
+      "max_rad": -1.217,
+      "max_torque_model": 0.00007369056583679999,
+      "max_torque_real_Nm": 1.7990860799999997e-8,
+      "max_velocity_model": 22.61335084333227,
+      "min_rad": -3.121592653589793,
+      "motor": "lm_ctr_pitch",
+      "neutral_rad": -2.426007660272118,
+      "range_source": "musculoskeletal LF Trochanter_pitch (Ozdil et al.)",
+      "sensor": "lm_ctr_pitch_sensor",
+      "solid": "lm_femur",
+      "stiffness_model": 2.45635219456e-6,
+      "stiffness_real_Nm_per_rad": 5.9969536e-10
+    },
+    {
+      "axis": [
+        0.0,
+        0.0,
+        1.0
+      ],
+      "damping_model": 6.51743886585727e-6,
+      "damping_real_Nms_per_rad": 5.62564113527397e-10,
+      "joint": "HingeJoint+link+HingeJoint",
+      "kinematic": false,
+      "max_rad": 1.384,
+      "max_torque_model": 0.00007369056583679999,
+      "max_torque_real_Nm": 1.7990860799999997e-8,
+      "max_velocity_model": 22.61335084333227,
+      "min_rad": -0.2745,
+      "motor": "lm_ctr_roll",
+      "neutral_rad": 0.2617993877991494,
+      "range_source": "musculoskeletal LF Trochanter_roll (Ozdil et al.)",
+      "sensor": "lm_ctr_roll_sensor",
+      "solid": "lm_femur",
+      "stiffness_model": 2.45635219456e-6,
+      "stiffness_real_Nm_per_rad": 5.9969536e-10
+    },
+    {
+      "axis": [
+        0.0,
+        1.0,
+        0.0
+      ],
+      "damping_model": 2.606975546342908e-6,
+      "damping_real_Nms_per_rad": 2.2502564541095882e-10,
+      "joint": "HingeJoint",
+      "kinematic": false,
+      "max_rad": 2.502,
+      "max_torque_model": 0.0000491270438912,
+      "max_torque_real_Nm": 1.19939072e-8,
+      "max_velocity_model": 22.61335084333227,
+      "min_rad": 0.4789,
+      "motor": "lm_fti",
+      "neutral_rad": 1.7333925716052214,
+      "range_source": "musculoskeletal LF Tibia_pitch (Ozdil et al.)",
+      "sensor": "lm_fti_sensor",
+      "solid": "lm_tibia",
+      "stiffness_model": 2.45635219456e-6,
+      "stiffness_real_Nm_per_rad": 5.9969536e-10
+    },
+    {
+      "axis": [
+        0.0,
+        1.0,
+        0.0
+      ],
+      "damping_model": 6.51743886585727e-6,
+      "damping_real_Nms_per_rad": 5.62564113527397e-10,
+      "joint": "HingeJoint",
+      "kinematic": false,
+      "max_rad": 1.050934149601134,
+      "max_torque_model": 0.0000122817609728,
+      "max_torque_real_Nm": 2.9984768e-9,
+      "max_velocity_model": 22.61335084333227,
+      "min_rad": -1.7490658503988659,
+      "motor": "lm_tita",
+      "neutral_rad": -0.3490658503988659,
+      "range_source": "flybody width 2.80 rad centred on neutral",
+      "sensor": "lm_tita_sensor",
+      "solid": "lm_tarsus1",
+      "stiffness_model": 2.45635219456e-6,
+      "stiffness_real_Nm_per_rad": 5.9969536e-10
+    },
+    {
+      "axis": [
+        0.0,
+        1.0,
+        0.0
+      ],
+      "damping_model": 1.303487773171454e-6,
+      "damping_real_Nms_per_rad": 1.1251282270547941e-10,
+      "joint": "HingeJoint",
+      "kinematic": false,
+      "max_rad": 0.36,
+      "max_torque_model": 0.0,
+      "max_torque_real_Nm": 0.0,
+      "max_velocity_model": 0.0,
+      "min_rad": -0.36,
+      "motor": null,
+      "neutral_rad": -0.08726646259971647,
+      "range_source": "flybody tarsus2",
+      "sensor": "lm_tata_sensor",
+      "solid": "lm_tarsus_distal",
+      "stiffness_model": 0.000024563521945600003,
+      "stiffness_real_Nm_per_rad": 5.996953600000001e-9
+    },
+    {
+      "axis": [
+        0.9955109136752072,
+        0.0,
+        -0.0946468211487011
+      ],
+      "damping_model": 6.51743886585727e-6,
+      "damping_real_Nms_per_rad": 5.62564113527397e-10,
+      "joint": "HingeJoint+link+HingeJoint",
+      "kinematic": false,
+      "max_rad": 0.6273598775598298,
+      "max_torque_model": 0.00007369056583679999,
+      "max_torque_real_Nm": 1.7990860799999997e-8,
+      "max_velocity_model": 22.61335084333227,
+      "min_rad": -0.5226401224401701,
+      "motor": "lh_thc_yaw",
+      "neutral_rad": 0.05235987755982989,
+      "range_source": "flybody width 1.15 rad centred on neutral",
+      "sensor": "lh_thc_yaw_sensor",
+      "solid": "lh_thc_link",
+      "stiffness_model": 2.45635219456e-6,
+      "stiffness_real_Nm_per_rad": 5.9969536e-10
+    },
+    {
+      "axis": [
+        0.0,
+        1.0,
+        0.0
+      ],
+      "damping_model": 6.51743886585727e-6,
+      "damping_real_Nms_per_rad": 5.62564113527397e-10,
+      "joint": "HingeJoint+link+HingeJoint",
+      "kinematic": false,
+      "max_rad": 1.218879020478639,
+      "max_torque_model": 0.00007369056583679999,
+      "max_torque_real_Nm": 1.7990860799999997e-8,
+      "max_velocity_model": 22.61335084333227,
+      "min_rad": -0.3811209795213609,
+      "motor": "lh_thc_pitch",
+      "neutral_rad": 0.4188790204786391,
+      "range_source": "flybody width 1.60 rad centred on neutral",
+      "sensor": "lh_thc_pitch_sensor",
+      "solid": "lh_thc_link",
+      "stiffness_model": 2.45635219456e-6,
+      "stiffness_real_Nm_per_rad": 5.9969536e-10
+    },
+    {
+      "axis": [
+        0.0,
+        0.0,
+        1.0
+      ],
+      "damping_model": 6.51743886585727e-6,
+      "damping_real_Nms_per_rad": 5.62564113527397e-10,
+      "joint": "HingeJoint",
+      "kinematic": false,
+      "max_rad": 2.813741197672402,
+      "max_torque_model": 0.00007369056583679999,
+      "max_torque_real_Nm": 1.7990860799999997e-8,
+      "max_velocity_model": 22.61335084333227,
+      "min_rad": 1.8637411976724017,
+      "motor": "lh_thc_roll",
+      "neutral_rad": 2.3387411976724017,
+      "range_source": "flybody width 0.95 rad centred on neutral",
+      "sensor": "lh_thc_roll_sensor",
+      "solid": "lh_coxa",
+      "stiffness_model": 2.45635219456e-6,
+      "stiffness_real_Nm_per_rad": 5.9969536e-10
+    },
+    {
+      "axis": [
+        0.0,
+        1.0,
+        0.0
+      ],
+      "damping_model": 6.51743886585727e-6,
+      "damping_real_Nms_per_rad": 5.62564113527397e-10,
+      "joint": "HingeJoint+link+HingeJoint",
+      "kinematic": false,
+      "max_rad": -1.217,
+      "max_torque_model": 0.00007369056583679999,
+      "max_torque_real_Nm": 1.7990860799999997e-8,
+      "max_velocity_model": 22.61335084333227,
+      "min_rad": -3.121592653589793,
+      "motor": "lh_ctr_pitch",
+      "neutral_rad": -1.9373154697137058,
+      "range_source": "musculoskeletal LF Trochanter_pitch (Ozdil et al.)",
+      "sensor": "lh_ctr_pitch_sensor",
+      "solid": "lh_femur",
+      "stiffness_model": 2.45635219456e-6,
+      "stiffness_real_Nm_per_rad": 5.9969536e-10
+    },
+    {
+      "axis": [
+        0.0,
+        0.0,
+        1.0
+      ],
+      "damping_model": 6.51743886585727e-6,
+      "damping_real_Nms_per_rad": 5.62564113527397e-10,
+      "joint": "HingeJoint+link+HingeJoint",
+      "kinematic": false,
+      "max_rad": 1.384,
+      "max_torque_model": 0.00007369056583679999,
+      "max_torque_real_Nm": 1.7990860799999997e-8,
+      "max_velocity_model": 22.61335084333227,
+      "min_rad": -0.2745,
+      "motor": "lh_ctr_roll",
+      "neutral_rad": 0.06981317007977318,
+      "range_source": "musculoskeletal LF Trochanter_roll (Ozdil et al.)",
+      "sensor": "lh_ctr_roll_sensor",
+      "solid": "lh_femur",
+      "stiffness_model": 2.45635219456e-6,
+      "stiffness_real_Nm_per_rad": 5.9969536e-10
+    },
+    {
+      "axis": [
+        0.0,
+        1.0,
+        0.0
+      ],
+      "damping_model": 2.606975546342908e-6,
+      "damping_real_Nms_per_rad": 2.2502564541095882e-10,
+      "joint": "HingeJoint",
+      "kinematic": false,
+      "max_rad": 2.502,
+      "max_torque_model": 0.0000491270438912,
+      "max_torque_real_Nm": 1.19939072e-8,
+      "max_velocity_model": 22.61335084333227,
+      "min_rad": 0.4789,
+      "motor": "lh_fti",
+      "neutral_rad": 1.7627825445142729,
+      "range_source": "musculoskeletal LF Tibia_pitch (Ozdil et al.)",
+      "sensor": "lh_fti_sensor",
+      "solid": "lh_tibia",
+      "stiffness_model": 2.45635219456e-6,
+      "stiffness_real_Nm_per_rad": 5.9969536e-10
+    },
+    {
+      "axis": [
+        0.0,
+        1.0,
+        0.0
+      ],
+      "damping_model": 6.51743886585727e-6,
+      "damping_real_Nms_per_rad": 5.62564113527397e-10,
+      "joint": "HingeJoint",
+      "kinematic": false,
+      "max_rad": 0.9127335374002835,
+      "max_torque_model": 0.0000122817609728,
+      "max_torque_real_Nm": 2.9984768e-9,
+      "max_velocity_model": 22.61335084333227,
+      "min_rad": -1.0872664625997164,
+      "motor": "lh_tita",
+      "neutral_rad": -0.08726646259971647,
+      "range_source": "flybody width 2.00 rad centred on neutral",
+      "sensor": "lh_tita_sensor",
+      "solid": "lh_tarsus1",
+      "stiffness_model": 2.45635219456e-6,
+      "stiffness_real_Nm_per_rad": 5.9969536e-10
+    },
+    {
+      "axis": [
+        0.0,
+        1.0,
+        0.0
+      ],
+      "damping_model": 1.303487773171454e-6,
+      "damping_real_Nms_per_rad": 1.1251282270547941e-10,
+      "joint": "HingeJoint",
+      "kinematic": false,
+      "max_rad": 0.36,
+      "max_torque_model": 0.0,
+      "max_torque_real_Nm": 0.0,
+      "max_velocity_model": 0.0,
+      "min_rad": -0.36,
+      "motor": null,
+      "neutral_rad": -0.08726646259971647,
+      "range_source": "flybody tarsus2",
+      "sensor": "lh_tata_sensor",
+      "solid": "lh_tarsus_distal",
+      "stiffness_model": 0.000024563521945600003,
+      "stiffness_real_Nm_per_rad": 5.996953600000001e-9
+    },
+    {
+      "axis": [
+        -0.9955109136752072,
+        0.0,
+        0.0946468211487011
+      ],
+      "damping_model": 6.51743886585727e-6,
+      "damping_real_Nms_per_rad": 5.62564113527397e-10,
+      "joint": "HingeJoint+link+HingeJoint",
+      "kinematic": false,
+      "max_rad": 0.2745,
+      "max_torque_model": 0.00007369056583679999,
+      "max_torque_real_Nm": 1.7990860799999997e-8,
+      "max_velocity_model": 22.61335084333227,
+      "min_rad": -0.597,
+      "motor": "rf_thc_yaw",
+      "neutral_rad": -0.29670597283903605,
+      "range_source": "musculoskeletal LF Coxa_yaw (Ozdil et al.)",
+      "sensor": "rf_thc_yaw_sensor",
+      "solid": "rf_thc_link",
+      "stiffness_model": 2.45635219456e-6,
+      "stiffness_real_Nm_per_rad": 5.9969536e-10
+    },
+    {
+      "axis": [
+        0.0,
+        1.0,
+        0.0
+      ],
+      "damping_model": 6.51743886585727e-6,
+      "damping_real_Nms_per_rad": 5.62564113527397e-10,
+      "joint": "HingeJoint+link+HingeJoint",
+      "kinematic": false,
+      "max_rad": 0.7375,
+      "max_torque_model": 0.00007369056583679999,
+      "max_torque_real_Nm": 1.7990860799999997e-8,
+      "max_velocity_model": 22.61335084333227,
+      "min_rad": -0.5783,
+      "motor": "rf_thc_pitch",
+      "neutral_rad": 0.33161255787892263,
+      "range_source": "musculoskeletal LF Coxa_pitch (Ozdil et al.)",
+      "sensor": "rf_thc_pitch_sensor",
+      "solid": "rf_thc_link",
+      "stiffness_model": 2.45635219456e-6,
+      "stiffness_real_Nm_per_rad": 5.9969536e-10
+    },
+    {
+      "axis": [
+        0.0,
+        0.0,
+        -1.0
+      ],
+      "damping_model": 6.51743886585727e-6,
+      "damping_real_Nms_per_rad": 5.62564113527397e-10,
+      "joint": "HingeJoint",
+      "kinematic": false,
+      "max_rad": 0.6259586531581288,
+      "max_torque_model": 0.00007369056583679999,
+      "max_torque_real_Nm": 1.7990860799999997e-8,
+      "max_velocity_model": 22.61335084333227,
+      "min_rad": 0.1436,
+      "motor": "rf_thc_roll",
+      "neutral_rad": 0.5759586531581288,
+      "range_source": "musculoskeletal LF Coxa_roll (Ozdil et al.), widened to hold the neutral angle",
+      "sensor": "rf_thc_roll_sensor",
+      "solid": "rf_coxa",
+      "stiffness_model": 2.45635219456e-6,
+      "stiffness_real_Nm_per_rad": 5.9969536e-10
+    },
+    {
+      "axis": [
+        0.0,
+        1.0,
+        0.0
+      ],
+      "damping_model": 6.51743886585727e-6,
+      "damping_real_Nms_per_rad": 5.62564113527397e-10,
+      "joint": "HingeJoint+link+HingeJoint",
+      "kinematic": false,
+      "max_rad": -1.217,
+      "max_torque_model": 0.00007369056583679999,
+      "max_torque_real_Nm": 1.7990860799999997e-8,
+      "max_velocity_model": 22.61335084333227,
+      "min_rad": -3.121592653589793,
+      "motor": "rf_ctr_pitch",
+      "neutral_rad": -2.426007660272118,
+      "range_source": "musculoskeletal LF Trochanter_pitch (Ozdil et al.)",
+      "sensor": "rf_ctr_pitch_sensor",
+      "solid": "rf_femur",
+      "stiffness_model": 2.45635219456e-6,
+      "stiffness_real_Nm_per_rad": 5.9969536e-10
+    },
+    {
+      "axis": [
+        0.0,
+        0.0,
+        -1.0
+      ],
+      "damping_model": 6.51743886585727e-6,
+      "damping_real_Nms_per_rad": 5.62564113527397e-10,
+      "joint": "HingeJoint+link+HingeJoint",
+      "kinematic": false,
+      "max_rad": 1.384,
+      "max_torque_model": 0.00007369056583679999,
+      "max_torque_real_Nm": 1.7990860799999997e-8,
+      "max_velocity_model": 22.61335084333227,
+      "min_rad": -0.3117993877991494,
+      "motor": "rf_ctr_roll",
+      "neutral_rad": -0.2617993877991494,
+      "range_source": "musculoskeletal LF Trochanter_roll (Ozdil et al.), widened to hold the neutral angle",
+      "sensor": "rf_ctr_roll_sensor",
+      "solid": "rf_femur",
+      "stiffness_model": 2.45635219456e-6,
+      "stiffness_real_Nm_per_rad": 5.9969536e-10
+    },
+    {
+      "axis": [
+        0.0,
+        1.0,
+        0.0
+      ],
+      "damping_model": 2.606975546342908e-6,
+      "damping_real_Nms_per_rad": 2.2502564541095882e-10,
+      "joint": "HingeJoint",
+      "kinematic": false,
+      "max_rad": 2.502,
+      "max_torque_model": 0.0000491270438912,
+      "max_torque_real_Nm": 1.19939072e-8,
+      "max_velocity_model": 22.61335084333227,
+      "min_rad": 0.4789,
+      "motor": "rf_fti",
+      "neutral_rad": 1.361356816555577,
+      "range_source": "musculoskeletal LF Tibia_pitch (Ozdil et al.)",
+      "sensor": "rf_fti_sensor",
+      "solid": "rf_tibia",
+      "stiffness_model": 2.45635219456e-6,
+      "stiffness_real_Nm_per_rad": 5.9969536e-10
+    },
+    {
+      "axis": [
+        0.0,
+        1.0,
+        0.0
+      ],
+      "damping_model": 6.51743886585727e-6,
+      "damping_real_Nms_per_rad": 5.62564113527397e-10,
+      "joint": "HingeJoint",
+      "kinematic": false,
+      "max_rad": 0.775467074800567,
+      "max_torque_model": 0.0000122817609728,
+      "max_torque_real_Nm": 2.9984768e-9,
+      "max_velocity_model": 22.61335084333227,
+      "min_rad": -1.124532925199433,
+      "motor": "rf_tita",
+      "neutral_rad": -0.17453292519943295,
+      "range_source": "flybody width 1.90 rad centred on neutral",
+      "sensor": "rf_tita_sensor",
+      "solid": "rf_tarsus1",
+      "stiffness_model": 2.45635219456e-6,
+      "stiffness_real_Nm_per_rad": 5.9969536e-10
+    },
+    {
+      "axis": [
+        0.0,
+        1.0,
+        0.0
+      ],
+      "damping_model": 1.303487773171454e-6,
+      "damping_real_Nms_per_rad": 1.1251282270547941e-10,
+      "joint": "HingeJoint",
+      "kinematic": false,
+      "max_rad": 0.36,
+      "max_torque_model": 0.0,
+      "max_torque_real_Nm": 0.0,
+      "max_velocity_model": 0.0,
+      "min_rad": -0.36,
+      "motor": null,
+      "neutral_rad": -0.08726646259971647,
+      "range_source": "flybody tarsus2",
+      "sensor": "rf_tata_sensor",
+      "solid": "rf_tarsus_distal",
+      "stiffness_model": 0.000024563521945600003,
+      "stiffness_real_Nm_per_rad": 5.996953600000001e-9
+    },
+    {
+      "axis": [
+        -0.9955109136752072,
+        0.0,
+        0.0946468211487011
+      ],
+      "damping_model": 6.51743886585727e-6,
+      "damping_real_Nms_per_rad": 5.62564113527397e-10,
+      "joint": "HingeJoint+link+HingeJoint",
+      "kinematic": false,
+      "max_rad": 0.22546707480056707,
+      "max_torque_model": 0.00007369056583679999,
+      "max_torque_real_Nm": 1.7990860799999997e-8,
+      "max_velocity_model": 22.61335084333227,
+      "min_rad": -0.574532925199433,
+      "motor": "rm_thc_yaw",
+      "neutral_rad": -0.17453292519943295,
+      "range_source": "flybody width 0.80 rad centred on neutral",
+      "sensor": "rm_thc_yaw_sensor",
+      "solid": "rm_thc_link",
+      "stiffness_model": 2.45635219456e-6,
+      "stiffness_real_Nm_per_rad": 5.9969536e-10
+    },
+    {
+      "axis": [
+        0.0,
+        1.0,
+        0.0
+      ],
+      "damping_model": 6.51743886585727e-6,
+      "damping_real_Nms_per_rad": 5.62564113527397e-10,
+      "joint": "HingeJoint+link+HingeJoint",
+      "kinematic": false,
+      "max_rad": 0.6896263401595464,
+      "max_torque_model": 0.00007369056583679999,
+      "max_torque_real_Nm": 1.7990860799999997e-8,
+      "max_velocity_model": 22.61335084333227,
+      "min_rad": -0.4103736598404537,
+      "motor": "rm_thc_pitch",
+      "neutral_rad": 0.13962634015954636,
+      "range_source": "flybody width 1.10 rad centred on neutral",
+      "sensor": "rm_thc_pitch_sensor",
+      "solid": "rm_thc_link",
+      "stiffness_model": 2.45635219456e-6,
+      "stiffness_real_Nm_per_rad": 5.9969536e-10
+    },
+    {
+      "axis": [
+        0.0,
+        0.0,
+        -1.0
+      ],
+      "damping_model": 6.51743886585727e-6,
+      "damping_real_Nms_per_rad": 5.62564113527397e-10,
+      "joint": "HingeJoint",
+      "kinematic": false,
+      "max_rad": 2.2934364492350667,
+      "max_torque_model": 0.00007369056583679999,
+      "max_torque_real_Nm": 1.7990860799999997e-8,
+      "max_velocity_model": 22.61335084333227,
+      "min_rad": 0.7434364492350666,
+      "motor": "rm_thc_roll",
+      "neutral_rad": 1.5184364492350666,
+      "range_source": "flybody width 1.55 rad centred on neutral",
+      "sensor": "rm_thc_roll_sensor",
+      "solid": "rm_coxa",
+      "stiffness_model": 2.45635219456e-6,
+      "stiffness_real_Nm_per_rad": 5.9969536e-10
+    },
+    {
+      "axis": [
+        0.0,
+        1.0,
+        0.0
+      ],
+      "damping_model": 6.51743886585727e-6,
+      "damping_real_Nms_per_rad": 5.62564113527397e-10,
+      "joint": "HingeJoint+link+HingeJoint",
+      "kinematic": false,
+      "max_rad": -1.217,
+      "max_torque_model": 0.00007369056583679999,
+      "max_torque_real_Nm": 1.7990860799999997e-8,
+      "max_velocity_model": 22.61335084333227,
+      "min_rad": -3.121592653589793,
+      "motor": "rm_ctr_pitch",
+      "neutral_rad": -2.426007660272118,
+      "range_source": "musculoskeletal LF Trochanter_pitch (Ozdil et al.)",
+      "sensor": "rm_ctr_pitch_sensor",
+      "solid": "rm_femur",
+      "stiffness_model": 2.45635219456e-6,
+      "stiffness_real_Nm_per_rad": 5.9969536e-10
+    },
+    {
+      "axis": [
+        0.0,
+        0.0,
+        -1.0
+      ],
+      "damping_model": 6.51743886585727e-6,
+      "damping_real_Nms_per_rad": 5.62564113527397e-10,
+      "joint": "HingeJoint+link+HingeJoint",
+      "kinematic": false,
+      "max_rad": 1.384,
+      "max_torque_model": 0.00007369056583679999,
+      "max_torque_real_Nm": 1.7990860799999997e-8,
+      "max_velocity_model": 22.61335084333227,
+      "min_rad": -0.2745,
+      "motor": "rm_ctr_roll",
+      "neutral_rad": 0.2617993877991494,
+      "range_source": "musculoskeletal LF Trochanter_roll (Ozdil et al.)",
+      "sensor": "rm_ctr_roll_sensor",
+      "solid": "rm_femur",
+      "stiffness_model": 2.45635219456e-6,
+      "stiffness_real_Nm_per_rad": 5.9969536e-10
+    },
+    {
+      "axis": [
+        0.0,
+        1.0,
+        0.0
+      ],
+      "damping_model": 2.606975546342908e-6,
+      "damping_real_Nms_per_rad": 2.2502564541095882e-10,
+      "joint": "HingeJoint",
+      "kinematic": false,
+      "max_rad": 2.502,
+      "max_torque_model": 0.0000491270438912,
+      "max_torque_real_Nm": 1.19939072e-8,
+      "max_velocity_model": 22.61335084333227,
+      "min_rad": 0.4789,
+      "motor": "rm_fti",
+      "neutral_rad": 1.7333925716052214,
+      "range_source": "musculoskeletal LF Tibia_pitch (Ozdil et al.)",
+      "sensor": "rm_fti_sensor",
+      "solid": "rm_tibia",
+      "stiffness_model": 2.45635219456e-6,
+      "stiffness_real_Nm_per_rad": 5.9969536e-10
+    },
+    {
+      "axis": [
+        0.0,
+        1.0,
+        0.0
+      ],
+      "damping_model": 6.51743886585727e-6,
+      "damping_real_Nms_per_rad": 5.62564113527397e-10,
+      "joint": "HingeJoint",
+      "kinematic": false,
+      "max_rad": 1.050934149601134,
+      "max_torque_model": 0.0000122817609728,
+      "max_torque_real_Nm": 2.9984768e-9,
+      "max_velocity_model": 22.61335084333227,
+      "min_rad": -1.7490658503988659,
+      "motor": "rm_tita",
+      "neutral_rad": -0.3490658503988659,
+      "range_source": "flybody width 2.80 rad centred on neutral",
+      "sensor": "rm_tita_sensor",
+      "solid": "rm_tarsus1",
+      "stiffness_model": 2.45635219456e-6,
+      "stiffness_real_Nm_per_rad": 5.9969536e-10
+    },
+    {
+      "axis": [
+        0.0,
+        1.0,
+        0.0
+      ],
+      "damping_model": 1.303487773171454e-6,
+      "damping_real_Nms_per_rad": 1.1251282270547941e-10,
+      "joint": "HingeJoint",
+      "kinematic": false,
+      "max_rad": 0.36,
+      "max_torque_model": 0.0,
+      "max_torque_real_Nm": 0.0,
+      "max_velocity_model": 0.0,
+      "min_rad": -0.36,
+      "motor": null,
+      "neutral_rad": -0.08726646259971647,
+      "range_source": "flybody tarsus2",
+      "sensor": "rm_tata_sensor",
+      "solid": "rm_tarsus_distal",
+      "stiffness_model": 0.000024563521945600003,
+      "stiffness_real_Nm_per_rad": 5.996953600000001e-9
+    },
+    {
+      "axis": [
+        -0.9955109136752072,
+        0.0,
+        0.0946468211487011
+      ],
+      "damping_model": 6.51743886585727e-6,
+      "damping_real_Nms_per_rad": 5.62564113527397e-10,
+      "joint": "HingeJoint+link+HingeJoint",
+      "kinematic": false,
+      "max_rad": 0.6273598775598298,
+      "max_torque_model": 0.00007369056583679999,
+      "max_torque_real_Nm": 1.7990860799999997e-8,
+      "max_velocity_model": 22.61335084333227,
+      "min_rad": -0.5226401224401701,
+      "motor": "rh_thc_yaw",
+      "neutral_rad": 0.05235987755982989,
+      "range_source": "flybody width 1.15 rad centred on neutral",
+      "sensor": "rh_thc_yaw_sensor",
+      "solid": "rh_thc_link",
+      "stiffness_model": 2.45635219456e-6,
+      "stiffness_real_Nm_per_rad": 5.9969536e-10
+    },
+    {
+      "axis": [
+        0.0,
+        1.0,
+        0.0
+      ],
+      "damping_model": 6.51743886585727e-6,
+      "damping_real_Nms_per_rad": 5.62564113527397e-10,
+      "joint": "HingeJoint+link+HingeJoint",
+      "kinematic": false,
+      "max_rad": 1.218879020478639,
+      "max_torque_model": 0.00007369056583679999,
+      "max_torque_real_Nm": 1.7990860799999997e-8,
+      "max_velocity_model": 22.61335084333227,
+      "min_rad": -0.3811209795213609,
+      "motor": "rh_thc_pitch",
+      "neutral_rad": 0.4188790204786391,
+      "range_source": "flybody width 1.60 rad centred on neutral",
+      "sensor": "rh_thc_pitch_sensor",
+      "solid": "rh_thc_link",
+      "stiffness_model": 2.45635219456e-6,
+      "stiffness_real_Nm_per_rad": 5.9969536e-10
+    },
+    {
+      "axis": [
+        0.0,
+        0.0,
+        -1.0
+      ],
+      "damping_model": 6.51743886585727e-6,
+      "damping_real_Nms_per_rad": 5.62564113527397e-10,
+      "joint": "HingeJoint",
+      "kinematic": false,
+      "max_rad": 2.813741197672402,
+      "max_torque_model": 0.00007369056583679999,
+      "max_torque_real_Nm": 1.7990860799999997e-8,
+      "max_velocity_model": 22.61335084333227,
+      "min_rad": 1.8637411976724017,
+      "motor": "rh_thc_roll",
+      "neutral_rad": 2.3387411976724017,
+      "range_source": "flybody width 0.95 rad centred on neutral",
+      "sensor": "rh_thc_roll_sensor",
+      "solid": "rh_coxa",
+      "stiffness_model": 2.45635219456e-6,
+      "stiffness_real_Nm_per_rad": 5.9969536e-10
+    },
+    {
+      "axis": [
+        0.0,
+        1.0,
+        0.0
+      ],
+      "damping_model": 6.51743886585727e-6,
+      "damping_real_Nms_per_rad": 5.62564113527397e-10,
+      "joint": "HingeJoint+link+HingeJoint",
+      "kinematic": false,
+      "max_rad": -1.217,
+      "max_torque_model": 0.00007369056583679999,
+      "max_torque_real_Nm": 1.7990860799999997e-8,
+      "max_velocity_model": 22.61335084333227,
+      "min_rad": -3.121592653589793,
+      "motor": "rh_ctr_pitch",
+      "neutral_rad": -1.9373154697137058,
+      "range_source": "musculoskeletal LF Trochanter_pitch (Ozdil et al.)",
+      "sensor": "rh_ctr_pitch_sensor",
+      "solid": "rh_femur",
+      "stiffness_model": 2.45635219456e-6,
+      "stiffness_real_Nm_per_rad": 5.9969536e-10
+    },
+    {
+      "axis": [
+        0.0,
+        0.0,
+        -1.0
+      ],
+      "damping_model": 6.51743886585727e-6,
+      "damping_real_Nms_per_rad": 5.62564113527397e-10,
+      "joint": "HingeJoint+link+HingeJoint",
+      "kinematic": false,
+      "max_rad": 1.384,
+      "max_torque_model": 0.00007369056583679999,
+      "max_torque_real_Nm": 1.7990860799999997e-8,
+      "max_velocity_model": 22.61335084333227,
+      "min_rad": -0.2745,
+      "motor": "rh_ctr_roll",
+      "neutral_rad": 0.06981317007977318,
+      "range_source": "musculoskeletal LF Trochanter_roll (Ozdil et al.)",
+      "sensor": "rh_ctr_roll_sensor",
+      "solid": "rh_femur",
+      "stiffness_model": 2.45635219456e-6,
+      "stiffness_real_Nm_per_rad": 5.9969536e-10
+    },
+    {
+      "axis": [
+        0.0,
+        1.0,
+        0.0
+      ],
+      "damping_model": 2.606975546342908e-6,
+      "damping_real_Nms_per_rad": 2.2502564541095882e-10,
+      "joint": "HingeJoint",
+      "kinematic": false,
+      "max_rad": 2.502,
+      "max_torque_model": 0.0000491270438912,
+      "max_torque_real_Nm": 1.19939072e-8,
+      "max_velocity_model": 22.61335084333227,
+      "min_rad": 0.4789,
+      "motor": "rh_fti",
+      "neutral_rad": 1.7627825445142729,
+      "range_source": "musculoskeletal LF Tibia_pitch (Ozdil et al.)",
+      "sensor": "rh_fti_sensor",
+      "solid": "rh_tibia",
+      "stiffness_model": 2.45635219456e-6,
+      "stiffness_real_Nm_per_rad": 5.9969536e-10
+    },
+    {
+      "axis": [
+        0.0,
+        1.0,
+        0.0
+      ],
+      "damping_model": 6.51743886585727e-6,
+      "damping_real_Nms_per_rad": 5.62564113527397e-10,
+      "joint": "HingeJoint",
+      "kinematic": false,
+      "max_rad": 0.9127335374002835,
+      "max_torque_model": 0.0000122817609728,
+      "max_torque_real_Nm": 2.9984768e-9,
+      "max_velocity_model": 22.61335084333227,
+      "min_rad": -1.0872664625997164,
+      "motor": "rh_tita",
+      "neutral_rad": -0.08726646259971647,
+      "range_source": "flybody width 2.00 rad centred on neutral",
+      "sensor": "rh_tita_sensor",
+      "solid": "rh_tarsus1",
+      "stiffness_model": 2.45635219456e-6,
+      "stiffness_real_Nm_per_rad": 5.9969536e-10
+    },
+    {
+      "axis": [
+        0.0,
+        1.0,
+        0.0
+      ],
+      "damping_model": 1.303487773171454e-6,
+      "damping_real_Nms_per_rad": 1.1251282270547941e-10,
+      "joint": "HingeJoint",
+      "kinematic": false,
+      "max_rad": 0.36,
+      "max_torque_model": 0.0,
+      "max_torque_real_Nm": 0.0,
+      "max_velocity_model": 0.0,
+      "min_rad": -0.36,
+      "motor": null,
+      "neutral_rad": -0.08726646259971647,
+      "range_source": "flybody tarsus2",
+      "sensor": "rh_tata_sensor",
+      "solid": "rh_tarsus_distal",
+      "stiffness_model": 0.000024563521945600003,
+      "stiffness_real_Nm_per_rad": 5.996953600000001e-9
+    }
+  ],
+  "flygym_commit": "a63dc91a7ce432452e6521c2f3dcc1a7c2c7c6bc",
+  "generator": "tools/drosophila-body",
+  "gustatory_sites": [
+    {
+      "confidence": "medium (count definitions disagree: per wing or per wing face)",
+      "def": "GUST_LW_MARGIN_TASTE",
+      "end_real_mm": [
+        0.17979962938141014,
+        1.9202995233445388,
+        -0.03141268780518732
+      ],
+      "grn_classes": "sweet and bitter responses; IR52a (fru+), Ir25a, Ir76b, ppk23/25/29 transcripts",
+      "grns_per_sensillum": "4",
+      "name": "lw_margin_taste",
+      "organ": "wing: anterior margin chemosensory bristles",
+      "pos_real_mm": [
+        0.12714029068504243,
+        0.21011076982164154,
+        0.04525187506753355
+      ],
+      "sensilla": 40,
+      "solid": "lw_blade",
+      "source": "Vosshall & Stocker 2007 Annu Rev Neurosci doi:10.1146/annurev.neuro.30.051606.094306; He et al. 2019 PLoS Biol doi:10.1371/journal.pbio.2006619"
+    },
+    {
+      "confidence": "medium (count definitions disagree: per wing or per wing face)",
+      "def": "GUST_RW_MARGIN_TASTE",
+      "end_real_mm": [
+        0.17979962938141014,
+        -1.9202995233445388,
+        -0.03141268780518732
+      ],
+      "grn_classes": "sweet and bitter responses; IR52a (fru+), Ir25a, Ir76b, ppk23/25/29 transcripts",
+      "grns_per_sensillum": "4",
+      "name": "rw_margin_taste",
+      "organ": "wing: anterior margin chemosensory bristles",
+      "pos_real_mm": [
+        0.12714029068504243,
+        -0.21011076982164154,
+        0.04525187506753355
+      ],
+      "sensilla": 40,
+      "solid": "rw_blade",
+      "source": "Vosshall & Stocker 2007 Annu Rev Neurosci doi:10.1146/annurev.neuro.30.051606.094306; He et al. 2019 PLoS Biol doi:10.1371/journal.pbio.2006619"
+    },
+    {
+      "confidence": "medium (sensillum count disagrees: 3 vs 2)",
+      "def": "GUST_PHARYNX_L_VCSO",
+      "end_real_mm": null,
+      "grn_classes": "sugar Gr43a; water ppk28; Ir76b",
+      "grns_per_sensillum": "8 GRNs in total",
+      "name": "pharynx_l_VCSO",
+      "organ": "pharynx: ventral cibarial sense organ (VCSO)",
+      "pos_real_mm": [
+        -0.1056,
+        0.0176,
+        -0.0528
+      ],
+      "sensilla": 3,
+      "solid": "rostrum",
+      "source": "Chen & Dahanukar 2017 Cell Rep doi:10.1016/j.celrep.2017.11.041"
+    },
+    {
+      "confidence": "high",
+      "def": "GUST_PHARYNX_L_DCSO",
+      "end_real_mm": null,
+      "grn_classes": "no Gr-GAL4 expression; Ir76b in 2 of 3",
+      "grns_per_sensillum": "3",
+      "name": "pharynx_l_DCSO",
+      "organ": "pharynx: dorsal cibarial sense organ (DCSO)",
+      "pos_real_mm": [
+        -0.08800000000000001,
+        0.0176,
+        0.0264
+      ],
+      "sensilla": 2,
+      "solid": "rostrum",
+      "source": "Chen & Dahanukar 2017 Cell Rep doi:10.1016/j.celrep.2017.11.041"
+    },
+    {
+      "confidence": "medium (sensillum count disagrees: 3 vs 2)",
+      "def": "GUST_PHARYNX_R_VCSO",
+      "end_real_mm": null,
+      "grn_classes": "sugar Gr43a; water ppk28; Ir76b",
+      "grns_per_sensillum": "8 GRNs in total",
+      "name": "pharynx_r_VCSO",
+      "organ": "pharynx: ventral cibarial sense organ (VCSO)",
+      "pos_real_mm": [
+        -0.1056,
+        -0.0176,
+        -0.0528
+      ],
+      "sensilla": 3,
+      "solid": "rostrum",
+      "source": "Chen & Dahanukar 2017 Cell Rep doi:10.1016/j.celrep.2017.11.041"
+    },
+    {
+      "confidence": "high",
+      "def": "GUST_PHARYNX_R_DCSO",
+      "end_real_mm": null,
+      "grn_classes": "no Gr-GAL4 expression; Ir76b in 2 of 3",
+      "grns_per_sensillum": "3",
+      "name": "pharynx_r_DCSO",
+      "organ": "pharynx: dorsal cibarial sense organ (DCSO)",
+      "pos_real_mm": [
+        -0.08800000000000001,
+        -0.0176,
+        0.0264
+      ],
+      "sensilla": 2,
+      "solid": "rostrum",
+      "source": "Chen & Dahanukar 2017 Cell Rep doi:10.1016/j.celrep.2017.11.041"
+    },
+    {
+      "confidence": "high",
+      "def": "GUST_PHARYNX_L_LSO",
+      "end_real_mm": null,
+      "grn_classes": "sugar Gr43a, Gr61a/Gr64d/Gr64e; water ppk28; bitter Gr66a; Ir76b",
+      "grns_per_sensillum": "#7: 8; #8, #9: 1 each; #1-6 mechanosensory only",
+      "name": "pharynx_l_LSO",
+      "organ": "pharynx: labral sense organ (LSO)",
+      "pos_real_mm": [
+        0.041221966280950186,
+        0.0176,
+        0.010979035136544527
+      ],
+      "sensilla": 9,
+      "solid": "haustellum",
+      "source": "Chen & Dahanukar 2017 Cell Rep doi:10.1016/j.celrep.2017.11.041"
+    },
+    {
+      "confidence": "high",
+      "def": "GUST_PHARYNX_R_LSO",
+      "end_real_mm": null,
+      "grn_classes": "sugar Gr43a, Gr61a/Gr64d/Gr64e; water ppk28; bitter Gr66a; Ir76b",
+      "grns_per_sensillum": "#7: 8; #8, #9: 1 each; #1-6 mechanosensory only",
+      "name": "pharynx_r_LSO",
+      "organ": "pharynx: labral sense organ (LSO)",
+      "pos_real_mm": [
+        0.041221966280950186,
+        -0.0176,
+        0.010979035136544527
+      ],
+      "sensilla": 9,
+      "solid": "haustellum",
+      "source": "Chen & Dahanukar 2017 Cell Rep doi:10.1016/j.celrep.2017.11.041"
+    },
+    {
+      "confidence": "high",
+      "def": "GUST_LABELLUM_L_LTYPE",
+      "end_real_mm": null,
+      "grn_classes": "sugar Gr64f; water ppk28; high salt Ppk23-glut/IR7c; Ir94e",
+      "grns_per_sensillum": "4",
+      "name": "labellum_l_Ltype",
+      "organ": "labellum: L-type taste bristles (L1-L9)",
+      "pos_real_mm": [
+        0.12933205542313483,
+        0.1176694657969538,
+        -0.07191825056675676
+      ],
+      "sensilla": 9,
+      "solid": "labellum_l",
+      "source": "Weiss et al. 2011 Neuron doi:10.1016/j.neuron.2011.01.001; Jaeger et al. 2018 eLife doi:10.7554/eLife.37167"
+    },
+    {
+      "confidence": "high (count); medium (subclass split)",
+      "def": "GUST_LABELLUM_L_ITYPE",
+      "end_real_mm": null,
+      "grn_classes": "sugar Gr64f; bitter Gr66a",
+      "grns_per_sensillum": "2",
+      "name": "labellum_l_Itype",
+      "organ": "labellum: I-type taste bristles (I0-I10)",
+      "pos_real_mm": [
+        0.12240006201746668,
+        0.08834239549479139,
+        -0.14576306846219847
+      ],
+      "sensilla": 11,
+      "solid": "labellum_l",
+      "source": "Weiss et al. 2011 Neuron doi:10.1016/j.neuron.2011.01.001; Jaeger et al. 2018 eLife doi:10.7554/eLife.37167"
+    },
+    {
+      "confidence": "high (count); medium (subclass split)",
+      "def": "GUST_LABELLUM_L_STYPE",
+      "end_real_mm": null,
+      "grn_classes": "water ppk28; sugar Gr64f; bitter Gr66a; Ppk23",
+      "grns_per_sensillum": "4",
+      "name": "labellum_l_Stype",
+      "organ": "labellum: S-type taste bristles (S0-S10)",
+      "pos_real_mm": [
+        0.17425713514155056,
+        0.05439629347366391,
+        -0.13972380917110738
+      ],
+      "sensilla": 11,
+      "solid": "labellum_l",
+      "source": "Weiss et al. 2011 Neuron doi:10.1016/j.neuron.2011.01.001; Jaeger et al. 2018 eLife doi:10.7554/eLife.37167"
+    },
+    {
+      "confidence": "medium",
+      "def": "GUST_LABELLUM_L_PEGS",
+      "end_real_mm": null,
+      "grn_classes": "carbonation (E409); yeast / amino acid Ir76b; fatty acid Ir56d",
+      "grns_per_sensillum": "1",
+      "name": "labellum_l_pegs",
+      "organ": "labellum: taste pegs (oral surface, between pseudotracheae)",
+      "pos_real_mm": [
+        0.09961332491546009,
+        -0.023763162779771467,
+        -0.123660411426919
+      ],
+      "sensilla": 30,
+      "solid": "labellum_l",
+      "source": "Vosshall & Stocker 2007 Annu Rev Neurosci doi:10.1146/annurev.neuro.30.051606.094306; Shanbhag et al. 2001 Cell Tissue Res doi:10.1007/s004410100388"
+    },
+    {
+      "confidence": "high",
+      "def": "GUST_LABELLUM_R_LTYPE",
+      "end_real_mm": null,
+      "grn_classes": "sugar Gr64f; water ppk28; high salt Ppk23-glut/IR7c; Ir94e",
+      "grns_per_sensillum": "4",
+      "name": "labellum_r_Ltype",
+      "organ": "labellum: L-type taste bristles (L1-L9)",
+      "pos_real_mm": [
+        0.1254956249052868,
+        -0.11999904644408942,
+        -0.07424118430135596
+      ],
+      "sensilla": 9,
+      "solid": "labellum_r",
+      "source": "Weiss et al. 2011 Neuron doi:10.1016/j.neuron.2011.01.001; Jaeger et al. 2018 eLife doi:10.7554/eLife.37167"
+    },
+    {
+      "confidence": "high (count); medium (subclass split)",
+      "def": "GUST_LABELLUM_R_ITYPE",
+      "end_real_mm": null,
+      "grn_classes": "sugar Gr64f; bitter Gr66a",
+      "grns_per_sensillum": "2",
+      "name": "labellum_r_Itype",
+      "organ": "labellum: I-type taste bristles (I0-I10)",
+      "pos_real_mm": [
+        0.12157679859449104,
+        -0.09275643559697266,
+        -0.1438174084913735
+      ],
+      "sensilla": 11,
+      "solid": "labellum_r",
+      "source": "Weiss et al. 2011 Neuron doi:10.1016/j.neuron.2011.01.001; Jaeger et al. 2018 eLife doi:10.7554/eLife.37167"
+    },
+    {
+      "confidence": "high (count); medium (subclass split)",
+      "def": "GUST_LABELLUM_R_STYPE",
+      "end_real_mm": null,
+      "grn_classes": "water ppk28; sugar Gr64f; bitter Gr66a; Ppk23",
+      "grns_per_sensillum": "4",
+      "name": "labellum_r_Stype",
+      "organ": "labellum: S-type taste bristles (S0-S10)",
+      "pos_real_mm": [
+        0.17314718370226495,
+        -0.06065258017649283,
+        -0.1386513590779858
+      ],
+      "sensilla": 11,
+      "solid": "labellum_r",
+      "source": "Weiss et al. 2011 Neuron doi:10.1016/j.neuron.2011.01.001; Jaeger et al. 2018 eLife doi:10.7554/eLife.37167"
+    },
+    {
+      "confidence": "medium",
+      "def": "GUST_LABELLUM_R_PEGS",
+      "end_real_mm": null,
+      "grn_classes": "carbonation (E409); yeast / amino acid Ir76b; fatty acid Ir56d",
+      "grns_per_sensillum": "1",
+      "name": "labellum_r_pegs",
+      "organ": "labellum: taste pegs (oral surface, between pseudotracheae)",
+      "pos_real_mm": [
+        0.09414917779640024,
+        0.023847573498689503,
+        -0.12316909542019573
+      ],
+      "sensilla": 30,
+      "solid": "labellum_r",
+      "source": "Vosshall & Stocker 2007 Annu Rev Neurosci doi:10.1146/annurev.neuro.30.051606.094306; Shanbhag et al. 2001 Cell Tissue Res doi:10.1007/s004410100388"
+    },
+    {
+      "confidence": "low (10-12 presumptive)",
+      "def": "GUST_LF_TIBIA_TASTE",
+      "end_real_mm": null,
+      "grn_classes": "unverified",
+      "grns_per_sensillum": "unverified",
+      "name": "lf_tibia_taste",
+      "organ": "leg: tibia, presumptive taste sensilla",
+      "pos_real_mm": [
+        -0.021101338061271235,
+        0.0035929591831518337,
+        -0.36918744910508394
+      ],
+      "sensilla": 11,
+      "solid": "lf_tibia",
+      "source": "Ling et al. 2014 J Neurosci doi:10.1523/JNEUROSCI.0649-14.2014"
+    },
+    {
+      "confidence": "medium (male foreleg count read from a figure)",
+      "def": "GUST_LF_TARSOMERE1_TASTE",
+      "end_real_mm": null,
+      "grn_classes": "sugar Gr5a/Gr64f; bitter Gr33a/Gr66a; pheromone ppk23/ppk25/ppk29; Ir52a/b; amino acid Ir76b",
+      "grns_per_sensillum": "2-4",
+      "name": "lf_tarsomere1_taste",
+      "organ": "leg: tarsomere 1 taste bristles",
+      "pos_real_mm": [
+        -0.01397841566358693,
+        -0.007471727658412419,
+        -0.14500432065688074
+      ],
+      "sensilla": 11,
+      "solid": "lf_tarsus1",
+      "source": "Ling et al. 2014 J Neurosci doi:10.1523/JNEUROSCI.0649-14.2014"
+    },
+    {
+      "confidence": "unverified (male tarsomere 2: female count kept)",
+      "def": "GUST_LF_TARSOMERE2_TASTE",
+      "end_real_mm": null,
+      "grn_classes": "sugar Gr5a/Gr64f; bitter Gr33a/Gr66a; pheromone ppk23/ppk25/ppk29; Ir52a/b; amino acid Ir76b",
+      "grns_per_sensillum": "2-4",
+      "name": "lf_tarsomere2_taste",
+      "organ": "leg: tarsomere taste bristles",
+      "pos_real_mm": [
+        -0.010866744560189545,
+        -0.00762385519919917,
+        -0.09945238474756479
+      ],
+      "sensilla": 4,
+      "solid": "lf_tarsus_distal",
+      "source": "Ling et al. 2014 J Neurosci doi:10.1523/JNEUROSCI.0649-14.2014"
+    },
+    {
+      "confidence": "high (total); medium (per-tarsomere split)",
+      "def": "GUST_LF_TARSOMERE3_TASTE",
+      "end_real_mm": null,
+      "grn_classes": "sugar Gr5a/Gr64f; bitter Gr33a/Gr66a; pheromone ppk23/ppk25/ppk29; Ir52a/b; amino acid Ir76b",
+      "grns_per_sensillum": "2-4",
+      "name": "lf_tarsomere3_taste",
+      "organ": "leg: tarsomere taste bristles",
+      "pos_real_mm": [
+        -0.0025884487398815364,
+        -0.009763918188923373,
+        -0.20141988962300558
+      ],
+      "sensilla": 6,
+      "solid": "lf_tarsus_distal",
+      "source": "Ling et al. 2014 J Neurosci doi:10.1523/JNEUROSCI.0649-14.2014"
+    },
+    {
+      "confidence": "high (total); medium (per-tarsomere split)",
+      "def": "GUST_LF_TARSOMERE4_TASTE",
+      "end_real_mm": null,
+      "grn_classes": "sugar Gr5a/Gr64f; bitter Gr33a/Gr66a; pheromone ppk23/ppk25/ppk29; Ir52a/b; amino acid Ir76b",
+      "grns_per_sensillum": "2-4",
+      "name": "lf_tarsomere4_taste",
+      "organ": "leg: tarsomere taste bristles",
+      "pos_real_mm": [
+        0.004100063903056798,
+        -0.007140869603012689,
+        -0.27642630883700636
+      ],
+      "sensilla": 9,
+      "solid": "lf_tarsus_distal",
+      "source": "Ling et al. 2014 J Neurosci doi:10.1523/JNEUROSCI.0649-14.2014"
+    },
+    {
+      "confidence": "high (total); medium (per-tarsomere split)",
+      "def": "GUST_LF_TARSOMERE5_TASTE",
+      "end_real_mm": null,
+      "grn_classes": "sugar Gr5a/Gr64f; bitter Gr33a/Gr66a; pheromone ppk23/ppk25/ppk29; Ir52a/b; amino acid Ir76b",
+      "grns_per_sensillum": "2-4",
+      "name": "lf_tarsomere5_taste",
+      "organ": "leg: tarsomere taste bristles",
+      "pos_real_mm": [
+        0.024739571716279385,
+        -0.010839381658254118,
+        -0.35498119603066547
+      ],
+      "sensilla": 8,
+      "solid": "lf_tarsus_distal",
+      "source": "Ling et al. 2014 J Neurosci doi:10.1523/JNEUROSCI.0649-14.2014"
+    },
+    {
+      "confidence": "low (10-12 presumptive)",
+      "def": "GUST_LM_TIBIA_TASTE",
+      "end_real_mm": null,
+      "grn_classes": "unverified",
+      "grns_per_sensillum": "unverified",
+      "name": "lm_tibia_taste",
+      "organ": "leg: tibia, presumptive taste sensilla",
+      "pos_real_mm": [
+        -0.021103567851241678,
+        0.028387416095938534,
+        -0.48816599417477846
+      ],
+      "sensilla": 11,
+      "solid": "lm_tibia",
+      "source": "Ling et al. 2014 J Neurosci doi:10.1523/JNEUROSCI.0649-14.2014"
+    },
+    {
+      "confidence": "high (total); medium (per-tarsomere split)",
+      "def": "GUST_LM_TARSOMERE1_TASTE",
+      "end_real_mm": null,
+      "grn_classes": "sugar Gr5a/Gr64f; bitter Gr33a/Gr66a; pheromone ppk23/ppk25/ppk29; Ir52a/b; amino acid Ir76b",
+      "grns_per_sensillum": "2-4",
+      "name": "lm_tarsomere1_taste",
+      "organ": "leg: tarsomere 1 taste bristles",
+      "pos_real_mm": [
+        -0.02808946941513568,
+        0.008728424800210632,
+        -0.17929783090949059
+      ],
+      "sensilla": 6,
+      "solid": "lm_tarsus1",
+      "source": "Ling et al. 2014 J Neurosci doi:10.1523/JNEUROSCI.0649-14.2014"
+    },
+    {
+      "confidence": "high (total); medium (per-tarsomere split)",
+      "def": "GUST_LM_TARSOMERE2_TASTE",
+      "end_real_mm": null,
+      "grn_classes": "sugar Gr5a/Gr64f; bitter Gr33a/Gr66a; pheromone ppk23/ppk25/ppk29; Ir52a/b; amino acid Ir76b",
+      "grns_per_sensillum": "2-4",
+      "name": "lm_tarsomere2_taste",
+      "organ": "leg: tarsomere taste bristles",
+      "pos_real_mm": [
+        -0.029757771699223667,
+        0.019499021873343736,
+        -0.08063583227340132
+      ],
+      "sensilla": 4,
+      "solid": "lm_tarsus_distal",
+      "source": "Ling et al. 2014 J Neurosci doi:10.1523/JNEUROSCI.0649-14.2014"
+    },
+    {
+      "confidence": "high (total); medium (per-tarsomere split)",
+      "def": "GUST_LM_TARSOMERE3_TASTE",
+      "end_real_mm": null,
+      "grn_classes": "sugar Gr5a/Gr64f; bitter Gr33a/Gr66a; pheromone ppk23/ppk25/ppk29; Ir52a/b; amino acid Ir76b",
+      "grns_per_sensillum": "2-4",
+      "name": "lm_tarsomere3_taste",
+      "organ": "leg: tarsomere taste bristles",
+      "pos_real_mm": [
+        -0.017520533052806597,
+        0.017694568518378435,
+        -0.19356405962933018
+      ],
+      "sensilla": 1,
+      "solid": "lm_tarsus_distal",
+      "source": "Ling et al. 2014 J Neurosci doi:10.1523/JNEUROSCI.0649-14.2014"
+    },
+    {
+      "confidence": "high (total); medium (per-tarsomere split)",
+      "def": "GUST_LM_TARSOMERE4_TASTE",
+      "end_real_mm": null,
+      "grn_classes": "sugar Gr5a/Gr64f; bitter Gr33a/Gr66a; pheromone ppk23/ppk25/ppk29; Ir52a/b; amino acid Ir76b",
+      "grns_per_sensillum": "2-4",
+      "name": "lm_tarsomere4_taste",
+      "organ": "leg: tarsomere taste bristles",
+      "pos_real_mm": [
+        -0.010675627309220769,
+        0.015176360320801585,
+        -0.25967950527659045
+      ],
+      "sensilla": 4,
+      "solid": "lm_tarsus_distal",
+      "source": "Ling et al. 2014 J Neurosci doi:10.1523/JNEUROSCI.0649-14.2014"
+    },
+    {
+      "confidence": "high (total); medium (per-tarsomere split)",
+      "def": "GUST_LM_TARSOMERE5_TASTE",
+      "end_real_mm": null,
+      "grn_classes": "sugar Gr5a/Gr64f; bitter Gr33a/Gr66a; pheromone ppk23/ppk25/ppk29; Ir52a/b; amino acid Ir76b",
+      "grns_per_sensillum": "2-4",
+      "name": "lm_tarsomere5_taste",
+      "organ": "leg: tarsomere taste bristles",
+      "pos_real_mm": [
+        0.00839858614322933,
+        0.005706907199927188,
+        -0.32471550604760735
+      ],
+      "sensilla": 6,
+      "solid": "lm_tarsus_distal",
+      "source": "Ling et al. 2014 J Neurosci doi:10.1523/JNEUROSCI.0649-14.2014"
+    },
+    {
+      "confidence": "low (10-12 presumptive)",
+      "def": "GUST_LH_TIBIA_TASTE",
+      "end_real_mm": null,
+      "grn_classes": "unverified",
+      "grns_per_sensillum": "unverified",
+      "name": "lh_tibia_taste",
+      "organ": "leg: tibia, presumptive taste sensilla",
+      "pos_real_mm": [
+        -0.033841379918158054,
+        -0.02393014437984675,
+        -0.4930898314341903
+      ],
+      "sensilla": 11,
+      "solid": "lh_tibia",
+      "source": "Ling et al. 2014 J Neurosci doi:10.1523/JNEUROSCI.0649-14.2014"
+    },
+    {
+      "confidence": "high (total); medium (per-tarsomere split)",
+      "def": "GUST_LH_TARSOMERE1_TASTE",
+      "end_real_mm": null,
+      "grn_classes": "sugar Gr5a/Gr64f; bitter Gr33a/Gr66a; pheromone ppk23/ppk25/ppk29; Ir52a/b; amino acid Ir76b",
+      "grns_per_sensillum": "2-4",
+      "name": "lh_tarsomere1_taste",
+      "organ": "leg: tarsomere 1 taste bristles",
+      "pos_real_mm": [
+        -0.03543981758411974,
+        -0.002293635916430503,
+        -0.20942315459251404
+      ],
+      "sensilla": 6,
+      "solid": "lh_tarsus1",
+      "source": "Ling et al. 2014 J Neurosci doi:10.1523/JNEUROSCI.0649-14.2014"
+    },
+    {
+      "confidence": "high (total); medium (per-tarsomere split)",
+      "def": "GUST_LH_TARSOMERE2_TASTE",
+      "end_real_mm": null,
+      "grn_classes": "sugar Gr5a/Gr64f; bitter Gr33a/Gr66a; pheromone ppk23/ppk25/ppk29; Ir52a/b; amino acid Ir76b",
+      "grns_per_sensillum": "2-4",
+      "name": "lh_tarsomere2_taste",
+      "organ": "leg: tarsomere taste bristles",
+      "pos_real_mm": [
+        -0.033070243953261524,
+        -0.00008678485528434976,
+        -0.08965673332568258
+      ],
+      "sensilla": 4,
+      "solid": "lh_tarsus_distal",
+      "source": "Ling et al. 2014 J Neurosci doi:10.1523/JNEUROSCI.0649-14.2014"
+    },
+    {
+      "confidence": "high (total); medium (per-tarsomere split)",
+      "def": "GUST_LH_TARSOMERE3_TASTE",
+      "end_real_mm": null,
+      "grn_classes": "sugar Gr5a/Gr64f; bitter Gr33a/Gr66a; pheromone ppk23/ppk25/ppk29; Ir52a/b; amino acid Ir76b",
+      "grns_per_sensillum": "2-4",
+      "name": "lh_tarsomere3_taste",
+      "organ": "leg: tarsomere taste bristles",
+      "pos_real_mm": [
+        -0.028601842089874895,
+        0.0011289626588468905,
+        -0.2082376607874117
+      ],
+      "sensilla": 2,
+      "solid": "lh_tarsus_distal",
+      "source": "Ling et al. 2014 J Neurosci doi:10.1523/JNEUROSCI.0649-14.2014"
+    },
+    {
+      "confidence": "high (total); medium (per-tarsomere split)",
+      "def": "GUST_LH_TARSOMERE4_TASTE",
+      "end_real_mm": null,
+      "grn_classes": "sugar Gr5a/Gr64f; bitter Gr33a/Gr66a; pheromone ppk23/ppk25/ppk29; Ir52a/b; amino acid Ir76b",
+      "grns_per_sensillum": "2-4",
+      "name": "lh_tarsomere4_taste",
+      "organ": "leg: tarsomere taste bristles",
+      "pos_real_mm": [
+        -0.014454570843454077,
+        8.465058991222471e-6,
+        -0.2812542026330375
+      ],
+      "sensilla": 4,
+      "solid": "lh_tarsus_distal",
+      "source": "Ling et al. 2014 J Neurosci doi:10.1523/JNEUROSCI.0649-14.2014"
+    },
+    {
+      "confidence": "high (total); medium (per-tarsomere split)",
+      "def": "GUST_LH_TARSOMERE5_TASTE",
+      "end_real_mm": null,
+      "grn_classes": "sugar Gr5a/Gr64f; bitter Gr33a/Gr66a; pheromone ppk23/ppk25/ppk29; Ir52a/b; amino acid Ir76b",
+      "grns_per_sensillum": "2-4",
+      "name": "lh_tarsomere5_taste",
+      "organ": "leg: tarsomere taste bristles",
+      "pos_real_mm": [
+        0.003671958123112266,
+        0.004695917881041907,
+        -0.35671006433422153
+      ],
+      "sensilla": 6,
+      "solid": "lh_tarsus_distal",
+      "source": "Ling et al. 2014 J Neurosci doi:10.1523/JNEUROSCI.0649-14.2014"
+    },
+    {
+      "confidence": "low (10-12 presumptive)",
+      "def": "GUST_RF_TIBIA_TASTE",
+      "end_real_mm": null,
+      "grn_classes": "unverified",
+      "grns_per_sensillum": "unverified",
+      "name": "rf_tibia_taste",
+      "organ": "leg: tibia, presumptive taste sensilla",
+      "pos_real_mm": [
+        -0.021101338061271235,
+        -0.0035929591831518337,
+        -0.36918744910508394
+      ],
+      "sensilla": 11,
+      "solid": "rf_tibia",
+      "source": "Ling et al. 2014 J Neurosci doi:10.1523/JNEUROSCI.0649-14.2014"
+    },
+    {
+      "confidence": "medium (male foreleg count read from a figure)",
+      "def": "GUST_RF_TARSOMERE1_TASTE",
+      "end_real_mm": null,
+      "grn_classes": "sugar Gr5a/Gr64f; bitter Gr33a/Gr66a; pheromone ppk23/ppk25/ppk29; Ir52a/b; amino acid Ir76b",
+      "grns_per_sensillum": "2-4",
+      "name": "rf_tarsomere1_taste",
+      "organ": "leg: tarsomere 1 taste bristles",
+      "pos_real_mm": [
+        -0.01397841566358693,
+        0.007471727658412419,
+        -0.14500432065688074
+      ],
+      "sensilla": 11,
+      "solid": "rf_tarsus1",
+      "source": "Ling et al. 2014 J Neurosci doi:10.1523/JNEUROSCI.0649-14.2014"
+    },
+    {
+      "confidence": "unverified (male tarsomere 2: female count kept)",
+      "def": "GUST_RF_TARSOMERE2_TASTE",
+      "end_real_mm": null,
+      "grn_classes": "sugar Gr5a/Gr64f; bitter Gr33a/Gr66a; pheromone ppk23/ppk25/ppk29; Ir52a/b; amino acid Ir76b",
+      "grns_per_sensillum": "2-4",
+      "name": "rf_tarsomere2_taste",
+      "organ": "leg: tarsomere taste bristles",
+      "pos_real_mm": [
+        -0.010866744560189545,
+        0.00762385519919917,
+        -0.09945238474756479
+      ],
+      "sensilla": 4,
+      "solid": "rf_tarsus_distal",
+      "source": "Ling et al. 2014 J Neurosci doi:10.1523/JNEUROSCI.0649-14.2014"
+    },
+    {
+      "confidence": "high (total); medium (per-tarsomere split)",
+      "def": "GUST_RF_TARSOMERE3_TASTE",
+      "end_real_mm": null,
+      "grn_classes": "sugar Gr5a/Gr64f; bitter Gr33a/Gr66a; pheromone ppk23/ppk25/ppk29; Ir52a/b; amino acid Ir76b",
+      "grns_per_sensillum": "2-4",
+      "name": "rf_tarsomere3_taste",
+      "organ": "leg: tarsomere taste bristles",
+      "pos_real_mm": [
+        -0.0025884487398815364,
+        0.009763918188923373,
+        -0.20141988962300558
+      ],
+      "sensilla": 6,
+      "solid": "rf_tarsus_distal",
+      "source": "Ling et al. 2014 J Neurosci doi:10.1523/JNEUROSCI.0649-14.2014"
+    },
+    {
+      "confidence": "high (total); medium (per-tarsomere split)",
+      "def": "GUST_RF_TARSOMERE4_TASTE",
+      "end_real_mm": null,
+      "grn_classes": "sugar Gr5a/Gr64f; bitter Gr33a/Gr66a; pheromone ppk23/ppk25/ppk29; Ir52a/b; amino acid Ir76b",
+      "grns_per_sensillum": "2-4",
+      "name": "rf_tarsomere4_taste",
+      "organ": "leg: tarsomere taste bristles",
+      "pos_real_mm": [
+        0.004100063903056798,
+        0.007140869603012689,
+        -0.27642630883700636
+      ],
+      "sensilla": 9,
+      "solid": "rf_tarsus_distal",
+      "source": "Ling et al. 2014 J Neurosci doi:10.1523/JNEUROSCI.0649-14.2014"
+    },
+    {
+      "confidence": "high (total); medium (per-tarsomere split)",
+      "def": "GUST_RF_TARSOMERE5_TASTE",
+      "end_real_mm": null,
+      "grn_classes": "sugar Gr5a/Gr64f; bitter Gr33a/Gr66a; pheromone ppk23/ppk25/ppk29; Ir52a/b; amino acid Ir76b",
+      "grns_per_sensillum": "2-4",
+      "name": "rf_tarsomere5_taste",
+      "organ": "leg: tarsomere taste bristles",
+      "pos_real_mm": [
+        0.024739571716279385,
+        0.010839381658254118,
+        -0.35498119603066547
+      ],
+      "sensilla": 8,
+      "solid": "rf_tarsus_distal",
+      "source": "Ling et al. 2014 J Neurosci doi:10.1523/JNEUROSCI.0649-14.2014"
+    },
+    {
+      "confidence": "low (10-12 presumptive)",
+      "def": "GUST_RM_TIBIA_TASTE",
+      "end_real_mm": null,
+      "grn_classes": "unverified",
+      "grns_per_sensillum": "unverified",
+      "name": "rm_tibia_taste",
+      "organ": "leg: tibia, presumptive taste sensilla",
+      "pos_real_mm": [
+        -0.021103567851241678,
+        -0.028387416095938534,
+        -0.48816599417477846
+      ],
+      "sensilla": 11,
+      "solid": "rm_tibia",
+      "source": "Ling et al. 2014 J Neurosci doi:10.1523/JNEUROSCI.0649-14.2014"
+    },
+    {
+      "confidence": "high (total); medium (per-tarsomere split)",
+      "def": "GUST_RM_TARSOMERE1_TASTE",
+      "end_real_mm": null,
+      "grn_classes": "sugar Gr5a/Gr64f; bitter Gr33a/Gr66a; pheromone ppk23/ppk25/ppk29; Ir52a/b; amino acid Ir76b",
+      "grns_per_sensillum": "2-4",
+      "name": "rm_tarsomere1_taste",
+      "organ": "leg: tarsomere 1 taste bristles",
+      "pos_real_mm": [
+        -0.02808946941513568,
+        -0.008728424800210632,
+        -0.17929783090949059
+      ],
+      "sensilla": 6,
+      "solid": "rm_tarsus1",
+      "source": "Ling et al. 2014 J Neurosci doi:10.1523/JNEUROSCI.0649-14.2014"
+    },
+    {
+      "confidence": "high (total); medium (per-tarsomere split)",
+      "def": "GUST_RM_TARSOMERE2_TASTE",
+      "end_real_mm": null,
+      "grn_classes": "sugar Gr5a/Gr64f; bitter Gr33a/Gr66a; pheromone ppk23/ppk25/ppk29; Ir52a/b; amino acid Ir76b",
+      "grns_per_sensillum": "2-4",
+      "name": "rm_tarsomere2_taste",
+      "organ": "leg: tarsomere taste bristles",
+      "pos_real_mm": [
+        -0.029757771699223667,
+        -0.019499021873343736,
+        -0.08063583227340132
+      ],
+      "sensilla": 4,
+      "solid": "rm_tarsus_distal",
+      "source": "Ling et al. 2014 J Neurosci doi:10.1523/JNEUROSCI.0649-14.2014"
+    },
+    {
+      "confidence": "high (total); medium (per-tarsomere split)",
+      "def": "GUST_RM_TARSOMERE3_TASTE",
+      "end_real_mm": null,
+      "grn_classes": "sugar Gr5a/Gr64f; bitter Gr33a/Gr66a; pheromone ppk23/ppk25/ppk29; Ir52a/b; amino acid Ir76b",
+      "grns_per_sensillum": "2-4",
+      "name": "rm_tarsomere3_taste",
+      "organ": "leg: tarsomere taste bristles",
+      "pos_real_mm": [
+        -0.017520533052806597,
+        -0.017694568518378435,
+        -0.19356405962933018
+      ],
+      "sensilla": 1,
+      "solid": "rm_tarsus_distal",
+      "source": "Ling et al. 2014 J Neurosci doi:10.1523/JNEUROSCI.0649-14.2014"
+    },
+    {
+      "confidence": "high (total); medium (per-tarsomere split)",
+      "def": "GUST_RM_TARSOMERE4_TASTE",
+      "end_real_mm": null,
+      "grn_classes": "sugar Gr5a/Gr64f; bitter Gr33a/Gr66a; pheromone ppk23/ppk25/ppk29; Ir52a/b; amino acid Ir76b",
+      "grns_per_sensillum": "2-4",
+      "name": "rm_tarsomere4_taste",
+      "organ": "leg: tarsomere taste bristles",
+      "pos_real_mm": [
+        -0.010675627309220769,
+        -0.015176360320801585,
+        -0.25967950527659045
+      ],
+      "sensilla": 4,
+      "solid": "rm_tarsus_distal",
+      "source": "Ling et al. 2014 J Neurosci doi:10.1523/JNEUROSCI.0649-14.2014"
+    },
+    {
+      "confidence": "high (total); medium (per-tarsomere split)",
+      "def": "GUST_RM_TARSOMERE5_TASTE",
+      "end_real_mm": null,
+      "grn_classes": "sugar Gr5a/Gr64f; bitter Gr33a/Gr66a; pheromone ppk23/ppk25/ppk29; Ir52a/b; amino acid Ir76b",
+      "grns_per_sensillum": "2-4",
+      "name": "rm_tarsomere5_taste",
+      "organ": "leg: tarsomere taste bristles",
+      "pos_real_mm": [
+        0.00839858614322933,
+        -0.005706907199927188,
+        -0.32471550604760735
+      ],
+      "sensilla": 6,
+      "solid": "rm_tarsus_distal",
+      "source": "Ling et al. 2014 J Neurosci doi:10.1523/JNEUROSCI.0649-14.2014"
+    },
+    {
+      "confidence": "low (10-12 presumptive)",
+      "def": "GUST_RH_TIBIA_TASTE",
+      "end_real_mm": null,
+      "grn_classes": "unverified",
+      "grns_per_sensillum": "unverified",
+      "name": "rh_tibia_taste",
+      "organ": "leg: tibia, presumptive taste sensilla",
+      "pos_real_mm": [
+        -0.033841379918158054,
+        0.02393014437984675,
+        -0.4930898314341903
+      ],
+      "sensilla": 11,
+      "solid": "rh_tibia",
+      "source": "Ling et al. 2014 J Neurosci doi:10.1523/JNEUROSCI.0649-14.2014"
+    },
+    {
+      "confidence": "high (total); medium (per-tarsomere split)",
+      "def": "GUST_RH_TARSOMERE1_TASTE",
+      "end_real_mm": null,
+      "grn_classes": "sugar Gr5a/Gr64f; bitter Gr33a/Gr66a; pheromone ppk23/ppk25/ppk29; Ir52a/b; amino acid Ir76b",
+      "grns_per_sensillum": "2-4",
+      "name": "rh_tarsomere1_taste",
+      "organ": "leg: tarsomere 1 taste bristles",
+      "pos_real_mm": [
+        -0.03543981758411974,
+        0.002293635916430503,
+        -0.20942315459251404
+      ],
+      "sensilla": 6,
+      "solid": "rh_tarsus1",
+      "source": "Ling et al. 2014 J Neurosci doi:10.1523/JNEUROSCI.0649-14.2014"
+    },
+    {
+      "confidence": "high (total); medium (per-tarsomere split)",
+      "def": "GUST_RH_TARSOMERE2_TASTE",
+      "end_real_mm": null,
+      "grn_classes": "sugar Gr5a/Gr64f; bitter Gr33a/Gr66a; pheromone ppk23/ppk25/ppk29; Ir52a/b; amino acid Ir76b",
+      "grns_per_sensillum": "2-4",
+      "name": "rh_tarsomere2_taste",
+      "organ": "leg: tarsomere taste bristles",
+      "pos_real_mm": [
+        -0.033070243953261524,
+        0.00008678485528434976,
+        -0.08965673332568258
+      ],
+      "sensilla": 4,
+      "solid": "rh_tarsus_distal",
+      "source": "Ling et al. 2014 J Neurosci doi:10.1523/JNEUROSCI.0649-14.2014"
+    },
+    {
+      "confidence": "high (total); medium (per-tarsomere split)",
+      "def": "GUST_RH_TARSOMERE3_TASTE",
+      "end_real_mm": null,
+      "grn_classes": "sugar Gr5a/Gr64f; bitter Gr33a/Gr66a; pheromone ppk23/ppk25/ppk29; Ir52a/b; amino acid Ir76b",
+      "grns_per_sensillum": "2-4",
+      "name": "rh_tarsomere3_taste",
+      "organ": "leg: tarsomere taste bristles",
+      "pos_real_mm": [
+        -0.028601842089874895,
+        -0.0011289626588468905,
+        -0.2082376607874117
+      ],
+      "sensilla": 2,
+      "solid": "rh_tarsus_distal",
+      "source": "Ling et al. 2014 J Neurosci doi:10.1523/JNEUROSCI.0649-14.2014"
+    },
+    {
+      "confidence": "high (total); medium (per-tarsomere split)",
+      "def": "GUST_RH_TARSOMERE4_TASTE",
+      "end_real_mm": null,
+      "grn_classes": "sugar Gr5a/Gr64f; bitter Gr33a/Gr66a; pheromone ppk23/ppk25/ppk29; Ir52a/b; amino acid Ir76b",
+      "grns_per_sensillum": "2-4",
+      "name": "rh_tarsomere4_taste",
+      "organ": "leg: tarsomere taste bristles",
+      "pos_real_mm": [
+        -0.014454570843454077,
+        -8.465058991222471e-6,
+        -0.2812542026330375
+      ],
+      "sensilla": 4,
+      "solid": "rh_tarsus_distal",
+      "source": "Ling et al. 2014 J Neurosci doi:10.1523/JNEUROSCI.0649-14.2014"
+    },
+    {
+      "confidence": "high (total); medium (per-tarsomere split)",
+      "def": "GUST_RH_TARSOMERE5_TASTE",
+      "end_real_mm": null,
+      "grn_classes": "sugar Gr5a/Gr64f; bitter Gr33a/Gr66a; pheromone ppk23/ppk25/ppk29; Ir52a/b; amino acid Ir76b",
+      "grns_per_sensillum": "2-4",
+      "name": "rh_tarsomere5_taste",
+      "organ": "leg: tarsomere taste bristles",
+      "pos_real_mm": [
+        0.003671958123112266,
+        -0.004695917881041907,
+        -0.35671006433422153
+      ],
+      "sensilla": 6,
+      "solid": "rh_tarsus_distal",
+      "source": "Ling et al. 2014 J Neurosci doi:10.1523/JNEUROSCI.0649-14.2014"
+    }
+  ],
+  "gustatory_sites_source": "docs/research/drosophila-taste-feeding-2026-12-14/gustatory_sensilla.csv; positions by rule on the body (D29)",
+  "joint_zero": "neutral: Webots position = anatomical angle - neutral_rad (D17)",
+  "length_ratio_to_female": 0.88,
+  "mass_exponent": 3.0,
+  "muscles": {
+    "female": {
+      "convention": "r = -dL/dq in the body's own joint coordinate (same rig as the PROTO); samples vary one DOF over its body range with the others at neutral",
+      "dof_map": {
+        "joint_LFCoxa_pitch": "lf_thc_pitch",
+        "joint_LFCoxa_roll": "lf_thc_roll",
+        "joint_LFCoxa_yaw": "lf_thc_yaw",
+        "joint_LFTibia_pitch": "lf_fti",
+        "joint_LFTrochanter_pitch": "lf_ctr_pitch",
+        "joint_LFTrochanter_roll": "lf_ctr_roll"
+      },
+      "held_at_zero": [
+        "joint_LFTrochanter_yaw"
+      ],
+      "items": [
+        {
+          "action_at_neutral": {
+            "coxa_tip_delta_mm": [
+              0.0041394093273065535,
+              -0.0022326757796670704,
+              -0.0009435346157617985
+            ],
+            "ctr_interior_delta_rad": 0.0,
+            "fti_interior_delta_rad": 0.0
+          },
+          "dofs": [
+            "lf_thc_yaw",
+            "lf_thc_pitch",
+            "lf_thc_roll"
+          ],
+          "fpmax": 0.358728,
+          "fvmax": 1.4,
+          "length_neutral_mm": 0.16248648502806123,
+          "length_norm_neutral": 0.8249964054885028,
+          "lengthrange_mm": [
+            0.157941,
+            0.213637
+          ],
+          "lmax": 2.0,
+          "lmin": 0.0,
+          "model_dynprm_s": [
+            0.0001,
+            0.0004
+          ],
+          "name": "LFC_tergopleural_promotor_a",
+          "optimal_length_mm": 0.09037934464589686,
+          "peak_force_uN": 14.2319,
+          "r_neutral_mm": {
+            "lf_thc_pitch": -0.034079813686360705,
+            "lf_thc_roll": -0.0005416068551977737,
+            "lf_thc_yaw": -0.01530812149680427
+          },
+          "range": [
+            0.774703,
+            1.39095
+          ],
+          "samples": {
+            "lf_thc_pitch": {
+              "length_mm": [
+                0.18558602152393905,
+                0.1789892852809028,
+                0.17281894315193408,
+                0.16732352468478168,
+                0.16283053346777548,
+                0.15972844007036688,
+                0.15838136400443475,
+                0.15898008060432312,
+                0.16143702660048959,
+                0.1654367685037006,
+                0.17058560473165663,
+                0.17652726432072985,
+                0.18298307105199454
+              ],
+              "q_rad": [
+                -0.5783,
+                -0.46865,
+                -0.359,
+                -0.24935000000000002,
+                -0.1397,
+                -0.03005000000000002,
+                0.0796,
+                0.18925000000000003,
+                0.29890000000000005,
+                0.40854999999999997,
+                0.5182,
+                0.62785,
+                0.7375
+              ],
+              "r_mm": [
+                0.061510882146120764,
+                0.058538979377797944,
+                0.05363179753498092,
+                0.04610427806472916,
+                0.035244126427025346,
+                0.020758800221842844,
+                0.003502227499674326,
+                -0.014280132686061984,
+                -0.030028251059299734,
+                -0.04230983003533639,
+                -0.05105753918682731,
+                -0.05689529694458128,
+                -0.06054798241950098
+              ]
+            },
+            "lf_thc_roll": {
+              "length_mm": [
+                0.16751401411088057,
+                0.16665374832265428,
+                0.16586180955886543,
+                0.16514296942429157,
+                0.16450182262680252,
+                0.16394269540182493,
+                0.1634695484911765,
+                0.16308587882112796,
+                0.16279462492749594,
+                0.16259808171403836,
+                0.16249783014719948,
+                0.16249468688987426,
+                0.16258867766071217
+              ],
+              "q_rad": [
+                0.1436,
+                0.18379655442984408,
+                0.22399310885968815,
+                0.2641896632895322,
+                0.30438621771937624,
+                0.34458277214922034,
+                0.38477932657906444,
+                0.4249758810089085,
+                0.46517243543875253,
+                0.5053689898685966,
+                0.5455655442984406,
+                0.5857620987282848,
+                0.6259586531581288
+              ],
+              "r_mm": [
+                0.022211144826145276,
+                0.020571613133790745,
+                0.018811883617519953,
+                0.01693528354357321,
+                0.014947322966862851,
+                0.012855872878747563,
+                0.010671253375393873,
+                0.008406206397637561,
+                0.0060757343323114546,
+                0.003696796904706367,
+                0.001287873488409197,
+                -0.0011315861095373414,
+                -0.0035417856300568036
+              ]
+            },
+            "lf_thc_yaw": {
+              "length_mm": [
+                0.16059800900954585,
+                0.1605336133816196,
+                0.1608091166670344,
+                0.16141658462701522,
+                0.16233918631504313,
+                0.1635529919666538,
+                0.1650292295454404,
+                0.16673655013342759,
+                0.16864296981749882,
+                0.17071732527624287,
+                0.17293022683762427,
+                0.17525458239643918,
+                0.17766580021681344
+              ],
+              "q_rad": [
+                -0.597,
+                -0.524375,
+                -0.45175,
+                -0.37912500000000005,
+                -0.3065,
+                -0.233875,
+                -0.16125000000000006,
+                -0.08862500000000006,
+                -0.016000000000000014,
+                0.056625000000000036,
+                0.12924999999999998,
+                0.20187499999999992,
+                0.27449999999999986
+              ],
+              "r_mm": [
+                0.003229559449036134,
+                -0.0014605337925188697,
+                -0.006108050344677539,
+                -0.010581790592378848,
+                -0.014770035126898671,
+                -0.018590066713786157,
+                -0.021991242739327618,
+                -0.024952457797211555,
+                -0.027476179649543738,
+                -0.02958136496034047,
+                -0.031296909043521115,
+                -0.03265645283218044,
+                -0.033694723730604004
+              ]
+            }
+          },
+          "tendon": "LFC_tergopleural_promotor_a_tendon",
+          "vmax_L0_per_s": 10.0
+        },
+        {
+          "action_at_neutral": {
+            "coxa_tip_delta_mm": [
+              0.004161341727507539,
+              -0.0015498831723301243,
+              -0.0011419986492731127
+            ],
+            "ctr_interior_delta_rad": -5.551115123125783e-16,
+            "fti_interior_delta_rad": -2.220446049250313e-16
+          },
+          "dofs": [
+            "lf_thc_yaw",
+            "lf_thc_pitch",
+            "lf_thc_roll"
+          ],
+          "fpmax": 4.08279,
+          "fvmax": 1.4,
+          "length_neutral_mm": 0.35044756717593617,
+          "length_norm_neutral": 0.9784238034077182,
+          "lengthrange_mm": [
+            0.339805,
+            0.361902
+          ],
+          "lmax": 2.0,
+          "lmin": 0.0,
+          "model_dynprm_s": [
+            0.0001,
+            0.0004
+          ],
+          "name": "LFC_tergopleural_promotor_b",
+          "optimal_length_mm": 0.3146286593006041,
+          "peak_force_uN": 67.764,
+          "r_neutral_mm": {
+            "lf_thc_pitch": -0.01810453841843973,
+            "lf_thc_roll": -0.003926456845770865,
+            "lf_thc_yaw": -0.005113458340089139
+          },
+          "range": [
+            0.944598,
+            1.01483
+          ],
+          "samples": {
+            "lf_thc_pitch": {
+              "length_mm": [
+                0.3399675123295013,
+                0.34038346315425716,
+                0.34107148764851786,
+                0.34201777674562733,
+                0.34320385994309044,
+                0.34460740117651306,
+                0.3462030745771788,
+                0.34796344750338104,
+                0.34985981198379074,
+                0.3518629240267655,
+                0.35394362881892766,
+                0.3560733656504895,
+                0.3582245580092399
+              ],
+              "q_rad": [
+                -0.5783,
+                -0.46865,
+                -0.359,
+                -0.24935000000000002,
+                -0.1397,
+                -0.03005000000000002,
+                0.0796,
+                0.18925000000000003,
+                0.29890000000000005,
+                0.40854999999999997,
+                0.5182,
+                0.62785,
+                0.7375
+              ],
+              "r_mm": [
+                -0.0025226728456173575,
+                -0.005051212428885954,
+                -0.007477165681057939,
+                -0.00975481175280457,
+                -0.011845087419248833,
+                -0.013716669325369855,
+                -0.015346356113665747,
+                -0.01671884057585782,
+                -0.01782602516431364,
+                -0.018666054621419015,
+                -0.01924222623461702,
+                -0.019561903444320627,
+                -0.01963551862493862
+              ]
+            },
+            "lf_thc_roll": {
+              "length_mm": [
+                0.3498351294403825,
+                0.34979845096593054,
+                0.349781089602565,
+                0.34978308279433423,
+                0.3498044262414277,
+                0.3498450739170171,
+                0.34990493824730934,
+                0.34998389045320266,
+                0.35008176105047367,
+                0.35019834050405396,
+                0.3503333800306304,
+                0.35048659254258807,
+                0.3506576537252142
+              ],
+              "q_rad": [
+                0.1436,
+                0.18379655442984408,
+                0.22399310885968815,
+                0.2641896632895322,
+                0.30438621771937624,
+                0.34458277214922034,
+                0.38477932657906444,
+                0.4249758810089085,
+                0.46517243543875253,
+                0.5053689898685966,
+                0.5455655442984406,
+                0.5857620987282848,
+                0.6259586531581288
+              ],
+              "r_mm": [
+                0.0011521917142598426,
+                0.0006724365897436967,
+                0.00019123156669298422,
+                -0.00029038599025366096,
+                -0.0007713771316142369,
+                -0.0012507053837040871,
+                -0.001727340667723176,
+                -0.0022002634880724514,
+                -0.002668468718214356,
+                -0.003130969347675538,
+                -0.003586800145782831,
+                -0.004035021070047939,
+                -0.004474720413649713
+              ]
+            },
+            "lf_thc_yaw": {
+              "length_mm": [
+                0.3488247554386633,
+                0.3492300183535031,
+                0.34962854041142166,
+                0.3500183072083843,
+                0.35039736987641845,
+                0.35076385289259415,
+                0.35111596123739797,
+                0.35145198692567575,
+                0.35177031493669114,
+                0.3520694285720288,
+                0.35234791427122675,
+                0.35260446591531186,
+                0.3528378886479261
+              ],
+              "q_rad": [
+                -0.597,
+                -0.524375,
+                -0.45175,
+                -0.37912500000000005,
+                -0.3065,
+                -0.233875,
+                -0.16125000000000006,
+                -0.08862500000000006,
+                -0.016000000000000014,
+                0.056625000000000036,
+                0.12924999999999998,
+                0.20187499999999992,
+                0.27449999999999986
+              ],
+              "r_mm": [
+                -0.005617172657568225,
+                -0.005538495945200949,
+                -0.005431669139466243,
+                -0.005297537786219664,
+                -0.005137059527760002,
+                -0.00495129508781833,
+                -0.004741399275975944,
+                -0.004508612666542788,
+                -0.004254253538338304,
+                -0.003979710042067985,
+                -0.003686433119876042,
+                -0.003375929547022593,
+                -0.003049755525896813
+              ]
+            }
+          },
+          "tendon": "LFC_tergopleural_promotor_b_tendon",
+          "vmax_L0_per_s": 10.0
+        },
+        {
+          "action_at_neutral": {
+            "coxa_tip_delta_mm": [
+              -0.004121860477653505,
+              0.004003517837094267,
+              0.0005210015660375156
+            ],
+            "ctr_interior_delta_rad": -2.220446049250313e-16,
+            "fti_interior_delta_rad": 0.0
+          },
+          "dofs": [
+            "lf_thc_yaw",
+            "lf_thc_pitch",
+            "lf_thc_roll"
+          ],
+          "fpmax": 0.353216,
+          "fvmax": 1.4,
+          "length_neutral_mm": 0.2476931419957476,
+          "length_norm_neutral": 1.1127639650293093,
+          "lengthrange_mm": [
+            0.216122,
+            0.299608
+          ],
+          "lmax": 2.0,
+          "lmin": 0.0,
+          "model_dynprm_s": [
+            0.0001,
+            0.0004
+          ],
+          "name": "LFC_pleural_remotor_and_abductor",
+          "optimal_length_mm": 0.08548244244326236,
+          "peak_force_uN": 28.7481,
+          "r_neutral_mm": {
+            "lf_thc_pitch": 0.043900664631335566,
+            "lf_thc_roll": -0.00022454505893554352,
+            "lf_thc_yaw": 0.03923752940337977
+          },
+          "range": [
+            0.743435,
+            1.72008
+          ],
+          "samples": {
+            "lf_thc_pitch": {
+              "length_mm": [
+                0.28557714377273513,
+                0.2816748707202119,
+                0.27749855204011525,
+                0.2730869735579802,
+                0.26848287348306665,
+                0.2637329520472633,
+                0.2588878306633033,
+                0.25400193691430334,
+                0.2491332858827241,
+                0.2443431227248293,
+                0.2396953871159582,
+                0.23525595891498174,
+                0.23109164835025306
+              ],
+              "q_rad": [
+                -0.5783,
+                -0.46865,
+                -0.359,
+                -0.24935000000000002,
+                -0.1397,
+                -0.03005000000000002,
+                0.0796,
+                0.18925000000000003,
+                0.29890000000000005,
+                0.40854999999999997,
+                0.5182,
+                0.62785,
+                0.7375
+              ],
+              "r_mm": [
+                0.034229841194832744,
+                0.03689404927675888,
+                0.039222446693298885,
+                0.04117914139678547,
+                0.04272798267979105,
+                0.04383293044363245,
+                0.044458614864573136,
+                0.044571138482774046,
+                0.044139173516199996,
+                0.04313540214739841,
+                0.04153832766501386,
+                0.0393344481874891,
+                0.03652072534110484
+              ]
+            },
+            "lf_thc_roll": {
+              "length_mm": [
+                0.2506135423733142,
+                0.2500967704041219,
+                0.24962787489873411,
+                0.2492078856155438,
+                0.24883773028229386,
+                0.248518230792698,
+                0.24825009978657916,
+                0.24803393764606108,
+                0.2478702299369895,
+                0.2477593453208816,
+                0.24770153395833297,
+                0.24769692642008356,
+                0.2477455331168618
+              ],
+              "q_rad": [
+                0.1436,
+                0.18379655442984408,
+                0.22399310885968815,
+                0.2641896632895322,
+                0.30438621771937624,
+                0.34458277214922034,
+                0.38477932657906444,
+                0.4249758810089085,
+                0.46517243543875253,
+                0.5053689898685966,
+                0.5455655442984406,
+                0.5857620987282848,
+                0.6259586531581288
+              ],
+              "r_mm": [
+                0.013442501922700243,
+                0.012265072749095827,
+                0.011060790086614423,
+                0.009832141985299803,
+                0.008581715556232883,
+                0.007312187920438528,
+                0.0060263161988372,
+                0.004726926848552804,
+                0.00341690421096219,
+                0.0020991785504298477,
+                0.0007767135670744273,
+                -0.0005475063347137876,
+                -0.0018704891274756716
+              ]
+            },
+            "lf_thc_yaw": {
+              "length_mm": [
+                0.2602961462348376,
+                0.2571291142754828,
+                0.25402447833881375,
+                0.2510012207144526,
+                0.24807854107819988,
+                0.24527571207852616,
+                0.24261191259592843,
+                0.24010603887910284,
+                0.2377764948696212,
+                0.23564096434788676,
+                0.23371616901106204,
+                0.23201761813451066,
+                0.23055935694213092
+              ],
+              "q_rad": [
+                -0.597,
+                -0.524375,
+                -0.45175,
+                -0.37912500000000005,
+                -0.3065,
+                -0.233875,
+                -0.16125000000000006,
+                -0.08862500000000006,
+                -0.016000000000000014,
+                0.056625000000000036,
+                0.12924999999999998,
+                0.20187499999999992,
+                0.27449999999999986
+              ],
+              "r_mm": [
+                0.04395156120717835,
+                0.04322166001491378,
+                0.042232468916436616,
+                0.0409801010819999,
+                0.03946250663466877,
+                0.037679777271926174,
+                0.03563445459264791,
+                0.03333182841819271,
+                0.030780208447322984,
+                0.02799114996038243,
+                0.024979611921993602,
+                0.021764027123560844,
+                0.01836626482426551
+              ]
+            }
+          },
+          "tendon": "LFC_pleural_remotor_and_abductor_tendon",
+          "vmax_L0_per_s": 10.0
+        },
+        {
+          "action_at_neutral": {
+            "coxa_tip_delta_mm": [
+              0.0021409413265112698,
+              -0.003377165470721491,
+              0.00012765862555452756
+            ],
+            "ctr_interior_delta_rad": -7.771561172376096e-16,
+            "fti_interior_delta_rad": -6.661338147750939e-16
+          },
+          "dofs": [
+            "lf_thc_yaw",
+            "lf_thc_pitch",
+            "lf_thc_roll"
+          ],
+          "fpmax": 0.283134,
+          "fvmax": 1.4,
+          "length_neutral_mm": 0.11006830789074523,
+          "length_norm_neutral": 1.1706576105149535,
+          "lengthrange_mm": [
+            0.0912448,
+            0.135751
+          ],
+          "lmax": 2.0,
+          "lmin": 0.0,
+          "model_dynprm_s": [
+            0.0001,
+            0.0004
+          ],
+          "name": "LFC_pleural_promotor",
+          "optimal_length_mm": 0.06044943667615161,
+          "peak_force_uN": 30.6427,
+          "r_neutral_mm": {
+            "lf_thc_pitch": -0.015082367756102942,
+            "lf_thc_roll": -0.030688512293874922,
+            "lf_thc_yaw": -0.024957298273148295
+          },
+          "range": [
+            0.859265,
+            1.59552
+          ],
+          "samples": {
+            "lf_thc_pitch": {
+              "length_mm": [
+                0.10337708505905678,
+                0.1032962361765753,
+                0.10347878902742146,
+                0.10392117416382378,
+                0.10461482861736576,
+                0.10554656855493982,
+                0.10669913674339851,
+                0.10805187211856855,
+                0.10958144349684222,
+                0.11126259270911289,
+                0.11306884197438254,
+                0.11497313318417136,
+                0.11694838011126084
+              ],
+              "q_rad": [
+                -0.5783,
+                -0.46865,
+                -0.359,
+                -0.24935000000000002,
+                -0.1397,
+                -0.03005000000000002,
+                0.0796,
+                0.18925000000000003,
+                0.29890000000000005,
+                0.40854999999999997,
+                0.5182,
+                0.62785,
+                0.7375
+              ],
+              "r_mm": [
+                0.0019375435346413725,
+                -0.00046528948818846944,
+                -0.002858997751042924,
+                -0.005196969477677671,
+                -0.007435062884808551,
+                -0.00953340377196632,
+                -0.011457754497956605,
+                -0.013180364287490585,
+                -0.014680294119218116,
+                -0.015943278720148557,
+                -0.016961232238849044,
+                -0.017731521274877426,
+                -0.018256121619986132
+              ]
+            },
+            "lf_thc_roll": {
+              "length_mm": [
+                0.09930863804846315,
+                0.10004924967146711,
+                0.10085160295148878,
+                0.10171295664696615,
+                0.10263045199080312,
+                0.10360113564370935,
+                0.10462198159743134,
+                0.10568991176833133,
+                0.10680181508940695,
+                0.10795456497258164,
+                0.1091450350708497,
+                0.11037011332025005,
+                0.11162671428398446
+              ],
+              "q_rad": [
+                0.1436,
+                0.18379655442984408,
+                0.22399310885968815,
+                0.2641896632895322,
+                0.30438621771937624,
+                0.34458277214922034,
+                0.38477932657906444,
+                0.4249758810089085,
+                0.46517243543875253,
+                0.5053689898685966,
+                0.5455655442984406,
+                0.5857620987282848,
+                0.6259586531581288
+              ],
+              "r_mm": [
+                -0.017634873403921114,
+                -0.019203843880377658,
+                -0.02070627561495675,
+                -0.022138952553846233,
+                -0.023499240182911493,
+                -0.024785063159477035,
+                -0.02599487566798397,
+                -0.027127626239104027,
+                -0.028182718460334485,
+                -0.02915996940994203,
+                -0.030059566868967377,
+                -0.030882026661599445,
+                -0.03162815096768856
+              ]
+            },
+            "lf_thc_yaw": {
+              "length_mm": [
+                0.10287397591128913,
+                0.10454047830964663,
+                0.10626192956380213,
+                0.10802684835850289,
+                0.10982406189061371,
+                0.11164276662671968,
+                0.11347257279159381,
+                0.11530353515432143,
+                0.11712617257177176,
+                0.11893147853974396,
+                0.12071092473816934,
+                0.12245645927341134,
+                0.1241605010420718
+              ],
+              "q_rad": [
+                -0.597,
+                -0.524375,
+                -0.45175,
+                -0.37912500000000005,
+                -0.3065,
+                -0.233875,
+                -0.16125000000000006,
+                -0.08862500000000006,
+                -0.016000000000000014,
+                0.056625000000000036,
+                0.12924999999999998,
+                0.20187499999999992,
+                0.27449999999999986
+              ],
+              "r_mm": [
+                -0.022514822207303494,
+                -0.02335163438102472,
+                -0.024028574023560175,
+                -0.024549387406952446,
+                -0.024918781135752074,
+                -0.025142180470894,
+                -0.02522552309536241,
+                -0.025175087774165213,
+                -0.024997355549394303,
+                -0.024698900311787005,
+                -0.024286304664555832,
+                -0.023766097336647137,
+                -0.023144708378997066
+              ]
+            }
+          },
+          "tendon": "LFC_pleural_promotor_tendon",
+          "vmax_L0_per_s": 10.0
+        },
+        {
+          "action_at_neutral": {
+            "coxa_tip_delta_mm": [
+              0.0005890399374618993,
+              -0.004023022441392396,
+              0.0009012712370464193
+            ],
+            "ctr_interior_delta_rad": -6.661338147750939e-16,
+            "fti_interior_delta_rad": -6.661338147750939e-16
+          },
+          "dofs": [
+            "lf_thc_yaw",
+            "lf_thc_pitch",
+            "lf_thc_roll"
+          ],
+          "fpmax": 3.11328,
+          "fvmax": 1.4,
+          "length_neutral_mm": 0.15135010935838852,
+          "length_norm_neutral": 0.6949664563974085,
+          "lengthrange_mm": [
+            0.126048,
+            0.202925
+          ],
+          "lmax": 2.0,
+          "lmin": 0.0,
+          "model_dynprm_s": [
+            0.0001,
+            0.0004
+          ],
+          "name": "LFC_sternal_anterior_rotator",
+          "optimal_length_mm": 0.04964405733311636,
+          "peak_force_uN": 10.5807,
+          "r_neutral_mm": {
+            "lf_thc_pitch": -0.010748469504717749,
+            "lf_thc_roll": -0.017420930661926626,
+            "lf_thc_yaw": -0.07860084473981788
+          },
+          "range": [
+            0.185296,
+            1.73386
+          ],
+          "samples": {
+            "lf_thc_pitch": {
+              "length_mm": [
+                0.16086328041544573,
+                0.15787599076838918,
+                0.15530836018545205,
+                0.1532130165636548,
+                0.15163514838993758,
+                0.15061020398467265,
+                0.15016189678032332,
+                0.150300774722094,
+                0.15102355863394928,
+                0.15231334959200063,
+                0.1541406735962476,
+                0.15646520873976957,
+                0.15923795765966317
+              ],
+              "q_rad": [
+                -0.5783,
+                -0.46865,
+                -0.359,
+                -0.24935000000000002,
+                -0.1397,
+                -0.03005000000000002,
+                0.0796,
+                0.18925000000000003,
+                0.29890000000000005,
+                0.40854999999999997,
+                0.5182,
+                0.62785,
+                0.7375
+              ],
+              "r_mm": [
+                0.028984867762871232,
+                0.025414796395173408,
+                0.021338054898012434,
+                0.016811665655425134,
+                0.01191422955709731,
+                0.006744340609599052,
+                0.0014165817865952055,
+                -0.003944678629574927,
+                -0.00921294598804634,
+                -0.014267584864946501,
+                -0.019000913398237174,
+                -0.02332342986521851,
+                -0.027166669397393758
+              ]
+            },
+            "lf_thc_roll": {
+              "length_mm": [
+                0.14858328745101698,
+                0.14842410896133643,
+                0.14835120208525507,
+                0.14836481180780556,
+                0.14846489236486396,
+                0.14865110767753248,
+                0.14892283453230531,
+                0.14927916843260872,
+                0.14971893198630085,
+                0.15024068563842755,
+                0.15084274051113092,
+                0.15152317307473612,
+                0.1522798413467577
+              ],
+              "q_rad": [
+                0.1436,
+                0.18379655442984408,
+                0.22399310885968815,
+                0.2641896632895322,
+                0.30438621771937624,
+                0.34458277214922034,
+                0.38477932657906444,
+                0.4249758810089085,
+                0.46517243543875253,
+                0.5053689898685966,
+                0.5455655442984406,
+                0.5857620987282848,
+                0.6259586531581288
+              ],
+              "r_mm": [
+                0.005029294769531845,
+                0.002888498132347372,
+                0.0007380038052895442,
+                -0.0014149725419132506,
+                -0.003563191651456687,
+                -0.00569945943079686,
+                -0.007816694561069149,
+                -0.009907993517299651,
+                -0.011966691500220337,
+                -0.01398641801542144,
+                -0.015961145985454728,
+                -0.017885233606629303,
+                -0.019753458449511818
+              ]
+            },
+            "lf_thc_yaw": {
+              "length_mm": [
+                0.13076456693550073,
+                0.13507845920430556,
+                0.13986611178379374,
+                0.14505671092339337,
+                0.15058271362114414,
+                0.15638103782292798,
+                0.16239363226051537,
+                0.16856760448044833,
+                0.174855062177368,
+                0.18121278794011483,
+                0.18760183285386417,
+                0.19398708547090932,
+                0.2003368508445576
+              ],
+              "q_rad": [
+                -0.597,
+                -0.524375,
+                -0.45175,
+                -0.37912500000000005,
+                -0.3065,
+                -0.233875,
+                -0.16125000000000006,
+                -0.08862500000000006,
+                -0.016000000000000014,
+                0.056625000000000036,
+                0.12924999999999998,
+                0.20187499999999992,
+                0.27449999999999986
+              ],
+              "r_mm": [
+                -0.05580662976595318,
+                -0.06282633786963698,
+                -0.06885655553789949,
+                -0.07393066241700996,
+                -0.07810352221915284,
+                -0.08144169542090296,
+                -0.0840161551204921,
+                -0.08589734587921559,
+                -0.08715214667304182,
+                -0.08784223960028868,
+                -0.08802343997582616,
+                -0.08774563800828526,
+                -0.08705309941792193
+              ]
+            }
+          },
+          "tendon": "LFC_sternal_anterior_rotator_tendon",
+          "vmax_L0_per_s": 10.0
+        },
+        {
+          "action_at_neutral": {
+            "coxa_tip_delta_mm": [
+              -0.003821121933030025,
+              -0.002059238288302151,
+              0.0020584677941797302
+            ],
+            "ctr_interior_delta_rad": 3.3306690738754696e-16,
+            "fti_interior_delta_rad": 0.0
+          },
+          "dofs": [
+            "lf_thc_yaw",
+            "lf_thc_pitch",
+            "lf_thc_roll"
+          ],
+          "fpmax": 0.0752654,
+          "fvmax": 1.4,
+          "length_neutral_mm": 0.08909470276857503,
+          "length_norm_neutral": 0.7958857923902098,
+          "lengthrange_mm": [
+            0.0715242,
+            0.147229
+          ],
+          "lmax": 2.0,
+          "lmin": 0.0,
+          "model_dynprm_s": [
+            0.0001,
+            0.0004
+          ],
+          "name": "LFC_sternal_posterior_rotator",
+          "optimal_length_mm": 0.09494038698609093,
+          "peak_force_uN": 157.429,
+          "r_neutral_mm": {
+            "lf_thc_pitch": 0.03638188037016765,
+            "lf_thc_roll": 0.04039802820113292,
+            "lf_thc_yaw": -0.02425141844147882
+          },
+          "range": [
+            0.610817,
+            1.40821
+          ],
+          "samples": {
+            "lf_thc_pitch": {
+              "length_mm": [
+                0.12623425320723222,
+                0.12186991099003606,
+                0.11737106322727206,
+                0.11277893486465901,
+                0.10814034609873555,
+                0.10350852041360785,
+                0.0989439280179948,
+                0.09451505345504806,
+                0.09029888301188459,
+                0.08638077819445672,
+                0.08285325400061565,
+                0.07981307652927315,
+                0.07735615809570487
+              ],
+              "q_rad": [
+                -0.5783,
+                -0.46865,
+                -0.359,
+                -0.24935000000000002,
+                -0.1397,
+                -0.03005000000000002,
+                0.0796,
+                0.18925000000000003,
+                0.29890000000000005,
+                0.40854999999999997,
+                0.5182,
+                0.62785,
+                0.7375
+              ],
+              "r_mm": [
+                0.039075230147400664,
+                0.04047457628220119,
+                0.041521198919369784,
+                0.04216751006425046,
+                0.04235890361803385,
+                0.042033127992113783,
+                0.04112035681333448,
+                0.03954464208658082,
+                0.037227770701558915,
+                0.034096839181263494,
+                0.030096832592807484,
+                0.025208631702910985,
+                0.019470594037757083
+              ]
+            },
+            "lf_thc_roll": {
+              "length_mm": [
+                0.1059612885658495,
+                0.10447394851148452,
+                0.10296510215998647,
+                0.10143628229443413,
+                0.09988909886846954,
+                0.09832524399059106,
+                0.09674649734837294,
+                0.09515473209749423,
+                0.09355192123725713,
+                0.09194014448920286,
+                0.09032159568792443,
+                0.08869859068252366,
+                0.08707357573251816
+              ],
+              "q_rad": [
+                0.1436,
+                0.18379655442984408,
+                0.22399310885968815,
+                0.2641896632895322,
+                0.30438621771937624,
+                0.34458277214922034,
+                0.38477932657906444,
+                0.4249758810089085,
+                0.46517243543875253,
+                0.5053689898685966,
+                0.5455655442984406,
+                0.5857620987282848,
+                0.6259586531581288
+              ],
+              "r_mm": [
+                0.03672191222006682,
+                0.037275395684682744,
+                0.037791668112963084,
+                0.03826886822433373,
+                0.038705015943663046,
+                0.03909800184304091,
+                0.03944557588828057,
+                0.03974533556508342,
+                0.03999471352711392,
+                0.04019096495472274,
+                0.04033115475199356,
+                0.04041214510808189,
+                0.04043058331529292
+              ]
+            },
+            "lf_thc_yaw": {
+              "length_mm": [
+                0.08084267717572925,
+                0.08301182930520638,
+                0.0850722745153092,
+                0.08702124364716844,
+                0.08885612184506274,
+                0.09057445088025,
+                0.09217393148360833,
+                0.09365242563858522,
+                0.09500795879685227,
+                0.09623872198721485,
+                0.09734307379450466,
+                0.09831954218990982,
+                0.09916682619790587
+              ],
+              "q_rad": [
+                -0.597,
+                -0.524375,
+                -0.45175,
+                -0.37912500000000005,
+                -0.3065,
+                -0.233875,
+                -0.16125000000000006,
+                -0.08862500000000006,
+                -0.016000000000000014,
+                0.056625000000000036,
+                0.12924999999999998,
+                0.20187499999999992,
+                0.27449999999999986
+              ],
+              "r_mm": [
+                -0.030603021190789278,
+                -0.029125961312909118,
+                -0.02760971999707373,
+                -0.026056406211144575,
+                -0.024468160437357552,
+                -0.022847155505684166,
+                -0.02119559607480226,
+                -0.01951571796457441,
+                -0.017809786859862564,
+                -0.016080096532089527,
+                -0.014328967125332158,
+                -0.012558742851220826,
+                -0.010771789657471052
+              ]
+            }
+          },
+          "tendon": "LFC_sternal_posterior_rotator_tendon",
+          "vmax_L0_per_s": 10.0
+        },
+        {
+          "action_at_neutral": {
+            "coxa_tip_delta_mm": [
+              -0.003314738110797577,
+              -0.0035360476918308847,
+              0.002277196791660163
+            ],
+            "ctr_interior_delta_rad": -5.551115123125783e-16,
+            "fti_interior_delta_rad": -2.220446049250313e-16
+          },
+          "dofs": [
+            "lf_thc_yaw",
+            "lf_thc_pitch",
+            "lf_thc_roll"
+          ],
+          "fpmax": 0.446817,
+          "fvmax": 1.4,
+          "length_neutral_mm": 0.16398772554251873,
+          "length_norm_neutral": 0.7548108527697087,
+          "lengthrange_mm": [
+            0.0972302,
+            0.259683
+          ],
+          "lmax": 2.0,
+          "lmin": 0.0,
+          "model_dynprm_s": [
+            0.0001,
+            0.0004
+          ],
+          "name": "LFC_sternal_adductor",
+          "optimal_length_mm": 0.13076176976505144,
+          "peak_force_uN": 12.9,
+          "r_neutral_mm": {
+            "lf_thc_pitch": 0.07579980724897739,
+            "lf_thc_roll": -0.0674257275193324,
+            "lf_thc_yaw": -0.09209015240790873
+          },
+          "range": [
+            0.244283,
+            1.48664
+          ],
+          "samples": {
+            "lf_thc_pitch": {
+              "length_mm": [
+                0.23534299714681287,
+                0.22737502443797936,
+                0.21906695826206235,
+                0.2104843643429967,
+                0.2017019803004435,
+                0.19280527931920338,
+                0.18389231879400778,
+                0.1750758221049016,
+                0.1664853285518003,
+                0.15826904619481277,
+                0.1505947257305726,
+                0.1436484459600541,
+                0.13762977222682155
+              ],
+              "q_rad": [
+                -0.5783,
+                -0.46865,
+                -0.359,
+                -0.24935000000000002,
+                -0.1397,
+                -0.03005000000000002,
+                0.0796,
+                0.18925000000000003,
+                0.29890000000000005,
+                0.40854999999999997,
+                0.5182,
+                0.62785,
+                0.7375
+              ],
+              "r_mm": [
+                0.07093568824279028,
+                0.07431145792047289,
+                0.07712699219147856,
+                0.07930490570212667,
+                0.08075486143538368,
+                0.08137093990834288,
+                0.08102915561442048,
+                0.0795858553143125,
+                0.07687837590558688,
+                0.0727302860811796,
+                0.06696466497840836,
+                0.05942961370103416,
+                0.050039170873539256
+              ]
+            },
+            "lf_thc_roll": {
+              "length_mm": [
+                0.1362850151179044,
+                0.13864386468222445,
+                0.14106617653588566,
+                0.14354492532418625,
+                0.14607333689476923,
+                0.14864489777992107,
+                0.15125335976609283,
+                0.15389274046311097,
+                0.1565573206884241,
+                0.15924163937918104,
+                0.16194048664342126,
+                0.164648895465557,
+                0.16736213249328244
+              ],
+              "q_rad": [
+                0.1436,
+                0.18379655442984408,
+                0.22399310885968815,
+                0.2641896632895322,
+                0.30438621771937624,
+                0.34458277214922034,
+                0.38477932657906444,
+                0.4249758810089085,
+                0.46517243543875253,
+                0.5053689898685966,
+                0.5455655442984406,
+                0.5857620987282848,
+                0.6259586531581288
+              ],
+              "r_mm": [
+                -0.05783373036166716,
+                -0.059501912728909805,
+                -0.0609923094599396,
+                -0.06231100510983855,
+                -0.06346438934656806,
+                -0.06445902266255521,
+                -0.06530152588113403,
+                -0.06599849119437451,
+                -0.06655641223152209,
+                -0.06698163055457451,
+                -0.06728029620234333,
+                -0.06745833979748816,
+                -0.06752145441102364
+              ]
+            },
+            "lf_thc_yaw": {
+              "length_mm": [
+                0.14069595632851625,
+                0.14537698826125323,
+                0.15073294920824587,
+                0.15666796306044403,
+                0.1630893503962586,
+                0.16991013388144838,
+                0.17705035511911593,
+                0.1844375213177033,
+                0.19200647976386245,
+                0.19969895741674315,
+                0.20746293525257362,
+                0.21525196850965492,
+                0.2230245197540697
+              ],
+              "q_rad": [
+                -0.597,
+                -0.524375,
+                -0.45175,
+                -0.37912500000000005,
+                -0.3065,
+                -0.233875,
+                -0.16125000000000006,
+                -0.08862500000000006,
+                -0.016000000000000014,
+                0.056625000000000036,
+                0.12924999999999998,
+                0.20187499999999992,
+                0.27449999999999986
+              ],
+              "r_mm": [
+                -0.05936725970823175,
+                -0.06932282898136632,
+                -0.07795258580578501,
+                -0.08527688099141394,
+                -0.09136005249821276,
+                -0.09629204870270634,
+                -0.10017422326646928,
+                -0.10310951765873931,
+                -0.10519637432537808,
+                -0.10652544256417594,
+                -0.10717818670763489,
+                -0.10722668684487456,
+                -0.10673412158962446
+              ]
+            }
+          },
+          "tendon": "LFC_sternal_adductor_tendon",
+          "vmax_L0_per_s": 10.0
+        },
+        {
+          "action_at_neutral": {
+            "coxa_tip_delta_mm": [
+              0.0,
+              0.0,
+              0.0
+            ],
+            "ctr_interior_delta_rad": -0.008781951316405467,
+            "fti_interior_delta_rad": -8.881784197001252e-16
+          },
+          "dofs": [
+            "lf_ctr_pitch",
+            "lf_ctr_roll"
+          ],
+          "fpmax": 2.85222,
+          "fvmax": 1.4,
+          "length_neutral_mm": 0.29793603945511526,
+          "length_norm_neutral": 0.7754780629296929,
+          "lengthrange_mm": [
+            0.272991,
+            0.32626
+          ],
+          "lmax": 2.0,
+          "lmin": 0.0,
+          "model_dynprm_s": [
+            0.0001,
+            0.0004
+          ],
+          "name": "LFF_trochanter_flexor_b",
+          "optimal_length_mm": 0.10460449059582679,
+          "peak_force_uN": 77.9856,
+          "r_neutral_mm": {
+            "lf_ctr_pitch": -0.028650074129776822,
+            "lf_ctr_roll": 0.0025368054434871112
+          },
+          "range": [
+            0.537008,
+            1.04625
+          ],
+          "samples": {
+            "lf_ctr_pitch": {
+              "length_mm": [
+                0.2799251759772794,
+                0.28343327755377873,
+                0.28741110537847303,
+                0.29171241306040663,
+                0.29619825704994823,
+                0.3007411801316311,
+                0.3052269848612584,
+                0.30955500488826104,
+                0.3136375747075043,
+                0.3173991587506043,
+                0.3207754081992589,
+                0.32371228369345834,
+                0.32616530352952466
+              ],
+              "q_rad": [
+                -3.121592653589793,
+                -2.962876599123977,
+                -2.804160544658161,
+                -2.645444490192345,
+                -2.486728435726529,
+                -2.3280123812607125,
+                -2.1692963267948966,
+                -2.01058027232908,
+                -1.8518642178632645,
+                -1.6931481633974481,
+                -1.5344321089316322,
+                -1.3757160544658162,
+                -1.217
+              ],
+              "r_mm": [
+                -0.020313236312463623,
+                -0.023738210533363887,
+                -0.0262325228622684,
+                -0.02782244180044024,
+                -0.028570201182631646,
+                -0.028555780431926966,
+                -0.027864735294147455,
+                -0.026581201473252488,
+                -0.024784531085786373,
+                -0.02254816035829332,
+                -0.019939695852788653,
+                -0.017021577783382646,
+                -0.013851954400179166
+              ]
+            },
+            "lf_ctr_roll": {
+              "length_mm": [
+                0.29804904722767533,
+                0.2976586178685519,
+                0.29705196271173895,
+                0.29623778080407537,
+                0.29522794112616124,
+                0.2940374853354997,
+                0.2926846219501755,
+                0.29119070393758656,
+                0.28958017846206063,
+                0.28788049359250834,
+                0.28612194218394693,
+                0.28433741829723236,
+                0.2825620571921552
+              ],
+              "q_rad": [
+                -0.3117993877991494,
+                -0.17048277214922028,
+                -0.029166156499291163,
+                0.11215045915063793,
+                0.25346707480056707,
+                0.3947836904504961,
+                0.5361003061004253,
+                0.6774169217503544,
+                0.8187335374002835,
+                0.9600501530502126,
+                1.1013667687001416,
+                1.2426833843500709,
+                1.384
+              ],
+              "r_mm": [
+                0.0019828391012444158,
+                0.0035362311412434617,
+                0.0050392684275424315,
+                0.0064695389545565965,
+                0.00780459522842225,
+                0.009021992852797922,
+                0.010099376046568409,
+                0.011014630793559908,
+                0.011746130312850765,
+                0.012273104244009401,
+                0.01257616441818765,
+                0.012638022098276911,
+                0.012444421718105224
+              ]
+            }
+          },
+          "tendon": "LFF_trochanter_flexor_b_tendon",
+          "vmax_L0_per_s": 10.0
+        },
+        {
+          "action_at_neutral": {
+            "coxa_tip_delta_mm": [
+              0.0,
+              0.0,
+              0.0
+            ],
+            "ctr_interior_delta_rad": 0.010178829704668546,
+            "fti_interior_delta_rad": -6.661338147750939e-16
+          },
+          "dofs": [
+            "lf_ctr_pitch",
+            "lf_ctr_roll"
+          ],
+          "fpmax": 0.239629,
+          "fvmax": 1.4,
+          "length_neutral_mm": 0.30896010182975625,
+          "length_norm_neutral": 1.1131446956899391,
+          "lengthrange_mm": [
+            0.280895,
+            0.337649
+          ],
+          "lmax": 2.0,
+          "lmin": 0.0,
+          "model_dynprm_s": [
+            0.0001,
+            0.0004
+          ],
+          "name": "LFF_sterno-tergo-trochanter_extensor_a",
+          "optimal_length_mm": 0.07285971225330538,
+          "peak_force_uN": 159.153,
+          "r_neutral_mm": {
+            "lf_ctr_pitch": 0.028279972080769152,
+            "lf_ctr_roll": 0.012581576783188273
+          },
+          "range": [
+            0.727951,
+            1.5069
+          ],
+          "samples": {
+            "lf_ctr_pitch": {
+              "length_mm": [
+                0.32715582555869943,
+                0.3234092668500721,
+                0.31936907165538525,
+                0.3150987379290292,
+                0.31067458776442686,
+                0.30618876071294776,
+                0.30175290539653976,
+                0.2975021547066372,
+                0.2935980709575536,
+                0.29022761162373173,
+                0.2875931258246382,
+                0.28588802931456847,
+                0.2852583012154269
+              ],
+              "q_rad": [
+                -3.121592653589793,
+                -2.962876599123977,
+                -2.804160544658161,
+                -2.645444490192345,
+                -2.486728435726529,
+                -2.3280123812607125,
+                -2.1692963267948966,
+                -2.01058027232908,
+                -1.8518642178632645,
+                -1.6931481633974481,
+                -1.5344321089316322,
+                -1.3757160544658162,
+                -1.217
+              ],
+              "r_mm": [
+                0.022564221305310102,
+                0.024591186267852724,
+                0.026253355045469103,
+                0.027477800090824896,
+                0.028175083185977275,
+                0.028234554053097046,
+                0.02752063930633319,
+                0.025873892456340638,
+                0.02312465626763682,
+                0.019131887998846686,
+                0.013858240177633261,
+                0.007470016255561872,
+                0.00040138258550204137
+              ]
+            },
+            "lf_ctr_roll": {
+              "length_mm": [
+                0.3096100671516816,
+                0.30788508935632664,
+                0.30653835720769607,
+                0.30562012141101524,
+                0.3051666376171869,
+                0.3051964468373294,
+                0.30570831697725315,
+                0.30668138296463354,
+                0.3080774476834454,
+                0.3098448483776954,
+                0.3119230012269899,
+                0.31424678464405564,
+                0.316750199969518
+              ],
+              "q_rad": [
+                -0.3117993877991494,
+                -0.17048277214922028,
+                -0.029166156499291163,
+                0.11215045915063793,
+                0.25346707480056707,
+                0.3947836904504961,
+                0.5361003061004253,
+                0.6774169217503544,
+                0.8187335374002835,
+                0.9600501530502126,
+                1.1013667687001416,
+                1.2426833843500709,
+                1.384
+              ],
+              "r_mm": [
+                0.013407829593803376,
+                0.010934136310258856,
+                0.00806583646539849,
+                0.004886389706748595,
+                0.0015094733601950237,
+                -0.0019298815073787166,
+                -0.005289530566332523,
+                -0.008436379009268968,
+                -0.011260109822330831,
+                -0.013681257923781052,
+                -0.015652805612775822,
+                -0.01715665572665781,
+                -0.0181973384194567
+              ]
+            }
+          },
+          "tendon": "LFF_sterno-tergo-trochanter_extensor_a_tendon",
+          "vmax_L0_per_s": 10.0
+        },
+        {
+          "action_at_neutral": {
+            "coxa_tip_delta_mm": [
+              0.0,
+              0.0,
+              0.0
+            ],
+            "ctr_interior_delta_rad": 0.011248441617030425,
+            "fti_interior_delta_rad": -6.661338147750939e-16
+          },
+          "dofs": [
+            "lf_ctr_pitch",
+            "lf_ctr_roll"
+          ],
+          "fpmax": 0.0988153,
+          "fvmax": 1.4,
+          "length_neutral_mm": 0.29998803881846875,
+          "length_norm_neutral": 1.286948567597807,
+          "lengthrange_mm": [
+            0.24007,
+            0.320078
+          ],
+          "lmax": 2.0,
+          "lmin": 0.0,
+          "model_dynprm_s": [
+            0.0001,
+            0.0004
+          ],
+          "name": "LFF_sterno-tergo-trochanter_extensor_b",
+          "optimal_length_mm": 0.13660002390261386,
+          "peak_force_uN": 124.303,
+          "r_neutral_mm": {
+            "lf_ctr_pitch": 0.02529728036493317,
+            "lf_ctr_roll": 0.02175199589893317
+          },
+          "range": [
+            0.84831,
+            1.43402
+          ],
+          "samples": {
+            "lf_ctr_pitch": {
+              "length_mm": [
+                0.3126936795935963,
+                0.31072026229334493,
+                0.3081761790242114,
+                0.30508831550710724,
+                0.3014906955789398,
+                0.2974251715434952,
+                0.29294242447677116,
+                0.2881033996578888,
+                0.2829813459277729,
+                0.2776646697889969,
+                0.2722608238399479,
+                0.26690133899956203,
+                0.26174768177940033
+              ],
+              "q_rad": [
+                -3.121592653589793,
+                -2.962876599123977,
+                -2.804160544658161,
+                -2.645444490192345,
+                -2.486728435726529,
+                -2.3280123812607125,
+                -2.1692963267948966,
+                -2.01058027232908,
+                -1.8518642178632645,
+                -1.6931481633974481,
+                -1.5344321089316322,
+                -1.3757160544658162,
+                -1.217
+              ],
+              "r_mm": [
+                0.010590026811030384,
+                0.014256042901727993,
+                0.01777407077352411,
+                0.021100809985408198,
+                0.024189383707184927,
+                0.026987699622282865,
+                0.02943614541839334,
+                0.03146436359513505,
+                0.03298681945373971,
+                0.03389694925304276,
+                0.03406007429707092,
+                0.0333064832575003,
+                0.03142907905595571
+              ]
+            },
+            "lf_ctr_roll": {
+              "length_mm": [
+                0.30107704783144,
+                0.2980109014367176,
+                0.29501754432888155,
+                0.2921660894817257,
+                0.28952871866269747,
+                0.2871785377035186,
+                0.285186559513946,
+                0.28361786113757553,
+                0.2825271955458919,
+                0.28195460910767833,
+                0.2819218146124944,
+                0.2824300704603081,
+                0.2834600543598599
+              ],
+              "q_rad": [
+                -0.3117993877991494,
+                -0.17048277214922028,
+                -0.029166156499291163,
+                0.11215045915063793,
+                0.25346707480056707,
+                0.3947836904504961,
+                0.5361003061004253,
+                0.6774169217503544,
+                0.8187335374002835,
+                0.9600501530502126,
+                1.1013667687001416,
+                1.2426833843500709,
+                1.384
+              ],
+              "r_mm": [
+                0.02179904612098493,
+                0.0215185931712325,
+                0.020763574823390307,
+                0.019506593743057188,
+                0.017732530277481118,
+                0.015444472392656115,
+                0.012669954999044995,
+                0.009466128081392355,
+                0.005921973481037845,
+                0.0021557566065588674,
+                -0.0016931282653676048,
+                -0.005477002013032361,
+                -0.009054720159773488
+              ]
+            }
+          },
+          "tendon": "LFF_sterno-tergo-trochanter_extensor_b_tendon",
+          "vmax_L0_per_s": 10.0
+        },
+        {
+          "action_at_neutral": {
+            "coxa_tip_delta_mm": [
+              0.0,
+              0.0,
+              0.0
+            ],
+            "ctr_interior_delta_rad": -0.007872199962178916,
+            "fti_interior_delta_rad": 0.0
+          },
+          "dofs": [
+            "lf_ctr_pitch",
+            "lf_ctr_roll"
+          ],
+          "fpmax": 0.210106,
+          "fvmax": 1.4,
+          "length_neutral_mm": 0.2304635678991387,
+          "length_norm_neutral": 1.0384139377766048,
+          "lengthrange_mm": [
+            0.203418,
+            0.262616
+          ],
+          "lmax": 2.0,
+          "lmin": 0.0,
+          "model_dynprm_s": [
+            0.0001,
+            0.0004
+          ],
+          "name": "LFF_accesory_trochanter_flexor",
+          "optimal_length_mm": 0.06765570767175363,
+          "peak_force_uN": 24.8598,
+          "r_neutral_mm": {
+            "lf_ctr_pitch": -0.025729628201631712,
+            "lf_ctr_roll": 0.011387087613112799
+          },
+          "range": [
+            0.638661,
+            1.51365
+          ],
+          "samples": {
+            "lf_ctr_pitch": {
+              "length_mm": [
+                0.21596831334802566,
+                0.21847545672493549,
+                0.2215359371376422,
+                0.225051992220474,
+                0.2289164392582265,
+                0.23301734246867473,
+                0.2372421050773818,
+                0.2414808425579001,
+                0.24562901935215017,
+                0.24958941425857287,
+                0.25327352198870406,
+                0.2566025102069009,
+                0.2595078441750638
+              ],
+              "q_rad": [
+                -3.121592653589793,
+                -2.962876599123977,
+                -2.804160544658161,
+                -2.645444490192345,
+                -2.486728435726529,
+                -2.3280123812607125,
+                -2.1692963267948966,
+                -2.01058027232908,
+                -1.8518642178632645,
+                -1.6931481633974481,
+                -1.5344321089316322,
+                -1.3757160544658162,
+                -1.217
+              ],
+              "r_mm": [
+                -0.013868993023469221,
+                -0.01763573465596302,
+                -0.020826559798958755,
+                -0.02336662470181494,
+                -0.02521176019759652,
+                -0.026345620533774202,
+                -0.02677545398732661,
+                -0.02652740759279126,
+                -0.025642028045336215,
+                -0.02417034460494571,
+                -0.022170692409728684,
+                -0.019706279130726756,
+                -0.016843411712597067
+              ]
+            },
+            "lf_ctr_roll": {
+              "length_mm": [
+                0.23101938179877407,
+                0.2293805203909559,
+                0.2275476380360986,
+                0.22555302122497844,
+                0.2234326632835489,
+                0.22122585040213524,
+                0.21897464439622233,
+                0.21672324842688032,
+                0.21451724496638458,
+                0.21240270106211673,
+                0.2104251448933378,
+                0.20862842981102386,
+                0.20705351694344892
+              ],
+              "q_rad": [
+                -0.3117993877991494,
+                -0.17048277214922028,
+                -0.029166156499291163,
+                0.11215045915063793,
+                0.25346707480056707,
+                0.3947836904504961,
+                0.5361003061004253,
+                0.6774169217503544,
+                0.8187335374002835,
+                0.9600501530502126,
+                1.1013667687001416,
+                1.2426833843500709,
+                1.384
+              ],
+              "r_mm": [
+                0.010841493523761068,
+                0.012319333025923028,
+                0.013582633398567799,
+                0.014603916718980424,
+                0.015358303775969693,
+                0.015824193029534417,
+                0.015984042044114855,
+                0.01582523895399257,
+                0.015341032358340277,
+                0.014531468860157213,
+                0.013404262731719905,
+                0.011975500886773903,
+                0.0102700710921666
+              ]
+            }
+          },
+          "tendon": "LFF_accesory_trochanter_flexor_tendon",
+          "vmax_L0_per_s": 10.0
+        },
+        {
+          "action_at_neutral": {
+            "coxa_tip_delta_mm": [
+              0.0,
+              0.0,
+              0.0
+            ],
+            "ctr_interior_delta_rad": 0.007861234803969275,
+            "fti_interior_delta_rad": 4.440892098500626e-16
+          },
+          "dofs": [
+            "lf_ctr_pitch",
+            "lf_ctr_roll"
+          ],
+          "fpmax": 0.706553,
+          "fvmax": 1.4,
+          "length_neutral_mm": 0.10073690607695471,
+          "length_norm_neutral": 0.9763005060939196,
+          "lengthrange_mm": [
+            0.0912131,
+            0.1283
+          ],
+          "lmax": 2.0,
+          "lmin": 0.0,
+          "model_dynprm_s": [
+            0.0001,
+            0.0004
+          ],
+          "name": "LFF_trochanter_extensor",
+          "optimal_length_mm": 0.12744201230198274,
+          "peak_force_uN": 40.5728,
+          "r_neutral_mm": {
+            "lf_ctr_pitch": 0.01401577029783163,
+            "lf_ctr_roll": -0.006342757258304132
+          },
+          "range": [
+            0.90157,
+            1.19258
+          ],
+          "samples": {
+            "lf_ctr_pitch": {
+              "length_mm": [
+                0.11113452001467206,
+                0.10876747130536706,
+                0.10634902037221312,
+                0.10393850818433559,
+                0.10159922886146074,
+                0.09939703305861922,
+                0.09739836240584059,
+                0.09566767086956164,
+                0.09426429053134014,
+                0.09323894625114111,
+                0.09263028684652523,
+                0.09246192287560118,
+                0.0927404760077638
+              ],
+              "q_rad": [
+                -3.121592653589793,
+                -2.962876599123977,
+                -2.804160544658161,
+                -2.645444490192345,
+                -2.486728435726529,
+                -2.3280123812607125,
+                -2.1692963267948966,
+                -2.01058027232908,
+                -1.8518642178632645,
+                -1.6931481633974481,
+                -1.5344321089316322,
+                -1.3757160544658162,
+                -1.217
+              ],
+              "r_mm": [
+                0.014634647692995937,
+                0.015135567300872397,
+                0.015277213461645232,
+                0.015031329321513185,
+                0.014376854497871737,
+                0.013303236958556173,
+                0.011814236342694294,
+                0.009931739042290388,
+                0.007698786855248051,
+                0.005180795246972902,
+                0.0024639907059142985,
+                -0.0003494308384310862,
+                -0.0031490681520751625
+              ]
+            },
+            "lf_ctr_roll": {
+              "length_mm": [
+                0.10043824346171358,
+                0.10137590347563892,
+                0.10258709502244596,
+                0.10403859997141233,
+                0.10569223689847686,
+                0.10750652748213474,
+                0.109438256690455,
+                0.11144383978914528,
+                0.11348045441333884,
+                0.11550693245843016,
+                0.11748443113443251,
+                0.11937691576456984,
+                0.1211514913433129
+              ],
+              "q_rad": [
+                -0.3117993877991494,
+                -0.17048277214922028,
+                -0.029166156499291163,
+                0.11215045915063793,
+                0.25346707480056707,
+                0.3947836904504961,
+                0.5361003061004253,
+                0.6774169217503544,
+                0.8187335374002835,
+                0.9600501530502126,
+                1.1013667687001416,
+                1.2426833843500709,
+                1.384
+              ],
+              "r_mm": [
+                -0.005600155927876215,
+                -0.007638624650169178,
+                -0.00946353269984379,
+                -0.011033832170159739,
+                -0.012320354295797252,
+                -0.013305477231106975,
+                -0.013982010516749853,
+                -0.01435163095170333,
+                -0.014423165096977273,
+                -0.01421093652406724,
+                -0.013733308475150084,
+                -0.01301148169832733,
+                -0.012068554267746777
+              ]
+            }
+          },
+          "tendon": "LFF_trochanter_extensor_tendon",
+          "vmax_L0_per_s": 10.0
+        },
+        {
+          "action_at_neutral": {
+            "coxa_tip_delta_mm": [
+              0.0,
+              0.0,
+              0.0
+            ],
+            "ctr_interior_delta_rad": -0.00865991635981489,
+            "fti_interior_delta_rad": 0.0
+          },
+          "dofs": [
+            "lf_ctr_pitch",
+            "lf_ctr_roll"
+          ],
+          "fpmax": 0.507633,
+          "fvmax": 1.4,
+          "length_neutral_mm": 0.3636405187875974,
+          "length_norm_neutral": 1.0585786817951335,
+          "lengthrange_mm": [
+            0.34225,
+            0.413396
+          ],
+          "lmax": 2.0,
+          "lmin": 0.0,
+          "model_dynprm_s": [
+            0.0001,
+            0.0004
+          ],
+          "name": "LFF_trochanter_flexor_a",
+          "optimal_length_mm": 0.09392942816668227,
+          "peak_force_uN": 46.8237,
+          "r_neutral_mm": {
+            "lf_ctr_pitch": -0.03791642080308577,
+            "lf_ctr_roll": 0.005157085608553658
+          },
+          "range": [
+            0.830849,
+            1.58829
+          ],
+          "samples": {
+            "lf_ctr_pitch": {
+              "length_mm": [
+                0.3447434517990586,
+                0.34745614048946866,
+                0.35122139761417226,
+                0.3559129372135117,
+                0.36137932895308195,
+                0.36745190948856793,
+                0.3739524305925718,
+                0.38069989540473237,
+                0.38751628823395806,
+                0.3942311203536845,
+                0.40068486555632626,
+                0.4067314433425796,
+                0.41223993825033856
+              ],
+              "q_rad": [
+                -3.121592653589793,
+                -2.962876599123977,
+                -2.804160544658161,
+                -2.645444490192345,
+                -2.486728435726529,
+                -2.3280123812607125,
+                -2.1692963267948966,
+                -2.01058027232908,
+                -1.8518642178632645,
+                -1.6931481633974481,
+                -1.5344321089316322,
+                -1.3757160544658162,
+                -1.217
+              ],
+              "r_mm": [
+                -0.013559516889860566,
+                -0.020524315341718946,
+                -0.026788737667038372,
+                -0.032170055680458276,
+                -0.036534677277932914,
+                -0.03979873743620299,
+                -0.041924440818963404,
+                -0.04291376179132999,
+                -0.042801032829054,
+                -0.04164559520847266,
+                -0.03952524468830987,
+                -0.036530815089586,
+                -0.03276196267609777
+              ]
+            },
+            "lf_ctr_roll": {
+              "length_mm": [
+                0.36388663778220454,
+                0.363131400940068,
+                0.36219991205075014,
+                0.3611094588793296,
+                0.3598804447350075,
+                0.358536082404286,
+                0.35710203094506776,
+                0.3556059752330562,
+                0.35407714945125185,
+                0.3525458075238098,
+                0.3510426458171767,
+                0.34959818620963234,
+                0.348242130740736
+              ],
+              "q_rad": [
+                -0.3117993877991494,
+                -0.17048277214922028,
+                -0.029166156499291163,
+                0.11215045915063793,
+                0.25346707480056707,
+                0.3947836904504961,
+                0.5361003061004253,
+                0.6774169217503544,
+                0.8187335374002835,
+                0.9600501530502126,
+                1.1013667687001416,
+                1.2426833843500709,
+                1.384
+              ],
+              "r_mm": [
+                0.0046857825591883895,
+                0.0059863527690495735,
+                0.007176234761985255,
+                0.00823243238023963,
+                0.009133914996573012,
+                0.009862019273443323,
+                0.010400855052217217,
+                0.010737708194819005,
+                0.010863428978602483,
+                0.01077279173089529,
+                0.010464807481680438,
+                0.009942968581810874,
+                0.009215402396733907
+              ]
+            }
+          },
+          "tendon": "LFF_trochanter_flexor_a_tendon",
+          "vmax_L0_per_s": 10.0
+        },
+        {
+          "action_at_neutral": {
+            "coxa_tip_delta_mm": [
+              0.0,
+              0.0,
+              0.0
+            ],
+            "ctr_interior_delta_rad": 0.0,
+            "fti_interior_delta_rad": -0.00958703818011064
+          },
+          "dofs": [
+            "lf_fti"
+          ],
+          "fpmax": 3.23161,
+          "fvmax": 1.4,
+          "length_neutral_mm": 0.4845793504103327,
+          "length_norm_neutral": 1.008583448619654,
+          "lengthrange_mm": [
+            0.468973,
+            0.494701
+          ],
+          "lmax": 2.0,
+          "lmin": 0.0,
+          "model_dynprm_s": [
+            0.0001,
+            0.0004
+          ],
+          "name": "LFTibia_flex_93434",
+          "optimal_length_mm": 0.30880764337326255,
+          "peak_force_uN": 68.1213,
+          "r_neutral_mm": {
+            "lf_fti": 0.013927282255243865
+          },
+          "range": [
+            0.958046,
+            1.04136
+          ],
+          "samples": {
+            "lf_fti": {
+              "length_mm": [
+                0.49470141734159034,
+                0.49315417083882457,
+                0.49140783354774437,
+                0.4894765048173052,
+                0.4873763648465819,
+                0.4851260247565497,
+                0.48274725327358936,
+                0.4802665192446585,
+                0.4777184460107333,
+                0.47515420827619165,
+                0.47266419533414317,
+                0.4704450564890755,
+                0.46897381915367586
+              ],
+              "q_rad": [
+                0.4789,
+                0.6474916666666667,
+                0.8160833333333333,
+                0.984675,
+                1.1532666666666667,
+                1.3218583333333331,
+                1.49045,
+                1.6590416666666665,
+                1.8276333333333334,
+                1.996225,
+                2.1648166666666664,
+                2.3334083333333333,
+                2.502
+              ],
+              "r_mm": [
+                0.008562017037028191,
+                0.00978090257675035,
+                0.010921943099928553,
+                0.011973412655796876,
+                0.012922178974084096,
+                0.013752185412663208,
+                0.014441278942123324,
+                0.014954123359056657,
+                0.01522493341676867,
+                0.01511076322402438,
+                0.014250674751359325,
+                0.011630076074409244,
+                0.004925130758781648
+              ]
+            }
+          },
+          "tendon": "LFTibia_flex_93434_tendon",
+          "vmax_L0_per_s": 10.0
+        },
+        {
+          "action_at_neutral": {
+            "coxa_tip_delta_mm": [
+              0.0,
+              0.0,
+              0.0
+            ],
+            "ctr_interior_delta_rad": 0.0,
+            "fti_interior_delta_rad": 0.009583901194711641
+          },
+          "dofs": [
+            "lf_fti"
+          ],
+          "fpmax": 0.183322,
+          "fvmax": 1.4,
+          "length_neutral_mm": 0.5505491842060871,
+          "length_norm_neutral": 1.1080387897894086,
+          "lengthrange_mm": [
+            0.533109,
+            0.586674
+          ],
+          "lmax": 2.0,
+          "lmin": 0.0,
+          "model_dynprm_s": [
+            0.0001,
+            0.0004
+          ],
+          "name": "LFTibia_extensor_93932",
+          "optimal_length_mm": 0.08659054867353912,
+          "peak_force_uN": 303.877,
+          "r_neutral_mm": {
+            "lf_fti": -0.03448416108220442
+          },
+          "range": [
+            0.906629,
+            1.52523
+          ],
+          "samples": {
+            "lf_fti": {
+              "length_mm": [
+                0.5338765348058631,
+                0.5331086208795961,
+                0.5348731878453994,
+                0.5386323572634826,
+                0.5436021917109213,
+                0.5491926366844906,
+                0.5550370717811618,
+                0.5609091368263699,
+                0.5666600598912486,
+                0.5721842753649504,
+                0.5774016587569643,
+                0.5822482719326835,
+                0.5866714137538288
+              ],
+              "q_rad": [
+                0.4789,
+                0.6474916666666667,
+                0.8160833333333333,
+                0.984675,
+                1.1532666666666667,
+                1.3218583333333331,
+                1.49045,
+                1.6590416666666665,
+                1.8276333333333334,
+                1.996225,
+                2.1648166666666664,
+                2.3334083333333333,
+                2.502
+              ],
+              "r_mm": [
+                0.011966490370829417,
+                -0.0031473852524221964,
+                -0.01717516587840251,
+                -0.026600585667502227,
+                -0.03177621006322795,
+                -0.03419024283135563,
+                -0.03492450293407501,
+                -0.034591837633213274,
+                -0.033528548309957884,
+                -0.031926773907953176,
+                -0.029904208537212536,
+                -0.02753923496467969,
+                -0.024888884098128724
+              ]
+            }
+          },
+          "tendon": "LFTibia_extensor_93932_tendon",
+          "vmax_L0_per_s": 10.0
+        }
+      ],
+      "model": "NeuroMechFly musculoskeletal front leg (Ozdil et al. 2026, arXiv 2509.06426), Apache-2.0",
+      "source": "src/flygym/assets/model/musculoskeletal/best_combined_arm_damping_stiff_cvt3.xml",
+      "units": "length mm, force uN (model g mm s^-2), torque = force x r in uN mm (1e-9 N m), real fly"
+    },
+    "length_ratio_to_reference": 0.88,
+    "reference": "female musculoskeletal model (the male is Froude-similar at the length ratio: lengths and moment arms x ratio, forces x ratio^3, D30)"
+  },
+  "proboscis": {
+    "activation": "intermediate class kinetics: tau_act 12.3 ms, tau_deact 49 ms (real), x sqrt(scale) in the model",
+    "dofs": [
+      {
+        "max_excursion_rad": 1.39,
+        "motor": "rostrum_pitch",
+        "muscle_torque_unit_model": 5.63364375822336e-6,
+        "muscle_torque_unit_real_Nm": 1.37540130816e-9,
+        "solid": "rostrum",
+        "stiffness_real_Nm_per_rad": 1.79908608e-9
+      },
+      {
+        "max_excursion_rad": 0.0873,
+        "motor": "haustellum_yaw",
+        "muscle_torque_unit_model": 3.538252518653952e-7,
+        "muscle_torque_unit_real_Nm": 8.63831181312e-11,
+        "solid": "haustellum",
+        "stiffness_real_Nm_per_rad": 1.79908608e-9
+      },
+      {
+        "max_excursion_rad": 2.14,
+        "motor": "haustellum_pitch",
+        "muscle_torque_unit_model": 8.673379598991361e-6,
+        "muscle_torque_unit_real_Nm": 2.1175243161600003e-9,
+        "solid": "haustellum",
+        "stiffness_real_Nm_per_rad": 1.79908608e-9
+      },
+      {
+        "max_excursion_rad": 0.7,
+        "motor": "labellum_pitch",
+        "muscle_torque_unit_model": 2.8370867847168e-6,
+        "muscle_torque_unit_real_Nm": 6.926481408e-10,
+        "solid": "labellum",
+        "stiffness_real_Nm_per_rad": 1.79908608e-9
+      },
+      {
+        "max_excursion_rad": 1.05,
+        "motor": "labellum_l_open",
+        "muscle_torque_unit_model": 4.2556301770752005e-6,
+        "muscle_torque_unit_real_Nm": 1.0389722112000001e-9,
+        "solid": "labellum_l",
+        "stiffness_real_Nm_per_rad": 1.79908608e-9
+      },
+      {
+        "max_excursion_rad": 1.05,
+        "motor": "labellum_r_open",
+        "muscle_torque_unit_model": 4.2556301770752005e-6,
+        "muscle_torque_unit_real_Nm": 1.0389722112000001e-9,
+        "solid": "labellum_r",
+        "stiffness_real_Nm_per_rad": 1.79908608e-9
+      }
+    ],
+    "rule": "one side's full drive per DOF = side_drive_fraction x stiffness x the largest excursion from neutral (a bilateral pair holds the far end at 110 %); a class's share is the unit / its motor neurons per side x its gain (D27); no force-length or force-velocity terms (no musculoskeletal proboscis data)",
+    "side_drive_fraction": 0.55,
+    "sign": "+ = protraction (rostrum), leftward yaw, extension (haustellum, labellum), opening (lobes)"
+  },
+  "rows_position_hold": 418,
+  "rows_torque_mode": 366,
+  "scale": 8.0,
+  "sex": "male",
+  "stand_height_real_mm": 1.038519748558255,
+  "total_mass_real_g": 0.0006892204495222507,
+  "touch_sensors": [
+    {
+      "def": "LABELLUM_L",
+      "name": "labellum_l_touch",
+      "solid": "labellum_l",
+      "type": "bumper",
+      "units": "1 while the solid's collider touches another solid, else 0 (binary contact, no force)"
+    },
+    {
+      "def": "LABELLUM_R",
+      "name": "labellum_r_touch",
+      "solid": "labellum_r",
+      "type": "bumper",
+      "units": "1 while the solid's collider touches another solid, else 0 (binary contact, no force)"
+    }
+  ],
+  "units": "real-fly values in mm, g, N m; *_model values are SI after scaling",
+  "wing": {
+    "area_real_mm2": 1.464943500174887,
+    "hinge_left_real_mm": [
+      -0.5837110077075595,
+      0.3476,
+      0.12709694048648637
+    ],
+    "hinge_right_real_mm": [
+      -0.5837110077075595,
+      -0.3476,
+      0.12709694048648637
+    ],
+    "length_real_mm": 2.024710459463141,
+    "r1_hat": 0.5014793878017397,
+    "r2_hat": 0.5610549921313817,
+    "source": "convex hull of the NeuroMechFly wing outline (left wing; the right is its mirror)",
+    "span_base_tip_from_hinge_real_mm": [
+      -0.09097865822961344,
+      2.024710459463141
+    ],
+    "strips_real_mm": [
+      [
+        -0.09097865822961344,
+        0.0
+      ],
+      [
+        -0.05739629128210939,
+        0.1413555731615206
+      ],
+      [
+        -0.02381392433460536,
+        0.1873635295227031
+      ],
+      [
+        0.009768442612898684,
+        0.23082679325813832
+      ],
+      [
+        0.043350809560402714,
+        0.27429005699357356
+      ],
+      [
+        0.07693317650790676,
+        0.31748677000247
+      ],
+      [
+        0.11051554345541081,
+        0.35957215965207123
+      ],
+      [
+        0.1440979104029149,
+        0.4016575493016725
+      ],
+      [
+        0.17768027735041889,
+        0.44374293895127376
+      ],
+      [
+        0.2112626442979229,
+        0.48582832860087505
+      ],
+      [
+        0.24484501124542696,
+        0.5279137182504763
+      ],
+      [
+        0.27842737819293106,
+        0.5699991079000776
+      ],
+      [
+        0.31200974514043506,
+        0.6120844975496788
+      ],
+      [
+        0.3455921120879391,
+        0.6536516573085954
+      ],
+      [
+        0.3791744790354432,
+        0.6938162262384184
+      ],
+      [
+        0.41275684598294715,
+        0.7228505333900578
+      ],
+      [
+        0.4463392129304512,
+        0.7502155088542302
+      ],
+      [
+        0.4799215798779553,
+        0.7719409135208227
+      ],
+      [
+        0.5135039468254593,
+        0.7922449769168409
+      ],
+      [
+        0.5470863137729635,
+        0.8081577492147037
+      ],
+      [
+        0.5806686807204674,
+        0.8240705215125664
+      ],
+      [
+        0.6142510476679715,
+        0.8381100145414193
+      ],
+      [
+        0.6478334146154756,
+        0.8506112667320351
+      ],
+      [
+        0.6814157815629796,
+        0.8631125189226507
+      ],
+      [
+        0.7149981485104836,
+        0.8756137711132665
+      ],
+      [
+        0.7485805154579876,
+        0.8846184178436226
+      ],
+      [
+        0.7821628824054917,
+        0.8925538993091294
+      ],
+      [
+        0.8157452493529957,
+        0.9004893807746365
+      ],
+      [
+        0.8493276163004998,
+        0.9071793926214842
+      ],
+      [
+        0.8829099832480038,
+        0.9120794836137847
+      ],
+      [
+        0.9164923501955077,
+        0.9169795746060854
+      ],
+      [
+        0.9500747171430117,
+        0.9218796655983859
+      ],
+      [
+        0.9836570840905158,
+        0.9225265479423874
+      ],
+      [
+        1.01723945103802,
+        0.9227558162377338
+      ],
+      [
+        1.0508218179855242,
+        0.9229850845330801
+      ],
+      [
+        1.084404184933028,
+        0.921645632034439
+      ],
+      [
+        1.117986551880532,
+        0.9172883280700028
+      ],
+      [
+        1.151568918828036,
+        0.9129310241055665
+      ],
+      [
+        1.1851512857755402,
+        0.9085135556200912
+      ],
+      [
+        1.2187336527230443,
+        0.9013898365830576
+      ],
+      [
+        1.2523160196705483,
+        0.8942661175460243
+      ],
+      [
+        1.2858983866180522,
+        0.8871423985089907
+      ],
+      [
+        1.3194807535655564,
+        0.8789214079603793
+      ],
+      [
+        1.3530631205130603,
+        0.8706623595723776
+      ],
+      [
+        1.3866454874605645,
+        0.8624033111843757
+      ],
+      [
+        1.4202278544080686,
+        0.8533160717316077
+      ],
+      [
+        1.4538102213555724,
+        0.8426945357536187
+      ],
+      [
+        1.4873925883030765,
+        0.8320729997756298
+      ],
+      [
+        1.5209749552505805,
+        0.8213358777202703
+      ],
+      [
+        1.5545573221980846,
+        0.8049047726286832
+      ],
+      [
+        1.5881396891455888,
+        0.7869518717000232
+      ],
+      [
+        1.6217220560930927,
+        0.767122222045733
+      ],
+      [
+        1.6553044230405967,
+        0.7462877873780922
+      ],
+      [
+        1.6888867899881008,
+        0.7215206960342083
+      ],
+      [
+        1.722469156935605,
+        0.6873584229792808
+      ],
+      [
+        1.756051523883109,
+        0.6517059795230812
+      ],
+      [
+        1.7896338908306133,
+        0.6126491370348504
+      ],
+      [
+        1.8232162577781168,
+        0.5610927516744084
+      ],
+      [
+        1.856798624725621,
+        0.5063975626763053
+      ],
+      [
+        1.8903809916731253,
+        0.45073257234169045
+      ],
+      [
+        1.9239633586206286,
+        0.38935918707640443
+      ],
+      [
+        1.957545725568133,
+        0.3196974507374072
+      ],
+      [
+        1.9911280925156372,
+        0.21147386032300555
+      ],
+      [
+        2.0247104594631415,
+        0.0
+      ]
+    ]
+  }
+}

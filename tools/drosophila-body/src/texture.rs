@@ -109,7 +109,7 @@ impl Img {
         enc.set_depth(png::BitDepth::Eight);
         let mut wr = enc
             .write_header()
-            .map_err(|e| io::Error::new(io::ErrorKind::Other, e.to_string()))?;
+            .map_err(|e| io::Error::other(e.to_string()))?;
         let mut data = Vec::with_capacity(self.w * self.h * 4);
         // PNG rows run top to bottom; texture v runs bottom to top.
         for y in (0..self.h).rev() {
@@ -122,7 +122,7 @@ impl Img {
             }
         }
         wr.write_image_data(&data)
-            .map_err(|e| io::Error::new(io::ErrorKind::Other, e.to_string()))
+            .map_err(|e| io::Error::other(e.to_string()))
     }
 }
 
@@ -218,8 +218,18 @@ pub fn eye(n_facets: usize, wu: f64, wv: f64, size: usize, base: Rgba) -> (Img, 
 
 /// Wing membrane with Drosophila venation. `lead`/`trail` give the chord coordinate of the
 /// leading and trailing margins at span fractions 0..1 (sampled uniformly); the texture
-/// maps u = span fraction, v = (c - c_min) / (c_max - c_min).
-pub fn wing(lead: &[f64], trail: &[f64], cmin: f64, cmax: f64, size: usize) -> Img {
+/// maps u = span fraction, v = (c - c_min) / (c_max - c_min). The veins are traced through
+/// the 12 landmarks `lm` (Houle et al. 2017), given as (span fraction, chord fraction from
+/// the leading edge); the vein bases, L6 and the costa outside the landmarks are drawn by
+/// rule.
+pub fn wing(
+    lead: &[f64],
+    trail: &[f64],
+    cmin: f64,
+    cmax: f64,
+    size: usize,
+    lm: &[(f64, f64); 12],
+) -> Img {
     // smoky grey, glassy membrane (the appearance adds a low-roughness sheen)
     let membrane = [0.56, 0.57, 0.60, 0.30];
     let mut img = Img::new(size, size, membrane);
@@ -240,72 +250,97 @@ pub fn wing(lead: &[f64], trail: &[f64], cmin: f64, cmax: f64, size: usize) -> I
     };
     let vein = [0.25, 0.18, 0.11, 1.0];
     let pale = [0.36, 0.29, 0.21, 0.85];
+    // smooth curve (uniform Catmull-Rom) through the (s, f) control points
     let curve = |pts: &[(f64, f64)]| -> Vec<(f64, f64)> {
-        // dense resampling along the given (s, f) control points
+        let m = pts.len();
+        let p = |i: isize| pts[i.clamp(0, m as isize - 1) as usize];
         let mut out = Vec::new();
-        for w in pts.windows(2) {
+        for i in 0..m.saturating_sub(1) {
+            let (p0, p1, p2, p3) = (
+                p(i as isize - 1),
+                p(i as isize),
+                p(i as isize + 1),
+                p(i as isize + 2),
+            );
             for k in 0..12 {
                 let t = k as f64 / 12.0;
+                let (t2, t3) = (t * t, t * t * t);
+                let cr = |a: f64, b: f64, c: f64, d: f64| {
+                    0.5 * (2.0 * b
+                        + (-a + c) * t
+                        + (2.0 * a - 5.0 * b + 4.0 * c - d) * t2
+                        + (-a + 3.0 * b - 3.0 * c + d) * t3)
+                };
                 out.push(to_px(
-                    w[0].0 + (w[1].0 - w[0].0) * t,
-                    w[0].1 + (w[1].1 - w[0].1) * t,
+                    cr(p0.0, p1.0, p2.0, p3.0),
+                    cr(p0.1, p1.1, p2.1, p3.1),
                 ));
             }
         }
-        let l = pts[pts.len() - 1];
+        let l = pts[m - 1];
         out.push(to_px(l.0, l.1));
         out
     };
     let px = size as f64 / 1024.0;
-    // costa along the leading margin to just past the L3 tip; it thins after L1 joins
+    // landmarks (Houle et al. 2017), fitted to this outline by the caller
+    let l = |i: usize| lm[i - 1];
+    let mid = |a: (f64, f64), b: (f64, f64), t: f64, df: f64| {
+        (a.0 + (b.0 - a.0) * t, a.1 + (b.1 - a.1) * t + df)
+    };
+    // costa along the leading margin to the L3 tip; it thins after L1 joins (landmark 5)
     img.polyline(
-        &curve(&[(0.02, 0.02), (0.25, 0.015), (0.45, 0.01)]),
+        &curve(&[(0.02, 0.02), (0.5 * l(5).0, 0.015), (l(5).0, 0.01)]),
         16.0 * px,
         12.0 * px,
         vein,
     );
     img.polyline(
-        &curve(&[(0.45, 0.01), (0.75, 0.01), (0.97, 0.06)]),
+        &curve(&[
+            (l(5).0, 0.01),
+            (0.5 * (l(5).0 + l(4).0), 0.01),
+            (l(4).0, 0.01),
+            (l(3).0, l(3).1.min(0.2)),
+        ]),
         11.0 * px,
         8.0 * px,
         vein,
     );
-    // L1 (R1) joins the costa at about 40 % span
+    // L1 (R1) from the base to the costa
     img.polyline(
-        &curve(&[(0.05, 0.06), (0.22, 0.05), (0.42, 0.012)]),
+        &curve(&[(0.05, 0.06), mid((0.05, 0.06), l(5), 0.5, -0.005), l(5)]),
         8.0 * px,
         6.0 * px,
         vein,
     );
-    // L2 (R2+3)
+    // L2 (R2+3) from the L2/L3 fork, bowing slightly toward the costa
     img.polyline(
-        &curve(&[(0.14, 0.10), (0.40, 0.11), (0.65, 0.09), (0.86, 0.025)]),
+        &curve(&[l(11), mid(l(11), l(4), 0.55, -0.02), l(4)]),
         7.5 * px,
         6.0 * px,
         vein,
     );
-    // L3 (R4+5) to the wing tip
+    // L3 (R4+5) from the base through the fork and the anterior crossvein to its tip
     img.polyline(
-        &curve(&[(0.08, 0.16), (0.35, 0.22), (0.70, 0.25), (0.99, 0.30)]),
+        &curve(&[(0.08, 0.16), l(11), l(10), mid(l(10), l(3), 0.5, 0.0), l(3)]),
         7.5 * px,
         6.0 * px,
         vein,
     );
-    // L4 (M1)
+    // L4 (M1) through both crossveins
     img.polyline(
-        &curve(&[(0.05, 0.30), (0.35, 0.42), (0.70, 0.52), (0.985, 0.62)]),
+        &curve(&[(0.05, 0.30), l(9), l(8), mid(l(8), l(2), 0.5, 0.0), l(2)]),
         7.0 * px,
         5.5 * px,
         vein,
     );
     // L5 (CuA1) to the posterior margin
     img.polyline(
-        &curve(&[(0.05, 0.42), (0.30, 0.58), (0.60, 0.78), (0.82, 0.985)]),
+        &curve(&[(0.05, 0.42), l(12), l(7), l(1)]),
         7.0 * px,
         5.5 * px,
         vein,
     );
-    // L6 (A1), short and pale
+    // L6 (A1), short and pale (not landmarked)
     img.polyline(
         &curve(&[(0.04, 0.55), (0.18, 0.80), (0.28, 0.97)]),
         6.0 * px,
@@ -313,21 +348,11 @@ pub fn wing(lead: &[f64], trail: &[f64], cmin: f64, cmax: f64, size: usize) -> I
         pale,
     );
     // anterior crossvein (L3-L4) and posterior crossvein (L4-L5)
+    img.polyline(&curve(&[l(10), l(9)]), 7.0 * px, 7.0 * px, vein);
+    img.polyline(&curve(&[l(8), l(7)]), 7.0 * px, 7.0 * px, vein);
+    // humeral crossvein at the humeral break (landmark 6)
     img.polyline(
-        &curve(&[(0.43, 0.235), (0.44, 0.445)]),
-        7.0 * px,
-        7.0 * px,
-        vein,
-    );
-    img.polyline(
-        &curve(&[(0.62, 0.505), (0.66, 0.705)]),
-        7.0 * px,
-        7.0 * px,
-        vein,
-    );
-    // humeral crossvein and basal cells
-    img.polyline(
-        &curve(&[(0.10, 0.02), (0.11, 0.12)]),
+        &curve(&[(l(6).0, 0.02), (l(6).0 + 0.01, 0.12)]),
         6.0 * px,
         6.0 * px,
         vein,
