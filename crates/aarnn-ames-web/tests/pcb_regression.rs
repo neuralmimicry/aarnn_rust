@@ -6,9 +6,11 @@
 //! got before combined boards existed: layout JSON, SVG, BOM JSON, KiCad
 //! netlist and package notes of every oscillator fixture and of a low-pass
 //! equivalent are compared, byte for byte through SHA-256, with digests
-//! taken from origin/main at ef6ea450. A net called `IN` alone never makes
-//! a board combined: only the caller's flag (from `record.interwoven`)
-//! does.
+//! taken from origin/main at ef6ea450. The low pass's own board changed
+//! once since then, on purpose: its filter input is now on J1 (PR #142), so
+//! its row holds the digests of that board, which are the same with and
+//! without combined boards. A net called `IN` alone never makes a board
+//! combined: only the caller's flag (from `record.interwoven`) does.
 
 use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
@@ -18,7 +20,9 @@ use aarnn_fpaa_orchestrator::circuit::{CircuitRecord, SpiceCircuit, lowpass_circ
 use sha2::{Digest, Sha256};
 
 /// (board, layout JSON, SVG, BOM JSON, KiCad netlist, package notes), from
-/// origin/main ef6ea450 (before AMES combined boards).
+/// origin/main ef6ea450 (before AMES combined boards); `lowpass-u1a` from
+/// PR #142's board with the filter input on J1 (dd410b22, before merging
+/// with combined boards).
 const BEFORE: [(&str, &str, &str, &str, &str, &str); 7] = [
     (
         "osc-c1-cab1-22b66ebc45c82ec5",
@@ -70,10 +74,10 @@ const BEFORE: [(&str, &str, &str, &str, &str, &str); 7] = [
     ),
     (
         "lowpass-u1a",
-        "6061c22ae4dbce3448ac788465e3af1ffe991ddf4aa6fe1c74ba1edcbe8a02a5",
-        "c0990dc52d46b6e3d69c312de3017861c757c2b5b6670721a1a23eafe91d755b",
-        "f1a0a4cabaf30c0196e40e867c21bdc61b20ac0c52857cba5deba4402df9d21f",
-        "61343a6dea8ba7edef4fc85b10c8553ecbb3b5c75725c95bb3c50c5098dcec91",
+        "49fb1b7e0dc42bc09ad2ef189421a71ad21d15e9a43237eba4e6df82bc55bc09",
+        "cd63902d6f2797db3012304813c1be9d5312da686386aa9968f8fe3de65a34c9",
+        "1eb3932ca6ea93bba15199f551dbb6febf6d88e1234c36bb9de0f8f0112e84c7",
+        "29b3ebc398fadb70665841d2766d524e2d500496eed03f7c5af669b1beedb5d0",
         "0e6560d17fc88b4c5bf0d8ca19a481e75479cab735e857e6bd01df1d2c64a1f8",
     ),
 ];
@@ -92,8 +96,8 @@ fn lowpass() -> SpiceCircuit {
     lowpass_circuit(&f, 4e6, "sonar FilterBilinear1").unwrap()
 }
 
-/// The low pass with its op-amp as section A of a package, so it reaches
-/// the header (as generated, `U1` has no section letter: see below).
+/// The low pass with its op-amp as section A of a quad package (as
+/// generated, `U1` is a single op-amp: see below).
 fn lowpass_lettered() -> SpiceCircuit {
     let mut lp = lowpass();
     for c in &mut lp.components {
@@ -193,17 +197,17 @@ fn a_net_called_in_does_not_make_a_board_combined() {
 }
 
 #[test]
-fn the_low_pass_as_generated_is_refused_as_before() {
-    // Its op-amp is `U1`, with no section letter: the PCB path refuses it,
-    // on origin/main and here alike.
+fn the_low_pass_as_generated_gets_a_board_with_a_single_op_amp() {
+    // Its op-amp is `U1`, with no section letter: origin/main at ef6ea450
+    // refused it; since PR #142 it is a single op-amp in SOIC-8, also when
+    // combined boards exist.
     let lp = lowpass();
     let cancel = AtomicBool::new(false);
-    let want = "op-amp section U1: reference must end in A-D";
-    assert_eq!(
-        pcb::build_layout("lp", "h", &lp, false, &cancel)
-            .err()
-            .as_deref(),
-        Some(want)
-    );
-    assert_eq!(bom::bom("lp", &lp, false).err().as_deref(), Some(want));
+    assert!(pcb::build_layout("lp", "h", &lp, false, &cancel).is_ok());
+    let (pkgs, _) = pcb::packages(&lp, false).unwrap();
+    let u1 = pkgs.iter().find(|p| p.reference == "U1").unwrap();
+    assert_eq!(u1.footprint.name, "SOIC-8");
+    let b = bom::bom("lp", &lp, false).unwrap();
+    assert!(b.price_table.iter().any(|r| r.item == "opamp_single_soic8"));
+    assert!(b.price_table.iter().all(|r| r.item != "header_2xn"));
 }

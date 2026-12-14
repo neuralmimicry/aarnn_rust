@@ -5,8 +5,10 @@
 //! Footprints (KiCad standard library geometry, nominal IPC sizes) and the
 //! mapping from a record's SPICE components to board packages: 0805 for
 //! resistors and capacitors, SOD-123 for diodes, SOIC-14 quad op-amps for
-//! the op-amp sections, and a 2x3 header for VCC, VEE, GND and the outputs
-//! (a 2xN header, with the shared input `IN`, on combined boards).
+//! op-amp sections (`U1A`..`U1D`), a SOIC-8 for a single op-amp (`U1`, as
+//! the low-pass equivalent has), and a 2x3 header for VCC, VEE, GND, the
+//! circuit's stimulus input when it has one, and the outputs (a 2xN header,
+//! with the shared input `IN`, on combined boards).
 
 use std::collections::BTreeMap;
 
@@ -178,6 +180,26 @@ const HEADERS: [(&str, &str); MAX_HEADER_ROWS - 2] = [
     ),
 ];
 
+/// SOIC-8, 3.9 mm body, 1.27 mm pitch; pin 1 top left, counter-clockwise.
+pub fn soic8() -> FootprintDef {
+    let mut pads = Vec::new();
+    for n in 1..=8u32 {
+        let (x, y) = if n <= 4 {
+            (-2.475, -1.905 + f64::from(n - 1) * 1.27)
+        } else {
+            (2.475, 1.905 - f64::from(n - 5) * 1.27)
+        };
+        pads.push(smd(&n.to_string(), x, y, 1.95, 0.6));
+    }
+    FootprintDef {
+        name: "SOIC-8",
+        kicad: "Package_SO:SOIC-8_3.9x4.9mm_P1.27mm",
+        pads,
+        body: (3.9, 4.9),
+        courtyard: (7.4, 5.4),
+    }
+}
+
 /// 2x3 pin header, 2.54 mm pitch, odd pins in the left column.
 pub fn header_2x3() -> FootprintDef {
     header_2xn(3)
@@ -247,11 +269,59 @@ const QUAD_SECTIONS: [(&str, &str, &str); 4] = [
     ("14", "13", "12"),
 ];
 
+/// Single op-amp pins (SPICE pin, SOIC-8 pad), the standard TL071 / OPA171
+/// pinout. Pads 1 and 5 (offset null on a TL071) and 8 are left open.
+const SINGLE_PINS: [(&str, &str); 5] = [
+    ("OUT", "6"),
+    ("IN-", "2"),
+    ("IN+", "3"),
+    ("V+", "7"),
+    ("V-", "4"),
+];
+
+/// The function a stimulus input has on the header.
+pub fn input_function(net: &str) -> String {
+    format!("{net} (filter input)")
+}
+
+/// The nets the netlist drives from an independent source (`V`/`I`
+/// lines): the circuit's stimulus inputs, which reach the board through
+/// its header. Power and ground are never inputs. Names are matched to the
+/// components' nets without regard to case, as SPICE does.
+fn stimulus_inputs(netlist: &str, nets: &std::collections::BTreeSet<String>) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for line in netlist.lines() {
+        let toks: Vec<&str> = line.split_whitespace().collect();
+        if !toks
+            .first()
+            .is_some_and(|t| t.starts_with(['V', 'v', 'I', 'i']))
+        {
+            continue;
+        }
+        for node in toks.iter().skip(1).take(2) {
+            let node = board_net(node);
+            if [GND, "VCC", "VEE"]
+                .iter()
+                .any(|p| p.eq_ignore_ascii_case(&node))
+            {
+                continue;
+            }
+            if let Some(net) = nets.iter().find(|n| n.eq_ignore_ascii_case(&node))
+                && !out.contains(net)
+            {
+                out.push(net.clone());
+            }
+        }
+    }
+    out
+}
+
 /// Map the record's components to packages. `combined` is set for an AMES
 /// combined board (a record with an `interwoven` section): only then does
 /// the header grow past 2x3 to bring out the shared input `IN`, a summed
 /// output `SUM` and every member's outputs. Every other record keeps the
-/// 2x3 header whatever its nets are called. Errors name what cannot be
+/// 2x3 header, with the circuit's stimulus inputs when it has any, whatever
+/// its nets are called. Errors name what cannot be
 /// placed.
 pub fn packages(
     spice: &SpiceCircuit,
@@ -262,6 +332,8 @@ pub fn packages(
     // op-amp sections grouped by package reference (U1A -> U1, section A).
     let mut quads: BTreeMap<String, BTreeMap<usize, &aarnn_fpaa_orchestrator::circuit::Component>> =
         BTreeMap::new();
+    // Single op-amps: a reference without a section letter (U1).
+    let mut singles: Vec<&aarnn_fpaa_orchestrator::circuit::Component> = Vec::new();
     for c in &spice.components {
         let kind = c.kind.to_ascii_lowercase();
         let pin = |name: &str| {
@@ -278,7 +350,19 @@ pub fn packages(
                 "B" | "b" => 1,
                 "C" | "c" => 2,
                 "D" | "d" => 3,
-                _ => return Err(format!("op-amp section {r}: reference must end in A-D")),
+                _ if sec.bytes().all(|b| b.is_ascii_digit()) && !sec.is_empty() => {
+                    if singles.iter().any(|s| s.reference == c.reference) {
+                        return Err(format!("op-amp {r} appears twice"));
+                    }
+                    singles.push(c);
+                    continue;
+                }
+                _ => {
+                    return Err(format!(
+                        "op-amp {r}: reference must end in A-D (a quad section) or a digit (a \
+                         single op-amp)"
+                    ));
+                }
             };
             if pkg.is_empty() {
                 return Err(format!("op-amp section {r}: no package reference"));
@@ -399,9 +483,47 @@ pub fn packages(
             value_si: None,
         });
     }
-    // Header: VCC, VEE, GND and up to three outputs on a 2x3 header. A
+    for c in &singles {
+        if quads.contains_key(&c.reference) {
+            return Err(format!(
+                "{}: names both a single op-amp and a quad package",
+                c.reference
+            ));
+        }
+        let mut nets = BTreeMap::new();
+        let mut functions = BTreeMap::new();
+        for (spice_pin, pad) in SINGLE_PINS {
+            let net = c
+                .pins
+                .iter()
+                .find(|(p, _)| p.eq_ignore_ascii_case(spice_pin))
+                .map(|(_, n)| board_net(n))
+                .ok_or_else(|| format!("{}: pin {spice_pin} missing", c.reference))?;
+            if spice_pin == "OUT" {
+                outputs.push(net.clone());
+            }
+            nets.insert(pad.to_string(), net);
+            functions.insert(pad.to_string(), spice_pin.to_string());
+        }
+        for pad in ["1", "5", "8"] {
+            functions.insert(pad.to_string(), "NC".to_string());
+        }
+        out.push(Package {
+            reference: c.reference.clone(),
+            value: "single op-amp".into(),
+            kind: "op-amp".into(),
+            part: c.part.clone(),
+            footprint: soic8(),
+            nets,
+            functions,
+            implements: vec![c.reference.clone()],
+            value_si: None,
+        });
+    }
+    // Header: VCC, VEE, GND, the stimulus input of a driven circuit (the
+    // low-pass equivalent's IN) and up to three outputs on a 2x3 header. A
     // combined board (AMES interweaving, flagged by the caller from the
-    // record, never guessed from net names) also brings out its shared
+    // record, never guessed from net names) instead brings out its shared
     // stimulus input `IN`, a summed output `SUM` when it has one, and every
     // member's outputs, on a 2xN header.
     let all_nets: std::collections::BTreeSet<String> =
@@ -438,13 +560,39 @@ pub fn packages(
             header_nets.push((o.clone(), format!("OUT {o}")));
         }
     } else {
-        if outputs.len() > 3 {
+        let inputs: Vec<String> = stimulus_inputs(&spice.netlist, &all_nets)
+            .into_iter()
+            .filter(|n| !outputs.contains(n))
+            .collect();
+        let room = 6usize.saturating_sub(header_nets.len());
+        if inputs.len() > room {
             notes.push(format!(
-                "only three of {} op-amp outputs fit the 2x3 header",
-                outputs.len()
+                "only {room} of {} stimulus inputs fit the 2x3 header",
+                inputs.len()
             ));
         }
-        for o in outputs.iter().take(3) {
+        for n in inputs.iter().take(room) {
+            header_nets.push((n.clone(), input_function(n)));
+        }
+        let max_outputs = if inputs.is_empty() {
+            3
+        } else {
+            6usize.saturating_sub(header_nets.len()).min(3)
+        };
+        if outputs.len() > max_outputs {
+            notes.push(if inputs.is_empty() {
+                format!(
+                    "only three of {} op-amp outputs fit the 2x3 header",
+                    outputs.len()
+                )
+            } else {
+                format!(
+                    "only {max_outputs} of {} op-amp outputs fit the 2x3 header beside the input",
+                    outputs.len()
+                )
+            });
+        }
+        for o in outputs.iter().take(max_outputs) {
             header_nets.push((o.clone(), format!("OUT {o}")));
         }
     }
@@ -490,6 +638,30 @@ pub fn packages(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn soic8_pinout_is_counter_clockwise() {
+        let f = soic8();
+        assert_eq!(f.pads.len(), 8);
+        let at = |n: &str| {
+            let p = f.pads.iter().find(|p| p.name == n).unwrap();
+            (p.x, p.y)
+        };
+        assert!(at("1").0 < 0.0 && at("1").1 < 0.0);
+        assert!(at("4").0 < 0.0 && at("4").1 > 0.0);
+        assert!(at("5").0 > 0.0 && at("5").1 > 0.0);
+        assert!(at("8").0 > 0.0 && at("8").1 < 0.0);
+        assert!((at("2").1 - at("1").1 - 1.27).abs() < 1e-9);
+    }
+
+    #[test]
+    fn stimulus_inputs_are_the_source_driven_nets() {
+        let nets: std::collections::BTreeSet<String> =
+            ["IN", "N", "OUT", "VCC", GND].map(String::from).into();
+        let netlist = "* t\nVIN in 0 AC 1\nVCC VCC 0 5\nRIN IN N 1e3\n.save v(OUT)\n";
+        assert_eq!(stimulus_inputs(netlist, &nets), vec!["IN".to_string()]);
+        assert!(stimulus_inputs("R1 A 0 1k\n", &nets).is_empty());
+    }
 
     #[test]
     fn soic_pinout_is_counter_clockwise() {

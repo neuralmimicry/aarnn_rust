@@ -187,7 +187,8 @@ Service internals:
   - 0805 for R and C;
   - SOD-123 for the diodes;
   - one SOIC-14 quad op-amp for the op-amp sections, with the spare section wired as a grounded follower;
-  - a 2x3 header for VCC, VEE, GND and the outputs.
+  - a SOIC-8 single op-amp (TL071/OPA171 pinout) for an op-amp without a section letter, such as the low-pass equivalent's `U1`;
+  - a 2x3 header for VCC, VEE, GND and the outputs. A driven circuit also brings out its stimulus input there: the net its netlist drives from a source, labelled `IN (filter input)` on the low pass.
 - Placement is deterministic and grouped by net connectivity. It is tried on a compact outline first.
 - The router is a deterministic two-layer A* maze router on a 0.25 mm grid:
   - Manhattan moves, with a preferred direction per layer;

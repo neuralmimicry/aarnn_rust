@@ -113,7 +113,8 @@ pub fn render(layout: &Layout) -> String {
     for c in &layout.components {
         // Packages whose pads lie outside the body show the body; chips
         // and diodes show the courtyard so the outline clears the pads.
-        let shows_body = c.footprint == "SOIC-14" || c.footprint.starts_with("PinHeader_2x");
+        let shows_body = matches!(c.footprint.as_str(), "SOIC-14" | "SOIC-8")
+            || c.footprint.starts_with("PinHeader_2x");
         let (bw, bh) = if shows_body {
             (c.body[0], c.body[1])
         } else {
