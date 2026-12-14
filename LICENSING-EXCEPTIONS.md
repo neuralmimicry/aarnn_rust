@@ -23,6 +23,14 @@ notices are MIT, not an additional licence for Unreal Engine.
   external symbol libraries retain their own terms; no ownership is invented.
   The exact REUSE annotations remain effective when the named original
   generated source is regenerated; retain REUSE.toml and the licence texts.
+- `webots_world/protos/meshes/drosophila_melanogaster/` OBJ meshes whose
+  `.license` sidecars name Apache-2.0 are modified NeuroMechFly v2 meshes
+  (Copyright 2023-2026 The NeuroMechFly v2 Authors, via flygym) and retain
+  Apache-2.0; LICENSE and NOTICE in that directory apply. The generated
+  `DrosophilaMelanogaster.proto` and `body_spec.json` embed values derived from
+  the NeuroMechFly rigging and are `MIT AND Apache-2.0`. The procedural textures
+  and the bristle, hair, claw, pulvillus, ocellus and arista-branch meshes are
+  original MIT work of `tools/drosophila-body`.
 - Images, media, data, SDKs and installed runtime engines are not relicensed by
   this source-code rollout. Existing asset and dependency notices apply.
 - Tracked compiler/build output, lockfiles and caches are not edited. Original
