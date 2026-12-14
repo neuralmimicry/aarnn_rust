@@ -375,6 +375,240 @@ impl Mesh {
             })
             .collect();
     }
+
+    /// Total surface area (mm^2).
+    pub fn area(&self) -> f64 {
+        self.f
+            .iter()
+            .map(|&[a, b, c]| {
+                let (a, b, c) = (self.v[a as usize], self.v[b as usize], self.v[c as usize]);
+                0.5 * norm(cross(sub(b, a), sub(c, a)))
+            })
+            .sum()
+    }
+
+    /// Rebuilds the visible surface as a closed mesh of about `target_faces` triangles.
+    ///
+    /// The simplified NeuroMechFly meshes contain zero-volume fins (face pairs folded back
+    /// on each other) and slivers; they render as thin flaps and creases. This samples the
+    /// solid on a grid (winding number from axis-aligned rays, so fins cancel out), places
+    /// one vertex per boundary cell at the mean of the exact ray crossings (surface nets) and
+    /// relaxes it with Taubin smoothing, which keeps the volume. Visual use only: mass
+    /// properties and colliders are always taken from the source mesh.
+    pub fn remeshed(&self, target_faces: usize, smooth_iters: usize) -> Mesh {
+        // surface nets give about 3 A / h^2 triangles for a surface of area A
+        let a = self.area();
+        let h = (3.0 * a / target_faces.max(64) as f64).sqrt();
+        let (lo, hi) = self.bbox();
+        let o = [lo[0] - 1.5 * h, lo[1] - 1.5 * h, lo[2] - 1.5 * h];
+        let n = [
+            ((hi[0] - o[0]) / h).ceil() as usize + 2,
+            ((hi[1] - o[1]) / h).ceil() as usize + 2,
+            ((hi[2] - o[2]) / h).ceil() as usize + 2,
+        ];
+        // tiny irrational offsets keep the rays off mesh edges and vertices
+        let jit = [h * 1.37e-4, h * 2.71e-4, h * 3.14e-4];
+        let coord = |ax: usize, i: usize| o[ax] + i as f64 * h + jit[ax];
+        // crossings along the lines parallel to `ax`, indexed by the two other grid indices
+        let cast = |ax: usize| -> Vec<Vec<(f64, i32)>> {
+            let (u, w) = ((ax + 1) % 3, (ax + 2) % 3);
+            let mut lines = vec![Vec::new(); n[u] * n[w]];
+            for &[i, j, k] in &self.f {
+                let (pa, pb, pc) = (self.v[i as usize], self.v[j as usize], self.v[k as usize]);
+                let nrm = cross(sub(pb, pa), sub(pc, pa));
+                if nrm[ax].abs() < 1e-30 {
+                    continue;
+                }
+                let sign = if nrm[ax] < 0.0 { 1 } else { -1 };
+                let (umin, umax) = (pa[u].min(pb[u]).min(pc[u]), pa[u].max(pb[u]).max(pc[u]));
+                let (wmin, wmax) = (pa[w].min(pb[w]).min(pc[w]), pa[w].max(pb[w]).max(pc[w]));
+                let iu0 = (((umin - o[u]) / h).floor().max(0.0)) as usize;
+                let iu1 = (((umax - o[u]) / h).ceil() as usize).min(n[u] - 1);
+                let iw0 = (((wmin - o[w]) / h).floor().max(0.0)) as usize;
+                let iw1 = (((wmax - o[w]) / h).ceil() as usize).min(n[w] - 1);
+                for iu in iu0..=iu1 {
+                    let pu = coord(u, iu);
+                    for iw in iw0..=iw1 {
+                        let pw = coord(w, iw);
+                        // barycentric coordinates in the (u, w) projection
+                        let d =
+                            (pb[w] - pc[w]) * (pa[u] - pc[u]) + (pc[u] - pb[u]) * (pa[w] - pc[w]);
+                        if d.abs() < 1e-30 {
+                            continue;
+                        }
+                        let l1 =
+                            ((pb[w] - pc[w]) * (pu - pc[u]) + (pc[u] - pb[u]) * (pw - pc[w])) / d;
+                        let l2 =
+                            ((pc[w] - pa[w]) * (pu - pc[u]) + (pa[u] - pc[u]) * (pw - pc[w])) / d;
+                        let l3 = 1.0 - l1 - l2;
+                        if l1 < 0.0 || l2 < 0.0 || l3 < 0.0 {
+                            continue;
+                        }
+                        let t = l1 * pa[ax] + l2 * pb[ax] + l3 * pc[ax];
+                        lines[iu * n[w] + iw].push((t, sign));
+                    }
+                }
+            }
+            for l in lines.iter_mut() {
+                l.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
+            }
+            lines
+        };
+        let rays = [cast(0), cast(1), cast(2)];
+        let idx = |i: usize, j: usize, k: usize| (i * n[1] + j) * n[2] + k;
+        // inside/outside from the x rays (winding number > 0)
+        let mut inside = vec![false; n[0] * n[1] * n[2]];
+        for j in 0..n[1] {
+            for k in 0..n[2] {
+                let line = &rays[0][j * n[2] + k];
+                let (mut wnd, mut c) = (0i32, 0usize);
+                for i in 0..n[0] {
+                    let x = coord(0, i);
+                    while c < line.len() && line[c].0 < x {
+                        wnd += line[c].1;
+                        c += 1;
+                    }
+                    inside[idx(i, j, k)] = wnd > 0;
+                }
+            }
+        }
+        // exact crossing on the grid edge from sample `g` one step along `ax`
+        let crossing = |ax: usize, g: [usize; 3]| -> V3 {
+            let (u, w) = ((ax + 1) % 3, (ax + 2) % 3);
+            let line = &rays[ax][g[u] * n[w] + g[w]];
+            let (t0, t1) = (coord(ax, g[ax]), coord(ax, g[ax] + 1));
+            let hits: Vec<f64> = line
+                .iter()
+                .filter(|c| c.0 >= t0 && c.0 <= t1)
+                .map(|c| c.0)
+                .collect();
+            let t = if hits.is_empty() {
+                0.5 * (t0 + t1)
+            } else {
+                hits.iter().sum::<f64>() / hits.len() as f64
+            };
+            let mut p = [coord(0, g[0]), coord(1, g[1]), coord(2, g[2])];
+            p[ax] = t;
+            p
+        };
+        // one vertex per cell whose corners disagree
+        let mut cell_v = vec![u32::MAX; n[0] * n[1] * n[2]];
+        let mut out = Mesh::default();
+        for i in 0..n[0] - 1 {
+            for j in 0..n[1] - 1 {
+                for k in 0..n[2] - 1 {
+                    let mut sum = [0.0; 3];
+                    let mut cnt = 0usize;
+                    for ax in 0..3 {
+                        for e in 0..4 {
+                            let mut g = [i, j, k];
+                            g[(ax + 1) % 3] += e & 1;
+                            g[(ax + 2) % 3] += e >> 1;
+                            let mut g2 = g;
+                            g2[ax] += 1;
+                            if inside[idx(g[0], g[1], g[2])] != inside[idx(g2[0], g2[1], g2[2])] {
+                                sum = add(sum, crossing(ax, g));
+                                cnt += 1;
+                            }
+                        }
+                    }
+                    if cnt > 0 {
+                        cell_v[idx(i, j, k)] = out.v.len() as u32;
+                        out.v.push(scale(sum, 1.0 / cnt as f64));
+                    }
+                }
+            }
+        }
+        // one quad per sign-changing grid edge, oriented outward
+        for i in 1..n[0] - 1 {
+            for j in 1..n[1] - 1 {
+                for k in 1..n[2] - 1 {
+                    for ax in 0..3 {
+                        let mut g2 = [i, j, k];
+                        g2[ax] += 1;
+                        if g2[ax] >= n[ax] {
+                            continue;
+                        }
+                        let a_in = inside[idx(i, j, k)];
+                        if a_in == inside[idx(g2[0], g2[1], g2[2])] {
+                            continue;
+                        }
+                        let (u, w) = ((ax + 1) % 3, (ax + 2) % 3);
+                        let cell = |du: usize, dw: usize| -> u32 {
+                            let mut c = [i, j, k];
+                            c[u] = c[u] + du - 1;
+                            c[w] = c[w] + dw - 1;
+                            cell_v[idx(c[0], c[1], c[2])]
+                        };
+                        let mut q = [cell(0, 0), cell(1, 0), cell(1, 1), cell(0, 1)];
+                        if q.contains(&u32::MAX) {
+                            continue;
+                        }
+                        if !a_in {
+                            q.reverse();
+                        }
+                        let p = |id: u32| out.v[id as usize];
+                        if norm(sub(p(q[0]), p(q[2]))) < norm(sub(p(q[1]), p(q[3]))) {
+                            out.f.push([q[0], q[1], q[2]]);
+                            out.f.push([q[0], q[2], q[3]]);
+                        } else {
+                            out.f.push([q[0], q[1], q[3]]);
+                            out.f.push([q[1], q[2], q[3]]);
+                        }
+                    }
+                }
+            }
+        }
+        // Taubin smoothing (lambda/mu) over the vertex graph
+        let mut nb: Vec<Vec<u32>> = vec![Vec::new(); out.v.len()];
+        for &[a, b, c] in &out.f {
+            for (x, y) in [(a, b), (b, c), (c, a)] {
+                if !nb[x as usize].contains(&y) {
+                    nb[x as usize].push(y);
+                }
+                if !nb[y as usize].contains(&x) {
+                    nb[y as usize].push(x);
+                }
+            }
+        }
+        for it in 0..2 * smooth_iters {
+            let f = if it % 2 == 0 { 0.5 } else { -0.53 };
+            let prev = out.v.clone();
+            for (vi, ns) in nb.iter().enumerate() {
+                if ns.is_empty() {
+                    continue;
+                }
+                let mut m = [0.0; 3];
+                for &q in ns {
+                    m = add(m, prev[q as usize]);
+                }
+                m = scale(m, 1.0 / ns.len() as f64);
+                out.v[vi] = add(prev[vi], scale(sub(m, prev[vi]), f));
+            }
+        }
+        out
+    }
+}
+
+/// Ellipsoid spanning the mesh's extent along its principal axes (a smooth stand-in for a
+/// small, badly simplified part; visual use only).
+pub fn pca_ellipsoid(m: &Mesh, shrink: f64, rings: usize, segs: usize) -> Mesh {
+    let (mean, mut axes, _) = m.pca();
+    if det(&axes) < 0.0 {
+        for r in axes.iter_mut() {
+            r[2] = -r[2];
+        }
+    }
+    let mut c = mean;
+    let mut radii = [0.0; 3];
+    for k in 0..3 {
+        let e = col(&axes, k);
+        let ts: Vec<f64> = m.v.iter().map(|&p| dot(sub(p, mean), e)).collect();
+        let (t0, t1) = minmax(&ts);
+        c = add(c, scale(e, 0.5 * (t0 + t1)));
+        radii[k] = 0.5 * (t1 - t0) * shrink;
+    }
+    ellipsoid([0.0; 3], radii, rings, segs).transformed(&Pose::new(axes, c))
 }
 
 pub fn minmax(x: &[f64]) -> (f64, f64) {
@@ -414,7 +648,8 @@ pub fn cone(base: V3, dir: V3, len: f64, r0: f64, n: usize) -> Mesh {
     m
 }
 
-/// Curved hair made of `segs` cone frusta bending from `dir0` to `dir1`.
+/// Curved hair of total length `len`: `segs` cone frusta bending from `dir0` to `dir1`, then
+/// a short tip.
 pub fn curved_hair(base: V3, dir0: V3, dir1: V3, len: f64, r0: f64, segs: usize) -> Mesh {
     let mut m = Mesh::default();
     let mut p = base;
@@ -444,7 +679,7 @@ pub fn curved_hair(base: V3, dir0: V3, dir1: V3, len: f64, r0: f64, segs: usize)
             }
         }
         ring_start = Some(start);
-        p = add(p, scale(d, len / segs as f64));
+        p = add(p, scale(d, len / (segs + 1) as f64));
     }
     let tip = m.v.len() as u32;
     m.v.push(p);

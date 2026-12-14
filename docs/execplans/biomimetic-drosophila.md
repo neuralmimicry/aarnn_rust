@@ -220,6 +220,10 @@ Each milestone is independently verifiable. None changes the running fleet befor
 - [x] 2026-12-14 08:55–09:01Z: Renders of the new and the legacy fly from the same viewpoints, in `docs/research/drosophila-body-renders/`.
 - [x] 2026-12-14 09:03Z: Generator dead code removed; the regenerated outputs are byte-identical.
 - [x] M1 body, on the laptop. D3 decided. **Not done:** the soak-class host measurement (the cluster is off limits during the 24 h soak; move it to M6), and the owner's review of the renders.
+- [x] 2026-12-14 09:10Z: M1b started: an appearance pass from the coordinator's review of the M1 renders (wings, abdomen, palette, bristles, ocelli, head close-up). Visual nodes only.
+- [x] 2026-12-14 09:10–09:18Z: Mesh diagnosis. The NeuroMechFly simplified meshes contain zero-volume fins (fold-backs and non-manifold edges); these are the "thin flaps" and the face seam. Visual-only remesh written (D10).
+- [x] 2026-12-14 09:18–09:32Z: Palette, abdomen bands, named bristles, ocelli, antennae, retracted proboscis, flat glassy wings and the fitted wing fold (D10–D13). Five views re-rendered several times; the final set is in `docs/research/drosophila-body-renders/new_*.jpg`.
+- [x] 2026-12-14 09:33–09:39Z: Physics check against M1. The `--report` masses, COM, rows, stance and the PROTO's `physics` and `boundingObject` nodes are unchanged; only the wing rest angles and the wing stroke lower limits differ. A repeat of the S = 8, L³ position-hold run gives the same stance (1.183 real mm, tilt 0.048°, 6 contacts, joint drift 0.0057 rad) at 22.95 / 26.50 ms median / p95 (M1: 24.97 / 28.42 ms).
 
 ### M1 results (2026-12-14, laptop)
 
@@ -261,26 +265,37 @@ Against the budgets: in torque mode, the M2 muscle mode, the new body costs 10.7
 
 Mass (S = 8, L³): 1.0043 mg real (5.14 × 10⁻⁴ kg model). Fractions: thorax with wings and halteres 31.4 %, head 14.8 %, abdomen 44.8 %, legs 1.51 % each. The masses are NeuroMechFly v2's. At flybody's densities the head would be 0.122 mg (NeuroMechFly 0.150), the abdomen 0.382 mg (0.450), the thorax 0.340 mg (0.307) and three legs 0.056 mg (0.043). Stance height is 1.18 real mm at the thorax origin.
 
-Renders (1280 × 960, software GL under xvfb), in `docs/research/drosophila-body-renders/`: `new_{side,top,front,threequarter,head}.jpg` and `legacy_{side,top,front,threequarter,head}.jpg`, from the same camera positions.
+Renders (1280 × 960, software GL under xvfb), in `docs/research/drosophila-body-renders/`: `new_{side,top,front,threequarter,head}.jpg` and `legacy_{side,top,front,threequarter,head}.jpg`, from the same camera positions. The `new_*` files are the M1b body (the M1 versions are in the git history at commit `e7c60053`).
 
-Anatomy checklist (new body):
+Anatomy checklist (new body, as of M1b):
 
 | feature | status | gap |
 |---|---|---|
-| Proportions | NeuroMechFly v2 meshes (micro-CT of an adult female), scaled uniformly | none at this level of detail |
+| Proportions | NeuroMechFly v2 meshes (micro-CT of an adult female), scaled uniformly; the head, thorax, abdomen and proboscis visuals are remeshed to remove the meshes' fins (D10) | none at this level of detail |
 | Head: compound eyes | red, hexagonal ommatidial texture, 721 facets per eye (the NeuroMechFly count) | the facets are a texture with a normal map, not geometry |
-| Head: antennae, arista | pedicel and funiculus meshes, feathery arista with procedural branches | rigid; Johnston's organ comes with M3 |
-| Head: proboscis | rostrum and haustellum meshes | rigid; no labellum |
-| Head: ocelli, head bristles | ocellar triangle in the head texture; dark head bristles | the ocelli read as a dark patch, not three lenses; the simplified head mesh shows thin flaps in close-up |
-| Thorax | tan, with dark macrochaetae (12 sites per side) and microchaetae dots in the texture | bristle sites are approximate, not checked one by one against the named chaetotaxy |
-| Abdomen | NeuroMechFly segment meshes (A1+A2, A3–A6), black tergite bands on tan | one pitch joint (flybody's seven are lumped); the terminal segment's colour (from `visuals.yaml`) looks too orange; sex is not modelled |
-| Wings | clear membrane (alpha 0.16) with costa, L1–L6, humeral, anterior and posterior crossveins and a marginal fringe; folded flat over the abdomen at rest; 3 motors each | the venation is drawn procedurally on the NeuroMechFly wing outline, not traced from a specimen; the wings are faint at fleet distance; kinematic (no physics); no aerodynamics yet (M2/M5) |
+| Head: antennae, arista | scape and pedicel, a rounded funiculus (an ellipsoid fitted to the NeuroMechFly funiculus) and a feathery arista with procedural branches | smooth fitted shapes, not the scanned surfaces; rigid; Johnston's organ comes with M3 |
+| Head: proboscis | rostrum and haustellum meshes, folded under the head at rest, labellum visible under the face (D11) | visual only and fixed in the retracted pose; extension needs a proboscis joint (later) |
+| Head: ocelli, head bristles | three small glossy dark ocelli in a triangle on the vertex; 7 named bristles per side (ocellar, postvertical, inner and outer vertical, proclinate orbital, two reclinate orbitals) | no pigmented ocellar triangle around the lenses; bristle sites are placed by rule, not traced from a specimen |
+| Thorax | yellowish-brown, the scutum duller and browner than the head; 12 named macrochaetae per side (2 humerals, 2 notopleurals, 2 supra-alars, 2 post-alars, 2 dorsocentrals, 2 scutellars), 0.28–0.45 × the thorax length, curved back; microchaetae as a fine dark stipple in the texture | sites come from fractions of the thorax bounding box, not traced; the stipple is a planar projection and smears on the steep pleura |
+| Abdomen | NeuroMechFly segment meshes (A1+A2, A3–A6); female pattern: warm yellow-tan tergites with dark brown-black bands on the posterior margin of each tergite, broadest dorsally and narrowing laterally; the terminal segment is banded with a dark tip | one pitch joint (flybody's seven are lumped); female only: a male variant (A5–A6 solid black) is a later option; from above, the A1+A2 mesh shows a pale step where it meets A3 |
+| Wings | glassy smoky-grey membrane (alpha 0.30, roughness 0.08) with dark costa, L1–L6, humeral, anterior and posterior crossveins and a marginal fringe; folded over the abdomen at rest, left over right (D12, D13); 3 motors each | the venation is procedural on the NeuroMechFly outline, not traced from a specimen; the flat rigid membrane rises about 10° above the abdomen toward the tip; the basal 45 % of each wing passes into the thorax side because the hinge sits low; kinematic (no physics); no aerodynamics yet (M2/M5) |
 | Halteres | knobbed NeuroMechFly meshes | rigid; sensor model in M3 |
-| Legs | coxa, trochanter-femur, tibia, tarsomere 1, tarsomeres 2–5; hairy; 7 motors and 1 passive joint each | the trochanter is fused with the femur and tarsomeres 2–5 are fused (one passive joint instead of four) |
+| Legs | pale tan, darker distally; coxa, trochanter-femur, tibia, tarsomere 1, tarsomeres 2–5; short light-brown hairs; 7 motors and 1 passive joint each | the trochanter is fused with the femur and tarsomeres 2–5 are fused (one passive joint instead of four) |
 | Claws, pulvilli | dark curved claws and pale pulvilli on every leg | visual only; contact is a sphere at the tarsal tip |
 | Neck | 3 motors | none |
 | Joint ranges | front legs from the musculoskeletal model (Özdil 2026); middle and hind ThC and all TiTa from flybody widths centred on the neutral pose | the middle and hind CTr and FTi reuse the front-leg (T1) ranges until T2/T3 data are used |
 | Neutral pose | NeuroMechFly neutral pose on six tarsi | the mid-leg FTi neutral is 99.3° instead of 103.0° so that all six tips touch the floor (D7) |
+
+M1b before → after (the coordinator's review of the M1 renders; the target is a photograph of a resting female):
+
+| item | M1 (before) | M1b (after) |
+|---|---|---|
+| Wings | nearly invisible: clear membrane (alpha 0.16), thin veins, the NeuroMechFly wing mesh's fins drew dark zigzags, and the NeuroMechFly rest pose put the wings 0.21–0.36 mm inside the body | flat two-sided membrane on the hull of the NeuroMechFly outline, smoky grey (alpha 0.30, roughness 0.08); veins thicker and dark brown (costa widest); a fitted fold lays both wings over the abdomen, left over right, with the abdomen bands visible through them |
+| Abdomen | cream tergites, black bands, an orange tip from `visuals.yaml` | warm yellow-tan tergites; dark brown-black bands on the posterior margins, broad dorsally and narrowing laterally; the tip is banded and dark (female) |
+| Palette | orange head and thorax; darker tan legs | head tan (0.68, 0.53, 0.31), thorax a duller brown (0.64, 0.50, 0.31), legs pale tan (0.80–0.84, 0.67–0.72, 0.45–0.51); the brick-red eyes are unchanged |
+| Bristles | spiky: hairs drew 1.25× their set length (a `curved_hair` step bug), thick (9 µm radius), black leg hairs, unnamed sites (20 of 24 thoracic sites found the surface) | 24 named thoracic macrochaetae and 14 head bristles, 5.5 µm radius, set lengths, curved back close to the cuticle; light-brown leg hairs; microchaetae as a dark stipple in the thorax texture |
+| Ocelli | a bone-shaped dark patch in the head texture | three small glossy dark lenses in a triangle on the vertex |
+| Head close-up | thin flaps and a vertical seam down the face (fins in the simplified head mesh); antennae as raw meshes; the proboscis at the NeuroMechFly pose, not folded | remeshed head without fins or seam; scape, pedicel and rounded funiculus with the arista; the proboscis folded under the head |
 
 The legacy fly, for comparison, is built from primitives: spheres and capsules, legs as separate capsules with gaps, eyes as clusters of red spheres, bands as boxes. It is Y-up and rotated into the world.
 
@@ -321,6 +336,9 @@ New names (`DrosophilaMelanogaster`, `network_drosophila_*_bio.json`) sit beside
 - 2026-12-14 (M1): The NeuroMechFly neutral pose does not put the six tarsal tips in one plane with the thorax level: the front tips sit 0.27 mm higher than the hind tips. The robot frame is the front–hind tip plane (thorax 5.4° nose-down in it), and the middle legs' FTi neutral moves 3.7° (D7).
 - 2026-12-14 (M1): The NeuroMechFly masses differ from flybody's: head 0.150 vs 0.122 mg, abdomen 0.450 vs 0.382 mg, thorax 0.307 vs 0.340 mg. The implied NeuroMechFly densities are 0.65–0.92 g/cm³. The body keeps the NeuroMechFly masses, so its fractions (head 14.8 %, thorax 31.4 %, abdomen 44.8 %) are NeuroMechFly's, not a textbook split.
 - 2026-12-14 (M1): The legacy fly costs 63.7 ms per step under today's laptop load (50.7 ms on 13 December). Compare costs within one session only.
+- 2026-12-14 (M1b): The NeuroMechFly `simplified_max2000faces` meshes contain zero-volume fins: surfaces that fold back on themselves, with non-manifold edges. They render as thin flaps, dark zigzags on the wings and a seam down the face. The physics (capsule fits and inertia from these meshes) is kept exactly as in M1; only the visuals are replaced (D10).
+- 2026-12-14 (M1b): The NeuroMechFly wing rest pose puts the wings 0.21 mm (right) and 0.36 mm (left) inside the thorax and abdomen, with their medial margins 0.65 mm past the midline. Seen from above, the M1 wings were hidden in the body; this, not only the low alpha, made them look absent.
+- 2026-12-14 (M1b): `curved_hair` drew every hair 1.25× its set length (5 steps of `len / 4`). Fixed; the arista branches and claws were rescaled to keep their M1 size.
 
 ## Decision Log
 
@@ -333,7 +351,13 @@ New names (`DrosophilaMelanogaster`, `network_drosophila_*_bio.json`) sit beside
 - **D7 (2026-12-14, M1):** stance. The robot frame is the plane through the front and hind tarsal tips (thorax 5.43° nose-down in it), and the middle legs' FTi neutral changes from 103.00° to 99.32° so that all six tips touch (residual 3.5e-7 mm). This is the smallest change found to the NeuroMechFly neutral pose.
 - **D8 (2026-12-14, M1):** inertia regularisation. Each solid's principal moments are bounded at ≥ 1/12 of the largest (and the triangle inequality is kept). This changes only rotational inertia about the long axis of thin leg segments. It removes the Webots edge-case warnings and does not change masses or centres of mass.
 - **D9 (2026-12-14, M1):** joint ranges. Front legs use the musculoskeletal model (Özdil 2026), widened only where the neutral angle fell outside. Middle and hind ThC and all TiTa use flybody's range widths centred on the neutral pose. Middle and hind CTr and FTi reuse the front-leg ranges until T2/T3 musculoskeletal data are used. The passive tarsal joint uses flybody's ±0.36 rad. Neck and abdomen use flybody's ranges with the axis signs mapped. Passive stiffness and damping are flybody's values, Froude-scaled. The brief named Hooper et al. 2009 as the source; flybody's values were used as the nearest packaged per-joint set, and checking them against Hooper's measurements is open.
+- **D10 (2026-12-14, M1b):** visual-only remeshing. The head, thorax, abdomen segments and proboscis are shown as remeshed copies of the NeuroMechFly meshes: inside/outside from the winding number along axis-aligned rays (fins cancel), surface nets on a grid sized for a target face count (5000 for the head and thorax, 2000 per abdomen segment, 2500 for the proboscis), with exact ray crossings as vertices, then Taubin smoothing. Masses, inertia, capsules and bounding objects are still computed from the source meshes, so the physics is unchanged.
+- **D11 (2026-12-14, M1b):** the proboscis visual is posed retracted (folded under the head) and fixed to the head; the head collider is unchanged and still excludes it. Proboscis extension needs its own joint and motor neuron, which is later work.
+- **D12 (2026-12-14, M1b):** wings are a flat, two-sided membrane (64 × 14 grid) on the convex hull of the NeuroMechFly wing outline, with the venation, tint and fringe in a texture whose UVs match the hull. Membrane alpha 0.30 and roughness 0.08 for a glassy sheen. The venation is procedural (costa, L1–L6, humeral, anterior and posterior crossveins), not traced from a specimen.
+- **D13 (2026-12-14, M1b):** wing fold rest pose. A grid search over stroke, deviation and pitch corrections to the NeuroMechFly rest lays each wing on a height map of the thorax and abdomen with ≥ 0.01 mm clearance over the distal 55 % of the span and the medial margin 0.30 mm past the midline. The right wing is fitted first and added to the height map; the left wing lies over it. Rest angles (rad, stroke / deviation / pitch): right −1.508 / −0.100 / −0.154, left −1.483 / 0.075 / 0.146 (NeuroMechFly −1.833 / −0.250 / −0.104). The stroke lower limits follow the rest (rest − 0.05 rad). The wings are kinematic (D6), so this changes no ODE rows and no mass.
+- **D14 (2026-12-14, M1b):** palette. Hues move from `visuals.yaml` toward a resting female *D. melanogaster*: head (0.68, 0.53, 0.31), thorax (0.64, 0.50, 0.31), legs (0.80–0.84, 0.67–0.72, 0.45–0.51), abdomen tan (0.78, 0.61, 0.36) with bands (0.10, 0.07, 0.045). The eyes and the arista keep the `visuals.yaml` colours.
 
 ## Outcomes & Retrospective
 
 - **M1 (2026-12-14, laptop):** the new body stands level on six tarsi for 120 s in every stable mode, with 52 anatomically named motors, 6 passive tarsal joints, primitive-only collision and textured NeuroMechFly meshes. In torque mode, the mode the muscles will use, it costs 10.7–12.5 ms per agent step against 63.7 ms for the legacy fly in the same session. Still open from M1: the soak-host measurement (M6), the owner's review of the renders, T2/T3-specific CTr and FTi ranges, and a check of the passive parameters against Hooper et al. 2009. Nothing in the fleet uses the body yet.
+- **M1b (2026-12-14, laptop):** appearance pass from the coordinator's review: glassy wings with dark veins folded over the abdomen, a female abdomen pattern, a duller palette, named bristles at the right thickness, three lens ocelli, and a head close-up without flaps or seam, with segmented antennae and a folded proboscis. The physics is unchanged (same report and physics nodes; same stance in the hold run). Still open: traced venation, an ocellar triangle, scanned antennal shapes, the wing base passing into the thorax side, the male variant, and the owner's review of the new renders.

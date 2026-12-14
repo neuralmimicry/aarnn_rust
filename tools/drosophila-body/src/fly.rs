@@ -537,14 +537,21 @@ pub fn build(a: &Assets, out: &mut Out) -> io::Result<Part> {
     let thorax_rig = a.body("c_thorax")?;
     let mut root = Part::new("thorax", Pose::ident());
     // thorax cuticle
-    let mut th = a.mesh("c_thorax")?;
+    let th = a.mesh("c_thorax")?;
     let mut inert = Inertial::from_mesh(&th, thorax_rig.mass);
     let (lo, hi) = th.bbox();
-    th.set_uv_planar([1.0, 0.0, 0.0], [0.0, 1.0, 0.0]);
-    let bristles = thorax_bristles(&th, lo, hi);
     root.geoms.push(Geom::Capsule(th.fit_capsule(0.75)));
+    // visual: the source rebuilt without its fins and slivers (mass and collider above)
+    let mut thv = th.remeshed(REMESH_TRUNK, REMESH_SMOOTH);
+    thv.set_uv_planar([1.0, 0.0, 0.0], [0.0, 1.0, 0.0]);
+    let bristles = thorax_bristles(&thv, lo, hi);
+    out.notes.push(format!(
+        "remeshed thorax visual: {} -> {} faces",
+        th.f.len(),
+        thv.f.len()
+    ));
     root.visuals
-        .push(out.vis("thorax", th, &prov_nmf, "THORAX"));
+        .push(out.vis("thorax", thv, &prov_nmf, "THORAX"));
     root.visuals
         .push(out.vis("thorax_bristles", bristles, prov_own, "BRISTLE"));
     // halteres (rigid, with the manual neutral angles)
@@ -565,12 +572,17 @@ pub fn build(a: &Assets, out: &mut Out) -> io::Result<Part> {
     }
     root.visuals
         .push(out.vis("halteres", halteres, &prov_nmf, "HALTERE"));
-    // wings: kinematic hinge chains; their mass is lumped into the thorax (decision D2)
-    for right in [false, true] {
-        let (chain, wi) = wing(a, right, out, &prov_nmf)?;
+    // wings: kinematic hinge chains; their mass is lumped into the thorax (decision D2).
+    // Folded rest pose: the right wing on the abdomen, the left wing over it.
+    let mut top = body_top(a)?;
+    let mut chains = Vec::new();
+    for right in [true, false] {
+        let (chain, wi) = wing(a, right, out, &prov_nmf, &mut top)?;
         inert = inert.add(&wi);
-        root.children.push(chain);
+        chains.push(chain);
     }
+    chains.reverse();
+    root.children.extend(chains);
     root.inertial = inert;
     root.children
         .push(neck_and_head(a, out, &prov_nmf, prov_own)?);
@@ -582,22 +594,21 @@ pub fn build(a: &Assets, out: &mut Out) -> io::Result<Part> {
     Ok(root)
 }
 
+/// Visual-only remeshing budgets (triangles) and Taubin smoothing passes.
+const REMESH_TRUNK: usize = 5000;
+const REMESH_SEGMENT: usize = 2000;
+const REMESH_SMOOTH: usize = 6;
+
 fn textures_and_apps(a: &Assets, out: &mut Out) {
-    let eye = a.color("eye", [0.67, 0.21, 0.12, 1.0]);
-    let ht = a.color("headthorax", [0.59, 0.39, 0.12, 1.0]);
-    let ap = a.color("antennaproboscis", [0.59, 0.39, 0.12, 1.0]);
+    // Palette (M1b review): visuals.yaml hues moved toward a resting female D. melanogaster.
+    // Head and thorax yellowish-brown rather than orange (the scutum duller and browner),
+    // legs pale tan, abdomen warm yellow-tan with black posterior tergite bands; the eyes
+    // keep the visuals.yaml brick red.
     let ar = a.color("arista", [0.26, 0.2, 0.16, 1.0]);
-    let hl = a.color("haltere", [0.59, 0.43, 0.24, 1.0]);
-    let wg = a.color("wing", [0.8, 0.8, 0.9, 0.3]);
-    let ab = a.color("abdomen12345", [0.59, 0.39, 0.12, 1.0]);
-    let ab6 = a.color("abdomen6", [0.39, 0.2, 0.0, 1.0]);
-    let cx = a.color("coxa", [0.59, 0.39, 0.12, 1.0]);
-    let fe = a.color("trochanterfemur", [0.63, 0.43, 0.16, 1.0]);
-    let ti = a.color("tibia", [0.67, 0.47, 0.2, 1.0]);
-    let ta = a.color("tarsus", [0.71, 0.51, 0.24, 1.0]);
     let rgb = |c: [f64; 4]| [c[0], c[1], c[2]];
-    let _ = (wg, ab);
-    // the eye texture is filled in by `eye_texture` once the eye extent is known
+    let thorax_c = [0.64, 0.50, 0.31, 1.0];
+    let head_c = [0.68, 0.53, 0.31, 1.0];
+    // the eye texture is filled in by `neck_and_head` once the eye extent is known
     out.app(
         "EYE",
         [1.0, 1.0, 1.0],
@@ -605,35 +616,33 @@ fn textures_and_apps(a: &Assets, out: &mut Out) {
         Some("eye_normal.png"),
         0.3,
     );
-    let _ = eye;
     out.textures.push((
         "thorax.png".into(),
-        texture::thorax(512, lift(ht, 1.12), 11),
+        texture::thorax(512, thorax_c, 11),
         false,
     ));
-    out.app("THORAX", [1.0, 1.0, 1.0], Some("thorax.png"), None, 0.45);
-    out.textures.push((
-        "head.png".into(),
-        texture::head(512, lift(ht, 1.12), 12),
-        false,
-    ));
+    out.app("THORAX", [1.0, 1.0, 1.0], Some("thorax.png"), None, 0.5);
+    out.textures
+        .push(("head.png".into(), texture::head(512, head_c, 12), false));
     out.app("HEAD", [1.0, 1.0, 1.0], Some("head.png"), None, 0.45);
-    out.app("ANTENNA", rgb(lift(ap, 1.1)), None, None, 0.5);
+    out.app("ANTENNA", [0.66, 0.52, 0.32], None, None, 0.55);
+    out.app("PROBOSCIS", [0.72, 0.60, 0.42], None, None, 0.55);
     out.app("ARISTA", rgb(ar), None, None, 0.5);
-    out.app("OCELLUS", [0.35, 0.12, 0.05], None, None, 0.12);
+    out.app("OCELLUS", [0.09, 0.045, 0.03], None, None, 0.08);
     out.app("BRISTLE", [0.07, 0.05, 0.035], None, None, 0.4);
-    out.app("HALTERE", rgb(lift(hl, 1.1)), None, None, 0.4);
-    // abdomen: tan tergites with black posterior bands (visuals.yaml gradient end as tan)
-    let tan = [0.82, 0.67, 0.47, 1.0];
-    let band = [0.11, 0.075, 0.05, 1.0];
+    out.app("LEG_HAIR", [0.20, 0.14, 0.09], None, None, 0.5);
+    out.app("HALTERE", [0.82, 0.74, 0.55], None, None, 0.4);
+    // abdomen: female pattern, black bands on the posterior margin of each tergite
+    let tan = [0.78, 0.61, 0.36, 1.0];
+    let band = [0.10, 0.07, 0.045, 1.0];
     out.textures.push((
         "abdomen.png".into(),
-        texture::abdomen(512, tan, band, 0.42, 21),
+        texture::abdomen(512, tan, band, 0.40, 0.0, 21),
         false,
     ));
     out.textures.push((
         "abdomen_tip.png".into(),
-        texture::abdomen(512, lift(ab6, 1.6), band, 0.75, 22),
+        texture::abdomen(512, tan, band, 0.55, 0.22, 22),
         false,
     ));
     out.app("ABDOMEN", [1.0, 1.0, 1.0], Some("abdomen.png"), None, 0.5);
@@ -645,32 +654,21 @@ fn textures_and_apps(a: &Assets, out: &mut Out) {
         0.5,
     );
     for (key, c, seed) in [
-        ("COXA", cx, 31u64),
-        ("FEMUR", fe, 32),
-        ("TIBIA", ti, 33),
-        ("TARSUS", ta, 34),
+        ("COXA", [0.80, 0.68, 0.47, 1.0], 31u64),
+        ("FEMUR", [0.82, 0.70, 0.49, 1.0], 32),
+        ("TIBIA", [0.84, 0.72, 0.51, 1.0], 33),
+        ("TARSUS", [0.80, 0.67, 0.45, 1.0], 34),
     ] {
         let file = format!("leg_{}.png", key.to_lowercase());
-        let distal = [c[0] * 0.72, c[1] * 0.66, c[2] * 0.6, 1.0];
-        out.textures.push((
-            file.clone(),
-            texture::leg(256, 128, lift(c, 1.1), distal, seed),
-            false,
-        ));
+        let distal = [c[0] * 0.84, c[1] * 0.80, c[2] * 0.76, 1.0];
+        out.textures
+            .push((file.clone(), texture::leg(256, 128, c, distal, seed), false));
         out.app(key, [1.0, 1.0, 1.0], Some(&file), None, 0.5);
     }
     out.app("CLAW", [0.06, 0.04, 0.03], None, None, 0.3);
     out.app("PULVILLUS", [0.86, 0.80, 0.64], None, None, 0.6);
-    out.app("WING", [1.0, 1.0, 1.0], Some("wing.png"), None, 0.2);
-}
-
-fn lift(c: [f64; 4], f: f64) -> [f64; 4] {
-    [
-        (c[0] * f).min(1.0),
-        (c[1] * f).min(1.0),
-        (c[2] * f).min(1.0),
-        c[3],
-    ]
+    // glassy wings: low roughness for a sheen; the tint and veins are in the texture
+    out.app("WING", [1.0, 1.0, 1.0], Some("wing.png"), None, 0.08);
 }
 
 /// Point on the top surface of `m` at bbox fractions (fx from the anterior end, fy of the
@@ -682,41 +680,60 @@ fn top_point(m: &Mesh, lo: V3, hi: V3, fx: f64, fy: f64) -> Option<(V3, V3)> {
     m.ray_down(x, y)
 }
 
-/// Thoracic macrochaetae (dorsocentral, scutellar, supra-alar, post-alar, notopleural,
-/// humeral, presutural), mirrored left/right, curving back over the notum.
+/// Thoracic macrochaetae, mirrored left/right: 2 humerals, 2 notopleurals, 2 supra-alars,
+/// 2 post-alars, 2 dorsocentrals and 2 scutellars per side. Lengths are fractions of the
+/// thorax length (0.28-0.45); each bristle leaves the cuticle at a low angle and curves back.
 fn thorax_bristles(th: &Mesh, lo: V3, hi: V3) -> Mesh {
+    let tl = hi[0] - lo[0];
+    // (fx from the anterior end, fy of the half-width, length / thorax length)
     let sites: [(f64, f64, f64); 12] = [
-        (0.42, 0.26, 0.30), // anterior dorsocentral
-        (0.60, 0.27, 0.34), // posterior dorsocentral
-        (0.84, 0.30, 0.42), // basal scutellar
-        (0.93, 0.12, 0.45), // apical scutellar
-        (0.40, 0.62, 0.26), // anterior supra-alar
-        (0.52, 0.70, 0.26), // posterior supra-alar
-        (0.68, 0.62, 0.28), // post-alar
-        (0.74, 0.52, 0.24), // inner post-alar
-        (0.24, 0.80, 0.24), // anterior notopleural
-        (0.32, 0.84, 0.22), // posterior notopleural
-        (0.12, 0.76, 0.20), // humeral
-        (0.30, 0.60, 0.22), // presutural
+        (0.10, 0.78, 0.28), // anterior humeral
+        (0.15, 0.86, 0.28), // posterior humeral
+        (0.26, 0.86, 0.30), // anterior notopleural
+        (0.34, 0.88, 0.30), // posterior notopleural
+        (0.42, 0.70, 0.32), // anterior supra-alar
+        (0.53, 0.74, 0.34), // posterior supra-alar
+        (0.66, 0.66, 0.34), // anterior post-alar
+        (0.74, 0.54, 0.36), // posterior post-alar
+        (0.44, 0.26, 0.36), // anterior dorsocentral
+        (0.62, 0.27, 0.40), // posterior dorsocentral
+        (0.84, 0.30, 0.40), // anterior (basal) scutellar
+        (0.93, 0.12, 0.45), // posterior (apical) scutellar
     ];
     let mut m = Mesh::default();
-    for &(fx, fy, len) in &sites {
+    for &(fx, fy, frac) in &sites {
         for s in [1.0, -1.0] {
-            if let Some((p, n)) = top_point(th, lo, hi, fx, fy * s) {
-                let lat = [0.0, s * 0.25, 0.0];
-                let d0 = normalize(add(add(scale(n, 0.7), [-0.65, 0.0, 0.0]), lat));
-                let d1 = normalize(add(add(scale(n, 0.1), [-1.0, 0.0, -0.1]), lat));
-                m.append(&curved_hair(sub(p, scale(n, 0.005)), d0, d1, len, 0.009, 4));
+            // lateral sites can fall outside the narrower parts of the notum: step inward
+            let hit = (0..8).find_map(|k| top_point(th, lo, hi, fx, (fy - 0.05 * k as f64) * s));
+            if let Some((p, n)) = hit {
+                let lat = [0.0, s * 0.18, 0.0];
+                let d0 = normalize(add(add(scale(n, 0.45), [-0.9, 0.0, 0.0]), lat));
+                let d1 = normalize(add(add(scale(n, -0.05), [-1.0, 0.0, -0.15]), lat));
+                m.append(&curved_hair(
+                    sub(p, scale(n, 0.004)),
+                    d0,
+                    d1,
+                    frac * tl,
+                    0.0055,
+                    5,
+                ));
             }
         }
     }
     m
 }
 
+/// Visual rest pose of the proboscis (retracted): the rostrum drawn up into the head by
+/// `PROBOSCIS_LIFT` mm and pitched by `PROBOSCIS_ROSTRUM` rad, the haustellum folded by
+/// `PROBOSCIS_HAUSTELLUM` rad against it. Mass properties keep the NeuroMechFly pose.
+const PROBOSCIS_LIFT: f64 = 0.20;
+const PROBOSCIS_ROSTRUM: f64 = 0.15;
+const PROBOSCIS_HAUSTELLUM: f64 = -0.55;
+
 fn neck_and_head(a: &Assets, out: &mut Out, prov: &str, own: &str) -> io::Result<Part> {
     let hb = a.body("c_head")?;
-    // --- head capsule, proboscis
-    let mut cut = a.mesh("c_head")?;
+    // --- head capsule and proboscis: mass properties from the source meshes and pose
+    let cut = a.mesh("c_head")?;
     let mut inert = Inertial::from_mesh(&cut, hb.mass);
     let (hlo, hhi) = cut.bbox();
     let rostrum = a.body("c_rostrum")?;
@@ -728,11 +745,31 @@ fn neck_and_head(a: &Assets, out: &mut Out, prov: &str, own: &str) -> io::Result
     inert = inert.add(&Inertial::from_mesh(&rm, rostrum.mass).transformed(&rp));
     inert = inert.add(&Inertial::from_mesh(&hm, haust.mass).transformed(&hp));
     let mut collide = cut.clone();
-    cut.set_uv_planar([0.0, 1.0, 0.0], [0.0, 0.0, 1.0]);
-    let mut prob = rm.transformed(&rp);
-    prob.append(&hm.transformed(&hp));
-    prob.set_uv_planar([0.0, 1.0, 0.0], [0.0, 0.0, 1.0]);
-    cut.append(&prob);
+    // visual head capsule: rebuilt without the source's fins, slivers and midline crease
+    let mut headv = cut.remeshed(REMESH_TRUNK, REMESH_SMOOTH);
+    headv.set_uv_planar([0.0, 1.0, 0.0], [0.0, 0.0, 1.0]);
+    out.notes.push(format!(
+        "remeshed head visual: {} -> {} faces",
+        cut.f.len(),
+        headv.f.len()
+    ));
+    // visual proboscis, retracted and folded under the head
+    let y: V3 = [0.0, 1.0, 0.0];
+    let rpf = Pose::new(
+        mmul(&rp.r, &rot(y, PROBOSCIS_ROSTRUM)),
+        add(rostrum.pos, [0.0, 0.0, PROBOSCIS_LIFT]),
+    );
+    let hpf = rpf.mul(&Pose::new(
+        mmul(&haust.pose().r, &rot(y, PROBOSCIS_HAUSTELLUM)),
+        haust.pos,
+    ));
+    let mut prob = rm.remeshed(1400, 5).transformed(&rpf);
+    prob.append(&hm.remeshed(1100, 5).transformed(&hpf));
+    let plo = prob.bbox().0;
+    out.notes.push(format!(
+        "proboscis (retracted visual): lowest point {:.3} mm, head capsule lowest {:.3} mm",
+        plo[2], hlo[2]
+    ));
     // --- compound eyes
     let mut eyes = Mesh::default();
     let mut eye_ext = (0.0, 0.0);
@@ -765,9 +802,11 @@ fn neck_and_head(a: &Assets, out: &mut Out, prov: &str, own: &str) -> io::Result
         "eye texture: {} facets over {:.3} x {:.3} mm",
         a.n_ommatidia, eye_ext.0, eye_ext.1
     ));
-    // --- antennae: pedicel, funiculus (a3), arista with procedural side branches
+    // --- antennae: scape, pedicel and a rounded funiculus (third segment) as smooth solids
+    // spanning the NeuroMechFly pedicel and funiculus, plus the feathery arista
     let mut ant = Mesh::default();
     let mut aristae = Mesh::default();
+    let mut ant_bristles = Mesh::default();
     for right in [false, true] {
         let code = if right { "r" } else { "l" };
         let ped = a.body(&format!("{code}_pedicel"))?;
@@ -789,21 +828,29 @@ fn neck_and_head(a: &Assets, out: &mut Out, prov: &str, own: &str) -> io::Result
         inert = inert.add(&Inertial::from_mesh(&pm, ped.mass).transformed(&pp));
         inert = inert.add(&Inertial::from_mesh(&fm, fun.mass).transformed(&fp));
         inert = inert.add(&Inertial::from_mesh(&am, ari.mass).transformed(&ap));
-        ant.append(&pm.decimated(0.010).transformed(&pp));
-        ant.append(&fm.decimated(0.010).transformed(&fp));
+        let fw = fm.transformed(&fp);
+        let (sp, rim) = scape_pedicel(&pm.transformed(&pp), fw.pca().0);
+        ant.append(&sp);
+        ant.append(&pca_ellipsoid(&fw, 0.95, 10, 16));
+        ant_bristles.append(&rim);
         let aw = am.transformed(&ap);
         aristae.append(&arista_branches(&aw));
         aristae.append(&am.decimated(0.006).transformed(&ap));
     }
-    // --- ocelli and head bristles on the vertex
-    let (ocelli, hbr) = head_vertex(&collide, hlo, hhi);
+    // --- ocelli and head bristles on the vertex of the visible head
+    let mut surface = headv.clone();
+    surface.append(&eyes);
+    let (ocelli, mut hbr) = head_vertex(&surface, hlo, hhi);
+    hbr.append(&ant_bristles);
     // --- parts
     let mut head = Part::new("head", Pose::ident());
     // the cervical sclerite link takes 2 % of the head mass
     let link_m = 0.02 * inert.m;
     head.inertial = inert.scaled(0.98);
     head.geoms.push(Geom::Capsule(collide.fit_capsule(0.8)));
-    head.visuals.push(out.vis("head", cut, prov, "HEAD"));
+    head.visuals.push(out.vis("head", headv, prov, "HEAD"));
+    head.visuals
+        .push(out.vis("proboscis", prob, prov, "PROBOSCIS"));
     head.visuals.push(out.vis("eyes", eyes, prov, "EYE"));
     head.visuals.push(out.vis("antennae", ant, prov, "ANTENNA"));
     head.visuals
@@ -864,6 +911,54 @@ fn neck_and_head(a: &Assets, out: &mut Out, prov: &str, own: &str) -> io::Result
     Ok(link)
 }
 
+/// Splits the NeuroMechFly pedicel (which spans the scape and pedicel) along its long axis
+/// into a short scape at the head and a cup-shaped pedicel toward `distal_ref`; returns the
+/// two solids and four short bristles on the pedicel's distal rim.
+fn scape_pedicel(pw: &Mesh, distal_ref: V3) -> (Mesh, Mesh) {
+    let (mean, axes, _) = pw.pca();
+    let mut e1 = col(&axes, 0);
+    let e2 = col(&axes, 1);
+    let ts: Vec<f64> = pw.v.iter().map(|&p| dot(sub(p, mean), e1)).collect();
+    let (mut t0, mut t1) = minmax(&ts);
+    if dot(sub(distal_ref, mean), e1) < 0.0 {
+        e1 = scale(e1, -1.0);
+        (t0, t1) = (-t1, -t0);
+    }
+    let e2 = normalize(sub(e2, scale(e1, dot(e2, e1))));
+    let e3 = cross(e1, e2);
+    let half = |e: V3| {
+        let v: Vec<f64> = pw.v.iter().map(|&p| dot(sub(p, mean), e)).collect();
+        let (a, b) = minmax(&v);
+        0.5 * (b - a)
+    };
+    let (r2, r3) = (half(e2), half(e3));
+    let l = t1 - t0;
+    let frame = from_cols(e1, e2, e3);
+    let at = |t: f64| add(mean, scale(e1, t0 + t * l));
+    let mut m = ellipsoid([0.0; 3], [0.15 * l, 0.6 * r2, 0.6 * r3], 6, 12)
+        .transformed(&Pose::new(frame, at(0.14)));
+    m.append(
+        &ellipsoid([0.0; 3], [0.36 * l, 0.92 * r2, 0.92 * r3], 8, 14)
+            .transformed(&Pose::new(frame, at(0.62))),
+    );
+    let mut br = Mesh::default();
+    for k in 0..4 {
+        let ang = std::f64::consts::TAU * (k as f64 + 0.3) / 4.0;
+        let radial = add(scale(e2, ang.cos()), scale(e3, ang.sin()));
+        let b = add(
+            at(0.86),
+            add(
+                scale(e2, 0.75 * r2 * ang.cos()),
+                scale(e3, 0.75 * r3 * ang.sin()),
+            ),
+        );
+        let d0 = normalize(add(scale(radial, 0.8), scale(e1, 0.6)));
+        let d1 = normalize(add(scale(radial, 0.4), e1));
+        br.append(&curved_hair(b, d0, d1, 0.05, 0.003, 3));
+    }
+    (m, br)
+}
+
 /// Maps a flybody range onto our axis: same sign, flipped, or a symmetric envelope.
 fn map_range(our: V3, fb: V3, r: (f64, f64), mult: f64) -> (f64, f64, &'static str) {
     let d = dot(normalize(our), normalize(fb));
@@ -900,7 +995,7 @@ fn arista_branches(aw: &Mesh) -> Mesh {
     // about seven dorsal and four ventral branches, longest in the middle
     for k in 0..7 {
         let t = 0.30 + 0.09 * k as f64;
-        let l = len * (0.30 - 0.025 * (k as f64 - 2.0).abs());
+        let l = len * 1.33 * (0.30 - 0.025 * (k as f64 - 2.0).abs());
         let b = add(base, scale(ax, len * t));
         let d0 = normalize(add(scale(up, 0.9), scale(ax, 0.45)));
         let d1 = normalize(add(scale(up, 0.45), scale(ax, 0.9)));
@@ -908,7 +1003,7 @@ fn arista_branches(aw: &Mesh) -> Mesh {
     }
     for k in 0..4 {
         let t = 0.42 + 0.12 * k as f64;
-        let l = len * 0.18;
+        let l = len * 1.33 * 0.18;
         let b = add(base, scale(ax, len * t));
         let d0 = normalize(add(scale(up, -0.9), scale(ax, 0.45)));
         let d1 = normalize(add(scale(up, -0.4), scale(ax, 0.9)));
@@ -934,24 +1029,27 @@ fn head_vertex(head: &Mesh, lo: V3, hi: V3) -> (Mesh, Mesh) {
     let Some((tp, _)) = top else {
         return (oc, br);
     };
-    for (dx, dy) in [(0.035, 0.0), (-0.015, 0.035), (-0.015, -0.035)] {
+    // three small glossy ocelli in a triangle: the median one in front
+    for (dx, dy) in [(0.032, 0.0), (-0.012, 0.032), (-0.012, -0.032)] {
         if let Some((p, n)) = head.ray_down(tp[0] + dx, dy) {
             oc.append(&ellipsoid(
-                sub(p, scale(n, 0.004)),
-                [0.017, 0.017, 0.011],
+                sub(p, scale(n, 0.002)),
+                [0.015, 0.015, 0.011],
                 6,
-                10,
+                12,
             ));
         }
     }
-    // (dx from the vertex, |y| mm, length mm, direction)
-    let sites: [(f64, f64, f64, V3); 6] = [
-        (0.0, 0.05, 0.16, [0.6, 0.6, 0.6]),    // ocellar
-        (-0.06, 0.09, 0.14, [-0.8, 0.2, 0.4]), // postvertical
-        (-0.05, 0.20, 0.20, [-0.7, 0.4, 0.5]), // inner vertical
-        (-0.06, 0.28, 0.18, [-0.4, 0.8, 0.4]), // outer vertical
-        (0.08, 0.17, 0.12, [0.7, 0.2, 0.6]),   // posterior orbital
-        (0.14, 0.16, 0.11, [0.8, 0.2, 0.5]),   // anterior orbital
+    // (dx from the vertex, |y| mm, length mm, direction): ocellar, postvertical, inner and
+    // outer vertical, one proclinate and two reclinate orbitals per side
+    let sites: [(f64, f64, f64, V3); 7] = [
+        (0.010, 0.045, 0.13, [0.70, 0.55, 0.45]),   // ocellar
+        (-0.06, 0.060, 0.10, [-0.85, -0.25, 0.45]), // postvertical (converging)
+        (-0.05, 0.190, 0.17, [-0.75, 0.15, 0.50]),  // inner vertical
+        (-0.06, 0.270, 0.15, [-0.35, 0.85, 0.35]),  // outer vertical
+        (0.150, 0.170, 0.11, [0.80, 0.20, 0.55]),   // proclinate orbital
+        (0.110, 0.180, 0.09, [-0.60, 0.15, 0.70]),  // anterior reclinate orbital
+        (0.070, 0.185, 0.13, [-0.75, 0.15, 0.60]),  // posterior reclinate orbital
     ];
     for &(dx, y, len, d) in &sites {
         for s in [1.0, -1.0] {
@@ -963,7 +1061,7 @@ fn head_vertex(head: &Mesh, lo: V3, hi: V3) -> (Mesh, Mesh) {
                     dir,
                     d1,
                     len,
-                    0.007,
+                    0.005,
                     4,
                 ));
             }
@@ -990,12 +1088,19 @@ fn abdomen(a: &Assets, out: &mut Out, prov: &str) -> io::Result<Part> {
         if i > 0 {
             pose = pose.mul(&b.pose());
         }
-        let mut m = a.mesh(n)?;
+        let m = a.mesh(n)?;
         inert = inert.add(&Inertial::from_mesh(&m, b.mass).transformed(&pose));
-        m.set_uv_cylindrical([0.0; 3], [1.0, 0.0, 0.0], [0.0, 0.0, -1.0]);
-        fix_uv_seam(&mut m);
-        let mw = m.transformed(&pose);
-        all.append(&mw);
+        // the collider is fitted to the source vertices exactly as in M1 (including the
+        // vertices duplicated at the UV seam), so the boundingObject does not change
+        let mut src = m.clone();
+        src.set_uv_cylindrical([0.0; 3], [1.0, 0.0, 0.0], [0.0, 0.0, -1.0]);
+        fix_uv_seam(&mut src);
+        all.append(&src.transformed(&pose));
+        // visual: rebuilt without fins and slivers (mass and collider from the source)
+        let mut v = m.remeshed(REMESH_SEGMENT, REMESH_SMOOTH);
+        v.set_uv_cylindrical([0.0; 3], [1.0, 0.0, 0.0], [0.0, 0.0, -1.0]);
+        fix_uv_seam(&mut v);
+        let mw = v.transformed(&pose);
         let app = if i == names.len() - 1 {
             "ABDOMEN_TIP"
         } else {
@@ -1063,7 +1168,130 @@ pub fn fix_uv_seam(m: &mut Mesh) {
     }
 }
 
-fn wing(a: &Assets, right: bool, out: &mut Out, prov: &str) -> io::Result<(Part, Inertial)> {
+/// Height of the dorsal body surface (thorax and abdomen source meshes, thorax frame) on a
+/// regular xy grid.
+struct HeightMap {
+    lo: [f64; 2],
+    cell: f64,
+    nx: usize,
+    ny: usize,
+    z: Vec<f64>,
+}
+
+impl HeightMap {
+    fn at(&self, x: f64, y: f64) -> Option<f64> {
+        let i = ((x - self.lo[0]) / self.cell).floor();
+        let j = ((y - self.lo[1]) / self.cell).floor();
+        if i < 0.0 || j < 0.0 || i as usize >= self.nx || j as usize >= self.ny {
+            return None;
+        }
+        let z = self.z[i as usize * self.ny + j as usize];
+        if z.is_nan() {
+            None
+        } else {
+            Some(z)
+        }
+    }
+}
+
+fn body_top(a: &Assets) -> io::Result<HeightMap> {
+    let mut m = a.mesh("c_thorax")?;
+    let b12 = a.body("c_abdomen12")?;
+    let mut pose = b12.pose();
+    for (i, n) in [
+        "c_abdomen12",
+        "c_abdomen3",
+        "c_abdomen4",
+        "c_abdomen5",
+        "c_abdomen6",
+    ]
+    .iter()
+    .enumerate()
+    {
+        if i > 0 {
+            pose = pose.mul(&a.body(n)?.pose());
+        }
+        m.append(&a.mesh(n)?.transformed(&pose));
+    }
+    let (lo, hi) = m.bbox();
+    let cell = 0.02;
+    let nx = ((hi[0] - lo[0]) / cell).ceil() as usize;
+    let ny = ((hi[1] - lo[1]) / cell).ceil() as usize;
+    let mut z = vec![f64::NAN; nx * ny];
+    for i in 0..nx {
+        for j in 0..ny {
+            let (x, y) = (
+                lo[0] + (i as f64 + 0.5) * cell,
+                lo[1] + (j as f64 + 0.5) * cell,
+            );
+            if let Some((p, _)) = m.ray_down(x, y) {
+                z[i * ny + j] = p[2];
+            }
+        }
+    }
+    Ok(HeightMap {
+        lo: [lo[0], lo[1]],
+        cell,
+        nx,
+        ny,
+        z,
+    })
+}
+
+/// Lower and upper convex hulls of 2-D points, each in ascending x (monotone chain).
+fn hulls(pts: &mut [(f64, f64)]) -> (Vec<(f64, f64)>, Vec<(f64, f64)>) {
+    pts.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    let turn = |o: (f64, f64), a: (f64, f64), b: (f64, f64)| {
+        (a.0 - o.0) * (b.1 - o.1) - (a.1 - o.1) * (b.0 - o.0)
+    };
+    let mut lower: Vec<(f64, f64)> = Vec::new();
+    for &p in pts.iter() {
+        while lower.len() >= 2 && turn(lower[lower.len() - 2], lower[lower.len() - 1], p) <= 0.0 {
+            lower.pop();
+        }
+        lower.push(p);
+    }
+    let mut upper: Vec<(f64, f64)> = Vec::new();
+    for &p in pts.iter().rev() {
+        while upper.len() >= 2 && turn(upper[upper.len() - 2], upper[upper.len() - 1], p) <= 0.0 {
+            upper.pop();
+        }
+        upper.push(p);
+    }
+    upper.reverse();
+    (lower, upper)
+}
+
+/// Piecewise-linear value of a polyline (ascending x) at `x`, clamped at the ends.
+fn interp(h: &[(f64, f64)], x: f64) -> f64 {
+    if x <= h[0].0 {
+        return h[0].1;
+    }
+    for w in h.windows(2) {
+        if x <= w[1].0 {
+            let t = (x - w[0].0) / (w[1].0 - w[0].0).max(1e-12);
+            return w[0].1 + t * (w[1].1 - w[0].1);
+        }
+    }
+    h[h.len() - 1].1
+}
+
+/// Wing overlap at rest: each folded wing's medial margin crosses the midline by this much.
+const WING_OVERLAP: f64 = 0.30;
+
+/// Builds one wing. The NeuroMechFly rest pose puts the folded wings inside the abdomen, so
+/// the rest pose gets the smallest correction (stroke, deviation, pitch) that lays the
+/// distal 55 % of the membrane on `top` (at least 10 um above it, as low as possible, span
+/// along the body) with its medial margin `WING_OVERLAP` past the midline. The hinge sits
+/// below the domed abdomen in this rig, so the basal part may pass into the body. The fitted membrane is then added
+/// to `top`, so the second wing folds over the first.
+fn wing(
+    a: &Assets,
+    right: bool,
+    out: &mut Out,
+    prov: &str,
+    top: &mut HeightMap,
+) -> io::Result<(Part, Inertial)> {
     let code = if right { "r" } else { "l" };
     let side = if right { "rw" } else { "lw" };
     let rig = a.body(&format!("{code}_wing"))?;
@@ -1101,38 +1329,32 @@ fn wing(a: &Assets, right: bool, out: &mut Out, prov: &str) -> io::Result<(Part,
     };
     let bp = from_cols(a1, a2, a3);
     let m = mmul(&transpose(&bp), &mmul(&mmul(&rest, &transpose(&r0w)), &bp));
-    let [p1, p2, p3] = decompose_xyz(&m);
-    let rec = mmul(&mmul(&mmul(&rot(a1, p1), &rot(a2, p2)), &rot(a3, p3)), &r0w);
+    let [q1, q2, q3] = decompose_xyz(&m);
+    let rec = mmul(&mmul(&mmul(&rot(a1, q1), &rot(a2, q2)), &rot(a3, q3)), &r0w);
     let err = (0..3)
         .flat_map(|i| (0..3).map(move |j| (i, j)))
         .map(|(i, j)| (rec[i][j] - rest[i][j]).abs())
         .fold(0.0, f64::max);
     out.notes.push(format!(
-        "{side} rest: stroke {:.3} deviation {:.3} pitch {:.3} rad (reconstruction error {err:.1e})",
-        p1, p2, p3
+        "{side} NeuroMechFly rest: stroke {:.3} deviation {:.3} pitch {:.3} rad (reconstruction error {err:.1e})",
+        q1, q2, q3
     ));
-    // UV in (span, chord) and the venation texture from the wing outline
-    mesh.set_uv_planar(e1, e2);
+    // wing outline in (span, chord): the venation texture and a clean visual membrane
+    let n = 64;
+    let ss: Vec<f64> = mesh.v.iter().map(|&p| dot(p, e1)).collect();
+    let cs: Vec<f64> = mesh.v.iter().map(|&p| dot(p, e2)).collect();
+    let (s0, s1) = minmax(&ss);
+    // margins from the convex hull of the (span, chord) points: the simplified vertices are
+    // too sparse along the margin for a binned outline, which made the veins (drawn between
+    // the margins) zigzag
+    let mut sc: Vec<(f64, f64)> = ss.iter().copied().zip(cs.iter().copied()).collect();
+    let (lower, upper) = hulls(&mut sc);
+    let span_at = |i: usize| s0 + (s1 - s0) * i as f64 / (n - 1) as f64;
+    let lead: Vec<f64> = (0..n).map(|i| interp(&upper, span_at(i))).collect();
+    let trail: Vec<f64> = (0..n).map(|i| interp(&lower, span_at(i))).collect();
+    let c0 = trail.iter().copied().fold(f64::INFINITY, f64::min);
+    let c1 = lead.iter().copied().fold(f64::NEG_INFINITY, f64::max);
     if !right {
-        let n = 64;
-        let ss: Vec<f64> = mesh.v.iter().map(|&p| dot(p, e1)).collect();
-        let cs: Vec<f64> = mesh.v.iter().map(|&p| dot(p, e2)).collect();
-        let (s0, s1) = minmax(&ss);
-        let (c0, c1) = minmax(&cs);
-        let mut lead = vec![f64::NAN; n];
-        let mut trail = vec![f64::NAN; n];
-        for (s, c) in ss.iter().zip(cs.iter()) {
-            let i = (((s - s0) / (s1 - s0)) * (n - 1) as f64).round() as usize;
-            let i = i.min(n - 1);
-            if lead[i].is_nan() || *c > lead[i] {
-                lead[i] = *c;
-            }
-            if trail[i].is_nan() || *c < trail[i] {
-                trail[i] = *c;
-            }
-        }
-        fill_nan(&mut lead);
-        fill_nan(&mut trail);
         out.textures.push((
             "wing.png".into(),
             texture::wing(&lead, &trail, c0, c1, 1024),
@@ -1144,7 +1366,98 @@ fn wing(a: &Assets, right: bool, out: &mut Out, prov: &str) -> io::Result<(Part,
             c1 - c0
         ));
     }
-    let wv = out.vis(&format!("wing_{code}"), mesh, prov, "WING");
+    // The NeuroMechFly wing is a thin closed plate whose simplification left folded fins
+    // along the margins; drawn with the venation they show as dark zigzags. The visual is
+    // a flat two-sided membrane on the same outline, in the plate's mid-plane.
+    let z0 = mesh.v.iter().map(|&p| dot(p, e3)).sum::<f64>() / mesh.v.len().max(1) as f64;
+    let blade = wing_membrane(&lead, &trail, (s0, s1), (e1, e2, e3), z0);
+    // folded rest pose: membrane samples outside the hinge region, one layer
+    let m_ch = 14;
+    let pts: Vec<V3> = (n * 9 / 20..n)
+        .step_by(2)
+        .flat_map(|i| (0..m_ch).step_by(2).map(move |j| i * m_ch + j))
+        .map(|k| blade.v[k])
+        .collect();
+    let pose_of = |d: [f64; 3]| -> M3 {
+        mmul(
+            &mmul(
+                &mmul(&rot(a1, q1 + d[0]), &rot(a2, q2 + d[1])),
+                &rot(a3, q3 + d[2]),
+            ),
+            &r0w,
+        )
+    };
+    let side_s = if right { -1.0 } else { 1.0 };
+    // (min clearance, mean clearance, medial margin past the midline, span lateral component)
+    let eval = |d: [f64; 3]| -> (f64, f64, f64, f64) {
+        let r = pose_of(d);
+        let (mut cmin, mut csum, mut cn) = (f64::INFINITY, 0.0, 0usize);
+        let mut medial = f64::NEG_INFINITY;
+        for &v in &pts {
+            let w = add(rig.pos, mvec(&r, v));
+            medial = medial.max(-side_s * w[1]);
+            if let Some(zt) = top.at(w[0], w[1]) {
+                cmin = cmin.min(w[2] - zt);
+                csum += w[2] - zt;
+                cn += 1;
+            }
+        }
+        let sd = mvec(&r, e1);
+        (cmin, csum / cn.max(1) as f64, medial, sd[1].abs())
+    };
+    let (c_nmf, _, m_nmf, _) = eval([0.0; 3]);
+    let mut best: Option<(f64, [f64; 3])> = None;
+    for is in -24..=24 {
+        for id in -8..=40 {
+            for ip in -14..=14 {
+                let d = [is as f64 * 0.025, id as f64 * 0.025, ip as f64 * 0.05];
+                let (cmin, cmean, medial, lat) = eval(d);
+                if !(cmin >= 0.01) {
+                    continue;
+                }
+                let cost = (medial - WING_OVERLAP).abs()
+                    + 1.0 * cmean
+                    + 0.15 * lat
+                    + 0.02 * (d[0].abs() + d[1].abs() + d[2].abs());
+                if best.map_or(true, |(c, _)| cost < c) {
+                    best = Some((cost, d));
+                }
+            }
+        }
+    }
+    let d = best.map_or([0.0; 3], |b| b.1);
+    let (cmin, cmean, medial, _) = eval(d);
+    out.notes.push(format!(
+        "{side} fold: NeuroMechFly rest lies {:.3} mm into the body (medial margin {:.3} mm \
+         past the midline); correction stroke {:+.3} deviation {:+.3} pitch {:+.3} rad gives \
+         clearance {:.3} mm (mean {:.3}), medial margin {:.3} mm past the midline",
+        -c_nmf, m_nmf, d[0], d[1], d[2], cmin, cmean, medial
+    ));
+    // the folded membrane becomes part of the surface the other wing rests on
+    let r = pose_of(d);
+    for &v in &blade.v {
+        let w = add(rig.pos, mvec(&r, v));
+        let i = ((w[0] - top.lo[0]) / top.cell).floor();
+        let j = ((w[1] - top.lo[1]) / top.cell).floor();
+        for di in -1i64..=1 {
+            for dj in -1i64..=1 {
+                let (ii, jj) = (i as i64 + di, j as i64 + dj);
+                if ii < 0 || jj < 0 || ii as usize >= top.nx || jj as usize >= top.ny {
+                    continue;
+                }
+                let z = &mut top.z[ii as usize * top.ny + jj as usize];
+                if z.is_nan() || *z < w[2] {
+                    *z = w[2];
+                }
+            }
+        }
+    }
+    let (p1, p2, p3) = (q1 + d[0], q2 + d[1], q3 + d[2]);
+    out.notes.push(format!(
+        "{side} rest (folded on the body): stroke {:.3} deviation {:.3} pitch {:.3} rad",
+        p1, p2, p3
+    ));
+    let wv = out.vis(&format!("wing_{code}"), blade, prov, "WING");
     let (k, c) = param(a, "c_thorax-l_wing-yaw");
     let env = |p: f64, lo: f64, hi: f64, what: &str| {
         fit_range(lo.min(p - 0.05), hi.max(p + 0.05), p, what)
@@ -1214,23 +1527,41 @@ fn wing(a: &Assets, right: bool, out: &mut Out, prov: &str) -> io::Result<(Part,
     Ok((l1, inert))
 }
 
-fn fill_nan(x: &mut [f64]) {
-    let n = x.len();
-    for i in 0..n {
-        if x[i].is_nan() {
-            let prev = (0..i).rev().find(|&j| !x[j].is_nan());
-            let next = (i + 1..n).find(|&j| !x[j].is_nan());
-            x[i] = match (prev, next) {
-                (Some(p), Some(q)) => {
-                    let t = (i - p) as f64 / (q - p) as f64;
-                    x[p] * (1.0 - t) + x[q] * t
-                }
-                (Some(p), None) => x[p],
-                (None, Some(q)) => x[q],
-                (None, None) => 0.0,
-            };
+/// Flat wing membrane on the outline (`lead`/`trail` chord coordinates at evenly spaced
+/// span positions from `span.0` to `span.1`), at height `z0` along the plate normal. Two
+/// layers with opposite winding make it visible from both sides; UVs match `texture::wing`.
+fn wing_membrane(lead: &[f64], trail: &[f64], span: (f64, f64), e: (V3, V3, V3), z0: f64) -> Mesh {
+    let (e1, e2, e3) = e;
+    let n = lead.len();
+    let m = 14;
+    let mut out = Mesh::default();
+    for side in [1.0, -1.0] {
+        let base = out.v.len() as u32;
+        for i in 0..n {
+            let s = span.0 + (span.1 - span.0) * i as f64 / (n - 1) as f64;
+            for j in 0..m {
+                let c = trail[i] + (lead[i] - trail[i]) * j as f64 / (m - 1) as f64;
+                let z = z0 + side * 0.0008;
+                out.v
+                    .push(add(add(scale(e1, s), scale(e2, c)), scale(e3, z)));
+            }
+        }
+        for i in 0..n - 1 {
+            for j in 0..m - 1 {
+                let a = base + (i * m + j) as u32;
+                let b = a + m as u32;
+                let (t1, t2) = if side > 0.0 {
+                    ([a, b, b + 1], [a, b + 1, a + 1])
+                } else {
+                    ([a, b + 1, b], [a, a + 1, b + 1])
+                };
+                out.f.push(t1);
+                out.f.push(t2);
+            }
         }
     }
+    out.set_uv_planar(e1, e2);
+    out
 }
 
 /// Leg hairs: short cones over the segment capsule, pointing distally.
@@ -1387,7 +1718,7 @@ fn leg_chain(a: &Assets, leg: &str, out: &mut Out, prov: &str, own: &str) -> io:
         .push(out.vis(&seg("femur"), fem_m, prov, "FEMUR"));
     femur
         .visuals
-        .push(out.vis(&seg("femur_hairs"), hairs_f, own, "BRISTLE"));
+        .push(out.vis(&seg("femur_hairs"), hairs_f, own, "LEG_HAIR"));
 
     // --- tibia
     let tib_rig = a.body(&seg("tibia"))?;
@@ -1408,7 +1739,7 @@ fn leg_chain(a: &Assets, leg: &str, out: &mut Out, prov: &str, own: &str) -> io:
         .push(out.vis(&seg("tibia"), tib_m, prov, "TIBIA"));
     tibia
         .visuals
-        .push(out.vis(&seg("tibia_hairs"), hairs_t, own, "BRISTLE"));
+        .push(out.vis(&seg("tibia_hairs"), hairs_t, own, "LEG_HAIR"));
 
     // --- tarsus 1 (basitarsus)
     let ta1_rig = a.body(&seg("tarsus1"))?;
@@ -1430,7 +1761,7 @@ fn leg_chain(a: &Assets, leg: &str, out: &mut Out, prov: &str, own: &str) -> io:
         .push(out.vis(&seg("tarsus1"), ta1_m, prov, "TARSUS"));
     tarsus1
         .visuals
-        .push(out.vis(&seg("tarsus1_hairs"), hairs_1, own, "BRISTLE"));
+        .push(out.vis(&seg("tarsus1_hairs"), hairs_1, own, "LEG_HAIR"));
 
     // --- distal tarsus: tarsomeres 2-5 fused at their neutral angles, passive hinge at 1|2
     let ta2_rig = a.body(&seg("tarsus2"))?;
@@ -1504,7 +1835,7 @@ fn leg_chain(a: &Assets, leg: &str, out: &mut Out, prov: &str, own: &str) -> io:
     for sd in [1.0, -1.0] {
         let b = add(sub(tip, scale(dir, 0.012)), scale(lateral, 0.006 * sd));
         let d1 = normalize(add(scale(dir, 0.25), ventral));
-        claws.append(&curved_hair(b, dir, d1, 0.04, 0.0055, 4));
+        claws.append(&curved_hair(b, dir, d1, 0.05, 0.0055, 4));
         let pc = add(
             add(sub(tip, scale(dir, 0.006)), scale(ventral, 0.008)),
             scale(lateral, 0.007 * sd),
@@ -1517,7 +1848,7 @@ fn leg_chain(a: &Assets, leg: &str, out: &mut Out, prov: &str, own: &str) -> io:
         .push(out.vis(&seg("tarsus_distal"), dm, prov, "TARSUS"));
     distal
         .visuals
-        .push(out.vis(&seg("tarsus_distal_hairs"), hairs_d, own, "BRISTLE"));
+        .push(out.vis(&seg("tarsus_distal_hairs"), hairs_d, own, "LEG_HAIR"));
     distal
         .visuals
         .push(out.vis(&seg("claws"), claws, own, "CLAW"));

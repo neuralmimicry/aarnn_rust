@@ -220,7 +220,8 @@ pub fn eye(n_facets: usize, wu: f64, wv: f64, size: usize, base: Rgba) -> (Img, 
 /// leading and trailing margins at span fractions 0..1 (sampled uniformly); the texture
 /// maps u = span fraction, v = (c - c_min) / (c_max - c_min).
 pub fn wing(lead: &[f64], trail: &[f64], cmin: f64, cmax: f64, size: usize) -> Img {
-    let membrane = [0.80, 0.82, 0.86, 0.16];
+    // smoky grey, glassy membrane (the appearance adds a low-roughness sheen)
+    let membrane = [0.56, 0.57, 0.60, 0.30];
     let mut img = Img::new(size, size, membrane);
     let n = lead.len();
     let at = |arr: &[f64], s: f64| -> f64 {
@@ -237,8 +238,8 @@ pub fn wing(lead: &[f64], trail: &[f64], cmin: f64, cmax: f64, size: usize) -> I
             (c - cmin) / (cmax - cmin).max(1e-9) * size as f64,
         )
     };
-    let vein = [0.42, 0.30, 0.17, 0.92];
-    let pale = [0.55, 0.45, 0.32, 0.55];
+    let vein = [0.25, 0.18, 0.11, 1.0];
+    let pale = [0.36, 0.29, 0.21, 0.85];
     let curve = |pts: &[(f64, f64)]| -> Vec<(f64, f64)> {
         // dense resampling along the given (s, f) control points
         let mut out = Vec::new();
@@ -259,76 +260,76 @@ pub fn wing(lead: &[f64], trail: &[f64], cmin: f64, cmax: f64, size: usize) -> I
     // costa along the leading margin to just past the L3 tip; it thins after L1 joins
     img.polyline(
         &curve(&[(0.02, 0.02), (0.25, 0.015), (0.45, 0.01)]),
-        9.0 * px,
-        7.0 * px,
+        16.0 * px,
+        12.0 * px,
         vein,
     );
     img.polyline(
         &curve(&[(0.45, 0.01), (0.75, 0.01), (0.97, 0.06)]),
-        6.0 * px,
-        4.0 * px,
+        11.0 * px,
+        8.0 * px,
         vein,
     );
     // L1 (R1) joins the costa at about 40 % span
     img.polyline(
         &curve(&[(0.05, 0.06), (0.22, 0.05), (0.42, 0.012)]),
-        4.0 * px,
-        3.0 * px,
+        8.0 * px,
+        6.0 * px,
         vein,
     );
     // L2 (R2+3)
     img.polyline(
         &curve(&[(0.14, 0.10), (0.40, 0.11), (0.65, 0.09), (0.86, 0.025)]),
-        3.6 * px,
-        3.0 * px,
+        7.5 * px,
+        6.0 * px,
         vein,
     );
     // L3 (R4+5) to the wing tip
     img.polyline(
         &curve(&[(0.08, 0.16), (0.35, 0.22), (0.70, 0.25), (0.99, 0.30)]),
-        3.6 * px,
-        3.0 * px,
+        7.5 * px,
+        6.0 * px,
         vein,
     );
     // L4 (M1)
     img.polyline(
         &curve(&[(0.05, 0.30), (0.35, 0.42), (0.70, 0.52), (0.985, 0.62)]),
-        3.4 * px,
-        2.8 * px,
+        7.0 * px,
+        5.5 * px,
         vein,
     );
     // L5 (CuA1) to the posterior margin
     img.polyline(
         &curve(&[(0.05, 0.42), (0.30, 0.58), (0.60, 0.78), (0.82, 0.985)]),
-        3.4 * px,
-        2.8 * px,
+        7.0 * px,
+        5.5 * px,
         vein,
     );
     // L6 (A1), short and pale
     img.polyline(
         &curve(&[(0.04, 0.55), (0.18, 0.80), (0.28, 0.97)]),
-        3.0 * px,
-        2.0 * px,
+        6.0 * px,
+        4.0 * px,
         pale,
     );
     // anterior crossvein (L3-L4) and posterior crossvein (L4-L5)
     img.polyline(
         &curve(&[(0.43, 0.235), (0.44, 0.445)]),
-        3.2 * px,
-        3.2 * px,
+        7.0 * px,
+        7.0 * px,
         vein,
     );
     img.polyline(
         &curve(&[(0.62, 0.505), (0.66, 0.705)]),
-        3.2 * px,
-        3.2 * px,
+        7.0 * px,
+        7.0 * px,
         vein,
     );
     // humeral crossvein and basal cells
     img.polyline(
         &curve(&[(0.10, 0.02), (0.11, 0.12)]),
-        2.6 * px,
-        2.6 * px,
+        6.0 * px,
+        6.0 * px,
         vein,
     );
     // marginal fringe of microtrichia: a faint darker rim along the posterior margin
@@ -336,7 +337,7 @@ pub fn wing(lead: &[f64], trail: &[f64], cmin: f64, cmax: f64, size: usize) -> I
     while s < 0.995 {
         let a = to_px(s, 0.985);
         let b = to_px(s + 0.01, 0.99);
-        img.line(a, b, 3.0 * px, [0.35, 0.33, 0.33, 0.35]);
+        img.line(a, b, 4.0 * px, [0.30, 0.28, 0.28, 0.55]);
         s += 0.01;
     }
     img
@@ -359,35 +360,38 @@ pub fn thorax(size: usize, base: Rgba, seed: u64) -> Img {
             }
         }
     }
-    // microchaetae: rows (acrostichal and dorsocentral rows) plus scattered hairs
-    let hair = [0.13, 0.08, 0.04, 0.9];
-    for row in 0..10 {
-        let v = 0.5 + (row as f64 - 4.5) * 0.045;
-        let mut u = 0.08 + rng.range(0.0, 0.02);
-        while u < 0.80 {
-            img.disc(
-                u * size as f64,
-                v * size as f64,
-                0.9 + rng.range(0.0, 0.5),
-                hair,
-            );
-            u += 0.022 + rng.range(0.0, 0.008);
+    // microchaetae: short dark dashes pointing backward (toward u = 0) on a jittered grid,
+    // densest on the scutum, thinning toward the sides (no long hairs: those are geometry)
+    let hair = [0.16, 0.10, 0.05, 0.75];
+    let step = size as f64 / 58.0;
+    let mut gy = 0.5 * step;
+    while gy < size as f64 {
+        let v = gy / size as f64;
+        let lateral = ((v - 0.5).abs() / 0.5).clamp(0.0, 1.0);
+        let mut gx = 0.5 * step + rng.range(0.0, step);
+        while gx < size as f64 {
+            let u = gx / size as f64;
+            // u = 0 is the scutellum (bare of microchaetae), u = 1 the neck
+            let density =
+                (1.0 - lateral * lateral) * smooth(0.15, 0.22, u) * (1.0 - smooth(0.93, 0.99, u));
+            if rng.next() < density {
+                let (x, y) = (
+                    gx + rng.range(-0.3, 0.3) * step,
+                    gy + rng.range(-0.3, 0.3) * step,
+                );
+                let l = step * rng.range(0.35, 0.55);
+                let dy = (v - 0.5) * 0.6 * l;
+                img.line((x, y), (x - l, y + dy), 1.1, hair);
+            }
+            gx += step;
         }
-    }
-    for _ in 0..(size * size / 1400) {
-        let (u, v) = (rng.next(), rng.next());
-        img.disc(
-            u * size as f64,
-            v * size as f64,
-            0.8,
-            [0.18, 0.11, 0.05, 0.6],
-        );
+        gy += step * 0.87;
     }
     img
 }
 
-/// Head capsule seen from the front: u lateral, v dorsoventral. Dark ocellar triangle on top,
-/// paler frontal vitta in the middle.
+/// Head capsule seen from the front: u lateral, v dorsoventral. A slightly warmer frontal
+/// vitta in the middle; the ocelli are separate geometry.
 pub fn head(size: usize, base: Rgba, seed: u64) -> Img {
     let mut img = Img::new(size, size, base);
     let mut rng = Rng(seed);
@@ -397,24 +401,13 @@ pub fn head(size: usize, base: Rgba, seed: u64) -> Img {
             let u = x as f64 / size as f64 - 0.5;
             let vitta =
                 (-(u * u) / 0.012).exp() * smooth(0.25, 0.55, v) * (1.0 - smooth(0.75, 0.9, v));
-            let mut c = mix(base, [0.86, 0.62, 0.30, 1.0], 0.5 * vitta);
+            let mut c = mix(base, [0.80, 0.60, 0.34, 1.0], 0.45 * vitta);
             let k = 1.0 + 0.03 * cnoise(x, y, 3, seed);
             for ch in c.iter_mut().take(3) {
                 *ch *= k;
             }
             img.px[y * size + x] = c;
         }
-    }
-    let (cx, cy) = (0.5 * size as f64, 0.88 * size as f64);
-    let r = 0.07 * size as f64;
-    for k in 0..3 {
-        let a = PI * 0.5 + k as f64 * 2.0 * PI / 3.0;
-        img.disc(
-            cx + r * 0.6 * a.cos(),
-            cy + r * 0.6 * a.sin(),
-            r * 0.65,
-            [0.22, 0.12, 0.06, 0.85],
-        );
     }
     for _ in 0..(size * size / 2500) {
         let (u, v) = (rng.next(), rng.next());
@@ -429,18 +422,30 @@ pub fn head(size: usize, base: Rgba, seed: u64) -> Img {
 }
 
 /// Abdominal segment, cylindrical UV: u along the body axis (0 = posterior edge of the
-/// segment), v around it with v = 0 on the ventral midline. A dark tergite band covers the
-/// posterior part of the dorsal side and narrows laterally; `dark_frac` scales the band.
-pub fn abdomen(size: usize, pale: Rgba, band: Rgba, dark_frac: f64, seed: u64) -> Img {
+/// segment), v around it with v = 0 on the ventral midline. A dark tergite band lies on the
+/// posterior margin: `dark_frac` of the segment at the dorsal midline, narrowing laterally
+/// and absent on the sternites. `cap` darkens the posterior end all round (female terminalia).
+pub fn abdomen(size: usize, pale: Rgba, band: Rgba, dark_frac: f64, cap: f64, seed: u64) -> Img {
     let mut img = Img::new(size, size, pale);
     let mut rng = Rng(seed);
     for y in 0..size {
         let v = y as f64 / size as f64;
         let dorsal = (0.5 - 0.5 * (2.0 * PI * v).cos()).powf(0.8); // 1 at the dorsal midline
-        let width = dark_frac * smooth(0.18, 0.75, dorsal);
+        let width =
+            dark_frac * (0.3 + 0.7 * smooth(0.3, 0.95, dorsal)) * smooth(0.12, 0.32, dorsal);
         for x in 0..size {
             let u = x as f64 / size as f64;
-            let t = 1.0 - smooth(width - 0.04, width + 0.04, u);
+            let band_t = if width > 0.01 {
+                1.0 - smooth(width - 0.03, width + 0.03, u)
+            } else {
+                0.0
+            };
+            let cap_t = if cap > 0.0 {
+                1.0 - smooth(cap - 0.03, cap + 0.03, u)
+            } else {
+                0.0
+            };
+            let t = band_t.max(cap_t);
             let mut c = mix(pale, band, t);
             let k = 1.0 + 0.035 * cnoise(x, y, 3, seed);
             for ch in c.iter_mut().take(3) {

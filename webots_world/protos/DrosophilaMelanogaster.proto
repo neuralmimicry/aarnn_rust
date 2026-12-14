@@ -59,7 +59,7 @@ PROTO DrosophilaMelanogaster [
           appearance DEF THORAX_APP PBRAppearance {
             baseColor 1 1 1
             baseColorMap ImageTexture { url [ "meshes/drosophila_melanogaster/textures/thorax.png" ] }
-            roughness 0.45
+            roughness 0.5
             metalness 0
           }
           geometry Mesh { url [ "meshes/drosophila_melanogaster/thorax.obj" ] }
@@ -74,7 +74,7 @@ PROTO DrosophilaMelanogaster [
         }
         Shape {
           appearance DEF HALTERE_APP PBRAppearance {
-            baseColor 0.649 0.473 0.264
+            baseColor 0.82 0.74 0.55
             roughness 0.4
             metalness 0
           }
@@ -83,7 +83,7 @@ PROTO DrosophilaMelanogaster [
       ] }
       HingeJoint {
         jointParameters HingeJointParameters {
-          position -1.8328493
+          position -1.4828493
           axis -0.0946468 0 -0.9955109
           anchor -0.0053065 0.00316 0.0011554
         }
@@ -92,19 +92,19 @@ PROTO DrosophilaMelanogaster [
             name "lw_stroke"
             maxTorque 4.096000e-5
             maxVelocity 353.5533906
-            minPosition -1.8828493
+            minPosition -1.5328493
             maxPosition 1.6
           }
           PositionSensor { name "lw_stroke_sensor" }
         ]
         endPoint DEF LW_STROKE_LINK Solid {
           translation -0.0053065 0.00316 0.0011554
-          rotation 0.0473454 0.0363198 0.9982181 1.8345716
+          rotation 0.0473133 0.0516687 0.9975429 1.4853002
           name "lw_stroke_link"
           children [
             HingeJoint {
               jointParameters HingeJointParameters {
-                position -0.2501807
+                position 0.0748193
                 axis 1 0 0
                 anchor 0 0 0
               }
@@ -120,12 +120,12 @@ PROTO DrosophilaMelanogaster [
               ]
               endPoint DEF LW_DEVIATION_LINK Solid {
                 translation 0 0 0
-                rotation -1 0 0 0.2501807
+                rotation 1 0 0 0.0748193
                 name "lw_deviation_link"
                 children [
                   HingeJoint {
                     jointParameters HingeJointParameters {
-                      position -0.1039212
+                      position 0.1460788
                       axis 0 -1 0
                       anchor 0 0 0
                     }
@@ -141,7 +141,7 @@ PROTO DrosophilaMelanogaster [
                     ]
                     endPoint DEF LW_BLADE Solid {
                       translation 0 0 0
-                      rotation 0.2049057 -0.9664786 0.1547024 0.1993187
+                      rotation 0.0828657 -0.993294 0.0806243 0.4455703
                       name "lw_blade"
                       children [
                         Transform { scale 0.008 0.008 0.008 children [
@@ -149,7 +149,7 @@ PROTO DrosophilaMelanogaster [
                             appearance DEF WING_APP PBRAppearance {
                               baseColor 1 1 1
                               baseColorMap ImageTexture { url [ "meshes/drosophila_melanogaster/textures/wing.png" ] }
-                              roughness 0.2
+                              roughness 0.08
                               metalness 0
                             }
                             geometry Mesh { url [ "meshes/drosophila_melanogaster/wing_l.obj" ] }
@@ -166,7 +166,7 @@ PROTO DrosophilaMelanogaster [
       }
       HingeJoint {
         jointParameters HingeJointParameters {
-          position -1.8328493
+          position -1.5078493
           axis 0.0946468 0 0.9955109
           anchor -0.0053065 -0.00316 0.0011554
         }
@@ -175,19 +175,19 @@ PROTO DrosophilaMelanogaster [
             name "rw_stroke"
             maxTorque 4.096000e-5
             maxVelocity 353.5533906
-            minPosition -1.8828493
+            minPosition -1.5578493
             maxPosition 1.6
           }
           PositionSensor { name "rw_stroke_sensor" }
         ]
         endPoint DEF RW_STROKE_LINK Solid {
           translation -0.0053065 -0.00316 0.0011554
-          rotation -0.0473454 0.0363198 -0.9982181 1.8345716
+          rotation -0.0473164 0.0503927 -0.997608 1.5102396
           name "rw_stroke_link"
           children [
             HingeJoint {
               jointParameters HingeJointParameters {
-                position -0.2501807
+                position -0.1001807
                 axis -1 0 0
                 anchor 0 0 0
               }
@@ -203,12 +203,12 @@ PROTO DrosophilaMelanogaster [
               ]
               endPoint DEF RW_DEVIATION_LINK Solid {
                 translation 0 0 0
-                rotation 1 0 0 0.2501807
+                rotation 1 0 0 0.1001807
                 name "rw_deviation_link"
                 children [
                   HingeJoint {
                     jointParameters HingeJointParameters {
-                      position -0.1039212
+                      position -0.1539212
                       axis 0 -1 0
                       anchor 0 0 0
                     }
@@ -224,7 +224,7 @@ PROTO DrosophilaMelanogaster [
                     ]
                     endPoint DEF RW_BLADE Solid {
                       translation 0 0 0
-                      rotation -0.2049057 -0.9664786 -0.1547024 0.1993187
+                      rotation -0.2743246 -0.9413378 -0.1965432 0.1515377
                       name "rw_blade"
                       children [
                         Transform { scale 0.008 0.008 0.008 children [
@@ -321,6 +321,14 @@ PROTO DrosophilaMelanogaster [
                       geometry Mesh { url [ "meshes/drosophila_melanogaster/head.obj" ] }
                     }
                     Shape {
+                      appearance DEF PROBOSCIS_APP PBRAppearance {
+                        baseColor 0.72 0.6 0.42
+                        roughness 0.55
+                        metalness 0
+                      }
+                      geometry Mesh { url [ "meshes/drosophila_melanogaster/proboscis.obj" ] }
+                    }
+                    Shape {
                       appearance DEF EYE_APP PBRAppearance {
                         baseColor 1 1 1
                         baseColorMap ImageTexture { url [ "meshes/drosophila_melanogaster/textures/eye.png" ] }
@@ -333,8 +341,8 @@ PROTO DrosophilaMelanogaster [
                     }
                     Shape {
                       appearance DEF ANTENNA_APP PBRAppearance {
-                        baseColor 0.649 0.429 0.132
-                        roughness 0.5
+                        baseColor 0.66 0.52 0.32
+                        roughness 0.55
                         metalness 0
                       }
                       geometry Mesh { url [ "meshes/drosophila_melanogaster/antennae.obj" ] }
@@ -349,8 +357,8 @@ PROTO DrosophilaMelanogaster [
                     }
                     Shape {
                       appearance DEF OCELLUS_APP PBRAppearance {
-                        baseColor 0.35 0.12 0.05
-                        roughness 0.12
+                        baseColor 0.09 0.045 0.03
+                        roughness 0.08
                         metalness 0
                       }
                       geometry Mesh { url [ "meshes/drosophila_melanogaster/ocelli.obj" ] }
@@ -583,7 +591,11 @@ PROTO DrosophilaMelanogaster [
                             geometry Mesh { url [ "meshes/drosophila_melanogaster/lf_femur.obj" ] }
                           }
                           Shape {
-                            appearance USE BRISTLE_APP
+                            appearance DEF LEG_HAIR_APP PBRAppearance {
+                              baseColor 0.2 0.14 0.09
+                              roughness 0.5
+                              metalness 0
+                            }
                             geometry Mesh { url [ "meshes/drosophila_melanogaster/lf_femur_hairs.obj" ] }
                           }
                         ] }
@@ -623,7 +635,7 @@ PROTO DrosophilaMelanogaster [
                                   geometry Mesh { url [ "meshes/drosophila_melanogaster/lf_tibia.obj" ] }
                                 }
                                 Shape {
-                                  appearance USE BRISTLE_APP
+                                  appearance USE LEG_HAIR_APP
                                   geometry Mesh { url [ "meshes/drosophila_melanogaster/lf_tibia_hairs.obj" ] }
                                 }
                               ] }
@@ -663,7 +675,7 @@ PROTO DrosophilaMelanogaster [
                                         geometry Mesh { url [ "meshes/drosophila_melanogaster/lf_tarsus1.obj" ] }
                                       }
                                       Shape {
-                                        appearance USE BRISTLE_APP
+                                        appearance USE LEG_HAIR_APP
                                         geometry Mesh { url [ "meshes/drosophila_melanogaster/lf_tarsus1_hairs.obj" ] }
                                       }
                                     ] }
@@ -691,7 +703,7 @@ PROTO DrosophilaMelanogaster [
                                               geometry Mesh { url [ "meshes/drosophila_melanogaster/lf_tarsus_distal.obj" ] }
                                             }
                                             Shape {
-                                              appearance USE BRISTLE_APP
+                                              appearance USE LEG_HAIR_APP
                                               geometry Mesh { url [ "meshes/drosophila_melanogaster/lf_tarsus_distal_hairs.obj" ] }
                                             }
                                             Shape {
@@ -904,7 +916,7 @@ PROTO DrosophilaMelanogaster [
                             geometry Mesh { url [ "meshes/drosophila_melanogaster/lm_femur.obj" ] }
                           }
                           Shape {
-                            appearance USE BRISTLE_APP
+                            appearance USE LEG_HAIR_APP
                             geometry Mesh { url [ "meshes/drosophila_melanogaster/lm_femur_hairs.obj" ] }
                           }
                         ] }
@@ -939,7 +951,7 @@ PROTO DrosophilaMelanogaster [
                                   geometry Mesh { url [ "meshes/drosophila_melanogaster/lm_tibia.obj" ] }
                                 }
                                 Shape {
-                                  appearance USE BRISTLE_APP
+                                  appearance USE LEG_HAIR_APP
                                   geometry Mesh { url [ "meshes/drosophila_melanogaster/lm_tibia_hairs.obj" ] }
                                 }
                               ] }
@@ -974,7 +986,7 @@ PROTO DrosophilaMelanogaster [
                                         geometry Mesh { url [ "meshes/drosophila_melanogaster/lm_tarsus1.obj" ] }
                                       }
                                       Shape {
-                                        appearance USE BRISTLE_APP
+                                        appearance USE LEG_HAIR_APP
                                         geometry Mesh { url [ "meshes/drosophila_melanogaster/lm_tarsus1_hairs.obj" ] }
                                       }
                                     ] }
@@ -1002,7 +1014,7 @@ PROTO DrosophilaMelanogaster [
                                               geometry Mesh { url [ "meshes/drosophila_melanogaster/lm_tarsus_distal.obj" ] }
                                             }
                                             Shape {
-                                              appearance USE BRISTLE_APP
+                                              appearance USE LEG_HAIR_APP
                                               geometry Mesh { url [ "meshes/drosophila_melanogaster/lm_tarsus_distal_hairs.obj" ] }
                                             }
                                             Shape {
@@ -1207,7 +1219,7 @@ PROTO DrosophilaMelanogaster [
                             geometry Mesh { url [ "meshes/drosophila_melanogaster/lh_femur.obj" ] }
                           }
                           Shape {
-                            appearance USE BRISTLE_APP
+                            appearance USE LEG_HAIR_APP
                             geometry Mesh { url [ "meshes/drosophila_melanogaster/lh_femur_hairs.obj" ] }
                           }
                         ] }
@@ -1242,7 +1254,7 @@ PROTO DrosophilaMelanogaster [
                                   geometry Mesh { url [ "meshes/drosophila_melanogaster/lh_tibia.obj" ] }
                                 }
                                 Shape {
-                                  appearance USE BRISTLE_APP
+                                  appearance USE LEG_HAIR_APP
                                   geometry Mesh { url [ "meshes/drosophila_melanogaster/lh_tibia_hairs.obj" ] }
                                 }
                               ] }
@@ -1277,7 +1289,7 @@ PROTO DrosophilaMelanogaster [
                                         geometry Mesh { url [ "meshes/drosophila_melanogaster/lh_tarsus1.obj" ] }
                                       }
                                       Shape {
-                                        appearance USE BRISTLE_APP
+                                        appearance USE LEG_HAIR_APP
                                         geometry Mesh { url [ "meshes/drosophila_melanogaster/lh_tarsus1_hairs.obj" ] }
                                       }
                                     ] }
@@ -1305,7 +1317,7 @@ PROTO DrosophilaMelanogaster [
                                               geometry Mesh { url [ "meshes/drosophila_melanogaster/lh_tarsus_distal.obj" ] }
                                             }
                                             Shape {
-                                              appearance USE BRISTLE_APP
+                                              appearance USE LEG_HAIR_APP
                                               geometry Mesh { url [ "meshes/drosophila_melanogaster/lh_tarsus_distal_hairs.obj" ] }
                                             }
                                             Shape {
@@ -1510,7 +1522,7 @@ PROTO DrosophilaMelanogaster [
                             geometry Mesh { url [ "meshes/drosophila_melanogaster/rf_femur.obj" ] }
                           }
                           Shape {
-                            appearance USE BRISTLE_APP
+                            appearance USE LEG_HAIR_APP
                             geometry Mesh { url [ "meshes/drosophila_melanogaster/rf_femur_hairs.obj" ] }
                           }
                         ] }
@@ -1545,7 +1557,7 @@ PROTO DrosophilaMelanogaster [
                                   geometry Mesh { url [ "meshes/drosophila_melanogaster/rf_tibia.obj" ] }
                                 }
                                 Shape {
-                                  appearance USE BRISTLE_APP
+                                  appearance USE LEG_HAIR_APP
                                   geometry Mesh { url [ "meshes/drosophila_melanogaster/rf_tibia_hairs.obj" ] }
                                 }
                               ] }
@@ -1580,7 +1592,7 @@ PROTO DrosophilaMelanogaster [
                                         geometry Mesh { url [ "meshes/drosophila_melanogaster/rf_tarsus1.obj" ] }
                                       }
                                       Shape {
-                                        appearance USE BRISTLE_APP
+                                        appearance USE LEG_HAIR_APP
                                         geometry Mesh { url [ "meshes/drosophila_melanogaster/rf_tarsus1_hairs.obj" ] }
                                       }
                                     ] }
@@ -1608,7 +1620,7 @@ PROTO DrosophilaMelanogaster [
                                               geometry Mesh { url [ "meshes/drosophila_melanogaster/rf_tarsus_distal.obj" ] }
                                             }
                                             Shape {
-                                              appearance USE BRISTLE_APP
+                                              appearance USE LEG_HAIR_APP
                                               geometry Mesh { url [ "meshes/drosophila_melanogaster/rf_tarsus_distal_hairs.obj" ] }
                                             }
                                             Shape {
@@ -1813,7 +1825,7 @@ PROTO DrosophilaMelanogaster [
                             geometry Mesh { url [ "meshes/drosophila_melanogaster/rm_femur.obj" ] }
                           }
                           Shape {
-                            appearance USE BRISTLE_APP
+                            appearance USE LEG_HAIR_APP
                             geometry Mesh { url [ "meshes/drosophila_melanogaster/rm_femur_hairs.obj" ] }
                           }
                         ] }
@@ -1848,7 +1860,7 @@ PROTO DrosophilaMelanogaster [
                                   geometry Mesh { url [ "meshes/drosophila_melanogaster/rm_tibia.obj" ] }
                                 }
                                 Shape {
-                                  appearance USE BRISTLE_APP
+                                  appearance USE LEG_HAIR_APP
                                   geometry Mesh { url [ "meshes/drosophila_melanogaster/rm_tibia_hairs.obj" ] }
                                 }
                               ] }
@@ -1883,7 +1895,7 @@ PROTO DrosophilaMelanogaster [
                                         geometry Mesh { url [ "meshes/drosophila_melanogaster/rm_tarsus1.obj" ] }
                                       }
                                       Shape {
-                                        appearance USE BRISTLE_APP
+                                        appearance USE LEG_HAIR_APP
                                         geometry Mesh { url [ "meshes/drosophila_melanogaster/rm_tarsus1_hairs.obj" ] }
                                       }
                                     ] }
@@ -1911,7 +1923,7 @@ PROTO DrosophilaMelanogaster [
                                               geometry Mesh { url [ "meshes/drosophila_melanogaster/rm_tarsus_distal.obj" ] }
                                             }
                                             Shape {
-                                              appearance USE BRISTLE_APP
+                                              appearance USE LEG_HAIR_APP
                                               geometry Mesh { url [ "meshes/drosophila_melanogaster/rm_tarsus_distal_hairs.obj" ] }
                                             }
                                             Shape {
@@ -2116,7 +2128,7 @@ PROTO DrosophilaMelanogaster [
                             geometry Mesh { url [ "meshes/drosophila_melanogaster/rh_femur.obj" ] }
                           }
                           Shape {
-                            appearance USE BRISTLE_APP
+                            appearance USE LEG_HAIR_APP
                             geometry Mesh { url [ "meshes/drosophila_melanogaster/rh_femur_hairs.obj" ] }
                           }
                         ] }
@@ -2151,7 +2163,7 @@ PROTO DrosophilaMelanogaster [
                                   geometry Mesh { url [ "meshes/drosophila_melanogaster/rh_tibia.obj" ] }
                                 }
                                 Shape {
-                                  appearance USE BRISTLE_APP
+                                  appearance USE LEG_HAIR_APP
                                   geometry Mesh { url [ "meshes/drosophila_melanogaster/rh_tibia_hairs.obj" ] }
                                 }
                               ] }
@@ -2186,7 +2198,7 @@ PROTO DrosophilaMelanogaster [
                                         geometry Mesh { url [ "meshes/drosophila_melanogaster/rh_tarsus1.obj" ] }
                                       }
                                       Shape {
-                                        appearance USE BRISTLE_APP
+                                        appearance USE LEG_HAIR_APP
                                         geometry Mesh { url [ "meshes/drosophila_melanogaster/rh_tarsus1_hairs.obj" ] }
                                       }
                                     ] }
@@ -2214,7 +2226,7 @@ PROTO DrosophilaMelanogaster [
                                               geometry Mesh { url [ "meshes/drosophila_melanogaster/rh_tarsus_distal.obj" ] }
                                             }
                                             Shape {
-                                              appearance USE BRISTLE_APP
+                                              appearance USE LEG_HAIR_APP
                                               geometry Mesh { url [ "meshes/drosophila_melanogaster/rh_tarsus_distal_hairs.obj" ] }
                                             }
                                             Shape {
