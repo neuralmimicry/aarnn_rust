@@ -172,7 +172,9 @@ async fn run_mode_stores_a_verified_board_once_and_keeps_its_members() {
         // accept any saving to reach verification and the record.
         c.discovery.interweave.min_benefit_pct = -100.0;
     });
-    let (_, lo_before, _) = get(&app, &format!("/api/ames/v1/circuits/{SIM_LO}")).await;
+    // A simulated board is working only for functional use, so its record and BOM
+    // leave AMES only to AMES-internal views (`include=all`).
+    let (_, lo_before, _) = get(&app, &format!("/api/ames/v1/circuits/{SIM_LO}?include=all")).await;
     let before = app.store.len();
     let s = interweave::pass(&app, Mode::Run).await.unwrap();
     assert!(s.verifying);
@@ -187,16 +189,16 @@ async fn run_mode_stores_a_verified_board_once_and_keeps_its_members() {
     assert_eq!(v["merged"][0]["id"], id);
     assert_eq!(v["merged_total"], 1);
 
-    let (st, rec, _) = get(&app, &format!("/api/ames/v1/circuits/{id}")).await;
+    let (st, rec, _) = get(&app, &format!("/api/ames/v1/circuits/{id}?include=all")).await;
     assert_eq!(st, StatusCode::OK, "{rec}");
     let text = rec.to_string();
     assert!(text.contains("\"interwoven\"") && text.contains(SIM_LO) && text.contains(SIM_HI));
-    let (st, bom, _) = get(&app, &format!("/api/ames/v1/circuits/{id}/bom")).await;
+    let (st, bom, _) = get(&app, &format!("/api/ames/v1/circuits/{id}/bom?include=all")).await;
     assert_eq!(st, StatusCode::OK, "{bom}");
     assert!(bom.to_string().contains("shared stimulus input IN"));
 
     // Members are untouched.
-    let (_, lo_after, _) = get(&app, &format!("/api/ames/v1/circuits/{SIM_LO}")).await;
+    let (_, lo_after, _) = get(&app, &format!("/api/ames/v1/circuits/{SIM_LO}?include=all")).await;
     assert_eq!(lo_before, lo_after);
 
     // The next pass sees the combined record and the decision: nothing to do.

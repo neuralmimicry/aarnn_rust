@@ -28,8 +28,10 @@ pub mod jobs;
 pub mod metrics;
 pub mod pcb;
 pub mod spice;
+pub mod storage;
 pub mod store;
 pub mod ui;
+pub mod usefulness;
 
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -68,6 +70,8 @@ pub struct App {
     pub http: reqwest::Client,
     pub auth_cache: auth::AuthCache,
     pub discovery: discovery::Discovery,
+    /// Storage accounting and pressure pruning.
+    pub storage: storage::Storage,
 }
 
 impl App {
@@ -92,6 +96,7 @@ impl App {
             http,
             auth_cache: auth::AuthCache::default(),
             discovery: discovery::Discovery::new(cfg.discovery.clone(), cfg.state_dir.as_deref()),
+            storage: storage::Storage::new(cfg.storage.clone()),
             cfg,
         })
     }
@@ -118,11 +123,66 @@ impl App {
     }
 }
 
-/// Initial scan, then the index tail, periodic rescans and fleet snapshots
-/// until shutdown.
+/// One storage pass (blocking): accounting and pressure, and pruning only
+/// when pressure is tight. Pruned records leave the store, pruned runs are
+/// marked in the discovery state, and the UI hears of it.
+pub fn storage_pass(app: &App) -> Arc<storage::PassReport> {
+    let (results, open_tasks, task_kernels, promotions) = discovery::storage_view(app);
+    let snap = storage::Snapshot {
+        store_dir: app.cfg.circuit_dir.clone(),
+        records: app.store.all(),
+        work_dir: app.discovery.cfg.work_dir.clone(),
+        import_dirs: app.discovery.cfg.import_dirs.clone(),
+        state_dir: app.cfg.state_dir.clone(),
+        results,
+        open_tasks,
+        task_kernels,
+        promotions,
+    };
+    let report = app.storage.run(&snap, &app.cfg.usefulness);
+    for id in &report.pruned_records {
+        app.store.forget(id);
+    }
+    discovery::mark_pruned(app, &report.pruned_results);
+    let tight = report.pressure_before.as_ref().is_some_and(|p| p.tight);
+    let _ = app.events.send(Event::storage(
+        if report.actions.is_empty() {
+            "pass"
+        } else {
+            "pruned"
+        },
+        serde_json::json!({
+            "tight": tight,
+            "episode": report.episode,
+            "actions": report.actions.len(),
+            "freed_bytes": report.freed_bytes,
+            "owned_bytes": report.accounting.owned_bytes,
+            "pruned_records": report.pruned_records,
+            "pruned_results": report.pruned_results.iter().map(|x| &x.0).collect::<Vec<_>>(),
+        }),
+    ));
+    report
+}
+
+/// Starts a storage pass on a blocking worker unless one is running.
+fn spawn_storage_pass(app: &Arc<App>) {
+    if app.storage.in_flight.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let a = app.clone();
+    tokio::spawn(async move {
+        let b = a.clone();
+        let _ = tokio::task::spawn_blocking(move || storage_pass(&b)).await;
+        a.storage.in_flight.store(false, Ordering::Release);
+    });
+}
+
+/// Initial scan, then the index tail, periodic rescans, storage passes and
+/// fleet snapshots until shutdown.
 pub async fn background(app: Arc<App>) {
     let a = app.clone();
     let _ = tokio::task::spawn_blocking(move || a.scan_all()).await;
+    spawn_storage_pass(&app);
     if app.discovery.cfg.mode != discovery::Mode::Off {
         tokio::spawn(discovery::run(app.clone()));
     }
@@ -130,7 +190,8 @@ pub async fn background(app: Arc<App>) {
     let mut tail = tokio::time::interval(app.cfg.tail);
     let mut rescan = tokio::time::interval(app.cfg.rescan);
     let mut snapshot = tokio::time::interval(Duration::from_secs(10));
-    for t in [&mut tail, &mut rescan, &mut snapshot] {
+    let mut storage_tick = tokio::time::interval(app.storage.cfg.interval);
+    for t in [&mut tail, &mut rescan, &mut snapshot, &mut storage_tick] {
         t.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         t.reset();
     }
@@ -151,6 +212,7 @@ pub async fn background(app: Arc<App>) {
                 let a = app.clone();
                 let _ = tokio::task::spawn_blocking(move || a.scan_all()).await;
             }
+            _ = storage_tick.tick() => spawn_storage_pass(&app),
             _ = snapshot.tick() => {
                 let a = app.clone();
                 if let Ok(Err(e)) = tokio::task::spawn_blocking(move || a.fleet.save_if_dirty()).await {
@@ -235,6 +297,8 @@ fn inner_router(app: &Arc<App>) -> Router<Arc<App>> {
         .route("/api/ames/v1/experiments", get(api::experiments))
         .route("/api/ames/v1/experiments/{name}", get(api::experiment))
         .route("/api/ames/v1/capacity", get(api::capacity))
+        .route("/api/ames/v1/usefulness", get(api::usefulness_table))
+        .route("/api/ames/v1/storage", get(api::storage))
         .route("/api/ames/v1/discovery", get(api::discovery))
         .route("/api/ames/v1/discovery/fronts", get(api::discovery_fronts))
         .route("/api/ames/v1/discovery/best", get(api::discovery_best))
