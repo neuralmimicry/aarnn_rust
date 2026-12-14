@@ -1,0 +1,24 @@
+# SPDX-FileCopyrightText: masterkiga
+# SPDX-License-Identifier: MIT
+#
+# Licensed under the MIT License. See LICENSE in the project root.
+# Standalone tool (its own workspace) so the main crate's dependencies do not change.
+[package]
+name = "drosophila-body"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+publish = false
+description = "Generates the DrosophilaMelanogaster Webots PROTO, meshes and textures from pinned NeuroMechFly v2 (flygym) assets"
+
+[workspace]
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_yaml = "0.9"
+serde_json = "1"
+png = "0.17"
+
+[profile.release]
+opt-level = 2
+debug = false
