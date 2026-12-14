@@ -275,12 +275,35 @@ pub fn build_layout(
          Deterministic: the same record always gives the same board."
             .into(),
     );
-    notes.push(
+    let single = pkgs.iter().any(|p| p.footprint.name == "SOIC-8");
+    let quad = pkgs.iter().any(|p| p.footprint.name == "SOIC-14");
+    let input = pkgs.iter().any(|p| {
+        p.reference == "J1" && p.functions.values().any(|f| f.ends_with("(filter input)"))
+    });
+    notes.push(if !single && !input {
         "Footprints: 0805 for R and C, SOD-123 for the diodes (pad 1 cathode), SOIC-14 for the \
          quad op-amp (TL074/OPA4171 pinout, V+ pin 4, V- pin 11), 2x3 header for VCC, VEE, GND \
          and the outputs."
-            .into(),
-    );
+            .into()
+    } else {
+        let mut t =
+            String::from("Footprints: 0805 for R and C, SOD-123 for the diodes (pad 1 cathode), ");
+        if quad {
+            t.push_str("SOIC-14 for the quad op-amp (TL074/OPA4171 pinout, V+ pin 4, V- pin 11), ");
+        }
+        if single {
+            t.push_str(
+                "SOIC-8 for the single op-amp (TL071/OPA171 pinout: IN- pin 2, IN+ pin 3, V- pin \
+                 4, OUT pin 6, V+ pin 7), ",
+            );
+        }
+        t.push_str(if input {
+            "2x3 header for VCC, VEE, GND, the filter input and the outputs."
+        } else {
+            "2x3 header for VCC, VEE, GND and the outputs."
+        });
+        t
+    });
     if !layout.unrouted.is_empty() {
         notes.push(format!(
             "{} net(s) not fully routed; the board needs manual completion or a larger outline",

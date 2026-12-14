@@ -34,6 +34,11 @@ fn lib_part(pkg: &Package) -> (&'static str, &'static str, &'static str) {
         "resistor" => ("Device", "R", "Resistor"),
         "capacitor" => ("Device", "C", "Unpolarized capacitor"),
         "diode" => ("Device", "D", "Diode"),
+        "op-amp" if pkg.footprint.name == "SOIC-8" => (
+            "Amplifier_Operational",
+            "TL071",
+            "Single operational amplifier",
+        ),
         "op-amp" => (
             "Amplifier_Operational",
             "TL074",
