@@ -99,6 +99,7 @@ Observable checks are listed under Validation and acceptance below.
 - aarnn_rust, changed in M2:
   - `tools/drosophila-body/src/muscle.rs` reads the musculoskeletal front-leg model (`musculoskeletal/best_combined_arm_damping_stiff_cvt3.xml` in flygym) and writes a `muscles` block into `body_spec.json`: each muscle's Hill parameters, its tendon length and moment arms r = −dL/dq on the body's own joints (13 samples per DOF over the body's range) and its action at neutral. `body_spec.json` also gains `wing` (span, area, r̂₁, r̂₂, chord strips, hinges), `com_real_mm` and `joint_zero`.
   - The PROTO puts joint zero at the neutral pose (D17) and writes every physical two-DOF joint as two HingeJoints through a light link (D18).
+  - `--physical-hinge2` writes those joints as `Hinge2Joint`s instead. They need a Webots with the axis-2 stop fix (cyberbotics/webots#7191; fork `nm-r2027a-acoustics-2` or later). Without the flag the output is unchanged.
   - `--tethered` (with `--proto-only`) writes the probe variant: a static Robot holds the thorax through a locked hinge, everything else stays dynamic.
 - simulation_environment, added in M2 (branch `feat/biomimetic-drosophila`):
   - `webots_world/protos/DrosophilaMelanogaster.proto` and `meshes/drosophila_melanogaster/` are mirrored from aarnn_rust; `scripts/check_aarnn_webots_parity.py` checks the PROTO, the whole mesh tree and `fly_data/mn_joint_map.csv` against aarnn_rust.
@@ -111,6 +112,9 @@ Observable checks are listed under Validation and acceptance below.
     - `fly_body_io.hpp`: the Webots side (torque-mode legs, kinematic wing pose, aerodynamic force at the hinges);
     - `nm_api_robot_controller.cpp` uses them only for the new body; `tests.cpp` holds the unit tests (`make test`).
   - `webots_world/controllers/drosophila_muscle_probe/`: the single-MN probe and the step-cost driver (no network).
+- Changed in M1c (branch `feat/fly-m1c` in both repositories):
+  - aarnn_rust: the generator writes both sexes (`--sex female|male|both`; default both, female with `--proto-only`): `DrosophilaMelanogaster.proto` with `body_spec.json`, and `DrosophilaMelanogasterMale.proto` with `body_spec_male.json`, sharing the meshes except the `*_male` files. `body_spec.json` gains `gustatory_sites`, `touch_sensors`, `proboscis` (the muscle drive per DOF), `sex` and `length_ratio_to_female`. `proboscis.obj` is replaced by `rostrum`, `haustellum`, `labellum_l` and `labellum_r`.
+  - simulation_environment: `fly_proboscis.hpp` (the proboscis MN classes' joint actions and activation), the proboscis and touch-sensor tables in `fly_body_tables.hpp`, the proboscis muscles and the labellum contact accessor in `fly_body_io.hpp`, and the probe's `set=proboscis` and `mode=contact`.
 
 ## Architecture and safety constraints
 
@@ -120,7 +124,7 @@ Observable checks are listed under Validation and acceptance below.
 - **Scale.** Geometric scale S = 8 with real (L³) density, and Froude-scaled torques, stiffness and damping (decision D3, from the M1 sweep). ODE at 8 ms is unstable at real scale (about 1 mg).
   - Lengths × S, masses × S³, inertias × S⁵, torques and stiffness × S⁴, damping × S^4.5, speeds ÷ √S. The model's time runs √8 ≈ 2.8× slower than the real fly's.
   - The generator also writes S = 10/12 and the L² density rule (`--scale`, `--mass-rule l2`) for comparison.
-- **Joints.** Webots `BallJoint` mis-maps its motor axes when the parent is rotated and ignores initial positions, so no BallJoint is used (decision D5). Webots `Hinge2Joint` applies its axis-2 stops with the wrong sign, so physical joints use no Hinge2Joint either (D18): a 2-DOF joint is a `HingeJoint` → a light link solid → a `HingeJoint`, and a 3-DOF joint adds one more link and hinge. Joint zero is the neutral pose, because Webots joint springs pull toward position 0 (D17). For each leg:
+- **Joints.** Webots `BallJoint` mis-maps its motor axes when the parent is rotated and ignores initial positions, so no BallJoint is used (decision D5). Webots `Hinge2Joint` applies its axis-2 stops with the wrong sign, so until the fixed Webots runs in the fleet, physical joints use no Hinge2Joint either (D18): a 2-DOF joint is a `HingeJoint` → a light link solid → a `HingeJoint`, and a 3-DOF joint adds one more link and hinge. Joint zero is the neutral pose, because Webots joint springs pull toward position 0 (D17). For each leg:
   - ThC: 3 motors (`thc_yaw`, `thc_pitch` = promotion/remotion, `thc_roll` = rotation), as three hinges in that order through two links;
   - CTr: 2 motors (`ctr_pitch`, `ctr_roll`), two hinges through a link; the trochanter is fused with the femur, as in the NeuroMechFly mesh;
   - FTi: a hinge (`fti`);
@@ -281,6 +285,21 @@ Each milestone is independently verifiable. None changes the running fleet befor
 - [x] 2026-12-14 11:30–11:45Z: Step cost (Hinge2 body vs hinge pairs, silent and with muscles) and the M1 standing checks on the revised PROTO; the proboscis MN table from the taste/feeding evidence record; unit tests (847 checks).
 - [x] 2026-12-14 11:52Z: ExecPlan updated (owner decisions, M1c, M3/M3b/M4/M5 extensions, M5b, risks, M2 results); M2 committed in aarnn_rust and simulation_environment, not pushed.
 - [x] M2, on the laptop. **Not done:** the soak-class cost measurement (M6), a Webots run of free flight (needs power MNs, M4), and the owner's calls on D18's cost and on the ambiguous MNs (M2 results).
+- [x] 2026-12-14: Owner chose the D18 option "fix it in the Webots fork and open the upstream PR".
+- [x] 2026-12-14 12:00–13:00Z: Root cause found in Webots' copy of ODE, fixed and tested (Surprises; D18). Upstream pull request cyberbotics/webots#7191 and fork PR neuralmimicry/webots#5. The generator gained `--physical-hinge2`.
+- [x] 2026-12-14 13:30–13:50Z: Hinge2 body re-measured on the laptop with the fixed `libode.so` mounted into the soak image (M2 results, "Hinge2 with the axis-2 stop fix").
+- [ ] Make `--physical-hinge2` the default and regenerate the committed PROTO once a fork release with the fix (`nm-r2027a-acoustics-2`) is the Webots the fly runs on. Until then the committed PROTO keeps the hinge pairs.
+- [x] 2026-12-14 13:43–14:14Z: M1c survey: the taste/feeding evidence record, flybody's proboscis joints (rostrum, haustellum abduction and flexion, labrum left/right), the NeuroMechFly head-part meshes (the haustellum mesh is a midline fin with no shaft volume), McKellar et al. 2020 joint angles, gustatory sensillum counts.
+- [x] 2026-12-14 14:14–14:38Z: Generator: the jointed proboscis (D26–D28), gustatory sites (D29), the male variant and `--sex` (D30), traced venation, the ocellar triangle and the scanned funiculus (D31), TouchSensor and site nodes in the PROTO; 7 unit tests; clippy clean. Outputs that M1c does not change are byte-identical; total mass and stand height are unchanged.
+- [x] 2026-12-14 14:38–14:42Z: First renders of both sexes; the ocellar triangle was too large and too dark and was reduced.
+- [x] 2026-12-14 14:42–14:47Z: simulation_environment: both PROTOs and the meshes mirrored (parity list extended), the proboscis and touch tables in `fly_body_tables.hpp`, `fly_proboscis.hpp`, the FlyBioBody wiring, and the probe's `set=proboscis` and `mode=contact`; 1039 unit checks (M2: 847).
+- [x] 2026-12-14 14:48–14:51Z: Step cost of the M2 and M1c bodies, silent torque mode, two alternating rounds in one session.
+- [x] 2026-12-14 14:51–14:56Z: Contacts of the silent body (it now rests on the rostrum, Surprises); standing PD test of both sexes.
+- [x] 2026-12-14 14:56–14:58Z: Tethered proboscis single-MN probe.
+- [x] 2026-12-14 14:59–15:20Z: Labellum contact test. The first version's force-3d TouchSensors read zero while the lobes lay on the block (supervisor contact points showed the touch). Webots measures force only through a TouchSensor's fixed joint to its parent, and a lobe is a hinge endPoint, so the lobes are now bumper TouchSensors (D32). Rerun: contact with a surface, none without.
+- [x] 2026-12-14 15:20–15:28Z: Final renders: both sexes, the proboscis in McKellar's feeding pose, and the male sex comb.
+- [x] 2026-12-14 15:34–15:45Z: D33 (coordinator, under the owner's rule to take the option closest to biomimicry): the rostrum and haustellum retraction stops moved 0.10 rad down; both PROTOs regenerated and mirrored, parity, unit tests, the proboscis probe and the standing PD test of both sexes rerun.
+- [x] M1c, on the laptop. **Not done:** the male controller tables (M4), the wing base (M5b), labellum force sensing (M3 if needed), the soak-host cost (M6) and the owner's review of the renders.
 
 ### M1 results (2026-12-14, laptop)
 
@@ -457,6 +476,20 @@ Ambiguous MNs, for M4 and the owner:
 
 The muscle layer itself costs nothing measurable; the hinge pairs (78 more ODE rows) cost about 1.6×. The standing results of M1 hold on the revised PROTO.
 
+**Hinge2 with the axis-2 stop fix** (13:30–13:50Z, same harness and image, `--physical-hinge2` PROTO, the patched `libode.so` mounted over the image's; hinge pairs re-run in the same session with the image's own library; load average about 8, with three runaway background virus scans holding about 3 cores, so compare within this table only):
+
+| body | controller | median / p95 | stability |
+|---|---|---|---|
+| Hinge2, fixed ODE | silent, torque mode | 16.53 / 26.55 | stays up 45 s, sags to 26.2° tilt |
+| hinge pairs | silent, torque mode | 26.94 / 39.73 | stays up 45 s, sags to 26.0° tilt |
+| Hinge2, fixed ODE | M1 PD test, torque mode | 15.60 / 19.39 | stable 120 s, 6 contacts, tilt 1.458°, joint drift max 0.062 rad (abdomen pitch) |
+| hinge pairs | M1 PD test, torque mode | 26.52 / 35.28 | stable 120 s, 6 contacts, tilt 1.462°, the same drift |
+| Hinge2, fixed ODE | M1 hold test, position hold | 30.71 / 42.27 | stable 120 s, 6 contacts, tilt 0.003°, joint drift 0.0008 rad |
+| Hinge2, fixed ODE | all 21 MNs cycling (`mode=cost`) | 12.79 / 19.48 | falls at 1.15 s (hinge pairs: 1.2 s; no posture control) |
+| Hinge2, unfixed ODE (control) | silent, torque mode | 13.62 / 19.20 | falls at 34.4 s, 30° tilt: the sagging joints reach an axis-2 stop and run away |
+
+With the fix, Hinge2 joints cost 0.59–0.61× the hinge pairs and behave the same. The tethered single-MN probe on the Hinge2 body matches the hinge-pair probe: every MN moves the same main joint in the same direction, and the largest difference in peak angle is 0.2 % (lm CTr pitch, 1.1433 vs 1.1453 rad).
+
 **Unit tests.** `make test` in `nm_api_robot_controller`: 847 fly checks in six groups, all passing, beside the unchanged legacy FlyEffectors checks:
 - the compiled tables match `mn_joint_map.csv` and `body_spec.json`;
 - the label contract: every CSV MN resolves by root id (renamed labels too), DNs and unknown ids drive nothing, flight and proboscis types resolve by token, effector counts, the io_alignment parser, the spike trace;
@@ -464,6 +497,105 @@ The muscle layer itself costs nothing measurable; the hinge pairs (78 more ODE r
 - activation step response at the stretched constants, and the Hill curves;
 - leg muscles: no torque without excitation, the FETi direction and its single joint, decay after excitation, agonist/antagonist sum (037 + 042 on the right ThC), left/right mirror (040 vs 030) and the mirrored axes of all 21 right-leg DOFs;
 - wings: the 18 flight classes, no force with power off, hover lift 0.9–1.3 BW, pitch trim, no side force, b2 steering signs and their left/right mirror, and a silent network never starting the flight motor.
+
+### M1c results (2026-12-14, laptop)
+
+Setup as for M2: Webots R2027a in the soak image (2 CPUs, 3 GB, no network), `basicTimeStep` 8. Laptop load average 2.3–9 (a virus scan and a browser were running), so compare costs only within one table. Generator: `tools/drosophila-body` (a full run now writes both sexes; `--sex female|male|both`). Controllers: `simulation_environment` branch `feat/fly-m1c`.
+
+**Proboscis chain** (D26–D28). Angles are anatomical (`body_spec.json` `joint_zero` gives the Webots zero); + is protraction, leftward yaw, extension and opening.
+
+| motor | joint | neutral (rad) | range from neutral (rad) | collider | source |
+|---|---|---|---|---|---|
+| `rostrum_pitch` | head → rostrum, Hinge | −0.15 | −0.15 … +1.39 | capsule | flybody `rostrum` (sign flipped), widened to hold the neutral; retraction stop 0.10 rad lower (D33) |
+| `haustellum_yaw`, `haustellum_pitch` | rostrum → haustellum, hinge pair (D18) | 0, −0.55 | ±0.087; −0.25 … +2.14 | capsule (shaft and bulb) | flybody `haustellum_abduct`, `haustellum` (sign flipped; retraction stop 0.10 rad lower, D33) |
+| `labellum_pitch` | haustellum → labellar base, Hinge | 0 | −0.35 … +0.70 | none | estimate (D27) |
+| `labellum_l_open`, `labellum_r_open` | base → each lobe, Hinge on the lobe's dorsal line, mirrored | 0 | −0.05 … +1.05 | capsule; bumper TouchSensor (D32) | flybody `labrum_left`/`labrum_right` |
+
+Passive stiffness and damping are flybody's, Froude-scaled; the motors are rated 1e-8 N m (real). The proboscis mass, merged into the head until M1b, now sits on its own solids; total mass, COM and the stance are unchanged. Six motors more: 58 DOFs; ODE rows 366 in torque mode (M2: 330, +36) and 418 in position hold (M2: 376, +42).
+
+Muscle drive per DOF (one side's full drive, real N m, D27): rostrum 2.29e-9, haustellum yaw 1.44e-10, haustellum pitch 3.53e-9, labellum 1.16e-9, each lobe 1.73e-9. A class's MNs share it (1/n per MN, n = MNs per side in BANC v888).
+
+**Reach.** Lowest labellum point above the floor with the fly standing at the neutral pose (thorax origin 1.18 mm, male 1.04 mm):
+
+| pose | female (mm) | male (mm) |
+|---|---|---|
+| rest (neutral) | 0.993 | 0.873 |
+| feeding (McKellar et al. 2020: rostrum +78°, haustellum +96° from rest) | 0.512 | 0.450 |
+| every proboscis joint at its range limit | 0.398 | 0.350 |
+
+The proboscis cannot touch the floor while the fly stands in the NeuroMechFly neutral pose (decided: no anatomy change; Outcomes).
+
+**Tethered proboscis single-MN probe.** The tethered variant (D23), `NM_FLY_AERO=0`, labels `MN:<class>:<L|R>` (one MN per slot), each MN alone at excitation 1 for 3 s, then 6 s of recovery, after a 6 s warm-up and a silent slot. The proboscis joints do not move in the silent slot (< 1e-12 rad; leg noise ≤ 0.009 rad). Deflection: change at the end of the window against the 0.5 s before it (peak in brackets); expected: the static balance of the class's drive against the joint spring.
+
+| class (MNs/side) | documented action | moved (rad) | expected (rad) | off-target, proboscis / rest of body | result |
+|---|---|---|---|---|---|
+| MN9 (1) | rostrum protraction (PER), haustellum extension | rostrum +0.763, haustellum +0.353 | +0.765, +0.353 | ≤ 0.0004 / 0.0018 (neck pitch) | pass |
+| MN4 (3) | haustellum extension, yaw to its own side | haustellum +0.391, yaw +0.016 (L) / −0.016 (R) | +0.392, ±0.016 | ≤ 0.001 / 0.0009 | pass |
+| MN6 (1) | labellar extension | labellum +0.384 | +0.385 | ≤ 0.0008 / 0.0008 | pass |
+| MN7 (2) | labellar abduction (own lobe opens) | own lobe +0.289, other lobe < 0.0001 | +0.289 | ≤ 0.0001 / 0.0002 | pass |
+| MN1 (2) | rostrum retraction, haustellum flexion | rostrum −0.165 (−0.165), haustellum −0.177 (−0.177) | rostrum onto its stop (−0.15); haustellum −0.177 | ≤ 0.0001 / 0.0012 | pass; the rostrum at its stop |
+| MN2D (2), MN2V (1) | rostrum retraction | rostrum −0.165 (−0.165) | onto the stop (−0.15; −0.191 and −0.382 without it) | ≤ 0.0003 / 0.0008 | pass, at the stop |
+| MN3 (2) | haustellum flexion | haustellum −0.257 (−0.281) | onto the stop (−0.25; −0.589 without it) | ≤ 0.0003 / 0.0002 | pass, at the stop |
+| MN8 (1), MN5 (1), MN12D (1) | no positioning action (MN8: conflict flagged; MN5, MN12D: pump) | nothing | nothing | 0 / 0 | pass |
+
+Every class moves its own joints in the documented direction, left and right alike; the other proboscis joints stay below 0.001 rad and the body below 0.002 rad (the head's reaction to a full rostrum swing). Every joint returns within 1e-4 rad after 6 s. No step hit the torque clamp. The retractor rows are the rerun after D33. With flybody's stops (0.05 rad below rest for the rostrum, 0.15 rad for the haustellum) every retractor drove its joints onto them: MN1 rostrum −0.065 and haustellum −0.155, MN2D and MN2V rostrum −0.065, MN3 haustellum −0.158 (the other classes gave the same values as now). With the stops 0.10 rad lower (D33), MN1's haustellum flexion settles at its spring balance; the rostrum retractors and MN3 still reach the new stops (a soft stop, 0.015 rad past), because one side's drive is sized by the much larger extension excursion of each joint (D27).
+
+**Labellum contact.** Tethered at the standing height, a 0.6 mm-high block under the head (x 0.25–0.65 mm, ±0.08 mm), and the same world without the block. Phases: rest 3 s (silent), extend 4 s (every MN9, MN4 and MN6 of both sides at 1), open 1.5 s (+ MN7), release 6 s (silent). Steps with contact (left / right lobe; 8 ms steps):
+
+| phase | with block | last 0.5 s | without block |
+|---|---|---|---|
+| rest (375 steps) | 0 / 0 | 0 / 0 | 0 / 0 |
+| extend (500) | 468 / 467, first at 0.096 s | 63 / 63 (all) | 0 / 0 |
+| open (188) | 162 / 163 | 58 / 59 | 0 / 0 |
+| release (750) | 7 / 16, all in the first 0.13 s | 0 / 0 | 0 / 0 |
+
+On the block the extension stops at rostrum +1.18 rad from neutral instead of its stop (+1.39): the lobes and the haustellum rest on the block. Without it the lobes stay at least 0.63 mm (lobe origin) above the floor.
+
+**Gustatory sites** (D29). Named `Pose` nodes `GUST_<NAME>` on their solids; `body_spec.json` lists each with its solid, position (both ends for a segment), organ, sensillum count, GRNs per sensillum, GRN classes, confidence and source.
+
+| organ | sites | sensilla, female | sensilla, male |
+|---|---|---|---|
+| labellum: L-type, I-type, S-type taste bristles and taste pegs (per lobe) | 8 | 9 + 11 + 11 + 30 per side | same |
+| pharynx: LSO (haustellum), VCSO and DCSO (rostrum), per side | 6 | 9 + 3 + 2 per side | same |
+| legs: tibia (presumptive), tarsomere 1, tarsomeres 2–5, per leg | 36 | 66 + 38 + 104 | 66 + 46 + 116 |
+| wings: anterior margin (a segment, 0.15–0.95 of the span) | 2 | 40 per wing | same |
+| ovipositor (female) | 1 | 10 | – |
+| **total** | 53 female, 52 male | 448 | 458 |
+
+**Male body** (D30). `DrosophilaMelanogasterMale.proto` and `body_spec_male.json`: 0.689 mg (female 1.004), stand height 1.039 mm (1.180), the same 58 motors and row count. Visual differences: tergites A5 and A6 solid dark, a shorter rounded terminal segment, procedural terminalia, an 11-tooth sex comb on each foreleg basitarsus, the male venation, and the male tarsal sensillum counts.
+
+**Standing PD test** (M1 PD test, torque mode, 65 s, same session as the cost runs):
+
+| body | median / p95 (ms) | contacts | tilt | joint drift max |
+|---|---|---|---|---|
+| female | 19.54 / 26.50 | 6 throughout | 1.459° | 0.062 rad (abdomen pitch) |
+| male | 23.30 / 28.74 | 6 throughout | 1.390° | 0.062 rad (abdomen pitch) |
+
+Both sexes stand level on six tarsi, as the M2 body did (tilt 1.46°, the same drift). Rerun after D33 (15:39–15:42Z): female 20.24 / 24.59 ms, male 21.97 / 25.08 ms, with the same contacts, tilt and drift.
+
+**Step cost** (silent body, torque mode, `mode=cost level=0 ramp=0`, ms of wall time per 32 ms agent step over simulated 5–35 s; M2 = `origin/main` PROTO and probe, M1c = this branch; runs alternated in one session):
+
+| round | M2 body | M1c body | M1c / M2 |
+|---|---|---|---|
+| 1 | 16.26 / 22.59 | 20.19 / 26.20 | 1.24 |
+| 2 | 14.79 / 20.40 | 17.86 / 24.77 | 1.21 |
+
+The proboscis adds 36 ODE rows in torque mode (+11 %) and costs about 1.2×. Part of the difference is contact: the silent M1c body sags onto its rostrum, then its head, rolls 16° and passes the 30° tilt mark at 34.3 s, while the M2 body (proboscis visual only) sags to 26° and stays there (Surprises).
+
+**Visual gaps of M1b.**
+
+| gap | M1c |
+|---|---|
+| traced venation | closed: Houle et al. 2017 landmark means (12 landmarks, female and male) fitted onto the NeuroMechFly outline, vein tips on the margin within 0.016 mm (male 0.021 mm); costa, L1–L5 and both crossveins drawn through them; L6 and the fringe stay procedural (D31) |
+| ocellar triangle | closed: a dark triangle on the vertex around three 0.02 mm lenses (D31) |
+| scanned antennae | closed for the funiculus (the NeuroMechFly scan, remeshed); the arista stays procedural; the scanned surface is lumpier than the fitted ellipsoid (owner's view) |
+| wing base | open: the basal wing still passes into the thorax side because the hinge sits low; moving the hinge or adding a base mesh changes the wing geometry that the M2 aerodynamics uses, so it waits for the owner's review |
+| male variant | closed (D30) |
+| proboscis | now jointed; the renders show it retracted and in the feeding pose |
+
+Renders (1280 × 960) in `docs/research/drosophila-body-renders/`: `m1c_female_{side,top,front,threequarter,head}.jpg`, `m1c_male_{side,top,front,threequarter,head}.jpg`, `m1c_female_feeding_{side,front,head}.jpg` (proboscis held in McKellar's feeding pose and the lobes opened, render only) and `m1c_male_comb.jpg` (left foreleg basitarsus). Checklist rows that change from M1b: the proboscis (jointed, retracts under the head, extends with open lobes), the ocelli (lenses on a dark triangle), the abdomen (a male with dark A5–A6 and a rounded tip), the wings (traced venation), the legs (male sex combs). The other rows stand as in M1b.
+
+**Unit tests.** `make test`: 1039 fly checks (M2: 847). New: the proboscis tables against `body_spec.json`, every unit within its maxTorque, the sign of each class's action, MN7's sidedness, the classes that move no joint, and the all-on clamp. Generator: `cargo test` (7 tests: the clipped remesh, Froude similarity of the male, the proboscis chain's motors, ranges and touch sensors, the gustatory sites against the taste record, the male variant's meshes, the landmark fit, and the PROTO's touch, site and motor nodes).
 
 ## Validation and acceptance
 
@@ -479,10 +611,12 @@ New names (`DrosophilaMelanogaster`, `network_drosophila_*_bio.json`) sit beside
 ## Risks and mitigations
 
 - **Physics cost.** M1 measured 10.7–12.5 ms per agent step on the laptop with the motors in torque mode, and 25 ms in position hold (see M1 results). The hinge pairs of D18 raise this: 22–23 ms in torque mode and 45 ms in hold on the laptop (M2 results), about 1.6× the Hinge2 body in the same session. At the 13 December ratio of 2.1–2.6× for the soak hosts that is about 47–60 ms, over the 32 ms budget. Not yet measured (M6). Keep the motors in torque mode once the muscles drive them (M2); do not leave a fleet fly in position hold. If a soak host misses the budget, options in order:
-  1. Fix the Hinge2Joint axis-2 stop sign in the Webots fork and go back to Hinge2 joints (engine work; restores about 14 ms on the laptop).
+  1. Fix the Hinge2Joint axis-2 stop sign in the Webots fork and go back to Hinge2 joints. Done in the engine (D18): 0.6× the hinge-pair cost in the same session (15.6–16.5 vs 26.5–26.9 ms on a loaded laptop). It applies once the fly runs on the fixed Webots release; the soak-host figure still comes from M6.
   2. Fewer passive tarsal joints.
   3. A two-DOF ThC.
   4. A sparse tree solver in the Webots fork (engine work).
+
+  The M1c proboscis adds 36 rows in torque mode and costs about 1.2× in the silent body (M1c results).
 
   `basicTimeStep` changes only with the owner's approval.
 - **Scale effects.** A scaled-up fly is not dynamically identical to a real one. D3 keeps real density and Froude-scales torques, stiffness and damping, so gravity, inertia and passive forces keep their real ratios and only the time scale stretches (√8 ≈ 2.8×). The proprioceptive and muscle time constants in M2/M3 must be stretched by the same factor, or the model's reflexes will run fast relative to its body. This is documented as a known approximation (D3).
@@ -495,7 +629,7 @@ New names (`DrosophilaMelanogaster`, `network_drosophila_*_bio.json`) sit beside
   - 15 % of VNC sensory and efferent neurons are unmatched to MANC.
   - BANC cross-references point to male CNS v0.9, not v1.0.
   - No ocellar photoreceptor type was found (unverified).
-- **Taste and feeding gaps.** No verified EC50 values or adaptation constants for the GRN dose–responses; no high-salt, acid or carbonation labels in BANC; no ovipositor GRNs; the AKH cells, gut and crop muscles lie outside the volume, so crop and haemolymph state are a body model.
+- **Taste and feeding gaps.** The proboscis does not reach the floor from the NeuroMechFly standing pose (M1c results). Decided: no anatomy change; M3b gives the arena raised food drops of realistic height, and lowering the body or pitching the head is left to learning. No verified EC50 values or adaptation constants for the GRN dose–responses; no high-salt, acid or carbonation labels in BANC; no ovipositor GRNs; the AKH cells, gut and crop muscles lie outside the volume, so crop and haemolymph state are a body model.
 - **Swap OOM.** The 14 December soak found two out-of-memory kills of an amd64 worker (3 GB cap), about 3 s after a fly was swapped onto it. Root cause pending. Re-test with the new body in M6.
 - **Lost learning.** Re-importing the networks discards the current fly brains' learned state. They are archived, and the owner approves at M7.
 
@@ -516,11 +650,18 @@ New names (`DrosophilaMelanogaster`, `network_drosophila_*_bio.json`) sit beside
 - 2026-12-14 (M1b): `curved_hair` drew every hair 1.25× its set length (5 steps of `len / 4`). Fixed; the arista branches and claws were rescaled to keep their M1 size.
 - 2026-12-14 (M2): Webots joint springs pull toward position 0, not toward the initial `position`. The M1 PROTO wrote the neutral angle as the initial position, so every passive joint relaxed toward the rig's zero pose (overdamped, τ = c/k = 2.8 s, as traced) and the legs came to rest on their stops. This, as much as the lack of tone, is why the M1 passive body fell in 3 s (D17).
 - 2026-12-14 (M2): Webots Hinge2Joint applies its axis-2 stops with the opposite sign to its axis-2 angle: a joint pushed past an axis-2 stop runs away with an e-fold time of 0.04 s (the stop ERP over the step) and parks near π. Mirroring the stop values moves the run-away to the true bound. The M1 joint test (D5) never pushed a joint into an axis-2 stop. It affected every ThC pitch, every CTr roll and the neck pitch (D18).
+- 2026-12-14 (D18 follow-up): The axis-2 stop bug is in Webots' copy of ODE. `dxJointHinge2::getInfo1()` tested `limot2` against `measureAngle2()`, which increases in the opposite direction to the axis-2 row that `addLimot()` adds and to `dJointGetHinge2Angle2Rate()`. Upstream ODE never limits axis 2, so the sign was never checked. The fix tests the limit against `-measureAngle2()`. `WbHinge2Joint` already placed the stops for that convention. A second bug: Webots pre-estimated the axis-2 position from the rate with the wrong sign, so above about 1.7 rad per step the position jumped by 2π. That never happens in the fly.
 - 2026-12-14 (M2): Hinge pairs instead of Hinge2 joints add 78 ODE rows (252 → 330 in torque mode) and cost about 1.6× in the same session (silent torque mode 23.4 vs 14.4 ms). The muscle layer adds nothing measurable.
 - 2026-12-14 (M2): The musculoskeletal model's activation constants (0.1 and 0.4 ms) are 100× faster than MuJoCo's default and not physiological; Drosophila-derived constants are used instead.
 - 2026-12-14 (M2): In the musculoskeletal model the sternal anterior rotator acts mainly on ThC yaw and moves the coxa tip medially; its anterior component is small.
 - 2026-12-14 (M2): The NeuroMechFly wing is about 12 % smaller in area than Fry et al.'s measured wing (1.89 vs 2.16 mm²); at free-hover kinematics it lifts 0.92 body weights against about 1.26 for Fry's wing.
 - 2026-12-14 (M2): Aerodynamic force at real air density on the scaled geometry scales as S³, like weight, so lift/weight is preserved, but the Reynolds number grows as S^1.5 (23× at S = 8); the real-fly coefficients are used.
+- 2026-12-14 (M1c): A Webots TouchSensor of type "force" or "force-3d" that is a joint endPoint always reads 0. Webots attaches the force feedback only to the fixed joint between a TouchSensor and its parent solid (`WbTouchSensor::createJoint`); a hinge endPoint has no such joint. The supervisor's contact points showed both lobes on the block while the sensors read 0 (D32).
+- 2026-12-14 (M1c): The proboscis cannot reach the floor from the NeuroMechFly standing pose: the lowest labellum point is 0.99 mm above the floor at rest, 0.51 mm in McKellar's feeding pose and 0.40 mm with every proboscis joint at its limit (male 0.87, 0.45, 0.35 mm). A feeding fly must lower its body, pitch its head or reach a raised surface.
+- 2026-12-14 (M1c): The NeuroMechFly haustellum mesh has no shaft volume: it is a midline fin, like the fins of D10. The shaft is procedural (D28).
+- 2026-12-14 (M1c): The silent body now rests on its rostrum. In torque mode with no tone, the M1c body sags nose-down onto the rostrum (in contact on 84 % of steps), then the head, rolls 16° and passes 30° tilt at 34.3 s; the M2 body, whose proboscis was visual only, sags to 26° and stays. With tone (the PD test) both sexes stand level.
+- 2026-12-14 (M1c): Fitting Houle et al.'s mean female wing landmarks onto the NeuroMechFly outline needs a linear scale of 1.168: the NeuroMechFly wing is about 17 % longer than Houle's mean female wing, though 12 % smaller in area than Fry et al.'s (M2). The venation follows Houle's pattern, not Houle's size.
+- 2026-12-14 (M1c): flybody's retraction stops sit close to the rest pose (rostrum 0.05 rad, haustellum 0.15 rad), so the retractor MNs drive their joints onto the stops. McKellar et al. 2020 report MN2V retracting the rostrum 5° from rest, more than the range allows. D33 lowers both stops by 0.10 rad.
 
 ## Decision Log
 
@@ -546,6 +687,7 @@ New names (`DrosophilaMelanogaster`, `network_drosophila_*_bio.json`) sit beside
 - **D16 (2026-12-14, M2):** the DNp31 power-gate interim is dropped. DNs drive no muscle (D1); flight power comes only from the DLM and DVM MNs, which M4 imports. Until then the flight motor is silent.
 - **D17 (2026-12-14, M2):** joint zero is the neutral pose. Webots joint springs pull toward position 0, so the PROTO leaves `position` at 0 with the endPoints posed at neutral, writes stops and motor limits relative to neutral, and gives each second hinge axis at the neutral pose. A Webots joint position is the anatomical angle minus `neutral_rad` (`body_spec.json` `joint_zero`); the controller converts both ways (`joint_zero()`), so muscles, sensors and wing poses work in anatomical angles. Until M3 the network's device channels still carry the raw Webots joint positions, which are now relative to neutral.
 - **D18 (2026-12-14, M2):** no Hinge2Joint for physical joints. Each 2-DOF joint is two HingeJoints through a light link that carries half of the child's inertial, so total mass and inertia are unchanged at neutral (the ThC link already split the coxa 50/50). Cost about 1.6× (M2 results). Owner options: accept the cost; fix the axis-2 stop sign in the Webots fork and return to Hinge2 (restores the M1 cost); or Hinge2 without axis-2 stops (cheap, but 13 DOFs then have no hard range).
+  - **Revised 2026-12-14 (owner: fix the fork and open the upstream PR):** fixed in Webots' ODE (Surprises), with a new test world: cyberbotics/webots#7191 and neuralmimicry/webots#5. `--physical-hinge2` returns the 13 two-axis joints to `Hinge2Joint`, with stops on both axes, at 0.6× the hinge-pair cost and the same mechanics (M2 results). The hinge pairs stay the default only until the fly's Webots has the fix (`nm-r2027a-acoustics-2` or later). Then the flag becomes the default.
 - **D19 (2026-12-14, M2):** middle and hind legs reuse the front-leg muscle geometry, with angles taken relative to each leg's own neutral pose and mirrored for the right side. The musculoskeletal model has front-leg muscles only; T2/T3 geometry is an estimate until such data exist.
 - **D20 (2026-12-14, M2):** force share per MN. SETi 0.1 and FETi 0.9 of the tibia extensor (single-spike forces below 0.1 µN for slow and about 10 µN for fast units, Azevedo et al. 2020; the tetanic split is an estimate). Other MNs take 1/n of their muscle, n from FANC Suppl. Table 1 where known, else 2.
 - **D21 (2026-12-14, M2):** the muscles apply active force only. Passive stiffness and damping are the PROTO joint springs and dampers (D9), so the musculoskeletal model's passive force is not added again.
@@ -553,9 +695,18 @@ New names (`DrosophilaMelanogaster`, `network_drosophila_*_bio.json`) sit beside
 - **D23 (2026-12-14, M2):** single-MN probes use a tethered variant (`--tethered`): a static Robot holds the thorax through a hinge locked by ±1e-4 rad stops, so the thorax keeps its physics and its joints behave as in the free body; legs, head and abdomen stay dynamic. Probe-only; never in the fleet.
 - **D24 (2026-12-14, M2):** flight model. Free-hover kinematics of Fry et al. 2005; mid-stroke angle of attack 45° (assumed; lift varies by < 5 % over 40–50°); stroke plane 45° to the robot frame; mean stroke trimmed to 2.0° for zero pitch moment; hover power excitation 0.25. Quasi-steady blade element over 32 phases and 16 strips with the Sane & Dickinson 2002 coefficients and C_rot 1.55; f·Φ ∝ P^(1/3) at the power set by the DLM/DVM rate (Gordon & Dickinson 2006); tension MNs trade frequency against amplitude. The cycle-averaged force is applied at each hinge with its moment, in the robot frame.
 - **D25 (2026-12-14, coordinator):** the aerodynamic force is on by default for DrosophilaMelanogaster; `NM_FLY_AERO=0`, `off` or `false` turns it off for tethered limb probes. Legacy flies keep their own path and never get it.
+- **D26 (2026-12-14, M1c):** jointed proboscis with flybody's joint set on the NeuroMechFly meshes: head → rostrum (Hinge, `rostrum_pitch`) → haustellum (hinge pair, `haustellum_yaw` on flybody's abduction axis, then `haustellum_pitch`) → labellar base (Hinge, `labellum_pitch`) → two lobes (Hinges on each lobe's dorsal line, `labellum_l_open`/`labellum_r_open`, mirrored). The neutral pose is the M1b retracted visual pose: the rostrum anchor 0.20 mm up into the head, the rostrum at −0.15 rad and the haustellum at −0.55 rad. Ranges are flybody's, sign-mapped and widened only to hold the neutral; passive stiffness and damping are flybody's, Froude-scaled. Colliders on the rostrum, the haustellum and each lobe (capsules); the labellar base has none. The proboscis mass leaves the head for its own solids, so total mass and stance are unchanged. Cost: 6 motors and 36 ODE rows in torque mode (M1c results).
+- **D27 (2026-12-14, M1c):** proboscis muscles. There is no musculoskeletal model of the proboscis, so each MN class drives joint torques directly. One side's full drive per DOF is 0.55 × stiffness × the largest excursion from neutral: a bilateral pair at full activation (1.1 ×) holds the far end of the range against the spring. A class's MNs share it (1/n, n = MNs per side in BANC v888), with gains per class from McKellar et al. 2020's single-MN joint actions (where Schwarz et al. 2017 differs, McKellar is followed and the conflict flag kept); intermediate activation kinetics (12.3 / 49 ms, × √8); torques clamped to maxTorque. Pharyngeal, cibarial, salivary and MN8 classes move no joint; their activations are exposed for the M3b body model. The labellum pitch range (−0.35 … +0.70 rad) is an estimate: no published haustellum–labellum angle was found. The motors are rated 1e-8 N m (real), flybody's head value; flybody's own labrum actuator (1e-9 N m) cannot open a lobe past 0.33 rad against its spring. McKellar's absolute angles use their own convention (for example the haustellum at about 165–170° when feeding); only their changes from rest (rostrum +75–81°, haustellum +92–100°) are used, and they fit inside flybody's ranges (80°, 123°).
+- **D28 (2026-12-14, M1c):** haustellum geometry and mass. The NeuroMechFly haustellum mesh is a midline fin with no volume, so the shaft is a procedural ellipsoid (half-widths 0.085 × 0.07 mm, an estimate) joining the labellar bulb. The haustellum mass is split by volume (shaft 1.57e-6 g, labellum 6.52e-6 g); the labellar base carries 20 % of the labellum mass and each lobe 40 %. The lobes are the bulb mesh cut at the midline (a clipped remesh), each closed.
+- **D29 (2026-12-14, M1c):** gustatory sensillum sites, from the taste record's `gustatory_sensilla.csv`, as named positions only (GRN models come in M3). Labellum: L-, I- and S-type bristles and the taste pegs per lobe, placed by rule (L on the outer rim, I and S on the lateral face, pegs on the oral face) and snapped to the lobe mesh. Pharynx: the LSO on the haustellum, the VCSO and DCSO on the rostrum, per side. Legs: tarsomere 1 on the basitarsus and tarsomeres 2–5 on the fused distal tarsus, with Ling et al. 2014 counts (female fore 7/4/4/5/8, mid 6/4/1/4/6, hind 6/4/2/4/6; male fore 11/4/6/9/8, the male tarsomere 2 count unverified and kept at the female's 4), and the tibia's presumptive taste sensilla (11 per leg, low confidence). Wings: the anterior margin as a segment from 0.15 to 0.95 of the span, 40 sensilla per wing (count definitions disagree: per wing or per face). Female ovipositor: 10, low confidence.
+- **D30 (2026-12-14, M1c):** male body for the second fly (D4). Length ratio 0.88: the mean of the thorax-length ratio 0.87 (David et al. 2003) and the wing-size ratio 0.890 (Houle et al. 2017); its cube (0.681) matches the wet-mass ratio 0.67 (Liao et al. 2020). The male is a Froude-similar copy of the female: lengths × 0.88, masses × 0.88³, inertia × 0.88⁵, stiffness and torques × 0.88⁴, damping × 0.88^4.5, speeds × 0.88^−0.5; it shares the meshes (scaled in the PROTO). Male features: tergites A5 and A6 solid dark (0.085, 0.06, 0.04); the terminal segment shortened to 0.72 and rounded (no A7; estimate, Foronda et al. 2012); procedural terminalia (epandrium, cerci with bristles, surstyli; sizes estimated; Rice et al. 2019); a sex comb of 11 blunt dark teeth, 0.025 mm long (estimate), along the distal half of the foreleg basitarsus on its prolateral-ventral face (10–12 teeth, range 7–14; Kopp 2011; Cloud-Richardson et al. 2016); the male venation and tarsal counts. Until M4 the controller tables are the female's and the controller selects the new body by the female PROTO name only.
+- **D31 (2026-12-14, M1c):** visual gaps of M1b. Venation: the Houle et al. 2017 landmark means (Dryad, CC0) fitted onto the NeuroMechFly outline by a similarity transform that puts the five vein tips on the margin; the veins are smooth curves through the landmarks; L6 and the fringe stay procedural. Ocelli: three lenses of radius 0.02 mm on a dark ocellar triangle draped on the vertex (lens positions and the 0.035 mm margin are estimates). Antennae: the funiculus is the remeshed NeuroMechFly scan instead of a fitted ellipsoid. The wing base is unchanged (M1c results).
+- **D32 (2026-12-14, M1c):** labellum contact sensors are bumper TouchSensors: each lobe reads 1 while its collider touches another solid, else 0. Webots measures the "force" and "force-3d" types only on the fixed joint between a TouchSensor and its parent solid, so a TouchSensor that is a joint endPoint (a lobe) never reports a force. A graded force would need a separate sensor body fixed to each lobe (6 more ODE rows each, and its own weight to subtract); M3 adds it only if the labellar mechanosensory neurons need force.
+- **D33 (2026-12-14, coordinator under the owner's rule to take the option closest to biomimicry):** the rostrum and haustellum retraction stops move 0.10 rad below flybody's (rostrum −0.15, haustellum −0.25 rad from rest), so the range holds McKellar et al. 2020's MN2V retraction of 5° (0.087 rad) from rest. The extension limits, the muscle drive (set by the extension excursion, D27) and the rest pose are unchanged. A single rostrum retractor or MN3 still reaches the new stop; MN1's haustellum flexion settles at its spring balance (M1c results).
 
 ## Outcomes & Retrospective
 
 - **M1 (2026-12-14, laptop):** the new body stands level on six tarsi for 120 s in every stable mode, with 52 anatomically named motors, 6 passive tarsal joints, primitive-only collision and textured NeuroMechFly meshes. In torque mode, the mode the muscles will use, it costs 10.7–12.5 ms per agent step against 63.7 ms for the legacy fly in the same session. Still open from M1: the soak-host measurement (M6), the owner's review of the renders, T2/T3-specific CTr and FTi ranges, and a check of the passive parameters against Hooper et al. 2009. Nothing in the fleet uses the body yet.
 - **M1b (2026-12-14, laptop):** appearance pass from the coordinator's review: glassy wings with dark veins folded over the abdomen, a female abdomen pattern, a duller palette, named bristles at the right thickness, three lens ocelli, and a head close-up without flaps or seam, with segmented antennae and a folded proboscis. The physics is unchanged (same report and physics nodes; same stance in the hold run). Still open: traced venation, an ocellar triangle, scanned antennal shapes, the wing base passing into the thorax side, the male variant, and the owner's review of the new renders.
 - **M2 (2026-12-14, laptop):** the 21 current MNs drive Hill-type muscles with musculoskeletal-model forces and moment arms (16 leg MNs) or the flight muscle classes (5 wing MNs); every other joint is passive, and there is no controller tone, hash, twitch or activity lift for the new body. In the tethered probe every leg MN moves its own joint in the documented direction (off-target motion only as passive coupling ≤ 2.4 %); the sternal anterior rotators are ambiguous (mostly ThC yaw, coxa tip medial). The flight model lifts 0.92 body weights at hover kinematics with correct steering signs. Two Webots behaviours found on the way changed the body: springs pull to position 0 (joint zero is now neutral, D17) and Hinge2 axis-2 stops act with the wrong sign (hinge pairs, D18, about 1.6× the physics cost). 847 unit checks pass. Open: the cost decision (D18), the soak-host measurement (M6), the ambiguous MN directions, the power and the remaining steering MNs (M4), and a free-flight run (M5b).
+- **M1c (2026-12-14, laptop):** the body has a jointed proboscis (rostrum, haustellum, labellum and two lobes; 6 motors), driven by the proboscis MN classes with McKellar's joint actions, and labellar contact sensors. In the tethered probe every proboscis MN alone moves its own joints in the documented direction (off-target ≤ 0.002 rad); the lobes report contact on a surface under the head and never without one. 53 named gustatory sites (52 in the male) sit on the labellum, pharynx, legs, wing margins and ovipositor, with counts and sources in `body_spec.json`. A Froude-similar male body (0.88 ×, dark A5–A6, rounded tip, terminalia, sex combs, male venation) is the second PROTO. Traced venation, the ocellar triangle and the scanned funiculus close three M1b gaps; the wing base stays open. The proboscis costs 36 ODE rows and about 1.2× in silent torque mode; both sexes stand level in the PD test. Open: the male controller tables and body selection (M4), the wing base (M5b), labellum force sensing (M3 if needed), the soak-host cost (M6) and the owner's review of the renders. Decided afterwards (coordinator, under the owner's rule to take the option closest to biomimicry): floor reach needs no anatomy change (the arena gets raised food drops; lowering the body or pitching the head is learned), the male tables come in M4, the wing base waits for M5b, the scanned funiculus stays, and the retraction stops move 0.10 rad down (D33).
