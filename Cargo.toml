@@ -263,6 +263,10 @@ crate-type = ["rlib", "cdylib"]
 version = "0.9"
 optional = true
 
+[target.'cfg(target_os = "linux")'.dependencies]
+# Lowest CPU priority for the network import threads (crate::node_loads).
+libc = "0.2"
+
 [target.'cfg(not(target_arch = "aarch64"))'.dependencies.opencv]
 version = "0.98"
 optional = true

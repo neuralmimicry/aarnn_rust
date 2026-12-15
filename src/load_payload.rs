@@ -62,6 +62,7 @@ pub fn by_reference(command: &NetworkCommand, load_fingerprint: u64) -> NetworkC
         load_fingerprint,
         config_update_fingerprint: 0,
         config_update_payload_hash: 0,
+        load_memory_bytes: 0,
     }
 }
 
@@ -301,6 +302,7 @@ mod tests {
             load_fingerprint: 0,
             config_update_fingerprint: 0,
             config_update_payload_hash: 0,
+            load_memory_bytes: 0,
         }
     }
 

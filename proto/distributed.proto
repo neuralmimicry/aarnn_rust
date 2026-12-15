@@ -573,6 +573,12 @@ message NetworkCommand {
   // checkpoint, recorded as applied so a later load of it keeps the live
   // state too.
   uint64 config_update_payload_hash = 12;
+  // Estimated memory high-water mark of applying this load on a worker
+  // (the payload text, its decoded copy and the runner built from it), from
+  // the orchestrator's prepared checkpoint metadata. The worker admits large
+  // loads against its node-wide load budget with it. Zero: unknown, the
+  // worker estimates it from payload_bytes.
+  uint64 load_memory_bytes = 13;
 }
 
 message LoadPayloadRequest {

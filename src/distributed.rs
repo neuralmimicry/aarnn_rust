@@ -695,6 +695,7 @@ impl PendingCommand {
         command.config_json = Vec::new();
         command.payload_bytes = held.len() as u64;
         command.load_fingerprint = load_fingerprint;
+        command.load_memory_bytes = held.load_memory_bytes();
         Self {
             command: Arc::new(command),
             load_fingerprint: Some(load_fingerprint),
@@ -1664,6 +1665,7 @@ fn plan_backed_node_load(
                 load_fingerprint: 0,
                 config_update_fingerprint: 0,
                 config_update_payload_hash: 0,
+                load_memory_bytes: 0,
             };
             return (fingerprint, Some(unload.into()));
         }
@@ -1691,6 +1693,7 @@ fn plan_backed_node_load(
         load_fingerprint: 0,
         config_update_fingerprint: 0,
         config_update_payload_hash: 0,
+        load_memory_bytes: 0,
     };
     let (pending, described) = match &source {
         PlannedSource::PlacementOnly => {
@@ -2506,6 +2509,13 @@ struct AarnnDepthController {
 }
 
 impl AarnnDepthController {
+    /// Forget the measurements so far (taken while a load ran on this
+    /// node): the average restarts at the next step.
+    fn restart(&mut self) {
+        self.compute_ewma_ms = None;
+        self.steps_at_depth = 0;
+    }
+
     /// Record one step's computation time; return the depth to apply and
     /// the average that triggered it when the depth should change.
     fn observe(
@@ -3223,6 +3233,17 @@ impl HeldNetworkPayload {
     /// payload is not a checkpoint.
     pub fn snapshot_metadata(&self) -> Option<Arc<crate::runner::SnapshotMetadata>> {
         self.metadata.clone()
+    }
+
+    /// Estimated high-water mark of a worker applying this payload: the
+    /// text, its decoded copy and the runner built from it
+    /// ([`crate::runner::estimate_runner_memory`]); zero when it is not a
+    /// checkpoint (the worker then estimates from the payload size).
+    pub fn load_memory_bytes(&self) -> u64 {
+        self.metadata.as_deref().map_or(0, |metadata| {
+            crate::runner::estimate_runner_memory(metadata, self.payload.len() as u64)
+                .load_peak_with_text(self.payload.len() as u64)
+        })
     }
 
     /// Same answer as [`network_deployment_from_payload`] on this payload.
@@ -4929,6 +4950,201 @@ impl CapturedShardSnapshot {
             metadata.t as u64,
             metadata.t_ms.to_bits(),
         ))
+    }
+}
+
+/// A snapshot export whose transfer metadata is known and whose biological
+/// payload is serialised again, straight into the transfer frames
+/// (`StreamNetworkSnapshot`). A pretty multi-GB checkpoint is never held as
+/// one string beside the runner copy; the price is serialising twice.
+enum StreamedSnapshotExport {
+    Serialise {
+        snapshot: Box<crate::runner::Snapshot>,
+        compact: bool,
+        channel_state_json: String,
+        authoritative_state_json: String,
+        metadata: proto::NetworkSnapshotTransferMetadata,
+    },
+    /// Bytes that already exist (a durable owner's authoritative state).
+    #[cfg_attr(not(feature = "replicated_durability"), allow(dead_code))]
+    Encoded(Box<crate::snapshot_transfer::SnapshotChunkEncoder>),
+}
+
+fn write_snapshot_json(
+    out: &mut dyn std::io::Write,
+    snapshot: &crate::runner::Snapshot,
+    compact: bool,
+) -> std::io::Result<()> {
+    use std::io::Write as _;
+    let mut out = std::io::BufWriter::with_capacity(1 << 16, out);
+    if compact {
+        serde_json::to_writer(&mut out, snapshot)?;
+    } else {
+        serde_json::to_writer_pretty(&mut out, snapshot)?;
+    }
+    out.flush()
+}
+
+impl StreamedSnapshotExport {
+    fn prepare(
+        network_id: String,
+        captured: CapturedShardSnapshot,
+        authoritative_state_json: String,
+        compact: bool,
+    ) -> Result<Self, String> {
+        use crate::snapshot_transfer::digest;
+        let channel_state_json = captured.channel_state_json;
+        match captured.snapshot {
+            CapturedSnapshotBody::Runner(snapshot) => {
+                let mut counter = crate::snapshot_transfer::HashingCounter::default();
+                write_snapshot_json(&mut counter, &snapshot, compact)
+                    .map_err(|error| error.to_string())?;
+                let (snapshot_bytes, snapshot_sha256) = counter.finish();
+                let metadata = proto::NetworkSnapshotTransferMetadata {
+                    network_id,
+                    step: snapshot.t as u64,
+                    sim_time_ms_bits: snapshot.t_ms.to_bits(),
+                    snapshot_bytes,
+                    snapshot_sha256,
+                    channel_state_bytes: channel_state_json.len() as u64,
+                    channel_state_sha256: digest(channel_state_json.as_bytes()),
+                    authoritative_state_bytes: authoritative_state_json.len() as u64,
+                    authoritative_state_sha256: digest(authoritative_state_json.as_bytes()),
+                    ..Default::default()
+                };
+                Ok(Self::Serialise {
+                    snapshot,
+                    compact,
+                    channel_state_json,
+                    authoritative_state_json,
+                    metadata,
+                })
+            }
+            #[cfg(feature = "replicated_durability")]
+            body @ CapturedSnapshotBody::Durable(_) => {
+                let (snapshot_json, channel_state_json, step, sim_time_ms_bits) =
+                    CapturedShardSnapshot {
+                        snapshot: body,
+                        channel_state_json,
+                    }
+                    .into_json(compact)?;
+                Ok(Self::Encoded(Box::new(
+                    crate::snapshot_transfer::SnapshotChunkEncoder::new(NetworkSnapshotResponse {
+                        network_id,
+                        snapshot_json,
+                        step,
+                        sim_time_ms_bits,
+                        channel_state_json,
+                        authoritative_state_json,
+                        ..Default::default()
+                    }),
+                )))
+            }
+        }
+    }
+
+    /// Sends every frame (blocking; run off the async runtime). Stops when
+    /// the receiver goes away; any other failure ends the stream with an
+    /// error, which the receiver's digest check would also catch.
+    fn send(self, sender: &mpsc::Sender<Result<proto::NetworkSnapshotChunk, Status>>) {
+        use crate::snapshot_transfer::{
+            SNAPSHOT_PAYLOAD_AUTHORITATIVE_STATE, SNAPSHOT_PAYLOAD_CHANNEL_STATE,
+            SNAPSHOT_PAYLOAD_JSON, SnapshotFrameWriter,
+        };
+        let (snapshot, compact, channel_state_json, authoritative_state_json, metadata) = match self
+        {
+            Self::Encoded(chunks) => {
+                for chunk in *chunks {
+                    if sender.blocking_send(Ok(chunk)).is_err() {
+                        return;
+                    }
+                }
+                return;
+            }
+            Self::Serialise {
+                snapshot,
+                compact,
+                channel_state_json,
+                authoritative_state_json,
+                metadata,
+            } => (
+                snapshot,
+                compact,
+                channel_state_json,
+                authoritative_state_json,
+                metadata,
+            ),
+        };
+        let network_id = metadata.network_id.clone();
+        let result = (|| {
+            let mut writer = SnapshotFrameWriter::new(metadata, |chunk| {
+                sender.blocking_send(Ok(chunk)).map_err(|_| {
+                    std::io::Error::new(std::io::ErrorKind::BrokenPipe, "receiver went away")
+                })
+            });
+            writer.payload(SNAPSHOT_PAYLOAD_JSON, |out| {
+                write_snapshot_json(out, &snapshot, compact)
+            })?;
+            writer.payload(SNAPSHOT_PAYLOAD_CHANNEL_STATE, |out| {
+                out.write_all(channel_state_json.as_bytes())
+            })?;
+            writer.payload(SNAPSHOT_PAYLOAD_AUTHORITATIVE_STATE, |out| {
+                out.write_all(authoritative_state_json.as_bytes())
+            })?;
+            writer.finish()
+        })();
+        match result {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::BrokenPipe => {}
+            Err(error) => {
+                nm_log!(
+                    "[alert] Streamed snapshot export of {} failed: {}",
+                    network_id,
+                    error
+                );
+                let _ = sender.blocking_send(Err(Status::internal(format!(
+                    "snapshot export failed: {error}"
+                ))));
+            }
+        }
+    }
+}
+
+impl DistributedNode {
+    /// The hosted network a snapshot request names and this node's id,
+    /// pausing the network first for a migration handoff.
+    async fn begin_snapshot_export(
+        &self,
+        req: &NetworkSnapshotRequest,
+    ) -> Result<(Arc<RwLock<ManagedNetwork>>, String), Status> {
+        let (net_arc, local_node_id) = {
+            let state = self.state.read().await;
+            (
+                state.networks.get(&req.network_id).cloned(),
+                state.node_id.clone(),
+            )
+        };
+        let Some(net_arc) = net_arc else {
+            return Err(Status::not_found("network not hosted on this node"));
+        };
+        if req.pause_for_handoff {
+            // Migration handoff: stop here first, so the export is the
+            // network's final state on this node and the new owner resumes
+            // from exactly that step (no lost or repeated steps).
+            let mut net = net_arc.write().await;
+            if net.playing {
+                net.playing = false;
+                lock_external_sensory_ingress(&net.external_sensory_ingress)
+                    .sync_network_metadata(&net);
+            }
+            nm_log!(
+                "[autoscale] Network {} paused at step {} on node {} for a migration handoff",
+                net.id,
+                net.runner.t,
+                local_node_id
+            );
+        }
+        Ok((net_arc, local_node_id))
     }
 }
 
@@ -10041,7 +10257,9 @@ async fn fingerprint_config_payload(
     payload: Vec<u8>,
     recorded: Option<ConfigFingerprint>,
 ) -> Result<(ConfigFingerprint, Option<ConfigPayload>), String> {
-    tokio::task::spawn_blocking(move || {
+    // On the low-priority import pool: a large decode must not take the
+    // cores the co-hosted networks step on.
+    crate::node_loads::run_background(move || {
         let raw = raw_payload_hash(&payload);
         if let Some(recorded) = recorded.filter(|recorded| recorded.raw == raw) {
             return (recorded, None);
@@ -12290,6 +12508,7 @@ impl DistributedNode {
             load_fingerprint: 0,
             config_update_fingerprint: 0,
             config_update_payload_hash: 0,
+            load_memory_bytes: 0,
         };
         // The address is intentionally read and validated above. Keep the
         // binding in this method so a future transport adapter cannot enqueue
@@ -14799,6 +15018,7 @@ impl DistributedNode {
                     load_fingerprint: 0,
                     config_update_fingerprint: 0,
                     config_update_payload_hash: 0,
+                    load_memory_bytes: 0,
                 };
                 match fresh_payload.as_ref() {
                     Some(fresh) => {
@@ -18444,6 +18664,7 @@ impl DistributedNode {
                         load_fingerprint: 0,
                         config_update_fingerprint: 0,
                         config_update_payload_hash: 0,
+                        load_memory_bytes: 0,
                     };
                     all_pending.push((
                         node_id.clone(),
@@ -18469,6 +18690,7 @@ impl DistributedNode {
                         load_fingerprint: 0,
                         config_update_fingerprint: 0,
                         config_update_payload_hash: 0,
+                        load_memory_bytes: 0,
                     };
                     all_pending.push((node_id_clone, stop_cmd.into()));
                 }
@@ -18665,6 +18887,7 @@ impl DistributedNode {
                             load_fingerprint: 0,
                             config_update_fingerprint: 0,
                             config_update_payload_hash: 0,
+                            load_memory_bytes: 0,
                         };
                         all_pending.push((
                             node_id.clone(),
@@ -18690,6 +18913,7 @@ impl DistributedNode {
                             load_fingerprint: 0,
                             config_update_fingerprint: 0,
                             config_update_payload_hash: 0,
+                            load_memory_bytes: 0,
                         };
                         all_pending.push((node_id_clone, stop_cmd.into()));
                     }
@@ -18743,6 +18967,7 @@ impl DistributedNode {
                         load_fingerprint: 0,
                         config_update_fingerprint: 0,
                         config_update_payload_hash: 0,
+                        load_memory_bytes: 0,
                     };
                     all_pending.push((removed_node.clone(), unload_cmd.into()));
                 }
@@ -18896,6 +19121,70 @@ impl DistributedNode {
     /// exact load is already applied, or the fetch failed and the
     /// orchestrator, which keeps the command queued until the worker reports
     /// it applied, will deliver it again.
+    /// Runs one command from the node's per-network queues (main.rs). A
+    /// load of a large payload first waits for room in the node's load
+    /// budget (`crate::node_loads::LoadBudget`) and, until it is applied,
+    /// counts as an import in progress, during which the depth controllers
+    /// of the networks on this node hold their depth.
+    pub async fn run_queued_command(
+        &self,
+        client: Option<DistributedNeuromorphicClient<tonic::transport::Channel>>,
+        command: NetworkCommand,
+    ) -> Option<NetworkCommandResult> {
+        let _load = if command.r#type == proto::network_command::CommandType::LoadNetwork as i32 {
+            self.admit_load(&command).await
+        } else {
+            None
+        };
+        let command = self.resolve_load_by_reference(client, command).await?;
+        self.handle_command_with_result(command).await
+    }
+
+    /// The budget permit and import activity of a load, `None` for one that
+    /// is already applied or small.
+    async fn admit_load(
+        &self,
+        command: &NetworkCommand,
+    ) -> Option<(
+        crate::node_loads::LoadPermit,
+        crate::node_loads::ImportActivity,
+    )> {
+        if command.load_fingerprint != 0
+            && self
+                .state
+                .read()
+                .await
+                .network_load_fingerprints
+                .get(&command.network_id)
+                == Some(&command.load_fingerprint)
+        {
+            return None;
+        }
+        let payload_bytes = if command.payload_bytes > 0 {
+            command.payload_bytes
+        } else {
+            command.config_json.len() as u64
+        };
+        let bytes =
+            crate::node_loads::estimate_load_bytes(payload_bytes, command.load_memory_bytes);
+        if bytes <= crate::node_loads::SMALL_LOAD_BYTES {
+            return None;
+        }
+        let permit = crate::node_loads::LoadBudget::node().acquire(bytes).await;
+        let (in_use, running, waiting) = crate::node_loads::LoadBudget::node().usage();
+        nm_log!(
+            "[info] Loading network {} ({} MB payload, {} MB estimated peak) after waiting {:.1} s for the node's load budget ({} load(s) running, {} MB in use, {} waiting)",
+            command.network_id,
+            payload_bytes >> 20,
+            bytes >> 20,
+            permit.waited().as_secs_f64(),
+            running,
+            in_use >> 20,
+            waiting
+        );
+        Some((permit, crate::node_loads::ImportActivity::begin()))
+    }
+
     pub async fn resolve_load_by_reference(
         &self,
         client: Option<DistributedNeuromorphicClient<tonic::transport::Channel>>,
@@ -19033,10 +19322,11 @@ impl DistributedNode {
                 let payload = std::mem::take(&mut cmd.config_json);
                 if let Some(net_arc) = existing_network {
                     // Decide under a read lock and decode without any network
-                    // lock. LoadNetwork commands are applied one at a time by
-                    // the node's command worker (main.rs), so the recorded
-                    // fingerprint read here cannot change before the write
-                    // below. The previous version decoded and fingerprinted
+                    // lock. A network's commands are applied one at a time,
+                    // in order, by its lane of the node's command worker
+                    // (`crate::node_loads::run_command_lanes`), so the
+                    // recorded fingerprint read here cannot change before
+                    // the write below. The previous version decoded and fingerprinted
                     // the payload while holding the write lock, which stalled
                     // the simulation and every later command, Start included.
                     let (
@@ -19046,6 +19336,7 @@ impl DistributedNode {
                         model_changed,
                         learning_changed,
                         active_layers,
+                        runner_parameters,
                     ) = {
                         let net = net_arc.read().await;
                         #[cfg(feature = "stable_executor_live")]
@@ -19080,6 +19371,12 @@ impl DistributedNode {
                             model_changed,
                             learning_changed,
                             active_layers,
+                            (
+                                net.runner.lif.clone(),
+                                net.runner.stdp.clone(),
+                                net.runner.neuron_model,
+                                net.runner.learning,
+                            ),
                         )
                     };
 
@@ -19150,6 +19447,38 @@ impl DistributedNode {
                         drop(decoded.take());
                     }
 
+                    // A changed checkpoint is imported into a fresh runner
+                    // built off the network lock, on the import pool, while
+                    // the network keeps stepping; the write lock below only
+                    // swaps it in. If the import fails, the running state
+                    // is kept as it is (the previous in-place import left a
+                    // half-replaced runner). The price is a second runner
+                    // alive during the build, which the node's load budget
+                    // counts (`crate::node_loads`).
+                    let mut rebuilt: Option<(Result<Runner, String>, NetworkConfig, bool)> = None;
+                    if config_changed
+                        && matches!(decoded.as_ref(), Some(ConfigPayload::Snapshot(_)))
+                        && let Some(ConfigPayload::Snapshot(snapshot)) = decoded.take()
+                    {
+                        let loaded_config = snapshot.net.clone();
+                        #[cfg(feature = "growth3d")]
+                        let has_snapshot_topo = snapshot.topo.is_some();
+                        #[cfg(not(feature = "growth3d"))]
+                        let has_snapshot_topo = false;
+                        let (lif, stdp, model, learning) = runner_parameters.clone();
+                        let built = crate::node_loads::run_background(move || {
+                            let mut runner =
+                                Runner::new(lif, stdp, snapshot.net.clone(), model, learning);
+                            runner
+                                .import_snapshot(*snapshot)
+                                .map(|()| runner)
+                                .map_err(|error| error.to_string())
+                        })
+                        .await
+                        .unwrap_or_else(|error| Err(format!("the import task failed: {error}")));
+                        rebuilt = Some((built, loaded_config, has_snapshot_topo));
+                    }
+
                     let mut net = net_arc.write().await;
                     if !config_changed {
                         if let (Some(recorded), Some(incoming)) =
@@ -19184,31 +19513,34 @@ impl DistributedNode {
                     net.shard_lockstep_origin = None;
 
                     // Peak memory of a real change: the payload bytes were
-                    // dropped above, so while the write lock is held this
-                    // process holds the old runner plus one decoded
-                    // checkpoint, whose matrices are moved (not copied) into
-                    // the runner; each old matrix is freed as it is replaced.
-                    // Before, it held the payload, a lossy String copy, the
-                    // decoded `_snap`, a second decode inside
-                    // `import_network_json` and the old runner at once. A
-                    // fresh Runner built outside the lock and swapped in was
-                    // rejected: it would hold two complete runner states and
-                    // re-run accelerator initialisation.
+                    // dropped above; the old runner keeps stepping while the
+                    // new one is built from the decoded checkpoint (whose
+                    // matrices are moved, not copied, into it), so for the
+                    // build both runner states are alive. The node's load
+                    // budget (`crate::node_loads`) admits the load against
+                    // that peak. The retired runner is freed off the lock.
                     let mut config_applied = !config_changed;
                     let mut loaded_config = None;
+                    let mut retired_runner = None;
                     if config_changed {
-                        match decoded.take() {
-                            Some(ConfigPayload::Snapshot(snapshot)) => {
-                                loaded_config = Some(snapshot.net.clone());
-                                #[cfg(feature = "growth3d")]
-                                let has_snapshot_topo = snapshot.topo.is_some();
-                                match net.runner.import_snapshot(*snapshot) {
-                                    Ok(()) => {
+                        let decoded_now = match rebuilt.take() {
+                            Some(rebuilt) => Some(Err(rebuilt)),
+                            None => decoded.take().map(Ok),
+                        };
+                        match decoded_now {
+                            Some(Err((built, imported_config, has_snapshot_topo))) => {
+                                loaded_config = Some(imported_config);
+                                #[cfg(not(feature = "growth3d"))]
+                                let _ = has_snapshot_topo;
+                                match built {
+                                    Ok(runner) => {
+                                        retired_runner =
+                                            Some(std::mem::replace(&mut net.runner, runner));
                                         config_applied = true;
                                         net.last_config_fingerprint = incoming_fingerprint;
                                     }
                                     Err(e) => nm_err!(
-                                        "[warn] Failed to import snapshot for {}: {}",
+                                        "[warn] Failed to import snapshot for {} (the running state is kept): {}",
                                         cmd.network_id,
                                         e
                                     ),
@@ -19240,7 +19572,11 @@ impl DistributedNode {
                                         Some("an owner backup".to_owned());
                                 }
                             }
-                            Some(ConfigPayload::Config(new_cfg)) => {
+                            Some(Ok(ConfigPayload::Snapshot(_))) => nm_err!(
+                                "[warn] Checkpoint for {} was not rebuilt; the running state is kept",
+                                cmd.network_id
+                            ),
+                            Some(Ok(ConfigPayload::Config(new_cfg))) => {
                                 loaded_config = Some((*new_cfg).clone());
                                 net.runner.apply_config(*new_cfg);
                                 #[cfg(feature = "superdense_executor")]
@@ -19248,7 +19584,7 @@ impl DistributedNode {
                                 net.last_config_fingerprint = incoming_fingerprint;
                                 config_applied = true;
                             }
-                            Some(ConfigPayload::Invalid(error)) => nm_err!(
+                            Some(Ok(ConfigPayload::Invalid(error))) => nm_err!(
                                 "[warn] Ignoring unreadable configuration payload for {}: {}",
                                 cmd.network_id,
                                 error
@@ -19298,6 +19634,11 @@ impl DistributedNode {
                     lock_external_sensory_ingress(&net.external_sensory_ingress)
                         .sync_network_metadata(&net);
                     drop(net);
+                    if let Some(retired) = retired_runner {
+                        // Freeing a large runner takes a while: not on the
+                        // runtime, and not under the network lock.
+                        tokio::task::spawn_blocking(move || drop(retired));
+                    }
                     if config_applied {
                         let mut state = self.state.write().await;
                         state
@@ -19397,41 +19738,71 @@ impl DistributedNode {
                     let desired_depth = cmd.desired_aarnn_depth;
                     let lif = LIFParams::default();
                     let stdp = STDPParams::default();
-                    let mut runner =
-                        Runner::new(lif.clone(), stdp.clone(), net_cfg.clone(), model, learning);
-
-                    if let Some(snapshot) = snapshot {
-                        if let Err(e) = runner.import_snapshot(*snapshot) {
-                            config_payload_valid = false;
-                            nm_err!(
-                                "[error] Failed to import snapshot JSON in LoadNetwork: {}",
-                                e
-                            );
-                        }
-                    }
-                    restore_configured_io_dimensions(&mut runner, &net_cfg, &cmd.network_id);
-
                     let active_layers = cmd
                         .layers
                         .iter()
                         .copied()
                         .filter(|layer| !cmd.redundant_layers.contains(layer))
                         .collect::<Vec<_>>();
-                    if !cmd.layers.is_empty() {
-                        // A warm-only compatibility copy has no active
-                        // layers, but still needs the hosted range for a
-                        // future promotion. Active owners must exclude warm
-                        // backup layers from their biological runner range.
-                        let range_layers = if active_layers.is_empty() {
-                            &cmd.layers
-                        } else {
-                            &active_layers
-                        };
-                        runner.layer_range = layer_range_for_active_layers(range_layers);
-                        #[cfg(feature = "growth3d")]
-                        if !snapshot_has_topo {
-                            runner.rebuild_default_topology();
+                    // Built off the runtime on the import pool (seconds to
+                    // minutes for a connectome): the runtime's workers keep
+                    // serving the other networks' steps, heartbeats and RPCs.
+                    // One closure, so the generator the import seeds is the
+                    // one the topology rebuild draws from, as before.
+                    let built = {
+                        let (lif, stdp, net_cfg) = (lif.clone(), stdp.clone(), net_cfg.clone());
+                        let network_id = cmd.network_id.clone();
+                        let hosted_layers = cmd.layers.clone();
+                        let active_layers = active_layers.clone();
+                        crate::node_loads::run_background(move || {
+                            let mut runner =
+                                Runner::new(lif, stdp, net_cfg.clone(), model, learning);
+                            let import_error = snapshot.and_then(|snapshot| {
+                                runner
+                                    .import_snapshot(*snapshot)
+                                    .err()
+                                    .map(|e| e.to_string())
+                            });
+                            restore_configured_io_dimensions(&mut runner, &net_cfg, &network_id);
+                            if !hosted_layers.is_empty() {
+                                // A warm-only compatibility copy has no
+                                // active layers, but still needs the hosted
+                                // range for a future promotion. Active
+                                // owners must exclude warm backup layers
+                                // from their biological runner range.
+                                let range_layers = if active_layers.is_empty() {
+                                    &hosted_layers
+                                } else {
+                                    &active_layers
+                                };
+                                runner.layer_range = layer_range_for_active_layers(range_layers);
+                                #[cfg(feature = "growth3d")]
+                                if !snapshot_has_topo {
+                                    runner.rebuild_default_topology();
+                                }
+                            }
+                            (runner, import_error)
+                        })
+                        .await
+                    };
+                    #[cfg_attr(not(feature = "replicated_durability"), allow(unused_mut))]
+                    let (mut runner, import_error) = match built {
+                        Ok(built) => built,
+                        Err(error) => {
+                            nm_err!(
+                                "[error] LoadNetwork for {} not applied: building its runner failed: {}",
+                                cmd.network_id,
+                                error
+                            );
+                            return;
                         }
+                    };
+                    if let Some(e) = import_error {
+                        config_payload_valid = false;
+                        nm_err!(
+                            "[error] Failed to import snapshot JSON in LoadNetwork: {}",
+                            e
+                        );
                     }
 
                     let network_id = cmd.network_id.clone();
@@ -19913,6 +20284,12 @@ impl DistributedNode {
         let mut pacer = crate::monitor::Pacer::new(format!("node {node_id} network {network_id}"));
         let depth_config = aarnn_depth_controller_config();
         let mut depth_controller = AarnnDepthController::default();
+        // Depth decisions are held while a load runs on this node and for a
+        // settle window after it (`crate::node_loads`): another network's
+        // import slows this one's steps for a while, and must never lower
+        // its biological depth.
+        let mut held_for_loads = false;
+        let mut last_load_hold_log: Option<std::time::Instant> = None;
         let step_watch = crate::step_watch::register(&network_id);
         // Lock-step under routed delivery: the layers this host is sent, as
         // of (tick, derived at).
@@ -20367,6 +20744,12 @@ impl DistributedNode {
 
             // Auto-adjust AARNN depth while lagging. Can be disabled to
             // preserve the configured bio depth exactly.
+            let loads_running = crate::node_loads::depth_held_for_imports();
+            if held_for_loads && !loads_running {
+                // Measured while a load ran: start again.
+                depth_controller.restart();
+            }
+            held_for_loads = loads_running;
             if let Some((depth, compute_ewma_ms)) = depth_controller.observe(
                 depth_config,
                 compute_ms,
@@ -20376,7 +20759,27 @@ impl DistributedNode {
                 std::time::Instant::now(),
             ) {
                 let lowering = depth < net.runner.net.aarnn_layer_depth;
-                if lowering && depth_hold {
+                if loads_running {
+                    step_watch.note_depth_freeze();
+                    let freezes = crate::node_loads::note_depth_freeze();
+                    let log_due =
+                        last_load_hold_log.is_none_or(|at| at.elapsed() >= Duration::from_secs(30));
+                    if log_due {
+                        last_load_hold_log = Some(std::time::Instant::now());
+                        nm_log!(
+                            "[autoscale] Node {} holding AARNN depth {} for network {} while {} load(s) run on this node (it would have gone {} to {}; step compute {:.1} ms average, target {:.1} ms; {} hold(s) on this node so far)",
+                            node_id,
+                            net.runner.net.aarnn_layer_depth,
+                            net.id,
+                            crate::node_loads::active_imports(),
+                            if lowering { "down" } else { "up" },
+                            depth,
+                            compute_ewma_ms,
+                            depth_config.target_ms,
+                            freezes
+                        );
+                    }
+                } else if lowering && depth_hold {
                     // The orchestrator's capacity policy is adding compute
                     // (another node, the FPAA pool); biology is lowered only
                     // once it has none left (see crate::autoscale).
@@ -21775,6 +22178,7 @@ impl DistributedNeuromorphic for DistributedNode {
                                     load_fingerprint: 0,
                                     config_update_fingerprint: 0,
                                     config_update_payload_hash: 0,
+                                    load_memory_bytes: 0,
                                 };
                                 // The payload is shared with every queued
                                 // command, never copied into them.
@@ -21890,6 +22294,7 @@ impl DistributedNeuromorphic for DistributedNode {
                                         load_fingerprint: 0,
                                         config_update_fingerprint: 0,
                                         config_update_payload_hash: 0,
+                                        load_memory_bytes: 0,
                                     };
                                     commands_to_send
                                         .push((node_id.clone(), PendingCommand::from(cmd)));
@@ -22126,32 +22531,7 @@ impl DistributedNeuromorphic for DistributedNode {
         let cut_epoch = req.cut_epoch;
         let compact_json = req.compact_json;
         let net_id_for_cut = net_id.clone();
-        let net_arc = {
-            let state = self.state.read().await;
-            state.networks.get(&req.network_id).cloned()
-        };
-
-        let Some(net_arc) = net_arc else {
-            return Err(Status::not_found("network not hosted on this node"));
-        };
-        let local_node_id = self.state.read().await.node_id.clone();
-        if req.pause_for_handoff {
-            // Migration handoff: stop here first, so the export is the
-            // network's final state on this node and the new owner resumes
-            // from exactly that step (no lost or repeated steps).
-            let mut net = net_arc.write().await;
-            if net.playing {
-                net.playing = false;
-                lock_external_sensory_ingress(&net.external_sensory_ingress)
-                    .sync_network_metadata(&net);
-            }
-            nm_log!(
-                "[autoscale] Network {} paused at step {} on node {} for a migration handoff",
-                net.id,
-                net.runner.t,
-                local_node_id
-            );
-        }
+        let (net_arc, local_node_id) = self.begin_snapshot_export(&req).await?;
 
         let (
             snapshot_json,
@@ -22232,20 +22612,62 @@ impl DistributedNeuromorphic for DistributedNode {
         &self,
         request: Request<NetworkSnapshotRequest>,
     ) -> Result<Response<Self::StreamNetworkSnapshotStream>, Status> {
-        let response =
-            <Self as proto::distributed_neuromorphic_server::DistributedNeuromorphic>::get_network_snapshot(
-                self, request,
-            )
-            .await?
-            .into_inner();
-        let chunks = crate::snapshot_transfer::SnapshotChunkEncoder::new(response);
-        let (sender, receiver) = mpsc::channel(2);
-        tokio::spawn(async move {
-            for chunk in chunks {
-                if sender.send(Ok(chunk)).await.is_err() {
-                    break;
+        if request.get_ref().cut_epoch != 0 {
+            // A consistent cut decodes the whole serialised shard for its
+            // evidence, so it keeps the buffered export.
+            let response =
+                <Self as proto::distributed_neuromorphic_server::DistributedNeuromorphic>::get_network_snapshot(
+                    self, request,
+                )
+                .await?
+                .into_inner();
+            let chunks = crate::snapshot_transfer::SnapshotChunkEncoder::new(response);
+            let (sender, receiver) = mpsc::channel(2);
+            tokio::spawn(async move {
+                for chunk in chunks {
+                    if sender.send(Ok(chunk)).await.is_err() {
+                        break;
+                    }
                 }
-            }
+            });
+            return Ok(Response::new(tokio_stream::wrappers::ReceiverStream::new(
+                receiver,
+            )));
+        }
+        if live_causal_transport_enabled() {
+            validate_live_request(&request)?;
+        }
+        let req = request.into_inner();
+        let (net_arc, _) = self.begin_snapshot_export(&req).await?;
+        let export_permit = self
+            .snapshot_export_gate
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| Status::unavailable("snapshot export gate closed"))?;
+        let network_id = req.network_id.clone();
+        let compact = req.compact_json;
+        // First pass: copy under the read lock, then size and digest the
+        // serialised bytes for the transfer metadata without keeping them.
+        let export = tokio::task::spawn_blocking(move || {
+            let (captured, authoritative_state_json) = {
+                let net = net_arc.blocking_read();
+                (
+                    capture_local_shard_snapshot(&net)?,
+                    local_authoritative_state_json(&net)?,
+                )
+            };
+            StreamedSnapshotExport::prepare(network_id, captured, authoritative_state_json, compact)
+        })
+        .await
+        .map_err(|e| Status::internal(format!("snapshot task failed: {}", e)))?
+        .map_err(|e| Status::internal(format!("snapshot export failed: {}", e)))?;
+        let (sender, receiver) = mpsc::channel(2);
+        // Second pass: serialise straight into the frames, one frame
+        // buffered at a time, never the whole document.
+        tokio::task::spawn_blocking(move || {
+            let _export_permit = export_permit;
+            export.send(&sender);
         });
         Ok(Response::new(tokio_stream::wrappers::ReceiverStream::new(
             receiver,
@@ -23210,6 +23632,7 @@ mod tests {
             load_fingerprint: 0,
             config_update_fingerprint: 0,
             config_update_payload_hash: 0,
+            load_memory_bytes: 0,
         };
         let pending = HashMap::from([("worker-a".to_owned(), vec![command.into()])]);
         let fingerprint = |payload: &[u8]| {
@@ -23251,6 +23674,7 @@ mod tests {
             load_fingerprint: 0,
             config_update_fingerprint: 0,
             config_update_payload_hash: 0,
+            load_memory_bytes: 0,
         };
         let expected =
             network_load_command_fingerprint(b"checkpoint", &[0, 2], &[2], 4, "lif", "stdp");
@@ -23284,6 +23708,7 @@ mod tests {
             load_fingerprint: 0,
             config_update_fingerprint: 0,
             config_update_payload_hash: 0,
+            load_memory_bytes: 0,
         };
 
         // A payload carried in the command.
@@ -24176,6 +24601,144 @@ mod tests {
         let other = DistributedNode::new("other".to_owned(), false);
         other.handle_command(update).await;
         assert!(other.state.read().await.networks.is_empty());
+    }
+
+    /// PR-6 N2: a reload builds the new runner off the network lock and
+    /// swaps it in; a checkpoint that decodes but cannot be imported leaves
+    /// the running network exactly as it was (the in-place import replaced
+    /// the configuration and the first weight matrices before it failed).
+    #[tokio::test]
+    async fn a_failed_reload_keeps_the_running_state() {
+        let (_, grown) = grown_test_snapshot();
+        let node = DistributedNode::new("worker".to_owned(), false);
+        node.handle_command(load_command(
+            "fly",
+            grown.clone().into_bytes(),
+            vec![0, 1, 2],
+            Vec::new(),
+            1,
+        ))
+        .await;
+        let net_arc = node
+            .state
+            .read()
+            .await
+            .networks
+            .get("fly")
+            .cloned()
+            .expect("loaded");
+        let (learned, config_before) = {
+            let mut net = net_arc.write().await;
+            net.runner.w_hh_fwd[0][(0, 0)] += 0.125;
+            (
+                net.runner.w_hh_fwd[0][(0, 0)],
+                serde_json::to_string(&net.runner.net).expect("config"),
+            )
+        };
+        let applied_before = node
+            .state
+            .read()
+            .await
+            .network_load_fingerprints
+            .get("fly")
+            .copied();
+
+        // Decodes, but its electrical synapse matrix is not square, which
+        // the import checks only after the configuration and the chemical
+        // weights have been read.
+        let mut corrupt: serde_json::Value = serde_json::from_str(&grown).expect("json");
+        corrupt["w_gap"] = serde_json::json!([{ "rows": 1, "cols": 2, "data": [0.0, 0.0] }]);
+        corrupt["net"]["p_in"] = serde_json::json!(0.875);
+        node.handle_command(load_command(
+            "fly",
+            corrupt.to_string().into_bytes(),
+            vec![0, 1, 2],
+            Vec::new(),
+            1,
+        ))
+        .await;
+
+        let net = net_arc.read().await;
+        assert_eq!(
+            net.runner.w_hh_fwd[0][(0, 0)],
+            learned,
+            "the learned weights are kept"
+        );
+        assert_eq!(
+            serde_json::to_string(&net.runner.net).expect("config"),
+            config_before,
+            "the configuration is kept"
+        );
+        drop(net);
+        assert_eq!(
+            node.state
+                .read()
+                .await
+                .network_load_fingerprints
+                .get("fly")
+                .copied(),
+            applied_before,
+            "the failed load is not reported as applied"
+        );
+    }
+
+    /// PR-6 N2: a reload into a fresh runner leaves the network exactly as a
+    /// fresh load of the same checkpoint does.
+    #[tokio::test]
+    async fn a_reload_equals_a_fresh_load() {
+        let (_, grown) = grown_test_snapshot();
+        let mut later: serde_json::Value = serde_json::from_str(&grown).expect("json");
+        let weight = later["w_hh_fwd"][0]["data"][0].as_f64().expect("weight");
+        later["w_hh_fwd"][0]["data"][0] = serde_json::json!(weight + 0.25);
+        let later = later.to_string();
+
+        let reloaded = DistributedNode::new("reloaded".to_owned(), false);
+        for payload in [&grown, &later] {
+            reloaded
+                .handle_command(load_command(
+                    "fly",
+                    payload.clone().into_bytes(),
+                    vec![0, 1, 2],
+                    Vec::new(),
+                    1,
+                ))
+                .await;
+        }
+        let fresh = DistributedNode::new("fresh".to_owned(), false);
+        fresh
+            .handle_command(load_command(
+                "fly",
+                later.into_bytes(),
+                vec![0, 1, 2],
+                Vec::new(),
+                1,
+            ))
+            .await;
+
+        let exported = |node: DistributedNode| async move {
+            let net_arc = node
+                .state
+                .read()
+                .await
+                .networks
+                .get("fly")
+                .cloned()
+                .expect("loaded");
+            let net = net_arc.read().await;
+            (
+                net.runner.w_hh_fwd[0][(0, 0)],
+                serde_json::to_string(&net.runner.snapshot()).expect("snapshot"),
+                net.runner.layer_range.clone(),
+                serde_json::to_string(&net.initial_config).expect("config"),
+            )
+        };
+        let reloaded_state = exported(reloaded).await;
+        assert_eq!(
+            reloaded_state.0,
+            weight + 0.25,
+            "the reload imported the later checkpoint"
+        );
+        assert_eq!(reloaded_state, exported(fresh).await);
     }
 
     /// Re-review of #149, item A: a configuration that changes the shape of
@@ -25097,6 +25660,7 @@ mod tests {
             load_fingerprint: 0,
             config_update_fingerprint: 0,
             config_update_payload_hash: 0,
+            load_memory_bytes: 0,
         })
         .await;
         assert!(
@@ -25130,6 +25694,7 @@ mod tests {
             load_fingerprint: 0,
             config_update_fingerprint: 0,
             config_update_payload_hash: 0,
+            load_memory_bytes: 0,
         };
         let expected_fingerprint = network_load_command_fingerprint(
             &command.config_json,
@@ -25245,6 +25810,7 @@ mod tests {
             load_fingerprint: 0,
             config_update_fingerprint: 0,
             config_update_payload_hash: 0,
+            load_memory_bytes: 0,
         };
         {
             let mut state = node.state.write().await;
@@ -25604,6 +26170,7 @@ mod tests {
             load_fingerprint: 77,
             config_update_fingerprint: 0,
             config_update_payload_hash: 0,
+            load_memory_bytes: 0,
         };
         // No client is needed: the applied fingerprint short-circuits.
         assert!(
@@ -26422,6 +26989,7 @@ mod tests {
             load_fingerprint: 0,
             config_update_fingerprint: 0,
             config_update_payload_hash: 0,
+            load_memory_bytes: 0,
         })
         .await;
         {
@@ -26510,6 +27078,7 @@ mod tests {
             load_fingerprint: 0,
             config_update_fingerprint: 0,
             config_update_payload_hash: 0,
+            load_memory_bytes: 0,
         })
         .await;
 
@@ -26634,6 +27203,7 @@ mod tests {
             load_fingerprint: 0,
             config_update_fingerprint: 0,
             config_update_payload_hash: 0,
+            load_memory_bytes: 0,
         })
         .await;
         let network = node
@@ -26719,6 +27289,7 @@ mod tests {
             load_fingerprint: 0,
             config_update_fingerprint: 0,
             config_update_payload_hash: 0,
+            load_memory_bytes: 0,
         })
         .await;
 
@@ -26804,6 +27375,7 @@ mod tests {
             load_fingerprint: 0,
             config_update_fingerprint: 0,
             config_update_payload_hash: 0,
+            load_memory_bytes: 0,
         })
         .await;
 
@@ -26833,6 +27405,7 @@ mod tests {
                     load_fingerprint: 0,
                     config_update_fingerprint: 0,
                     config_update_payload_hash: 0,
+                    load_memory_bytes: 0,
                 })
                 .await;
         });
@@ -26888,6 +27461,7 @@ mod tests {
             load_fingerprint: 0,
             config_update_fingerprint: 0,
             config_update_payload_hash: 0,
+            load_memory_bytes: 0,
         })
         .await;
 
@@ -26935,6 +27509,7 @@ mod tests {
             load_fingerprint: 0,
             config_update_fingerprint: 0,
             config_update_payload_hash: 0,
+            load_memory_bytes: 0,
         })
         .await;
         {
@@ -26988,6 +27563,7 @@ mod tests {
             load_fingerprint: 0,
             config_update_fingerprint: 0,
             config_update_payload_hash: 0,
+            load_memory_bytes: 0,
         })
         .await;
         {
@@ -27629,6 +28205,7 @@ mod tests {
             load_fingerprint: 0,
             config_update_fingerprint: 0,
             config_update_payload_hash: 0,
+            load_memory_bytes: 0,
         }
     }
 
@@ -27860,6 +28437,62 @@ mod tests {
             crate::runner::decode_snapshot_with_profile_backfill(&response.snapshot_json)
                 .expect("exported snapshot decodes");
         assert_eq!(exported.t, 42);
+        assert_eq!(node.snapshot_export_gate.available_permits(), 1);
+    }
+
+    #[tokio::test]
+    async fn the_streamed_export_sends_the_buffered_export_byte_for_byte() {
+        use proto::distributed_neuromorphic_server::DistributedNeuromorphic;
+
+        let node = DistributedNode::new("export-node".to_owned(), false);
+        let (_, json) = fresh_single_neuron_snapshot(1, NeuronModel::Lif, Learning::Stdp).unwrap();
+        node.handle_command(load_command(
+            "alpha",
+            json.into_bytes(),
+            vec![0, 1],
+            Vec::new(),
+            1,
+        ))
+        .await;
+        node.state
+            .read()
+            .await
+            .networks
+            .get("alpha")
+            .expect("network loaded")
+            .write()
+            .await
+            .runner
+            .t = 42;
+        for compact_json in [true, false] {
+            let request = || {
+                Request::new(NetworkSnapshotRequest {
+                    network_id: "alpha".to_owned(),
+                    cut_epoch: 0,
+                    compact_json,
+                    ..Default::default()
+                })
+            };
+            let buffered = node
+                .get_network_snapshot(request())
+                .await
+                .expect("buffered export")
+                .into_inner();
+            let mut stream = node
+                .stream_network_snapshot(request())
+                .await
+                .expect("streamed export")
+                .into_inner();
+            let mut assembler = crate::snapshot_transfer::SnapshotChunkAssembler::default();
+            while let Some(chunk) = tokio_stream::StreamExt::next(&mut stream).await {
+                assembler
+                    .push(chunk.expect("frame"))
+                    .expect("frame accepted");
+            }
+            let streamed = assembler.finish().expect("transfer verifies");
+            assert_eq!(streamed, buffered, "compact {compact_json}");
+            assert_eq!(streamed.step, 42);
+        }
         assert_eq!(node.snapshot_export_gate.available_permits(), 1);
     }
 
@@ -28887,6 +29520,7 @@ mod tests {
                     load_fingerprint: 0,
                     config_update_fingerprint: 0,
                     config_update_payload_hash: 0,
+                    load_memory_bytes: 0,
                 })
                 .await;
             let state = worker.state.read().await;
@@ -29897,6 +30531,7 @@ mod tests {
             load_fingerprint: 0,
             config_update_fingerprint: 0,
             config_update_payload_hash: 0,
+            load_memory_bytes: 0,
         })
         .await;
 
@@ -29991,6 +30626,7 @@ mod tests {
             load_fingerprint: 0,
             config_update_fingerprint: 0,
             config_update_payload_hash: 0,
+            load_memory_bytes: 0,
         })
         .await;
 
@@ -30064,6 +30700,7 @@ mod tests {
             load_fingerprint: 0,
             config_update_fingerprint: 0,
             config_update_payload_hash: 0,
+            load_memory_bytes: 0,
         })
         .await;
 
@@ -30147,6 +30784,7 @@ mod tests {
             load_fingerprint: 0,
             config_update_fingerprint: 0,
             config_update_payload_hash: 0,
+            load_memory_bytes: 0,
         })
         .await;
 
@@ -30275,6 +30913,7 @@ mod tests {
             load_fingerprint: 0,
             config_update_fingerprint: 0,
             config_update_payload_hash: 0,
+            load_memory_bytes: 0,
         })
         .await;
         assert!(node.state.read().await.networks.contains_key("alpha"));
@@ -30292,6 +30931,7 @@ mod tests {
             load_fingerprint: 0,
             config_update_fingerprint: 0,
             config_update_payload_hash: 0,
+            load_memory_bytes: 0,
         })
         .await;
 
@@ -30366,6 +31006,7 @@ mod tests {
             load_fingerprint: 0,
             config_update_fingerprint: 0,
             config_update_payload_hash: 0,
+            load_memory_bytes: 0,
         })
         .await;
 
@@ -30453,6 +31094,7 @@ mod tests {
             load_fingerprint: 0,
             config_update_fingerprint: 0,
             config_update_payload_hash: 0,
+            load_memory_bytes: 0,
         })
         .await;
 
@@ -30498,6 +31140,7 @@ mod tests {
             load_fingerprint: 0,
             config_update_fingerprint: 0,
             config_update_payload_hash: 0,
+            load_memory_bytes: 0,
         })
         .await;
         let network = network.read().await;
@@ -31023,6 +31666,7 @@ mod tests {
                 load_fingerprint: 0,
                 config_update_fingerprint: 0,
                 config_update_payload_hash: 0,
+                load_memory_bytes: 0,
             })
             .await;
         {
@@ -31046,6 +31690,7 @@ mod tests {
                 load_fingerprint: 0,
                 config_update_fingerprint: 0,
                 config_update_payload_hash: 0,
+                load_memory_bytes: 0,
             })
             .await;
         {

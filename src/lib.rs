@@ -190,6 +190,8 @@ pub mod distributed;
 pub mod layer_shard;
 /// Lock-step neuron-range shard groups that drive one embodiment.
 pub mod neuron_shard;
+/// How a worker node loads networks without disturbing the ones it runs.
+pub mod node_loads;
 #[cfg(feature = "openmpi")]
 /// OpenMPI bootstrap and transport helpers.
 pub mod openmpi_runtime;

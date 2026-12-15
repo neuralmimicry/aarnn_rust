@@ -240,12 +240,18 @@ fn logging_enabled() -> bool {
     })
 }
 
-/// The log line of one window.
-pub fn log_line(node_id: &str, network_id: &str, summary: &StepWatchSummary) -> String {
+/// The log line of one window; `loads_active`: loads in progress on the
+/// node when the window closed.
+pub fn log_line(
+    node_id: &str,
+    network_id: &str,
+    summary: &StepWatchSummary,
+    loads_active: usize,
+) -> String {
     format!(
         "[step-watch] node={} network={} window_s={:.1} steps={} gap_p50_ms={:.1} \
          gap_p99_ms={:.1} gap_max_ms={:.1} compute_mean_ms={:.1} depth={} min_depth={} \
-         desired_depth={} depth_freezes={}",
+         desired_depth={} depth_freezes={} loads_active={}",
         node_id,
         network_id,
         summary.window_secs,
@@ -257,7 +263,8 @@ pub fn log_line(node_id: &str, network_id: &str, summary: &StepWatchSummary) -> 
         summary.depth,
         summary.min_depth,
         summary.desired_depth,
-        summary.depth_freezes
+        summary.depth_freezes,
+        loads_active
     )
 }
 
@@ -277,9 +284,13 @@ pub fn spawn_roller(node_id: String, mut shutdown: tokio::sync::watch::Receiver<
                     }
                 }
                 _ = ticker.tick() => {
+                    let loads_active = crate::node_loads::active_imports();
                     for (network_id, summary) in roll_all(Instant::now()) {
                         if log {
-                            nm_log!("{}", log_line(&node_id, &network_id, &summary));
+                            nm_log!(
+                                "{}",
+                                log_line(&node_id, &network_id, &summary, loads_active)
+                            );
                         }
                     }
                 }

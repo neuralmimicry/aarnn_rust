@@ -21,7 +21,7 @@ pub const SNAPSHOT_PAYLOAD_JSON: u32 = 1;
 pub const SNAPSHOT_PAYLOAD_CHANNEL_STATE: u32 = 2;
 pub const SNAPSHOT_PAYLOAD_AUTHORITATIVE_STATE: u32 = 3;
 
-fn digest(payload: &[u8]) -> Vec<u8> {
+pub(crate) fn digest(payload: &[u8]) -> Vec<u8> {
     Sha256::digest(payload).to_vec()
 }
 
@@ -128,6 +128,231 @@ impl Iterator for SnapshotChunkEncoder {
             *offset = end;
         }
         Some(chunk)
+    }
+}
+
+/// Size and SHA-256 of everything written to it; keeps no bytes. The
+/// streamed export serialises a snapshot into one first, for the transfer
+/// metadata, then again into a [`SnapshotFrameWriter`].
+#[derive(Default)]
+pub struct HashingCounter {
+    hasher: Sha256,
+    bytes: u64,
+}
+
+impl HashingCounter {
+    pub fn finish(self) -> (u64, Vec<u8>) {
+        (self.bytes, self.hasher.finalize().to_vec())
+    }
+}
+
+impl std::io::Write for HashingCounter {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        self.hasher.update(data);
+        self.bytes += data.len() as u64;
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Writes the payloads of one snapshot transfer as the frames
+/// [`SnapshotChunkEncoder`] makes of the same bytes (same sequence, offsets,
+/// sizes and final flag), handing each frame to `emit` as soon as it is
+/// full, so a payload never exists as one buffer. The metadata declares
+/// every payload's size and digest, so it must be known before the first
+/// byte ([`HashingCounter`]). Write the payloads in order (snapshot JSON,
+/// channel state, authoritative state) with [`Self::payload`]; one the
+/// metadata declares empty is skipped. A payload whose bytes differ from
+/// the declaration is an error (the receiver would reject the transfer).
+pub struct SnapshotFrameWriter<F>
+where
+    F: FnMut(NetworkSnapshotChunk) -> std::io::Result<()>,
+{
+    emit: F,
+    metadata: Option<NetworkSnapshotTransferMetadata>,
+    /// Non-empty payloads still to write: (kind, size, digest).
+    declared: VecDeque<(u32, u64, Vec<u8>)>,
+    sequence: u64,
+}
+
+impl<F> SnapshotFrameWriter<F>
+where
+    F: FnMut(NetworkSnapshotChunk) -> std::io::Result<()>,
+{
+    pub fn new(metadata: NetworkSnapshotTransferMetadata, emit: F) -> Self {
+        let declared = [
+            (
+                SNAPSHOT_PAYLOAD_JSON,
+                metadata.snapshot_bytes,
+                metadata.snapshot_sha256.clone(),
+            ),
+            (
+                SNAPSHOT_PAYLOAD_CHANNEL_STATE,
+                metadata.channel_state_bytes,
+                metadata.channel_state_sha256.clone(),
+            ),
+            (
+                SNAPSHOT_PAYLOAD_AUTHORITATIVE_STATE,
+                metadata.authoritative_state_bytes,
+                metadata.authoritative_state_sha256.clone(),
+            ),
+        ]
+        .into_iter()
+        .filter(|(_, bytes, _)| *bytes > 0)
+        .collect();
+        Self {
+            emit,
+            metadata: Some(metadata),
+            declared,
+            sequence: 0,
+        }
+    }
+
+    /// Writes payload `kind` through `write` (for example a serialiser).
+    pub fn payload(
+        &mut self,
+        kind: u32,
+        write: impl FnOnce(&mut dyn std::io::Write) -> std::io::Result<()>,
+    ) -> std::io::Result<()> {
+        let Some((declared_kind, total, sha)) = self.declared.front().cloned() else {
+            return Ok(());
+        };
+        if declared_kind != kind {
+            // Declared empty: nothing to send.
+            return Ok(());
+        }
+        self.declared.pop_front();
+        let last = self.declared.is_empty();
+        let mut frames = PayloadFrames {
+            writer: self,
+            kind,
+            total,
+            offset: 0,
+            buffer: Vec::with_capacity(SNAPSHOT_TRANSFER_CHUNK_BYTES * 2),
+            hasher: Sha256::new(),
+            last,
+        };
+        write(&mut frames)?;
+        frames.finish(&sha)
+    }
+
+    /// The empty transfer's single sentinel frame, when nothing was declared.
+    pub fn finish(mut self) -> std::io::Result<()> {
+        if !self.declared.is_empty() {
+            return Err(std::io::Error::other(
+                "snapshot payloads were not all written",
+            ));
+        }
+        if self.sequence == 0 {
+            (self.emit)(NetworkSnapshotChunk {
+                sequence: 0,
+                payload_kind: 0,
+                offset: 0,
+                total_bytes: 0,
+                payload: Vec::new(),
+                metadata: self.metadata.take(),
+                final_chunk: true,
+            })?;
+        }
+        Ok(())
+    }
+
+    fn frame(
+        &mut self,
+        kind: u32,
+        offset: u64,
+        total: u64,
+        data: Vec<u8>,
+        last: bool,
+    ) -> std::io::Result<()> {
+        let chunk = NetworkSnapshotChunk {
+            sequence: self.sequence,
+            payload_kind: kind,
+            offset,
+            total_bytes: total,
+            final_chunk: last && offset + data.len() as u64 == total,
+            payload: data,
+            metadata: self.metadata.take(),
+        };
+        self.sequence += 1;
+        (self.emit)(chunk)
+    }
+}
+
+struct PayloadFrames<'a, F>
+where
+    F: FnMut(NetworkSnapshotChunk) -> std::io::Result<()>,
+{
+    writer: &'a mut SnapshotFrameWriter<F>,
+    kind: u32,
+    total: u64,
+    offset: u64,
+    buffer: Vec<u8>,
+    hasher: Sha256,
+    last: bool,
+}
+
+impl<F> PayloadFrames<'_, F>
+where
+    F: FnMut(NetworkSnapshotChunk) -> std::io::Result<()>,
+{
+    /// Sends full frames while more bytes than one frame are buffered: the
+    /// payload's last frame is only known at the end.
+    fn drain_full(&mut self) -> std::io::Result<()> {
+        while self.buffer.len() > SNAPSHOT_TRANSFER_CHUNK_BYTES {
+            let rest = self.buffer.split_off(SNAPSHOT_TRANSFER_CHUNK_BYTES);
+            let data = std::mem::replace(&mut self.buffer, rest);
+            self.send(data)?;
+        }
+        Ok(())
+    }
+
+    fn send(&mut self, data: Vec<u8>) -> std::io::Result<()> {
+        let length = data.len() as u64;
+        if self.offset + length > self.total {
+            return Err(std::io::Error::other(format!(
+                "snapshot payload {} is longer than the declared {} bytes",
+                self.kind, self.total
+            )));
+        }
+        self.writer
+            .frame(self.kind, self.offset, self.total, data, self.last)?;
+        self.offset += length;
+        Ok(())
+    }
+
+    fn finish(mut self, declared_sha: &[u8]) -> std::io::Result<()> {
+        let data = std::mem::take(&mut self.buffer);
+        if !data.is_empty() {
+            self.send(data)?;
+        }
+        let sha = std::mem::take(&mut self.hasher).finalize();
+        if self.offset != self.total || sha[..] != *declared_sha {
+            return Err(std::io::Error::other(format!(
+                "snapshot payload {} differs from its declaration ({} of {} bytes)",
+                self.kind, self.offset, self.total
+            )));
+        }
+        Ok(())
+    }
+}
+
+impl<F> std::io::Write for PayloadFrames<'_, F>
+where
+    F: FnMut(NetworkSnapshotChunk) -> std::io::Result<()>,
+{
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        self.hasher.update(data);
+        self.buffer.extend_from_slice(data);
+        self.drain_full()?;
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
     }
 }
 
@@ -544,6 +769,80 @@ mod tests {
         }
         assert_eq!(total, total_bytes);
         assert_eq!(count, bytes.div_ceil(SNAPSHOT_TRANSFER_CHUNK_BYTES) + 2);
+    }
+
+    #[test]
+    fn the_frame_writer_matches_the_encoder_frame_for_frame() {
+        for (snapshot_len, channel_len, authoritative_len) in [
+            (3 * SNAPSHOT_TRANSFER_CHUNK_BYTES + 17, 9, 0),
+            (2 * SNAPSHOT_TRANSFER_CHUNK_BYTES, 0, 5),
+            (11, 0, 0),
+            (0, 0, 0),
+        ] {
+            let text = |len: usize, seed: u8| {
+                (0..len)
+                    .map(|i| (b'a' + ((i as u8).wrapping_mul(seed) % 26)) as char)
+                    .collect::<String>()
+            };
+            let response = NetworkSnapshotResponse {
+                network_id: "net".to_owned(),
+                snapshot_json: text(snapshot_len, 7),
+                step: 42,
+                sim_time_ms_bits: 1.5f64.to_bits(),
+                channel_state_json: text(channel_len, 3),
+                authoritative_state_json: text(authoritative_len, 5),
+                ..Default::default()
+            };
+            let expected = SnapshotChunkEncoder::new(response.clone()).collect::<Vec<_>>();
+            let metadata = expected[0].metadata.clone().expect("metadata");
+            let mut frames = Vec::new();
+            let mut writer = SnapshotFrameWriter::new(metadata, |chunk| {
+                frames.push(chunk);
+                Ok(())
+            });
+            for (kind, payload) in [
+                (SNAPSHOT_PAYLOAD_JSON, &response.snapshot_json),
+                (SNAPSHOT_PAYLOAD_CHANNEL_STATE, &response.channel_state_json),
+                (
+                    SNAPSHOT_PAYLOAD_AUTHORITATIVE_STATE,
+                    &response.authoritative_state_json,
+                ),
+            ] {
+                writer
+                    .payload(kind, |out| {
+                        // Uneven writes, as a serialiser makes them.
+                        for piece in payload.as_bytes().chunks(4093) {
+                            out.write_all(piece)?;
+                        }
+                        Ok(())
+                    })
+                    .expect("payload");
+            }
+            writer.finish().expect("finish");
+            assert_eq!(
+                frames, expected,
+                "{snapshot_len}/{channel_len}/{authoritative_len}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_frame_writer_refuses_bytes_that_differ_from_the_declaration() {
+        let response = NetworkSnapshotResponse {
+            network_id: "net".to_owned(),
+            snapshot_json: "{\"t\":1}".to_owned(),
+            ..Default::default()
+        };
+        let metadata = SnapshotChunkEncoder::new(response)
+            .next()
+            .and_then(|chunk| chunk.metadata)
+            .expect("metadata");
+        let mut writer = SnapshotFrameWriter::new(metadata, |_| Ok(()));
+        assert!(
+            writer
+                .payload(SNAPSHOT_PAYLOAD_JSON, |out| out.write_all(b"{\"t\":2}"))
+                .is_err()
+        );
     }
 
     #[test]

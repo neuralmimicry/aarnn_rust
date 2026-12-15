@@ -85,6 +85,7 @@ mod network;
 mod neuron_kernels;
 mod neuron_shard;
 mod node_auth;
+mod node_loads;
 #[cfg(feature = "openmpi")]
 mod openmpi_runtime;
 mod partial_shard_executor;
@@ -6095,47 +6096,39 @@ async fn start_distributed(args: &Cli) -> anyhow::Result<crate::distributed::Dis
             let (load_complete_tx, mut load_complete_rx) =
                 tokio::sync::mpsc::channel::<String>(128);
             let command_worker_node = node_inner.clone();
-            let mut command_worker_shutdown = shutdown_rx_node.clone();
+            let command_worker_shutdown = shutdown_rx_node.clone();
             // The command task fetches by-reference load payloads over the
             // current orchestrator connection, outside the heartbeat loop.
             let (orchestrator_client_tx, orchestrator_client_rx) =
                 tokio::sync::watch::channel(None);
-            tokio::spawn(async move {
-                loop {
-                    tokio::select! {
-                        changed = command_worker_shutdown.changed() => {
-                            if changed.is_err() || *command_worker_shutdown.borrow() {
-                                break;
-                            }
+            // One lane per network (`node_loads::run_command_lanes`): a
+            // network's commands run in the order they arrived, while
+            // different networks' commands run side by side, so a small
+            // network's load or Start never waits for a large network's
+            // load. Loads share the node's memory budget
+            // (`DistributedNode::run_queued_command`).
+            tokio::spawn(crate::node_loads::run_command_lanes(
+                command_rx,
+                command_worker_shutdown,
+                move |command: crate::distributed::proto::NetworkCommand| {
+                    let node = command_worker_node.clone();
+                    let client = orchestrator_client_rx.borrow().clone();
+                    let result_tx = result_tx.clone();
+                    let load_complete_tx = load_complete_tx.clone();
+                    async move {
+                        let network_id = command.network_id.clone();
+                        let is_load = command.r#type
+                            == crate::distributed::proto::network_command::CommandType::LoadNetwork
+                                as i32;
+                        if let Some(result) = node.run_queued_command(client, command).await {
+                            let _ = result_tx.send(result).await;
                         }
-                        command = command_rx.recv() => {
-                            let Some(command) = command else { break; };
-                            let load_network_id = (command.r#type
-                                == crate::distributed::proto::network_command::CommandType::LoadNetwork as i32)
-                                .then(|| command.network_id.clone());
-                            let client = orchestrator_client_rx.borrow().clone();
-                            let command = command_worker_node
-                                .resolve_load_by_reference(client, command)
-                                .await;
-                            if let Some(command) = command {
-                                if let Some(result) = command_worker_node
-                                    .handle_command_with_result(command)
-                                    .await
-                                {
-                                    if result_tx.send(result).await.is_err() {
-                                        break;
-                                    }
-                                }
-                            }
-                            if let Some(network_id) = load_network_id {
-                                if load_complete_tx.send(network_id).await.is_err() {
-                                    break;
-                                }
-                            }
+                        if is_load {
+                            let _ = load_complete_tx.send(network_id).await;
                         }
                     }
-                }
-            });
+                },
+            ));
 
             'connection_manager: loop {
                 if *shutdown_rx_node.borrow() {
@@ -6716,6 +6709,7 @@ mod worker_command_queue_tests {
             load_fingerprint: 0,
             config_update_fingerprint: 0,
             config_update_payload_hash: 0,
+            load_memory_bytes: 0,
         }
     }
 
