@@ -8,12 +8,12 @@ below and check the SHA-256 in the report.
 | | BANC v888 (female, slot 06) | male CNS v1.0 (male, slot 09) |
 |---|---|---|
 | Network file | `network_drosophila_banc_bio.json` | `network_drosophila_malecns_bio.json` |
-| Size, SHA-256 | 327,449,767 B, `04896f28…a2c5c8c9` | 332,970,099 B, `ada0eef5…024ed6fd` |
-| Sensory channels (inputs) | 498 (9,878 afferents) | 502 (6,810 afferents) |
+| Size, SHA-256 | 327,433,112 B, `97900937…592876c1` | 332,965,833 B, `3e2fb6f7…3597a34f` |
+| Sensory channels (inputs) | 498, 496 with afferents (9,757 afferents) | 502, 493 with afferents (6,528 afferents) |
 | Hidden cells | 12,006 | 12,007 |
 | Output MNs | 727 | 764 |
-| Weight entries (H→H, S→H, H→MN) | 603,467 / 39,639 / 77,200 | 1,080,464 / 46,669 / 102,475 |
-| Largest \|w\| (H→H, S→H, H→MN) | 41.9 / 79.5 / 35.7 | 93.9 / 193.6 / 50.5 |
+| Weight entries (H→H, S→H, H→MN) | 603,717 / 37,202 / 77,215 | 1,081,920 / 43,939 / 102,487 |
+| Largest \|w\| (H→H, S→H, H→MN) | 41.9 / 79.5 / 35.7 | 93.9 / 160.0 / 50.5 |
 
 Sources: BANC v888 (Bates et al. 2026, Nature 656:957–970,
 doi:10.1038/s41586-026-10735-w; data doi:10.7910/DVN/7WTH1N) and the male CNS
@@ -21,11 +21,11 @@ v1.0 (Berg et al. 2026, Cell 189(18):5504–5526, doi:10.1016/j.cell.2026.08.015
 both CC BY 4.0. Derived tables, research use. The sensory channels are the M3
 contract `drosophila_senses_v1`
 (`docs/research/drosophila-io-map-2026-12-14/sensory_channels.csv`, 322 rows,
-as of commit 31144050 on `feat/fly-m3-senses`, SHA-256
-`01ac43165fdcd039f50de691821f277f972020f33cfc643bcce4c32b8b1d53a2`). M3's table
+as of commit 726ba7d1, PR #148, with M3's typed selectors of D50; SHA-256
+`6ecb969868227866a02597b71f0b986d810feb35b7f67ba340616f5d6d6556bf`). M3's table
 is authoritative: if it changes, rerun the two `bio` commands below. The rows
 whose connectome class is shared, weak or missing are listed in the ExecPlan
-Surprises (M4).
+Surprises (M4) and in M3's D50.
 
 ## Files
 
@@ -81,7 +81,7 @@ the laptop. The output is deterministic: the same inputs give the same SHA-256.
 
 The network files switch off the runner maintenance that would rewrite the
 imported synapses: the Dale pass and row scaling, plasticity and bouton-based
-neuron removal (ExecPlan D44, D47, D48). Growth and neuromodulation stay on.
+neuron removal (ExecPlan D51, D54, D55). Growth and neuromodulation stay on.
 Check a network with
 `runner_step_bench --snapshot <file> --steps 900 --sign-check` (features
 `growth3d,morpho`): every imported synapse should keep its sign and value.

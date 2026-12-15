@@ -19,13 +19,6 @@
         "afferents": 0,
         "channels": 1,
         "channels_with_afferents": 0,
-        "group": "tbt_lf_ta",
-        "reason": "no afferent selected in this dataset"
-      },
-      {
-        "afferents": 0,
-        "channels": 1,
-        "channels_with_afferents": 0,
         "group": "grn_lf_ta1_ir52cd",
         "reason": "no afferent selected in this dataset"
       },
@@ -34,34 +27,6 @@
         "channels": 1,
         "channels_with_afferents": 0,
         "group": "tbt_lm_ta",
-        "reason": "no afferent selected in this dataset"
-      },
-      {
-        "afferents": 0,
-        "channels": 1,
-        "channels_with_afferents": 0,
-        "group": "tbt_lh_ta",
-        "reason": "no afferent selected in this dataset"
-      },
-      {
-        "afferents": 0,
-        "channels": 2,
-        "channels_with_afferents": 0,
-        "group": "hp_rf_cx_pro",
-        "reason": "no afferent selected in this dataset"
-      },
-      {
-        "afferents": 0,
-        "channels": 2,
-        "channels_with_afferents": 0,
-        "group": "hp_rf_cx_rem",
-        "reason": "no afferent selected in this dataset"
-      },
-      {
-        "afferents": 0,
-        "channels": 2,
-        "channels_with_afferents": 0,
-        "group": "hp_rf_tr_flex",
         "reason": "no afferent selected in this dataset"
       },
       {
@@ -82,13 +47,6 @@
         "afferents": 0,
         "channels": 1,
         "channels_with_afferents": 0,
-        "group": "tbt_rf_ta",
-        "reason": "no afferent selected in this dataset"
-      },
-      {
-        "afferents": 0,
-        "channels": 1,
-        "channels_with_afferents": 0,
         "group": "grn_rf_ta1_ir52cd",
         "reason": "no afferent selected in this dataset"
       },
@@ -103,53 +61,17 @@
         "afferents": 0,
         "channels": 1,
         "channels_with_afferents": 0,
-        "group": "tbt_rh_ta",
-        "reason": "no afferent selected in this dataset"
-      },
-      {
-        "afferents": 0,
-        "channels": 1,
-        "channels_with_afferents": 0,
         "group": "jo_rant_d",
-        "reason": "no afferent selected in this dataset"
-      },
-      {
-        "afferents": 0,
-        "channels": 1,
-        "channels_with_afferents": 0,
-        "group": "brs_term",
-        "reason": "no afferent selected in this dataset"
-      },
-      {
-        "afferents": 0,
-        "channels": 2,
-        "channels_with_afferents": 0,
-        "group": "orn_lpalp_or42a",
-        "reason": "no afferent selected in this dataset"
-      },
-      {
-        "afferents": 0,
-        "channels": 2,
-        "channels_with_afferents": 0,
-        "group": "orn_rpalp_or42a",
         "reason": "no afferent selected in this dataset"
       }
     ],
     "devices_failing": [
       "PositionSensor lf_tita_sensor",
-      "PositionSensor rf_ctr_pitch_sensor",
-      "PositionSensor rf_thc_pitch_sensor",
       "PositionSensor rf_tita_sensor",
       "contact of the lf tarsomere 1 collider x substance table",
       "contact of the rf tarsomere 1 collider x substance table",
-      "contact points of the lf tarsus collider",
-      "contact points of the lh tarsus collider",
       "contact points of the lm tarsus collider",
-      "contact points of the rf tarsus collider",
-      "contact points of the rh tarsus collider",
-      "contact points of the rm tarsus collider",
-      "contact points on the abdomen collider at the tip",
-      "odour/CO2/humidity concentration at the palp (steady diffusion from world sources; plumes in M3b)"
+      "contact points of the rm tarsus collider"
     ],
     "devices_pass": false,
     "devices_total": 128,
@@ -173,36 +95,36 @@
     ],
     "hidden_input_retention": {
       "max": 0.9778890279516061,
-      "mean": 0.626693017871721,
-      "median": 0.6575708935259497,
+      "mean": 0.6201434774993329,
+      "median": 0.6492544492544493,
       "min": 0.0,
       "n": 12007,
-      "p10": 0.3588709677419355,
-      "p90": 0.8443002780352178
+      "p10": 0.35578972294577316,
+      "p90": 0.837608543766843
     },
     "hidden_with_path_to_mn": 12004,
     "mn_input_retention_all": {
       "max": 0.9763528876762164,
-      "mean": 0.7927926777647524,
-      "median": 0.8524779990736452,
+      "mean": 0.7928468021629882,
+      "median": 0.8536585365853658,
       "min": 0.0,
       "n": 764,
-      "p10": 0.5587989991659716,
+      "p10": 0.5585585585585585,
       "p90": 0.9408022130013831
     },
     "mn_input_share_direct_sensory_dropped": {
-      "max": 0.2744186046511628,
-      "mean": 0.017392082379006395,
-      "median": 0.005512121041678385,
+      "max": 0.1572700296735905,
+      "mean": 0.013880215105858663,
+      "median": 0.0041354864119732175,
       "min": 0.0,
       "n": 764,
       "p10": 0.0,
-      "p90": 0.046922300706357216
+      "p90": 0.042482452899889174
     },
     "mn_premotor_input_retention": {
       "max": 0.9830275229357798,
-      "mean": 0.8171290869324579,
-      "median": 0.893521897810219,
+      "mean": 0.8171781333196787,
+      "median": 0.8937431394072448,
       "min": 0.0,
       "n": 764,
       "p10": 0.5743243243243243,
@@ -211,17 +133,17 @@
     "mn_premotor_input_retention_by_effector": {
       "abdomen": {
         "max": 0.9830275229357798,
-        "mean": 0.9085106401904001,
+        "mean": 0.9083859307548052,
         "median": 0.9409991386735572,
         "min": 0.0,
         "n": 214,
         "p10": 0.875482377154618,
-        "p90": 0.9683839096683133
+        "p90": 0.9679071355411403
       },
       "leg_muscle": {
         "max": 0.9625803090814378,
-        "mean": 0.7418387394557086,
-        "median": 0.793718772305496,
+        "mean": 0.74210581149794,
+        "median": 0.7956521739130434,
         "min": 0.0,
         "n": 387,
         "p10": 0.48705501618122976,
@@ -229,7 +151,7 @@
       },
       "neck": {
         "max": 0.9695890817386145,
-        "mean": 0.9033759325059091,
+        "mean": 0.9034209533525807,
         "median": 0.9128611898016997,
         "min": 0.739413680781759,
         "n": 43,
@@ -238,18 +160,18 @@
       },
       "proboscis": {
         "max": 0.9604567922277143,
-        "mean": 0.8173766701057369,
+        "mean": 0.8166887303581302,
         "median": 0.8526645768025078,
-        "min": 0.3316582914572864,
+        "min": 0.32160804020100503,
         "n": 59,
         "p10": 0.6761487964989059,
         "p90": 0.9409044193216856
       },
       "wing": {
         "max": 0.9642123607394038,
-        "mean": 0.913169911677057,
+        "mean": 0.913160976060871,
         "median": 0.9248202222706472,
-        "min": 0.6346341463414634,
+        "min": 0.6224390243902439,
         "n": 61,
         "p10": 0.8582119470800481,
         "p90": 0.9535714285714286
@@ -514,7 +436,7 @@
           {
             "in_dataset": 16,
             "in_network": 16,
-            "output_share_kept": 0.7437106365011787,
+            "output_share_kept": 0.7435698954998065,
             "output_share_onto_vnc": 0.06607790014425953,
             "output_synapses": 28421,
             "stage": "second order (G2N-1, Clavicle, Zorro, FMIn, Usnea, Phantom, Fudog, Rattle)"
@@ -530,7 +452,7 @@
           {
             "in_dataset": 6,
             "in_network": 6,
-            "output_share_kept": 0.9339183619199575,
+            "output_share_kept": 0.9341399636573151,
             "output_share_onto_vnc": 0.2549749590036786,
             "output_synapses": 22563,
             "stage": "premotor (Roundup, Rounddown, Roundtree)"
@@ -568,7 +490,7 @@
           {
             "in_dataset": 205,
             "in_network": 205,
-            "output_share_kept": 0.619287120052482,
+            "output_share_kept": 0.617552299730301,
             "output_share_onto_vnc": 0.7369487571980465,
             "output_synapses": 68595,
             "stage": "leg sugar GRN (LgLG3 Gr5a, LgLG4 Gr64f)"
@@ -576,7 +498,7 @@
           {
             "in_dataset": 2,
             "in_network": 2,
-            "output_share_kept": 0.7223156478600857,
+            "output_share_kept": 0.7229883124527032,
             "output_share_onto_vnc": 0.9175145043302784,
             "output_synapses": 23786,
             "stage": "AN13B002"
@@ -584,7 +506,7 @@
           {
             "in_dataset": 16,
             "in_network": 16,
-            "output_share_kept": 0.7437106365011787,
+            "output_share_kept": 0.7435698954998065,
             "output_share_onto_vnc": 0.06607790014425953,
             "output_synapses": 28421,
             "stage": "PER second order"
@@ -596,9 +518,9 @@
         "links": [
           {
             "from": "ORN/HRN (Or42b DM1, Or92a VA2, Or59b DM4, Gr21a V, Ir68a VP5, Ir40a VP4, Or42a VM7d)",
-            "retention": 0.6290480863591756,
+            "retention": 0.7825599327071359,
             "synapses_in_dataset": 71330,
-            "synapses_kept": 44870,
+            "synapses_kept": 55820,
             "to": "later stages"
           }
         ],
@@ -606,16 +528,16 @@
         "stages": [
           {
             "in_dataset": 320,
-            "in_network": 273,
-            "output_share_kept": 0.5387675221562793,
+            "in_network": 309,
+            "output_share_kept": 0.660037019947281,
             "output_share_onto_vnc": 0.0,
             "output_synapses": 188547,
             "stage": "ORN/HRN (Or42b DM1, Or92a VA2, Or59b DM4, Gr21a V, Ir68a VP5, Ir40a VP4, Or42a VM7d)"
           },
           {
             "in_dataset": 686,
-            "in_network": 179,
-            "output_share_kept": 0.22522440166566185,
+            "in_network": 183,
+            "output_share_kept": 0.22903691656267963,
             "output_share_onto_vnc": 0.0012024171725810748,
             "output_synapses": 1783075,
             "stage": "antennal lobe projection neuron"
@@ -859,8 +781,8 @@
     }
   },
   "counts": {
-    "afferents": 6810,
-    "afferents_with_kept_synapse": 6657,
+    "afferents": 6528,
+    "afferents_with_kept_synapse": 6394,
     "channel_groups_skipped": {
       "eye_l_r16": "excluded (eye_*): the eye's targets (lamina, medulla: 73k optic-lobe cells) do not fit the dense runner; vision needs the sparse backend (D-SW-003, D37)",
       "eye_l_r7": "excluded (eye_*): the eye's targets (lamina, medulla: 73k optic-lobe cells) do not fit the dense runner; vision needs the sparse backend (D-SW-003, D37)",
@@ -869,9 +791,9 @@
       "eye_r_r7": "excluded (eye_*): the eye's targets (lamina, medulla: 73k optic-lobe cells) do not fit the dense runner; vision needs the sparse backend (D-SW-003, D37)",
       "eye_r_r8": "excluded (eye_*): the eye's targets (lamina, medulla: 73k optic-lobe cells) do not fit the dense runner; vision needs the sparse backend (D-SW-003, D37)"
     },
-    "channels_driving_network": 475,
-    "channels_sharing_an_afferent": 34,
-    "channels_with_afferents": 478,
+    "channels_driving_network": 490,
+    "channels_sharing_an_afferent": 68,
+    "channels_with_afferents": 493,
     "fill_tiers": [
       {
         "added": 6000,
@@ -893,10 +815,10 @@
       "super_class": 1316
     },
     "hidden_by_super_class": {
-      "ascending": 1014,
+      "ascending": 1016,
       "central_brain_intrinsic": 3008,
       "descending": 1316,
-      "ventral_nerve_cord_intrinsic": 6669
+      "ventral_nerve_cord_intrinsic": 6667
     },
     "inputs": 502,
     "max_total_neurons": 13937,
@@ -929,36 +851,36 @@
   "edge_rows_unknown_endpoint": 0,
   "edges": {
     "below_min_count": {
-      "edges": 1569746,
-      "synapses": 2054824
+      "edges": 1555540,
+      "synapses": 2036409
     },
     "dropped_mn_central_output": {
-      "edges": 3253,
-      "synapses": 42180
+      "edges": 3252,
+      "synapses": 42170
     },
     "dropped_onto_sensory_input": {
-      "edges": 65315,
-      "synapses": 537803
+      "edges": 63592,
+      "synapses": 508006
     },
     "dropped_sensory_to_mn_no_slot": {
-      "edges": 5608,
-      "synapses": 56282
+      "edges": 5137,
+      "synapses": 50640
     },
     "endpoint_not_selected": {
-      "edges": 22552324,
-      "synapses": 97677235
+      "edges": 22577904,
+      "synapses": 97866042
     },
     "kept_hidden_to_hidden": {
-      "edges": 1080464,
-      "synapses": 19136234
+      "edges": 1081920,
+      "synapses": 19152407
     },
     "kept_hidden_to_mn": {
-      "edges": 102475,
-      "synapses": 2552723
+      "edges": 102487,
+      "synapses": 2552843
     },
     "kept_sensory_to_hidden": {
-      "edges": 189454,
-      "synapses": 1981799
+      "edges": 178807,
+      "synapses": 1830563
     }
   },
   "excluded": {
@@ -970,30 +892,30 @@
     "motor: no body effector (haltere)": 16,
     "motor: no body effector (multiple_segments)": 6,
     "motor: no body effector (salivary_gland)": 2,
-    "sensory: no body channel (chemosensory)": 58,
-    "sensory: no body channel (gustatory)": 427,
+    "sensory: no body channel (chemosensory)": 45,
+    "sensory: no body channel (gustatory)": 434,
     "sensory: no body channel (hygrosensory)": 27,
     "sensory: no body channel (mechanosensory)": 158,
-    "sensory: no body channel (mechanosensory_proprioceptive)": 286,
-    "sensory: no body channel (mechanosensory_tactile)": 729,
+    "sensory: no body channel (mechanosensory_proprioceptive)": 344,
+    "sensory: no body channel (mechanosensory_tactile)": 737,
     "sensory: no body channel (mechanosensory_tbc)": 11,
-    "sensory: no body channel (olfactory)": 2405,
+    "sensory: no body channel (olfactory)": 2369,
     "sensory: no body channel (thermosensory)": 25,
-    "sensory: no body channel (unannotated)": 157,
-    "sensory: no body channel (unknown_sensory)": 746,
+    "sensory: no body channel (unannotated)": 89,
+    "sensory: no body channel (unknown_sensory)": 1072,
     "sensory: no body channel (visual)": 4108,
     "sensory: not proofread": 1990
   },
   "matrix_entries": {
     "dense_entries": 159368911,
-    "w_hh_rec": 1080464,
-    "w_in": 46669,
-    "w_out": 102475
+    "w_hh_rec": 1081920,
+    "w_in": 43939,
+    "w_out": 102487
   },
   "name": "drosophila_malecns_bio",
-  "network_bytes": 332970099,
+  "network_bytes": 332965833,
   "network_file": "network_drosophila_malecns_bio.json",
-  "network_sha256": "ada0eef520e4aff0a3b7f19ae30152941373ed481b43ab6c954499be024ed6fd",
+  "network_sha256": "3e2fb6f7b9ec5b4ab298b93b2d7cff2d4b68888a1cfa6c8f78e12eb33597a34f",
   "schema": "aarnn-fly-bio-import-report-v1",
   "source_files": [
     {
@@ -1017,26 +939,26 @@
   ],
   "weights": {
     "w_hh_rec": {
-      "above_1": 229611,
-      "entries": 1080464,
+      "above_1": 229754,
+      "entries": 1081920,
       "max_abs": 93.9,
-      "negative": 447754,
-      "positive": 632710
+      "negative": 447962,
+      "positive": 633958
     },
     "w_in": {
-      "above_1": 16179,
-      "entries": 46669,
-      "max_abs": 193.60000000000005,
-      "negative": 322,
-      "positive": 46347
+      "above_1": 14973,
+      "entries": 43939,
+      "max_abs": 159.95000000000013,
+      "negative": 319,
+      "positive": 43620
     },
     "w_in_cancelled_entries": 15,
     "w_out": {
-      "above_1": 32477,
-      "entries": 102475,
+      "above_1": 32479,
+      "entries": 102487,
       "max_abs": 50.5,
-      "negative": 39021,
-      "positive": 63454
+      "negative": 39017,
+      "positive": 63470
     }
   }
 }

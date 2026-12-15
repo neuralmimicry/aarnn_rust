@@ -2,13 +2,6 @@
   "checks": {
     "channel_groups_failing": [
       {
-        "afferents": 1,
-        "channels": 1,
-        "channels_with_afferents": 1,
-        "group": "co_lf_tita_ext",
-        "reason": "afferents have no kept synapse onto the network"
-      },
-      {
         "afferents": 0,
         "channels": 1,
         "channels_with_afferents": 0,
@@ -50,36 +43,36 @@
     ],
     "hidden_input_retention": {
       "max": 0.9498971770424378,
-      "mean": 0.5458415759310458,
-      "median": 0.5576407506702413,
+      "mean": 0.5431496060161688,
+      "median": 0.5548016701461378,
       "min": 0.0,
       "n": 12006,
-      "p10": 0.3037475345167653,
-      "p90": 0.769098712446352
+      "p10": 0.3028169014084507,
+      "p90": 0.7664281067013663
     },
-    "hidden_with_path_to_mn": 11999,
+    "hidden_with_path_to_mn": 12000,
     "mn_input_retention_all": {
       "max": 0.9573925710123816,
-      "mean": 0.7768255894968593,
-      "median": 0.815242494226328,
+      "mean": 0.7768375965677949,
+      "median": 0.814968814968815,
       "min": 0.05194805194805195,
       "n": 727,
       "p10": 0.5878787878787879,
-      "p90": 0.9056631031493788
+      "p90": 0.905860265522328
     },
     "mn_input_share_direct_sensory_dropped": {
       "max": 0.17847025495750707,
-      "mean": 0.019758483765221515,
-      "median": 0.012619433928249504,
+      "mean": 0.018219268498172903,
+      "median": 0.010938399539435808,
       "min": 0.0,
       "n": 727,
       "p10": 0.0,
-      "p90": 0.049328859060402686
+      "p90": 0.04576659038901602
     },
     "mn_premotor_input_retention": {
       "max": 0.9676113360323887,
-      "mean": 0.805803741732488,
-      "median": 0.8477949371119249,
+      "mean": 0.8058172961147437,
+      "median": 0.8472012102874432,
       "min": 0.06779661016949153,
       "n": 727,
       "p10": 0.6207865168539326,
@@ -88,7 +81,7 @@
     "mn_premotor_input_retention_by_effector": {
       "abdomen": {
         "max": 0.8848797250859106,
-        "mean": 0.7080991640627,
+        "mean": 0.7082580800764061,
         "median": 0.7460901563937442,
         "min": 0.2376237623762376,
         "n": 168,
@@ -97,7 +90,7 @@
       },
       "leg_muscle": {
         "max": 0.953308596165739,
-        "mean": 0.8376003407650718,
+        "mean": 0.837533068407218,
         "median": 0.8844547563805104,
         "min": 0.3333333333333333,
         "n": 391,
@@ -124,7 +117,7 @@
       },
       "wing": {
         "max": 0.9294983536703467,
-        "mean": 0.8333436049162629,
+        "mean": 0.8334961797149497,
         "median": 0.8529551576612264,
         "min": 0.5537300177619894,
         "n": 62,
@@ -366,7 +359,7 @@
           {
             "in_dataset": 16,
             "in_network": 16,
-            "output_share_kept": 0.5497803122370758,
+            "output_share_kept": 0.5509956062447415,
             "output_share_onto_vnc": 0.07030008413573899,
             "output_synapses": 10697,
             "stage": "second order (G2N-1, Clavicle, Zorro, FMIn, Usnea, Phantom, Fudog, Rattle)"
@@ -374,7 +367,7 @@
           {
             "in_dataset": 3,
             "in_network": 3,
-            "output_share_kept": 0.7034482758620689,
+            "output_share_kept": 0.7004497751124438,
             "output_share_onto_vnc": 0.011394302848575712,
             "output_synapses": 3335,
             "stage": "Fdg"
@@ -420,7 +413,7 @@
           {
             "in_dataset": 293,
             "in_network": 291,
-            "output_share_kept": 0.5650847522260568,
+            "output_share_kept": 0.5662859648788301,
             "output_share_onto_vnc": 0.7870421568440521,
             "output_synapses": 52447,
             "stage": "leg sugar GRN"
@@ -428,7 +421,7 @@
           {
             "in_dataset": 2,
             "in_network": 2,
-            "output_share_kept": 0.6832951945080091,
+            "output_share_kept": 0.6841189931350115,
             "output_share_onto_vnc": 0.9219221967963387,
             "output_synapses": 10925,
             "stage": "AN13B002"
@@ -436,7 +429,7 @@
           {
             "in_dataset": 16,
             "in_network": 16,
-            "output_share_kept": 0.5497803122370758,
+            "output_share_kept": 0.5509956062447415,
             "output_share_onto_vnc": 0.07030008413573899,
             "output_synapses": 10697,
             "stage": "PER second order"
@@ -467,7 +460,7 @@
           {
             "in_dataset": 699,
             "in_network": 287,
-            "output_share_kept": 0.3587392638290874,
+            "output_share_kept": 0.35874991273810664,
             "output_share_onto_vnc": 0.0011642807194402933,
             "output_synapses": 845157,
             "stage": "antennal lobe projection neuron"
@@ -739,8 +732,8 @@
     }
   },
   "counts": {
-    "afferents": 9878,
-    "afferents_with_kept_synapse": 9422,
+    "afferents": 9757,
+    "afferents_with_kept_synapse": 9301,
     "channel_groups_skipped": {
       "brs_lf_comb": "male body only",
       "brs_rf_comb": "male body only",
@@ -753,8 +746,8 @@
       "grn_lf_ta1_ir52cd": "male body only",
       "grn_rf_ta1_ir52cd": "male body only"
     },
-    "channels_driving_network": 495,
-    "channels_sharing_an_afferent": 0,
+    "channels_driving_network": 496,
+    "channels_sharing_an_afferent": 40,
     "channels_with_afferents": 496,
     "fill_tiers": [
       {
@@ -778,11 +771,11 @@
       "super_class": 1312
     },
     "hidden_by_super_class": {
-      "ascending": 915,
+      "ascending": 918,
       "central_brain_intrinsic": 2965,
       "descending": 1312,
       "motor": 2,
-      "ventral_nerve_cord_intrinsic": 6812
+      "ventral_nerve_cord_intrinsic": 6809
     },
     "inputs": 498,
     "max_total_neurons": 13893,
@@ -813,36 +806,36 @@
   "edge_rows_unknown_endpoint": 0,
   "edges": {
     "below_min_count": {
-      "edges": 1497552,
-      "synapses": 1895367
+      "edges": 1492686,
+      "synapses": 1889143
     },
     "dropped_mn_central_output": {
       "edges": 1529,
       "synapses": 10084
     },
     "dropped_onto_sensory_input": {
-      "edges": 38421,
-      "synapses": 250973
+      "edges": 38183,
+      "synapses": 248459
     },
     "dropped_sensory_to_mn_no_slot": {
-      "edges": 4984,
-      "synapses": 38638
+      "edges": 4833,
+      "synapses": 36343
     },
     "endpoint_not_selected": {
-      "edges": 11267085,
-      "synapses": 30320778
+      "edges": 11275394,
+      "synapses": 30360901
     },
     "kept_hidden_to_hidden": {
-      "edges": 603467,
-      "synapses": 7456831
+      "edges": 603717,
+      "synapses": 7458337
     },
     "kept_hidden_to_mn": {
-      "edges": 77200,
-      "synapses": 1398537
+      "edges": 77215,
+      "synapses": 1398599
     },
     "kept_sensory_to_hidden": {
-      "edges": 130627,
-      "synapses": 938413
+      "edges": 127308,
+      "synapses": 907755
     }
   },
   "excluded": {
@@ -858,16 +851,16 @@
     "sensory: no body channel (aorta_neuron)": 1,
     "sensory: no body channel (aorta_sensory_neuron)": 4,
     "sensory: no body channel (ascending_neuron)": 1,
-    "sensory: no body channel (bristle_neuron)": 437,
-    "sensory: no body channel (campaniform_sensillum_neuron)": 40,
-    "sensory: no body channel (chordotonal_organ_neuron)": 71,
-    "sensory: no body channel (hair_plate_neuron)": 33,
+    "sensory: no body channel (bristle_neuron)": 439,
+    "sensory: no body channel (campaniform_sensillum_neuron)": 32,
+    "sensory: no body channel (chordotonal_organ_neuron)": 135,
+    "sensory: no body channel (hair_plate_neuron)": 63,
     "sensory: no body channel (hygrosensory_receptor_neuron)": 34,
     "sensory: no body channel (internal_taste_sensillum_gustatory_neuron)": 47,
     "sensory: no body channel (multidendritic_neuron)": 249,
     "sensory: no body channel (nutrient_sensory_neuron)": 5,
     "sensory: no body channel (olfactory_receptor_neuron)": 1656,
-    "sensory: no body channel (orphan_neuron)": 245,
+    "sensory: no body channel (orphan_neuron)": 244,
     "sensory: no body channel (oxygenation_neuron)": 20,
     "sensory: no body channel (photoreceptor_neuron)": 1827,
     "sensory: no body channel (reproductive_tract_sensory_neuron)": 34,
@@ -875,19 +868,19 @@
     "sensory: no body channel (taste_bristle_gustatory_neuron)": 335,
     "sensory: no body channel (taste_bristle_neuron)": 3,
     "sensory: no body channel (thermosensory_receptor_neuron)": 31,
-    "sensory: no body channel (unannotated)": 109,
+    "sensory: no body channel (unannotated)": 143,
     "sensory: not proofread": 2031
   },
   "matrix_entries": {
     "dense_entries": 158851386,
-    "w_hh_rec": 603467,
-    "w_in": 39639,
-    "w_out": 77200
+    "w_hh_rec": 603717,
+    "w_in": 37202,
+    "w_out": 77215
   },
   "name": "drosophila_banc_bio",
-  "network_bytes": 327449767,
+  "network_bytes": 327433112,
   "network_file": "network_drosophila_banc_bio.json",
-  "network_sha256": "04896f281ddc2b1c99a221880a066d8325e99dc9a8d4773c12424efda2c5c8c9",
+  "network_sha256": "979009373e17c522a6290a9c01b020c10bbbdd4f32b4c8f88be45198592876c1",
   "schema": "aarnn-fly-bio-import-report-v1",
   "source_files": [
     {
@@ -905,26 +898,26 @@
   ],
   "weights": {
     "w_hh_rec": {
-      "above_1": 84767,
-      "entries": 603467,
+      "above_1": 84756,
+      "entries": 603717,
       "max_abs": 41.85,
-      "negative": 265177,
-      "positive": 338290
+      "negative": 265152,
+      "positive": 338565
     },
     "w_in": {
-      "above_1": 9395,
-      "entries": 39639,
+      "above_1": 9048,
+      "entries": 37202,
       "max_abs": 79.45000000000002,
-      "negative": 1110,
-      "positive": 38529
+      "negative": 1106,
+      "positive": 36096
     },
     "w_in_cancelled_entries": 67,
     "w_out": {
       "above_1": 18042,
-      "entries": 77200,
+      "entries": 77215,
       "max_abs": 35.7,
-      "negative": 32804,
-      "positive": 44396
+      "negative": 32809,
+      "positive": 44406
     }
   }
 }

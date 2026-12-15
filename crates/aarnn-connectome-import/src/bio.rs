@@ -184,7 +184,7 @@ pub struct BioDynamics {
     pub izh_preset: String,
     /// Feed the runner's morphology (axon/dendrite delays from positions).
     pub use_morphology: bool,
-    /// Long-term plasticity of the imported synapses (D47). Off: the
+    /// Long-term plasticity of the imported synapses (D54). Off: the
     /// runtime clamps learning synapses at |w| <= 1 (`STDPParams`, not set
     /// by the snapshot), and a synapse above that bound can only be
     /// depressed, so plasticity ratchets every edge of more than 20 synapses
@@ -1154,7 +1154,7 @@ pub fn run(cfg: &BioConfig, src: &Sources, out: &Path) -> Result<BioOutput> {
         // every weight to the STDP bound; row scaling would pull each cell's
         // summed input towards 1.0. Both rewrite the connectome after import,
         // so both are off here (as in `scripts/aarnn_circuit.py`); the species
-        // profile would otherwise supply Dale 0.82 and scaling 0.025 (D44).
+        // profile would otherwise supply Dale 0.82 and scaling 0.025 (D51).
         "aarnn_dale_strictness": 0.0,
         "aarnn_synaptic_scaling_strength": 0.0,
         // Developmental pruning removes a hidden cell that has had no bouton
@@ -1162,7 +1162,7 @@ pub fn run(cfg: &BioConfig, src: &Sources, out: &Path) -> Result<BioOutput> {
         // only. These networks hold their synapses in the weight matrices and
         // have no morphology (D40), so every cell reads as bouton-less and
         // from the refinement stage (80 s) the runner would delete connectome
-        // cells one at a time (measured, D48). Off as in
+        // cells one at a time (measured, D55). Off as in
         // `scripts/aarnn_circuit.py` until the count includes matrix synapses.
         "development_pruning_interval_ms": 1.0e12,
         "spike_io": {"profile": "drosophila", "input_strategy": "profile_default",

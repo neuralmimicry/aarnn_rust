@@ -99,7 +99,7 @@ unknown = 1.0
 scale = 0.05
 izh_preset = "RS"
 use_morphology = false
-# Long-term plasticity of the imported synapses (D47): off. The runtime
+# Long-term plasticity of the imported synapses (D54): off. The runtime
 # bounds learning synapses at |w| <= 1 and a synapse above the bound can only
 # be depressed, so plasticity would ratchet every edge of more than 20
 # synapses towards 1.0 (measured: 84,767 -> 6,569 recurrent entries above 1.0
