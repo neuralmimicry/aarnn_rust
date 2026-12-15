@@ -1887,8 +1887,6 @@ fn build_orchestrator_startup_networks(
                 apply_cli_deployment_overrides(&mut cfg, args);
                 apply_spec_deployment_overrides(&mut cfg, &spec);
                 apply_deployment_autodetect(&mut cfg, args);
-                let spec_sets_deployment =
-                    !spec.execution_modes.is_empty() || spec.execution_scope.is_some();
 
                 let config_io_contract = match spec.config_path.as_deref().map(str::trim) {
                     Some(path) if !path.is_empty() => {
@@ -1920,18 +1918,10 @@ fn build_orchestrator_startup_networks(
                 .with_context(|| {
                     format!("failed to align startup I/O for network '{}'", network_id)
                 })?;
-                // Placement reads a network's deployment from the snapshot the
-                // orchestrator holds, so a deployment the spec sets must reach
-                // the snapshot too. Otherwise the file's deployment wins (and
-                // loading turns an individual-only one into sharded).
-                let snapshot_json = if spec_sets_deployment {
-                    snapshot_json.map(|json| {
-                        crate::distributed::payload_with_updated_deployment(&json, &cfg.deployment)
-                            .unwrap_or(json)
-                    })
-                } else {
-                    snapshot_json
-                };
+                // The registered configuration (`cfg`, with the CLI and spec
+                // overrides) reaches the held snapshot at registration
+                // (`crate::distributed::align_startup_held`), off the
+                // cluster lock.
 
                 let desired_aarnn_depth = startup_desired_aarnn_depth(
                     &network_id,
@@ -4062,6 +4052,9 @@ fn main() -> anyhow::Result<()> {
                     // cached projections and publishes it. Two 330 MB
                     // connectome flies parsed under the lock held it for
                     // 12 s (15 Dec 2026).
+                    // A held snapshot is then given the registered
+                    // configuration (CLI and spec overrides) as its `net`,
+                    // spliced in once, also off the lock.
                     let startup_networks = futures_util::future::join_all(
                         startup_networks.into_iter().map(|mut startup| async move {
                             let snapshot_json = startup.snapshot_json.take();
@@ -4070,6 +4063,15 @@ fn main() -> anyhow::Result<()> {
                                 snapshot_json.unwrap_or_else(|| startup.config_json.clone()),
                             )
                             .await;
+                            let source = match source {
+                                Ok(source) if has_snapshot => Ok(crate::distributed::align_startup_held(
+                                    &startup.network_id,
+                                    source,
+                                    &startup.config_json,
+                                )
+                                .await),
+                                other => other,
+                            };
                             (startup, source, has_snapshot)
                         }),
                     )
@@ -4084,6 +4086,30 @@ fn main() -> anyhow::Result<()> {
                             if startup.preload_only {
                                 state.preload_only_networks.insert(network_id.clone());
                             }
+                            // A payload that could not be prepared is never
+                            // held as an empty one (every node would load a
+                            // fresh network): the network is placed only
+                            // where a worker preloaded it or from its owner
+                            // backups.
+                            let (source, prepared) = match source {
+                                Ok(source) => (source, true),
+                                Err(error) => {
+                                    nm_err!(
+                                        "[alert] Network {}: its startup payload was not prepared ({}); the orchestrator holds none, so it is placed only on workers that preloaded it or from its owner backups",
+                                        network_id,
+                                        error
+                                    );
+                                    state.preload_only_networks.insert(network_id.clone());
+                                    (
+                                        std::sync::Arc::new(
+                                            crate::distributed::HeldNetworkPayload::prepare(
+                                                String::new(),
+                                            ),
+                                        ),
+                                        false,
+                                    )
+                                }
+                            };
                             let mut status = crate::distributed::proto::NetworkStatus {
                                 network_id: network_id.clone(),
                                 distribution: std::collections::HashMap::new(),
@@ -4108,7 +4134,7 @@ fn main() -> anyhow::Result<()> {
                             );
                             state.network_registry.insert(network_id.clone(), status);
                             state.resume_recorded_placement(&network_id);
-                            if has_snapshot {
+                            if has_snapshot && prepared {
                                 let hold = distribute_startup_snapshot.unwrap_or_else(|| {
                                     let large =
                                         nodes_preload && source.len() > LARGE_STARTUP_SNAPSHOT_BYTES;

@@ -776,6 +776,31 @@ impl std::ops::Deref for PendingCommand {
     }
 }
 
+/// A load a worker cannot fetch (before 0.1.40) is not sent; said once a
+/// minute per network, not on every heartbeat under the cluster lock.
+fn warn_unfetchable_load(network_id: &str, what: std::fmt::Arguments<'_>) {
+    static LAST: std::sync::OnceLock<std::sync::Mutex<HashMap<String, std::time::Instant>>> =
+        std::sync::OnceLock::new();
+    let now = std::time::Instant::now();
+    let due = LAST
+        .get_or_init(Default::default)
+        .lock()
+        .map(|mut last| match last.get(network_id) {
+            Some(at) if now.duration_since(*at) < Duration::from_secs(60) => false,
+            _ => {
+                last.insert(network_id.to_owned(), now);
+                true
+            }
+        })
+        .unwrap_or(true);
+    if due {
+        nm_err!(
+            "[warn] Worker cannot fetch load payloads by reference: {} not sent (repeats suppressed for 60 s)",
+            what
+        );
+    }
+}
+
 /// What a heartbeat sends for a pending `LoadNetwork` the worker has not yet
 /// reported as applied. A payload above
 /// [`crate::load_payload::LOAD_PAYLOAD_INLINE_MAX_BYTES`] is never sent
@@ -790,10 +815,9 @@ fn pending_load_delivery(
     if let Some(file) = pending.payload_file() {
         // A backup file is never read under the cluster lock.
         if !worker_fetches_payloads {
-            nm_err!(
-                "[warn] Worker cannot fetch load payloads by reference: backup {} of network {} not sent",
-                file.seq,
-                file.network_id
+            warn_unfetchable_load(
+                &file.network_id,
+                format_args!("backup {} of network {}", file.seq, file.network_id),
             );
             return None;
         }
@@ -811,10 +835,13 @@ fn pending_load_delivery(
             return Some(command);
         }
         if !worker_fetches_payloads {
-            nm_err!(
-                "[warn] Worker cannot fetch load payloads by reference: the {} byte payload of network {} is not sent inline",
-                held.len(),
-                pending.network_id
+            warn_unfetchable_load(
+                &pending.network_id,
+                format_args!(
+                    "the {} byte payload of network {}",
+                    held.len(),
+                    pending.network_id
+                ),
             );
             return None;
         }
@@ -828,10 +855,12 @@ fn pending_load_delivery(
         return Some(pending.command().clone());
     }
     if !worker_fetches_payloads {
-        nm_err!(
-            "[warn] Worker cannot fetch load payloads by reference: the {} byte payload of network {} is not sent inline",
-            payload_len,
-            pending.network_id
+        warn_unfetchable_load(
+            &pending.network_id,
+            format_args!(
+                "the {} byte payload of network {}",
+                payload_len, pending.network_id
+            ),
         );
         return None;
     }
@@ -2993,6 +3022,11 @@ pub struct HeldNetworkPayload {
     status_config_json: String,
     /// Persisted neuron positions for the placement planner.
     placement_locations: Vec<crate::hierarchical_sharding::PhysicalNeuronLocation>,
+    /// [`registered_config_key`] of the registered configuration this
+    /// checkpoint was found to carry, or was spliced from
+    /// ([`align_held_with_registered`]); zero until checked. The decision is
+    /// keyed by the registered bytes, so it is made once per configuration.
+    aligned_with: std::sync::atomic::AtomicU64,
 }
 
 /// Payloads up to this size are prepared on the calling thread, and may be
@@ -3018,7 +3052,12 @@ impl HeldNetworkPayload {
                 configured_counts: HashMap::new(),
                 status_config_json: String::new(),
                 placement_locations: Vec::new(),
+                aligned_with: std::sync::atomic::AtomicU64::new(0),
             };
+        }
+        #[cfg(test)]
+        if payload.starts_with(TEST_PREPARE_PANIC_MARKER) {
+            panic!("test: preparing this payload panics");
         }
         let text = payload.as_str();
         let (metadata, (load_command_seed, placement_locations)) = if payload.len()
@@ -3096,21 +3135,41 @@ impl HeldNetworkPayload {
             configured_counts,
             status_config_json,
             placement_locations,
+            aligned_with: std::sync::atomic::AtomicU64::new(0),
         }
     }
 
     /// [`Self::prepare`] on a blocking thread, off the runtime's workers.
-    pub async fn prepare_off_lock(payload: String) -> Arc<Self> {
+    /// An error (the preparation panicked) leaves the caller's state as it
+    /// was: it is never turned into an empty payload, which would load fresh
+    /// networks everywhere.
+    pub async fn prepare_off_lock(payload: String) -> Result<Arc<Self>, String> {
         if payload.len() <= SMALL_HELD_PAYLOAD_BYTES {
-            return Arc::new(Self::prepare(payload));
+            return Ok(Arc::new(Self::prepare(payload)));
         }
-        match tokio::task::spawn_blocking(move || Self::prepare(payload)).await {
-            Ok(held) => Arc::new(held),
-            Err(error) => {
-                nm_err!("[alert] Preparing a held network payload failed: {}", error);
-                Arc::new(Self::prepare(String::new()))
-            }
-        }
+        let bytes = payload.len();
+        tokio::task::spawn_blocking(move || Self::prepare(payload))
+            .await
+            .map(Arc::new)
+            .map_err(|error| {
+                nm_err!(
+                    "[alert] Preparing a {} byte network payload failed: {}",
+                    bytes,
+                    error
+                );
+                format!("preparing the {bytes} byte payload failed: {error}")
+            })
+    }
+
+    /// Whether this payload was checked against (or spliced from) the
+    /// registered configuration with this [`registered_config_key`].
+    fn aligned_with(&self, key: u64) -> bool {
+        self.aligned_with.load(std::sync::atomic::Ordering::Acquire) == key
+    }
+
+    fn mark_aligned(&self, key: u64) {
+        self.aligned_with
+            .store(key, std::sync::atomic::Ordering::Release);
     }
 
     pub fn payload(&self) -> &str {
@@ -3158,15 +3217,40 @@ impl HeldNetworkPayload {
             && crate::runner::decode_snapshot_with_profile_backfill(&self.payload).is_ok()
     }
 
-    /// [`Self::decodes_as_checkpoint`] on a blocking thread.
-    pub async fn decodes_as_checkpoint_off_lock(self: &Arc<Self>) -> bool {
+    /// [`Self::decodes_as_checkpoint`] on a blocking thread. An error (the
+    /// decode panicked) is not an answer: the caller keeps its state.
+    pub async fn decodes_as_checkpoint_off_lock(self: &Arc<Self>) -> Result<bool, String> {
         if self.metadata.is_none() {
-            return false;
+            return Ok(false);
         }
         let held = Arc::clone(self);
         tokio::task::spawn_blocking(move || held.decodes_as_checkpoint())
             .await
-            .unwrap_or(false)
+            .map_err(|error| format!("decoding the checkpoint failed: {error}"))
+    }
+
+    /// Why this payload must not replace a network's held state, if it
+    /// must not: a checkpoint that does not decode in full, or a payload
+    /// that is neither a checkpoint nor a configuration. Either would
+    /// otherwise fall back to a fresh network, resetting a learned brain.
+    fn refusal(&self, decodes: bool) -> Option<String> {
+        if self.metadata.is_some() && !decodes {
+            Some(format!(
+                "the {} byte checkpoint does not decode in full; the network keeps its state",
+                self.len()
+            ))
+        } else if self.metadata.is_none() && self.config.is_none() && !self.is_blank() {
+            Some(format!(
+                "the {} byte payload is neither a checkpoint nor a network configuration; the network keeps its state",
+                self.len()
+            ))
+        } else {
+            None
+        }
+    }
+
+    fn is_blank(&self) -> bool {
+        self.payload.trim().is_empty()
     }
 
     /// Same answer as [`configured_layer_neuron_counts`] on this payload.
@@ -3240,7 +3324,13 @@ impl Drop for HeldNetworkPayload {
         // If no thread can be started the parts are freed here.
         let _ = std::thread::Builder::new()
             .name("nm-free-payload".to_owned())
-            .spawn(move || drop(parts));
+            .spawn(move || {
+                drop(parts);
+                #[cfg(test)]
+                if std::thread::current().name() == Some("nm-free-payload") {
+                    TEST_FREED_OFF_THREAD.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                }
+            });
     }
 }
 
@@ -3283,6 +3373,7 @@ impl NetworkSnapshots {
 
     pub fn remove(&mut self, network_id: &str) {
         self.entries.remove(network_id);
+        self.configs.remove(network_id);
     }
 
     pub fn clear(&mut self) {
@@ -3290,25 +3381,73 @@ impl NetworkSnapshots {
         self.configs.clear();
     }
 
-    /// A network's registered configuration (`NetworkStatus::config_json`,
-    /// small) prepared as its load source, reused while it is unchanged.
-    fn config_source(&mut self, network_id: &str, config_json: &str) -> Arc<HeldNetworkPayload> {
+    /// A network's registered configuration (`NetworkStatus::config_json`)
+    /// prepared as its load source, reused while it is unchanged. A small
+    /// one is prepared here; a large one (a checkpoint registered as the
+    /// configuration) never is, as this runs under the cluster lock: `None`
+    /// until [`Self::insert_config_source`] publishes it, prepared off the
+    /// lock.
+    fn config_source(
+        &mut self,
+        network_id: &str,
+        config_json: &str,
+    ) -> Option<Arc<HeldNetworkPayload>> {
         if let Some(held) = self.configs.get(network_id)
             && held.payload() == config_json
         {
-            return Arc::clone(held);
+            return Some(Arc::clone(held));
         }
-        debug_assert!(
-            config_json.len() <= SMALL_HELD_PAYLOAD_BYTES,
-            "a registered configuration of {} bytes is prepared under the cluster lock",
-            config_json.len()
-        );
+        if config_json.len() > SMALL_HELD_PAYLOAD_BYTES {
+            return None;
+        }
         let held = Arc::new(HeldNetworkPayload::prepare(config_json.to_owned()));
         self.configs
             .insert(network_id.to_owned(), Arc::clone(&held));
-        held
+        Some(held)
+    }
+
+    /// Publishes a registered configuration prepared off the lock.
+    fn insert_config_source(&mut self, network_id: &str, held: Arc<HeldNetworkPayload>) {
+        self.configs.insert(network_id.to_owned(), held);
     }
 }
+
+/// Work on a network's load source that a placement pass leaves to a task
+/// off the cluster lock; the network is placed once it is published.
+#[derive(Debug)]
+pub(crate) enum HeldPreparation {
+    /// Splice the registered configuration into the held checkpoint
+    /// ([`align_held_with_registered`]).
+    Align {
+        network_id: String,
+        held: Arc<HeldNetworkPayload>,
+        registered_json: String,
+    },
+    /// Prepare a large registered configuration (a checkpoint registered as
+    /// the configuration) as the network's load source.
+    ConfigSource {
+        network_id: String,
+        config_json: String,
+    },
+}
+
+impl HeldPreparation {
+    fn network_id(&self) -> &str {
+        match self {
+            Self::Align { network_id, .. } | Self::ConfigSource { network_id, .. } => network_id,
+        }
+    }
+}
+
+/// Test hook: large held payloads freed on the `nm-free-payload` thread.
+#[cfg(test)]
+static TEST_FREED_OFF_THREAD: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+/// Test hook: [`HeldNetworkPayload::prepare`] panics on a payload starting
+/// with this marker.
+#[cfg(test)]
+const TEST_PREPARE_PANIC_MARKER: &str = "\u{0}test-prepare-panics";
 
 /// Neuron positions persisted in a checkpoint (topology nodes and morphology
 /// somas), as the placement planner reads them. Only those members are
@@ -4259,6 +4398,107 @@ pub(crate) fn hierarchical_placement_from_plan_with_layer_assignments(
     placements
 }
 
+/// Key of a registered configuration (`NetworkStatus::config_json`) for
+/// [`HeldNetworkPayload::aligned_with`]; never zero.
+fn registered_config_key(registered_json: &str) -> u64 {
+    raw_payload_hash(registered_json.as_bytes()) | 1
+}
+
+/// Whether two configurations are the same once their deployments are
+/// normalised the way a held checkpoint's is read.
+fn network_configs_equivalent(a: &NetworkConfig, b: &NetworkConfig) -> bool {
+    let canonical = |config: &NetworkConfig| {
+        let mut config = config.clone();
+        config.deployment.normalize();
+        serde_json::to_value(&config).ok()
+    };
+    canonical(a) == canonical(b)
+}
+
+/// The registered configuration a held checkpoint must carry, when it
+/// carries something else: the registered configuration holds the CLI and
+/// spec overrides (deployment, sleep, FPAA, execution settings) that the
+/// checkpoint file does not. `None` when they agree, when the registered
+/// configuration is not a bare configuration, or when their shapes conflict
+/// (placement then loads the configuration instead, as before).
+fn registered_config_to_splice(
+    held: &HeldNetworkPayload,
+    registered_json: &str,
+) -> Option<NetworkConfig> {
+    let metadata = held.snapshot_metadata()?;
+    if registered_json.len() > SMALL_HELD_PAYLOAD_BYTES {
+        return None;
+    }
+    let registered = HeldNetworkPayload::prepare(registered_json.to_owned())
+        .bare_config()
+        .cloned()?;
+    (network_config_shape_compatible(&metadata.net, &registered)
+        && !network_configs_equivalent(&metadata.net, &registered))
+    .then_some(registered)
+}
+
+/// Off the cluster lock: the held checkpoint with the registered
+/// configuration as its `net`, spliced in once ([`splice_snapshot_net`]:
+/// the weights are not re-encoded) and prepared again; `held` itself when it
+/// already carries it. The result remembers the registered configuration it
+/// was checked against, so later placement passes neither compare nor
+/// splice again while the registered configuration is unchanged (the
+/// rebalance used to merge it on every pass under the lock, 11 s a fly).
+pub async fn align_held_with_registered(
+    held: Arc<HeldNetworkPayload>,
+    registered_json: &str,
+) -> Result<Arc<HeldNetworkPayload>, String> {
+    let key = registered_config_key(registered_json);
+    if held.aligned_with(key) {
+        return Ok(held);
+    }
+    let Some(registered) = registered_config_to_splice(&held, registered_json) else {
+        held.mark_aligned(key);
+        return Ok(held);
+    };
+    let source = Arc::clone(&held);
+    let spliced =
+        tokio::task::spawn_blocking(move || splice_snapshot_net(source.payload(), &registered))
+            .await
+            .map_err(|error| format!("splicing the registered configuration failed: {error}"))?
+            .ok_or_else(|| {
+                "the held checkpoint has no configuration member to splice".to_owned()
+            })?;
+    let aligned = HeldNetworkPayload::prepare_off_lock(spliced).await?;
+    aligned.mark_aligned(key);
+    Ok(aligned)
+}
+
+/// Startup registration: the held snapshot given the registered
+/// configuration ([`align_held_with_registered`]), before the cluster lock is
+/// taken. If that fails, the snapshot as it is, said loudly.
+pub async fn align_startup_held(
+    network_id: &str,
+    held: Arc<HeldNetworkPayload>,
+    registered_json: &str,
+) -> Arc<HeldNetworkPayload> {
+    match align_held_with_registered(Arc::clone(&held), registered_json).await {
+        Ok(aligned) => {
+            if !Arc::ptr_eq(&aligned, &held) {
+                nm_log!(
+                    "[startup] Network {}: the registered configuration was spliced into its held snapshot",
+                    network_id
+                );
+            }
+            aligned
+        }
+        Err(error) => {
+            nm_err!(
+                "[alert] Network {}: the registered configuration could not be spliced into its held snapshot ({}); it is loaded without the configuration's overrides",
+                network_id,
+                error
+            );
+            held.mark_aligned(registered_config_key(registered_json));
+            held
+        }
+    }
+}
+
 /// A checkpoint with `net_cfg` as its configuration; every byte outside its
 /// `net` member is kept ([`splice_snapshot_net`]). Blocking for a large
 /// checkpoint: never under the cluster lock.
@@ -4734,8 +4974,42 @@ struct AutonomousTransitionPlan {
     next_deployment: DeploymentConfig,
     /// The held payload (shared, not copied) or the registered configuration.
     fallback_payload: Arc<HeldNetworkPayload>,
+    /// Whether `fallback_payload` is the held entry, and the registered
+    /// configuration, at planning time: the transition is published only if
+    /// neither changed meanwhile (an operator's update is never overwritten,
+    /// a removed network never re-inserted).
+    fallback_is_held: bool,
+    planned_config_json: String,
     reason: String,
     snapshot_source: Option<LiveSnapshotSource>,
+}
+
+/// Whether a network's held payload is still `at_start` (both absent, a
+/// blank entry counting as absent, or the same `Arc`): work planned from it
+/// may then publish over it.
+fn held_entry_unchanged(
+    state: &NodeState,
+    network_id: &str,
+    at_start: Option<&Arc<HeldNetworkPayload>>,
+) -> bool {
+    match (state.network_snapshots.held(network_id), at_start) {
+        (Some(current), Some(started)) => Arc::ptr_eq(current, started),
+        (None, None) => true,
+        _ => false,
+    }
+}
+
+impl AutonomousTransitionPlan {
+    fn still_current(&self, state: &NodeState) -> bool {
+        held_entry_unchanged(
+            state,
+            &self.network_id,
+            self.fallback_is_held.then_some(&self.fallback_payload),
+        ) && state
+            .network_registry
+            .get(&self.network_id)
+            .is_some_and(|status| status.config_json == self.planned_config_json)
+    }
 }
 
 /// A replacement payload prepared and validated off the cluster lock, for an
@@ -5480,18 +5754,18 @@ fn collect_autonomous_transition_plans(
 
         // Shared, not copied, under the lock. A registered configuration is
         // small.
-        let fallback_payload = state
-            .network_snapshots
-            .held(net_id)
-            .cloned()
-            .unwrap_or_else(|| {
-                Arc::new(HeldNetworkPayload::prepare(net_status.config_json.clone()))
-            });
+        let held = state.network_snapshots.held(net_id).cloned();
+        let fallback_is_held = held.is_some();
+        let fallback_payload = held.unwrap_or_else(|| {
+            Arc::new(HeldNetworkPayload::prepare(net_status.config_json.clone()))
+        });
 
         plans.push(AutonomousTransitionPlan {
             network_id: net_id.clone(),
             next_deployment,
             fallback_payload,
+            fallback_is_held,
+            planned_config_json: net_status.config_json.clone(),
             reason,
             snapshot_source: live_snapshot_source_for(state, net_id, &net_status.distribution),
         });
@@ -10222,6 +10496,11 @@ pub struct NodeState {
     /// Workers whose heartbeats say they cannot fetch load payloads by
     /// reference (before 0.1.40): never sent a placement-only load.
     inline_only_nodes: HashSet<String>,
+    /// Held payloads a placement pass found to need work too heavy for the
+    /// cluster lock (`DistributedNode::prepare_held_off_lock`), and the
+    /// networks such work is running for.
+    held_preparations_due: Vec<HeldPreparation>,
+    held_preparations_in_flight: HashSet<String>,
     /// Networks whose sticky owners are fewer than the eligible nodes could
     /// be: (owners, eligible) last alerted.
     spread_alerts: BTreeMap<String, (Vec<String>, Vec<String>)>,
@@ -11199,6 +11478,8 @@ impl DistributedNode {
                 layer_pin_range_alerts: BTreeSet::new(),
                 unplaceable_alerts: BTreeSet::new(),
                 inline_only_nodes: HashSet::new(),
+                held_preparations_due: Vec::new(),
+                held_preparations_in_flight: HashSet::new(),
                 spread_alerts: BTreeMap::new(),
                 recently_evicted: HashMap::new(),
                 peer_last_seen: HashMap::new(),
@@ -16524,14 +16805,19 @@ impl DistributedNode {
     /// is told to resume.
     pub async fn migrate_network(&self, network: String, from: String, to: String) {
         let started = std::time::Instant::now();
-        let source = {
+        // The handoff state is published only over the payload it was
+        // started from (see `publish` below).
+        let (source, held_at_start) = {
             let state = self.state.read().await;
-            connect_addr_for_node(&state, &from).map(|peer_addr| LiveSnapshotSource {
-                network_id: network.clone(),
-                primary_node_id: Some(from.clone()),
-                peer_addr: Some(peer_addr),
-                local: false,
-            })
+            (
+                connect_addr_for_node(&state, &from).map(|peer_addr| LiveSnapshotSource {
+                    network_id: network.clone(),
+                    primary_node_id: Some(from.clone()),
+                    peer_addr: Some(peer_addr),
+                    local: false,
+                }),
+                state.network_snapshots.held(&network).cloned(),
+            )
         };
         let snapshot = match source {
             Some(source) => self.fetch_live_network_snapshot_with(&source, true).await,
@@ -16561,6 +16847,39 @@ impl DistributedNode {
         let held = HeldNetworkPayload::prepare_off_lock(snapshot).await;
         {
             let mut state = self.state.write().await;
+            // An operator's update that landed during the export, or a
+            // removal, wins: the handoff is abandoned and the source resumes.
+            let unchanged = state.network_registry.contains_key(&network)
+                && held_entry_unchanged(&state, &network, held_at_start.as_ref());
+            let refusal = match &held {
+                Ok(_) if !unchanged => {
+                    Some("the network's payload changed during the handoff".to_owned())
+                }
+                Ok(_) => None,
+                Err(error) => Some(error.clone()),
+            };
+            if let Some(reason) = refusal {
+                state.capacity.policy.migrating.remove(&network);
+                state.capacity.policy.record(
+                    "error",
+                    &network,
+                    &from,
+                    &format!(
+                        "migration handoff abandoned ({reason}); resuming the network on its node"
+                    ),
+                );
+                enqueue_pending_command(
+                    &mut state.pending_commands,
+                    from.clone(),
+                    NetworkCommand {
+                        r#type: proto::network_command::CommandType::Start as i32,
+                        network_id: network.clone(),
+                        ..Default::default()
+                    },
+                );
+                return;
+            }
+            let held = held.expect("refused above");
             state.network_snapshots.insert_held(network.clone(), held);
             // The orchestrator now holds the full state and can place it.
             state.preload_only_networks.remove(&network);
@@ -16706,12 +17025,16 @@ impl DistributedNode {
                 let config = Arc::clone(&config);
                 let provider = Arc::clone(&provider);
                 async move {
-                    let state = node.state.read().await;
-                    let (nodes, networks) = Self::capacity_views(&state);
-                    let mut body = state
-                        .capacity
-                        .policy
-                        .prometheus(&config, &provider, &nodes, &networks);
+                    let mut body = {
+                        let state = node.state.read().await;
+                        let (nodes, networks) = Self::capacity_views(&state);
+                        state
+                            .capacity
+                            .policy
+                            .prometheus(&config, &provider, &nodes, &networks)
+                    };
+                    // The lock-site table is walked and sorted after the
+                    // cluster guard is released.
                     body.push_str(&crate::cluster_lock::prometheus_text());
                     (
                         [(
@@ -16770,6 +17093,128 @@ impl DistributedNode {
     }
 
     async fn rebalance_networks_locked(&self) {
+        self.place_networks_locked().await;
+        self.spawn_due_held_preparations().await;
+    }
+
+    /// Starts, off the cluster lock, the load-source work the last placement
+    /// pass left due, one task per network at a time.
+    async fn spawn_due_held_preparations(&self) {
+        let due = {
+            let mut state = self.state.write().await;
+            let due = std::mem::take(&mut state.held_preparations_due);
+            due.into_iter()
+                .filter(|work| {
+                    state
+                        .held_preparations_in_flight
+                        .insert(work.network_id().to_owned())
+                })
+                .collect::<Vec<_>>()
+        };
+        for work in due {
+            let node = self.clone();
+            tokio::spawn(async move { node.prepare_held_off_lock(work).await });
+        }
+    }
+
+    /// Runs one [`HeldPreparation`] and publishes its result if the network's
+    /// held payload and registered configuration are still the ones it was
+    /// started from; then places again.
+    async fn prepare_held_off_lock(&self, work: HeldPreparation) {
+        let network_id = work.network_id().to_owned();
+        let published = match work {
+            HeldPreparation::Align {
+                network_id,
+                held,
+                registered_json,
+            } => {
+                let aligned = align_held_with_registered(Arc::clone(&held), &registered_json).await;
+                let mut state = self.state.write().await;
+                let unchanged = state
+                    .network_snapshots
+                    .shared(&network_id)
+                    .is_some_and(|current| Arc::ptr_eq(&current, &held))
+                    && state
+                        .network_registry
+                        .get(&network_id)
+                        .is_some_and(|status| status.config_json == registered_json);
+                match aligned {
+                    Ok(aligned) if unchanged => {
+                        let spliced = !Arc::ptr_eq(&aligned, &held);
+                        if spliced {
+                            nm_log!(
+                                "[info] Network {}: the registered configuration was spliced into its {} MB held checkpoint",
+                                network_id,
+                                aligned.len() / (1024 * 1024)
+                            );
+                            state.network_snapshots.insert_held(network_id, aligned);
+                        }
+                        true
+                    }
+                    Ok(_) => false,
+                    Err(error) => {
+                        // Placed with the checkpoint as it is rather than
+                        // never: the overrides are missing, said loudly.
+                        nm_err!(
+                            "[alert] Network {}: the registered configuration could not be spliced into its held checkpoint ({}); it is loaded without the configuration's overrides",
+                            network_id,
+                            error
+                        );
+                        held.mark_aligned(registered_config_key(&registered_json));
+                        unchanged
+                    }
+                }
+            }
+            HeldPreparation::ConfigSource {
+                network_id,
+                config_json,
+            } => {
+                let prepared = HeldNetworkPayload::prepare_off_lock(config_json.clone()).await;
+                let mut state = self.state.write().await;
+                let unchanged = state
+                    .network_registry
+                    .get(&network_id)
+                    .is_some_and(|status| status.config_json == config_json);
+                match prepared {
+                    Ok(prepared) if unchanged => {
+                        state
+                            .network_snapshots
+                            .insert_config_source(&network_id, prepared);
+                        true
+                    }
+                    Ok(_) => false,
+                    Err(error) => {
+                        nm_err!(
+                            "[alert] Network {}: its registered configuration could not be prepared ({}); not placed",
+                            network_id,
+                            error
+                        );
+                        false
+                    }
+                }
+            }
+        };
+        self.state
+            .write()
+            .await
+            .held_preparations_in_flight
+            .remove(&network_id);
+        if published {
+            self.rebalance_after_preparation().await;
+        }
+    }
+
+    /// A placement pass after published preparation work. Boxed: placement
+    /// starts that work, so the two futures would otherwise contain each
+    /// other.
+    fn rebalance_after_preparation(
+        &self,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> {
+        let node = self.clone();
+        Box::pin(async move { node.rebalance_networks().await })
+    }
+
+    async fn place_networks_locked(&self) {
         let transition_now = std::time::Instant::now();
         let hold_active = {
             let state = self.state.read().await;
@@ -16839,6 +17284,21 @@ impl DistributedNode {
             let Some(resolved) = autonomous_transition_payloads.get(&plan.network_id) else {
                 continue;
             };
+            if !plan.still_current(&state) {
+                nm_log!(
+                    "[info] Autonomous deployment transition for network {} dropped: its payload or configuration changed since it was planned",
+                    plan.network_id
+                );
+                continue;
+            }
+            if let Some(reason) = resolved.held.refusal(resolved.decodes) {
+                nm_err!(
+                    "[alert] Autonomous deployment transition for network {} refused: {}",
+                    plan.network_id,
+                    reason
+                );
+                continue;
+            }
             let transition_record = DeploymentTransitionRecord {
                 observed_at: transition_now,
                 ts_ms: unix_timestamp_ms_now(),
@@ -17014,6 +17474,7 @@ impl DistributedNode {
             pending_commands,
             network_expected_load_fingerprints,
             owner_backups,
+            held_preparations_due,
         ) = {
             let state = &mut *state;
             (
@@ -17022,6 +17483,7 @@ impl DistributedNode {
                 &mut state.pending_commands,
                 &mut state.network_expected_load_fingerprints,
                 &mut state.owner_backups,
+                &mut state.held_preparations_due,
             )
         };
         // J: an applied forced restore whose catalog write failed is
@@ -17053,6 +17515,38 @@ impl DistributedNode {
                 }
                 continue;
             }
+            // The held checkpoint must carry the registered configuration:
+            // it holds the CLI and spec overrides (deployment, sleep, FPAA,
+            // execution settings) the checkpoint file does not. Deciding is
+            // a small parse, once per registered configuration; a small
+            // checkpoint is spliced here, a large one off the lock, and the
+            // network is placed once that is published.
+            if let Some(held) = network_snapshots.held(net_id).cloned() {
+                let key = registered_config_key(&net_status.config_json);
+                if !held.aligned_with(key) {
+                    match registered_config_to_splice(&held, &net_status.config_json) {
+                        None => held.mark_aligned(key),
+                        Some(registered) if held.len() <= SMALL_HELD_PAYLOAD_BYTES => {
+                            match splice_snapshot_net(held.payload(), &registered) {
+                                Some(spliced) => {
+                                    let aligned = Arc::new(HeldNetworkPayload::prepare(spliced));
+                                    aligned.mark_aligned(key);
+                                    network_snapshots.insert_held(net_id.clone(), aligned);
+                                }
+                                None => held.mark_aligned(key),
+                            }
+                        }
+                        Some(_) => {
+                            held_preparations_due.push(HeldPreparation::Align {
+                                network_id: net_id.clone(),
+                                held,
+                                registered_json: net_status.config_json.clone(),
+                            });
+                            continue;
+                        }
+                    }
+                }
+            }
             // Rebuild this table from the same load commands as placement.
             // Until each worker reports the resulting fingerprint, sensory
             // ingress remains unavailable for its desired assignment.
@@ -17069,8 +17563,7 @@ impl DistributedNode {
                 // once while unchanged. A large config_json value is itself a
                 // checkpoint and was already projected into
                 // snapshot_metadata_by_network above.
-                let requested = (net_status.config_json.len() <= SMALL_HELD_PAYLOAD_BYTES)
-                    .then(|| network_snapshots.config_source(net_id, &net_status.config_json));
+                let requested = network_snapshots.config_source(net_id, &net_status.config_json);
                 if let Some(requested_cfg) =
                     requested.as_deref().and_then(|held| held.bare_config())
                     && let Some(snap) = snapshot_metadata_by_network.get(net_id)
@@ -17110,9 +17603,16 @@ impl DistributedNode {
             } else if !net_status.config_json.is_empty()
                 && snapshot_metadata_by_network.contains_key(net_id)
             {
-                // A registered configuration that is itself a (small)
-                // checkpoint: hold it, prepared.
-                let held = network_snapshots.config_source(net_id, &net_status.config_json);
+                // A registered configuration that is itself a checkpoint:
+                // hold it, prepared (off the lock when it is large).
+                let Some(held) = network_snapshots.config_source(net_id, &net_status.config_json)
+                else {
+                    held_preparations_due.push(HeldPreparation::ConfigSource {
+                        network_id: net_id.clone(),
+                        config_json: net_status.config_json.clone(),
+                    });
+                    continue;
+                };
                 if let Some(snap) = held.snapshot_metadata() {
                     snapshot_layers = Some(configured_execution_layer_count(&snap.net));
                     configured_counts = Some(configured_layer_neuron_counts_from_metadata(&snap));
@@ -17143,9 +17643,15 @@ impl DistributedNode {
                 .get(net_id)
                 .filter(|target| node_capacity_map.contains_key(*target));
             let shard_across_nodes = should_shard_across_nodes(&deployment) && moved_to.is_none();
-            let config_source = config_payload.unwrap_or_else(|| {
-                network_snapshots.config_source(net_id, &net_status.config_json)
-            });
+            let Some(config_source) = config_payload
+                .or_else(|| network_snapshots.config_source(net_id, &net_status.config_json))
+            else {
+                held_preparations_due.push(HeldPreparation::ConfigSource {
+                    network_id: net_id.clone(),
+                    config_json: net_status.config_json.clone(),
+                });
+                continue;
+            };
             // D7: a network the orchestrator holds no payload of and has no
             // owner backup for (one only workers run: NM_BRAINS without a
             // spec) is placed on the nodes that report running it, which
@@ -17332,6 +17838,18 @@ impl DistributedNode {
                     continue;
                 }
             }
+            // A payload above the inline limit reaches a worker only by
+            // reference: a worker that cannot fetch (before 0.1.40) is no
+            // target for it while another node can take it.
+            let by_reference_only =
+                config_source.len() > crate::load_payload::LOAD_PAYLOAD_INLINE_MAX_BYTES;
+            if by_reference_only
+                && target_node_capacities
+                    .iter()
+                    .any(|(node_id, _)| !inline_only_nodes.contains(node_id))
+            {
+                target_node_capacities.retain(|(node_id, _)| !inline_only_nodes.contains(node_id));
+            }
             let existing_affinity_nodes: HashSet<String> = network_affinity
                 .get(net_id)
                 .into_iter()
@@ -17389,6 +17907,9 @@ impl DistributedNode {
                         .as_ref()
                         .is_some_and(|running| !running.contains(node_id))
                     {
+                        continue;
+                    }
+                    if by_reference_only && inline_only_nodes.contains(node_id) {
                         continue;
                     }
                     if target_node_capacities
@@ -20616,11 +21137,26 @@ impl DistributedNeuromorphic for DistributedNode {
     ) -> Result<Response<NetworkUpdateResponse>, Status> {
         let mut req = request.into_inner();
         let network_id = req.network_id.clone();
+        // Authority and existence first: nothing is parsed for a request
+        // that is refused anyway (both are checked again under the lock).
+        {
+            let state = self.state.read().await;
+            if !state.is_orchestrator {
+                return Err(Status::permission_denied(
+                    "management mutations are orchestrator-only",
+                ));
+            }
+            if !state.network_registry.contains_key(&network_id) {
+                return Err(Status::not_found("Network not found"));
+            }
+        }
         // The payload is taken out of the request and prepared and validated
         // before the cluster lock is taken: under it only cached projections
         // are read and the prepared payload is published (see
         // `HeldNetworkPayload`). Even freeing the request's copy of a 330 MB
-        // checkpoint under the lock took 17 ms.
+        // checkpoint under the lock took 17 ms. A payload that cannot be
+        // prepared or decoded is refused and the network keeps its state:
+        // it never falls back to a fresh network.
         let config_update_payload = match req.update.as_mut() {
             Some(proto::network_update_request::Update::Config(config_update))
                 if !config_update.config_json.is_empty() =>
@@ -20628,15 +21164,30 @@ impl DistributedNeuromorphic for DistributedNode {
                 let bytes = std::mem::take(&mut config_update.config_json);
                 let payload = String::from_utf8(bytes)
                     .unwrap_or_else(|error| String::from_utf8_lossy(error.as_bytes()).into_owned());
-                let requested = HeldNetworkPayload::prepare_off_lock(payload).await;
+                let requested = HeldNetworkPayload::prepare_off_lock(payload)
+                    .await
+                    .map_err(Status::internal)?;
                 let held = match self
                     .maybe_refresh_manual_transition_payload(&network_id, &requested)
                     .await
                 {
-                    Some(refreshed) => HeldNetworkPayload::prepare_off_lock(refreshed).await,
+                    Some(refreshed) => HeldNetworkPayload::prepare_off_lock(refreshed)
+                        .await
+                        .map_err(Status::internal)?,
                     None => requested,
                 };
-                let decodes = held.decodes_as_checkpoint_off_lock().await;
+                let decodes = held
+                    .decodes_as_checkpoint_off_lock()
+                    .await
+                    .map_err(Status::internal)?;
+                if let Some(reason) = held.refusal(decodes) {
+                    nm_err!(
+                        "[alert] Update of network {} refused: {}",
+                        network_id,
+                        reason
+                    );
+                    return Err(Status::invalid_argument(reason));
+                }
                 Some(ValidatedHeldPayload { held, decodes })
             }
             _ => None,
@@ -22534,29 +23085,11 @@ mod tests {
         assert!(splice_snapshot_net("not json", &net).is_none());
     }
 
-    /// The registered configuration's deployment differs from the held
-    /// checkpoint's at startup (autodetection, the orchestrator's sharded
-    /// mode). Placement once merged the two by re-encoding the checkpoint,
-    /// under the cluster lock; now every node is sent the checkpoint as the
-    /// orchestrator holds it.
-    #[tokio::test]
-    async fn placement_loads_the_held_checkpoint_byte_for_byte() {
-        use sha2::{Digest, Sha256};
-
+    /// Nodes and a network registered with `registered` as its
+    /// configuration and `payload` held.
+    async fn orchestrator_holding(payload: &str, registered: &str) -> DistributedNode {
         let node = DistributedNode::new("orch".to_string(), true);
-        let (mut cfg, snapshot_json) = grown_test_snapshot();
-        let digest = Sha256::digest(snapshot_json.as_bytes());
-        let held_cfg = network_config_from_payload(&snapshot_json).expect("held config");
-        cfg.deployment = held_cfg.deployment.clone();
-        cfg.deployment.autodetect_infrastructure = !cfg.deployment.autodetect_infrastructure;
-        cfg.deployment
-            .add_mode(crate::deployment::ExecutionMode::Sharded);
-        let registered = serde_json::to_string(&cfg).expect("registered config");
-        assert_ne!(
-            network_deployment_from_payload(&registered),
-            network_deployment_from_payload(&snapshot_json)
-        );
-        assert!(network_config_shape_compatible(&held_cfg, &cfg));
+        let cfg = network_config_from_payload(payload).expect("held config");
         {
             let mut state = node.state.write().await;
             for node_id in ["node-a", "node-b", "node-c"] {
@@ -22575,42 +23108,523 @@ mod tests {
                 NetworkStatus {
                     network_id: "fly".to_string(),
                     num_layers: configured_execution_layer_count(&cfg),
-                    config_json: registered.clone(),
+                    config_json: registered.to_owned(),
                     ..Default::default()
                 },
             );
             state
                 .network_snapshots
-                .insert("fly".to_string(), snapshot_json.clone());
+                .insert("fly".to_string(), payload.to_owned());
         }
+        node
+    }
 
-        for pass in 0..2 {
+    /// The payloads of the loads queued for network `fly`, as delivered.
+    async fn delivered_fly_loads(node: &DistributedNode) -> Vec<Vec<u8>> {
+        let state = node.state.read().await;
+        state
+            .pending_commands
+            .values()
+            .flatten()
+            .filter(|command| {
+                command.network_id == "fly"
+                    && command.r#type == proto::network_command::CommandType::LoadNetwork as i32
+            })
+            .map(|command| {
+                command
+                    .held_payload()
+                    .map(|held| held.payload().as_bytes().to_vec())
+                    .unwrap_or_else(|| {
+                        pending_load_delivery(command, true)
+                            .expect("delivered")
+                            .config_json
+                    })
+            })
+            .collect()
+    }
+
+    /// A registered configuration with CLI overrides the checkpoint file
+    /// does not carry (sleep, a sharded deployment, autodetection flipped).
+    fn registered_with_overrides(payload: &str) -> (NetworkConfig, String) {
+        let mut cfg = network_config_from_payload(payload).expect("held config");
+        cfg.sleep_enabled = !cfg.sleep_enabled;
+        cfg.deployment.autodetect_infrastructure = !cfg.deployment.autodetect_infrastructure;
+        cfg.deployment
+            .add_mode(crate::deployment::ExecutionMode::Sharded);
+        let registered = serde_json::to_string(&cfg).expect("registered config");
+        (cfg, registered)
+    }
+
+    /// Review of #149, item 1. The registered configuration carries CLI
+    /// overrides (here sleep, a sharded deployment and the autodetection
+    /// flag) that the checkpoint file does not: they reach what workers load,
+    /// spliced into the held checkpoint once (its weights keep their bytes),
+    /// and the payload is then stable across passes. A registered
+    /// configuration equal to the checkpoint's own is no splice at all.
+    #[tokio::test]
+    async fn placement_loads_the_held_checkpoint_byte_for_byte() {
+        use sha2::{Digest, Sha256};
+
+        let (_, snapshot_json) = grown_test_snapshot();
+        let (cfg, registered) = registered_with_overrides(&snapshot_json);
+        let held_cfg = network_config_from_payload(&snapshot_json).expect("held config");
+        assert!(network_config_shape_compatible(&held_cfg, &cfg));
+        let node = orchestrator_holding(&snapshot_json, &registered).await;
+
+        let mut digests = Vec::new();
+        for pass in 0..3 {
             node.rebalance_networks().await;
-            let state = node.state.read().await;
-            let held = state.network_snapshots.held("fly").expect("still held");
-            assert_eq!(
-                Sha256::digest(held.payload().as_bytes()),
-                digest,
-                "pass {pass}"
-            );
-            let loads = state
-                .pending_commands
-                .values()
-                .flatten()
-                .filter(|command| {
-                    command.network_id == "fly"
-                        && command.r#type == proto::network_command::CommandType::LoadNetwork as i32
-                })
-                .collect::<Vec<_>>();
+            let held_digest = {
+                let state = node.state.read().await;
+                let held = state.network_snapshots.held("fly").expect("still held");
+                Sha256::digest(held.payload().as_bytes())
+            };
+            let loads = delivered_fly_loads(&node).await;
             assert!(!loads.is_empty(), "pass {pass}: loads queued");
-            for command in loads {
-                let delivered = pending_load_delivery(command, true).expect("delivered");
+            for payload in loads {
+                // (a) the overrides are in what workers load
+                let loaded = network_config_from_payload(std::str::from_utf8(&payload).unwrap())
+                    .expect("loaded config");
+                assert_eq!(loaded.sleep_enabled, cfg.sleep_enabled, "pass {pass}");
+                let mut expected = cfg.deployment.clone();
+                expected.normalize();
+                let mut deployment = loaded.deployment.clone();
+                deployment.normalize();
+                assert_eq!(deployment, expected, "pass {pass}");
+                assert_eq!(Sha256::digest(&payload), held_digest, "pass {pass}");
+                let before = crate::runner::decode_snapshot_with_profile_backfill(&snapshot_json)
+                    .expect("before");
+                let after = crate::runner::decode_snapshot_with_profile_backfill(
+                    std::str::from_utf8(&payload).unwrap(),
+                )
+                .expect("after");
+                assert_eq!(after.w_in.data, before.w_in.data);
                 assert_eq!(
-                    Sha256::digest(&delivered.config_json),
-                    digest,
-                    "pass {pass}: the node loads the held bytes"
+                    after.w_hh_rec.iter().map(|m| &m.data).collect::<Vec<_>>(),
+                    before.w_hh_rec.iter().map(|m| &m.data).collect::<Vec<_>>()
                 );
             }
+            digests.push(held_digest);
+        }
+        // (b) spliced once: the payload does not change after the first pass
+        assert_eq!(digests[1], digests[0]);
+        assert_eq!(digests[2], digests[1]);
+        assert_ne!(digests[0], Sha256::digest(snapshot_json.as_bytes()));
+
+        // (c) a registered configuration equal to the checkpoint's own is
+        // no splice: the held payload is the very one published
+        let own = HeldNetworkPayload::prepare(snapshot_json.clone())
+            .status_config_json()
+            .to_owned();
+        let node = orchestrator_holding(&snapshot_json, &own).await;
+        let published = node
+            .state
+            .read()
+            .await
+            .network_snapshots
+            .shared("fly")
+            .expect("held");
+        for _ in 0..2 {
+            node.rebalance_networks().await;
+            let state = node.state.read().await;
+            let held = state.network_snapshots.shared("fly").expect("held");
+            assert!(Arc::ptr_eq(&held, &published));
+            assert_eq!(
+                Sha256::digest(held.payload().as_bytes()),
+                Sha256::digest(snapshot_json.as_bytes())
+            );
+        }
+        for payload in delivered_fly_loads(&node).await {
+            assert_eq!(payload, snapshot_json.as_bytes());
+        }
+    }
+
+    /// A checkpoint above the size prepared under the lock is spliced off
+    /// it; the network is placed once that is published, so no worker loads
+    /// it twice.
+    #[tokio::test]
+    async fn a_large_held_checkpoint_is_given_the_registered_configuration_off_the_lock() {
+        let (_, grown) = grown_test_snapshot();
+        let payload = format!("{grown}{}", " ".repeat(SMALL_HELD_PAYLOAD_BYTES));
+        let (cfg, registered) = registered_with_overrides(&payload);
+        let node = orchestrator_holding(&payload, &registered).await;
+        node.rebalance_networks().await;
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        let loads = loop {
+            let loads = delivered_fly_loads(&node).await;
+            if !loads.is_empty() {
+                break loads;
+            }
+            assert!(std::time::Instant::now() < deadline, "placed once aligned");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+        for loaded in loads {
+            let loaded = std::str::from_utf8(&loaded).unwrap();
+            let net = network_config_from_payload(loaded).expect("loaded config");
+            assert_eq!(net.sleep_enabled, cfg.sleep_enabled);
+            assert!(loaded.len() > SMALL_HELD_PAYLOAD_BYTES);
+        }
+        let state = node.state.read().await;
+        assert!(state.held_preparations_in_flight.is_empty());
+        let held = state.network_snapshots.held("fly").expect("held");
+        assert!(held.aligned_with(registered_config_key(&registered)));
+    }
+
+    /// Startup registration gives the held snapshot the registered
+    /// configuration before the lock is taken; an unchanged one is kept.
+    #[tokio::test]
+    async fn startup_registration_aligns_the_held_snapshot() {
+        let (_, grown) = grown_test_snapshot();
+        let (cfg, registered) = registered_with_overrides(&grown);
+        let held = HeldNetworkPayload::prepare_off_lock(grown.clone())
+            .await
+            .expect("prepared");
+        let aligned = align_startup_held("fly", Arc::clone(&held), &registered).await;
+        assert!(!Arc::ptr_eq(&aligned, &held));
+        assert_eq!(
+            aligned.network_config().map(|net| net.sleep_enabled),
+            Some(cfg.sleep_enabled)
+        );
+        assert!(aligned.aligned_with(registered_config_key(&registered)));
+        let again = align_startup_held("fly", Arc::clone(&aligned), &registered).await;
+        assert!(Arc::ptr_eq(&again, &aligned));
+        let own = held.status_config_json().to_owned();
+        let unchanged = align_startup_held("fly", Arc::clone(&held), &own).await;
+        assert!(Arc::ptr_eq(&unchanged, &held));
+    }
+
+    /// Review of #149, item 2: an autonomous transition or a migration
+    /// publishes only over the payload it was planned from.
+    #[tokio::test]
+    async fn work_planned_from_a_held_payload_publishes_only_over_it() {
+        let (_, grown) = grown_test_snapshot();
+        let node = DistributedNode::new("orch".to_owned(), true);
+        let mut guard = node.state.write().await;
+        let state = &mut *guard;
+        state.network_registry.insert(
+            "fly".to_owned(),
+            NetworkStatus {
+                network_id: "fly".to_owned(),
+                config_json: "{}".to_owned(),
+                ..Default::default()
+            },
+        );
+        state
+            .network_snapshots
+            .insert("fly".to_owned(), grown.clone());
+        let planned = state.network_snapshots.held("fly").cloned().expect("held");
+        let plan = AutonomousTransitionPlan {
+            network_id: "fly".to_owned(),
+            next_deployment: DeploymentConfig::default(),
+            fallback_payload: Arc::clone(&planned),
+            fallback_is_held: true,
+            planned_config_json: "{}".to_owned(),
+            reason: String::new(),
+            snapshot_source: None,
+        };
+        assert!(plan.still_current(state));
+        assert!(held_entry_unchanged(state, "fly", Some(&planned)));
+        // An operator's update landed meanwhile.
+        state
+            .network_snapshots
+            .insert("fly".to_owned(), grown.clone());
+        assert!(!plan.still_current(state));
+        assert!(!held_entry_unchanged(state, "fly", Some(&planned)));
+        // The network was removed: never re-inserted.
+        state.network_snapshots.remove("fly");
+        state.network_registry.remove("fly");
+        assert!(!plan.still_current(state));
+        assert!(!held_entry_unchanged(state, "fly", Some(&planned)));
+        // Planned from the registered configuration: valid while that and
+        // the absence of a held payload last.
+        state.network_registry.insert(
+            "fly".to_owned(),
+            NetworkStatus {
+                network_id: "fly".to_owned(),
+                config_json: "{}".to_owned(),
+                ..Default::default()
+            },
+        );
+        let from_config = AutonomousTransitionPlan {
+            fallback_is_held: false,
+            fallback_payload: Arc::new(HeldNetworkPayload::prepare("{}".to_owned())),
+            ..plan
+        };
+        assert!(from_config.still_current(state));
+        assert!(held_entry_unchanged(state, "fly", None));
+        state.network_registry.get_mut("fly").unwrap().config_json = "{ }".to_owned();
+        assert!(!from_config.still_current(state));
+    }
+
+    /// Review of #149, item 3: a preparation that fails is an error, never
+    /// an empty payload, and an update carrying it leaves the network as it
+    /// was. Items 6: authority and existence are checked before anything is
+    /// prepared.
+    #[tokio::test]
+    async fn a_failed_preparation_leaves_the_network_as_it_was() {
+        use proto::distributed_neuromorphic_server::DistributedNeuromorphic;
+
+        let panicking = format!(
+            "{TEST_PREPARE_PANIC_MARKER}{}",
+            " ".repeat(SMALL_HELD_PAYLOAD_BYTES)
+        );
+        assert!(
+            HeldNetworkPayload::prepare_off_lock(panicking.clone())
+                .await
+                .is_err()
+        );
+
+        let (_, grown) = grown_test_snapshot();
+        let registered = HeldNetworkPayload::prepare(grown.clone())
+            .status_config_json()
+            .to_owned();
+        let node = orchestrator_holding(&grown, &registered).await;
+        let before = node
+            .state
+            .read()
+            .await
+            .network_snapshots
+            .shared("fly")
+            .expect("held");
+        let update = |network_id: &str, payload: &str| {
+            Request::new(NetworkUpdateRequest {
+                network_id: network_id.to_owned(),
+                update: Some(proto::network_update_request::Update::Config(
+                    proto::ConfigUpdate {
+                        config_json: payload.as_bytes().to_vec(),
+                        ..Default::default()
+                    },
+                )),
+            })
+        };
+        let refused = node
+            .update_network(update("fly", &panicking))
+            .await
+            .expect_err("refused");
+        assert_eq!(refused.code(), tonic::Code::Internal);
+        // Unknown network or a worker: refused before anything is prepared.
+        let refused = node
+            .update_network(update("nope", &panicking))
+            .await
+            .expect_err("refused");
+        assert_eq!(refused.code(), tonic::Code::NotFound);
+        let worker = DistributedNode::new("worker".to_string(), false);
+        let refused = worker
+            .update_network(update("fly", &panicking))
+            .await
+            .expect_err("refused");
+        assert_eq!(refused.code(), tonic::Code::PermissionDenied);
+
+        let state = node.state.read().await;
+        let held = state.network_snapshots.shared("fly").expect("still held");
+        assert!(Arc::ptr_eq(&held, &before));
+        assert_eq!(state.network_registry["fly"].config_json, registered);
+        assert!(state.pending_commands.values().all(Vec::is_empty));
+    }
+
+    /// Review of #149, item 4: a checkpoint whose configuration decodes but
+    /// whose weights do not is refused; the network keeps its state rather
+    /// than fall back to a fresh one.
+    #[tokio::test]
+    async fn a_partly_broken_checkpoint_is_refused() {
+        use proto::distributed_neuromorphic_server::DistributedNeuromorphic;
+
+        let (_, grown) = grown_test_snapshot();
+        let mut value: serde_json::Value = serde_json::from_str(&grown).expect("snapshot");
+        value["w_in"]["data"][0] = serde_json::json!("not a weight");
+        let broken = serde_json::to_string(&value).expect("broken");
+        let held = HeldNetworkPayload::prepare(broken.clone());
+        assert!(held.snapshot_metadata().is_some());
+        assert!(!held.decodes_as_checkpoint());
+        assert!(held.refusal(false).is_some());
+        assert!(
+            HeldNetworkPayload::prepare("not json".to_owned())
+                .refusal(false)
+                .is_some()
+        );
+        assert!(
+            HeldNetworkPayload::prepare(grown.clone())
+                .refusal(true)
+                .is_none()
+        );
+
+        let registered = HeldNetworkPayload::prepare(grown.clone())
+            .status_config_json()
+            .to_owned();
+        let node = orchestrator_holding(&grown, &registered).await;
+        let before = node
+            .state
+            .read()
+            .await
+            .network_snapshots
+            .shared("fly")
+            .expect("held");
+        for payload in [broken.as_str(), "not json"] {
+            let refused = node
+                .update_network(Request::new(NetworkUpdateRequest {
+                    network_id: "fly".to_owned(),
+                    update: Some(proto::network_update_request::Update::Config(
+                        proto::ConfigUpdate {
+                            config_json: payload.as_bytes().to_vec(),
+                            ..Default::default()
+                        },
+                    )),
+                }))
+                .await
+                .expect_err("refused");
+            assert_eq!(refused.code(), tonic::Code::InvalidArgument);
+        }
+        let state = node.state.read().await;
+        assert!(Arc::ptr_eq(
+            &state.network_snapshots.shared("fly").expect("held"),
+            &before
+        ));
+        assert_eq!(state.network_registry["fly"].config_json, registered);
+    }
+
+    /// Review of #149, item 5: a held payload above the inline limit is not
+    /// placed on a worker that cannot fetch by reference while another can
+    /// take it.
+    #[tokio::test]
+    async fn a_large_held_payload_is_not_placed_on_an_inline_only_worker() {
+        let (_, grown) = grown_test_snapshot();
+        let payload = format!("{grown}{}", " ".repeat(SMALL_HELD_PAYLOAD_BYTES));
+        let registered = HeldNetworkPayload::prepare(payload.clone())
+            .status_config_json()
+            .to_owned();
+        let node = orchestrator_holding(&payload, &registered).await;
+        node.state
+            .write()
+            .await
+            .inline_only_nodes
+            .extend(["node-a".to_owned(), "node-b".to_owned()]);
+        node.rebalance_networks().await;
+        let state = node.state.read().await;
+        let distribution = &state.network_registry["fly"].distribution;
+        assert!(!distribution.is_empty());
+        assert!(
+            distribution.keys().all(|node_id| node_id == "node-c"),
+            "{:?}",
+            distribution.keys().collect::<Vec<_>>()
+        );
+    }
+
+    /// Review of #149, item 7: a large registered configuration is never
+    /// prepared under the lock, and a removed network leaves no cached
+    /// configuration behind.
+    #[test]
+    fn a_large_registered_configuration_is_prepared_off_the_lock() {
+        let mut snapshots = NetworkSnapshots::default();
+        let small = serde_json::to_string(&NetworkConfig::default()).expect("config");
+        assert!(snapshots.config_source("a", &small).is_some());
+        let large = format!("{small}{}", " ".repeat(SMALL_HELD_PAYLOAD_BYTES));
+        assert!(snapshots.config_source("b", &large).is_none());
+        snapshots.insert_config_source("b", Arc::new(HeldNetworkPayload::prepare(large.clone())));
+        assert!(snapshots.config_source("b", &large).is_some());
+        snapshots.remove("a");
+        snapshots.remove("b");
+        assert!(snapshots.configs.is_empty());
+    }
+
+    /// FetchLoadPayload streams a held payload above the inline limit in
+    /// frames from the shared payload.
+    #[tokio::test]
+    async fn a_large_held_payload_streams_to_its_worker() {
+        use crate::load_payload::{LOAD_PAYLOAD_IDLE_TIMEOUT, assemble};
+        use proto::distributed_neuromorphic_server::DistributedNeuromorphic;
+
+        let (_, grown) = grown_test_snapshot();
+        let payload = format!("{grown}{}", " ".repeat(3 * SMALL_HELD_PAYLOAD_BYTES));
+        let held = Arc::new(HeldNetworkPayload::prepare(payload.clone()));
+        let node = DistributedNode::new("orch".to_string(), true);
+        let command = NetworkCommand {
+            r#type: proto::network_command::CommandType::LoadNetwork as i32,
+            network_id: "fly".to_owned(),
+            layers: vec![0],
+            desired_aarnn_depth: 3,
+            neuron_model: "aarnn".to_owned(),
+            learning_rule: "aarnn".to_owned(),
+            ..Default::default()
+        };
+        let fingerprint = held.load_command_fingerprint(&command.layers, &[], 3, "aarnn", "aarnn");
+        {
+            let mut state = node.state.write().await;
+            enqueue_pending_command(
+                &mut state.pending_commands,
+                "worker-a".to_owned(),
+                PendingCommand::with_held_payload(command, Arc::clone(&held), fingerprint),
+            );
+        }
+        let reference = {
+            let state = node.state.read().await;
+            let pending = &state.pending_commands["worker-a"][0];
+            pending_load_delivery(pending, true).expect("by reference")
+        };
+        assert!(reference.config_json.is_empty());
+        assert_eq!(reference.payload_bytes, payload.len() as u64);
+        let frames = node
+            .fetch_load_payload(Request::new(LoadPayloadRequest {
+                node_id: "worker-a".to_owned(),
+                network_id: "fly".to_owned(),
+                load_fingerprint: reference.load_fingerprint,
+            }))
+            .await
+            .expect("fetch accepted")
+            .into_inner();
+        let fetched = assemble(frames, reference.payload_bytes, LOAD_PAYLOAD_IDLE_TIMEOUT)
+            .await
+            .expect("payload streams");
+        assert_eq!(fetched, payload.as_bytes());
+    }
+
+    /// Imported snapshots are persisted pretty-printed and with `net` after
+    /// other members: the splice replaces exactly the `net` value there too.
+    #[test]
+    fn the_splice_handles_pretty_json_with_net_not_first() {
+        let (cfg, grown) = grown_test_snapshot();
+        let value: serde_json::Value = serde_json::from_str(&grown).expect("snapshot");
+        let pretty = serde_json::to_string_pretty(&value).expect("pretty");
+        let first_key = pretty
+            .trim_start()
+            .trim_start_matches('{')
+            .trim_start()
+            .split('"')
+            .nth(1)
+            .expect("first key")
+            .to_owned();
+        assert_ne!(first_key, "net");
+        let old_net = serde_json::to_string_pretty(&value["net"]).expect("net text");
+        let old_net = old_net.replace('\n', "\n  ");
+        let start = pretty.find(old_net.as_str()).expect("net span");
+        let end = start + old_net.len();
+        let mut changed = cfg.clone();
+        changed.sleep_enabled = !changed.sleep_enabled;
+        let spliced = splice_snapshot_net(&pretty, &changed).expect("spliced");
+        assert_eq!(&spliced[..start], &pretty[..start]);
+        assert!(spliced.ends_with(&pretty[end..]));
+        let before = crate::runner::decode_snapshot_with_profile_backfill(&pretty).expect("before");
+        let after = crate::runner::decode_snapshot_with_profile_backfill(&spliced).expect("after");
+        assert_eq!(after.net.sleep_enabled, changed.sleep_enabled);
+        assert_eq!(after.w_in.data, before.w_in.data);
+        assert_eq!(
+            after.w_hh_rec.iter().map(|m| &m.data).collect::<Vec<_>>(),
+            before.w_hh_rec.iter().map(|m| &m.data).collect::<Vec<_>>()
+        );
+        assert_eq!(after.t, before.t);
+    }
+
+    /// A large held payload's memory is freed on its own thread, not where
+    /// its last reference is dropped (often under the cluster lock).
+    #[test]
+    fn a_large_held_payload_is_freed_off_thread() {
+        let before = TEST_FREED_OFF_THREAD.load(std::sync::atomic::Ordering::SeqCst);
+        let held =
+            HeldNetworkPayload::prepare(format!("{{}}{}", " ".repeat(SMALL_HELD_PAYLOAD_BYTES)));
+        drop(held);
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while TEST_FREED_OFF_THREAD.load(std::sync::atomic::Ordering::SeqCst) == before {
+            assert!(std::time::Instant::now() < deadline, "freed off thread");
+            std::thread::sleep(Duration::from_millis(5));
         }
     }
 

@@ -10131,10 +10131,22 @@ impl App {
             self.runtime_handle.spawn(async move {
                 let mut should_rebalance = false;
                 // Parsed once, before the cluster lock is taken.
-                let held = crate::distributed::HeldNetworkPayload::prepare_off_lock(
+                let held = match crate::distributed::HeldNetworkPayload::prepare_off_lock(
                     imported_snapshot_json,
                 )
-                .await;
+                .await
+                {
+                    Ok(held) => held,
+                    Err(error) => {
+                        // The orchestrator keeps the payload it held.
+                        nm_err!(
+                            "[alert] Imported network {} not published to the cluster: {}",
+                            network_id,
+                            error
+                        );
+                        return;
+                    }
+                };
                 {
                     let mut state = node.state.write().await;
                     if state.is_orchestrator {
