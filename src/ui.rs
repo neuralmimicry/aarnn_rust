@@ -10131,8 +10131,10 @@ impl App {
             self.runtime_handle.spawn(async move {
                 let mut should_rebalance = false;
                 // Parsed once, before the cluster lock is taken.
-                let held = match crate::distributed::HeldNetworkPayload::prepare_off_lock(
+                // Decoded in full and checked like an operator's update.
+                let held = match crate::distributed::HeldNetworkPayload::validated_off_lock(
                     imported_snapshot_json,
+                    true,
                 )
                 .await
                 {
