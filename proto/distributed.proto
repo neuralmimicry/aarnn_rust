@@ -562,23 +562,12 @@ message NetworkCommand {
   // and rule) that a by-reference payload must reproduce. Set with
   // payload_bytes.
   uint64 load_fingerprint = 10;
-  // A LOAD_NETWORK that only changes the configuration of a network the
-  // worker runs: config_json is the bare configuration, applied over the live
-  // state (its learned weights are kept), and this is the load fingerprint the
-  // worker then reports: that of the held checkpoint the orchestrator spliced
-  // the configuration into. A worker that does not run the network ignores
-  // the command. Zero: an ordinary load.
-  uint64 config_update_fingerprint = 11;
-  // With config_update_fingerprint: the payload hash of that spliced
-  // checkpoint, recorded as applied so a later load of it keeps the live
-  // state too.
-  uint64 config_update_payload_hash = 12;
   // Estimated memory high-water mark of applying this load on a worker
   // (the payload text, its decoded copy and the runner built from it), from
   // the orchestrator's prepared checkpoint metadata. The worker admits large
   // loads against its node-wide load budget with it. Zero: unknown, the
   // worker estimates it from payload_bytes.
-  uint64 load_memory_bytes = 13;
+  uint64 load_memory_bytes = 11;
 }
 
 message LoadPayloadRequest {
@@ -703,11 +692,6 @@ message NetworkUpdateRequest {
     ConfigUpdate config = 4;
     ControlUpdate control = 5;
   }
-  // A configuration update that changes the shape of a network whose
-  // learned checkpoint the orchestrator holds is refused unless this is set:
-  // the checkpoint is then archived to the owner backups (when configured)
-  // and replaced by a fresh network of the new shape.
-  bool reset_state = 6;
 }
 
 message ControlUpdate {

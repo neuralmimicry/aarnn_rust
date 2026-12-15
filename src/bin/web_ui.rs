@@ -8586,7 +8586,6 @@ async fn update_network(
         .update_network(authenticated_grpc_request(NetworkUpdateRequest {
             network_id: payload.network_id,
             update: Some(update),
-            reset_state: false,
         }))
         .await
     {
@@ -8653,7 +8652,6 @@ async fn control_network(
         .update_network(authenticated_grpc_request(NetworkUpdateRequest {
             network_id: payload.network_id,
             update: Some(update),
-            reset_state: false,
         }))
         .await
     {
