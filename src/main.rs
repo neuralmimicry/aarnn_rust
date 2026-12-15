@@ -33,6 +33,7 @@ mod central_backup;
 mod checkpoint_transfer;
 #[cfg(feature = "opencl")]
 mod cl_compute;
+mod cluster_lock;
 mod cluster_snapshot;
 mod config;
 mod consistent_cut;
@@ -4056,25 +4057,33 @@ fn main() -> anyhow::Result<()> {
                             None
                         }
                     };
+                    // Each startup payload is parsed once, here, before the
+                    // cluster lock is taken; registration reads only its
+                    // cached projections and publishes it. Two 330 MB
+                    // connectome flies parsed under the lock held it for
+                    // 12 s (15 Dec 2026).
+                    let startup_networks = futures_util::future::join_all(
+                        startup_networks.into_iter().map(|mut startup| async move {
+                            let snapshot_json = startup.snapshot_json.take();
+                            let has_snapshot = snapshot_json.is_some();
+                            let source = crate::distributed::HeldNetworkPayload::prepare_off_lock(
+                                snapshot_json.unwrap_or_else(|| startup.config_json.clone()),
+                            )
+                            .await;
+                            (startup, source, has_snapshot)
+                        }),
+                    )
+                    .await;
                     let catalog_writes = {
                         let mut state = node.state.write().await;
                         state.network_registry.clear();
                         state.network_snapshots.clear();
                         state.preload_only_networks.clear();
-                        for startup in startup_networks {
+                        for (startup, source, has_snapshot) in startup_networks {
                             let network_id = startup.network_id.clone();
                             if startup.preload_only {
                                 state.preload_only_networks.insert(network_id.clone());
                             }
-                            let startup_payload = startup
-                                .snapshot_json
-                                .as_deref()
-                                .unwrap_or(startup.config_json.as_str());
-                            let startup_neurons =
-                                crate::distributed::configured_layer_neuron_counts(startup_payload)
-                                    .values()
-                                    .copied()
-                                    .fold(0u64, u64::saturating_add);
                             let mut status = crate::distributed::proto::NetworkStatus {
                                 network_id: network_id.clone(),
                                 distribution: std::collections::HashMap::new(),
@@ -4084,7 +4093,7 @@ fn main() -> anyhow::Result<()> {
                                 // still refine this from runtime telemetry,
                                 // but the placement UI must not display a
                                 // known configured network as zero meanwhile.
-                                total_neurons: startup_neurons,
+                                total_neurons: source.configured_total_neurons(),
                                 num_layers: startup.num_layers,
                                 desired_aarnn_depth: startup.desired_aarnn_depth,
                                 config_json: startup.config_json,
@@ -4093,37 +4102,29 @@ fn main() -> anyhow::Result<()> {
                                 playing: default_playing,
                                 ..Default::default()
                             };
-                            if let Some(snapshot_json) = startup.snapshot_json.as_deref() {
-                                crate::distributed::sync_network_status_deployment_from_payload(
-                                    &mut status,
-                                    snapshot_json,
-                                );
-                            } else {
-                                let deployment_payload = status.config_json.clone();
-                                crate::distributed::sync_network_status_deployment_from_payload(
-                                    &mut status,
-                                    &deployment_payload,
-                                );
-                            }
+                            crate::distributed::sync_network_status_deployment_from_held(
+                                &mut status,
+                                &source,
+                            );
                             state.network_registry.insert(network_id.clone(), status);
                             state.resume_recorded_placement(&network_id);
-                            if let Some(snapshot_json) = startup.snapshot_json {
+                            if has_snapshot {
                                 let hold = distribute_startup_snapshot.unwrap_or_else(|| {
-                                    let large = nodes_preload
-                                        && snapshot_json.len() > LARGE_STARTUP_SNAPSHOT_BYTES;
+                                    let large =
+                                        nodes_preload && source.len() > LARGE_STARTUP_SNAPSHOT_BYTES;
                                     if large {
                                         nm_err!(
                                             "[startup] network {}: {} MB startup snapshot not held by the \
                                              orchestrator; nodes preload it from the local file (set \
                                              NM_DISTRIBUTE_STARTUP_SNAPSHOT=1 to distribute it)",
                                             network_id,
-                                            snapshot_json.len() / (1024 * 1024)
+                                            source.len() / (1024 * 1024)
                                         );
                                     }
                                     !large
                                 });
                                 if hold {
-                                    state.network_snapshots.insert(network_id, snapshot_json);
+                                    state.network_snapshots.insert_held(network_id, source);
                                 } else {
                                     state.preload_only_networks.insert(network_id);
                                 }
@@ -6467,6 +6468,13 @@ async fn start_distributed(args: &Cli) -> anyhow::Result<crate::distributed::Dis
                         net.distribution.len(),
                         est_nodes_1ms
                     );
+                }
+                drop(state);
+                // Cluster lock holds since the last dashboard: a hold above
+                // NM_CLUSTER_LOCK_WARN_MS stalls every network's heartbeats
+                // and spike routes (crate::cluster_lock).
+                for line in crate::cluster_lock::dashboard_lines(5) {
+                    nm_log!("{}", line);
                 }
                 nm_log!("-----------------\n");
             }

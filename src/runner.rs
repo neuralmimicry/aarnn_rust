@@ -90,7 +90,7 @@ use crate::topology::{EarlyCell3D, EarlyCellPhase, Node3D, Topology3D};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
-use std::io::{Cursor, Read, Seek, SeekFrom};
+use std::io::{Read, Seek, SeekFrom};
 #[cfg(feature = "opencl")]
 use std::ptr;
 #[cfg(feature = "opencl")]
@@ -663,8 +663,16 @@ fn infer_snapshot_biomimicry_profile(raw: &serde_json::Value) -> Option<AarnnBio
         .find_map(|hint| AarnnBiomimicryProfile::from_hint(&hint))
 }
 
+/// Decode a checkpoint held in memory: a metadata pass, then the owned
+/// checkpoint, both straight from the bytes (no `io::Read` adapter, which
+/// made each pass about three times slower on a 330 MB checkpoint).
 pub fn decode_snapshot_with_profile_backfill(s: &str) -> anyhow::Result<Snapshot> {
-    decode_snapshot_from_reader_with_profile_backfill(&mut Cursor::new(s.as_bytes()))
+    let metadata = decode_snapshot_metadata_from_bytes(s.as_bytes())?;
+    let mut deserializer = serde_json::Deserializer::from_slice(s.as_bytes());
+    let mut snapshot = Snapshot::deserialize(&mut deserializer)?;
+    deserializer.end()?;
+    snapshot.net = metadata.net;
+    Ok(snapshot)
 }
 
 /// Decode a checkpoint without first materialising its complete JSON tree.
@@ -835,13 +843,20 @@ impl<'de> Deserialize<'de> for SnapshotPresenceMetadata {
 pub fn decode_snapshot_metadata_with_profile_backfill(
     payload: &str,
 ) -> anyhow::Result<SnapshotMetadata> {
-    decode_snapshot_metadata_from_reader(&mut Cursor::new(payload.as_bytes()))
+    decode_snapshot_metadata_from_bytes(payload.as_bytes())
 }
 
 /// Snapshot configuration and matrix dimensions from borrowed bytes (for
 /// example a gRPC payload) without a UTF-8 String copy or weight arrays.
 pub fn decode_snapshot_metadata_from_slice(payload: &[u8]) -> anyhow::Result<SnapshotMetadata> {
-    decode_snapshot_metadata_from_reader(&mut Cursor::new(payload))
+    decode_snapshot_metadata_from_bytes(payload)
+}
+
+fn decode_snapshot_metadata_from_bytes(payload: &[u8]) -> anyhow::Result<SnapshotMetadata> {
+    let mut deserializer = serde_json::Deserializer::from_slice(payload);
+    let raw = SnapshotMetadataRaw::deserialize(&mut deserializer)?;
+    deserializer.end()?;
+    snapshot_metadata_from_raw(raw)
 }
 
 /// Stream a snapshot file's configuration and matrix dimensions without
@@ -1034,10 +1049,16 @@ pub fn estimate_runner_memory(meta: &SnapshotMetadata, payload_bytes: u64) -> Ru
     }
 }
 
-fn decode_snapshot_metadata_from_reader<R: Read>(reader: R) -> anyhow::Result<SnapshotMetadata> {
+pub(crate) fn decode_snapshot_metadata_from_reader<R: Read>(
+    reader: R,
+) -> anyhow::Result<SnapshotMetadata> {
     let mut deserializer = serde_json::Deserializer::from_reader(reader);
     let raw = SnapshotMetadataRaw::deserialize(&mut deserializer)?;
     deserializer.end()?;
+    snapshot_metadata_from_raw(raw)
+}
+
+fn snapshot_metadata_from_raw(raw: SnapshotMetadataRaw) -> anyhow::Result<SnapshotMetadata> {
     let Some(net_value) = raw.net else {
         anyhow::bail!("snapshot payload must contain a top-level object field named `net`");
     };
@@ -1356,7 +1377,7 @@ mod snapshot_payload_tests {
             "data": [0.25, 0.75]
         });
         let payload = serde_json::to_vec(&value).expect("snapshot JSON");
-        let mut reader = Cursor::new(payload);
+        let mut reader = std::io::Cursor::new(payload);
 
         let decoded = decode_snapshot_from_reader_with_profile_backfill(&mut reader)
             .expect("decode reader snapshot");
