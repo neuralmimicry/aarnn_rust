@@ -73,6 +73,190 @@ pub struct Assets {
     /// visuals.yaml base colours by visual set name.
     pub colors: HashMap<String, [f64; 4]>,
     pub n_ommatidia: usize,
+    /// NeuroMechFly v2 compound-eye model (vision.yaml and the ommatidium maps).
+    pub vision: Vision,
+}
+
+/// The NeuroMechFly v2 eye model: one rectilinear camera per eye (vision.yaml), a fisheye
+/// lookup that bends the camera image onto the eye, and the map of which corrected-image
+/// pixels belong to which ommatidium (ommatidia_id_map.npy, pale_mask.npy).
+#[derive(Clone, Debug, Default)]
+pub struct Vision {
+    pub fovy_deg: f64,
+    pub raw_rows: usize,
+    pub raw_cols: usize,
+    pub fisheye_k: f64,
+    pub fisheye_zoom: f64,
+    /// (camera name, parent body, position in the parent frame (mm), MuJoCo euler, XYZ).
+    pub sensors: Vec<(String, String, V3, V3)>,
+    /// Ommatidium id per corrected-image pixel (row-major, raw_rows x raw_cols; 0 = none).
+    pub id_map: Vec<u16>,
+    /// Pale (true) or yellow (false) type per ommatidium.
+    pub pale: Vec<bool>,
+}
+
+/// One eye camera of the PROTO: pose of the Webots camera frame (x along the optical axis,
+/// y left in the image, z up) in its part's frame (mm), horizontal field of view, pixels.
+#[derive(Clone, Debug)]
+pub struct EyeCam {
+    pub name: String,
+    pub pose: Pose,
+    pub fov_h: f64,
+    pub width: usize,
+    pub height: usize,
+}
+
+/// Camera image downsampling of the PROTO's eye cameras relative to the NeuroMechFly raw
+/// image (512 x 450): 2 halves both axes (256 x 225), still finer than the ommatidial
+/// acceptance angle everywhere in the field (D46).
+pub const EYE_CAMERA_DOWNSAMPLE: usize = 2;
+/// Ommatidial acceptance angle (FWHM of the Gaussian angular sensitivity, deg) for the
+/// light-adapted Drosophila R1-R6 (Gonzalez-Bellido et al. 2011 PNAS 108:4224, D46).
+pub const OMMATIDIUM_ACCEPTANCE_DEG: f64 = 4.5;
+
+/// Reads a little-endian NumPy .npy array of u1/b1/u2 values (C order); returns the shape
+/// and the values widened to u16.
+fn read_npy_u16(path: &Path) -> io::Result<(Vec<usize>, Vec<u16>)> {
+    let b = fs::read(path)?;
+    if b.len() < 10 || &b[..6] != b"\x93NUMPY" {
+        return Err(io_err(format!("{} is not an .npy file", path.display())));
+    }
+    let (hlen, off) = if b[6] == 1 {
+        (u16::from_le_bytes([b[8], b[9]]) as usize, 10)
+    } else {
+        (u32::from_le_bytes([b[8], b[9], b[10], b[11]]) as usize, 12)
+    };
+    let header = String::from_utf8_lossy(&b[off..off + hlen]).to_string();
+    if header.contains("'fortran_order': True") {
+        return Err(io_err(format!("{}: Fortran order", path.display())));
+    }
+    let shape: Vec<usize> = header
+        .split("'shape':")
+        .nth(1)
+        .and_then(|s| s.split(')').next())
+        .map(|s| {
+            s.trim_start_matches([' ', '('])
+                .split(',')
+                .filter_map(|x| x.trim().parse().ok())
+                .collect()
+        })
+        .unwrap_or_default();
+    let data = &b[off + hlen..];
+    let vals: Vec<u16> = if header.contains("'<u2'") {
+        data.chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect()
+    } else if header.contains("'|u1'") || header.contains("'|b1'") {
+        data.iter().map(|&x| x as u16).collect()
+    } else {
+        return Err(io_err(format!("{}: unsupported dtype", path.display())));
+    };
+    if vals.len() != shape.iter().product::<usize>() {
+        return Err(io_err(format!("{}: size mismatch", path.display())));
+    }
+    Ok((shape, vals))
+}
+
+impl Vision {
+    fn load(nmf: &Path, vision: &Value) -> io::Result<Vision> {
+        let mut v = Vision {
+            fovy_deg: num(&vision["fovy_per_eye"]).unwrap_or(157.0),
+            raw_rows: num(&vision["raw_img_height_px"]).unwrap_or(512.0) as usize,
+            raw_cols: num(&vision["raw_img_width_px"]).unwrap_or(450.0) as usize,
+            fisheye_k: num(&vision["fisheye_distortion_coefficient"]).unwrap_or(3.8),
+            fisheye_zoom: num(&vision["fisheye_zoom"]).unwrap_or(2.72),
+            ..Vision::default()
+        };
+        if let Some(m) = vision["sensors"].as_mapping() {
+            for (k, s) in m {
+                let name = k.as_str().unwrap_or_default().to_string();
+                let parent = s["parent"].as_str().unwrap_or_default().to_string();
+                let p = nums(&s["rel_pos"]);
+                let e = nums(&s["orientation"]);
+                if p.len() == 3 && e.len() == 3 {
+                    v.sensors
+                        .push((name, parent, [p[0], p[1], p[2]], [e[0], e[1], e[2]]));
+                }
+            }
+        }
+        let (shape, ids) = read_npy_u16(&nmf.join("vision/ommatidia_id_map.npy"))?;
+        if shape != [v.raw_rows, v.raw_cols] {
+            return Err(io_err(format!(
+                "ommatidia_id_map shape {shape:?} != {} x {}",
+                v.raw_rows, v.raw_cols
+            )));
+        }
+        v.id_map = ids;
+        let (_, pale) = read_npy_u16(&nmf.join("vision/pale_mask.npy"))?;
+        v.pale = pale.iter().map(|&x| x != 0).collect();
+        Ok(v)
+    }
+
+    /// Rotation of a MuJoCo camera given by `euler` (the NeuroMechFly compiler uses
+    /// eulerseq XYZ: extrinsic, R = Rz Ry Rx; mujoco_globals.yaml), composed with the
+    /// MuJoCo -> Webots camera axes (MuJoCo looks along -z with +y up; Webots along +x with
+    /// +z up and +y left).
+    pub fn camera_rotation(euler: V3) -> M3 {
+        let r_mj = mmul(
+            &mmul(
+                &rot([0.0, 0.0, 1.0], euler[2]),
+                &rot([0.0, 1.0, 0.0], euler[1]),
+            ),
+            &rot([1.0, 0.0, 0.0], euler[0]),
+        );
+        mmul(
+            &r_mj,
+            &from_cols([0.0, 0.0, -1.0], [-1.0, 0.0, 0.0], [0.0, 1.0, 0.0]),
+        )
+    }
+
+    /// Webots horizontal field of view of the eye camera (the MuJoCo camera's fovy is
+    /// vertical; the aspect ratio is kept).
+    pub fn fov_h(&self) -> f64 {
+        2.0 * ((0.5 * self.fovy_deg * DEG).tan() * self.raw_cols as f64 / self.raw_rows as f64)
+            .atan()
+    }
+
+    /// flygym's fisheye lookup (Retina._make_fisheye_lookup): corrected-image pixel
+    /// (row, col) -> raw camera image coordinate (row, col).
+    pub fn fisheye_src(&self, row: f64, col: f64) -> (f64, f64) {
+        let (h, w) = (self.raw_rows as f64, self.raw_cols as f64);
+        let nr = ((2.0 * row - h) / h) / self.fisheye_zoom;
+        let nc = ((2.0 * col - w) / w) / self.fisheye_zoom;
+        let den = 1.0 - self.fisheye_k * (nr * nr + nc * nc) + 1e-6;
+        (((nr / den + 1.0) * h) / 2.0, ((nc / den + 1.0) * w) / 2.0)
+    }
+
+    /// Unit view direction in the Webots camera frame of a raw camera image coordinate
+    /// (pixel centres at index + 0.5; MuJoCo image row 0 is the top).
+    pub fn raw_dir(&self, row: f64, col: f64) -> V3 {
+        let f = 0.5 * self.raw_rows as f64 / (0.5 * self.fovy_deg * DEG).tan();
+        let x = (col + 0.5 - 0.5 * self.raw_cols as f64) / f;
+        let y = -(row + 0.5 - 0.5 * self.raw_rows as f64) / f;
+        // MuJoCo (x right, y up, -z forward) -> Webots (forward, left, up)
+        normalize([1.0, -x, y])
+    }
+
+    /// Optical axis of each ommatidium in the Webots camera frame: the mean view direction
+    /// of the raw-image points its corrected-image pixels sample (the same for both eyes;
+    /// each eye's camera pose places it). Also the pixel count per ommatidium.
+    pub fn ommatidia(&self) -> Vec<(V3, usize)> {
+        let n = self.pale.len();
+        let mut acc = vec![([0.0; 3], 0usize); n];
+        for r in 0..self.raw_rows {
+            for c in 0..self.raw_cols {
+                let id = self.id_map[r * self.raw_cols + c] as usize;
+                if id == 0 || id > n {
+                    continue;
+                }
+                let (sr, sc) = self.fisheye_src(r as f64, c as f64);
+                let e = &mut acc[id - 1];
+                e.0 = add(e.0, self.raw_dir(sr, sc));
+                e.1 += 1;
+            }
+        }
+        acc.into_iter().map(|(d, k)| (normalize(d), k)).collect()
+    }
 }
 
 impl Assets {
@@ -189,6 +373,13 @@ impl Assets {
         }
         let vision = read_yaml(nmf.join("vision.yaml"))?;
         let n_ommatidia = num(&vision["num_ommatidia_per_eye"]).unwrap_or(721.0) as usize;
+        let vision = Vision::load(&nmf, &vision)?;
+        if vision.pale.len() != n_ommatidia {
+            return Err(io_err(format!(
+                "pale_mask has {} ommatidia, vision.yaml {n_ommatidia}",
+                vision.pale.len()
+            )));
+        }
         Ok(Assets {
             model,
             source_commit,
@@ -202,6 +393,7 @@ impl Assets {
             msk,
             colors,
             n_ommatidia,
+            vision,
         })
     }
 
@@ -397,6 +589,8 @@ pub struct Part {
     pub touch: Option<String>,
     /// Gustatory sensillum sites carried by this solid (part frame at neutral).
     pub sites: Vec<Site>,
+    /// Eye cameras carried by this solid (the head).
+    pub cameras: Vec<EyeCam>,
 }
 
 /// A gustatory sensillum site: a named point (or, for the wing margin, a segment) on a
@@ -443,6 +637,7 @@ impl Part {
             children: Vec::new(),
             touch: None,
             sites: Vec::new(),
+            cameras: Vec::new(),
         }
     }
     pub fn walk<'a>(&'a self, world: Pose, out: &mut Vec<(&'a Part, Pose)>) {
@@ -1266,6 +1461,20 @@ fn neck_and_head(a: &Assets, out: &mut Out, prov: &str, own: &str) -> io::Result
     head.visuals.push(out.vis("ocelli", ocelli, own, "OCELLUS"));
     head.visuals
         .push(out.vis("head_bristles", hbr, own, "BRISTLE"));
+    // eye cameras (NeuroMechFly v2 vision.yaml): on the eye bodies, which sit in the head
+    // frame; the PROTO halves the raw image size (D46)
+    let v = &a.vision;
+    for (name, parent, rel, euler) in &v.sensors {
+        let pb = a.body(parent)?.pose();
+        let local = Pose::new(Vision::camera_rotation(*euler), *rel);
+        head.cameras.push(EyeCam {
+            name: name.clone(),
+            pose: pb.mul(&local),
+            fov_h: v.fov_h(),
+            width: v.raw_cols / EYE_CAMERA_DOWNSAMPLE,
+            height: v.raw_rows / EYE_CAMERA_DOWNSAMPLE,
+        });
+    }
     // neck: yaw (z) and pitch (y) through a Hinge2Joint, roll (x) through a HingeJoint
     let kc = |ax: &str| param(a, &format!("c_thorax-c_head-{ax}"));
     let rng = |our: V3, fb: &str, kind: &str| -> (f64, f64, String) {
@@ -2836,6 +3045,9 @@ pub fn scale_tree(p: &mut Part, l: f64) {
         st.pos = scale(st.pos, l);
         st.end = st.end.map(|e| scale(e, l));
     }
+    for cam in p.cameras.iter_mut() {
+        cam.pose.t = scale(cam.pose.t, l);
+    }
     let dof = |d: &mut Dof| {
         d.k *= l.powi(4);
         d.c *= l.powf(4.5);
@@ -3223,6 +3435,75 @@ mod tests {
         }
     }
 
+    /// The eye cameras sit on the eyes and look sideways and forward like the NeuroMechFly
+    /// cameras; the ommatidium axes tile each eye's field (721 axes, about 4-5 deg apart,
+    /// mirror-symmetric fields with a narrow frontal binocular band).
+    #[test]
+    fn eye_cameras_and_ommatidium_axes() {
+        let Some(a) = assets() else { return };
+        let (root, _) = body(&a, Sex::Female);
+        let head = find(&root, "head");
+        assert_eq!(head.cameras.len(), 2);
+        let v = &a.vision;
+        assert!(
+            (v.fov_h().to_degrees() - 153.9).abs() < 0.2,
+            "{}",
+            v.fov_h()
+        );
+        let om = v.ommatidia();
+        assert_eq!(om.len(), 721);
+        assert!(
+            om.iter().all(|(_, k)| *k > 50),
+            "every ommatidium samples pixels"
+        );
+        let pale = v.pale.iter().filter(|&&p| p).count();
+        assert!((200..320).contains(&pale), "pale {pale}");
+        let mut az = [Vec::new(), Vec::new()];
+        for cam in &head.cameras {
+            let right = cam.name.starts_with('r');
+            // optical axis about 27 deg off the sagittal plane's normal, in the horizontal plane
+            let axis = cam.pose.dir([1.0, 0.0, 0.0]);
+            assert!(
+                axis[0] > 0.4 && axis[2].abs() < 0.01,
+                "{} {axis:?}",
+                cam.name
+            );
+            assert_eq!(axis[1] > 0.0, !right, "{} looks to its own side", cam.name);
+            let up = cam.pose.dir([0.0, 0.0, 1.0]);
+            assert!(up[2] > 0.99, "{} up {up:?}", cam.name);
+            for (d, _) in &om {
+                let w = cam.pose.dir(*d);
+                az[right as usize].push(w[1].atan2(w[0]).to_degrees());
+            }
+        }
+        // fields: left eye from just right of the midline to behind the head, mirrored
+        let span = |x: &Vec<f64>| {
+            x.iter()
+                .cloned()
+                .fold((f64::MAX, f64::MIN), |m, a| (m.0.min(a), m.1.max(a)))
+        };
+        let (l0, l1) = span(&az[0]);
+        let (r0, r1) = span(&az[1]);
+        assert!(l0 > -20.0 && l0 < 0.0 && l1 > 120.0, "left {l0} {l1}");
+        assert!(
+            (l0 + r1).abs() < 1.0 && (l1 + r0).abs() < 1.0,
+            "mirror {l0} {l1} {r0} {r1}"
+        );
+        // nearest-neighbour separation of the axes: the interommatidial angle
+        let mut nn: Vec<f64> = om
+            .iter()
+            .map(|(d, _)| {
+                om.iter()
+                    .filter(|(e, _)| e != d)
+                    .map(|(e, _)| dot(*d, *e).clamp(-1.0, 1.0).acos().to_degrees())
+                    .fold(f64::MAX, f64::min)
+            })
+            .collect();
+        nn.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        let med = nn[nn.len() / 2];
+        assert!((3.5..5.5).contains(&med), "interommatidial angle {med}");
+    }
+
     #[test]
     fn proto_writes_touch_sensors_sites_and_proboscis_motors() {
         let Some(a) = assets() else { return };
@@ -3239,9 +3520,22 @@ mod tests {
                 tethered: false,
                 physical_hinge2: false,
                 vis_scale: 1.0,
+                description: "nm_substances: chc_711hd=1",
             },
         );
         assert_eq!(text.matches(" TouchSensor {").count(), 2);
+        assert_eq!(text.matches(" Camera {").count(), 2);
+        for def in [
+            "L_EYE_CAM",
+            "R_EYE_CAM",
+            "HEAD_VIS",
+            "THORAX_VIS",
+            "LF_COXA_VIS",
+        ] {
+            assert!(text.contains(&format!("DEF {def} ")), "{def}");
+        }
+        assert!(text.contains("description IS description"));
+        assert!(text.contains("\"nm_substances: chc_711hd=1\""));
         assert_eq!(text.matches("type \"bumper\"").count(), 2);
         assert_eq!(text.matches("DEF GUST_").count(), 53);
         for m in [

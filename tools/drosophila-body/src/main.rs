@@ -543,6 +543,7 @@ fn emit(
                 }));
             }
         }
+        let eyes = eyes_block(assets, &parts, &cfg);
         let muscles = match sex {
             Sex::Female => muscles,
             Sex::Male => json!({
@@ -562,6 +563,19 @@ fn emit(
             "gustatory_sites_source": "docs/research/drosophila-taste-feeding-2026-12-14/gustatory_sensilla.csv; \
                                        positions by rule on the body (D29)",
             "touch_sensors": touch,
+            "eyes": eyes,
+            "cuticle": {
+                "description": cuticle_description(sex),
+                "units": "relative surface amount (1 = one fly's own cuticle)",
+                "source": "D45: female 7,11-heptacosadiene, male 7-tricosene (Ferveur 2005 Behav Genet \
+                           35:279; Toda et al. 2012 J Neurogenet 26:350; Thistle et al. 2012 Cell 149:1140)",
+            },
+            "senses": {
+                "contract": "drosophila_senses_v1",
+                "channels": "docs/research/drosophila-io-map-2026-12-14/sensory_channels.csv",
+                "substances": "a Solid (or Robot) description 'nm_substances: <name>=<mol/L> ...' gives \
+                               the surface chemistry its contacts carry to the taste neurons",
+            },
             "proboscis": proboscis_block(&parts, &cfg),
             "wing": wing,
             "flygym_commit": assets.source_commit,
@@ -601,6 +615,7 @@ fn emit(
             tethered: args.tethered,
             physical_hinge2: args.physical_hinge2,
             vis_scale: lr,
+            description: cuticle_description(sex),
         },
     );
     let ppath = args
@@ -616,6 +631,63 @@ fn emit(
         if args.proto_only { ", PROTO only" } else { "" }
     );
     Ok(())
+}
+
+/// Cuticular hydrocarbons the body carries, as a substance table for other flies' taste
+/// neurons (D45): the female's 7,11-heptacosadiene, the male's 7-tricosene.
+fn cuticle_description(sex: Sex) -> &'static str {
+    match sex {
+        Sex::Female => "nm_substances: chc_711hd=1",
+        Sex::Male => "nm_substances: chc_7t=1",
+    }
+}
+
+/// The eye cameras and the ommatidium optical axes (NeuroMechFly v2 eye model, D46).
+fn eyes_block(assets: &fly::Assets, parts: &[(&Part, Pose)], cfg: &proto::Cfg) -> Value {
+    let v = &assets.vision;
+    let mut cams = Vec::new();
+    for (p, _) in parts {
+        for c in &p.cameras {
+            cams.push(json!({
+                "name": c.name,
+                "def": c.name.to_uppercase(),
+                "solid": p.name,
+                "pos_real_mm": c.pose.t,
+                "rotation_cols": [col(&c.pose.r, 0), col(&c.pose.r, 1), col(&c.pose.r, 2)],
+                "frame": "Webots camera: x optical axis, y left, z up",
+                "field_of_view_h_rad": c.fov_h,
+                "width": c.width,
+                "height": c.height,
+                "near_model_m": cfg.len(0.02),
+            }));
+        }
+    }
+    let items: Vec<Value> = v
+        .ommatidia()
+        .iter()
+        .enumerate()
+        .map(|(i, (d, px))| {
+            json!({
+                "id": format!("{i:03}"),
+                "type": if v.pale[i] { "pale" } else { "yellow" },
+                "dir_cam": d,
+                "pixels": px,
+            })
+        })
+        .collect();
+    json!({
+        "source": "NeuroMechFly v2 (flygym vision.yaml, vision/ommatidia_id_map.npy, pale_mask.npy): \
+                   cameras at the vision.yaml poses (MuJoCo eulerseq XYZ), ommatidium axes = mean \
+                   raw-camera view direction of each ommatidium's corrected-image pixels \
+                   (flygym fisheye lookup)",
+        "cameras": cams,
+        "hidden_from_eyes": ["THORAX_VIS", "HEAD_VIS", "ROSTRUM_VIS", "HAUSTELLUM_VIS", "LF_COXA_VIS", "RF_COXA_VIS"],
+        "fisheye": {"k": v.fisheye_k, "zoom": v.fisheye_zoom, "raw_rows": v.raw_rows, "raw_cols": v.raw_cols, "fovy_deg": v.fovy_deg},
+        "acceptance_fwhm_deg": fly::OMMATIDIUM_ACCEPTANCE_DEG,
+        "acceptance_source": "Gonzalez-Bellido et al. 2011 PNAS 108:4224 (light-adapted R1-R6, about 4.5 deg)",
+        "photoreceptors": "R1-6 Rh1 broadband (0.5 G + 0.5 B); R7 pale Rh3 / yellow Rh4 (UV: blue channel, the renderer has no UV); R8 pale Rh5 (B) / yellow Rh6 (G)",
+        "ommatidia": items,
+    })
 }
 
 /// Proboscis motors (D26), in chain order.
@@ -838,11 +910,19 @@ fn proto_header(
         }
         sites += p.sites.len();
     }
+    let cams: Vec<String> = parts
+        .iter()
+        .flat_map(|(p, _)| p.cameras.iter().map(|c| c.name.clone()))
+        .collect();
     h.push_str(&format!(
         "TouchSensors (bumper, labellar lobes): {}\n\
          Gustatory sensillum sites: {sites} named Pose nodes (DEF GUST_<NAME>), listed with their\n\
-         sensillum counts and GRN classes in body_spec.json.\n",
-        touch.join(" ")
+         sensillum counts and GRN classes in body_spec.json.\n\
+         Eye cameras (NeuroMechFly v2 poses; ommatidium axes in body_spec.json): {}\n\
+         Cuticle: the description field is the body's surface chemistry for other flies'\n\
+         taste neurons (nm_substances, D45).\n",
+        touch.join(" "),
+        cams.join(" ")
     ));
     h
 }
