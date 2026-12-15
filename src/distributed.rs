@@ -2145,6 +2145,17 @@ fn pause_for_resources(net: &mut ManagedNetwork, reason: &str) {
     }
 }
 
+/// Why a stopped network does not step, for its step watch: the resource
+/// pacer stopped it until memory recovers (held), or a command or its
+/// start-up did (paused).
+fn stopped_network_idle(net: &ManagedNetwork) -> crate::step_watch::Idle {
+    if net.resource_paused {
+        crate::step_watch::Idle::Held
+    } else {
+        crate::step_watch::Idle::Paused
+    }
+}
+
 /// Start a network again once memory has recovered, but only if the pacer
 /// paused it and no control command has decided its state since.
 fn resume_after_resources(net: &mut ManagedNetwork, reason: &str) -> bool {
@@ -2502,20 +2513,32 @@ const DEPTH_REMEASURE_STEPS_MAX: usize = 40;
 #[derive(Default)]
 struct LoadDepthHold {
     held: bool,
+    /// [`crate::node_loads::imports_begun`] at the previous step.
+    imports_begun: Option<u64>,
 }
 
 impl LoadDepthHold {
-    /// Once per step, with whether imports hold depth now.
+    /// Once per step, after it: whether imports hold depth now
+    /// ([`crate::node_loads::depth_held_for_imports`]) and the count of
+    /// imports begun so far. A step during which an import began is held
+    /// too, even if that import ended and settled before the step did (a
+    /// long step can contain a whole import).
     fn step(
         &mut self,
         imports_hold: bool,
+        imports_begun: u64,
         controller: &mut AarnnDepthController,
         config: &AarnnDepthControllerConfig,
     ) {
-        if self.held && !imports_hold {
+        let began_during_step = self
+            .imports_begun
+            .replace(imports_begun)
+            .is_some_and(|before| before != imports_begun);
+        let held = imports_hold || began_during_step;
+        if self.held && !held {
             controller.restart(config);
         }
-        self.held = imports_hold;
+        self.held = held;
     }
 
     /// Whether a proposed change is held back.
@@ -9329,7 +9352,7 @@ fn build_warm_copy_runner(
 /// import, then swap). Returns `Ok(None)` when the copy is no longer a held
 /// warm copy of the same layers and configuration, so the snapshot no longer
 /// applies. The workers use the same steps with the load budget and a pool
-/// of their own ([`DistributedNode::refresh_warm_copy`]).
+/// of their own ([`apply_warm_copy_source`]).
 #[cfg(test)]
 fn install_warm_copy_refresh(
     net_arc: &Arc<RwLock<ManagedNetwork>>,
@@ -9345,26 +9368,52 @@ fn install_warm_copy_refresh(
         runner_parameters(&net.runner)
     };
     let (runner, owner_step) = build_warm_copy_runner(parameters, source, snapshot_json)?;
-    let mut net = net_arc.blocking_write();
-    Ok(
-        swap_in_warm_copy_refresh(&mut net, refresh, source, runner, owner_step)
-            .map(|(note, _)| note),
-    )
+    let swapped = {
+        let mut net = net_arc.blocking_write();
+        swap_in_warm_copy_refresh(&mut net, refresh, parameters, source, runner, owner_step)
+    };
+    // Whichever runner was let go is freed here, off the lock.
+    Ok(match swapped {
+        WarmCopySwap::Swapped(note, _) => Some(note),
+        WarmCopySwap::Discarded(..) => None,
+    })
 }
 
-/// Swap a runner built from an owner's snapshot into a held warm copy.
-/// `None` (the built runner dropped) when the refresh no longer applies;
-/// otherwise the log note and the retired runner, to be freed off the lock.
-/// A failed build never gets here: the copy keeps its state whole.
+/// What [`swap_in_warm_copy_refresh`] did with a built runner. Either way a
+/// runner is let go, to be freed off the network's lock.
+enum WarmCopySwap {
+    /// Swapped in: the log note and the retired runner.
+    Swapped(String, Runner),
+    /// The refresh no longer applies: why, and the built runner.
+    Discarded(&'static str, Runner),
+}
+
+/// Swap a runner built from an owner's snapshot into a held warm copy. A
+/// failed build never gets here: the copy keeps its state whole.
+///
+/// `parameters` are the copy's runner parameters the runner was built with:
+/// if a command changed them meanwhile (a neuron model or learning rule
+/// switch), the built runner would undo that change, so the refresh is
+/// discarded and the next one builds with the new parameters.
 fn swap_in_warm_copy_refresh(
     net: &mut ManagedNetwork,
     refresh: &WarmRefreshRequest,
+    parameters: RunnerParameters,
     source: &str,
     runner: Runner,
     owner_step: u64,
-) -> Option<(String, Runner)> {
+) -> WarmCopySwap {
     if !warm_copy_refresh_applies(net, refresh) {
-        return None;
+        return WarmCopySwap::Discarded(
+            "the copy was promoted, moved or reloaded meanwhile",
+            runner,
+        );
+    }
+    if runner_parameters(&net.runner) != parameters {
+        return WarmCopySwap::Discarded(
+            "its neuron model, learning rule or LIF/STDP parameters changed meanwhile",
+            runner,
+        );
     }
     let held_step = net.runner.t as u64;
     let held_neurons = net.runner.total_neurons();
@@ -9384,13 +9433,113 @@ fn swap_in_warm_copy_refresh(
     net.warm_copy.refreshed_step = Some(owner_step);
     net.warm_copy.refreshed_from = Some(source.to_owned());
     lock_external_sensory_ingress(&net.external_sensory_ingress).sync_network_metadata(net);
-    Some((
+    WarmCopySwap::Swapped(
         format!(
             "warm copy refreshed from owner {source}: step {held_step} -> {owner_step}, neurons {held_neurons} -> {}",
             net.runner.total_neurons()
         ),
         retired,
-    ))
+    )
+}
+
+/// Install a fetched owner snapshot (`fetched`: the owner and its snapshot
+/// JSON) in a held warm copy, as a load: admitted by `budget`, built by
+/// `build` off the copy's lock on a pool of its own while the co-hosted
+/// networks' depth reductions wait, and swapped in only once it is whole.
+/// A failed fetch or build keeps the copy's state whole and retries later.
+/// Whichever runner is let go (the retired one, or a build that no longer
+/// applies) is freed off the lock and off the runtime.
+async fn apply_warm_copy_source<B>(
+    budget: &Arc<crate::node_loads::LoadBudget>,
+    net_arc: &Arc<RwLock<ManagedNetwork>>,
+    refresh: &WarmRefreshRequest,
+    fetched: Result<(String, String), String>,
+    build: B,
+) where
+    B: FnOnce(RunnerParameters, &str, String) -> Result<(Runner, u64), String> + Send + 'static,
+{
+    let network_id = refresh.network_id.clone();
+    let built = match fetched {
+        Ok((source, snapshot_json)) => {
+            let parameters = {
+                let net = net_arc.read().await;
+                warm_copy_refresh_applies(&net, refresh).then(|| runner_parameters(&net.runner))
+            };
+            match parameters {
+                None => Ok(None),
+                Some(parameters) => {
+                    let bytes =
+                        crate::node_loads::estimate_load_bytes(snapshot_json.len() as u64, 0);
+                    let permit = budget.acquire(bytes).await;
+                    let built = crate::node_loads::run_background({
+                        let source = source.clone();
+                        move || {
+                            let _importing = crate::node_loads::ImportActivity::begin();
+                            build(parameters, &source, snapshot_json)
+                        }
+                    })
+                    .await
+                    .unwrap_or_else(|error| Err(format!("refresh task failed: {error}")));
+                    built.map(|(runner, owner_step)| {
+                        Some((source, parameters, runner, owner_step, permit))
+                    })
+                }
+            }
+        }
+        Err(error) => Err(error),
+    };
+    let mut net = net_arc.write().await;
+    let mut let_go = None;
+    let mut permit = None;
+    let outcome = built.map(|built| {
+        built.and_then(|(source, parameters, runner, owner_step, held)| {
+            permit = Some(held);
+            match swap_in_warm_copy_refresh(
+                &mut net, refresh, parameters, &source, runner, owner_step,
+            ) {
+                WarmCopySwap::Swapped(note, retired) => {
+                    let_go = Some(retired);
+                    Some(note)
+                }
+                WarmCopySwap::Discarded(why, built) => {
+                    let_go = Some(built);
+                    nm_log!(
+                        "[info] Network {}: warm copy refresh from owner {} discarded: {}",
+                        network_id,
+                        source,
+                        why
+                    );
+                    None
+                }
+            }
+        })
+    });
+    net.warm_copy.refresh_in_flight = false;
+    let now = std::time::Instant::now();
+    match outcome {
+        Ok(Some(note)) => {
+            net.warm_copy.next_refresh_at = Some(now + refresh.interval);
+            nm_log!("[info] Network {}: {}", network_id, note);
+        }
+        Ok(None) => {}
+        Err(error) => {
+            net.warm_copy.next_refresh_at = Some(now + WARM_REFRESH_RETRY);
+            nm_err!(
+                "[warn] Warm copy of network {} not refreshed (retry in {} s; the copy keeps its state): {}",
+                network_id,
+                WARM_REFRESH_RETRY.as_secs(),
+                error
+            );
+        }
+    }
+    drop(net);
+    if let Some(runner) = let_go {
+        // A multi-GB runner is freed off the lock and the runtime.
+        let _ = tokio::task::spawn_blocking(move || drop(runner)).await;
+    }
+    // Both runners were alive until now: the load's memory is given back
+    // only once the one let go is freed.
+    drop(permit);
 }
 
 /// How often the owner backups' age is published and checked.
@@ -13629,73 +13778,14 @@ impl DistributedNode {
             return;
         }
         let fetched = self.fetch_warm_copy_source(&refresh).await;
-        let network_id = refresh.network_id.clone();
-        // A refresh is a load: admitted by the node's budget, built off the
-        // copy's lock on a pool of its own while the co-hosted networks'
-        // depth reductions wait, and swapped in only once it is whole.
-        let built = match fetched {
-            Ok((source, snapshot_json)) => {
-                let parameters = {
-                    let net = net_arc.read().await;
-                    warm_copy_refresh_applies(&net, &refresh)
-                        .then(|| runner_parameters(&net.runner))
-                };
-                match parameters {
-                    None => Ok(None),
-                    Some(parameters) => {
-                        let bytes =
-                            crate::node_loads::estimate_load_bytes(snapshot_json.len() as u64, 0);
-                        let permit = crate::node_loads::LoadBudget::node().acquire(bytes).await;
-                        let built = crate::node_loads::run_background({
-                            let source = source.clone();
-                            move || {
-                                let _importing = crate::node_loads::ImportActivity::begin();
-                                build_warm_copy_runner(parameters, &source, snapshot_json)
-                            }
-                        })
-                        .await
-                        .unwrap_or_else(|error| Err(format!("refresh task failed: {error}")));
-                        built.map(|(runner, owner_step)| Some((source, runner, owner_step, permit)))
-                    }
-                }
-            }
-            Err(error) => Err(error),
-        };
-        let mut net = net_arc.write().await;
-        let mut retired = None;
-        let outcome = built.map(|built| {
-            built.and_then(|(source, runner, owner_step, _permit)| {
-                swap_in_warm_copy_refresh(&mut net, &refresh, &source, runner, owner_step).map(
-                    |(note, old)| {
-                        retired = Some(old);
-                        note
-                    },
-                )
-            })
-        });
-        net.warm_copy.refresh_in_flight = false;
-        let now = std::time::Instant::now();
-        match outcome {
-            Ok(Some(note)) => {
-                net.warm_copy.next_refresh_at = Some(now + refresh.interval);
-                nm_log!("[info] Network {}: {}", network_id, note);
-            }
-            Ok(None) => {}
-            Err(error) => {
-                net.warm_copy.next_refresh_at = Some(now + WARM_REFRESH_RETRY);
-                nm_err!(
-                    "[warn] Warm copy of network {} not refreshed (retry in {} s; the copy keeps its state): {}",
-                    network_id,
-                    WARM_REFRESH_RETRY.as_secs(),
-                    error
-                );
-            }
-        }
-        drop(net);
-        if let Some(retired) = retired {
-            // A multi-GB runner is freed off the lock and the runtime.
-            let _ = tokio::task::spawn_blocking(move || drop(retired)).await;
-        }
+        apply_warm_copy_source(
+            &crate::node_loads::LoadBudget::node(),
+            &net_arc,
+            &refresh,
+            fetched,
+            build_warm_copy_runner,
+        )
+        .await;
     }
 
     /// The active owner chosen for a refresh and its live snapshot.
@@ -20537,7 +20627,7 @@ impl DistributedNode {
             };
             let mut net = net_arc.write().await;
             if !net.playing {
-                step_watch.idle(crate::step_watch::Idle::Paused);
+                step_watch.idle(stopped_network_idle(&net));
                 // Commands can change a paused network; keep readers current.
                 net.publish_activity();
                 drop(net);
@@ -20917,6 +21007,7 @@ impl DistributedNode {
             // preserve the configured bio depth exactly.
             load_hold.step(
                 crate::node_loads::depth_held_for_imports(),
+                crate::node_loads::imports_begun(),
                 &mut depth_controller,
                 depth_config,
             );
@@ -31724,9 +31815,10 @@ mod tests {
         let mut hold = LoadDepthHold::default();
         let mut depth = 3usize;
         let mut step = 10_000usize;
+        // No other import begins in this test: the count stays.
         let mut worker_step =
             |imports: bool, compute_ms: f32, desired: usize, depth: &mut usize| {
-                hold.step(imports, &mut controller, &config);
+                hold.step(imports, 1, &mut controller, &config);
                 step += 1;
                 let (next, _) =
                     controller.observe(&config, compute_ms, step, *depth, desired, now)?;
@@ -31758,6 +31850,38 @@ mod tests {
         // waiting for another 250-step warm-up.
         let lowered = (0..20).find_map(|_| worker_step(false, 500.0, 4, &mut depth));
         assert_eq!(lowered, Some(3));
+    }
+
+    /// Review of PR-6: the hold was sampled once per step, after it, so a
+    /// long step that contained a whole import (begun, ended and settled)
+    /// was measured as if nothing had run.
+    #[test]
+    fn a_step_that_contained_a_whole_import_is_held() {
+        let config = AarnnDepthControllerConfig {
+            enabled: true,
+            target_ms: 100.0,
+            warmup_steps: 250,
+            minimum_depth: 0,
+            cooldown_steps: 1,
+            cooldown: Duration::ZERO,
+        };
+        let mut controller = AarnnDepthController::default();
+        let mut hold = LoadDepthHold::default();
+        hold.step(false, 5, &mut controller, &config);
+        assert!(!hold.holds(true));
+        // During this step an import began, ran and settled: none runs or
+        // settles when the step ends, but the step was slowed by it.
+        hold.step(false, 6, &mut controller, &config);
+        assert!(
+            hold.holds(true),
+            "the step that contained an import is held"
+        );
+        assert!(!hold.holds(false), "a raise still applies");
+        // No import began during the next step: the hold ends and the
+        // controller measures afresh.
+        hold.step(false, 6, &mut controller, &config);
+        assert!(!hold.holds(true));
+        assert_eq!(controller.remeasure_steps, DEPTH_REMEASURE_STEPS_MAX);
     }
 
     #[test]
@@ -33267,6 +33391,26 @@ mod resource_pause_tests {
         assert!(ingress_playing(&net), "sensory input must see the resume");
     }
 
+    /// Review of PR-6: a network the pacer stopped for memory was counted
+    /// as paused on purpose; it is held for resources.
+    #[test]
+    fn the_step_watch_counts_a_resource_pause_as_held() {
+        use crate::step_watch::Idle;
+        let mut net = playing_network();
+        pause_for_resources(&mut net, "test: memory critical");
+        assert_eq!(stopped_network_idle(&net), Idle::Held);
+        let id = "resource-pause-step-watch-test";
+        let watch = crate::step_watch::register(id);
+        watch.idle(stopped_network_idle(&net));
+        let window = watch.roll(std::time::Instant::now() + Duration::from_secs(1));
+        crate::step_watch::retire(id, &watch);
+        assert!(window.held_secs >= 1.0, "{window:?}");
+        assert_eq!(window.paused_secs, 0.0, "{window:?}");
+        // Stopped by a command meanwhile: paused on purpose.
+        apply_control_to_managed_network(&mut net, proto::control_update::Action::Stop);
+        assert_eq!(stopped_network_idle(&net), Idle::Paused);
+    }
+
     #[test]
     fn an_operator_stop_during_a_resource_pause_is_kept() {
         let mut net = playing_network();
@@ -33535,6 +33679,151 @@ mod copy_discipline_tests {
             "one refresh at a time"
         );
         assert_eq!(net.runner.t, t);
+    }
+
+    /// Review of PR-6: the workers' refresh path after the fetch
+    /// ([`apply_warm_copy_source`], what `refresh_warm_copy` runs): the
+    /// node's budget admits it, it builds on a pool of its own while an
+    /// import holds depth, a failure keeps the copy whole, and a build that
+    /// a command's change has made stale is discarded.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_warm_copy_refresh_is_a_budgeted_load_that_keeps_the_copy_whole() {
+        use crate::node_loads::LoadBudget;
+        const MB: u64 = 1 << 20;
+        let runner = || {
+            Runner::new(
+                LIFParams::default(),
+                STDPParams::default(),
+                NetworkConfig::default(),
+                NeuronModel::Aarnn,
+                Learning::Aarnn,
+            )
+        };
+        let owner_json = |step: usize| {
+            let mut owner = runner();
+            owner.t = step;
+            // Trailing whitespace makes the payload large enough (33 MiB)
+            // for the budget to count it: small loads never wait.
+            serde_json::to_string(&owner.snapshot()).unwrap() + &" ".repeat(33 << 20)
+        };
+        let warm = Arc::new(RwLock::new(managed("net", runner(), &[], &[0, 1])));
+        let refresh = WarmRefreshRequest {
+            network_id: "net".to_owned(),
+            hosted: vec![0, 1],
+            config: None,
+            interval: Duration::from_secs(1800),
+        };
+        let held_step = warm.read().await.runner.t;
+        warm.write().await.warm_copy.refresh_in_flight = true;
+
+        // The budget is taken: the refresh waits before it builds.
+        let budget = LoadBudget::with_capacity(|| 1000 * MB);
+        let blocker = budget.acquire(900 * MB).await;
+        let seen = Arc::new(std::sync::Mutex::new(None));
+        let task = tokio::spawn({
+            let (budget, warm, refresh, seen) =
+                (budget.clone(), warm.clone(), refresh.clone(), seen.clone());
+            let json = owner_json(1234);
+            async move {
+                apply_warm_copy_source(
+                    &budget,
+                    &warm,
+                    &refresh,
+                    Ok(("owner".to_owned(), json)),
+                    move |parameters, source: &str, json| {
+                        *seen.lock().unwrap() = Some((
+                            std::thread::current().name().map(str::to_owned),
+                            crate::node_loads::depth_held_for_imports(),
+                        ));
+                        build_warm_copy_runner(parameters, source, json)
+                    },
+                )
+                .await
+            }
+        });
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(!task.is_finished(), "waits for the budget");
+        assert_eq!(budget.usage().2, 1, "one load waits");
+        assert!(seen.lock().unwrap().is_none(), "nothing built yet");
+        assert_eq!(warm.read().await.runner.t, held_step);
+        drop(blocker);
+        tokio::time::timeout(Duration::from_secs(60), task)
+            .await
+            .expect("admitted once the budget is free")
+            .unwrap();
+        let (thread, held) = seen.lock().unwrap().take().expect("built");
+        #[cfg(feature = "parallel")]
+        assert!(
+            thread.is_some_and(|name| name.starts_with("nm-import-")),
+            "built on a pool of its own"
+        );
+        #[cfg(not(feature = "parallel"))]
+        let _ = thread;
+        assert!(held, "co-hosted depth reductions wait while it builds");
+        assert_eq!(budget.usage(), (0, 0, 0), "the load's memory is given back");
+        {
+            let net = warm.read().await;
+            assert_eq!(net.warm_copy.refreshed_step, Some(1234));
+            assert_eq!(net.warm_copy.refreshed_from.as_deref(), Some("owner"));
+            assert!(!net.warm_copy.refresh_in_flight);
+            assert!(
+                net.warm_copy.next_refresh_at.expect("next refresh")
+                    > std::time::Instant::now() + Duration::from_secs(1000)
+            );
+        }
+
+        // A snapshot that does not decode: the copy keeps its state and
+        // retries sooner.
+        let (step, neurons) = {
+            let mut net = warm.write().await;
+            net.warm_copy.refresh_in_flight = true;
+            (net.runner.t, net.runner.total_neurons())
+        };
+        apply_warm_copy_source(
+            &budget,
+            &warm,
+            &refresh,
+            Ok(("owner".to_owned(), "{\"not\": \"a snapshot\"}".to_owned())),
+            build_warm_copy_runner,
+        )
+        .await;
+        {
+            let net = warm.read().await;
+            assert_eq!(net.runner.t, step);
+            assert_eq!(net.runner.total_neurons(), neurons);
+            assert_eq!(net.warm_copy.refreshed_step, Some(1234));
+            assert!(!net.warm_copy.refresh_in_flight);
+            let retry = net.warm_copy.next_refresh_at.expect("retry");
+            assert!(retry <= std::time::Instant::now() + WARM_REFRESH_RETRY);
+        }
+
+        // A command switches the copy's learning rule while the refresh
+        // builds: the built runner would undo it, so it is discarded.
+        warm.write().await.warm_copy.refresh_in_flight = true;
+        apply_warm_copy_source(
+            &budget,
+            &warm,
+            &refresh,
+            Ok(("owner".to_owned(), owner_json(5678))),
+            {
+                let warm = warm.clone();
+                move |parameters, source: &str, json| {
+                    warm.blocking_write().runner.set_learning(Learning::Stdp);
+                    build_warm_copy_runner(parameters, source, json)
+                }
+            },
+        )
+        .await;
+        {
+            let net = warm.read().await;
+            assert_eq!(
+                net.runner.learning,
+                Learning::Stdp,
+                "the command's change stays"
+            );
+            assert_eq!(net.warm_copy.refreshed_step, Some(1234), "not refreshed");
+            assert!(!net.warm_copy.refresh_in_flight);
+        }
     }
 
     fn transfer(snapshot_json: &str) -> Vec<Result<NetworkSnapshotChunk, Status>> {

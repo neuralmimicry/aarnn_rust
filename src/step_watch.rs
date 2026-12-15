@@ -17,8 +17,17 @@
 //! network stuck mid-step never reports a quiet window.
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
+
+/// A watch is plain counters: a worker that panicked while holding a lock
+/// leaves nothing half-done that the next window cannot overwrite, so a
+/// poisoned lock is used as it is rather than silencing the watch.
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
 
 /// At most this many gaps are kept per window (about 30 minutes at 60 Hz);
 /// later gaps only update the maximum and the step count.
@@ -33,9 +42,10 @@ pub struct NetworkStepWatch {
 /// Why a network does not step.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Idle {
-    /// On purpose: stopped, a warm copy, run by another executor.
+    /// On purpose: stopped by a command, a held warm copy, run by another
+    /// executor.
     Paused,
-    /// Held or paused by the resource pacer.
+    /// By the resource pacer: held, or stopped until memory recovers.
     Held,
 }
 
@@ -103,9 +113,7 @@ impl NetworkStepWatch {
 
     /// A step completed at `now`.
     pub fn record_step(&self, now: Instant, compute_ms: f32, depth: u32, desired_depth: u32) {
-        let Ok(mut window) = self.window.lock() else {
-            return;
-        };
+        let mut window = lock(&self.window);
         window.started.get_or_insert(now);
         window.end_idle(now);
         if let Some(previous) = window.last_step {
@@ -131,22 +139,19 @@ impl NetworkStepWatch {
     }
 
     fn idle_at(&self, now: Instant, why: Idle) {
-        if let Ok(mut window) = self.window.lock() {
-            window.started.get_or_insert(now);
-            window.last_step = None;
-            if window.idle_since.is_some_and(|(_, current)| current == why) {
-                return;
-            }
-            window.end_idle(now);
-            window.idle_since = Some((now, why));
+        let mut window = lock(&self.window);
+        window.started.get_or_insert(now);
+        window.last_step = None;
+        if window.idle_since.is_some_and(|(_, current)| current == why) {
+            return;
         }
+        window.end_idle(now);
+        window.idle_since = Some((now, why));
     }
 
     /// A depth decision was held back while another network loaded.
     pub fn note_depth_freeze(&self) {
-        if let Ok(mut window) = self.window.lock() {
-            window.depth_freezes += 1;
-        }
+        lock(&self.window).depth_freezes += 1;
     }
 
     /// Close the current window: summarise it, keep the summary for
@@ -154,9 +159,7 @@ impl NetworkStepWatch {
     /// on, so a stall that spans two windows is still measured.
     pub fn roll(&self, now: Instant) -> StepWatchSummary {
         let summary = {
-            let Ok(mut window) = self.window.lock() else {
-                return StepWatchSummary::default();
-            };
+            let mut window = lock(&self.window);
             let idle = window.end_idle(now);
             let mut gaps = std::mem::take(&mut window.gaps_ms);
             // A step still running (or stuck) counts with the time it has
@@ -201,18 +204,13 @@ impl NetworkStepWatch {
             };
             summary
         };
-        if let Ok(mut last) = self.last.lock() {
-            *last = summary.clone();
-        }
+        *lock(&self.last) = summary.clone();
         summary
     }
 
     /// The last closed window.
     pub fn last(&self) -> StepWatchSummary {
-        self.last
-            .lock()
-            .map(|last| last.clone())
-            .unwrap_or_default()
+        lock(&self.last).clone()
     }
 }
 
@@ -235,18 +233,16 @@ fn registry() -> &'static Mutex<HashMap<String, Arc<NetworkStepWatch>>> {
 /// watch of a previous worker of the same network.
 pub fn register(network_id: &str) -> Arc<NetworkStepWatch> {
     let watch = Arc::new(NetworkStepWatch::new());
-    if let Ok(mut registry) = registry().lock() {
-        registry.insert(network_id.to_owned(), Arc::clone(&watch));
-    }
+    lock(registry()).insert(network_id.to_owned(), Arc::clone(&watch));
     watch
 }
 
 /// The worker stopped. A newer worker's watch is kept.
 pub fn retire(network_id: &str, watch: &Arc<NetworkStepWatch>) {
-    if let Ok(mut registry) = registry().lock()
-        && registry
-            .get(network_id)
-            .is_some_and(|current| Arc::ptr_eq(current, watch))
+    let mut registry = lock(registry());
+    if registry
+        .get(network_id)
+        .is_some_and(|current| Arc::ptr_eq(current, watch))
     {
         registry.remove(network_id);
     }
@@ -254,21 +250,16 @@ pub fn retire(network_id: &str, watch: &Arc<NetworkStepWatch>) {
 
 /// The last closed window of a network, if it has a worker.
 pub fn last_summary(network_id: &str) -> Option<StepWatchSummary> {
-    let watch = registry().lock().ok()?.get(network_id).cloned()?;
+    let watch = lock(registry()).get(network_id).cloned()?;
     Some(watch.last())
 }
 
 /// Close every network's window, sorted by network id.
 pub fn roll_all(now: Instant) -> Vec<(String, StepWatchSummary)> {
-    let watches = registry()
-        .lock()
-        .map(|registry| {
-            registry
-                .iter()
-                .map(|(id, watch)| (id.clone(), Arc::clone(watch)))
-                .collect::<Vec<_>>()
-        })
-        .unwrap_or_default();
+    let watches = lock(registry())
+        .iter()
+        .map(|(id, watch)| (id.clone(), Arc::clone(watch)))
+        .collect::<Vec<_>>();
     let mut out = watches
         .into_iter()
         .map(|(id, watch)| (id, watch.roll(now)))
@@ -464,5 +455,22 @@ mod tests {
         assert!(last_summary(id).is_some());
         retire(id, &new);
         assert!(last_summary(id).is_none());
+    }
+
+    #[test]
+    fn a_watch_keeps_counting_after_a_panic_poisoned_it() {
+        let watch = Arc::new(NetworkStepWatch::new());
+        let poisoner = Arc::clone(&watch);
+        let _ = std::thread::spawn(move || {
+            let _window = poisoner.window.lock().unwrap();
+            panic!("test: a worker panics while it holds the watch");
+        })
+        .join();
+        assert!(watch.window.is_poisoned());
+        let t0 = Instant::now();
+        watch.record_step(t0, 1.0, 3, 3);
+        watch.record_step(t0 + Duration::from_millis(10), 1.0, 3, 3);
+        assert_eq!(watch.roll(t0 + Duration::from_millis(20)).steps, 2);
+        assert_eq!(watch.last().steps, 2);
     }
 }

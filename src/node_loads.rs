@@ -14,10 +14,11 @@
 //!   network through one serial worker).
 //! - [`run_background`]: the decode, the runner build and the import run off
 //!   the async runtime on a rayon pool of their own, one per load, whose
-//!   threads run at a lower CPU priority (`NM_IMPORT_NICE`). The stepping
-//!   networks' parallel work keeps the cores it had, and one load never runs
-//!   nested inside another load's parallel section (which would mix their
-//!   thread-local random generators and so the anatomy they build).
+//!   threads run at a lower CPU priority (`NM_IMPORT_NICE`) and come from
+//!   one node-wide share ([`ImportThreadShare`]). The stepping networks'
+//!   parallel work keeps its own pool, and one load never runs nested inside
+//!   another load's parallel section (which would mix their thread-local
+//!   random generators and so the anatomy they build).
 //! - [`ImportActivity`]: while a decode or an import runs, and for a settle
 //!   window after it, the depth controllers of the networks on this node do
 //!   not lower their depth. An import makes every co-hosted step slower for
@@ -99,9 +100,13 @@ struct BudgetState {
 
 impl BudgetState {
     /// Whether the load at `place` may start now. `usable_now` is what may
-    /// still be allocated without reaching the Warn band, as of now: it
-    /// counts the runners finished loads left resident, which the idle
-    /// sample does not.
+    /// still be allocated without reaching the Warn band, as of now. It
+    /// already counts the runners finished loads left resident, which the
+    /// idle sample does not, and what the running loads have allocated so
+    /// far. The running loads' full estimated peaks are counted against it
+    /// as well, since they may not have allocated them yet: a load still
+    /// fetching has allocated nothing. What they have allocated is counted
+    /// twice until they end, which errs toward waiting.
     fn admits(&self, place: Place, bytes: u64, usable_now: Option<u64>, now: Instant) -> bool {
         if self.running == 0 {
             // Nothing else is loading: the oldest waiting load starts, even
@@ -109,9 +114,8 @@ impl BudgetState {
             // overtaking it.
             return self.waiting.keys().next() == Some(&place);
         }
-        let capacity = usable_now.map_or(self.idle_capacity, |usable| {
-            self.idle_capacity.min(self.in_use.saturating_add(usable))
-        });
+        let capacity =
+            usable_now.map_or(self.idle_capacity, |usable| self.idle_capacity.min(usable));
         if self.in_use.saturating_add(bytes) > capacity {
             return false;
         }
@@ -188,7 +192,7 @@ impl LoadBudget {
     }
 
     #[cfg(test)]
-    fn with_capacity(capacity: impl Fn() -> u64 + Send + Sync + 'static) -> Arc<Self> {
+    pub(crate) fn with_capacity(capacity: impl Fn() -> u64 + Send + Sync + 'static) -> Arc<Self> {
         Self::with_memory(capacity, || None)
     }
 
@@ -308,6 +312,10 @@ impl LoadBudget {
 }
 
 static ACTIVE_IMPORTS: AtomicUsize = AtomicUsize::new(0);
+/// Imports begun on this node so far: a step during which one began was
+/// slowed by it, even if the import has ended and settled by the time the
+/// step ends.
+static IMPORTS_BEGUN: AtomicU64 = AtomicU64::new(0);
 /// Milliseconds since [`epoch`] at which the last import ended (0: none).
 static LAST_IMPORT_END_MS: AtomicU64 = AtomicU64::new(0);
 static DEPTH_FREEZES: AtomicU64 = AtomicU64::new(0);
@@ -340,6 +348,7 @@ impl ImportActivity {
     pub fn begin() -> Self {
         let _ = epoch();
         ACTIVE_IMPORTS.fetch_add(1, Ordering::SeqCst);
+        IMPORTS_BEGUN.fetch_add(1, Ordering::SeqCst);
         Self(())
     }
 }
@@ -355,6 +364,13 @@ impl Drop for ImportActivity {
 /// Loads in progress on this node.
 pub fn active_imports() -> usize {
     ACTIVE_IMPORTS.load(Ordering::SeqCst)
+}
+
+/// Imports begun on this node so far. A simulation worker compares it from
+/// one step to the next: an import that began and ended within one long
+/// step still slowed that step.
+pub fn imports_begun() -> u64 {
+    IMPORTS_BEGUN.load(Ordering::SeqCst)
 }
 
 /// Whether depth reductions are held now: an import is in progress, or one
@@ -379,26 +395,115 @@ pub fn note_depth_freeze() -> u64 {
     DEPTH_FREEZES.fetch_add(1, Ordering::Relaxed) + 1
 }
 
-/// `NM_IMPORT_THREADS`: threads of each load's pool (default half the
-/// shared pool, at least one).
+fn env_threads(name: &str) -> Option<usize> {
+    std::env::var(name)
+        .ok()
+        .and_then(|value| value.trim().parse::<usize>().ok())
+        .filter(|threads| *threads > 0)
+}
+
+/// `NM_IMPORT_THREADS_TOTAL`: the import threads all of the node's loads
+/// share (default half the shared pool, at least one).
+fn import_threads_total() -> usize {
+    let total = env_threads("NM_IMPORT_THREADS_TOTAL");
+    #[cfg(feature = "parallel")]
+    let total = total.unwrap_or_else(|| (rayon::current_num_threads() / 2).max(1));
+    #[cfg(not(feature = "parallel"))]
+    let total = total.unwrap_or(1);
+    total
+}
+
+/// `NM_IMPORT_THREADS`: the threads one load asks for (default the node's
+/// whole share, [`import_threads_total`]). It gets what is left of the
+/// share, at least one.
 fn import_threads() -> usize {
     static THREADS: OnceLock<usize> = OnceLock::new();
     *THREADS.get_or_init(|| {
-        let threads = std::env::var("NM_IMPORT_THREADS")
-            .ok()
-            .and_then(|value| value.trim().parse::<usize>().ok())
-            .filter(|threads| *threads > 0);
-        #[cfg(feature = "parallel")]
-        let threads = threads.unwrap_or_else(|| (rayon::current_num_threads() / 2).max(1));
-        #[cfg(not(feature = "parallel"))]
-        let threads = threads.unwrap_or(1);
+        let share = ImportThreadShare::node();
+        let threads = env_threads("NM_IMPORT_THREADS").unwrap_or(share.total);
         nm_log!(
-            "[info] Network imports run on {} thread(s) per load at nice {}",
+            "[info] Network imports run on up to {} thread(s) each, {} shared across the node's loads (at least one per load), at nice {}",
             threads,
+            share.total,
             import_nice()
         );
         threads
     })
+}
+
+/// The import threads of one node. Each load takes its threads from this
+/// share when it starts: what it asks for, at most what is left, and at
+/// least one. So the node's imports together hold at most `total` threads,
+/// plus one for each load that starts while the share is taken: a load
+/// never waits for another load's threads (a small load would otherwise
+/// queue behind a large import again), and on a node with N cores ten loads
+/// at once hold N/2 + 9 threads, not ten pools of N/2.
+pub struct ImportThreadShare {
+    total: usize,
+    held: AtomicUsize,
+}
+
+/// Threads taken from an [`ImportThreadShare`]; given back when dropped.
+struct ImportThreads<'a> {
+    share: &'a ImportThreadShare,
+    threads: usize,
+}
+
+impl Drop for ImportThreads<'_> {
+    fn drop(&mut self) {
+        self.share.held.fetch_sub(self.threads, Ordering::SeqCst);
+    }
+}
+
+impl ImportThreadShare {
+    pub fn new(total: usize) -> Self {
+        Self {
+            total: total.max(1),
+            held: AtomicUsize::new(0),
+        }
+    }
+
+    /// The node's share ([`import_threads_total`]).
+    pub fn node() -> &'static Self {
+        static SHARE: OnceLock<ImportThreadShare> = OnceLock::new();
+        SHARE.get_or_init(|| Self::new(import_threads_total()))
+    }
+
+    /// Threads the node's loads hold now.
+    #[cfg(test)]
+    fn held(&self) -> usize {
+        self.held.load(Ordering::SeqCst)
+    }
+
+    fn take(&self, want: usize) -> ImportThreads<'_> {
+        let want = want.max(1);
+        let mut held = self.held.load(Ordering::SeqCst);
+        loop {
+            let threads = want.min(self.total.saturating_sub(held)).max(1);
+            match self.held.compare_exchange_weak(
+                held,
+                held + threads,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            ) {
+                Ok(_) => {
+                    return ImportThreads {
+                        share: self,
+                        threads,
+                    };
+                }
+                Err(now) => held = now,
+            }
+        }
+    }
+
+    /// Runs `work` on a pool of its own ([`run_on_own_pool`]) with the
+    /// threads it gets from this share (`want` at most, at least one), and
+    /// blocks until it returns.
+    pub fn run<R: Send>(&self, want: usize, work: impl FnOnce() -> R + Send) -> R {
+        let threads = self.take(want);
+        run_on_own_pool(threads.threads, work)
+    }
 }
 
 /// `NM_IMPORT_NICE` (0-19, default 10): CPU priority of the import threads.
@@ -455,14 +560,15 @@ pub fn run_on_own_pool<R: Send>(threads: usize, work: impl FnOnce() -> R + Send)
     work()
 }
 
-/// Runs `work` off the async runtime on a pool of its own
-/// ([`run_on_own_pool`], `NM_IMPORT_THREADS` threads at `NM_IMPORT_NICE`).
-/// The whole closure runs on one thread, so a thread-local generator it
-/// seeds (the import seeds `fastrand`) is the one it then draws from.
+/// Runs `work` off the async runtime on a pool of its own, with threads
+/// from the node's import share ([`ImportThreadShare::run`]) at
+/// `NM_IMPORT_NICE`. The whole closure runs on one thread, so a
+/// thread-local generator it seeds (the import seeds `fastrand`) is the one
+/// it then draws from.
 pub async fn run_background<R: Send + 'static>(
     work: impl FnOnce() -> R + Send + 'static,
 ) -> Result<R, tokio::task::JoinError> {
-    tokio::task::spawn_blocking(move || run_on_own_pool(import_threads(), work)).await
+    tokio::task::spawn_blocking(move || ImportThreadShare::node().run(import_threads(), work)).await
 }
 
 /// Tells the node's command loop that a network's load finished, however
@@ -731,22 +837,39 @@ mod tests {
         assert!(state.admits((now, 1), 5000 * MB, None, now));
     }
 
+    /// Review of PR-6: the oldest waiting load must start when the node goes
+    /// idle even if a younger one is woken first. Waiters are woken in the
+    /// order they began waiting, so the oversize load here is a retry: it
+    /// keeps the place it first had but waits behind the younger load.
+    /// Under the old rule (any load may start once nothing runs) the younger
+    /// load, woken first, starts and the oversize one waits again.
     #[tokio::test]
     async fn an_oversize_load_is_not_overtaken_when_the_node_goes_idle() {
         let budget = LoadBudget::with_capacity(|| 1000 * MB);
         let running = budget.acquire(600 * MB).await;
-        let oversize = tokio::spawn({
+        // The oversize load asks first; its fetch fails and it gives up.
+        let first_try = tokio::spawn({
             let budget = budget.clone();
-            async move { budget.acquire(5000 * MB).await }
+            async move { budget.acquire_for(Some(("fly", 7)), 5000 * MB).await }
         });
         tokio::time::sleep(Duration::from_millis(30)).await;
+        first_try.abort();
+        assert!(matches!(first_try.await, Err(error) if error.is_cancelled()));
+        assert_eq!(budget.usage(), (600 * MB, 1, 0));
+        // A younger load starts waiting, then the retry of the oversize one.
         let younger = tokio::spawn({
             let budget = budget.clone();
             async move { budget.acquire(500 * MB).await }
         });
         tokio::time::sleep(Duration::from_millis(30)).await;
+        let oversize = tokio::spawn({
+            let budget = budget.clone();
+            async move { budget.acquire_for(Some(("fly", 7)), 5000 * MB).await }
+        });
+        tokio::time::sleep(Duration::from_millis(30)).await;
         assert_eq!(budget.usage(), (600 * MB, 1, 2));
-        // Both wake when the node goes idle; only the oldest may start.
+        // Both wake when the node goes idle, the younger first; only the
+        // oldest may start.
         drop(running);
         let oversize = tokio::time::timeout(Duration::from_secs(1), oversize)
             .await
@@ -776,13 +899,64 @@ mod tests {
             ..BudgetState::default()
         };
         // The idle sample (10 GB) still has room, but runners that finished
-        // loads left resident have taken the headroom: it waits.
-        assert!(!state.admits((now, 1), 2500 * MB, Some(2000 * MB), now));
-        assert!(state.admits((now, 1), 2500 * MB, Some(3000 * MB), now));
+        // loads left resident have taken the headroom: it waits until the
+        // running load's 3 GB and its own 2.5 GB fit in what is left.
+        assert!(!state.admits((now, 1), 2500 * MB, Some(5000 * MB), now));
+        assert!(state.admits((now, 1), 2500 * MB, Some(5500 * MB), now));
         assert!(
             !state.admits((now, 1), 7500 * MB, Some(1 << 50), now),
             "never beyond the idle sample"
         );
+    }
+
+    /// Review of PR-6: 10 GB usable above the Warn band; load A finished
+    /// and left 3 GB resident, load B (4 GB) still fetches and has
+    /// allocated nothing. A third load of 4 GB must wait: 3 + 4 + 4 GB would
+    /// bring the node into Warn. The old rule compared the new load with
+    /// what was free now (7 GB) and admitted it.
+    #[tokio::test]
+    async fn admission_counts_what_running_loads_have_yet_to_allocate() {
+        let resident = Arc::new(AtomicU64::new(0));
+        let usable_above_warn = 10_000 * MB;
+        let budget = LoadBudget::with_memory(|| 10_000 * MB, {
+            let resident = Arc::clone(&resident);
+            move || Some(usable_above_warn - resident.load(Ordering::SeqCst))
+        });
+        let a = budget.acquire(3000 * MB).await;
+        // A's runner is built and stays: its memory is no longer free.
+        resident.store(3000 * MB, Ordering::SeqCst);
+        drop(a);
+        let b = budget.acquire(4000 * MB).await;
+        let c = tokio::spawn({
+            let budget = budget.clone();
+            async move { budget.acquire(4000 * MB).await }
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(
+            !c.is_finished(),
+            "B's 4 GB are not allocated yet but will be: C would push the node into Warn"
+        );
+        assert_eq!(budget.usage(), (4000 * MB, 1, 1));
+        // B ends: nothing else runs, so C, the oldest waiting load, starts.
+        drop(b);
+        let c = tokio::time::timeout(Duration::from_secs(1), c)
+            .await
+            .expect("nothing else runs: it starts")
+            .unwrap();
+        drop(c);
+        // Beside a load whose 4 GB are not allocated yet, a load starts
+        // only if both peaks fit in the 7 GB free.
+        let b = budget.acquire(4000 * MB).await;
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), budget.acquire(3500 * MB))
+                .await
+                .is_err(),
+            "4 + 3.5 GB do not fit in 7 GB"
+        );
+        let fits = tokio::time::timeout(Duration::from_millis(100), budget.acquire(2000 * MB))
+            .await
+            .expect("4 + 2 GB fit in 7 GB");
+        drop((b, fits));
     }
 
     #[tokio::test]
@@ -895,6 +1069,64 @@ mod tests {
         assert_eq!(b_draw, first_draw(2));
     }
 
+    /// Review of PR-6: loads that each built a pool of half the shared pool
+    /// took most of the CPU together. Ten loads at once now share the
+    /// node's import threads: the first takes what it asks for, the others
+    /// one thread each, and none of them waits for another to finish.
+    #[test]
+    fn many_concurrent_loads_share_the_nodes_import_threads() {
+        const LOADS: usize = 10;
+        let share = Arc::new(ImportThreadShare::new(4));
+        let arrived = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+        let loads = (0..LOADS)
+            .map(|_| {
+                let (share, arrived, peak) =
+                    (Arc::clone(&share), Arc::clone(&arrived), Arc::clone(&peak));
+                std::thread::spawn(move || {
+                    share.clone().run(4, move || {
+                        // Every load runs at once: none waits for another's
+                        // threads.
+                        arrived.fetch_add(1, Ordering::SeqCst);
+                        let deadline = Instant::now() + Duration::from_secs(10);
+                        while arrived.load(Ordering::SeqCst) < LOADS {
+                            assert!(Instant::now() < deadline, "a load waited for threads");
+                            std::thread::sleep(Duration::from_millis(1));
+                        }
+                        peak.fetch_max(share.held(), Ordering::SeqCst);
+                        let name = std::thread::current().name().map(str::to_owned);
+                        #[cfg(feature = "parallel")]
+                        let threads = rayon::current_num_threads();
+                        #[cfg(not(feature = "parallel"))]
+                        let threads = 1;
+                        (threads, name)
+                    })
+                })
+            })
+            .collect::<Vec<_>>();
+        let mut threads = Vec::new();
+        for load in loads {
+            let (count, name) = load.join().unwrap();
+            #[cfg(feature = "parallel")]
+            assert!(
+                name.is_some_and(|name| name.starts_with("nm-import-")),
+                "each load runs on a pool of its own"
+            );
+            #[cfg(not(feature = "parallel"))]
+            let _ = name;
+            threads.push(count);
+        }
+        threads.sort_unstable();
+        #[cfg(feature = "parallel")]
+        assert_eq!(threads, [1, 1, 1, 1, 1, 1, 1, 1, 1, 4]);
+        // 4 + 9 threads, against 40 for ten pools of four.
+        assert_eq!(peak.load(Ordering::SeqCst), 4 + LOADS - 1);
+        assert_eq!(share.held(), 0, "every load gave its threads back");
+        // Alone, a load gets what it asks for.
+        #[cfg(feature = "parallel")]
+        assert_eq!(share.run(4, rayon::current_num_threads), 4);
+    }
+
     #[test]
     fn the_depth_hold_ends_after_the_settle_window() {
         assert!(hold_applies(1, 0, 5_000, 10_000), "an import runs");
@@ -903,7 +1135,9 @@ mod tests {
         assert!(!hold_applies(0, 1_000, 11_001, 10_000), "settled: ended");
         // Other tests may run imports concurrently; only check monotone
         // facts about the global counter.
+        let begun = imports_begun();
         let activity = ImportActivity::begin();
+        assert!(imports_begun() > begun, "an import began");
         assert!(active_imports() >= 1);
         assert!(depth_held_for_imports());
         drop(activity);
