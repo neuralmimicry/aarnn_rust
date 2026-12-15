@@ -11153,11 +11153,78 @@ fn managed_network_resource_snapshot(
             depth_reductions: network.capacity.depth_reductions,
             depth_holds: network.capacity.depth_holds,
             playing: network.playing,
+            ..step_watch_resources(&network.id)
         },
         redundant_neurons,
         current_depth: network.runner.net.aarnn_layer_depth as u32,
         desired_depth: network.desired_aarnn_depth,
         desired_dt: network.runner.lif.dt,
+    }
+}
+
+/// Per-network step gaps and depth the workers report in their heartbeats
+/// (`crate::step_watch`), as Prometheus text with `network` and `node`
+/// labels.
+fn network_step_watch_prometheus(
+    metrics: &HashMap<String, HashMap<String, NetworkResources>>,
+) -> String {
+    use std::fmt::Write;
+    let esc = |value: &str| value.replace('\\', "\\\\").replace('"', "\\\"");
+    let mut rows = metrics
+        .iter()
+        .flat_map(|(network, nodes)| {
+            nodes
+                .iter()
+                .map(move |(node, resources)| (network.as_str(), node.as_str(), resources))
+        })
+        .collect::<Vec<_>>();
+    rows.sort_by(|a, b| (a.0, a.1).cmp(&(b.0, b.1)));
+    let mut out = String::new();
+    let series: [(&str, &str, fn(&NetworkResources) -> f64); 4] = [
+        (
+            "aarnn_network_step_gap_p99_ms",
+            "99th percentile wall time between two completed steps over the worker's last step-watch window.",
+            |r| f64::from(r.step_gap_p99_ms),
+        ),
+        (
+            "aarnn_network_step_gap_max_ms",
+            "Longest wall time between two completed steps over the worker's last step-watch window.",
+            |r| f64::from(r.step_gap_max_ms),
+        ),
+        (
+            "aarnn_network_aarnn_depth",
+            "AARNN depth the worker runs the network at.",
+            |r| f64::from(r.current_aarnn_depth),
+        ),
+        (
+            "aarnn_network_desired_aarnn_depth",
+            "AARNN depth the network is configured for.",
+            |r| f64::from(r.desired_aarnn_depth),
+        ),
+    ];
+    for (name, help, value) in series {
+        let _ = writeln!(out, "# HELP {name} {help}");
+        let _ = writeln!(out, "# TYPE {name} gauge");
+        for (network, node, resources) in &rows {
+            let _ = writeln!(
+                out,
+                "{name}{{network=\"{}\",node=\"{}\"}} {}",
+                esc(network),
+                esc(node),
+                value(resources)
+            );
+        }
+    }
+    out
+}
+
+/// The step watchdog's last window of a network, as heartbeat fields.
+fn step_watch_resources(network_id: &str) -> NetworkResources {
+    let summary = crate::step_watch::last_summary(network_id).unwrap_or_default();
+    NetworkResources {
+        step_gap_p99_ms: summary.gap_p99_ms,
+        step_gap_max_ms: summary.gap_max_ms,
+        ..NetworkResources::default()
     }
 }
 
@@ -16712,6 +16779,9 @@ impl DistributedNode {
                         .capacity
                         .policy
                         .prometheus(&config, &provider, &nodes, &networks);
+                    body.push_str(&network_step_watch_prometheus(
+                        &state.network_runtime_metrics,
+                    ));
                     body.push_str(&crate::cluster_lock::prometheus_text());
                     (
                         [(
@@ -18773,6 +18843,7 @@ impl DistributedNode {
             output_capacity,
             autosave_capacity
         );
+        crate::step_watch::spawn_roller(node_id.clone(), shutdown.clone());
 
         loop {
             if *shutdown.borrow() {
@@ -18983,6 +19054,7 @@ impl DistributedNode {
         let mut pacer = crate::monitor::Pacer::new(format!("node {node_id} network {network_id}"));
         let depth_config = aarnn_depth_controller_config();
         let mut depth_controller = AarnnDepthController::default();
+        let step_watch = crate::step_watch::register(&network_id);
         // Lock-step under routed delivery: the layers this host is sent, as
         // of (tick, derived at).
         let mut routed_wait: Option<(
@@ -19007,6 +19079,7 @@ impl DistributedNode {
                     }
                 }
                 crate::monitor::PaceAction::Hold(pause) => {
+                    step_watch.idle();
                     // Commands can change a held network; keep readers
                     // current without waiting for the Runner lock.
                     if let Ok(net) = net_arc.try_read() {
@@ -19019,6 +19092,7 @@ impl DistributedNode {
                     continue;
                 }
                 crate::monitor::PaceAction::Pause(reason) => {
+                    step_watch.idle();
                     let mut net = net_arc.write().await;
                     pause_for_resources(&mut net, &reason);
                     net.publish_activity();
@@ -19060,6 +19134,7 @@ impl DistributedNode {
             };
             let mut net = net_arc.write().await;
             if !net.playing {
+                step_watch.idle();
                 // Commands can change a paused network; keep readers current.
                 net.publish_activity();
                 drop(net);
@@ -19379,6 +19454,12 @@ impl DistributedNode {
                 };
             }
             net.publish_activity();
+            step_watch.record_step(
+                std::time::Instant::now(),
+                compute_ms,
+                net.runner.net.aarnn_layer_depth as u32,
+                net.desired_aarnn_depth,
+            );
 
             if let (Some(identity), Some(sensory)) = (
                 consumed_sensory_identity.as_ref(),
@@ -19503,6 +19584,7 @@ impl DistributedNode {
                 _ = tokio::time::sleep(Duration::from_millis(1)) => {}
             }
         }
+        crate::step_watch::retire(&network_id, &step_watch);
         nm_log!(
             "[info] Network {} worker stopped on node {}",
             network_id,

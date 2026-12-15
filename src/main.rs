@@ -118,6 +118,7 @@ mod stable_runtime_bootstrap;
 mod stable_shard_dispatch;
 mod stable_shard_transport;
 mod stable_worker;
+mod step_watch;
 mod stimuli;
 #[cfg(feature = "superdense_executor")]
 mod superdense;
