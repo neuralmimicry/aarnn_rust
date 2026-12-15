@@ -3223,6 +3223,27 @@ impl AsRef<[u8]> for HeldNetworkPayload {
     }
 }
 
+impl Drop for HeldNetworkPayload {
+    /// Freeing a large checkpoint takes milliseconds (8 ms for a 330 MB fly
+    /// and its positions), and its last reference is often dropped under the
+    /// cluster lock: a replaced entry, a superseded queued load. A large
+    /// payload is freed on a short-lived thread instead.
+    fn drop(&mut self) {
+        if self.payload.len() <= SMALL_HELD_PAYLOAD_BYTES {
+            return;
+        }
+        let parts = (
+            std::mem::take(&mut self.payload),
+            std::mem::take(&mut self.placement_locations),
+            std::mem::take(&mut self.configured_counts),
+        );
+        // If no thread can be started the parts are freed here.
+        let _ = std::thread::Builder::new()
+            .name("nm-free-payload".to_owned())
+            .spawn(move || drop(parts));
+    }
+}
+
 /// The orchestrator's held network payloads by network ID. Entries are
 /// prepared and shared, so a placement pass can keep using a payload (and
 /// its projections) without copying or parsing it while the map changes.
@@ -20594,19 +20615,21 @@ impl DistributedNeuromorphic for DistributedNode {
         &self,
         request: Request<NetworkUpdateRequest>,
     ) -> Result<Response<NetworkUpdateResponse>, Status> {
-        let req = request.into_inner();
+        let mut req = request.into_inner();
         let network_id = req.network_id.clone();
-        // The payload is prepared and validated before the cluster lock is
-        // taken: under it only cached projections are read and the prepared
-        // payload is published (see `HeldNetworkPayload`).
-        let config_update_payload = match req.update.as_ref() {
+        // The payload is taken out of the request and prepared and validated
+        // before the cluster lock is taken: under it only cached projections
+        // are read and the prepared payload is published (see
+        // `HeldNetworkPayload`). Even freeing the request's copy of a 330 MB
+        // checkpoint under the lock took 17 ms.
+        let config_update_payload = match req.update.as_mut() {
             Some(proto::network_update_request::Update::Config(config_update))
                 if !config_update.config_json.is_empty() =>
             {
-                let requested = HeldNetworkPayload::prepare_off_lock(
-                    String::from_utf8_lossy(&config_update.config_json).into_owned(),
-                )
-                .await;
+                let bytes = std::mem::take(&mut config_update.config_json);
+                let payload = String::from_utf8(bytes)
+                    .unwrap_or_else(|error| String::from_utf8_lossy(error.as_bytes()).into_owned());
+                let requested = HeldNetworkPayload::prepare_off_lock(payload).await;
                 let held = match self
                     .maybe_refresh_manual_transition_payload(&network_id, &requested)
                     .await
