@@ -40,6 +40,160 @@ pub enum BoundaryExchange {
     /// No boundary exchange: remote layers stay at their initial state.
     /// Shows that a network's shards depend on the boundary at all.
     Isolated,
+    /// [`BoundaryExchange::Staged`] limited to what each shard reads
+    /// ([`LayerReadModel::reads`]): layers it does not read are not staged,
+    /// and membrane voltages only where it reads them. This is routed spike
+    /// delivery (`NM_SPIKE_ROUTING=consumers` in `distributed.rs`).
+    Routed,
+    /// Only the synaptic boundary ([`LayerReadModel::synaptic_reads`]),
+    /// ignoring brain-wide reductions. Not a transport: it shows which
+    /// brain-wide reads a network depends on.
+    SynapticOnly,
+}
+
+/// What a layer shard reads of a hidden layer another shard computes.
+/// Ordered by content: each level includes the one before it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum RemoteLayerRead {
+    /// Not read: admitting the layer changes only this shard's copy of it,
+    /// which nothing this shard computes reads.
+    #[default]
+    None,
+    /// The spike vector and the state the kernel derives from it on
+    /// admission (delay history, STP release frame, plasticity traces).
+    Spikes,
+    /// Spikes plus membrane voltages (graded release and graded traces).
+    SpikesAndMembrane,
+}
+
+/// Per hidden layer, whether it holds cells that a brain-wide reduction of
+/// the kernel reads ([`Runner::layer_shard_cell_roles`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LayerShardCellRoles {
+    /// A cell of a modulatory pool (environmental neuromodulator drive).
+    pub modulatory_pool: Vec<bool>,
+    /// A neuromodulatory-type cell (volume transmission source).
+    pub neuromod_type: Vec<bool>,
+    /// A cell of the modulatory-cell mask (plasticity gate).
+    pub modulatory_mask: Vec<bool>,
+}
+
+/// Which state of each hidden layer a layer shard of one network reads,
+/// derived from the network's configuration and topology.
+///
+/// A shard computing the execution layers `range` (see [`LayerShardGroup`])
+/// reads, of the layers outside it:
+/// - the synaptic boundary: the layer before `range.start` (feed-forward
+///   synapses and their delay history, STP and traces) and the layer at
+///   `range.end` (feedback synapses), with membrane voltages for graded
+///   release. Recurrent synapses and gap junctions are intra-layer, and no
+///   synapse joins non-adjacent layers (the weight store has no such
+///   matrix), so growth cannot add another boundary;
+/// - the output source layer: all of it when the shard computes the
+///   output stage, and otherwise what drives the shard's local copy of the
+///   output stage ([`Runner::layer_shard_output_stage_input`]);
+/// - every layer a brain-wide reduction reads
+///   ([`Runner::layer_shard_brain_wide_reads`]), on every shard.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LayerReadModel {
+    pub num_hidden_layers: usize,
+    /// Execution layer whose shard computes the output stage: the output
+    /// source layer, or `num_hidden_layers` with biological I/O.
+    pub output_stage_layer: usize,
+    /// Hidden layer the output stage reads.
+    pub output_source_layer: usize,
+    /// What a shard that does not compute the output stage reads of the
+    /// output source layer ([`Runner::layer_shard_output_stage_input`]).
+    pub local_output_stage_input: RemoteLayerRead,
+    /// When set, the model cannot bound the reads of this configuration
+    /// ([`Runner::layer_shard_routing_blocker`]): every shard reads every
+    /// layer in full, as with broadcast delivery.
+    pub broadcast_reason: Option<&'static str>,
+    /// Per hidden layer, read by every shard.
+    pub brain_wide: Vec<RemoteLayerRead>,
+    /// Why `brain_wide` reads anything (for logs).
+    pub brain_wide_reasons: Vec<&'static str>,
+}
+
+impl LayerReadModel {
+    /// Derive the model from the runner's configuration and topology as its
+    /// next step will read them. Costs one pass over the cells (two while
+    /// volume transmission is on, as the kernel's own step does).
+    pub fn from_runner(runner: &Runner) -> Self {
+        let cells = runner.layer_shard_cell_roles();
+        let num_hidden_layers = runner.net.num_hidden_layers;
+        let (_, output_source_layer) = runner.get_io_layers();
+        let output_stage_layer = if runner.net.io_channels_are_biological {
+            num_hidden_layers
+        } else {
+            output_source_layer
+        };
+        let (brain_wide, brain_wide_reasons) = runner.layer_shard_brain_wide_reads(&cells);
+        Self {
+            num_hidden_layers,
+            output_stage_layer,
+            output_source_layer,
+            local_output_stage_input: runner.layer_shard_output_stage_input(),
+            broadcast_reason: runner.layer_shard_routing_blocker(),
+            brain_wide,
+            brain_wide_reasons,
+        }
+    }
+
+    /// What a shard computing `range` reads of each hidden layer; `None`
+    /// for the layers it computes.
+    pub fn reads(&self, range: &Range<usize>) -> Vec<RemoteLayerRead> {
+        if self.broadcast_reason.is_some() {
+            return (0..self.num_hidden_layers)
+                .map(|layer| {
+                    if range.contains(&layer) {
+                        RemoteLayerRead::None
+                    } else {
+                        RemoteLayerRead::SpikesAndMembrane
+                    }
+                })
+                .collect();
+        }
+        let mut reads = self.synaptic_reads(range);
+        for (layer, read) in reads.iter_mut().enumerate() {
+            if !range.contains(&layer) {
+                *read = (*read).max(self.brain_wide.get(layer).copied().unwrap_or_default());
+            }
+        }
+        reads
+    }
+
+    /// The synaptic part of [`LayerReadModel::reads`].
+    pub fn synaptic_reads(&self, range: &Range<usize>) -> Vec<RemoteLayerRead> {
+        let hidden = self.num_hidden_layers;
+        let mut reads = vec![RemoteLayerRead::None; hidden];
+        let mut boundary = |layer: usize, level: RemoteLayerRead| {
+            if layer < hidden && !range.contains(&layer) {
+                reads[layer] = reads[layer].max(level);
+            }
+        };
+        if range.is_empty() {
+            return reads;
+        }
+        if let Some(upstream) = range.start.checked_sub(1) {
+            boundary(upstream, RemoteLayerRead::SpikesAndMembrane);
+        }
+        boundary(range.end, RemoteLayerRead::SpikesAndMembrane);
+        let output_input = if range.contains(&self.output_stage_layer) {
+            RemoteLayerRead::SpikesAndMembrane
+        } else {
+            self.local_output_stage_input
+        };
+        boundary(self.output_source_layer, output_input);
+        reads
+    }
+
+    /// Whether any shard's reads depend on more than the synaptic boundary.
+    pub fn has_brain_wide_reads(&self) -> bool {
+        self.brain_wide
+            .iter()
+            .any(|read| *read != RemoteLayerRead::None)
+    }
 }
 
 /// Execution layers of a network: hidden layers plus the separate output
@@ -71,6 +225,10 @@ pub struct LayerShardGroup {
     ranges: Vec<Range<usize>>,
     output_owner: usize,
     exchange: BoundaryExchange,
+    /// Remote layer frames a routed exchange did not stage.
+    skipped_frames: u64,
+    /// Membrane payloads a routed exchange dropped (spikes still staged).
+    stripped_membranes: u64,
 }
 
 impl LayerShardGroup {
@@ -117,7 +275,15 @@ impl LayerShardGroup {
             ranges,
             output_owner,
             exchange,
+            skipped_frames: 0,
+            stripped_membranes: 0,
         })
+    }
+
+    /// Remote layer frames not staged and membrane payloads dropped by a
+    /// routed exchange so far.
+    pub fn routed_savings(&self) -> (u64, u64) {
+        (self.skipped_frames, self.stripped_membranes)
     }
 
     pub fn shards(&self) -> &[Runner] {
@@ -155,11 +321,37 @@ impl LayerShardGroup {
             } else {
                 self.remote_frames(i)
             };
+            let reads = match self.exchange {
+                BoundaryExchange::Routed => {
+                    LayerReadModel::from_runner(&self.shards[i]).reads(&self.ranges[i])
+                }
+                BoundaryExchange::SynapticOnly => {
+                    LayerReadModel::from_runner(&self.shards[i]).synaptic_reads(&self.ranges[i])
+                }
+                _ => Vec::new(),
+            };
             let shard = &mut self.shards[i];
             match self.exchange {
                 BoundaryExchange::Staged => {
                     for (layer, spikes, membrane_v) in &frames {
                         shard.stage_remote_layer(*layer, spikes, membrane_v.as_deref());
+                    }
+                    shard.stage_remote_output(&previous_output);
+                }
+                BoundaryExchange::Routed | BoundaryExchange::SynapticOnly => {
+                    for (layer, spikes, membrane_v) in &frames {
+                        match reads.get(*layer).copied().unwrap_or_default() {
+                            RemoteLayerRead::None => self.skipped_frames += 1,
+                            RemoteLayerRead::Spikes => {
+                                if membrane_v.is_some() {
+                                    self.stripped_membranes += 1;
+                                }
+                                shard.stage_remote_layer(*layer, spikes, None);
+                            }
+                            RemoteLayerRead::SpikesAndMembrane => {
+                                shard.stage_remote_layer(*layer, spikes, membrane_v.as_deref())
+                            }
+                        }
                     }
                     shard.stage_remote_output(&previous_output);
                 }
@@ -240,8 +432,22 @@ pub fn lockstep_boundary_ready(
     origin: i64,
     received: impl Fn(usize) -> Option<i64>,
 ) -> bool {
+    lockstep_boundary_ready_for(range, num_hidden_layers, t, origin, |_| true, received)
+}
+
+/// [`lockstep_boundary_ready`] over the remote layers for which `needed`
+/// holds. Under routed delivery a shard waits only for the layers it reads
+/// ([`LayerReadModel::reads`]): it never receives the others.
+pub fn lockstep_boundary_ready_for(
+    range: &Range<usize>,
+    num_hidden_layers: usize,
+    t: i64,
+    origin: i64,
+    needed: impl Fn(usize) -> bool,
+    received: impl Fn(usize) -> Option<i64>,
+) -> bool {
     (0..num_hidden_layers)
-        .filter(|layer| !range.contains(layer))
+        .filter(|layer| !range.contains(layer) && needed(*layer))
         .all(|layer| {
             let have = received(layer);
             if layer < range.start {
@@ -305,12 +511,22 @@ pub(crate) mod tests {
 
     /// [`snapshot`] with `layers` hidden layers.
     pub(crate) fn snapshot_with_layers(f: Features, depth: usize, layers: usize) -> String {
+        snapshot_with_shape(f, depth, layers, WIDTH)
+    }
+
+    /// [`snapshot_with_layers`] with `width` cells per hidden layer.
+    pub(crate) fn snapshot_with_shape(
+        f: Features,
+        depth: usize,
+        layers: usize,
+        width: usize,
+    ) -> String {
         let mut net = NetworkConfig::default();
         net.clumping_design = ClumpingDesign::None;
         net.brain_regions = Vec::new();
         net.num_sensory_neurons = SENSORY;
         net.num_hidden_layers = layers;
-        net.num_hidden_per_layer_initial = WIDTH;
+        net.num_hidden_per_layer_initial = width;
         net.num_output_neurons = OUTPUTS;
         // A frozen circuit, as written by `scripts/aarnn_circuit.py` and the
         // connectome importers: no growth, morphology evolution or learning.
@@ -393,7 +609,7 @@ pub(crate) mod tests {
                     _ => "Spiking",
                 };
                 // Keep one purely spiking cell per layer.
-                node.type_name = Some(if j == WIDTH - 1 { "Spiking" } else { kind }.into());
+                node.type_name = Some(if j == width - 1 { "Spiking" } else { kind }.into());
                 let _ = l;
             }
         }
@@ -440,9 +656,9 @@ pub(crate) mod tests {
         if f.gap {
             r.w_gap = (0..layers)
                 .map(|_| {
-                    let mut g = ndarray::Array2::<f64>::zeros((WIDTH, WIDTH));
-                    for j in 0..WIDTH {
-                        let k = (j + 1) % WIDTH;
+                    let mut g = ndarray::Array2::<f64>::zeros((width, width));
+                    for j in 0..width {
+                        let k = (j + 1) % width;
                         g[(j, k)] = 0.4;
                         g[(k, j)] = 0.4;
                     }
@@ -485,6 +701,8 @@ pub(crate) mod tests {
         hidden_spikes: Vec<usize>,
         output_events: usize,
         graded_release: Vec<f64>,
+        /// Frames not staged and membranes dropped by a routed exchange.
+        routed_savings: (u64, u64),
     }
 
     impl Divergence {
@@ -511,7 +729,18 @@ pub(crate) mod tests {
         exchange: BoundaryExchange,
         steps: usize,
     ) -> Divergence {
-        let json = snapshot(f, depth);
+        compare_layers(f, depth, LAYERS, shards, exchange, steps)
+    }
+
+    fn compare_layers(
+        f: Features,
+        depth: usize,
+        layers: usize,
+        shards: usize,
+        exchange: BoundaryExchange,
+        steps: usize,
+    ) -> Divergence {
+        let json = snapshot_with_layers(f, depth, layers);
         let mut single = runner_from(&json);
         let layers = execution_layer_count(&single);
         let ranges = even_layer_ranges(layers, shards);
@@ -561,6 +790,7 @@ pub(crate) mod tests {
             "output code"
         );
         d.history_frames = single.hist_len;
+        d.routed_savings = group.routed_savings();
         d
     }
 
@@ -662,6 +892,403 @@ pub(crate) mod tests {
     #[test]
     fn layer_shards_reproduce_single_node_execution_depth3() {
         assert_staged_equivalence(3);
+    }
+
+    const ROUTED_LAYERS: usize = 6;
+
+    /// Routed delivery stages on each shard only the layers its kernel reads
+    /// (and membrane voltages only where it reads them), and still
+    /// reproduces single-node execution exactly in every case. With six
+    /// hidden layers a one-layer shard skips most of the network.
+    fn assert_routed_equivalence(depth: usize) {
+        let mut skipped_total = 0;
+        for (name, f) in CASES {
+            let json = snapshot_with_layers(f, depth, ROUTED_LAYERS);
+            let model = LayerReadModel::from_runner(&runner_from(&json));
+            let layers = ROUTED_LAYERS + usize::from(f.biological_io);
+            for shards in [2usize, 3, layers] {
+                let d = compare_layers(
+                    f,
+                    depth,
+                    ROUTED_LAYERS,
+                    shards,
+                    BoundaryExchange::Routed,
+                    200,
+                );
+                assert!(
+                    d.exact(),
+                    "{name}, depth {depth}, {shards} routed shards diverged: {d:?}"
+                );
+                if !model.has_brain_wide_reads() && shards >= 3 {
+                    assert!(
+                        d.routed_savings.0 > 0,
+                        "{name}, depth {depth}, {shards} shards: routing skipped nothing: {d:?}"
+                    );
+                }
+                skipped_total += d.routed_savings.0;
+            }
+        }
+        assert!(skipped_total > 0, "routing never skipped a frame");
+    }
+
+    #[test]
+    fn routed_layer_shards_reproduce_single_node_execution_depth0() {
+        assert_routed_equivalence(0);
+    }
+
+    #[test]
+    fn routed_layer_shards_reproduce_single_node_execution_depth3() {
+        assert_routed_equivalence(3);
+    }
+
+    #[test]
+    fn read_model_follows_the_synaptic_boundary() {
+        let json = snapshot_with_layers(PLAIN, 3, ROUTED_LAYERS);
+        let mut r = runner_from(&json);
+        // Without the output gain floor a spiking source layer does not
+        // drive the local output stage of other shards.
+        r.net.aarnn_output_gain_floor_enabled = false;
+        let model = LayerReadModel::from_runner(&r);
+        assert!(!model.has_brain_wide_reads(), "{model:?}");
+        use RemoteLayerRead::{None as N, Spikes as S, SpikesAndMembrane as M};
+        assert_eq!(model.local_output_stage_input, N);
+        // Middle layer: the layer before (feed-forward) and after (feedback).
+        assert_eq!(model.reads(&(2..3)), vec![N, M, N, M, N, N]);
+        // First layer: feedback only.
+        assert_eq!(model.reads(&(0..1)), vec![N, M, N, N, N, N]);
+        // The output owner (last layer) reads its feed-forward input.
+        assert_eq!(model.reads(&(5..6)), vec![N, N, N, N, M, N]);
+        // A two-layer range reads only around itself.
+        assert_eq!(model.reads(&(1..3)), vec![M, N, N, M, N, N]);
+        // A biological output stage (execution layer 6) fed by layer 2 reads
+        // that source layer as well as the layer before it.
+        r.net.io_channels_are_biological = true;
+        r.net.output_source_layer = Some(2);
+        let model = LayerReadModel::from_runner(&r);
+        assert_eq!(model.output_stage_layer, 6);
+        assert_eq!(model.reads(&(6..7)), vec![N, N, M, N, N, M]);
+        assert_eq!(model.reads(&(5..7)), vec![N, N, M, N, M, N]);
+        assert_eq!(model.reads(&(4..5)), vec![N, N, N, M, N, M]);
+
+        // With the gain floor (the AARNN default) every shard's local output
+        // stage counts the source layer's spikes.
+        let r = runner_from(&json);
+        assert!(r.net.aarnn_output_gain_floor_enabled);
+        let model = LayerReadModel::from_runner(&r);
+        assert_eq!(model.local_output_stage_input, S);
+        assert_eq!(model.reads(&(0..1)), vec![N, M, N, N, N, S]);
+        assert_eq!(model.reads(&(5..6)), vec![N, N, N, N, M, N]);
+        // Graded cells in the source layer drive it by membrane voltage.
+        let graded = snapshot_with_layers(
+            Features {
+                graded: true,
+                ..PLAIN
+            },
+            3,
+            ROUTED_LAYERS,
+        );
+        let model = LayerReadModel::from_runner(&runner_from(&graded));
+        assert_eq!(model.local_output_stage_input, M);
+        assert_eq!(model.reads(&(0..1)), vec![N, M, N, N, N, M]);
+    }
+
+    /// Structural plasticity couples every shard to its copy of every
+    /// layer, so the model falls back to delivering every layer.
+    #[test]
+    fn read_model_falls_back_to_broadcast_with_structural_plasticity() {
+        let json = snapshot_with_layers(PLAIN, 3, ROUTED_LAYERS);
+        let frozen = LayerReadModel::from_runner(&runner_from(&json));
+        assert_eq!(frozen.broadcast_reason, None);
+        use RemoteLayerRead::{None as N, SpikesAndMembrane as M};
+        for grow in [
+            (|r: &mut Runner| r.net.growth_enabled = true) as fn(&mut Runner),
+            |r: &mut Runner| r.net.morpho_growth_enabled = true,
+        ] {
+            let mut r = runner_from(&json);
+            grow(&mut r);
+            let model = LayerReadModel::from_runner(&r);
+            assert!(model.broadcast_reason.is_some(), "{model:?}");
+            assert_eq!(model.reads(&(2..3)), vec![M, M, N, M, M, M]);
+        }
+    }
+
+    /// Per-shard owned state that must not depend on the exchange: the
+    /// hidden layers a shard computes (spikes, membranes, plasticity
+    /// traces), the output stage it owns, its copy of the brain-wide
+    /// neuromodulator and world-model state and the weights onto its cells.
+    fn owned_state_differs(a: &LayerShardGroup, b: &LayerShardGroup, weights: bool) -> bool {
+        for (i, (x, y)) in a.shards().iter().zip(b.shards()).enumerate() {
+            let range = a.ranges()[i].clone();
+            let hidden = x.net.num_hidden_layers;
+            for l in range.clone().filter(|l| *l < hidden) {
+                if x.last_spk_h[l] != y.last_spk_h[l]
+                    || x.v_h[l] != y.v_h[l]
+                    || x.x_pre_h[l] != y.x_pre_h[l]
+                    || x.x_post_h[l] != y.x_post_h[l]
+                {
+                    return true;
+                }
+                if weights
+                    && (x.w_hh_rec.get(l) != y.w_hh_rec.get(l)
+                        || x.w_hh_bwd.get(l) != y.w_hh_bwd.get(l)
+                        || l.checked_sub(1)
+                            .is_some_and(|p| x.w_hh_fwd.get(p) != y.w_hh_fwd.get(p)))
+                {
+                    return true;
+                }
+            }
+            if x.owns_output_stage()
+                && (x.last_spk_o != y.last_spk_o
+                    || x.v_o != y.v_o
+                    || (weights && x.w_out != y.w_out))
+            {
+                return true;
+            }
+            if weights && range.contains(&x.get_io_layers().0) && x.w_in != y.w_in {
+                return true;
+            }
+            if x.neuromod_dopamine.to_bits() != y.neuromod_dopamine.to_bits()
+                || x.neuromod_ach.to_bits() != y.neuromod_ach.to_bits()
+                || x.neuromod_serotonin.to_bits() != y.neuromod_serotonin.to_bits()
+                || x.neuromod_noradrenaline.to_bits() != y.neuromod_noradrenaline.to_bits()
+                || x.modulator_level.to_bits() != y.modulator_level.to_bits()
+                || x.world_model_state != y.world_model_state
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// First step at which the owned state of two exchanges differs (`steps`
+    /// when only the final weights do), and whether the plasticity under test
+    /// changed any weight.
+    fn first_owned_difference(
+        json: &str,
+        mutate: &dyn Fn(&mut Runner),
+        shards: usize,
+        a: BoundaryExchange,
+        b: BoundaryExchange,
+        steps: usize,
+    ) -> (Option<usize>, bool) {
+        let build = |exchange| {
+            let probe = runner_from(json);
+            let ranges = even_layer_ranges(execution_layer_count(&probe), shards);
+            let runners = ranges
+                .iter()
+                .map(|_| {
+                    let mut r = runner_from(json);
+                    mutate(&mut r);
+                    r
+                })
+                .collect();
+            LayerShardGroup::new(runners, ranges, exchange).expect("valid shards")
+        };
+        let mut ga = build(a);
+        let mut gb = build(b);
+        let initial = build(a);
+        let mut first = None;
+        for step in 0..steps {
+            let s = sensory_frame(step);
+            ga.step(Some(&s));
+            gb.step(Some(&s));
+            if first.is_none() && owned_state_differs(&ga, &gb, false) {
+                first = Some(step);
+            }
+        }
+        if first.is_none() && owned_state_differs(&ga, &gb, true) {
+            first = Some(steps);
+        }
+        let learned = ga.shards().iter().zip(initial.shards()).any(|(x, y)| {
+            x.w_hh_fwd != y.w_hh_fwd || x.w_hh_bwd != y.w_hh_bwd || x.w_hh_rec != y.w_hh_rec
+        });
+        (first, learned)
+    }
+
+    /// Full biology: plasticity, rate homeostasis, graded plasticity, and
+    /// each brain-wide reduction the read model knows. Routed delivery must
+    /// leave every shard's owned state (including its brain-wide
+    /// neuromodulator, world-model and gate state, and the weights onto its
+    /// cells) exactly as with every layer delivered. Delivering only the
+    /// synaptic boundary must break exactly the brain-wide cases, which
+    /// shows each of them is a real read and not a conservative guess.
+    #[test]
+    fn routed_delivery_keeps_brain_wide_biology_identical() {
+        let base = Features {
+            graded: true,
+            tonic: true,
+            ..PLAIN
+        };
+        let json = snapshot_with_layers(base, 3, ROUTED_LAYERS);
+        let plastic = |r: &mut Runner| {
+            r.net.aarnn_plasticity_enabled = true;
+            r.net.aarnn_plasticity_eta = 0.02;
+            r.stdp.eta = 0.02;
+            r.net.aarnn_triplet_ltp_gain = 0.0;
+            r.net.aarnn_triplet_ltd_gain = 0.0;
+        };
+        let neuromodulated = |r: &mut Runner| {
+            for t in r.net.neuron_types.iter_mut() {
+                t.bio_params.neuromodulation_enabled = true;
+            }
+            r.net.aarnn_bio.neuromodulation_enabled = true;
+            r.sync_bio_from_topo();
+        };
+        type Scenario = (&'static str, Box<dyn Fn(&mut Runner)>, bool);
+        let scenarios: Vec<Scenario> = vec![
+            (
+                "pair plasticity, rate homeostasis",
+                Box::new(move |r: &mut Runner| {
+                    plastic(r);
+                    r.net.aarnn_rate_homeostasis_gain = 0.5;
+                    r.net.aarnn_rate_homeostasis_warmup_ms = 0.0;
+                    r.net.aarnn_rate_homeostasis_target_hz = 20.0;
+                }),
+                false,
+            ),
+            (
+                "graded plasticity",
+                Box::new(move |r: &mut Runner| {
+                    plastic(r);
+                    r.net.aarnn_graded_plasticity_enabled = true;
+                }),
+                false,
+            ),
+            (
+                "triplet plasticity",
+                Box::new(move |r: &mut Runner| {
+                    plastic(r);
+                    r.net.aarnn_triplet_ltp_gain = 0.25;
+                    r.net.aarnn_triplet_ltd_gain = 0.15;
+                }),
+                true,
+            ),
+            (
+                "triplet plasticity with graded traces",
+                Box::new(move |r: &mut Runner| {
+                    plastic(r);
+                    r.net.aarnn_graded_plasticity_enabled = true;
+                    r.net.aarnn_triplet_ltp_gain = 0.25;
+                    r.net.aarnn_triplet_ltd_gain = 0.15;
+                }),
+                true,
+            ),
+            (
+                "hidden-rate neuromodulator signal",
+                Box::new(move |r: &mut Runner| {
+                    plastic(r);
+                    neuromodulated(r);
+                    r.net.aarnn_neuromod_dopamine_signal =
+                        crate::config::NeuromodSignal::HiddenSpikes;
+                    r.net.aarnn_neuromod_ach_signal = crate::config::NeuromodSignal::HiddenSpikes;
+                    r.net.aarnn_neuromod_error_gain = 1.0;
+                    r.net.aarnn_neuromod_activity_gain = 1.0;
+                }),
+                true,
+            ),
+            (
+                "environmental drive from a dopaminergic cell",
+                Box::new(move |r: &mut Runner| {
+                    plastic(r);
+                    neuromodulated(r);
+                    r.net.aarnn_neuromod_env_enabled = true;
+                    // A tonically spiking cell (graded cells never spike).
+                    r.topo.layers[2][2].region_name = Some("VTA dopamine".into());
+                }),
+                true,
+            ),
+            (
+                "volume transmission from a neuromodulatory cell",
+                Box::new(move |r: &mut Runner| {
+                    // A tonically spiking source (only active cells release).
+                    let mut t = r.net.neuron_types[2].clone();
+                    t.name = "TonicNeuromod".into();
+                    r.net.neuron_types.push(t);
+                    r.topo.layers[3][2].type_name = Some("TonicNeuromod".into());
+                    neuromodulated(r);
+                    r.net.volume_transmission_enabled = true;
+                    r.net.volume_transmission_radius = 2.0;
+                    r.net.volume_transmission_strength = 0.5;
+                }),
+                true,
+            ),
+            (
+                "world model",
+                Box::new(move |r: &mut Runner| {
+                    r.net.world_model_enabled = true;
+                    r.net.world_model_dim = 4;
+                    // With homeostasis the world model reads rate EMAs,
+                    // which remote admission never updates (so no exchange
+                    // reaches it); without, it reads every layer's spikes.
+                    r.net.aarnn_bio.homeostasis_gain = 0.0;
+                    for t in r.net.neuron_types.iter_mut() {
+                        t.bio_params.homeostasis_gain = 0.0;
+                    }
+                    r.sync_bio_from_topo();
+                }),
+                true,
+            ),
+            (
+                "modulatory-cell plasticity gate",
+                Box::new(move |r: &mut Runner| {
+                    plastic(r);
+                    let mut hidden = vec![Vec::new(); ROUTED_LAYERS];
+                    // A tonically spiking cell (graded cells only count
+                    // with graded plasticity).
+                    hidden[4] = vec![false, false, true];
+                    r.net.aarnn_modulatory_cells = crate::config::PlasticCellMask {
+                        enabled: true,
+                        hidden,
+                        ..Default::default()
+                    };
+                }),
+                true,
+            ),
+        ];
+        let mut report = Vec::new();
+        for (name, mutate, brain_wide) in &scenarios {
+            let mut probe = runner_from(&json);
+            mutate(&mut probe);
+            let model = LayerReadModel::from_runner(&probe);
+            assert_eq!(
+                model.has_brain_wide_reads(),
+                *brain_wide,
+                "{name}: read model {model:?}"
+            );
+            for shards in [3usize, ROUTED_LAYERS] {
+                let (routed, learned) = first_owned_difference(
+                    &json,
+                    mutate.as_ref(),
+                    shards,
+                    BoundaryExchange::Staged,
+                    BoundaryExchange::Routed,
+                    200,
+                );
+                assert_eq!(
+                    routed, None,
+                    "{name}, {shards} shards: routed delivery changed owned state"
+                );
+                let (synaptic, _) = first_owned_difference(
+                    &json,
+                    mutate.as_ref(),
+                    shards,
+                    BoundaryExchange::Staged,
+                    BoundaryExchange::SynapticOnly,
+                    200,
+                );
+                report.push(format!(
+                    "{name} x{shards}: learned={learned} synaptic-only first difference={synaptic:?} reasons={:?}",
+                    model.brain_wide_reasons
+                ));
+                if *brain_wide {
+                    assert!(
+                        synaptic.is_some(),
+                        "{name}, {shards} shards: the brain-wide read is not needed"
+                    );
+                }
+            }
+        }
+        eprintln!("brain-wide reads:\n  {}", report.join("\n  "));
     }
 
     /// Quantify the transport before staged admission (spikes overwritten,

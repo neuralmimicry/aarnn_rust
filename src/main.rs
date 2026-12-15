@@ -6310,6 +6310,7 @@ async fn start_distributed(args: &Cli) -> anyhow::Result<crate::distributed::Dis
                                 let mut network_peers = std::collections::HashMap::new();
                                 let mut network_sensory_ingress_node =
                                     std::collections::HashMap::new();
+                                let mut network_peer_layers = std::collections::HashMap::new();
                                 let mut network_layer_owners = std::collections::HashMap::new();
                                 let mut copies_refreshed_from_backups =
                                     std::collections::HashSet::new();
@@ -6323,6 +6324,10 @@ async fn start_distributed(args: &Cli) -> anyhow::Result<crate::distributed::Dis
                                             route.sensory_ingress_node_id,
                                         );
                                     }
+                                    if !route.peer_layers.is_empty() {
+                                        network_peer_layers
+                                            .insert(network_id.clone(), route.peer_layers);
+                                    }
                                     if !route.layer_owners.is_empty() {
                                         network_layer_owners
                                             .insert(network_id.clone(), route.layer_owners);
@@ -6330,6 +6335,7 @@ async fn start_distributed(args: &Cli) -> anyhow::Result<crate::distributed::Dis
                                     network_peers.insert(network_id, route.node_ids);
                                 }
                                 state.network_peers = network_peers;
+                                state.network_peer_layers = network_peer_layers;
                                 state.network_sensory_ingress_node = network_sensory_ingress_node;
                                 state.network_layer_owners = network_layer_owners;
                                 state.network_copies_refreshed_from_backups =
@@ -6341,6 +6347,7 @@ async fn start_distributed(args: &Cli) -> anyhow::Result<crate::distributed::Dis
                             } else {
                                 let mut state = node_inner.state.write().await;
                                 state.network_peers.clear();
+                                state.network_peer_layers.clear();
                                 state.network_sensory_ingress_node.clear();
                                 state.network_layer_owners.clear();
                                 state.network_copies_refreshed_from_backups.clear();
