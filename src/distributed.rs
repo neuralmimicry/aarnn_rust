@@ -9317,16 +9317,40 @@ fn warm_copy_refresh_applies(net: &ManagedNetwork, refresh: &WarmRefreshRequest)
         && net.last_config_fingerprint == refresh.config
 }
 
-/// The runner parameters a rebuilt runner takes over from the running one.
-type RunnerParameters = (LIFParams, STDPParams, NeuronModel, Learning);
+/// The runner parameters a rebuilt runner takes over from the running one:
+/// everything it is built with that an imported snapshot does not carry.
+#[derive(Clone, Copy, PartialEq)]
+struct RunnerParameters {
+    lif: LIFParams,
+    stdp: STDPParams,
+    model: NeuronModel,
+    learning: Learning,
+    /// Where morphology evolves. A rebuilt runner left at the default could
+    /// apply growth on other steps than the runner it replaces.
+    #[cfg(all(feature = "morpho", feature = "growth3d"))]
+    morpho_async: bool,
+}
+
+impl RunnerParameters {
+    /// A fresh runner for `net` with these parameters, ready for an import.
+    fn new_runner(self, net: NetworkConfig) -> Runner {
+        #[allow(unused_mut)]
+        let mut runner = Runner::new(self.lif, self.stdp, net, self.model, self.learning);
+        #[cfg(all(feature = "morpho", feature = "growth3d"))]
+        runner.set_morpho_async(self.morpho_async);
+        runner
+    }
+}
 
 fn runner_parameters(runner: &Runner) -> RunnerParameters {
-    (
-        runner.lif,
-        runner.stdp,
-        runner.neuron_model,
-        runner.learning,
-    )
+    RunnerParameters {
+        lif: runner.lif,
+        stdp: runner.stdp,
+        model: runner.neuron_model,
+        learning: runner.learning,
+        #[cfg(all(feature = "morpho", feature = "growth3d"))]
+        morpho_async: runner.morpho_async(),
+    }
 }
 
 /// Build the runner an owner's live snapshot describes, off any network
@@ -9340,8 +9364,7 @@ fn build_warm_copy_runner(
         .map_err(|error| format!("owner {source} snapshot does not decode: {error}"))?;
     drop(snapshot_json);
     let owner_step = snapshot.t as u64;
-    let (lif, stdp, model, learning) = parameters;
-    let mut runner = Runner::new(lif, stdp, snapshot.net.clone(), model, learning);
+    let mut runner = parameters.new_runner(snapshot.net.clone());
     runner
         .import_snapshot(snapshot)
         .map_err(|error| format!("owner {source} snapshot does not import: {error}"))?;
@@ -19638,12 +19661,7 @@ impl DistributedNode {
                             model_changed,
                             learning_changed,
                             active_layers,
-                            (
-                                net.runner.lif,
-                                net.runner.stdp,
-                                net.runner.neuron_model,
-                                net.runner.learning,
-                            ),
+                            runner_parameters(&net.runner),
                         )
                     };
 
@@ -19720,11 +19738,9 @@ impl DistributedNode {
                         let has_snapshot_topo = snapshot.topo.is_some();
                         #[cfg(not(feature = "growth3d"))]
                         let has_snapshot_topo = false;
-                        let (lif, stdp, model, learning) = runner_parameters;
                         let built = crate::node_loads::run_background(move || {
                             let _importing = crate::node_loads::ImportActivity::begin();
-                            let mut runner =
-                                Runner::new(lif, stdp, snapshot.net.clone(), model, learning);
+                            let mut runner = runner_parameters.new_runner(snapshot.net.clone());
                             runner
                                 .import_snapshot(*snapshot)
                                 .map(|()| runner)
