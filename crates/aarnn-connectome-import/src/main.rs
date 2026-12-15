@@ -9,7 +9,9 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use aarnn_connectome_import::config::{ExtractConfig, SignRule};
-use aarnn_connectome_import::{body, closed_loop, extract, feather, suite};
+use aarnn_connectome_import::{
+    bio, body, closed_loop, dataset, extract, feather, inspect, photoreceptors, suite,
+};
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 
@@ -87,6 +89,70 @@ enum Cmd {
         mjcf: PathBuf,
         #[arg(long)]
         out: PathBuf,
+    },
+    /// Whole-body fly import: connectome -> runner network snapshot with MN
+    /// outputs, sensory inputs and the DN/VNC/brain circuit (biomimetic
+    /// Drosophila plan, M4).
+    Bio {
+        #[arg(long)]
+        config: PathBuf,
+        /// banc or male-cns
+        #[arg(long)]
+        kind: String,
+        /// BANC meta feather, or male CNS body annotations.
+        #[arg(long)]
+        meta: PathBuf,
+        /// Male CNS body neurotransmitters.
+        #[arg(long)]
+        nts: Option<PathBuf>,
+        /// BANC edge list, or male CNS connectome weights.
+        #[arg(long)]
+        edges: PathBuf,
+        /// BANC meta for cross-references (male CNS proboscis MN classes).
+        #[arg(long)]
+        xref_banc: Option<PathBuf>,
+        /// The sensory channel contract (sensory_channels.csv, M3).
+        #[arg(long)]
+        channels: PathBuf,
+        /// Network snapshot to write.
+        #[arg(long)]
+        out: PathBuf,
+        #[arg(long)]
+        report: PathBuf,
+        /// Directory for the CSV tables and the channel-label file.
+        #[arg(long)]
+        tables: PathBuf,
+    },
+    /// Male CNS R1-R6 completion by lamina cartridge (reconstruction, not
+    /// connectome; M4).
+    MalecnsR1r6 {
+        #[arg(long)]
+        annotations: PathBuf,
+        #[arg(long)]
+        weights: PathBuf,
+        /// Traced terminals with fewer lamina synapses are left out of the
+        /// template.
+        #[arg(long, default_value_t = 20)]
+        min_out: u32,
+        /// Output directory (report JSON and two CSV tables).
+        #[arg(long)]
+        out: PathBuf,
+    },
+    /// Print a feather table's schema and the most frequent values of some columns.
+    Inspect {
+        #[arg(long)]
+        file: PathBuf,
+        /// Columns to count (repeatable).
+        #[arg(long = "column")]
+        columns: Vec<String>,
+        /// Only rows whose column equals a value: COLUMN=VALUE.
+        #[arg(long)]
+        filter: Option<String>,
+        #[arg(long, default_value_t = 40)]
+        top: usize,
+        /// Count the columns jointly (one key per row) instead of one by one.
+        #[arg(long)]
+        joint: bool,
     },
     /// Score closed-loop traces (*.trace.json in a directory) against the intact network.
     Score {
@@ -244,6 +310,116 @@ fn main() -> Result<()> {
                     &serde_json::json!({"profile": out.display().to_string(), "counts": p["counts"], "conditions": p["conditions"].as_array().map(|c| c.len())})
                 )?
             );
+        }
+        Cmd::Bio {
+            config,
+            kind,
+            meta,
+            nts,
+            edges,
+            xref_banc,
+            channels,
+            out,
+            report,
+            tables,
+        } => {
+            let cfg = bio::BioConfig::parse(
+                &std::fs::read_to_string(&config)
+                    .with_context(|| format!("read {}", config.display()))?,
+            )?;
+            let kind = match kind.as_str() {
+                "banc" => dataset::Kind::Banc,
+                "male-cns" => dataset::Kind::MaleCns,
+                k => anyhow::bail!("--kind {k:?}: banc or male-cns"),
+            };
+            let x = bio::run(
+                &cfg,
+                &bio::Sources {
+                    kind,
+                    channels: &channels,
+                    meta: &meta,
+                    nts: nts.as_deref(),
+                    edges: &edges,
+                    xref_banc: xref_banc.as_deref(),
+                },
+                &out,
+            )?;
+            let mut rep = x.report;
+            rep["network_file"] = out
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("")
+                .into();
+            rep["network_sha256"] = feather::sha256_file(&out)?.into();
+            rep["network_bytes"] = std::fs::metadata(&out)?.len().into();
+            write_atomic(&report, &serde_json::to_vec_pretty(&rep)?)?;
+            std::fs::create_dir_all(&tables)?;
+            for (name, text) in &x.tables {
+                write_atomic(&tables.join(name), text.as_bytes())?;
+            }
+            write_atomic(
+                &tables.join("channel_labels.json"),
+                &serde_json::to_vec_pretty(&serde_json::json!({
+                    "connectome_labels": {
+                        "schema": x.labels["schema"],
+                        "dataset": x.labels["dataset"],
+                        "motor_contract": x.labels["motor_contract"],
+                        "sensory_nodes": x.labels["sensory_nodes"],
+                        "output_nodes": x.labels["output_nodes"],
+                    }
+                }))?,
+            )?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "network": out.display().to_string(),
+                    "network_sha256": rep["network_sha256"],
+                    "network_bytes": rep["network_bytes"],
+                    "counts": rep["counts"],
+                    "edges": rep["edges"],
+                    "checks": {
+                        "devices_pass": rep["checks"]["devices_pass"],
+                        "mn_premotor_input_retention": rep["checks"]["mn_premotor_input_retention"],
+                        "dn_total": rep["checks"]["dn_total"],
+                        "dn_with_path_to_mn": rep["checks"]["dn_with_path_to_mn"],
+                        "devices_failing": rep["checks"]["devices_failing"],
+                    },
+                }))?
+            );
+        }
+        Cmd::MalecnsR1r6 {
+            annotations,
+            weights,
+            min_out,
+            out,
+        } => {
+            let x = photoreceptors::reconstruct(&annotations, &weights, min_out)?;
+            std::fs::create_dir_all(&out)?;
+            write_atomic(
+                &out.join("malecns_r1r6_reconstruction.json"),
+                &serde_json::to_vec_pretty(&x.report)?,
+            )?;
+            write_atomic(
+                &out.join("malecns_r1r6_cartridges.csv"),
+                x.cartridges_csv.as_bytes(),
+            )?;
+            write_atomic(
+                &out.join("malecns_r1r6_template.csv"),
+                x.template_csv.as_bytes(),
+            )?;
+            println!("{}", serde_json::to_string_pretty(&x.report)?);
+        }
+        Cmd::Inspect {
+            file,
+            columns,
+            filter,
+            top,
+            joint,
+        } => {
+            let f = filter
+                .as_deref()
+                .map(|f| f.split_once('=').unwrap_or((f, "")));
+            print!("{}", inspect::inspect(&file, &columns, f, top, joint)?);
         }
         Cmd::Score {
             profile,
