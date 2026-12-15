@@ -5220,28 +5220,36 @@ async fn start_distributed(args: &Cli) -> anyhow::Result<crate::distributed::Dis
                 let path = std::path::Path::new(network_path);
                 if let Ok(metadata) = crate::runner::decode_snapshot_metadata_from_path(path) {
                     let payload_bytes = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
-                    let estimate = crate::runner::estimate_runner_bytes(&metadata, payload_bytes);
+                    let memory = crate::runner::estimate_runner_memory(&metadata, payload_bytes);
+                    // Admission covers the load itself: the snapshot text and
+                    // its decoded copy, then the import, at its high-water mark.
+                    let load_peak = memory.load_peak_with_text(payload_bytes);
                     let sample = crate::monitor::admit_allocation(
                         &format!("node {} preload of {}", args.brain_id, network_path),
-                        estimate,
+                        load_peak,
                     )
                     .map_err(|e| anyhow::anyhow!(e))?;
                     nm_log!(
-                        "[startup] node {} admits {} (~{} MB estimated; {})",
+                        "[startup] node {} admits {} (~{} MB steady, ~{} MB load peak, ~{} MB \
+                         export peak estimated; {})",
                         args.brain_id,
                         network_path,
-                        estimate / (1024 * 1024),
+                        memory.steady / (1024 * 1024),
+                        load_peak / (1024 * 1024),
+                        memory.export_peak / (1024 * 1024),
                         sample.summary()
                     );
-                    // Admission covers the steady state. Warn (run_sim.sh
-                    // echoes this line) when the headroom leaves no room for
-                    // the transient copy a re-import or full snapshot export
-                    // needs later; that peak is what OOM-killed FAFB.
-                    let transient =
-                        crate::monitor::runtime_peak_transient_bytes(estimate, payload_bytes);
+                    // Warn (run_sim.sh echoes this line) when the headroom
+                    // leaves no room for the transient a re-import or full
+                    // snapshot export needs later; that peak is what
+                    // OOM-killed FAFB.
+                    let transient = memory
+                        .export_peak
+                        .max(load_peak)
+                        .saturating_sub(memory.steady);
                     if let Some(shortfall) = crate::monitor::peak_shortfall_bytes(
                         sample.headroom_bytes,
-                        estimate,
+                        memory.steady,
                         transient,
                     ) {
                         nm_err!(
@@ -5251,7 +5259,7 @@ async fn start_distributed(args: &Cli) -> anyhow::Result<crate::distributed::Dis
                              export may be OOM-killed. Free memory, close other applications or \
                              shard across more nodes.",
                             args.brain_id,
-                            estimate / (1024 * 1024),
+                            memory.steady / (1024 * 1024),
                             transient / (1024 * 1024),
                             sample.headroom_bytes.unwrap_or(0) / (1024 * 1024),
                             shortfall / (1024 * 1024)
@@ -5368,6 +5376,24 @@ async fn start_distributed(args: &Cli) -> anyhow::Result<crate::distributed::Dis
                                     "[warn] Failed to preload startup snapshot for node {}: {}",
                                     args.brain_id,
                                     e
+                                );
+                            } else {
+                                // What the loaded copy holds, next to the
+                                // admission estimate logged above.
+                                let mut held = runner.heap_bytes_breakdown();
+                                held.sort_by(|a, b| b.1.cmp(&a.1));
+                                let total: usize = held.iter().map(|(_, b)| b).sum();
+                                let largest: Vec<String> = held
+                                    .iter()
+                                    .take(4)
+                                    .map(|(name, b)| format!("{name} {} MB", b >> 20))
+                                    .collect();
+                                nm_log!(
+                                    "[startup] node {} runner holds ~{} MB in its large containers \
+                                     ({})",
+                                    args.brain_id,
+                                    total >> 20,
+                                    largest.join(", ")
                                 );
                             }
                         }
@@ -6284,6 +6310,7 @@ async fn start_distributed(args: &Cli) -> anyhow::Result<crate::distributed::Dis
                                 let mut network_peers = std::collections::HashMap::new();
                                 let mut network_sensory_ingress_node =
                                     std::collections::HashMap::new();
+                                let mut network_peer_layers = std::collections::HashMap::new();
                                 let mut network_layer_owners = std::collections::HashMap::new();
                                 let mut copies_refreshed_from_backups =
                                     std::collections::HashSet::new();
@@ -6297,6 +6324,10 @@ async fn start_distributed(args: &Cli) -> anyhow::Result<crate::distributed::Dis
                                             route.sensory_ingress_node_id,
                                         );
                                     }
+                                    if !route.peer_layers.is_empty() {
+                                        network_peer_layers
+                                            .insert(network_id.clone(), route.peer_layers);
+                                    }
                                     if !route.layer_owners.is_empty() {
                                         network_layer_owners
                                             .insert(network_id.clone(), route.layer_owners);
@@ -6304,6 +6335,7 @@ async fn start_distributed(args: &Cli) -> anyhow::Result<crate::distributed::Dis
                                     network_peers.insert(network_id, route.node_ids);
                                 }
                                 state.network_peers = network_peers;
+                                state.network_peer_layers = network_peer_layers;
                                 state.network_sensory_ingress_node = network_sensory_ingress_node;
                                 state.network_layer_owners = network_layer_owners;
                                 state.network_copies_refreshed_from_backups =
@@ -6315,6 +6347,7 @@ async fn start_distributed(args: &Cli) -> anyhow::Result<crate::distributed::Dis
                             } else {
                                 let mut state = node_inner.state.write().await;
                                 state.network_peers.clear();
+                                state.network_peer_layers.clear();
                                 state.network_sensory_ingress_node.clear();
                                 state.network_layer_owners.clear();
                                 state.network_copies_refreshed_from_backups.clear();
