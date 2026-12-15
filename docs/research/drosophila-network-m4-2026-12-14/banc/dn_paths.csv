@@ -6,12 +6,12 @@ id,cell_type,side,nt,hops_to_mn
 720575941620273535,"DNd03",left,glutamate,1
 720575941393242628,"DNp30",right,serotonin,2
 720575941492471502,"DNg74_a",right,gaba,1
-720575941633206944,"DNp103",right,acetylcholine,1
+720575941633206944,"DNp103",right,acetylcholine,2
 720575941505797682,"DNge149",right,octopamine,1
 720575941537710824,"DNg98",right,gaba,2
 720575941401814307,"DNge050",left,acetylcholine,1
 720575941663102520,"DNg34",right,octopamine,2
-720575941586006111,"DNp103",left,acetylcholine,1
+720575941586006111,"DNp103",left,acetylcholine,2
 720575941647038664,"DNp27",left,acetylcholine,2
 720575941557552356,"DNg98",left,gaba,1
 720575941595827158,"DNg75",right,acetylcholine,1
@@ -85,7 +85,7 @@ id,cell_type,side,nt,hops_to_mn
 720575941535086424,"DNg13",right,acetylcholine,1
 720575941574715208,"DNp68",right,acetylcholine,1
 720575941427934548,"DNpe020",left,acetylcholine,1
-720575941572671995,"DNp59",right,gaba,1
+720575941572671995,"DNp59",right,gaba,2
 720575941551589181,"DNp11",left,acetylcholine,1
 720575941598907072,"DNa13",left,,1
 720575941478429802,"DNg70",right,gaba,2
@@ -147,7 +147,7 @@ id,cell_type,side,nt,hops_to_mn
 720575941472178752,"DNp70",right,acetylcholine,2
 720575941486437954,"DNg108",left,gaba,1
 720575941438773548,"DNae003",left,acetylcholine,1
-720575941573616891,"DNp59",left,gaba,1
+720575941573616891,"DNp59",left,gaba,2
 720575941521256115,"DNg102",left,gaba,2
 720575941448018196,"DNge142",right,gaba,2
 720575941603744697,"DNge032",left,acetylcholine,1
@@ -369,7 +369,7 @@ id,cell_type,side,nt,hops_to_mn
 720575941459103391,"DNg79",left,acetylcholine,1
 720575941460006128,"oviDNb",left,acetylcholine,2
 720575941536807768,"DNbe006",right,acetylcholine,1
-720575941454969395,"DNg56",right,gaba,1
+720575941454969395,"DNg56",right,gaba,2
 720575941514608995,"DNg81",right,gaba,1
 720575941413642268,"DNg78",left,acetylcholine,1
 720575941592629132,"DNge011",right,acetylcholine,1
@@ -378,7 +378,7 @@ id,cell_type,side,nt,hops_to_mn
 720575941515872003,"DNp56",right,acetylcholine,2
 720575941734384939,"DNge060",left,glutamate,1
 720575941508471824,"DNg81",left,gaba,1
-720575941516271450,"DNg56",left,gaba,1
+720575941516271450,"DNg56",left,gaba,2
 720575941529139844,"DNpe024",left,acetylcholine,2
 720575941550148724,"DNg31",left,gaba,1
 720575941632112354,"DNg91",right,acetylcholine,1
@@ -593,7 +593,7 @@ id,cell_type,side,nt,hops_to_mn
 720575941487480838,"DNae006",right,acetylcholine,1
 720575941663701884,"DNg61",left,acetylcholine,1
 720575941688806412,"DNg58",right,acetylcholine,1
-720575941433031182,"DNge102",right,glutamate,1
+720575941433031182,"DNge102",right,glutamate,2
 720575941493947006,"DNg46",right,glutamate,1
 720575941521340087,"DNp51",left,acetylcholine,1
 720575941690766555,"DNge120",left,glutamate,2
@@ -915,7 +915,7 @@ id,cell_type,side,nt,hops_to_mn
 720575941498444155,"DNg06",left,acetylcholine,1
 720575941399380515,"DNg12_e",right,acetylcholine,1
 720575941681678525,"DNge093",right,acetylcholine,1
-720575941414491028,"DNge102",right,glutamate,1
+720575941414491028,"DNge102",right,glutamate,2
 720575941658621976,"DNpe054",right,acetylcholine,2
 720575941549490209,"DNg02_a",right,acetylcholine,1
 720575941480673154,"DNg12_b",right,acetylcholine,1

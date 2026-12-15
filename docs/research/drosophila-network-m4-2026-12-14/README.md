@@ -8,11 +8,12 @@ below and check the SHA-256 in the report.
 | | BANC v888 (female, slot 06) | male CNS v1.0 (male, slot 09) |
 |---|---|---|
 | Network file | `network_drosophila_banc_bio.json` | `network_drosophila_malecns_bio.json` |
-| Size, SHA-256 | 327,398,346 B, `33f0e0d7…41633525` | 332,969,983 B, `0bef7978…8f7526a` |
+| Size, SHA-256 | 327,449,767 B, `04896f28…a2c5c8c9` | 332,970,099 B, `ada0eef5…024ed6fd` |
 | Sensory channels (inputs) | 498 (9,878 afferents) | 502 (6,810 afferents) |
-| Hidden cells | 12,004 | 12,007 |
-| Output MNs | 729 | 764 |
-| Kept edges (H→H, S→H, H→MN) | 603,429 / 39,694 / 77,354 | 1,080,464 / 46,684 / 102,475 |
+| Hidden cells | 12,006 | 12,007 |
+| Output MNs | 727 | 764 |
+| Weight entries (H→H, S→H, H→MN) | 603,467 / 39,639 / 77,200 | 1,080,464 / 46,669 / 102,475 |
+| Largest \|w\| (H→H, S→H, H→MN) | 41.9 / 79.5 / 35.7 | 93.9 / 193.6 / 50.5 |
 
 Sources: BANC v888 (Bates et al. 2026, Nature 656:957–970,
 doi:10.1038/s41586-026-10735-w; data doi:10.7910/DVN/7WTH1N) and the male CNS
@@ -75,5 +76,12 @@ $I malecns-r1r6 \
   --out $D/malecns_r1r6
 ```
 
-Each import takes 15 s (BANC) or 45 s (male CNS) and under 0.7 GB on the
-laptop. The output is deterministic: the same inputs give the same SHA-256.
+Each import takes 15–30 s (BANC) or 45–55 s (male CNS) and under 0.7 GB on
+the laptop. The output is deterministic: the same inputs give the same SHA-256.
+
+The network files switch off the runner maintenance that would rewrite the
+imported synapses: the Dale pass and row scaling, plasticity and bouton-based
+neuron removal (ExecPlan D44, D47, D48). Growth and neuromodulation stay on.
+Check a network with
+`runner_step_bench --snapshot <file> --steps 900 --sign-check` (features
+`growth3d,morpho`): every imported synapse should keep its sign and value.

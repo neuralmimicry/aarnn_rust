@@ -255,6 +255,219 @@
         "p90": 0.9535714285714286
       }
     },
+    "mn_side": {
+      "basis": {
+        "BANC type laterality: opposite the soma": 22,
+        "BANC type laterality: soma side": 560,
+        "unresolved: BANC type ADNM1 MN mixed": 2,
+        "unresolved: BANC type CvN7 mixed": 2,
+        "unresolved: BANC type DLMn c-f mixed": 8,
+        "unresolved: BANC type MNad01 mixed": 8,
+        "unresolved: BANC type MNad02 mixed": 12,
+        "unresolved: BANC type MNad11 mixed": 8,
+        "unresolved: BANC type MNad42 mixed": 2,
+        "unresolved: BANC type MNad43 mixed": 2,
+        "unresolved: BANC type MNx01 mixed": 4,
+        "unresolved: exit nerve AbN2 names no side; no BANC type with a sided nerve": 10,
+        "unresolved: exit nerve AbN3 names no side; no BANC type with a sided nerve": 8,
+        "unresolved: exit nerve AbN4 names no side; no BANC type with a sided nerve": 26,
+        "unresolved: exit nerve AbNT names no side; no BANC type with a sided nerve": 62,
+        "unresolved: exit nerve DProN names no side; no BANC type with a sided nerve": 6,
+        "unresolved: exit nerve MesoAN names no side; no BANC type with a sided nerve": 1,
+        "unresolved: exit nerve MesoLN names no side; no BANC type with a sided nerve": 2,
+        "unresolved: exit nerve MetaLN names no side; no BANC type with a sided nerve": 6,
+        "unresolved: exit nerve MxLbN names no side; no BANC type with a sided nerve": 4,
+        "unresolved: exit nerve PhN names no side; no BANC type with a sided nerve": 6,
+        "unresolved: exit nerve ProLN names no side; no BANC type with a sided nerve": 2,
+        "unresolved: exit nerve none names no side; no BANC type with a sided nerve": 1
+      },
+      "differs": [
+        {
+          "basis": "BANC type CvN6: exit nerve opposite the soma in all 2",
+          "effector": "neck",
+          "id": "10156",
+          "muscle_side": "left",
+          "soma_side": "right",
+          "type": "CvN6"
+        },
+        {
+          "basis": "BANC type GNG641: exit nerve opposite the soma in all 1",
+          "effector": "neck",
+          "id": "10738",
+          "muscle_side": "right",
+          "soma_side": "left",
+          "type": "GNG641"
+        },
+        {
+          "basis": "BANC type GNG641: exit nerve opposite the soma in all 1",
+          "effector": "neck",
+          "id": "11403",
+          "muscle_side": "left",
+          "soma_side": "right",
+          "type": "GNG641"
+        },
+        {
+          "basis": "BANC type CvN6: exit nerve opposite the soma in all 2",
+          "effector": "neck",
+          "id": "192306",
+          "muscle_side": "right",
+          "soma_side": "left",
+          "type": "CvN6"
+        },
+        {
+          "basis": "BANC type DLMn a, b: exit nerve opposite the soma in all 1",
+          "effector": "wing",
+          "id": "801295",
+          "muscle_side": "left",
+          "soma_side": "right",
+          "type": "DLMn a, b"
+        },
+        {
+          "basis": "BANC type DLMn a, b: exit nerve opposite the soma in all 1",
+          "effector": "wing",
+          "id": "801970",
+          "muscle_side": "right",
+          "soma_side": "left",
+          "type": "DLMn a, b"
+        },
+        {
+          "basis": "BANC type MNad06: exit nerve opposite the soma in all 2",
+          "effector": "abdomen",
+          "id": "802405",
+          "muscle_side": "right",
+          "soma_side": "left",
+          "type": "MNad06"
+        },
+        {
+          "basis": "BANC type MNad06: exit nerve opposite the soma in all 2",
+          "effector": "abdomen",
+          "id": "803562",
+          "muscle_side": "left",
+          "soma_side": "right",
+          "type": "MNad06"
+        },
+        {
+          "basis": "BANC type ADNM2 MN: exit nerve opposite the soma in all 1",
+          "effector": "neck",
+          "id": "804343",
+          "muscle_side": "right",
+          "soma_side": "left",
+          "type": "ADNM2 MN"
+        },
+        {
+          "basis": "BANC type MNad06: exit nerve opposite the soma in all 2",
+          "effector": "abdomen",
+          "id": "805776",
+          "muscle_side": "right",
+          "soma_side": "left",
+          "type": "MNad06"
+        },
+        {
+          "basis": "BANC type MNad46: exit nerve opposite the soma in all 1",
+          "effector": "abdomen",
+          "id": "805790",
+          "muscle_side": "left",
+          "soma_side": "right",
+          "type": "MNad46"
+        },
+        {
+          "basis": "BANC type MNad06: exit nerve opposite the soma in all 2",
+          "effector": "abdomen",
+          "id": "805797",
+          "muscle_side": "right",
+          "soma_side": "left",
+          "type": "MNad06"
+        },
+        {
+          "basis": "BANC type MNad46: exit nerve opposite the soma in all 1",
+          "effector": "abdomen",
+          "id": "806014",
+          "muscle_side": "right",
+          "soma_side": "left",
+          "type": "MNad46"
+        },
+        {
+          "basis": "BANC type MNad06: exit nerve opposite the soma in all 2",
+          "effector": "abdomen",
+          "id": "806037",
+          "muscle_side": "left",
+          "soma_side": "right",
+          "type": "MNad06"
+        },
+        {
+          "basis": "BANC type MNad06: exit nerve opposite the soma in all 2",
+          "effector": "abdomen",
+          "id": "806281",
+          "muscle_side": "left",
+          "soma_side": "right",
+          "type": "MNad06"
+        },
+        {
+          "basis": "BANC type MNad06: exit nerve opposite the soma in all 2",
+          "effector": "abdomen",
+          "id": "806620",
+          "muscle_side": "left",
+          "soma_side": "right",
+          "type": "MNad06"
+        },
+        {
+          "basis": "BANC type ADNM2 MN: exit nerve opposite the soma in all 1",
+          "effector": "neck",
+          "id": "813696",
+          "muscle_side": "left",
+          "soma_side": "right",
+          "type": "ADNM2 MN"
+        },
+        {
+          "basis": "BANC type MNad06: exit nerve opposite the soma in all 2",
+          "effector": "abdomen",
+          "id": "814206",
+          "muscle_side": "right",
+          "soma_side": "left",
+          "type": "MNad06"
+        },
+        {
+          "basis": "BANC type MNad54: exit nerve opposite the soma in all 1",
+          "effector": "abdomen",
+          "id": "817458",
+          "muscle_side": "right",
+          "soma_side": "left",
+          "type": "MNad54"
+        },
+        {
+          "basis": "BANC type MNad54: exit nerve opposite the soma in all 1",
+          "effector": "abdomen",
+          "id": "817999",
+          "muscle_side": "right",
+          "soma_side": "left",
+          "type": "MNad54"
+        },
+        {
+          "basis": "BANC type MNad54: exit nerve opposite the soma in all 1",
+          "effector": "abdomen",
+          "id": "818387",
+          "muscle_side": "left",
+          "soma_side": "right",
+          "type": "MNad54"
+        },
+        {
+          "basis": "BANC type MNad54: exit nerve opposite the soma in all 1",
+          "effector": "abdomen",
+          "id": "818428",
+          "muscle_side": "left",
+          "soma_side": "right",
+          "type": "MNad54"
+        }
+      ],
+      "muscle_side_differs_from_soma": 22,
+      "unresolved_by_effector": {
+        "abdomen": 138,
+        "leg_muscle": 10,
+        "neck": 10,
+        "proboscis": 15,
+        "wing": 9
+      }
+    },
     "pathways": [
       {
         "first_to_last_path_hops": 2,
@@ -429,6 +642,7 @@
     },
     "dynamics": {
       "izh_preset": "RS",
+      "plasticity_enabled": false,
       "scale": 0.05,
       "use_morphology": false
     },
@@ -698,7 +912,8 @@
       "abdomen: unresolved: dorsal (raise) or ventral (lower) muscle not annotated": 214,
       "leg_muscle: unresolved: muscle not annotated": 20,
       "neck: unresolved per muscle: head yaw/pitch/roll action from Strausfeld et al. 1987 to be tabled": 43,
-      "wing: unresolved: flight class not annotated": 1
+      "wing: unresolved: flight class not annotated": 1,
+      "wing: unresolved: muscle side": 8
     },
     "total": 13273
   },
@@ -772,13 +987,13 @@
   "matrix_entries": {
     "dense_entries": 159368911,
     "w_hh_rec": 1080464,
-    "w_in": 46684,
+    "w_in": 46669,
     "w_out": 102475
   },
   "name": "drosophila_malecns_bio",
-  "network_bytes": 332969983,
+  "network_bytes": 332970099,
   "network_file": "network_drosophila_malecns_bio.json",
-  "network_sha256": "0bef7978f5e60d99f4b8a041718c88df35dfd74660b7c8e9b74fbbcc48f7526a",
+  "network_sha256": "ada0eef520e4aff0a3b7f19ae30152941373ed481b43ab6c954499be024ed6fd",
   "schema": "aarnn-fly-bio-import-report-v1",
   "source_files": [
     {
@@ -799,5 +1014,29 @@
       "rows": 25568639,
       "sha256": "5c536423a62a688e59e7b441f9c04d6272c9a1f017e35814cf561f8c275d9e9e"
     }
-  ]
+  ],
+  "weights": {
+    "w_hh_rec": {
+      "above_1": 229611,
+      "entries": 1080464,
+      "max_abs": 93.9,
+      "negative": 447754,
+      "positive": 632710
+    },
+    "w_in": {
+      "above_1": 16179,
+      "entries": 46669,
+      "max_abs": 193.60000000000005,
+      "negative": 322,
+      "positive": 46347
+    },
+    "w_in_cancelled_entries": 15,
+    "w_out": {
+      "above_1": 32477,
+      "entries": 102475,
+      "max_abs": 50.5,
+      "negative": 39021,
+      "positive": 63454
+    }
+  }
 }

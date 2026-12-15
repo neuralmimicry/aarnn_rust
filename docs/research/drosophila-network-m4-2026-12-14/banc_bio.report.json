@@ -30,8 +30,8 @@
     "devices_pass": false,
     "devices_total": 124,
     "dn_hops_to_mn": {
-      "1": 841,
-      "2": 463,
+      "1": 833,
+      "2": 471,
       "3": 6
     },
     "dn_total": 1312,
@@ -50,46 +50,46 @@
     ],
     "hidden_input_retention": {
       "max": 0.9498971770424378,
-      "mean": 0.5458894424176349,
-      "median": 0.5575757575757576,
+      "mean": 0.5458415759310458,
+      "median": 0.5576407506702413,
       "min": 0.0,
-      "n": 12004,
-      "p10": 0.30344827586206896,
+      "n": 12006,
+      "p10": 0.3037475345167653,
       "p90": 0.769098712446352
     },
-    "hidden_with_path_to_mn": 11997,
+    "hidden_with_path_to_mn": 11999,
     "mn_input_retention_all": {
       "max": 0.9573925710123816,
-      "mean": 0.7755221987775294,
+      "mean": 0.7768255894968593,
       "median": 0.815242494226328,
       "min": 0.05194805194805195,
-      "n": 729,
-      "p10": 0.5866666666666667,
-      "p90": 0.9056264066016504
+      "n": 727,
+      "p10": 0.5878787878787879,
+      "p90": 0.9056631031493788
     },
     "mn_input_share_direct_sensory_dropped": {
       "max": 0.17847025495750707,
-      "mean": 0.019808825213376555,
-      "median": 0.012645071886367574,
+      "mean": 0.019758483765221515,
+      "median": 0.012619433928249504,
       "min": 0.0,
-      "n": 729,
+      "n": 727,
       "p10": 0.0,
       "p90": 0.049328859060402686
     },
     "mn_premotor_input_retention": {
       "max": 0.9676113360323887,
-      "mean": 0.8044911643981429,
-      "median": 0.8473767885532592,
+      "mean": 0.805803741732488,
+      "median": 0.8477949371119249,
       "min": 0.06779661016949153,
-      "n": 729,
-      "p10": 0.6180555555555556,
-      "p90": 0.9281271596406357
+      "n": 727,
+      "p10": 0.6207865168539326,
+      "p90": 0.9284907183212268
     },
     "mn_premotor_input_retention_by_effector": {
       "abdomen": {
         "max": 0.8848797250859106,
-        "mean": 0.7073586902513627,
-        "median": 0.7425968109339408,
+        "mean": 0.7080991640627,
+        "median": 0.7460901563937442,
         "min": 0.2376237623762376,
         "n": 168,
         "p10": 0.5075,
@@ -97,12 +97,12 @@
       },
       "leg_muscle": {
         "max": 0.953308596165739,
-        "mean": 0.8374969687416156,
-        "median": 0.8843462246777164,
+        "mean": 0.8376003407650718,
+        "median": 0.8844547563805104,
         "min": 0.3333333333333333,
         "n": 391,
         "p10": 0.6639004149377593,
-        "p90": 0.9335221907459867
+        "p90": 0.9340788699234844
       },
       "neck": {
         "max": 0.9676113360323887,
@@ -115,21 +115,209 @@
       },
       "proboscis": {
         "max": 0.9481747066492829,
-        "mean": 0.7915560406113706,
+        "mean": 0.7922193561962515,
         "median": 0.8181818181818182,
         "min": 0.06779661016949153,
         "n": 57,
         "p10": 0.6944444444444444,
-        "p90": 0.9194805194805195
+        "p90": 0.9230384807596201
       },
       "wing": {
-        "max": 0.9204905467552376,
-        "mean": 0.820697955646098,
-        "median": 0.8509124652025982,
-        "min": 0.45180722891566266,
-        "n": 64,
-        "p10": 0.6666666666666666,
-        "p90": 0.9121352256418435
+        "max": 0.9294983536703467,
+        "mean": 0.8333436049162629,
+        "median": 0.8529551576612264,
+        "min": 0.5537300177619894,
+        "n": 62,
+        "p10": 0.7321867321867321,
+        "p90": 0.9181383066512626
+      }
+    },
+    "mn_side": {
+      "basis": {
+        "exit nerve": 616,
+        "unresolved: exit nerve abdominal_nerve_trunk names no side": 111
+      },
+      "differs": [
+        {
+          "basis": "exit nerve right_cervical_nerve",
+          "effector": "neck",
+          "id": "720575941495864905",
+          "muscle_side": "right",
+          "soma_side": "left",
+          "type": "CvN7"
+        },
+        {
+          "basis": "exit nerve right_cervical_nerve",
+          "effector": "neck",
+          "id": "720575941598584768",
+          "muscle_side": "right",
+          "soma_side": "left",
+          "type": "CvN9"
+        },
+        {
+          "basis": "exit nerve left_cervical_nerve",
+          "effector": "neck",
+          "id": "720575941565285730",
+          "muscle_side": "left",
+          "soma_side": "right",
+          "type": "CvN9"
+        },
+        {
+          "basis": "exit nerve right_cervical_nerve",
+          "effector": "neck",
+          "id": "720575941526853030",
+          "muscle_side": "right",
+          "soma_side": "left",
+          "type": "CvNA1"
+        },
+        {
+          "basis": "exit nerve left_cervical_nerve",
+          "effector": "neck",
+          "id": "720575941609437613",
+          "muscle_side": "left",
+          "soma_side": "right",
+          "type": "CvN6"
+        },
+        {
+          "basis": "exit nerve right_cervical_nerve",
+          "effector": "neck",
+          "id": "720575941539792220",
+          "muscle_side": "right",
+          "soma_side": "left",
+          "type": "CvN6"
+        },
+        {
+          "basis": "exit nerve left_cervical_nerve",
+          "effector": "neck",
+          "id": "720575941573751305",
+          "muscle_side": "left",
+          "soma_side": "right",
+          "type": "CvNA2"
+        },
+        {
+          "basis": "exit nerve right_cervical_nerve",
+          "effector": "neck",
+          "id": "720575941573355592",
+          "muscle_side": "right",
+          "soma_side": "left",
+          "type": "CvNA2"
+        },
+        {
+          "basis": "exit nerve left_fourth_abdominal_nerve",
+          "effector": "abdomen",
+          "id": "720575941548856381",
+          "muscle_side": "left",
+          "soma_side": "right",
+          "type": "EFFabg12"
+        },
+        {
+          "basis": "exit nerve right_posterior_dorsal_mesothoracic_nerve",
+          "effector": "wing",
+          "id": "720575941596050112",
+          "muscle_side": "right",
+          "soma_side": "left",
+          "type": "DLM5"
+        },
+        {
+          "basis": "exit nerve right_fourth_abdominal_nerve",
+          "effector": "abdomen",
+          "id": "720575941489671625",
+          "muscle_side": "right",
+          "soma_side": "left",
+          "type": "EFFabg19"
+        },
+        {
+          "basis": "exit nerve right_pharyngeal_nerve",
+          "effector": "proboscis",
+          "id": "720575941503713003",
+          "muscle_side": "right",
+          "soma_side": "left",
+          "type": "MNx01"
+        },
+        {
+          "basis": "exit nerve left_second_abdominal_nerve",
+          "effector": "abdomen",
+          "id": "720575941450075463",
+          "muscle_side": "left",
+          "soma_side": "right",
+          "type": "EFFabg34"
+        },
+        {
+          "basis": "exit nerve left_fourth_abdominal_nerve",
+          "effector": "abdomen",
+          "id": "720575941412439956",
+          "muscle_side": "left",
+          "soma_side": "right",
+          "type": "EFFabg24"
+        },
+        {
+          "basis": "exit nerve left_second_abdominal_nerve",
+          "effector": "abdomen",
+          "id": "720575941653451993",
+          "muscle_side": "left",
+          "soma_side": "right",
+          "type": "EFFabg32"
+        },
+        {
+          "basis": "exit nerve left_fourth_abdominal_nerve",
+          "effector": "abdomen",
+          "id": "720575941662638460",
+          "muscle_side": "left",
+          "soma_side": "right",
+          "type": "EFFabg10"
+        },
+        {
+          "basis": "exit nerve left_fourth_abdominal_nerve",
+          "effector": "abdomen",
+          "id": "720575941531565285",
+          "muscle_side": "left",
+          "soma_side": "right",
+          "type": "EFFabg27"
+        },
+        {
+          "basis": "exit nerve left_fourth_abdominal_nerve",
+          "effector": "abdomen",
+          "id": "720575941526999684",
+          "muscle_side": "left",
+          "soma_side": "right",
+          "type": "EFFabg13"
+        },
+        {
+          "basis": "exit nerve left_fourth_abdominal_nerve",
+          "effector": "abdomen",
+          "id": "720575941485371458",
+          "muscle_side": "left",
+          "soma_side": "right",
+          "type": "EFFabg19"
+        },
+        {
+          "basis": "exit nerve left_second_abdominal_nerve",
+          "effector": "abdomen",
+          "id": "720575941487818293",
+          "muscle_side": "left",
+          "soma_side": "right",
+          "type": "EFFabg30"
+        },
+        {
+          "basis": "exit nerve left_second_abdominal_nerve",
+          "effector": "abdomen",
+          "id": "720575941456279021",
+          "muscle_side": "left",
+          "soma_side": "right",
+          "type": "EFFabg29"
+        },
+        {
+          "basis": "exit nerve left_posterior_dorsal_mesothoracic_nerve",
+          "effector": "wing",
+          "id": "720575941692400603",
+          "muscle_side": "left",
+          "soma_side": "right",
+          "type": "DLM5"
+        }
+      ],
+      "muscle_side_differs_from_soma": 22,
+      "unresolved_by_effector": {
+        "abdomen": 111
       }
     },
     "pathways": [
@@ -232,7 +420,7 @@
           {
             "in_dataset": 293,
             "in_network": 291,
-            "output_share_kept": 0.5656376913836826,
+            "output_share_kept": 0.5650847522260568,
             "output_share_onto_vnc": 0.7870421568440521,
             "output_synapses": 52447,
             "stage": "leg sugar GRN"
@@ -240,7 +428,7 @@
           {
             "in_dataset": 2,
             "in_network": 2,
-            "output_share_kept": 0.6837528604118993,
+            "output_share_kept": 0.6832951945080091,
             "output_share_onto_vnc": 0.9219221967963387,
             "output_synapses": 10925,
             "stage": "AN13B002"
@@ -306,6 +494,7 @@
     },
     "dynamics": {
       "izh_preset": "RS",
+      "plasticity_enabled": false,
       "scale": 0.05,
       "use_morphology": false
     },
@@ -551,7 +740,7 @@
   },
   "counts": {
     "afferents": 9878,
-    "afferents_with_kept_synapse": 9420,
+    "afferents_with_kept_synapse": 9422,
     "channel_groups_skipped": {
       "brs_lf_comb": "male body only",
       "brs_rf_comb": "male body only",
@@ -581,32 +770,34 @@
         "tier": "brain"
       }
     ],
-    "hidden": 12004,
+    "hidden": 12006,
     "hidden_by_reason": {
       "coupling_fill": 10669,
       "named_type": 23,
+      "peripheral_interneuron": 2,
       "super_class": 1312
     },
     "hidden_by_super_class": {
-      "ascending": 914,
-      "central_brain_intrinsic": 2963,
+      "ascending": 915,
+      "central_brain_intrinsic": 2965,
       "descending": 1312,
-      "ventral_nerve_cord_intrinsic": 6815
+      "motor": 2,
+      "ventral_nerve_cord_intrinsic": 6812
     },
     "inputs": 498,
     "max_total_neurons": 13893,
-    "outputs": 729,
+    "outputs": 727,
     "outputs_by_effector": {
       "abdomen": 168,
       "leg_muscle": 391,
       "neck": 49,
       "proboscis": 57,
-      "wing": 64
+      "wing": 62
     },
     "outputs_unresolved": {
       "abdomen: unresolved: dorsal (raise) or ventral (lower) muscle not annotated": 168,
       "neck: unresolved per muscle: head yaw/pitch/roll action from Strausfeld et al. 1987 to be tabled": 49,
-      "wing: unresolved: flight class not annotated": 4
+      "wing: unresolved: flight class not annotated": 2
     },
     "total": 13231
   },
@@ -622,36 +813,36 @@
   "edge_rows_unknown_endpoint": 0,
   "edges": {
     "below_min_count": {
-      "edges": 1497415,
-      "synapses": 1895236
+      "edges": 1497552,
+      "synapses": 1895367
     },
     "dropped_mn_central_output": {
-      "edges": 1551,
-      "synapses": 10533
+      "edges": 1529,
+      "synapses": 10084
     },
     "dropped_onto_sensory_input": {
-      "edges": 38399,
-      "synapses": 250925
+      "edges": 38421,
+      "synapses": 250973
     },
     "dropped_sensory_to_mn_no_slot": {
-      "edges": 5004,
-      "synapses": 38810
+      "edges": 4984,
+      "synapses": 38638
     },
     "endpoint_not_selected": {
-      "edges": 11267153,
-      "synapses": 30319339
+      "edges": 11267085,
+      "synapses": 30320778
     },
     "kept_hidden_to_hidden": {
-      "edges": 603429,
-      "synapses": 7456804
+      "edges": 603467,
+      "synapses": 7456831
     },
     "kept_hidden_to_mn": {
-      "edges": 77354,
-      "synapses": 1399826
+      "edges": 77200,
+      "synapses": 1398537
     },
     "kept_sensory_to_hidden": {
-      "edges": 130560,
-      "synapses": 938148
+      "edges": 130627,
+      "synapses": 938413
     }
   },
   "excluded": {
@@ -688,15 +879,15 @@
     "sensory: not proofread": 2031
   },
   "matrix_entries": {
-    "dense_entries": 158824924,
-    "w_hh_rec": 603429,
-    "w_in": 39694,
-    "w_out": 77354
+    "dense_entries": 158851386,
+    "w_hh_rec": 603467,
+    "w_in": 39639,
+    "w_out": 77200
   },
   "name": "drosophila_banc_bio",
-  "network_bytes": 327398346,
+  "network_bytes": 327449767,
   "network_file": "network_drosophila_banc_bio.json",
-  "network_sha256": "33f0e0d77e0dcc34d3b13563ba86b45aafc245f34262e97a92efa61341633525",
+  "network_sha256": "04896f281ddc2b1c99a221880a066d8325e99dc9a8d4773c12424efda2c5c8c9",
   "schema": "aarnn-fly-bio-import-report-v1",
   "source_files": [
     {
@@ -711,5 +902,29 @@
       "rows": 13620865,
       "sha256": "8c296e946f3c69a8c7222f30ad75fa8a98eeb189124fec6df829c9125f4be64b"
     }
-  ]
+  ],
+  "weights": {
+    "w_hh_rec": {
+      "above_1": 84767,
+      "entries": 603467,
+      "max_abs": 41.85,
+      "negative": 265177,
+      "positive": 338290
+    },
+    "w_in": {
+      "above_1": 9395,
+      "entries": 39639,
+      "max_abs": 79.45000000000002,
+      "negative": 1110,
+      "positive": 38529
+    },
+    "w_in_cancelled_entries": 67,
+    "w_out": {
+      "above_1": 18042,
+      "entries": 77200,
+      "max_abs": 35.7,
+      "negative": 32804,
+      "positive": 44396
+    }
+  }
 }
