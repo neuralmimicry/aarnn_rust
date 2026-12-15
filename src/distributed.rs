@@ -17073,31 +17073,30 @@ impl DistributedNode {
                     .then(|| network_snapshots.config_source(net_id, &net_status.config_json));
                 if let Some(requested_cfg) =
                     requested.as_deref().and_then(|held| held.bare_config())
+                    && let Some(snap) = snapshot_metadata_by_network.get(net_id)
                 {
-                    if let Some(snap) = snapshot_metadata_by_network.get(net_id) {
-                        if network_config_shape_compatible(&snap.net, requested_cfg) {
-                            // The held checkpoint is loaded as it is. The
-                            // registered configuration differs from its
-                            // `net` at most in its deployment (startup
-                            // aligns anything else off the lock, and the
-                            // held deployment is the policy placement
-                            // reads): re-encoding a 330 MB checkpoint here
-                            // held this lock for 11 s per network and doubled
-                            // it.
-                            snapshot_layers = Some(configured_execution_layer_count(&snap.net));
-                            configured_counts =
-                                Some(configured_layer_neuron_counts_from_metadata(snap));
-                        } else {
-                            // Snapshot shape conflicts with requested config (e.g. stale S/O from
-                            // previous runs). Prefer config payload to keep hosted runners aligned.
-                            config_payload = serde_json::to_string(requested_cfg)
-                                .ok()
-                                .map(|payload| Arc::new(HeldNetworkPayload::prepare(payload)));
-                            snapshot_layers = Some(configured_execution_layer_count(requested_cfg));
-                            configured_counts =
-                                Some(configured_layer_neuron_counts_from_config(requested_cfg));
-                            remove_snapshot = true;
-                        }
+                    if network_config_shape_compatible(&snap.net, requested_cfg) {
+                        // The held checkpoint is loaded as it is. The
+                        // registered configuration differs from its
+                        // `net` at most in its deployment (startup
+                        // aligns anything else off the lock, and the
+                        // held deployment is the policy placement
+                        // reads): re-encoding a 330 MB checkpoint here
+                        // held this lock for 11 s per network and doubled
+                        // it.
+                        snapshot_layers = Some(configured_execution_layer_count(&snap.net));
+                        configured_counts =
+                            Some(configured_layer_neuron_counts_from_metadata(snap));
+                    } else {
+                        // Snapshot shape conflicts with requested config (e.g. stale S/O from
+                        // previous runs). Prefer config payload to keep hosted runners aligned.
+                        config_payload = serde_json::to_string(requested_cfg)
+                            .ok()
+                            .map(|payload| Arc::new(HeldNetworkPayload::prepare(payload)));
+                        snapshot_layers = Some(configured_execution_layer_count(requested_cfg));
+                        configured_counts =
+                            Some(configured_layer_neuron_counts_from_config(requested_cfg));
+                        remove_snapshot = true;
                     }
                 }
                 if config_payload.is_none() {

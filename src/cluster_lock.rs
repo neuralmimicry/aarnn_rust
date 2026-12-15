@@ -118,6 +118,19 @@ impl<T> ClusterLock<T> {
             _timer: HoldTimer::start(site, LockKind::Write, requested),
         })
     }
+
+    /// Blocking read for code outside the runtime, such as the UI's export
+    /// thread (see [`RwLock::blocking_read`]).
+    #[track_caller]
+    pub fn blocking_read(&self) -> ClusterReadGuard<'_, T> {
+        let site = Location::caller();
+        let requested = Instant::now();
+        let guard = self.inner.blocking_read();
+        ClusterReadGuard {
+            guard,
+            _timer: HoldTimer::start(site, LockKind::Read, requested),
+        }
+    }
 }
 
 /// Shared access to the cluster state; records its hold when dropped.
@@ -620,6 +633,18 @@ mod tests {
         assert_eq!(read.count, 1);
         assert_eq!(read.slow, 0);
         assert!(histogram(LockKind::Write).iter().sum::<u64>() >= 1);
+    }
+
+    #[test]
+    fn blocking_reads_are_recorded() {
+        let lock = ClusterLock::new(0u8);
+        *lock.try_write().expect("uncontended") = 1;
+        let read_line = line!() + 1;
+        assert_eq!(*lock.blocking_read(), 1);
+        assert_eq!(
+            holds_at(read_line, LockKind::Read).map(|holds| holds.count),
+            Some(1)
+        );
     }
 
     #[test]
