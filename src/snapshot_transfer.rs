@@ -300,14 +300,22 @@ where
     F: FnMut(NetworkSnapshotChunk) -> std::io::Result<()>,
 {
     /// Sends full frames while more bytes than one frame are buffered: the
-    /// payload's last frame is only known at the end.
+    /// payload's last frame is only known at the end. Each byte is copied
+    /// once into its frame and the remainder (at most one frame) once to the
+    /// front, however much one write buffered.
     fn drain_full(&mut self) -> std::io::Result<()> {
-        while self.buffer.len() > SNAPSHOT_TRANSFER_CHUNK_BYTES {
-            let rest = self.buffer.split_off(SNAPSHOT_TRANSFER_CHUNK_BYTES);
-            let data = std::mem::replace(&mut self.buffer, rest);
-            self.send(data)?;
+        let mut start = 0;
+        let mut result = Ok(());
+        while self.buffer.len() - start > SNAPSHOT_TRANSFER_CHUNK_BYTES {
+            let data = self.buffer[start..start + SNAPSHOT_TRANSFER_CHUNK_BYTES].to_vec();
+            start += SNAPSHOT_TRANSFER_CHUNK_BYTES;
+            if let Err(error) = self.send(data) {
+                result = Err(error);
+                break;
+            }
         }
-        Ok(())
+        self.buffer.drain(..start);
+        result
     }
 
     fn send(&mut self, data: Vec<u8>) -> std::io::Result<()> {
@@ -794,35 +802,38 @@ mod tests {
                 ..Default::default()
             };
             let expected = SnapshotChunkEncoder::new(response.clone()).collect::<Vec<_>>();
-            let metadata = expected[0].metadata.clone().expect("metadata");
-            let mut frames = Vec::new();
-            let mut writer = SnapshotFrameWriter::new(metadata, |chunk| {
-                frames.push(chunk);
-                Ok(())
-            });
-            for (kind, payload) in [
-                (SNAPSHOT_PAYLOAD_JSON, &response.snapshot_json),
-                (SNAPSHOT_PAYLOAD_CHANNEL_STATE, &response.channel_state_json),
-                (
-                    SNAPSHOT_PAYLOAD_AUTHORITATIVE_STATE,
-                    &response.authoritative_state_json,
-                ),
-            ] {
-                writer
-                    .payload(kind, |out| {
-                        // Uneven writes, as a serialiser makes them.
-                        for piece in payload.as_bytes().chunks(4093) {
-                            out.write_all(piece)?;
-                        }
-                        Ok(())
-                    })
-                    .expect("payload");
+            // Uneven writes, as a serialiser makes them, and one write of a
+            // whole multi-frame payload.
+            for piece_len in [4093, usize::MAX] {
+                let metadata = expected[0].metadata.clone().expect("metadata");
+                let mut frames = Vec::new();
+                let mut writer = SnapshotFrameWriter::new(metadata, |chunk| {
+                    frames.push(chunk);
+                    Ok(())
+                });
+                for (kind, payload) in [
+                    (SNAPSHOT_PAYLOAD_JSON, &response.snapshot_json),
+                    (SNAPSHOT_PAYLOAD_CHANNEL_STATE, &response.channel_state_json),
+                    (
+                        SNAPSHOT_PAYLOAD_AUTHORITATIVE_STATE,
+                        &response.authoritative_state_json,
+                    ),
+                ] {
+                    writer
+                        .payload(kind, |out| {
+                            for piece in payload.as_bytes().chunks(piece_len) {
+                                out.write_all(piece)?;
+                            }
+                            Ok(())
+                        })
+                        .expect("payload");
+                }
+                writer.finish().expect("finish");
+                assert_eq!(
+                    frames, expected,
+                    "{snapshot_len}/{channel_len}/{authoritative_len} in pieces of {piece_len}"
+                );
             }
-            writer.finish().expect("finish");
-            assert_eq!(
-                frames, expected,
-                "{snapshot_len}/{channel_len}/{authoritative_len}"
-            );
         }
     }
 

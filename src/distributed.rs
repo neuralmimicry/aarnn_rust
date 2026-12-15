@@ -1699,7 +1699,10 @@ fn plan_backed_node_load(
         ),
         PlannedSource::Backup(entry) => (
             PendingCommand::with_payload_file(
-                command,
+                NetworkCommand {
+                    load_memory_bytes: entry.load_memory_bytes.unwrap_or(0),
+                    ..command
+                },
                 BackupPayloadFile {
                     path: crate::central_backup::entry_path(&store.config.root, network_id, entry),
                     bytes: entry.bytes,
@@ -2485,6 +2488,42 @@ fn aarnn_depth_controller_config() -> &'static AarnnDepthControllerConfig {
     })
 }
 
+/// At most this many steps are measured after a load's depth hold before
+/// the controller decides again (the start-up warm-up is 250 by default):
+/// enough for the average to forget the step it restarted from (0.9^40 is
+/// under 2 %), short enough that loads every few minutes cannot keep a
+/// network's depth decisions frozen.
+const DEPTH_REMEASURE_STEPS_MAX: usize = 40;
+
+/// The depth hold for loads, as a simulation worker applies it: while
+/// imports run or settle on the node a proposed reduction is held (a raise
+/// still applies), and when the hold ends the controller measures afresh,
+/// since what it measured was slowed by the import.
+#[derive(Default)]
+struct LoadDepthHold {
+    held: bool,
+}
+
+impl LoadDepthHold {
+    /// Once per step, with whether imports hold depth now.
+    fn step(
+        &mut self,
+        imports_hold: bool,
+        controller: &mut AarnnDepthController,
+        config: &AarnnDepthControllerConfig,
+    ) {
+        if self.held && !imports_hold {
+            controller.restart(config);
+        }
+        self.held = imports_hold;
+    }
+
+    /// Whether a proposed change is held back.
+    fn holds(&self, lowering: bool) -> bool {
+        self.held && lowering
+    }
+}
+
 /// Per-worker state of the automatic AARNN depth controller.
 ///
 /// It averages the step's computation time only, never waits for the
@@ -2513,7 +2552,7 @@ impl AarnnDepthController {
     fn restart(&mut self, config: &AarnnDepthControllerConfig) {
         self.compute_ewma_ms = None;
         self.steps_at_depth = 0;
-        self.remeasure_steps = config.warmup_steps;
+        self.remeasure_steps = config.warmup_steps.min(DEPTH_REMEASURE_STEPS_MAX);
     }
 
     /// Record one step's computation time; return the depth to apply and
@@ -5048,10 +5087,15 @@ impl StreamedSnapshotExport {
         }
     }
 
-    /// Sends every frame (blocking; run off the async runtime). Stops when
-    /// the receiver goes away; any other failure ends the stream with an
-    /// error, which the receiver's digest check would also catch.
-    fn send(self, sender: &mpsc::Sender<Result<proto::NetworkSnapshotChunk, Status>>) {
+    /// Sends every frame (blocking; run off the async runtime) through
+    /// `emit`, which fails with `BrokenPipe` when the receiver went away and
+    /// `TimedOut` when it took no frame for too long; either ends the
+    /// export quietly or with a log line. Any other failure ends the stream
+    /// with an error, which the receiver's digest check would also catch.
+    fn send(
+        self,
+        mut emit: impl FnMut(Result<proto::NetworkSnapshotChunk, Status>) -> std::io::Result<()>,
+    ) {
         use crate::snapshot_transfer::{
             SNAPSHOT_PAYLOAD_AUTHORITATIVE_STATE, SNAPSHOT_PAYLOAD_CHANNEL_STATE,
             SNAPSHOT_PAYLOAD_JSON, SnapshotFrameWriter,
@@ -5060,7 +5104,7 @@ impl StreamedSnapshotExport {
         {
             Self::Encoded(chunks) => {
                 for chunk in *chunks {
-                    if sender.blocking_send(Ok(chunk)).is_err() {
+                    if emit(Ok(chunk)).is_err() {
                         return;
                     }
                 }
@@ -5082,11 +5126,7 @@ impl StreamedSnapshotExport {
         };
         let network_id = metadata.network_id.clone();
         let result = (|| {
-            let mut writer = SnapshotFrameWriter::new(metadata, |chunk| {
-                sender.blocking_send(Ok(chunk)).map_err(|_| {
-                    std::io::Error::new(std::io::ErrorKind::BrokenPipe, "receiver went away")
-                })
-            });
+            let mut writer = SnapshotFrameWriter::new(metadata, |chunk| emit(Ok(chunk)));
             writer.payload(SNAPSHOT_PAYLOAD_JSON, |out| {
                 write_snapshot_json(out, &snapshot, compact)
             })?;
@@ -5101,17 +5141,59 @@ impl StreamedSnapshotExport {
         match result {
             Ok(()) => {}
             Err(error) if error.kind() == std::io::ErrorKind::BrokenPipe => {}
+            Err(error) if error.kind() == std::io::ErrorKind::TimedOut => nm_err!(
+                "[warn] Streamed snapshot export of {} abandoned: {}",
+                network_id,
+                error
+            ),
             Err(error) => {
                 nm_log!(
                     "[alert] Streamed snapshot export of {} failed: {}",
                     network_id,
                     error
                 );
-                let _ = sender.blocking_send(Err(Status::internal(format!(
+                let _ = emit(Err(Status::internal(format!(
                     "snapshot export failed: {error}"
                 ))));
             }
         }
+    }
+}
+
+/// `NM_SNAPSHOT_EXPORT_STALL_SECS` (default 120): a receiver that takes no
+/// frame of a streamed snapshot export for this long has stalled; the
+/// export stops and frees the node's export gate, which every other export
+/// (backups, migrations) waits for. A slow receiver that keeps taking
+/// frames is never cut off.
+fn snapshot_export_stall() -> Duration {
+    Duration::from_secs(
+        std::env::var("NM_SNAPSHOT_EXPORT_STALL_SECS")
+            .ok()
+            .and_then(|value| value.trim().parse::<u64>().ok())
+            .filter(|secs| *secs > 0)
+            .unwrap_or(120),
+    )
+}
+
+/// Sends one frame of a streamed export from a thread outside the async
+/// runtime, waiting at most `stall` for room.
+fn send_export_frame(
+    runtime: &tokio::runtime::Handle,
+    sender: &mpsc::Sender<Result<proto::NetworkSnapshotChunk, Status>>,
+    frame: Result<proto::NetworkSnapshotChunk, Status>,
+    stall: Duration,
+) -> std::io::Result<()> {
+    // The timer is made inside the runtime's context, not on this thread.
+    match runtime.block_on(async { tokio::time::timeout(stall, sender.send(frame)).await }) {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(_)) => Err(std::io::Error::new(
+            std::io::ErrorKind::BrokenPipe,
+            "receiver went away",
+        )),
+        Err(_) => Err(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            format!("the receiver took no frame for {} s", stall.as_secs()),
+        )),
     }
 }
 
@@ -9204,36 +9286,89 @@ struct WarmRefreshRequest {
     interval: Duration,
 }
 
+/// Whether a refresh still applies to the copy: still a held warm copy of
+/// the same layers and configuration.
+fn warm_copy_refresh_applies(net: &ManagedNetwork, refresh: &WarmRefreshRequest) -> bool {
+    !net.owns_active_layers()
+        && net.redundant_layers == refresh.hosted
+        && net.last_config_fingerprint == refresh.config
+}
+
+/// The runner parameters a rebuilt runner takes over from the running one.
+type RunnerParameters = (LIFParams, STDPParams, NeuronModel, Learning);
+
+fn runner_parameters(runner: &Runner) -> RunnerParameters {
+    (
+        runner.lif,
+        runner.stdp,
+        runner.neuron_model,
+        runner.learning,
+    )
+}
+
+/// Build the runner an owner's live snapshot describes, off any network
+/// lock (blocking: decode and import). Returns it with the owner's step.
+fn build_warm_copy_runner(
+    parameters: RunnerParameters,
+    source: &str,
+    snapshot_json: String,
+) -> Result<(Runner, u64), String> {
+    let snapshot = crate::runner::decode_snapshot_with_profile_backfill(&snapshot_json)
+        .map_err(|error| format!("owner {source} snapshot does not decode: {error}"))?;
+    drop(snapshot_json);
+    let owner_step = snapshot.t as u64;
+    let (lif, stdp, model, learning) = parameters;
+    let mut runner = Runner::new(lif, stdp, snapshot.net.clone(), model, learning);
+    runner
+        .import_snapshot(snapshot)
+        .map_err(|error| format!("owner {source} snapshot does not import: {error}"))?;
+    Ok((runner, owner_step))
+}
+
 /// Install an owner's live snapshot in a held warm copy (blocking: decode and
-/// import). Returns `Ok(None)` when the copy is no longer a held warm copy of
-/// the same layers and configuration, so the snapshot no longer applies.
+/// import, then swap). Returns `Ok(None)` when the copy is no longer a held
+/// warm copy of the same layers and configuration, so the snapshot no longer
+/// applies. The workers use the same steps with the load budget and a pool
+/// of their own ([`DistributedNode::refresh_warm_copy`]).
+#[cfg(test)]
 fn install_warm_copy_refresh(
     net_arc: &Arc<RwLock<ManagedNetwork>>,
     refresh: &WarmRefreshRequest,
     source: &str,
     snapshot_json: String,
 ) -> Result<Option<String>, String> {
-    let still_applies = |net: &ManagedNetwork| {
-        !net.owns_active_layers()
-            && net.redundant_layers == refresh.hosted
-            && net.last_config_fingerprint == refresh.config
+    let parameters = {
+        let net = net_arc.blocking_read();
+        if !warm_copy_refresh_applies(&net, refresh) {
+            return Ok(None);
+        }
+        runner_parameters(&net.runner)
     };
-    if !still_applies(&net_arc.blocking_read()) {
-        return Ok(None);
-    }
-    let snapshot = crate::runner::decode_snapshot_with_profile_backfill(&snapshot_json)
-        .map_err(|error| format!("owner {source} snapshot does not decode: {error}"))?;
-    drop(snapshot_json);
-    let owner_step = snapshot.t as u64;
+    let (runner, owner_step) = build_warm_copy_runner(parameters, source, snapshot_json)?;
     let mut net = net_arc.blocking_write();
-    if !still_applies(&net) {
-        return Ok(None);
+    Ok(
+        swap_in_warm_copy_refresh(&mut net, refresh, source, runner, owner_step)
+            .map(|(note, _)| note),
+    )
+}
+
+/// Swap a runner built from an owner's snapshot into a held warm copy.
+/// `None` (the built runner dropped) when the refresh no longer applies;
+/// otherwise the log note and the retired runner, to be freed off the lock.
+/// A failed build never gets here: the copy keeps its state whole.
+fn swap_in_warm_copy_refresh(
+    net: &mut ManagedNetwork,
+    refresh: &WarmRefreshRequest,
+    source: &str,
+    runner: Runner,
+    owner_step: u64,
+) -> Option<(String, Runner)> {
+    if !warm_copy_refresh_applies(net, refresh) {
+        return None;
     }
     let held_step = net.runner.t as u64;
     let held_neurons = net.runner.total_neurons();
-    net.runner
-        .import_snapshot(snapshot)
-        .map_err(|error| format!("owner {source} snapshot does not import: {error}"))?;
+    let retired = std::mem::replace(&mut net.runner, runner);
     // The snapshot carries the owner's execution range; a warm copy keeps
     // its hosted range, which a promotion replaces with its active layers.
     net.runner.layer_range = layer_range_for_active_layers(&refresh.hosted);
@@ -9248,11 +9383,14 @@ fn install_warm_copy_refresh(
     net.shard_lockstep_origin = None;
     net.warm_copy.refreshed_step = Some(owner_step);
     net.warm_copy.refreshed_from = Some(source.to_owned());
-    lock_external_sensory_ingress(&net.external_sensory_ingress).sync_network_metadata(&net);
-    Ok(Some(format!(
-        "warm copy refreshed from owner {source}: step {held_step} -> {owner_step}, neurons {held_neurons} -> {}",
-        net.runner.total_neurons()
-    )))
+    lock_external_sensory_ingress(&net.external_sensory_ingress).sync_network_metadata(net);
+    Some((
+        format!(
+            "warm copy refreshed from owner {source}: step {held_step} -> {owner_step}, neurons {held_neurons} -> {}",
+            net.runner.total_neurons()
+        ),
+        retired,
+    ))
 }
 
 /// How often the owner backups' age is published and checked.
@@ -10260,6 +10398,8 @@ async fn fingerprint_config_payload(
         if let Some(recorded) = recorded.filter(|recorded| recorded.raw == raw) {
             return (recorded, None);
         }
+        // A decode slows the co-hosted networks: their depth reductions wait.
+        let _importing = crate::node_loads::ImportActivity::begin();
         let (fingerprint, decoded) = decode_config_payload(&payload);
         drop(payload);
         (fingerprint, Some(decoded))
@@ -11849,14 +11989,17 @@ fn network_step_watch_prometheus(
             "Longest wall time between two completed steps over the worker's last step-watch window.",
             |r| f64::from(r.step_gap_max_ms),
         ),
+        // Not `aarnn_network_aarnn_depth`: the capacity policy exports that
+        // family with {network,kind} labels (crate::autoscale); these are per
+        // worker node.
         (
-            "aarnn_network_aarnn_depth",
-            "AARNN depth the worker runs the network at.",
+            "aarnn_network_worker_aarnn_depth",
+            "AARNN depth each worker node runs the network at.",
             |r| f64::from(r.current_aarnn_depth),
         ),
         (
-            "aarnn_network_desired_aarnn_depth",
-            "AARNN depth the network is configured for.",
+            "aarnn_network_worker_desired_aarnn_depth",
+            "AARNN depth the network is configured for, as each worker node reports it.",
             |r| f64::from(r.desired_aarnn_depth),
         ),
     ];
@@ -13487,19 +13630,49 @@ impl DistributedNode {
         }
         let fetched = self.fetch_warm_copy_source(&refresh).await;
         let network_id = refresh.network_id.clone();
-        let outcome = match fetched {
+        // A refresh is a load: admitted by the node's budget, built off the
+        // copy's lock on a pool of its own while the co-hosted networks'
+        // depth reductions wait, and swapped in only once it is whole.
+        let built = match fetched {
             Ok((source, snapshot_json)) => {
-                let net_arc = net_arc.clone();
-                let refresh = refresh.clone();
-                tokio::task::spawn_blocking(move || {
-                    install_warm_copy_refresh(&net_arc, &refresh, &source, snapshot_json)
-                })
-                .await
-                .unwrap_or_else(|error| Err(format!("refresh task failed: {error}")))
+                let parameters = {
+                    let net = net_arc.read().await;
+                    warm_copy_refresh_applies(&net, &refresh)
+                        .then(|| runner_parameters(&net.runner))
+                };
+                match parameters {
+                    None => Ok(None),
+                    Some(parameters) => {
+                        let bytes =
+                            crate::node_loads::estimate_load_bytes(snapshot_json.len() as u64, 0);
+                        let permit = crate::node_loads::LoadBudget::node().acquire(bytes).await;
+                        let built = crate::node_loads::run_background({
+                            let source = source.clone();
+                            move || {
+                                let _importing = crate::node_loads::ImportActivity::begin();
+                                build_warm_copy_runner(parameters, &source, snapshot_json)
+                            }
+                        })
+                        .await
+                        .unwrap_or_else(|error| Err(format!("refresh task failed: {error}")));
+                        built.map(|(runner, owner_step)| Some((source, runner, owner_step, permit)))
+                    }
+                }
             }
             Err(error) => Err(error),
         };
         let mut net = net_arc.write().await;
+        let mut retired = None;
+        let outcome = built.map(|built| {
+            built.and_then(|(source, runner, owner_step, _permit)| {
+                swap_in_warm_copy_refresh(&mut net, &refresh, &source, runner, owner_step).map(
+                    |(note, old)| {
+                        retired = Some(old);
+                        note
+                    },
+                )
+            })
+        });
         net.warm_copy.refresh_in_flight = false;
         let now = std::time::Instant::now();
         match outcome {
@@ -13511,12 +13684,17 @@ impl DistributedNode {
             Err(error) => {
                 net.warm_copy.next_refresh_at = Some(now + WARM_REFRESH_RETRY);
                 nm_err!(
-                    "[warn] Warm copy of network {} not refreshed (retry in {} s): {}",
+                    "[warn] Warm copy of network {} not refreshed (retry in {} s; the copy keeps its state): {}",
                     network_id,
                     WARM_REFRESH_RETRY.as_secs(),
                     error
                 );
             }
+        }
+        drop(net);
+        if let Some(retired) = retired {
+            // A multi-GB runner is freed off the lock and the runtime.
+            let _ = tokio::task::spawn_blocking(move || drop(retired)).await;
         }
     }
 
@@ -13957,18 +14135,29 @@ impl DistributedNode {
         transfer: Result<Option<(proto::NetworkSnapshotTransferMetadata, u64)>, String>,
         started: std::time::Instant,
     ) -> bool {
-        // The depth the owner ran at, from the start of the file only.
-        let aarnn_depth = match &transfer {
-            Ok(Some(_)) => {
+        // The depth the owner ran at, from the start of the file only, and
+        // the peak memory of loading the file, from its metadata (streamed,
+        // never read whole), for the worker's load budget.
+        let (aarnn_depth, load_memory_bytes) = match &transfer {
+            Ok(Some((metadata, _))) => {
                 let path = reservation.path.clone();
+                let bytes = metadata.snapshot_bytes;
                 tokio::task::spawn_blocking(move || {
-                    crate::central_backup::snapshot_aarnn_depth(&path)
+                    let load_memory_bytes =
+                        crate::runner::decode_snapshot_metadata_from_path(&path)
+                            .ok()
+                            .map(|metadata| {
+                                crate::central_backup::snapshot_load_memory_bytes(&metadata, bytes)
+                            });
+                    (
+                        crate::central_backup::snapshot_aarnn_depth(&path),
+                        load_memory_bytes,
+                    )
                 })
                 .await
-                .ok()
-                .flatten()
+                .unwrap_or((None, None))
             }
-            _ => None,
+            _ => (None, None),
         };
         let OwnerBackupReservation {
             root,
@@ -14031,6 +14220,7 @@ impl DistributedNode {
                     source_node: job.owner.clone(),
                     invalid: false,
                     aarnn_depth,
+                    load_memory_bytes,
                 };
                 if layers.is_empty() {
                     nm_err!(
@@ -19112,27 +19302,40 @@ impl DistributedNode {
     /// of the networks on this node hold their depth.
     pub async fn run_queued_command(
         &self,
-        client: Option<DistributedNeuromorphicClient<tonic::transport::Channel>>,
+        client: impl FnOnce() -> Option<DistributedNeuromorphicClient<tonic::transport::Channel>>,
         command: NetworkCommand,
     ) -> Option<NetworkCommandResult> {
-        let _load = if command.r#type == proto::network_command::CommandType::LoadNetwork as i32 {
-            self.admit_load(&command).await
-        } else {
-            None
-        };
-        let command = self.resolve_load_by_reference(client, command).await?;
-        self.handle_command_with_result(command).await
+        let mut permit =
+            if command.r#type == proto::network_command::CommandType::LoadNetwork as i32 {
+                self.admit_load(&command).await
+            } else {
+                None
+            };
+        // The connection as of now, after the wait for the budget: the one
+        // the command arrived on may have failed over meanwhile.
+        let network_id = command.network_id.clone();
+        let load_fingerprint = command.load_fingerprint;
+        let command = self.resolve_load_by_reference(client(), command).await?;
+        let result = self.handle_command_with_result(command).await;
+        if let Some(permit) = permit.as_mut()
+            && load_fingerprint != 0
+            && self
+                .state
+                .read()
+                .await
+                .network_load_fingerprints
+                .get(&network_id)
+                == Some(&load_fingerprint)
+        {
+            permit.loaded();
+        }
+        result
     }
 
-    /// The budget permit and import activity of a load, `None` for one that
-    /// is already applied or small.
-    async fn admit_load(
-        &self,
-        command: &NetworkCommand,
-    ) -> Option<(
-        crate::node_loads::LoadPermit,
-        crate::node_loads::ImportActivity,
-    )> {
+    /// The budget permit of a load, `None` for one that is already applied
+    /// or small. A load retried after a failed fetch keeps the place in line
+    /// it first had (`LoadBudget::acquire_for`).
+    async fn admit_load(&self, command: &NetworkCommand) -> Option<crate::node_loads::LoadPermit> {
         if command.load_fingerprint != 0
             && self
                 .state
@@ -19154,7 +19357,13 @@ impl DistributedNode {
         if bytes <= crate::node_loads::SMALL_LOAD_BYTES {
             return None;
         }
-        let permit = crate::node_loads::LoadBudget::node().acquire(bytes).await;
+        let permit = crate::node_loads::LoadBudget::node()
+            .acquire_for(
+                (command.load_fingerprint != 0)
+                    .then_some((command.network_id.as_str(), command.load_fingerprint)),
+                bytes,
+            )
+            .await;
         let (in_use, running, waiting) = crate::node_loads::LoadBudget::node().usage();
         nm_log!(
             "[info] Loading network {} ({} MB payload, {} MB estimated peak) after waiting {:.1} s for the node's load budget ({} load(s) running, {} MB in use, {} waiting)",
@@ -19166,7 +19375,7 @@ impl DistributedNode {
             in_use >> 20,
             waiting
         );
-        Some((permit, crate::node_loads::ImportActivity::begin()))
+        Some(permit)
     }
 
     pub async fn resolve_load_by_reference(
@@ -19423,6 +19632,7 @@ impl DistributedNode {
                         let has_snapshot_topo = false;
                         let (lif, stdp, model, learning) = runner_parameters;
                         let built = crate::node_loads::run_background(move || {
+                            let _importing = crate::node_loads::ImportActivity::begin();
                             let mut runner =
                                 Runner::new(lif, stdp, snapshot.net.clone(), model, learning);
                             runner
@@ -19711,6 +19921,7 @@ impl DistributedNode {
                         let hosted_layers = cmd.layers.clone();
                         let active_layers = active_layers.clone();
                         crate::node_loads::run_background(move || {
+                            let _importing = crate::node_loads::ImportActivity::begin();
                             let mut runner =
                                 Runner::new(lif, stdp, net_cfg.clone(), model, learning);
                             let import_error = snapshot.and_then(|snapshot| {
@@ -20240,11 +20451,11 @@ impl DistributedNode {
         let mut pacer = crate::monitor::Pacer::new(format!("node {node_id} network {network_id}"));
         let depth_config = aarnn_depth_controller_config();
         let mut depth_controller = AarnnDepthController::default();
-        // Depth decisions are held while a load runs on this node and for a
-        // settle window after it (`crate::node_loads`): another network's
-        // import slows this one's steps for a while, and must never lower
-        // its biological depth.
-        let mut held_for_loads = false;
+        // Depth reductions are held while an import runs on this node and
+        // for a settle window after it (`crate::node_loads`): another
+        // network's import slows this one's steps for a while, and must
+        // never lower its biological depth. Raises still apply.
+        let mut load_hold = LoadDepthHold::default();
         let mut last_load_hold_log: Option<std::time::Instant> = None;
         let step_watch = crate::step_watch::register(&network_id);
         // Lock-step under routed delivery: the layers this host is sent, as
@@ -20271,7 +20482,7 @@ impl DistributedNode {
                     }
                 }
                 crate::monitor::PaceAction::Hold(pause) => {
-                    step_watch.idle();
+                    step_watch.idle(crate::step_watch::Idle::Held);
                     // Commands can change a held network; keep readers
                     // current without waiting for the Runner lock.
                     if let Ok(net) = net_arc.try_read() {
@@ -20284,7 +20495,7 @@ impl DistributedNode {
                     continue;
                 }
                 crate::monitor::PaceAction::Pause(reason) => {
-                    step_watch.idle();
+                    step_watch.idle(crate::step_watch::Idle::Held);
                     let mut net = net_arc.write().await;
                     pause_for_resources(&mut net, &reason);
                     net.publish_activity();
@@ -20326,7 +20537,7 @@ impl DistributedNode {
             };
             let mut net = net_arc.write().await;
             if !net.playing {
-                step_watch.idle();
+                step_watch.idle(crate::step_watch::Idle::Paused);
                 // Commands can change a paused network; keep readers current.
                 net.publish_activity();
                 drop(net);
@@ -20348,6 +20559,8 @@ impl DistributedNode {
 
             #[cfg(feature = "stable_executor_live")]
             if net.stable_executor_registered() {
+                // Stepped by the stable executor, not by this loop.
+                step_watch.idle(crate::step_watch::Idle::Paused);
                 // The stable manifest profile currently owns every virtual
                 // shard in this process. Receiving a legacy layer batch
                 // would otherwise be silently ignored, so stop at the
@@ -20404,6 +20617,8 @@ impl DistributedNode {
             // Copy discipline: a warm-only copy is not stepped, so it neither
             // learns nor grows on its own; it is refreshed from its owner.
             if !net.owns_active_layers() && !step_warm_copies_enabled() {
+                // A held warm copy does not step: no gap, paused time.
+                step_watch.idle(crate::step_watch::Idle::Paused);
                 if let Some(refresh) = self.hold_warm_copy(&mut net, &sensory_ingress, &node_id) {
                     let node = self.clone();
                     let net_arc = net_arc.clone();
@@ -20700,12 +20915,11 @@ impl DistributedNode {
 
             // Auto-adjust AARNN depth while lagging. Can be disabled to
             // preserve the configured bio depth exactly.
-            let loads_running = crate::node_loads::depth_held_for_imports();
-            if held_for_loads && !loads_running {
-                // Measured while a load ran: start again.
-                depth_controller.restart(depth_config);
-            }
-            held_for_loads = loads_running;
+            load_hold.step(
+                crate::node_loads::depth_held_for_imports(),
+                &mut depth_controller,
+                depth_config,
+            );
             if let Some((depth, compute_ewma_ms)) = depth_controller.observe(
                 depth_config,
                 compute_ms,
@@ -20715,7 +20929,7 @@ impl DistributedNode {
                 std::time::Instant::now(),
             ) {
                 let lowering = depth < net.runner.net.aarnn_layer_depth;
-                if loads_running {
+                if load_hold.holds(lowering) {
                     step_watch.note_depth_freeze();
                     let freezes = crate::node_loads::note_depth_freeze();
                     let log_due =
@@ -20723,12 +20937,11 @@ impl DistributedNode {
                     if log_due {
                         last_load_hold_log = Some(std::time::Instant::now());
                         nm_log!(
-                            "[autoscale] Node {} holding AARNN depth {} for network {} while loads run or settle on this node ({} running; it would have gone {} to {}; step compute {:.1} ms average, target {:.1} ms; {} hold(s) on this node so far)",
+                            "[autoscale] Node {} holding AARNN depth {} for network {} while imports run or settle on this node ({} running; it would have gone down to {}; step compute {:.1} ms average, target {:.1} ms; {} hold(s) on this node so far)",
                             node_id,
                             net.runner.net.aarnn_layer_depth,
                             net.id,
                             crate::node_loads::active_imports(),
-                            if lowering { "down" } else { "up" },
                             depth,
                             compute_ewma_ms,
                             depth_config.target_ms,
@@ -22544,31 +22757,70 @@ impl DistributedNeuromorphic for DistributedNode {
             .map_err(|_| Status::unavailable("snapshot export gate closed"))?;
         let network_id = req.network_id.clone();
         let compact = req.compact_json;
-        // First pass: copy under the read lock, then size and digest the
-        // serialised bytes for the transfer metadata without keeping them.
-        let export = tokio::task::spawn_blocking(move || {
-            let (captured, authoritative_state_json) = {
-                let net = net_arc.blocking_read();
-                (
-                    capture_local_shard_snapshot(&net)?,
-                    local_authoritative_state_json(&net)?,
-                )
-            };
-            StreamedSnapshotExport::prepare(network_id, captured, authoritative_state_json, compact)
-        })
-        .await
-        .map_err(|e| Status::internal(format!("snapshot task failed: {}", e)))?
-        .map_err(|e| Status::internal(format!("snapshot export failed: {}", e)))?;
         let (sender, receiver) = mpsc::channel(2);
-        // Second pass: serialise straight into the frames, one frame
-        // buffered at a time, never the whole document.
-        tokio::task::spawn_blocking(move || {
-            let _export_permit = export_permit;
-            export.send(&sender);
-        });
-        Ok(Response::new(tokio_stream::wrappers::ReceiverStream::new(
-            receiver,
-        )))
+        let (prepared_tx, prepared_rx) = tokio::sync::oneshot::channel::<Result<(), Status>>();
+        let runtime = tokio::runtime::Handle::current();
+        let stall = snapshot_export_stall();
+        // The whole export runs on a thread of its own, which owns the gate's
+        // permit: when the request is dropped (a client timing out) the
+        // capture and the first pass still finish under the permit, so the
+        // next request cannot stack another copy of the network beside them.
+        std::thread::Builder::new()
+            .name("nm-snapshot-export".to_owned())
+            .spawn(move || {
+                // Copy under the read lock at the thread's normal priority: a
+                // low-priority thread holding the lock would stall the
+                // network's steps.
+                let captured = {
+                    let net = net_arc.blocking_read();
+                    capture_local_shard_snapshot(&net)
+                        .and_then(|captured| Ok((captured, local_authoritative_state_json(&net)?)))
+                };
+                drop(net_arc);
+                // Serialising is background work (this thread ends with the
+                // export, so its priority is never raised back).
+                crate::node_loads::lower_this_thread_priority();
+                // First pass: size and digest the serialised bytes for the
+                // transfer metadata without keeping them.
+                let prepared = captured.and_then(|(captured, authoritative_state_json)| {
+                    StreamedSnapshotExport::prepare(
+                        network_id,
+                        captured,
+                        authoritative_state_json,
+                        compact,
+                    )
+                });
+                let export = match prepared {
+                    Ok(export) => export,
+                    Err(error) => {
+                        let _ = prepared_tx.send(Err(Status::internal(format!(
+                            "snapshot export failed: {error}"
+                        ))));
+                        return;
+                    }
+                };
+                if prepared_tx.send(Ok(())).is_err() {
+                    // The request went away during the first pass.
+                    return;
+                }
+                // Second pass: serialise straight into the frames, one frame
+                // buffered at a time, never the whole document; a receiver
+                // that stalls for `stall` ends it.
+                export.send(|frame| send_export_frame(&runtime, &sender, frame, stall));
+                // The gate is free before the stream ends.
+                drop(export_permit);
+                drop(sender);
+            })
+            .map_err(|error| {
+                Status::internal(format!("cannot start the snapshot export: {error}"))
+            })?;
+        match prepared_rx.await {
+            Ok(Ok(())) => Ok(Response::new(tokio_stream::wrappers::ReceiverStream::new(
+                receiver,
+            ))),
+            Ok(Err(status)) => Err(status),
+            Err(_) => Err(Status::internal("snapshot export task failed")),
+        }
     }
 
     async fn get_display_projection(
@@ -23655,6 +23907,54 @@ mod tests {
             assert_eq!(inline.config_json, b"{}".to_vec());
             assert!(!crate::load_payload::needs_fetch(&inline));
         }
+    }
+
+    /// Review of PR-6, finding 2: a load delivered by reference kept its
+    /// payload's memory estimate only up to the heartbeat, which sent 0, so
+    /// every worker fell back to 6x the payload.
+    #[test]
+    fn a_by_reference_load_carries_its_memory_estimate_to_the_worker() {
+        let inline_max = crate::load_payload::LOAD_PAYLOAD_INLINE_MAX_BYTES;
+        let (_, grown) = grown_test_snapshot();
+        // A checkpoint above the inline limit (trailing blanks are still
+        // one JSON document).
+        let held = Arc::new(HeldNetworkPayload::prepare(format!(
+            "{grown}{}",
+            " ".repeat(inline_max)
+        )));
+        let peak = held.load_memory_bytes();
+        assert!(peak > 0, "a checkpoint has an estimate");
+        let command = NetworkCommand {
+            r#type: proto::network_command::CommandType::LoadNetwork as i32,
+            network_id: "fly".to_owned(),
+            layers: vec![0, 1, 2],
+            desired_aarnn_depth: 1,
+            ..NetworkCommand::default()
+        };
+        let fingerprint = held.load_command_fingerprint(&command.layers, &[], 1, "", "");
+        let pending =
+            PendingCommand::with_held_payload(command.clone(), Arc::clone(&held), fingerprint);
+        let delivered = pending_load_delivery(&pending, true).expect("by reference");
+        assert!(crate::load_payload::needs_fetch(&delivered));
+        assert_eq!(delivered.load_memory_bytes, peak);
+
+        // A backup file carries the estimate recorded with the backup.
+        let pending = PendingCommand::with_payload_file(
+            NetworkCommand {
+                load_memory_bytes: 777 << 20,
+                ..command
+            },
+            BackupPayloadFile {
+                path: PathBuf::from("/nonexistent/backup.json"),
+                bytes: 5 << 20,
+                network_id: "fly".to_owned(),
+                seq: 3,
+            },
+            42,
+        );
+        let delivered = pending_load_delivery(&pending, true).expect("by reference");
+        assert_eq!(delivered.payload_bytes, 5 << 20);
+        assert_eq!(delivered.load_memory_bytes, 777 << 20);
     }
 
     #[test]
@@ -28226,6 +28526,97 @@ mod tests {
         assert_eq!(node.snapshot_export_gate.available_permits(), 1);
     }
 
+    /// Review of PR-6, finding 1: a streamed export whose request is
+    /// dropped (a client timeout) keeps the node's export gate until its
+    /// capture and first pass end, so the next request cannot stack another
+    /// copy of the network beside it; the gate is free once it ends.
+    #[tokio::test]
+    async fn a_dropped_export_request_keeps_the_gate_until_its_work_ends() {
+        use proto::distributed_neuromorphic_server::DistributedNeuromorphic;
+
+        let node = DistributedNode::new("export-node".to_owned(), false);
+        let (_, json) = fresh_single_neuron_snapshot(1, NeuronModel::Lif, Learning::Stdp).unwrap();
+        node.handle_command(load_command(
+            "alpha",
+            json.into_bytes(),
+            vec![0, 1],
+            Vec::new(),
+            1,
+        ))
+        .await;
+        let net_arc = node
+            .state
+            .read()
+            .await
+            .networks
+            .get("alpha")
+            .cloned()
+            .expect("network loaded");
+        // The capture waits for this lock: the export is mid-way when its
+        // request goes away.
+        let held = net_arc.write().await;
+        let request = Request::new(NetworkSnapshotRequest {
+            network_id: "alpha".to_owned(),
+            cut_epoch: 0,
+            compact_json: true,
+            ..Default::default()
+        });
+        let dropped = tokio::time::timeout(
+            Duration::from_millis(100),
+            node.stream_network_snapshot(request),
+        )
+        .await;
+        assert!(dropped.is_err(), "the request timed out");
+        assert_eq!(
+            node.snapshot_export_gate.available_permits(),
+            0,
+            "the orphaned export still holds the gate"
+        );
+        drop(held);
+        let freed = tokio::time::timeout(Duration::from_secs(10), async {
+            while node.snapshot_export_gate.available_permits() == 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        assert!(freed.is_ok(), "the gate is freed once the export ends");
+    }
+
+    /// Review of PR-6, finding 11: a receiver that stops taking frames
+    /// ends the export instead of holding the gate for the whole transfer
+    /// timeout.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_stalled_receiver_ends_the_export_frame_send() {
+        // From a plain thread outside the runtime, as the export runs.
+        let (sender, _receiver) = mpsc::channel(1);
+        let runtime = tokio::runtime::Handle::current();
+        let outcome = std::thread::spawn(move || {
+            let frame = || Ok(proto::NetworkSnapshotChunk::default());
+            let stall = Duration::from_millis(50);
+            let first = send_export_frame(&runtime, &sender, frame(), stall);
+            let second = send_export_frame(&runtime, &sender, frame(), stall);
+            (first.map_err(|e| e.kind()), second.map_err(|e| e.kind()))
+        })
+        .join()
+        .unwrap();
+        assert_eq!(outcome, (Ok(()), Err(std::io::ErrorKind::TimedOut)));
+        let (sender, receiver) = mpsc::channel(1);
+        drop(receiver);
+        let runtime = tokio::runtime::Handle::current();
+        let gone = std::thread::spawn(move || {
+            send_export_frame(
+                &runtime,
+                &sender,
+                Ok(proto::NetworkSnapshotChunk::default()),
+                Duration::from_secs(5),
+            )
+            .map_err(|e| e.kind())
+        })
+        .join()
+        .unwrap();
+        assert_eq!(gone, Err(std::io::ErrorKind::BrokenPipe));
+    }
+
     #[test]
     fn placement_telemetry_distinguishes_active_and_backup_moves() {
         let previous = HashMap::from([
@@ -31278,6 +31669,97 @@ mod tests {
         );
     }
 
+    /// Review of PR-6, finding 8: the per-worker depth series must not
+    /// reuse the capacity policy's `aarnn_network_aarnn_depth` family.
+    #[test]
+    fn worker_step_watch_metrics_have_families_of_their_own() {
+        let metrics = HashMap::from([(
+            "fly".to_owned(),
+            HashMap::from([(
+                "node-a".to_owned(),
+                NetworkResources {
+                    current_aarnn_depth: 3,
+                    desired_aarnn_depth: 4,
+                    step_gap_p99_ms: 12.5,
+                    ..NetworkResources::default()
+                },
+            )]),
+        )]);
+        let text = network_step_watch_prometheus(&metrics);
+        assert!(
+            text.contains("aarnn_network_worker_aarnn_depth{network=\"fly\",node=\"node-a\"} 3")
+        );
+        assert!(text.contains(
+            "aarnn_network_worker_desired_aarnn_depth{network=\"fly\",node=\"node-a\"} 4"
+        ));
+        assert!(
+            text.contains("aarnn_network_step_gap_p99_ms{network=\"fly\",node=\"node-a\"} 12.5")
+        );
+        for family in [
+            "aarnn_network_aarnn_depth",
+            "aarnn_network_desired_aarnn_depth",
+        ] {
+            assert!(
+                !text.contains(&format!("# TYPE {family} ")),
+                "{family} duplicated"
+            );
+        }
+    }
+
+    /// The simulation worker's handling of the load hold, step by step:
+    /// reductions held while imports run, raises applied, a fresh and capped
+    /// measurement when the hold ends.
+    #[test]
+    fn the_step_loop_holds_reductions_during_imports_and_measures_afresh_after() {
+        let config = AarnnDepthControllerConfig {
+            enabled: true,
+            target_ms: 100.0,
+            warmup_steps: 250,
+            minimum_depth: 0,
+            cooldown_steps: 4,
+            cooldown: Duration::ZERO,
+        };
+        let now = std::time::Instant::now();
+        let mut controller = AarnnDepthController::default();
+        let mut hold = LoadDepthHold::default();
+        let mut depth = 3usize;
+        let mut step = 10_000usize;
+        let mut worker_step =
+            |imports: bool, compute_ms: f32, desired: usize, depth: &mut usize| {
+                hold.step(imports, &mut controller, &config);
+                step += 1;
+                let (next, _) =
+                    controller.observe(&config, compute_ms, step, *depth, desired, now)?;
+                if hold.holds(next < *depth) {
+                    return None;
+                }
+                *depth = next;
+                Some(next)
+            };
+        // Slow steps while an import runs: no reduction.
+        for _ in 0..40 {
+            assert_eq!(worker_step(true, 500.0, 4, &mut depth), None);
+        }
+        assert_eq!(depth, 3);
+        // Fast steps while an import runs: a raise still applies.
+        let raised = (0..40).find_map(|_| worker_step(true, 10.0, 4, &mut depth));
+        assert_eq!(raised, Some(4));
+        // The hold ends on one of the network's periodic heavy steps; the
+        // capped re-measure (40 steps, not the 250-step warm-up) keeps that
+        // step from cutting the depth.
+        assert_eq!(worker_step(false, 5000.0, 4, &mut depth), None);
+        for _ in 0..39 {
+            assert_eq!(worker_step(false, 10.0, 4, &mut depth), None);
+        }
+        for _ in 0..20 {
+            assert_eq!(worker_step(false, 10.0, 4, &mut depth), None);
+        }
+        // A network that is really too slow is still reduced, without
+        // waiting for another 250-step warm-up.
+        let lowered = (0..20).find_map(|_| worker_step(false, 500.0, 4, &mut depth));
+        assert_eq!(lowered, Some(3));
+    }
+
     #[test]
     fn external_sensory_gateway_enforces_the_configured_bearer() {
         assert_eq!(
@@ -33833,6 +34315,7 @@ mod central_backup_tests {
             source_node: "qc02".to_owned(),
             invalid: false,
             aarnn_depth: None,
+            load_memory_bytes: None,
         };
         let status = |orchestrator: &DistributedNode| {
             let orchestrator = orchestrator.clone();
@@ -34740,6 +35223,7 @@ mod central_backup_tests {
                 source_node: (*source).to_owned(),
                 invalid: false,
                 aarnn_depth: None,
+                load_memory_bytes: None,
             });
         }
         crate::central_backup::save_catalog(&root, &catalog).unwrap();
@@ -34871,6 +35355,7 @@ mod central_backup_tests {
                 source_node: source.to_owned(),
                 invalid: false,
                 aarnn_depth: None,
+                load_memory_bytes: None,
             });
         }
         crate::central_backup::save_catalog(&root, &catalog).unwrap();
@@ -36730,6 +37215,7 @@ mod central_backup_tests {
             source_node: source.to_owned(),
             invalid: false,
             aarnn_depth: None,
+            load_memory_bytes: None,
         }
     }
 

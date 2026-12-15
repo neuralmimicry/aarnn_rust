@@ -583,6 +583,14 @@ fn cgroup_memory() -> (Option<u64>, Option<u64>) {
     (None, None)
 }
 
+/// Headroom below which the pacer is in Warn (shedding optional work and
+/// delaying steps): twice the reserve, or a tenth of the effective limit.
+pub fn memory_warn_band_bytes(limit: Option<u64>) -> u64 {
+    memory_reserve_bytes()
+        .saturating_mul(2)
+        .max(limit.map(|l| l / 10).unwrap_or(0))
+}
+
 /// Classify headroom against the reserve and the effective limit.
 pub fn classify_pressure(
     headroom: Option<u64>,
@@ -593,9 +601,7 @@ pub fn classify_pressure(
     let Some(h) = headroom else {
         return PressureLevel::Normal;
     };
-    let warn_band = reserve
-        .saturating_mul(2)
-        .max(limit.map(|l| l / 10).unwrap_or(0));
+    let warn_band = memory_warn_band_bytes(limit);
     if h < reserve {
         PressureLevel::Critical
     } else if h < warn_band || psi_avg10.is_some_and(|p| p >= 10.0) {

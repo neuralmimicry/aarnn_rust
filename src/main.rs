@@ -6092,8 +6092,10 @@ async fn start_distributed(args: &Cli) -> anyhow::Result<crate::distributed::Dis
             let (command_tx, mut command_rx) = tokio::sync::mpsc::channel::<NetworkCommand>(128);
             let (result_tx, mut result_rx) =
                 tokio::sync::mpsc::channel::<NetworkCommandResult>(128);
+            // Unbounded: the completion is sent from a drop guard, which
+            // cannot wait for room.
             let (load_complete_tx, mut load_complete_rx) =
-                tokio::sync::mpsc::channel::<String>(128);
+                tokio::sync::mpsc::unbounded_channel::<String>();
             let command_worker_node = node_inner.clone();
             let command_worker_shutdown = shutdown_rx_node.clone();
             // The command task fetches by-reference load payloads over the
@@ -6111,19 +6113,29 @@ async fn start_distributed(args: &Cli) -> anyhow::Result<crate::distributed::Dis
                 command_worker_shutdown,
                 move |command: crate::distributed::proto::NetworkCommand| {
                     let node = command_worker_node.clone();
-                    let client = orchestrator_client_rx.borrow().clone();
+                    let client_rx = orchestrator_client_rx.clone();
                     let result_tx = result_tx.clone();
                     let load_complete_tx = load_complete_tx.clone();
                     async move {
-                        let network_id = command.network_id.clone();
                         let is_load = command.r#type
                             == crate::distributed::proto::network_command::CommandType::LoadNetwork
                                 as i32;
-                        if let Some(result) = node.run_queued_command(client, command).await {
+                        // Sent however the load ends, a panic included:
+                        // until then later loads of the network are dropped.
+                        let _completion = is_load.then(|| {
+                            crate::node_loads::LoadCompletion::new(
+                                command.network_id.clone(),
+                                load_complete_tx,
+                            )
+                        });
+                        // The client is taken after the wait for the load
+                        // budget, so a fetch after a failover uses the new
+                        // connection.
+                        if let Some(result) = node
+                            .run_queued_command(move || client_rx.borrow().clone(), command)
+                            .await
+                        {
                             let _ = result_tx.send(result).await;
-                        }
-                        if is_load {
-                            let _ = load_complete_tx.send(network_id).await;
                         }
                     }
                 },

@@ -8,9 +8,13 @@
 //! orchestrator's metrics endpoint. A network stalled or made shallower by
 //! another network's load shows here first.
 //!
-//! Gaps are only measured between steps taken while the network plays: a
-//! pause (stopped network, resource hold) ends the run of steps, so it is
-//! not reported as a stall.
+//! Gaps are only measured between steps taken while the network steps: a
+//! pause (stopped network, warm copy, resource hold) ends the run of steps,
+//! so it is not reported as a stall. The time spent paused and the time
+//! held for resources (the memory pacer, which an import on the node can
+//! cause) are reported on their own instead. A step still running when a
+//! window closes counts as a gap of the time it has taken so far, so a
+//! network stuck mid-step never reports a quiet window.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -26,10 +30,23 @@ pub struct NetworkStepWatch {
     last: Mutex<StepWatchSummary>,
 }
 
+/// Why a network does not step.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Idle {
+    /// On purpose: stopped, a warm copy, run by another executor.
+    Paused,
+    /// Held or paused by the resource pacer.
+    Held,
+}
+
 #[derive(Default)]
 struct WatchWindow {
     started: Option<Instant>,
     last_step: Option<Instant>,
+    /// Not stepping since, and why.
+    idle_since: Option<(Instant, Idle)>,
+    paused: Duration,
+    held: Duration,
     gaps_ms: Vec<f32>,
     gap_max_ms: f32,
     steps: u64,
@@ -57,6 +74,23 @@ pub struct StepWatchSummary {
     /// Depth decisions the worker held back in this window because another
     /// network was loading on this node (see `crate::node_loads`).
     pub depth_freezes: u64,
+    /// Time of the window the network did not step on purpose, and time it
+    /// was held by the resource pacer.
+    pub paused_secs: f32,
+    pub held_secs: f32,
+}
+
+impl WatchWindow {
+    /// Count the idle time up to `now` and end it.
+    fn end_idle(&mut self, now: Instant) -> Option<Idle> {
+        let (since, why) = self.idle_since.take()?;
+        let idle = now.saturating_duration_since(since);
+        match why {
+            Idle::Paused => self.paused += idle,
+            Idle::Held => self.held += idle,
+        }
+        Some(why)
+    }
 }
 
 impl NetworkStepWatch {
@@ -73,6 +107,7 @@ impl NetworkStepWatch {
             return;
         };
         window.started.get_or_insert(now);
+        window.end_idle(now);
         if let Some(previous) = window.last_step {
             let gap = now.saturating_duration_since(previous).as_secs_f32() * 1e3;
             window.gap_max_ms = window.gap_max_ms.max(gap);
@@ -88,11 +123,22 @@ impl NetworkStepWatch {
         window.min_depth = Some(window.min_depth.map_or(depth, |low| low.min(depth)));
     }
 
-    /// The network stopped stepping on purpose (paused, held for
-    /// resources): the next step starts a new run instead of a long gap.
-    pub fn idle(&self) {
+    /// The network does not step now (`why`): the next step starts a new
+    /// run instead of a long gap, and the time until then is counted as
+    /// paused or held.
+    pub fn idle(&self, why: Idle) {
+        self.idle_at(Instant::now(), why);
+    }
+
+    fn idle_at(&self, now: Instant, why: Idle) {
         if let Ok(mut window) = self.window.lock() {
+            window.started.get_or_insert(now);
             window.last_step = None;
+            if window.idle_since.is_some_and(|(_, current)| current == why) {
+                return;
+            }
+            window.end_idle(now);
+            window.idle_since = Some((now, why));
         }
     }
 
@@ -111,7 +157,17 @@ impl NetworkStepWatch {
             let Ok(mut window) = self.window.lock() else {
                 return StepWatchSummary::default();
             };
+            let idle = window.end_idle(now);
             let mut gaps = std::mem::take(&mut window.gaps_ms);
+            // A step still running (or stuck) counts with the time it has
+            // taken so far; the whole gap is counted again in the window
+            // where the step ends.
+            let mut gap_max_ms = window.gap_max_ms;
+            if let Some(last_step) = window.last_step {
+                let open = now.saturating_duration_since(last_step).as_secs_f32() * 1e3;
+                gap_max_ms = gap_max_ms.max(open);
+                gaps.push(open);
+            }
             let summary = StepWatchSummary {
                 window_secs: window.started.map_or(0.0, |started| {
                     now.saturating_duration_since(started).as_secs_f32()
@@ -119,7 +175,7 @@ impl NetworkStepWatch {
                 steps: window.steps,
                 gap_p50_ms: percentile(&mut gaps, 0.50),
                 gap_p99_ms: percentile(&mut gaps, 0.99),
-                gap_max_ms: window.gap_max_ms,
+                gap_max_ms,
                 compute_mean_ms: if window.steps == 0 {
                     0.0
                 } else {
@@ -129,12 +185,15 @@ impl NetworkStepWatch {
                 min_depth: window.min_depth.unwrap_or(window.depth),
                 desired_depth: window.desired_depth,
                 depth_freezes: window.depth_freezes,
+                paused_secs: window.paused.as_secs_f32(),
+                held_secs: window.held.as_secs_f32(),
             };
             let last_step = window.last_step;
             let (depth, desired_depth) = (window.depth, window.desired_depth);
             *window = WatchWindow {
                 started: Some(now),
                 last_step,
+                idle_since: idle.map(|why| (now, why)),
                 gaps_ms: Vec::with_capacity(gaps.capacity().min(4096)),
                 depth,
                 desired_depth,
@@ -250,7 +309,7 @@ pub fn log_line(
     format!(
         "[step-watch] node={} network={} window_s={:.1} steps={} gap_p50_ms={:.1} \
          gap_p99_ms={:.1} gap_max_ms={:.1} compute_mean_ms={:.1} depth={} min_depth={} \
-         desired_depth={} depth_freezes={} loads_active={}",
+         desired_depth={} depth_freezes={} paused_s={:.1} held_s={:.1} loads_active={}",
         node_id,
         network_id,
         summary.window_secs,
@@ -263,6 +322,8 @@ pub fn log_line(
         summary.min_depth,
         summary.desired_depth,
         summary.depth_freezes,
+        summary.paused_secs,
+        summary.held_secs,
         loads_active
     )
 }
@@ -338,19 +399,60 @@ mod tests {
         let watch = NetworkStepWatch::new();
         let t0 = Instant::now();
         watch.record_step(t0, 1.0, 1, 1);
-        watch.idle();
+        watch.idle_at(t0 + Duration::from_secs(1), Idle::Paused);
         watch.record_step(t0 + Duration::from_secs(5), 1.0, 1, 1);
-        let first = watch.roll(t0 + Duration::from_secs(6));
+        let first = watch.roll(t0 + Duration::from_secs(5));
         assert_eq!(first.steps, 2);
         assert_eq!(first.gap_max_ms, 0.0);
+        assert!((first.paused_secs - 4.0).abs() < 1e-3);
         // The run carries over the window boundary.
         watch.record_step(t0 + Duration::from_secs(8), 1.0, 1, 1);
-        let second = watch.roll(t0 + Duration::from_secs(9));
+        let second = watch.roll(t0 + Duration::from_secs(8));
         assert_eq!(second.steps, 1);
         assert!((second.gap_max_ms - 3000.0).abs() < 1.0);
+        assert_eq!(second.paused_secs, 0.0);
         // An empty window keeps the depth it last saw.
+        watch.idle_at(t0 + Duration::from_secs(8), Idle::Paused);
         let third = watch.roll(t0 + Duration::from_secs(10));
         assert_eq!((third.steps, third.depth, third.gap_p99_ms), (0, 1, 0.0));
+        assert!((third.paused_secs - 2.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn a_stalled_step_shows_in_the_window_it_stalls() {
+        let watch = NetworkStepWatch::new();
+        let t0 = Instant::now();
+        watch.record_step(t0, 1.0, 3, 3);
+        watch.record_step(t0 + Duration::from_millis(10), 1.0, 3, 3);
+        // No step for the rest of this window and all of the next.
+        let first = watch.roll(t0 + Duration::from_secs(5));
+        assert!((first.gap_max_ms - 4990.0).abs() < 1.0);
+        let second = watch.roll(t0 + Duration::from_secs(10));
+        assert_eq!(second.steps, 0);
+        assert!(
+            (second.gap_p99_ms - 9990.0).abs() < 1.0 && (second.gap_max_ms - 9990.0).abs() < 1.0,
+            "a network stuck mid-step must not look quiet: {second:?}"
+        );
+    }
+
+    #[test]
+    fn resource_holds_and_pauses_are_counted_apart() {
+        let watch = NetworkStepWatch::new();
+        let t0 = Instant::now();
+        watch.record_step(t0, 1.0, 3, 3);
+        watch.idle_at(t0 + Duration::from_secs(1), Idle::Held);
+        // Repeated calls while held change nothing.
+        watch.idle_at(t0 + Duration::from_secs(2), Idle::Held);
+        watch.idle_at(t0 + Duration::from_secs(4), Idle::Paused);
+        watch.record_step(t0 + Duration::from_secs(5), 1.0, 3, 3);
+        watch.idle_at(t0 + Duration::from_secs(6), Idle::Held);
+        let first = watch.roll(t0 + Duration::from_secs(7));
+        assert!((first.held_secs - 4.0).abs() < 1e-3, "{first:?}");
+        assert!((first.paused_secs - 1.0).abs() < 1e-3, "{first:?}");
+        assert_eq!(first.gap_max_ms, 0.0, "idle time is no gap");
+        // Still held: the next window counts on from its start.
+        let second = watch.roll(t0 + Duration::from_secs(9));
+        assert!((second.held_secs - 2.0).abs() < 1e-3, "{second:?}");
     }
 
     #[test]

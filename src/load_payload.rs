@@ -60,7 +60,9 @@ pub fn by_reference(command: &NetworkCommand, load_fingerprint: u64) -> NetworkC
         learning_rule: command.learning_rule.clone(),
         payload_bytes: command.config_json.len() as u64,
         load_fingerprint,
-        load_memory_bytes: 0,
+        // The worker admits the load against this peak; without it the
+        // worker assumes 6x the payload.
+        load_memory_bytes: command.load_memory_bytes,
     }
 }
 

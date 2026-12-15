@@ -72,6 +72,18 @@ pub struct BackupEntry {
     /// backup was written or registered (absent in older entries).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub aarnn_depth: Option<u32>,
+    /// Estimated peak memory of a worker loading this file
+    /// ([`crate::runner::estimate_runner_memory`] from the file's metadata),
+    /// sent with the load so the worker's load budget admits it by that
+    /// rather than by a multiple of its size (absent in older entries).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub load_memory_bytes: Option<u64>,
+}
+
+/// Peak memory of a worker loading a snapshot file of `bytes` with
+/// `metadata`.
+pub fn snapshot_load_memory_bytes(metadata: &crate::runner::SnapshotMetadata, bytes: u64) -> u64 {
+    crate::runner::estimate_runner_memory(metadata, bytes).load_peak_with_text(bytes)
 }
 
 /// All backups of one network.
@@ -997,6 +1009,7 @@ pub struct CopiedSnapshot {
     sha256: String,
     load_seed: u64,
     aarnn_depth: u32,
+    load_memory_bytes: u64,
 }
 
 impl CopiedSnapshot {
@@ -1040,6 +1053,7 @@ impl CopiedSnapshot {
             sha256,
             load_seed,
             aarnn_depth: metadata.net.aarnn_layer_depth as u32,
+            load_memory_bytes: snapshot_load_memory_bytes(&metadata, bytes),
         })
     }
 
@@ -1075,6 +1089,7 @@ impl CopiedSnapshot {
             sha256,
             load_seed,
             aarnn_depth: metadata.net.aarnn_layer_depth as u32,
+            load_memory_bytes: snapshot_load_memory_bytes(&metadata, bytes),
         })
     }
 
@@ -1118,6 +1133,7 @@ impl CopiedSnapshot {
             source_node: source_node.to_owned(),
             invalid: false,
             aarnn_depth: Some(self.aarnn_depth),
+            load_memory_bytes: Some(self.load_memory_bytes),
         };
         catalog.record(entry.clone());
         Ok(entry)
@@ -3100,6 +3116,7 @@ mod tests {
             source_node: format!("node-{seq}"),
             invalid: false,
             aarnn_depth: None,
+            load_memory_bytes: None,
         }
     }
 

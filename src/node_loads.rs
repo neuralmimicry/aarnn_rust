@@ -13,15 +13,17 @@
 //!   up another's commands (the node used to run every command of every
 //!   network through one serial worker).
 //! - [`run_background`]: the decode, the runner build and the import run off
-//!   the async runtime on a dedicated pool whose threads run at the lowest
-//!   CPU priority, so the stepping networks' own parallel work keeps the
-//!   cores it had.
-//! - [`ImportActivity`]: while an import runs, and for a settle window after
-//!   it, the depth controllers of the networks on this node hold their
-//!   depth. An import makes every co-hosted step slower for a while; that
-//!   must never lower a network's biological depth.
+//!   the async runtime on a rayon pool of their own, one per load, whose
+//!   threads run at a lower CPU priority (`NM_IMPORT_NICE`). The stepping
+//!   networks' parallel work keeps the cores it had, and one load never runs
+//!   nested inside another load's parallel section (which would mix their
+//!   thread-local random generators and so the anatomy they build).
+//! - [`ImportActivity`]: while a decode or an import runs, and for a settle
+//!   window after it, the depth controllers of the networks on this node do
+//!   not lower their depth. An import makes every co-hosted step slower for
+//!   a while; that must never lower a network's biological depth.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -46,46 +48,79 @@ pub fn estimate_load_bytes(payload_bytes: u64, declared_peak_bytes: u64) -> u64 
     }
 }
 
-/// `NM_NODE_LOAD_BUDGET_MB`, else 80 % of the memory this process may still
-/// allocate, sampled while no load runs. Zero (no headroom known): one load
-/// beyond the small ones at a time.
-fn capacity_now() -> u64 {
+/// A load may take this share of the headroom left above the memory
+/// pacer's Warn band.
+const HEADROOM_SHARE_PERCENT: u64 = 80;
+
+/// What a load may still allocate now without bringing the node into the
+/// memory pacer's Warn band ([`crate::monitor::memory_warn_band_bytes`]),
+/// where every running network sheds growth and is delayed: 80 % of the
+/// headroom above that band. `None` when the headroom is unknown.
+fn usable_headroom_now() -> Option<u64> {
+    let sample = crate::monitor::resource_sample();
+    let headroom = sample.headroom_bytes?;
+    let warn_band = crate::monitor::memory_warn_band_bytes(sample.limit_bytes);
+    Some(headroom.saturating_sub(warn_band) / 100 * HEADROOM_SHARE_PERCENT)
+}
+
+/// `NM_NODE_LOAD_BUDGET_MB`, else [`usable_headroom_now`], sampled while no
+/// load runs: the most the loads running at once may take together. Zero
+/// (no headroom known): one load beyond the small ones at a time.
+fn idle_capacity_now() -> u64 {
     if let Some(mb) = std::env::var("NM_NODE_LOAD_BUDGET_MB")
         .ok()
         .and_then(|value| value.trim().parse::<u64>().ok())
     {
         return mb.saturating_mul(1 << 20);
     }
-    crate::monitor::resource_sample()
-        .headroom_bytes
-        .map_or(0, |headroom| headroom / 5 * 4)
+    usable_headroom_now().unwrap_or(0)
 }
+
+/// A waiting load's place in line: when it first asked (kept across a
+/// retry of the same load), then its ticket.
+type Place = (Instant, u64);
+
+/// A retried load keeps the place it first had for this long at most.
+const SENIORITY_KEPT: Duration = Duration::from_secs(3600);
 
 #[derive(Default)]
 struct BudgetState {
-    capacity: u64,
+    /// [`idle_capacity_now`] as of the last time no load ran.
+    idle_capacity: u64,
     in_use: u64,
     running: usize,
     next_ticket: u64,
-    /// Loads waiting: ticket -> (bytes, since).
-    waiting: BTreeMap<u64, (u64, Instant)>,
+    /// Loads waiting, oldest first: place -> bytes.
+    waiting: BTreeMap<Place, u64>,
+    /// Network -> (load fingerprint, first asked) of loads not yet done, so
+    /// a load retried after a failed fetch keeps its place.
+    seniority: HashMap<String, (u64, Instant)>,
 }
 
 impl BudgetState {
-    fn admits(&self, ticket: u64, bytes: u64, now: Instant) -> bool {
+    /// Whether the load at `place` may start now. `usable_now` is what may
+    /// still be allocated without reaching the Warn band, as of now: it
+    /// counts the runners finished loads left resident, which the idle
+    /// sample does not.
+    fn admits(&self, place: Place, bytes: u64, usable_now: Option<u64>, now: Instant) -> bool {
         if self.running == 0 {
-            // Nothing else is loading: even an oversize load may start.
-            return true;
+            // Nothing else is loading: the oldest waiting load starts, even
+            // an oversize one, and only it, so younger loads cannot keep
+            // overtaking it.
+            return self.waiting.keys().next() == Some(&place);
         }
-        if self.in_use.saturating_add(bytes) > self.capacity {
+        let capacity = usable_now.map_or(self.idle_capacity, |usable| {
+            self.idle_capacity.min(self.in_use.saturating_add(usable))
+        });
+        if self.in_use.saturating_add(bytes) > capacity {
             return false;
         }
         // A starved load that cannot fit beside the running ones holds back
         // later loads until it has started.
-        !self.waiting.iter().any(|(other, (other_bytes, since))| {
-            *other < ticket
-                && now.saturating_duration_since(*since) >= STARVATION_AFTER
-                && self.in_use.saturating_add(*other_bytes) > self.capacity
+        !self.waiting.iter().any(|(other, other_bytes)| {
+            *other < place
+                && now.saturating_duration_since(other.0) >= STARVATION_AFTER
+                && self.in_use.saturating_add(*other_bytes) > capacity
         })
     }
 }
@@ -94,7 +129,8 @@ impl BudgetState {
 pub struct LoadBudget {
     state: Mutex<BudgetState>,
     changed: tokio::sync::Notify,
-    capacity: Box<dyn Fn() -> u64 + Send + Sync>,
+    idle_capacity: Box<dyn Fn() -> u64 + Send + Sync>,
+    usable_now: Box<dyn Fn() -> Option<u64> + Send + Sync>,
 }
 
 /// An admitted load; gives its bytes back when dropped.
@@ -102,6 +138,9 @@ pub struct LoadPermit {
     budget: Option<Arc<LoadBudget>>,
     bytes: u64,
     waited: Duration,
+    /// The load's network, when it keeps its place across retries.
+    seniority: Option<String>,
+    loaded: bool,
 }
 
 impl LoadPermit {
@@ -109,14 +148,26 @@ impl LoadPermit {
     pub fn waited(&self) -> Duration {
         self.waited
     }
+
+    /// The load was applied: a later load of the network starts a new place
+    /// in line.
+    pub fn loaded(&mut self) {
+        self.loaded = true;
+    }
 }
 
 impl Drop for LoadPermit {
     fn drop(&mut self) {
         if let Some(budget) = self.budget.take() {
-            if let Ok(mut state) = budget.state.lock() {
+            {
+                let mut state = budget.state.lock().unwrap_or_else(|e| e.into_inner());
                 state.in_use = state.in_use.saturating_sub(self.bytes);
                 state.running = state.running.saturating_sub(1);
+                if self.loaded
+                    && let Some(network_id) = self.seniority.take()
+                {
+                    state.seniority.remove(&network_id);
+                }
             }
             budget.changed.notify_waiters();
         }
@@ -124,52 +175,95 @@ impl Drop for LoadPermit {
 }
 
 impl LoadBudget {
-    fn with_capacity(capacity: impl Fn() -> u64 + Send + Sync + 'static) -> Arc<Self> {
+    fn with_memory(
+        idle_capacity: impl Fn() -> u64 + Send + Sync + 'static,
+        usable_now: impl Fn() -> Option<u64> + Send + Sync + 'static,
+    ) -> Arc<Self> {
         Arc::new(Self {
             state: Mutex::new(BudgetState::default()),
             changed: tokio::sync::Notify::new(),
-            capacity: Box::new(capacity),
+            idle_capacity: Box::new(idle_capacity),
+            usable_now: Box::new(usable_now),
         })
+    }
+
+    #[cfg(test)]
+    fn with_capacity(capacity: impl Fn() -> u64 + Send + Sync + 'static) -> Arc<Self> {
+        Self::with_memory(capacity, || None)
     }
 
     /// The node's budget.
     pub fn node() -> Arc<Self> {
         static BUDGET: OnceLock<Arc<LoadBudget>> = OnceLock::new();
         BUDGET
-            .get_or_init(|| Self::with_capacity(capacity_now))
+            .get_or_init(|| Self::with_memory(idle_capacity_now, usable_headroom_now))
             .clone()
     }
 
     /// Waits until a load of `bytes` (its estimated peak) fits.
     pub async fn acquire(self: &Arc<Self>, bytes: u64) -> LoadPermit {
+        self.acquire_for(None, bytes).await
+    }
+
+    /// Waits until a load of `bytes` fits. `load`: the network and the load
+    /// fingerprint; the same load asked again (a retry after a failed
+    /// fetch) keeps the place in line it first had, so the starvation rule
+    /// still protects it.
+    pub async fn acquire_for(
+        self: &Arc<Self>,
+        load: Option<(&str, u64)>,
+        bytes: u64,
+    ) -> LoadPermit {
         let started = Instant::now();
         if bytes <= SMALL_LOAD_BYTES {
             return LoadPermit {
                 budget: None,
                 bytes: 0,
                 waited: Duration::ZERO,
+                seniority: None,
+                loaded: false,
             };
         }
-        let ticket = {
+        let place = {
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            let ticket = state.next_ticket;
+            state
+                .seniority
+                .retain(|_, (_, since)| started.saturating_duration_since(*since) < SENIORITY_KEPT);
+            let since = match load {
+                Some((network_id, fingerprint)) => {
+                    let entry = state
+                        .seniority
+                        .entry(network_id.to_owned())
+                        .or_insert((fingerprint, started));
+                    if entry.0 != fingerprint {
+                        // A different load of the network replaces the old.
+                        *entry = (fingerprint, started);
+                    }
+                    entry.1
+                }
+                None => started,
+            };
+            let place = (since, state.next_ticket);
             state.next_ticket += 1;
-            state.waiting.insert(ticket, (bytes, started));
-            ticket
+            state.waiting.insert(place, bytes);
+            place
         };
-        // Removes the ticket if this future is dropped while it waits.
-        struct Waiting<'a>(&'a LoadBudget, u64, bool);
+        // Removes the place if this future is dropped while it waits.
+        struct Waiting<'a>(&'a LoadBudget, Place, bool);
         impl Drop for Waiting<'_> {
             fn drop(&mut self) {
                 if !self.2 {
-                    if let Ok(mut state) = self.0.state.lock() {
-                        state.waiting.remove(&self.1);
-                    }
+                    self.0
+                        .state
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .waiting
+                        .remove(&self.1);
                     self.0.changed.notify_waiters();
                 }
             }
         }
-        let mut waiting = Waiting(self, ticket, false);
+        let mut waiting = Waiting(self, place, false);
         loop {
             let notified = self.changed.notified();
             tokio::pin!(notified);
@@ -178,17 +272,23 @@ impl LoadBudget {
                 let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
                 if state.running == 0 {
                     // The budget follows the node's headroom between loads.
-                    state.capacity = (self.capacity)();
+                    state.idle_capacity = (self.idle_capacity)();
                 }
-                if state.admits(ticket, bytes, Instant::now()) {
-                    state.waiting.remove(&ticket);
+                let usable_now = (self.usable_now)();
+                if state.admits(place, bytes, usable_now, Instant::now()) {
+                    state.waiting.remove(&place);
                     state.in_use = state.in_use.saturating_add(bytes);
                     state.running += 1;
                     waiting.2 = true;
+                    drop(state);
+                    // The others look again: one may now fit beside this.
+                    self.changed.notify_waiters();
                     return LoadPermit {
                         budget: Some(Arc::clone(self)),
                         bytes,
                         waited: started.elapsed(),
+                        seniority: load.map(|(network_id, _)| network_id.to_owned()),
+                        loaded: false,
                     };
                 }
             }
@@ -231,8 +331,9 @@ fn settle_window() -> Duration {
     })
 }
 
-/// A load in progress on this node, from the fetch of its payload to the
-/// swap of the new runner.
+/// A decode or an import in progress on this node (not the fetch of its
+/// payload, which costs the co-hosted networks little): begun inside the
+/// background work itself.
 pub struct ImportActivity(());
 
 impl ImportActivity {
@@ -256,14 +357,21 @@ pub fn active_imports() -> usize {
     ACTIVE_IMPORTS.load(Ordering::SeqCst)
 }
 
-/// Whether depth decisions are held now: a load is in progress, or one
+/// Whether depth reductions are held now: an import is in progress, or one
 /// ended less than the settle window ago.
 pub fn depth_held_for_imports() -> bool {
-    if active_imports() > 0 {
-        return true;
-    }
-    let ended = LAST_IMPORT_END_MS.load(Ordering::SeqCst);
-    ended > 0 && epoch().elapsed().as_millis() as u64 <= ended + settle_window().as_millis() as u64
+    hold_applies(
+        active_imports(),
+        LAST_IMPORT_END_MS.load(Ordering::SeqCst),
+        epoch().elapsed().as_millis() as u64,
+        settle_window().as_millis() as u64,
+    )
+}
+
+/// The hold rule: imports running, or the last one ended (`ended_ms`, zero:
+/// never) at most `settle_ms` before `now_ms`.
+fn hold_applies(active: usize, ended_ms: u64, now_ms: u64, settle_ms: u64) -> bool {
+    active > 0 || (ended_ms > 0 && now_ms <= ended_ms.saturating_add(settle_ms))
 }
 
 /// Count one depth decision held back for a load.
@@ -271,69 +379,109 @@ pub fn note_depth_freeze() -> u64 {
     DEPTH_FREEZES.fetch_add(1, Ordering::Relaxed) + 1
 }
 
-/// `NM_IMPORT_THREADS`: threads of the import pool (default half the
+/// `NM_IMPORT_THREADS`: threads of each load's pool (default half the
 /// shared pool, at least one).
-#[cfg(feature = "parallel")]
-fn import_pool() -> Option<&'static rayon::ThreadPool> {
-    static POOL: OnceLock<Option<rayon::ThreadPool>> = OnceLock::new();
-    POOL.get_or_init(|| {
+fn import_threads() -> usize {
+    static THREADS: OnceLock<usize> = OnceLock::new();
+    *THREADS.get_or_init(|| {
         let threads = std::env::var("NM_IMPORT_THREADS")
             .ok()
             .and_then(|value| value.trim().parse::<usize>().ok())
-            .filter(|threads| *threads > 0)
-            .unwrap_or_else(|| (rayon::current_num_threads() / 2).max(1));
-        match rayon::ThreadPoolBuilder::new()
-            .num_threads(threads)
-            .thread_name(|index| format!("nm-import-{index}"))
-            .start_handler(|_| lower_this_thread_priority())
-            .build()
-        {
-            Ok(pool) => {
-                nm_log!(
-                    "[info] Network imports run on {} low-priority thread(s)",
-                    threads
-                );
-                Some(pool)
-            }
-            Err(error) => {
-                nm_err!(
-                    "[warn] Network imports share the main pool (no import pool: {})",
-                    error
-                );
-                None
-            }
-        }
+            .filter(|threads| *threads > 0);
+        #[cfg(feature = "parallel")]
+        let threads = threads.unwrap_or_else(|| (rayon::current_num_threads() / 2).max(1));
+        #[cfg(not(feature = "parallel"))]
+        let threads = threads.unwrap_or(1);
+        nm_log!(
+            "[info] Network imports run on {} thread(s) per load at nice {}",
+            threads,
+            import_nice()
+        );
+        threads
     })
-    .as_ref()
 }
 
-/// Lowest CPU priority (nice 19) for the calling thread only.
-fn lower_this_thread_priority() {
+/// `NM_IMPORT_NICE` (0-19, default 10): CPU priority of the import threads.
+/// At 19 an import on a saturated node crawled, which stretched the load
+/// and the depth hold that comes with it.
+pub fn import_nice() -> i32 {
+    static NICE: OnceLock<i32> = OnceLock::new();
+    *NICE.get_or_init(|| {
+        std::env::var("NM_IMPORT_NICE")
+            .ok()
+            .and_then(|value| value.trim().parse::<i32>().ok())
+            .map_or(10, |nice| nice.clamp(0, 19))
+    })
+}
+
+/// Lowers the calling thread's CPU priority to [`import_nice`]; the thread
+/// must not be reused for other work afterwards (an unprivileged process
+/// cannot raise it back).
+pub fn lower_this_thread_priority() {
     #[cfg(target_os = "linux")]
     // SAFETY: plain syscalls on the calling thread's own id; no memory is
     // shared with the kernel.
     unsafe {
         let tid = libc::syscall(libc::SYS_gettid) as libc::id_t;
-        let _ = libc::setpriority(libc::PRIO_PROCESS, tid, 19);
+        let _ = libc::setpriority(libc::PRIO_PROCESS, tid, import_nice());
     }
 }
 
-/// Runs `work` off the async runtime, on the low-priority import pool:
-/// any parallel work inside it (decode, runner build, import) uses that
-/// pool's threads, never the threads the stepping networks compute on.
+/// Runs `work` on a rayon pool of `threads` lower-priority threads built for
+/// it alone, and blocks until it returns. Any parallel section inside it
+/// uses that pool, never the threads the stepping networks compute on.
+///
+/// The pool is never shared: a thread blocked in one of `work`'s parallel
+/// sections only ever picks up `work`'s own jobs. On a shared pool it could
+/// run another load's whole closure nested on the same thread, and that
+/// load reseeds the thread-local `fastrand` generator the first load's
+/// import draws its anatomy (delays, routes) from.
+pub fn run_on_own_pool<R: Send>(threads: usize, work: impl FnOnce() -> R + Send) -> R {
+    #[cfg(feature = "parallel")]
+    match rayon::ThreadPoolBuilder::new()
+        .num_threads(threads.max(1))
+        .thread_name(|index| format!("nm-import-{index}"))
+        .start_handler(|_| lower_this_thread_priority())
+        .build()
+    {
+        Ok(pool) => return pool.install(work),
+        Err(error) => nm_err!(
+            "[warn] Network import runs without its own pool (cannot build one: {})",
+            error
+        ),
+    }
+    #[cfg(not(feature = "parallel"))]
+    let _ = threads;
+    work()
+}
+
+/// Runs `work` off the async runtime on a pool of its own
+/// ([`run_on_own_pool`], `NM_IMPORT_THREADS` threads at `NM_IMPORT_NICE`).
 /// The whole closure runs on one thread, so a thread-local generator it
 /// seeds (the import seeds `fastrand`) is the one it then draws from.
 pub async fn run_background<R: Send + 'static>(
     work: impl FnOnce() -> R + Send + 'static,
 ) -> Result<R, tokio::task::JoinError> {
-    tokio::task::spawn_blocking(move || {
-        #[cfg(feature = "parallel")]
-        if let Some(pool) = import_pool() {
-            return pool.install(work);
+    tokio::task::spawn_blocking(move || run_on_own_pool(import_threads(), work)).await
+}
+
+/// Tells the node's command loop that a network's load finished, however
+/// its task ends: a load that panics still frees the network for its next
+/// load (the loop drops loads of a network it thinks is still loading).
+pub struct LoadCompletion(Option<(String, tokio::sync::mpsc::UnboundedSender<String>)>);
+
+impl LoadCompletion {
+    pub fn new(network_id: String, done: tokio::sync::mpsc::UnboundedSender<String>) -> Self {
+        Self(Some((network_id, done)))
+    }
+}
+
+impl Drop for LoadCompletion {
+    fn drop(&mut self) {
+        if let Some((network_id, done)) = self.0.take() {
+            let _ = done.send(network_id);
         }
-        work()
-    })
-    .await
+    }
 }
 
 /// Runs the node's commands one lane per network: a network's commands in
@@ -547,17 +695,130 @@ mod tests {
     fn a_starved_load_holds_back_later_ones() {
         let now = Instant::now();
         let mut state = BudgetState {
-            capacity: 1000 * MB,
+            idle_capacity: 1000 * MB,
             in_use: 400 * MB,
             running: 1,
             next_ticket: 3,
-            waiting: BTreeMap::from([(1, (800 * MB, now - STARVATION_AFTER))]),
+            waiting: BTreeMap::from([
+                ((now - STARVATION_AFTER, 1), 800 * MB),
+                ((now, 2), 300 * MB),
+            ]),
+            ..BudgetState::default()
         };
-        assert!(!state.admits(2, 300 * MB, now), "behind a starved load");
-        state.waiting.insert(1, (800 * MB, now));
         assert!(
-            state.admits(2, 300 * MB, now),
+            !state.admits((now, 2), 300 * MB, None, now),
+            "behind a starved load"
+        );
+        state.waiting = BTreeMap::from([((now, 1), 800 * MB), ((now, 2), 300 * MB)]);
+        assert!(
+            state.admits((now, 2), 300 * MB, None, now),
             "not starved yet: fits, starts"
+        );
+    }
+
+    #[test]
+    fn with_nothing_running_only_the_oldest_waiting_load_starts() {
+        let now = Instant::now();
+        let state = BudgetState {
+            idle_capacity: 1000 * MB,
+            waiting: BTreeMap::from([((now, 1), 5000 * MB), ((now, 2), 300 * MB)]),
+            ..BudgetState::default()
+        };
+        assert!(
+            !state.admits((now, 2), 300 * MB, None, now),
+            "a younger load may not overtake the oversize one"
+        );
+        assert!(state.admits((now, 1), 5000 * MB, None, now));
+    }
+
+    #[tokio::test]
+    async fn an_oversize_load_is_not_overtaken_when_the_node_goes_idle() {
+        let budget = LoadBudget::with_capacity(|| 1000 * MB);
+        let running = budget.acquire(600 * MB).await;
+        let oversize = tokio::spawn({
+            let budget = budget.clone();
+            async move { budget.acquire(5000 * MB).await }
+        });
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        let younger = tokio::spawn({
+            let budget = budget.clone();
+            async move { budget.acquire(500 * MB).await }
+        });
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert_eq!(budget.usage(), (600 * MB, 1, 2));
+        // Both wake when the node goes idle; only the oldest may start.
+        drop(running);
+        let oversize = tokio::time::timeout(Duration::from_secs(1), oversize)
+            .await
+            .expect("the oldest load starts once nothing runs")
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert!(
+            !younger.is_finished(),
+            "the younger load does not fit beside the oversize one"
+        );
+        drop(oversize);
+        let younger = tokio::time::timeout(Duration::from_secs(1), younger)
+            .await
+            .expect("starts after the oversize load")
+            .unwrap();
+        drop(younger);
+    }
+
+    #[test]
+    fn a_load_takes_only_the_headroom_left_now() {
+        let now = Instant::now();
+        let state = BudgetState {
+            idle_capacity: 10_000 * MB,
+            in_use: 3000 * MB,
+            running: 1,
+            waiting: BTreeMap::from([((now, 1), 2500 * MB)]),
+            ..BudgetState::default()
+        };
+        // The idle sample (10 GB) still has room, but runners that finished
+        // loads left resident have taken the headroom: it waits.
+        assert!(!state.admits((now, 1), 2500 * MB, Some(2000 * MB), now));
+        assert!(state.admits((now, 1), 2500 * MB, Some(3000 * MB), now));
+        assert!(
+            !state.admits((now, 1), 7500 * MB, Some(1 << 50), now),
+            "never beyond the idle sample"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_retried_load_keeps_its_place_in_line() {
+        let budget = LoadBudget::with_capacity(|| 1000 * MB);
+        let asked = Instant::now();
+        let first = budget.acquire_for(Some(("fly", 7)), 600 * MB).await;
+        // Its fetch failed: the permit goes without the load applied.
+        drop(first);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let other = budget.acquire(600 * MB).await;
+        let retried = Instant::now();
+        let retry = tokio::spawn({
+            let budget = budget.clone();
+            async move { budget.acquire_for(Some(("fly", 7)), 600 * MB).await }
+        });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let place = *budget
+            .state
+            .lock()
+            .unwrap()
+            .waiting
+            .keys()
+            .next()
+            .expect("the retry waits");
+        assert!(place.0 >= asked && place.0 < retried, "first asked: kept");
+        drop(other);
+        let mut retry = tokio::time::timeout(Duration::from_secs(1), retry)
+            .await
+            .expect("starts")
+            .unwrap();
+        retry.loaded();
+        drop(retry);
+        assert!(
+            budget.state.lock().unwrap().seniority.is_empty(),
+            "a load that was applied starts afresh next time"
         );
     }
 
@@ -598,10 +859,50 @@ mod tests {
         let _ = name;
     }
 
+    /// Review of PR-6, finding 4: on one shared pool, load B ran nested on
+    /// load A's thread while A waited in a parallel section, and A then drew
+    /// from B's seed. Each load has its own pool now.
     #[test]
-    fn imports_hold_depth_while_running_and_settling() {
+    fn a_load_never_runs_nested_in_another_loads_parallel_section() {
+        let first_draw = |seed: u64| {
+            fastrand::seed(seed);
+            fastrand::u64(..)
+        };
+        let a = std::thread::spawn(|| {
+            run_on_own_pool(2, || {
+                fastrand::seed(1);
+                let thread = std::thread::current().id();
+                #[cfg(feature = "parallel")]
+                rayon::join(
+                    || std::thread::sleep(Duration::from_millis(100)),
+                    || std::thread::sleep(Duration::from_millis(800)),
+                );
+                (thread, std::thread::current().id(), fastrand::u64(..))
+            })
+        });
+        std::thread::sleep(Duration::from_millis(300));
+        let b = std::thread::spawn(|| {
+            run_on_own_pool(2, || {
+                fastrand::seed(2);
+                (std::thread::current().id(), fastrand::u64(..))
+            })
+        });
+        let (b_thread, b_draw) = b.join().unwrap();
+        let (a_thread, a_thread_after, a_draw) = a.join().unwrap();
+        assert_eq!(a_thread, a_thread_after);
+        assert_ne!(b_thread, a_thread, "load B ran on load A's thread");
+        assert_eq!(a_draw, first_draw(1), "load A drew from another seed");
+        assert_eq!(b_draw, first_draw(2));
+    }
+
+    #[test]
+    fn the_depth_hold_ends_after_the_settle_window() {
+        assert!(hold_applies(1, 0, 5_000, 10_000), "an import runs");
+        assert!(!hold_applies(0, 0, 5_000, 10_000), "none ever ran");
+        assert!(hold_applies(0, 1_000, 11_000, 10_000), "settling");
+        assert!(!hold_applies(0, 1_000, 11_001, 10_000), "settled: ended");
         // Other tests may run imports concurrently; only check monotone
-        // facts about this one.
+        // facts about the global counter.
         let activity = ImportActivity::begin();
         assert!(active_imports() >= 1);
         assert!(depth_held_for_imports());
@@ -610,5 +911,16 @@ mod tests {
             depth_held_for_imports(),
             "the settle window follows the end"
         );
+    }
+
+    #[tokio::test]
+    async fn a_panicking_load_still_reports_that_it_finished() {
+        let (done_tx, mut done_rx) = tokio::sync::mpsc::unbounded_channel();
+        let load = tokio::spawn(async move {
+            let _done = LoadCompletion::new("fly".to_owned(), done_tx);
+            panic!("test: a load panics");
+        });
+        assert!(load.await.is_err());
+        assert_eq!(done_rx.recv().await.as_deref(), Some("fly"));
     }
 }
