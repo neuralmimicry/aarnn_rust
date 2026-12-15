@@ -12032,14 +12032,17 @@ impl DistributedNode {
                     first = false;
                     // Decoding and importing a snapshot transiently needs
                     // several times its size; refuse before receiving it
-                    // rather than push this node into the OOM killer.
+                    // rather than push this node into the OOM killer. Only
+                    // the payload size is known before the stream, not the
+                    // snapshot's metadata that `RunnerMemoryEstimate` needs,
+                    // so this check keeps the 4x payload rule.
                     let bytes = chunk
                         .metadata
                         .as_ref()
                         .map_or(0, |meta| meta.snapshot_bytes);
                     crate::monitor::admit_allocation(
                         &format!("warm copy refresh of {}", refresh.network_id),
-                        crate::monitor::runtime_peak_transient_bytes(0, bytes),
+                        bytes.saturating_mul(4),
                     )?;
                 }
                 let last = chunk.final_chunk;

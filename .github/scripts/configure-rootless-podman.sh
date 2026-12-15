@@ -7,7 +7,6 @@
 set -euo pipefail
 
 uid="$(id -u)"
-conf_dir="${HOME}/.config/containers"
 # Multiple matrix jobs can share one self-hosted runner and therefore the
 # same run id, attempt, and uid. Include a deterministic short hash of the
 # job identity and process id so their rootless overlay stores can never race
@@ -23,8 +22,35 @@ runtime_dir="/var/tmp/aarnn-pr-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-${uid}-${j
 storage_root="/var/tmp/aarnn-ps-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-${uid}-${job_key}"
 podman_tmp="/var/tmp/aarnn-pt-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-${uid}-${job_key}"
 
+# The job's storage.conf and containers.conf live in the runner's per-job
+# temporary directory, which the runner empties after every job. They used to
+# be written to ~/.config/containers, which is global for the runner account:
+# every other rootless Podman user on the host (other runners, the dphys Webots
+# workers, operators) then used this job's store, and the job pruned and
+# deleted it, taking their images with it.
+conf_dir="${RUNNER_TEMP:?RUNNER_TEMP is not set}/podman-conf-${job_key}"
+
+# Remove global configuration that older versions of this script left behind,
+# but only once the store it points at is gone: a job still running on the
+# old script keeps reading it until it finishes.
+heal_global_podman_conf() {
+  local global_dir="${HOME}/.config/containers" stale_root
+  [[ -f "${global_dir}/storage.conf" ]] || return 0
+  stale_root="$(sed -n 's/^graphroot = "\(\/var\/tmp\/aarnn-ps-[^"]*\)"$/\1/p' "${global_dir}/storage.conf")"
+  [[ -n "${stale_root}" && ! -e "${stale_root}" ]] || return 0
+  echo "Removing stale global Podman configuration left by an earlier CI job (${stale_root})."
+  rm -f "${global_dir}/storage.conf"
+  if [[ -f "${global_dir}/containers.conf" ]] \
+    && grep -qxE 'runtime = "[^"]*/(runc|crun)"' "${global_dir}/containers.conf" \
+    && grep -qx 'cgroup_manager = "cgroupfs"' "${global_dir}/containers.conf" \
+    && [[ "$(wc -l < "${global_dir}/containers.conf")" -eq 3 ]]; then
+    rm -f "${global_dir}/containers.conf"
+  fi
+}
+heal_global_podman_conf
+
+rm -rf "${conf_dir}" "${runtime_dir}" "${storage_root}" "${podman_tmp}"
 mkdir -p "${conf_dir}"
-rm -rf "${runtime_dir}" "${storage_root}" "${podman_tmp}"
 mkdir -p "${runtime_dir}" "${storage_root}" "${podman_tmp}"
 chmod 0700 "${runtime_dir}" "${storage_root}" "${podman_tmp}"
 
