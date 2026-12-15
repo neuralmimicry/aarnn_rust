@@ -443,9 +443,12 @@ pub fn backup_file_name(seq: u64, layers: &[u32]) -> String {
     format!("b{seq:08}-l{layers}.snapshot.json")
 }
 
-/// A network id as a directory name.
+/// A network id as a directory name: one path component directly under
+/// the store root. Characters other than ASCII letters, digits, `-`, `_` and
+/// `.` become `_`; an id that would then name the root itself or its parent
+/// (empty, `.` or `..`) is prefixed with `_`.
 pub fn safe_name(network_id: &str) -> String {
-    network_id
+    let name: String = network_id
         .chars()
         .map(|c| {
             if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') {
@@ -454,7 +457,11 @@ pub fn safe_name(network_id: &str) -> String {
                 '_'
             }
         })
-        .collect()
+        .collect();
+    match name.as_str() {
+        "" | "." | ".." => format!("_{name}"),
+        _ => name,
+    }
 }
 
 pub fn network_dir(root: &Path, network_id: &str) -> PathBuf {
@@ -3045,6 +3052,38 @@ pub fn plan_load(input: &LoadPlanInput<'_>) -> LoadPlan {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A network id never resolves to the store root or outside it.
+    #[test]
+    fn every_network_id_names_one_directory_under_the_root() {
+        let root = Path::new("/srv/owner-backups");
+        for (network_id, expected) in [
+            ("", "_"),
+            (".", "_."),
+            ("..", "_.."),
+            ("...", "..."),
+            ("../etc", ".._etc"),
+            ("a/../..", "a_.._.."),
+            ("shared_brain_1", "shared_brain_1"),
+            ("fly.v2", "fly.v2"),
+        ] {
+            let dir = network_dir(root, network_id);
+            assert_eq!(dir, root.join(expected), "{network_id:?}");
+            assert_eq!(dir.parent(), Some(root), "{network_id:?}");
+            assert_eq!(
+                dir.components().count(),
+                root.components().count() + 1,
+                "{network_id:?}"
+            );
+            assert!(
+                matches!(
+                    dir.components().next_back(),
+                    Some(std::path::Component::Normal(_))
+                ),
+                "{network_id:?}"
+            );
+        }
+    }
 
     fn entry(seq: u64, layers: &[u32], written_at_ms: u64) -> BackupEntry {
         BackupEntry {

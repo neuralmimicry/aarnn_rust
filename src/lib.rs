@@ -182,6 +182,8 @@ pub mod bridge;
 
 /// Central backups of the owners' live state, per layer group (D7).
 pub mod central_backup;
+/// The cluster state lock with a per-call-site hold-time watchdog.
+pub mod cluster_lock;
 /// Components for distributed simulation across multiple nodes.
 pub mod distributed;
 /// Lock-step reference execution of a network split into hidden-layer shards.

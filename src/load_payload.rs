@@ -67,6 +67,23 @@ pub fn by_reference(command: &NetworkCommand, load_fingerprint: u64) -> NetworkC
 /// so streaming does not copy the payload or hold any lock.
 pub fn chunks(command: Arc<NetworkCommand>) -> impl Iterator<Item = LoadPayloadChunk> {
     let total = command.config_json.len();
+    frames_of(total, move |range| command.config_json[range].to_vec())
+}
+
+/// Splits a shared payload (a held network payload) into bounded frames
+/// without copying it whole or holding any lock.
+pub fn payload_chunks<P>(payload: Arc<P>) -> impl Iterator<Item = LoadPayloadChunk>
+where
+    P: AsRef<[u8]> + ?Sized,
+{
+    let total = (*payload).as_ref().len();
+    frames_of(total, move |range| (*payload).as_ref()[range].to_vec())
+}
+
+fn frames_of(
+    total: usize,
+    bytes: impl Fn(std::ops::Range<usize>) -> Vec<u8>,
+) -> impl Iterator<Item = LoadPayloadChunk> {
     let frames = total.div_ceil(LOAD_PAYLOAD_CHUNK_BYTES).max(1);
     (0..frames).map(move |frame| {
         let start = frame * LOAD_PAYLOAD_CHUNK_BYTES;
@@ -74,7 +91,7 @@ pub fn chunks(command: Arc<NetworkCommand>) -> impl Iterator<Item = LoadPayloadC
         LoadPayloadChunk {
             offset: start as u64,
             total_bytes: total as u64,
-            payload: command.config_json[start..end].to_vec(),
+            payload: bytes(start..end),
             final_chunk: frame + 1 == frames,
         }
     })

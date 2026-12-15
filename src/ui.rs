@@ -9072,7 +9072,7 @@ impl App {
     }
 
     fn managed_playing_from_state(
-        state_arc: Option<&Arc<RwLock<crate::distributed::NodeState>>>,
+        state_arc: Option<&Arc<crate::distributed::ClusterStateLock>>,
         network_id: &str,
     ) -> Option<bool> {
         let state_guard = state_arc?.try_read().ok()?;
@@ -9083,7 +9083,7 @@ impl App {
 
     fn resolve_view_playing(
         &self,
-        state_arc: Option<&Arc<RwLock<crate::distributed::NodeState>>>,
+        state_arc: Option<&Arc<crate::distributed::ClusterStateLock>>,
     ) -> Option<bool> {
         let resolve_managed = |network_id: &str| {
             let live_state = state_arc
@@ -10130,22 +10130,40 @@ impl App {
             let network_id = network_id.to_string();
             self.runtime_handle.spawn(async move {
                 let mut should_rebalance = false;
+                // Parsed once, before the cluster lock is taken.
+                // Decoded in full and checked like an operator's update.
+                let held = match crate::distributed::HeldNetworkPayload::validated_off_lock(
+                    imported_snapshot_json,
+                    true,
+                )
+                .await
+                {
+                    Ok(held) => held,
+                    Err(error) => {
+                        // The orchestrator keeps the payload it held.
+                        nm_err!(
+                            "[alert] Imported network {} not published to the cluster: {}",
+                            network_id,
+                            error
+                        );
+                        return;
+                    }
+                };
                 {
                     let mut state = node.state.write().await;
                     if state.is_orchestrator {
                         if let Some(net_status) = state.network_registry.get_mut(&network_id) {
-                            net_status.config_json = imported_snapshot_json.clone();
+                            net_status.config_json = held.status_config_json().to_owned();
                             net_status.num_layers = imported_layers;
                             net_status.neuron_model = imported_model;
                             net_status.learning_rule = imported_learning;
-                            crate::distributed::sync_network_status_deployment_from_payload(
-                                net_status,
-                                &imported_snapshot_json,
+                            crate::distributed::sync_network_status_deployment_from_held(
+                                net_status, &held,
                             );
                         }
                         state
                             .network_snapshots
-                            .insert(network_id.clone(), imported_snapshot_json);
+                            .insert_held(network_id.clone(), held);
                         should_rebalance = true;
                     }
                 }
