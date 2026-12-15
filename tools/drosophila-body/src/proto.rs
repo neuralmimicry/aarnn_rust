@@ -152,7 +152,15 @@ impl<'a> W<'a> {
             return;
         }
         let k = g(self.cfg.len(self.vis_scale));
-        self.ln(d, &format!("Transform {{ scale {k} {k} {k} children ["));
+        // DEF <PART>_VIS: the eye cameras' controller hides the head, proboscis, thorax and
+        // front coxae from the eyes (NeuroMechFly v2 vision.yaml hidden_segments)
+        self.ln(
+            d,
+            &format!(
+                "DEF {}_VIS Transform {{ scale {k} {k} {k} children [",
+                p.name.to_uppercase()
+            ),
+        );
         for v in &p.visuals {
             self.ln(d + 1, "Shape {");
             self.appearance(d + 2, &v.app);
@@ -274,6 +282,25 @@ impl<'a> W<'a> {
 
     /// Gustatory sensillum sites as named empty Pose nodes (a segment site at its midpoint;
     /// both ends are in body_spec.json).
+    /// Eye cameras (NeuroMechFly v2): Webots Camera devices, DEF <NAME> for the controller.
+    fn cameras(&mut self, d: usize, p: &Part) {
+        for cam in &p.cameras {
+            self.ln(d, &format!("DEF {} Camera {{", cam.name.to_uppercase()));
+            self.ln(
+                d + 1,
+                &format!("translation {}", v3(cam.pose.t.map(|x| self.cfg.len(x)))),
+            );
+            self.ln(d + 1, &format!("rotation {}", rotation(&cam.pose.r)));
+            self.ln(d + 1, &format!("name \"{}\"", cam.name));
+            self.ln(d + 1, &format!("fieldOfView {}", g(cam.fov_h)));
+            self.ln(d + 1, &format!("width {}", cam.width));
+            self.ln(d + 1, &format!("height {}", cam.height));
+            // near plane well inside the head: the eye surface is hidden from the camera
+            self.ln(d + 1, &format!("near {}", g(self.cfg.len(0.02))));
+            self.ln(d, "}");
+        }
+    }
+
     fn sites(&mut self, d: usize, p: &Part) {
         for st in &p.sites {
             let at = match st.end {
@@ -300,6 +327,7 @@ impl<'a> W<'a> {
         );
         self.ln(d, "children [");
         self.visuals(d + 1, p);
+        self.cameras(d + 1, p);
         self.sites(d + 1, p);
         for c in &p.children {
             self.joint(d + 1, c);
@@ -469,6 +497,8 @@ pub struct ProtoText<'a> {
     pub physical_hinge2: bool,
     /// Scale of the shared visual meshes relative to the body (1, or the male length ratio).
     pub vis_scale: f64,
+    /// Default Robot description: the cuticle's substance table (D45).
+    pub description: &'a str,
 }
 
 pub fn write(root: &Part, apps: &[App], cfg: Cfg, t: &ProtoText) -> String {
@@ -499,6 +529,7 @@ pub fn write(root: &Part, apps: &[App], cfg: Cfg, t: &ProtoText) -> String {
         "field SFString   controller      \"<none>\"".into(),
         "field MFString   controllerArgs  [ ]".into(),
         "field SFString   customData      \"\"".into(),
+        format!("field SFString   description     \"{}\"", t.description),
         "field SFBool     supervisor      TRUE".into(),
         "field SFBool     synchronization TRUE".into(),
         "field MFNode     extensionSlot   [ ]".into(),
@@ -513,6 +544,7 @@ pub fn write(root: &Part, apps: &[App], cfg: Cfg, t: &ProtoText) -> String {
         "controller IS controller",
         "controllerArgs IS controllerArgs",
         "customData IS customData",
+        "description IS description",
         "supervisor IS supervisor",
         "synchronization IS synchronization",
         "selfCollision FALSE",
