@@ -37,6 +37,9 @@
 # TouchSensors (bumper, labellar lobes): labellum_l_touch labellum_r_touch
 # Gustatory sensillum sites: 52 named Pose nodes (DEF GUST_<NAME>), listed with their
 # sensillum counts and GRN classes in body_spec.json.
+# Eye cameras (NeuroMechFly v2 poses; ommatidium axes in body_spec.json): l_eye_cam r_eye_cam
+# Cuticle: the description field is the body's surface chemistry for other flies'
+# taste neurons (nm_substances, D45).
 
 PROTO DrosophilaMelanogasterMale [
   field SFVec3f    translation     0 0 0.0083082
@@ -45,6 +48,7 @@ PROTO DrosophilaMelanogasterMale [
   field SFString   controller      "<none>"
   field MFString   controllerArgs  [ ]
   field SFString   customData      ""
+  field SFString   description     "nm_substances: chc_7t=1"
   field SFBool     supervisor      TRUE
   field SFBool     synchronization TRUE
   field MFNode     extensionSlot   [ ]
@@ -56,12 +60,13 @@ PROTO DrosophilaMelanogasterMale [
     controller IS controller
     controllerArgs IS controllerArgs
     customData IS customData
+    description IS description
     supervisor IS supervisor
     synchronization IS synchronization
     selfCollision FALSE
     name IS name
     children [
-      Transform { scale 0.00704 0.00704 0.00704 children [
+      DEF THORAX_VIS Transform { scale 0.00704 0.00704 0.00704 children [
         Shape {
           appearance DEF THORAX_APP PBRAppearance {
             baseColor 1 1 1
@@ -148,7 +153,7 @@ PROTO DrosophilaMelanogasterMale [
                       rotation 0.0828657 -0.993294 0.0806243 0.4455703
                       name "lw_blade"
                       children [
-                        Transform { scale 0.00704 0.00704 0.00704 children [
+                        DEF LW_BLADE_VIS Transform { scale 0.00704 0.00704 0.00704 children [
                           Shape {
                             appearance DEF WING_APP PBRAppearance {
                               baseColor 1 1 1
@@ -229,7 +234,7 @@ PROTO DrosophilaMelanogasterMale [
                       rotation -0.2743246 -0.9413378 -0.1965432 0.1515377
                       name "rw_blade"
                       children [
-                        Transform { scale 0.00704 0.00704 0.00704 children [
+                        DEF RW_BLADE_VIS Transform { scale 0.00704 0.00704 0.00704 children [
                           Shape {
                             appearance USE WING_APP
                             geometry Mesh { url [ "meshes/drosophila_melanogaster/wing_r.obj" ] }
@@ -315,7 +320,7 @@ PROTO DrosophilaMelanogasterMale [
                       rotation 0 0 1 0
                       name "head"
                       children [
-                        Transform { scale 0.00704 0.00704 0.00704 children [
+                        DEF HEAD_VIS Transform { scale 0.00704 0.00704 0.00704 children [
                           Shape {
                             appearance DEF HEAD_APP PBRAppearance {
                               baseColor 1 1 1
@@ -373,6 +378,24 @@ PROTO DrosophilaMelanogasterMale [
                             geometry Mesh { url [ "meshes/drosophila_melanogaster/head_bristles.obj" ] }
                           }
                         ] }
+                        DEF L_EYE_CAM Camera {
+                          translation 0.001415 0.0026752 1.196800e-4
+                          rotation -3.981633e-4 6.488409e-4 0.9999997 1.1007966
+                          name "l_eye_cam"
+                          fieldOfView 2.6866389
+                          width 225
+                          height 256
+                          near 1.600000e-4
+                        }
+                        DEF R_EYE_CAM Camera {
+                          translation 0.001415 -0.0026752 1.196800e-4
+                          rotation 8.995173e-4 -0.0014452 -0.9999986 1.1007983
+                          name "r_eye_cam"
+                          fieldOfView 2.6866389
+                          width 225
+                          height 256
+                          near 1.600000e-4
+                        }
                         HingeJoint {
                           jointParameters HingeJointParameters {
                             axis 0 -1 0
@@ -397,7 +420,7 @@ PROTO DrosophilaMelanogasterMale [
                             rotation 0 1 0 0.15
                             name "rostrum"
                             children [
-                              Transform { scale 0.00704 0.00704 0.00704 children [
+                              DEF ROSTRUM_VIS Transform { scale 0.00704 0.00704 0.00704 children [
                                 Shape {
                                   appearance DEF PROBOSCIS_APP PBRAppearance {
                                     baseColor 0.72 0.6 0.42
@@ -457,7 +480,7 @@ PROTO DrosophilaMelanogasterMale [
                                         rotation 0 -1 0 0.55
                                         name "haustellum"
                                         children [
-                                          Transform { scale 0.00704 0.00704 0.00704 children [
+                                          DEF HAUSTELLUM_VIS Transform { scale 0.00704 0.00704 0.00704 children [
                                             Shape {
                                               appearance USE PROBOSCIS_APP
                                               geometry Mesh { url [ "meshes/drosophila_melanogaster/haustellum.obj" ] }
@@ -514,7 +537,7 @@ PROTO DrosophilaMelanogasterMale [
                                                     type "bumper"
                                                     name "labellum_l_touch"
                                                     children [
-                                                      Transform { scale 0.00704 0.00704 0.00704 children [
+                                                      DEF LABELLUM_L_VIS Transform { scale 0.00704 0.00704 0.00704 children [
                                                         Shape {
                                                           appearance DEF LABELLUM_APP PBRAppearance {
                                                             baseColor 0.8 0.7 0.52
@@ -565,7 +588,7 @@ PROTO DrosophilaMelanogasterMale [
                                                     type "bumper"
                                                     name "labellum_r_touch"
                                                     children [
-                                                      Transform { scale 0.00704 0.00704 0.00704 children [
+                                                      DEF LABELLUM_R_VIS Transform { scale 0.00704 0.00704 0.00704 children [
                                                         Shape {
                                                           appearance USE LABELLUM_APP
                                                           geometry Mesh { url [ "meshes/drosophila_melanogaster/labellum_r.obj" ] }
@@ -683,7 +706,7 @@ PROTO DrosophilaMelanogasterMale [
           rotation 0 -1 0 0.1680667
           name "abdomen"
           children [
-            Transform { scale 0.00704 0.00704 0.00704 children [
+            DEF ABDOMEN_VIS Transform { scale 0.00704 0.00704 0.00704 children [
               Shape {
                 appearance DEF ABDOMEN_APP PBRAppearance {
                   baseColor 1 1 1
@@ -804,7 +827,7 @@ PROTO DrosophilaMelanogasterMale [
                       rotation 0 0 1 0.5759587
                       name "lf_coxa"
                       children [
-                        Transform { scale 0.00704 0.00704 0.00704 children [
+                        DEF LF_COXA_VIS Transform { scale 0.00704 0.00704 0.00704 children [
                           Shape {
                             appearance DEF COXA_APP PBRAppearance {
                               baseColor 1 1 1
@@ -861,7 +884,7 @@ PROTO DrosophilaMelanogasterMale [
                                   rotation 0.130371 -0.9902663 -0.0487437 2.4324011
                                   name "lf_femur"
                                   children [
-                                    Transform { scale 0.00704 0.00704 0.00704 children [
+                                    DEF LF_FEMUR_VIS Transform { scale 0.00704 0.00704 0.00704 children [
                                       Shape {
                                         appearance DEF FEMUR_APP PBRAppearance {
                                           baseColor 1 1 1
@@ -904,7 +927,7 @@ PROTO DrosophilaMelanogasterMale [
                                         rotation 0 1 0 1.3613568
                                         name "lf_tibia"
                                         children [
-                                          Transform { scale 0.00704 0.00704 0.00704 children [
+                                          DEF LF_TIBIA_VIS Transform { scale 0.00704 0.00704 0.00704 children [
                                             Shape {
                                               appearance DEF TIBIA_APP PBRAppearance {
                                                 baseColor 1 1 1
@@ -944,7 +967,7 @@ PROTO DrosophilaMelanogasterMale [
                                               rotation 0 -1 0 0.1745329
                                               name "lf_tarsus1"
                                               children [
-                                                Transform { scale 0.00704 0.00704 0.00704 children [
+                                                DEF LF_TARSUS1_VIS Transform { scale 0.00704 0.00704 0.00704 children [
                                                   Shape {
                                                     appearance DEF TARSUS_APP PBRAppearance {
                                                       baseColor 1 1 1
@@ -985,7 +1008,7 @@ PROTO DrosophilaMelanogasterMale [
                                                     rotation 0 -1 0 0.0872665
                                                     name "lf_tarsus_distal"
                                                     children [
-                                                      Transform { scale 0.00704 0.00704 0.00704 children [
+                                                      DEF LF_TARSUS_DISTAL_VIS Transform { scale 0.00704 0.00704 0.00704 children [
                                                         Shape {
                                                           appearance USE TARSUS_APP
                                                           geometry Mesh { url [ "meshes/drosophila_melanogaster/lf_tarsus_distal.obj" ] }
@@ -1173,7 +1196,7 @@ PROTO DrosophilaMelanogasterMale [
                       rotation 0 0 1 1.5184364
                       name "lm_coxa"
                       children [
-                        Transform { scale 0.00704 0.00704 0.00704 children [
+                        DEF LM_COXA_VIS Transform { scale 0.00704 0.00704 0.00704 children [
                           Shape {
                             appearance USE COXA_APP
                             geometry Mesh { url [ "meshes/drosophila_melanogaster/lm_coxa.obj" ] }
@@ -1225,7 +1248,7 @@ PROTO DrosophilaMelanogasterMale [
                                   rotation -0.130371 -0.9902663 0.0487437 2.4324011
                                   name "lm_femur"
                                   children [
-                                    Transform { scale 0.00704 0.00704 0.00704 children [
+                                    DEF LM_FEMUR_VIS Transform { scale 0.00704 0.00704 0.00704 children [
                                       Shape {
                                         appearance USE FEMUR_APP
                                         geometry Mesh { url [ "meshes/drosophila_melanogaster/lm_femur.obj" ] }
@@ -1259,7 +1282,7 @@ PROTO DrosophilaMelanogasterMale [
                                         rotation 0 1 0 1.7333926
                                         name "lm_tibia"
                                         children [
-                                          Transform { scale 0.00704 0.00704 0.00704 children [
+                                          DEF LM_TIBIA_VIS Transform { scale 0.00704 0.00704 0.00704 children [
                                             Shape {
                                               appearance USE TIBIA_APP
                                               geometry Mesh { url [ "meshes/drosophila_melanogaster/lm_tibia.obj" ] }
@@ -1294,7 +1317,7 @@ PROTO DrosophilaMelanogasterMale [
                                               rotation 0 -1 0 0.3490659
                                               name "lm_tarsus1"
                                               children [
-                                                Transform { scale 0.00704 0.00704 0.00704 children [
+                                                DEF LM_TARSUS1_VIS Transform { scale 0.00704 0.00704 0.00704 children [
                                                   Shape {
                                                     appearance USE TARSUS_APP
                                                     geometry Mesh { url [ "meshes/drosophila_melanogaster/lm_tarsus1.obj" ] }
@@ -1322,7 +1345,7 @@ PROTO DrosophilaMelanogasterMale [
                                                     rotation 0 -1 0 0.0872665
                                                     name "lm_tarsus_distal"
                                                     children [
-                                                      Transform { scale 0.00704 0.00704 0.00704 children [
+                                                      DEF LM_TARSUS_DISTAL_VIS Transform { scale 0.00704 0.00704 0.00704 children [
                                                         Shape {
                                                           appearance USE TARSUS_APP
                                                           geometry Mesh { url [ "meshes/drosophila_melanogaster/lm_tarsus_distal.obj" ] }
@@ -1502,7 +1525,7 @@ PROTO DrosophilaMelanogasterMale [
                       rotation 0 0 1 2.3387412
                       name "lh_coxa"
                       children [
-                        Transform { scale 0.00704 0.00704 0.00704 children [
+                        DEF LH_COXA_VIS Transform { scale 0.00704 0.00704 0.00704 children [
                           Shape {
                             appearance USE COXA_APP
                             geometry Mesh { url [ "meshes/drosophila_melanogaster/lh_coxa.obj" ] }
@@ -1554,7 +1577,7 @@ PROTO DrosophilaMelanogasterMale [
                                   rotation -0.0348895 -0.9991035 0.0239789 1.9381527
                                   name "lh_femur"
                                   children [
-                                    Transform { scale 0.00704 0.00704 0.00704 children [
+                                    DEF LH_FEMUR_VIS Transform { scale 0.00704 0.00704 0.00704 children [
                                       Shape {
                                         appearance USE FEMUR_APP
                                         geometry Mesh { url [ "meshes/drosophila_melanogaster/lh_femur.obj" ] }
@@ -1588,7 +1611,7 @@ PROTO DrosophilaMelanogasterMale [
                                         rotation 0 1 0 1.7627825
                                         name "lh_tibia"
                                         children [
-                                          Transform { scale 0.00704 0.00704 0.00704 children [
+                                          DEF LH_TIBIA_VIS Transform { scale 0.00704 0.00704 0.00704 children [
                                             Shape {
                                               appearance USE TIBIA_APP
                                               geometry Mesh { url [ "meshes/drosophila_melanogaster/lh_tibia.obj" ] }
@@ -1623,7 +1646,7 @@ PROTO DrosophilaMelanogasterMale [
                                               rotation 0 -1 0 0.0872665
                                               name "lh_tarsus1"
                                               children [
-                                                Transform { scale 0.00704 0.00704 0.00704 children [
+                                                DEF LH_TARSUS1_VIS Transform { scale 0.00704 0.00704 0.00704 children [
                                                   Shape {
                                                     appearance USE TARSUS_APP
                                                     geometry Mesh { url [ "meshes/drosophila_melanogaster/lh_tarsus1.obj" ] }
@@ -1651,7 +1674,7 @@ PROTO DrosophilaMelanogasterMale [
                                                     rotation 0 -1 0 0.0872665
                                                     name "lh_tarsus_distal"
                                                     children [
-                                                      Transform { scale 0.00704 0.00704 0.00704 children [
+                                                      DEF LH_TARSUS_DISTAL_VIS Transform { scale 0.00704 0.00704 0.00704 children [
                                                         Shape {
                                                           appearance USE TARSUS_APP
                                                           geometry Mesh { url [ "meshes/drosophila_melanogaster/lh_tarsus_distal.obj" ] }
@@ -1831,7 +1854,7 @@ PROTO DrosophilaMelanogasterMale [
                       rotation 0 0 -1 0.5759587
                       name "rf_coxa"
                       children [
-                        Transform { scale 0.00704 0.00704 0.00704 children [
+                        DEF RF_COXA_VIS Transform { scale 0.00704 0.00704 0.00704 children [
                           Shape {
                             appearance USE COXA_APP
                             geometry Mesh { url [ "meshes/drosophila_melanogaster/rf_coxa.obj" ] }
@@ -1883,7 +1906,7 @@ PROTO DrosophilaMelanogasterMale [
                                   rotation -0.130371 -0.9902663 0.0487437 2.4324011
                                   name "rf_femur"
                                   children [
-                                    Transform { scale 0.00704 0.00704 0.00704 children [
+                                    DEF RF_FEMUR_VIS Transform { scale 0.00704 0.00704 0.00704 children [
                                       Shape {
                                         appearance USE FEMUR_APP
                                         geometry Mesh { url [ "meshes/drosophila_melanogaster/rf_femur.obj" ] }
@@ -1917,7 +1940,7 @@ PROTO DrosophilaMelanogasterMale [
                                         rotation 0 1 0 1.3613568
                                         name "rf_tibia"
                                         children [
-                                          Transform { scale 0.00704 0.00704 0.00704 children [
+                                          DEF RF_TIBIA_VIS Transform { scale 0.00704 0.00704 0.00704 children [
                                             Shape {
                                               appearance USE TIBIA_APP
                                               geometry Mesh { url [ "meshes/drosophila_melanogaster/rf_tibia.obj" ] }
@@ -1952,7 +1975,7 @@ PROTO DrosophilaMelanogasterMale [
                                               rotation 0 -1 0 0.1745329
                                               name "rf_tarsus1"
                                               children [
-                                                Transform { scale 0.00704 0.00704 0.00704 children [
+                                                DEF RF_TARSUS1_VIS Transform { scale 0.00704 0.00704 0.00704 children [
                                                   Shape {
                                                     appearance USE TARSUS_APP
                                                     geometry Mesh { url [ "meshes/drosophila_melanogaster/rf_tarsus1.obj" ] }
@@ -1984,7 +2007,7 @@ PROTO DrosophilaMelanogasterMale [
                                                     rotation 0 -1 0 0.0872665
                                                     name "rf_tarsus_distal"
                                                     children [
-                                                      Transform { scale 0.00704 0.00704 0.00704 children [
+                                                      DEF RF_TARSUS_DISTAL_VIS Transform { scale 0.00704 0.00704 0.00704 children [
                                                         Shape {
                                                           appearance USE TARSUS_APP
                                                           geometry Mesh { url [ "meshes/drosophila_melanogaster/rf_tarsus_distal.obj" ] }
@@ -2164,7 +2187,7 @@ PROTO DrosophilaMelanogasterMale [
                       rotation 0 0 -1 1.5184364
                       name "rm_coxa"
                       children [
-                        Transform { scale 0.00704 0.00704 0.00704 children [
+                        DEF RM_COXA_VIS Transform { scale 0.00704 0.00704 0.00704 children [
                           Shape {
                             appearance USE COXA_APP
                             geometry Mesh { url [ "meshes/drosophila_melanogaster/rm_coxa.obj" ] }
@@ -2216,7 +2239,7 @@ PROTO DrosophilaMelanogasterMale [
                                   rotation 0.130371 -0.9902663 -0.0487437 2.4324011
                                   name "rm_femur"
                                   children [
-                                    Transform { scale 0.00704 0.00704 0.00704 children [
+                                    DEF RM_FEMUR_VIS Transform { scale 0.00704 0.00704 0.00704 children [
                                       Shape {
                                         appearance USE FEMUR_APP
                                         geometry Mesh { url [ "meshes/drosophila_melanogaster/rm_femur.obj" ] }
@@ -2250,7 +2273,7 @@ PROTO DrosophilaMelanogasterMale [
                                         rotation 0 1 0 1.7333926
                                         name "rm_tibia"
                                         children [
-                                          Transform { scale 0.00704 0.00704 0.00704 children [
+                                          DEF RM_TIBIA_VIS Transform { scale 0.00704 0.00704 0.00704 children [
                                             Shape {
                                               appearance USE TIBIA_APP
                                               geometry Mesh { url [ "meshes/drosophila_melanogaster/rm_tibia.obj" ] }
@@ -2285,7 +2308,7 @@ PROTO DrosophilaMelanogasterMale [
                                               rotation 0 -1 0 0.3490659
                                               name "rm_tarsus1"
                                               children [
-                                                Transform { scale 0.00704 0.00704 0.00704 children [
+                                                DEF RM_TARSUS1_VIS Transform { scale 0.00704 0.00704 0.00704 children [
                                                   Shape {
                                                     appearance USE TARSUS_APP
                                                     geometry Mesh { url [ "meshes/drosophila_melanogaster/rm_tarsus1.obj" ] }
@@ -2313,7 +2336,7 @@ PROTO DrosophilaMelanogasterMale [
                                                     rotation 0 -1 0 0.0872665
                                                     name "rm_tarsus_distal"
                                                     children [
-                                                      Transform { scale 0.00704 0.00704 0.00704 children [
+                                                      DEF RM_TARSUS_DISTAL_VIS Transform { scale 0.00704 0.00704 0.00704 children [
                                                         Shape {
                                                           appearance USE TARSUS_APP
                                                           geometry Mesh { url [ "meshes/drosophila_melanogaster/rm_tarsus_distal.obj" ] }
@@ -2493,7 +2516,7 @@ PROTO DrosophilaMelanogasterMale [
                       rotation 0 0 -1 2.3387412
                       name "rh_coxa"
                       children [
-                        Transform { scale 0.00704 0.00704 0.00704 children [
+                        DEF RH_COXA_VIS Transform { scale 0.00704 0.00704 0.00704 children [
                           Shape {
                             appearance USE COXA_APP
                             geometry Mesh { url [ "meshes/drosophila_melanogaster/rh_coxa.obj" ] }
@@ -2545,7 +2568,7 @@ PROTO DrosophilaMelanogasterMale [
                                   rotation 0.0348895 -0.9991035 -0.0239789 1.9381527
                                   name "rh_femur"
                                   children [
-                                    Transform { scale 0.00704 0.00704 0.00704 children [
+                                    DEF RH_FEMUR_VIS Transform { scale 0.00704 0.00704 0.00704 children [
                                       Shape {
                                         appearance USE FEMUR_APP
                                         geometry Mesh { url [ "meshes/drosophila_melanogaster/rh_femur.obj" ] }
@@ -2579,7 +2602,7 @@ PROTO DrosophilaMelanogasterMale [
                                         rotation 0 1 0 1.7627825
                                         name "rh_tibia"
                                         children [
-                                          Transform { scale 0.00704 0.00704 0.00704 children [
+                                          DEF RH_TIBIA_VIS Transform { scale 0.00704 0.00704 0.00704 children [
                                             Shape {
                                               appearance USE TIBIA_APP
                                               geometry Mesh { url [ "meshes/drosophila_melanogaster/rh_tibia.obj" ] }
@@ -2614,7 +2637,7 @@ PROTO DrosophilaMelanogasterMale [
                                               rotation 0 -1 0 0.0872665
                                               name "rh_tarsus1"
                                               children [
-                                                Transform { scale 0.00704 0.00704 0.00704 children [
+                                                DEF RH_TARSUS1_VIS Transform { scale 0.00704 0.00704 0.00704 children [
                                                   Shape {
                                                     appearance USE TARSUS_APP
                                                     geometry Mesh { url [ "meshes/drosophila_melanogaster/rh_tarsus1.obj" ] }
@@ -2642,7 +2665,7 @@ PROTO DrosophilaMelanogasterMale [
                                                     rotation 0 -1 0 0.0872665
                                                     name "rh_tarsus_distal"
                                                     children [
-                                                      Transform { scale 0.00704 0.00704 0.00704 children [
+                                                      DEF RH_TARSUS_DISTAL_VIS Transform { scale 0.00704 0.00704 0.00704 children [
                                                         Shape {
                                                           appearance USE TARSUS_APP
                                                           geometry Mesh { url [ "meshes/drosophila_melanogaster/rh_tarsus_distal.obj" ] }
