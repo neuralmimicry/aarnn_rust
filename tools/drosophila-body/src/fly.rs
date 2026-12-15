@@ -3550,4 +3550,56 @@ mod tests {
         }
         assert!(text.contains("name \"labellum_l_touch\""));
     }
+
+    /// Hinge2Joints (the default, D57) and the D18 hinge pairs (`--hinge-pairs`) carry the
+    /// same motors and sensors: only the joint nodes and the light links differ.
+    #[test]
+    fn hinge2_and_hinge_pairs_expose_the_same_devices() {
+        let Some(a) = assets() else { return };
+        let (root, out) = body(&a, Sex::Female);
+        let write = |physical_hinge2: bool| {
+            proto::write(
+                &root,
+                &out.apps,
+                proto::Cfg { s: 8.0, p: 3.0 },
+                &proto::ProtoText {
+                    name: "T",
+                    header: "",
+                    stand_z: 1.0,
+                    mesh_dir: "m",
+                    tethered: false,
+                    physical_hinge2,
+                    vis_scale: 1.0,
+                    description: "",
+                },
+            )
+        };
+        let (h2, pairs) = (write(true), write(false));
+        assert!(h2.matches("Hinge2Joint {").count() > 0);
+        assert_eq!(pairs.matches("Hinge2Joint {").count(), 0);
+        // device names: every motor and its position sensor
+        let devices = |text: &str| {
+            let mut v: Vec<String> = text
+                .lines()
+                .filter_map(|l| l.split("name \"").nth(1))
+                .filter_map(|n| n.split('"').next())
+                .filter(|n| n.ends_with("_sensor"))
+                .map(str::to_string)
+                .collect();
+            v.sort();
+            v
+        };
+        let (d2, dp) = (devices(&h2), devices(&pairs));
+        for m in [
+            "lf_thc_yaw",
+            "lf_thc_pitch",
+            "lf_ctr_roll",
+            "rh_fti",
+            "neck_yaw",
+        ] {
+            assert!(d2.contains(&format!("{m}_sensor")), "{m}");
+            assert!(h2.contains(&format!("name \"{m}\"")), "{m}");
+        }
+        assert_eq!(d2, dp);
+    }
 }

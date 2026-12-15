@@ -10,8 +10,12 @@
 //! drosophila-body --assets <flygym checkout> --repo <aarnn_rust root>
 //!                 [--scale 8] [--mass-rule l3|l2] [--proto-name NAME]
 //!                 [--proto-out FILE] [--proto-only] [--tethered] [--report]
-//!                 [--physical-hinge2] [--sex female|male|both]
+//!                 [--hinge-pairs] [--sex female|male|both]
 //! ```
+//!
+//! Physical 2-DOF joints are `Hinge2Joint`s by default (D57: the fleet's Webots fork has the
+//! axis-2 stop fix, cyberbotics/webots#7191, since nm-r2027a-acoustics-2). `--hinge-pairs`
+//! writes the D18 hinge pairs instead, for an engine without the fix (rollback).
 //!
 //! A full run writes both sexes (D30): `DrosophilaMelanogaster.proto` with
 //! `body_spec.json`, and `DrosophilaMelanogasterMale.proto` with `body_spec_male.json`,
@@ -45,8 +49,9 @@ struct Args {
     proto_only: bool,
     tethered: bool,
     report: bool,
-    /// Physical 2-DOF joints as Hinge2Joint: only for a Webots with the axis-2 stop fix
-    /// (cyberbotics/webots#7191, nm-r2027a-acoustics-2 or later).
+    /// Physical 2-DOF joints as Hinge2Joint (default, D57): needs a Webots with the axis-2
+    /// stop fix (cyberbotics/webots#7191, nm-r2027a-acoustics-2 or later). `--hinge-pairs`
+    /// turns it off (D18 hinge pairs through light links).
     physical_hinge2: bool,
     /// Body variants to write: both for a full run, the female alone with --proto-only.
     sexes: Vec<Sex>,
@@ -63,7 +68,7 @@ fn parse_args() -> Result<Args, String> {
         proto_only: false,
         tethered: false,
         report: false,
-        physical_hinge2: false,
+        physical_hinge2: true,
         sexes: Vec::new(),
     };
     let mut it = std::env::args().skip(1);
@@ -85,7 +90,9 @@ fn parse_args() -> Result<Args, String> {
             "--proto-only" => a.proto_only = true,
             "--tethered" => a.tethered = true,
             "--report" => a.report = true,
+            // accepted for old command lines: it is the default now
             "--physical-hinge2" => a.physical_hinge2 = true,
+            "--hinge-pairs" => a.physical_hinge2 = false,
             "--sex" => {
                 a.sexes = match val()?.as_str() {
                     "female" => vec![Sex::Female],
@@ -97,7 +104,7 @@ fn parse_args() -> Result<Args, String> {
             "-h" | "--help" => {
                 return Err("usage: drosophila-body --assets DIR --repo DIR [--scale S] \
                      [--mass-rule l2|l3] [--proto-name N] [--proto-out FILE] [--proto-only] [--tethered] [--report] \
-                     [--physical-hinge2] [--sex female|male|both]"
+                     [--hinge-pairs] [--sex female|male|both]"
                     .into())
             }
             o => return Err(format!("unknown argument {o}")),

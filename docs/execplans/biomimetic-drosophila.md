@@ -95,11 +95,11 @@ Observable checks are listed under Validation and acceptance below.
     The defaults are S = 8 and L³ density. `--report` prints masses, stance, rows and the DOF table; `--proto-only --proto-out <file>` writes a variant PROTO for sweeps.
   - `webots_world/protos/DrosophilaMelanogaster.proto` and `webots_world/protos/meshes/drosophila_melanogaster/` (OBJ meshes, `textures/`, `LICENSE`, `NOTICE`, `body_spec.json`) are its outputs. Do not edit them by hand.
   - `webots_world/controllers/drosophila_hold_neutral/` is the M1 test controller. It only holds the neutral pose: `mode=hold` (position hold at `torque_frac` × maxTorque), `mode=pd` (torque mode, a PD law to the neutral angles) and `mode=passive` (zero torque).
-  - `webots_world/worlds/shared_fleet_neuroworld.wbt` places the BANC fly at `translation -5.1 0 0.028 rotation 1 0 0 1.5708`. The PROTO is Y-up, rotated into the ENU world, and stands nose-up on its wing tips.
+  - `webots_world/worlds/shared_fleet_neuroworld.wbt` placed the BANC fly at `translation -5.1 0 0.028 rotation 1 0 0 1.5708`. The PROTO is Y-up, rotated into the ENU world, and stands nose-up on its wing tips. M7 replaces slots 06 and 09 with the new bodies (below).
 - aarnn_rust, changed in M2:
   - `tools/drosophila-body/src/muscle.rs` reads the musculoskeletal front-leg model (`musculoskeletal/best_combined_arm_damping_stiff_cvt3.xml` in flygym) and writes a `muscles` block into `body_spec.json`: each muscle's Hill parameters, its tendon length and moment arms r = −dL/dq on the body's own joints (13 samples per DOF over the body's range) and its action at neutral. `body_spec.json` also gains `wing` (span, area, r̂₁, r̂₂, chord strips, hinges), `com_real_mm` and `joint_zero`.
   - The PROTO puts joint zero at the neutral pose (D17) and writes every physical two-DOF joint as two HingeJoints through a light link (D18).
-  - `--physical-hinge2` writes those joints as `Hinge2Joint`s instead. They need a Webots with the axis-2 stop fix (cyberbotics/webots#7191; fork `nm-r2027a-acoustics-2` or later). Without the flag the output is unchanged.
+  - `--physical-hinge2` writes those joints as `Hinge2Joint`s instead. They need a Webots with the axis-2 stop fix (cyberbotics/webots#7191; fork `nm-r2027a-acoustics-2` or later). Since M7 this is the default (D57); `--hinge-pairs` writes the hinge pairs, and `--physical-hinge2` is still accepted.
   - `--tethered` (with `--proto-only`) writes the probe variant: a static Robot holds the thorax through a locked hinge, everything else stays dynamic.
 - simulation_environment, added in M2 (branch `feat/biomimetic-drosophila`):
   - `webots_world/protos/DrosophilaMelanogaster.proto` and `meshes/drosophila_melanogaster/` are mirrored from aarnn_rust; `scripts/check_aarnn_webots_parity.py` checks the PROTO, the whole mesh tree and `fly_data/mn_joint_map.csv` against aarnn_rust.
@@ -115,6 +115,14 @@ Observable checks are listed under Validation and acceptance below.
 - Changed in M1c (branch `feat/fly-m1c` in both repositories):
   - aarnn_rust: the generator writes both sexes (`--sex female|male|both`; default both, female with `--proto-only`): `DrosophilaMelanogaster.proto` with `body_spec.json`, and `DrosophilaMelanogasterMale.proto` with `body_spec_male.json`, sharing the meshes except the `*_male` files. `body_spec.json` gains `gustatory_sites`, `touch_sensors`, `proboscis` (the muscle drive per DOF), `sex` and `length_ratio_to_female`. `proboscis.obj` is replaced by `rostrum`, `haustellum`, `labellum_l` and `labellum_r`.
   - simulation_environment: `fly_proboscis.hpp` (the proboscis MN classes' joint actions and activation), the proboscis and touch-sensor tables in `fly_body_tables.hpp`, the proboscis muscles and the labellum contact accessor in `fly_body_io.hpp`, and the probe's `set=proboscis` and `mode=contact`.
+- Changed in M7 (branch `feat/fly-m7-fleet` in both repositories):
+  - aarnn_rust: Hinge2 joints by default (D57); both PROTOs and body specs regenerated.
+  - simulation_environment:
+    - `fly_data/mn_outputs_{banc,malecns}.csv` and `webots_world/configs/drosophila_{banc,malecns}_bio_channel_labels.json`, byte copies of the M4 tables (parity list extended);
+    - `scripts/gen_fly_body_tables.py` compiles both MN tables into `kMnOutputs` and each sex's muscle constants into `kMotorBodies` (`fly_body_tables.hpp`);
+    - `fly_body.hpp` resolves every `MN:` label through its row (D58); `fly_muscles.hpp`, `fly_proboscis.hpp`, `fly_wings.hpp` and `fly_body_io.hpp` take the sex and the population code;
+    - `nm_api_robot_controller.cpp`: `auto` resolves to `drosophila_senses_v1` for the bio body, the label file's contract and regexes are checked at start, inert MNs are logged once per reason, and `fly_eyes` (D59);
+    - the slot 06/09 bindings, grants and capability profiles, `fleet.json.j2`, `shared_fleet_neuroworld.wbt` (the female and male bodies in the orchard), `make_worker_world.py`, `check_shared_world_contract.py` (the fly bindings against their label files) and the probe's `set=labels`.
 
 ## Architecture and safety constraints
 
@@ -241,8 +249,8 @@ Each milestone is independently verifiable. None changes the running fleet befor
   - *Check:* video and trajectories for the flight and the three controls.
 - **M6 – Pace in the distributed world.** Two flies in the soak topology. *Check:* the per-worker cost of one fly is ≤ 32 ms per agent step on qc03 and on sm01, and handoffs between amd64 and arm64 work (see the swap OOM finding under Risks).
 - **M7 – Fleet switch (owner approval).**
-  - Archive the current fly networks and snapshots.
-  - Deploy the new PROTOs, controllers and networks through Ansible.
+  - Code (this plan, PRs with green CI, not merged): the MN decoder `drosophila_mn_muscles_v1` over the networks' own labels, the per-sex muscle layer, the slot 06/09 bindings, the Hinge2 default and the bodies in the fleet world (M7 results).
+  - Deploy (the owner): archive the current fly networks and snapshots, stage the new networks, deploy the PROTOs, controllers and bindings through Ansible, and release the slots from `held_back` one at a time.
   - Check that the shared brain and the NAO link are unaffected.
 
 ## Progress
@@ -288,7 +296,7 @@ Each milestone is independently verifiable. None changes the running fleet befor
 - [x] 2026-12-14: Owner chose the D18 option "fix it in the Webots fork and open the upstream PR".
 - [x] 2026-12-14 12:00–13:00Z: Root cause found in Webots' copy of ODE, fixed and tested (Surprises; D18). Upstream pull request cyberbotics/webots#7191 and fork PR neuralmimicry/webots#5. The generator gained `--physical-hinge2`.
 - [x] 2026-12-14 13:30–13:50Z: Hinge2 body re-measured on the laptop with the fixed `libode.so` mounted into the soak image (M2 results, "Hinge2 with the axis-2 stop fix").
-- [ ] Make `--physical-hinge2` the default and regenerate the committed PROTO once a fork release with the fix (`nm-r2027a-acoustics-2`) is the Webots the fly runs on. Until then the committed PROTO keeps the hinge pairs.
+- [x] Make `--physical-hinge2` the default and regenerate the committed PROTO once a fork release with the fix (`nm-r2027a-acoustics-2`) is the Webots the fly runs on. Done in M7 (2026-12-15, D57): the fleet image runs `nm-r2027a-acoustics-3` (simulation_environment #21).
 - [x] 2026-12-14 13:43–14:14Z: M1c survey: the taste/feeding evidence record, flybody's proboscis joints (rostrum, haustellum abduction and flexion, labrum left/right), the NeuroMechFly head-part meshes (the haustellum mesh is a midline fin with no shaft volume), McKellar et al. 2020 joint angles, gustatory sensillum counts.
 - [x] 2026-12-14 14:14–14:38Z: Generator: the jointed proboscis (D26–D28), gustatory sites (D29), the male variant and `--sex` (D30), traced venation, the ocellar triangle and the scanned funiculus (D31), TouchSensor and site nodes in the PROTO; 7 unit tests; clippy clean. Outputs that M1c does not change are byte-identical; total mass and stand height are unchanged.
 - [x] 2026-12-14 14:38–14:42Z: First renders of both sexes; the ocellar triangle was too large and too dark and was reduced.
@@ -328,6 +336,12 @@ Each milestone is independently verifiable. None changes the running fleet befor
 - [x] 2026-12-15 00:00–01:45Z: Review fixes of PR #146. Runner maintenance: the Dale pass and row scaling are off (D51), plasticity is off on the imported synapses (D54) and bouton-based neuron removal is off (D55); `runner_step_bench --sign-check` proves the imported synapses unchanged after 900 steps and over a compressed developmental schedule. MN muscle side from the exit nerve, BANC laterality for the male CNS, else unresolved (D52). PSI is a hidden cell (D53). Pathway metrics count only edges the network holds. Channel entries whose afferents cancel are dropped. The global centroid is summed in sorted class order; the unreachable `thoracic_leg` branch is gone. Both networks regenerated.
 - [x] 2026-12-15 02:05–02:35Z: Merged M3 (`feat/fly-m3-senses` 726ba7d1, PR #148); the M4 review decisions renumbered D51–D55 after M3's D44–D50. Both networks regenerated from M3's corrected table (D50); coverage, device checks and sign checks rerun (M4 results). The R1–R6 tables do not read the sensory table and are unchanged.
 - [x] M4, on the laptop. **Not done:** vision (D37: needs the sparse backend with AARNN dynamics), the controller's `drosophila_mn_muscles_v1` decoder and slot change (M7, simulation_environment), the neck and abdominal direction tables, the weight-scale calibration (M5) and the soak-host step time (M6). The M3 male-CNS selector fixes came with M3's D50 (merged 15 December, networks regenerated).
+- [x] 2026-12-15 (from 02:40Z): M7 code, on the coordinator's brief after the owner chose "M7 first". simulation_environment branch `feat/fly-m7-fleet` from main 0c420ac (SE #22 merged); aarnn_rust branch `feat/fly-m7-fleet` from `feat/fly-m3-senses` with the M4 branch merged (b8ab239f), to be rebased on main once #148 merges.
+- [x] 2026-12-15: the MN decoder `drosophila_mn_muscles_v1` over the M4 tables, the population code and the per-sex muscle layer (D58); unit tests (194,826 checks) and nine decoder mutants, each caught. The first mutant run let "proboscis pool ignored" survive (the tests checked the pool size, not its use); a test that each MN3 pool of 2 or 3 MNs gives the class's full drive now catches it.
+- [x] 2026-12-15: slot 06/09 bindings, grants, capability profiles, `fleet.json.j2`, the world, the contract and parity checks (D59); Hinge2 default and both PROTOs regenerated (D57).
+- [x] 2026-12-15 03:43–03:56Z: decoder probes of both sexes (M7 results). The first runs used the probe's default 6 s recovery (M2 used 12 s) and flagged the previous group's still-relaxing joint, and the male's tethered PROTO was written under a doubled name (`--proto-name` already gains `Male`); with 12 s recovery, the PROTO regenerated and the decoder's muscle torques recorded, every group passes.
+- [x] 2026-12-15 03:57–04:05Z: step cost, two alternating rounds of eight runs (M7 results). Both male decoder runs ended with a NaN body.
+- [x] 2026-12-15 04:07–05:20Z: the male NaN, isolated (M7 results). It is the male body, not M7's code: with every muscle torque masked to zero the passive male goes NaN after 2–25 s in 5 of 5 starts, with Hinge2 or hinge pairs alike; the female passes 5 of 5. **Not fixed.** Slot 09 stays in `held_back` until it is.
 
 ### M1 results (2026-12-14, laptop)
 
@@ -701,7 +715,7 @@ All are inside the 32 ms budget on the laptop. With the eyes on, a soak host at 
 - Vision in the network: M4 leaves the 4326 photoreceptor channels out of the dense runner (its D37). Recommendation: keep them in the contract and bind them when a sparse or column-reduced optic lobe can take them.
 - R7 has no UV (the camera has none; R7 = blue). Recommendation: accept until a behaviour needs UV.
 - D47's assumptions (JO zones C/E direction, hair-plate set points; the TiTa sign now follows the PROTO geometry, D56). Recommendation: accept, and test each against the M5 reflexes.
-- The male's muscle layer (the leg muscles, proboscis and wing forces of `fly_body.hpp`) still uses the female's constants; his senses now use his own (D56), and his PROTO now selects the bio body. Recommendation: per-sex muscle tables with the M4 networks (the M1c open item), before a male flies in the fleet.
+- The male's muscle layer (the leg muscles, proboscis and wing forces of `fly_body.hpp`) still uses the female's constants; his senses now use his own (D56), and his PROTO now selects the bio body. Recommendation: per-sex muscle tables with the M4 networks (the M1c open item), before a male flies in the fleet. Done in M7 (D58).
 - Middle- and hind-leg campaniform fields rest on 2 typed neurons per leg (D50). Recommendation: keep the typed selectors (connectome data) rather than add untyped proprioceptors.
 - Channels absent in a connectome (D50: middle-leg taste-bristle tactile; male front-leg TiTa CO, right JO-D, Ir52c/d). Recommendation: keep them as channels without afferents; growth can connect them, and a later male CNS release may type them.
 - The "aversive" labellar class is bound to high salt. Recommendation: accept until BANC annotates acid or high-salt cells.
@@ -712,7 +726,7 @@ All are inside the 32 ms budget on the laptop. With the eyes on, a soak host at 
   2. lengthen the eye period;
   3. `NM_FLY_EYES=0` only as the last resort, because it blinds the network.
 - At most one spike per channel per frame (the API's input threshold): intensity travels as range-fractionated members. In the probe a frame is 32 ms of simulated time; in the fleet a frame follows the controller's wall-clock inference interval, so the simulated time it spans varies with the real-time factor and frame contents do not repeat from run to run (D56). Recommendation: accept for M4/M5; a multi-spike input path, or frames on simulated time in the fleet, is a runner or controller change.
-- `auto` still resolves to `devices` for the bio fly, and under `devices` the new eye cameras become device channels (sampled at `NM_WEBOTS_CAMERA_PERIOD_MS`). Recommendation: switch `auto` to `drosophila_senses_v1` at M7.
+- `auto` still resolves to `devices` for the bio fly, and under `devices` the new eye cameras become device channels (sampled at `NM_WEBOTS_CAMERA_PERIOD_MS`). Recommendation: switch `auto` to `drosophila_senses_v1` at M7. Done in M7 (D59).
 - Humidity rises by the distance to a wet surface's centre, not its nearest point. Recommendation: accept until M3b's humidity field.
 - Labellar contact chatter (bumper lobes) and, in the tethered probe body only, no thorax contacts (its thorax is a separate Solid). Recommendation: accept both.
 
@@ -831,6 +845,74 @@ AARNN_SLOT_09:
 - Output labels are `MN:<type>[:<class>]:<L|R|U>:<body id>`, where the side is the muscle's (the exit nerve's, D52) and `U` is unresolved. The decoder resolves each through `mn_outputs.csv` (label → muscle, DOFs, model units, class), not through the label text: the male CNS ids are short, and leg MNs carry no class token (D42).
 - `inference_interval_ms` stays 250 until M6 measures the runner on a soak host: the laptop steps these networks in 135–148 ms on average (p50 112–117 ms, p95 209–227 ms).
 - simulation_environment follow-ups: `drosophila_mn_muscles_v1` (load `mn_outputs.csv`; new muscles beyond `kLegMuscleMap`: femur reductor, tarsus depressor/levator, long tendon, the accessory flexors), the abdominal and neck direction tables, and the robot profiles of the two bodies.
+- Applied in M7 with one change: the controller matches each regex against the whole label (`std::regex_match`), so `'^MN:'` would match no output; the bindings use `'^MN:.*$'` (D59). The label files are committed in simulation_environment's `webots_world/configs`, so nothing needs staging for them.
+
+### M7 results (2026-12-15, laptop; code only, nothing deployed)
+
+**What a deploy of the simulation_environment PR changes** (`ansible/vars/neuralmimicry-site.yml`, `robot_capabilities.json`, `shared_fleet_neuroworld.wbt`; no other slot changes):
+
+| | slot 06 before | slot 06 after | slot 09 before | slot 09 after |
+|---|---|---|---|---|
+| network_id | `drosophila_banc_0` | `drosophila_banc_bio_0` | `drosophila_fafb_0` | `drosophila_malecns_bio_0` |
+| robot_profile (body) | `drosophila_banc` (`DrosophilaBancRobot`) | `drosophila_melanogaster_female` (`DrosophilaMelanogaster`) | `drosophila_fafb` (`DrosophilaFafbRobot`) | `drosophila_melanogaster_male` (`DrosophilaMelanogasterMale`) |
+| sensor_regex | `^dros_s_[0-9]{2}_.*$` | `^dros_s_(feco\|co\|hp\|cs\|brs\|tbt\|tpt\|phm\|grn\|hal\|wingb\|teg\|abdpp\|jo\|orn\|hrn)_[a-z0-9_]+$` | as slot 06 | as slot 06 |
+| actuator_regex | `^dros_o_[0-9]{3}_.*$` | `^MN:.*$` | as slot 06 | as slot 06 |
+| inputs / outputs | 418 / 48 | 498 / 727 | 418 / 48 | 502 / 764 |
+| encoder / decoder | auto (devices) | `drosophila_senses_v1` / `drosophila_mn_muscles_v1` | auto | as slot 06 |
+| channel_labels | – | `drosophila_banc_bio_channel_labels.json` | – | `drosophila_malecns_bio_channel_labels.json` |
+| inference_interval_ms | 250 | 250 | 250 | 250 |
+| fly_eyes | – | false | – | false |
+
+The peripheral-input grants for `webots` swap `drosophila_banc_0` and `drosophila_fafb_0` for the two new ids. Both slots stay in `held_back`. The world places the female at (−5.1, 0, 0.0094) and the male at (−4.6, −0.4, 0.0083), facing her, in the orchard; the dphys worker worlds can import both PROTOs.
+
+**Decoder probe** (`drosophila_muscle_probe mode=probe set=labels`, the tethered Hinge2 variants of both sexes, `NM_FLY_AERO=0`; 8 s warm-up, then per group 3 s on at full excitation and 12 s recovery; logs `probe_f5.log`, `probe_m5.log` in the scratchpad, not kept). Each group is a pool of MNs from the network's own label file, driven through the decoder; the probe records every joint and the muscle torque the decoder puts on each. Pass: no muscle torque outside the group's own joints (below 1e-15 N m; the earlier groups' muscles still decay exponentially and leave about 1e-44 N m), no joint moving outside them beyond max(0.01 rad, 5 × the silent slot's noise) except passive coupling on the same chain, and the own joints moving. Every group passes in both sexes:
+
+| group (BANC n / male n) | joints driven | female peak Δ (rad) | male peak Δ (rad) |
+|---|---|---|---|
+| lf tibia flexor pool (17 / 15) | lf_fti | +0.859 | +0.858 (passive lf ThC pitch −0.011) |
+| rm tibia extensor, FETi + SETi (2 / 2) | rm_fti | −0.734 | −0.737 |
+| lh tarsus depressor (5 / 1) | lh_tita | +0.711 | +0.736 |
+| rf trochanter flexor pool (8 / 7) | rf CTr pitch, roll | −0.759, +0.360 | −0.768, +0.380 (passive rf FTi +0.013) |
+| MN9, left and right (2 / 2) | rostrum, haustellum | +1.380, +0.706 | +1.376, +0.706 (neck pitch +0.010, the head's reaction) |
+| b1, right (1 / 1) | right wing envelope | activation 1.0, no joint (power silent) | the same |
+| U-side and neck MNs (5 / 5) | none | nothing moved, no torque | the same |
+
+The female's and male's joint excursions match because the male is Froude-similar; his muscle torques are the female's × r⁴ (lf tibia flexor pool 2.51 against 4.19 µN m model, ratio 0.599). No torque reached a joint's rating (0 clamped steps).
+
+**Step cost** (`mode=cost`, free-standing body, senses on, eyes off, `level=1` excitation cycling through the outputs; median / p95 ms per 32 ms agent step, the mean of two alternating rounds, logs `cost_*_r{1,2}.log` in the scratchpad; laptop under load 4.6, one Webots job at a time, the soak-worker container limits of `run.sh`; Hinge2 bodies):
+
+| run | female | male |
+|---|---|---|
+| decoder on, all 727 / 764 MNs (`set=labels`) | 15.6 / 19.6 | invalid: the body went NaN |
+| decoder on, with aerodynamics (`NM_FLY_AERO=1`) | 18.4 / 22.1 | invalid: the body went NaN |
+| PD stand, muscles silent, decoder loaded | 15.8 / 18.9 | 14.1 / 17.3 |
+| M3 baseline: the 21 M2 MNs, senses on | 14.0 / 17.7 | – |
+| M3 baseline, PD stand | 15.2 / 18.9 | – |
+
+The decoder adds about 1.6 ms in torque mode (15.6 against 14.0) and 0.6 ms on the PD stand. Aerodynamics add 2.8 ms while the wings are powered: `apply_aero` still reads the thorax velocity and orientation untracked every step (M3 finding; a follow-up). Scaled by the 13 December soak-host ratio (2.1–2.6×), the female with the decoder and aerodynamics comes to 39–48 ms, over the 32 ms budget; M6 measures it on a soak host before slot 06 leaves `held_back`.
+
+**The male body goes NaN** (found in the cost runs; not fixed). In both male decoder runs every solid of the fly became NaN between 1.25 and 20 s, and with aerodynamics on the probe (which runs the controller's body layer) then logged 19,704 "`wb_supervisor_node_add_force_with_offset()` called with a NaN value" errors. The female never did. Isolated with a debug build of the probe (`NM_DBG_MASK`), a supervisor tracing every PROTO solid by its DEF name every 8 ms, and a physics plugin reading the ODE bodies, joints and contacts (scratchpad `proj_dbg`, `hp/`, not kept):
+
+- It is the body, not the decoder: with every muscle torque masked to zero, the passive male goes NaN after 2–25 s in 5 of 5 starts (four yaw, roll and pitch offsets, drop heights up to 3 mm). The female passes the same 5 starts for 45 s.
+- It is not the Hinge2 default: the male written with `--hinge-pairs`, byte-identical to main's male PROTO, also goes NaN (2.0 s). The male body has been on main since M1c (D30); M7 is the first to run it free-standing and silent for long.
+- It is size: the female generated at the male's size (`--scale 7.04`) also goes NaN (6.7 s), with the same contacts.
+- It starts from rest, within one 8 ms step. The 8 ms before, every joint turned slower than 3 rad/s, every body slower than 0.4 rad/s and 3 mm/s, and every muscle torque and joint force was small. Then all 45 bodies and every joint force were NaN at once. ODE logged no LCP error, and the collider returned finite contacts with unit normals (5 floor contacts: 4 tarsi and the rostrum).
+- Every NaN came with the fly lying on its abdomen and rostrum (the proboscis on the floor at its retraction stop) and its tarsi touching and leaving the floor. Without the rostrum's or the abdomen's collider it ran 45 s without a NaN, in one run each.
+- Not cured by: 4 ms `basicTimeStep` (NaN at 2.2 s), the world CFM 1e-4 (17.5 s), contact softCFM 1e-4 or 1e-6 (2.3 s, 11.3 s), an inertia floor of 2e-13 kg m² on every body (3.3 s), a neck link ten times heavier (10.6 s), or a two-sphere rostrum collider (14.5 s, 9.3 s; one of three settings survived).
+
+So the failure is configuration-triggered inside ODE's `dWorldStep` (the Dantzig LCP solver, which reports only some failures), and a smaller body reaches the trigger; it is not a time-step margin. Locating it needs NaN checks inside the fork's `step.cpp` and `lcp.cpp` (engine work in neuralmimicry/webots). A body-side cure must keep the head, proboscis and abdomen touching the ground.
+
+
+**Tests.** simulation_environment `make test` (`-Wall -Wextra -Werror -pedantic`, against aarnn_rust main's headers): 194,826 fly checks (M3: 22,890). New for M7: `kMnOutputs` against both CSVs (order, labels, every field); label parsing (with and without a class token, short male ids, malformed labels); the decoder's counts per effector and inert reason for both networks, one decoder for both sexes; each MN alone drives only its own muscle on its own side (leg, tarsal, wing class, proboscis class; inert MNs nothing), for all 1,491 MNs; the population code (shares sum to 1 per pool, FETi 0.9 / SETi 0.1 in BANC and 0.5 / 0.5 in the male, one MN of the 17-MN lf tibia flexor pool gives 1/17 of the pool's torque, the whole pool stays within the muscle's peak force, the 8 lf long-tendon MNs reach the tarsal unit, each MN3 pool of either size gives the class's full drive); the male layer (torques the female's × r⁴, his own tarsal springs, his own torque ratings, proboscis units, hover frequency, and lift 0.9–1.3 body weights with trim for both sexes). Nine mutants of the decoder (U side driven, shares not normalised, male force ratio dropped, levator sign flipped, proboscis pool ignored, wing side swapped, male proboscis units or hover beat taken from the female, tarsal unit on the wrong leg) each make a test fail. `check_shared_world_contract.py` passes and fails on six broken fly bindings (literal `^MN:`, the legacy sensor regex, a wrong count, the male labels on the female, a wrong decoder, a string `fly_eyes`). The content, dphys world, rollback, py_compile, dphys unit (167) and keepalive checks pass. Parity: every file M7 copies matches aarnn_rust; the 15 legacy files that diverged at simulation_environment's R2027a conversion still differ (unchanged). aarnn_rust: generator `cargo test` 9 tests (new: Hinge2 and hinge pairs expose the same devices), clippy and rustfmt clean.
+
+**Open, for the owner or later milestones:**
+- **Blocker for slot 09: the male body goes NaN** (above). Recommendation: keep slot 09 in `held_back` and find the NaN with an instrumented ODE in the Webots fork before the male is released. Slot 06's female passed every test here, but the female at the male's size fails, so she is near the same limit: watch for NaN bodies in the M6 soak.
+- Neck (49 BANC, 33 male MNs) and abdominal (57, 76) direction tables, and the femur reductor's direction (34, 20): inert until tabled.
+- 111 BANC and 182 male MNs with an unresolved side (D52), among them 8 male DLM MNs: flight power is a mean over the power MNs and acts on both wings, so these could drive power without a side. Owner call (D52).
+- FETi/SETi identity of the male's two "Ti extensor MN"s (equal shares until typed).
+- The orchard has no `nm_substances` surfaces yet, so the flies cannot taste or feed there (the M5 arena brings fruit and droplets).
+- Rate coding: at most one output spike per frame (D58).
+- The soak-host step time (M6) before the slots leave `held_back`.
 
 ## Validation and acceptance
 
@@ -841,7 +923,7 @@ AARNN_SLOT_09:
 
 ## Rollout, compatibility and rollback
 
-New names (`DrosophilaMelanogaster`, `network_drosophila_*_bio.json`) sit beside the current ones. Rollback means switching the world/config back to the current PROTOs and networks, which are archived and not deleted. The fleet switch is an Ansible change, applied in a quiet window, with the NAO and Gail links checked around it.
+New names (`DrosophilaMelanogaster`, `network_drosophila_*_bio.json`) sit beside the current ones. A deploy of the M7 code changes slots 06 and 09 only (table in the M7 results) and leaves both in `held_back`; slot 06 leaves it after the M6 soak-host cost, slot 09 not before the male body is NaN-free (M7 results). Rollback means switching the world/config back to the current PROTOs and networks, which are archived and not deleted. The fleet switch is an Ansible change, applied in a quiet window, with the NAO and Gail links checked around it.
 
 ## Risks and mitigations
 
@@ -924,6 +1006,9 @@ New names (`DrosophilaMelanogaster`, `network_drosophila_*_bio.json`) sit beside
 - 2026-12-15 (M3): BANC v888 annotates 2 campaniform neurons per middle and hind leg (SNpp53), against 49 on the front legs, and the male CNS v1.0 types 2 SNpp53 per leg. Most of BANC's front-leg campaniform neurons cross-reference to untyped MANC neurons (SNxxxx, SNppxx). Neither connectome has a middle-leg taste-bristle tactile neuron (SNch10).
 - 2026-12-15 (M3): The male abdominal-bristle selector `SNxx*` with no nerve took every untyped SNxx neuron on any nerve, including leg (ProLN 86, MetaLN 64, MesoLN 46), wing-base (ADMN 26) and terminalia neurons; the M4 import showed it as the terminalia group finding no neuron (D50).
 - 2026-12-15 (M3): Untracked Supervisor getters are expensive. `fly_senses_io.hpp` first read four solids' positions, orientations and velocities with `getPosition`, `getOrientation` and `getVelocity`, each a round trip to Webots, every 8 ms step. Pose tracking (`enablePoseTracking`, `getPose`) and velocities from pose differences cut the senses' cost by 1.2–1.4 ms per agent step, more than the sense models cost (0.8–0.9 ms). `fly_body_io.hpp`'s aerodynamics (M2) still read the thorax velocity and orientation untracked every step.
+
+- 2026-12-15 (M7): The male body (D30) goes NaN within seconds when it lies passive on its abdomen and rostrum, and so does the female generated at the male's size; the female at her own size does not. A 4 ms time step, a ten times larger world CFM, softer or harder contacts and an inertia floor do not prevent it. The NaN appears in one step from rest, with no LCP error and finite contacts (M7 results).
+- 2026-12-15 (M7): The physics plugin's collision callback runs after the world step in Webots (`dWorldStepAndSpaceCollide` steps first, then collides), so the contacts a step uses are the ones collected at the end of the step before.
 
 ## Decision Log
 
@@ -1021,6 +1106,22 @@ New names (`DrosophilaMelanogaster`, `network_drosophila_*_bio.json`) sit beside
     - the senses probe takes one every 32 ms of simulated time, so its frames repeat exactly from run to run;
     - the fleet controller sends one whenever its wall-clock `inference_interval_ms` has passed. There a frame spans a varying amount of simulated time, and frame contents do not repeat from run to run.
     Fleet timing is unchanged here.
+- **D57 (2026-12-15, M7):** Hinge2 joints by default. The fleet's Webots is the fork `nm-r2027a-acoustics-3` (simulation_environment #21), which carries the axis-2 stop fix (D18, cyberbotics/webots#7191), so the generator now writes every physical two-DOF joint as a `Hinge2Joint` unless `--hinge-pairs` asks for the D18 hinge pairs (`--physical-hinge2` is still accepted). Only joint kinds change: 334 ODE rows under position hold and 282 in torque mode (418 and 366 with the hinge pairs); every motor and sensor name, and so `kDofs`, the labels and the decoder, are unchanged (generator test `hinge2_and_hinge_pairs_expose_the_same_devices`). Both PROTOs and body specs are regenerated in aarnn_rust and mirrored byte for byte in simulation_environment. The CI world-load check runs upstream R2027a for one step; the stop bug acts only on a joint pushed past an axis-2 stop, so the worlds still load. A rollback to the hinge pairs is a regeneration with `--hinge-pairs`.
+- **D58 (2026-12-15, M7):** the MN decoder `drosophila_mn_muscles_v1` for the M4 networks, its population code and the per-sex muscle layer.
+  - Every output label `MN:<type>[:<class>]:<L|R|U>:<id>` is looked up in its network's `mn_outputs.csv` (simulation_environment `fly_data/mn_outputs_{banc,malecns}.csv`, byte copies, compiled into `kMnOutputs`; labels are unique across both networks, so one decoder serves both sexes). The row, not the label text, gives the side, muscle, DOFs, model units and class (D42: male ids are short, leg MNs carry no class token).
+  - Leg MNs: the leg comes from the row's DOFs and must agree with the side. Musculoskeletal units drive the Hill-type muscles of `kMuscles` on that leg (FETi fast, SETi slow, others intermediate kinetics). Leg muscles without a unit drive their joint directly through `kLegDirectMuscles`: the long tendon muscle and the tarsus depressor flex the TiTa (+), the tarsus levator extends it (−) (Soler et al. 2004; Azevedo et al. 2024). Their full drive per side follows the D27 rule (2 × 0.55 × the joint's stiffness × its excursion to the stop in that direction), with each sex's own stiffness.
+  - Wing MNs take their flight-muscle class from the row's class, proboscis MNs their proboscis class. A row whose annotated muscle names another class keeps the class (the cell type) and is flagged `TARGET_CLASS_CONFLICT` (the male MN2D annotated on m4b).
+  - Inert, logged once per reason with the first labels: an unresolved side (U, D52); neck and abdominal MNs (no direction table yet); the femur reductor (its direction on this body is not measured); leg rows without DOFs; wing rows without a known class; MN labels in no table. BANC: leg 357 (78 direct), wing 60, proboscis 57, inert 253 (unresolved side 111, neck 49, abdomen 57, femur reductor 34, wing class unknown 2). Male CNS: leg 347 (73 direct), wing 52, proboscis 44, inert 321 (unresolved side 182, neck 33, abdomen 76, femur reductor 20, leg without DOFs 10).
+  - Population code. All MNs of one muscle unit on one leg share that unit's peak force: share = w / Σw over the pool, with w = 9 for a FETi and 1 otherwise (FETi 0.9 : SETi 0.1 in BANC, from Azevedo et al. 2020's single-spike forces, an estimate; the male CNS types both as "Ti extensor MN", so they share equally). Force rises with recruitment and rate and never exceeds the muscle's own peak force (Hill model, then the joint's torque rating). A direct leg muscle's drive is divided among its pool; a proboscis class's side drive among that class's MNs on that side in the network. Flight power is the mean drive of the power MNs (M2).
+  - Rate to activation: unchanged from M2. The API reports at most one spike per output per frame, so an MN's rate reaches the decoder as the share of frames in which it spiked. `FlySpikeDrive` turns that into excitation (leaky trace, τ 600 ms, 3 spikes = full; at the 250 ms interval a spike in every frame gives 0.98), and each muscle's activation follows its real kinetics × √8 (D3). Real MN rates of tens to hundreds of Hz are compressed into that frame share; a multi-spike output path is a runner change.
+  - Per-sex muscle layer. `scripts/gen_fly_body_tables.py` writes `kMotorBodies` from `body_spec.json`, `body_spec_male.json` and both PROTOs, with no constant typed twice: mass, COM, length ratio r (0.88 for the male), each DOF's stiffness, damping and torque rating, the proboscis units, wing span, area, hinges and strips. The male's muscle lengths and moment arms scale by r and forces by r³ (D30: Froude-similar body), so his muscle torques are the female's × r⁴ (0.60), as are his joint ratings; his hover wingbeat is 218 Hz / √r. The script checks that the male body spec's musculoskeletal block is the female's (one reference model).
+- **D59 (2026-12-15, M7):** the fleet bindings of slots 06 and 09.
+  - Slot 06: `drosophila_banc_bio_0`, profile `drosophila_melanogaster_female`, the `DrosophilaMelanogaster` body, 498 / 727. Slot 09: `drosophila_malecns_bio_0`, profile `drosophila_melanogaster_male`, `DrosophilaMelanogasterMale`, 502 / 764. Both `drosophila_senses_v1` in, `drosophila_mn_muscles_v1` out, `inference_interval_ms` 250, `channel_labels` naming the committed copy of the network's label file in `webots_world/configs`. New network ids, so the current fly brains are archived, not overwritten; the peripheral-input grants follow the ids.
+  - The controller matches each regex against the whole label (`std::regex_match`), so the actuator regex is `'^MN:.*$'` (M4's proposed `'^MN:'` would match no output). The sensor regex is M4's. At start the controller now refuses a binding whose label file names another motor contract, or whose sensor or actuator regex misses a label of the file; `check_shared_world_contract.py` checks the same, the counts and that the label file's dataset suits the body's sex.
+  - `auto` resolves to `drosophila_senses_v1` for the bio body (the M3 recommendation).
+  - `fly_eyes: false` keeps the two eye cameras off. Neither network has eye channels (vision waits for the sparse backend, D37), so this blinds nothing and saves their render time (M3: 5.7–9.7 ms per agent step on the laptop). It is a binding switch: remove it or set it `true` to turn the eyes on. Bindings without it keep the eyes on.
+  - Both slots stay in `held_back`, so a deploy of this profile still simulates only the two NAOs until the owner releases the flies one at a time (pace).
+  - In the shared world both bodies stand in the orchard at their PROTOs' standing heights (female at −5.1, 0; male at −4.6, −0.4, facing her). The legacy `DrosophilaBancRobot` and `DrosophilaFafbRobot` PROTOs and profiles stay for a rollback.
 
 ## Outcomes & Retrospective
 
@@ -1044,3 +1145,4 @@ New names (`DrosophilaMelanogaster`, `network_drosophila_*_bio.json`) sit beside
   - the soak-host cost (M6);
   - the owner calls in the M3 results.
 - **M4 (2026-12-14, laptop; review fixes 2026-12-15):** two whole-body fly networks from the connectome, generated reproducibly by `aarnn-connectome-import bio`: BANC v888 (498 sensory channels, 12,006 hidden cells, 727 MNs) and male CNS v1.0 (502, 12,007, 764). Outputs are MNs mapped to their muscles, inputs are the M3 sensory channels driven by their real afferents, and every DN acts through VNC cells (direct DN → MN synapses are real and kept). MN premotor input kept: median 0.85 (BANC) and 0.89 (male CNS); 1,310 of 1,312 and 1,314 of 1,316 DNs reach an MN; the PER, leg-sugar and odour pathways are in the network. Both load in the runner with growth on and commit newborns, and the runner keeps every imported synapse as imported (no Dale pass, scaling, plasticity or bouton pruning on them, D51, D54, D55); the laptop steps them in 135–148 ms on average with 5.9 GB peak. Each MN's label and decoder row carry its muscle's side (exit nerve; BANC laterality for the male CNS; else unresolved, D52). The size is set by the dense runner (D35): the whole VNC does not fit 8 GB on main; with PR #124 DN + AN + the whole VNC + 2,669 brain cells (18,665) fits at 6.1 GB peak and 550 ms per step. The whole CNS and vision need the sparse backend with AARNN dynamics (D37, D-SW-003). Open: the slot change and the MN decoder (M7), the neck and abdominal direction tables, the weight-scale calibration (M5), the soak-host step time (M6), and the runtime fixes that would let plasticity (per-network bound, D54) and newborn pruning (matrix synapses as boutons, D55) return.
+- **M7 code (2026-12-15, laptop; nothing deployed):** the fleet controller decodes every MN label of both networks to its muscle through `drosophila_mn_muscles_v1` (D58): leg MNs drive their own leg's Hill muscles (FETi and SETi as one pool with a 0.9 / 0.1 split in BANC), the tarsal long-tendon, depressor and levator MNs their own leg's tarsal unit, the wing MNs their flight class and the proboscis MNs their class, each pool's drive shared by a documented rule; unresolved-side, neck, abdominal, femur-reductor and unclassified MNs stay inert and are logged. The male has his own muscle layer (torques × r⁴, his hover beat), the bodies use Hinge2 joints by default (D57), and slots 06 and 09 are bound to the new networks, still in `held_back` (D59). Each MN alone drives only its own muscle (unit tests over all 1,491 MNs, nine mutants caught), and in the tethered probe of both sexes each group moves only its own joints. The female costs 15.6 ms per agent step with the decoder and 18.4 ms with aerodynamics on the laptop. Found: the male body goes NaN when it lies passive on its abdomen and rostrum (from M1c's D30, not M7's code; size-dependent, not cured by a shorter time step): a blocker for slot 09. Open: the male NaN, the soak-host cost (M6), the neck, abdominal and femur-reductor direction tables, the unresolved-side MNs (D52), and the deploy itself (the owner).
