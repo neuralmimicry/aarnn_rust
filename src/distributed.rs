@@ -4949,6 +4949,8 @@ impl CapturedShardSnapshot {
 /// payload is serialised again, straight into the transfer frames
 /// (`StreamNetworkSnapshot`). A pretty multi-GB checkpoint is never held as
 /// one string beside the runner copy; the price is serialising twice.
+// One short-lived value per export: the variants' size difference is moot.
+#[allow(clippy::large_enum_variant)]
 enum StreamedSnapshotExport {
     Serialise {
         snapshot: Box<crate::runner::Snapshot>,
@@ -11804,6 +11806,9 @@ fn managed_network_resource_snapshot(
     }
 }
 
+/// A Prometheus gauge read from a worker's heartbeat: name, help, value.
+type NetworkResourceGauge = (&'static str, &'static str, fn(&NetworkResources) -> f64);
+
 /// Per-network step gaps and depth the workers report in their heartbeats
 /// (`crate::step_watch`), as Prometheus text with `network` and `node`
 /// labels.
@@ -11822,7 +11827,7 @@ fn network_step_watch_prometheus(
         .collect::<Vec<_>>();
     rows.sort_by(|a, b| (a.0, a.1).cmp(&(b.0, b.1)));
     let mut out = String::new();
-    let series: [(&str, &str, fn(&NetworkResources) -> f64); 4] = [
+    let series: [NetworkResourceGauge; 4] = [
         (
             "aarnn_network_step_gap_p99_ms",
             "99th percentile wall time between two completed steps over the worker's last step-watch window.",
@@ -19324,8 +19329,8 @@ impl DistributedNode {
                             learning_changed,
                             active_layers,
                             (
-                                net.runner.lif.clone(),
-                                net.runner.stdp.clone(),
+                                net.runner.lif,
+                                net.runner.stdp,
                                 net.runner.neuron_model,
                                 net.runner.learning,
                             ),
@@ -19405,7 +19410,7 @@ impl DistributedNode {
                         let has_snapshot_topo = snapshot.topo.is_some();
                         #[cfg(not(feature = "growth3d"))]
                         let has_snapshot_topo = false;
-                        let (lif, stdp, model, learning) = runner_parameters.clone();
+                        let (lif, stdp, model, learning) = runner_parameters;
                         let built = crate::node_loads::run_background(move || {
                             let mut runner =
                                 Runner::new(lif, stdp, snapshot.net.clone(), model, learning);
@@ -19690,7 +19695,7 @@ impl DistributedNode {
                     // One closure, so the generator the import seeds is the
                     // one the topology rebuild draws from, as before.
                     let built = {
-                        let (lif, stdp, net_cfg) = (lif.clone(), stdp.clone(), net_cfg.clone());
+                        let net_cfg = net_cfg.clone();
                         let network_id = cmd.network_id.clone();
                         let hosted_layers = cmd.layers.clone();
                         let active_layers = active_layers.clone();

@@ -271,11 +271,6 @@ pub fn note_depth_freeze() -> u64 {
     DEPTH_FREEZES.fetch_add(1, Ordering::Relaxed) + 1
 }
 
-/// Depth decisions held back for loads since the node started.
-pub fn depth_freezes() -> u64 {
-    DEPTH_FREEZES.load(Ordering::Relaxed)
-}
-
 /// `NM_IMPORT_THREADS`: threads of the import pool (default half the
 /// shared pool, at least one).
 #[cfg(feature = "parallel")]

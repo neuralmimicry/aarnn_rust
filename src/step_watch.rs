@@ -184,13 +184,12 @@ pub fn register(network_id: &str) -> Arc<NetworkStepWatch> {
 
 /// The worker stopped. A newer worker's watch is kept.
 pub fn retire(network_id: &str, watch: &Arc<NetworkStepWatch>) {
-    if let Ok(mut registry) = registry().lock() {
-        if registry
+    if let Ok(mut registry) = registry().lock()
+        && registry
             .get(network_id)
             .is_some_and(|current| Arc::ptr_eq(current, watch))
-        {
-            registry.remove(network_id);
-        }
+    {
+        registry.remove(network_id);
     }
 }
 
