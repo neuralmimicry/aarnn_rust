@@ -294,13 +294,16 @@ fn state_summary(
     let mut presence = Vec::new();
     matrices.push(matrix_summary("w_in", &r.w_in));
     fnv.f64s(r.w_in.iter());
-    fnv.u32s(r.conn_presence_in.iter());
-    presence.push(serde_json::json!({"name": "w_in", "sum": presence_sum(&r.conn_presence_in)}));
+    fnv.u32s(r.conn_presence_in.to_dense().iter());
+    presence.push(
+        serde_json::json!({"name": "w_in", "sum": presence_sum(&r.conn_presence_in.to_dense())}),
+    );
     for (l, m) in r.w_hh_fwd.iter().enumerate() {
         matrices.push(matrix_summary(&format!("w_hh_fwd[{l}]"), m));
         fnv.f64s(m.iter());
     }
     for (l, m) in r.conn_presence_fwd.iter().enumerate() {
+        let m = &m.to_dense();
         fnv.u32s(m.iter());
         presence
             .push(serde_json::json!({"name": format!("w_hh_fwd[{l}]"), "sum": presence_sum(m)}));
@@ -310,6 +313,7 @@ fn state_summary(
         fnv.f64s(m.iter());
     }
     for (l, m) in r.conn_presence_bwd.iter().enumerate() {
+        let m = &m.to_dense();
         fnv.u32s(m.iter());
         presence
             .push(serde_json::json!({"name": format!("w_hh_bwd[{l}]"), "sum": presence_sum(m)}));
@@ -319,14 +323,17 @@ fn state_summary(
         fnv.f64s(m.iter());
     }
     for (l, m) in r.conn_presence_rec.iter().enumerate() {
+        let m = &m.to_dense();
         fnv.u32s(m.iter());
         presence
             .push(serde_json::json!({"name": format!("w_hh_rec[{l}]"), "sum": presence_sum(m)}));
     }
     matrices.push(matrix_summary("w_out", &r.w_out));
     fnv.f64s(r.w_out.iter());
-    fnv.u32s(r.conn_presence_out.iter());
-    presence.push(serde_json::json!({"name": "w_out", "sum": presence_sum(&r.conn_presence_out)}));
+    fnv.u32s(r.conn_presence_out.to_dense().iter());
+    presence.push(
+        serde_json::json!({"name": "w_out", "sum": presence_sum(&r.conn_presence_out.to_dense())}),
+    );
     for v in &r.v_h {
         fnv.f64s(v.iter());
     }

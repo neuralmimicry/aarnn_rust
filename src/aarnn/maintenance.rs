@@ -551,6 +551,11 @@ impl PresenceTrack {
         (self.words.nrows(), self.cols)
     }
 
+    /// Heap bytes held (one bit per synapse slot plus a clock per row).
+    pub fn heap_bytes(&self) -> usize {
+        (self.words.len() + self.credited.len()) * std::mem::size_of::<u64>()
+    }
+
     /// Presence of a synapse at its row's last flush.
     #[inline]
     pub fn was_present(&self, row: usize, col: usize) -> bool {
@@ -617,7 +622,7 @@ impl PresenceTrack {
     pub fn flush(
         &mut self,
         weights: &Array2<f64>,
-        counters: &mut Array2<u32>,
+        counters: &mut PresenceCounts,
         clock: u64,
         rows: Option<&[usize]>,
         parallel: bool,
@@ -625,7 +630,8 @@ impl PresenceTrack {
         self.resize(weights.dim(), clock);
         let n_rows = weights.nrows().min(counters.nrows());
         let n_cols = weights.ncols().min(counters.ncols());
-        let credit = |mut counts: ArrayViewMut1<'_, u32>,
+        let cols = counters.ncols();
+        let credit = |counts: &mut PresenceRow,
                       mut row_bits: ArrayViewMut1<'_, u64>,
                       row_w: ArrayView1<'_, f64>,
                       credited: &mut u64| {
@@ -634,19 +640,51 @@ impl PresenceTrack {
                 return;
             }
             let earlier = pending - 1;
-            for (i, (&w, count)) in row_w.iter().zip(counts.iter_mut()).enumerate() {
+            // `add` of one cell: the steps it ended present since the row's
+            // last flush; the presence bit follows the weight.
+            let mut step = |i: usize, w: f64| -> u32 {
                 let word = &mut row_bits[i / 64];
                 let mask = 1u64 << (i % 64);
                 let was = *word & mask != 0;
                 let is = w.abs() > PRESENCE_EPSILON;
-                let add = if was { earlier } else { 0 } + u32::from(is);
-                if add != 0 {
-                    *count = count.saturating_add(add);
-                }
                 if was != is {
                     *word ^= mask;
                 }
+                (if was { earlier } else { 0 }) + u32::from(is)
+            };
+            match counts {
+                PresenceRow::Dense(values) => {
+                    for (i, (&w, count)) in row_w.iter().zip(values.iter_mut()).enumerate() {
+                        let add = step(i, w);
+                        if add != 0 {
+                            *count = count.saturating_add(add);
+                        }
+                    }
+                }
+                PresenceRow::Sparse(entries) => {
+                    let mut at = 0usize;
+                    let mut inserts: Vec<(u32, u32)> = Vec::new();
+                    for (i, &w) in row_w.iter().enumerate() {
+                        let add = step(i, w);
+                        if add == 0 {
+                            continue;
+                        }
+                        while at < entries.len() && (entries[at].0 as usize) < i {
+                            at += 1;
+                        }
+                        match entries.get_mut(at) {
+                            Some(entry) if entry.0 as usize == i => {
+                                entry.1 = entry.1.saturating_add(add);
+                            }
+                            _ => inserts.push((i as u32, add)),
+                        }
+                    }
+                    if !inserts.is_empty() {
+                        merge_sorted(entries, inserts);
+                    }
+                }
             }
+            counts.densify_if_smaller(cols);
             *credited = clock;
         };
         match rows {
@@ -656,7 +694,7 @@ impl PresenceTrack {
                         continue;
                     }
                     credit(
-                        counters.slice_mut(s![j, ..n_cols]),
+                        &mut counters.data[j],
                         self.words.row_mut(j),
                         weights.slice(s![j, ..n_cols]),
                         &mut self.credited[j],
@@ -665,10 +703,10 @@ impl PresenceTrack {
             }
             None => {
                 let w = weights.slice(s![..n_rows, ..n_cols]);
-                let mut c = counters.slice_mut(s![..n_rows, ..n_cols]);
+                let c = ArrayViewMut1::from(&mut counters.data[..n_rows]);
                 let mut b = self.words.slice_mut(s![..n_rows, ..]);
                 let mut credited = self.credited.slice_mut(s![..n_rows]);
-                let zip = Zip::from(c.rows_mut())
+                let zip = Zip::from(c)
                     .and(b.rows_mut())
                     .and(w.rows())
                     .and(&mut credited);
@@ -683,6 +721,313 @@ impl PresenceTrack {
         }
     }
 }
+
+/// Merge `inserts` (columns ascending, none already in `entries`) into the
+/// column-sorted `entries`.
+fn merge_sorted(entries: &mut Vec<(u32, u32)>, inserts: Vec<(u32, u32)>) {
+    let old = std::mem::take(entries);
+    let mut merged = Vec::with_capacity(old.len() + inserts.len());
+    let mut a = old.into_iter().peekable();
+    let mut b = inserts.into_iter().peekable();
+    loop {
+        let take_a = match (a.peek(), b.peek()) {
+            (Some(x), Some(y)) => x.0 < y.0,
+            (Some(_), None) => true,
+            (None, Some(_)) => false,
+            (None, None) => break,
+        };
+        let next = if take_a { a.next() } else { b.next() };
+        merged.extend(next);
+    }
+    *entries = merged;
+}
+
+/// Connection-presence counters of one weight matrix: per synapse slot, the
+/// steps that ended with the synapse present (see [`PresenceTrack`]).
+///
+/// Each row is held in whichever of two exact forms is smaller: the
+/// non-zero counters as `(column, count)` pairs (8 bytes each), or every
+/// column's counter (4 bytes each). A sparse row turns dense once more than
+/// half its columns are non-zero; a dense row is only re-examined when it is
+/// rebuilt (import, resize, removal, reset), because counters only grow
+/// between those, so a row never flips back and forth. Values, bounds and
+/// the order of [`PresenceCounts::iter`] are those of the dense
+/// `rows x cols` matrix it replaces, so the snapshot format (a dense
+/// row-major `u32` matrix) is unchanged.
+#[derive(Clone, Debug, Default)]
+pub struct PresenceCounts {
+    rows: usize,
+    cols: usize,
+    data: Vec<PresenceRow>,
+}
+
+#[derive(Clone, Debug)]
+enum PresenceRow {
+    /// Non-zero counters as `(column, count)`, columns ascending.
+    Sparse(Vec<(u32, u32)>),
+    /// Every column's counter.
+    Dense(Vec<u32>),
+}
+
+impl PresenceRow {
+    fn empty() -> Self {
+        Self::Sparse(Vec::new())
+    }
+
+    /// Whether a row of `cols` counters with `nonzero` non-zero ones is
+    /// stored sparse (8 bytes per non-zero) rather than dense (4 per column).
+    fn sparse_is_smaller(cols: usize, nonzero: usize) -> bool {
+        nonzero * 2 <= cols
+    }
+
+    /// The row in its smaller form for `values` (one counter per column).
+    fn from_values(values: Vec<u32>) -> Self {
+        let cols = values.len();
+        let nonzero = values.iter().filter(|&&v| v != 0).count();
+        if Self::sparse_is_smaller(cols, nonzero) {
+            let mut entries = Vec::with_capacity(nonzero);
+            entries.extend(
+                values
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, v)| **v != 0)
+                    .map(|(i, &v)| (i as u32, v)),
+            );
+            Self::Sparse(entries)
+        } else {
+            Self::Dense(values)
+        }
+    }
+
+    fn get(&self, col: usize) -> u32 {
+        match self {
+            Self::Dense(values) => values.get(col).copied().unwrap_or(0),
+            Self::Sparse(entries) => entries
+                .binary_search_by_key(&col, |&(c, _)| c as usize)
+                .map_or(0, |at| entries[at].1),
+        }
+    }
+
+    fn set(&mut self, col: usize, value: u32, cols: usize) {
+        match self {
+            Self::Dense(values) => values[col] = value,
+            Self::Sparse(entries) => {
+                match entries.binary_search_by_key(&col, |&(c, _)| c as usize) {
+                    Ok(at) if value == 0 => {
+                        entries.remove(at);
+                    }
+                    Ok(at) => entries[at].1 = value,
+                    Err(_) if value == 0 => {}
+                    Err(at) => entries.insert(at, (col as u32, value)),
+                }
+                self.densify_if_smaller(cols);
+            }
+        }
+    }
+
+    /// Write the row's `cols` counters into `out`.
+    fn write_values(&self, out: &mut [u32]) {
+        match self {
+            Self::Dense(values) => out.copy_from_slice(&values[..out.len()]),
+            Self::Sparse(entries) => {
+                out.fill(0);
+                for &(c, v) in entries {
+                    if let Some(slot) = out.get_mut(c as usize) {
+                        *slot = v;
+                    }
+                }
+            }
+        }
+    }
+
+    fn values(&self, cols: usize) -> Vec<u32> {
+        let mut out = vec![0; cols];
+        self.write_values(&mut out);
+        out
+    }
+
+    /// A sparse row holding more than `cols / 2` counters is smaller dense.
+    fn densify_if_smaller(&mut self, cols: usize) {
+        if let Self::Sparse(entries) = self
+            && !Self::sparse_is_smaller(cols, entries.len())
+        {
+            *self = Self::Dense(self.values(cols));
+        }
+    }
+
+    fn heap_bytes(&self) -> usize {
+        match self {
+            Self::Dense(values) => values.capacity() * std::mem::size_of::<u32>(),
+            Self::Sparse(entries) => entries.capacity() * std::mem::size_of::<(u32, u32)>(),
+        }
+    }
+}
+
+impl PresenceCounts {
+    /// `rows x cols` counters, all zero.
+    pub fn zeros((rows, cols): (usize, usize)) -> Self {
+        Self {
+            rows,
+            cols,
+            data: (0..rows).map(|_| PresenceRow::empty()).collect(),
+        }
+    }
+
+    /// The counters of a dense matrix (for example a snapshot's).
+    pub fn from_dense(dense: Array2<u32>) -> Self {
+        let (rows, cols) = dense.dim();
+        let mut data = Vec::with_capacity(rows);
+        data.extend(
+            dense
+                .rows()
+                .into_iter()
+                .map(|row| PresenceRow::from_values(row.to_vec())),
+        );
+        Self { rows, cols, data }
+    }
+
+    /// The counters as a dense matrix.
+    pub fn to_dense(&self) -> Array2<u32> {
+        let mut out = Array2::<u32>::zeros((self.rows, self.cols));
+        for (row, mut values) in self.data.iter().zip(out.rows_mut()) {
+            match values.as_slice_mut() {
+                Some(slice) => row.write_values(slice),
+                None => values.assign(&ArrayView1::from(&row.values(self.cols))),
+            }
+        }
+        out
+    }
+
+    pub fn dim(&self) -> (usize, usize) {
+        (self.rows, self.cols)
+    }
+
+    pub fn nrows(&self) -> usize {
+        self.rows
+    }
+
+    pub fn ncols(&self) -> usize {
+        self.cols
+    }
+
+    /// The counter of a cell, `None` outside the matrix.
+    pub fn get(&self, row: usize, col: usize) -> Option<u32> {
+        if col >= self.cols {
+            return None;
+        }
+        self.data.get(row).map(|r| r.get(col))
+    }
+
+    /// Set the counter of a cell; a cell outside the matrix is ignored.
+    pub fn set(&mut self, row: usize, col: usize, value: u32) {
+        if col >= self.cols {
+            return;
+        }
+        let cols = self.cols;
+        if let Some(r) = self.data.get_mut(row) {
+            r.set(col, value, cols);
+        }
+    }
+
+    /// Set every counter to `value`.
+    pub fn fill(&mut self, value: u32) {
+        let cols = self.cols;
+        for row in &mut self.data {
+            *row = if value == 0 {
+                PresenceRow::empty()
+            } else {
+                PresenceRow::Dense(vec![value; cols])
+            };
+        }
+    }
+
+    /// Follow a resize of the matrix to `dim`, keeping the overlapping rows
+    /// and columns; new cells are zero.
+    pub fn resize(&mut self, (rows, cols): (usize, usize)) {
+        if (rows, cols) == self.dim() {
+            return;
+        }
+        let old_cols = self.cols;
+        self.data.truncate(rows);
+        if cols != old_cols {
+            for row in &mut self.data {
+                let mut values = row.values(old_cols);
+                values.resize(cols, 0);
+                *row = PresenceRow::from_values(values);
+            }
+        }
+        self.data.resize_with(rows, PresenceRow::empty);
+        self.rows = rows;
+        self.cols = cols;
+    }
+
+    /// Remove one row (a removed postsynaptic cell); out of range is a
+    /// no-op.
+    pub fn remove_row(&mut self, row: usize) {
+        if row < self.rows {
+            self.data.remove(row);
+            self.rows -= 1;
+        }
+    }
+
+    /// Remove one column (a removed presynaptic cell); out of range is a
+    /// no-op.
+    pub fn remove_col(&mut self, col: usize) {
+        if col >= self.cols {
+            return;
+        }
+        let cols = self.cols - 1;
+        for row in &mut self.data {
+            match row {
+                PresenceRow::Dense(values) => {
+                    values.remove(col);
+                    *row = PresenceRow::from_values(std::mem::take(values));
+                }
+                PresenceRow::Sparse(entries) => {
+                    entries.retain(|&(c, _)| c as usize != col);
+                    for entry in entries.iter_mut() {
+                        if entry.0 as usize > col {
+                            entry.0 -= 1;
+                        }
+                    }
+                    row.densify_if_smaller(cols);
+                }
+            }
+        }
+        self.cols = cols;
+    }
+
+    /// Heap bytes held.
+    pub fn heap_bytes(&self) -> usize {
+        self.data.capacity() * std::mem::size_of::<PresenceRow>()
+            + self.data.iter().map(PresenceRow::heap_bytes).sum::<usize>()
+    }
+
+    /// Heap bytes [`PresenceCounts::from_dense`] gives a row of `cols`
+    /// counters of which `nonzero` are non-zero (for memory estimates).
+    pub fn row_bytes(cols: usize, nonzero: usize) -> usize {
+        std::mem::size_of::<PresenceRow>()
+            + if PresenceRow::sparse_is_smaller(cols, nonzero) {
+                nonzero * std::mem::size_of::<(u32, u32)>()
+            } else {
+                cols * std::mem::size_of::<u32>()
+            }
+    }
+}
+
+impl PartialEq for PresenceCounts {
+    /// Equal values and shape, whatever the row forms.
+    fn eq(&self, other: &Self) -> bool {
+        self.dim() == other.dim()
+            && self
+                .data
+                .iter()
+                .zip(&other.data)
+                .all(|(a, b)| a.values(self.cols) == b.values(other.cols))
+    }
+}
+
+impl Eq for PresenceCounts {}
 
 fn set_row_bits(bits: &mut ArrayViewMut1<'_, u64>, weights: ArrayView1<'_, f64>) {
     bits.fill(0);
@@ -988,63 +1333,157 @@ mod tests {
 
     /// Lazily credited presence equals a full scan after every step, also
     /// across steps that create and remove synapses (flushing only the
-    /// touched rows) and resize the matrix.
+    /// touched rows), resize the matrix and remove cells, at densities that
+    /// keep rows sparse, dense, or move them from one form to the other.
     #[test]
     fn lazy_presence_equals_per_step_scan() {
-        let mut w = matrix(12, 20, 0.3, 21);
-        let mut reference = Array2::<u32>::zeros(w.dim());
-        let mut lazy = Array2::<u32>::zeros(w.dim());
-        let mut clock = 0u64;
-        let mut track = PresenceTrack::from_weights(&w, clock);
-        let mut x = 99u64;
-        for step in 0..400usize {
-            clock += 1;
-            // Structural events on some steps: add/remove a synapse (a
-            // row-local write) or grow the matrix (a full flush).
-            let toggle = step % 37 == 5 || step % 53 == 0;
-            let grow = step % 106 == 0;
-            let mut touched = Vec::new();
-            if toggle {
-                x = x.wrapping_mul(6364136223846793005).wrapping_add(1);
-                let (r, c) = (
-                    (x >> 33) as usize % w.nrows(),
-                    (x >> 17) as usize % w.ncols(),
-                );
-                w[(r, c)] = if w[(r, c)] == 0.0 { 0.4 } else { 0.0 };
-                touched.push(r);
-            }
-            if grow {
-                let (rows, cols) = (w.nrows() + 1, w.ncols() + 2);
-                let mut grown = Array2::<f64>::zeros((rows, cols));
-                grown.slice_mut(s![..w.nrows(), ..w.ncols()]).assign(&w);
-                grown[(rows - 1, 0)] = 0.2;
-                w = grown;
-                for counts in [&mut reference, &mut lazy] {
+        for (density, seed) in [(0.05, 21u64), (0.3, 22), (0.8, 23)] {
+            let mut w = matrix(12, 20, density, seed);
+            let mut reference = Array2::<u32>::zeros(w.dim());
+            let mut lazy = PresenceCounts::zeros(w.dim());
+            let mut clock = 0u64;
+            let mut track = PresenceTrack::from_weights(&w, clock);
+            let mut x = 99u64 ^ seed;
+            for step in 0..400usize {
+                clock += 1;
+                // Structural events on some steps: add/remove a synapse (a
+                // row-local write), fill a row (the row turns dense), grow
+                // the matrix or remove a cell (full flushes).
+                let toggle = step % 37 == 5 || step % 53 == 0;
+                let fill_row = step % 97 == 11;
+                let grow = step % 106 == 0;
+                let shrink = step % 131 == 7;
+                if shrink {
+                    // Remove a cell before this step's writes: credit the
+                    // earlier steps, drop its row and column, and restart
+                    // the track from the remaining weights.
+                    track.flush(&w, &mut lazy, clock - 1, None, false);
+                    let (r, c) = (step % w.nrows(), step % w.ncols());
+                    w = remove_row_col(&w, r, c);
+                    reference = remove_row_col(&reference, r, c);
+                    lazy.remove_row(r);
+                    lazy.remove_col(c);
+                    track = PresenceTrack::from_weights(&w, clock - 1);
+                }
+                let mut touched = Vec::new();
+                if toggle || fill_row {
+                    x = x.wrapping_mul(6364136223846793005).wrapping_add(1);
+                    let (r, c) = (
+                        (x >> 33) as usize % w.nrows(),
+                        (x >> 17) as usize % w.ncols(),
+                    );
+                    if fill_row {
+                        w.row_mut(r).fill(0.3);
+                    } else {
+                        w[(r, c)] = if w[(r, c)] == 0.0 { 0.4 } else { 0.0 };
+                    }
+                    touched.push(r);
+                }
+                if grow {
+                    let (rows, cols) = (w.nrows() + 1, w.ncols() + 2);
+                    let mut grown = Array2::<f64>::zeros((rows, cols));
+                    grown.slice_mut(s![..w.nrows(), ..w.ncols()]).assign(&w);
+                    grown[(rows - 1, 0)] = 0.2;
+                    w = grown;
                     let mut next = Array2::<u32>::zeros((rows, cols));
-                    next.slice_mut(s![..counts.nrows(), ..counts.ncols()])
-                        .assign(counts);
-                    *counts = next;
+                    next.slice_mut(s![..reference.nrows(), ..reference.ncols()])
+                        .assign(&reference);
+                    reference = next;
+                    lazy.resize((rows, cols));
                 }
-            }
-            // End-of-step full scan.
-            for ((j, i), &v) in w.indexed_iter() {
-                if v.abs() > PRESENCE_EPSILON {
-                    reference[(j, i)] += 1;
+                // End-of-step full scan.
+                for ((j, i), &v) in w.indexed_iter() {
+                    if v.abs() > PRESENCE_EPSILON {
+                        reference[(j, i)] += 1;
+                    }
                 }
-            }
-            if grow || step % 20 == 19 {
-                track.flush(&w, &mut lazy, clock, None, step % 2 == 0);
-            } else if !touched.is_empty() {
-                track.flush(&w, &mut lazy, clock, Some(&touched), false);
-            }
-            for ((j, i), &r) in reference.indexed_iter() {
-                let present = w[(j, i)].abs() > PRESENCE_EPSILON;
-                assert_eq!(
-                    track.effective(lazy[(j, i)], j, i, present, clock),
-                    r,
-                    "step {step} cell ({j},{i})"
-                );
+                if grow || shrink || step % 20 == 19 {
+                    track.flush(&w, &mut lazy, clock, None, step % 2 == 0);
+                } else if !touched.is_empty() {
+                    track.flush(&w, &mut lazy, clock, Some(&touched), false);
+                }
+                assert_eq!(lazy.dim(), reference.dim());
+                for ((j, i), &r) in reference.indexed_iter() {
+                    let present = w[(j, i)].abs() > PRESENCE_EPSILON;
+                    assert_eq!(
+                        track.effective(lazy.get(j, i).unwrap(), j, i, present, clock),
+                        r,
+                        "density {density} step {step} cell ({j},{i})"
+                    );
+                }
             }
         }
+    }
+
+    fn remove_row_col<T: Clone>(a: &Array2<T>, row: usize, col: usize) -> Array2<T> {
+        let rows: Vec<usize> = (0..a.nrows()).filter(|&j| j != row).collect();
+        let cols: Vec<usize> = (0..a.ncols()).filter(|&i| i != col).collect();
+        Array2::from_shape_fn((rows.len(), cols.len()), |(j, i)| {
+            a[(rows[j], cols[i])].clone()
+        })
+    }
+
+    /// Every `PresenceCounts` operation leaves the values the dense matrix
+    /// would hold, whichever form its rows take.
+    #[test]
+    fn presence_counts_match_dense_operations() {
+        for (density, seed) in [(0.0, 1u64), (0.1, 2), (0.45, 3), (0.55, 4), (1.0, 5)] {
+            let w = matrix(9, 70, density, seed);
+            let mut dense = w.mapv(|v| {
+                if v == 0.0 {
+                    0
+                } else {
+                    (v.abs() * 1000.0) as u32 + 1
+                }
+            });
+            let mut counts = PresenceCounts::from_dense(dense.clone());
+            let check = |dense: &Array2<u32>, counts: &PresenceCounts, what: &str| {
+                assert_eq!(counts.dim(), dense.dim(), "{what}");
+                assert_eq!(&counts.to_dense(), dense, "{what}");
+                assert_eq!(counts, &PresenceCounts::from_dense(dense.clone()), "{what}");
+                assert_eq!(counts.get(dense.nrows(), 0), None, "{what}");
+                assert_eq!(counts.get(0, dense.ncols()), None, "{what}");
+            };
+            check(&dense, &counts, "from_dense");
+            counts.set(3, 7, 0);
+            dense[(3, 7)] = 0;
+            counts.set(4, 69, 9);
+            dense[(4, 69)] = 9;
+            counts.set(9, 0, 5); // outside: ignored
+            check(&dense, &counts, "set");
+            counts.resize((11, 75));
+            let mut grown = Array2::<u32>::zeros((11, 75));
+            grown.slice_mut(s![..9, ..70]).assign(&dense);
+            dense = grown;
+            check(&dense, &counts, "grow");
+            counts.resize((8, 40));
+            dense = dense.slice(s![..8, ..40]).to_owned();
+            check(&dense, &counts, "shrink");
+            counts.remove_row(2);
+            counts.remove_col(5);
+            counts.remove_row(99);
+            counts.remove_col(99);
+            dense = remove_row_col(&dense, 2, 5);
+            check(&dense, &counts, "remove");
+            counts.fill(3);
+            dense.fill(3);
+            check(&dense, &counts, "fill");
+            counts.fill(0);
+            dense.fill(0);
+            check(&dense, &counts, "clear");
+        }
+    }
+
+    /// A sparse row is smaller than the dense matrix it replaces.
+    #[test]
+    fn sparse_presence_rows_use_less_memory() {
+        let w = matrix(64, 4096, 0.02, 7);
+        let dense = w.mapv(|v| u32::from(v != 0.0));
+        let counts = PresenceCounts::from_dense(dense);
+        assert!(
+            counts.heap_bytes() < 64 * 4096 * 4 / 10,
+            "{}",
+            counts.heap_bytes()
+        );
     }
 }

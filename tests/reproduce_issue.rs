@@ -65,11 +65,11 @@ fn test_neuron_migration_shapes() {
     // Force migration of neuron 0 in layer 0 to layer 1
     r.t = 1000;
     // Set a sensory connection to be stable
-    r.conn_presence_in[(0, 0)] = 1000;
+    r.conn_presence_in.set(0, 0, 1000);
     // Ensure NO recurrent connections for neuron 0
     for k in 0..5 {
-        r.conn_presence_rec[0][(k, 0)] = 0;
-        r.conn_presence_rec[0][(0, k)] = 0;
+        r.conn_presence_rec[0].set(k, 0, 0);
+        r.conn_presence_rec[0].set(0, k, 0);
     }
 
     r.reassign_neurons_to_next_layer();
