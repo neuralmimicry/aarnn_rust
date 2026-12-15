@@ -2498,14 +2498,22 @@ struct AarnnDepthController {
     compute_ewma_ms: Option<f32>,
     steps_at_depth: usize,
     last_change: Option<std::time::Instant>,
+    /// Steps still to measure, after a restart, before the next decision.
+    remeasure_steps: usize,
 }
 
 impl AarnnDepthController {
     /// Forget the measurements so far (taken while a load ran on this
-    /// node): the average restarts at the next step.
-    fn restart(&mut self) {
+    /// node) and measure for as long as a newly started network does
+    /// (`warmup_steps`) before deciding again. The average restarts at the
+    /// next step, and that step can be one of the network's own periodic
+    /// heavy steps (morphology growth takes seconds at full depth): an
+    /// average seeded by it and judged after the short cool-down alone
+    /// would cut the depth because a load had run.
+    fn restart(&mut self, config: &AarnnDepthControllerConfig) {
         self.compute_ewma_ms = None;
         self.steps_at_depth = 0;
+        self.remeasure_steps = config.warmup_steps;
     }
 
     /// Record one step's computation time; return the depth to apply and
@@ -2525,7 +2533,10 @@ impl AarnnDepthController {
         };
         self.compute_ewma_ms = Some(average);
         self.steps_at_depth = self.steps_at_depth.saturating_add(1);
+        let remeasuring = self.remeasure_steps > 0;
+        self.remeasure_steps = self.remeasure_steps.saturating_sub(1);
         if !config.enabled
+            || remeasuring
             || runner_step < config.warmup_steps
             || self.steps_at_depth < config.cooldown_steps
             || self
@@ -20692,7 +20703,7 @@ impl DistributedNode {
             let loads_running = crate::node_loads::depth_held_for_imports();
             if held_for_loads && !loads_running {
                 // Measured while a load ran: start again.
-                depth_controller.restart();
+                depth_controller.restart(depth_config);
             }
             held_for_loads = loads_running;
             if let Some((depth, compute_ewma_ms)) = depth_controller.observe(
@@ -20712,7 +20723,7 @@ impl DistributedNode {
                     if log_due {
                         last_load_hold_log = Some(std::time::Instant::now());
                         nm_log!(
-                            "[autoscale] Node {} holding AARNN depth {} for network {} while {} load(s) run on this node (it would have gone {} to {}; step compute {:.1} ms average, target {:.1} ms; {} hold(s) on this node so far)",
+                            "[autoscale] Node {} holding AARNN depth {} for network {} while loads run or settle on this node ({} running; it would have gone {} to {}; step compute {:.1} ms average, target {:.1} ms; {} hold(s) on this node so far)",
                             node_id,
                             net.runner.net.aarnn_layer_depth,
                             net.id,
@@ -31224,6 +31235,47 @@ mod tests {
                 None
             );
         }
+    }
+
+    #[test]
+    fn a_depth_controller_restarted_after_a_load_measures_a_full_warm_up() {
+        let config = AarnnDepthControllerConfig {
+            enabled: true,
+            target_ms: 3000.0,
+            warmup_steps: 20,
+            minimum_depth: 0,
+            cooldown_steps: 8,
+            cooldown: Duration::ZERO,
+        };
+        let now = std::time::Instant::now();
+        // Long past its start-up warm-up, the hold for a load ends and the
+        // first step measured is the network's periodic 8 s growth step,
+        // then fast steps with another growth step ten steps later.
+        let mut controller = AarnnDepthController::default();
+        controller.restart(&config);
+        for step in 0..40 {
+            let compute_ms = if step % 10 == 0 { 8000.0 } else { 2.0 };
+            assert_eq!(
+                controller.observe(&config, compute_ms, 10_000 + step, 3, 3, now),
+                None,
+                "step {step} after the hold cut the depth"
+            );
+        }
+        // A network that is slow throughout still steps down, once the
+        // warm-up has been measured.
+        let mut slow = AarnnDepthController::default();
+        slow.restart(&config);
+        for step in 0..20 {
+            assert_eq!(
+                slow.observe(&config, 8000.0, 10_000 + step, 3, 3, now),
+                None
+            );
+        }
+        assert_eq!(
+            slow.observe(&config, 8000.0, 10_020, 3, 3, now)
+                .map(|(depth, _)| depth),
+            Some(2)
+        );
     }
 
     #[test]
