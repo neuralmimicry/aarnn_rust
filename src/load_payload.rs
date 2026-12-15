@@ -60,6 +60,8 @@ pub fn by_reference(command: &NetworkCommand, load_fingerprint: u64) -> NetworkC
         learning_rule: command.learning_rule.clone(),
         payload_bytes: command.config_json.len() as u64,
         load_fingerprint,
+        config_update_fingerprint: 0,
+        config_update_payload_hash: 0,
     }
 }
 
@@ -297,6 +299,8 @@ mod tests {
             learning_rule: "stdp".to_owned(),
             payload_bytes: 0,
             load_fingerprint: 0,
+            config_update_fingerprint: 0,
+            config_update_payload_hash: 0,
         }
     }
 

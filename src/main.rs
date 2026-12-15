@@ -2110,6 +2110,7 @@ fn handle_cluster_control(args: &Cli) -> anyhow::Result<()> {
             update: Some(network_update_request::Update::Control(ControlUpdate {
                 action: action as i32,
             })),
+            reset_state: false,
         };
         let mut request = Request::new(req);
         if let Some(token) = bearer_token.as_deref() {
@@ -4053,27 +4054,53 @@ fn main() -> anyhow::Result<()> {
                     // cached projections and publishes it. Two 330 MB
                     // connectome flies parsed under the lock held it for
                     // 12 s (15 Dec 2026).
-                    // A held snapshot is then given the registered
-                    // configuration (CLI and spec overrides) as its `net`,
-                    // spliced in once, also off the lock.
+                    // A snapshot the orchestrator will hold is then given
+                    // the registered configuration (CLI and spec overrides)
+                    // as its `net`, spliced in once, also off the lock; one
+                    // it will not hold is never spliced. Payloads are
+                    // prepared a few at a time, within a memory budget
+                    // (`crate::distributed::startup_prepare_budget_mb`): splicing copies a
+                    // checkpoint, and every network at once doubled the
+                    // orchestrator's memory.
+                    let prepare_budget_mb = crate::distributed::startup_prepare_budget_mb();
+                    let prepare_gate =
+                        std::sync::Arc::new(tokio::sync::Semaphore::new(prepare_budget_mb as usize));
                     let startup_networks = futures_util::future::join_all(
-                        startup_networks.into_iter().map(|mut startup| async move {
-                            let snapshot_json = startup.snapshot_json.take();
-                            let has_snapshot = snapshot_json.is_some();
-                            let source = crate::distributed::HeldNetworkPayload::prepare_off_lock(
-                                snapshot_json.unwrap_or_else(|| startup.config_json.clone()),
-                            )
-                            .await;
-                            let source = match source {
-                                Ok(source) if has_snapshot => Ok(crate::distributed::align_startup_held(
-                                    &startup.network_id,
-                                    source,
-                                    &startup.config_json,
-                                )
-                                .await),
-                                other => other,
-                            };
-                            (startup, source, has_snapshot)
+                        startup_networks.into_iter().map(|mut startup| {
+                            let prepare_gate = std::sync::Arc::clone(&prepare_gate);
+                            async move {
+                                let snapshot_json = startup.snapshot_json.take();
+                                let has_snapshot = snapshot_json.is_some();
+                                let payload =
+                                    snapshot_json.unwrap_or_else(|| startup.config_json.clone());
+                                let hold = has_snapshot
+                                    && distribute_startup_snapshot.unwrap_or(
+                                        !(nodes_preload
+                                            && payload.len() > LARGE_STARTUP_SNAPSHOT_BYTES),
+                                    );
+                                let weight =
+                                    crate::distributed::startup_prepare_weight_mb(
+                                        payload.len(),
+                                        hold,
+                                        prepare_budget_mb,
+                                    );
+                                let _permit = prepare_gate.acquire_many(weight).await.ok();
+                                let source =
+                                    crate::distributed::HeldNetworkPayload::prepare_off_lock(payload)
+                                        .await;
+                                let source = match source {
+                                    Ok(source) if hold => {
+                                        Ok(crate::distributed::align_startup_held(
+                                            &startup.network_id,
+                                            source,
+                                            &startup.config_json,
+                                        )
+                                        .await)
+                                    }
+                                    other => other,
+                                };
+                                (startup, source, has_snapshot, hold)
+                            }
                         }),
                     )
                     .await;
@@ -4082,7 +4109,7 @@ fn main() -> anyhow::Result<()> {
                         state.network_registry.clear();
                         state.network_snapshots.clear();
                         state.preload_only_networks.clear();
-                        for (startup, source, has_snapshot) in startup_networks {
+                        for (startup, source, has_snapshot, hold) in startup_networks {
                             let network_id = startup.network_id.clone();
                             if startup.preload_only {
                                 state.preload_only_networks.insert(network_id.clone());
@@ -4136,20 +4163,15 @@ fn main() -> anyhow::Result<()> {
                             state.network_registry.insert(network_id.clone(), status);
                             state.resume_recorded_placement(&network_id);
                             if has_snapshot && prepared {
-                                let hold = distribute_startup_snapshot.unwrap_or_else(|| {
-                                    let large =
-                                        nodes_preload && source.len() > LARGE_STARTUP_SNAPSHOT_BYTES;
-                                    if large {
-                                        nm_err!(
-                                            "[startup] network {}: {} MB startup snapshot not held by the \
-                                             orchestrator; nodes preload it from the local file (set \
-                                             NM_DISTRIBUTE_STARTUP_SNAPSHOT=1 to distribute it)",
-                                            network_id,
-                                            source.len() / (1024 * 1024)
-                                        );
-                                    }
-                                    !large
-                                });
+                                if !hold && distribute_startup_snapshot.is_none() {
+                                    nm_err!(
+                                        "[startup] network {}: {} MB startup snapshot not held by the \
+                                         orchestrator; nodes preload it from the local file (set \
+                                         NM_DISTRIBUTE_STARTUP_SNAPSHOT=1 to distribute it)",
+                                        network_id,
+                                        source.len() / (1024 * 1024)
+                                    );
+                                }
                                 if hold {
                                     state.network_snapshots.insert_held(network_id, source);
                                 } else {
@@ -6692,6 +6714,8 @@ mod worker_command_queue_tests {
             learning_rule: "aarnn".to_owned(),
             payload_bytes: 0,
             load_fingerprint: 0,
+            config_update_fingerprint: 0,
+            config_update_payload_hash: 0,
         }
     }
 
