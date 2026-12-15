@@ -50,6 +50,10 @@ struct Args {
     /// Write the built network as a snapshot (before stepping) and exit, so
     /// runs of different builds can start from the same weights.
     write_snapshot: Option<PathBuf>,
+    /// Record the sign of every synapse after load and report, after the
+    /// run, how many changed sign, vanished, appeared or were pulled down to
+    /// the plasticity bound (`--sign-check`).
+    sign_check: bool,
 }
 
 fn parse_args() -> Result<Args, String> {
@@ -64,6 +68,7 @@ fn parse_args() -> Result<Args, String> {
         layer_range: None,
         state_out: None,
         check_dale: false,
+        sign_check: false,
         overrides: Vec::new(),
         report_every: 0,
         write_snapshot: None,
@@ -100,6 +105,7 @@ fn parse_args() -> Result<Args, String> {
                 args.write_snapshot = Some(PathBuf::from(value("--write-snapshot")?))
             }
             "--check-dale" => args.check_dale = true,
+            "--sign-check" => args.sign_check = true,
             "--report-every" => {
                 args.report_every = value("--report-every")?
                     .parse()
@@ -116,7 +122,7 @@ fn parse_args() -> Result<Args, String> {
                 return Err("usage: (--snapshot <path> | --config <net.json> \
                      [--hidden-per-layer N]) [--steps N] [--warmup N] [--rate-hz R] \
                      [--seed S] [--layer-range a..b] [--state-out out.json] \
-                     [--check-dale] [--set key=json] [--report-every N] \
+                     [--check-dale] [--sign-check] [--set key=json] [--report-every N] \
                      [--write-snapshot out.json]"
                     .to_string());
             }
@@ -270,6 +276,138 @@ fn matrix_summary(name: &str, m: &Array2<f64>) -> serde_json::Value {
     })
 }
 
+/// Sign of every synapse of one weight matrix at load (`--sign-check`).
+struct SignBase {
+    name: String,
+    sign: Array2<i8>,
+    /// Every non-zero synapse at load: (row, column, weight).
+    values: Vec<(u32, u32, f64)>,
+    max_abs: f64,
+    above_bound: u64,
+}
+
+fn weight_matrices(r: &Runner) -> Vec<(String, &Array2<f64>)> {
+    let mut v = vec![("w_in".to_string(), &r.w_in)];
+    for (l, m) in r.w_hh_fwd.iter().enumerate() {
+        v.push((format!("w_hh_fwd[{l}]"), m));
+    }
+    for (l, m) in r.w_hh_bwd.iter().enumerate() {
+        v.push((format!("w_hh_bwd[{l}]"), m));
+    }
+    for (l, m) in r.w_hh_rec.iter().enumerate() {
+        v.push((format!("w_hh_rec[{l}]"), m));
+    }
+    v.push(("w_out".to_string(), &r.w_out));
+    v
+}
+
+fn sign_of(w: f64) -> i8 {
+    if w > 1e-12 {
+        1
+    } else if w < -1e-12 {
+        -1
+    } else {
+        0
+    }
+}
+
+fn sign_base(r: &Runner, bound: f64) -> Vec<SignBase> {
+    weight_matrices(r)
+        .into_iter()
+        .map(|(name, m)| SignBase {
+            name,
+            sign: m.mapv(sign_of),
+            values: m
+                .indexed_iter()
+                .filter(|(_, w)| sign_of(**w) != 0)
+                .map(|((j, i), &w)| (j as u32, i as u32, w))
+                .collect(),
+            max_abs: m.iter().fold(0.0f64, |a, w| a.max(w.abs())),
+            above_bound: m.iter().filter(|w| w.abs() > bound).count() as u64,
+        })
+        .collect()
+}
+
+/// Synapses (the region both states share; growth appends rows and columns)
+/// that changed sign, vanished, appeared or changed value, and those above
+/// `bound` at load and end. A removed neuron shifts every later row and
+/// column, so after a removal the shared-region counts compare different
+/// cells.
+fn sign_compare(r: &Runner, base: &[SignBase], bound: f64) -> serde_json::Value {
+    let now = weight_matrices(r);
+    let mut out = Vec::new();
+    for b in base {
+        let Some((_, m)) = now.iter().find(|(n, _)| *n == b.name) else {
+            out.push(serde_json::json!({"name": b.name, "missing": true}));
+            continue;
+        };
+        let rows = b.sign.nrows().min(m.nrows());
+        let cols = b.sign.ncols().min(m.ncols());
+        let (mut pos0, mut neg0, mut pos1, mut neg1) = (0u64, 0u64, 0u64, 0u64);
+        let (mut to_neg, mut to_pos, mut vanished, mut appeared) = (0u64, 0u64, 0u64, 0u64);
+        for j in 0..b.sign.nrows() {
+            for i in 0..b.sign.ncols() {
+                match b.sign[(j, i)] {
+                    1 => pos0 += 1,
+                    -1 => neg0 += 1,
+                    _ => {}
+                }
+            }
+        }
+        let mut max_abs_shared = 0.0f64;
+        for j in 0..rows {
+            for i in 0..cols {
+                let s0 = b.sign[(j, i)];
+                let w = m[(j, i)];
+                let s1 = sign_of(w);
+                max_abs_shared = max_abs_shared.max(w.abs());
+                match (s0, s1) {
+                    (1, -1) => to_neg += 1,
+                    (-1, 1) => to_pos += 1,
+                    (0, s) if s != 0 => appeared += 1,
+                    (s, 0) if s != 0 => vanished += 1,
+                    _ => {}
+                }
+            }
+        }
+        let (mut changed, mut max_change) = (0u64, 0.0f64);
+        for &(j, i, w0) in &b.values {
+            let (j, i) = (j as usize, i as usize);
+            if j < rows && i < cols {
+                let d = (m[(j, i)] - w0).abs();
+                if d > 1e-12 {
+                    changed += 1;
+                    max_change = max_change.max(d);
+                }
+            }
+        }
+        for &w in m.iter() {
+            match sign_of(w) {
+                1 => pos1 += 1,
+                -1 => neg1 += 1,
+                _ => {}
+            }
+        }
+        let above_now = m.iter().filter(|w| w.abs() > bound).count() as u64;
+        out.push(serde_json::json!({
+            "name": b.name,
+            "shape_load": [b.sign.nrows(), b.sign.ncols()],
+            "shape_end": [m.nrows(), m.ncols()],
+            "positive_load": pos0, "negative_load": neg0,
+            "positive_end": pos1, "negative_end": neg1,
+            "flipped_pos_to_neg": to_neg, "flipped_neg_to_pos": to_pos,
+            "vanished": vanished, "appeared_in_shared_region": appeared,
+            "synapses_load": b.values.len(), "value_changed": changed,
+            "max_abs_value_change": max_change,
+            "max_abs_load": b.max_abs,
+            "max_abs_end": m.iter().fold(0.0f64, |a, w| a.max(w.abs())),
+            "max_abs_end_shared_region": max_abs_shared,
+            "above_bound_load": b.above_bound, "above_bound_end": above_now,
+        }));
+    }
+    serde_json::json!({"bound": bound, "matrices": out})
+}
+
 fn presence_sum(m: &Array2<u32>) -> u64 {
     m.iter().map(|&p| p as u64).sum()
 }
@@ -394,6 +532,8 @@ fn main() {
         eprintln!("[bench] wrote {}", path.display());
         return;
     }
+    let bound = r.stdp.w_max.abs().max(r.stdp.w_min.abs());
+    let sign_base = args.sign_check.then(|| sign_base(&r, bound));
     let channels = r.net.num_sensory_neurons;
     let layer_sizes: Vec<usize> = (0..r.net.num_hidden_layers)
         .map(|l| r.layer_size(l))
@@ -481,8 +621,15 @@ fn main() {
             total / measured.max(1) as f64
         );
     }
+    let sign_report = sign_base.as_ref().map(|b| sign_compare(&r, b, bound));
+    if let Some(rep) = &sign_report {
+        println!("sign_check={}", serde_json::to_string(rep).unwrap());
+    }
     if let Some(path) = &args.state_out {
         let mut summary = state_summary(&r, &spikes_h, spikes_o, measured, max_dale);
+        if let Some(rep) = sign_report {
+            summary["sign_check"] = rep;
+        }
         summary["timing"] = serde_json::json!({
             "steps": measured,
             "mean_ms": mean_ms,

@@ -184,6 +184,14 @@ pub struct BioDynamics {
     pub izh_preset: String,
     /// Feed the runner's morphology (axon/dendrite delays from positions).
     pub use_morphology: bool,
+    /// Long-term plasticity of the imported synapses (D47). Off: the
+    /// runtime clamps learning synapses at |w| <= 1 (`STDPParams`, not set
+    /// by the snapshot), and a synapse above that bound can only be
+    /// depressed, so plasticity ratchets every edge of more than 20 synapses
+    /// (count x 0.05 > 1) down towards the bound and flattens the
+    /// connectome. Growth stays on: newborn cells and their synapses are how
+    /// these networks change by experience until the bound covers them.
+    pub plasticity_enabled: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -301,34 +309,100 @@ pub struct Sources<'a> {
     pub xref_banc: Option<&'a Path>,
 }
 
-/// Cross-reference: male CNS type -> (BANC peripheral target, BANC cell type).
-fn banc_xref(path: &Path) -> Result<XrefMap> {
+/// Cross-references from BANC for the male CNS: male CNS type -> (BANC
+/// peripheral target, BANC cell type), and each MN type's laterality in
+/// BANC, counted as (exit nerve on the soma's side, on the other side).
+#[derive(Debug, Default)]
+struct BancRef {
+    xref: XrefMap,
+    /// By MANC type (BANC `manc_cell_type`, male CNS `mancType`).
+    lat_manc: HashMap<String, (u32, u32)>,
+    /// By male CNS type (BANC `malecns_cell_type`).
+    lat_male: HashMap<String, (u32, u32)>,
+}
+
+fn banc_xref(path: &Path) -> Result<BancRef> {
     let b = dataset::load_banc(path)?;
-    let mut m: XrefMap = HashMap::new();
+    let mut r = BancRef::default();
     for n in &b.neurons {
         if n.super_class != "motor" {
             continue;
         }
+        let same = match (fly_motor::nerve_side(n.nerve.as_deref()), n.side.as_deref()) {
+            (Some(nerve), Some(soma @ ("left" | "right"))) => Some(nerve == soma),
+            _ => None,
+        };
+        let bump = |e: &mut (u32, u32)| {
+            if same == Some(true) {
+                e.0 += 1;
+            } else if same == Some(false) {
+                e.1 += 1;
+            }
+        };
+        if same.is_some()
+            && let Some(mt) = n
+                .manc_type
+                .as_deref()
+                .map(str::trim)
+                .filter(|t| !t.is_empty())
+        {
+            bump(r.lat_manc.entry(mt.to_string()).or_default());
+        }
         if let Some(x) = &n.xref_type {
             for t in x.split([',', ';']).map(str::trim).filter(|t| !t.is_empty()) {
-                m.entry(t.to_string()).or_insert(Xref {
+                r.xref.entry(t.to_string()).or_insert(Xref {
                     target: n.peripheral_target.clone(),
                     cell_type: n.cell_type.clone(),
                     effector: n.body_part_effector.clone(),
                 });
+                if same.is_some() {
+                    bump(r.lat_male.entry(t.to_string()).or_default());
+                }
             }
         }
     }
-    Ok(m)
+    Ok(r)
+}
+
+/// Muscle side of an MN: the side of its exit nerve where the release names
+/// one (BANC `nerve`), else the soma side corrected by the type's laterality
+/// in BANC (male CNS, whose MNs carry no nerve side), else unresolved.
+fn resolve_side(n: &Neuron, bref: &BancRef) -> fly_motor::MuscleSide {
+    if let Some(s) = fly_motor::nerve_side(n.nerve.as_deref()) {
+        return fly_motor::MuscleSide {
+            side: Some(s),
+            basis: format!("exit nerve {}", n.nerve.as_deref().unwrap_or("")),
+        };
+    }
+    let keys = [
+        (n.manc_type.as_deref(), &bref.lat_manc),
+        (n.cell_type.as_deref(), &bref.lat_manc),
+        (n.cell_type.as_deref(), &bref.lat_male),
+    ];
+    for (key, map) in keys {
+        if let Some((k, &(same, opposite))) = key.and_then(|k| map.get_key_value(k)) {
+            return fly_motor::side_from_laterality(n.side.as_deref(), same, opposite, k);
+        }
+    }
+    let nerve = n.nerve.as_deref().unwrap_or("none");
+    fly_motor::MuscleSide {
+        side: None,
+        basis: if bref.lat_manc.is_empty() {
+            format!("unresolved: exit nerve {nerve} names no side")
+        } else {
+            format!("unresolved: exit nerve {nerve} names no side; no BANC type with a sided nerve")
+        },
+    }
 }
 
 fn select(
     cfg: &BioConfig,
     ds: &Dataset,
     es: &EdgeStore,
-    xref: &XrefMap,
+    bref: &BancRef,
     groups: Vec<ChannelGroup>,
 ) -> Selection {
+    let xref = &bref.xref;
     let eligible = |n: &Neuron| !cfg.selection.proofread_only || n.proofread;
     let mut sel = Selection {
         role: HashMap::new(),
@@ -346,7 +420,10 @@ fn select(
     };
     let bump = |m: &mut BTreeMap<String, u64>, k: String| *m.entry(k).or_default() += 1;
 
-    // 1. Outputs: MNs whose effector the body has.
+    // 1. Outputs: MNs whose effector the body has. Cells with a motor
+    //    super class that synapse onto MN axons rather than muscle (PSI)
+    //    join the hidden layer instead.
+    let mut peripheral_interneurons: Vec<u32> = Vec::new();
     for (i, n) in ds.neurons.iter().enumerate() {
         if n.super_class != "motor" {
             continue;
@@ -389,7 +466,12 @@ fn select(
         }
         let mut nn = n.clone();
         nn.body_part_effector = Some(eff.clone());
-        let m = fly_motor::map_mn(&nn, x.target.as_deref(), x.cell_type.as_deref());
+        let side = resolve_side(n, bref);
+        let m = fly_motor::map_mn(&nn, x.target.as_deref(), x.cell_type.as_deref(), &side);
+        if m.effector == "none" && m.action.starts_with("PSI") {
+            peripheral_interneurons.push(i as u32);
+            continue;
+        }
         if m.effector == "none" {
             bump(&mut sel.excluded, format!("motor: {}", m.action));
             continue;
@@ -504,6 +586,9 @@ fn select(
         sel.hidden.push(i);
         sel.hidden_reason.push(why);
     };
+    for &i in &peripheral_interneurons {
+        add_hidden(&mut sel, i, "peripheral_interneuron");
+    }
     for (i, n) in ds.neurons.iter().enumerate() {
         if !eligible(n) || n.super_class.starts_with("sensory") || n.super_class == "motor" {
             continue;
@@ -603,6 +688,8 @@ struct Matrices {
     hid_in: Vec<[u64; 2]>,
     /// Per input member: kept outgoing edges.
     member_out: Vec<u64>,
+    /// Sensory -> hidden entries whose afferents cancel (see `build_matrices`).
+    w_in_cancelled: usize,
 }
 
 fn build_matrices(cfg: &BioConfig, ds: &Dataset, es: &EdgeStore, sel: &Selection) -> Matrices {
@@ -615,6 +702,7 @@ fn build_matrices(cfg: &BioConfig, ds: &Dataset, es: &EdgeStore, sel: &Selection
         mn_in_premotor: vec![[0; 2]; sel.outputs.len()],
         hid_in: vec![[0; 2]; sel.hidden.len()],
         member_out: vec![0; sel.inputs.len()],
+        w_in_cancelled: 0,
     };
     let min = cfg.edges.min_count;
     let scale = cfg.dynamics.scale;
@@ -686,6 +774,13 @@ fn build_matrices(cfg: &BioConfig, ds: &Dataset, es: &EdgeStore, sel: &Selection
             }
         }
     }
+    // A channel pools several afferents, and excitatory and inhibitory
+    // afferents of one channel can cancel onto a target: the sum is then zero
+    // or rounding noise (|w| ~ 1e-17) that the runtime reads as no synapse.
+    // Drop those entries so the file holds only synapses with an effect.
+    let before = m.w_in.len();
+    m.w_in.retain(|_, w| w.abs() > 1e-9);
+    m.w_in_cancelled = before - m.w_in.len();
     m
 }
 
@@ -706,8 +801,12 @@ fn normalise_positions(ds: &Dataset, cells: &[u32]) -> Vec<[f64; 3]> {
             e.1 += 1;
         }
     }
+    // Sum in class order: float addition in HashMap order is not
+    // reproducible bit for bit.
+    let mut classes: Vec<(&&str, &([f64; 3], u64))> = by_class.iter().collect();
+    classes.sort_by_key(|(k, _)| **k);
     let mut global = ([0.0; 3], 0u64);
-    for (s, c) in by_class.values() {
+    for (_, (s, c)) in classes {
         for (acc, x) in global.0.iter_mut().zip(s) {
             *acc += x;
         }
@@ -788,7 +887,8 @@ fn type_of(n: &Neuron, role: Role) -> String {
                 match n.super_class.as_str() {
                     "descending" => "Descending".into(),
                     "ascending" => "Ascending".into(),
-                    "ventral_nerve_cord_intrinsic" => "VNCInterneuron".into(),
+                    // PSI: a motor-class VNC cell that synapses onto MN axons.
+                    "ventral_nerve_cord_intrinsic" | "motor" => "VNCInterneuron".into(),
                     _ => "BrainInterneuron".into(),
                 }
             }
@@ -817,7 +917,13 @@ fn output_label(n: &Neuron, m: &MnMap) -> String {
     } else {
         format!("{}:{}", clean(ty), m.class)
     };
-    format!("MN:{token}:{}:{}", n.side_letter(), n.id)
+    // The side is the muscle's (exit nerve), not the soma's; U = unresolved.
+    let side = match m.side.as_str() {
+        "left" => "L",
+        "right" => "R",
+        _ => "U",
+    };
+    format!("MN:{token}:{side}:{}", n.id)
 }
 
 // -------------------------------------------------------------- writing
@@ -874,9 +980,9 @@ pub fn run(cfg: &BioConfig, src: &Sources, out: &Path) -> Result<BioOutput> {
         Kind::Banc => dataset::load_banc_edges(&mut ds, src.edges)?,
         Kind::MaleCns => dataset::load_malecns_edges(&mut ds, src.edges)?,
     };
-    let xref = match src.xref_banc {
+    let bref = match src.xref_banc {
         Some(p) => banc_xref(p)?,
-        None => HashMap::new(),
+        None => BancRef::default(),
     };
     eprintln!(
         "[bio] loaded {} neurons, {} edges in {:.1}s",
@@ -885,7 +991,7 @@ pub fn run(cfg: &BioConfig, src: &Sources, out: &Path) -> Result<BioOutput> {
         t0.elapsed().as_secs_f64()
     );
     let groups = channels::load(src.channels)?;
-    let sel = select(cfg, &ds, &es, &xref, groups);
+    let sel = select(cfg, &ds, &es, &bref, groups);
     let mats = build_matrices(cfg, &ds, &es, &sel);
     let (s, h, o) = (sel.channels.len(), sel.hidden.len(), sel.outputs.len());
     let members = sel.inputs.len();
@@ -1035,11 +1141,30 @@ pub fn run(cfg: &BioConfig, src: &Sources, out: &Path) -> Result<BioOutput> {
         "growth_io_floor_enabled": false,
         "growth_newborn_type": newborn,
         "initial_synaptic_weight": 0.15 * cfg.growth.newborn_scale,
+        "aarnn_plasticity_enabled": cfg.dynamics.plasticity_enabled,
         "morpho_synapse_migration_enabled": false,
         "aarnn_import_topology_rewire_enabled": false,
         "aarnn_import_topology_rewire_keep_fraction": 1.0,
         "aarnn_import_topology_rewire_region_bias": 0.0,
         "aarnn_gap_junction_strength": 0.0,
+        // The connectome fixes each synapse's sign by its presynaptic cell's
+        // transmitter (D38), so the network obeys Dale's law by construction.
+        // The runner's Dale pass would instead read polarity from the type
+        // name ("interneuron" = inhibitory, a mammalian-cortex rule) and clamp
+        // every weight to the STDP bound; row scaling would pull each cell's
+        // summed input towards 1.0. Both rewrite the connectome after import,
+        // so both are off here (as in `scripts/aarnn_circuit.py`); the species
+        // profile would otherwise supply Dale 0.82 and scaling 0.025 (D44).
+        "aarnn_dale_strictness": 0.0,
+        "aarnn_synaptic_scaling_strength": 0.0,
+        // Developmental pruning removes a hidden cell that has had no bouton
+        // for `neuron_removal_delay_ms`, counting boutons in the morphology
+        // only. These networks hold their synapses in the weight matrices and
+        // have no morphology (D40), so every cell reads as bouton-less and
+        // from the refinement stage (80 s) the runner would delete connectome
+        // cells one at a time (measured, D48). Off as in
+        // `scripts/aarnn_circuit.py` until the count includes matrix synapses.
+        "development_pruning_interval_ms": 1.0e12,
         "spike_io": {"profile": "drosophila", "input_strategy": "profile_default",
                      "output_strategy": "profile_default"},
     });
@@ -1186,6 +1311,33 @@ fn reports(
             *unresolved
                 .entry(format!("{}: {}", m.effector, m.confidence))
                 .or_default() += 1;
+        }
+    }
+    // MN sides: muscle side (exit nerve) against soma side.
+    let mut side_basis: BTreeMap<String, u64> = BTreeMap::new();
+    let mut side_differs: Vec<Value> = Vec::new();
+    let mut side_unresolved_by_effector: BTreeMap<String, u64> = BTreeMap::new();
+    for (k, &i) in sel.outputs.iter().enumerate() {
+        let n = &ds.neurons[i as usize];
+        let m = &sel.output_map[k];
+        let kind = if m.side_basis.starts_with("exit nerve") {
+            "exit nerve".to_string()
+        } else if m.side_basis.contains("on the soma side") {
+            "BANC type laterality: soma side".to_string()
+        } else if m.side_basis.contains("opposite the soma") {
+            "BANC type laterality: opposite the soma".to_string()
+        } else {
+            m.side_basis.split(" (").next().unwrap_or("").to_string()
+        };
+        *side_basis.entry(kind).or_default() += 1;
+        if m.side.is_empty() {
+            *side_unresolved_by_effector
+                .entry(m.effector.clone())
+                .or_default() += 1;
+        } else if n.side.as_deref() != Some(m.side.as_str()) {
+            side_differs.push(json!({"id": n.id.to_string(), "type": n.cell_type,
+                "effector": m.effector, "soma_side": n.side, "muscle_side": m.side,
+                "basis": m.side_basis}));
         }
     }
     // Channels and devices. A channel group passes when at least one of its
@@ -1340,8 +1492,36 @@ fn reports(
             "dn_hops_to_mn": dn_hops, "dn_without_path": dn_without,
             "hidden_with_path_to_mn": hidden_reach,
             "pathways": pathways,
+            "mn_side": {"basis": side_basis, "unresolved_by_effector": side_unresolved_by_effector,
+                        "muscle_side_differs_from_soma": side_differs.len(),
+                        "differs": side_differs},
         },
+        "weights": {"w_in": weight_stats(&mats.w_in), "w_hh_rec": weight_stats(&mats.w_rec),
+                    "w_out": weight_stats(&mats.w_out),
+                    "w_in_cancelled_entries": mats.w_in_cancelled},
     }))
+}
+
+/// Signs and largest magnitude of one weight matrix as written.
+fn weight_stats(m: &HashMap<(u32, u32), f64>) -> Value {
+    let positive = m.values().filter(|w| **w > 0.0).count();
+    let negative = m.values().filter(|w| **w < 0.0).count();
+    let max_abs = m.values().fold(0.0f64, |a, w| a.max(w.abs()));
+    let above_one = m.values().filter(|w| w.abs() > 1.0).count();
+    json!({"entries": m.len(), "positive": positive, "negative": negative,
+           "max_abs": max_abs, "above_1": above_one})
+}
+
+/// Whether the network holds an edge between cells of these roles (D34):
+/// sensory -> hidden, hidden -> hidden and hidden -> MN. Sensory -> MN
+/// synapses, MN outputs and synapses onto afferents have no slot, so the
+/// pathway metrics must not count them (`build_matrices` drops them).
+fn held(ra: Option<&(Role, u32)>, rb: Option<&(Role, u32)>) -> bool {
+    matches!(
+        (ra.map(|r| r.0), rb.map(|r| r.0)),
+        (Some(Role::Input), Some(Role::Hidden))
+            | (Some(Role::Hidden), Some(Role::Hidden | Role::Output))
+    )
 }
 
 fn pathway_report(
@@ -1386,15 +1566,7 @@ fn pathway_report(
             ) {
                 out_vnc[k] += c as u64;
             }
-            if c >= min
-                && matches!(
-                    (sel.role.get(&a), sel.role.get(&b)),
-                    (
-                        Some((Role::Input | Role::Hidden, _)),
-                        Some((Role::Hidden | Role::Output, _))
-                    )
-                )
-            {
+            if c >= min && held(sel.role.get(&a), sel.role.get(&b)) {
                 out_kept[k] += c as u64;
             }
         }
@@ -1423,14 +1595,7 @@ fn pathway_report(
                 continue;
             }
             all += c as u64;
-            let ok = c >= min
-                && matches!(
-                    (sel.role.get(&a), sel.role.get(&b)),
-                    (
-                        Some((Role::Input | Role::Hidden, _)),
-                        Some((Role::Hidden | Role::Output, _))
-                    )
-                );
+            let ok = c >= min && held(sel.role.get(&a), sel.role.get(&b));
             if ok {
                 kept += c as u64;
             }
@@ -1446,13 +1611,7 @@ fn pathway_report(
         if c < min {
             continue;
         }
-        if matches!(
-            (sel.role.get(&a), sel.role.get(&b)),
-            (
-                Some((Role::Input | Role::Hidden, _)),
-                Some((Role::Hidden | Role::Output, _))
-            )
-        ) {
+        if held(sel.role.get(&a), sel.role.get(&b)) {
             adj.entry(a).or_default().push(b);
         }
     }
@@ -1492,7 +1651,7 @@ fn tables(
 ) -> Vec<(String, String)> {
     let q = |s: &str| format!("\"{}\"", s.replace('"', "'"));
     let mut mn = String::from(
-        "output_index,label,id,cell_type,manc_type,side,effector,leg,peripheral_target,action,dofs,model_units,class,confidence,source,nt,input_syn_all,input_syn_kept,premotor_syn_all,premotor_syn_kept,premotor_retention,direct_sensory_syn_dropped,below_min_syn\n",
+        "output_index,label,id,cell_type,manc_type,side,soma_side,side_basis,effector,leg,peripheral_target,action,dofs,model_units,class,confidence,source,nt,input_syn_all,input_syn_kept,premotor_syn_all,premotor_syn_kept,premotor_retention,direct_sensory_syn_dropped,below_min_syn\n",
     );
     for (k, &i) in sel.outputs.iter().enumerate() {
         let n = &ds.neurons[i as usize];
@@ -1500,12 +1659,18 @@ fn tables(
         let r = mats.mn_in[k];
         let p = mats.mn_in_premotor[k];
         mn.push_str(&format!(
-            "{k},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{:.4},{},{}\n",
+            "{k},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{:.4},{},{}\n",
             q(&output_labels[k]),
             n.id,
             q(n.cell_type.as_deref().unwrap_or("")),
             q(n.manc_type.as_deref().unwrap_or("")),
+            if m.side.is_empty() {
+                "unresolved"
+            } else {
+                m.side.as_str()
+            },
             n.side.as_deref().unwrap_or(""),
+            q(&m.side_basis),
             m.effector,
             m.leg,
             m.target,

@@ -47,6 +47,84 @@ pub struct MnMap {
     pub class: String,
     pub confidence: String,
     pub source: String,
+    /// Side of the muscle (`left`, `right`) or empty when unresolved. The
+    /// muscle lies on the side of the MN's peripheral nerve, which is not
+    /// always the soma's side (DLM5, PSI, some neck and abdominal MNs).
+    pub side: String,
+    /// How `side` was resolved (exit nerve, BANC type laterality) or why not.
+    pub side_basis: String,
+}
+
+/// Muscle side of an MN and how it was found.
+#[derive(Debug, Clone, Default)]
+pub struct MuscleSide {
+    /// `left`, `right` or None (unresolved).
+    pub side: Option<&'static str>,
+    pub basis: String,
+}
+
+/// Side of a peripheral nerve named `left_...` / `right_...` (BANC `nerve`).
+pub fn nerve_side(nerve: Option<&str>) -> Option<&'static str> {
+    let n = nerve?;
+    if n.starts_with("left_") {
+        Some("left")
+    } else if n.starts_with("right_") {
+        Some("right")
+    } else {
+        None
+    }
+}
+
+fn canonical_side(side: &str) -> Option<&'static str> {
+    match side {
+        "left" => Some("left"),
+        "right" => Some("right"),
+        _ => None,
+    }
+}
+
+fn opposite(side: &str) -> Option<&'static str> {
+    match side {
+        "left" => Some("right"),
+        "right" => Some("left"),
+        _ => None,
+    }
+}
+
+/// Muscle side from the soma side and a type's laterality in BANC, as
+/// counts of BANC MNs of the type whose exit nerve is on the soma's side
+/// (`same`) or the other side (`opposite`). Only a type whose every sided
+/// BANC member agrees is used; anything else stays unresolved.
+pub fn side_from_laterality(
+    soma: Option<&str>,
+    same: u32,
+    opposite_n: u32,
+    key: &str,
+) -> MuscleSide {
+    let Some(soma) = soma.filter(|s| *s == "left" || *s == "right") else {
+        return MuscleSide {
+            side: None,
+            basis: format!("unresolved: no soma side (BANC type {key})"),
+        };
+    };
+    if same > 0 && opposite_n == 0 {
+        MuscleSide {
+            side: canonical_side(soma),
+            basis: format!("BANC type {key}: exit nerve on the soma side in all {same}"),
+        }
+    } else if opposite_n > 0 && same == 0 {
+        MuscleSide {
+            side: opposite(soma),
+            basis: format!("BANC type {key}: exit nerve opposite the soma in all {opposite_n}"),
+        }
+    } else {
+        MuscleSide {
+            side: None,
+            basis: format!(
+                "unresolved: BANC type {key} mixed ({same} same side, {opposite_n} opposite)"
+            ),
+        }
+    }
 }
 
 fn leg_prefix(effector: &str, side: Option<&str>) -> Option<&'static str> {
@@ -359,7 +437,12 @@ fn proboscis_dofs(class: &str) -> (&'static [&'static str], &'static str) {
 
 /// Resolve an MN. `xref_target`/`xref_type` come from the other release
 /// when the MN's own release lacks the muscle (male CNS proboscis MNs).
-pub fn map_mn(n: &Neuron, xref_target: Option<&str>, xref_type: Option<&str>) -> MnMap {
+pub fn map_mn(
+    n: &Neuron,
+    xref_target: Option<&str>,
+    xref_type: Option<&str>,
+    side: &MuscleSide,
+) -> MnMap {
     let effector = n.body_part_effector.as_deref().unwrap_or("");
     let target = n
         .peripheral_target
@@ -379,67 +462,84 @@ pub fn map_mn(n: &Neuron, xref_target: Option<&str>, xref_type: Option<&str>) ->
         .or_else(|| xref_target.map(String::from));
     let mut m = MnMap {
         target: target.clone().unwrap_or_default(),
+        side: side.side.unwrap_or_default().into(),
+        side_basis: side.basis.clone(),
         ..Default::default()
     };
+    let unresolved_side = "unresolved: muscle side".to_string();
     match effector {
-        "front_leg" | "middle_leg" | "hind_leg" | "thoracic_leg" => {
-            let Some(leg) = leg_prefix(effector, n.side.as_deref()) else {
-                m.effector = "none".into();
-                m.confidence = "unresolved: no side".into();
-                return m;
-            };
-            m.leg = leg.into();
+        "front_leg" | "middle_leg" | "hind_leg" => {
+            // Without the muscle's side the MN stays in the network but
+            // drives no joint until its side is resolved.
+            let leg = leg_prefix(effector, side.side);
+            m.leg = leg.unwrap_or_default().into();
             if let Some(row) = target
                 .as_deref()
                 .and_then(|t| LEG.iter().find(|r| r.0 == t))
             {
                 m.effector = "leg_muscle".into();
                 m.action = row.1.into();
-                m.dofs = row.2.iter().map(|d| format!("{leg}_{d}")).collect();
                 m.model_units = row.3.iter().map(|s| s.to_string()).collect();
-                m.confidence = row.4.into();
                 m.source = row.5.into();
+                if let Some(leg) = leg {
+                    m.dofs = row.2.iter().map(|d| format!("{leg}_{d}")).collect();
+                    m.confidence = row.4.into();
+                } else {
+                    m.confidence = unresolved_side.clone();
+                }
             } else {
                 m.effector = "leg_muscle".into();
                 m.action = "unknown leg muscle".into();
                 m.confidence = "unresolved: muscle not annotated".into();
             }
         }
+        "wing" if [n.cell_type.as_deref(), n.manc_type.as_deref()].contains(&Some("PSI")) => {
+            // The peripherally synapsing interneuron of the giant-fibre
+            // pathway leaves through the PDMN but synapses onto the DLM
+            // motor neurons' axons, not onto a muscle (King & Wyman 1980;
+            // Tanouye & Wyman 1980). It is an interneuron, not an output.
+            m.effector = "none".into();
+            m.action =
+                "PSI: peripherally synapsing interneuron (onto DLMn axons), no muscle".into();
+        }
         "wing" => {
             if let Some(c) = flight_class(target.as_deref(), n.cell_type.as_deref()) {
                 m.effector = "wing".into();
                 m.class = c.into();
                 m.action = format!("flight muscle {c}");
-                let side = if n.side.as_deref() == Some("right") {
-                    "rw"
-                } else {
-                    "lw"
-                };
-                m.dofs = ["stroke", "deviation", "pitch"]
-                    .iter()
-                    .map(|d| format!("{side}_{d}"))
-                    .collect();
-                m.confidence = "class table (fly_wings.hpp)".into();
                 m.source = "Lindsay 2017; Gordon & Dickinson 2006; M2".into();
+                let wing = match side.side {
+                    Some("left") => Some("lw"),
+                    Some("right") => Some("rw"),
+                    _ => None,
+                };
+                if let Some(wing) = wing {
+                    m.dofs = ["stroke", "deviation", "pitch"]
+                        .iter()
+                        .map(|d| format!("{wing}_{d}"))
+                        .collect();
+                    m.confidence = "class table (fly_wings.hpp)".into();
+                } else {
+                    m.confidence = unresolved_side.clone();
+                }
             } else if target.as_deref() == Some("tergotrochanter_extensor_muscle") {
                 // TTMn / STTMm sit with the wing MNs in MANC but drive the
                 // mesothoracic leg's jump muscle.
-                let leg = if n.side.as_deref() == Some("right") {
-                    "rm"
-                } else {
-                    "lm"
-                };
                 let row = LEG
                     .iter()
                     .find(|r| r.0 == "tergotrochanter_extensor_muscle")
                     .expect("row");
                 m.effector = "leg_muscle".into();
-                m.leg = leg.into();
                 m.action = row.1.into();
-                m.dofs = row.2.iter().map(|d| format!("{leg}_{d}")).collect();
                 m.model_units = row.3.iter().map(|s| s.to_string()).collect();
-                m.confidence = "medium (TTM: jump muscle on the T2 leg)".into();
                 m.source = row.5.into();
+                if let Some(leg) = leg_prefix("middle_leg", side.side) {
+                    m.leg = leg.into();
+                    m.dofs = row.2.iter().map(|d| format!("{leg}_{d}")).collect();
+                    m.confidence = "medium (TTM: jump muscle on the T2 leg)".into();
+                } else {
+                    m.confidence = unresolved_side.clone();
+                }
             } else {
                 m.effector = "wing".into();
                 m.action = "wing muscle, class unknown".into();
@@ -493,6 +593,13 @@ pub fn map_mn(n: &Neuron, xref_target: Option<&str>, xref_type: Option<&str>) ->
 mod tests {
     use super::*;
 
+    fn sided(side: &str) -> MuscleSide {
+        MuscleSide {
+            side: canonical_side(side),
+            basis: "test".into(),
+        }
+    }
+
     fn mn(effector: &str, side: &str, target: Option<&str>, ty: &str) -> Neuron {
         Neuron {
             super_class: "motor".into(),
@@ -515,6 +622,7 @@ mod tests {
             ),
             None,
             None,
+            &sided("left"),
         );
         assert_eq!(m.effector, "leg_muscle");
         assert_eq!(m.leg, "lf");
@@ -528,15 +636,53 @@ mod tests {
             ),
             None,
             None,
+            &sided("right"),
         );
         assert_eq!(r.dofs, vec!["rh_fti".to_string()]);
-        // A leg MN without a side cannot be placed on a leg.
+        // A leg MN without a muscle side stays a leg MN but drives no joint.
         let u = map_mn(
             &mn("front_leg", "", Some("tibia_extensor_muscle"), "x"),
             None,
             None,
+            &MuscleSide::default(),
         );
-        assert_eq!(u.effector, "none");
+        assert_eq!(u.effector, "leg_muscle");
+        assert!(u.dofs.is_empty());
+        assert_eq!(u.confidence, "unresolved: muscle side");
+    }
+
+    #[test]
+    fn the_muscle_side_comes_from_the_nerve_not_the_soma() {
+        assert_eq!(
+            nerve_side(Some("right_posterior_dorsal_mesothoracic_nerve")),
+            Some("right")
+        );
+        assert_eq!(nerve_side(Some("left_cervical_nerve")), Some("left"));
+        assert_eq!(nerve_side(Some("abdominal_nerve_trunk")), None);
+        assert_eq!(nerve_side(None), None);
+        // A DLM5-like MN: soma left, nerve right -> right wing.
+        let m = map_mn(
+            &mn("wing", "left", Some("dorsal_longitudinal_muscle"), "DLM5"),
+            None,
+            None,
+            &sided("right"),
+        );
+        assert_eq!(m.side, "right");
+        assert!(m.dofs.iter().all(|d| d.starts_with("rw_")));
+        // Laterality from BANC: all members contralateral, ipsilateral, mixed.
+        assert_eq!(
+            side_from_laterality(Some("left"), 0, 4, "t").side,
+            Some("right")
+        );
+        assert_eq!(
+            side_from_laterality(Some("left"), 3, 0, "t").side,
+            Some("left")
+        );
+        assert_eq!(side_from_laterality(Some("left"), 3, 1, "t").side, None);
+        assert_eq!(side_from_laterality(None, 3, 0, "t").side, None);
+        // PSI synapses onto DLMn axons, not onto a muscle.
+        let psi = map_mn(&mn("wing", "left", None, "PSI"), None, None, &sided("left"));
+        assert_eq!(psi.effector, "none");
     }
 
     #[test]
@@ -550,6 +696,7 @@ mod tests {
             &mn("proboscis", "left", None, "GNG999"),
             Some("proboscis_m9_muscle"),
             Some("MN9"),
+            &sided("left"),
         );
         assert_eq!(m.effector, "proboscis");
         assert_eq!(m.class, "MN9");
