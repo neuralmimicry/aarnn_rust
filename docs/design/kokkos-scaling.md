@@ -7,6 +7,9 @@ compiled, and no hardware was touched.
 - Revised the same day after the owner answered two questions:
   - "prefer rust throughout where possible";
   - seeking SpiNNaker2 board access is optional and low priority.
+- Later the same day the owner decided Q10 ("drop kokkos") and Q2 ("use exp
+  for bit-exact results everywhere": option a, the pure-Rust `libm`
+  transcendentals on every target, host included).
 - The plan in section 12 needs the owner's go-ahead before P0 starts.
 
 Owner request:
@@ -51,7 +54,8 @@ Owner request:
   - Bit-exactness across x86_64, aarch64 and the Cortex-M4F rests on two
     facts: Rust never fuses floating-point operations, and f64 `+ − × ÷` are
     correctly rounded in hardware and in Rust's soft-float builtins. The
-    one exception is transcendentals, which is open question Q2.
+    one exception is transcendentals: the owner chose (Q2, 15 Dec) the
+    pure-Rust `libm` on every target, so those are bit-exact too.
 - **SpiNNaker2 is a low-priority, never-blocking track.**
   - A PE binary is an ELF image linked with the vendor's `qpe.ld`: 32 KB
     instruction memory (ITCM) for code, 96 KB data memory (DTCM). It is
@@ -274,7 +278,8 @@ Mostly columnar per layer, with three exceptions.
     call.
 
   On the host these call the platform libm (glibc). A `no_std` target has no
-  `f64::exp` at all on stable Rust. This is the crux of Q2 (section 5.2).
+  `f64::exp` at all on stable Rust. That was the crux of Q2, now decided:
+  `libm` everywhere (section 5.2).
 
 ## 5. The Rust kernel core and the per-node path
 
@@ -333,7 +338,8 @@ Mostly columnar per layer, with three exceptions.
   - **(b) Keep glibc on the host and `libm` on the PE,** with those kernels
     in `FastBiological` with a stated tolerance.
 
-  The design recommends (a). The owner decides.
+  The owner chose (a) on 15 December: "use exp for bit-exact results
+  everywhere".
 - **SIMD.** `std::simd` is still nightly-only, so it cannot be used on the
   pinned stable toolchain. Options are stable crates (`wide`, `pulp`,
   `fearless_simd`) or `core::arch` intrinsics (NEON, AVX2) without FMA.
@@ -612,8 +618,8 @@ Risks, stated plainly:
 
 ## 11. Recommendation
 
-1. **Do not adopt Kokkos now.** Close the evaluation as "not adopted, with
-   reopening conditions" (section 5.4; Q10).
+1. **Kokkos is not adopted.** The owner closed it on 15 December ("drop
+   kokkos"); the reopening conditions of section 5.4 stay on record.
 2. **Build `crates/aarnn-kernel-core`** (`no_std`, Rust) as the single source
    of AARNN's per-element kernels for host and SpiNNaker2. Start with P0.
 3. **Order the scaling levers by expected gain:**
@@ -696,8 +702,9 @@ hardware access.
 
 ### P1: wider kernels (after M2 compact state; D-SW-003 informs the sparse form)
 
-1. Q2 decision, then the synaptic filter, Mg block and active dendrite in the
-   kernel core.
+1. Switch the host to `libm` transcendentals (Q2 = a, decided) as a
+   versioned numerical-profile change, then move the synaptic filter, Mg
+   block and active dendrite into the kernel core.
 2. STP and the release hash.
 3. CSR synaptic accumulation with delays, attenuation and STP scale,
    bit-exact through preserved row order, with prefix-sum `ReleasedEvent`
@@ -747,7 +754,7 @@ kernel core only if one of the NVIDIA Rust tracks has matured by then.
 | Phase | Cost (ESTIMATE) | Benefit | Gate |
 |---|---|---|---|
 | P0 | About 1 engineer-week. A label-triggered cross-target CI job. Short capped benchmark runs on one qc and one sm host | Kernel core in place. The per-neuron allocation is removed. Rayon tuned from data. Cross-target bit-exactness proven. No C++, no new pools | Acceptance above |
-| P1 | About 4–6 weeks after M2 | The kernel core covers the step's per-element biology. CPU gains measured, not promised. Exact digests extended to transcendental kernels if Q2 = (a) | Measured gain; digests equal |
+| P1 | About 4–6 weeks after M2 | The kernel core covers the step's per-element biology. CPU gains measured, not promised. Exact digests extended to transcendental kernels (Q2 = a) | Measured gain; digests equal |
 | P2a | About 1 week (+ optional board, Q8) | Measured M4F fit and code size; first evidence for or against the SpiNNaker2 track | None; low priority |
 | P2b | About 2–3 weeks | A linked PE image and a concrete adapter design, all without hardware | P2a passes |
 | P2c | About 2–3 months; access cost | A third scaling substrate, at roughly 3 k AARNN neurons per chip at full biology (ESTIMATE) | Owner chooses to seek access |
@@ -758,7 +765,7 @@ kernel core only if one of the NVIDIA Rust tracks has matured by then.
 | Risk | Mitigation |
 |---|---|
 | **R1. Drift between the Rust core and the OpenCL/CUDA C mirrors.** | The existing start-up gate, plus the bitwise vectors from P0 reused for the mirrors. |
-| **R2. libm digest change (if Q2 = (a)).** | A versioned numerical-profile change at a safe boundary, announced, with before and after digests archived. |
+| **R2. libm digest change (Q2 = a, decided).** | A versioned numerical-profile change at a safe boundary, announced, with before and after digests archived. |
 | **R3. SIMD lane-mask errors.** | Bitwise tests including early-exit lanes. SIMD stays an opt-in arm until it passes. |
 | **R4. SpiNNaker2 risks.** | See section 8.5: code budget, closed libraries, symbol clashes, no emulator, Python loader, growth reconfiguration, interrupt safety. |
 | **R5. Watching items do not mature** (Sandia's Kokkos backend; NVIDIA's Rust GPU tracks). | Nothing depends on them. |
@@ -771,37 +778,36 @@ Answered and removed on 15 December:
   core is Rust and Kokkos is not adopted.
 - **Seeking SpiNNaker2 access.** Optional and low priority. Phases are
   arranged so that nothing blocks on it.
+- **Q10, Kokkos.** "drop kokkos": closed as not adopted. Appendix A and the
+  reopening conditions of section 5.4 stay on record.
+- **Q2, transcendentals.** "use exp for bit-exact results everywhere": option
+  (a). The pure-Rust `libm` `exp`/`ln` run on every target, host included.
+  The one-time host digest change ships as a versioned numerical-profile
+  change at a safe boundary, with before and after digests archived (R2).
 
 Still open:
 
 1. **Q1. Source of the SpiNNaker2 claim.** What was the source for
    "SpiNNaker2 is now supported by Kokkos"? Only Sandia's in-progress backend
    was found (section 3.1).
-2. **Q2. Transcendentals.** Use the pure-Rust `libm` `exp`/`ln` everywhere,
-   host included, so that transcendental kernels are bit-exact on every
-   target (option a)? That changes today's host digests once, by at most the
-   last bit for some calls. Or keep glibc on the host and use a stated
-   tolerance where host and PE differ (option b)?
-3. **Q3. GPU time for AARNN.** Can sm00/sm01 (RTX 3060) or n1sdp give AARNN
+2. **Q3. GPU time for AARNN.** Can sm00/sm01 (RTX 3060) or n1sdp give AARNN
    any GPU time without displacing Gail's model layers? If not, GPU work stays
    parked. What is n1sdp's GPU model?
-4. **Q4. f64 on SpiNNaker2.** Keep software f64 on the M4F (exact, about
+3. **Q4. f64 on SpiNNaker2.** Keep software f64 on the M4F (exact, about
    10–30 neurons per PE)? Or allow hardware f32 and the exp accelerator
    (about 5–10× denser, a precision change)? The default is f64.
-5. **Q5. Real time on SpiNNaker2.** Is slower-than-real-time operation
+4. **Q5. Real time on SpiNNaker2.** Is slower-than-real-time operation
    acceptable there? It trades speed for neurons per PE until DTCM binds.
-6. **Q6. P0 benchmark hosts.** Which qc host and which sm host may run the
+5. **Q6. P0 benchmark hosts.** Which qc host and which sm host may run the
    short P0 benchmarks, and when?
-7. **Q7. Ordering.** Should P1 wait for M2 compact state, as recommended?
-8. **Q8. Optional board purchase.** Is a small Cortex-M4F development board
+6. **Q7. Ordering.** Should P1 wait for M2 compact state, as recommended?
+7. **Q8. Optional board purchase.** Is a small Cortex-M4F development board
    approved for real cycle counts in P2a? Without it, QEMU instruction counts
    are used.
-9. **Q9. Host loader.** If the SpiNNaker2 track proceeds, is a Python bridge
+8. **Q9. Host loader.** If the SpiNNaker2 track proceeds, is a Python bridge
    (py-spinnaker2 or SpiNNMan2) acceptable on the host side of a board
    "worker"? Or must the host side be Rust, using the vendor's C++ UDP
    library through FFI once it is located?
-10. **Q10. Close the Kokkos evaluation.** Confirm that Kokkos is closed as
-    "not adopted", with the reopening conditions of section 5.4.
 
 ## 15. Sources
 
