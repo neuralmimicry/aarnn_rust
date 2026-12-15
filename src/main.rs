@@ -2109,7 +2109,6 @@ fn handle_cluster_control(args: &Cli) -> anyhow::Result<()> {
             update: Some(network_update_request::Update::Control(ControlUpdate {
                 action: action as i32,
             })),
-            reset_state: false,
         };
         let mut request = Request::new(req);
         if let Some(token) = bearer_token.as_deref() {
@@ -6713,8 +6712,6 @@ mod worker_command_queue_tests {
             learning_rule: "aarnn".to_owned(),
             payload_bytes: 0,
             load_fingerprint: 0,
-            config_update_fingerprint: 0,
-            config_update_payload_hash: 0,
         }
     }
 
