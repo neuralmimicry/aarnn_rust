@@ -253,10 +253,17 @@ fn initial_global_manager() -> Option<Arc<OpenCLManager>> {
         crate::gpu_lease::Initial::Unarbitrated => {
             build_global_manager(requested_device_index().unwrap_or(0))
         }
-        crate::gpu_lease::Initial::Leased { index, uuid } => {
+        crate::gpu_lease::Initial::Leased {
+            index,
+            uuid,
+            since_unix_ms,
+        } => {
             let manager = build_global_manager(requested_device_index().unwrap_or(index as usize));
             match manager.as_ref().filter(|manager| is_gpu_manager(manager)) {
-                Some(on_gpu) => crate::gpu_lease::start(Some((index, uuid, on_gpu)), build_leased),
+                Some(on_gpu) => crate::gpu_lease::start(
+                    Some((index, uuid, since_unix_ms, on_gpu)),
+                    build_leased,
+                ),
                 // The GPU failed: the lease is for nothing, and trying again
                 // later would fail the same way.
                 None => crate::gpu_lease::give_back_now(),
@@ -267,6 +274,7 @@ fn initial_global_manager() -> Option<Arc<OpenCLManager>> {
             crate::gpu_lease::start(None, build_leased);
             None
         }
+        crate::gpu_lease::Initial::CpuOnly => None,
     }
 }
 
@@ -2738,7 +2746,7 @@ impl OpenCLManager {
             )
             .or_else(|error| {
                 nm_log!(
-                    "[info] OpenCL refused -cl-fp32-correctly-rounded-divide-sqrt ({error}); building without it."
+                    "[info] OpenCL build with -cl-fp32-correctly-rounded-divide-sqrt failed ({error}); retrying without the option (a source error fails again)."
                 );
                 Program::create_and_build_from_source(&context, program_source, "")
             })

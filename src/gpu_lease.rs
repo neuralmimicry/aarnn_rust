@@ -88,9 +88,23 @@ pub(crate) enum Initial {
     /// No NVIDIA GPU, or arbitration off: select devices as before.
     Unarbitrated,
     /// nm-gpu leased this GPU; build the manager on it.
-    Leased { index: u32, uuid: String },
+    Leased {
+        index: u32,
+        uuid: String,
+        since_unix_ms: u64,
+    },
     /// The GPU is not spare for us: stay on the CPU for now.
     NotSpare,
+    /// More than one NVIDIA GPU: nm-gpu's index cannot yet be matched with
+    /// the CUDA/OpenCL device order, so the GPU is not used at all.
+    CpuOnly,
+}
+
+/// `true` when the accelerator is arbitrated by nm-gpu on this host (an
+/// NVIDIA GPU is present and `NM_GPU_LEASE` is not off). Cheap: reads
+/// `/proc/driver/nvidia` only.
+pub(crate) fn arbitrated() -> bool {
+    !lease_disabled() && !nm_gpu::detect::proc_gpus(&nm_gpu::Host::from_env()).is_empty()
 }
 
 /// Decide how to start. Takes the lease when the GPU is spare.
@@ -99,23 +113,42 @@ pub(crate) fn initial() -> Initial {
         return Initial::Unarbitrated;
     }
     let arbiter = Arbiter::from_env();
-    if nm_gpu::detect::proc_gpus(&arbiter.host).is_empty() {
+    let gpus = nm_gpu::detect::proc_gpus(&arbiter.host).len();
+    if gpus == 0 {
         return Initial::Unarbitrated;
+    }
+    if gpus > 1 {
+        nm_log!(
+            "[compute.lease] nvidia_gpus={gpus} action=cpu_reference reason=\"device order cannot be matched with nm-gpu's index yet\""
+        );
+        return Initial::CpuOnly;
     }
     let settings = Settings::from_env();
     match take(&arbiter, settings) {
-        Some((index, uuid)) => Initial::Leased { index, uuid },
+        Some((index, uuid, since_unix_ms)) => Initial::Leased {
+            index,
+            uuid,
+            since_unix_ms,
+        },
         None => Initial::NotSpare,
     }
 }
 
-/// Lease a spare GPU for this process: `(index, uuid)`, or `None` when
-/// nothing is spare. Without a writable lease directory the decision is
-/// still made (Gail keeps priority) but not recorded.
-fn take(arbiter: &Arbiter, settings: Settings) -> Option<(u32, String)> {
+/// Lease a spare GPU for this process: `(index, uuid, since)` where `since`
+/// is the time just before the lease (release requests made from then on
+/// apply to us, even while the manager is still being built), or `None`
+/// when nothing is spare. Without a usable lease directory the decision is
+/// still made (Gail keeps priority) but not recorded; a busy arbiter lock
+/// counts as not spare.
+fn take(arbiter: &Arbiter, settings: Settings) -> Option<(u32, String, u64)> {
     let pid = std::process::id();
+    let since = unix_ms();
     let decision = match arbiter.lease(PURPOSE, settings.need_mib, pid, None, Notify::File) {
         Ok(decision) => decision,
+        Err(error) if error.kind() == std::io::ErrorKind::TimedOut => {
+            nm_log!("[compute.lease] acquired=0 reason={error:?} action=cpu_reference");
+            return None;
+        }
         Err(error) => {
             nm_log!(
                 "[compute.lease] lease_dir_unusable=1 detail={error:?} action=decide_without_lease"
@@ -137,7 +170,7 @@ fn take(arbiter: &Arbiter, settings: Settings) -> Option<(u32, String)> {
                 chosen.spare_mib,
                 settings.need_mib
             );
-            Some((chosen.device, chosen.uuid))
+            Some((chosen.device, chosen.uuid, since))
         }
         None => {
             nm_log!(
@@ -184,15 +217,15 @@ fn release_reason(arbiter: &Arbiter, held: &Held, settings: Settings) -> Option<
 /// when the GPU was not spare at start-up). Only called when [`initial`]
 /// arbitrated.
 pub(crate) fn start(
-    leased: Option<(u32, String, &Arc<OpenCLManager>)>,
+    leased: Option<(u32, String, u64, &Arc<OpenCLManager>)>,
     build: fn(u32) -> Option<Arc<OpenCLManager>>,
 ) {
     let settings = Settings::from_env();
     let arbiter = Arbiter::from_env();
-    let held = leased.map(|(index, uuid, manager)| Held {
+    let held = leased.map(|(index, uuid, since_unix_ms, manager)| Held {
         index,
         uuid,
-        since_unix_ms: unix_ms(),
+        since_unix_ms,
         manager: Arc::downgrade(manager),
     });
     let spawned = std::thread::Builder::new()
@@ -211,27 +244,38 @@ fn run(
 ) {
     let mut on_cpu_since = Instant::now();
     let mut spare_streak = 0u32;
-    // A manager given back but still held by some runner: unlease after it
-    // is dropped.
-    let mut draining: Option<Weak<OpenCLManager>> = None;
+    // A manager given back but still held by a runner that has not stepped
+    // since (a paused runner keeps its device buffers until its next step).
+    // The lease goes at once: the VRAM it still holds shows as used to
+    // nm-gpu. Re-acquiring waits until it is dropped, so two managers never
+    // coexist.
+    let mut draining: Option<(Weak<OpenCLManager>, Instant)> = None;
+    let mut drain_warned = Instant::now();
     loop {
         std::thread::sleep(settings.poll);
-        if draining
-            .as_ref()
-            .is_some_and(|manager| manager.strong_count() == 0)
-        {
-            draining = None;
-            give_back(&arbiter);
-            nm_log!("[compute.lease] released=1 last_user_dropped=1");
+        if let Some((manager, since)) = draining.as_ref() {
+            let users = manager.strong_count();
+            if users == 0 {
+                draining = None;
+                nm_log!("[compute.lease] drained=1 last_user_dropped=1");
+            } else if drain_warned.elapsed() >= Duration::from_secs(60) {
+                drain_warned = Instant::now();
+                nm_log!(
+                    "[compute.lease] draining=1 users={users} for_secs={} (runners drop the device at their next step)",
+                    since.elapsed().as_secs()
+                );
+            }
         }
         if let Some(current) = held.as_ref() {
             if let Some(reason) = release_reason(&arbiter, current, settings) {
                 replace_global_cl_manager(None);
+                give_back(&arbiter);
                 nm_log!(
-                    "[compute.lease] yielding=1 reason={reason:?} generation={} action=cpu_reference",
+                    "[compute.lease] yielding=1 released=1 reason={reason:?} generation={} action=cpu_reference",
                     global_cl_generation()
                 );
-                draining = held.take().map(|held| held.manager);
+                draining = held.take().map(|held| (held.manager, Instant::now()));
+                drain_warned = Instant::now();
                 on_cpu_since = Instant::now();
                 spare_streak = 0;
             }
@@ -253,7 +297,7 @@ fn run(
             continue;
         }
         spare_streak = 0;
-        let Some((index, uuid)) = take(&arbiter, settings) else {
+        let Some((index, uuid, since_unix_ms)) = take(&arbiter, settings) else {
             continue;
         };
         match build(index) {
@@ -261,7 +305,7 @@ fn run(
                 held = Some(Held {
                     index,
                     uuid,
-                    since_unix_ms: unix_ms(),
+                    since_unix_ms,
                     manager: Arc::downgrade(&manager),
                 });
                 replace_global_cl_manager(Some(manager));

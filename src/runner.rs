@@ -3152,6 +3152,19 @@ impl Runner {
         self.cl = crate::cl_compute::core_pipeline(manager.clone());
         self.cl_any = manager;
         self.clear_cl_buffers();
+        self.cl_stp_ok = self.device_stp_allowed();
+    }
+
+    /// Device STP needs the `NM_OPENCL_STP` opt-in when STP is enabled and a
+    /// device serves the core pipeline.
+    #[cfg(feature = "opencl")]
+    fn device_stp_allowed(&self) -> bool {
+        if !(self.net.aarnn_bio.stp_enabled && self.cl.is_some()) {
+            return true;
+        }
+        std::env::var("NM_OPENCL_STP")
+            .ok()
+            .is_some_and(|v| matches!(v.as_str(), "1" | "true" | "yes" | "on"))
     }
 
     /// At a step boundary (host state authoritative), take the current
@@ -9374,16 +9387,7 @@ impl Runner {
         #[cfg(feature = "opencl")]
         {
             self.clear_cl_buffers();
-            self.cl_stp_ok = true;
-            if self.net.aarnn_bio.stp_enabled && self.cl.is_some() {
-                let allow = std::env::var("NM_OPENCL_STP")
-                    .ok()
-                    .map(|v| matches!(v.as_str(), "1" | "true" | "yes" | "on"))
-                    .unwrap_or(false);
-                if !allow {
-                    self.cl_stp_ok = false;
-                }
-            }
+            self.cl_stp_ok = self.device_stp_allowed();
         }
         #[cfg(all(feature = "morpho", feature = "growth3d"))]
         {

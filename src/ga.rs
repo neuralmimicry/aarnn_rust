@@ -2100,6 +2100,13 @@ fn ga_thread_opencl_manager() -> Option<Arc<OpenCLManager>> {
         return None;
     }
 
+    // Where nm-gpu arbitrates the GPU (an NVIDIA GPU is present), GA
+    // evaluations share the leased, releasable global manager instead of
+    // opening their own contexts behind nm-gpu's back.
+    if crate::gpu_lease::arbitrated() {
+        return crate::cl_compute::get_global_cl_manager();
+    }
+
     GA_OPENCL_MANAGER.with(|cell| {
         let mut mgr = cell.borrow_mut();
         if mgr.is_none() {
