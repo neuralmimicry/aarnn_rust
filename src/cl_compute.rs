@@ -626,6 +626,11 @@ pub struct CLBuffers {
     pub threshold_offset: Buffer<f64>,
     pub i_total: Buffer<f64>,
     pub spk: Buffer<i8>,
+    /// The population's spikes at the start of the step, the presynaptic
+    /// input of the dense sums that read it: the reference sums step-start
+    /// spikes, while `spk` holds this step's spikes once the population has
+    /// stepped (and stale ones if it stepped on the CPU).
+    pub pre_spk: Buffer<i8>,
     pub x_trace: Buffer<f64>,
     pub size: usize,
 }
@@ -652,6 +657,8 @@ impl CLBuffers {
         let i_total =
             unsafe { Buffer::create(context, CL_MEM_READ_WRITE, f64_size, ptr::null_mut())? };
         let spk = unsafe { Buffer::create(context, CL_MEM_READ_WRITE, i8_size, ptr::null_mut())? };
+        let pre_spk =
+            unsafe { Buffer::create(context, CL_MEM_READ_ONLY, i8_size, ptr::null_mut())? };
         let x_trace =
             unsafe { Buffer::create(context, CL_MEM_READ_WRITE, f64_size, ptr::null_mut())? };
 
@@ -662,9 +669,27 @@ impl CLBuffers {
             threshold_offset,
             i_total,
             spk,
+            pre_spk,
             x_trace,
             size,
         })
+    }
+
+    /// Uploads the step-start spikes (`active`: the cells that had fired
+    /// when the step began, in the first `n` cells) into `pre_spk`.
+    pub fn write_step_start_spikes(
+        &mut self,
+        queue: &CommandQueue,
+        active: &[usize],
+        n: usize,
+    ) -> ClResult<()> {
+        let mut spikes = vec![0i8; n];
+        for &i in active {
+            if let Some(spike) = spikes.get_mut(i) {
+                *spike = 1;
+            }
+        }
+        unsafe { queue.enqueue_write_buffer(&mut self.pre_spk, CL_TRUE, 0, &spikes, &[]) }
     }
 }
 

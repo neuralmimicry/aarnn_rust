@@ -16632,11 +16632,12 @@ impl Runner {
                                 .and_then(|o| o.as_ref())
                                 .map(|b| b as *const Buffer<f64>);
                             // Access buffers via raw pointers to bypass borrow checker while ensuring sequential access
-                            let buf_prev_ptr = if let Some(Some(b)) = self.cl_buffers_h.get(l - 1) {
-                                Some(b as *const CLBuffers)
-                            } else {
-                                None
-                            };
+                            let buf_prev_ptr =
+                                if let Some(Some(b)) = self.cl_buffers_h.get_mut(l - 1) {
+                                    Some(b as *mut CLBuffers)
+                                } else {
+                                    None
+                                };
                             let buf_cur_ptr = if let Some(Some(b)) = self.cl_buffers_h.get_mut(l) {
                                 Some(b as *mut CLBuffers)
                             } else {
@@ -16646,7 +16647,7 @@ impl Runner {
                             if let (Some(cl_fwd_ptr), Some(buf_prev_p), Some(buf_cur_p)) =
                                 (cl_fwd_ptr, buf_prev_ptr, buf_cur_ptr)
                             {
-                                let buf_prev = unsafe { &*buf_prev_p };
+                                let buf_prev = unsafe { &mut *buf_prev_p };
                                 let buf_cur = unsafe { &mut *buf_cur_p };
                                 let cl_fwd = unsafe { &*cl_fwd_ptr };
 
@@ -16706,11 +16707,21 @@ impl Runner {
                                             } else {
                                                 gpu_success = false;
                                             }
+                                        } else if let Err(e) = buf_prev.write_step_start_spikes(
+                                            &cl.queue,
+                                            &active_h_indices[l - 1],
+                                            num_previous_hidden_neurons,
+                                        ) {
+                                            nm_log!(
+                                                "[warn] OpenCL dense HH fwd spike write failed: {:?}",
+                                                e
+                                            );
+                                            gpu_success = false;
                                         } else {
                                             let kernel_acc = cl.kernel_syn_acc.lock().unwrap();
                                             let launch = ExecuteKernel::new(&kernel_acc)
                                                 .set_arg(&buf_cur.i_total)
-                                                .set_arg(&buf_prev.spk)
+                                                .set_arg(&buf_prev.pre_spk)
                                                 .set_arg(cl_fwd)
                                                 .set_arg(&(num_previous_hidden_neurons as i32))
                                                 .set_arg(&(num_current_hidden_neurons as i32))
@@ -16794,15 +16805,15 @@ impl Runner {
                                         .and_then(|o| o.as_ref())
                                         .map(|b| b as *const Buffer<f64>);
                                     let buf_next_ptr =
-                                        if let Some(Some(b)) = self.cl_buffers_h.get(l + 1) {
-                                            Some(b as *const CLBuffers)
+                                        if let Some(Some(b)) = self.cl_buffers_h.get_mut(l + 1) {
+                                            Some(b as *mut CLBuffers)
                                         } else {
                                             None
                                         };
                                     if let (Some(cl_bwd_ptr), Some(buf_next_p)) =
                                         (cl_bwd_ptr, buf_next_ptr)
                                     {
-                                        let buf_next = unsafe { &*buf_next_p };
+                                        let buf_next = unsafe { &mut *buf_next_p };
                                         let num_next_hidden_neurons = self.layer_size(l + 1);
                                         let cl_bwd = unsafe { &*cl_bwd_ptr };
                                         unsafe {
@@ -16869,12 +16880,24 @@ impl Runner {
                                                     } else {
                                                         gpu_success = false;
                                                     }
+                                                } else if let Err(e) = buf_next
+                                                    .write_step_start_spikes(
+                                                        &cl.queue,
+                                                        &active_h_indices[l + 1],
+                                                        num_next_hidden_neurons,
+                                                    )
+                                                {
+                                                    nm_log!(
+                                                        "[warn] OpenCL dense HH bwd spike write failed: {:?}",
+                                                        e
+                                                    );
+                                                    gpu_success = false;
                                                 } else {
                                                     let kernel_acc =
                                                         cl.kernel_syn_acc.lock().unwrap();
                                                     let launch = ExecuteKernel::new(&kernel_acc)
                                                         .set_arg(&buf_cur.i_total)
-                                                        .set_arg(&buf_next.spk)
+                                                        .set_arg(&buf_next.pre_spk)
                                                         .set_arg(cl_bwd)
                                                         .set_arg(&(num_next_hidden_neurons as i32))
                                                         .set_arg(
@@ -18976,8 +18999,8 @@ impl Runner {
                             None
                         };
                         let buf_last_ptr =
-                            if let Some(Some(b)) = self.cl_buffers_h.get(out_conn_layer) {
-                                Some(b as *const CLBuffers)
+                            if let Some(Some(b)) = self.cl_buffers_h.get_mut(out_conn_layer) {
+                                Some(b as *mut CLBuffers)
                             } else {
                                 None
                             };
@@ -19010,7 +19033,7 @@ impl Runner {
                         if let (Some(cl_out), Some(buf_last_p), Some(buf_o_p)) =
                             (cl_out_opt, buf_last_ptr, buf_o_ptr)
                         {
-                            let buf_last = unsafe { &*buf_last_p };
+                            let buf_last = unsafe { &mut *buf_last_p };
                             let buf_o = unsafe { &mut *buf_o_p };
 
                             gpu_success = true;
@@ -19058,11 +19081,21 @@ impl Runner {
                                         } else {
                                             gpu_success = false;
                                         }
+                                    } else if let Err(e) = buf_last.write_step_start_spikes(
+                                        &cl.queue,
+                                        &active_h_indices[out_conn_layer],
+                                        num_last_layer_neurons,
+                                    ) {
+                                        nm_log!(
+                                            "[warn] OpenCL dense output spike write failed: {:?}",
+                                            e
+                                        );
+                                        gpu_success = false;
                                     } else {
                                         let kernel_acc = cl.kernel_syn_acc.lock().unwrap();
                                         let launch = ExecuteKernel::new(&kernel_acc)
                                             .set_arg(&buf_o.i_total)
-                                            .set_arg(&buf_last.spk)
+                                            .set_arg(&buf_last.pre_spk)
                                             .set_arg(cl_out)
                                             .set_arg(&(num_last_layer_neurons as i32))
                                             .set_arg(&(num_output_neurons as i32))
@@ -29772,15 +29805,19 @@ mod tests {
                 ..base
             },
         ];
-        // NM_BIT_EXACT_CASES=<substring>: run only the cases whose label
-        // contains it (hardware debugging).
+        // NM_BIT_EXACT_CASES=<a>|<b>|...: run only the cases whose label
+        // contains one of them (hardware runs in parts).
         let only = std::env::var("NM_BIT_EXACT_CASES").ok();
         const STEPS: usize = 300;
         for case in cases {
             let label = case.label;
-            if only.as_deref().is_some_and(|only| !label.contains(only)) {
+            if only
+                .as_deref()
+                .is_some_and(|only| !only.split('|').any(|part| label.contains(part)))
+            {
                 continue;
             }
+            let setup = std::time::Instant::now();
             // Without growth3d every cell shares the network's biology.
             if (!case.homogeneous || case.growth) && !cfg!(feature = "growth3d") {
                 continue;
@@ -29867,6 +29904,13 @@ mod tests {
                 device.neuromod_ach = 2.5;
                 cpu.neuromod_ach = 2.5;
             }
+            // Morphology evolves on the stepping thread: in the background
+            // (the UI build's default) its results land at a step that
+            // depends on timing, so the two runners would diverge.
+            #[cfg(all(feature = "morpho", feature = "growth3d"))]
+            for runner in [&mut device, &mut cpu] {
+                runner.set_morpho_async(false);
+            }
             if matches!(case.model, NeuronModel::Aarnn) {
                 assert_eq!(
                     device.aarnn_gpu_transition_supported(),
@@ -29878,7 +29922,7 @@ mod tests {
             }
             let sensory = device.net.num_sensory_neurons;
             let begun = std::time::Instant::now();
-            eprintln!("bitwise case: {label}");
+            eprintln!("bitwise case: {label} (set up in {:?})", setup.elapsed());
             for step in 0..STEPS {
                 if step % 100 == 0 {
                     eprintln!(
@@ -31242,6 +31286,10 @@ mod tests {
         cpu.import_network_json(&snapshot)
             .expect("reference runner should import the GPU snapshot");
         cpu.set_cl(None);
+        // Morphology evolves on the stepping thread in both (see the
+        // bitwise test).
+        gpu.set_morpho_async(false);
+        cpu.set_morpho_async(false);
         cpu.net.aarnn_bio = gpu.net.aarnn_bio.clone();
         for layer in &mut cpu.bio_h {
             for bio in layer {
