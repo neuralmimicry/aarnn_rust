@@ -195,6 +195,7 @@ impl Host {
             .map(|name| name.trim_end_matches('\n').to_string())
     }
 
+    /// The argument vector of `pid`, or `None` when it cannot be read.
     /// llama.cpp's `LLAMA_ARG_*` settings that decide whether a server
     /// fits itself to free VRAM, read from the process environment as the
     /// equivalent arguments. Empty when the environment is unreadable
@@ -240,7 +241,6 @@ impl Host {
         uid == 0 || self.pid_owner(pid) == Some(uid)
     }
 
-    /// The argument vector of `pid`, or `None` when it cannot be read.
     pub fn cmdline(&self, pid: u32) -> Option<Vec<String>> {
         let bytes = std::fs::read(self.proc_root.join(pid.to_string()).join("cmdline")).ok()?;
         if bytes.is_empty() {

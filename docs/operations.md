@@ -235,7 +235,8 @@ not set Gail's floor (`gail_floor_mib`, an explicit `0` where Gail does not
 run): the `[compute.lease]` line then gives the reason `gail_floor_mib not
 configured`. A floor of `0` on a GPU where Gail runs keeps AARNN on the CPU
 too (`gail_floor_mib is 0 but Gail runs on this GPU`). An `NM_GPU_*` hook
-inherited by the AARNN process is named once on its stderr. `NM_GPU_LEASE=0` turns this off (plain device selection).
+inherited by the AARNN process is named once on its stderr. `NM_GPU_LEASE=0`
+turns this off (plain device selection).
 
 Every device runs a bit-exact gate at start-up: a kernel is used only when its
 results equal the CPU's bit for bit (NaN and the sign of zero aside). The
