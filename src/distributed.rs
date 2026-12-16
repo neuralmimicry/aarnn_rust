@@ -155,6 +155,9 @@ const SPIKE_BURST_CONNECT_TIMEOUT: Duration = Duration::from_millis(80);
 /// Bound on opening a persistent spike stream. Only the start is bounded;
 /// the stream itself stays open for as long as both peers keep it.
 const SPIKE_STREAM_START_TIMEOUT: Duration = Duration::from_secs(3);
+/// A layer-planner pass at least this long is logged: it runs under the
+/// cluster lock.
+const SLOW_LAYER_PLAN: Duration = Duration::from_millis(100);
 /// EWMA smoothing for per-peer transport latency tracking.
 const SPIKE_LATENCY_EWMA_ALPHA: f64 = 0.2;
 /// Consecutive failures before preferring the alternate transport method.
@@ -726,6 +729,15 @@ impl PendingCommand {
 
     pub fn payload_file(&self) -> Option<&BackupPayloadFile> {
         self.payload_file.as_deref()
+    }
+
+    /// The memory this command's import will take on its worker, if it is a
+    /// load that imports a payload (a placement-only load changes the layers
+    /// of a copy the worker already runs).
+    fn queued_load_bytes(&self) -> Option<u64> {
+        (self.command.r#type == proto::network_command::CommandType::LoadNetwork as i32
+            && self.placement_base.is_none())
+        .then(|| load_command_bytes(&self.command))
     }
 
     pub fn load_fingerprint(&self) -> Option<u64> {
@@ -7138,13 +7150,17 @@ fn large_import_holds_primary(
             .is_some_and(|at| now.saturating_duration_since(at) < cap)
 }
 
-fn network_load_need(snapshots: &NetworkSnapshots, network_id: &str, config_json: &str) -> u64 {
-    match snapshots.held(network_id) {
-        Some(held) => {
-            crate::node_loads::estimate_load_bytes(held.len() as u64, held.load_memory_bytes())
-        }
-        None => crate::node_loads::estimate_load_bytes(config_json.len() as u64, 0),
-    }
+/// The memory a `LoadNetwork` command's import will take on its worker, as
+/// the worker's load budget charges it: the declared peak, else a multiple of
+/// the payload. Every node of a network gets the whole payload, whatever its
+/// share of the layers.
+fn load_command_bytes(command: &NetworkCommand) -> u64 {
+    let payload_bytes = if command.payload_bytes > 0 {
+        command.payload_bytes
+    } else {
+        command.config_json.len() as u64
+    };
+    crate::node_loads::estimate_load_bytes(payload_bytes, command.load_memory_bytes)
 }
 
 fn primary_node_for_distribution(distribution: &HashMap<String, LayerRange>) -> Option<String> {
@@ -12126,6 +12142,7 @@ fn silence_excuse(
     cause: Option<crate::node_liveness::StallCause>,
     loads_running: u32,
     load_bytes_running: u64,
+    hosts_protected: Option<&str>,
     discount: crate::node_liveness::EvictionDiscount,
 ) -> String {
     let mut parts = Vec::new();
@@ -12137,13 +12154,21 @@ fn silence_excuse(
         ));
     }
     if loads_running > 0 && !discount.load_grace.is_zero() {
-        parts.push(format!(
-            "its last heartbeat reported {} load(s) running ({} MB): {} s grace ({})",
-            loads_running,
-            load_bytes_running / (1024 * 1024),
-            discount.load_grace.as_secs(),
-            crate::node_liveness::LOAD_GRACE_ENV
-        ));
+        match hosts_protected {
+            Some(network_id) => parts.push(format!(
+                "its last heartbeat reported {} load(s) running ({} MB), but it hosts {}'s primary: no load grace",
+                loads_running,
+                load_bytes_running / (1024 * 1024),
+                network_id
+            )),
+            None => parts.push(format!(
+                "its last heartbeat reported {} load(s) running ({} MB): {} s grace ({})",
+                loads_running,
+                load_bytes_running / (1024 * 1024),
+                discount.load_grace.as_secs(),
+                crate::node_liveness::LOAD_GRACE_ENV
+            )),
+        }
     }
     if parts.is_empty() {
         "no known stall".to_owned()
@@ -12156,7 +12181,10 @@ fn silence_excuse(
 /// taking a load payload (`fetching`), and not excused by the stall
 /// discount: the orchestrator's own stalls during the silence (`stalls`)
 /// and the load grace after a heartbeat that reported loads running, both
-/// capped (`discount`, see [`crate::node_liveness`]). Every discount
+/// capped (`discount`, see [`crate::node_liveness`]). A node that hosts a
+/// protected network's primary (N5) gets no load grace: an import killed
+/// for memory is the likeliest way such a node dies, and the shared brain's
+/// failover must not wait on it. Every discount
 /// decision is logged: when a worker is first kept, at most every
 /// [`DISCOUNT_LOG_EVERY`] while it stays kept, and its eviction with what
 /// was excused.
@@ -12189,8 +12217,25 @@ fn judge_silent_nodes(
             .map_or((0, 0), |resources| {
                 (resources.loads_running, resources.load_bytes_running)
             });
-        let reason = silence_excuse(stalled, cause, loads_running, load_bytes_running, discount);
-        match discount.verdict(silence, evict_after, stalled, loads_running > 0) {
+        let hosts_protected = state.node_sharing.protected.iter().find(|network_id| {
+            state
+                .network_registry
+                .get(*network_id)
+                .is_some_and(|status| {
+                    primary_node_for_distribution(&status.distribution).as_deref()
+                        == Some(node_id.as_str())
+                })
+        });
+        let reason = silence_excuse(
+            stalled,
+            cause,
+            loads_running,
+            load_bytes_running,
+            hosts_protected.map(String::as_str),
+            discount,
+        );
+        let busy = loads_running > 0 && hosts_protected.is_none();
+        match discount.verdict(silence, evict_after, stalled, busy) {
             Verdict::Alive => {}
             Verdict::Kept {
                 discount: excused, ..
@@ -20140,16 +20185,29 @@ impl DistributedNode {
         // is, and the memory that loads sent to each node, and not yet
         // reported by it, will take there.
         let sharing = state.node_sharing.clone();
+        crate::node_sharing::log_policy_once(&sharing);
         let mut protected_homes = protected_network_homes(&state, &sharing, &network_affinity);
-        // Per node, per network: a network's own promise never counts
+        // Per node, per network: what the loads queued for the node will
+        // take there. A load command stays queued until a heartbeat proves it
+        // applied, so this covers loads waiting to be sent, waiting in the
+        // node's load budget and still importing: primaries, other shards and
+        // warm copies alike, however long they take. An import already under
+        // way is in the node's reported headroom in part as well, so its
+        // allocation counts twice until it ends, as in the node's own load
+        // budget: it errs toward waiting. A network's own loads never count
         // against its room.
         let mut promised_memory: HashMap<String, HashMap<String, u64>> = HashMap::new();
-        for (net_id, node_id) in &loading_primaries {
-            if let Some(status) = state.network_registry.get(net_id) {
-                promised_memory.entry(node_id.clone()).or_default().insert(
-                    net_id.clone(),
-                    network_load_need(&state.network_snapshots, net_id, &status.config_json),
-                );
+        for (node_id, queue) in &state.pending_commands {
+            for pending in queue {
+                if let Some(bytes) = pending.queued_load_bytes() {
+                    let promised = promised_memory
+                        .entry(node_id.clone())
+                        .or_default()
+                        .entry(pending.command().network_id.clone())
+                        .or_default();
+                    // A newer load of the same network replaces the older.
+                    *promised = (*promised).max(bytes);
+                }
             }
         }
         let mut sharing_verdicts = std::mem::take(&mut state.node_sharing_verdicts);
@@ -20639,16 +20697,16 @@ impl DistributedNode {
                 .cloned()
                 .collect();
             // N5: a large network is placed off the nodes that host a
-            // protected network's primary while another candidate has room
-            // for it. A node that runs it, or that it is assigned to, is
-            // never left out: nothing is moved for N5.
+            // protected network's primary while another candidate can take
+            // it, now or once its queued loads are done. A node that runs
+            // it, or that it is assigned to, is never left out: nothing is
+            // moved for N5.
             let large_load = large_network.then(|| {
                 crate::node_loads::estimate_load_bytes(
                     config_source.len() as u64,
                     config_source.load_memory_bytes(),
                 )
             });
-            let mut large_shares = 1u64;
             if let Some(need) = large_load {
                 let avoid = protected_homes
                     .values()
@@ -20658,37 +20716,34 @@ impl DistributedNode {
                     })
                     .cloned()
                     .collect::<BTreeSet<_>>();
-                if shard_across_nodes {
-                    let others = target_node_capacities
-                        .iter()
-                        .filter(|(node_id, _)| !avoid.contains(node_id))
-                        .count();
-                    large_shares = deployment.requested_shard_count(others).max(1) as u64;
-                }
-                let share = need / large_shares;
-                let has_room = |node_id: &str| {
+                // Every node of the network, shard or warm copy, imports the
+                // whole payload: room is judged for the whole load.
+                let room = |node_id: &str| {
                     // A node that runs the network, or holds its placement,
                     // has room for it: its own footprint is already in the
-                    // node's reported memory, or promised to it. Counted
+                    // node's reported memory, or queued for it. Counted
                     // against itself, a fly's own import flipped its node
                     // between room and no room as the import landed (the
                     // second two-node run, 16 Dec).
                     if existing_affinity_nodes.contains(node_id)
                         || net_status.distribution.contains_key(node_id)
                     {
-                        return true;
+                        return crate::node_sharing::Room::Now;
                     }
-                    let promised = promised_memory
+                    let queued = promised_memory
                         .get(node_id)
                         .into_iter()
                         .flatten()
                         .filter(|(other, _)| other.as_str() != net_id.as_str())
                         .fold(0u64, |sum, (_, bytes)| sum.saturating_add(*bytes));
-                    node_statuses_snapshot
-                        .get(node_id)
-                        .and_then(|node| node.resources.as_ref())
-                        .and_then(crate::node_sharing::usable_memory)
-                        .is_none_or(|usable| usable.saturating_sub(promised) >= share)
+                    crate::node_sharing::room_for(
+                        node_statuses_snapshot
+                            .get(node_id)
+                            .and_then(|node| node.resources.as_ref())
+                            .and_then(crate::node_sharing::usable_memory),
+                        queued,
+                        need,
+                    )
                 };
                 let hosting = |nodes: &[String]| {
                     protected_homes
@@ -20701,7 +20756,7 @@ impl DistributedNode {
                 let verdict = crate::node_sharing::prefer_off_protected(
                     &target_node_capacities,
                     &avoid,
-                    has_room,
+                    room,
                 );
                 // Logged when the verdict changes, not on every pass.
                 let log_due = verdict.signature().is_some_and(|signature| {
@@ -20714,19 +20769,26 @@ impl DistributedNode {
                     crate::node_sharing::Preference::Avoided {
                         candidates,
                         avoided,
+                        queued,
                     } => {
                         if log_due {
+                            let onto = candidates
+                                .iter()
+                                .map(|(node_id, _)| node_id.as_str())
+                                .collect::<Vec<_>>();
                             nm_log!(
-                                "[placement] Network {} ({} MB payload, about {} MB to load) is placed off {:?}, the node(s) of {}'s primary; {:?} have room for it ({})",
+                                "[placement] Network {} ({} MB payload, about {} MB to load) is placed off {:?}, the node(s) of {}'s primary; {:?} {} ({})",
                                 net_id,
                                 config_source.len() / (1024 * 1024),
-                                share / (1024 * 1024),
+                                need / (1024 * 1024),
                                 avoided,
                                 hosting(&avoided),
-                                candidates
-                                    .iter()
-                                    .map(|(node_id, _)| node_id.as_str())
-                                    .collect::<Vec<_>>(),
+                                onto,
+                                if queued {
+                                    "can take it once the loads queued there are done, and queue it"
+                                } else {
+                                    "have room for it"
+                                },
                                 crate::node_sharing::PROTECTED_ENV
                             );
                         }
@@ -20738,13 +20800,15 @@ impl DistributedNode {
                                 "[placement] Network {} ({} MB payload, about {} MB to load) may share {:?} with {}'s primary: {} ({})",
                                 net_id,
                                 config_source.len() / (1024 * 1024),
-                                share / (1024 * 1024),
+                                need / (1024 * 1024),
                                 protected,
                                 hosting(&protected),
                                 if others.is_empty() {
                                     "no other node can take it".to_owned()
                                 } else {
-                                    format!("{others:?} have no room for it")
+                                    format!(
+                                        "{others:?} are too small for it, even with nothing else loading"
+                                    )
                                 },
                                 crate::node_sharing::PROTECTED_ENV
                             );
@@ -21048,7 +21112,10 @@ impl DistributedNode {
                 );
                 let kept_sticky = sticky && node_assignments.is_some();
                 if node_assignments.is_none() {
-                    if let Some((assignments, telemetry)) = plan_active_layer_assignments(
+                    // The planner runs under the cluster lock: name a slow
+                    // pass so a long lock hold can be traced to it.
+                    let planned_at = std::time::Instant::now();
+                    let planned = plan_active_layer_assignments(
                         net_id,
                         planner_home,
                         total_layers,
@@ -21057,7 +21124,19 @@ impl DistributedNode {
                         &target_node_capacities,
                         &node_statuses_snapshot,
                         &transport_stats_snapshot,
-                    ) {
+                    );
+                    let planning = planned_at.elapsed();
+                    if planning >= SLOW_LAYER_PLAN {
+                        nm_log!(
+                            "[info] [placement] Planning {}'s layers took {} ms ({} neuron locations, {} layers, {} target nodes)",
+                            net_id,
+                            planning.as_millis(),
+                            config_source.placement_locations().len(),
+                            total_layers,
+                            target_node_capacities.len()
+                        );
+                    }
+                    if let Some((assignments, telemetry)) = planned {
                         node_assignments = Some(assignments);
                         hierarchical_plan_telemetry = Some(telemetry);
                     }
@@ -21246,7 +21325,7 @@ impl DistributedNode {
                         promised_memory
                             .entry(node_id.clone())
                             .or_default()
-                            .insert(net_id.clone(), need / large_shares);
+                            .insert(net_id.clone(), need);
                     }
                 }
             }
@@ -21494,13 +21573,7 @@ impl DistributedNode {
         {
             return None;
         }
-        let payload_bytes = if command.payload_bytes > 0 {
-            command.payload_bytes
-        } else {
-            command.config_json.len() as u64
-        };
-        let bytes =
-            crate::node_loads::estimate_load_bytes(payload_bytes, command.load_memory_bytes);
+        let bytes = load_command_bytes(command);
         if bytes <= crate::node_loads::SMALL_LOAD_BYTES {
             return None;
         }
@@ -21515,7 +21588,7 @@ impl DistributedNode {
         nm_log!(
             "[info] Loading network {} ({} MB payload, {} MB estimated peak) after waiting {:.1} s for the node's load budget ({} load(s) running, {} MB in use, {} waiting)",
             command.network_id,
-            payload_bytes >> 20,
+            command.payload_bytes.max(command.config_json.len() as u64) >> 20,
             bytes >> 20,
             permit.waited().as_secs_f64(),
             running,
@@ -28118,6 +28191,7 @@ mod tests {
             protected: BTreeSet::from(["brain".to_owned()]),
             large_bytes: 0,
             large_neurons: HeldNetworkPayload::prepare(large.to_owned()).configured_total_neurons(),
+            notes: Vec::new(),
         }
     }
 
@@ -28825,9 +28899,13 @@ mod tests {
     }
 
     /// A placed large network does not count its own pending load against
-    /// its node's room: on a node with room for one fly, the fly placed
-    /// there is still judged to fit on later passes (the verdict is not
-    /// logged again), and a second fly is not.
+    /// its node's room: on a node with room for one and a half flies, the fly
+    /// placed there is still judged to fit on later passes (the verdict is
+    /// not logged again). A second fly does not fit beside the first one's
+    /// queued load, but node-b could take it once that load is done, so it
+    /// waits in node-b's load budget rather than going beside the brain
+    /// (review of #155, item 3: run 3's banc_0). Only a fly no other node
+    /// could hold at all shares the brain's node.
     #[tokio::test]
     async fn a_placed_large_network_does_not_crowd_itself_out() {
         let brain = single_target_snapshot(6);
@@ -28861,11 +28939,102 @@ mod tests {
                 verdict
             );
         }
-        // A second fly finds no room left on node-b and shares node-a.
+        // A second fly: node-b queues it behind the first.
         register_held(&node, "fly-2", &fly).await;
         node.rebalance_networks().await;
-        assert_eq!(placed_on(&node, "fly-2").await, ["node-a"]);
-        assert!(node.state.read().await.node_sharing_verdicts["fly-2"].starts_with("share"));
+        assert_eq!(placed_on(&node, "fly-2").await, ["node-b"]);
+        assert!(node.state.read().await.node_sharing_verdicts["fly-2"].starts_with("off"));
+        // node-b's headroom shrinks to the warn band: a third fly could never
+        // fit there, and shares the brain's node.
+        set_worker_memory(&node, "node-b", 2 << 30, 0).await;
+        register_held(&node, "fly-3", &fly).await;
+        node.rebalance_networks().await;
+        assert_eq!(placed_on(&node, "fly-3").await, ["node-a"]);
+        assert!(node.state.read().await.node_sharing_verdicts["fly-3"].starts_with("share"));
+    }
+
+    /// Review of #155, item 1: every node of a sharded network imports the
+    /// whole payload (the worker's load budget charges the whole peak), so a
+    /// node with room for only part of the load is no candidate for a shard.
+    #[tokio::test]
+    async fn a_shard_node_needs_room_for_the_whole_load() {
+        let brain = single_target_snapshot(6);
+        let fly = {
+            let fly = sharded_snapshot(40);
+            let mut deployment = network_deployment_from_payload(&fly).expect("deployment");
+            deployment.desired_shards = 2;
+            payload_with_updated_deployment(&fly, &deployment).expect("two shards")
+        };
+        let held = HeldNetworkPayload::prepare(fly.clone());
+        let need =
+            crate::node_loads::estimate_load_bytes(held.len() as u64, held.load_memory_bytes());
+        // Headroom above the 2 GiB warn band for `tenths` tenths of a fly.
+        let room = |tenths: u64| (2u64 << 30) + need * tenths / 10 * 100 / 80 + (1 << 20);
+        let node = sharing_orchestrator(
+            vec![
+                sharing_worker("node-a", 8.0, None),
+                sharing_worker("node-b", 1.0, Some((16 << 30, room(15)))),
+                sharing_worker("node-c", 2.0, Some((16 << 30, room(6)))),
+            ],
+            &fly,
+        )
+        .await;
+        register_held(&node, "brain", &brain).await;
+        node.rebalance_networks().await;
+        assert_eq!(placed_on(&node, "brain").await, ["node-a"]);
+        register_held(&node, "fly", &fly).await;
+        node.rebalance_networks().await;
+        let state = node.state.read().await;
+        let distribution = &state.network_registry["fly"].distribution;
+        assert!(
+            distribution.contains_key("node-b") && !distribution.contains_key("node-c"),
+            "node-c has room for 0.6 of the fly: {distribution:?}"
+        );
+        assert!(!distribution.contains_key("node-a"), "{distribution:?}");
+    }
+
+    /// Review of #155, item 2: every load queued for a node counts against
+    /// its room until the node reports it applied, not only primaries
+    /// within the load grace: here a warm copy of the brain (2.6 GB in
+    /// production) queued for node-b.
+    #[tokio::test]
+    async fn every_queued_load_counts_against_a_nodes_room() {
+        let brain = single_target_snapshot(6);
+        let fly = single_target_snapshot(40);
+        let held = HeldNetworkPayload::prepare(fly.clone());
+        let need =
+            crate::node_loads::estimate_load_bytes(held.len() as u64, held.load_memory_bytes());
+        let room = (2u64 << 30) + need * 3 / 2 * 100 / 80 + (1 << 20);
+        let node = sharing_orchestrator(
+            vec![
+                sharing_worker("node-a", 8.0, None),
+                sharing_worker("node-b", 2.0, Some((16 << 30, room))),
+                sharing_worker("node-c", 1.0, Some((16 << 30, room))),
+            ],
+            &fly,
+        )
+        .await;
+        register_held(&node, "brain", &brain).await;
+        node.rebalance_networks().await;
+        assert_eq!(placed_on(&node, "brain").await, ["node-a"]);
+        node.state
+            .write()
+            .await
+            .pending_commands
+            .entry("node-b".to_owned())
+            .or_default()
+            .push(PendingCommand::from(NetworkCommand {
+                r#type: proto::network_command::CommandType::LoadNetwork as i32,
+                network_id: "brain".to_owned(),
+                payload_bytes: held.len() as u64,
+                load_memory_bytes: need,
+                ..Default::default()
+            }));
+        register_held(&node, "fly", &fly).await;
+        node.rebalance_networks().await;
+        // node-b scores better, but only node-c has room for the fly now.
+        assert_eq!(placed_on(&node, "fly").await, ["node-c"]);
+        assert!(node.state.read().await.node_sharing_verdicts["fly"].starts_with("off"));
     }
 
     /// Review of #154, item 7: the nodes placement waits for are recomputed
@@ -30473,8 +30642,28 @@ mod tests {
             ("qc02", ago(window + grace / 2), 0),
             // Loading, silent past the grace: evicted (a dead loader).
             ("qc03", ago(window + grace + 1), 1),
+            // Loading, silent within the grace, but the shared brain's
+            // primary is here: no load grace, its failover must not wait.
+            ("qc04", ago(window + grace / 2), 1),
         ])
         .await;
+        {
+            let mut state = node.state.write().await;
+            state.node_sharing = crate::node_sharing::NodeSharing::default();
+            state.network_registry.insert(
+                "neuralmimicry-shared-snn".to_owned(),
+                NetworkStatus {
+                    distribution: HashMap::from([(
+                        "qc04".to_owned(),
+                        LayerRange {
+                            layers: vec![0, 1],
+                            ..Default::default()
+                        },
+                    )]),
+                    ..Default::default()
+                },
+            );
+        }
         heartbeat_from(&node, "qc00").await;
         if grace == 0 {
             assert_eq!(connected_workers(&node).await, ["qc00"]);
@@ -30486,6 +30675,10 @@ mod tests {
         assert!(episode.reason.contains("2 load(s) running"), "{episode:?}");
         assert!(state.recently_evicted.contains_key("qc02"));
         assert!(state.recently_evicted.contains_key("qc03"));
+        assert!(
+            state.recently_evicted.contains_key("qc04"),
+            "the brain's node"
+        );
     }
 
     #[test]

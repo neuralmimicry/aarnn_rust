@@ -15,22 +15,36 @@
 //!
 //! - **Protected networks** (`NM_PLACEMENT_PROTECTED_NETWORKS`, a comma
 //!   list; default [`DEFAULT_PROTECTED`]: the production shared brain and its
-//!   regrown successor). An empty value or `none` turns N5 off. A protected
-//!   network is placed as before and is never moved for N5.
+//!   regrown successor). `none` turns N5 off; an empty value (what a
+//!   template renders for an unset variable) means the default. A protected
+//!   network is placed as before and is never moved for N5. The policy is
+//!   logged once, at the orchestrator's first placement pass, with any value
+//!   it could not parse.
 //! - **Large networks**: a payload of at least `NM_PLACEMENT_LARGE_NETWORK_MB`
 //!   (default 64 MiB), or at least `NM_PLACEMENT_LARGE_NETWORK_NEURONS`
 //!   neurons (default 50,000). 0 turns that criterion off. The fly
 //!   connectomes are about 330 MB each; the NAO body network is 2 MB.
 //! - **The preference.** When placement chooses nodes for a large network,
 //!   it leaves out every node that hosts a protected network's primary, as
-//!   long as another candidate has the room. If none has, the network still
-//!   shares the node (one node, or no other node with room). Room is the
-//!   share of the node's memory headroom that its own load budget would give
-//!   loads ([`crate::node_loads::usable_share_of_headroom`]), less what loads
-//!   already sent to it and not yet reported will take. A node that reports
-//!   no memory limit (older workers) counts as having room, and so does a
-//!   node that runs the network or holds its placement (its own footprint
-//!   is already in that node's memory, or promised to it).
+//!   long as another candidate can take it ([`Room`]):
+//!   - first the candidates with room now: the share of the node's memory
+//!     headroom that its own load budget gives loads
+//!     ([`crate::node_loads::usable_share_of_headroom`]) covers the network's
+//!     whole load, less every load queued for that node and not yet reported
+//!     applied;
+//!   - else the candidates whose headroom covers the load once their queued
+//!     loads are done: their load budget queues it behind them, which pauses
+//!     nothing that runs (loading must never block or pause the shared
+//!     brain, so waiting in another node's queue beats sharing its node);
+//!   - only when no other candidate could hold it at all does it share the
+//!     protected node (one node, or every other node too small).
+//!
+//!   Every node of a network gets the whole payload and imports the whole
+//!   network, whatever its share of the layers, so room is always judged for
+//!   the whole load. A node that reports no memory limit (older workers)
+//!   counts as having room now, and so does a node that runs the network or
+//!   holds its placement (its own footprint is already in that node's
+//!   memory, or queued for it).
 //! - **Nothing moves for it.** The preference applies only to a choice
 //!   placement makes anyway: a new network (registration, startup), a
 //!   network whose owner was lost, or a replan. A node that runs the network
@@ -70,6 +84,9 @@ pub struct NodeSharing {
     pub large_bytes: u64,
     /// Neurons from which a network is large; 0: never by count.
     pub large_neurons: u64,
+    /// Values the environment gave that were not used as given, for the
+    /// policy's log line.
+    pub notes: Vec<String>,
 }
 
 impl Default for NodeSharing {
@@ -81,6 +98,7 @@ impl Default for NodeSharing {
                 .collect(),
             large_bytes: DEFAULT_LARGE_MB << 20,
             large_neurons: DEFAULT_LARGE_NEURONS,
+            notes: Vec::new(),
         }
     }
 }
@@ -96,23 +114,62 @@ impl NodeSharing {
 
     fn parse(protected: Option<&str>, large_mb: Option<&str>, large_neurons: Option<&str>) -> Self {
         let defaults = Self::default();
-        let protected = match protected.map(str::trim) {
-            None => defaults.protected,
-            Some(value) if value.eq_ignore_ascii_case("none") => BTreeSet::new(),
-            Some(value) => value
+        let mut notes = Vec::new();
+        let listed = |value: &str| {
+            value
                 .split(',')
                 .map(str::trim)
                 .filter(|id| !id.is_empty())
                 .map(str::to_owned)
-                .collect(),
+                .collect::<BTreeSet<_>>()
         };
-        let number = |value: Option<&str>| value.and_then(|value| value.trim().parse::<u64>().ok());
+        let protected = match protected.map(str::trim) {
+            None => defaults.protected,
+            Some(value) if value.eq_ignore_ascii_case("none") => BTreeSet::new(),
+            // An unset variable rendered by a template: the default, not "off".
+            Some(value) if listed(value).is_empty() => {
+                notes.push(format!("{PROTECTED_ENV} is empty: the default list"));
+                defaults.protected
+            }
+            Some(value) => listed(value),
+        };
+        let mut number = |name: &str, value: Option<&str>| {
+            let value = value.map(str::trim).filter(|value| !value.is_empty())?;
+            let parsed = value.parse::<u64>().ok();
+            if parsed.is_none() {
+                notes.push(format!("{name}={value:?} is not a number: the default"));
+            }
+            parsed
+        };
+        let large_bytes = number(LARGE_MB_ENV, large_mb)
+            .map_or(defaults.large_bytes, |mb| mb.saturating_mul(1 << 20));
+        let large_neurons =
+            number(LARGE_NEURONS_ENV, large_neurons).unwrap_or(defaults.large_neurons);
         Self {
             protected,
-            large_bytes: number(large_mb)
-                .map_or(defaults.large_bytes, |mb| mb.saturating_mul(1 << 20)),
-            large_neurons: number(large_neurons).unwrap_or(defaults.large_neurons),
+            large_bytes,
+            large_neurons,
+            notes,
         }
+    }
+
+    /// The policy in one line, for the orchestrator's log.
+    pub fn describe(&self) -> String {
+        let mut line = if self.protected.is_empty() {
+            format!("N5 node sharing is off ({PROTECTED_ENV}=none)")
+        } else {
+            format!(
+                "N5 node sharing: large networks (payload >= {} MB or >= {} neurons; 0 = criterion off) are kept off the primary's node of {:?} while another node can take them ({PROTECTED_ENV}, {LARGE_MB_ENV}, {LARGE_NEURONS_ENV})",
+                self.large_bytes >> 20,
+                self.large_neurons,
+                self.protected
+            )
+        };
+        if !self.notes.is_empty() {
+            line.push_str("; ");
+            line.push_str(&self.notes.join("; "));
+        }
+        line
     }
 
     pub fn is_protected(&self, network_id: &str) -> bool {
@@ -138,21 +195,38 @@ pub fn usable_memory(resources: &Resources) -> Option<u64> {
     })
 }
 
+/// Whether a node can take a large network's whole load.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Room {
+    /// Now: its usable headroom covers the load beside every load already
+    /// queued for it (or it reports no memory limit, or it holds the
+    /// network already).
+    Now,
+    /// Once its queued loads are done: its usable headroom covers the load,
+    /// not beside them. Its load budget queues it.
+    Queued,
+    /// Not even with nothing else loading.
+    Never,
+}
+
 /// The preference's answer for one placement of a large network.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Preference {
     /// No candidate hosts a protected primary (or it may stay there): the
     /// candidates are unchanged.
     Unchanged,
-    /// The nodes to place it on: the candidates with room that host no
-    /// protected primary. `avoided`: the protected nodes left out.
+    /// The nodes to place it on: the candidates that host no protected
+    /// primary and have room now, else those that will have it once their
+    /// queued loads are done (`queued`). `avoided`: the protected nodes left
+    /// out.
     Avoided {
         candidates: Vec<(String, f32)>,
         avoided: Vec<String>,
+        queued: bool,
     },
-    /// No other candidate has room (or there is none): it shares a
-    /// protected node, candidates unchanged. `others`: the candidates that
-    /// host no protected primary but have no room.
+    /// No other candidate could ever take it (or there is none): it shares
+    /// a protected node, candidates unchanged. `others`: the candidates that
+    /// host no protected primary, all too small for it.
     Shared {
         protected: Vec<String>,
         others: Vec<String>,
@@ -160,30 +234,21 @@ pub enum Preference {
 }
 
 impl Preference {
-    /// What the verdict decided, the same from pass to pass while the
-    /// decision is (node order and scores left out), so the caller logs a
-    /// verdict only when it changes; `None` for [`Preference::Unchanged`].
+    /// What the verdict decided: its kind and the protected nodes it is
+    /// about, the same from pass to pass while the decision is, so the
+    /// caller logs a verdict only when it changes; `None` for
+    /// [`Preference::Unchanged`]. Which other nodes have room is left out:
+    /// with three or more nodes it changes with every load.
     pub fn signature(&self) -> Option<String> {
-        let sorted = |nodes: &mut dyn Iterator<Item = &str>| {
-            let mut nodes = nodes.collect::<Vec<_>>();
+        let sorted = |nodes: &[String]| {
+            let mut nodes = nodes.iter().map(String::as_str).collect::<Vec<_>>();
             nodes.sort_unstable();
             nodes.join(",")
         };
         match self {
             Preference::Unchanged => None,
-            Preference::Avoided {
-                candidates,
-                avoided,
-            } => Some(format!(
-                "off [{}] onto [{}]",
-                sorted(&mut avoided.iter().map(String::as_str)),
-                sorted(&mut candidates.iter().map(|(node_id, _)| node_id.as_str()))
-            )),
-            Preference::Shared { protected, others } => Some(format!(
-                "share [{}], no room on [{}]",
-                sorted(&mut protected.iter().map(String::as_str)),
-                sorted(&mut others.iter().map(String::as_str))
-            )),
+            Preference::Avoided { avoided, .. } => Some(format!("off [{}]", sorted(avoided))),
+            Preference::Shared { protected, .. } => Some(format!("share [{}]", sorted(protected))),
         }
     }
 }
@@ -191,11 +256,11 @@ impl Preference {
 /// N5 for one placement: `candidates` are the nodes placement would choose
 /// from, `avoid` the nodes hosting a protected primary that this network
 /// may be moved off (the caller leaves out nodes that run it or are
-/// assigned to it), `has_room` whether a node can take its load.
+/// assigned to it), `room` whether a node can take its whole load.
 pub fn prefer_off_protected(
     candidates: &[(String, f32)],
     avoid: &BTreeSet<String>,
-    has_room: impl Fn(&str) -> bool,
+    room: impl Fn(&str) -> Room,
 ) -> Preference {
     let protected = candidates
         .iter()
@@ -205,21 +270,66 @@ pub fn prefer_off_protected(
     if protected.is_empty() {
         return Preference::Unchanged;
     }
-    let (roomy, cramped): (Vec<_>, Vec<_>) = candidates
+    let others = candidates
         .iter()
         .filter(|(node_id, _)| !avoid.contains(node_id))
-        .cloned()
-        .partition(|(node_id, _)| has_room(node_id));
-    if roomy.is_empty() {
-        return Preference::Shared {
-            protected,
-            others: cramped.into_iter().map(|(node_id, _)| node_id).collect(),
+        .map(|candidate| (candidate.clone(), room(&candidate.0)))
+        .collect::<Vec<_>>();
+    let with = |wanted: Room| {
+        others
+            .iter()
+            .filter(|(_, room)| *room == wanted)
+            .map(|(candidate, _)| candidate.clone())
+            .collect::<Vec<_>>()
+    };
+    let now = with(Room::Now);
+    if !now.is_empty() {
+        return Preference::Avoided {
+            candidates: now,
+            avoided: protected,
+            queued: false,
         };
     }
-    Preference::Avoided {
-        candidates: roomy,
-        avoided: protected,
+    let queued = with(Room::Queued);
+    if !queued.is_empty() {
+        return Preference::Avoided {
+            candidates: queued,
+            avoided: protected,
+            queued: true,
+        };
     }
+    Preference::Shared {
+        protected,
+        others: others
+            .into_iter()
+            .map(|((node_id, _), _)| node_id)
+            .collect(),
+    }
+}
+
+/// Whether a node with `usable` memory for loads (`None`: unknown, no limit
+/// reported) and `queued` bytes of loads queued for it can take a load of
+/// `need` bytes.
+pub fn room_for(usable: Option<u64>, queued: u64, need: u64) -> Room {
+    match usable {
+        None => Room::Now,
+        Some(usable) if usable.saturating_sub(queued) >= need => Room::Now,
+        Some(usable) if usable >= need => Room::Queued,
+        Some(_) => Room::Never,
+    }
+}
+
+/// Logs the policy once per process, at the orchestrator's first
+/// placement pass.
+pub fn log_policy_once(sharing: &NodeSharing) {
+    static LOGGED: std::sync::Once = std::sync::Once::new();
+    LOGGED.call_once(|| {
+        if sharing.notes.is_empty() {
+            crate::nm_log!("[placement] {}", sharing.describe());
+        } else {
+            crate::nm_err!("[warn] [placement] {}", sharing.describe());
+        }
+    });
 }
 
 #[cfg(test)]
@@ -264,13 +374,33 @@ mod tests {
                 .is_empty()
         );
         assert!(
-            NodeSharing::parse(Some(""), None, None)
-                .protected
+            NodeSharing::parse(Some("none"), None, None)
+                .notes
                 .is_empty()
         );
+        // An empty value is what a template renders for an unset variable:
+        // the default list, with a note, never "off".
+        for empty in ["", " ", " , "] {
+            let rendered = NodeSharing::parse(Some(empty), Some(""), None);
+            assert_eq!(
+                rendered.protected,
+                NodeSharing::default().protected,
+                "{empty:?}"
+            );
+            assert_eq!(rendered.large_bytes, DEFAULT_LARGE_MB << 20);
+            assert_eq!(rendered.notes.len(), 1, "{:?}", rendered.notes);
+        }
         let unparsed = NodeSharing::parse(None, Some("big"), Some("many"));
         assert_eq!(unparsed.large_bytes, DEFAULT_LARGE_MB << 20);
         assert_eq!(unparsed.large_neurons, DEFAULT_LARGE_NEURONS);
+        assert_eq!(unparsed.notes.len(), 2, "{:?}", unparsed.notes);
+        let line = unparsed.describe();
+        assert!(line.contains("\"big\" is not a number"), "{line}");
+        assert!(
+            NodeSharing::parse(Some("none"), None, None)
+                .describe()
+                .contains("off")
+        );
     }
 
     #[test]
@@ -278,20 +408,59 @@ mod tests {
         let all = candidates(&["node-a", "node-b", "node-c"]);
         let avoid = nodes(&["node-a"]);
         assert_eq!(
-            prefer_off_protected(&all, &avoid, |_| true),
+            prefer_off_protected(&all, &avoid, |_| Room::Now),
             Preference::Avoided {
-                candidates: candidates(&["node-a", "node-b", "node-c"])[1..].to_vec(),
+                candidates: all[1..].to_vec(),
                 avoided: vec!["node-a".to_owned()],
+                queued: false,
             }
         );
-        // Only the nodes with room are kept.
+        // The nodes with room now come first.
+        let room = |node: &str| {
+            if node == "node-b" {
+                Room::Queued
+            } else {
+                Room::Now
+            }
+        };
         assert_eq!(
-            prefer_off_protected(&all, &avoid, |node| node != "node-b"),
+            prefer_off_protected(&all, &avoid, room),
             Preference::Avoided {
                 candidates: vec![all[2].clone()],
                 avoided: vec!["node-a".to_owned()],
+                queued: false,
             }
         );
+        // A node busy with other loads that could take it once they are done
+        // is still preferred to the protected node: its load budget queues it.
+        let busy = |node: &str| {
+            if node == "node-b" {
+                Room::Queued
+            } else {
+                Room::Never
+            }
+        };
+        assert_eq!(
+            prefer_off_protected(&all, &avoid, busy),
+            Preference::Avoided {
+                candidates: vec![all[1].clone()],
+                avoided: vec!["node-a".to_owned()],
+                queued: true,
+            }
+        );
+    }
+
+    #[test]
+    fn room_is_judged_for_the_whole_load_now_or_after_the_queue() {
+        let gib = 1u64 << 30;
+        assert_eq!(
+            room_for(None, 9 * gib, 4 * gib),
+            Room::Now,
+            "no limit reported"
+        );
+        assert_eq!(room_for(Some(8 * gib), 4 * gib, 4 * gib), Room::Now);
+        assert_eq!(room_for(Some(8 * gib), 5 * gib, 4 * gib), Room::Queued);
+        assert_eq!(room_for(Some(3 * gib), 0, 4 * gib), Room::Never);
     }
 
     #[test]
@@ -299,16 +468,20 @@ mod tests {
         let avoid = nodes(&["node-a"]);
         // One node.
         assert_eq!(
-            prefer_off_protected(&candidates(&["node-a"]), &avoid, |_| true),
+            prefer_off_protected(&candidates(&["node-a"]), &avoid, |_| Room::Now),
             Preference::Shared {
                 protected: vec!["node-a".to_owned()],
                 others: Vec::new(),
             }
         );
-        // Another node, without room.
+        // Another node, too small for it even with nothing else loading.
         assert_eq!(
             prefer_off_protected(&candidates(&["node-a", "node-b"]), &avoid, |node| {
-                node == "node-a"
+                if node == "node-a" {
+                    Room::Now
+                } else {
+                    Room::Never
+                }
             }),
             Preference::Shared {
                 protected: vec!["node-a".to_owned()],
@@ -317,12 +490,12 @@ mod tests {
         );
         // No protected node among the candidates, or none to avoid.
         assert_eq!(
-            prefer_off_protected(&candidates(&["node-b"]), &avoid, |_| false),
+            prefer_off_protected(&candidates(&["node-b"]), &avoid, |_| Room::Never),
             Preference::Unchanged
         );
         assert_eq!(
             prefer_off_protected(&candidates(&["node-a", "node-b"]), &BTreeSet::new(), |_| {
-                true
+                Room::Now
             }),
             Preference::Unchanged
         );
@@ -331,34 +504,52 @@ mod tests {
     #[test]
     fn a_verdict_signature_changes_only_with_the_decision() {
         let avoid = nodes(&["node-a"]);
-        let ordered =
-            prefer_off_protected(&candidates(&["node-a", "node-b", "node-c"]), &avoid, |_| {
-                true
-            });
+        let three = candidates(&["node-a", "node-b", "node-c"]);
+        let ordered = prefer_off_protected(&three, &avoid, |_| Room::Now);
         let mut reversed = candidates(&["node-c", "node-b", "node-a"]);
         reversed[0].1 = 9.0;
-        let reversed = prefer_off_protected(&reversed, &avoid, |_| true);
+        let reversed = prefer_off_protected(&reversed, &avoid, |_| Room::Now);
         assert_eq!(
             ordered.signature(),
             reversed.signature(),
             "node order and scores do not change it"
         );
-        assert_eq!(
-            ordered.signature().as_deref(),
-            Some("off [node-a] onto [node-b,node-c]")
-        );
-        let cramped = prefer_off_protected(
-            &candidates(&["node-a", "node-b", "node-c"]),
-            &avoid,
-            |node| node != "node-c",
-        );
-        assert_ne!(ordered.signature(), cramped.signature(), "room changed");
+        assert_eq!(ordered.signature().as_deref(), Some("off [node-a]"));
+        // Which other nodes have room, and whether they queue it, changes
+        // with every load on three or more nodes: not the decision.
+        for room in [
+            |node: &str| {
+                if node == "node-c" {
+                    Room::Never
+                } else {
+                    Room::Now
+                }
+            },
+            |node: &str| {
+                if node == "node-b" {
+                    Room::Queued
+                } else {
+                    Room::Never
+                }
+            },
+        ] {
+            assert_eq!(
+                prefer_off_protected(&three, &avoid, room).signature(),
+                ordered.signature()
+            );
+        }
         let shared = prefer_off_protected(&candidates(&["node-a", "node-b"]), &avoid, |node| {
-            node == "node-a"
+            if node == "node-a" {
+                Room::Now
+            } else {
+                Room::Never
+            }
         });
-        assert_eq!(
-            shared.signature().as_deref(),
-            Some("share [node-a], no room on [node-b]")
+        assert_eq!(shared.signature().as_deref(), Some("share [node-a]"));
+        assert_ne!(
+            shared.signature(),
+            ordered.signature(),
+            "the decision changed"
         );
         assert_eq!(Preference::Unchanged.signature(), None);
     }
