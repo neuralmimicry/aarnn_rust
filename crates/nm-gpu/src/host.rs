@@ -85,6 +85,29 @@ impl std::fmt::Display for SmiError {
 
 impl std::error::Error for SmiError {}
 
+/// Environment hooks that replace one of nm-gpu's policy inputs: test
+/// fixtures, and `NM_GPU_CONTAINER` for a `--pid=host` container.
+pub const ENV_HOOKS: [&str; 5] = [
+    "NM_GPU_PROC_ROOT",
+    "NM_GPU_NVIDIA_SMI",
+    "NM_GPU_RUN_DIR",
+    "NM_GPU_CONFIG",
+    "NM_GPU_CONTAINER",
+];
+
+/// The [`ENV_HOOKS`] that are set, as `NAME="value"`, so a stray value a
+/// service inherited is visible instead of silently changing the policy.
+pub fn env_overrides(env: impl Fn(&str) -> Option<OsString>) -> Vec<String> {
+    ENV_HOOKS
+        .iter()
+        .filter_map(|name| {
+            env(name)
+                .filter(|value| !value.is_empty())
+                .map(|value| format!("{name}={:?}", value.to_string_lossy()))
+        })
+        .collect()
+}
+
 impl Host {
     /// The host as configured by the environment (see the field docs).
     pub fn from_env() -> Self {
@@ -516,6 +539,27 @@ mod tests {
     }
 
     // Review finding 6: k3s/containerd and LXC were not recognised.
+    #[test]
+    fn environment_hooks_are_reported() {
+        let none = env_overrides(|_| None);
+        assert!(none.is_empty());
+        let set = env_overrides(|name| match name {
+            "NM_GPU_CONFIG" => Some(OsString::from("/tmp/x.toml")),
+            "NM_GPU_RUN_DIR" => Some(OsString::new()),
+            "NM_GPU_CONTAINER" => Some(OsString::from("0")),
+            "NM_GPU_SMI_TIMEOUT_MS" => Some(OsString::from("2000")),
+            _ => None,
+        });
+        // Empty values are unset; the timeout is an ordinary setting.
+        assert_eq!(
+            set,
+            vec![
+                "NM_GPU_CONFIG=\"/tmp/x.toml\"".to_string(),
+                "NM_GPU_CONTAINER=\"0\"".to_string()
+            ]
+        );
+    }
+
     #[test]
     fn containers_are_recognised_beyond_podman_and_docker() {
         let root = std::env::temp_dir().join(format!(

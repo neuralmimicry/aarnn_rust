@@ -75,12 +75,17 @@ pub struct Arbiter {
     pub store: LeaseStore,
     pub config: Config,
     pub config_status: ConfigStatus,
+    /// The environment hooks that replaced a policy input ([`host::env_overrides`]).
+    pub overrides: Vec<String>,
 }
 
 /// Everything `nm-gpu status` reports.
 #[derive(Clone, Debug, Serialize)]
 pub struct StatusReport {
     pub config: ConfigStatus,
+    /// Environment hooks in effect (`NM_GPU_CONFIG=...`); empty normally.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub overrides: Vec<String>,
     pub driver_version: Option<String>,
     pub smi_error: Option<String>,
     pub apps_error: Option<String>,
@@ -96,8 +101,22 @@ pub struct StatusReport {
 impl Arbiter {
     /// The host, store and configuration named by the environment
     /// (`NM_GPU_*`, defaults `/proc`, `/run/nm-gpu`, `/etc/neuralmimicry/nm-gpu.toml`).
+    /// Any hook that is set is reported once per process on stderr and in
+    /// `status`, so a value inherited by a service (AARNN, a launcher)
+    /// cannot change the policy unnoticed.
     pub fn from_env() -> Self {
-        Self::for_host(Host::from_env())
+        let mut arbiter = Self::for_host(Host::from_env());
+        arbiter.overrides = host::env_overrides(|name| std::env::var_os(name));
+        if !arbiter.overrides.is_empty() {
+            static WARNED: std::sync::Once = std::sync::Once::new();
+            WARNED.call_once(|| {
+                eprintln!(
+                    "nm-gpu: warning: {} set: these replace nm-gpu's policy inputs",
+                    arbiter.overrides.join(" ")
+                );
+            });
+        }
+        arbiter
     }
 
     pub fn for_host(host: Host) -> Self {
@@ -107,6 +126,7 @@ impl Arbiter {
             host,
             config,
             config_status,
+            overrides: Vec::new(),
         }
     }
 
@@ -375,6 +395,7 @@ impl Arbiter {
         };
         StatusReport {
             config: self.config_status.clone(),
+            overrides: self.overrides.clone(),
             driver_version: inventory.driver_version.clone(),
             smi_error: inventory.smi_error.clone(),
             apps_error: inventory.apps_error.clone(),

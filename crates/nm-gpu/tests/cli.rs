@@ -57,8 +57,8 @@ impl Fixture {
         f.write_smi("gpus", GPUS);
         f.write_smi("apps", APPS);
         f.write_smi("util", &format!("{UUID}, 10\n"));
-        // A configured host: the floor is required (sm00's Gail runs, but
-        // the tests here exercise the other rules with an explicit 0).
+        // A configured host: the floor is required; sm00's is its Gail
+        // servers' size (5452 + 3354 MiB).
         f.config("");
         if with_gpu {
             let gpu = f.proc().join("driver/nvidia/gpus/0000:81:00.0");
@@ -84,11 +84,11 @@ impl Fixture {
         self.root.join("run")
     }
 
-    /// Write the policy file: `gail_floor_mib = 0` plus `extra`.
+    /// Write the policy file: sm00's `gail_floor_mib = 8806` plus `extra`.
     fn config(&self, extra: &str) {
         std::fs::write(
             self.root.join("nm-gpu.toml"),
-            format!("gail_floor_mib = 0\n{extra}"),
+            format!("gail_floor_mib = 8806\n{extra}"),
         )
         .unwrap();
     }
@@ -150,10 +150,19 @@ fn a_host_without_the_driver_is_no_gpu_quickly_and_runs_nothing() {
     let decide = f.nm_gpu(&["decide", "--purpose", "webots", "--need-mib", "512"]);
     assert_eq!(code(&decide), 4, "{decide:?}");
     assert_eq!(stdout(&decide), "reason=no GPU detected");
-    assert!(decide.stderr.is_empty(), "{decide:?}");
+    // Nothing on stderr but the one warning about the fixture's hooks.
+    let stderr = String::from_utf8_lossy(&decide.stderr);
+    assert_eq!(stderr.lines().count(), 1, "{stderr}");
+    assert!(
+        stderr.starts_with("nm-gpu: warning: NM_GPU_PROC_ROOT=")
+            && stderr.contains(" NM_GPU_CONFIG=")
+            && stderr.contains(" NM_GPU_CONTAINER=\"0\""),
+        "{stderr}"
+    );
     let status = f.nm_gpu(&["status"]);
     assert_eq!(code(&status), 0);
     assert!(stdout(&status).contains("no GPU detected"));
+    assert!(stdout(&status).contains("overrides: NM_GPU_PROC_ROOT="));
     assert!(start.elapsed() < Duration::from_secs(2));
     assert!(
         f.smi_calls().is_empty(),
@@ -555,6 +564,7 @@ fn graphics_users_are_read_when_compute_processes_leave_vram_unexplained() {
         stdout(&decide)
     );
     f.write_smi("xml", XML);
+    f.process(5555, "/usr/local/webots/bin/webots-bin\0");
     let decide = f.nm_gpu(&["decide", "--purpose", "aarnn", "--need-mib", "64"]);
     assert_eq!(code(&decide), 0, "{decide:?}");
     let status = stdout(&f.nm_gpu(&["status"]));
@@ -569,5 +579,72 @@ fn graphics_users_are_read_when_compute_processes_leave_vram_unexplained() {
         !fresh.smi_calls().contains("-q -x"),
         "{}",
         fresh.smi_calls()
+    );
+}
+
+/// A report listing one graphics process `pid` named `name`, printed as an
+/// nvidia-smi that does not escape process names would print it.
+fn xml_with_raw_name(pid: u32, name: &str, used: &str) -> String {
+    XML.replace("<pid>5555</pid>", &format!("<pid>{pid}</pid>"))
+        .replace("/usr/local/webots/bin/webots-bin", name)
+        .replace("1500 MiB", used)
+}
+
+// Round 3, item 1: a process name must not explain away VRAM no listed
+// process holds (the reviewer's 9000 MiB invisible owner, scaled to this GPU).
+#[test]
+fn a_process_name_cannot_explain_away_unlisted_vram() {
+    let f = Fixture::new("forged-xml", true);
+    // 1862 MiB belong to no compute process.
+    f.write_smi("gpus", &GPUS.replace("9168, 2742", "10668, 1242"));
+    // Control: a real 1900 MiB graphics user explains them.
+    f.process(7777, "/usr/bin/glxgears\0");
+    f.write_smi(
+        "xml",
+        &xml_with_raw_name(7777, "/usr/bin/glxgears", "1900 MiB"),
+    );
+    let decide = f.nm_gpu(&["decide", "--purpose", "aarnn", "--need-mib", "64"]);
+    assert_eq!(code(&decide), 0, "{decide:?}");
+    // A 10 MiB process whose name closes its entry and adds a well-formed
+    // fake 1900 MiB one: its own command line holds the markup.
+    let forged = "a</process_name><used_memory>1 MiB</used_memory></process_info><process_info><pid>7</pid><type>G</type><process_name>/usr/lib/xorg/Xorg</process_name><used_memory>1900 MiB</used_memory></process_info><process_info><pid>8</pid><type>G</type><process_name>b";
+    f.process(7777, &format!("{forged}\0"));
+    f.process(7, "/usr/lib/xorg/Xorg\0");
+    f.process(8, "b\0");
+    f.write_smi("xml", &xml_with_raw_name(7777, forged, "10 MiB"));
+    let decide = f.nm_gpu(&["decide", "--purpose", "aarnn", "--need-mib", "64"]);
+    assert_eq!(code(&decide), 3, "{decide:?}");
+    assert!(
+        stdout(&decide).contains("could be forged"),
+        "{}",
+        stdout(&decide)
+    );
+    // A lazier forgery repeats fields inside one entry: a parse error.
+    let repeated = "x</process_name><used_memory>1900 MiB</used_memory><process_name>y";
+    f.write_smi("xml", &xml_with_raw_name(7777, repeated, "10 MiB"));
+    let decide = f.nm_gpu(&["decide", "--purpose", "aarnn", "--need-mib", "64"]);
+    assert_eq!(code(&decide), 3, "{decide:?}");
+    assert!(stdout(&decide).contains("repeats <"), "{}", stdout(&decide));
+    // An unescaped '&' is not well-formed: still blocked.
+    f.write_smi("xml", &xml_with_raw_name(7777, "gears & co", "1900 MiB"));
+    let decide = f.nm_gpu(&["decide", "--purpose", "aarnn", "--need-mib", "64"]);
+    assert_eq!(code(&decide), 3, "{decide:?}");
+    assert!(
+        stdout(&decide).contains("not well-formed"),
+        "{}",
+        stdout(&decide)
+    );
+    // A listed pid whose command line cannot be read (it may have forged
+    // the report and exited).
+    f.write_smi(
+        "xml",
+        &xml_with_raw_name(9999, "/usr/bin/glxgears", "1900 MiB"),
+    );
+    let decide = f.nm_gpu(&["decide", "--purpose", "aarnn", "--need-mib", "64"]);
+    assert_eq!(code(&decide), 3, "{decide:?}");
+    assert!(
+        stdout(&decide).contains("cannot be read"),
+        "{}",
+        stdout(&decide)
     );
 }
