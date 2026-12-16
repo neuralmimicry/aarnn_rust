@@ -150,6 +150,26 @@ the caller's (the reservation would not count), and a caller waits at most
 10 s for the arbiter lock, then fails instead of hanging. Gail's model
 rotation can run `nm-gpu release-request` before it loads a model.
 
+### AARNN on a shared GPU
+
+On a host with an NVIDIA GPU an AARNN process asks nm-gpu (purpose `aarnn`,
+`NM_GPU_AARNN_NEED_MIB`, default 512) before it touches the GPU; when the GPU
+is not spare it runs on the CPU. A background thread gives the GPU back when
+nm-gpu no longer finds it spare or a release request names `aarnn` (polled
+every `NM_GPU_AARNN_POLL_SECS`, default 5), and takes it again after
+`NM_GPU_AARNN_REACQUIRE_CHECKS` (6) spare checks and at least
+`NM_GPU_AARNN_MIN_CPU_SECS` (120) on the CPU. Runners switch at a step
+boundary. `NM_GPU_LEASE=0` turns this off (plain device selection).
+
+Every device runs a bit-exact gate at start-up: a kernel is used only when its
+results equal the CPU's bit for bit (NaN and the sign of zero aside). The
+`[compute.gate]` log line lists the certified kernels per backend; the core
+pipeline (neuron step, accumulation, filter, STP, plasticity) runs on the
+device only when all of it is certified. Neuromodulation and morphology
+energy always run on the CPU. The backend that won the start-up latency probe
+is remembered in `~/.cache/aarnn/gpu-probe-*.json` (`NM_GPU_PROBE_CACHE=0`
+turns that off); the gate still runs every time.
+
 ## Step cost: dense passes and slow maintenance
 
 `Runner::step` touches every dense weight matrix in a few places: long-term
