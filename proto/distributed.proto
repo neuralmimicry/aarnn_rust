@@ -733,6 +733,21 @@ message StatusResponse {
   repeated NetworkStatus networks = 2;
   // Capacity policy state (orchestrator only; absent when disabled).
   AutoscaleStatus autoscale = 3;
+  // Orchestrator: startup networks not registered yet, and why.
+  repeated StartupPendingNetwork startup_pending = 4;
+}
+
+// A startup network the orchestrator has not registered yet: still being
+// prepared, waiting for its forced restores, or whose build failed.
+message StartupPendingNetwork {
+  string network_id = 1;
+  // Failed builds so far (0: none failed yet).
+  uint32 attempts = 2;
+  string last_error = 3;
+  uint64 last_failure_ms = 4;
+  // When it is built again (0: it is not; it runs once its files are fixed
+  // and the orchestrator restarted).
+  uint64 next_retry_ms = 5;
 }
 
 // Orchestrator capacity policy: what it measured, what it decided and why.

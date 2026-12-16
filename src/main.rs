@@ -1020,7 +1020,7 @@ fn queue_received_worker_command(
     true
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 struct OrchestratorNetworkSpec {
     network_id: String,
     #[serde(default)]
@@ -1240,28 +1240,46 @@ fn resolve_deployment(net_cfg: &mut NetworkConfig, args: &Cli) {
     apply_deployment_autodetect(net_cfg, args);
 }
 
+/// Replaces `path` with `payload` atomically: written to a temporary file
+/// of its own beside it (unique per process and call: startup networks are
+/// built in parallel), flushed, renamed over it, and the directory synced.
+/// A failed write leaves the file as it was and removes the temporary one.
 fn persist_imported_network_payload(path: &str, payload: &str) -> anyhow::Result<()> {
     use std::io::Write;
     use std::path::Path;
+    static NEXT_TEMPORARY: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
     let target = Path::new(path);
     let parent = target
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
-    let temporary = target.with_extension(format!("aarnn-import-{}.tmp", std::process::id()));
-    let mut file = std::fs::File::create(&temporary).with_context(|| {
-        format!(
-            "failed to create converted import '{}''",
-            temporary.display()
-        )
-    })?;
-    file.write_all(payload.as_bytes())
-        .with_context(|| format!("failed to write converted import '{}'", temporary.display()))?;
-    file.sync_all()
-        .with_context(|| format!("failed to flush converted import '{}'", temporary.display()))?;
-    std::fs::rename(&temporary, target)
-        .with_context(|| format!("failed to publish converted import '{}'", target.display()))?;
+    let temporary = target.with_extension(format!(
+        "aarnn-import-{}-{}.tmp",
+        std::process::id(),
+        NEXT_TEMPORARY.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
+    let written = (|| {
+        let mut file = std::fs::File::create(&temporary).with_context(|| {
+            format!(
+                "failed to create converted import '{}'",
+                temporary.display()
+            )
+        })?;
+        file.write_all(payload.as_bytes()).with_context(|| {
+            format!("failed to write converted import '{}'", temporary.display())
+        })?;
+        file.sync_all().with_context(|| {
+            format!("failed to flush converted import '{}'", temporary.display())
+        })?;
+        drop(file);
+        std::fs::rename(&temporary, target)
+            .with_context(|| format!("failed to publish converted import '{}'", target.display()))
+    })();
+    if written.is_err() {
+        let _ = std::fs::remove_file(&temporary);
+    }
+    written?;
     std::fs::File::open(parent)
         .and_then(|directory| directory.sync_all())
         .with_context(|| {
@@ -1271,6 +1289,24 @@ fn persist_imported_network_payload(path: &str, payload: &str) -> anyhow::Result
             )
         })?;
     Ok(())
+}
+
+/// The lock a legacy migration of `path` holds (one per canonical path, for
+/// the whole process): two startup specs naming one file (two networks
+/// restored from one checkpoint, a shared configuration) never migrate it
+/// at once.
+fn legacy_migration_lock(path: &str) -> std::sync::Arc<std::sync::Mutex<()>> {
+    static LOCKS: std::sync::OnceLock<
+        std::sync::Mutex<
+            std::collections::HashMap<std::path::PathBuf, std::sync::Arc<std::sync::Mutex<()>>>,
+        >,
+    > = std::sync::OnceLock::new();
+    let key = std::fs::canonicalize(path).unwrap_or_else(|_| std::path::PathBuf::from(path));
+    let mut locks = LOCKS
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    std::sync::Arc::clone(locks.entry(key).or_default())
 }
 
 /// Configuration of a startup network whose snapshot file is too large for
@@ -1334,10 +1370,77 @@ fn startup_config_only_for_large_snapshot(path: &str) -> anyhow::Result<Option<N
 /// that loads it does that once) or a bare configuration. A checkpoint
 /// whose metadata does not decode is an error, never read as a
 /// configuration: `NetworkConfig`'s defaults would register a fresh network
-/// in place of the learned one.
+/// in place of the learned one. A legacy import is migrated and written
+/// back ([`migrate_startup_network_file`]).
 fn load_network_config_or_snapshot(
     path: &str,
 ) -> anyhow::Result<(NetworkConfig, Option<crate::distributed::StartupSnapshot>)> {
+    let payload = std::fs::read_to_string(path)
+        .with_context(|| format!("Failed to read startup network payload: {}", path))?;
+    match read_startup_network_payload(path, payload)? {
+        Some(read) => Ok(read),
+        None => migrate_startup_network_file(path),
+    }
+}
+
+/// A startup network file's configuration, and the checkpoint when it is
+/// one; `None` for a legacy import whose deployment must be migrated first.
+fn read_startup_network_payload(
+    path: &str,
+    payload: String,
+) -> anyhow::Result<Option<(NetworkConfig, Option<crate::distributed::StartupSnapshot>)>> {
+    match crate::runner::decode_snapshot_metadata_with_profile_backfill(&payload) {
+        Ok(metadata) => {
+            let mut net = metadata.net.clone();
+            if net.deployment.migrate_legacy_import() {
+                return Ok(None);
+            }
+            Ok(Some((
+                net,
+                Some(crate::distributed::StartupSnapshot {
+                    json: payload,
+                    metadata: Some(std::sync::Arc::new(metadata)),
+                }),
+            )))
+        }
+        Err(error) if crate::distributed::json_slice_names_member(payload.as_bytes(), "net") => {
+            Err(anyhow::anyhow!(
+                "{} is a checkpoint whose configuration does not decode ({}); it is never read as a fresh network configuration",
+                path,
+                error
+            ))
+        }
+        Err(_) => {
+            let mut cfg: NetworkConfig =
+                crate::aarnn::nmda_retune::network_config_from_json_str(&payload)
+                    .with_context(|| format!("Failed to parse network config JSON: {}", path))?;
+            if cfg.clumping_design != crate::config::ClumpingDesign::None
+                && cfg.num_hidden_layers <= 1
+            {
+                apply_clumping_layer_defaults(&mut cfg);
+            }
+            if cfg.deployment.migrate_legacy_import() {
+                return Ok(None);
+            }
+            Ok(Some((cfg, None)))
+        }
+    }
+}
+
+/// Migrates a legacy startup network file's deployment and writes it back,
+/// once: under the file's migration lock ([`legacy_migration_lock`]) it is
+/// read again (another spec naming the same file may have migrated it
+/// meanwhile, and is then not migrated twice), migrated, checked to decode,
+/// and only then written over the file. A checkpoint keeps every byte but
+/// its top-level `net` member (main re-encoded the whole checkpoint); a
+/// bare configuration is re-encoded.
+fn migrate_startup_network_file(
+    path: &str,
+) -> anyhow::Result<(NetworkConfig, Option<crate::distributed::StartupSnapshot>)> {
+    let lock = legacy_migration_lock(path);
+    let _migrating = lock
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let payload = std::fs::read_to_string(path)
         .with_context(|| format!("Failed to read startup network payload: {}", path))?;
     match crate::runner::decode_snapshot_metadata_with_profile_backfill(&payload) {
@@ -1352,17 +1455,22 @@ fn load_network_config_or_snapshot(
                     }),
                 ));
             }
-            // A legacy import's deployment is migrated and written back
-            // once: only its `net` member changes, every other byte is kept.
+            drop(metadata);
             let canonical = crate::distributed::splice_snapshot_net(&payload, &net)
                 .ok_or_else(|| anyhow::anyhow!("{}: no configuration member to migrate", path))?;
             drop(payload);
+            // Checked before it replaces the file: a learned checkpoint is
+            // never replaced by one that does not decode.
+            let metadata = crate::runner::decode_snapshot_metadata_with_profile_backfill(
+                &canonical,
+            )
+            .with_context(|| {
+                format!(
+                    "{}: the migrated checkpoint does not decode; the file is left as it was",
+                    path
+                )
+            })?;
             persist_imported_network_payload(path, &canonical)?;
-            let metadata =
-                crate::runner::decode_snapshot_metadata_with_profile_backfill(&canonical)
-                    .with_context(|| {
-                        format!("{}: the migrated checkpoint does not decode", path)
-                    })?;
             Ok((
                 net,
                 Some(crate::distributed::StartupSnapshot {
@@ -1387,11 +1495,17 @@ fn load_network_config_or_snapshot(
             {
                 apply_clumping_layer_defaults(&mut cfg);
             }
-            if cfg.deployment.migrate_legacy_import() {
-                let canonical = serde_json::to_string_pretty(&cfg)?;
-                persist_imported_network_payload(path, &canonical)?;
-                cfg = serde_json::from_str(&canonical)?;
+            if !cfg.deployment.migrate_legacy_import() {
+                return Ok((cfg, None));
             }
+            let canonical = serde_json::to_string_pretty(&cfg)?;
+            let cfg = serde_json::from_str::<NetworkConfig>(&canonical).with_context(|| {
+                format!(
+                    "{}: the migrated configuration does not decode; the file is left as it was",
+                    path
+                )
+            })?;
+            persist_imported_network_payload(path, &canonical)?;
             Ok((cfg, None))
         }
     }
@@ -1403,14 +1517,20 @@ fn load_io_contract_from_path(path: &str) -> Option<NetworkConfig> {
         return None;
     }
     let payload = std::fs::read_to_string(trimmed).ok()?;
+    io_contract_from_payload(&payload)
+}
+
+/// An I/O contract's configuration: a checkpoint's `net` or a bare
+/// configuration.
+fn io_contract_from_payload(payload: &str) -> Option<NetworkConfig> {
     // Only the configuration is needed. The full decoder takes `net` from
     // this same metadata pass, so the contract is identical - without
     // materialising every weight array (a 2.7 GB FAFB snapshot used as the
     // config path drove the orchestrator to ~40 GB and out of memory).
-    if let Ok(metadata) = crate::runner::decode_snapshot_metadata_with_profile_backfill(&payload) {
+    if let Ok(metadata) = crate::runner::decode_snapshot_metadata_with_profile_backfill(payload) {
         return Some(metadata.net);
     }
-    crate::aarnn::nmda_retune::network_config_from_json_str(&payload).ok()
+    crate::aarnn::nmda_retune::network_config_from_json_str(payload).ok()
 }
 
 fn load_required_io_contract_from_path(path: &str) -> anyhow::Result<NetworkConfig> {
@@ -1470,6 +1590,7 @@ fn align_startup_snapshot_io(
         target_config,
         neuron_model,
         learning,
+        &mut |_, _| {},
     )
     .map(|aligned| aligned.json)
 }
@@ -1477,11 +1598,15 @@ fn align_startup_snapshot_io(
 /// [`align_startup_snapshot_io`] on a startup checkpoint as the builder
 /// read it: its metadata pass is reused, and an aligned checkpoint is the
 /// very text it was given (not a copy). Only a resize decodes the weights.
+/// `before_full_decode`: called with the checkpoint's metadata and size
+/// before a resize decodes it in full and builds a runner from it (the
+/// caller grows its share of the startup memory budget).
 fn align_startup_snapshot(
     snapshot: crate::distributed::StartupSnapshot,
     target_config: &NetworkConfig,
     neuron_model: sim::NeuronModel,
     learning: sim::Learning,
+    before_full_decode: &mut dyn FnMut(&crate::runner::SnapshotMetadata, usize),
 ) -> anyhow::Result<crate::distributed::StartupSnapshot> {
     let crate::distributed::StartupSnapshot {
         json: snapshot_json,
@@ -1574,6 +1699,8 @@ fn align_startup_snapshot(
         }
         return Ok(rewritten(serde_json::to_string(&fields)?));
     }
+    before_full_decode(&metadata, snapshot_json.len());
+    drop(metadata);
     let decoded = crate::runner::decode_snapshot_with_profile_backfill(&snapshot_json)?;
 
     // Snapshot seeds are stable across workers. Older snapshots may not carry
@@ -1660,6 +1787,7 @@ fn apply_startup_io_contract(
     neuron_model: &str,
     learning_rule: &str,
     izh_type: &str,
+    before_full_decode: &mut dyn FnMut(&crate::runner::SnapshotMetadata, usize),
 ) -> anyhow::Result<Option<crate::distributed::StartupSnapshot>> {
     if let Some(contract) = io_contract {
         apply_io_contract(cfg, contract);
@@ -1670,7 +1798,8 @@ fn apply_startup_io_contract(
     };
     let neuron_model = sim_neuron_model_for_startup_spec(neuron_model, izh_type)?;
     let learning = sim_learning_for_startup_spec(learning_rule)?;
-    let aligned = align_startup_snapshot(snapshot, cfg, neuron_model, learning)?;
+    let aligned =
+        align_startup_snapshot(snapshot, cfg, neuron_model, learning, before_full_decode)?;
     Ok(Some(aligned))
 }
 
@@ -1840,10 +1969,14 @@ struct StartupBuildContext {
 
 /// One startup network to build: an entry of `NM_ORCHESTRATOR_NETWORK_SPECS`,
 /// or the orchestrator's own network when no entry names one.
+#[derive(Clone)]
 enum StartupNetworkJob {
     Spec {
         network_id: String,
         spec: Box<OrchestratorNetworkSpec>,
+        /// Its I/O contract when the plan read it (a small file of its
+        /// own): not read again when the network is built.
+        contract: Option<Box<NetworkConfig>>,
     },
     Default {
         network_id: String,
@@ -1917,9 +2050,11 @@ fn plan_orchestrator_startup_networks(
                         network_id
                     ));
                 }
+                let contract = check_startup_spec(args, &network_id, &spec)?;
                 jobs.push(StartupNetworkJob::Spec {
                     network_id,
                     spec: Box::new(spec),
+                    contract,
                 });
             }
         }
@@ -1944,26 +2079,132 @@ fn plan_orchestrator_startup_networks(
     Ok((std::sync::Arc::new(context), jobs))
 }
 
-/// Takes `budget`'s share for a startup payload read from `path` (its
-/// size; held payloads count twice, for the splice copy).
-fn take_startup_budget(
-    context: &StartupBuildContext,
-    budget: &std::sync::Arc<crate::distributed::StartupPrepareBudget>,
-    path: &str,
-) -> crate::distributed::StartupPreparePermit {
-    let bytes = std::fs::metadata(path).map_or(0, |metadata| metadata.len() as usize);
-    budget.acquire(bytes, context.hold_policy.holds(bytes))
+/// Errors of a startup spec alone stop the start when it is planned,
+/// before any network is registered, as they always did: an unknown neuron
+/// model or learning rule, an I/O contract file of its own that does not
+/// parse. Only what depends on a network's files is tried again later.
+/// Returns the contract when it was read here.
+fn check_startup_spec(
+    args: &Cli,
+    network_id: &str,
+    spec: &OrchestratorNetworkSpec,
+) -> anyhow::Result<Option<Box<NetworkConfig>>> {
+    let neuron_model = spec
+        .neuron_model
+        .clone()
+        .unwrap_or_else(|| args.neuron_model.to_str().to_string());
+    sim_neuron_model_for_startup_spec(&neuron_model, &args.izh_type)
+        .with_context(|| format!("startup network '{}'", network_id))?;
+    let learning_rule = spec
+        .learning_rule
+        .clone()
+        .unwrap_or_else(|| args.learning.to_str().to_string());
+    sim_learning_for_startup_spec(&learning_rule)
+        .with_context(|| format!("startup network '{}'", network_id))?;
+    planned_startup_io_contract(network_id, spec)
+}
+
+/// Largest I/O contract file the plan reads (and checks) itself.
+const PLANNED_IO_CONTRACT_MAX_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Whether two startup file paths name the same file.
+fn same_startup_file(a: &str, b: &str) -> bool {
+    a == b
+        || matches!(
+            (std::fs::canonicalize(a), std::fs::canonicalize(b)),
+            (Ok(a), Ok(b)) if a == b
+        )
+}
+
+/// A spec's I/O contract (`config_path`), read and checked when the start
+/// is planned if it is a small file of its own: one that does not parse
+/// stops the start, as it always did. One that is missing or unreadable
+/// now (NFS not mounted yet), large, or the network file itself is read
+/// when the network is built, where a failure is tried again.
+fn planned_startup_io_contract(
+    network_id: &str,
+    spec: &OrchestratorNetworkSpec,
+) -> anyhow::Result<Option<Box<NetworkConfig>>> {
+    let Some(path) = spec
+        .config_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|path| !path.is_empty())
+    else {
+        return Ok(None);
+    };
+    let Some(network_path) = spec
+        .network_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|path| !path.is_empty())
+    else {
+        // The configuration file is the network file.
+        return Ok(None);
+    };
+    if same_startup_file(network_path, path) {
+        return Ok(None);
+    }
+    let small_file = std::fs::metadata(path).is_ok_and(|metadata| {
+        metadata.is_file() && metadata.len() <= PLANNED_IO_CONTRACT_MAX_BYTES
+    });
+    if !small_file {
+        return Ok(None);
+    }
+    let Ok(payload) = std::fs::read_to_string(path) else {
+        return Ok(None);
+    };
+    io_contract_from_payload(&payload)
+        .map(|contract| Some(Box::new(contract)))
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "invalid startup I/O contract for network '{}': '{}' is not a readable network config or snapshot",
+                network_id,
+                path
+            )
+        })
+}
+
+fn startup_file_bytes(path: &str) -> u64 {
+    std::fs::metadata(path).map_or(0, |metadata| metadata.len())
 }
 
 /// Builds one startup network (blocking: on its own startup thread, never
-/// under the cluster lock, and never waiting for another network): its
-/// files are read once, a checkpoint only by its metadata pass (the worker
-/// that loads it decodes it in full, once), the CLI and spec overrides are
-/// applied, and the I/O contract is checked (only a resize decodes the
-/// weights). The permit is the network's share of the startup memory
-/// budget, taken once the file to read is known; it is held until the
-/// payload is prepared.
+/// under the cluster lock, and never waiting for another network). A spec
+/// network's failure depends on its files (the spec itself was checked by
+/// the plan) and is tried again; the orchestrator's own network is built
+/// from what it already holds, so its failure is final.
 fn build_orchestrator_startup_network(
+    context: &StartupBuildContext,
+    job: &StartupNetworkJob,
+    budget: &std::sync::Arc<crate::distributed::StartupPrepareBudget>,
+) -> Result<
+    (
+        crate::distributed::StartupNetwork,
+        Option<crate::distributed::StartupPreparePermit>,
+    ),
+    crate::distributed::StartupBuildFailure,
+> {
+    let retryable = matches!(job, StartupNetworkJob::Spec { .. });
+    build_startup_network_from_files(context, job.clone(), budget).map_err(|error| {
+        let reason = format!("{error:#}");
+        if retryable {
+            crate::distributed::StartupBuildFailure::retry(reason)
+        } else {
+            crate::distributed::StartupBuildFailure::fatal(reason)
+        }
+    })
+}
+
+/// [`build_orchestrator_startup_network`]: its files are read once, a
+/// checkpoint only by its metadata pass (the worker that loads it decodes
+/// it in full, once), the CLI and spec overrides are applied, and the I/O
+/// contract is checked (only a resize decodes the weights). The permit is
+/// the network's share of the startup memory budget, taken once before
+/// anything is read: the network file (twice when it is held, for the
+/// splice copy) and a configuration file of its own; a resize grows it
+/// first. It is held until the payload is prepared.
+fn build_startup_network_from_files(
     context: &StartupBuildContext,
     job: StartupNetworkJob,
     budget: &std::sync::Arc<crate::distributed::StartupPrepareBudget>,
@@ -1973,10 +2214,12 @@ fn build_orchestrator_startup_network(
 )> {
     let args = &context.args;
     let fallback_cfg = &context.fallback_cfg;
+    let small_bytes = context.hold_policy.large_bytes as u64;
     match job {
         StartupNetworkJob::Spec {
             network_id,
             mut spec,
+            contract,
         } => {
             // The operator's configured files, before an owner backup takes
             // the network file's place below: a configuration's depth is
@@ -1999,8 +2242,51 @@ fn build_orchestrator_startup_network(
                 }
                 None => false,
             };
+            let config_path = spec
+                .config_path
+                .as_deref()
+                .map(str::trim)
+                .filter(|path| !path.is_empty())
+                .map(str::to_owned);
+            // The network file: the first of its files that is named.
+            let network_file = [spec.network_path.as_deref(), config_path.as_deref()]
+                .into_iter()
+                .flatten()
+                .map(str::trim)
+                .find(|path| !path.is_empty())
+                .map(str::to_owned);
+            // A large snapshot nodes preload: only its configuration is
+            // read here (streamed, no share needed).
+            let preload_config = match network_file.as_deref() {
+                Some(path) => startup_config_only_for_large_snapshot(path)?,
+                None => None,
+            };
+            // A configuration file of its own, read below for the I/O
+            // contract while the network file's text is alive.
+            let separate_config = contract.is_none()
+                && config_path.as_deref().is_some_and(|path| {
+                    network_file
+                        .as_deref()
+                        .is_none_or(|file| !same_startup_file(file, path))
+                });
+            let config_bytes = if separate_config {
+                config_path.as_deref().map_or(0, startup_file_bytes)
+            } else {
+                0
+            };
+            let network_bytes = match (network_file.as_deref(), &preload_config) {
+                (Some(path), None) => startup_file_bytes(path),
+                _ => 0,
+            };
+            let copies = if context.hold_policy.holds(network_bytes as usize) {
+                2
+            } else {
+                1
+            };
+            let share = network_bytes * copies + config_bytes;
+            let mut permit = (share > 0)
+                .then(|| budget.acquire_share(share, network_bytes + config_bytes <= small_bytes));
 
-            let mut permit = None;
             let mut loaded: Option<(NetworkConfig, Option<crate::distributed::StartupSnapshot>)> =
                 None;
             // The file the network was read from, and the configuration its
@@ -2008,18 +2294,22 @@ fn build_orchestrator_startup_network(
             // not read again.
             let mut read_from: Option<(String, NetworkConfig)> = None;
             let mut preload_only = false;
-            for (role, path) in [
-                ("network_path", spec.network_path.as_deref()),
-                ("config_path", spec.config_path.as_deref()),
-            ] {
-                let Some(path) = path.map(str::trim).filter(|path| !path.is_empty()) else {
-                    continue;
+            if let Some(path) = network_file.as_deref() {
+                let role = if spec
+                    .network_path
+                    .as_deref()
+                    .map(str::trim)
+                    .is_some_and(|network_path| network_path == path)
+                {
+                    "network_path"
+                } else {
+                    "config_path"
                 };
-                if let Some(cfg) = startup_config_only_for_large_snapshot(path)? {
+                if let Some(cfg) = preload_config {
+                    read_from = Some((path.to_owned(), cfg.clone()));
                     loaded = Some((cfg, None));
                     preload_only = true;
                 } else {
-                    permit = Some(take_startup_budget(context, budget, path));
                     let (cfg, snapshot) =
                         load_network_config_or_snapshot(path).with_context(|| {
                             format!(
@@ -2035,7 +2325,6 @@ fn build_orchestrator_startup_network(
                     }
                     loaded = Some((cfg, snapshot));
                 }
-                break;
             }
 
             let (mut cfg, snapshot) = match loaded {
@@ -2061,16 +2350,20 @@ fn build_orchestrator_startup_network(
             apply_spec_deployment_overrides(&mut cfg, &spec);
             apply_deployment_autodetect(&mut cfg, args);
 
-            let config_io_contract = match spec.config_path.as_deref().map(str::trim) {
-                Some(path) if !path.is_empty() => {
-                    Some(match read_from.as_ref().filter(|(read, _)| read == path) {
+            let config_io_contract = match (contract, config_path.as_deref()) {
+                (Some(contract), _) => Some(*contract),
+                (None, Some(path)) => Some(
+                    match read_from
+                        .as_ref()
+                        .filter(|(read, _)| same_startup_file(read, path))
+                    {
                         Some((_, net)) => net.clone(),
                         None => load_required_io_contract_from_path(path).with_context(|| {
                             format!("invalid startup I/O contract for network '{}':", network_id)
                         })?,
-                    })
-                }
-                _ => None,
+                    },
+                ),
+                (None, None) => None,
             };
             let environment_contract = startup_environment_contract_applies_to_network(
                 &network_id,
@@ -2094,6 +2387,9 @@ fn build_orchestrator_startup_network(
                 &neuron_model,
                 &learning_rule,
                 &args.izh_type,
+                &mut |metadata, bytes| {
+                    grow_for_full_decode(budget, &mut permit, metadata, bytes, small_bytes)
+                },
             )
             .with_context(|| format!("failed to align startup I/O for network '{}'", network_id))?;
             // The registered configuration (`cfg`, with the CLI and spec
@@ -2139,7 +2435,7 @@ fn build_orchestrator_startup_network(
             .then_some(context.environment_io_contract.as_ref())
             .flatten();
             let fallback = context.fallback_snapshot_json.clone();
-            let permit = fallback.as_ref().map(|fallback| {
+            let mut permit = fallback.as_ref().map(|fallback| {
                 budget.acquire(fallback.len(), context.hold_policy.holds(fallback.len()))
             });
             let snapshot = apply_startup_io_contract(
@@ -2152,6 +2448,9 @@ fn build_orchestrator_startup_network(
                 &context.default_model,
                 &context.default_learning,
                 &args.izh_type,
+                &mut |metadata, bytes| {
+                    grow_for_full_decode(budget, &mut permit, metadata, bytes, small_bytes)
+                },
             )
             .context("failed to align default orchestrator startup I/O")?;
             Ok((
@@ -2176,6 +2475,26 @@ fn build_orchestrator_startup_network(
                 permit,
             ))
         }
+    }
+}
+
+/// A resize decodes the whole checkpoint and builds a runner from it: the
+/// network's share grows to what a worker's import of it is estimated to
+/// need, before that is allocated. A small checkpoint's resize is counted
+/// but never waits.
+fn grow_for_full_decode(
+    budget: &std::sync::Arc<crate::distributed::StartupPrepareBudget>,
+    permit: &mut Option<crate::distributed::StartupPreparePermit>,
+    metadata: &crate::runner::SnapshotMetadata,
+    bytes: usize,
+    small_bytes: u64,
+) {
+    let bytes = bytes as u64;
+    let peak = crate::runner::estimate_runner_memory(metadata, bytes).load_peak_with_text(bytes);
+    let small = bytes <= small_bytes;
+    match permit.as_mut() {
+        Some(permit) => budget.grow(permit, peak, small),
+        None => *permit = Some(budget.acquire_share(peak, small)),
     }
 }
 
@@ -4192,6 +4511,7 @@ fn main() -> anyhow::Result<()> {
                     current_dt: args.dt_ms,
                     playing: default_playing,
                     distribute: distribute_startup_snapshot,
+                    retry: crate::distributed::StartupRetryPolicy::default(),
                 };
                 // Malformed JSON stops the start; a bad entry is ignored
                 // with an [alert].
@@ -4285,10 +4605,12 @@ fn main() -> anyhow::Result<()> {
                                     for network_id in &forced_elsewhere {
                                         state.startup_pending.remove(network_id);
                                     }
+                                    // The restore points just installed name
+                                    // the nodes placement waits for.
+                                    state.refresh_placement_settle();
                                     writes
                                 };
-                                let _ = restores_installed.send(true);
-                                let _ = tokio::task::spawn_blocking(move || {
+                                let written = tokio::task::spawn_blocking(move || {
                                     for write in catalog_writes {
                                         if let Err(error) = write.write() {
                                             nm_err!("[alert] Owner backups: {}", error);
@@ -4296,13 +4618,27 @@ fn main() -> anyhow::Result<()> {
                                     }
                                 })
                                 .await;
+                                if let Err(error) = written {
+                                    nm_err!(
+                                        "[alert] Owner backups: the forced restores' catalogs were not written ({})",
+                                        error
+                                    );
+                                }
+                                // Only now are the forced networks built:
+                                // their restore points are read from the
+                                // catalogs just written, never while they
+                                // are written.
+                                let _ = restores_installed.send(true);
                             })
                         });
                     // Each startup network is read and prepared on a thread
-                    // of its own (within the startup memory budget, first
-                    // fit), then registered under a brief lock and placed.
+                    // of its own (within the startup memory budget: a small
+                    // one never waits), then registered under a brief lock
+                    // and placed. One whose files are not readable yet is
+                    // built again in the background while the others run.
                     let budget = crate::distributed::StartupPrepareBudget::new(
                         crate::distributed::startup_prepare_budget_mb(),
+                        build_context.hold_policy.large_bytes,
                     );
                     let tasks = startup_jobs
                         .into_iter()
@@ -4314,50 +4650,77 @@ fn main() -> anyhow::Result<()> {
                             let node = node.clone();
                             let build_context = std::sync::Arc::clone(&build_context);
                             let budget = std::sync::Arc::clone(&budget);
-                            tokio::spawn(async move {
-                                node.run_startup_network(
-                                    network_id,
-                                    registration,
-                                    gate,
-                                    move || {
-                                        let (network, permit) = build_orchestrator_startup_network(
-                                            &build_context,
-                                            job,
-                                            &budget,
-                                        )
-                                        .map_err(|error| format!("{error:#}"))?;
-                                        let prepared = crate::distributed::prepare_startup_network(
-                                            network,
-                                            build_context.hold_policy,
-                                        );
-                                        drop(permit);
-                                        Ok(prepared)
-                                    },
-                                )
-                                .await
-                            })
+                            let prepare: crate::distributed::StartupPrepareFn =
+                                std::sync::Arc::new(move || {
+                                    let (network, permit) = build_orchestrator_startup_network(
+                                        &build_context,
+                                        &job,
+                                        &budget,
+                                    )?;
+                                    let prepared = crate::distributed::prepare_startup_network(
+                                        network,
+                                        build_context.hold_policy,
+                                    );
+                                    drop(permit);
+                                    Ok(prepared)
+                                });
+                            let task_id = network_id.clone();
+                            (
+                                task_id,
+                                tokio::spawn(async move {
+                                    node.run_startup_network(network_id, registration, gate, prepare)
+                                        .await
+                                }),
+                            )
                         })
                         .collect::<Vec<_>>();
-                    let outcomes = futures_util::future::join_all(tasks).await;
-                    if let Some(restores) = restores {
-                        let _ = restores.await;
+                    let mut registered = 0;
+                    let mut retrying = 0;
+                    let mut failed = 0;
+                    for (network_id, task) in tasks {
+                        match task.await {
+                            Ok(crate::distributed::StartupOutcome::Registered) => registered += 1,
+                            Ok(crate::distributed::StartupOutcome::Retrying) => retrying += 1,
+                            Ok(crate::distributed::StartupOutcome::Failed(_)) => failed += 1,
+                            Err(error) => {
+                                failed += 1;
+                                nm_err!(
+                                    "[alert] Startup network {}: its startup task ended abnormally ({}); it stays pending, never registered with defaults",
+                                    network_id,
+                                    error
+                                );
+                            }
+                        }
                     }
-                    let registered = outcomes
-                        .iter()
-                        .filter(|outcome| matches!(outcome, Ok(Ok(()))))
-                        .count();
+                    if let Some(restores) = restores
+                        && let Err(error) = restores.await
+                    {
+                        nm_err!(
+                            "[alert] {}: installing the forced restores ended abnormally ({})",
+                            crate::central_backup::FORCE_RESTORE_ENV,
+                            error
+                        );
+                    }
+                    nm_log!(
+                        "[startup] Startup networks: {} registered, {} built again in the background, {} failed",
+                        registered,
+                        retrying,
+                        failed
+                    );
                     // Shadow feeds (off unless configured): copies of a
                     // source network's external sensory input for networks
                     // whose outputs drive nothing.
                     node.install_shadow_feeds_from_env().await;
                     node.rebalance_networks().await;
-                    // No startup network at all: stop, as a failed start
-                    // always did. One that failed beside others that run
-                    // was said with an [alert]; they go on.
+                    // No startup network registered nor being built again:
+                    // stop, as a failed start always did. One that failed
+                    // beside others was said with an [alert]; they go on,
+                    // and one whose files are not there yet runs once they
+                    // are.
                     anyhow::ensure!(
-                        registered > 0,
+                        registered + retrying > 0,
                         "no startup network could be registered ({} failed; see the [alert]s above)",
-                        outcomes.len()
+                        failed
                     );
                     anyhow::Ok(())
                 })?;
@@ -6892,7 +7255,7 @@ mod worker_command_queue_tests {
 mod startup_builder_tests {
     use super::{
         Cli, OrchestratorNetworkSpec, StartupBuildContext, StartupNetworkJob,
-        build_orchestrator_startup_network, load_network_config_or_snapshot,
+        build_orchestrator_startup_network, check_startup_spec, load_network_config_or_snapshot,
     };
     use crate::config::{LIFParams, NetworkConfig, STDPParams};
     use crate::deployment::ExecutionMode;
@@ -7078,12 +7441,13 @@ mod startup_builder_tests {
             "desired_aarnn_depth": 2,
         }))
         .expect("spec");
-        let budget = crate::distributed::StartupPrepareBudget::new(100);
+        let budget = crate::distributed::StartupPrepareBudget::new(100, 0);
         let (network, permit) = build_orchestrator_startup_network(
             &context,
-            StartupNetworkJob::Spec {
+            &StartupNetworkJob::Spec {
                 network_id: "fly".to_owned(),
                 spec: Box::new(spec),
+                contract: None,
             },
             &budget,
         )
@@ -7102,6 +7466,125 @@ mod startup_builder_tests {
             serde_json::from_str(&network.config_json).expect("registered");
         assert!(registered.deployment.has_mode(ExecutionMode::Sharded));
         assert!(!network.preload_only);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Review of #154, item 1: startup networks are built in parallel, so
+    /// two specs naming one legacy file (two networks restored from one
+    /// checkpoint, a shared configuration) migrate it at the same time.
+    /// The migration of a file is serialised and done once: every reader
+    /// gets the migrated checkpoint, the file is a whole one (never a
+    /// truncated temporary file renamed into place), only its `net` member
+    /// changed, and no temporary file is left.
+    #[test]
+    fn specs_sharing_a_legacy_file_migrate_it_once() {
+        let dir = temp_dir("shared-legacy");
+        let (_, text) = checkpoint(true);
+        let path = write(&dir, "shared.json", &text);
+        let start = std::sync::Arc::new(std::sync::Barrier::new(6));
+        let readers = (0..6)
+            .map(|_| {
+                let path = path.clone();
+                let start = std::sync::Arc::clone(&start);
+                std::thread::spawn(move || {
+                    start.wait();
+                    load_network_config_or_snapshot(&path).expect("loaded")
+                })
+            })
+            .collect::<Vec<_>>();
+        let loaded = readers
+            .into_iter()
+            .map(|reader| reader.join().expect("reader"))
+            .collect::<Vec<_>>();
+        let written = std::fs::read_to_string(&path).expect("file");
+        assert!(crate::runner::decode_snapshot_with_profile_backfill(&written).is_ok());
+        assert_eq!(outside_net(&written), outside_net(&text));
+        for (cfg, snapshot) in loaded {
+            assert!(cfg.deployment.has_mode(ExecutionMode::Distributed));
+            assert_eq!(snapshot.expect("checkpoint").json, written);
+        }
+        let leftovers = std::fs::read_dir(&dir)
+            .expect("dir")
+            .filter_map(Result::ok)
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name != "shared.json")
+            .collect::<Vec<_>>();
+        assert!(leftovers.is_empty(), "temporary files left: {leftovers:?}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Review of #154, item 3: what is wrong with a spec alone (an unknown
+    /// neuron model or learning rule, an I/O contract of its own that does
+    /// not parse) stops the start when it is planned, as it always did; a
+    /// contract that is not there yet is read when the network is built,
+    /// where its failure is tried again.
+    #[test]
+    fn spec_errors_stop_the_start_and_missing_files_are_tried_again() {
+        let dir = temp_dir("spec-errors");
+        let (_, text) = checkpoint(false);
+        let network = write(&dir, "net.json", &text);
+        let contract = write(&dir, "contract.json", "{\"num_sensory_neurons\": 3}");
+        let unreadable = write(&dir, "bad-contract.json", "{ not json");
+        let missing = dir.join("later.json").to_string_lossy().into_owned();
+        let args = Cli::try_parse_from(["aarnn_rust", "--orchestrator"]).expect("args");
+        let spec = |config_path: &str, model: &str, learning: &str| {
+            serde_json::from_value::<OrchestratorNetworkSpec>(serde_json::json!({
+                "network_id": "fly",
+                "network_path": network,
+                "config_path": config_path,
+                "neuron_model": model,
+                "learning_rule": learning,
+            }))
+            .expect("spec")
+        };
+        let planned = check_startup_spec(&args, "fly", &spec(&contract, "aarnn", "aarnn"))
+            .expect("a good spec");
+        assert_eq!(planned.expect("read when planned").num_sensory_neurons, 3);
+        for bad in [
+            spec(&contract, "hodgkin", "aarnn"),
+            spec(&contract, "aarnn", "backprop"),
+            spec(&unreadable, "aarnn", "aarnn"),
+        ] {
+            assert!(check_startup_spec(&args, "fly", &bad).is_err());
+        }
+        assert!(
+            check_startup_spec(&args, "fly", &spec(&missing, "aarnn", "aarnn"))
+                .expect("not there yet: not a spec error")
+                .is_none()
+        );
+
+        let context = context(args);
+        let budget = crate::distributed::StartupPrepareBudget::new(100, 0);
+        let failure = build_orchestrator_startup_network(
+            &context,
+            &StartupNetworkJob::Spec {
+                network_id: "fly".to_owned(),
+                spec: Box::new(spec(&missing, "aarnn", "aarnn")),
+                contract: None,
+            },
+            &budget,
+        )
+        .expect_err("its contract is not there yet");
+        assert!(failure.retry, "{}", failure.reason);
+        let gone = dir.join("gone.json").to_string_lossy().into_owned();
+        let failure = build_orchestrator_startup_network(
+            &context,
+            &StartupNetworkJob::Spec {
+                network_id: "fly".to_owned(),
+                spec: Box::new(
+                    serde_json::from_value(serde_json::json!({
+                        "network_id": "fly",
+                        "network_path": gone,
+                    }))
+                    .expect("spec"),
+                ),
+                contract: None,
+            },
+            &budget,
+        )
+        .expect_err("its file is not there yet");
+        assert!(failure.retry, "{}", failure.reason);
+        assert!(failure.reason.contains("gone.json"), "{}", failure.reason);
         let _ = std::fs::remove_dir_all(dir);
     }
 }
@@ -7216,6 +7699,9 @@ mod startup_snapshot_io_tests {
             json,
             metadata: None,
         };
+        // A resize decodes the checkpoint in full: the caller is told first
+        // (it grows its share of the startup memory budget).
+        let mut full_decodes = 0;
         let first = apply_startup_io_contract(
             &mut first_config,
             Some(startup(source.clone())),
@@ -7223,6 +7709,7 @@ mod startup_snapshot_io_tests {
             "lif",
             "stdp",
             "v2",
+            &mut |_, _| full_decodes += 1,
         )
         .expect("apply first startup contract")
         .expect("aligned snapshot")
@@ -7234,10 +7721,12 @@ mod startup_snapshot_io_tests {
             "lif",
             "stdp",
             "v2",
+            &mut |_, _| full_decodes += 1,
         )
         .expect("apply second startup contract")
         .expect("aligned snapshot")
         .json;
+        assert_eq!(full_decodes, 2);
 
         assert_eq!(first, second, "snapshot alignment must be reproducible");
         assert_eq!(first_config.num_sensory_neurons, 32);
