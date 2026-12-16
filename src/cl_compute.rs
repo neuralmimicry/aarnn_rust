@@ -495,11 +495,93 @@ pub struct OpenCLManager {
 }
 
 const PROGRAM_SOURCE: &str = r#"
-// Rust's f64::clamp keeps NaN; OpenCL fmin/fmax would replace it with a
-// bound. The membrane kernels use this helper wherever the CPU reference in
-// neuron_kernels.rs calls clamp on a value that may be non-finite.
+// Bit-exact with the CPU: no fused multiply-add. Every a * b + c rounds twice,
+// as Rust computes it.
+#pragma OPENCL FP_CONTRACT OFF
+
+// Rust's f64::clamp: x < lo gives lo, x > hi gives hi, anything else
+// (including NaN) is x unchanged. OpenCL fmin/fmax would replace NaN.
 inline double clamp_rs(double x, double lo, double hi) {
-    return isnan(x) ? x : fmin(fmax(x, lo), hi);
+    return x < lo ? lo : (x > hi ? hi : x);
+}
+
+inline float clamp_rs_f(float x, float lo, float hi) {
+    return x < lo ? lo : (x > hi ? hi : x);
+}
+
+// x * 2^n, the libm crate's scalbn (generic/scalbn.rs) step for step.
+inline double aarnn_scalbn(double x, int n) {
+    if (n > 1023) {
+        x *= as_double(0x7fe0000000000000UL);
+        n -= 1023;
+        if (n > 1023) {
+            x *= as_double(0x7fe0000000000000UL);
+            n -= 1023;
+            if (n > 1023) n = 1023;
+        }
+    } else if (n < -1022) {
+        // 2^-1022 * 2^53: keeps the final multiply out of double rounding.
+        x *= as_double(0x0360000000000000UL);
+        n += 969;
+        if (n < -1022) {
+            x *= as_double(0x0360000000000000UL);
+            n += 969;
+            if (n < -1022) n = -1022;
+        }
+    }
+    return x * as_double(((ulong)(0x3ff + n)) << 52);
+}
+
+// e^x exactly as the libm crate computes it (math/exp.rs, FreeBSD e_exp.c).
+// The CPU reference calls libm::exp, so device and host results are
+// bit-identical; device exp() differs in the last bit for some inputs.
+inline double aarnn_exp(double x) {
+    const double ln2hi = as_double(0x3fe62e42fee00000UL);
+    const double ln2lo = as_double(0x3dea39ef35793c76UL);
+    const double invln2 = as_double(0x3ff71547652b82feUL);
+    const double p1 = as_double(0x3fc555555555553eUL);
+    const double p2 = as_double(0xbf66c16c16bebd93UL);
+    const double p3 = as_double(0x3f11566aaf25de2cUL);
+    const double p4 = as_double(0xbebbbd41c5d26bf1UL);
+    const double p5 = as_double(0x3e66376972bea4d0UL);
+    uint hx = (uint)(as_ulong(x) >> 32);
+    int sign = (int)(hx >> 31);
+    hx &= 0x7fffffffU;
+    if (hx >= 0x4086232bU) {
+        if (isnan(x)) return x;
+        if (x > as_double(0x40862e42fefa39efUL)) return x * as_double(0x7fe0000000000000UL);
+        if (x < as_double(0xc0874910d52d3051UL)) return 0.0;
+    }
+    double hi;
+    double lo;
+    int k;
+    if (hx > 0x3fd62e42U) {
+        if (hx >= 0x3ff0a2b2U) {
+            k = (int)(invln2 * x + (sign != 0 ? -0.5 : 0.5));
+        } else {
+            k = 1 - sign - sign;
+        }
+        hi = x - (double)k * ln2hi;
+        lo = (double)k * ln2lo;
+        x = hi - lo;
+    } else if (hx > 0x3e300000U) {
+        k = 0;
+        hi = x;
+        lo = 0.0;
+    } else {
+        return 1.0 + x;
+    }
+    double xx = x * x;
+    double c = x - xx * (p1 + xx * (p2 + xx * (p3 + xx * (p4 + xx * p5))));
+    double y = 1.0 + (x * c / (2.0 - c) - lo + hi);
+    return k == 0 ? y : aarnn_scalbn(y, k);
+}
+
+// Certification probe for aarnn_exp (not dispatched by the simulation).
+kernel void aarnn_exp_probe(global const double* x, global double* y, const int n) {
+    size_t id = get_global_id(0);
+    if (id >= (size_t)n) return;
+    y[id] = aarnn_exp(x[id]);
 }
 
 // LIF neuron step kernel
@@ -952,8 +1034,8 @@ inline double nmda_mg_gate(
     double peak_drive
 ) {
     if (!isfinite(v)) v = v_rest;
-    v = fmin(fmax(v, -200.0), 200.0);
-    double b = 1.0 / (1.0 + mg_over_kd * exp(-slope * v));
+    v = clamp_rs(v, -200.0, 200.0);
+    double b = 1.0 / (1.0 + mg_over_kd * aarnn_exp(-slope * v));
     return fmax(b * (e_rev - v) / peak_drive, 0.0);
 }
 
@@ -978,7 +1060,8 @@ kernel void syn_filter(
     const double decay_nmda,
     const double decay_gaba,
     const double nmda_ratio,
-    const double syn_gain
+    const double syn_gain,
+    const double neuromod_gain
 ) {
     size_t id = get_global_id(0);
     double val = i_acc[id];
@@ -993,14 +1076,15 @@ kernel void syn_filter(
     } else {
         double nmda_gate = 1.0;
         if (nmda_voltage_sensitivity > 0.0) {
-            double x = clamp(nmda_voltage_sensitivity * (vmem[id] + 40.0), -60.0, 60.0);
-            nmda_gate = 1.0 / (1.0 + exp(-x));
+            double x = clamp_rs(nmda_voltage_sensitivity * (vmem[id] + 40.0), -60.0, 60.0);
+            nmda_gate = 1.0 / (1.0 + aarnn_exp(-x));
         }
         nmda[id] = nmda[id] * decay_nmda + exc * nmda_ratio * nmda_gate;
         nmda_current = nmda[id];
     }
     gaba[id] = gaba[id] * decay_gaba + inh;
-    i_acc[id] = (ampa[id] + nmda_current - gaba[id]) * syn_gain;
+    // Two multiplications in the CPU order (apply_synaptic_filter).
+    i_acc[id] = (ampa[id] + nmda_current - gaba[id]) * syn_gain * neuromod_gain;
 }
 
 // Short-term plasticity (STP) update kernel
@@ -1065,13 +1149,14 @@ kernel void release_decision(
     // until the final delta cast; changing that cast point can flip a boundary
     // decision for an otherwise identical event stream.
     float draw = (float)((double)aarnn_mix64(draw_seed) / 18446744073709551615.0);
-    float base = clamp(base_probability, 0.0f, 1.0f);
-    float spread = clamp(heterogeneity, 0.0f, 1.0f);
+    float base = clamp_rs_f(base_probability, 0.0f, 1.0f);
+    float spread = clamp_rs_f(heterogeneity, 0.0f, 1.0f);
     float probability = base;
-    if (spread > 0.0) {
+    // The reference returns base only when heterogeneity <= 0 (NaN spreads).
+    if (!(spread <= 0.0f)) {
         double individual = (double)aarnn_mix64(syn_seed) / 18446744073709551615.0;
-        float delta = (float)((2.0 * individual) - 1.0) * spread;
-        probability = clamp(base + delta, 0.0f, 1.0f);
+        float delta = (float)((individual * 2.0) - 1.0) * spread;
+        probability = clamp_rs_f(base + delta, 0.0f, 1.0f);
     }
     decisions[id] = (char)(draw <= probability);
 }
