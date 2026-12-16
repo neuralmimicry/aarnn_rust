@@ -53,8 +53,12 @@ pub struct PolicyInputs<'a> {
     pub gail_seen: &'a BTreeMap<String, GailSeen>,
     /// Reads a process's argument vector.
     pub cmdline: Box<dyn Fn(u32) -> Option<Vec<String>> + 'a>,
-    /// The holder's own streaming-multiprocessor share (percent), when known.
-    pub holder_sm_pct: Option<u32>,
+    /// The holder's own streaming-multiprocessor share (percent) per GPU
+    /// index, when known.
+    pub holder_sm_pct: BTreeMap<u32, u32>,
+    /// nm-gpu runs in another pid namespace than nvidia-smi's pids (a
+    /// container): processes and lease holders cannot be matched.
+    pub foreign_pid_namespace: bool,
 }
 
 /// The policy's view of one GPU.
@@ -169,6 +173,20 @@ pub fn is_gail(app: &ComputeApp, cmdline: Option<&[String]>, config: &Config) ->
     })
 }
 
+/// `true` when neither nvidia-smi's process name nor the proc tree tells
+/// what the process is: nvidia-smi prints `[Not Found]` (or nothing) for a
+/// pid outside its namespace, and the proc entry is missing or unreadable.
+/// It may be one of Gail's servers, so it is treated like one whose
+/// `--fit` is unknown.
+pub fn is_unidentifiable(app: &ComputeApp, cmdline: Option<&[String]>) -> bool {
+    let name = app.process_name.trim();
+    let unnamed = name.is_empty()
+        || name.eq_ignore_ascii_case("[not found]")
+        || name.eq_ignore_ascii_case("[n/a]")
+        || name.eq_ignore_ascii_case("n/a");
+    unnamed && cmdline.is_none_or(|args| args.is_empty())
+}
+
 /// `true` when the process is a llama.cpp server.
 pub fn is_llama_server(app: &ComputeApp, cmdline: Option<&[String]>) -> bool {
     basename(&app.process_name) == "llama-server"
@@ -250,6 +268,12 @@ pub fn assess(inputs: &PolicyInputs<'_>, gpu: &Gpu, request: &Request<'_>) -> Gp
     if let Some(reason) = denied(config, request.purpose, gpu) {
         blockers.push(reason);
     }
+    if inputs.foreign_pid_namespace {
+        blockers.push(
+            "running in a container: nvidia-smi reports host pids, so Gail's servers and lease holders cannot be matched; decide on the host and pass the GPU in (NM_GPU_CONTAINER=0 for a --pid=host container)"
+                .to_string(),
+        );
+    }
     if let Some(error) = &inventory.smi_error {
         blockers.push(format!("GPU state unknown: {error}"));
     } else if let Some(error) = &inventory.apps_error {
@@ -267,6 +291,14 @@ pub fn assess(inputs: &PolicyInputs<'_>, gpu: &Gpu, request: &Request<'_>) -> Gp
         if is_gail(app, args, config) {
             gail_resident_mib += app.used_mib.unwrap_or(0);
             gail_pids.push(app.pid);
+        }
+        if is_unidentifiable(app, args) && !config.allow_with_fit {
+            fit_pids.push(app.pid);
+            blockers.push(format!(
+                "compute process pid {} cannot be identified (it may be a Gail server that resizes itself); allow_with_fit = true overrides",
+                app.pid
+            ));
+            continue;
         }
         if is_llama_server(app, args) && !config.allow_with_fit {
             match args {
@@ -316,7 +348,9 @@ pub fn assess(inputs: &PolicyInputs<'_>, gpu: &Gpu, request: &Request<'_>) -> Gp
     if free.is_none() && inventory.smi_error.is_none() {
         blockers.push("free VRAM not reported".to_string());
     }
-    if free.is_some() && spare_mib < request.need_mib as i64 {
+    // A request beyond i64 is more than any GPU has.
+    let need = i64::try_from(request.need_mib).unwrap_or(i64::MAX);
+    if free.is_some() && spare_mib < need {
         blockers.push(format!(
             "needs {} MiB, spare {} MiB (free {} + own {} - margin {} - Gail planned {} - leases {})",
             request.need_mib,
@@ -330,10 +364,12 @@ pub fn assess(inputs: &PolicyInputs<'_>, gpu: &Gpu, request: &Request<'_>) -> Gp
     }
 
     let holder_here = holder_credit_mib > 0;
-    let utilization_pct = gpu.utilization_pct.map(|util| match inputs.holder_sm_pct {
-        Some(own) if holder_here => util.saturating_sub(own),
-        _ => util,
-    });
+    let utilization_pct =
+        gpu.utilization_pct
+            .map(|util| match inputs.holder_sm_pct.get(&gpu.index) {
+                Some(&own) if holder_here => util.saturating_sub(own),
+                _ => util,
+            });
     if let Some(util) = utilization_pct
         && util > config.max_util_pct
     {
@@ -497,6 +533,7 @@ mod tests {
         seen: BTreeMap<String, GailSeen>,
         cmdline: fn(u32) -> Option<Vec<String>>,
         holder_sm: Option<u32>,
+        foreign: bool,
     }
 
     impl Case {
@@ -511,6 +548,7 @@ mod tests {
                 seen: BTreeMap::new(),
                 cmdline: sm00_cmdlines,
                 holder_sm: None,
+                foreign: false,
             }
         }
 
@@ -523,7 +561,8 @@ mod tests {
                 leases: &self.leases,
                 gail_seen: &self.seen,
                 cmdline: Box::new(cmdline),
-                holder_sm_pct: self.holder_sm,
+                holder_sm_pct: self.holder_sm.map(|sm| (0, sm)).into_iter().collect(),
+                foreign_pid_namespace: self.foreign,
             };
             decide(
                 &inputs,
@@ -734,6 +773,45 @@ mod tests {
             "{}",
             decision.reason
         );
+    }
+
+    #[test]
+    fn an_unidentifiable_compute_process_blocks() {
+        // nvidia-smi names a pid it cannot see "[Not Found]"; no proc entry.
+        let mut inventory = sm00(10);
+        inventory.apps.push(ComputeApp {
+            gpu_uuid: UUID.into(),
+            pid: 4242,
+            process_name: "[Not Found]".into(),
+            used_mib: Some(2000),
+        });
+        let mut case = Case::new(inventory);
+        let decision = case.decide("aarnn", 512, None);
+        assert_eq!(decision.outcome, Outcome::NotSpare);
+        assert!(
+            decision.reason.contains("pid 4242 cannot be identified"),
+            "{}",
+            decision.reason
+        );
+        assert!(decision.gpus[0].fit_pids.contains(&4242));
+        case.config.allow_with_fit = true;
+        assert!(!case.decide("aarnn", 512, None).reason.contains("4242"));
+    }
+
+    #[test]
+    fn inside_a_container_nothing_is_spare() {
+        let mut case = Case::new(sm00(10));
+        case.foreign = true;
+        let decision = case.decide("aarnn", 512, None);
+        assert_eq!(decision.outcome, Outcome::NotSpare);
+        assert!(decision.reason.contains("container"), "{}", decision.reason);
+    }
+
+    #[test]
+    fn a_need_beyond_i64_is_not_spare() {
+        let case = Case::new(sm00(10));
+        let decision = case.decide("aarnn", u64::MAX, None);
+        assert_eq!(decision.outcome, Outcome::NotSpare);
     }
 
     #[test]

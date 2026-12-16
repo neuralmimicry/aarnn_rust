@@ -337,7 +337,8 @@ fn a_signal_holder_gets_sigusr2() {
                 mib: 1,
                 uuid: UUID.into(),
                 device_index: 0,
-                uid: 0,
+                // Only entries carrying the file owner's uid count.
+                uid: nm_gpu::host::current_uid(),
                 time_unix: 0,
                 notify: nm_gpu::Notify::Signal,
             },

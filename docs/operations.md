@@ -122,15 +122,25 @@ leases and a margin (`margin_mib`, default 1024) still leave the requested
 MiB free; when its mean utilisation is at most `max_util_pct` (default 80);
 and when no llama-server on it may resize itself at its next start (`--fit`,
 or `-ngl`/`--ctx-size` left to llama.cpp's default fit) unless
-`allow_with_fit = true`. The policy file is `/etc/neuralmimicry/nm-gpu.toml`
+`allow_with_fit = true`. A compute process nm-gpu cannot identify (no
+process name from nvidia-smi and no readable proc entry) counts as such a
+server. Inside a container nothing is spare: nvidia-smi reports host pids,
+which cannot be matched with the container's, so decide on the host and pass
+the GPU in (`NM_GPU_CONTAINER=0` declares a `--pid=host` container). The
+policy file is `/etc/neuralmimicry/nm-gpu.toml`
 (example in `/usr/share/doc/aarnn-rust/nm-gpu.toml.example`); it must be
 readable by the programs that ask, because an unreadable or invalid file makes
 nothing spare.
 
 Leases and release requests live in `/run/nm-gpu` (mode 1777, created by
 `/usr/lib/tmpfiles.d/nm-gpu.conf`). A lease whose pid has exited is ignored.
-Holders poll the request files; holders that leased with `--notify signal`
-also receive SIGUSR2. Gail's model rotation can run `nm-gpu release-request`
+The directory is writable by everyone, so a file counts only when it is a
+regular file owned by the uid in its name, and an ordinary user's lease only
+while its pid is that user's (root's may name any pid). Holders poll the
+request files (each user's requests of the last 10 minutes are kept, so a
+second request does not hide the first); holders that leased with
+`--notify signal` also receive SIGUSR2, and only on a pid the lease's owner
+may claim. Gail's model rotation can run `nm-gpu release-request`
 before it loads a model.
 
 ## Step cost: dense passes and slow maintenance
