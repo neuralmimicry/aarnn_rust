@@ -141,7 +141,12 @@ pub fn log_compute_cpu_fallback(stage: &'static str, reason: &'static str) {
     let count = CPU_REFERENCE_FALLBACK_COUNT
         .fetch_add(1, Ordering::Relaxed)
         .saturating_add(1);
-    if count <= 8 || count.is_power_of_two() {
+    // NM_COMPUTE_FALLBACK_LOG_ALL=1 logs every transition, so a per-stage
+    // tally shows which device stages never run (read once per process).
+    static LOG_ALL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let log_all =
+        *LOG_ALL.get_or_init(|| parse_env_bool("NM_COMPUTE_FALLBACK_LOG_ALL") == Some(true));
+    if count <= 8 || count.is_power_of_two() || log_all {
         nm_err!(
             "[warn][compute.backend] transition=CPU_reference_fallback stage={stage} reason={reason} transition_count={count}"
         );

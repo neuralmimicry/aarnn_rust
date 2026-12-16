@@ -6618,11 +6618,13 @@ impl Runner {
 
     #[cfg(feature = "opencl")]
     fn sync_cl_w_in_to_gpu(&mut self) -> bool {
-        let (Some(cl), Some(buf)) = (&self.cl, &mut self.cl_w_in) else {
+        let Some(cl) = &self.cl else {
             return false;
         };
         let size = self.w_in.len();
-        let need_recreate = self.cl_w_in_size != size;
+        // Allocate on first use as well as on a resize: the buffer starts as
+        // `None` and is dropped whenever the compute manager changes.
+        let need_recreate = self.cl_w_in.is_none() || self.cl_w_in_size != size;
         if !need_recreate && !self.cl_w_in_dirty {
             return true;
         }
@@ -6637,10 +6639,13 @@ impl Runner {
             }) else {
                 return false;
             };
-            *buf = new_buf;
+            self.cl_w_in = Some(new_buf);
             self.cl_w_in_size = size;
             self.cl_w_in_dirty = true;
         }
+        let Some(buf) = self.cl_w_in.as_mut() else {
+            return false;
+        };
         let Some(slice) = self.w_in.as_slice() else {
             return false;
         };
@@ -6854,42 +6859,45 @@ impl Runner {
 
     #[cfg(feature = "opencl")]
     fn sync_cl_w_out_to_gpu(&mut self) -> bool {
-        if let (Some(cl), Some(buf)) = (&self.cl, &mut self.cl_w_out) {
-            let size = self.w_out.len();
-            if self.cl_w_out_size == size && !self.cl_w_out_dirty {
-                return true;
-            }
-            if self.cl_w_out_size != size {
-                if let Ok(new_buf) = unsafe {
-                    Buffer::create(
-                        &cl.context,
-                        CL_MEM_READ_WRITE,
-                        size * std::mem::size_of::<f64>(),
-                        ptr::null_mut(),
-                    )
-                } {
-                    *buf = new_buf;
-                    self.cl_w_out_size = size;
-                    self.cl_w_out_dirty = true;
-                } else {
-                    return false;
-                }
-            }
-            let Some(slice) = self.w_out.as_slice() else {
+        let Some(cl) = &self.cl else {
+            return false;
+        };
+        let size = self.w_out.len();
+        // As for `w_in`: allocate on first use, not only on a resize.
+        let need_recreate = self.cl_w_out.is_none() || self.cl_w_out_size != size;
+        if !need_recreate && !self.cl_w_out_dirty {
+            return true;
+        }
+        if need_recreate {
+            let Ok(new_buf) = (unsafe {
+                Buffer::create(
+                    &cl.context,
+                    CL_MEM_READ_WRITE,
+                    size * std::mem::size_of::<f64>(),
+                    ptr::null_mut(),
+                )
+            }) else {
                 return false;
             };
-            match unsafe { cl.queue.enqueue_write_buffer(buf, CL_TRUE, 0, slice, &[]) } {
-                Ok(()) => {
-                    self.cl_w_out_dirty = false;
-                    true
-                }
-                Err(e) => {
-                    nm_log!("[warn] OpenCL sync_cl_w_out write failed: {:?}", e);
-                    false
-                }
+            self.cl_w_out = Some(new_buf);
+            self.cl_w_out_size = size;
+            self.cl_w_out_dirty = true;
+        }
+        let Some(buf) = self.cl_w_out.as_mut() else {
+            return false;
+        };
+        let Some(slice) = self.w_out.as_slice() else {
+            return false;
+        };
+        match unsafe { cl.queue.enqueue_write_buffer(buf, CL_TRUE, 0, slice, &[]) } {
+            Ok(()) => {
+                self.cl_w_out_dirty = false;
+                true
             }
-        } else {
-            false
+            Err(e) => {
+                nm_log!("[warn] OpenCL sync_cl_w_out write failed: {:?}", e);
+                false
+            }
         }
     }
 
@@ -14542,7 +14550,7 @@ impl Runner {
                             && !self.net.use_aarnn_delays)
                     {
                         // Dense path acceleration
-                        self.sync_cl_w_in_to_gpu();
+                        let w_in_ready = self.sync_cl_w_in_to_gpu();
                         // Need sensory spikes on GPU
                         let s_len = num_sensory_neurons;
                         if self.cl_s_t.is_none() || self.cl_s_t_size != s_len {
@@ -14566,7 +14574,11 @@ impl Runner {
                         if use_stp {
                             self.sync_cl_stp_sensory();
                         }
-                        let w_buf_opt = self.cl_w_in.as_ref();
+                        let w_buf_opt = if w_in_ready {
+                            self.cl_w_in.as_ref()
+                        } else {
+                            None
+                        };
                         let s_buf_ptr = self.cl_s_t.as_mut().map(|b| b as *mut Buffer<i8>);
                         let h0_buf_ptr = self
                             .cl_buffers_h
@@ -18351,7 +18363,7 @@ impl Runner {
                         && !self.net.use_aarnn_delays)
                 {
                     if num_hidden_layers > 0 {
-                        self.sync_cl_w_out_to_gpu();
+                        let w_out_ready = self.sync_cl_w_out_to_gpu();
                         self.sync_cl_buffers(out_conn_layer, false);
                         self.sync_cl_buffers(0, true);
                         if use_synaptic_filter {
@@ -18361,7 +18373,11 @@ impl Runner {
                             self.sync_cl_stp_layer(out_conn_layer);
                         }
 
-                        let cl_out_opt = self.cl_w_out.as_ref();
+                        let cl_out_opt = if w_out_ready {
+                            self.cl_w_out.as_ref()
+                        } else {
+                            None
+                        };
                         let buf_last_ptr =
                             if let Some(Some(b)) = self.cl_buffers_h.get(out_conn_layer) {
                                 Some(b as *const CLBuffers)

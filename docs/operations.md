@@ -170,6 +170,11 @@ energy always run on the CPU. The backend that won the start-up latency probe
 is remembered in `~/.cache/aarnn/gpu-probe-*.json` (`NM_GPU_PROBE_CACHE=0`
 turns that off); the gate still runs every time.
 
+A device stage that cannot run falls back to the CPU and logs
+`transition=CPU_reference_fallback stage=...` (the first 8, then at powers of
+two). `NM_COMPUTE_FALLBACK_LOG_ALL=1` logs every one, so a per-stage tally
+shows which stages never reach the device.
+
 ## Step cost: dense passes and slow maintenance
 
 `Runner::step` touches every dense weight matrix in a few places: long-term
