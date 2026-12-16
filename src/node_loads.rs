@@ -70,7 +70,13 @@ fn usable_headroom_now() -> Option<u64> {
 /// a node's room for a large network by the same rule from its heartbeat.
 pub fn usable_share_of_headroom(headroom: u64, limit: Option<u64>) -> u64 {
     let warn_band = crate::monitor::memory_warn_band_bytes(limit);
-    headroom.saturating_sub(warn_band) / 100 * HEADROOM_SHARE_PERCENT
+    usable_share(headroom.saturating_sub(warn_band))
+}
+
+/// The part of `bytes` of headroom that loads may use: an allocation of
+/// `bytes` lowers [`usable_share_of_headroom`] by this much.
+pub fn usable_share(bytes: u64) -> u64 {
+    bytes / 100 * HEADROOM_SHARE_PERCENT
 }
 
 /// `NM_NODE_LOAD_BUDGET_MB`, else [`usable_headroom_now`], sampled while no

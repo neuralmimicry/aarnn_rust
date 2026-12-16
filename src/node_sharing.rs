@@ -198,39 +198,61 @@ pub fn usable_memory(resources: &Resources) -> Option<u64> {
     })
 }
 
-/// A node's memory for loads, from its heartbeats.
+/// A node's memory for loads, from its heartbeats. All of it is in the
+/// usable share ([`crate::node_loads::usable_share`]): an allocation of `n`
+/// bytes lowers `usable` by `usable_share(n)`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct NodeMemory {
     /// What loads may take now: [`usable_memory`].
     pub usable: u64,
-    /// What the loads running on the node have already taken of the
-    /// memory it had for loads, which they give back when they end (their
-    /// runners then take their steady footprint, counted in
-    /// [`QueuedLoads::steady`]).
-    pub released: u64,
+    /// What the loads running on the node have taken of `usable` so far,
+    /// which they give back when they end (their runners then keep their
+    /// steady footprint, counted in [`QueuedLoads::steady`]): the drop
+    /// since its last heartbeat with no load running. `None`: no such
+    /// sample.
+    pub taken: Option<u64>,
+    /// The running loads' estimated peaks together (`load_bytes_running`),
+    /// in bytes: what they can have taken at most.
+    pub running_peaks: u64,
+}
+
+impl NodeMemory {
+    /// What the running loads give back when they end, of `usable`: what
+    /// they have taken, at most their peaks. With no idle sample (an
+    /// orchestrator restarted while the node loaded), only running loads
+    /// still in the node's queue (`queued_peaks`) are taken to hold their
+    /// peaks: one that is not, an import the orchestrator no longer tracks,
+    /// gives nothing back, since its runner is not counted either.
+    fn released(&self, queued_peaks: u64) -> u64 {
+        let most = crate::node_loads::usable_share(self.running_peaks);
+        match self.taken {
+            Some(taken) => taken.min(most),
+            None => crate::node_loads::usable_share(self.running_peaks.min(queued_peaks)),
+        }
+    }
 }
 
 /// A node's memory for loads: [`usable_memory`] now, and what its running
-/// loads will give back. `idle_usable` is its usable memory as of its last
-/// heartbeat with no load running: what the running loads have taken is
-/// the drop since then, at most their estimated peaks
-/// (`load_bytes_running`). Without that sample (an orchestrator restarted
-/// while the node loaded) they are taken to hold their whole peaks. A load
-/// that ended while another ran is in neither the sample nor the queue, so
-/// the sample can be high by its steady footprint; the peaks bound it.
-/// `None` when the node reports no memory limit.
+/// loads have taken of it. `idle_usable` is its usable memory as of its
+/// last heartbeat with no load running, less the runners of loads applied
+/// since while others ran (the worker starts the next load as soon as one
+/// ends, so no heartbeat in between reports none running). `None` when the
+/// node reports no memory limit.
 pub fn node_memory(resources: &Resources, idle_usable: Option<u64>) -> Option<NodeMemory> {
     let usable = usable_memory(resources)?;
-    let released = if resources.loads_running > 0 {
-        idle_usable
-            .map_or(resources.load_bytes_running, |idle| {
-                idle.saturating_sub(usable)
-            })
-            .min(resources.load_bytes_running)
+    Some(if resources.loads_running > 0 {
+        NodeMemory {
+            usable,
+            taken: idle_usable.map(|idle| idle.saturating_sub(usable)),
+            running_peaks: resources.load_bytes_running,
+        }
     } else {
-        0
-    };
-    Some(NodeMemory { usable, released })
+        NodeMemory {
+            usable,
+            taken: Some(0),
+            running_peaks: 0,
+        }
+    })
 }
 
 /// The loads queued for a node and not yet reported applied (waiting,
@@ -251,6 +273,14 @@ impl QueuedLoads {
             peak,
             steady: steady.map_or(peak, |steady| steady.min(peak)),
         }
+    }
+
+    /// The same load of a network the node already runs (a reload, or the
+    /// refresh of a warm copy from a newer backup): its new runner replaces
+    /// the one already in the node's memory, so it keeps nothing more once
+    /// applied. Its peak still counts while it imports.
+    pub fn replacing(self) -> Self {
+        Self { steady: 0, ..self }
     }
 }
 
@@ -296,10 +326,15 @@ pub enum Preference {
         avoided: Vec<String>,
         queued: bool,
     },
-    /// No other candidate could ever take it (or there is none): it shares
-    /// a protected node, candidates unchanged. `others`: the candidates that
-    /// host no protected primary, all too small for it.
+    /// No other candidate could take it even once its queued loads are
+    /// done (or there is none): it shares a protected node. `candidates`:
+    /// those with the most room, so a protected node with room comes before
+    /// an other node without it (that node's load budget would start the
+    /// load alone into memory pressure); all of them when none has room.
+    /// `others`: the candidates that host no protected primary, all too
+    /// small for it.
     Shared {
+        candidates: Vec<(String, f32)>,
         protected: Vec<String>,
         others: Vec<String>,
     },
@@ -342,19 +377,18 @@ pub fn prefer_off_protected(
     if protected.is_empty() {
         return Preference::Unchanged;
     }
-    let others = candidates
+    let rooms = candidates
         .iter()
-        .filter(|(node_id, _)| !avoid.contains(node_id))
         .map(|candidate| (candidate.clone(), room(&candidate.0)))
         .collect::<Vec<_>>();
-    let with = |wanted: Room| {
-        others
+    let with = |wanted: Room, protected: bool| {
+        rooms
             .iter()
-            .filter(|(_, room)| *room == wanted)
+            .filter(|((node_id, _), room)| *room == wanted && avoid.contains(node_id) == protected)
             .map(|(candidate, _)| candidate.clone())
             .collect::<Vec<_>>()
     };
-    let now = with(Room::Now);
+    let now = with(Room::Now, false);
     if !now.is_empty() {
         return Preference::Avoided {
             candidates: now,
@@ -362,7 +396,7 @@ pub fn prefer_off_protected(
             queued: false,
         };
     }
-    let queued = with(Room::Queued);
+    let queued = with(Room::Queued, false);
     if !queued.is_empty() {
         return Preference::Avoided {
             candidates: queued,
@@ -370,11 +404,18 @@ pub fn prefer_off_protected(
             queued: true,
         };
     }
+    let shared = [Room::Now, Room::Queued]
+        .into_iter()
+        .map(|wanted| with(wanted, true))
+        .find(|nodes| !nodes.is_empty())
+        .unwrap_or_else(|| candidates.to_vec());
     Preference::Shared {
+        candidates: shared,
         protected,
-        others: others
-            .into_iter()
-            .map(|((node_id, _), _)| node_id)
+        others: candidates
+            .iter()
+            .filter(|(node_id, _)| !avoid.contains(node_id))
+            .map(|(node_id, _)| node_id.clone())
             .collect(),
     }
 }
@@ -397,8 +438,8 @@ pub fn room_for(memory: Option<NodeMemory>, queued: QueuedLoads, need: u64) -> R
     }
     let after = memory
         .usable
-        .saturating_add(memory.released)
-        .saturating_sub(queued.steady);
+        .saturating_add(memory.released(queued.peak))
+        .saturating_sub(crate::node_loads::usable_share(queued.steady));
     if after >= need {
         Room::Queued
     } else {
@@ -543,7 +584,8 @@ mod tests {
         let idle = |usable| {
             Some(NodeMemory {
                 usable,
-                released: 0,
+                taken: Some(0),
+                running_peaks: 0,
             })
         };
         let queued = |peak, steady| QueuedLoads::of(peak, Some(steady));
@@ -556,7 +598,8 @@ mod tests {
             room_for(idle(8 * gib), queued(4 * gib, 2 * gib), 4 * gib),
             Room::Now
         );
-        // Not beside a queued 5 GiB peak, but beside the 2 GiB it keeps.
+        // Not beside a queued 5 GiB peak, but beside the 2 GiB it keeps
+        // (1.6 GiB of the usable share).
         assert_eq!(
             room_for(idle(8 * gib), queued(5 * gib, 2 * gib), 4 * gib),
             Room::Queued
@@ -564,34 +607,54 @@ mod tests {
         // Review of #155, round 2, item 2: what the queued loads keep counts
         // once they are done.
         assert_eq!(
-            room_for(idle(8 * gib), queued(5 * gib, 5 * gib), 4 * gib),
+            room_for(idle(8 * gib), queued(6 * gib, 6 * gib), 4 * gib),
             Room::Never
         );
         assert_eq!(
             room_for(idle(3 * gib), QueuedLoads::default(), 4 * gib),
             Room::Never
         );
-        // Round 2, item 1: an import under way has taken 4 GiB of the node's
-        // memory and gives back all but the 1 GiB its runner keeps.
-        let importing = Some(NodeMemory {
-            usable: 3 * gib,
-            released: 4 * gib,
-        });
+        // Round 3, item 3: a reload of a network the node runs replaces its
+        // runner, so it keeps nothing more once applied.
         assert_eq!(
-            room_for(importing, queued(4 * gib, gib), 4 * gib),
+            room_for(idle(8 * gib), queued(6 * gib, 6 * gib).replacing(), 4 * gib),
+            Room::Queued
+        );
+        // Round 2, item 1: an import with a 4 GiB peak has taken all of it
+        // (3.2 GiB of the usable share) and gives back all but what its
+        // 1 GiB runner keeps.
+        let importing = |taken| {
+            Some(NodeMemory {
+                usable: 3 * gib,
+                taken,
+                running_peaks: 4 * gib,
+            })
+        };
+        let all_of_it = Some(crate::node_loads::usable_share(4 * gib));
+        assert_eq!(
+            room_for(importing(all_of_it), queued(4 * gib, gib), 4 * gib),
             Room::Queued
         );
         assert_eq!(
-            room_for(
-                Some(NodeMemory {
-                    usable: 3 * gib,
-                    released: 0
-                }),
-                queued(4 * gib, gib),
-                4 * gib
-            ),
+            room_for(importing(Some(0)), queued(4 * gib, gib), 4 * gib),
             Room::Never,
             "without what the import gives back"
+        );
+        // What it gives back is at most its peak.
+        assert_eq!(
+            room_for(importing(Some(9 * gib)), queued(4 * gib, 3 * gib), 4 * gib),
+            Room::Never
+        );
+        // Round 3, item 2: with no idle sample, a running load in the queue
+        // is taken to hold its peak; one the orchestrator no longer tracks
+        // (not in the queue, its runner not counted either) gives nothing.
+        assert_eq!(
+            room_for(importing(None), queued(4 * gib, gib), 4 * gib),
+            Room::Queued
+        );
+        assert_eq!(
+            room_for(importing(None), QueuedLoads::default(), 4 * gib),
+            Room::Never
         );
         // An unknown steady footprint counts as the whole peak.
         assert_eq!(QueuedLoads::of(4 * gib, None).steady, 4 * gib);
@@ -599,7 +662,7 @@ mod tests {
     }
 
     #[test]
-    fn what_running_loads_give_back_is_what_they_took_since_the_node_was_idle() {
+    fn what_running_loads_have_taken_is_the_drop_since_the_node_was_idle() {
         let gib = 1u64 << 30;
         let limit = 32 * gib;
         let warn = crate::monitor::memory_warn_band_bytes(Some(limit));
@@ -613,31 +676,30 @@ mod tests {
             ..Default::default()
         };
         let now = |r: &Resources| usable_memory(r).expect("a limit");
-        // Nothing running: nothing to give back, whatever the sample.
+        // Nothing running: nothing taken, whatever the sample.
         let idle = resources(8 * gib, 0, 0);
         assert_eq!(
-            node_memory(&idle, Some(12 * gib)).map(|m| m.released),
-            Some(0)
+            node_memory(&idle, Some(12 * gib)),
+            Some(NodeMemory {
+                usable: now(&idle),
+                taken: Some(0),
+                running_peaks: 0
+            })
         );
         // An import with a 4 GiB peak has taken 3 GiB since the idle sample.
         let busy = resources(5 * gib, 1, 4 * gib);
-        let sample = now(&busy) + 3 * gib;
         assert_eq!(
-            node_memory(&busy, Some(sample)),
+            node_memory(&busy, Some(now(&busy) + 3 * gib)),
             Some(NodeMemory {
                 usable: now(&busy),
-                released: 3 * gib
+                taken: Some(3 * gib),
+                running_peaks: 4 * gib
             })
         );
-        // At most its peak (the sample predates other growth too).
-        assert_eq!(
-            node_memory(&busy, Some(now(&busy) + 9 * gib)).map(|m| m.released),
-            Some(4 * gib)
-        );
         // A sample below the current memory: nothing taken.
-        assert_eq!(node_memory(&busy, Some(gib)).map(|m| m.released), Some(0));
-        // No sample: the whole peak.
-        assert_eq!(node_memory(&busy, None).map(|m| m.released), Some(4 * gib));
+        assert_eq!(node_memory(&busy, Some(gib)).and_then(|m| m.taken), Some(0));
+        // No sample: unknown.
+        assert_eq!(node_memory(&busy, None).map(|m| m.taken), Some(None));
         // No limit reported: unknown.
         assert_eq!(node_memory(&Resources::default(), None), None);
     }
@@ -649,20 +711,37 @@ mod tests {
         assert_eq!(
             prefer_off_protected(&candidates(&["node-a"]), &avoid, |_| Room::Now),
             Preference::Shared {
+                candidates: candidates(&["node-a"]),
                 protected: vec!["node-a".to_owned()],
                 others: Vec::new(),
             }
         );
-        // Another node, too small for it even with nothing else loading.
-        assert_eq!(
-            prefer_off_protected(&candidates(&["node-a", "node-b"]), &avoid, |node| {
-                if node == "node-a" {
-                    Room::Now
-                } else {
-                    Room::Never
+        // Another node, too small for it even once its queue is done, with
+        // the better score (round 3, item 4): the load goes to the protected
+        // node, which has room, not to the node that would start it alone
+        // into memory pressure.
+        let all = candidates(&["node-a", "node-b"]);
+        for protected_room in [Room::Now, Room::Queued] {
+            assert_eq!(
+                prefer_off_protected(&all, &avoid, |node| {
+                    if node == "node-a" {
+                        protected_room
+                    } else {
+                        Room::Never
+                    }
+                }),
+                Preference::Shared {
+                    candidates: vec![all[0].clone()],
+                    protected: vec!["node-a".to_owned()],
+                    others: vec!["node-b".to_owned()],
                 }
-            }),
+            );
+        }
+        // No node has room: every candidate, by score.
+        assert_eq!(
+            prefer_off_protected(&all, &avoid, |_| Room::Never),
             Preference::Shared {
+                candidates: all.clone(),
                 protected: vec!["node-a".to_owned()],
                 others: vec!["node-b".to_owned()],
             }
