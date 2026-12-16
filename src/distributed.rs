@@ -3129,9 +3129,16 @@ const BARE_CONFIG_SHAPE_KEYS: [&str; 4] = [
 ];
 
 /// Whether `text` is a JSON object whose own members include every key.
-fn json_object_names_all(text: &str, keys: &[&str]) -> bool {
+pub(crate) fn json_object_names_all(text: &str, keys: &[&str]) -> bool {
     serde_json::from_str::<std::collections::BTreeMap<String, serde::de::IgnoredAny>>(text)
         .is_ok_and(|members| keys.iter().all(|key| members.contains_key(*key)))
+}
+
+/// Whether `bytes` are a JSON object with a top-level member `key`. One
+/// pass that skips every value without materialising it.
+pub(crate) fn json_slice_names_member(bytes: &[u8], key: &str) -> bool {
+    serde_json::from_slice::<std::collections::BTreeMap<String, serde::de::IgnoredAny>>(bytes)
+        .is_ok_and(|members| members.contains_key(key))
 }
 
 /// Payloads up to this size are prepared on the calling thread, and may be
@@ -3147,6 +3154,25 @@ impl HeldNetworkPayload {
     /// payload is at most [`SMALL_HELD_PAYLOAD_BYTES`]; on the runtime use
     /// [`Self::prepare_off_lock`].
     pub fn prepare(payload: String) -> Self {
+        Self::prepare_known(payload, None)
+    }
+
+    /// [`Self::prepare`] for a payload whose metadata pass has already run
+    /// on these exact bytes: `Some` for a checkpoint with that metadata,
+    /// `None` for a payload that is not one (it is then read as a bare
+    /// configuration). The metadata pass is not run again.
+    pub fn prepare_with_metadata(
+        payload: String,
+        metadata: Option<Arc<crate::runner::SnapshotMetadata>>,
+    ) -> Self {
+        Self::prepare_known(payload, Some(metadata))
+    }
+
+    /// `known`: the metadata pass's result when the caller has it.
+    fn prepare_known(
+        payload: String,
+        known: Option<Option<Arc<crate::runner::SnapshotMetadata>>>,
+    ) -> Self {
         if payload.trim().is_empty() {
             return Self {
                 load_command_seed: network_load_command_fingerprint_seed(payload.as_bytes()),
@@ -3166,15 +3192,20 @@ impl HeldNetworkPayload {
             panic!("test: preparing this payload panics");
         }
         let text = payload.as_str();
+        let decode_metadata = |known: Option<Option<Arc<crate::runner::SnapshotMetadata>>>| {
+            known.unwrap_or_else(|| {
+                crate::runner::decode_snapshot_metadata_with_profile_backfill(text)
+                    .ok()
+                    .map(Arc::new)
+            })
+        };
         let (metadata, (load_command_seed, placement_locations)) = if payload.len()
             >= PARALLEL_PREPARE_BYTES
         {
             std::thread::scope(|scope| {
                 let seed = scope.spawn(|| network_load_command_fingerprint_seed(text.as_bytes()));
                 let locations = scope.spawn(|| placement_locations_from_payload(text));
-                let metadata = crate::runner::decode_snapshot_metadata_with_profile_backfill(text)
-                    .ok()
-                    .map(Arc::new);
+                let metadata = decode_metadata(known);
                 (
                     metadata,
                     (
@@ -3185,9 +3216,7 @@ impl HeldNetworkPayload {
             })
         } else {
             (
-                crate::runner::decode_snapshot_metadata_with_profile_backfill(text)
-                    .ok()
-                    .map(Arc::new),
+                decode_metadata(known),
                 (
                     network_load_command_fingerprint_seed(text.as_bytes()),
                     placement_locations_from_payload(text),
@@ -4597,15 +4626,185 @@ fn registered_config_to_splice(
     registered_json: &str,
 ) -> Option<NetworkConfig> {
     let metadata = held.snapshot_metadata()?;
+    registered_config_to_splice_into(&metadata.net, registered_json)
+}
+
+/// [`registered_config_to_splice`] for a checkpoint whose configuration is
+/// `held_net`, before it is prepared.
+fn registered_config_to_splice_into(
+    held_net: &NetworkConfig,
+    registered_json: &str,
+) -> Option<NetworkConfig> {
     if registered_json.len() > SMALL_HELD_PAYLOAD_BYTES {
         return None;
     }
     let registered = HeldNetworkPayload::prepare(registered_json.to_owned())
         .bare_config()
         .cloned()?;
-    (network_config_shape_compatible(&metadata.net, &registered)
-        && !network_configs_equivalent(&metadata.net, &registered))
+    (network_config_shape_compatible(held_net, &registered)
+        && !network_configs_equivalent(held_net, &registered))
     .then_some(registered)
+}
+
+/// A startup network as the orchestrator's builder (`main.rs`) produced it
+/// from its spec: the registered configuration, and the checkpoint it is
+/// restored from, if any. Nothing in it is prepared yet.
+#[derive(Debug)]
+pub struct StartupNetwork {
+    pub network_id: String,
+    pub num_layers: u32,
+    pub desired_aarnn_depth: u32,
+    pub config_json: String,
+    pub snapshot: Option<StartupSnapshot>,
+    pub neuron_model: String,
+    pub learning_rule: String,
+    /// The orchestrator read only the configuration of a large snapshot;
+    /// the network's state exists only where workers preloaded the file.
+    pub preload_only: bool,
+}
+
+/// A startup checkpoint's text, and its metadata pass when the builder ran
+/// it on these exact bytes (`None` after a rewrite: it is then run once
+/// more, when the payload is prepared).
+#[derive(Debug)]
+pub struct StartupSnapshot {
+    pub json: String,
+    pub metadata: Option<Arc<crate::runner::SnapshotMetadata>>,
+}
+
+/// Whether the orchestrator holds (and sends to workers) a startup
+/// snapshot: `NM_DISTRIBUTE_STARTUP_SNAPSHOT` when set, otherwise only up
+/// to `large_bytes` when nodes preload snapshots from their own files.
+#[derive(Clone, Copy, Debug)]
+pub struct StartupHoldPolicy {
+    pub distribute: Option<bool>,
+    pub nodes_preload: bool,
+    pub large_bytes: usize,
+}
+
+impl StartupHoldPolicy {
+    pub fn holds(&self, bytes: usize) -> bool {
+        self.distribute
+            .unwrap_or(!(self.nodes_preload && bytes > self.large_bytes))
+    }
+}
+
+/// What every startup network is registered with.
+#[derive(Clone, Copy, Debug)]
+pub struct StartupRegistration {
+    pub current_dt: f64,
+    /// `NM_DISTRIBUTED_AUTOSTART`.
+    pub playing: bool,
+    /// `NM_DISTRIBUTE_STARTUP_SNAPSHOT` (`None`: by size).
+    pub distribute: Option<bool>,
+}
+
+/// A startup network with its payload prepared: registering it parses
+/// nothing ([`NodeState::register_startup_network`]).
+#[derive(Debug)]
+pub struct PreparedStartupNetwork {
+    pub network: StartupNetwork,
+    /// The prepared payload, or why it could not be prepared (the network
+    /// is then placed only where a worker preloaded it or from its owner
+    /// backups, never from an empty payload).
+    pub source: Result<Arc<HeldNetworkPayload>, String>,
+    pub has_snapshot: bool,
+    pub hold: bool,
+}
+
+/// Blocking: prepares a startup network's payload on the calling thread
+/// (its own startup thread, never under the cluster lock). A held checkpoint
+/// is given the registered configuration first ([`prepare_startup_source`]).
+pub fn prepare_startup_network(
+    mut network: StartupNetwork,
+    policy: StartupHoldPolicy,
+) -> PreparedStartupNetwork {
+    let snapshot = network.snapshot.take();
+    let has_snapshot = snapshot.is_some();
+    let (payload, metadata) = match snapshot {
+        Some(snapshot) => (snapshot.json, snapshot.metadata),
+        None => (network.config_json.clone(), None),
+    };
+    let hold = has_snapshot && policy.holds(payload.len());
+    let bytes = payload.len();
+    let source = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        prepare_startup_source(
+            &network.network_id,
+            payload,
+            metadata,
+            &network.config_json,
+            hold,
+        )
+    }))
+    .map(Arc::new)
+    .map_err(|panic| {
+        let reason = panic
+            .downcast_ref::<&str>()
+            .map(|reason| (*reason).to_owned())
+            .or_else(|| panic.downcast_ref::<String>().cloned())
+            .unwrap_or_else(|| "a panic".to_owned());
+        nm_err!(
+            "[alert] Preparing the {} byte startup payload of network {} failed: {}",
+            bytes,
+            network.network_id,
+            reason
+        );
+        format!("preparing the {bytes} byte payload failed: {reason}")
+    });
+    PreparedStartupNetwork {
+        network,
+        source,
+        has_snapshot,
+        hold,
+    }
+}
+
+/// Blocking: a startup payload prepared once. A checkpoint the orchestrator
+/// will `hold` is first given the registered configuration as its `net`
+/// ([`splice_snapshot_net`]: every other byte is kept) when the two differ,
+/// as [`align_held_with_registered`] would, so it is prepared once instead
+/// of twice; the result is marked as checked against the registered
+/// configuration, and placement neither compares nor splices it again. The
+/// builder's metadata pass (`metadata`, on these exact bytes) is reused.
+pub fn prepare_startup_source(
+    network_id: &str,
+    payload: String,
+    metadata: Option<Arc<crate::runner::SnapshotMetadata>>,
+    registered_json: &str,
+    hold: bool,
+) -> HeldNetworkPayload {
+    let metadata = metadata.or_else(|| {
+        crate::runner::decode_snapshot_metadata_with_profile_backfill(&payload)
+            .ok()
+            .map(Arc::new)
+    });
+    let key = registered_config_key(registered_json);
+    if hold
+        && let Some(held_net) = metadata.as_deref().map(|metadata| &metadata.net)
+        && let Some(registered) = registered_config_to_splice_into(held_net, registered_json)
+    {
+        match splice_snapshot_net(&payload, &registered) {
+            Some(spliced) => {
+                drop(payload);
+                let held = HeldNetworkPayload::prepare(spliced);
+                held.mark_aligned(key);
+                nm_log!(
+                    "[startup] Network {}: the registered configuration was spliced into its held snapshot",
+                    network_id
+                );
+                return held;
+            }
+            None => nm_err!(
+                "[alert] Network {}: the registered configuration could not be spliced into its held snapshot (the held checkpoint has no configuration member to splice); it is loaded without the configuration's overrides",
+                network_id
+            ),
+        }
+    }
+    let held = HeldNetworkPayload::prepare_with_metadata(payload, metadata);
+    if hold {
+        held.mark_aligned(key);
+    }
+    held
 }
 
 /// Off the cluster lock: the held checkpoint with the registered
@@ -5497,6 +5696,119 @@ pub fn startup_prepare_weight_mb(bytes: usize, held: bool, budget_mb: u32) -> u3
     let copies = if held { 2 } else { 1 };
     let mb = (bytes as u64 * copies).div_ceil(1 << 20).max(1);
     mb.min(u64::from(budget_mb)) as u32
+}
+
+/// The startup preparation memory budget ([`startup_prepare_budget_mb`]),
+/// shared by every startup network's thread. First fit: a network whose
+/// weight fits in what is free starts at once, even while a larger one
+/// waits for more (a FIFO semaphore would queue the shared brain behind a
+/// fly that does not fit yet). Blocking: taken on a network's own startup
+/// thread, never on the async runtime.
+#[derive(Debug)]
+pub struct StartupPrepareBudget {
+    budget_mb: u32,
+    free_mb: std::sync::Mutex<u32>,
+    freed: std::sync::Condvar,
+}
+
+/// Budget a startup network holds while it is read and prepared; given
+/// back when dropped.
+#[derive(Debug)]
+pub struct StartupPreparePermit {
+    budget: Arc<StartupPrepareBudget>,
+    mb: u32,
+}
+
+impl StartupPrepareBudget {
+    pub fn new(budget_mb: u32) -> Arc<Self> {
+        let budget_mb = budget_mb.max(1);
+        Arc::new(Self {
+            budget_mb,
+            free_mb: std::sync::Mutex::new(budget_mb),
+            freed: std::sync::Condvar::new(),
+        })
+    }
+
+    /// Blocks until a payload of `bytes` ([`startup_prepare_weight_mb`])
+    /// fits, and takes its share.
+    pub fn acquire(self: &Arc<Self>, bytes: usize, held: bool) -> StartupPreparePermit {
+        let mb = startup_prepare_weight_mb(bytes, held, self.budget_mb);
+        let mut free = self
+            .free_mb
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        while *free < mb {
+            free = self
+                .freed
+                .wait(free)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+        *free -= mb;
+        StartupPreparePermit {
+            budget: Arc::clone(self),
+            mb,
+        }
+    }
+
+    /// Megabytes free now.
+    #[cfg(test)]
+    fn free_mb(&self) -> u32 {
+        *self
+            .free_mb
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+impl Drop for StartupPreparePermit {
+    fn drop(&mut self) {
+        let mut free = self
+            .budget
+            .free_mb
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *free = (*free + self.mb).min(self.budget.budget_mb);
+        drop(free);
+        self.budget.freed.notify_all();
+    }
+}
+
+/// `NM_IMPORT_NICE` threads for each startup network: built and prepared
+/// on a thread of its own, so one network's preparation never waits for
+/// another's, and never takes the cores co-hosted networks step on ahead of
+/// them. `work` runs once; a panic in it is an error.
+pub async fn run_on_startup_thread<R: Send + 'static>(
+    network_id: &str,
+    work: impl FnOnce() -> R + Send + 'static,
+) -> Result<R, String> {
+    let (done, result) = tokio::sync::oneshot::channel();
+    // Linux keeps 15 bytes of a thread name.
+    let name: String = format!("nm-start-{network_id}")
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+        .take(15)
+        .collect();
+    std::thread::Builder::new()
+        .name(name)
+        .spawn(move || {
+            crate::node_loads::lower_this_thread_priority();
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(work));
+            let _ = done.send(outcome);
+        })
+        .map_err(|error| format!("no startup thread could be started: {error}"))?;
+    match result.await {
+        Ok(Ok(value)) => Ok(value),
+        Ok(Err(panic)) => Err(panic
+            .downcast_ref::<&str>()
+            .map(|reason| format!("its preparation panicked: {reason}"))
+            .or_else(|| {
+                panic
+                    .downcast_ref::<String>()
+                    .map(|reason| format!("its preparation panicked: {reason}"))
+            })
+            .unwrap_or_else(|| "its preparation panicked".to_owned())),
+        Err(_) => Err("its startup thread ended without a result".to_owned()),
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -10529,6 +10841,22 @@ fn decode_config_payload(bytes: &[u8]) -> (ConfigFingerprint, ConfigPayload) {
                 ConfigPayload::Snapshot(Box::new(snapshot)),
             )
         }
+        // A checkpoint (a JSON object with a top-level `net`) that does not
+        // decode in full is refused, never read as a configuration:
+        // `NetworkConfig`'s defaults would turn it into a fresh default
+        // network in place of the learned one. The orchestrator no longer
+        // decodes startup checkpoints in full, so this is where a partly
+        // broken one is caught.
+        Err(snapshot_error) if json_slice_names_member(bytes, "net") => (
+            ConfigFingerprint {
+                raw,
+                config: raw,
+                snapshot: None,
+            },
+            ConfigPayload::Invalid(format!(
+                "a checkpoint that does not decode in full ({snapshot_error}); it is never read as a configuration"
+            )),
+        ),
         Err(snapshot_error) => {
             match crate::aarnn::nmda_retune::network_config_from_json_slice(bytes) {
                 Ok(config) => (
@@ -10956,6 +11284,24 @@ impl LayerPins {
             .get(network_id)
             .filter(|pins| !pins.is_empty())
     }
+
+    /// [`Self::validate`] for one network once its layer count is known (a
+    /// startup network, at its registration): pinned layers it does not
+    /// have are dropped with an `[alert]`.
+    pub fn validate_layers(&mut self, network_id: &str, layers: u32) {
+        let Some(pins) = self.networks.remove(network_id) else {
+            return;
+        };
+        let mut one = Self {
+            networks: BTreeMap::from([(network_id.to_owned(), pins)]),
+            rejected: Vec::new(),
+        };
+        one.validate(
+            &BTreeMap::from([(network_id.to_owned(), layers)]),
+            &BTreeSet::new(),
+        );
+        self.networks.append(&mut one.networks);
+    }
 }
 
 /// Apply a network's layer pins to a sharded assignment: each pinned layer
@@ -11283,6 +11629,12 @@ pub struct NodeState {
     /// report them: any other worker would receive a bare configuration
     /// and build an empty network in place of the connectome.
     pub preload_only_networks: HashSet<String>,
+    /// Orchestrator: startup networks not registered yet: still being
+    /// prepared, or whose preparation failed (an `[alert]` said so), and
+    /// networks waiting for their forced restores. A worker reporting one
+    /// never auto-registers it with default settings; every other network
+    /// is placed meanwhile ([`DistributedNode::begin_startup_registration`]).
+    pub startup_pending: BTreeSet<String>,
 }
 
 /// Orchestrator-side capacity policy state.
@@ -11445,9 +11797,103 @@ impl NodeState {
             .collect();
     }
 
+    /// Whether a network a worker reports is registered from that report
+    /// (with default settings): never a startup network, which carries the
+    /// configured settings, while the startup networks are being read or
+    /// while it is still being prepared (or failed to be).
+    pub fn auto_registers(&self, network_id: &str) -> bool {
+        !self.placement_hold.startup
+            && !self.startup_pending.contains(network_id)
+            && !self.network_registry.contains_key(network_id)
+    }
+
+    /// Publishes one prepared startup network under the cluster lock, as
+    /// soon as it is prepared and whatever the other startup networks are
+    /// doing. Nothing is parsed or copied here: the payload and every
+    /// projection of it were prepared on the network's own thread.
+    pub fn register_startup_network(
+        &mut self,
+        prepared: PreparedStartupNetwork,
+        current_dt: f64,
+        playing: bool,
+        distribute: Option<bool>,
+    ) {
+        let PreparedStartupNetwork {
+            network,
+            source,
+            has_snapshot,
+            hold,
+        } = prepared;
+        let network_id = network.network_id.clone();
+        self.startup_pending.remove(&network_id);
+        self.preload_only_networks.remove(&network_id);
+        self.network_snapshots.remove(&network_id);
+        if network.preload_only {
+            self.preload_only_networks.insert(network_id.clone());
+        }
+        // A payload that could not be prepared is never held as an empty
+        // one (every node would load a fresh network): the network is
+        // placed only where a worker preloaded it or from its owner backups.
+        let (source, prepared) = match source {
+            Ok(source) => (source, true),
+            Err(error) => {
+                nm_err!(
+                    "[alert] Network {}: its startup payload was not prepared ({}); the orchestrator holds none, so it is placed only on workers that preloaded it or from its owner backups",
+                    network_id,
+                    error
+                );
+                self.preload_only_networks.insert(network_id.clone());
+                (Arc::new(HeldNetworkPayload::prepare(String::new())), false)
+            }
+        };
+        let mut status = proto::NetworkStatus {
+            network_id: network_id.clone(),
+            distribution: HashMap::new(),
+            current_dt,
+            // Publish validated startup dimensions before the first worker
+            // heartbeat. Rebalance may still refine this from runtime
+            // telemetry, but the placement UI must not display a known
+            // configured network as zero meanwhile.
+            total_neurons: source.configured_total_neurons(),
+            num_layers: network.num_layers,
+            desired_aarnn_depth: network.desired_aarnn_depth,
+            config_json: network.config_json,
+            neuron_model: network.neuron_model,
+            learning_rule: network.learning_rule,
+            playing,
+            ..Default::default()
+        };
+        sync_network_status_deployment_from_held(&mut status, &source);
+        let num_layers = status.num_layers;
+        self.network_registry.insert(network_id.clone(), status);
+        self.resume_recorded_placement(&network_id);
+        self.layer_pins.validate_layers(&network_id, num_layers);
+        if has_snapshot && prepared {
+            if !hold && distribute.is_none() {
+                nm_err!(
+                    "[startup] network {}: {} MB startup snapshot not held by the orchestrator; nodes preload it from the local file (set NM_DISTRIBUTE_STARTUP_SNAPSHOT=1 to distribute it)",
+                    network_id,
+                    source.len() / (1024 * 1024)
+                );
+            }
+            if hold {
+                self.network_snapshots
+                    .insert_held(network_id.clone(), source);
+            } else {
+                self.preload_only_networks.insert(network_id.clone());
+            }
+        }
+        nm_log!(
+            "[startup] Network {} registered ({} startup network(s) still pending)",
+            network_id,
+            self.startup_pending.len()
+        );
+    }
+
     /// Nodes a starting orchestrator waits for before it places: those its
     /// load records place, the sources of the layers' restore points, and
-    /// the nodes layers are pinned to.
+    /// the nodes layers are pinned to, for the registered networks and the
+    /// startup networks still being prepared.
     pub fn placement_settle_nodes(&self) -> BTreeSet<String> {
         let mut nodes = BTreeSet::new();
         let mut networks = self
@@ -11455,6 +11901,16 @@ impl NodeState {
             .iter()
             .map(|(network_id, status)| (network_id.clone(), status.num_layers))
             .collect::<BTreeMap<_, _>>();
+        for network_id in &self.startup_pending {
+            // Layer count unknown until it is prepared: the catalog's, or
+            // one.
+            let layers = self
+                .owner_backups
+                .as_ref()
+                .and_then(|store| store.catalogs.get(network_id))
+                .map_or(1, |catalog| catalog.layer_count());
+            networks.entry(network_id.clone()).or_insert(layers);
+        }
         if let Some(store) = self.owner_backups.as_ref() {
             // A network known only from its backups registers when a worker
             // reports it: its nodes are waited for too.
@@ -12281,6 +12737,7 @@ impl DistributedNode {
                 aarnn_depth_hold: None,
                 capacity: CapacityState::default(),
                 preload_only_networks: HashSet::new(),
+                startup_pending: BTreeSet::new(),
             })),
             system: Arc::new(RwLock::new(System::new_with_specifics(
                 RefreshKind::nothing()
@@ -17932,6 +18389,119 @@ impl DistributedNode {
         self.state.write().await.placement_hold.startup = true;
     }
 
+    /// Orchestrator start, once the startup networks are known by name:
+    /// the registry starts empty, the named networks are pending (no
+    /// worker report auto-registers them), the layer pins are checked
+    /// against them and the owner backups, and the startup hold is
+    /// released into the settle window. From here each startup network is
+    /// registered, placed and sent as soon as its own preparation is done
+    /// ([`Self::run_startup_network`]): a small network never waits while a
+    /// large one is decoded. `also_pending`: networks that are not startup
+    /// networks but must not auto-register yet (their forced restores are
+    /// being prepared).
+    pub async fn begin_startup_registration(
+        &self,
+        startup_ids: &BTreeSet<String>,
+        also_pending: &BTreeSet<String>,
+        mut layer_pins: LayerPins,
+    ) {
+        let mut state = self.state.write().await;
+        state.network_registry.clear();
+        state.network_snapshots.clear();
+        state.preload_only_networks.clear();
+        state.startup_pending = startup_ids.union(also_pending).cloned().collect();
+        // Pins name networks this orchestrator runs: its startup networks
+        // (their layers are checked as each registers) and those it holds
+        // backups of (registered when a worker reports them). Bad entries
+        // are ignored with an [alert]; they never stop the orchestrator.
+        let mut known = state
+            .owner_backups
+            .as_ref()
+            .map(|store| store.catalogs.keys().cloned().collect::<BTreeSet<_>>())
+            .unwrap_or_default();
+        known.extend(startup_ids.iter().cloned());
+        layer_pins.validate(&BTreeMap::new(), &known);
+        if !layer_pins.networks.is_empty() {
+            nm_err!("[startup] layer pins: {:?}", layer_pins.networks);
+        }
+        state.layer_pins = layer_pins;
+        state.release_startup_placement_hold(placement_settle_window());
+    }
+
+    /// Registers one prepared startup network (a brief write lock: nothing
+    /// is parsed) and places it.
+    pub async fn publish_startup_network(
+        &self,
+        prepared: PreparedStartupNetwork,
+        settings: StartupRegistration,
+    ) {
+        self.state.write().await.register_startup_network(
+            prepared,
+            settings.current_dt,
+            settings.playing,
+            settings.distribute,
+        );
+        self.rebalance_networks().await;
+    }
+
+    /// One startup network end to end: `prepare` builds and prepares it on
+    /// a thread of its own ([`run_on_startup_thread`]), within the startup
+    /// memory budget it takes itself; then it is registered and placed
+    /// ([`Self::publish_startup_network`]) without waiting for any other
+    /// startup network. `gate`: a forced restore of this network is being
+    /// installed; it registers once that is done. A network that could not
+    /// be built is never registered, and stays pending (no worker report
+    /// auto-registers it with default settings): never a fresh network in
+    /// place of a broken checkpoint.
+    pub async fn run_startup_network<P>(
+        &self,
+        network_id: String,
+        settings: StartupRegistration,
+        gate: Option<tokio::sync::watch::Receiver<bool>>,
+        prepare: P,
+    ) -> Result<(), String>
+    where
+        P: FnOnce() -> Result<PreparedStartupNetwork, String> + Send + 'static,
+    {
+        let started = std::time::Instant::now();
+        let prepared = run_on_startup_thread(&network_id, prepare)
+            .await
+            .and_then(|prepared| prepared)
+            .and_then(|prepared| {
+                if prepared.network.network_id == network_id {
+                    Ok(prepared)
+                } else {
+                    Err(format!(
+                        "its builder produced network {}",
+                        prepared.network.network_id
+                    ))
+                }
+            });
+        let prepared = match prepared {
+            Ok(prepared) => prepared,
+            Err(error) => {
+                nm_err!(
+                    "[alert] Startup network {} is not registered: {}; every other network goes on, and this one runs only once its configuration is fixed and the orchestrator restarted",
+                    network_id,
+                    error
+                );
+                return Err(error);
+            }
+        };
+        if let Some(mut gate) = gate {
+            let _ = gate.wait_for(|installed| *installed).await;
+        }
+        nm_log!(
+            "[startup] Network {} prepared in {:.1} s ({} byte payload, held: {})",
+            network_id,
+            started.elapsed().as_secs_f64(),
+            prepared.source.as_ref().map_or(0, |source| source.len()),
+            prepared.hold
+        );
+        self.publish_startup_network(prepared, settings).await;
+        Ok(())
+    }
+
     /// Queue a single placement pass without putting it on the worker's
     /// heartbeat response path. The gate is acquired before spawning so
     /// repeated worker reports cannot create a backlog of full placement
@@ -19972,11 +20542,15 @@ impl DistributedNode {
                                 *config
                             }
                             ConfigPayload::Invalid(e) => {
+                                // Never a default network in its place: a
+                                // fresh network would be backed up over the
+                                // learned one.
                                 nm_err!(
-                                    "[error] Failed to parse config JSON in LoadNetwork: {}",
+                                    "[error] LoadNetwork for {} not applied: its payload is unreadable ({}); no network is built from defaults in its place",
+                                    cmd.network_id,
                                     e
                                 );
-                                NetworkConfig::default()
+                                return;
                             }
                         }
                     } else {
@@ -21312,7 +21886,7 @@ impl DistributedNeuromorphic for DistributedNode {
             // matching NM_ORCHESTRATOR_NETWORK_SPECS entry).
             // Not while the startup networks are being registered: they
             // carry the configured settings and replace the registry.
-            if !state.placement_hold.startup && !state.network_registry.contains_key(&net_id) {
+            if state.auto_registers(&net_id) {
                 let status = auto_registered_network_status(&mut state, &net_id, &net_res);
                 state.network_registry.insert(net_id.clone(), status);
                 // A network known from its owner backups resumes its recorded
@@ -21642,7 +22216,7 @@ impl DistributedNeuromorphic for DistributedNode {
             // orchestrator has not seen yet (handles workers that started
             // before NM_ORCHESTRATOR_NETWORK_SPECS was populated).
             for (net_id, net_res) in req.network_resources {
-                if !state.placement_hold.startup && !state.network_registry.contains_key(&net_id) {
+                if state.auto_registers(&net_id) {
                     let status = auto_registered_network_status(&mut state, &net_id, &net_res);
                     state.network_registry.insert(net_id.clone(), status);
                     state.resume_recorded_placement(&net_id);
@@ -24975,6 +25549,467 @@ mod tests {
         // Larger than the budget: prepared alone, not never.
         assert_eq!(startup_prepare_weight_mb(2700 * MB, true, 4096), 4096);
         assert_eq!(startup_prepare_weight_mb(10, false, 4096), 1);
+    }
+
+    /// PR-7: a payload that fits in what is free gets its share at once,
+    /// even while a larger one waits for more (a FIFO gate queued the shared
+    /// brain behind a fly that did not fit yet); one larger than the whole
+    /// budget runs alone instead of never.
+    #[test]
+    fn the_startup_budget_lets_a_fitting_payload_past_a_waiting_one() {
+        const MB: usize = 1 << 20;
+        let budget = StartupPrepareBudget::new(100);
+        let first = budget.acquire(80 * MB, false);
+        let (granted, waited) = std::sync::mpsc::channel();
+        let waiting = {
+            let budget = Arc::clone(&budget);
+            std::thread::spawn(move || {
+                let permit = budget.acquire(80 * MB, false);
+                granted.send(()).expect("test alive");
+                drop(permit);
+            })
+        };
+        assert!(
+            waited.recv_timeout(Duration::from_millis(100)).is_err(),
+            "80 MB do not fit in the 20 MB left"
+        );
+        let (small_granted, small_waited) = std::sync::mpsc::channel();
+        let small = {
+            let budget = Arc::clone(&budget);
+            std::thread::spawn(move || {
+                let permit = budget.acquire(10 * MB, true);
+                small_granted.send(()).expect("test alive");
+                permit
+            })
+        };
+        small_waited
+            .recv_timeout(Duration::from_secs(10))
+            .expect("20 MB fit while the 80 MB payload waits");
+        let small = small.join().expect("small payload thread");
+        assert_eq!(budget.free_mb(), 0);
+        drop(small);
+        drop(first);
+        waited
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the waiting payload gets its share once it fits");
+        waiting.join().expect("waiting payload thread");
+        assert_eq!(budget.free_mb(), 100);
+        let whole = budget.acquire(500 * MB, true);
+        assert_eq!(budget.free_mb(), 0, "alone, not never");
+        drop(whole);
+        assert_eq!(budget.free_mb(), 100);
+    }
+
+    fn startup_network(network_id: &str, snapshot: &str) -> StartupNetwork {
+        let metadata = crate::runner::decode_snapshot_metadata_with_profile_backfill(snapshot)
+            .expect("startup checkpoint");
+        StartupNetwork {
+            network_id: network_id.to_owned(),
+            num_layers: configured_execution_layer_count(&metadata.net),
+            desired_aarnn_depth: 1,
+            config_json: serde_json::to_string(&metadata.net).expect("config"),
+            snapshot: Some(StartupSnapshot {
+                json: snapshot.to_owned(),
+                metadata: Some(Arc::new(metadata)),
+            }),
+            neuron_model: "aarnn".to_owned(),
+            learning_rule: "aarnn".to_owned(),
+            preload_only: false,
+        }
+    }
+
+    const HOLD_EVERY_STARTUP_SNAPSHOT: StartupHoldPolicy = StartupHoldPolicy {
+        distribute: Some(true),
+        nodes_preload: true,
+        large_bytes: usize::MAX,
+    };
+
+    const STARTUP_REGISTRATION: StartupRegistration = StartupRegistration {
+        current_dt: 1.0,
+        playing: true,
+        distribute: Some(true),
+    };
+
+    fn startup_loads(state: &NodeState, network_id: &str) -> Vec<String> {
+        let mut nodes = state
+            .pending_commands
+            .iter()
+            .filter(|(_, queue)| {
+                queue.iter().any(|command| {
+                    command.network_id == network_id
+                        && command.r#type == proto::network_command::CommandType::LoadNetwork as i32
+                })
+            })
+            .map(|(node_id, _)| node_id.clone())
+            .collect::<Vec<_>>();
+        nodes.sort();
+        nodes
+    }
+
+    async fn orchestrator_starting(networks: &[&str]) -> DistributedNode {
+        let node = DistributedNode::new("orch".to_owned(), true);
+        node.hold_placement_for_startup().await;
+        {
+            let mut state = node.state.write().await;
+            state.nodes.insert(
+                "node-a".to_owned(),
+                NodeStatus {
+                    node_id: "node-a".to_owned(),
+                    address: "node-a:50051".to_owned(),
+                    resources: Some(Resources::default()),
+                    ..Default::default()
+                },
+            );
+            state
+                .last_heartbeat
+                .insert("node-a".to_owned(), std::time::Instant::now());
+        }
+        node.begin_startup_registration(
+            &networks.iter().map(|id| (*id).to_owned()).collect(),
+            &BTreeSet::new(),
+            LayerPins::default(),
+        )
+        .await;
+        node
+    }
+
+    /// PR-7, the startup half: the 15 Dec 2026 acceptance run sent the
+    /// shared brain 28 s late, because the startup builder decoded two
+    /// 330 MB flies one after the other before it placed anything. Here
+    /// the large network's loader is held (standing for the fly's decode)
+    /// while the small one is built: the small one is registered, placed
+    /// and its load queued meanwhile; the large one is neither registered
+    /// nor auto-registered from a worker's report until its own preparation
+    /// is done, and is then placed in turn.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_small_startup_network_is_sent_while_a_large_one_is_still_preparing() {
+        use proto::distributed_neuromorphic_server::DistributedNeuromorphic;
+
+        let (_, checkpoint) = grown_test_snapshot();
+        let node = orchestrator_starting(&["nao_0", "banc_0"]).await;
+        let (loader_started, large_running) = tokio::sync::oneshot::channel();
+        let (release_large, large_released) = std::sync::mpsc::channel::<()>();
+        let large = {
+            let node = node.clone();
+            let checkpoint = checkpoint.clone();
+            tokio::spawn(async move {
+                node.run_startup_network(
+                    "banc_0".to_owned(),
+                    STARTUP_REGISTRATION,
+                    None,
+                    move || {
+                        let _ = loader_started.send(());
+                        large_released
+                            .recv_timeout(Duration::from_secs(60))
+                            .map_err(|error| format!("never released: {error}"))?;
+                        Ok(prepare_startup_network(
+                            startup_network("banc_0", &checkpoint),
+                            HOLD_EVERY_STARTUP_SNAPSHOT,
+                        ))
+                    },
+                )
+                .await
+            })
+        };
+        large_running.await.expect("the large loader runs");
+
+        let small_checkpoint = checkpoint.clone();
+        node.run_startup_network("nao_0".to_owned(), STARTUP_REGISTRATION, None, move || {
+            Ok(prepare_startup_network(
+                startup_network("nao_0", &small_checkpoint),
+                HOLD_EVERY_STARTUP_SNAPSHOT,
+            ))
+        })
+        .await
+        .expect("nao_0 registered");
+        {
+            let state = node.state.read().await;
+            assert!(state.network_registry.contains_key("nao_0"));
+            assert_eq!(startup_loads(&state, "nao_0"), vec!["node-a".to_owned()]);
+            assert!(!state.network_registry.contains_key("banc_0"));
+            assert!(state.startup_pending.contains("banc_0"));
+            assert!(startup_loads(&state, "banc_0").is_empty());
+        }
+
+        // A worker that still runs banc_0 (an orchestrator restart) reports
+        // it while it is being prepared: not registered with defaults.
+        node.join(Request::new(JoinRequest {
+            node_id: "node-b".to_owned(),
+            address: "127.0.0.1:65534".to_owned(),
+            resources: Some(Resources::default()),
+            network_resources: HashMap::from([(
+                "banc_0".to_owned(),
+                NetworkResources {
+                    num_neurons: 3,
+                    layer_neuron_counts: HashMap::from([(0, 3)]),
+                    ..Default::default()
+                },
+            )]),
+            ..Default::default()
+        }))
+        .await
+        .expect("joined");
+        assert!(
+            !node
+                .state
+                .read()
+                .await
+                .network_registry
+                .contains_key("banc_0")
+        );
+
+        release_large.send(()).expect("loader waiting");
+        large.await.expect("large task").expect("banc_0 registered");
+        let state = node.state.read().await;
+        assert!(state.startup_pending.is_empty());
+        let held = state.network_snapshots.held("banc_0").expect("held");
+        assert!(held.aligned_with(registered_config_key(
+            &state.network_registry["banc_0"].config_json
+        )));
+        assert!(!startup_loads(&state, "banc_0").is_empty());
+        // nao_0's first load is still queued (node-b, which joined since,
+        // may be given a share of it by the rebalance).
+        assert!(startup_loads(&state, "nao_0").contains(&"node-a".to_owned()));
+    }
+
+    /// A startup network whose files cannot be read (or whose builder
+    /// panics) is never registered, stays pending (no worker report
+    /// registers it with defaults) and never stops the others.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_startup_network_that_cannot_be_built_is_never_registered() {
+        let (_, checkpoint) = grown_test_snapshot();
+        let node = orchestrator_starting(&["broken", "panics", "fine"]).await;
+        let failed = node
+            .run_startup_network("broken".to_owned(), STARTUP_REGISTRATION, None, || {
+                Err("the checkpoint's configuration does not decode".to_owned())
+            })
+            .await;
+        assert!(failed.is_err());
+        let panicked = node
+            .run_startup_network("panics".to_owned(), STARTUP_REGISTRATION, None, || {
+                panic!("test: the builder panics")
+            })
+            .await;
+        assert!(panicked.unwrap_err().contains("panicked"));
+        let wrong = node
+            .run_startup_network("fine".to_owned(), STARTUP_REGISTRATION, None, {
+                let checkpoint = checkpoint.clone();
+                move || {
+                    Ok(prepare_startup_network(
+                        startup_network("other", &checkpoint),
+                        HOLD_EVERY_STARTUP_SNAPSHOT,
+                    ))
+                }
+            })
+            .await;
+        assert!(
+            wrong.is_err(),
+            "a network is registered under its own id only"
+        );
+        node.run_startup_network("fine".to_owned(), STARTUP_REGISTRATION, None, move || {
+            Ok(prepare_startup_network(
+                startup_network("fine", &checkpoint),
+                HOLD_EVERY_STARTUP_SNAPSHOT,
+            ))
+        })
+        .await
+        .expect("registered");
+        let state = node.state.read().await;
+        assert_eq!(
+            state.network_registry.keys().collect::<Vec<_>>(),
+            vec!["fine"]
+        );
+        for network_id in ["broken", "panics"] {
+            assert!(state.startup_pending.contains(network_id));
+            assert!(!state.auto_registers(network_id));
+        }
+        assert!(state.auto_registers("reported-elsewhere"));
+    }
+
+    /// A startup network registers after its forced restore is installed;
+    /// the others never wait for that.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn only_a_network_with_a_forced_restore_waits_for_it() {
+        let (_, checkpoint) = grown_test_snapshot();
+        let node = orchestrator_starting(&["forced", "free"]).await;
+        let (installed, gate) = tokio::sync::watch::channel(false);
+        let forced = {
+            let node = node.clone();
+            let checkpoint = checkpoint.clone();
+            tokio::spawn(async move {
+                node.run_startup_network(
+                    "forced".to_owned(),
+                    STARTUP_REGISTRATION,
+                    Some(gate),
+                    move || {
+                        Ok(prepare_startup_network(
+                            startup_network("forced", &checkpoint),
+                            HOLD_EVERY_STARTUP_SNAPSHOT,
+                        ))
+                    },
+                )
+                .await
+            })
+        };
+        node.run_startup_network("free".to_owned(), STARTUP_REGISTRATION, None, move || {
+            Ok(prepare_startup_network(
+                startup_network("free", &checkpoint),
+                HOLD_EVERY_STARTUP_SNAPSHOT,
+            ))
+        })
+        .await
+        .expect("free registered");
+        assert!(
+            !node
+                .state
+                .read()
+                .await
+                .network_registry
+                .contains_key("forced")
+        );
+        installed.send(true).expect("gate open");
+        forced.await.expect("task").expect("forced registered");
+        assert!(
+            node.state
+                .read()
+                .await
+                .network_registry
+                .contains_key("forced")
+        );
+    }
+
+    /// The startup preparation reuses the builder's metadata pass, keeps an
+    /// unchanged checkpoint byte for byte, splices the registered
+    /// configuration once into a held one that differs (the same bytes as
+    /// `align_startup_held` gave), never into one it does not hold, and
+    /// computes the projections a full preparation would.
+    #[tokio::test]
+    async fn startup_preparation_reuses_the_metadata_and_splices_once() {
+        let (_, grown) = grown_test_snapshot();
+        let metadata = Arc::new(
+            crate::runner::decode_snapshot_metadata_with_profile_backfill(&grown)
+                .expect("metadata"),
+        );
+        let reference = HeldNetworkPayload::prepare(grown.clone());
+        let reused =
+            HeldNetworkPayload::prepare_with_metadata(grown.clone(), Some(Arc::clone(&metadata)));
+        assert!(Arc::ptr_eq(
+            &reused.snapshot_metadata().expect("checkpoint"),
+            &metadata
+        ));
+        assert_eq!(reused.configured_counts(), reference.configured_counts());
+        assert_eq!(reused.load_command_seed(), reference.load_command_seed());
+        assert_eq!(reused.deployment(), reference.deployment());
+        assert_eq!(reused.status_config_json(), reference.status_config_json());
+        assert_eq!(
+            reused.placement_locations().len(),
+            reference.placement_locations().len()
+        );
+        let config_json = reference.status_config_json().to_owned();
+        let bare = HeldNetworkPayload::prepare_with_metadata(config_json.clone(), None);
+        assert_eq!(
+            bare.bare_config(),
+            HeldNetworkPayload::prepare(config_json).bare_config()
+        );
+
+        // The checkpoint's own configuration: nothing to splice.
+        let own = reference.status_config_json().to_owned();
+        let kept = prepare_startup_source(
+            "fly",
+            grown.clone(),
+            Some(Arc::clone(&metadata)),
+            &own,
+            true,
+        );
+        assert_eq!(kept.payload(), grown);
+        assert!(Arc::ptr_eq(&kept.snapshot_metadata().unwrap(), &metadata));
+        assert!(kept.aligned_with(registered_config_key(&own)));
+
+        // CLI and spec overrides: spliced once, as align_startup_held does.
+        let (cfg, registered) = registered_with_overrides(&grown);
+        let spliced = prepare_startup_source(
+            "fly",
+            grown.clone(),
+            Some(Arc::clone(&metadata)),
+            &registered,
+            true,
+        );
+        let aligned = align_startup_held(
+            "fly",
+            HeldNetworkPayload::prepare_off_lock(grown.clone())
+                .await
+                .expect("prepared"),
+            &registered,
+        )
+        .await;
+        assert_eq!(spliced.payload(), aligned.payload());
+        assert!(spliced.aligned_with(registered_config_key(&registered)));
+        assert_eq!(
+            spliced.network_config().map(|net| net.sleep_enabled),
+            Some(cfg.sleep_enabled)
+        );
+
+        // Not held (nodes preload it): never spliced.
+        let preloaded = prepare_startup_source("fly", grown.clone(), None, &registered, false);
+        assert_eq!(preloaded.payload(), grown);
+
+        // A preparation that panics is an error, never an empty payload.
+        let mut network = startup_network("fly", &grown);
+        network.snapshot = Some(StartupSnapshot {
+            json: format!("{TEST_PREPARE_PANIC_MARKER}{grown}"),
+            metadata: None,
+        });
+        let prepared = prepare_startup_network(network, HOLD_EVERY_STARTUP_SNAPSHOT);
+        assert!(prepared.source.is_err());
+        assert!(prepared.has_snapshot);
+    }
+
+    /// The orchestrator no longer decodes startup checkpoints in full, so
+    /// the worker that loads one is where a partly broken one is caught: it
+    /// is refused, never read as a configuration (serde defaults made it a
+    /// fresh default network), and no network is built in its place.
+    #[tokio::test]
+    async fn a_checkpoint_that_does_not_decode_is_never_built_as_a_fresh_network() {
+        let (cfg, grown) = grown_test_snapshot();
+        let mut value: serde_json::Value = serde_json::from_str(&grown).expect("snapshot");
+        value["w_in"]["data"][0] = serde_json::json!("not a weight");
+        let broken = serde_json::to_string(&value).expect("broken");
+        assert!(crate::runner::decode_snapshot_metadata_with_profile_backfill(&broken).is_ok());
+        assert!(matches!(
+            decode_config_payload(broken.as_bytes()).1,
+            ConfigPayload::Invalid(_)
+        ));
+        assert!(matches!(
+            decode_config_payload(serde_json::to_string(&cfg).unwrap().as_bytes()).1,
+            ConfigPayload::Config(_)
+        ));
+        assert!(matches!(
+            decode_config_payload(grown.as_bytes()).1,
+            ConfigPayload::Snapshot(_)
+        ));
+
+        let node = DistributedNode::new("worker".to_owned(), false);
+        for payload in [
+            broken.into_bytes(),
+            b"{\"net\": 7}".to_vec(),
+            b"not json".to_vec(),
+        ] {
+            node.handle_command(load_command("fly", payload, vec![0, 1, 2], Vec::new(), 1))
+                .await;
+            assert!(
+                !node.state.read().await.networks.contains_key("fly"),
+                "no default network in place of an unreadable payload"
+            );
+        }
+        node.handle_command(load_command(
+            "fly",
+            grown.into_bytes(),
+            vec![0, 1, 2],
+            Vec::new(),
+            1,
+        ))
+        .await;
+        assert!(node.state.read().await.networks.contains_key("fly"));
     }
 
     /// Review of #149, item 4: a checkpoint whose configuration decodes but
