@@ -233,7 +233,51 @@ pub(crate) fn replace_global_cl_manager(manager: Option<Arc<OpenCLManager>>) {
     drop(previous);
 }
 
+/// The global manager if the accelerator was started, without starting it
+/// (no probe, no GPU lease).
+pub fn started_global_cl_manager() -> Option<Arc<OpenCLManager>> {
+    GLOBAL_CL_MANAGER
+        .get()?
+        .current
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone()
+}
+
+/// The generation if the accelerator was started, without starting it.
+pub fn started_global_cl_generation() -> Option<u64> {
+    GLOBAL_CL_MANAGER
+        .get()
+        .map(|global| global.generation.load(Ordering::Acquire))
+}
+
+/// Drop `value` on a short-lived thread when this is its last reference:
+/// tearing a device context down takes a while and must not stall a
+/// simulation step. Otherwise (or if no thread can be started) it is
+/// dropped here.
+pub(crate) fn retire<T: Send + Sync + 'static>(value: Option<Arc<T>>) {
+    let Some(value) = value else {
+        return;
+    };
+    if Arc::strong_count(&value) > 1 {
+        return;
+    }
+    let _ = std::thread::Builder::new()
+        .name("aarnn-gpu-teardown".into())
+        .spawn(move || drop(value));
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Calls on this thread that start the accelerator if it is not yet
+    /// started (the probe, and the GPU lease where nm-gpu arbitrates).
+    pub(crate) static GLOBAL_START_REQUESTS: std::cell::Cell<u64> =
+        const { std::cell::Cell::new(0) };
+}
+
 fn global_manager() -> &'static GlobalManager {
+    #[cfg(test)]
+    GLOBAL_START_REQUESTS.with(|requests| requests.set(requests.get() + 1));
     GLOBAL_CL_MANAGER.get_or_init(|| GlobalManager {
         current: Mutex::new(initial_global_manager()),
         generation: AtomicU64::new(0),
@@ -816,6 +860,231 @@ fn bits_match(actual: f64, expected: f64) -> bool {
     actual.to_bits() == expected.to_bits()
         || (actual.is_nan() && expected.is_nan())
         || (actual == 0.0 && expected == 0.0)
+}
+
+/// LIF parameter sets the gate runs (decay, parameters): refractory on and
+/// off, thresholds above and below reset, the decay extremes and decays
+/// derived from τ_m and dt the way the runner derives them.
+fn lif_gate_cases() -> Vec<(f64, LIFParams)> {
+    let base = LIFParams::default();
+    let derived = |tau_m: f64, dt: f64, refractory: usize| {
+        let params = LIFParams {
+            tau_m,
+            dt,
+            refractory,
+            ..base
+        };
+        (libm::exp(-dt / tau_m), params)
+    };
+    vec![
+        (0.95, base),
+        (
+            0.95,
+            LIFParams {
+                refractory: 0,
+                ..base
+            },
+        ),
+        (
+            0.95,
+            LIFParams {
+                refractory: 7,
+                ..base
+            },
+        ),
+        (
+            0.9,
+            LIFParams {
+                v_th: -0.5,
+                v_reset: -2.0,
+                ..base
+            },
+        ),
+        (
+            0.8,
+            LIFParams {
+                v_reset: base.v_th + 1.0,
+                refractory: 1,
+                ..base
+            },
+        ),
+        derived(3.0, 0.25, 2),
+        derived(200.0, 1.0, 1),
+        derived(20.0, 1.0, 5),
+        (0.0, base),
+        (
+            1.0,
+            LIFParams {
+                refractory: 0,
+                ..base
+            },
+        ),
+    ]
+}
+
+/// One AARNN transition parameter set for the gate.
+#[derive(Clone, Copy, Debug)]
+struct AarnnGateCase {
+    params: IzhikevichParams,
+    increment: f64,
+    min: f64,
+    max: f64,
+    adaptive: bool,
+    refractory: bool,
+    refractory_steps: i32,
+}
+
+/// AARNN parameter sets the gate runs: every adaptive-threshold ×
+/// refractory branch combination, for several presets, time steps,
+/// refractory periods and threshold bounds.
+fn aarnn_gate_cases() -> Vec<AarnnGateCase> {
+    let mut cases = Vec::new();
+    for preset in ["RS", "FS", "IB", "CH", "LTS"] {
+        for dt in [1.0, 0.25] {
+            let params = IzhikevichParams::from_preset(preset, dt);
+            for adaptive in [false, true] {
+                for refractory in [false, true] {
+                    for refractory_steps in [0, 3] {
+                        for (increment, min, max) in [(2.0, 0.0, 10.0), (0.5, -1.0, 3.0)] {
+                            cases.push(AarnnGateCase {
+                                params,
+                                increment,
+                                min,
+                                max,
+                                adaptive,
+                                refractory,
+                                refractory_steps,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
+    cases
+}
+
+/// STP parameter sets the gate runs: baseline utilisation from 0 to 1,
+/// decays derived from τ_rec/τ_facil and dt the way
+/// `precalculate_decays` derives them, and the decay extremes.
+fn stp_gate_cases() -> Vec<ShortTermPlasticityParams> {
+    let derived = |u: f64, dt: f64, tau_rec: f64, tau_facil: f64| ShortTermPlasticityParams {
+        baseline_utilization: u,
+        recovery_decay: libm::exp(-(dt / tau_rec)),
+        facilitation_decay: libm::exp(-(dt / tau_facil)),
+    };
+    let fixed = |u: f64, recovery_decay: f64, facilitation_decay: f64| ShortTermPlasticityParams {
+        baseline_utilization: u,
+        recovery_decay,
+        facilitation_decay,
+    };
+    vec![
+        fixed(0.2, 0.9, 0.9),
+        derived(0.2, 1.0, 800.0, 50.0),
+        derived(0.5, 0.25, 100.0, 1_000.0),
+        derived(0.05, 1.0, 20.0, 5.0),
+        derived(0.9, 0.1, 300.0, 300.0),
+        fixed(0.0, 0.5, 0.5),
+        fixed(1.0, 0.99, 0.1),
+        fixed(0.3, 0.0, 0.0),
+        fixed(0.3, 1.0, 1.0),
+    ]
+}
+
+/// Neuromodulator excitability gains the syn_filter gate runs: off,
+/// attenuated, a value with no exact binary form, unity, boosted and
+/// strongly boosted. A gain other than 1 exercises the order of the two
+/// gain multiplications.
+const SYN_FILTER_GATE_GAINS: [f64; 7] = [0.0, 0.25, 1.0 / 3.0, 0.83, 1.0, 1.7, 3.0];
+
+/// Synaptic-filter cases the gate runs: both NMDA gate forms (the legacy
+/// one gated and ungated) × every gain
+/// in [`SYN_FILTER_GATE_GAINS`] × two drive parameter sets (one with
+/// decays derived from time constants, NMDA ratio at its extremes).
+fn syn_filter_gate_cases() -> Vec<(NmdaGate, SynapticDriveParams)> {
+    let drives = [
+        SynapticDriveParams {
+            nmda_ratio: 0.25,
+            synaptic_gain: 1.2,
+            decay_ampa: 0.9,
+            decay_nmda: 0.8,
+            decay_gaba: 0.7,
+            neuromod_excitability_gain: 1.0,
+        },
+        SynapticDriveParams {
+            nmda_ratio: 1.0,
+            synaptic_gain: 0.35,
+            decay_ampa: libm::exp(-(1.0 / 5.0)),
+            decay_nmda: libm::exp(-(1.0 / 100.0)),
+            decay_gaba: libm::exp(-(1.0 / 10.0)),
+            neuromod_excitability_gain: 1.0,
+        },
+        SynapticDriveParams {
+            nmda_ratio: 0.0,
+            synaptic_gain: 2.5,
+            decay_ampa: 0.0,
+            decay_nmda: 1.0,
+            decay_gaba: 0.5,
+            neuromod_excitability_gain: 1.0,
+        },
+    ];
+    let mut cases = Vec::new();
+    for gate in [
+        NmdaGate::legacy(0.0),
+        NmdaGate::legacy(0.05),
+        NmdaGate::default(),
+    ] {
+        for drive in drives {
+            for neuromod_excitability_gain in SYN_FILTER_GATE_GAINS {
+                cases.push((
+                    gate,
+                    SynapticDriveParams {
+                        neuromod_excitability_gain,
+                        ..drive
+                    },
+                ));
+            }
+        }
+    }
+    cases
+}
+
+/// Release-decision cases the gate runs (base, heterogeneity, time step):
+/// the hand-picked edge cases, then a grid of bases (including the
+/// neuromodulated products the runner hands the kernel) × spreads × times.
+fn release_gate_cases() -> Vec<(f32, f32, u64)> {
+    let mut cases = vec![
+        (0.61f32, 0.17f32, 37u64),
+        (0.0, 1.0, 1),
+        (1.0, 0.5, u64::from(u32::MAX) + 7),
+        (0.3, f32::NAN, 99),
+        (f32::NAN, 0.2, 5),
+        (0.5, 0.0, 12_345),
+        (1.5, -0.5, 77),
+        (f32::INFINITY, 0.3, 4),
+        (-0.25, 0.3, 8),
+        (f32::MIN_POSITIVE, 0.1, 9),
+    ];
+    let bases = [
+        0.05f32,
+        0.1,
+        0.25,
+        0.35 * 1.3,
+        0.35 * 0.7,
+        0.5 * 1.7,
+        0.6,
+        0.75,
+        0.9,
+        0.99,
+    ];
+    for (b, base) in bases.into_iter().enumerate() {
+        for (h, heterogeneity) in [0.0f32, 0.05, 0.3, 1.0].into_iter().enumerate() {
+            for time_step in [0u64, 1 + 31 * b as u64 + h as u64, 1 << 40] {
+                cases.push((base, heterogeneity, time_step));
+            }
+        }
+    }
+    cases
 }
 
 /// A gate vector as a fixed-size array.
@@ -3351,7 +3620,6 @@ impl OpenCLManager {
         // one IEEE edge case in sixteen (GateRng).
         const N: usize = 1024;
         let mut rng = GateRng(0x5eed_a44e_0000_0002);
-        let lif_params = LIFParams::default();
         let lif_v: [f64; N] = gate_array(rng.vector(N, &[0.0, 0.5, 1.5, -3.0], -5.0, 5.0));
         let lif_refr: [i32; N] = std::array::from_fn(|i| {
             if i < 4 {
@@ -3361,7 +3629,6 @@ impl OpenCLManager {
             }
         });
         let lif_current: [f64; N] = gate_array(rng.vector(N, &[2.0, 2.0, -0.25, 9.0], -20.0, 20.0));
-        let decay = 0.95;
         let mut v_buf = unsafe {
             Buffer::create(
                 &self.context,
@@ -3394,51 +3661,60 @@ impl OpenCLManager {
                 ptr::null_mut(),
             )
         }?;
-        unsafe {
-            self.queue
-                .enqueue_write_buffer(&mut v_buf, CL_TRUE, 0, &lif_v, &[])?;
-            self.queue
-                .enqueue_write_buffer(&mut refr_buf, CL_TRUE, 0, &lif_refr, &[])?;
-            self.queue
-                .enqueue_write_buffer(&mut current_buf, CL_TRUE, 0, &lif_current, &[])?;
-            let kernel = self.kernel_lif_step.lock().unwrap();
-            ExecuteKernel::new(&kernel)
-                .set_arg(&v_buf)
-                .set_arg(&refr_buf)
-                .set_arg(&current_buf)
-                .set_arg(&decay)
-                .set_arg(&lif_params.v_th)
-                .set_arg(&lif_params.v_reset)
-                .set_arg(&(lif_params.refractory as i32))
-                .set_arg(&spk_buf)
-                .set_global_work_size(N)
-                .enqueue_nd_range(&self.queue)?;
-        }
-        let mut actual_v = [0.0; N];
-        let mut actual_refr = [0; N];
-        let mut actual_spk = [0; N];
-        unsafe {
-            self.queue
-                .enqueue_read_buffer(&v_buf, CL_TRUE, 0, &mut actual_v, &[])?;
-            self.queue
-                .enqueue_read_buffer(&refr_buf, CL_TRUE, 0, &mut actual_refr, &[])?;
-            self.queue
-                .enqueue_read_buffer(&spk_buf, CL_TRUE, 0, &mut actual_spk, &[])?;
-        }
-        for i in 0..N {
-            let expected = lif_transition(lif_v[i], lif_refr[i], lif_current[i], decay, lif_params);
-            if !bits_match(actual_v[i], expected.voltage)
-                || actual_refr[i] != expected.refractory
-                || actual_spk[i] != expected.fired as i8
-            {
-                report.fail(
-                    GpuKernel::Lif,
-                    format!(
-                        "index {i}: v={:e} refr={} i={:e}: device v={:e}, cpu v={:e}",
-                        lif_v[i], lif_refr[i], lif_current[i], actual_v[i], expected.voltage
-                    ),
-                );
-                break;
+        'lif: for (decay, lif_params) in lif_gate_cases() {
+            let mut actual_v = [0.0; N];
+            let mut actual_refr = [0; N];
+            let mut actual_spk = [0; N];
+            unsafe {
+                self.queue
+                    .enqueue_write_buffer(&mut v_buf, CL_TRUE, 0, &lif_v, &[])?;
+                self.queue
+                    .enqueue_write_buffer(&mut refr_buf, CL_TRUE, 0, &lif_refr, &[])?;
+                self.queue
+                    .enqueue_write_buffer(&mut current_buf, CL_TRUE, 0, &lif_current, &[])?;
+                let kernel = self.kernel_lif_step.lock().unwrap();
+                ExecuteKernel::new(&kernel)
+                    .set_arg(&v_buf)
+                    .set_arg(&refr_buf)
+                    .set_arg(&current_buf)
+                    .set_arg(&decay)
+                    .set_arg(&lif_params.v_th)
+                    .set_arg(&lif_params.v_reset)
+                    .set_arg(&(lif_params.refractory as i32))
+                    .set_arg(&spk_buf)
+                    .set_global_work_size(N)
+                    .enqueue_nd_range(&self.queue)?;
+                drop(kernel);
+                self.queue
+                    .enqueue_read_buffer(&v_buf, CL_TRUE, 0, &mut actual_v, &[])?;
+                self.queue
+                    .enqueue_read_buffer(&refr_buf, CL_TRUE, 0, &mut actual_refr, &[])?;
+                self.queue
+                    .enqueue_read_buffer(&spk_buf, CL_TRUE, 0, &mut actual_spk, &[])?;
+            }
+            for i in 0..N {
+                let expected =
+                    lif_transition(lif_v[i], lif_refr[i], lif_current[i], decay, lif_params);
+                if !bits_match(actual_v[i], expected.voltage)
+                    || actual_refr[i] != expected.refractory
+                    || actual_spk[i] != expected.fired as i8
+                {
+                    report.fail(
+                        GpuKernel::Lif,
+                        format!(
+                            "decay={decay:e} v_th={:e} v_reset={:e} refractory={} index {i}: v={:e} refr={} i={:e}: device v={:e}, cpu v={:e}",
+                            lif_params.v_th,
+                            lif_params.v_reset,
+                            lif_params.refractory,
+                            lif_v[i],
+                            lif_refr[i],
+                            lif_current[i],
+                            actual_v[i],
+                            expected.voltage
+                        ),
+                    );
+                    break 'lif;
+                }
             }
         }
 
@@ -3574,8 +3850,9 @@ impl OpenCLManager {
 
         // AARNN uses a separate transition kernel because adaptive threshold
         // and optional refractory state are biological state, not a cosmetic
-        // Izhikevich label. Exercise both enabled and disabled branches and
-        // compare every returned state against the canonical CPU transition.
+        // Izhikevich label. aarnn_gate_cases runs every adaptive × refractory
+        // branch combination; each compares the state the runner reads back
+        // for that combination against the canonical CPU transition.
         let aarnn_v: [f64; N] =
             gate_array(rng.vector(N, &[-65.0, -62.0, f64::NAN, -80.0], -90.0, 40.0));
         let aarnn_u: [f64; N] =
@@ -3590,13 +3867,6 @@ impl OpenCLManager {
                 (rng.next_u64() % 4) as i32
             }
         });
-        let aarnn_params = IzhikevichParams::from_preset("RS", 1.0);
-        let aarnn_increment = 2.0;
-        let aarnn_min = 0.0;
-        let aarnn_max = 10.0;
-        let aarnn_adaptive = 1i32;
-        let aarnn_refractory_enabled = 1i32;
-        let aarnn_refractory_steps = 3i32;
         let mut aarnn_v_buf = unsafe {
             Buffer::create(
                 &self.context,
@@ -3645,110 +3915,117 @@ impl OpenCLManager {
                 ptr::null_mut(),
             )
         }?;
-        unsafe {
-            self.queue
-                .enqueue_write_buffer(&mut aarnn_v_buf, CL_TRUE, 0, &aarnn_v, &[])?;
-            self.queue
-                .enqueue_write_buffer(&mut aarnn_u_buf, CL_TRUE, 0, &aarnn_u, &[])?;
-            self.queue
-                .enqueue_write_buffer(&mut aarnn_i_buf, CL_TRUE, 0, &aarnn_current, &[])?;
-            self.queue.enqueue_write_buffer(
-                &mut aarnn_threshold_buf,
-                CL_TRUE,
-                0,
-                &aarnn_threshold,
-                &[],
-            )?;
-            self.queue
-                .enqueue_write_buffer(&mut aarnn_refr_buf, CL_TRUE, 0, &aarnn_refr, &[])?;
-            let kernel = self.kernel_aarnn_step.lock().unwrap();
-            ExecuteKernel::new(&kernel)
-                .set_arg(&aarnn_v_buf)
-                .set_arg(&aarnn_u_buf)
-                .set_arg(&aarnn_i_buf)
-                .set_arg(&aarnn_threshold_buf)
-                .set_arg(&aarnn_refr_buf)
-                .set_arg(&aarnn_params.dt)
-                .set_arg(&aarnn_params.recovery_time_constant_a)
-                .set_arg(&aarnn_params.recovery_sensitivity_b)
-                .set_arg(&aarnn_params.membrane_reset_potential_c)
-                .set_arg(&aarnn_params.recovery_increment_d)
-                .set_arg(&aarnn_params.v_th)
-                .set_arg(&aarnn_increment)
-                .set_arg(&aarnn_min)
-                .set_arg(&aarnn_max)
-                .set_arg(&aarnn_adaptive)
-                .set_arg(&aarnn_refractory_enabled)
-                .set_arg(&aarnn_refractory_steps)
-                .set_arg(&aarnn_spk_buf)
-                .set_global_work_size(N)
-                .enqueue_nd_range(&self.queue)?;
-        }
-        let mut actual_aarnn_v = [0.0; N];
-        let mut actual_aarnn_u = [0.0; N];
-        let mut actual_aarnn_threshold = [0.0; N];
-        let mut actual_aarnn_refr = [0i32; N];
-        let mut actual_aarnn_spk = [0i8; N];
-        unsafe {
-            self.queue
-                .enqueue_read_buffer(&aarnn_v_buf, CL_TRUE, 0, &mut actual_aarnn_v, &[])?;
-            self.queue
-                .enqueue_read_buffer(&aarnn_u_buf, CL_TRUE, 0, &mut actual_aarnn_u, &[])?;
-            self.queue.enqueue_read_buffer(
-                &aarnn_threshold_buf,
-                CL_TRUE,
-                0,
-                &mut actual_aarnn_threshold,
-                &[],
-            )?;
-            self.queue.enqueue_read_buffer(
-                &aarnn_refr_buf,
-                CL_TRUE,
-                0,
-                &mut actual_aarnn_refr,
-                &[],
-            )?;
-            self.queue.enqueue_read_buffer(
-                &aarnn_spk_buf,
-                CL_TRUE,
-                0,
-                &mut actual_aarnn_spk,
-                &[],
-            )?;
-        }
-        for i in 0..N {
-            let expected = izh_transition(
-                aarnn_v[i],
-                aarnn_u[i],
-                aarnn_current[i],
-                aarnn_params,
-                aarnn_threshold[i],
-                true,
-                aarnn_increment,
-                aarnn_min,
-                aarnn_max,
-                Some(aarnn_refr[i]),
-                aarnn_refractory_steps,
-            );
-            if !bits_match(actual_aarnn_v[i], expected.voltage)
-                || !bits_match(actual_aarnn_u[i], expected.recovery)
-                || !bits_match(actual_aarnn_threshold[i], expected.threshold_offset)
-                || actual_aarnn_refr[i] != expected.refractory
-                || actual_aarnn_spk[i] != expected.fired as i8
-            {
-                report.fail(
-                    GpuKernel::AarnnStep,
-                    format!(
-                        "index {i}: device v={:e} u={:e} thr={:e}, cpu v={:e} u={:e} thr={:e}",
-                        actual_aarnn_v[i],
-                        actual_aarnn_u[i],
-                        actual_aarnn_threshold[i],
-                        expected.voltage,
-                        expected.recovery,
-                        expected.threshold_offset
-                    ),
+        'aarnn: for case in aarnn_gate_cases() {
+            let p = case.params;
+            let (adaptive, refractory) = (i32::from(case.adaptive), i32::from(case.refractory));
+            let mut actual_aarnn_v = [0.0; N];
+            let mut actual_aarnn_u = [0.0; N];
+            let mut actual_aarnn_threshold = [0.0; N];
+            let mut actual_aarnn_refr = [0i32; N];
+            let mut actual_aarnn_spk = [0i8; N];
+            unsafe {
+                self.queue
+                    .enqueue_write_buffer(&mut aarnn_v_buf, CL_TRUE, 0, &aarnn_v, &[])?;
+                self.queue
+                    .enqueue_write_buffer(&mut aarnn_u_buf, CL_TRUE, 0, &aarnn_u, &[])?;
+                self.queue
+                    .enqueue_write_buffer(&mut aarnn_i_buf, CL_TRUE, 0, &aarnn_current, &[])?;
+                self.queue.enqueue_write_buffer(
+                    &mut aarnn_threshold_buf,
+                    CL_TRUE,
+                    0,
+                    &aarnn_threshold,
+                    &[],
+                )?;
+                self.queue
+                    .enqueue_write_buffer(&mut aarnn_refr_buf, CL_TRUE, 0, &aarnn_refr, &[])?;
+                let kernel = self.kernel_aarnn_step.lock().unwrap();
+                ExecuteKernel::new(&kernel)
+                    .set_arg(&aarnn_v_buf)
+                    .set_arg(&aarnn_u_buf)
+                    .set_arg(&aarnn_i_buf)
+                    .set_arg(&aarnn_threshold_buf)
+                    .set_arg(&aarnn_refr_buf)
+                    .set_arg(&p.dt)
+                    .set_arg(&p.recovery_time_constant_a)
+                    .set_arg(&p.recovery_sensitivity_b)
+                    .set_arg(&p.membrane_reset_potential_c)
+                    .set_arg(&p.recovery_increment_d)
+                    .set_arg(&p.v_th)
+                    .set_arg(&case.increment)
+                    .set_arg(&case.min)
+                    .set_arg(&case.max)
+                    .set_arg(&adaptive)
+                    .set_arg(&refractory)
+                    .set_arg(&case.refractory_steps)
+                    .set_arg(&aarnn_spk_buf)
+                    .set_global_work_size(N)
+                    .enqueue_nd_range(&self.queue)?;
+                drop(kernel);
+                self.queue
+                    .enqueue_read_buffer(&aarnn_v_buf, CL_TRUE, 0, &mut actual_aarnn_v, &[])?;
+                self.queue
+                    .enqueue_read_buffer(&aarnn_u_buf, CL_TRUE, 0, &mut actual_aarnn_u, &[])?;
+                self.queue.enqueue_read_buffer(
+                    &aarnn_threshold_buf,
+                    CL_TRUE,
+                    0,
+                    &mut actual_aarnn_threshold,
+                    &[],
+                )?;
+                self.queue.enqueue_read_buffer(
+                    &aarnn_refr_buf,
+                    CL_TRUE,
+                    0,
+                    &mut actual_aarnn_refr,
+                    &[],
+                )?;
+                self.queue.enqueue_read_buffer(
+                    &aarnn_spk_buf,
+                    CL_TRUE,
+                    0,
+                    &mut actual_aarnn_spk,
+                    &[],
+                )?;
+            }
+            for i in 0..N {
+                // The runner passes no refractory state when the refractory
+                // period is off, and reads the threshold and refractory
+                // outputs only when their branch is on.
+                let expected = izh_transition(
+                    aarnn_v[i],
+                    aarnn_u[i],
+                    aarnn_current[i],
+                    p,
+                    aarnn_threshold[i],
+                    case.adaptive,
+                    case.increment,
+                    case.min,
+                    case.max,
+                    case.refractory.then_some(aarnn_refr[i]),
+                    case.refractory_steps,
                 );
-                break;
+                if !bits_match(actual_aarnn_v[i], expected.voltage)
+                    || !bits_match(actual_aarnn_u[i], expected.recovery)
+                    || (case.adaptive
+                        && !bits_match(actual_aarnn_threshold[i], expected.threshold_offset))
+                    || (case.refractory && actual_aarnn_refr[i] != expected.refractory)
+                    || actual_aarnn_spk[i] != expected.fired as i8
+                {
+                    report.fail(
+                        GpuKernel::AarnnStep,
+                        format!(
+                            "{case:?} index {i}: device v={:e} u={:e} thr={:e}, cpu v={:e} u={:e} thr={:e}",
+                            actual_aarnn_v[i],
+                            actual_aarnn_u[i],
+                            actual_aarnn_threshold[i],
+                            expected.voltage,
+                            expected.recovery,
+                            expected.threshold_offset
+                        ),
+                    );
+                    break 'aarnn;
+                }
             }
         }
         report.ran(GpuKernel::AarnnStep);
@@ -3760,11 +4037,6 @@ impl OpenCLManager {
                 (rng.next_u64() % 2) as i8
             }
         });
-        let params = ShortTermPlasticityParams {
-            baseline_utilization: 0.2,
-            recovery_decay: 0.9,
-            facilitation_decay: 0.9,
-        };
         let mut pre_buf = unsafe {
             Buffer::create(
                 &self.context,
@@ -3799,6 +4071,7 @@ impl OpenCLManager {
         }?;
         let initial_u: [f64; N] = gate_array(rng.vector(N, &[0.2, 0.4, 0.1, 0.8], 0.0, 1.0));
         let initial_x: [f64; N] = gate_array(rng.vector(N, &[1.0, 0.7, 0.3, 0.9], 0.0, 1.0));
+        'stp: for params in stp_gate_cases() {
         unsafe {
             self.queue
                 .enqueue_write_buffer(&mut pre_buf, CL_TRUE, 0, &pre, &[])?;
@@ -3845,7 +4118,7 @@ impl OpenCLManager {
                 report.fail(
                     GpuKernel::StpUpdate,
                     format!(
-                        "index {}: pre={} device release={:.17e} u={:.17e} x={:.17e}, cpu release={:.17e} u={:.17e} x={:.17e}",
+                        "{params:?} index {}: pre={} device release={:.17e} u={:.17e} x={:.17e}, cpu release={:.17e} u={:.17e} x={:.17e}",
                         i,
                         actual_pre[i],
                         actual_release[i],
@@ -3856,8 +4129,9 @@ impl OpenCLManager {
                         expected_state.available_resources
                     ),
                 );
-                break;
+                break 'stp;
             }
+        }
         }
         report.ran(GpuKernel::StpUpdate);
         self.verify_auxiliary_kernel_equivalence(report)?;
@@ -3868,15 +4142,7 @@ impl OpenCLManager {
     fn verify_full_aarnn_kernel_equivalence(&self, report: &mut GateReport) -> anyhow::Result<()> {
         // Several probabilities, spreads (NaN included: the reference keeps
         // the base only when heterogeneity <= 0) and times, 4096 synapses each.
-        'release: for (base, heterogeneity, time_step) in [
-            (0.61f32, 0.17f32, 37u64),
-            (0.0, 1.0, 1),
-            (1.0, 0.5, u64::from(u32::MAX) + 7),
-            (0.3, f32::NAN, 99),
-            (f32::NAN, 0.2, 5),
-            (0.5, 0.0, 12_345),
-            (1.5, -0.5, 77),
-        ] {
+        'release: for (base, heterogeneity, time_step) in release_gate_cases() {
             let actual_release = self.release_decisions(base, heterogeneity, time_step, 4096)?;
             for (index, actual) in actual_release.iter().copied().enumerate() {
                 let expected = release_draw(index, time_step)
@@ -4355,8 +4621,9 @@ impl OpenCLManager {
         // reference: the legacy input sigmoid and the Mg2+ block (the
         // default), at rest, depolarised and above the NMDA reversal.
         // 4096 neurons: the hand-picked cases first, then random states and
-        // inputs with IEEE edge cases (GateRng). The neuromodulator gain is
-        // not 1, so the order of the two gain multiplications is exercised.
+        // inputs with IEEE edge cases (GateRng), for every case in
+        // syn_filter_gate_cases (gains other than 1 exercise the order of
+        // the two gain multiplications).
         const FILTER_N: usize = 4096;
         let mut rng = GateRng(0x5eed_f117_0000_0003);
         let filter_i0 = rng.vector(FILTER_N, &[2.0, -1.0, 1.5], -5.0, 5.0);
@@ -4364,17 +4631,9 @@ impl OpenCLManager {
         let filter_nmda0 = rng.vector(FILTER_N, &[0.3, 0.4, 0.5], 0.0, 2.0);
         let filter_gaba0 = rng.vector(FILTER_N, &[0.5, 0.6, 0.05], 0.0, 2.0);
         let filter_vmem = rng.vector(FILTER_N, &[-60.0, -20.0, 12.0], -100.0, 50.0);
-        let filter_params = SynapticDriveParams {
-            nmda_ratio: 0.25,
-            synaptic_gain: 1.2,
-            decay_ampa: 0.9,
-            decay_nmda: 0.8,
-            decay_gaba: 0.7,
-            neuromod_excitability_gain: 0.83,
-        };
         let filter_len = filter_i0.len();
         let filter_bytes = filter_len * std::mem::size_of::<f64>();
-        for gate in [NmdaGate::legacy(0.05), NmdaGate::default()] {
+        'filter: for (gate, filter_params) in syn_filter_gate_cases() {
             let gate_args = gate.device_args();
             let mut filter_i = filter_i0.clone();
             let mut filter_ampa = filter_ampa0.clone();
@@ -4524,11 +4783,11 @@ impl OpenCLManager {
                     report.fail(
                         GpuKernel::SynFilter,
                         format!(
-                            "({gate:?}) index {index}: i={:e} vmem={:e}: device={actual:.17?} cpu={expected:.17?}",
+                            "({gate:?}, {filter_params:?}) index {index}: i={:e} vmem={:e}: device={actual:.17?} cpu={expected:.17?}",
                             filter_i0[index], filter_vmem[index]
                         ),
                     );
-                    break;
+                    break 'filter;
                 }
             }
         }
@@ -5002,6 +5261,87 @@ mod tests {
             .expect("selected accelerator must pass reference equivalence");
     }
 
+    /// G: the gate's parameter sets reach every branch the runner can take,
+    /// not one fixed set.
+    #[test]
+    fn gate_cases_cover_the_branches_the_runner_takes() {
+        use super::{
+            SYN_FILTER_GATE_GAINS, aarnn_gate_cases, lif_gate_cases, release_gate_cases,
+            stp_gate_cases, syn_filter_gate_cases,
+        };
+        use crate::aarnn::dynamics::NmdaGate;
+
+        let lif = lif_gate_cases();
+        assert!(lif.iter().any(|(_, p)| p.refractory == 0));
+        assert!(lif.iter().any(|(_, p)| p.refractory > 1));
+        assert!(lif.iter().any(|(_, p)| p.v_reset > p.v_th));
+        assert!(lif.iter().any(|(_, p)| p.v_th < 0.0));
+        assert!(lif.iter().any(|(d, _)| *d == 0.0));
+        assert!(lif.iter().any(|(d, _)| *d == 1.0));
+        assert!(
+            lif.iter()
+                .filter(|(d, _)| *d > 0.0 && *d < 1.0)
+                .map(|(d, _)| d.to_bits())
+                .collect::<std::collections::BTreeSet<_>>()
+                .len()
+                >= 4
+        );
+
+        let aarnn = aarnn_gate_cases();
+        for adaptive in [false, true] {
+            for refractory in [false, true] {
+                assert!(
+                    aarnn
+                        .iter()
+                        .any(|c| c.adaptive == adaptive && c.refractory == refractory),
+                    "adaptive={adaptive} refractory={refractory} missing"
+                );
+            }
+        }
+        assert!(
+            aarnn
+                .iter()
+                .any(|c| c.refractory && c.refractory_steps > 0)
+        );
+        assert!(aarnn.iter().any(|c| c.adaptive && c.min < 0.0));
+        let presets: std::collections::BTreeSet<u64> = aarnn
+            .iter()
+            .map(|c| c.params.recovery_increment_d.to_bits())
+            .collect();
+        assert!(presets.len() >= 3, "several presets");
+        assert!(aarnn.iter().any(|c| c.params.dt != 1.0));
+
+        let stp = stp_gate_cases();
+        assert!(stp.len() >= 6);
+        assert!(stp.iter().any(|p| p.baseline_utilization == 0.0));
+        assert!(stp.iter().any(|p| p.baseline_utilization == 1.0));
+        assert!(stp.iter().any(|p| p.recovery_decay == 0.0));
+        assert!(stp.iter().any(|p| p.facilitation_decay == 1.0));
+
+        let filter = syn_filter_gate_cases();
+        for gain in SYN_FILTER_GATE_GAINS {
+            for gate in [NmdaGate::legacy(0.05), NmdaGate::default()] {
+                assert!(
+                    filter.iter().any(|(g, p)| *g == gate
+                        && p.neuromod_excitability_gain.to_bits() == gain.to_bits()),
+                    "gain {gain} under {gate:?} missing"
+                );
+            }
+        }
+        assert!(SYN_FILTER_GATE_GAINS.contains(&0.0));
+        assert!(SYN_FILTER_GATE_GAINS.contains(&1.0));
+        assert!(SYN_FILTER_GATE_GAINS.iter().any(|g| *g > 1.0));
+        assert!(SYN_FILTER_GATE_GAINS.iter().any(|g| *g > 0.0 && *g < 1.0));
+
+        let release = release_gate_cases();
+        let bases: std::collections::BTreeSet<u32> =
+            release.iter().map(|(b, _, _)| b.to_bits()).collect();
+        assert!(bases.len() >= 15, "{} release bases", bases.len());
+        assert!(release.iter().any(|(_, h, _)| *h == 0.0));
+        assert!(release.iter().any(|(_, h, _)| h.is_nan()));
+        assert!(release.iter().any(|(_, _, t)| *t > u64::from(u32::MAX)));
+    }
+
     #[test]
     fn the_gate_certifies_only_kernels_whose_check_ran_and_passed() {
         use super::{GateReport, GpuKernel};
@@ -5045,6 +5385,27 @@ mod tests {
         assert_eq!(eligible(f64::NAN, 4.0, 0.75, 3.0), 0);
         assert_eq!(eligible(0.9, 4.0, f64::NAN, 3.0), 0);
         assert_eq!(eligible(0.9, f64::INFINITY, 0.75, f64::INFINITY), 1);
+    }
+
+    #[test]
+    fn a_last_manager_reference_is_torn_down_off_the_calling_thread() {
+        struct Probe(std::sync::mpsc::Sender<std::thread::ThreadId>);
+        impl Drop for Probe {
+            fn drop(&mut self) {
+                let _ = self.0.send(std::thread::current().id());
+            }
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        let shared = Arc::new(Probe(tx));
+        let other = Arc::clone(&shared);
+        retire(Some(shared));
+        assert!(rx.try_recv().is_err(), "another holder keeps it");
+        retire(Some(other));
+        let dropped_on = rx
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("the last reference is dropped");
+        assert_ne!(dropped_on, std::thread::current().id());
+        retire::<Probe>(None);
     }
 
     #[test]

@@ -22918,6 +22918,10 @@ impl DistributedNode {
             if *shutdown.borrow() {
                 break;
             }
+            // Every pass, held, paused or waiting included: a given-back GPU
+            // manager is dropped as soon as the lock is free (the lease
+            // waits for every holder), never waiting for the lock here.
+            release_stale_device_now(&net_arc);
             match pacer.tick() {
                 crate::monitor::PaceAction::Continue => {}
                 crate::monitor::PaceAction::Delay(pause) => {
@@ -44227,5 +44231,16 @@ mod routed_spike_delivery_tests {
                 assert!(b_mean / d_mean > 1.0 && b_mean / r_mean > b_mean / d_mean);
             }
         }
+    }
+}
+
+/// Drop a given-back GPU manager held by this network's runner if its lock
+/// is free now (see `Runner::release_stale_device`); never waits.
+fn release_stale_device_now(net_arc: &Arc<RwLock<ManagedNetwork>>) {
+    let stale = net_arc
+        .try_read()
+        .is_ok_and(|net| net.runner.device_stale());
+    if stale && let Ok(mut net) = net_arc.try_write() {
+        net.runner.release_stale_device();
     }
 }

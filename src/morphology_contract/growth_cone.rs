@@ -421,7 +421,7 @@ pub(super) fn terminal_attachment(
 
 fn forward_direction(preference: Vec3, heading: Vec3, max_turn: f64) -> Vec3 {
     let direction = preference.normalised();
-    if direction.dot(heading) >= max_turn.cos() {
+    if direction.dot(heading) >= libm::cos(max_turn) {
         return direction;
     }
     let lateral = direction
@@ -431,8 +431,8 @@ fn forward_direction(preference: Vec3, heading: Vec3, max_turn: f64) -> Vec3 {
         return heading;
     }
     heading
-        .scale(max_turn.cos())
-        .add(lateral.scale(max_turn.sin()))
+        .scale(libm::cos(max_turn))
+        .add(lateral.scale(libm::sin(max_turn)))
         .normalised()
 }
 

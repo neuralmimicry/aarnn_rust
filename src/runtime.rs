@@ -2847,8 +2847,11 @@ impl RuntimeManager {
         }
 
         for handle in handles {
+            // Every handle, every pass (paused, run by the cluster, waiting
+            // for the cluster view or a lease): a given-back GPU manager is
+            // dropped as soon as its engine is free (try-lock, never waits).
+            handle.release_stale_device();
             if !handle.running.load(Ordering::SeqCst) {
-                handle.release_stale_device();
                 continue;
             }
             if !cluster_networks_known {
@@ -2856,7 +2859,6 @@ impl RuntimeManager {
             }
             if handle.runs_in_cluster() {
                 handle.note_cluster_run("neither stepped nor written to latest.snapshot.json");
-                handle.release_stale_device();
                 continue;
             }
             if handle

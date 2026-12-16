@@ -97,7 +97,7 @@ impl Vec3 {
         let dx = self.x - other.x;
         let dy = self.y - other.y;
         let dz = self.z - other.z;
-        dx.hypot(dy).hypot(dz)
+        libm::hypot(libm::hypot(dx, dy), dz)
     }
 
     pub fn add(self, other: Self) -> Self {

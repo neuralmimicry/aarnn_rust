@@ -819,10 +819,16 @@ pub fn run_snn(
     // manager is given back (the GPU lease is released only when every
     // holder has dropped it), the run syncs STP state to the host and
     // continues on the CPU.
+    // Only a run that can use the device starts the accelerator (and takes
+    // the GPU lease).
     #[cfg(feature = "opencl")]
-    let cl_stp_generation = global_cl_generation();
+    let mut cl_stp_generation = 0;
+    // Counted in the GPU lease while the context lives.
+    #[cfg(feature = "opencl")]
+    let cl_stp_need = crate::gpu_lease::DeviceNeed::new();
     #[cfg(feature = "opencl")]
     if use_stp {
+        cl_stp_generation = global_cl_generation();
         if let Some(cl) = get_global_cl_manager()
             .filter(|cl| cl.certifies(&[crate::cl_compute::GpuKernel::StpUpdate]))
         {
@@ -833,7 +839,12 @@ pub fn run_snn(
                 num_hidden_layers,
                 bio.stp_u,
             ) {
-                Ok(ctx) => cl_stp = Some(ctx),
+                Ok(ctx) => {
+                    cl_stp = Some(ctx);
+                    // u, x and release (f64) plus the spikes (i8) per cell.
+                    let cells = num_sensory_neurons + num_hidden_per_layer * num_hidden_layers;
+                    cl_stp_need.set((cells as u64).saturating_mul(25));
+                }
                 Err(e) => nm_log!("[warn] OpenCL STP init failed: {:?}", e),
             }
         }
@@ -919,6 +930,7 @@ pub fn run_snn(
                 &mut stp_u_hidden,
                 &mut stp_x_hidden,
             );
+            cl_stp_need.set(0);
         }
         if t % progress_interval == 0 {
             nm_log!(
@@ -1757,5 +1769,30 @@ mod tests {
 
         assert_eq!(out.spikes_h.len(), cfg.num_hidden_layers);
         assert_eq!(out.spikes_o.shape(), &[10, cfg.num_output_neurons]);
+    }
+
+    /// A run without STP never uses the device, so it must not start the
+    /// accelerator (a probe, and the GPU lease where nm-gpu arbitrates).
+    #[cfg(feature = "opencl")]
+    #[test]
+    fn a_run_without_stp_does_not_start_the_accelerator() {
+        use crate::cl_compute::GLOBAL_START_REQUESTS;
+        let mut rng = rand::rngs::StdRng::seed_from_u64(7);
+        let mut cfg = NetworkConfig::default();
+        cfg.aarnn_bio.stp_enabled = false;
+        let built = build_network(&cfg, &mut rng);
+        let sensory_spikes = Array2::<i8>::zeros((5, cfg.num_sensory_neurons));
+        let before = GLOBAL_START_REQUESTS.with(std::cell::Cell::get);
+        let _ = run_snn(
+            5.0,
+            &LIFParams::default(),
+            &STDPParams::default(),
+            &cfg,
+            built,
+            &sensory_spikes,
+            NeuronModel::Aarnn,
+            Learning::Aarnn,
+        );
+        assert_eq!(GLOBAL_START_REQUESTS.with(std::cell::Cell::get), before);
     }
 }

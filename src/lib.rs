@@ -273,6 +273,63 @@ pub mod monitor;
 /// Optional CPU-core affinity helpers for proactive thread distribution.
 pub mod affinity;
 
+/// F: every loop that can keep a runner alive without stepping it (the
+/// distributed worker, held or paced; the UI sim thread, paused or
+/// waiting; the runtime scheduler, per handle) drops a given-back GPU
+/// manager at the top of every pass, before any branch that can skip the
+/// rest of the pass.
+#[cfg(test)]
+mod device_release_hook_tests {
+    /// The text from the last `loop {`/`for ... {` opener before `call` to
+    /// `call`, which must exist exactly once.
+    fn loop_head<'a>(source: &'a str, opener: &str, call: &str) -> &'a str {
+        assert_eq!(source.matches(call).count(), 1, "{call} once");
+        let at = source.find(call).expect("call");
+        let start = source[..at].rfind(opener).expect("opener");
+        &source[start..at]
+    }
+
+    /// Nothing that can skip or stall the rest of the pass comes first.
+    fn assert_first_in_pass(name: &str, head: &str) {
+        for skip in ["continue", "return", ".await", "match ", "sleep("] {
+            assert!(
+                !head.contains(skip),
+                "{name}: `{skip}` before the release hook:\n{head}"
+            );
+        }
+    }
+
+    #[test]
+    fn every_idle_loop_releases_a_given_back_device_first() {
+        let distributed = include_str!("distributed.rs");
+        let head = loop_head(distributed, "loop {", "release_stale_device_now(&net_arc);");
+        assert!(head.contains("if *shutdown.borrow()"), "{head}");
+        assert_first_in_pass("distributed worker", head);
+        let after = &distributed[distributed.find("release_stale_device_now(&net_arc);").unwrap()..];
+        assert!(
+            after.find("pacer.tick()").is_some_and(|tick| tick < 200),
+            "the pacer (Hold, Delay) runs after the hook"
+        );
+
+        let ui = include_str!("ui.rs");
+        let head = loop_head(ui, "loop {", "r.release_stale_device();");
+        assert_first_in_pass("ui sim thread", head);
+        let after = &ui[ui.find("r.release_stale_device();").unwrap()..];
+        assert!(
+            after.find("// 1. Process all pending control messages").is_some_and(|i| i < 400),
+            "the hook heads the sim loop"
+        );
+
+        let runtime = include_str!("runtime.rs");
+        let head = loop_head(
+            runtime,
+            "for handle in handles {",
+            "handle.release_stale_device();",
+        );
+        assert_first_in_pass("runtime scheduler", head);
+    }
+}
+
 /// The model path computes transcendental functions with `libm`, never with
 /// `std`: `f64::exp` and friends call the platform's math library, whose
 /// last bit differs between x86 and aarch64 (and from the device kernels'
@@ -285,28 +342,32 @@ mod libm_model_path_tests {
         attribute == "#[cfg(test)]" || attribute.starts_with("#[cfg(all(test,")
     }
 
-    /// Non-test lines of `source` that call a std transcendental method.
+    /// Std transcendental methods, called as methods (`x.sin()`) or as
+    /// associated functions (`f64::sin(x)`, `f32::sin(x)`).
+    const TRANSCENDENTALS: [&str; 21] = [
+        "exp", "exp_m1", "exp2", "ln", "ln_1p", "log2", "log10", "powf", "tanh", "sinh", "cosh",
+        "cbrt", "sin", "cos", "tan", "sin_cos", "atan2", "hypot", "asin", "acos", "atan",
+    ];
+
+    /// The call forms [`std_transcendentals`] looks for.
+    fn transcendental_calls() -> Vec<String> {
+        let mut calls = Vec::new();
+        for name in TRANSCENDENTALS {
+            // Unary methods with no argument; the binary ones take one.
+            match name {
+                "powf" | "atan2" | "hypot" => calls.push(format!(".{name}(")),
+                _ => calls.push(format!(".{name}()")),
+            }
+            for float in ["f64", "f32"] {
+                calls.push(format!("{float}::{name}("));
+            }
+        }
+        calls
+    }
+
+    /// Non-test lines of `source` that call a std transcendental.
     fn std_transcendentals(source: &str) -> Vec<String> {
-        const CALLS: [&str; 18] = [
-            ".exp()",
-            ".exp_m1()",
-            ".ln()",
-            ".ln_1p()",
-            ".log2()",
-            ".log10()",
-            ".powf(",
-            ".tanh()",
-            ".sinh()",
-            ".cosh()",
-            ".cbrt()",
-            ".sin()",
-            ".cos()",
-            ".tan()",
-            ".sin_cos()",
-            ".atan2(",
-            ".hypot(",
-            ".asin()",
-        ];
+        let calls = transcendental_calls();
         let mut found = Vec::new();
         let mut in_test_module = false;
         let mut previous = "";
@@ -319,7 +380,7 @@ mod libm_model_path_tests {
                 in_test_module = !line.trim_end().ends_with(';');
             } else {
                 let code = line.split("//").next().unwrap_or("");
-                if CALLS.iter().any(|call| code.contains(call)) {
+                if calls.iter().any(|call| code.contains(call.as_str())) {
                     found.push(format!("{}: {}", index + 1, line.trim()));
                 }
             }
@@ -328,31 +389,57 @@ mod libm_model_path_tests {
         found
     }
 
+    /// Rendering-only sources: the egui UI draws with std maths and never
+    /// feeds a value back into a network.
+    const RENDERING_ONLY: [&str; 2] = ["ui.rs", "ui"];
+
+    /// Every crate source file except [`RENDERING_ONLY`], relative to
+    /// `src/`, read at test time so a new model file cannot be missed.
+    fn model_sources() -> Vec<(String, String)> {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut pending = vec![root.clone()];
+        let mut sources = Vec::new();
+        while let Some(dir) = pending.pop() {
+            for entry in std::fs::read_dir(&dir).expect("read a source directory") {
+                let path = entry.expect("source directory entry").path();
+                let relative = path
+                    .strip_prefix(&root)
+                    .expect("under src")
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                if RENDERING_ONLY.contains(&relative.as_str()) {
+                    continue;
+                }
+                if path.is_dir() {
+                    pending.push(path);
+                } else if relative.ends_with(".rs") {
+                    let source = std::fs::read_to_string(&path).expect("read a source file");
+                    sources.push((relative, source));
+                }
+            }
+        }
+        sources.sort();
+        sources
+    }
+
     #[test]
     fn the_model_path_uses_libm_for_transcendentals() {
-        let files: [(&str, &str); 14] = [
-            ("runner.rs", include_str!("runner.rs")),
-            ("sim.rs", include_str!("sim.rs")),
-            ("neuron_kernels.rs", include_str!("neuron_kernels.rs")),
-            ("morphology.rs", include_str!("morphology.rs")),
-            ("knowledge.rs", include_str!("knowledge.rs")),
-            ("fpaa.rs", include_str!("fpaa.rs")),
-            ("providers.rs", include_str!("providers.rs")),
-            ("spike_io/profiles.rs", include_str!("spike_io/profiles.rs")),
-            ("aarnn/dynamics.rs", include_str!("aarnn/dynamics.rs")),
-            ("aarnn/maintenance.rs", include_str!("aarnn/maintenance.rs")),
-            ("aarnn/plasticity.rs", include_str!("aarnn/plasticity.rs")),
-            (
-                "aarnn/transmission.rs",
-                include_str!("aarnn/transmission.rs"),
-            ),
-            (
-                "aarnn/neuromodulation.rs",
-                include_str!("aarnn/neuromodulation.rs"),
-            ),
-            ("aarnn/nmda_retune.rs", include_str!("aarnn/nmda_retune.rs")),
-        ];
-        let offenders: Vec<String> = files
+        let sources = model_sources();
+        let names: Vec<&str> = sources.iter().map(|(name, _)| name.as_str()).collect();
+        for required in [
+            "runner.rs",
+            "sim.rs",
+            "neuron_kernels.rs",
+            "field_events.rs",
+            "spike_io/encoding.rs",
+            "morphology_contract.rs",
+            "morphology_contract/growth_cone.rs",
+            "aarnn/dynamics.rs",
+        ] {
+            assert!(names.contains(&required), "{required} not scanned");
+        }
+        assert!(!names.contains(&"ui.rs"));
+        let offenders: Vec<String> = sources
             .iter()
             .flat_map(|(name, source)| {
                 std_transcendentals(source)
@@ -378,6 +465,14 @@ mod libm_model_path_tests {
         assert_eq!(
             std_transcendentals(gated),
             ["5: fn d(x: f32) -> f32 { x.cbrt() }"]
+        );
+        let associated = "fn e(x: f64) -> f64 { f64::sin(x) }\nfn f(x: f32) -> f32 { f32::hypot(x, 1.0) }\nfn g(x: f64) -> f64 { libm::sin(x) }\n";
+        assert_eq!(
+            std_transcendentals(associated),
+            [
+                "1: fn e(x: f64) -> f64 { f64::sin(x) }",
+                "2: fn f(x: f32) -> f32 { f32::hypot(x, 1.0) }"
+            ]
         );
     }
 }

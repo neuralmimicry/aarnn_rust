@@ -197,9 +197,11 @@ pub(crate) enum Mode {
     Unarbitrated,
     /// nm-gpu sees this many NVIDIA GPUs.
     Arbitrated { gpus: usize },
-    /// NVIDIA device nodes exist but nm-gpu sees no GPU (no
-    /// `/proc/driver/nvidia/gpus`, e.g. a container without the driver's
-    /// proc tree): the GPU cannot be arbitrated, so it is not used.
+    /// GPU device nodes exist but nm-gpu sees no GPU (no
+    /// `/proc/driver/nvidia/gpus`: a container without the driver's proc
+    /// tree, or WSL2, whose GPU is `/dev/dxg` with no NVIDIA nodes at all):
+    /// the GPU cannot be arbitrated, so it is not used (fail closed;
+    /// `NM_GPU_LEASE=0` opts out).
     CannotArbitrate,
 }
 
@@ -215,7 +217,8 @@ fn classify(lease_disabled: bool, proc_gpus: usize, nvidia_device_nodes: bool) -
     }
 }
 
-/// `nvidiactl` or `nvidiaN` in `dev`.
+/// `nvidiactl`, `nvidiaN` or WSL2's `dxg` (the paravirtualised GPU every
+/// CUDA/OpenCL call on WSL2 goes through) in `dev`.
 fn has_nvidia_device_nodes(dev: &std::path::Path) -> bool {
     let Ok(entries) = std::fs::read_dir(dev) else {
         return false;
@@ -224,6 +227,7 @@ fn has_nvidia_device_nodes(dev: &std::path::Path) -> bool {
         let name = entry.file_name();
         let name = name.to_string_lossy();
         name == "nvidiactl"
+            || name == "dxg"
             || name
                 .strip_prefix("nvidia")
                 .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()))
@@ -545,22 +549,32 @@ impl<M> Controller<M> {
         true
     }
 
+    /// Moves a held manager to draining. The state changes before any call
+    /// that can panic (publish, logging): a panic part-way through then
+    /// finds the manager draining, and the lease stays until every holder
+    /// has dropped it.
+    fn start_draining(&mut self, now: Instant) {
+        if let Some((_, manager)) = self.held.take() {
+            self.draining = Some(Draining {
+                manager,
+                since: now,
+                warned: now,
+            });
+        }
+    }
+
     fn yield_gpu(&mut self, port: &impl Port<M>, now: Instant, reason: &str) {
-        let Some((_, manager)) = self.held.take() else {
+        if self.held.is_none() {
             return;
-        };
+        }
+        self.start_draining(now);
+        self.on_cpu_since = now;
+        self.spare_streak = 0;
         port.publish(None);
         nm_log!(
             "[compute.lease] yielding=1 reason={reason:?} generation={} action=cpu_reference",
             global_cl_generation()
         );
-        self.draining = Some(Draining {
-            manager,
-            since: now,
-            warned: now,
-        });
-        self.on_cpu_since = now;
-        self.spare_streak = 0;
         self.drain(port, now);
     }
 
@@ -580,14 +594,8 @@ impl<M> Controller<M> {
     /// and the controller stops (AARNN stays on the CPU).
     fn abandon(&mut self, port: &impl Port<M>, now: Instant) {
         self.abandoned = true;
+        self.start_draining(now);
         port.publish(None);
-        if let Some((_, manager)) = self.held.take() {
-            self.draining = Some(Draining {
-                manager,
-                since: now,
-                warned: now,
-            });
-        }
         if self.draining.is_none() {
             port.give_back();
         } else {
@@ -614,10 +622,13 @@ fn guarded_tick<M>(ctl: &mut Controller<M>, port: &impl Port<M>, now: Instant) -
             "[compute.lease] controller_panicked=1 detail={detail:?} action=cpu_reference (the GPU is given back once released)"
         );
         if catch_unwind(AssertUnwindSafe(|| ctl.abandon(port, now))).is_err() {
+            // Fail closed: a manager someone may still hold keeps the lease
+            // (later ticks drain it); only an unheld one is given back now.
             ctl.abandoned = true;
-            ctl.held = None;
-            ctl.draining = None;
-            let _ = catch_unwind(AssertUnwindSafe(|| port.give_back()));
+            ctl.start_draining(now);
+            if ctl.draining.is_none() {
+                let _ = catch_unwind(AssertUnwindSafe(|| port.give_back()));
+            }
         }
     }
     ctl.running()
@@ -728,6 +739,8 @@ mod tests {
         release_after_take: Mutex<Option<String>>,
         build_ok: Cell<bool>,
         panic_on_release_check: Cell<bool>,
+        /// The next this-many publishes panic.
+        panic_on_publish: Cell<u32>,
         buffer_bytes: Cell<u64>,
         leased_mib: Cell<Option<u64>>,
         takes: Cell<u32>,
@@ -783,6 +796,11 @@ mod tests {
             Some(manager)
         }
         fn publish(&self, manager: Option<Arc<u32>>) {
+            let panics = self.panic_on_publish.get();
+            if panics > 0 {
+                self.panic_on_publish.set(panics - 1);
+                panic!("publishing the global manager failed");
+            }
             self.published.lock().unwrap().push(manager);
         }
         fn buffer_bytes(&self) -> u64 {
@@ -958,6 +976,55 @@ mod tests {
         assert_eq!(fake.builds.get(), 0);
     }
 
+    /// J: a panic while yielding (in publish, or again in abandon's
+    /// publish) must not give the lease back while a runner, or the global
+    /// slot, still holds the manager.
+    #[test]
+    fn a_panic_while_yielding_keeps_the_lease_until_every_holder_drops() {
+        for panicking_publishes in [1u32, 2] {
+            let fake = Fake::default();
+            fake.spare.set(true);
+            let manager = Arc::new(7u32);
+            fake.publish(Some(Arc::clone(&manager)));
+            let mut ctl = held(&fake, Arc::clone(&manager));
+            let runner_copy = Arc::clone(&manager);
+            drop(manager);
+            *fake.release.lock().unwrap() = Some("release request by pid 42".into());
+            fake.panic_on_publish.set(panicking_publishes);
+            let t0 = Instant::now();
+            assert!(
+                guarded_tick(&mut ctl, &fake, t0),
+                "{panicking_publishes}: draining a held copy"
+            );
+            assert_eq!(
+                fake.give_backs.get(),
+                0,
+                "{panicking_publishes}: a runner still holds the device"
+            );
+            assert!(fake.leased_mib.get().is_some());
+            if panicking_publishes == 1 {
+                assert!(fake.current().is_none(), "abandon published None");
+                fake.forget_old();
+            }
+            assert!(guarded_tick(&mut ctl, &fake, t0 + Duration::from_secs(5)));
+            assert_eq!(fake.give_backs.get(), 0);
+            drop(runner_copy);
+            if panicking_publishes == 2 {
+                // Both publishes failed: the global slot still holds the
+                // manager, so the lease stays until it is cleared.
+                assert!(guarded_tick(&mut ctl, &fake, t0 + Duration::from_secs(10)));
+                assert_eq!(fake.give_backs.get(), 0, "the global slot holds it");
+                fake.published.lock().unwrap().clear();
+            }
+            assert!(!guarded_tick(
+                &mut ctl,
+                &fake,
+                t0 + Duration::from_secs(15)
+            ));
+            assert_eq!(fake.give_backs.get(), 1, "{panicking_publishes}");
+        }
+    }
+
     #[test]
     fn a_controller_that_cannot_start_gives_the_gpu_back() {
         let fake = Arc::new(Fake::default());
@@ -1059,6 +1126,16 @@ mod tests {
         std::fs::remove_file(dir.join("nvidia0")).unwrap();
         std::fs::write(dir.join("nvidiactl"), b"").unwrap();
         assert!(has_nvidia_device_nodes(&dir));
+        std::fs::remove_file(dir.join("nvidiactl")).unwrap();
+        assert!(!has_nvidia_device_nodes(&dir));
+        // L: WSL2 has /dev/dxg and no NVIDIA nodes or proc tree; it fails
+        // closed instead of using the GPU unarbitrated.
+        std::fs::write(dir.join("dxg"), b"").unwrap();
+        assert!(has_nvidia_device_nodes(&dir));
+        assert_eq!(
+            classify(false, 0, has_nvidia_device_nodes(&dir)),
+            Mode::CannotArbitrate
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
