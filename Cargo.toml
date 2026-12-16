@@ -289,3 +289,8 @@ opt-level = 3
 # itself in dev builds for the same reason.
 [profile.dev.package.aarnn-ames-web]
 opt-level = 3
+
+# nm-gpu does arithmetic on MiB figures other users write into the shared
+# lease directory: an overflow must abort, never wrap into spare VRAM.
+[profile.release.package.nm-gpu]
+overflow-checks = true

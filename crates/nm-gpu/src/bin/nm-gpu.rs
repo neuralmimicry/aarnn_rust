@@ -37,7 +37,8 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
-    /// Decide whether a GPU is spare: exit 0 (spare), 3 (not spare), 4 (no GPU).
+    /// Advisory: would a GPU be spare now? Exit 0 (spare), 3 (not spare), 4
+    /// (no GPU). Takes no lock and records nothing: launchers use `lease`.
     Decide {
         #[arg(long)]
         purpose: String,
@@ -69,7 +70,8 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
-    /// Remove the caller's lease(s) for a purpose.
+    /// Remove the caller's lease for a purpose and pid (without --pid: every
+    /// lease the caller holds for that purpose).
     Unlease {
         #[arg(long)]
         purpose: String,
@@ -200,6 +202,20 @@ fn fail(message: &str) -> ExitCode {
     ExitCode::from(1)
 }
 
+/// `text` with control characters escaped: process names and lease
+/// purposes come from other users and must not drive the terminal.
+fn shown(text: &str) -> String {
+    text.chars()
+        .flat_map(|c| {
+            if c.is_control() {
+                c.escape_default().collect::<Vec<_>>()
+            } else {
+                vec![c]
+            }
+        })
+        .collect()
+}
+
 fn mib(value: Option<u64>) -> String {
     value.map_or_else(|| "?".to_string(), |v| v.to_string())
 }
@@ -248,14 +264,18 @@ fn print_status(report: &StatusReport) {
             println!(
                 "  pid {} {} {} MiB",
                 app.pid,
-                app.process_name,
+                shown(&app.process_name),
                 mib(app.used_mib)
             );
         }
         for lease in report.leases.iter().filter(|l| l.uuid == gpu.uuid) {
             println!(
                 "  lease purpose={} pid={} mib={} uid={} since={}",
-                lease.purpose, lease.pid, lease.mib, lease.uid, lease.time_unix
+                shown(&lease.purpose),
+                lease.pid,
+                lease.mib,
+                lease.uid,
+                lease.time_unix
             );
         }
         if let Some(a) = report.assessments.iter().find(|a| a.uuid == gpu.uuid) {
@@ -270,7 +290,7 @@ fn print_status(report: &StatusReport) {
             if a.blockers.is_empty() {
                 println!("  spare={} MiB", a.spare_mib);
             } else {
-                println!("  spare=0 ({})", a.blockers.join("; "));
+                println!("  spare=0 ({})", shown(&a.blockers.join("; ")));
             }
         }
     }

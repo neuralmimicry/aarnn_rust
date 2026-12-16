@@ -95,16 +95,24 @@ impl Fixture {
     }
 
     fn nm_gpu(&self, args: &[&str]) -> Output {
-        Command::new(env!("CARGO_BIN_EXE_nm-gpu"))
-            .args(args)
+        self.nm_gpu_in(&self.run_dir(), args)
+    }
+
+    fn nm_gpu_in(&self, run_dir: &Path, args: &[&str]) -> Output {
+        self.command(run_dir).args(args).output().unwrap()
+    }
+
+    fn command(&self, run_dir: &Path) -> Command {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_nm-gpu"));
+        command
             .env("NM_GPU_PROC_ROOT", self.proc())
             .env("NM_GPU_NVIDIA_SMI", self.smi_dir().join("nvidia-smi"))
-            .env("NM_GPU_RUN_DIR", self.run_dir())
+            .env("NM_GPU_RUN_DIR", run_dir)
             .env("NM_GPU_CONFIG", self.root.join("nm-gpu.toml"))
             .env("NM_GPU_SMI_TIMEOUT_MS", "2000")
             .env("FAKE_SMI_DIR", self.smi_dir())
-            .output()
-            .unwrap()
+            .env("NM_GPU_CONTAINER", "0");
+        command
     }
 }
 
@@ -341,11 +349,12 @@ fn a_signal_holder_gets_sigusr2() {
                 uid: nm_gpu::host::current_uid(),
                 time_unix: 0,
                 notify: nm_gpu::Notify::Signal,
+                start_time: host.pid_start_time(child.id()),
             },
         )
         .unwrap();
     let report = store
-        .request_release(&host, Some("test-holder"), None)
+        .request_release(&host, Some("test-holder"), None, &|_| false)
         .unwrap();
     assert_eq!(report.signalled, vec![child.id()]);
     let status = child.wait().unwrap();
@@ -356,4 +365,131 @@ fn a_signal_holder_gets_sigusr2() {
 fn libc_sigusr2() -> i32 {
     // SIGUSR2 is 12 on Linux x86_64/aarch64 (the estate's platforms).
     12
+}
+
+fn is_root() -> bool {
+    nm_gpu::host::current_uid() == 0
+}
+
+// Review finding 3: a missing or unreadable lease directory read as empty.
+#[test]
+fn an_unusable_lease_directory_makes_nothing_spare() {
+    let f = Fixture::new("statedir", true);
+    // Cannot be created: its parent is a regular file.
+    std::fs::write(f.root.join("file"), "").unwrap();
+    let decide = f.nm_gpu_in(
+        &f.root.join("file/run"),
+        &["decide", "--purpose", "aarnn", "--need-mib", "64"],
+    );
+    assert_eq!(code(&decide), 3, "{decide:?}");
+    assert!(
+        stdout(&decide).contains("lease directory unusable"),
+        "{}",
+        stdout(&decide)
+    );
+    if is_root() {
+        return; // root reads and writes whatever the mode
+    }
+    // Unreadable.
+    std::fs::create_dir_all(f.run_dir()).unwrap();
+    std::fs::set_permissions(f.run_dir(), std::fs::Permissions::from_mode(0o000)).unwrap();
+    let decide = f.nm_gpu(&["decide", "--purpose", "aarnn", "--need-mib", "64"]);
+    std::fs::set_permissions(f.run_dir(), std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(code(&decide), 3, "{decide:?}");
+    // Readable but Gail's VRAM cannot be recorded.
+    std::fs::set_permissions(f.run_dir(), std::fs::Permissions::from_mode(0o555)).unwrap();
+    let decide = f.nm_gpu(&["decide", "--purpose", "aarnn", "--need-mib", "64"]);
+    std::fs::set_permissions(f.run_dir(), std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(code(&decide), 3, "{decide:?}");
+    assert!(
+        stdout(&decide).contains("cannot record Gail's VRAM"),
+        "{}",
+        stdout(&decide)
+    );
+    // Usable again: spare.
+    let decide = f.nm_gpu(&["decide", "--purpose", "aarnn", "--need-mib", "64"]);
+    assert_eq!(code(&decide), 0, "{decide:?}");
+}
+
+// Review finding 7: the lock took the creator's umask and locked others out.
+#[test]
+fn the_arbiter_lock_is_readable_by_everyone_whatever_the_umask() {
+    use std::os::unix::fs::MetadataExt;
+    let f = Fixture::new("umask", true);
+    f.process(5555, "webots-bin\0");
+    let fixture_env = f.command(&f.run_dir());
+    let envs: Vec<_> = fixture_env
+        .get_envs()
+        .filter_map(|(k, v)| v.map(|v| (k.to_owned(), v.to_owned())))
+        .collect();
+    let output = Command::new("sh")
+        .arg("-c")
+        .arg("umask 077; exec \"$0\" \"$@\"")
+        .arg(env!("CARGO_BIN_EXE_nm-gpu"))
+        .args([
+            "lease",
+            "--purpose",
+            "webots",
+            "--need-mib",
+            "64",
+            "--pid",
+            "5555",
+        ])
+        .envs(envs)
+        .output()
+        .unwrap();
+    assert_eq!(code(&output), 0, "{output:?}");
+    let mode = std::fs::metadata(f.run_dir().join("arbiter.lock"))
+        .unwrap()
+        .mode();
+    assert_eq!(mode & 0o777, 0o644, "{mode:o}");
+}
+
+// Review finding 7: release-request waited behind a slow lease's lock.
+#[test]
+fn release_request_does_not_wait_for_the_arbiter_lock() {
+    let f = Fixture::new("reqlock", true);
+    let store = nm_gpu::LeaseStore::new(f.run_dir());
+    let held = store.lock_arbiter().unwrap();
+    let start = Instant::now();
+    let request = f.nm_gpu(&["release-request", "--purpose", "aarnn"]);
+    let took = start.elapsed();
+    drop(held);
+    assert_eq!(code(&request), 0, "{request:?}");
+    assert!(took < Duration::from_secs(5), "{took:?}");
+}
+
+#[test]
+fn a_lease_on_a_pid_that_is_not_running_is_refused() {
+    let f = Fixture::new("deadpid", true);
+    for pid in ["0", "999999"] {
+        let lease = f.nm_gpu(&[
+            "lease",
+            "--purpose",
+            "webots",
+            "--need-mib",
+            "64",
+            "--pid",
+            pid,
+        ]);
+        assert_eq!(code(&lease), 1, "{lease:?}");
+        assert!(
+            String::from_utf8_lossy(&lease.stderr).contains("is not running"),
+            "{lease:?}"
+        );
+    }
+}
+
+#[test]
+fn status_escapes_control_characters_in_process_names() {
+    let f = Fixture::new("escape", true);
+    f.write_smi(
+        "apps",
+        &APPS.replace("/usr/bin/aarnn_rust", "/usr/bin/x\u{1b}[2Jy"),
+    );
+    let status = f.nm_gpu(&["status"]);
+    assert_eq!(code(&status), 0);
+    let text = String::from_utf8_lossy(&status.stdout);
+    assert!(!text.contains('\u{1b}'), "{text}");
+    assert!(text.contains("x\\u{1b}[2Jy"), "{text}");
 }

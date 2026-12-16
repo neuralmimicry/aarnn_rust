@@ -18,15 +18,27 @@
 //!   streaming-multiprocessor share is discounted when it re-checks);
 //! - `free + holder's own VRAM - margin - Gail's planned VRAM - other leases'
 //!   unallocated MiB >= need_mib`, where Gail's planned VRAM is
-//!   `gail_reserve_mib` plus whatever Gail held recently but does not hold now
-//!   (a restarting server keeps its reservation).
+//!   `gail_reserve_mib` plus `max(remembered, floor) - resident`: whatever
+//!   Gail held in the last `gail_memory_secs` or its configured floor
+//!   (`gail_floor_mib`), whichever is larger, beyond what it holds now (a
+//!   restarting, loading or failed-over server keeps its reservation);
+//! - leases are accounted per pid: a pid's leases on a GPU reserve
+//!   `max(0, sum - its VRAM there)`, and a holder re-checking is credited
+//!   `max(0, its VRAM - its other leases)`. Every MiB figure from a file is
+//!   capped at the GPU's size and summed without overflow;
+//! - no release request for the GPU is outstanding (younger than
+//!   `release_hold_secs`) unless Gail holds its full reservation again;
+//! - the used VRAM not accounted for by the listed compute processes is at
+//!   most `max_unaccounted_mib` (an invisible owner may be Gail's);
+//! - the lease directory is usable (a missing or unreadable one hides other
+//!   leases and Gail's memory).
 //!
 //! Gail's resident VRAM is already absent from `free`, so it is never handed
 //! out. The GPU with the most spare VRAM wins; ties go to the lowest index.
 
 use crate::config::{Config, ConfigStatus};
 use crate::detect::{ComputeApp, Gpu, Inventory, Vendor};
-use crate::lease::{GailSeen, Lease};
+use crate::lease::{GailSeen, Lease, ReleaseRequest};
 use serde::Serialize;
 use std::collections::BTreeMap;
 
@@ -59,6 +71,13 @@ pub struct PolicyInputs<'a> {
     /// nm-gpu runs in another pid namespace than nvidia-smi's pids (a
     /// container): processes and lease holders cannot be matched.
     pub foreign_pid_namespace: bool,
+    /// Release requests younger than `release_hold_secs`.
+    pub release_requests: &'a [ReleaseRequest],
+    /// Why the lease directory cannot be trusted (missing, unreadable, or
+    /// Gail's memory could not be recorded); blocks every GPU.
+    pub state_error: Option<String>,
+    /// Milliseconds since the Unix epoch (for request ages).
+    pub now_unix_ms: u64,
 }
 
 /// The policy's view of one GPU.
@@ -164,13 +183,27 @@ fn basename(path: &str) -> &str {
     path.rsplit('/').next().unwrap_or(path)
 }
 
-/// `true` when the process is one of Gail's (by name or command line).
+/// `true` when the program (nvidia-smi's process name or argv[0]) is named
+/// `prefix*`, like `llama-server-pr33626`.
+fn program_named(app: &ComputeApp, cmdline: Option<&[String]>, prefix: &str) -> bool {
+    basename(app.process_name.trim()).starts_with(prefix)
+        || cmdline
+            .and_then(|args| args.first())
+            .is_some_and(|argv0| basename(argv0).starts_with(prefix))
+}
+
+/// `true` when the process is one of Gail's: any llama.cpp server or ollama
+/// (one of Gail's provider backends), or a process whose name or command
+/// line contains one of `gail_process_match`.
 pub fn is_gail(app: &ComputeApp, cmdline: Option<&[String]>, config: &Config) -> bool {
-    config.gail_process_match.iter().any(|pattern| {
-        !pattern.is_empty()
-            && (app.process_name.contains(pattern.as_str())
-                || cmdline.is_some_and(|args| args.iter().any(|a| a.contains(pattern.as_str()))))
-    })
+    is_llama_server(app, cmdline)
+        || is_ollama(app, cmdline)
+        || config.gail_process_match.iter().any(|pattern| {
+            !pattern.is_empty()
+                && (app.process_name.contains(pattern.as_str())
+                    || cmdline
+                        .is_some_and(|args| args.iter().any(|a| a.contains(pattern.as_str()))))
+        })
 }
 
 /// `true` when neither nvidia-smi's process name nor the proc tree tells
@@ -191,12 +224,15 @@ pub fn is_unidentifiable(app: &ComputeApp, cmdline: Option<&[String]>) -> bool {
     unnamed && cmdline.is_none_or(|args| args.is_empty())
 }
 
-/// `true` when the process is a llama.cpp server.
+/// `true` when the process is a llama.cpp server (`llama-server*`: PR
+/// builds carry a suffix).
 pub fn is_llama_server(app: &ComputeApp, cmdline: Option<&[String]>) -> bool {
-    basename(&app.process_name) == "llama-server"
-        || cmdline
-            .and_then(|args| args.first())
-            .is_some_and(|argv0| basename(argv0) == "llama-server")
+    program_named(app, cmdline, "llama-server")
+}
+
+/// `true` when the process is ollama (its server or a model runner).
+pub fn is_ollama(app: &ComputeApp, cmdline: Option<&[String]>) -> bool {
+    program_named(app, cmdline, "ollama")
 }
 
 fn on_off(value: &str) -> Option<bool> {
@@ -210,7 +246,9 @@ fn on_off(value: &str) -> Option<bool> {
 /// `true` when a llama-server with these arguments may resize itself to the
 /// VRAM free at its next start: `--fit` (or `--fit on`), any `--fit-target` /
 /// `--fit-ctx` tuning, or llama.cpp's default fit (on) with `-ngl` or
-/// `--ctx-size` left unset. `--fit off` disables all of it.
+/// `--ctx-size` left unset. `--fit off` disables all of it. `-ngl -1` and
+/// `-ngl auto` leave the layer count to the fit, as does `-c 0` (the
+/// model's context) for the context, so they count as unset.
 pub fn uses_fit(args: &[String]) -> bool {
     let mut explicit: Option<bool> = None;
     let mut tuning = false;
@@ -238,8 +276,24 @@ pub fn uses_fit(args: &[String]) -> bool {
                 explicit = Some(value.unwrap_or(true));
             }
             "--fit-target" | "-fitt" | "--fit-ctx" | "-fitc" => tuning = true,
-            "-ngl" | "--gpu-layers" | "--n-gpu-layers" => has_ngl = true,
-            "-c" | "--ctx-size" => has_ctx = true,
+            "-ngl" | "--gpu-layers" | "--n-gpu-layers" | "-c" | "--ctx-size" => {
+                let value = match inline {
+                    Some(v) => Some(v),
+                    None => {
+                        let next = args.get(i + 1).map(String::as_str);
+                        if next.is_some() {
+                            i += 1;
+                        }
+                        next
+                    }
+                };
+                let value = value.map(|v| v.trim().to_ascii_lowercase());
+                if flag == "-c" || flag == "--ctx-size" {
+                    has_ctx = value.as_deref().is_some_and(|v| v != "0");
+                } else {
+                    has_ngl = value.as_deref().is_some_and(|v| v != "-1" && v != "auto");
+                }
+            }
             _ => {}
         }
         i += 1;
@@ -272,6 +326,11 @@ pub fn assess(inputs: &PolicyInputs<'_>, gpu: &Gpu, request: &Request<'_>) -> Gp
     if let Some(reason) = denied(config, request.purpose, gpu) {
         blockers.push(reason);
     }
+    if let Some(error) = &inputs.state_error {
+        blockers.push(format!(
+            "lease directory unusable (other leases and Gail's memory unknown): {error}"
+        ));
+    }
     if inputs.foreign_pid_namespace {
         blockers.push(
             "running in a container: nvidia-smi reports host pids, so Gail's servers and lease holders cannot be matched; decide on the host and pass the GPU in (NM_GPU_CONTAINER=0 for a --pid=host container)"
@@ -295,6 +354,14 @@ pub fn assess(inputs: &PolicyInputs<'_>, gpu: &Gpu, request: &Request<'_>) -> Gp
         if is_gail(app, args, config) {
             gail_resident_mib += app.used_mib.unwrap_or(0);
             gail_pids.push(app.pid);
+        }
+        if is_ollama(app, args) && !config.allow_with_fit {
+            fit_pids.push(app.pid);
+            blockers.push(format!(
+                "ollama pid {} sizes its layers to the VRAM free when it reloads a model; allow_with_fit = true overrides",
+                app.pid
+            ));
+            continue;
         }
         if is_unidentifiable(app, args) && !config.allow_with_fit {
             fit_pids.push(app.pid);
@@ -326,35 +393,47 @@ pub fn assess(inputs: &PolicyInputs<'_>, gpu: &Gpu, request: &Request<'_>) -> Gp
     }
 
     // Another user's file could claim any size: never more than the GPU.
-    let remembered = inputs
-        .gail_seen
-        .get(&gpu.uuid)
-        .map_or(0, |seen| seen.mib)
-        .min(gpu.memory_total_mib.unwrap_or(u64::MAX));
-    let gail_planned_mib = remembered.saturating_sub(gail_resident_mib) + config.gail_reserve_mib;
+    let total = gpu.memory_total_mib.unwrap_or(u64::MAX);
+    let capped = |mib: u64| mib.min(total);
+    let remembered = capped(inputs.gail_seen.get(&gpu.uuid).map_or(0, |seen| seen.mib));
+    // The floor holds whether or not Gail runs now (reboot, rotation,
+    // failover to the CPU, a server still loading).
+    let gail_target = remembered.max(capped(config.gail_floor_for(gpu.index, &gpu.uuid)));
+    let gail_planned_mib = gail_target
+        .saturating_sub(gail_resident_mib)
+        .saturating_add(config.gail_reserve_mib);
+
+    // Leases per pid (each capped, summed without overflow); the holder's
+    // lease for this purpose is the one being decided, so it is left out.
     // Gail's VRAM is never available to anyone, whoever claims to hold it.
-    let holder_credit_mib = request
-        .holder_pid
-        .filter(|pid| !gail_pids.contains(pid))
-        .map_or(0, |pid| inventory.used_by(&gpu.uuid, pid));
-    let lease_reserved_mib: u64 = inputs
-        .leases
+    let holder = request.holder_pid.filter(|pid| !gail_pids.contains(pid));
+    let mut leased_by_pid: BTreeMap<u32, u64> = BTreeMap::new();
+    for lease in inputs.leases.iter().filter(|lease| lease.uuid == gpu.uuid) {
+        if Some(lease.pid) == holder && lease.purpose == request.purpose {
+            continue;
+        }
+        let sum = leased_by_pid.entry(lease.pid).or_insert(0);
+        *sum = sum.saturating_add(capped(lease.mib)).min(total);
+    }
+    // A holder's VRAM first covers its other leases; only the rest is its
+    // own to re-use. A pid's leases reserve what it has not allocated yet.
+    let holder_credit_mib = holder.map_or(0, |pid| {
+        inventory
+            .used_by(&gpu.uuid, pid)
+            .saturating_sub(leased_by_pid.get(&pid).copied().unwrap_or(0))
+    });
+    let lease_reserved_mib = leased_by_pid
         .iter()
-        .filter(|lease| lease.uuid == gpu.uuid)
-        .filter(|lease| Some(lease.pid) != request.holder_pid)
-        .map(|lease| {
-            lease
-                .mib
-                .saturating_sub(inventory.used_by(&gpu.uuid, lease.pid))
-        })
-        .sum();
+        .map(|(&pid, &leased)| leased.saturating_sub(inventory.used_by(&gpu.uuid, pid)))
+        .fold(0u64, u64::saturating_add);
 
     let free = gpu.memory_free_mib;
     let spare_mib = free.map_or(i64::MIN, |free| {
-        free as i64 + holder_credit_mib as i64
-            - config.margin_mib as i64
-            - gail_planned_mib as i64
-            - lease_reserved_mib as i64
+        let wide = i128::from(free) + i128::from(holder_credit_mib)
+            - i128::from(config.margin_mib)
+            - i128::from(gail_planned_mib)
+            - i128::from(lease_reserved_mib);
+        i64::try_from(wide).unwrap_or(if wide < 0 { i64::MIN } else { i64::MAX })
     });
     if free.is_none() && inventory.smi_error.is_none() {
         blockers.push("free VRAM not reported".to_string());
@@ -374,7 +453,44 @@ pub fn assess(inputs: &PolicyInputs<'_>, gpu: &Gpu, request: &Request<'_>) -> Gp
         ));
     }
 
-    let holder_here = holder_credit_mib > 0;
+    // VRAM nobody listed holds: its owner may be one of Gail's servers in
+    // another namespace (nvidia-smi lists only the processes it can see).
+    if let (Some(used), None) = (gpu.memory_used_mib, &inventory.apps_error) {
+        let listed = inventory
+            .apps_on(&gpu.uuid)
+            .filter_map(|app| app.used_mib)
+            .fold(0u64, u64::saturating_add);
+        let unaccounted = used.saturating_sub(listed);
+        if unaccounted > config.max_unaccounted_mib {
+            blockers.push(format!(
+                "{unaccounted} MiB used by processes nvidia-smi does not list (another namespace or container; max_unaccounted_mib {})",
+                config.max_unaccounted_mib
+            ));
+        }
+    }
+
+    // VRAM freed for Gail's rotation is not handed to the next lease: an
+    // outstanding release request holds grants until Gail is back to its
+    // full reservation or the request has aged out.
+    if let Some(request) = inputs
+        .release_requests
+        .iter()
+        .filter(|r| r.applies_to_device(gpu.index, &gpu.uuid))
+        .max_by_key(|r| r.time_unix_ms)
+    {
+        let gail_back = gail_target > 0 && gail_resident_mib >= gail_target;
+        if !gail_back {
+            blockers.push(format!(
+                "release request by pid {} {} s ago is outstanding (new grants wait until Gail holds {} MiB again or {} s pass)",
+                request.requester_pid,
+                inputs.now_unix_ms.saturating_sub(request.time_unix_ms) / 1000,
+                gail_target,
+                config.release_hold_secs
+            ));
+        }
+    }
+
+    let holder_here = holder.is_some_and(|pid| inventory.used_by(&gpu.uuid, pid) > 0);
     let utilization_pct =
         gpu.utilization_pct
             .map(|util| match inputs.holder_sm_pct.get(&gpu.index) {
@@ -545,6 +661,8 @@ mod tests {
         cmdline: fn(u32) -> Option<Vec<String>>,
         holder_sm: Option<u32>,
         foreign: bool,
+        requests: Vec<ReleaseRequest>,
+        state_error: Option<String>,
     }
 
     impl Case {
@@ -560,6 +678,8 @@ mod tests {
                 cmdline: sm00_cmdlines,
                 holder_sm: None,
                 foreign: false,
+                requests: Vec::new(),
+                state_error: None,
             }
         }
 
@@ -574,6 +694,9 @@ mod tests {
                 cmdline: Box::new(cmdline),
                 holder_sm_pct: self.holder_sm.map(|sm| (0, sm)).into_iter().collect(),
                 foreign_pid_namespace: self.foreign,
+                release_requests: &self.requests,
+                state_error: self.state_error.clone(),
+                now_unix_ms: 1_800_000_000_000,
             };
             decide(
                 &inputs,
@@ -733,6 +856,7 @@ mod tests {
             uid: 1000,
             time_unix: 0,
             notify: crate::lease::Notify::File,
+            start_time: None,
         });
         let decision = case.decide("aarnn", 512, None);
         assert_eq!(decision.exit_code(), 3, "{}", decision.reason);
@@ -882,11 +1006,283 @@ mod tests {
         second.index = 1;
         second.uuid = "GPU-second".into();
         second.memory_free_mib = Some(8000);
+        // Nothing runs on it: only the driver's own VRAM is in use.
+        second.memory_used_mib = Some(200);
         inventory.gpus.push(second);
         let decision = Case::new(inventory.clone()).decide("aarnn", 512, None);
         assert_eq!(decision.chosen.as_ref().map(|c| c.device), Some(1));
         inventory.gpus[1].memory_free_mib = Some(2742);
         let decision = Case::new(inventory).decide("aarnn", 512, None);
         assert_eq!(decision.chosen.as_ref().map(|c| c.device), Some(0));
+    }
+
+    fn webots_lease(pid: u32, purpose: &str, mib: u64) -> Lease {
+        Lease {
+            purpose: purpose.into(),
+            pid,
+            mib,
+            uuid: UUID.into(),
+            device_index: 0,
+            uid: 1000,
+            time_unix: 0,
+            notify: crate::lease::Notify::File,
+            start_time: None,
+        }
+    }
+
+    // Review finding 1: a lease's MiB is written by any local user.
+    #[test]
+    fn a_lease_claiming_more_than_the_gpu_cannot_create_spare_vram() {
+        let mut inventory = sm00(10);
+        inventory.apps.push(ComputeApp {
+            gpu_uuid: UUID.into(),
+            pid: 4242,
+            process_name: "/usr/bin/x".into(),
+            used_mib: Some(0),
+        });
+        let mut case = Case::new(inventory);
+        let honest = case.decide("x", 0, None).gpus[0].spare_mib;
+        for mib in [u64::MAX - 99_999, u64::MAX, i64::MAX as u64 + 1] {
+            case.leases = vec![webots_lease(4242, "x", mib)];
+            let decision = case.decide("x", 90_000, None);
+            assert_eq!(decision.outcome, Outcome::NotSpare, "mib {mib}");
+            let gpu = &decision.gpus[0];
+            assert!(gpu.spare_mib <= honest, "mib {mib}: {gpu:?}");
+            assert!(gpu.lease_reserved_mib <= 12288, "mib {mib}: {gpu:?}");
+        }
+        // Two huge leases do not wrap either.
+        case.leases = vec![
+            webots_lease(4242, "x", u64::MAX),
+            webots_lease(4243, "y", u64::MAX),
+        ];
+        assert!(case.decide("x", 0, None).gpus[0].spare_mib <= honest);
+    }
+
+    fn rotating_gpu(gail_mib: Option<u64>) -> Inventory {
+        // A 12 GB GPU; Gail's only server is restarting (or holds gail_mib).
+        let mut inventory = sm00(5);
+        inventory.apps.clear();
+        let used = gail_mib.unwrap_or(0);
+        if let Some(mib) = gail_mib {
+            inventory.apps.push(ComputeApp {
+                gpu_uuid: UUID.into(),
+                pid: 3349448,
+                process_name: "/opt/llama.cpp/build-sm00/bin/llama-server".into(),
+                used_mib: Some(mib),
+            });
+        }
+        inventory.gpus[0].memory_used_mib = Some(used);
+        inventory.gpus[0].memory_free_mib = Some(12288 - used);
+        inventory
+    }
+
+    // Review finding 2: Gail restarting more than gail_memory_secs after the
+    // last nm-gpu call (or after a reboot) lost its whole reservation.
+    #[test]
+    fn gail_floor_holds_while_gail_is_not_running() {
+        let mut case = Case::new(rotating_gpu(None));
+        case.config.gail_floor_mib = 8000;
+        let decision = case.decide("aarnn", 11_000, None);
+        assert_eq!(decision.outcome, Outcome::NotSpare, "{}", decision.reason);
+        assert_eq!(decision.gpus[0].gail_planned_mib, 8000);
+        assert_eq!(decision.gpus[0].spare_mib, 12288 - 1024 - 8000);
+        assert_eq!(case.decide("aarnn", 3000, None).outcome, Outcome::Spare);
+        // A loading server holds part of it; the rest stays reserved.
+        let mut case = Case::new(rotating_gpu(Some(5000)));
+        case.config.gail_floor_mib = 8000;
+        assert_eq!(case.decide("aarnn", 0, None).gpus[0].gail_planned_mib, 3000);
+        // Per-GPU floors override the default, by UUID or index.
+        case.config.gail_floor_mib_by_gpu.insert(UUID.into(), 9000);
+        assert_eq!(case.decide("aarnn", 0, None).gpus[0].gail_planned_mib, 4000);
+        case.config.gail_floor_mib_by_gpu.clear();
+        case.config.gail_floor_mib_by_gpu.insert("0".into(), 6000);
+        assert_eq!(case.decide("aarnn", 0, None).gpus[0].gail_planned_mib, 1000);
+    }
+
+    // Review finding 4: one pid holding two purposes was counted twice.
+    #[test]
+    fn a_pid_with_two_leases_is_not_counted_twice() {
+        let mut inventory = rotating_gpu(Some(5000));
+        inventory.apps.push(ComputeApp {
+            gpu_uuid: UUID.into(),
+            pid: 4242,
+            process_name: "/usr/bin/aarnn_rust".into(),
+            used_mib: Some(3000),
+        });
+        inventory.gpus[0].memory_used_mib = Some(8000);
+        inventory.gpus[0].memory_free_mib = Some(4288);
+        let mut case = Case::new(inventory);
+        case.cmdline = |pid| match pid {
+            3349448 => Some(args(SM00_QWEN)),
+            4242 => Some(args("/usr/bin/aarnn_rust --node")),
+            _ => None,
+        };
+        case.config.gail_reserve_mib = 2000;
+        case.leases = vec![webots_lease(4242, "aarnn", 3000)];
+        let plain = case.decide("dphys", 3000, None);
+        assert_eq!(plain.gpus[0].spare_mib, 1264, "{}", plain.reason);
+        // Its 3000 MiB are its aarnn lease's: nothing more to re-use.
+        let holder = case.decide("dphys", 3000, Some(4242));
+        assert_eq!(holder.outcome, Outcome::NotSpare, "{:?}", holder.gpus[0]);
+        assert_eq!(holder.gpus[0].holder_credit_mib, 0);
+        assert_eq!(holder.gpus[0].spare_mib, 1264);
+        // Re-checking its aarnn lease it may count its own VRAM.
+        assert_eq!(
+            case.decide("aarnn", 3000, Some(4242)).outcome,
+            Outcome::Spare
+        );
+        // With both leases recorded, the second one's 3000 MiB are reserved.
+        case.leases.push(webots_lease(4242, "dphys", 3000));
+        assert_eq!(
+            case.decide("status", 0, None).gpus[0].lease_reserved_mib,
+            3000
+        );
+    }
+
+    fn request(device: Option<&str>) -> ReleaseRequest {
+        ReleaseRequest {
+            time_unix_ms: 1_800_000_000_000 - 30_000,
+            purpose: Some("webots".into()),
+            device: device.map(str::to_string),
+            requester_pid: 777,
+            uid: 1000,
+        }
+    }
+
+    // Review finding 8: VRAM freed for Gail's rotation went to the next lease.
+    #[test]
+    fn a_release_request_holds_new_grants_until_gail_is_back() {
+        let mut case = Case::new(rotating_gpu(Some(5000)));
+        case.seen.insert(
+            UUID.into(),
+            GailSeen {
+                mib: 8806,
+                time_unix: 0,
+            },
+        );
+        assert_eq!(case.decide("aarnn", 64, None).outcome, Outcome::Spare);
+        case.requests = vec![request(None)];
+        let decision = case.decide("aarnn", 64, None);
+        assert_eq!(decision.outcome, Outcome::NotSpare);
+        assert!(
+            decision.reason.contains("release request by pid 777"),
+            "{}",
+            decision.reason
+        );
+        // A request for another GPU does not hold this one.
+        case.requests = vec![request(Some("GPU-other"))];
+        assert_eq!(case.decide("aarnn", 64, None).outcome, Outcome::Spare);
+        case.requests = vec![request(Some("0"))];
+        assert_eq!(case.decide("aarnn", 64, None).outcome, Outcome::NotSpare);
+        // Gail back at its full size releases the hold.
+        let mut back = Case::new(rotating_gpu(Some(8806)));
+        back.seen = case.seen.clone();
+        back.requests = vec![request(None)];
+        assert_eq!(back.decide("aarnn", 64, None).outcome, Outcome::Spare);
+        // Nothing known about Gail: the hold lasts until the request ages out.
+        let mut unknown = Case::new(rotating_gpu(None));
+        unknown.requests = vec![request(None)];
+        assert_eq!(unknown.decide("aarnn", 64, None).outcome, Outcome::NotSpare);
+    }
+
+    // Review finding 9: a llama.cpp PR build and ollama were missed.
+    #[test]
+    fn pr_builds_of_llama_server_and_ollama_are_gail() {
+        let config = Config::default();
+        let app = |name: &str| ComputeApp {
+            gpu_uuid: UUID.into(),
+            pid: 3349448,
+            process_name: name.into(),
+            used_mib: Some(8000),
+        };
+        let pr = "/opt/llama.cpp/bin/llama-server-pr33626";
+        let pr_args = args(&format!("{pr} --model /m --fit on"));
+        assert!(is_llama_server(&app(pr), Some(&pr_args)));
+        assert!(is_gail(&app(pr), Some(&pr_args), &config));
+        let ollama = app("/usr/local/bin/ollama");
+        let ollama_args = args("/usr/local/bin/ollama runner --model /m --port 4242");
+        assert!(is_gail(&ollama, Some(&ollama_args), &config));
+        let mut no_patterns = config.clone();
+        no_patterns.gail_process_match.clear();
+        assert!(is_gail(&app(pr), Some(&pr_args), &no_patterns));
+        assert!(is_gail(&ollama, Some(&ollama_args), &no_patterns));
+        // On a GPU: the PR build's --fit and ollama's reload sizing block.
+        for (name, line) in [
+            (
+                pr,
+                "/opt/llama.cpp/bin/llama-server-pr33626 --model /m --fit on",
+            ),
+            (
+                "/usr/local/bin/ollama",
+                "/usr/local/bin/ollama runner --model /m",
+            ),
+        ] {
+            let mut inventory = rotating_gpu(Some(8000));
+            inventory.apps[0].process_name = name.into();
+            let mut case = Case::new(inventory);
+            case.cmdline = match line.contains("ollama") {
+                true => |_| Some(args("/usr/local/bin/ollama runner --model /m")),
+                false => |_| {
+                    Some(args(
+                        "/opt/llama.cpp/bin/llama-server-pr33626 --model /m --fit on",
+                    ))
+                },
+            };
+            let decision = case.decide("aarnn", 64, None);
+            assert_eq!(decision.outcome, Outcome::NotSpare, "{name}");
+            assert_eq!(decision.gpus[0].gail_resident_mib, 8000, "{name}");
+            assert_eq!(decision.gpus[0].fit_pids, vec![3349448], "{name}");
+        }
+    }
+
+    // Review finding 6 (safety net): inside an undetected container
+    // nvidia-smi lists none of the host's processes.
+    #[test]
+    fn vram_that_no_listed_process_holds_blocks() {
+        let mut inventory = sm00(10);
+        inventory.apps.clear();
+        let decision = Case::new(inventory).decide("aarnn", 64, None);
+        assert_eq!(decision.outcome, Outcome::NotSpare);
+        assert!(
+            decision
+                .reason
+                .contains("9168 MiB used by processes nvidia-smi does not list"),
+            "{}",
+            decision.reason
+        );
+        // sm00 as captured: 226 MiB are the driver's own.
+        assert_eq!(
+            Case::new(sm00(10)).decide("aarnn", 64, None).outcome,
+            Outcome::Spare
+        );
+    }
+
+    // Review finding 3 (policy side): an unusable lease directory blocks.
+    #[test]
+    fn an_unusable_lease_directory_blocks() {
+        let mut case = Case::new(sm00(10));
+        case.state_error = Some("/run/nm-gpu: No such file or directory".into());
+        let decision = case.decide("aarnn", 64, None);
+        assert_eq!(decision.outcome, Outcome::NotSpare);
+        assert!(
+            decision.reason.contains("lease directory unusable"),
+            "{}",
+            decision.reason
+        );
+    }
+
+    #[test]
+    fn fit_defaults_left_to_llama_cpp_count_as_unset() {
+        assert!(uses_fit(&args("llama-server -m x -ngl -1 -c 8192")));
+        assert!(uses_fit(&args("llama-server -m x -ngl auto -c 8192")));
+        assert!(uses_fit(&args(
+            "llama-server -m x --n-gpu-layers=-1 -c 8192"
+        )));
+        assert!(uses_fit(&args("llama-server -m x -ngl 99 -c 0")));
+        assert!(uses_fit(&args("llama-server -m x -ngl 99 --ctx-size=0")));
+        assert!(!uses_fit(&args("llama-server -m x -ngl all -c 8192")));
+        assert!(!uses_fit(&args(
+            "llama-server -m x --n-gpu-layers=99 --ctx-size=8192"
+        )));
     }
 }
