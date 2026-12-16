@@ -347,10 +347,12 @@ mod libm_model_path_tests {
     }
 
     /// Std transcendental methods, called as methods (`x.sin()`) or as
-    /// associated functions (`f64::sin(x)`, `f32::sin(x)`).
-    const TRANSCENDENTALS: [&str; 21] = [
-        "exp", "exp_m1", "exp2", "ln", "ln_1p", "log2", "log10", "powf", "tanh", "sinh", "cosh",
-        "cbrt", "sin", "cos", "tan", "sin_cos", "atan2", "hypot", "asin", "acos", "atan",
+    /// associated functions (`f64::sin(x)`, `f32::sin(x)`). `powi` is here
+    /// too: its sequence of roundings is left to the target and compiler.
+    const TRANSCENDENTALS: [&str; 26] = [
+        "exp", "exp_m1", "exp2", "ln", "ln_1p", "log", "log2", "log10", "powf", "powi", "tanh",
+        "sinh", "cosh", "asinh", "acosh", "atanh", "cbrt", "sin", "cos", "tan", "sin_cos", "atan2",
+        "hypot", "asin", "acos", "atan",
     ];
 
     /// The call forms [`std_transcendentals`] looks for.
@@ -359,7 +361,7 @@ mod libm_model_path_tests {
         for name in TRANSCENDENTALS {
             // Unary methods with no argument; the binary ones take one.
             match name {
-                "powf" | "atan2" | "hypot" => calls.push(format!(".{name}(")),
+                "powf" | "powi" | "log" | "atan2" | "hypot" => calls.push(format!(".{name}(")),
                 _ => calls.push(format!(".{name}()")),
             }
             for float in ["f64", "f32"] {
@@ -476,6 +478,15 @@ mod libm_model_path_tests {
             [
                 "1: fn e(x: f64) -> f64 { f64::sin(x) }",
                 "2: fn f(x: f32) -> f32 { f32::hypot(x, 1.0) }"
+            ]
+        );
+        let late = "fn h(x: f64) -> f64 { x.powi(3) }\nfn i(x: f64) -> f64 { x.log(2.0) }\nfn j(x: f64) -> f64 { x.atanh() }\nfn k(x: f64) -> f64 { x * x }\n";
+        assert_eq!(
+            std_transcendentals(late),
+            [
+                "1: fn h(x: f64) -> f64 { x.powi(3) }",
+                "2: fn i(x: f64) -> f64 { x.log(2.0) }",
+                "3: fn j(x: f64) -> f64 { x.atanh() }"
             ]
         );
     }

@@ -229,6 +229,11 @@ buffers of every network that follows the global manager, and grows at the
 next poll when the networks grow (the GPU is given back if it is not spare for
 the grown need). `NM_GPU_AARNN_NEED_MIB` fixes the need instead.
 
+The accelerator starts (the latency probe, the gate below and the lease) on a
+background thread at the first step of a network that follows it; no step
+waits for it, and the networks step on the CPU until it is ready (up to about
+a minute). A spiking-simulator run that starts before then stays on the CPU.
+
 A background thread gives the GPU back when nm-gpu no longer finds it spare or
 a release request names `aarnn` (polled every `NM_GPU_AARNN_POLL_SECS`, default
 5), and takes it again after `NM_GPU_AARNN_REACQUIRE_CHECKS` (6) spare checks
@@ -240,8 +245,12 @@ holder has dropped the old manager, because its contexts and buffers take VRAM
 until then. Runners drop it at their next step boundary, and every loop that
 can keep a runner without stepping it drops it at the top of each pass, never
 waiting for a lock (the distributed node loop, held or paced included; the
-UI's sim thread; the workspace scheduler, per network); the spiking simulator
-drops it at its next step. The context is torn down off the step thread. A holder that is slow to
+UI's sim thread; the workspace scheduler, per network; once a second for a
+runner stepped through the C interface (`nm_step`), such as a paused Webots or
+MuJoCo controller); the spiking simulator drops it at its next step. Device
+buffers are freed before the manager, so the lease never returns before the
+VRAM is free, and the context is torn down off the step thread (also when a
+runner is dropped). A holder that is slow to
 drop it is logged every minute (`[compute.lease] draining=1`). GA evaluations
 never use the GPU on such a host: their launches would share the main
 networks' queue and kernel locks and stall them, and an evaluation can run
@@ -280,7 +289,15 @@ whose launch fails falls back to that same reference. The device input stages
 (dense and morphology accumulation into the first hidden layer, learning of
 `w_in`) feed layer 0: a network whose sensory input targets another layer (the
 Human profile with two or more hidden layers feeds layer 1) gets its input and
-its `w_in` learning on the CPU, as the reference does. A network whose cells
+its `w_in` learning on the CPU, as the reference does; with morphology its
+other hidden layers still take the device, and so does the input layer when no
+sensory synapse reaches it. AARNN hidden-layer accumulation without morphology
+always runs on the CPU: the dense device route has no term for the recurrent
+currents or layer 0's theta, perceptual-error and random-energy drives. The
+device synaptic filter takes the static acetylcholine gain; the dynamic ACh
+level is applied on the host after either filter, as on the CPU. A neuron
+step leaves the adaptive threshold and the refractory counter as they were
+while their branch is off. A network whose cells
 have different biology (a per-cell type profile) runs its AARNN transition
 stages (neuron step, accumulation, STP) on the CPU. A shard that stores only
 its own matrix rows, or whose matrices do not match its populations, never

@@ -3872,7 +3872,8 @@ impl Morphology {
                 return old;
             }
             let d = candidate.sub(skull.center);
-            let q = ((d.x / rx).powi(2) + (d.y / ry).powi(2) + (d.z / rz).powi(2)).sqrt();
+            let (qx, qy, qz) = (d.x / rx, d.y / ry, d.z / rz);
+            let q = (qx * qx + qy * qy + qz * qz).sqrt();
             if !q.is_finite() || q > 1.0 - margin / minimum {
                 return old;
             }
@@ -4634,7 +4635,8 @@ impl Morphology {
 
             // Density-based isotropic expansion (heuristic)
             let target_density = config.density_target.max(0.001);
-            let volume_per_soma = (4.0f32 / 3.0) * std::f32::consts::PI * r_soma.powi(3);
+            let volume_per_soma =
+                (4.0f32 / 3.0) * std::f32::consts::PI * (r_soma * (r_soma * r_soma));
             let desired_volume = (count as f32) * volume_per_soma / target_density;
             let iso_r =
                 libm::cbrtf((desired_volume / ((4.0f32 / 3.0) * std::f32::consts::PI)).max(1e-6))

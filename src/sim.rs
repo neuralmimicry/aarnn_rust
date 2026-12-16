@@ -29,7 +29,7 @@ use crate::aarnn::plasticity::{
 #[cfg(feature = "opencl")]
 use crate::cl_compute::{
     Buffer, CL_INVALID_VALUE, CL_MEM_READ_ONLY, CL_MEM_READ_WRITE, CL_TRUE, ClError, ClResult,
-    ExecuteKernel, OpenCLManager, get_global_cl_manager, global_cl_generation,
+    ExecuteKernel, OpenCLManager,
 };
 use crate::config::{IzhikevichParams, LIFParams, NetworkConfig, STDPParams};
 use crate::network::BuiltNetwork;
@@ -301,7 +301,6 @@ fn stp_update_cpu(
 
 #[cfg(feature = "opencl")]
 struct ClStpContext {
-    cl: Arc<OpenCLManager>,
     pre_spk_s: Buffer<i8>,
     u_s: Buffer<f64>,
     x_s: Buffer<f64>,
@@ -310,6 +309,9 @@ struct ClStpContext {
     u_h: Vec<Buffer<f64>>,
     x_h: Vec<Buffer<f64>>,
     rel_h: Vec<Buffer<f64>>,
+    /// Declared last, so dropped last: the buffers free their device memory
+    /// before the manager (whose last reference gives the GPU lease back).
+    cl: Arc<OpenCLManager>,
 }
 
 #[cfg(feature = "opencl")]
@@ -827,9 +829,14 @@ pub fn run_snn(
     #[cfg(feature = "opencl")]
     let cl_stp_need = crate::gpu_lease::DeviceNeed::new();
     #[cfg(feature = "opencl")]
-    if use_stp {
-        cl_stp_generation = global_cl_generation();
-        if let Some(cl) = get_global_cl_manager()
+    // The run never waits for the accelerator to start (it starts on a
+    // background thread); until it has, the run is on the CPU.
+    if let Some(generation) = use_stp
+        .then(crate::cl_compute::global_cl_generation_starting_in_background)
+        .flatten()
+    {
+        cl_stp_generation = generation;
+        if let Some(cl) = crate::cl_compute::started_global_cl_manager()
             .filter(|cl| cl.certifies(&[crate::cl_compute::GpuKernel::StpUpdate]))
         {
             match ClStpContext::new(
@@ -919,7 +926,9 @@ pub fn run_snn(
 
     for t in 0..steps {
         #[cfg(feature = "opencl")]
-        if cl_stp.is_some() && global_cl_generation() != cl_stp_generation {
+        if cl_stp.is_some()
+            && crate::cl_compute::started_global_cl_generation() != Some(cl_stp_generation)
+        {
             nm_log!(
                 "[compute.lease] run_snn=1 step={t} action=cpu_reference reason=\"the device was given back\""
             );

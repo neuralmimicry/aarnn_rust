@@ -39,7 +39,7 @@ use crate::neuron_kernels::{izh_transition, lif_transition};
 use ndarray::Array1;
 use opencl3::platform::get_platforms;
 use std::ptr;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 #[cfg(feature = "cuda")]
@@ -278,10 +278,57 @@ thread_local! {
 fn global_manager() -> &'static GlobalManager {
     #[cfg(test)]
     GLOBAL_START_REQUESTS.with(|requests| requests.set(requests.get() + 1));
-    GLOBAL_CL_MANAGER.get_or_init(|| GlobalManager {
-        current: Mutex::new(initial_global_manager()),
+    GLOBAL_CL_MANAGER.get_or_init(|| started_manager(initial_global_manager))
+}
+
+fn started_manager(initial: fn() -> Option<Arc<OpenCLManager>>) -> GlobalManager {
+    GlobalManager {
+        current: Mutex::new(initial()),
         generation: AtomicU64::new(0),
-    })
+    }
+}
+
+/// Set once a background start of the accelerator was asked for.
+static BACKGROUND_START: AtomicBool = AtomicBool::new(false);
+
+/// The generation if the accelerator has started. Otherwise starts it on a
+/// background thread (once per process) and returns `None`: the probe, the
+/// kernel gate and the nm-gpu lease take up to a minute, and no simulation
+/// step (nor another network, waiting on the same start) may wait for
+/// them. Until the start has finished, callers step on the CPU.
+pub fn global_cl_generation_starting_in_background() -> Option<u64> {
+    #[cfg(test)]
+    GLOBAL_START_REQUESTS.with(|requests| requests.set(requests.get() + 1));
+    generation_or_background_start(
+        &GLOBAL_CL_MANAGER,
+        &BACKGROUND_START,
+        initial_global_manager,
+    )
+}
+
+fn generation_or_background_start(
+    global: &'static OnceLock<GlobalManager>,
+    requested: &'static AtomicBool,
+    initial: fn() -> Option<Arc<OpenCLManager>>,
+) -> Option<u64> {
+    if let Some(started) = global.get() {
+        return Some(started.generation.load(Ordering::Acquire));
+    }
+    if !requested.swap(true, Ordering::AcqRel) {
+        let spawned = std::thread::Builder::new()
+            .name("aarnn-gpu-start".into())
+            .spawn(move || {
+                global.get_or_init(|| started_manager(initial));
+            });
+        if let Err(error) = spawned {
+            // Asked again at the next step.
+            requested.store(false, Ordering::Release);
+            nm_log!(
+                "[compute.backend] transition=CPU_reference reason=start_thread_failed detail={error}"
+            );
+        }
+    }
+    None
 }
 
 /// The device index the user asked for (`NM_UI_CL_DEVICE_INDEX` or
@@ -1518,17 +1565,16 @@ kernel void aarnn_step(
         v[id] = nv;
         u[id] = nu;
     }
+    // A state whose branch is off is left as it was: the runner writes
+    // these back only while the branch is on, and the host copies them
+    // back unconditionally.
     if (adaptive_threshold_enabled != 0) {
         threshold_offset[id] = fired != 0
             ? clamp_rs(input_threshold + threshold_increment, threshold_min, threshold_max)
             : effective_threshold;
-    } else {
-        threshold_offset[id] = 0.0;
     }
     if (refractory_enabled != 0) {
         refr[id] = fired != 0 ? refractory_steps : (old_refr > 0 ? old_refr - 1 : 0);
-    } else {
-        refr[id] = 0;
     }
     spk[id] = (char)fired;
 }
@@ -2315,14 +2361,15 @@ extern "C" __global__ void aarnn_step(
         v[id] = nv;
         u[id] = nu;
     }
-    threshold_offset[id] = adaptive_threshold_enabled != 0
-        ? (fired != 0
+    // A state whose branch is off is left as it was (see the OpenCL kernel).
+    if (adaptive_threshold_enabled != 0) {
+        threshold_offset[id] = fired != 0
             ? clampd(input_threshold + threshold_increment, threshold_min, threshold_max)
-            : effective_threshold)
-        : 0.0;
-    refr[id] = refractory_enabled != 0
-        ? (fired != 0 ? refractory_steps : (old_refr > 0 ? old_refr - 1 : 0))
-        : 0;
+            : effective_threshold;
+    }
+    if (refractory_enabled != 0) {
+        refr[id] = fired != 0 ? refractory_steps : (old_refr > 0 ? old_refr - 1 : 0);
+    }
     spk[id] = (signed char)fired;
 }
 
@@ -3320,8 +3367,9 @@ impl OpenCLManager {
             -708.3964185322641,
             0.5 * std::f64::consts::LN_2,
             1.5 * std::f64::consts::LN_2,
-            2.0f64.powi(-28),
-            -(2.0f64.powi(-28)),
+            // 2^-28 (exact).
+            1.0 / 268_435_456.0,
+            -1.0 / 268_435_456.0,
         ]);
         while inputs.len() < N {
             let x = if rng.next_u64().is_multiple_of(4) {
@@ -4010,8 +4058,10 @@ impl OpenCLManager {
             }
             for i in 0..N {
                 // The runner passes no refractory state when the refractory
-                // period is off, and reads the threshold and refractory
-                // outputs only when their branch is on.
+                // period is off. It writes the threshold and refractory
+                // outputs back only while their branch is on, and the host
+                // copies the device's back unconditionally: so a branch that
+                // is off must leave its state exactly as it was.
                 let expected = izh_transition(
                     aarnn_v[i],
                     aarnn_u[i],
@@ -4027,9 +4077,20 @@ impl OpenCLManager {
                 );
                 if !bits_match(actual_aarnn_v[i], expected.voltage)
                     || !bits_match(actual_aarnn_u[i], expected.recovery)
-                    || (case.adaptive
-                        && !bits_match(actual_aarnn_threshold[i], expected.threshold_offset))
-                    || (case.refractory && actual_aarnn_refr[i] != expected.refractory)
+                    || !bits_match(
+                        actual_aarnn_threshold[i],
+                        if case.adaptive {
+                            expected.threshold_offset
+                        } else {
+                            aarnn_threshold[i]
+                        },
+                    )
+                    || actual_aarnn_refr[i]
+                        != if case.refractory {
+                            expected.refractory
+                        } else {
+                            aarnn_refr[i]
+                        }
                     || actual_aarnn_spk[i] != expected.fired as i8
                 {
                     report.fail(
@@ -5429,6 +5490,61 @@ mod tests {
             .expect("the last reference is dropped");
         assert_ne!(dropped_on, std::thread::current().id());
         retire::<Probe>(None);
+    }
+
+    /// The first step that asks for the accelerator starts it on a
+    /// background thread and steps on the CPU: the probe, the kernel gate
+    /// and the nm-gpu lease (up to a minute) never hold a step, nor another
+    /// network asking at the same time. The start runs once.
+    #[test]
+    fn a_step_never_waits_for_the_accelerator_to_start() {
+        use super::{GlobalManager, generation_or_background_start};
+        use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+        use std::sync::{Arc, OnceLock};
+        use std::time::{Duration, Instant};
+        static GLOBAL: OnceLock<GlobalManager> = OnceLock::new();
+        static REQUESTED: AtomicBool = AtomicBool::new(false);
+        static RELEASE: AtomicBool = AtomicBool::new(false);
+        static STARTS: AtomicU64 = AtomicU64::new(0);
+        fn slow_start() -> Option<Arc<OpenCLManager>> {
+            STARTS.fetch_add(1, Ordering::SeqCst);
+            while !RELEASE.load(Ordering::Acquire) {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            None
+        }
+        // A safety valve, so a start that blocks its caller fails the
+        // timing check below instead of hanging the test.
+        std::thread::spawn(|| {
+            std::thread::sleep(Duration::from_secs(30));
+            RELEASE.store(true, Ordering::Release);
+        });
+        let begun = Instant::now();
+        let poll = || generation_or_background_start(&GLOBAL, &REQUESTED, slow_start);
+        for _ in 0..50 {
+            assert_eq!(poll(), None, "on the CPU until the start finishes");
+        }
+        while STARTS.load(Ordering::SeqCst) == 0 {
+            assert!(begun.elapsed() < Duration::from_secs(20), "never started");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        for _ in 0..50 {
+            assert_eq!(poll(), None);
+        }
+        assert!(
+            begun.elapsed() < Duration::from_secs(20),
+            "a step waited for the start"
+        );
+        RELEASE.store(true, Ordering::Release);
+        let generation = loop {
+            if let Some(generation) = poll() {
+                break generation;
+            }
+            assert!(begun.elapsed() < Duration::from_secs(60), "never finished");
+            std::thread::sleep(Duration::from_millis(1));
+        };
+        assert_eq!(generation, 0);
+        assert_eq!(STARTS.load(Ordering::SeqCst), 1, "started once");
     }
 
     #[test]

@@ -3203,6 +3203,18 @@ fn lerp_usize(cold: usize, hot: usize, ratio: f32) -> usize {
     ((c + (h - c) * r).round() as usize).max(1)
 }
 
+#[cfg(feature = "opencl")]
+impl Drop for Runner {
+    /// The device buffers go first, then the managers, whose last
+    /// reference gives the GPU lease back: the lease never returns before
+    /// the device memory is free. The context is torn down off this thread.
+    fn drop(&mut self) {
+        self.clear_cl_buffers();
+        drop(self.cl.take());
+        crate::cl_compute::retire(self.cl_any.take());
+    }
+}
+
 impl Runner {
     /// Use `manager` (or the CPU for `None`): the core pipeline only when
     /// the device certified all of it, the per-call kernels one by one.
@@ -3262,12 +3274,26 @@ impl Runner {
             return;
         }
         self.device_need.set(self.device_buffer_estimate_bytes());
-        let generation = crate::cl_compute::global_cl_generation();
+        // Never waits for the accelerator to start (the probe, gate and
+        // lease run on a background thread): the step runs on the CPU until
+        // it has.
+        let Some(generation) = crate::cl_compute::global_cl_generation_starting_in_background()
+        else {
+            return;
+        };
         if generation == self.cl_generation {
             return;
         }
         self.cl_generation = generation;
-        self.use_cl(crate::cl_compute::get_global_cl_manager());
+        self.use_cl(crate::cl_compute::started_global_cl_manager());
+    }
+
+    /// Tests and benchmarks that need the device at once: start the
+    /// accelerator, waiting for it, then follow it.
+    #[cfg(all(test, feature = "opencl"))]
+    pub(crate) fn follow_global_cl_now(&mut self) {
+        let _ = crate::cl_compute::global_cl_generation();
+        self.follow_global_cl();
     }
 
     /// `true` when this runner holds a manager that was replaced or given
@@ -3304,7 +3330,10 @@ impl Runner {
         if layers == 0 {
             return true;
         }
-        if self.w_in.dim() != (size(0), self.net.num_sensory_neurons) {
+        // `w_in` rows follow the sensory input layer (layer 1 for the Human
+        // profile), which growth makes larger or smaller than layer 0.
+        let in_l = self.get_io_layers().0;
+        if self.w_in.dim() != (size(in_l), self.net.num_sensory_neurons) {
             return false;
         }
         for l in 0..layers.saturating_sub(1) {
@@ -4055,8 +4084,10 @@ impl Runner {
     /// (`layer` = hidden layer, `None` = output layer): each cell's synaptic
     /// drive is scaled by its receptor-mediated efficacy at the current
     /// DA / 5-HT / NA levels (the network default receptors at depth 1, the
-    /// cell type's from depth 2) and, on the CPU filter path, by the dynamic
-    /// ACh level (as the OpenCL filter already did). Exactly 1 at baseline.
+    /// cell type's from depth 2) and, with the synaptic filter on
+    /// (`include_ach`), by the dynamic ACh level, whether the CPU or the
+    /// device filtered (the device filter takes only the static
+    /// acetylcholine gain). Exactly 1 at baseline.
     /// Returns the summed |drive| delivered (telemetry: synapse drive).
     fn neuromod_transmission(
         &self,
@@ -4291,29 +4322,46 @@ impl Runner {
     }
 
     /// Whether the dense device accumulation of the hidden layers serves
-    /// this network: every model but AARNN, and AARNN only with one biology
-    /// profile, no morphology or physical delays, and sensory input into
-    /// layer 0. The device feeds `w_in` into layer 0; the CPU feeds an AARNN
-    /// network's input layer `in_l` (layer 1 for the Human profile) and
-    /// gives layer 0 no sensory input then.
+    /// this network: LIF and Izhikevich networks whose sensory input goes
+    /// into layer 0 (the device feeds `w_in` into layer 0; with another
+    /// input layer the CPU gives layer 0 no sensory input).
+    ///
+    /// Never AARNN: its CPU accumulation adds what the dense device route
+    /// has no term for (the recurrent current of every layer, layer 0's
+    /// theta, perceptual-error and random-energy drives) and filters the
+    /// forward, backward and recurrent currents together, so that route
+    /// stays on the reference until it reproduces all of them.
     #[cfg_attr(not(feature = "opencl"), allow(dead_code))]
-    fn device_dense_accumulation(&self, transition_supported: bool, in_l: usize) -> bool {
-        !matches!(self.neuron_model, NeuronModel::Aarnn)
-            || (transition_supported
-                && !self.net.use_morphology
-                && !self.net.use_aarnn_delays
-                && in_l == 0)
+    fn device_dense_accumulation(&self, in_l: usize) -> bool {
+        !matches!(self.neuron_model, NeuronModel::Aarnn) && in_l == 0
     }
 
-    /// Whether the sparse (morphology) device accumulation of the hidden
-    /// layers serves this AARNN network: one biology profile and sensory
-    /// input into layer 0, as for [`Self::device_dense_accumulation`].
+    /// Whether the sparse (morphology) device accumulation serves hidden
+    /// layer `layer` of this AARNN network (one biology profile). The device
+    /// routes carry no sensory term except layer 0's, which feeds the
+    /// `recv_in` rows into layer 0: so layer 0 only when the input layer is
+    /// layer 0, and another layer only when it is not the input layer or no
+    /// sensory synapse reaches it (the CPU then adds nothing either).
     #[cfg_attr(not(feature = "opencl"), allow(dead_code))]
-    fn device_sparse_accumulation(&self, transition_supported: bool, in_l: usize) -> bool {
+    fn device_sparse_accumulation(
+        &self,
+        transition_supported: bool,
+        in_l: usize,
+        layer: usize,
+    ) -> bool {
+        #[cfg(all(feature = "morpho", feature = "growth3d"))]
+        let no_sensory_synapse = self.recv_in.iter().all(Vec::is_empty);
+        #[cfg(not(all(feature = "morpho", feature = "growth3d")))]
+        let no_sensory_synapse = true;
+        let sensory_term_matches = if layer == 0 {
+            in_l == 0
+        } else {
+            layer != in_l || no_sensory_synapse
+        };
         matches!(self.neuron_model, NeuronModel::Aarnn)
             && transition_supported
             && self.net.use_morphology
-            && in_l == 0
+            && sensory_term_matches
     }
 
     /// The certified AARNN device transition currently accepts one biology
@@ -10436,7 +10484,8 @@ impl Runner {
                 if !same_side(u) {
                     continue;
                 }
-                let d2 = (u - base_u).powi(2) + (v - base_v).powi(2);
+                let (du, dv) = (u - base_u, v - base_v);
+                let d2 = du * du + dv * dv;
                 if d2 < best_d2 {
                     best_d2 = d2;
                     best = Some((u, v));
@@ -14243,7 +14292,6 @@ impl Runner {
         let aarnn_gpu_transition_supported = self.aarnn_gpu_transition_supported();
         let neuromod_state_d = self.neuromod_dopamine.max(0.0) as f64;
         let neuromod_state_s = self.neuromod_serotonin.max(0.0) as f64;
-        let neuromod_state_a = self.neuromod_ach.max(0.0) as f64;
         let neuromod_plasticity_gain = if use_aarnn_bio && bio.neuromodulation_enabled {
             // Dopamine/serotonin ratio. Bounded: a near-zero serotonin state
             // previously multiplied the learning rate by up to 1e6.
@@ -14337,12 +14385,13 @@ impl Runner {
         let homeo_decay = default_decays.homeo_decay;
         let base_homeo_target = default_decays.base_homeo_target;
         let izh_refractory_steps = default_decays.izh_refractory_steps;
+        // The device filters with the static acetylcholine gain, exactly as
+        // the CPU filter does (`SynapticDriveParams`); the dynamic ACh level
+        // (after this step's neuromodulator update) is applied on the host
+        // by `neuromod_transmission` whichever side filtered, in the same
+        // order as on the CPU.
         #[allow(unused_variables)]
-        let neuromod_excitability_gain = if use_aarnn_bio && bio.neuromodulation_enabled {
-            (default_decays.neuromod_excitability_gain * neuromod_state_a).max(0.0)
-        } else {
-            1.0
-        };
+        let neuromod_excitability_gain = default_decays.neuromod_excitability_gain;
 
         #[cfg(all(feature = "morpho", feature = "growth3d"))]
         {
@@ -15071,7 +15120,7 @@ impl Runner {
                     // morphology/delay path remains an ordered CPU commit
                     // boundary because it must apply per-synapse release
                     // outcomes and emit canonical topology events.
-                    if self.device_dense_accumulation(aarnn_gpu_transition_supported, in_l) {
+                    if self.device_dense_accumulation(in_l) {
                         // Dense path acceleration
                         let w_in_ready = self.sync_cl_w_in_to_gpu();
                         // Need sensory spikes on GPU
@@ -15255,8 +15304,11 @@ impl Runner {
                                 }
                             }
                         }
-                    } else if self.device_sparse_accumulation(aarnn_gpu_transition_supported, in_l)
-                        && has_sparse_recv_in
+                    } else if self.device_sparse_accumulation(
+                        aarnn_gpu_transition_supported,
+                        in_l,
+                        0,
+                    ) && has_sparse_recv_in
                     {
                         // Sparse path acceleration
                         #[cfg(all(feature = "morpho", feature = "growth3d"))]
@@ -16188,8 +16240,8 @@ impl Runner {
             }
             if is_aarnn && num_hidden_0_neurons > 0 {
                 // Neuromodulated chemical transmission (before electrical coupling).
-                let cpu_filter = use_synaptic_filter && !gpu_filtered_h0;
-                let sum = self.neuromod_transmission(Some(0), &mut i_h0, depth, cpu_filter);
+                let sum =
+                    self.neuromod_transmission(Some(0), &mut i_h0, depth, use_synaptic_filter);
                 self.neuromod_drive_sum += sum;
                 self.neuromod_drive_cells += num_hidden_0_neurons;
             }
@@ -16566,7 +16618,7 @@ impl Runner {
                     let cl_mgr = self.cl.clone();
                     #[cfg(feature = "opencl")]
                     if let Some(ref cl) = cl_mgr {
-                        if self.device_dense_accumulation(aarnn_gpu_transition_supported, in_l) {
+                        if self.device_dense_accumulation(in_l) {
                             self.sync_cl_w_hh_to_gpu(l - 1);
                             self.sync_cl_buffers(l - 1, false);
                             self.sync_cl_buffers(l, false);
@@ -16903,9 +16955,11 @@ impl Runner {
                                     }
                                 }
                             }
-                        } else if self
-                            .device_sparse_accumulation(aarnn_gpu_transition_supported, in_l)
-                            && has_sparse_hidden_maps
+                        } else if self.device_sparse_accumulation(
+                            aarnn_gpu_transition_supported,
+                            in_l,
+                            l,
+                        ) && has_sparse_hidden_maps
                         {
                             // Sparse path acceleration
                             #[cfg(all(feature = "morpho", feature = "growth3d"))]
@@ -18416,8 +18470,8 @@ impl Runner {
                     i_f += &g;
                 }
                 if is_aarnn && num_current_hidden_neurons > 0 {
-                    let cpu_filter = use_synaptic_filter && !gpu_filtered;
-                    let sum = self.neuromod_transmission(Some(l), &mut i_f, depth, cpu_filter);
+                    let sum =
+                        self.neuromod_transmission(Some(l), &mut i_f, depth, use_synaptic_filter);
                     self.neuromod_drive_sum += sum;
                     self.neuromod_drive_cells += num_current_hidden_neurons;
                 }
@@ -19773,8 +19827,7 @@ impl Runner {
             i_o += &g;
         }
         if is_aarnn && num_output_neurons > 0 {
-            let cpu_filter = use_synaptic_filter && !gpu_filtered_o;
-            let sum = self.neuromod_transmission(None, &mut i_o, depth, cpu_filter);
+            let sum = self.neuromod_transmission(None, &mut i_o, depth, use_synaptic_filter);
             self.neuromod_drive_sum += sum;
             self.neuromod_drive_cells += num_output_neurons;
         }
@@ -27616,7 +27669,8 @@ pub(crate) fn implicit_gap_currents(routes: &[Vec<(usize, f64)>], v: &[f64], dt:
     let mut p = r.clone();
     let mut rr: f64 = r.iter().map(|a| a * a).sum();
     let scale = v[..n].iter().fold(1.0f64, |m, a| m.max(a.abs()));
-    let tol = (1.0e-12 * scale).powi(2) * n as f64;
+    let tol_root = 1.0e-12 * scale;
+    let tol = tol_root * tol_root * n as f64;
     let mut ap = vec![0.0; n];
     for _ in 0..(4 * n).max(50) {
         if rr <= tol {
@@ -29265,8 +29319,14 @@ mod tests {
                 one(out, &format!("{name}[{l}]"), v);
             }
         }
+        /// Row-major; the name carries the shape, so a flat index in a
+        /// divergence report reads as row = index / cols.
         fn matrix(out: &mut Vec<(String, Vec<u64>)>, name: &str, m: &Array2<f64>) {
-            out.push((name.to_string(), m.iter().map(|v| v.to_bits()).collect()));
+            let (rows, cols) = m.dim();
+            out.push((
+                format!("{name}({rows}x{cols})"),
+                m.iter().map(|v| v.to_bits()).collect(),
+            ));
         }
         let mut out = Vec::new();
         layers(&mut out, "v_h", &r.v_h);
@@ -29455,20 +29515,46 @@ mod tests {
     /// zero are not reproducible even on the CPU).
     #[cfg(feature = "opencl")]
     fn assert_runner_state_bit_exact(label: &str, device: &Runner, cpu: &Runner) {
+        if let Some(report) = first_state_divergence(device, cpu) {
+            panic!("{label}: {report}");
+        }
+    }
+
+    /// The first field (layer in brackets) and index where two runners' raw
+    /// state differs, with both values as numbers and raw bits; `None` when
+    /// they agree (the same bits, both NaN, or both zero).
+    #[cfg(feature = "opencl")]
+    fn first_state_divergence(device: &Runner, cpu: &Runner) -> Option<String> {
         let (device, cpu) = (runner_state_bits(device), runner_state_bits(cpu));
-        assert_eq!(device.len(), cpu.len(), "{label}: field count");
+        if device.len() != cpu.len() {
+            return Some(format!(
+                "field count: device {}, cpu {}",
+                device.len(),
+                cpu.len()
+            ));
+        }
         for ((name, a), (cpu_name, b)) in device.iter().zip(&cpu) {
-            assert_eq!(name, cpu_name);
-            assert_eq!(a.len(), b.len(), "{label} {name}: lengths differ");
+            if name != cpu_name {
+                return Some(format!("fields: device {name}, cpu {cpu_name}"));
+            }
+            if a.len() != b.len() {
+                return Some(format!(
+                    "{name}: device length {}, cpu length {}",
+                    a.len(),
+                    b.len()
+                ));
+            }
             for (index, (&a, &b)) in a.iter().zip(b).enumerate() {
                 let (x, y) = (f64::from_bits(a), f64::from_bits(b));
                 let same = a == b || (x.is_nan() && y.is_nan()) || (x == 0.0 && y == 0.0);
-                assert!(
-                    same,
-                    "{label} {name}[{index}]: device {a:#018x}, cpu {b:#018x}"
-                );
+                if !same {
+                    return Some(format!(
+                        "{name}[{index}]: device {x:e} ({a:#018x}), cpu {y:e} ({b:#018x})"
+                    ));
+                }
             }
         }
+        None
     }
 
     /// Give every cell the network's own biology (the per-cell type
@@ -29490,6 +29576,7 @@ mod tests {
 
     /// One case of [`accelerated_runner_is_bit_exact_with_the_cpu_runner`].
     #[cfg(feature = "opencl")]
+    #[derive(Clone, Copy)]
     struct BitExactCase {
         label: &'static str,
         model: NeuronModel,
@@ -29502,6 +29589,14 @@ mod tests {
         /// profile's layer 1).
         input_layer_0: bool,
         plasticity: bool,
+        /// Layer 0's theta rhythm and perceptual-error drives on.
+        drives: bool,
+        /// Acetylcholine starts away from baseline and relaxes every step.
+        moving_ach: bool,
+        /// Adaptive threshold and refractory period off.
+        branches_off: bool,
+        /// Developmental growth on (unequal layer sizes).
+        growth: bool,
         /// Exactly the stages that must fall back to the CPU reference.
         fallbacks: &'static [&'static str],
         /// Stages that must have run on the device.
@@ -29545,74 +29640,99 @@ mod tests {
         let all = |groups: &[&[&'static str]]| -> &'static [&'static str] {
             Box::leak(groups.concat().into_boxed_slice())
         };
+        let base = BitExactCase {
+            label: "",
+            model: NeuronModel::Aarnn,
+            learning: Learning::Aarnn,
+            morphology: false,
+            homogeneous: true,
+            input_layer_0: true,
+            plasticity: true,
+            drives: false,
+            moving_ach: false,
+            branches_off: false,
+            growth: false,
+            fallbacks: &[],
+            on_device: &[],
+        };
+        // Dense AARNN accumulation always takes the reference (the device
+        // route has no recurrent or drive terms).
+        const AARNN_DENSE_FALLBACKS: [&str; 2] =
+            ["hidden_input_accumulation", "hidden_layer_accumulation"];
+        let izhikevich = NeuronModel::Izh(crate::config::IzhikevichParams::from_preset(
+            "RS",
+            LIFParams::default().dt,
+        ));
         let cases = [
             BitExactCase {
-                label: "dense aarnn, homogeneous, input layer 0",
-                model: NeuronModel::Aarnn,
-                learning: Learning::Aarnn,
-                morphology: false,
-                homogeneous: true,
-                input_layer_0: true,
-                plasticity: true,
-                fallbacks: &[],
+                label: "dense aarnn, homogeneous, input layer 0, drives, moving ACh",
+                drives: true,
+                moving_ach: true,
+                fallbacks: &AARNN_DENSE_FALLBACKS,
                 on_device: all(&[
                     &NEURON_STAGES,
-                    &DENSE_STAGES,
+                    &["output_input_accumulation", "short_term_plasticity"],
                     &PLASTICITY_STAGES,
-                    &["short_term_plasticity"],
                 ]),
+                ..base
             },
             // The Human profile feeds layer 1: the device input paths (which
             // feed layer 0) do not serve it; its input and w_in learning stay
             // on the reference.
             BitExactCase {
                 label: "dense aarnn, homogeneous, Human input layer 1",
-                model: NeuronModel::Aarnn,
-                learning: Learning::Aarnn,
-                morphology: false,
-                homogeneous: true,
                 input_layer_0: false,
-                plasticity: true,
-                fallbacks: &["hidden_input_accumulation", "hidden_layer_accumulation"],
+                fallbacks: &AARNN_DENSE_FALLBACKS,
                 on_device: all(&[
                     &NEURON_STAGES,
                     &["output_input_accumulation", "short_term_plasticity"],
                     &PLASTICITY_STAGES[1..],
                 ]),
+                ..base
             },
             // The default per-cell type profile: every AARNN transition stage
             // takes the reference; learning still runs on the device.
             BitExactCase {
                 label: "dense aarnn, heterogeneous (default profile), input layer 0",
-                model: NeuronModel::Aarnn,
-                learning: Learning::Aarnn,
-                morphology: false,
                 homogeneous: false,
-                input_layer_0: true,
-                plasticity: true,
                 fallbacks: all(&[&NEURON_STAGES, &DENSE_STAGES, &["short_term_plasticity"]]),
                 on_device: &PLASTICITY_STAGES,
+                ..base
             },
             BitExactCase {
-                label: "dense lif",
+                label: "dense lif, stdp",
                 model: NeuronModel::Lif,
                 learning: Learning::Stdp,
-                morphology: false,
-                homogeneous: true,
-                input_layer_0: true,
-                plasticity: true,
-                fallbacks: &[],
                 on_device: all(&[&NEURON_STAGES, &DENSE_STAGES, &PLASTICITY_STAGES]),
+                ..base
             },
             BitExactCase {
-                label: "morphology+delays aarnn, homogeneous, input layer 0",
-                model: NeuronModel::Aarnn,
-                learning: Learning::Aarnn,
+                label: "dense lif, hebb",
+                model: NeuronModel::Lif,
+                learning: Learning::Hebb,
+                on_device: all(&[&NEURON_STAGES, &DENSE_STAGES, &PLASTICITY_STAGES]),
+                ..base
+            },
+            BitExactCase {
+                label: "dense lif, oja",
+                model: NeuronModel::Lif,
+                learning: Learning::Oja,
+                on_device: all(&[&NEURON_STAGES, &DENSE_STAGES, &PLASTICITY_STAGES]),
+                ..base
+            },
+            BitExactCase {
+                label: "dense izhikevich, stdp",
+                model: izhikevich,
+                learning: Learning::Stdp,
+                on_device: all(&[&NEURON_STAGES, &DENSE_STAGES, &PLASTICITY_STAGES]),
+                ..base
+            },
+            BitExactCase {
+                label: "morphology+delays aarnn, homogeneous, input layer 0, drives, moving ACh",
                 morphology: true,
-                homogeneous: true,
-                input_layer_0: true,
                 plasticity: false,
-                fallbacks: &[],
+                drives: true,
+                moving_ach: true,
                 on_device: all(&[
                     &NEURON_STAGES,
                     &DENSE_STAGES,
@@ -29623,13 +29743,46 @@ mod tests {
                         &[][..]
                     },
                 ]),
+                ..base
+            },
+            // The Human profile's input layer 1 takes the reference (the
+            // device routes have no sensory term there), layer 0 too (its
+            // device route adds the sensory rows); layer 2 and the readout
+            // take the device. Growth makes the layers unequal.
+            BitExactCase {
+                label: "morphology+delays aarnn, Human input layer 1, growth, \
+                        adaptive threshold and refractory off, moving ACh",
+                morphology: true,
+                input_layer_0: false,
+                plasticity: false,
+                moving_ach: true,
+                branches_off: true,
+                growth: true,
+                fallbacks: &AARNN_DENSE_FALLBACKS,
+                on_device: all(&[
+                    &NEURON_STAGES,
+                    &["hidden_layer_accumulation", "output_input_accumulation"],
+                    &["short_term_plasticity"],
+                    if cfg!(all(feature = "morpho", feature = "growth3d")) {
+                        &["release_decisions"][..]
+                    } else {
+                        &[][..]
+                    },
+                ]),
+                ..base
             },
         ];
+        // NM_BIT_EXACT_CASES=<substring>: run only the cases whose label
+        // contains it (hardware debugging).
+        let only = std::env::var("NM_BIT_EXACT_CASES").ok();
         const STEPS: usize = 300;
         for case in cases {
             let label = case.label;
+            if only.as_deref().is_some_and(|only| !label.contains(only)) {
+                continue;
+            }
             // Without growth3d every cell shares the network's biology.
-            if !case.homogeneous && !cfg!(feature = "growth3d") {
+            if (!case.homogeneous || case.growth) && !cfg!(feature = "growth3d") {
                 continue;
             }
             let lif = LIFParams::default();
@@ -29653,8 +29806,30 @@ mod tests {
             if case.input_layer_0 {
                 net.sensory_target_layer = Some(0);
             }
+            if case.drives {
+                net.theta_rhythm_enabled = true;
+                net.perceptual_loop_enabled = true;
+            }
+            if case.branches_off {
+                net.aarnn_bio.adaptive_threshold_enabled = false;
+                net.aarnn_bio.izh_refractory_ms = 0.0;
+            }
+            if case.growth {
+                net.growth_enabled = true;
+                net.saturation_threshold = 0.0;
+                net.saturation_window_ms = 1.0;
+                net.growth_cooldown_ms = 0.0;
+                net.global_growth_cooldown_ms = 0.0;
+                net.development_growth_interval_ms = 10.0;
+                net.spontaneous_neuron_interval_ms = 1.0e9;
+                net.layer_split_threshold = 100_000;
+                net.migrate_in_prob = 0.0;
+                net.migrate_out_prob = 0.0;
+                // New cells take the network's biology (see below).
+                net.neuron_types.clear();
+            }
             let mut device = Runner::new(lif, stdp, net.clone(), case.model, case.learning);
-            device.follow_global_cl();
+            device.follow_global_cl_now();
             assert!(
                 device.cl.is_some(),
                 "no device for the core pipeline (not spare, see [compute.lease], or not certified): {:?}",
@@ -29679,6 +29854,19 @@ mod tests {
                 make_bio_homogeneous(&mut device);
                 make_bio_homogeneous(&mut cpu);
             }
+            if case.growth {
+                // A few dozen cells: enough to make the layers unequal.
+                let cap = device.total_neurons() as u64 + 24;
+                for runner in [&mut device, &mut cpu] {
+                    runner.net.max_total_neurons = cap;
+                    runner.net.neuron_types.clear();
+                }
+            }
+            if case.moving_ach {
+                // Relaxes toward baseline every step.
+                device.neuromod_ach = 2.5;
+                cpu.neuromod_ach = 2.5;
+            }
             if matches!(case.model, NeuronModel::Aarnn) {
                 assert_eq!(
                     device.aarnn_gpu_transition_supported(),
@@ -29689,14 +29877,42 @@ mod tests {
                 assert_eq!(in_l == 0, case.input_layer_0, "{label}: input layer");
             }
             let sensory = device.net.num_sensory_neurons;
+            let begun = std::time::Instant::now();
+            eprintln!("bitwise case: {label}");
             for step in 0..STEPS {
+                if step % 100 == 0 {
+                    eprintln!(
+                        "bitwise case: {label}: step {step} at {:?}",
+                        begun.elapsed()
+                    );
+                }
                 let input: Vec<i8> = (0..sensory)
                     .map(|i| i8::from((step * 7 + i * 3) % 5 == 0))
                     .collect();
                 let device_out = device.step(Some(&input));
                 let cpu_out = cpu.step(Some(&input));
+                // The first divergence: step, field (layer), index and both
+                // values, before it spreads.
+                if let Some(report) = first_state_divergence(&device, &cpu) {
+                    panic!(
+                        "{label}: first divergence at step {step}: {report} (tally {:?})",
+                        device.gpu_stage_counts()
+                    );
+                }
                 assert_eq!(device_out.spk_h, cpu_out.spk_h, "{label} step {step}");
                 assert_eq!(device_out.spk_o, cpu_out.spk_o, "{label} step {step}");
+            }
+            if case.moving_ach {
+                assert_ne!(device.neuromod_ach, 2.5, "{label}: ACh moved");
+            }
+            if case.growth {
+                let sizes: Vec<usize> = (0..device.net.num_hidden_layers)
+                    .map(|l| device.layer_size(l))
+                    .collect();
+                assert!(
+                    sizes.iter().any(|&size| size != sizes[0]),
+                    "{label}: growth left the layers equal: {sizes:?}"
+                );
             }
             assert!(device.cl.is_some(), "{label}: the device went away");
             let tally = device.gpu_stage_counts();
@@ -29732,6 +29948,7 @@ mod tests {
             let cpu_state: serde_json::Value =
                 serde_json::from_str(&cpu.export_network_json().unwrap()).unwrap();
             assert_snapshots_bit_exact(label, &device_state, &cpu_state);
+            eprintln!("bitwise case passed: {label} in {:?}", begun.elapsed());
         }
     }
 
@@ -29765,7 +29982,7 @@ mod tests {
             net.aarnn_nmda_voltage_sensitivity = 0.05;
 
             let mut gpu = Runner::new(lif, stdp, net.clone(), NeuronModel::Aarnn, Learning::Aarnn);
-            gpu.follow_global_cl();
+            gpu.follow_global_cl_now();
             assert!(
                 gpu.cl.is_some(),
                 "opt-in parity test requires an accelerator"
@@ -29844,7 +30061,7 @@ mod tests {
         net.aarnn_layer_depth = 2;
 
         let mut gpu = Runner::new(lif, stdp, net.clone(), NeuronModel::Aarnn, Learning::Aarnn);
-        gpu.follow_global_cl();
+        gpu.follow_global_cl_now();
         assert!(
             gpu.cl.is_some(),
             "opt-in parity test requires an accelerator"
@@ -29908,7 +30125,7 @@ mod tests {
         net.aarnn_layer_depth = 2;
 
         let mut gpu = Runner::new(lif, stdp, net.clone(), NeuronModel::Aarnn, Learning::Aarnn);
-        gpu.follow_global_cl();
+        gpu.follow_global_cl_now();
         assert!(
             gpu.cl.is_some(),
             "opt-in fallback test requires an accelerator"
@@ -29984,7 +30201,7 @@ mod tests {
         net.aarnn_layer_depth = 2;
 
         let mut gpu = Runner::new(lif, stdp, net.clone(), NeuronModel::Aarnn, Learning::Aarnn);
-        gpu.follow_global_cl();
+        gpu.follow_global_cl_now();
         assert!(
             gpu.cl.is_some(),
             "opt-in parity test requires an accelerator"
@@ -30190,26 +30407,42 @@ mod tests {
     /// The device feeds `w_in` into layer 0; an AARNN network whose sensory
     /// input targets another layer (the Human profile: layer 1) gets its
     /// input there on the CPU, so the device accumulation and the device
-    /// learning of `w_in` must not serve it.
+    /// learning of `w_in` must not serve it. AARNN never takes the dense
+    /// route (it has no recurrent or drive terms); the sparse route serves
+    /// every layer whose sensory term it reproduces.
     #[test]
     fn device_input_paths_serve_only_networks_whose_input_is_layer_0() {
         let human = human_profile_runner(3);
         let (in_l, _) = human.get_io_layers();
         assert_eq!(in_l, 1);
-        assert!(!human.device_dense_accumulation(true, in_l));
-        assert!(human.device_dense_accumulation(true, 0));
+        assert!(!human.device_dense_accumulation(in_l));
+        assert!(!human.device_dense_accumulation(0), "no dense AARNN route");
         assert!(!human.input_weights_learn(in_l));
-        let mut morph = human_profile_runner(3);
-        morph.net.use_morphology = true;
-        assert!(!morph.device_sparse_accumulation(true, in_l));
-        assert!(morph.device_sparse_accumulation(true, 0));
-        assert!(!morph.device_sparse_accumulation(false, 0));
         let lif = plastic_runner(Learning::Stdp, &|_| {});
-        assert!(lif.device_dense_accumulation(false, 0));
-        assert!(!lif.device_sparse_accumulation(true, 0));
+        assert!(lif.device_dense_accumulation(0));
+        assert!(!lif.device_dense_accumulation(1));
+        assert!(!lif.device_sparse_accumulation(true, 0, 0));
         assert!(!lif.w_in.is_empty());
         assert!(lif.input_weights_learn(0));
         assert!(!lif.input_weights_learn(1));
+        let mut morph = human_profile_runner(3);
+        morph.net.use_morphology = true;
+        assert!(!morph.device_sparse_accumulation(false, 0, 1));
+        // Layer 0's route adds the `recv_in` rows: only for input into 0.
+        assert!(!morph.device_sparse_accumulation(true, in_l, 0));
+        assert!(morph.device_sparse_accumulation(true, 0, 0));
+        assert!(morph.device_sparse_accumulation(true, in_l, 2));
+        #[cfg(all(feature = "morpho", feature = "growth3d"))]
+        {
+            // No sensory synapse reaches the input layer: nothing to add.
+            morph.recv_in = vec![Vec::new(); morph.layer_size(in_l)];
+            assert!(morph.device_sparse_accumulation(true, in_l, in_l));
+            // One does: the hidden routes have no sensory term.
+            morph.recv_in[0].push((0, 0));
+            assert!(!morph.device_sparse_accumulation(true, in_l, in_l));
+            assert!(morph.device_sparse_accumulation(true, in_l, 2));
+            assert!(morph.device_sparse_accumulation(true, 0, 1));
+        }
     }
 
     /// L: the device need covers the delay histories (`hist_len` frames of
@@ -30335,6 +30568,19 @@ mod tests {
             }
             assert!(runner.device_shapes_ok());
         }
+        // Growth makes the Human profile's input layer (1) larger than
+        // layer 0: `w_in` follows layer 1, and the device still serves it.
+        #[cfg(feature = "growth3d")]
+        {
+            let mut grown = human_profile_runner(3);
+            assert_eq!(grown.get_io_layers().0, 1);
+            grown.spawn_neuron_in_layer(1, 0);
+            grown.ensure_state_dimensions();
+            grown.sync_presence_sizes();
+            assert_ne!(grown.layer_size(1), grown.layer_size(0));
+            assert_eq!(grown.w_in.nrows(), grown.layer_size(1));
+            assert!(grown.device_shapes_ok(), "unequal layer sizes");
+        }
         let mut narrow = plastic_runner(Learning::Stdp, &|_| {});
         let outputs = narrow.net.num_output_neurons;
         narrow.w_out = Array2::zeros((outputs, 1));
@@ -30398,6 +30644,32 @@ mod tests {
         );
     }
 
+    /// The step thread (and `run_snn`) never waits for the accelerator to
+    /// start: the probe, gate and lease run on a background thread, see
+    /// `cl_compute::a_step_never_waits_for_the_accelerator_to_start`.
+    #[cfg(feature = "opencl")]
+    #[test]
+    fn following_the_global_manager_never_waits_for_its_start() {
+        let body_of = |source: &'static str, signature: &str, end: &str| -> &'static str {
+            let start = source.find(signature).expect(signature);
+            let len = source[start..].find(end).expect("end of fn");
+            &source[start..start + len]
+        };
+        for body in [
+            body_of(
+                include_str!("runner.rs"),
+                "    fn follow_global_cl(&mut self) {",
+                "\n    }\n",
+            ),
+            body_of(include_str!("sim.rs"), "pub fn run_snn(", "\n}\n"),
+        ] {
+            assert!(body.contains("global_cl_generation_starting_in_background"));
+            for blocking in ["global_cl_generation()", "get_global_cl_manager()"] {
+                assert!(!body.contains(blocking), "{blocking} waits for the start");
+            }
+        }
+    }
+
     /// E: a partition-stored shard (each matrix holds only its own rows)
     /// never takes the device, at acquire time as well as at compaction: it
     /// does not even start the accelerator.
@@ -30445,6 +30717,31 @@ mod tests {
             .is_err()
         };
         assert!(!differs(&|_| {}), "the same snapshot agrees");
+        // The report names the first differing field, layer and index, with
+        // both values.
+        let mut b = plastic_runner(Learning::Stdp, &|_| {});
+        b.import_network_json(&snapshot).unwrap();
+        assert_eq!(first_state_divergence(&a, &b), None);
+        let before = b.v_h[1][2];
+        b.v_h[1][2] = -12.5;
+        let report = first_state_divergence(&a, &b).expect("a difference");
+        assert!(
+            report.starts_with("v_h[1][2]: device ")
+                && report.contains(&format!("{before:e}"))
+                && report.contains("cpu -1.25e1"),
+            "{report}"
+        );
+        b.v_h[1][2] = before;
+        b.w_hh_fwd[0][(1, 0)] += 0.5;
+        let report = first_state_divergence(&a, &b).expect("a difference");
+        let cols = b.w_hh_fwd[0].ncols();
+        assert!(
+            report.starts_with(&format!(
+                "w_hh_fwd[0]({}x{cols})[{cols}]",
+                b.w_hh_fwd[0].nrows()
+            )),
+            "{report}"
+        );
         assert!(differs(&|b| b.neuromod_dopamine += 0.25));
         assert!(differs(&|b| b.neuromod_noradrenaline += 0.25));
         assert!(differs(&|b| b.neuromod_release_factor = 0.5));
@@ -30822,17 +31119,27 @@ mod tests {
         );
     }
 
+    /// The replay below with the Human profile's input layer (1; no
+    /// sensory synapse reaches it, so its device route matches the CPU) and
+    /// with input into layer 0 (the fixture's sensory synapse feeds it).
     #[test]
     #[cfg(all(feature = "opencl", feature = "morpho", feature = "growth3d"))]
     fn aarnn_gpu_full_parity_replays_morphology_delays_and_growth() {
         if std::env::var("NM_ENABLE_OPENCL_IN_TESTS").ok().as_deref() != Some("1") {
             return;
         }
+        full_parity_replay(None);
+        full_parity_replay(Some(0));
+    }
 
+    #[cfg(all(feature = "opencl", feature = "morpho", feature = "growth3d"))]
+    fn full_parity_replay(sensory_target_layer: Option<usize>) {
+        eprintln!("full parity replay: sensory_target_layer={sensory_target_layer:?}");
         let lif = LIFParams::default();
         let mut stdp = STDPParams::default();
         stdp.eta = 0.01;
         let mut net = NetworkConfig::default();
+        net.sensory_target_layer = sensory_target_layer;
         net.clumping_design = crate::config::ClumpingDesign::None;
         net.brain_regions = Vec::new();
         net.num_sensory_neurons = 6;
@@ -30923,7 +31230,7 @@ mod tests {
                 *bio = gpu.net.aarnn_bio.clone();
             }
         }
-        gpu.follow_global_cl();
+        gpu.follow_global_cl_now();
         assert!(
             gpu.cl.is_some(),
             "opt-in parity test requires an accelerator"
@@ -34162,7 +34469,7 @@ mod tests {
 
         // 3. Switch to AARNN (Simulation of UI switch)
         // We recreate the runner as the fix suggested
-        let mut net_for_aarnn = r.net;
+        let mut net_for_aarnn = r.net.clone();
         net_for_aarnn.growth_enabled = true;
         net_for_aarnn.num_hidden_layers = 1;
         net_for_aarnn.num_hidden_per_layer_initial = 1;
