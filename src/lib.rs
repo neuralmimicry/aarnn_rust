@@ -190,8 +190,12 @@ pub mod distributed;
 pub mod layer_shard;
 /// Lock-step neuron-range shard groups that drive one embodiment.
 pub mod neuron_shard;
+/// Heartbeat silence a known stall explains: the eviction stall discount.
+pub mod node_liveness;
 /// How a worker node loads networks without disturbing the ones it runs.
 pub mod node_loads;
+/// N5: large networks kept off the shared brain's node.
+pub mod node_sharing;
 #[cfg(feature = "openmpi")]
 /// OpenMPI bootstrap and transport helpers.
 pub mod openmpi_runtime;

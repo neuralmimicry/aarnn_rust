@@ -160,6 +160,12 @@ mod tests {
         assert_eq!(committed.deployment, built.deployment);
     }
 
+    /// Placement keeps large networks off the regrown brain's node too (N5).
+    #[test]
+    fn the_regrown_brain_is_protected_by_default() {
+        assert!(crate::node_sharing::DEFAULT_PROTECTED.contains(&REGROW_NETWORK_ID));
+    }
+
     /// `AARNN_UPDATE_SEED=1 cargo test --lib shared_brain_seed` rewrites the
     /// committed seed from the builder.
     #[test]
