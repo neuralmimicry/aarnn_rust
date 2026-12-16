@@ -7038,6 +7038,79 @@ fn collect_autonomous_transition_plans(
     plans
 }
 
+/// N5: the connected node each protected network's primary is on, or will
+/// be on: its placement; else the node that reports running it; else its
+/// recorded placement (owner backups), for a network not registered yet;
+/// else the node most of its layers are pinned to.
+fn protected_network_homes(
+    state: &NodeState,
+    sharing: &crate::node_sharing::NodeSharing,
+    network_affinity: &HashMap<String, Vec<String>>,
+) -> BTreeMap<String, String> {
+    let connected = |node_id: &String| state.nodes.contains_key(node_id);
+    let mut homes = BTreeMap::new();
+    for network_id in &sharing.protected {
+        let placed = || {
+            state
+                .network_registry
+                .get(network_id)
+                .and_then(|status| primary_node_for_distribution(&status.distribution))
+                .filter(connected)
+        };
+        let running = || {
+            network_affinity
+                .get(network_id)
+                .and_then(|nodes| nodes.iter().filter(|node_id| connected(node_id)).min())
+                .cloned()
+        };
+        let recorded = || {
+            let store = state.owner_backups.as_ref()?;
+            let placement = store
+                .recorded_placement(network_id)
+                .into_iter()
+                .map(|(node_id, (layers, backup_layers))| {
+                    (
+                        node_id,
+                        LayerRange {
+                            layers,
+                            layer_neuron_counts: HashMap::new(),
+                            backup_layers,
+                        },
+                    )
+                })
+                .collect::<HashMap<_, _>>();
+            primary_node_for_distribution(&placement).filter(connected)
+        };
+        let pinned = || {
+            let mut counts = BTreeMap::<&String, usize>::new();
+            for node_id in state.layer_pins.for_network(network_id)?.values() {
+                *counts.entry(node_id).or_default() += 1;
+            }
+            counts
+                .into_iter()
+                .filter(|(node_id, _)| connected(node_id))
+                .max_by(|lhs, rhs| lhs.1.cmp(&rhs.1).then_with(|| rhs.0.cmp(lhs.0)))
+                .map(|(node_id, _)| node_id.clone())
+        };
+        if let Some(home) = placed().or_else(running).or_else(recorded).or_else(pinned) {
+            homes.insert(network_id.clone(), home);
+        }
+    }
+    homes
+}
+
+/// Peak memory a worker needs to load this network
+/// ([`crate::node_loads::estimate_load_bytes`] of its held payload, else of
+/// its registered configuration).
+fn network_load_need(snapshots: &NetworkSnapshots, network_id: &str, config_json: &str) -> u64 {
+    match snapshots.held(network_id) {
+        Some(held) => {
+            crate::node_loads::estimate_load_bytes(held.len() as u64, held.load_memory_bytes())
+        }
+        None => crate::node_loads::estimate_load_bytes(config_json.len() as u64, 0),
+    }
+}
+
 fn primary_node_for_distribution(distribution: &HashMap<String, LayerRange>) -> Option<String> {
     distribution
         .iter()
@@ -11997,6 +12070,171 @@ pub fn evicted_record_grace() -> Duration {
     parse_evicted_record_grace(std::env::var(EVICTED_RECORD_GRACE_ENV).ok().as_deref())
 }
 
+/// A worker kept past the eviction window by the stall discount: when its
+/// silence began (its last heartbeat), what was excused and why, and when
+/// that was last logged.
+#[derive(Clone, Debug)]
+struct DiscountEpisode {
+    since: std::time::Instant,
+    discount: Duration,
+    reason: String,
+    logged_at: std::time::Instant,
+}
+
+/// A worker kept by the stall discount is logged again at most this often.
+const DISCOUNT_LOG_EVERY: Duration = Duration::from_secs(10);
+
+/// What excuses a worker's silence, for the logs.
+fn silence_excuse(
+    stalled: Duration,
+    cause: Option<crate::node_liveness::StallCause>,
+    loads_running: u32,
+    load_bytes_running: u64,
+    discount: crate::node_liveness::EvictionDiscount,
+) -> String {
+    let mut parts = Vec::new();
+    if !stalled.is_zero() {
+        parts.push(format!(
+            "the orchestrator could not take heartbeats for {:.1} s of it ({})",
+            stalled.as_secs_f64(),
+            cause.map_or("stall", crate::node_liveness::StallCause::label)
+        ));
+    }
+    if loads_running > 0 && !discount.load_grace.is_zero() {
+        parts.push(format!(
+            "its last heartbeat reported {} load(s) running ({} MB): {} s grace ({})",
+            loads_running,
+            load_bytes_running / (1024 * 1024),
+            discount.load_grace.as_secs(),
+            crate::node_liveness::LOAD_GRACE_ENV
+        ));
+    }
+    if parts.is_empty() {
+        "no known stall".to_owned()
+    } else {
+        parts.join("; ")
+    }
+}
+
+/// The workers to evict now: silent for longer than `evict_after`, not
+/// taking a load payload (`fetching`), and not excused by the stall
+/// discount: the orchestrator's own stalls during the silence (`stalls`)
+/// and the load grace after a heartbeat that reported loads running, both
+/// capped (`discount`, see [`crate::node_liveness`]). Every discount
+/// decision is logged: when a worker is first kept, at most every
+/// [`DISCOUNT_LOG_EVERY`] while it stays kept, and its eviction with what
+/// was excused.
+fn judge_silent_nodes(
+    state: &mut NodeState,
+    stalls: &crate::node_liveness::StallJournal,
+    discount: crate::node_liveness::EvictionDiscount,
+    evict_after: Duration,
+    fetching: &HashSet<String>,
+    now: std::time::Instant,
+) -> Vec<String> {
+    use crate::node_liveness::Verdict;
+    let mut silent = state
+        .last_heartbeat
+        .iter()
+        .filter(|(node_id, last)| {
+            now.saturating_duration_since(**last) > evict_after && !fetching.contains(*node_id)
+        })
+        .map(|(node_id, last)| (node_id.clone(), *last))
+        .collect::<Vec<_>>();
+    silent.sort();
+    let mut evict = Vec::new();
+    for (node_id, last) in silent {
+        let silence = now.saturating_duration_since(last);
+        let (stalled, cause) = stalls.overlap(last, now);
+        let (loads_running, load_bytes_running) = state
+            .nodes
+            .get(&node_id)
+            .and_then(|node| node.resources.as_ref())
+            .map_or((0, 0), |resources| {
+                (resources.loads_running, resources.load_bytes_running)
+            });
+        let reason = silence_excuse(stalled, cause, loads_running, load_bytes_running, discount);
+        match discount.verdict(silence, evict_after, stalled, loads_running > 0) {
+            Verdict::Alive => {}
+            Verdict::Kept {
+                discount: excused, ..
+            } => {
+                let previous = state.eviction_discounts.get(&node_id);
+                let due = previous.is_none_or(|episode| {
+                    episode.since != last
+                        || now.saturating_duration_since(episode.logged_at) >= DISCOUNT_LOG_EVERY
+                });
+                let logged_at = match previous {
+                    Some(episode) if !due => episode.logged_at,
+                    _ => now,
+                };
+                if due {
+                    nm_err!(
+                        "[warn] Node {} has sent no heartbeat for {:.1} s (eviction window {} s, {}), but {:.1} s of it is excused: {}; not evicted, and evicted after {} s of silence at the latest ({})",
+                        node_id,
+                        silence.as_secs_f64(),
+                        evict_after.as_secs(),
+                        PEER_EVICT_ENV,
+                        excused.as_secs_f64(),
+                        reason,
+                        discount.hard_bound(evict_after).as_secs(),
+                        crate::node_liveness::STALL_MAX_ENV
+                    );
+                }
+                state.eviction_discounts.insert(
+                    node_id,
+                    DiscountEpisode {
+                        since: last,
+                        discount: excused,
+                        reason,
+                        logged_at,
+                    },
+                );
+            }
+            Verdict::Evict {
+                discount: excused,
+                bounded,
+            } => {
+                state.eviction_discounts.remove(&node_id);
+                if bounded {
+                    nm_err!(
+                        "[warn] Node {} evicted: no heartbeat for {:.1} s; {}, but at most {} s of silence is ever excused ({}), so a node this silent is evicted whatever the stalls",
+                        node_id,
+                        silence.as_secs_f64(),
+                        reason,
+                        excused.as_secs(),
+                        crate::node_liveness::STALL_MAX_ENV
+                    );
+                } else if excused.is_zero() {
+                    nm_err!(
+                        "[warn] Node {} evicted: no heartbeat for over {:?} ({}; {})",
+                        node_id,
+                        evict_after,
+                        PEER_EVICT_ENV,
+                        reason
+                    );
+                } else {
+                    nm_err!(
+                        "[warn] Node {} evicted: no heartbeat for {:.1} s, more than the {} s window ({}) plus the {:.1} s excused ({})",
+                        node_id,
+                        silence.as_secs_f64(),
+                        evict_after.as_secs(),
+                        PEER_EVICT_ENV,
+                        excused.as_secs_f64(),
+                        reason
+                    );
+                }
+                evict.push(node_id);
+            }
+        }
+    }
+    let known = state.last_heartbeat.keys().cloned().collect::<HashSet<_>>();
+    state
+        .eviction_discounts
+        .retain(|node_id, _| known.contains(node_id));
+    evict
+}
+
 /// The lock around a node's [`NodeState`]: every acquisition is timed per
 /// call site (see [`crate::cluster_lock`]).
 pub type ClusterStateLock = crate::cluster_lock::ClusterLock<NodeState>;
@@ -12063,6 +12301,13 @@ pub struct NodeState {
     /// Orchestrator: nodes evicted for missing heartbeats, and when. Their
     /// load records are kept for `NM_ORCHESTRATOR_EVICTED_RECORD_GRACE_SECS`.
     pub recently_evicted: HashMap<String, std::time::Instant>,
+    /// Orchestrator: workers past the eviction window that a known stall or
+    /// their running loads keep (`crate::node_liveness`), until they are
+    /// heard again or evicted.
+    eviction_discounts: HashMap<String, DiscountEpisode>,
+    /// Orchestrator: which networks keep large networks off their primary's
+    /// node (N5, [`crate::node_sharing`]).
+    pub node_sharing: crate::node_sharing::NodeSharing,
     pub peer_last_seen: HashMap<String, std::time::Instant>,
     pub clients: HashMap<
         String,
@@ -13404,6 +13649,8 @@ impl DistributedNode {
                 held_preparations_in_flight: HashSet::new(),
                 spread_alerts: BTreeMap::new(),
                 recently_evicted: HashMap::new(),
+                eviction_discounts: HashMap::new(),
+                node_sharing: crate::node_sharing::NodeSharing::from_env(),
                 peer_last_seen: HashMap::new(),
                 clients: HashMap::new(),
                 _orchestrator_addr: None,
@@ -16766,6 +17013,7 @@ impl DistributedNode {
             crate::monitor::PressureLevel::Critical => 0.0,
         };
         let disk_free = crate::monitor::disk_free_bytes(std::path::Path::new(".")).unwrap_or(0);
+        let (loads_running, load_bytes_running) = crate::node_loads::loads_running();
 
         let temperature_c = {
             #[cfg(feature = "sysinfo")]
@@ -16959,6 +17207,8 @@ impl DistributedNode {
             disk_free_bytes: disk_free,
             spike_out_bytes_total: self.spike_out.total_bytes(),
             spike_out_bytes_per_s: self.spike_out.rate_since_last_sample(),
+            loads_running,
+            load_bytes_running,
         }
     }
 
@@ -18497,6 +18747,17 @@ impl DistributedNode {
     /// Run the orchestrator capacity policy (`NM_AUTOSCALE=1`) until
     /// shutdown: evaluate every few seconds and carry out its decisions
     /// (migrate, request or release a node, permit a depth reduction).
+    /// Orchestrator: journals the spans its async runtime could take no
+    /// heartbeat ([`crate::node_liveness::run_tick_monitor`]), so silence
+    /// over them is not held against any worker. Returns at once on a
+    /// worker.
+    pub async fn run_stall_monitor(&self, shutdown: watch::Receiver<bool>) {
+        if !self.state.read().await.is_orchestrator {
+            return;
+        }
+        crate::node_liveness::run_tick_monitor(self.state.stalls(), shutdown).await;
+    }
+
     pub async fn run_capacity_policy(&self, mut shutdown: watch::Receiver<bool>) {
         let config = crate::autoscale::AutoscaleConfig::from_env();
         if !config.enabled || !self.state.read().await.is_orchestrator {
@@ -19830,6 +20091,18 @@ impl DistributedNode {
             .retain(|_, evicted_at| grace_now.duration_since(*evicted_at) < record_grace);
         let record_grace_nodes: Vec<String> = state.recently_evicted.keys().cloned().collect();
         let inline_only_nodes = state.inline_only_nodes.clone();
+        // N5 (crate::node_sharing): where each protected network's primary
+        // is, and the memory that loads sent to each node, and not yet
+        // reported by it, will take there.
+        let sharing = state.node_sharing.clone();
+        let mut protected_homes = protected_network_homes(&state, &sharing, &network_affinity);
+        let mut promised_memory: HashMap<String, u64> = HashMap::new();
+        for (net_id, node_id) in &loading_primaries {
+            if let Some(status) = state.network_registry.get(net_id) {
+                *promised_memory.entry(node_id.clone()).or_default() +=
+                    network_load_need(&state.network_snapshots, net_id, &status.config_json);
+            }
+        }
         let (
             network_registry,
             network_snapshots,
@@ -19859,7 +20132,20 @@ impl DistributedNode {
         // from the backups and the loads issued so far (plan_load).
         let mut backed_loads = owner_backups.as_mut().filter(|store| store.restores());
 
-        for (net_id, net_status) in network_registry.iter_mut() {
+        // Protected networks first, so a large network placed in the same
+        // pass knows where their primaries are (N5); then by id, so every
+        // pass places in the same order.
+        let mut placement_order = network_registry.keys().cloned().collect::<Vec<_>>();
+        placement_order.sort_by(|lhs, rhs| {
+            sharing
+                .is_protected(rhs)
+                .cmp(&sharing.is_protected(lhs))
+                .then_with(|| lhs.cmp(rhs))
+        });
+        for net_id in &placement_order {
+            let Some(net_status) = network_registry.get_mut(net_id) else {
+                continue;
+            };
             if stable_network_ids.contains(net_id) {
                 network_expected_load_fingerprints.remove(net_id);
                 // Stable workers own a complete virtual-shard fabric. The
@@ -20228,6 +20514,105 @@ impl DistributedNode {
                 .flatten()
                 .cloned()
                 .collect();
+            // N5: a large network is placed off the nodes that host a
+            // protected network's primary while another candidate has room
+            // for it. A node that runs it, or that it is assigned to, is
+            // never left out: nothing is moved for N5.
+            let large_load = (!sharing.is_protected(net_id))
+                .then(|| {
+                    let neurons = net_status
+                        .total_neurons
+                        .max(config_source.configured_total_neurons());
+                    sharing
+                        .is_large(config_source.len() as u64, neurons)
+                        .then(|| {
+                            crate::node_loads::estimate_load_bytes(
+                                config_source.len() as u64,
+                                config_source.load_memory_bytes(),
+                            )
+                        })
+                })
+                .flatten();
+            let mut large_shares = 1u64;
+            if let Some(need) = large_load {
+                let avoid = protected_homes
+                    .values()
+                    .filter(|node_id| {
+                        !existing_affinity_nodes.contains(*node_id)
+                            && !net_status.distribution.contains_key(*node_id)
+                    })
+                    .cloned()
+                    .collect::<BTreeSet<_>>();
+                if shard_across_nodes {
+                    let others = target_node_capacities
+                        .iter()
+                        .filter(|(node_id, _)| !avoid.contains(node_id))
+                        .count();
+                    large_shares = deployment.requested_shard_count(others).max(1) as u64;
+                }
+                let share = need / large_shares;
+                let has_room = |node_id: &str| {
+                    node_statuses_snapshot
+                        .get(node_id)
+                        .and_then(|node| node.resources.as_ref())
+                        .and_then(crate::node_sharing::usable_memory)
+                        .is_none_or(|usable| {
+                            usable
+                                .saturating_sub(promised_memory.get(node_id).copied().unwrap_or(0))
+                                >= share
+                        })
+                };
+                let hosting = |nodes: &[String]| {
+                    protected_homes
+                        .iter()
+                        .filter(|(_, node_id)| nodes.contains(node_id))
+                        .map(|(network_id, _)| network_id.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                };
+                match crate::node_sharing::prefer_off_protected(
+                    &target_node_capacities,
+                    &avoid,
+                    has_room,
+                ) {
+                    crate::node_sharing::Preference::Unchanged => {}
+                    crate::node_sharing::Preference::Avoided {
+                        candidates,
+                        avoided,
+                    } => {
+                        nm_log!(
+                            "[placement] Network {} ({} MB payload, about {} MB to load) is placed off {:?}, the node(s) of {}'s primary; {:?} have room for it ({})",
+                            net_id,
+                            config_source.len() / (1024 * 1024),
+                            share / (1024 * 1024),
+                            avoided,
+                            hosting(&avoided),
+                            candidates
+                                .iter()
+                                .map(|(node_id, _)| node_id.as_str())
+                                .collect::<Vec<_>>(),
+                            crate::node_sharing::PROTECTED_ENV
+                        );
+                        target_node_capacities = candidates;
+                    }
+                    crate::node_sharing::Preference::Shared { protected, others } => {
+                        nm_err!(
+                            "[placement] Network {} ({} MB payload, about {} MB to load) may share {:?} with {}'s primary: {} ({})",
+                            net_id,
+                            config_source.len() / (1024 * 1024),
+                            share / (1024 * 1024),
+                            protected,
+                            hosting(&protected),
+                            if others.is_empty() {
+                                "no other node can take it".to_owned()
+                            } else {
+                                format!("{others:?} have no room for it")
+                            },
+                            crate::node_sharing::PROTECTED_ENV
+                        );
+                    }
+                }
+            }
             target_node_capacities = limit_target_nodes_for_deployment(
                 net_id,
                 &target_node_capacities,
@@ -20706,6 +21091,22 @@ impl DistributedNode {
                         .map(String::as_str)
                         .collect(),
                 );
+            }
+            // N5: where this pass put a protected network's primary, and
+            // what the large loads it sent will take on their nodes.
+            if sharing.is_protected(net_id)
+                && let Some(primary) = primary_node_for_distribution(&net_status.distribution)
+            {
+                protected_homes.insert(net_id.clone(), primary);
+            }
+            if let Some(need) = large_load {
+                for node_id in net_status.distribution.keys() {
+                    if !previous_nodes.contains(node_id)
+                        && !existing_affinity_nodes.contains(node_id)
+                    {
+                        *promised_memory.entry(node_id.clone()).or_default() += need / large_shares;
+                    }
+                }
             }
             let new_nodes: HashSet<String> = net_status.distribution.keys().cloned().collect();
             // A legacy LoadNetwork command is deliberately at-least-once and
@@ -22884,7 +23285,16 @@ impl DistributedNeuromorphic for DistributedNode {
                 .first()
                 .map(|certificate| certificate_sha256_der(certificate.as_ref()))
         });
+        let lock_requested = std::time::Instant::now();
         let mut state = self.state.write().await;
+        // A heartbeat that waited a second or more for the lock: no
+        // heartbeat could be taken meanwhile (journaled for the eviction
+        // stall discount; shorter waits are not).
+        self.state.stalls().record(
+            lock_requested,
+            std::time::Instant::now(),
+            crate::node_liveness::StallCause::LockWait,
+        );
         let req = request.into_inner();
         if live_causal_transport_enabled() {
             validate_causal_peer_metadata(
@@ -23002,26 +23412,31 @@ impl DistributedNeuromorphic for DistributedNode {
 
             // G: a node is evicted after NM_ORCHESTRATOR_PEER_EVICT_SECS
             // without a heartbeat, unless it is still taking the frames of a
-            // load payload (a multi-GB fetch can starve its heartbeats).
+            // load payload (a multi-GB fetch can starve its heartbeats), or
+            // the silence is one a known stall explains, up to a hard bound
+            // (crate::node_liveness).
             let evict_after = peer_evict_after();
             let fetching = self.load_payload_gate.progressing_nodes(evict_after);
-            let stale_nodes: Vec<String> = state
-                .last_heartbeat
-                .iter()
-                .filter_map(|(node_id, last)| {
-                    (now.duration_since(*last) > evict_after && !fetching.contains(node_id))
-                        .then_some(node_id.clone())
-                })
-                .collect();
+            if let Some(episode) = state.eviction_discounts.remove(&req.node_id) {
+                nm_log!(
+                    "[info] Node {} heard again after {:.1} s without a heartbeat; {:.1} s of it was excused ({}), so it was not evicted",
+                    req.node_id,
+                    now.saturating_duration_since(episode.since).as_secs_f64(),
+                    episode.discount.as_secs_f64(),
+                    episode.reason
+                );
+            }
+            let stale_nodes = judge_silent_nodes(
+                &mut state,
+                self.state.stalls(),
+                crate::node_liveness::EvictionDiscount::from_env(),
+                evict_after,
+                &fetching,
+                now,
+            );
             if !stale_nodes.is_empty() {
                 needs_rebalance = true;
                 for node_id in stale_nodes {
-                    nm_err!(
-                        "[warn] Node {} evicted: no heartbeat for over {:?} ({})",
-                        node_id,
-                        evict_after,
-                        PEER_EVICT_ENV
-                    );
                     state.recently_evicted.insert(node_id.clone(), now);
                     state.last_heartbeat.remove(&node_id);
                     state.nodes.remove(&node_id);
@@ -27528,6 +27943,428 @@ mod tests {
         assert_ne!(first, second, "spread across the two nodes");
     }
 
+    /// A single-target checkpoint with `hidden` neurons in each of its two
+    /// hidden layers.
+    fn single_target_snapshot(hidden: usize) -> String {
+        let mut cfg = NetworkConfig {
+            num_sensory_neurons: 3,
+            num_hidden_layers: 2,
+            num_hidden_per_layer_initial: hidden,
+            num_output_neurons: 2,
+            ..NetworkConfig::default()
+        };
+        cfg.deployment.modes = vec![crate::deployment::ExecutionMode::Individual];
+        Runner::new(
+            LIFParams::default(),
+            STDPParams::default(),
+            cfg,
+            NeuronModel::Aarnn,
+            Learning::Aarnn,
+        )
+        .export_network_json()
+        .expect("single-target snapshot")
+    }
+
+    /// N5 in the tests: `brain` is protected, and a network is large from
+    /// as many neurons as `large` has.
+    fn sharing_policy(large: &str) -> crate::node_sharing::NodeSharing {
+        crate::node_sharing::NodeSharing {
+            protected: BTreeSet::from(["brain".to_owned()]),
+            large_bytes: 0,
+            large_neurons: HeldNetworkPayload::prepare(large.to_owned()).configured_total_neurons(),
+        }
+    }
+
+    /// A worker with this capacity score and, optionally, the memory limit
+    /// and headroom it reports.
+    fn sharing_worker(node_id: &str, capacity: f32, memory: Option<(u64, u64)>) -> NodeStatus {
+        let (memory_limit_bytes, memory_headroom_bytes) = memory.unwrap_or((0, 0));
+        NodeStatus {
+            node_id: node_id.to_owned(),
+            address: format!("{node_id}:50051"),
+            resources: Some(Resources {
+                capacity_score: capacity,
+                memory_limit_bytes,
+                memory_headroom_bytes,
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+    }
+
+    async fn sharing_orchestrator(workers: Vec<NodeStatus>, large: &str) -> DistributedNode {
+        let node = DistributedNode::new("orch".to_owned(), true);
+        {
+            let mut state = node.state.write().await;
+            state.node_sharing = sharing_policy(large);
+            for worker in workers {
+                state
+                    .last_heartbeat
+                    .insert(worker.node_id.clone(), std::time::Instant::now());
+                state.nodes.insert(worker.node_id.clone(), worker);
+            }
+        }
+        node
+    }
+
+    /// Registers `payload` as network `network_id`, held as it is.
+    async fn register_held(node: &DistributedNode, network_id: &str, payload: &str) {
+        let held = HeldNetworkPayload::prepare(payload.to_owned());
+        let layers = held
+            .snapshot_metadata()
+            .map(|metadata| configured_execution_layer_count(&metadata.net))
+            .expect("a checkpoint");
+        let mut state = node.state.write().await;
+        state.network_registry.insert(
+            network_id.to_owned(),
+            NetworkStatus {
+                network_id: network_id.to_owned(),
+                num_layers: layers,
+                config_json: held.status_config_json().to_owned(),
+                playing: true,
+                ..Default::default()
+            },
+        );
+        state
+            .network_snapshots
+            .insert(network_id.to_owned(), payload.to_owned());
+    }
+
+    /// Where each network is placed.
+    async fn placed_on(node: &DistributedNode, network_id: &str) -> Vec<String> {
+        let state = node.state.read().await;
+        let mut nodes = state
+            .network_registry
+            .get(network_id)
+            .map(|status| status.distribution.keys().cloned().collect::<Vec<_>>())
+            .unwrap_or_default();
+        nodes.sort();
+        nodes
+    }
+
+    /// The workers take their commands and run what they were given: each
+    /// placed network is reported running, its load applied.
+    async fn workers_run_their_placements(node: &DistributedNode) {
+        let mut state = node.state.write().await;
+        state.pending_commands.clear();
+        let placed = state
+            .network_registry
+            .iter()
+            .flat_map(|(network_id, status)| {
+                status
+                    .distribution
+                    .keys()
+                    .map(move |node_id| (network_id.clone(), node_id.clone()))
+            })
+            .collect::<Vec<_>>();
+        for (network_id, node_id) in placed {
+            let load_fingerprint = state
+                .network_expected_load_fingerprints
+                .get(&network_id)
+                .and_then(|nodes| nodes.get(&node_id))
+                .copied()
+                .unwrap_or(0);
+            if let Some(worker) = state.nodes.get_mut(&node_id)
+                && !worker.active_networks.contains(&network_id)
+            {
+                worker.active_networks.push(network_id.clone());
+            }
+            state
+                .network_runtime_metrics
+                .entry(network_id)
+                .or_default()
+                .insert(
+                    node_id,
+                    NetworkResources {
+                        load_fingerprint,
+                        ..Default::default()
+                    },
+                );
+        }
+    }
+
+    /// Load and unload commands queued, as (network, node, kind).
+    async fn queued_moves(node: &DistributedNode) -> Vec<(String, String, &'static str)> {
+        let state = node.state.read().await;
+        let mut moves = state
+            .pending_commands
+            .iter()
+            .flat_map(|(node_id, queue)| {
+                queue.iter().filter_map(move |command| {
+                    let kind = if command.r#type
+                        == proto::network_command::CommandType::LoadNetwork as i32
+                    {
+                        "load"
+                    } else if command.r#type
+                        == proto::network_command::CommandType::UnloadNetwork as i32
+                    {
+                        "unload"
+                    } else {
+                        return None;
+                    };
+                    Some((command.network_id.clone(), node_id.clone(), kind))
+                })
+            })
+            .collect::<Vec<_>>();
+        moves.sort();
+        moves
+    }
+
+    /// PR-5, N5: a large network is placed off the node of the shared
+    /// brain's primary while another node has room, even when that node
+    /// scores far better; a small one is placed as before.
+    #[tokio::test]
+    async fn a_large_network_is_placed_off_the_shared_brains_node() {
+        let brain = single_target_snapshot(6);
+        let fly = single_target_snapshot(40);
+        let node = sharing_orchestrator(
+            vec![
+                sharing_worker("node-a", 8.0, None),
+                sharing_worker("node-b", 1.0, Some((16 << 30, 12 << 30))),
+            ],
+            &fly,
+        )
+        .await;
+        // Registered in one pass, the fly's id sorting first: the brain is
+        // placed first all the same.
+        register_held(&node, "a-fly", &fly).await;
+        register_held(&node, "brain", &brain).await;
+        node.rebalance_networks().await;
+        assert_eq!(placed_on(&node, "brain").await, ["node-a"]);
+        assert_eq!(
+            placed_on(&node, "a-fly").await,
+            ["node-b"],
+            "node-a scores 8 against 1 even with the brain on it"
+        );
+
+        // Without N5 the fly goes to node-a: the score is what decides.
+        let node = sharing_orchestrator(
+            vec![
+                sharing_worker("node-a", 8.0, None),
+                sharing_worker("node-b", 1.0, Some((16 << 30, 12 << 30))),
+            ],
+            &fly,
+        )
+        .await;
+        node.state.write().await.node_sharing.protected.clear();
+        register_held(&node, "a-fly", &fly).await;
+        register_held(&node, "brain", &brain).await;
+        node.rebalance_networks().await;
+        assert_eq!(placed_on(&node, "a-fly").await, ["node-a"]);
+
+        // A small network is not large: placed by score, beside the brain.
+        let node = sharing_orchestrator(
+            vec![
+                sharing_worker("node-a", 8.0, None),
+                sharing_worker("node-b", 1.0, None),
+            ],
+            &fly,
+        )
+        .await;
+        register_held(&node, "brain", &brain).await;
+        register_held(&node, "small", &single_target_snapshot(5)).await;
+        node.rebalance_networks().await;
+        assert_eq!(placed_on(&node, "small").await, ["node-a"]);
+    }
+
+    /// N5 is a preference: with one node, or no other node with room, the
+    /// large network shares the brain's node.
+    #[tokio::test]
+    async fn a_large_network_shares_the_brains_node_when_no_other_fits() {
+        let brain = single_target_snapshot(6);
+        let fly = single_target_snapshot(40);
+        // One node.
+        let node = sharing_orchestrator(vec![sharing_worker("node-a", 8.0, None)], &fly).await;
+        register_held(&node, "brain", &brain).await;
+        register_held(&node, "fly", &fly).await;
+        node.rebalance_networks().await;
+        assert_eq!(placed_on(&node, "fly").await, ["node-a"]);
+
+        // Another node, short of memory (512 MB headroom of 16 GB).
+        let node = sharing_orchestrator(
+            vec![
+                sharing_worker("node-a", 8.0, None),
+                sharing_worker("node-b", 1.0, Some((16 << 30, 512 << 20))),
+            ],
+            &fly,
+        )
+        .await;
+        register_held(&node, "brain", &brain).await;
+        register_held(&node, "fly", &fly).await;
+        node.rebalance_networks().await;
+        assert_eq!(placed_on(&node, "fly").await, ["node-a"]);
+    }
+
+    /// The shared brain is never moved for N5, a large network already
+    /// running beside it is not moved either (a move would pause or reload
+    /// it), and further passes change nothing: no oscillation.
+    #[tokio::test]
+    async fn node_sharing_moves_nothing_and_does_not_oscillate() {
+        let brain = single_target_snapshot(6);
+        let fly = single_target_snapshot(40);
+        // One node: brain and fly share it.
+        let node = sharing_orchestrator(vec![sharing_worker("node-a", 1.0, None)], &fly).await;
+        register_held(&node, "brain", &brain).await;
+        register_held(&node, "fly", &fly).await;
+        node.rebalance_networks().await;
+        workers_run_their_placements(&node).await;
+        // A better node joins, with room: nothing moves.
+        {
+            let mut state = node.state.write().await;
+            state.nodes.insert(
+                "node-b".to_owned(),
+                sharing_worker("node-b", 8.0, Some((16 << 30, 12 << 30))),
+            );
+            state
+                .last_heartbeat
+                .insert("node-b".to_owned(), std::time::Instant::now());
+        }
+        for pass in 0..4 {
+            node.rebalance_networks().await;
+            let moves = queued_moves(&node).await;
+            assert!(moves.is_empty(), "pass {pass}: {moves:?}");
+            assert_eq!(placed_on(&node, "brain").await, ["node-a"], "pass {pass}");
+            assert_eq!(placed_on(&node, "fly").await, ["node-a"], "pass {pass}");
+        }
+
+        // Two nodes from the start: the fly goes to node-b, and stays there
+        // while node-b's room and the scores swing pass by pass.
+        let node = sharing_orchestrator(
+            vec![
+                sharing_worker("node-a", 8.0, None),
+                sharing_worker("node-b", 1.0, Some((16 << 30, 12 << 30))),
+            ],
+            &fly,
+        )
+        .await;
+        register_held(&node, "brain", &brain).await;
+        register_held(&node, "fly", &fly).await;
+        node.rebalance_networks().await;
+        assert_eq!(placed_on(&node, "fly").await, ["node-b"]);
+        workers_run_their_placements(&node).await;
+        for pass in 0..6 {
+            {
+                let mut state = node.state.write().await;
+                let (capacity, headroom) = if pass % 2 == 0 {
+                    (0.5, 256 << 20)
+                } else {
+                    (20.0, 12 << 30)
+                };
+                let worker = state.nodes.get_mut("node-b").expect("node-b");
+                let resources = worker.resources.as_mut().expect("resources");
+                resources.capacity_score = capacity;
+                resources.memory_headroom_bytes = headroom;
+            }
+            node.rebalance_networks().await;
+            let moves = queued_moves(&node).await;
+            assert!(moves.is_empty(), "pass {pass}: {moves:?}");
+            assert_eq!(placed_on(&node, "brain").await, ["node-a"], "pass {pass}");
+            assert_eq!(placed_on(&node, "fly").await, ["node-b"], "pass {pass}");
+        }
+    }
+
+    /// The owner of a large network is lost: it is placed again off the
+    /// brain's node if another node has room, else beside the brain.
+    #[tokio::test]
+    async fn a_large_network_whose_owner_is_lost_is_placed_off_the_brains_node() {
+        let brain = single_target_snapshot(6);
+        let fly = single_target_snapshot(40);
+        for spare in [true, false] {
+            let mut workers = vec![
+                sharing_worker("node-a", 8.0, None),
+                sharing_worker("node-b", 1.0, Some((16 << 30, 12 << 30))),
+            ];
+            if spare {
+                workers.push(sharing_worker("node-c", 0.5, Some((16 << 30, 12 << 30))));
+                // node-c scores worst: the fly avoids node-c until node-b
+                // is lost.
+                workers[1].resources.as_mut().unwrap().capacity_score = 2.0;
+            }
+            let node = sharing_orchestrator(workers, &fly).await;
+            register_held(&node, "brain", &brain).await;
+            register_held(&node, "fly", &fly).await;
+            node.rebalance_networks().await;
+            assert_eq!(placed_on(&node, "fly").await, ["node-b"], "spare {spare}");
+            workers_run_their_placements(&node).await;
+            {
+                // node-b is evicted (as the heartbeat handler does).
+                let mut state = node.state.write().await;
+                state.nodes.remove("node-b");
+                state.last_heartbeat.remove("node-b");
+                for status in state.network_registry.values_mut() {
+                    status.distribution.remove("node-b");
+                }
+                for metrics in state.network_runtime_metrics.values_mut() {
+                    metrics.remove("node-b");
+                }
+            }
+            node.rebalance_networks().await;
+            let expected = if spare { "node-c" } else { "node-a" };
+            assert_eq!(placed_on(&node, "fly").await, [expected], "spare {spare}");
+            assert_eq!(placed_on(&node, "brain").await, ["node-a"], "spare {spare}");
+        }
+    }
+
+    /// Startup: the brain and the fly register one after the other, each
+    /// placed at once; and a fly placed before the brain registers knows the
+    /// brain's node from its layer pins (or its recorded placement).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn startup_places_a_large_network_off_the_brains_node() {
+        let brain = single_target_snapshot(6);
+        let fly = single_target_snapshot(40);
+        let node = orchestrator_starting(&["brain", "fly"]).await;
+        {
+            let mut state = node.state.write().await;
+            state.node_sharing = sharing_policy(&fly);
+            state
+                .nodes
+                .insert("node-a".to_owned(), sharing_worker("node-a", 8.0, None));
+            state.nodes.insert(
+                "node-b".to_owned(),
+                sharing_worker("node-b", 1.0, Some((16 << 30, 12 << 30))),
+            );
+            for worker in ["node-a", "node-b"] {
+                state
+                    .last_heartbeat
+                    .insert(worker.to_owned(), std::time::Instant::now());
+            }
+        }
+        for (network_id, checkpoint) in [("brain", &brain), ("fly", &fly)] {
+            assert_eq!(
+                node.run_startup_network(
+                    network_id.to_owned(),
+                    STARTUP_REGISTRATION,
+                    None,
+                    prepares(network_id, checkpoint),
+                )
+                .await,
+                StartupOutcome::Registered
+            );
+        }
+        let state = node.state.read().await;
+        assert_eq!(startup_loads(&state, "brain"), ["node-a"]);
+        assert_eq!(startup_loads(&state, "fly"), ["node-b"]);
+        drop(state);
+
+        // The fly registers first; the brain, still pending, is pinned to
+        // node-a.
+        let node = sharing_orchestrator(
+            vec![
+                sharing_worker("node-a", 8.0, None),
+                sharing_worker("node-b", 1.0, Some((16 << 30, 12 << 30))),
+            ],
+            &fly,
+        )
+        .await;
+        node.state.write().await.layer_pins.networks.insert(
+            "brain".to_owned(),
+            BTreeMap::from([(0, "node-a".to_owned())]),
+        );
+        register_held(&node, "fly", &fly).await;
+        node.rebalance_networks().await;
+        assert_eq!(placed_on(&node, "fly").await, ["node-b"]);
+    }
+
     /// Review of #154, item 7: the nodes placement waits for are recomputed
     /// once more is known (a network registered with its layers, forced
     /// restores installed), within the window the startup opened.
@@ -28976,6 +29813,176 @@ mod tests {
                 .is_empty()
         );
         assert!(node.load_payload_gate.fetch_progress().is_empty());
+    }
+
+    /// An orchestrator with the given workers, each last heard `seen` and
+    /// reporting `loads_running` loads in that heartbeat.
+    async fn orchestrator_with_silent_workers(
+        workers: &[(&str, std::time::Instant, u32)],
+    ) -> DistributedNode {
+        let node = DistributedNode::new("orch".to_string(), true);
+        {
+            let mut state = node.state.write().await;
+            for (worker, seen, loads_running) in workers {
+                state.nodes.insert(
+                    (*worker).to_owned(),
+                    NodeStatus {
+                        node_id: (*worker).to_owned(),
+                        address: "127.0.0.1:65534".to_owned(),
+                        resources: Some(Resources {
+                            loads_running: *loads_running,
+                            load_bytes_running: u64::from(*loads_running) * (2 << 30),
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    },
+                );
+                state.last_heartbeat.insert((*worker).to_owned(), *seen);
+            }
+        }
+        node
+    }
+
+    async fn heartbeat_from(node: &DistributedNode, worker: &str) {
+        use proto::distributed_neuromorphic_server::DistributedNeuromorphic;
+        node.heartbeat(Request::new(HeartbeatRequest {
+            node_id: worker.to_owned(),
+            resources: Some(Resources::default()),
+            ..Default::default()
+        }))
+        .await
+        .expect("heartbeat");
+    }
+
+    async fn connected_workers(node: &DistributedNode) -> Vec<String> {
+        let state = node.state.read().await;
+        let mut kept = state.nodes.keys().cloned().collect::<Vec<_>>();
+        kept.sort();
+        kept
+    }
+
+    /// PR-5 (a): silence over the orchestrator's own stalls (a long
+    /// cluster-lock hold, a stalled runtime) is not held against a worker,
+    /// but only as much of it as the stalls cover, and never past the hard
+    /// bound.
+    #[tokio::test]
+    async fn silence_over_an_orchestrator_stall_does_not_evict_a_worker() {
+        use crate::node_liveness::{EvictionDiscount, StallCause};
+
+        let now = std::time::Instant::now();
+        let ago = |secs: u64| now.checked_sub(Duration::from_secs(secs)).unwrap();
+        let window = peer_evict_after().as_secs();
+        let discount = EvictionDiscount::from_env();
+        if discount.max.is_zero() {
+            return;
+        }
+        let max = discount.max.as_secs();
+
+        // A 60 s lock hold that ended 10 s ago (`max` is at least 60 s with
+        // the defaults; the arithmetic below keeps within it).
+        let hold = 60.min(max);
+        let node = orchestrator_with_silent_workers(&[
+            ("qc00", now, 0),
+            // Silent since within the hold: the hold covers all of the
+            // silence past the window.
+            ("qc01", ago(window + hold - 20), 0),
+            // Silent since before the hold, for longer than it covers.
+            ("qc02", ago(window + hold + 30), 0),
+        ])
+        .await;
+        node.state.stalls().record(
+            ago(window + hold - 10),
+            ago(window - 10),
+            StallCause::LockHold,
+        );
+        heartbeat_from(&node, "qc00").await;
+        assert_eq!(
+            connected_workers(&node).await,
+            ["qc00", "qc01"],
+            "the hold excuses qc01's silence, not qc02's"
+        );
+        let state = node.state.read().await;
+        assert!(state.recently_evicted.contains_key("qc02"));
+        let episode = state
+            .eviction_discounts
+            .get("qc01")
+            .expect("qc01 is kept by the discount");
+        assert!(
+            episode.discount >= Duration::from_secs(hold - 20),
+            "{episode:?}"
+        );
+        assert!(episode.reason.contains("cluster-lock hold"), "{episode:?}");
+        drop(state);
+        // Heard again: the episode ends.
+        heartbeat_from(&node, "qc01").await;
+        assert!(
+            !node
+                .state
+                .read()
+                .await
+                .eviction_discounts
+                .contains_key("qc01")
+        );
+
+        // The hard bound: a stall covering all of the silence, and loads
+        // running, keep no worker silent past the window plus the cap.
+        let bound = discount.hard_bound(peer_evict_after()).as_secs();
+        let node = orchestrator_with_silent_workers(&[
+            ("qc00", now, 0),
+            ("qc01", ago(bound - 5), 1),
+            ("qc03", ago(bound + 5), 1),
+        ])
+        .await;
+        node.state
+            .stalls()
+            .record(ago(bound + 600), now, StallCause::Scheduler);
+        heartbeat_from(&node, "qc00").await;
+        assert_eq!(
+            connected_workers(&node).await,
+            ["qc00", "qc01"],
+            "qc03 is past the bound whatever the stalls"
+        );
+        assert!(
+            node.state
+                .read()
+                .await
+                .recently_evicted
+                .contains_key("qc03")
+        );
+    }
+
+    /// PR-5 (b): a worker whose last heartbeat reported loads running may
+    /// stay quiet for the load grace past the window, and no longer.
+    #[tokio::test]
+    async fn a_worker_busy_loading_is_kept_for_the_load_grace_only() {
+        use crate::node_liveness::EvictionDiscount;
+
+        let now = std::time::Instant::now();
+        let ago = |secs: u64| now.checked_sub(Duration::from_secs(secs)).unwrap();
+        let window = peer_evict_after().as_secs();
+        let discount = EvictionDiscount::from_env();
+        let grace = discount.load_grace.min(discount.max).as_secs();
+        let node = orchestrator_with_silent_workers(&[
+            ("qc00", now, 0),
+            // Loading, silent within the grace.
+            ("qc01", ago(window + grace / 2), 2),
+            // Not loading, as silent: evicted.
+            ("qc02", ago(window + grace / 2), 0),
+            // Loading, silent past the grace: evicted (a dead loader).
+            ("qc03", ago(window + grace + 1), 1),
+        ])
+        .await;
+        heartbeat_from(&node, "qc00").await;
+        if grace == 0 {
+            assert_eq!(connected_workers(&node).await, ["qc00"]);
+            return;
+        }
+        assert_eq!(connected_workers(&node).await, ["qc00", "qc01"]);
+        let state = node.state.read().await;
+        let episode = state.eviction_discounts.get("qc01").expect("kept");
+        assert!(episode.reason.contains("2 load(s) running"), "{episode:?}");
+        assert!(state.recently_evicted.contains_key("qc02"));
+        assert!(state.recently_evicted.contains_key("qc03"));
     }
 
     #[test]

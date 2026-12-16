@@ -59,9 +59,18 @@ const HEADROOM_SHARE_PERCENT: u64 = 80;
 /// headroom above that band. `None` when the headroom is unknown.
 fn usable_headroom_now() -> Option<u64> {
     let sample = crate::monitor::resource_sample();
-    let headroom = sample.headroom_bytes?;
-    let warn_band = crate::monitor::memory_warn_band_bytes(sample.limit_bytes);
-    Some(headroom.saturating_sub(warn_band) / 100 * HEADROOM_SHARE_PERCENT)
+    Some(usable_share_of_headroom(
+        sample.headroom_bytes?,
+        sample.limit_bytes,
+    ))
+}
+
+/// What loads may take of a node's memory `headroom` under `limit`: 80 % of
+/// the headroom above the memory pacer's Warn band. The orchestrator judges
+/// a node's room for a large network by the same rule from its heartbeat.
+pub fn usable_share_of_headroom(headroom: u64, limit: Option<u64>) -> u64 {
+    let warn_band = crate::monitor::memory_warn_band_bytes(limit);
+    headroom.saturating_sub(warn_band) / 100 * HEADROOM_SHARE_PERCENT
 }
 
 /// `NM_NODE_LOAD_BUDGET_MB`, else [`usable_headroom_now`], sampled while no
@@ -309,6 +318,17 @@ impl LoadBudget {
         let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         (state.in_use, state.running, state.waiting.len())
     }
+}
+
+/// Loads in progress on this node, for its heartbeat: the large loads its
+/// budget admitted (fetch, decode and import) or the imports of any size,
+/// whichever are more, and the estimated peak bytes the admitted loads hold.
+/// A heartbeat that reports loads running lets the orchestrator excuse a
+/// short silence after it (`crate::node_liveness`).
+pub fn loads_running() -> (u32, u64) {
+    let (bytes, admitted, _) = LoadBudget::node().usage();
+    let running = admitted.max(active_imports());
+    (u32::try_from(running).unwrap_or(u32::MAX), bytes)
 }
 
 static ACTIVE_IMPORTS: AtomicUsize = AtomicUsize::new(0);
