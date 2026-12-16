@@ -2085,6 +2085,31 @@ thread_local! {
     static GA_OPENCL_MANAGER: RefCell<Option<Arc<OpenCLManager>>> = RefCell::new(None);
 }
 
+/// Where GA evaluations run.
+#[cfg(feature = "opencl")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GaDevice {
+    Cpu,
+    /// GA's own per-thread contexts (hosts nm-gpu does not arbitrate).
+    OwnContexts,
+}
+
+/// Where nm-gpu arbitrates the GPU (or cannot, but an NVIDIA GPU is
+/// present), GA stays on the CPU. Its own contexts would sit behind
+/// nm-gpu's back, and the leased global manager is the main networks':
+/// GA launches would share its queue and kernel mutexes and stall them
+/// (networks never block one another), and an evaluation of up to minutes
+/// would keep launching on a manager given back to Gail. GA is batch work
+/// whose CPU results are the same bits.
+#[cfg(feature = "opencl")]
+fn ga_device(opencl_disabled: bool, arbitrated: bool) -> GaDevice {
+    if opencl_disabled || arbitrated {
+        GaDevice::Cpu
+    } else {
+        GaDevice::OwnContexts
+    }
+}
+
 #[cfg(feature = "opencl")]
 fn ga_thread_opencl_manager() -> Option<Arc<OpenCLManager>> {
     let opencl_disabled = std::env::var("NM_DISABLE_OPENCL")
@@ -2096,15 +2121,8 @@ fn ga_thread_opencl_manager() -> Option<Arc<OpenCLManager>> {
             )
         })
         .unwrap_or(false);
-    if opencl_disabled {
+    if ga_device(opencl_disabled, crate::gpu_lease::arbitrated()) == GaDevice::Cpu {
         return None;
-    }
-
-    // Where nm-gpu arbitrates the GPU (an NVIDIA GPU is present), GA
-    // evaluations share the leased, releasable global manager instead of
-    // opening their own contexts behind nm-gpu's back.
-    if crate::gpu_lease::arbitrated() {
-        return crate::cl_compute::get_global_cl_manager();
     }
 
     GA_OPENCL_MANAGER.with(|cell| {
@@ -5968,6 +5986,14 @@ fn mutate(cfg: &mut NetworkConfig, rate: f64, rng: &mut StdRng) {
 mod tests {
     use super::*;
     use rand::SeedableRng;
+
+    #[cfg(feature = "opencl")]
+    #[test]
+    fn ga_stays_off_an_arbitrated_gpu() {
+        assert_eq!(ga_device(false, true), GaDevice::Cpu);
+        assert_eq!(ga_device(true, false), GaDevice::Cpu);
+        assert_eq!(ga_device(false, false), GaDevice::OwnContexts);
+    }
 
     #[test]
     fn test_ga_restart_seeding() {

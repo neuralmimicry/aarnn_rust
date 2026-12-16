@@ -22,8 +22,12 @@
 use crate::aarnn::dynamics::{
     NmdaGate, NmdaGateDeviceArgs, SynapticDriveParams, apply_synaptic_filter,
 };
+use crate::aarnn::maintenance::{
+    PlasticityTerms, apply_matrix_plasticity, homeostasis_decay_reference,
+    homeostasis_spikes_reference,
+};
 use crate::aarnn::plasticity::{
-    ShortTermPlasticityParams, ShortTermPlasticityState, apply_weight_delta, release_draw,
+    PlasticityRule, ShortTermPlasticityParams, ShortTermPlasticityState, release_draw,
     release_probability, stp_step,
 };
 use crate::config::{IzhikevichParams, LIFParams};
@@ -216,11 +220,17 @@ pub fn global_cl_generation() -> u64 {
 /// generation.
 pub(crate) fn replace_global_cl_manager(manager: Option<Arc<OpenCLManager>>) {
     let global = global_manager();
-    *global
-        .current
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner()) = manager;
+    let previous = std::mem::replace(
+        &mut *global
+            .current
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()),
+        manager,
+    );
     global.generation.fetch_add(1, Ordering::AcqRel);
+    // Dropped outside the lock: the last reference tears down the device
+    // context, which can take a while and must not block readers.
+    drop(previous);
 }
 
 fn global_manager() -> &'static GlobalManager {
@@ -257,37 +267,57 @@ fn initial_global_manager() -> Option<Arc<OpenCLManager>> {
     match crate::gpu_lease::initial() {
         crate::gpu_lease::Initial::Unarbitrated => {
             build_global_manager(requested_device_index().unwrap_or(0))
+                .filter(|manager| worth_keeping(manager, false))
         }
-        crate::gpu_lease::Initial::Leased {
-            index,
-            uuid,
-            since_unix_ms,
-        } => {
-            let manager = build_global_manager(requested_device_index().unwrap_or(index as usize));
-            match manager.as_ref().filter(|manager| is_gpu_manager(manager)) {
-                Some(on_gpu) => crate::gpu_lease::start(
-                    Some((index, uuid, since_unix_ms, on_gpu)),
-                    build_leased,
-                ),
+        crate::gpu_lease::Initial::Leased(lease) => {
+            let index = requested_device_index().unwrap_or(lease.index as usize);
+            match build_global_manager(index).filter(|manager| worth_keeping(manager, true)) {
+                Some(on_gpu) => crate::gpu_lease::start(Some((lease, on_gpu)), build_leased),
                 // The GPU failed: the lease is for nothing, and trying again
                 // later would fail the same way.
-                None => crate::gpu_lease::give_back_now(),
+                None => {
+                    crate::gpu_lease::give_back_now("no usable manager on the leased GPU");
+                    None
+                }
             }
-            manager
         }
-        crate::gpu_lease::Initial::NotSpare => {
-            crate::gpu_lease::start(None, build_leased);
-            None
-        }
+        crate::gpu_lease::Initial::NotSpare => crate::gpu_lease::start(None, build_leased),
         crate::gpu_lease::Initial::CpuOnly => None,
     }
 }
 
+/// Whether a manager is worth its device context. On a leased GPU only a
+/// GPU manager that serves the whole [`CORE_PIPELINE`] is: the per-call
+/// kernels alone do not justify holding VRAM Gail could use. Elsewhere a
+/// manager that certifies nothing but the exp port (which only the core
+/// pipeline's filter calls) is dropped as well.
+fn worth_keeping(manager: &OpenCLManager, leased: bool) -> bool {
+    let keep = worth_keeping_kernels(manager.certified_kernels(), is_gpu_manager(manager), leased);
+    if !keep {
+        nm_log!(
+            "[compute.backend] transition=CPU_reference reason=device_not_worth_its_context leased={} certified={:?} action=release_context",
+            u8::from(leased),
+            manager.certified_kernels()
+        );
+    }
+    keep
+}
+
+fn worth_keeping_kernels(certified: KernelSet, on_gpu: bool, leased: bool) -> bool {
+    if leased {
+        on_gpu && certified.contains_all(&CORE_PIPELINE)
+    } else {
+        let mut beyond_exp = certified;
+        beyond_exp.remove(GpuKernel::Exp);
+        !beyond_exp.is_empty()
+    }
+}
+
 /// A manager on the leased GPU `device`, or `None` (also when only a CPU
-/// device would pass).
+/// device would pass, or the device does not serve the core pipeline).
 fn build_leased(device: u32) -> Option<Arc<OpenCLManager>> {
     build_global_manager(requested_device_index().unwrap_or(device as usize))
-        .filter(|manager| is_gpu_manager(manager))
+        .filter(|manager| worth_keeping(manager, true))
 }
 
 fn build_global_manager(index: usize) -> Option<Arc<OpenCLManager>> {
@@ -692,7 +722,9 @@ impl GpuKernel {
 
     /// Kernels that never serve the simulation, whatever the gate finds:
     /// their CPU reference rounds or sums in an order the kernel cannot
-    /// reproduce, so they stay on the CPU.
+    /// reproduce, so they stay on the CPU. ([`GateReport::certified`]
+    /// never certifies them; the tests use this list.)
+    #[cfg(test)]
     pub fn cpu_only(self) -> bool {
         matches!(self, GpuKernel::Neuromodulation | GpuKernel::MorphoEnergy)
     }
@@ -709,6 +741,10 @@ pub struct KernelSet(u32);
 impl KernelSet {
     pub fn insert(&mut self, kernel: GpuKernel) {
         self.0 |= kernel.bit();
+    }
+
+    pub fn remove(&mut self, kernel: GpuKernel) {
+        self.0 &= !kernel.bit();
     }
 
     pub fn contains(self, kernel: GpuKernel) -> bool {
@@ -761,6 +797,17 @@ pub fn core_pipeline(manager: Option<Arc<OpenCLManager>>) -> Option<Arc<OpenCLMa
     manager.filter(|m| m.certifies(&CORE_PIPELINE))
 }
 
+/// Whether a cell may grow: saturated and out of its cooldown (the rule of
+/// the `growth_candidates` kernel; a NaN rate or time is never eligible).
+fn growth_candidate_reference(
+    firing_rate: f64,
+    since_growth: f64,
+    saturation: f64,
+    cooldown: f64,
+) -> i8 {
+    i8::from(firing_rate >= saturation && since_growth >= cooldown)
+}
+
 /// Device and CPU results agree: the same bits, or both NaN (payloads are
 /// not reproducible), or both zero (the sign of a zero is not reproducible
 /// even on the CPU: Rust's f64::max/min of +0 and -0 differ between
@@ -779,11 +826,44 @@ fn gate_array<const N: usize>(values: Vec<f64>) -> [f64; N] {
 /// What the gate found, kernel by kernel.
 #[derive(Default)]
 struct GateReport {
+    /// Kernels whose check ran to the end (passed or failed).
+    ran: KernelSet,
     failed: KernelSet,
     reasons: Vec<String>,
 }
 
 impl GateReport {
+    fn ran(&mut self, kernel: GpuKernel) {
+        self.ran.insert(kernel);
+    }
+
+    /// Deny by default: a kernel is certified only when its check ran and
+    /// passed. The match is exhaustive, so a new [`GpuKernel`] cannot be
+    /// certified before someone decides how the gate checks it.
+    fn certified(&self) -> KernelSet {
+        let mut certified = KernelSet::default();
+        for kernel in GpuKernel::ALL {
+            let checked = match kernel {
+                GpuKernel::Neuromodulation | GpuKernel::MorphoEnergy => false,
+                GpuKernel::Lif
+                | GpuKernel::Izhikevich
+                | GpuKernel::AarnnStep
+                | GpuKernel::SynAccumulate
+                | GpuKernel::SynFilter
+                | GpuKernel::StpUpdate
+                | GpuKernel::ReleaseDecision
+                | GpuKernel::Homeostasis
+                | GpuKernel::GrowthCandidates
+                | GpuKernel::Plasticity
+                | GpuKernel::Exp => self.ran.contains(kernel),
+            };
+            if checked && !self.failed.contains(kernel) {
+                certified.insert(kernel);
+            }
+        }
+        certified
+    }
+
     fn fail(&mut self, kernel: GpuKernel, why: impl Into<String>) {
         if !self.failed.contains(kernel) {
             self.reasons
@@ -1653,11 +1733,14 @@ kernel void plasticity_update(
         dw = eta * (post * pre - post * post * weights[idx]);
     }
     
-    // Mirrors plasticity::apply_weight_delta: an absent synapse stays absent,
-    // an existing one keeps its sign and at least the silent-synapse floor,
-    // and an imported efficacy above the bound is not truncated.
+    // Mirrors maintenance::apply_matrix_plasticity: an absent synapse stays
+    // absent and a non-finite weight or delta leaves the synapse unchanged
+    // (clamp would turn a NaN into a bound); then plasticity::
+    // apply_weight_delta: an existing synapse keeps its sign and at least
+    // the silent-synapse floor, and an imported efficacy above the bound is
+    // not truncated.
     double w = weights[idx];
-    if (w == 0.0) return;
+    if (w == 0.0 || !isfinite(w) || !isfinite(dw)) return;
     double lo = fmin(w_min, w_max);
     double hi = fmax(w_min, w_max);
     if (w_min >= 0.0) {
@@ -2386,11 +2469,14 @@ extern "C" __global__ void plasticity_update(
     if (rule == 0) dw = eta * (post * x_pre[i] - pre * x_post[j]);
     else if (rule == 1) dw = eta * post * pre;
     else if (rule == 2) dw = eta * (post * pre - post * post * weights[idx]);
-    // Mirrors plasticity::apply_weight_delta: an absent synapse stays absent,
-    // an existing one keeps its sign and at least the silent-synapse floor,
-    // and an imported efficacy above the bound is not truncated.
+    // Mirrors maintenance::apply_matrix_plasticity: an absent synapse stays
+    // absent and a non-finite weight or delta leaves the synapse unchanged
+    // (clamp would turn a NaN into a bound); then plasticity::
+    // apply_weight_delta: an existing synapse keeps its sign and at least
+    // the silent-synapse floor, and an imported efficacy above the bound is
+    // not truncated.
     double w = weights[idx];
-    if (w == 0.0) return;
+    if (w == 0.0 || !isfinite(w) || !isfinite(dw)) return;
     double lo = fmin(w_min, w_max);
     double hi = fmax(w_min, w_max);
     if (w_min >= 0.0) {
@@ -2909,13 +2995,11 @@ impl OpenCLManager {
         self.verify_reference_equivalence(&mut report)?;
         self.verify_accumulation_kernels(&mut report)?;
         self.verify_exp_port(&mut report)?;
-        let mut certified = KernelSet::default();
+        let mut certified = report.certified();
         let mut uncertified = KernelSet::default();
         for kernel in GpuKernel::ALL {
-            if kernel.cpu_only() || report.failed.contains(kernel) {
+            if !certified.contains(kernel) {
                 uncertified.insert(kernel);
-            } else {
-                certified.insert(kernel);
             }
         }
         // The filter kernels call the exp port.
@@ -3014,6 +3098,7 @@ impl OpenCLManager {
                 ),
             );
         }
+        report.ran(GpuKernel::Exp);
         Ok(())
     }
 
@@ -3244,6 +3329,7 @@ impl OpenCLManager {
                 break;
             }
         }
+        report.ran(GpuKernel::SynAccumulate);
         Ok(())
     }
 
@@ -3356,106 +3442,135 @@ impl OpenCLManager {
             }
         }
 
-        let izh_params = IzhikevichParams::from_preset("RS", 1.0);
-        let izh_v: [f64; N] =
-            gate_array(rng.vector(N, &[f64::NAN, -65.0, 30.0, -80.0], -90.0, 40.0));
-        let izh_u: [f64; N] =
-            gate_array(rng.vector(N, &[f64::INFINITY, -13.0, -12.0, -20.0], -30.0, 10.0));
-        let izh_current: [f64; N] =
-            gate_array(rng.vector(N, &[0.0, 1_000.0, 0.0, -2.0], -50.0, 200.0));
-        let mut izh_v_buf = unsafe {
-            Buffer::create(
-                &self.context,
-                CL_MEM_READ_WRITE,
-                N * size_of::<f64>(),
-                ptr::null_mut(),
-            )
-        }?;
-        let mut izh_u_buf = unsafe {
-            Buffer::create(
-                &self.context,
-                CL_MEM_READ_WRITE,
-                N * size_of::<f64>(),
-                ptr::null_mut(),
-            )
-        }?;
-        let mut izh_current_buf = unsafe {
-            Buffer::create(
-                &self.context,
-                CL_MEM_READ_ONLY,
-                N * size_of::<f64>(),
-                ptr::null_mut(),
-            )
-        }?;
-        let izh_spk_buf = unsafe {
-            Buffer::create(
-                &self.context,
-                CL_MEM_READ_WRITE,
-                N * size_of::<i8>(),
-                ptr::null_mut(),
-            )
-        }?;
-        unsafe {
-            self.queue
-                .enqueue_write_buffer(&mut izh_v_buf, CL_TRUE, 0, &izh_v, &[])?;
-            self.queue
-                .enqueue_write_buffer(&mut izh_u_buf, CL_TRUE, 0, &izh_u, &[])?;
-            self.queue
-                .enqueue_write_buffer(&mut izh_current_buf, CL_TRUE, 0, &izh_current, &[])?;
-            let kernel = self.kernel_izh_step.lock().unwrap();
-            ExecuteKernel::new(&kernel)
-                .set_arg(&izh_v_buf)
-                .set_arg(&izh_u_buf)
-                .set_arg(&izh_current_buf)
-                .set_arg(&izh_params.dt)
-                .set_arg(&izh_params.recovery_time_constant_a)
-                .set_arg(&izh_params.recovery_sensitivity_b)
-                .set_arg(&izh_params.membrane_reset_potential_c)
-                .set_arg(&izh_params.recovery_increment_d)
-                .set_arg(&izh_params.v_th)
-                .set_arg(&izh_spk_buf)
-                .set_global_work_size(N)
-                .enqueue_nd_range(&self.queue)?;
-        }
-        let mut actual_izh_v = [0.0; N];
-        let mut actual_izh_u = [0.0; N];
-        let mut actual_izh_spk = [0; N];
-        unsafe {
-            self.queue
-                .enqueue_read_buffer(&izh_v_buf, CL_TRUE, 0, &mut actual_izh_v, &[])?;
-            self.queue
-                .enqueue_read_buffer(&izh_u_buf, CL_TRUE, 0, &mut actual_izh_u, &[])?;
-            self.queue
-                .enqueue_read_buffer(&izh_spk_buf, CL_TRUE, 0, &mut actual_izh_spk, &[])?;
-        }
-        for i in 0..N {
-            let expected = izh_transition(
-                izh_v[i],
-                izh_u[i],
-                izh_current[i],
-                izh_params,
-                0.0,
-                false,
-                0.0,
-                0.0,
-                0.0,
-                None,
-                0,
-            );
-            if !bits_match(actual_izh_v[i], expected.voltage)
-                || !bits_match(actual_izh_u[i], expected.recovery)
-                || actual_izh_spk[i] != expected.fired as i8
-            {
-                report.fail(
-                    GpuKernel::Izhikevich,
-                    format!(
-                        "index {i}: device v={:e} u={:e}, cpu v={:e} u={:e}",
-                        actual_izh_v[i], actual_izh_u[i], expected.voltage, expected.recovery
-                    ),
-                );
-                break;
+        report.ran(GpuKernel::Lif);
+
+        // Every preset at several time steps (the kernel takes a, b, c, d
+        // and dt as arguments, so each combination is its own arithmetic).
+        'izh: for preset in ["RS", "IB", "CH", "FS", "LTS", "RZ", "TC", "P"] {
+            for dt in [1.0, 0.5, 0.1, 0.025, 2.0] {
+                let izh_params = IzhikevichParams::from_preset(preset, dt);
+                let izh_v: [f64; N] =
+                    gate_array(rng.vector(N, &[f64::NAN, -65.0, 30.0, -80.0], -90.0, 40.0));
+                let izh_u: [f64; N] =
+                    gate_array(rng.vector(N, &[f64::INFINITY, -13.0, -12.0, -20.0], -30.0, 10.0));
+                let izh_current: [f64; N] =
+                    gate_array(rng.vector(N, &[0.0, 1_000.0, 0.0, -2.0], -50.0, 200.0));
+                let mut izh_v_buf = unsafe {
+                    Buffer::create(
+                        &self.context,
+                        CL_MEM_READ_WRITE,
+                        N * size_of::<f64>(),
+                        ptr::null_mut(),
+                    )
+                }?;
+                let mut izh_u_buf = unsafe {
+                    Buffer::create(
+                        &self.context,
+                        CL_MEM_READ_WRITE,
+                        N * size_of::<f64>(),
+                        ptr::null_mut(),
+                    )
+                }?;
+                let mut izh_current_buf = unsafe {
+                    Buffer::create(
+                        &self.context,
+                        CL_MEM_READ_ONLY,
+                        N * size_of::<f64>(),
+                        ptr::null_mut(),
+                    )
+                }?;
+                let izh_spk_buf = unsafe {
+                    Buffer::create(
+                        &self.context,
+                        CL_MEM_READ_WRITE,
+                        N * size_of::<i8>(),
+                        ptr::null_mut(),
+                    )
+                }?;
+                unsafe {
+                    self.queue
+                        .enqueue_write_buffer(&mut izh_v_buf, CL_TRUE, 0, &izh_v, &[])?;
+                    self.queue
+                        .enqueue_write_buffer(&mut izh_u_buf, CL_TRUE, 0, &izh_u, &[])?;
+                    self.queue.enqueue_write_buffer(
+                        &mut izh_current_buf,
+                        CL_TRUE,
+                        0,
+                        &izh_current,
+                        &[],
+                    )?;
+                    let kernel = self.kernel_izh_step.lock().unwrap();
+                    ExecuteKernel::new(&kernel)
+                        .set_arg(&izh_v_buf)
+                        .set_arg(&izh_u_buf)
+                        .set_arg(&izh_current_buf)
+                        .set_arg(&izh_params.dt)
+                        .set_arg(&izh_params.recovery_time_constant_a)
+                        .set_arg(&izh_params.recovery_sensitivity_b)
+                        .set_arg(&izh_params.membrane_reset_potential_c)
+                        .set_arg(&izh_params.recovery_increment_d)
+                        .set_arg(&izh_params.v_th)
+                        .set_arg(&izh_spk_buf)
+                        .set_global_work_size(N)
+                        .enqueue_nd_range(&self.queue)?;
+                }
+                let mut actual_izh_v = [0.0; N];
+                let mut actual_izh_u = [0.0; N];
+                let mut actual_izh_spk = [0; N];
+                unsafe {
+                    self.queue.enqueue_read_buffer(
+                        &izh_v_buf,
+                        CL_TRUE,
+                        0,
+                        &mut actual_izh_v,
+                        &[],
+                    )?;
+                    self.queue.enqueue_read_buffer(
+                        &izh_u_buf,
+                        CL_TRUE,
+                        0,
+                        &mut actual_izh_u,
+                        &[],
+                    )?;
+                    self.queue.enqueue_read_buffer(
+                        &izh_spk_buf,
+                        CL_TRUE,
+                        0,
+                        &mut actual_izh_spk,
+                        &[],
+                    )?;
+                }
+                for i in 0..N {
+                    let expected = izh_transition(
+                        izh_v[i],
+                        izh_u[i],
+                        izh_current[i],
+                        izh_params,
+                        0.0,
+                        false,
+                        0.0,
+                        0.0,
+                        0.0,
+                        None,
+                        0,
+                    );
+                    if !bits_match(actual_izh_v[i], expected.voltage)
+                        || !bits_match(actual_izh_u[i], expected.recovery)
+                        || actual_izh_spk[i] != expected.fired as i8
+                    {
+                        report.fail(
+                            GpuKernel::Izhikevich,
+                            format!(
+                                "{preset} dt={dt} index {i}: device v={:e} u={:e}, cpu v={:e} u={:e}",
+                                actual_izh_v[i], actual_izh_u[i], expected.voltage, expected.recovery
+                            ),
+                        );
+                        break 'izh;
+                    }
+                }
             }
         }
+        report.ran(GpuKernel::Izhikevich);
 
         // AARNN uses a separate transition kernel because adaptive threshold
         // and optional refractory state are biological state, not a cosmetic
@@ -3636,6 +3751,7 @@ impl OpenCLManager {
                 break;
             }
         }
+        report.ran(GpuKernel::AarnnStep);
 
         let pre: [i8; N] = std::array::from_fn(|i| {
             if i < 4 {
@@ -3743,6 +3859,7 @@ impl OpenCLManager {
                 break;
             }
         }
+        report.ran(GpuKernel::StpUpdate);
         self.verify_auxiliary_kernel_equivalence(report)?;
         self.verify_full_aarnn_kernel_equivalence(report)?;
         Ok(())
@@ -3777,61 +3894,85 @@ impl OpenCLManager {
             }
         }
 
-        let mut threshold = [0.5f64, -0.25, 1.25, 0.0];
-        let mut rates = [0.1f64, 0.4, 1.0, 2.0];
-        let spikes = [1i8, 0, 1, 0];
-        let threshold_decay = 0.91;
-        let homeostasis_decay = 0.83;
-        let target = 0.7;
-        let gain = 0.22;
-        let mut expected_threshold = threshold;
-        let mut expected_rates = rates;
-        for value in &mut expected_threshold {
-            *value *= threshold_decay;
-        }
-        for value in &mut expected_rates {
-            *value *= homeostasis_decay;
-        }
-        self.homeostasis_decay(
-            &mut threshold,
-            &mut rates,
-            threshold_decay,
-            homeostasis_decay,
-            true,
-            true,
-        )?;
-        for index in 0..spikes.len() {
-            if spikes[index] != 0 {
-                expected_rates[index] += 1.0 - homeostasis_decay;
-            }
-            expected_threshold[index] += gain * (expected_rates[index] - target);
-        }
-        self.homeostasis_spikes(
-            &mut threshold,
-            &mut rates,
-            &spikes,
-            homeostasis_decay,
-            target,
-            gain,
-            true,
-        )?;
-        for index in 0..spikes.len() {
-            if !bits_match(threshold[index], expected_threshold[index])
-                || !bits_match(rates[index], expected_rates[index])
+        report.ran(GpuKernel::ReleaseDecision);
+
+        // Homeostasis against the runner's own CPU functions, 4096 cells per
+        // case, the values drawn with IEEE edge cases mixed in.
+        const CELLS: usize = 4096;
+        let mut rng = GateRng(0x5eed_4011_0000_0006);
+        'homeostasis: for (threshold_decay, rate_decay, target, gain) in [
+            (0.91, 0.83, 0.7, 0.22),
+            (1.0, 1.0, 0.0, 0.0),
+            (0.0, 0.0, -1.0, 1.0e300),
+            (0.999_9, 0.5, 1.0e-300, -0.5),
+            (f64::MAX, 5.0e-324, f64::INFINITY, f64::MIN_POSITIVE),
+            (-0.5, f64::NAN, 0.3, 2.0),
+        ] {
+            for (update_threshold, update_rate) in
+                [(true, true), (true, false), (false, true), (false, false)]
             {
-                report.fail(
-                    GpuKernel::Homeostasis,
-                    format!(
-                        "index {index}: device thr={:e} rate={:e}, cpu thr={:e} rate={:e}",
-                        threshold[index],
-                        rates[index],
-                        expected_threshold[index],
-                        expected_rates[index]
-                    ),
+                let threshold = rng.vector(CELLS, &[0.5, -0.25, 1.25, 0.0], -3.0, 3.0);
+                let rates = rng.vector(CELLS, &[0.1, 0.4, 1.0, 2.0], 0.0, 2.0);
+                let spikes: Vec<i8> = (0..CELLS)
+                    .map(|_| [0i8, 1, 0, -3, 0, 7][(rng.next_u64() % 6) as usize])
+                    .collect();
+
+                let (mut device_threshold, mut device_rates) = (threshold.clone(), rates.clone());
+                self.homeostasis_decay(
+                    &mut device_threshold,
+                    &mut device_rates,
+                    threshold_decay,
+                    rate_decay,
+                    update_threshold,
+                    update_rate,
+                )?;
+                self.homeostasis_spikes(
+                    &mut device_threshold,
+                    &mut device_rates,
+                    &spikes,
+                    rate_decay,
+                    target,
+                    gain,
+                    update_rate,
+                )?;
+                let (mut cpu_threshold, mut cpu_rates) = (threshold, rates);
+                homeostasis_decay_reference(
+                    &mut cpu_threshold,
+                    &mut cpu_rates,
+                    threshold_decay,
+                    rate_decay,
+                    update_threshold,
+                    update_rate,
                 );
-                break;
+                homeostasis_spikes_reference(
+                    &mut cpu_threshold,
+                    &mut cpu_rates,
+                    &spikes,
+                    rate_decay,
+                    target,
+                    gain,
+                    update_rate,
+                );
+                for index in 0..CELLS {
+                    if !bits_match(device_threshold[index], cpu_threshold[index])
+                        || !bits_match(device_rates[index], cpu_rates[index])
+                    {
+                        report.fail(
+                            GpuKernel::Homeostasis,
+                            format!(
+                                "decays=({threshold_decay:e},{rate_decay:e}) target={target:e} gain={gain:e} update=({update_threshold},{update_rate}) index {index}: device thr={:e} rate={:e}, cpu thr={:e} rate={:e}",
+                                device_threshold[index],
+                                device_rates[index],
+                                cpu_threshold[index],
+                                cpu_rates[index]
+                            ),
+                        );
+                        break 'homeostasis;
+                    }
+                }
             }
         }
+        report.ran(GpuKernel::Homeostasis);
 
         let mut state = [0.8f64, 1.2, 0.4, 0.1];
         let targets = [1.4, 0.7, 1.1];
@@ -3865,17 +4006,239 @@ impl OpenCLManager {
             }
         }
 
-        let firing_rate = [0.1f64, 0.8, 0.9, 0.2];
-        let since_growth = [4.0f64, 1.0, 6.0, 9.0];
-        let candidates = self.growth_candidates(&firing_rate, &since_growth, 0.75, 3.0)?;
-        let expected_candidates = [0i8, 0, 1, 0];
-        if candidates != expected_candidates {
-            report.fail(
-                GpuKernel::GrowthCandidates,
-                format!("device {candidates:?}, cpu {expected_candidates:?}"),
-            );
+        // Growth eligibility, against its CPU rule, with edge cases (a NaN
+        // rate or time is never eligible).
+        'growth: for (saturation, cooldown) in [
+            (0.75, 3.0),
+            (0.0, 0.0),
+            (-0.0, f64::INFINITY),
+            (f64::NAN, 1.0),
+            (1.0, f64::NAN),
+            (5.0e-324, -1.0),
+        ] {
+            let firing_rate = rng.vector(CELLS, &[0.1, 0.8, 0.9, 0.2, 0.75], -1.0, 2.0);
+            let since_growth = rng.vector(CELLS, &[4.0, 1.0, 6.0, 9.0, 3.0], -2.0, 10.0);
+            let candidates =
+                self.growth_candidates(&firing_rate, &since_growth, saturation, cooldown)?;
+            for index in 0..CELLS {
+                let expected = growth_candidate_reference(
+                    firing_rate[index],
+                    since_growth[index],
+                    saturation,
+                    cooldown,
+                );
+                if candidates.get(index).copied() != Some(expected) {
+                    report.fail(
+                        GpuKernel::GrowthCandidates,
+                        format!(
+                            "saturation={saturation:e} cooldown={cooldown:e} index {index}: rate={:e} since={:e} device {:?}, cpu {expected}",
+                            firing_rate[index],
+                            since_growth[index],
+                            candidates.get(index)
+                        ),
+                    );
+                    break 'growth;
+                }
+            }
         }
+        report.ran(GpuKernel::GrowthCandidates);
         Ok(())
+    }
+
+    /// The plasticity kernel against [`apply_matrix_plasticity`], the
+    /// runner's own CPU path, bit for bit: every rule, signed, non-negative
+    /// (the structural rule), inverted and unbounded clamps, tiny, huge and
+    /// negative learning rates, and weights and traces drawn with IEEE edge
+    /// cases (NaN, infinities, signed zeros, subnormals, extremes) mixed in.
+    fn verify_plasticity_kernel(&self, report: &mut GateReport) -> anyhow::Result<()> {
+        const N_PRE: usize = 23;
+        const N_POST: usize = 19;
+        let mut rng = GateRng(0x5eed_91a5_0000_0005);
+        let weight_cases = [
+            0.0,
+            -0.0,
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            5.0e-324,
+            -5.0e-324,
+            f64::MAX,
+            -f64::MAX,
+            1.0e-7,
+            -0.3,
+            0.9,
+            0.2,
+            -0.3,
+            0.4,
+            0.5,
+        ];
+        for rule in [
+            PlasticityRule::Stdp,
+            PlasticityRule::Hebb,
+            PlasticityRule::Oja,
+        ] {
+            for (w_min, w_max) in [
+                (0.0, 0.5),
+                (0.0, 1.0),
+                (-1.0, 1.0),
+                (-0.25, 0.75),
+                (0.2, 0.1),
+                (0.0, f64::MAX),
+            ] {
+                for eta in [0.1, 0.01, 1.0e300, -0.2, 5.0e-324] {
+                    let weights = rng.vector(N_PRE * N_POST, &weight_cases, -1.5, 1.5);
+                    let x_pre = rng.vector(
+                        N_PRE,
+                        &[0.4, 0.2, f64::NAN, f64::INFINITY, -0.0, 5.0e-324],
+                        -2.0,
+                        2.0,
+                    );
+                    let x_post = rng.vector(
+                        N_POST,
+                        &[0.1, 0.3, f64::NEG_INFINITY, 0.0, f64::MAX],
+                        -2.0,
+                        2.0,
+                    );
+                    // Any nonzero byte is a spike.
+                    let mut spikes = |n: usize| -> Vec<i8> {
+                        (0..n)
+                            .map(|_| [0i8, 1, 0, -3, 1, 7][(rng.next_u64() % 6) as usize])
+                            .collect()
+                    };
+                    let pre = spikes(N_PRE);
+                    let post = spikes(N_POST);
+                    let actual = self.plasticity_update(
+                        &weights, N_PRE, N_POST, &pre, &post, &x_pre, &x_post, eta, w_min, w_max,
+                        rule,
+                    )?;
+                    let mut expected = ndarray::Array2::from_shape_vec((N_POST, N_PRE), weights)?;
+                    let flags = |s: &[i8]| -> Vec<f64> {
+                        s.iter().map(|&v| if v != 0 { 1.0 } else { 0.0 }).collect()
+                    };
+                    let terms = PlasticityTerms {
+                        pre: flags(&pre),
+                        pre_trace: x_pre,
+                        post: flags(&post),
+                        post_trace: x_post,
+                        row_learns: None,
+                        col_learns: None,
+                    };
+                    apply_matrix_plasticity(&mut expected, &terms, rule, eta, w_min, w_max, false);
+                    if let Some((index, (a, e))) = actual
+                        .iter()
+                        .zip(expected.iter())
+                        .enumerate()
+                        .find(|(_, (a, e))| !bits_match(**a, **e))
+                    {
+                        report.fail(
+                            GpuKernel::Plasticity,
+                            format!(
+                                "{rule:?} w=[{w_min:e},{w_max:e}] eta={eta:e} index {index}: device {a:.17e}, cpu {e:.17e}"
+                            ),
+                        );
+                        report.ran(GpuKernel::Plasticity);
+                        return Ok(());
+                    }
+                }
+            }
+        }
+        report.ran(GpuKernel::Plasticity);
+        Ok(())
+    }
+
+    /// One launch of the plasticity kernel on a copy of `weights`
+    /// (`n_post` rows of `n_pre`).
+    #[allow(clippy::too_many_arguments)]
+    fn plasticity_update(
+        &self,
+        weights: &[f64],
+        n_pre: usize,
+        n_post: usize,
+        pre: &[i8],
+        post: &[i8],
+        x_pre: &[f64],
+        x_post: &[f64],
+        eta: f64,
+        w_min: f64,
+        w_max: f64,
+        rule: PlasticityRule,
+    ) -> anyhow::Result<Vec<f64>> {
+        anyhow::ensure!(
+            n_pre > 0
+                && n_post > 0
+                && weights.len() == n_pre * n_post
+                && pre.len() == n_pre
+                && x_pre.len() == n_pre
+                && post.len() == n_post
+                && x_post.len() == n_post,
+            "plasticity_update: shapes do not match"
+        );
+        let mut w_buf = unsafe {
+            Buffer::<f64>::create(
+                &self.context,
+                CL_MEM_READ_WRITE,
+                std::mem::size_of_val(weights),
+                ptr::null_mut(),
+            )
+        }?;
+        let mut pre_buf = unsafe {
+            Buffer::<i8>::create(&self.context, CL_MEM_READ_ONLY, n_pre, ptr::null_mut())
+        }?;
+        let mut post_buf = unsafe {
+            Buffer::<i8>::create(&self.context, CL_MEM_READ_ONLY, n_post, ptr::null_mut())
+        }?;
+        let mut x_pre_buf = unsafe {
+            Buffer::<f64>::create(
+                &self.context,
+                CL_MEM_READ_ONLY,
+                n_pre * size_of::<f64>(),
+                ptr::null_mut(),
+            )
+        }?;
+        let mut x_post_buf = unsafe {
+            Buffer::<f64>::create(
+                &self.context,
+                CL_MEM_READ_ONLY,
+                n_post * size_of::<f64>(),
+                ptr::null_mut(),
+            )
+        }?;
+        let rule_id: i32 = match rule {
+            PlasticityRule::Stdp => 0,
+            PlasticityRule::Hebb => 1,
+            PlasticityRule::Oja => 2,
+        };
+        let mut actual = weights.to_vec();
+        unsafe {
+            self.queue
+                .enqueue_write_buffer(&mut w_buf, CL_TRUE, 0, weights, &[])?;
+            self.queue
+                .enqueue_write_buffer(&mut pre_buf, CL_TRUE, 0, pre, &[])?;
+            self.queue
+                .enqueue_write_buffer(&mut post_buf, CL_TRUE, 0, post, &[])?;
+            self.queue
+                .enqueue_write_buffer(&mut x_pre_buf, CL_TRUE, 0, x_pre, &[])?;
+            self.queue
+                .enqueue_write_buffer(&mut x_post_buf, CL_TRUE, 0, x_post, &[])?;
+            let kernel = self.kernel_plasticity_update.lock().unwrap();
+            ExecuteKernel::new(&kernel)
+                .set_arg(&w_buf)
+                .set_arg(&pre_buf)
+                .set_arg(&post_buf)
+                .set_arg(&x_pre_buf)
+                .set_arg(&x_post_buf)
+                .set_arg(&eta)
+                .set_arg(&w_min)
+                .set_arg(&w_max)
+                .set_arg(&(n_pre as i32))
+                .set_arg(&(n_post as i32))
+                .set_arg(&rule_id)
+                .set_global_work_sizes(&[n_post, n_pre])
+                .enqueue_nd_range(&self.queue)?;
+            self.queue
+                .enqueue_read_buffer(&w_buf, CL_TRUE, 0, &mut actual, &[])?;
+        }
+        Ok(actual)
     }
 
     /// Verify the device stages that surround the AARNN membrane transition.
@@ -4169,199 +4532,9 @@ impl OpenCLManager {
                 }
             }
         }
+        report.ran(GpuKernel::SynFilter);
 
-        let mut plasticity_weights = [0.2f64, -0.3, 0.4, 0.5];
-        let initial_plasticity_weights = plasticity_weights;
-        let plasticity_pre = [1i8, 0];
-        let plasticity_post = [1i8, 1];
-        let x_pre = [0.4f64, 0.2];
-        let x_post = [0.1f64, 0.3];
-        let eta = 0.1;
-        let w_min = -1.0;
-        let w_max = 1.0;
-        let rule = 0i32;
-        let mut plasticity_buf = unsafe {
-            Buffer::create(
-                &self.context,
-                CL_MEM_READ_WRITE,
-                plasticity_weights.len() * std::mem::size_of::<f64>(),
-                ptr::null_mut(),
-            )
-        }?;
-        let mut plasticity_pre_buf = unsafe {
-            Buffer::create(
-                &self.context,
-                CL_MEM_READ_ONLY,
-                plasticity_pre.len() * std::mem::size_of::<i8>(),
-                ptr::null_mut(),
-            )
-        }?;
-        let mut plasticity_post_buf = unsafe {
-            Buffer::create(
-                &self.context,
-                CL_MEM_READ_ONLY,
-                plasticity_post.len() * std::mem::size_of::<i8>(),
-                ptr::null_mut(),
-            )
-        }?;
-        let mut x_pre_buf = unsafe {
-            Buffer::create(
-                &self.context,
-                CL_MEM_READ_ONLY,
-                x_pre.len() * std::mem::size_of::<f64>(),
-                ptr::null_mut(),
-            )
-        }?;
-        let mut x_post_buf = unsafe {
-            Buffer::create(
-                &self.context,
-                CL_MEM_READ_ONLY,
-                x_post.len() * std::mem::size_of::<f64>(),
-                ptr::null_mut(),
-            )
-        }?;
-        unsafe {
-            self.queue.enqueue_write_buffer(
-                &mut plasticity_buf,
-                CL_TRUE,
-                0,
-                &plasticity_weights,
-                &[],
-            )?;
-            self.queue.enqueue_write_buffer(
-                &mut plasticity_pre_buf,
-                CL_TRUE,
-                0,
-                &plasticity_pre,
-                &[],
-            )?;
-            self.queue.enqueue_write_buffer(
-                &mut plasticity_post_buf,
-                CL_TRUE,
-                0,
-                &plasticity_post,
-                &[],
-            )?;
-            self.queue
-                .enqueue_write_buffer(&mut x_pre_buf, CL_TRUE, 0, &x_pre, &[])?;
-            self.queue
-                .enqueue_write_buffer(&mut x_post_buf, CL_TRUE, 0, &x_post, &[])?;
-            let kernel = self.kernel_plasticity_update.lock().unwrap();
-            ExecuteKernel::new(&kernel)
-                .set_arg(&plasticity_buf)
-                .set_arg(&plasticity_pre_buf)
-                .set_arg(&plasticity_post_buf)
-                .set_arg(&x_pre_buf)
-                .set_arg(&x_post_buf)
-                .set_arg(&eta)
-                .set_arg(&w_min)
-                .set_arg(&w_max)
-                .set_arg(&2i32)
-                .set_arg(&2i32)
-                .set_arg(&rule)
-                .set_global_work_sizes(&[2, 2])
-                .enqueue_nd_range(&self.queue)?;
-            self.queue.enqueue_read_buffer(
-                &plasticity_buf,
-                CL_TRUE,
-                0,
-                &mut plasticity_weights,
-                &[],
-            )?;
-        }
-        // The CPU reference (rule 0, STDP), not decimal literals.
-        for (index, (&actual, &initial)) in plasticity_weights
-            .iter()
-            .zip(initial_plasticity_weights.iter())
-            .enumerate()
-        {
-            let (post, pre) = (index / 2, index % 2);
-            let pre_spike = if plasticity_pre[pre] != 0 { 1.0 } else { 0.0 };
-            let post_spike = if plasticity_post[post] != 0 { 1.0 } else { 0.0 };
-            let delta = eta * (post_spike * x_pre[pre] - pre_spike * x_post[post]);
-            let expected = apply_weight_delta(initial, delta, w_min, w_max);
-            if !bits_match(actual, expected) {
-                report.fail(
-                    GpuKernel::Plasticity,
-                    format!("index {index}: device {actual:.17e}, cpu {expected:.17e}"),
-                );
-                break;
-            }
-        }
-
-        // Non-negative bounds select the structural rule: an absent synapse
-        // stays absent, an inhibitory one keeps its sign, an imported
-        // efficacy above w_max is not truncated and a weak synapse is held at
-        // the silent-synapse floor. Signed bounds above cannot tell a plain
-        // clamp from that rule, so a stale kernel would otherwise pass.
-        let mut structural_weights = [0.0f64, -0.3, 0.9, 1.0e-7];
-        let structural_initial = structural_weights;
-        let structural_pre = [1i8, 1];
-        let structural_post = [1i8, 1];
-        let (structural_w_min, structural_w_max) = (0.0, 0.5);
-        unsafe {
-            self.queue.enqueue_write_buffer(
-                &mut plasticity_buf,
-                CL_TRUE,
-                0,
-                &structural_weights,
-                &[],
-            )?;
-            self.queue.enqueue_write_buffer(
-                &mut plasticity_pre_buf,
-                CL_TRUE,
-                0,
-                &structural_pre,
-                &[],
-            )?;
-            self.queue.enqueue_write_buffer(
-                &mut plasticity_post_buf,
-                CL_TRUE,
-                0,
-                &structural_post,
-                &[],
-            )?;
-            let kernel = self.kernel_plasticity_update.lock().unwrap();
-            ExecuteKernel::new(&kernel)
-                .set_arg(&plasticity_buf)
-                .set_arg(&plasticity_pre_buf)
-                .set_arg(&plasticity_post_buf)
-                .set_arg(&x_pre_buf)
-                .set_arg(&x_post_buf)
-                .set_arg(&eta)
-                .set_arg(&structural_w_min)
-                .set_arg(&structural_w_max)
-                .set_arg(&2i32)
-                .set_arg(&2i32)
-                .set_arg(&rule)
-                .set_global_work_sizes(&[2, 2])
-                .enqueue_nd_range(&self.queue)?;
-            self.queue.enqueue_read_buffer(
-                &plasticity_buf,
-                CL_TRUE,
-                0,
-                &mut structural_weights,
-                &[],
-            )?;
-        }
-        for (index, (&actual, &initial)) in structural_weights
-            .iter()
-            .zip(structural_initial.iter())
-            .enumerate()
-        {
-            let (post, pre) = (index / 2, index % 2);
-            let pre_spike = if structural_pre[pre] != 0 { 1.0 } else { 0.0 };
-            let post_spike = if structural_post[post] != 0 { 1.0 } else { 0.0 };
-            let delta = eta * (post_spike * x_pre[pre] - pre_spike * x_post[post]);
-            let expected = apply_weight_delta(initial, delta, structural_w_min, structural_w_max);
-            if !bits_match(actual, expected) {
-                report.fail(
-                    GpuKernel::Plasticity,
-                    format!("structural index {index}: device {actual:.17e}, cpu {expected:.17e}"),
-                );
-                break;
-            }
-        }
+        self.verify_plasticity_kernel(report)?;
 
         let points = [[0.0f32, 0.0, 0.0, 0.0], [1.0, 0.0, 0.0, 0.0]];
         let syn_sites = [[0.1f32, 0.0, 0.0, 0.0], [0.0, 0.5, 0.0, 0.0]];
@@ -4827,6 +5000,76 @@ mod tests {
         }
         OpenCLManager::new_with_preferred_device_index(0)
             .expect("selected accelerator must pass reference equivalence");
+    }
+
+    #[test]
+    fn the_gate_certifies_only_kernels_whose_check_ran_and_passed() {
+        use super::{GateReport, GpuKernel};
+        let mut report = GateReport::default();
+        assert!(
+            report.certified().is_empty(),
+            "nothing ran: nothing certified"
+        );
+        report.ran(GpuKernel::Lif);
+        report.ran(GpuKernel::Plasticity);
+        report.fail(GpuKernel::Plasticity, "mismatch");
+        report.ran(GpuKernel::MorphoEnergy);
+        let certified = report.certified();
+        assert!(certified.contains(GpuKernel::Lif));
+        assert!(!certified.contains(GpuKernel::Plasticity), "failed");
+        assert!(!certified.contains(GpuKernel::MorphoEnergy), "CPU-only");
+        assert!(
+            !certified.contains(GpuKernel::Izhikevich),
+            "its check did not run"
+        );
+        for kernel in GpuKernel::ALL {
+            report.ran(kernel);
+        }
+        let all = report.certified();
+        for kernel in GpuKernel::ALL {
+            assert_eq!(
+                all.contains(kernel),
+                !kernel.cpu_only() && kernel != GpuKernel::Plasticity,
+                "{kernel:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn growth_eligibility_reference_never_takes_a_nan() {
+        use super::growth_candidate_reference as eligible;
+        assert_eq!(eligible(0.9, 4.0, 0.75, 3.0), 1);
+        assert_eq!(eligible(0.75, 3.0, 0.75, 3.0), 1);
+        assert_eq!(eligible(0.7, 4.0, 0.75, 3.0), 0);
+        assert_eq!(eligible(0.9, 2.0, 0.75, 3.0), 0);
+        assert_eq!(eligible(f64::NAN, 4.0, 0.75, 3.0), 0);
+        assert_eq!(eligible(0.9, 4.0, f64::NAN, 3.0), 0);
+        assert_eq!(eligible(0.9, f64::INFINITY, 0.75, f64::INFINITY), 1);
+    }
+
+    #[test]
+    fn a_device_without_the_core_pipeline_is_not_worth_a_lease() {
+        use super::{CORE_PIPELINE, GpuKernel, KernelSet, worth_keeping_kernels};
+        let mut core = KernelSet::default();
+        for kernel in CORE_PIPELINE {
+            core.insert(kernel);
+        }
+        assert!(worth_keeping_kernels(core, true, true));
+        assert!(
+            !worth_keeping_kernels(core, false, true),
+            "a CPU device on a leased GPU"
+        );
+        let mut partial = core;
+        partial.remove(GpuKernel::Plasticity);
+        partial.insert(GpuKernel::ReleaseDecision);
+        assert!(!worth_keeping_kernels(partial, true, true));
+        let mut exp_only = KernelSet::default();
+        exp_only.insert(GpuKernel::Exp);
+        assert!(!worth_keeping_kernels(exp_only, true, true));
+        assert!(!worth_keeping_kernels(exp_only, true, false));
+        let mut release = exp_only;
+        release.insert(GpuKernel::ReleaseDecision);
+        assert!(worth_keeping_kernels(release, true, false));
     }
 
     /// Without libcuda/libcudart the CUDA candidate is an error, never a

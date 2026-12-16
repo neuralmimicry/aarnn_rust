@@ -221,29 +221,61 @@ lease.
 
 ### AARNN on a shared GPU
 
-On a host with an NVIDIA GPU an AARNN process asks nm-gpu (purpose `aarnn`,
-`NM_GPU_AARNN_NEED_MIB`, default 512) before it touches the GPU; when the GPU
-is not spare it runs on the CPU. A background thread gives the GPU back when
-nm-gpu no longer finds it spare or a release request names `aarnn` (polled
-every `NM_GPU_AARNN_POLL_SECS`, default 5), and takes it again after
-`NM_GPU_AARNN_REACQUIRE_CHECKS` (6) spare checks and at least
-`NM_GPU_AARNN_MIN_CPU_SECS` (120) on the CPU. Runners switch at a step
-boundary. A lease that cannot be taken or recorded (a busy arbiter lock, or
-no usable `/run/nm-gpu`, as on a host without the package's tmpfiles entry)
-means the CPU. So does a GPU host whose `/etc/neuralmimicry/nm-gpu.toml` does
-not set Gail's floor (`gail_floor_mib`, an explicit `0` where Gail does not
-run): the `[compute.lease]` line then gives the reason `gail_floor_mib not
-configured`. A floor of `0` on a GPU where Gail runs keeps AARNN on the CPU
-too (`gail_floor_mib is 0 but Gail runs on this GPU`). An `NM_GPU_*` hook
-inherited by the AARNN process is named once on its stderr. `NM_GPU_LEASE=0`
-turns this off (plain device selection).
+On a host with an NVIDIA GPU an AARNN process asks nm-gpu (purpose `aarnn`)
+before it touches the GPU; when the GPU is not spare it runs on the CPU. The
+lease asks for the device contexts the probe opens (`NM_GPU_AARNN_CONTEXT_MIB`,
+default 640: a CUDA and an OpenCL context) plus an estimate of the device
+buffers of every network that follows the global manager, and grows at the
+next poll when the networks grow (the GPU is given back if it is not spare for
+the grown need). `NM_GPU_AARNN_NEED_MIB` fixes the need instead.
+
+A background thread gives the GPU back when nm-gpu no longer finds it spare or
+a release request names `aarnn` (polled every `NM_GPU_AARNN_POLL_SECS`, default
+5), and takes it again after `NM_GPU_AARNN_REACQUIRE_CHECKS` (6) spare checks
+and at least `NM_GPU_AARNN_MIN_CPU_SECS` (120) on the CPU. A reacquire that
+fails (no usable manager, or a release request during the probe) waits twice
+as long each time, up to `NM_GPU_AARNN_RETRY_CAP_SECS` (3600). Giving the GPU
+back is immediate for new work; the lease itself is removed only once every
+holder has dropped the old manager, because its contexts and buffers take VRAM
+until then. Runners drop it at their next step boundary, paused networks in
+their idle loop (the distributed node loop, the UI's sim thread, the workspace
+scheduler), the spiking simulator at its next step. A holder that is slow to
+drop it is logged every minute (`[compute.lease] draining=1`). GA evaluations
+never use the GPU on such a host: their launches would share the main
+networks' queue and kernel locks and stall them, and an evaluation can run
+for minutes. If the lease thread cannot start or panics, the GPU is given back
+the same way and the process stays on the CPU.
+
+A lease that cannot be taken or recorded (a busy arbiter lock, or no usable
+`/run/nm-gpu`, as on a host without the package's tmpfiles entry) means the
+CPU. So does a GPU host whose `/etc/neuralmimicry/nm-gpu.toml` does not set
+Gail's floor (`gail_floor_mib`, an explicit `0` where Gail does not run): the
+`[compute.lease]` line then gives the reason `gail_floor_mib not configured`.
+A floor of `0` on a GPU where Gail runs keeps AARNN on the CPU too
+(`gail_floor_mib is 0 but Gail runs on this GPU`). So does a host with NVIDIA
+device nodes (`/dev/nvidiactl`, `/dev/nvidiaN`) whose GPUs nm-gpu cannot see
+(no `/proc/driver/nvidia/gpus`, as in a container without the driver's proc
+tree), and a host with more than one NVIDIA GPU. A device that does not
+certify the whole core pipeline (below) is not worth the VRAM: its context
+and lease are released. An `NM_GPU_*` hook inherited by the AARNN process is
+named once on its stderr. `NM_GPU_LEASE=0` turns arbitration off: the GPU is
+then used without a lease (plain device selection).
 
 Every device runs a bit-exact gate at start-up: a kernel is used only when its
-results equal the CPU's bit for bit (NaN and the sign of zero aside). The
+check ran and its results equal the CPU's bit for bit (NaN and the sign of
+zero aside); a kernel without a check is never certified. The checks compare
+with the runner's own CPU functions over IEEE edge cases (NaN, infinities,
+signed zeros, subnormals, extremes) and many values: every Izhikevich preset
+at several time steps, every plasticity rule and clamp form, homeostasis and
+growth eligibility. The
 `[compute.gate]` log line lists the certified kernels per backend; the core
 pipeline (neuron step, accumulation, filter, STP, plasticity) runs on the
-device only when all of it is certified. Neuromodulation and morphology
-energy always run on the CPU. The backend that won the start-up latency probe
+device only when all of it is certified. Plasticity still takes the CPU
+reference for a network the kernel cannot reproduce (a plastic-cell mask,
+graded activity, its own matrix rule or clamp, a layer shard), and a matrix
+whose launch fails falls back to that same reference. Release decisions use
+the neuromodulated release probability, built after the neuromodulator update
+as on the CPU. Neuromodulation and morphology energy always run on the CPU. The backend that won the start-up latency probe
 is remembered in `~/.cache/aarnn/gpu-probe-*.json` (`NM_GPU_PROBE_CACHE=0`
 turns that off); the gate still runs every time.
 

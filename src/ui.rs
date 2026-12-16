@@ -5578,6 +5578,13 @@ impl App {
                     } // if spikes_source.is_none() — no buffered IPC frame
 
                     if !sim_playing.load(Ordering::SeqCst) && spikes_source.is_none() {
+                        // Paused: drop a given-back GPU manager now rather
+                        // than at the next step (the lease waits for it).
+                        if sim_runner.try_read().is_ok_and(|r| r.device_stale())
+                            && let Ok(mut r) = sim_runner.try_write()
+                        {
+                            r.release_stale_device();
+                        }
                         let mut idle_sleep_ms = sim_idle_sleep_ms;
                         #[cfg(all(feature = "robot_io", unix))]
                         {

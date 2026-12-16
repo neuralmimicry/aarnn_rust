@@ -183,6 +183,55 @@ pub fn apply_matrix_plasticity(
     visited.into_iter().sum()
 }
 
+/// Per-step decay of the adaptive-threshold offsets and the homeostatic
+/// rate estimates: the runner's CPU path and the reference the gate holds
+/// the `homeostasis_decay` kernel to.
+pub fn homeostasis_decay_reference(
+    threshold: &mut [f64],
+    rates: &mut [f64],
+    threshold_decay: f64,
+    rate_decay: f64,
+    update_threshold: bool,
+    update_rate: bool,
+) {
+    if update_threshold {
+        for value in threshold.iter_mut() {
+            *value *= threshold_decay;
+        }
+    }
+    if update_rate {
+        for value in rates.iter_mut() {
+            *value *= rate_decay;
+        }
+    }
+}
+
+/// The spike phase of homeostasis: a spike raises the cell's rate estimate
+/// by `1 - rate_decay`, and the threshold offset moves by `gain` times the
+/// rate error. The runner's CPU path and the reference the gate holds the
+/// `homeostasis_spikes` kernel to.
+pub fn homeostasis_spikes_reference(
+    threshold: &mut [f64],
+    rates: &mut [f64],
+    spikes: &[i8],
+    rate_decay: f64,
+    target: f64,
+    gain: f64,
+    update_rate: bool,
+) {
+    if !update_rate {
+        return;
+    }
+    let n = threshold.len().min(rates.len()).min(spikes.len());
+    for index in 0..n {
+        if spikes[index] != 0 {
+            rates[index] += 1.0 - rate_decay;
+        }
+        let error = rates[index] - target;
+        threshold[index] += gain * error;
+    }
+}
+
 /// One row of per-cell multiplicative homeostatic scaling (see
 /// [`super::plasticity::homeostatic_scale_rows`]); returns the row's summed
 /// magnitude before and after.
@@ -194,8 +243,8 @@ pub fn homeostatic_scale_row(
     w_max: f64,
 ) -> (f64, f64) {
     let e = rate_error.clamp(-1.0, 1.0);
-    let up = (k * e).exp();
-    let down = (-k * e).exp();
+    let up = libm::exp(k * e);
+    let down = libm::exp(-k * e);
     let mut before = 0.0;
     let mut after = 0.0;
     for w in row.iter_mut() {

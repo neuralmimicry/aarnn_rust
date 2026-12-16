@@ -22135,6 +22135,9 @@ impl DistributedNode {
             };
             let mut net = net_arc.write().await;
             if !net.playing {
+                // A paused network (the pacer can pause one for hours) drops
+                // a given-back GPU manager now: the lease waits for it.
+                net.runner.release_stale_device();
                 step_watch.idle(stopped_network_idle(&net));
                 // Commands can change a paused network; keep readers current.
                 net.publish_activity();

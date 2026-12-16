@@ -29,7 +29,7 @@ use crate::aarnn::plasticity::{
 #[cfg(feature = "opencl")]
 use crate::cl_compute::{
     Buffer, CL_INVALID_VALUE, CL_MEM_READ_ONLY, CL_MEM_READ_WRITE, CL_TRUE, ClError, ClResult,
-    ExecuteKernel, OpenCLManager, get_global_cl_manager,
+    ExecuteKernel, OpenCLManager, get_global_cl_manager, global_cl_generation,
 };
 use crate::config::{IzhikevichParams, LIFParams, NetworkConfig, STDPParams};
 use crate::network::BuiltNetwork;
@@ -237,10 +237,10 @@ pub fn theta_input_patterns(
 
     for t in 0..steps {
         phase = (phase + step) % std::f64::consts::TAU;
-        let gate = phase.sin() * 0.5 + 0.5;
+        let gate = libm::sin(phase) * 0.5 + 0.5;
         pattern_id[t] = if gate >= thresh { 1 } else { 0 };
         for i in 0..num_sensory_neurons {
-            let gate_i = (phase + offsets[i]).sin() * 0.5 + 0.5;
+            let gate_i = libm::sin(phase + offsets[i]) * 0.5 + 0.5;
             spikes[(t, i)] = if gate_i >= thresh { 1 } else { 0 };
         }
     }
@@ -800,21 +800,27 @@ pub fn run_snn(
     let mut output_spike_recordings = Array2::<i8>::zeros((steps, num_output_neurons));
 
     // decays
-    let membrane_decay_factor = (-dt / lif.tau_m).exp();
-    let pre_synaptic_trace_decay_factor = (-dt / stdp.tau_pre).exp();
-    let post_synaptic_trace_decay_factor = (-dt / stdp.tau_post).exp();
+    let membrane_decay_factor = libm::exp(-dt / lif.tau_m);
+    let pre_synaptic_trace_decay_factor = libm::exp(-dt / stdp.tau_pre);
+    let post_synaptic_trace_decay_factor = libm::exp(-dt / stdp.tau_post);
     let stp_rec_decay = if use_stp {
-        (-dt / bio.stp_tau_rec_ms.max(1e-6)).exp()
+        libm::exp(-dt / bio.stp_tau_rec_ms.max(1e-6))
     } else {
         0.0
     };
     let stp_facil_decay = if use_stp {
-        (-dt / bio.stp_tau_facil_ms.max(1e-6)).exp()
+        libm::exp(-dt / bio.stp_tau_facil_ms.max(1e-6))
     } else {
         0.0
     };
     #[cfg(feature = "opencl")]
     let mut cl_stp: Option<ClStpContext> = None;
+    // The generation the STP context was built under: once the global
+    // manager is given back (the GPU lease is released only when every
+    // holder has dropped it), the run syncs STP state to the host and
+    // continues on the CPU.
+    #[cfg(feature = "opencl")]
+    let cl_stp_generation = global_cl_generation();
     #[cfg(feature = "opencl")]
     if use_stp {
         if let Some(cl) = get_global_cl_manager()
@@ -834,27 +840,27 @@ pub fn run_snn(
     }
     let nmda_gate = NmdaGate::from_network(cfg);
     let syn_decay_ampa = if use_synaptic_filter {
-        (-dt / bio.ampa_tau_ms.max(1e-6)).exp()
+        libm::exp(-dt / bio.ampa_tau_ms.max(1e-6))
     } else {
         0.0
     };
     let syn_decay_nmda = if use_synaptic_filter {
-        (-dt / bio.nmda_tau_ms.max(1e-6)).exp()
+        libm::exp(-dt / bio.nmda_tau_ms.max(1e-6))
     } else {
         0.0
     };
     let syn_decay_gaba = if use_synaptic_filter {
-        (-dt / bio.gaba_tau_ms.max(1e-6)).exp()
+        libm::exp(-dt / bio.gaba_tau_ms.max(1e-6))
     } else {
         0.0
     };
     let thr_decay = if use_adaptive_threshold {
-        (-dt / bio.adaptive_threshold_tau_ms.max(1e-6)).exp()
+        libm::exp(-dt / bio.adaptive_threshold_tau_ms.max(1e-6))
     } else {
         0.0
     };
     let homeo_decay = if use_homeostasis {
-        (-dt / bio.homeostasis_tau_ms.max(1e-6)).exp()
+        libm::exp(-dt / bio.homeostasis_tau_ms.max(1e-6))
     } else {
         0.0
     };
@@ -901,6 +907,19 @@ pub fn run_snn(
         vec![vec![0; cfg.num_hidden_per_layer_initial]; cfg.num_output_neurons];
 
     for t in 0..steps {
+        #[cfg(feature = "opencl")]
+        if cl_stp.is_some() && global_cl_generation() != cl_stp_generation {
+            nm_log!(
+                "[compute.lease] run_snn=1 step={t} action=cpu_reference reason=\"the device was given back\""
+            );
+            disable_cl_stp(
+                &mut cl_stp,
+                &mut stp_u_sensory,
+                &mut stp_x_sensory,
+                &mut stp_u_hidden,
+                &mut stp_x_hidden,
+            );
+        }
         if t % progress_interval == 0 {
             nm_log!(
                 "[info] Simulation progress: {}% (step {}/{})",
