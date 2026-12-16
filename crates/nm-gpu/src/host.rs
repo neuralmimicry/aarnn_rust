@@ -34,6 +34,12 @@ pub struct Host {
     pub config_path: PathBuf,
     /// Upper bound on one `nvidia-smi` call (`NM_GPU_SMI_TIMEOUT_MS`).
     pub smi_timeout: Duration,
+    /// `true` when nm-gpu runs in a pid namespace other than the host's (a
+    /// container): `nvidia-smi` reports host pids, which cannot be matched
+    /// with the pids nm-gpu sees, so Gail's servers and the leases' holders
+    /// cannot be identified. Detected only on the real `/proc`;
+    /// `NM_GPU_CONTAINER=0|1` overrides it (`0` for a `--pid=host` container).
+    pub foreign_pid_namespace: bool,
 }
 
 impl Default for Host {
@@ -44,6 +50,7 @@ impl Default for Host {
             run_dir: PathBuf::from(DEFAULT_RUN_DIR),
             config_path: PathBuf::from(DEFAULT_CONFIG_PATH),
             smi_timeout: DEFAULT_SMI_TIMEOUT,
+            foreign_pid_namespace: false,
         }
     }
 }
@@ -101,6 +108,11 @@ impl Host {
         {
             host.smi_timeout = Duration::from_millis(ms);
         }
+        host.foreign_pid_namespace = match std::env::var("NM_GPU_CONTAINER").ok().as_deref() {
+            Some("1" | "true" | "yes") => true,
+            Some("0" | "false" | "no") => false,
+            _ => host.is_real_proc() && in_container(),
+        };
         host
     }
 
@@ -118,6 +130,24 @@ impl Host {
     /// `true` while `pid` exists in the proc tree.
     pub fn pid_alive(&self, pid: u32) -> bool {
         pid != 0 && self.proc_root.join(pid.to_string()).is_dir()
+    }
+
+    /// The uid owning `pid`'s proc entry, or `None` when it is gone.
+    pub fn pid_owner(&self, pid: u32) -> Option<u32> {
+        if pid == 0 {
+            return None;
+        }
+        let meta = std::fs::metadata(self.proc_root.join(pid.to_string())).ok()?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            Some(meta.uid())
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = meta;
+            Some(0)
+        }
     }
 
     /// The argument vector of `pid`, or `None` when it cannot be read.
@@ -144,6 +174,14 @@ impl Host {
     pub fn nvidia_version_file(&self) -> PathBuf {
         self.proc_root.join("driver/nvidia/version")
     }
+}
+
+/// `true` inside a podman/docker/systemd-nspawn container: the engines'
+/// marker files, or the `container` variable they set for the payload.
+fn in_container() -> bool {
+    Path::new("/run/.containerenv").exists()
+        || Path::new("/.dockerenv").exists()
+        || std::env::var_os("container").is_some_and(|v| !v.is_empty())
 }
 
 fn env_path(name: &str) -> Option<PathBuf> {
@@ -180,14 +218,12 @@ pub fn run_bounded(
         match child.try_wait() {
             Ok(Some(status)) => break status,
             Ok(None) if Instant::now() >= deadline => {
-                let _ = child.kill();
-                let _ = child.wait();
+                abandon(child);
                 return Err(SmiError::Timeout(timeout));
             }
             Ok(None) => std::thread::sleep(Duration::from_millis(5)),
             Err(error) => {
-                let _ = child.kill();
-                let _ = child.wait();
+                abandon(child);
                 return Err(SmiError::Io(error.to_string()));
             }
         }
@@ -209,6 +245,27 @@ pub fn run_bounded(
             message,
         })
     }
+}
+
+/// How long a killed child gets to exit before it is left to a reaper thread.
+const KILL_GRACE: Duration = Duration::from_millis(500);
+
+/// Kill `child` and reap it, without waiting longer than [`KILL_GRACE`]: an
+/// `nvidia-smi` stuck in the kernel (uninterruptible sleep, as in a GPU hang)
+/// ignores SIGKILL, and a blocking wait would hang every caller with it. Such
+/// a child is reaped by a detached thread whenever it finally exits.
+fn abandon(mut child: std::process::Child) {
+    let _ = child.kill();
+    let deadline = Instant::now() + KILL_GRACE;
+    while Instant::now() < deadline {
+        match child.try_wait() {
+            Ok(Some(_)) | Err(_) => return,
+            Ok(None) => std::thread::sleep(Duration::from_millis(5)),
+        }
+    }
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
 }
 
 fn drain<R: Read + Send + 'static>(mut reader: R) -> std::thread::JoinHandle<String> {

@@ -139,7 +139,7 @@ pub fn parse_util_rows(text: &str) -> Vec<(String, u32)> {
 }
 
 /// Parse `nvidia-smi pmon -c 1 -s u` into `(pid, sm %)` pairs.
-pub fn parse_pmon(text: &str) -> Vec<(u32, u32)> {
+pub fn parse_pmon(text: &str) -> Vec<(u32, u32, u32)> {
     text.lines()
         .map(str::trim)
         .filter(|l| !l.is_empty() && !l.starts_with('#'))
@@ -149,9 +149,10 @@ pub fn parse_pmon(text: &str) -> Vec<(u32, u32)> {
             if cols.len() < 4 {
                 return None;
             }
+            let gpu = cols[0].parse::<u32>().ok()?;
             let pid = cols[1].parse::<u32>().ok()?;
             let sm = cols[3].parse::<u32>().ok().unwrap_or(0);
-            Some((pid, sm))
+            Some((gpu, pid, sm))
         })
         .collect()
 }
@@ -267,7 +268,7 @@ mod tests {
             vec![("GPU-a".to_string(), 12)]
         );
         let pmon = "# gpu         pid   type     sm    mem    enc    dec    jpg    ofa    command\n# Idx           #    C/G      %      %      %      %      %      %    name\n    0     3349448     C     45     20      -      -      -      -    llama-server\n    0     621043     C      -      -      -      -      -      -    aarnn_rust\n";
-        assert_eq!(parse_pmon(pmon), vec![(3349448, 45), (621043, 0)]);
+        assert_eq!(parse_pmon(pmon), vec![(0, 3349448, 45), (0, 621043, 0)]);
     }
 
     #[test]

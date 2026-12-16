@@ -115,7 +115,7 @@ impl Arbiter {
     pub fn decide_with(&self, inventory: &Inventory, request: &Request<'_>) -> Decision {
         if !inventory.has_gpu() {
             return policy::decide(
-                &self.inputs(inventory, &[], &BTreeMap::new(), None),
+                &self.inputs(inventory, &[], &BTreeMap::new(), BTreeMap::new()),
                 request,
             );
         }
@@ -134,7 +134,7 @@ impl Arbiter {
         inventory: &'a Inventory,
         leases: &'a [Lease],
         seen: &'a BTreeMap<String, lease::GailSeen>,
-        holder_sm_pct: Option<u32>,
+        holder_sm_pct: BTreeMap<u32, u32>,
     ) -> policy::PolicyInputs<'a> {
         policy::PolicyInputs {
             inventory,
@@ -144,13 +144,16 @@ impl Arbiter {
             gail_seen: seen,
             cmdline: Box::new(|pid| self.host.cmdline(pid)),
             holder_sm_pct,
+            foreign_pid_namespace: self.host.foreign_pid_namespace,
         }
     }
 
-    /// A holder's own SM share, fetched only when it holds VRAM and its GPU
-    /// is over the utilisation limit (pmon costs about a second).
-    fn holder_sm_share(&self, inventory: &Inventory, request: &Request<'_>) -> Option<u32> {
-        let pid = request.holder_pid?;
+    /// A holder's own SM share per GPU index, fetched only when it holds
+    /// VRAM on a GPU over the utilisation limit (pmon costs about a second).
+    fn holder_sm_share(&self, inventory: &Inventory, request: &Request<'_>) -> BTreeMap<u32, u32> {
+        let Some(pid) = request.holder_pid else {
+            return BTreeMap::new();
+        };
         let busy_here = inventory.gpus.iter().any(|gpu| {
             inventory.used_by(&gpu.uuid, pid) > 0
                 && gpu
@@ -158,13 +161,15 @@ impl Arbiter {
                     .is_some_and(|u| u > self.config.max_util_pct)
         });
         if !busy_here {
-            return None;
+            return BTreeMap::new();
         }
-        detect::process_sm_share(&self.host)
-            .ok()?
-            .into_iter()
-            .find(|(p, _)| *p == pid)
-            .map(|(_, sm)| sm)
+        let mut share = BTreeMap::new();
+        for (gpu, p, sm) in detect::process_sm_share(&self.host).unwrap_or_default() {
+            if p == pid {
+                *share.entry(gpu).or_insert(0u32) += sm;
+            }
+        }
+        share
     }
 
     /// Detect and decide.
@@ -174,8 +179,9 @@ impl Arbiter {
     }
 
     /// Decide for `pid` and, when spare, record a lease for it, holding the
-    /// arbiter lock throughout so concurrent launchers cannot both take the
-    /// same VRAM. The pid's own VRAM counts as available to it.
+    /// arbiter lock throughout (detection included, so the decision is made
+    /// on the GPU state of the moment) so concurrent launchers cannot both
+    /// take the same VRAM. The pid's own VRAM counts as available to it.
     pub fn lease(
         &self,
         purpose: &str,
@@ -184,6 +190,12 @@ impl Arbiter {
         device: Option<&str>,
         notify: Notify,
     ) -> std::io::Result<Decision> {
+        // A host without the driver needs no lock (and runs nothing).
+        let _lock = if detect::proc_gpus(&self.host).is_empty() {
+            None
+        } else {
+            Some(self.store.lock_arbiter()?)
+        };
         let inventory = self.inventory();
         if !inventory.has_gpu() {
             return Ok(self.decide_with(
@@ -196,7 +208,6 @@ impl Arbiter {
                 },
             ));
         }
-        let _lock = self.store.lock_arbiter()?;
         let decision = self.decide_with(
             &inventory,
             &Request {

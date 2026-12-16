@@ -246,9 +246,10 @@ fn sample_utilization(host: &Host, options: &DetectOptions, inventory: &mut Inve
     }
 }
 
-/// Streaming-multiprocessor share of each process (`nvidia-smi pmon`), used
-/// to discount a lease holder's own load when it re-checks its GPU.
-pub fn process_sm_share(host: &Host) -> Result<Vec<(u32, u32)>, SmiError> {
+/// Streaming-multiprocessor share of each process on each GPU
+/// (`nvidia-smi pmon`: GPU index, pid, percent), used to discount a lease
+/// holder's own load when it re-checks its GPU.
+pub fn process_sm_share(host: &Host) -> Result<Vec<(u32, u32, u32)>, SmiError> {
     host.run_smi(&["pmon", "-c", "1", "-s", "u"])
         .map(|text| smi::parse_pmon(&text))
 }
