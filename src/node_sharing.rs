@@ -28,7 +28,9 @@
 //!   share of the node's memory headroom that its own load budget would give
 //!   loads ([`crate::node_loads::usable_share_of_headroom`]), less what loads
 //!   already sent to it and not yet reported will take. A node that reports
-//!   no memory limit (older workers) counts as having room.
+//!   no memory limit (older workers) counts as having room, and so does a
+//!   node that runs the network or holds its placement (its own footprint
+//!   is already in that node's memory, or promised to it).
 //! - **Nothing moves for it.** The preference applies only to a choice
 //!   placement makes anyway: a new network (registration, startup), a
 //!   network whose owner was lost, or a replan. A node that runs the network

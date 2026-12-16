@@ -20667,6 +20667,17 @@ impl DistributedNode {
                 }
                 let share = need / large_shares;
                 let has_room = |node_id: &str| {
+                    // A node that runs the network, or holds its placement,
+                    // has room for it: its own footprint is already in the
+                    // node's reported memory, or promised to it. Counted
+                    // against itself, a fly's own import flipped its node
+                    // between room and no room as the import landed (the
+                    // second two-node run, 16 Dec).
+                    if existing_affinity_nodes.contains(node_id)
+                        || net_status.distribution.contains_key(node_id)
+                    {
+                        return true;
+                    }
                     let promised = promised_memory
                         .get(node_id)
                         .into_iter()
@@ -28398,6 +28409,51 @@ mod tests {
         }
     }
 
+    /// The second two-node run (16 Dec 2026): a sharded fly running on
+    /// node-b is judged on every pass, and its own footprint in node-b's
+    /// reported memory flipped the verdict between "placed off" and "may
+    /// share" as its import landed (a log line each time, and node-a
+    /// allowed a copy whenever node-b looked full). A node that runs the
+    /// network, or holds its placement, now has room for it.
+    #[tokio::test]
+    async fn a_running_large_networks_verdict_does_not_flip_with_its_nodes_memory() {
+        let brain = single_target_snapshot(6);
+        let fly = sharded_snapshot(40);
+        let node = sharing_orchestrator(
+            vec![
+                sharing_worker("node-a", 8.0, None),
+                sharing_worker("node-b", 1.0, Some((16 << 30, 12 << 30))),
+            ],
+            &fly,
+        )
+        .await;
+        register_held(&node, "brain", &brain).await;
+        register_held(&node, "fly", &fly).await;
+        node.rebalance_networks().await;
+        assert_eq!(placed_on(&node, "fly").await, ["node-b"]);
+        workers_run_their_placements(&node).await;
+        for pass in 0..6 {
+            // The fly's own memory fills node-b, then is released.
+            let headroom = if pass % 2 == 0 { 2 << 30 } else { 12 << 30 };
+            set_worker_memory(&node, "node-b", headroom, 0).await;
+            heard_from_both(&node).await;
+            node.rebalance_networks().await;
+            let state = node.state.read().await;
+            let verdict = &state.node_sharing_verdicts["fly"];
+            assert!(verdict.starts_with("off"), "pass {pass}: {verdict}");
+            let distribution = &state.network_registry["fly"].distribution;
+            assert!(
+                !distribution.contains_key("node-a"),
+                "pass {pass}: {distribution:?}"
+            );
+            assert_eq!(
+                primary_node_for_distribution(&state.network_registry["brain"].distribution)
+                    .as_deref(),
+                Some("node-a")
+            );
+        }
+    }
+
     /// The owner of a large network is lost: it is placed again off the
     /// brain's node if another node has room, else beside the brain.
     #[tokio::test]
@@ -28675,9 +28731,10 @@ mod tests {
             "no room on node-b: the fly may share node-a, but node-b scores better"
         );
         // The cluster is busy: the autonomous transition scales the fly out
-        // to two shard targets. Its owner stays on node-b (sticky) and
-        // node-a, which N5 may not keep it off (no room on node-b), takes a
-        // warm copy.
+        // to two shard targets. Its owner stays on node-b (sticky). node-b
+        // now holds the fly, so it has room for it, and N5 keeps the scale-out
+        // off the brain's node: in the first two-node run node-a took a warm
+        // copy here.
         {
             let mut state = node.state.write().await;
             let mut deployment =
@@ -28703,11 +28760,31 @@ mod tests {
                 "{distribution:?}"
             );
             assert!(
-                distribution
-                    .get("node-a")
-                    .is_some_and(|range| !range.backup_layers.is_empty()),
-                "a warm copy on node-a: {distribution:?}"
+                !distribution.contains_key("node-a"),
+                "no copy beside the brain: {distribution:?}"
             );
+            assert!(
+                state.node_sharing_verdicts["fly"].starts_with("off"),
+                "node-b holds the fly: {}",
+                state.node_sharing_verdicts["fly"]
+            );
+        }
+        // A warm copy already on node-a (left by an older orchestrator, or
+        // the co-host fallback) is kept: N5 moves nothing.
+        {
+            let mut state = node.state.write().await;
+            let distribution = &mut state
+                .network_registry
+                .get_mut("fly")
+                .expect("fly")
+                .distribution;
+            let held = distribution["node-b"].clone();
+            let warm = LayerRange {
+                layers: Vec::new(),
+                backup_layers: held.layers,
+                layer_neuron_counts: held.layer_neuron_counts,
+            };
+            distribution.insert("node-a".to_owned(), warm);
         }
         // node-a runs its warm copy; node-b imports, its load still queued.
         node_runs(&node, "node-a", "fly").await;
