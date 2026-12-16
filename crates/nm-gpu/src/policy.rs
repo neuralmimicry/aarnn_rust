@@ -179,6 +179,10 @@ pub fn is_gail(app: &ComputeApp, cmdline: Option<&[String]>, config: &Config) ->
 /// It may be one of Gail's servers, so it is treated like one whose
 /// `--fit` is unknown.
 pub fn is_unidentifiable(app: &ComputeApp, cmdline: Option<&[String]>) -> bool {
+    // nvidia-smi could not report the pid: nothing can be matched.
+    if app.pid == 0 {
+        return true;
+    }
     let name = app.process_name.trim();
     let unnamed = name.is_empty()
         || name.eq_ignore_ascii_case("[not found]")
@@ -321,10 +325,17 @@ pub fn assess(inputs: &PolicyInputs<'_>, gpu: &Gpu, request: &Request<'_>) -> Gp
         }
     }
 
-    let remembered = inputs.gail_seen.get(&gpu.uuid).map_or(0, |seen| seen.mib);
+    // Another user's file could claim any size: never more than the GPU.
+    let remembered = inputs
+        .gail_seen
+        .get(&gpu.uuid)
+        .map_or(0, |seen| seen.mib)
+        .min(gpu.memory_total_mib.unwrap_or(u64::MAX));
     let gail_planned_mib = remembered.saturating_sub(gail_resident_mib) + config.gail_reserve_mib;
+    // Gail's VRAM is never available to anyone, whoever claims to hold it.
     let holder_credit_mib = request
         .holder_pid
+        .filter(|pid| !gail_pids.contains(pid))
         .map_or(0, |pid| inventory.used_by(&gpu.uuid, pid));
     let lease_reserved_mib: u64 = inputs
         .leases
@@ -796,6 +807,56 @@ mod tests {
         assert!(decision.gpus[0].fit_pids.contains(&4242));
         case.config.allow_with_fit = true;
         assert!(!case.decide("aarnn", 512, None).reason.contains("4242"));
+    }
+
+    #[test]
+    fn a_gail_server_named_as_holder_gets_no_credit() {
+        let case = Case::new(sm00(10));
+        let honest = case.decide("webots", 6000, None);
+        let claimed = case.decide("webots", 6000, Some(3349448));
+        assert_eq!(claimed.gpus[0].holder_credit_mib, 0);
+        assert_eq!(claimed.gpus[0].spare_mib, honest.gpus[0].spare_mib);
+        assert_eq!(claimed.outcome, Outcome::NotSpare);
+    }
+
+    #[test]
+    fn a_process_whose_pid_nvidia_smi_cannot_report_blocks() {
+        let rows = crate::smi::parse_compute_apps("GPU-x, [N/A], 5452, llama-server\n");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].pid, 0);
+        let mut inventory = sm00(10);
+        inventory.apps.push(ComputeApp {
+            gpu_uuid: UUID.into(),
+            pid: 0,
+            process_name: "llama-server".into(),
+            used_mib: Some(5452),
+        });
+        let decision = Case::new(inventory).decide("aarnn", 512, None);
+        assert_eq!(decision.outcome, Outcome::NotSpare);
+        assert!(
+            decision.reason.contains("pid 0 cannot be identified"),
+            "{}",
+            decision.reason
+        );
+    }
+
+    #[test]
+    fn remembered_gail_vram_is_capped_at_the_gpu_size() {
+        let mut case = Case::new(sm00(10));
+        case.seen.insert(
+            UUID.into(),
+            GailSeen {
+                mib: 99_999_999,
+                time_unix: 0,
+            },
+        );
+        let decision = case.decide("aarnn", 0, None);
+        let total = decision.gpus[0].memory_total_mib.unwrap();
+        assert!(
+            decision.gpus[0].gail_planned_mib <= total + case.config.gail_reserve_mib,
+            "{:?}",
+            decision.gpus[0]
+        );
     }
 
     #[test]

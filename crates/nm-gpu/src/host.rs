@@ -151,6 +151,51 @@ impl Host {
     }
 
     /// The argument vector of `pid`, or `None` when it cannot be read.
+    /// llama.cpp's `LLAMA_ARG_*` settings that decide whether a server
+    /// fits itself to free VRAM, read from the process environment as the
+    /// equivalent arguments. Empty when the environment is unreadable
+    /// (another user's process, unless we are root).
+    pub fn llama_env_args(&self, pid: u32) -> Vec<String> {
+        let Ok(bytes) = std::fs::read(self.proc_root.join(pid.to_string()).join("environ")) else {
+            return Vec::new();
+        };
+        let mut args = Vec::new();
+        for entry in bytes.split(|b| *b == 0) {
+            let entry = String::from_utf8_lossy(entry);
+            let Some((key, value)) = entry.split_once('=') else {
+                continue;
+            };
+            let flag = match key {
+                "LLAMA_ARG_FIT" => "--fit",
+                "LLAMA_ARG_FIT_TARGET" => "--fit-target",
+                "LLAMA_ARG_FIT_CTX" => "--fit-ctx",
+                "LLAMA_ARG_N_GPU_LAYERS" => "-ngl",
+                "LLAMA_ARG_CTX_SIZE" => "-c",
+                _ => continue,
+            };
+            args.push(format!("{flag}={value}"));
+        }
+        args
+    }
+
+    /// The process's arguments for the fit check: argv with the
+    /// environment's `LLAMA_ARG_*` settings inserted after argv[0], so an
+    /// argument on the command line still wins (as in llama.cpp).
+    pub fn effective_cmdline(&self, pid: u32) -> Option<Vec<String>> {
+        let mut args = self.cmdline(pid)?;
+        let env = self.llama_env_args(pid);
+        if !env.is_empty() {
+            args.splice(1.min(args.len())..1.min(args.len()), env);
+        }
+        Some(args)
+    }
+
+    /// `true` when the caller may act for `pid`: root, or the pid's owner.
+    pub fn may_act_for(&self, pid: u32) -> bool {
+        let uid = current_uid();
+        uid == 0 || self.pid_owner(pid) == Some(uid)
+    }
+
     pub fn cmdline(&self, pid: u32) -> Option<Vec<String>> {
         let bytes = std::fs::read(self.proc_root.join(pid.to_string()).join("cmdline")).ok()?;
         if bytes.is_empty() {
@@ -302,6 +347,47 @@ pub fn current_uid() -> u32 {
     #[cfg(not(unix))]
     {
         0
+    }
+}
+
+#[cfg(test)]
+mod llama_env_tests {
+    use super::*;
+
+    #[test]
+    fn llama_env_settings_count_but_the_command_line_wins() {
+        let root = std::env::temp_dir().join(format!(
+            "nm-gpu-environ-{}-{}",
+            std::process::id(),
+            unix_now_ms()
+        ));
+        let dir = root.join("4242");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("cmdline"),
+            b"llama-server\0-ngl\0999\0-c\08192\0".as_slice(),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("environ"),
+            b"HOME=/x\0LLAMA_ARG_FIT=on\0".as_slice(),
+        )
+        .unwrap();
+        let host = Host {
+            proc_root: root.clone(),
+            ..Host::default()
+        };
+        let args = host.effective_cmdline(4242).unwrap();
+        assert_eq!(args[1], "--fit=on");
+        assert!(crate::policy::uses_fit(&args));
+        std::fs::write(
+            dir.join("cmdline"),
+            b"llama-server\0-ngl\0999\0-c\08192\0--fit\0off\0".as_slice(),
+        )
+        .unwrap();
+        let args = host.effective_cmdline(4242).unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(!crate::policy::uses_fit(&args));
     }
 }
 

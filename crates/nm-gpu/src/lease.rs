@@ -104,6 +104,11 @@ pub struct ReleaseReport {
 
 /// How long a release request stays in its requester's file.
 pub const RELEASE_KEEP_MS: u64 = 10 * 60 * 1000;
+/// How long a caller waits for the arbiter lock before giving up.
+pub const LOCK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+/// Clock skew tolerated for timestamps written by other processes; a later
+/// timestamp is ignored (it would never expire).
+pub const MAX_FUTURE_SECS: u64 = 60;
 /// At most this many requests are kept per user.
 const RELEASE_KEEP_MAX: usize = 64;
 
@@ -195,6 +200,14 @@ impl LeaseStore {
 
     /// Take the arbiter lock (blocks until it is free).
     pub fn lock_arbiter(&self) -> std::io::Result<ArbiterLock> {
+        self.lock_arbiter_within(LOCK_TIMEOUT)
+    }
+
+    /// As [`Self::lock_arbiter`], giving up after `timeout`.
+    pub fn lock_arbiter_within(
+        &self,
+        timeout: std::time::Duration,
+    ) -> std::io::Result<ArbiterLock> {
         self.ensure_dir()?;
         let path = self.dir.join("arbiter.lock");
         let file = match std::fs::OpenOptions::new()
@@ -212,10 +225,26 @@ impl LeaseStore {
         #[cfg(unix)]
         {
             use std::os::fd::AsRawFd;
-            // SAFETY: the descriptor is valid for the lifetime of `file`.
-            let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
-            if rc != 0 {
-                return Err(std::io::Error::last_os_error());
+            // Any user can open the lock file, so a stuck or hostile holder
+            // must not hang every launcher: give up after `timeout`.
+            let deadline = std::time::Instant::now() + timeout;
+            loop {
+                // SAFETY: the descriptor is valid for the lifetime of `file`.
+                let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+                if rc == 0 {
+                    break;
+                }
+                let error = std::io::Error::last_os_error();
+                if error.raw_os_error() != Some(libc::EWOULDBLOCK) {
+                    return Err(error);
+                }
+                if std::time::Instant::now() >= deadline {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        format!("{} held by another process for {timeout:?}", path.display()),
+                    ));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
             }
         }
         Ok(ArbiterLock { _file: file })
@@ -364,6 +393,7 @@ impl LeaseStore {
             })
             .flatten()
             .filter(|request| request.time_unix_ms > since_unix_ms)
+            .filter(|request| request.time_unix_ms <= unix_now_ms() + MAX_FUTURE_SECS * 1000)
             .filter(|request| request.applies_to(purpose, index, uuid))
             .max_by_key(|request| request.time_unix_ms)
     }
@@ -381,7 +411,9 @@ impl LeaseStore {
                 continue;
             };
             for (uuid, seen) in map {
-                if now.saturating_sub(seen.time_unix) > max_age_secs {
+                if now.saturating_sub(seen.time_unix) > max_age_secs
+                    || seen.time_unix > now + MAX_FUTURE_SECS
+                {
                     continue;
                 }
                 merged
@@ -842,5 +874,61 @@ mod tests {
         let f = Fixture::new("lock");
         drop(f.store.lock_arbiter().unwrap());
         drop(f.store.lock_arbiter().unwrap());
+    }
+
+    #[test]
+    fn a_held_arbiter_lock_times_out_instead_of_hanging() {
+        let f = Fixture::new("locktimeout");
+        // flock locks belong to the open file, so a second open in the same
+        // process conflicts like another process would.
+        let held = f.store.lock_arbiter().unwrap();
+        let started = std::time::Instant::now();
+        let error = f
+            .store
+            .lock_arbiter_within(std::time::Duration::from_millis(200))
+            .err()
+            .expect("the second lock must not be granted");
+        assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+        drop(held);
+        drop(f.store.lock_arbiter().unwrap());
+    }
+
+    #[test]
+    fn timestamps_from_the_future_are_ignored() {
+        let f = Fixture::new("future");
+        let far = unix_now() + 10 * MAX_FUTURE_SECS;
+        let mut planted = BTreeMap::new();
+        planted.insert(
+            "GPU-a".to_string(),
+            GailSeen {
+                mib: 99_999_999,
+                time_unix: far,
+            },
+        );
+        f.store.ensure_dir().unwrap();
+        std::fs::write(
+            f.store.own_file("gail-seen", ".json"),
+            serde_json::to_vec(&planted).unwrap(),
+        )
+        .unwrap();
+        assert!(f.store.gail_seen(3600).is_empty());
+        let request = ReleaseRequest {
+            time_unix_ms: far * 1000,
+            purpose: None,
+            device: None,
+            requester_pid: 1,
+            uid: current_uid(),
+        };
+        std::fs::write(
+            f.store.own_file("release", ".req"),
+            serde_json::to_vec(&vec![request]).unwrap(),
+        )
+        .unwrap();
+        assert!(
+            f.store
+                .release_requested_since(0, "aarnn", Some(0), Some("GPU-a"))
+                .is_none()
+        );
     }
 }

@@ -114,7 +114,10 @@ pub fn parse_compute_apps(text: &str) -> Vec<SmiAppRow> {
             if fields.len() != 4 {
                 return None;
             }
-            let pid = number::<u32>(fields[1])?;
+            // A pid nvidia-smi cannot report ([N/A]) is kept as 0, so the
+            // policy treats the process as unidentifiable instead of
+            // never seeing it.
+            let pid = number::<u32>(fields[1]).unwrap_or(0);
             Some(SmiAppRow {
                 gpu_uuid: fields[0].trim().to_string(),
                 pid,
