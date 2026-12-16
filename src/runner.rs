@@ -14017,7 +14017,7 @@ impl Runner {
                 &mut self.cl_w_out_dirty,
             ),
         };
-        Self::run_cl_plasticity_matrix(
+        let ok = Self::run_cl_plasticity_matrix(
             &cl,
             weights,
             buffer,
@@ -14035,7 +14035,14 @@ impl Runner {
             step.w_min,
             step.w_max,
             rule,
-        )
+        );
+        // A launch that failed after the kernel ran (a failed readback)
+        // leaves learned weights on the device and the old ones on the host,
+        // which the reference then updates: upload the host copy next time.
+        if !ok {
+            *dirty = true;
+        }
+        ok
     }
 
     /// CPU long-term plasticity of one learning matrix, in place and
