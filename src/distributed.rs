@@ -4701,10 +4701,10 @@ pub struct StartupRegistration {
     pub retry: StartupRetryPolicy,
 }
 
-/// How a startup network whose build failed for a reason its files may
-/// stop giving (unreadable or missing, NFS not mounted yet, replaced while
-/// it was read) is built again: after `first`, doubling up to `max`, for
-/// as long as it is pending.
+/// How often a failed startup network is tried again while it is pending:
+/// after `first`, doubling up to `max`. A network whose files could not be
+/// read is built again on each tick; one whose files were read but do not
+/// build only has its files checked for a change ([`StartupRetry`]).
 #[derive(Clone, Copy, Debug)]
 pub struct StartupRetryPolicy {
     pub first: Duration,
@@ -4721,52 +4721,196 @@ impl Default for StartupRetryPolicy {
 }
 
 impl StartupRetryPolicy {
-    /// The wait after the `failures`-th failure in a row.
-    pub fn delay(&self, failures: u32) -> Duration {
-        let doublings = failures.saturating_sub(1).min(20);
+    /// The wait after the `ticks`-th tick in a row.
+    pub fn delay(&self, ticks: u32) -> Duration {
+        let doublings = ticks.saturating_sub(1).min(20);
         self.first
             .saturating_mul(1u32 << doublings)
             .min(self.max.max(self.first))
     }
 }
 
-/// Why a startup network could not be built. `retry`: whatever depends on
-/// its files is tried again (a file that is unreadable, missing, not on
-/// NFS yet, replaced while it was read, or does not decode now); a panic
-/// or a builder inconsistency is not. Errors of the specs and settings
-/// alone never get here: they stop the start when the networks are
-/// planned, before any network is registered.
+/// Why a startup network's build failed: a small fixed set (the metrics'
+/// `reason` label); the full text is in the cluster status and the logs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StartupFailureKind {
+    /// A file it names is not there (yet): no such file or directory, an
+    /// NFS export not mounted.
+    FilesMissing,
+    /// A file could not be opened or read (permission, an I/O error).
+    Io,
+    /// A file it read does not decode.
+    Decode,
+    /// Its I/O contract does not parse, or the checkpoint cannot be
+    /// aligned with it.
+    Contract,
+    /// A legacy file could not be migrated, or the migration not written.
+    Migration,
+    /// Its startup thread could not be started.
+    Spawn,
+    /// Its build panicked.
+    Panic,
+    /// Its builder produced another network.
+    Builder,
+}
+
+impl StartupFailureKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::FilesMissing => "files_missing",
+            Self::Io => "io",
+            Self::Decode => "decode",
+            Self::Contract => "contract",
+            Self::Migration => "migration",
+            Self::Spawn => "spawn",
+            Self::Panic => "panic",
+            Self::Builder => "builder",
+        }
+    }
+}
+
+/// The length and modification time of a startup network's input files
+/// (`None` where one is missing), taken before a build reads them: a build
+/// that failed on what it read is tried again once this changes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StartupInputFingerprint(Vec<(PathBuf, Option<StartupInputSeen>)>);
+
+/// A startup input file's length and modification time.
+type StartupInputSeen = (u64, Option<std::time::SystemTime>);
+
+impl StartupInputFingerprint {
+    /// Blocking (a stat of each file): their fingerprint now.
+    pub fn of<P: Into<PathBuf>>(paths: impl IntoIterator<Item = P>) -> Self {
+        let mut paths = paths.into_iter().map(Into::into).collect::<Vec<_>>();
+        paths.sort();
+        paths.dedup();
+        Self(
+            paths
+                .into_iter()
+                .map(|path| {
+                    let seen = std::fs::metadata(&path)
+                        .ok()
+                        .map(|metadata| (metadata.len(), metadata.modified().ok()));
+                    (path, seen)
+                })
+                .collect(),
+        )
+    }
+
+    /// Blocking: the same files' fingerprint now.
+    pub fn current(&self) -> Self {
+        Self::of(self.0.iter().map(|(path, _)| path.clone()))
+    }
+}
+
+/// When a startup network whose build failed is built again, while it is
+/// pending.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum StartupRetry {
+    /// Its files could not be read, or its thread not started (not there
+    /// yet, NFS not mounted, a failed read): it is built again on every
+    /// tick of the backoff. Nothing large was read.
+    Backoff,
+    /// What it read does not build (it does not decode or align, its
+    /// contract does not parse, its migration failed): it is built again
+    /// only once one of these files changes, checked cheaply on every tick.
+    /// Reading (and decoding) it again unchanged would only fail again.
+    OnChange(StartupInputFingerprint),
+    /// Never (a panic, a builder inconsistency): it runs once the
+    /// orchestrator restarts.
+    Never,
+}
+
+/// Why a startup network could not be built, and when it is tried again.
+/// Errors of the specs and settings alone never get here: they stop the
+/// start when the networks are planned, before any network is registered.
 #[derive(Clone, Debug)]
 pub struct StartupBuildFailure {
     pub reason: String,
-    pub retry: bool,
+    pub kind: StartupFailureKind,
+    pub retry: StartupRetry,
 }
 
 impl StartupBuildFailure {
-    pub fn retry(reason: impl Into<String>) -> Self {
+    /// Built again with backoff ([`StartupRetry::Backoff`]).
+    pub fn backoff(kind: StartupFailureKind, reason: impl Into<String>) -> Self {
         Self {
             reason: reason.into(),
-            retry: true,
+            kind,
+            retry: StartupRetry::Backoff,
         }
     }
 
-    pub fn fatal(reason: impl Into<String>) -> Self {
+    /// Built again once `inputs` change ([`StartupRetry::OnChange`]).
+    pub fn on_change(
+        kind: StartupFailureKind,
+        reason: impl Into<String>,
+        inputs: StartupInputFingerprint,
+    ) -> Self {
         Self {
             reason: reason.into(),
-            retry: false,
+            kind,
+            retry: StartupRetry::OnChange(inputs),
+        }
+    }
+
+    /// Never built again by this orchestrator.
+    pub fn fatal(kind: StartupFailureKind, reason: impl Into<String>) -> Self {
+        Self {
+            reason: reason.into(),
+            kind,
+            retry: StartupRetry::Never,
+        }
+    }
+
+    /// What the network waits for after this failure.
+    pub fn waiting(&self) -> StartupWait {
+        match self.retry {
+            StartupRetry::Backoff => StartupWait::Files,
+            StartupRetry::OnChange(_) => StartupWait::Change,
+            StartupRetry::Never => StartupWait::Restart,
+        }
+    }
+}
+
+/// What a pending startup network waits for (cluster status, metrics).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum StartupWait {
+    /// It has not failed: it is being built, or waits for its share of the
+    /// startup memory budget or for its forced restore.
+    #[default]
+    Build,
+    /// Its files could not be read: it is built again with backoff.
+    Files,
+    /// What it read does not build: it is built again once its files
+    /// change.
+    Change,
+    /// It is not built again until the orchestrator restarts.
+    Restart,
+}
+
+impl StartupWait {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Build => "build",
+            Self::Files => "files",
+            Self::Change => "change",
+            Self::Restart => "restart",
         }
     }
 }
 
 /// A pending startup network's failed builds, as the cluster status and
 /// the metrics publish them.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct StartupFailureRecord {
     pub attempts: u32,
     pub last_error: String,
+    pub kind: StartupFailureKind,
+    pub waiting: StartupWait,
     pub last_failure_ms: u64,
-    /// When it is built again (`None`: it is not; it runs once its files
-    /// are fixed and the orchestrator restarted).
+    /// When it is built again, or its files next checked for a change
+    /// (`None`: it is not; it runs once the orchestrator restarts).
     pub next_retry_ms: Option<u64>,
 }
 
@@ -4774,8 +4918,8 @@ pub struct StartupFailureRecord {
 #[derive(Debug, PartialEq, Eq)]
 pub enum StartupOutcome {
     Registered,
-    /// It failed for a reason its files may stop giving: it is built again
-    /// in the background, and stays pending meanwhile.
+    /// It failed, and is built again in the background (with backoff, or
+    /// once its files change); it stays pending meanwhile.
     Retrying,
     /// It failed for good: it stays pending, never registered with
     /// defaults.
@@ -5793,20 +5937,39 @@ pub fn startup_prepare_weight_mb(bytes: usize, held: bool, budget_mb: u32) -> u3
 }
 
 /// The startup preparation memory budget ([`startup_prepare_budget_mb`]),
-/// shared by every startup network's thread. A small payload (at most
-/// `small_bytes`, the size up to which the orchestrator holds a startup
-/// snapshot) is counted but never waits: the shared brain never queues
-/// behind a fly, nor behind an oversize payload that took the whole budget.
-/// A large one waits until it fits beside what is in use (first fit: one
-/// that fits starts even while a larger one waits; a FIFO semaphore would
-/// queue it behind that one). Blocking: taken on a network's own startup
-/// thread, never on the async runtime.
+/// shared by every startup network's thread. A share is taken before a
+/// network's files are read and covers what it holds: the file's text and
+/// its copies, and, before a resize, the estimated decode and import peak.
+///
+/// * A small payload (the caller says so: at most the size up to which the
+///   orchestrator holds a startup snapshot) is counted but never waits: the
+///   shared brain never queues behind a fly, nor behind an oversize payload
+///   that took the whole budget.
+/// * A large one waits until it fits beside what is in use (first fit: one
+///   that fits starts even while a larger one waits; a FIFO semaphore would
+///   queue it behind that one).
+/// * Growing a large share (a resize) takes the one grow token: its holder
+///   keeps its share (and its text) and waits only for the difference, and
+///   no new large share is taken meanwhile. Another share that must grow
+///   then is not grown: it is given back and its holder drops its text
+///   ([`StartupGrowth::Yielded`]) and reads it again later. Nobody who
+///   holds a share waits for another share, so this never deadlocks, and
+///   what the large shares hold stays within the budget.
+///
+/// Blocking: taken on a network's own startup thread, never on the async
+/// runtime.
 #[derive(Debug)]
 pub struct StartupPrepareBudget {
     budget_mb: u64,
-    small_bytes: u64,
-    used_mb: std::sync::Mutex<u64>,
+    state: std::sync::Mutex<StartupBudgetState>,
     freed: std::sync::Condvar,
+}
+
+#[derive(Debug, Default)]
+struct StartupBudgetState {
+    used_mb: u64,
+    /// A share is growing (the grow token is taken).
+    growing: bool,
 }
 
 /// Budget a startup network holds while it is read and prepared; given
@@ -5817,28 +5980,37 @@ pub struct StartupPreparePermit {
     mb: u64,
 }
 
+/// Whether a share grew ([`StartupPrepareBudget::grow`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[must_use]
+pub enum StartupGrowth {
+    Grown,
+    /// Another share is growing: this one is not grown. Its holder drops
+    /// the permit and its text, and takes the larger share before reading
+    /// the file again.
+    Yielded,
+}
+
 impl StartupPrepareBudget {
-    pub fn new(budget_mb: u32, small_bytes: usize) -> Arc<Self> {
+    pub fn new(budget_mb: u32) -> Arc<Self> {
         Arc::new(Self {
             budget_mb: u64::from(budget_mb.max(1)),
-            small_bytes: small_bytes as u64,
-            used_mb: std::sync::Mutex::new(0),
+            state: std::sync::Mutex::new(StartupBudgetState::default()),
             freed: std::sync::Condvar::new(),
         })
     }
 
-    /// The share for a startup payload of `bytes`, held or not
-    /// ([`startup_prepare_weight_mb`]).
-    pub fn acquire(self: &Arc<Self>, bytes: usize, held: bool) -> StartupPreparePermit {
-        let copies = if held { 2 } else { 1 };
-        self.acquire_share(bytes as u64 * copies, bytes as u64 <= self.small_bytes)
-    }
-
     /// Takes a share of `share_bytes`: at once when `small`, otherwise once
-    /// it fits beside the shares in use.
+    /// it fits beside the shares in use and no share is growing.
     pub fn acquire_share(self: &Arc<Self>, share_bytes: u64, small: bool) -> StartupPreparePermit {
-        let mb = startup_share_mb(share_bytes, self.budget_mb);
-        self.take(mb, small);
+        let mb = if share_bytes == 0 {
+            0
+        } else {
+            startup_share_mb(share_bytes, self.budget_mb)
+        };
+        if mb > 0 {
+            self.take(mb, small);
+        }
         StartupPreparePermit {
             budget: Arc::clone(self),
             mb,
@@ -5846,67 +6018,152 @@ impl StartupPrepareBudget {
     }
 
     /// Grows `permit` to `share_bytes` (a resize decodes the whole
-    /// checkpoint and builds a runner). A large share is given back first,
-    /// then the larger one is waited for, so two growing networks never
-    /// hold a share each while waiting for the other's; a small one grows
-    /// at once.
+    /// checkpoint and builds a runner). A small share grows at once. A large
+    /// one takes the grow token, keeps what it holds and waits for the
+    /// difference; while another share holds the token it is not grown
+    /// ([`StartupGrowth::Yielded`]).
     pub fn grow(
         self: &Arc<Self>,
         permit: &mut StartupPreparePermit,
         share_bytes: u64,
         small: bool,
-    ) {
+    ) -> StartupGrowth {
         let mb = startup_share_mb(share_bytes, self.budget_mb);
         if mb <= permit.mb {
-            return;
+            return StartupGrowth::Grown;
         }
-        if small {
-            self.take(mb - permit.mb, true);
-        } else {
-            self.give_back(permit.mb);
-            permit.mb = 0;
-            self.take(mb, false);
+        let extra = mb - permit.mb;
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !small {
+            if state.growing {
+                return StartupGrowth::Yielded;
+            }
+            state.growing = true;
+            while state.used_mb + extra > self.budget_mb {
+                state = self
+                    .freed
+                    .wait(state)
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+            }
+            state.growing = false;
         }
+        state.used_mb += extra;
+        drop(state);
+        // The token is free again: large shares that waited for it go on.
+        self.freed.notify_all();
         permit.mb = mb;
+        StartupGrowth::Grown
     }
 
     fn take(&self, mb: u64, small: bool) {
-        let mut used = self
-            .used_mb
+        let mut state = self
+            .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        while !small && *used + mb > self.budget_mb {
-            used = self
+        while !small && (state.growing || state.used_mb + mb > self.budget_mb) {
+            state = self
                 .freed
-                .wait(used)
+                .wait(state)
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
         }
-        *used += mb;
+        state.used_mb += mb;
     }
 
     fn give_back(&self, mb: u64) {
-        let mut used = self
-            .used_mb
+        let mut state = self
+            .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        *used = used.saturating_sub(mb);
-        drop(used);
+        state.used_mb = state.used_mb.saturating_sub(mb);
+        drop(state);
         self.freed.notify_all();
+    }
+
+    /// Whether a share is growing (holds the grow token).
+    #[cfg(test)]
+    fn growing(&self) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .growing
     }
 
     /// Megabytes in use now (small shares may take it past the budget).
     #[cfg(test)]
-    fn used_mb(&self) -> u64 {
-        *self
-            .used_mb
+    pub(crate) fn used_mb(&self) -> u64 {
+        self.state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .used_mb
     }
 }
 
 impl Drop for StartupPreparePermit {
     fn drop(&mut self) {
         self.budget.give_back(self.mb);
+    }
+}
+
+/// How long a check of a pending startup network's files may take before
+/// the tick goes on without it (a stat on a hung hard NFS mount never
+/// returns).
+const STARTUP_INPUT_PROBE_WAIT: Duration = Duration::from_secs(30);
+
+/// The current fingerprint of `seen`'s files, taken off the async workers.
+/// `None` when it did not answer within [`STARTUP_INPUT_PROBE_WAIT`]: that
+/// stat (stuck in the kernel, it cannot be killed) is kept in `probe` and
+/// awaited on later ticks instead of starting another.
+async fn probe_startup_inputs(
+    seen: &StartupInputFingerprint,
+    probe: &mut Option<tokio::task::JoinHandle<StartupInputFingerprint>>,
+) -> Option<StartupInputFingerprint> {
+    let mut handle = match probe.take() {
+        Some(handle) => handle,
+        None => {
+            let seen = seen.clone();
+            tokio::task::spawn_blocking(move || seen.current())
+        }
+    };
+    match tokio::time::timeout(STARTUP_INPUT_PROBE_WAIT, &mut handle).await {
+        Ok(Ok(now)) => Some(now),
+        Ok(Err(_)) => None,
+        Err(_) => {
+            *probe = Some(handle);
+            None
+        }
+    }
+}
+
+/// Why a startup thread gave no result ([`run_on_startup_thread`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum StartupThreadError {
+    /// No thread could be started (`EAGAIN`: too many threads now).
+    Spawn(String),
+    /// The work panicked, or its thread ended without a result.
+    Panicked(String),
+}
+
+impl std::fmt::Display for StartupThreadError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Spawn(reason) | Self::Panicked(reason) => f.write_str(reason),
+        }
+    }
+}
+
+/// A startup thread that gave no result: one that could not be started
+/// (`EAGAIN`) is tried again with backoff, a panic never.
+fn startup_thread_failure(error: StartupThreadError) -> StartupBuildFailure {
+    match error {
+        StartupThreadError::Spawn(reason) => {
+            StartupBuildFailure::backoff(StartupFailureKind::Spawn, reason)
+        }
+        StartupThreadError::Panicked(reason) => {
+            StartupBuildFailure::fatal(StartupFailureKind::Panic, reason)
+        }
     }
 }
 
@@ -5917,7 +6174,7 @@ impl Drop for StartupPreparePermit {
 pub async fn run_on_startup_thread<R: Send + 'static>(
     network_id: &str,
     work: impl FnOnce() -> R + Send + 'static,
-) -> Result<R, String> {
+) -> Result<R, StartupThreadError> {
     let (done, result) = tokio::sync::oneshot::channel();
     // Linux keeps 15 bytes of a thread name.
     let name: String = format!("nm-start-{network_id}")
@@ -5932,19 +6189,25 @@ pub async fn run_on_startup_thread<R: Send + 'static>(
             let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(work));
             let _ = done.send(outcome);
         })
-        .map_err(|error| format!("no startup thread could be started: {error}"))?;
+        .map_err(|error| {
+            StartupThreadError::Spawn(format!("no startup thread could be started: {error}"))
+        })?;
     match result.await {
         Ok(Ok(value)) => Ok(value),
-        Ok(Err(panic)) => Err(panic
-            .downcast_ref::<&str>()
-            .map(|reason| format!("its preparation panicked: {reason}"))
-            .or_else(|| {
-                panic
-                    .downcast_ref::<String>()
-                    .map(|reason| format!("its preparation panicked: {reason}"))
-            })
-            .unwrap_or_else(|| "its preparation panicked".to_owned())),
-        Err(_) => Err("its startup thread ended without a result".to_owned()),
+        Ok(Err(panic)) => Err(StartupThreadError::Panicked(
+            panic
+                .downcast_ref::<&str>()
+                .map(|reason| format!("its preparation panicked: {reason}"))
+                .or_else(|| {
+                    panic
+                        .downcast_ref::<String>()
+                        .map(|reason| format!("its preparation panicked: {reason}"))
+                })
+                .unwrap_or_else(|| "its preparation panicked".to_owned()),
+        )),
+        Err(_) => Err(StartupThreadError::Panicked(
+            "its startup thread ended without a result".to_owned(),
+        )),
     }
 }
 
@@ -8438,8 +8701,12 @@ impl DistributedNode {
 
     /// Install the orchestrator's shadow feeds from the environment (off
     /// when unset): `NM_ORCHESTRATOR_SHADOW_FEEDS_FILE`, watched for changes,
-    /// takes precedence over the inline `NM_ORCHESTRATOR_SHADOW_FEEDS`. Call
-    /// after the startup networks are registered.
+    /// takes precedence over the inline `NM_ORCHESTRATOR_SHADOW_FEEDS`. The
+    /// orchestrator installs them once its startup networks are pending
+    /// (before any is built): a route copies nothing until both of its
+    /// networks are registered, and is checked when the last of them
+    /// registers ([`Self::publish_startup_network`]), so no route waits for
+    /// another network's build.
     pub async fn install_shadow_feeds_from_env(&self) {
         let queue_capacity = crate::shadow_feed::queue_capacity_from_env();
         let file = std::env::var(crate::shadow_feed::SHADOW_FEEDS_FILE_ENV)
@@ -8467,13 +8734,15 @@ impl DistributedNode {
 
     /// Log an `[alert]` for each route whose networks are not registered or
     /// whose `sensory_channels` differs from the source's configured width.
+    /// A route naming a startup network still being built is checked when
+    /// that network registers ([`Self::alert_shadow_routes_of`]).
     async fn alert_unmatched_shadow_routes(&self, config: &crate::shadow_feed::ShadowFeedConfig) {
         if config.is_empty() {
             return;
         }
-        let widths = {
+        let (widths, pending) = {
             let state = self.state.read().await;
-            state
+            let widths = state
                 .network_registry
                 .iter()
                 .map(|(network_id, status)| {
@@ -8481,11 +8750,46 @@ impl DistributedNode {
                         .map_or(0, |config| config.num_sensory_neurons);
                     (network_id.clone(), width)
                 })
-                .collect::<BTreeMap<_, _>>()
+                .collect::<BTreeMap<_, _>>();
+            (widths, state.startup_pending.clone())
         };
-        for alert in config.check_against(&widths) {
+        let checked = crate::shadow_feed::ShadowFeedConfig {
+            routes: config
+                .routes
+                .iter()
+                .filter(|route| {
+                    !pending.contains(&route.source) && !pending.contains(&route.shadow)
+                })
+                .cloned()
+                .collect(),
+            rejected: Vec::new(),
+        };
+        for alert in checked.check_against(&widths) {
             nm_err!("[alert] {}", alert);
         }
+    }
+
+    /// The installed shadow routes naming `network_id`, checked once it is
+    /// registered (each when the last of its networks registers).
+    async fn alert_shadow_routes_of(&self, network_id: &str) {
+        let routes = self
+            .shadow_feeds
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .config()
+            .routes
+            .iter()
+            .filter(|route| route.source == network_id || route.shadow == network_id)
+            .cloned()
+            .collect::<Vec<_>>();
+        if routes.is_empty() {
+            return;
+        }
+        self.alert_unmatched_shadow_routes(&crate::shadow_feed::ShadowFeedConfig {
+            routes,
+            rejected: Vec::new(),
+        })
+        .await;
     }
 
     /// Install the shadow feeds from the file at `path`, then re-read it
@@ -11554,8 +11858,12 @@ pub struct PlacementHold {
     pub settle: Option<PlacementSettle>,
     /// The end of the settle window the startup opened: nodes found to be
     /// needed later (a startup network's layer count, its forced restores)
-    /// are waited for until then too.
+    /// are waited for until then too, while placement has not run.
     pub window_end: Option<std::time::Instant>,
+    /// A placement pass has run with registered networks and joined nodes:
+    /// the settle window is never opened again (running networks never
+    /// wait for nodes a later startup network names).
+    pub placed: bool,
 }
 
 #[derive(Debug)]
@@ -11966,6 +12274,13 @@ impl NodeState {
                     next_retry_ms: failure
                         .and_then(|failure| failure.next_retry_ms)
                         .unwrap_or(0),
+                    waiting: failure
+                        .map_or(StartupWait::Build, |failure| failure.waiting)
+                        .label()
+                        .to_owned(),
+                    reason: failure
+                        .map_or("", |failure| failure.kind.label())
+                        .to_owned(),
                 }
             })
             .collect()
@@ -12145,12 +12460,21 @@ impl NodeState {
     /// installed), within the settle window the startup opened: a node
     /// found to be needed now is waited for as if it had been named from
     /// the start (it was, when every startup network registered at once).
+    /// Only while placement has not run: once it has placed registered
+    /// networks the window is not opened again, since a held placement
+    /// would stop their rebalancing for nodes only a later startup network
+    /// needs. That network is then placed without waiting for them, as any
+    /// network registered after the window is.
     pub fn refresh_placement_settle(&mut self) {
         let Some(window_end) = self.placement_hold.window_end else {
             return;
         };
         let now = std::time::Instant::now();
         if now >= window_end {
+            self.placement_hold.window_end = None;
+            return;
+        }
+        if self.placement_hold.settle.is_none() && self.placement_hold.placed {
             self.placement_hold.window_end = None;
             return;
         }
@@ -12809,11 +13133,10 @@ fn managed_network_resource_snapshot(
 /// A Prometheus gauge read from a worker's heartbeat: name, help, value.
 type NetworkResourceGauge = (&'static str, &'static str, fn(&NetworkResources) -> f64);
 
-/// Per-network step gaps and depth the workers report in their heartbeats
-/// (`crate::step_watch`), as Prometheus text with `network` and `node`
-/// labels.
 /// Prometheus families for the orchestrator's startup networks that are
-/// not registered yet: a missing shared brain is visible, with why.
+/// not registered yet: a missing shared brain is visible, with what it
+/// waits for and why. `reason` is a failure category (the full text is in
+/// the cluster status and the logs), so the label set stays small.
 fn startup_pending_prometheus(pending: &[proto::StartupPendingNetwork]) -> String {
     use std::fmt::Write;
     let esc = |value: &str| {
@@ -12837,16 +13160,26 @@ fn startup_pending_prometheus(pending: &[proto::StartupPendingNetwork]) -> Strin
     }
     let _ = writeln!(
         out,
-        "# HELP aarnn_startup_network_pending A startup network not registered yet, with its last build failure (empty: none failed yet) and whether it is built again."
+        "# HELP aarnn_startup_network_pending A startup network not registered yet: what it waits for (build, files, change, restart) and its last failure's category (none: none failed yet)."
     );
     let _ = writeln!(out, "# TYPE aarnn_startup_network_pending gauge");
     for network in pending {
+        let waiting = if network.waiting.is_empty() {
+            StartupWait::Build.label()
+        } else {
+            network.waiting.as_str()
+        };
+        let reason = if network.reason.is_empty() {
+            "none"
+        } else {
+            network.reason.as_str()
+        };
         let _ = writeln!(
             out,
-            "aarnn_startup_network_pending{{network=\"{}\",retrying=\"{}\",reason=\"{}\"}} 1",
+            "aarnn_startup_network_pending{{network=\"{}\",waiting=\"{}\",reason=\"{}\"}} 1",
             esc(&network.network_id),
-            network.next_retry_ms > 0,
-            esc(&network.last_error)
+            esc(waiting),
+            esc(reason)
         );
     }
     let _ = writeln!(
@@ -12865,6 +13198,9 @@ fn startup_pending_prometheus(pending: &[proto::StartupPendingNetwork]) -> Strin
     out
 }
 
+/// Per-network step gaps and depth the workers report in their heartbeats
+/// (`crate::step_watch`), as Prometheus text with `network` and `node`
+/// labels.
 fn network_step_watch_prometheus(
     metrics: &HashMap<String, HashMap<String, NetworkResources>>,
 ) -> String {
@@ -18706,12 +19042,14 @@ impl DistributedNode {
     }
 
     /// Registers one prepared startup network (a brief write lock: nothing
-    /// is parsed) and places it.
+    /// is parsed) and places it. The shadow feeds naming it are checked now
+    /// that it is registered.
     pub async fn publish_startup_network(
         &self,
         prepared: PreparedStartupNetwork,
         settings: StartupRegistration,
     ) {
+        let network_id = prepared.network.network_id.clone();
         self.state.write().await.register_startup_network(
             prepared,
             settings.current_dt,
@@ -18719,6 +19057,7 @@ impl DistributedNode {
             settings.distribute,
         );
         self.rebalance_networks().await;
+        self.alert_shadow_routes_of(&network_id).await;
     }
 
     /// One startup network end to end: `prepare` builds and prepares it on
@@ -18729,10 +19068,11 @@ impl DistributedNode {
     /// installed; it is built (its restore point chosen) and registered once
     /// that is done. A network that could not be built is never registered,
     /// and stays pending (no worker report auto-registers it with default
-    /// settings): never a fresh network in place of a broken checkpoint. A
-    /// failure its files may stop giving ([`StartupBuildFailure::retry`]) is
-    /// built again in the background, with backoff, while it is pending;
-    /// each failure is in the cluster status and the metrics.
+    /// settings): never a fresh network in place of a broken checkpoint.
+    /// While it is pending it is built again in the background as its
+    /// failure says ([`StartupRetry`]): with backoff when its files could
+    /// not be read, once they change when what it read does not build, or
+    /// never. Each failure is in the cluster status and the metrics.
     pub async fn run_startup_network(
         &self,
         network_id: String,
@@ -18740,45 +19080,52 @@ impl DistributedNode {
         gate: Option<tokio::sync::watch::Receiver<bool>>,
         prepare: StartupPrepareFn,
     ) -> StartupOutcome {
-        match self
-            .attempt_startup_network(&network_id, settings, gate.clone(), &prepare)
+        let failure = match self
+            .attempt_startup_network(&network_id, settings, gate.clone(), &prepare, 1)
             .await
         {
-            Ok(()) => StartupOutcome::Registered,
-            Err(failure) if failure.retry => {
-                let node = self.clone();
-                let retry_id = network_id.clone();
-                let retries = tokio::spawn(async move {
-                    node.retry_startup_network(retry_id, settings, gate, prepare)
-                        .await;
-                });
-                tokio::spawn(async move {
-                    if let Err(error) = retries.await {
-                        nm_err!(
-                            "[alert] Startup network {}: its retries ended abnormally ({}); it stays pending until the orchestrator restarts",
-                            network_id,
-                            error
-                        );
-                    }
-                });
-                StartupOutcome::Retrying
-            }
-            Err(failure) => StartupOutcome::Failed(failure.reason),
+            Ok(()) => return StartupOutcome::Registered,
+            Err(failure) => failure,
+        };
+        if failure.retry == StartupRetry::Never {
+            return StartupOutcome::Failed(failure.reason);
         }
+        let node = self.clone();
+        let retry_id = network_id.clone();
+        let retries = tokio::spawn(async move {
+            node.retry_startup_network(retry_id, settings, gate, prepare, failure.retry)
+                .await;
+        });
+        tokio::spawn(async move {
+            if let Err(error) = retries.await {
+                nm_err!(
+                    "[alert] Startup network {}: its retries ended abnormally ({}); it stays pending until the orchestrator restarts",
+                    network_id,
+                    error
+                );
+            }
+        });
+        StartupOutcome::Retrying
     }
 
-    /// Builds a startup network again after each retryable failure, waiting
-    /// longer each time ([`StartupRetryPolicy`]), while it is still pending.
+    /// Builds a startup network again while it is still pending, on every
+    /// tick of the backoff ([`StartupRetryPolicy`]) as its last failure
+    /// says: at once after a failure to read its files, only once its files
+    /// changed after a failure on what it read (an unchanged file would be
+    /// read, and maybe decoded in full, only to fail again).
     async fn retry_startup_network(
         &self,
         network_id: String,
         settings: StartupRegistration,
         gate: Option<tokio::sync::watch::Receiver<bool>>,
         prepare: StartupPrepareFn,
+        mut retry: StartupRetry,
     ) {
-        let mut failures = 1;
+        let mut ticks = 1u32;
+        let mut probe = None;
         loop {
-            tokio::time::sleep(settings.retry.delay(failures)).await;
+            tokio::time::sleep(settings.retry.delay(ticks)).await;
+            ticks = ticks.saturating_add(1);
             {
                 let state = self.state.read().await;
                 if !state.startup_pending.contains(&network_id)
@@ -18787,25 +19134,37 @@ impl DistributedNode {
                     return;
                 }
             }
+            if let StartupRetry::OnChange(seen) = &retry {
+                let changed = probe_startup_inputs(seen, &mut probe)
+                    .await
+                    .is_some_and(|now| now != *seen);
+                if !changed {
+                    self.note_startup_check(&network_id, settings.retry.delay(ticks))
+                        .await;
+                    continue;
+                }
+            }
             match self
-                .attempt_startup_network(&network_id, settings, gate.clone(), &prepare)
+                .attempt_startup_network(&network_id, settings, gate.clone(), &prepare, ticks)
                 .await
             {
                 Ok(()) => return,
-                Err(failure) if failure.retry => failures += 1,
-                Err(_) => return,
+                Err(failure) if failure.retry == StartupRetry::Never => return,
+                Err(failure) => retry = failure.retry,
             }
         }
     }
 
     /// One build of a startup network; a failure is recorded (status,
-    /// metrics) and said with an `[alert]`.
+    /// metrics) and said with an `[alert]`, with when it is next tried
+    /// (`ticks`: the backoff tick that follows).
     async fn attempt_startup_network(
         &self,
         network_id: &str,
         settings: StartupRegistration,
         gate: Option<tokio::sync::watch::Receiver<bool>>,
         prepare: &StartupPrepareFn,
+        ticks: u32,
     ) -> Result<(), StartupBuildFailure> {
         // A forced restore changes which backup is this network's restore
         // point: the build reads the catalog only once it is installed and
@@ -18817,17 +19176,20 @@ impl DistributedNode {
         let work = Arc::clone(prepare);
         let prepared = match run_on_startup_thread(network_id, move || work()).await {
             Ok(Ok(prepared)) if prepared.network.network_id == network_id => Ok(prepared),
-            Ok(Ok(prepared)) => Err(StartupBuildFailure::fatal(format!(
-                "its builder produced network {}",
-                prepared.network.network_id
-            ))),
+            Ok(Ok(prepared)) => Err(StartupBuildFailure::fatal(
+                StartupFailureKind::Builder,
+                format!(
+                    "its builder produced network {}",
+                    prepared.network.network_id
+                ),
+            )),
             Ok(Err(failure)) => Err(failure),
-            Err(panic) => Err(StartupBuildFailure::fatal(panic)),
+            Err(error) => Err(startup_thread_failure(error)),
         };
         let prepared = match prepared {
             Ok(prepared) => prepared,
             Err(failure) => {
-                self.record_startup_failure(network_id, &failure, settings.retry)
+                self.record_startup_failure(network_id, &failure, settings.retry.delay(ticks))
                     .await;
                 return Err(failure);
             }
@@ -18847,36 +19209,72 @@ impl DistributedNode {
         &self,
         network_id: &str,
         failure: &StartupBuildFailure,
-        retry: StartupRetryPolicy,
+        next: Duration,
     ) {
         let now_ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |elapsed| elapsed.as_millis() as u64);
+        let waiting = failure.waiting();
+        let next = (waiting != StartupWait::Restart).then_some(next);
         let mut state = self.state.write().await;
-        let record = state
+        let attempts = state
             .startup_failures
-            .entry(network_id.to_owned())
-            .or_default();
-        record.attempts += 1;
-        record.last_error = failure.reason.clone();
-        record.last_failure_ms = now_ms;
-        let delay = failure.retry.then(|| retry.delay(record.attempts));
-        record.next_retry_ms = delay.map(|delay| now_ms + delay.as_millis() as u64);
-        let attempts = record.attempts;
+            .get(network_id)
+            .map_or(0, |record| record.attempts)
+            + 1;
+        state.startup_failures.insert(
+            network_id.to_owned(),
+            StartupFailureRecord {
+                attempts,
+                last_error: failure.reason.clone(),
+                kind: failure.kind,
+                waiting,
+                last_failure_ms: now_ms,
+                next_retry_ms: next.map(|next| now_ms + next.as_millis() as u64),
+            },
+        );
         drop(state);
-        match delay {
-            Some(delay) => nm_err!(
-                "[alert] Startup network {} is not registered: {} (attempt {}); every other network goes on, and this one is built again in {} s",
+        let reason = failure.kind.label();
+        match (waiting, next) {
+            (StartupWait::Change, Some(next)) => nm_err!(
+                "[alert] Startup network {} is not registered ({}): {} (attempt {}); every other network goes on, and this one is built again once its files change (checked again in {} s)",
                 network_id,
+                reason,
                 failure.reason,
                 attempts,
-                delay.as_secs()
+                next.as_secs()
             ),
-            None => nm_err!(
-                "[alert] Startup network {} is not registered: {}; every other network goes on, and this one runs only once its files are fixed and the orchestrator restarted",
+            (_, Some(next)) => nm_err!(
+                "[alert] Startup network {} is not registered ({}): {} (attempt {}); every other network goes on, and this one is built again in {} s",
                 network_id,
+                reason,
+                failure.reason,
+                attempts,
+                next.as_secs()
+            ),
+            (_, None) => nm_err!(
+                "[alert] Startup network {} is not registered ({}): {}; every other network goes on, and this one runs only once the orchestrator restarts",
+                network_id,
+                reason,
                 failure.reason
             ),
+        }
+    }
+
+    /// A pending network's files were checked and have not changed: when
+    /// they are checked next (status, metrics).
+    async fn note_startup_check(&self, network_id: &str, next: Duration) {
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |elapsed| elapsed.as_millis() as u64);
+        if let Some(record) = self
+            .state
+            .write()
+            .await
+            .startup_failures
+            .get_mut(network_id)
+        {
+            record.next_retry_ms = Some(now_ms + next.as_millis() as u64);
         }
     }
 
@@ -19033,12 +19431,21 @@ impl DistributedNode {
 
     async fn place_networks_locked(&self) {
         let transition_now = std::time::Instant::now();
-        let hold_active = {
+        let (hold_active, first_placement) = {
             let state = self.state.read().await;
-            state.placement_hold.startup || state.placement_hold.settle.is_some()
+            (
+                state.placement_hold.startup || state.placement_hold.settle.is_some(),
+                !state.placement_hold.placed
+                    && !state.network_registry.is_empty()
+                    && !state.nodes.is_empty(),
+            )
         };
         if hold_active && self.state.write().await.placement_held(transition_now) {
             return;
+        }
+        if first_placement {
+            // From here the startup settle window is never opened again.
+            self.state.write().await.placement_hold.placed = true;
         }
         let autonomous_transition_plans: Vec<_> = {
             let state = self.state.read().await;
@@ -25960,14 +26367,14 @@ mod tests {
     /// for its read).
     #[test]
     fn the_startup_budget_lets_a_fitting_payload_past_a_waiting_one() {
-        const MB: usize = 1 << 20;
-        let budget = StartupPrepareBudget::new(100, 10 * MB);
-        let first = budget.acquire(80 * MB, false);
+        const MB: u64 = 1 << 20;
+        let budget = StartupPrepareBudget::new(100);
+        let first = budget.acquire_share(80 * MB, false);
         let (granted, waited) = std::sync::mpsc::channel();
         let waiting = {
             let budget = Arc::clone(&budget);
             std::thread::spawn(move || {
-                let permit = budget.acquire(80 * MB, false);
+                let permit = budget.acquire_share(80 * MB, false);
                 granted.send(()).expect("test alive");
                 drop(permit);
             })
@@ -25980,7 +26387,7 @@ mod tests {
         let fitting = {
             let budget = Arc::clone(&budget);
             std::thread::spawn(move || {
-                let permit = budget.acquire(20 * MB, false);
+                let permit = budget.acquire_share(20 * MB, false);
                 fitting_granted.send(()).expect("test alive");
                 permit
             })
@@ -25998,9 +26405,10 @@ mod tests {
         waiting.join().expect("waiting payload thread");
         assert_eq!(budget.used_mb(), 0);
 
-        let whole = budget.acquire(500 * MB, true);
+        // A held 500 MB payload (two copies) and a held 5 MB one.
+        let whole = budget.acquire_share(2 * 500 * MB, false);
         assert_eq!(budget.used_mb(), 100, "alone, not never");
-        let small = budget.acquire(5 * MB, true);
+        let small = budget.acquire_share(2 * 5 * MB, true);
         assert_eq!(
             budget.used_mb(),
             110,
@@ -26010,7 +26418,7 @@ mod tests {
         let large = {
             let budget = Arc::clone(&budget);
             std::thread::spawn(move || {
-                let permit = budget.acquire(20 * MB, false);
+                let permit = budget.acquire_share(20 * MB, false);
                 large_granted.send(()).expect("test alive");
                 drop(permit);
             })
@@ -26030,37 +26438,110 @@ mod tests {
         assert_eq!(budget.used_mb(), 0);
     }
 
-    /// A resize decodes the whole checkpoint: its share grows first, giving
-    /// back what it held while it waits, so two growing networks never
-    /// wait for each other's shares.
+    /// Review of #154 (second round), B: a resize decodes the whole
+    /// checkpoint, and its share grows first. The growing share keeps what
+    /// it holds (its text) and waits only for the difference, holding the
+    /// one grow token: no new large share is taken meanwhile, even one that
+    /// fits; another share that must grow is not grown (its holder drops
+    /// its text and reads it again later); a small one never waits; and
+    /// nobody who holds a share waits for another share, so it never
+    /// deadlocks. What the large shares hold stays within the budget.
     #[test]
-    fn a_startup_share_grows_without_holding_while_it_waits() {
+    fn a_growing_share_holds_the_grow_token_and_the_others_yield() {
         const MB: u64 = 1 << 20;
-        let budget = StartupPrepareBudget::new(100, 0);
-        let mut growing = budget.acquire_share(20 * MB, false);
-        let other = budget.acquire_share(20 * MB, false);
+        let budget = StartupPrepareBudget::new(100);
+        let mut growing = budget.acquire_share(30 * MB, false);
+        let mut other = budget.acquire_share(40 * MB, false);
         let (grown, grew) = std::sync::mpsc::channel();
         let grower = {
             let budget = Arc::clone(&budget);
             std::thread::spawn(move || {
-                budget.grow(&mut growing, 90 * MB, false);
-                grown.send(()).expect("test alive");
+                let growth = budget.grow(&mut growing, 70 * MB, false);
+                grown.send(growth).expect("test alive");
                 growing
             })
         };
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while !budget.growing() {
+            assert!(std::time::Instant::now() < deadline, "never grew");
+            std::thread::sleep(Duration::from_millis(1));
+        }
         assert!(grew.recv_timeout(Duration::from_millis(100)).is_err());
         assert_eq!(
             budget.used_mb(),
-            20,
-            "its own share was given back meanwhile"
+            70,
+            "the growing share keeps its 30 MB (and its text) while it waits for 40 more"
         );
+        assert_eq!(
+            budget.grow(&mut other, 60 * MB, false),
+            StartupGrowth::Yielded,
+            "a second resize is not given memory while the first waits"
+        );
+        assert_eq!(budget.used_mb(), 70, "and nothing was taken for it");
+        let (large_granted, large_waited) = std::sync::mpsc::channel();
+        let large = {
+            let budget = Arc::clone(&budget);
+            std::thread::spawn(move || {
+                let permit = budget.acquire_share(20 * MB, false);
+                large_granted.send(()).expect("test alive");
+                permit
+            })
+        };
+        assert!(
+            large_waited
+                .recv_timeout(Duration::from_millis(100))
+                .is_err(),
+            "a new large share does not get ahead of the growing one, even though it fits"
+        );
+        let small = budget.acquire_share(5 * MB, true);
+        assert_eq!(budget.used_mb(), 75, "a small share never waits");
+        let mut small_growing = small;
+        assert_eq!(
+            budget.grow(&mut small_growing, 8 * MB, true),
+            StartupGrowth::Grown,
+            "nor does a small resize"
+        );
+        drop(small_growing);
+        // The yielding network drops its share (and its text).
         drop(other);
-        grew.recv_timeout(Duration::from_secs(10))
-            .expect("grown once the other share is back");
+        assert_eq!(
+            grew.recv_timeout(Duration::from_secs(10))
+                .expect("grown once the yielded share is back"),
+            StartupGrowth::Grown
+        );
         let growing = grower.join().expect("grower thread");
+        large_waited
+            .recv_timeout(Duration::from_secs(10))
+            .expect("then the large share fits beside it");
+        let large = large.join().expect("large share thread");
         assert_eq!(budget.used_mb(), 90);
+        assert!(!budget.growing());
+        drop(large);
         drop(growing);
         assert_eq!(budget.used_mb(), 0);
+
+        // Alone, a resize larger than the budget is taken as the whole
+        // budget, not never.
+        let mut oversize = budget.acquire_share(50 * MB, false);
+        assert_eq!(
+            budget.grow(&mut oversize, 500 * MB, false),
+            StartupGrowth::Grown
+        );
+        assert_eq!(budget.used_mb(), 100);
+        drop(oversize);
+        assert_eq!(budget.used_mb(), 0);
+    }
+
+    /// Review of #154 (second round), E2: a startup thread that could not
+    /// be started (`EAGAIN`) is tried again with backoff; a panic never.
+    #[test]
+    fn a_startup_thread_that_could_not_start_is_tried_again() {
+        let spawn = startup_thread_failure(StartupThreadError::Spawn("EAGAIN".to_owned()));
+        assert_eq!(spawn.retry, StartupRetry::Backoff);
+        assert_eq!(spawn.kind, StartupFailureKind::Spawn);
+        let panic = startup_thread_failure(StartupThreadError::Panicked("boom".to_owned()));
+        assert_eq!(panic.retry, StartupRetry::Never);
+        assert_eq!(panic.kind, StartupFailureKind::Panic);
     }
 
     fn startup_network(network_id: &str, snapshot: &str) -> StartupNetwork {
@@ -26195,7 +26676,10 @@ mod tests {
                             .expect("test")
                             .recv_timeout(Duration::from_secs(60))
                             .map_err(|error| {
-                                StartupBuildFailure::fatal(format!("never released: {error}"))
+                                StartupBuildFailure::fatal(
+                                    StartupFailureKind::Builder,
+                                    format!("never released: {error}"),
+                                )
                             })?;
                         Ok(prepare_startup_network(
                             startup_network("banc_0", &checkpoint),
@@ -26282,7 +26766,8 @@ mod tests {
                 None,
                 prepare_with(|| {
                     Err(StartupBuildFailure::fatal(
-                        "the builder's inconsistency".to_owned(),
+                        StartupFailureKind::Builder,
+                        "the builder's inconsistency",
                     ))
                 }),
             )
@@ -26333,6 +26818,7 @@ mod tests {
             let failure = &state.startup_failures[network_id];
             assert_eq!(failure.attempts, 1);
             assert_eq!(failure.next_retry_ms, None, "never built again");
+            assert_eq!(failure.waiting, StartupWait::Restart);
         }
         assert!(!state.startup_failures.contains_key("fine"));
         assert!(state.auto_registers("reported-elsewhere"));
@@ -26350,6 +26836,10 @@ mod tests {
         let (_, checkpoint) = grown_test_snapshot();
         let node = orchestrator_starting(&["nao_0", "gone"]).await;
         let attempts = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        // The retries wait for the test to read the first failure (a 20 ms
+        // tick may come before a loaded machine reads the status).
+        let (proceed, retries_wait) = std::sync::mpsc::channel::<()>();
+        let retries_wait = Arc::new(std::sync::Mutex::new(retries_wait));
         let outcome = node
             .run_startup_network("nao_0".to_owned(), STARTUP_REGISTRATION, None, {
                 let attempts = Arc::clone(&attempts);
@@ -26357,8 +26847,15 @@ mod tests {
                 prepare_with(move || {
                     let attempt =
                         attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                    if attempt > 1 {
+                        let _ = retries_wait
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .recv();
+                    }
                     if attempt < 3 {
-                        return Err(StartupBuildFailure::retry(
+                        return Err(StartupBuildFailure::backoff(
+                            StartupFailureKind::FilesMissing,
                             "Failed to read startup network payload: /nfs/nao_0.json: No such file or directory",
                         ));
                     }
@@ -26382,11 +26879,19 @@ mod tests {
             assert_eq!(nao.attempts, 1);
             assert!(nao.last_error.contains("No such file"));
             assert!(nao.next_retry_ms > 0);
+            assert_eq!(nao.waiting, "files");
+            assert_eq!(nao.reason, "files_missing");
             let metrics = startup_pending_prometheus(&pending);
             assert!(metrics.contains("aarnn_startup_networks_pending 2"));
             assert!(metrics.contains(
-                "aarnn_startup_network_pending{network=\"nao_0\",retrying=\"true\",reason=\"Failed to read"
+                "aarnn_startup_network_pending{network=\"nao_0\",waiting=\"files\",reason=\"files_missing\"} 1"
             ));
+            assert!(
+                metrics.contains(
+                    "aarnn_startup_network_pending{network=\"gone\",waiting=\"build\",reason=\"none\"} 1"
+                ),
+                "a network that has not failed is being built"
+            );
             assert!(metrics.contains("aarnn_startup_network_build_failures{network=\"nao_0\"} 1"));
         }
         let gone = node
@@ -26394,10 +26899,18 @@ mod tests {
                 "gone".to_owned(),
                 STARTUP_REGISTRATION,
                 None,
-                prepare_with(|| Err(StartupBuildFailure::retry("never there"))),
+                prepare_with(|| {
+                    Err(StartupBuildFailure::backoff(
+                        StartupFailureKind::Io,
+                        "never there",
+                    ))
+                }),
             )
             .await;
         assert_eq!(gone, StartupOutcome::Retrying);
+        for _ in 0..2 {
+            proceed.send(()).expect("retries alive");
+        }
 
         let deadline = std::time::Instant::now() + Duration::from_secs(30);
         while !node
@@ -26414,7 +26927,21 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 3);
-        tokio::time::sleep(Duration::from_millis(300)).await;
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        while node
+            .state
+            .read()
+            .await
+            .startup_failures
+            .get("gone")
+            .is_none_or(|failure| failure.attempts < 3)
+        {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "gone never built again"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
         let status = node
             .get_system_status(Request::new(StatusRequest {}))
             .await
@@ -26429,6 +26956,84 @@ mod tests {
         assert!(!state.startup_failures.contains_key("nao_0"));
         assert!(!state.network_registry.contains_key("gone"));
         assert!(!state.auto_registers("gone"));
+    }
+
+    /// Review of #154 (second round), A: a startup network whose files were
+    /// read but do not build (they do not decode or align, a contract does
+    /// not parse, a migration failed) is not read again while they are
+    /// unchanged: re-reading (and maybe decoding in full) an unchanged file
+    /// would only fail again, every few minutes for ever. Its files are
+    /// checked cheaply on every tick, and it is built again once they
+    /// change. The status and the metrics say it waits for a change.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_startup_network_whose_files_do_not_build_waits_for_them_to_change() {
+        let (_, checkpoint) = grown_test_snapshot();
+        let node = orchestrator_starting(&["fly"]).await;
+        let dir = std::env::temp_dir().join(format!(
+            "nm-startup-change-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |elapsed| elapsed.as_nanos())
+        ));
+        std::fs::create_dir_all(&dir).expect("dir");
+        let file = dir.join("fly.json");
+        std::fs::write(&file, "{ not a checkpoint").expect("file");
+        let attempts = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let outcome = node
+            .run_startup_network("fly".to_owned(), STARTUP_REGISTRATION, None, {
+                let attempts = Arc::clone(&attempts);
+                let file = file.clone();
+                prepare_with(move || {
+                    attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    let inputs = StartupInputFingerprint::of([file.clone()]);
+                    let text = std::fs::read_to_string(&file).unwrap_or_default();
+                    if text.starts_with("{ not") {
+                        return Err(StartupBuildFailure::on_change(
+                            StartupFailureKind::Decode,
+                            "fly.json does not decode",
+                            inputs,
+                        ));
+                    }
+                    Ok(prepare_startup_network(
+                        startup_network("fly", &checkpoint),
+                        HOLD_EVERY_STARTUP_SNAPSHOT,
+                    ))
+                })
+            })
+            .await;
+        assert_eq!(outcome, StartupOutcome::Retrying);
+        // Ticks of 20-80 ms pass: the file is checked, never read again.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert_eq!(
+            attempts.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "an unchanged file is not built again"
+        );
+        {
+            let state = node.state.read().await;
+            let pending = state.startup_pending_status();
+            assert_eq!(pending.len(), 1);
+            assert_eq!(pending[0].waiting, "change");
+            assert_eq!(pending[0].reason, "decode");
+            assert_eq!(pending[0].attempts, 1);
+            assert!(pending[0].next_retry_ms > 0, "its files are checked again");
+            assert!(startup_pending_prometheus(&pending).contains(
+                "aarnn_startup_network_pending{network=\"fly\",waiting=\"change\",reason=\"decode\"} 1"
+            ));
+        }
+        std::fs::write(&file, "fixed by the operator").expect("changed");
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        while !node.state.read().await.network_registry.contains_key("fly") {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "never built again after its file changed"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 2);
+        assert!(node.state.read().await.startup_pending.is_empty());
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// A startup network registers after its forced restore is installed;
@@ -26595,6 +27200,32 @@ mod tests {
             },
         );
         assert!(!state.placement_held(std::time::Instant::now()));
+
+        // Review of #154 (second round), E3: once placement has run (the
+        // fly is placed and stepping), a startup network registered later
+        // never opens the window again: the fly's rebalancing would wait
+        // for a node only the newcomer needs.
+        state.placement_hold.placed = true;
+        state.network_registry.insert(
+            "late".to_owned(),
+            proto::NetworkStatus {
+                network_id: "late".to_owned(),
+                num_layers: 1,
+                ..Default::default()
+            },
+        );
+        state
+            .layer_pins
+            .networks
+            .insert("late".to_owned(), BTreeMap::from([(0, "qc05".to_owned())]));
+        state.refresh_placement_settle();
+        assert!(state.placement_hold.settle.is_none());
+        assert!(
+            !state.placement_held(std::time::Instant::now()),
+            "placement goes on without qc05"
+        );
+        state.layer_pins.networks.remove("late");
+        state.network_registry.remove("late");
 
         let unwindowed = DistributedNode::new("orch".to_owned(), true);
         let mut closed = unwindowed.state.write().await;

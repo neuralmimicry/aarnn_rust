@@ -745,9 +745,19 @@ message StartupPendingNetwork {
   uint32 attempts = 2;
   string last_error = 3;
   uint64 last_failure_ms = 4;
-  // When it is built again (0: it is not; it runs once its files are fixed
-  // and the orchestrator restarted).
+  // When it is built again, or its files are next checked for a change (0:
+  // it is not; it runs once the orchestrator restarts).
   uint64 next_retry_ms = 5;
+  // What it waits for: "build" (not failed yet: being built, or waiting
+  // for its share of the startup memory budget), "files" (its files could
+  // not be read: built again with backoff), "change" (what it read does
+  // not build: built again once its files change), "restart" (never built
+  // again by this orchestrator).
+  string waiting = 6;
+  // The last failure's category (empty: none failed yet): files_missing,
+  // io, decode, contract, migration, spawn, panic or builder. The full
+  // text is last_error.
+  string reason = 7;
 }
 
 // Orchestrator capacity policy: what it measured, what it decided and why.
