@@ -16101,7 +16101,10 @@ impl eframe::App for App {
                         matches!(self.view_source, ViewSource::Standalone);
                     if state.is_orchestrator && sync_standalone_registry {
                         if !state.network_registry.contains_key(&self.brain_id) {
-                            if state.network_registry.is_empty() {
+                            // Never in place of a startup network that is
+                            // still pending (its build is retried): only
+                            // on an orchestrator whose start registers none.
+                            if state.ui_may_register_standalone() {
                                 state.network_registry.insert(self.brain_id.clone(), {
                                     let mut status = crate::distributed::proto::NetworkStatus {
                                         network_id: self.brain_id.clone(),

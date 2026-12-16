@@ -518,22 +518,60 @@ pub fn atomic_write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     result
 }
 
+/// A network's catalog file.
+pub fn catalog_path(root: &Path, network_id: &str) -> PathBuf {
+    network_dir(root, network_id).join(CATALOG_FILE)
+}
+
+/// Why a network's catalog, which exists, could not be used.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CatalogUnavailable {
+    /// It could not be read: an I/O error, the backup root on an
+    /// unavailable or hung mount. Reading it again may work.
+    Unreadable(String),
+    /// It was read but does not decode, or belongs to another network: it
+    /// is used once it changes.
+    Undecodable(String),
+}
+
+impl std::fmt::Display for CatalogUnavailable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Unreadable(reason) | Self::Undecodable(reason) => f.write_str(reason),
+        }
+    }
+}
+
 /// Read a network's catalog (`Ok(None)` when it has none yet).
 pub fn load_catalog(root: &Path, network_id: &str) -> Result<Option<BackupCatalog>, String> {
-    let path = network_dir(root, network_id).join(CATALOG_FILE);
+    read_catalog(root, network_id).map_err(|error| error.to_string())
+}
+
+/// [`load_catalog`], saying whether a failure was a read or a decode.
+pub fn read_catalog(
+    root: &Path,
+    network_id: &str,
+) -> Result<Option<BackupCatalog>, CatalogUnavailable> {
+    let path = catalog_path(root, network_id);
     let bytes = match std::fs::read(&path) {
         Ok(bytes) => bytes,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(format!("cannot read {}: {error}", path.display())),
+        Err(error) => {
+            return Err(CatalogUnavailable::Unreadable(format!(
+                "cannot read {}: {error}",
+                path.display()
+            )));
+        }
     };
-    let catalog: BackupCatalog = serde_json::from_slice(&bytes)
-        .map_err(|error| format!("cannot parse {}: {error}", path.display()))?;
+    let catalog: BackupCatalog = serde_json::from_slice(&bytes).map_err(|error| {
+        CatalogUnavailable::Undecodable(format!("cannot parse {}: {error}", path.display()))
+    })?;
     if catalog.network_id != network_id {
-        return Err(format!(
+        return Err(CatalogUnavailable::Undecodable(format!(
             "{} belongs to network {}, not {network_id}",
             path.display(),
             catalog.network_id
-        ));
+        )));
     }
     Ok(Some(catalog))
 }
@@ -2316,17 +2354,25 @@ impl OwnerBackupStore {
 /// The backup a restarted orchestrator holds as `network_id`'s payload: the
 /// restore point of most execution layers, checked against its size and
 /// SHA-256 (a damaged file is marked invalid and the next is tried). Each
-/// layer's own restore point is logged. `None` (logged loudly) means no
-/// valid backup: the caller keeps the pre-D7 restore file.
-pub fn startup_restore_path(config: &OwnerBackupConfig, network_id: &str) -> Option<PathBuf> {
+/// layer's own restore point is logged. `Ok(None)` (logged loudly) means no
+/// catalog, or no valid backup in it: the caller keeps the pre-D7 restore
+/// file. A catalog that exists but cannot be read or decoded is an error:
+/// falling back would register an older checkpoint in place of the latest
+/// backup, so the caller waits for it instead. (A backup root on a mount
+/// that is not mounted, seen as an empty directory, has no catalog: that
+/// cannot be told from a network with no backups yet.)
+pub fn startup_restore_path(
+    config: &OwnerBackupConfig,
+    network_id: &str,
+) -> Result<Option<PathBuf>, CatalogUnavailable> {
     if !config.restore {
         nm_err!(
             "[startup] network {}: NM_OWNER_BACKUP_RESTORE=0, not restoring from the owner backups",
             network_id
         );
-        return None;
+        return Ok(None);
     }
-    let mut catalog = match load_catalog(&config.root, network_id) {
+    let mut catalog = match read_catalog(&config.root, network_id) {
         Ok(Some(catalog)) => catalog,
         Ok(None) => {
             nm_err!(
@@ -2334,15 +2380,15 @@ pub fn startup_restore_path(config: &OwnerBackupConfig, network_id: &str) -> Opt
                 network_id,
                 config.root.display()
             );
-            return None;
+            return Ok(None);
         }
         Err(error) => {
             nm_err!(
-                "[alert] network {}: owner backups unreadable ({}); restoring from the configured file (pre-D7 path)",
+                "[alert] network {}: its owner backup catalog is not usable ({}); it is not restored from the configured file in its place, and waits",
                 network_id,
                 error
             );
-            return None;
+            return Err(error);
         }
     };
     let layers = catalog
@@ -2378,7 +2424,7 @@ pub fn startup_restore_path(config: &OwnerBackupConfig, network_id: &str) -> Opt
             "[alert] network {}: no valid owner backup; restoring from the configured file (pre-D7 path)",
             network_id
         );
-        return None;
+        return Ok(None);
     };
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -2408,7 +2454,7 @@ pub fn startup_restore_path(config: &OwnerBackupConfig, network_id: &str) -> Opt
         entry.seq,
         path.display()
     );
-    Some(path)
+    Ok(Some(path))
 }
 
 /// Where a load's payload comes from.
@@ -3219,6 +3265,56 @@ mod tests {
             seed.finish(),
             crate::distributed::network_load_command_fingerprint_seed(&payload)
         );
+    }
+
+    /// Review of #154 (third round): a catalog that exists but cannot be
+    /// read or decoded is never a reason to restore from the configured
+    /// file (an older checkpoint in place of the latest backup): the start
+    /// waits for it. Only a network with no catalog, or no valid backup in
+    /// it, keeps the pre-D7 path.
+    #[test]
+    fn an_unusable_catalog_never_falls_back_to_the_configured_file() {
+        let root = std::env::temp_dir().join(format!("nm-catalog-unusable-{}", fastrand::u64(..)));
+        let config = OwnerBackupConfig::with_root(root.clone());
+        assert_eq!(
+            startup_restore_path(&config, "net"),
+            Ok(None),
+            "no catalog: the pre-D7 path"
+        );
+        let path = catalog_path(&root, "net");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, "{ not json").unwrap();
+        assert!(matches!(
+            startup_restore_path(&config, "net"),
+            Err(CatalogUnavailable::Undecodable(_))
+        ));
+        std::fs::write(
+            &path,
+            serde_json::to_vec(&BackupCatalog::new("other")).unwrap(),
+        )
+        .unwrap();
+        assert!(
+            matches!(
+                startup_restore_path(&config, "net"),
+                Err(CatalogUnavailable::Undecodable(_))
+            ),
+            "another network's catalog"
+        );
+        // Reading a directory fails (EISDIR) as an unreadable file does.
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        assert!(matches!(
+            startup_restore_path(&config, "net"),
+            Err(CatalogUnavailable::Unreadable(_))
+        ));
+        std::fs::remove_dir(&path).unwrap();
+        save_catalog(&root, &BackupCatalog::new("net")).unwrap();
+        assert_eq!(
+            startup_restore_path(&config, "net"),
+            Ok(None),
+            "no valid backup in it: the pre-D7 path"
+        );
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]
