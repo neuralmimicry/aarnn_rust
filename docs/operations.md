@@ -237,9 +237,11 @@ fails (no usable manager, or a release request during the probe) waits twice
 as long each time, up to `NM_GPU_AARNN_RETRY_CAP_SECS` (3600). Giving the GPU
 back is immediate for new work; the lease itself is removed only once every
 holder has dropped the old manager, because its contexts and buffers take VRAM
-until then. Runners drop it at their next step boundary, paused networks in
-their idle loop (the distributed node loop, the UI's sim thread, the workspace
-scheduler), the spiking simulator at its next step. A holder that is slow to
+until then. Runners drop it at their next step boundary, and every loop that
+can keep a runner without stepping it drops it at the top of each pass, never
+waiting for a lock (the distributed node loop, held or paced included; the
+UI's sim thread; the workspace scheduler, per network); the spiking simulator
+drops it at its next step. The context is torn down off the step thread. A holder that is slow to
 drop it is logged every minute (`[compute.lease] draining=1`). GA evaluations
 never use the GPU on such a host: their launches would share the main
 networks' queue and kernel locks and stall them, and an evaluation can run
@@ -255,7 +257,8 @@ A floor of `0` on a GPU where Gail runs keeps AARNN on the CPU too
 (`gail_floor_mib is 0 but Gail runs on this GPU`). So does a host with NVIDIA
 device nodes (`/dev/nvidiactl`, `/dev/nvidiaN`) whose GPUs nm-gpu cannot see
 (no `/proc/driver/nvidia/gpus`, as in a container without the driver's proc
-tree), and a host with more than one NVIDIA GPU. A device that does not
+tree), WSL2 (whose GPU is `/dev/dxg`), and a host with more than one NVIDIA
+GPU. A device that does not
 certify the whole core pipeline (below) is not worth the VRAM: its context
 and lease are released. An `NM_GPU_*` hook inherited by the AARNN process is
 named once on its stderr. `NM_GPU_LEASE=0` turns arbitration off: the GPU is
@@ -273,7 +276,15 @@ pipeline (neuron step, accumulation, filter, STP, plasticity) runs on the
 device only when all of it is certified. Plasticity still takes the CPU
 reference for a network the kernel cannot reproduce (a plastic-cell mask,
 graded activity, its own matrix rule or clamp, a layer shard), and a matrix
-whose launch fails falls back to that same reference. Release decisions use
+whose launch fails falls back to that same reference. The device input stages
+(dense and morphology accumulation into the first hidden layer, learning of
+`w_in`) feed layer 0: a network whose sensory input targets another layer (the
+Human profile with two or more hidden layers feeds layer 1) gets its input and
+its `w_in` learning on the CPU, as the reference does. A network whose cells
+have different biology (a per-cell type profile) runs its AARNN transition
+stages (neuron step, accumulation, STP) on the CPU. A shard that stores only
+its own matrix rows, or whose matrices do not match its populations, never
+takes the device (nor starts it). Release decisions use
 the neuromodulated release probability, built after the neuromodulator update
 as on the CPU. Neuromodulation and morphology energy always run on the CPU. The backend that won the start-up latency probe
 is remembered in `~/.cache/aarnn/gpu-probe-*.json` (`NM_GPU_PROBE_CACHE=0`
@@ -281,7 +292,9 @@ turns that off); the gate still runs every time.
 
 A device stage that cannot run falls back to the CPU and logs
 `transition=CPU_reference_fallback stage=...` (the first 8, then at powers of
-two). `NM_COMPUTE_FALLBACK_LOG_ALL=1` logs every one, so a per-stage tally
+two). Stages skipped by design while a device serves the core pipeline (the
+cases above) count as fallbacks too, so the counts show every stage that does
+not reach the device. `NM_COMPUTE_FALLBACK_LOG_ALL=1` logs every one, so a per-stage tally
 shows which stages never reach the device.
 
 ## Step cost: dense passes and slow maintenance

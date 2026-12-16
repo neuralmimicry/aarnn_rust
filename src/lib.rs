@@ -305,7 +305,9 @@ mod device_release_hook_tests {
         let head = loop_head(distributed, "loop {", "release_stale_device_now(&net_arc);");
         assert!(head.contains("if *shutdown.borrow()"), "{head}");
         assert_first_in_pass("distributed worker", head);
-        let after = &distributed[distributed.find("release_stale_device_now(&net_arc);").unwrap()..];
+        let after = &distributed[distributed
+            .find("release_stale_device_now(&net_arc);")
+            .unwrap()..];
         assert!(
             after.find("pacer.tick()").is_some_and(|tick| tick < 200),
             "the pacer (Hold, Delay) runs after the hook"
@@ -316,7 +318,9 @@ mod device_release_hook_tests {
         assert_first_in_pass("ui sim thread", head);
         let after = &ui[ui.find("r.release_stale_device();").unwrap()..];
         assert!(
-            after.find("// 1. Process all pending control messages").is_some_and(|i| i < 400),
+            after
+                .find("// 1. Process all pending control messages")
+                .is_some_and(|i| i < 400),
             "the hook heads the sim loop"
         );
 

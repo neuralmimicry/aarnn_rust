@@ -45,9 +45,8 @@ use crate::aarnn::maintenance::{
 };
 use crate::aarnn::plasticity::{
     PlasticityRule, RateHomeostat, ShortTermPlasticityParams, WeightProposal, apply_weight_delta,
-    commit_weight_proposals, is_inhibitory_presyn as inferred_inhibitory_presyn,
-    should_release as should_release_ref, stp_update_slice as stp_update_slice_ref,
-    triplet_eta_scale, weight_delta,
+    is_inhibitory_presyn as inferred_inhibitory_presyn, should_release as should_release_ref,
+    stp_update_slice as stp_update_slice_ref, triplet_eta_scale, weight_delta,
 };
 #[cfg(all(feature = "morpho", feature = "growth3d"))]
 use crate::aarnn::transmission::{
@@ -100,7 +99,6 @@ use std::sync::OnceLock;
 #[cfg(all(feature = "morpho", feature = "growth3d"))]
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 
-#[inline]
 /// What a device plasticity launch stages from the host (see
 /// [`Runner::device_plasticity_inputs`]).
 #[derive(Debug, PartialEq)]
@@ -110,6 +108,8 @@ struct PlasticityHostInputs {
     pre_trace: Vec<f64>,
     post_trace: Vec<f64>,
 }
+
+#[inline]
 
 fn runner_plasticity_rule(learning: Learning) -> PlasticityRule {
     match learning {
@@ -3297,6 +3297,7 @@ impl Runner {
 
     /// The weight matrices are as large as the populations the device
     /// kernels take their sizes from.
+    #[cfg_attr(not(feature = "opencl"), allow(dead_code))]
     fn device_shapes_ok(&self) -> bool {
         let layers = self.net.num_hidden_layers.min(self.v_h.len());
         let size = |l: usize| self.layer_size(l);
@@ -3307,14 +3308,24 @@ impl Runner {
             return false;
         }
         for l in 0..layers.saturating_sub(1) {
-            if self.w_hh_fwd.get(l).is_some_and(|w| w.dim() != (size(l + 1), size(l)))
-                || self.w_hh_bwd.get(l).is_some_and(|w| w.dim() != (size(l), size(l + 1)))
+            if self
+                .w_hh_fwd
+                .get(l)
+                .is_some_and(|w| w.dim() != (size(l + 1), size(l)))
+                || self
+                    .w_hh_bwd
+                    .get(l)
+                    .is_some_and(|w| w.dim() != (size(l), size(l + 1)))
             {
                 return false;
             }
         }
         for l in 0..layers {
-            if self.w_hh_rec.get(l).is_some_and(|w| w.dim() != (size(l), size(l))) {
+            if self
+                .w_hh_rec
+                .get(l)
+                .is_some_and(|w| w.dim() != (size(l), size(l)))
+            {
                 return false;
             }
         }
@@ -6978,34 +6989,6 @@ impl Runner {
     }
 
     #[cfg(feature = "opencl")]
-    fn sync_cl_w_in_from_gpu(&mut self) -> bool {
-        let (Some(cl), Some(buf)) = (&self.cl, &mut self.cl_w_in) else {
-            return false;
-        };
-        let mut w_vec = vec![0.0; self.w_in.len()];
-        if let Err(e) = unsafe {
-            cl.queue
-                .enqueue_read_buffer(buf, CL_TRUE, 0, &mut w_vec, &[])
-        } {
-            nm_log!("[warn] OpenCL sync_cl_w_in read failed: {:?}", e);
-            return false;
-        }
-        match Array2::from_shape_vec(self.w_in.raw_dim(), w_vec) {
-            Ok(arr) => {
-                self.w_in = arr;
-                true
-            }
-            Err(e) => {
-                nm_log!(
-                    "[warn] OpenCL sync_cl_w_in shape validation failed: {:?}",
-                    e
-                );
-                false
-            }
-        }
-    }
-
-    #[cfg(feature = "opencl")]
     fn sync_cl_w_hh_to_gpu(&mut self, l: usize) -> bool {
         if let Some(ref cl) = self.cl {
             if l >= self.w_hh_fwd.len()
@@ -7771,34 +7754,6 @@ impl Runner {
             cl.queue
                 .enqueue_write_buffer(&mut sparse.release_mask, CL_TRUE, 0, &mask, &[])
                 .is_ok()
-        }
-    }
-
-    #[cfg(feature = "opencl")]
-    fn sync_cl_w_out_from_gpu(&mut self) -> bool {
-        let (Some(cl), Some(buf)) = (&self.cl, &mut self.cl_w_out) else {
-            return false;
-        };
-        let mut w_vec = vec![0.0; self.w_out.len()];
-        if let Err(e) = unsafe {
-            cl.queue
-                .enqueue_read_buffer(buf, CL_TRUE, 0, &mut w_vec, &[])
-        } {
-            nm_log!("[warn] OpenCL sync_cl_w_out read failed: {:?}", e);
-            return false;
-        }
-        match Array2::from_shape_vec(self.w_out.raw_dim(), w_vec) {
-            Ok(arr) => {
-                self.w_out = arr;
-                true
-            }
-            Err(e) => {
-                nm_log!(
-                    "[warn] OpenCL sync_cl_w_out shape validation failed: {:?}",
-                    e
-                );
-                false
-            }
         }
     }
 
@@ -14601,7 +14556,9 @@ impl Runner {
             if stp_device_wanted && !stp_gpu_failed {
                 let every_population = stp_gpu_updated_s
                     && (0..num_hidden_layers).all(|l| {
-                        stp_gpu_updated_h[l] || self.layer_size(l) == 0 || !self.is_layer_assigned(l)
+                        stp_gpu_updated_h[l]
+                            || self.layer_size(l) == 0
+                            || !self.is_layer_assigned(l)
                     });
                 if every_population {
                     self.note_device_stage("short_term_plasticity");
@@ -20407,9 +20364,7 @@ impl Runner {
                         #[cfg_attr(not(feature = "opencl"), allow(unused_mut))]
                         let mut gpu_success = false;
                         #[cfg(feature = "opencl")]
-                        if self.cl.is_some()
-                            && self.layer_size(out_l) > 0
-                            && num_output_neurons > 0
+                        if self.cl.is_some() && self.layer_size(out_l) > 0 && num_output_neurons > 0
                         {
                             gpu_success = self.run_device_plasticity(
                                 &plasticity_step,
@@ -28322,10 +28277,8 @@ impl Runner {
         #[cfg(feature = "opencl")]
         if self.cl.is_some()
             || (self.cl_follows_global
-                && crate::cl_compute::core_pipeline(
-                    crate::cl_compute::started_global_cl_manager(),
-                )
-                .is_some())
+                && crate::cl_compute::core_pipeline(crate::cl_compute::started_global_cl_manager())
+                    .is_some())
         {
             return Some("an OpenCL device holds the full matrices");
         }
@@ -29362,10 +29315,16 @@ mod tests {
             r.last_spk_o.iter().map(|&v| v as u8 as u64).collect(),
         ));
         fn ints(out: &mut Vec<(String, Vec<u64>)>, name: &str, a: &Array1<i32>) {
-            out.push((name.to_string(), a.iter().map(|&x| x as u32 as u64).collect()));
+            out.push((
+                name.to_string(),
+                a.iter().map(|&x| x as u32 as u64).collect(),
+            ));
         }
         fn spikes(out: &mut Vec<(String, Vec<u64>)>, name: &str, a: &Array1<i8>) {
-            out.push((name.to_string(), a.iter().map(|&v| v as u8 as u64).collect()));
+            out.push((
+                name.to_string(),
+                a.iter().map(|&v| v as u8 as u64).collect(),
+            ));
         }
         if let Some(refr) = &r.izh_refr_h {
             for (l, v) in refr.iter().enumerate() {
@@ -30174,9 +30133,20 @@ mod tests {
             device_fields.len() >= 30,
             "the scan found too few device fields: {device_fields:?}"
         );
+        // `self.<field>` as a whole name: `self.cl_s_t_size` does not count
+        // for `cl_s_t`.
+        let mentions = |field: &str| {
+            let needle = format!("self.{field}");
+            clear.match_indices(&needle).any(|(at, _)| {
+                clear[at + needle.len()..]
+                    .chars()
+                    .next()
+                    .is_none_or(|c| !(c.is_alphanumeric() || c == '_'))
+            })
+        };
         let missed: Vec<&String> = device_fields
             .iter()
-            .filter(|field| !clear.contains(&format!("self.{field}")))
+            .filter(|field| !mentions(field))
             .collect();
         assert!(
             missed.is_empty(),
@@ -30222,7 +30192,6 @@ mod tests {
         assert!(!human.device_dense_accumulation(true, in_l));
         assert!(human.device_dense_accumulation(true, 0));
         assert!(!human.input_weights_learn(in_l));
-        assert!(human.input_weights_learn(0));
         let mut morph = human_profile_runner(3);
         morph.net.use_morphology = true;
         assert!(!morph.device_sparse_accumulation(true, in_l));
@@ -30231,6 +30200,9 @@ mod tests {
         let lif = plastic_runner(Learning::Stdp, &|_| {});
         assert!(lif.device_dense_accumulation(false, 0));
         assert!(!lif.device_sparse_accumulation(true, 0));
+        assert!(!lif.w_in.is_empty());
+        assert!(lif.input_weights_learn(0));
+        assert!(!lif.input_weights_learn(1));
     }
 
     /// L: the device need covers the delay histories (`hist_len` frames of
@@ -30239,8 +30211,8 @@ mod tests {
     #[test]
     fn the_device_need_grows_with_the_delay_history() {
         let mut runner = plastic_runner(Learning::Stdp, &|_| {});
-        let frames = (runner.w_in.ncols() + runner.v_h.iter().map(|v| v.len()).sum::<usize>())
-            as u64;
+        let frames =
+            (runner.w_in.ncols() + runner.v_h.iter().map(|v| v.len()).sum::<usize>()) as u64;
         let largest = runner
             .v_h
             .iter()
@@ -30277,10 +30249,9 @@ mod tests {
         };
         let mut runner = plastic_runner_with(Learning::Stdp, stdp, &|_| {});
         let sensory = runner.net.num_sensory_neurons;
-        let mut last_input = Vec::new();
         let mut traces_differ = false;
         for step in 0..40usize {
-            last_input = (0..sensory)
+            let last_input: Vec<i8> = (0..sensory)
                 .map(|i| i8::from((step * 3 + i * 5) % 4 == 0))
                 .collect();
             runner.step(Some(&last_input));
@@ -30308,8 +30279,16 @@ mod tests {
                 let bits = |v: &[f64]| -> Vec<u64> { v.iter().map(|x| x.to_bits()).collect() };
                 assert_eq!(flags(&inputs.pre_spikes), terms.pre, "{matrix:?} pre");
                 assert_eq!(flags(&inputs.post_spikes), terms.post, "{matrix:?} post");
-                assert_eq!(bits(&inputs.pre_trace), bits(&terms.pre_trace), "{matrix:?}");
-                assert_eq!(bits(&inputs.post_trace), bits(&terms.post_trace), "{matrix:?}");
+                assert_eq!(
+                    bits(&inputs.pre_trace),
+                    bits(&terms.pre_trace),
+                    "{matrix:?}"
+                );
+                assert_eq!(
+                    bits(&inputs.post_trace),
+                    bits(&terms.post_trace),
+                    "{matrix:?}"
+                );
                 if matrix == PlasticMatrix::Out
                     && bits(&inputs.pre_trace) != bits(&runner.x_post_h[out_l].to_vec())
                 {
@@ -30317,7 +30296,10 @@ mod tests {
                 }
             }
         }
-        assert!(traces_differ, "tau_pre != tau_post must separate the traces");
+        assert!(
+            traces_differ,
+            "tau_pre != tau_post must separate the traces"
+        );
     }
 
     /// The device refuses a partition-stored shard (its matrices hold only
@@ -30339,7 +30321,9 @@ mod tests {
             assert!(runner.device_shapes_ok());
             let sensory = runner.net.num_sensory_neurons;
             for step in 0..20usize {
-                let input: Vec<i8> = (0..sensory).map(|i| i8::from((step + i) % 3 == 0)).collect();
+                let input: Vec<i8> = (0..sensory)
+                    .map(|i| i8::from((step + i) % 3 == 0))
+                    .collect();
                 runner.step(Some(&input));
             }
             assert!(runner.device_shapes_ok());
@@ -30387,7 +30371,11 @@ mod tests {
         ga_like.step(Some(&input));
         ga_like.release_stale_device();
         assert!(!ga_like.device_stale());
-        assert_eq!(requests(), before, "a runner with its own manager starts nothing");
+        assert_eq!(
+            requests(),
+            before,
+            "a runner with its own manager starts nothing"
+        );
         let mut follower = Runner::new(
             LIFParams::default(),
             STDPParams::default(),
@@ -30397,7 +30385,83 @@ mod tests {
         );
         assert_eq!(requests(), before);
         follower.step(Some(&input));
-        assert!(requests() > before, "a following runner takes the manager at its first step");
+        assert!(
+            requests() > before,
+            "a following runner takes the manager at its first step"
+        );
+    }
+
+    /// E: a partition-stored shard (each matrix holds only its own rows)
+    /// never takes the device, at acquire time as well as at compaction: it
+    /// does not even start the accelerator.
+    #[cfg(feature = "opencl")]
+    #[test]
+    fn a_partition_stored_shard_never_takes_the_device() {
+        use crate::cl_compute::GLOBAL_START_REQUESTS;
+        let requests = || GLOBAL_START_REQUESTS.with(std::cell::Cell::get);
+        let mut shard = plastic_runner(Learning::Stdp, &|_| {});
+        shard.cl_follows_global = true;
+        shard.cl_generation = 7;
+        shard.shard_rows = Some(ShardRowLayout {
+            hidden: Vec::new(),
+            output: 0..0,
+        });
+        shard.device_need.set(123);
+        let before = requests();
+        shard.follow_global_cl();
+        assert_eq!(requests(), before, "the accelerator is not started");
+        assert!(shard.cl_any.is_none() && shard.cl.is_none());
+        assert_eq!(shard.cl_generation, CL_NOT_TAKEN);
+        assert_eq!(shard.device_need.get(), 0, "nothing counted in the lease");
+    }
+
+    /// H: the bitwise compare of the opt-in device test sees refractory
+    /// counters, spike histories, neuromodulators, the release factor and
+    /// released events, not only membrane and synaptic state.
+    #[cfg(feature = "opencl")]
+    #[test]
+    fn the_bitwise_compare_sees_every_state_field() {
+        let mut a = plastic_runner(Learning::Stdp, &|_| {});
+        let input = vec![1i8; a.net.num_sensory_neurons];
+        for _ in 0..3 {
+            a.step(Some(&input));
+        }
+        let snapshot = a.export_network_json().unwrap();
+        a.import_network_json(&snapshot).unwrap();
+        let differs = |tweak: &dyn Fn(&mut Runner)| {
+            let mut b = plastic_runner(Learning::Stdp, &|_| {});
+            b.import_network_json(&snapshot).unwrap();
+            tweak(&mut b);
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                assert_runner_state_bit_exact("probe", &a, &b)
+            }))
+            .is_err()
+        };
+        assert!(!differs(&|_| {}), "the same snapshot agrees");
+        assert!(differs(&|b| b.neuromod_dopamine += 0.25));
+        assert!(differs(&|b| b.neuromod_noradrenaline += 0.25));
+        assert!(differs(&|b| b.neuromod_release_factor = 0.5));
+        assert!(!a.spk_hist_s.is_empty() && !a.spk_hist_s[0].is_empty());
+        assert!(differs(&|b| b.spk_hist_s[0][0] ^= 1));
+        assert!(differs(&|b| b.spk_hist_h[0][0][1] ^= 1));
+        assert!(differs(&|b| b.spk_hist_o[0][0] ^= 1));
+        assert!(
+            a.refr_h.is_some() && a.refr_o.is_some(),
+            "LIF refractory state"
+        );
+        assert!(differs(&|b| b.refr_h.as_mut().unwrap()[0][0] += 1));
+        assert!(differs(&|b| b.refr_o.as_mut().unwrap()[0] += 1));
+        #[cfg(all(feature = "morpho", feature = "growth3d"))]
+        assert!(differs(&|b| {
+            b.released_events.push(crate::morphology::ReleasedEvent {
+                kind: crate::morphology::ReleasedKind::Fwd { layer: 0 },
+                pre_layer: 0,
+                post_layer: 1,
+                pre_id: 2,
+                post_id: 3,
+                syn_idx: Some(4),
+            })
+        }));
     }
 
     /// A small dense network that learns every step. Without morphology or

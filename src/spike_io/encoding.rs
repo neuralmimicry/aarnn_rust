@@ -373,7 +373,7 @@ pub fn phase_encode(
         let value = sanitize_unit(values[i]);
         let phase =
             base_phase + deterministic_phase_offset(i, cfg.phase_jitter) + value * cfg.phase_span;
-        let gate = libm::sin(phase) * 0.5 + 0.5;
+        let gate = libm::sinf(phase) * 0.5 + 0.5;
         if gate >= threshold {
             dst[i] = 1;
         }

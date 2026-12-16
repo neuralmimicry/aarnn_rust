@@ -3928,8 +3928,13 @@ impl OpenCLManager {
                     .enqueue_write_buffer(&mut aarnn_v_buf, CL_TRUE, 0, &aarnn_v, &[])?;
                 self.queue
                     .enqueue_write_buffer(&mut aarnn_u_buf, CL_TRUE, 0, &aarnn_u, &[])?;
-                self.queue
-                    .enqueue_write_buffer(&mut aarnn_i_buf, CL_TRUE, 0, &aarnn_current, &[])?;
+                self.queue.enqueue_write_buffer(
+                    &mut aarnn_i_buf,
+                    CL_TRUE,
+                    0,
+                    &aarnn_current,
+                    &[],
+                )?;
                 self.queue.enqueue_write_buffer(
                     &mut aarnn_threshold_buf,
                     CL_TRUE,
@@ -3937,8 +3942,13 @@ impl OpenCLManager {
                     &aarnn_threshold,
                     &[],
                 )?;
-                self.queue
-                    .enqueue_write_buffer(&mut aarnn_refr_buf, CL_TRUE, 0, &aarnn_refr, &[])?;
+                self.queue.enqueue_write_buffer(
+                    &mut aarnn_refr_buf,
+                    CL_TRUE,
+                    0,
+                    &aarnn_refr,
+                    &[],
+                )?;
                 let kernel = self.kernel_aarnn_step.lock().unwrap();
                 ExecuteKernel::new(&kernel)
                     .set_arg(&aarnn_v_buf)
@@ -3962,10 +3972,20 @@ impl OpenCLManager {
                     .set_global_work_size(N)
                     .enqueue_nd_range(&self.queue)?;
                 drop(kernel);
-                self.queue
-                    .enqueue_read_buffer(&aarnn_v_buf, CL_TRUE, 0, &mut actual_aarnn_v, &[])?;
-                self.queue
-                    .enqueue_read_buffer(&aarnn_u_buf, CL_TRUE, 0, &mut actual_aarnn_u, &[])?;
+                self.queue.enqueue_read_buffer(
+                    &aarnn_v_buf,
+                    CL_TRUE,
+                    0,
+                    &mut actual_aarnn_v,
+                    &[],
+                )?;
+                self.queue.enqueue_read_buffer(
+                    &aarnn_u_buf,
+                    CL_TRUE,
+                    0,
+                    &mut actual_aarnn_u,
+                    &[],
+                )?;
                 self.queue.enqueue_read_buffer(
                     &aarnn_threshold_buf,
                     CL_TRUE,
@@ -4072,50 +4092,55 @@ impl OpenCLManager {
         let initial_u: [f64; N] = gate_array(rng.vector(N, &[0.2, 0.4, 0.1, 0.8], 0.0, 1.0));
         let initial_x: [f64; N] = gate_array(rng.vector(N, &[1.0, 0.7, 0.3, 0.9], 0.0, 1.0));
         'stp: for params in stp_gate_cases() {
-        unsafe {
-            self.queue
-                .enqueue_write_buffer(&mut pre_buf, CL_TRUE, 0, &pre, &[])?;
-            self.queue
-                .enqueue_write_buffer(&mut stp_u_buf, CL_TRUE, 0, &initial_u, &[])?;
-            self.queue
-                .enqueue_write_buffer(&mut stp_x_buf, CL_TRUE, 0, &initial_x, &[])?;
-            let kernel = self.kernel_stp_update.lock().unwrap();
-            ExecuteKernel::new(&kernel)
-                .set_arg(&stp_u_buf)
-                .set_arg(&stp_x_buf)
-                .set_arg(&pre_buf)
-                .set_arg(&release_buf)
-                .set_arg(&params.baseline_utilization)
-                .set_arg(&params.recovery_decay)
-                .set_arg(&params.facilitation_decay)
-                .set_global_work_size(N)
-                .enqueue_nd_range(&self.queue)?;
-        }
-        let mut actual_release = [0.0; N];
-        let mut actual_pre = [0_i8; N];
-        let mut actual_u = [0.0; N];
-        let mut actual_x = [0.0; N];
-        unsafe {
-            self.queue
-                .enqueue_read_buffer(&release_buf, CL_TRUE, 0, &mut actual_release, &[])?;
-            self.queue
-                .enqueue_read_buffer(&pre_buf, CL_TRUE, 0, &mut actual_pre, &[])?;
-            self.queue
-                .enqueue_read_buffer(&stp_u_buf, CL_TRUE, 0, &mut actual_u, &[])?;
-            self.queue
-                .enqueue_read_buffer(&stp_x_buf, CL_TRUE, 0, &mut actual_x, &[])?;
-        }
-        for i in 0..N {
-            let mut expected_state = ShortTermPlasticityState {
-                utilization: initial_u[i],
-                available_resources: initial_x[i],
-            };
-            let expected = stp_step(&mut expected_state, pre[i] != 0, params);
-            if !bits_match(actual_release[i], expected)
-                || !bits_match(actual_u[i], expected_state.utilization)
-                || !bits_match(actual_x[i], expected_state.available_resources)
-            {
-                report.fail(
+            unsafe {
+                self.queue
+                    .enqueue_write_buffer(&mut pre_buf, CL_TRUE, 0, &pre, &[])?;
+                self.queue
+                    .enqueue_write_buffer(&mut stp_u_buf, CL_TRUE, 0, &initial_u, &[])?;
+                self.queue
+                    .enqueue_write_buffer(&mut stp_x_buf, CL_TRUE, 0, &initial_x, &[])?;
+                let kernel = self.kernel_stp_update.lock().unwrap();
+                ExecuteKernel::new(&kernel)
+                    .set_arg(&stp_u_buf)
+                    .set_arg(&stp_x_buf)
+                    .set_arg(&pre_buf)
+                    .set_arg(&release_buf)
+                    .set_arg(&params.baseline_utilization)
+                    .set_arg(&params.recovery_decay)
+                    .set_arg(&params.facilitation_decay)
+                    .set_global_work_size(N)
+                    .enqueue_nd_range(&self.queue)?;
+            }
+            let mut actual_release = [0.0; N];
+            let mut actual_pre = [0_i8; N];
+            let mut actual_u = [0.0; N];
+            let mut actual_x = [0.0; N];
+            unsafe {
+                self.queue.enqueue_read_buffer(
+                    &release_buf,
+                    CL_TRUE,
+                    0,
+                    &mut actual_release,
+                    &[],
+                )?;
+                self.queue
+                    .enqueue_read_buffer(&pre_buf, CL_TRUE, 0, &mut actual_pre, &[])?;
+                self.queue
+                    .enqueue_read_buffer(&stp_u_buf, CL_TRUE, 0, &mut actual_u, &[])?;
+                self.queue
+                    .enqueue_read_buffer(&stp_x_buf, CL_TRUE, 0, &mut actual_x, &[])?;
+            }
+            for i in 0..N {
+                let mut expected_state = ShortTermPlasticityState {
+                    utilization: initial_u[i],
+                    available_resources: initial_x[i],
+                };
+                let expected = stp_step(&mut expected_state, pre[i] != 0, params);
+                if !bits_match(actual_release[i], expected)
+                    || !bits_match(actual_u[i], expected_state.utilization)
+                    || !bits_match(actual_x[i], expected_state.available_resources)
+                {
+                    report.fail(
                     GpuKernel::StpUpdate,
                     format!(
                         "{params:?} index {}: pre={} device release={:.17e} u={:.17e} x={:.17e}, cpu release={:.17e} u={:.17e} x={:.17e}",
@@ -4129,9 +4154,9 @@ impl OpenCLManager {
                         expected_state.available_resources
                     ),
                 );
-                break 'stp;
+                    break 'stp;
+                }
             }
-        }
         }
         report.ran(GpuKernel::StpUpdate);
         self.verify_auxiliary_kernel_equivalence(report)?;
@@ -5298,11 +5323,7 @@ mod tests {
                 );
             }
         }
-        assert!(
-            aarnn
-                .iter()
-                .any(|c| c.refractory && c.refractory_steps > 0)
-        );
+        assert!(aarnn.iter().any(|c| c.refractory && c.refractory_steps > 0));
         assert!(aarnn.iter().any(|c| c.adaptive && c.min < 0.0));
         let presets: std::collections::BTreeSet<u64> = aarnn
             .iter()
@@ -5395,6 +5416,8 @@ mod tests {
                 let _ = self.0.send(std::thread::current().id());
             }
         }
+        use super::retire;
+        use std::sync::Arc;
         let (tx, rx) = std::sync::mpsc::channel();
         let shared = Arc::new(Probe(tx));
         let other = Arc::clone(&shared);

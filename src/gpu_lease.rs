@@ -126,6 +126,11 @@ impl DeviceNeed {
     pub fn set(&self, bytes: u64) {
         self.0.store(bytes, Ordering::Relaxed);
     }
+
+    #[cfg(test)]
+    pub fn get(&self) -> u64 {
+        self.0.load(Ordering::Relaxed)
+    }
 }
 
 impl Default for DeviceNeed {
@@ -1016,11 +1021,7 @@ mod tests {
                 assert_eq!(fake.give_backs.get(), 0, "the global slot holds it");
                 fake.published.lock().unwrap().clear();
             }
-            assert!(!guarded_tick(
-                &mut ctl,
-                &fake,
-                t0 + Duration::from_secs(15)
-            ));
+            assert!(!guarded_tick(&mut ctl, &fake, t0 + Duration::from_secs(15)));
             assert_eq!(fake.give_backs.get(), 1, "{panicking_publishes}");
         }
     }
