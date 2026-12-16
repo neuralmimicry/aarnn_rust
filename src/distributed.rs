@@ -7207,45 +7207,73 @@ fn promise_load(
 /// N5: loads a worker reported applied while it still runs others. The
 /// worker starts its next load as soon as one ends, so this heartbeat did
 /// not refresh the node's idle sample, which predates their runners: each
-/// new runner's footprint comes off the sample. A load of a network the
-/// node already ran replaced that runner and takes nothing more.
-fn note_applied_loads(
-    state: &mut NodeState,
-    node_id: &str,
-    previously_active: &HashSet<String>,
-    applied: &[PendingCommand],
-) {
-    let kept = applied
-        .iter()
-        .filter(|command| !previously_active.contains(&command.network_id))
-        .filter_map(|command| {
-            command.queued_load(
-                state
-                    .network_snapshots
-                    .held(&command.network_id)
-                    .map(Arc::as_ref),
-            )
-        })
-        .fold(0u64, |sum, load| sum.saturating_add(load.steady));
-    if let Some(sample) = state.node_idle_load_memory.get_mut(node_id) {
-        *sample = sample.saturating_sub(crate::node_loads::usable_share(kept));
+/// new runner's footprint comes off the sample, and its copy joins the
+/// sample's runners. A load that replaced a copy already in the sample, of
+/// about the payload's size, takes nothing more
+/// ([`crate::node_sharing::copy_matches_payload`]). The sample's runners,
+/// not the node's last report, tell which copies it covers: a rejoin
+/// between two loads reports the first one's copy, which the sample
+/// predates.
+fn note_applied_loads(state: &mut NodeState, node_id: &str, applied: &[PendingCommand]) {
+    let Some(sample) = state.node_idle_load_memory.get_mut(node_id) else {
+        return;
+    };
+    for command in applied {
+        let held = command.held_payload.as_deref().or_else(|| {
+            state
+                .network_snapshots
+                .held(&command.network_id)
+                .map(Arc::as_ref)
+        });
+        let replaced = sample
+            .runners
+            .get(&command.network_id)
+            .zip(held)
+            .is_some_and(|(copy, held)| {
+                crate::node_sharing::copy_matches_payload(copy, held.configured_counts())
+            });
+        if !replaced && let Some(load) = command.queued_load(held) {
+            sample.usable = sample
+                .usable
+                .saturating_sub(crate::node_loads::usable_share(load.steady));
+        }
+        let copy = state
+            .network_runtime_metrics
+            .get(&command.network_id)
+            .and_then(|copies| copies.get(node_id))
+            .map(|copy| copy.layer_neuron_counts.clone())
+            .unwrap_or_default();
+        sample.runners.insert(command.network_id.clone(), copy);
     }
 }
 
-/// N5: keeps a worker's memory for loads as its idle sample while it
-/// reports no load running ([`crate::node_sharing::node_memory`]); a
-/// heartbeat with loads running keeps the last sample.
+/// N5: takes a worker's idle sample while it reports no load running: its
+/// memory for loads ([`crate::node_sharing::node_memory`]) and the copies
+/// it reports (`copies`), whose runners that memory leaves out. A heartbeat
+/// with loads running keeps the last sample.
 fn note_idle_load_memory(
-    samples: &mut HashMap<String, u64>,
+    samples: &mut HashMap<String, crate::node_sharing::IdleSample>,
     node_id: &str,
     resources: Option<&Resources>,
+    copies: &HashMap<String, NetworkResources>,
 ) {
     let Some(resources) = resources.filter(|resources| resources.loads_running == 0) else {
         return;
     };
     match crate::node_sharing::usable_memory(resources) {
         Some(usable) => {
-            samples.insert(node_id.to_owned(), usable);
+            samples.insert(
+                node_id.to_owned(),
+                crate::node_sharing::IdleSample {
+                    usable,
+                    runners: copies
+                        .iter()
+                        .map(|(network_id, copy)| {
+                            (network_id.clone(), copy.layer_neuron_counts.clone())
+                        })
+                        .collect(),
+                },
+            );
         }
         None => {
             samples.remove(node_id);
@@ -12501,11 +12529,12 @@ pub struct NodeState {
     /// load grace while it imports them, rather than moving onto a protected
     /// network's node (N5).
     node_sharing_held_imports: HashSet<String>,
-    /// Orchestrator: each worker's memory for loads
+    /// Orchestrator: each worker's idle sample: its memory for loads
     /// ([`crate::node_sharing::usable_memory`]) as of its last heartbeat
     /// with no load running, from which N5 tells what its running loads
-    /// have taken ([`crate::node_sharing::node_memory`]).
-    node_idle_load_memory: HashMap<String, u64>,
+    /// have taken ([`crate::node_sharing::node_memory`]), and the copies
+    /// whose runners it leaves out ([`crate::node_sharing::IdleSample`]).
+    node_idle_load_memory: HashMap<String, crate::node_sharing::IdleSample>,
     pub peer_last_seen: HashMap<String, std::time::Instant>,
     pub clients: HashMap<
         String,
@@ -20319,7 +20348,11 @@ impl DistributedNode {
                 }
             }
         }
-        let idle_load_memory = state.node_idle_load_memory.clone();
+        let idle_load_memory: HashMap<String, u64> = state
+            .node_idle_load_memory
+            .iter()
+            .map(|(node_id, sample)| (node_id.clone(), sample.usable))
+            .collect();
         let mut sharing_verdicts = std::mem::take(&mut state.node_sharing_verdicts);
         let mut held_imports = std::mem::take(&mut state.node_sharing_held_imports);
         let large_import_cap =
@@ -20841,12 +20874,19 @@ impl DistributedNode {
                         return crate::node_sharing::Room::Now;
                     }
                     let status = node_statuses_snapshot.get(node_id);
+                    // The node runs a copy of the network of about its
+                    // payload's size: a load of it is a reload.
                     let runs = |network_id: &str| {
-                        status.is_some_and(|node| {
-                            node.active_networks
-                                .iter()
-                                .any(|active| active == network_id)
-                        })
+                        runtime_metrics_snapshot
+                            .get(network_id)
+                            .and_then(|copies| copies.get(node_id))
+                            .zip(network_snapshots.held(network_id))
+                            .is_some_and(|(copy, held)| {
+                                crate::node_sharing::copy_matches_payload(
+                                    &copy.layer_neuron_counts,
+                                    held.configured_counts(),
+                                )
+                            })
                     };
                     let queued = promised_memory
                         .get(node_id)
@@ -20858,7 +20898,9 @@ impl DistributedNode {
                             |sum, (network_id, load)| {
                                 // A reload of a network the node runs (a warm
                                 // copy refreshed from a newer backup) replaces
-                                // the runner already in its memory.
+                                // the runner already in its memory. A full
+                                // load onto a small copy (a worker started
+                                // from its configuration alone) does not.
                                 sum + if runs(network_id) {
                                     load.replacing()
                                 } else {
@@ -20887,17 +20929,21 @@ impl DistributedNode {
                         .collect::<Vec<_>>()
                         .join(", ")
                 };
-                // A node at the network's `max_concurrent_networks` is no
-                // candidate while another is under it (as in
-                // `limit_target_nodes_for_deployment`, which runs after N5):
-                // N5 chooses among the nodes that limit leaves.
-                let verdict = crate::node_sharing::prefer_off_protected(
-                    &under_concurrency_limit(
-                        &target_node_capacities,
-                        &deployment,
-                        &active_network_counts,
-                        &existing_affinity_nodes,
-                    ),
+                // The network's `max_concurrent_networks` holds among the
+                // nodes off the protected ones, as in
+                // `limit_target_nodes_for_deployment` (which runs after N5
+                // and keeps an over-limit choice when no candidate is under
+                // the limit), but N5 comes first: rather than share the
+                // brain's node, the network goes over the limit on another.
+                let under_limit = under_concurrency_limit(
+                    &target_node_capacities,
+                    &deployment,
+                    &active_network_counts,
+                    &existing_affinity_nodes,
+                );
+                let verdict = crate::node_sharing::prefer_off_protected_under_limit(
+                    &target_node_capacities,
+                    &under_limit,
                     &avoid,
                     room,
                 );
@@ -20930,8 +20976,11 @@ impl DistributedNode {
                                 .iter()
                                 .map(|(node_id, _)| node_id.as_str())
                                 .collect::<Vec<_>>();
+                            let over_limit = candidates.iter().any(|(node_id, _)| {
+                                !under_limit.iter().any(|(under, _)| under == node_id)
+                            });
                             nm_log!(
-                                "[placement] Network {} ({}) is placed off {:?}, the node(s) of {}'s primary; {:?} {} ({})",
+                                "[placement] Network {} ({}) is placed off {:?}, the node(s) of {}'s primary; {:?} {}{} ({})",
                                 net_id,
                                 sizes(),
                                 avoided,
@@ -20941,6 +20990,14 @@ impl DistributedNode {
                                     "can take it once the loads queued there are done, and queue it"
                                 } else {
                                     "have room for it"
+                                },
+                                if over_limit {
+                                    format!(
+                                        ", over its max_concurrent_networks of {}",
+                                        deployment.max_concurrent_networks
+                                    )
+                                } else {
+                                    String::new()
                                 },
                                 crate::node_sharing::PROTECTED_ENV
                             );
@@ -23582,6 +23639,7 @@ impl DistributedNeuromorphic for DistributedNode {
             &mut state.node_idle_load_memory,
             &node_id,
             node_status.resources.as_ref(),
+            &req.network_resources,
         );
         state.nodes.insert(node_id.clone(), node_status);
         for registration in &stable_registrations {
@@ -23920,13 +23978,8 @@ impl DistributedNeuromorphic for DistributedNode {
                     },
                 );
             }
-            // N5: what the node ran before this heartbeat, and whether it
-            // still runs loads (see `note_applied_loads` below).
-            let previously_active: HashSet<String> = state
-                .nodes
-                .get(&req.node_id)
-                .map(|node| node.active_networks.iter().cloned().collect())
-                .unwrap_or_default();
+            // N5: whether the node still runs loads (see
+            // `note_applied_loads` below).
             let loads_still_running = req
                 .resources
                 .as_ref()
@@ -23936,6 +23989,7 @@ impl DistributedNeuromorphic for DistributedNode {
                     &mut state.node_idle_load_memory,
                     &req.node_id,
                     req.resources.as_ref(),
+                    &req.network_resources,
                 );
             }
             if let Some(node) = state.nodes.get_mut(&req.node_id) {
@@ -24137,12 +24191,7 @@ impl DistributedNeuromorphic for DistributedNode {
                 needs_rebalance = true;
             }
             if loads_still_running {
-                note_applied_loads(
-                    &mut state,
-                    &req.node_id,
-                    &previously_active,
-                    &applied_load_commands,
-                );
+                note_applied_loads(&mut state, &req.node_id, &applied_load_commands);
             }
             // A forced restore is applied once the node reports its load (J).
             if !applied_loads.is_empty()
@@ -28433,6 +28482,7 @@ mod tests {
                     &mut state.node_idle_load_memory,
                     &worker.node_id,
                     worker.resources.as_ref(),
+                    &worker.network_resources,
                 );
                 state.nodes.insert(worker.node_id.clone(), worker);
             }
@@ -28972,15 +29022,17 @@ mod tests {
     ) {
         let mut state = node.state.write().await;
         let state = &mut *state;
-        let resources = state
-            .nodes
-            .get_mut(node_id)
-            .and_then(|worker| worker.resources.as_mut())
-            .expect("resources");
+        let worker = state.nodes.get_mut(node_id).expect("worker");
+        let resources = worker.resources.as_mut().expect("resources");
         resources.memory_headroom_bytes = headroom;
         resources.loads_running = loads;
         resources.load_bytes_running = load_bytes;
-        note_idle_load_memory(&mut state.node_idle_load_memory, node_id, Some(resources));
+        note_idle_load_memory(
+            &mut state.node_idle_load_memory,
+            node_id,
+            worker.resources.as_ref(),
+            &worker.network_resources,
+        );
     }
 
     /// Both workers heartbeat now (on the test clock).
@@ -29391,7 +29443,7 @@ mod tests {
             .await
             .node_idle_load_memory
             .get(node_id)
-            .copied()
+            .map(|sample| sample.usable)
     }
 
     async fn set_capacity(node: &DistributedNode, node_id: &str, capacity: f32) {
@@ -29466,6 +29518,153 @@ mod tests {
         let verdict = node.state.read().await.node_sharing_verdicts["fly-3"].clone();
         assert!(verdict.starts_with("share"), "{verdict}");
         assert_eq!(placed_on(&node, "fly-3").await, ["node-a"]);
+    }
+
+    /// Review of #155, round 4, item B: node-b's heartbeat timed out during
+    /// fly-2's import, which started as soon as fly-1 was applied, so it
+    /// rejoins with fly-1 in its report and fly-2 still loading: the idle
+    /// sample stays, and predates fly-1's runner. Which runners the sample
+    /// covers comes from the sample, not from the last report, so when the
+    /// next heartbeat proves fly-1 applied its runner still comes off.
+    #[tokio::test]
+    async fn a_rejoin_between_back_to_back_loads_keeps_the_runner_off_the_sample() {
+        use proto::distributed_neuromorphic_server::DistributedNeuromorphic;
+
+        let brain = single_target_snapshot(6);
+        let (fly, need, steady) = room_test_fly();
+        let share = crate::node_loads::usable_share;
+        // Room for a third fly beside one fly runner, not beside two.
+        let idle = need + share(steady) + share(steady) / 2;
+        let node = sharing_orchestrator(
+            vec![
+                sharing_worker("node-a", 8.0, None),
+                sharing_worker("node-b", 1.0, Some((16 << 30, headroom_for_usable(idle)))),
+            ],
+            &fly,
+        )
+        .await;
+        register_held(&node, "brain", &brain).await;
+        register_held(&node, "fly-1", &fly).await;
+        register_held(&node, "fly-2", &fly).await;
+        node.rebalance_networks().await;
+        assert_eq!(placed_on(&node, "fly-1").await, ["node-b"]);
+        assert_eq!(placed_on(&node, "fly-2").await, ["node-b"]);
+        declare_queued_peak(&node, "node-b", "fly-1", 4 * need).await;
+        declare_queued_peak(&node, "node-b", "fly-2", 4 * need).await;
+        let sample = idle_sample(&node, "node-b").await.expect("a sample");
+        let fingerprint =
+            node.state.read().await.network_expected_load_fingerprints["fly-1"]["node-b"];
+        // fly-1's copy as the worker reports it: the whole network.
+        let fly_1 = HashMap::from([(
+            "fly-1".to_owned(),
+            NetworkResources {
+                load_fingerprint: fingerprint,
+                layer_neuron_counts: HeldNetworkPayload::prepare(fly.clone())
+                    .configured_counts()
+                    .clone(),
+                ..Default::default()
+            },
+        )]);
+        let loading = worker_memory(idle - share(steady) - need, 1, 4 * need);
+        node.join(Request::new(JoinRequest {
+            node_id: "node-b".to_owned(),
+            address: "127.0.0.1:65534".to_owned(),
+            resources: Some(loading.clone()),
+            network_resources: fly_1.clone(),
+            ..Default::default()
+        }))
+        .await
+        .expect("rejoin");
+        assert_eq!(idle_sample(&node, "node-b").await, Some(sample));
+        node.heartbeat(Request::new(HeartbeatRequest {
+            node_id: "node-b".to_owned(),
+            resources: Some(loading),
+            network_resources: fly_1,
+            ..Default::default()
+        }))
+        .await
+        .expect("heartbeat");
+        assert_eq!(
+            idle_sample(&node, "node-b").await,
+            Some(sample - share(steady)),
+            "fly-1's runner comes off the sample though the rejoin reported it"
+        );
+        register_held(&node, "fly-3", &fly).await;
+        node.rebalance_networks().await;
+        let verdict = node.state.read().await.node_sharing_verdicts["fly-3"].clone();
+        assert!(verdict.starts_with("share"), "{verdict}");
+        assert_eq!(placed_on(&node, "fly-3").await, ["node-a"]);
+    }
+
+    /// Review of #155, round 4, item C, in the idle sample: node-b took its
+    /// sample while it ran a small copy of fly-1 (a worker started from a
+    /// configuration file), so the full fly-1 load applied while another
+    /// load runs keeps its whole runner, which comes off the sample. A copy
+    /// of about the payload's size is replaced, and the sample stays.
+    #[tokio::test]
+    async fn a_full_load_applied_onto_a_small_copy_comes_off_the_idle_sample() {
+        let (fly, need, steady) = room_test_fly();
+        let share = crate::node_loads::usable_share;
+        for (percent, taken) in [(5, share(steady)), (100, 0)] {
+            assert_eq!(
+                applied_onto_a_copy(&fly, need, percent).await,
+                taken,
+                "a copy at {percent} % of the payload"
+            );
+        }
+    }
+
+    /// node-b's idle sample covers its copy of fly-1 at `percent` % of the
+    /// payload's neurons; the full fly-1 load is then applied while another
+    /// load runs. What came off the sample.
+    async fn applied_onto_a_copy(fly: &str, need: u64, percent: u64) -> u64 {
+        use proto::distributed_neuromorphic_server::DistributedNeuromorphic;
+
+        let configured = HeldNetworkPayload::prepare(fly.to_owned())
+            .configured_counts()
+            .clone();
+        let copy = |percent: u64| {
+            configured
+                .iter()
+                .map(|(layer, neurons)| (*layer, neurons * percent / 100))
+                .collect::<HashMap<_, _>>()
+        };
+        let mut worker = sharing_worker(
+            "node-b",
+            1.0,
+            Some((16 << 30, headroom_for_usable(8 * need))),
+        );
+        worker.active_networks = vec!["fly-1".to_owned()];
+        worker.network_resources = HashMap::from([(
+            "fly-1".to_owned(),
+            NetworkResources {
+                layer_neuron_counts: copy(percent),
+                ..Default::default()
+            },
+        )]);
+        let node = sharing_orchestrator(vec![worker], fly).await;
+        register_held(&node, "fly-1", fly).await;
+        node.rebalance_networks().await;
+        assert_eq!(placed_on(&node, "fly-1").await, ["node-b"]);
+        let sample = idle_sample(&node, "node-b").await.expect("a sample");
+        let fingerprint =
+            node.state.read().await.network_expected_load_fingerprints["fly-1"]["node-b"];
+        node.heartbeat(Request::new(HeartbeatRequest {
+            node_id: "node-b".to_owned(),
+            resources: Some(worker_memory(4 * need, 1, 4 * need)),
+            network_resources: HashMap::from([(
+                "fly-1".to_owned(),
+                NetworkResources {
+                    load_fingerprint: fingerprint,
+                    layer_neuron_counts: copy(100),
+                    ..Default::default()
+                },
+            )]),
+            ..Default::default()
+        }))
+        .await
+        .expect("heartbeat");
+        sample - idle_sample(&node, "node-b").await.expect("a sample")
     }
 
     /// Review of #155, round 3, items 2 and 5: the idle sample through the
@@ -29544,6 +29743,51 @@ mod tests {
     /// send the fly beside the brain for good.
     #[tokio::test]
     async fn a_reload_of_a_network_a_node_runs_does_not_count_its_runner_twice() {
+        let (verdict, placed) = fly_beside_a_reload(100).await;
+        assert!(verdict.starts_with("off"), "{verdict}");
+        assert_eq!(placed, ["node-b"]);
+    }
+
+    /// Review of #155, round 4, item C: a worker started from a
+    /// configuration file alone runs a small copy of the network; the full
+    /// checkpoint queued for it (a restore or a warm copy) keeps its whole
+    /// runner, so it is no reload. Here node-b's medium copy is a twentieth
+    /// of the payload, and the fly finds no room beside the full runner.
+    #[tokio::test]
+    async fn a_full_load_onto_a_small_copy_counts_its_whole_runner() {
+        let (verdict, placed) = fly_beside_a_reload(5).await;
+        assert!(verdict.starts_with("share"), "{verdict}");
+        assert_eq!(placed, ["node-a"]);
+    }
+
+    /// `node_id` reports its copy of `network_id` at `percent` % of the held
+    /// payload's neurons per layer.
+    async fn reports_copy(node: &DistributedNode, node_id: &str, network_id: &str, percent: u64) {
+        let mut state = node.state.write().await;
+        let state = &mut *state;
+        let counts = state
+            .network_snapshots
+            .held(network_id)
+            .expect("held")
+            .configured_counts()
+            .iter()
+            .map(|(layer, neurons)| (*layer, neurons * percent / 100))
+            .collect::<HashMap<_, _>>();
+        let copy = state
+            .network_runtime_metrics
+            .get_mut(network_id)
+            .and_then(|copies| copies.get_mut(node_id))
+            .expect("a reported copy");
+        copy.num_neurons = counts.values().sum();
+        copy.layer_neuron_counts = counts;
+    }
+
+    /// node-b runs a copy of the medium network at `copy_percent` % of its
+    /// payload, and a full load of the medium network is queued for it (its
+    /// copy reloaded from a backup). node-b has room for the fly beside that
+    /// load's runner only if the runner replaces the copy. The fly's verdict
+    /// and nodes.
+    async fn fly_beside_a_reload(copy_percent: u64) -> (String, Vec<String>) {
         let brain = single_target_snapshot(6);
         let medium = single_target_snapshot(20);
         let (fly, need, _) = room_test_fly();
@@ -29574,6 +29818,7 @@ mod tests {
         node.rebalance_networks().await;
         assert_eq!(placed_on(&node, "medium").await, ["node-b"]);
         node_runs(&node, "node-b", "medium").await;
+        reports_copy(&node, "node-b", "medium", copy_percent).await;
         set_capacity(&node, "node-b", 1.0).await;
         // The medium network's copy on node-b is reloaded from a backup.
         node.state
@@ -29592,8 +29837,7 @@ mod tests {
         register_held(&node, "fly", &fly).await;
         node.rebalance_networks().await;
         let verdict = node.state.read().await.node_sharing_verdicts["fly"].clone();
-        assert!(verdict.starts_with("off"), "{verdict}");
-        assert_eq!(placed_on(&node, "fly").await, ["node-b"]);
+        (verdict, placed_on(&node, "fly").await)
     }
 
     /// Review of #155, round 3, item 4: when a fly must share, it goes to
@@ -29628,19 +29872,17 @@ mod tests {
         assert_eq!(placed_on(&node, "fly").await, ["node-a"]);
     }
 
-    /// Review of #155, round 3, nit 7: N5 chooses among the nodes the
-    /// network's `max_concurrent_networks` leaves. node-b has room but runs
-    /// as many networks as the fly allows, so the fly shares the brain's
-    /// node rather than exceed the limit.
+    /// Review of #155, round 4, item A: N5 comes before the fly's
+    /// `max_concurrent_networks`. node-b has room but runs as many networks
+    /// as the fly allows, and no node under the limit but the brain's has
+    /// room: the fly goes over the limit on node-b rather than share the
+    /// brain's node (infrastructure autodetect sets the limit to the host
+    /// count, and the shared brain serves Gail).
     #[tokio::test]
-    async fn node_sharing_keeps_the_max_concurrent_networks_limit() {
+    async fn a_large_network_goes_over_its_concurrency_limit_rather_than_share() {
         let brain = single_target_snapshot(6);
         let (fly, need, _) = room_test_fly();
-        let fly = {
-            let mut deployment = network_deployment_from_payload(&fly).expect("deployment");
-            deployment.max_concurrent_networks = 2;
-            payload_with_updated_deployment(&fly, &deployment).expect("limited")
-        };
+        let fly = with_concurrency_limit(&fly, 2);
         let mut busy = sharing_worker(
             "node-b",
             1.0,
@@ -29654,7 +29896,53 @@ mod tests {
         assert_eq!(placed_on(&node, "brain").await, ["node-a"]);
         register_held(&node, "fly", &fly).await;
         node.rebalance_networks().await;
-        assert_eq!(placed_on(&node, "fly").await, ["node-a"]);
+        let verdict = node.state.read().await.node_sharing_verdicts["fly"].clone();
+        assert!(verdict.starts_with("off"), "{verdict}");
+        assert_eq!(placed_on(&node, "fly").await, ["node-b"]);
+    }
+
+    /// Review of #155, round 3, nit 7, as round 4 amended it: the fly's
+    /// `max_concurrent_networks` still holds among the nodes off the
+    /// brain's. node-b scores best and has room, but is at the limit;
+    /// node-c, under it, has room too and takes the fly.
+    #[tokio::test]
+    async fn node_sharing_keeps_the_max_concurrent_networks_limit() {
+        let brain = single_target_snapshot(6);
+        let (fly, need, _) = room_test_fly();
+        let fly = with_concurrency_limit(&fly, 2);
+        let mut busy = sharing_worker(
+            "node-b",
+            9.0,
+            Some((16 << 30, headroom_for_usable(4 * need))),
+        );
+        busy.active_networks = vec!["x".to_owned(), "y".to_owned()];
+        let node = sharing_orchestrator(
+            vec![
+                sharing_worker("node-a", 8.0, None),
+                busy,
+                sharing_worker(
+                    "node-c",
+                    2.0,
+                    Some((16 << 30, headroom_for_usable(4 * need))),
+                ),
+            ],
+            &fly,
+        )
+        .await;
+        register_held(&node, "brain", &brain).await;
+        node.rebalance_networks().await;
+        assert_eq!(placed_on(&node, "brain").await, ["node-a"]);
+        register_held(&node, "fly", &fly).await;
+        node.rebalance_networks().await;
+        let verdict = node.state.read().await.node_sharing_verdicts["fly"].clone();
+        assert!(verdict.starts_with("off"), "{verdict}");
+        assert_eq!(placed_on(&node, "fly").await, ["node-c"]);
+    }
+
+    fn with_concurrency_limit(payload: &str, limit: usize) -> String {
+        let mut deployment = network_deployment_from_payload(payload).expect("deployment");
+        deployment.max_concurrent_networks = limit;
+        payload_with_updated_deployment(payload, &deployment).expect("limited")
     }
 
     /// Review of #155, item 1: every node of a sharded network imports the

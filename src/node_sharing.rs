@@ -42,6 +42,11 @@
 //!   - only when no other candidate could hold it at all does it share the
 //!     protected node (one node, or every other node too small).
 //!
+//!   A network's `max_concurrent_networks` holds among the nodes off the
+//!   protected ones, but N5 comes first: when every other node with room
+//!   is at that limit, the network goes over it there rather than share
+//!   the protected node ([`prefer_off_protected_under_limit`]).
+//!
 //!   Every node of a network gets the whole payload and imports the whole
 //!   network, whatever its share of the layers, so room is always judged for
 //!   the whole load. A node that reports no memory limit (older workers)
@@ -56,7 +61,7 @@
 //!   from an older checkpoint. Placement keeps its stickiness, load grace
 //!   and hysteresis as they are, so N5 adds no oscillation.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 
 use crate::distributed::proto::Resources;
 
@@ -255,6 +260,40 @@ pub fn node_memory(resources: &Resources, idle_usable: Option<u64>) -> Option<No
     })
 }
 
+/// Neurons per layer: what a worker reports for its copy of a network (the
+/// layers it hosts), or what a payload configures.
+pub type LayerCounts = HashMap<u32, u64>;
+
+/// A node's idle sample: its [`usable_memory`] as of its last heartbeat
+/// with no load running, and the copies of networks whose runners that
+/// memory already leaves out (network: the copy's [`LayerCounts`]). Taken
+/// with the copies the node reported then; a load applied while others
+/// run takes its runner's footprint off `usable` and adds its copy here,
+/// unless it replaced a copy already here ([`copy_matches_payload`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct IdleSample {
+    pub usable: u64,
+    pub runners: HashMap<String, LayerCounts>,
+}
+
+/// Whether a running copy that reports `copy` is about the size of a
+/// payload that configures `payload`, over the layers the copy reports
+/// (a shard reports only its own; its runner holds the whole network):
+/// within 10 % of the larger. A load of that payload onto the copy's node
+/// is a reload, whose runner replaces the copy's. A worker started from a
+/// configuration file alone runs a small copy, and a full checkpoint
+/// loaded onto it later (a restore or a warm copy) keeps its whole runner;
+/// so does a copy that reports no layers.
+pub fn copy_matches_payload(copy: &LayerCounts, payload: &LayerCounts) -> bool {
+    let copy_neurons = copy.values().fold(0u64, |sum, n| sum.saturating_add(*n));
+    let payload_neurons = copy
+        .keys()
+        .filter_map(|layer| payload.get(layer))
+        .fold(0u64, |sum, n| sum.saturating_add(*n));
+    let larger = copy_neurons.max(payload_neurons);
+    larger > 0 && larger - copy_neurons.min(payload_neurons) <= larger / 10
+}
+
 /// The loads queued for a node and not yet reported applied (waiting,
 /// fetching or importing), together.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -418,6 +457,30 @@ pub fn prefer_off_protected(
             .map(|(node_id, _)| node_id.clone())
             .collect(),
     }
+}
+
+/// N5 for a network with a `max_concurrent_networks` limit: `under_limit`
+/// are the `candidates` under it (or that run the network). The limit
+/// holds among the nodes off the protected ones: N5 is judged among
+/// `under_limit` first. When that would share a protected node while a
+/// candidate over the limit, off them, could take the network, N5 wins and
+/// the network goes over the limit there: the shared brain serves Gail,
+/// ahead of a soft concurrency preference (which infrastructure autodetect
+/// sets to the host count, warm copies included).
+pub fn prefer_off_protected_under_limit(
+    candidates: &[(String, f32)],
+    under_limit: &[(String, f32)],
+    avoid: &BTreeSet<String>,
+    room: impl Fn(&str) -> Room,
+) -> Preference {
+    let verdict = prefer_off_protected(under_limit, avoid, &room);
+    if matches!(verdict, Preference::Shared { .. }) && under_limit.len() < candidates.len() {
+        let over_limit = prefer_off_protected(candidates, avoid, &room);
+        if matches!(over_limit, Preference::Avoided { .. }) {
+            return over_limit;
+        }
+    }
+    verdict
 }
 
 /// Whether a node with `memory` for loads (`None`: unknown, no limit
@@ -757,6 +820,107 @@ mod tests {
             }),
             Preference::Unchanged
         );
+    }
+
+    /// Review of #155, round 4, item A: N5 comes before the network's
+    /// `max_concurrent_networks`, which still holds among the nodes off the
+    /// protected ones.
+    #[test]
+    fn a_large_network_goes_over_its_concurrency_limit_rather_than_share() {
+        let avoid = nodes(&["node-a"]);
+        let all = candidates(&["node-a", "node-b", "node-c"]);
+        // node-b is at the limit; node-a (the brain's) and node-c are under.
+        let under = vec![all[0].clone(), all[2].clone()];
+        // node-c has room: the limit holds, though node-b has room too.
+        assert_eq!(
+            prefer_off_protected_under_limit(&all, &under, &avoid, |_| Room::Now),
+            Preference::Avoided {
+                candidates: vec![all[2].clone()],
+                avoided: vec!["node-a".to_owned()],
+                queued: false,
+            }
+        );
+        // ... even when node-c could take it only after its queue.
+        assert_eq!(
+            prefer_off_protected_under_limit(&all, &under, &avoid, |node| {
+                if node == "node-c" {
+                    Room::Queued
+                } else {
+                    Room::Now
+                }
+            }),
+            Preference::Avoided {
+                candidates: vec![all[2].clone()],
+                avoided: vec!["node-a".to_owned()],
+                queued: true,
+            }
+        );
+        // node-c cannot hold it: over the limit on node-b, not beside the
+        // brain.
+        let off_c = |node: &str| {
+            if node == "node-c" {
+                Room::Never
+            } else {
+                Room::Now
+            }
+        };
+        assert_eq!(
+            prefer_off_protected_under_limit(&all, &under, &avoid, off_c),
+            Preference::Avoided {
+                candidates: vec![all[1].clone()],
+                avoided: vec!["node-a".to_owned()],
+                queued: false,
+            }
+        );
+        // No node off the brain's can take it: shared, as without a limit.
+        assert_eq!(
+            prefer_off_protected_under_limit(&all, &under, &avoid, |node| {
+                if node == "node-a" {
+                    Room::Now
+                } else {
+                    Room::Never
+                }
+            }),
+            prefer_off_protected(&under, &avoid, |node| {
+                if node == "node-a" {
+                    Room::Now
+                } else {
+                    Room::Never
+                }
+            })
+        );
+        // Every candidate under the limit: plain N5.
+        assert_eq!(
+            prefer_off_protected_under_limit(&all, &all, &avoid, off_c),
+            prefer_off_protected(&all, &avoid, off_c)
+        );
+    }
+
+    /// Review of #155, round 4, item C: a load is a reload, replacing the
+    /// copy's runner, only when the copy is about the payload's size over
+    /// the layers it reports.
+    #[test]
+    fn a_reload_replaces_only_a_copy_of_about_the_payloads_size() {
+        let counts = |pairs: &[(u32, u64)]| pairs.iter().copied().collect::<LayerCounts>();
+        let payload = counts(&[(0, 1000), (1, 3000), (2, 6000)]);
+        // The whole network, or a shard of it, as configured.
+        assert!(copy_matches_payload(&payload, &payload));
+        assert!(copy_matches_payload(&counts(&[(1, 3000)]), &payload));
+        // Grown or pruned by up to 10 %.
+        assert!(copy_matches_payload(
+            &counts(&[(0, 1000), (1, 3000), (2, 6900)]),
+            &payload
+        ));
+        assert!(copy_matches_payload(&counts(&[(1, 2700)]), &payload));
+        // Started from a configuration file: a small copy.
+        assert!(!copy_matches_payload(
+            &counts(&[(0, 10), (1, 30), (2, 60)]),
+            &payload
+        ));
+        assert!(!copy_matches_payload(&counts(&[(1, 2600)]), &payload));
+        // A layer the payload does not have, or no layers reported.
+        assert!(!copy_matches_payload(&counts(&[(7, 3000)]), &payload));
+        assert!(!copy_matches_payload(&LayerCounts::new(), &payload));
     }
 
     #[test]
