@@ -260,9 +260,13 @@ impl MgBlock {
     }
 
     /// Unblocked fraction `B(V)` at `v_mv`.
+    ///
+    /// `libm::exp`, not `f64::exp`: the device kernels port libm's exp step
+    /// for step, so CPU and GPU give bit-identical results (the platform's
+    /// exp may differ in the last bit, and between platforms).
     #[inline]
     pub fn unblocked_fraction(&self, v_mv: f64) -> f64 {
-        1.0 / (1.0 + self.mg_over_kd() * (-self.slope_per_mv * v_mv).exp())
+        1.0 / (1.0 + self.mg_over_kd() * libm::exp(-self.slope_per_mv * v_mv))
     }
 
     /// Current per unit conductance `B(V) (E - V)` (mV); positive is inward
@@ -313,12 +317,12 @@ impl Default for MgBlock {
 }
 
 /// The legacy NMDA input gate: `1 / (1 + exp(-s (V + 40)))`, or 1 when
-/// `s <= 0`.
+/// `s <= 0`. `libm::exp`, bit-identical with the device kernels.
 #[inline]
 pub fn legacy_nmda_input_gate(sensitivity: f64, v_mv: f64) -> f64 {
     if sensitivity > 0.0 {
         let x = (sensitivity * (v_mv + 40.0)).clamp(-60.0, 60.0);
-        1.0 / (1.0 + (-x).exp())
+        1.0 / (1.0 + libm::exp(-x))
     } else {
         1.0
     }
@@ -886,7 +890,7 @@ mod tests {
     fn mg_block_matches_jahr_stevens() {
         let b = MgBlock::JAHR_STEVENS;
         // B(V) = 1 / (1 + [Mg] / 3.57 exp(-0.062 V)), [Mg] = 1 mM.
-        let expect = |v: f64| 1.0 / (1.0 + (1.0 / 3.57) * (-0.062 * v).exp());
+        let expect = |v: f64| 1.0 / (1.0 + (1.0 / 3.57) * libm::exp(-0.062 * v));
         assert!((b.unblocked_fraction(-70.0) - 0.044_470_7).abs() < 1e-6);
         assert!((b.unblocked_fraction(-70.0) - expect(-70.0)).abs() < 1e-15);
         assert!((b.unblocked_fraction(-20.5) - 0.5).abs() < 1e-3);
@@ -1021,7 +1025,7 @@ mod tests {
             let nmda_gate = if s > 0.0 {
                 let vm = vm.unwrap_or(0.0);
                 let x = (s * (vm + 40.0)).clamp(-60.0, 60.0);
-                1.0 / (1.0 + (-x).exp())
+                1.0 / (1.0 + libm::exp(-x))
             } else {
                 1.0
             };

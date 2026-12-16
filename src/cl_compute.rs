@@ -41,10 +41,98 @@ use std::time::{Duration, Instant};
 #[cfg(feature = "cuda")]
 use std::{fs, process::Command};
 
-static GLOBAL_CL_MANAGER: OnceLock<Option<Arc<OpenCLManager>>> = OnceLock::new();
+/// Which backend won the start-up latency probe on this host, remembered
+/// so a restart builds and certifies only that one (the probe built and
+/// gated both: 57 s on sm01). The key covers everything that can change the
+/// answer: the driver version and GPU UUIDs, the device index, both kernel
+/// sources and the binary's version. The cache only skips the losing
+/// backend; the bit-exact gate always runs. `NM_GPU_PROBE_CACHE=0` turns it
+/// off; files live in `$XDG_CACHE_HOME/aarnn` (or `~/.cache/aarnn`).
+mod probe_cache {
+    use std::hash::{Hash, Hasher};
+    use std::path::PathBuf;
+
+    fn dir() -> Option<PathBuf> {
+        let off = std::env::var("NM_GPU_PROBE_CACHE")
+            .map(|value| matches!(value.trim(), "0" | "false" | "no" | "off"))
+            .unwrap_or(false);
+        if off {
+            return None;
+        }
+        std::env::var_os("XDG_CACHE_HOME")
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".cache")))
+            .map(|base| base.join("aarnn"))
+    }
+
+    /// `None` without an NVIDIA driver: nothing identifies the hardware.
+    fn path(index: usize) -> Option<PathBuf> {
+        let (driver, uuids) = nm_gpu::driver_identity(&nm_gpu::Host::from_env())?;
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        (
+            driver,
+            uuids,
+            index,
+            super::PROGRAM_SOURCE,
+            super::CUDA_PROGRAM_SOURCE,
+            cfg!(feature = "cuda"),
+            env!("CARGO_PKG_VERSION"),
+        )
+            .hash(&mut hasher);
+        Some(dir()?.join(format!("gpu-probe-{:016x}.json", hasher.finish())))
+    }
+
+    /// The remembered winner: `"cuda"` or `"opencl"`.
+    pub(super) fn winner(index: usize) -> Option<String> {
+        let bytes = std::fs::read(path(index)?).ok()?;
+        let value: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+        let winner = value.get("winner")?.as_str()?;
+        matches!(winner, "cuda" | "opencl").then(|| winner.to_string())
+    }
+
+    pub(super) fn remember(index: usize, winner: &str, opencl_ms: f64, cuda_ms: f64) {
+        let Some(path) = path(index) else {
+            return;
+        };
+        let body = serde_json::json!({
+            "winner": winner,
+            "opencl_ms": opencl_ms,
+            "cuda_ms": cuda_ms,
+        });
+        let written = path
+            .parent()
+            .map(std::fs::create_dir_all)
+            .unwrap_or(Ok(()))
+            .and_then(|()| {
+                let tmp = path.with_extension(format!("tmp{}", std::process::id()));
+                std::fs::write(&tmp, body.to_string())?;
+                std::fs::rename(&tmp, &path)
+            });
+        if let Err(error) = written {
+            nm_log!("[compute.probe_cache] write_failed=1 path={path:?} detail={error}");
+        }
+    }
+}
+
+/// The process-wide manager (`None`: the CPU path) and its generation,
+/// which changes whenever the manager is replaced or given back (see
+/// [`crate::gpu_lease`]).
+struct GlobalManager {
+    current: Mutex<Option<Arc<OpenCLManager>>>,
+    generation: AtomicU64,
+}
+
+static GLOBAL_CL_MANAGER: OnceLock<GlobalManager> = OnceLock::new();
 #[cfg(feature = "cuda")]
 static CUDA_GPU_COUNT: OnceLock<usize> = OnceLock::new();
 static CPU_REFERENCE_FALLBACK_COUNT: AtomicU64 = AtomicU64::new(0);
+
+/// Device stages that fell back to the CPU so far (counted unless logging
+/// is silenced).
+pub fn compute_cpu_fallback_count() -> u64 {
+    CPU_REFERENCE_FALLBACK_COUNT.load(Ordering::Relaxed)
+}
 
 pub fn log_compute_cpu_fallback(stage: &'static str, reason: &'static str) {
     if crate::obs::is_silent() {
@@ -103,64 +191,131 @@ impl OpenCLExecutionTarget {
     }
 }
 
+/// The current process-wide manager, `None` for the CPU path. It may be
+/// given back and acquired again while the process runs; runners follow it
+/// at step boundaries through [`global_cl_generation`].
 pub fn get_global_cl_manager() -> Option<Arc<OpenCLManager>> {
-    GLOBAL_CL_MANAGER
-        .get_or_init(|| {
-            if accelerated_compute_disabled() {
-                let source = if parse_env_bool("NM_DISABLE_OPENCL").unwrap_or(false) {
-                    "NM_DISABLE_OPENCL"
-                } else {
-                    "test default"
-                };
-                nm_log!(
-                    "[compute.backend] transition=CPU_reference reason=accelerated_compute_disabled source={source}"
-                );
-                return None;
-            }
-            // UI/global device selection: NM_UI_CL_DEVICE_INDEX or NM_CL_DEVICE_INDEX.
-            let idx = parse_env_usize("NM_UI_CL_DEVICE_INDEX")
-                .or_else(|| parse_env_usize("NM_CL_DEVICE_INDEX"))
-                .unwrap_or(0);
-            let init_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                OpenCLManager::new_with_preferred_device_index(idx)
-            }));
-            match init_result {
-                Ok(Ok(manager)) => {
-                    let device_name = manager
-                        .device
-                        .name()
-                        .unwrap_or_else(|_| "<unknown>".to_string());
-                    let device_vendor = manager
-                        .device
-                        .vendor()
-                        .unwrap_or_else(|_| "<unknown vendor>".to_string());
-                    let namespace = if manager.is_cuda_backend() {
-                        "compute.cuda"
-                    } else {
-                        "compute.opencl"
-                    };
-                    nm_log!(
-                        "[{namespace}] backend_initialized=1 execution_target={} device={device_name:?} vendor={device_vendor:?}",
-                        manager.execution_target().label(),
-                    );
-                    Some(Arc::new(manager))
-                }
-                Ok(Err(e)) => {
-                    nm_err!(
-                        "[compute.backend] transition=CPU_reference reason=accelerator_initialization_failed detail={e}"
-                    );
-                    None
-                }
-                Err(payload) => {
-                    nm_err!(
-                        "[compute.backend] transition=CPU_reference reason=accelerator_initialization_panicked detail={}",
-                        panic_payload_to_string(payload)
-                    );
-                    None
-                }
-            }
-        })
+    global_manager()
+        .current
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
         .clone()
+}
+
+/// Changes whenever the global manager is replaced or given back.
+pub fn global_cl_generation() -> u64 {
+    global_manager().generation.load(Ordering::Acquire)
+}
+
+/// Replace the global manager (`None`: give the device back) and bump the
+/// generation.
+pub(crate) fn replace_global_cl_manager(manager: Option<Arc<OpenCLManager>>) {
+    let global = global_manager();
+    *global
+        .current
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = manager;
+    global.generation.fetch_add(1, Ordering::AcqRel);
+}
+
+fn global_manager() -> &'static GlobalManager {
+    GLOBAL_CL_MANAGER.get_or_init(|| GlobalManager {
+        current: Mutex::new(initial_global_manager()),
+        generation: AtomicU64::new(0),
+    })
+}
+
+/// The device index the user asked for (`NM_UI_CL_DEVICE_INDEX` or
+/// `NM_CL_DEVICE_INDEX`).
+fn requested_device_index() -> Option<usize> {
+    parse_env_usize("NM_UI_CL_DEVICE_INDEX").or_else(|| parse_env_usize("NM_CL_DEVICE_INDEX"))
+}
+
+fn is_gpu_manager(manager: &OpenCLManager) -> bool {
+    manager.is_cuda_backend() || manager.execution_target() == OpenCLExecutionTarget::Gpu
+}
+
+/// The first manager. On a host with an NVIDIA GPU the GPU is used only
+/// when nm-gpu finds it spare (see [`crate::gpu_lease`]).
+fn initial_global_manager() -> Option<Arc<OpenCLManager>> {
+    if accelerated_compute_disabled() {
+        let source = if parse_env_bool("NM_DISABLE_OPENCL").unwrap_or(false) {
+            "NM_DISABLE_OPENCL"
+        } else {
+            "test default"
+        };
+        nm_log!(
+            "[compute.backend] transition=CPU_reference reason=accelerated_compute_disabled source={source}"
+        );
+        return None;
+    }
+    match crate::gpu_lease::initial() {
+        crate::gpu_lease::Initial::Unarbitrated => {
+            build_global_manager(requested_device_index().unwrap_or(0))
+        }
+        crate::gpu_lease::Initial::Leased { index, uuid } => {
+            let manager = build_global_manager(requested_device_index().unwrap_or(index as usize));
+            match manager.as_ref().filter(|manager| is_gpu_manager(manager)) {
+                Some(on_gpu) => crate::gpu_lease::start(Some((index, uuid, on_gpu)), build_leased),
+                // The GPU failed: the lease is for nothing, and trying again
+                // later would fail the same way.
+                None => crate::gpu_lease::give_back_now(),
+            }
+            manager
+        }
+        crate::gpu_lease::Initial::NotSpare => {
+            crate::gpu_lease::start(None, build_leased);
+            None
+        }
+    }
+}
+
+/// A manager on the leased GPU `device`, or `None` (also when only a CPU
+/// device would pass).
+fn build_leased(device: u32) -> Option<Arc<OpenCLManager>> {
+    build_global_manager(requested_device_index().unwrap_or(device as usize))
+        .filter(|manager| is_gpu_manager(manager))
+}
+
+fn build_global_manager(index: usize) -> Option<Arc<OpenCLManager>> {
+    let init_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        OpenCLManager::new_with_preferred_device_index(index)
+    }));
+    match init_result {
+        Ok(Ok(manager)) => {
+            let device_name = manager
+                .device
+                .name()
+                .unwrap_or_else(|_| "<unknown>".to_string());
+            let device_vendor = manager
+                .device
+                .vendor()
+                .unwrap_or_else(|_| "<unknown vendor>".to_string());
+            let namespace = if manager.is_cuda_backend() {
+                "compute.cuda"
+            } else {
+                "compute.opencl"
+            };
+            nm_log!(
+                "[{namespace}] backend_initialized=1 execution_target={} device={device_name:?} vendor={device_vendor:?}",
+                manager.execution_target().label(),
+            );
+            Some(Arc::new(manager))
+        }
+        Ok(Err(e)) => {
+            nm_err!(
+                "[compute.backend] transition=CPU_reference reason=accelerator_initialization_failed detail={e}"
+            );
+            None
+        }
+        Err(payload) => {
+            nm_err!(
+                "[compute.backend] transition=CPU_reference reason=accelerator_initialization_panicked detail={}",
+                panic_payload_to_string(payload)
+            );
+            None
+        }
+    }
 }
 
 fn parse_env_usize(name: &str) -> Option<usize> {
@@ -463,6 +618,219 @@ impl CLSparseBuffers {
     }
 }
 
+/// A kernel (or family of kernels sharing one CPU reference) that the
+/// bit-exact gate certifies on its own. A device serves a kernel only when
+/// the gate found it bit-identical with the CPU path.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum GpuKernel {
+    Lif,
+    Izhikevich,
+    AarnnStep,
+    /// Dense, sparse and delayed synaptic accumulation (sequential sums).
+    SynAccumulate,
+    SynFilter,
+    StpUpdate,
+    ReleaseDecision,
+    Homeostasis,
+    GrowthCandidates,
+    Plasticity,
+    /// The libm exp port the filter kernels call.
+    Exp,
+    /// CPU-only: the CPU rounds `retain` to f32, the kernel does not.
+    Neuromodulation,
+    /// CPU-only: the CPU sums in spatial-index order, the kernel does not.
+    MorphoEnergy,
+}
+
+impl GpuKernel {
+    pub const ALL: [GpuKernel; 13] = [
+        GpuKernel::Lif,
+        GpuKernel::Izhikevich,
+        GpuKernel::AarnnStep,
+        GpuKernel::SynAccumulate,
+        GpuKernel::SynFilter,
+        GpuKernel::StpUpdate,
+        GpuKernel::ReleaseDecision,
+        GpuKernel::Homeostasis,
+        GpuKernel::GrowthCandidates,
+        GpuKernel::Plasticity,
+        GpuKernel::Exp,
+        GpuKernel::Neuromodulation,
+        GpuKernel::MorphoEnergy,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            GpuKernel::Lif => "lif",
+            GpuKernel::Izhikevich => "izhikevich",
+            GpuKernel::AarnnStep => "aarnn_step",
+            GpuKernel::SynAccumulate => "syn_accumulate",
+            GpuKernel::SynFilter => "syn_filter",
+            GpuKernel::StpUpdate => "stp_update",
+            GpuKernel::ReleaseDecision => "release_decision",
+            GpuKernel::Homeostasis => "homeostasis",
+            GpuKernel::GrowthCandidates => "growth_candidates",
+            GpuKernel::Plasticity => "plasticity",
+            GpuKernel::Exp => "exp",
+            GpuKernel::Neuromodulation => "neuromodulation",
+            GpuKernel::MorphoEnergy => "morpho_energy",
+        }
+    }
+
+    /// Kernels that never serve the simulation, whatever the gate finds:
+    /// their CPU reference rounds or sums in an order the kernel cannot
+    /// reproduce, so they stay on the CPU.
+    pub fn cpu_only(self) -> bool {
+        matches!(self, GpuKernel::Neuromodulation | GpuKernel::MorphoEnergy)
+    }
+
+    fn bit(self) -> u32 {
+        1 << (self as u32)
+    }
+}
+
+/// A set of [`GpuKernel`]s.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub struct KernelSet(u32);
+
+impl KernelSet {
+    pub fn insert(&mut self, kernel: GpuKernel) {
+        self.0 |= kernel.bit();
+    }
+
+    pub fn contains(self, kernel: GpuKernel) -> bool {
+        self.0 & kernel.bit() != 0
+    }
+
+    pub fn contains_all(self, kernels: &[GpuKernel]) -> bool {
+        kernels.iter().all(|&kernel| self.contains(kernel))
+    }
+
+    pub fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+
+    pub fn labels(self) -> Vec<&'static str> {
+        GpuKernel::ALL
+            .iter()
+            .filter(|&&kernel| self.contains(kernel))
+            .map(|kernel| kernel.label())
+            .collect()
+    }
+}
+
+impl std::fmt::Debug for KernelSet {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_list().entries(self.labels()).finish()
+    }
+}
+
+/// Kernels that hand state to each other in device memory within a step:
+/// accumulation feeds the filter and the neuron transition through device
+/// buffers, STP release factors and the plasticity weight buffers stay
+/// resident between launches. Mixing device and CPU members would read
+/// stale or missing state, so the runner uses them only as a unit
+/// (`Runner::cl` is set only when the device certifies all of them). The
+/// other kernels copy their inputs and outputs per call and are checked one
+/// by one at their call sites.
+pub const CORE_PIPELINE: [GpuKernel; 7] = [
+    GpuKernel::Lif,
+    GpuKernel::Izhikevich,
+    GpuKernel::AarnnStep,
+    GpuKernel::SynAccumulate,
+    GpuKernel::SynFilter,
+    GpuKernel::StpUpdate,
+    GpuKernel::Plasticity,
+];
+
+/// `manager` when it certifies the whole [`CORE_PIPELINE`], else `None`.
+pub fn core_pipeline(manager: Option<Arc<OpenCLManager>>) -> Option<Arc<OpenCLManager>> {
+    manager.filter(|m| m.certifies(&CORE_PIPELINE))
+}
+
+/// Device and CPU results agree: the same bits, or both NaN (payloads are
+/// not reproducible), or both zero (the sign of a zero is not reproducible
+/// even on the CPU: Rust's f64::max/min of +0 and -0 differ between
+/// optimised and debug builds of the same code).
+fn bits_match(actual: f64, expected: f64) -> bool {
+    actual.to_bits() == expected.to_bits()
+        || (actual.is_nan() && expected.is_nan())
+        || (actual == 0.0 && expected == 0.0)
+}
+
+/// A gate vector as a fixed-size array.
+fn gate_array<const N: usize>(values: Vec<f64>) -> [f64; N] {
+    values.try_into().expect("gate vector length")
+}
+
+/// What the gate found, kernel by kernel.
+#[derive(Default)]
+struct GateReport {
+    failed: KernelSet,
+    reasons: Vec<String>,
+}
+
+impl GateReport {
+    fn fail(&mut self, kernel: GpuKernel, why: impl Into<String>) {
+        if !self.failed.contains(kernel) {
+            self.reasons
+                .push(format!("{}: {}", kernel.label(), why.into()));
+        }
+        self.failed.insert(kernel);
+    }
+}
+
+/// Deterministic test vectors for the gate (splitmix64).
+struct GateRng(u64);
+
+impl GateRng {
+    fn next_u64(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^ (z >> 31)
+    }
+
+    /// Uniform in [lo, hi).
+    fn uniform(&mut self, lo: f64, hi: f64) -> f64 {
+        let unit = (self.next_u64() >> 11) as f64 / (1u64 << 53) as f64;
+        lo + (hi - lo) * unit
+    }
+
+    /// Mostly uniform in [lo, hi), one value in 16 an IEEE edge case.
+    fn value(&mut self, lo: f64, hi: f64) -> f64 {
+        if self.next_u64() % 16 == 0 {
+            GATE_EDGES[(self.next_u64() % GATE_EDGES.len() as u64) as usize]
+        } else {
+            self.uniform(lo, hi)
+        }
+    }
+
+    /// `n` values: `fixed` first (hand-picked cases), then [`Self::value`].
+    fn vector(&mut self, n: usize, fixed: &[f64], lo: f64, hi: f64) -> Vec<f64> {
+        let mut out: Vec<f64> = fixed.iter().copied().take(n).collect();
+        while out.len() < n {
+            out.push(self.value(lo, hi));
+        }
+        out
+    }
+}
+
+const GATE_EDGES: [f64; 11] = [
+    0.0,
+    -0.0,
+    f64::MIN_POSITIVE,
+    -f64::MIN_POSITIVE,
+    5.0e-324,
+    -5.0e-324,
+    f64::MAX,
+    -f64::MAX,
+    f64::INFINITY,
+    f64::NEG_INFINITY,
+    f64::NAN,
+];
+
 #[allow(dead_code)]
 pub struct OpenCLManager {
     pub device: Device,
@@ -492,6 +860,9 @@ pub struct OpenCLManager {
     pub kernel_growth_candidates: Mutex<Kernel>,
     pub kernel_plasticity_update: Mutex<Kernel>,
     pub kernel_morpho_energy: Mutex<Kernel>,
+    kernel_exp_probe: Mutex<Kernel>,
+    /// Kernels the bit-exact gate certified on this device.
+    certified: KernelSet,
 }
 
 const PROGRAM_SOURCE: &str = r#"
@@ -1107,7 +1478,8 @@ kernel void stp_update(
         if (rel < 0.0) rel = 0.0;
         if (rel > 1.0) rel = 1.0;
         xx = xx - rel;
-        if (xx < 0.0) xx = 0.0;
+        // Rust f64::max: a NaN difference gives 0.
+        if (!(xx >= 0.0)) xx = 0.0;
         uu = uu + stp_u * (1.0 - uu);
         if (uu < 0.0) uu = 0.0;
         if (uu > 1.0) uu = 1.0;
@@ -1315,8 +1687,91 @@ kernel void morpho_energy(
 const CUDA_PROGRAM_SOURCE: &str = r#"
 #include <cuda_runtime.h>
 
+// Bit-exact with the CPU. The module is compiled with --fmad=false (every
+// a * b + c rounds twice, as Rust computes it), IEEE division and square root
+// and subnormals kept (gpu_api.rs). Rust's f64::clamp: x < lo gives lo, x > hi
+// gives hi, anything else (including NaN) is x unchanged.
 __device__ __forceinline__ double clampd(double x, double lo, double hi) {
     return x < lo ? lo : (x > hi ? hi : x);
+}
+
+__device__ __forceinline__ float clampf_rs(float x, float lo, float hi) {
+    return x < lo ? lo : (x > hi ? hi : x);
+}
+
+// x * 2^n, the libm crate's scalbn (generic/scalbn.rs) step for step.
+__device__ __forceinline__ double aarnn_scalbn(double x, int n) {
+    if (n > 1023) {
+        x *= __longlong_as_double(0x7fe0000000000000LL);
+        n -= 1023;
+        if (n > 1023) {
+            x *= __longlong_as_double(0x7fe0000000000000LL);
+            n -= 1023;
+            if (n > 1023) n = 1023;
+        }
+    } else if (n < -1022) {
+        // 2^-1022 * 2^53: keeps the final multiply out of double rounding.
+        x *= __longlong_as_double(0x0360000000000000LL);
+        n += 969;
+        if (n < -1022) {
+            x *= __longlong_as_double(0x0360000000000000LL);
+            n += 969;
+            if (n < -1022) n = -1022;
+        }
+    }
+    return x * __longlong_as_double((long long)((unsigned long long)(0x3ff + n) << 52));
+}
+
+// e^x exactly as the libm crate computes it (math/exp.rs, FreeBSD e_exp.c).
+// The CPU reference calls libm::exp, so device and host results are
+// bit-identical; the device exp() differs in the last bit for some inputs.
+__device__ double aarnn_exp(double x) {
+    const double ln2hi = __longlong_as_double(0x3fe62e42fee00000LL);
+    const double ln2lo = __longlong_as_double(0x3dea39ef35793c76LL);
+    const double invln2 = __longlong_as_double(0x3ff71547652b82feLL);
+    const double p1 = __longlong_as_double(0x3fc555555555553eLL);
+    const double p2 = __longlong_as_double((long long)0xbf66c16c16bebd93ULL);
+    const double p3 = __longlong_as_double(0x3f11566aaf25de2cLL);
+    const double p4 = __longlong_as_double((long long)0xbebbbd41c5d26bf1ULL);
+    const double p5 = __longlong_as_double(0x3e66376972bea4d0LL);
+    unsigned int hx = (unsigned int)((unsigned long long)__double_as_longlong(x) >> 32);
+    int sign = (int)(hx >> 31);
+    hx &= 0x7fffffffU;
+    if (hx >= 0x4086232bU) {
+        if (isnan(x)) return x;
+        if (x > __longlong_as_double(0x40862e42fefa39efLL)) return x * __longlong_as_double(0x7fe0000000000000LL);
+        if (x < __longlong_as_double((long long)0xc0874910d52d3051ULL)) return 0.0;
+    }
+    double hi;
+    double lo;
+    int k;
+    if (hx > 0x3fd62e42U) {
+        if (hx >= 0x3ff0a2b2U) {
+            k = (int)(invln2 * x + (sign != 0 ? -0.5 : 0.5));
+        } else {
+            k = 1 - sign - sign;
+        }
+        hi = x - (double)k * ln2hi;
+        lo = (double)k * ln2lo;
+        x = hi - lo;
+    } else if (hx > 0x3e300000U) {
+        k = 0;
+        hi = x;
+        lo = 0.0;
+    } else {
+        return 1.0 + x;
+    }
+    double xx = x * x;
+    double c = x - xx * (p1 + xx * (p2 + xx * (p3 + xx * (p4 + xx * p5))));
+    double y = 1.0 + (x * c / (2.0 - c) - lo + hi);
+    return k == 0 ? y : aarnn_scalbn(y, k);
+}
+
+// Certification probe for aarnn_exp (not dispatched by the simulation).
+extern "C" __global__ void aarnn_exp_probe(const double* x, double* y, const int n) {
+    unsigned int id = blockIdx.x * blockDim.x + threadIdx.x;
+    if ((int)id >= n) return;
+    y[id] = aarnn_exp(x[id]);
 }
 
 extern "C" __global__ void lif_step(
@@ -1712,7 +2167,7 @@ __device__ __forceinline__ double nmda_mg_gate(
 ) {
     if (!isfinite(v)) v = v_rest;
     v = clampd(v, -200.0, 200.0);
-    double b = 1.0 / (1.0 + mg_over_kd * exp(-slope * v));
+    double b = 1.0 / (1.0 + mg_over_kd * aarnn_exp(-slope * v));
     return fmax(b * (e_rev - v) / peak_drive, 0.0);
 }
 
@@ -1734,6 +2189,7 @@ extern "C" __global__ void syn_filter(
     const double decay_gaba,
     const double nmda_ratio,
     const double syn_gain,
+    const double neuromod_gain,
     const int n_post
 ) {
     unsigned int id = blockIdx.x * blockDim.x + threadIdx.x;
@@ -1751,13 +2207,14 @@ extern "C" __global__ void syn_filter(
         double nmda_gate = 1.0;
         if (nmda_voltage_sensitivity > 0.0) {
             double x = clampd(nmda_voltage_sensitivity * (vmem[id] + 40.0), -60.0, 60.0);
-            nmda_gate = 1.0 / (1.0 + exp(-x));
+            nmda_gate = 1.0 / (1.0 + aarnn_exp(-x));
         }
         nmda[id] = nmda[id] * decay_nmda + exc * nmda_ratio * nmda_gate;
         nmda_current = nmda[id];
     }
     gaba[id] = gaba[id] * decay_gaba + inh;
-    i_acc[id] = (ampa[id] + nmda_current - gaba[id]) * syn_gain;
+    // Two multiplications in the CPU order (apply_synaptic_filter).
+    i_acc[id] = (ampa[id] + nmda_current - gaba[id]) * syn_gain * neuromod_gain;
 }
 
 extern "C" __global__ void stp_update(
@@ -1781,7 +2238,8 @@ extern "C" __global__ void stp_update(
         if (rel < 0.0) rel = 0.0;
         if (rel > 1.0) rel = 1.0;
         xx = xx - rel;
-        if (xx < 0.0) xx = 0.0;
+        // Rust f64::max: a NaN difference gives 0.
+        if (!(xx >= 0.0)) xx = 0.0;
         uu = uu + stp_u * (1.0 - uu);
         if (uu < 0.0) uu = 0.0;
         if (uu > 1.0) uu = 1.0;
@@ -1819,13 +2277,14 @@ extern "C" __global__ void release_decision(
     // Match the Rust reference's cast points exactly; release is an event
     // admission decision and must not depend on device precision.
     float draw = (float)((double)aarnn_mix64(draw_seed) / 18446744073709551615.0);
-    float base = fminf(fmaxf(base_probability, 0.0f), 1.0f);
-    float spread = fminf(fmaxf(heterogeneity, 0.0f), 1.0f);
+    float base = clampf_rs(base_probability, 0.0f, 1.0f);
+    float spread = clampf_rs(heterogeneity, 0.0f, 1.0f);
     float probability = base;
-    if (spread > 0.0) {
+    // The reference returns base only when heterogeneity <= 0 (NaN spreads).
+    if (!(spread <= 0.0f)) {
         double individual = (double)aarnn_mix64(syn_seed) / 18446744073709551615.0;
-        float delta = (float)((2.0 * individual) - 1.0) * spread;
-        probability = fminf(fmaxf(base + delta, 0.0f), 1.0f);
+        float delta = (float)((individual * 2.0) - 1.0) * spread;
+        probability = clampf_rs(base + delta, 0.0f, 1.0f);
     }
     decisions[id] = (signed char)(draw <= probability);
 }
@@ -1968,6 +2427,32 @@ impl OpenCLManager {
             .ok()
             .map(|value| value.trim().to_ascii_lowercase())
             .filter(|value| !value.is_empty());
+        let cached_winner = match requested_backend.as_deref() {
+            None | Some("auto") => probe_cache::winner(index),
+            Some(_) => None,
+        };
+        if let Some(winner) = cached_winner.as_deref() {
+            nm_log!("[compute.probe_cache] hit=1 backend={winner} action=skip_other_backend");
+            #[cfg(feature = "cuda")]
+            let cuda = |index| Self::new_with_cuda_device_index(index);
+            #[cfg(not(feature = "cuda"))]
+            let cuda = |_| Err(anyhow::anyhow!("binary built without `--features cuda`"));
+            let cached = if winner == "cuda" {
+                cuda(index)
+            } else {
+                gpu_device_ids()
+                    .and_then(|devices| {
+                        select_device_id(&devices, index, OpenCLExecutionTarget::Gpu)
+                    })
+                    .and_then(Self::new_with_device_id)
+            };
+            match cached {
+                Ok(manager) => return Ok(manager),
+                Err(error) => nm_log!(
+                    "[compute.probe_cache] cached_backend_failed=1 backend={winner} detail={error} action=full_probe"
+                ),
+            }
+        }
         let force_opencl = requested_backend.as_deref() == Some("opencl");
         let force_cuda = requested_backend.as_deref() == Some("cuda");
         if let Some(value) = requested_backend.as_deref() {
@@ -2069,7 +2554,7 @@ impl OpenCLManager {
                     nm_log!("[info] GPU backend forced to CUDA by NM_GPU_BACKEND.");
                     return Ok(cuda);
                 }
-                return Ok(Self::select_lower_latency_gpu(opencl, cuda));
+                return Ok(Self::select_lower_latency_gpu(opencl, cuda, index));
             }
             (Ok(opencl), Err(error)) => {
                 nm_log!("[info] Using OpenCL GPU; CUDA candidate unavailable: {error}");
@@ -2141,11 +2626,21 @@ impl OpenCLManager {
         Ok(start.elapsed())
     }
 
-    fn select_lower_latency_gpu(opencl: Self, cuda: Self) -> Self {
+    fn select_lower_latency_gpu(opencl: Self, cuda: Self, index: usize) -> Self {
         let opencl_latency = opencl.startup_latency_probe();
         let cuda_latency = cuda.startup_latency_probe();
         match (opencl_latency, cuda_latency) {
             (Ok(opencl_time), Ok(cuda_time)) => {
+                probe_cache::remember(
+                    index,
+                    if cuda_time < opencl_time {
+                        "cuda"
+                    } else {
+                        "opencl"
+                    },
+                    opencl_time.as_secs_f64() * 1_000.0,
+                    cuda_time.as_secs_f64() * 1_000.0,
+                );
                 nm_log!(
                     "[info] GPU latency selection: OpenCL={:.3} ms, CUDA={:.3} ms; selected {}.",
                     opencl_time.as_secs_f64() * 1_000.0,
@@ -2230,8 +2725,25 @@ impl OpenCLManager {
             PROGRAM_SOURCE
         };
 
-        let program = Program::create_and_build_from_source(&context, program_source, "")
-            .map_err(|e| anyhow::anyhow!("OpenCL error: {}", e))?;
+        // Correctly rounded single-precision division and square root (the
+        // release kernel computes in f32, as the CPU does). Older drivers may
+        // refuse the option; the double-precision kernels do not need it.
+        let program = if is_cuda_backend {
+            Program::create_and_build_from_source(&context, program_source, "")
+        } else {
+            Program::create_and_build_from_source(
+                &context,
+                program_source,
+                "-cl-fp32-correctly-rounded-divide-sqrt",
+            )
+            .or_else(|error| {
+                nm_log!(
+                    "[info] OpenCL refused -cl-fp32-correctly-rounded-divide-sqrt ({error}); building without it."
+                );
+                Program::create_and_build_from_source(&context, program_source, "")
+            })
+        }
+        .map_err(|e| anyhow::anyhow!("OpenCL error: {}", e))?;
 
         let kernel_lif_step = Mutex::new(
             Kernel::create(&program, "lif_step")
@@ -2313,8 +2825,12 @@ impl OpenCLManager {
             Kernel::create(&program, "morpho_energy")
                 .map_err(|e| anyhow::anyhow!("OpenCL error: {}", e))?,
         );
+        let kernel_exp_probe = Mutex::new(
+            Kernel::create(&program, "aarnn_exp_probe")
+                .map_err(|e| anyhow::anyhow!("OpenCL error: {}", e))?,
+        );
 
-        let manager = Self {
+        let mut manager = Self {
             device,
             execution_target,
             is_cuda_backend,
@@ -2341,9 +2857,381 @@ impl OpenCLManager {
             kernel_growth_candidates,
             kernel_plasticity_update,
             kernel_morpho_energy,
+            kernel_exp_probe,
+            certified: KernelSet::default(),
         };
-        manager.verify_reference_equivalence()?;
+        manager.certified = manager.certify()?;
         Ok(manager)
+    }
+
+    /// `true` when the gate certified every kernel in `kernels` on this
+    /// device; the caller then may launch them, otherwise it takes the CPU
+    /// path. CPU-only kernels are never certified.
+    pub fn certifies(&self, kernels: &[GpuKernel]) -> bool {
+        self.certified.contains_all(kernels)
+    }
+
+    /// The kernels the gate certified on this device.
+    pub fn certified_kernels(&self) -> KernelSet {
+        self.certified
+    }
+
+    fn backend_label(&self) -> &'static str {
+        match (self.is_cuda_backend, self.execution_target) {
+            (true, _) => "cuda",
+            (false, OpenCLExecutionTarget::Gpu) => "opencl-gpu",
+            (false, OpenCLExecutionTarget::Cpu) => "opencl-cpu",
+        }
+    }
+
+    /// Run the bit-exact gate and return the kernels this device may serve.
+    /// A kernel whose results differ from the CPU path in any bit (beyond
+    /// the NaN and zero-sign rules of [`bits_match`]) is not certified and
+    /// its call sites take the CPU path. A device that certifies nothing is
+    /// rejected, as is one with device errors (a launch or transfer that
+    /// fails).
+    fn certify(&self) -> anyhow::Result<KernelSet> {
+        let started = Instant::now();
+        let mut report = GateReport::default();
+        self.verify_reference_equivalence(&mut report)?;
+        self.verify_accumulation_kernels(&mut report)?;
+        self.verify_exp_port(&mut report)?;
+        let mut certified = KernelSet::default();
+        let mut uncertified = KernelSet::default();
+        for kernel in GpuKernel::ALL {
+            if kernel.cpu_only() || report.failed.contains(kernel) {
+                uncertified.insert(kernel);
+            } else {
+                certified.insert(kernel);
+            }
+        }
+        // The filter kernels call the exp port.
+        if !certified.contains(GpuKernel::Exp) && certified.contains(GpuKernel::SynFilter) {
+            report.fail(GpuKernel::SynFilter, "the exp port is not certified");
+            certified = KernelSet(certified.0 & !GpuKernel::SynFilter.bit());
+            uncertified.insert(GpuKernel::SynFilter);
+        }
+        nm_log!(
+            "[compute.gate] backend={} certified={:?} uncertified={:?} core_pipeline={} elapsed_ms={:.1}",
+            self.backend_label(),
+            certified,
+            uncertified,
+            if certified.contains_all(&CORE_PIPELINE) {
+                "device"
+            } else {
+                "cpu"
+            },
+            started.elapsed().as_secs_f64() * 1_000.0
+        );
+        for reason in &report.reasons {
+            nm_log!(
+                "[compute.gate] backend={} mismatch {}",
+                self.backend_label(),
+                reason
+            );
+        }
+        if certified.is_empty() {
+            anyhow::bail!(
+                "the device is not bit-exact with the CPU for any kernel: {}",
+                report.reasons.join("; ")
+            );
+        }
+        Ok(certified)
+    }
+
+    /// The exp port against `libm::exp`, bit for bit, over 2^18 inputs:
+    /// every IEEE edge case, the whole finite range by random bit patterns
+    /// and the range the simulation uses (-750..710, where exp neither
+    /// overflows nor flushes to zero) densely.
+    fn verify_exp_port(&self, report: &mut GateReport) -> anyhow::Result<()> {
+        const N: usize = 1 << 18;
+        let mut rng = GateRng(0x5eed_e4b0_0000_0001);
+        let mut inputs: Vec<f64> = GATE_EDGES.to_vec();
+        inputs.extend([
+            -745.1332191019411,
+            709.782712893384,
+            709.7827128933841,
+            -708.3964185322641,
+            0.5 * std::f64::consts::LN_2,
+            1.5 * std::f64::consts::LN_2,
+            2.0f64.powi(-28),
+            -(2.0f64.powi(-28)),
+        ]);
+        while inputs.len() < N {
+            let x = if rng.next_u64() % 4 == 0 {
+                f64::from_bits(rng.next_u64())
+            } else {
+                rng.uniform(-750.0, 710.0)
+            };
+            inputs.push(x);
+        }
+        let bytes = N * size_of::<f64>();
+        let mut x_buf =
+            unsafe { Buffer::create(&self.context, CL_MEM_READ_WRITE, bytes, ptr::null_mut()) }?;
+        let y_buf =
+            unsafe { Buffer::create(&self.context, CL_MEM_READ_WRITE, bytes, ptr::null_mut()) }?;
+        let mut actual = vec![0.0f64; N];
+        let n = N as i32;
+        unsafe {
+            self.queue
+                .enqueue_write_buffer(&mut x_buf, CL_TRUE, 0, &inputs, &[])?;
+            let kernel = self.kernel_exp_probe.lock().unwrap();
+            ExecuteKernel::new(&kernel)
+                .set_arg(&x_buf)
+                .set_arg(&y_buf)
+                .set_arg(&n)
+                .set_global_work_size(N)
+                .enqueue_nd_range(&self.queue)?;
+            self.queue
+                .enqueue_read_buffer(&y_buf, CL_TRUE, 0, &mut actual, &[])?;
+        }
+        if let Some((index, (&x, &y))) = inputs
+            .iter()
+            .zip(actual.iter())
+            .enumerate()
+            .find(|(_, (x, y))| !bits_match(**y, libm::exp(**x)))
+        {
+            report.fail(
+                GpuKernel::Exp,
+                format!(
+                    "exp({x:e}) at index {index}: device {y:e} ({:#018x}), libm {:e} ({:#018x})",
+                    y.to_bits(),
+                    libm::exp(x),
+                    libm::exp(x).to_bits()
+                ),
+            );
+        }
+        Ok(())
+    }
+
+    /// A device buffer holding `data`.
+    fn gate_upload<T: Copy + crate::gpu_api::GpuData + crate::gpu_api::CudaData>(
+        &self,
+        data: &[T],
+    ) -> anyhow::Result<Buffer<T>> {
+        let mut buffer = unsafe {
+            Buffer::create(
+                &self.context,
+                CL_MEM_READ_WRITE,
+                data.len().max(1) * size_of::<T>(),
+                ptr::null_mut(),
+            )
+        }?;
+        if !data.is_empty() {
+            unsafe {
+                self.queue
+                    .enqueue_write_buffer(&mut buffer, CL_TRUE, 0, data, &[])?;
+            }
+        }
+        Ok(buffer)
+    }
+
+    /// Every accumulation kernel against the sequential CPU sum of the same
+    /// terms in the same order: a random dense matrix and random CSR rows
+    /// (delays inside and outside the history, release masks, STP release
+    /// factors with exact zeros; one weight in 16 an IEEE edge case). The
+    /// sparse kernels add into a non-zero accumulator.
+    fn verify_accumulation_kernels(&self, report: &mut GateReport) -> anyhow::Result<()> {
+        const N_PRE: usize = 64;
+        const N_POST: usize = 256;
+        const HIST_LEN: usize = 4;
+        let mut rng = GateRng(0x5eed_acc0_0000_0004);
+        // Frame 0 of the history is the current spike vector.
+        let spikes: Vec<i8> = (0..N_PRE * HIST_LEN)
+            .map(|_| i8::from(rng.next_u64() % 3 == 0))
+            .collect();
+        let rel: Vec<f64> = (0..N_PRE)
+            .map(|i| if i % 5 == 0 { 0.0 } else { rng.value(0.0, 1.0) })
+            .collect();
+        let dense_w = rng.vector(N_PRE * N_POST, &[], -2.0, 2.0);
+        let mut row_ptr = vec![0i32];
+        let mut cols = Vec::new();
+        let mut delays = Vec::new();
+        for _ in 0..N_POST {
+            for _ in 0..rng.next_u64() % 24 {
+                cols.push((rng.next_u64() % N_PRE as u64) as i32);
+                delays.push((rng.next_u64() % (HIST_LEN as u64 + 2)) as i32 - 1);
+            }
+            row_ptr.push(cols.len() as i32);
+        }
+        let nnz = cols.len();
+        let sparse_w = rng.vector(nnz, &[], -2.0, 2.0);
+        let mask: Vec<i8> = (0..nnz)
+            .map(|_| i8::from(rng.next_u64() % 4 != 0))
+            .collect();
+        let initial = rng.vector(N_POST, &[], -1.0, 1.0);
+
+        let dense_reference = |stp: bool| -> Vec<f64> {
+            (0..N_POST)
+                .map(|j| {
+                    let mut acc = 0.0f64;
+                    for i in 0..N_PRE {
+                        let w = dense_w[j * N_PRE + i];
+                        if stp {
+                            if rel[i] != 0.0 {
+                                acc += w * rel[i];
+                            }
+                        } else if spikes[i] != 0 {
+                            acc += w;
+                        }
+                    }
+                    acc
+                })
+                .collect()
+        };
+        let sparse_reference = |delayed: bool, release: bool, stp: bool| -> Vec<f64> {
+            (0..N_POST)
+                .map(|j| {
+                    let mut acc = 0.0f64;
+                    for k in row_ptr[j] as usize..row_ptr[j + 1] as usize {
+                        let pre = cols[k] as usize;
+                        let frame = if delayed { delays[k] } else { 0 };
+                        if (release && mask[k] == 0)
+                            || !(0..HIST_LEN as i32).contains(&frame)
+                            || spikes[frame as usize * N_PRE + pre] == 0
+                        {
+                            continue;
+                        }
+                        acc += if stp {
+                            sparse_w[k] * rel[pre]
+                        } else {
+                            sparse_w[k]
+                        };
+                    }
+                    initial[j] + acc
+                })
+                .collect()
+        };
+
+        let spikes_buf = self.gate_upload(&spikes)?;
+        let rel_buf = self.gate_upload(&rel)?;
+        let dense_w_buf = self.gate_upload(&dense_w)?;
+        let row_buf = self.gate_upload(&row_ptr)?;
+        let col_buf = self.gate_upload(&cols)?;
+        let delay_buf = self.gate_upload(&delays)?;
+        let sparse_w_buf = self.gate_upload(&sparse_w)?;
+        let mask_buf = self.gate_upload(&mask)?;
+        let (n_pre, n_post, hist_len) = (N_PRE as i32, N_POST as i32, HIST_LEN as i32);
+        let accumulate = 1i32;
+        let variants: [(&str, Vec<f64>); 8] = [
+            ("syn_acc_dense", dense_reference(false)),
+            ("syn_acc_dense_stp", dense_reference(true)),
+            ("syn_acc_sparse", sparse_reference(false, false, false)),
+            ("syn_acc_sparse_stp", sparse_reference(false, false, true)),
+            ("syn_acc_sparse_delay", sparse_reference(true, false, false)),
+            (
+                "syn_acc_sparse_delay_stp",
+                sparse_reference(true, false, true),
+            ),
+            (
+                "syn_acc_sparse_delay_release",
+                sparse_reference(true, true, false),
+            ),
+            (
+                "syn_acc_sparse_delay_release_stp",
+                sparse_reference(true, true, true),
+            ),
+        ];
+        for (name, expected) in variants {
+            let acc_buf = self.gate_upload(&initial)?;
+            unsafe {
+                match name {
+                    "syn_acc_dense" | "syn_acc_dense_stp" => {
+                        let kernel = if name == "syn_acc_dense" {
+                            self.kernel_syn_acc.lock().unwrap()
+                        } else {
+                            self.kernel_syn_acc_stp.lock().unwrap()
+                        };
+                        let launch = ExecuteKernel::new(&kernel).set_arg(&acc_buf);
+                        let launch = if name == "syn_acc_dense" {
+                            launch.set_arg(&spikes_buf)
+                        } else {
+                            launch.set_arg(&rel_buf)
+                        };
+                        launch
+                            .set_arg(&dense_w_buf)
+                            .set_arg(&n_pre)
+                            .set_arg(&n_post)
+                            .set_global_work_size(N_POST)
+                            .enqueue_nd_range(&self.queue)?;
+                    }
+                    "syn_acc_sparse" | "syn_acc_sparse_stp" => {
+                        let stp = name == "syn_acc_sparse_stp";
+                        let kernel = if stp {
+                            self.kernel_syn_acc_sparse_stp.lock().unwrap()
+                        } else {
+                            self.kernel_syn_acc_sparse.lock().unwrap()
+                        };
+                        let mut launch = ExecuteKernel::new(&kernel)
+                            .set_arg(&acc_buf)
+                            .set_arg(&spikes_buf);
+                        if stp {
+                            launch = launch.set_arg(&rel_buf);
+                        }
+                        launch
+                            .set_arg(&row_buf)
+                            .set_arg(&col_buf)
+                            .set_arg(&sparse_w_buf)
+                            .set_arg(&n_post)
+                            .set_arg(&accumulate)
+                            .set_global_work_size(N_POST)
+                            .enqueue_nd_range(&self.queue)?;
+                    }
+                    _ => {
+                        let stp = name.ends_with("_stp");
+                        let release = name.contains("release");
+                        let kernel = match (release, stp) {
+                            (false, false) => self.kernel_syn_acc_sparse_delay.lock().unwrap(),
+                            (false, true) => self.kernel_syn_acc_sparse_delay_stp.lock().unwrap(),
+                            (true, false) => {
+                                self.kernel_syn_acc_sparse_delay_release.lock().unwrap()
+                            }
+                            (true, true) => {
+                                self.kernel_syn_acc_sparse_delay_release_stp.lock().unwrap()
+                            }
+                        };
+                        let mut launch = ExecuteKernel::new(&kernel)
+                            .set_arg(&acc_buf)
+                            .set_arg(&spikes_buf);
+                        if stp {
+                            launch = launch.set_arg(&rel_buf);
+                        }
+                        if release {
+                            launch = launch.set_arg(&mask_buf);
+                        }
+                        launch
+                            .set_arg(&row_buf)
+                            .set_arg(&col_buf)
+                            .set_arg(&delay_buf)
+                            .set_arg(&sparse_w_buf)
+                            .set_arg(&n_post)
+                            .set_arg(&hist_len)
+                            .set_arg(&n_pre)
+                            .set_arg(&accumulate)
+                            .set_global_work_size(N_POST)
+                            .enqueue_nd_range(&self.queue)?;
+                    }
+                }
+            }
+            let mut actual = vec![0.0f64; N_POST];
+            unsafe {
+                self.queue
+                    .enqueue_read_buffer(&acc_buf, CL_TRUE, 0, &mut actual, &[])?;
+            }
+            if let Some((j, (&a, &e))) = actual
+                .iter()
+                .zip(expected.iter())
+                .enumerate()
+                .find(|(_, (a, e))| !bits_match(**a, **e))
+            {
+                report.fail(
+                    GpuKernel::SynAccumulate,
+                    format!("{name} post {j}: device {a:e}, cpu {e:e}"),
+                );
+                break;
+            }
+        }
+        Ok(())
     }
 
     pub fn execution_target(&self) -> OpenCLExecutionTarget {
@@ -2359,12 +3247,21 @@ impl OpenCLManager {
     /// the shared CPU transition is rejected and the caller falls back to the
     /// deterministic software path.  This is a certification gate, not a
     /// biological-validation claim.
-    fn verify_reference_equivalence(&self) -> anyhow::Result<()> {
-        const N: usize = 4;
+    fn verify_reference_equivalence(&self, report: &mut GateReport) -> anyhow::Result<()> {
+        // The hand-picked cases first, then deterministic random values with
+        // one IEEE edge case in sixteen (GateRng).
+        const N: usize = 1024;
+        let mut rng = GateRng(0x5eed_a44e_0000_0002);
         let lif_params = LIFParams::default();
-        let lif_v = [0.0, 0.5, 1.5, -3.0];
-        let lif_refr = [0, 2, 0, 1];
-        let lif_current = [2.0, 2.0, -0.25, 9.0];
+        let lif_v: [f64; N] = gate_array(rng.vector(N, &[0.0, 0.5, 1.5, -3.0], -5.0, 5.0));
+        let lif_refr: [i32; N] = std::array::from_fn(|i| {
+            if i < 4 {
+                [0, 2, 0, 1][i]
+            } else {
+                (rng.next_u64() % 4) as i32
+            }
+        });
+        let lif_current: [f64; N] = gate_array(rng.vector(N, &[2.0, 2.0, -0.25, 9.0], -20.0, 20.0));
         let decay = 0.95;
         let mut v_buf = unsafe {
             Buffer::create(
@@ -2431,19 +3328,28 @@ impl OpenCLManager {
         }
         for i in 0..N {
             let expected = lif_transition(lif_v[i], lif_refr[i], lif_current[i], decay, lif_params);
-            if !actual_v[i].is_finite()
-                || (actual_v[i] - expected.voltage).abs() > 1.0e-12
+            if !bits_match(actual_v[i], expected.voltage)
                 || actual_refr[i] != expected.refractory
                 || actual_spk[i] != expected.fired as i8
             {
-                anyhow::bail!("device LIF reference mismatch at index {}", i);
+                report.fail(
+                    GpuKernel::Lif,
+                    format!(
+                        "index {i}: v={:e} refr={} i={:e}: device v={:e}, cpu v={:e}",
+                        lif_v[i], lif_refr[i], lif_current[i], actual_v[i], expected.voltage
+                    ),
+                );
+                break;
             }
         }
 
         let izh_params = IzhikevichParams::from_preset("RS", 1.0);
-        let izh_v = [f64::NAN, -65.0, 30.0, -80.0];
-        let izh_u = [f64::INFINITY, -13.0, -12.0, -20.0];
-        let izh_current = [0.0, 1_000.0, 0.0, -2.0];
+        let izh_v: [f64; N] =
+            gate_array(rng.vector(N, &[f64::NAN, -65.0, 30.0, -80.0], -90.0, 40.0));
+        let izh_u: [f64; N] =
+            gate_array(rng.vector(N, &[f64::INFINITY, -13.0, -12.0, -20.0], -30.0, 10.0));
+        let izh_current: [f64; N] =
+            gate_array(rng.vector(N, &[0.0, 1_000.0, 0.0, -2.0], -50.0, 200.0));
         let mut izh_v_buf = unsafe {
             Buffer::create(
                 &self.context,
@@ -2523,13 +3429,18 @@ impl OpenCLManager {
                 None,
                 0,
             );
-            if !actual_izh_v[i].is_finite()
-                || !actual_izh_u[i].is_finite()
-                || (actual_izh_v[i] - expected.voltage).abs() > 1.0e-10
-                || (actual_izh_u[i] - expected.recovery).abs() > 1.0e-10
+            if !bits_match(actual_izh_v[i], expected.voltage)
+                || !bits_match(actual_izh_u[i], expected.recovery)
                 || actual_izh_spk[i] != expected.fired as i8
             {
-                anyhow::bail!("device Izhikevich reference mismatch at index {}", i);
+                report.fail(
+                    GpuKernel::Izhikevich,
+                    format!(
+                        "index {i}: device v={:e} u={:e}, cpu v={:e} u={:e}",
+                        actual_izh_v[i], actual_izh_u[i], expected.voltage, expected.recovery
+                    ),
+                );
+                break;
             }
         }
 
@@ -2537,11 +3448,20 @@ impl OpenCLManager {
         // and optional refractory state are biological state, not a cosmetic
         // Izhikevich label. Exercise both enabled and disabled branches and
         // compare every returned state against the canonical CPU transition.
-        let aarnn_v = [-65.0, -62.0, f64::NAN, -80.0];
-        let aarnn_u = [-13.0, -12.0, f64::INFINITY, -20.0];
-        let aarnn_current = [1_000.0, 0.0, 0.0, -2.0];
-        let aarnn_threshold = [0.0, 3.0, 1.0, 0.0];
-        let aarnn_refr = [0, 2, 0, 1];
+        let aarnn_v: [f64; N] =
+            gate_array(rng.vector(N, &[-65.0, -62.0, f64::NAN, -80.0], -90.0, 40.0));
+        let aarnn_u: [f64; N] =
+            gate_array(rng.vector(N, &[-13.0, -12.0, f64::INFINITY, -20.0], -30.0, 10.0));
+        let aarnn_current: [f64; N] =
+            gate_array(rng.vector(N, &[1_000.0, 0.0, 0.0, -2.0], -50.0, 200.0));
+        let aarnn_threshold: [f64; N] = gate_array(rng.vector(N, &[0.0, 3.0, 1.0, 0.0], 0.0, 5.0));
+        let aarnn_refr: [i32; N] = std::array::from_fn(|i| {
+            if i < 4 {
+                [0, 2, 0, 1][i]
+            } else {
+                (rng.next_u64() % 4) as i32
+            }
+        });
         let aarnn_params = IzhikevichParams::from_preset("RS", 1.0);
         let aarnn_increment = 2.0;
         let aarnn_min = 0.0;
@@ -2682,17 +3602,35 @@ impl OpenCLManager {
                 Some(aarnn_refr[i]),
                 aarnn_refractory_steps,
             );
-            if (actual_aarnn_v[i] - expected.voltage).abs() > 1.0e-12
-                || (actual_aarnn_u[i] - expected.recovery).abs() > 1.0e-12
-                || (actual_aarnn_threshold[i] - expected.threshold_offset).abs() > 1.0e-12
+            if !bits_match(actual_aarnn_v[i], expected.voltage)
+                || !bits_match(actual_aarnn_u[i], expected.recovery)
+                || !bits_match(actual_aarnn_threshold[i], expected.threshold_offset)
                 || actual_aarnn_refr[i] != expected.refractory
                 || actual_aarnn_spk[i] != expected.fired as i8
             {
-                anyhow::bail!("device AARNN transition mismatch at index {}", i);
+                report.fail(
+                    GpuKernel::AarnnStep,
+                    format!(
+                        "index {i}: device v={:e} u={:e} thr={:e}, cpu v={:e} u={:e} thr={:e}",
+                        actual_aarnn_v[i],
+                        actual_aarnn_u[i],
+                        actual_aarnn_threshold[i],
+                        expected.voltage,
+                        expected.recovery,
+                        expected.threshold_offset
+                    ),
+                );
+                break;
             }
         }
 
-        let pre = [0, 1, 0, 1];
+        let pre: [i8; N] = std::array::from_fn(|i| {
+            if i < 4 {
+                [0, 1, 0, 1][i]
+            } else {
+                (rng.next_u64() % 2) as i8
+            }
+        });
         let params = ShortTermPlasticityParams {
             baseline_utilization: 0.2,
             recovery_decay: 0.9,
@@ -2730,8 +3668,8 @@ impl OpenCLManager {
                 ptr::null_mut(),
             )
         }?;
-        let initial_u = [0.2, 0.4, 0.1, 0.8];
-        let initial_x = [1.0, 0.7, 0.3, 0.9];
+        let initial_u: [f64; N] = gate_array(rng.vector(N, &[0.2, 0.4, 0.1, 0.8], 0.0, 1.0));
+        let initial_x: [f64; N] = gate_array(rng.vector(N, &[1.0, 0.7, 0.3, 0.9], 0.0, 1.0));
         unsafe {
             self.queue
                 .enqueue_write_buffer(&mut pre_buf, CL_TRUE, 0, &pre, &[])?;
@@ -2766,41 +3704,63 @@ impl OpenCLManager {
                 .enqueue_read_buffer(&stp_x_buf, CL_TRUE, 0, &mut actual_x, &[])?;
         }
         for i in 0..N {
-            let expected = stp_step(
-                &mut ShortTermPlasticityState {
-                    utilization: initial_u[i],
-                    available_resources: initial_x[i],
-                },
-                pre[i] != 0,
-                params,
-            );
-            if (actual_release[i] - expected).abs() > 1.0e-12 {
-                anyhow::bail!(
-                    "device STP reference mismatch at index {}: pre={} actual={:.17e}, expected={:.17e}, u={:.17e}, x={:.17e}",
-                    i,
-                    actual_pre[i],
-                    actual_release[i],
-                    expected,
-                    actual_u[i],
-                    actual_x[i]
+            let mut expected_state = ShortTermPlasticityState {
+                utilization: initial_u[i],
+                available_resources: initial_x[i],
+            };
+            let expected = stp_step(&mut expected_state, pre[i] != 0, params);
+            if !bits_match(actual_release[i], expected)
+                || !bits_match(actual_u[i], expected_state.utilization)
+                || !bits_match(actual_x[i], expected_state.available_resources)
+            {
+                report.fail(
+                    GpuKernel::StpUpdate,
+                    format!(
+                        "index {}: pre={} device release={:.17e} u={:.17e} x={:.17e}, cpu release={:.17e} u={:.17e} x={:.17e}",
+                        i,
+                        actual_pre[i],
+                        actual_release[i],
+                        actual_u[i],
+                        actual_x[i],
+                        expected,
+                        expected_state.utilization,
+                        expected_state.available_resources
+                    ),
                 );
+                break;
             }
         }
-        self.verify_auxiliary_kernel_equivalence()?;
-        self.verify_full_aarnn_kernel_equivalence()?;
+        self.verify_auxiliary_kernel_equivalence(report)?;
+        self.verify_full_aarnn_kernel_equivalence(report)?;
         Ok(())
     }
 
-    fn verify_full_aarnn_kernel_equivalence(&self) -> anyhow::Result<()> {
-        let base = 0.61f32;
-        let heterogeneity = 0.17f32;
-        let time_step = 37u64;
-        let actual_release = self.release_decisions(base, heterogeneity, time_step, 16)?;
-        for (index, actual) in actual_release.iter().copied().enumerate() {
-            let expected = release_draw(index, time_step)
-                <= release_probability(base, heterogeneity, Some(index), time_step);
-            if actual != expected as i8 {
-                anyhow::bail!("device release decision mismatch at index {index}");
+    fn verify_full_aarnn_kernel_equivalence(&self, report: &mut GateReport) -> anyhow::Result<()> {
+        // Several probabilities, spreads (NaN included: the reference keeps
+        // the base only when heterogeneity <= 0) and times, 4096 synapses each.
+        'release: for (base, heterogeneity, time_step) in [
+            (0.61f32, 0.17f32, 37u64),
+            (0.0, 1.0, 1),
+            (1.0, 0.5, u64::from(u32::MAX) + 7),
+            (0.3, f32::NAN, 99),
+            (f32::NAN, 0.2, 5),
+            (0.5, 0.0, 12_345),
+            (1.5, -0.5, 77),
+        ] {
+            let actual_release = self.release_decisions(base, heterogeneity, time_step, 4096)?;
+            for (index, actual) in actual_release.iter().copied().enumerate() {
+                let expected = release_draw(index, time_step)
+                    <= release_probability(base, heterogeneity, Some(index), time_step);
+                if actual != expected as i8 {
+                    report.fail(
+                        GpuKernel::ReleaseDecision,
+                        format!(
+                            "base={base} heterogeneity={heterogeneity} t={time_step} index {index}: device {actual}, cpu {}",
+                            expected as i8
+                        ),
+                    );
+                    break 'release;
+                }
             }
         }
 
@@ -2843,10 +3803,20 @@ impl OpenCLManager {
             true,
         )?;
         for index in 0..spikes.len() {
-            if (threshold[index] - expected_threshold[index]).abs() > 1.0e-12
-                || (rates[index] - expected_rates[index]).abs() > 1.0e-12
+            if !bits_match(threshold[index], expected_threshold[index])
+                || !bits_match(rates[index], expected_rates[index])
             {
-                anyhow::bail!("device homeostasis mismatch at index {index}");
+                report.fail(
+                    GpuKernel::Homeostasis,
+                    format!(
+                        "index {index}: device thr={:e} rate={:e}, cpu thr={:e} rate={:e}",
+                        threshold[index],
+                        rates[index],
+                        expected_threshold[index],
+                        expected_rates[index]
+                    ),
+                );
+                break;
             }
         }
 
@@ -2869,8 +3839,16 @@ impl OpenCLManager {
             resonance_target,
         )?;
         for index in 0..4 {
-            if (state[index] - expected_state[index]).abs() > 1.0e-12 {
-                anyhow::bail!("device neuromodulation mismatch at index {index}");
+            if !bits_match(state[index], expected_state[index]) {
+                // Informational: neuromodulation stays on the CPU.
+                report.fail(
+                    GpuKernel::Neuromodulation,
+                    format!(
+                        "index {index}: device {:e}, cpu {:e}",
+                        state[index], expected_state[index]
+                    ),
+                );
+                break;
             }
         }
 
@@ -2879,7 +3857,10 @@ impl OpenCLManager {
         let candidates = self.growth_candidates(&firing_rate, &since_growth, 0.75, 3.0)?;
         let expected_candidates = [0i8, 0, 1, 0];
         if candidates != expected_candidates {
-            anyhow::bail!("device growth candidate mismatch");
+            report.fail(
+                GpuKernel::GrowthCandidates,
+                format!("device {candidates:?}, cpu {expected_candidates:?}"),
+            );
         }
         Ok(())
     }
@@ -2894,7 +3875,7 @@ impl OpenCLManager {
     /// boundaries by design.  A failed check rejects the device at construction
     /// time, so a production run cannot silently mix an unverified kernel into
     /// an AARNN transition.
-    fn verify_auxiliary_kernel_equivalence(&self) -> anyhow::Result<()> {
+    fn verify_auxiliary_kernel_equivalence(&self, report: &mut GateReport) -> anyhow::Result<()> {
         const N_POST: usize = 2;
         const N_PRE: usize = 3;
         const HIST_LEN: usize = 3;
@@ -2983,35 +3964,46 @@ impl OpenCLManager {
         }
         let expected_delay = [0.25, 0.0];
         for (index, (&actual, &expected)) in acc.iter().zip(expected_delay.iter()).enumerate() {
-            if (actual - expected).abs() > 1.0e-12 {
-                anyhow::bail!("device delayed accumulation mismatch at index {index}");
+            if !bits_match(actual, expected) {
+                report.fail(
+                    GpuKernel::SynAccumulate,
+                    format!(
+                        "delayed accumulation index {index}: device {actual:e}, cpu {expected:e}"
+                    ),
+                );
+                break;
             }
         }
 
         // Synaptic filter under both NMDA gate forms, against the CPU
         // reference: the legacy input sigmoid and the Mg2+ block (the
         // default), at rest, depolarised and above the NMDA reversal.
-        let filter_i0 = [2.0f64, -1.0, 1.5];
-        let filter_ampa0 = [0.1f64, 0.2, 0.15];
-        let filter_nmda0 = [0.3f64, 0.4, 0.5];
-        let filter_gaba0 = [0.5f64, 0.6, 0.05];
-        let filter_vmem = [-60.0f64, -20.0, 12.0];
+        // 4096 neurons: the hand-picked cases first, then random states and
+        // inputs with IEEE edge cases (GateRng). The neuromodulator gain is
+        // not 1, so the order of the two gain multiplications is exercised.
+        const FILTER_N: usize = 4096;
+        let mut rng = GateRng(0x5eed_f117_0000_0003);
+        let filter_i0 = rng.vector(FILTER_N, &[2.0, -1.0, 1.5], -5.0, 5.0);
+        let filter_ampa0 = rng.vector(FILTER_N, &[0.1, 0.2, 0.15], 0.0, 2.0);
+        let filter_nmda0 = rng.vector(FILTER_N, &[0.3, 0.4, 0.5], 0.0, 2.0);
+        let filter_gaba0 = rng.vector(FILTER_N, &[0.5, 0.6, 0.05], 0.0, 2.0);
+        let filter_vmem = rng.vector(FILTER_N, &[-60.0, -20.0, 12.0], -100.0, 50.0);
         let filter_params = SynapticDriveParams {
             nmda_ratio: 0.25,
             synaptic_gain: 1.2,
             decay_ampa: 0.9,
             decay_nmda: 0.8,
             decay_gaba: 0.7,
-            neuromod_excitability_gain: 1.0,
+            neuromod_excitability_gain: 0.83,
         };
         let filter_len = filter_i0.len();
         let filter_bytes = filter_len * std::mem::size_of::<f64>();
         for gate in [NmdaGate::legacy(0.05), NmdaGate::default()] {
             let gate_args = gate.device_args();
-            let mut filter_i = filter_i0;
-            let mut filter_ampa = filter_ampa0;
-            let mut filter_nmda = filter_nmda0;
-            let mut filter_gaba = filter_gaba0;
+            let mut filter_i = filter_i0.clone();
+            let mut filter_ampa = filter_ampa0.clone();
+            let mut filter_nmda = filter_nmda0.clone();
+            let mut filter_gaba = filter_gaba0.clone();
             let mut filter_i_buf = unsafe {
                 Buffer::create(
                     &self.context,
@@ -3096,6 +4088,7 @@ impl OpenCLManager {
                     .set_arg(&filter_params.decay_gaba)
                     .set_arg(&filter_params.nmda_ratio)
                     .set_arg(&filter_params.synaptic_gain)
+                    .set_arg(&filter_params.neuromod_excitability_gain)
                     .set_global_work_size(filter_len)
                     .enqueue_nd_range(&self.queue)?;
                 self.queue
@@ -3122,15 +4115,15 @@ impl OpenCLManager {
                     &[],
                 )?;
             }
-            let mut ref_ampa = Array1::from(filter_ampa0.to_vec());
-            let mut ref_nmda = Array1::from(filter_nmda0.to_vec());
-            let mut ref_gaba = Array1::from(filter_gaba0.to_vec());
+            let mut ref_ampa = Array1::from(filter_ampa0.clone());
+            let mut ref_nmda = Array1::from(filter_nmda0.clone());
+            let mut ref_gaba = Array1::from(filter_gaba0.clone());
             let ref_i = apply_synaptic_filter(
-                &Array1::from(filter_i0.to_vec()),
+                &Array1::from(filter_i0.clone()),
                 &mut ref_ampa,
                 &mut ref_nmda,
                 &mut ref_gaba,
-                Some(&Array1::from(filter_vmem.to_vec())),
+                Some(&Array1::from(filter_vmem.clone())),
                 gate,
                 |_| filter_params,
             );
@@ -3150,16 +4143,22 @@ impl OpenCLManager {
                 if actual
                     .iter()
                     .zip(expected.iter())
-                    .any(|(a, e)| !(a - e).is_finite() || (a - e).abs() > 1.0e-12)
+                    .any(|(a, e)| !bits_match(*a, *e))
                 {
-                    anyhow::bail!(
-                        "device synaptic filter mismatch ({gate:?}) at index {index}: actual={actual:.17?} expected={expected:.17?}"
+                    report.fail(
+                        GpuKernel::SynFilter,
+                        format!(
+                            "({gate:?}) index {index}: i={:e} vmem={:e}: device={actual:.17?} cpu={expected:.17?}",
+                            filter_i0[index], filter_vmem[index]
+                        ),
                     );
+                    break;
                 }
             }
         }
 
         let mut plasticity_weights = [0.2f64, -0.3, 0.4, 0.5];
+        let initial_plasticity_weights = plasticity_weights;
         let plasticity_pre = [1i8, 0];
         let plasticity_post = [1i8, 1];
         let x_pre = [0.4f64, 0.2];
@@ -3257,14 +4256,23 @@ impl OpenCLManager {
                 &[],
             )?;
         }
-        let expected_weights = [0.23, -0.28, 0.41, 0.52];
-        for (index, (&actual, &expected)) in plasticity_weights
+        // The CPU reference (rule 0, STDP), not decimal literals.
+        for (index, (&actual, &initial)) in plasticity_weights
             .iter()
-            .zip(expected_weights.iter())
+            .zip(initial_plasticity_weights.iter())
             .enumerate()
         {
-            if (actual - expected).abs() > 1.0e-12 {
-                anyhow::bail!("device plasticity mismatch at index {index}");
+            let (post, pre) = (index / 2, index % 2);
+            let pre_spike = if plasticity_pre[pre] != 0 { 1.0 } else { 0.0 };
+            let post_spike = if plasticity_post[post] != 0 { 1.0 } else { 0.0 };
+            let delta = eta * (post_spike * x_pre[pre] - pre_spike * x_post[post]);
+            let expected = apply_weight_delta(initial, delta, w_min, w_max);
+            if !bits_match(actual, expected) {
+                report.fail(
+                    GpuKernel::Plasticity,
+                    format!("index {index}: device {actual:.17e}, cpu {expected:.17e}"),
+                );
+                break;
             }
         }
 
@@ -3333,10 +4341,12 @@ impl OpenCLManager {
             let post_spike = if structural_post[post] != 0 { 1.0 } else { 0.0 };
             let delta = eta * (post_spike * x_pre[pre] - pre_spike * x_post[post]);
             let expected = apply_weight_delta(initial, delta, structural_w_min, structural_w_max);
-            if (actual - expected).abs() > 1.0e-12 {
-                anyhow::bail!(
-                    "device structural plasticity mismatch at index {index}: actual={actual:.17e} expected={expected:.17e}"
+            if !bits_match(actual, expected) {
+                report.fail(
+                    GpuKernel::Plasticity,
+                    format!("structural index {index}: device {actual:.17e}, cpu {expected:.17e}"),
                 );
+                break;
             }
         }
 
@@ -3406,7 +4416,12 @@ impl OpenCLManager {
         for (index, (&actual, &expected)) in energies.iter().zip(expected_energy.iter()).enumerate()
         {
             if (actual as f64 - expected).abs() > 2.0e-6 {
-                anyhow::bail!("device morphology energy mismatch at index {index}");
+                // Informational: morphology energy stays on the CPU.
+                report.fail(
+                    GpuKernel::MorphoEnergy,
+                    format!("index {index}: device {actual:e}, reference {expected:e}"),
+                );
+                break;
             }
         }
         Ok(())
@@ -3816,6 +4831,21 @@ mod tests {
         assert!(attempt.is_ok(), "the CUDA probe panicked without CUDA");
     }
 
+    /// `Ok` when the device certified every kernel it may serve (all but the
+    /// CPU-only ones), else the kernels that are not bit-exact.
+    fn fully_certified(manager: &OpenCLManager) -> Result<(), String> {
+        let missing: Vec<&str> = super::GpuKernel::ALL
+            .iter()
+            .filter(|kernel| !kernel.cpu_only() && !manager.certifies(&[**kernel]))
+            .map(|kernel| kernel.label())
+            .collect();
+        if missing.is_empty() {
+            Ok(())
+        } else {
+            Err(format!("not bit-exact: {}", missing.join(", ")))
+        }
+    }
+
     /// The preferred constructor stops at the first backend that passes, so a
     /// stale kernel in another backend (CUDA's Izhikevich kernels lagged the
     /// CPU sub-stepping change and disabled every production GPU) is only
@@ -3830,7 +4860,10 @@ mod tests {
         if let Ok(gpus) = super::gpu_device_ids() {
             for (index, device_id) in gpus.into_iter().enumerate() {
                 match OpenCLManager::new_with_device_id(device_id) {
-                    Ok(_) => certified.push(format!("opencl-gpu:{index}")),
+                    Ok(manager) => match fully_certified(&manager) {
+                        Ok(()) => certified.push(format!("opencl-gpu:{index}")),
+                        Err(error) => failures.push(format!("opencl-gpu:{index}: {error}")),
+                    },
                     Err(error) => failures.push(format!("opencl-gpu:{index}: {error}")),
                 }
             }
@@ -3838,7 +4871,10 @@ mod tests {
         if let Ok(cpus) = super::cpu_device_ids() {
             for (index, device_id) in cpus.into_iter().enumerate() {
                 match OpenCLManager::new_with_device_id(device_id) {
-                    Ok(_) => certified.push(format!("opencl-cpu:{index}")),
+                    Ok(manager) => match fully_certified(&manager) {
+                        Ok(()) => certified.push(format!("opencl-cpu:{index}")),
+                        Err(error) => failures.push(format!("opencl-cpu:{index}: {error}")),
+                    },
                     Err(error) => failures.push(format!("opencl-cpu:{index}: {error}")),
                 }
             }
@@ -3846,7 +4882,10 @@ mod tests {
         #[cfg(feature = "cuda")]
         for index in 0..super::nvidia_cuda_gpu_count() {
             match OpenCLManager::new_with_cuda_device_index(index) {
-                Ok(_) => certified.push(format!("cuda:{index}")),
+                Ok(manager) => match fully_certified(&manager) {
+                    Ok(()) => certified.push(format!("cuda:{index}")),
+                    Err(error) => failures.push(format!("cuda:{index}: {error}")),
+                },
                 Err(error) => failures.push(format!("cuda:{index}: {error}")),
             }
         }

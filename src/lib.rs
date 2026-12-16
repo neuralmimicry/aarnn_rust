@@ -248,6 +248,9 @@ pub mod gpu_api;
 #[cfg(feature = "opencl")]
 /// OpenCL kernels and host-side drivers for GPGPU acceleration.
 pub mod cl_compute;
+#[cfg(feature = "opencl")]
+/// The accelerator taken and given back through nm-gpu.
+pub mod gpu_lease;
 
 #[cfg(feature = "ffi_bridge")]
 /// C-compatible interfaces for external language bindings.

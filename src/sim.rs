@@ -817,7 +817,9 @@ pub fn run_snn(
     let mut cl_stp: Option<ClStpContext> = None;
     #[cfg(feature = "opencl")]
     if use_stp {
-        if let Some(cl) = get_global_cl_manager() {
+        if let Some(cl) = get_global_cl_manager()
+            .filter(|cl| cl.certifies(&[crate::cl_compute::GpuKernel::StpUpdate]))
+        {
             match ClStpContext::new(
                 cl,
                 num_sensory_neurons,

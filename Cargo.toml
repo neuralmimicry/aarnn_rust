@@ -16,6 +16,8 @@ resolver = "2"
 [dependencies]
 aarnn-aer-legacy = { path = "crates/aarnn-aer-legacy" }
 aarnn-fpaa-orchestrator = { path = "crates/aarnn-fpaa-orchestrator", optional = true }
+libm = "0.2"
+nm-gpu = { path = "crates/nm-gpu", optional = true }
 ndarray = { version = "0.17", features = ["blas", "rayon"] }
 ndarray-rand = "0.16"
 rand = { version = "0.10", features = ["thread_rng"] }
@@ -198,6 +200,7 @@ core_affinity = ["dep:core_affinity"]
 # Enable GPU acceleration with OpenCL
 opencl = [
     "dep:opencl3",
+    "dep:nm-gpu",
 ]
 
 # Enable CUDA acceleration backend (used as fallback when OpenCL GPU is unavailable)

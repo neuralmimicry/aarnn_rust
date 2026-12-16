@@ -47,6 +47,8 @@ mod federation;
 mod field_events;
 mod fpaa;
 mod fpaa_link;
+#[cfg(feature = "opencl")]
+mod gpu_lease;
 // The executable and library both compile the shared UI source under their own
 // crate roots. Keep its presentation and FPV modules available here as well as
 // in `lib.rs` so desktop UI types resolve in the example launcher build.

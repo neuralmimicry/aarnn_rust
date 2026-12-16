@@ -4451,7 +4451,12 @@ impl Morphology {
             return Vec::new();
         }
 
-        if GPU_ENERGY_DISABLED.load(Ordering::Relaxed) {
+        // Never certified (cl_compute::GpuKernel::cpu_only): the CPU sums in
+        // spatial-index order and the kernel cannot, so the energies stay on
+        // the CPU, bit-exact.
+        if GPU_ENERGY_DISABLED.load(Ordering::Relaxed)
+            || !cl.certifies(&[crate::cl_compute::GpuKernel::MorphoEnergy])
+        {
             return self.energies_at_cpu(points, radius, k);
         }
 

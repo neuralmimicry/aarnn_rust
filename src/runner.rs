@@ -2575,8 +2575,23 @@ pub struct Runner {
     /// (synaptic scaling, Dale, connection presence); see [`SlowMaintenance`].
     slow_maintenance: SlowMaintenance,
 
+    /// The device manager for the kernels of
+    /// [`crate::cl_compute::CORE_PIPELINE`]: `Some` only when the device
+    /// certified all of them. Set both managers with [`Runner::set_cl`].
     #[cfg(feature = "opencl")]
     pub cl: Option<Arc<OpenCLManager>>,
+    /// The device manager for the kernels that copy their data per call
+    /// (release decisions, homeostasis, growth candidates); each call site
+    /// asks [`OpenCLManager::certifies`] for its own kernel.
+    #[cfg(feature = "opencl")]
+    pub cl_any: Option<Arc<OpenCLManager>>,
+    /// [`crate::cl_compute::global_cl_generation`] when the managers were
+    /// last taken from the global one.
+    #[cfg(feature = "opencl")]
+    cl_generation: u64,
+    /// The managers follow the global one (until [`Runner::set_cl`]).
+    #[cfg(feature = "opencl")]
+    cl_follows_global: bool,
     #[cfg(feature = "opencl")]
     pub cl_buffers_h: Vec<Option<CLBuffers>>,
     #[cfg(feature = "opencl")]
@@ -3123,6 +3138,39 @@ fn lerp_usize(cold: usize, hot: usize, ratio: f32) -> usize {
 }
 
 impl Runner {
+    /// Use `manager` (or the CPU for `None`): the core pipeline only when
+    /// the device certified all of it, the per-call kernels one by one.
+    /// Device buffers of the previous manager are dropped.
+    #[cfg(feature = "opencl")]
+    pub fn set_cl(&mut self, manager: Option<Arc<OpenCLManager>>) {
+        self.cl_follows_global = false;
+        self.use_cl(manager);
+    }
+
+    #[cfg(feature = "opencl")]
+    fn use_cl(&mut self, manager: Option<Arc<OpenCLManager>>) {
+        self.cl = crate::cl_compute::core_pipeline(manager.clone());
+        self.cl_any = manager;
+        self.clear_cl_buffers();
+    }
+
+    /// At a step boundary (host state authoritative), take the current
+    /// global manager if it was replaced or given back since the last step:
+    /// the device buffers are dropped and rebuilt from host state, or the
+    /// step runs on the CPU.
+    #[cfg(feature = "opencl")]
+    fn follow_global_cl(&mut self) {
+        if !self.cl_follows_global {
+            return;
+        }
+        let generation = crate::cl_compute::global_cl_generation();
+        if generation == self.cl_generation {
+            return;
+        }
+        self.cl_generation = generation;
+        self.use_cl(crate::cl_compute::get_global_cl_manager());
+    }
+
     #[cfg(feature = "opencl")]
     fn log_gpu_cpu_fallback(&self, stage: &'static str) {
         if !crate::obs::is_silent()
@@ -4183,7 +4231,11 @@ impl Runner {
                 .chain(self.syn_bwd_map.iter().flat_map(SynapseIndexMap::indices))
                 .chain(self.syn_rec_map.iter().flat_map(SynapseIndexMap::indices))
                 .max();
-            if let (Some(max_synapse), Some(cl)) = (max_synapse, self.cl.clone()) {
+            let cl = self
+                .cl_any
+                .clone()
+                .filter(|cl| cl.certifies(&[crate::cl_compute::GpuKernel::ReleaseDecision]));
+            if let (Some(max_synapse), Some(cl)) = (max_synapse, cl) {
                 if let Ok(decisions) = cl.release_decisions(
                     self.net.p_release_default,
                     self.net.aarnn_release_prob_heterogeneity,
@@ -4245,7 +4297,10 @@ impl Runner {
         &mut self,
         pre_step_spk_hist_h: &[std::collections::VecDeque<Array1<i8>>],
     ) {
-        if self.cl_release_decisions.is_none() {
+        // The CPU path records release events only with morphology on;
+        // without it the device must not add any (found by the bitwise
+        // runner test: 9 device events, 0 CPU events).
+        if self.cl_release_decisions.is_none() || !self.net.use_morphology {
             return;
         }
 
@@ -8021,8 +8076,16 @@ impl Runner {
             last_i_f: Vec::new(),
             #[cfg(any(feature = "ui", feature = "growth3d"))]
             last_i_o: None,
+            // The generation first: a manager replaced in between is picked
+            // up at the first step.
             #[cfg(feature = "opencl")]
-            cl: crate::cl_compute::get_global_cl_manager(),
+            cl_generation: crate::cl_compute::global_cl_generation(),
+            #[cfg(feature = "opencl")]
+            cl_follows_global: true,
+            #[cfg(feature = "opencl")]
+            cl: crate::cl_compute::core_pipeline(crate::cl_compute::get_global_cl_manager()),
+            #[cfg(feature = "opencl")]
+            cl_any: crate::cl_compute::get_global_cl_manager(),
             #[cfg(feature = "opencl")]
             cl_buffers_h: (0..l_count).map(|_| None).collect(),
             #[cfg(feature = "opencl")]
@@ -12703,7 +12766,10 @@ impl Runner {
         default_decays: AarnnDecays,
     ) {
         #[cfg(feature = "opencl")]
-        let cl_manager = self.cl.clone();
+        let cl_manager = self
+            .cl_any
+            .clone()
+            .filter(|cl| cl.certifies(&[crate::cl_compute::GpuKernel::Homeostasis]));
         #[cfg(feature = "opencl")]
         let gpu_decay = |threshold: &mut [f64],
                          rates: &mut [f64],
@@ -12949,8 +13015,9 @@ impl Runner {
         if use_homeostasis {
             #[cfg(feature = "opencl")]
             let used_gpu = if bio == &self.net.aarnn_bio {
-                self.cl
+                self.cl_any
                     .clone()
+                    .filter(|cl| cl.certifies(&[crate::cl_compute::GpuKernel::Homeostasis]))
                     .map(|cl| {
                         let mut threshold = self.thr_offset_h[layer].to_vec();
                         let mut rates = self.rate_ema_h[layer].to_vec();
@@ -13022,8 +13089,9 @@ impl Runner {
         if use_homeostasis {
             #[cfg(feature = "opencl")]
             let used_gpu = if bio == &self.net.aarnn_bio {
-                self.cl
+                self.cl_any
                     .clone()
+                    .filter(|cl| cl.certifies(&[crate::cl_compute::GpuKernel::Homeostasis]))
                     .map(|cl| {
                         let mut threshold = self.thr_offset_o.to_vec();
                         let mut rates = self.rate_ema_o.to_vec();
@@ -13554,6 +13622,8 @@ impl Runner {
         s_t_external: Option<&[i8]>,
         executor_owns_global_fields: bool,
     ) -> StepOut {
+        #[cfg(feature = "opencl")]
+        self.follow_global_cl();
         if self.neuron_shard.is_some() {
             self.begin_neuron_shard_step(s_t_external);
         }
@@ -14175,10 +14245,14 @@ impl Runner {
                 self.resonance_level as f64,
             ];
             let targets = [target_d as f64, target_a as f64, target_s as f64];
+            // Never certified (cl_compute::GpuKernel::cpu_only): the CPU
+            // path below rounds `retain` to f32 and the kernel cannot, so
+            // neuromodulation stays on the CPU.
             #[cfg(feature = "opencl")]
             let used_gpu = self
-                .cl
+                .cl_any
                 .clone()
+                .filter(|cl| cl.certifies(&[crate::cl_compute::GpuKernel::Neuromodulation]))
                 .map(|cl| {
                     cl.neuromodulation_step(
                         &mut state,
@@ -14609,9 +14683,8 @@ impl Runner {
                                             .set_arg(&syn_decay_nmda)
                                             .set_arg(&syn_decay_gaba)
                                             .set_arg(&bio.nmda_ratio)
-                                            .set_arg(
-                                                &(bio.synaptic_gain * neuromod_excitability_gain),
-                                            )
+                                            .set_arg(&bio.synaptic_gain)
+                                            .set_arg(&neuromod_excitability_gain)
                                             .set_global_work_size(num_hidden_0_neurons)
                                             .enqueue_nd_range(&cl.queue);
                                         if let Err(e) = launch {
@@ -15010,10 +15083,8 @@ impl Runner {
                                                 .set_arg(&syn_decay_nmda)
                                                 .set_arg(&syn_decay_gaba)
                                                 .set_arg(&bio.nmda_ratio)
-                                                .set_arg(
-                                                    &(bio.synaptic_gain
-                                                        * neuromod_excitability_gain),
-                                                )
+                                                .set_arg(&bio.synaptic_gain)
+                                                .set_arg(&neuromod_excitability_gain)
                                                 .set_global_work_size(num_hidden_0_neurons)
                                                 .enqueue_nd_range(&cl.queue);
                                             if let Err(e) = launch {
@@ -16078,10 +16149,8 @@ impl Runner {
                                                 .set_arg(&syn_decay_nmda)
                                                 .set_arg(&syn_decay_gaba)
                                                 .set_arg(&bio.nmda_ratio)
-                                                .set_arg(
-                                                    &(bio.synaptic_gain
-                                                        * neuromod_excitability_gain),
-                                                )
+                                                .set_arg(&bio.synaptic_gain)
+                                                .set_arg(&neuromod_excitability_gain)
                                                 .set_global_work_size(num_current_hidden_neurons)
                                                 .enqueue_nd_range(&cl.queue);
                                             if let Err(e) = launch {
@@ -16248,10 +16317,8 @@ impl Runner {
                                                         .set_arg(&syn_decay_nmda)
                                                         .set_arg(&syn_decay_gaba)
                                                         .set_arg(&bio.nmda_ratio)
-                                                        .set_arg(
-                                                            &(bio.synaptic_gain
-                                                                * neuromod_excitability_gain),
-                                                        )
+                                                        .set_arg(&bio.synaptic_gain)
+                                                        .set_arg(&neuromod_excitability_gain)
                                                         .set_global_work_size(
                                                             num_current_hidden_neurons,
                                                         )
@@ -16524,10 +16591,8 @@ impl Runner {
                                                     .set_arg(&syn_decay_nmda)
                                                     .set_arg(&syn_decay_gaba)
                                                     .set_arg(&bio.nmda_ratio)
-                                                    .set_arg(
-                                                        &(bio.synaptic_gain
-                                                            * neuromod_excitability_gain),
-                                                    )
+                                                    .set_arg(&bio.synaptic_gain)
+                                                    .set_arg(&neuromod_excitability_gain)
                                                     .set_global_work_size(
                                                         num_current_hidden_neurons,
                                                     )
@@ -16884,27 +16949,28 @@ impl Runner {
                                                                 .kernel_syn_filter
                                                                 .lock()
                                                                 .unwrap();
-                                                            let launch = ExecuteKernel::new(
-                                                                &kernel_filter,
-                                                            )
-                                                            .set_arg(&buf_cur.i_total)
-                                                            .set_arg(&mut *a_ptr)
-                                                            .set_arg(&mut *n_ptr)
-                                                            .set_arg(&mut *g_ptr)
-                                                            .set_arg(&buf_cur.v)
-                                                            .set_nmda_gate_args(&nmda_gate_device)
-                                                            .set_arg(&syn_decay_ampa)
-                                                            .set_arg(&syn_decay_nmda)
-                                                            .set_arg(&syn_decay_gaba)
-                                                            .set_arg(&bio.nmda_ratio)
-                                                            .set_arg(
-                                                                &(bio.synaptic_gain
-                                                                    * neuromod_excitability_gain),
-                                                            )
-                                                            .set_global_work_size(
-                                                                num_current_hidden_neurons,
-                                                            )
-                                                            .enqueue_nd_range(&cl.queue);
+                                                            let launch =
+                                                                ExecuteKernel::new(&kernel_filter)
+                                                                    .set_arg(&buf_cur.i_total)
+                                                                    .set_arg(&mut *a_ptr)
+                                                                    .set_arg(&mut *n_ptr)
+                                                                    .set_arg(&mut *g_ptr)
+                                                                    .set_arg(&buf_cur.v)
+                                                                    .set_nmda_gate_args(
+                                                                        &nmda_gate_device,
+                                                                    )
+                                                                    .set_arg(&syn_decay_ampa)
+                                                                    .set_arg(&syn_decay_nmda)
+                                                                    .set_arg(&syn_decay_gaba)
+                                                                    .set_arg(&bio.nmda_ratio)
+                                                                    .set_arg(&bio.synaptic_gain)
+                                                                    .set_arg(
+                                                                        &neuromod_excitability_gain,
+                                                                    )
+                                                                    .set_global_work_size(
+                                                                        num_current_hidden_neurons,
+                                                                    )
+                                                                    .enqueue_nd_range(&cl.queue);
                                                             if let Err(e) = launch {
                                                                 nm_log!(
                                                                     "[warn] OpenCL sparse filter failed: {:?}",
@@ -18409,9 +18475,8 @@ impl Runner {
                                             .set_arg(&syn_decay_nmda)
                                             .set_arg(&syn_decay_gaba)
                                             .set_arg(&bio.nmda_ratio)
-                                            .set_arg(
-                                                &(bio.synaptic_gain * neuromod_excitability_gain),
-                                            )
+                                            .set_arg(&bio.synaptic_gain)
+                                            .set_arg(&neuromod_excitability_gain)
                                             .set_global_work_size(num_output_neurons)
                                             .enqueue_nd_range(&cl.queue);
                                         if let Err(e) = launch {
@@ -18660,9 +18725,8 @@ impl Runner {
                                             .set_arg(&syn_decay_nmda)
                                             .set_arg(&syn_decay_gaba)
                                             .set_arg(&bio.nmda_ratio)
-                                            .set_arg(
-                                                &(bio.synaptic_gain * neuromod_excitability_gain),
-                                            )
+                                            .set_arg(&bio.synaptic_gain)
+                                            .set_arg(&neuromod_excitability_gain)
                                             .set_global_work_size(num_output_neurons)
                                             .enqueue_nd_range(&cl.queue);
                                         if let Err(e) = launch {
@@ -25452,7 +25516,10 @@ impl Runner {
         #[cfg(feature = "opencl")]
         let gpu_candidate_masks: Vec<Option<Vec<i8>>> = (0..num_hidden_layers)
             .map(|layer| {
-                let cl = self.cl.clone()?;
+                let cl = self
+                    .cl_any
+                    .clone()
+                    .filter(|cl| cl.certifies(&[crate::cl_compute::GpuKernel::GrowthCandidates]))?;
                 let rates = self.rate_h.get(layer)?;
                 let since = self.since_growth_ms.get(layer)?;
                 cl.growth_candidates(
@@ -29269,6 +29336,111 @@ mod tests {
         assert!(resolve_morpho_async_enabled(None, Some(true), false));
     }
 
+    /// Walk two snapshots in step: numbers must agree bit for bit, or both
+    /// be zero (the sign of a zero is not reproducible even on the CPU);
+    /// NaN serialises as null on both sides.
+    #[cfg(feature = "opencl")]
+    fn assert_snapshots_bit_exact(path: &str, device: &serde_json::Value, cpu: &serde_json::Value) {
+        use serde_json::Value;
+        match (device, cpu) {
+            (Value::Number(a), Value::Number(b)) => {
+                let (a, b) = (a.as_f64().unwrap(), b.as_f64().unwrap());
+                assert!(
+                    a.to_bits() == b.to_bits() || (a == 0.0 && b == 0.0),
+                    "{path}: device {a:e} ({:#018x}), cpu {b:e} ({:#018x})",
+                    a.to_bits(),
+                    b.to_bits()
+                );
+            }
+            (Value::Array(a), Value::Array(b)) => {
+                assert_eq!(a.len(), b.len(), "{path}: lengths differ");
+                for (index, (a, b)) in a.iter().zip(b).enumerate() {
+                    assert_snapshots_bit_exact(&format!("{path}[{index}]"), a, b);
+                }
+            }
+            (Value::Object(a), Value::Object(b)) => {
+                assert_eq!(
+                    a.keys().collect::<Vec<_>>(),
+                    b.keys().collect::<Vec<_>>(),
+                    "{path}: keys differ"
+                );
+                for (key, a) in a {
+                    assert_snapshots_bit_exact(&format!("{path}.{key}"), a, &b[key]);
+                }
+            }
+            (a, b) => assert_eq!(a, b, "{path}"),
+        }
+    }
+
+    /// A small network run for many steps on the accelerator and on the
+    /// CPU ends in the same state, bit for bit: spikes every step and the
+    /// whole exported network at the end (membranes, synaptic state, STP,
+    /// weights after plasticity, thresholds after homeostasis). Opt-in: it
+    /// needs a device that certifies the core pipeline.
+    #[test]
+    #[cfg(feature = "opencl")]
+    fn accelerated_runner_is_bit_exact_with_the_cpu_runner() {
+        if std::env::var("NM_ENABLE_OPENCL_IN_TESTS").ok().as_deref() != Some("1") {
+            return;
+        }
+        let cases = [
+            (NeuronModel::Aarnn, Learning::Aarnn),
+            (NeuronModel::Lif, Learning::Stdp),
+        ];
+        for (model, learning) in cases {
+            let lif = LIFParams::default();
+            let stdp = STDPParams::default();
+            let mut net = NetworkConfig::default();
+            net.clumping_design = crate::config::ClumpingDesign::None;
+            net.brain_regions = Vec::new();
+            net.num_sensory_neurons = 16;
+            net.num_hidden_layers = 2;
+            net.num_hidden_per_layer_initial = 24;
+            net.num_output_neurons = 8;
+            net.growth_enabled = false;
+            net.use_morphology = false;
+            net.use_aarnn_delays = false;
+            net.aarnn_synaptic_energy_randomness = 0.0;
+            let mut device = Runner::new(lif, stdp, net.clone(), model, learning);
+            assert!(
+                device.cl.is_some(),
+                "no device for the core pipeline (not spare, see [compute.lease], or not certified): {:?}",
+                device.cl_any.as_ref().map(|cl| cl.certified_kernels())
+            );
+            let snapshot = device
+                .export_network_json()
+                .expect("device runner snapshot should serialize");
+            // Both runners start from the same imported snapshot (an import
+            // also normalises configuration fields such as `deployment`).
+            device
+                .import_network_json(&snapshot)
+                .expect("device runner should import its own snapshot");
+            let mut cpu = Runner::new(lif, stdp, net, model, learning);
+            cpu.import_network_json(&snapshot)
+                .expect("reference runner should import the device snapshot");
+            cpu.set_cl(None);
+            let fallbacks_before = crate::cl_compute::compute_cpu_fallback_count();
+            for step in 0..200usize {
+                let input: Vec<i8> = (0..16)
+                    .map(|i| i8::from((step * 7 + i * 3) % 5 == 0))
+                    .collect();
+                let device_out = device.step(Some(&input));
+                let cpu_out = cpu.step(Some(&input));
+                assert_eq!(device_out.spk_h, cpu_out.spk_h, "{model:?} step {step}");
+                assert_eq!(device_out.spk_o, cpu_out.spk_o, "{model:?} step {step}");
+            }
+            eprintln!(
+                "[test] {model:?}: device stages that fell back to the CPU in 200 steps: {}",
+                crate::cl_compute::compute_cpu_fallback_count() - fallbacks_before
+            );
+            let device_state: serde_json::Value =
+                serde_json::from_str(&device.export_network_json().unwrap()).unwrap();
+            let cpu_state: serde_json::Value =
+                serde_json::from_str(&cpu.export_network_json().unwrap()).unwrap();
+            assert_snapshots_bit_exact(&format!("{model:?}"), &device_state, &cpu_state);
+        }
+    }
+
     #[test]
     #[cfg(feature = "opencl")]
     fn aarnn_gpu_membrane_step_matches_reference_runner() {
@@ -29309,7 +29481,7 @@ mod tests {
             let mut cpu = Runner::new(lif, stdp, net, NeuronModel::Aarnn, Learning::Aarnn);
             cpu.import_network_json(&snapshot)
                 .expect("reference runner should import the GPU snapshot");
-            cpu.cl = None;
+            cpu.set_cl(None);
             let input = [1i8, 0, 1, 0];
             let gpu_out = gpu.step(Some(&input));
             let cpu_out = cpu.step(Some(&input));
@@ -29387,7 +29559,7 @@ mod tests {
         let mut cpu = Runner::new(lif, stdp, net, NeuronModel::Aarnn, Learning::Aarnn);
         cpu.import_network_json(&snapshot)
             .expect("reference runner should import the GPU snapshot");
-        cpu.cl = None;
+        cpu.set_cl(None);
 
         for input in [[1i8, 0, 1, 0], [0, 1, 0, 1], [1, 1, 0, 0]] {
             let gpu_out = gpu.step(Some(&input));
@@ -29456,7 +29628,7 @@ mod tests {
         let mut cpu = Runner::new(lif, stdp, net, NeuronModel::Aarnn, Learning::Aarnn);
         cpu.import_network_json(&snapshot)
             .expect("reference runner should import the fallback snapshot");
-        cpu.cl = None;
+        cpu.set_cl(None);
         cpu.net.aarnn_bio = gpu.net.aarnn_bio.clone();
         cpu.bio_h[0] = gpu.bio_h[0].clone();
 
@@ -29525,7 +29697,7 @@ mod tests {
         let mut cpu = Runner::new(lif, stdp, net, NeuronModel::Aarnn, Learning::Aarnn);
         cpu.import_network_json(&snapshot)
             .expect("reference runner should import the GPU snapshot");
-        cpu.cl = None;
+        cpu.set_cl(None);
         cpu.net.aarnn_bio = gpu.net.aarnn_bio.clone();
         for layer in &mut cpu.bio_h {
             for bio in layer {
@@ -29597,7 +29769,7 @@ mod tests {
         net.aarnn_synaptic_energy_randomness = 0.0;
         let mut runner = Runner::new(lif, stdp, net, NeuronModel::Aarnn, Learning::Aarnn);
         // A CPU node: no device, so no release mask is ever prepared.
-        runner.cl = None;
+        runner.set_cl(None);
 
         let before = snapshots();
         let inputs = [[1i8, 0, 1, 0], [0, 1, 0, 1], [1, 1, 1, 1]];
@@ -29731,7 +29903,7 @@ mod tests {
         let mut cpu = Runner::new(lif, stdp, net, NeuronModel::Aarnn, Learning::Aarnn);
         cpu.import_network_json(&snapshot)
             .expect("reference runner should import the GPU snapshot");
-        cpu.cl = None;
+        cpu.set_cl(None);
         cpu.net.aarnn_bio = gpu.net.aarnn_bio.clone();
         for layer in &mut cpu.bio_h {
             for bio in layer {

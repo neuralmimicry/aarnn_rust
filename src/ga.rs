@@ -4147,11 +4147,9 @@ impl GASearch {
                         GA_ACTIVE_EVALS.load(Ordering::SeqCst)
                     );
                 }
-                runner.cl = None;
-                runner.clear_cl_buffers();
+                runner.set_cl(None);
             } else {
-                runner.cl = ga_thread_opencl_manager();
-                runner.clear_cl_buffers();
+                runner.set_cl(ga_thread_opencl_manager());
             }
         }
 
