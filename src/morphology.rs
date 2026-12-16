@@ -1247,7 +1247,7 @@ impl OctreeIndex {
             return 1;
         }
         let ratio = (root_half / target).max(1.0);
-        let depth = ratio.log2().ceil() as i32;
+        let depth = libm::log2f(ratio).ceil() as i32;
         depth.clamp(1, 10) as u8
     }
 }
@@ -2329,16 +2329,16 @@ impl Morphology {
                             (i as f32) * 2.0 * std::f32::consts::PI / (num_sensory_neurons as f32);
                         let r_base = (rx.min(rz) * 0.4).max(0.05);
                         Point3 {
-                            x: cx - rx * 0.4 + angle.cos() * r_base * 0.2,
+                            x: cx - rx * 0.4 + libm::cosf(angle) * r_base * 0.2,
                             y: cy - ry,
-                            z: cz + angle.sin() * r_base,
+                            z: cz + libm::sinf(angle) * r_base,
                         }
                     } else {
                         let (y, z) = if num_sensory_neurons > 1 {
                             let angle = (i as f32) * 2.0 * std::f32::consts::PI
                                 / (num_sensory_neurons as f32);
                             let radius = 0.65;
-                            (radius * angle.cos(), radius * angle.sin())
+                            (radius * libm::cosf(angle), radius * libm::sinf(angle))
                         } else {
                             (0.0, 0.0)
                         };
@@ -2433,16 +2433,16 @@ impl Morphology {
                             (k as f32) * 2.0 * std::f32::consts::PI / (num_output_neurons as f32);
                         let r_base = (rx.min(rz) * 0.4).max(0.05);
                         Point3 {
-                            x: cx + rx * 0.4 + angle.cos() * r_base * 0.2,
+                            x: cx + rx * 0.4 + libm::cosf(angle) * r_base * 0.2,
                             y: cy - ry,
-                            z: cz + angle.sin() * r_base,
+                            z: cz + libm::sinf(angle) * r_base,
                         }
                     } else {
                         let (y, z) = if num_output_neurons > 1 {
                             let angle = (k as f32) * 2.0 * std::f32::consts::PI
                                 / (num_output_neurons as f32);
                             let radius = 0.65;
-                            (radius * angle.cos(), radius * angle.sin())
+                            (radius * libm::cosf(angle), radius * libm::sinf(angle))
                         } else {
                             (0.0, 0.0)
                         };
@@ -4636,9 +4636,9 @@ impl Morphology {
             let target_density = config.density_target.max(0.001);
             let volume_per_soma = (4.0f32 / 3.0) * std::f32::consts::PI * r_soma.powi(3);
             let desired_volume = (count as f32) * volume_per_soma / target_density;
-            let iso_r = ((desired_volume / ((4.0f32 / 3.0) * std::f32::consts::PI)).max(1e-6))
-                .cbrt()
-                * slack;
+            let iso_r =
+                libm::cbrtf((desired_volume / ((4.0f32 / 3.0) * std::f32::consts::PI)).max(1e-6))
+                    * slack;
 
             // Per-axis radii: cover half-extent plus margin and at least isotropic density radius
             let base_margin = 0.15f32 * slack;
@@ -4757,7 +4757,7 @@ impl Morphology {
         } else {
             config.component_decay_rate
         };
-        let decay = decay_base.powf(dt);
+        let decay = libm::powf(decay_base, dt);
         if is_trace && should_log {
             nm_log!(
                 "[trace] morphology evolve: dt={:.2}ms, decay_base={:.6}, decay_factor={:.6}, aarnn={}",
@@ -5505,10 +5505,10 @@ impl Morphology {
                 let base = (total_neurons * total_neurons).max(1);
                 contact_check_budget = Some((base * 40).clamp(200, 8000));
                 per_neuron_seg_cap =
-                    (8.0 + (total_neurons as f32).ln().max(1.0) * 6.0).round() as usize;
+                    (8.0 + libm::logf(total_neurons as f32).max(1.0) * 6.0).round() as usize;
                 per_neuron_seg_cap = per_neuron_seg_cap.clamp(8, 64);
                 max_sample_segments = (total_neurons.saturating_mul(8)).clamp(256, 8192);
-                pair_cap = (2.0 + (total_neurons as f32).ln().max(1.0))
+                pair_cap = (2.0 + libm::logf(total_neurons as f32).max(1.0))
                     .round()
                     .clamp(1.0, 4.0) as usize;
                 small_net_axon_by_neuron = vec![Vec::new(); total_neurons.max(1)];
@@ -6292,7 +6292,7 @@ impl Morphology {
             }
             let over = count.saturating_sub(max_conn.saturating_sub(1)) as f32;
             let base = (max_conn as f32).max(1.0);
-            let allow_p = (-over / base).exp();
+            let allow_p = libm::expf(-over / base);
             fastrand::f32() < allow_p
         }
         let mut pre_full_marks: Vec<u32> = Vec::new();
@@ -7204,7 +7204,7 @@ impl Morphology {
                     }
 
                     let max_checks_upper = if total_neurons > 0 {
-                        (16.0 + (total_neurons as f32).ln().max(1.0) * 12.0).clamp(16.0, 96.0)
+                        (16.0 + libm::logf(total_neurons as f32).max(1.0) * 12.0).clamp(16.0, 96.0)
                     } else {
                         96.0
                     };

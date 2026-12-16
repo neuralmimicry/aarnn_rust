@@ -268,3 +268,112 @@ pub mod monitor;
 
 /// Optional CPU-core affinity helpers for proactive thread distribution.
 pub mod affinity;
+
+/// The model path computes transcendental functions with `libm`, never with
+/// `std`: `f64::exp` and friends call the platform's math library, whose
+/// last bit differs between x86 and aarch64 (and from the device kernels'
+/// libm port), so the same network would evolve differently per host.
+#[cfg(test)]
+mod libm_model_path_tests {
+    /// `#[cfg(test)]` or a `cfg(all(test, ...))` form.
+    fn is_test_cfg(attribute: &str) -> bool {
+        let attribute = attribute.trim();
+        attribute == "#[cfg(test)]" || attribute.starts_with("#[cfg(all(test,")
+    }
+
+    /// Non-test lines of `source` that call a std transcendental method.
+    fn std_transcendentals(source: &str) -> Vec<String> {
+        const CALLS: [&str; 18] = [
+            ".exp()",
+            ".exp_m1()",
+            ".ln()",
+            ".ln_1p()",
+            ".log2()",
+            ".log10()",
+            ".powf(",
+            ".tanh()",
+            ".sinh()",
+            ".cosh()",
+            ".cbrt()",
+            ".sin()",
+            ".cos()",
+            ".tan()",
+            ".sin_cos()",
+            ".atan2(",
+            ".hypot(",
+            ".asin()",
+        ];
+        let mut found = Vec::new();
+        let mut in_test_module = false;
+        let mut previous = "";
+        for (index, line) in source.lines().enumerate() {
+            if in_test_module {
+                if line == "}" {
+                    in_test_module = false;
+                }
+            } else if is_test_cfg(previous) && line.starts_with("mod ") {
+                in_test_module = !line.trim_end().ends_with(';');
+            } else {
+                let code = line.split("//").next().unwrap_or("");
+                if CALLS.iter().any(|call| code.contains(call)) {
+                    found.push(format!("{}: {}", index + 1, line.trim()));
+                }
+            }
+            previous = line;
+        }
+        found
+    }
+
+    #[test]
+    fn the_model_path_uses_libm_for_transcendentals() {
+        let files: [(&str, &str); 14] = [
+            ("runner.rs", include_str!("runner.rs")),
+            ("sim.rs", include_str!("sim.rs")),
+            ("neuron_kernels.rs", include_str!("neuron_kernels.rs")),
+            ("morphology.rs", include_str!("morphology.rs")),
+            ("knowledge.rs", include_str!("knowledge.rs")),
+            ("fpaa.rs", include_str!("fpaa.rs")),
+            ("providers.rs", include_str!("providers.rs")),
+            ("spike_io/profiles.rs", include_str!("spike_io/profiles.rs")),
+            ("aarnn/dynamics.rs", include_str!("aarnn/dynamics.rs")),
+            ("aarnn/maintenance.rs", include_str!("aarnn/maintenance.rs")),
+            ("aarnn/plasticity.rs", include_str!("aarnn/plasticity.rs")),
+            (
+                "aarnn/transmission.rs",
+                include_str!("aarnn/transmission.rs"),
+            ),
+            (
+                "aarnn/neuromodulation.rs",
+                include_str!("aarnn/neuromodulation.rs"),
+            ),
+            ("aarnn/nmda_retune.rs", include_str!("aarnn/nmda_retune.rs")),
+        ];
+        let offenders: Vec<String> = files
+            .iter()
+            .flat_map(|(name, source)| {
+                std_transcendentals(source)
+                    .into_iter()
+                    .map(move |line| format!("{name}:{line}"))
+            })
+            .collect();
+        assert!(
+            offenders.is_empty(),
+            "std transcendentals on the model path (use libm):\n{}",
+            offenders.join("\n")
+        );
+    }
+
+    #[test]
+    fn the_scan_skips_test_modules_and_comments() {
+        let source = "fn a() -> f64 { 1.0f64.exp() }\n// x.ln()\n#[cfg(test)]\nmod tests {\n    fn b() { 2.0f64.ln(); }\n}\nfn c() -> f64 { libm::exp(1.0) }\n";
+        assert_eq!(
+            std_transcendentals(source),
+            ["1: fn a() -> f64 { 1.0f64.exp() }"]
+        );
+        let gated = "#[cfg(all(test, feature = \"growth3d\"))]\nmod tests {\n    fn b() { 2.0f64.ln(); }\n}\nfn d(x: f32) -> f32 { x.cbrt() }\n";
+        assert_eq!(
+            std_transcendentals(gated),
+            ["5: fn d(x: f32) -> f32 { x.cbrt() }"]
+        );
+    }
+}

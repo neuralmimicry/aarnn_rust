@@ -149,13 +149,13 @@ impl ActiveDendriteSpec {
 /// bias currents, and preset neuron parameters before streaming activity through it.
 pub fn precalculate_decays(dt_ms: f64, bio: &AarnnBioParams) -> AarnnDecays {
     AarnnDecays {
-        stp_rec_decay: (-(dt_ms / bio.stp_tau_rec_ms.max(1e-6))).exp(),
-        stp_facil_decay: (-(dt_ms / bio.stp_tau_facil_ms.max(1e-6))).exp(),
-        syn_decay_ampa: (-(dt_ms / bio.ampa_tau_ms.max(1e-6))).exp(),
-        syn_decay_nmda: (-(dt_ms / bio.nmda_tau_ms.max(1e-6))).exp(),
-        syn_decay_gaba: (-(dt_ms / bio.gaba_tau_ms.max(1e-6))).exp(),
-        thr_decay: (-(dt_ms / bio.adaptive_threshold_tau_ms.max(1e-6))).exp(),
-        homeo_decay: (-(dt_ms / bio.homeostasis_tau_ms.max(1e-6))).exp(),
+        stp_rec_decay: libm::exp(-(dt_ms / bio.stp_tau_rec_ms.max(1e-6))),
+        stp_facil_decay: libm::exp(-(dt_ms / bio.stp_tau_facil_ms.max(1e-6))),
+        syn_decay_ampa: libm::exp(-(dt_ms / bio.ampa_tau_ms.max(1e-6))),
+        syn_decay_nmda: libm::exp(-(dt_ms / bio.nmda_tau_ms.max(1e-6))),
+        syn_decay_gaba: libm::exp(-(dt_ms / bio.gaba_tau_ms.max(1e-6))),
+        thr_decay: libm::exp(-(dt_ms / bio.adaptive_threshold_tau_ms.max(1e-6))),
+        homeo_decay: libm::exp(-(dt_ms / bio.homeostasis_tau_ms.max(1e-6))),
         base_homeo_target: bio.homeostasis_target_rate_hz * dt_ms / 1000.0,
         izh_refractory_steps: (bio.izh_refractory_ms / dt_ms.max(1e-6)).round() as i32,
         neuromod_plasticity_gain: if bio.neuromodulation_enabled {
@@ -306,7 +306,7 @@ impl MgBlock {
 
     /// Membrane potential at which half the channels are unblocked (mV).
     pub fn half_block_mv(&self) -> f64 {
-        (self.mg_mm / NMDA_MG_KD_MM).ln() / self.slope_per_mv
+        libm::log(self.mg_mm / NMDA_MG_KD_MM) / self.slope_per_mv
     }
 }
 
@@ -769,7 +769,7 @@ pub fn volume_transmission_factors_from_positions(
                         let dz = p.z - src.z;
                         let d2 = dx * dx + dy * dy + dz * dz;
                         if d2 <= r2 {
-                            field += (-(d2 / two_sigma2)).exp();
+                            field += libm::exp(-(d2 / two_sigma2));
                         }
                     }
                     *f = (1.0 + strength * tone_scale * field).clamp(0.5, 2.5);
@@ -784,7 +784,7 @@ pub fn volume_transmission_factors_from_positions(
                     let dz = p.z - src.z;
                     let d2 = dx * dx + dy * dy + dz * dz;
                     if d2 <= r2 {
-                        field += (-(d2 / two_sigma2)).exp();
+                        field += libm::exp(-(d2 / two_sigma2));
                     }
                 }
                 *f = (1.0 + strength * tone_scale * field).clamp(0.5, 2.5);
@@ -800,7 +800,7 @@ pub fn volume_transmission_factors_from_positions(
             let dz = p.z - src.z;
             let d2 = dx * dx + dy * dy + dz * dz;
             if d2 <= r2 {
-                field += (-(d2 / two_sigma2)).exp();
+                field += libm::exp(-(d2 / two_sigma2));
             }
         }
         *f = (1.0 + strength * tone_scale * field).clamp(0.5, 2.5);
@@ -828,8 +828,8 @@ pub fn apply_active_dendritic_compartment(
     }
     let tau_ca = spec.calcium_tau_ms.max(1.0);
     let tau_plateau = spec.plateau_tau_ms.max(1.0);
-    let ca_decay = (-dt_ms.max(0.001) / tau_ca).exp();
-    let plateau_decay = (-dt_ms.max(0.001) / tau_plateau).exp();
+    let ca_decay = libm::exp(-dt_ms.max(0.001) / tau_ca);
+    let plateau_decay = libm::exp(-dt_ms.max(0.001) / tau_plateau);
     let ca_influx = spec.calcium_influx_gain.max(0.0);
     let plateau_threshold = spec.plateau_threshold.max(0.0);
     let plateau_gain = spec.plateau_gain.max(0.0);
