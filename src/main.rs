@@ -85,6 +85,7 @@ mod network;
 mod neuron_kernels;
 mod neuron_shard;
 mod node_auth;
+mod node_loads;
 #[cfg(feature = "openmpi")]
 mod openmpi_runtime;
 mod partial_shard_executor;
@@ -118,6 +119,7 @@ mod stable_runtime_bootstrap;
 mod stable_shard_dispatch;
 mod stable_shard_transport;
 mod stable_worker;
+mod step_watch;
 mod stimuli;
 #[cfg(feature = "superdense_executor")]
 mod superdense;
@@ -6090,50 +6092,54 @@ async fn start_distributed(args: &Cli) -> anyhow::Result<crate::distributed::Dis
             let (command_tx, mut command_rx) = tokio::sync::mpsc::channel::<NetworkCommand>(128);
             let (result_tx, mut result_rx) =
                 tokio::sync::mpsc::channel::<NetworkCommandResult>(128);
+            // Unbounded: the completion is sent from a drop guard, which
+            // cannot wait for room.
             let (load_complete_tx, mut load_complete_rx) =
-                tokio::sync::mpsc::channel::<String>(128);
+                tokio::sync::mpsc::unbounded_channel::<String>();
             let command_worker_node = node_inner.clone();
-            let mut command_worker_shutdown = shutdown_rx_node.clone();
+            let command_worker_shutdown = shutdown_rx_node.clone();
             // The command task fetches by-reference load payloads over the
             // current orchestrator connection, outside the heartbeat loop.
             let (orchestrator_client_tx, orchestrator_client_rx) =
                 tokio::sync::watch::channel(None);
-            tokio::spawn(async move {
-                loop {
-                    tokio::select! {
-                        changed = command_worker_shutdown.changed() => {
-                            if changed.is_err() || *command_worker_shutdown.borrow() {
-                                break;
-                            }
-                        }
-                        command = command_rx.recv() => {
-                            let Some(command) = command else { break; };
-                            let load_network_id = (command.r#type
-                                == crate::distributed::proto::network_command::CommandType::LoadNetwork as i32)
-                                .then(|| command.network_id.clone());
-                            let client = orchestrator_client_rx.borrow().clone();
-                            let command = command_worker_node
-                                .resolve_load_by_reference(client, command)
-                                .await;
-                            if let Some(command) = command {
-                                if let Some(result) = command_worker_node
-                                    .handle_command_with_result(command)
-                                    .await
-                                {
-                                    if result_tx.send(result).await.is_err() {
-                                        break;
-                                    }
-                                }
-                            }
-                            if let Some(network_id) = load_network_id {
-                                if load_complete_tx.send(network_id).await.is_err() {
-                                    break;
-                                }
-                            }
+            // One lane per network (`node_loads::run_command_lanes`): a
+            // network's commands run in the order they arrived, while
+            // different networks' commands run side by side, so a small
+            // network's load or Start never waits for a large network's
+            // load. Loads share the node's memory budget
+            // (`DistributedNode::run_queued_command`).
+            tokio::spawn(crate::node_loads::run_command_lanes(
+                command_rx,
+                command_worker_shutdown,
+                move |command: crate::distributed::proto::NetworkCommand| {
+                    let node = command_worker_node.clone();
+                    let client_rx = orchestrator_client_rx.clone();
+                    let result_tx = result_tx.clone();
+                    let load_complete_tx = load_complete_tx.clone();
+                    async move {
+                        let is_load = command.r#type
+                            == crate::distributed::proto::network_command::CommandType::LoadNetwork
+                                as i32;
+                        // Sent however the load ends, a panic included:
+                        // until then later loads of the network are dropped.
+                        let _completion = is_load.then(|| {
+                            crate::node_loads::LoadCompletion::new(
+                                command.network_id.clone(),
+                                load_complete_tx,
+                            )
+                        });
+                        // The client is taken after the wait for the load
+                        // budget, so a fetch after a failover uses the new
+                        // connection.
+                        if let Some(result) = node
+                            .run_queued_command(move || client_rx.borrow().clone(), command)
+                            .await
+                        {
+                            let _ = result_tx.send(result).await;
                         }
                     }
-                }
-            });
+                },
+            ));
 
             'connection_manager: loop {
                 if *shutdown_rx_node.borrow() {
@@ -6712,6 +6718,7 @@ mod worker_command_queue_tests {
             learning_rule: "aarnn".to_owned(),
             payload_bytes: 0,
             load_fingerprint: 0,
+            load_memory_bytes: 0,
         }
     }
 

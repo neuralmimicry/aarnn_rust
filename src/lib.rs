@@ -190,6 +190,8 @@ pub mod distributed;
 pub mod layer_shard;
 /// Lock-step neuron-range shard groups that drive one embodiment.
 pub mod neuron_shard;
+/// How a worker node loads networks without disturbing the ones it runs.
+pub mod node_loads;
 #[cfg(feature = "openmpi")]
 /// OpenMPI bootstrap and transport helpers.
 pub mod openmpi_runtime;
@@ -210,6 +212,8 @@ pub mod shared_brain_seed;
 pub mod shared_fs;
 /// Bounded-frame transfer for complete network snapshots.
 pub mod snapshot_transfer;
+/// Per-network step gaps and depth on a worker node, logged and exported.
+pub mod step_watch;
 /// Hosted tenancy: subscription entitlements and quota decisions for
 /// customer-owned runtime workspaces.
 pub mod tenancy;

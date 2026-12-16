@@ -373,6 +373,10 @@ message NetworkResources {
   uint64 depth_reductions = 10;
   uint64 depth_holds = 11;
   bool playing = 12;
+  // The worker's step watchdog over its last window (NM_STEP_WATCH_SECS):
+  // 99th percentile and longest wall time between two completed steps (ms).
+  float step_gap_p99_ms = 13;
+  float step_gap_max_ms = 14;
 }
 message JoinRequest {
   string node_id = 1;
@@ -558,6 +562,12 @@ message NetworkCommand {
   // and rule) that a by-reference payload must reproduce. Set with
   // payload_bytes.
   uint64 load_fingerprint = 10;
+  // Estimated memory high-water mark of applying this load on a worker
+  // (the payload text, its decoded copy and the runner built from it), from
+  // the orchestrator's prepared checkpoint metadata. The worker admits large
+  // loads against its node-wide load budget with it. Zero: unknown, the
+  // worker estimates it from payload_bytes.
+  uint64 load_memory_bytes = 11;
 }
 
 message LoadPayloadRequest {

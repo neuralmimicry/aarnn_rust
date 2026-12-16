@@ -3195,10 +3195,17 @@ impl Runner {
         }
     }
 
+    /// Whether morphology evolves in the background ([`Self::set_morpho_async`]).
+    #[cfg(all(feature = "morpho", feature = "growth3d"))]
+    pub(crate) fn morpho_async(&self) -> bool {
+        self.morpho_async_enabled
+    }
+
     /// Evolve morphology on the stepping thread (`false`) or in the
     /// background (`true`, the UI default). Bit-identical comparisons need
-    /// the stepping thread.
-    #[cfg(all(test, feature = "morpho", feature = "growth3d"))]
+    /// the stepping thread. Snapshots do not carry the choice, so a runner
+    /// rebuilt to replace another takes it over explicitly.
+    #[cfg(all(feature = "morpho", feature = "growth3d"))]
     pub(crate) fn set_morpho_async(&mut self, enabled: bool) {
         self.morpho_async_enabled = enabled;
     }
