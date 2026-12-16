@@ -268,6 +268,18 @@ fn print_status(report: &StatusReport) {
                 mib(app.used_mib)
             );
         }
+        for app in report
+            .graphics_apps
+            .iter()
+            .filter(|a| a.gpu_uuid == gpu.uuid || a.gpu_uuid == gpu.pci_bus_id)
+        {
+            println!(
+                "  pid {} {} {} MiB (graphics)",
+                app.pid,
+                shown(&app.process_name),
+                mib(app.used_mib)
+            );
+        }
         for lease in report.leases.iter().filter(|l| l.uuid == gpu.uuid) {
             println!(
                 "  lease purpose={} pid={} mib={} uid={} since={}",

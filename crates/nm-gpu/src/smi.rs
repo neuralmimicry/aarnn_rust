@@ -194,6 +194,75 @@ pub fn parse_proc_driver_version(text: &str) -> Option<String> {
         .map(str::to_string)
 }
 
+/// `nvidia-smi -q -x`: the full XML report, the one query that lists
+/// graphics processes (Xorg, OpenGL renderers such as Webots) with their
+/// memory. (`-d PIDS` does not combine with `-x`.)
+pub const XML_QUERY: [&str; 2] = ["-q", "-x"];
+
+/// One process from the XML report.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SmiXmlProcess {
+    /// The GPU's UUID (`<uuid>`), or its bus id (`<gpu id="...">`) when the
+    /// report has no UUID.
+    pub gpu: String,
+    pub pid: u32,
+    /// `C`, `G` or `C+G`.
+    pub kind: String,
+    pub process_name: String,
+    /// `None` when the driver reports `N/A`.
+    pub used_mib: Option<u64>,
+}
+
+fn xml_unescape(text: &str) -> String {
+    text.replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'")
+        .replace("&amp;", "&")
+}
+
+/// The text of the first `<tag>...</tag>` in `block`.
+fn xml_tag<'a>(block: &'a str, tag: &str) -> Option<&'a str> {
+    let open = format!("<{tag}>");
+    let close = format!("</{tag}>");
+    let start = block.find(&open)? + open.len();
+    let end = block[start..].find(&close)? + start;
+    Some(block[start..end].trim())
+}
+
+/// Every process of every GPU in an `nvidia-smi -q -x` report. Processes
+/// whose pid cannot be read are kept with pid 0 (they cannot be matched).
+pub fn parse_xml_processes(text: &str) -> Vec<SmiXmlProcess> {
+    let mut processes = Vec::new();
+    for gpu_block in text.split("<gpu id=\"").skip(1) {
+        let bus = gpu_block.split('"').next().unwrap_or("").to_string();
+        let gpu = xml_tag(gpu_block, "uuid")
+            .map(xml_unescape)
+            .filter(|uuid| !uuid.is_empty())
+            .unwrap_or(bus);
+        let Some(list) = xml_tag(gpu_block, "processes") else {
+            continue;
+        };
+        for info in list.split("<process_info>").skip(1) {
+            let info = info.split("</process_info>").next().unwrap_or("");
+            let used_mib = xml_tag(info, "used_memory")
+                .and_then(|v| v.trim_end_matches("MiB").trim().parse::<u64>().ok());
+            processes.push(SmiXmlProcess {
+                gpu: gpu.clone(),
+                pid: xml_tag(info, "pid")
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(0),
+                kind: xml_tag(info, "type").unwrap_or("").to_string(),
+                process_name: xml_tag(info, "process_name")
+                    .map(xml_unescape)
+                    .unwrap_or_default(),
+                used_mib,
+            });
+        }
+    }
+    processes
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -287,5 +356,72 @@ mod tests {
             Some("595.99.02")
         );
         assert_eq!(parse_proc_driver_version("nothing"), None);
+    }
+
+    // Shape of `nvidia-smi -q -x` (nvsmi_device_v12): one Xorg and one
+    // Webots renderer (graphics), one llama-server (compute), one graphics
+    // process whose memory the driver does not report.
+    pub(crate) const XML: &str = r#"<?xml version="1.0" ?>
+<!DOCTYPE nvidia_smi_log SYSTEM "nvsmi_device_v12.dtd">
+<nvidia_smi_log>
+	<driver_version>610.43.02</driver_version>
+	<attached_gpus>1</attached_gpus>
+	<gpu id="00000000:81:00.0">
+		<product_name>NVIDIA GeForce RTX 3060</product_name>
+		<uuid>GPU-e9d13e35-d0a9-4972-9ced-16bc6ae33f4e</uuid>
+		<fb_memory_usage>
+			<total>12288 MiB</total>
+			<used>10668 MiB</used>
+		</fb_memory_usage>
+		<processes>
+			<process_info>
+				<gpu_instance_id>N/A</gpu_instance_id>
+				<compute_instance_id>N/A</compute_instance_id>
+				<pid>2215</pid>
+				<type>G</type>
+				<process_name>/usr/lib/xorg/Xorg</process_name>
+				<used_memory>4 MiB</used_memory>
+			</process_info>
+			<process_info>
+				<gpu_instance_id>N/A</gpu_instance_id>
+				<compute_instance_id>N/A</compute_instance_id>
+				<pid>5555</pid>
+				<type>G</type>
+				<process_name>/usr/local/webots/bin/webots-bin &amp; co</process_name>
+				<used_memory>1500 MiB</used_memory>
+			</process_info>
+			<process_info>
+				<gpu_instance_id>N/A</gpu_instance_id>
+				<compute_instance_id>N/A</compute_instance_id>
+				<pid>3349448</pid>
+				<type>C</type>
+				<process_name>/opt/llama.cpp/build-sm00/bin/llama-server</process_name>
+				<used_memory>5452 MiB</used_memory>
+			</process_info>
+			<process_info>
+				<pid>6666</pid>
+				<type>G</type>
+				<process_name>gnome-shell</process_name>
+				<used_memory>N/A</used_memory>
+			</process_info>
+		</processes>
+	</gpu>
+</nvidia_smi_log>
+"#;
+
+    #[test]
+    fn xml_processes_include_graphics_users() {
+        let processes = parse_xml_processes(XML);
+        assert_eq!(processes.len(), 4);
+        assert_eq!(processes[0].gpu, "GPU-e9d13e35-d0a9-4972-9ced-16bc6ae33f4e");
+        assert_eq!((processes[0].pid, processes[0].kind.as_str()), (2215, "G"));
+        assert_eq!(
+            processes[1].process_name,
+            "/usr/local/webots/bin/webots-bin & co"
+        );
+        assert_eq!(processes[1].used_mib, Some(1500));
+        assert_eq!(processes[2].kind, "C");
+        assert_eq!(processes[3].used_mib, None);
+        assert!(parse_xml_processes("garbage").is_empty());
     }
 }

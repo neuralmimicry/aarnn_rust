@@ -86,6 +86,8 @@ pub struct StatusReport {
     pub apps_error: Option<String>,
     pub gpus: Vec<Gpu>,
     pub apps: Vec<ComputeApp>,
+    /// Graphics-only processes, when they were read.
+    pub graphics_apps: Vec<ComputeApp>,
     pub leases: Vec<Lease>,
     /// The policy's view of each GPU for a zero-MiB request.
     pub assessments: Vec<GpuAssessment>,
@@ -112,6 +114,7 @@ impl Arbiter {
         DetectOptions {
             util_samples: self.config.util_samples.max(1),
             util_interval: Duration::from_millis(self.config.util_interval_ms),
+            unaccounted_mib: self.config.max_unaccounted_mib,
         }
     }
 
@@ -378,6 +381,7 @@ impl Arbiter {
             leases: self.store.live_leases(&self.host).unwrap_or_default(),
             gpus: inventory.gpus,
             apps: inventory.apps,
+            graphics_apps: inventory.graphics_apps,
             assessments,
         }
     }
@@ -438,6 +442,11 @@ mod tests {
         ] {
             std::fs::create_dir_all(proc_root.join(pid.to_string())).unwrap();
             std::fs::write(proc_root.join(pid.to_string()).join("cmdline"), cmdline).unwrap();
+            std::fs::write(
+                proc_root.join(pid.to_string()).join("stat"),
+                format!("{pid} (x) S 1 1 1 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 4242 0 0\n"),
+            )
+            .unwrap();
         }
         let arbiter = Arbiter::for_host(Host {
             proc_root,
@@ -459,7 +468,7 @@ mod tests {
                         uid: host::current_uid(),
                         time_unix: 0,
                         notify: Notify::Signal,
-                        start_time: None,
+                        start_time: Some(4242),
                     },
                 )
                 .unwrap();

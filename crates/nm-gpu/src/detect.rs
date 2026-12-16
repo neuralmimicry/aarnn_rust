@@ -8,7 +8,7 @@
 //! that exits before nm-gpu returns.
 
 use crate::host::{Host, SmiError};
-use crate::smi::{self, APPS_QUERY, CSV_FORMAT, GPU_QUERY, UTIL_QUERY};
+use crate::smi::{self, APPS_QUERY, CSV_FORMAT, GPU_QUERY, UTIL_QUERY, XML_QUERY};
 use serde::Serialize;
 use std::time::Duration;
 
@@ -69,6 +69,14 @@ pub struct Inventory {
     /// Set when the compute-process list could not be read; without it Gail's
     /// servers cannot be identified.
     pub apps_error: Option<String>,
+    /// Graphics-only processes (Xorg, OpenGL renderers such as Webots) with
+    /// their VRAM, read only when the compute processes leave used VRAM
+    /// unexplained (`gpu_uuid` holds the UUID, or the bus id).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub graphics_apps: Vec<ComputeApp>,
+    /// Set when the graphics processes were needed but could not be read.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub graphics_error: Option<String>,
 }
 
 impl Inventory {
@@ -82,12 +90,45 @@ impl Inventory {
         self.apps.iter().filter(move |app| app.gpu_uuid == uuid)
     }
 
-    /// VRAM `pid` holds on the GPU with `uuid`.
+    /// Graphics-only processes on the GPU (`uuid`, or its bus id `bus`).
+    pub fn graphics_on<'a>(
+        &'a self,
+        uuid: &'a str,
+        bus: &'a str,
+    ) -> impl Iterator<Item = &'a ComputeApp> + 'a {
+        self.graphics_apps
+            .iter()
+            .filter(move |app| app.gpu_uuid == uuid || (!bus.is_empty() && app.gpu_uuid == bus))
+    }
+
+    /// VRAM `pid` holds on the GPU with `uuid` (compute and graphics).
     pub fn used_by(&self, uuid: &str, pid: u32) -> u64 {
-        self.apps_on(uuid)
+        let compute = self
+            .apps_on(uuid)
             .filter(|app| app.pid == pid)
             .filter_map(|app| app.used_mib)
-            .sum()
+            .fold(0u64, u64::saturating_add);
+        let bus = self
+            .gpus
+            .iter()
+            .find(|gpu| gpu.uuid == uuid)
+            .map_or("", |gpu| gpu.pci_bus_id.as_str());
+        let graphics = self
+            .graphics_on(uuid, bus)
+            .filter(|app| app.pid == pid)
+            .filter_map(|app| app.used_mib)
+            .fold(0u64, u64::saturating_add);
+        compute.saturating_add(graphics)
+    }
+
+    /// VRAM the listed processes (compute and graphics) hold on `gpu`. A
+    /// process whose memory the driver does not report counts as 0, so its
+    /// VRAM stays unexplained.
+    pub fn listed_mib(&self, gpu: &Gpu) -> u64 {
+        self.apps_on(&gpu.uuid)
+            .chain(self.graphics_on(&gpu.uuid, &gpu.pci_bus_id))
+            .filter_map(|app| app.used_mib)
+            .fold(0u64, u64::saturating_add)
     }
 
     /// Find a GPU by index or UUID.
@@ -104,6 +145,9 @@ impl Inventory {
 pub struct DetectOptions {
     pub util_samples: u32,
     pub util_interval: Duration,
+    /// Used VRAM the compute processes may leave unexplained before the
+    /// graphics processes are read as well (one more, larger query).
+    pub unaccounted_mib: u64,
 }
 
 impl Default for DetectOptions {
@@ -111,6 +155,7 @@ impl Default for DetectOptions {
         Self {
             util_samples: 3,
             util_interval: Duration::from_millis(200),
+            unaccounted_mib: 1024,
         }
     }
 }
@@ -222,8 +267,42 @@ pub fn detect(host: &Host, options: &DetectOptions) -> Inventory {
         }
         Err(error) => inventory.apps_error = Some(error.to_string()),
     }
+    read_graphics_if_needed(host, options, &mut inventory);
     sample_utilization(host, options, &mut inventory);
     inventory
+}
+
+/// `--query-compute-apps` does not list graphics users (Xorg, Webots'
+/// OpenGL rendering). When the compute processes leave more used VRAM
+/// unexplained than allowed, read the graphics-only processes too.
+fn read_graphics_if_needed(host: &Host, options: &DetectOptions, inventory: &mut Inventory) {
+    if inventory.apps_error.is_some() {
+        return;
+    }
+    let unexplained = inventory.gpus.iter().any(|gpu| {
+        gpu.memory_used_mib.is_some_and(|used| {
+            used.saturating_sub(inventory.listed_mib(gpu)) > options.unaccounted_mib
+        })
+    });
+    if !unexplained {
+        return;
+    }
+    match host.run_smi(&XML_QUERY) {
+        Ok(text) => {
+            inventory.graphics_apps = smi::parse_xml_processes(&text)
+                .into_iter()
+                // A "C+G" process is in the compute list already.
+                .filter(|p| p.kind.trim() == "G")
+                .map(|p| ComputeApp {
+                    gpu_uuid: p.gpu,
+                    pid: p.pid,
+                    process_name: p.process_name,
+                    used_mib: p.used_mib,
+                })
+                .collect();
+        }
+        Err(error) => inventory.graphics_error = Some(error.to_string()),
+    }
 }
 
 fn sample_utilization(host: &Host, options: &DetectOptions, inventory: &mut Inventory) {
