@@ -800,7 +800,7 @@ impl GateRng {
 
     /// Mostly uniform in [lo, hi), one value in 16 an IEEE edge case.
     fn value(&mut self, lo: f64, hi: f64) -> f64 {
-        if self.next_u64() % 16 == 0 {
+        if self.next_u64().is_multiple_of(16) {
             GATE_EDGES[(self.next_u64() % GATE_EDGES.len() as u64) as usize]
         } else {
             self.uniform(lo, hi)
@@ -2958,7 +2958,7 @@ impl OpenCLManager {
             -(2.0f64.powi(-28)),
         ]);
         while inputs.len() < N {
-            let x = if rng.next_u64() % 4 == 0 {
+            let x = if rng.next_u64().is_multiple_of(4) {
                 f64::from_bits(rng.next_u64())
             } else {
                 rng.uniform(-750.0, 710.0)
@@ -3038,7 +3038,7 @@ impl OpenCLManager {
         let mut rng = GateRng(0x5eed_acc0_0000_0004);
         // Frame 0 of the history is the current spike vector.
         let spikes: Vec<i8> = (0..N_PRE * HIST_LEN)
-            .map(|_| i8::from(rng.next_u64() % 3 == 0))
+            .map(|_| i8::from(rng.next_u64().is_multiple_of(3)))
             .collect();
         let rel: Vec<f64> = (0..N_PRE)
             .map(|i| if i % 5 == 0 { 0.0 } else { rng.value(0.0, 1.0) })
@@ -3057,7 +3057,7 @@ impl OpenCLManager {
         let nnz = cols.len();
         let sparse_w = rng.vector(nnz, &[], -2.0, 2.0);
         let mask: Vec<i8> = (0..nnz)
-            .map(|_| i8::from(rng.next_u64() % 4 != 0))
+            .map(|_| i8::from(!rng.next_u64().is_multiple_of(4)))
             .collect();
         let initial = rng.vector(N_POST, &[], -1.0, 1.0);
 
