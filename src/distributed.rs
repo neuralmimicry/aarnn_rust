@@ -7208,9 +7208,9 @@ fn promise_load(
 /// worker starts its next load as soon as one ends, so this heartbeat did
 /// not refresh the node's idle sample, which predates their runners: each
 /// new runner's footprint comes off the sample, and its copy joins the
-/// sample's runners. A load that replaced a copy already in the sample, of
-/// about the payload's size, takes nothing more
-/// ([`crate::node_sharing::copy_matches_payload`]). The sample's runners,
+/// sample's runners. A load that replaced a copy already in the sample
+/// takes nothing more, unless that copy was small against the payload
+/// ([`crate::node_sharing::reload_replaces_copy`]). The sample's runners,
 /// not the node's last report, tell which copies it covers: a rejoin
 /// between two loads reports the first one's copy, which the sample
 /// predates.
@@ -7230,7 +7230,7 @@ fn note_applied_loads(state: &mut NodeState, node_id: &str, applied: &[PendingCo
             .get(&command.network_id)
             .zip(held)
             .is_some_and(|(copy, held)| {
-                crate::node_sharing::copy_matches_payload(copy, held.configured_counts())
+                crate::node_sharing::reload_replaces_copy(copy, held.configured_counts())
             });
         if !replaced && let Some(load) = command.queued_load(held) {
             sample.usable = sample
@@ -20874,15 +20874,15 @@ impl DistributedNode {
                         return crate::node_sharing::Room::Now;
                     }
                     let status = node_statuses_snapshot.get(node_id);
-                    // The node runs a copy of the network of about its
-                    // payload's size: a load of it is a reload.
+                    // The node runs a copy of the network that a load of
+                    // it replaces: a reload (unless the copy is small).
                     let runs = |network_id: &str| {
                         runtime_metrics_snapshot
                             .get(network_id)
                             .and_then(|copies| copies.get(node_id))
                             .zip(network_snapshots.held(network_id))
                             .is_some_and(|(copy, held)| {
-                                crate::node_sharing::copy_matches_payload(
+                                crate::node_sharing::reload_replaces_copy(
                                     &copy.layer_neuron_counts,
                                     held.configured_counts(),
                                 )
@@ -29596,16 +29596,17 @@ mod tests {
         assert_eq!(placed_on(&node, "fly-3").await, ["node-a"]);
     }
 
-    /// Review of #155, round 4, item C, in the idle sample: node-b took its
-    /// sample while it ran a small copy of fly-1 (a worker started from a
-    /// configuration file), so the full fly-1 load applied while another
-    /// load runs keeps its whole runner, which comes off the sample. A copy
-    /// of about the payload's size is replaced, and the sample stays.
+    /// Review of #155, rounds 4 and 5, item C, in the idle sample: node-b
+    /// took its sample while it ran a small copy of fly-1 (at 40 % of the
+    /// payload, as a worker started from a configuration file), so the full
+    /// fly-1 load applied while another load runs keeps its whole runner,
+    /// which comes off the sample. A copy of the payload's size, or one that
+    /// grew 30 % past the stored payload, is replaced, and the sample stays.
     #[tokio::test]
     async fn a_full_load_applied_onto_a_small_copy_comes_off_the_idle_sample() {
         let (fly, need, steady) = room_test_fly();
         let share = crate::node_loads::usable_share;
-        for (percent, taken) in [(5, share(steady)), (100, 0)] {
+        for (percent, taken) in [(40, share(steady)), (100, 0), (130, 0)] {
             assert_eq!(
                 applied_onto_a_copy(&fly, need, percent).await,
                 taken,
@@ -29751,13 +29752,24 @@ mod tests {
     /// Review of #155, round 4, item C: a worker started from a
     /// configuration file alone runs a small copy of the network; the full
     /// checkpoint queued for it (a restore or a warm copy) keeps its whole
-    /// runner, so it is no reload. Here node-b's medium copy is a twentieth
-    /// of the payload, and the fly finds no room beside the full runner.
+    /// runner, so it is no reload. Here node-b's medium copy is at 40 % of
+    /// the payload, and the fly finds no room beside the full runner.
     #[tokio::test]
     async fn a_full_load_onto_a_small_copy_counts_its_whole_runner() {
-        let (verdict, placed) = fly_beside_a_reload(5).await;
+        let (verdict, placed) = fly_beside_a_reload(40).await;
         assert!(verdict.starts_with("share"), "{verdict}");
         assert_eq!(placed, ["node-a"]);
+    }
+
+    /// Review of #155, round 5: the stored payload goes stale while copies
+    /// grow (a D7 refresh comes from an owner backup, not from it). node-b's
+    /// copy grew 30 % past it, and its refresh still replaces its runner, so
+    /// the fly has room on node-b after the queue.
+    #[tokio::test]
+    async fn a_reload_of_a_copy_that_grew_past_its_payload_replaces_its_runner() {
+        let (verdict, placed) = fly_beside_a_reload(130).await;
+        assert!(verdict.starts_with("off"), "{verdict}");
+        assert_eq!(placed, ["node-b"]);
     }
 
     /// `node_id` reports its copy of `network_id` at `percent` % of the held

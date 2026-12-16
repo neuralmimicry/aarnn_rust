@@ -269,29 +269,47 @@ pub type LayerCounts = HashMap<u32, u64>;
 /// memory already leaves out (network: the copy's [`LayerCounts`]). Taken
 /// with the copies the node reported then; a load applied while others
 /// run takes its runner's footprint off `usable` and adds its copy here,
-/// unless it replaced a copy already here ([`copy_matches_payload`]).
+/// unless it replaced a copy already here ([`reload_replaces_copy`]).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct IdleSample {
     pub usable: u64,
     pub runners: HashMap<String, LayerCounts>,
 }
 
-/// Whether a running copy that reports `copy` is about the size of a
-/// payload that configures `payload`, over the layers the copy reports
-/// (a shard reports only its own; its runner holds the whole network):
-/// within 10 % of the larger. A load of that payload onto the copy's node
-/// is a reload, whose runner replaces the copy's. A worker started from a
-/// configuration file alone runs a small copy, and a full checkpoint
-/// loaded onto it later (a restore or a warm copy) keeps its whole runner;
-/// so does a copy that reports no layers.
-pub fn copy_matches_payload(copy: &LayerCounts, payload: &LayerCounts) -> bool {
+/// A running copy is replaced by a load of its network's payload when it
+/// has at least this share of the payload's neurons, in percent.
+///
+/// One-sided, because the payload goes stale: placement keeps a network's
+/// payload until a replacement, migration or alignment, while its copies
+/// grow and prune, and D7 refreshes come from owner backups that are not
+/// stored. A copy that grew past the stored payload, or pruned well below
+/// it, is still a full runner of that network, and its refresh replaces it.
+/// Counted in full, the shared brain's warm-copy refresh (every 30 min)
+/// would leave a tight node no room and send a fly beside the brain (round
+/// 3, finding 3). Only a copy built from a configuration file alone, a few
+/// neurons per layer against a checkpoint's thousands, is far smaller. At
+/// half, the largest error is a new runner twice the copy's size: half its
+/// footprint counted as already in the node's memory.
+pub const RELOAD_MIN_COPY_PERCENT: u64 = 50;
+
+/// Whether a load of a payload that configures `payload` replaces the
+/// running copy that reports `copy` (a reload), judged over the layers the
+/// copy reports (a shard reports only its own; its runner holds the whole
+/// network): the copy has at least [`RELOAD_MIN_COPY_PERCENT`] of the
+/// payload's neurons there, or more than the payload (it grew). A worker
+/// started from a configuration file alone runs a small copy, and a full
+/// checkpoint loaded onto it later (a restore or a warm copy) keeps its
+/// whole runner. So does a copy that reports no layers, or only layers the
+/// payload does not have: there is nothing to compare.
+pub fn reload_replaces_copy(copy: &LayerCounts, payload: &LayerCounts) -> bool {
     let copy_neurons = copy.values().fold(0u64, |sum, n| sum.saturating_add(*n));
     let payload_neurons = copy
         .keys()
         .filter_map(|layer| payload.get(layer))
         .fold(0u64, |sum, n| sum.saturating_add(*n));
-    let larger = copy_neurons.max(payload_neurons);
-    larger > 0 && larger - copy_neurons.min(payload_neurons) <= larger / 10
+    payload_neurons > 0
+        && copy_neurons.saturating_mul(100)
+            >= payload_neurons.saturating_mul(RELOAD_MIN_COPY_PERCENT)
 }
 
 /// The loads queued for a node and not yet reported applied (waiting,
@@ -896,31 +914,32 @@ mod tests {
         );
     }
 
-    /// Review of #155, round 4, item C: a load is a reload, replacing the
-    /// copy's runner, only when the copy is about the payload's size over
-    /// the layers it reports.
+    /// Review of #155, rounds 4 and 5, item C: a load is a reload,
+    /// replacing the copy's runner, unless the copy is small against the
+    /// payload over the layers it reports; a copy that grew past a stale
+    /// payload is still replaced.
     #[test]
-    fn a_reload_replaces_only_a_copy_of_about_the_payloads_size() {
+    fn a_reload_replaces_any_copy_but_a_small_one() {
         let counts = |pairs: &[(u32, u64)]| pairs.iter().copied().collect::<LayerCounts>();
         let payload = counts(&[(0, 1000), (1, 3000), (2, 6000)]);
         // The whole network, or a shard of it, as configured.
-        assert!(copy_matches_payload(&payload, &payload));
-        assert!(copy_matches_payload(&counts(&[(1, 3000)]), &payload));
-        // Grown or pruned by up to 10 %.
-        assert!(copy_matches_payload(
-            &counts(&[(0, 1000), (1, 3000), (2, 6900)]),
+        assert!(reload_replaces_copy(&payload, &payload));
+        assert!(reload_replaces_copy(&counts(&[(1, 3000)]), &payload));
+        // Grown 30 % past the payload, or pruned to half of it.
+        assert!(reload_replaces_copy(
+            &counts(&[(0, 1300), (1, 3900), (2, 7800)]),
             &payload
         ));
-        assert!(copy_matches_payload(&counts(&[(1, 2700)]), &payload));
-        // Started from a configuration file: a small copy.
-        assert!(!copy_matches_payload(
+        assert!(reload_replaces_copy(&counts(&[(1, 1500)]), &payload));
+        // At 40 % of the payload, or started from a configuration file.
+        assert!(!reload_replaces_copy(&counts(&[(1, 1200)]), &payload));
+        assert!(!reload_replaces_copy(
             &counts(&[(0, 10), (1, 30), (2, 60)]),
             &payload
         ));
-        assert!(!copy_matches_payload(&counts(&[(1, 2600)]), &payload));
         // A layer the payload does not have, or no layers reported.
-        assert!(!copy_matches_payload(&counts(&[(7, 3000)]), &payload));
-        assert!(!copy_matches_payload(&LayerCounts::new(), &payload));
+        assert!(!reload_replaces_copy(&counts(&[(7, 3000)]), &payload));
+        assert!(!reload_replaces_copy(&LayerCounts::new(), &payload));
     }
 
     #[test]
