@@ -1,0 +1,40 @@
+# SPDX-FileCopyrightText: masterkiga
+# SPDX-License-Identifier: MIT
+#
+# /etc/neuralmimicry/nm-gpu.toml: policy for `nm-gpu decide` and every
+# program that asks nm-gpu whether a GPU is spare (AARNN nodes, Webots and
+# dphys launchers, simulators). The file must be readable by those programs'
+# users: a file that exists but cannot be read or parsed makes nothing spare.
+# A missing file means the defaults shown here.
+
+# Extra VRAM kept free for Gail beyond what its llama-server processes hold
+# now (Gail's resident VRAM is never handed out), for example the growth of
+# a planned model rotation.
+gail_reserve_mib = 0
+
+# Headroom left free on top of every reservation.
+margin_mib = 1024
+
+# A GPU whose mean utilisation over the samples is above this is not spare.
+max_util_pct = 80
+
+# Purposes, GPU UUIDs or indices that are never spare; "*" denies everything.
+deny = []
+
+# A llama-server started with --fit (or with -ngl/--ctx-size unset, so
+# llama.cpp's default fit applies) sizes itself to the VRAM free at its next
+# start; taking VRAM would shrink Gail's model, so such a GPU is never spare.
+# Set true only when Gail's fit target already accounts for the other users.
+allow_with_fit = false
+
+# A compute process is Gail's when its name or command line contains one of
+# these (llama.cpp servers and Gail's training jobs).
+gail_process_match = ["llama-server", "gail-qlora", "gail-train"]
+
+# Utilisation samples per decision and the gap between them.
+util_samples = 3
+util_interval_ms = 200
+
+# How long Gail's last-seen VRAM stays reserved after its servers disappear
+# (a model rotation restarts them).
+gail_memory_secs = 900

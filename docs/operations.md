@@ -92,6 +92,47 @@ NM_LOG_DISK_STOP_FREE_BYTES=268435456 \
 target/debug/aarnn_rust --ui
 ```
 
+## GPU sharing: nm-gpu
+
+`nm-gpu` (crate `crates/nm-gpu`, installed by the aarnn-rust package and also
+released as its own `nm-gpu-<version>-<platform>.tar.gz`) decides whether a GPU
+is spare for a purpose without taking VRAM that Gail's llama.cpp servers hold
+or will need. AARNN, Webots, dphys and the other simulators ask it before
+using a GPU.
+
+```bash
+nm-gpu status                                  # GPUs, users, Gail, leases, spare MiB
+nm-gpu decide --purpose webots --need-mib 1024 # exit 0/3/4
+nm-gpu lease --purpose webots --need-mib 1024 --pid "$PID"
+nm-gpu unlease --purpose webots
+nm-gpu release-request                         # ask every holder to give its GPU back
+```
+
+`decide` exits 0 and prints `vendor=nvidia device=<index> uuid=<uuid>` when a
+GPU is spare, exits 3 and prints `reason=<why>` when none is, and exits 4 when
+the host has no GPU (a host without the NVIDIA driver answers at once without
+running anything). `lease` takes the same decision under a lock and records
+the lease when the GPU is spare.
+
+Detection reads `/proc/driver/nvidia/gpus/*` and runs `nvidia-smi` queries
+bounded by a timeout (`NM_GPU_SMI_TIMEOUT_MS`, default 5000); it keeps no NVML
+handle. A GPU is spare only when Gail's resident VRAM, Gail's planned extra
+(`gail_reserve_mib`), the VRAM a restarting Gail server recently held, other
+leases and a margin (`margin_mib`, default 1024) still leave the requested
+MiB free; when its mean utilisation is at most `max_util_pct` (default 80);
+and when no llama-server on it may resize itself at its next start (`--fit`,
+or `-ngl`/`--ctx-size` left to llama.cpp's default fit) unless
+`allow_with_fit = true`. The policy file is `/etc/neuralmimicry/nm-gpu.toml`
+(example in `/usr/share/doc/aarnn-rust/nm-gpu.toml.example`); it must be
+readable by the programs that ask, because an unreadable or invalid file makes
+nothing spare.
+
+Leases and release requests live in `/run/nm-gpu` (mode 1777, created by
+`/usr/lib/tmpfiles.d/nm-gpu.conf`). A lease whose pid has exited is ignored.
+Holders poll the request files; holders that leased with `--notify signal`
+also receive SIGUSR2. Gail's model rotation can run `nm-gpu release-request`
+before it loads a model.
+
 ## Step cost: dense passes and slow maintenance
 
 `Runner::step` touches every dense weight matrix in a few places: long-term
