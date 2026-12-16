@@ -747,3 +747,19 @@ lost a layer's live state, and lowered the desired AARNN depth. The fixes:
   none, when a layer the plan keeps active on it, and whose authoritative
   line it holds, has a restore point written since by another node (not the
   backup it loaded): its live state of that layer has diverged.
+- **Stall discount (non-blocking loading, PR-5).** Silence that a known
+  stall explains does not count towards that window. The orchestrator
+  journals its own stalls: every cluster-lock hold of 1 s or more (recorded
+  as the guard drops, before any waiter gets the lock), the heartbeat
+  handler's own wait for the lock, and runtime stalls, seen as a 250 ms tick
+  that runs late by 1 s or more. A worker's heartbeat now reports the loads
+  and imports it is running (`Resources.loads_running`,
+  `load_bytes_running`), so a node that went quiet while it loaded gets
+  `NM_ORCHESTRATOR_EVICT_LOAD_GRACE_SECS` more (default 60). The discount
+  is the journaled stall time inside the silence plus that grace. It is
+  capped at `NM_ORCHESTRATOR_EVICT_STALL_MAX_SECS` (default 120), so a dead
+  node is evicted at the latest after window + cap (180 s by default)
+  whatever the stalls. Each kept node gets a `[warn]` line naming the
+  excuse, repeated every 10 s while it is kept. A node evicted with a
+  discount, or at the cap, is logged as such, and so is one heard again.
+  Peer maps and backup freshness keep their 20 s limit, undiscounted.

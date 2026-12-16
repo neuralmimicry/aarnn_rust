@@ -19,6 +19,11 @@
 //!
 //! The fast path takes two clock readings and a few relaxed atomic updates in
 //! a fixed table; it never allocates or locks.
+//!
+//! A hold of [`crate::node_liveness::STALL_MIN`] or more is also journaled in
+//! the lock's [`StallJournal`] before the lock is released: no heartbeat can
+//! be taken during it, and the orchestrator does not evict a worker for
+//! silence it caused (see [`crate::node_liveness`]).
 
 use std::future::Future;
 use std::panic::Location;
@@ -27,6 +32,8 @@ use std::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use tokio::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard, TryLockError};
+
+use crate::node_liveness::StallJournal;
 
 /// `NM_CLUSTER_LOCK_WARN_MS`: hold time above which a `[warn]` names the
 /// call site.
@@ -62,13 +69,22 @@ impl LockKind {
 #[derive(Debug, Default)]
 pub struct ClusterLock<T> {
     inner: RwLock<T>,
+    stalls: StallJournal,
 }
 
 impl<T> ClusterLock<T> {
     pub fn new(value: T) -> Self {
         Self {
             inner: RwLock::new(value),
+            stalls: StallJournal::default(),
         }
+    }
+
+    /// Spans of 1 s or more during which this lock was held, and any other
+    /// stalls journaled with it (a heartbeat's long wait for it, a stalled
+    /// runtime).
+    pub fn stalls(&self) -> &StallJournal {
+        &self.stalls
     }
 
     #[track_caller]
@@ -80,6 +96,7 @@ impl<T> ClusterLock<T> {
             ClusterReadGuard {
                 guard,
                 _timer: HoldTimer::start(site, LockKind::Read, requested),
+                stalls: &self.stalls,
             }
         }
     }
@@ -93,6 +110,7 @@ impl<T> ClusterLock<T> {
             ClusterWriteGuard {
                 guard,
                 _timer: HoldTimer::start(site, LockKind::Write, requested),
+                stalls: &self.stalls,
             }
         }
     }
@@ -105,6 +123,7 @@ impl<T> ClusterLock<T> {
         Ok(ClusterReadGuard {
             guard,
             _timer: HoldTimer::start(site, LockKind::Read, requested),
+            stalls: &self.stalls,
         })
     }
 
@@ -116,6 +135,7 @@ impl<T> ClusterLock<T> {
         Ok(ClusterWriteGuard {
             guard,
             _timer: HoldTimer::start(site, LockKind::Write, requested),
+            stalls: &self.stalls,
         })
     }
 
@@ -129,6 +149,7 @@ impl<T> ClusterLock<T> {
         ClusterReadGuard {
             guard,
             _timer: HoldTimer::start(site, LockKind::Read, requested),
+            stalls: &self.stalls,
         }
     }
 }
@@ -139,12 +160,29 @@ pub struct ClusterReadGuard<'a, T> {
     // Declared after the guard: the lock is released before the hold is
     // recorded.
     _timer: HoldTimer,
+    stalls: &'a StallJournal,
 }
 
 /// Exclusive access to the cluster state; records its hold when dropped.
 pub struct ClusterWriteGuard<'a, T> {
     guard: RwLockWriteGuard<'a, T>,
     _timer: HoldTimer,
+    stalls: &'a StallJournal,
+}
+
+// `drop` runs before the fields are dropped, so while the lock is still held:
+// the hold's length is taken here (the timer records it once the lock is
+// released), and a long hold is journaled before any waiter gets the lock.
+impl<T> Drop for ClusterReadGuard<'_, T> {
+    fn drop(&mut self) {
+        self._timer.held = Some(self.stalls.note_hold(self._timer.acquired));
+    }
+}
+
+impl<T> Drop for ClusterWriteGuard<'_, T> {
+    fn drop(&mut self) {
+        self._timer.held = Some(self.stalls.note_hold(self._timer.acquired));
+    }
 }
 
 impl<T> std::ops::Deref for ClusterReadGuard<'_, T> {
@@ -174,6 +212,8 @@ struct HoldTimer {
     kind: LockKind,
     requested: Instant,
     acquired: Instant,
+    /// The hold's length, taken by the guard just before it releases.
+    held: Option<Duration>,
 }
 
 impl HoldTimer {
@@ -183,6 +223,7 @@ impl HoldTimer {
             kind,
             requested,
             acquired: Instant::now(),
+            held: None,
         }
     }
 }
@@ -192,7 +233,7 @@ impl Drop for HoldTimer {
         record(
             self.site,
             self.kind,
-            self.acquired.elapsed(),
+            self.held.unwrap_or_else(|| self.acquired.elapsed()),
             self.acquired.saturating_duration_since(self.requested),
         );
     }
@@ -633,6 +674,35 @@ mod tests {
         assert_eq!(read.count, 1);
         assert_eq!(read.slow, 0);
         assert!(histogram(LockKind::Write).iter().sum::<u64>() >= 1);
+    }
+
+    /// A heartbeat waiting behind a long hold judges the workers' silence as
+    /// soon as it gets the lock: the hold must be journaled by then.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_long_hold_is_journaled_before_a_waiter_gets_the_lock() {
+        let lock = std::sync::Arc::new(ClusterLock::new(0u32));
+        let started = Instant::now();
+        let held = lock.write().await;
+        let waiter = {
+            let lock = std::sync::Arc::clone(&lock);
+            tokio::spawn(async move {
+                let _guard = lock.write().await;
+                lock.stalls().overlap(started, Instant::now())
+            })
+        };
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+        drop(held);
+        let (covered, cause) = waiter.await.expect("waiter");
+        assert!(covered >= Duration::from_millis(1100), "{covered:?}");
+        assert_eq!(cause, Some(crate::node_liveness::StallCause::LockHold));
+        // A short hold is not journaled.
+        let quiet = ClusterLock::new(());
+        let since = Instant::now();
+        drop(quiet.try_write().expect("uncontended"));
+        assert_eq!(
+            quiet.stalls().overlap(since, Instant::now()).0,
+            Duration::ZERO
+        );
     }
 
     #[test]

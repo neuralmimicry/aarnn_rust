@@ -87,7 +87,9 @@ mod network;
 mod neuron_kernels;
 mod neuron_shard;
 mod node_auth;
+mod node_liveness;
 mod node_loads;
+mod node_sharing;
 #[cfg(feature = "openmpi")]
 mod openmpi_runtime;
 mod partial_shard_executor;
@@ -6982,6 +6984,14 @@ async fn start_distributed(args: &Cli) -> anyhow::Result<crate::distributed::Dis
         node.enable_owner_backups(config).await;
         node.spawn_owner_backup_task(shutdown_rx.clone());
     }
+
+    // Orchestrator runtime stalls, for the eviction stall discount (returns
+    // at once on a worker; crate::node_liveness).
+    let node_stalls = node.clone();
+    let shutdown_rx_stalls = shutdown_rx.clone();
+    tokio::spawn(async move {
+        node_stalls.run_stall_monitor(shutdown_rx_stalls).await;
+    });
 
     // Orchestrator capacity policy (NM_AUTOSCALE=1; returns at once when off
     // or on a worker): other node, new node and FPAA before any depth cut.

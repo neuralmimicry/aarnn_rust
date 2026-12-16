@@ -470,6 +470,14 @@ message Resources {
   // previous heartbeat.
   uint64 spike_out_bytes_total = 57;
   double spike_out_bytes_per_s = 58;
+  // Loads in progress on this node: the large loads its load budget admitted
+  // (fetch, decode and import) or the imports of any size, whichever are
+  // more, and the estimated peak bytes the admitted loads hold. After a
+  // heartbeat that reports loads running, the orchestrator excuses a short
+  // silence (NM_ORCHESTRATOR_EVICT_LOAD_GRACE_SECS). Absent from older
+  // workers: no load grace.
+  uint32 loads_running = 59;
+  uint64 load_bytes_running = 60;
 }
 message HeartbeatRequest {
   string node_id = 1;
