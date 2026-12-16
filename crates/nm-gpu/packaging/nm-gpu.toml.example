@@ -18,7 +18,8 @@ gail_reserve_mib = 0
 # rotation, while the GPU-failover watchdog has Gail on the CPU, and while a
 # server is still loading. max(floor - Gail resident, 0) is reserved. Set it
 # to the VRAM Gail's largest model needs on hosts that run Gail, and to 0
-# explicitly on hosts without Gail.
+# explicitly on hosts without Gail. 0 on a GPU where Gail runs (or ran in the
+# last gail_memory_secs) makes it not spare.
 # gail_floor_mib = 9000
 #
 # Or per GPU, keyed by UUID or index. The table replaces gail_floor_mib, must

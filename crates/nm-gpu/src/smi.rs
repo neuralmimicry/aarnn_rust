@@ -6,6 +6,8 @@
 //! `/proc/driver/nvidia` files. Pure functions over text, so they are tested
 //! against output captured on the estate's hosts.
 
+use std::collections::{BTreeMap, BTreeSet};
+
 /// `--query-gpu` fields, in the order [`parse_gpu_rows`] expects. The name is
 /// last so a comma inside it cannot shift the numeric columns.
 pub const GPU_QUERY: &str = "--query-gpu=index,uuid,pci.bus_id,memory.total,memory.used,memory.free,utilization.gpu,driver_version,name";
@@ -213,54 +215,126 @@ pub struct SmiXmlProcess {
     pub used_mib: Option<u64>,
 }
 
-fn xml_unescape(text: &str) -> String {
-    text.replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&quot;", "\"")
-        .replace("&apos;", "'")
-        .replace("&amp;", "&")
+/// The text of a leaf element. An element inside it (markup smuggled in
+/// through a process name) is an error, not text.
+fn xml_leaf(node: roxmltree::Node<'_, '_>) -> Result<String, String> {
+    if let Some(child) = node.children().find(|c| c.is_element()) {
+        return Err(format!(
+            "<{}> contains an element <{}>",
+            node.tag_name().name(),
+            child.tag_name().name()
+        ));
+    }
+    Ok(node
+        .children()
+        .filter(|c| c.is_text())
+        .filter_map(|c| c.text())
+        .collect::<String>()
+        .trim()
+        .to_string())
 }
 
-/// The text of the first `<tag>...</tag>` in `block`.
-fn xml_tag<'a>(block: &'a str, tag: &str) -> Option<&'a str> {
-    let open = format!("<{tag}>");
-    let close = format!("</{tag}>");
-    let start = block.find(&open)? + open.len();
-    let end = block[start..].find(&close)? + start;
-    Some(block[start..end].trim())
+/// The element children of `node`, each name at most once: a repeated
+/// field (a second `<used_memory>` smuggled in through a process name) is
+/// an error.
+fn xml_fields<'a, 'input>(
+    node: roxmltree::Node<'a, 'input>,
+) -> Result<BTreeMap<&'a str, roxmltree::Node<'a, 'input>>, String> {
+    let mut fields = BTreeMap::new();
+    for child in node.children().filter(|c| c.is_element()) {
+        let name = child.tag_name().name();
+        if fields.insert(name, child).is_some() {
+            return Err(format!("<{}> repeats <{name}>", node.tag_name().name()));
+        }
+    }
+    Ok(fields)
 }
 
-/// Every process of every GPU in an `nvidia-smi -q -x` report. Processes
-/// whose pid cannot be read are kept with pid 0 (they cannot be matched).
-pub fn parse_xml_processes(text: &str) -> Vec<SmiXmlProcess> {
+/// Every process of every GPU in an `nvidia-smi -q -x` report, parsed as
+/// strict XML. Output that is not well-formed (an unescaped `<` or `&` in a
+/// process name, a truncated report), a field repeated within a GPU or a
+/// process, an element inside a field, or a GPU or process listed twice is
+/// an error, so the caller keeps the GPU blocked. Processes whose pid
+/// cannot be read are kept with pid 0 (they cannot be matched).
+pub fn parse_xml_processes(text: &str) -> Result<Vec<SmiXmlProcess>, String> {
+    let options = roxmltree::ParsingOptions {
+        // The report starts with `<!DOCTYPE nvidia_smi_log SYSTEM ...>`;
+        // external entities are never resolved.
+        allow_dtd: true,
+        nodes_limit: 1_000_000,
+        ..roxmltree::ParsingOptions::default()
+    };
+    let doc = roxmltree::Document::parse_with_options(text, options)
+        .map_err(|error| format!("nvidia-smi -q -x is not well-formed XML: {error}"))?;
+    let root = doc.root_element();
+    if root.tag_name().name() != "nvidia_smi_log" {
+        return Err(format!(
+            "nvidia-smi -q -x: unexpected root <{}>",
+            root.tag_name().name()
+        ));
+    }
+    let malformed = |error: String| format!("nvidia-smi -q -x: {error}");
     let mut processes = Vec::new();
-    for gpu_block in text.split("<gpu id=\"").skip(1) {
-        let bus = gpu_block.split('"').next().unwrap_or("").to_string();
-        let gpu = xml_tag(gpu_block, "uuid")
-            .map(xml_unescape)
-            .filter(|uuid| !uuid.is_empty())
-            .unwrap_or(bus);
-        let Some(list) = xml_tag(gpu_block, "processes") else {
+    let mut gpus_seen = BTreeSet::new();
+    for gpu_node in root
+        .children()
+        .filter(|n| n.is_element() && n.tag_name().name() == "gpu")
+    {
+        let fields = xml_fields(gpu_node).map_err(malformed)?;
+        let bus = gpu_node.attribute("id").unwrap_or("").to_string();
+        let uuid = match fields.get("uuid") {
+            Some(node) => xml_leaf(*node).map_err(malformed)?,
+            None => String::new(),
+        };
+        let gpu = if uuid.is_empty() { bus } else { uuid };
+        if !gpus_seen.insert(gpu.clone()) {
+            return Err(malformed(format!("GPU {gpu} is listed twice")));
+        }
+        let Some(list) = fields.get("processes") else {
             continue;
         };
-        for info in list.split("<process_info>").skip(1) {
-            let info = info.split("</process_info>").next().unwrap_or("");
-            let used_mib = xml_tag(info, "used_memory")
-                .and_then(|v| v.trim_end_matches("MiB").trim().parse::<u64>().ok());
+        let mut pids_seen = BTreeSet::new();
+        for info in list.children().filter(|n| n.is_element()) {
+            if info.tag_name().name() != "process_info" {
+                return Err(malformed(format!(
+                    "unexpected <{}> in <processes>",
+                    info.tag_name().name()
+                )));
+            }
+            let fields = xml_fields(info).map_err(malformed)?;
+            let field = |tag: &str| -> Result<String, String> {
+                fields
+                    .get(tag)
+                    .map_or(Ok(String::new()), |node| xml_leaf(*node))
+                    .map_err(malformed)
+            };
+            let pid = field("pid")?.parse::<u32>().unwrap_or(0);
+            // MIG instances may list one pid more than once; "N/A" (no MIG)
+            // is the same as no instance.
+            let instance_id =
+                |tag: &str| field(tag).map(|id| if id == "N/A" { String::new() } else { id });
+            let instance = (
+                instance_id("gpu_instance_id")?,
+                instance_id("compute_instance_id")?,
+            );
+            if pid != 0 && !pids_seen.insert((pid, instance)) {
+                return Err(malformed(format!("pid {pid} is listed twice on GPU {gpu}")));
+            }
+            let used_mib = field("used_memory")?
+                .trim_end_matches("MiB")
+                .trim()
+                .parse::<u64>()
+                .ok();
             processes.push(SmiXmlProcess {
                 gpu: gpu.clone(),
-                pid: xml_tag(info, "pid")
-                    .and_then(|v| v.parse().ok())
-                    .unwrap_or(0),
-                kind: xml_tag(info, "type").unwrap_or("").to_string(),
-                process_name: xml_tag(info, "process_name")
-                    .map(xml_unescape)
-                    .unwrap_or_default(),
+                pid,
+                kind: field("type")?,
+                process_name: field("process_name")?,
                 used_mib,
             });
         }
     }
-    processes
+    Ok(processes)
 }
 
 #[cfg(test)]
@@ -411,7 +485,7 @@ mod tests {
 
     #[test]
     fn xml_processes_include_graphics_users() {
-        let processes = parse_xml_processes(XML);
+        let processes = parse_xml_processes(XML).unwrap();
         assert_eq!(processes.len(), 4);
         assert_eq!(processes[0].gpu, "GPU-e9d13e35-d0a9-4972-9ced-16bc6ae33f4e");
         assert_eq!((processes[0].pid, processes[0].kind.as_str()), (2215, "G"));
@@ -422,6 +496,52 @@ mod tests {
         assert_eq!(processes[1].used_mib, Some(1500));
         assert_eq!(processes[2].kind, "C");
         assert_eq!(processes[3].used_mib, None);
-        assert!(parse_xml_processes("garbage").is_empty());
+        assert!(parse_xml_processes("garbage").is_err());
+    }
+
+    /// The report with Webots' entry renamed to `name`, unescaped, as an
+    /// nvidia-smi that does not escape process names would print it.
+    fn with_raw_name(name: &str) -> String {
+        XML.replace("/usr/local/webots/bin/webots-bin &amp; co", name)
+    }
+
+    // Round 3, item 1: a process name must not be able to add or change
+    // entries.
+    #[test]
+    fn process_names_cannot_inject_xml() {
+        // A second <used_memory> (and <process_name>) smuggled into one entry.
+        let repeated =
+            with_raw_name("x</process_name><used_memory>9000 MiB</used_memory><process_name>y");
+        let error = parse_xml_processes(&repeated).unwrap_err();
+        assert!(error.contains("repeats <"), "{error}");
+        // A bare '<' or '&' is not well-formed.
+        for name in ["a<b", "webots & co", "x</process_name>"] {
+            let error = parse_xml_processes(&with_raw_name(name)).unwrap_err();
+            assert!(error.contains("not well-formed"), "{name}: {error}");
+        }
+        // Markup inside a field is not text.
+        let error = parse_xml_processes(&with_raw_name("a<b/>c")).unwrap_err();
+        assert!(error.contains("contains an element"), "{error}");
+        // A second entry for the same pid, or a second block for a GPU.
+        let twice = with_raw_name(
+            "a</process_name><used_memory>1 MiB</used_memory></process_info><process_info><pid>5555</pid><type>G</type><process_name>b",
+        );
+        let error = parse_xml_processes(&twice).unwrap_err();
+        assert!(error.contains("pid 5555 is listed twice"), "{error}");
+        let gpu_twice = with_raw_name(
+            "a</process_name><used_memory>1 MiB</used_memory></process_info></processes></gpu><gpu id=\"00000000:81:00.0\"><uuid>GPU-e9d13e35-d0a9-4972-9ced-16bc6ae33f4e</uuid><processes><process_info><pid>7</pid><type>G</type><process_name>b",
+        );
+        let error = parse_xml_processes(&gpu_twice).unwrap_err();
+        assert!(error.contains("listed twice"), "{error}");
+        // Truncated output.
+        assert!(parse_xml_processes(&XML[..XML.len() / 2]).is_err());
+        // A name that closes its entry and opens whole new ones is
+        // well-formed: the parser cannot see it, `detect` rejects the report
+        // because the forging process's command line holds '<' (tested
+        // there and in the CLI tests).
+        let forged = with_raw_name(
+            "a</process_name><used_memory>1 MiB</used_memory></process_info><process_info><pid>7</pid><type>G</type><process_name>fake</process_name><used_memory>9000 MiB</used_memory></process_info><process_info><pid>8</pid><type>G</type><process_name>b",
+        );
+        assert_eq!(parse_xml_processes(&forged).unwrap().len(), 6);
     }
 }

@@ -400,6 +400,15 @@ pub fn assess(inputs: &PolicyInputs<'_>, gpu: &Gpu, request: &Request<'_>) -> Gp
     // failover to the CPU, a server still loading). Unset fails closed: /run
     // is empty after every reboot, so nothing else protects Gail then.
     let floor = match config.gail_floor_for(gpu.index, &gpu.uuid) {
+        // An explicit 0 is for GPUs Gail never uses. Where Gail runs it is
+        // more likely a template default (`| default(0)`) than a decision,
+        // and it would bring back the unprotected reboot window.
+        Ok(0) if !gail_pids.is_empty() || remembered > 0 => {
+            blockers.push(
+                "gail_floor_mib is 0 but Gail runs on this GPU; set its model size".to_string(),
+            );
+            0
+        }
         Ok(floor) => capped(floor),
         Err(reason) => {
             blockers.push(reason);
@@ -701,13 +710,16 @@ mod tests {
         state_error: Option<String>,
     }
 
+    const SM00_GAIL_MIB: u64 = 5452 + 3354;
+
     impl Case {
         fn new(inventory: Inventory) -> Self {
             Self {
                 inventory,
-                // A configured host; the unset floor has its own test.
+                // A configured host: sm00's floor is its Gail servers' size
+                // (5452 + 3354 MiB). The unset floor has its own test.
                 config: Config {
-                    gail_floor_mib: Some(0),
+                    gail_floor_mib: Some(SM00_GAIL_MIB),
                     ..Config::default()
                 },
                 status: ConfigStatus::Defaults {
@@ -1060,10 +1072,17 @@ mod tests {
         // Nothing runs on it: only the driver's own VRAM is in use.
         second.memory_used_mib = Some(200);
         inventory.gpus.push(second);
-        let decision = Case::new(inventory.clone()).decide("aarnn", 512, None);
+        // Gail runs on GPU 0 only.
+        let case = |inventory: Inventory| {
+            let mut case = Case::new(inventory);
+            case.config.gail_floor_mib_by_gpu =
+                BTreeMap::from([(UUID.to_string(), SM00_GAIL_MIB), ("1".to_string(), 0)]);
+            case
+        };
+        let decision = case(inventory.clone()).decide("aarnn", 512, None);
         assert_eq!(decision.chosen.as_ref().map(|c| c.device), Some(1));
         inventory.gpus[1].memory_free_mib = Some(2742);
-        let decision = Case::new(inventory).decide("aarnn", 512, None);
+        let decision = case(inventory).decide("aarnn", 512, None);
         assert_eq!(decision.chosen.as_ref().map(|c| c.device), Some(0));
     }
 
@@ -1169,6 +1188,8 @@ mod tests {
             _ => None,
         };
         case.config.gail_reserve_mib = 2000;
+        // This GPU's Gail server is 5000 MiB.
+        case.config.gail_floor_mib = Some(5000);
         case.leases = vec![webots_lease(4242, "aarnn", 3000)];
         let plain = case.decide("dphys", 3000, None);
         assert_eq!(plain.gpus[0].spare_mib, 1264, "{}", plain.reason);
@@ -1363,6 +1384,46 @@ mod tests {
             rotation.decide("aarnn", 64, None).outcome,
             Outcome::NotSpare
         );
+    }
+
+    // Round 3, item 2: `{{ floor | default(0) }}` in a template would
+    // satisfy the required floor on a GPU where Gail runs.
+    #[test]
+    fn a_zero_floor_where_gail_runs_blocks() {
+        const REASON: &str = "gail_floor_mib is 0 but Gail runs on this GPU; set its model size";
+        // Gail resident.
+        let mut case = Case::new(sm00(10));
+        case.config.gail_floor_mib = Some(0);
+        let decision = case.decide("aarnn", 64, None);
+        assert_eq!(decision.outcome, Outcome::NotSpare);
+        assert!(decision.reason.contains(REASON), "{}", decision.reason);
+        // The same through the per-GPU table.
+        case.config.gail_floor_mib = None;
+        case.config.gail_floor_mib_by_gpu = BTreeMap::from([(UUID.to_string(), 0)]);
+        let decision = case.decide("aarnn", 64, None);
+        assert!(decision.reason.contains(REASON), "{}", decision.reason);
+        // Gail not running now but remembered on this GPU (a rotation).
+        let mut case = Case::new(rotating_gpu(None));
+        case.config.gail_floor_mib = Some(0);
+        case.seen.insert(
+            UUID.into(),
+            GailSeen {
+                mib: 6000,
+                time_unix: 0,
+            },
+        );
+        let decision = case.decide("aarnn", 64, None);
+        assert_eq!(decision.outcome, Outcome::NotSpare);
+        assert!(decision.reason.contains(REASON), "{}", decision.reason);
+        // A GPU Gail has not used: 0 is the right floor.
+        case.seen.clear();
+        assert_eq!(case.decide("aarnn", 64, None).outcome, Outcome::Spare);
+        // A real floor where Gail runs.
+        let mut case = Case::new(sm00(10));
+        case.config.gail_floor_mib = Some(SM00_GAIL_MIB);
+        let decision = case.decide("aarnn", 64, None);
+        assert!(!decision.reason.contains(REASON), "{}", decision.reason);
+        assert_eq!(decision.outcome, Outcome::Spare, "{}", decision.reason);
     }
 
     // Round 2, item 2: a mistyped UUID fell back to the global floor.

@@ -287,9 +287,13 @@ fn read_graphics_if_needed(host: &Host, options: &DetectOptions, inventory: &mut
     if !unexplained {
         return;
     }
-    match host.run_smi(&XML_QUERY) {
-        Ok(text) => {
-            inventory.graphics_apps = smi::parse_xml_processes(&text)
+    let processes = match host.run_smi(&XML_QUERY) {
+        Ok(text) => smi::parse_xml_processes(&text),
+        Err(error) => Err(error.to_string()),
+    };
+    match processes.and_then(|processes| trusted_xml(host, processes)) {
+        Ok(processes) => {
+            inventory.graphics_apps = processes
                 .into_iter()
                 // A "C+G" process is in the compute list already.
                 .filter(|p| p.kind.trim() == "G")
@@ -301,8 +305,41 @@ fn read_graphics_if_needed(host: &Host, options: &DetectOptions, inventory: &mut
                 })
                 .collect();
         }
-        Err(error) => inventory.graphics_error = Some(error.to_string()),
+        Err(error) => inventory.graphics_error = Some(error),
     }
+}
+
+/// The XML report as given, unless a listed process could have forged it.
+/// If nvidia-smi does not escape a process name, a name holding
+/// `</process_name>...</process_info><process_info>...` can add whole,
+/// well-formed entries that a strict parser accepts. Such a name needs a
+/// `<`, and the first forging process's own pid is genuine (it comes before
+/// its name), so a listed process whose command line or name holds `<` or
+/// `>`, or whose command line cannot be read (it may have just exited),
+/// makes the whole report untrusted.
+fn trusted_xml(
+    host: &Host,
+    processes: Vec<smi::SmiXmlProcess>,
+) -> Result<Vec<smi::SmiXmlProcess>, String> {
+    let markup = |text: &str| text.contains(['<', '>']);
+    for process in &processes {
+        let pid = process.pid;
+        let Some(cmdline) = host.cmdline(pid) else {
+            return Err(format!(
+                "nvidia-smi -q -x lists pid {pid} ({}), whose command line cannot be read; the report is not trusted",
+                process.process_name
+            ));
+        };
+        if markup(&process.process_name)
+            || cmdline.iter().any(|arg| markup(arg))
+            || host.comm(pid).is_some_and(|comm| markup(&comm))
+        {
+            return Err(format!(
+                "pid {pid} has '<' or '>' in its name or command line, so the nvidia-smi -q -x report could be forged"
+            ));
+        }
+    }
+    Ok(processes)
 }
 
 fn sample_utilization(host: &Host, options: &DetectOptions, inventory: &mut Inventory) {

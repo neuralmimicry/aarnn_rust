@@ -11,7 +11,8 @@
 //! # REQUIRED on every host with a GPU: VRAM that is Gail's whether or not its
 //! # servers run now (after a reboot, during a rotation, while it fails over
 //! # to the CPU): max(floor - Gail resident, 0) is reserved. Unset means no
-//! # GPU is spare; hosts without Gail set 0 explicitly. Per GPU (UUID or
+//! # GPU is spare; hosts without Gail set 0 explicitly (0 on a GPU where
+//! # Gail runs or ran recently is not spare). Per GPU (UUID or
 //! # index) in a [gail_floor_mib_by_gpu] table instead, which must name
 //! # every GPU and only detected ones.
 //! gail_floor_mib = 9000
@@ -44,6 +45,7 @@ pub struct Config {
     /// VRAM that stays Gail's on every GPU whether or not its servers run:
     /// `max(floor - Gail resident, 0)` is reserved. `None` (unset, also when
     /// the file is missing) makes no GPU spare: hosts without Gail set 0.
+    /// 0 on a GPU where Gail is resident or remembered is not spare either.
     pub gail_floor_mib: Option<u64>,
     /// Per-GPU floors (key: UUID or index). When non-empty it replaces
     /// `gail_floor_mib` and must name every detected GPU and only those.

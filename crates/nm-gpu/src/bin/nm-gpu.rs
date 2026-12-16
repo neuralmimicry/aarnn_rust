@@ -231,6 +231,9 @@ fn print_status(report: &StatusReport) {
         report.gpus.len(),
         report.driver_version.as_deref().unwrap_or("-")
     );
+    if !report.overrides.is_empty() {
+        println!("overrides: {}", shown(&report.overrides.join(" ")));
+    }
     if report.gpus.is_empty() {
         println!("no GPU detected");
         return;
