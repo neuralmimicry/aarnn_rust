@@ -92,6 +92,133 @@ NM_LOG_DISK_STOP_FREE_BYTES=268435456 \
 target/debug/aarnn_rust --ui
 ```
 
+## GPU sharing: nm-gpu
+
+`nm-gpu` (crate `crates/nm-gpu`, installed by the aarnn-rust package and also
+released as its own `nm-gpu-<version>-<platform>.tar.gz`) decides whether a GPU
+is spare for a purpose without taking VRAM that Gail's llama.cpp servers hold
+or will need. AARNN, Webots, dphys and the other simulators ask it before
+using a GPU.
+
+```bash
+nm-gpu status                                  # GPUs, users, Gail, leases, spare MiB
+nm-gpu lease --purpose webots --need-mib 1024 --pid "$PID"   # exit 0/3/4
+nm-gpu unlease --purpose webots --pid "$PID"
+nm-gpu release-request                         # ask every holder to give its GPU back
+nm-gpu decide --purpose webots --need-mib 1024 # advisory: would it be spare now?
+```
+
+Launchers use `lease`: it decides and records the reservation under the
+arbiter lock, exits 0 and prints `vendor=nvidia device=<index> uuid=<uuid>`
+when a GPU is spare, exits 3 and prints `reason=<why>` when none is, and exits
+4 when the host has no GPU (a host without the NVIDIA driver answers at once
+without running anything). The pid must be running and the caller's (any pid
+for root). `decide` takes no lock and records nothing, so two launchers that
+both `decide` would be handed the same VRAM; use it for status checks and for
+a holder re-checking its own GPU (`--holder-pid`). `unlease` without `--pid`
+drops every lease the caller holds for that purpose.
+
+Detection reads `/proc/driver/nvidia/gpus/*` and runs `nvidia-smi` queries
+bounded by a timeout (`NM_GPU_SMI_TIMEOUT_MS`, default 5000); it keeps no NVML
+handle. A GPU is spare only when Gail's resident VRAM, Gail's reservation,
+other leases and a margin (`margin_mib`, default 1024) still leave the
+requested MiB free. Gail's reservation is `gail_reserve_mib` plus whichever is
+larger, its floor or the peak it held in the last `gail_memory_secs` (900),
+minus what it holds now. Only that 900 s peak is remembered, in `/run`, so it
+is gone after a reboot or a long rotation; the floor is what protects Gail
+when a simulator starts before llama-server (after a reboot, during a
+rotation, while the failover watchdog has Gail on the CPU, while a server
+loads). **The floor is required.** A detected GPU is not spare until
+`gail_floor_mib` is set, including when the policy file is missing (reason
+`gail_floor_mib not configured; set 0 explicitly on hosts without Gail`). Set
+it to the VRAM Gail's largest model needs on every GPU host that runs Gail
+(sm00, sm01, n1sdp) and to an explicit `0` on GPU hosts without Gail; the
+swarmhpc role writes it. A floor of `0` on a GPU where Gail runs or ran in
+the last `gail_memory_secs` makes it not spare (`gail_floor_mib is 0 but
+Gail runs on this GPU; set its model size`), so a template default such as
+`{{ floor | default(0) }}` cannot satisfy the requirement unnoticed. A host may instead give a floor per GPU in
+`gail_floor_mib_by_gpu`, keyed by UUID or index: once that table has an entry
+the global floor is not used, every detected GPU needs its own entry, and a
+key that matches no detected GPU (a mistyped UUID) makes nothing spare.
+Leases count per pid: a pid's leases reserve what it has not allocated yet,
+and a holder re-checking its GPU is credited only VRAM it leased for that
+purpose, never VRAM it took without a lease. MiB figures read from the shared
+directory are capped at the GPU's size.
+
+A GPU is also not spare when its mean utilisation is above `max_util_pct`
+(default 80); when a llama-server (any `llama-server*` program, PR builds
+included) may resize itself at its next start (`--fit`, or `-ngl`/`--ctx-size`
+left to llama.cpp's default fit, including `-ngl -1`, `-ngl auto` and `-c 0`)
+or ollama runs on it (it sizes its layers to the VRAM free when it reloads a
+model), unless `allow_with_fit = true`; when more than `max_unaccounted_mib`
+(1024) of used VRAM belongs to no process nvidia-smi lists (an owner in
+another namespace may be Gail's); and for `release_hold_secs` (600) after a
+release request for it, unless Gail holds its full reservation again first,
+so VRAM freed for a rotation is not handed to the next lease. llama.cpp's
+`LLAMA_ARG_FIT`, `LLAMA_ARG_N_GPU_LAYERS` and `LLAMA_ARG_CTX_SIZE` count too
+when the server's environment is readable (the same user, or root); otherwise
+only its command line is known. `--query-compute-apps` leaves out graphics
+processes (Xorg, a Webots or other OpenGL window), so when compute processes
+leave more than `max_unaccounted_mib` unexplained nm-gpu also reads
+`nvidia-smi -q -x` and counts the graphics processes it lists; one whose
+memory the driver reports as N/A stays unexplained, so that GPU fails safe.
+The report is parsed as strict XML: output that is not well-formed (a
+process name with an unescaped `<` or `&`, a truncated report), a field
+repeated within a process or GPU, an element inside a field, or a process
+or GPU listed twice leaves the graphics processes unknown, and the GPU stays
+blocked. Because a name that closes its own entry can still add well-formed
+fake ones, the whole report is also rejected when a listed process has `<`
+or `>` in its name or command line, or its command line cannot be read.
+A compute process nm-gpu cannot identify (no
+pid or no process name from nvidia-smi, and no readable proc entry) counts as
+a resizing server. llama-server and ollama processes are always Gail's; so is
+any process whose name or command line contains an entry of
+`gail_process_match`. A holder's own VRAM counts as available to it only for
+the caller's own processes (any for root) and never for Gail's. Inside a
+container nothing is spare: nvidia-smi reports host pids, which cannot be
+matched with the container's, so decide on the host and pass the GPU in
+(`NM_GPU_CONTAINER=0` declares a `--pid=host` container). podman, docker,
+systemd-nspawn, LXC and Kubernetes (k3s/containerd) containers are
+recognised, as is any overlay root filesystem. A container on another root
+filesystem with a private cgroup namespace (`0::/`), its own `/proc` and no
+marker is not: there the unaccounted-VRAM check protects Gail only while
+Gail's servers are resident, so run simulators that ask nm-gpu on the host or
+in a recognised container. The policy file is `/etc/neuralmimicry/nm-gpu.toml`
+(example in `/usr/share/doc/aarnn-rust/nm-gpu.toml.example`); it must be
+readable by the programs that ask, because an unreadable or invalid file makes
+nothing spare. `NM_GPU_CONFIG`, `NM_GPU_RUN_DIR`, `NM_GPU_PROC_ROOT`,
+`NM_GPU_NVIDIA_SMI` and `NM_GPU_CONTAINER` replace a policy input (test
+fixtures, and the container declaration above); whenever one is set, nm-gpu
+names it once on stderr and in `nm-gpu status`, so a value a service
+inherited cannot change the policy unnoticed.
+
+Leases and release requests live in `/run/nm-gpu` (mode 1777, created with a
+root-owned 0644 `arbiter.lock` by `/usr/lib/tmpfiles.d/nm-gpu.conf`; the
+tarball ships `nm-gpu.tmpfiles.conf` without installing it: copy it to
+`/etc/tmpfiles.d/nm-gpu.conf` and run `systemd-tmpfiles --create`). A
+directory that is missing and cannot be created, cannot be read, or where
+Gail's VRAM cannot be recorded makes nothing spare. A lease records its pid's
+start time and counts only while that process runs, so a reused pid does not
+inherit it. The directory is writable by everyone, so a file counts only when
+it is a regular file owned by the uid in its name (opened without following
+links, at most 1 MiB), and an ordinary user's lease only while its pid is
+that user's (root's may name any pid). A lease written by an older nm-gpu has
+no start time: it still reserves while its pid runs, but its pid is never
+signalled. When another user has planted a file under the caller's name,
+which the caller cannot remove from the sticky directory, the caller writes
+an alternate `<prefix>-<uid>.<random><suffix>` instead, trusted on the same
+terms. Services run with `ProtectSystem=strict` need
+`ReadWritePaths=/run/nm-gpu`, or their leases and Gail records fail and
+nothing is spare. Holders poll the request files (each
+user's requests of the last 10 minutes are kept, so a second request does not
+hide the first); holders that leased with `--notify signal` also receive
+SIGUSR2, only on a pid the lease's owner may claim and never on a process
+that is or may be Gail's. Timestamps more than a minute in the future are
+ignored. A caller waits at most 10 s for the arbiter lock, then fails instead
+of hanging; `release-request` takes no lock, so Gail's model rotation can run
+`nm-gpu release-request` before it loads a model without waiting behind a
+lease.
+
 ## Step cost: dense passes and slow maintenance
 
 `Runner::step` touches every dense weight matrix in a few places: long-term

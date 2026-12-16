@@ -363,6 +363,13 @@ jobs:
         # run to run. Runs on both architectures (the board host is a Pi).
         run: cargo test --locked -p aarnn-fpaa-orchestrator
 
+      - name: Run nm-gpu crate tests
+        # crates/nm-gpu (GPU detector and arbiter) is a workspace crate
+        # outside the default members. Its tests replay nvidia-smi output and
+        # proc trees captured on the GPU hosts, so they need no GPU. Runs on
+        # both architectures (n1sdp is aarch64).
+        run: cargo test --locked -p nm-gpu
+
       - name: Run AMES web service tests
         # crates/aarnn-ames-web is a workspace crate outside the default
         # members. Its tests drive the HTTP API against the contract (auth on
@@ -785,7 +792,11 @@ jobs:
           test -x /usr/bin/web_ui
           test -x /usr/bin/aarnn-knowledge-serve
           test -f /usr/share/aarnn-rust/config.json
+          test -x /usr/bin/nm-gpu
+          test -f /usr/lib/tmpfiles.d/nm-gpu.conf
           aarnn_rust --help >/dev/null
+          nm-gpu --help >/dev/null
+          nm-gpu status >/dev/null
           web_ui --help >/dev/null
           aarnn-knowledge-serve --help >/dev/null
           dpkg-query -W -f='${Version}\n' aarnn-rust
