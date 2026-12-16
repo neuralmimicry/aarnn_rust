@@ -157,6 +157,35 @@ pub enum Preference {
     },
 }
 
+impl Preference {
+    /// What the verdict decided, the same from pass to pass while the
+    /// decision is (node order and scores left out), so the caller logs a
+    /// verdict only when it changes; `None` for [`Preference::Unchanged`].
+    pub fn signature(&self) -> Option<String> {
+        let sorted = |nodes: &mut dyn Iterator<Item = &str>| {
+            let mut nodes = nodes.collect::<Vec<_>>();
+            nodes.sort_unstable();
+            nodes.join(",")
+        };
+        match self {
+            Preference::Unchanged => None,
+            Preference::Avoided {
+                candidates,
+                avoided,
+            } => Some(format!(
+                "off [{}] onto [{}]",
+                sorted(&mut avoided.iter().map(String::as_str)),
+                sorted(&mut candidates.iter().map(|(node_id, _)| node_id.as_str()))
+            )),
+            Preference::Shared { protected, others } => Some(format!(
+                "share [{}], no room on [{}]",
+                sorted(&mut protected.iter().map(String::as_str)),
+                sorted(&mut others.iter().map(String::as_str))
+            )),
+        }
+    }
+}
+
 /// N5 for one placement: `candidates` are the nodes placement would choose
 /// from, `avoid` the nodes hosting a protected primary that this network
 /// may be moved off (the caller leaves out nodes that run it or are
@@ -295,6 +324,41 @@ mod tests {
             }),
             Preference::Unchanged
         );
+    }
+
+    #[test]
+    fn a_verdict_signature_changes_only_with_the_decision() {
+        let avoid = nodes(&["node-a"]);
+        let ordered =
+            prefer_off_protected(&candidates(&["node-a", "node-b", "node-c"]), &avoid, |_| {
+                true
+            });
+        let mut reversed = candidates(&["node-c", "node-b", "node-a"]);
+        reversed[0].1 = 9.0;
+        let reversed = prefer_off_protected(&reversed, &avoid, |_| true);
+        assert_eq!(
+            ordered.signature(),
+            reversed.signature(),
+            "node order and scores do not change it"
+        );
+        assert_eq!(
+            ordered.signature().as_deref(),
+            Some("off [node-a] onto [node-b,node-c]")
+        );
+        let cramped = prefer_off_protected(
+            &candidates(&["node-a", "node-b", "node-c"]),
+            &avoid,
+            |node| node != "node-c",
+        );
+        assert_ne!(ordered.signature(), cramped.signature(), "room changed");
+        let shared = prefer_off_protected(&candidates(&["node-a", "node-b"]), &avoid, |node| {
+            node == "node-a"
+        });
+        assert_eq!(
+            shared.signature().as_deref(),
+            Some("share [node-a], no room on [node-b]")
+        );
+        assert_eq!(Preference::Unchanged.signature(), None);
     }
 
     #[test]
