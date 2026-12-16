@@ -2004,6 +2004,13 @@ struct GrowthAction {
 thread_local! {
     static GPU_RELEASE_HISTORY_SNAPSHOTS: std::cell::Cell<u64> =
         const { std::cell::Cell::new(0) };
+    // Test-only stand-in for a device that certifies `release_decision`: the
+    // mask is built on the CPU with the kernel's reference
+    // (`should_release_ref`, which the gate holds the kernel to bit for bit),
+    // and the base each mask was built with is recorded.
+    static FAKE_RELEASE_DEVICE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static FAKE_RELEASE_BASES: std::cell::RefCell<Vec<f32>> =
+        const { std::cell::RefCell::new(Vec::new()) };
 }
 
 /// Smallest distance from the midline (|x|) of a cell in the dorsoventral
@@ -4163,6 +4170,14 @@ impl Runner {
         }
     }
 
+    /// The bouton release probability in force: the configured default
+    /// times the presynaptic neuromodulation factor (depth >= 2; exactly 1
+    /// otherwise). The device mask is built from this same `f32`.
+    #[inline]
+    fn release_base(&self) -> f32 {
+        self.net.p_release_default * self.neuromod_release_factor as f32
+    }
+
     #[inline]
     fn should_release(&self, syn_idx: usize) -> bool {
         #[cfg(feature = "opencl")]
@@ -4171,9 +4186,8 @@ impl Runner {
                 return *decision != 0;
             }
         }
-        // Presynaptic neuromodulation of the bouton (depth >= 2; exactly 1 otherwise).
         should_release_ref(
-            self.net.p_release_default * self.neuromod_release_factor as f32,
+            self.release_base(),
             self.net.aarnn_release_prob_heterogeneity,
             syn_idx,
             self.t as u64,
@@ -4228,9 +4242,43 @@ impl Runner {
         (acc, events)
     }
 
+    /// The device that builds this step's release mask: one that certified
+    /// `release_decision`, for the AARNN model with morphology support.
+    #[cfg(feature = "opencl")]
+    fn release_mask_device(&self) -> Option<Arc<crate::cl_compute::OpenCLManager>> {
+        if !cfg!(all(feature = "morpho", feature = "growth3d"))
+            || !matches!(self.neuron_model, NeuronModel::Aarnn)
+        {
+            return None;
+        }
+        self.cl_any
+            .clone()
+            .filter(|cl| cl.certifies(&[crate::cl_compute::GpuKernel::ReleaseDecision]))
+    }
+
+    /// Whether this step will build a release mask (decided before the mask
+    /// exists, for the pre-step history snapshot the replay needs).
+    #[cfg(feature = "opencl")]
+    fn release_mask_planned(&self) -> bool {
+        #[cfg(all(test, feature = "morpho", feature = "growth3d"))]
+        if FAKE_RELEASE_DEVICE.with(std::cell::Cell::get)
+            && matches!(self.neuron_model, NeuronModel::Aarnn)
+        {
+            return true;
+        }
+        self.release_mask_device().is_some()
+    }
+
     /// Precompute the release mask for the current logical step.  GPU output
     /// is only consumed as an admission mask; event records are still sorted
     /// by the canonical CPU key before any topology or neural commit.
+    ///
+    /// Called after the step's neuromodulator update, with the base
+    /// [`Self::release_base`] in force for every consumer this step (the
+    /// device accumulation kernels, [`Self::should_release`] and the event
+    /// replay): built earlier, or from `p_release_default` alone, the mask
+    /// would ignore presynaptic neuromodulation (DA/5-HT at the bouton) and
+    /// differ from the CPU reference whenever the factor is not 1.
     #[cfg(feature = "opencl")]
     fn prepare_gpu_release_decisions(&mut self) {
         self.cl_release_decisions = None;
@@ -4244,14 +4292,25 @@ impl Runner {
                 .chain(self.syn_bwd_map.iter().flat_map(SynapseIndexMap::indices))
                 .chain(self.syn_rec_map.iter().flat_map(SynapseIndexMap::indices))
                 .max();
-            let cl = self
-                .cl_any
-                .clone()
-                .filter(|cl| cl.certifies(&[crate::cl_compute::GpuKernel::ReleaseDecision]));
-            if let (Some(max_synapse), Some(cl)) = (max_synapse, cl) {
+            let base = self.release_base();
+            let heterogeneity = self.net.aarnn_release_prob_heterogeneity;
+            #[cfg(test)]
+            if FAKE_RELEASE_DEVICE.with(std::cell::Cell::get) {
+                FAKE_RELEASE_BASES.with(|bases| bases.borrow_mut().push(base));
+                if let Some(max_synapse) = max_synapse {
+                    let t = self.t as u64;
+                    self.cl_release_decisions = Some(
+                        (0..=max_synapse)
+                            .map(|syn| i8::from(should_release_ref(base, heterogeneity, syn, t)))
+                            .collect(),
+                    );
+                }
+                return;
+            }
+            if let (Some(max_synapse), Some(cl)) = (max_synapse, self.release_mask_device()) {
                 if let Ok(decisions) = cl.release_decisions(
-                    self.net.p_release_default,
-                    self.net.aarnn_release_prob_heterogeneity,
+                    base,
+                    heterogeneity,
                     self.t as u64,
                     max_synapse.saturating_add(1),
                 ) {
@@ -4293,7 +4352,9 @@ impl Runner {
     /// `NM_DISABLE_OPENCL=1`) skip the full layer x max-delay clone.
     #[cfg(all(feature = "opencl", feature = "morpho", feature = "growth3d"))]
     fn gpu_release_history_snapshot(&self) -> Option<Vec<VecDeque<Array1<i8>>>> {
-        self.cl_release_decisions.as_ref()?;
+        if !self.release_mask_planned() {
+            return None;
+        }
         #[cfg(test)]
         GPU_RELEASE_HISTORY_SNAPSHOTS.with(|count| count.set(count.get() + 1));
         Some(self.spk_hist_h.clone())
@@ -13645,8 +13706,12 @@ impl Runner {
         // 1. Core structural sync: ensure dimensions match config before capturing locals
         let state_changed = self.ensure_state_dimensions();
         let weight_changed = self.ensure_weight_dimensions(in_l, out_l);
+        // The mask is built after the neuromodulator update (see
+        // `prepare_gpu_release_decisions`); none from the last step survives.
         #[cfg(feature = "opencl")]
-        self.prepare_gpu_release_decisions();
+        {
+            self.cl_release_decisions = None;
+        }
 
         #[cfg(feature = "growth3d")]
         let (dt_ms, decay_rate) = {
@@ -14293,6 +14358,10 @@ impl Runner {
             self.neuromod_release_factor = self.derived_neuromod_release_factor();
             self.record_neuromod_sample(depth);
         }
+        // The release mask, now that the bouton release factor for this step
+        // is known (the superdense executor set it before the step).
+        #[cfg(feature = "opencl")]
+        self.prepare_gpu_release_decisions();
         let volume_transmission_factors = if is_aarnn {
             self.compute_volume_transmission_factors(&active_h_indices)
         } else {
@@ -29803,13 +29872,195 @@ mod tests {
             "steps without a device release mask must not clone the hidden spike history"
         );
 
-        // With a mask the replay still gets the full pre-step history.
-        runner.cl_release_decisions = Some(vec![1; 16]);
-        let snapshot = runner
-            .gpu_release_history_snapshot()
-            .expect("an active release mask needs the pre-step history");
+        // With a release device the replay still gets the full pre-step
+        // history (taken before the mask is built, after the neuromodulator
+        // update).
+        FAKE_RELEASE_DEVICE.with(|fake| fake.set(true));
+        let snapshot = runner.gpu_release_history_snapshot();
+        FAKE_RELEASE_DEVICE.with(|fake| fake.set(false));
+        let snapshot = snapshot.expect("a planned release mask needs the pre-step history");
         assert_eq!(snapshot, runner.spk_hist_h);
         assert_eq!(snapshots(), before + 1);
+    }
+
+    /// A network whose boutons are neuromodulated: morphology on, depth 2,
+    /// presynaptic DA/5-HT receptors as in shared_brain_gen2.
+    #[cfg(all(feature = "opencl", feature = "morpho", feature = "growth3d"))]
+    fn neuromodulated_release_runner() -> Runner {
+        let mut net = NetworkConfig::default();
+        net.clumping_design = crate::config::ClumpingDesign::None;
+        net.brain_regions = Vec::new();
+        net.num_sensory_neurons = 6;
+        net.num_hidden_layers = 2;
+        net.num_hidden_per_layer_initial = 8;
+        net.num_output_neurons = 3;
+        net.growth_enabled = false;
+        net.use_morphology = true;
+        net.use_aarnn_delays = true;
+        net.aarnn_synaptic_energy_randomness = 0.0;
+        net.aarnn_layer_depth = 2;
+        net.aarnn_neuromod_transmission_enabled = true;
+        net.aarnn_neuromod_presynaptic_dopamine = 0.3;
+        net.aarnn_neuromod_presynaptic_serotonin = -0.3;
+        net.p_release_default = 0.5;
+        net.p_in = 1.0;
+        net.p_hidden = 1.0;
+        net.p_out = 1.0;
+        net.aarnn_velocity = 0.25;
+        net.axon_velocity = 0.25;
+        net.dend_velocity = 0.25;
+        let mut runner = Runner::new(
+            LIFParams::default(),
+            STDPParams::default(),
+            net,
+            NeuronModel::Aarnn,
+            Learning::Aarnn,
+        );
+        runner.set_cl(None);
+        runner.rebuild_morphology();
+        // Every route a morphology synapse (the default layout grows them;
+        // growth is off here so both runners keep the same topology).
+        use crate::morphology::{Point3, SynKind, Synapse};
+        let synapse = |kind, pre_layer: isize, pre_id, post_layer: isize, post_id| Synapse {
+            kind,
+            pre_layer,
+            pre_id,
+            post_layer,
+            post_id,
+            pre_site: Point3::default(),
+            post_site: Point3::default(),
+            axon_seg_idx: None,
+            dend_seg_idx: None,
+            bend: None,
+            weight: 0.9,
+            p_release: 1.0,
+            delay_ms: 1.0,
+            stimuli: 1.0,
+        };
+        let (in_l, out_l) = runner.get_io_layers();
+        let layers = runner.net.num_hidden_layers;
+        let sizes: Vec<usize> = (0..layers).map(|l| runner.layer_size(l)).collect();
+        let size = |l: usize| sizes[l];
+        let mut synapses = Vec::new();
+        for post in 0..size(in_l) {
+            for pre in 0..runner.net.num_sensory_neurons {
+                synapses.push(synapse(SynKind::In, -1, pre, in_l as isize, post));
+            }
+        }
+        for l in 0..layers {
+            for post in 0..size(l) {
+                for pre in 0..size(l) {
+                    if pre != post {
+                        synapses.push(synapse(SynKind::HiddenRec, l as isize, pre, l as isize, post));
+                    }
+                }
+            }
+        }
+        for l in 0..layers.saturating_sub(1) {
+            for post in 0..size(l + 1) {
+                for pre in 0..size(l) {
+                    synapses.push(synapse(SynKind::HiddenFwd, l as isize, pre, l as isize + 1, post));
+                }
+            }
+            for post in 0..size(l) {
+                for pre in 0..size(l + 1) {
+                    synapses.push(synapse(SynKind::HiddenBwd, l as isize + 1, pre, l as isize, post));
+                }
+            }
+        }
+        for post in 0..runner.net.num_output_neurons {
+            for pre in 0..size(out_l) {
+                synapses.push(synapse(SynKind::Out, out_l as isize, pre, layers as isize, post));
+            }
+        }
+        runner.morph.synapses = synapses;
+        runner.rebuild_syn_maps_from_morph();
+        runner.w_in.fill(0.9);
+        for m in &mut runner.w_hh_fwd {
+            m.fill(0.6);
+        }
+        for m in &mut runner.w_hh_bwd {
+            m.fill(0.3);
+        }
+        for m in &mut runner.w_hh_rec {
+            m.fill(0.3);
+            for i in 0..m.nrows().min(m.ncols()) {
+                m[(i, i)] = 0.0;
+            }
+        }
+        runner.w_out.fill(0.6);
+        assert!(
+            runner.recv_in.iter().any(|routes| !routes.is_empty()),
+            "io layers {:?}, sizes {:?}",
+            (in_l, out_l),
+            sizes
+        );
+        runner
+    }
+
+    // Review of #157, item 1: the device release mask used
+    // `p_release_default` alone and was built at the start of the step, so
+    // with DA/5-HT moving the bouton factor its releases (and the bouton
+    // neuromodulation) differed from the CPU reference.
+    #[test]
+    #[cfg(all(feature = "opencl", feature = "morpho", feature = "growth3d"))]
+    fn a_device_release_mask_follows_presynaptic_neuromodulation() {
+        let mut cpu = neuromodulated_release_runner();
+        let mut device = neuromodulated_release_runner();
+        FAKE_RELEASE_BASES.with(|bases| bases.borrow_mut().clear());
+        let inputs = [
+            [1i8, 1, 1, 1, 1, 1],
+            [1, 0, 1, 0, 1, 0],
+            [0, 1, 1, 0, 1, 1],
+        ];
+        let mut off_baseline_steps = 0;
+        let mut released = 0;
+        for (step, input) in inputs.iter().cycle().take(90).enumerate() {
+            // Move the modulators between steps, as an environment drive or a
+            // reward does: the factor in force changes inside the next step.
+            if step % 15 == 5 {
+                for runner in [&mut cpu, &mut device] {
+                    runner.neuromod_dopamine = 0.2 + (step / 15) as f32 * 0.5;
+                    runner.neuromod_serotonin = 2.5 - (step / 15) as f32 * 0.4;
+                }
+            }
+            FAKE_RELEASE_DEVICE.with(|fake| fake.set(true));
+            let out_device = device.step(Some(input));
+            FAKE_RELEASE_DEVICE.with(|fake| fake.set(false));
+            let out_cpu = cpu.step(Some(input));
+            assert!(cpu.cl_release_decisions.is_none());
+            assert_eq!(
+                device.neuromod_release_factor.to_bits(),
+                cpu.neuromod_release_factor.to_bits()
+            );
+            if device.neuromod_release_factor != 1.0 {
+                off_baseline_steps += 1;
+            }
+            // The mask was built from the base the CPU uses this step.
+            let base = FAKE_RELEASE_BASES.with(|bases| bases.borrow().last().copied());
+            assert_eq!(
+                base.map(f32::to_bits),
+                Some(cpu.release_base().to_bits()),
+                "step {step}"
+            );
+            let events = |r: &Runner| format!("{:?}", r.released_events);
+            assert_eq!(events(&device), events(&cpu), "released events at step {step}");
+            released += cpu.released_events.len();
+            assert_eq!(
+                format!("{:?}", out_device.spk_o),
+                format!("{:?}", out_cpu.spk_o),
+                "step {step}"
+            );
+            assert_eq!(device.last_spk_h, cpu.last_spk_h, "step {step}");
+        }
+        assert!(off_baseline_steps > 30, "{off_baseline_steps} steps off baseline");
+        assert!(
+            released > 0,
+            "no release happened: {} morphology synapses, {} sensory routes, hidden spikes {:?}",
+            cpu.morph.synapses.len(),
+            cpu.recv_in.iter().map(Vec::len).sum::<usize>(),
+            cpu.last_spk_h
+        );
     }
 
     #[test]
