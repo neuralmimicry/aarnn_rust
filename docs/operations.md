@@ -216,7 +216,10 @@ every `NM_GPU_AARNN_POLL_SECS`, default 5), and takes it again after
 `NM_GPU_AARNN_MIN_CPU_SECS` (120) on the CPU. Runners switch at a step
 boundary. A lease that cannot be taken or recorded (a busy arbiter lock, or
 no usable `/run/nm-gpu`, as on a host without the package's tmpfiles entry)
-means the CPU. `NM_GPU_LEASE=0` turns this off (plain device selection).
+means the CPU. So does a GPU host whose `/etc/neuralmimicry/nm-gpu.toml` does
+not set Gail's floor (`gail_floor_mib`, an explicit `0` where Gail does not
+run): the `[compute.lease]` line then gives the reason `gail_floor_mib not
+configured`. `NM_GPU_LEASE=0` turns this off (plain device selection).
 
 Every device runs a bit-exact gate at start-up: a kernel is used only when its
 results equal the CPU's bit for bit (NaN and the sign of zero aside). The
