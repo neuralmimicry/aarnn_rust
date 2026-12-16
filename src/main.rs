@@ -1361,20 +1361,42 @@ fn startup_config_only_for_large_snapshot(path: &str, size: u64) -> Option<Netwo
     Some(cfg)
 }
 
-/// A failed step of a startup network's build, and its kind: whether the
-/// file could not be read at all (built again with backoff) or what was
-/// read does not build (built again once the file changes).
+/// A failed step of a startup network's build, and its kind: whether a
+/// file could not be read at all, or written (built again with backoff),
+/// or what was read does not build (built again once the file changes).
 #[derive(Debug)]
 struct StartupStepFailure {
     kind: crate::distributed::StartupFailureKind,
     error: anyhow::Error,
+    /// Built again with backoff, not once its files change: a file is
+    /// missing or could not be read, or a write failed.
+    backoff: bool,
 }
 
 impl StartupStepFailure {
     fn new(kind: crate::distributed::StartupFailureKind, error: impl Into<anyhow::Error>) -> Self {
+        use crate::distributed::StartupFailureKind;
         Self {
             kind,
             error: error.into(),
+            backoff: matches!(
+                kind,
+                StartupFailureKind::FilesMissing | StartupFailureKind::Io
+            ),
+        }
+    }
+
+    /// A write failed (a read-only, full or forbidden filesystem: EROFS,
+    /// ENOSPC, EACCES): no change to the files fixes that, so it is built
+    /// again with backoff.
+    fn write(
+        kind: crate::distributed::StartupFailureKind,
+        error: impl Into<anyhow::Error>,
+    ) -> Self {
+        Self {
+            kind,
+            error: error.into(),
+            backoff: true,
         }
     }
 
@@ -1387,27 +1409,18 @@ impl StartupStepFailure {
             std::io::ErrorKind::InvalidData => StartupFailureKind::Decode,
             _ => StartupFailureKind::Io,
         };
-        Self {
+        Self::new(
             kind,
-            error: anyhow::Error::new(error)
+            anyhow::Error::new(error)
                 .context(format!("Failed to read startup network payload: {}", path)),
-        }
+        )
     }
 
     fn context(self, context: String) -> Self {
         Self {
-            kind: self.kind,
             error: self.error.context(context),
+            ..self
         }
-    }
-
-    /// Nothing was read: trying again costs no large read or decode.
-    fn read_nothing(&self) -> bool {
-        matches!(
-            self.kind,
-            crate::distributed::StartupFailureKind::FilesMissing
-                | crate::distributed::StartupFailureKind::Io
-        )
     }
 }
 
@@ -1538,10 +1551,12 @@ fn legacy_migrations_written(path: &str) -> usize {
 }
 
 /// Writes a migrated startup network file over `path` (a migration failure
-/// if it cannot be written: the file was read and is left as it was).
+/// if it cannot be written: the file was read and is left as it was, and
+/// it is built again with backoff, since no change to it fixes a read-only,
+/// full or forbidden filesystem).
 fn persist_migrated_startup_file(path: &str, payload: &str) -> Result<(), StartupStepFailure> {
     persist_imported_network_payload(path, payload).map_err(|error| {
-        StartupStepFailure::new(crate::distributed::StartupFailureKind::Migration, error)
+        StartupStepFailure::write(crate::distributed::StartupFailureKind::Migration, error)
     })?;
     #[cfg(test)]
     LEGACY_MIGRATIONS_WRITTEN
@@ -1964,11 +1979,35 @@ fn stable_snapshot_seed(snapshot_json: &str) -> u64 {
 }
 
 /// D7: the owner backup a restarted orchestrator holds for `network_id`
-/// (`None`: keep the configured file, the pre-D7 path).
-fn owner_backup_restore_path(network_id: &str) -> Option<String> {
-    let config = crate::central_backup::OwnerBackupConfig::from_env()?;
-    crate::central_backup::startup_restore_path(&config, network_id)
-        .map(|path| path.to_string_lossy().into_owned())
+/// (`Ok(None)`: keep the configured file, the pre-D7 path: no owner
+/// backups configured, no catalog yet, or no valid backup in it). A
+/// catalog that exists but cannot be read (built again with backoff) or
+/// decoded (built again once it changes) is a failure: the configured file,
+/// an older checkpoint, is never registered in place of the latest backup.
+fn owner_backup_restore_path(
+    config: Option<&crate::central_backup::OwnerBackupConfig>,
+    network_id: &str,
+) -> Result<Option<String>, StartupStepFailure> {
+    use crate::central_backup::CatalogUnavailable;
+    use crate::distributed::StartupFailureKind;
+    let Some(config) = config else {
+        return Ok(None);
+    };
+    match crate::central_backup::startup_restore_path(config, network_id) {
+        Ok(path) => Ok(path.map(|path| path.to_string_lossy().into_owned())),
+        Err(CatalogUnavailable::Unreadable(reason)) => Err(StartupStepFailure::new(
+            StartupFailureKind::Io,
+            anyhow::anyhow!(
+                "its owner backup catalog cannot be read ({reason}); it is not restored from the configured file in its place"
+            ),
+        )),
+        Err(CatalogUnavailable::Undecodable(reason)) => Err(StartupStepFailure::new(
+            StartupFailureKind::Decode,
+            anyhow::anyhow!(
+                "its owner backup catalog does not decode ({reason}); it is not restored from the configured file in its place"
+            ),
+        )),
+    }
 }
 
 /// The depth a startup network file names: a bare configuration's
@@ -2118,12 +2157,36 @@ enum StartupNetworkJob {
         network_id: String,
         spec: Box<OrchestratorNetworkSpec>,
         /// Its I/O contract when the plan read it (a small file of its
-        /// own): not read again when the network is built.
-        contract: Option<Box<NetworkConfig>>,
+        /// own): not read again when the network is built, while the file
+        /// is unchanged.
+        contract: Option<PlannedContract>,
     },
     Default {
         network_id: String,
     },
+}
+
+/// A spec's I/O contract the plan read, and its file as it was before that
+/// read: a build uses it only while the file is unchanged (one built again
+/// after the file changed reads it again).
+#[derive(Clone, Debug)]
+struct PlannedContract {
+    config: Box<NetworkConfig>,
+    seen: crate::distributed::StartupInputFingerprint,
+}
+
+impl PlannedContract {
+    /// Blocking (a stat): the contract, while its file is as it was read.
+    fn unchanged(self, network_id: &str) -> Option<Box<NetworkConfig>> {
+        if self.seen.current() == self.seen {
+            return Some(self.config);
+        }
+        nm_log!(
+            "[startup] Network {}: its I/O contract file changed since the start was planned; it is read again",
+            network_id
+        );
+        None
+    }
 }
 
 impl StartupNetworkJob {
@@ -2278,7 +2341,7 @@ fn planned_startup_io_contracts<F>(
     specs: &[(String, OrchestratorNetworkSpec)],
     wait: std::time::Duration,
     read: F,
-) -> anyhow::Result<std::collections::HashMap<String, Option<Box<NetworkConfig>>>>
+) -> anyhow::Result<std::collections::HashMap<String, Option<PlannedContract>>>
 where
     F: Fn(&str, &OrchestratorNetworkSpec) -> anyhow::Result<Option<Box<NetworkConfig>>>
         + Send
@@ -2299,7 +2362,17 @@ where
             .take(15)
             .collect();
         let spawned = std::thread::Builder::new().name(name).spawn(move || {
-            let contract = read(&asked_id, &asked_spec);
+            // The contract file as it is before it is read: what was read
+            // is used only while it is unchanged.
+            let seen = crate::distributed::StartupInputFingerprint::of(
+                asked_spec
+                    .config_path
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|path| !path.is_empty()),
+            );
+            let contract = read(&asked_id, &asked_spec)
+                .map(|contract| contract.map(|config| PlannedContract { config, seen }));
             let _ = answers.send((asked_id, contract));
         });
         match spawned {
@@ -2401,8 +2474,9 @@ fn planned_startup_io_contract(
 /// is built from what it already holds, so its failure is final.
 ///
 /// When another network's resize holds the startup budget's grow token,
-/// this one's resize is not given memory: its text and share are dropped,
-/// and it is read again with the larger share taken before the read
+/// or this one waited too long for its share to grow, this one's resize is
+/// not given memory: its text and share are dropped, and it is read again
+/// with the larger share taken before the read
 /// ([`crate::distributed::StartupGrowth::Yielded`]).
 fn build_orchestrator_startup_network(
     context: &StartupBuildContext,
@@ -2421,7 +2495,7 @@ fn build_orchestrator_startup_network(
             Ok(built) => return Ok(built),
             Err(StartupBuildStop::Yield(share)) => {
                 nm_log!(
-                    "[startup] Network {}: another network's resize is being given memory; this one's text is dropped and read again with a {} MB share",
+                    "[startup] Network {}: its resize was not given memory now (another network's resize is, or it waited too long); its text is dropped and read again with a {} MB share",
                     job.network_id(),
                     share.div_ceil(1 << 20)
                 );
@@ -2430,7 +2504,7 @@ fn build_orchestrator_startup_network(
             Err(StartupBuildStop::Failed(step, inputs)) => {
                 let reason = format!("{:#}", step.error);
                 return Err(match inputs {
-                    Some(_) if step.read_nothing() => {
+                    Some(_) if step.backoff => {
                         crate::distributed::StartupBuildFailure::backoff(step.kind, reason)
                     }
                     Some(inputs) => crate::distributed::StartupBuildFailure::on_change(
@@ -2497,17 +2571,36 @@ fn build_startup_network_once(
                 .filter(|path| !path.is_empty())
                 .map(str::to_owned)
                 .collect::<Vec<_>>();
+            // Its input files as they are before they are read, the owner
+            // backup catalog before a restore point is chosen from it: a
+            // failure on what was read is tried again once one of them
+            // changes.
+            let owner_backups = crate::central_backup::OwnerBackupConfig::from_env();
+            let catalog = owner_backups
+                .as_ref()
+                .filter(|config| config.restore)
+                .map(|config| crate::central_backup::catalog_path(&config.root, &network_id));
+            let inputs = crate::distributed::StartupInputFingerprint::of(
+                catalog
+                    .into_iter()
+                    .chain(configured_paths.iter().map(std::path::PathBuf::from)),
+            );
+            // A plan-time I/O contract is used only while its file is as it
+            // was read; one that changed since is read again below.
+            let contract = contract.and_then(|planned| planned.unchanged(&network_id));
             // D7: a restarted orchestrator restores the network from the
             // central owner backups. The held payload is the backup that is
             // the restore point of most layers; each node then loads the
             // restore point of its own layers (plan_load).
-            let restored_from_backup = match owner_backup_restore_path(&network_id) {
-                Some(path) => {
-                    spec.network_path = Some(path);
-                    true
-                }
-                None => false,
-            };
+            let restored_from_backup =
+                match owner_backup_restore_path(owner_backups.as_ref(), &network_id) {
+                    Ok(Some(path)) => {
+                        spec.network_path = Some(path);
+                        true
+                    }
+                    Ok(None) => false,
+                    Err(step) => return Err(StartupBuildStop::Failed(step, Some(inputs))),
+                };
             let config_path = spec
                 .config_path
                 .as_deref()
@@ -2521,15 +2614,8 @@ fn build_startup_network_once(
                 .map(str::trim)
                 .find(|path| !path.is_empty())
                 .map(str::to_owned);
-            // Its input files as they are before they are read: a failure
-            // on what was read is tried again once one of them changes.
-            let inputs = crate::distributed::StartupInputFingerprint::of(
-                network_file
-                    .iter()
-                    .chain(config_path.iter())
-                    .chain(configured_paths.iter())
-                    .map(std::path::PathBuf::from),
-            );
+            // The owner backup it restores from, as it is before it is read.
+            let inputs = inputs.extended(network_file.iter().map(std::path::PathBuf::from));
             let failed =
                 |step: StartupStepFailure| StartupBuildStop::Failed(step, Some(inputs.clone()));
             // A configuration file of its own, read below for the I/O
@@ -7664,7 +7750,7 @@ mod startup_builder_tests {
         Cli, OrchestratorNetworkSpec, StartupBuildContext, StartupNetworkJob,
         build_orchestrator_startup_network, build_startup_network_once,
         check_startup_spec_settings, legacy_migrations_written, load_network_config_or_snapshot,
-        planned_startup_io_contract, planned_startup_io_contracts,
+        owner_backup_restore_path, planned_startup_io_contract, planned_startup_io_contracts,
     };
     use crate::config::{LIFParams, NetworkConfig, STDPParams};
     use crate::deployment::ExecutionMode;
@@ -8083,6 +8169,148 @@ mod startup_builder_tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    /// Review of #154 (third round), 2: a plan-time I/O contract is used
+    /// while its file is unchanged; a build after the file changed (a
+    /// retry) reads it again.
+    #[test]
+    fn a_changed_plan_time_contract_is_read_again() {
+        let dir = temp_dir("planned-changed");
+        let (config, text) = checkpoint(false);
+        let network = write(&dir, "net.json", &text);
+        let contract = write(
+            &dir,
+            "contract.json",
+            &serde_json::to_string(&config).expect("config"),
+        );
+        let spec: OrchestratorNetworkSpec = serde_json::from_value(serde_json::json!({
+            "network_id": "fly",
+            "network_path": network,
+            "config_path": contract,
+        }))
+        .expect("spec");
+        let planned = planned_startup_io_contracts(
+            &[("fly".to_owned(), spec.clone())],
+            std::time::Duration::from_secs(30),
+            planned_startup_io_contract,
+        )
+        .expect("planned")
+        .remove("fly")
+        .flatten()
+        .expect("read when planned");
+        let args = Cli::try_parse_from(["aarnn_rust", "--orchestrator"]).expect("args");
+        let context = context(args);
+        let budget = crate::distributed::StartupPrepareBudget::new(100);
+        let job = StartupNetworkJob::Spec {
+            network_id: "fly".to_owned(),
+            spec: Box::new(spec),
+            contract: Some(planned),
+        };
+        drop(
+            build_orchestrator_startup_network(&context, &job, &budget)
+                .expect("built with the planned contract"),
+        );
+        // Coarse kernel timestamps: the change lands in a later tick.
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        std::fs::write(&contract, "{ not json").expect("changed");
+        let failure = build_orchestrator_startup_network(&context, &job, &budget)
+            .expect_err("read again, it no longer parses");
+        assert_eq!(
+            failure.kind,
+            StartupFailureKind::Contract,
+            "{}",
+            failure.reason
+        );
+        assert!(matches!(failure.retry, StartupRetry::OnChange(_)));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Review of #154 (third round), pre-existing: an owner backup catalog
+    /// that exists but cannot be read is built again with backoff, one that
+    /// does not decode once it changes (the catalog is one of the build's
+    /// input files); neither restores from the configured file in place of
+    /// the latest backup. No catalog keeps the pre-D7 path.
+    #[test]
+    fn an_unusable_owner_backup_catalog_is_a_startup_failure() {
+        let root = temp_dir("catalog");
+        let config = crate::central_backup::OwnerBackupConfig::with_root(root.clone());
+        assert_eq!(
+            owner_backup_restore_path(Some(&config), "net").expect("no catalog"),
+            None
+        );
+        assert_eq!(
+            owner_backup_restore_path(None, "net").expect("no store"),
+            None
+        );
+        let catalog = crate::central_backup::catalog_path(&root, "net");
+        std::fs::create_dir_all(catalog.parent().expect("network dir")).expect("network dir");
+        std::fs::write(&catalog, "{ not json").expect("catalog");
+        let undecodable =
+            owner_backup_restore_path(Some(&config), "net").expect_err("does not decode");
+        assert_eq!(undecodable.kind, StartupFailureKind::Decode);
+        assert!(!undecodable.backoff, "built again once it changes");
+        std::fs::remove_file(&catalog).expect("catalog");
+        std::fs::create_dir(&catalog).expect("not a file");
+        let unreadable =
+            owner_backup_restore_path(Some(&config), "net").expect_err("cannot be read");
+        assert_eq!(unreadable.kind, StartupFailureKind::Io);
+        assert!(unreadable.backoff, "built again with backoff");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// Review of #154 (third round), 4: a legacy file whose migration cannot
+    /// be written (a read-only, full or forbidden filesystem) is built again
+    /// with backoff, not once the file changes (no change to it fixes
+    /// that), and the file is left as it was.
+    #[cfg(unix)]
+    #[test]
+    fn a_migration_that_cannot_be_written_is_built_again_with_backoff() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = temp_dir("legacy-read-only");
+        let (_, text) = checkpoint(true);
+        let path = write(&dir, "legacy.json", &text);
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555)).expect("read-only");
+        let writable = std::fs::File::create(dir.join("probe")).is_ok();
+        let failure = (!writable).then(|| {
+            let args = Cli::try_parse_from(["aarnn_rust", "--orchestrator"]).expect("args");
+            let context = context(args);
+            let budget = crate::distributed::StartupPrepareBudget::new(100);
+            build_orchestrator_startup_network(
+                &context,
+                &StartupNetworkJob::Spec {
+                    network_id: "fly".to_owned(),
+                    spec: Box::new(
+                        serde_json::from_value(serde_json::json!({
+                            "network_id": "fly",
+                            "network_path": path,
+                        }))
+                        .expect("spec"),
+                    ),
+                    contract: None,
+                },
+                &budget,
+            )
+            .expect_err("its migration cannot be written")
+        });
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755))
+            .expect("writable again");
+        // As root the directory is writable anyway: nothing to check.
+        if let Some(failure) = failure {
+            assert_eq!(
+                failure.kind,
+                StartupFailureKind::Migration,
+                "{}",
+                failure.reason
+            );
+            assert_eq!(failure.retry, StartupRetry::Backoff, "{}", failure.reason);
+            assert_eq!(
+                std::fs::read_to_string(&path).unwrap(),
+                text,
+                "left as it was"
+            );
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     /// Review of #154 (second round), C: the specs' I/O contracts are read
     /// off the main thread, all at once, within a bounded wait. One that
     /// does not answer (a hung NFS mount) is read when its network is
@@ -8131,6 +8359,7 @@ mod startup_builder_tests {
             contracts["nao_0"]
                 .as_ref()
                 .expect("read when planned")
+                .config
                 .num_sensory_neurons,
             3
         );

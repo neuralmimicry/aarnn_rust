@@ -4769,32 +4769,65 @@ impl StartupFailureKind {
     }
 }
 
-/// The length and modification time of a startup network's input files
-/// (`None` where one is missing), taken before a build reads them: a build
-/// that failed on what it read is tried again once this changes.
+/// What is seen of a startup network's input files (`None` where one is
+/// missing), taken before a build reads them: a build that failed on what
+/// it read is tried again once this changes.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StartupInputFingerprint(Vec<(PathBuf, Option<StartupInputSeen>)>);
 
-/// A startup input file's length and modification time.
-type StartupInputSeen = (u64, Option<std::time::SystemTime>);
+/// A startup input file as a stat sees it: its length and modification
+/// time and, on Unix, its device and inode (a file replaced by a rename is
+/// another file, even with the same length and mtime) and its status
+/// change time (a write that kept the length and set the mtime back still
+/// changes it).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct StartupInputSeen {
+    len: u64,
+    modified: Option<std::time::SystemTime>,
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+    #[cfg(unix)]
+    ctime: (i64, i64),
+}
+
+impl StartupInputSeen {
+    fn of(metadata: &std::fs::Metadata) -> Self {
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt;
+        Self {
+            len: metadata.len(),
+            modified: metadata.modified().ok(),
+            #[cfg(unix)]
+            dev: metadata.dev(),
+            #[cfg(unix)]
+            ino: metadata.ino(),
+            #[cfg(unix)]
+            ctime: (metadata.ctime(), metadata.ctime_nsec()),
+        }
+    }
+}
 
 impl StartupInputFingerprint {
     /// Blocking (a stat of each file): their fingerprint now.
     pub fn of<P: Into<PathBuf>>(paths: impl IntoIterator<Item = P>) -> Self {
-        let mut paths = paths.into_iter().map(Into::into).collect::<Vec<_>>();
-        paths.sort();
-        paths.dedup();
-        Self(
-            paths
-                .into_iter()
-                .map(|path| {
-                    let seen = std::fs::metadata(&path)
-                        .ok()
-                        .map(|metadata| (metadata.len(), metadata.modified().ok()));
-                    (path, seen)
-                })
-                .collect(),
-        )
+        Self(Vec::new()).extended(paths)
+    }
+
+    /// Blocking: these files and `paths`, the ones not in it yet seen now.
+    pub fn extended<P: Into<PathBuf>>(mut self, paths: impl IntoIterator<Item = P>) -> Self {
+        for path in paths.into_iter().map(Into::into) {
+            if self.0.iter().any(|(seen, _)| *seen == path) {
+                continue;
+            }
+            let seen = std::fs::metadata(&path)
+                .ok()
+                .map(|metadata| StartupInputSeen::of(&metadata));
+            self.0.push((path, seen));
+        }
+        self.0.sort_by(|(a, _), (b, _)| a.cmp(b));
+        self
     }
 
     /// Blocking: the same files' fingerprint now.
@@ -4809,7 +4842,9 @@ impl StartupInputFingerprint {
 pub enum StartupRetry {
     /// Its files could not be read, or its thread not started (not there
     /// yet, NFS not mounted, a failed read): it is built again on every
-    /// tick of the backoff. Nothing large was read.
+    /// tick of the backoff. Nothing large was read. Also when a legacy
+    /// file's migration could not be written (a read-only, full or
+    /// forbidden filesystem): that is not fixed by a change to the file.
     Backoff,
     /// What it read does not build (it does not decode or align, its
     /// contract does not parse, its migration failed): it is built again
@@ -4880,7 +4915,8 @@ pub enum StartupWait {
     /// startup memory budget or for its forced restore.
     #[default]
     Build,
-    /// Its files could not be read: it is built again with backoff.
+    /// Its files could not be read (or a migration not written): it is
+    /// built again with backoff.
     Files,
     /// What it read does not build: it is built again once its files
     /// change.
@@ -5952,18 +5988,30 @@ pub fn startup_prepare_weight_mb(bytes: usize, held: bool, budget_mb: u32) -> u3
 ///   keeps its share (and its text) and waits only for the difference, and
 ///   no new large share is taken meanwhile. Another share that must grow
 ///   then is not grown: it is given back and its holder drops its text
-///   ([`StartupGrowth::Yielded`]) and reads it again later. Nobody who
-///   holds a share waits for another share, so this never deadlocks, and
-///   what the large shares hold stays within the budget.
+///   ([`StartupGrowth::Yielded`]) and reads it again later. The holder
+///   waits at most [`STARTUP_GROW_WAIT`]: then it gives the token back,
+///   and its share and text too (it yields as well), so the large shares
+///   that waited for the token go on. Nobody who holds a share waits for
+///   another share, so this never deadlocks, and what the large shares
+///   hold stays within the budget.
 ///
 /// Blocking: taken on a network's own startup thread, never on the async
 /// runtime.
 #[derive(Debug)]
 pub struct StartupPrepareBudget {
     budget_mb: u64,
+    /// How long a growing share waits for the difference holding the grow
+    /// token ([`STARTUP_GROW_WAIT`]).
+    grow_wait: Duration,
     state: std::sync::Mutex<StartupBudgetState>,
     freed: std::sync::Condvar,
 }
+
+/// How long a resize waits for its share to grow while it holds the grow
+/// token (and its share and text): the other large shares, which wait for
+/// the token, are not kept waiting longer than this for one resize that
+/// does not fit beside what is in use.
+pub const STARTUP_GROW_WAIT: Duration = Duration::from_secs(60);
 
 #[derive(Debug, Default)]
 struct StartupBudgetState {
@@ -5985,16 +6033,22 @@ pub struct StartupPreparePermit {
 #[must_use]
 pub enum StartupGrowth {
     Grown,
-    /// Another share is growing: this one is not grown. Its holder drops
-    /// the permit and its text, and takes the larger share before reading
-    /// the file again.
+    /// Another share is growing, or this one waited its grow wait: it is
+    /// not grown. Its holder drops the permit and its text, and takes the
+    /// larger share before reading the file again.
     Yielded,
 }
 
 impl StartupPrepareBudget {
     pub fn new(budget_mb: u32) -> Arc<Self> {
+        Self::with_grow_wait(budget_mb, STARTUP_GROW_WAIT)
+    }
+
+    /// A budget whose growing share waits at most `grow_wait`.
+    pub fn with_grow_wait(budget_mb: u32, grow_wait: Duration) -> Arc<Self> {
         Arc::new(Self {
             budget_mb: u64::from(budget_mb.max(1)),
+            grow_wait,
             state: std::sync::Mutex::new(StartupBudgetState::default()),
             freed: std::sync::Condvar::new(),
         })
@@ -6020,8 +6074,9 @@ impl StartupPrepareBudget {
     /// Grows `permit` to `share_bytes` (a resize decodes the whole
     /// checkpoint and builds a runner). A small share grows at once. A large
     /// one takes the grow token, keeps what it holds and waits for the
-    /// difference; while another share holds the token it is not grown
-    /// ([`StartupGrowth::Yielded`]).
+    /// difference, at most the budget's grow wait; while another share
+    /// holds the token, or once that wait is over, it is not grown
+    /// ([`StartupGrowth::Yielded`]: its holder gives it back).
     pub fn grow(
         self: &Arc<Self>,
         permit: &mut StartupPreparePermit,
@@ -6042,11 +6097,29 @@ impl StartupPrepareBudget {
                 return StartupGrowth::Yielded;
             }
             state.growing = true;
+            let deadline = std::time::Instant::now() + self.grow_wait;
             while state.used_mb + extra > self.budget_mb {
+                let left = deadline.saturating_duration_since(std::time::Instant::now());
+                if left.is_zero() {
+                    // Waited long enough holding the token: it is given
+                    // back now, and the share with the text by the holder
+                    // (it yields), so the large shares waiting for the
+                    // token go on.
+                    state.growing = false;
+                    drop(state);
+                    self.freed.notify_all();
+                    nm_log!(
+                        "[startup] a resize waited {} s for {} MB more of the startup budget; it gives its share back and is read again later",
+                        self.grow_wait.as_secs(),
+                        extra
+                    );
+                    return StartupGrowth::Yielded;
+                }
                 state = self
                     .freed
-                    .wait(state)
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    .wait_timeout(state, left)
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .0;
             }
             state.growing = false;
         }
@@ -12084,6 +12157,12 @@ pub struct NodeState {
     /// never auto-registers it with default settings; every other network
     /// is placed meanwhile ([`DistributedNode::begin_startup_registration`]).
     pub startup_pending: BTreeSet<String>,
+    /// Orchestrator: every network its start registers (the startup
+    /// networks and those waiting for forced restores), pending or not;
+    /// never cleared. The UI's standalone view never registers its own
+    /// network on such an orchestrator
+    /// ([`NodeState::ui_may_register_standalone`]).
+    pub startup_networks: BTreeSet<String>,
     /// Orchestrator: why each pending startup network could not be built
     /// yet, and when it is tried again (cluster status and metrics).
     pub startup_failures: BTreeMap<String, StartupFailureRecord>,
@@ -12257,6 +12336,22 @@ impl NodeState {
         !self.placement_hold.startup
             && !self.startup_pending.contains(network_id)
             && !self.network_registry.contains_key(network_id)
+    }
+
+    /// Whether the UI's standalone view may register its own network (the
+    /// UI runner's configuration) in the empty registry: only on an
+    /// orchestrator whose start registers no network. Never while the
+    /// startup networks are being read or are pending, nor at all once this
+    /// orchestrator has startup networks: the UI's fresh configuration
+    /// would take the place of a learned network whose build is still
+    /// being retried, its retries would stop, and its owner backups would
+    /// then overwrite the learned checkpoint.
+    pub fn ui_may_register_standalone(&self) -> bool {
+        self.is_orchestrator
+            && !self.placement_hold.startup
+            && self.startup_networks.is_empty()
+            && self.startup_pending.is_empty()
+            && self.network_registry.is_empty()
     }
 
     /// The startup networks not registered yet, and why (cluster status).
@@ -13348,6 +13443,7 @@ impl DistributedNode {
                 capacity: CapacityState::default(),
                 preload_only_networks: HashSet::new(),
                 startup_pending: BTreeSet::new(),
+                startup_networks: BTreeSet::new(),
                 startup_failures: BTreeMap::new(),
             })),
             system: Arc::new(RwLock::new(System::new_with_specifics(
@@ -19023,6 +19119,7 @@ impl DistributedNode {
         state.network_snapshots.clear();
         state.preload_only_networks.clear();
         state.startup_pending = startup_ids.union(also_pending).cloned().collect();
+        state.startup_networks = state.startup_pending.clone();
         // Pins name networks this orchestrator runs: its startup networks
         // (their layers are checked as each registers) and those it holds
         // backups of (registered when a worker reports them). Bad entries
@@ -19123,15 +19220,26 @@ impl DistributedNode {
     ) {
         let mut ticks = 1u32;
         let mut probe = None;
+        let mut registered_elsewhere = false;
         loop {
             tokio::time::sleep(settings.retry.delay(ticks)).await;
             ticks = ticks.saturating_add(1);
             {
+                // Its own build takes it out of the pending set when it
+                // registers it: only that ends the retries. An entry put in
+                // the registry by anything else while it is pending (the
+                // UI's fresh configuration, a report) is not this network:
+                // it is built again as before, and replaces that entry.
                 let state = self.state.read().await;
-                if !state.startup_pending.contains(&network_id)
-                    || state.network_registry.contains_key(&network_id)
-                {
+                if !state.startup_pending.contains(&network_id) {
                     return;
+                }
+                if state.network_registry.contains_key(&network_id) && !registered_elsewhere {
+                    registered_elsewhere = true;
+                    nm_err!(
+                        "[alert] Startup network {} is in the registry while it is still pending: that entry was not registered by its startup build (a fresh configuration?); it is built again as before, and replaces that entry once built",
+                        network_id
+                    );
                 }
             }
             if let StartupRetry::OnChange(seen) = &retry {
@@ -19431,21 +19539,12 @@ impl DistributedNode {
 
     async fn place_networks_locked(&self) {
         let transition_now = std::time::Instant::now();
-        let (hold_active, first_placement) = {
+        let hold_active = {
             let state = self.state.read().await;
-            (
-                state.placement_hold.startup || state.placement_hold.settle.is_some(),
-                !state.placement_hold.placed
-                    && !state.network_registry.is_empty()
-                    && !state.nodes.is_empty(),
-            )
+            state.placement_hold.startup || state.placement_hold.settle.is_some()
         };
         if hold_active && self.state.write().await.placement_held(transition_now) {
             return;
-        }
-        if first_placement {
-            // From here the startup settle window is never opened again.
-            self.state.write().await.placement_hold.placed = true;
         }
         let autonomous_transition_plans: Vec<_> = {
             let state = self.state.read().await;
@@ -19470,6 +19569,19 @@ impl DistributedNode {
         let mut state = self.state.write().await;
         if !state.is_orchestrator {
             return;
+        }
+        // Checked again, and `placed` set, under the lock this pass places
+        // under: a startup network registered since the check above may
+        // have opened the settle window (refresh_placement_settle), and
+        // once this pass places it is never opened again.
+        if state.placement_held(transition_now) {
+            return;
+        }
+        if !state.placement_hold.placed
+            && !state.network_registry.is_empty()
+            && !state.nodes.is_empty()
+        {
+            state.placement_hold.placed = true;
         }
 
         // Sorted: the planner's home node and every tie are deterministic,
@@ -26438,6 +26550,93 @@ mod tests {
         assert_eq!(budget.used_mb(), 0);
     }
 
+    /// Review of #154 (third round), 1: the holder of the grow token waits
+    /// for its difference at most the budget's grow wait. Then it gives the
+    /// token back and yields (its holder gives its share and text back), so
+    /// the large shares waiting for the token go on; a small one never
+    /// waited; and the yielded resize, taking its larger share first, then
+    /// runs once that fits. Nobody waits holding a share for another.
+    #[test]
+    fn a_growing_share_waits_a_bounded_time_then_yields() {
+        const MB: u64 = 1 << 20;
+        let wait = Duration::from_millis(300);
+        let budget = StartupPrepareBudget::with_grow_wait(100, wait);
+        let mut growing = budget.acquire_share(30 * MB, false);
+        let held = budget.acquire_share(60 * MB, false);
+        let (grown, grew) = std::sync::mpsc::channel();
+        let grower = {
+            let budget = Arc::clone(&budget);
+            std::thread::spawn(move || {
+                let started = std::time::Instant::now();
+                let growth = budget.grow(&mut growing, 70 * MB, false);
+                grown.send((growth, started.elapsed())).expect("test alive");
+                growing
+            })
+        };
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while !budget.growing() {
+            assert!(std::time::Instant::now() < deadline, "never grew");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let (large_granted, large_waited) = std::sync::mpsc::channel();
+        let large = {
+            let budget = Arc::clone(&budget);
+            std::thread::spawn(move || {
+                let permit = budget.acquire_share(10 * MB, false);
+                large_granted.send(()).expect("test alive");
+                permit
+            })
+        };
+        let small = budget.acquire_share(5 * MB, true);
+        assert_eq!(budget.used_mb(), 95, "a small share never waits");
+        let (growth, waited) = grew
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the grow wait is bounded");
+        assert_eq!(growth, StartupGrowth::Yielded);
+        assert!(waited >= wait, "it waited its grow wait: {waited:?}");
+        assert!(!budget.growing(), "the token is given back");
+        // The yielding network gives its share back with its text.
+        drop(grower.join().expect("grower thread"));
+        let large = {
+            large_waited
+                .recv_timeout(Duration::from_secs(10))
+                .expect("the large share waiting for the token goes on");
+            large.join().expect("large share thread")
+        };
+        assert_eq!(budget.used_mb(), 75);
+        // Built again, the yielded network takes its larger share before it
+        // reads its file: it waits holding nothing, until it fits.
+        let (again_granted, again_waited) = std::sync::mpsc::channel();
+        let again = {
+            let budget = Arc::clone(&budget);
+            std::thread::spawn(move || {
+                let mut permit = budget.acquire_share(70 * MB, false);
+                let growth = budget.grow(&mut permit, 70 * MB, false);
+                again_granted.send(growth).expect("test alive");
+                permit
+            })
+        };
+        assert!(
+            again_waited
+                .recv_timeout(Duration::from_millis(100))
+                .is_err()
+        );
+        drop(held);
+        drop(small);
+        assert_eq!(
+            again_waited
+                .recv_timeout(Duration::from_secs(10))
+                .expect("it fits once the others are back"),
+            StartupGrowth::Grown,
+            "its resize then needs no more"
+        );
+        let again = again.join().expect("rebuild thread");
+        assert_eq!(budget.used_mb(), 80);
+        drop(again);
+        drop(large);
+        assert_eq!(budget.used_mb(), 0);
+    }
+
     /// Review of #154 (second round), B: a resize decodes the whole
     /// checkpoint, and its share grows first. The growing share keeps what
     /// it holds (its text) and waits only for the difference, holding the
@@ -26956,6 +27155,173 @@ mod tests {
         assert!(!state.startup_failures.contains_key("nao_0"));
         assert!(!state.network_registry.contains_key("gone"));
         assert!(!state.auto_registers("gone"));
+    }
+
+    /// Review of #154 (third round), MUST b: a pending startup network
+    /// that something else put in the registry (the UI's standalone view
+    /// did, with its fresh configuration) is still built: only its own
+    /// build ends its retries, and its entry replaces that one. Its owner
+    /// backups never overwrite the learned checkpoint with a fresh network.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_pending_network_in_the_registry_is_still_built() {
+        let (_, checkpoint) = grown_test_snapshot();
+        let node = orchestrator_starting(&["nao_0"]).await;
+        let attempts = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let (proceed, retries_wait) = std::sync::mpsc::channel::<()>();
+        let retries_wait = Arc::new(std::sync::Mutex::new(retries_wait));
+        let outcome = node
+            .run_startup_network("nao_0".to_owned(), STARTUP_REGISTRATION, None, {
+                let attempts = Arc::clone(&attempts);
+                let checkpoint = checkpoint.clone();
+                prepare_with(move || {
+                    let attempt = attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                    if attempt > 1 {
+                        let _ = retries_wait
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .recv();
+                    }
+                    if attempt < 3 {
+                        return Err(StartupBuildFailure::backoff(
+                            StartupFailureKind::FilesMissing,
+                            "not mounted yet",
+                        ));
+                    }
+                    Ok(prepare_startup_network(
+                        startup_network("nao_0", &checkpoint),
+                        HOLD_EVERY_STARTUP_SNAPSHOT,
+                    ))
+                })
+            })
+            .await;
+        assert_eq!(outcome, StartupOutcome::Retrying);
+        let fresh = "{\"fresh\": true}".to_owned();
+        node.state.write().await.network_registry.insert(
+            "nao_0".to_owned(),
+            proto::NetworkStatus {
+                network_id: "nao_0".to_owned(),
+                config_json: fresh.clone(),
+                ..Default::default()
+            },
+        );
+        for _ in 0..2 {
+            proceed.send(()).expect("retries alive");
+        }
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        while node.state.read().await.startup_pending.contains("nao_0") {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "its retries stopped at the entry it did not register (attempts: {})",
+                attempts.load(std::sync::atomic::Ordering::SeqCst)
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 3);
+        let state = node.state.read().await;
+        let registered = &state.network_registry["nao_0"];
+        assert_ne!(registered.config_json, fresh, "its own build replaced it");
+        assert_eq!(
+            registered.num_layers,
+            startup_network("nao_0", &checkpoint).num_layers
+        );
+        assert!(!state.startup_failures.contains_key("nao_0"));
+    }
+
+    /// Review of #154 (third round), MUST a: the UI's standalone view
+    /// registers its own network (the UI runner's fresh configuration) in
+    /// an empty registry only on an orchestrator whose start registers no
+    /// network: never while the startup networks are read or pending, nor
+    /// once this orchestrator has startup networks, even when the registry
+    /// is empty again.
+    #[tokio::test]
+    async fn the_ui_never_registers_its_network_in_place_of_a_startup_network() {
+        let plain = DistributedNode::new("orch".to_owned(), true);
+        assert!(plain.state.read().await.ui_may_register_standalone());
+        let worker = DistributedNode::new("node".to_owned(), false);
+        assert!(!worker.state.read().await.ui_may_register_standalone());
+
+        let node = DistributedNode::new("orch".to_owned(), true);
+        node.hold_placement_for_startup().await;
+        assert!(
+            !node.state.read().await.ui_may_register_standalone(),
+            "not while the startup networks are being read"
+        );
+        node.begin_startup_registration(
+            &BTreeSet::from(["shared".to_owned()]),
+            &BTreeSet::new(),
+            LayerPins::default(),
+        )
+        .await;
+        {
+            let state = node.state.read().await;
+            assert!(state.network_registry.is_empty());
+            assert!(
+                !state.ui_may_register_standalone(),
+                "not while a startup network is pending"
+            );
+        }
+        let (_, checkpoint) = grown_test_snapshot();
+        assert_eq!(
+            node.run_startup_network(
+                "shared".to_owned(),
+                STARTUP_REGISTRATION,
+                None,
+                prepares("shared", &checkpoint),
+            )
+            .await,
+            StartupOutcome::Registered
+        );
+        let mut state = node.state.write().await;
+        assert!(state.startup_pending.is_empty());
+        state.network_registry.clear();
+        assert!(
+            !state.ui_may_register_standalone(),
+            "nor once this orchestrator has startup networks"
+        );
+    }
+
+    /// Review of #154 (third round), 5: a startup input file replaced by
+    /// another of the same length and modification time (a rename), or
+    /// rewritten in place with its modification time set back, is seen as
+    /// changed (its inode, its status change time).
+    #[cfg(unix)]
+    #[test]
+    fn a_replaced_startup_file_with_the_same_length_and_mtime_is_a_change() {
+        let dir = std::env::temp_dir().join(format!("nm-fingerprint-{}", fastrand::u64(..)));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("net.json");
+        std::fs::write(&path, "aaaa").unwrap();
+        let mtime = std::fs::metadata(&path).unwrap().modified().unwrap();
+        let seen = StartupInputFingerprint::of([path.clone()]);
+        assert_eq!(seen.current(), seen);
+
+        let replacement = dir.join("net.json.new");
+        std::fs::write(&replacement, "bbbb").unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&replacement)
+            .unwrap()
+            .set_modified(mtime)
+            .unwrap();
+        std::fs::rename(&replacement, &path).unwrap();
+        let metadata = std::fs::metadata(&path).unwrap();
+        assert_eq!((metadata.len(), metadata.modified().unwrap()), (4, mtime));
+        let renamed = seen.current();
+        assert_ne!(renamed, seen, "another inode");
+
+        // Coarse kernel timestamps: the rewrite lands in a later tick.
+        std::thread::sleep(Duration::from_millis(50));
+        std::fs::write(&path, "cccc").unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(mtime)
+            .unwrap();
+        let metadata = std::fs::metadata(&path).unwrap();
+        assert_eq!((metadata.len(), metadata.modified().unwrap()), (4, mtime));
+        assert_ne!(seen.current(), renamed, "its status change time moved");
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// Review of #154 (second round), A: a startup network whose files were
@@ -36894,6 +37260,7 @@ mod central_backup_tests {
         // recorded placement and reloads nobody.
         let config = OwnerBackupConfig::with_root(root.clone());
         let held_path = crate::central_backup::startup_restore_path(&config, "net")
+            .expect("the catalog is readable")
             .expect("restored from the owner backups");
         assert!(
             held_path == crate::central_backup::entry_path(&root, "net", &a)
