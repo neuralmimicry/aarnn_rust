@@ -32,10 +32,13 @@
 //!     ([`crate::node_loads::usable_share_of_headroom`]) covers the network's
 //!     whole load, less every load queued for that node and not yet reported
 //!     applied;
-//!   - else the candidates whose headroom covers the load once their queued
-//!     loads are done: their load budget queues it behind them, which pauses
-//!     nothing that runs (loading must never block or pause the shared
-//!     brain, so waiting in another node's queue beats sharing its node);
+//!   - else the candidates that could hold it once their queued loads are
+//!     done, beside the runners those loads leave ([`room_for`]): their
+//!     load budget queues it behind them, which pauses nothing that runs
+//!     (loading must never block or pause the shared brain, so waiting in
+//!     another node's queue beats sharing its node). An import under way
+//!     counts with what it will give back ([`node_memory`]), and every
+//!     queued load with what its runner keeps;
 //!   - only when no other candidate could hold it at all does it share the
 //!     protected node (one node, or every other node too small).
 //!
@@ -195,17 +198,86 @@ pub fn usable_memory(resources: &Resources) -> Option<u64> {
     })
 }
 
+/// A node's memory for loads, from its heartbeats.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NodeMemory {
+    /// What loads may take now: [`usable_memory`].
+    pub usable: u64,
+    /// What the loads running on the node have already taken of the
+    /// memory it had for loads, which they give back when they end (their
+    /// runners then take their steady footprint, counted in
+    /// [`QueuedLoads::steady`]).
+    pub released: u64,
+}
+
+/// A node's memory for loads: [`usable_memory`] now, and what its running
+/// loads will give back. `idle_usable` is its usable memory as of its last
+/// heartbeat with no load running: what the running loads have taken is
+/// the drop since then, at most their estimated peaks
+/// (`load_bytes_running`). Without that sample (an orchestrator restarted
+/// while the node loaded) they are taken to hold their whole peaks. A load
+/// that ended while another ran is in neither the sample nor the queue, so
+/// the sample can be high by its steady footprint; the peaks bound it.
+/// `None` when the node reports no memory limit.
+pub fn node_memory(resources: &Resources, idle_usable: Option<u64>) -> Option<NodeMemory> {
+    let usable = usable_memory(resources)?;
+    let released = if resources.loads_running > 0 {
+        idle_usable
+            .map_or(resources.load_bytes_running, |idle| {
+                idle.saturating_sub(usable)
+            })
+            .min(resources.load_bytes_running)
+    } else {
+        0
+    };
+    Some(NodeMemory { usable, released })
+}
+
+/// The loads queued for a node and not yet reported applied (waiting,
+/// fetching or importing), together.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct QueuedLoads {
+    /// Their estimated peaks, as the node's load budget charges them.
+    pub peak: u64,
+    /// What their runners keep once they are applied.
+    pub steady: u64,
+}
+
+impl QueuedLoads {
+    /// A load with this estimated peak and steady footprint (at most the
+    /// peak; unknown: the peak).
+    pub fn of(peak: u64, steady: Option<u64>) -> Self {
+        Self {
+            peak,
+            steady: steady.map_or(peak, |steady| steady.min(peak)),
+        }
+    }
+}
+
+impl std::ops::Add for QueuedLoads {
+    type Output = Self;
+
+    fn add(self, other: Self) -> Self {
+        Self {
+            peak: self.peak.saturating_add(other.peak),
+            steady: self.steady.saturating_add(other.steady),
+        }
+    }
+}
+
 /// Whether a node can take a large network's whole load.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Room {
-    /// Now: its usable headroom covers the load beside every load already
-    /// queued for it (or it reports no memory limit, or it holds the
-    /// network already).
+    /// Now: its usable memory covers the load beside the peaks of every
+    /// load already queued for it (or it reports no memory limit, or it
+    /// holds the network already).
     Now,
-    /// Once its queued loads are done: its usable headroom covers the load,
-    /// not beside them. Its load budget queues it.
+    /// Once its queued loads are done: its usable memory, with what its
+    /// running loads give back and less what all its queued loads keep,
+    /// covers the load. Its load budget queues it, and then starts it
+    /// alone.
     Queued,
-    /// Not even with nothing else loading.
+    /// Not even once its queued loads are done.
     Never,
 }
 
@@ -307,15 +379,30 @@ pub fn prefer_off_protected(
     }
 }
 
-/// Whether a node with `usable` memory for loads (`None`: unknown, no limit
-/// reported) and `queued` bytes of loads queued for it can take a load of
-/// `need` bytes.
-pub fn room_for(usable: Option<u64>, queued: u64, need: u64) -> Room {
-    match usable {
-        None => Room::Now,
-        Some(usable) if usable.saturating_sub(queued) >= need => Room::Now,
-        Some(usable) if usable >= need => Room::Queued,
-        Some(_) => Room::Never,
+/// Whether a node with `memory` for loads (`None`: unknown, no limit
+/// reported) and `queued` loads queued for it can take a load whose peak
+/// is `need`. Now: beside the queued loads' peaks, as its load budget
+/// would admit it (an import under way is in `usable` in part as well, so
+/// it counts twice until it ends, as in that budget: it errs toward
+/// waiting). Queued: after them, beside the runners they leave. The load
+/// budget starts the oldest waiting load alone even when it does not fit,
+/// so a node judged by its peaks alone could take a load into memory
+/// pressure behind a queue.
+pub fn room_for(memory: Option<NodeMemory>, queued: QueuedLoads, need: u64) -> Room {
+    let Some(memory) = memory else {
+        return Room::Now;
+    };
+    if memory.usable.saturating_sub(queued.peak) >= need {
+        return Room::Now;
+    }
+    let after = memory
+        .usable
+        .saturating_add(memory.released)
+        .saturating_sub(queued.steady);
+    if after >= need {
+        Room::Queued
+    } else {
+        Room::Never
     }
 }
 
@@ -453,14 +540,106 @@ mod tests {
     #[test]
     fn room_is_judged_for_the_whole_load_now_or_after_the_queue() {
         let gib = 1u64 << 30;
+        let idle = |usable| {
+            Some(NodeMemory {
+                usable,
+                released: 0,
+            })
+        };
+        let queued = |peak, steady| QueuedLoads::of(peak, Some(steady));
         assert_eq!(
-            room_for(None, 9 * gib, 4 * gib),
+            room_for(None, queued(9 * gib, 9 * gib), 4 * gib),
             Room::Now,
             "no limit reported"
         );
-        assert_eq!(room_for(Some(8 * gib), 4 * gib, 4 * gib), Room::Now);
-        assert_eq!(room_for(Some(8 * gib), 5 * gib, 4 * gib), Room::Queued);
-        assert_eq!(room_for(Some(3 * gib), 0, 4 * gib), Room::Never);
+        assert_eq!(
+            room_for(idle(8 * gib), queued(4 * gib, 2 * gib), 4 * gib),
+            Room::Now
+        );
+        // Not beside a queued 5 GiB peak, but beside the 2 GiB it keeps.
+        assert_eq!(
+            room_for(idle(8 * gib), queued(5 * gib, 2 * gib), 4 * gib),
+            Room::Queued
+        );
+        // Review of #155, round 2, item 2: what the queued loads keep counts
+        // once they are done.
+        assert_eq!(
+            room_for(idle(8 * gib), queued(5 * gib, 5 * gib), 4 * gib),
+            Room::Never
+        );
+        assert_eq!(
+            room_for(idle(3 * gib), QueuedLoads::default(), 4 * gib),
+            Room::Never
+        );
+        // Round 2, item 1: an import under way has taken 4 GiB of the node's
+        // memory and gives back all but the 1 GiB its runner keeps.
+        let importing = Some(NodeMemory {
+            usable: 3 * gib,
+            released: 4 * gib,
+        });
+        assert_eq!(
+            room_for(importing, queued(4 * gib, gib), 4 * gib),
+            Room::Queued
+        );
+        assert_eq!(
+            room_for(
+                Some(NodeMemory {
+                    usable: 3 * gib,
+                    released: 0
+                }),
+                queued(4 * gib, gib),
+                4 * gib
+            ),
+            Room::Never,
+            "without what the import gives back"
+        );
+        // An unknown steady footprint counts as the whole peak.
+        assert_eq!(QueuedLoads::of(4 * gib, None).steady, 4 * gib);
+        assert_eq!(QueuedLoads::of(4 * gib, Some(9 * gib)).steady, 4 * gib);
+    }
+
+    #[test]
+    fn what_running_loads_give_back_is_what_they_took_since_the_node_was_idle() {
+        let gib = 1u64 << 30;
+        let limit = 32 * gib;
+        let warn = crate::monitor::memory_warn_band_bytes(Some(limit));
+        // Headroom whose usable share is `usable`.
+        let headroom = |usable: u64| warn + usable / 80 * 100;
+        let resources = |usable, loads_running, load_bytes_running| Resources {
+            memory_limit_bytes: limit,
+            memory_headroom_bytes: headroom(usable),
+            loads_running,
+            load_bytes_running,
+            ..Default::default()
+        };
+        let now = |r: &Resources| usable_memory(r).expect("a limit");
+        // Nothing running: nothing to give back, whatever the sample.
+        let idle = resources(8 * gib, 0, 0);
+        assert_eq!(
+            node_memory(&idle, Some(12 * gib)).map(|m| m.released),
+            Some(0)
+        );
+        // An import with a 4 GiB peak has taken 3 GiB since the idle sample.
+        let busy = resources(5 * gib, 1, 4 * gib);
+        let sample = now(&busy) + 3 * gib;
+        assert_eq!(
+            node_memory(&busy, Some(sample)),
+            Some(NodeMemory {
+                usable: now(&busy),
+                released: 3 * gib
+            })
+        );
+        // At most its peak (the sample predates other growth too).
+        assert_eq!(
+            node_memory(&busy, Some(now(&busy) + 9 * gib)).map(|m| m.released),
+            Some(4 * gib)
+        );
+        // A sample below the current memory: nothing taken.
+        assert_eq!(node_memory(&busy, Some(gib)).map(|m| m.released), Some(0));
+        // No sample: the whole peak.
+        assert_eq!(node_memory(&busy, None).map(|m| m.released), Some(4 * gib));
+        // No limit reported: unknown.
+        assert_eq!(node_memory(&Resources::default(), None), None);
     }
 
     #[test]
