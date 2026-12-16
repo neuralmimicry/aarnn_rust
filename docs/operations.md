@@ -133,7 +133,10 @@ loads). **The floor is required.** A detected GPU is not spare until
 `gail_floor_mib not configured; set 0 explicitly on hosts without Gail`). Set
 it to the VRAM Gail's largest model needs on every GPU host that runs Gail
 (sm00, sm01, n1sdp) and to an explicit `0` on GPU hosts without Gail; the
-swarmhpc role writes it. A host may instead give a floor per GPU in
+swarmhpc role writes it. A floor of `0` on a GPU where Gail runs or ran in
+the last `gail_memory_secs` makes it not spare (`gail_floor_mib is 0 but
+Gail runs on this GPU; set its model size`), so a template default such as
+`{{ floor | default(0) }}` cannot satisfy the requirement unnoticed. A host may instead give a floor per GPU in
 `gail_floor_mib_by_gpu`, keyed by UUID or index: once that table has an entry
 the global floor is not used, every detected GPU needs its own entry, and a
 key that matches no detected GPU (a mistyped UUID) makes nothing spare.
@@ -159,6 +162,13 @@ processes (Xorg, a Webots or other OpenGL window), so when compute processes
 leave more than `max_unaccounted_mib` unexplained nm-gpu also reads
 `nvidia-smi -q -x` and counts the graphics processes it lists; one whose
 memory the driver reports as N/A stays unexplained, so that GPU fails safe.
+The report is parsed as strict XML: output that is not well-formed (a
+process name with an unescaped `<` or `&`, a truncated report), a field
+repeated within a process or GPU, an element inside a field, or a process
+or GPU listed twice leaves the graphics processes unknown, and the GPU stays
+blocked. Because a name that closes its own entry can still add well-formed
+fake ones, the whole report is also rejected when a listed process has `<`
+or `>` in its name or command line, or its command line cannot be read.
 A compute process nm-gpu cannot identify (no
 pid or no process name from nvidia-smi, and no readable proc entry) counts as
 a resizing server. llama-server and ollama processes are always Gail's; so is
@@ -176,7 +186,11 @@ Gail's servers are resident, so run simulators that ask nm-gpu on the host or
 in a recognised container. The policy file is `/etc/neuralmimicry/nm-gpu.toml`
 (example in `/usr/share/doc/aarnn-rust/nm-gpu.toml.example`); it must be
 readable by the programs that ask, because an unreadable or invalid file makes
-nothing spare.
+nothing spare. `NM_GPU_CONFIG`, `NM_GPU_RUN_DIR`, `NM_GPU_PROC_ROOT`,
+`NM_GPU_NVIDIA_SMI` and `NM_GPU_CONTAINER` replace a policy input (test
+fixtures, and the container declaration above); whenever one is set, nm-gpu
+names it once on stderr and in `nm-gpu status`, so a value a service
+inherited cannot change the policy unnoticed.
 
 Leases and release requests live in `/run/nm-gpu` (mode 1777, created with a
 root-owned 0644 `arbiter.lock` by `/usr/lib/tmpfiles.d/nm-gpu.conf`; the
