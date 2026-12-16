@@ -28,7 +28,13 @@
 //! payload as another user). So no user can plant leases that block the GPU
 //! for others or that get a root `release-request` to signal someone else's
 //! process. A file of the caller's name planted by another user makes the
-//! caller's writes fail loudly rather than read the planted contents.
+//! caller's writes fail loudly rather than read the planted contents. Files
+//! are opened without following links and without blocking, checked on the
+//! open descriptor and read up to [`MAX_FILE_BYTES`].
+//!
+//! Each lease records its pid's start time, so a lease does not pass to an
+//! unrelated process that later gets the same pid. A missing or unreadable
+//! directory is an error, never "no leases": callers then refuse the GPU.
 
 use crate::host::{Host, current_uid, unix_now, unix_now_ms};
 use serde::{Deserialize, Serialize};
@@ -61,6 +67,11 @@ pub struct Lease {
     pub time_unix: u64,
     #[serde(default)]
     pub notify: Notify,
+    /// The pid's start time (clock ticks after boot, `/proc/<pid>/stat`
+    /// field 22) when the lease was taken: the lease counts only while the
+    /// pid still has it, so a reused pid does not inherit the lease.
+    #[serde(default)]
+    pub start_time: Option<u64>,
 }
 
 /// One release request.
@@ -87,6 +98,13 @@ impl ReleaseRequest {
         });
         purpose_ok && device_ok
     }
+
+    /// `true` when this request names the GPU (`index`, `uuid`) or every GPU.
+    pub fn applies_to_device(&self, index: u32, uuid: &str) -> bool {
+        self.device
+            .as_deref()
+            .is_none_or(|d| d == uuid || d == index.to_string())
+    }
 }
 
 /// Outcome of [`LeaseStore::request_release`].
@@ -111,6 +129,8 @@ pub const LOCK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10)
 pub const MAX_FUTURE_SECS: u64 = 60;
 /// At most this many requests are kept per user.
 const RELEASE_KEEP_MAX: usize = 64;
+/// Files in the shared directory larger than this are ignored.
+pub const MAX_FILE_BYTES: u64 = 1024 * 1024;
 
 /// Gail's VRAM on one GPU as last observed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -163,39 +183,40 @@ impl LeaseStore {
         self.dir.join(format!("{prefix}-{}{suffix}", current_uid()))
     }
 
-    /// The files `<prefix>-<uid><suffix>` that really belong to `<uid>`, with
-    /// that uid: regular files owned by the uid in their name. Anything else
-    /// may have been planted by another user and is ignored.
-    fn owned_files(&self, prefix: &str, suffix: &str) -> Vec<(u32, PathBuf)> {
-        let Ok(entries) = std::fs::read_dir(&self.dir) else {
-            return Vec::new();
-        };
-        let mut files: Vec<(u32, PathBuf)> = entries
-            .flatten()
-            .filter_map(|entry| {
-                let name = entry.file_name();
-                let uid = name
-                    .to_str()?
-                    .strip_prefix(prefix)?
-                    .strip_prefix('-')?
-                    .strip_suffix(suffix)?
-                    .parse::<u32>()
-                    .ok()?;
-                let path = entry.path();
-                (file_owner(&path) == Some(uid)).then_some((uid, path))
-            })
-            .collect();
-        files.sort();
-        files
+    /// The contents of every file `<prefix>-<uid><suffix>` that really
+    /// belongs to `<uid>`, with that uid: regular files owned by the uid in
+    /// their name, read through [`read_owned`]. Anything else may have been
+    /// planted by another user and is ignored. A missing or unreadable
+    /// directory is an error.
+    fn owned_files(&self, prefix: &str, suffix: &str) -> std::io::Result<Vec<(u32, Vec<u8>)>> {
+        let entries = std::fs::read_dir(&self.dir).map_err(|error| {
+            std::io::Error::new(error.kind(), format!("{}: {error}", self.dir.display()))
+        })?;
+        let mut names: Vec<(u32, PathBuf)> = Vec::new();
+        for entry in entries {
+            let entry = entry?;
+            let name = entry.file_name();
+            let Some(uid) = name
+                .to_str()
+                .and_then(|n| n.strip_prefix(prefix))
+                .and_then(|n| n.strip_prefix('-'))
+                .and_then(|n| n.strip_suffix(suffix))
+                .and_then(|n| n.parse::<u32>().ok())
+            else {
+                continue;
+            };
+            names.push((uid, entry.path()));
+        }
+        names.sort();
+        Ok(names
+            .into_iter()
+            .filter_map(|(uid, path)| read_owned(&path, uid).map(|bytes| (uid, bytes)))
+            .collect())
     }
 
     /// The caller's own file, when it is really the caller's.
     fn read_own(&self, prefix: &str, suffix: &str) -> Option<Vec<u8>> {
-        let path = self.own_file(prefix, suffix);
-        if file_owner(&path) != Some(current_uid()) {
-            return None;
-        }
-        std::fs::read(path).ok()
+        read_owned(&self.own_file(prefix, suffix), current_uid())
     }
 
     /// Take the arbiter lock (blocks until it is free).
@@ -210,18 +231,52 @@ impl LeaseStore {
     ) -> std::io::Result<ArbiterLock> {
         self.ensure_dir()?;
         let path = self.dir.join("arbiter.lock");
-        let file = match std::fs::OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .read(true)
-            .write(true)
-            .open(&path)
+        let mut options = std::fs::OpenOptions::new();
+        options.create(true).truncate(false).read(true).write(true);
+        #[cfg(unix)]
         {
+            use std::os::unix::fs::OpenOptionsExt;
+            // Never through a planted link; 0644 so every user can open it.
+            options
+                .mode(0o644)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+        }
+        let file = match options.open(&path) {
             Ok(file) => file,
             // Created by another user (0644): a read-only descriptor can
             // still hold the lock.
-            Err(_) => std::fs::File::open(&path)?,
+            Err(_) => {
+                let mut read_only = std::fs::OpenOptions::new();
+                read_only.read(true);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::OpenOptionsExt;
+                    read_only.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+                }
+                read_only.open(&path).map_err(|error| {
+                    std::io::Error::new(
+                        error.kind(),
+                        format!("{}: {error} (its owner must make it 0644)", path.display()),
+                    )
+                })?
+            }
         };
+        let meta = file.metadata()?;
+        if !meta.file_type().is_file() {
+            return Err(std::io::Error::other(format!(
+                "{} is not a regular file",
+                path.display()
+            )));
+        }
+        // The creator's umask (077, say) strips bits from the mode given at
+        // creation: set 0644 explicitly or other users are locked out.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{MetadataExt, PermissionsExt};
+            if meta.uid() == current_uid() && meta.mode() & 0o777 != 0o644 {
+                file.set_permissions(std::fs::Permissions::from_mode(0o644))?;
+            }
+        }
         #[cfg(unix)]
         {
             use std::os::fd::AsRawFd;
@@ -252,28 +307,31 @@ impl LeaseStore {
 
     /// Every user's leases, stale ones included (only those in a file owned
     /// by the lease's own uid).
-    pub fn all_leases(&self) -> Vec<Lease> {
-        self.owned_files("leases", ".json")
+    pub fn all_leases(&self) -> std::io::Result<Vec<Lease>> {
+        Ok(self
+            .owned_files("leases", ".json")?
             .into_iter()
-            .filter_map(|(uid, path)| {
-                let bytes = std::fs::read(path).ok()?;
+            .filter_map(|(uid, bytes)| {
                 let leases = serde_json::from_slice::<Vec<Lease>>(&bytes).ok()?;
                 Some(leases.into_iter().filter(move |lease| lease.uid == uid))
             })
             .flatten()
-            .collect()
+            .collect())
     }
 
-    /// Every user's leases whose holder is still running. An ordinary user's
+    /// Every user's leases whose holder is still running: the same process
+    /// (pid and start time) as when the lease was taken. An ordinary user's
     /// lease counts only while its pid is that user's; root's may name any.
-    pub fn live_leases(&self, host: &Host) -> Vec<Lease> {
-        self.all_leases()
+    pub fn live_leases(&self, host: &Host) -> std::io::Result<Vec<Lease>> {
+        Ok(self
+            .all_leases()?
             .into_iter()
             .filter(|lease| {
                 host.pid_owner(lease.pid)
                     .is_some_and(|owner| lease.uid == 0 || owner == lease.uid)
+                    && host.pid_start_time(lease.pid) == lease.start_time
             })
-            .collect()
+            .collect())
     }
 
     fn own_leases(&self) -> Vec<Lease> {
@@ -321,12 +379,14 @@ impl LeaseStore {
 
     /// Ask lease holders to give their GPU back: write the caller's request
     /// file (polled by every holder) and SIGUSR2 the live holders that asked
-    /// for a signal.
+    /// for a signal, except pids `never_signal` names (Gail's servers, which
+    /// do not handle SIGUSR2 and would die).
     pub fn request_release(
         &self,
         host: &Host,
         purpose: Option<&str>,
         device: Option<&str>,
+        never_signal: &dyn Fn(u32) -> bool,
     ) -> std::io::Result<ReleaseReport> {
         self.ensure_dir()?;
         let request = ReleaseRequest {
@@ -357,11 +417,16 @@ impl LeaseStore {
             request_file: path.display().to_string(),
             ..ReleaseReport::default()
         };
-        for lease in self.live_leases(host) {
+        for lease in self.live_leases(host)? {
             if !request.applies_to(&lease.purpose, Some(lease.device_index), Some(&lease.uuid)) {
                 continue;
             }
-            if lease.notify == Notify::Signal {
+            if lease.notify == Notify::Signal && never_signal(lease.pid) {
+                report.signal_errors.push((
+                    lease.pid,
+                    "not signalled: the pid is (or may be) one of Gail's processes".to_string(),
+                ));
+            } else if lease.notify == Notify::Signal {
                 match signal_usr2(host, lease.pid) {
                     Ok(()) => report.signalled.push(lease.pid),
                     Err(error) => report.signal_errors.push((lease.pid, error)),
@@ -381,33 +446,40 @@ impl LeaseStore {
         index: Option<u32>,
         uuid: Option<&str>,
     ) -> Option<ReleaseRequest> {
-        self.owned_files("release", ".req")
+        self.release_requests_since(since_unix_ms)
+            .unwrap_or_default()
             .into_iter()
-            .filter_map(|(uid, path)| {
-                let bytes = std::fs::read(path).ok()?;
-                Some(
-                    parse_requests(&bytes)
-                        .into_iter()
-                        .filter(move |request| request.uid == uid),
-                )
-            })
-            .flatten()
-            .filter(|request| request.time_unix_ms > since_unix_ms)
-            .filter(|request| request.time_unix_ms <= unix_now_ms() + MAX_FUTURE_SECS * 1000)
             .filter(|request| request.applies_to(purpose, index, uuid))
             .max_by_key(|request| request.time_unix_ms)
     }
 
+    /// Every user's release requests made after `since_unix_ms` (and not
+    /// in the future).
+    pub fn release_requests_since(
+        &self,
+        since_unix_ms: u64,
+    ) -> std::io::Result<Vec<ReleaseRequest>> {
+        let latest = unix_now_ms() + MAX_FUTURE_SECS * 1000;
+        Ok(self
+            .owned_files("release", ".req")?
+            .into_iter()
+            .flat_map(|(uid, bytes)| {
+                parse_requests(&bytes)
+                    .into_iter()
+                    .filter(move |request| request.uid == uid)
+            })
+            .filter(|request| request.time_unix_ms > since_unix_ms)
+            .filter(|request| request.time_unix_ms <= latest)
+            .collect())
+    }
+
     /// Gail's remembered VRAM per GPU UUID: the largest observation of any
     /// user that is younger than `max_age_secs`.
-    pub fn gail_seen(&self, max_age_secs: u64) -> BTreeMap<String, GailSeen> {
+    pub fn gail_seen(&self, max_age_secs: u64) -> std::io::Result<BTreeMap<String, GailSeen>> {
         let now = unix_now();
         let mut merged: BTreeMap<String, GailSeen> = BTreeMap::new();
-        for (_, path) in self.owned_files("gail-seen", ".json") {
-            let Some(map) = std::fs::read(&path)
-                .ok()
-                .and_then(|b| serde_json::from_slice::<BTreeMap<String, GailSeen>>(&b).ok())
-            else {
+        for (_, bytes) in self.owned_files("gail-seen", ".json")? {
+            let Ok(map) = serde_json::from_slice::<BTreeMap<String, GailSeen>>(&bytes) else {
                 continue;
             };
             for (uuid, seen) in map {
@@ -426,16 +498,21 @@ impl LeaseStore {
                     .or_insert(seen);
             }
         }
-        merged
+        Ok(merged)
     }
 
     /// Remember Gail's VRAM now resident per GPU. An observation replaces the
     /// caller's previous one when it is at least as large or the previous one
     /// has expired, so a shrinking or restarting server keeps the larger
-    /// reservation until `max_age_secs` has passed. Best effort.
-    pub fn remember_gail(&self, resident: &BTreeMap<String, u64>, max_age_secs: u64) {
+    /// reservation until `max_age_secs` has passed. A failed write is an
+    /// error: the next caller would not see Gail's reservation.
+    pub fn remember_gail(
+        &self,
+        resident: &BTreeMap<String, u64>,
+        max_age_secs: u64,
+    ) -> std::io::Result<()> {
         if resident.values().all(|&mib| mib == 0) {
-            return;
+            return Ok(());
         }
         let path = self.own_file("gail-seen", ".json");
         let now = unix_now();
@@ -460,12 +537,12 @@ impl LeaseStore {
                 );
             }
         }
-        if map != before
-            && self.ensure_dir().is_ok()
-            && let Ok(bytes) = serde_json::to_vec_pretty(&map)
-        {
-            let _ = write_atomically(&path, &bytes);
+        if map == before {
+            return Ok(());
         }
+        self.ensure_dir()?;
+        let bytes = serde_json::to_vec_pretty(&map).map_err(std::io::Error::other)?;
+        write_atomically(&path, &bytes)
     }
 }
 
@@ -475,6 +552,38 @@ fn parse_requests(bytes: &[u8]) -> Vec<ReleaseRequest> {
     serde_json::from_slice::<Vec<ReleaseRequest>>(bytes)
         .or_else(|_| serde_json::from_slice::<ReleaseRequest>(bytes).map(|r| vec![r]))
         .unwrap_or_default()
+}
+
+/// The contents of `path` when it is a regular file owned by `uid` of at
+/// most [`MAX_FILE_BYTES`]: opened without following a link or blocking (a
+/// planted FIFO), then checked on the descriptor, so the file cannot be
+/// swapped between the check and the read.
+fn read_owned(path: &Path, uid: u32) -> Option<Vec<u8>> {
+    use std::io::Read;
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = options.open(path).ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.file_type().is_file() || meta.len() > MAX_FILE_BYTES {
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if meta.uid() != uid {
+            return None;
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = uid;
+    let mut bytes = Vec::new();
+    file.take(MAX_FILE_BYTES + 1).read_to_end(&mut bytes).ok()?;
+    (bytes.len() as u64 <= MAX_FILE_BYTES).then_some(bytes)
 }
 
 /// The uid owning `path` itself (a link is not followed and counts as no
@@ -595,6 +704,16 @@ mod tests {
         fn dies(&self, pid: u32) {
             let _ = std::fs::remove_dir_all(self.host.proc_root.join(pid.to_string()));
         }
+
+        /// `/proc/<pid>/stat` with start time `start` (field 22) and a
+        /// command name holding spaces and a parenthesis.
+        fn stat(&self, pid: u32, start: u64) {
+            std::fs::write(
+                self.host.proc_root.join(pid.to_string()).join("stat"),
+                format!("{pid} (a b) c) S 1 1 1 0 -1 4194304 0 0 0 0 0 0 0 0 20 0 1 0 {start} 1000 100\n"),
+            )
+            .unwrap();
+        }
     }
 
     impl Drop for Fixture {
@@ -613,6 +732,7 @@ mod tests {
             uid: current_uid(),
             time_unix: unix_now(),
             notify: Notify::File,
+            start_time: None,
         }
     }
 
@@ -623,12 +743,12 @@ mod tests {
         f.alive(200);
         f.store.add(&f.host, lease("aarnn", 100, 512)).unwrap();
         f.store.add(&f.host, lease("webots", 200, 256)).unwrap();
-        assert_eq!(f.store.live_leases(&f.host).len(), 2);
+        assert_eq!(f.store.live_leases(&f.host).unwrap().len(), 2);
         f.dies(200);
-        let live = f.store.live_leases(&f.host);
+        let live = f.store.live_leases(&f.host).unwrap();
         assert_eq!(live.len(), 1);
         assert_eq!(live[0].purpose, "aarnn");
-        assert_eq!(f.store.all_leases().len(), 2);
+        assert_eq!(f.store.all_leases().unwrap().len(), 2);
     }
 
     #[test]
@@ -637,12 +757,12 @@ mod tests {
         f.alive(100);
         f.store.add(&f.host, lease("aarnn", 100, 512)).unwrap();
         f.store.add(&f.host, lease("aarnn", 100, 1024)).unwrap();
-        let live = f.store.live_leases(&f.host);
+        let live = f.store.live_leases(&f.host).unwrap();
         assert_eq!(live.len(), 1);
         assert_eq!(live[0].mib, 1024);
         assert_eq!(f.store.remove(&f.host, "aarnn", Some(999)).unwrap(), 0);
         assert_eq!(f.store.remove(&f.host, "aarnn", None).unwrap(), 1);
-        assert!(f.store.live_leases(&f.host).is_empty());
+        assert!(f.store.live_leases(&f.host).unwrap().is_empty());
     }
 
     #[test]
@@ -658,7 +778,7 @@ mod tests {
         );
         let report = f
             .store
-            .request_release(&f.host, Some("webots"), None)
+            .request_release(&f.host, Some("webots"), None, &|_| false)
             .unwrap();
         assert!(report.matched.is_empty());
         assert!(
@@ -668,7 +788,7 @@ mod tests {
         );
         let report = f
             .store
-            .request_release(&f.host, None, Some("GPU-a"))
+            .request_release(&f.host, None, Some("GPU-a"), &|_| false)
             .unwrap();
         assert_eq!(report.matched.len(), 1);
         // A file-notified holder is never signalled.
@@ -697,7 +817,10 @@ mod tests {
         let mut l = lease("aarnn", 1, 64);
         l.notify = Notify::Signal;
         f.store.add(&f.host, l).unwrap();
-        let report = f.store.request_release(&f.host, None, None).unwrap();
+        let report = f
+            .store
+            .request_release(&f.host, None, None, &|_| false)
+            .unwrap();
         assert!(report.signalled.is_empty());
         assert_eq!(report.signal_errors.len(), 1);
     }
@@ -707,17 +830,17 @@ mod tests {
         let f = Fixture::new("gail");
         let mut now = BTreeMap::new();
         now.insert("GPU-a".to_string(), 8806u64);
-        f.store.remember_gail(&now, 900);
+        f.store.remember_gail(&now, 900).unwrap();
         now.insert("GPU-a".to_string(), 0);
-        f.store.remember_gail(&now, 900);
+        f.store.remember_gail(&now, 900).unwrap();
         assert_eq!(
-            f.store.gail_seen(900).get("GPU-a").map(|s| s.mib),
+            f.store.gail_seen(900).unwrap().get("GPU-a").map(|s| s.mib),
             Some(8806)
         );
         now.insert("GPU-a".to_string(), 5452);
-        f.store.remember_gail(&now, 900);
+        f.store.remember_gail(&now, 900).unwrap();
         assert_eq!(
-            f.store.gail_seen(900).get("GPU-a").map(|s| s.mib),
+            f.store.gail_seen(900).unwrap().get("GPU-a").map(|s| s.mib),
             Some(8806)
         );
         // Expired entries are ignored by readers.
@@ -731,7 +854,7 @@ mod tests {
             },
         );
         std::fs::write(&path, serde_json::to_vec(&old).unwrap()).unwrap();
-        assert!(f.store.gail_seen(900).is_empty());
+        assert!(f.store.gail_seen(900).unwrap().is_empty());
     }
 
     #[test]
@@ -753,7 +876,7 @@ mod tests {
         let mut leases = f.store.own_leases();
         leases.push(forged);
         f.store.write_own_leases(&leases).unwrap();
-        let all = f.store.all_leases();
+        let all = f.store.all_leases().unwrap();
         assert_eq!(all.len(), 1, "{all:?}");
         assert_eq!(all[0].purpose, "aarnn");
         // A release request planted under another uid is not seen either.
@@ -790,7 +913,7 @@ mod tests {
         .unwrap();
         let own = f.store.own_file("leases", ".json");
         std::os::unix::fs::symlink(&target, &own).unwrap();
-        assert!(f.store.all_leases().is_empty());
+        assert!(f.store.all_leases().unwrap().is_empty());
         f.store.add(&f.host, lease("aarnn", 100, 512)).unwrap();
         assert!(
             !std::fs::symlink_metadata(&own)
@@ -798,7 +921,7 @@ mod tests {
                 .file_type()
                 .is_symlink()
         );
-        assert_eq!(f.store.all_leases().len(), 1);
+        assert_eq!(f.store.all_leases().unwrap().len(), 1);
         // The link's target was not written through.
         let kept: Vec<Lease> = serde_json::from_slice(&std::fs::read(&target).unwrap()).unwrap();
         assert_eq!(kept[0].purpose, "x");
@@ -822,10 +945,10 @@ mod tests {
         let store = LeaseStore::for_host(&host);
         // pid 1 (init) belongs to root, the caller's own pid to the caller.
         store.add(&host, lease("forged", 1, 99_999)).unwrap();
-        store
-            .add(&host, lease("mine", std::process::id(), 64))
-            .unwrap();
-        let live = store.live_leases(&host);
+        let mut mine = lease("mine", std::process::id(), 64);
+        mine.start_time = host.pid_start_time(std::process::id());
+        store.add(&host, mine).unwrap();
+        let live = store.live_leases(&host).unwrap();
         let _ = std::fs::remove_dir_all(&root);
         assert_eq!(live.len(), 1, "{live:?}");
         assert_eq!(live[0].purpose, "mine");
@@ -836,10 +959,10 @@ mod tests {
         let f = Fixture::new("tworeq");
         let before = unix_now_ms().saturating_sub(1);
         f.store
-            .request_release(&f.host, Some("webots"), None)
+            .request_release(&f.host, Some("webots"), None, &|_| false)
             .unwrap();
         f.store
-            .request_release(&f.host, Some("aarnn"), None)
+            .request_release(&f.host, Some("aarnn"), None, &|_| false)
             .unwrap();
         for purpose in ["webots", "aarnn"] {
             assert!(
@@ -912,7 +1035,7 @@ mod tests {
             serde_json::to_vec(&planted).unwrap(),
         )
         .unwrap();
-        assert!(f.store.gail_seen(3600).is_empty());
+        assert!(f.store.gail_seen(3600).unwrap().is_empty());
         let request = ReleaseRequest {
             time_unix_ms: far * 1000,
             purpose: None,
@@ -930,5 +1053,61 @@ mod tests {
                 .release_requested_since(0, "aarnn", Some(0), Some("GPU-a"))
                 .is_none()
         );
+    }
+
+    // Review finding 5: a lease passed to whatever process reused its pid.
+    #[test]
+    fn a_reused_pid_does_not_inherit_a_lease() {
+        let f = Fixture::new("reuse");
+        f.alive(100);
+        f.stat(100, 1111);
+        let mut held = lease("webots", 100, 512);
+        held.start_time = f.host.pid_start_time(100);
+        assert_eq!(held.start_time, Some(1111));
+        f.store.add(&f.host, held).unwrap();
+        assert_eq!(f.store.live_leases(&f.host).unwrap().len(), 1);
+        // The holder exited and pid 100 now belongs to another process.
+        f.stat(100, 2222);
+        assert!(f.store.live_leases(&f.host).unwrap().is_empty());
+    }
+
+    // Review finding 3: a missing lease directory read as "no leases".
+    #[test]
+    fn a_missing_lease_directory_is_an_error_not_empty() {
+        let f = Fixture::new("missing");
+        assert!(!f.store.dir().exists());
+        assert!(f.store.live_leases(&f.host).is_err());
+        assert!(f.store.gail_seen(900).is_err());
+        assert!(f.store.release_requests_since(0).is_err());
+    }
+
+    // Review finding 3: a failed write of Gail's VRAM was ignored.
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_gail_memory_write_is_an_error() {
+        if current_uid() == 0 {
+            return; // root writes through a read-only mode
+        }
+        use std::os::unix::fs::PermissionsExt;
+        let f = Fixture::new("gailro");
+        f.store.ensure_dir().unwrap();
+        std::fs::set_permissions(f.store.dir(), std::fs::Permissions::from_mode(0o555)).unwrap();
+        let mut now = BTreeMap::new();
+        now.insert("GPU-a".to_string(), 8806u64);
+        let result = f.store.remember_gail(&now, 900);
+        std::fs::set_permissions(f.store.dir(), std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn an_oversized_file_is_ignored() {
+        let f = Fixture::new("big");
+        f.alive(100);
+        f.store.add(&f.host, lease("aarnn", 100, 512)).unwrap();
+        let path = f.store.own_file("leases", ".json");
+        let mut bytes = std::fs::read(&path).unwrap();
+        bytes.resize(MAX_FILE_BYTES as usize + 1, b' ');
+        std::fs::write(&path, bytes).unwrap();
+        assert!(f.store.all_leases().unwrap().is_empty());
     }
 }

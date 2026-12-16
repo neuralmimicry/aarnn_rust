@@ -11,14 +11,19 @@
 //!
 //! ```text
 //! nm-gpu status [--json]
-//! nm-gpu decide --purpose <name> --need-mib <N> [--json]
+//! nm-gpu lease --purpose <name> --need-mib <N> --pid <pid>
 //!     exit 0: prints `vendor=nvidia device=<index> uuid=<uuid>`
 //!     exit 3: not spare; prints `reason=<why>`
 //!     exit 4: no GPU
-//! nm-gpu lease --purpose <name> --need-mib <N> --pid <pid>
-//! nm-gpu unlease --purpose <name> [--pid <pid>]
+//! nm-gpu unlease --purpose <name> --pid <pid>
 //! nm-gpu release-request [--purpose <name>]
+//! nm-gpu decide --purpose <name> --need-mib <N> [--json]   # advisory only
 //! ```
+//!
+//! Launchers must use `lease`: it decides and records the reservation under
+//! the arbiter lock. `decide` takes no lock and records nothing, so two
+//! launchers deciding at once would both be handed the same VRAM; it answers
+//! "would this be spare now" for status checks and for holders re-checking.
 //!
 //! Detection reads `/proc/driver/nvidia/gpus/*` and runs `nvidia-smi` with a
 //! timeout; it keeps no NVML handle. A host without the NVIDIA driver reports
@@ -41,6 +46,27 @@ pub use policy::{Decision, GpuAssessment, Outcome, Request};
 use serde::Serialize;
 use std::collections::BTreeMap;
 use std::time::Duration;
+
+/// The value, or its default with the error noted in `errors`.
+fn or_note<T: Default>(result: std::io::Result<T>, what: &str, errors: &mut Vec<String>) -> T {
+    result.unwrap_or_else(|error| {
+        errors.push(format!("cannot read {what}: {error}"));
+        T::default()
+    })
+}
+
+/// A process that may be one of Gail's, judged from the proc tree alone
+/// (an unreadable command line counts: it is never signalled).
+fn maybe_gail(host: &Host, config: &Config, pid: u32) -> bool {
+    let cmdline = host.cmdline(pid);
+    let app = ComputeApp {
+        gpu_uuid: String::new(),
+        pid,
+        process_name: host.comm(pid).unwrap_or_default(),
+        used_mib: None,
+    };
+    cmdline.is_none() || policy::is_gail(&app, cmdline.as_deref(), config)
+}
 
 /// Detection, policy and leases for one host.
 #[derive(Clone, Debug)]
@@ -122,18 +148,51 @@ impl Arbiter {
         };
         if !inventory.has_gpu() {
             return policy::decide(
-                &self.inputs(inventory, &[], &BTreeMap::new(), BTreeMap::new()),
+                &self.inputs(inventory, &[], &BTreeMap::new(), BTreeMap::new(), &[], None),
                 request,
             );
         }
-        if inventory.smi_error.is_none() && inventory.apps_error.is_none() {
-            self.store
-                .remember_gail(&self.gail_resident(inventory), self.config.gail_memory_secs);
+        // The lease directory holds other users' leases, Gail's remembered
+        // VRAM and the release requests: when it cannot be read or written,
+        // all of that is unknown and nothing is spare.
+        let mut state_errors: Vec<String> = Vec::new();
+        let dir = self.store.dir().display().to_string();
+        if let Err(error) = self.store.ensure_dir() {
+            state_errors.push(format!("{dir}: {error}"));
         }
-        let seen = self.store.gail_seen(self.config.gail_memory_secs);
-        let leases = self.store.live_leases(&self.host);
+        if inventory.smi_error.is_none()
+            && inventory.apps_error.is_none()
+            && let Err(error) = self
+                .store
+                .remember_gail(&self.gail_resident(inventory), self.config.gail_memory_secs)
+        {
+            state_errors.push(format!("cannot record Gail's VRAM: {error}"));
+        }
+        let seen = or_note(
+            self.store.gail_seen(self.config.gail_memory_secs),
+            "Gail's VRAM",
+            &mut state_errors,
+        );
+        let leases = or_note(
+            self.store.live_leases(&self.host),
+            "the leases",
+            &mut state_errors,
+        );
+        let now = host::unix_now_ms();
+        let hold_ms = self.config.release_hold_secs.min(600) * 1000;
+        let requests = or_note(
+            self.store
+                .release_requests_since(now.saturating_sub(hold_ms)),
+            "the release requests",
+            &mut state_errors,
+        );
+        state_errors.dedup();
+        let state_error = (!state_errors.is_empty()).then(|| state_errors.join("; "));
         let holder_sm = self.holder_sm_share(inventory, request);
-        policy::decide(&self.inputs(inventory, &leases, &seen, holder_sm), request)
+        policy::decide(
+            &self.inputs(inventory, &leases, &seen, holder_sm, &requests, state_error),
+            request,
+        )
     }
 
     fn inputs<'a>(
@@ -142,6 +201,8 @@ impl Arbiter {
         leases: &'a [Lease],
         seen: &'a BTreeMap<String, lease::GailSeen>,
         holder_sm_pct: BTreeMap<u32, u32>,
+        release_requests: &'a [ReleaseRequest],
+        state_error: Option<String>,
     ) -> policy::PolicyInputs<'a> {
         policy::PolicyInputs {
             inventory,
@@ -152,6 +213,9 @@ impl Arbiter {
             cmdline: Box::new(|pid| self.host.effective_cmdline(pid)),
             holder_sm_pct,
             foreign_pid_namespace: self.host.foreign_pid_namespace,
+            release_requests,
+            state_error,
+            now_unix_ms: host::unix_now_ms(),
         }
     }
 
@@ -197,6 +261,14 @@ impl Arbiter {
         device: Option<&str>,
         notify: Notify,
     ) -> std::io::Result<Decision> {
+        // A lease on a pid that is not running (or pid 0) would never count:
+        // refuse it instead of reporting success.
+        if !self.host.pid_alive(pid) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                format!("pid {pid} is not running"),
+            ));
+        }
         // The arbiter ignores a lease whose pid is not its owner's, so it
         // would reserve nothing: refuse it instead of reporting success.
         if !self.host.may_act_for(pid) {
@@ -244,6 +316,7 @@ impl Arbiter {
                     uid: host::current_uid(),
                     time_unix: host::unix_now(),
                     notify,
+                    start_time: self.host.pid_start_time(pid),
                 },
             )?;
         }
@@ -256,14 +329,18 @@ impl Arbiter {
         self.store.remove(&self.host, purpose, pid)
     }
 
-    /// Ask lease holders to give their GPU back.
+    /// Ask lease holders to give their GPU back. Takes no arbiter lock: the
+    /// request file is the caller's own, and Gail's rotation must not wait
+    /// behind a slow lease. Gail's processes are never signalled.
     pub fn release_request(
         &self,
         purpose: Option<&str>,
         device: Option<&str>,
     ) -> std::io::Result<ReleaseReport> {
-        let _lock = self.lock_if_present()?;
-        self.store.request_release(&self.host, purpose, device)
+        self.store
+            .request_release(&self.host, purpose, device, &|pid| {
+                maybe_gail(&self.host, &self.config, pid)
+            })
     }
 
     /// The arbiter lock, when the lease directory exists (without it there
@@ -298,7 +375,7 @@ impl Arbiter {
             driver_version: inventory.driver_version.clone(),
             smi_error: inventory.smi_error.clone(),
             apps_error: inventory.apps_error.clone(),
-            leases: self.store.live_leases(&self.host),
+            leases: self.store.live_leases(&self.host).unwrap_or_default(),
             gpus: inventory.gpus,
             apps: inventory.apps,
             assessments,
@@ -344,5 +421,61 @@ mod tests {
             .expect_err("a lease on another user's pid must be refused");
         assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    // Review finding 5: a release request could SIGUSR2 Gail's server.
+    #[test]
+    fn gails_processes_are_never_signalled() {
+        let root = std::env::temp_dir().join(format!(
+            "nm-gpu-nosignal-gail-{}-{}",
+            std::process::id(),
+            host::unix_now_ms()
+        ));
+        let proc_root = root.join("proc");
+        for (pid, cmdline) in [
+            (100u32, "/opt/llama.cpp/bin/llama-server\0--model\0/m\0"),
+            (101, "webots-bin\0"),
+        ] {
+            std::fs::create_dir_all(proc_root.join(pid.to_string())).unwrap();
+            std::fs::write(proc_root.join(pid.to_string()).join("cmdline"), cmdline).unwrap();
+        }
+        let arbiter = Arbiter::for_host(Host {
+            proc_root,
+            run_dir: root.join("run"),
+            config_path: root.join("absent.toml"),
+            ..Host::default()
+        });
+        for pid in [100, 101] {
+            arbiter
+                .store
+                .add(
+                    &arbiter.host,
+                    Lease {
+                        purpose: "x".into(),
+                        pid,
+                        mib: 1,
+                        uuid: "GPU-a".into(),
+                        device_index: 0,
+                        uid: host::current_uid(),
+                        time_unix: 0,
+                        notify: Notify::Signal,
+                        start_time: None,
+                    },
+                )
+                .unwrap();
+        }
+        let report = arbiter.release_request(None, None).unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(report.matched.len(), 2);
+        let reason = |pid: u32| {
+            report
+                .signal_errors
+                .iter()
+                .find(|(p, _)| *p == pid)
+                .map(|(_, e)| e.clone())
+                .unwrap_or_default()
+        };
+        assert!(reason(100).contains("Gail"), "{report:?}");
+        assert!(!reason(101).contains("Gail"), "{report:?}");
     }
 }

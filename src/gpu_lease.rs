@@ -137,28 +137,22 @@ pub(crate) fn initial() -> Initial {
 /// Lease a spare GPU for this process: `(index, uuid, since)` where `since`
 /// is the time just before the lease (release requests made from then on
 /// apply to us, even while the manager is still being built), or `None`
-/// when nothing is spare. Without a usable lease directory the decision is
-/// still made (Gail keeps priority) but not recorded; a busy arbiter lock
-/// counts as not spare.
+/// when nothing is spare. A lease that cannot be taken or recorded (busy
+/// arbiter lock, unusable lease directory) counts as not spare: without a
+/// recorded lease other launchers would not see our reservation, and nm-gpu
+/// refuses the GPU anyway when it cannot read the leases (Gail keeps
+/// priority).
 fn take(arbiter: &Arbiter, settings: Settings) -> Option<(u32, String, u64)> {
     let pid = std::process::id();
     let since = unix_ms();
     let decision = match arbiter.lease(PURPOSE, settings.need_mib, pid, None, Notify::File) {
         Ok(decision) => decision,
-        Err(error) if error.kind() == std::io::ErrorKind::TimedOut => {
-            nm_log!("[compute.lease] acquired=0 reason={error:?} action=cpu_reference");
-            return None;
-        }
         Err(error) => {
             nm_log!(
-                "[compute.lease] lease_dir_unusable=1 detail={error:?} action=decide_without_lease"
+                "[compute.lease] acquired=0 lease_failed=1 detail={error:?} dir={} action=cpu_reference",
+                arbiter.store.dir().display()
             );
-            arbiter.decide(&Request {
-                purpose: PURPOSE,
-                need_mib: settings.need_mib,
-                holder_pid: Some(pid),
-                device: None,
-            })
+            return None;
         }
     };
     match decision.chosen {

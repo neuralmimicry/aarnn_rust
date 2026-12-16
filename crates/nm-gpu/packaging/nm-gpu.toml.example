@@ -12,6 +12,16 @@
 # a planned model rotation.
 gail_reserve_mib = 0
 
+# VRAM that is Gail's on every GPU whether or not its servers run now: after
+# a reboot (a simulator may start before llama-server), during a model
+# rotation, while the GPU-failover watchdog has Gail on the CPU, and while a
+# server is still loading. max(floor - Gail resident, 0) is reserved. Set it
+# on every GPU host that runs Gail to the VRAM Gail's largest model needs;
+# per GPU with a table keyed by UUID or index:
+#   [gail_floor_mib_by_gpu]
+#   "GPU-e9d13e35-d0a9-4972-9ced-16bc6ae33f4e" = 9000
+gail_floor_mib = 0
+
 # Headroom left free on top of every reservation.
 margin_mib = 1024
 
@@ -28,13 +38,27 @@ deny = []
 allow_with_fit = false
 
 # A compute process is Gail's when its name or command line contains one of
-# these (llama.cpp servers and Gail's training jobs).
-gail_process_match = ["llama-server", "gail-qlora", "gail-train"]
+# these (llama.cpp servers, ollama and Gail's training jobs). Any program
+# named llama-server* or ollama* is Gail's regardless. ollama sizes its
+# layers to the VRAM free when it reloads a model, so like a --fit server it
+# makes its GPU not spare unless allow_with_fit = true.
+gail_process_match = ["llama-server", "ollama", "gail-qlora", "gail-train"]
 
 # Utilisation samples per decision and the gap between them.
 util_samples = 3
 util_interval_ms = 200
 
 # How long Gail's last-seen VRAM stays reserved after its servers disappear
-# (a model rotation restarts them).
+# (a model rotation restarts them). Only the peak of the last 900 s (the
+# default) is remembered, in /run (lost at reboot): gail_floor_mib is what
+# survives a reboot or a long rotation.
 gail_memory_secs = 900
+
+# Used VRAM that the listed compute processes do not account for, above which
+# a GPU is not spare (its owner is invisible, for example from a container).
+max_unaccounted_mib = 1024
+
+# A release request blocks new grants on its GPU for this many seconds (at
+# most 600) unless Gail is resident again first, so VRAM freed for Gail is
+# not handed to the next lease.
+release_hold_secs = 600

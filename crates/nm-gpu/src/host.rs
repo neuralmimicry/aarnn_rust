@@ -111,7 +111,7 @@ impl Host {
         host.foreign_pid_namespace = match std::env::var("NM_GPU_CONTAINER").ok().as_deref() {
             Some("1" | "true" | "yes") => true,
             Some("0" | "false" | "no") => false,
-            _ => host.is_real_proc() && in_container(),
+            _ => host.is_real_proc() && in_container(Path::new("/"), |name| std::env::var_os(name)),
         };
         host
     }
@@ -148,6 +148,28 @@ impl Host {
             let _ = meta;
             Some(0)
         }
+    }
+
+    /// When `pid` started (clock ticks after boot: field 22 of
+    /// `/proc/<pid>/stat`), or `None` when it cannot be read. Together with
+    /// the pid it names one process; a reused pid has another start time.
+    pub fn pid_start_time(&self, pid: u32) -> Option<u64> {
+        if pid == 0 {
+            return None;
+        }
+        let stat =
+            std::fs::read_to_string(self.proc_root.join(pid.to_string()).join("stat")).ok()?;
+        // The command name (field 2) is in parentheses and may contain
+        // spaces or parentheses itself: count from the last ')'.
+        let rest = &stat[stat.rfind(')')? + 1..];
+        rest.split_whitespace().nth(19)?.parse().ok()
+    }
+
+    /// The process name the kernel reports (`/proc/<pid>/comm`).
+    pub fn comm(&self, pid: u32) -> Option<String> {
+        std::fs::read_to_string(self.proc_root.join(pid.to_string()).join("comm"))
+            .ok()
+            .map(|name| name.trim_end_matches('\n').to_string())
     }
 
     /// llama.cpp's `LLAMA_ARG_*` settings that decide whether a server
@@ -221,12 +243,51 @@ impl Host {
     }
 }
 
-/// `true` inside a podman/docker/systemd-nspawn container: the engines'
-/// marker files, or the `container` variable they set for the payload.
-fn in_container() -> bool {
-    Path::new("/run/.containerenv").exists()
-        || Path::new("/.dockerenv").exists()
-        || std::env::var_os("container").is_some_and(|v| !v.is_empty())
+/// `true` inside a container (`root` is `/` outside tests): podman and
+/// docker marker files, the `container` variable podman, systemd-nspawn and
+/// LXC set, systemd's `/run/systemd/container`, a Kubernetes pod's service
+/// variables, a nested pid namespace (`NSpid:` with more than one pid) or a
+/// container runtime's cgroup (k3s/containerd, docker, podman, LXC).
+pub fn in_container(root: &Path, env: impl Fn(&str) -> Option<OsString>) -> bool {
+    let set = |name: &str| env(name).is_some_and(|v| !v.is_empty());
+    if root.join("run/.containerenv").exists()
+        || root.join(".dockerenv").exists()
+        || root.join("run/systemd/container").exists()
+        || set("container")
+        || set("KUBERNETES_SERVICE_HOST")
+    {
+        return true;
+    }
+    let nested_pid_ns = std::fs::read_to_string(root.join("proc/self/status"))
+        .ok()
+        .and_then(|status| {
+            status
+                .lines()
+                .find_map(|line| line.strip_prefix("NSpid:"))
+                .map(|pids| pids.split_whitespace().count() > 1)
+        })
+        .unwrap_or(false);
+    let runtime_cgroup = std::fs::read_to_string(root.join("proc/self/cgroup"))
+        .ok()
+        .is_some_and(|cgroup| {
+            cgroup.lines().any(|line| {
+                let path = line.splitn(3, ':').nth(2).unwrap_or("");
+                // Container scopes, not host units such as docker.service.
+                [
+                    "kubepods",
+                    "cri-containerd-",
+                    "crio-",
+                    "/docker/",
+                    "docker-",
+                    "libpod-",
+                    "/lxc/",
+                    "lxc.payload",
+                ]
+                .iter()
+                .any(|marker| path.contains(marker))
+            })
+        });
+    nested_pid_ns || runtime_cgroup
 }
 
 fn env_path(name: &str) -> Option<PathBuf> {
@@ -436,5 +497,69 @@ mod tests {
                 message: "Failed to initialize NVML: Driver/library version mismatch".into()
             })
         );
+    }
+
+    // Review finding 6: k3s/containerd and LXC were not recognised.
+    #[test]
+    fn containers_are_recognised_beyond_podman_and_docker() {
+        let root = std::env::temp_dir().join(format!(
+            "nm-gpu-container-{}-{}",
+            std::process::id(),
+            unix_now_ms()
+        ));
+        std::fs::create_dir_all(root.join("proc/self")).unwrap();
+        let none = |_: &str| None;
+        let write = |name: &str, text: &str| std::fs::write(root.join(name), text).unwrap();
+        // A host process (even in docker.service) is not in a container.
+        write("proc/self/status", "Name:\tnm-gpu\nNSpid:\t4242\n");
+        write("proc/self/cgroup", "0::/system.slice/docker.service\n");
+        assert!(!in_container(&root, none));
+        // A k3s pod: containerd's scope under kubepods.
+        write(
+            "proc/self/cgroup",
+            "0::/kubepods.slice/kubepods-besteffort.slice/cri-containerd-0123.scope\n",
+        );
+        assert!(in_container(&root, none));
+        // LXC (cgroup v1 path).
+        write("proc/self/cgroup", "12:pids:/lxc/web01\n");
+        assert!(in_container(&root, none));
+        // A nested pid namespace seen from a host /proc.
+        write("proc/self/cgroup", "0::/\n");
+        write("proc/self/status", "Name:\tnm-gpu\nNSpid:\t4242\t7\n");
+        assert!(in_container(&root, none));
+        write("proc/self/status", "Name:\tnm-gpu\nNSpid:\t7\n");
+        assert!(!in_container(&root, none));
+        // A pod's service variables, or systemd's container marker.
+        assert!(in_container(&root, |name: &str| {
+            (name == "KUBERNETES_SERVICE_HOST").then(|| OsString::from("10.43.0.1"))
+        }));
+        std::fs::create_dir_all(root.join("run/systemd")).unwrap();
+        write("run/systemd/container", "lxc\n");
+        assert!(in_container(&root, none));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn the_start_time_is_field_22_even_with_odd_command_names() {
+        let root = std::env::temp_dir().join(format!(
+            "nm-gpu-stat-{}-{}",
+            std::process::id(),
+            unix_now_ms()
+        ));
+        std::fs::create_dir_all(root.join("7")).unwrap();
+        std::fs::write(
+            root.join("7/stat"),
+            "7 (x) (y z) S 1 1 1 0 -1 4194304 0 0 0 0 0 0 0 0 20 0 1 0 98765 1000 100\n",
+        )
+        .unwrap();
+        let host = Host {
+            proc_root: root.clone(),
+            ..Host::default()
+        };
+        assert_eq!(host.pid_start_time(7), Some(98765));
+        assert_eq!(host.pid_start_time(8), None);
+        // The real proc tree: our own process has a start time.
+        assert!(Host::default().pid_start_time(std::process::id()).is_some());
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

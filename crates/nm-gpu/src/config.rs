@@ -8,6 +8,11 @@
 //! # Extra VRAM to keep free for Gail beyond what its servers hold now, for
 //! # example the growth of a planned model rotation.
 //! gail_reserve_mib = 0
+//! # VRAM that is Gail's on every GPU whether or not its servers run now
+//! # (after a reboot, during a rotation, while it fails over to the CPU):
+//! # max(floor - Gail resident, 0) is reserved. Per GPU (UUID or index) in
+//! # gail_floor_mib_by_gpu.
+//! gail_floor_mib = 0
 //! # Headroom left free on top of every reservation.
 //! margin_mib = 1024
 //! # A GPU busier than this (mean of the utilisation samples) is not spare.
@@ -25,6 +30,7 @@
 //! might be larger than the defaults, and Gail keeps priority.
 
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::path::Path;
 
 /// Policy settings.
@@ -33,6 +39,11 @@ use std::path::Path;
 pub struct Config {
     /// Planned extra VRAM for Gail beyond its servers' current residency.
     pub gail_reserve_mib: u64,
+    /// VRAM that stays Gail's on every GPU whether or not its servers run:
+    /// `max(floor - Gail resident, 0)` is reserved.
+    pub gail_floor_mib: u64,
+    /// Per-GPU floors (key: UUID or index), overriding `gail_floor_mib`.
+    pub gail_floor_mib_by_gpu: BTreeMap<String, u64>,
     /// Headroom kept free on top of all reservations.
     pub margin_mib: u64,
     /// Utilisation (percent) above which a GPU is not spare.
@@ -42,7 +53,8 @@ pub struct Config {
     /// Allow handing out a GPU whose llama-server runs with `--fit`.
     pub allow_with_fit: bool,
     /// A compute process is Gail's when its name or command line contains
-    /// one of these (llama.cpp servers and Gail's training jobs).
+    /// one of these (llama.cpp servers, ollama and Gail's training jobs).
+    /// Any `llama-server*` or `ollama*` program is Gail's regardless.
     pub gail_process_match: Vec<String>,
     /// Utilisation samples per decision.
     pub util_samples: u32,
@@ -51,24 +63,47 @@ pub struct Config {
     /// For how long Gail's last-seen VRAM stays reserved after its servers
     /// disappear (a model rotation restarts them).
     pub gail_memory_secs: u64,
+    /// Used VRAM not accounted for by the listed compute processes above
+    /// which a GPU is not spare (their owners are invisible: another pid or
+    /// cgroup namespace, a container).
+    pub max_unaccounted_mib: u64,
+    /// For how long a release request blocks new grants on its GPU (unless
+    /// Gail is resident again first); at most 600.
+    pub release_hold_secs: u64,
+}
+
+impl Config {
+    /// Gail's floor on `gpu` (index, UUID).
+    pub fn gail_floor_for(&self, index: u32, uuid: &str) -> u64 {
+        self.gail_floor_mib_by_gpu
+            .get(uuid)
+            .or_else(|| self.gail_floor_mib_by_gpu.get(&index.to_string()))
+            .copied()
+            .unwrap_or(self.gail_floor_mib)
+    }
 }
 
 impl Default for Config {
     fn default() -> Self {
         Self {
             gail_reserve_mib: 0,
+            gail_floor_mib: 0,
+            gail_floor_mib_by_gpu: BTreeMap::new(),
             margin_mib: 1024,
             max_util_pct: 80,
             deny: Vec::new(),
             allow_with_fit: false,
             gail_process_match: vec![
                 "llama-server".to_string(),
+                "ollama".to_string(),
                 "gail-qlora".to_string(),
                 "gail-train".to_string(),
             ],
             util_samples: 3,
             util_interval_ms: 200,
             gail_memory_secs: 900,
+            max_unaccounted_mib: 1024,
+            release_hold_secs: 600,
         }
     }
 }
@@ -122,6 +157,12 @@ pub fn load(path: &Path) -> (Config, ConfigStatus) {
 /// Parse configuration text.
 pub fn parse(text: &str) -> Result<Config, String> {
     let config: Config = toml::from_str(text).map_err(|e| e.to_string())?;
+    if config.release_hold_secs > 600 {
+        return Err(format!(
+            "release_hold_secs must be at most 600 (requests are kept 10 minutes), not {}",
+            config.release_hold_secs
+        ));
+    }
     if config.max_util_pct > 100 {
         return Err(format!(
             "max_util_pct must be at most 100, not {}",
