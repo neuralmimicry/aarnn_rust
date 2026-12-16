@@ -30,6 +30,7 @@ for a in "$@"; do
     --query-gpu=uuid,utilization.gpu) cat "$d/util"; exit 0;;
     --query-gpu=*) cat "$d/gpus"; exit 0;;
     pmon) cat "$d/pmon" 2>/dev/null; exit 0;;
+    -q) if [ -f "$d/xml" ]; then cat "$d/xml"; exit 0; fi; exit 6;;
   esac
 done
 exit 1
@@ -56,6 +57,9 @@ impl Fixture {
         f.write_smi("gpus", GPUS);
         f.write_smi("apps", APPS);
         f.write_smi("util", &format!("{UUID}, 10\n"));
+        // A configured host: the floor is required (sm00's Gail runs, but
+        // the tests here exercise the other rules with an explicit 0).
+        f.config("");
         if with_gpu {
             let gpu = f.proc().join("driver/nvidia/gpus/0000:81:00.0");
             std::fs::create_dir_all(&gpu).unwrap();
@@ -78,6 +82,15 @@ impl Fixture {
 
     fn run_dir(&self) -> PathBuf {
         self.root.join("run")
+    }
+
+    /// Write the policy file: `gail_floor_mib = 0` plus `extra`.
+    fn config(&self, extra: &str) {
+        std::fs::write(
+            self.root.join("nm-gpu.toml"),
+            format!("gail_floor_mib = 0\n{extra}"),
+        )
+        .unwrap();
     }
 
     fn write_smi(&self, name: &str, text: &str) {
@@ -237,7 +250,7 @@ fn a_fit_server_makes_the_gpu_not_spare() {
         "{}",
         stdout(&decide)
     );
-    std::fs::write(f.root.join("nm-gpu.toml"), "allow_with_fit = true\n").unwrap();
+    f.config("allow_with_fit = true\n");
     let decide = f.nm_gpu(&["decide", "--purpose", "webots", "--need-mib", "64"]);
     assert_eq!(code(&decide), 0, "{decide:?}");
 }
@@ -492,4 +505,69 @@ fn status_escapes_control_characters_in_process_names() {
     let text = String::from_utf8_lossy(&status.stdout);
     assert!(!text.contains('\u{1b}'), "{text}");
     assert!(text.contains("x\\u{1b}[2Jy"), "{text}");
+}
+
+// Round 2, item 1: no policy file (or no floor in it) makes nothing spare.
+#[test]
+fn a_missing_gail_floor_makes_nothing_spare() {
+    let f = Fixture::new("nofloor", true);
+    std::fs::remove_file(f.root.join("nm-gpu.toml")).unwrap();
+    let decide = f.nm_gpu(&["decide", "--purpose", "aarnn", "--need-mib", "64"]);
+    assert_eq!(code(&decide), 3, "{decide:?}");
+    assert!(
+        stdout(&decide).contains("gail_floor_mib not configured"),
+        "{}",
+        stdout(&decide)
+    );
+    std::fs::write(f.root.join("nm-gpu.toml"), "margin_mib = 1024\n").unwrap();
+    assert_eq!(
+        code(&f.nm_gpu(&["decide", "--purpose", "aarnn", "--need-mib", "64"])),
+        3
+    );
+}
+
+const XML: &str = r#"<?xml version="1.0" ?>
+<nvidia_smi_log>
+	<gpu id="00000000:81:00.0">
+		<uuid>GPU-e9d13e35-d0a9-4972-9ced-16bc6ae33f4e</uuid>
+		<processes>
+			<process_info>
+				<pid>5555</pid>
+				<type>G</type>
+				<process_name>/usr/local/webots/bin/webots-bin</process_name>
+				<used_memory>1500 MiB</used_memory>
+			</process_info>
+		</processes>
+	</gpu>
+</nvidia_smi_log>
+"#;
+
+// Round 2, item 4: Webots' OpenGL rendering is not a compute process.
+#[test]
+fn graphics_users_are_read_when_compute_processes_leave_vram_unexplained() {
+    let f = Fixture::new("graphics", true);
+    f.write_smi("gpus", &GPUS.replace("9168, 2742", "10668, 1242"));
+    let decide = f.nm_gpu(&["decide", "--purpose", "aarnn", "--need-mib", "64"]);
+    assert_eq!(code(&decide), 3, "{decide:?}");
+    assert!(
+        stdout(&decide).contains("does not list"),
+        "{}",
+        stdout(&decide)
+    );
+    f.write_smi("xml", XML);
+    let decide = f.nm_gpu(&["decide", "--purpose", "aarnn", "--need-mib", "64"]);
+    assert_eq!(code(&decide), 0, "{decide:?}");
+    let status = stdout(&f.nm_gpu(&["status"]));
+    assert!(
+        status.contains("pid 5555 /usr/local/webots/bin/webots-bin 1500 MiB (graphics)"),
+        "{status}"
+    );
+    // The XML report is read only when needed.
+    let fresh = Fixture::new("graphics-quiet", true);
+    fresh.nm_gpu(&["decide", "--purpose", "aarnn", "--need-mib", "64"]);
+    assert!(
+        !fresh.smi_calls().contains("-q -x"),
+        "{}",
+        fresh.smi_calls()
+    );
 }

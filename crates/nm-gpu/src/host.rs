@@ -247,7 +247,12 @@ impl Host {
 /// docker marker files, the `container` variable podman, systemd-nspawn and
 /// LXC set, systemd's `/run/systemd/container`, a Kubernetes pod's service
 /// variables, a nested pid namespace (`NSpid:` with more than one pid) or a
-/// container runtime's cgroup (k3s/containerd, docker, podman, LXC).
+/// container runtime's cgroup (k3s/containerd, docker, podman, LXC), or an
+/// overlay root filesystem (container images; a runc container with a
+/// private cgroup namespace shows only `0::/`). A container on another root
+/// filesystem with a private cgroup namespace and no marker is not
+/// recognised: the unaccounted-VRAM check then covers it only while Gail's
+/// servers are resident.
 pub fn in_container(root: &Path, env: impl Fn(&str) -> Option<OsString>) -> bool {
     let set = |name: &str| env(name).is_some_and(|v| !v.is_empty());
     if root.join("run/.containerenv").exists()
@@ -287,7 +292,18 @@ pub fn in_container(root: &Path, env: impl Fn(&str) -> Option<OsString>) -> bool
                 .any(|marker| path.contains(marker))
             })
         });
-    nested_pid_ns || runtime_cgroup
+    let overlay_root = std::fs::read_to_string(root.join("proc/self/mountinfo"))
+        .ok()
+        .is_some_and(|mounts| {
+            mounts.lines().any(|line| {
+                let mut halves = line.splitn(2, " - ");
+                let left = halves.next().unwrap_or("");
+                let right = halves.next().unwrap_or("");
+                left.split_whitespace().nth(4) == Some("/")
+                    && right.split_whitespace().next() == Some("overlay")
+            })
+        });
+    nested_pid_ns || runtime_cgroup || overlay_root
 }
 
 fn env_path(name: &str) -> Option<PathBuf> {
@@ -533,6 +549,18 @@ mod tests {
         assert!(in_container(&root, |name: &str| {
             (name == "KUBERNETES_SERVICE_HOST").then(|| OsString::from("10.43.0.1"))
         }));
+        // A runc container with a private cgroup namespace: only its
+        // overlay root gives it away (round 2, item 5).
+        write(
+            "proc/self/mountinfo",
+            "1220 1100 0:120 / / rw,relatime - overlay overlay rw,lowerdir=/l,upperdir=/u\n",
+        );
+        assert!(in_container(&root, none));
+        write(
+            "proc/self/mountinfo",
+            "29 1 259:2 / / rw,relatime shared:1 - ext4 /dev/nvme0n1p2 rw\n",
+        );
+        assert!(!in_container(&root, none));
         std::fs::create_dir_all(root.join("run/systemd")).unwrap();
         write("run/systemd/container", "lxc\n");
         assert!(in_container(&root, none));

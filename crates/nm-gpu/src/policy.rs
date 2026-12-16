@@ -397,8 +397,29 @@ pub fn assess(inputs: &PolicyInputs<'_>, gpu: &Gpu, request: &Request<'_>) -> Gp
     let capped = |mib: u64| mib.min(total);
     let remembered = capped(inputs.gail_seen.get(&gpu.uuid).map_or(0, |seen| seen.mib));
     // The floor holds whether or not Gail runs now (reboot, rotation,
-    // failover to the CPU, a server still loading).
-    let gail_target = remembered.max(capped(config.gail_floor_for(gpu.index, &gpu.uuid)));
+    // failover to the CPU, a server still loading). Unset fails closed: /run
+    // is empty after every reboot, so nothing else protects Gail then.
+    let floor = match config.gail_floor_for(gpu.index, &gpu.uuid) {
+        Ok(floor) => capped(floor),
+        Err(reason) => {
+            blockers.push(reason);
+            0
+        }
+    };
+    // A per-GPU key that names no detected GPU is a typo (or a stale UUID):
+    // the GPU it meant would otherwise go unprotected.
+    for key in config.gail_floor_mib_by_gpu.keys() {
+        if !inventory
+            .gpus
+            .iter()
+            .any(|g| &g.uuid == key || &g.index.to_string() == key)
+        {
+            blockers.push(format!(
+                "gail_floor_mib_by_gpu key {key:?} matches no detected GPU"
+            ));
+        }
+    }
+    let gail_target = remembered.max(floor);
     let gail_planned_mib = gail_target
         .saturating_sub(gail_resident_mib)
         .saturating_add(config.gail_reserve_mib);
@@ -415,12 +436,23 @@ pub fn assess(inputs: &PolicyInputs<'_>, gpu: &Gpu, request: &Request<'_>) -> Gp
         let sum = leased_by_pid.entry(lease.pid).or_insert(0);
         *sum = sum.saturating_add(capped(lease.mib)).min(total);
     }
-    // A holder's VRAM first covers its other leases; only the rest is its
-    // own to re-use. A pid's leases reserve what it has not allocated yet.
+    // A holder may re-use only VRAM it leased for this purpose: its VRAM
+    // first covers its other leases, and VRAM it never leased is not its to
+    // hand to itself. A pid's leases reserve what it has not allocated yet.
+    let holder_lease_mib = holder.map_or(0, |pid| {
+        inputs
+            .leases
+            .iter()
+            .filter(|l| l.uuid == gpu.uuid && l.pid == pid && l.purpose == request.purpose)
+            .map(|l| capped(l.mib))
+            .fold(0u64, u64::saturating_add)
+            .min(total)
+    });
     let holder_credit_mib = holder.map_or(0, |pid| {
         inventory
             .used_by(&gpu.uuid, pid)
             .saturating_sub(leased_by_pid.get(&pid).copied().unwrap_or(0))
+            .min(holder_lease_mib)
     });
     let lease_reserved_mib = leased_by_pid
         .iter()
@@ -455,15 +487,17 @@ pub fn assess(inputs: &PolicyInputs<'_>, gpu: &Gpu, request: &Request<'_>) -> Gp
 
     // VRAM nobody listed holds: its owner may be one of Gail's servers in
     // another namespace (nvidia-smi lists only the processes it can see).
+    // Graphics users (Xorg, Webots rendering) count as listed when
+    // nvidia-smi reports their memory.
     if let (Some(used), None) = (gpu.memory_used_mib, &inventory.apps_error) {
-        let listed = inventory
-            .apps_on(&gpu.uuid)
-            .filter_map(|app| app.used_mib)
-            .fold(0u64, u64::saturating_add);
-        let unaccounted = used.saturating_sub(listed);
+        let unaccounted = used.saturating_sub(inventory.listed_mib(gpu));
         if unaccounted > config.max_unaccounted_mib {
+            let graphics = match &inventory.graphics_error {
+                Some(error) => format!("; graphics processes unknown: {error}"),
+                None => String::new(),
+            };
             blockers.push(format!(
-                "{unaccounted} MiB used by processes nvidia-smi does not list (another namespace or container; max_unaccounted_mib {})",
+                "{unaccounted} MiB used by processes nvidia-smi does not list or whose memory it does not report (another namespace or container; max_unaccounted_mib {}){graphics}",
                 config.max_unaccounted_mib
             ));
         }
@@ -490,7 +524,8 @@ pub fn assess(inputs: &PolicyInputs<'_>, gpu: &Gpu, request: &Request<'_>) -> Gp
         }
     }
 
-    let holder_here = holder.is_some_and(|pid| inventory.used_by(&gpu.uuid, pid) > 0);
+    let holder_here =
+        holder_lease_mib > 0 && holder.is_some_and(|pid| inventory.used_by(&gpu.uuid, pid) > 0);
     let utilization_pct =
         gpu.utilization_pct
             .map(|util| match inputs.holder_sm_pct.get(&gpu.index) {
@@ -638,6 +673,7 @@ mod tests {
             driver_version: Some("610.43.02".into()),
             smi_error: None,
             apps_error: None,
+            ..Inventory::default()
         }
     }
 
@@ -669,7 +705,11 @@ mod tests {
         fn new(inventory: Inventory) -> Self {
             Self {
                 inventory,
-                config: Config::default(),
+                // A configured host; the unset floor has its own test.
+                config: Config {
+                    gail_floor_mib: Some(0),
+                    ..Config::default()
+                },
                 status: ConfigStatus::Defaults {
                     path: "/etc/neuralmimicry/nm-gpu.toml".into(),
                 },
@@ -757,7 +797,18 @@ mod tests {
     fn a_holder_rechecking_discounts_its_own_vram_and_load() {
         let mut case = Case::new(sm00(85));
         case.holder_sm = Some(20);
-        // The AARNN node (pid 621043) holds 136 MiB already.
+        // The AARNN node (pid 621043) leased 512 MiB and holds 136 already.
+        case.leases.push(Lease {
+            purpose: "aarnn".into(),
+            pid: 621043,
+            mib: 512,
+            uuid: UUID.into(),
+            device_index: 0,
+            uid: 1000,
+            time_unix: 0,
+            notify: crate::lease::Notify::File,
+            start_time: None,
+        });
         let decision = case.decide("aarnn", 1800, Some(621043));
         assert_eq!(decision.exit_code(), 0, "{}", decision.reason);
         assert_eq!(decision.gpus[0].holder_credit_mib, 136);
@@ -1081,7 +1132,7 @@ mod tests {
     #[test]
     fn gail_floor_holds_while_gail_is_not_running() {
         let mut case = Case::new(rotating_gpu(None));
-        case.config.gail_floor_mib = 8000;
+        case.config.gail_floor_mib = Some(8000);
         let decision = case.decide("aarnn", 11_000, None);
         assert_eq!(decision.outcome, Outcome::NotSpare, "{}", decision.reason);
         assert_eq!(decision.gpus[0].gail_planned_mib, 8000);
@@ -1089,7 +1140,7 @@ mod tests {
         assert_eq!(case.decide("aarnn", 3000, None).outcome, Outcome::Spare);
         // A loading server holds part of it; the rest stays reserved.
         let mut case = Case::new(rotating_gpu(Some(5000)));
-        case.config.gail_floor_mib = 8000;
+        case.config.gail_floor_mib = Some(8000);
         assert_eq!(case.decide("aarnn", 0, None).gpus[0].gail_planned_mib, 3000);
         // Per-GPU floors override the default, by UUID or index.
         case.config.gail_floor_mib_by_gpu.insert(UUID.into(), 9000);
@@ -1284,5 +1335,125 @@ mod tests {
         assert!(!uses_fit(&args(
             "llama-server -m x --n-gpu-layers=99 --ctx-size=8192"
         )));
+    }
+
+    // Round 2, item 1: the floor failed open at its default of 0.
+    #[test]
+    fn an_unset_gail_floor_makes_nothing_spare() {
+        let mut case = Case::new(rotating_gpu(None));
+        case.config.gail_floor_mib = None;
+        let decision = case.decide("aarnn", 64, None);
+        assert_eq!(decision.outcome, Outcome::NotSpare);
+        assert!(
+            decision
+                .reason
+                .contains("gail_floor_mib not configured; set 0 explicitly on hosts without Gail"),
+            "{}",
+            decision.reason
+        );
+        // An explicit 0 (a host without Gail) is spare.
+        case.config.gail_floor_mib = Some(0);
+        assert_eq!(case.decide("aarnn", 64, None).outcome, Outcome::Spare);
+        // The release hold now has a target: the old 6000 MiB server is
+        // still resident when the rotation asks for 9000.
+        let mut rotation = Case::new(rotating_gpu(Some(6000)));
+        rotation.config.gail_floor_mib = Some(9000);
+        rotation.requests = vec![request(None)];
+        assert_eq!(
+            rotation.decide("aarnn", 64, None).outcome,
+            Outcome::NotSpare
+        );
+    }
+
+    // Round 2, item 2: a mistyped UUID fell back to the global floor.
+    #[test]
+    fn per_gpu_floors_must_name_the_detected_gpus() {
+        let mut case = Case::new(rotating_gpu(None));
+        case.config.gail_floor_mib = Some(0);
+        // One hex digit off.
+        case.config
+            .gail_floor_mib_by_gpu
+            .insert("GPU-e9d13e35-d0a9-4972-9ced-16bc6ae33f4f".into(), 8000);
+        let decision = case.decide("aarnn", 11_000, None);
+        assert_eq!(decision.outcome, Outcome::NotSpare);
+        assert!(
+            decision.reason.contains("matches no detected GPU"),
+            "{}",
+            decision.reason
+        );
+        assert!(
+            decision.reason.contains("no entry for GPU 0"),
+            "{}",
+            decision.reason
+        );
+        // The right key works; the global floor is not used beside a table.
+        case.config.gail_floor_mib_by_gpu.clear();
+        case.config.gail_floor_mib_by_gpu.insert(UUID.into(), 8000);
+        let decision = case.decide("aarnn", 3000, None);
+        assert_eq!(decision.outcome, Outcome::Spare, "{}", decision.reason);
+        assert_eq!(decision.gpus[0].gail_planned_mib, 8000);
+    }
+
+    // Round 2, item 3: VRAM used without a lease was credited to the same
+    // process's later lease.
+    #[test]
+    fn vram_used_without_a_lease_is_not_credited() {
+        let mut inventory = rotating_gpu(Some(5000));
+        inventory.apps.push(ComputeApp {
+            gpu_uuid: UUID.into(),
+            pid: 4242,
+            process_name: "/usr/bin/x".into(),
+            used_mib: Some(3000),
+        });
+        inventory.gpus[0].memory_used_mib = Some(8000);
+        inventory.gpus[0].memory_free_mib = Some(4288);
+        let mut case = Case::new(inventory);
+        case.cmdline = |pid| match pid {
+            3349448 => Some(args(SM00_QWEN)),
+            _ => Some(args("/usr/bin/x")),
+        };
+        let decision = case.decide("x", 4000, Some(4242));
+        assert_eq!(decision.gpus[0].holder_credit_mib, 0);
+        assert_eq!(
+            decision.outcome,
+            Outcome::NotSpare,
+            "{:?}",
+            decision.gpus[0]
+        );
+        // With a 2000 MiB lease for this purpose it may re-use only that.
+        case.leases = vec![webots_lease(4242, "x", 2000)];
+        assert_eq!(
+            case.decide("x", 4000, Some(4242)).gpus[0].holder_credit_mib,
+            2000
+        );
+    }
+
+    // Round 2, item 4: graphics users made the GPU "not spare".
+    #[test]
+    fn graphics_processes_with_reported_memory_are_accounted() {
+        let mut inventory = sm00(10);
+        // Webots renders with 1500 MiB (not a compute process).
+        inventory.gpus[0].memory_used_mib = Some(9168 + 1500);
+        inventory.gpus[0].memory_free_mib = Some(2742 - 1500);
+        let blocked = Case::new(inventory.clone()).decide("webots", 64, None);
+        assert_eq!(blocked.outcome, Outcome::NotSpare);
+        inventory.graphics_apps.push(ComputeApp {
+            gpu_uuid: UUID.into(),
+            pid: 5555,
+            process_name: "webots-bin".into(),
+            used_mib: Some(1500),
+        });
+        let decision = Case::new(inventory.clone()).decide("webots", 64, None);
+        assert_eq!(decision.outcome, Outcome::Spare, "{}", decision.reason);
+        // Its graphics VRAM counts as its use against its lease.
+        let mut case = Case::new(inventory.clone());
+        case.leases = vec![webots_lease(5555, "webots", 1500)];
+        assert_eq!(case.decide("aarnn", 0, None).gpus[0].lease_reserved_mib, 0);
+        // Memory the driver does not report stays unexplained.
+        inventory.graphics_apps[0].used_mib = None;
+        assert_eq!(
+            Case::new(inventory).decide("webots", 64, None).outcome,
+            Outcome::NotSpare
+        );
     }
 }

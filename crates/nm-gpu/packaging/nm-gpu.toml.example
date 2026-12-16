@@ -12,15 +12,19 @@
 # a planned model rotation.
 gail_reserve_mib = 0
 
-# VRAM that is Gail's on every GPU whether or not its servers run now: after
-# a reboot (a simulator may start before llama-server), during a model
+# REQUIRED on every host with a GPU (unset, or no file, means no GPU is
+# spare): VRAM that is Gail's whether or not its servers run now: after a
+# reboot (a simulator may start before llama-server), during a model
 # rotation, while the GPU-failover watchdog has Gail on the CPU, and while a
 # server is still loading. max(floor - Gail resident, 0) is reserved. Set it
-# on every GPU host that runs Gail to the VRAM Gail's largest model needs;
-# per GPU with a table keyed by UUID or index:
+# to the VRAM Gail's largest model needs on hosts that run Gail, and to 0
+# explicitly on hosts without Gail.
+# gail_floor_mib = 9000
+#
+# Or per GPU, keyed by UUID or index. The table replaces gail_floor_mib, must
+# name every GPU, and a key that matches no GPU (a typo) makes nothing spare:
 #   [gail_floor_mib_by_gpu]
 #   "GPU-e9d13e35-d0a9-4972-9ced-16bc6ae33f4e" = 9000
-gail_floor_mib = 0
 
 # Headroom left free on top of every reservation.
 margin_mib = 1024

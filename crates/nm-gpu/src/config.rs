@@ -8,11 +8,13 @@
 //! # Extra VRAM to keep free for Gail beyond what its servers hold now, for
 //! # example the growth of a planned model rotation.
 //! gail_reserve_mib = 0
-//! # VRAM that is Gail's on every GPU whether or not its servers run now
-//! # (after a reboot, during a rotation, while it fails over to the CPU):
-//! # max(floor - Gail resident, 0) is reserved. Per GPU (UUID or index) in
-//! # gail_floor_mib_by_gpu.
-//! gail_floor_mib = 0
+//! # REQUIRED on every host with a GPU: VRAM that is Gail's whether or not its
+//! # servers run now (after a reboot, during a rotation, while it fails over
+//! # to the CPU): max(floor - Gail resident, 0) is reserved. Unset means no
+//! # GPU is spare; hosts without Gail set 0 explicitly. Per GPU (UUID or
+//! # index) in a [gail_floor_mib_by_gpu] table instead, which must name
+//! # every GPU and only detected ones.
+//! gail_floor_mib = 9000
 //! # Headroom left free on top of every reservation.
 //! margin_mib = 1024
 //! # A GPU busier than this (mean of the utilisation samples) is not spare.
@@ -40,9 +42,11 @@ pub struct Config {
     /// Planned extra VRAM for Gail beyond its servers' current residency.
     pub gail_reserve_mib: u64,
     /// VRAM that stays Gail's on every GPU whether or not its servers run:
-    /// `max(floor - Gail resident, 0)` is reserved.
-    pub gail_floor_mib: u64,
-    /// Per-GPU floors (key: UUID or index), overriding `gail_floor_mib`.
+    /// `max(floor - Gail resident, 0)` is reserved. `None` (unset, also when
+    /// the file is missing) makes no GPU spare: hosts without Gail set 0.
+    pub gail_floor_mib: Option<u64>,
+    /// Per-GPU floors (key: UUID or index). When non-empty it replaces
+    /// `gail_floor_mib` and must name every detected GPU and only those.
     pub gail_floor_mib_by_gpu: BTreeMap<String, u64>,
     /// Headroom kept free on top of all reservations.
     pub margin_mib: u64,
@@ -73,13 +77,20 @@ pub struct Config {
 }
 
 impl Config {
-    /// Gail's floor on `gpu` (index, UUID).
-    pub fn gail_floor_for(&self, index: u32, uuid: &str) -> u64 {
+    /// Gail's floor on the GPU (`index`, `uuid`), or why it is not known:
+    /// unset, or a per-GPU table without an entry for this GPU (a mistyped
+    /// UUID must not fall back to the global floor).
+    pub fn gail_floor_for(&self, index: u32, uuid: &str) -> Result<u64, String> {
+        if self.gail_floor_mib_by_gpu.is_empty() {
+            return self.gail_floor_mib.ok_or_else(|| {
+                "gail_floor_mib not configured; set 0 explicitly on hosts without Gail".to_string()
+            });
+        }
         self.gail_floor_mib_by_gpu
             .get(uuid)
             .or_else(|| self.gail_floor_mib_by_gpu.get(&index.to_string()))
             .copied()
-            .unwrap_or(self.gail_floor_mib)
+            .ok_or_else(|| format!("gail_floor_mib_by_gpu has no entry for GPU {index} ({uuid})"))
     }
 }
 
@@ -87,7 +98,7 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             gail_reserve_mib: 0,
-            gail_floor_mib: 0,
+            gail_floor_mib: None,
             gail_floor_mib_by_gpu: BTreeMap::new(),
             margin_mib: 1024,
             max_util_pct: 80,

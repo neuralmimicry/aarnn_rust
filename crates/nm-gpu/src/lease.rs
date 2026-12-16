@@ -179,8 +179,43 @@ impl LeaseStore {
         Ok(())
     }
 
+    /// The caller's file `<prefix>-<uid><suffix>`. When another user has
+    /// planted a file of that name, which the caller cannot remove from the
+    /// sticky directory (root can, see [`write_atomically`]), the caller
+    /// uses an alternate `<prefix>-<uid>.<token><suffix>` instead: its
+    /// existing one, else a new unpredictable name. Readers trust either
+    /// name only when the file is owned by the uid in it.
     fn own_file(&self, prefix: &str, suffix: &str) -> PathBuf {
-        self.dir.join(format!("{prefix}-{}{suffix}", current_uid()))
+        let uid = current_uid();
+        let primary = self.dir.join(format!("{prefix}-{uid}{suffix}"));
+        // Usable: absent, or the caller's own file or link (a link is
+        // replaced). Anything else cannot be replaced by the caller.
+        let usable = match std::fs::symlink_metadata(&primary) {
+            Err(_) => true,
+            Ok(meta) => {
+                let kind = meta.file_type();
+                (kind.is_file() || kind.is_symlink()) && owner_of(&meta) == uid
+            }
+        };
+        if usable || uid == 0 {
+            return primary;
+        }
+        let stem = format!("{prefix}-{uid}.");
+        if let Ok(entries) = std::fs::read_dir(&self.dir) {
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                let Some(name) = name.to_str() else {
+                    continue;
+                };
+                if name.starts_with(&stem)
+                    && name.ends_with(suffix)
+                    && file_owner(&entry.path()) == Some(uid)
+                {
+                    return entry.path();
+                }
+            }
+        }
+        self.dir.join(format!("{stem}{}{suffix}", random_token()))
     }
 
     /// The contents of every file `<prefix>-<uid><suffix>` that really
@@ -196,11 +231,13 @@ impl LeaseStore {
         for entry in entries {
             let entry = entry?;
             let name = entry.file_name();
+            // `<uid>` or the alternate `<uid>.<token>` (see `own_file`).
             let Some(uid) = name
                 .to_str()
                 .and_then(|n| n.strip_prefix(prefix))
                 .and_then(|n| n.strip_prefix('-'))
                 .and_then(|n| n.strip_suffix(suffix))
+                .map(|n| n.split_once('.').map_or(n, |(uid, _)| uid))
                 .and_then(|n| n.parse::<u32>().ok())
             else {
                 continue;
@@ -329,7 +366,12 @@ impl LeaseStore {
             .filter(|lease| {
                 host.pid_owner(lease.pid)
                     .is_some_and(|owner| lease.uid == 0 || owner == lease.uid)
-                    && host.pid_start_time(lease.pid) == lease.start_time
+                    // A lease from an older nm-gpu has no start time: it
+                    // still reserves while its pid runs (erring safe) but
+                    // is never signalled.
+                    && lease
+                        .start_time
+                        .is_none_or(|start| host.pid_start_time(lease.pid) == Some(start))
             })
             .collect())
     }
@@ -421,7 +463,12 @@ impl LeaseStore {
             if !request.applies_to(&lease.purpose, Some(lease.device_index), Some(&lease.uuid)) {
                 continue;
             }
-            if lease.notify == Notify::Signal && never_signal(lease.pid) {
+            if lease.notify == Notify::Signal && lease.start_time.is_none() {
+                report.signal_errors.push((
+                    lease.pid,
+                    "not signalled: the lease has no start time (older nm-gpu), so the pid may have been reused".to_string(),
+                ));
+            } else if lease.notify == Notify::Signal && never_signal(lease.pid) {
                 report.signal_errors.push((
                     lease.pid,
                     "not signalled: the pid is (or may be) one of Gail's processes".to_string(),
@@ -552,6 +599,37 @@ fn parse_requests(bytes: &[u8]) -> Vec<ReleaseRequest> {
     serde_json::from_slice::<Vec<ReleaseRequest>>(bytes)
         .or_else(|_| serde_json::from_slice::<ReleaseRequest>(bytes).map(|r| vec![r]))
         .unwrap_or_default()
+}
+
+/// The uid owning the file `meta` describes.
+fn owner_of(meta: &std::fs::Metadata) -> u32 {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        meta.uid()
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = meta;
+        current_uid()
+    }
+}
+
+/// An unpredictable file-name token (16 hex digits from the kernel's
+/// random source, else the pid and the clock).
+fn random_token() -> String {
+    use std::io::Read;
+    let mut bytes = [0u8; 8];
+    let random = std::fs::File::open("/dev/urandom")
+        .and_then(|mut f| f.read_exact(&mut bytes))
+        .is_ok();
+    if !random {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos() as u64);
+        bytes = (nanos ^ (u64::from(std::process::id()) << 32)).to_le_bytes();
+    }
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 /// The contents of `path` when it is a regular file owned by `uid` of at
@@ -1109,5 +1187,76 @@ mod tests {
         bytes.resize(MAX_FILE_BYTES as usize + 1, b' ');
         std::fs::write(&path, bytes).unwrap();
         assert!(f.store.all_leases().unwrap().is_empty());
+    }
+
+    // Round 2, item 6: leases from the previous version have no start time.
+    #[test]
+    fn a_lease_without_a_start_time_reserves_but_is_never_signalled() {
+        let f = Fixture::new("legacy");
+        f.alive(100);
+        f.stat(100, 1111);
+        let mut old = lease("webots", 100, 512);
+        old.notify = Notify::Signal;
+        assert!(old.start_time.is_none());
+        f.store.add(&f.host, old).unwrap();
+        assert_eq!(f.store.live_leases(&f.host).unwrap().len(), 1);
+        let report = f
+            .store
+            .request_release(&f.host, None, None, &|_| false)
+            .unwrap();
+        assert!(report.signalled.is_empty());
+        assert!(
+            report.signal_errors[0].1.contains("no start time"),
+            "{report:?}"
+        );
+        f.dies(100);
+        assert!(f.store.live_leases(&f.host).unwrap().is_empty());
+    }
+
+    // Round 2, item 7: a file planted under the caller's name, which the
+    // caller cannot remove, blocked its writes until reboot.
+    #[test]
+    fn a_planted_file_the_caller_cannot_remove_is_routed_around() {
+        let f = Fixture::new("planted-gail");
+        f.store.ensure_dir().unwrap();
+        // Stand-in for another user's file: a directory remove_file fails on.
+        let primary = f
+            .store
+            .dir()
+            .join(format!("gail-seen-{}.json", current_uid()));
+        std::fs::create_dir(&primary).unwrap();
+        let mut now = BTreeMap::new();
+        now.insert("GPU-a".to_string(), 8806u64);
+        f.store.remember_gail(&now, 900).unwrap();
+        assert_eq!(
+            f.store.gail_seen(900).unwrap().get("GPU-a").map(|s| s.mib),
+            Some(8806)
+        );
+        // The same alternate is reused, not a new one per call.
+        now.insert("GPU-a".to_string(), 9000u64);
+        f.store.remember_gail(&now, 900).unwrap();
+        let alternates = std::fs::read_dir(f.store.dir())
+            .unwrap()
+            .flatten()
+            .filter(|e| e.path() != primary)
+            .filter(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with(&format!("gail-seen-{}.", current_uid()))
+            })
+            .count();
+        assert_eq!(alternates, 1);
+        assert_eq!(
+            f.store.gail_seen(900).unwrap().get("GPU-a").map(|s| s.mib),
+            Some(9000)
+        );
+        // An alternate name of another uid planted by the caller is ignored.
+        let other = current_uid().wrapping_add(1);
+        std::fs::write(
+            f.store.dir().join(format!("gail-seen-{other}.abcd.json")),
+            r#"{"GPU-b":{"mib":1,"time_unix":0}}"#,
+        )
+        .unwrap();
+        assert!(!f.store.gail_seen(u64::MAX).unwrap().contains_key("GPU-b"));
     }
 }
