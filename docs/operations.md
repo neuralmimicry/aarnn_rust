@@ -122,9 +122,13 @@ leases and a margin (`margin_mib`, default 1024) still leave the requested
 MiB free; when its mean utilisation is at most `max_util_pct` (default 80);
 and when no llama-server on it may resize itself at its next start (`--fit`,
 or `-ngl`/`--ctx-size` left to llama.cpp's default fit) unless
-`allow_with_fit = true`. A compute process nm-gpu cannot identify (no
-process name from nvidia-smi and no readable proc entry) counts as such a
-server. Inside a container nothing is spare: nvidia-smi reports host pids,
+`allow_with_fit = true`. llama.cpp's `LLAMA_ARG_FIT`, `LLAMA_ARG_N_GPU_LAYERS`
+and `LLAMA_ARG_CTX_SIZE` count too when the server's environment is readable
+(the same user, or root); otherwise only its command line is known. A compute
+process nm-gpu cannot identify (no pid or no process name from nvidia-smi, and
+no readable proc entry) counts as such a server. A holder's own VRAM counts as
+available to it only for the caller's own processes (any for root) and never
+for Gail's. Inside a container nothing is spare: nvidia-smi reports host pids,
 which cannot be matched with the container's, so decide on the host and pass
 the GPU in (`NM_GPU_CONTAINER=0` declares a `--pid=host` container). The
 policy file is `/etc/neuralmimicry/nm-gpu.toml`
@@ -140,8 +144,11 @@ while its pid is that user's (root's may name any pid). Holders poll the
 request files (each user's requests of the last 10 minutes are kept, so a
 second request does not hide the first); holders that leased with
 `--notify signal` also receive SIGUSR2, and only on a pid the lease's owner
-may claim. Gail's model rotation can run `nm-gpu release-request`
-before it loads a model.
+may claim. Timestamps more than a minute in the future are ignored, and a
+remembered Gail size never exceeds the GPU. `lease` refuses a pid that is not
+the caller's (the reservation would not count), and a caller waits at most
+10 s for the arbiter lock, then fails instead of hanging. Gail's model
+rotation can run `nm-gpu release-request` before it loads a model.
 
 ## Step cost: dense passes and slow maintenance
 

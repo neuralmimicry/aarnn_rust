@@ -113,6 +113,13 @@ impl Arbiter {
     /// Apply the policy to an inventory that was already detected. Updates
     /// Gail's remembered VRAM as a side effect.
     pub fn decide_with(&self, inventory: &Inventory, request: &Request<'_>) -> Decision {
+        // Only the caller's own process (any process for root) gets its VRAM
+        // and leases credited; naming another user's process (or Gail's)
+        // must not free what that process holds.
+        let request = &Request {
+            holder_pid: request.holder_pid.filter(|&pid| self.host.may_act_for(pid)),
+            ..*request
+        };
         if !inventory.has_gpu() {
             return policy::decide(
                 &self.inputs(inventory, &[], &BTreeMap::new(), BTreeMap::new()),
@@ -142,7 +149,7 @@ impl Arbiter {
             config_status: &self.config_status,
             leases,
             gail_seen: seen,
-            cmdline: Box::new(|pid| self.host.cmdline(pid)),
+            cmdline: Box::new(|pid| self.host.effective_cmdline(pid)),
             holder_sm_pct,
             foreign_pid_namespace: self.host.foreign_pid_namespace,
         }
@@ -190,6 +197,14 @@ impl Arbiter {
         device: Option<&str>,
         notify: Notify,
     ) -> std::io::Result<Decision> {
+        // The arbiter ignores a lease whose pid is not its owner's, so it
+        // would reserve nothing: refuse it instead of reporting success.
+        if !self.host.may_act_for(pid) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!("pid {pid} is not a process of this user"),
+            ));
+        }
         // A host without the driver needs no lock (and runs nothing).
         let _lock = if detect::proc_gpus(&self.host).is_empty() {
             None
@@ -237,6 +252,7 @@ impl Arbiter {
 
     /// Remove the caller's leases for `purpose` (and `pid`).
     pub fn unlease(&self, purpose: &str, pid: Option<u32>) -> std::io::Result<usize> {
+        let _lock = self.lock_if_present()?;
         self.store.remove(&self.host, purpose, pid)
     }
 
@@ -246,7 +262,18 @@ impl Arbiter {
         purpose: Option<&str>,
         device: Option<&str>,
     ) -> std::io::Result<ReleaseReport> {
+        let _lock = self.lock_if_present()?;
         self.store.request_release(&self.host, purpose, device)
+    }
+
+    /// The arbiter lock, when the lease directory exists (without it there
+    /// is nothing to race on).
+    fn lock_if_present(&self) -> std::io::Result<Option<lease::ArbiterLock>> {
+        if self.store.dir().is_dir() {
+            self.store.lock_arbiter().map(Some)
+        } else {
+            Ok(None)
+        }
     }
 
     /// Everything `nm-gpu status` shows.
@@ -289,4 +316,33 @@ pub fn driver_identity(host: &Host) -> Option<(String, Vec<String>)> {
     }
     let version = detect::proc_driver_version(host).unwrap_or_else(|| "unknown".to_string());
     Some((version, gpus.into_iter().map(|g| g.uuid).collect()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn leasing_or_crediting_another_users_pid_is_refused() {
+        if host::current_uid() == 0 {
+            return; // root may act for any pid
+        }
+        let root = std::env::temp_dir().join(format!(
+            "nm-gpu-foreign-holder-{}-{}",
+            std::process::id(),
+            host::unix_now_ms()
+        ));
+        // The real /proc: pid 1 (init) belongs to root.
+        let arbiter = Arbiter::for_host(Host {
+            run_dir: root.join("run"),
+            ..Host::default()
+        });
+        assert!(!arbiter.host.may_act_for(1));
+        assert!(arbiter.host.may_act_for(std::process::id()));
+        let error = arbiter
+            .lease("aarnn", 64, 1, None, Notify::File)
+            .expect_err("a lease on another user's pid must be refused");
+        assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }
