@@ -18,7 +18,8 @@
 //! `SimWorld::on_board_file` keeps the PCA9685 registers in a file instead,
 //! so several processes share one simulated board the way the bridge, its
 //! guard and `relax` share the real chips on the bus: a test can kill or
-//! stop the bridge and see what its guard put on the servo outputs.
+//! stop the bridge and see what its guard put on the servo outputs, and
+//! `nack_pca_while` fails that process's servo bus while a file exists.
 use crate::drivers::{ads7830, mpu6050, pca9685};
 use crate::hal::{BoardConfig, BoardGpio, BoardHal, LumaSample, SonarSample};
 use crate::hardware::map;
@@ -53,6 +54,9 @@ pub struct SimWorld {
     pub luminance: Option<f64>,
     /// Addresses that NACK every transaction.
     pub nack: BTreeSet<u8>,
+    /// While this file exists, every PCA9685 transaction NACKs (process
+    /// tests switch a failing servo bus on and off from outside).
+    pub nack_pca_while: Option<std::path::PathBuf>,
     /// The next write to an address is cut short: only its first `n` bytes
     /// (register pointer included) are acknowledged and applied, then the
     /// chip NACKs. One-shot per entry.
@@ -111,6 +115,7 @@ impl SimWorld {
             servo_power: None,
             luminance: None,
             nack: BTreeSet::new(),
+            nack_pca_while: None,
             partial_nack: BTreeMap::new(),
             oscillator_hz: 25e6,
             imu_noise_lsb: 2,
@@ -379,7 +384,8 @@ impl I2c for SimBus {
             w.load_board();
         }
         let known = pca || address == m.imu.address || address == m.adc.address;
-        if !known || w.nack.contains(&address) {
+        let switched_off = pca && w.nack_pca_while.as_ref().is_some_and(|p| p.exists());
+        if !known || switched_off || w.nack.contains(&address) {
             return Err(SimError(ErrorKind::NoAcknowledge(
                 NoAcknowledgeSource::Address,
             )));

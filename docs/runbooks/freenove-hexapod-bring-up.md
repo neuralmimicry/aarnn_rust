@@ -56,7 +56,10 @@ stops at the first surprise.
   the counts 500..2500 us take at the programmed period. The calibration
   only accepts a 40..60 Hz PWM rate and an oscillator of 25 MHz +- 8 %
   (23..27 MHz), so a mistyped value cannot stretch a pulse by more than the
-  oscillator's own tolerance.
+  oscillator's own tolerance. That tolerance is the residual: until the
+  real PWM rate is measured (step 5, "pwm"), a chip whose oscillator is
+  8 % slower than the calibration says turns a pulse commanded as 2500 us
+  into about 2700 us.
 - **Safety settings.** Every field of the safety settings is bounded. An
   accepted stand session records the settings it ran under and their
   digest. Floor mode then needs settings no looser than that session's for
@@ -71,8 +74,10 @@ stops at the first surprise.
   | Operator (`estop`, Enter in the run console) | at once | relax |
   | Process stop (Ctrl-C, SIGTERM, SIGHUP, SIGQUIT) | at once | relax, exit |
   | Ctrl-Z (SIGTSTP) | at once | relax, keep running (never suspends) |
-  | Process stopped (SIGSTOP, a debugger) or its control loop wedged | ~0.3 s without a heartbeat (0.5 s more for a wedged loop) | the guard kills it and relaxes |
+  | Process stopped (SIGSTOP, a debugger) | ~0.3 s without a heartbeat | the guard kills it and relaxes |
+  | Control loop wedged, the rest of the process running | 0.2 s: the hardware thread's watchdog; ~0.85 s: the guard (0.5 s without progress, then 0.3 s without a heartbeat) | relax every servo; then the guard kills the process and relaxes again |
   | The guard process dies | at once | relax; arming refused until restart |
+  | The guard stopped or wedged (echoes no heartbeat) | 0.5 s | relax; arming refused until restart |
   | E-stop button (optional GPIO, normally closed, off by default) | pressed or wire cut | relax |
   | Brain link silent (dead-man) | 200 ms | floor: sit, then relax; stand: relax |
   | Brain link fault (closed, wrong width) | at once | as above |
@@ -92,7 +97,7 @@ stops at the first surprise.
   | Hardware thread panics | at once | relax, latch, process exits, the guard relaxes again |
   | Hardware thread hangs in a bus call | 400 ms | process exits, the guard relaxes |
   | Process killed (SIGKILL, out of memory) | at once | the guard relaxes |
-  | `relax` from another shell | at once | the bridge of that state directory: e-stop over its socket; any other holder (`calibrate jog`, another user's bridge): SIGTERM, then `relax` relaxes the chips itself |
+  | `relax` from another shell | at once | the bridge of that state directory: e-stop over its socket; any other `aarnn-freenove` holder (`calibrate jog`, another user's bridge): SIGTERM through a pidfd, then `relax` relaxes the chips itself; a holder that is not `aarnn-freenove` is never signalled |
 
   "Relax" turns every servo output off: the legs go limp and a standing
   robot drops onto its belly (about 10 cm). "Sit" lowers the robot into the
@@ -125,14 +130,27 @@ stops at the first surprise.
   a `sudo aarnn-freenove run` next to the service is refused like any
   other second bridge, naming the holder's PID (read from the kernel's
   lock table). Never start a manual `run` while the systemd service runs.
-- **`relax` stops whoever holds the bus.** With a bridge of the same state
-  directory running, it sends that bridge an e-stop over its socket (the
-  bridge stays up, disarmed). Any other holder (`calibrate jog`, a bridge
-  started by another user or from another state directory) gets SIGTERM,
-  which every servo-driving command handles by relaxing and exiting; then
-  `relax` takes the bus and relaxes the chips itself. A holder that belongs
-  to another user (root) cannot be signalled: `relax` says so; use
-  `sudo aarnn-freenove relax`.
+- **The lock is advisory.** It keeps `aarnn-freenove` processes apart and
+  nothing else: `i2cset`, `i2ctransfer`, a Python `smbus` script and the
+  stock Freenove server do not take it and can write the PWM chips while
+  the bridge runs. That is why step 3 disables and masks the stock server,
+  and why `i2cdetect` (read-only probing) is the only I2C tool to run on
+  the robot, and only while no bridge, `jog` or guard runs. A Pi 4 also
+  lists `/dev/i2c-20` and `/dev/i2c-21`: those are the HDMI ports' DDC
+  buses, separate adapters with nothing of the robot on them. The servo,
+  IMU and ADC chips are on bus 1 only, which is what the lock covers.
+- **`relax` stops whoever holds the bus, if it is `aarnn-freenove`.** With
+  a bridge of the same state directory running, it sends that bridge an
+  e-stop over its socket (the bridge stays up, disarmed). Any other holder
+  (`calibrate jog`, a bridge started by another user or from another state
+  directory) is first pinned with a pidfd, then checked to run
+  `aarnn-freenove` (`/proc/PID/exe`), then sent SIGTERM through the pidfd,
+  so a PID reused in between can never be signalled. Every servo-driving
+  command handles SIGTERM by relaxing and exiting; then `relax` takes the
+  bus and relaxes the chips itself. A holder running anything else is not
+  signalled: `relax` names it and stops (stop it yourself, or switch the
+  LOAD battery off). A holder that belongs to another user (root) cannot be
+  checked or signalled: `relax` says so; use `sudo aarnn-freenove relax`.
 - **Signals.** `run` and `calibrate jog` treat SIGINT, SIGTERM, SIGHUP (the
   SSH session or terminal went away) and SIGQUIT alike: e-stop, relax every
   servo, confirm, exit. **Ctrl-Z (SIGTSTP)** e-stops (relaxes) and does not
@@ -155,8 +173,14 @@ stops at the first surprise.
   once verified) and logs `SERVOS NOT RELAXED YET ... switch the servo
   (LOAD) battery off` every 10 s until it can relax. Its reports go to the
   same terminal or journal (`{"guard": "relaxed", ...}`). The bridge
-  watches the guard in turn: if the guard dies, the bridge e-stops and
-  refuses to arm until it is restarted.
+  watches the guard in turn: the guard echoes every heartbeat, and if it
+  dies or echoes nothing for 0.5 s (stopped, wedged), the bridge e-stops
+  and refuses to arm until it is restarted. The guard writes its reports
+  from a separate thread, so a stalled journal or terminal never delays a
+  relax. When the bridge is gone and another process holds the lock, the
+  guard stands down only if that process runs `aarnn-freenove` (every one
+  relaxes every servo when it starts); for any other holder it keeps
+  waiting, cuts servo power and logs as for a stuck lock.
 - **Run it where a hang-up cannot reach it**: in `tmux` on the robot
   (`tmux new -s hexapod`, detach with Ctrl-b d, reattach with `tmux attach
   -t hexapod`), or as the systemd service below. A hang-up still relaxes
@@ -226,13 +250,26 @@ The stock server (`Code/Server/main.py`) is started at desktop login by
 `~/.config/autostart/start.desktop`, which runs `~/start.sh` (`sudo python
 main.py`). It drives the same servos and must not run alongside the bridge.
 
+The bridge's lock does not keep it out (the lock is advisory, see
+"Process safety"), so disable it and mask it, so that nothing starts it
+again:
+
 ```bash
 mkdir -p ~/freenove-disabled
 mv ~/.config/autostart/start.desktop ~/freenove-disabled/   # stop autostart
+printf '[Desktop Entry]\nHidden=true\n' > ~/.config/autostart/start.desktop  # mask it
+chmod -x ~/start.sh                                         # its script
+systemctl list-unit-files | grep -i -E "freenove|hexapod"   # any unit?
+#   for each unit listed: sudo systemctl disable --now <unit>
+#                         sudo systemctl mask <unit>
+crontab -l; sudo crontab -l                                 # no @reboot line for main.py
 ps -eo pid,args | grep "[m]ain.py"                           # find it
 sudo kill <PID>                                              # stop it by PID
 sudo reboot
 ```
+
+Never run `i2cset`, `i2ctransfer` or a Python I2C script on the robot
+while the bridge, `calibrate jog` or a guard runs.
 
 After the reboot, check nothing runs and every chip answers:
 
@@ -298,6 +335,19 @@ recording; changing it requires a new stand session before floor mode.
 
 - **battery**: measure each pack at its terminals with the multimeter and
   pass the readings. The two ADC channels must agree within 5 %.
+- **pwm** (recommended; needs an oscilloscope, a logic analyser or a
+  multimeter with a frequency range). The PCA9685's internal oscillator is
+  only nominally 25 MHz, and every pulse scales with it. In `calibrate
+  jog`, `zero` one joint and measure the frequency on that servo's signal
+  wire (signal to ground). The defaults program PRE_SCALE 121, so the real
+  oscillator is `f x 4096 x 122` (50.0 Hz measured means 24.99 MHz). Put
+  that value in `oscillator_hz` of the calibration file and check with
+  `calibrate show` (it accepts 23..27 MHz; a changed calibration needs a
+  new stand session). Without an instrument, a coarse check: command
+  `q -45` and `q +45` on one joint and measure the swing with a protractor;
+  if it is more than about 5 % away from 90 degrees, measure properly
+  before floor mode. Unmeasured, the residual is up to about 2700 us for a
+  pulse commanded as 2500 us (see "Every command is shaped").
 - **imu**: place the robot level and still, press Enter; lift the head end
   30 to 45 degrees and hold, press Enter. The tool derives the sensor-to-body
   axes and the gyro bias and asks before saving.
@@ -365,7 +415,12 @@ tmux new -s hexapod
 Presence codes are beeped by the robot. With a screen on the robot's HDMI
 port and a console logged in on it, add `--presence-console /dev/tty1` to
 show them there too (the file must exist and be writable by the bridge's
-user; it is never created).
+user; it is never created). The bridge opens it with `O_NOCTTY`, so the
+service (which has no controlling terminal) never acquires tty1 and the
+robot's keyboard (Ctrl-C, Ctrl-Z) or a getty starting there can never
+signal it, and with `O_NONBLOCK` from a separate thread, so a paused or
+scrolled console (Ctrl-S) drops the line instead of stalling the control
+loop; the code is still beeped.
 
 Terminal 2:
 
@@ -424,8 +479,12 @@ to `disarmed`:
 9. Start it again, arm, then `kill -STOP <pid>`: within about half a second
    the guard reports `no heartbeat from the bridge ... killed it` and the
    servos go limp.
-10. `./aarnn-freenove relax` from terminal 2 while armed: an e-stop.
-11. With an e-stop button fitted: press it (`button`), then unplug its wire
+10. Start it again, arm, then `kill -STOP <guard pid>` (from
+    `{"guard":"started","pid":...}`): within about half a second the
+    bridge logs `"guard": "silent"`, e-stops, and refuses to arm.
+    `kill -KILL <guard pid>`, then Ctrl-C the bridge and start it again.
+11. `./aarnn-freenove relax` from terminal 2 while armed: an e-stop.
+12. With an e-stop button fitted: press it (`button`), then unplug its wire
     while disarmed and check `status` shows `"button": true`.
 
 If any item does not behave as described, stop here and report it.
@@ -555,12 +614,16 @@ or sleeping IMU, a board left driving by the stock server), every stop path
 above (`tests/safety_triggers.rs`, including a full-range wild brain, the
 presence code and its lockout, a panicking and a hung driver call), the
 socket's e-stop path, the hardware lock on the device, the presence record
-and stand acceptance (`tests/control_socket.rs`), the real process on a
+(only a missing one is a clean slate), the local console's open that never
+blocks, and stand acceptance (`tests/control_socket.rs`), the real process on a
 simulated board shared through a file (`tests/process.rs`: SIGHUP, SIGKILL
 and SIGSTOP while armed with the guard relaxing the driven servos, Ctrl-Z,
-a dead guard, a second bridge under another HOME, `relax` against a
-running bridge and against `calibrate jog`, the presence code never on
-stderr), the hexapod CPG
+a wedged control loop, a dead and a stopped guard, a second bridge under
+another HOME, `relax` against a running bridge, against `calibrate jog`
+and against a foreign lock holder it must not signal, `quit` and SIGHUP
+together on a failing bus, the presence code never on stderr and the
+local console never becoming the bridge's controlling terminal), the
+hexapod CPG
 network's recorded outputs through the whole bridge
 (`tests/cpg_bridge.rs`: gait commands stay inside limits and slew),
 recording and replay round trips, and the body-contract checks. `scripts/qa/test_simulator_content.py` checks the real-robot joint

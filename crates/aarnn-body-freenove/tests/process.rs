@@ -3,8 +3,8 @@
 //
 // Licensed under the MIT License. See LICENSE in the project root.
 //! The `aarnn-freenove` process on the simulated robot: what a hang-up, a
-//! kill, a stop, Ctrl-Z, a dead guard, a second bridge or `relax` from
-//! another shell does. The simulated board lives in a file every process
+//! kill, a stop, Ctrl-Z, a wedged control loop, a dead or stopped guard, a
+//! second bridge, a foreign lock holder or `relax` from another shell does. The simulated board lives in a file every process
 //! opens (`--mock-board`), so the tests see what the guard or `relax` put on
 //! the servo outputs after the bridge is gone. Every test sends signals to
 //! PIDs it started or read from the bridge's log, never by name.
@@ -17,8 +17,13 @@ use aarnn_body_freenove::{
 };
 use serde_json::{Value, json};
 use std::{
+    ffi::CStr,
+    fs::File,
     io::{Read, Write},
-    os::unix::process::ExitStatusExt,
+    os::{
+        fd::FromRawFd,
+        unix::process::{CommandExt, ExitStatusExt},
+    },
     path::{Path, PathBuf},
     process::{Child, ChildStdin, Command, ExitStatus, Stdio},
     sync::{Arc, Mutex},
@@ -263,6 +268,9 @@ fn holding_brain() -> ReplayBrain {
 
 /// A bridge on the shared board with a holding brain, linked.
 fn linked_bridge(dir: &Path) -> (Run, ReplayBrain) {
+    linked_bridge_with(dir, &[])
+}
+fn linked_bridge_with(dir: &Path, extra: &[&str]) -> (Run, ReplayBrain) {
     let brain = holding_brain();
     let binding = dir.join("brain.json");
     let ok = bin(dir)
@@ -273,7 +281,9 @@ fn linked_bridge(dir: &Path) -> (Run, ReplayBrain) {
         .unwrap()
         .success();
     assert!(ok);
-    let run = Run::start(dir, &["--brain", binding.to_str().unwrap()]);
+    let mut args = vec!["--brain", binding.to_str().unwrap()];
+    args.extend_from_slice(extra);
+    let run = Run::start(dir, &args);
     wait_for(dir, "brain link", Duration::from_secs(20), |v| {
         v["link"]["ready"] == true && v["link"]["exchanges"].as_u64().unwrap_or(0) > 50
     });
@@ -540,4 +550,222 @@ fn relax_from_another_shell_stops_a_running_jog() {
     assert!(all_relaxed(&leg_pulses(&board(&dir))));
     let log = jog.drain(Duration::from_secs(10));
     assert!(log.contains("SIGTERM: servos relaxed"), "{log}");
+}
+
+#[test]
+fn a_wedged_control_loop_is_killed_by_the_guard_which_relaxes() {
+    let dir = state_dir("wedge");
+    let wedge = dir.join("wedge");
+    let (mut run, brain) =
+        linked_bridge_with(&dir, &["--mock-wedge-while", wedge.to_str().unwrap()]);
+    arm_stand(&dir);
+    // The control loop blocks; the hardware thread and the heartbeat
+    // thread keep running.
+    let t = Instant::now();
+    std::fs::write(&wedge, b"").unwrap();
+    // The hardware thread's own watchdog relaxes first (no fresh command).
+    wait_board(
+        &board(&dir),
+        "relaxed by the hardware watchdog",
+        Duration::from_secs(2),
+        all_relaxed,
+    );
+    let relaxed = t.elapsed();
+    let s = run.wait(Duration::from_secs(5));
+    let killed = t.elapsed();
+    assert_eq!(
+        s.signal(),
+        Some(9),
+        "the guard killed it: {s:?}\n{}",
+        run.log()
+    );
+    let log = run.drain(Duration::from_secs(10));
+    assert!(log.contains("the control loop stalled"), "{log}");
+    assert!(log.contains("no heartbeat from the bridge"), "{log}");
+    assert!(log.contains(r#""guard":"relaxed""#), "{log}");
+    assert!(all_relaxed(&leg_pulses(&board(&dir))));
+    // Documented: ~0.2 s to the watchdog relax, ~0.85 s to the kill.
+    assert!(relaxed < Duration::from_millis(700), "{relaxed:?}");
+    assert!(killed < Duration::from_millis(1500), "{killed:?}");
+    brain.stop();
+}
+
+#[test]
+fn a_stopped_guard_is_noticed_the_bridge_e_stops_and_refuses_to_arm() {
+    let dir = state_dir("guard-stopped");
+    let (mut run, brain) = linked_bridge(&dir);
+    arm_stand(&dir);
+    let guard = run.guard_pid();
+    // A stopped guard could not relax anything: it echoes no heartbeat.
+    kill("STOP", guard);
+    let v = wait_for(&dir, "e-stopped", Duration::from_secs(3), |v| {
+        v["state"] == "estopped" && v["energised"] == 0
+    });
+    assert_eq!(v["guard_alive"], false, "{v}");
+    wait_board(&board(&dir), "relaxed", Duration::from_secs(2), all_relaxed);
+    call(&dir, json!({"cmd": "reset"})).unwrap();
+    let e = call(&dir, json!({"cmd": "presence", "mode": "stand"})).unwrap_err();
+    assert!(e.contains("guard"), "{e}");
+    kill("KILL", guard);
+    run.signal("TERM");
+    assert!(run.wait(Duration::from_secs(10)).success(), "{}", run.log());
+    let log = run.drain(Duration::from_secs(10));
+    assert!(log.contains(r#""guard":"silent""#), "{log}");
+    brain.stop();
+}
+
+#[test]
+fn quit_and_a_hangup_together_on_a_failing_bus_leave_the_relax_to_the_guard() {
+    let dir = state_dir("jog-overlap");
+    let failing = dir.join("bus-fails");
+    let mut c = bin(&dir);
+    c.args(["calibrate", "jog", "--mock", "--mock-board"])
+        .arg(board(&dir))
+        .arg("--mock-nack-while")
+        .arg(&failing);
+    let mut jog = Run::spawn(c, true);
+    {
+        let stdin = jog.stdin.as_mut().unwrap();
+        stdin.write_all(b"CALIBRATE ON STAND\nzero\n").unwrap();
+        stdin.flush().unwrap();
+    }
+    wait_board(
+        &board(&dir),
+        "joint 0 driven",
+        Duration::from_secs(10),
+        |p| p[0].is_some(),
+    );
+    // The servo bus fails: this process can no longer relax the chips (its
+    // guard's bus still works).
+    std::fs::write(&failing, b"").unwrap();
+    thread::sleep(Duration::from_millis(100));
+    // `quit` starts the relax; the hang-up arrives while it is retrying.
+    {
+        let stdin = jog.stdin.as_mut().unwrap();
+        stdin.write_all(b"quit\n").unwrap();
+        stdin.flush().unwrap();
+    }
+    thread::sleep(Duration::from_millis(400));
+    jog.signal("HUP");
+    let s = jog.wait(Duration::from_secs(15));
+    assert!(!s.success(), "{s:?}\n{}", jog.log());
+    // Neither caller released the guard: it relaxes the driven joint.
+    wait_board(
+        &board(&dir),
+        "relaxed by the guard",
+        Duration::from_secs(5),
+        |p| p[0].is_none(),
+    );
+    let log = jog.drain(Duration::from_secs(15));
+    // The hang-up was handled while the first relax was still retrying
+    // (about 1 s on a failing bus), and never claimed a relax it did not see
+    // confirmed. Which of the two then exits the process first varies.
+    assert!(
+        log.contains("SIGHUP: relaxing every servo"),
+        "the hang-up arrived during the relax:\n{log}"
+    );
+    assert!(!log.contains("SIGHUP: servos relaxed"), "{log}");
+    assert!(
+        log.contains("the bridge ended without confirming its relax"),
+        "{log}"
+    );
+    assert!(log.contains(r#""guard":"relaxed""#), "{log}");
+}
+
+#[test]
+fn relax_never_signals_a_lock_holder_that_is_not_aarnn_freenove() {
+    let dir = state_dir("foreign");
+    SimWorld::on_board_file(&board(&dir)).unwrap();
+    // Another program holds the (advisory) lock on the bus device.
+    let mut holder = Command::new("flock")
+        .arg("-o")
+        .arg(board(&dir))
+        .args(["sleep", "20"])
+        .spawn()
+        .expect("flock(1) from util-linux");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while control::lock_holder(&board(&dir)) != Some(holder.id()) {
+        assert!(Instant::now() < deadline, "flock never took the lock");
+        thread::sleep(Duration::from_millis(20));
+    }
+    let out = bin(&dir)
+        .args(["relax", "--mock", "--mock-board"])
+        .arg(board(&dir))
+        .output()
+        .unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "{out:?}");
+    assert!(
+        err.contains(&format!("pid {} runs", holder.id())) && err.contains("not signalled"),
+        "{err}"
+    );
+    // Untouched.
+    assert!(holder.try_wait().unwrap().is_none());
+    holder.kill().unwrap();
+    holder.wait().unwrap();
+}
+
+#[test]
+fn the_local_console_never_becomes_the_bridges_controlling_terminal() {
+    let dir = state_dir("console-ctty");
+    // A terminal standing in for /dev/tty1.
+    // SAFETY: plain libc pty calls on a descriptor this test owns.
+    let (master, tty) = unsafe {
+        let m = libc::posix_openpt(libc::O_RDWR | libc::O_NOCTTY | libc::O_NONBLOCK);
+        assert!(m >= 0);
+        assert_eq!(libc::grantpt(m), 0);
+        assert_eq!(libc::unlockpt(m), 0);
+        let mut name = [0 as libc::c_char; 128];
+        assert_eq!(libc::ptsname_r(m, name.as_mut_ptr(), name.len()), 0);
+        let tty = PathBuf::from(CStr::from_ptr(name.as_ptr()).to_str().unwrap());
+        (File::from_raw_fd(m), tty)
+    };
+    let mut c = bin(&dir);
+    c.args(["run", "--mock", "--mock-board"])
+        .arg(board(&dir))
+        .arg("--presence-console")
+        .arg(&tty);
+    // As under systemd: a session leader with no controlling terminal. It
+    // would acquire a terminal it opened for reading without O_NOCTTY
+    // (current Linux never lets a write-only open, like this one, acquire
+    // it; O_NOCTTY makes that hold whatever the open mode or kernel).
+    // SAFETY: setsid(2) is async-signal-safe.
+    unsafe {
+        c.pre_exec(|| {
+            if libc::setsid() < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let mut run = Run::spawn(c, false);
+    wait_for(&dir, "socket", Duration::from_secs(20), |_| true);
+    call(&dir, json!({"cmd": "presence", "mode": "stand"})).unwrap();
+    // The code reaches the terminal...
+    let mut master = master;
+    let mut text = String::new();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !text.contains("presence_code") {
+        let mut buf = [0u8; 512];
+        if let Ok(n) = master.read(&mut buf) {
+            text.push_str(&String::from_utf8_lossy(&buf[..n]));
+        }
+        assert!(
+            Instant::now() < deadline,
+            "nothing on the terminal: {text:?}"
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+    // ...and the bridge has no controlling terminal (tty_nr 0), so the
+    // robot's keyboard can never signal it.
+    let stat = std::fs::read_to_string(format!("/proc/{}/stat", run.pid())).unwrap();
+    let fields: Vec<&str> = stat.rsplit_once(") ").unwrap().1.split(' ').collect();
+    assert_eq!(fields[4], "0", "tty_nr: {stat}");
+    run.signal("TERM");
+    assert!(run.wait(Duration::from_secs(10)).success(), "{}", run.log());
+    let log = run.drain(Duration::from_secs(10));
+    assert!(
+        log.contains("issued: on the buzzer and the local console"),
+        "{log}"
+    );
 }

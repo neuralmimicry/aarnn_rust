@@ -217,18 +217,29 @@ fn unix_s() -> f64 {
         .unwrap_or(0.)
 }
 /// The carried-over presence state: wrong codes so far and lockout seconds
-/// left. A missing file is a clean slate; an unreadable one locks out.
+/// left. Only a missing file is a clean slate: a record that cannot be read
+/// (permissions, a directory in its place, an I/O error) or parsed locks
+/// arming out for the full lockout.
 pub fn load_presence(state_dir: &Path) -> (u32, f64) {
     let path = state_dir.join(PRESENCE_FILE);
-    let Ok(bytes) = std::fs::read(&path) else {
-        return (0, 0.);
+    let locked = |reason: String| {
+        log_line(
+            &json!({"presence": "record unreadable: arming locked out", "file": path.display().to_string(), "reason": reason})
+                .to_string(),
+        );
+        (0, crate::bridge::PRESENCE_LOCKOUT_S)
+    };
+    let bytes = match std::fs::read(&path) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return (0, 0.),
+        Err(e) => return locked(e.to_string()),
     };
     match serde_json::from_slice::<PresenceRecord>(&bytes) {
         Ok(r) => (
             r.failures,
             (r.locked_until_unix_s - unix_s()).clamp(0., crate::bridge::PRESENCE_LOCKOUT_S),
         ),
-        Err(_) => (0, crate::bridge::PRESENCE_LOCKOUT_S),
+        Err(e) => locked(e.to_string()),
     }
 }
 pub fn persist_presence(state_dir: &Path, failures: u32, locked_for_s: f64) -> Result<(), String> {
@@ -245,6 +256,57 @@ pub fn persist_presence(state_dir: &Path, failures: u32, locked_for_s: f64) -> R
     std::fs::write(&tmp, serde_json::to_vec(&r).map_err(|e| e.to_string())?)
         .map_err(|e| e.to_string())?;
     std::fs::rename(&tmp, &path).map_err(|e| e.to_string())
+}
+
+/// Open a local console (`/dev/tty1`) for one write. `O_NOCTTY`: a bridge
+/// without a controlling terminal (the systemd service) must never acquire
+/// the console, or its keyboard's Ctrl-C or Ctrl-Z, or a getty starting on
+/// it, would signal the bridge. `O_NONBLOCK`: a paused (Ctrl-S) or stuck
+/// console fails the write instead of blocking. The console must exist; it
+/// is never created.
+pub fn open_local_console(path: &Path) -> std::io::Result<File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    std::fs::OpenOptions::new()
+        .append(true)
+        .custom_flags(libc::O_NOCTTY | libc::O_NONBLOCK)
+        .open(path)
+}
+
+/// Shows lines on the local console from its own thread, so the control
+/// loop never waits on a terminal. A full queue drops the line (a presence
+/// code is still beeped).
+pub struct LocalConsole {
+    tx: SyncSender<String>,
+}
+impl LocalConsole {
+    pub fn start(path: PathBuf) -> Self {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<String>(8);
+        let _ = std::thread::Builder::new()
+            .name("local-console".into())
+            .spawn(move || {
+                for line in rx {
+                    let code = line.contains("presence_code");
+                    let written = open_local_console(&path)
+                        .and_then(|mut f| f.write_all(format!("{line}\n").as_bytes()));
+                    match written {
+                        Ok(()) if code => log_line(
+                            &json!({"presence_code": "issued: on the buzzer and the local console"})
+                                .to_string(),
+                        ),
+                        Ok(()) => {}
+                        Err(e) => log_line(
+                            &json!({"local_console": "not written", "reason": format!("{}: {e}", path.display()), "presence_code": if code { "on the buzzer only" } else { "" }})
+                                .to_string(),
+                        ),
+                    }
+                }
+            });
+        Self { tx }
+    }
+    /// Queue a line; false when the console is behind and the line dropped.
+    pub fn show(&self, line: String) -> bool {
+        self.tx.try_send(line).is_ok()
+    }
 }
 
 pub struct ControlMsg {
@@ -559,6 +621,7 @@ pub fn run_realtime<P: HardwarePort>(
     let mut last_reconnect = f64::NEG_INFINITY;
     let mut stopping_since: Option<f64> = None;
     let mut guard_lost = false;
+    let console = settings.presence_console.clone().map(LocalConsole::start);
     let mut presence_saved = {
         let (f, left) = bridge.presence_lockout(epoch.elapsed().as_secs_f64());
         (f, left > 0.)
@@ -609,29 +672,23 @@ pub fn run_realtime<P: HardwarePort>(
         // The presence code goes only to the buzzer and, if configured, a
         // local console on the robot: never stderr or the journal, which
         // anyone with the robot user's login can read over SSH.
+        // The console is written from its own thread (never this loop).
         for line in bridge.take_local_console() {
-            let shown = settings.presence_console.as_ref().map(|path| {
-                std::fs::OpenOptions::new()
-                    .append(true)
-                    .open(path)
-                    .and_then(|mut f| writeln!(f, "{line}"))
-                    .map_err(|e| format!("{}: {e}", path.display()))
-            });
             let code = line.contains("presence_code");
-            match shown {
-                Some(Err(e)) => log_line(
-                    &json!({"local_console": "not written", "reason": e, "presence_code": if code { "on the buzzer only" } else { "" }})
-                        .to_string(),
-                ),
-                Some(Ok(())) if code => log_line(
-                    &json!({"presence_code": "issued: on the buzzer and the local console"})
-                        .to_string(),
-                ),
+            match &console {
+                Some(c) => {
+                    if !c.show(line) {
+                        log_line(
+                            &json!({"local_console": "busy: line dropped", "presence_code": if code { "on the buzzer only" } else { "" }})
+                                .to_string(),
+                        );
+                    }
+                }
                 None if code => log_line(
                     &json!({"presence_code": "issued: on the buzzer (no local console configured)"})
                         .to_string(),
                 ),
-                _ => {}
+                None => {}
             }
         }
         let (failures, left) = bridge.presence_lockout(now);

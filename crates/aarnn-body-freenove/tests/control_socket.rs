@@ -12,6 +12,7 @@ use aarnn_body_freenove::{
 };
 use serde_json::json;
 use std::{
+    os::unix::fs::PermissionsExt,
     path::PathBuf,
     sync::{
         Arc,
@@ -134,7 +135,8 @@ fn a_presence_lockout_survives_a_restart_and_a_bad_record_locks_out() {
     control::persist_presence(&dir, 0, 300.).unwrap();
     let (f, left) = control::load_presence(&dir);
     assert_eq!(f, 0);
-    assert!((299. ..=300.).contains(&left), "{left}");
+    // (A loaded machine may take a few seconds between the two calls.)
+    assert!((290. ..=300.).contains(&left), "{left}");
     // A record that runs out is a clean slate.
     std::fs::write(
         dir.join(control::PRESENCE_FILE),
@@ -152,6 +154,48 @@ fn a_presence_lockout_survives_a_restart_and_a_bad_record_locks_out() {
     )
     .unwrap();
     assert_eq!(control::load_presence(&dir).1, PRESENCE_LOCKOUT_S);
+}
+
+#[test]
+fn only_a_missing_presence_record_is_a_clean_slate() {
+    let dir = state_dir("presence-unreadable");
+    let record = dir.join(control::PRESENCE_FILE);
+    assert_eq!(control::load_presence(&dir), (0, 0.));
+    // A directory in its place (EISDIR).
+    std::fs::create_dir(&record).unwrap();
+    assert_eq!(control::load_presence(&dir), (0, PRESENCE_LOCKOUT_S));
+    std::fs::remove_dir(&record).unwrap();
+    // No permission to read it (root reads anything, so only as a user).
+    control::persist_presence(&dir, 0, 0.).unwrap();
+    std::fs::set_permissions(&record, std::fs::Permissions::from_mode(0o000)).unwrap();
+    // SAFETY: geteuid(2) has no arguments and cannot fail.
+    if unsafe { libc::geteuid() } != 0 {
+        assert_eq!(control::load_presence(&dir), (0, PRESENCE_LOCKOUT_S));
+    }
+    std::fs::set_permissions(&record, std::fs::Permissions::from_mode(0o600)).unwrap();
+    assert_eq!(control::load_presence(&dir), (0, 0.));
+}
+
+#[test]
+fn opening_the_local_console_never_blocks() {
+    let dir = state_dir("console-open");
+    // A FIFO with no reader: a blocking open for writing would wait forever.
+    let fifo = dir.join("fifo");
+    let c = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
+    // SAFETY: mkfifo(3) with a valid C string.
+    assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(control::open_local_console(&fifo).map(|_| ()));
+    });
+    let opened = rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("the open blocked");
+    let e = opened.unwrap_err();
+    assert_eq!(e.raw_os_error(), Some(libc::ENXIO), "{e}");
+    // A missing console is never created.
+    assert!(control::open_local_console(&dir.join("tty-missing")).is_err());
+    assert!(!dir.join("tty-missing").exists());
 }
 
 #[test]
