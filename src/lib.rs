@@ -216,6 +216,9 @@ pub mod shared_brain_seed;
 pub mod shared_fs;
 /// Bounded-frame transfer for complete network snapshots.
 pub mod snapshot_transfer;
+/// SONATA circuits (Blue Brain / Open Brain Institute / Allen) as AARNN
+/// networks, losslessly (crate `aarnn-sonata`).
+pub mod sonata;
 /// Per-network step gaps and depth on a worker node, logged and exported.
 pub mod step_watch;
 /// Hosted tenancy: subscription entitlements and quota decisions for

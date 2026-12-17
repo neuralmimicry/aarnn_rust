@@ -17,7 +17,7 @@
 
 use std::ops::Range;
 
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Result, bail};
 use hdf5_core::{
     ByteOrder, Datatype, EnumMember as CoreEnumMember, StringEncoding, StringPadding, StringSize,
     VarLenKind,
@@ -1021,11 +1021,11 @@ pub fn capture_group(g: &Group, name: &str) -> Result<H5Group> {
     let mut out = H5Group::new(name);
     out.attrs = g
         .attributes()
-        .map_err(|e| anyhow!("{e}"))?
+        .map_err(crate::error::h5)?
         .iter()
         .map(capture_attr)
         .collect();
-    let (groups, datasets) = g.members().map_err(|e| anyhow!("{e}"))?;
+    let (groups, datasets) = g.members().map_err(crate::error::h5)?;
     for d in &datasets {
         out.datasets.push(capture_dataset(d, None)?);
     }
@@ -1194,7 +1194,19 @@ pub fn write_file(path: &std::path::Path, root: &H5Group) -> Result<()> {
 
 /// Open an HDF5 file read-only (memory-mapped by the reader).
 pub fn open(path: &std::path::Path) -> Result<hdf5_reader::Hdf5File> {
-    hdf5_reader::Hdf5File::open(path).map_err(|e| anyhow!("open {}: {e}", path.display()))
+    if !path.exists() {
+        return Err(crate::error::SonataError::new(
+            crate::error::ErrorKind::NotFound,
+            "HDF5 file not found",
+        )
+        .with_path(path)
+        .into_anyhow());
+    }
+    hdf5_reader::Hdf5File::open(path).map_err(|e| {
+        crate::error::SonataError::new(crate::error::ErrorKind::Hdf5, format!("open: {e}"))
+            .with_path(path)
+            .into_anyhow()
+    })
 }
 
 // ------------------------------------------------------------------ compare

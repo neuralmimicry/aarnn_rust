@@ -8,7 +8,7 @@
 
 use std::path::Path;
 
-use anyhow::{Result, anyhow};
+use anyhow::Result;
 use serde::Serialize;
 
 use crate::config::CircuitConfig;
@@ -56,7 +56,7 @@ pub struct CircuitSummary {
 
 fn columns(g: &hdf5_reader::group::Group) -> Result<Vec<ColumnSummary>> {
     let lib = g.group("@library").ok();
-    let (_, ds) = g.members().map_err(|e| anyhow!("{e}"))?;
+    let (_, ds) = g.members().map_err(crate::error::h5)?;
     let mut out: Vec<ColumnSummary> = ds
         .iter()
         .map(|d| {
@@ -78,7 +78,11 @@ fn columns(g: &hdf5_reader::group::Group) -> Result<Vec<ColumnSummary>> {
 }
 
 /// Summarise a circuit from its configuration.
-pub fn inspect(config_path: &Path) -> Result<CircuitSummary> {
+pub fn inspect(config_path: &Path) -> crate::error::SonataResult<CircuitSummary> {
+    inspect_impl(config_path).map_err(crate::error::SonataError::from_anyhow)
+}
+
+fn inspect_impl(config_path: &Path) -> Result<CircuitSummary> {
     let cfg = CircuitConfig::load(config_path)?;
     let mut pops = Vec::new();
     for (kind, files) in [("nodes", &cfg.nodes), ("edges", &cfg.edges)] {
@@ -86,10 +90,10 @@ pub fn inspect(config_path: &Path) -> Result<CircuitSummary> {
             let f = h5::open(&nf.h5)?;
             let root = f
                 .group(&format!("/{kind}"))
-                .map_err(|e| anyhow!("{}: /{kind}: {e}", nf.h5.display()))?;
-            let (names, _) = root.member_names().map_err(|e| anyhow!("{e}"))?;
+                .map_err(|e| crate::error::h5(format!("{}: /{kind}: {e}", nf.h5.display())))?;
+            let (names, _) = root.member_names().map_err(crate::error::h5)?;
             for name in names {
-                let g = root.group(&name).map_err(|e| anyhow!("{e}"))?;
+                let g = root.group(&name).map_err(crate::error::h5)?;
                 let declared = nf
                     .populations
                     .iter()
@@ -105,12 +109,12 @@ pub fn inspect(config_path: &Path) -> Result<CircuitSummary> {
                     .map(|d| d.shape().first().copied().unwrap_or(0))
                     .unwrap_or(0);
                 let mut groups = Vec::new();
-                let (subs, _) = g.members().map_err(|e| anyhow!("{e}"))?;
+                let (subs, _) = g.members().map_err(crate::error::h5)?;
                 let mut indices = Vec::new();
                 for sub in &subs {
                     let gname = sub.name().rsplit('/').next().unwrap_or("").to_string();
                     if gname == "indices" {
-                        let (ix, _) = sub.member_names().map_err(|e| anyhow!("{e}"))?;
+                        let (ix, _) = sub.member_names().map_err(crate::error::h5)?;
                         indices = ix;
                         continue;
                     }

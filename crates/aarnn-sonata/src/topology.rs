@@ -86,6 +86,10 @@ pub struct TopologyInference {
     pub soma_on_path: Option<bool>,
     /// Neurites leaving the soma, by section type name.
     pub stems: usize,
+    /// Stems that are soma-surface stubs of an untyped skeleton (short and
+    /// never leaving the soma's neighbourhood), not neurites.
+    #[serde(default)]
+    pub stubs: usize,
     pub stems_by_type: BTreeMap<String, usize>,
     /// Whether the section types tell axon from dendrite.
     pub typed: bool,
@@ -176,6 +180,21 @@ impl<'a> Tree<'a> {
         (types, total)
     }
 
+    /// Furthest distance of the subtree of `i` from `c`.
+    fn reach(&self, i: usize, c: [f64; 3]) -> f64 {
+        let mut best = 0.0f64;
+        let mut stack = vec![i];
+        while let Some(k) = stack.pop() {
+            for p in &self.m.sections[k].points {
+                let d =
+                    ((p[0] - c[0]).powi(2) + (p[1] - c[1]).powi(2) + (p[2] - c[2]).powi(2)).sqrt();
+                best = best.max(d);
+            }
+            stack.extend(self.children[k].iter().copied());
+        }
+        best
+    }
+
     fn last_point(&self, i: usize) -> Option<[f64; 3]> {
         self.m.sections[i].points.last().map(|p| [p[0], p[1], p[2]])
     }
@@ -198,6 +217,25 @@ fn soma_centre(m: &Morphology) -> Option<[f64; 3]> {
     let n = m.soma.len() as f64;
     Some([0, 1, 2].map(|k| m.soma.iter().map(|p| p[k]).sum::<f64>() / n))
 }
+
+fn soma_radius(m: &Morphology, c: [f64; 3]) -> f64 {
+    if m.soma.is_empty() {
+        return 0.0;
+    }
+    let k = m.soma.len() as f64;
+    let mean_r = m.soma.iter().map(|p| p[3] / 2.0).sum::<f64>() / k;
+    let spread = m
+        .soma
+        .iter()
+        .map(|p| ((p[0] - c[0]).powi(2) + (p[1] - c[1]).powi(2) + (p[2] - c[2]).powi(2)).sqrt())
+        .fold(0.0f64, f64::max);
+    mean_r.max(spread)
+}
+
+/// A stem shorter than this (um of cable) that also stays within this
+/// distance of the soma surface is a stub, not a neurite.
+pub const STUB_MAX_LENGTH_UM: f64 = 10.0;
+pub const STUB_MAX_REACH_UM: f64 = 10.0;
 
 fn dir(a: [f64; 3], b: [f64; 3]) -> Option<[f64; 3]> {
     let d = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
@@ -245,14 +283,17 @@ pub fn infer(m: &Morphology, hints: &TopologyHints) -> TopologyInference {
             evidence.push(format!("e-model {tpl}"));
         }
     }
-    let virtual_soma = hints
-        .soma_kind
-        .as_deref()
-        .is_some_and(|k| !k.is_empty() && k != "measured" && k != "janelia" && k != "soma");
+    // A soma placed by the reconstruction pipeline (a virtual soma or the
+    // root of a fragment) rather than traced from the cell body.
+    let virtual_soma = hints.soma_kind.as_deref().is_some_and(|k| {
+        let k = k.to_ascii_lowercase();
+        k.contains("virtual") || k.contains("fragment") || k.contains("root")
+    });
     let centre = soma_centre(m);
 
     let mut class;
     let mut confidence: f64;
+    let mut stub_count = 0usize;
     let mut site: Option<InitiationSite> = None;
     if stems.is_empty() {
         class = NeuronTopology::Unknown;
@@ -414,13 +455,39 @@ pub fn infer(m: &Morphology, hints: &TopologyHints) -> TopologyInference {
         // skeletons stored as basal dendrite): stems and geometry only.
         evidence
             .push("section types do not tell axon from dendrite; classified from the stems".into());
-        match stems.len() {
+        // Skeletons carry short side branches on the soma surface (soma
+        // traced as cable, merged fragments): a stem with little cable that
+        // never leaves the soma's neighbourhood is a stub, not a neurite.
+        let (neurites, stubs): (Vec<usize>, Vec<usize>) = match centre {
+            Some(c) => {
+                let r = soma_radius(m, c);
+                stems.iter().copied().partition(|&st| {
+                    t.subtree(st).1 >= STUB_MAX_LENGTH_UM || t.reach(st, c) >= r + STUB_MAX_REACH_UM
+                })
+            }
+            None => (stems.clone(), Vec::new()),
+        };
+        let neurites = if neurites.is_empty() {
+            stems.clone()
+        } else {
+            neurites
+        };
+        stub_count = stubs.len();
+        if !stubs.is_empty() {
+            let cable: f64 = stubs.iter().map(|&st| t.subtree(st).1).sum();
+            evidence.push(format!(
+                "{} stub(s) at the soma ({:.1} um of cable, each under {STUB_MAX_LENGTH_UM} um and within {STUB_MAX_REACH_UM} um of the soma surface): not counted as neurites",
+                stubs.len(),
+                cable
+            ));
+        }
+        match neurites.len() {
             1 => {
                 class = NeuronTopology::Unipolar;
                 confidence = 0.75;
                 // The SIZ sits where the primary neurite reaches the arbor:
                 // the first branch point with two substantial subtrees.
-                let mut k = stems[0];
+                let mut k = neurites[0];
                 let mut guard = 0;
                 loop {
                     guard += 1;
@@ -449,7 +516,8 @@ pub fn infer(m: &Morphology, hints: &TopologyHints) -> TopologyInference {
                 );
             }
             2 => {
-                let opposite = match (centre, t.last_point(stems[0]), t.last_point(stems[1])) {
+                let opposite = match (centre, t.last_point(neurites[0]), t.last_point(neurites[1]))
+                {
                     (Some(c), Some(a), Some(b)) => match (dir(c, a), dir(c, b)) {
                         (Some(u), Some(v)) => u[0] * v[0] + u[1] * v[1] + u[2] * v[2] < -0.5,
                         _ => false,
@@ -470,7 +538,7 @@ pub fn infer(m: &Morphology, hints: &TopologyHints) -> TopologyInference {
             _ => {
                 class = NeuronTopology::Multipolar;
                 confidence = 0.7;
-                evidence.push(format!("{} stems at the soma", stems.len()));
+                evidence.push(format!("{} neurites at the soma", neurites.len()));
             }
         }
     }
@@ -483,12 +551,25 @@ pub fn infer(m: &Morphology, hints: &TopologyHints) -> TopologyInference {
         if let Some(sp) = &hints.species {
             let s = sp.to_ascii_lowercase();
             let insect = s.contains("drosophila") || s.contains("insect") || s.contains("elegans");
-            if insect && class != NeuronTopology::Unipolar && stems.len() <= 2 {
+            if insect && class != NeuronTopology::Unipolar && stems.len() - stub_count <= 2 {
                 evidence.push(format!(
                     "low confidence; {sp} cells are mostly unipolar (tie-break)"
                 ));
                 class = NeuronTopology::Unipolar;
                 confidence = 0.4;
+                if site.is_none() {
+                    // Two neurites meet at the root: the junction of the
+                    // cell body fibre and the arbor is the root itself.
+                    site = Some(InitiationSite {
+                        section: None,
+                        position: 0.0,
+                        path_distance_um: 0.0,
+                        junction_distance_um: 0.0,
+                        point: centre,
+                        basis: "tie-break: two neurites meet at the root, taken as the junction"
+                            .into(),
+                    });
+                }
             }
         }
     }
@@ -510,6 +591,7 @@ pub fn infer(m: &Morphology, hints: &TopologyHints) -> TopologyInference {
         confidence,
         soma_on_path,
         stems: stems.len(),
+        stubs: stub_count,
         stems_by_type,
         typed,
         initiation_site: site,

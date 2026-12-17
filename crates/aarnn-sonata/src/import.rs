@@ -26,8 +26,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Result};
 use hdf5_reader::Hdf5File;
+use rayon::prelude::*;
 use sha2::{Digest, Sha256};
 
 use crate::config::{CircuitConfig, Components, NetworkFile};
@@ -87,7 +88,10 @@ impl Hooks {
             .as_ref()
             .is_some_and(|c| c.load(Ordering::Relaxed))
         {
-            bail!("import cancelled");
+            return Err(crate::error::err(
+                crate::error::ErrorKind::Cancelled,
+                "import cancelled",
+            ));
         }
         Ok(())
     }
@@ -108,6 +112,8 @@ pub struct ImportOptions {
     pub virtual_inputs: bool,
     pub morphologies: bool,
     pub components: bool,
+    /// Read the edge populations (off: nodes only, e.g. to list cells).
+    pub edges: bool,
     /// Files above this size are recorded without a checksum.
     pub hash_max_bytes: u64,
     /// Rows per read when scanning an edge population without indices.
@@ -125,6 +131,7 @@ impl Default for ImportOptions {
             virtual_inputs: true,
             morphologies: true,
             components: true,
+            edges: true,
             hash_max_bytes: 256 << 20,
             edge_chunk_rows: 1 << 20,
             hooks: Hooks::default(),
@@ -144,7 +151,8 @@ impl ImportOptions {
 // ------------------------------------------------------------------ helpers
 
 fn group_of(f: &Hdf5File, path: &str) -> Result<hdf5_reader::group::Group> {
-    f.group(path).map_err(|e| anyhow!("{path}: {e}"))
+    f.group(path)
+        .map_err(|e| crate::error::h5(format!("{path}: {e}")))
 }
 
 fn ds_of(g: &hdf5_reader::group::Group, name: &str) -> Option<hdf5_reader::Dataset> {
@@ -225,12 +233,12 @@ fn capture_population(
     let mut out = H5Group::new(pop);
     out.attrs = g
         .attributes()
-        .map_err(|e| anyhow!("{e}"))?
+        .map_err(crate::error::h5)?
         .iter()
         .map(h5::capture_attr)
         .collect();
     let ranges = rows.map(ranges_of);
-    let (groups, datasets) = g.members().map_err(|e| anyhow!("{e}"))?;
+    let (groups, datasets) = g.members().map_err(crate::error::h5)?;
     let id_names = [
         format!("{p}_type_id"),
         format!("{p}_group_id"),
@@ -292,7 +300,7 @@ fn capture_population(
         for (k, i) in &members {
             new_gix[*k] = pos[&(*i as u64)];
         }
-        let (sgroups, sdatasets) = sub.members().map_err(|e| anyhow!("{e}"))?;
+        let (sgroups, sdatasets) = sub.members().map_err(crate::error::h5)?;
         // Group size: the longest dataset in the group.
         let gsize = sdatasets
             .iter()
@@ -305,7 +313,7 @@ fn capture_population(
         let mut gout = H5Group::new(&gname);
         gout.attrs = sub
             .attributes()
-            .map_err(|e| anyhow!("{e}"))?
+            .map_err(crate::error::h5)?
             .iter()
             .map(h5::capture_attr)
             .collect();
@@ -336,11 +344,11 @@ fn capture_population(
             let mut sg = H5Group::new(&sname);
             sg.attrs = ss
                 .attributes()
-                .map_err(|e| anyhow!("{e}"))?
+                .map_err(crate::error::h5)?
                 .iter()
                 .map(h5::capture_attr)
                 .collect();
-            let (_, sd) = ss.members().map_err(|e| anyhow!("{e}"))?;
+            let (_, sd) = ss.members().map_err(crate::error::h5)?;
             for d in &sd {
                 let name = d.name().rsplit('/').next().unwrap_or("").to_string();
                 if only.is_some() && !want(&name) {
@@ -543,7 +551,16 @@ struct NodePop {
 }
 
 /// Read a SONATA circuit (whole, or the selected part) into a store.
-pub fn import(config_path: &Path, opts: &ImportOptions) -> Result<CircuitStore> {
+/// Read a circuit (or a selection of it) into the lossless store. Errors
+/// are typed ([`crate::error::SonataError`]).
+pub fn import(
+    config_path: &Path,
+    opts: &ImportOptions,
+) -> crate::error::SonataResult<CircuitStore> {
+    import_impl(config_path, opts).map_err(crate::error::SonataError::from_anyhow)
+}
+
+fn import_impl(config_path: &Path, opts: &ImportOptions) -> Result<CircuitStore> {
     let cfg = CircuitConfig::load(config_path)?;
     let whole = opts.whole();
     let mut provenance: Vec<FileProvenance> = Vec::new();
@@ -565,7 +582,10 @@ pub fn import(config_path: &Path, opts: &ImportOptions) -> Result<CircuitStore> 
         _ => None,
     };
     if opts.node_set.is_some() && node_sets.is_none() {
-        bail!("a node set was requested but the circuit has no node_sets.json");
+        return Err(crate::error::err(
+            crate::error::ErrorKind::NodeSetNotFound,
+            "a node set was requested but the circuit has no node_sets.json",
+        ));
     }
 
     // Type tables and dynamics JSON (needed to evaluate selections).
@@ -605,20 +625,27 @@ pub fn import(config_path: &Path, opts: &ImportOptions) -> Result<CircuitStore> 
     for nf in &cfg.nodes {
         prov(&nf.h5, &cfg);
     }
-    let mut pops: Vec<NodePop> = Vec::new();
     let ns_attrs: Vec<String> = match (&opts.node_set, &node_sets) {
         (Some(name), Some(sets)) => nodeset::referenced_attributes(sets, name),
         _ => vec![],
     };
     let mut only: Vec<String> = vec!["x".into(), "y".into(), "z".into(), "model_type".into()];
     only.extend(ns_attrs.iter().cloned());
-    let mut partials: Vec<H5Group> = Vec::new();
+    // Populations are read in parallel (one task per population).
+    let mut jobs: Vec<(usize, String, Option<String>)> = Vec::new();
     for (fi, (nf, f)) in cfg.nodes.iter().zip(&node_files).enumerate() {
-        let names = population_names(f, "nodes", nf)?;
-        for (name, declared) in names {
+        for (name, declared) in population_names(f, "nodes", nf)? {
             if !opts.populations.is_empty() && !opts.populations.contains(&name) {
                 continue;
             }
+            jobs.push((fi, name, declared));
+        }
+    }
+    let read: Vec<(NodePop, H5Group)> = jobs
+        .into_par_iter()
+        .map(|(fi, name, declared)| -> Result<(NodePop, H5Group)> {
+            opts.hooks.check()?;
+            let (nf, f) = (&cfg.nodes[fi], &node_files[fi]);
             let g = group_of(f, &format!("/nodes/{name}"))?;
             let (n, ids) = population_rows(Kind::Nodes, &g)?;
             let ids = ids.unwrap_or_else(|| (0..n).collect());
@@ -654,18 +681,30 @@ pub fn import(config_path: &Path, opts: &ImportOptions) -> Result<CircuitStore> 
                     .collect();
                 p.iter().any(|x| x[0].is_finite()).then_some(p)
             };
-            pops.push(NodePop {
-                file: fi,
-                virtual_: kind == "virtual",
-                kind,
-                n,
-                mask: vec![true; n as usize],
-                ids,
-                name,
-                positions,
-                components,
-            });
-            partials.push(partial);
+            drop(view);
+            Ok((
+                NodePop {
+                    file: fi,
+                    virtual_: kind == "virtual",
+                    kind,
+                    n,
+                    mask: vec![true; n as usize],
+                    ids,
+                    name,
+                    positions,
+                    components,
+                },
+                partial,
+            ))
+        })
+        .collect::<Result<_>>()?;
+    let (mut pops, partials): (Vec<NodePop>, Vec<H5Group>) = read.into_iter().unzip();
+    for want in &opts.populations {
+        if !pops.iter().any(|p| &p.name == want) {
+            return Err(crate::error::err(
+                crate::error::ErrorKind::PopulationNotFound,
+                format!("node population {want:?} is not in the circuit"),
+            ));
         }
     }
 
@@ -764,7 +803,20 @@ pub fn import(config_path: &Path, opts: &ImportOptions) -> Result<CircuitStore> 
     // (file, population, declared type, kept rows or None = all)
     let mut edge_sel: Vec<(usize, String, Option<String>, Option<Vec<u64>>, u64)> = Vec::new();
     let mut notes: Vec<String> = Vec::new();
+    #[allow(clippy::type_complexity)]
+    let mut jobs: Vec<(
+        usize,
+        String,
+        Option<String>,
+        u64,
+        usize,
+        BTreeSet<u64>,
+        String,
+    )> = Vec::new();
     for (fi, (ef, f)) in cfg.edges.iter().zip(&edge_files).enumerate() {
+        if !opts.edges {
+            break;
+        }
         for (name, declared) in population_names(f, "edges", ef)? {
             let g = group_of(f, &format!("/edges/{name}"))?;
             let (n, _) = population_rows(Kind::Edges, &g)?;
@@ -805,37 +857,52 @@ pub fn import(config_path: &Path, opts: &ImportOptions) -> Result<CircuitStore> 
             if targets.is_empty() {
                 continue;
             }
-            opts.hooks.check()?;
-            opts.hooks.report("edge selection", 0, n, name.clone());
-            let cand = edges_onto(&g, n, &targets, opts.edge_chunk_rows, &opts.hooks)?;
-            let src_ds = ds_of(&g, "source_node_id").context("source_node_id")?;
-            let srcs = ids_at(&src_ds, &cand)?;
-            let src_row: HashMap<u64, usize> = pops[si]
-                .ids
-                .iter()
-                .enumerate()
-                .map(|(i, id)| (*id, i))
-                .collect();
-            let mut kept = Vec::new();
-            let mut outside = 0u64;
-            for (row, s) in cand.iter().zip(srcs) {
-                let Some(&r) = src_row.get(&s) else { continue };
-                if pops[si].mask[r] {
-                    kept.push(*row);
-                } else if pops[si].virtual_ && opts.virtual_inputs {
-                    pops[si].mask[r] = true;
-                    kept.push(*row);
-                } else {
-                    outside += 1;
-                }
-            }
-            if outside > 0 {
-                notes.push(format!(
-                    "edge population {name}: {outside} edges onto selected cells come from unselected {src_pop} cells (left out)"
-                ));
-            }
-            edge_sel.push((fi, name, declared, Some(kept), n));
+            jobs.push((fi, name, declared, n, si, targets, src_pop));
         }
+    }
+    // The candidate edges of every population are found in parallel (the
+    // I/O); the selection is then applied in order, as virtual sources
+    // join the selection.
+    let found: Vec<(Vec<u64>, Vec<u64>)> = jobs
+        .par_iter()
+        .map(
+            |(fi, name, _, n, _, targets, _)| -> Result<(Vec<u64>, Vec<u64>)> {
+                opts.hooks.check()?;
+                opts.hooks.report("edge selection", 0, *n, name.clone());
+                let g = group_of(&edge_files[*fi], &format!("/edges/{name}"))?;
+                let cand = edges_onto(&g, *n, targets, opts.edge_chunk_rows, &opts.hooks)?;
+                let src_ds = ds_of(&g, "source_node_id").context("source_node_id")?;
+                let srcs = ids_at(&src_ds, &cand)?;
+                Ok((cand, srcs))
+            },
+        )
+        .collect::<Result<_>>()?;
+    for ((fi, name, declared, n, si, _, src_pop), (cand, srcs)) in jobs.into_iter().zip(found) {
+        let src_row: HashMap<u64, usize> = pops[si]
+            .ids
+            .iter()
+            .enumerate()
+            .map(|(i, id)| (*id, i))
+            .collect();
+        let mut kept = Vec::new();
+        let mut outside = 0u64;
+        for (row, s) in cand.iter().zip(srcs) {
+            let Some(&r) = src_row.get(&s) else { continue };
+            if pops[si].mask[r] {
+                kept.push(*row);
+            } else if pops[si].virtual_ && opts.virtual_inputs {
+                pops[si].mask[r] = true;
+                kept.push(*row);
+            } else {
+                outside += 1;
+            }
+        }
+        if outside > 0 {
+            notes.push(format!(
+                "edge population {name}: {outside} edges onto selected cells come from unselected {src_pop} cells (left out)"
+            ));
+        }
+        edge_sel.push((fi, name, declared, Some(kept), n));
     }
 
     // ---------------------------------------------------------- capture
@@ -911,30 +978,50 @@ pub fn import(config_path: &Path, opts: &ImportOptions) -> Result<CircuitStore> 
             root,
         });
     }
+    // Edge populations are captured in parallel, then assembled per file
+    // in order.
+    let captured: Vec<(PopulationSelection, H5Group)> = edge_sel
+        .par_iter()
+        .map(
+            |(fi, name, _, rows, total)| -> Result<(PopulationSelection, H5Group)> {
+                opts.hooks.check()?;
+                opts.hooks.report("capture edges", 0, *total, name.clone());
+                let f = &edge_files[*fi];
+                let subset = rows.as_ref().is_some_and(|r| r.len() as u64 != *total);
+                let mut g = capture_population(
+                    f,
+                    Kind::Edges,
+                    name,
+                    if subset { rows.as_deref() } else { None },
+                    None,
+                )?;
+                if subset {
+                    remap_edges(&mut g, f, name, &id_maps, &new_sizes)?;
+                }
+                Ok((
+                    PopulationSelection {
+                        name: name.clone(),
+                        kind: "edges".into(),
+                        rel_path: cfg.rel(&cfg.edges[*fi].h5),
+                        total: *total,
+                        selected: rows.as_ref().map(|r| r.len() as u64).unwrap_or(*total),
+                        source_ids: if subset { rows.clone() } else { None },
+                    },
+                    g,
+                ))
+            },
+        )
+        .collect::<Result<_>>()?;
+    let mut captured: Vec<Option<(PopulationSelection, H5Group)>> =
+        captured.into_iter().map(Some).collect();
     for (fi, (ef, f)) in cfg.edges.iter().zip(&edge_files).enumerate() {
+        if !opts.edges {
+            break;
+        }
         let mut root = file_skeleton(f, "edges")?;
-        for (_, name, _, rows, total) in edge_sel.iter().filter(|e| e.0 == fi) {
-            opts.hooks.check()?;
-            opts.hooks.report("capture edges", 0, *total, name.clone());
-            let subset = rows.as_ref().is_some_and(|r| r.len() as u64 != *total);
-            let mut g = capture_population(
-                f,
-                Kind::Edges,
-                name,
-                if subset { rows.as_deref() } else { None },
-                None,
-            )?;
-            if subset {
-                remap_edges(&mut g, f, name, &id_maps, &new_sizes)?;
-            }
-            selection.populations.push(PopulationSelection {
-                name: name.clone(),
-                kind: "edges".into(),
-                rel_path: cfg.rel(&ef.h5),
-                total: *total,
-                selected: rows.as_ref().map(|r| r.len() as u64).unwrap_or(*total),
-                source_ids: if subset { rows.clone() } else { None },
-            });
+        for (k, _) in edge_sel.iter().enumerate().filter(|(_, e)| e.0 == fi) {
+            let (sel, g) = captured[k].take().expect("captured once");
+            selection.populations.push(sel);
             root.path_mut("edges").groups.push(g);
         }
         h5::sort_group(&mut root);
@@ -980,9 +1067,17 @@ pub fn import(config_path: &Path, opts: &ImportOptions) -> Result<CircuitStore> 
         selection,
         provenance,
         topologies: vec![],
+        channels: None,
     };
+    // A provenance record beside the configuration (OBI circuits) is part
+    // of the circuit's documentation: kept with it.
+    let provenance_file = cfg.base_dir.join("provenance.json");
+    if provenance_file.is_file() {
+        push_json(&mut store, &cfg, &provenance_file)?;
+    }
     if opts.components {
         collect_components(&cfg, &pops, &mut store, opts)?;
+        store.channels = Some(crate::channels::index(&store));
     }
     if opts.morphologies {
         collect_morphologies(&cfg, &pops, &mut store, &opts.hooks)?;
@@ -1012,7 +1107,7 @@ fn population_names(
     nf: &NetworkFile,
 ) -> Result<Vec<(String, Option<String>)>> {
     let g = group_of(f, &format!("/{root}"))?;
-    let (groups, _) = g.member_names().map_err(|e| anyhow!("{e}"))?;
+    let (groups, _) = g.member_names().map_err(crate::error::h5)?;
     let mut out = Vec::new();
     for name in groups {
         let declared = nf.populations.iter().find(|p| p.name == name);
@@ -1027,15 +1122,15 @@ fn population_names(
 /// The file's root attributes, `/nodes` or `/edges` attributes and any
 /// group that is not a population root, captured whole.
 fn file_skeleton(f: &Hdf5File, root: &str) -> Result<H5Group> {
-    let r = f.root_group().map_err(|e| anyhow!("{e}"))?;
+    let r = f.root_group().map_err(crate::error::h5)?;
     let mut out = H5Group::new("");
     out.attrs = r
         .attributes()
-        .map_err(|e| anyhow!("{e}"))?
+        .map_err(crate::error::h5)?
         .iter()
         .map(h5::capture_attr)
         .collect();
-    let (groups, datasets) = r.members().map_err(|e| anyhow!("{e}"))?;
+    let (groups, datasets) = r.members().map_err(crate::error::h5)?;
     for d in &datasets {
         out.datasets.push(h5::capture_dataset(d, None)?);
     }
@@ -1045,11 +1140,11 @@ fn file_skeleton(f: &Hdf5File, root: &str) -> Result<H5Group> {
             let mut pg = H5Group::new(root);
             pg.attrs = g
                 .attributes()
-                .map_err(|e| anyhow!("{e}"))?
+                .map_err(crate::error::h5)?
                 .iter()
                 .map(h5::capture_attr)
                 .collect();
-            let (_, ds) = g.members().map_err(|e| anyhow!("{e}"))?;
+            let (_, ds) = g.members().map_err(crate::error::h5)?;
             for d in &ds {
                 pg.datasets.push(h5::capture_dataset(d, None)?);
             }
@@ -1127,6 +1222,7 @@ fn push_json(store: &mut CircuitStore, cfg: &CircuitConfig, p: &Path) -> Result<
     let text = std::fs::read_to_string(p)?;
     let v: serde_json::Value =
         serde_json::from_str(&text).with_context(|| format!("parse {}", p.display()))?;
+    record_provenance(store, &rel, text.as_bytes());
     store.json_files.push(StoredJson {
         rel_path: rel,
         value: v,
@@ -1135,16 +1231,46 @@ fn push_json(store: &mut CircuitStore, cfg: &CircuitConfig, p: &Path) -> Result<
     Ok(())
 }
 
+/// Size and SHA-256 of a component file the store keeps verbatim.
+fn record_provenance(store: &mut CircuitStore, rel: &str, bytes: &[u8]) {
+    if !store.provenance.iter().any(|p| p.rel_path == rel) {
+        store.provenance.push(FileProvenance {
+            rel_path: rel.to_string(),
+            bytes: bytes.len() as u64,
+            sha256: Some(hex::encode(Sha256::digest(bytes))),
+        });
+    }
+}
+
 fn push_text(store: &mut CircuitStore, cfg: &CircuitConfig, p: &Path, kind: &str) -> Result<()> {
     let rel = cfg.rel(p);
     if store.text_files.iter().any(|t| t.rel_path == rel) {
         return Ok(());
     }
+    let text = std::fs::read_to_string(p).with_context(|| format!("read {}", p.display()))?;
+    record_provenance(store, &rel, text.as_bytes());
+    // A NeuroML cell names its channel files: kept with it.
+    let includes: Vec<PathBuf> = if kind == "nml" {
+        text.split("<include")
+            .skip(1)
+            .filter_map(|c| {
+                let i = c.find("href=\"")? + 6;
+                let j = c[i..].find('"')? + i;
+                Some(p.parent()?.join(&c[i..j]))
+            })
+            .filter(|q| q.is_file())
+            .collect()
+    } else {
+        Vec::new()
+    };
     store.text_files.push(StoredText {
         rel_path: rel,
         kind: kind.into(),
-        text: std::fs::read_to_string(p).with_context(|| format!("read {}", p.display()))?,
+        text,
     });
+    for q in includes {
+        push_text(store, cfg, &q, "nml")?;
+    }
     Ok(())
 }
 
@@ -1250,11 +1376,18 @@ fn collect_components(
             }
         }
     }
-    // NMODL mechanisms (bounded).
-    if let Some(dir) = &cfg.components.mechanisms_dir {
-        let mut stack = vec![dir.clone()];
-        let mut budget: u64 = 64 << 20;
-        let mut count = 0usize;
+    // NMODL mechanisms (bounded): the circuit's and every population's
+    // mechanisms directory.
+    let mut mech_dirs: BTreeSet<PathBuf> = BTreeSet::new();
+    mech_dirs.extend(cfg.components.mechanisms_dir.iter().cloned());
+    for p in pops {
+        mech_dirs.extend(p.components.mechanisms_dir.iter().cloned());
+    }
+    let mut budget: u64 = 64 << 20;
+    let mut count = 0usize;
+    let mut skipped = 0usize;
+    for dir in mech_dirs.into_iter().filter(|d| d.is_dir()) {
+        let mut stack = vec![dir];
         while let Some(d) = stack.pop() {
             let Ok(rd) = std::fs::read_dir(&d) else {
                 continue;
@@ -1270,10 +1403,17 @@ fn collect_components(
                         budget -= sz;
                         count += 1;
                         push_text(store, cfg, &p, "mod")?;
+                    } else {
+                        skipped += 1;
                     }
                 }
             }
         }
+    }
+    if skipped > 0 {
+        store.selection.notes.push(format!(
+            "{skipped} .mod files beyond the 64 MiB / 4096-file bound were not stored"
+        ));
     }
     let _ = opts;
     Ok(())
@@ -1302,74 +1442,97 @@ fn collect_morphologies(
             }
         }
     }
+    // Open each merged container once (shared: the reader is thread-safe),
+    // then read the morphologies in parallel; results keep name order.
+    let comps_of = |pi: usize| {
+        pops.get(pi)
+            .map(|p| p.components.clone())
+            .unwrap_or_else(|| cfg.components.clone())
+    };
+    let mut open_containers: HashMap<PathBuf, Hdf5File> = HashMap::new();
+    let distinct: std::collections::BTreeSet<usize> = wanted.values().copied().collect();
+    for &pi in &distinct {
+        for p in comps_of(pi).alternate_morphologies.values() {
+            if p.is_file() && !open_containers.contains_key(p) {
+                open_containers.insert(p.clone(), h5::open(p)?);
+            }
+        }
+    }
+    let wanted: Vec<(String, usize)> = wanted.into_iter().collect();
+    let n_wanted = wanted.len() as u64;
+    let done = std::sync::atomic::AtomicU64::new(0);
+    type Found = (Vec<MorphologyRecord>, Vec<String>);
+    let per_name: Vec<Found> = wanted
+        .par_iter()
+        .map(|(name, pi)| -> Result<Found> {
+            hooks.check()?;
+            let k = done.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if k % 64 == 0 {
+                hooks.report("morphologies", k, n_wanted, name.clone());
+            }
+            let c = comps_of(*pi);
+            let stem = name
+                .strip_suffix(".swc")
+                .or_else(|| name.strip_suffix(".asc"))
+                .or_else(|| name.strip_suffix(".h5"))
+                .unwrap_or(name)
+                .to_string();
+            let mut records: Vec<MorphologyRecord> = Vec::new();
+            let mut missing: Vec<String> = Vec::new();
+            let mut sources: Vec<(String, PathBuf)> = Vec::new();
+            if let Some(d) = &c.morphologies_dir {
+                for ext in ["swc", "asc", "h5"] {
+                    sources.push((ext.into(), d.join(format!("{stem}.{ext}"))));
+                }
+            }
+            for (key, p) in &c.alternate_morphologies {
+                let ext = if key.contains("asc") { "asc" } else { "h5" };
+                if let Some(f) = open_containers.get(p) {
+                    match morph::read_container_in(f, &stem) {
+                        Ok(src) => {
+                            let morphology = src.morphology()?;
+                            records.push(MorphologyRecord {
+                                name: name.clone(),
+                                format: "h5".into(),
+                                rel_path: cfg.rel(p),
+                                container_group: Some(stem.clone()),
+                                source: src,
+                                morphology,
+                            });
+                        }
+                        Err(e) => missing.push(format!("{name} in {}: {e}", p.display())),
+                    }
+                } else {
+                    sources.push((ext.into(), p.join(format!("{stem}.{ext}"))));
+                }
+            }
+            for (ext, p) in sources {
+                if !p.is_file() || records.iter().any(|r| r.rel_path == cfg.rel(&p)) {
+                    continue;
+                }
+                let src =
+                    morph::read_file(&p).with_context(|| format!("morphology {}", p.display()))?;
+                let morphology = src.morphology()?;
+                records.push(MorphologyRecord {
+                    name: name.clone(),
+                    format: ext,
+                    rel_path: cfg.rel(&p),
+                    container_group: None,
+                    source: src,
+                    morphology,
+                });
+            }
+            if records.is_empty() {
+                missing.push(name.clone());
+            }
+            Ok((records, missing))
+        })
+        .collect::<Result<Vec<_>>>()?;
     let mut records: Vec<MorphologyRecord> = Vec::new();
     let mut missing = Vec::new();
-    let n_wanted = wanted.len() as u64;
-    for (k, (name, pi)) in wanted.into_iter().enumerate() {
-        hooks.check()?;
-        if k % 64 == 0 {
-            hooks.report("morphologies", k as u64, n_wanted, name.clone());
-        }
-        let c = pops
-            .get(pi)
-            .map(|p| p.components.clone())
-            .unwrap_or_else(|| cfg.components.clone());
-        let stem = name
-            .strip_suffix(".swc")
-            .or_else(|| name.strip_suffix(".asc"))
-            .or_else(|| name.strip_suffix(".h5"))
-            .unwrap_or(&name)
-            .to_string();
-        let mut found = 0;
-        let mut sources: Vec<(String, PathBuf)> = Vec::new();
-        if let Some(d) = &c.morphologies_dir {
-            for ext in ["swc", "asc", "h5"] {
-                sources.push((ext.into(), d.join(format!("{stem}.{ext}"))));
-            }
-        }
-        for (key, p) in &c.alternate_morphologies {
-            let ext = if key.contains("asc") { "asc" } else { "h5" };
-            if p.is_file() {
-                // A merged container.
-                match morph::read_container(p, &stem) {
-                    Ok(src) => {
-                        let morphology = src.morphology()?;
-                        records.push(MorphologyRecord {
-                            name: name.clone(),
-                            format: "h5".into(),
-                            rel_path: cfg.rel(p),
-                            container_group: Some(stem.clone()),
-                            source: src,
-                            morphology,
-                        });
-                        found += 1;
-                    }
-                    Err(e) => missing.push(format!("{name} in {}: {e}", p.display())),
-                }
-            } else {
-                sources.push((ext.into(), p.join(format!("{stem}.{ext}"))));
-            }
-        }
-        for (ext, p) in sources {
-            if !p.is_file() || records.iter().any(|r| r.rel_path == cfg.rel(&p)) {
-                continue;
-            }
-            let src =
-                morph::read_file(&p).with_context(|| format!("morphology {}", p.display()))?;
-            let morphology = src.morphology()?;
-            records.push(MorphologyRecord {
-                name: name.clone(),
-                format: ext,
-                rel_path: cfg.rel(&p),
-                container_group: None,
-                source: src,
-                morphology,
-            });
-            found += 1;
-        }
-        if found == 0 {
-            missing.push(name.clone());
-        }
+    for (r, m) in per_name {
+        records.extend(r);
+        missing.extend(m);
     }
     if !missing.is_empty() {
         store.selection.notes.push(format!(
@@ -1429,16 +1592,14 @@ pub fn infer_topologies(
             .cmp(&b.name)
             .then(rank(&a.format).cmp(&rank(&b.format)))
     });
-    for r in recs {
-        if out.last().is_some_and(|o| o.morphology == r.name) {
-            continue;
-        }
+    recs.dedup_by(|b, a| a.name == b.name);
+    out.par_extend(recs.par_iter().map(|r| {
         let h = hints.get(&r.name).cloned().unwrap_or_default();
-        out.push(TopologyRecord {
+        TopologyRecord {
             morphology: r.name.clone(),
             source: r.rel_path.clone(),
             inference: infer(&r.morphology, &h),
-        });
-    }
+        }
+    }));
     out
 }

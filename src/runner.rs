@@ -604,6 +604,11 @@ pub struct Snapshot {
     /// Global layer range if this is a partial snapshot (distributed)
     pub layer_range: Option<(usize, usize)>,
     pub runtime_state: Option<SnapshotRuntimeState>,
+    /// The source's labels and records (cell names, species, provenance; an
+    /// imported SONATA circuit's lossless store), carried through import
+    /// and export unchanged.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub connectome_labels: Option<serde_json::Value>,
 }
 
 impl Default for Snapshot {
@@ -642,6 +647,7 @@ impl Default for Snapshot {
             p_out: None,
             layer_range: None,
             runtime_state: None,
+            connectome_labels: None,
         }
     }
 }
@@ -2645,6 +2651,8 @@ pub struct Runner {
     /// Range of layers assigned to this runner in a distributed setup.
     /// If None, it handles all layers.
     pub layer_range: Option<std::ops::Range<usize>>,
+    /// The imported network's `connectome_labels` (see [`Snapshot`]).
+    pub connectome_labels: Option<serde_json::Value>,
     /// Cadence and bookkeeping of the amortised slow maintenance passes
     /// (synaptic scaling, Dale, connection presence); see [`SlowMaintenance`].
     slow_maintenance: SlowMaintenance,
@@ -8470,6 +8478,7 @@ impl Runner {
             spk_hist_o,
             hist_len,
             layer_range: None,
+            connectome_labels: None,
             // The first step ends with a Dale pass over the built weights.
             slow_maintenance: SlowMaintenance {
                 structure_changed: true,
@@ -9030,6 +9039,7 @@ impl Runner {
             p_out: Some(mat_from_nd_u32_owned(p_out)),
             layer_range: self.layer_range.as_ref().map(|r| (r.start, r.end)),
             runtime_state: Some(self.snapshot_runtime_state()),
+            connectome_labels: self.connectome_labels.clone(),
         }
     }
 
@@ -9166,6 +9176,9 @@ impl Runner {
         {
             if let Some(morph) = state.morph {
                 self.morph = morph;
+                // Snapshots older than neuron topologies carry no policy.
+                self.morph.topology_policy =
+                    crate::morphology::TopologyPolicy::from_config(&self.net);
                 self.rebuild_syn_maps_from_morph();
             }
             self.syn_ax_len = state.syn_ax_len;
@@ -9680,6 +9693,7 @@ impl Runner {
         let snapshot_presence_bwd = snap.p_bwd.take();
         let snapshot_presence_rec = snap.p_rec.take();
         let snapshot_presence_out = snap.p_out.take();
+        self.connectome_labels = snap.connectome_labels.take();
         // Update config first to ensure dimensions agree
         self.net = snap.net;
         self.layer_range = snap.layer_range.map(|(s, e)| s..e);

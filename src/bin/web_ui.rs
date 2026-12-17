@@ -6496,14 +6496,43 @@ async fn import_runtime_workspace(
             }
             Json(detail).into_response()
         }
-        Err(err) => neuron_cap_error_response(&err, entitlement.as_ref()).unwrap_or_else(|| {
-            (
-                StatusCode::BAD_REQUEST,
-                Json(json!({ "error": err.to_string() })),
-            )
-                .into_response()
-        }),
+        Err(err) => neuron_cap_error_response(&err, entitlement.as_ref())
+            .or_else(|| sonata_error_response(&err))
+            .unwrap_or_else(|| {
+                (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "error": err.to_string() })),
+                )
+                    .into_response()
+            }),
     }
+}
+
+/// A SONATA import failure as a structured response (`kind`, `message`,
+/// `hint`, `path`, `retryable`) that clients and agents can act on.
+fn sonata_error_response(err: &anyhow::Error) -> Option<axum::response::Response> {
+    use aarnn_rust::sonata::{ErrorKind, SonataError};
+    let e = err.downcast_ref::<SonataError>()?;
+    let status = match e.kind {
+        ErrorKind::NotFound | ErrorKind::NodeSetNotFound | ErrorKind::PopulationNotFound => {
+            StatusCode::NOT_FOUND
+        }
+        ErrorKind::OutsideRoot => StatusCode::FORBIDDEN,
+        ErrorKind::Disabled => StatusCode::SERVICE_UNAVAILABLE,
+        ErrorKind::TooLarge => StatusCode::PAYLOAD_TOO_LARGE,
+        ErrorKind::Internal | ErrorKind::Io => StatusCode::INTERNAL_SERVER_ERROR,
+        _ => StatusCode::UNPROCESSABLE_ENTITY,
+    };
+    // Server paths stay on the server.
+    let mut public = e.clone();
+    public.path = None;
+    Some(
+        (
+            status,
+            Json(json!({ "error": public.to_string(), "sonata": public })),
+        )
+            .into_response(),
+    )
 }
 
 #[derive(Deserialize)]

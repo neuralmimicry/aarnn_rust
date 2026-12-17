@@ -15,6 +15,7 @@ resolver = "2"
 
 [dependencies]
 aarnn-aer-legacy = { path = "crates/aarnn-aer-legacy" }
+aarnn-sonata = { path = "crates/aarnn-sonata" }
 aarnn-fpaa-orchestrator = { path = "crates/aarnn-fpaa-orchestrator", optional = true }
 libm = "0.2"
 nm-gpu = { path = "crates/nm-gpu", optional = true }

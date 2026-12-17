@@ -157,6 +157,9 @@ pub enum EnginePayloadKind {
     Auto,
     Config,
     Snapshot,
+    /// A SONATA import request (`crate::sonata::request_from_json`): the
+    /// runtime converts the circuit to a snapshot before the engine sees it.
+    Sonata,
 }
 
 /// A network is larger than the neuron cap a hosted plan allows.
@@ -861,6 +864,9 @@ impl RunnerEngine {
                 self.import_snapshot_json(payload_json)?;
                 Ok(EnginePayloadKind::Snapshot)
             }
+            EnginePayloadKind::Sonata => anyhow::bail!(
+                "a SONATA request is converted to a snapshot before it reaches the engine"
+            ),
         }
     }
 
@@ -2368,6 +2374,9 @@ mod tests {
             integral_err: Default::default(),
             region_name: None,
             type_name: None,
+            topology: Default::default(),
+            neurite_root: None,
+            initiation_site: None,
         }]];
         engine.runner.morph.axons = vec![vec![crate::morphology::Axon::default()]];
         engine.runner.morph.axons[0][0]
@@ -2531,6 +2540,9 @@ mod tests {
             integral_err: Default::default(),
             region_name: None,
             type_name: None,
+            topology: Default::default(),
+            neurite_root: None,
+            initiation_site: None,
         };
         engine.runner.morph.somas = vec![vec![soma(0, -0.25)], vec![soma(1, 0.25)]];
         engine.runner.morph.synapses.clear();

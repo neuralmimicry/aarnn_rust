@@ -84,6 +84,17 @@ pub struct Mapping {
     /// Node set whose cells also drive a readout (output) neuron each.
     #[arg(long)]
     pub outputs: Option<String>,
+    /// Node set whose cells each receive a stimulus (sensory) channel.
+    #[arg(long)]
+    pub inputs: Option<String>,
+    /// Weight of a stimulus channel onto its cell.
+    #[arg(long, default_value_t = 1.0)]
+    pub stimulus_weight: f64,
+    /// Robot body binding (a binding JSON, or an embodiment graph such as
+    /// sim/content/embodiments/graphs/hexapod.json): the body's channels
+    /// become the sensory and output layers, in its order.
+    #[arg(long)]
+    pub body: Option<PathBuf>,
     /// AARNN weight of one median synapse.
     #[arg(long, default_value_t = 0.05)]
     pub synapse_weight: f64,
@@ -94,18 +105,58 @@ pub struct Mapping {
     pub no_embed: bool,
     #[arg(long)]
     pub species: Option<String>,
+    /// Fixed fidelity: AARNN layer depth (0..=3). With `--morph`, the
+    /// ladder is not consulted.
+    #[arg(long)]
+    pub depth: Option<u8>,
+    /// Fixed fidelity: morphological level (0 point cells, 1 executable
+    /// morphology; higher levels are stored, not simulated).
+    #[arg(long)]
+    pub morph: Option<u8>,
+    /// Automatic fidelity: wall time allowed per step (ms).
+    #[arg(long, default_value_t = 10.0)]
+    pub target_step_ms: f64,
+    /// Automatic fidelity: cores for this network.
+    #[arg(long, default_value_t = 4)]
+    pub cores: u32,
+    /// Automatic fidelity: memory for this network (GiB).
+    #[arg(long, default_value_t = 12.0)]
+    pub memory_gib: f64,
 }
 
 impl Mapping {
-    pub fn options(&self) -> MapOptions {
-        MapOptions {
+    pub fn options(&self) -> Result<MapOptions> {
+        let fidelity = if self.depth.is_some() || self.morph.is_some() {
+            crate::fidelity::FidelityRequest::Fixed {
+                depth: self.depth.unwrap_or(crate::fidelity::DEPTH_MAX),
+                morph: self.morph.unwrap_or(0),
+            }
+        } else {
+            crate::fidelity::FidelityRequest::Auto {
+                budget: crate::fidelity::ResourceBudget {
+                    target_step_ms: self.target_step_ms,
+                    cores: self.cores,
+                    memory_bytes: (self.memory_gib * (1u64 << 30) as f64) as u64,
+                    ..crate::fidelity::ResourceBudget::default()
+                },
+            }
+        };
+        let body = match &self.body {
+            Some(p) => Some(crate::body::BodyBinding::load(p)?),
+            None => None,
+        };
+        Ok(MapOptions {
             output_node_set: self.outputs.clone(),
+            input_node_set: self.inputs.clone(),
+            stimulus_weight: self.stimulus_weight,
             synapse_weight: self.synapse_weight,
             max_hidden: self.max_hidden,
             embed_store: !self.no_embed,
             species: self.species.clone(),
+            fidelity,
+            body,
             ..MapOptions::default()
-        }
+        })
     }
 }
 
@@ -151,6 +202,42 @@ pub enum SonataCmd {
         #[arg(long)]
         work: PathBuf,
     },
+    /// Stream an edge population once (bounded memory): totals, column
+    /// moments, degrees and per-node detail for sampled nodes.
+    Stats {
+        config: PathBuf,
+        /// Edge population (default: the first).
+        #[arg(long)]
+        population: Option<String>,
+        /// Extra columns to summarise (repeatable).
+        #[arg(long = "column")]
+        columns: Vec<String>,
+        /// Node ids for per-node detail (comma separated).
+        #[arg(long)]
+        sample: Option<String>,
+        #[arg(long, default_value_t = 4_000_000)]
+        chunk_rows: u64,
+        #[arg(long)]
+        progress: bool,
+    },
+    /// Topology of every morphology, one in memory at a time.
+    TopologyScan {
+        config: PathBuf,
+        /// Scan every n-th morphology.
+        #[arg(long, default_value_t = 1)]
+        every: usize,
+        #[arg(long)]
+        limit: Option<usize>,
+        #[arg(long)]
+        progress: bool,
+    },
+    /// Ion-channel index (mechanisms, per-template channel models,
+    /// temperature) of a circuit or a selection; reads no morphology.
+    Channels {
+        config: PathBuf,
+        #[command(flatten)]
+        sel: Selection,
+    },
     /// Neuron topology inferred from the circuit's morphologies.
     Topology {
         config: PathBuf,
@@ -160,6 +247,16 @@ pub enum SonataCmd {
         #[arg(long, default_value_t = 3)]
         examples: usize,
     },
+}
+
+fn progress_hooks(on: bool) -> Hooks {
+    let mut hooks = Hooks::default();
+    if on {
+        hooks.progress = Some(std::sync::Arc::new(|p: &crate::import::Progress| {
+            eprintln!("[sonata] {} {}/{} {}", p.stage, p.done, p.total, p.message);
+        }));
+    }
+    hooks
 }
 
 pub fn run(cmd: SonataCmd) -> Result<()> {
@@ -200,7 +297,7 @@ pub fn run(cmd: SonataCmd) -> Result<()> {
             let t_import = t0.elapsed().as_secs_f64();
             let f = std::fs::File::create(&path)?;
             let mut w = BufWriter::with_capacity(8 << 20, f);
-            let rep = write_snapshot(&store, &map.options(), &mut w)?;
+            let rep = write_snapshot(&store, &map.options()?, &mut w)?;
             drop(w);
             if let Some(r) = report {
                 std::fs::write(&r, serde_json::to_string_pretty(&rep)?)?;
@@ -221,7 +318,7 @@ pub fn run(cmd: SonataCmd) -> Result<()> {
             let store: crate::store::CircuitStore = if v.get("connectome_labels").is_some() {
                 check::store_from_snapshot(&v)?
             } else {
-                serde_json::from_value(v)?
+                crate::store::CircuitStore::from_json(v)?
             };
             let cfg = store.export(&dir)?;
             writeln!(out, "{}", cfg.display())?;
@@ -232,7 +329,7 @@ pub fn run(cmd: SonataCmd) -> Result<()> {
             map,
             work,
         } => {
-            let r = check::roundtrip(&config, &sel.options()?, &map.options(), &work)?;
+            let r = check::roundtrip(&config, &sel.options()?, &map.options()?, &work)?;
             writeln!(
                 out,
                 "{}",
@@ -246,6 +343,60 @@ pub fn run(cmd: SonataCmd) -> Result<()> {
             if !(r.snapshot_diff.is_empty() && r.export_diff.is_empty()) {
                 bail!("round trip differs");
             }
+        }
+        SonataCmd::Stats {
+            config,
+            population,
+            columns,
+            sample,
+            chunk_rows,
+            progress,
+        } => {
+            let hooks = progress_hooks(progress);
+            let sample: Vec<u64> = match sample {
+                Some(s) => s
+                    .split(',')
+                    .filter(|x| !x.trim().is_empty())
+                    .map(|x| x.trim().parse::<u64>())
+                    .collect::<Result<_, _>>()
+                    .context("--sample ids")?,
+                None => vec![],
+            };
+            let cols: Vec<&str> = columns.iter().map(String::as_str).collect();
+            let st = crate::scan::edge_stats(
+                &config,
+                population.as_deref(),
+                &cols,
+                &sample,
+                chunk_rows,
+                &hooks,
+            )?;
+            writeln!(out, "{}", serde_json::to_string_pretty(&st)?)?;
+        }
+        SonataCmd::TopologyScan {
+            config,
+            every,
+            limit,
+            progress,
+        } => {
+            let hooks = progress_hooks(progress);
+            let st = crate::scan::topology_scan(&config, every, limit, &hooks)?;
+            writeln!(out, "{}", serde_json::to_string_pretty(&st)?)?;
+        }
+        SonataCmd::Channels { config, sel } => {
+            let mut o = sel.options()?;
+            o.morphologies = false;
+            o.components = true;
+            let store = import(&config, &o)?;
+            writeln!(
+                out,
+                "{}",
+                serde_json::to_string_pretty(&json!({
+                    "channels": store.channels,
+                    "provenance": store.provenance,
+                    "notes": store.selection.notes,
+                }))?
+            )?;
         }
         SonataCmd::Topology {
             config,

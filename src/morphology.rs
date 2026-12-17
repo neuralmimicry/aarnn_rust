@@ -535,6 +535,19 @@ pub struct Soma {
     pub integral_err: Point3, // for PID smoothing
     pub region_name: Option<String>,
     pub type_name: Option<String>,
+    /// Where the soma sits relative to the signal path.
+    #[serde(default)]
+    pub topology: crate::config::NeuronTopology,
+    /// Where the neurites attach when that is not the soma: the junction of
+    /// a unipolar cell's primary neurite (cell body fibre), the T-junction
+    /// of a pseudo-unipolar stem, the dendritic pole of a bipolar cell.
+    #[serde(default)]
+    pub neurite_root: Option<Point3>,
+    /// Spike initiation site (axon hillock / initial segment for a
+    /// multipolar cell; on the primary neurite for a unipolar one; none for
+    /// an anaxonal cell).
+    #[serde(default)]
+    pub initiation_site: Option<Point3>,
 }
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
@@ -704,6 +717,38 @@ pub struct Morphology {
     pub skull_radius_integral: f32,
     pub skull_center_prev_err: Point3,
     pub skull_radius_prev_err: f32,
+    /// Neuron topology per cell type, from the network configuration: new
+    /// cells (growth) are built with their type's class.
+    #[serde(default)]
+    pub topology_policy: TopologyPolicy,
+}
+
+/// The network's neuron topology classes (see
+/// [`crate::config::NetworkConfig::neuron_topology_for`]).
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+pub struct TopologyPolicy {
+    pub default: crate::config::NeuronTopology,
+    pub by_type: std::collections::BTreeMap<String, crate::config::NeuronTopology>,
+}
+
+impl TopologyPolicy {
+    pub fn from_config(config: &crate::config::NetworkConfig) -> Self {
+        Self {
+            default: config.neuron_topology_for(None).class,
+            by_type: config
+                .aarnn_neuron_topologies
+                .iter()
+                .filter(|(_, s)| s.class != crate::config::NeuronTopology::Unknown)
+                .map(|(k, s)| (k.clone(), s.class))
+                .collect(),
+        }
+    }
+
+    pub fn class_for(&self, type_name: Option<&str>) -> crate::config::NeuronTopology {
+        type_name
+            .and_then(|t| self.by_type.get(t).copied())
+            .unwrap_or(self.default)
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -1674,6 +1719,9 @@ impl Morphology {
             integral_err: Point3::default(),
             region_name,
             type_name,
+            topology: Default::default(),
+            neurite_root: None,
+            initiation_site: None,
         });
 
         // Add Axon with an initial small trunk unless starting empty
@@ -1784,6 +1832,138 @@ impl Morphology {
             atp: 1.0,
             organelles: Vec::new(),
         });
+        // A grown cell takes its type's topology (a fly grows unipolar cells).
+        let centre = self.layer_soma_centroid(l);
+        let idx = self.somas[l].len() - 1;
+        self.apply_neuron_topology(l, idx, centre, synapse_offset);
+    }
+
+    fn layer_soma_centroid(&self, l: usize) -> Point3 {
+        let Some(v) = self.somas.get(l).filter(|v| !v.is_empty()) else {
+            return Point3::default();
+        };
+        let n = v.len() as f32;
+        let mut c = Point3::default();
+        for s in v {
+            c = c.add(s.pos);
+        }
+        c.mul(1.0 / n)
+    }
+
+    /// Give every hidden cell its type's topology (after a rebuild).
+    pub fn apply_neuron_topologies(&mut self, synapse_offset: f32) {
+        for l in 0..self.somas.len() {
+            let centre = self.layer_soma_centroid(l);
+            for j in 0..self.somas[l].len() {
+                self.apply_neuron_topology(l, j, centre, synapse_offset);
+            }
+        }
+    }
+
+    /// Shape cell (l, j) by its topology class. Multipolar cells keep their
+    /// neurites on the soma. A unipolar (or pseudo-unipolar) cell gets a
+    /// primary neurite from the soma towards the neuropil (the layer's
+    /// centroid): its dendrite and axon roots move to the neurite's
+    /// junction, so the signal path dendrite -> junction -> axon no longer
+    /// passes the soma, and the spike initiation site sits on the neurite.
+    /// A bipolar cell's dendrites gather at the pole opposite its axon.
+    pub fn apply_neuron_topology(
+        &mut self,
+        l: usize,
+        j: usize,
+        centre: Point3,
+        synapse_offset: f32,
+    ) {
+        use crate::config::NeuronTopology as T;
+        let Some(soma) = self.somas.get(l).and_then(|v| v.get(j)) else {
+            return;
+        };
+        if soma.neurite_root.is_some() {
+            return; // already shaped
+        }
+        let class = self.topology_policy.class_for(soma.type_name.as_deref());
+        let pos = soma.pos;
+        let near = |a: Point3, b: Point3| a.dist(b) < 1.0e-5;
+        let hillock = self
+            .axons
+            .get(l)
+            .and_then(|v| v.get(j))
+            .and_then(|ax| ax.segments.iter().find(|s| s.parent_idx.is_none()))
+            .map(|s| s.to);
+        let root = match class {
+            T::Unipolar | T::PseudoUnipolar => {
+                let mut dir = centre.sub(pos);
+                if dir.mag() < 1.0e-6 {
+                    dir = Point3 {
+                        x: 0.0,
+                        y: 0.0,
+                        z: 1.0,
+                    };
+                }
+                let fibre = (synapse_offset * 1.5).max(0.01);
+                let d = dir.normalize();
+                Some(Point3 {
+                    x: (pos.x + d.x * fibre).clamp(-1.0, 1.0),
+                    y: (pos.y + d.y * fibre).clamp(-1.0, 1.0),
+                    z: (pos.z + d.z * fibre).clamp(-1.0, 1.0),
+                })
+            }
+            T::Bipolar => hillock.map(|h| {
+                let away = pos.sub(h);
+                let d = if away.mag() < 1.0e-6 {
+                    Point3 {
+                        x: 0.0,
+                        y: 0.0,
+                        z: -1.0,
+                    }
+                } else {
+                    away.normalize()
+                };
+                let e = (synapse_offset * 0.3).max(0.002);
+                Point3 {
+                    x: (pos.x + d.x * e).clamp(-1.0, 1.0),
+                    y: (pos.y + d.y * e).clamp(-1.0, 1.0),
+                    z: (pos.z + d.z * e).clamp(-1.0, 1.0),
+                }
+            }),
+            _ => None,
+        };
+        let move_axon = matches!(class, T::Unipolar | T::PseudoUnipolar);
+        if let Some(r) = root {
+            if move_axon {
+                if let Some(ax) = self.axons.get_mut(l).and_then(|v| v.get_mut(j)) {
+                    for seg in ax.segments.iter_mut().filter(|s| s.parent_idx.is_none()) {
+                        if near(seg.from, pos) {
+                            seg.from = r;
+                            seg.length = seg.from.dist(seg.to);
+                        }
+                    }
+                }
+            }
+            if let Some(den) = self.dendrites.get_mut(l).and_then(|v| v.get_mut(j)) {
+                for seg in den
+                    .tree
+                    .branches
+                    .iter_mut()
+                    .filter(|s| s.parent_idx.is_none())
+                {
+                    if near(seg.to, pos) {
+                        seg.to = r;
+                        seg.length = seg.from.dist(seg.to);
+                    }
+                }
+            }
+        }
+        let site = match class {
+            T::Anaxonal => None,
+            T::Unipolar | T::PseudoUnipolar => root,
+            _ => hillock.or(Some(pos)),
+        };
+        if let Some(soma) = self.somas.get_mut(l).and_then(|v| v.get_mut(j)) {
+            soma.topology = class;
+            soma.neurite_root = root;
+            soma.initiation_site = site;
+        }
     }
 
     /// Extend peripheral anatomy without reconstructing existing arbors.
@@ -2105,6 +2285,9 @@ impl Morphology {
                             integral_err: Point3::default(),
                             region_name: n.region_name.clone(),
                             type_name: n.type_name.clone(),
+                            topology: Default::default(),
+                            neurite_root: None,
+                            initiation_site: None,
                         }
                     })
                     .collect::<Vec<_>>()
@@ -2411,6 +2594,9 @@ impl Morphology {
                     integral_err: Point3::default(),
                     region_name,
                     type_name,
+                    topology: Default::default(),
+                    neurite_root: None,
+                    initiation_site: None,
                 }
             })
             .collect();
@@ -2515,6 +2701,9 @@ impl Morphology {
                     integral_err: Point3::default(),
                     region_name,
                     type_name,
+                    topology: Default::default(),
+                    neurite_root: None,
+                    initiation_site: None,
                 }
             })
             .collect();
@@ -3610,6 +3799,9 @@ impl Morphology {
             }
         }
 
+        // Neuron topology by type (and biomimicry profile).
+        m.topology_policy = TopologyPolicy::from_config(config);
+        m.apply_neuron_topologies(synapse_offset);
         m
     }
 
@@ -4365,6 +4557,31 @@ impl Morphology {
         };
         for org in organelles {
             org.pos = org.pos.add(disp);
+        }
+        // A neurite junction off the soma moves with it.
+        let old_root = match layer {
+            l if l >= 0 => self.somas[l as usize][id].neurite_root,
+            _ => None,
+        };
+        if let (Some(r), true) = (old_root, layer >= 0) {
+            let new_r = r.add(disp);
+            let soma = &mut self.somas[layer as usize][id];
+            soma.neurite_root = Some(new_r);
+            if let Some(site) = soma.initiation_site {
+                if site.dist(r) < 1e-5 {
+                    soma.initiation_site = Some(new_r);
+                }
+            }
+            for seg in &mut self.axons[layer as usize][id].segments {
+                if seg.from.dist(r) < 1e-5 {
+                    seg.from = new_r;
+                }
+            }
+            for seg in &mut self.dendrites[layer as usize][id].tree.branches {
+                if seg.to.dist(r) < 1e-5 {
+                    seg.to = new_r;
+                }
+            }
         }
 
         // Move roots of axons and dendrites

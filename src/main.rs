@@ -112,6 +112,10 @@ mod shard_executor;
 mod shared_fs;
 mod sim;
 mod snapshot_transfer;
+// The library API (re-exports, runner entry point) is wider than the
+// binary uses.
+#[allow(dead_code, unused_imports)]
+mod sonata;
 #[allow(dead_code)]
 mod spike_io;
 mod stable_executor_authority;
@@ -234,6 +238,9 @@ enum RuntimePayloadKindArg {
     Auto,
     Config,
     Snapshot,
+    /// A SONATA import request (`{"config_path": ...}`, a circuit under the
+    /// server's AARNN_SONATA_ROOT).
+    Sonata,
 }
 
 #[derive(Copy, Clone, Eq, PartialEq, Debug, ValueEnum)]
@@ -247,6 +254,7 @@ impl RuntimePayloadKindArg {
             Self::Auto => crate::engine::EnginePayloadKind::Auto,
             Self::Config => crate::engine::EnginePayloadKind::Config,
             Self::Snapshot => crate::engine::EnginePayloadKind::Snapshot,
+            Self::Sonata => crate::engine::EnginePayloadKind::Sonata,
         }
     }
 }

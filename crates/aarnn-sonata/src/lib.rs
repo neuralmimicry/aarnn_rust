@@ -15,20 +15,30 @@
 //!
 //! Pure Rust: the HDF5 layer is `hdf5-reader`/`hdf5-writer`, no libhdf5.
 
+pub mod body;
+pub mod channels;
 pub mod check;
 pub mod cli;
 pub mod config;
 pub mod csv;
+pub mod error;
+pub mod fidelity;
+pub mod fixture;
 pub mod h5;
 pub mod import;
 pub mod inspect;
 pub mod map;
 pub mod morph;
 pub mod nodeset;
+pub mod scan;
 pub mod store;
+pub mod stream;
 pub mod table;
 pub mod topology;
 
+pub use body::{BodyBinding, Selector};
+pub use channels::ChannelIndex;
+pub use error::{ErrorKind, SonataError, SonataResult};
 pub use import::{Hooks, ImportOptions, Progress, import};
 pub use inspect::{CircuitSummary, inspect};
 pub use store::CircuitStore;

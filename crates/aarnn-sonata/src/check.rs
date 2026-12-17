@@ -35,7 +35,7 @@ pub fn store_from_snapshot(v: &Value) -> Result<CircuitStore> {
         .get("connectome_labels")
         .and_then(|l| l.get("sonata_store"))
         .context("the snapshot carries no SONATA store (connectome_labels.sonata_store)")?;
-    Ok(serde_json::from_value(s.clone())?)
+    CircuitStore::from_json(s.clone())
 }
 
 pub fn store_from_snapshot_file(p: &Path) -> Result<CircuitStore> {
@@ -45,6 +45,15 @@ pub fn store_from_snapshot_file(p: &Path) -> Result<CircuitStore> {
 }
 
 pub fn roundtrip(
+    config: &Path,
+    opts: &ImportOptions,
+    map: &MapOptions,
+    work: &Path,
+) -> crate::error::SonataResult<RoundTrip> {
+    roundtrip_impl(config, opts, map, work).map_err(crate::error::SonataError::from_anyhow)
+}
+
+fn roundtrip_impl(
     config: &Path,
     opts: &ImportOptions,
     map: &MapOptions,

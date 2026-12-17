@@ -93,5 +93,6 @@ To import a native AARNN network snapshot (designed circuit or imported connecto
 | [drosophila.md](drosophila.md) | Fly workflow, VX-001 comparison, real-data prerequisites |
 | [g2-salamander.md](g2-salamander.md) | G2: motif library across five networks, the salamander crawler body and network, its reductions |
 | [banc-leg-extract.md](banc-leg-extract.md) | First real connectome: BANC v888 T1 leg-circuit extract, converter, calibration, contract, GNAT reduction (−95 % premotor cells) and limits |
+| [sonata.md](sonata.md) | SONATA (OBI, Allen, BBP) circuits: lossless import/export, mapping, attribute coverage, neuron topology, fidelity ladder (HH slot), ion-channel index, body binding, MaleCNS validation, gaps |
 | [operations.md](operations.md) | Budgets, cancellation, restart, storage, Slurm, troubleshooting |
 | [validation-report.md](validation-report.md) | Checks run, results, scale, not-run items |

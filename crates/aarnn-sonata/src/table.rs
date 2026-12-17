@@ -151,6 +151,32 @@ impl<'a> TableView<'a> {
         value_at(&d.values, idx * d.inner())
     }
 
+    /// Text of an attribute for comparison with a label: 64-bit integers
+    /// (connectome body and root ids) exactly, library values by name, and
+    /// type-table cells as written.
+    pub fn exact_text(&self, i: usize, name: &str) -> Option<String> {
+        if let Some(&(slot, idx)) = self.membership.get(i) {
+            if let Some(g) = self.group(slot) {
+                if let Some(d) = g.dataset(name) {
+                    if g.path("@library").and_then(|l| l.dataset(name)).is_some() {
+                        return self.h5(i, name).map(|v| v.text());
+                    }
+                    let k = idx * d.inner();
+                    return match &d.values {
+                        Values::U64(v) => v.get(k).map(u64::to_string),
+                        Values::I64(v) => v.get(k).map(i64::to_string),
+                        other => value_at(other, k).map(|x| x.text()),
+                    };
+                }
+            }
+        }
+        let c = self.csv?;
+        let col = c.column(name)?;
+        let row = *self.csv_index.get(self.type_ids.get(i)?)?;
+        let s = c.rows.get(row)?.get(col)?;
+        (!s.is_empty() && s != "NULL" && s != "NONE").then(|| s.clone())
+    }
+
     /// Value of `name` from the type table row of row `i`.
     pub fn csv(&self, i: usize, name: &str) -> Option<AttrVal> {
         let c = self.csv?;

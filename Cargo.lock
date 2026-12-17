@@ -74,6 +74,7 @@ name = "aarnn-connectome-import"
 version = "0.1.0"
 dependencies = [
  "aarnn-explorer",
+ "aarnn-sonata",
  "anyhow",
  "arrow-array",
  "arrow-ipc",
@@ -168,6 +169,7 @@ dependencies = [
  "hdf5-reader",
  "hdf5-writer",
  "hex",
+ "rayon",
  "regex",
  "serde",
  "serde_json",
@@ -193,6 +195,7 @@ dependencies = [
  "aarnn-aer-legacy",
  "aarnn-biox6-exporter",
  "aarnn-fpaa-orchestrator",
+ "aarnn-sonata",
  "anyhow",
  "argon2",
  "async-stream",

@@ -135,6 +135,165 @@ impl Morphology {
     pub fn point_count(&self) -> usize {
         self.soma.len() + self.sections.iter().map(|s| s.points.len()).sum::<usize>()
     }
+
+    /// Standard morphometrics (NeuroM-style definitions).
+    pub fn morphometrics(&self) -> Morphometrics {
+        let n = self.sections.len();
+        let mut children = vec![0usize; n];
+        for s in &self.sections {
+            if let Some(p) = s.parent {
+                if p < n {
+                    children[p] += 1;
+                }
+            }
+        }
+        let mut order = vec![0u32; n];
+        for i in 0..n {
+            // Parents precede children in every format the reader accepts;
+            // fall back to a walk otherwise.
+            order[i] = match self.sections[i].parent {
+                Some(p) if p < i => order[p] + 1,
+                Some(_) => {
+                    let mut k = 0;
+                    let mut q = self.sections[i].parent;
+                    while let Some(x) = q {
+                        k += 1;
+                        q = self.sections.get(x).and_then(|s| s.parent);
+                        if k > n as u32 {
+                            break;
+                        }
+                    }
+                    k
+                }
+                None => 0,
+            };
+        }
+        let mut by_type: BTreeMap<String, TypeMetrics> = BTreeMap::new();
+        let centre = if self.soma.is_empty() {
+            [0.0; 3]
+        } else {
+            let k = self.soma.len() as f64;
+            [0, 1, 2].map(|d| self.soma.iter().map(|p| p[d]).sum::<f64>() / k)
+        };
+        let mut sholl: BTreeMap<u64, u64> = BTreeMap::new();
+        let step = 10.0;
+        let mut max_path: f64 = 0.0;
+        let mut max_radial: f64 = 0.0;
+        for (i, s) in self.sections.iter().enumerate() {
+            let t = by_type.entry(type_label(s.section_type)).or_default();
+            t.sections += 1;
+            if children[i] >= 2 {
+                t.bifurcations += 1;
+            }
+            if children[i] == 0 {
+                t.terminals += 1;
+            }
+            if s.parent.is_none() {
+                t.stems += 1;
+            }
+            t.max_branch_order = t.max_branch_order.max(order[i]);
+            for w in s.points.windows(2) {
+                let (a, b) = (w[0], w[1]);
+                let h =
+                    ((b[0] - a[0]).powi(2) + (b[1] - a[1]).powi(2) + (b[2] - a[2]).powi(2)).sqrt();
+                let (r1, r2) = (a[3] / 2.0, b[3] / 2.0);
+                // Frustum: lateral area and volume.
+                let slant = (h * h + (r1 - r2).powi(2)).sqrt();
+                t.length_um += h;
+                t.area_um2 += std::f64::consts::PI * (r1 + r2) * slant;
+                t.volume_um3 += std::f64::consts::PI * h * (r1 * r1 + r1 * r2 + r2 * r2) / 3.0;
+                // Sholl crossings of 10 um shells.
+                let ra = ((a[0] - centre[0]).powi(2)
+                    + (a[1] - centre[1]).powi(2)
+                    + (a[2] - centre[2]).powi(2))
+                .sqrt();
+                let rb = ((b[0] - centre[0]).powi(2)
+                    + (b[1] - centre[1]).powi(2)
+                    + (b[2] - centre[2]).powi(2))
+                .sqrt();
+                let (lo, hi) = if ra < rb { (ra, rb) } else { (rb, ra) };
+                let mut k = (lo / step).floor() as u64 + 1;
+                while (k as f64) * step <= hi {
+                    *sholl.entry(k * step as u64).or_default() += 1;
+                    k += 1;
+                }
+                max_radial = max_radial.max(rb).max(ra);
+            }
+            if let Some(d) = self.path_distance(i, 1.0) {
+                max_path = max_path.max(d);
+            }
+        }
+        let soma_radius = if self.soma.is_empty() {
+            0.0
+        } else {
+            let k = self.soma.len() as f64;
+            let mean_r = self.soma.iter().map(|p| p[3] / 2.0).sum::<f64>() / k;
+            let spread = self
+                .soma
+                .iter()
+                .map(|p| {
+                    ((p[0] - centre[0]).powi(2)
+                        + (p[1] - centre[1]).powi(2)
+                        + (p[2] - centre[2]).powi(2))
+                    .sqrt()
+                })
+                .fold(0.0f64, f64::max);
+            mean_r.max(spread)
+        };
+        Morphometrics {
+            sections: n as u64,
+            points: self.point_count() as u64,
+            soma_radius_um: soma_radius,
+            soma_kind: self.soma_kind.clone(),
+            max_path_distance_um: max_path,
+            max_radial_distance_um: max_radial,
+            by_type,
+            sholl_10um: sholl,
+            mitochondria: self.mitochondria.len() as u64,
+            er_sections: self.endoplasmic_reticulum.len() as u64,
+            spines: self.spines.len() as u64,
+            markers: self.markers.len() as u64,
+        }
+    }
+}
+
+pub fn type_label(t: i32) -> String {
+    match t {
+        SOMA => "soma".into(),
+        AXON => "axon".into(),
+        BASAL => "basal_dendrite".into(),
+        APICAL => "apical_dendrite".into(),
+        x => format!("custom_{x}"),
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct TypeMetrics {
+    pub sections: u64,
+    pub stems: u64,
+    pub bifurcations: u64,
+    pub terminals: u64,
+    pub max_branch_order: u32,
+    pub length_um: f64,
+    pub area_um2: f64,
+    pub volume_um3: f64,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Morphometrics {
+    pub sections: u64,
+    pub points: u64,
+    pub soma_radius_um: f64,
+    pub soma_kind: String,
+    pub max_path_distance_um: f64,
+    pub max_radial_distance_um: f64,
+    pub by_type: BTreeMap<String, TypeMetrics>,
+    /// Neurite crossings per 10 um shell radius (Sholl).
+    pub sholl_10um: BTreeMap<u64, u64>,
+    pub mitochondria: u64,
+    pub er_sections: u64,
+    pub spines: u64,
+    pub markers: u64,
 }
 
 // ------------------------------------------------------------------ lossless
@@ -822,9 +981,14 @@ pub fn read_file(path: &Path) -> Result<MorphSource> {
 /// Read one morphology from a merged H5 container.
 pub fn read_container(path: &Path, name: &str) -> Result<MorphSource> {
     let f = h5::open(path)?;
+    read_container_in(&f, name).map_err(|e| anyhow::anyhow!("{}: {e}", path.display()))
+}
+
+/// One morphology of an open merged container (`/<name>` groups).
+pub fn read_container_in(f: &hdf5_reader::Hdf5File, name: &str) -> Result<MorphSource> {
     let g = f
         .group(&format!("/{name}"))
-        .map_err(|e| anyhow::anyhow!("{}: no morphology {name}: {e}", path.display()))?;
+        .map_err(|e| anyhow::anyhow!("no morphology {name}: {e}"))?;
     Ok(MorphSource::H5 {
         root: h5::capture_group(&g, "")?,
     })

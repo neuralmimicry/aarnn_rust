@@ -13,7 +13,7 @@
 
 use std::collections::BTreeMap;
 
-use anyhow::{Result, bail};
+use anyhow::Result;
 use serde_json::Value;
 
 use crate::table::{AttrVal, TableView};
@@ -40,10 +40,16 @@ fn eval_named(
     stack: &mut Vec<String>,
 ) -> Result<Masks> {
     if stack.iter().any(|s| s == name) {
-        bail!("node set {name:?} refers to itself");
+        return Err(crate::error::err(
+            crate::error::ErrorKind::InvalidNodeSet,
+            format!("node set {name:?} refers to itself"),
+        ));
     }
     let Some(expr) = sets.get(name) else {
-        bail!("unknown node set {name:?}");
+        return Err(crate::error::err(
+            crate::error::ErrorKind::NodeSetNotFound,
+            format!("unknown node set {name:?}"),
+        ));
     };
     stack.push(name.to_string());
     let r = eval_expr(sets, expr, pops, stack);
@@ -66,7 +72,10 @@ pub fn eval_expr(
                 .collect();
             for n in names {
                 let Some(n) = n.as_str() else {
-                    bail!("a compound node set lists set names only");
+                    return Err(crate::error::err(
+                        crate::error::ErrorKind::InvalidNodeSet,
+                        "a compound node set lists set names only",
+                    ));
                 };
                 let m = eval_named(sets, n, pops, stack)?;
                 for (pop, mask) in m {
@@ -114,7 +123,12 @@ pub fn eval_expr(
             }
             Ok(out)
         }
-        other => bail!("node set expression must be an object or a list, got {other}"),
+        other => {
+            return Err(crate::error::err(
+                crate::error::ErrorKind::InvalidNodeSet,
+                format!("node set expression must be an object or a list, got {other}"),
+            ));
+        }
     }
 }
 
@@ -165,7 +179,12 @@ fn matches_value(have: Option<&AttrVal>, want: &Value) -> Result<bool> {
                             _ => a <= b,
                         }
                     }
-                    other => bail!("unknown node set operator {other}"),
+                    other => {
+                        return Err(crate::error::err(
+                            crate::error::ErrorKind::InvalidNodeSet,
+                            format!("unknown node set operator {other}"),
+                        ));
+                    }
                 };
             }
             ok

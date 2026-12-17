@@ -144,6 +144,10 @@ pub struct CircuitStore {
     /// data, so not part of the round-trip comparison).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub topologies: Vec<crate::topology::TopologyRecord>,
+    /// Ion-channel index of the stored channel sources (derived, not part
+    /// of the round-trip comparison): what a conductance-based tier reads.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channels: Option<crate::channels::ChannelIndex>,
 }
 
 /// A population held by the store.
@@ -154,6 +158,46 @@ pub struct PopRef<'a> {
 }
 
 impl CircuitStore {
+    /// A store from its JSON. The typed morphologies are derived again from
+    /// their lossless sources: they are a parsed view of them, and decimal
+    /// JSON need not give back the same bits for values that were f32 in
+    /// the file (serde_json parses floats fast, not exactly, by default).
+    pub fn from_json(v: Value) -> Result<Self> {
+        let mut s: CircuitStore = serde_json::from_value(v)?;
+        s.rederive_morphologies()?;
+        if s.channels.is_some() {
+            s.channels = Some(crate::channels::index(&s));
+        }
+        Ok(s)
+    }
+
+    /// Re-derive every typed morphology from its source (in parallel).
+    pub fn rederive_morphologies(&mut self) -> Result<()> {
+        use rayon::prelude::*;
+        self.morphologies.par_iter_mut().try_for_each(|m| {
+            m.morphology = m
+                .source
+                .morphology()
+                .with_context(|| format!("morphology {}", m.name))?;
+            Ok(())
+        })
+    }
+
+    /// Every source file the store holds data from, relative to the
+    /// circuit's base directory (the configuration's directory).
+    pub fn source_files(&self) -> Vec<&str> {
+        let mut out: Vec<&str> = vec![self.config_rel_path.as_str()];
+        out.extend(self.simulation_config.iter().map(|j| j.rel_path.as_str()));
+        out.extend(self.node_sets.iter().map(|j| j.rel_path.as_str()));
+        out.extend(self.h5_files.iter().map(|f| f.rel_path.as_str()));
+        out.extend(self.csv_files.iter().map(|f| f.rel_path.as_str()));
+        out.extend(self.json_files.iter().map(|f| f.rel_path.as_str()));
+        out.extend(self.text_files.iter().map(|f| f.rel_path.as_str()));
+        out.extend(self.morphologies.iter().map(|m| m.rel_path.as_str()));
+        out.extend(self.provenance.iter().map(|p| p.rel_path.as_str()));
+        out
+    }
+
     pub fn populations(&self, kind: Kind) -> Vec<PopRef<'_>> {
         let root_name = match kind {
             Kind::Nodes => "nodes",
@@ -227,6 +271,29 @@ impl CircuitStore {
         }
     }
 
+    /// Edges of a stored edge population: (row, source node id, target
+    /// node id). Attributes of a row through [`Self::view`].
+    pub fn edges<'a>(p: &PopRef<'a>) -> impl Iterator<Item = (usize, u64, u64)> + 'a {
+        let src = p.group.dataset("source_node_id");
+        let dst = p.group.dataset("target_node_id");
+        let n = src.map(|d| d.rows()).unwrap_or(0);
+        (0..n).filter_map(move |i| {
+            let a = src?.values.i64_at(i)?;
+            let b = dst?.values.i64_at(i)?;
+            Some((i, a as u64, b as u64))
+        })
+    }
+
+    /// Morphometrics of every stored morphology (first format per name).
+    pub fn morphometrics(&self) -> BTreeMap<String, crate::morph::Morphometrics> {
+        let mut m = BTreeMap::new();
+        for r in &self.morphologies {
+            m.entry(r.name.clone())
+                .or_insert_with(|| r.morphology.morphometrics());
+        }
+        m
+    }
+
     pub fn morphology(&self, name: &str) -> Vec<&MorphologyRecord> {
         self.morphologies
             .iter()
@@ -287,7 +354,12 @@ impl CircuitStore {
 
     /// Write the stored circuit as SONATA files under `out`; returns the
     /// path of the written circuit configuration.
-    pub fn export(&self, out: &Path) -> Result<PathBuf> {
+    pub fn export(&self, out: &Path) -> crate::error::SonataResult<PathBuf> {
+        self.export_impl(out)
+            .map_err(crate::error::SonataError::from_anyhow)
+    }
+
+    fn export_impl(&self, out: &Path) -> Result<PathBuf> {
         std::fs::create_dir_all(out)?;
         let out = std::fs::canonicalize(out)?;
         let base = self.export_base(&out);

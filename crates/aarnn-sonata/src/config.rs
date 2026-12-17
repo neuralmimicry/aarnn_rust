@@ -13,7 +13,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result, bail};
+use anyhow::Result;
 use serde_json::Value;
 
 /// Component directories and files (circuit-wide defaults or per population).
@@ -176,7 +176,10 @@ fn files_of(
     };
     for e in list {
         let Some(h5) = path_opt(e.get(h5_key), manifest, base) else {
-            bail!("networks.{key}[] entry without {h5_key}");
+            return Err(crate::error::err(
+                crate::error::ErrorKind::InvalidConfig,
+                format!("networks.{key}[] entry without {h5_key}"),
+            ));
         };
         let types_csv = path_opt(e.get(csv_key), manifest, base);
         let mut populations = Vec::new();
@@ -202,10 +205,25 @@ impl CircuitConfig {
     /// Load a circuit configuration, or follow a simulation configuration
     /// (or Allen `config.json`) to its circuit.
     pub fn load(path: &Path) -> Result<Self> {
-        let text =
-            std::fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
-        let raw: Value =
-            serde_json::from_str(&text).with_context(|| format!("parse {}", path.display()))?;
+        use crate::error::{ErrorKind, SonataError};
+        let text = std::fs::read_to_string(path).map_err(|e| {
+            let kind = if e.kind() == std::io::ErrorKind::NotFound {
+                ErrorKind::NotFound
+            } else {
+                ErrorKind::Io
+            };
+            SonataError::new(kind, format!("read configuration: {e}"))
+                .with_path(path)
+                .into_anyhow()
+        })?;
+        let raw: Value = serde_json::from_str(&text).map_err(|e| {
+            SonataError::new(
+                ErrorKind::InvalidConfig,
+                format!("configuration is not JSON: {e}"),
+            )
+            .with_path(path)
+            .into_anyhow()
+        })?;
         let base = path
             .parent()
             .map(Path::to_path_buf)
@@ -218,10 +236,12 @@ impl CircuitConfig {
                 c.simulation = Some((path.to_path_buf(), raw));
                 return Ok(c);
             }
-            bail!(
-                "{}: neither a circuit configuration (`networks`) nor a simulation configuration (`network`)",
-                path.display()
-            );
+            return Err(crate::error::SonataError::new(
+                crate::error::ErrorKind::NotSonata,
+                "neither a circuit configuration (`networks`) nor a simulation configuration (`network`)",
+            )
+            .with_path(path)
+            .into_anyhow());
         }
         let manifest = manifest_of(&raw, &base);
         let version = match raw.get("version") {
@@ -268,6 +288,35 @@ impl CircuitConfig {
             node_sets_file,
             simulation: None,
         })
+    }
+
+    /// Every file and directory the configuration points at (network
+    /// files, type tables, node sets and component paths, at circuit and
+    /// population level), for callers that confine an import to a root.
+    pub fn referenced_paths(&self) -> Vec<PathBuf> {
+        fn comps(c: &Components, out: &mut Vec<PathBuf>) {
+            out.extend(c.morphologies_dir.iter().cloned());
+            out.extend(c.alternate_morphologies.values().cloned());
+            out.extend(c.biophysical_neuron_models_dir.iter().cloned());
+            out.extend(c.point_neuron_models_dir.iter().cloned());
+            out.extend(c.synaptic_models_dir.iter().cloned());
+            out.extend(c.mechanisms_dir.iter().cloned());
+            out.extend(c.templates_dir.iter().cloned());
+        }
+        let mut out = vec![self.path.clone()];
+        if let Some((p, _)) = &self.simulation {
+            out.push(p.clone());
+        }
+        out.extend(self.node_sets_file.iter().cloned());
+        comps(&self.components, &mut out);
+        for f in self.nodes.iter().chain(&self.edges) {
+            out.push(f.h5.clone());
+            out.extend(f.types_csv.iter().cloned());
+            for p in &f.populations {
+                comps(&p.components, &mut out);
+            }
+        }
+        out
     }
 
     /// A path relative to the base directory where possible (for records).
