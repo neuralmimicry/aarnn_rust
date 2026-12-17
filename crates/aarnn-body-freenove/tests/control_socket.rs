@@ -23,8 +23,15 @@ use std::{
 };
 
 fn state_dir(name: &str) -> PathBuf {
-    let d = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
-        .join(format!("freenove-{name}-{}", std::process::id()));
+    // The control socket lives in this directory, and a Unix socket path must
+    // fit in sun_path (108 bytes on Linux). CARGO_TARGET_TMPDIR on a CI runner
+    // is already ~95 bytes, so use the system temp dir, or /tmp if even that
+    // leaves too little room.
+    let leaf = format!("freenove-{name}-{}", std::process::id());
+    let mut d = std::env::temp_dir().join(&leaf);
+    if d.join("control.sock").as_os_str().len() >= 100 {
+        d = PathBuf::from("/tmp").join(&leaf);
+    }
     let _ = std::fs::remove_dir_all(&d);
     control::ensure_state_dir(&d).unwrap();
     d
