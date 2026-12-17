@@ -139,18 +139,28 @@ pub struct FidelityChoice {
     pub reason: String,
 }
 
-/// Estimated cost of a level, calibrated on the dense runner (CPU, one
-/// worker): the dense recurrent matrices dominate memory (weights,
-/// presence counters and the synaptic filter states), connections dominate
-/// time; each dynamics tier adds per-cell and per-connection work, the
-/// procedural morphology adds routes and arbors per connection.
+/// Estimated cost of a level, calibrated with `runner_step_bench` on
+/// imported SONATA circuits (17 Dec 2026; x86-64 laptop, 16 threads, under
+/// load): Allen 300_cells (300 + 100 cells, 45.7k connections) and the
+/// MaleCNS MBON subset (97 + 97, 1.7k).
+///
+/// * Every step pays a fixed ~1 ms; connections dominate the rest, more
+///   per connection with each dynamics tier.
+/// * The procedural morphology (morph 1) adds per-step route work and,
+///   above all, periodic morphology evolution (contact detection,
+///   connectivity repair, migration): about one step in eight, costing
+///   seconds per thousand connections. Amortised, that is ~0.4 ms per
+///   connection per step, so on a real-time budget morph 1 suits small
+///   circuits only. Larger ones keep their dynamics depth at morph 0.
+/// * Memory: the dense matrices (f64 weights + u32 presence) and per-cell
+///   state; morphology adds per-connection routes and arbors.
+///
+/// Raspberry Pi 5 workers are slower per core; recalibrate on the cluster.
 pub fn estimate(size: &CircuitSize, depth: u8, morph: u8, budget: &ResourceBudget) -> LevelCost {
     let h = size.hidden as f64;
     let s = size.sensory as f64;
     let o = size.outputs as f64;
     let c = size.connections.max(1) as f64;
-    // Dense matrices: f64 weights + u32 presence + (depth >= 1) filter
-    // state per connection row.
     let dense = 8.0 * (h * h + h * s + o * h) + 4.0 * (h * h + h * s + o * h);
     let cell = 2048.0 * (h + s + o) * (1.0 + depth as f64 * 0.5);
     let morph_bytes = match morph {
@@ -160,26 +170,31 @@ pub fn estimate(size: &CircuitSize, depth: u8, morph: u8, budget: &ResourceBudge
         _ => 600.0 * c + 160.0 * size.morphology_points as f64,
     };
     let memory = dense + cell + morph_bytes;
-    // Time: ns per connection and per cell, by tier; parallel over cores.
-    let per_conn_ns = [1.0, 2.2, 2.6, 2.9][depth.min(3) as usize];
+    // Time (ns): fixed step overhead, per connection and per cell by tier,
+    // a dense scan, and morphology. The step parallelises weakly at these
+    // sizes (cores^0.3); morphology evolution runs largely serial.
+    const STEP_OVERHEAD_NS: f64 = 1.0e6;
+    let per_conn_ns = [20.0, 50.0, 60.0, 70.0][depth.min(3) as usize];
     let per_cell_ns = [40.0, 90.0, 140.0, 190.0][depth.min(3) as usize];
-    let morph_ns = match morph {
-        0 => 0.0,
-        1 => 6.0 * c,
-        2 => 25.0 * c + 2.0 * size.morphology_points as f64,
-        _ => 40.0 * c + 6.0 * size.morphology_points as f64,
+    let (morph_par_ns, morph_serial_ns) = match morph {
+        0 => (0.0, 0.0),
+        1 => (180.0 * c, 4.0e5 * c),
+        2 => (400.0 * c + 2.0 * size.morphology_points as f64, 4.0e5 * c),
+        _ => (600.0 * c + 6.0 * size.morphology_points as f64, 4.0e5 * c),
     };
     let dense_scan_ns = 0.6 * (h * h + h * s);
     let cores = budget.cores.max(1) as f64;
-    let mut ns =
-        (per_conn_ns * c + per_cell_ns * (h + s + o) + morph_ns + dense_scan_ns) / cores.powf(0.8);
+    let par = cores.powf(0.3);
+    let mut ns = STEP_OVERHEAD_NS
+        + (per_conn_ns * c + per_cell_ns * (h + s + o) + morph_par_ns + dense_scan_ns) / par
+        + morph_serial_ns;
     if budget.gpu && depth <= DEPTH_MAX {
         // Only bit-exact kernels are used; they cover the matrix products.
-        ns -= 0.5 * dense_scan_ns / cores.powf(0.8);
+        ns -= 0.5 * dense_scan_ns / par;
     }
     if budget.fpaa_units > 0 {
         // Offloaded analogue kernels take cell dynamics off the CPU.
-        ns -= (per_cell_ns * 0.5 * (h + s + o)).min(ns * 0.3) / cores.powf(0.8);
+        ns -= (per_cell_ns * 0.5 * (h + s + o)).min(ns * 0.3) / par;
     }
     let step_ms = ns.max(0.0) / 1.0e6;
     let fits = step_ms <= budget.target_step_ms && memory <= budget.memory_bytes as f64;
@@ -304,13 +319,23 @@ mod tests {
             morphology_points: 100_000,
             channel_cells: 0,
         };
+        // Real-time on one Pi 5 worker: full dynamics, point neurons
+        // (morphology evolution would cost seconds per step).
         let c = choose(&small, &FidelityRequest::default());
+        assert_eq!((c.depth, c.morph), (DEPTH_MAX, 0), "{c:?}");
+        assert_eq!(c.deepest_available, (3, 3));
+        // A tiny circuit affords the procedural morphology too.
+        let tiny = CircuitSize {
+            hidden: 10,
+            connections: 10,
+            ..small
+        };
+        let c = choose(&tiny, &FidelityRequest::default());
         assert_eq!(
             (c.depth, c.morph),
             (DEPTH_MAX, MORPH_EXECUTABLE_MAX),
             "{c:?}"
         );
-        assert_eq!(c.deepest_available, (3, 3));
         let big = CircuitSize {
             hidden: 12_000,
             connections: 20_000_000,
