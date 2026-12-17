@@ -214,6 +214,8 @@ pub mod shadow_feed;
 pub mod shared_brain_seed;
 /// Shared file/lease primitives for runtime coordination on PVC-backed deployments.
 pub mod shared_fs;
+/// Where network step loops run: OS threads of their own, off the async runtime.
+pub mod sim_executor;
 /// Bounded-frame transfer for complete network snapshots.
 pub mod snapshot_transfer;
 /// Per-network step gaps and depth on a worker node, logged and exported.
@@ -221,6 +223,8 @@ pub mod step_watch;
 /// Hosted tenancy: subscription entitlements and quota decisions for
 /// customer-owned runtime workspaces.
 pub mod tenancy;
+/// Async runtime watch: wake-up lateness and worker busy time.
+pub mod tokio_watch;
 
 #[cfg(feature = "growth3d")]
 /// Topological and spatial layout definitions for 3D neural growth.
