@@ -182,6 +182,85 @@ body::before,
   box-shadow: var(--nm-shadow);
 }
 
+.neuro-surface {
+  padding: 14px;
+  border: 1px solid var(--nm-border);
+  border-radius: 18px;
+  background: linear-gradient(180deg, rgba(38, 56, 70, 0.96), rgba(27, 40, 51, 0.88));
+  box-shadow: var(--nm-shadow);
+}
+
+.ne-tabs { display: flex; flex-wrap: wrap; gap: 6px; margin: 10px 0; }
+.ne-status { min-height: 1.2em; color: var(--nm-muted); font-size: 0.85rem; margin: 4px 0; }
+.ne-status.error { color: var(--nm-danger); }
+.ne-status.warn { color: var(--nm-warn); }
+.ne-hint { color: var(--nm-muted); font-size: 0.8rem; margin: 4px 0; }
+.ne-input, .ne-select {
+  background: var(--nm-surface-soft);
+  color: var(--nm-ink);
+  border: 1px solid var(--nm-border);
+  border-radius: 8px;
+  padding: 5px 8px;
+  font-size: 0.85rem;
+}
+.ne-number { width: 140px; }
+.ne-split { display: grid; grid-template-columns: minmax(240px, 1fr) 2fr; gap: 14px; }
+.ne-grid2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(420px, 1fr)); gap: 14px; }
+.ne-list { max-height: 70vh; overflow: auto; display: flex; flex-direction: column; gap: 4px; }
+.ne-list-item {
+  text-align: left;
+  background: var(--nm-surface-soft);
+  color: var(--nm-ink);
+  border: 1px solid var(--nm-border);
+  border-radius: 10px;
+  padding: 6px 10px;
+  cursor: pointer;
+}
+.ne-list-item.active { border-color: var(--nm-accent); }
+.ne-list-name { font-weight: 600; }
+.ne-detail { background: var(--nm-surface-soft); border: 1px solid var(--nm-border); border-radius: 12px; padding: 10px 12px; overflow: auto; }
+.ne-table { border-collapse: collapse; width: 100%; font-size: 0.82rem; margin: 8px 0; }
+.ne-table th, .ne-table td { text-align: left; padding: 3px 8px; border-bottom: 1px solid var(--nm-border); }
+.ne-table th { color: var(--nm-muted); font-weight: 600; }
+.ne-pre { white-space: pre-wrap; font-size: 0.75rem; max-height: 320px; overflow: auto; }
+.ne-charts { display: flex; flex-wrap: wrap; gap: 14px; margin-top: 10px; }
+.ne-chart { display: inline-block; }
+.ne-chart-title { font-size: 0.82rem; color: var(--nm-ink); margin-bottom: 4px; }
+.ne-canvas { display: block; background: rgba(0, 0, 0, 0.18); border-radius: 8px; }
+.ne-legend { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; font-size: 0.78rem; color: var(--nm-muted); margin: 4px 0; }
+.ne-swatch { display: inline-block; width: 12px; height: 12px; border-radius: 3px; }
+.ne-ramp { display: inline-block; width: 90px; height: 10px; border-radius: 3px; background: linear-gradient(90deg, #0e3d7e, #338ced, #cce3fd); }
+.ne-inline { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.ne-upload { color: var(--nm-muted); font-size: 0.8rem; }
+.ne-fieldset { border: 1px solid var(--nm-border); border-radius: 12px; margin: 8px 0; padding: 6px 12px 10px; }
+.ne-fieldset legend { color: var(--nm-ink); font-weight: 600; padding: 0 6px; }
+.ne-block-title { margin: 8px 0 4px; color: var(--nm-muted); font-size: 0.82rem; }
+.ne-field { display: grid; grid-template-columns: 220px 1fr; align-items: center; gap: 8px; margin: 3px 0; font-size: 0.85rem; }
+.ne-field.proposed label { color: #fbb315; }
+.ne-proposal { border: 1.5px solid #fbb315; border-radius: 12px; padding: 8px 12px; margin: 8px 0; background: rgba(251, 179, 21, 0.06); }
+.ne-levels { display: flex; flex-direction: column; gap: 2px; font-size: 0.82rem; }
+.ne-level { display: flex; align-items: center; gap: 4px; }
+.ne-badge { font-size: 0.75rem; }
+.ne-job progress { width: 220px; }
+.ne-atlas { margin-bottom: 6px; }
+.ne-atlas-tree { max-height: 240px; overflow: auto; font-size: 0.8rem; }
+.ne-atlas-tree details { margin-left: 10px; }
+.ne-launch { border-top: 1px solid var(--nm-border); margin-top: 8px; padding-top: 6px; }
+.ne-coview-box .ne-canvas { margin-bottom: 6px; }
+.ne-range { width: 260px; }
+.ne-tooltip {
+  position: fixed;
+  z-index: 50;
+  pointer-events: none;
+  background: var(--nm-bg-1);
+  color: var(--nm-ink);
+  border: 1px solid var(--nm-border);
+  border-radius: 8px;
+  padding: 6px 8px;
+  font-size: 0.78rem;
+  box-shadow: var(--nm-shadow);
+}
+
 .fpv-toolbar,
 .fpv-jobs-header {
   display: flex;
@@ -1942,3 +2021,7 @@ pre {
     font-size: 10px;
   }
 }
+
+.ne-cost { font-size: 0.85em; margin-left: 0.4em; }
+.ne-cost.fits { color: #5aaa5a; }
+.ne-cost.over { color: #d28c3c; }

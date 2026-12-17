@@ -84,6 +84,10 @@ mod monitor;
 mod morphology;
 mod morphology_contract;
 mod network;
+// Shared with the library crate; the desktop UI uses it directly.
+#[cfg(feature = "ui")]
+#[allow(dead_code)]
+mod neuro_explorer;
 mod neuron_kernels;
 mod neuron_shard;
 mod node_auth;
