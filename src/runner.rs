@@ -3097,6 +3097,40 @@ thread_local! {
     /// taken on the thread that set it.
     static FORCED_SIM_PARALLEL: std::cell::Cell<Option<SimParallelStatus>> =
         const { std::cell::Cell::new(None) };
+
+    /// Test-only count of CPU current-accumulation passes that took the
+    /// parallel branch on this thread, so a test can show that the branch it
+    /// compares actually ran.
+    static PARALLEL_ACCUMULATION_ENTRIES: std::cell::Cell<ParallelAccumulationEntries> =
+        const {
+            std::cell::Cell::new(ParallelAccumulationEntries {
+                layer0: 0,
+                hidden: 0,
+                readout: 0,
+            })
+        };
+}
+
+/// Parallel current-accumulation passes, by stage (see
+/// `PARALLEL_ACCUMULATION_ENTRIES`).
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct ParallelAccumulationEntries {
+    /// Layer 0.
+    layer0: usize,
+    /// Hidden layers 1 and above.
+    hidden: usize,
+    /// The readout.
+    readout: usize,
+}
+
+#[cfg(test)]
+fn note_parallel_accumulation(count: impl FnOnce(&mut ParallelAccumulationEntries)) {
+    PARALLEL_ACCUMULATION_ENTRIES.with(|entries| {
+        let mut current = entries.get();
+        count(&mut current);
+        entries.set(current);
+    });
 }
 
 #[cfg(feature = "parallel")]
@@ -14052,10 +14086,9 @@ impl Runner {
                 .collect();
             active_h_indices.push(active);
         }
-        // The device sparse-path gates use these; the CPU accumulation does
-        // not (it follows the committed routes whether or not any exist).
-        #[cfg(all(feature = "morpho", feature = "growth3d"))]
-        #[cfg_attr(not(feature = "opencl"), allow(unused_variables))]
+        // Only the device sparse-path gates use these (the CPU accumulation
+        // decides per cell), so builds without OpenCL do not compute them.
+        #[cfg(all(feature = "opencl", feature = "morpho", feature = "growth3d"))]
         let has_sparse_recv_in = self.recv_in.iter().enumerate().any(|(j, syns)| {
             syns.iter().any(|(i, _)| {
                 self.w_in
@@ -14064,12 +14097,10 @@ impl Runner {
                     .unwrap_or(false)
             })
         });
-        #[cfg(not(all(feature = "morpho", feature = "growth3d")))]
-        #[allow(unused_variables)]
+        #[cfg(all(feature = "opencl", not(all(feature = "morpho", feature = "growth3d"))))]
         let has_sparse_recv_in = false;
 
-        #[cfg(all(feature = "morpho", feature = "growth3d"))]
-        #[cfg_attr(not(feature = "opencl"), allow(unused_variables))]
+        #[cfg(all(feature = "opencl", feature = "morpho", feature = "growth3d"))]
         let has_sparse_hidden_maps = self
             .recv_fwd
             .iter()
@@ -14082,8 +14113,7 @@ impl Runner {
                 .recv_rec
                 .iter()
                 .any(|rows| rows.iter().any(|v| !v.is_empty()));
-        #[cfg(not(all(feature = "morpho", feature = "growth3d")))]
-        #[allow(unused_variables)]
+        #[cfg(all(feature = "opencl", not(all(feature = "morpho", feature = "growth3d"))))]
         let has_sparse_hidden_maps = false;
 
         #[cfg(all(feature = "morpho", feature = "growth3d"))]
@@ -15102,6 +15132,8 @@ impl Runner {
                 let row0_h = self.shard_row_offset(0);
                 observe_time!("Runner::step/i_h0/accum");
                 if can_parallel_light(num_hidden_0_neurons) {
+                    #[cfg(test)]
+                    note_parallel_accumulation(|entries| entries.layer0 += 1);
                     // Parallel over postsynaptic neurons j. Accumulate directly into i_h0[j].
                     #[cfg(all(feature = "morpho", feature = "growth3d"))]
                     {
@@ -15115,9 +15147,13 @@ impl Runner {
                                 let in_l = in_l; // already captured at top of step
                                 // The serial branch below is the reference: the
                                 // same cases in the same order. Under morphology,
-                                // sensory and recurrent current flow only through
-                                // committed routes, whether or not any route with
-                                // a large weight exists anywhere in the network.
+                                // recurrent current flows only through committed
+                                // routes. Sensory current flows through the cell's
+                                // committed routes with |w| > 1e-12; a cell with no
+                                // such route falls back to dense drive from every
+                                // active sensory input (no delay, attenuation or
+                                // release event). Neither depends on whether a
+                                // route elsewhere in the network has a large weight.
                                 if use_aarnn {
                                     if self.net.use_morphology {
                                         if in_l == 0 {
@@ -16958,6 +16994,8 @@ impl Runner {
                         }
                         (i_f, i_b)
                     } else if can_parallel_light(num_current_hidden_neurons) {
+                        #[cfg(test)]
+                        note_parallel_accumulation(|entries| entries.hidden += 1);
                         #[cfg(all(feature = "morpho", feature = "growth3d"))]
                         {
                             // The serial branch below is the reference. Under
@@ -18802,6 +18840,8 @@ impl Runner {
                 let rows_o = self.neuron_shard_output_rows(num_output_neurons);
                 let row0_o = self.shard_output_row_offset();
                 if can_parallel_light(num_output_neurons) {
+                    #[cfg(test)]
+                    note_parallel_accumulation(|entries| entries.readout += 1);
                     // A non-AARNN readout sums the source layer's spikes of
                     // this step, as the serial branch does (the step-start
                     // `active_h_indices` is a step old by now).
@@ -35390,6 +35430,619 @@ mod tests {
             "asymmetric conductance rejected"
         );
     }
+
+    /// CPU serial/parallel parity of `Runner::step`. Whether a population's
+    /// branch runs serially or on Rayon depends on its size against a threshold
+    /// that ramps with the step count and scales with live CPU and memory, so
+    /// the parallel branches must compute bit-identically what the serial
+    /// branches (the reference) compute, or results depend on host load.
+    /// Each comparison also counts the parallel accumulation passes, so a
+    /// test cannot pass without running the branches it compares.
+    #[cfg(feature = "parallel")]
+    mod cpu_parallel_parity {
+        use super::*;
+
+        /// Forces the per-step parallelism decision on this thread until dropped.
+        struct ForcedParallelism(Option<SimParallelStatus>);
+
+        impl ForcedParallelism {
+            fn set(status: SimParallelStatus) -> Self {
+                Self(FORCED_SIM_PARALLEL.with(|forced| forced.replace(Some(status))))
+            }
+        }
+
+        impl Drop for ForcedParallelism {
+            fn drop(&mut self) {
+                FORCED_SIM_PARALLEL.with(|forced| forced.set(self.0));
+            }
+        }
+
+        /// Every branch serial: the reference.
+        fn all_serial() -> SimParallelStatus {
+            SimParallelStatus::default()
+        }
+
+        /// Every neuron-population branch (current accumulation, neuron update,
+        /// growth rates) parallel, however small the population. Matrix passes
+        /// (plasticity, maintenance) stay serial, as in the reference run.
+        fn neuron_branches_parallel() -> SimParallelStatus {
+            SimParallelStatus {
+                enabled: true,
+                worker_budget: 2,
+                max_workers: 2,
+                ramp_ratio: 1.0,
+                health_ratio: 1.0,
+                light_neuron_threshold: 1,
+                heavy_neuron_threshold: 1,
+                matrix_ops_threshold: usize::MAX,
+            }
+        }
+
+        fn drive(step: usize, n: usize) -> Vec<i8> {
+            (0..n)
+                .map(|i| i8::from((step * 7 + i * 3) % 5 < 2))
+                .collect()
+        }
+
+        /// A small human-profile network: growth on, sensory input to layer 1,
+        /// readout from layer 2, slow conduction so routes have delays.
+        fn human_net(use_morphology: bool) -> NetworkConfig {
+            let mut net = NetworkConfig::default();
+            crate::config::apply_aarnn_human_biomimicry_defaults(&mut net);
+            net.clumping_design = crate::config::ClumpingDesign::None;
+            net.brain_regions = Vec::new();
+            net.num_sensory_neurons = 6;
+            net.num_output_neurons = 3;
+            net.num_hidden_layers = 3;
+            net.num_hidden_per_layer_initial = 6;
+            net.max_layers = 3;
+            net.max_total_neurons = 24;
+            net.p_in = 1.0;
+            net.p_hidden = 1.0;
+            net.p_out = 1.0;
+            net.growth_enabled = true;
+            net.saturation_threshold = 0.01;
+            net.saturation_window_ms = 10.0;
+            net.growth_cooldown_ms = 0.0;
+            net.global_growth_cooldown_ms = 0.0;
+            net.development_growth_interval_ms = 2.0;
+            net.use_morphology = use_morphology;
+            net.morpho_growth_enabled = use_morphology;
+            // Keep the configured sensory and output populations.
+            net.io_channels_are_biological = false;
+            net.use_aarnn_delays = true;
+            net.aarnn_velocity = 0.25;
+            net.axon_velocity = 0.25;
+            net.dend_velocity = 0.25;
+            net
+        }
+
+        /// `net` built once, `prepare`d and saved as a snapshot. `Runner::new`
+        /// draws initial weights from an unseeded generator, so the runners
+        /// compared are restored from one snapshot rather than built twice.
+        fn snapshot_of(
+            net: &NetworkConfig,
+            model: NeuronModel,
+            learning: Learning,
+            prepare: impl FnOnce(&mut Runner),
+        ) -> String {
+            let mut r = Runner::new(
+                LIFParams::default(),
+                STDPParams::default(),
+                net.clone(),
+                model,
+                learning,
+            );
+            r.set_dt(1.0);
+            prepare(&mut r);
+            r.rng = fastrand::Rng::with_seed(0x5eed);
+            serde_json::to_string(&r.snapshot()).expect("snapshot")
+        }
+
+        /// A runner restored from `json`, stepping on the CPU only.
+        fn restore(
+            json: &str,
+            net: &NetworkConfig,
+            model: NeuronModel,
+            learning: Learning,
+        ) -> Runner {
+            let mut r = Runner::new(
+                LIFParams::default(),
+                STDPParams::default(),
+                net.clone(),
+                model,
+                learning,
+            );
+            r.import_network_json(json).expect("import test network");
+            r.set_dt(1.0);
+            r.rng = fastrand::Rng::with_seed(0x5eed);
+            #[cfg(feature = "opencl")]
+            {
+                r.cl = None;
+            }
+            // Bit-identical comparisons need morphology evolved on the stepping
+            // thread.
+            #[cfg(all(feature = "morpho", feature = "growth3d"))]
+            r.set_morpho_async(false);
+            r
+        }
+
+        /// Gives every matrix a deterministic dense weight pattern (no
+        /// autapses).
+        fn fill_dense(r: &mut Runner) {
+            let weight = |a: usize, b: usize| 0.3 + 0.05 * ((a * 3 + b * 5) % 7) as f64;
+            for ((j, i), w) in r.w_in.indexed_iter_mut() {
+                *w = weight(j, i);
+            }
+            for m in r.w_hh_fwd.iter_mut().chain(r.w_hh_bwd.iter_mut()) {
+                for ((j, i), w) in m.indexed_iter_mut() {
+                    *w = weight(j, i);
+                }
+            }
+            for m in &mut r.w_hh_rec {
+                for ((j, i), w) in m.indexed_iter_mut() {
+                    *w = if i == j { 0.0 } else { weight(j, i) };
+                }
+            }
+            for ((k, j), w) in r.w_out.indexed_iter_mut() {
+                *w = weight(k, j);
+            }
+        }
+
+        /// [`fill_dense`], then the morphology rebuilt from the weights, so
+        /// every connection has a committed route with a conduction delay.
+        #[cfg(all(feature = "morpho", feature = "growth3d"))]
+        fn wire_dense(r: &mut Runner) {
+            fill_dense(r);
+            r.rebuild_morphology();
+        }
+
+        /// Keeps the morphology synapses `keep` accepts and re-points the
+        /// segment contacts at the kept synapses' new indices.
+        #[cfg(all(feature = "morpho", feature = "growth3d"))]
+        fn retain_synapses(r: &mut Runner, keep: impl Fn(&crate::morphology::Synapse) -> bool) {
+            let old = std::mem::take(&mut r.morph.synapses);
+            let mut remap = vec![None; old.len()];
+            for (index, syn) in old.into_iter().enumerate() {
+                if keep(&syn) {
+                    remap[index] = Some(r.morph.synapses.len());
+                    r.morph.synapses.push(syn);
+                }
+            }
+            let repoint = |contact: &mut Option<usize>| {
+                *contact = contact.and_then(|index| remap.get(index).copied().flatten());
+            };
+            for axon in r
+                .morph
+                .axons
+                .iter_mut()
+                .flatten()
+                .chain(r.morph.sensory_axons.iter_mut())
+                .chain(r.morph.output_axons.iter_mut())
+            {
+                for segment in &mut axon.segments {
+                    repoint(&mut segment.syn_index);
+                }
+            }
+            for dendrite in r
+                .morph
+                .dendrites
+                .iter_mut()
+                .flatten()
+                .chain(r.morph.sensory_dendrites.iter_mut())
+                .chain(r.morph.output_dendrites.iter_mut())
+            {
+                for branch in &mut dendrite.tree.branches {
+                    repoint(&mut branch.syn_index);
+                }
+            }
+            r.rebuild_syn_maps_from_morph();
+        }
+
+        /// The runner's complete state. serde_json writes every finite `f64` in
+        /// its shortest round-trip form, so equal strings mean bit-equal values.
+        fn state(r: &Runner) -> String {
+            serde_json::to_string(&r.snapshot()).expect("snapshot")
+        }
+
+        #[cfg(all(feature = "morpho", feature = "growth3d"))]
+        fn released(r: &Runner) -> Vec<String> {
+            r.released_events
+                .iter()
+                .map(|event| format!("{event:?}"))
+                .collect()
+        }
+
+        #[cfg(not(all(feature = "morpho", feature = "growth3d")))]
+        fn released(_r: &Runner) -> Vec<String> {
+            Vec::new()
+        }
+
+        fn assert_same(label: &str, step: usize, serial: &Runner, parallel: &Runner) {
+            let (a, b) = (released(serial), released(parallel));
+            if a != b {
+                let at = a.iter().zip(&b).position(|(x, y)| x != y);
+                panic!(
+                    "{label}: released events diverged after step {step} ({} serial, {} parallel; \
+                     first difference at {at:?}: {:?} vs {:?})",
+                    a.len(),
+                    b.len(),
+                    at.and_then(|i| a.get(i)).or(a.get(b.len())),
+                    at.and_then(|i| b.get(i)).or(b.get(a.len())),
+                );
+            }
+            let (a, b) = (state(serial), state(parallel));
+            if a != b {
+                let at = a
+                    .bytes()
+                    .zip(b.bytes())
+                    .position(|(x, y)| x != y)
+                    .unwrap_or(a.len().min(b.len()));
+                let context = |s: &str| {
+                    let bytes = s.as_bytes();
+                    let from = at.saturating_sub(240).min(bytes.len());
+                    let to = (at + 80).min(bytes.len());
+                    String::from_utf8_lossy(&bytes[from..to]).into_owned()
+                };
+                panic!(
+                    "{label}: state diverged after step {step} at byte {at}:\n serial:   ...{}\n parallel: ...{}",
+                    context(&a),
+                    context(&b)
+                );
+            }
+        }
+
+        /// What the reference run did, to show a comparison is not vacuous.
+        #[derive(Default)]
+        #[cfg_attr(not(all(feature = "morpho", feature = "growth3d")), allow(dead_code))]
+        struct Activity {
+            hidden_spikes: usize,
+            layer0_spikes: usize,
+            sensory_releases: usize,
+            layer0_sensory_releases: usize,
+            hidden_releases: usize,
+        }
+
+        /// The parallel accumulation passes counted on this thread since the
+        /// last call.
+        fn take_parallel_entries() -> ParallelAccumulationEntries {
+            PARALLEL_ACCUMULATION_ENTRIES.with(std::cell::Cell::take)
+        }
+
+        fn add_entries(total: &mut ParallelAccumulationEntries, more: ParallelAccumulationEntries) {
+            total.layer0 += more.layer0;
+            total.hidden += more.hidden;
+            total.readout += more.readout;
+        }
+
+        /// Steps two identical runners, one with every branch serial and one with
+        /// the neuron-population branches parallel, asserting bit-identical state
+        /// and released events after every step, and that the parallel runner
+        /// took the parallel accumulation branch of every stage every step.
+        fn run_serial_and_parallel(
+            label: &str,
+            make: &dyn Fn() -> Runner,
+            steps: usize,
+        ) -> Activity {
+            let mut serial = make();
+            let mut parallel = make();
+            assert_same(label, 0, &serial, &parallel);
+            let mut activity = Activity::default();
+            let mut serial_entries = ParallelAccumulationEntries::default();
+            let mut parallel_entries = ParallelAccumulationEntries::default();
+            take_parallel_entries();
+            for step in 1..=steps {
+                let input = drive(step, serial.net.num_sensory_neurons);
+                {
+                    let _forced = ForcedParallelism::set(all_serial());
+                    serial.step(Some(&input));
+                }
+                add_entries(&mut serial_entries, take_parallel_entries());
+                {
+                    let _forced = ForcedParallelism::set(neuron_branches_parallel());
+                    parallel.step(Some(&input));
+                }
+                add_entries(&mut parallel_entries, take_parallel_entries());
+                assert_same(label, step, &serial, &parallel);
+                activity.hidden_spikes += serial
+                    .last_spk_h
+                    .iter()
+                    .map(|spikes| spikes.iter().filter(|&&s| s != 0).count())
+                    .sum::<usize>();
+                activity.layer0_spikes += serial
+                    .last_spk_h
+                    .first()
+                    .map_or(0, |spikes| spikes.iter().filter(|&&s| s != 0).count());
+                #[cfg(all(feature = "morpho", feature = "growth3d"))]
+                for event in &serial.released_events {
+                    match event.kind {
+                        ReleasedKind::In => {
+                            activity.sensory_releases += 1;
+                            if event.post_layer == 0 {
+                                activity.layer0_sensory_releases += 1;
+                            }
+                        }
+                        ReleasedKind::Out => {}
+                        _ => activity.hidden_releases += 1,
+                    }
+                }
+            }
+            assert_eq!(
+                serial_entries,
+                ParallelAccumulationEntries::default(),
+                "{label}: the reference run took a parallel accumulation branch"
+            );
+            assert!(
+                parallel_entries.layer0 == steps
+                    && parallel_entries.hidden >= steps
+                    && parallel_entries.readout == steps,
+                "{label}: the parallel accumulation branches did not all run every step \
+                 ({parallel_entries:?} in {steps} steps)"
+            );
+            activity
+        }
+
+        /// Layer-0 state of every cell (voltage and synaptic conductances)
+        /// after each of `steps` serial steps of `r`.
+        fn layer0_trace(mut r: Runner, steps: usize) -> Vec<Vec<[f64; 4]>> {
+            let _forced = ForcedParallelism::set(all_serial());
+            (1..=steps)
+                .map(|step| {
+                    let input = drive(step, r.net.num_sensory_neurons);
+                    r.step(Some(&input));
+                    (0..r.v_h[0].len())
+                        .map(|j| {
+                            [
+                                r.v_h[0][j],
+                                r.syn_ampa_h[0][j],
+                                r.syn_nmda_h[0][j],
+                                r.syn_gaba_h[0][j],
+                            ]
+                        })
+                        .collect()
+                })
+                .collect()
+        }
+
+        #[cfg(all(feature = "morpho", feature = "growth3d"))]
+        fn hidden_routes(r: &Runner) -> usize {
+            r.recv_fwd
+                .iter()
+                .chain(&r.recv_bwd)
+                .chain(&r.recv_rec)
+                .flatten()
+                .map(Vec::len)
+                .sum()
+        }
+
+        /// (a) A morphology network early in growth: committed sensory routes into
+        /// input layer 1 (the human profile), dense matrix weights, and no
+        /// hidden-to-hidden route yet. Current flows only through committed
+        /// routes: the parallel branch must not fall back to dense sums (which
+        /// drove cells through route-less synapses and recorded no release).
+        #[test]
+        #[cfg(all(feature = "morpho", feature = "growth3d"))]
+        fn parallel_accumulation_matches_serial_before_hidden_routes_exist() {
+            let net = human_net(true);
+            let json = snapshot_of(&net, NeuronModel::Aarnn, Learning::Aarnn, |r| {
+                wire_dense(r);
+                retain_synapses(r, |syn| {
+                    matches!(
+                        syn.kind,
+                        crate::morphology::SynKind::In | crate::morphology::SynKind::Out
+                    )
+                });
+            });
+            let make = || restore(&json, &net, NeuronModel::Aarnn, Learning::Aarnn);
+            let start = make();
+            assert_eq!(start.get_io_layers().0, 1, "sensory input enters layer 1");
+            assert_eq!(hidden_routes(&start), 0, "no hidden-to-hidden route yet");
+            assert!(
+                start.recv_in.iter().any(|routes| !routes.is_empty()),
+                "committed sensory routes"
+            );
+            assert!(
+                start.w_hh_fwd.iter().any(|m| m.iter().any(|&w| w != 0.0)),
+                "dense hidden matrix weights without routes"
+            );
+            let activity = run_serial_and_parallel("morphology, no hidden routes", &make, 60);
+            assert!(activity.sensory_releases > 0, "sensory routes released");
+            assert!(activity.hidden_spikes > 0, "hidden cells fired");
+        }
+
+        /// (b) A grown morphology network: hidden forward, backward and
+        /// recurrent routes with multi-step conduction delays.
+        #[test]
+        #[cfg(all(feature = "morpho", feature = "growth3d"))]
+        fn parallel_accumulation_matches_serial_with_delayed_hidden_routes() {
+            let net = human_net(true);
+            let json = snapshot_of(&net, NeuronModel::Aarnn, Learning::Aarnn, wire_dense);
+            let make = || restore(&json, &net, NeuronModel::Aarnn, Learning::Aarnn);
+            let start = make();
+            assert!(hidden_routes(&start) > 0, "hidden routes exist");
+            assert!(
+                start.route_delay_steps_max > 1,
+                "routes have multi-step delays ({})",
+                start.route_delay_steps_max
+            );
+            let activity = run_serial_and_parallel("morphology with hidden routes", &make, 60);
+            assert!(activity.hidden_releases > 0, "hidden routes released");
+            assert!(activity.hidden_spikes > 0, "hidden cells fired");
+        }
+
+        /// (c) Morphology off: dense sums over spikes, the legacy distance-delayed
+        /// sensory input to the input layer, and a non-AARNN model.
+        #[test]
+        fn parallel_accumulation_matches_serial_without_morphology() {
+            let mut cases = vec![
+                (
+                    "AARNN, morphology off",
+                    NeuronModel::Aarnn,
+                    Learning::Aarnn,
+                    false,
+                ),
+                (
+                    "LIF, morphology off",
+                    NeuronModel::Lif,
+                    Learning::Stdp,
+                    false,
+                ),
+            ];
+            // Built without the morphology features, a requested morphology is
+            // not available; the branches must still agree.
+            if !cfg!(all(feature = "morpho", feature = "growth3d")) {
+                cases.push((
+                    "AARNN, morphology requested but not built",
+                    NeuronModel::Aarnn,
+                    Learning::Aarnn,
+                    true,
+                ));
+            }
+            for (label, model, learning, use_morphology) in cases {
+                let net = human_net(use_morphology);
+                let json = snapshot_of(&net, model, learning, fill_dense);
+                let make = || restore(&json, &net, model, learning);
+                let activity = run_serial_and_parallel(label, &make, 60);
+                assert!(activity.hidden_spikes > 0, "{label}: hidden cells fired");
+            }
+        }
+
+        /// (d) Sensory input into layer 0 under morphology (input layer 0):
+        /// committed routes; a route at or below the 1e-12 cut, which is
+        /// skipped; and the dense fallback of a cell with no route above the
+        /// cut. Then a network whose sensory routes are all weaker than 1e-9,
+        /// which the parallel branch used to ignore (`has_sparse_recv_in`).
+        #[test]
+        #[cfg(all(feature = "morpho", feature = "growth3d"))]
+        fn parallel_accumulation_matches_serial_with_routed_sensory_input_to_layer_0() {
+            use crate::morphology::SynKind;
+            let mut net = human_net(true);
+            net.sensory_target_layer = Some(0);
+            // Plasticity would lift the weights set below to the silent-synapse
+            // floor after the first step.
+            net.aarnn_plasticity_enabled = false;
+            let n_s = net.num_sensory_neurons;
+
+            // Cells 0-3 keep every sensory route. Cell 4 keeps one, below the
+            // cut; cell 5 keeps none. Both keep their dense weights.
+            let (sub_cut, unrouted) = (4, 5);
+            let json = snapshot_of(&net, NeuronModel::Aarnn, Learning::Aarnn, |r| {
+                wire_dense(r);
+                retain_synapses(r, |syn| {
+                    !(matches!(syn.kind, SynKind::In)
+                        && ((syn.post_id == sub_cut && syn.pre_id != 0) || syn.post_id == unrouted))
+                });
+                r.w_in[(sub_cut, 0)] = 1.0e-13;
+            });
+            let make = || restore(&json, &net, NeuronModel::Aarnn, Learning::Aarnn);
+            let start = make();
+            assert_eq!(start.get_io_layers().0, 0, "sensory input enters layer 0");
+            assert!(
+                (0..sub_cut).all(|j| start.recv_in[j].len() == n_s),
+                "cells 0-3 keep every sensory route"
+            );
+            let sub_cut_routes: Vec<usize> =
+                start.recv_in[sub_cut].iter().map(|&(i, _)| i).collect();
+            assert_eq!(sub_cut_routes, vec![0], "cell 4 keeps one route");
+            assert_eq!(start.w_in[(sub_cut, 0)], 1.0e-13, "below the cut");
+            assert!(start.recv_in[unrouted].is_empty(), "cell 5 has no route");
+            // The skip and the fallback run: in the first step, removing the
+            // dense weights of cells 4 and 5 changes those two cells and no
+            // other.
+            let mut without_dense = make();
+            for i in 0..n_s {
+                if i != 0 {
+                    without_dense.w_in[(sub_cut, i)] = 0.0;
+                }
+                without_dense.w_in[(unrouted, i)] = 0.0;
+            }
+            let (with, without) = (layer0_trace(make(), 1), layer0_trace(without_dense, 1));
+            for j in 0..sub_cut {
+                assert_eq!(with[0][j], without[0][j], "cell {j} reads only its routes");
+            }
+            for j in [sub_cut, unrouted] {
+                assert_ne!(
+                    with[0][j], without[0][j],
+                    "cell {j} falls back to dense drive"
+                );
+            }
+            let activity = run_serial_and_parallel(
+                "layer 0: routes, a route below the cut, dense fallback",
+                &make,
+                60,
+            );
+            assert!(
+                activity.layer0_sensory_releases > 0,
+                "layer-0 sensory routes released"
+            );
+            assert!(activity.layer0_spikes > 0, "layer-0 cells fired");
+
+            // Every sensory route above the cut but weaker than 1e-9.
+            let json = snapshot_of(&net, NeuronModel::Aarnn, Learning::Aarnn, |r| {
+                wire_dense(r);
+                r.w_in.mapv_inplace(|w| w * 1.0e-9);
+            });
+            let make = || restore(&json, &net, NeuronModel::Aarnn, Learning::Aarnn);
+            let start = make();
+            assert!(
+                start.recv_in.iter().all(|routes| routes.len() == n_s),
+                "every cell keeps every sensory route"
+            );
+            assert!(
+                start
+                    .w_in
+                    .iter()
+                    .all(|w| w.abs() > 1.0e-12 && w.abs() <= 1.0e-9),
+                "every route weaker than 1e-9"
+            );
+            let activity =
+                run_serial_and_parallel("layer 0: sensory routes weaker than 1e-9", &make, 60);
+            assert!(
+                activity.layer0_sensory_releases > 0,
+                "weak layer-0 sensory routes released"
+            );
+        }
+
+        /// (e) Dense sensory input into layer 0: an AARNN network with
+        /// morphology off and input layer 0 (the legacy cached-delay path), and
+        /// a LIF network with sensory target layer 1 (a non-AARNN model's layer
+        /// 0 reads the sensory input whatever the input layer is).
+        #[test]
+        fn parallel_accumulation_matches_serial_with_dense_sensory_input_to_layer_0() {
+            let cases = [
+                (
+                    "AARNN, morphology off, input layer 0",
+                    NeuronModel::Aarnn,
+                    Learning::Aarnn,
+                    0,
+                ),
+                (
+                    "LIF, sensory target layer 1",
+                    NeuronModel::Lif,
+                    Learning::Stdp,
+                    1,
+                ),
+            ];
+            for (label, model, learning, target) in cases {
+                let mut net = human_net(false);
+                net.sensory_target_layer = Some(target);
+                let json = snapshot_of(&net, model, learning, fill_dense);
+                let make = || restore(&json, &net, model, learning);
+                assert_eq!(make().get_io_layers().0, target, "{label}: input layer");
+                // Layer 0 reads the sensory input: without the sensory weights
+                // its trajectory changes.
+                let mut deaf = make();
+                deaf.w_in.fill(0.0);
+                assert_ne!(
+                    layer0_trace(make(), 20),
+                    layer0_trace(deaf, 20),
+                    "{label}: layer 0 reads the sensory input"
+                );
+                let activity = run_serial_and_parallel(label, &make, 60);
+                assert!(activity.layer0_spikes > 0, "{label}: layer-0 cells fired");
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -36362,409 +37015,6 @@ pub(crate) mod ownership_tests {
         for step in 0..200 {
             r.step(Some(&drive(step, 4)));
             assert_eq!(r.total_neurons(), 302, "step {step} after replacement");
-        }
-    }
-}
-
-/// CPU serial/parallel parity of `Runner::step`. Whether a population's
-/// branch runs serially or on Rayon depends on its size against a threshold
-/// that ramps with the step count and scales with live CPU and memory, so
-/// the parallel branches must compute bit-identically what the serial
-/// branches (the reference) compute, or results depend on host load.
-#[cfg(test)]
-mod cpu_parallel_parity_tests {
-    use super::*;
-
-    /// Forces the per-step parallelism decision on this thread until dropped.
-    struct ForcedParallelism(Option<SimParallelStatus>);
-
-    impl ForcedParallelism {
-        fn set(status: SimParallelStatus) -> Self {
-            Self(FORCED_SIM_PARALLEL.with(|forced| forced.replace(Some(status))))
-        }
-    }
-
-    impl Drop for ForcedParallelism {
-        fn drop(&mut self) {
-            FORCED_SIM_PARALLEL.with(|forced| forced.set(self.0));
-        }
-    }
-
-    /// Every branch serial: the reference.
-    fn all_serial() -> SimParallelStatus {
-        SimParallelStatus::default()
-    }
-
-    /// Every neuron-population branch (current accumulation, neuron update,
-    /// growth rates) parallel, however small the population. Matrix passes
-    /// (plasticity, maintenance) stay serial, as in the reference run.
-    fn neuron_branches_parallel() -> SimParallelStatus {
-        SimParallelStatus {
-            enabled: true,
-            worker_budget: 2,
-            max_workers: 2,
-            ramp_ratio: 1.0,
-            health_ratio: 1.0,
-            light_neuron_threshold: 1,
-            heavy_neuron_threshold: 1,
-            matrix_ops_threshold: usize::MAX,
-        }
-    }
-
-    fn drive(step: usize, n: usize) -> Vec<i8> {
-        (0..n)
-            .map(|i| i8::from((step * 7 + i * 3) % 5 < 2))
-            .collect()
-    }
-
-    /// A small human-profile network: growth on, sensory input to layer 1,
-    /// readout from layer 2, slow conduction so routes have delays.
-    fn human_net(use_morphology: bool) -> NetworkConfig {
-        let mut net = NetworkConfig::default();
-        crate::config::apply_aarnn_human_biomimicry_defaults(&mut net);
-        net.clumping_design = crate::config::ClumpingDesign::None;
-        net.brain_regions = Vec::new();
-        net.num_sensory_neurons = 6;
-        net.num_output_neurons = 3;
-        net.num_hidden_layers = 3;
-        net.num_hidden_per_layer_initial = 6;
-        net.max_layers = 3;
-        net.max_total_neurons = 24;
-        net.p_in = 1.0;
-        net.p_hidden = 1.0;
-        net.p_out = 1.0;
-        net.growth_enabled = true;
-        net.saturation_threshold = 0.01;
-        net.saturation_window_ms = 10.0;
-        net.growth_cooldown_ms = 0.0;
-        net.global_growth_cooldown_ms = 0.0;
-        net.development_growth_interval_ms = 2.0;
-        net.use_morphology = use_morphology;
-        net.morpho_growth_enabled = use_morphology;
-        // Keep the configured sensory and output populations.
-        net.io_channels_are_biological = false;
-        net.use_aarnn_delays = true;
-        net.aarnn_velocity = 0.25;
-        net.axon_velocity = 0.25;
-        net.dend_velocity = 0.25;
-        net
-    }
-
-    /// `net` built once, `prepare`d and saved as a snapshot. `Runner::new`
-    /// draws initial weights from an unseeded generator, so the runners
-    /// compared are restored from one snapshot rather than built twice.
-    fn snapshot_of(
-        net: &NetworkConfig,
-        model: NeuronModel,
-        learning: Learning,
-        prepare: impl FnOnce(&mut Runner),
-    ) -> String {
-        let mut r = Runner::new(
-            LIFParams::default(),
-            STDPParams::default(),
-            net.clone(),
-            model,
-            learning,
-        );
-        r.set_dt(1.0);
-        prepare(&mut r);
-        r.rng = fastrand::Rng::with_seed(0x5eed);
-        serde_json::to_string(&r.snapshot()).expect("snapshot")
-    }
-
-    /// A runner restored from `json`, stepping on the CPU only.
-    fn restore(json: &str, net: &NetworkConfig, model: NeuronModel, learning: Learning) -> Runner {
-        let mut r = Runner::new(
-            LIFParams::default(),
-            STDPParams::default(),
-            net.clone(),
-            model,
-            learning,
-        );
-        r.import_network_json(json).expect("import test network");
-        r.set_dt(1.0);
-        r.rng = fastrand::Rng::with_seed(0x5eed);
-        #[cfg(feature = "opencl")]
-        {
-            r.cl = None;
-        }
-        // Bit-identical comparisons need morphology evolved on the stepping
-        // thread.
-        #[cfg(all(feature = "morpho", feature = "growth3d"))]
-        r.set_morpho_async(false);
-        r
-    }
-
-    /// Gives every matrix a deterministic dense weight pattern (no
-    /// autapses).
-    fn fill_dense(r: &mut Runner) {
-        let weight = |a: usize, b: usize| 0.3 + 0.05 * ((a * 3 + b * 5) % 7) as f64;
-        for ((j, i), w) in r.w_in.indexed_iter_mut() {
-            *w = weight(j, i);
-        }
-        for m in r.w_hh_fwd.iter_mut().chain(r.w_hh_bwd.iter_mut()) {
-            for ((j, i), w) in m.indexed_iter_mut() {
-                *w = weight(j, i);
-            }
-        }
-        for m in &mut r.w_hh_rec {
-            for ((j, i), w) in m.indexed_iter_mut() {
-                *w = if i == j { 0.0 } else { weight(j, i) };
-            }
-        }
-        for ((k, j), w) in r.w_out.indexed_iter_mut() {
-            *w = weight(k, j);
-        }
-    }
-
-    /// [`fill_dense`], then the morphology rebuilt from the weights, so
-    /// every connection has a committed route with a conduction delay.
-    #[cfg(all(feature = "morpho", feature = "growth3d"))]
-    fn wire_dense(r: &mut Runner) {
-        fill_dense(r);
-        r.rebuild_morphology();
-    }
-
-    /// Keeps the morphology synapses `keep` accepts and re-points the
-    /// segment contacts at the kept synapses' new indices.
-    #[cfg(all(feature = "morpho", feature = "growth3d"))]
-    fn retain_synapses(r: &mut Runner, keep: impl Fn(&crate::morphology::Synapse) -> bool) {
-        let old = std::mem::take(&mut r.morph.synapses);
-        let mut remap = vec![None; old.len()];
-        for (index, syn) in old.into_iter().enumerate() {
-            if keep(&syn) {
-                remap[index] = Some(r.morph.synapses.len());
-                r.morph.synapses.push(syn);
-            }
-        }
-        let repoint = |contact: &mut Option<usize>| {
-            *contact = contact.and_then(|index| remap.get(index).copied().flatten());
-        };
-        for axon in r
-            .morph
-            .axons
-            .iter_mut()
-            .flatten()
-            .chain(r.morph.sensory_axons.iter_mut())
-            .chain(r.morph.output_axons.iter_mut())
-        {
-            for segment in &mut axon.segments {
-                repoint(&mut segment.syn_index);
-            }
-        }
-        for dendrite in r
-            .morph
-            .dendrites
-            .iter_mut()
-            .flatten()
-            .chain(r.morph.sensory_dendrites.iter_mut())
-            .chain(r.morph.output_dendrites.iter_mut())
-        {
-            for branch in &mut dendrite.tree.branches {
-                repoint(&mut branch.syn_index);
-            }
-        }
-        r.rebuild_syn_maps_from_morph();
-    }
-
-    /// The runner's complete state. serde_json writes every finite `f64` in
-    /// its shortest round-trip form, so equal strings mean bit-equal values.
-    fn state(r: &Runner) -> String {
-        serde_json::to_string(&r.snapshot()).expect("snapshot")
-    }
-
-    #[cfg(all(feature = "morpho", feature = "growth3d"))]
-    fn released(r: &Runner) -> Vec<String> {
-        r.released_events
-            .iter()
-            .map(|event| format!("{event:?}"))
-            .collect()
-    }
-
-    #[cfg(not(all(feature = "morpho", feature = "growth3d")))]
-    fn released(_r: &Runner) -> Vec<String> {
-        Vec::new()
-    }
-
-    fn assert_same(label: &str, step: usize, serial: &Runner, parallel: &Runner) {
-        let (a, b) = (released(serial), released(parallel));
-        if a != b {
-            let at = a.iter().zip(&b).position(|(x, y)| x != y);
-            panic!(
-                "{label}: released events diverged after step {step} ({} serial, {} parallel; \
-                 first difference at {at:?}: {:?} vs {:?})",
-                a.len(),
-                b.len(),
-                at.and_then(|i| a.get(i)).or(a.get(b.len())),
-                at.and_then(|i| b.get(i)).or(b.get(a.len())),
-            );
-        }
-        let (a, b) = (state(serial), state(parallel));
-        if a != b {
-            let at = a
-                .bytes()
-                .zip(b.bytes())
-                .position(|(x, y)| x != y)
-                .unwrap_or(a.len().min(b.len()));
-            let context = |s: &str| {
-                let bytes = s.as_bytes();
-                let from = at.saturating_sub(240).min(bytes.len());
-                let to = (at + 80).min(bytes.len());
-                String::from_utf8_lossy(&bytes[from..to]).into_owned()
-            };
-            panic!(
-                "{label}: state diverged after step {step} at byte {at}:\n serial:   ...{}\n parallel: ...{}",
-                context(&a),
-                context(&b)
-            );
-        }
-    }
-
-    /// What the reference run did, to show a comparison is not vacuous.
-    #[derive(Default)]
-    #[cfg_attr(not(all(feature = "morpho", feature = "growth3d")), allow(dead_code))]
-    struct Activity {
-        hidden_spikes: usize,
-        sensory_releases: usize,
-        hidden_releases: usize,
-    }
-
-    /// Steps two identical runners, one with every branch serial and one with
-    /// the neuron-population branches parallel, asserting bit-identical state
-    /// and released events after every step.
-    fn run_serial_and_parallel(label: &str, make: &dyn Fn() -> Runner, steps: usize) -> Activity {
-        let mut serial = make();
-        let mut parallel = make();
-        assert_same(label, 0, &serial, &parallel);
-        let mut activity = Activity::default();
-        for step in 1..=steps {
-            let input = drive(step, serial.net.num_sensory_neurons);
-            {
-                let _forced = ForcedParallelism::set(all_serial());
-                serial.step(Some(&input));
-            }
-            {
-                let _forced = ForcedParallelism::set(neuron_branches_parallel());
-                parallel.step(Some(&input));
-            }
-            assert_same(label, step, &serial, &parallel);
-            activity.hidden_spikes += serial
-                .last_spk_h
-                .iter()
-                .map(|spikes| spikes.iter().filter(|&&s| s != 0).count())
-                .sum::<usize>();
-            #[cfg(all(feature = "morpho", feature = "growth3d"))]
-            for event in &serial.released_events {
-                match event.kind {
-                    ReleasedKind::In => activity.sensory_releases += 1,
-                    ReleasedKind::Out => {}
-                    _ => activity.hidden_releases += 1,
-                }
-            }
-        }
-        activity
-    }
-
-    #[cfg(all(feature = "morpho", feature = "growth3d"))]
-    fn hidden_routes(r: &Runner) -> usize {
-        r.recv_fwd
-            .iter()
-            .chain(&r.recv_bwd)
-            .chain(&r.recv_rec)
-            .flatten()
-            .map(Vec::len)
-            .sum()
-    }
-
-    /// (a) A morphology network early in growth: committed sensory routes into
-    /// input layer 1 (the human profile), dense matrix weights, and no
-    /// hidden-to-hidden route yet. Current flows only through committed
-    /// routes: the parallel branch must not fall back to dense sums (which
-    /// drove cells through route-less synapses and recorded no release).
-    #[test]
-    #[cfg(all(feature = "morpho", feature = "growth3d"))]
-    fn parallel_accumulation_matches_serial_before_hidden_routes_exist() {
-        let net = human_net(true);
-        let json = snapshot_of(&net, NeuronModel::Aarnn, Learning::Aarnn, |r| {
-            wire_dense(r);
-            retain_synapses(r, |syn| {
-                matches!(
-                    syn.kind,
-                    crate::morphology::SynKind::In | crate::morphology::SynKind::Out
-                )
-            });
-        });
-        let make = || restore(&json, &net, NeuronModel::Aarnn, Learning::Aarnn);
-        let start = make();
-        assert_eq!(start.get_io_layers().0, 1, "sensory input enters layer 1");
-        assert_eq!(hidden_routes(&start), 0, "no hidden-to-hidden route yet");
-        assert!(
-            start.recv_in.iter().any(|routes| !routes.is_empty()),
-            "committed sensory routes"
-        );
-        assert!(
-            start.w_hh_fwd.iter().any(|m| m.iter().any(|&w| w != 0.0)),
-            "dense hidden matrix weights without routes"
-        );
-        let activity = run_serial_and_parallel("morphology, no hidden routes", &make, 60);
-        assert!(activity.sensory_releases > 0, "sensory routes released");
-        assert!(activity.hidden_spikes > 0, "hidden cells fired");
-    }
-
-    /// (b) A grown morphology network: hidden forward, backward and
-    /// recurrent routes with multi-step conduction delays.
-    #[test]
-    #[cfg(all(feature = "morpho", feature = "growth3d"))]
-    fn parallel_accumulation_matches_serial_with_delayed_hidden_routes() {
-        let net = human_net(true);
-        let json = snapshot_of(&net, NeuronModel::Aarnn, Learning::Aarnn, wire_dense);
-        let make = || restore(&json, &net, NeuronModel::Aarnn, Learning::Aarnn);
-        let start = make();
-        assert!(hidden_routes(&start) > 0, "hidden routes exist");
-        assert!(
-            start.route_delay_steps_max > 1,
-            "routes have multi-step delays ({})",
-            start.route_delay_steps_max
-        );
-        let activity = run_serial_and_parallel("morphology with hidden routes", &make, 60);
-        assert!(activity.hidden_releases > 0, "hidden routes released");
-        assert!(activity.hidden_spikes > 0, "hidden cells fired");
-    }
-
-    /// (c) Morphology off: dense sums over spikes, the legacy distance-delayed
-    /// sensory input to the input layer, and a non-AARNN model.
-    #[test]
-    fn parallel_accumulation_matches_serial_without_morphology() {
-        let mut cases = vec![
-            (
-                "AARNN, morphology off",
-                NeuronModel::Aarnn,
-                Learning::Aarnn,
-                false,
-            ),
-            (
-                "LIF, morphology off",
-                NeuronModel::Lif,
-                Learning::Stdp,
-                false,
-            ),
-        ];
-        // Built without the morphology features, a requested morphology is
-        // not available; the branches must still agree.
-        if !cfg!(all(feature = "morpho", feature = "growth3d")) {
-            cases.push((
-                "AARNN, morphology requested but not built",
-                NeuronModel::Aarnn,
-                Learning::Aarnn,
-                true,
-            ));
-        }
-        for (label, model, learning, use_morphology) in cases {
-            let net = human_net(use_morphology);
-            let json = snapshot_of(&net, model, learning, fill_dense);
-            let make = || restore(&json, &net, model, learning);
-            let activity = run_serial_and_parallel(label, &make, 60);
-            assert!(activity.hidden_spikes > 0, "{label}: hidden cells fired");
         }
     }
 }
