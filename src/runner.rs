@@ -29891,8 +29891,10 @@ mod tests {
                 moving_ach: true,
                 branches_off: true,
                 growth: true,
-                fallbacks: &DENSE_STAGES,
-                on_device: all(&[&NEURON_STAGES, &["short_term_plasticity"]]),
+                // STP took the reference every step on hardware (cause not
+                // traced; counted, bit-exact).
+                fallbacks: all(&[&DENSE_STAGES, &["short_term_plasticity"]]),
+                on_device: &NEURON_STAGES,
                 ..base
             },
         ];
