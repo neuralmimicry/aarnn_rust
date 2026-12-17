@@ -932,7 +932,7 @@ impl RunnerEngine {
         Ok(())
     }
 
-    /// A new engine built from `spec` with a snapshot imported: the same as
+    /// A new engine for `spec` with a snapshot imported: the same network as
     /// [`RunnerEngine::new`] followed by [`RunnerEngine::import_snapshot_json`].
     ///
     /// Build it without holding any lock on a live engine, then swap it in
@@ -945,7 +945,7 @@ impl RunnerEngine {
         snapshot_json: &str,
         control: &crate::runner::ImportControl,
     ) -> anyhow::Result<Self> {
-        let mut engine = Self::new(spec)?;
+        let mut engine = Self::import_shell(spec)?;
         let manifest_deployment = engine.spec.net.deployment.clone();
         engine
             .runner
@@ -963,10 +963,26 @@ impl RunnerEngine {
     where
         R: std::io::Read + std::io::Seek,
     {
-        let mut engine = Self::new(spec)?;
+        let mut engine = Self::import_shell(spec)?;
         let manifest_deployment = engine.spec.net.deployment.clone();
         engine.runner.import_network_reader_with(reader, control)?;
         engine.finish_snapshot_import(manifest_deployment);
+        Ok(engine)
+    }
+
+    /// The engine a prepared import starts from: `spec`, with its runner
+    /// built for the default (small) network. The import replaces the whole
+    /// network, so building `spec`'s own network first would be thrown away;
+    /// for a 12,000-cell network that construction alone (random weights and
+    /// their morphology) takes longer than the import itself.
+    fn import_shell(spec: EngineSpec) -> anyhow::Result<Self> {
+        let mut shell = spec.clone();
+        shell.net = NetworkConfig {
+            deployment: spec.net.deployment.clone(),
+            ..NetworkConfig::default()
+        };
+        let mut engine = Self::new(shell)?;
+        engine.spec = spec;
         Ok(engine)
     }
 
@@ -2084,7 +2100,14 @@ mod tests {
     #[test]
     fn prepared_snapshot_import_matches_in_place_import() {
         use crate::runner::{ImportCancelled, ImportControl, ImportPhase};
-        let spec = EngineSpec::default();
+        // A network unlike the default one, so the prepared import (built
+        // from a default-network shell) and the in-place import (into an
+        // engine built for this network) start from different runners.
+        let mut spec = EngineSpec::default();
+        spec.net.num_sensory_neurons = 7;
+        spec.net.num_output_neurons = 5;
+        spec.net.num_hidden_per_layer_initial = 37;
+        assert_ne!(spec.net, NetworkConfig::default());
         let mut source = RunnerEngine::new(spec.clone()).unwrap();
         for _ in 0..5 {
             source.step(None);
