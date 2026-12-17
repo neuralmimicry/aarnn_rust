@@ -21,11 +21,27 @@
 //! - With authentication off on any other bind, the agent routes are read
 //!   only: every caller is `anonymous` with `aarnn:observe`, and approvals,
 //!   chat turns, form edits and runs are refused.
+//! - The listen address is parsed as an IP socket address; anything else
+//!   (a host name such as `localhost:8080`) is not known to be loopback, so
+//!   it is treated as reachable. An IPv4-mapped loopback (`[::ffff:127.0.0.1]`)
+//!   is loopback.
 //! - On a loopback bind the `Host` and `Origin` of every agent request must
 //!   name a loopback host (DNS-rebinding guard); `NM_AGENTIC_ALLOWED_HOSTS`
-//!   adds names (and turns the check on for other binds). A reverse proxy
-//!   in front of a loopback bind must keep authentication on: the server
-//!   cannot tell its requests from a local person's.
+//!   adds names (and turns the check on for other binds).
+//! - A reverse proxy in front of a loopback bind must keep authentication
+//!   on: the server cannot tell its requests from a local person's. Without
+//!   authentication, agent requests carrying proxy headers
+//!   (`X-Forwarded-For`, `Forwarded`, `X-Real-IP`, `X-Forwarded-Host`,
+//!   `X-Forwarded-Proto`) are refused and the first one is logged. With
+//!   authentication on behind a proxy that passes the public host name,
+//!   list that name in `NM_AGENTIC_ALLOWED_HOSTS` (for example
+//!   `aarnn.neuralmimicry.ai`); otherwise the loopback-only host check
+//!   refuses every proxied request (fail closed).
+//! - Agent sessions (the session human approvals are bound to) are issued
+//!   by the server and bound to the principal: `POST /api/agentic/sessions`
+//!   for forwarding stdio servers (sent back as `x-agentic-session`), and
+//!   the MCP session id from `initialize` on `/api/mcp`. A session another
+//!   principal opened, or one this server did not issue, is refused.
 //! - Request bodies are capped at [`MAX_BODY_BYTES`].
 
 use super::{AppState, AuthMode, AuthUser};
@@ -49,8 +65,11 @@ use axum::routing::{get, post};
 use axum_extra::extract::cookie::CookieJar;
 use serde::Deserialize;
 use serde_json::{Value, json};
+use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 /// Largest request body on the agent routes: a spec is at most 256 KiB
 /// (`aarnn_experiment::limits::MAX_SPEC_BYTES`), plus its envelope.
@@ -63,6 +82,26 @@ pub(super) struct Exposure {
     loopback: bool,
     /// Host names accepted in `Host` and `Origin`; empty accepts any.
     allowed_hosts: Vec<String>,
+    /// A proxied request was refused and logged (logged once).
+    proxy_seen: Arc<AtomicBool>,
+}
+
+/// Headers a reverse proxy adds. Without authentication they mean the
+/// request did not come from the developer's own machine.
+const PROXY_HEADERS: [&str; 5] = [
+    "x-forwarded-for",
+    "forwarded",
+    "x-real-ip",
+    "x-forwarded-host",
+    "x-forwarded-proto",
+];
+
+/// The web UI's `--listen` value as an IP socket address, the way the
+/// agent routes judge the bind. A host name is not resolved (what it
+/// resolves to can change after the check), so it is not known to be
+/// loopback.
+pub(super) fn parse_listen(listen: &str) -> Option<SocketAddr> {
+    listen.trim().parse().ok()
 }
 
 fn normalise_host(host: &str) -> String {
@@ -74,14 +113,21 @@ fn normalise_host(host: &str) -> String {
 }
 
 impl Exposure {
-    pub(super) fn new(listen: Option<SocketAddr>, auth_enabled: bool) -> Self {
+    /// From the `--listen` value, the auth mode and
+    /// `NM_AGENTIC_ALLOWED_HOSTS`.
+    pub(super) fn new(listen: &str, auth_enabled: bool) -> Self {
         let extra: Vec<String> = std::env::var("NM_AGENTIC_ALLOWED_HOSTS")
             .unwrap_or_default()
             .split(',')
             .map(normalise_host)
             .filter(|h| !h.is_empty())
             .collect();
-        Self::with_hosts(listen, auth_enabled, extra)
+        Self::from_listen(listen, auth_enabled, extra)
+    }
+
+    /// From the `--listen` value as the web UI parses it.
+    pub(super) fn from_listen(listen: &str, auth_enabled: bool, extra_hosts: Vec<String>) -> Self {
+        Self::with_hosts(parse_listen(listen), auth_enabled, extra_hosts)
     }
 
     pub(super) fn with_hosts(
@@ -89,17 +135,36 @@ impl Exposure {
         auth_enabled: bool,
         extra_hosts: Vec<String>,
     ) -> Self {
-        // An address that does not parse is not known to be loopback.
-        let loopback = listen.is_some_and(|addr| addr.ip().is_loopback());
+        // An address that does not parse is not known to be loopback; an
+        // IPv4-mapped IPv6 loopback is.
+        let loopback = listen.is_some_and(|addr| addr.ip().to_canonical().is_loopback());
         let mut allowed_hosts = extra_hosts;
         if loopback {
             allowed_hosts.extend(["localhost", "127.0.0.1", "::1"].map(String::from));
+            if let Some(SocketAddr::V6(addr)) = listen {
+                allowed_hosts.push(normalise_host(&addr.ip().to_string()));
+            }
         }
         Self {
             auth_enabled,
             loopback,
             allowed_hosts,
+            proxy_seen: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    /// A request that came through a reverse proxy, on a bind that trusts
+    /// local requests without authentication. Logs the first one.
+    fn proxied_without_auth(&self, headers: &HeaderMap) -> bool {
+        if !self.local_dev() || !PROXY_HEADERS.iter().any(|h| headers.contains_key(*h)) {
+            return false;
+        }
+        if !self.proxy_seen.swap(true, Ordering::Relaxed) {
+            eprintln!(
+                "[web_ui] refused an agent request that came through a reverse proxy: authentication is off and the web UI trusts loopback callers; turn authentication on behind a proxy (and list the public host name in NM_AGENTIC_ALLOWED_HOSTS)"
+            );
+        }
+        true
     }
 
     /// Authentication off on a loopback bind: a developer's own machine.
@@ -145,6 +210,101 @@ impl Exposure {
     }
 }
 
+/// How long an agent session lives.
+const AGENT_SESSION_TTL: Duration = Duration::from_secs(12 * 3600);
+/// Agent sessions per principal (the oldest is dropped past it).
+const AGENT_SESSIONS_PER_PRINCIPAL: usize = 32;
+/// Agent sessions in all (new ones are refused past it).
+const AGENT_SESSIONS_MAX: usize = 10_000;
+
+/// Why a presented session is not accepted.
+#[derive(Debug, PartialEq, Eq)]
+enum SessionRefusal {
+    /// Not issued here, expired, or forgotten.
+    Unknown,
+    /// Issued to someone else.
+    OtherPrincipal,
+}
+
+/// Agent sessions this server issued (or that `/api/mcp` opened), each
+/// bound to the principal that opened it.
+#[derive(Default)]
+pub(super) struct SessionBook {
+    inner: Mutex<SessionsInner>,
+}
+
+#[derive(Default)]
+struct SessionsInner {
+    sessions: HashMap<String, SessionEntry>,
+    issued: u64,
+}
+
+struct SessionEntry {
+    principal: String,
+    expires: Instant,
+    /// Order of issue (the oldest of a principal is dropped first).
+    seq: u64,
+}
+
+impl SessionBook {
+    fn lock(&self) -> std::sync::MutexGuard<'_, SessionsInner> {
+        self.inner.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// Records `id` for `principal`. False when the book is full.
+    fn bind(&self, id: &str, principal: &str) -> bool {
+        let now = Instant::now();
+        let mut inner = self.lock();
+        inner.sessions.retain(|_, entry| entry.expires > now);
+        let mut own: Vec<(u64, String)> = inner
+            .sessions
+            .iter()
+            .filter(|(_, entry)| entry.principal == principal)
+            .map(|(id, entry)| (entry.seq, id.clone()))
+            .collect();
+        if own.len() >= AGENT_SESSIONS_PER_PRINCIPAL {
+            own.sort();
+            for (_, oldest) in own
+                .iter()
+                .take(own.len() + 1 - AGENT_SESSIONS_PER_PRINCIPAL)
+            {
+                inner.sessions.remove(oldest);
+            }
+        }
+        if inner.sessions.len() >= AGENT_SESSIONS_MAX {
+            return false;
+        }
+        inner.issued += 1;
+        let seq = inner.issued;
+        inner.sessions.insert(
+            id.to_string(),
+            SessionEntry {
+                principal: principal.to_string(),
+                expires: now + AGENT_SESSION_TTL,
+                seq,
+            },
+        );
+        true
+    }
+
+    /// Issues a new random session for `principal`.
+    fn issue(&self, principal: &str) -> Option<String> {
+        let mut bytes = [0u8; 16];
+        rand::Rng::fill_bytes(&mut rand::rng(), &mut bytes);
+        let id = format!("agt-{}", hex::encode(bytes));
+        self.bind(&id, principal).then_some(id)
+    }
+
+    fn check(&self, id: &str, principal: &str) -> Result<(), SessionRefusal> {
+        match self.lock().sessions.get(id) {
+            Some(entry) if entry.expires <= Instant::now() => Err(SessionRefusal::Unknown),
+            Some(entry) if entry.principal == principal => Ok(()),
+            Some(_) => Err(SessionRefusal::OtherPrincipal),
+            None => Err(SessionRefusal::Unknown),
+        }
+    }
+}
+
 /// Agent state shared by the routes.
 pub(super) struct AgenticState {
     registry: ToolRegistry,
@@ -154,13 +314,14 @@ pub(super) struct AgenticState {
     /// `/api/mcp` is served (flag on, and auth on or a loopback bind).
     mcp: Option<HttpConfig>,
     exposure: Arc<Exposure>,
+    sessions: Arc<SessionBook>,
 }
 
 impl AgenticState {
     /// Builds the registry over the local Runner executor, the chat over
     /// Gail when `NM_AGENTIC_GAIL_URL` is set, and `/api/mcp` when
     /// `NM_AARNN_MCP_HTTP=1` and estate rule G6 allows it.
-    pub(super) fn from_env(listen: Option<SocketAddr>, auth_enabled: bool) -> Arc<Self> {
+    pub(super) fn from_env(listen: &str, auth_enabled: bool) -> Arc<Self> {
         let service = ExperimentService::new(
             Arc::new(RunnerExecutor::from_env()),
             ServiceConfig::from_env(),
@@ -179,12 +340,12 @@ impl AgenticState {
         let exposure = Exposure::new(listen, auth_enabled);
         if exposure.open() {
             eprintln!(
-                "[web_ui] authentication is off on a non-loopback bind: the agent API is read only (no approvals, chat turns or runs)"
+                "[web_ui] authentication is off and the listen address `{listen}` is not a loopback IP address: the agent API is read only (no approvals, chat turns or runs); use 127.0.0.1 or [::1] for local development"
             );
         }
         let wanted = std::env::var("NM_AARNN_MCP_HTTP")
             .is_ok_and(|v| matches!(v.trim(), "1" | "true" | "yes"));
-        let mcp = match (wanted, listen) {
+        let mcp = match (wanted, parse_listen(listen)) {
             (true, Some(addr)) => match aarnn_mcp::http::guard_bind(addr, auth_enabled) {
                 Ok(()) => Some(HttpConfig::from_env()),
                 Err(error) => {
@@ -192,6 +353,12 @@ impl AgenticState {
                     None
                 }
             },
+            (true, None) => {
+                eprintln!(
+                    "[web_ui] /api/mcp not served: the listen address `{listen}` is not an IP address"
+                );
+                None
+            }
             _ => None,
         };
         Arc::new(Self {
@@ -200,6 +367,7 @@ impl AgenticState {
             registry,
             mcp,
             exposure: Arc::new(exposure),
+            sessions: Arc::new(SessionBook::default()),
         })
     }
 
@@ -215,6 +383,12 @@ impl AgenticState {
 
     #[cfg(test)]
     pub(super) fn for_tests_with(exposure: Exposure) -> Arc<Self> {
+        Self::for_tests_full(exposure, false)
+    }
+
+    /// A test state, optionally serving `/api/mcp`.
+    #[cfg(test)]
+    pub(super) fn for_tests_full(exposure: Exposure, mcp: bool) -> Arc<Self> {
         let service = ExperimentService::new(
             Arc::new(RunnerExecutor::from_env()),
             ServiceConfig::default(),
@@ -225,8 +399,9 @@ impl AgenticState {
             chat: ChatManager::new(registry.clone(), None, ChatConfig::default()),
             chat_model: None,
             registry,
-            mcp: None,
+            mcp: mcp.then(HttpConfig::default),
             exposure: Arc::new(exposure),
+            sessions: Arc::new(SessionBook::default()),
         })
     }
 }
@@ -288,11 +463,66 @@ fn tool_error(error: &ToolError) -> Response {
     (status, Json(error.to_value())).into_response()
 }
 
-fn outcome(result: Result<aarnn_mcp::tools::ToolOutcome, ToolError>) -> Response {
+/// A tool outcome as JSON, serialised on the blocking pool (results can
+/// carry recordings).
+async fn outcome(result: Result<aarnn_mcp::tools::ToolOutcome, ToolError>) -> Response {
     match result {
-        Ok(outcome) => Json(outcome).into_response(),
+        Ok(outcome) => match tokio::task::spawn_blocking(move || serde_json::to_vec(&outcome)).await
+        {
+            Ok(Ok(bytes)) => ([(header::CONTENT_TYPE, "application/json")], bytes).into_response(),
+            _ => (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({"error": {"code": "internal", "message": "the result could not be serialised"}})),
+            )
+                .into_response(),
+        },
         Err(error) => tool_error(&error),
     }
+}
+
+fn unknown_session() -> Response {
+    (
+        StatusCode::BAD_REQUEST,
+        Json(json!({"error": {
+            "code": aarnn_mcp::remote::UNKNOWN_SESSION,
+            "message": "this agent session was not issued to you by this server (or has expired); open one with POST /api/agentic/sessions",
+        }})),
+    )
+        .into_response()
+}
+
+/// `POST /api/agentic/sessions`: a new agent session for this principal
+/// (forwarding stdio servers send it back as `x-agentic-session`; human
+/// approvals are bound to it).
+async fn open_session(
+    State(state): State<Arc<AppState>>,
+    Extension(user): Extension<AuthUser>,
+) -> Response {
+    if state.agentic.exposure.open() {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({"error": {"code": "exposure", "message": "agent sessions need authentication, or a web UI that listens on loopback only"}})),
+        )
+            .into_response();
+    }
+    let principal = caller(&state.agentic.exposure, &user, Channel::Http, None).principal;
+    match state.agentic.sessions.issue(&principal) {
+        Some(session) => Json(json!({
+            "session": session,
+            "expires_in_s": AGENT_SESSION_TTL.as_secs(),
+        }))
+        .into_response(),
+        None => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({"error": {"code": "too_busy", "message": "too many agent sessions are open; try again later"}})),
+        )
+            .into_response(),
+    }
+}
+
+/// `GET /api/agentic/audit`: the audit outbox and alert counters.
+async fn audit_health(State(state): State<Arc<AppState>>) -> Response {
+    Json(state.agentic.registry.context().auditor.health()).into_response()
 }
 
 /// `GET /api/agentic/tools`: the tools this caller may use.
@@ -320,14 +550,21 @@ async fn call_tool(
         Some("stdio") => Channel::Stdio,
         _ => Channel::Http,
     };
-    let caller = caller(
-        &state.agentic.exposure,
-        &user,
-        channel,
-        header(&headers, "x-agentic-session"),
-    );
+    let mut caller = caller(&state.agentic.exposure, &user, channel, None);
+    // Only a session this server issued to this principal counts.
+    if let Some(session) = header(&headers, "x-agentic-session") {
+        if state
+            .agentic
+            .sessions
+            .check(&session, &caller.principal)
+            .is_err()
+        {
+            return unknown_session();
+        }
+        caller.session = Some(session);
+    }
     let args = body.map(|Json(v)| v).unwrap_or(Value::Null);
-    outcome(Dispatch::call(&state.agentic.registry, &caller, &name, args).await)
+    outcome(Dispatch::call(&state.agentic.registry, &caller, &name, args).await).await
 }
 
 #[derive(Deserialize)]
@@ -369,6 +606,14 @@ async fn chat_state(
 ) -> Response {
     if !session_ok(&session) {
         return bad_session();
+    }
+    if state.agentic.exposure.open() {
+        // Reading a chat creates its form; anonymous callers get none.
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({"error": {"code": "exposure", "message": "authentication is off and the web UI is not on loopback: the chat is not available"}})),
+        )
+            .into_response();
     }
     let caller = caller(
         &state.agentic.exposure,
@@ -553,6 +798,7 @@ async fn chat_run(
             )
             .await,
     )
+    .await
 }
 
 #[derive(Deserialize)]
@@ -679,6 +925,7 @@ async fn experiments_list(
             .call(&caller, "experiment_list", json!({}))
             .await,
     )
+    .await
 }
 
 /// `GET /api/experiments/{id}`.
@@ -695,6 +942,7 @@ async fn experiment_status(
             .call(&caller, "experiment_status", json!({"experiment_id": id}))
             .await,
     )
+    .await
 }
 
 /// `GET /api/experiments/{id}/results`.
@@ -716,6 +964,7 @@ async fn experiment_results(
             )
             .await,
     )
+    .await
 }
 
 /// `POST /api/experiments/{id}/cancel`.
@@ -732,6 +981,7 @@ async fn experiment_cancel(
             .call(&caller, "experiment_cancel", json!({"experiment_id": id}))
             .await,
     )
+    .await
 }
 
 /// `GET /api/experiments/{id}/events`: progress as server-sent events
@@ -785,6 +1035,11 @@ async fn guard(
     if let Err(message) = exposure.check_request(request.headers()) {
         return refuse(message);
     }
+    if exposure.proxied_without_auth(request.headers()) {
+        return refuse(
+            "authentication is off and this web UI trusts loopback callers: requests through a reverse proxy are refused; turn authentication on",
+        );
+    }
     if exposure.open() {
         let path = super::api_request_path(&request);
         let segments: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
@@ -800,9 +1055,13 @@ async fn guard(
     next.run(request).await
 }
 
-/// Puts the MCP caller into the request for `/api/mcp`.
+/// Puts the MCP caller into the request for `/api/mcp`, and binds each
+/// MCP session to the principal that opened it: the session id the
+/// transport returns from `initialize` is recorded for that principal, and
+/// a later request with a session id another principal opened (or one not
+/// opened here) is refused.
 async fn mcp_caller(
-    State(exposure): State<Arc<Exposure>>,
+    State((exposure, sessions)): State<(Arc<Exposure>, Arc<SessionBook>)>,
     Extension(user): Extension<AuthUser>,
     mut request: axum::extract::Request,
     next: axum::middleware::Next,
@@ -812,10 +1071,40 @@ async fn mcp_caller(
         .get("mcp-session-id")
         .and_then(|v| v.to_str().ok())
         .map(str::to_string);
-    request
-        .extensions_mut()
-        .insert(caller(&exposure, &user, Channel::Http, session));
-    next.run(request).await
+    let caller = caller(&exposure, &user, Channel::Http, session.clone());
+    let principal = caller.principal.clone();
+    if let Some(session) = &session {
+        match sessions.check(session, &principal) {
+            Ok(()) => {}
+            Err(SessionRefusal::OtherPrincipal) => {
+                return (
+                    StatusCode::FORBIDDEN,
+                    Json(json!({"error": {"code": "exposure", "message": "this MCP session belongs to another account"}})),
+                )
+                    .into_response();
+            }
+            Err(SessionRefusal::Unknown) => {
+                // MCP clients start a new session on 404.
+                return (
+                    StatusCode::NOT_FOUND,
+                    Json(json!({"error": {"code": "unknown_session", "message": "unknown MCP session; initialise again"}})),
+                )
+                    .into_response();
+            }
+        }
+    }
+    request.extensions_mut().insert(caller);
+    let response = next.run(request).await;
+    if session.is_none()
+        && let Some(opened) = response
+            .headers()
+            .get("mcp-session-id")
+            .and_then(|v| v.to_str().ok())
+        && !sessions.bind(opened, &principal)
+    {
+        eprintln!("[web_ui] too many agent sessions: an MCP session could not be bound");
+    }
+    response
 }
 
 /// The agent routes, merged into the authenticated `/api` router.
@@ -823,6 +1112,8 @@ pub(super) fn routes(agentic: &AgenticState) -> Router<Arc<AppState>> {
     let mut router = Router::new()
         .route("/agentic/tools", get(list_tools))
         .route("/agentic/tools/{name}", post(call_tool))
+        .route("/agentic/sessions", post(open_session))
+        .route("/agentic/audit", get(audit_health))
         .route("/agentic/chat", get(chat_config))
         .route(
             "/agentic/chat/{session}",
@@ -844,7 +1135,10 @@ pub(super) fn routes(agentic: &AgenticState) -> Router<Arc<AppState>> {
     if let Some(config) = &agentic.mcp {
         let service = aarnn_mcp::http::mcp_service(Arc::new(agentic.registry.clone()), config);
         router = router.merge(Router::new().route_service("/mcp", service).layer(
-            axum::middleware::from_fn_with_state(agentic.exposure.clone(), mcp_caller),
+            axum::middleware::from_fn_with_state(
+                (agentic.exposure.clone(), agentic.sessions.clone()),
+                mcp_caller,
+            ),
         ));
     }
     router
@@ -865,6 +1159,8 @@ pub(super) fn access_requirement(
     Some(match (method, segments) {
         ("GET", ["api", "agentic", "tools"]) => A::aarnn_observe(),
         ("POST", ["api", "agentic", "tools", _]) => A::aarnn_observe(),
+        ("POST", ["api", "agentic", "sessions"]) => A::aarnn_observe(),
+        ("GET", ["api", "agentic", "audit"]) => A::aarnn_control(),
         ("GET", ["api", "agentic", "chat"]) => A::aarnn_observe(),
         ("GET", ["api", "agentic", "chat", _]) => A::aarnn_observe(),
         ("POST" | "DELETE", ["api", "agentic", "chat", _]) => A::aarnn_use(),
@@ -878,4 +1174,90 @@ pub(super) fn access_requirement(
         ("GET" | "POST" | "DELETE", ["api", "mcp"]) => A::aarnn_observe(),
         _ => return None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Review round 2, I: the bind is judged from the `--listen` value the
+    /// way the web UI parses it.
+    #[test]
+    fn listen_addresses_are_judged_as_parsed() {
+        let dev = |listen: &str| Exposure::from_listen(listen, false, Vec::new());
+        // Loopback IPs, an IPv4-mapped loopback included: a developer's
+        // machine.
+        for listen in [
+            "127.0.0.1:8080",
+            "[::1]:8080",
+            "[::ffff:127.0.0.1]:8080",
+            " 127.0.0.1:8080 ",
+        ] {
+            let exposure = dev(listen);
+            assert!(exposure.local_dev() && !exposure.open(), "{listen}");
+        }
+        // Anything not known to be loopback is reachable: read only.
+        for listen in [
+            "localhost:8080",
+            "[::]:8080",
+            "0.0.0.0:8080",
+            "[::ffff:10.0.0.1]:8080",
+            "10.0.0.5:8080",
+            "not an address",
+        ] {
+            let exposure = dev(listen);
+            assert!(exposure.open() && !exposure.local_dev(), "{listen}");
+        }
+        // With authentication on, neither applies; a loopback bind still
+        // checks host names, other binds only the listed ones.
+        let authed = Exposure::from_listen("localhost:8080", true, Vec::new());
+        assert!(!authed.open() && !authed.local_dev());
+        assert!(authed.allowed_hosts.is_empty());
+        let mapped = Exposure::from_listen("[::ffff:127.0.0.1]:8080", true, Vec::new());
+        assert!(mapped.host_allowed("127.0.0.1"));
+        assert!(mapped.host_allowed("[::ffff:127.0.0.1]"));
+        assert!(!mapped.host_allowed("aarnn.example"));
+        let proxied = Exposure::from_listen("127.0.0.1:8080", true, vec!["aarnn.example".into()]);
+        assert!(proxied.host_allowed("aarnn.example"));
+    }
+
+    #[test]
+    fn proxy_headers_are_refused_only_without_auth() {
+        let mut headers = HeaderMap::new();
+        headers.insert("x-real-ip", "203.0.113.9".parse().unwrap());
+        let dev = Exposure::from_listen("127.0.0.1:8080", false, Vec::new());
+        assert!(dev.proxied_without_auth(&headers));
+        assert!(
+            dev.proxied_without_auth(&headers),
+            "every time, logged once"
+        );
+        assert!(!dev.proxied_without_auth(&HeaderMap::new()));
+        let authed = Exposure::from_listen("127.0.0.1:8080", true, Vec::new());
+        assert!(!authed.proxied_without_auth(&headers));
+    }
+
+    /// Review round 2, G: sessions are issued by the server and bound to a
+    /// principal.
+    #[test]
+    fn agent_sessions_are_bound_to_their_principal() {
+        let book = SessionBook::default();
+        let alice = book.issue("alice").expect("a session");
+        assert!(alice.starts_with("agt-") && aarnn_mcp::approval::valid_session(&alice));
+        assert_eq!(book.check(&alice, "alice"), Ok(()));
+        assert_eq!(
+            book.check(&alice, "bob"),
+            Err(SessionRefusal::OtherPrincipal)
+        );
+        assert_eq!(
+            book.check("agt-made-up", "alice"),
+            Err(SessionRefusal::Unknown)
+        );
+        // A principal's oldest sessions make room for new ones.
+        let first = book.issue("bob").unwrap();
+        for _ in 0..AGENT_SESSIONS_PER_PRINCIPAL {
+            book.issue("bob").unwrap();
+        }
+        assert_eq!(book.check(&first, "bob"), Err(SessionRefusal::Unknown));
+        assert_eq!(book.check(&alice, "alice"), Ok(()));
+    }
 }

@@ -2642,8 +2642,7 @@ async fn main() -> anyhow::Result<()> {
     }
     // Kept for the shutdown path below: the state owns the other handle.
     let runtime_for_shutdown = runtime.clone();
-    let agentic_state =
-        agentic::AgenticState::from_env(args.listen.parse().ok(), auth.mode != AuthMode::None);
+    let agentic_state = agentic::AgenticState::from_env(&args.listen, auth.mode != AuthMode::None);
     let state = Arc::new(AppState {
         // The canonical form, so the browser's default target matches the
         // allow-list entry exactly.

@@ -57,6 +57,8 @@ struct GatewayOptions {
     auth_none: bool,
     /// The agent routes' view of the bind; `None`: loopback with auth.
     agentic_exposure: Option<agentic::Exposure>,
+    /// Serve `/api/mcp`.
+    agentic_mcp: bool,
 }
 
 /// A web UI gateway served from [`build_app`] on `127.0.0.1:<ephemeral>`.
@@ -152,11 +154,19 @@ impl TestGateway {
             )),
             fpv_job_root: root.0.join("fpv-jobs"),
             tenancy,
-            agentic: options
-                .agentic_exposure
-                .clone()
-                .map(agentic::AgenticState::for_tests_with)
-                .unwrap_or_else(agentic::AgenticState::for_tests),
+            agentic: match (options.agentic_exposure.clone(), options.agentic_mcp) {
+                (None, false) => agentic::AgenticState::for_tests(),
+                (exposure, mcp) => agentic::AgenticState::for_tests_full(
+                    exposure.unwrap_or_else(|| {
+                        agentic::Exposure::with_hosts(
+                            Some(SocketAddr::from(([127, 0, 0, 1], 0))),
+                            true,
+                            Vec::new(),
+                        )
+                    }),
+                    mcp,
+                ),
+            },
         });
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
@@ -369,6 +379,8 @@ const ROUTE_LEVELS: &[(&str, &str, &str)] = &[
     ("POST", "/api/update_network", SERVICE_ACCESS_USE),
     ("POST", "/api/control_network", SERVICE_ACCESS_USE),
     ("GET", "/api/agentic/tools", SERVICE_ACCESS_OBSERVE),
+    ("POST", "/api/agentic/sessions", SERVICE_ACCESS_OBSERVE),
+    ("GET", "/api/agentic/audit", SERVICE_ACCESS_CONTROL),
     (
         "POST",
         "/api/agentic/tools/experiment_list",
@@ -1454,6 +1466,10 @@ async fn agent_routes_are_read_only_without_auth_on_a_reachable_bind() {
             Some(json!({"confirm_estimate_digest": "sha256:x"})),
         ),
         (M::DELETE, "/api/agentic/chat/s1", None),
+        // Reading a chat would create its form (round 2, F).
+        (M::GET, "/api/agentic/chat/s1", None),
+        (M::POST, "/api/agentic/sessions", None),
+        (M::GET, "/api/agentic/audit", None),
         (M::POST, "/api/experiments/exp-1/cancel", None),
         (
             M::POST,
@@ -1561,5 +1577,218 @@ async fn agent_routes_on_loopback_refuse_foreign_hosts_and_large_bodies() {
     )
     .await;
     assert_eq!(status, 413, "{body}");
+    gateway.state.runtime.shutdown().await;
+}
+
+/// Review round 2, F and I: the bind is judged from the `--listen` value as
+/// the web UI parses it (a host name or `[::]` is reachable, an IPv4-mapped
+/// loopback is local), and without authentication a loopback web UI
+/// refuses requests that came through a reverse proxy.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn agent_exposure_follows_the_parsed_listen_address_and_refuses_proxies() {
+    use ::reqwest::Method as M;
+    let alice = ("x-nm-runtime-user", "alice");
+    let approval = json!({"tool": "runs_admin_cancel", "args": {"tenant": "bob", "experiment_id": "exp-1"}, "session": "s1"});
+    for (listen, local) in [
+        ("localhost:8080", false),
+        ("[::]:8080", false),
+        ("[::ffff:127.0.0.1]:8080", true),
+    ] {
+        let gateway = TestGateway::start(GatewayOptions {
+            auth_none: true,
+            agentic_exposure: Some(agentic::Exposure::from_listen(listen, false, Vec::new())),
+            ..GatewayOptions::default()
+        })
+        .await;
+        let (status, body) = agent_request(
+            &gateway,
+            M::PUT,
+            "/api/agentic/chat/dev-1/form",
+            &[alice],
+            Some(json!({ "value": short_iv_spec(None) })),
+        )
+        .await;
+        assert_eq!(status, if local { 200 } else { 403 }, "{listen}: {body}");
+        let (status, body) = agent_request(
+            &gateway,
+            M::POST,
+            "/api/agentic/approvals",
+            &[alice],
+            Some(approval.clone()),
+        )
+        .await;
+        // Local: refused later for want of a key or scope, never by the
+        // exposure; reachable: refused as read only.
+        if local {
+            assert_ne!(body["error"]["code"], "exposure", "{listen}: {body}");
+        } else {
+            assert_eq!(status, 403, "{listen}: {body}");
+        }
+        if local {
+            for header in [
+                "x-forwarded-for",
+                "forwarded",
+                "x-real-ip",
+                "x-forwarded-host",
+            ] {
+                let value = if header == "forwarded" {
+                    "for=203.0.113.9"
+                } else {
+                    "203.0.113.9"
+                };
+                let (status, body) = agent_request(
+                    &gateway,
+                    M::GET,
+                    "/api/agentic/tools",
+                    &[alice, (header, value)],
+                    None,
+                )
+                .await;
+                assert_eq!(status, 403, "{header}: {body}");
+                assert_eq!(body["error"]["code"], "exposure", "{body}");
+            }
+            let (status, _) =
+                agent_request(&gateway, M::GET, "/api/agentic/tools", &[alice], None).await;
+            assert_eq!(status, 200);
+        }
+        gateway.state.runtime.shutdown().await;
+    }
+
+    // With authentication on behind a proxy that passes the public host
+    // name, NM_AGENTIC_ALLOWED_HOSTS lists it; proxy headers are fine.
+    let gateway = TestGateway::start(GatewayOptions {
+        agentic_exposure: Some(agentic::Exposure::from_listen(
+            "127.0.0.1:8080",
+            true,
+            vec!["aarnn.example".into()],
+        )),
+        ..GatewayOptions::default()
+    })
+    .await;
+    let session = gateway.session("alice", Some(SERVICE_ACCESS_USE)).await;
+    let cookie = format!("nm_session={session}");
+    for (host, expected) in [("aarnn.example", 200), ("other.example", 403)] {
+        let (status, body) = agent_request(
+            &gateway,
+            M::GET,
+            "/api/agentic/tools",
+            &[
+                ("cookie", cookie.as_str()),
+                ("host", host),
+                ("x-forwarded-for", "203.0.113.9"),
+            ],
+            None,
+        )
+        .await;
+        assert_eq!(status, expected, "{host}: {body}");
+    }
+    gateway.state.runtime.shutdown().await;
+}
+
+/// Review round 2, G: agent sessions are issued by the server and bound to
+/// the principal that opened them, for forwarded tool calls and for MCP
+/// over HTTP.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn agent_sessions_are_issued_by_the_server_and_bound_to_the_principal() {
+    use ::reqwest::Method as M;
+    let gateway = TestGateway::start(GatewayOptions {
+        agentic_mcp: true,
+        ..GatewayOptions::default()
+    })
+    .await;
+    let alice = gateway.session("alice", Some(SERVICE_ACCESS_USE)).await;
+    let bob = gateway.session("bob", Some(SERVICE_ACCESS_USE)).await;
+    let alice = format!("nm_session={alice}");
+    let bob = format!("nm_session={bob}");
+
+    let (status, opened) = agent_request(
+        &gateway,
+        M::POST,
+        "/api/agentic/sessions",
+        &[("cookie", alice.as_str())],
+        None,
+    )
+    .await;
+    assert_eq!(status, 200, "{opened}");
+    let session = opened["session"].as_str().expect("session").to_string();
+    assert!(session.starts_with("agt-"), "{session}");
+    let tool = "/api/agentic/tools/experiment_list";
+    for (cookie, sent, expected) in [
+        (&alice, session.as_str(), 200),
+        (&bob, session.as_str(), 400),
+        (&alice, "stdio-chosen-by-the-client", 400),
+    ] {
+        let (status, body) = agent_request(
+            &gateway,
+            M::POST,
+            tool,
+            &[("cookie", cookie.as_str()), ("x-agentic-session", sent)],
+            Some(json!({})),
+        )
+        .await;
+        assert_eq!(status, expected, "{sent}: {body}");
+        if expected == 400 {
+            assert_eq!(body["error"]["code"], "unknown_agent_session", "{body}");
+        }
+    }
+
+    // MCP over HTTP: the session from `initialize` belongs to its opener.
+    let init = json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
+        "protocolVersion": "2025-11-25", "capabilities": {}, "clientInfo": {"name": "test", "version": "0"}}});
+    let response = gateway
+        .http
+        .post(format!("{}/api/mcp", gateway.base))
+        .header("cookie", alice.as_str())
+        .header("accept", "application/json, text/event-stream")
+        .header("content-type", "application/json")
+        .body(init.to_string())
+        .send()
+        .await
+        .expect("initialize");
+    assert!(response.status().is_success(), "{}", response.status());
+    let mcp_session = response
+        .headers()
+        .get("mcp-session-id")
+        .and_then(|v| v.to_str().ok())
+        .expect("an MCP session id")
+        .to_string();
+    let _ = response.text().await;
+    let list = |cookie: &str, session: &str| {
+        gateway
+            .http
+            .post(format!("{}/api/mcp", gateway.base))
+            .header("cookie", cookie)
+            .header("accept", "application/json, text/event-stream")
+            .header("mcp-protocol-version", "2025-11-25")
+            .header("mcp-session-id", session)
+            .header("content-type", "application/json")
+            .body(json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}).to_string())
+            .send()
+    };
+    let theirs = list(&bob, &mcp_session).await.expect("send");
+    assert_eq!(theirs.status().as_u16(), 403);
+    let unknown = list(&alice, "not-a-session").await.expect("send");
+    assert_eq!(unknown.status().as_u16(), 404);
+    let initialised = gateway
+        .http
+        .post(format!("{}/api/mcp", gateway.base))
+        .header("cookie", alice.as_str())
+        .header("accept", "application/json, text/event-stream")
+        .header("mcp-protocol-version", "2025-11-25")
+        .header("mcp-session-id", mcp_session.as_str())
+        .header("content-type", "application/json")
+        .body(json!({"jsonrpc": "2.0", "method": "notifications/initialized"}).to_string())
+        .send()
+        .await
+        .expect("send");
+    assert!(
+        initialised.status().is_success(),
+        "{}",
+        initialised.status()
+    );
+    let mine = list(&alice, &mcp_session).await.expect("send");
+    assert!(mine.status().is_success(), "{}", mine.status());
+    let listed = mine.text().await.unwrap_or_default();
+    assert!(listed.contains("experiment_list"), "{listed}");
     gateway.state.runtime.shutdown().await;
 }
