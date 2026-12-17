@@ -183,6 +183,55 @@ pub fn apply_matrix_plasticity(
     visited.into_iter().sum()
 }
 
+/// Per-step decay of the adaptive-threshold offsets and the homeostatic
+/// rate estimates: the runner's CPU path and the reference the gate holds
+/// the `homeostasis_decay` kernel to.
+pub fn homeostasis_decay_reference(
+    threshold: &mut [f64],
+    rates: &mut [f64],
+    threshold_decay: f64,
+    rate_decay: f64,
+    update_threshold: bool,
+    update_rate: bool,
+) {
+    if update_threshold {
+        for value in threshold.iter_mut() {
+            *value *= threshold_decay;
+        }
+    }
+    if update_rate {
+        for value in rates.iter_mut() {
+            *value *= rate_decay;
+        }
+    }
+}
+
+/// The spike phase of homeostasis: a spike raises the cell's rate estimate
+/// by `1 - rate_decay`, and the threshold offset moves by `gain` times the
+/// rate error. The runner's CPU path and the reference the gate holds the
+/// `homeostasis_spikes` kernel to.
+pub fn homeostasis_spikes_reference(
+    threshold: &mut [f64],
+    rates: &mut [f64],
+    spikes: &[i8],
+    rate_decay: f64,
+    target: f64,
+    gain: f64,
+    update_rate: bool,
+) {
+    if !update_rate {
+        return;
+    }
+    let n = threshold.len().min(rates.len()).min(spikes.len());
+    for index in 0..n {
+        if spikes[index] != 0 {
+            rates[index] += 1.0 - rate_decay;
+        }
+        let error = rates[index] - target;
+        threshold[index] += gain * error;
+    }
+}
+
 /// One row of per-cell multiplicative homeostatic scaling (see
 /// [`super::plasticity::homeostatic_scale_rows`]); returns the row's summed
 /// magnitude before and after.
@@ -194,8 +243,8 @@ pub fn homeostatic_scale_row(
     w_max: f64,
 ) -> (f64, f64) {
     let e = rate_error.clamp(-1.0, 1.0);
-    let up = (k * e).exp();
-    let down = (-k * e).exp();
+    let up = libm::exp(k * e);
+    let down = libm::exp(-k * e);
     let mut before = 0.0;
     let mut after = 0.0;
     for w in row.iter_mut() {
@@ -468,7 +517,24 @@ pub fn dale_strictness_over(strictness: f64, steps: u32) -> f64 {
     if steps <= 1 || s >= 0.5 {
         return s;
     }
-    0.5 * (1.0 - (1.0 - 2.0 * s).powi(steps.min(i32::MAX as u32) as i32))
+    0.5 * (1.0 - portable_powi(1.0 - 2.0 * s, steps))
+}
+
+/// `base^exponent` by binary exponentiation, the sequence of roundings of
+/// compiler-rt's `__powidf2` written out: `f64::powi` leaves the sequence
+/// to the target and the compiler, so it is not reproducible across hosts.
+fn portable_powi(mut base: f64, mut exponent: u32) -> f64 {
+    let mut result = 1.0;
+    loop {
+        if exponent & 1 == 1 {
+            result *= base;
+        }
+        exponent /= 2;
+        if exponent == 0 {
+            return result;
+        }
+        base *= base;
+    }
 }
 
 /// One row of the masked Dale blend.
@@ -1056,6 +1122,22 @@ mod tests {
         WeightProposal, apply_budgeted_synaptic_scaling_rows, commit_weight_proposals,
         enforce_dale_matrix_cols_with_mask, homeostatic_scale_rows_tracked,
     };
+
+    /// The written-out binary exponentiation: exact powers, the identities,
+    /// and the multiplication order compiler-rt uses.
+    #[test]
+    fn portable_powi_is_binary_exponentiation() {
+        assert_eq!(portable_powi(0.5, 10), 1.0 / 1024.0);
+        assert_eq!(portable_powi(0.3, 0), 1.0);
+        assert_eq!(portable_powi(0.3, 1), 0.3);
+        let x = 0.123_456_789_f64;
+        assert_eq!(portable_powi(x, 3).to_bits(), (x * (x * x)).to_bits());
+        assert_eq!(
+            portable_powi(x, 6).to_bits(),
+            ((x * x) * ((x * x) * (x * x))).to_bits()
+        );
+        assert_eq!(dale_strictness_over(0.25, 2), 0.5 * (1.0 - 0.25));
+    }
 
     /// Deterministic pseudo-random sparse signed matrix.
     fn matrix(rows: usize, cols: usize, density: f64, seed: u64) -> Array2<f64> {

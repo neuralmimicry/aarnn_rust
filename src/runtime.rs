@@ -1237,6 +1237,16 @@ impl WorkspaceHandle {
         self.cluster_run.load(Ordering::SeqCst)
     }
 
+    /// A workspace that is not stepped here (paused, or run by the cluster)
+    /// drops a given-back GPU manager now instead of at its next step, which
+    /// may be hours away: the GPU lease is given back only once every
+    /// holder has dropped it.
+    fn release_stale_device(&self) {
+        if let Ok(mut engine) = self.engine.try_lock() {
+            engine.release_stale_device();
+        }
+    }
+
     /// Log once per change why this copy is not stepped or saved.
     fn note_cluster_run(&self, what: &str) {
         if !self.cluster_run_logged.swap(true, Ordering::SeqCst) {
@@ -2837,7 +2847,14 @@ impl RuntimeManager {
         }
 
         for handle in handles {
-            if !handle.running.load(Ordering::SeqCst) || !cluster_networks_known {
+            // Every handle, every pass (paused, run by the cluster, waiting
+            // for the cluster view or a lease): a given-back GPU manager is
+            // dropped as soon as its engine is free (try-lock, never waits).
+            handle.release_stale_device();
+            if !handle.running.load(Ordering::SeqCst) {
+                continue;
+            }
+            if !cluster_networks_known {
                 continue;
             }
             if handle.runs_in_cluster() {

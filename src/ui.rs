@@ -5087,6 +5087,14 @@ impl App {
                 #[cfg(all(feature = "robot_io", unix))]
                 let mut body_shard_failed = sim_body_shards_failed;
                 loop {
+                    // Every pass (paused, playing, waiting for frames): drop
+                    // a given-back GPU manager as soon as the runner is free,
+                    // rather than at its next step (the lease waits for it).
+                    if sim_runner.try_read().is_ok_and(|r| r.device_stale())
+                        && let Ok(mut r) = sim_runner.try_write()
+                    {
+                        r.release_stale_device();
+                    }
                     #[cfg(all(feature = "robot_io", unix))]
                     let mut shard_group_stale = false;
                     // 1. Process all pending control messages
