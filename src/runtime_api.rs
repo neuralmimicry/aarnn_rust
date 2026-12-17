@@ -65,6 +65,14 @@ pub struct WorkspaceSummary {
     pub distributed_node_ids: Vec<String>,
     #[serde(default)]
     pub distributed_distribution: Vec<WorkspaceDistributionEntry>,
+    /// Scheduled steps skipped because the workspace lease could not be
+    /// taken (an I/O error on the runtime root), since the workspace loaded.
+    #[serde(default)]
+    pub lease_errors_total: u64,
+    /// The last lease error while the fault lasts; the scheduler retries
+    /// with backoff and clears it once the lease file answers again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lease_error: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]

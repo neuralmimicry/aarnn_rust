@@ -103,7 +103,8 @@ def simulate(output, steps, every, nodes, startup, pacing, timeout, network=None
         neural += ['--network-map', f'celegans_0={network}']
     if config:
         neural += ['--config-map', f'celegans_0={config}']
-    run(neural, output / 'neural.log', startup + timeout, dict(env, NM_CLUSTER_NODES=str(nodes)))
+    run(neural, output / 'neural.log', startup + timeout,
+        dict(env, NM_CLUSTER_NODES=str(nodes), NM_LOG_AER_FRAMES='1'))  # count every frame below
     text = (output / 'neural.log').read_text()
     runtime = Path(re.search(r'MuJoCo logs and evidence: (.+)', text)[1])
     worker = (runtime / 'webots_celegans_0.log').read_text()

@@ -70,6 +70,19 @@ mod probe_cache {
             .map(|base| base.join("aarnn"))
     }
 
+    /// The CUDA kernel source, part of the cache key. It exists only in
+    /// `cuda` builds; an `opencl`-only build hashes an empty string, and
+    /// `cfg!(feature = "cuda")` in the key keeps the two builds apart.
+    #[cfg(feature = "cuda")]
+    fn cuda_source() -> &'static str {
+        super::CUDA_PROGRAM_SOURCE
+    }
+
+    #[cfg(not(feature = "cuda"))]
+    fn cuda_source() -> &'static str {
+        ""
+    }
+
     /// `None` without an NVIDIA driver: nothing identifies the hardware.
     fn path(index: usize) -> Option<PathBuf> {
         let (driver, uuids) = nm_gpu::driver_identity(&nm_gpu::Host::from_env())?;
@@ -79,7 +92,7 @@ mod probe_cache {
             uuids,
             index,
             super::PROGRAM_SOURCE,
-            super::CUDA_PROGRAM_SOURCE,
+            cuda_source(),
             cfg!(feature = "cuda"),
             env!("CARGO_PKG_VERSION"),
         )
