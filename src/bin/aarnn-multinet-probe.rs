@@ -423,8 +423,9 @@ fn percentile(values: &[f64], q: f64) -> f64 {
 /// 0.01 of the table for df >= 4).
 fn t975(df: f64) -> f64 {
     let z: f64 = 1.959_964;
-    z + (z.powi(3) + z) / (4.0 * df)
-        + (5.0 * z.powi(5) + 16.0 * z.powi(3) + 3.0 * z) / (96.0 * df * df)
+    let z2 = z * z;
+    let (z3, z5) = (z * z2, z * (z2 * z2));
+    z + (z3 + z) / (4.0 * df) + (5.0 * z5 + 16.0 * z3 + 3.0 * z) / (96.0 * df * df)
 }
 
 /// Welch 95 % confidence interval of mean(b) - mean(a).
@@ -437,7 +438,7 @@ fn welch_ci(a: &[f64], b: &[f64]) -> Option<(f64, f64, f64)> {
     let (va, vb) = (sa * sa / a.len() as f64, sb * sb / b.len() as f64);
     let se = (va + vb).sqrt();
     let df = if va + vb > 0.0 {
-        (va + vb).powi(2) / (va * va / (a.len() - 1) as f64 + vb * vb / (b.len() - 1) as f64)
+        (va + vb) * (va + vb) / (va * va / (a.len() - 1) as f64 + vb * vb / (b.len() - 1) as f64)
     } else {
         1e9
     };

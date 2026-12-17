@@ -149,13 +149,13 @@ impl ActiveDendriteSpec {
 /// bias currents, and preset neuron parameters before streaming activity through it.
 pub fn precalculate_decays(dt_ms: f64, bio: &AarnnBioParams) -> AarnnDecays {
     AarnnDecays {
-        stp_rec_decay: (-(dt_ms / bio.stp_tau_rec_ms.max(1e-6))).exp(),
-        stp_facil_decay: (-(dt_ms / bio.stp_tau_facil_ms.max(1e-6))).exp(),
-        syn_decay_ampa: (-(dt_ms / bio.ampa_tau_ms.max(1e-6))).exp(),
-        syn_decay_nmda: (-(dt_ms / bio.nmda_tau_ms.max(1e-6))).exp(),
-        syn_decay_gaba: (-(dt_ms / bio.gaba_tau_ms.max(1e-6))).exp(),
-        thr_decay: (-(dt_ms / bio.adaptive_threshold_tau_ms.max(1e-6))).exp(),
-        homeo_decay: (-(dt_ms / bio.homeostasis_tau_ms.max(1e-6))).exp(),
+        stp_rec_decay: libm::exp(-(dt_ms / bio.stp_tau_rec_ms.max(1e-6))),
+        stp_facil_decay: libm::exp(-(dt_ms / bio.stp_tau_facil_ms.max(1e-6))),
+        syn_decay_ampa: libm::exp(-(dt_ms / bio.ampa_tau_ms.max(1e-6))),
+        syn_decay_nmda: libm::exp(-(dt_ms / bio.nmda_tau_ms.max(1e-6))),
+        syn_decay_gaba: libm::exp(-(dt_ms / bio.gaba_tau_ms.max(1e-6))),
+        thr_decay: libm::exp(-(dt_ms / bio.adaptive_threshold_tau_ms.max(1e-6))),
+        homeo_decay: libm::exp(-(dt_ms / bio.homeostasis_tau_ms.max(1e-6))),
         base_homeo_target: bio.homeostasis_target_rate_hz * dt_ms / 1000.0,
         izh_refractory_steps: (bio.izh_refractory_ms / dt_ms.max(1e-6)).round() as i32,
         neuromod_plasticity_gain: if bio.neuromodulation_enabled {
@@ -260,9 +260,13 @@ impl MgBlock {
     }
 
     /// Unblocked fraction `B(V)` at `v_mv`.
+    ///
+    /// `libm::exp`, not `f64::exp`: the device kernels port libm's exp step
+    /// for step, so CPU and GPU give bit-identical results (the platform's
+    /// exp may differ in the last bit, and between platforms).
     #[inline]
     pub fn unblocked_fraction(&self, v_mv: f64) -> f64 {
-        1.0 / (1.0 + self.mg_over_kd() * (-self.slope_per_mv * v_mv).exp())
+        1.0 / (1.0 + self.mg_over_kd() * libm::exp(-self.slope_per_mv * v_mv))
     }
 
     /// Current per unit conductance `B(V) (E - V)` (mV); positive is inward
@@ -302,7 +306,7 @@ impl MgBlock {
 
     /// Membrane potential at which half the channels are unblocked (mV).
     pub fn half_block_mv(&self) -> f64 {
-        (self.mg_mm / NMDA_MG_KD_MM).ln() / self.slope_per_mv
+        libm::log(self.mg_mm / NMDA_MG_KD_MM) / self.slope_per_mv
     }
 }
 
@@ -313,12 +317,12 @@ impl Default for MgBlock {
 }
 
 /// The legacy NMDA input gate: `1 / (1 + exp(-s (V + 40)))`, or 1 when
-/// `s <= 0`.
+/// `s <= 0`. `libm::exp`, bit-identical with the device kernels.
 #[inline]
 pub fn legacy_nmda_input_gate(sensitivity: f64, v_mv: f64) -> f64 {
     if sensitivity > 0.0 {
         let x = (sensitivity * (v_mv + 40.0)).clamp(-60.0, 60.0);
-        1.0 / (1.0 + (-x).exp())
+        1.0 / (1.0 + libm::exp(-x))
     } else {
         1.0
     }
@@ -765,7 +769,7 @@ pub fn volume_transmission_factors_from_positions(
                         let dz = p.z - src.z;
                         let d2 = dx * dx + dy * dy + dz * dz;
                         if d2 <= r2 {
-                            field += (-(d2 / two_sigma2)).exp();
+                            field += libm::exp(-(d2 / two_sigma2));
                         }
                     }
                     *f = (1.0 + strength * tone_scale * field).clamp(0.5, 2.5);
@@ -780,7 +784,7 @@ pub fn volume_transmission_factors_from_positions(
                     let dz = p.z - src.z;
                     let d2 = dx * dx + dy * dy + dz * dz;
                     if d2 <= r2 {
-                        field += (-(d2 / two_sigma2)).exp();
+                        field += libm::exp(-(d2 / two_sigma2));
                     }
                 }
                 *f = (1.0 + strength * tone_scale * field).clamp(0.5, 2.5);
@@ -796,7 +800,7 @@ pub fn volume_transmission_factors_from_positions(
             let dz = p.z - src.z;
             let d2 = dx * dx + dy * dy + dz * dz;
             if d2 <= r2 {
-                field += (-(d2 / two_sigma2)).exp();
+                field += libm::exp(-(d2 / two_sigma2));
             }
         }
         *f = (1.0 + strength * tone_scale * field).clamp(0.5, 2.5);
@@ -824,8 +828,8 @@ pub fn apply_active_dendritic_compartment(
     }
     let tau_ca = spec.calcium_tau_ms.max(1.0);
     let tau_plateau = spec.plateau_tau_ms.max(1.0);
-    let ca_decay = (-dt_ms.max(0.001) / tau_ca).exp();
-    let plateau_decay = (-dt_ms.max(0.001) / tau_plateau).exp();
+    let ca_decay = libm::exp(-dt_ms.max(0.001) / tau_ca);
+    let plateau_decay = libm::exp(-dt_ms.max(0.001) / tau_plateau);
     let ca_influx = spec.calcium_influx_gain.max(0.0);
     let plateau_threshold = spec.plateau_threshold.max(0.0);
     let plateau_gain = spec.plateau_gain.max(0.0);
@@ -886,7 +890,7 @@ mod tests {
     fn mg_block_matches_jahr_stevens() {
         let b = MgBlock::JAHR_STEVENS;
         // B(V) = 1 / (1 + [Mg] / 3.57 exp(-0.062 V)), [Mg] = 1 mM.
-        let expect = |v: f64| 1.0 / (1.0 + (1.0 / 3.57) * (-0.062 * v).exp());
+        let expect = |v: f64| 1.0 / (1.0 + (1.0 / 3.57) * libm::exp(-0.062 * v));
         assert!((b.unblocked_fraction(-70.0) - 0.044_470_7).abs() < 1e-6);
         assert!((b.unblocked_fraction(-70.0) - expect(-70.0)).abs() < 1e-15);
         assert!((b.unblocked_fraction(-20.5) - 0.5).abs() < 1e-3);
@@ -1021,7 +1025,7 @@ mod tests {
             let nmda_gate = if s > 0.0 {
                 let vm = vm.unwrap_or(0.0);
                 let x = (s * (vm + 40.0)).clamp(-60.0, 60.0);
-                1.0 / (1.0 + (-x).exp())
+                1.0 / (1.0 + libm::exp(-x))
             } else {
                 1.0
             };

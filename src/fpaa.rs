@@ -600,8 +600,8 @@ fn loaded_fingerprint_for_kernel<'a>(
 fn sample_test_adaptive_threshold_homeostasis() -> Result<(), String> {
     let spikes = [0.0, 1.0, 0.0, 0.0, 1.0, 0.0];
     let dt_ms = 1.0f64;
-    let thr_decay = (-(dt_ms / 200.0f64)).exp();
-    let homeo_decay = (-(dt_ms / 2000.0f64)).exp();
+    let thr_decay = libm::exp(-(dt_ms / 200.0f64));
+    let homeo_decay = libm::exp(-(dt_ms / 2000.0f64));
     let base_target = 3.0 * dt_ms / 1000.0;
     let mut thr_state = 0.0f64;
     let mut rate_state = 0.0f64;

@@ -225,6 +225,11 @@ pub struct RunnerEngine {
 }
 
 impl RunnerEngine {
+    /// See [`Runner::release_stale_device`].
+    pub fn release_stale_device(&mut self) {
+        self.runner.release_stale_device();
+    }
+
     pub fn new(spec: EngineSpec) -> anyhow::Result<Self> {
         let mut runner = Runner::new(
             spec.lif.clone(),

@@ -40,13 +40,13 @@ use crate::aarnn::dynamics::{
 use crate::aarnn::maintenance::{
     PRESENCE_EPSILON, PlasticityTerms, PresenceCounts, PresenceTrack, RowDale, RowParallelism,
     RowScaling, apply_matrix_plasticity, dale_strictness_over, enforce_dale_cols_with_mask_par,
-    homeostatic_scale_rows_tracked_par, slow_maintenance_rows,
+    homeostasis_decay_reference, homeostasis_spikes_reference, homeostatic_scale_rows_tracked_par,
+    slow_maintenance_rows,
 };
 use crate::aarnn::plasticity::{
     PlasticityRule, RateHomeostat, ShortTermPlasticityParams, WeightProposal, apply_weight_delta,
-    commit_weight_proposals, is_inhibitory_presyn as inferred_inhibitory_presyn,
-    should_release as should_release_ref, stp_update_slice as stp_update_slice_ref,
-    triplet_eta_scale, weight_delta,
+    is_inhibitory_presyn as inferred_inhibitory_presyn, should_release as should_release_ref,
+    stp_update_slice as stp_update_slice_ref, triplet_eta_scale, weight_delta,
 };
 #[cfg(all(feature = "morpho", feature = "growth3d"))]
 use crate::aarnn::transmission::{
@@ -89,7 +89,7 @@ use crate::topology::{EarlyCell3D, EarlyCellPhase, Node3D, Topology3D};
 #[cfg(feature = "parallel")]
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::io::{Read, Seek, SeekFrom};
 #[cfg(feature = "opencl")]
 use std::ptr;
@@ -99,13 +99,50 @@ use std::sync::OnceLock;
 #[cfg(all(feature = "morpho", feature = "growth3d"))]
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 
+/// What a device plasticity launch stages from the host (see
+/// [`Runner::device_plasticity_inputs`]).
+#[derive(Debug, PartialEq)]
+struct PlasticityHostInputs {
+    pre_spikes: Vec<i8>,
+    post_spikes: Vec<i8>,
+    pre_trace: Vec<f64>,
+    post_trace: Vec<f64>,
+}
+
 #[inline]
+
 fn runner_plasticity_rule(learning: Learning) -> PlasticityRule {
     match learning {
         Learning::Stdp | Learning::Aarnn => PlasticityRule::Stdp,
         Learning::Hebb => PlasticityRule::Hebb,
         Learning::Oja => PlasticityRule::Oja,
     }
+}
+
+/// [`Runner::cl_generation`] before the runner first takes the global
+/// manager (at its first step).
+#[cfg(feature = "opencl")]
+const CL_NOT_TAKEN: u64 = u64::MAX;
+
+/// A learning matrix of the runner.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PlasticMatrix {
+    In,
+    Fwd(usize),
+    Bwd(usize),
+    Rec(usize),
+    Out,
+}
+
+/// What one step's reference plasticity shares across matrices.
+struct PlasticityStep {
+    rule: PlasticityRule,
+    eta: f64,
+    w_min: f64,
+    w_max: f64,
+    act_h: Vec<Vec<f64>>,
+    act_o: Vec<f64>,
+    num_hidden_layers: usize,
 }
 
 // -------------------- Save / Load helper types --------------------
@@ -1997,6 +2034,23 @@ struct GrowthAction {
     target_layer: usize,
 }
 
+// Tests drive the device plasticity branch without a device, so every
+// launch fails and each matrix takes its fallback (which must be the
+// reference).
+#[cfg(all(test, feature = "opencl"))]
+thread_local! {
+    static FORCE_DEVICE_PLASTICITY_BRANCH: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+}
+
+// Test-only: count device stages (the per-stage tally and the fallback
+// counter) on a runner without a device, so CPU tests can check which runs
+// are counted. Thread-local: tests run in parallel.
+#[cfg(all(test, feature = "opencl"))]
+thread_local! {
+    static FAKE_DEVICE_TALLY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 // Test-only count of pre-step hidden spike-history snapshots taken for the
 // GPU released-event replay (`Runner::gpu_release_history_snapshot`).
 // Thread-local so tests running in parallel do not see each other's steps.
@@ -2004,6 +2058,13 @@ struct GrowthAction {
 thread_local! {
     static GPU_RELEASE_HISTORY_SNAPSHOTS: std::cell::Cell<u64> =
         const { std::cell::Cell::new(0) };
+    // Test-only stand-in for a device that certifies `release_decision`: the
+    // mask is built on the CPU with the kernel's reference
+    // (`should_release_ref`, which the gate holds the kernel to bit for bit),
+    // and the base each mask was built with is recorded.
+    static FAKE_RELEASE_DEVICE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static FAKE_RELEASE_BASES: std::cell::RefCell<Vec<f32>> =
+        const { std::cell::RefCell::new(Vec::new()) };
 }
 
 /// Smallest distance from the midline (|x|) of a cell in the dorsoventral
@@ -2575,8 +2636,36 @@ pub struct Runner {
     /// (synaptic scaling, Dale, connection presence); see [`SlowMaintenance`].
     slow_maintenance: SlowMaintenance,
 
+    /// The device manager for the kernels of
+    /// [`crate::cl_compute::CORE_PIPELINE`]: `Some` only when the device
+    /// certified all of them. Set both managers with [`Runner::set_cl`].
     #[cfg(feature = "opencl")]
     pub cl: Option<Arc<OpenCLManager>>,
+    /// The device manager for the kernels that copy their data per call
+    /// (release decisions, homeostasis, growth candidates); each call site
+    /// asks [`OpenCLManager::certifies`] for its own kernel.
+    #[cfg(feature = "opencl")]
+    pub cl_any: Option<Arc<OpenCLManager>>,
+    /// [`crate::cl_compute::global_cl_generation`] when the managers were
+    /// last taken from the global one.
+    #[cfg(feature = "opencl")]
+    cl_generation: u64,
+    /// The managers follow the global one (until [`Runner::set_cl`]).
+    #[cfg(feature = "opencl")]
+    cl_follows_global: bool,
+    /// This runner's device buffers, counted in the GPU lease while it
+    /// follows the global manager.
+    #[cfg(feature = "opencl")]
+    device_need: crate::gpu_lease::DeviceNeed,
+    /// Device stages of this runner that fell back to the CPU (a launch or
+    /// transfer failed while a device served the core pipeline).
+    #[cfg(feature = "opencl")]
+    gpu_fallbacks: std::sync::atomic::AtomicU64,
+    /// Per stage: (stage, ran on the device) -> count, while a device served
+    /// the core pipeline. "No fallbacks" alone does not show that a stage
+    /// ran on the device; this does.
+    #[cfg(feature = "opencl")]
+    gpu_stage_tally: std::sync::Mutex<std::collections::BTreeMap<(&'static str, bool), u64>>,
     #[cfg(feature = "opencl")]
     pub cl_buffers_h: Vec<Option<CLBuffers>>,
     #[cfg(feature = "opencl")]
@@ -3122,9 +3211,266 @@ fn lerp_usize(cold: usize, hot: usize, ratio: f32) -> usize {
     ((c + (h - c) * r).round() as usize).max(1)
 }
 
+#[cfg(feature = "opencl")]
+impl Drop for Runner {
+    /// The device buffers go first, then the managers, whose last
+    /// reference gives the GPU lease back: the lease never returns before
+    /// the device memory is free. The context is torn down off this thread.
+    fn drop(&mut self) {
+        self.clear_cl_buffers();
+        drop(self.cl.take());
+        crate::cl_compute::retire(self.cl_any.take());
+    }
+}
+
 impl Runner {
+    /// Use `manager` (or the CPU for `None`): the core pipeline only when
+    /// the device certified all of it, the per-call kernels one by one.
+    /// Device buffers of the previous manager are dropped.
+    #[cfg(feature = "opencl")]
+    pub fn set_cl(&mut self, manager: Option<Arc<OpenCLManager>>) {
+        self.cl_follows_global = false;
+        self.device_need.set(0);
+        self.use_cl(manager);
+    }
+
+    #[cfg(feature = "opencl")]
+    fn use_cl(&mut self, manager: Option<Arc<OpenCLManager>>) {
+        // The buffers first: they hold the old context too.
+        self.clear_cl_buffers();
+        let old_core = std::mem::replace(
+            &mut self.cl,
+            crate::cl_compute::core_pipeline(manager.clone()),
+        );
+        let old_any = std::mem::replace(&mut self.cl_any, manager);
+        drop(old_core);
+        // Tearing a context down takes a while; not on the step thread.
+        crate::cl_compute::retire(old_any);
+        self.cl_stp_ok = self.device_stp_allowed();
+    }
+
+    /// Device STP needs the `NM_OPENCL_STP` opt-in when STP is enabled and a
+    /// device serves the core pipeline.
+    #[cfg(feature = "opencl")]
+    fn device_stp_allowed(&self) -> bool {
+        if !(self.net.aarnn_bio.stp_enabled && self.cl.is_some()) {
+            return true;
+        }
+        std::env::var("NM_OPENCL_STP")
+            .ok()
+            .is_some_and(|v| matches!(v.as_str(), "1" | "true" | "yes" | "on"))
+    }
+
+    /// At a step boundary (host state authoritative), take the current
+    /// global manager if it was replaced or given back since the last step:
+    /// the device buffers are dropped and rebuilt from host state, or the
+    /// step runs on the CPU.
+    #[cfg(feature = "opencl")]
+    fn follow_global_cl(&mut self) {
+        if !self.cl_follows_global {
+            return;
+        }
+        if let Some(reason) = self.device_blocker() {
+            self.device_need.set(0);
+            if self.cl_any.is_some() {
+                nm_log!(
+                    "[compute.backend] transition=CPU_reference reason={reason} action=release_device"
+                );
+                self.use_cl(None);
+            }
+            self.cl_generation = CL_NOT_TAKEN;
+            return;
+        }
+        self.device_need.set(self.device_buffer_estimate_bytes());
+        // Never waits for the accelerator to start (the probe, gate and
+        // lease run on a background thread): the step runs on the CPU until
+        // it has.
+        let Some(generation) = crate::cl_compute::global_cl_generation_starting_in_background()
+        else {
+            return;
+        };
+        if generation == self.cl_generation {
+            return;
+        }
+        self.cl_generation = generation;
+        self.use_cl(crate::cl_compute::started_global_cl_manager());
+    }
+
+    /// Tests and benchmarks that need the device at once: start the
+    /// accelerator, waiting for it, then follow it.
+    #[cfg(all(test, feature = "opencl"))]
+    pub(crate) fn follow_global_cl_now(&mut self) {
+        let _ = crate::cl_compute::global_cl_generation();
+        self.follow_global_cl();
+    }
+
+    /// `true` when this runner holds a manager that was replaced or given
+    /// back since it took it (the GPU lease is given back only once every
+    /// holder has dropped it).
+    #[cfg(feature = "opencl")]
+    pub fn device_stale(&self) -> bool {
+        self.cl_follows_global
+            && self.cl_any.is_some()
+            && crate::cl_compute::started_global_cl_generation() != Some(self.cl_generation)
+    }
+
+    /// Why this runner must not use a device: partition-stored rows (each
+    /// matrix holds only this shard's rows, the kernels index whole
+    /// populations), or matrices whose shapes do not match the populations
+    /// they connect.
+    #[cfg(feature = "opencl")]
+    fn device_blocker(&self) -> Option<&'static str> {
+        if self.shard_rows.is_some() {
+            Some("partition_stored_rows")
+        } else if !self.device_shapes_ok() {
+            Some("matrix_shapes")
+        } else {
+            None
+        }
+    }
+
+    /// The weight matrices are as large as the populations the device
+    /// kernels take their sizes from.
+    #[cfg_attr(not(feature = "opencl"), allow(dead_code))]
+    fn device_shapes_ok(&self) -> bool {
+        let layers = self.net.num_hidden_layers.min(self.v_h.len());
+        let size = |l: usize| self.layer_size(l);
+        if layers == 0 {
+            return true;
+        }
+        // `w_in` rows follow the sensory input layer (layer 1 for the Human
+        // profile), which growth makes larger or smaller than layer 0.
+        let in_l = self.get_io_layers().0;
+        if self.w_in.dim() != (size(in_l), self.net.num_sensory_neurons) {
+            return false;
+        }
+        for l in 0..layers.saturating_sub(1) {
+            if self
+                .w_hh_fwd
+                .get(l)
+                .is_some_and(|w| w.dim() != (size(l + 1), size(l)))
+                || self
+                    .w_hh_bwd
+                    .get(l)
+                    .is_some_and(|w| w.dim() != (size(l), size(l + 1)))
+            {
+                return false;
+            }
+        }
+        for l in 0..layers {
+            if self
+                .w_hh_rec
+                .get(l)
+                .is_some_and(|w| w.dim() != (size(l), size(l)))
+            {
+                return false;
+            }
+        }
+        let out_l = self.get_io_layers().1;
+        self.w_out.dim() == (self.net.num_output_neurons, size(out_l))
+    }
+
+    /// For idle loops (a paused or stopped network): drop a given-back
+    /// manager and its device buffers now instead of at the next step,
+    /// which may be hours away. Host state is authoritative between steps.
+    /// Nothing is acquired here: the runner takes the current manager at
+    /// its next step.
+    #[cfg(feature = "opencl")]
+    pub fn release_stale_device(&mut self) {
+        if self.device_stale() {
+            self.use_cl(None);
+            self.cl_generation = CL_NOT_TAKEN;
+        }
+    }
+
+    #[cfg(not(feature = "opencl"))]
+    pub fn device_stale(&self) -> bool {
+        false
+    }
+
+    #[cfg(not(feature = "opencl"))]
+    pub fn release_stale_device(&mut self) {}
+
+    /// An upper estimate of the device memory this runner's buffers take:
+    /// per weight cell the f64 dense weight plus the sparse value, index
+    /// and delay; per neuron the state, synaptic filter and STP buffers;
+    /// the delay histories (`hist_len` spike frames for the sensory and
+    /// every hidden layer); and the per-call scratch buffers (a plasticity
+    /// update's two spike vectors and two traces, release factors), sized
+    /// for the largest layer and counted twice so two calls can overlap
+    /// while the driver frees the first.
+    #[cfg_attr(not(feature = "opencl"), allow(dead_code))]
+    fn device_buffer_estimate_bytes(&self) -> u64 {
+        const PER_WEIGHT_CELL: u64 = 24;
+        const PER_NEURON: u64 = 256;
+        const SCRATCH_PER_NEURON: u64 = 2 * (2 + 2 * 8 + 8);
+        let cells = self.w_in.len()
+            + self.w_out.len()
+            + self.w_hh_fwd.iter().map(|w| w.len()).sum::<usize>()
+            + self.w_hh_bwd.iter().map(|w| w.len()).sum::<usize>()
+            + self.w_hh_rec.iter().map(|w| w.len()).sum::<usize>();
+        let hidden = self.v_h.iter().map(|v| v.len()).sum::<usize>() as u64;
+        let sensory = self.w_in.ncols() as u64;
+        let neurons = sensory + hidden + self.v_o.len() as u64;
+        let history = (sensory + hidden).saturating_mul(self.hist_len.max(1) as u64);
+        let largest_layer = self
+            .v_h
+            .iter()
+            .map(|v| v.len())
+            .chain([self.w_in.ncols(), self.v_o.len()])
+            .max()
+            .unwrap_or(0) as u64;
+        (cells as u64)
+            .saturating_mul(PER_WEIGHT_CELL)
+            .saturating_add(neurons.saturating_mul(PER_NEURON))
+            .saturating_add(history)
+            .saturating_add(largest_layer.saturating_mul(SCRATCH_PER_NEURON))
+    }
+
+    /// Whether stage runs are counted: a device serves the core pipeline
+    /// (tests can count without one, `FAKE_DEVICE_TALLY`).
+    #[cfg(feature = "opencl")]
+    fn counts_device_stages(&self) -> bool {
+        #[cfg(test)]
+        if FAKE_DEVICE_TALLY.with(std::cell::Cell::get) {
+            return true;
+        }
+        self.cl.is_some()
+    }
+
+    /// Count one run of `stage` (on the device or on the CPU) while a
+    /// device serves the core pipeline.
+    #[cfg(feature = "opencl")]
+    fn tally_gpu_stage(&self, stage: &'static str, on_device: bool) {
+        if self.counts_device_stages()
+            && let Ok(mut tally) = self.gpu_stage_tally.lock()
+        {
+            *tally.entry((stage, on_device)).or_insert(0) += 1;
+        }
+    }
+
+    /// `stage` ran on the device.
+    #[cfg(feature = "opencl")]
+    fn note_device_stage(&self, stage: &'static str) {
+        self.tally_gpu_stage(stage, true);
+    }
+
+    /// The per-stage tally: (stage, ran on the device) -> count.
+    #[cfg(all(test, feature = "opencl"))]
+    fn gpu_stage_counts(&self) -> std::collections::BTreeMap<(&'static str, bool), u64> {
+        self.gpu_stage_tally
+            .lock()
+            .map(|tally| tally.clone())
+            .unwrap_or_default()
+    }
+
     #[cfg(feature = "opencl")]
     fn log_gpu_cpu_fallback(&self, stage: &'static str) {
+        if self.counts_device_stages() {
+            self.gpu_fallbacks
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        self.tally_gpu_stage(stage, false);
         if !crate::obs::is_silent()
             && self.cl.as_ref().is_some_and(|manager| {
                 manager.execution_target() == crate::cl_compute::OpenCLExecutionTarget::Gpu
@@ -3179,14 +3525,7 @@ impl Runner {
 
     #[cfg(feature = "opencl")]
     fn mark_all_weights_dirty(&mut self) {
-        self.cl_w_in_dirty = true;
-        self.cl_w_out_dirty = true;
-        for d in &mut self.cl_w_hh_fwd_dirty {
-            *d = true;
-        }
-        for d in &mut self.cl_w_hh_bwd_dirty {
-            *d = true;
-        }
+        self.mark_cl_weight_matrices_dirty();
     }
     pub fn is_layer_assigned(&self, l: usize) -> bool {
         match &self.layer_range {
@@ -3757,8 +4096,10 @@ impl Runner {
     /// (`layer` = hidden layer, `None` = output layer): each cell's synaptic
     /// drive is scaled by its receptor-mediated efficacy at the current
     /// DA / 5-HT / NA levels (the network default receptors at depth 1, the
-    /// cell type's from depth 2) and, on the CPU filter path, by the dynamic
-    /// ACh level (as the OpenCL filter already did). Exactly 1 at baseline.
+    /// cell type's from depth 2) and, with the synaptic filter on
+    /// (`include_ach`), by the dynamic ACh level, whether the CPU or the
+    /// device filtered (the device filter takes only the static
+    /// acetylcholine gain). Exactly 1 at baseline.
     /// Returns the summed |drive| delivered (telemetry: synapse drive).
     fn neuromod_transmission(
         &self,
@@ -3992,6 +4333,124 @@ impl Runner {
         &self.net.aarnn_bio
     }
 
+    /// One spike flag per cell for the first `n` cells, set where `fired`
+    /// lists the cell.
+    #[cfg(feature = "opencl")]
+    fn spike_flags(fired: &[usize], n: usize) -> Vec<i8> {
+        let mut flags = vec![0i8; n];
+        for &i in fired {
+            if let Some(flag) = flags.get_mut(i) {
+                *flag = 1;
+            }
+        }
+        flags
+    }
+
+    /// Whether the dense device accumulation of the hidden layers serves
+    /// this network: LIF and Izhikevich networks whose sensory input goes
+    /// into layer 0 (the device feeds `w_in` into layer 0; with another
+    /// input layer the CPU gives layer 0 no sensory input).
+    ///
+    /// Never AARNN: its CPU accumulation adds what the dense device route
+    /// has no term for (the recurrent current of every layer, layer 0's
+    /// theta, perceptual-error and random-energy drives) and filters the
+    /// forward, backward and recurrent currents together, so that route
+    /// stays on the reference until it reproduces all of them.
+    #[cfg_attr(not(feature = "opencl"), allow(dead_code))]
+    fn device_dense_accumulation(&self, in_l: usize) -> bool {
+        !matches!(self.neuron_model, NeuronModel::Aarnn) && in_l == 0
+    }
+
+    /// The sparse (morphology) device accumulation routes are not certified
+    /// bit-exact, so every one of them takes the reference (counted as a
+    /// fallback of its accumulation stage). Against the CPU they:
+    /// - scale every synapse by the presynaptic cell's current STP release,
+    ///   where the CPU takes the release of the frame the synapse's delay
+    ///   reads (`stp_release_s_at` / `stp_release_h_at`);
+    /// - filter only layer 0's synaptic current and add the theta,
+    ///   perceptual-error and random-energy drives after the filter (the CPU
+    ///   filters them together);
+    /// - give layer-0 cells without a sensory route no input (the CPU gives
+    ///   them the dense `w_in` input) and include weights of 1e-12 or less,
+    ///   which the CPU skips on its layer-0 sensory and output routes;
+    /// - sum layer 0's sensory and recurrent currents in another order.
+    ///
+    /// The device release mask and its event replay
+    /// (`record_gpu_sparse_released_events`) are off with them. Against the
+    /// CPU's own release records the replay:
+    /// - skips weights of 1e-12 or less on the hidden routes, where the CPU
+    ///   records them (it skips them only on the layer-0 sensory and output
+    ///   routes);
+    /// - takes a sensory (`In`) event's post layer from the synapse, where
+    ///   the CPU records post layer 1.
+    ///
+    /// Re-enable a route only when all of the above match the CPU and a
+    /// bitwise test over real delayed synapses with STP, drives and the
+    /// filter on passes (the CPU's serial and parallel hidden branches must
+    /// first agree on the morphology routes; a separate fix on main).
+    const SPARSE_DEVICE_ACCUMULATION_CERTIFIED: bool = false;
+
+    /// Whether the sparse (morphology) device accumulation serves hidden
+    /// layer `layer` of this AARNN network (one biology profile): never
+    /// while [`Self::SPARSE_DEVICE_ACCUMULATION_CERTIFIED`] is off.
+    #[cfg_attr(not(feature = "opencl"), allow(dead_code))]
+    fn device_sparse_accumulation(
+        &self,
+        transition_supported: bool,
+        in_l: usize,
+        layer: usize,
+    ) -> bool {
+        Self::SPARSE_DEVICE_ACCUMULATION_CERTIFIED
+            && matches!(self.neuron_model, NeuronModel::Aarnn)
+            && transition_supported
+            && self.net.use_morphology
+            && self.sparse_sensory_term_matches(in_l, layer)
+    }
+
+    /// Whether a sparse device route would add the sensory term the CPU
+    /// adds to `layer`. The routes carry no sensory term except layer 0's,
+    /// which feeds the `recv_in` rows into layer 0: so layer 0 only when
+    /// the input layer is layer 0, and another layer only when it is not
+    /// the input layer or no sensory synapse reaches it (the CPU then adds
+    /// nothing either).
+    #[cfg_attr(not(feature = "opencl"), allow(dead_code))]
+    fn sparse_sensory_term_matches(&self, in_l: usize, layer: usize) -> bool {
+        #[cfg(all(feature = "morpho", feature = "growth3d"))]
+        let no_sensory_synapse = self.recv_in.iter().all(Vec::is_empty);
+        #[cfg(not(all(feature = "morpho", feature = "growth3d")))]
+        let no_sensory_synapse = true;
+        if layer == 0 {
+            in_l == 0
+        } else {
+            layer != in_l || no_sensory_synapse
+        }
+    }
+
+    /// Whether device STP covered every population this runner steps: the
+    /// sensory population unless it has no cells (an AARNN growth network
+    /// starts without I/O cells), and every hidden layer `(updated, cells,
+    /// assigned here)` that has cells and is assigned here.
+    #[cfg(feature = "opencl")]
+    fn stp_device_covered_every_population(
+        sensory_updated: bool,
+        sensory_cells: usize,
+        layers: &[(bool, usize, bool)],
+    ) -> bool {
+        (sensory_updated || sensory_cells == 0)
+            && layers
+                .iter()
+                .all(|&(updated, cells, assigned)| updated || cells == 0 || !assigned)
+    }
+
+    /// Whether the sparse device accumulation serves the output layer
+    /// (see [`Self::SPARSE_DEVICE_ACCUMULATION_CERTIFIED`]).
+    #[cfg_attr(not(feature = "opencl"), allow(dead_code))]
+    fn device_sparse_output_accumulation(&self, transition_supported: bool) -> bool {
+        Self::SPARSE_DEVICE_ACCUMULATION_CERTIFIED
+            && transition_supported
+            && self.net.use_morphology
+    }
+
     /// The certified AARNN device transition currently accepts one biology
     /// profile per population.  Morphology and growth may assign cell-type
     /// specific profiles, so silently passing the shared profile in that case
@@ -4033,7 +4492,7 @@ impl Runner {
                 if let Some(dend) = self.morph.dendrites.get(layer).and_then(|v| v.get(neuron)) {
                     let stim = dend.stimuli.max(0.0) as f64;
                     let branches = dend.tree.branches.len() as f64;
-                    let mut branch_factor = (1.0 + branches).ln().clamp(1.0, 2.5);
+                    let mut branch_factor = libm::log(1.0 + branches).clamp(1.0, 2.5);
                     let mut apical_trunks = 0usize;
                     let mut basal_trunks = 0usize;
                     let mut trunk_len_sum = 0.0f64;
@@ -4102,6 +4561,14 @@ impl Runner {
         }
     }
 
+    /// The bouton release probability in force: the configured default
+    /// times the presynaptic neuromodulation factor (depth >= 2; exactly 1
+    /// otherwise). The device mask is built from this same `f32`.
+    #[inline]
+    fn release_base(&self) -> f32 {
+        self.net.p_release_default * self.neuromod_release_factor as f32
+    }
+
     #[inline]
     fn should_release(&self, syn_idx: usize) -> bool {
         #[cfg(feature = "opencl")]
@@ -4110,9 +4577,8 @@ impl Runner {
                 return *decision != 0;
             }
         }
-        // Presynaptic neuromodulation of the bouton (depth >= 2; exactly 1 otherwise).
         should_release_ref(
-            self.net.p_release_default * self.neuromod_release_factor as f32,
+            self.release_base(),
             self.net.aarnn_release_prob_heterogeneity,
             syn_idx,
             self.t as u64,
@@ -4167,9 +4633,46 @@ impl Runner {
         (acc, events)
     }
 
+    /// The device that builds this step's release mask: one that certified
+    /// `release_decision`, for the AARNN model with morphology support.
+    #[cfg(feature = "opencl")]
+    fn release_mask_device(&self) -> Option<Arc<crate::cl_compute::OpenCLManager>> {
+        // The mask serves only the sparse device routes and their event
+        // replay: none while they are not certified.
+        if !Self::SPARSE_DEVICE_ACCUMULATION_CERTIFIED
+            || !cfg!(all(feature = "morpho", feature = "growth3d"))
+            || !matches!(self.neuron_model, NeuronModel::Aarnn)
+        {
+            return None;
+        }
+        self.cl_any
+            .clone()
+            .filter(|cl| cl.certifies(&[crate::cl_compute::GpuKernel::ReleaseDecision]))
+    }
+
+    /// Whether this step will build a release mask (decided before the mask
+    /// exists, for the pre-step history snapshot the replay needs).
+    #[cfg(feature = "opencl")]
+    fn release_mask_planned(&self) -> bool {
+        #[cfg(all(test, feature = "morpho", feature = "growth3d"))]
+        if FAKE_RELEASE_DEVICE.with(std::cell::Cell::get)
+            && matches!(self.neuron_model, NeuronModel::Aarnn)
+        {
+            return true;
+        }
+        self.release_mask_device().is_some()
+    }
+
     /// Precompute the release mask for the current logical step.  GPU output
     /// is only consumed as an admission mask; event records are still sorted
     /// by the canonical CPU key before any topology or neural commit.
+    ///
+    /// Called after the step's neuromodulator update, with the base
+    /// [`Self::release_base`] in force for every consumer this step (the
+    /// device accumulation kernels, [`Self::should_release`] and the event
+    /// replay): built earlier, or from `p_release_default` alone, the mask
+    /// would ignore presynaptic neuromodulation (DA/5-HT at the bouton) and
+    /// differ from the CPU reference whenever the factor is not 1.
     #[cfg(feature = "opencl")]
     fn prepare_gpu_release_decisions(&mut self) {
         self.cl_release_decisions = None;
@@ -4183,14 +4686,42 @@ impl Runner {
                 .chain(self.syn_bwd_map.iter().flat_map(SynapseIndexMap::indices))
                 .chain(self.syn_rec_map.iter().flat_map(SynapseIndexMap::indices))
                 .max();
-            if let (Some(max_synapse), Some(cl)) = (max_synapse, self.cl.clone()) {
+            let base = self.release_base();
+            let heterogeneity = self.net.aarnn_release_prob_heterogeneity;
+            #[cfg(test)]
+            if FAKE_RELEASE_DEVICE.with(std::cell::Cell::get) {
+                FAKE_RELEASE_BASES.with(|bases| bases.borrow_mut().push(base));
+                if let Some(max_synapse) = max_synapse {
+                    let t = self.t as u64;
+                    self.cl_release_decisions = Some(
+                        (0..=max_synapse)
+                            .map(|syn| i8::from(should_release_ref(base, heterogeneity, syn, t)))
+                            .collect(),
+                    );
+                }
+                return;
+            }
+            if !Self::SPARSE_DEVICE_ACCUMULATION_CERTIFIED {
+                // The reference decides (and records the release events):
+                // the device replay of events added records the reference
+                // did not (hardware, growth case at step 103: 756 against
+                // 0). Counted where the mask would serve (morphology).
+                if max_synapse.is_some() && self.net.use_morphology {
+                    self.log_gpu_cpu_fallback("release_decisions");
+                }
+                return;
+            }
+            if let (Some(max_synapse), Some(cl)) = (max_synapse, self.release_mask_device()) {
                 if let Ok(decisions) = cl.release_decisions(
-                    self.net.p_release_default,
-                    self.net.aarnn_release_prob_heterogeneity,
+                    base,
+                    heterogeneity,
                     self.t as u64,
                     max_synapse.saturating_add(1),
                 ) {
                     self.cl_release_decisions = Some(decisions);
+                    self.note_device_stage("release_decisions");
+                } else {
+                    self.log_gpu_cpu_fallback("release_decisions");
                 }
             }
         }
@@ -4228,7 +4759,9 @@ impl Runner {
     /// `NM_DISABLE_OPENCL=1`) skip the full layer x max-delay clone.
     #[cfg(all(feature = "opencl", feature = "morpho", feature = "growth3d"))]
     fn gpu_release_history_snapshot(&self) -> Option<Vec<VecDeque<Array1<i8>>>> {
-        self.cl_release_decisions.as_ref()?;
+        if !self.release_mask_planned() {
+            return None;
+        }
         #[cfg(test)]
         GPU_RELEASE_HISTORY_SNAPSHOTS.with(|count| count.set(count.get() + 1));
         Some(self.spk_hist_h.clone())
@@ -4245,7 +4778,10 @@ impl Runner {
         &mut self,
         pre_step_spk_hist_h: &[std::collections::VecDeque<Array1<i8>>],
     ) {
-        if self.cl_release_decisions.is_none() {
+        // The CPU path records release events only with morphology on;
+        // without it the device must not add any (found by the bitwise
+        // runner test: 9 device events, 0 CPU events).
+        if self.cl_release_decisions.is_none() || !self.net.use_morphology {
             return;
         }
 
@@ -5200,6 +5736,10 @@ impl Runner {
     pub(crate) fn note_structure_changed(&mut self, reason: &'static str) {
         observe_hit!(reason);
         self.slow_maintenance.structure_changed = true;
+        // The device copies of the weights are now stale (morphology adds
+        // and removes synapses between steps).
+        #[cfg(feature = "opencl")]
+        self.mark_cl_weight_matrices_dirty();
     }
 
     /// Note a synapse written by a structural rule outside a full
@@ -5207,6 +5747,8 @@ impl Runner {
     /// step (exact, without a full scan).
     fn note_synapse_written(&mut self, m: WeightMatrix, row: usize) {
         self.slow_maintenance.written_rows.push((m, row));
+        #[cfg(feature = "opencl")]
+        self.mark_cl_weight_matrices_dirty();
     }
 
     /// The weights and presence counters of one matrix.
@@ -5447,6 +5989,10 @@ impl Runner {
         if owned.out {
             pass(&mut self.w_out, &masks.out);
         }
+        // The pass rewrote the host matrices: the device copies (device
+        // plasticity learns on them and writes them back) are stale.
+        #[cfg(feature = "opencl")]
+        self.mark_cl_weight_matrices_dirty();
     }
 
     /// Number of stored weights that break Dale's principle as the Dale pass
@@ -5548,6 +6094,10 @@ impl Runner {
             }
         }
         self.slow_maintenance.written_rows.extend(written);
+        // The pass rescaled the host matrices: the device copies (device
+        // plasticity learns on them and writes them back) are stale.
+        #[cfg(feature = "opencl")]
+        self.mark_cl_weight_matrices_dirty();
     }
 
     #[cfg(feature = "growth3d")]
@@ -5599,6 +6149,12 @@ impl Runner {
         self.cl_w_in = None;
         self.cl_w_in_size = 0;
         self.cl_w_in_dirty = true;
+        // The sensory spikes and presynaptic trace of the input stage: they
+        // hold the old context too and must not be bound to a new manager.
+        self.cl_s_t = None;
+        self.cl_s_t_size = 0;
+        self.cl_x_pre_in = None;
+        self.cl_x_pre_in_size = 0;
 
         for b in &mut self.cl_w_hh_fwd {
             *b = None;
@@ -6550,11 +7106,13 @@ impl Runner {
 
     #[cfg(feature = "opencl")]
     fn sync_cl_w_in_to_gpu(&mut self) -> bool {
-        let (Some(cl), Some(buf)) = (&self.cl, &mut self.cl_w_in) else {
+        let Some(cl) = &self.cl else {
             return false;
         };
         let size = self.w_in.len();
-        let need_recreate = self.cl_w_in_size != size;
+        // Allocate on first use as well as on a resize: the buffer starts as
+        // `None` and is dropped whenever the compute manager changes.
+        let need_recreate = self.cl_w_in.is_none() || self.cl_w_in_size != size;
         if !need_recreate && !self.cl_w_in_dirty {
             return true;
         }
@@ -6569,10 +7127,13 @@ impl Runner {
             }) else {
                 return false;
             };
-            *buf = new_buf;
+            self.cl_w_in = Some(new_buf);
             self.cl_w_in_size = size;
             self.cl_w_in_dirty = true;
         }
+        let Some(buf) = self.cl_w_in.as_mut() else {
+            return false;
+        };
         let Some(slice) = self.w_in.as_slice() else {
             return false;
         };
@@ -6584,34 +7145,6 @@ impl Runner {
             }
             Err(e) => {
                 nm_log!("[warn] OpenCL sync_cl_w_in write failed: {:?}", e);
-                false
-            }
-        }
-    }
-
-    #[cfg(feature = "opencl")]
-    fn sync_cl_w_in_from_gpu(&mut self) -> bool {
-        let (Some(cl), Some(buf)) = (&self.cl, &mut self.cl_w_in) else {
-            return false;
-        };
-        let mut w_vec = vec![0.0; self.w_in.len()];
-        if let Err(e) = unsafe {
-            cl.queue
-                .enqueue_read_buffer(buf, CL_TRUE, 0, &mut w_vec, &[])
-        } {
-            nm_log!("[warn] OpenCL sync_cl_w_in read failed: {:?}", e);
-            return false;
-        }
-        match Array2::from_shape_vec(self.w_in.raw_dim(), w_vec) {
-            Ok(arr) => {
-                self.w_in = arr;
-                true
-            }
-            Err(e) => {
-                nm_log!(
-                    "[warn] OpenCL sync_cl_w_in shape validation failed: {:?}",
-                    e
-                );
                 false
             }
         }
@@ -6786,42 +7319,45 @@ impl Runner {
 
     #[cfg(feature = "opencl")]
     fn sync_cl_w_out_to_gpu(&mut self) -> bool {
-        if let (Some(cl), Some(buf)) = (&self.cl, &mut self.cl_w_out) {
-            let size = self.w_out.len();
-            if self.cl_w_out_size == size && !self.cl_w_out_dirty {
-                return true;
-            }
-            if self.cl_w_out_size != size {
-                if let Ok(new_buf) = unsafe {
-                    Buffer::create(
-                        &cl.context,
-                        CL_MEM_READ_WRITE,
-                        size * std::mem::size_of::<f64>(),
-                        ptr::null_mut(),
-                    )
-                } {
-                    *buf = new_buf;
-                    self.cl_w_out_size = size;
-                    self.cl_w_out_dirty = true;
-                } else {
-                    return false;
-                }
-            }
-            let Some(slice) = self.w_out.as_slice() else {
+        let Some(cl) = &self.cl else {
+            return false;
+        };
+        let size = self.w_out.len();
+        // As for `w_in`: allocate on first use, not only on a resize.
+        let need_recreate = self.cl_w_out.is_none() || self.cl_w_out_size != size;
+        if !need_recreate && !self.cl_w_out_dirty {
+            return true;
+        }
+        if need_recreate {
+            let Ok(new_buf) = (unsafe {
+                Buffer::create(
+                    &cl.context,
+                    CL_MEM_READ_WRITE,
+                    size * std::mem::size_of::<f64>(),
+                    ptr::null_mut(),
+                )
+            }) else {
                 return false;
             };
-            match unsafe { cl.queue.enqueue_write_buffer(buf, CL_TRUE, 0, slice, &[]) } {
-                Ok(()) => {
-                    self.cl_w_out_dirty = false;
-                    true
-                }
-                Err(e) => {
-                    nm_log!("[warn] OpenCL sync_cl_w_out write failed: {:?}", e);
-                    false
-                }
+            self.cl_w_out = Some(new_buf);
+            self.cl_w_out_size = size;
+            self.cl_w_out_dirty = true;
+        }
+        let Some(buf) = self.cl_w_out.as_mut() else {
+            return false;
+        };
+        let Some(slice) = self.w_out.as_slice() else {
+            return false;
+        };
+        match unsafe { cl.queue.enqueue_write_buffer(buf, CL_TRUE, 0, slice, &[]) } {
+            Ok(()) => {
+                self.cl_w_out_dirty = false;
+                true
             }
-        } else {
-            false
+            Err(e) => {
+                nm_log!("[warn] OpenCL sync_cl_w_out write failed: {:?}", e);
+                false
+            }
         }
     }
 
@@ -7384,34 +7920,6 @@ impl Runner {
     }
 
     #[cfg(feature = "opencl")]
-    fn sync_cl_w_out_from_gpu(&mut self) -> bool {
-        let (Some(cl), Some(buf)) = (&self.cl, &mut self.cl_w_out) else {
-            return false;
-        };
-        let mut w_vec = vec![0.0; self.w_out.len()];
-        if let Err(e) = unsafe {
-            cl.queue
-                .enqueue_read_buffer(buf, CL_TRUE, 0, &mut w_vec, &[])
-        } {
-            nm_log!("[warn] OpenCL sync_cl_w_out read failed: {:?}", e);
-            return false;
-        }
-        match Array2::from_shape_vec(self.w_out.raw_dim(), w_vec) {
-            Ok(arr) => {
-                self.w_out = arr;
-                true
-            }
-            Err(e) => {
-                nm_log!(
-                    "[warn] OpenCL sync_cl_w_out shape validation failed: {:?}",
-                    e
-                );
-                false
-            }
-        }
-    }
-
-    #[cfg(feature = "opencl")]
     fn run_cl_plasticity_matrix(
         cl: &OpenCLManager,
         matrix: &mut Array2<f64>,
@@ -7724,9 +8232,9 @@ impl Runner {
         let stp_x_h = (0..l_count)
             .map(|_| Array1::<f64>::from_elem(h_size, 1.0))
             .collect();
-        let decay_m = (-lif.dt / lif.tau_m).exp();
-        let decay_pre = (-lif.dt / stdp.tau_pre).exp();
-        let decay_post = (-lif.dt / stdp.tau_post).exp();
+        let decay_m = libm::exp(-lif.dt / lif.tau_m);
+        let decay_pre = libm::exp(-lif.dt / stdp.tau_pre);
+        let decay_post = libm::exp(-lif.dt / stdp.tau_post);
         let feedback_map = if s_count > 0 {
             (0..o_count).map(|k| (k % s_count) as i32).collect()
         } else {
@@ -8022,7 +8530,19 @@ impl Runner {
             #[cfg(any(feature = "ui", feature = "growth3d"))]
             last_i_o: None,
             #[cfg(feature = "opencl")]
-            cl: crate::cl_compute::get_global_cl_manager(),
+            cl_generation: CL_NOT_TAKEN,
+            #[cfg(feature = "opencl")]
+            cl_follows_global: true,
+            #[cfg(feature = "opencl")]
+            device_need: crate::gpu_lease::DeviceNeed::new(),
+            #[cfg(feature = "opencl")]
+            gpu_fallbacks: std::sync::atomic::AtomicU64::new(0),
+            #[cfg(feature = "opencl")]
+            gpu_stage_tally: std::sync::Mutex::new(std::collections::BTreeMap::new()),
+            #[cfg(feature = "opencl")]
+            cl: None,
+            #[cfg(feature = "opencl")]
+            cl_any: None,
             #[cfg(feature = "opencl")]
             cl_buffers_h: (0..l_count).map(|_| None).collect(),
             #[cfg(feature = "opencl")]
@@ -8738,7 +9258,7 @@ impl Runner {
         let dz = (pre.z - post.z) as f64;
         let dist = (dx * dx + dy * dy + dz * dz).sqrt();
         let dist_gain = if distance_k > 0.0 {
-            (-distance_k * dist).exp()
+            libm::exp(-distance_k * dist)
         } else {
             1.0
         };
@@ -9311,16 +9831,7 @@ impl Runner {
         #[cfg(feature = "opencl")]
         {
             self.clear_cl_buffers();
-            self.cl_stp_ok = true;
-            if self.net.aarnn_bio.stp_enabled && self.cl.is_some() {
-                let allow = std::env::var("NM_OPENCL_STP")
-                    .ok()
-                    .map(|v| matches!(v.as_str(), "1" | "true" | "yes" | "on"))
-                    .unwrap_or(false);
-                if !allow {
-                    self.cl_stp_ok = false;
-                }
-            }
+            self.cl_stp_ok = self.device_stp_allowed();
         }
         #[cfg(all(feature = "morpho", feature = "growth3d"))]
         {
@@ -9549,9 +10060,9 @@ impl Runner {
         }
 
         // Recalculate integration constants that might depend on config
-        self.decay_m = (-(self.lif.dt) / self.lif.tau_m).exp();
-        self.decay_pre = (-(self.lif.dt) / self.stdp.tau_pre).exp();
-        self.decay_post = (-(self.lif.dt) / self.stdp.tau_post).exp();
+        self.decay_m = libm::exp(-(self.lif.dt) / self.lif.tau_m);
+        self.decay_pre = libm::exp(-(self.lif.dt) / self.stdp.tau_pre);
+        self.decay_post = libm::exp(-(self.lif.dt) / self.stdp.tau_post);
 
         #[cfg(feature = "growth3d")]
         {
@@ -9813,9 +10324,9 @@ impl Runner {
         {
             self.delay_cache_dirty = true;
         }
-        self.decay_m = (-dt / self.lif.tau_m).exp();
-        self.decay_pre = (-dt / self.stdp.tau_pre).exp();
-        self.decay_post = (-dt / self.stdp.tau_post).exp();
+        self.decay_m = libm::exp(-dt / self.lif.tau_m);
+        self.decay_pre = libm::exp(-dt / self.stdp.tau_pre);
+        self.decay_post = libm::exp(-dt / self.stdp.tau_post);
         if let NeuronModel::Izh(ref mut p) = self.neuron_model {
             p.dt = dt;
         }
@@ -10087,7 +10598,8 @@ impl Runner {
                 if !same_side(u) {
                     continue;
                 }
-                let d2 = (u - base_u).powi(2) + (v - base_v).powi(2);
+                let (du, dv) = (u - base_u, v - base_v);
+                let d2 = du * du + dv * dv;
                 if d2 < best_d2 {
                     best_d2 = d2;
                     best = Some((u, v));
@@ -11237,7 +11749,7 @@ impl Runner {
                 )
             },
         );
-        let lattice_side = (connectome.neurons.len() as f64).cbrt().ceil().max(1.0);
+        let lattice_side = libm::cbrt(connectome.neurons.len() as f64).ceil().max(1.0);
         let margin = (0.5 * lattice_side * calibration.target_soma_centre_spacing_mm).max(0.25);
         let environment = GrowthEnvironment {
             revision: 1,
@@ -11323,7 +11835,7 @@ impl Runner {
             } else if s_count > 1 {
                 let angle = (i as f32) * 2.0 * std::f32::consts::PI / (s_count as f32);
                 let radius = if self.net.growth_enabled { 0.1 } else { 0.65 };
-                (radius * angle.cos(), radius * angle.sin())
+                (radius * libm::cosf(angle), radius * libm::sinf(angle))
             } else {
                 (0.0, 0.0)
             };
@@ -11349,7 +11861,7 @@ impl Runner {
             } else if o_count > 1 {
                 let angle = (k as f32) * 2.0 * std::f32::consts::PI / (o_count as f32);
                 let radius = if self.net.growth_enabled { 0.1 } else { 0.65 };
-                (radius * angle.cos(), radius * angle.sin())
+                (radius * libm::cosf(angle), radius * libm::sinf(angle))
             } else {
                 (0.0, 0.0)
             };
@@ -11594,7 +12106,7 @@ impl Runner {
                 } else if s_count > 1 {
                     let angle = (i as f32) * 2.0 * std::f32::consts::PI / (s_count as f32);
                     let radius = if self.net.growth_enabled { 0.1 } else { 0.65 };
-                    (radius * angle.cos(), radius * angle.sin())
+                    (radius * libm::cosf(angle), radius * libm::sinf(angle))
                 } else {
                     (0.0, 0.0)
                 };
@@ -11777,7 +12289,7 @@ impl Runner {
                 } else if o_count > 1 {
                     let angle = (k as f32) * 2.0 * std::f32::consts::PI / (o_count as f32);
                     let radius = if self.net.growth_enabled { 0.1 } else { 0.65 };
-                    (radius * angle.cos(), radius * angle.sin())
+                    (radius * libm::cosf(angle), radius * libm::sinf(angle))
                 } else {
                     (0.0, 0.0)
                 };
@@ -12333,7 +12845,7 @@ impl Runner {
                 let step = std::f32::consts::TAU * hz * dt_s;
                 self.thalamic_gate_phase =
                     (self.thalamic_gate_phase + step) % std::f32::consts::TAU;
-                let phase_gate = self.thalamic_gate_phase.sin() * 0.5 + 0.5;
+                let phase_gate = libm::sinf(self.thalamic_gate_phase) * 0.5 + 0.5;
                 let open = phase_gate >= 1.0 - duty;
                 if open { 1.0 } else { floor }
             } else {
@@ -12703,7 +13215,10 @@ impl Runner {
         default_decays: AarnnDecays,
     ) {
         #[cfg(feature = "opencl")]
-        let cl_manager = self.cl.clone();
+        let cl_manager = self
+            .cl_any
+            .clone()
+            .filter(|cl| cl.certifies(&[crate::cl_compute::GpuKernel::Homeostasis]));
         #[cfg(feature = "opencl")]
         let gpu_decay = |threshold: &mut [f64],
                          rates: &mut [f64],
@@ -12814,14 +13329,18 @@ impl Runner {
                 }
             };
             if !output_gpu {
-                if use_adaptive_threshold {
+                homeostasis_decay_reference(
                     self.thr_offset_o
-                        .mapv_inplace(|value| value * output_decays.thr_decay);
-                }
-                if use_homeostasis {
+                        .as_slice_mut()
+                        .expect("contiguous threshold offsets"),
                     self.rate_ema_o
-                        .mapv_inplace(|value| value * output_decays.homeo_decay);
-                }
+                        .as_slice_mut()
+                        .expect("contiguous rate estimates"),
+                    output_decays.thr_decay,
+                    output_decays.homeo_decay,
+                    use_adaptive_threshold,
+                    use_homeostasis,
+                );
             }
             return;
         }
@@ -12949,8 +13468,9 @@ impl Runner {
         if use_homeostasis {
             #[cfg(feature = "opencl")]
             let used_gpu = if bio == &self.net.aarnn_bio {
-                self.cl
+                self.cl_any
                     .clone()
+                    .filter(|cl| cl.certifies(&[crate::cl_compute::GpuKernel::Homeostasis]))
                     .map(|cl| {
                         let mut threshold = self.thr_offset_h[layer].to_vec();
                         let mut rates = self.rate_ema_h[layer].to_vec();
@@ -12977,13 +13497,19 @@ impl Runner {
             #[cfg(not(feature = "opencl"))]
             let used_gpu = false;
             if !used_gpu {
-                for index in 0..neuron_count {
-                    if spikes[index] != 0 {
-                        self.rate_ema_h[layer][index] += 1.0 - homeo_decay;
-                    }
-                    let error = self.rate_ema_h[layer][index] - base_homeo_target;
-                    self.thr_offset_h[layer][index] += bio.homeostasis_gain * error;
-                }
+                let (threshold, rates) =
+                    (&mut self.thr_offset_h[layer], &mut self.rate_ema_h[layer]);
+                homeostasis_spikes_reference(
+                    &mut threshold
+                        .as_slice_mut()
+                        .expect("contiguous threshold offsets")[..neuron_count],
+                    &mut rates.as_slice_mut().expect("contiguous rate estimates")[..neuron_count],
+                    &spikes.as_slice().expect("contiguous spikes")[..neuron_count],
+                    homeo_decay,
+                    base_homeo_target,
+                    bio.homeostasis_gain,
+                    true,
+                );
             }
         }
     }
@@ -13022,8 +13548,9 @@ impl Runner {
         if use_homeostasis {
             #[cfg(feature = "opencl")]
             let used_gpu = if bio == &self.net.aarnn_bio {
-                self.cl
+                self.cl_any
                     .clone()
+                    .filter(|cl| cl.certifies(&[crate::cl_compute::GpuKernel::Homeostasis]))
                     .map(|cl| {
                         let mut threshold = self.thr_offset_o.to_vec();
                         let mut rates = self.rate_ema_o.to_vec();
@@ -13050,13 +13577,21 @@ impl Runner {
             #[cfg(not(feature = "opencl"))]
             let used_gpu = false;
             if !used_gpu {
-                for index in 0..neuron_count {
-                    if spikes[index] != 0 {
-                        self.rate_ema_o[index] += 1.0 - homeo_decay;
-                    }
-                    let error = self.rate_ema_o[index] - base_homeo_target;
-                    self.thr_offset_o[index] += bio.homeostasis_gain * error;
-                }
+                homeostasis_spikes_reference(
+                    &mut self
+                        .thr_offset_o
+                        .as_slice_mut()
+                        .expect("contiguous threshold offsets")[..neuron_count],
+                    &mut self
+                        .rate_ema_o
+                        .as_slice_mut()
+                        .expect("contiguous rate estimates")[..neuron_count],
+                    &spikes.as_slice().expect("contiguous spikes")[..neuron_count],
+                    homeo_decay,
+                    base_homeo_target,
+                    bio.homeostasis_gain,
+                    true,
+                );
             }
         }
     }
@@ -13348,61 +13883,55 @@ impl Runner {
         }
     }
 
-    /// Long-term plasticity proposals for hidden layer `l`'s recurrent
-    /// synapses (pre and post in the same layer), honouring the plastic-cell
-    /// mask. Shared by the CPU reference path and the accelerator path.
-    fn recurrent_plasticity_proposals(
-        &self,
-        l: usize,
-        rule: PlasticityRule,
-        eta: f64,
-        act_h: &[Vec<f64>],
-    ) -> Vec<WeightProposal> {
-        let Some(mat) = self.w_hh_rec.get(l) else {
-            return Vec::new();
-        };
-        let mask = &self.net.aarnn_plastic_cells;
-        let act = |i: usize| act_h.get(l).and_then(|a| a.get(i)).copied().unwrap_or(0.0);
-        let trace =
-            |t: &[Array1<f64>], i: usize| t.get(l).and_then(|v| v.get(i)).copied().unwrap_or(0.0);
-        matrix_plasticity_proposals(
-            mat,
-            |row| mask.hidden_learns(l, row),
-            |col| mask.hidden_pre_learns(l, col),
-            |row, col| {
-                (
-                    act(col),
-                    act(row),
-                    trace(&self.x_pre_h, col),
-                    trace(&self.x_post_h, row),
-                )
-            },
-            rule,
+    /// The inputs every matrix of one step's reference plasticity shares:
+    /// the rule, clamp and activity are those of the network (its own rule
+    /// and cap when it sets them, graded activity when enabled).
+    fn plasticity_step(&self, eta: f64, num_hidden_layers: usize) -> PlasticityStep {
+        let (act_h, act_o) = self.plasticity_activity();
+        PlasticityStep {
+            rule: self.matrix_plasticity_rule(),
             eta,
-        )
+            w_min: self.stdp.w_min,
+            w_max: self.plastic_w_max(),
+            act_h,
+            act_o,
+            num_hidden_layers,
+        }
     }
 
-    /// CPU long-term plasticity over every learning matrix whose rows (the
-    /// postsynaptic cells) this runner owns. Each matrix is updated in
-    /// place, row-parallel ([`apply_matrix_plasticity`]), with exactly the
-    /// weights the proposal/commit reference produces; a layer shard skips
-    /// the rows of layers another node computes.
-    fn apply_cpu_plasticity_proposals(
-        &mut self,
-        eta: f64,
+    /// Why a device plasticity launch would not give the reference
+    /// weights, or `None` when it would. The plasticity kernel takes the
+    /// learning mode's rule, the STDP clamp and spike flags, honours no
+    /// plastic-cell mask and updates every row; it may serve a step only
+    /// when the reference uses exactly those.
+    fn plasticity_reference_reason(&self) -> Option<&'static str> {
+        if self.net.aarnn_plastic_cells.enabled {
+            Some("plastic_cell_mask")
+        } else if self.net.aarnn_graded_plasticity_enabled {
+            Some("graded_activity")
+        } else if self.matrix_plasticity_rule() != runner_plasticity_rule(self.learning) {
+            Some("matrix_rule_override")
+        } else if self.plastic_w_max().to_bits() != self.stdp.w_max.to_bits() {
+            Some("plastic_w_max_cap")
+        } else if self.layer_range.is_some() {
+            Some("layer_shard")
+        } else {
+            None
+        }
+    }
+
+    /// The terms of one learning matrix, or `None` when this runner does
+    /// not learn it (absent, or rows another node computes).
+    fn plasticity_terms(
+        &self,
+        step: &PlasticityStep,
+        matrix: PlasticMatrix,
         sensory_spikes: &[i8],
         in_l: usize,
         out_l: usize,
-        num_hidden_layers: usize,
-        is_aarnn: bool,
-    ) {
-        let rule = self.matrix_plasticity_rule();
-        let w_min = self.stdp.w_min;
-        let w_max = self.plastic_w_max();
+    ) -> Option<(PlasticityTerms, bool)> {
+        let mask = &self.net.aarnn_plastic_cells;
         let par = self.slow_maintenance.parallel;
-        let (act_h, act_o) = self.plasticity_activity();
-
-        let mask = self.net.aarnn_plastic_cells.clone();
         let layer = |v: &[Vec<f64>], l: usize| v.get(l).cloned().unwrap_or_default();
         let trace = |t: &[Array1<f64>], l: usize| t.get(l).map(|a| a.to_vec()).unwrap_or_default();
         let rows_learn = |n: usize, f: &dyn Fn(usize) -> bool| -> Option<Vec<bool>> {
@@ -13412,130 +13941,343 @@ impl Runner {
             (mask.enabled && !mask.pre_hidden.is_empty())
                 .then(|| (0..n).map(|i| mask.hidden_pre_learns(l, i)).collect())
         };
-
-        if in_l == 0 && self.is_layer_assigned(0) && !self.w_in.is_empty() {
-            let terms = PlasticityTerms {
-                pre: (0..self.w_in.ncols())
-                    .map(|i| {
-                        if sensory_spikes.get(i).copied().unwrap_or(0) != 0 {
-                            1.0
-                        } else {
-                            0.0
-                        }
-                    })
-                    .collect(),
-                pre_trace: self.x_pre_in.to_vec(),
-                post: layer(&act_h, 0),
-                post_trace: trace(&self.x_post_h, 0),
-                row_learns: rows_learn(self.w_in.nrows(), &|j| mask.hidden_learns(0, j)),
-                col_learns: None,
-            };
-            let parallel = par.for_matrix(&self.w_in);
-            apply_matrix_plasticity(&mut self.w_in, &terms, rule, eta, w_min, w_max, parallel);
-            #[cfg(feature = "opencl")]
-            {
-                self.cl_w_in_dirty = true;
-            }
-        }
-
-        // Every hidden layer learns its own recurrent synapses (the last one
-        // was skipped before, so a single-layer connectome never learned
-        // its recurrent wiring); fwd/bwd connect each pair of layers.
-        for l in 0..num_hidden_layers {
-            if l + 1 < num_hidden_layers && l < self.w_hh_fwd.len() && l < self.w_hh_bwd.len() {
-                if self.is_layer_assigned(l + 1) {
-                    let mat = &self.w_hh_fwd[l];
-                    let terms = PlasticityTerms {
-                        pre: layer(&act_h, l),
-                        pre_trace: trace(&self.x_pre_h, l),
-                        post: layer(&act_h, l + 1),
-                        post_trace: trace(&self.x_post_h, l + 1),
-                        row_learns: rows_learn(mat.nrows(), &|j| mask.hidden_learns(l + 1, j)),
-                        col_learns: pre_learn(l, mat.ncols()),
-                    };
-                    let parallel = par.for_matrix(mat);
-                    apply_matrix_plasticity(
-                        &mut self.w_hh_fwd[l],
-                        &terms,
-                        rule,
-                        eta,
-                        w_min,
-                        w_max,
-                        parallel,
-                    );
+        let (act_h, act_o) = (&step.act_h, &step.act_o);
+        let hidden_pair = |l: usize| {
+            l + 1 < step.num_hidden_layers && l < self.w_hh_fwd.len() && l < self.w_hh_bwd.len()
+        };
+        let (terms, mat) = match matrix {
+            PlasticMatrix::In => {
+                if !self.input_weights_learn(in_l) {
+                    return None;
                 }
-                if self.is_layer_assigned(l) {
-                    let mat = &self.w_hh_bwd[l];
-                    let terms = PlasticityTerms {
-                        pre: layer(&act_h, l + 1),
-                        pre_trace: trace(&self.x_pre_h, l + 1),
-                        post: layer(&act_h, l),
-                        post_trace: trace(&self.x_post_h, l),
-                        row_learns: rows_learn(mat.nrows(), &|j| mask.hidden_learns(l, j)),
-                        col_learns: pre_learn(l + 1, mat.ncols()),
-                    };
-                    let parallel = par.for_matrix(mat);
-                    apply_matrix_plasticity(
-                        &mut self.w_hh_bwd[l],
-                        &terms,
-                        rule,
-                        eta,
-                        w_min,
-                        w_max,
-                        parallel,
-                    );
-                }
+                let terms = PlasticityTerms {
+                    pre: (0..self.w_in.ncols())
+                        .map(|i| {
+                            if sensory_spikes.get(i).copied().unwrap_or(0) != 0 {
+                                1.0
+                            } else {
+                                0.0
+                            }
+                        })
+                        .collect(),
+                    pre_trace: self.x_pre_in.to_vec(),
+                    post: layer(act_h, 0),
+                    post_trace: trace(&self.x_post_h, 0),
+                    row_learns: rows_learn(self.w_in.nrows(), &|j| mask.hidden_learns(0, j)),
+                    col_learns: None,
+                };
+                (terms, &self.w_in)
             }
-            if l < self.w_hh_rec.len() && self.is_layer_assigned(l) {
+            PlasticMatrix::Fwd(l) => {
+                if !(hidden_pair(l) && self.is_layer_assigned(l + 1)) {
+                    return None;
+                }
+                let mat = &self.w_hh_fwd[l];
+                let terms = PlasticityTerms {
+                    pre: layer(act_h, l),
+                    pre_trace: trace(&self.x_pre_h, l),
+                    post: layer(act_h, l + 1),
+                    post_trace: trace(&self.x_post_h, l + 1),
+                    row_learns: rows_learn(mat.nrows(), &|j| mask.hidden_learns(l + 1, j)),
+                    col_learns: pre_learn(l, mat.ncols()),
+                };
+                (terms, mat)
+            }
+            PlasticMatrix::Bwd(l) => {
+                if !(hidden_pair(l) && self.is_layer_assigned(l)) {
+                    return None;
+                }
+                let mat = &self.w_hh_bwd[l];
+                let terms = PlasticityTerms {
+                    pre: layer(act_h, l + 1),
+                    pre_trace: trace(&self.x_pre_h, l + 1),
+                    post: layer(act_h, l),
+                    post_trace: trace(&self.x_post_h, l),
+                    row_learns: rows_learn(mat.nrows(), &|j| mask.hidden_learns(l, j)),
+                    col_learns: pre_learn(l + 1, mat.ncols()),
+                };
+                (terms, mat)
+            }
+            PlasticMatrix::Rec(l) => {
+                if !(l < step.num_hidden_layers
+                    && l < self.w_hh_rec.len()
+                    && self.is_layer_assigned(l))
+                {
+                    return None;
+                }
                 let mat = &self.w_hh_rec[l];
                 let terms = PlasticityTerms {
-                    pre: layer(&act_h, l),
+                    pre: layer(act_h, l),
                     pre_trace: trace(&self.x_pre_h, l),
-                    post: layer(&act_h, l),
+                    post: layer(act_h, l),
                     post_trace: trace(&self.x_post_h, l),
                     row_learns: rows_learn(mat.nrows(), &|j| mask.hidden_learns(l, j)),
                     col_learns: pre_learn(l, mat.ncols()),
                 };
-                let parallel = par.for_matrix(mat);
-                apply_matrix_plasticity(
-                    &mut self.w_hh_rec[l],
-                    &terms,
-                    rule,
-                    eta,
-                    w_min,
-                    w_max,
-                    parallel,
-                );
+                (terms, mat)
             }
-            #[cfg(feature = "opencl")]
-            {
-                if l < self.cl_w_hh_fwd_dirty.len() {
-                    self.cl_w_hh_fwd_dirty[l] = true;
+            PlasticMatrix::Out => {
+                if !(self.is_output_stage_assigned(out_l) && out_l < self.net.num_hidden_layers + 1)
+                {
+                    return None;
                 }
-                if l < self.cl_w_hh_bwd_dirty.len() {
-                    self.cl_w_hh_bwd_dirty[l] = true;
-                }
-                if l < self.cl_w_hh_rec_dirty.len() {
-                    self.cl_w_hh_rec_dirty[l] = true;
-                }
+                let terms = PlasticityTerms {
+                    pre: layer(act_h, out_l),
+                    pre_trace: trace(&self.x_pre_h, out_l),
+                    post: act_o.clone(),
+                    post_trace: self.x_post_o.to_vec(),
+                    row_learns: rows_learn(self.w_out.nrows(), &|k| mask.output_learns(k)),
+                    col_learns: pre_learn(out_l, self.w_out.ncols()),
+                };
+                (terms, &self.w_out)
+            }
+        };
+        Some((terms, par.for_matrix(mat)))
+    }
+
+    /// Whether this runner learns the sensory weights: only when sensory
+    /// input targets layer 0 (`in_l == 0`; a Human-profile network feeds
+    /// layer 1 instead and leaves `w_in` alone) and that layer is computed
+    /// here. The reference and the device path ask the same question.
+    fn input_weights_learn(&self, in_l: usize) -> bool {
+        in_l == 0 && self.is_layer_assigned(0) && !self.w_in.is_empty()
+    }
+
+    /// The host spikes and traces a device plasticity launch of `matrix`
+    /// stages: the same populations and traces as the reference's terms
+    /// ([`Self::plasticity_terms`]), taken from host state (a population
+    /// that stepped on the CPU has no current device copy).
+    #[cfg_attr(not(feature = "opencl"), allow(dead_code))]
+    fn device_plasticity_inputs(
+        &self,
+        matrix: PlasticMatrix,
+        sensory_spikes: &[i8],
+        out_l: usize,
+    ) -> PlasticityHostInputs {
+        let spikes = |l: usize| {
+            self.last_spk_h
+                .get(l)
+                .map(|a| a.to_vec())
+                .unwrap_or_default()
+        };
+        let pre_trace = |l: usize| self.x_pre_h.get(l).map(|a| a.to_vec()).unwrap_or_default();
+        let post_trace = |l: usize| self.x_post_h.get(l).map(|a| a.to_vec()).unwrap_or_default();
+        match matrix {
+            PlasticMatrix::In => PlasticityHostInputs {
+                pre_spikes: (0..self.w_in.ncols())
+                    .map(|i| sensory_spikes.get(i).copied().unwrap_or(0))
+                    .collect(),
+                post_spikes: spikes(0),
+                pre_trace: self.x_pre_in.to_vec(),
+                post_trace: post_trace(0),
+            },
+            PlasticMatrix::Fwd(l) => PlasticityHostInputs {
+                pre_spikes: spikes(l),
+                post_spikes: spikes(l + 1),
+                pre_trace: pre_trace(l),
+                post_trace: post_trace(l + 1),
+            },
+            PlasticMatrix::Bwd(l) => PlasticityHostInputs {
+                pre_spikes: spikes(l + 1),
+                post_spikes: spikes(l),
+                pre_trace: pre_trace(l + 1),
+                post_trace: post_trace(l),
+            },
+            PlasticMatrix::Rec(l) => PlasticityHostInputs {
+                pre_spikes: spikes(l),
+                post_spikes: spikes(l),
+                pre_trace: pre_trace(l),
+                post_trace: post_trace(l),
+            },
+            PlasticMatrix::Out => PlasticityHostInputs {
+                pre_spikes: spikes(out_l),
+                post_spikes: self.last_spk_o.to_vec(),
+                pre_trace: pre_trace(out_l),
+                post_trace: self.x_post_o.to_vec(),
+            },
+        }
+    }
+
+    /// One device plasticity launch of `matrix` with the host's spikes and
+    /// traces staged in scratch buffers (the populations' own device
+    /// buffers are left alone). `false` when it did not run; the matrix is
+    /// then unchanged.
+    #[cfg(feature = "opencl")]
+    fn run_device_plasticity(
+        &mut self,
+        step: &PlasticityStep,
+        matrix: PlasticMatrix,
+        sensory_spikes: &[i8],
+        out_l: usize,
+    ) -> bool {
+        let Some(cl) = self.cl.clone() else {
+            return false;
+        };
+        let inputs = self.device_plasticity_inputs(matrix, sensory_spikes, out_l);
+        let rule = match self.learning {
+            Learning::Stdp | Learning::Aarnn => 0,
+            Learning::Hebb => 1,
+            Learning::Oja => 2,
+        };
+        let (n_pre, n_post) = (inputs.pre_spikes.len(), inputs.post_spikes.len());
+        let scratch_i8 = |n: usize| unsafe {
+            Buffer::<i8>::create(&cl.context, CL_MEM_READ_ONLY, n.max(1), ptr::null_mut())
+        };
+        let scratch_f64 = |n: usize| unsafe {
+            Buffer::<f64>::create(
+                &cl.context,
+                CL_MEM_READ_ONLY,
+                n.max(1) * std::mem::size_of::<f64>(),
+                ptr::null_mut(),
+            )
+        };
+        let (Ok(mut pre_spikes), Ok(mut post_spikes), Ok(mut pre_trace), Ok(mut post_trace)) = (
+            scratch_i8(n_pre),
+            scratch_i8(n_post),
+            scratch_f64(n_pre),
+            scratch_f64(n_post),
+        ) else {
+            return false;
+        };
+        let (weights, buffer, size, dirty) = match matrix {
+            PlasticMatrix::In => (
+                &mut self.w_in,
+                &mut self.cl_w_in,
+                &mut self.cl_w_in_size,
+                &mut self.cl_w_in_dirty,
+            ),
+            PlasticMatrix::Fwd(l) => match (
+                self.w_hh_fwd.get_mut(l),
+                self.cl_w_hh_fwd.get_mut(l),
+                self.cl_w_hh_fwd_sizes.get_mut(l),
+                self.cl_w_hh_fwd_dirty.get_mut(l),
+            ) {
+                (Some(w), Some(b), Some(n), Some(d)) => (w, b, n, d),
+                _ => return false,
+            },
+            PlasticMatrix::Bwd(l) => match (
+                self.w_hh_bwd.get_mut(l),
+                self.cl_w_hh_bwd.get_mut(l),
+                self.cl_w_hh_bwd_sizes.get_mut(l),
+                self.cl_w_hh_bwd_dirty.get_mut(l),
+            ) {
+                (Some(w), Some(b), Some(n), Some(d)) => (w, b, n, d),
+                _ => return false,
+            },
+            PlasticMatrix::Rec(l) => match (
+                self.w_hh_rec.get_mut(l),
+                self.cl_w_hh_rec.get_mut(l),
+                self.cl_w_hh_rec_sizes.get_mut(l),
+                self.cl_w_hh_rec_dirty.get_mut(l),
+            ) {
+                (Some(w), Some(b), Some(n), Some(d)) => (w, b, n, d),
+                _ => return false,
+            },
+            PlasticMatrix::Out => (
+                &mut self.w_out,
+                &mut self.cl_w_out,
+                &mut self.cl_w_out_size,
+                &mut self.cl_w_out_dirty,
+            ),
+        };
+        let ok = Self::run_cl_plasticity_matrix(
+            &cl,
+            weights,
+            buffer,
+            size,
+            dirty,
+            &mut pre_spikes,
+            &mut post_spikes,
+            &mut pre_trace,
+            &mut post_trace,
+            &inputs.pre_spikes,
+            &inputs.post_spikes,
+            &inputs.pre_trace,
+            &inputs.post_trace,
+            step.eta,
+            step.w_min,
+            step.w_max,
+            rule,
+        );
+        // A launch that failed after the kernel ran (a failed readback)
+        // leaves learned weights on the device and the old ones on the host,
+        // which the reference then updates: upload the host copy next time.
+        if !ok {
+            *dirty = true;
+        }
+        ok
+    }
+
+    /// CPU long-term plasticity of one learning matrix, in place and
+    /// row-parallel ([`apply_matrix_plasticity`]), with exactly the weights
+    /// the proposal/commit reference produces. The device path falls back
+    /// to this, matrix by matrix, so a failed launch gives the reference
+    /// weights too.
+    fn apply_cpu_plasticity_matrix(
+        &mut self,
+        step: &PlasticityStep,
+        matrix: PlasticMatrix,
+        sensory_spikes: &[i8],
+        in_l: usize,
+        out_l: usize,
+    ) {
+        let Some((terms, parallel)) =
+            self.plasticity_terms(step, matrix, sensory_spikes, in_l, out_l)
+        else {
+            return;
+        };
+        let target = match matrix {
+            PlasticMatrix::In => &mut self.w_in,
+            PlasticMatrix::Fwd(l) => &mut self.w_hh_fwd[l],
+            PlasticMatrix::Bwd(l) => &mut self.w_hh_bwd[l],
+            PlasticMatrix::Rec(l) => &mut self.w_hh_rec[l],
+            PlasticMatrix::Out => &mut self.w_out,
+        };
+        apply_matrix_plasticity(
+            target, &terms, step.rule, step.eta, step.w_min, step.w_max, parallel,
+        );
+        #[cfg(feature = "opencl")]
+        {
+            let dirty = match matrix {
+                PlasticMatrix::In => Some(&mut self.cl_w_in_dirty),
+                PlasticMatrix::Fwd(l) => self.cl_w_hh_fwd_dirty.get_mut(l),
+                PlasticMatrix::Bwd(l) => self.cl_w_hh_bwd_dirty.get_mut(l),
+                PlasticMatrix::Rec(l) => self.cl_w_hh_rec_dirty.get_mut(l),
+                PlasticMatrix::Out => Some(&mut self.cl_w_out_dirty),
+            };
+            if let Some(dirty) = dirty {
+                *dirty = true;
             }
         }
+    }
 
-        if self.is_output_stage_assigned(out_l) && out_l < self.net.num_hidden_layers + 1 {
-            let terms = PlasticityTerms {
-                pre: layer(&act_h, out_l),
-                pre_trace: trace(&self.x_pre_h, out_l),
-                post: act_o.clone(),
-                post_trace: self.x_post_o.to_vec(),
-                row_learns: rows_learn(self.w_out.nrows(), &|k| mask.output_learns(k)),
-                col_learns: pre_learn(out_l, self.w_out.ncols()),
-            };
-            let parallel = par.for_matrix(&self.w_out);
-            apply_matrix_plasticity(&mut self.w_out, &terms, rule, eta, w_min, w_max, parallel);
-            #[cfg(feature = "opencl")]
-            {
-                self.cl_w_out_dirty = true;
-            }
+    /// CPU long-term plasticity over every learning matrix whose rows (the
+    /// postsynaptic cells) this runner owns ([`Self::apply_cpu_plasticity_matrix`]);
+    /// a layer shard skips the rows of layers another node computes.
+    fn apply_cpu_plasticity_proposals(
+        &mut self,
+        eta: f64,
+        sensory_spikes: &[i8],
+        in_l: usize,
+        out_l: usize,
+        num_hidden_layers: usize,
+        is_aarnn: bool,
+    ) {
+        let step = self.plasticity_step(eta, num_hidden_layers);
+        // Every hidden layer learns its own recurrent synapses (the last one
+        // was skipped before, so a single-layer connectome never learned
+        // its recurrent wiring); fwd/bwd connect each pair of layers.
+        let matrices = std::iter::once(PlasticMatrix::In)
+            .chain((0..num_hidden_layers).flat_map(|l| {
+                [
+                    PlasticMatrix::Fwd(l),
+                    PlasticMatrix::Bwd(l),
+                    PlasticMatrix::Rec(l),
+                ]
+            }))
+            .chain(std::iter::once(PlasticMatrix::Out));
+        for matrix in matrices {
+            self.apply_cpu_plasticity_matrix(&step, matrix, sensory_spikes, in_l, out_l);
         }
 
         #[cfg(all(feature = "morpho", feature = "growth3d"))]
@@ -13544,6 +14286,8 @@ impl Runner {
             #[cfg(feature = "opencl")]
             self.mark_cl_weight_matrices_dirty();
         }
+        #[cfg(not(all(feature = "morpho", feature = "growth3d")))]
+        let _ = is_aarnn;
     }
 
     /// Temporary monolithic biological kernel. It mutates biological state but
@@ -13554,6 +14298,8 @@ impl Runner {
         s_t_external: Option<&[i8]>,
         executor_owns_global_fields: bool,
     ) -> StepOut {
+        #[cfg(feature = "opencl")]
+        self.follow_global_cl();
         if self.neuron_shard.is_some() {
             self.begin_neuron_shard_step(s_t_external);
         }
@@ -13563,14 +14309,18 @@ impl Runner {
         // 1. Core structural sync: ensure dimensions match config before capturing locals
         let state_changed = self.ensure_state_dimensions();
         let weight_changed = self.ensure_weight_dimensions(in_l, out_l);
+        // The mask is built after the neuromodulator update (see
+        // `prepare_gpu_release_decisions`); none from the last step survives.
         #[cfg(feature = "opencl")]
-        self.prepare_gpu_release_decisions();
+        {
+            self.cl_release_decisions = None;
+        }
 
         #[cfg(feature = "growth3d")]
         let (dt_ms, decay_rate) = {
             let dt = self.lif.dt as f32;
             let tau = self.net.saturation_window_ms.max(1.0);
-            (dt, (-dt / tau).exp())
+            (dt, libm::expf(-dt / tau))
         };
 
         #[cfg(feature = "growth3d")]
@@ -13656,7 +14406,6 @@ impl Runner {
         let aarnn_gpu_transition_supported = self.aarnn_gpu_transition_supported();
         let neuromod_state_d = self.neuromod_dopamine.max(0.0) as f64;
         let neuromod_state_s = self.neuromod_serotonin.max(0.0) as f64;
-        let neuromod_state_a = self.neuromod_ach.max(0.0) as f64;
         let neuromod_plasticity_gain = if use_aarnn_bio && bio.neuromodulation_enabled {
             // Dopamine/serotonin ratio. Bounded: a near-zero serotonin state
             // previously multiplied the learning rate by up to 1e6.
@@ -13750,12 +14499,13 @@ impl Runner {
         let homeo_decay = default_decays.homeo_decay;
         let base_homeo_target = default_decays.base_homeo_target;
         let izh_refractory_steps = default_decays.izh_refractory_steps;
+        // The device filters with the static acetylcholine gain, exactly as
+        // the CPU filter does (`SynapticDriveParams`); the dynamic ACh level
+        // (after this step's neuromodulator update) is applied on the host
+        // by `neuromod_transmission` whichever side filtered, in the same
+        // order as on the CPU.
         #[allow(unused_variables)]
-        let neuromod_excitability_gain = if use_aarnn_bio && bio.neuromodulation_enabled {
-            (default_decays.neuromod_excitability_gain * neuromod_state_a).max(0.0)
-        } else {
-            1.0
-        };
+        let neuromod_excitability_gain = default_decays.neuromod_excitability_gain;
 
         #[cfg(all(feature = "morpho", feature = "growth3d"))]
         {
@@ -13800,8 +14550,9 @@ impl Runner {
             #[cfg(feature = "opencl")]
             let mut stp_gpu_failed = false;
             #[cfg(feature = "opencl")]
-            if self.cl_stp_ok && self.cl.is_some() && (!is_aarnn || aarnn_gpu_transition_supported)
-            {
+            let stp_device_wanted = self.cl_stp_ok && self.cl.is_some();
+            #[cfg(feature = "opencl")]
+            if stp_device_wanted && (!is_aarnn || aarnn_gpu_transition_supported) {
                 if self.sync_cl_stp_sensory() {
                     if let (Some(pre), Some(u), Some(x), Some(rel)) = (
                         &mut self.cl_stp_pre_s,
@@ -13966,6 +14717,52 @@ impl Runner {
                 stp_release_s.copy_from_slice(&stp_gpu_release_s);
                 for (release, gpu_release) in stp_release_h.iter_mut().zip(&stp_gpu_release_h) {
                     release.copy_from_slice(gpu_release);
+                }
+            }
+            // Device STP off while a device serves the pipeline (not
+            // allowed, or latched off by an earlier failure until the next
+            // device or import): the reference runs it, counted every step.
+            #[cfg(feature = "opencl")]
+            if !stp_device_wanted && self.counts_device_stages() {
+                self.log_gpu_cpu_fallback("short_term_plasticity");
+            }
+            // Device STP wanted: every population this runner steps either
+            // ran on the device or is counted as a fallback (a failure was
+            // counted above).
+            #[cfg(feature = "opencl")]
+            if stp_device_wanted && !stp_gpu_failed {
+                let layers: Vec<(bool, usize, bool)> = (0..num_hidden_layers)
+                    .map(|l| {
+                        (
+                            stp_gpu_updated_h[l],
+                            self.layer_size(l),
+                            self.is_layer_assigned(l),
+                        )
+                    })
+                    .collect();
+                let every_population = Self::stp_device_covered_every_population(
+                    stp_gpu_updated_s,
+                    num_sensory_neurons,
+                    &layers,
+                );
+                if every_population {
+                    self.note_device_stage("short_term_plasticity");
+                } else {
+                    self.log_gpu_cpu_fallback("short_term_plasticity");
+                    // Why a population took the reference
+                    // (`NM_GPU_TRACE_STP=1`).
+                    if std::env::var_os("NM_GPU_TRACE_STP").is_some() {
+                        nm_log!(
+                            "[gpu.trace] stp partial t={} transition={} sensory_updated={} sensory={} layers(updated,size,assigned)={:?} stp_s_size={} stp_h_sizes={:?}",
+                            self.t,
+                            aarnn_gpu_transition_supported,
+                            stp_gpu_updated_s,
+                            num_sensory_neurons,
+                            layers,
+                            self.cl_stp_s_size,
+                            self.cl_stp_h_sizes
+                        );
+                    }
                 }
             }
             self.apply_cpu_stp_release_phase(
@@ -14175,10 +14972,14 @@ impl Runner {
                 self.resonance_level as f64,
             ];
             let targets = [target_d as f64, target_a as f64, target_s as f64];
+            // Never certified (cl_compute::GpuKernel::cpu_only): the CPU
+            // path below rounds `retain` to f32 and the kernel cannot, so
+            // neuromodulation stays on the CPU.
             #[cfg(feature = "opencl")]
             let used_gpu = self
-                .cl
+                .cl_any
                 .clone()
+                .filter(|cl| cl.certifies(&[crate::cl_compute::GpuKernel::Neuromodulation]))
                 .map(|cl| {
                     cl.neuromodulation_step(
                         &mut state,
@@ -14207,6 +15008,10 @@ impl Runner {
             self.neuromod_release_factor = self.derived_neuromod_release_factor();
             self.record_neuromod_sample(depth);
         }
+        // The release mask, now that the bouton release factor for this step
+        // is known (the superdense executor set it before the step).
+        #[cfg(feature = "opencl")]
+        self.prepare_gpu_release_decisions();
         let volume_transmission_factors = if is_aarnn {
             self.compute_volume_transmission_factors(&active_h_indices)
         } else {
@@ -14289,7 +15094,7 @@ impl Runner {
                     } else {
                         0.0
                     };
-                    let gate = (self.theta_phase + offset).sin() * 0.5 + 0.5;
+                    let gate = libm::sinf(self.theta_phase + offset) * 0.5 + 0.5;
                     if gate >= thresh {
                         i_h0[j] += drive;
                     }
@@ -14458,13 +15263,9 @@ impl Runner {
                     // morphology/delay path remains an ordered CPU commit
                     // boundary because it must apply per-synapse release
                     // outcomes and emit canonical topology events.
-                    if !use_aarnn
-                        || (aarnn_gpu_transition_supported
-                            && !self.net.use_morphology
-                            && !self.net.use_aarnn_delays)
-                    {
+                    if self.device_dense_accumulation(in_l) {
                         // Dense path acceleration
-                        self.sync_cl_w_in_to_gpu();
+                        let w_in_ready = self.sync_cl_w_in_to_gpu();
                         // Need sensory spikes on GPU
                         let s_len = num_sensory_neurons;
                         if self.cl_s_t.is_none() || self.cl_s_t_size != s_len {
@@ -14488,7 +15289,11 @@ impl Runner {
                         if use_stp {
                             self.sync_cl_stp_sensory();
                         }
-                        let w_buf_opt = self.cl_w_in.as_ref();
+                        let w_buf_opt = if w_in_ready {
+                            self.cl_w_in.as_ref()
+                        } else {
+                            None
+                        };
                         let s_buf_ptr = self.cl_s_t.as_mut().map(|b| b as *mut Buffer<i8>);
                         let h0_buf_ptr = self
                             .cl_buffers_h
@@ -14609,9 +15414,8 @@ impl Runner {
                                             .set_arg(&syn_decay_nmda)
                                             .set_arg(&syn_decay_gaba)
                                             .set_arg(&bio.nmda_ratio)
-                                            .set_arg(
-                                                &(bio.synaptic_gain * neuromod_excitability_gain),
-                                            )
+                                            .set_arg(&bio.synaptic_gain)
+                                            .set_arg(&neuromod_excitability_gain)
                                             .set_global_work_size(num_hidden_0_neurons)
                                             .enqueue_nd_range(&cl.queue);
                                         if let Err(e) = launch {
@@ -14643,10 +15447,11 @@ impl Runner {
                                 }
                             }
                         }
-                    } else if !use_aarnn
-                        || (aarnn_gpu_transition_supported
-                            && self.net.use_morphology
-                            && has_sparse_recv_in)
+                    } else if self.device_sparse_accumulation(
+                        aarnn_gpu_transition_supported,
+                        in_l,
+                        0,
+                    ) && has_sparse_recv_in
                     {
                         // Sparse path acceleration
                         #[cfg(all(feature = "morpho", feature = "growth3d"))]
@@ -15010,10 +15815,8 @@ impl Runner {
                                                 .set_arg(&syn_decay_nmda)
                                                 .set_arg(&syn_decay_gaba)
                                                 .set_arg(&bio.nmda_ratio)
-                                                .set_arg(
-                                                    &(bio.synaptic_gain
-                                                        * neuromod_excitability_gain),
-                                                )
+                                                .set_arg(&bio.synaptic_gain)
+                                                .set_arg(&neuromod_excitability_gain)
                                                 .set_global_work_size(num_hidden_0_neurons)
                                                 .enqueue_nd_range(&cl.queue);
                                             if let Err(e) = launch {
@@ -15062,6 +15865,10 @@ impl Runner {
                 }
             }
 
+            #[cfg(feature = "opencl")]
+            if gpu_success {
+                self.note_device_stage("hidden_input_accumulation");
+            }
             if !gpu_success {
                 self.log_gpu_cpu_fallback("hidden_input_accumulation");
                 // A neuron shard computes the input of its own cells only.
@@ -15576,8 +16383,8 @@ impl Runner {
             }
             if is_aarnn && num_hidden_0_neurons > 0 {
                 // Neuromodulated chemical transmission (before electrical coupling).
-                let cpu_filter = use_synaptic_filter && !gpu_filtered_h0;
-                let sum = self.neuromod_transmission(Some(0), &mut i_h0, depth, cpu_filter);
+                let sum =
+                    self.neuromod_transmission(Some(0), &mut i_h0, depth, use_synaptic_filter);
                 self.neuromod_drive_sum += sum;
                 self.neuromod_drive_cells += num_hidden_0_neurons;
             }
@@ -15763,6 +16570,14 @@ impl Runner {
                     self.log_gpu_cpu_fallback("hidden_neuron_step_layer_0");
                     None
                 };
+                // A device launch whose state did not come back is a
+                // fallback too.
+                #[cfg(feature = "opencl")]
+                match (gpu_success, gpu_spikes.is_some()) {
+                    (_, true) => self.note_device_stage("hidden_neuron_step_layer_0"),
+                    (true, false) => self.log_gpu_cpu_fallback("hidden_neuron_step_layer_0"),
+                    (false, false) => {}
+                }
                 if let Some(spikes) = gpu_spikes {
                     spikes
                 } else {
@@ -15946,11 +16761,7 @@ impl Runner {
                     let cl_mgr = self.cl.clone();
                     #[cfg(feature = "opencl")]
                     if let Some(ref cl) = cl_mgr {
-                        if !use_aarnn
-                            || (aarnn_gpu_transition_supported
-                                && !self.net.use_morphology
-                                && !self.net.use_aarnn_delays)
-                        {
+                        if self.device_dense_accumulation(in_l) {
                             self.sync_cl_w_hh_to_gpu(l - 1);
                             self.sync_cl_buffers(l - 1, false);
                             self.sync_cl_buffers(l, false);
@@ -15964,11 +16775,12 @@ impl Runner {
                                 .and_then(|o| o.as_ref())
                                 .map(|b| b as *const Buffer<f64>);
                             // Access buffers via raw pointers to bypass borrow checker while ensuring sequential access
-                            let buf_prev_ptr = if let Some(Some(b)) = self.cl_buffers_h.get(l - 1) {
-                                Some(b as *const CLBuffers)
-                            } else {
-                                None
-                            };
+                            let buf_prev_ptr =
+                                if let Some(Some(b)) = self.cl_buffers_h.get_mut(l - 1) {
+                                    Some(b as *mut CLBuffers)
+                                } else {
+                                    None
+                                };
                             let buf_cur_ptr = if let Some(Some(b)) = self.cl_buffers_h.get_mut(l) {
                                 Some(b as *mut CLBuffers)
                             } else {
@@ -15978,7 +16790,7 @@ impl Runner {
                             if let (Some(cl_fwd_ptr), Some(buf_prev_p), Some(buf_cur_p)) =
                                 (cl_fwd_ptr, buf_prev_ptr, buf_cur_ptr)
                             {
-                                let buf_prev = unsafe { &*buf_prev_p };
+                                let buf_prev = unsafe { &mut *buf_prev_p };
                                 let buf_cur = unsafe { &mut *buf_cur_p };
                                 let cl_fwd = unsafe { &*cl_fwd_ptr };
 
@@ -16038,11 +16850,34 @@ impl Runner {
                                             } else {
                                                 gpu_success = false;
                                             }
+                                        } else if let Err(e) = buf_prev.write_pre_spikes(
+                                            &cl.queue,
+                                            // As the reference: its parallel
+                                            // branch with morphology support
+                                            // sums the step-start spikes,
+                                            // its other branches this step's
+                                            // (already recorded for l - 1).
+                                            &if cfg!(all(feature = "morpho", feature = "growth3d"))
+                                                && can_parallel_light(num_current_hidden_neurons)
+                                            {
+                                                Self::spike_flags(
+                                                    &active_h_indices[l - 1],
+                                                    num_previous_hidden_neurons,
+                                                )
+                                            } else {
+                                                self.last_spk_h[l - 1].to_vec()
+                                            },
+                                        ) {
+                                            nm_log!(
+                                                "[warn] OpenCL dense HH fwd spike write failed: {:?}",
+                                                e
+                                            );
+                                            gpu_success = false;
                                         } else {
                                             let kernel_acc = cl.kernel_syn_acc.lock().unwrap();
                                             let launch = ExecuteKernel::new(&kernel_acc)
                                                 .set_arg(&buf_cur.i_total)
-                                                .set_arg(&buf_prev.spk)
+                                                .set_arg(&buf_prev.pre_spk)
                                                 .set_arg(cl_fwd)
                                                 .set_arg(&(num_previous_hidden_neurons as i32))
                                                 .set_arg(&(num_current_hidden_neurons as i32))
@@ -16078,10 +16913,8 @@ impl Runner {
                                                 .set_arg(&syn_decay_nmda)
                                                 .set_arg(&syn_decay_gaba)
                                                 .set_arg(&bio.nmda_ratio)
-                                                .set_arg(
-                                                    &(bio.synaptic_gain
-                                                        * neuromod_excitability_gain),
-                                                )
+                                                .set_arg(&bio.synaptic_gain)
+                                                .set_arg(&neuromod_excitability_gain)
                                                 .set_global_work_size(num_current_hidden_neurons)
                                                 .enqueue_nd_range(&cl.queue);
                                             if let Err(e) = launch {
@@ -16128,15 +16961,15 @@ impl Runner {
                                         .and_then(|o| o.as_ref())
                                         .map(|b| b as *const Buffer<f64>);
                                     let buf_next_ptr =
-                                        if let Some(Some(b)) = self.cl_buffers_h.get(l + 1) {
-                                            Some(b as *const CLBuffers)
+                                        if let Some(Some(b)) = self.cl_buffers_h.get_mut(l + 1) {
+                                            Some(b as *mut CLBuffers)
                                         } else {
                                             None
                                         };
                                     if let (Some(cl_bwd_ptr), Some(buf_next_p)) =
                                         (cl_bwd_ptr, buf_next_ptr)
                                     {
-                                        let buf_next = unsafe { &*buf_next_p };
+                                        let buf_next = unsafe { &mut *buf_next_p };
                                         let num_next_hidden_neurons = self.layer_size(l + 1);
                                         let cl_bwd = unsafe { &*cl_bwd_ptr };
                                         unsafe {
@@ -16203,12 +17036,24 @@ impl Runner {
                                                     } else {
                                                         gpu_success = false;
                                                     }
+                                                } else if let Err(e) = buf_next.write_pre_spikes(
+                                                    &cl.queue,
+                                                    &Self::spike_flags(
+                                                        &active_h_indices[l + 1],
+                                                        num_next_hidden_neurons,
+                                                    ),
+                                                ) {
+                                                    nm_log!(
+                                                        "[warn] OpenCL dense HH bwd spike write failed: {:?}",
+                                                        e
+                                                    );
+                                                    gpu_success = false;
                                                 } else {
                                                     let kernel_acc =
                                                         cl.kernel_syn_acc.lock().unwrap();
                                                     let launch = ExecuteKernel::new(&kernel_acc)
                                                         .set_arg(&buf_cur.i_total)
-                                                        .set_arg(&buf_next.spk)
+                                                        .set_arg(&buf_next.pre_spk)
                                                         .set_arg(cl_bwd)
                                                         .set_arg(&(num_next_hidden_neurons as i32))
                                                         .set_arg(
@@ -16248,10 +17093,8 @@ impl Runner {
                                                         .set_arg(&syn_decay_nmda)
                                                         .set_arg(&syn_decay_gaba)
                                                         .set_arg(&bio.nmda_ratio)
-                                                        .set_arg(
-                                                            &(bio.synaptic_gain
-                                                                * neuromod_excitability_gain),
-                                                        )
+                                                        .set_arg(&bio.synaptic_gain)
+                                                        .set_arg(&neuromod_excitability_gain)
                                                         .set_global_work_size(
                                                             num_current_hidden_neurons,
                                                         )
@@ -16291,9 +17134,11 @@ impl Runner {
                                     }
                                 }
                             }
-                        } else if aarnn_gpu_transition_supported
-                            && self.net.use_morphology
-                            && has_sparse_hidden_maps
+                        } else if self.device_sparse_accumulation(
+                            aarnn_gpu_transition_supported,
+                            in_l,
+                            l,
+                        ) && has_sparse_hidden_maps
                         {
                             // Sparse path acceleration
                             #[cfg(all(feature = "morpho", feature = "growth3d"))]
@@ -16524,10 +17369,8 @@ impl Runner {
                                                     .set_arg(&syn_decay_nmda)
                                                     .set_arg(&syn_decay_gaba)
                                                     .set_arg(&bio.nmda_ratio)
-                                                    .set_arg(
-                                                        &(bio.synaptic_gain
-                                                            * neuromod_excitability_gain),
-                                                    )
+                                                    .set_arg(&bio.synaptic_gain)
+                                                    .set_arg(&neuromod_excitability_gain)
                                                     .set_global_work_size(
                                                         num_current_hidden_neurons,
                                                     )
@@ -16884,27 +17727,28 @@ impl Runner {
                                                                 .kernel_syn_filter
                                                                 .lock()
                                                                 .unwrap();
-                                                            let launch = ExecuteKernel::new(
-                                                                &kernel_filter,
-                                                            )
-                                                            .set_arg(&buf_cur.i_total)
-                                                            .set_arg(&mut *a_ptr)
-                                                            .set_arg(&mut *n_ptr)
-                                                            .set_arg(&mut *g_ptr)
-                                                            .set_arg(&buf_cur.v)
-                                                            .set_nmda_gate_args(&nmda_gate_device)
-                                                            .set_arg(&syn_decay_ampa)
-                                                            .set_arg(&syn_decay_nmda)
-                                                            .set_arg(&syn_decay_gaba)
-                                                            .set_arg(&bio.nmda_ratio)
-                                                            .set_arg(
-                                                                &(bio.synaptic_gain
-                                                                    * neuromod_excitability_gain),
-                                                            )
-                                                            .set_global_work_size(
-                                                                num_current_hidden_neurons,
-                                                            )
-                                                            .enqueue_nd_range(&cl.queue);
+                                                            let launch =
+                                                                ExecuteKernel::new(&kernel_filter)
+                                                                    .set_arg(&buf_cur.i_total)
+                                                                    .set_arg(&mut *a_ptr)
+                                                                    .set_arg(&mut *n_ptr)
+                                                                    .set_arg(&mut *g_ptr)
+                                                                    .set_arg(&buf_cur.v)
+                                                                    .set_nmda_gate_args(
+                                                                        &nmda_gate_device,
+                                                                    )
+                                                                    .set_arg(&syn_decay_ampa)
+                                                                    .set_arg(&syn_decay_nmda)
+                                                                    .set_arg(&syn_decay_gaba)
+                                                                    .set_arg(&bio.nmda_ratio)
+                                                                    .set_arg(&bio.synaptic_gain)
+                                                                    .set_arg(
+                                                                        &neuromod_excitability_gain,
+                                                                    )
+                                                                    .set_global_work_size(
+                                                                        num_current_hidden_neurons,
+                                                                    )
+                                                                    .enqueue_nd_range(&cl.queue);
                                                             if let Err(e) = launch {
                                                                 nm_log!(
                                                                     "[warn] OpenCL sparse filter failed: {:?}",
@@ -16954,6 +17798,12 @@ impl Runner {
                         }
                     }
 
+                    #[cfg(feature = "opencl")]
+                    if gpu_success {
+                        self.note_device_stage("hidden_layer_accumulation");
+                    } else {
+                        self.log_gpu_cpu_fallback("hidden_layer_accumulation");
+                    }
                     if gpu_success {
                         if use_synaptic_filter && gpu_filtered {
                             self.sync_syn_state_from_gpu(l, false);
@@ -17799,8 +18649,8 @@ impl Runner {
                     i_f += &g;
                 }
                 if is_aarnn && num_current_hidden_neurons > 0 {
-                    let cpu_filter = use_synaptic_filter && !gpu_filtered;
-                    let sum = self.neuromod_transmission(Some(l), &mut i_f, depth, cpu_filter);
+                    let sum =
+                        self.neuromod_transmission(Some(l), &mut i_f, depth, use_synaptic_filter);
                     self.neuromod_drive_sum += sum;
                     self.neuromod_drive_cells += num_current_hidden_neurons;
                 }
@@ -17983,6 +18833,14 @@ impl Runner {
                         self.log_gpu_cpu_fallback("hidden_neuron_step");
                         None
                     };
+                    // A device launch whose state did not come back is a
+                    // fallback too.
+                    #[cfg(feature = "opencl")]
+                    match (gpu_success, gpu_spikes.is_some()) {
+                        (_, true) => self.note_device_stage("hidden_neuron_step"),
+                        (true, false) => self.log_gpu_cpu_fallback("hidden_neuron_step"),
+                        (false, false) => {}
+                    }
                     if let Some(spikes) = gpu_spikes {
                         spikes
                     } else {
@@ -18274,14 +19132,14 @@ impl Runner {
             let cl_mgr = self.cl.clone();
             #[cfg(feature = "opencl")]
             if let Some(ref cl) = cl_mgr {
+                // AARNN output takes the reference: without morphology it
+                // reads the last hidden layer's spikes of this step with the
+                // release of that frame (the delay history), which the dense
+                // device route does not.
                 let use_aarnn = matches!(self.neuron_model, NeuronModel::Aarnn);
-                if !use_aarnn
-                    || (aarnn_gpu_transition_supported
-                        && !self.net.use_morphology
-                        && !self.net.use_aarnn_delays)
-                {
+                if !use_aarnn {
                     if num_hidden_layers > 0 {
-                        self.sync_cl_w_out_to_gpu();
+                        let w_out_ready = self.sync_cl_w_out_to_gpu();
                         self.sync_cl_buffers(out_conn_layer, false);
                         self.sync_cl_buffers(0, true);
                         if use_synaptic_filter {
@@ -18291,10 +19149,14 @@ impl Runner {
                             self.sync_cl_stp_layer(out_conn_layer);
                         }
 
-                        let cl_out_opt = self.cl_w_out.as_ref();
+                        let cl_out_opt = if w_out_ready {
+                            self.cl_w_out.as_ref()
+                        } else {
+                            None
+                        };
                         let buf_last_ptr =
-                            if let Some(Some(b)) = self.cl_buffers_h.get(out_conn_layer) {
-                                Some(b as *const CLBuffers)
+                            if let Some(Some(b)) = self.cl_buffers_h.get_mut(out_conn_layer) {
+                                Some(b as *mut CLBuffers)
                             } else {
                                 None
                             };
@@ -18327,7 +19189,7 @@ impl Runner {
                         if let (Some(cl_out), Some(buf_last_p), Some(buf_o_p)) =
                             (cl_out_opt, buf_last_ptr, buf_o_ptr)
                         {
-                            let buf_last = unsafe { &*buf_last_p };
+                            let buf_last = unsafe { &mut *buf_last_p };
                             let buf_o = unsafe { &mut *buf_o_p };
 
                             gpu_success = true;
@@ -18375,11 +19237,31 @@ impl Runner {
                                         } else {
                                             gpu_success = false;
                                         }
+                                    } else if let Err(e) = buf_last.write_pre_spikes(
+                                        &cl.queue,
+                                        // As the reference: its parallel
+                                        // branches sum the step-start
+                                        // spikes, its sequential branch
+                                        // this step's.
+                                        &if can_parallel_light(num_output_neurons) {
+                                            Self::spike_flags(
+                                                &active_h_indices[out_conn_layer],
+                                                num_last_layer_neurons,
+                                            )
+                                        } else {
+                                            self.last_spk_h[out_conn_layer].to_vec()
+                                        },
+                                    ) {
+                                        nm_log!(
+                                            "[warn] OpenCL dense output spike write failed: {:?}",
+                                            e
+                                        );
+                                        gpu_success = false;
                                     } else {
                                         let kernel_acc = cl.kernel_syn_acc.lock().unwrap();
                                         let launch = ExecuteKernel::new(&kernel_acc)
                                             .set_arg(&buf_o.i_total)
-                                            .set_arg(&buf_last.spk)
+                                            .set_arg(&buf_last.pre_spk)
                                             .set_arg(cl_out)
                                             .set_arg(&(num_last_layer_neurons as i32))
                                             .set_arg(&(num_output_neurons as i32))
@@ -18409,9 +19291,8 @@ impl Runner {
                                             .set_arg(&syn_decay_nmda)
                                             .set_arg(&syn_decay_gaba)
                                             .set_arg(&bio.nmda_ratio)
-                                            .set_arg(
-                                                &(bio.synaptic_gain * neuromod_excitability_gain),
-                                            )
+                                            .set_arg(&bio.synaptic_gain)
+                                            .set_arg(&neuromod_excitability_gain)
                                             .set_global_work_size(num_output_neurons)
                                             .enqueue_nd_range(&cl.queue);
                                         if let Err(e) = launch {
@@ -18449,8 +19330,7 @@ impl Runner {
                             }
                         }
                     }
-                } else if aarnn_gpu_transition_supported
-                    && self.net.use_morphology
+                } else if self.device_sparse_output_accumulation(aarnn_gpu_transition_supported)
                     && has_sparse_recv_out
                 {
                     // Sparse path acceleration
@@ -18660,9 +19540,8 @@ impl Runner {
                                             .set_arg(&syn_decay_nmda)
                                             .set_arg(&syn_decay_gaba)
                                             .set_arg(&bio.nmda_ratio)
-                                            .set_arg(
-                                                &(bio.synaptic_gain * neuromod_excitability_gain),
-                                            )
+                                            .set_arg(&bio.synaptic_gain)
+                                            .set_arg(&neuromod_excitability_gain)
                                             .set_global_work_size(num_output_neurons)
                                             .enqueue_nd_range(&cl.queue);
                                         if let Err(e) = launch {
@@ -18705,6 +19584,10 @@ impl Runner {
                 }
             }
 
+            #[cfg(feature = "opencl")]
+            if gpu_success {
+                self.note_device_stage("output_input_accumulation");
+            }
             if !gpu_success {
                 self.log_gpu_cpu_fallback("output_input_accumulation");
                 // A neuron shard computes the input of its own output cells.
@@ -19142,8 +20025,7 @@ impl Runner {
             i_o += &g;
         }
         if is_aarnn && num_output_neurons > 0 {
-            let cpu_filter = use_synaptic_filter && !gpu_filtered_o;
-            let sum = self.neuromod_transmission(None, &mut i_o, depth, cpu_filter);
+            let sum = self.neuromod_transmission(None, &mut i_o, depth, use_synaptic_filter);
             self.neuromod_drive_sum += sum;
             self.neuromod_drive_cells += num_output_neurons;
         }
@@ -19350,6 +20232,14 @@ impl Runner {
                 self.log_gpu_cpu_fallback("output_neuron_step");
                 None
             };
+            // A device launch whose state did not come back is a
+            // fallback too.
+            #[cfg(feature = "opencl")]
+            match (gpu_success, gpu_spikes.is_some()) {
+                (_, true) => self.note_device_stage("output_neuron_step"),
+                (true, false) => self.log_gpu_cpu_fallback("output_neuron_step"),
+                (false, false) => {}
+            }
             if let Some(spikes) = gpu_spikes {
                 spikes
             } else {
@@ -19544,16 +20434,23 @@ impl Runner {
                 }
             }
             if eta != 0.0 {
+                // The device kernel serves a step only when it gives the
+                // reference weights (`plasticity_reference_reason`); a
+                // matrix it cannot serve falls back to the reference.
                 #[cfg(feature = "opencl")]
-                // AARNN now uses the same deterministic per-coordinate device
-                // kernel as the other learning modes.  Morphological and
-                // topology-specific proposals still fall back per matrix when
-                // their device representation is unavailable.
-                // A plastic-cell mask is honoured only by the reference path.
                 let use_cpu_reference_plasticity =
-                    self.cl.is_none() || self.net.aarnn_plastic_cells.enabled;
+                    self.cl.is_none() || self.plasticity_reference_reason().is_some();
+                // Tests drive the device branch without a device: every
+                // launch then fails and each matrix takes the fallback.
+                #[cfg(all(feature = "opencl", test))]
+                let use_cpu_reference_plasticity = use_cpu_reference_plasticity
+                    && !FORCE_DEVICE_PLASTICITY_BRANCH.with(std::cell::Cell::get);
                 #[cfg(not(feature = "opencl"))]
                 let use_cpu_reference_plasticity = true;
+                #[cfg(feature = "opencl")]
+                if use_cpu_reference_plasticity {
+                    self.log_gpu_cpu_fallback("weight_plasticity");
+                }
 
                 if use_cpu_reference_plasticity {
                     self.apply_cpu_plasticity_proposals(
@@ -19565,651 +20462,112 @@ impl Runner {
                         is_aarnn,
                     );
                 } else {
-                    // W_in (H0 x S)
-                    if self.is_layer_assigned(0) {
+                    let plasticity_step = self.plasticity_step(eta, num_hidden_layers);
+                    // W_in (H0 x S): learned only where the reference learns
+                    // it (sensory input targets layer 0).
+                    if self.input_weights_learn(in_l) {
                         #[cfg_attr(not(feature = "opencl"), allow(unused_mut))]
                         let mut gpu_success = false;
                         #[cfg(feature = "opencl")]
+                        if self.cl.is_some()
+                            && matches!(self.learning, Learning::Stdp | Learning::Aarnn)
                         {
-                            let cl_mgr = self.cl.clone();
-                            if let Some(ref cl) = cl_mgr {
-                                if matches!(self.learning, Learning::Stdp | Learning::Aarnn) {
-                                    let weights_ready = self.sync_cl_w_in_to_gpu();
-                                    // Need sensory trace and spikes on GPU
-                                    let s_len = self.net.num_sensory_neurons;
-                                    if self.cl_x_pre_in.is_none() || self.cl_x_pre_in_size != s_len
-                                    {
-                                        if let Ok(new_buf) = unsafe {
-                                            Buffer::create(
-                                                &cl.context,
-                                                CL_MEM_READ_ONLY,
-                                                s_len * std::mem::size_of::<f64>(),
-                                                ptr::null_mut(),
-                                            )
-                                        } {
-                                            self.cl_x_pre_in = Some(new_buf);
-                                            self.cl_x_pre_in_size = s_len;
-                                        }
-                                    }
-                                    if self.cl_s_t.is_none() || self.cl_s_t_size != s_len {
-                                        if let Ok(new_buf) = unsafe {
-                                            Buffer::create(
-                                                &cl.context,
-                                                CL_MEM_READ_ONLY,
-                                                s_len * std::mem::size_of::<i8>(),
-                                                ptr::null_mut(),
-                                            )
-                                        } {
-                                            self.cl_s_t = Some(new_buf);
-                                            self.cl_s_t_size = s_len;
-                                        }
-                                    }
-
-                                    #[cfg(feature = "opencl")]
-                                    let cl_mgr = self.cl.clone();
-                                    #[cfg(feature = "opencl")]
-                                    if let Some(ref cl) = cl_mgr {
-                                        let w_buf_opt = self.cl_w_in.as_ref();
-                                        let x_pre_buf_opt = self.cl_x_pre_in.as_mut();
-                                        let s_buf_opt = self.cl_s_t.as_mut();
-                                        let h0_buf_opt =
-                                            if let Some(Some(b)) = self.cl_buffers_h.get_mut(0) {
-                                                Some(b)
-                                            } else {
-                                                None
-                                            };
-
-                                        if let (
-                                            Some(w_buf),
-                                            Some(x_pre_buf),
-                                            Some(s_buf),
-                                            Some(h0_buf),
-                                        ) = (w_buf_opt, x_pre_buf_opt, s_buf_opt, h0_buf_opt)
-                                        {
-                                            gpu_success = weights_ready;
-                                            unsafe {
-                                                if let Some(slice) = self.x_pre_in.as_slice() {
-                                                    if let Err(e) = cl.queue.enqueue_write_buffer(
-                                                        x_pre_buf,
-                                                        CL_TRUE,
-                                                        0,
-                                                        slice,
-                                                        &[],
-                                                    ) {
-                                                        nm_log!(
-                                                            "[warn] OpenCL learning x_pre_in write failed: {:?}",
-                                                            e
-                                                        );
-                                                        gpu_success = false;
-                                                    }
-                                                } else {
-                                                    gpu_success = false;
-                                                }
-
-                                                if gpu_success {
-                                                    if let Err(e) = cl.queue.enqueue_write_buffer(
-                                                        s_buf,
-                                                        CL_TRUE,
-                                                        0,
-                                                        &s_t,
-                                                        &[],
-                                                    ) {
-                                                        nm_log!(
-                                                            "[warn] OpenCL learning s_t write failed: {:?}",
-                                                            e
-                                                        );
-                                                        gpu_success = false;
-                                                    }
-                                                }
-
-                                                if gpu_success {
-                                                    // Ensure x_post is synced
-                                                    if let Some(slice) = self.x_post_h[0].as_slice()
-                                                    {
-                                                        if let Err(e) =
-                                                            cl.queue.enqueue_write_buffer(
-                                                                &mut h0_buf.x_trace,
-                                                                CL_TRUE,
-                                                                0,
-                                                                slice,
-                                                                &[],
-                                                            )
-                                                        {
-                                                            nm_log!(
-                                                                "[warn] OpenCL learning x_trace write failed: {:?}",
-                                                                e
-                                                            );
-                                                            gpu_success = false;
-                                                        }
-                                                    } else {
-                                                        gpu_success = false;
-                                                    }
-                                                }
-                                            }
-
-                                            if gpu_success {
-                                                let rule = match self.learning {
-                                                    Learning::Stdp | Learning::Aarnn => 0i32,
-                                                    Learning::Hebb => 1i32,
-                                                    Learning::Oja => 2i32,
-                                                };
-
-                                                let kernel_plasticity =
-                                                    cl.kernel_plasticity_update.lock().unwrap();
-                                                unsafe {
-                                                    let launch =
-                                                        ExecuteKernel::new(&kernel_plasticity)
-                                                            .set_arg(w_buf)
-                                                            .set_arg(s_buf)
-                                                            .set_arg(&h0_buf.spk)
-                                                            .set_arg(x_pre_buf)
-                                                            .set_arg(&h0_buf.x_trace)
-                                                            .set_arg(&eta)
-                                                            .set_arg(&self.stdp.w_min)
-                                                            .set_arg(&self.stdp.w_max)
-                                                            .set_arg(&(num_sensory_neurons as i32))
-                                                            .set_arg(&(num_hidden_0_neurons as i32))
-                                                            .set_arg(&rule)
-                                                            .set_global_work_sizes(&[
-                                                                num_hidden_0_neurons,
-                                                                num_sensory_neurons,
-                                                            ])
-                                                            .enqueue_nd_range(&cl.queue);
-                                                    if let Err(e) = launch {
-                                                        nm_log!(
-                                                            "[warn] OpenCL plasticity kernel failed: {:?}",
-                                                            e
-                                                        );
-                                                        gpu_success = false;
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
-
-                                    #[cfg(feature = "opencl")]
-                                    if gpu_success {
-                                        gpu_success = self.sync_cl_w_in_from_gpu();
-                                    }
-                                }
-                            }
+                            gpu_success = self.run_device_plasticity(
+                                &plasticity_step,
+                                PlasticMatrix::In,
+                                &s_t,
+                                out_l,
+                            );
                         }
-
+                        #[cfg(feature = "opencl")]
+                        if gpu_success {
+                            self.note_device_stage("input_weight_plasticity");
+                        }
                         if !gpu_success {
                             self.log_gpu_cpu_fallback("input_weight_plasticity");
-                            if in_l == 0 {
-                                if can_parallel_matrix(
-                                    num_hidden_0_neurons,
-                                    self.net.num_sensory_neurons,
-                                ) {
-                                    let num_sensory_neurons = self.net.num_sensory_neurons;
-                                    let w_min = self.stdp.w_min;
-                                    let w_max = self.stdp.w_max;
-                                    let learning = self.learning;
-                                    let last_spk_h0 = self.last_spk_h[0].as_slice().unwrap();
-                                    let x_post_h0 = self.x_post_h[0].as_slice().unwrap();
-                                    let x_pre_in = self.x_pre_in.as_slice().unwrap();
-                                    let sensory_spikes = s_t.as_slice();
-
-                                    self.w_in
-                                        .axis_iter_mut(ndarray::Axis(0))
-                                        .into_par_iter()
-                                        .enumerate()
-                                        .for_each(|(j, mut row)| {
-                                            let post = if last_spk_h0[j] != 0 { 1.0 } else { 0.0 };
-                                            let x_post = x_post_h0[j];
-                                            // Skip rows where neither the post-synaptic neuron fired
-                                            // nor has a meaningful eligibility trace, and learning
-                                            // is not unconditional (Hebb/Oja). This avoids touching
-                                            // cache lines for the ~95% of inactive neurons each step.
-                                            if post == 0.0
-                                                && x_post <= 1e-6
-                                                && !matches!(
-                                                    learning,
-                                                    Learning::Hebb | Learning::Oja
-                                                )
-                                            {
-                                                return;
-                                            }
-                                            if post != 0.0 {
-                                                for i in 0..num_sensory_neurons {
-                                                    let pre = if sensory_spikes[i] != 0 {
-                                                        1.0
-                                                    } else {
-                                                        0.0
-                                                    };
-                                                    let dw = weight_delta(
-                                                        runner_plasticity_rule(learning),
-                                                        eta,
-                                                        pre,
-                                                        post,
-                                                        x_pre_in[i],
-                                                        x_post,
-                                                        row[i],
-                                                    );
-                                                    row[i] = apply_weight_delta(
-                                                        row[i], dw, w_min, w_max,
-                                                    );
-                                                }
-                                            } else if x_post > 1e-6
-                                                || matches!(
-                                                    learning,
-                                                    Learning::Hebb | Learning::Oja
-                                                )
-                                            {
-                                                for &i in &active_s_indices {
-                                                    let pre = 1.0;
-                                                    let dw = weight_delta(
-                                                        runner_plasticity_rule(learning),
-                                                        eta,
-                                                        pre,
-                                                        post,
-                                                        x_pre_in[i],
-                                                        x_post,
-                                                        row[i],
-                                                    );
-                                                    if dw != 0.0 {
-                                                        row[i] = apply_weight_delta(
-                                                            row[i], dw, w_min, w_max,
-                                                        );
-                                                    }
-                                                }
-                                            }
-                                        });
-                                } else {
-                                    for j in 0..num_hidden_0_neurons {
-                                        let post =
-                                            if self.last_spk_h[0][j] != 0 { 1.0 } else { 0.0 };
-                                        for i in 0..self.net.num_sensory_neurons {
-                                            let pre = if s_t[i] != 0 { 1.0 } else { 0.0 };
-                                            let dw = weight_delta(
-                                                runner_plasticity_rule(self.learning),
-                                                eta,
-                                                pre,
-                                                post,
-                                                self.x_pre_in[i],
-                                                self.x_post_h[0][j],
-                                                self.w_in[(j, i)],
-                                            );
-                                            self.w_in[(j, i)] = apply_weight_delta(
-                                                self.w_in[(j, i)],
-                                                dw,
-                                                self.stdp.w_min,
-                                                self.stdp.w_max,
-                                            );
-                                        }
-                                    }
-                                }
-                            }
-                            #[cfg(feature = "opencl")]
-                            {
-                                self.cl_w_in_dirty = true;
-                            }
+                            self.apply_cpu_plasticity_matrix(
+                                &plasticity_step,
+                                PlasticMatrix::In,
+                                &s_t,
+                                in_l,
+                                out_l,
+                            );
                         }
                     }
-                    // Hidden fwd/bwd: iterate using actual interface shapes
+                    // Hidden fwd/bwd and recurrent, layer by layer. A layer
+                    // pair with an empty side still learns its recurrent
+                    // synapses (on the reference path), as the reference does.
                     for l in 0..num_hidden_layers.saturating_sub(1) {
-                        let num_current_layer_neurons = self.layer_size(l);
-                        let num_next_layer_neurons = self.layer_size(l + 1);
-                        // Only update if both layers are nonzero
-                        if num_current_layer_neurons == 0 || num_next_layer_neurons == 0 {
-                            continue;
-                        }
                         #[cfg_attr(not(feature = "opencl"), allow(unused_mut))]
                         let mut hidden_gpu_complete = false;
                         #[cfg(feature = "opencl")]
-                        if matches!(self.learning, Learning::Stdp | Learning::Aarnn)
-                            && self.cl.is_some()
-                            && !self.net.use_morphology
-                            && !self.net.use_aarnn_delays
-                        {
-                            let cl_mgr = self.cl.clone();
+                        let hidden_device_route =
+                            matches!(self.learning, Learning::Stdp | Learning::Aarnn)
+                                && self.cl.is_some()
+                                && !self.net.use_morphology
+                                && !self.net.use_aarnn_delays
+                                && self.layer_size(l) > 0
+                                && self.layer_size(l + 1) > 0;
+                        #[cfg(feature = "opencl")]
+                        if hidden_device_route {
                             let fwd_before = self.w_hh_fwd[l].clone();
                             let bwd_before = self.w_hh_bwd[l].clone();
                             let rec_before = self.w_hh_rec.get(l).cloned();
-                            self.sync_cl_buffers(l, false);
-                            self.sync_cl_buffers(l + 1, false);
-                            let cur_ptr = self
-                                .cl_buffers_h
-                                .get_mut(l)
-                                .and_then(|buffer| buffer.as_mut())
-                                .map(|buffer| buffer as *mut CLBuffers);
-                            let next_ptr = self
-                                .cl_buffers_h
-                                .get_mut(l + 1)
-                                .and_then(|buffer| buffer.as_mut())
-                                .map(|buffer| buffer as *mut CLBuffers);
-                            let fwd_matrix_ptr = &mut self.w_hh_fwd[l] as *mut Array2<f64>;
-                            let bwd_matrix_ptr = &mut self.w_hh_bwd[l] as *mut Array2<f64>;
-                            let fwd_buffer_ptr =
-                                &mut self.cl_w_hh_fwd[l] as *mut Option<Buffer<f64>>;
-                            let bwd_buffer_ptr =
-                                &mut self.cl_w_hh_bwd[l] as *mut Option<Buffer<f64>>;
-                            let fwd_size_ptr = &mut self.cl_w_hh_fwd_sizes[l] as *mut usize;
-                            let bwd_size_ptr = &mut self.cl_w_hh_bwd_sizes[l] as *mut usize;
-                            let fwd_dirty_ptr = &mut self.cl_w_hh_fwd_dirty[l] as *mut bool;
-                            let bwd_dirty_ptr = &mut self.cl_w_hh_bwd_dirty[l] as *mut bool;
-                            let mut fwd_ok = false;
-                            let mut bwd_ok = false;
-                            let mut rec_ok = true;
-                            if let (Some(cl), Some(cur_ptr), Some(next_ptr)) =
-                                (cl_mgr.as_ref(), cur_ptr, next_ptr)
-                            {
-                                let rule = match self.learning {
-                                    Learning::Stdp | Learning::Aarnn => 0,
-                                    Learning::Hebb => 1,
-                                    Learning::Oja => 2,
-                                };
-                                let pre_spikes = self.last_spk_h[l].as_slice().unwrap_or(&[]);
-                                let post_spikes = self.last_spk_h[l + 1].as_slice().unwrap_or(&[]);
-                                let pre_trace = self.x_pre_h[l].as_slice().unwrap_or(&[]);
-                                let post_trace = self.x_post_h[l + 1].as_slice().unwrap_or(&[]);
-                                fwd_ok = unsafe {
-                                    Self::run_cl_plasticity_matrix(
-                                        cl,
-                                        &mut *fwd_matrix_ptr,
-                                        &mut *fwd_buffer_ptr,
-                                        &mut *fwd_size_ptr,
-                                        &mut *fwd_dirty_ptr,
-                                        &mut (*cur_ptr).spk,
-                                        &mut (*next_ptr).spk,
-                                        &mut (*cur_ptr).x_trace,
-                                        &mut (*next_ptr).x_trace,
-                                        pre_spikes,
-                                        post_spikes,
-                                        pre_trace,
-                                        post_trace,
-                                        eta,
-                                        self.stdp.w_min,
-                                        self.stdp.w_max,
-                                        rule,
-                                    )
-                                };
-                                let pre_spikes = self.last_spk_h[l + 1].as_slice().unwrap_or(&[]);
-                                let post_spikes = self.last_spk_h[l].as_slice().unwrap_or(&[]);
-                                let pre_trace = self.x_pre_h[l + 1].as_slice().unwrap_or(&[]);
-                                let post_trace = self.x_post_h[l].as_slice().unwrap_or(&[]);
-                                bwd_ok = unsafe {
-                                    Self::run_cl_plasticity_matrix(
-                                        cl,
-                                        &mut *bwd_matrix_ptr,
-                                        &mut *bwd_buffer_ptr,
-                                        &mut *bwd_size_ptr,
-                                        &mut *bwd_dirty_ptr,
-                                        &mut (*next_ptr).spk,
-                                        &mut (*cur_ptr).spk,
-                                        &mut (*next_ptr).x_trace,
-                                        &mut (*cur_ptr).x_trace,
-                                        pre_spikes,
-                                        post_spikes,
-                                        pre_trace,
-                                        post_trace,
-                                        eta,
-                                        self.stdp.w_min,
-                                        self.stdp.w_max,
-                                        rule,
-                                    )
-                                };
-                                if rec_before.is_some() {
-                                    if l < self.cl_w_hh_rec.len() {
-                                        let rec_matrix_ptr =
-                                            &mut self.w_hh_rec[l] as *mut Array2<f64>;
-                                        let rec_buffer_ptr =
-                                            &mut self.cl_w_hh_rec[l] as *mut Option<Buffer<f64>>;
-                                        let rec_size_ptr =
-                                            &mut self.cl_w_hh_rec_sizes[l] as *mut usize;
-                                        let rec_dirty_ptr =
-                                            &mut self.cl_w_hh_rec_dirty[l] as *mut bool;
-                                        let spk_ptr =
-                                            unsafe { &mut (*cur_ptr).spk as *mut Buffer<i8> };
-                                        let trace_ptr =
-                                            unsafe { &mut (*cur_ptr).x_trace as *mut Buffer<f64> };
-                                        let spikes = self.last_spk_h[l].as_slice().unwrap_or(&[]);
-                                        let traces = self.x_pre_h[l].as_slice().unwrap_or(&[]);
-                                        let post_traces =
-                                            self.x_post_h[l].as_slice().unwrap_or(&[]);
-                                        rec_ok = unsafe {
-                                            Self::run_cl_plasticity_matrix(
-                                                cl,
-                                                &mut *rec_matrix_ptr,
-                                                &mut *rec_buffer_ptr,
-                                                &mut *rec_size_ptr,
-                                                &mut *rec_dirty_ptr,
-                                                &mut *spk_ptr,
-                                                &mut *spk_ptr,
-                                                &mut *trace_ptr,
-                                                &mut *trace_ptr,
-                                                spikes,
-                                                spikes,
-                                                traces,
-                                                post_traces,
-                                                eta,
-                                                self.stdp.w_min,
-                                                self.stdp.w_max,
-                                                rule,
-                                            )
-                                        };
-                                    }
-                                }
-                            }
+                            let fwd_ok = self.run_device_plasticity(
+                                &plasticity_step,
+                                PlasticMatrix::Fwd(l),
+                                &s_t,
+                                out_l,
+                            );
+                            let bwd_ok = fwd_ok
+                                && self.run_device_plasticity(
+                                    &plasticity_step,
+                                    PlasticMatrix::Bwd(l),
+                                    &s_t,
+                                    out_l,
+                                );
+                            let rec_ok = bwd_ok
+                                && (rec_before.is_none()
+                                    || self.run_device_plasticity(
+                                        &plasticity_step,
+                                        PlasticMatrix::Rec(l),
+                                        &s_t,
+                                        out_l,
+                                    ));
                             hidden_gpu_complete = fwd_ok && bwd_ok && rec_ok;
-                            if !hidden_gpu_complete {
+                            if hidden_gpu_complete {
+                                self.note_device_stage("hidden_weight_plasticity");
+                            } else {
+                                self.log_gpu_cpu_fallback("hidden_weight_plasticity");
                                 self.w_hh_fwd[l] = fwd_before;
                                 self.w_hh_bwd[l] = bwd_before;
                                 if let Some(rec) = rec_before {
                                     self.w_hh_rec[l] = rec;
                                 }
-                                self.cl_w_hh_fwd_dirty[l] = true;
-                                self.cl_w_hh_bwd_dirty[l] = true;
-                                if l < self.cl_w_hh_rec_dirty.len() {
-                                    self.cl_w_hh_rec_dirty[l] = true;
-                                }
+                                self.mark_cl_weight_matrices_dirty();
                             }
                         }
-                        if hidden_gpu_complete {
-                        } else if can_parallel_matrix(
-                            num_current_layer_neurons,
-                            num_next_layer_neurons,
-                        ) {
-                            let learning = self.learning;
-                            let w_min = self.stdp.w_min;
-                            let w_max = self.stdp.w_max;
-                            let last_spk_cur = self.last_spk_h[l].as_slice().unwrap();
-                            let last_spk_next = self.last_spk_h[l + 1].as_slice().unwrap();
-                            let x_pre_cur = self.x_pre_h[l].as_slice().unwrap();
-                            let x_pre_next = self.x_pre_h[l + 1].as_slice().unwrap();
-                            let x_post_cur = self.x_post_h[l].as_slice().unwrap();
-                            let x_post_next = self.x_post_h[l + 1].as_slice().unwrap();
-
-                            self.w_hh_fwd[l]
-                                .axis_iter_mut(ndarray::Axis(0))
-                                .into_par_iter()
-                                .enumerate()
-                                .for_each(|(j, mut row)| {
-                                    let post = if last_spk_next[j] != 0 { 1.0 } else { 0.0 };
-                                    let x_post = x_post_next[j];
-                                    if post == 0.0
-                                        && x_post <= 1e-6
-                                        && !matches!(learning, Learning::Hebb | Learning::Oja)
-                                    {
-                                        return;
-                                    }
-                                    for i in 0..num_current_layer_neurons {
-                                        let pre = if last_spk_cur[i] != 0 { 1.0 } else { 0.0 };
-                                        let dw = weight_delta(
-                                            runner_plasticity_rule(learning),
-                                            eta,
-                                            pre,
-                                            post,
-                                            x_pre_cur[i],
-                                            x_post,
-                                            row[i],
-                                        );
-                                        row[i] = apply_weight_delta(row[i], dw, w_min, w_max);
-                                    }
-                                });
-
-                            self.w_hh_bwd[l]
-                                .axis_iter_mut(ndarray::Axis(0))
-                                .into_par_iter()
-                                .enumerate()
-                                .for_each(|(i, mut row)| {
-                                    let pre = if last_spk_cur[i] != 0 { 1.0 } else { 0.0 };
-                                    let x_post = x_post_cur[i];
-                                    if pre == 0.0
-                                        && x_post <= 1e-6
-                                        && !matches!(learning, Learning::Hebb | Learning::Oja)
-                                    {
-                                        return;
-                                    }
-                                    for j in 0..num_next_layer_neurons {
-                                        let post = if last_spk_next[j] != 0 { 1.0 } else { 0.0 };
-                                        let dw = weight_delta(
-                                            runner_plasticity_rule(learning),
-                                            eta,
-                                            post,
-                                            pre,
-                                            x_pre_next[j],
-                                            x_post,
-                                            row[j],
-                                        );
-                                        row[j] = apply_weight_delta(row[j], dw, w_min, w_max);
-                                    }
-                                });
-                        } else {
-                            for j in 0..num_next_layer_neurons {
-                                for i in 0..num_current_layer_neurons {
-                                    let pre = if self
-                                        .last_spk_h
-                                        .get(l)
-                                        .and_then(|v| v.get(i))
-                                        .copied()
-                                        .unwrap_or(0)
-                                        != 0
-                                    {
-                                        1.0
-                                    } else {
-                                        0.0
-                                    };
-                                    let post = if self
-                                        .last_spk_h
-                                        .get(l + 1)
-                                        .and_then(|v| v.get(j))
-                                        .copied()
-                                        .unwrap_or(0)
-                                        != 0
-                                    {
-                                        1.0
-                                    } else {
-                                        0.0
-                                    };
-                                    let dwf = weight_delta(
-                                        runner_plasticity_rule(self.learning),
-                                        eta,
-                                        pre,
-                                        post,
-                                        self.x_pre_h
-                                            .get(l)
-                                            .and_then(|v| v.get(i))
-                                            .copied()
-                                            .unwrap_or(0.0),
-                                        self.x_post_h
-                                            .get(l + 1)
-                                            .and_then(|v| v.get(j))
-                                            .copied()
-                                            .unwrap_or(0.0),
-                                        self.w_hh_fwd
-                                            .get(l)
-                                            .and_then(|m| m.get((j, i)))
-                                            .copied()
-                                            .unwrap_or(0.0),
-                                    );
-                                    if let Some(w) =
-                                        self.w_hh_fwd.get_mut(l).and_then(|m| m.get_mut((j, i)))
-                                    {
-                                        *w = apply_weight_delta(
-                                            *w,
-                                            dwf,
-                                            self.stdp.w_min,
-                                            self.stdp.w_max,
-                                        );
-                                    }
-                                    let dwb = weight_delta(
-                                        runner_plasticity_rule(self.learning),
-                                        eta,
-                                        post,
-                                        pre,
-                                        self.x_pre_h
-                                            .get(l + 1)
-                                            .and_then(|v| v.get(j))
-                                            .copied()
-                                            .unwrap_or(0.0),
-                                        self.x_post_h
-                                            .get(l)
-                                            .and_then(|v| v.get(i))
-                                            .copied()
-                                            .unwrap_or(0.0),
-                                        self.w_hh_bwd
-                                            .get(l)
-                                            .and_then(|m| m.get((i, j)))
-                                            .copied()
-                                            .unwrap_or(0.0),
-                                    );
-                                    if let Some(w) =
-                                        self.w_hh_bwd.get_mut(l).and_then(|m| m.get_mut((i, j)))
-                                    {
-                                        *w = apply_weight_delta(
-                                            *w,
-                                            dwb,
-                                            self.stdp.w_min,
-                                            self.stdp.w_max,
-                                        );
-                                    }
-                                }
-                            }
-                        }
-                        if !hidden_gpu_complete && l < self.w_hh_rec.len() {
-                            let (rows, cols) = self.w_hh_rec[l].dim();
-                            for row in 0..rows {
-                                for col in 0..cols {
-                                    let pre = if self.last_spk_h[l][col] != 0 {
-                                        1.0
-                                    } else {
-                                        0.0
-                                    };
-                                    let post = if self.last_spk_h[l][row] != 0 {
-                                        1.0
-                                    } else {
-                                        0.0
-                                    };
-                                    let dw = weight_delta(
-                                        runner_plasticity_rule(self.learning),
-                                        eta,
-                                        pre,
-                                        post,
-                                        self.x_pre_h[l][col],
-                                        self.x_post_h[l][row],
-                                        self.w_hh_rec[l][(row, col)],
-                                    );
-                                    self.w_hh_rec[l][(row, col)] = apply_weight_delta(
-                                        self.w_hh_rec[l][(row, col)],
-                                        dw,
-                                        self.stdp.w_min,
-                                        self.stdp.w_max,
-                                    );
-                                }
-                            }
-                        }
+                        // Without the device route (morphology or delays, a
+                        // rule other than STDP/AARNN, or a layer pair with an
+                        // empty side) the hidden matrices learn on the
+                        // reference: counted, not silent.
                         #[cfg(feature = "opencl")]
+                        if !hidden_device_route && self.counts_device_stages() {
+                            self.log_gpu_cpu_fallback("hidden_weight_plasticity");
+                        }
                         if !hidden_gpu_complete {
-                            if l < self.cl_w_hh_fwd_dirty.len() {
-                                self.cl_w_hh_fwd_dirty[l] = true;
-                            }
-                            if l < self.cl_w_hh_bwd_dirty.len() {
-                                self.cl_w_hh_bwd_dirty[l] = true;
-                            }
-                            if l < self.cl_w_hh_rec_dirty.len() {
-                                self.cl_w_hh_rec_dirty[l] = true;
+                            for matrix in [
+                                PlasticMatrix::Fwd(l),
+                                PlasticMatrix::Bwd(l),
+                                PlasticMatrix::Rec(l),
+                            ] {
+                                self.apply_cpu_plasticity_matrix(
+                                    &plasticity_step,
+                                    matrix,
+                                    &s_t,
+                                    in_l,
+                                    out_l,
+                                );
                             }
                         }
                     }
@@ -20219,207 +20577,75 @@ impl Runner {
                     // never learned its recurrent wiring).
                     if num_hidden_layers > 0 && num_hidden_layers - 1 < self.w_hh_rec.len() {
                         let last = num_hidden_layers - 1;
-                        let (act_h_now, _) = self.plasticity_activity();
-                        let rule = runner_plasticity_rule(self.learning);
-                        let rec = self.recurrent_plasticity_proposals(last, rule, eta, &act_h_now);
-                        commit_weight_proposals(
-                            &mut self.w_hh_rec[last],
-                            &rec,
-                            self.stdp.w_min,
-                            self.stdp.w_max,
-                        )
-                        .expect("recurrent plasticity proposals must commit atomically");
+                        #[cfg_attr(not(feature = "opencl"), allow(unused_mut))]
+                        let mut gpu_success = false;
                         #[cfg(feature = "opencl")]
-                        if last < self.cl_w_hh_rec_dirty.len() {
-                            self.cl_w_hh_rec_dirty[last] = true;
+                        let last_device_route =
+                            matches!(self.learning, Learning::Stdp | Learning::Aarnn)
+                                && self.cl.is_some()
+                                && !self.net.use_morphology
+                                && !self.net.use_aarnn_delays
+                                && self.layer_size(last) > 0;
+                        #[cfg(feature = "opencl")]
+                        if last_device_route {
+                            let rec_before = self.w_hh_rec[last].clone();
+                            gpu_success = self.run_device_plasticity(
+                                &plasticity_step,
+                                PlasticMatrix::Rec(last),
+                                &s_t,
+                                out_l,
+                            );
+                            if gpu_success {
+                                self.note_device_stage("last_recurrent_weight_plasticity");
+                            } else {
+                                self.log_gpu_cpu_fallback("last_recurrent_weight_plasticity");
+                                self.w_hh_rec[last] = rec_before;
+                                self.mark_cl_weight_matrices_dirty();
+                            }
+                        }
+                        // Without the device route (as above, or an empty last
+                        // layer): counted, not silent.
+                        #[cfg(feature = "opencl")]
+                        if !last_device_route && self.counts_device_stages() {
+                            self.log_gpu_cpu_fallback("last_recurrent_weight_plasticity");
+                        }
+                        if !gpu_success {
+                            self.apply_cpu_plasticity_matrix(
+                                &plasticity_step,
+                                PlasticMatrix::Rec(last),
+                                &s_t,
+                                in_l,
+                                out_l,
+                            );
                         }
                     }
                     // W_out uses out_l layer
                     if self.is_output_stage_assigned(out_l) {
-                        let out_conn_layer = out_l;
-                        let num_last_layer_neurons = self.layer_size(out_conn_layer);
                         #[cfg_attr(not(feature = "opencl"), allow(unused_mut))]
                         let mut gpu_success = false;
                         #[cfg(feature = "opencl")]
-                        if self.cl.is_some() {
-                            if num_last_layer_neurons > 0 && num_output_neurons > 0 {
-                                let weights_ready = self.sync_cl_w_out_to_gpu();
-
-                                if let Some(ref cl) = self.cl {
-                                    let cl_out_opt = self.cl_w_out.as_ref();
-                                    let buf_last_ptr = if let Some(Some(b)) =
-                                        self.cl_buffers_h.get_mut(out_conn_layer)
-                                    {
-                                        Some(b as *mut CLBuffers)
-                                    } else {
-                                        None
-                                    };
-                                    let buf_o_ptr =
-                                        self.cl_buffer_o.as_mut().map(|b| b as *mut CLBuffers);
-
-                                    if let (Some(cl_out), Some(buf_last_p), Some(buf_o_p)) =
-                                        (cl_out_opt, buf_last_ptr, buf_o_ptr)
-                                    {
-                                        gpu_success = weights_ready;
-                                        let buf_last = unsafe { &mut *buf_last_p };
-                                        let buf_o = unsafe { &mut *buf_o_p };
-
-                                        let rule = match self.learning {
-                                            Learning::Stdp | Learning::Aarnn => 0i32,
-                                            Learning::Hebb => 1i32,
-                                            Learning::Oja => 2i32,
-                                        };
-
-                                        // Ensure traces are synced
-                                        unsafe {
-                                            if let (Some(s1), Some(s2)) = (
-                                                self.x_post_h[out_conn_layer].as_slice(),
-                                                self.x_post_o.as_slice(),
-                                            ) {
-                                                if let Err(e) = cl.queue.enqueue_write_buffer(
-                                                    &mut buf_last.x_trace,
-                                                    CL_TRUE,
-                                                    0,
-                                                    s1,
-                                                    &[],
-                                                ) {
-                                                    nm_log!(
-                                                        "[warn] OpenCL learning out last_trace write failed: {:?}",
-                                                        e
-                                                    );
-                                                    gpu_success = false;
-                                                }
-                                                if gpu_success {
-                                                    if let Err(e) = cl.queue.enqueue_write_buffer(
-                                                        &mut buf_o.x_trace,
-                                                        CL_TRUE,
-                                                        0,
-                                                        s2,
-                                                        &[],
-                                                    ) {
-                                                        nm_log!(
-                                                            "[warn] OpenCL learning out o_trace write failed: {:?}",
-                                                            e
-                                                        );
-                                                        gpu_success = false;
-                                                    }
-                                                }
-                                            } else {
-                                                gpu_success = false;
-                                            }
-                                        }
-
-                                        if gpu_success {
-                                            let kernel_plasticity =
-                                                cl.kernel_plasticity_update.lock().unwrap();
-                                            unsafe {
-                                                let launch = ExecuteKernel::new(&kernel_plasticity)
-                                                    .set_arg(cl_out)
-                                                    .set_arg(&buf_last.spk)
-                                                    .set_arg(&buf_o.spk)
-                                                    .set_arg(&buf_last.x_trace)
-                                                    .set_arg(&buf_o.x_trace)
-                                                    .set_arg(&eta)
-                                                    .set_arg(&self.stdp.w_min)
-                                                    .set_arg(&self.stdp.w_max)
-                                                    .set_arg(&(num_last_layer_neurons as i32))
-                                                    .set_arg(&(num_output_neurons as i32))
-                                                    .set_arg(&rule)
-                                                    .set_global_work_sizes(&[
-                                                        num_output_neurons,
-                                                        num_last_layer_neurons,
-                                                    ])
-                                                    .enqueue_nd_range(&cl.queue);
-                                                if let Err(e) = launch {
-                                                    nm_log!(
-                                                        "[warn] OpenCL out plasticity kernel failed: {:?}",
-                                                        e
-                                                    );
-                                                    gpu_success = false;
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                            }
+                        if self.cl.is_some() && self.layer_size(out_l) > 0 && num_output_neurons > 0
+                        {
+                            gpu_success = self.run_device_plasticity(
+                                &plasticity_step,
+                                PlasticMatrix::Out,
+                                &s_t,
+                                out_l,
+                            );
                         }
-
                         #[cfg(feature = "opencl")]
                         if gpu_success {
-                            gpu_success = self.sync_cl_w_out_from_gpu();
+                            self.note_device_stage("output_weight_plasticity");
                         }
-
                         if !gpu_success {
                             self.log_gpu_cpu_fallback("output_weight_plasticity");
-                            if can_parallel_matrix(num_output_neurons, num_last_layer_neurons) {
-                                let w_min = self.stdp.w_min;
-                                let w_max = self.stdp.w_max;
-                                let learning = self.learning;
-                                let last_spk_h_last =
-                                    self.last_spk_h[out_conn_layer].as_slice().unwrap();
-                                let last_spk_o = self.last_spk_o.as_slice().unwrap();
-                                let x_post_o = self.x_post_o.as_slice().unwrap();
-                                let x_pre_h_last = self.x_pre_h[out_conn_layer].as_slice().unwrap();
-
-                                self.w_out
-                                    .axis_iter_mut(ndarray::Axis(0))
-                                    .into_par_iter()
-                                    .enumerate()
-                                    .for_each(|(k, mut row)| {
-                                        let post = if last_spk_o[k] != 0 { 1.0 } else { 0.0 };
-                                        let x_post = x_post_o[k];
-                                        if post == 0.0
-                                            && x_post <= 1e-6
-                                            && !matches!(learning, Learning::Hebb | Learning::Oja)
-                                        {
-                                            return;
-                                        }
-                                        for j in 0..num_last_layer_neurons {
-                                            let pre =
-                                                if last_spk_h_last[j] != 0 { 1.0 } else { 0.0 };
-                                            let dw = weight_delta(
-                                                runner_plasticity_rule(learning),
-                                                eta,
-                                                pre,
-                                                post,
-                                                x_pre_h_last[j],
-                                                x_post,
-                                                row[j],
-                                            );
-                                            row[j] = apply_weight_delta(row[j], dw, w_min, w_max);
-                                        }
-                                    });
-                            } else {
-                                for k in 0..num_output_neurons {
-                                    for j in 0..num_last_layer_neurons {
-                                        let pre = if self.last_spk_h[out_conn_layer][j] != 0 {
-                                            1.0
-                                        } else {
-                                            0.0
-                                        };
-                                        let post = if self.last_spk_o[k] != 0 { 1.0 } else { 0.0 };
-                                        let dw = weight_delta(
-                                            runner_plasticity_rule(self.learning),
-                                            eta,
-                                            pre,
-                                            post,
-                                            self.x_pre_h[out_conn_layer][j],
-                                            self.x_post_o[k],
-                                            self.w_out[(k, j)],
-                                        );
-                                        self.w_out[(k, j)] = apply_weight_delta(
-                                            self.w_out[(k, j)],
-                                            dw,
-                                            self.stdp.w_min,
-                                            self.stdp.w_max,
-                                        );
-                                    }
-                                }
-                            }
-                            #[cfg(feature = "opencl")]
-                            {
-                                self.cl_w_out_dirty = true;
-                            }
+                            self.apply_cpu_plasticity_matrix(
+                                &plasticity_step,
+                                PlasticMatrix::Out,
+                                &s_t,
+                                in_l,
+                                out_l,
+                            );
                         }
                     }
                     #[cfg(all(feature = "morpho", feature = "growth3d"))]
@@ -21303,7 +21529,7 @@ impl Runner {
                 }
             }
 
-            let samples_per_axis = ((tries as f32).cbrt().ceil() as i32).clamp(7, 13);
+            let samples_per_axis = (libm::cbrtf(tries as f32).ceil() as i32).clamp(7, 13);
             let step = if samples_per_axis <= 1 {
                 2.0
             } else {
@@ -23807,6 +24033,10 @@ impl Runner {
             };
         }
         self.w_hh_rec[0] = new_rec;
+        // The matrices were reshaped: the device copies are stale (do not
+        // rely on the element-count check in `run_cl_plasticity_matrix`).
+        #[cfg(feature = "opencl")]
+        self.mark_cl_weight_matrices_dirty();
 
         // 5) Update config H to reflect dynamic growth (keeps loops consistent for L==1)
         self.net.num_hidden_per_layer_initial = new_h_size;
@@ -25006,6 +25236,11 @@ impl Runner {
                 }
             }
         }
+        // The layer set changed (the output matrix now reads a new last
+        // layer): mark every device copy stale rather than rely on the
+        // element-count check in `run_cl_plasticity_matrix`.
+        #[cfg(feature = "opencl")]
+        self.mark_cl_weight_matrices_dirty();
     }
 
     #[cfg(feature = "growth3d")]
@@ -25452,7 +25687,10 @@ impl Runner {
         #[cfg(feature = "opencl")]
         let gpu_candidate_masks: Vec<Option<Vec<i8>>> = (0..num_hidden_layers)
             .map(|layer| {
-                let cl = self.cl.clone()?;
+                let cl = self
+                    .cl_any
+                    .clone()
+                    .filter(|cl| cl.certifies(&[crate::cl_compute::GpuKernel::GrowthCandidates]))?;
                 let rates = self.rate_h.get(layer)?;
                 let since = self.since_growth_ms.get(layer)?;
                 cl.growth_candidates(
@@ -27640,7 +27878,8 @@ pub(crate) fn implicit_gap_currents(routes: &[Vec<(usize, f64)>], v: &[f64], dt:
     let mut p = r.clone();
     let mut rr: f64 = r.iter().map(|a| a * a).sum();
     let scale = v[..n].iter().fold(1.0f64, |m, a| m.max(a.abs()));
-    let tol = (1.0e-12 * scale).powi(2) * n as f64;
+    let tol_root = 1.0e-12 * scale;
+    let tol = tol_root * tol_root * n as f64;
     let mut ap = vec![0.0; n];
     for _ in 0..(4 * n).max(50) {
         if rr <= tol {
@@ -28302,8 +28541,15 @@ impl Runner {
         if self.net.aarnn_plasticity_enabled && self.stdp.eta != 0.0 {
             return Some("plasticity is enabled");
         }
+        // A runner takes the global manager at its first step (and never
+        // once partition-stored, see `device_blocker`). Asking must not
+        // start the accelerator.
         #[cfg(feature = "opencl")]
-        if self.cl.is_some() {
+        if self.cl.is_some()
+            || (self.cl_follows_global
+                && crate::cl_compute::core_pipeline(crate::cl_compute::started_global_cl_manager())
+                    .is_some())
+        {
             return Some("an OpenCL device holds the full matrices");
         }
         None
@@ -28402,6 +28648,11 @@ impl Runner {
         self.w_hh_fwd = w_fwd;
         self.w_hh_bwd = w_bwd;
         self.w_out = w_out;
+        // The matrices now hold only this shard's rows: mark every device
+        // copy stale rather than rely on the element-count check in
+        // `run_cl_plasticity_matrix`.
+        #[cfg(feature = "opencl")]
+        self.mark_cl_weight_matrices_dirty();
         // The implicit electrical solve uses the sparse routes of the whole
         // layer; the dense conductance matrix is not needed after import.
         self.w_gap = Vec::new();
@@ -29269,6 +29520,1150 @@ mod tests {
         assert!(resolve_morpho_async_enabled(None, Some(true), false));
     }
 
+    /// The raw state of a runner, field by field: every f64 as its bits
+    /// (no serialisation, which would lose NaN and infinities), spikes and
+    /// refractory counters as integers.
+    #[cfg(feature = "opencl")]
+    fn runner_state_bits(r: &Runner) -> Vec<(String, Vec<u64>)> {
+        fn one(out: &mut Vec<(String, Vec<u64>)>, name: &str, a: &Array1<f64>) {
+            out.push((name.to_string(), a.iter().map(|v| v.to_bits()).collect()));
+        }
+        fn layers(out: &mut Vec<(String, Vec<u64>)>, name: &str, a: &[Array1<f64>]) {
+            for (l, v) in a.iter().enumerate() {
+                one(out, &format!("{name}[{l}]"), v);
+            }
+        }
+        /// Row-major; the name carries the shape, so a flat index in a
+        /// divergence report reads as row = index / cols.
+        fn matrix(out: &mut Vec<(String, Vec<u64>)>, name: &str, m: &Array2<f64>) {
+            let (rows, cols) = m.dim();
+            out.push((
+                format!("{name}({rows}x{cols})"),
+                m.iter().map(|v| v.to_bits()).collect(),
+            ));
+        }
+        let mut out = Vec::new();
+        layers(&mut out, "v_h", &r.v_h);
+        if let Some(u) = &r.u_h {
+            layers(&mut out, "u_h", u);
+        }
+        one(&mut out, "v_o", &r.v_o);
+        if let Some(u) = &r.u_o {
+            one(&mut out, "u_o", u);
+        }
+        layers(&mut out, "syn_ampa_h", &r.syn_ampa_h);
+        layers(&mut out, "syn_nmda_h", &r.syn_nmda_h);
+        layers(&mut out, "syn_gaba_h", &r.syn_gaba_h);
+        one(&mut out, "syn_ampa_o", &r.syn_ampa_o);
+        one(&mut out, "syn_nmda_o", &r.syn_nmda_o);
+        one(&mut out, "syn_gaba_o", &r.syn_gaba_o);
+        layers(&mut out, "thr_offset_h", &r.thr_offset_h);
+        one(&mut out, "thr_offset_o", &r.thr_offset_o);
+        layers(&mut out, "rate_ema_h", &r.rate_ema_h);
+        one(&mut out, "rate_ema_o", &r.rate_ema_o);
+        one(&mut out, "stp_u_s", &r.stp_u_s);
+        one(&mut out, "stp_x_s", &r.stp_x_s);
+        layers(&mut out, "stp_u_h", &r.stp_u_h);
+        layers(&mut out, "stp_x_h", &r.stp_x_h);
+        one(&mut out, "x_pre_in", &r.x_pre_in);
+        layers(&mut out, "x_pre_h", &r.x_pre_h);
+        layers(&mut out, "x_post_h", &r.x_post_h);
+        one(&mut out, "x_post_o", &r.x_post_o);
+        layers(&mut out, "dend_ca_h", &r.dend_ca_h);
+        layers(&mut out, "dend_plateau_h", &r.dend_plateau_h);
+        matrix(&mut out, "w_in", &r.w_in);
+        for (l, m) in r.w_hh_fwd.iter().enumerate() {
+            matrix(&mut out, &format!("w_hh_fwd[{l}]"), m);
+        }
+        for (l, m) in r.w_hh_bwd.iter().enumerate() {
+            matrix(&mut out, &format!("w_hh_bwd[{l}]"), m);
+        }
+        for (l, m) in r.w_hh_rec.iter().enumerate() {
+            matrix(&mut out, &format!("w_hh_rec[{l}]"), m);
+        }
+        matrix(&mut out, "w_out", &r.w_out);
+        for (l, m) in r.w_gap.iter().enumerate() {
+            matrix(&mut out, &format!("w_gap[{l}]"), m);
+        }
+        for (l, s) in r.last_spk_h.iter().enumerate() {
+            out.push((
+                format!("last_spk_h[{l}]"),
+                s.iter().map(|&v| v as u8 as u64).collect(),
+            ));
+        }
+        out.push((
+            "last_spk_o".into(),
+            r.last_spk_o.iter().map(|&v| v as u8 as u64).collect(),
+        ));
+        fn ints(out: &mut Vec<(String, Vec<u64>)>, name: &str, a: &Array1<i32>) {
+            out.push((
+                name.to_string(),
+                a.iter().map(|&x| x as u32 as u64).collect(),
+            ));
+        }
+        fn spikes(out: &mut Vec<(String, Vec<u64>)>, name: &str, a: &Array1<i8>) {
+            out.push((
+                name.to_string(),
+                a.iter().map(|&v| v as u8 as u64).collect(),
+            ));
+        }
+        if let Some(refr) = &r.izh_refr_h {
+            for (l, v) in refr.iter().enumerate() {
+                ints(&mut out, &format!("izh_refr_h[{l}]"), v);
+            }
+        }
+        if let Some(refr) = &r.izh_refr_o {
+            ints(&mut out, "izh_refr_o", refr);
+        }
+        if let Some(refr) = &r.refr_h {
+            for (l, v) in refr.iter().enumerate() {
+                ints(&mut out, &format!("refr_h[{l}]"), v);
+            }
+        }
+        if let Some(refr) = &r.refr_o {
+            ints(&mut out, "refr_o", refr);
+        }
+        // Spike histories (the delay lines the next steps read).
+        for (l, history) in r.spk_hist_h.iter().enumerate() {
+            for (age, frame) in history.iter().enumerate() {
+                spikes(&mut out, &format!("spk_hist_h[{l}][{age}]"), frame);
+            }
+        }
+        for (age, frame) in r.spk_hist_s.iter().enumerate() {
+            spikes(&mut out, &format!("spk_hist_s[{age}]"), frame);
+        }
+        for (age, frame) in r.spk_hist_o.iter().enumerate() {
+            spikes(&mut out, &format!("spk_hist_o[{age}]"), frame);
+        }
+        // Neuromodulator levels (f32, widened losslessly so the zero and
+        // NaN rule applies) and the presynaptic release factor.
+        out.push((
+            "neuromodulators".into(),
+            [
+                r.neuromod_dopamine,
+                r.neuromod_ach,
+                r.neuromod_serotonin,
+                r.neuromod_noradrenaline,
+            ]
+            .iter()
+            .map(|&level| f64::from(level).to_bits())
+            .collect(),
+        ));
+        out.push((
+            "neuromod_release_factor".into(),
+            vec![r.neuromod_release_factor.to_bits()],
+        ));
+        // The released synapses of the last step, in order (a device
+        // release mask once dropped these: 9 on the CPU, 0 on the device).
+        #[cfg(all(feature = "morpho", feature = "growth3d"))]
+        {
+            use crate::morphology::ReleasedKind;
+            let events = r
+                .released_events
+                .iter()
+                .flat_map(|event| {
+                    let (kind, layer) = match event.kind {
+                        ReleasedKind::In => (0, 0),
+                        ReleasedKind::Fwd { layer } => (1, layer),
+                        ReleasedKind::Bwd { layer } => (2, layer),
+                        ReleasedKind::HiddenRec { layer } => (3, layer),
+                        ReleasedKind::Out => (4, 0),
+                    };
+                    [
+                        kind,
+                        layer as u64,
+                        event.pre_layer as u64,
+                        event.post_layer as u64,
+                        event.pre_id as u64,
+                        event.post_id as u64,
+                        event.syn_idx.map_or(u64::MAX, |i| i as u64),
+                    ]
+                })
+                .collect();
+            out.push(("released_events".into(), events));
+        }
+        out
+    }
+
+    /// Walk two exported snapshots in step (everything a snapshot holds:
+    /// morphology, histories, neuromodulation, ...): integers must be
+    /// equal, other numbers agree bit for bit or both be zero (the sign of
+    /// a zero is not reproducible even on the CPU). JSON writes NaN and the
+    /// infinities as null, so [`runner_state_bits`] compares the state
+    /// arrays by raw bits as well.
+    #[cfg(feature = "opencl")]
+    fn assert_snapshots_bit_exact(path: &str, device: &serde_json::Value, cpu: &serde_json::Value) {
+        use serde_json::Value;
+        match (device, cpu) {
+            (Value::Number(a), Value::Number(b)) if a.is_f64() || b.is_f64() => {
+                let (a, b) = (a.as_f64().unwrap(), b.as_f64().unwrap());
+                assert!(
+                    a.to_bits() == b.to_bits() || (a == 0.0 && b == 0.0),
+                    "{path}: device {a:e} ({:#018x}), cpu {b:e} ({:#018x})",
+                    a.to_bits(),
+                    b.to_bits()
+                );
+            }
+            (Value::Array(a), Value::Array(b)) => {
+                assert_eq!(a.len(), b.len(), "{path}: lengths differ");
+                for (index, (a, b)) in a.iter().zip(b).enumerate() {
+                    assert_snapshots_bit_exact(&format!("{path}[{index}]"), a, b);
+                }
+            }
+            (Value::Object(a), Value::Object(b)) => {
+                assert_eq!(
+                    a.keys().collect::<Vec<_>>(),
+                    b.keys().collect::<Vec<_>>(),
+                    "{path}: keys differ"
+                );
+                for (key, a) in a {
+                    assert_snapshots_bit_exact(&format!("{path}.{key}"), a, &b[key]);
+                }
+            }
+            (a, b) => assert_eq!(a, b, "{path}"),
+        }
+    }
+
+    /// Two runners' raw state agrees field by field: the same bits, or both
+    /// NaN, or both zero (the gate's rule: NaN payloads and the sign of a
+    /// zero are not reproducible even on the CPU).
+    #[cfg(feature = "opencl")]
+    fn assert_runner_state_bit_exact(label: &str, device: &Runner, cpu: &Runner) {
+        if let Some(report) = first_state_divergence(device, cpu) {
+            panic!("{label}: {report}");
+        }
+    }
+
+    /// The first field (layer in brackets) and index where two runners' raw
+    /// state differs, with both values as numbers and raw bits; `None` when
+    /// they agree (the same bits, both NaN, or both zero).
+    #[cfg(feature = "opencl")]
+    fn first_state_divergence(device: &Runner, cpu: &Runner) -> Option<String> {
+        let (device, cpu) = (runner_state_bits(device), runner_state_bits(cpu));
+        if device.len() != cpu.len() {
+            return Some(format!(
+                "field count: device {}, cpu {}",
+                device.len(),
+                cpu.len()
+            ));
+        }
+        for ((name, a), (cpu_name, b)) in device.iter().zip(&cpu) {
+            if name != cpu_name {
+                return Some(format!("fields: device {name}, cpu {cpu_name}"));
+            }
+            if a.len() != b.len() {
+                return Some(format!(
+                    "{name}: device length {}, cpu length {}",
+                    a.len(),
+                    b.len()
+                ));
+            }
+            for (index, (&a, &b)) in a.iter().zip(b).enumerate() {
+                let (x, y) = (f64::from_bits(a), f64::from_bits(b));
+                let same = a == b || (x.is_nan() && y.is_nan()) || (x == 0.0 && y == 0.0);
+                if !same {
+                    return Some(format!(
+                        "{name}[{index}]: device {x:e} ({a:#018x}), cpu {y:e} ({b:#018x})"
+                    ));
+                }
+            }
+        }
+        None
+    }
+
+    /// Give every cell the network's own biology (the per-cell type
+    /// profile makes AARNN transitions heterogeneous, which only the CPU
+    /// reference serves).
+    #[cfg(feature = "opencl")]
+    fn make_bio_homogeneous(r: &mut Runner) {
+        #[cfg(feature = "growth3d")]
+        {
+            let reference = r.net.aarnn_bio.clone();
+            for bio in r.bio_h.iter_mut().flatten() {
+                *bio = reference.clone();
+            }
+            for bio in r.bio_s.iter_mut().chain(r.bio_o.iter_mut()) {
+                *bio = reference.clone();
+            }
+        }
+    }
+
+    /// One case of [`accelerated_runner_is_bit_exact_with_the_cpu_runner`].
+    #[cfg(feature = "opencl")]
+    #[derive(Clone, Copy)]
+    struct BitExactCase {
+        label: &'static str,
+        model: NeuronModel,
+        learning: Learning,
+        morphology: bool,
+        /// Every cell has the network's biology (else the per-cell
+        /// profile: heterogeneous).
+        homogeneous: bool,
+        /// Sensory input into layer 0 (else the profile's layer: the Human
+        /// profile's layer 1).
+        input_layer_0: bool,
+        plasticity: bool,
+        /// Layer 0's theta rhythm and perceptual-error drives on.
+        drives: bool,
+        /// Acetylcholine starts away from baseline and relaxes every step.
+        moving_ach: bool,
+        /// Adaptive threshold and refractory period off.
+        branches_off: bool,
+        /// Developmental growth on (unequal layer sizes).
+        growth: bool,
+        /// Morphology development on: a pass that makes and removes
+        /// synapses in the host matrices. It runs on the stepping thread
+        /// here and takes seconds, so one case keeps it (one pass, about
+        /// step 200) and the others keep their structure.
+        morpho_development: bool,
+        /// Row-sum synaptic scaling and Dale maintenance on (a slow pass
+        /// every 5 ms rewrites the host matrices between device learning
+        /// steps).
+        maintenance: bool,
+        /// Exactly the stages that must fall back to the CPU reference.
+        fallbacks: &'static [&'static str],
+        /// Stages that must have run on the device.
+        on_device: &'static [&'static str],
+    }
+
+    /// Morphology writes synapses into the host matrices between steps:
+    /// every device copy must be uploaded again before its next use (the
+    /// dense LIF bitwise case diverged by one new synapse's 0.05 at step 9).
+    #[test]
+    #[cfg(feature = "opencl")]
+    fn a_structural_change_marks_every_device_weight_matrix_dirty() {
+        let mut net = NetworkConfig::default();
+        net.num_sensory_neurons = 3;
+        net.num_hidden_layers = 3;
+        net.num_hidden_per_layer_initial = 4;
+        net.num_output_neurons = 2;
+        net.growth_enabled = false;
+        let flags = |r: &Runner| -> Vec<bool> {
+            [r.cl_w_in_dirty, r.cl_w_out_dirty]
+                .into_iter()
+                .chain(r.cl_w_hh_fwd_dirty.iter().copied())
+                .chain(r.cl_w_hh_bwd_dirty.iter().copied())
+                .chain(r.cl_w_hh_rec_dirty.iter().copied())
+                .collect()
+        };
+        for change in ["structure", "synapse"] {
+            let mut r = Runner::new(
+                LIFParams::default(),
+                STDPParams::default(),
+                net.clone(),
+                NeuronModel::Lif,
+                Learning::Stdp,
+            );
+            r.cl_w_in_dirty = false;
+            r.cl_w_out_dirty = false;
+            for dirty in r
+                .cl_w_hh_fwd_dirty
+                .iter_mut()
+                .chain(r.cl_w_hh_bwd_dirty.iter_mut())
+                .chain(r.cl_w_hh_rec_dirty.iter_mut())
+            {
+                *dirty = false;
+            }
+            assert_eq!(flags(&r).len(), 2 + 2 + 2 + 3, "{change}");
+            if change == "structure" {
+                r.note_structure_changed("structure_changed/test");
+            } else {
+                r.note_synapse_written(WeightMatrix::Fwd(0), 0);
+            }
+            assert!(
+                flags(&r).into_iter().all(|dirty| dirty),
+                "{change}: {:?}",
+                flags(&r)
+            );
+        }
+    }
+
+    /// Round-7 review item 3: writers that reshape the weight matrices (a
+    /// newborn layer-0 cell, a new hidden layer, a shard keeping only its
+    /// own rows) mark every device copy stale themselves, so a reshape that
+    /// keeps a matrix's element count cannot slip past the size check in
+    /// `run_cl_plasticity_matrix`.
+    #[test]
+    #[cfg(all(feature = "opencl", feature = "growth3d"))]
+    fn reshaping_writers_mark_every_device_weight_matrix_dirty() {
+        struct NoTransport;
+        impl NeuronShardExchange for NoTransport {
+            fn begin_step(&mut self, _header: &ShardStepHeader<'_>) {}
+            fn exchange(
+                &mut self,
+                _population: ShardPopulation,
+                _owned: std::ops::Range<usize>,
+                _spikes: &mut [i8],
+                _fields: &mut [&mut [f64]],
+            ) {
+            }
+            fn end_step(&mut self, _t: usize) {}
+            fn error(&self) -> Option<String> {
+                None
+            }
+        }
+        fn flags(r: &Runner) -> Vec<bool> {
+            [r.cl_w_in_dirty, r.cl_w_out_dirty]
+                .into_iter()
+                .chain(r.cl_w_hh_fwd_dirty.iter().copied())
+                .chain(r.cl_w_hh_bwd_dirty.iter().copied())
+                .chain(r.cl_w_hh_rec_dirty.iter().copied())
+                .collect()
+        }
+        fn clear(r: &mut Runner) {
+            r.cl_w_in_dirty = false;
+            r.cl_w_out_dirty = false;
+            for dirty in r
+                .cl_w_hh_fwd_dirty
+                .iter_mut()
+                .chain(r.cl_w_hh_bwd_dirty.iter_mut())
+                .chain(r.cl_w_hh_rec_dirty.iter_mut())
+            {
+                *dirty = false;
+            }
+        }
+
+        // A newborn layer-0 cell, then a new hidden layer.
+        let mut net = NetworkConfig::default();
+        net.num_hidden_layers = 2;
+        net.growth_enabled = true;
+        net.use_morphology = false;
+        let mut r = Runner::new(
+            LIFParams::default(),
+            STDPParams::default(),
+            net,
+            NeuronModel::Aarnn,
+            Learning::Aarnn,
+        );
+        r.net.use_morphology = false;
+        clear(&mut r);
+        let before = r.layer_size(0);
+        assert!(r.spawn_neuron_l0(0));
+        assert_eq!(r.layer_size(0), before + 1);
+        assert!(flags(&r).into_iter().all(|d| d), "spawn: {:?}", flags(&r));
+        let layers = r.net.num_hidden_layers;
+        // AARNN networks stop at 6 hidden layers.
+        assert!(layers < 5, "{layers} hidden layers");
+        r.net.max_layers = layers + 2;
+        clear(&mut r);
+        r.ensure_layer_exists(layers);
+        assert_eq!(r.net.num_hidden_layers, layers + 1);
+        assert!(
+            flags(&r).into_iter().all(|d| d),
+            "new layer: {:?}",
+            flags(&r)
+        );
+
+        // A neuron shard keeping only its own incoming rows.
+        let mut net = NetworkConfig::default();
+        net.num_sensory_neurons = 3;
+        net.num_hidden_layers = 2;
+        net.num_hidden_per_layer_initial = 4;
+        net.num_output_neurons = 2;
+        net.growth_enabled = false;
+        net.morpho_growth_enabled = false;
+        net.use_morphology = false;
+        net.aarnn_plasticity_enabled = false;
+        let mut shard = Runner::new(
+            LIFParams::default(),
+            STDPParams::default(),
+            net,
+            NeuronModel::Lif,
+            Learning::Stdp,
+        );
+        shard.cl_follows_global = false;
+        shard.neuron_shard = Some(NeuronShard {
+            index: 0,
+            count: 2,
+            exchange: Box::new(NoTransport),
+        });
+        clear(&mut shard);
+        shard.compact_to_shard_rows().expect("partition-stored");
+        assert!(shard.shard_rows.is_some());
+        assert!(
+            flags(&shard).into_iter().all(|d| d),
+            "shard rows: {:?}",
+            flags(&shard)
+        );
+    }
+
+    /// Round-5 review item 2: the slow maintenance pass (row-sum scaling
+    /// and Dale) rewrites the host matrices, so every device copy must be
+    /// re-uploaded before device plasticity learns on it again (it wrote
+    /// the stale device matrix back over the host, erasing the pass).
+    #[test]
+    #[cfg(feature = "opencl")]
+    fn a_slow_maintenance_pass_marks_every_device_weight_matrix_dirty() {
+        let mut net = NetworkConfig::default();
+        net.num_sensory_neurons = 3;
+        net.num_hidden_layers = 3;
+        net.num_hidden_per_layer_initial = 4;
+        net.num_output_neurons = 2;
+        net.growth_enabled = false;
+        net.aarnn_synaptic_scaling_strength = 0.05;
+        net.aarnn_synaptic_scaling_target = 1.0;
+        let mut r = Runner::new(
+            LIFParams::default(),
+            STDPParams::default(),
+            net,
+            NeuronModel::Aarnn,
+            Learning::Aarnn,
+        );
+        // Weights whose rows are off the scaling target (a fresh AARNN
+        // network starts with empty matrices).
+        for (k, w) in r
+            .w_hh_fwd
+            .iter_mut()
+            .chain(r.w_hh_bwd.iter_mut())
+            .chain(r.w_hh_rec.iter_mut())
+            .chain([&mut r.w_in, &mut r.w_out])
+            .enumerate()
+        {
+            w.fill(0.5 + 0.05 * k as f64);
+        }
+        let weights = |r: &Runner| -> Vec<Array2<f64>> {
+            [r.w_in.clone(), r.w_out.clone()]
+                .into_iter()
+                .chain(r.w_hh_fwd.iter().cloned())
+                .chain(r.w_hh_bwd.iter().cloned())
+                .chain(r.w_hh_rec.iter().cloned())
+                .collect()
+        };
+        let before = weights(&r);
+        r.cl_w_in_dirty = false;
+        r.cl_w_out_dirty = false;
+        for dirty in r
+            .cl_w_hh_fwd_dirty
+            .iter_mut()
+            .chain(r.cl_w_hh_bwd_dirty.iter_mut())
+            .chain(r.cl_w_hh_rec_dirty.iter_mut())
+        {
+            *dirty = false;
+        }
+        r.run_slow_maintenance_pass(5);
+        assert_ne!(weights(&r), before, "the pass should rescale some rows");
+        let flags: Vec<bool> = [r.cl_w_in_dirty, r.cl_w_out_dirty]
+            .into_iter()
+            .chain(r.cl_w_hh_fwd_dirty.iter().copied())
+            .chain(r.cl_w_hh_bwd_dirty.iter().copied())
+            .chain(r.cl_w_hh_rec_dirty.iter().copied())
+            .collect();
+        assert_eq!(flags.len(), 2 + 2 + 2 + 3);
+        assert!(flags.iter().all(|dirty| *dirty), "{flags:?}");
+    }
+
+    /// Round-6 review A: the structural Dale pass (end of a step with a
+    /// structural change) rewrites the host matrices, so every device copy
+    /// must be re-uploaded before device plasticity learns on it again.
+    #[test]
+    #[cfg(feature = "opencl")]
+    fn a_structural_dale_pass_marks_every_device_weight_matrix_dirty() {
+        let mut net = NetworkConfig::default();
+        net.num_sensory_neurons = 3;
+        net.num_hidden_layers = 3;
+        net.num_hidden_per_layer_initial = 4;
+        net.num_output_neurons = 2;
+        net.growth_enabled = false;
+        net.aarnn_dale_strictness = 0.75;
+        net.aarnn_inhibitory_fraction = 0.5;
+        let mut r = Runner::new(
+            LIFParams::default(),
+            STDPParams::default(),
+            net,
+            NeuronModel::Aarnn,
+            Learning::Aarnn,
+        );
+        assert!(r.dale_column_masks().is_some(), "Dale on");
+        // Excitatory weights everywhere: the pass flips the inhibitory
+        // columns.
+        for w in r
+            .w_hh_fwd
+            .iter_mut()
+            .chain(r.w_hh_bwd.iter_mut())
+            .chain(r.w_hh_rec.iter_mut())
+            .chain([&mut r.w_in, &mut r.w_out])
+        {
+            w.fill(0.5);
+        }
+        let weights = |r: &Runner| -> Vec<Array2<f64>> {
+            [r.w_in.clone(), r.w_out.clone()]
+                .into_iter()
+                .chain(r.w_hh_fwd.iter().cloned())
+                .chain(r.w_hh_bwd.iter().cloned())
+                .chain(r.w_hh_rec.iter().cloned())
+                .collect()
+        };
+        let before = weights(&r);
+        r.cl_w_in_dirty = false;
+        r.cl_w_out_dirty = false;
+        for dirty in r
+            .cl_w_hh_fwd_dirty
+            .iter_mut()
+            .chain(r.cl_w_hh_bwd_dirty.iter_mut())
+            .chain(r.cl_w_hh_rec_dirty.iter_mut())
+        {
+            *dirty = false;
+        }
+        r.enforce_dale_constraints_over(1);
+        assert_ne!(weights(&r), before, "the pass should flip some columns");
+        let flags: Vec<bool> = [r.cl_w_in_dirty, r.cl_w_out_dirty]
+            .into_iter()
+            .chain(r.cl_w_hh_fwd_dirty.iter().copied())
+            .chain(r.cl_w_hh_bwd_dirty.iter().copied())
+            .chain(r.cl_w_hh_rec_dirty.iter().copied())
+            .collect();
+        assert_eq!(flags.len(), 2 + 2 + 2 + 3);
+        assert!(flags.iter().all(|dirty| *dirty), "{flags:?}");
+    }
+
+    /// Round-6 review C: device STP covers a network without sensory cells
+    /// (an AARNN growth network starts without I/O cells) when it updated
+    /// every hidden layer; a layer it skipped counts unless the layer is
+    /// empty or stepped elsewhere.
+    #[test]
+    #[cfg(feature = "opencl")]
+    fn device_stp_covers_a_network_without_sensory_cells() {
+        let every = Runner::stp_device_covered_every_population;
+        let layers = [(true, 256, true), (true, 256, true)];
+        assert!(every(false, 0, &layers), "no sensory cells to update");
+        assert!(every(true, 128, &layers));
+        assert!(!every(false, 128, &layers), "sensory cells left out");
+        assert!(!every(true, 128, &[(true, 256, true), (false, 256, true)]));
+        assert!(every(true, 128, &[(true, 256, true), (false, 0, true)]));
+        assert!(every(true, 128, &[(true, 256, true), (false, 256, false)]));
+    }
+
+    /// Round-6 review C: runs without a device route are counted as
+    /// fallbacks every step, not silently run on the CPU. Covers only "no
+    /// device route": `FAKE_DEVICE_TALLY` counts stages on a runner with no
+    /// device, so STP and hidden and last-recurrent learning have no device
+    /// route. The real STP latch (a device present, `cl_stp_ok` false) and a
+    /// real empty layer pair reach the same counting branches but are not
+    /// exercised here.
+    #[test]
+    #[cfg(feature = "opencl")]
+    fn runs_without_a_device_route_are_counted() {
+        struct Fake;
+        impl Drop for Fake {
+            fn drop(&mut self) {
+                FAKE_DEVICE_TALLY.with(|fake| fake.set(false));
+                FORCE_DEVICE_PLASTICITY_BRANCH.with(|force| force.set(false));
+            }
+        }
+        FAKE_DEVICE_TALLY.with(|fake| fake.set(true));
+        // The per-matrix (device) learning branch, as with a device.
+        FORCE_DEVICE_PLASTICITY_BRANCH.with(|force| force.set(true));
+        let _fake = Fake;
+        const STEPS: u64 = 4;
+        // STP on an AARNN network with no device (so no device STP route).
+        let mut net = NetworkConfig::default();
+        net.clumping_design = crate::config::ClumpingDesign::None;
+        net.brain_regions = Vec::new();
+        net.num_sensory_neurons = 4;
+        net.num_hidden_layers = 2;
+        net.num_hidden_per_layer_initial = 4;
+        net.num_output_neurons = 2;
+        net.growth_enabled = false;
+        net.aarnn_layer_depth = 1;
+        net.aarnn_bio.stp_enabled = true;
+        let mut aarnn = Runner::new(
+            LIFParams::default(),
+            STDPParams::default(),
+            net,
+            NeuronModel::Aarnn,
+            Learning::Aarnn,
+        );
+        aarnn.set_cl(None);
+        aarnn.cl_stp_ok = false;
+        for _ in 0..STEPS {
+            aarnn.step(Some(&[1, 0, 1, 0]));
+        }
+        assert_eq!(
+            aarnn
+                .gpu_stage_counts()
+                .get(&("short_term_plasticity", false))
+                .copied(),
+            Some(STEPS),
+            "{:?}",
+            aarnn.gpu_stage_counts()
+        );
+        // Hidden and last-recurrent STDP learning without the device route.
+        let mut lif = plastic_runner(Learning::Stdp, &|_| {});
+        let sensory = lif.net.num_sensory_neurons;
+        for step in 0..STEPS as usize {
+            let input: Vec<i8> = (0..sensory)
+                .map(|i| i8::from((i + step) % 2 == 0))
+                .collect();
+            lif.step(Some(&input));
+        }
+        let tally = lif.gpu_stage_counts();
+        let pairs = (lif.net.num_hidden_layers - 1) as u64;
+        assert_eq!(
+            tally.get(&("hidden_weight_plasticity", false)).copied(),
+            Some(STEPS * pairs),
+            "{tally:?}"
+        );
+        assert_eq!(
+            tally
+                .get(&("last_recurrent_weight_plasticity", false))
+                .copied(),
+            Some(STEPS),
+            "{tally:?}"
+        );
+    }
+
+    /// Networks large enough to take the parallel CPU branches, run on the
+    /// accelerator and on the CPU from one imported snapshot, end in the
+    /// same raw state, bit for bit (every state array by raw bits, the whole
+    /// exported snapshot, released events, neuromodulators, histories),
+    /// with spikes compared every step. The light-op threshold
+    /// (`NM_SIM_PAR_LIGHT_COLD`, 512 cold) ramps to 64 over 180 steps
+    /// (`NM_SIM_PAR_RAMP_STEPS`): 256-cell layers go parallel from about
+    /// step 103 (the 256x256 matrices from step 0), so the run is 300
+    /// steps. Per case the device must have run the listed stages and
+    /// fallen back in exactly the listed ones (the per-stage tally, which
+    /// counts device runs as well as fallbacks). Opt-in: it needs a device
+    /// that certifies the core pipeline.
+    #[test]
+    #[cfg(feature = "opencl")]
+    fn accelerated_runner_is_bit_exact_with_the_cpu_runner() {
+        if std::env::var("NM_ENABLE_OPENCL_IN_TESTS").ok().as_deref() != Some("1") {
+            return;
+        }
+        const NEURON_STAGES: [&str; 3] = [
+            "hidden_neuron_step_layer_0",
+            "hidden_neuron_step",
+            "output_neuron_step",
+        ];
+        const DENSE_STAGES: [&str; 3] = [
+            "hidden_input_accumulation",
+            "hidden_layer_accumulation",
+            "output_input_accumulation",
+        ];
+        const PLASTICITY_STAGES: [&str; 4] = [
+            "input_weight_plasticity",
+            "hidden_weight_plasticity",
+            "last_recurrent_weight_plasticity",
+            "output_weight_plasticity",
+        ];
+        let all = |groups: &[&[&'static str]]| -> &'static [&'static str] {
+            Box::leak(groups.concat().into_boxed_slice())
+        };
+        let base = BitExactCase {
+            label: "",
+            model: NeuronModel::Aarnn,
+            learning: Learning::Aarnn,
+            morphology: false,
+            homogeneous: true,
+            input_layer_0: true,
+            plasticity: true,
+            drives: false,
+            moving_ach: false,
+            branches_off: false,
+            growth: false,
+            morpho_development: false,
+            maintenance: false,
+            fallbacks: &[],
+            on_device: &[],
+        };
+        // Dense AARNN hidden accumulation always takes the reference (the
+        // device route has no recurrent or drive terms), and so does its
+        // output without morphology (it reads this step's spikes through
+        // the delay history).
+        const AARNN_DENSE_FALLBACKS: [&str; 2] =
+            ["hidden_input_accumulation", "hidden_layer_accumulation"];
+        let izhikevich = NeuronModel::Izh(crate::config::IzhikevichParams::from_preset(
+            "RS",
+            LIFParams::default().dt,
+        ));
+        let cases = [
+            BitExactCase {
+                label: "dense aarnn, homogeneous, input layer 0, drives, moving ACh",
+                drives: true,
+                moving_ach: true,
+                fallbacks: &DENSE_STAGES,
+                on_device: all(&[
+                    &NEURON_STAGES,
+                    &["short_term_plasticity"],
+                    &PLASTICITY_STAGES,
+                ]),
+                ..base
+            },
+            // Round-5 review item 2: the maintenance pass rescales the host
+            // matrices; device learning must continue from them. STDP, not
+            // the AARNN rule: with the AARNN rule (morphology builds) the
+            // dendritic-bouton overlay marks every matrix stale after each
+            // learning step, which would hide a missing mark.
+            BitExactCase {
+                label: "dense aarnn, stdp, input layer 0, scaling and Dale maintenance",
+                learning: Learning::Stdp,
+                maintenance: true,
+                fallbacks: &DENSE_STAGES,
+                on_device: all(&[
+                    &NEURON_STAGES,
+                    &["short_term_plasticity"],
+                    &PLASTICITY_STAGES,
+                ]),
+                ..base
+            },
+            // The Human profile feeds layer 1: the device input paths (which
+            // feed layer 0) do not serve it; its input and w_in learning stay
+            // on the reference.
+            BitExactCase {
+                label: "dense aarnn, homogeneous, Human input layer 1",
+                input_layer_0: false,
+                fallbacks: &DENSE_STAGES,
+                on_device: all(&[
+                    &NEURON_STAGES,
+                    &["short_term_plasticity"],
+                    &PLASTICITY_STAGES[1..],
+                ]),
+                ..base
+            },
+            // The default per-cell type profile: every AARNN transition stage
+            // takes the reference; learning still runs on the device.
+            BitExactCase {
+                label: "dense aarnn, heterogeneous (default profile), input layer 0",
+                homogeneous: false,
+                fallbacks: all(&[&NEURON_STAGES, &DENSE_STAGES, &["short_term_plasticity"]]),
+                on_device: &PLASTICITY_STAGES,
+                ..base
+            },
+            BitExactCase {
+                label: "dense lif, stdp, morphology development",
+                model: NeuronModel::Lif,
+                learning: Learning::Stdp,
+                morpho_development: true,
+                on_device: all(&[&NEURON_STAGES, &DENSE_STAGES, &PLASTICITY_STAGES]),
+                ..base
+            },
+            // Hebb and Oja learn on the device only in the output matrix;
+            // the others take the reference.
+            BitExactCase {
+                label: "dense lif, hebb",
+                model: NeuronModel::Lif,
+                learning: Learning::Hebb,
+                fallbacks: &PLASTICITY_STAGES[..3],
+                on_device: all(&[&NEURON_STAGES, &DENSE_STAGES, &PLASTICITY_STAGES[3..]]),
+                ..base
+            },
+            BitExactCase {
+                label: "dense lif, oja",
+                model: NeuronModel::Lif,
+                learning: Learning::Oja,
+                fallbacks: &PLASTICITY_STAGES[..3],
+                on_device: all(&[&NEURON_STAGES, &DENSE_STAGES, &PLASTICITY_STAGES[3..]]),
+                ..base
+            },
+            BitExactCase {
+                label: "dense izhikevich, stdp",
+                model: izhikevich,
+                learning: Learning::Stdp,
+                on_device: all(&[&NEURON_STAGES, &DENSE_STAGES, &PLASTICITY_STAGES]),
+                ..base
+            },
+            // With morphology every accumulation stage and the release
+            // decisions (once growth gives the network synapses) take the
+            // reference (the sparse device routes are not certified): the
+            // cases check the neuron steps and STP with
+            // morphology and delays on. Explicit delayed synapses on every
+            // route are replayed by
+            // `aarnn_gpu_full_parity_replays_morphology_delays_and_growth`.
+            BitExactCase {
+                label: "morphology+delays aarnn, homogeneous, input layer 0, drives, moving ACh",
+                morphology: true,
+                plasticity: false,
+                drives: true,
+                moving_ach: true,
+                fallbacks: &DENSE_STAGES,
+                on_device: all(&[&NEURON_STAGES, &["short_term_plasticity"]]),
+                ..base
+            },
+            // Growth on (the layer sizes are printed; committed growth is
+            // asserted by the full parity replay).
+            BitExactCase {
+                label: "morphology+delays aarnn, Human input layer 1, growth, \
+                        adaptive threshold and refractory off, moving ACh",
+                morphology: true,
+                input_layer_0: false,
+                plasticity: false,
+                moving_ach: true,
+                branches_off: true,
+                growth: true,
+                fallbacks: all(&[&DENSE_STAGES, &["release_decisions"]]),
+                on_device: all(&[&NEURON_STAGES, &["short_term_plasticity"]]),
+                ..base
+            },
+        ];
+        // NM_BIT_EXACT_CASES=<a>|<b>|...: run only the cases whose label
+        // contains one of them (hardware runs in parts).
+        let only = std::env::var("NM_BIT_EXACT_CASES").ok();
+        const STEPS: usize = 300;
+        for case in cases {
+            let label = case.label;
+            if only
+                .as_deref()
+                .is_some_and(|only| !only.split('|').any(|part| label.contains(part)))
+            {
+                continue;
+            }
+            let setup = std::time::Instant::now();
+            // Without growth3d every cell shares the network's biology.
+            if (!case.homogeneous || case.growth) && !cfg!(feature = "growth3d") {
+                continue;
+            }
+            let lif = LIFParams::default();
+            let stdp = STDPParams::default();
+            let mut net = NetworkConfig::default();
+            net.clumping_design = crate::config::ClumpingDesign::None;
+            net.brain_regions = Vec::new();
+            net.num_sensory_neurons = 128;
+            net.num_hidden_layers = 3;
+            net.num_hidden_per_layer_initial = 256;
+            net.num_output_neurons = 64;
+            net.growth_enabled = false;
+            net.use_morphology = case.morphology;
+            net.use_aarnn_delays = case.morphology;
+            net.aarnn_synaptic_energy_randomness = 0.0;
+            net.aarnn_bio.stp_enabled = true;
+            net.aarnn_plasticity_enabled = case.plasticity;
+            if case.plasticity {
+                net.aarnn_plasticity_eta = 0.02;
+            }
+            if case.input_layer_0 {
+                net.sensory_target_layer = Some(0);
+            }
+            if case.drives {
+                net.theta_rhythm_enabled = true;
+                net.perceptual_loop_enabled = true;
+            }
+            if case.morpho_development {
+                // A pass every 200 ms (LIF ignores the depth otherwise).
+                assert!(!matches!(case.model, NeuronModel::Aarnn));
+                net.aarnn_layer_depth = 1;
+            } else {
+                net.morpho_growth_enabled = false;
+            }
+            if case.maintenance {
+                net.aarnn_synaptic_scaling_strength = 0.05;
+                net.aarnn_synaptic_scaling_target = 1.0;
+                net.aarnn_dale_strictness = 0.75;
+                net.aarnn_inhibitory_fraction = 0.2;
+            }
+            if case.branches_off {
+                net.aarnn_bio.adaptive_threshold_enabled = false;
+                net.aarnn_bio.izh_refractory_ms = 0.0;
+            }
+            if case.growth {
+                net.growth_enabled = true;
+                net.saturation_threshold = 0.0;
+                net.saturation_window_ms = 1.0;
+                net.growth_cooldown_ms = 0.0;
+                net.global_growth_cooldown_ms = 0.0;
+                net.development_growth_interval_ms = 10.0;
+                net.spontaneous_neuron_interval_ms = 1.0e9;
+                net.layer_split_threshold = 100_000;
+                net.migrate_in_prob = 0.0;
+                net.migrate_out_prob = 0.0;
+                // New cells take the network's biology (see below).
+                net.neuron_types.clear();
+            }
+            let mut device = Runner::new(lif, stdp, net.clone(), case.model, case.learning);
+            if case.growth {
+                // An AARNN growth network starts without I/O cells (growth
+                // forms them): give it the sensory and output populations
+                // the input and output sums need.
+                device.target_num_sensory = net.num_sensory_neurons;
+                device.resize_sensory(net.num_sensory_neurons);
+                device.target_num_output = net.num_output_neurons;
+                device.resize_output(net.num_output_neurons);
+            }
+            device.follow_global_cl_now();
+            assert!(
+                device.cl.is_some(),
+                "no device for the core pipeline (not spare, see [compute.lease], or not certified): {:?}",
+                device.cl_any.as_ref().map(|cl| cl.certified_kernels())
+            );
+            let snapshot = device
+                .export_network_json()
+                .expect("device runner snapshot should serialize");
+            // Both runners start from the same imported snapshot (an import
+            // also normalises configuration fields such as `deployment`).
+            device
+                .import_network_json(&snapshot)
+                .expect("device runner should import its own snapshot");
+            // Device STP, as `NM_OPENCL_STP=1` allows it (the variable is
+            // process-wide; tests run in parallel).
+            device.cl_stp_ok = true;
+            let mut cpu = Runner::new(lif, stdp, net, case.model, case.learning);
+            cpu.import_network_json(&snapshot)
+                .expect("reference runner should import the device snapshot");
+            cpu.set_cl(None);
+            if case.homogeneous {
+                make_bio_homogeneous(&mut device);
+                make_bio_homogeneous(&mut cpu);
+            }
+            if case.growth {
+                // A few dozen cells: enough to make the layers unequal.
+                let cap = device.total_neurons() as u64 + 24;
+                for runner in [&mut device, &mut cpu] {
+                    runner.net.max_total_neurons = cap;
+                    runner.net.neuron_types.clear();
+                }
+            }
+            if case.moving_ach {
+                // Relaxes toward baseline every step.
+                device.neuromod_ach = 2.5;
+                cpu.neuromod_ach = 2.5;
+            }
+            if matches!(case.model, NeuronModel::Izh(_)) {
+                // Izhikevich cells need about ten times LIF's input current
+                // to fire with these weights (silent otherwise).
+                for runner in [&mut device, &mut cpu] {
+                    runner.w_in.mapv_inplace(|w| w * 10.0);
+                    for w in runner.w_hh_fwd.iter_mut().chain(runner.w_hh_bwd.iter_mut()) {
+                        w.mapv_inplace(|w| w * 10.0);
+                    }
+                    runner.w_out.mapv_inplace(|w| w * 10.0);
+                    runner.mark_cl_weight_matrices_dirty();
+                }
+            }
+            // Morphology evolves on the stepping thread: in the background
+            // (the UI build's default) its results land at a step that
+            // depends on timing, so the two runners would diverge.
+            #[cfg(all(feature = "morpho", feature = "growth3d"))]
+            for runner in [&mut device, &mut cpu] {
+                runner.set_morpho_async(false);
+            }
+            if matches!(case.model, NeuronModel::Aarnn) {
+                assert_eq!(
+                    device.aarnn_gpu_transition_supported(),
+                    case.homogeneous,
+                    "{label}: transition support"
+                );
+                let (in_l, _) = device.get_io_layers();
+                assert_eq!(in_l == 0, case.input_layer_0, "{label}: input layer");
+            }
+            if case.maintenance {
+                let interval = device.slow_maintenance_interval_steps() as usize;
+                assert!(
+                    STEPS / interval >= 3,
+                    "{label}: only {} maintenance passes",
+                    STEPS / interval
+                );
+                assert!(device.dale_column_masks().is_some(), "{label}: Dale on");
+            }
+            let sensory = device.net.num_sensory_neurons;
+            // Spikes per hidden layer and output over the run: a silent
+            // population would leave its sums untested.
+            let mut fired = vec![0usize; device.net.num_hidden_layers + 1];
+            let begun = std::time::Instant::now();
+            eprintln!("bitwise case: {label} (set up in {:?})", setup.elapsed());
+            for step in 0..STEPS {
+                if step % 100 == 0 {
+                    eprintln!(
+                        "bitwise case: {label}: step {step} at {:?}",
+                        begun.elapsed()
+                    );
+                }
+                let input: Vec<i8> = (0..sensory)
+                    .map(|i| i8::from((step * 7 + i * 3) % 5 == 0))
+                    .collect();
+                let device_out = device.step(Some(&input));
+                let cpu_out = cpu.step(Some(&input));
+                // The first divergence: step, field (layer), index and both
+                // values, before it spreads.
+                if let Some(report) = first_state_divergence(&device, &cpu) {
+                    panic!(
+                        "{label}: first divergence at step {step}: {report} (tally {:?})",
+                        device.gpu_stage_counts()
+                    );
+                }
+                assert_eq!(device_out.spk_h, cpu_out.spk_h, "{label} step {step}");
+                assert_eq!(device_out.spk_o, cpu_out.spk_o, "{label} step {step}");
+                for (count, spikes) in fired
+                    .iter_mut()
+                    .zip(device_out.spk_h.iter().chain([&device_out.spk_o]))
+                {
+                    *count += spikes.iter().filter(|&&s| s != 0).count();
+                }
+            }
+            eprintln!(
+                "bitwise case: {label}: spikes per population {fired:?}, sensory {}, layer sizes {:?}, output {}",
+                device.net.num_sensory_neurons,
+                (0..device.net.num_hidden_layers)
+                    .map(|l| device.layer_size(l))
+                    .collect::<Vec<_>>(),
+                device.net.num_output_neurons
+            );
+            if case.growth || case.morphology {
+                assert_eq!(
+                    device.net.num_sensory_neurons, 128,
+                    "{label}: sensory cells for the input"
+                );
+            }
+            // LIF fires everywhere; Izhikevich (weights scaled tenfold
+            // above) fires in its first two layers, which runs its device
+            // step through spikes and resets.
+            let must_fire = match case.model {
+                NeuronModel::Lif => fired.len(),
+                NeuronModel::Izh(_) => 2,
+                _ => 0,
+            };
+            assert!(
+                fired.iter().take(must_fire).all(|&count| count > 0),
+                "{label}: a population never fired: {fired:?}"
+            );
+            if case.moving_ach {
+                assert_ne!(device.neuromod_ach, 2.5, "{label}: ACh moved");
+            }
+            if case.growth {
+                let sizes: Vec<usize> = (0..device.net.num_hidden_layers)
+                    .map(|l| device.layer_size(l))
+                    .collect();
+                assert!(
+                    sizes.iter().any(|&size| size != sizes[0]),
+                    "{label}: growth left the layers equal: {sizes:?}"
+                );
+            }
+            assert!(device.cl.is_some(), "{label}: the device went away");
+            let tally = device.gpu_stage_counts();
+            let fell_back: std::collections::BTreeSet<&str> = tally
+                .keys()
+                .filter(|(_, on_device)| !on_device)
+                .map(|(stage, _)| *stage)
+                .collect();
+            let expected: std::collections::BTreeSet<&str> =
+                case.fallbacks.iter().copied().collect();
+            assert_eq!(
+                fell_back, expected,
+                "{label}: stages that fell back to the CPU (tally {tally:?})"
+            );
+            for stage in case.on_device {
+                assert!(
+                    tally.get(&(*stage, true)).is_some_and(|&runs| runs > 0),
+                    "{label}: {stage} never ran on the device (tally {tally:?})"
+                );
+            }
+            if case.fallbacks.is_empty() {
+                assert_eq!(
+                    device
+                        .gpu_fallbacks
+                        .load(std::sync::atomic::Ordering::Relaxed),
+                    0,
+                    "{label}: device stages fell back to the CPU (tally {tally:?})"
+                );
+            }
+            assert_runner_state_bit_exact(label, &device, &cpu);
+            let device_state: serde_json::Value =
+                serde_json::from_str(&device.export_network_json().unwrap()).unwrap();
+            let cpu_state: serde_json::Value =
+                serde_json::from_str(&cpu.export_network_json().unwrap()).unwrap();
+            assert_snapshots_bit_exact(label, &device_state, &cpu_state);
+            eprintln!("bitwise case passed: {label} in {:?}", begun.elapsed());
+        }
+    }
+
     #[test]
     #[cfg(feature = "opencl")]
     fn aarnn_gpu_membrane_step_matches_reference_runner() {
@@ -29299,6 +30694,7 @@ mod tests {
             net.aarnn_nmda_voltage_sensitivity = 0.05;
 
             let mut gpu = Runner::new(lif, stdp, net.clone(), NeuronModel::Aarnn, Learning::Aarnn);
+            gpu.follow_global_cl_now();
             assert!(
                 gpu.cl.is_some(),
                 "opt-in parity test requires an accelerator"
@@ -29309,7 +30705,7 @@ mod tests {
             let mut cpu = Runner::new(lif, stdp, net, NeuronModel::Aarnn, Learning::Aarnn);
             cpu.import_network_json(&snapshot)
                 .expect("reference runner should import the GPU snapshot");
-            cpu.cl = None;
+            cpu.set_cl(None);
             let input = [1i8, 0, 1, 0];
             let gpu_out = gpu.step(Some(&input));
             let cpu_out = cpu.step(Some(&input));
@@ -29377,6 +30773,7 @@ mod tests {
         net.aarnn_layer_depth = 2;
 
         let mut gpu = Runner::new(lif, stdp, net.clone(), NeuronModel::Aarnn, Learning::Aarnn);
+        gpu.follow_global_cl_now();
         assert!(
             gpu.cl.is_some(),
             "opt-in parity test requires an accelerator"
@@ -29387,7 +30784,7 @@ mod tests {
         let mut cpu = Runner::new(lif, stdp, net, NeuronModel::Aarnn, Learning::Aarnn);
         cpu.import_network_json(&snapshot)
             .expect("reference runner should import the GPU snapshot");
-        cpu.cl = None;
+        cpu.set_cl(None);
 
         for input in [[1i8, 0, 1, 0], [0, 1, 0, 1], [1, 1, 0, 0]] {
             let gpu_out = gpu.step(Some(&input));
@@ -29440,6 +30837,7 @@ mod tests {
         net.aarnn_layer_depth = 2;
 
         let mut gpu = Runner::new(lif, stdp, net.clone(), NeuronModel::Aarnn, Learning::Aarnn);
+        gpu.follow_global_cl_now();
         assert!(
             gpu.cl.is_some(),
             "opt-in fallback test requires an accelerator"
@@ -29456,7 +30854,7 @@ mod tests {
         let mut cpu = Runner::new(lif, stdp, net, NeuronModel::Aarnn, Learning::Aarnn);
         cpu.import_network_json(&snapshot)
             .expect("reference runner should import the fallback snapshot");
-        cpu.cl = None;
+        cpu.set_cl(None);
         cpu.net.aarnn_bio = gpu.net.aarnn_bio.clone();
         cpu.bio_h[0] = gpu.bio_h[0].clone();
 
@@ -29515,6 +30913,7 @@ mod tests {
         net.aarnn_layer_depth = 2;
 
         let mut gpu = Runner::new(lif, stdp, net.clone(), NeuronModel::Aarnn, Learning::Aarnn);
+        gpu.follow_global_cl_now();
         assert!(
             gpu.cl.is_some(),
             "opt-in parity test requires an accelerator"
@@ -29525,7 +30924,7 @@ mod tests {
         let mut cpu = Runner::new(lif, stdp, net, NeuronModel::Aarnn, Learning::Aarnn);
         cpu.import_network_json(&snapshot)
             .expect("reference runner should import the GPU snapshot");
-        cpu.cl = None;
+        cpu.set_cl(None);
         cpu.net.aarnn_bio = gpu.net.aarnn_bio.clone();
         for layer in &mut cpu.bio_h {
             for bio in layer {
@@ -29597,7 +30996,7 @@ mod tests {
         net.aarnn_synaptic_energy_randomness = 0.0;
         let mut runner = Runner::new(lif, stdp, net, NeuronModel::Aarnn, Learning::Aarnn);
         // A CPU node: no device, so no release mask is ever prepared.
-        runner.cl = None;
+        runner.set_cl(None);
 
         let before = snapshots();
         let inputs = [[1i8, 0, 1, 0], [0, 1, 0, 1], [1, 1, 1, 1]];
@@ -29611,26 +31010,861 @@ mod tests {
             "steps without a device release mask must not clone the hidden spike history"
         );
 
-        // With a mask the replay still gets the full pre-step history.
-        runner.cl_release_decisions = Some(vec![1; 16]);
-        let snapshot = runner
-            .gpu_release_history_snapshot()
-            .expect("an active release mask needs the pre-step history");
+        // With a release device the replay still gets the full pre-step
+        // history (taken before the mask is built, after the neuromodulator
+        // update).
+        FAKE_RELEASE_DEVICE.with(|fake| fake.set(true));
+        let snapshot = runner.gpu_release_history_snapshot();
+        FAKE_RELEASE_DEVICE.with(|fake| fake.set(false));
+        let snapshot = snapshot.expect("a planned release mask needs the pre-step history");
         assert_eq!(snapshot, runner.spk_hist_h);
         assert_eq!(snapshots(), before + 1);
     }
 
+    /// The body of `fn name` in `source` (from its signature to the closing
+    /// brace at the same indentation).
+    fn fn_body<'a>(source: &'a str, name: &str) -> &'a str {
+        let start = source
+            .find(&format!("fn {name}("))
+            .unwrap_or_else(|| panic!("fn {name} not found"));
+        let line_start = source[..start].rfind('\n').map_or(0, |i| i + 1);
+        let indent = &source[line_start..start];
+        let indent = &indent[..indent.len() - indent.trim_start().len()];
+        let end_marker = format!("\n{indent}}}\n");
+        let end = source[start..]
+            .find(&end_marker)
+            .unwrap_or_else(|| panic!("end of fn {name} not found"));
+        &source[start..start + end]
+    }
+
+    /// Every device object a runner keeps (a field whose type holds a
+    /// `Buffer`, `CLBuffers` or `CLSparseBuffers`) is dropped when the
+    /// manager changes: a kept buffer holds the old context's VRAM after the
+    /// lease was given back, and would be bound to the new manager's kernels.
+    /// Enumerates the fields, so a new buffer cannot be missed.
+    #[test]
+    fn a_manager_switch_drops_every_device_buffer() {
+        let source = include_str!("runner.rs");
+        let struct_start = source.find("\npub struct Runner {").expect("struct Runner");
+        let struct_body = fn_body_from(source, struct_start + 1);
+        let clear = format!(
+            "{}{}",
+            fn_body(source, "clear_cl_buffers"),
+            fn_body(source, "clear_cl_stp_buffers")
+        );
+        let mut device_fields = Vec::new();
+        for line in struct_body.lines() {
+            let line = line.trim().trim_start_matches("pub ");
+            let Some((name, ty)) = line.split_once(':') else {
+                continue;
+            };
+            if ["Buffer<", "CLBuffers", "CLSparseBuffers"]
+                .iter()
+                .any(|kind| ty.contains(kind))
+            {
+                device_fields.push(name.trim().to_string());
+            }
+        }
+        assert!(
+            device_fields.len() >= 30,
+            "the scan found too few device fields: {device_fields:?}"
+        );
+        // `self.<field>` as a whole name: `self.cl_s_t_size` does not count
+        // for `cl_s_t`.
+        let mentions = |field: &str| {
+            let needle = format!("self.{field}");
+            clear.match_indices(&needle).any(|(at, _)| {
+                clear[at + needle.len()..]
+                    .chars()
+                    .next()
+                    .is_none_or(|c| !(c.is_alphanumeric() || c == '_'))
+            })
+        };
+        let missed: Vec<&String> = device_fields
+            .iter()
+            .filter(|field| !mentions(field))
+            .collect();
+        assert!(
+            missed.is_empty(),
+            "device buffers kept across a manager switch: {missed:?}"
+        );
+    }
+
+    /// The text from `start` to the first closing brace at column 0.
+    fn fn_body_from(source: &str, start: usize) -> &str {
+        let end = source[start..].find("\n}\n").expect("closing brace");
+        &source[start..start + end]
+    }
+
+    fn human_profile_runner(layers: usize) -> Runner {
+        let mut net = NetworkConfig::default();
+        crate::config::apply_aarnn_human_biomimicry_defaults(&mut net);
+        net.growth_enabled = false;
+        net.use_morphology = false;
+        net.use_aarnn_delays = false;
+        net.num_hidden_layers = layers;
+        net.num_hidden_per_layer_initial = 4;
+        let mut runner = Runner::new(
+            LIFParams::default(),
+            STDPParams::default(),
+            net,
+            NeuronModel::Aarnn,
+            Learning::Aarnn,
+        );
+        #[cfg(feature = "opencl")]
+        runner.set_cl(None);
+        runner
+    }
+
+    /// The device feeds `w_in` into layer 0; an AARNN network whose sensory
+    /// input targets another layer (the Human profile: layer 1) gets its
+    /// input there on the CPU, so the device accumulation and the device
+    /// learning of `w_in` must not serve it. AARNN never takes the dense
+    /// route (it has no recurrent or drive terms); the sparse route serves
+    /// every layer whose sensory term it reproduces.
+    #[test]
+    fn device_input_paths_serve_only_networks_whose_input_is_layer_0() {
+        let human = human_profile_runner(3);
+        let (in_l, _) = human.get_io_layers();
+        assert_eq!(in_l, 1);
+        assert!(!human.device_dense_accumulation(in_l));
+        assert!(!human.device_dense_accumulation(0), "no dense AARNN route");
+        assert!(!human.input_weights_learn(in_l));
+        let lif = plastic_runner(Learning::Stdp, &|_| {});
+        assert!(lif.device_dense_accumulation(0));
+        assert!(!lif.device_dense_accumulation(1));
+        assert!(!lif.device_sparse_accumulation(true, 0, 0));
+        assert!(!lif.w_in.is_empty());
+        assert!(lif.input_weights_learn(0));
+        assert!(!lif.input_weights_learn(1));
+        let mut morph = human_profile_runner(3);
+        morph.net.use_morphology = true;
+        // No sparse route is certified: every layer and the output take
+        // the reference, whatever the sensory term.
+        for in_l in [0, in_l] {
+            for layer in 0..3 {
+                assert!(!morph.device_sparse_accumulation(true, in_l, layer));
+            }
+        }
+        assert!(!morph.device_sparse_output_accumulation(true));
+        // Layer 0's route adds the `recv_in` rows: only for input into 0.
+        assert!(!morph.sparse_sensory_term_matches(in_l, 0));
+        assert!(morph.sparse_sensory_term_matches(0, 0));
+        assert!(morph.sparse_sensory_term_matches(in_l, 2));
+        #[cfg(all(feature = "morpho", feature = "growth3d"))]
+        {
+            // No sensory synapse reaches the input layer: nothing to add.
+            morph.recv_in = vec![Vec::new(); morph.layer_size(in_l)];
+            assert!(morph.sparse_sensory_term_matches(in_l, in_l));
+            // One does: the hidden routes have no sensory term.
+            morph.recv_in[0].push((0, 0));
+            assert!(!morph.sparse_sensory_term_matches(in_l, in_l));
+            assert!(morph.sparse_sensory_term_matches(in_l, 2));
+            assert!(morph.sparse_sensory_term_matches(0, 1));
+        }
+    }
+
+    /// L: the device need covers the delay histories (`hist_len` frames of
+    /// the sensory and every hidden layer) and per-call scratch, not only
+    /// the weights and per-neuron state.
+    #[test]
+    fn the_device_need_grows_with_the_delay_history() {
+        let mut runner = plastic_runner(Learning::Stdp, &|_| {});
+        let frames =
+            (runner.w_in.ncols() + runner.v_h.iter().map(|v| v.len()).sum::<usize>()) as u64;
+        let largest = runner
+            .v_h
+            .iter()
+            .map(|v| v.len())
+            .chain([runner.w_in.ncols(), runner.v_o.len()])
+            .max()
+            .unwrap() as u64;
+        runner.hist_len = 1;
+        let short = runner.device_buffer_estimate_bytes();
+        runner.hist_len = 2_001;
+        let long = runner.device_buffer_estimate_bytes();
+        assert_eq!(long - short, frames * 2_000);
+        let cells = (runner.w_in.len()
+            + runner.w_out.len()
+            + runner.w_hh_fwd.iter().map(|w| w.len()).sum::<usize>()
+            + runner.w_hh_bwd.iter().map(|w| w.len()).sum::<usize>()
+            + runner.w_hh_rec.iter().map(|w| w.len()).sum::<usize>()) as u64;
+        let neurons = frames + runner.v_o.len() as u64;
+        assert!(
+            short >= cells * 24 + neurons * 256 + frames + largest * 36,
+            "weights, state, one history frame and scratch: {short}"
+        );
+    }
+
+    /// A device plasticity launch stages exactly the reference's inputs:
+    /// the same populations' spikes and the pre and post traces (which
+    /// differ when tau_pre != tau_post), for every learning matrix.
+    #[test]
+    fn device_plasticity_stages_the_reference_inputs() {
+        let stdp = STDPParams {
+            tau_pre: 7.0,
+            tau_post: 31.0,
+            ..STDPParams::default()
+        };
+        let mut runner = plastic_runner_with(Learning::Stdp, stdp, &|_| {});
+        let sensory = runner.net.num_sensory_neurons;
+        let mut traces_differ = false;
+        for step in 0..40usize {
+            let last_input: Vec<i8> = (0..sensory)
+                .map(|i| i8::from((step * 3 + i * 5) % 4 == 0))
+                .collect();
+            runner.step(Some(&last_input));
+            let (in_l, out_l) = runner.get_io_layers();
+            let layers = runner.net.num_hidden_layers;
+            let eta_step = runner.plasticity_step(0.05, layers);
+            let mut matrices = vec![PlasticMatrix::In, PlasticMatrix::Out];
+            for l in 0..layers {
+                matrices.push(PlasticMatrix::Rec(l));
+                if l + 1 < layers {
+                    matrices.push(PlasticMatrix::Fwd(l));
+                    matrices.push(PlasticMatrix::Bwd(l));
+                }
+            }
+            for matrix in matrices {
+                let inputs = runner.device_plasticity_inputs(matrix, &last_input, out_l);
+                let Some((terms, _)) =
+                    runner.plasticity_terms(&eta_step, matrix, &last_input, in_l, out_l)
+                else {
+                    panic!("{matrix:?} learns in this network");
+                };
+                let flags = |s: &[i8]| -> Vec<f64> {
+                    s.iter().map(|&v| if v != 0 { 1.0 } else { 0.0 }).collect()
+                };
+                let bits = |v: &[f64]| -> Vec<u64> { v.iter().map(|x| x.to_bits()).collect() };
+                assert_eq!(flags(&inputs.pre_spikes), terms.pre, "{matrix:?} pre");
+                assert_eq!(flags(&inputs.post_spikes), terms.post, "{matrix:?} post");
+                assert_eq!(
+                    bits(&inputs.pre_trace),
+                    bits(&terms.pre_trace),
+                    "{matrix:?}"
+                );
+                assert_eq!(
+                    bits(&inputs.post_trace),
+                    bits(&terms.post_trace),
+                    "{matrix:?}"
+                );
+                if matrix == PlasticMatrix::Out
+                    && bits(&inputs.pre_trace) != bits(&runner.x_post_h[out_l].to_vec())
+                {
+                    traces_differ = true;
+                }
+            }
+        }
+        assert!(
+            traces_differ,
+            "tau_pre != tau_post must separate the traces"
+        );
+    }
+
+    /// The device refuses a partition-stored shard (its matrices hold only
+    /// its own rows) and matrices narrower or wider than their populations;
+    /// ordinary networks pass, before and after stepping.
+    #[test]
+    fn device_shapes_match_the_populations_of_ordinary_networks() {
+        #[cfg_attr(
+            not(all(feature = "opencl", feature = "morpho", feature = "growth3d")),
+            allow(unused_mut)
+        )]
+        let mut runners = vec![
+            plastic_runner(Learning::Stdp, &|_| {}),
+            human_profile_runner(4),
+        ];
+        #[cfg(all(feature = "opencl", feature = "morpho", feature = "growth3d"))]
+        runners.push(neuromodulated_release_runner());
+        for runner in &mut runners {
+            assert!(runner.device_shapes_ok());
+            let sensory = runner.net.num_sensory_neurons;
+            for step in 0..20usize {
+                let input: Vec<i8> = (0..sensory)
+                    .map(|i| i8::from((step + i) % 3 == 0))
+                    .collect();
+                runner.step(Some(&input));
+            }
+            assert!(runner.device_shapes_ok());
+        }
+        // Growth makes the Human profile's input layer (1) larger than
+        // layer 0: `w_in` follows layer 1, and the device still serves it.
+        #[cfg(feature = "growth3d")]
+        {
+            let mut grown = human_profile_runner(3);
+            assert_eq!(grown.get_io_layers().0, 1);
+            grown.spawn_neuron_in_layer(1, 0);
+            grown.ensure_state_dimensions();
+            grown.sync_presence_sizes();
+            assert_ne!(grown.layer_size(1), grown.layer_size(0));
+            assert_eq!(grown.w_in.nrows(), grown.layer_size(1));
+            assert!(grown.device_shapes_ok(), "unequal layer sizes");
+        }
+        let mut narrow = plastic_runner(Learning::Stdp, &|_| {});
+        let outputs = narrow.net.num_output_neurons;
+        narrow.w_out = Array2::zeros((outputs, 1));
+        assert!(!narrow.device_shapes_ok());
+        #[cfg(feature = "opencl")]
+        {
+            assert_eq!(narrow.device_blocker(), Some("matrix_shapes"));
+            let mut stored = plastic_runner(Learning::Stdp, &|_| {});
+            assert_eq!(stored.device_blocker(), None);
+            stored.shard_rows = Some(ShardRowLayout {
+                hidden: Vec::new(),
+                output: 0..0,
+            });
+            assert_eq!(stored.device_blocker(), Some("partition_stored_rows"));
+        }
+    }
+
+    /// Building a runner starts nothing; only a runner that follows the
+    /// global manager starts the accelerator (the probe and, where nm-gpu
+    /// arbitrates, the GPU lease) at its first step. GA's runners never do.
+    #[cfg(feature = "opencl")]
+    #[test]
+    fn only_a_runner_that_follows_the_global_manager_starts_the_accelerator() {
+        use crate::cl_compute::GLOBAL_START_REQUESTS;
+        let requests = || GLOBAL_START_REQUESTS.with(std::cell::Cell::get);
+        let before = requests();
+        let mut net = NetworkConfig::default();
+        net.clumping_design = crate::config::ClumpingDesign::None;
+        net.brain_regions = Vec::new();
+        net.growth_enabled = false;
+        let mut ga_like = Runner::new(
+            LIFParams::default(),
+            STDPParams::default(),
+            net.clone(),
+            NeuronModel::Lif,
+            Learning::Stdp,
+        );
+        assert_eq!(requests(), before, "construction starts nothing");
+        ga_like.set_cl(None);
+        let input = vec![1i8; ga_like.net.num_sensory_neurons];
+        ga_like.step(Some(&input));
+        ga_like.release_stale_device();
+        assert!(!ga_like.device_stale());
+        assert_eq!(
+            requests(),
+            before,
+            "a runner with its own manager starts nothing"
+        );
+        let mut follower = Runner::new(
+            LIFParams::default(),
+            STDPParams::default(),
+            net,
+            NeuronModel::Lif,
+            Learning::Stdp,
+        );
+        assert_eq!(requests(), before);
+        follower.step(Some(&input));
+        assert!(
+            requests() > before,
+            "a following runner takes the manager at its first step"
+        );
+    }
+
+    /// The step thread (and `run_snn`) never waits for the accelerator to
+    /// start: the probe, gate and lease run on a background thread, see
+    /// `cl_compute::a_step_never_waits_for_the_accelerator_to_start`.
+    #[cfg(feature = "opencl")]
+    #[test]
+    fn following_the_global_manager_never_waits_for_its_start() {
+        let body_of = |source: &'static str, signature: &str, end: &str| -> &'static str {
+            let start = source.find(signature).expect(signature);
+            let len = source[start..].find(end).expect("end of fn");
+            &source[start..start + len]
+        };
+        for body in [
+            body_of(
+                include_str!("runner.rs"),
+                "    fn follow_global_cl(&mut self) {",
+                "\n    }\n",
+            ),
+            body_of(include_str!("sim.rs"), "pub fn run_snn(", "\n}\n"),
+        ] {
+            assert!(body.contains("global_cl_generation_starting_in_background"));
+            // A call of the whole name (`started_global_cl_generation()`
+            // only reads the published manager).
+            let calls = |name: &str| {
+                body.match_indices(name)
+                    .any(|(at, _)| !body[..at].ends_with(|c: char| c.is_alphanumeric() || c == '_'))
+            };
+            for blocking in ["global_cl_generation()", "get_global_cl_manager()"] {
+                assert!(!calls(blocking), "{blocking} waits for the start");
+            }
+        }
+    }
+
+    /// E: a partition-stored shard (each matrix holds only its own rows)
+    /// never takes the device, at acquire time as well as at compaction: it
+    /// does not even start the accelerator.
+    #[cfg(feature = "opencl")]
+    #[test]
+    fn a_partition_stored_shard_never_takes_the_device() {
+        use crate::cl_compute::GLOBAL_START_REQUESTS;
+        let requests = || GLOBAL_START_REQUESTS.with(std::cell::Cell::get);
+        let mut shard = plastic_runner(Learning::Stdp, &|_| {});
+        shard.cl_follows_global = true;
+        shard.cl_generation = 7;
+        shard.shard_rows = Some(ShardRowLayout {
+            hidden: Vec::new(),
+            output: 0..0,
+        });
+        shard.device_need.set(123);
+        let before = requests();
+        shard.follow_global_cl();
+        assert_eq!(requests(), before, "the accelerator is not started");
+        assert!(shard.cl_any.is_none() && shard.cl.is_none());
+        assert_eq!(shard.cl_generation, CL_NOT_TAKEN);
+        assert_eq!(shard.device_need.get(), 0, "nothing counted in the lease");
+    }
+
+    /// H: the bitwise compare of the opt-in device test sees refractory
+    /// counters, spike histories, neuromodulators, the release factor and
+    /// released events, not only membrane and synaptic state.
+    #[cfg(feature = "opencl")]
+    #[test]
+    fn the_bitwise_compare_sees_every_state_field() {
+        let mut a = plastic_runner(Learning::Stdp, &|_| {});
+        let input = vec![1i8; a.net.num_sensory_neurons];
+        for _ in 0..3 {
+            a.step(Some(&input));
+        }
+        let snapshot = a.export_network_json().unwrap();
+        a.import_network_json(&snapshot).unwrap();
+        let differs = |tweak: &dyn Fn(&mut Runner)| {
+            let mut b = plastic_runner(Learning::Stdp, &|_| {});
+            b.import_network_json(&snapshot).unwrap();
+            tweak(&mut b);
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                assert_runner_state_bit_exact("probe", &a, &b)
+            }))
+            .is_err()
+        };
+        assert!(!differs(&|_| {}), "the same snapshot agrees");
+        // The report names the first differing field, layer and index, with
+        // both values.
+        let mut b = plastic_runner(Learning::Stdp, &|_| {});
+        b.import_network_json(&snapshot).unwrap();
+        assert_eq!(first_state_divergence(&a, &b), None);
+        let before = b.v_h[1][2];
+        b.v_h[1][2] = -12.5;
+        let report = first_state_divergence(&a, &b).expect("a difference");
+        assert!(
+            report.starts_with("v_h[1][2]: device ")
+                && report.contains(&format!("{before:e}"))
+                && report.contains("cpu -1.25e1"),
+            "{report}"
+        );
+        b.v_h[1][2] = before;
+        b.w_hh_fwd[0][(1, 0)] += 0.5;
+        let report = first_state_divergence(&a, &b).expect("a difference");
+        let cols = b.w_hh_fwd[0].ncols();
+        assert!(
+            report.starts_with(&format!(
+                "w_hh_fwd[0]({}x{cols})[{cols}]",
+                b.w_hh_fwd[0].nrows()
+            )),
+            "{report}"
+        );
+        assert!(differs(&|b| b.neuromod_dopamine += 0.25));
+        assert!(differs(&|b| b.neuromod_noradrenaline += 0.25));
+        assert!(differs(&|b| b.neuromod_release_factor = 0.5));
+        assert!(!a.spk_hist_s.is_empty() && !a.spk_hist_s[0].is_empty());
+        assert!(differs(&|b| b.spk_hist_s[0][0] ^= 1));
+        assert!(differs(&|b| b.spk_hist_h[0][0][1] ^= 1));
+        assert!(differs(&|b| b.spk_hist_o[0][0] ^= 1));
+        assert!(
+            a.refr_h.is_some() && a.refr_o.is_some(),
+            "LIF refractory state"
+        );
+        assert!(differs(&|b| b.refr_h.as_mut().unwrap()[0][0] += 1));
+        assert!(differs(&|b| b.refr_o.as_mut().unwrap()[0] += 1));
+        #[cfg(all(feature = "morpho", feature = "growth3d"))]
+        assert!(differs(&|b| {
+            b.released_events.push(crate::morphology::ReleasedEvent {
+                kind: crate::morphology::ReleasedKind::Fwd { layer: 0 },
+                pre_layer: 0,
+                post_layer: 1,
+                pre_id: 2,
+                post_id: 3,
+                syn_idx: Some(4),
+            })
+        }));
+    }
+
+    /// A small dense network that learns every step. Without morphology or
+    /// delays the device branch tries every matrix on the device.
+    fn plastic_runner(learning: Learning, tweak: &dyn Fn(&mut NetworkConfig)) -> Runner {
+        plastic_runner_with(learning, STDPParams::default(), tweak)
+    }
+
+    fn plastic_runner_with(
+        learning: Learning,
+        stdp: STDPParams,
+        tweak: &dyn Fn(&mut NetworkConfig),
+    ) -> Runner {
+        let mut net = NetworkConfig::default();
+        net.clumping_design = crate::config::ClumpingDesign::None;
+        net.brain_regions = Vec::new();
+        net.num_sensory_neurons = 10;
+        net.num_hidden_layers = 3;
+        net.num_hidden_per_layer_initial = 12;
+        net.num_output_neurons = 4;
+        net.growth_enabled = false;
+        net.use_morphology = false;
+        net.use_aarnn_delays = false;
+        net.aarnn_plasticity_enabled = true;
+        net.aarnn_plasticity_eta = 0.05;
+        tweak(&mut net);
+        let mut runner = Runner::new(LIFParams::default(), stdp, net, NeuronModel::Lif, learning);
+        #[cfg(feature = "opencl")]
+        runner.set_cl(None);
+        let fill = |m: &mut Array2<f64>, salt: usize, zero_diagonal: bool| {
+            for ((r, c), w) in m.indexed_iter_mut() {
+                let k = (r * 31 + c * 17 + salt) % 23;
+                *w = if k == 0 || (zero_diagonal && r == c) {
+                    0.0
+                } else {
+                    0.15 + 0.05 * (k % 9) as f64
+                };
+            }
+        };
+        fill(&mut runner.w_in, 1, false);
+        for (l, m) in runner.w_hh_fwd.iter_mut().enumerate() {
+            fill(m, 10 + l, false);
+        }
+        for (l, m) in runner.w_hh_bwd.iter_mut().enumerate() {
+            fill(m, 20 + l, false);
+        }
+        for (l, m) in runner.w_hh_rec.iter_mut().enumerate() {
+            fill(m, 30 + l, true);
+        }
+        fill(&mut runner.w_out, 40, false);
+        runner
+    }
+
+    #[cfg(feature = "opencl")]
+    fn weight_bits(runner: &Runner) -> Vec<u64> {
+        let mut bits: Vec<u64> = runner.w_in.iter().map(|w| w.to_bits()).collect();
+        for m in runner
+            .w_hh_fwd
+            .iter()
+            .chain(&runner.w_hh_bwd)
+            .chain(&runner.w_hh_rec)
+        {
+            bits.extend(m.iter().map(|w| w.to_bits()));
+        }
+        bits.extend(runner.w_out.iter().map(|w| w.to_bits()));
+        bits
+    }
+
+    /// A device launch that fails (here: every launch, there is no device)
+    /// gives exactly the reference weights, matrix by matrix, for each
+    /// rule and with the network's own rule and clamp.
+    #[cfg(feature = "opencl")]
+    #[test]
+    fn the_device_plasticity_fallback_is_the_cpu_reference() {
+        type Tweak = &'static dyn Fn(&mut NetworkConfig);
+        let cases: [(&str, Learning, Tweak); 5] = [
+            ("stdp", Learning::Aarnn, &|_| {}),
+            ("hebb", Learning::Hebb, &|_| {}),
+            ("oja", Learning::Oja, &|_| {}),
+            ("rule_override", Learning::Aarnn, &|net| {
+                net.aarnn_matrix_plasticity_rule = "oja".into()
+            }),
+            ("w_max_cap", Learning::Aarnn, &|net| {
+                net.aarnn_plasticity_w_max = 0.3
+            }),
+        ];
+        for (label, learning, tweak) in cases {
+            let mut reference = plastic_runner(learning, tweak);
+            let mut fallback = plastic_runner(learning, tweak);
+            let initial = weight_bits(&reference);
+            for step in 0..40usize {
+                let input: Vec<i8> = (0..10).map(|i| i8::from((i + step) % 3 != 0)).collect();
+                reference.step(Some(&input));
+                FORCE_DEVICE_PLASTICITY_BRANCH.with(|force| force.set(true));
+                fallback.step(Some(&input));
+                FORCE_DEVICE_PLASTICITY_BRANCH.with(|force| force.set(false));
+                assert!(
+                    weight_bits(&reference) == weight_bits(&fallback),
+                    "{label}: the fallback left the reference at step {step}"
+                );
+            }
+            assert_ne!(weight_bits(&reference), initial, "{label}: nothing learned");
+        }
+    }
+
+    /// Each knob the plasticity kernel cannot honour sends the step to the
+    /// CPU reference.
+    #[cfg(feature = "opencl")]
+    #[test]
+    fn plasticity_knobs_the_kernel_lacks_take_the_reference() {
+        let reason = |learning, tweak: &dyn Fn(&mut NetworkConfig)| {
+            plastic_runner(learning, tweak).plasticity_reference_reason()
+        };
+        assert_eq!(reason(Learning::Aarnn, &|_| {}), None);
+        assert_eq!(reason(Learning::Oja, &|_| {}), None);
+        assert_eq!(
+            reason(Learning::Aarnn, &|net| net.aarnn_matrix_plasticity_rule =
+                "hebb".into()),
+            Some("matrix_rule_override")
+        );
+        // Naming the learning mode's own rule changes nothing.
+        assert_eq!(
+            reason(Learning::Hebb, &|net| net.aarnn_matrix_plasticity_rule =
+                "hebb".into()),
+            None
+        );
+        assert_eq!(
+            reason(Learning::Aarnn, &|net| net.aarnn_plasticity_w_max = 0.3),
+            Some("plastic_w_max_cap")
+        );
+        assert_eq!(
+            reason(Learning::Aarnn, &|net| net
+                .aarnn_graded_plasticity_enabled =
+                true),
+            Some("graded_activity")
+        );
+        assert_eq!(
+            reason(Learning::Aarnn, &|net| net.aarnn_plastic_cells.enabled =
+                true),
+            Some("plastic_cell_mask")
+        );
+        let mut shard = plastic_runner(Learning::Aarnn, &|_| {});
+        shard.layer_range = Some(0..1);
+        assert_eq!(shard.plasticity_reference_reason(), Some("layer_shard"));
+    }
+
+    /// A network whose boutons are neuromodulated: morphology on, depth 2,
+    /// presynaptic DA/5-HT receptors as in shared_brain_gen2.
+    #[cfg(all(feature = "opencl", feature = "morpho", feature = "growth3d"))]
+    fn neuromodulated_release_runner() -> Runner {
+        let mut net = NetworkConfig::default();
+        net.clumping_design = crate::config::ClumpingDesign::None;
+        net.brain_regions = Vec::new();
+        net.num_sensory_neurons = 6;
+        net.num_hidden_layers = 2;
+        net.num_hidden_per_layer_initial = 8;
+        net.num_output_neurons = 3;
+        net.growth_enabled = false;
+        net.use_morphology = true;
+        net.use_aarnn_delays = true;
+        net.aarnn_synaptic_energy_randomness = 0.0;
+        net.aarnn_layer_depth = 2;
+        net.aarnn_neuromod_transmission_enabled = true;
+        net.aarnn_neuromod_presynaptic_dopamine = 0.3;
+        net.aarnn_neuromod_presynaptic_serotonin = -0.3;
+        net.p_release_default = 0.5;
+        net.p_in = 1.0;
+        net.p_hidden = 1.0;
+        net.p_out = 1.0;
+        net.aarnn_velocity = 0.25;
+        net.axon_velocity = 0.25;
+        net.dend_velocity = 0.25;
+        let mut runner = Runner::new(
+            LIFParams::default(),
+            STDPParams::default(),
+            net,
+            NeuronModel::Aarnn,
+            Learning::Aarnn,
+        );
+        runner.set_cl(None);
+        runner.rebuild_morphology();
+        // Every route a morphology synapse (the default layout grows them;
+        // growth is off here so both runners keep the same topology).
+        use crate::morphology::{Point3, SynKind, Synapse};
+        let synapse = |kind, pre_layer: isize, pre_id, post_layer: isize, post_id| Synapse {
+            kind,
+            pre_layer,
+            pre_id,
+            post_layer,
+            post_id,
+            pre_site: Point3::default(),
+            post_site: Point3::default(),
+            axon_seg_idx: None,
+            dend_seg_idx: None,
+            bend: None,
+            weight: 0.9,
+            p_release: 1.0,
+            delay_ms: 1.0,
+            stimuli: 1.0,
+        };
+        let (in_l, out_l) = runner.get_io_layers();
+        let layers = runner.net.num_hidden_layers;
+        let sizes: Vec<usize> = (0..layers).map(|l| runner.layer_size(l)).collect();
+        let size = |l: usize| sizes[l];
+        let mut synapses = Vec::new();
+        for post in 0..size(in_l) {
+            for pre in 0..runner.net.num_sensory_neurons {
+                synapses.push(synapse(SynKind::In, -1, pre, in_l as isize, post));
+            }
+        }
+        for l in 0..layers {
+            for post in 0..size(l) {
+                for pre in 0..size(l) {
+                    if pre != post {
+                        synapses.push(synapse(
+                            SynKind::HiddenRec,
+                            l as isize,
+                            pre,
+                            l as isize,
+                            post,
+                        ));
+                    }
+                }
+            }
+        }
+        for l in 0..layers.saturating_sub(1) {
+            for post in 0..size(l + 1) {
+                for pre in 0..size(l) {
+                    synapses.push(synapse(
+                        SynKind::HiddenFwd,
+                        l as isize,
+                        pre,
+                        l as isize + 1,
+                        post,
+                    ));
+                }
+            }
+            for post in 0..size(l) {
+                for pre in 0..size(l + 1) {
+                    synapses.push(synapse(
+                        SynKind::HiddenBwd,
+                        l as isize + 1,
+                        pre,
+                        l as isize,
+                        post,
+                    ));
+                }
+            }
+        }
+        for post in 0..runner.net.num_output_neurons {
+            for pre in 0..size(out_l) {
+                synapses.push(synapse(
+                    SynKind::Out,
+                    out_l as isize,
+                    pre,
+                    layers as isize,
+                    post,
+                ));
+            }
+        }
+        runner.morph.synapses = synapses;
+        runner.rebuild_syn_maps_from_morph();
+        runner.w_in.fill(0.9);
+        for m in &mut runner.w_hh_fwd {
+            m.fill(0.6);
+        }
+        for m in &mut runner.w_hh_bwd {
+            m.fill(0.3);
+        }
+        for m in &mut runner.w_hh_rec {
+            m.fill(0.3);
+            for i in 0..m.nrows().min(m.ncols()) {
+                m[(i, i)] = 0.0;
+            }
+        }
+        runner.w_out.fill(0.6);
+        assert!(
+            runner.recv_in.iter().any(|routes| !routes.is_empty()),
+            "io layers {:?}, sizes {:?}",
+            (in_l, out_l),
+            sizes
+        );
+        runner
+    }
+
+    // Review of #157, item 1: the device release mask used
+    // `p_release_default` alone and was built at the start of the step, so
+    // with DA/5-HT moving the bouton factor its releases (and the bouton
+    // neuromodulation) differed from the CPU reference.
+    #[test]
+    #[cfg(all(feature = "opencl", feature = "morpho", feature = "growth3d"))]
+    fn a_device_release_mask_follows_presynaptic_neuromodulation() {
+        let mut cpu = neuromodulated_release_runner();
+        let mut device = neuromodulated_release_runner();
+        FAKE_RELEASE_BASES.with(|bases| bases.borrow_mut().clear());
+        let inputs = [[1i8, 1, 1, 1, 1, 1], [1, 0, 1, 0, 1, 0], [0, 1, 1, 0, 1, 1]];
+        let mut off_baseline_steps = 0;
+        let mut released = 0;
+        for (step, input) in inputs.iter().cycle().take(90).enumerate() {
+            // Move the modulators between steps, as an environment drive or a
+            // reward does: the factor in force changes inside the next step.
+            if step % 15 == 5 {
+                for runner in [&mut cpu, &mut device] {
+                    runner.neuromod_dopamine = 0.2 + (step / 15) as f32 * 0.5;
+                    runner.neuromod_serotonin = 2.5 - (step / 15) as f32 * 0.4;
+                }
+            }
+            FAKE_RELEASE_DEVICE.with(|fake| fake.set(true));
+            let out_device = device.step(Some(input));
+            FAKE_RELEASE_DEVICE.with(|fake| fake.set(false));
+            let out_cpu = cpu.step(Some(input));
+            assert!(cpu.cl_release_decisions.is_none());
+            assert_eq!(
+                device.neuromod_release_factor.to_bits(),
+                cpu.neuromod_release_factor.to_bits()
+            );
+            if device.neuromod_release_factor != 1.0 {
+                off_baseline_steps += 1;
+            }
+            // The mask was built from the base the CPU uses this step.
+            let base = FAKE_RELEASE_BASES.with(|bases| bases.borrow().last().copied());
+            assert_eq!(
+                base.map(f32::to_bits),
+                Some(cpu.release_base().to_bits()),
+                "step {step}"
+            );
+            let events = |r: &Runner| format!("{:?}", r.released_events);
+            assert_eq!(
+                events(&device),
+                events(&cpu),
+                "released events at step {step}"
+            );
+            released += cpu.released_events.len();
+            assert_eq!(
+                format!("{:?}", out_device.spk_o),
+                format!("{:?}", out_cpu.spk_o),
+                "step {step}"
+            );
+            assert_eq!(device.last_spk_h, cpu.last_spk_h, "step {step}");
+        }
+        assert!(
+            off_baseline_steps > 30,
+            "{off_baseline_steps} steps off baseline"
+        );
+        assert!(
+            released > 0,
+            "no release happened: {} morphology synapses, {} sensory routes, hidden spikes {:?}",
+            cpu.morph.synapses.len(),
+            cpu.recv_in.iter().map(Vec::len).sum::<usize>(),
+            cpu.last_spk_h
+        );
+    }
+
+    /// The replay below with the Human profile's input layer (1; no
+    /// sensory synapse reaches it, so its device route matches the CPU) and
+    /// with input into layer 0 (the fixture's sensory synapse feeds it).
     #[test]
     #[cfg(all(feature = "opencl", feature = "morpho", feature = "growth3d"))]
     fn aarnn_gpu_full_parity_replays_morphology_delays_and_growth() {
         if std::env::var("NM_ENABLE_OPENCL_IN_TESTS").ok().as_deref() != Some("1") {
             return;
         }
+        full_parity_replay(None);
+        full_parity_replay(Some(0));
+    }
 
+    #[cfg(all(feature = "opencl", feature = "morpho", feature = "growth3d"))]
+    fn full_parity_replay(sensory_target_layer: Option<usize>) {
+        eprintln!("full parity replay: sensory_target_layer={sensory_target_layer:?}");
         let lif = LIFParams::default();
         let mut stdp = STDPParams::default();
         stdp.eta = 0.01;
         let mut net = NetworkConfig::default();
+        net.sensory_target_layer = sensory_target_layer;
         net.clumping_design = crate::config::ClumpingDesign::None;
         net.brain_regions = Vec::new();
         net.num_sensory_neurons = 6;
@@ -29661,8 +31895,16 @@ mod tests {
         net.dend_velocity = 0.25;
         net.p_release_default = 0.61;
         net.aarnn_release_prob_heterogeneity = 0.17;
+        // Depth 2: the synaptic filter on, with layer 0's drives (the CPU
+        // filters them together with its synaptic current): the
+        // perceptual-error drive, and either the default random-energy
+        // drive (drawn from the runner's own generator, which the snapshot
+        // carries) or, with input into layer 0, the theta drive that
+        // replaces it.
         net.aarnn_layer_depth = 2;
-        net.aarnn_synaptic_energy_randomness = 0.0;
+        net.aarnn_bio.stp_enabled = true;
+        net.theta_rhythm_enabled = sensory_target_layer.is_some();
+        net.perceptual_loop_enabled = true;
         net.aarnn_ambient_energy_level = 0.0;
         net.aarnn_resonance_gain = 0.0;
         net.aarnn_triplet_ltp_gain = 0.2;
@@ -29721,6 +31963,7 @@ mod tests {
                 *bio = gpu.net.aarnn_bio.clone();
             }
         }
+        gpu.follow_global_cl_now();
         assert!(
             gpu.cl.is_some(),
             "opt-in parity test requires an accelerator"
@@ -29731,7 +31974,13 @@ mod tests {
         let mut cpu = Runner::new(lif, stdp, net, NeuronModel::Aarnn, Learning::Aarnn);
         cpu.import_network_json(&snapshot)
             .expect("reference runner should import the GPU snapshot");
-        cpu.cl = None;
+        cpu.set_cl(None);
+        // Device STP, as `NM_OPENCL_STP=1` allows it.
+        gpu.cl_stp_ok = true;
+        // Morphology evolves on the stepping thread in both (see the
+        // bitwise test).
+        gpu.set_morpho_async(false);
+        cpu.set_morpho_async(false);
         cpu.net.aarnn_bio = gpu.net.aarnn_bio.clone();
         for layer in &mut cpu.bio_h {
             for bio in layer {
@@ -29749,7 +31998,9 @@ mod tests {
             assert_eq!(left.len(), right.len(), "{label} length diverged");
             for (index, (&a, &b)) in left.iter().zip(right).enumerate() {
                 assert!(
-                    (a - b).abs() <= 1.0e-9,
+                    a.to_bits() == b.to_bits()
+                        || (a == 0.0 && b == 0.0)
+                        || (a.is_nan() && b.is_nan()),
                     "{label}[{index}] diverged: GPU={a:.17e}, CPU={b:.17e}"
                 );
             }
@@ -29964,38 +32215,106 @@ mod tests {
             );
             observed_growth |= gpu.total_neurons() > 6;
 
-            assert!((gpu.neuromod_dopamine - cpu.neuromod_dopamine).abs() <= 1.0e-6);
-            assert!((gpu.neuromod_ach - cpu.neuromod_ach).abs() <= 1.0e-6);
-            assert!((gpu.neuromod_serotonin - cpu.neuromod_serotonin).abs() <= 1.0e-6);
-            assert!((gpu.resonance_level - cpu.resonance_level).abs() <= 1.0e-6);
+            assert_close(
+                &format!("neuromodulators and resonance at step {step}"),
+                &[
+                    f64::from(gpu.neuromod_dopamine),
+                    f64::from(gpu.neuromod_ach),
+                    f64::from(gpu.neuromod_serotonin),
+                    f64::from(gpu.resonance_level),
+                ],
+                &[
+                    f64::from(cpu.neuromod_dopamine),
+                    f64::from(cpu.neuromod_ach),
+                    f64::from(cpu.neuromod_serotonin),
+                    f64::from(cpu.resonance_level),
+                ],
+            );
+            // Every state array by raw bits.
+            assert_runner_state_bit_exact(&format!("full parity step {step}"), &gpu, &cpu);
         }
 
         assert!(
             observed_growth,
             "replay did not exercise a committed growth event"
         );
-        assert!(
-            gpu.gpu_sparse_accumulation_count > 0,
-            "morphology/delay replay never executed a GPU sparse accumulation (in={}, fwd={}, bwd={}, rec={}, out={})",
+        // The replay has real delayed synapses on every route (the sensory
+        // synapse feeds layer 0, so only with input into layer 0).
+        let routes = [
             gpu.recv_in.iter().map(Vec::len).sum::<usize>(),
             gpu.recv_fwd.iter().flatten().map(Vec::len).sum::<usize>(),
             gpu.recv_bwd.iter().flatten().map(Vec::len).sum::<usize>(),
             gpu.recv_rec.iter().flatten().map(Vec::len).sum::<usize>(),
-            gpu.recv_out.iter().map(Vec::len).sum::<usize>()
-        );
+            gpu.recv_out.iter().map(Vec::len).sum::<usize>(),
+        ];
         assert!(
-            gpu.gpu_sparse_recurrent_count > 0,
-            "morphology/delay replay never executed a GPU recurrent accumulation (routes={}, buffers={}, sizes={:?})",
-            gpu.recv_rec.iter().flatten().map(Vec::len).sum::<usize>(),
-            gpu.cl_sparse_rec
+            routes
                 .iter()
-                .filter(|buffer| buffer.is_some())
-                .count(),
-            gpu.cl_sparse_rec
-                .iter()
-                .map(|buffer| buffer.as_ref().map(|value| value.n_syn).unwrap_or(0))
-                .collect::<Vec<_>>()
+                .enumerate()
+                .all(|(route, &n)| n > 0 || (route == 0 && sensory_target_layer != Some(0))),
+            "replay lost a synapse route (in, fwd, bwd, rec, out): {routes:?}"
         );
+        // No sparse route is certified: each accumulation stage took the
+        // reference every step, and the device ran the transition and STP.
+        assert_eq!(
+            (
+                gpu.gpu_sparse_accumulation_count,
+                gpu.gpu_sparse_recurrent_count
+            ),
+            (0, 0),
+            "an uncertified sparse device route ran"
+        );
+        let tally = gpu.gpu_stage_counts();
+        for stage in [
+            "hidden_input_accumulation",
+            "hidden_layer_accumulation",
+            "output_input_accumulation",
+        ] {
+            assert!(
+                tally.get(&(stage, false)).copied().unwrap_or(0) > 0
+                    && !tally.contains_key(&(stage, true)),
+                "{stage} should take the reference: {tally:?}"
+            );
+        }
+        for stage in ["hidden_neuron_step_layer_0", "short_term_plasticity"] {
+            assert!(
+                tally.get(&(stage, true)).copied().unwrap_or(0) > 0
+                    && !tally.contains_key(&(stage, false)),
+                "{stage} should run on the device: {tally:?}"
+            );
+        }
+        // Learning with morphology and delays: the input (input into layer
+        // 0 only) and output matrices learn on the device, the hidden and
+        // last-recurrent matrices on the reference (counted).
+        assert_eq!(gpu.plasticity_reference_reason(), None);
+        let (in_l, _) = gpu.get_io_layers();
+        let mut learning_on_device = vec!["output_weight_plasticity"];
+        if in_l == 0 {
+            learning_on_device.push("input_weight_plasticity");
+        } else {
+            assert!(
+                !tally.contains_key(&("input_weight_plasticity", true))
+                    && !tally.contains_key(&("input_weight_plasticity", false)),
+                "no input learning without input into layer 0: {tally:?}"
+            );
+        }
+        for stage in learning_on_device {
+            assert!(
+                tally.get(&(stage, true)).copied().unwrap_or(0) > 0
+                    && !tally.contains_key(&(stage, false)),
+                "{stage} should run on the device: {tally:?}"
+            );
+        }
+        for stage in [
+            "hidden_weight_plasticity",
+            "last_recurrent_weight_plasticity",
+        ] {
+            assert!(
+                tally.get(&(stage, false)).copied().unwrap_or(0) > 0
+                    && !tally.contains_key(&(stage, true)),
+                "{stage} should take the reference: {tally:?}"
+            );
+        }
     }
 
     #[test]
@@ -32959,7 +35278,7 @@ mod tests {
 
         // 3. Switch to AARNN (Simulation of UI switch)
         // We recreate the runner as the fix suggested
-        let mut net_for_aarnn = r.net;
+        let mut net_for_aarnn = r.net.clone();
         net_for_aarnn.growth_enabled = true;
         net_for_aarnn.num_hidden_layers = 1;
         net_for_aarnn.num_hidden_per_layer_initial = 1;

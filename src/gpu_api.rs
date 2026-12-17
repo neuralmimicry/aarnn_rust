@@ -605,9 +605,17 @@ impl Program {
                 }
                 let ptx = compile_ptx_with_opts(
                     source,
+                    // Bit-exact with the CPU: no fused multiply-add (every
+                    // a * b + c rounds twice, as Rust computes it), IEEE
+                    // division and square root, subnormals kept.
                     CompileOptions {
                         include_paths,
                         arch: Some("compute_75"),
+                        fmad: Some(false),
+                        prec_div: Some(true),
+                        prec_sqrt: Some(true),
+                        ftz: Some(false),
+                        use_fast_math: Some(false),
                         ..CompileOptions::default()
                     },
                 )
@@ -685,6 +693,11 @@ fn compile_cuda_cubin(source: &str, context: &CudaContext) -> std::result::Resul
         .arg(format!("--gpu-architecture=sm_{major}{minor}"))
         .arg("--std=c++14")
         .arg("-O2")
+        // The same IEEE settings as the NVRTC path (bit-exact with the CPU).
+        .arg("--fmad=false")
+        .arg("--prec-div=true")
+        .arg("--prec-sqrt=true")
+        .arg("--ftz=false")
         .arg("-I")
         .arg(&include)
         .arg("-o")
@@ -1432,6 +1445,7 @@ impl<'a> ExecuteKernel<'a> {
                 let decay_gaba = get!(14, F64);
                 let nmda_ratio = get!(15, F64);
                 let syn_gain = get!(16, F64);
+                let neuromod_gain = get!(17, F64);
                 unsafe {
                     stream
                         .launch_builder(kernel)
@@ -1452,7 +1466,26 @@ impl<'a> ExecuteKernel<'a> {
                         .arg(&decay_gaba)
                         .arg(&nmda_ratio)
                         .arg(&syn_gain)
+                        .arg(&neuromod_gain)
                         .arg(&n_post)
+                        .launch(cfg_1d)
+                        .map_err(ClError::from)
+                }?;
+            }
+            "aarnn_exp_probe" => {
+                let mut x = get!(0, BufF64)
+                    .cuda_lock()
+                    .ok_or(ClError(CL_INVALID_VALUE))?;
+                let mut y = get!(1, BufF64)
+                    .cuda_lock()
+                    .ok_or(ClError(CL_INVALID_VALUE))?;
+                let n = get!(2, I32);
+                unsafe {
+                    stream
+                        .launch_builder(kernel)
+                        .arg(&mut *x)
+                        .arg(&mut *y)
+                        .arg(&n)
                         .launch(cfg_1d)
                         .map_err(ClError::from)
                 }?;

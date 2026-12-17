@@ -277,7 +277,7 @@ impl GradedParams {
 
 #[inline]
 fn logistic(x: f64) -> f64 {
-    1.0 / (1.0 + (-x.clamp(-60.0, 60.0)).exp())
+    1.0 / (1.0 + libm::exp(-x.clamp(-60.0, 60.0)))
 }
 
 /// Plateau depolarisation (mV) at `v`; zero at rest so rest stays a fixed
@@ -349,8 +349,8 @@ pub(crate) fn graded_transition(old_voltage: f64, current: f64, dt: f64, p: Grad
     let h = dt / f64::from(n);
     let (g, e) = graded_input_conductance(current, p);
     let k = 1.0 + g;
-    let decay = (-h * k / p.tau_ms).exp();
-    let half_decay = (-0.5 * h * k / p.tau_ms).exp();
+    let decay = libm::exp(-h * k / p.tau_ms);
+    let half_decay = libm::exp(-0.5 * h * k / p.tau_ms);
     let target = |v: f64| (p.v_rest + graded_plateau(v, p) + g * e) / k;
     for _ in 0..n {
         // Exponential midpoint: the plateau is evaluated at the predicted
@@ -561,7 +561,7 @@ mod tests {
                 for k in 1..=200 {
                     v = super::graded_transition(v, current, dt, p);
                     let t = k as f64 * dt;
-                    let exact = v_inf + (p.v_rest - v_inf) * (-(1.0 + g) * t / p.tau_ms).exp();
+                    let exact = v_inf + (p.v_rest - v_inf) * libm::exp(-(1.0 + g) * t / p.tau_ms);
                     assert!(
                         (v - exact).abs() < 1e-9,
                         "I {current} dt {dt} t {t}: {v} vs {exact}"
