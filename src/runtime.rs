@@ -2583,10 +2583,29 @@ impl RuntimeManager {
         req: WorkspaceImportRequest,
         limits: WorkspaceLimits,
     ) -> anyhow::Result<WorkspaceDetailResponse> {
+        self.import_workspace_json_charged(user_id, workspace_id, req, limits, None)
+            .await
+    }
+
+    /// [`Self::import_workspace_json_with_limits`], paid for by `charge`.
+    /// The import job charges once, when the import commits under the
+    /// lease ([`ImportCharge`]), whether or not this request is still
+    /// waiting. A cancelled, conflicting, memory-refused or deleted-workspace
+    /// import is not charged. A failed charge is [`ImportChargeFailed`] and
+    /// installs nothing.
+    pub async fn import_workspace_json_charged(
+        &self,
+        user_id: &str,
+        workspace_id: &str,
+        req: WorkspaceImportRequest,
+        limits: WorkspaceLimits,
+        charge: Option<Arc<dyn ImportCharge>>,
+    ) -> anyhow::Result<WorkspaceDetailResponse> {
         if req.kind != Some(EnginePayloadKind::Snapshot) {
             crate::engine::check_config_neuron_cap(&req.payload_json, limits.max_total_neurons)?;
         }
         let handle = self.workspace_handle(user_id, workspace_id).await?;
+        let job_id = new_import_job_id();
         let job = WorkspaceImportJob {
             handle: handle.clone(),
             workspaces: self.workspaces.clone(),
@@ -2594,6 +2613,8 @@ impl RuntimeManager {
             req: Arc::new(req),
             limits,
             retry: Duration::from_millis(self.config.tick_interval_ms.max(5)),
+            charge: charge.map(|hook| JobCharge::new(hook, job_id.clone())),
+            job_id,
         };
         tokio::spawn(job.run())
             .await
@@ -3647,6 +3668,106 @@ impl std::fmt::Display for ImportMemoryRefused {
 
 impl std::error::Error for ImportMemoryRefused {}
 
+/// An import that committed but could not be charged: nothing was
+/// installed.
+#[derive(Debug)]
+pub struct ImportChargeFailed(pub String);
+
+impl std::fmt::Display for ImportChargeFailed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "the import could not be charged: {}", self.0)
+    }
+}
+
+impl std::error::Error for ImportChargeFailed {}
+
+/// How a workspace import is paid for
+/// ([`RuntimeManager::import_workspace_json_charged`]).
+///
+/// The import job charges at most once, after the import commits under the
+/// workspace lease and before anything is installed. So a cancelled,
+/// conflicting, memory-refused or deleted-workspace import is never charged,
+/// and an import whose request was dropped is charged like any other.
+/// `job_id` is unique per import job: use it as the billing request id, so
+/// that a repeated call for the same job cannot charge twice.
+pub trait ImportCharge: Send + Sync {
+    /// Charge import job `job_id`.
+    fn charge(&self, job_id: &str) -> futures_util::future::BoxFuture<'static, anyhow::Result<()>>;
+
+    /// Give back the charge of job `job_id`: it committed and was charged,
+    /// but did not install (a config that failed to apply).
+    fn refund(&self, job_id: &str) -> futures_util::future::BoxFuture<'static, ()>;
+}
+
+/// The state of one import job's charge.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ChargeState {
+    Uncharged,
+    Charged,
+    Refunded,
+}
+
+/// One import job's charge: made at most once, refunded at most once.
+struct JobCharge {
+    hook: Arc<dyn ImportCharge>,
+    job_id: String,
+    state: tokio::sync::Mutex<ChargeState>,
+}
+
+impl JobCharge {
+    fn new(hook: Arc<dyn ImportCharge>, job_id: String) -> Self {
+        Self {
+            hook,
+            job_id,
+            state: tokio::sync::Mutex::new(ChargeState::Uncharged),
+        }
+    }
+
+    /// Charge the job unless it was charged already.
+    async fn charge(&self) -> anyhow::Result<()> {
+        let mut state = self.state.lock().await;
+        match *state {
+            ChargeState::Charged => Ok(()),
+            ChargeState::Refunded => Err(anyhow!(
+                "import job {} was refunded; it is not charged again",
+                self.job_id
+            )),
+            ChargeState::Uncharged => {
+                self.hook
+                    .charge(&self.job_id)
+                    .await
+                    .map_err(|err| ImportChargeFailed(format!("{err:#}")))?;
+                *state = ChargeState::Charged;
+                Ok(())
+            }
+        }
+    }
+
+    /// Refund the job if it was charged and not refunded yet.
+    async fn refund(&self) {
+        let mut state = self.state.lock().await;
+        if *state == ChargeState::Charged {
+            self.hook.refund(&self.job_id).await;
+            *state = ChargeState::Refunded;
+        }
+    }
+
+    async fn charged(&self) -> bool {
+        *self.state.lock().await == ChargeState::Charged
+    }
+}
+
+/// A new import job id, unique across the process and its restarts.
+fn new_import_job_id() -> String {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    format!(
+        "{}-{}-{}",
+        now_ms(),
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    )
+}
+
 /// An import builds its engine next to the running one, so its memory peak
 /// adds to the host's. Imports are admitted against the host's memory
 /// headroom, and large ones (at least `NM_IMPORT_LARGE_MB`, default 256 MB
@@ -3810,6 +3931,9 @@ struct WorkspaceImportJob {
     req: Arc<WorkspaceImportRequest>,
     limits: WorkspaceLimits,
     retry: Duration,
+    job_id: String,
+    /// Charged when the import commits ([`ImportCharge`]).
+    charge: Option<JobCharge>,
 }
 
 impl WorkspaceImportJob {
@@ -3822,10 +3946,16 @@ impl WorkspaceImportJob {
             Err(err) if err.is::<crate::runner::ImportCancelled>() => ("cancelled", None),
             Err(err) => ("failed", Some(format!("{err:#}"))),
         };
+        let charged = match &self.charge {
+            Some(charge) => charge.charged().await,
+            None => false,
+        };
         *lock_ignoring_poison(&self.handle.last_import) = Some(WorkspaceImportOutcome {
             result: outcome.to_string(),
             finished_at_ms: now_ms(),
             error,
+            job_id: self.job_id.clone(),
+            charged,
         });
         drop(registration);
         result
@@ -3899,82 +4029,150 @@ impl WorkspaceImportJob {
         if !registered || handle.persist.closed.load(Ordering::SeqCst) {
             return Err(WorkspaceDeleted(handle.key.workspace_id.clone()).into());
         }
-        let handle_for_import = handle.clone();
-        let req = req.clone();
-        let control = control.clone();
-        let replaced =
-            tokio::task::spawn_blocking(move || -> anyhow::Result<Option<RunnerEngine>> {
-                let handle = handle_for_import;
-                let mut engine = handle
+        // Commit: from here a cancel no longer stops the import, and before
+        // here nothing was charged or changed.
+        {
+            let handle = handle.clone();
+            let control = control.clone();
+            tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
+                let _engine = handle
                     .engine
                     .lock()
                     .map_err(|_| anyhow!("workspace engine lock poisoned"))?;
-                if handle.engine_generation() != generation {
-                    return Err(WorkspaceImportConflict(format!(
-                        "workspace '{}' changed during the import (another import, Reset, Repeat, \
-                         New or a newer snapshot on disk); the import was not installed",
-                        handle.key.workspace_id
-                    ))
-                    .into());
-                }
-                // After this, cancel returns false; before it, a cancel
-                // wins and nothing below runs.
+                ensure_engine_generation(&handle, generation)?;
                 control.commit()?;
-                let mut replaced = None;
-                if let Some(prepared) = prepared {
-                    replaced = Some(engine.install(prepared));
-                } else {
-                    let previous_spec = engine.spec().clone();
-                    if let Some(model) = req.neuron_model.as_deref() {
-                        engine.set_neuron_model_name(model)?;
-                    }
-                    if let Some(learning_rule) = req.learning_rule.as_deref() {
-                        engine.set_learning_rule_name(learning_rule)?;
-                    }
-                    let imported =
-                        engine.import_payload_json(&req.payload_json, EnginePayloadKind::Config);
-                    handle.note_engine_changed();
-                    imported?;
-                    if let Err(err) = engine.apply_neuron_cap(limits.max_total_neurons) {
-                        *engine = restore_persisted_engine(&handle, previous_spec)?;
-                        return Err(err);
-                    }
-                }
-                handle.note_engine_changed();
-
-                let snapshot_json = engine.export_snapshot_json()?;
-                {
-                    let status = engine.status();
-                    let activity = engine.activity();
-                    *handle.status_cache.blocking_write() = status;
-                    *handle.activity_cache.blocking_write() = activity;
-                }
-                {
-                    let mut manifest = handle.manifest.blocking_write();
-                    manifest.updated_at_ms = now_ms();
-                    manifest.engine = engine.spec().clone();
-                    manifest.desired_running = req.auto_start.unwrap_or(false);
-                    manifest.last_saved_at_ms = Some(now_ms());
-                }
-
-                handle
-                    .running
-                    .store(req.auto_start.unwrap_or(false), Ordering::SeqCst);
-                let persisted = persist_handle_files(
-                    &handle,
-                    &snapshot_json,
-                    req.replace_baseline.unwrap_or(false),
-                );
-                drop(engine);
-                persisted.map(|()| replaced)
+                Ok(())
             })
             .await
             .context("workspace import task failed")??;
+        }
+        // Charged once, still under the lease and before anything is
+        // installed: a failed charge installs nothing.
+        if let Some(charge) = &self.charge {
+            charge.charge().await?;
+        }
+        let handle_for_import = handle.clone();
+        let req = req.clone();
+        let installed = tokio::task::spawn_blocking(move || {
+            install_workspace_import(&handle_for_import, &req, limits, generation, prepared)
+        })
+        .await
+        .context("workspace import task failed")?;
+        if !installed.installed
+            && let Some(charge) = &self.charge
+        {
+            charge.refund().await;
+        }
         // Stepping resumes before the replaced network is freed.
         drop(lease);
-        drop_off_lock(replaced).await;
+        drop_off_lock(installed.replaced).await;
         drop(permit);
-        Ok(())
+        installed.result
+    }
+}
+
+/// What installing a committed import did.
+struct ImportInstall {
+    /// Whether the workspace now runs the import (even if persisting it
+    /// failed): a charged import that did not install is refunded.
+    installed: bool,
+    /// The engine the import replaced, to free off the lock.
+    replaced: Option<RunnerEngine>,
+    result: anyhow::Result<()>,
+}
+
+/// The workspace's engine is still the one an import started from.
+fn ensure_engine_generation(handle: &WorkspaceHandle, generation: u64) -> anyhow::Result<()> {
+    if handle.engine_generation() == generation {
+        return Ok(());
+    }
+    Err(WorkspaceImportConflict(format!(
+        "workspace '{}' changed during the import (another import, Reset, Repeat, \
+         New or a newer snapshot on disk); the import was not installed",
+        handle.key.workspace_id
+    ))
+    .into())
+}
+
+/// Install a committed import under the workspace lease: the prepared
+/// engine, or the config applied to the running one, then persist it.
+fn install_workspace_import(
+    handle: &WorkspaceHandle,
+    req: &WorkspaceImportRequest,
+    limits: WorkspaceLimits,
+    generation: u64,
+    prepared: Option<RunnerEngine>,
+) -> ImportInstall {
+    let not_installed = |err: anyhow::Error| ImportInstall {
+        installed: false,
+        replaced: None,
+        result: Err(err),
+    };
+    let mut engine = match handle.engine.lock() {
+        Ok(engine) => engine,
+        Err(_) => return not_installed(anyhow!("workspace engine lock poisoned")),
+    };
+    // The lease kept other installs out since the commit; a change that
+    // did not take it still wins.
+    if let Err(err) = ensure_engine_generation(handle, generation) {
+        return not_installed(err);
+    }
+    let mut replaced = None;
+    if let Some(prepared) = prepared {
+        replaced = Some(engine.install(prepared));
+    } else {
+        let previous_spec = engine.spec().clone();
+        let applied = (|| -> anyhow::Result<()> {
+            if let Some(model) = req.neuron_model.as_deref() {
+                engine.set_neuron_model_name(model)?;
+            }
+            if let Some(learning_rule) = req.learning_rule.as_deref() {
+                engine.set_learning_rule_name(learning_rule)?;
+            }
+            let imported = engine.import_payload_json(&req.payload_json, EnginePayloadKind::Config);
+            handle.note_engine_changed();
+            imported?;
+            if let Err(err) = engine.apply_neuron_cap(limits.max_total_neurons) {
+                *engine = restore_persisted_engine(handle, previous_spec)?;
+                return Err(err);
+            }
+            Ok(())
+        })();
+        if let Err(err) = applied {
+            return not_installed(err);
+        }
+    }
+    handle.note_engine_changed();
+
+    let result = (|| -> anyhow::Result<()> {
+        let snapshot_json = engine.export_snapshot_json()?;
+        {
+            let status = engine.status();
+            let activity = engine.activity();
+            *handle.status_cache.blocking_write() = status;
+            *handle.activity_cache.blocking_write() = activity;
+        }
+        {
+            let mut manifest = handle.manifest.blocking_write();
+            manifest.updated_at_ms = now_ms();
+            manifest.engine = engine.spec().clone();
+            manifest.desired_running = req.auto_start.unwrap_or(false);
+            manifest.last_saved_at_ms = Some(now_ms());
+        }
+        handle
+            .running
+            .store(req.auto_start.unwrap_or(false), Ordering::SeqCst);
+        persist_handle_files(
+            handle,
+            &snapshot_json,
+            req.replace_baseline.unwrap_or(false),
+        )
+    })();
+    drop(engine);
+    ImportInstall {
+        installed: true,
+        replaced,
+        result,
     }
 }
 
@@ -5359,6 +5557,150 @@ mod persistence_race_tests {
         gate
     }
 
+    /// The charges and refunds import jobs made; `fail` refuses charges.
+    #[derive(Default)]
+    struct ChargeLog {
+        debits: Mutex<Vec<String>>,
+        refunds: Mutex<Vec<String>>,
+        fail: AtomicBool,
+    }
+
+    impl ImportCharge for ChargeLog {
+        fn charge(
+            &self,
+            job_id: &str,
+        ) -> futures_util::future::BoxFuture<'static, anyhow::Result<()>> {
+            let fail = self.fail.load(Ordering::SeqCst);
+            if !fail {
+                lock_ignoring_poison(&self.debits).push(job_id.to_string());
+            }
+            Box::pin(async move {
+                if fail {
+                    Err(anyhow!("insufficient tokens"))
+                } else {
+                    Ok(())
+                }
+            })
+        }
+
+        fn refund(&self, job_id: &str) -> futures_util::future::BoxFuture<'static, ()> {
+            lock_ignoring_poison(&self.refunds).push(job_id.to_string());
+            Box::pin(async {})
+        }
+    }
+
+    impl ChargeLog {
+        fn debits(&self) -> Vec<String> {
+            lock_ignoring_poison(&self.debits).clone()
+        }
+
+        fn refunds(&self) -> Vec<String> {
+            lock_ignoring_poison(&self.refunds).clone()
+        }
+    }
+
+    /// Import `json` into alice's workspace `workspace`, charged to `log`.
+    async fn import_charged(
+        runtime: &RuntimeManager,
+        workspace: &str,
+        json: String,
+        log: &Arc<ChargeLog>,
+    ) -> anyhow::Result<WorkspaceDetailResponse> {
+        runtime
+            .import_workspace_json_charged(
+                "alice",
+                workspace,
+                snapshot_request(json),
+                WorkspaceLimits::default(),
+                Some(log.clone() as Arc<dyn ImportCharge>),
+            )
+            .await
+    }
+
+    fn last_import(handle: &WorkspaceHandle) -> Option<WorkspaceImportOutcome> {
+        lock_ignoring_poison(&handle.last_import).clone()
+    }
+
+    /// The request is dropped before the import commits (a client giving up
+    /// on purpose, say): the import still installs and is charged exactly
+    /// once, by the job, under its job id.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_dropped_request_is_still_charged_exactly_once() {
+        let root = temp_root("import-charge-drop");
+        let runtime = runtime_without_background(&root, 1000, u64::MAX).await;
+        let handle = workspace(&runtime, "pay").await;
+        let (json, imported_neurons) = other_network_snapshot(23);
+        let log = Arc::new(ChargeLog::default());
+        let gate = gate_imports(&handle);
+        let request = {
+            let runtime = runtime.clone();
+            let log = log.clone();
+            tokio::spawn(async move { import_charged(&runtime, "pay", json, &log).await })
+        };
+        gate.prepared.notified().await;
+        request.abort();
+        assert!(request.await.unwrap_err().is_cancelled());
+        assert!(log.debits().is_empty(), "charged before the commit");
+        gate.release.notify_one();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+        while last_import_result(&handle).as_deref() != Some("installed") {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the detached import did not install"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(total_neurons(&handle), imported_neurons);
+        let outcome = last_import(&handle).unwrap();
+        assert!(outcome.charged);
+        assert_eq!(log.debits(), [outcome.job_id]);
+        assert!(log.refunds().is_empty());
+        runtime.shutdown().await;
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// A charge that fails installs nothing.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_import_that_cannot_be_charged_installs_nothing() {
+        let root = temp_root("import-charge-fail");
+        let runtime = runtime_without_background(&root, 1000, u64::MAX).await;
+        let handle = workspace(&runtime, "broke").await;
+        let before = live_export(&handle);
+        let (json, _) = other_network_snapshot(23);
+        let log = Arc::new(ChargeLog::default());
+        log.fail.store(true, Ordering::SeqCst);
+        let err = import_charged(&runtime, "broke", json, &log)
+            .await
+            .unwrap_err();
+        assert!(err.is::<ImportChargeFailed>(), "{err:#}");
+        assert_eq!(live_export(&handle), before);
+        let outcome = last_import(&handle).unwrap();
+        assert_eq!(outcome.result, "failed");
+        assert!(!outcome.charged);
+        runtime.shutdown().await;
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// A job's charge is made once and refunded once, whoever asks again.
+    #[tokio::test]
+    async fn a_job_is_charged_once_and_refunded_once() {
+        let log = Arc::new(ChargeLog::default());
+        let charge = JobCharge::new(log.clone(), "job-1".to_string());
+        charge.charge().await.unwrap();
+        charge.charge().await.unwrap();
+        assert_eq!(log.debits(), ["job-1"]);
+        assert!(charge.charged().await);
+        charge.refund().await;
+        charge.refund().await;
+        assert_eq!(log.refunds(), ["job-1"]);
+        assert!(
+            charge.charge().await.is_err(),
+            "charged again after a refund"
+        );
+        assert_eq!(log.debits(), ["job-1"]);
+        assert_ne!(new_import_job_id(), new_import_job_id());
+    }
+
     /// The request is dropped once the build is done (a client or proxy
     /// timeout) and the workspace stays busy for longer than the old 2 s
     /// lease wait: the import still installs and persists.
@@ -5424,14 +5766,12 @@ mod persistence_race_tests {
         let handle = workspace(&runtime, "can").await;
         let before = live_export(&handle);
         let (json, _) = other_network_snapshot(23);
+        let log = Arc::new(ChargeLog::default());
         let gate = gate_imports(&handle);
         let request = {
             let runtime = runtime.clone();
-            tokio::spawn(async move {
-                runtime
-                    .import_workspace_json("alice", "can", snapshot_request(json))
-                    .await
-            })
+            let log = log.clone();
+            tokio::spawn(async move { import_charged(&runtime, "can", json, &log).await })
         };
         gate.prepared.notified().await;
         assert!(
@@ -5445,6 +5785,7 @@ mod persistence_race_tests {
         assert!(err.is::<crate::runner::ImportCancelled>(), "{err:#}");
         assert_eq!(live_export(&handle), before);
         assert_eq!(last_import_result(&handle).as_deref(), Some("cancelled"));
+        assert!(log.debits().is_empty(), "a cancelled import was charged");
         // Nothing left to cancel.
         assert!(
             !runtime
@@ -5464,14 +5805,12 @@ mod persistence_race_tests {
         let runtime = runtime_without_background(&root, 1000, u64::MAX).await;
         let handle = workspace(&runtime, "del").await;
         let (json, _) = other_network_snapshot(23);
+        let log = Arc::new(ChargeLog::default());
         let gate = gate_imports(&handle);
         let request = {
             let runtime = runtime.clone();
-            tokio::spawn(async move {
-                runtime
-                    .import_workspace_json("alice", "del", snapshot_request(json))
-                    .await
-            })
+            let log = log.clone();
+            tokio::spawn(async move { import_charged(&runtime, "del", json, &log).await })
         };
         gate.prepared.notified().await;
         runtime.delete_workspace("alice", "del").await.unwrap();
@@ -5480,6 +5819,10 @@ mod persistence_race_tests {
         let err = request.await.unwrap().unwrap_err();
         assert!(err.is::<WorkspaceDeleted>(), "{err:#}");
         assert!(!handle.dir.exists(), "the import recreated the workspace");
+        assert!(
+            log.debits().is_empty(),
+            "an import into a deleted workspace was charged"
+        );
         assert!(runtime.workspace_handle("alice", "del").await.is_err());
         runtime.shutdown().await;
         let _ = std::fs::remove_dir_all(root);
@@ -5493,14 +5836,12 @@ mod persistence_race_tests {
         let runtime = runtime_without_background(&root, 1000, u64::MAX).await;
         let handle = workspace(&runtime, "cfl").await;
         let (json, _) = other_network_snapshot(23);
+        let log = Arc::new(ChargeLog::default());
         let gate = gate_imports(&handle);
         let request = {
             let runtime = runtime.clone();
-            tokio::spawn(async move {
-                runtime
-                    .import_workspace_json("alice", "cfl", snapshot_request(json))
-                    .await
-            })
+            let log = log.clone();
+            tokio::spawn(async move { import_charged(&runtime, "cfl", json, &log).await })
         };
         gate.prepared.notified().await;
         *lock_ignoring_poison(&handle.import_gate) = None;
@@ -5513,6 +5854,7 @@ mod persistence_race_tests {
         let err = request.await.unwrap().unwrap_err();
         assert!(err.is::<WorkspaceImportConflict>(), "{err:#}");
         assert_eq!(live_export(&handle), after_reset);
+        assert!(log.debits().is_empty(), "a conflicting import was charged");
         runtime.shutdown().await;
         let _ = std::fs::remove_dir_all(root);
     }
@@ -5581,20 +5923,19 @@ mod persistence_race_tests {
         let handle = workspace(&runtime, "mem").await;
         let before = live_export(&handle);
         let (json, _) = other_network_snapshot(23);
+        let log = Arc::new(ChargeLog::default());
         *lock_ignoring_poison(&runtime.import_admission.headroom_override) = Some(1 << 10);
-        let err = runtime
-            .import_workspace_json("alice", "mem", snapshot_request(json.clone()))
+        let err = import_charged(&runtime, "mem", json.clone(), &log)
             .await
             .unwrap_err();
         assert!(err.is::<ImportMemoryRefused>(), "{err:#}");
         assert_eq!(live_export(&handle), before);
         assert_eq!(last_import_result(&handle).as_deref(), Some("failed"));
+        assert!(log.debits().is_empty(), "a refused import was charged");
         *lock_ignoring_poison(&runtime.import_admission.headroom_override) = Some(u64::MAX);
-        runtime
-            .import_workspace_json("alice", "mem", snapshot_request(json))
-            .await
-            .unwrap();
+        import_charged(&runtime, "mem", json, &log).await.unwrap();
         assert_ne!(live_export(&handle), before);
+        assert_eq!(log.debits().len(), 1);
         runtime.shutdown().await;
         let _ = std::fs::remove_dir_all(root);
     }

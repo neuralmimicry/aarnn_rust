@@ -221,6 +221,12 @@ pub struct WorkspaceImportOutcome {
     pub finished_at_ms: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// The import job (also its billing request id).
+    #[serde(default)]
+    pub job_id: String,
+    /// Whether the import was charged (and not refunded).
+    #[serde(default)]
+    pub charged: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]

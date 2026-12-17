@@ -6489,44 +6489,26 @@ async fn import_runtime_workspace(
         )
             .into_response();
     }
+    let charge: Option<Arc<dyn aarnn_rust::runtime::ImportCharge>> = (cost > 0).then(|| {
+        Arc::new(WorkspaceImportTokens {
+            state: state.clone(),
+            user: user.clone(),
+            owner: owner.clone(),
+            workspace_id: workspace_id.clone(),
+            cost,
+        }) as Arc<dyn aarnn_rust::runtime::ImportCharge>
+    });
     match state
         .runtime
-        .import_workspace_json_with_limits(&owner, &workspace_id, payload, limits)
+        .import_workspace_json_charged(&owner, &workspace_id, payload, limits, charge)
         .await
     {
-        Ok(detail) => {
-            if cost > 0 {
-                let request_id = format!(
-                    "aarnn:import:{}:{}:{}:{}",
-                    user.username.trim(),
-                    owner.trim(),
-                    workspace_id.trim(),
-                    now_ts()
-                );
-                if let Err(err) = debit_tokens(
-                    &state,
-                    &user,
-                    cost,
-                    request_id,
-                    json!({
-                        "operation": "import_workspace",
-                        "workspace_owner": owner,
-                        "workspace_id": workspace_id,
-                        "network_id": detail.summary.network_id,
-                        "source": "aarnn_web_ui",
-                    }),
-                )
-                .await
-                {
-                    return (
-                        StatusCode::PAYMENT_REQUIRED,
-                        Json(json!({ "error": err.to_string(), "required_tokens": cost })),
-                    )
-                        .into_response();
-                }
-            }
-            Json(detail).into_response()
-        }
+        Ok(detail) => Json(detail).into_response(),
+        Err(err) if err.is::<aarnn_rust::runtime::ImportChargeFailed>() => (
+            StatusCode::PAYMENT_REQUIRED,
+            Json(json!({ "error": err.to_string(), "required_tokens": cost })),
+        )
+            .into_response(),
         Err(err) => neuron_cap_error_response(&err, entitlement.as_ref()).unwrap_or_else(|| {
             (
                 import_error_status(&err),
@@ -6534,6 +6516,55 @@ async fn import_runtime_workspace(
             )
                 .into_response()
         }),
+    }
+}
+
+/// Tokens for a workspace import, charged by the import job when the
+/// import commits (not when this request answers), with the job id in the
+/// billing request id so that a repeated debit for the same job is not
+/// charged twice.
+struct WorkspaceImportTokens {
+    state: Arc<AppState>,
+    user: AuthUser,
+    owner: String,
+    workspace_id: String,
+    cost: i64,
+}
+
+impl WorkspaceImportTokens {
+    fn request_id(&self, job_id: &str) -> String {
+        format!(
+            "aarnn:import:{}:{}:{}:{}",
+            self.user.username.trim(),
+            self.owner.trim(),
+            self.workspace_id.trim(),
+            job_id
+        )
+    }
+
+    fn meta(&self, job_id: &str) -> Value {
+        json!({
+            "operation": "import_workspace",
+            "workspace_owner": self.owner,
+            "workspace_id": self.workspace_id,
+            "network_id": self.workspace_id,
+            "import_job_id": job_id,
+            "source": "aarnn_web_ui",
+        })
+    }
+}
+
+impl aarnn_rust::runtime::ImportCharge for WorkspaceImportTokens {
+    fn charge(&self, job_id: &str) -> futures_util::future::BoxFuture<'static, anyhow::Result<()>> {
+        let (state, user, cost) = (self.state.clone(), self.user.clone(), self.cost);
+        let (request_id, meta) = (self.request_id(job_id), self.meta(job_id));
+        Box::pin(async move { debit_tokens(&state, &user, cost, request_id, meta).await })
+    }
+
+    fn refund(&self, job_id: &str) -> futures_util::future::BoxFuture<'static, ()> {
+        let (state, user, cost) = (self.state.clone(), self.user.clone(), self.cost);
+        let (request_id, meta) = (self.request_id(job_id), self.meta(job_id));
+        Box::pin(async move { refund_tokens(&state, &user, cost, request_id, meta).await })
     }
 }
 
