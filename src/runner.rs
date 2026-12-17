@@ -29673,7 +29673,8 @@ mod tests {
         /// Morphology development on: a pass that makes and removes
         /// synapses in the host matrices. It runs on the stepping thread
         /// here and takes seconds, so one case keeps it (one pass, about
-        /// step 200) and the others keep their structure.
+        /// step 200) and the others keep their structure (the morphology
+        /// cases develop once before the snapshot).
         morpho_development: bool,
         /// Exactly the stages that must fall back to the CPU reference.
         fallbacks: &'static [&'static str],
@@ -29978,6 +29979,19 @@ mod tests {
                 net.neuron_types.clear();
             }
             let mut device = Runner::new(lif, stdp, net.clone(), case.model, case.learning);
+            // The morphology routes carry the synapses morphology
+            // development makes: one pass before the snapshot (on the CPU),
+            // then the structure stays.
+            #[cfg(all(feature = "morpho", feature = "growth3d"))]
+            if case.morphology {
+                device.net.morpho_growth_enabled = true;
+                device.apply_morpho_evolution(200.0, false);
+                device.net.morpho_growth_enabled = false;
+                assert!(
+                    !device.morph.synapses.is_empty(),
+                    "{label}: development made no synapse"
+                );
+            }
             device.follow_global_cl_now();
             assert!(
                 device.cl.is_some(),
@@ -30080,12 +30094,18 @@ mod tests {
                 }
             }
             eprintln!("bitwise case: {label}: spikes per population {fired:?}");
-            if !matches!(case.model, NeuronModel::Aarnn) {
-                assert!(
-                    fired.iter().all(|&count| count > 0),
-                    "{label}: a population never fired: {fired:?}"
-                );
-            }
+            // LIF fires everywhere; Izhikevich (weights scaled tenfold
+            // above) fires in its first two layers, which runs its device
+            // step through spikes and resets.
+            let must_fire = match case.model {
+                NeuronModel::Lif => fired.len(),
+                NeuronModel::Izh(_) => 2,
+                _ => 0,
+            };
+            assert!(
+                fired.iter().take(must_fire).all(|&count| count > 0),
+                "{label}: a population never fired: {fired:?}"
+            );
             if case.moving_ach {
                 assert_ne!(device.neuromod_ach, 2.5, "{label}: ACh moved");
             }
