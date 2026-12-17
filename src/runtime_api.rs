@@ -181,6 +181,10 @@ pub struct TokenLedgerResponse {
 pub struct WorkspaceDetailResponse {
     pub summary: WorkspaceSummary,
     pub status: EngineStatus,
+    /// A snapshot import being prepared for the workspace (it keeps running
+    /// the current network until the import is swapped in).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub import: Option<crate::runner::ImportProgress>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]

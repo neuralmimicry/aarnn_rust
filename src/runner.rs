@@ -2309,6 +2309,142 @@ impl SynapseIndexMap {
     }
 }
 
+/// Where a snapshot import has got to (see [`ImportControl`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ImportPhase {
+    Pending,
+    Decode,
+    Matrices,
+    Topology,
+    /// Procedural anatomy of a point-only network (`done`/`total` count
+    /// routed connections).
+    Anatomy,
+    Morphology,
+    State,
+    Done,
+}
+
+impl ImportPhase {
+    const ALL: [Self; 8] = [
+        Self::Pending,
+        Self::Decode,
+        Self::Matrices,
+        Self::Topology,
+        Self::Anatomy,
+        Self::Morphology,
+        Self::State,
+        Self::Done,
+    ];
+}
+
+/// A snapshot of an import's progress.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImportProgress {
+    pub phase: ImportPhase,
+    pub done: u64,
+    pub total: u64,
+}
+
+#[derive(Debug, Default)]
+struct ImportProgressCells {
+    phase: std::sync::atomic::AtomicU8,
+    done: std::sync::atomic::AtomicU64,
+    total: std::sync::atomic::AtomicU64,
+}
+
+/// Progress and cancellation for a snapshot import. Clones share state, so
+/// one clone can watch or cancel an import another thread runs.
+///
+/// A cancelled import returns [`ImportCancelled`] inside its error. It may
+/// stop part-way, so import into a runner that is not in use and drop it on
+/// error (as [`crate::engine::RunnerEngine::prepare_snapshot_json`] does).
+#[derive(Clone, Debug, Default)]
+pub struct ImportControl {
+    cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    progress: std::sync::Arc<ImportProgressCells>,
+}
+
+impl ImportControl {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Share an existing cancellation flag.
+    pub fn with_cancel_flag(cancel: std::sync::Arc<std::sync::atomic::AtomicBool>) -> Self {
+        Self {
+            cancel,
+            progress: std::sync::Arc::default(),
+        }
+    }
+
+    /// Whether `other` is a clone of this control.
+    pub fn ptr_eq(&self, other: &Self) -> bool {
+        std::sync::Arc::ptr_eq(&self.progress, &other.progress)
+    }
+
+    pub fn cancel_flag(&self) -> std::sync::Arc<std::sync::atomic::AtomicBool> {
+        self.cancel.clone()
+    }
+
+    pub fn cancel(&self) {
+        self.cancel
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.cancel.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    pub fn progress(&self) -> ImportProgress {
+        use std::sync::atomic::Ordering::Relaxed;
+        ImportProgress {
+            phase: ImportPhase::ALL
+                .get(self.progress.phase.load(Relaxed) as usize)
+                .copied()
+                .unwrap_or(ImportPhase::Pending),
+            done: self.progress.done.load(Relaxed),
+            total: self.progress.total.load(Relaxed),
+        }
+    }
+
+    /// Enter `phase`, or stop if the import was cancelled.
+    fn enter(&self, phase: ImportPhase) -> Result<(), ImportCancelled> {
+        use std::sync::atomic::Ordering::Relaxed;
+        if self.is_cancelled() {
+            return Err(ImportCancelled);
+        }
+        self.progress.done.store(0, Relaxed);
+        self.progress.total.store(0, Relaxed);
+        self.progress.phase.store(phase as u8, Relaxed);
+        Ok(())
+    }
+
+    fn finish(&self) {
+        use std::sync::atomic::Ordering::Relaxed;
+        self.progress.phase.store(ImportPhase::Done as u8, Relaxed);
+    }
+
+    fn set_counts(&self, done: u64, total: u64) {
+        use std::sync::atomic::Ordering::Relaxed;
+        self.progress.total.store(total, Relaxed);
+        self.progress.done.store(done, Relaxed);
+    }
+}
+
+/// The error an [`ImportControl`] cancellation returns (downcast the
+/// `anyhow::Error` to tell it from a failed import).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ImportCancelled;
+
+impl std::fmt::Display for ImportCancelled {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("snapshot import cancelled")
+    }
+}
+
+impl std::error::Error for ImportCancelled {}
+
 /// Interactive executor holding parameters, weights, membrane state, and
 /// optional morphology/routing caches. See module docs for an overview.
 pub struct Runner {
@@ -9627,16 +9763,39 @@ impl Runner {
 
     #[allow(dead_code)]
     pub fn import_network_json(&mut self, s: &str) -> anyhow::Result<()> {
+        self.import_network_json_with(s, &ImportControl::default())
+    }
+
+    /// [`Runner::import_network_json`] with progress and cancellation.
+    pub fn import_network_json_with(
+        &mut self,
+        s: &str,
+        control: &ImportControl,
+    ) -> anyhow::Result<()> {
+        control.enter(ImportPhase::Decode)?;
         let snap = decode_snapshot_with_profile_backfill(s)?;
-        self.import_snapshot(snap)
+        self.import_snapshot_with(snap, control)
     }
 
     pub fn import_network_reader<R>(&mut self, reader: &mut R) -> anyhow::Result<()>
     where
         R: Read + Seek,
     {
+        self.import_network_reader_with(reader, &ImportControl::default())
+    }
+
+    /// [`Runner::import_network_reader`] with progress and cancellation.
+    pub fn import_network_reader_with<R>(
+        &mut self,
+        reader: &mut R,
+        control: &ImportControl,
+    ) -> anyhow::Result<()>
+    where
+        R: Read + Seek,
+    {
+        control.enter(ImportPhase::Decode)?;
         let snap = decode_snapshot_from_reader_with_profile_backfill(reader)?;
-        self.import_snapshot(snap)
+        self.import_snapshot_with(snap, control)
     }
 
     /// Import an already decoded checkpoint, moving its matrices into this
@@ -9647,13 +9806,31 @@ impl Runner {
     /// The decode and rebuild transients are handed back to the kernel
     /// afterwards ([`crate::monitor::release_free_heap`]).
     pub fn import_snapshot(&mut self, snap: Snapshot) -> anyhow::Result<()> {
-        let imported = self.import_snapshot_inner(snap);
+        self.import_snapshot_with(snap, &ImportControl::default())
+    }
+
+    /// [`Runner::import_snapshot`] with progress and cancellation. A
+    /// cancelled import may stop part-way (see [`ImportControl`]).
+    pub fn import_snapshot_with(
+        &mut self,
+        snap: Snapshot,
+        control: &ImportControl,
+    ) -> anyhow::Result<()> {
+        let imported = self.import_snapshot_inner(snap, control);
         crate::monitor::release_free_heap(false);
+        if imported.is_ok() {
+            control.finish();
+        }
         imported
     }
 
-    fn import_snapshot_inner(&mut self, mut snap: Snapshot) -> anyhow::Result<()> {
+    fn import_snapshot_inner(
+        &mut self,
+        mut snap: Snapshot,
+        control: &ImportControl,
+    ) -> anyhow::Result<()> {
         observe_time!("import/total");
+        control.enter(ImportPhase::Matrices)?;
         let span_matrices = crate::obs::DebugTimer::new("import/matrices_state");
         snap.net.deployment.migrate_legacy_import();
         // Morphology reconstruction and route selection draw from the
@@ -9807,6 +9984,7 @@ impl Runner {
             self.u_o = None;
         }
         drop(span_matrices);
+        control.enter(ImportPhase::Topology)?;
         #[cfg(feature = "growth3d")]
         {
             let span_topology = crate::obs::DebugTimer::new("import/topology");
@@ -9844,14 +10022,24 @@ impl Runner {
             drop(span_topology);
             if self.procedural_reconstruction.is_none() {
                 observe_time!("import/point_only_reconstruction");
+                control.enter(ImportPhase::Anatomy)?;
+                let progress = |done: u64, total: u64| control.set_counts(done, total);
+                let hooks = crate::morphology_contract::ReconstructionHooks {
+                    cancel: Some(&control.cancel),
+                    progress: Some(&progress),
+                };
                 match self.reconstruct_point_only_import(
                     snapshot_rng_seed
                         .unwrap_or_else(|| self.rng.get_seed())
                         .max(1),
+                    hooks,
                 ) {
                     Ok(reconstruction) => {
                         self.procedural_reconstruction = Some(reconstruction);
                         self.procedural_reconstruction_error = None;
+                    }
+                    Err(crate::morphology_contract::MorphologyError::Cancelled) => {
+                        return Err(ImportCancelled.into());
                     }
                     Err(error) => {
                         // Keep the imported connectome executable while
@@ -9923,9 +10111,11 @@ impl Runner {
                 );
             } else {
                 observe_time!("import/rebuild_morphology");
+                control.enter(ImportPhase::Morphology)?;
                 self.rebuild_morphology();
             }
         }
+        control.enter(ImportPhase::State)?;
         let span_reset = crate::obs::DebugTimer::new("import/reset_and_runtime_state");
         // Sanitize feedback map to match outputs
         if self.feedback_map.len() != self.net.num_output_neurons {
@@ -11127,7 +11317,10 @@ impl Runner {
         self.delay_cache_dirty = true;
         self.recalc_hist_len_and_resize();
         if self.procedural_reconstruction.is_some() {
-            match self.reconstruct_point_only_import(self.rng.get_seed().max(1)) {
+            match self.reconstruct_point_only_import(
+                self.rng.get_seed().max(1),
+                crate::morphology_contract::ReconstructionHooks::default(),
+            ) {
                 Ok(reconstruction) => {
                     self.procedural_reconstruction = Some(reconstruction);
                     self.procedural_reconstruction_error = None;
@@ -11560,6 +11753,7 @@ impl Runner {
     fn reconstruct_point_only_import(
         &self,
         seed: u64,
+        hooks: crate::morphology_contract::ReconstructionHooks<'_>,
     ) -> Result<
         crate::morphology_contract::PointOnlyReconstruction,
         crate::morphology_contract::MorphologyError,
@@ -11844,11 +12038,13 @@ impl Runner {
             forbidden: Vec::new(),
             clearance_mm: 0.002,
         };
-        let mut reconstruction = crate::morphology_contract::reconstruct_point_only_connectome(
-            connectome,
-            environment,
-            config,
-        )?;
+        let mut reconstruction =
+            crate::morphology_contract::reconstruct_point_only_connectome_with(
+                connectome,
+                environment,
+                config,
+                hooks,
+            )?;
         reconstruction.heuristic_calibration = Some(calibration);
         reconstruction.source_positions = source_positions;
         reconstruction.validate_calibration()?;
@@ -32995,6 +33191,93 @@ mod tests {
             out_l, in_l,
             "AARNN output source should not precede sensory target layer"
         );
+    }
+
+    /// A point-only snapshot (no stored anatomy) imports to the same network,
+    /// bit for bit, with the sequential reference router (the code before
+    /// the indexed, parallel one) and with the indexed router on 1 and on
+    /// several threads.
+    #[test]
+    #[cfg(all(feature = "growth3d", feature = "parallel"))]
+    fn point_only_import_is_bit_identical_to_the_reference_on_any_thread_count() {
+        let make = || {
+            let mut net = NetworkConfig::default();
+            net.clumping_design = crate::config::ClumpingDesign::None;
+            net.brain_regions = Vec::new();
+            net.num_hidden_layers = 1;
+            net.num_hidden_per_layer_initial = 48;
+            net.num_sensory_neurons = 12;
+            net.num_output_neurons = 6;
+            net.growth_enabled = true;
+            Runner::new(
+                LIFParams::default(),
+                STDPParams::default(),
+                net,
+                NeuronModel::Lif,
+                Learning::Stdp,
+            )
+        };
+        let mut source = make();
+        // About 40 % of every matrix, deterministically.
+        let mut state = 0x5EED_u64;
+        let mut draw = || {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (state >> 33) as f64 / (1u64 << 31) as f64
+        };
+        let mut fill = |matrix: &mut Array2<f64>| {
+            for weight in matrix.iter_mut() {
+                let u = draw();
+                *weight = if u < 0.4 { 0.05 + u } else { 0.0 };
+            }
+        };
+        fill(&mut source.w_in);
+        fill(&mut source.w_hh_rec[0]);
+        fill(&mut source.w_out);
+        let mut snapshot = source.snapshot();
+        snapshot.procedural_reconstruction = None;
+        snapshot.procedural_reconstruction_error = None;
+        let json = serde_json::to_string(&snapshot).unwrap();
+
+        let import = |reference: bool, threads: usize| {
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(threads)
+                .build()
+                .unwrap()
+                .install(|| {
+                    crate::morphology_contract::RECONSTRUCT_WITH_REFERENCE
+                        .with(|flag| flag.set(reference));
+                    let mut runner = make();
+                    runner.import_network_json(&json).unwrap();
+                    crate::morphology_contract::RECONSTRUCT_WITH_REFERENCE
+                        .with(|flag| flag.set(false));
+                    let reconstruction = runner
+                        .procedural_reconstruction
+                        .as_ref()
+                        .unwrap_or_else(|| panic!("{:?}", runner.procedural_reconstruction_error));
+                    let routed = reconstruction
+                        .connections
+                        .iter()
+                        .filter(|result| {
+                            matches!(
+                                result.status,
+                                crate::morphology_contract::ReconstructionConnectionStatus::Reconstructed { .. }
+                            )
+                        })
+                        .count();
+                    (routed, serde_json::to_string(&runner.snapshot()).unwrap())
+                })
+        };
+        let (routed, before) = import(true, 1);
+        assert!(routed >= 50, "only {routed} routes");
+        for threads in [1, 4] {
+            let (_, after) = import(false, threads);
+            assert!(
+                after == before,
+                "{threads} threads: the import differs from the reference"
+            );
+        }
     }
 
     #[test]

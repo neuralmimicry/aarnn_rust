@@ -932,6 +932,51 @@ impl RunnerEngine {
         Ok(())
     }
 
+    /// A new engine built from `spec` with a snapshot imported: the same as
+    /// [`RunnerEngine::new`] followed by [`RunnerEngine::import_snapshot_json`].
+    ///
+    /// Build it without holding any lock on a live engine, then swap it in
+    /// with [`RunnerEngine::install`]. A slow import (a large point-only
+    /// network rebuilds its procedural anatomy) then never pauses the network
+    /// it replaces, and a failed or cancelled import leaves that network
+    /// untouched.
+    pub fn prepare_snapshot_json(
+        spec: EngineSpec,
+        snapshot_json: &str,
+        control: &crate::runner::ImportControl,
+    ) -> anyhow::Result<Self> {
+        let mut engine = Self::new(spec)?;
+        let manifest_deployment = engine.spec.net.deployment.clone();
+        engine
+            .runner
+            .import_network_json_with(snapshot_json, control)?;
+        engine.finish_snapshot_import(manifest_deployment);
+        Ok(engine)
+    }
+
+    /// [`RunnerEngine::prepare_snapshot_json`] from a reader.
+    pub fn prepare_snapshot_reader<R>(
+        spec: EngineSpec,
+        reader: &mut R,
+        control: &crate::runner::ImportControl,
+    ) -> anyhow::Result<Self>
+    where
+        R: std::io::Read + std::io::Seek,
+    {
+        let mut engine = Self::new(spec)?;
+        let manifest_deployment = engine.spec.net.deployment.clone();
+        engine.runner.import_network_reader_with(reader, control)?;
+        engine.finish_snapshot_import(manifest_deployment);
+        Ok(engine)
+    }
+
+    /// Replace this engine with a prepared one. Returns the old engine so the
+    /// caller can drop it after releasing the lock it holds.
+    #[must_use = "drop the replaced engine after releasing the engine lock"]
+    pub fn install(&mut self, prepared: Self) -> Self {
+        std::mem::replace(self, prepared)
+    }
+
     fn finish_snapshot_import(&mut self, manifest_deployment: crate::deployment::DeploymentConfig) {
         if manifest_deployment != crate::deployment::DeploymentConfig::default() {
             self.runner.net.deployment = manifest_deployment;
@@ -2033,6 +2078,47 @@ fn add_topology_matrix_edges(
 
 #[cfg(test)]
 mod tests {
+    /// A snapshot prepared into a new engine equals the same snapshot
+    /// imported in place; a cancelled preparation reports itself and the
+    /// engine it was meant to replace is untouched.
+    #[test]
+    fn prepared_snapshot_import_matches_in_place_import() {
+        use crate::runner::{ImportCancelled, ImportControl, ImportPhase};
+        let spec = EngineSpec::default();
+        let mut source = RunnerEngine::new(spec.clone()).unwrap();
+        for _ in 0..5 {
+            source.step(None);
+        }
+        let json = source.export_snapshot_json().unwrap();
+
+        let mut in_place = RunnerEngine::new(spec.clone()).unwrap();
+        in_place.import_snapshot_json(&json).unwrap();
+        let control = ImportControl::new();
+        let prepared = RunnerEngine::prepare_snapshot_json(spec.clone(), &json, &control).unwrap();
+        assert_eq!(control.progress().phase, ImportPhase::Done);
+        assert_eq!(
+            prepared.export_snapshot_json().unwrap(),
+            in_place.export_snapshot_json().unwrap()
+        );
+
+        let mut live = RunnerEngine::new(spec.clone()).unwrap();
+        let live_before = live.export_snapshot_json().unwrap();
+        let cancelled = ImportControl::new();
+        cancelled.cancel();
+        let Err(error) = RunnerEngine::prepare_snapshot_json(spec, &json, &cancelled) else {
+            panic!("a cancelled import must not prepare an engine");
+        };
+        assert!(error.is::<ImportCancelled>(), "{error}");
+        assert_eq!(live.export_snapshot_json().unwrap(), live_before);
+
+        let replaced = live.install(prepared);
+        assert_eq!(replaced.export_snapshot_json().unwrap(), live_before);
+        assert_eq!(
+            live.export_snapshot_json().unwrap(),
+            in_place.export_snapshot_json().unwrap()
+        );
+    }
+
     use super::*;
 
     #[test]

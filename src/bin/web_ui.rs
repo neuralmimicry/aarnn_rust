@@ -871,7 +871,8 @@ fn api_access_requirement(method: &Method, path: &str) -> Option<AccessRequireme
         ("POST", ["api", "runtime", "workspaces", _, "control"]) => {
             Some(AccessRequirement::aarnn_use())
         }
-        ("POST", ["api", "runtime", "workspaces", _, "import"]) => {
+        ("POST", ["api", "runtime", "workspaces", _, "import"])
+        | ("POST", ["api", "runtime", "workspaces", _, "import", "cancel"]) => {
             Some(AccessRequirement::aarnn_use())
         }
         ("GET", ["api", "runtime", "workspaces", _, "export"]) => {
@@ -2771,6 +2772,10 @@ fn build_app(state: Arc<AppState>) -> Router {
         .route(
             "/runtime/workspaces/{workspace_id}/import",
             post(import_runtime_workspace),
+        )
+        .route(
+            "/runtime/workspaces/{workspace_id}/import/cancel",
+            post(cancel_runtime_workspace_import),
         )
         .route(
             "/runtime/workspaces/{workspace_id}/export",
@@ -6424,6 +6429,32 @@ async fn control_runtime_workspace(
             )
                 .into_response()
         }
+    }
+}
+
+/// Cancel the snapshot import being prepared for a workspace. The running
+/// network is not affected; the import request returns its cancellation.
+async fn cancel_runtime_workspace_import(
+    State(state): State<Arc<AppState>>,
+    Extension(user): Extension<AuthUser>,
+    Path(workspace_id): Path<String>,
+    Query(query): Query<RuntimeWorkspaceOwnerQuery>,
+) -> axum::response::Response {
+    let owner = match resolve_runtime_workspace_owner(&user, query.owner.as_deref()) {
+        Ok(owner) => owner,
+        Err(response) => return response,
+    };
+    match state
+        .runtime
+        .cancel_workspace_import(&owner, &workspace_id)
+        .await
+    {
+        Ok(cancelled) => Json(json!({ "cancelled": cancelled })).into_response(),
+        Err(err) => (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": err.to_string() })),
+        )
+            .into_response(),
     }
 }
 
