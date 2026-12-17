@@ -71,123 +71,130 @@ Verified on `origin/main` at `47c4fd3b` (0.1.73) on 17 Dec 2026.
 ### 6.1 Shape
 
 ```
- web UI chat panel ──┐                         Claude Code (stdio)      agents (HTTP, internal)
- desktop chat panel ─┤ /api/agentic/chat/*            │                        │ /mcp (flagged)
-                     ▼                                ▼                        ▼
-            ChatManager (one in-flight turn/session, global Gail cap) ── ToolRegistry ── rmcp ServerHandler
-                     │  Gail /v1/chat/completions (gail-auto, native tools)     │ policy: scope, risk, approval,
-                     │                                                          │ hard deny, audit (nmchain)
-                     ▼                                                          ▼
-                                       AarnnBackend (in-process in web_ui; REST client for stdio)
+ web UI chat panel ──┐                          Claude Code (stdio)          internal agents (HTTP)
+ desktop chat panel ─┤ /api/agentic/chat/*      aarnn-mcp --stdio            /mcp (flag, loopback unless auth)
+                     ▼                                │ RemoteDispatch               │
+            ChatManager (one turn/session,            ▼ /api/agentic/tools/{name}    ▼
+            Gail cap, R0 tools only) ───────────► ToolRegistry ◄──────── rmcp ServerHandler (AarnnMcpServer)
+                     │ Gail /v1/chat/completions   policy (scope, risk, approval, chat-callable),
+                     │ gail-auto, OpenAI tools     approvals (HMAC, op-hash bound, single use),
+                     ▼                             audit (nmchain agent_action; R1 outbox, R2+ fail closed)
                                                           │
                                        ExperimentService (aarnn-experiment): validate, expand, estimate,
-                                       bounded per-tenant and global admission, async runs, artefacts
-                                                          │
-                                       RuntimeExperimentExecutor (src/experiment_engine.rs)
-                                       RuntimeManager semaphore ─ spawn_blocking chunks ─ Rayon per step
+                                       per-tenant and global admission, async runs, bounded artefacts
+                                                          │ RunExecutor trait (PR-O job API shape)
+                         ┌────────────────────────────────┼─────────────────────────────┐
+                 MockExecutor (tests, --mock)    RunnerExecutor (src/experiment_engine.rs)   orchestrator executor (PR-N, next)
+                                                 private Runner per run, spawn_blocking chunks
 ```
+
+The registry is the single policy point: MCP over stdio forwards to the web
+UI, so policy, approvals and audit are server-side for every channel. The
+executor is behind `RunExecutor` so placement can move to the orchestrator
+(audit PR-N) without changing the job API (audit PR-O); nothing here calls
+the management API or the runtime scheduler (audit F06, F07).
 
 ### 6.2 Experiment spec (schema version 1)
 
-Blocks mirror OBI's scan config, native to AARNN:
+Blocks mirror OBI's scan config, native to AARNN. The authoritative list is
+`crates/aarnn-experiment/tests/snapshots/experiment-schema.json`.
 
 | Block | Kind | Elements |
 |---|---|---|
-| `info` | single | name, description, tags |
+| `info` | single | title, description, hypothesis, tags |
 | `scan_type` | single | `grid` (Cartesian product) or `coupled` (zip; equal lengths) |
-| `initialise` | single | network (`workspace` / `template` / `imported`), duration, development (growth) period, seed, `v_init`, `dt` (bounded), fidelity policy (depth may only be kept or raised; numerical profile `reference` or `gpu_where_certified`), membrane capacitance for current conversion, initial neuromodulator levels, biomimicry for templates |
-| `neuron_sets` | dictionary | `all`, `population`, `ids`, `property` (cell type, region, modality, label), `topology_class` (multipolar, unipolar, pseudo-unipolar, bipolar, anaxonal), `region`, `predefined` (imported node sets), `combined` (union/intersection/difference) |
+| `initialise` | single | network (`workspace` / `template` with `variant` / `imported`), duration, development (growth) period, seed, `v_init`, `dt` (bounded), fidelity (`aarnn_depth` kept or raised; numerical profile `reference` or `gpu_where_certified`), membrane capacitance, initial neuromodulator levels |
+| `neuron_sets` | dictionary | `all`, `population` (+ layer), `ids`, `property` (cell type, region, modality), `topology_class` (multipolar, unipolar, pseudo-unipolar, bipolar, anaxonal), `predefined` (imported node sets), `combined` (union/intersection/difference); sampling percentage and seed |
 | `timestamps` | dictionary | `single`, `regular`, `explicit` |
-| `distributions` | dictionary | constant, uniform, exponential, gamma, normal, log-normal, Poisson, integer constant/uniform/discrete |
-| `stimuli` | dictionary | absolute current clamp (constant, linear ramp, multi-pulse, sinusoid, normal noise, Ornstein-Uhlenbeck), relative current clamp (% of rheobase), spike inputs (Poisson, sinusoidal Poisson, synchronous, frequency/interval repeating synchronous, ISI-distribution replay, spike-time-distribution replay, explicit spike train), sensory modality drive, neuromodulator pulse, layer-rhythm field |
-| `recordings` | dictionary | spikes, membrane voltage, synaptic currents (AMPA/NMDA/GABA), neuromodulators, population rate, robot telemetry |
-| `synaptic_manipulations` | dictionary | scale weight, disconnect, scale release probability, receptor block |
-| `neuronal_manipulations` | dictionary | threshold offset, silence (hyperpolarising clamp), Izhikevich parameter scale |
-| `embodiment` | optional single | simulator (Webots/MuJoCo), world, robot, closed loop, sensors, actuators, real-time factor |
-| `analyses` | list | firing rates, PSTH, ISI statistics, IV curve, FI curve, response comparison, neuromodulator summary |
+| `distributions` | dictionary | constant, uniform, normal, log-normal, gamma, exponential |
+| `stimuli` | dictionary | absolute current clamp (constant, linear, pulse train, sinusoid, noise/OU), relative current clamp (% of rheobase: constant, linear, noise), spike inputs (Poisson, sinusoidal Poisson, regular, synchronous, replay), sensory modality drive, neuromodulator pulse |
+| `recordings` | dictionary | spikes, voltage, synaptic current (all/AMPA/NMDA/GABA), neuromodulators, population rate, robot telemetry |
+| `synaptic_manipulations` | dictionary | scale weights, disconnect, receptor block |
+| `neuronal_manipulations` | dictionary | silence, threshold offset |
+| `embodiment` | optional single | engine (`webots`, `mujoco`, `unreal`, `unity`, `isaac`, `real_hexapod`), body (registry profile or alias), world, duration, mode (`closed_loop`, `stand`, `observe_only`), start pose (scannable), real-time factor, behavioural metrics (distance, displacement, speed, gait regularity, falls, food found, get-up success, chemotaxis index, collisions, energy) |
+| `analyses` | dictionary | firing rates, ISI statistics, PSTH, scan curve (IV, F-I), response comparison, neuromodulator summary |
 
-Every numeric field carries units, limits and OBI-compatible UI hints (`ui_element`, `units`, `group`, `group_order`, `parameter_order_priority`, `reference_types`), so forms, the chat and validation render one spec. Any field typed as a scan (`float_parameter_sweep`, `int_parameter_sweep`) may be a list. All structs deny unknown fields, which also rejects prompt-injected keys such as `growth_enabled: false`.
+Every numeric field carries units, limits and OBI-compatible UI hints (`ui_element`, `units`, `group`, `group_order`, `parameter_order_priority`, `reference_types`), so the schema-driven forms on `feat/obi-browser`, the chat and validation render one spec (`aarnn://experiment/schema`, `aarnn://experiment/form-layout`). Any field typed as a scan may be a list. All structs deny unknown fields, which also rejects prompt-injected keys such as `growth_enabled: false`.
 
-Current clamp enters the membrane by operator splitting: before each step, `dv = I · dt / C_m` (I in nA, C_m in pF, so `dv[mV] = 1000 · I[nA] · dt[ms] / C_m[pF]`). The default C_m is 100 pF (Izhikevich 2007, *Dynamical Systems in Neuroscience*, regular-spiking cell). Relative clamps use each cell's rheobase from its Izhikevich saddle-node (`I_rh = (5 − b)² / 0.16 − 140` in model units), converted with the same C_m. Spike inputs into sensory cells use the normal sensory path; into hidden or output cells they force the cell to its spike peak for that step, so the spike propagates through the network's real synapses, delays and neuromodulated transmission.
+`real_hexapod` is risk class R5: the validator limits it to 600 s, 8 runs and real time, the service refuses it without a physical approval, and the tool needs a human approval token for that exact submission. The robot bridge (`feat/freenove-hexapod-bridge`) adds its own arm/disarm and e-stop; this work builds no robot control.
+
+Current clamp enters the membrane by operator splitting: before each step, `dV[mV] = 1000 · I[nA] · dt[ms] / C_m[pF]`, default C_m 100 pF (Izhikevich 2007). Relative clamps use the cell's Izhikevich rheobase `((5 − b)² / 0.16 − 140) · C_m / 1000` nA. Spike inputs into sensory cells use the sensory path; into hidden or output cells they depolarise the cell past threshold for that step so the spike travels the network's own synapses, delays and neuromodulated transmission.
 
 ### 6.3 Execution, non-blocking and distribution
 
-- `submit` validates, expands, estimates, checks the confirmation digest and the tenant's admission bounds, records the experiment and returns at once. A dispatcher task per experiment starts runs under a per-tenant semaphore and a global semaphore; nothing waits on a run inside a request.
-- Each run is an isolated `RunnerEngine` built from a snapshot copy of the tenant's network (the original is never modified unless the spec asks to keep the result as a new network). Engines are built and stepped on `spawn_blocking` while holding one `RuntimeManager` compute permit, the same bounded, FIFO-fair pool that steps hosted workspaces, so experiments and live workspaces share cores fairly and never oversubscribe the node.
-- Long runs execute in chunks (at most `NM_EXPERIMENT_CHUNK_MS` of wall time, default 50 ms, or the end of a recording window), releasing the permit between chunks so live workspaces keep stepping. Cancellation is checked every step.
-- Each step uses Rayon inside the runner (multi-core); scan points run concurrently (multi-run). Running experiment runs count toward `RuntimeMetrics.demand_ratio`, so the Continuum autoscaler recruits nodes under load (scale-out). Phase 3 moves runs whose estimate exceeds one node to the orchestrator as an isolated cluster network.
-- Progress is a `tokio::sync::watch` per experiment; the chat and REST read it without polling the engine.
+- `submit` validates, expands, estimates, checks the confirmation digest and idempotency key, admits against per-tenant (active experiments, concurrent runs) and global bounds, records the experiment and returns at once (`TooBusy` instead of queueing without bound). A supervisor task per experiment starts runs under a tenant permit then a global permit, with a wall-time timeout from the estimate; nothing waits on a run inside a request.
+- `RunnerExecutor` builds a private `Runner` per run from the template (single cell with the Izhikevich class, cortical column defaults, or the body profile's generated network config), seeded from the spec, with growth and neuromodulation as configured. It runs on `spawn_blocking` in chunks (`NM_EXPERIMENT_CHUNK_STEPS`), checking cancellation and the CPU quota between chunks. Each step uses the runner's own Rayon parallelism; scan points run concurrently up to `NM_EXPERIMENT_PARALLEL_RUNS`.
+- Workspaces and imports are refused as unsupported by this executor for now: reading a workspace would go through the blocking management path (F06) and tenant engines are unplaced (F07). They come with the orchestrator executor (PR-N) and the SONATA importer.
+- Progress is a `tokio::sync::watch` per experiment; REST, SSE and MCP status read it without touching the engine. Analyses run on `spawn_blocking`.
+- Evidence: `aarnn-experiment` `long_runs_do_not_stall_the_runtime` (5 ms ticker worst lateness < 50 ms and status < 20 ms on two worker threads while runs execute), `cancel_stops_runs_within_a_chunk` (< 500 ms), `reruns_give_identical_result_digests`; root `experiment_engine` test runs an IV protocol twice on Runner cells with identical digests.
 
 ### 6.4 Tools, scopes, risk and approval
 
-Approval kinds: **none**; **confirm** = the call must carry the estimate digest the human confirmed (the chat UI collects it with an explicit click; skills instruct agents to ask the human); **human** = an approval token bound to the operation hash (SHA-256 of tool name, canonical arguments and target), single use, expiring (default 15 min). Until Conductor's `agent_approvals` exists, tokens are HMAC-SHA256 under `NM_AARNN_MCP_APPROVAL_KEY`, issued only to a human session holding the target's control level; without a key every human-gated tool fails closed.
+Approval kinds: **none**; **confirm** = the call carries the digest of the estimate a person confirmed (or `confirmed: true` for imports); **human** = an approval token bound to SHA-256 of (tool, canonical arguments without token and idempotency key, tenant), single use, 15 min, optional session binding; **propose_only** = the tool records a proposal and changes nothing. Until Conductor's `agent_approvals` exists, tokens are HMAC-SHA256 under `NM_AARNN_MCP_APPROVAL_KEY[_FILE]`, issued by the web UI to a person after an explicit click; without a key every human-gated tool fails closed.
 
-| Tool | Scope | Risk | Approval | Audit | Chat LLM may call |
-|---|---|---|---|---|---|
-| `networks_list` | `aarnn:observe` | R0 | none | local | yes |
-| `network_describe` | `aarnn:observe` | R0 | none | local | yes |
-| `network_create` | `aarnn:use` | R1 (own tenant) | confirm | nmchain, outbox | no (UI action) |
-| `network_grow` | `aarnn:use` | R1 (own tenant) | confirm | nmchain, outbox | no (UI action) |
-| `network_import_sonata` | `aarnn:use` | R1 (own tenant) | confirm | nmchain, outbox | no |
-| `experiment_schema` | `aarnn:observe` | R0 | none | local | yes |
-| `experiment_draft` | `aarnn:observe` | R0 | none | local | yes |
-| `experiment_validate` | `aarnn:observe` | R0 | none | local | yes |
-| `experiment_estimate` | `aarnn:observe` | R0 | none | local | yes |
-| `experiment_submit` | `aarnn:use` | R1 (own tenant, compute) | confirm | nmchain, outbox | **no** (human confirm only) |
-| `experiment_status` | `aarnn:observe` | R0 | none | local | yes |
-| `experiment_list` | `aarnn:observe` | R0 | none | local | yes |
-| `experiment_cancel` | `aarnn:use` | R1 (own runs) | none | nmchain, outbox | no (UI action) |
-| `experiment_results` | `aarnn:observe` | R0 | none | local | yes |
-| `experiment_summarise` | `aarnn:observe` | R0 | none | local | yes |
-| `analytics_query` | `aarnn:observe` | R0 | none | local | yes |
-| `shared_brain_status` | `aarnn:observe` | R0 | none | local | no |
-| `shared_brain_propose` | `aarnn:use` | R1 (shared target) | human | nmchain, outbox | no |
-| `runs_admin_cancel` | `aarnn:control` | R2 | human | nmchain, **fail closed** | no |
+| Tool | Scope | Risk | Approval | Chat model |
+|---|---|---|---|---|
+| `workspace_get_default`, `networks_list`, `network_describe`, `library_list`, `experiment_schema` | observe | R0 | none | yes |
+| `experiment_validate`, `experiment_estimate` | observe | R0 | none | yes |
+| `experiment_form_get`, `experiment_form_validate` | observe | R0 | none | yes |
+| `experiment_form_propose` (RFC 6902 JSON Patch) | use | R0 | propose_only | yes |
+| `experiment_submit` | use | R1 (R5 for `real_hexapod`) | confirm (+ human token for R5) | no |
+| `experiment_status`, `experiment_list`, `experiment_results`, `experiment_summarise`, `analytics_query`, `usage_get` | observe | R0 | none | yes |
+| `experiment_cancel` | use | R1 | none | no |
+| `network_create`, `network_grow` | use | R1 | propose_only | yes |
+| `network_inspect_sonata`, `network_import_status`, `morphology_get` | observe | R0 | none | yes |
+| `network_import_sonata` | use | R1 | confirm | no |
+| `shared_brain_propose` | use | R1 | propose_only | no |
+| `runs_admin_cancel` | control | R2 | human | no |
 
-Hard-deny (never registered, refused by name even if added): shared-network `reset`/`new`/`delete`/`stop`, mirror-hold or Gail mirror changes, workspace delete (R5 in v1), FPAA `admin/stop`, AMES `rhythm` on hardware, any billing, payment, token grant or transfer, identity writes.
+Risk classes R3 (financial), R4 (identity) and RP (publishing) are refused by policy whatever the scope. Hard-deny list (no tool reaches them): shared network reset/new/delete, mirror-hold changes, FPAA admin/stop, AMES rhythm on hardware, billing/payment/identity writes, arbitrary code or shell. Audit: R0 not audited; R1 `dispatched` must be accepted by nmchain or go to a bounded outbox (10,000; a full outbox refuses new R1); R2+ fail closed; outcomes best effort; digests only.
 
-Read-only resources: `aarnn://experiment/schema`, `aarnn://experiment/ui-hints`, `aarnn://stimuli/protocols` (IDRest, IV, APWaveform, IDThreshold, sAHP, SineSpec, Ramp, noise, Poisson drive, ...), `aarnn://models/library` (tenant networks and templates), `aarnn://experiments/examples`.
-
-Every result carries `_meta["ai.neuralmimicry/provenance"] = {server: "aarnn", tool, trust: "untrusted", digest}` and `_meta["ai.neuralmimicry/policy"] = {scope, risk, approval}`.
+Resources: `aarnn://experiment/schema`, `aarnn://experiment/form-layout`, `aarnn://library/templates`, `aarnn://library/bodies`, `aarnn://stimuli/protocols`, `aarnn://experiments/examples`, `aarnn://policy/tools`. Every result carries `_meta["ai.neuralmimicry/provenance"] = {server, tool, trust: "untrusted", digest}` and `_meta["ai.neuralmimicry/policy"] = {scope, risk, approval}`; tools carry their policy in `_meta` and MCP annotations (read-only, destructive, idempotent, closed world).
 
 ### 6.5 Chat
 
-- Server-side in the web UI (`ChatManager`); the desktop UI is a thin client of the same endpoints, so Gail credentials never leave the server and there is one code path.
-- One in-flight turn per session (busy sessions get 429), a global cap on concurrent Gail requests (`NM_AGENTIC_GAIL_MAX_IN_FLIGHT`, default 2), per-tenant turn rate limit, bounded history and tool-iteration cap (8). Gail's `/v1/status/orchestration` load is consulted first; when Gail is saturated the chat says so instead of queueing more work. Model `gail-auto` (never a smaller model), `X-Gail-Session-Id` for prompt-cache affinity, workflow `aarnn_experiment_chat` (interactive pool), prompts containing trading markers are refused.
-- The model may call only R0 tools. It produces a draft; the server validates it against the schema before it reaches the form. Submission, cancellation and network creation are buttons the human presses.
-- Tool results enter the model's context inside a delimited untrusted block, stripped of control characters and size-capped; the system prompt tells the model they are data.
+- Server-side in the web UI (`ChatManager`); the desktop panel is a client of the same endpoints on a worker thread, so Gail credentials never leave the server and there is one code path.
+- One in-flight turn per session (a second gets 409), `NM_AGENTIC_GAIL_MAX_IN_FLIGHT` concurrent Gail requests with no queueing (busy is reported at once; Gail's 429/503 and `Retry-After` are passed on), at most 8 model steps per turn, bounded history, bounded sessions. Model `gail-auto` (never a smaller model), workflow `aarnn_experiment_chat` (Gail's interactive pool, not trading), Gail's `degraded_safety` fallback is shown as unavailable rather than as an answer.
+- The model is offered only chat-callable tools (R0 reads and proposals). It drafts on the chat's own form with JSON Patch; the person accepts or rejects the diff. The estimate beside the form is computed by the server; Run is a button bound to that estimate's digest (and, for the real robot, a fresh approval).
+- Tool results go back to the model fenced in `<tool_result trust="untrusted">` blocks that cannot be closed from inside, size-capped; the system prompt says they are data.
 
 ### 6.6 Configuration
 
 | Setting | Meaning | Default |
 |---|---|---|
 | `NM_AGENTIC_GAIL_URL` | Gail base URL | unset: chat disabled with a clear message |
-| `NM_AGENTIC_GAIL_TOKEN_FILE` / `NM_AGENTIC_GAIL_TOKEN` | Gail service token (Customers-issued) | unset |
+| `NM_AGENTIC_GAIL_TOKEN_FILE` / `NM_AGENTIC_GAIL_TOKEN` | Gail service token | unset |
 | `NM_AGENTIC_GAIL_MODEL` | model | `gail-auto` |
-| `NM_AGENTIC_GAIL_MAX_IN_FLIGHT` | global concurrent Gail requests | 2 |
-| `NM_AGENTIC_GAIL_TIMEOUT_S` | per request | 120 |
-| `NM_AGENTIC_GAIL_MAX_LOAD` | Gail in-flight+waiting above which chat defers | 8 |
-| `NM_EXPERIMENT_MAX_RUNS` | runs per experiment | 256 |
-| `NM_EXPERIMENT_TENANT_CONCURRENCY` | concurrent runs per tenant (tenancy: plan's running-network limit) | 2 |
-| `NM_EXPERIMENT_CHUNK_MS` | wall time per chunk before yielding | 50 |
-| `NM_EXPERIMENT_COST_MODEL` | path of a cost-model JSON overriding the built-in one | built-in |
-| `--enable-mcp` / `NM_AARNN_MCP_HTTP=1` | mount `/mcp` | off |
-| `NM_AARNN_MCP_APPROVAL_KEY` | HMAC key for human approval tokens | unset: human-gated tools fail closed |
-| `NM_AARNN_API_BASE`, `NM_AARNN_API_TOKEN` | stdio server's REST backend | `http://127.0.0.1:8080` |
+| `NM_AGENTIC_GAIL_MAX_IN_FLIGHT` | concurrent Gail requests from this process | 2 |
+| `NM_AGENTIC_GAIL_TIMEOUT_S`, `NM_AGENTIC_GAIL_MAX_TOKENS` | per request | 120, 4096 |
+| `NM_EXPERIMENT_MAX_RUNS` | runs per experiment (hard cap 4096) | 256 |
+| `NM_EXPERIMENT_TENANT_CONCURRENCY`, `NM_EXPERIMENT_TENANT_ACTIVE` | per-tenant concurrent runs and active experiments | 2, 8 |
+| `NM_EXPERIMENT_PARALLEL_RUNS`, `NM_EXPERIMENT_CHUNK_STEPS`, `NM_EXPERIMENT_MAX_NEURONS` | local executor | half the cores, 200, 20000 |
+| `NM_EXPERIMENT_COST_MODEL` | cost-model JSON overriding the built-in one | built-in (`2026-12-17.e0`) |
+| `NM_AARNN_MCP_HTTP=1` | mount `/mcp` in the web UI (refused on non-loopback without auth) | off |
+| `NM_AARNN_MCP_ALLOWED_HOSTS`, `NM_AARNN_MCP_ALLOWED_ORIGINS` | DNS-rebinding and origin allow-lists | loopback; no origins |
+| `NM_AARNN_MCP_HOSTED_PREVIEW=1`, `NM_AARNN_MCP_RESOURCE`, `NM_AARNN_MCP_AUTH_SERVER` | RFC 9728 metadata (M3 only) | off |
+| `NM_AARNN_MCP_APPROVAL_KEY[_FILE]` | HMAC key for human approval tokens (≥ 32 bytes) | unset: human-gated tools fail closed |
+| `NMCHAIN_API_BASE`, `NMCHAIN_API_TOKEN` | audit sink | unset: R2+ refused |
+| `NM_AARNN_API_BASE`, `NM_AARNN_API_TOKEN[_FILE]` | stdio server's web UI | `http://127.0.0.1:8080` |
 
 ## 7. Milestones
 
-- **P0 (this PR set, docs):** this plan.
-- **P1 experiment crate (PR 1):** spec, schema snapshot, validation, scan expansion, estimate, stimulus compiler, artefacts, analyses, run service with a mock executor; unit tests.
-- **P1 engine + MCP + skills (PR 2):** `src/experiment_engine.rs`, runtime compute slot, `crates/aarnn-mcp` (registry, policy, approvals, audit, rmcp handler, stdio binary, HTTP router), web UI REST and `/mcp` (flagged), skills; MCP protocol test, non-blocking test.
-- **P2 chat (PR 3):** chat manager and Gail client, web panel, desktop panel; chat test with a mock Gail.
-- **P3 (next):** orchestrator placement for runs larger than one node; embodiment execution (Webots/MuJoCo closed loop through the existing robot I/O); SONATA importer binding; Conductor approvals; durable experiment store; calibrated cost model from measured runs.
-- **P4 (M3):** public exposure after the security review.
+- **PR 1 experiment crate:** spec, schema snapshot, validation, scan expansion, estimate, stimulus compiler, artefacts, analyses, forms (JSON Patch), job service with a mock executor.
+- **PR 2 MCP, skills, plugin:** `crates/aarnn-mcp` (registry, policy, approvals, audit, rmcp handler, stdio binary, HTTP router, Gail client, chat manager), Claude plugin and marketplace, repository skill, Customers OAuth requirements draft.
+- **PR 3 engine and chat UI:** `src/experiment_engine.rs`, web UI routes (`/api/experiments/*`, `/api/agentic/*`, `/mcp` behind a flag), web chat panel, desktop chat panel.
+- **Next:** orchestrator executor for runs larger than one node and for workspaces (PR-N); embodiment executor through the robot bridges (Webots, MuJoCo; real hexapod via `feat/freenove-hexapod-bridge`); SONATA adapter once `feat/sonata-import` merges; Conductor approvals; durable experiment store; calibrated cost model.
+- **M3:** public exposure after the security review (see `docs/agentic/customers-oauth-requirements.md`).
 
 ## 8. Progress
 
-- [x] `2026-12-17 15:40Z` Read the estate plan, phase-05, phase-07, OBI feature catalogue and real OBI scan configs; surveyed `RuntimeManager`, `RunnerEngine`, `Runner`, tenancy, service access, nmchain (agent_action on origin/main), web UI auth and front end, desktop UI layout, AMES Gail client; confirmed no MCP crate in the estate and chose `rmcp` 3.15.0.
+- [x] `2026-12-17 15:40Z` Read the estate plan, phase-05, phase-07, OBI feature catalogue and real OBI scan configs; surveyed `RuntimeManager`, `RunnerEngine`, `Runner`, tenancy, service access, nmchain, web UI auth and front end, desktop UI layout, AMES Gail client; chose `rmcp` 3.15.0.
 - [x] `2026-12-17 15:55Z` Worktree `wt/aarnn-agentic` on `feat/agentic-experiments` from `origin/main` `47c4fd3b`. This plan written.
+- [x] `2026-12-17` PR 1: `crates/aarnn-experiment` with 29 unit and 7 integration tests (lifecycle, tenancy, idempotency, cancel, reproducibility, non-blocking).
+- [x] `2026-12-17` Read the non-blocking audit; moved execution behind `RunExecutor`, no management or runtime-scheduler calls (F06, F07).
+- [x] `2026-12-17` Embodiment block redesigned for the owner's directive (engines incl. Unreal, Unity, Isaac, real hexapod; bodies from the registry; behavioural metrics; R5 rules).
+- [x] `2026-12-17` PR 2: `crates/aarnn-mcp` with MCP protocol tests (in-memory and loopback HTTP), chat and Gail client tests, plugin manifest tests; plugin with 12 skills.
+- [ ] PR 3: engine executor, web UI routes and panels, desktop panel.
 
 ## 9. Validation and acceptance
 
@@ -214,18 +221,24 @@ Additive. REST, gRPC and CLI are unchanged. `/mcp` is off unless enabled. The ch
 ## 12. Surprises & Discoveries
 
 - No MCP crate or server existed in aarnn_rust; the estate plan already selected `rmcp` + `schemars` (6.2).
-- The runner has no external current input; current clamp is implemented by operator splitting on the public membrane state rather than by editing the step kernel.
-- Per-neuron region and cell-type names exist only under `growth3d` (`Runner::topo`); without it neuron sets resolve by population, layer and index.
-- nmchain already has the gated `agent_action` event (#8); Conductor approvals (M2) do not exist yet.
+- The runner has no external current input; current clamp is operator splitting on the public membrane state rather than an edit of the step kernel.
+- Per-neuron region and cell-type names exist only under `growth3d` (`Runner::topo`); the local executor reports `labels: false`, so property sets are flagged until labelled networks (imports) are served.
+- nmchain already has the gated `agent_action` event; Conductor approvals (M2) do not exist yet.
+- Gail's `ChatMessage` has only `role` and `content` and synthesises tool calls from text; the client sends OpenAI `tools`, accepts `tool_calls` or a bare JSON call for offered tools only, and sends tool results back as fenced user messages.
+- The non-blocking audit (F06, F07) ruled out using the management API and the in-process tenant engine for experiments; the executor trait keeps that door shut.
 
 ## 13. Decision Log
 
-- `2026-12-17` **AE-001.** MCP SDK: `rmcp` 3.15.0 (official, maintained, dual-era, tower Streamable-HTTP service that mounts in axum, `schemars` 1). Alternatives: hand-rolled JSON-RPC (rejected: the NMIDE broker shows the maintenance cost and protocol lag), `mcp-server` crates of smaller projects (rejected: not official, lag the 2026-07-28 revision).
-- `2026-12-17` **AE-002.** Chat runs server-side in the web UI; the desktop UI is a client of the same endpoints. Keeps Gail credentials server-side and one code path.
-- `2026-12-17` **AE-003.** Experiment runs are isolated engine instances under the runtime manager's existing permit pool, not new hosted workspaces, so they do not churn the NFS workspace store or race the reconciler, and share cores fairly with live workspaces.
-- `2026-12-17` **AE-004.** The chat model may only call R0 tools; spending actions are human buttons bound to the estimate digest.
-- `2026-12-17` **AE-005.** Spec UI hints use OBI's keyword names (`ui_element`, `units`, `group`, `group_order`, `parameter_order_priority`, `reference_types`) so the schema-driven forms on `feat/obi-browser` can render OBI-derived and AARNN schemas with one renderer.
+- `2026-12-17` **AE-001.** MCP SDK: `rmcp` 3.15.0 (official, maintained, dual protocol 2025-11-25 and 2026-07-28, tower Streamable-HTTP service that mounts in axum, `schemars` 1).
+- `2026-12-17` **AE-002.** Chat runs server-side in the web UI; the desktop UI is a client of the same endpoints.
+- `2026-12-17` **AE-003.** Experiment runs are isolated engine instances behind `RunExecutor`, not hosted workspaces; the local executor is replaced by the orchestrator one (PR-N) without API change.
+- `2026-12-17` **AE-004.** The chat model may only call chat-callable tools (R0 reads and proposals); spending actions are human buttons bound to the estimate digest.
+- `2026-12-17` **AE-005.** Spec UI hints use OBI's keyword names so the schema-driven forms on `feat/obi-browser` render AARNN schemas with one renderer.
+- `2026-12-17` **AE-006.** Form edits by agents are RFC 6902 JSON Patch proposals (getstate/editstate/validatestate pattern); people accept the diff.
+- `2026-12-17` **AE-007.** stdio MCP forwards to the web UI (`/api/agentic/tools`) so policy, approvals and audit stay server-side; `--mock` serves an in-process engine for trials.
+- `2026-12-17` **AE-008.** The Claude plugin lives in this repository (`integrations/claude-plugin`, marketplace `neuralmimicry` at the root); hosted mode stays in `hosted-preview/` until M3.
+- `2026-12-17` **AE-009.** Real-robot runs are R5: validator limits, service refusal without approval, a human token per submission; the robot bridge's arm/disarm and e-stop apply on top. No robot control is built here.
 
 ## 14. Outcomes & Retrospective
 
-Not started.
+PR 1 and PR 2 complete with tests; PR 3 in progress.
