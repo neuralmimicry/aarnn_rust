@@ -29840,6 +29840,18 @@ mod tests {
             NeuronModel::Aarnn,
             Learning::Aarnn,
         );
+        // Weights whose rows are off the scaling target (a fresh AARNN
+        // network starts with empty matrices).
+        for (k, w) in r
+            .w_hh_fwd
+            .iter_mut()
+            .chain(r.w_hh_bwd.iter_mut())
+            .chain(r.w_hh_rec.iter_mut())
+            .chain([&mut r.w_in, &mut r.w_out])
+            .enumerate()
+        {
+            w.fill(0.5 + 0.05 * k as f64);
+        }
         let weights = |r: &Runner| -> Vec<Array2<f64>> {
             [r.w_in.clone(), r.w_out.clone()]
                 .into_iter()
