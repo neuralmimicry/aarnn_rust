@@ -198,7 +198,7 @@ Resources: `aarnn://experiment/schema`, `aarnn://experiment/form-layout`, `aarnn
 - [x] `2026-12-17` Read the non-blocking audit; moved execution behind `RunExecutor`, no management or runtime-scheduler calls (F06, F07).
 - [x] `2026-12-17` Embodiment block redesigned for the owner's directive (engines incl. Unreal, Unity, Isaac, real hexapod; bodies from the registry; behavioural metrics; R5 rules).
 - [x] `2026-12-17` PR 2: `crates/aarnn-mcp` with MCP protocol tests (in-memory and loopback HTTP), chat and Gail client tests, plugin manifest tests; plugin with 12 skills.
-- [ ] PR 3: engine executor, web UI routes and panels, desktop panel.
+- [x] `2026-12-17` PR 3: `src/experiment_engine.rs` (`RunnerExecutor`: template networks on private Runners, chunked on blocking threads, cancel and CPU quota per chunk, seeded and reproducible), web UI routes in `src/bin/web_ui/agentic.rs` (`/api/agentic/*`, `/api/experiments/*` with SSE progress, `/api/agentic/approvals` for browser sessions only, `/api/mcp` behind the flag), access table entries, web panel `web_ui/experiment-chat.js` (text-only rendering, diff accept/reject, JSON editor, estimate-bound Run, real-robot approval prompt, progress, scan-curve plots, `?experiment=<id>` links), desktop panel `src/ui/experiment_chat.rs` (worker thread, bounded command queue, polling thread per experiment; real-robot runs refused, they need the web approval).
 
 ## 9. Validation and acceptance
 
@@ -209,7 +209,7 @@ Resources: `aarnn://experiment/schema`, `aarnn://experiment/form-layout`, `aarnn
 
 ## 10. Rollout, compatibility and rollback
 
-Additive. REST, gRPC and CLI are unchanged. `/mcp` is off unless enabled. The chat is disabled without Gail configuration. Removing the `agentic` feature removes every new route. No persisted format changes for workspaces.
+Additive. REST, gRPC and CLI are unchanged. `/api/mcp` is off unless `NM_AARNN_MCP_HTTP=1` (and then refused on a non-loopback bind without auth). The chat is disabled without Gail configuration; the form, estimate and Run still work. Experiments run in the web UI process on the local executor, bounded by `NM_EXPERIMENT_PARALLEL_RUNS` and the per-tenant caps, until the orchestrator executor (PR-N) moves them off the gateway. Rollback is reverting PR 3 (routes, panels) and the crates; no persisted format changes for workspaces. `NM_UI_EXPERIMENT_CHAT=0` hides the desktop launcher (video captures).
 
 ## 11. Risks and mitigations
 
@@ -247,4 +247,4 @@ Additive. REST, gRPC and CLI are unchanged. `/mcp` is off unless enabled. The ch
 
 ## 14. Outcomes & Retrospective
 
-PR 1 and PR 2 complete with tests; PR 3 in progress.
+PR 1, PR 2 and PR 3 complete with tests. Not yet: workspaces and imported networks as experiment targets (orchestrator executor, PR-N; SONATA adapter after `feat/sonata-import`), synaptic manipulations, embodiment executors (Webots/MuJoCo through the bridges; the real hexapod only through `feat/freenove-hexapod-bridge` with its arm/disarm and e-stop), Conductor approvals, a durable experiment store, cost-model calibration from recorded CPU time, and the M3 review before any public endpoint.

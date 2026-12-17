@@ -143,6 +143,7 @@ impl TestGateway {
             )),
             fpv_job_root: root.0.join("fpv-jobs"),
             tenancy,
+            agentic: agentic::AgenticState::for_tests(),
         });
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
@@ -354,6 +355,26 @@ const ROUTE_LEVELS: &[(&str, &str, &str)] = &[
     ("POST", "/api/llm/mirror", SERVICE_ACCESS_USE),
     ("POST", "/api/update_network", SERVICE_ACCESS_USE),
     ("POST", "/api/control_network", SERVICE_ACCESS_USE),
+    ("GET", "/api/agentic/tools", SERVICE_ACCESS_OBSERVE),
+    (
+        "POST",
+        "/api/agentic/tools/experiment_list",
+        SERVICE_ACCESS_OBSERVE,
+    ),
+    ("GET", "/api/agentic/chat", SERVICE_ACCESS_OBSERVE),
+    ("GET", "/api/agentic/chat/s1", SERVICE_ACCESS_OBSERVE),
+    ("POST", "/api/agentic/chat/s1", SERVICE_ACCESS_USE),
+    ("DELETE", "/api/agentic/chat/s1", SERVICE_ACCESS_USE),
+    ("PUT", "/api/agentic/chat/s1/form", SERVICE_ACCESS_USE),
+    ("POST", "/api/agentic/chat/s1/accept", SERVICE_ACCESS_USE),
+    ("POST", "/api/agentic/chat/s1/reject", SERVICE_ACCESS_USE),
+    ("POST", "/api/agentic/chat/s1/run", SERVICE_ACCESS_USE),
+    ("POST", "/api/agentic/approvals", SERVICE_ACCESS_USE),
+    ("GET", "/api/experiments", SERVICE_ACCESS_OBSERVE),
+    ("GET", "/api/experiments/e1", SERVICE_ACCESS_OBSERVE),
+    ("GET", "/api/experiments/e1/results", SERVICE_ACCESS_OBSERVE),
+    ("GET", "/api/experiments/e1/events", SERVICE_ACCESS_OBSERVE),
+    ("POST", "/api/experiments/e1/cancel", SERVICE_ACCESS_USE),
 ];
 
 /// Grant ladder used by the matrix test: `None` is a signed-in account
@@ -1147,4 +1168,206 @@ async fn activity_scan_overlaps_reads_and_keeps_candidate_order() {
         .await;
     assert!(candidates.is_empty());
     assert_eq!(last_error.as_deref(), Some("unreachable e"));
+}
+
+/// A short IV protocol on the single-cell template: two runs.
+fn short_iv_spec(engine: Option<&str>) -> Value {
+    let mut spec = json!({
+        "info": {"title": "Short IV curve"},
+        "initialise": {
+            "network": {"kind": "template", "template": "single_cell", "variant": "RS"},
+            "duration_ms": 300,
+            "v_init_mv": -70
+        },
+        "neuron_sets": {"cell": {"type": "population", "population": "hidden"}},
+        "timestamps": {"step_on": {"type": "single", "start_time_ms": 50}},
+        "stimuli": {"iv_steps": {
+            "type": "constant_current",
+            "amplitude_na": [-0.1, 0.4],
+            "delivery": {"targeted": "cell", "timestamps": "step_on", "duration_ms": 200}
+        }},
+        "recordings": {"soma_v": {"type": "voltage", "neuron_set": "cell", "dt_ms": 0.5}},
+        "analyses": {"iv": {
+            "type": "scan_curve",
+            "recording": "soma_v",
+            "measure": "steady_state_voltage",
+            "window": {"start_ms": 150, "end_ms": 250}
+        }}
+    });
+    if let Some(engine) = engine {
+        spec["embodiment"] = json!({
+            "engine": engine,
+            "body": "hexapod",
+            "world": "lab_floor",
+            "mode": "stand",
+            "metrics": ["falls"]
+        });
+    }
+    spec
+}
+
+/// The experiment chat without a model: the person edits the form, reads
+/// the estimate, confirms it, and the experiment runs on a private network
+/// built for it. Another account cannot see it; approvals exist only for
+/// real-robot runs and only from a browser session.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn experiment_chat_runs_a_confirmed_experiment_for_its_owner_only() {
+    let gateway = TestGateway::start(GatewayOptions::default()).await;
+    let alice = gateway.session("alice", Some(SERVICE_ACCESS_USE)).await;
+    let bob = gateway.session("bob", Some(SERVICE_ACCESS_USE)).await;
+    let chat = "/api/agentic/chat/alice-chat-1";
+
+    let (status, config) = gateway
+        .send(&Method::GET, "/api/agentic/chat", Some(&alice), None)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{config}");
+    assert_eq!(config["enabled"], false, "no model is configured in tests");
+
+    let (status, form) = gateway
+        .send(
+            &Method::PUT,
+            &format!("{chat}/form"),
+            Some(&alice),
+            Some(json!({ "value": short_iv_spec(None) })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{form}");
+    assert_eq!(form["report"]["valid"], true, "{form}");
+
+    let (status, view) = gateway.send(&Method::GET, chat, Some(&alice), None).await;
+    assert_eq!(status, StatusCode::OK, "{view}");
+    assert_eq!(view["estimate"]["runs"], 2, "{view}");
+    let digest = view["estimate"]["digest"]
+        .as_str()
+        .expect("digest")
+        .to_string();
+
+    // Running needs the estimate the person saw.
+    let (status, body) = gateway
+        .send(
+            &Method::POST,
+            &format!("{chat}/run"),
+            Some(&alice),
+            Some(json!({ "confirm_estimate_digest": "sha256:not-the-estimate" })),
+        )
+        .await;
+    assert!(status.is_client_error(), "{status} {body}");
+
+    let (status, receipt) = gateway
+        .send(
+            &Method::POST,
+            &format!("{chat}/run"),
+            Some(&alice),
+            Some(json!({ "confirm_estimate_digest": digest, "idempotency_key": "k1" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{receipt}");
+    let id = receipt["value"]["experiment_id"]
+        .as_str()
+        .expect("experiment id")
+        .to_string();
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(180);
+    let state = loop {
+        let (status, outcome) = gateway
+            .send(
+                &Method::GET,
+                &format!("/api/experiments/{id}"),
+                Some(&alice),
+                None,
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{outcome}");
+        let state = outcome["value"]["state"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string();
+        if matches!(state.as_str(), "completed" | "failed" | "cancelled") {
+            break state;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "experiment still {state}"
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    };
+    assert_eq!(state, "completed");
+    let (status, results) = gateway
+        .send(
+            &Method::GET,
+            &format!("/api/experiments/{id}/results"),
+            Some(&alice),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{results}");
+    assert!(
+        results["value"]["summary"]
+            .as_str()
+            .is_some_and(|s| !s.is_empty()),
+        "{results}"
+    );
+    assert_eq!(results["value"]["analyses"]["iv"]["type"], "scan_curve");
+    assert_eq!(
+        results["value"]["analyses"]["iv"]["points"]
+            .as_array()
+            .map(Vec::len),
+        Some(2),
+        "{results}"
+    );
+
+    // Tenants are isolated.
+    let (status, body) = gateway
+        .send(
+            &Method::GET,
+            &format!("/api/experiments/{id}"),
+            Some(&bob),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+
+    // Approvals are for real-robot runs only, from a browser session only,
+    // and fail closed while no approval key is configured.
+    let (status, body) = gateway
+        .send(
+            &Method::POST,
+            "/api/agentic/approvals",
+            Some(&alice),
+            Some(json!({"tool": "experiment_submit", "args": {"spec": short_iv_spec(Some("webots"))}})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    let response = gateway
+        .http
+        .post(format!("{}/api/agentic/approvals", gateway.base))
+        .header("cookie", format!("nm_session={alice}"))
+        .header("authorization", "Bearer agent-token")
+        .header("content-type", "application/json")
+        .body(
+            json!({"tool": "experiment_submit", "args": {"spec": short_iv_spec(Some("real_hexapod"))}})
+                .to_string(),
+        )
+        .send()
+        .await
+        .expect("send");
+    assert_eq!(
+        response.status().as_u16(),
+        403,
+        "a bearer caller cannot approve"
+    );
+    if std::env::var_os("NM_AARNN_MCP_APPROVAL_KEY").is_none()
+        && std::env::var_os("NM_AARNN_MCP_APPROVAL_KEY_FILE").is_none()
+    {
+        let (status, body) = gateway
+            .send(
+                &Method::POST,
+                "/api/agentic/approvals",
+                Some(&alice),
+                Some(json!({"tool": "experiment_submit", "args": {"spec": short_iv_spec(Some("real_hexapod"))}})),
+            )
+            .await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    }
+    gateway.state.runtime.shutdown().await;
 }

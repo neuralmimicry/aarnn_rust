@@ -211,7 +211,9 @@ version = "0.1.73"
 dependencies = [
  "aarnn-aer-legacy",
  "aarnn-biox6-exporter",
+ "aarnn-experiment",
  "aarnn-fpaa-orchestrator",
+ "aarnn-mcp",
  "anyhow",
  "argon2",
  "async-stream",
