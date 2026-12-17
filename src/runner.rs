@@ -4591,7 +4591,10 @@ impl Runner {
     /// `release_decision`, for the AARNN model with morphology support.
     #[cfg(feature = "opencl")]
     fn release_mask_device(&self) -> Option<Arc<crate::cl_compute::OpenCLManager>> {
-        if !cfg!(all(feature = "morpho", feature = "growth3d"))
+        // The mask serves only the sparse device routes and their event
+        // replay: none while they are not certified.
+        if !Self::SPARSE_DEVICE_ACCUMULATION_CERTIFIED
+            || !cfg!(all(feature = "morpho", feature = "growth3d"))
             || !matches!(self.neuron_model, NeuronModel::Aarnn)
         {
             return None;
@@ -4649,6 +4652,16 @@ impl Runner {
                             .map(|syn| i8::from(should_release_ref(base, heterogeneity, syn, t)))
                             .collect(),
                     );
+                }
+                return;
+            }
+            if !Self::SPARSE_DEVICE_ACCUMULATION_CERTIFIED {
+                // The reference decides (and records the release events):
+                // the device replay of events added records the reference
+                // did not (hardware, growth case at step 103: 756 against
+                // 0).
+                if max_synapse.is_some() {
+                    self.log_gpu_cpu_fallback("release_decisions");
                 }
                 return;
             }
@@ -14668,7 +14681,9 @@ impl Runner {
             // counted above).
             #[cfg(feature = "opencl")]
             if stp_device_wanted && !stp_gpu_failed {
-                let every_population = stp_gpu_updated_s
+                // No sensory cells (an AARNN growth network forms them
+                // later): nothing for the device to update there.
+                let every_population = (stp_gpu_updated_s || num_sensory_neurons == 0)
                     && (0..num_hidden_layers).all(|l| {
                         stp_gpu_updated_h[l]
                             || self.layer_size(l) == 0
@@ -30002,23 +30017,24 @@ mod tests {
                 on_device: all(&[&NEURON_STAGES, &DENSE_STAGES, &PLASTICITY_STAGES]),
                 ..base
             },
-            // The morphology cases start without morphology synapses
-            // (development is off here and makes none in a few hundred
-            // quiet steps), so every accumulation stage takes the reference
-            // and the cases check the neuron steps and STP with morphology
-            // and delays on. The morphology routes are checked with explicit
-            // synapses by `aarnn_gpu_full_parity_replays_morphology_delays_and_growth`.
+            // With morphology every accumulation stage and the release
+            // decisions take the reference (the sparse device routes are not
+            // certified): the cases check the neuron steps and STP with
+            // morphology and delays on. Explicit delayed synapses on every
+            // route are replayed by
+            // `aarnn_gpu_full_parity_replays_morphology_delays_and_growth`.
             BitExactCase {
                 label: "morphology+delays aarnn, homogeneous, input layer 0, drives, moving ACh",
                 morphology: true,
                 plasticity: false,
                 drives: true,
                 moving_ach: true,
-                fallbacks: &DENSE_STAGES,
+                fallbacks: all(&[&DENSE_STAGES, &["release_decisions"]]),
                 on_device: all(&[&NEURON_STAGES, &["short_term_plasticity"]]),
                 ..base
             },
-            // Growth makes the layers unequal.
+            // Growth on (the layer sizes are printed; committed growth is
+            // asserted by the full parity replay).
             BitExactCase {
                 label: "morphology+delays aarnn, Human input layer 1, growth, \
                         adaptive threshold and refractory off, moving ACh",
@@ -30028,10 +30044,8 @@ mod tests {
                 moving_ach: true,
                 branches_off: true,
                 growth: true,
-                // STP took the reference every step on hardware (cause not
-                // traced; counted, bit-exact).
-                fallbacks: all(&[&DENSE_STAGES, &["short_term_plasticity"]]),
-                on_device: &NEURON_STAGES,
+                fallbacks: all(&[&DENSE_STAGES, &["release_decisions"]]),
+                on_device: all(&[&NEURON_STAGES, &["short_term_plasticity"]]),
                 ..base
             },
         ];
@@ -30109,6 +30123,15 @@ mod tests {
                 net.neuron_types.clear();
             }
             let mut device = Runner::new(lif, stdp, net.clone(), case.model, case.learning);
+            if case.growth {
+                // An AARNN growth network starts without I/O cells (growth
+                // forms them): give it the sensory and output populations
+                // the input and output sums need.
+                device.target_num_sensory = net.num_sensory_neurons;
+                device.resize_sensory(net.num_sensory_neurons);
+                device.target_num_output = net.num_output_neurons;
+                device.resize_output(net.num_output_neurons);
+            }
             device.follow_global_cl_now();
             assert!(
                 device.cl.is_some(),
@@ -30219,7 +30242,20 @@ mod tests {
                     *count += spikes.iter().filter(|&&s| s != 0).count();
                 }
             }
-            eprintln!("bitwise case: {label}: spikes per population {fired:?}");
+            eprintln!(
+                "bitwise case: {label}: spikes per population {fired:?}, sensory {}, layer sizes {:?}, output {}",
+                device.net.num_sensory_neurons,
+                (0..device.net.num_hidden_layers)
+                    .map(|l| device.layer_size(l))
+                    .collect::<Vec<_>>(),
+                device.net.num_output_neurons
+            );
+            if case.growth || case.morphology {
+                assert_eq!(
+                    device.net.num_sensory_neurons, 128,
+                    "{label}: sensory cells for the input"
+                );
+            }
             // LIF fires everywhere; Izhikevich (weights scaled tenfold
             // above) fires in its first two layers, which runs its device
             // step through spikes and resets.
