@@ -20415,12 +20415,15 @@ impl Runner {
                                 self.mark_cl_weight_matrices_dirty();
                             }
                         }
-                        // With morphology or delays the hidden matrices
-                        // learn on the reference (counted, not silent).
+                        // With morphology or delays, or a rule other than
+                        // STDP/AARNN, the hidden matrices learn on the
+                        // reference (counted, not silent).
                         #[cfg(feature = "opencl")]
                         if !hidden_gpu_complete
                             && self.cl.is_some()
-                            && (self.net.use_morphology || self.net.use_aarnn_delays)
+                            && (self.net.use_morphology
+                                || self.net.use_aarnn_delays
+                                || !matches!(self.learning, Learning::Stdp | Learning::Aarnn))
                         {
                             self.log_gpu_cpu_fallback("hidden_weight_plasticity");
                         }
@@ -20473,7 +20476,9 @@ impl Runner {
                         #[cfg(feature = "opencl")]
                         if !gpu_success
                             && self.cl.is_some()
-                            && (self.net.use_morphology || self.net.use_aarnn_delays)
+                            && (self.net.use_morphology
+                                || self.net.use_aarnn_delays
+                                || !matches!(self.learning, Learning::Stdp | Learning::Aarnn))
                         {
                             self.log_gpu_cpu_fallback("last_recurrent_weight_plasticity");
                         }
@@ -29835,18 +29840,22 @@ mod tests {
                 on_device: all(&[&NEURON_STAGES, &DENSE_STAGES, &PLASTICITY_STAGES]),
                 ..base
             },
+            // Hebb and Oja learn on the device only in the output matrix;
+            // the others take the reference.
             BitExactCase {
                 label: "dense lif, hebb",
                 model: NeuronModel::Lif,
                 learning: Learning::Hebb,
-                on_device: all(&[&NEURON_STAGES, &DENSE_STAGES, &PLASTICITY_STAGES]),
+                fallbacks: &PLASTICITY_STAGES[..3],
+                on_device: all(&[&NEURON_STAGES, &DENSE_STAGES, &PLASTICITY_STAGES[3..]]),
                 ..base
             },
             BitExactCase {
                 label: "dense lif, oja",
                 model: NeuronModel::Lif,
                 learning: Learning::Oja,
-                on_device: all(&[&NEURON_STAGES, &DENSE_STAGES, &PLASTICITY_STAGES]),
+                fallbacks: &PLASTICITY_STAGES[..3],
+                on_device: all(&[&NEURON_STAGES, &DENSE_STAGES, &PLASTICITY_STAGES[3..]]),
                 ..base
             },
             BitExactCase {
@@ -30827,8 +30836,14 @@ mod tests {
             body_of(include_str!("sim.rs"), "pub fn run_snn(", "\n}\n"),
         ] {
             assert!(body.contains("global_cl_generation_starting_in_background"));
+            // A call of the whole name (`started_global_cl_generation()`
+            // only reads the published manager).
+            let calls = |name: &str| {
+                body.match_indices(name)
+                    .any(|(at, _)| !body[..at].ends_with(|c: char| c.is_alphanumeric() || c == '_'))
+            };
             for blocking in ["global_cl_generation()", "get_global_cl_manager()"] {
-                assert!(!body.contains(blocking), "{blocking} waits for the start");
+                assert!(!calls(blocking), "{blocking} waits for the start");
             }
         }
     }
