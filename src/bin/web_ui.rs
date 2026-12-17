@@ -13,6 +13,8 @@ use mirror_peers::MirrorPeers;
 #[path = "web_ui/single_flight.rs"]
 mod single_flight;
 use single_flight::SingleFlightCache;
+#[path = "web_ui/neuro_explorer.rs"]
+mod neuro_explorer;
 
 use aarnn_rust::auth_store::{
     FileOidcPendingStore, FileSessionStore, OidcPendingRecord, SessionIdentityRecord, SessionRecord,
@@ -914,6 +916,20 @@ fn api_access_requirement(method: &Method, path: &str) -> Option<AccessRequireme
         ("POST", ["api", "fpv", "jobs"])
         | ("POST", ["api", "fpv", "jobs", _, "cancel"])
         | ("POST", ["api", "fpv", "jobs", _, "retry"]) => Some(AccessRequirement::aarnn_use()),
+        // Neuro Explorer: reading is observe, analysing and simulating are
+        // use, adding files to the shared model library is control.
+        ("GET", ["api", "neuro", "library"])
+        | ("GET", ["api", "neuro", "forms", "single-neuron"])
+        | ("GET", ["api", "neuro", "embodiments"]) => Some(AccessRequirement::aarnn_observe()),
+        ("POST", ["api", "neuro", "library", "scan"])
+        | ("POST", ["api", "neuro", "forms", "single-neuron", "diff"])
+        | ("POST", ["api", "neuro", "analytics"])
+        | ("POST", ["api", "neuro", "analytics", "drill"])
+        | ("POST", ["api", "neuro", "morphology"])
+        | ("POST", ["api", "neuro", "morphology", "compare"])
+        | ("POST", ["api", "neuro", "simulate"])
+        | ("POST", ["api", "neuro", "embody", "check"]) => Some(AccessRequirement::aarnn_use()),
+        ("POST", ["api", "neuro", "library", "upload"]) => Some(AccessRequirement::aarnn_control()),
         ("POST", ["api", "aer", "inject"]) => Some(AccessRequirement::aarnn_use()),
         ("POST", ["api", "simulation", "aer", "inject"]) => Some(AccessRequirement::aarnn_use()),
         ("POST", ["api", "aer", "infer"]) => Some(AccessRequirement::aarnn_use()),
@@ -2835,6 +2851,7 @@ fn build_app(state: Arc<AppState>) -> Router {
         .route("/llm/mirror", post(llm_mirror))
         .route("/update_network", post(update_network))
         .route("/control_network", post(control_network))
+        .merge(neuro_explorer::routes())
         .layer(DefaultBodyLimit::max(grpc_max_message_bytes()))
         .layer(middleware::from_fn_with_state(
             state.clone(),
@@ -2853,6 +2870,7 @@ fn build_app(state: Arc<AppState>) -> Router {
         .route("/webgl-world.js", get(webgl_world_js))
         .route("/sim-content.generated.js", get(sim_content_js))
         .route("/shell.js", get(shell_js))
+        .route("/neuro-explorer.js", get(neuro_explorer_js))
         .route("/style.css", get(style_css))
         .route("/docs", get(docs_page))
         .route("/docs/", get(docs_page))
@@ -3101,6 +3119,19 @@ async fn shell_js() -> impl IntoResponse {
         HeaderValue::from_static("no-store, max-age=0"),
     );
     (headers, include_str!("../../web_ui/shell.js"))
+}
+
+async fn neuro_explorer_js() -> impl IntoResponse {
+    let mut headers = axum::http::HeaderMap::new();
+    headers.insert(
+        axum::http::header::CONTENT_TYPE,
+        HeaderValue::from_static("application/javascript; charset=utf-8"),
+    );
+    headers.insert(
+        axum::http::header::CACHE_CONTROL,
+        HeaderValue::from_static("no-store, max-age=0"),
+    );
+    (headers, include_str!("../../web_ui/neuro-explorer.js"))
 }
 
 async fn style_css() -> impl IntoResponse {
@@ -12056,6 +12087,18 @@ mod tests {
 
     #[test]
     fn api_access_requirement_maps_runtime_routes() {
+        assert_eq!(
+            api_access_requirement(&Method::GET, "/api/neuro/library"),
+            Some(AccessRequirement::aarnn_observe())
+        );
+        assert_eq!(
+            api_access_requirement(&Method::POST, "/api/neuro/simulate"),
+            Some(AccessRequirement::aarnn_use())
+        );
+        assert_eq!(
+            api_access_requirement(&Method::POST, "/api/neuro/library/upload"),
+            Some(AccessRequirement::aarnn_control())
+        );
         assert_eq!(
             api_access_requirement(&Method::GET, "/api/tokens"),
             Some(AccessRequirement::aarnn_request())
