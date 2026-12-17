@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 
 use aarnn_connectome_import::config::{ExtractConfig, SignRule};
 use aarnn_connectome_import::{
-    bio, body, closed_loop, dataset, extract, feather, inspect, photoreceptors, suite,
+    bio, body, closed_loop, dataset, extract, feather, inspect, photoreceptors, sonata_fly, suite,
 };
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
@@ -160,6 +160,36 @@ enum Cmd {
         /// Count the columns jointly (one key per row) instead of one by one.
         #[arg(long)]
         joint: bool,
+    },
+    /// The male CNS SONATA circuit bound to the MuJoCo fly body
+    /// (`drosophila_banc`): body binding (leg MNs by joint, afferents by
+    /// sense, virtual eye and range populations), the node subset that fits
+    /// the dense runner and a coverage report. Then:
+    /// `sonata import --config OUT/circuit_config.json --node-set
+    /// fly_binding_subset --body OUT/binding.json`.
+    SonataFlyBinding {
+        /// The circuit's circuit_config.json.
+        #[arg(long)]
+        circuit: PathBuf,
+        /// Embodiment graph (sim/content/embodiments/graphs/drosophila_banc.json).
+        #[arg(long)]
+        graph: PathBuf,
+        /// joint (outputs = leg MN pools of each actuator direction) or
+        /// identity (outputs = the male CNS counterparts of the labels).
+        #[arg(long, default_value = "joint")]
+        outputs: sonata_fly::OutputMode,
+        /// outputs_48.csv (identity mode).
+        #[arg(long)]
+        outputs_table: Option<PathBuf>,
+        #[arg(long, default_value_t = 12_000)]
+        max_hidden: usize,
+        /// Edge rows per streamed chunk (0: no edge pass, bound cells only).
+        #[arg(long, default_value_t = 1 << 22)]
+        chunk_rows: u64,
+        #[arg(long)]
+        out: PathBuf,
+        #[arg(long)]
+        progress: bool,
     },
     /// Score closed-loop traces (*.trace.json in a directory) against the intact network.
     Score {
@@ -428,6 +458,36 @@ fn main() -> Result<()> {
                 .as_deref()
                 .map(|f| f.split_once('=').unwrap_or((f, "")));
             print!("{}", inspect::inspect(&file, &columns, f, top, joint)?);
+        }
+        Cmd::SonataFlyBinding {
+            circuit,
+            graph,
+            outputs,
+            outputs_table,
+            max_hidden,
+            chunk_rows,
+            out,
+            progress,
+        } => {
+            let summary = sonata_fly::run(&sonata_fly::Options {
+                circuit,
+                graph,
+                outputs_table,
+                mode: outputs,
+                max_hidden,
+                out,
+                chunk_rows,
+                progress,
+            })?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "output_mode": summary["output_mode"],
+                    "leg_mns_assigned": summary["leg_mns_assigned"],
+                    "subset": summary["subset"],
+                    "files": summary["files"],
+                }))?
+            );
         }
         Cmd::Score {
             profile,
