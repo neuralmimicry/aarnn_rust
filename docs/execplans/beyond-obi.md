@@ -525,7 +525,7 @@ Parity rows #8–#13, #16, #17, #26, #28, #29.
 - E-model held-out fidelity passes against AMES `AcceptanceThresholds`.
 
 **Owner decisions**
-- **D1**: execute NMODL/HH kinetics inside AARNN, a new deepest tier. This is recommended under "biomimicry, not simplification". The alternative is to keep channels as stored-only data.
+- **D1 (decided 17 Dec)**: run NMODL/HH kinetics inside AARNN as a new deepest tier. Stored-only channel data is not enough.
 
 ### Phase D: Embodiment first-class (differentiator core)
 
@@ -547,12 +547,9 @@ Programmes E1–E4, H1–H3, S3, S5, I1.
 - **Sim-to-real:** a 10-cycle walking trial reports real and twin metrics side by side, recorded to the Runs log.
 
 **Owner decisions**
-- **D2**: the hardware safety envelope and who may arm.
-- **D3**: the Freenove proprioception gap. Options:
-  - (a) add sensors: servo feedback or foot switches;
-  - (b) efference-copy estimates, clearly labelled;
-  - (c) a reduced-I/O controller variant.
-- **D9**: switch the Webots hexapod to Freenove geometry, which changes the pins in the contract test.
+- **D2 (decided 17 Dec)**: arming happens only on the robot itself (local CLI), with a watchdog of about 200 ms. Stand mode comes before floor mode. A physical e-stop button will be added later as hardware.
+- **D3 (decided 17 Dec)**: (b) now. Channels with no real source are efference-copy estimates, labelled as estimates. (a) follows as a hardware upgrade: foot switches and servo current sensing. The I/O contract stays identical to the twin's.
+- **D9 (decided 17 Dec)**: move the Webots hexapod (and every engine's twin) to Freenove geometry, and update the contract-test pins.
 - **D10**: where pinned controllers live (repo LFS, or the qc01 archive).
 
 ### Phase E: Immersion and closed-loop science
@@ -619,8 +616,8 @@ Programmes C1–C3, H4, H5.
 - No regression on Gail's priority on the shared brain.
 
 **Owner decisions**
-- **D6**: real NAO.
-- Production flag `NM_NETWORK_THREAD_POOLS` (already pending from the non-blocking audit).
+- **D6 (decided 17 Dec)**: no physical NAO is available, so NAO stays simulation-only and there is no NAOqi bridge.
+- Production flag `NM_NETWORK_THREAD_POOLS`: approved 17 Dec, to be turned on after the #432 rollout settles, one worker first (swarmhpc #439).
 
 ## 9. Progress
 
@@ -680,19 +677,24 @@ Programmes C1–C3, H4, H5.
 - Scope: product structure only. No semantics change.
 - Evidence: the OBI journey map, and the owner's 17 Dec goal.
 
+**Owner decisions taken (17 Dec)**
+
+| ID | Decision |
+|---|---|
+| D1 | Run NMODL/HH channel kinetics as a new deepest tier. |
+| D2 | Arm only on the robot (local CLI); watchdog about 200 ms; stand mode before floor; a physical e-stop button later. |
+| D3 | Efference-copy estimates now, labelled as such; foot switches and servo current sensing later as hardware; the I/O contract is unchanged. |
+| D6 | No physical NAO: NAO stays simulation-only, with no NAOqi bridge. |
+| D9 | Move every engine's hexapod twin to Freenove geometry and update the contract-test pins. |
+
 **Pending owner decisions**
 
 | ID | Question |
 |---|---|
-| D1 | Execute NMODL/HH channel kinetics as a new deepest tier (recommended), or keep channels as stored data only? |
-| D2 | Real-hardware safety envelope: who may arm, supported-stand first, watchdog timeout, the e-stop device. |
-| D3 | Freenove proprioception: (a) add sensors, (b) efference-copy estimates, or (c) a reduced-I/O controller. |
 | D4 | Fold the Connectome Explorer into the main desktop/web shell, or keep it a separate loopback app? |
 | D5 | Which atlases (fly, mouse, others) and licences to ship as local files. |
-| D6 | Build a real NAO bridge (NAOqi)? Is a physical NAO available? |
 | D7 | VR target and Unreal viewer scope; Unity/Unreal stay viewers (owner, 15 Dec). |
 | D8 | When to expose chat and MCP to customers (after the AE P4 security review). |
-| D9 | Move the Webots hexapod to Freenove geometry, updating the contract test pins? |
 | D10 | Where pinned trained controllers are stored. |
 | D11 | Preregistration standard for embodied benchmarks. |
 | D12 | Show estimates as compute time/memory or as estate tokens? No payments without review. |
