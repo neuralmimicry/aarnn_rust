@@ -289,10 +289,16 @@ whose launch fails falls back to that same reference. The device input stages
 (dense and morphology accumulation into the first hidden layer, learning of
 `w_in`) feed layer 0: a network whose sensory input targets another layer (the
 Human profile with two or more hidden layers feeds layer 1) gets its input and
-its `w_in` learning on the CPU, as the reference does; with morphology its
-other hidden layers still take the device, and so does the input layer when no
-sensory synapse reaches it. AARNN hidden-layer accumulation without morphology
-always runs on the CPU: the dense device route has no term for the recurrent
+its `w_in` learning on the CPU, as the reference does. Accumulation over
+morphology synapses (the sparse routes into every hidden layer and the output)
+always runs on the CPU: those device routes scale each synapse by the current
+short-term-plasticity release instead of the release of the frame its delay
+reads, filter layer 0's synaptic current without its drives, give layer-0 cells
+without a sensory route no input and sum in another order, so they stay off
+until a bitwise test over real delayed synapses certifies them. The slow
+maintenance pass (synaptic scaling, Dale) marks the device weight copies stale,
+so device learning continues from the maintained matrices. AARNN hidden-layer
+accumulation without morphology always runs on the CPU: the dense device route has no term for the recurrent
 currents or layer 0's theta, perceptual-error and random-energy drives. So
 does its output accumulation without morphology, which reads the last hidden
 layer's spikes of this step through the delay history. The dense device sums

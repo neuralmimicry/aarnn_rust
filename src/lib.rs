@@ -399,33 +399,96 @@ mod libm_model_path_tests {
     /// feeds a value back into a network.
     const RENDERING_ONLY: [&str; 2] = ["ui.rs", "ui"];
 
-    /// Every crate source file except [`RENDERING_ONLY`], relative to
-    /// `src/`, read at test time so a new model file cannot be missed.
-    fn model_sources() -> Vec<(String, String)> {
-        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-        let mut pending = vec![root.clone()];
+    /// Path crates linked into the library, scanned like `src/` (their
+    /// files named `crates/<crate>/<file>`). Every `path = "crates/..."`
+    /// dependency in Cargo.toml is here or in [`EXEMPT_CRATES`].
+    const SCANNED_CRATES: [&str; 2] = ["aarnn-aer-legacy", "nm-gpu"];
+
+    /// Linked path crates outside the scan, with the reason.
+    const EXEMPT_CRATES: [(&str, &str); 1] = [(
+        "aarnn-fpaa-orchestrator",
+        "runs on its own thread against analogue hardware (or a model of \
+         its measured error); its commands reach a network only as \
+         layer-rhythm field events applied at a tick boundary and appended \
+         to the replay log with the tick they were applied at, and a replay \
+         admits that log without the orchestrator (src/fpaa_link.rs): a \
+         run's reproducibility rests on the log, not on the orchestrator's \
+         maths or thread timing",
+    )];
+
+    /// Every `.rs` file under `root` except [`RENDERING_ONLY`] (relative to
+    /// `src/`), named `prefix` + its path relative to `root`.
+    fn rust_sources_under(root: &std::path::Path, prefix: &str) -> Vec<(String, String)> {
+        let mut pending = vec![root.to_path_buf()];
         let mut sources = Vec::new();
         while let Some(dir) = pending.pop() {
             for entry in std::fs::read_dir(&dir).expect("read a source directory") {
                 let path = entry.expect("source directory entry").path();
                 let relative = path
-                    .strip_prefix(&root)
-                    .expect("under src")
+                    .strip_prefix(root)
+                    .expect("under the root")
                     .to_string_lossy()
                     .replace('\\', "/");
-                if RENDERING_ONLY.contains(&relative.as_str()) {
+                if prefix.is_empty() && RENDERING_ONLY.contains(&relative.as_str()) {
                     continue;
                 }
                 if path.is_dir() {
                     pending.push(path);
                 } else if relative.ends_with(".rs") {
                     let source = std::fs::read_to_string(&path).expect("read a source file");
-                    sources.push((relative, source));
+                    sources.push((format!("{prefix}{relative}"), source));
                 }
             }
         }
+        sources
+    }
+
+    /// Every crate source file except [`RENDERING_ONLY`], relative to
+    /// `src/`, and every file of the [`SCANNED_CRATES`], read at test time
+    /// so a new model file cannot be missed.
+    fn model_sources() -> Vec<(String, String)> {
+        let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let mut sources = rust_sources_under(&manifest.join("src"), "");
+        for name in SCANNED_CRATES {
+            sources.extend(rust_sources_under(
+                &manifest.join("crates").join(name).join("src"),
+                &format!("crates/{name}/"),
+            ));
+        }
         sources.sort();
         sources
+    }
+
+    /// Round-5 review item 9: a path crate linked into the library is
+    /// either scanned for std transcendentals or exempt with a reason.
+    #[test]
+    fn every_linked_path_crate_is_scanned_or_exempt() {
+        let manifest = std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml"),
+        )
+        .expect("read Cargo.toml");
+        let linked: Vec<&str> = manifest
+            .split("path = \"crates/")
+            .skip(1)
+            .filter_map(|rest| rest.split('"').next())
+            .collect();
+        assert!(linked.contains(&"aarnn-fpaa-orchestrator"), "{linked:?}");
+        for name in &linked {
+            assert!(
+                SCANNED_CRATES.contains(name) || EXEMPT_CRATES.iter().any(|(n, _)| n == name),
+                "{name} is linked but neither scanned nor exempt"
+            );
+        }
+        let names: Vec<String> = model_sources().into_iter().map(|(name, _)| name).collect();
+        for name in SCANNED_CRATES {
+            assert!(linked.contains(&name), "{name} is no longer linked");
+            assert!(
+                names
+                    .iter()
+                    .any(|file| file.starts_with(&format!("crates/{name}/"))),
+                "{name} not scanned"
+            );
+        }
     }
 
     #[test]

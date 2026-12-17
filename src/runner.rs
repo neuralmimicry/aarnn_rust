@@ -4342,12 +4342,27 @@ impl Runner {
         !matches!(self.neuron_model, NeuronModel::Aarnn) && in_l == 0
     }
 
+    /// The sparse (morphology) device accumulation routes are not certified
+    /// bit-exact, so every one of them takes the reference (counted as a
+    /// fallback of its accumulation stage). Against the CPU they:
+    /// - scale every synapse by the presynaptic cell's current STP release,
+    ///   where the CPU takes the release of the frame the synapse's delay
+    ///   reads (`stp_release_s_at` / `stp_release_h_at`);
+    /// - filter only layer 0's synaptic current and add the theta,
+    ///   perceptual-error and random-energy drives after the filter (the CPU
+    ///   filters them together);
+    /// - give layer-0 cells without a sensory route no input (the CPU gives
+    ///   them the dense `w_in` input) and include weights of 1e-12 or less
+    ///   (the CPU skips them);
+    /// - sum layer 0's sensory and recurrent currents in another order.
+    ///
+    /// Re-enable a route only with a bitwise test over real delayed
+    /// synapses with STP, drives and the filter on.
+    const SPARSE_DEVICE_ACCUMULATION_CERTIFIED: bool = false;
+
     /// Whether the sparse (morphology) device accumulation serves hidden
-    /// layer `layer` of this AARNN network (one biology profile). The device
-    /// routes carry no sensory term except layer 0's, which feeds the
-    /// `recv_in` rows into layer 0: so layer 0 only when the input layer is
-    /// layer 0, and another layer only when it is not the input layer or no
-    /// sensory synapse reaches it (the CPU then adds nothing either).
+    /// layer `layer` of this AARNN network (one biology profile): never
+    /// while [`Self::SPARSE_DEVICE_ACCUMULATION_CERTIFIED`] is off.
     #[cfg_attr(not(feature = "opencl"), allow(dead_code))]
     fn device_sparse_accumulation(
         &self,
@@ -4355,19 +4370,39 @@ impl Runner {
         in_l: usize,
         layer: usize,
     ) -> bool {
+        Self::SPARSE_DEVICE_ACCUMULATION_CERTIFIED
+            && matches!(self.neuron_model, NeuronModel::Aarnn)
+            && transition_supported
+            && self.net.use_morphology
+            && self.sparse_sensory_term_matches(in_l, layer)
+    }
+
+    /// Whether a sparse device route would add the sensory term the CPU
+    /// adds to `layer`. The routes carry no sensory term except layer 0's,
+    /// which feeds the `recv_in` rows into layer 0: so layer 0 only when
+    /// the input layer is layer 0, and another layer only when it is not
+    /// the input layer or no sensory synapse reaches it (the CPU then adds
+    /// nothing either).
+    #[cfg_attr(not(feature = "opencl"), allow(dead_code))]
+    fn sparse_sensory_term_matches(&self, in_l: usize, layer: usize) -> bool {
         #[cfg(all(feature = "morpho", feature = "growth3d"))]
         let no_sensory_synapse = self.recv_in.iter().all(Vec::is_empty);
         #[cfg(not(all(feature = "morpho", feature = "growth3d")))]
         let no_sensory_synapse = true;
-        let sensory_term_matches = if layer == 0 {
+        if layer == 0 {
             in_l == 0
         } else {
             layer != in_l || no_sensory_synapse
-        };
-        matches!(self.neuron_model, NeuronModel::Aarnn)
+        }
+    }
+
+    /// Whether the sparse device accumulation serves the output layer
+    /// (see [`Self::SPARSE_DEVICE_ACCUMULATION_CERTIFIED`]).
+    #[cfg_attr(not(feature = "opencl"), allow(dead_code))]
+    fn device_sparse_output_accumulation(&self, transition_supported: bool) -> bool {
+        Self::SPARSE_DEVICE_ACCUMULATION_CERTIFIED
             && transition_supported
             && self.net.use_morphology
-            && sensory_term_matches
     }
 
     /// The certified AARNN device transition currently accepts one biology
@@ -5996,6 +6031,10 @@ impl Runner {
             }
         }
         self.slow_maintenance.written_rows.extend(written);
+        // The pass rescaled the host matrices: the device copies (device
+        // plasticity learns on them and writes them back) are stale.
+        #[cfg(feature = "opencl")]
+        self.mark_cl_weight_matrices_dirty();
     }
 
     #[cfg(feature = "growth3d")]
@@ -14617,6 +14656,13 @@ impl Runner {
                     release.copy_from_slice(gpu_release);
                 }
             }
+            // Device STP off while a device serves the pipeline (not
+            // allowed, or latched off by an earlier failure until the next
+            // device or import): the reference runs it, counted every step.
+            #[cfg(feature = "opencl")]
+            if !stp_device_wanted && self.cl.is_some() {
+                self.log_gpu_cpu_fallback("short_term_plasticity");
+            }
             // Device STP wanted: every population this runner steps either
             // ran on the device or is counted as a fallback (a failure was
             // counted above).
@@ -14632,6 +14678,30 @@ impl Runner {
                     self.note_device_stage("short_term_plasticity");
                 } else {
                     self.log_gpu_cpu_fallback("short_term_plasticity");
+                    // Why a population took the reference
+                    // (`NM_GPU_TRACE_STP=1`).
+                    if std::env::var_os("NM_GPU_TRACE_STP").is_some() {
+                        let layers: Vec<(usize, bool, usize, bool)> = (0..num_hidden_layers)
+                            .map(|l| {
+                                (
+                                    l,
+                                    stp_gpu_updated_h[l],
+                                    self.layer_size(l),
+                                    self.is_layer_assigned(l),
+                                )
+                            })
+                            .collect();
+                        nm_log!(
+                            "[gpu.trace] stp partial t={} transition={} sensory_updated={} sensory={} layers(l,updated,size,assigned)={:?} stp_s_size={} stp_h_sizes={:?}",
+                            self.t,
+                            aarnn_gpu_transition_supported,
+                            stp_gpu_updated_s,
+                            num_sensory_neurons,
+                            layers,
+                            self.cl_stp_s_size,
+                            self.cl_stp_h_sizes
+                        );
+                    }
                 }
             }
             self.apply_cpu_stp_release_phase(
@@ -19199,8 +19269,7 @@ impl Runner {
                             }
                         }
                     }
-                } else if aarnn_gpu_transition_supported
-                    && self.net.use_morphology
+                } else if self.device_sparse_output_accumulation(aarnn_gpu_transition_supported)
                     && has_sparse_recv_out
                 {
                     // Sparse path acceleration
@@ -20371,13 +20440,15 @@ impl Runner {
                         #[cfg_attr(not(feature = "opencl"), allow(unused_mut))]
                         let mut hidden_gpu_complete = false;
                         #[cfg(feature = "opencl")]
-                        if matches!(self.learning, Learning::Stdp | Learning::Aarnn)
-                            && self.cl.is_some()
-                            && !self.net.use_morphology
-                            && !self.net.use_aarnn_delays
-                            && self.layer_size(l) > 0
-                            && self.layer_size(l + 1) > 0
-                        {
+                        let hidden_device_route =
+                            matches!(self.learning, Learning::Stdp | Learning::Aarnn)
+                                && self.cl.is_some()
+                                && !self.net.use_morphology
+                                && !self.net.use_aarnn_delays
+                                && self.layer_size(l) > 0
+                                && self.layer_size(l + 1) > 0;
+                        #[cfg(feature = "opencl")]
+                        if hidden_device_route {
                             let fwd_before = self.w_hh_fwd[l].clone();
                             let bwd_before = self.w_hh_bwd[l].clone();
                             let rec_before = self.w_hh_rec.get(l).cloned();
@@ -20415,16 +20486,12 @@ impl Runner {
                                 self.mark_cl_weight_matrices_dirty();
                             }
                         }
-                        // With morphology or delays, or a rule other than
-                        // STDP/AARNN, the hidden matrices learn on the
-                        // reference (counted, not silent).
+                        // Without the device route (morphology or delays, a
+                        // rule other than STDP/AARNN, or a layer pair with an
+                        // empty side) the hidden matrices learn on the
+                        // reference: counted, not silent.
                         #[cfg(feature = "opencl")]
-                        if !hidden_gpu_complete
-                            && self.cl.is_some()
-                            && (self.net.use_morphology
-                                || self.net.use_aarnn_delays
-                                || !matches!(self.learning, Learning::Stdp | Learning::Aarnn))
-                        {
+                        if !hidden_device_route && self.cl.is_some() {
                             self.log_gpu_cpu_fallback("hidden_weight_plasticity");
                         }
                         if !hidden_gpu_complete {
@@ -20452,12 +20519,14 @@ impl Runner {
                         #[cfg_attr(not(feature = "opencl"), allow(unused_mut))]
                         let mut gpu_success = false;
                         #[cfg(feature = "opencl")]
-                        if matches!(self.learning, Learning::Stdp | Learning::Aarnn)
-                            && self.cl.is_some()
-                            && !self.net.use_morphology
-                            && !self.net.use_aarnn_delays
-                            && self.layer_size(last) > 0
-                        {
+                        let last_device_route =
+                            matches!(self.learning, Learning::Stdp | Learning::Aarnn)
+                                && self.cl.is_some()
+                                && !self.net.use_morphology
+                                && !self.net.use_aarnn_delays
+                                && self.layer_size(last) > 0;
+                        #[cfg(feature = "opencl")]
+                        if last_device_route {
                             let rec_before = self.w_hh_rec[last].clone();
                             gpu_success = self.run_device_plasticity(
                                 &plasticity_step,
@@ -20473,13 +20542,10 @@ impl Runner {
                                 self.mark_cl_weight_matrices_dirty();
                             }
                         }
+                        // Without the device route (as above, or an empty last
+                        // layer): counted, not silent.
                         #[cfg(feature = "opencl")]
-                        if !gpu_success
-                            && self.cl.is_some()
-                            && (self.net.use_morphology
-                                || self.net.use_aarnn_delays
-                                || !matches!(self.learning, Learning::Stdp | Learning::Aarnn))
-                        {
+                        if !last_device_route && self.cl.is_some() {
                             self.log_gpu_cpu_fallback("last_recurrent_weight_plasticity");
                         }
                         if !gpu_success {
@@ -29675,6 +29741,10 @@ mod tests {
         /// here and takes seconds, so one case keeps it (one pass, about
         /// step 200) and the others keep their structure.
         morpho_development: bool,
+        /// Row-sum synaptic scaling and Dale maintenance on (a slow pass
+        /// every 5 ms rewrites the host matrices between device learning
+        /// steps).
+        maintenance: bool,
         /// Exactly the stages that must fall back to the CPU reference.
         fallbacks: &'static [&'static str],
         /// Stages that must have run on the device.
@@ -29733,6 +29803,59 @@ mod tests {
         }
     }
 
+    /// Round-5 review item 2: the slow maintenance pass (row-sum scaling
+    /// and Dale) rewrites the host matrices, so every device copy must be
+    /// re-uploaded before device plasticity learns on it again (it wrote
+    /// the stale device matrix back over the host, erasing the pass).
+    #[test]
+    #[cfg(feature = "opencl")]
+    fn a_slow_maintenance_pass_marks_every_device_weight_matrix_dirty() {
+        let mut net = NetworkConfig::default();
+        net.num_sensory_neurons = 3;
+        net.num_hidden_layers = 3;
+        net.num_hidden_per_layer_initial = 4;
+        net.num_output_neurons = 2;
+        net.growth_enabled = false;
+        net.aarnn_synaptic_scaling_strength = 0.05;
+        net.aarnn_synaptic_scaling_target = 1.0;
+        let mut r = Runner::new(
+            LIFParams::default(),
+            STDPParams::default(),
+            net,
+            NeuronModel::Aarnn,
+            Learning::Aarnn,
+        );
+        let weights = |r: &Runner| -> Vec<Array2<f64>> {
+            [r.w_in.clone(), r.w_out.clone()]
+                .into_iter()
+                .chain(r.w_hh_fwd.iter().cloned())
+                .chain(r.w_hh_bwd.iter().cloned())
+                .chain(r.w_hh_rec.iter().cloned())
+                .collect()
+        };
+        let before = weights(&r);
+        r.cl_w_in_dirty = false;
+        r.cl_w_out_dirty = false;
+        for dirty in r
+            .cl_w_hh_fwd_dirty
+            .iter_mut()
+            .chain(r.cl_w_hh_bwd_dirty.iter_mut())
+            .chain(r.cl_w_hh_rec_dirty.iter_mut())
+        {
+            *dirty = false;
+        }
+        r.run_slow_maintenance_pass(5);
+        assert_ne!(weights(&r), before, "the pass should rescale some rows");
+        let flags: Vec<bool> = [r.cl_w_in_dirty, r.cl_w_out_dirty]
+            .into_iter()
+            .chain(r.cl_w_hh_fwd_dirty.iter().copied())
+            .chain(r.cl_w_hh_bwd_dirty.iter().copied())
+            .chain(r.cl_w_hh_rec_dirty.iter().copied())
+            .collect();
+        assert_eq!(flags.len(), 2 + 2 + 2 + 3);
+        assert!(flags.iter().all(|dirty| *dirty), "{flags:?}");
+    }
+
     /// Networks large enough to take the parallel CPU branches, run on the
     /// accelerator and on the CPU from one imported snapshot, end in the
     /// same raw state, bit for bit (every state array by raw bits, the whole
@@ -29783,6 +29906,7 @@ mod tests {
             branches_off: false,
             growth: false,
             morpho_development: false,
+            maintenance: false,
             fallbacks: &[],
             on_device: &[],
         };
@@ -29801,6 +29925,19 @@ mod tests {
                 label: "dense aarnn, homogeneous, input layer 0, drives, moving ACh",
                 drives: true,
                 moving_ach: true,
+                fallbacks: &DENSE_STAGES,
+                on_device: all(&[
+                    &NEURON_STAGES,
+                    &["short_term_plasticity"],
+                    &PLASTICITY_STAGES,
+                ]),
+                ..base
+            },
+            // Round-5 review item 2: the maintenance pass rescales the host
+            // matrices; device learning must continue from them.
+            BitExactCase {
+                label: "dense aarnn, homogeneous, input layer 0, scaling and Dale maintenance",
+                maintenance: true,
                 fallbacks: &DENSE_STAGES,
                 on_device: all(&[
                     &NEURON_STAGES,
@@ -29947,6 +30084,12 @@ mod tests {
             } else {
                 net.morpho_growth_enabled = false;
             }
+            if case.maintenance {
+                net.aarnn_synaptic_scaling_strength = 0.05;
+                net.aarnn_synaptic_scaling_target = 1.0;
+                net.aarnn_dale_strictness = 0.75;
+                net.aarnn_inhibitory_fraction = 0.2;
+            }
             if case.branches_off {
                 net.aarnn_bio.adaptive_threshold_enabled = false;
                 net.aarnn_bio.izh_refractory_ms = 0.0;
@@ -30031,6 +30174,15 @@ mod tests {
                 );
                 let (in_l, _) = device.get_io_layers();
                 assert_eq!(in_l == 0, case.input_layer_0, "{label}: input layer");
+            }
+            if case.maintenance {
+                let interval = device.slow_maintenance_interval_steps() as usize;
+                assert!(
+                    STEPS / interval >= 3,
+                    "{label}: only {} maintenance passes",
+                    STEPS / interval
+                );
+                assert!(device.dale_column_masks().is_some(), "{label}: Dale on");
             }
             let sensory = device.net.num_sensory_neurons;
             // Spikes per hidden layer and output over the run: a silent
@@ -30605,21 +30757,28 @@ mod tests {
         assert!(!lif.input_weights_learn(1));
         let mut morph = human_profile_runner(3);
         morph.net.use_morphology = true;
-        assert!(!morph.device_sparse_accumulation(false, 0, 1));
+        // No sparse route is certified: every layer and the output take
+        // the reference, whatever the sensory term.
+        for in_l in [0, in_l] {
+            for layer in 0..3 {
+                assert!(!morph.device_sparse_accumulation(true, in_l, layer));
+            }
+        }
+        assert!(!morph.device_sparse_output_accumulation(true));
         // Layer 0's route adds the `recv_in` rows: only for input into 0.
-        assert!(!morph.device_sparse_accumulation(true, in_l, 0));
-        assert!(morph.device_sparse_accumulation(true, 0, 0));
-        assert!(morph.device_sparse_accumulation(true, in_l, 2));
+        assert!(!morph.sparse_sensory_term_matches(in_l, 0));
+        assert!(morph.sparse_sensory_term_matches(0, 0));
+        assert!(morph.sparse_sensory_term_matches(in_l, 2));
         #[cfg(all(feature = "morpho", feature = "growth3d"))]
         {
             // No sensory synapse reaches the input layer: nothing to add.
             morph.recv_in = vec![Vec::new(); morph.layer_size(in_l)];
-            assert!(morph.device_sparse_accumulation(true, in_l, in_l));
+            assert!(morph.sparse_sensory_term_matches(in_l, in_l));
             // One does: the hidden routes have no sensory term.
             morph.recv_in[0].push((0, 0));
-            assert!(!morph.device_sparse_accumulation(true, in_l, in_l));
-            assert!(morph.device_sparse_accumulation(true, in_l, 2));
-            assert!(morph.device_sparse_accumulation(true, 0, 1));
+            assert!(!morph.sparse_sensory_term_matches(in_l, in_l));
+            assert!(morph.sparse_sensory_term_matches(in_l, 2));
+            assert!(morph.sparse_sensory_term_matches(0, 1));
         }
     }
 
@@ -31354,8 +31513,13 @@ mod tests {
         net.dend_velocity = 0.25;
         net.p_release_default = 0.61;
         net.aarnn_release_prob_heterogeneity = 0.17;
+        // Depth 2: the synaptic filter on. The default random-energy drive
+        // stays on, and so do the theta and perceptual-error drives: the
+        // CPU filters them together with layer 0's synaptic current.
         net.aarnn_layer_depth = 2;
-        net.aarnn_synaptic_energy_randomness = 0.0;
+        net.aarnn_bio.stp_enabled = true;
+        net.theta_rhythm_enabled = true;
+        net.perceptual_loop_enabled = true;
         net.aarnn_ambient_energy_level = 0.0;
         net.aarnn_resonance_gain = 0.0;
         net.aarnn_triplet_ltp_gain = 0.2;
@@ -31426,6 +31590,8 @@ mod tests {
         cpu.import_network_json(&snapshot)
             .expect("reference runner should import the GPU snapshot");
         cpu.set_cl(None);
+        // Device STP, as `NM_OPENCL_STP=1` allows it.
+        gpu.cl_stp_ok = true;
         // Morphology evolves on the stepping thread in both (see the
         // bitwise test).
         gpu.set_morpho_async(false);
@@ -31447,7 +31613,9 @@ mod tests {
             assert_eq!(left.len(), right.len(), "{label} length diverged");
             for (index, (&a, &b)) in left.iter().zip(right).enumerate() {
                 assert!(
-                    (a - b).abs() <= 1.0e-9,
+                    a.to_bits() == b.to_bits()
+                        || (a == 0.0 && b == 0.0)
+                        || (a.is_nan() && b.is_nan()),
                     "{label}[{index}] diverged: GPU={a:.17e}, CPU={b:.17e}"
                 );
             }
@@ -31662,38 +31830,70 @@ mod tests {
             );
             observed_growth |= gpu.total_neurons() > 6;
 
-            assert!((gpu.neuromod_dopamine - cpu.neuromod_dopamine).abs() <= 1.0e-6);
-            assert!((gpu.neuromod_ach - cpu.neuromod_ach).abs() <= 1.0e-6);
-            assert!((gpu.neuromod_serotonin - cpu.neuromod_serotonin).abs() <= 1.0e-6);
-            assert!((gpu.resonance_level - cpu.resonance_level).abs() <= 1.0e-6);
+            assert_close(
+                &format!("neuromodulators and resonance at step {step}"),
+                &[
+                    gpu.neuromod_dopamine,
+                    gpu.neuromod_ach,
+                    gpu.neuromod_serotonin,
+                    gpu.resonance_level,
+                ],
+                &[
+                    cpu.neuromod_dopamine,
+                    cpu.neuromod_ach,
+                    cpu.neuromod_serotonin,
+                    cpu.resonance_level,
+                ],
+            );
+            // Every state array by raw bits.
+            assert_runner_state_bit_exact(&format!("full parity step {step}"), &gpu, &cpu);
         }
 
         assert!(
             observed_growth,
             "replay did not exercise a committed growth event"
         );
-        assert!(
-            gpu.gpu_sparse_accumulation_count > 0,
-            "morphology/delay replay never executed a GPU sparse accumulation (in={}, fwd={}, bwd={}, rec={}, out={})",
+        // The replay has real delayed synapses on every route.
+        let routes = [
             gpu.recv_in.iter().map(Vec::len).sum::<usize>(),
             gpu.recv_fwd.iter().flatten().map(Vec::len).sum::<usize>(),
             gpu.recv_bwd.iter().flatten().map(Vec::len).sum::<usize>(),
             gpu.recv_rec.iter().flatten().map(Vec::len).sum::<usize>(),
-            gpu.recv_out.iter().map(Vec::len).sum::<usize>()
-        );
+            gpu.recv_out.iter().map(Vec::len).sum::<usize>(),
+        ];
         assert!(
-            gpu.gpu_sparse_recurrent_count > 0,
-            "morphology/delay replay never executed a GPU recurrent accumulation (routes={}, buffers={}, sizes={:?})",
-            gpu.recv_rec.iter().flatten().map(Vec::len).sum::<usize>(),
-            gpu.cl_sparse_rec
-                .iter()
-                .filter(|buffer| buffer.is_some())
-                .count(),
-            gpu.cl_sparse_rec
-                .iter()
-                .map(|buffer| buffer.as_ref().map(|value| value.n_syn).unwrap_or(0))
-                .collect::<Vec<_>>()
+            routes.iter().all(|&n| n > 0),
+            "replay lost a synapse route (in, fwd, bwd, rec, out): {routes:?}"
         );
+        // No sparse route is certified: each accumulation stage took the
+        // reference every step, and the device ran the transition and STP.
+        assert_eq!(
+            (
+                gpu.gpu_sparse_accumulation_count,
+                gpu.gpu_sparse_recurrent_count
+            ),
+            (0, 0),
+            "an uncertified sparse device route ran"
+        );
+        let tally = gpu.gpu_stage_counts();
+        for stage in [
+            "hidden_input_accumulation",
+            "hidden_layer_accumulation",
+            "output_input_accumulation",
+        ] {
+            assert!(
+                tally.get(&(stage, false)).copied().unwrap_or(0) > 0
+                    && !tally.contains_key(&(stage, true)),
+                "{stage} should take the reference: {tally:?}"
+            );
+        }
+        for stage in ["hidden_neuron_step_layer_0", "short_term_plasticity"] {
+            assert!(
+                tally.get(&(stage, true)).copied().unwrap_or(0) > 0
+                    && !tally.contains_key(&(stage, false)),
+                "{stage} should run on the device: {tally:?}"
+            );
+        }
     }
 
     #[test]
