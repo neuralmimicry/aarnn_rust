@@ -2344,6 +2344,9 @@ pub struct ImportProgress {
     pub phase: ImportPhase,
     pub done: u64,
     pub total: u64,
+    /// Cancelled: the import stops at its next check and never commits.
+    #[serde(default)]
+    pub cancelled: bool,
 }
 
 #[derive(Debug, Default)]
@@ -2353,16 +2356,31 @@ struct ImportProgressCells {
     total: std::sync::atomic::AtomicU64,
 }
 
+/// Whether an import may still be cancelled (see [`ImportControl::commit`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum ImportDecision {
+    #[default]
+    Open,
+    Cancelled,
+    Committed,
+}
+
 /// Progress and cancellation for a snapshot import. Clones share state, so
 /// one clone can watch or cancel an import another thread runs.
 ///
 /// A cancelled import returns [`ImportCancelled`] inside its error. It may
 /// stop part-way, so import into a runner that is not in use and drop it on
 /// error (as [`crate::engine::RunnerEngine::prepare_snapshot_json`] does).
+///
+/// Whoever installs the result calls [`ImportControl::commit`] first, under
+/// the same lock as the install: cancel and commit are decided under one
+/// mutex, so once [`ImportControl::cancel`] returns `true` the result is
+/// never installed, and once `commit` succeeds `cancel` returns `false`.
 #[derive(Clone, Debug, Default)]
 pub struct ImportControl {
     cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
     progress: std::sync::Arc<ImportProgressCells>,
+    decision: std::sync::Arc<std::sync::Mutex<ImportDecision>>,
 }
 
 impl ImportControl {
@@ -2370,11 +2388,13 @@ impl ImportControl {
         Self::default()
     }
 
-    /// Share an existing cancellation flag.
+    /// Share an existing cancellation flag. Setting the flag directly
+    /// cancels too, but only [`ImportControl::cancel`] reports whether the
+    /// result was already committed.
     pub fn with_cancel_flag(cancel: std::sync::Arc<std::sync::atomic::AtomicBool>) -> Self {
         Self {
             cancel,
-            progress: std::sync::Arc::default(),
+            ..Self::default()
         }
     }
 
@@ -2387,13 +2407,53 @@ impl ImportControl {
         self.cancel.clone()
     }
 
-    pub fn cancel(&self) {
-        self.cancel
-            .store(true, std::sync::atomic::Ordering::Relaxed);
+    fn decision(&self) -> std::sync::MutexGuard<'_, ImportDecision> {
+        self.decision
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Cancel the import. Returns `false` when it is too late: the result was
+    /// already committed (and may be installed). Once this returns `true`,
+    /// [`ImportControl::commit`] fails and the result is never installed.
+    pub fn cancel(&self) -> bool {
+        let mut decision = self.decision();
+        if *decision == ImportDecision::Committed {
+            return false;
+        }
+        *decision = ImportDecision::Cancelled;
+        self.cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+        true
+    }
+
+    /// Claim the right to install the result: fails if the import was
+    /// cancelled, and afterwards [`ImportControl::cancel`] returns `false`.
+    /// Call it under the lock that guards the install, right before it.
+    pub fn commit(&self) -> Result<(), ImportCancelled> {
+        let mut decision = self.decision();
+        if *decision == ImportDecision::Cancelled || self.is_cancelled() {
+            *decision = ImportDecision::Cancelled;
+            return Err(ImportCancelled);
+        }
+        *decision = ImportDecision::Committed;
+        Ok(())
+    }
+
+    pub fn is_committed(&self) -> bool {
+        *self.decision() == ImportDecision::Committed
     }
 
     pub fn is_cancelled(&self) -> bool {
-        self.cancel.load(std::sync::atomic::Ordering::Relaxed)
+        self.cancel.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Stop here if the import was cancelled.
+    pub fn check(&self) -> Result<(), ImportCancelled> {
+        if self.is_cancelled() {
+            Err(ImportCancelled)
+        } else {
+            Ok(())
+        }
     }
 
     pub fn progress(&self) -> ImportProgress {
@@ -2405,15 +2465,14 @@ impl ImportControl {
                 .unwrap_or(ImportPhase::Pending),
             done: self.progress.done.load(Relaxed),
             total: self.progress.total.load(Relaxed),
+            cancelled: self.is_cancelled(),
         }
     }
 
     /// Enter `phase`, or stop if the import was cancelled.
     fn enter(&self, phase: ImportPhase) -> Result<(), ImportCancelled> {
         use std::sync::atomic::Ordering::Relaxed;
-        if self.is_cancelled() {
-            return Err(ImportCancelled);
-        }
+        self.check()?;
         self.progress.done.store(0, Relaxed);
         self.progress.total.store(0, Relaxed);
         self.progress.phase.store(phase as u8, Relaxed);
@@ -2757,6 +2816,10 @@ pub struct Runner {
     morpho_async_rx: Option<std::sync::Arc<std::sync::Mutex<Receiver<MorphoAsyncResult>>>>,
     #[cfg(all(feature = "morpho", feature = "growth3d"))]
     morpho_async_seq: u64,
+    /// Built by [`Runner::import_shell`] and not yet imported into: its
+    /// morphology belongs to no network.
+    #[cfg(all(feature = "morpho", feature = "growth3d"))]
+    import_shell: bool,
     #[cfg(all(feature = "morpho", feature = "growth3d"))]
     // Per-step list of released synapses for simple visualization (capped in size)
     /// Per‑frame list of released synapses (capped) for UI flashes.
@@ -3311,6 +3374,27 @@ fn realtime_ipc_policy() -> &'static RealtimeIpcPolicy {
                 .unwrap_or(200_000),
         }
     })
+}
+
+/// Whether the realtime IPC policy skips a morphology rebuild for a network
+/// whose weight matrices hold `synapse_upper_bound` entries.
+#[cfg(all(feature = "morpho", feature = "growth3d"))]
+fn realtime_policy_skips_morphology(synapse_upper_bound: usize) -> bool {
+    #[cfg(test)]
+    if FORCED_REALTIME_MORPHO_SKIP.with(std::cell::Cell::get) {
+        return true;
+    }
+    let rt_policy = realtime_ipc_policy();
+    rt_policy.disable_morpho
+        || (rt_policy.enabled && synapse_upper_bound > rt_policy.morpho_safe_max_synapses)
+}
+
+#[cfg(all(test, feature = "morpho", feature = "growth3d"))]
+thread_local! {
+    /// Test-only: act as if `NM_REALTIME_DISABLE_MORPHO=1` on this thread
+    /// (the policy itself is read from the environment once per process).
+    static FORCED_REALTIME_MORPHO_SKIP: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
 }
 
 #[cfg(test)]
@@ -8720,6 +8804,8 @@ impl Runner {
             #[cfg(all(feature = "morpho", feature = "growth3d"))]
             morpho_async_seq: 0,
             #[cfg(all(feature = "morpho", feature = "growth3d"))]
+            import_shell: false,
+            #[cfg(all(feature = "morpho", feature = "growth3d"))]
             released_events: Vec::with_capacity(256),
             #[cfg(any(feature = "ui", feature = "growth3d"))]
             last_i_h0: None,
@@ -9762,6 +9848,50 @@ impl Runner {
     }
 
     #[allow(dead_code)]
+    /// A runner to import a snapshot into, built for the small default
+    /// network instead of the network the snapshot will replace.
+    ///
+    /// An import replaces the whole network, so building the real one first
+    /// (`Runner::new` with its configuration: random initial weights and their
+    /// morphology) is thrown away, and for large networks it costs more than
+    /// the import (over 15 minutes for the 12,000-cell male CNS fly).
+    ///
+    /// The shell's morphology belongs to no network, so an import into it
+    /// always builds the morphology from the imported weights when the
+    /// snapshot stores none, even where the realtime IPC policy
+    /// (`NM_REALTIME_IPC`, `NM_REALTIME_DISABLE_MORPHO`) would skip that
+    /// rebuild and keep the runner's previous morphology. Use it wherever a
+    /// fresh runner exists only to receive a snapshot
+    /// ([`crate::engine::RunnerEngine::prepare_snapshot_json`], a node's
+    /// startup preload); if the import fails, build the real runner instead.
+    pub fn import_shell(
+        lif: LIFParams,
+        stdp: STDPParams,
+        neuron_model: NeuronModel,
+        learning: Learning,
+    ) -> Self {
+        #[cfg_attr(not(all(feature = "morpho", feature = "growth3d")), allow(unused_mut))]
+        let mut runner = Self::new(lif, stdp, NetworkConfig::default(), neuron_model, learning);
+        #[cfg(all(feature = "morpho", feature = "growth3d"))]
+        {
+            runner.import_shell = true;
+        }
+        runner
+    }
+
+    /// Whether this runner is an [`Runner::import_shell`] not yet imported
+    /// into.
+    pub fn is_import_shell(&self) -> bool {
+        #[cfg(all(feature = "morpho", feature = "growth3d"))]
+        {
+            self.import_shell
+        }
+        #[cfg(not(all(feature = "morpho", feature = "growth3d")))]
+        {
+            false
+        }
+    }
+
     pub fn import_network_json(&mut self, s: &str) -> anyhow::Result<()> {
         self.import_network_json_with(s, &ImportControl::default())
     }
@@ -9811,11 +9941,35 @@ impl Runner {
 
     /// [`Runner::import_snapshot`] with progress and cancellation. A
     /// cancelled import may stop part-way (see [`ImportControl`]).
+    ///
+    /// Started outside any rayon pool, the import (its anatomy and morphology
+    /// rebuilds) runs on a pool of its own with threads from the node's
+    /// import share at `NM_IMPORT_NICE` ([`crate::node_loads::run_import`]:
+    /// `NM_IMPORT_THREADS`, `NM_IMPORT_THREADS_TOTAL`), so it does not
+    /// compete for the global pool with networks that are stepping. Inside a
+    /// pool (a node load's, a test's) it stays there.
     pub fn import_snapshot_with(
         &mut self,
         snap: Snapshot,
         control: &ImportControl,
     ) -> anyhow::Result<()> {
+        #[cfg(feature = "parallel")]
+        let imported = if rayon::current_thread_index().is_none() {
+            // The import seeds and draws from the thread-local `fastrand`
+            // generator. Carry its state to the pool thread and back, so
+            // the hop is invisible to a caller that keeps drawing.
+            let seed = fastrand::get_seed();
+            let (imported, seed) = crate::node_loads::run_import(|| {
+                fastrand::seed(seed);
+                let imported = self.import_snapshot_inner(snap, control);
+                (imported, fastrand::get_seed())
+            });
+            fastrand::seed(seed);
+            imported
+        } else {
+            self.import_snapshot_inner(snap, control)
+        };
+        #[cfg(not(feature = "parallel"))]
         let imported = self.import_snapshot_inner(snap, control);
         crate::monitor::release_free_heap(false);
         if imported.is_ok() {
@@ -10098,11 +10252,10 @@ impl Runner {
                 + self.w_hh_fwd.iter().map(|m| m.len()).sum::<usize>()
                 + self.w_hh_bwd.iter().map(|m| m.len()).sum::<usize>()
                 + self.w_hh_rec.iter().map(|m| m.len()).sum::<usize>();
-            let rt_force_morpho_off = rt_policy.enabled
-                && morpho_synapse_upper_bound > rt_policy.morpho_safe_max_synapses;
+            let rt_skips_morpho = realtime_policy_skips_morphology(morpho_synapse_upper_bound);
             if has_snapshot_morphology {
                 nm_log!("[info] Import morphology rebuild skipped; restoring persisted morphology");
-            } else if rt_policy.disable_morpho || rt_force_morpho_off {
+            } else if rt_skips_morpho && !self.import_shell {
                 nm_log!(
                     "[info] Import morphology rebuild skipped for realtime IPC \
                      (upper_bound_synapses={} safe_max={})",
@@ -10110,6 +10263,16 @@ impl Runner {
                     rt_policy.morpho_safe_max_synapses
                 );
             } else {
+                if rt_skips_morpho {
+                    // The morphology this runner holds belongs to no network
+                    // (see `Runner::import_shell`): keeping it, as the
+                    // realtime policy would, installs the wrong anatomy.
+                    nm_log!(
+                        "[info] Import morphology rebuilt despite the realtime IPC policy: \
+                         the runner is an import shell (upper_bound_synapses={})",
+                        morpho_synapse_upper_bound
+                    );
+                }
                 observe_time!("import/rebuild_morphology");
                 control.enter(ImportPhase::Morphology)?;
                 self.rebuild_morphology();
@@ -10134,6 +10297,7 @@ impl Runner {
         // Clear all runtime state after structural update
         #[cfg_attr(not(feature = "growth3d"), allow(unused_variables))]
         let topology_kept = self.reset_with_morphology_rebuild(!has_snapshot_morphology);
+        control.check()?;
         #[cfg(feature = "growth3d")]
         // reset clears dynamic values but does not rebuild per-neuron biology;
         // restore it from the authoritative imported topology before applying
@@ -10150,6 +10314,7 @@ impl Runner {
                 self.topo.early_cells = imported_early_cells;
             }
             self.apply_snapshot_runtime_state(runtime_state);
+            control.check()?;
             // Restored route delays were quantised for the exporting run's
             // depth/dt; re-quantise them for this configuration on the next
             // step (same lengths, so an unchanged depth gives identical delays).
@@ -10162,6 +10327,7 @@ impl Runner {
         let _span_finish = crate::obs::DebugTimer::new("import/growth_state_presence");
         #[cfg(feature = "growth3d")]
         self.ensure_biological_growth_state();
+        control.check()?;
         #[cfg(feature = "growth3d")]
         if self.net.aarnn_relayout_laminae_on_import
             && self.laminar_axis() == AarnnLaminarAxis::LegacyX
@@ -10214,6 +10380,7 @@ impl Runner {
             self.conn_presence_out = counts(presence)?;
         }
         self.sync_presence_sizes();
+        control.check()?;
         // The imported counters hold every step so far; the first step's
         // end runs a Dale pass over the imported weights.
         self.reset_presence_ledger();
@@ -10222,6 +10389,10 @@ impl Runner {
         self.t_ms = snapshot_time_ms;
         if let Some(seed) = snapshot_rng_seed {
             self.rng.seed(seed);
+        }
+        #[cfg(all(feature = "morpho", feature = "growth3d"))]
+        {
+            self.import_shell = false;
         }
 
         Ok(())
@@ -10477,12 +10648,10 @@ impl Runner {
                 + self.w_hh_fwd.iter().map(|m| m.len()).sum::<usize>()
                 + self.w_hh_bwd.iter().map(|m| m.len()).sum::<usize>()
                 + self.w_hh_rec.iter().map(|m| m.len()).sum::<usize>();
-            let rt_force_morpho_off = rt_policy.enabled
-                && morpho_synapse_upper_bound > rt_policy.morpho_safe_max_synapses;
             if !rebuild_morphology {
                 // Snapshot import restores its authoritative Morphology after
                 // reset, so rebuilding morphology here would be discarded.
-            } else if rt_policy.disable_morpho || rt_force_morpho_off {
+            } else if realtime_policy_skips_morphology(morpho_synapse_upper_bound) {
                 nm_log!(
                     "[info] Reset morphology rebuild skipped for realtime IPC \
                      (upper_bound_synapses={} safe_max={})",
@@ -33197,6 +33366,112 @@ mod tests {
     /// bit for bit, with the sequential reference router (the code before
     /// the indexed, parallel one) and with the indexed router on 1 and on
     /// several threads.
+    #[test]
+    fn cancel_and_commit_are_decided_once() {
+        let cancelled = ImportControl::new();
+        assert!(cancelled.cancel());
+        assert_eq!(cancelled.commit(), Err(ImportCancelled));
+        assert!(cancelled.progress().cancelled);
+
+        let committed = ImportControl::new();
+        assert_eq!(committed.commit(), Ok(()));
+        assert!(!committed.cancel(), "a committed import reported a cancel");
+        assert!(!committed.is_cancelled());
+        assert!(committed.is_committed());
+
+        // A raw shared flag still stops the commit.
+        let flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        assert!(ImportControl::with_cancel_flag(flag).commit().is_err());
+    }
+
+    /// With the realtime policy skipping morphology rebuilds, an import into
+    /// an import shell still builds the morphology from the imported weights:
+    /// the same morphology an import into a runner built for the network
+    /// gets with the policy off. A runner that is not a shell keeps its own
+    /// morphology under the policy, as before.
+    #[test]
+    #[cfg(all(feature = "morpho", feature = "growth3d", feature = "parallel"))]
+    fn shell_import_builds_the_morphology_under_the_realtime_policy() {
+        let net = NetworkConfig {
+            clumping_design: crate::config::ClumpingDesign::None,
+            brain_regions: Vec::new(),
+            num_hidden_layers: 1,
+            num_hidden_per_layer_initial: 29,
+            num_sensory_neurons: 7,
+            num_output_neurons: 5,
+            ..NetworkConfig::default()
+        };
+        let make = || {
+            Runner::new(
+                LIFParams::default(),
+                STDPParams::default(),
+                net.clone(),
+                NeuronModel::Lif,
+                Learning::Stdp,
+            )
+        };
+        let shell = || {
+            Runner::import_shell(
+                LIFParams::default(),
+                STDPParams::default(),
+                NeuronModel::Lif,
+                Learning::Stdp,
+            )
+        };
+        let mut snapshot = make().snapshot();
+        snapshot.runtime_state = None;
+        let json = serde_json::to_string(&snapshot).unwrap();
+        // Run on one pool thread, so the thread-local policy override and
+        // the import stay on the same thread.
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .build()
+            .unwrap();
+        let morph_json = |runner: &Runner| serde_json::to_string(&runner.morph).unwrap();
+        let (reference, from_shell, shell_before, kept, kept_before, imported_sizes) = pool
+            .install(|| {
+                let mut reference = make();
+                reference.import_network_json(&json).unwrap();
+
+                FORCED_REALTIME_MORPHO_SKIP.with(|forced| forced.set(true));
+                let mut from_shell = shell();
+                assert!(from_shell.is_import_shell());
+                let shell_before = morph_json(&from_shell);
+                from_shell.import_network_json(&json).unwrap();
+                let mut kept = shell();
+                // Not a shell any more: an ordinary runner of another network.
+                kept.import_shell = false;
+                let kept_before = morph_json(&kept);
+                kept.import_network_json(&json).unwrap();
+                FORCED_REALTIME_MORPHO_SKIP.with(|forced| forced.set(false));
+                let sizes: Vec<usize> = from_shell.topo.layers.iter().map(Vec::len).collect();
+                (
+                    morph_json(&reference),
+                    from_shell,
+                    shell_before,
+                    morph_json(&kept),
+                    kept_before,
+                    sizes,
+                )
+            });
+        assert!(!from_shell.is_import_shell());
+        let shell_somas: Vec<usize> = from_shell.morph.somas.iter().map(Vec::len).collect();
+        assert_eq!(
+            shell_somas, imported_sizes,
+            "the morphology does not cover the network"
+        );
+        assert_ne!(morph_json(&from_shell), shell_before);
+        assert_eq!(
+            morph_json(&from_shell),
+            reference,
+            "the shell import's morphology differs from the network's own"
+        );
+        assert_eq!(
+            kept, kept_before,
+            "the policy no longer keeps a runner's morphology"
+        );
+    }
+
     #[test]
     #[cfg(all(feature = "growth3d", feature = "parallel"))]
     fn point_only_import_is_bit_identical_to_the_reference_on_any_thread_count() {

@@ -231,18 +231,22 @@ impl RunnerEngine {
     }
 
     pub fn new(spec: EngineSpec) -> anyhow::Result<Self> {
-        let mut runner = Runner::new(
+        let runner = Runner::new(
             spec.lif.clone(),
             spec.stdp.clone(),
             spec.net.clone(),
             spec.neuron_model()?,
             spec.learning()?,
         );
+        Ok(Self::from_runner(spec, runner))
+    }
+
+    fn from_runner(spec: EngineSpec, mut runner: Runner) -> Self {
         if let Some(note) = crate::fpaa_link::attach_from_env(&mut runner) {
             eprintln!("{note}");
         }
         let status = Self::status_from_runner(&runner, &spec);
-        Ok(Self {
+        Self {
             spec,
             runner,
             last_activity: EngineActivity {
@@ -253,7 +257,7 @@ impl RunnerEngine {
             last_step_error: None,
             #[cfg(feature = "superdense_executor")]
             superdense: crate::superdense::SuperdenseController::new(),
-        })
+        }
     }
 
     pub fn spec(&self) -> &EngineSpec {
@@ -970,20 +974,14 @@ impl RunnerEngine {
         Ok(engine)
     }
 
-    /// The engine a prepared import starts from: `spec`, with its runner
-    /// built for the default (small) network. The import replaces the whole
-    /// network, so building `spec`'s own network first would be thrown away;
-    /// for a 12,000-cell network that construction alone (random weights and
-    /// their morphology) takes longer than the import itself.
+    /// The engine a prepared import starts from: `spec`, with a
+    /// [`Runner::import_shell`] (built for the default network) instead of
+    /// `spec`'s own network, which the import would throw away. See
+    /// `Runner::import_shell` for the morphology it guarantees.
     fn import_shell(spec: EngineSpec) -> anyhow::Result<Self> {
-        let mut shell = spec.clone();
-        shell.net = NetworkConfig {
-            deployment: spec.net.deployment.clone(),
-            ..NetworkConfig::default()
-        };
-        let mut engine = Self::new(shell)?;
-        engine.spec = spec;
-        Ok(engine)
+        let runner =
+            Runner::import_shell(spec.lif, spec.stdp, spec.neuron_model()?, spec.learning()?);
+        Ok(Self::from_runner(spec, runner))
     }
 
     /// Replace this engine with a prepared one. Returns the old engine so the

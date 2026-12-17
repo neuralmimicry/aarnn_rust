@@ -10,10 +10,13 @@ use crate::morphology_contract::{AxisAlignedBox, DisplayMode, DisplaySnapshot};
 use crate::runtime_api::{
     AutoscalerReport, RuntimeStatusResponse, WorkspaceActivityResponse, WorkspaceAerInjectResponse,
     WorkspaceAerOutputResponse, WorkspaceControlAction, WorkspaceCreateRequest,
-    WorkspaceDetailResponse, WorkspaceImportRequest, WorkspacePeripheralGrantsResponse,
-    WorkspaceSnapshotResponse, WorkspaceSummary, WorkspaceTopologyResponse,
+    WorkspaceDetailResponse, WorkspaceImportKind, WorkspaceImportOutcome, WorkspaceImportRequest,
+    WorkspaceImportStatus, WorkspacePeripheralGrantsResponse, WorkspaceSnapshotResponse,
+    WorkspaceSummary, WorkspaceTopologyResponse,
 };
-use crate::shared_fs::{FileLease, acquire_lease_with_timeout, try_acquire_lease};
+use crate::shared_fs::{
+    FileLease, acquire_lease_with_timeout, try_acquire_existing_lease, try_acquire_lease,
+};
 use anyhow::{Context, anyhow};
 use reqwest::header::{AUTHORIZATION, CONTENT_TYPE};
 use serde::{Deserialize, Serialize};
@@ -1168,6 +1171,17 @@ struct StepPause {
 }
 
 impl StepPause {
+    /// Pause stepping if no step is running right now.
+    fn try_claim(handle: &Arc<WorkspaceHandle>) -> Option<Self> {
+        handle
+            .stepping
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .ok()
+            .map(|_| Self {
+                handle: handle.clone(),
+            })
+    }
+
     async fn claim(
         handle: &Arc<WorkspaceHandle>,
         timeout: Duration,
@@ -1230,43 +1244,114 @@ struct WorkspaceHandle {
     cluster_run: AtomicBool,
     /// The cluster-run note has been logged since the flag last changed.
     cluster_run_logged: AtomicBool,
-    /// The snapshot import being prepared for this workspace, if any: its
-    /// progress shows in the workspace detail and it can be cancelled.
-    import_control: Mutex<Option<crate::runner::ImportControl>>,
+    /// Imports being prepared for this workspace, oldest first, with what
+    /// they are for (see [`ImportRegistration`]).
+    imports: Mutex<Vec<(WorkspaceImportKind, crate::runner::ImportControl)>>,
+    /// How the last finished user import ended.
+    last_import: Mutex<Option<WorkspaceImportOutcome>>,
+    /// Changes whenever the live engine is replaced or reconfigured. An
+    /// import records it before it builds and refuses to install over a
+    /// newer engine ([`WorkspaceImportConflict`]).
+    engine_generation: AtomicU64,
+    /// Tests: hold an import between its build and its install.
+    #[cfg(test)]
+    import_gate: Mutex<Option<Arc<ImportGate>>>,
+}
+
+/// Tests: an import notifies `prepared` once built, then waits for `release`.
+#[cfg(test)]
+#[derive(Default)]
+struct ImportGate {
+    prepared: tokio::sync::Notify,
+    release: tokio::sync::Notify,
+}
+
+/// An import registered with its workspace, so its progress shows in the
+/// workspace detail and a user import can be cancelled. Dropping it (also on
+/// panic or a dropped task) removes the registration.
+struct ImportRegistration {
+    handle: Arc<WorkspaceHandle>,
+    control: crate::runner::ImportControl,
+}
+
+impl ImportRegistration {
+    /// Register an import of `kind`. A user import cancels older user
+    /// imports still being prepared (the newer one replaces the network
+    /// anyway); Repeat/Reset baselines and disk refreshes never cancel
+    /// anything and are never cancelled by the cancel route.
+    fn begin(handle: &Arc<WorkspaceHandle>, kind: WorkspaceImportKind) -> Self {
+        let control = crate::runner::ImportControl::new();
+        let mut imports = lock_ignoring_poison(&handle.imports);
+        if kind == WorkspaceImportKind::User {
+            for (other, previous) in imports.iter() {
+                if *other == WorkspaceImportKind::User {
+                    previous.cancel();
+                }
+            }
+        }
+        imports.push((kind, control.clone()));
+        Self {
+            handle: handle.clone(),
+            control,
+        }
+    }
+
+    fn control(&self) -> &crate::runner::ImportControl {
+        &self.control
+    }
+}
+
+impl Drop for ImportRegistration {
+    fn drop(&mut self) {
+        lock_ignoring_poison(&self.handle.imports)
+            .retain(|(_, control)| !control.ptr_eq(&self.control));
+    }
 }
 
 impl WorkspaceHandle {
-    /// Register a new import, cancelling one still being prepared: the
-    /// newer import replaces the network anyway.
-    fn begin_import(&self) -> crate::runner::ImportControl {
-        let control = crate::runner::ImportControl::new();
-        let mut slot = lock_ignoring_poison(&self.import_control);
-        if let Some(previous) = slot.replace(control.clone()) {
-            previous.cancel();
+    /// The imports being prepared, newest first.
+    fn import_statuses(&self) -> Vec<WorkspaceImportStatus> {
+        lock_ignoring_poison(&self.imports)
+            .iter()
+            .rev()
+            .map(|(kind, control)| WorkspaceImportStatus {
+                kind: *kind,
+                progress: control.progress(),
+            })
+            .collect()
+    }
+
+    /// Cancel the user imports being prepared. Returns whether one was
+    /// cancelled before it committed: then the running network is never
+    /// replaced by it. Repeat/Reset and disk refreshes are not affected.
+    fn cancel_user_imports(&self) -> bool {
+        let mut cancelled = false;
+        for (kind, control) in lock_ignoring_poison(&self.imports).iter() {
+            if *kind == WorkspaceImportKind::User && control.cancel() {
+                cancelled = true;
+            }
         }
-        control
+        cancelled
     }
 
-    /// Forget `control` if it is still the registered import.
-    fn end_import(&self, control: &crate::runner::ImportControl) {
-        let mut slot = lock_ignoring_poison(&self.import_control);
-        if slot.as_ref().is_some_and(|current| current.ptr_eq(control)) {
-            *slot = None;
+    fn engine_generation(&self) -> u64 {
+        self.engine_generation.load(Ordering::SeqCst)
+    }
+
+    /// Note that the live engine was replaced or reconfigured; call it with
+    /// the engine lock held.
+    fn note_engine_changed(&self) {
+        self.engine_generation.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// Tests: wait at the import gate, if one is set.
+    #[cfg(test)]
+    async fn pass_import_gate(&self) {
+        let gate = lock_ignoring_poison(&self.import_gate).clone();
+        if let Some(gate) = gate {
+            gate.prepared.notify_one();
+            gate.release.notified().await;
         }
-    }
-
-    fn import_progress(&self) -> Option<crate::runner::ImportProgress> {
-        lock_ignoring_poison(&self.import_control)
-            .as_ref()
-            .map(crate::runner::ImportControl::progress)
-    }
-
-    /// Cancel the import being prepared, if any.
-    fn cancel_import(&self) -> bool {
-        lock_ignoring_poison(&self.import_control)
-            .as_ref()
-            .map(crate::runner::ImportControl::cancel)
-            .is_some()
     }
 
     fn runs_in_cluster(&self) -> bool {
@@ -1345,7 +1430,8 @@ impl WorkspaceHandle {
         WorkspaceDetailResponse {
             summary: manifest.summary(&status, self.running.load(Ordering::SeqCst)),
             status,
-            import: self.import_progress(),
+            imports: self.import_statuses(),
+            last_import: lock_ignoring_poison(&self.last_import).clone(),
         }
     }
 }
@@ -1362,8 +1448,10 @@ impl Drop for AutoscalerInFlight {
 
 pub struct RuntimeManager {
     config: RuntimeConfig,
-    workspaces: RwLock<HashMap<WorkspaceKey, Arc<WorkspaceHandle>>>,
+    workspaces: Arc<RwLock<HashMap<WorkspaceKey, Arc<WorkspaceHandle>>>>,
     semaphore: Arc<Semaphore>,
+    /// Memory admission and the one-large-import-at-a-time slot.
+    import_admission: Arc<ImportAdmission>,
     autoscaler: Arc<dyn RuntimeAutoscaler>,
     /// Written by the autoscaler task, read by status endpoints.
     autoscaler_report: Arc<RwLock<AutoscalerReport>>,
@@ -1617,7 +1705,8 @@ impl RuntimeManager {
             })),
             autoscaler_in_flight: Arc::new(AtomicBool::new(false)),
             semaphore: Arc::new(Semaphore::new(config.local_worker_limit.max(1))),
-            workspaces: RwLock::new(HashMap::new()),
+            workspaces: Arc::new(RwLock::new(HashMap::new())),
+            import_admission: Arc::new(ImportAdmission::from_env()),
             autoscaler,
             load_existing_lock: AsyncMutex::new(()),
             display_projection_slot: Arc::new(Semaphore::new(1)),
@@ -1930,7 +2019,11 @@ impl RuntimeManager {
             pending_sensory: Mutex::new(VecDeque::new()),
             cluster_run: AtomicBool::new(false),
             cluster_run_logged: AtomicBool::new(false),
-            import_control: Mutex::new(None),
+            imports: Mutex::new(Vec::new()),
+            last_import: Mutex::new(None),
+            engine_generation: AtomicU64::new(0),
+            #[cfg(test)]
+            import_gate: Mutex::new(None),
         });
 
         self.persist_workspace_files(&handle, &snapshot_json, true)
@@ -2476,6 +2569,13 @@ impl RuntimeManager {
 
     /// Import a config or snapshot, keeping the network within a hosted
     /// plan's neuron cap. A refused import restores the last persisted state.
+    ///
+    /// The import runs as a task of its own ([`WorkspaceImportJob`]): it
+    /// builds the new engine without the workspace lease or its engine lock,
+    /// then swaps it in and persists it under the lease. This future only
+    /// waits for that task, so a dropped request (a client or proxy timeout)
+    /// does not throw away a finished build; the workspace detail shows the
+    /// import's progress and, once it ends, its outcome (`last_import`).
     pub async fn import_workspace_json_with_limits(
         &self,
         user_id: &str,
@@ -2487,149 +2587,141 @@ impl RuntimeManager {
             crate::engine::check_config_neuron_cap(&req.payload_json, limits.max_total_neurons)?;
         }
         let handle = self.workspace_handle(user_id, workspace_id).await?;
-        // A snapshot is imported into a new engine first, holding neither the
-        // workspace lease nor its engine lock: the workspace keeps stepping
-        // while a large network rebuilds its anatomy, other controls are not
-        // held up, and a refused, failed or cancelled import leaves the
-        // running network untouched. Only the swap runs under the lease. A
-        // payload that is not a snapshot (`auto`) imports as a config below,
-        // as before.
-        let req = Arc::new(req);
-        let kind = req.kind.unwrap_or(EnginePayloadKind::Auto);
-        let prepared = if kind == EnginePayloadKind::Config {
-            None
-        } else {
-            let handle_for_prepare = handle.clone();
-            let req_for_prepare = req.clone();
-            tokio::task::spawn_blocking(move || -> anyhow::Result<Option<RunnerEngine>> {
-                let control = handle_for_prepare.begin_import();
-                let prepared = prepare_workspace_snapshot(
-                    &handle_for_prepare,
-                    &req_for_prepare,
-                    limits.max_total_neurons,
-                    &control,
-                );
-                handle_for_prepare.end_import(&control);
-                match prepared {
-                    Ok(engine) => Ok(Some(engine)),
-                    Err(PrepareError::Refused(err)) => Err(err),
-                    Err(PrepareError::NotASnapshot(err)) => {
-                        if kind == EnginePayloadKind::Snapshot {
-                            Err(err)
-                        } else {
-                            Ok(None)
-                        }
-                    }
-                }
-            })
-            .await
-            .context("workspace import task failed")??
+        let job = WorkspaceImportJob {
+            handle: handle.clone(),
+            workspaces: self.workspaces.clone(),
+            admission: self.import_admission.clone(),
+            req: Arc::new(req),
+            limits,
+            retry: Duration::from_millis(self.config.tick_interval_ms.max(5)),
         };
-        let _lease = self
-            .acquire_workspace_lease(&handle, Duration::from_secs(2))
-            .await?;
-        let handle_for_import = handle.clone();
-        tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
-            // Declared before the lock guard, so dropped after it: freeing a
-            // large replaced network does not hold the engine lock.
-            let mut replaced = None;
-            let mut engine = handle_for_import
-                .engine
-                .lock()
-                .map_err(|_| anyhow!("workspace engine lock poisoned"))?;
-            if let Some(prepared) = prepared {
-                replaced = Some(engine.install(prepared));
-            } else {
-                let previous_spec = engine.spec().clone();
-                if let Some(model) = req.neuron_model.as_deref() {
-                    engine.set_neuron_model_name(model)?;
-                }
-                if let Some(learning_rule) = req.learning_rule.as_deref() {
-                    engine.set_learning_rule_name(learning_rule)?;
-                }
-                engine.import_payload_json(&req.payload_json, EnginePayloadKind::Config)?;
-                if let Err(err) = engine.apply_neuron_cap(limits.max_total_neurons) {
-                    *engine = restore_persisted_engine(&handle_for_import, previous_spec)?;
-                    return Err(err);
-                }
-            }
-
-            let snapshot_json = engine.export_snapshot_json()?;
-            {
-                let status = engine.status();
-                let activity = engine.activity();
-                *handle_for_import.status_cache.blocking_write() = status;
-                *handle_for_import.activity_cache.blocking_write() = activity;
-            }
-            {
-                let mut manifest = handle_for_import.manifest.blocking_write();
-                manifest.updated_at_ms = now_ms();
-                manifest.engine = engine.spec().clone();
-                if req.auto_start.unwrap_or(false) {
-                    manifest.desired_running = true;
-                } else {
-                    manifest.desired_running = false;
-                }
-                manifest.last_saved_at_ms = Some(now_ms());
-            }
-
-            handle_for_import
-                .running
-                .store(req.auto_start.unwrap_or(false), Ordering::SeqCst);
-            let persisted = persist_handle_files(
-                &handle_for_import,
-                &snapshot_json,
-                req.replace_baseline.unwrap_or(false),
-            );
-            drop(engine);
-            drop(replaced);
-            persisted
-        })
-        .await
-        .context("workspace import task failed")??;
-
+        tokio::spawn(job.run())
+            .await
+            .context("workspace import task failed")??;
         Ok(handle.detail().await)
     }
 
-    /// Cancel the snapshot import being prepared for a workspace. Returns
-    /// whether one was in progress; the running network is not affected.
+    /// Cancel the user imports being prepared for a workspace. Returns
+    /// whether one was cancelled; then the running network is never replaced
+    /// by it. Returns `false` when there is none or it already committed.
+    /// Repeat, Reset and disk refreshes are not cancelled.
     pub async fn cancel_workspace_import(
         &self,
         user_id: &str,
         workspace_id: &str,
     ) -> anyhow::Result<bool> {
         let handle = self.workspace_handle(user_id, workspace_id).await?;
-        Ok(handle.cancel_import())
+        Ok(handle.cancel_user_imports())
     }
 
-    /// The workspace's baseline snapshot imported into a new engine without
-    /// the workspace lease or its engine lock; `None` without a baseline.
-    async fn prepare_workspace_baseline(
+    /// Repeat or Reset: the baseline snapshot imported into a new engine
+    /// without the workspace lease or its engine lock, then installed under
+    /// the lease. The baseline is checked again under the lease: if it was
+    /// replaced (an import with `replace_baseline`) or the engine changed
+    /// while it was built, it is built again from the current file, so the
+    /// installed engine is the baseline as it is under the lease.
+    async fn reset_to_baseline(
         &self,
         handle: &Arc<WorkspaceHandle>,
-    ) -> anyhow::Result<Option<RunnerEngine>> {
-        let handle = handle.clone();
-        tokio::task::spawn_blocking(move || -> anyhow::Result<Option<RunnerEngine>> {
-            let Some(baseline_file) = open_file_if_exists(&handle.baseline_snapshot_path())? else {
-                return Ok(None);
+        run_after: bool,
+    ) -> anyhow::Result<()> {
+        const ATTEMPTS: usize = 3;
+        let retry = Duration::from_millis(self.config.tick_interval_ms.max(5));
+        let registration = ImportRegistration::begin(handle, WorkspaceImportKind::Baseline);
+        let control = registration.control().clone();
+        for attempt in 1..=ATTEMPTS {
+            let generation = handle.engine_generation();
+            let baseline_path = handle.baseline_snapshot_path();
+            let estimate = {
+                let path = baseline_path.clone();
+                tokio::task::spawn_blocking(move || estimate_snapshot_file_import_bytes(&path))
+                    .await
+                    .context("workspace baseline estimate task failed")?
             };
-            let spec = handle
-                .engine
-                .lock()
-                .map_err(|_| anyhow!("workspace engine lock poisoned"))?
-                .spec()
-                .clone();
-            let control = handle.begin_import();
-            let prepared = RunnerEngine::prepare_snapshot_reader(
-                spec,
-                &mut std::io::BufReader::new(baseline_file),
-                &control,
-            );
-            handle.end_import(&control);
-            prepared.map(Some)
-        })
-        .await
-        .context("workspace baseline import task failed")?
+            let permit = match estimate {
+                Some(bytes) => {
+                    self.import_admission
+                        .admit(
+                            &format!("baseline of workspace '{}'", handle.key.workspace_id),
+                            bytes,
+                            &control,
+                        )
+                        .await?
+                }
+                None => None,
+            };
+            let prepared = {
+                let handle = handle.clone();
+                let control = control.clone();
+                tokio::task::spawn_blocking(move || prepare_workspace_baseline(&handle, &control))
+                    .await
+                    .context("workspace baseline import task failed")??
+            };
+            let lease = acquire_import_lease(handle, &control, retry).await?;
+            let current = {
+                let path = baseline_path.clone();
+                tokio::task::spawn_blocking(move || FileIdentity::of_path(&path))
+                    .await
+                    .context("workspace baseline check task failed")??
+            };
+            let baseline_id = prepared.as_ref().and_then(|(_, id)| *id);
+            if current != baseline_id || handle.engine_generation() != generation {
+                drop(lease);
+                drop_off_lock(prepared.map(|(engine, _)| engine)).await;
+                drop(permit);
+                if attempt == ATTEMPTS {
+                    return Err(WorkspaceImportConflict(format!(
+                        "the baseline or the network of workspace '{}' kept changing during Reset/Repeat; try again",
+                        handle.key.workspace_id
+                    ))
+                    .into());
+                }
+                continue;
+            }
+            let handle_for_reset = handle.clone();
+            let control_for_reset = control.clone();
+            let replaced =
+                tokio::task::spawn_blocking(move || -> anyhow::Result<Option<RunnerEngine>> {
+                    let mut engine = handle_for_reset
+                        .engine
+                        .lock()
+                        .map_err(|_| anyhow!("workspace engine lock poisoned"))?;
+                    control_for_reset.commit()?;
+                    let replaced = match prepared {
+                        Some((prepared, _)) => Some(engine.install(prepared)),
+                        None => {
+                            engine.reset_from_spec()?;
+                            None
+                        }
+                    };
+                    handle_for_reset.note_engine_changed();
+                    let snapshot_json = engine.export_snapshot_json()?;
+                    *handle_for_reset.status_cache.blocking_write() = engine.status();
+                    *handle_for_reset.activity_cache.blocking_write() = engine.activity();
+                    {
+                        let mut manifest = handle_for_reset.manifest.blocking_write();
+                        manifest.desired_running = run_after;
+                        manifest.updated_at_ms = now_ms();
+                        manifest.last_saved_at_ms = Some(now_ms());
+                        manifest.engine = engine.spec().clone();
+                    }
+                    handle_for_reset
+                        .resume_suppressed
+                        .store(false, Ordering::SeqCst);
+                    handle_for_reset.running.store(run_after, Ordering::SeqCst);
+                    let persisted = persist_handle_files(&handle_for_reset, &snapshot_json, false);
+                    drop(engine);
+                    persisted.map(|()| replaced)
+                })
+                .await
+                .context("workspace reset task failed")??;
+            // Stepping resumes before the replaced network is freed.
+            drop(lease);
+            drop_off_lock(replaced).await;
+            drop(permit);
+            return Ok(());
+        }
+        unreachable!("the last attempt returns")
     }
 
     pub async fn control_workspace(
@@ -2675,86 +2767,12 @@ impl RuntimeManager {
                 self.persist_manifest_only(&handle).await?;
             }
             WorkspaceControlAction::Repeat => {
-                // The baseline is imported into a new engine before the lease
+                // The baseline is built into a new engine before the lease
                 // is taken, so the workspace keeps stepping meanwhile.
-                let prepared = self.prepare_workspace_baseline(&handle).await?;
-                let _lease = self
-                    .acquire_workspace_lease(&handle, Duration::from_secs(2))
-                    .await?;
-                let handle_for_reset = handle.clone();
-                tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
-                    // Dropped after the lock guard (declared before it).
-                    let mut replaced = None;
-                    let mut engine = handle_for_reset
-                        .engine
-                        .lock()
-                        .map_err(|_| anyhow!("workspace engine lock poisoned"))?;
-                    match prepared {
-                        Some(prepared) => replaced = Some(engine.install(prepared)),
-                        None => engine.reset_from_spec()?,
-                    }
-                    let snapshot_json = engine.export_snapshot_json()?;
-                    *handle_for_reset.status_cache.blocking_write() = engine.status();
-                    *handle_for_reset.activity_cache.blocking_write() = engine.activity();
-                    {
-                        let mut manifest = handle_for_reset.manifest.blocking_write();
-                        manifest.desired_running = true;
-                        manifest.updated_at_ms = now_ms();
-                        manifest.last_saved_at_ms = Some(now_ms());
-                        manifest.engine = engine.spec().clone();
-                    }
-                    handle_for_reset
-                        .resume_suppressed
-                        .store(false, Ordering::SeqCst);
-                    handle_for_reset.running.store(true, Ordering::SeqCst);
-                    let persisted = persist_handle_files(&handle_for_reset, &snapshot_json, false);
-                    drop(engine);
-                    drop(replaced);
-                    persisted
-                })
-                .await
-                .context("workspace repeat task failed")??;
+                self.reset_to_baseline(&handle, true).await?;
             }
             WorkspaceControlAction::Reset => {
-                // The baseline is imported into a new engine before the lease
-                // is taken, so the workspace keeps stepping meanwhile.
-                let prepared = self.prepare_workspace_baseline(&handle).await?;
-                let _lease = self
-                    .acquire_workspace_lease(&handle, Duration::from_secs(2))
-                    .await?;
-                let handle_for_reset = handle.clone();
-                tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
-                    // Dropped after the lock guard (declared before it).
-                    let mut replaced = None;
-                    let mut engine = handle_for_reset
-                        .engine
-                        .lock()
-                        .map_err(|_| anyhow!("workspace engine lock poisoned"))?;
-                    match prepared {
-                        Some(prepared) => replaced = Some(engine.install(prepared)),
-                        None => engine.reset_from_spec()?,
-                    }
-                    let snapshot_json = engine.export_snapshot_json()?;
-                    *handle_for_reset.status_cache.blocking_write() = engine.status();
-                    *handle_for_reset.activity_cache.blocking_write() = engine.activity();
-                    {
-                        let mut manifest = handle_for_reset.manifest.blocking_write();
-                        manifest.desired_running = false;
-                        manifest.updated_at_ms = now_ms();
-                        manifest.last_saved_at_ms = Some(now_ms());
-                        manifest.engine = engine.spec().clone();
-                    }
-                    handle_for_reset
-                        .resume_suppressed
-                        .store(false, Ordering::SeqCst);
-                    handle_for_reset.running.store(false, Ordering::SeqCst);
-                    let persisted = persist_handle_files(&handle_for_reset, &snapshot_json, false);
-                    drop(engine);
-                    drop(replaced);
-                    persisted
-                })
-                .await
-                .context("workspace reset task failed")??;
+                self.reset_to_baseline(&handle, false).await?;
             }
             WorkspaceControlAction::New => {
                 let _lease = self
@@ -2778,10 +2796,14 @@ impl RuntimeManager {
                         manifest.last_saved_at_ms = Some(now_ms());
                         manifest.engine = engine.spec().clone();
                     }
-                    *handle_for_new
-                        .engine
-                        .lock()
-                        .map_err(|_| anyhow!("workspace engine lock poisoned"))? = engine;
+                    {
+                        let mut live = handle_for_new
+                            .engine
+                            .lock()
+                            .map_err(|_| anyhow!("workspace engine lock poisoned"))?;
+                        *live = engine;
+                        handle_for_new.note_engine_changed();
+                    }
                     *handle_for_new.status_cache.blocking_write() = status;
                     *handle_for_new.activity_cache.blocking_write() = activity;
                     handle_for_new
@@ -3413,7 +3435,11 @@ impl RuntimeManager {
                 pending_sensory: Mutex::new(VecDeque::new()),
                 cluster_run: AtomicBool::new(false),
                 cluster_run_logged: AtomicBool::new(false),
-                import_control: Mutex::new(None),
+                imports: Mutex::new(Vec::new()),
+                last_import: Mutex::new(None),
+                engine_generation: AtomicU64::new(0),
+                #[cfg(test)]
+                import_gate: Mutex::new(None),
             });
             // The files as loaded are this process's own from now on.
             *lock_ignoring_poison(&handle.persist.own_snapshot) = snapshot_id;
@@ -3582,6 +3608,376 @@ enum PrepareError {
     Refused(anyhow::Error),
 }
 
+/// The workspace's network changed (another import, Reset, Repeat, New or a
+/// disk refresh) while an import was being built, so the import was not
+/// installed over it.
+#[derive(Debug)]
+pub struct WorkspaceImportConflict(pub String);
+
+impl std::fmt::Display for WorkspaceImportConflict {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for WorkspaceImportConflict {}
+
+/// The workspace was deleted while an import was being built.
+#[derive(Debug)]
+pub struct WorkspaceDeleted(pub String);
+
+impl std::fmt::Display for WorkspaceDeleted {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "workspace '{}' was deleted during the import", self.0)
+    }
+}
+
+impl std::error::Error for WorkspaceDeleted {}
+
+/// An import refused because the host has no memory for the new engine
+/// next to the running one.
+#[derive(Debug)]
+pub struct ImportMemoryRefused(pub String);
+
+impl std::fmt::Display for ImportMemoryRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for ImportMemoryRefused {}
+
+/// An import builds its engine next to the running one, so its memory peak
+/// adds to the host's. Imports are admitted against the host's memory
+/// headroom, and large ones (at least `NM_IMPORT_LARGE_MB`, default 256 MB
+/// estimated) run one at a time per process; the others queue.
+struct ImportAdmission {
+    large: Arc<Semaphore>,
+    large_bytes: u64,
+    /// Tests: the headroom to admit against instead of the host's.
+    #[cfg(test)]
+    headroom_override: Mutex<Option<u64>>,
+}
+
+impl ImportAdmission {
+    fn from_env() -> Self {
+        let large_mb = std::env::var("NM_IMPORT_LARGE_MB")
+            .ok()
+            .and_then(|value| value.trim().parse::<u64>().ok())
+            .unwrap_or(256);
+        Self {
+            large: Arc::new(Semaphore::new(1)),
+            large_bytes: large_mb.saturating_mul(1024 * 1024),
+            #[cfg(test)]
+            headroom_override: Mutex::new(None),
+        }
+    }
+
+    /// Admit an import whose build needs about `bytes`: wait (cancellably)
+    /// for the large-import slot if it is large, then check the memory
+    /// headroom. Keep the returned permit until the replaced engine is freed.
+    async fn admit(
+        &self,
+        what: &str,
+        bytes: u64,
+        control: &crate::runner::ImportControl,
+    ) -> anyhow::Result<Option<tokio::sync::OwnedSemaphorePermit>> {
+        let permit = if bytes >= self.large_bytes {
+            let acquire = self.large.clone().acquire_owned();
+            tokio::pin!(acquire);
+            loop {
+                control.check()?;
+                tokio::select! {
+                    permit = &mut acquire => break Some(permit.context("import slot closed")?),
+                    () = tokio::time::sleep(Duration::from_millis(50)) => {}
+                }
+            }
+        } else {
+            None
+        };
+        self.check_memory(what, bytes)?;
+        Ok(permit)
+    }
+
+    fn check_memory(&self, what: &str, bytes: u64) -> anyhow::Result<()> {
+        #[cfg(test)]
+        if let Some(headroom) = *lock_ignoring_poison(&self.headroom_override) {
+            if bytes > headroom {
+                return Err(ImportMemoryRefused(format!(
+                    "{what}: needs ~{} MB but only {} MB of memory headroom remain",
+                    bytes >> 20,
+                    headroom >> 20
+                ))
+                .into());
+            }
+            return Ok(());
+        }
+        crate::monitor::admit_allocation(what, bytes)
+            .map(drop)
+            .map_err(|message| ImportMemoryRefused(message).into())
+    }
+}
+
+/// Memory (bytes) importing a snapshot of `payload_bytes` adds: the decoded
+/// snapshot and the new engine at its peak, from the snapshot's metadata.
+/// `None` when the payload is not a snapshot (a config import).
+fn estimate_snapshot_import_bytes(payload: &[u8]) -> Option<u64> {
+    let meta = crate::runner::decode_snapshot_metadata_from_slice(payload).ok()?;
+    Some(crate::runner::estimate_runner_memory(&meta, payload.len() as u64).import_peak)
+}
+
+/// [`estimate_snapshot_import_bytes`] for a snapshot file (`None` without
+/// one), reading its metadata only.
+fn estimate_snapshot_file_import_bytes(path: &Path) -> Option<u64> {
+    let bytes = std::fs::metadata(path).ok()?.len();
+    let meta = crate::runner::decode_snapshot_metadata_from_path(path).ok()?;
+    Some(crate::runner::estimate_runner_memory(&meta, bytes).import_peak)
+}
+
+/// Free a replaced engine on a blocking thread, after every lock is released.
+async fn drop_off_lock(engine: Option<RunnerEngine>) {
+    if let Some(engine) = engine {
+        let _ = tokio::task::spawn_blocking(move || drop(engine)).await;
+    }
+}
+
+/// The longest an import waits for the workspace lease after its build:
+/// a busy workspace delays the install but does not discard the build.
+const IMPORT_LEASE_TIMEOUT: Duration = Duration::from_secs(600);
+/// Longest pause between attempts to take the lease for an import.
+const IMPORT_LEASE_MAX_BACKOFF: Duration = Duration::from_millis(250);
+
+/// Take the workspace lease to install a built import: retries with backoff
+/// for up to [`IMPORT_LEASE_TIMEOUT`], stops when the import is cancelled,
+/// and never creates the workspace directory (a workspace deleted meanwhile
+/// stays deleted: [`WorkspaceDeleted`]).
+async fn acquire_import_lease(
+    handle: &Arc<WorkspaceHandle>,
+    control: &crate::runner::ImportControl,
+    retry: Duration,
+) -> anyhow::Result<WorkspaceLease> {
+    let started = tokio::time::Instant::now();
+    let mut wait = retry;
+    loop {
+        control.check()?;
+        if handle.persist.closed.load(Ordering::SeqCst) {
+            return Err(WorkspaceDeleted(handle.key.workspace_id.clone()).into());
+        }
+        if let Some(pause) = StepPause::try_claim(handle) {
+            let path = handle.lease_path();
+            let lease = tokio::task::spawn_blocking(move || try_acquire_existing_lease(&path))
+                .await
+                .context("lease acquisition task failed")?;
+            match lease {
+                Ok(Some(lease)) => {
+                    return Ok(WorkspaceLease {
+                        _lease: lease,
+                        _pause: pause,
+                    });
+                }
+                Ok(None) => drop(pause),
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                    return Err(WorkspaceDeleted(handle.key.workspace_id.clone()).into());
+                }
+                Err(err) => {
+                    return Err(anyhow!(
+                        "failed to acquire lease '{}': {}",
+                        handle.lease_path().display(),
+                        err
+                    ));
+                }
+            }
+        }
+        if started.elapsed() >= IMPORT_LEASE_TIMEOUT {
+            return Err(anyhow!(
+                "timed out after {} s waiting for workspace '{}' to pause for the import",
+                IMPORT_LEASE_TIMEOUT.as_secs(),
+                handle.key.workspace_id
+            ));
+        }
+        tokio::time::sleep(wait).await;
+        wait = (wait * 2).min(IMPORT_LEASE_MAX_BACKOFF);
+    }
+}
+
+/// A workspace import, owning everything it needs so it runs as a task of
+/// its own: dropping the request that started it does not stop it (see
+/// [`RuntimeManager::import_workspace_json_with_limits`]).
+struct WorkspaceImportJob {
+    handle: Arc<WorkspaceHandle>,
+    workspaces: Arc<RwLock<HashMap<WorkspaceKey, Arc<WorkspaceHandle>>>>,
+    admission: Arc<ImportAdmission>,
+    req: Arc<WorkspaceImportRequest>,
+    limits: WorkspaceLimits,
+    retry: Duration,
+}
+
+impl WorkspaceImportJob {
+    async fn run(self) -> anyhow::Result<()> {
+        let registration = ImportRegistration::begin(&self.handle, WorkspaceImportKind::User);
+        let control = registration.control().clone();
+        let result = self.import(&control).await;
+        let (outcome, error) = match &result {
+            Ok(()) => ("installed", None),
+            Err(err) if err.is::<crate::runner::ImportCancelled>() => ("cancelled", None),
+            Err(err) => ("failed", Some(format!("{err:#}"))),
+        };
+        *lock_ignoring_poison(&self.handle.last_import) = Some(WorkspaceImportOutcome {
+            result: outcome.to_string(),
+            finished_at_ms: now_ms(),
+            error,
+        });
+        drop(registration);
+        result
+    }
+
+    async fn import(&self, control: &crate::runner::ImportControl) -> anyhow::Result<()> {
+        let handle = &self.handle;
+        let req = &self.req;
+        let limits = self.limits;
+        let kind = req.kind.unwrap_or(EnginePayloadKind::Auto);
+        // The engine this import replaces: installing over a newer one would
+        // lose what changed it (see `WorkspaceImportConflict`).
+        let generation = handle.engine_generation();
+        let mut permit = None;
+        let prepared = if kind == EnginePayloadKind::Config {
+            None
+        } else {
+            let estimate = {
+                let req = req.clone();
+                tokio::task::spawn_blocking(move || {
+                    estimate_snapshot_import_bytes(req.payload_json.as_bytes())
+                })
+                .await
+                .context("workspace import estimate task failed")?
+            };
+            if let Some(bytes) = estimate {
+                permit = self
+                    .admission
+                    .admit(
+                        &format!("import into workspace '{}'", handle.key.workspace_id),
+                        bytes,
+                        control,
+                    )
+                    .await?;
+            }
+            // Built holding neither the workspace lease nor its engine lock:
+            // the workspace keeps stepping while a large network rebuilds
+            // its anatomy, and a refused, failed or cancelled import leaves
+            // the running network untouched. A payload that is not a
+            // snapshot (`auto`) imports as a config below, as before.
+            let handle = handle.clone();
+            let req = req.clone();
+            let control = control.clone();
+            tokio::task::spawn_blocking(move || -> anyhow::Result<Option<RunnerEngine>> {
+                match prepare_workspace_snapshot(&handle, &req, limits.max_total_neurons, &control)
+                {
+                    Ok(engine) => Ok(Some(engine)),
+                    Err(PrepareError::Refused(err)) => Err(err),
+                    Err(PrepareError::NotASnapshot(err)) => {
+                        if kind == EnginePayloadKind::Snapshot {
+                            Err(err)
+                        } else {
+                            Ok(None)
+                        }
+                    }
+                }
+            })
+            .await
+            .context("workspace import task failed")??
+        };
+        #[cfg(test)]
+        handle.pass_import_gate().await;
+
+        let lease = acquire_import_lease(handle, control, self.retry).await?;
+        let registered = self
+            .workspaces
+            .read()
+            .await
+            .get(&handle.key)
+            .is_some_and(|current| Arc::ptr_eq(current, handle));
+        if !registered || handle.persist.closed.load(Ordering::SeqCst) {
+            return Err(WorkspaceDeleted(handle.key.workspace_id.clone()).into());
+        }
+        let handle_for_import = handle.clone();
+        let req = req.clone();
+        let control = control.clone();
+        let replaced =
+            tokio::task::spawn_blocking(move || -> anyhow::Result<Option<RunnerEngine>> {
+                let handle = handle_for_import;
+                let mut engine = handle
+                    .engine
+                    .lock()
+                    .map_err(|_| anyhow!("workspace engine lock poisoned"))?;
+                if handle.engine_generation() != generation {
+                    return Err(WorkspaceImportConflict(format!(
+                        "workspace '{}' changed during the import (another import, Reset, Repeat, \
+                         New or a newer snapshot on disk); the import was not installed",
+                        handle.key.workspace_id
+                    ))
+                    .into());
+                }
+                // After this, cancel returns false; before it, a cancel
+                // wins and nothing below runs.
+                control.commit()?;
+                let mut replaced = None;
+                if let Some(prepared) = prepared {
+                    replaced = Some(engine.install(prepared));
+                } else {
+                    let previous_spec = engine.spec().clone();
+                    if let Some(model) = req.neuron_model.as_deref() {
+                        engine.set_neuron_model_name(model)?;
+                    }
+                    if let Some(learning_rule) = req.learning_rule.as_deref() {
+                        engine.set_learning_rule_name(learning_rule)?;
+                    }
+                    let imported =
+                        engine.import_payload_json(&req.payload_json, EnginePayloadKind::Config);
+                    handle.note_engine_changed();
+                    imported?;
+                    if let Err(err) = engine.apply_neuron_cap(limits.max_total_neurons) {
+                        *engine = restore_persisted_engine(&handle, previous_spec)?;
+                        return Err(err);
+                    }
+                }
+                handle.note_engine_changed();
+
+                let snapshot_json = engine.export_snapshot_json()?;
+                {
+                    let status = engine.status();
+                    let activity = engine.activity();
+                    *handle.status_cache.blocking_write() = status;
+                    *handle.activity_cache.blocking_write() = activity;
+                }
+                {
+                    let mut manifest = handle.manifest.blocking_write();
+                    manifest.updated_at_ms = now_ms();
+                    manifest.engine = engine.spec().clone();
+                    manifest.desired_running = req.auto_start.unwrap_or(false);
+                    manifest.last_saved_at_ms = Some(now_ms());
+                }
+
+                handle
+                    .running
+                    .store(req.auto_start.unwrap_or(false), Ordering::SeqCst);
+                let persisted = persist_handle_files(
+                    &handle,
+                    &snapshot_json,
+                    req.replace_baseline.unwrap_or(false),
+                );
+                drop(engine);
+                persisted.map(|()| replaced)
+            })
+            .await
+            .context("workspace import task failed")??;
+        // Stepping resumes before the replaced network is freed.
+        drop(lease);
+        drop_off_lock(replaced).await;
+        drop(permit);
+        Ok(())
+    }
+}
+
 /// Import a workspace snapshot into a new engine without holding the
 /// workspace lease or its engine lock (the engine settings are read in a
 /// moment's lock). The result replaces the running engine under the lease.
@@ -3620,7 +4016,35 @@ fn prepare_workspace_snapshot(
     engine
         .apply_neuron_cap(max_total_neurons)
         .map_err(PrepareError::Refused)?;
+    control
+        .check()
+        .map_err(|cancelled| PrepareError::Refused(cancelled.into()))?;
     Ok(engine)
+}
+
+/// The workspace's baseline snapshot imported into a new engine (with the
+/// baseline file's identity) without the workspace lease or its engine lock;
+/// `None` without a baseline.
+fn prepare_workspace_baseline(
+    handle: &WorkspaceHandle,
+    control: &crate::runner::ImportControl,
+) -> anyhow::Result<Option<(RunnerEngine, Option<FileIdentity>)>> {
+    let Some(baseline_file) = open_file_if_exists(&handle.baseline_snapshot_path())? else {
+        return Ok(None);
+    };
+    let id = baseline_file.metadata().ok().map(|m| FileIdentity::of(&m));
+    let spec = handle
+        .engine
+        .lock()
+        .map_err(|_| anyhow!("workspace engine lock poisoned"))?
+        .spec()
+        .clone();
+    let prepared = RunnerEngine::prepare_snapshot_reader(
+        spec,
+        &mut std::io::BufReader::new(baseline_file),
+        control,
+    )?;
+    Ok(Some((prepared, id)))
 }
 
 /// Rebuild a workspace engine from its last persisted snapshot, used when an
@@ -3930,7 +4354,7 @@ fn drain_autosaves(handle: &WorkspaceHandle) {
 /// manifest's `updated_at_ms` read before the check: if it changed since,
 /// the in-memory manifest is newer and the disk one is retried next pass.
 fn refresh_from_disk_blocking(
-    handle: &WorkspaceHandle,
+    handle: &Arc<WorkspaceHandle>,
     memory_updated_at_ms: u64,
 ) -> anyhow::Result<()> {
     if handle.persist.in_flight.load(Ordering::SeqCst)
@@ -3993,14 +4417,14 @@ fn refresh_from_disk_blocking(
                 return Err(anyhow!("workspace engine lock poisoned"));
             }
         };
-        let control = handle.begin_import();
+        // Registered as a disk refresh: it shows in the workspace detail,
+        // never cancels a user import and the cancel route never cancels it.
+        let registration = ImportRegistration::begin(handle, WorkspaceImportKind::DiskRefresh);
         let prepared = RunnerEngine::prepare_snapshot_reader(
             spec,
             &mut std::io::BufReader::new(file),
-            &control,
-        );
-        handle.end_import(&control);
-        let prepared = prepared?;
+            registration.control(),
+        )?;
         let mut engine = match handle.engine.try_lock() {
             Ok(engine) => engine,
             Err(std::sync::TryLockError::WouldBlock) => return Ok(()),
@@ -4008,7 +4432,10 @@ fn refresh_from_disk_blocking(
                 return Err(anyhow!("workspace engine lock poisoned"));
             }
         };
+        registration.control().commit()?;
         let replaced = engine.install(prepared);
+        handle.note_engine_changed();
+        drop(registration);
         *handle.status_cache.blocking_write() = engine.status();
         *handle.activity_cache.blocking_write() = engine.activity();
         // Taken under the engine lock: an autosave captured before the
@@ -4870,6 +5297,304 @@ mod persistence_race_tests {
         tokio::time::sleep(Duration::from_millis(400)).await;
         assert!(!dir.exists(), "directory recreated");
         assert!(runtime.workspace_handle("alice", "gone").await.is_err());
+        runtime.shutdown().await;
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// A snapshot of a network unlike the test workspace's (`hidden` cells).
+    fn other_network_snapshot(hidden: usize) -> (String, usize) {
+        let spec = EngineSpec {
+            net: crate::config::NetworkConfig {
+                num_sensory_neurons: 3,
+                num_hidden_layers: 1,
+                num_hidden_per_layer_initial: hidden,
+                num_output_neurons: 2,
+                growth_enabled: false,
+                use_morphology: false,
+                ..crate::config::NetworkConfig::default()
+            },
+            ..EngineSpec::default()
+        };
+        let engine = RunnerEngine::new(spec).unwrap();
+        (
+            engine.export_snapshot_json().unwrap(),
+            engine.status().total_neurons,
+        )
+    }
+
+    fn snapshot_request(payload_json: String) -> WorkspaceImportRequest {
+        WorkspaceImportRequest {
+            payload_json,
+            kind: Some(EnginePayloadKind::Snapshot),
+            replace_baseline: None,
+            auto_start: None,
+            neuron_model: None,
+            learning_rule: None,
+        }
+    }
+
+    fn total_neurons(handle: &WorkspaceHandle) -> usize {
+        handle.engine.lock().unwrap().status().total_neurons
+    }
+
+    fn live_export(handle: &WorkspaceHandle) -> String {
+        handle
+            .engine
+            .lock()
+            .unwrap()
+            .export_snapshot_json()
+            .unwrap()
+    }
+
+    fn last_import_result(handle: &WorkspaceHandle) -> Option<String> {
+        lock_ignoring_poison(&handle.last_import)
+            .as_ref()
+            .map(|outcome| outcome.result.clone())
+    }
+
+    /// Hold the next import of `handle` between its build and its install.
+    fn gate_imports(handle: &WorkspaceHandle) -> Arc<ImportGate> {
+        let gate = Arc::new(ImportGate::default());
+        *lock_ignoring_poison(&handle.import_gate) = Some(gate.clone());
+        gate
+    }
+
+    /// The request is dropped once the build is done (a client or proxy
+    /// timeout) and the workspace stays busy for longer than the old 2 s
+    /// lease wait: the import still installs and persists.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn an_import_outlives_its_dropped_request_and_a_busy_workspace() {
+        let root = temp_root("import-detached");
+        let runtime = runtime_without_background(&root, 1000, u64::MAX).await;
+        let handle = workspace(&runtime, "det").await;
+        let (json, imported_neurons) = other_network_snapshot(23);
+        let before = total_neurons(&handle);
+        assert_ne!(before, imported_neurons);
+        let gate = gate_imports(&handle);
+        let request = {
+            let runtime = runtime.clone();
+            let json = json.clone();
+            tokio::spawn(async move {
+                runtime
+                    .import_workspace_json("alice", "det", snapshot_request(json))
+                    .await
+            })
+        };
+        gate.prepared.notified().await;
+        request.abort();
+        assert!(request.await.unwrap_err().is_cancelled());
+        let lease = runtime
+            .acquire_workspace_lease(&handle, Duration::from_secs(5))
+            .await
+            .unwrap();
+        gate.release.notify_one();
+        tokio::time::sleep(Duration::from_millis(2_500)).await;
+        assert_eq!(
+            total_neurons(&handle),
+            before,
+            "installed under a held lease"
+        );
+        drop(lease);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+        while last_import_result(&handle).as_deref() != Some("installed") {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the detached import did not install"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(total_neurons(&handle), imported_neurons);
+        let on_disk = std::fs::read_to_string(handle.latest_snapshot_path()).unwrap();
+        assert_eq!(
+            on_disk,
+            live_export(&handle),
+            "the import was not persisted"
+        );
+        assert!(handle.import_statuses().is_empty());
+        runtime.shutdown().await;
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// Once the cancel route answers `cancelled: true`, the import never
+    /// replaces the running network, even when its build had finished.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn an_acknowledged_cancel_leaves_the_running_network() {
+        let root = temp_root("import-cancel");
+        let runtime = runtime_without_background(&root, 1000, u64::MAX).await;
+        let handle = workspace(&runtime, "can").await;
+        let before = live_export(&handle);
+        let (json, _) = other_network_snapshot(23);
+        let gate = gate_imports(&handle);
+        let request = {
+            let runtime = runtime.clone();
+            tokio::spawn(async move {
+                runtime
+                    .import_workspace_json("alice", "can", snapshot_request(json))
+                    .await
+            })
+        };
+        gate.prepared.notified().await;
+        assert!(
+            runtime
+                .cancel_workspace_import("alice", "can")
+                .await
+                .unwrap()
+        );
+        gate.release.notify_one();
+        let err = request.await.unwrap().unwrap_err();
+        assert!(err.is::<crate::runner::ImportCancelled>(), "{err:#}");
+        assert_eq!(live_export(&handle), before);
+        assert_eq!(last_import_result(&handle).as_deref(), Some("cancelled"));
+        // Nothing left to cancel.
+        assert!(
+            !runtime
+                .cancel_workspace_import("alice", "can")
+                .await
+                .unwrap()
+        );
+        runtime.shutdown().await;
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// A workspace deleted while an import builds stays deleted: the import
+    /// fails, recreates no directory and installs nothing.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_workspace_deleted_during_an_import_stays_deleted() {
+        let root = temp_root("import-delete");
+        let runtime = runtime_without_background(&root, 1000, u64::MAX).await;
+        let handle = workspace(&runtime, "del").await;
+        let (json, _) = other_network_snapshot(23);
+        let gate = gate_imports(&handle);
+        let request = {
+            let runtime = runtime.clone();
+            tokio::spawn(async move {
+                runtime
+                    .import_workspace_json("alice", "del", snapshot_request(json))
+                    .await
+            })
+        };
+        gate.prepared.notified().await;
+        runtime.delete_workspace("alice", "del").await.unwrap();
+        assert!(!handle.dir.exists());
+        gate.release.notify_one();
+        let err = request.await.unwrap().unwrap_err();
+        assert!(err.is::<WorkspaceDeleted>(), "{err:#}");
+        assert!(!handle.dir.exists(), "the import recreated the workspace");
+        assert!(runtime.workspace_handle("alice", "del").await.is_err());
+        runtime.shutdown().await;
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// Reset lands while an import builds: the import refuses to install
+    /// over the newer engine instead of silently replacing it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn an_import_refuses_to_install_over_a_newer_engine() {
+        let root = temp_root("import-conflict");
+        let runtime = runtime_without_background(&root, 1000, u64::MAX).await;
+        let handle = workspace(&runtime, "cfl").await;
+        let (json, _) = other_network_snapshot(23);
+        let gate = gate_imports(&handle);
+        let request = {
+            let runtime = runtime.clone();
+            tokio::spawn(async move {
+                runtime
+                    .import_workspace_json("alice", "cfl", snapshot_request(json))
+                    .await
+            })
+        };
+        gate.prepared.notified().await;
+        *lock_ignoring_poison(&handle.import_gate) = None;
+        runtime
+            .control_workspace("alice", "cfl", WorkspaceControlAction::Reset)
+            .await
+            .unwrap();
+        let after_reset = live_export(&handle);
+        gate.release.notify_one();
+        let err = request.await.unwrap().unwrap_err();
+        assert!(err.is::<WorkspaceImportConflict>(), "{err:#}");
+        assert_eq!(live_export(&handle), after_reset);
+        runtime.shutdown().await;
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// The cancel route cancels user imports only; a disk refresh or a
+    /// Repeat/Reset never cancels a user import; a newer user import
+    /// supersedes an older one; a registration ends even when its import
+    /// unwinds.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn import_registrations_are_kept_apart_by_kind() {
+        let root = temp_root("import-kinds");
+        let runtime = runtime_without_background(&root, 1000, u64::MAX).await;
+        let handle = workspace(&runtime, "kind").await;
+        let user = ImportRegistration::begin(&handle, WorkspaceImportKind::User);
+        let baseline = ImportRegistration::begin(&handle, WorkspaceImportKind::Baseline);
+        let refresh = ImportRegistration::begin(&handle, WorkspaceImportKind::DiskRefresh);
+        assert!(
+            !user.control().is_cancelled(),
+            "a refresh or Reset cancelled a user import"
+        );
+        let kinds: Vec<_> = handle.import_statuses().iter().map(|s| s.kind).collect();
+        assert_eq!(
+            kinds,
+            [
+                WorkspaceImportKind::DiskRefresh,
+                WorkspaceImportKind::Baseline,
+                WorkspaceImportKind::User
+            ]
+        );
+        assert!(
+            runtime
+                .cancel_workspace_import("alice", "kind")
+                .await
+                .unwrap()
+        );
+        assert!(user.control().is_cancelled());
+        assert!(!baseline.control().is_cancelled() && !refresh.control().is_cancelled());
+
+        let older = ImportRegistration::begin(&handle, WorkspaceImportKind::User);
+        let newer = ImportRegistration::begin(&handle, WorkspaceImportKind::User);
+        assert!(older.control().is_cancelled() && !newer.control().is_cancelled());
+
+        let unwound = {
+            let handle = handle.clone();
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                let _registration = ImportRegistration::begin(&handle, WorkspaceImportKind::User);
+                panic!("the import failed");
+            }))
+        };
+        assert!(unwound.is_err());
+        drop((user, baseline, refresh, older, newer));
+        assert!(
+            handle.import_statuses().is_empty(),
+            "a registration was left behind"
+        );
+        runtime.shutdown().await;
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// An import with no memory headroom for the new engine is refused and
+    /// leaves the running network.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_import_without_memory_headroom_is_refused() {
+        let root = temp_root("import-memory");
+        let runtime = runtime_without_background(&root, 1000, u64::MAX).await;
+        let handle = workspace(&runtime, "mem").await;
+        let before = live_export(&handle);
+        let (json, _) = other_network_snapshot(23);
+        *lock_ignoring_poison(&runtime.import_admission.headroom_override) = Some(1 << 10);
+        let err = runtime
+            .import_workspace_json("alice", "mem", snapshot_request(json.clone()))
+            .await
+            .unwrap_err();
+        assert!(err.is::<ImportMemoryRefused>(), "{err:#}");
+        assert_eq!(live_export(&handle), before);
+        assert_eq!(last_import_result(&handle).as_deref(), Some("failed"));
+        *lock_ignoring_poison(&runtime.import_admission.headroom_override) = Some(u64::MAX);
+        runtime
+            .import_workspace_json("alice", "mem", snapshot_request(json))
+            .await
+            .unwrap();
+        assert_ne!(live_export(&handle), before);
         runtime.shutdown().await;
         let _ = std::fs::remove_dir_all(root);
     }

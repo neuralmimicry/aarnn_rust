@@ -6529,11 +6529,28 @@ async fn import_runtime_workspace(
         }
         Err(err) => neuron_cap_error_response(&err, entitlement.as_ref()).unwrap_or_else(|| {
             (
-                StatusCode::BAD_REQUEST,
+                import_error_status(&err),
                 Json(json!({ "error": err.to_string() })),
             )
                 .into_response()
         }),
+    }
+}
+
+/// HTTP status of a failed workspace import: a cancelled import or one that
+/// lost a race with another change is a conflict, a deleted workspace is
+/// gone, no memory for the new engine is a temporary refusal.
+fn import_error_status(err: &anyhow::Error) -> StatusCode {
+    if err.is::<aarnn_rust::runner::ImportCancelled>()
+        || err.is::<aarnn_rust::runtime::WorkspaceImportConflict>()
+    {
+        StatusCode::CONFLICT
+    } else if err.is::<aarnn_rust::runtime::WorkspaceDeleted>() {
+        StatusCode::GONE
+    } else if err.is::<aarnn_rust::runtime::ImportMemoryRefused>() {
+        StatusCode::SERVICE_UNAVAILABLE
+    } else {
+        StatusCode::BAD_REQUEST
     }
 }
 
