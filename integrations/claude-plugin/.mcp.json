@@ -1,0 +1,13 @@
+{
+  "mcpServers": {
+    "aarnn": {
+      "type": "stdio",
+      "command": "aarnn-mcp",
+      "args": ["--stdio"],
+      "env": {
+        "NM_AARNN_API_BASE": "${NM_AARNN_API_BASE:-http://127.0.0.1:8080}",
+        "NM_AARNN_API_TOKEN_FILE": "${NM_AARNN_API_TOKEN_FILE:-}"
+      }
+    }
+  }
+}

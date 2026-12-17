@@ -1,0 +1,11 @@
+{
+  "mcpServers": {
+    "aarnn": {
+      "type": "http",
+      "url": "https://aarnn.neuralmimicry.ai/mcp",
+      "oauth": {
+        "clientId": "aarnn-mcp"
+      }
+    }
+  }
+}

@@ -379,6 +379,14 @@ jobs:
         # proof. Runs on both architectures.
         run: cargo test --locked -p aarnn-experiment --features mock
 
+      - name: Run MCP server tests
+        # crates/aarnn-mcp (the MCP server over stdio and streamable HTTP,
+        # the agent tool registry with scopes, risk classes, approvals and
+        # audit, and the experiment chat over Gail). The tests run the MCP
+        # protocol in memory and over loopback HTTP against the mock engine,
+        # and the Gail client against a local stand-in: no network.
+        run: cargo test --locked -p aarnn-mcp --features mock
+
       - name: Run AMES web service tests
         # crates/aarnn-ames-web is a workspace crate outside the default
         # members. Its tests drive the HTTP API against the contract (auth on
