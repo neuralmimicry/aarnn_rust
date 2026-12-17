@@ -399,22 +399,41 @@ mod libm_model_path_tests {
     /// feeds a value back into a network.
     const RENDERING_ONLY: [&str; 2] = ["ui.rs", "ui"];
 
-    /// Path crates linked into the library, scanned like `src/` (their
-    /// files named `crates/<crate>/<file>`). Every `path = "crates/..."`
-    /// dependency in Cargo.toml is here or in [`EXEMPT_CRATES`].
-    const SCANNED_CRATES: [&str; 2] = ["aarnn-aer-legacy", "nm-gpu"];
+    /// Path dependencies (directories relative to the manifest) linked
+    /// into the library, scanned like `src/` (their files named
+    /// `<path>/<file>`). Every `path = "..."` dependency in Cargo.toml is
+    /// here or in [`EXEMPT_CRATES`].
+    const SCANNED_CRATES: [&str; 2] = ["crates/aarnn-aer-legacy", "crates/nm-gpu"];
 
-    /// Linked path crates outside the scan, with the reason.
-    const EXEMPT_CRATES: [(&str, &str); 1] = [(
-        "aarnn-fpaa-orchestrator",
-        "runs on its own thread against analogue hardware (or a model of \
+    /// Path dependencies outside the scan, with the reason.
+    const EXEMPT_CRATES: [(&str, &str); 4] = [
+        (
+            "crates/aarnn-fpaa-orchestrator",
+            "runs on its own thread against analogue hardware (or a model of \
          its measured error); its commands reach a network only as \
          layer-rhythm field events applied at a tick boundary and appended \
          to the replay log with the tick they were applied at, and a replay \
          admits that log without the orchestrator (src/fpaa_link.rs): a \
          run's reproducibility rests on the log, not on the orchestrator's \
          maths or thread timing",
-    )];
+        ),
+        (
+            "aarnn_biox6_exporter",
+            "used only by the binaries (the export command and the web UI) to \
+             write bioprinter exports and previews of a snapshot; nothing it \
+             computes is fed back into a network",
+        ),
+        (
+            "third_party/ibverbs-sys",
+            "FFI bindings for the RDMA transport (a [patch.crates-io] entry \
+             behind the `rdma` feature): moves bytes, computes no model value",
+        ),
+        (
+            "third_party/mpi-sys",
+            "FFI bindings for the MPI transport (a [patch.crates-io] entry): \
+             moves bytes, computes no model value",
+        ),
+    ];
 
     /// Every `.rs` file under `root` except [`RENDERING_ONLY`] (relative to
     /// `src/`), named `prefix` + its path relative to `root`.
@@ -449,17 +468,18 @@ mod libm_model_path_tests {
     fn model_sources() -> Vec<(String, String)> {
         let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
         let mut sources = rust_sources_under(&manifest.join("src"), "");
-        for name in SCANNED_CRATES {
+        for path in SCANNED_CRATES {
             sources.extend(rust_sources_under(
-                &manifest.join("crates").join(name).join("src"),
-                &format!("crates/{name}/"),
+                &manifest.join(path).join("src"),
+                &format!("{path}/"),
             ));
         }
         sources.sort();
         sources
     }
 
-    /// Round-5 review item 9: a path crate linked into the library is
+    /// Round-5 review item 9 (round 6 E): every path dependency in
+    /// Cargo.toml (`crates/`, the exporter, the patched sys crates) is
     /// either scanned for std transcendentals or exempt with a reason.
     #[test]
     fn every_linked_path_crate_is_scanned_or_exempt() {
@@ -467,26 +487,32 @@ mod libm_model_path_tests {
             std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml"),
         )
         .expect("read Cargo.toml");
+        // Dependency paths are directories; the [lib] and [[bin]] targets
+        // name `.rs` files.
         let linked: Vec<&str> = manifest
-            .split("path = \"crates/")
-            .skip(1)
+            .lines()
+            .filter(|line| !line.trim_start().starts_with('#'))
+            .flat_map(|line| line.split("path = \"").skip(1))
             .filter_map(|rest| rest.split('"').next())
+            .filter(|path| !path.ends_with(".rs"))
             .collect();
-        assert!(linked.contains(&"aarnn-fpaa-orchestrator"), "{linked:?}");
-        for name in &linked {
+        for expected in ["crates/aarnn-fpaa-orchestrator", "aarnn_biox6_exporter"] {
+            assert!(linked.contains(&expected), "{expected}: {linked:?}");
+        }
+        for path in &linked {
             assert!(
-                SCANNED_CRATES.contains(name) || EXEMPT_CRATES.iter().any(|(n, _)| n == name),
-                "{name} is linked but neither scanned nor exempt"
+                SCANNED_CRATES.contains(path) || EXEMPT_CRATES.iter().any(|(p, _)| p == path),
+                "{path} is linked but neither scanned nor exempt"
             );
         }
         let names: Vec<String> = model_sources().into_iter().map(|(name, _)| name).collect();
-        for name in SCANNED_CRATES {
-            assert!(linked.contains(&name), "{name} is no longer linked");
+        for path in SCANNED_CRATES {
+            assert!(linked.contains(&path), "{path} is no longer linked");
             assert!(
                 names
                     .iter()
-                    .any(|file| file.starts_with(&format!("crates/{name}/"))),
-                "{name} not scanned"
+                    .any(|file| file.starts_with(&format!("{path}/"))),
+                "{path} not scanned"
             );
         }
     }

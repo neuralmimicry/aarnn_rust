@@ -296,8 +296,9 @@ short-term-plasticity release instead of the release of the frame its delay
 reads, filter layer 0's synaptic current without its drives, give layer-0 cells
 without a sensory route no input and sum in another order, so they stay off
 until a bitwise test over real delayed synapses certifies them. The slow
-maintenance pass (synaptic scaling, Dale) marks the device weight copies stale,
-so device learning continues from the maintained matrices. AARNN hidden-layer
+maintenance pass (synaptic scaling, Dale) and the structural Dale pass mark the
+device weight copies stale, so device learning continues from the maintained
+matrices. AARNN hidden-layer
 accumulation without morphology always runs on the CPU: the dense device route has no term for the recurrent
 currents or layer 0's theta, perceptual-error and random-energy drives. So
 does its output accumulation without morphology, which reads the last hidden
