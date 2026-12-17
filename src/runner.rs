@@ -30016,6 +30016,18 @@ mod tests {
                 device.neuromod_ach = 2.5;
                 cpu.neuromod_ach = 2.5;
             }
+            if matches!(case.model, NeuronModel::Izh(_)) {
+                // Izhikevich cells need about ten times LIF's input current
+                // to fire with these weights (silent otherwise).
+                for runner in [&mut device, &mut cpu] {
+                    runner.w_in.mapv_inplace(|w| w * 10.0);
+                    for w in runner.w_hh_fwd.iter_mut().chain(runner.w_hh_bwd.iter_mut()) {
+                        w.mapv_inplace(|w| w * 10.0);
+                    }
+                    runner.w_out.mapv_inplace(|w| w * 10.0);
+                    runner.mark_cl_weight_matrices_dirty();
+                }
+            }
             // Morphology evolves on the stepping thread: in the background
             // (the UI build's default) its results land at a step that
             // depends on timing, so the two runners would diverge.
