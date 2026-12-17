@@ -254,57 +254,211 @@ impl Default for SafetyConfig {
         }
     }
 }
+/// Floor-mode stops that may sit instead of relaxing.
+const SITTABLE: [&str; 6] = [
+    "link_loss",
+    "link_fault",
+    "battery_low",
+    "battery_stale",
+    "out_of_range",
+    "non_finite",
+];
+
 impl SafetyConfig {
+    /// Every field must lie inside a safe range (NaN fails every check).
     pub fn validate(&self) -> Result<(), String> {
-        let positive = [
-            self.dead_man_ms,
-            self.watchdog_ms,
-            self.imu_stale_ms,
-            self.battery_stale_ms,
-            self.tilt_stand_deg,
-            self.tilt_floor_deg,
-            self.out_of_range_ms,
-            self.wake_s,
-            self.sit_s,
+        let ranges: [(&str, f64, f64, f64); 23] = [
+            ("dead_man_ms", self.dead_man_ms, 20., 1000.),
+            ("watchdog_ms", self.watchdog_ms, 20., 1000.),
+            ("imu_stale_ms", self.imu_stale_ms, 20., 1000.),
+            // The battery is read every 500 ms.
+            ("battery_stale_ms", self.battery_stale_ms, 1000., 10000.),
+            ("load_min_v", self.load_min_v, 5.5, 8.4),
+            ("pi_min_v", self.pi_min_v, 5.5, 8.4),
+            ("arm_min_v", self.arm_min_v, 5.5, 8.4),
+            ("battery_debounce_ms", self.battery_debounce_ms, 0., 5000.),
+            ("tilt_stand_deg", self.tilt_stand_deg, 2., 60.),
+            ("tilt_floor_deg", self.tilt_floor_deg, 5., 60.),
+            ("free_fall_g", self.free_fall_g, 0.1, 0.8),
+            ("free_fall_ms", self.free_fall_ms, 10., 500.),
+            (
+                "out_of_range_margin_deg",
+                self.out_of_range_margin_deg,
+                0.,
+                30.,
+            ),
+            ("out_of_range_ms", self.out_of_range_ms, 2., 500.),
+            ("warn_s", self.warn_s, 0.5, 10.),
+            ("stagger_s", self.stagger_s, 0.05, 2.),
+            ("hold_s", self.hold_s, 0.2, 10.),
+            ("wake_s", self.wake_s, 0.5, 30.),
+            ("sit_s", self.sit_s, 0.5, 30.),
+            ("min_stand_s", self.min_stand_s, 30., 3600.),
+            (
+                "stand.max_velocity_dps",
+                self.stand.max_velocity_dps,
+                1.,
+                360.,
+            ),
+            (
+                "floor.max_velocity_dps",
+                self.floor.max_velocity_dps,
+                1.,
+                360.,
+            ),
+            ("sit.max_velocity_dps", self.sit.max_velocity_dps, 1., 360.),
         ];
-        if !positive.iter().all(|v| v.is_finite() && *v > 0.) {
-            return Err("safety timings and limits must be positive".into());
-        }
-        if self.dead_man_ms > 1000. || self.watchdog_ms > 1000. || self.imu_stale_ms > 1000. {
-            return Err("dead-man, watchdog and IMU timeouts are capped at 1 s".into());
-        }
-        if self.tilt_floor_deg > 60. || self.tilt_stand_deg > self.tilt_floor_deg {
-            return Err("tilt limits".into());
-        }
-        if !(5.5..=8.4).contains(&self.load_min_v)
-            || !(5.5..=8.4).contains(&self.pi_min_v)
-            || self.arm_min_v < self.load_min_v
-        {
-            return Err("battery thresholds".into());
-        }
-        for m in [self.stand, self.floor, self.sit] {
-            if !(m.max_velocity_dps > 0.
-                && m.max_velocity_dps <= 360.
-                && m.max_accel_dps2 > 0.
-                && m.max_accel_dps2 <= 20000.)
-            {
-                return Err("motion limits".into());
+        for (name, v, lo, hi) in ranges {
+            if !(lo..=hi).contains(&v) {
+                return Err(format!("safety {name} = {v} outside {lo}..={hi}"));
             }
         }
-        let known = [
-            "link_loss",
-            "link_fault",
-            "battery_low",
-            "battery_stale",
-            "out_of_range",
-            "non_finite",
-        ];
-        if let Some(bad) = self.sit_on.iter().find(|s| !known.contains(&s.as_str())) {
+        for (name, m) in [
+            ("stand", self.stand),
+            ("floor", self.floor),
+            ("sit", self.sit),
+        ] {
+            if !(10. ..=20000.).contains(&m.max_accel_dps2) {
+                return Err(format!(
+                    "safety {name}.max_accel_dps2 = {} outside 10..=20000",
+                    m.max_accel_dps2
+                ));
+            }
+        }
+        if self.tilt_stand_deg > self.tilt_floor_deg {
+            return Err("safety tilt_stand_deg must not exceed tilt_floor_deg".into());
+        }
+        if self.arm_min_v < self.load_min_v || self.arm_min_v < self.pi_min_v {
+            return Err("safety arm_min_v must be at least load_min_v and pi_min_v".into());
+        }
+        if let Some(bad) = self.sit_on.iter().find(|s| !SITTABLE.contains(&s.as_str())) {
             return Err(format!(
                 "{bad} cannot sit: only causes that leave the body under control may"
             ));
         }
         Ok(())
+    }
+    /// SHA-256 of the canonical JSON (recorded with a stand acceptance).
+    pub fn digest(&self) -> String {
+        use sha2::{Digest, Sha256};
+        let bytes = serde_json::to_vec(self).unwrap_or_default();
+        Sha256::digest(&bytes)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect()
+    }
+    /// Is this config at least as strict as `base` in every field? Floor
+    /// mode may only run under settings no looser than the stand session
+    /// that unlocked it. Lists every loosened field.
+    pub fn at_least_as_strict_as(&self, base: &SafetyConfig) -> Result<(), String> {
+        let mut loose = Vec::new();
+        // Smaller is stricter.
+        let at_most = [
+            ("dead_man_ms", self.dead_man_ms, base.dead_man_ms),
+            ("watchdog_ms", self.watchdog_ms, base.watchdog_ms),
+            ("imu_stale_ms", self.imu_stale_ms, base.imu_stale_ms),
+            (
+                "battery_stale_ms",
+                self.battery_stale_ms,
+                base.battery_stale_ms,
+            ),
+            (
+                "battery_debounce_ms",
+                self.battery_debounce_ms,
+                base.battery_debounce_ms,
+            ),
+            ("tilt_stand_deg", self.tilt_stand_deg, base.tilt_stand_deg),
+            ("tilt_floor_deg", self.tilt_floor_deg, base.tilt_floor_deg),
+            ("free_fall_ms", self.free_fall_ms, base.free_fall_ms),
+            (
+                "out_of_range_margin_deg",
+                self.out_of_range_margin_deg,
+                base.out_of_range_margin_deg,
+            ),
+            (
+                "out_of_range_ms",
+                self.out_of_range_ms,
+                base.out_of_range_ms,
+            ),
+            (
+                "stand.max_velocity_dps",
+                self.stand.max_velocity_dps,
+                base.stand.max_velocity_dps,
+            ),
+            (
+                "stand.max_accel_dps2",
+                self.stand.max_accel_dps2,
+                base.stand.max_accel_dps2,
+            ),
+            (
+                "floor.max_velocity_dps",
+                self.floor.max_velocity_dps,
+                base.floor.max_velocity_dps,
+            ),
+            (
+                "floor.max_accel_dps2",
+                self.floor.max_accel_dps2,
+                base.floor.max_accel_dps2,
+            ),
+            (
+                "sit.max_velocity_dps",
+                self.sit.max_velocity_dps,
+                base.sit.max_velocity_dps,
+            ),
+            (
+                "sit.max_accel_dps2",
+                self.sit.max_accel_dps2,
+                base.sit.max_accel_dps2,
+            ),
+        ];
+        for (name, now, was) in at_most {
+            if now > was || now.is_nan() || was.is_nan() {
+                loose.push(format!("{name} {was} -> {now}"));
+            }
+        }
+        // Larger is stricter.
+        let at_least = [
+            ("load_min_v", self.load_min_v, base.load_min_v),
+            ("pi_min_v", self.pi_min_v, base.pi_min_v),
+            ("arm_min_v", self.arm_min_v, base.arm_min_v),
+            ("free_fall_g", self.free_fall_g, base.free_fall_g),
+            ("warn_s", self.warn_s, base.warn_s),
+            ("stagger_s", self.stagger_s, base.stagger_s),
+            ("hold_s", self.hold_s, base.hold_s),
+            ("wake_s", self.wake_s, base.wake_s),
+            ("min_stand_s", self.min_stand_s, base.min_stand_s),
+        ];
+        for (name, now, was) in at_least {
+            if now < was || now.is_nan() || was.is_nan() {
+                loose.push(format!("{name} {was} -> {now}"));
+            }
+        }
+        // No clear "stricter" direction: must be unchanged.
+        if self.sit_s != base.sit_s {
+            loose.push(format!("sit_s {} -> {}", base.sit_s, self.sit_s));
+        }
+        let (mut a, mut b) = (self.sit_on.clone(), base.sit_on.clone());
+        a.sort();
+        a.dedup();
+        b.sort();
+        b.dedup();
+        if a != b {
+            loose.push(format!("sit_on {b:?} -> {a:?}"));
+        }
+        if self.inactive_joint != base.inactive_joint {
+            loose.push(format!(
+                "inactive_joint {:?} -> {:?}",
+                base.inactive_joint, self.inactive_joint
+            ));
+        }
+        if loose.is_empty() {
+            Ok(())
+        } else {
+            Err(format!(
+                "safety settings looser than the accepted stand session: {}",
+                loose.join(", ")
+            ))
+        }
     }
 }
 
@@ -876,6 +1030,48 @@ impl Supervisor {
         }
         d
     }
+    /// Every precondition of an arm request, without arming.
+    pub fn check_arm(&self, mode: Mode, confirm: &str) -> Result<(), String> {
+        if !matches!(self.state, State::Disarmed | State::Shadow) {
+            return Err(format!("cannot arm from {}", self.state.name()));
+        }
+        if confirm != mode.phrase() {
+            return Err(format!(
+                "type the confirmation phrase exactly: {}",
+                mode.phrase()
+            ));
+        }
+        let g = &self.gate;
+        if !g.hw_ok {
+            return Err("hardware fault or watchdog latched".into());
+        }
+        if g.button {
+            return Err("e-stop button pressed".into());
+        }
+        if !g.link_ok {
+            return Err("no live engine link (dead-man)".into());
+        }
+        if !g.imu_ok {
+            return Err("IMU not fresh or the body is not level".into());
+        }
+        match g.battery {
+            Some((load, pi)) if load >= self.cfg.arm_min_v && pi >= self.cfg.arm_min_v => {}
+            Some((load, pi)) => {
+                return Err(format!(
+                    "battery too low to start: load {load:.2} V, Pi {pi:.2} V (need {:.1} V)",
+                    self.cfg.arm_min_v
+                ));
+            }
+            None => return Err("no fresh battery reading".into()),
+        }
+        if mode == Mode::Floor {
+            if !self.stand_accepted {
+                return Err("floor mode needs a clean stand-mode session on this calibration first (accept-stand)".into());
+            }
+            self.floor_ready.clone()?;
+        }
+        Ok(())
+    }
     /// An operator request (local control socket only). Returns a message.
     pub fn request(&mut self, r: &Request, now: f64) -> Result<String, String> {
         let result = self.apply(r, now);
@@ -891,44 +1087,7 @@ impl Supervisor {
     fn apply(&mut self, r: &Request, now: f64) -> Result<String, String> {
         match r {
             Request::Arm { mode, confirm } => {
-                if !matches!(self.state, State::Disarmed | State::Shadow) {
-                    return Err(format!("cannot arm from {}", self.state.name()));
-                }
-                if confirm != mode.phrase() {
-                    return Err(format!(
-                        "type the confirmation phrase exactly: {}",
-                        mode.phrase()
-                    ));
-                }
-                let g = &self.gate;
-                if !g.hw_ok {
-                    return Err("hardware fault or watchdog latched".into());
-                }
-                if g.button {
-                    return Err("e-stop button pressed".into());
-                }
-                if !g.link_ok {
-                    return Err("no live engine link (dead-man)".into());
-                }
-                if !g.imu_ok {
-                    return Err("IMU not fresh or the body is not level".into());
-                }
-                match g.battery {
-                    Some((load, pi)) if load >= self.cfg.arm_min_v && pi >= self.cfg.arm_min_v => {}
-                    Some((load, pi)) => {
-                        return Err(format!(
-                            "battery too low to start: load {load:.2} V, Pi {pi:.2} V (need {:.1} V)",
-                            self.cfg.arm_min_v
-                        ));
-                    }
-                    None => return Err("no fresh battery reading".into()),
-                }
-                if *mode == Mode::Floor {
-                    if !self.stand_accepted {
-                        return Err("floor mode needs a clean stand-mode session on this calibration first (accept-stand)".into());
-                    }
-                    self.floor_ready.clone()?;
-                }
+                self.check_arm(*mode, confirm)?;
                 self.pos = self.safe;
                 self.vel = [0.; JOINTS];
                 self.set_state(
@@ -1224,5 +1383,100 @@ mod tests {
         let mut c = SafetyConfig::default();
         c.floor.max_velocity_dps = 1000.;
         assert!(c.validate().is_err());
+    }
+    #[test]
+    fn every_safety_field_is_bounded() {
+        // Each override alone must be refused (the review's examples first:
+        // min_stand_s 0 unlocked floor mode, stagger_s 0 overflowed).
+        let cases: &[(&str, serde_json::Value)] = &[
+            ("min_stand_s", 0.into()),
+            ("stagger_s", 0.into()),
+            ("stagger_s", (-1.).into()),
+            ("hold_s", 0.into()),
+            ("warn_s", 0.into()),
+            ("warn_s", 1e6.into()),
+            ("free_fall_g", 0.into()),
+            ("free_fall_g", 2.into()),
+            ("free_fall_ms", 0.into()),
+            ("free_fall_ms", 1e5.into()),
+            ("battery_debounce_ms", (-5.).into()),
+            ("battery_debounce_ms", 1e6.into()),
+            ("battery_stale_ms", 1e9.into()),
+            ("battery_stale_ms", 100.into()),
+            ("out_of_range_margin_deg", 90.into()),
+            ("out_of_range_margin_deg", (-1.).into()),
+            ("out_of_range_ms", 1e5.into()),
+            ("dead_man_ms", 1.into()),
+            ("watchdog_ms", 1.into()),
+            ("imu_stale_ms", 5000.into()),
+            ("wake_s", 0.into()),
+            ("sit_s", 1e4.into()),
+            ("tilt_stand_deg", 0.5.into()),
+            ("tilt_floor_deg", 90.into()),
+            ("load_min_v", 3.into()),
+            ("arm_min_v", 6.into()),
+            ("min_stand_s", 1e9.into()),
+        ];
+        for (field, value) in cases {
+            let c: SafetyConfig =
+                serde_json::from_value(serde_json::json!({ *field: value.clone() })).unwrap();
+            assert!(c.validate().is_err(), "{field} = {value} accepted");
+        }
+        for name in ["stand", "floor", "sit"] {
+            for m in [
+                serde_json::json!({"max_velocity_dps": 0.5, "max_accel_dps2": 100.}),
+                serde_json::json!({"max_velocity_dps": 100., "max_accel_dps2": 1.}),
+                serde_json::json!({"max_velocity_dps": 100., "max_accel_dps2": 1e6}),
+            ] {
+                let c: SafetyConfig =
+                    serde_json::from_value(serde_json::json!({ name: m })).unwrap();
+                assert!(c.validate().is_err(), "{name} {m}");
+            }
+        }
+        let c = SafetyConfig {
+            min_stand_s: f64::NAN,
+            ..SafetyConfig::default()
+        };
+        assert!(c.validate().is_err());
+    }
+    #[test]
+    fn strictness_compares_every_field() {
+        let base = SafetyConfig::default();
+        assert!(base.at_least_as_strict_as(&base).is_ok());
+        let stricter = SafetyConfig {
+            dead_man_ms: 150.,
+            tilt_floor_deg: 30.,
+            arm_min_v: 7.4,
+            min_stand_s: 120.,
+            ..SafetyConfig::default()
+        };
+        stricter.at_least_as_strict_as(&base).unwrap();
+        assert!(base.at_least_as_strict_as(&stricter).is_err());
+        for loose in [
+            SafetyConfig {
+                tilt_floor_deg: 40.,
+                ..SafetyConfig::default()
+            },
+            SafetyConfig {
+                free_fall_g: 0.3,
+                ..SafetyConfig::default()
+            },
+            SafetyConfig {
+                stagger_s: 0.1,
+                ..SafetyConfig::default()
+            },
+            SafetyConfig {
+                inactive_joint: InactiveJoint::Relax,
+                ..SafetyConfig::default()
+            },
+            SafetyConfig {
+                sit_on: vec!["link_loss".into()],
+                ..SafetyConfig::default()
+            },
+        ] {
+            assert!(loose.at_least_as_strict_as(&base).is_err(), "{loose:?}");
+        }
+        assert_ne!(base.digest(), stricter.digest());
+        assert_eq!(base.digest(), SafetyConfig::default().digest());
     }
 }

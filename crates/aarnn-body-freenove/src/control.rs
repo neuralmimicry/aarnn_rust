@@ -13,17 +13,24 @@
 //! safety state. Adding a remote arm path is a separate, reviewed change.
 //!
 //! `aarnn-freenove arm` additionally refuses to run without an interactive
-//! terminal and asks the person at the robot to type the mode's phrase.
+//! terminal and asks the person at the robot to type the mode's phrase;
+//! floor arming also needs the one-time presence code that only the robot
+//! itself shows (`Bridge::presence_challenge`).
+//!
+//! One process at a time owns the hardware: `run`, `relax` and the
+//! calibration tools take an exclusive lock on `hardware.lock` in the state
+//! directory before touching the bus, and refuse to start while it is held.
 use crate::{
     bridge::{BrainLink, Bridge, HardwarePort},
-    safety::{Request, State},
+    safety::{Request, SafetyConfig, State, Trigger},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
-    io::{BufRead, BufReader, Write},
+    fs::{File, OpenOptions, TryLockError},
+    io::{BufRead, BufReader, Read, Seek, Write},
     os::unix::{
-        fs::{MetadataExt, PermissionsExt},
+        fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
         net::UnixStream as StdUnixStream,
     },
     path::{Path, PathBuf},
@@ -45,14 +52,30 @@ pub const REMOTE_ARM: bool = false;
 
 pub const SOCKET_NAME: &str = "control.sock";
 pub const STAND_FILE: &str = "stand-accepted.json";
+pub const LOCK_NAME: &str = "hardware.lock";
 
-/// One wire request: `{"cmd":"status"}` or a safety request
-/// (`{"cmd":"arm","mode":"stand","confirm":"ARM STAND"}`, `disarm`, `estop`,
-/// `reset`, `{"cmd":"shadow","on":true}`, `accept_stand`).
+/// Write one line to stderr without ever panicking (`eprintln!` panics when
+/// stderr is gone, for example after the terminal hung up).
+pub fn log_line(line: &str) {
+    let mut e = std::io::stderr().lock();
+    let _ = e.write_all(line.as_bytes());
+    let _ = e.write_all(b"\n");
+    let _ = e.flush();
+}
+
+/// One wire request: `{"cmd":"status"}`, `{"cmd":"presence"}` (start a
+/// floor-arm presence challenge) or a safety request
+/// (`{"cmd":"arm","mode":"stand","confirm":"ARM STAND"}`, floor arming with
+/// `"presence":"CODE"`, `disarm`, `estop`, `reset`,
+/// `{"cmd":"shadow","on":true}`, `accept_stand`).
 #[derive(Debug, Clone, PartialEq)]
 pub enum ControlRequest {
     Status,
-    Safety(Request),
+    Presence,
+    Safety {
+        request: Request,
+        presence: Option<String>,
+    },
 }
 impl ControlRequest {
     pub fn parse(line: &str) -> Result<Self, String> {
@@ -60,9 +83,89 @@ impl ControlRequest {
         if v["cmd"] == "status" {
             return Ok(Self::Status);
         }
+        if v["cmd"] == "presence" {
+            return Ok(Self::Presence);
+        }
+        let presence = v["presence"].as_str().map(str::to_string);
         serde_json::from_value::<Request>(v)
-            .map(Self::Safety)
+            .map(|request| Self::Safety { request, presence })
             .map_err(|e| format!("bad request: {e}"))
+    }
+    pub fn safety(request: Request) -> Self {
+        Self::Safety {
+            request,
+            presence: None,
+        }
+    }
+}
+
+/// The exclusive hardware lock (an `flock` on `hardware.lock`, released by
+/// the kernel when the process ends however it ends). The file holds the
+/// owner's PID for the error message.
+#[derive(Debug)]
+pub struct HardwareLock {
+    _file: File,
+    pub path: PathBuf,
+}
+/// Result of trying the hardware lock.
+#[derive(Debug)]
+pub enum LockAttempt {
+    Acquired(HardwareLock),
+    Held { pid: Option<u32> },
+}
+/// Try the hardware lock once.
+pub fn try_lock_hardware(state_dir: &Path) -> Result<LockAttempt, String> {
+    let path = state_dir.join(LOCK_NAME);
+    let mut file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(&path)
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    match file.try_lock() {
+        Ok(()) => {
+            let _ = file.set_len(0);
+            let _ = file.rewind();
+            let _ = writeln!(file, "{}", std::process::id());
+            let _ = file.flush();
+            Ok(LockAttempt::Acquired(HardwareLock { _file: file, path }))
+        }
+        Err(TryLockError::WouldBlock) => {
+            let mut text = String::new();
+            let _ = file.read_to_string(&mut text);
+            Ok(LockAttempt::Held {
+                pid: text.trim().parse().ok(),
+            })
+        }
+        Err(TryLockError::Error(e)) => Err(format!("{}: {e}", path.display())),
+    }
+}
+fn held_message(pid: Option<u32>) -> String {
+    format!(
+        "the hardware is in use by {} (a running bridge, the systemd service, a calibration tool or a guard finishing its relax): stop it first",
+        pid.map_or("another process".to_string(), |p| format!("pid {p}"))
+    )
+}
+/// Take the hardware lock or explain who holds it.
+pub fn lock_hardware(state_dir: &Path) -> Result<HardwareLock, String> {
+    match try_lock_hardware(state_dir)? {
+        LockAttempt::Acquired(l) => Ok(l),
+        LockAttempt::Held { pid } => Err(held_message(pid)),
+    }
+}
+/// Take the hardware lock, waiting up to `timeout` for its holder to exit.
+pub fn lock_hardware_wait(state_dir: &Path, timeout: Duration) -> Result<HardwareLock, String> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        match try_lock_hardware(state_dir)? {
+            LockAttempt::Acquired(l) => return Ok(l),
+            LockAttempt::Held { pid } if Instant::now() >= deadline => {
+                return Err(held_message(pid));
+            }
+            LockAttempt::Held { .. } => std::thread::sleep(Duration::from_millis(20)),
+        }
     }
 }
 
@@ -90,24 +193,48 @@ pub fn ensure_state_dir(dir: &Path) -> Result<(), String> {
         .map_err(|e| format!("{}: {e}", dir.display()))
 }
 
+/// A clean stand session, accepted for one calibration under one set of
+/// safety settings.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct StandAcceptance {
     pub calibration_digest: String,
     pub clean_stand_s: f64,
     pub accepted_unix_s: f64,
+    /// The safety settings the stand session ran under, and their digest.
+    pub safety: SafetyConfig,
+    pub safety_digest: String,
 }
 
-/// Has a clean stand session been accepted for this calibration?
-pub fn stand_accepted(state_dir: &Path, calibration_digest: &str) -> bool {
-    std::fs::read(state_dir.join(STAND_FILE))
-        .ok()
-        .and_then(|b| serde_json::from_slice::<StandAcceptance>(&b).ok())
-        .is_some_and(|a| a.calibration_digest == calibration_digest)
+/// Does an accepted stand session unlock floor mode for this calibration
+/// under these safety settings? They must be the same or stricter than the
+/// stand session's (an older file without them does not count).
+pub fn stand_accepted(
+    state_dir: &Path,
+    calibration_digest: &str,
+    safety: &SafetyConfig,
+) -> Result<(), String> {
+    let path = state_dir.join(STAND_FILE);
+    let bytes = std::fs::read(&path).map_err(|_| "no stand session accepted yet".to_string())?;
+    let a: StandAcceptance = serde_json::from_slice(&bytes).map_err(|e| {
+        format!(
+            "{}: {e} (re-run and accept a stand session)",
+            path.display()
+        )
+    })?;
+    if a.calibration_digest != calibration_digest {
+        return Err("the stand session was accepted on a different calibration".into());
+    }
+    if a.safety.digest() != a.safety_digest {
+        return Err(format!("{}: safety digest mismatch", path.display()));
+    }
+    a.safety.validate()?;
+    safety.at_least_as_strict_as(&a.safety)
 }
 pub fn persist_stand(
     state_dir: &Path,
     calibration_digest: &str,
     clean_stand_s: f64,
+    safety: &SafetyConfig,
 ) -> Result<(), String> {
     let a = StandAcceptance {
         calibration_digest: calibration_digest.into(),
@@ -116,6 +243,8 @@ pub fn persist_stand(
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs_f64())
             .unwrap_or(0.),
+        safety: safety.clone(),
+        safety_digest: safety.digest(),
     };
     let path = state_dir.join(STAND_FILE);
     let tmp = path.with_extension("json.tmp");
@@ -129,10 +258,13 @@ pub fn persist_stand(
 
 /// Serve the control socket until `stop` is set. Runs on the async runtime;
 /// it only forwards requests to the control loop and never touches the bus.
+/// An e-stop never waits in the request queue: it sets `estop`, which the
+/// control loop checks every frame.
 pub async fn serve(
     path: PathBuf,
     tx: SyncSender<ControlMsg>,
     stop: Arc<AtomicBool>,
+    estop: Arc<AtomicBool>,
 ) -> Result<(), String> {
     if path.exists() {
         if StdUnixStream::connect(&path).is_ok() {
@@ -160,6 +292,7 @@ pub async fn serve(
             _ => continue,
         }
         let tx = tx.clone();
+        let estop = estop.clone();
         tokio::spawn(async move {
             let (read, mut write) = stream.into_split();
             let limited = tokio::io::AsyncReadExt::take(read, 64 * 1024);
@@ -167,6 +300,35 @@ pub async fn serve(
             while let Ok(Some(line)) = lines.next_line().await {
                 let answer = match ControlRequest::parse(&line) {
                     Err(e) => json!({"ok": false, "error": e}),
+                    Ok(ControlRequest::Safety {
+                        request: Request::Estop,
+                        ..
+                    }) => {
+                        estop.store(true, Ordering::SeqCst);
+                        // Confirm with a status read, which the loop answers
+                        // after applying the flag.
+                        let (reply, rx) = oneshot::channel();
+                        let state = match tx.try_send(ControlMsg {
+                            request: ControlRequest::Status,
+                            reply,
+                        }) {
+                            Ok(()) => {
+                                match tokio::time::timeout(Duration::from_secs(2), rx).await {
+                                    Ok(Ok(Ok(v))) => v["state"].clone(),
+                                    _ => Value::Null,
+                                }
+                            }
+                            Err(_) => Value::Null,
+                        };
+                        json!({"ok": true, "result": {
+                            "message": if state.is_null() {
+                                "E-STOP flagged: the control loop applies it on its next frame"
+                            } else {
+                                "E-STOP: all servos relaxed"
+                            },
+                            "state": state,
+                        }})
+                    }
                     Ok(request) => {
                         let (reply, rx) = oneshot::channel();
                         match tx.try_send(ControlMsg { request, reply }) {
@@ -228,6 +390,13 @@ pub type LinkFactory = Box<dyn FnMut() -> Result<Box<dyn BrainLink>, String>>;
 pub struct RunSettings {
     pub state_dir: PathBuf,
     pub stop: Arc<AtomicBool>,
+    /// Dedicated e-stop path (socket, console): checked every frame, never
+    /// queued.
+    pub estop: Arc<AtomicBool>,
+    /// Exit with an error when the hardware thread's heartbeat is older
+    /// than this (s): a hung bus call. The process then exits without its
+    /// clean marker and the guard relaxes the chips.
+    pub hardware_stall_s: f64,
     /// Stop after this long (tests, timed sessions).
     pub max_s: Option<f64>,
     /// Re-create the brain link after a fault (only while not actuating).
@@ -241,14 +410,22 @@ pub struct RunSettings {
 fn handle<P: HardwarePort>(bridge: &mut Bridge<P>, msg: ControlMsg, now: f64, state_dir: &Path) {
     let out = match msg.request {
         ControlRequest::Status => Ok(bridge.status_json()),
-        ControlRequest::Safety(r) => {
-            let res = bridge.request(&r, now);
-            if res.is_ok() && r == Request::AcceptStand {
+        ControlRequest::Presence => bridge
+            .presence_challenge(now)
+            .map(|m| json!({"message": m, "state": bridge.state().name()})),
+        ControlRequest::Safety { request, presence } => {
+            let res = bridge.request_present(&request, presence.as_deref(), now);
+            if res.is_ok() && request == Request::AcceptStand {
                 let digest = bridge.calibration().digest();
-                if let Err(e) =
-                    persist_stand(state_dir, &digest, bridge.supervisor().clean_stand_s())
-                {
-                    eprintln!("{{\"warning\":\"stand acceptance not saved\",\"reason\":{e:?}}}");
+                if let Err(e) = persist_stand(
+                    state_dir,
+                    &digest,
+                    bridge.supervisor().clean_stand_s(),
+                    bridge.supervisor().config(),
+                ) {
+                    log_line(
+                        &json!({"warning": "stand acceptance not saved", "reason": e}).to_string(),
+                    );
                 }
             }
             res.map(|m| json!({"message": m, "state": bridge.state().name()}))
@@ -272,6 +449,10 @@ pub fn run_realtime<P: HardwarePort>(
     let mut stopping_since: Option<f64> = None;
     loop {
         let now = epoch.elapsed().as_secs_f64();
+        // The e-stop flag first, so a status read queued behind it sees it.
+        if settings.estop.swap(false, Ordering::SeqCst) {
+            let _ = bridge.request(&Request::Estop, now);
+        }
         while let Ok(msg) = rx.try_recv() {
             handle(bridge, msg, now, &settings.state_dir);
         }
@@ -280,16 +461,33 @@ pub fn run_realtime<P: HardwarePort>(
         if stop && stopping_since.is_none() {
             stopping_since = Some(now);
             if bridge.state().actuating() || *bridge.state() == State::Shadow {
-                let _ = bridge.request(&Request::Estop, now);
+                // The process is stopping (signal, console quit, time limit).
+                bridge.stop_now(Trigger::Signal, now);
             }
         }
         bridge.tick(now);
         if settings.log_events {
             for e in bridge.take_console() {
                 if let Ok(s) = serde_json::to_string(&e) {
-                    eprintln!("{s}");
+                    log_line(&s);
                 }
             }
+        }
+        // The presence code goes only to this process's own stderr: the
+        // robot's console or its journal.
+        for line in bridge.take_local_console() {
+            log_line(&line);
+        }
+        let silent = bridge.hardware_silent_s(now);
+        if bridge.last_view().stopped || silent > settings.hardware_stall_s {
+            return Err(format!(
+                "hardware thread {} (heartbeat {silent:.2} s old): exiting so the guard relaxes the chips",
+                if bridge.last_view().stopped {
+                    "ended"
+                } else {
+                    "stalled"
+                }
+            ));
         }
         if let Some(t) = stopping_since
             && now - t >= 0.1
@@ -306,7 +504,9 @@ pub fn run_realtime<P: HardwarePort>(
                 bridge.set_link(None);
                 match make() {
                     Ok(link) => bridge.set_link(Some(link)),
-                    Err(e) => eprintln!("{{\"link\":\"reconnect failed\",\"reason\":{e:?}}}"),
+                    Err(e) => {
+                        log_line(&json!({"link": "reconnect failed", "reason": e}).to_string())
+                    }
                 }
             }
         }

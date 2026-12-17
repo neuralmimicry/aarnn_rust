@@ -235,12 +235,15 @@ impl Calibration {
             return Err("calibration must list every record joint and a safe pose for each".into());
         }
         let p = &self.pwm;
-        // Written so that NaN fails every check.
+        // Written so that NaN fails every check. The pulse ends must lie
+        // inside the map's 0..180 deg pulses, which the PCA9685 driver
+        // clamps every pulse to.
+        let [lo, hi] = [m.pca9685.pulse_us_at_0_deg, m.pca9685.pulse_us_at_180_deg];
         if !(p.pwm_hz > 24.
             && p.pwm_hz < 400.
             && (20e6..=30e6).contains(&p.oscillator_hz)
-            && (400. ..=700.).contains(&p.pulse_us_at_0_deg)
-            && (2300. ..=2600.).contains(&p.pulse_us_at_180_deg))
+            && (lo..=lo + 200.).contains(&p.pulse_us_at_0_deg)
+            && (hi - 200. ..=hi).contains(&p.pulse_us_at_180_deg))
         {
             return Err("PWM calibration outside the servo envelope".into());
         }

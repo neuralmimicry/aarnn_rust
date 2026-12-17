@@ -29,7 +29,7 @@ use crate::{
     hardware::map,
     kinematics,
     record::{QPOS_LAYOUT, Recorder, ReplyRecord, Row},
-    safety::{Decision, Event, Frame, Mode, Request, SafetyConfig, State, Supervisor},
+    safety::{Decision, Event, Frame, Mode, Request, SafetyConfig, State, Supervisor, Trigger},
     sensors::{
         Attitude, BodyImu, EnergyMap, Readings, SensorPipeline, kinematic_contacts, to_body,
     },
@@ -115,11 +115,16 @@ pub struct HwView {
     pub button: Option<bool>,
     /// Latched: the control loop went quiet while servos were energised.
     pub watchdog: bool,
-    /// Latched: a servo write failed.
+    /// Latched: a servo write failed, or the hardware thread panicked.
     pub fault: Option<String>,
     pub energised: usize,
     pub servo_writes: u64,
     pub power_line: bool,
+    /// PWM chips (I2C addresses) whose relax has not been confirmed yet:
+    /// their outputs may still be driven. Retried every `relax_retry_s`.
+    pub unrelaxed: Vec<u8>,
+    /// The hardware thread has ended (normally or after a panic).
+    pub stopped: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -132,6 +137,12 @@ pub struct HardwareTiming {
     pub luminance_max_age_s: f64,
     /// Rewrite every energised channel at least this often.
     pub refresh_s: f64,
+    /// Retry period for a chip whose relax was not acknowledged.
+    pub relax_retry_s: f64,
+    /// This many identical consecutive IMU samples = a frozen IMU.
+    pub imu_frozen_reads: u32,
+    /// How often the IMU's sleep bit is checked.
+    pub imu_check_period_s: f64,
 }
 impl HardwareTiming {
     pub fn new(watchdog_ms: f64) -> Self {
@@ -143,6 +154,11 @@ impl HardwareTiming {
             sonar_max_age_s: 0.3,
             luminance_max_age_s: 0.5,
             refresh_s: 1.0,
+            relax_retry_s: 0.02,
+            // 40 x 5 ms = 200 ms: a live MPU-6050's noise changes its 14
+            // data bytes every sample.
+            imu_frozen_reads: 40,
+            imu_check_period_s: 0.5,
         }
     }
 }
@@ -152,12 +168,19 @@ impl HardwareTiming {
 pub struct HardwareLoop<H: RobotHal> {
     hal: H,
     channels: [u8; JOINTS],
+    /// PWM chip address of each joint.
+    chip_of: [u8; JOINTS],
     timing: HardwareTiming,
     energised: [bool; JOINTS],
     written: [Option<f64>; JOINTS],
     last_servo_write: f64,
     last_refresh: f64,
     last_battery: Option<f64>,
+    last_imu_check: Option<f64>,
+    last_relax_try: f64,
+    imu_raw: Option<[u8; 14]>,
+    imu_same: u32,
+    imu_asleep: bool,
     power_on: bool,
     buzzer: bool,
     pub view: HwView,
@@ -165,18 +188,32 @@ pub struct HardwareLoop<H: RobotHal> {
 impl<H: RobotHal> HardwareLoop<H> {
     /// Bring the chips up with every servo relaxed.
     pub fn new(mut hal: H, channels: [u8; JOINTS], timing: HardwareTiming) -> Result<Self, String> {
+        let m = map();
+        let mut chip_of = [0u8; JOINTS];
+        for (c, ch) in chip_of.iter_mut().zip(channels) {
+            *c = m
+                .board_channel(ch)
+                .ok_or_else(|| format!("servo channel {ch} outside 0..31"))?
+                .0;
+        }
         hal.init()?;
         hal.set_buzzer(false)?;
         let power_line = hal.set_servo_power(false)?;
         Ok(Self {
             hal,
             channels,
+            chip_of,
             timing,
             energised: [false; JOINTS],
             written: [None; JOINTS],
             last_servo_write: f64::NEG_INFINITY,
             last_refresh: f64::NEG_INFINITY,
             last_battery: None,
+            last_imu_check: None,
+            last_relax_try: f64::NEG_INFINITY,
+            imu_raw: None,
+            imu_same: 0,
+            imu_asleep: false,
             power_on: false,
             buzzer: false,
             view: HwView {
@@ -188,29 +225,102 @@ impl<H: RobotHal> HardwareLoop<H> {
     pub fn hal(&mut self) -> &mut H {
         &mut self.hal
     }
-    /// Relax everything (servos off, power line off, buzzer off).
+    /// Relax everything (servos off, power line off, buzzer off). A chip
+    /// whose writes were not all acknowledged stays in `view.unrelaxed`, its
+    /// joints count as energised, and `cycle` keeps retrying it.
     pub fn relax(&mut self) -> Result<(), String> {
-        let r = self.hal.relax_all();
-        self.energised = [false; JOINTS];
         self.written = [None; JOINTS];
         let _ = self.hal.set_servo_power(false);
         self.power_on = false;
         let _ = self.hal.set_buzzer(false);
         self.buzzer = false;
-        self.view.energised = 0;
-        r
+        let mut chips = self.hal.chips();
+        for c in &self.view.unrelaxed {
+            if !chips.contains(c) {
+                chips.push(*c);
+            }
+        }
+        self.view.unrelaxed = chips;
+        self.retry_relax()
+    }
+    /// Relax every chip still unconfirmed. `Ok` once all are confirmed.
+    pub fn retry_relax(&mut self) -> Result<(), String> {
+        let mut errors = Vec::new();
+        let mut left = Vec::new();
+        for address in std::mem::take(&mut self.view.unrelaxed) {
+            match self.hal.relax_chip(address) {
+                Ok(()) => {
+                    for i in 0..JOINTS {
+                        if self.chip_of[i] == address {
+                            self.energised[i] = false;
+                        }
+                    }
+                }
+                Err(e) => {
+                    left.push(address);
+                    errors.push(e);
+                }
+            }
+        }
+        self.view.unrelaxed = left;
+        self.view.energised = self.energised.iter().filter(|e| **e).count();
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(errors.join("; "))
+        }
+    }
+    /// Retry the relax until every chip is confirmed or `deadline` passes
+    /// (the hardware thread's last act).
+    pub fn relax_until(&mut self, deadline: Instant) -> Result<(), String> {
+        let mut out = self.relax();
+        while out.is_err() && Instant::now() < deadline {
+            thread::sleep(Duration::from_secs_f64(self.timing.relax_retry_s));
+            out = self.retry_relax();
+        }
+        out
+    }
+    fn read_imu(&mut self, now: f64) {
+        match self.hal.read_imu() {
+            Ok(s) => {
+                if self.imu_raw == Some(s.raw) {
+                    self.imu_same = self.imu_same.saturating_add(1);
+                } else {
+                    self.imu_same = 0;
+                    self.imu_raw = Some(s.raw);
+                }
+                if self.imu_asleep {
+                    self.view.imu = None;
+                    self.view.imu_error = Some("IMU asleep (PWR_MGMT_1 SLEEP set)".into());
+                } else if self.imu_same + 1 >= self.timing.imu_frozen_reads {
+                    // No fresh sample: the control loop sees no IMU and stops.
+                    self.view.imu = None;
+                    self.view.imu_error = Some(format!(
+                        "IMU frozen: {} identical samples",
+                        self.imu_same + 1
+                    ));
+                } else {
+                    self.view.imu = Some((now, s));
+                    self.view.imu_error = None;
+                }
+            }
+            Err(e) => self.view.imu_error = Some(e),
+        }
     }
     /// One hardware cycle at `now` against the newest command.
     pub fn cycle(&mut self, now: f64, cmd: &HwCommand) -> &HwView {
         self.view.cycle_s = Some(now);
         self.view.cycles += 1;
-        match self.hal.read_imu() {
-            Ok(s) => {
-                self.view.imu = Some((now, s));
-                self.view.imu_error = None;
+        if self
+            .last_imu_check
+            .is_none_or(|t| now - t >= self.timing.imu_check_period_s)
+        {
+            self.last_imu_check = Some(now);
+            if let Ok(awake) = self.hal.imu_awake() {
+                self.imu_asleep = !awake;
             }
-            Err(e) => self.view.imu_error = Some(e),
         }
+        self.read_imu(now);
         if self
             .last_battery
             .is_none_or(|t| now - t >= self.timing.battery_period_s)
@@ -236,9 +346,19 @@ impl<H: RobotHal> HardwareLoop<H> {
             .map(|s| s.luminance);
         self.view.button = self.hal.estop_button();
 
+        // A chip that did not confirm its relax is retried whatever else
+        // happens, latched or not.
+        if !self.view.unrelaxed.is_empty() && now - self.last_relax_try >= self.timing.relax_retry_s
+        {
+            self.last_relax_try = now;
+            let _ = self.retry_relax();
+        }
         let wants = cmd.pulses_us.iter().any(Option::is_some);
+        if !self.view.unrelaxed.is_empty() && self.view.fault.is_none() && !self.view.watchdog {
+            self.view.fault = Some("PWM chip relax not confirmed".into());
+        }
         if self.view.watchdog || self.view.fault.is_some() {
-            if cmd.clear_latch && !wants {
+            if cmd.clear_latch && !wants && self.view.unrelaxed.is_empty() {
                 self.view.watchdog = false;
                 self.view.fault = None;
             }
@@ -248,6 +368,7 @@ impl<H: RobotHal> HardwareLoop<H> {
         if stale {
             if self.energised.iter().any(|e| *e) || self.power_on {
                 self.view.watchdog = true;
+                self.last_relax_try = now;
                 if let Err(e) = self.relax() {
                     self.view.fault = Some(format!("relax after watchdog: {e}"));
                 }
@@ -266,6 +387,7 @@ impl<H: RobotHal> HardwareLoop<H> {
                 Ok(_) => self.power_on = true,
                 Err(e) => {
                     self.view.fault = Some(format!("servo power: {e}"));
+                    self.last_relax_try = now;
                     let _ = self.relax();
                     return &self.view;
                 }
@@ -283,6 +405,9 @@ impl<H: RobotHal> HardwareLoop<H> {
                         if refresh || self.written[i].is_none_or(|w| (w - p).abs() >= 0.5) {
                             outputs.push((self.channels[i], ServoOut::PulseUs(p)));
                             self.written[i] = Some(p);
+                            // Energised from the first attempt: a write that
+                            // fails half way may have reached the chip.
+                            self.energised[i] = true;
                         }
                     }
                     None if self.energised[i] || refresh => {
@@ -295,6 +420,7 @@ impl<H: RobotHal> HardwareLoop<H> {
             if !outputs.is_empty() {
                 if let Err(e) = self.hal.write_servos(&outputs) {
                     self.view.fault = Some(format!("servo write: {e}"));
+                    self.last_relax_try = now;
                     let _ = self.relax();
                     return &self.view;
                 }
@@ -325,11 +451,24 @@ pub trait HardwarePort {
     fn command(&mut self, cmd: HwCommand);
 }
 
+fn panic_text(p: &(dyn std::any::Any + Send)) -> String {
+    p.downcast_ref::<&str>()
+        .map(|s| s.to_string())
+        .or_else(|| p.downcast_ref::<String>().cloned())
+        .unwrap_or_else(|| "unknown panic".into())
+}
+
 /// Hardware loop on its own thread (the robot).
+///
+/// A panic inside a driver call is caught: the thread relaxes every chip,
+/// latches a fault and ends. A hung bus call cannot be caught; the control
+/// loop sees the missing heartbeat (`HwView::cycle_s`) and the process exits
+/// without its clean marker, so the guard process relaxes the chips.
 pub struct ThreadedHardware {
     mailbox: Arc<Mutex<HwCommand>>,
     view: Arc<Mutex<HwView>>,
     stop: Arc<AtomicBool>,
+    done: Arc<AtomicBool>,
     handle: Option<thread::JoinHandle<()>>,
 }
 impl ThreadedHardware {
@@ -342,45 +481,70 @@ impl ThreadedHardware {
         let mailbox = Arc::new(Mutex::new(HwCommand::relaxed(f64::NEG_INFINITY)));
         let view = Arc::new(Mutex::new(HwView::default()));
         let stop = Arc::new(AtomicBool::new(false));
+        let done = Arc::new(AtomicBool::new(false));
         let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<(), String>>(1);
-        let (m, v, s) = (mailbox.clone(), view.clone(), stop.clone());
+        let (m, v, s, d) = (mailbox.clone(), view.clone(), stop.clone(), done.clone());
         let handle = thread::Builder::new()
             .name("freenove-hardware".into())
             .spawn(move || {
-                let mut lp = match HardwareLoop::new(hal, channels, timing) {
-                    Ok(lp) => {
+                let started = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    HardwareLoop::new(hal, channels, timing)
+                }));
+                let mut lp = match started {
+                    Ok(Ok(lp)) => {
                         let _ = ready_tx.send(Ok(()));
                         lp
                     }
-                    Err(e) => {
+                    Ok(Err(e)) => {
                         let _ = ready_tx.send(Err(e));
+                        d.store(true, Ordering::SeqCst);
+                        return;
+                    }
+                    Err(p) => {
+                        let _ = ready_tx.send(Err(format!("panicked: {}", panic_text(&*p))));
+                        d.store(true, Ordering::SeqCst);
                         return;
                     }
                 };
-                let period = Duration::from_secs_f64(timing.cycle_s);
-                let mut next = Instant::now();
-                while !s.load(Ordering::Relaxed) {
-                    let now = epoch.elapsed().as_secs_f64();
-                    let cmd = m
-                        .lock()
-                        .map(|c| c.clone())
-                        .unwrap_or_else(|_| HwCommand::relaxed(f64::NEG_INFINITY));
-                    let snapshot = lp.cycle(now, &cmd).clone();
-                    if let Ok(mut out) = v.lock() {
-                        *out = snapshot;
+                let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let period = Duration::from_secs_f64(timing.cycle_s);
+                    let mut next = Instant::now();
+                    while !s.load(Ordering::Relaxed) {
+                        let now = epoch.elapsed().as_secs_f64();
+                        let cmd = m
+                            .lock()
+                            .map(|c| c.clone())
+                            .unwrap_or_else(|_| HwCommand::relaxed(f64::NEG_INFINITY));
+                        let snapshot = lp.cycle(now, &cmd).clone();
+                        if let Ok(mut out) = v.lock() {
+                            *out = snapshot;
+                        }
+                        next += period;
+                        let wait = next.saturating_duration_since(Instant::now());
+                        if wait.is_zero() {
+                            next = Instant::now();
+                        } else {
+                            thread::sleep(wait);
+                        }
                     }
-                    next += period;
-                    let wait = next.saturating_duration_since(Instant::now());
-                    if wait.is_zero() {
-                        next = Instant::now();
-                    } else {
-                        thread::sleep(wait);
-                    }
+                }));
+                if let Err(p) = &ran {
+                    lp.view.fault = Some(format!("hardware thread panicked: {}", panic_text(&**p)));
                 }
-                let _ = lp.relax();
+                let deadline = Instant::now() + Duration::from_secs(1);
+                if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let _ = lp.relax_until(deadline);
+                }))
+                .is_err()
+                {
+                    lp.view.fault = Some("hardware thread panicked while relaxing".into());
+                }
+                lp.view.stopped = true;
                 if let Ok(mut out) = v.lock() {
                     *out = lp.view.clone();
                 }
+                d.store(true, Ordering::SeqCst);
+                // `lp` drops here: the board's own Drop relaxes once more.
             })
             .map_err(|e| e.to_string())?;
         match ready_rx.recv_timeout(Duration::from_secs(10)) {
@@ -395,8 +559,47 @@ impl ThreadedHardware {
             mailbox,
             view,
             stop,
+            done,
             handle: Some(handle),
         })
+    }
+    /// Has the hardware thread ended?
+    pub fn finished(&self) -> bool {
+        self.done.load(Ordering::SeqCst)
+    }
+    /// Stop the thread, which relaxes every chip (retrying for up to 1 s).
+    /// `Ok` only when every chip confirmed its relax. A thread hung in a bus
+    /// call is left behind after 2 s (never joined), so the process can
+    /// still exit and leave the relax to the guard. Idempotent.
+    pub fn shutdown(&mut self) -> Result<(), String> {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(h) = self.handle.take() {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while !self.done.load(Ordering::SeqCst) && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(2));
+            }
+            if !self.done.load(Ordering::SeqCst) {
+                drop(h); // detached: it may never return
+                return Err("hardware thread hung: not joined, chips not confirmed relaxed".into());
+            }
+            let _ = h.join();
+        }
+        let v = self.view.lock().map(|v| v.clone()).unwrap_or_default();
+        if !v.stopped {
+            return Err("hardware thread did not report its final relax".into());
+        }
+        if v.unrelaxed.is_empty() {
+            Ok(())
+        } else {
+            Err(format!(
+                "PWM chips {} did not confirm their relax",
+                v.unrelaxed
+                    .iter()
+                    .map(|a| format!("0x{a:02x}"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ))
+        }
     }
 }
 impl HardwarePort for ThreadedHardware {
@@ -412,10 +615,7 @@ impl HardwarePort for ThreadedHardware {
 impl Drop for ThreadedHardware {
     /// Stopping the thread relaxes every servo.
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
-        if let Some(h) = self.handle.take() {
-            let _ = h.join();
-        }
+        let _ = self.shutdown();
     }
 }
 
@@ -485,6 +685,49 @@ impl Default for BridgeOptions {
     }
 }
 
+/// How long a floor-arm presence code stays valid.
+pub const PRESENCE_TTL_S: f64 = 60.;
+/// Minimum time between presence challenges.
+pub const PRESENCE_MIN_INTERVAL_S: f64 = 10.;
+/// Digits of a presence code (each 1..=5, beeped as that many beeps).
+pub const PRESENCE_DIGITS: usize = 4;
+
+/// The physical-presence factor for floor arming (owner decision D2 says
+/// the robot is armed only by a person at the robot). A one-time code is
+/// beeped on the robot's buzzer and printed only on the bridge's own
+/// console or journal, never sent over the control socket; when an e-stop
+/// button is fitted it must also be pressed and released during the
+/// challenge. The code is single-use: any arm attempt consumes it.
+#[derive(Debug, Clone)]
+struct PresenceChallenge {
+    code: String,
+    issued_s: f64,
+    needs_button: bool,
+    pressed: bool,
+    released: bool,
+}
+
+/// A random presence code from the kernel's generator.
+fn presence_code() -> String {
+    use std::io::Read;
+    let mut bytes = [0u8; PRESENCE_DIGITS];
+    let ok = std::fs::File::open("/dev/urandom")
+        .and_then(|mut f| f.read_exact(&mut bytes))
+        .is_ok();
+    if !ok {
+        use std::hash::{BuildHasher, Hasher};
+        let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+        h.write_u128(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0),
+        );
+        bytes.copy_from_slice(&h.finish().to_le_bytes()[..PRESENCE_DIGITS]);
+    }
+    bytes.iter().map(|b| char::from(b'1' + b % 5)).collect()
+}
+
 /// One control frame's result.
 #[derive(Debug, Clone)]
 pub struct TickReport {
@@ -516,11 +759,18 @@ pub struct Bridge<P: HardwarePort> {
     replies: Vec<ReplyRecord>,
     events: Vec<Event>,
     seq: u64,
-    clear_latch: bool,
+    /// An operator reset asks the hardware thread to clear its latch until
+    /// it has (the mailbox keeps only the newest command, so a one-frame
+    /// request could be overwritten before a hardware cycle sees it).
+    clear_latch_until: Option<f64>,
     last_view: HwView,
     /// The newest supervisor events (status display).
     pub history: Vec<Event>,
     console: Vec<Event>,
+    presence: Option<PresenceChallenge>,
+    last_challenge_s: f64,
+    /// Lines for the robot's own console only (never the socket).
+    local: Vec<String>,
 }
 
 impl<P: HardwarePort> Bridge<P> {
@@ -568,10 +818,13 @@ impl<P: HardwarePort> Bridge<P> {
             replies: Vec::new(),
             events: Vec::new(),
             seq: 0,
-            clear_latch: false,
+            clear_latch_until: None,
             last_view: HwView::default(),
             history: Vec::new(),
             console: Vec::new(),
+            presence: None,
+            last_challenge_s: f64::NEG_INFINITY,
+            local: Vec::new(),
         })
     }
     pub fn supervisor(&self) -> &Supervisor {
@@ -656,10 +909,135 @@ impl<P: HardwarePort> Bridge<P> {
         self.recorder.take().map(Recorder::finish).transpose()
     }
     /// An operator request. Reset also clears a latched hardware watchdog.
+    /// Floor arming also needs the presence code (`request_present`).
     pub fn request(&mut self, r: &Request, now: f64) -> Result<String, String> {
+        self.request_present(r, None, now)
+    }
+    /// Start a floor-arm presence challenge: a fresh one-time code is
+    /// beeped on the buzzer and written to the robot's own console. The
+    /// reply never contains the code.
+    pub fn presence_challenge(&mut self, now: f64) -> Result<String, String> {
+        if *self.supervisor.state() != State::Disarmed {
+            return Err(format!(
+                "presence challenges start from disarmed, not {}",
+                self.supervisor.state().name()
+            ));
+        }
+        if !self.supervisor.stand_accepted() {
+            return Err("floor mode needs a clean stand-mode session on this calibration first (accept-stand)".into());
+        }
+        self.cal.floor_ready()?;
+        if now - self.last_challenge_s < PRESENCE_MIN_INTERVAL_S {
+            return Err(format!(
+                "wait {:.0} s before asking for another presence code",
+                (PRESENCE_MIN_INTERVAL_S - (now - self.last_challenge_s)).ceil()
+            ));
+        }
+        self.last_challenge_s = now;
+        let needs_button = self.last_view.button.is_some();
+        let code = presence_code();
+        self.local.push(
+            json!({
+                "presence_code": code,
+                "valid_s": PRESENCE_TTL_S,
+                "press_estop_button": needs_button,
+            })
+            .to_string(),
+        );
+        self.presence = Some(PresenceChallenge {
+            code,
+            issued_s: now,
+            needs_button,
+            pressed: false,
+            released: false,
+        });
+        Ok(format!(
+            "presence code issued: count the beeps of each of its {PRESENCE_DIGITS} digits (1 to 5 beeps, a pause between digits; played twice), or read it on the bridge's own console{}; valid {PRESENCE_TTL_S:.0} s, one attempt",
+            if needs_button {
+                ", and press and release the e-stop button now"
+            } else {
+                ""
+            }
+        ))
+    }
+    /// The pending presence code. Only for in-process callers (tests and
+    /// the simulator); the socket never exposes it.
+    pub fn presence_code(&self) -> Option<&str> {
+        self.presence.as_ref().map(|p| p.code.as_str())
+    }
+    /// Lines meant only for the robot's own console or journal.
+    pub fn take_local_console(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.local)
+    }
+    fn check_presence(&mut self, given: Option<&str>, now: f64) -> Result<(), String> {
+        let p = self.presence.take().ok_or(
+            "floor arming needs a presence code: run `aarnn-freenove arm --mode floor` on the robot",
+        )?;
+        if now - p.issued_s > PRESENCE_TTL_S {
+            return Err("the presence code expired: ask for a new one".into());
+        }
+        if p.needs_button && !(p.pressed && p.released) {
+            return Err(
+                "the e-stop button was not pressed and released during the challenge".into(),
+            );
+        }
+        match given {
+            Some(c) if c.trim() == p.code => Ok(()),
+            _ => Err("wrong presence code: ask for a new one".into()),
+        }
+    }
+    /// An operator request with the floor-arm presence code.
+    pub fn request_present(
+        &mut self,
+        r: &Request,
+        presence: Option<&str>,
+        now: f64,
+    ) -> Result<String, String> {
+        if let Request::Arm {
+            mode: Mode::Floor,
+            confirm,
+        } = r
+            && let Err(reason) = self
+                .supervisor
+                .check_arm(Mode::Floor, confirm)
+                .and_then(|()| self.check_presence(presence, now))
+        {
+            let ev = Event::Refused {
+                request: format!("{r:?}"),
+                reason: reason.clone(),
+                at: now,
+            };
+            self.history.push(ev.clone());
+            self.console.push(ev.clone());
+            if self.recorder.is_some() {
+                self.events.push(ev);
+            }
+            return Err(reason);
+        }
+        if matches!(r, Request::Reset) {
+            // Never reset while a chip may still be driving its servos.
+            if !self.last_view.unrelaxed.is_empty() {
+                return Err(format!(
+                    "PWM chips {} have not confirmed their relax (the bridge keeps retrying): check the I2C wiring or switch the servo battery off",
+                    self.last_view
+                        .unrelaxed
+                        .iter()
+                        .map(|a| format!("0x{a:02x}"))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ));
+            }
+            // A hardware latch with the supervisor already disarmed.
+            if *self.supervisor.state() == State::Disarmed
+                && (self.last_view.watchdog || self.last_view.fault.is_some())
+            {
+                self.clear_latch_until = Some(now + 0.5);
+                return Ok("hardware latch cleared".into());
+            }
+        }
         let out = self.supervisor.request(r, now);
         if out.is_ok() && matches!(r, Request::Reset) {
-            self.clear_latch = true;
+            self.clear_latch_until = Some(now + 0.5);
         }
         if out.is_ok() && matches!(r, Request::Arm { .. }) {
             // A fresh session: the decoder starts clean.
@@ -667,6 +1045,15 @@ impl<P: HardwarePort> Bridge<P> {
         }
         self.drain_events();
         out
+    }
+    /// Stop now for `trigger` (a signal, a dedicated e-stop path).
+    pub fn stop_now(&mut self, trigger: Trigger, now: f64) {
+        self.supervisor.stop(trigger, now);
+        self.drain_events();
+    }
+    /// Seconds since the hardware thread's last cycle (its heartbeat).
+    pub fn hardware_silent_s(&self, now: f64) -> f64 {
+        (now - self.last_view.cycle_s.unwrap_or(0.)).max(0.)
     }
     fn drain_events(&mut self) {
         let ev = self.supervisor.take_events();
@@ -687,6 +1074,16 @@ impl<P: HardwarePort> Bridge<P> {
         self.last_now = Some(now);
         let view = self.hw.view(now);
         let stale_ms = self.opts.safety.imu_stale_ms;
+        if let Some(p) = self.presence.as_mut() {
+            match view.button {
+                Some(true) => p.pressed = true,
+                Some(false) if p.pressed => p.released = true,
+                _ => {}
+            }
+            if now - p.issued_s > PRESENCE_TTL_S {
+                self.presence = None;
+            }
+        }
 
         // IMU -> body axes -> attitude.
         let imu = view.imu.map(|(at, s)| {
@@ -888,14 +1285,18 @@ impl<P: HardwarePort> Bridge<P> {
         for (i, est) in self.estimates.iter_mut().enumerate() {
             est.update(now, gap.max(FRAME_S), decision.commands[i]);
         }
-        let clear = std::mem::take(&mut self.clear_latch);
+        if !view.watchdog && view.fault.is_none() {
+            self.clear_latch_until = None;
+        }
+        let clear = self.clear_latch_until.is_some_and(|t| now <= t);
+        let beep = self.presence_beep(now);
         self.seq += 1;
         self.hw.command(HwCommand {
             seq: self.seq,
             issued_s: now,
             pulses_us: pulses,
             servo_power: decision.servo_power,
-            buzzer: decision.buzzer,
+            buzzer: decision.buzzer || beep,
             clear_latch: clear && pulses.iter().all(Option::is_none),
         });
 
@@ -980,6 +1381,38 @@ impl<P: HardwarePort> Bridge<P> {
             events: std::mem::take(&mut self.events),
         }
     }
+    /// The presence code on the buzzer: each digit d as d beeps (0.2 s on,
+    /// 0.3 s off), 1 s between digits, the whole code twice, only while
+    /// disarmed.
+    fn presence_beep(&self, now: f64) -> bool {
+        let Some(p) = &self.presence else {
+            return false;
+        };
+        if *self.supervisor.state() != State::Disarmed {
+            return false;
+        }
+        let digits: Vec<f64> = p.code.bytes().map(|b| f64::from(b - b'0')).collect();
+        let once: f64 = digits.iter().map(|d| d * 0.5 + 1.).sum();
+        let mut t = now - p.issued_s - 0.5;
+        if t < 0. || t >= 2. * once + 1. {
+            return false;
+        }
+        if t >= once + 1. {
+            t -= once + 1.;
+        } else if t >= once {
+            return false;
+        }
+        for d in digits {
+            if t < d * 0.5 {
+                return t % 0.5 < 0.2;
+            }
+            t -= d * 0.5 + 1.;
+            if t < 0. {
+                return false;
+            }
+        }
+        false
+    }
     /// Supervisor events since the last call (operator console).
     pub fn take_console(&mut self) -> Vec<Event> {
         std::mem::take(&mut self.console)
@@ -1002,6 +1435,8 @@ impl<P: HardwarePort> Bridge<P> {
             "imu_error": v.imu_error,
             "hardware_watchdog": v.watchdog,
             "hardware_fault": v.fault,
+            "unrelaxed_chips": v.unrelaxed.iter().map(|a| format!("0x{a:02x}")).collect::<Vec<_>>(),
+            "presence_pending": self.presence.is_some(),
             "energised": v.energised,
             "button": v.button,
             "sonar_m": v.sonar,

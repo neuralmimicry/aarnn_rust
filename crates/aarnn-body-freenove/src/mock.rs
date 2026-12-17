@@ -6,12 +6,14 @@
 //! transactions like the PCA9685s, the MPU-6050 and the ADS7830 do
 //! (including the datasheet rules the drivers depend on: PRE_SCALE only
 //! while SLEEP, auto-increment only with AI, ALL_LED registers loading every
-//! channel, an asleep IMU reading zero). `SimGpio` stands in for the sonar,
+//! channel, an asleep IMU holding its last sample). `SimGpio` stands in for the sonar,
 //! buzzer, servo-power line, e-stop button and camera.
 //!
 //! Tests share `Arc<Mutex<SimWorld>>` with the robot to inject faults (a
-//! NACKing chip, a flat battery, a tilted body, a pressed button) and to read
-//! back the pulses the bridge actually put on the wire.
+//! NACKing chip, a write cut short by a NACK, a frozen or sleeping IMU, a
+//! hung or panicking bus call, a flat battery, a tilted body, a pressed
+//! button) and to read back the pulses the bridge actually put on the wire.
+//! The IMU adds a few LSB of deterministic noise, as a live sensor does.
 use crate::drivers::{ads7830, mpu6050, pca9685};
 use crate::hal::{BoardConfig, BoardGpio, BoardHal, LumaSample, SonarSample};
 use crate::hardware::map;
@@ -19,7 +21,7 @@ use embedded_hal::i2c::{self, ErrorKind, I2c, NoAcknowledgeSource, Operation};
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::{Arc, Mutex},
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 #[derive(Debug)]
@@ -43,6 +45,23 @@ pub struct SimWorld {
     pub luminance: Option<f64>,
     /// Addresses that NACK every transaction.
     pub nack: BTreeSet<u8>,
+    /// The next write to an address is cut short: only its first `n` bytes
+    /// (register pointer included) are acknowledged and applied, then the
+    /// chip NACKs. One-shot per entry.
+    pub partial_nack: BTreeMap<u8, usize>,
+    /// The PCA9685s' true oscillator (the drivers only know the calibrated
+    /// value).
+    pub oscillator_hz: f64,
+    /// IMU noise amplitude (LSB, uniform) on every word; 0 = exact values.
+    pub imu_noise_lsb: i32,
+    noise_seed: u64,
+    /// The IMU keeps returning its last data (a frozen chip or bus buffer).
+    pub imu_frozen: bool,
+    last_imu_data: Option<[u8; 128]>,
+    /// Every bus call blocks while set (a hung I2C transaction).
+    pub hang: bool,
+    /// The next IMU transaction panics inside the driver call.
+    pub panic_on_imu: bool,
     pub transactions: u64,
     /// Every pulse change put on a leg channel: (time, Freenove channel, us).
     pub pulse_log: Vec<(Instant, u8, Option<f64>)>,
@@ -81,10 +100,48 @@ impl SimWorld {
             servo_power: None,
             luminance: None,
             nack: BTreeSet::new(),
+            partial_nack: BTreeMap::new(),
+            oscillator_hz: 25e6,
+            imu_noise_lsb: 2,
+            noise_seed: 0x2545_f491_4f6c_dd1d,
+            imu_frozen: false,
+            last_imu_data: None,
+            hang: false,
+            panic_on_imu: false,
             transactions: 0,
             pulse_log: Vec::new(),
             last_pulse: [None; 32],
         }
+    }
+    /// The state a stock Freenove server leaves behind: the chip awake at
+    /// 50 Hz with auto-increment, and this servo still driven.
+    pub fn drive_as_stock_server(&mut self, freenove: u8, pulse_us: f64) {
+        let Some((address, ch)) = map().board_channel(freenove) else {
+            return;
+        };
+        let osc = self.oscillator_hz;
+        let Some(regs) = self.pca.get_mut(&address) else {
+            return;
+        };
+        regs[pca9685::MODE1 as usize] = pca9685::MODE1_AI;
+        regs[pca9685::PRE_SCALE as usize] = pca9685::prescale(osc, 50.);
+        let period = pca9685::period_s(osc, regs[pca9685::PRE_SCALE as usize]);
+        let off = (pulse_us * 1e-6 / period * 4096.).round() as u16;
+        let base = pca9685::LED0_ON_L as usize + 4 * usize::from(ch);
+        regs[base..base + 4].copy_from_slice(&[0, 0, (off & 0xFF) as u8, (off >> 8) as u8]);
+        self.log_pulses();
+    }
+    fn noise(&mut self) -> i32 {
+        if self.imu_noise_lsb <= 0 {
+            return 0;
+        }
+        let mut x = self.noise_seed;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        self.noise_seed = x;
+        let span = 2 * self.imu_noise_lsb as u64 + 1;
+        (x % span) as i32 - self.imu_noise_lsb
     }
     /// Pulse width (us) on a Freenove channel, `None` when no pulses leave
     /// the chip (channel full off, or the oscillator asleep).
@@ -100,7 +157,7 @@ impl SimWorld {
         if off_h & pca9685::FULL != 0 {
             return None;
         }
-        let period = pca9685::period_s(25e6, regs[pca9685::PRE_SCALE as usize]);
+        let period = pca9685::period_s(self.oscillator_hz, regs[pca9685::PRE_SCALE as usize]);
         if on_h & pca9685::FULL != 0 {
             return Some(period * 1e6);
         }
@@ -112,7 +169,7 @@ impl SimWorld {
     /// PWM frequency programmed into a board.
     pub fn pwm_hz(&self, address: u8) -> Option<f64> {
         let regs = self.pca.get(&address)?;
-        Some(1. / pca9685::period_s(25e6, regs[pca9685::PRE_SCALE as usize]))
+        Some(1. / pca9685::period_s(self.oscillator_hz, regs[pca9685::PRE_SCALE as usize]))
     }
     fn log_pulses(&mut self) {
         let now = Instant::now();
@@ -167,31 +224,47 @@ impl SimWorld {
             }
         }
     }
-    fn imu_read(&self, reg: u8, buffer: &mut [u8]) {
+    fn imu_read(&mut self, reg: u8, buffer: &mut [u8]) {
+        let out = |data: &[u8; 128], buffer: &mut [u8]| {
+            for (k, b) in buffer.iter_mut().enumerate() {
+                *b = data.get(usize::from(reg) + k).copied().unwrap_or(0);
+            }
+        };
+        if self.imu_frozen
+            && let Some(data) = self.last_imu_data
+        {
+            out(&data, buffer);
+            return;
+        }
+        let mut data = self.imu_regs;
+        let samples = mpu6050::ACCEL_XOUT_H as usize..mpu6050::ACCEL_XOUT_H as usize + 14;
         let asleep = self.imu_regs[mpu6050::PWR_MGMT_1 as usize] & 0x40 != 0;
+        if asleep {
+            // Asleep: no new samples; the data registers hold the last one.
+            if let Some(last) = self.last_imu_data {
+                data[samples.clone()].copy_from_slice(&last[samples]);
+            }
+            out(&data, buffer);
+            return;
+        }
         let afs = (self.imu_regs[mpu6050::ACCEL_CONFIG as usize] >> 3) & 3;
         let fs = (self.imu_regs[mpu6050::GYRO_CONFIG as usize] >> 3) & 3;
         let lsb_g = 16384. / f64::from(1u16 << afs);
         let lsb_dps = [131., 65.5, 32.8, 16.4][usize::from(fs)];
-        let mut data = [0u8; 128];
-        data.copy_from_slice(&self.imu_regs);
-        if !asleep {
-            let words: Vec<i16> = self
-                .accel_mps2
-                .iter()
-                .map(|a| a / mpu6050::G * lsb_g)
-                .chain([(30. - 36.53) * 340.])
-                .chain(self.gyro_rps.iter().map(|w| w.to_degrees() * lsb_dps))
-                .map(|v| v.round().clamp(-32768., 32767.) as i16)
-                .collect();
-            for (i, w) in words.iter().enumerate() {
-                let at = mpu6050::ACCEL_XOUT_H as usize + 2 * i;
-                data[at..at + 2].copy_from_slice(&w.to_be_bytes());
-            }
+        let values: Vec<f64> = self
+            .accel_mps2
+            .iter()
+            .map(|a| a / mpu6050::G * lsb_g)
+            .chain([(30. - 36.53) * 340.])
+            .chain(self.gyro_rps.iter().map(|w| w.to_degrees() * lsb_dps))
+            .collect();
+        for (i, v) in values.into_iter().enumerate() {
+            let w = (v.round() + f64::from(self.noise())).clamp(-32768., 32767.) as i16;
+            let at = mpu6050::ACCEL_XOUT_H as usize + 2 * i;
+            data[at..at + 2].copy_from_slice(&w.to_be_bytes());
         }
-        for (k, b) in buffer.iter_mut().enumerate() {
-            *b = data.get(usize::from(reg) + k).copied().unwrap_or(0);
-        }
+        out(&data, buffer);
+        self.last_imu_data = Some(data);
     }
 }
 impl Default for SimWorld {
@@ -220,8 +293,22 @@ impl I2c for SimBus {
         operations: &mut [Operation<'_>],
     ) -> Result<(), Self::Error> {
         let m = map();
-        let mut w = self.0.lock().unwrap();
+        // A hung transaction blocks the caller (never while holding the
+        // world, so tests can release it).
+        let mut w = loop {
+            let w = self.0.lock().unwrap();
+            if !w.hang {
+                break w;
+            }
+            drop(w);
+            std::thread::sleep(Duration::from_millis(1));
+        };
         w.transactions += 1;
+        if w.panic_on_imu && address == m.imu.address {
+            w.panic_on_imu = false;
+            drop(w);
+            panic!("simulated panic inside an MPU-6050 bus call");
+        }
         let known =
             w.pca.contains_key(&address) || address == m.imu.address || address == m.adc.address;
         if !known || w.nack.contains(&address) {
@@ -234,11 +321,20 @@ impl I2c for SimBus {
             match op {
                 Operation::Write(bytes) => {
                     pointer = bytes.first().copied();
+                    let cut = w.partial_nack.remove(&address);
+                    let applied = &bytes[..cut.unwrap_or(bytes.len()).min(bytes.len())];
                     if w.pca.contains_key(&address) {
-                        w.pca_write(address, bytes);
+                        w.pca_write(address, applied);
                         w.log_pulses();
                     } else if address == m.imu.address {
-                        w.imu_write(bytes);
+                        w.imu_write(applied);
+                    }
+                    if let Some(n) = cut {
+                        return Err(SimError(ErrorKind::NoAcknowledge(if n == 0 {
+                            NoAcknowledgeSource::Address
+                        } else {
+                            NoAcknowledgeSource::Data
+                        })));
                     }
                 }
                 Operation::Read(buffer) => {
@@ -303,13 +399,13 @@ pub type MockRobot = BoardHal<SimBus, SimGpio>;
 
 /// A simulated robot and the handle tests use to inspect and inject.
 pub fn mock_robot() -> (MockRobot, Arc<Mutex<SimWorld>>) {
-    let world = Arc::new(Mutex::new(SimWorld::new()));
-    let hal = BoardHal::new(
-        SimBus(world.clone()),
-        SimGpio(world.clone()),
-        BoardConfig::from_map(map()),
-    )
-    .with_delay(|_| {});
+    mock_robot_with(SimWorld::new(), BoardConfig::from_map(map()))
+}
+/// A simulated robot starting from a prepared world (a stock server's
+/// leftovers, an odd oscillator) with the drivers configured by `cfg`.
+pub fn mock_robot_with(world: SimWorld, cfg: BoardConfig) -> (MockRobot, Arc<Mutex<SimWorld>>) {
+    let world = Arc::new(Mutex::new(world));
+    let hal = BoardHal::new(SimBus(world.clone()), SimGpio(world.clone()), cfg).with_delay(|_| {});
     (hal, world)
 }
 
@@ -319,15 +415,13 @@ mod tests {
     use crate::hal::{RobotHal, ServoOut};
     #[test]
     fn the_drivers_bring_the_simulated_board_up_relaxed_at_50_hz() {
-        let (mut hal, world) = mock_robot();
-        // A stock server left channel 16 driving before we started.
-        {
-            let mut w = world.lock().unwrap();
-            let regs = w.pca.get_mut(&0x40).unwrap();
-            regs[0] = 0x20;
-            regs[6..10].copy_from_slice(&[0, 0, 0x33, 0x01]);
-        }
-        assert!(world.lock().unwrap().pulse_us(16).is_some());
+        // A stock server left channels 16 and 5 driving before we started.
+        let mut start = SimWorld::new();
+        start.drive_as_stock_server(16, 1500.);
+        start.drive_as_stock_server(5, 2100.);
+        let (mut hal, world) = mock_robot_with(start, BoardConfig::from_map(map()));
+        assert!((world.lock().unwrap().pulse_us(16).unwrap() - 1500.).abs() < 5.);
+        assert!(world.lock().unwrap().pulse_us(5).is_some());
         hal.init().unwrap();
         let w = world.lock().unwrap();
         for ch in 0..32 {
@@ -362,5 +456,79 @@ mod tests {
         assert!((b.load_v - 8.2).abs() < 0.06, "{b:?}");
         world.lock().unwrap().nack.insert(0x68);
         assert!(hal.read_imu().is_err());
+    }
+    #[test]
+    fn a_write_cut_short_by_a_nack_applies_only_its_acknowledged_bytes() {
+        let (mut hal, world) = mock_robot();
+        hal.init().unwrap();
+        hal.write_servos(&[(16, ServoOut::PulseUs(1500.))]).unwrap();
+        let before = world.lock().unwrap().pulse_us(16).unwrap();
+        // Pointer, ON_L, ON_H and OFF_L land; OFF_H does not.
+        world.lock().unwrap().partial_nack.insert(0x40, 4);
+        assert!(hal.write_servos(&[(16, ServoOut::PulseUs(2400.))]).is_err());
+        let after = world.lock().unwrap().pulse_us(16).unwrap();
+        assert!(
+            (after - before).abs() > 50.,
+            "a half-written channel: {after}"
+        );
+        // One-shot: the next write goes through.
+        hal.write_servos(&[(16, ServoOut::PulseUs(2400.))]).unwrap();
+        assert!((world.lock().unwrap().pulse_us(16).unwrap() - 2400.).abs() < 5.);
+        // A relax cut short is reported, and the retry confirms the chip.
+        world.lock().unwrap().partial_nack.insert(0x40, 1);
+        assert!(hal.relax_chip(0x40).is_err());
+        hal.relax_chip(0x40).unwrap();
+        assert_eq!(world.lock().unwrap().pulse_us(16), None);
+    }
+    #[test]
+    fn the_imu_is_noisy_unless_frozen_and_reports_sleep() {
+        let (mut hal, world) = mock_robot();
+        hal.init().unwrap();
+        let samples: Vec<_> = (0..20).map(|_| hal.read_imu().unwrap().raw).collect();
+        assert!(samples.windows(2).all(|w| w[0] != w[1]), "live noise");
+        assert!(hal.imu_awake().unwrap());
+        world.lock().unwrap().imu_frozen = true;
+        let a = hal.read_imu().unwrap().raw;
+        assert_eq!(hal.read_imu().unwrap().raw, a);
+        world.lock().unwrap().imu_frozen = false;
+        world.lock().unwrap().imu_regs[mpu6050::PWR_MGMT_1 as usize] = 0x40;
+        assert!(!hal.imu_awake().unwrap());
+    }
+    #[test]
+    fn the_drivers_use_the_calibrated_oscillator() {
+        // A chip whose oscillator runs 6 % fast: with the nominal 25 MHz the
+        // pulses come out 6 % long; with the measured value they are right.
+        let mut fast = SimWorld::new();
+        fast.oscillator_hz = 26.5e6;
+        let (mut nominal, w1) = mock_robot_with(fast, BoardConfig::from_map(map()));
+        nominal.init().unwrap();
+        nominal
+            .write_servos(&[(16, ServoOut::PulseUs(1500.))])
+            .unwrap();
+        let long = w1.lock().unwrap().pulse_us(16).unwrap();
+        assert!(!(1450.0..=1550.).contains(&long), "{long}");
+        let mut fast = SimWorld::new();
+        fast.oscillator_hz = 26.5e6;
+        let cfg = BoardConfig {
+            oscillator_hz: 26.5e6,
+            ..BoardConfig::from_map(map())
+        };
+        let (mut measured, w2) = mock_robot_with(fast, cfg);
+        measured.init().unwrap();
+        measured
+            .write_servos(&[(16, ServoOut::PulseUs(1500.))])
+            .unwrap();
+        assert!((w2.lock().unwrap().pulse_us(16).unwrap() - 1500.).abs() < 8.);
+        assert!((w2.lock().unwrap().pwm_hz(0x40).unwrap() - 50.).abs() < 0.3);
+    }
+    #[test]
+    fn dropping_the_board_relaxes_it() {
+        let (mut hal, world) = mock_robot();
+        hal.init().unwrap();
+        hal.write_servos(&[(16, ServoOut::PulseUs(1500.)), (3, ServoOut::PulseUs(900.))])
+            .unwrap();
+        drop(hal);
+        let w = world.lock().unwrap();
+        assert_eq!((w.pulse_us(16), w.pulse_us(3)), (None, None));
     }
 }

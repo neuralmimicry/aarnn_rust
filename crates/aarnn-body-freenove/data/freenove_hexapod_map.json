@@ -31,7 +31,15 @@
     "pulse_us_at_0_deg": 500.0,
     "pulse_us_at_180_deg": 2500.0,
     "servo_range_deg": 180.0,
-    "neutral_servo_deg": 90.0
+    "neutral_servo_deg": 90.0,
+    "driver_pulse_clamp_us": [500.0, 2500.0],
+    "output_enable": {
+      "pin": "PCA9685 pin 23 (OE, active low)",
+      "wired_to_pi": "unknown",
+      "evidence": "No schematic is published in freenove_repo (searched the whole tree at the pinned commit: Datasheet/ holds only the chip datasheets). Code/Server/control.py#L21-L22 sets BCM 4 up as `servo_power_disable`, driven low (enabled) at start; Code/Server/server.py#L199-L203 drives it high for the client's servo-power-off command. That line is either the PCA9685s' OE or a load switch on the servo supply; high = servos off under both readings.",
+      "bridge_use": "Only with --servo-power-gpio 4 after an owner check (continuity from header pin 7 to PCA9685 pin 23, or servos limp with BCM 4 high); left high on exit and driven high by the guard.",
+      "verified_on_robot": false
+    }
   },
   "legs": [
     {"twin": "lf", "freenove_leg": 6, "position": "front-left", "channels": {"coxa": 16, "femur": 17, "tibia": 18}},

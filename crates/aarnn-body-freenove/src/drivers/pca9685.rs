@@ -40,13 +40,17 @@ pub struct Pca9685 {
     pub address: u8,
     pub oscillator_hz: f64,
     pub prescale: u8,
+    /// Every pulse is clamped into this range before it reaches the chip
+    /// (the servos' documented 0..180 deg travel), whatever the caller asks.
+    pub pulse_range_us: [f64; 2],
 }
 impl Pca9685 {
-    pub fn new(address: u8, oscillator_hz: f64, pwm_hz: f64) -> Self {
+    pub fn new(address: u8, oscillator_hz: f64, pwm_hz: f64, pulse_range_us: [f64; 2]) -> Self {
         Self {
             address,
             oscillator_hz,
             prescale: prescale(oscillator_hz, pwm_hz),
+            pulse_range_us,
         }
     }
     /// Bring the chip up with every output off. The outputs are switched off
@@ -73,6 +77,11 @@ impl Pca9685 {
             .round()
             .clamp(0., 4095.) as u16
     }
+    /// The pulse a request becomes on the wire (clamped to the servo range).
+    pub fn clamp_pulse_us(&self, pulse_us: f64) -> f64 {
+        let [lo, hi] = self.pulse_range_us;
+        pulse_us.clamp(lo.min(hi), hi.max(lo))
+    }
     pub fn set_pulse_us<B: I2c>(
         &self,
         bus: &mut B,
@@ -82,7 +91,7 @@ impl Pca9685 {
         if channel > 15 || !pulse_us.is_finite() {
             return Err(format!("PCA9685 channel {channel} pulse {pulse_us}"));
         }
-        let off = self.counts(pulse_us);
+        let off = self.counts(self.clamp_pulse_us(pulse_us));
         bus.write(
             self.address,
             &[
@@ -108,6 +117,23 @@ impl Pca9685 {
         bus.write(self.address, &[ALL_LED_OFF_H, FULL])
             .map_err(|e| bus_error("PCA9685", self.address, e))
     }
+    /// Relax the whole chip and report whether every write was acknowledged:
+    /// ALL_LED_OFF_H full off, then each channel's LEDn_OFF_H full off. Each
+    /// write is a single register (two bytes), so it works whether or not
+    /// auto-increment is set (a chip reset by a brown-out has AI clear), and
+    /// a write cut short by a NACK cannot leave a half-written channel. Every
+    /// write is attempted even after a failure.
+    pub fn relax_chip<B: I2c>(&self, bus: &mut B) -> Result<(), String> {
+        let mut first = self.all_off(bus).err();
+        for ch in 0..16u8 {
+            if let Err(e) = bus.write(self.address, &[LED0_ON_L + 4 * ch + 3, FULL])
+                && first.is_none()
+            {
+                first = Some(bus_error("PCA9685", self.address, e));
+            }
+        }
+        first.map_or(Ok(()), Err)
+    }
 }
 
 #[cfg(test)]
@@ -122,12 +148,16 @@ mod tests {
         // requests clamp to it.
         assert_eq!(prescale(25e6, 23.84), 255);
         assert_eq!(prescale(25e6, 10.), 255);
-        let p = Pca9685::new(0x40, 25e6, 50.);
+        let p = Pca9685::new(0x40, 25e6, 50., [500., 2500.]);
         assert!((p.period_s() - 0.019_988).abs() < 1e-5);
         // 1500 us centre ~ 307 counts; the servo range 500..2500 us.
         assert_eq!(p.counts(1500.), 307);
         assert_eq!(p.counts(500.), 102);
         assert_eq!(p.counts(2500.), 512);
         assert_eq!(p.counts(1e9), 4095);
+        // Requests outside the servo range are clamped before the wire.
+        assert_eq!(p.clamp_pulse_us(2611.), 2500.);
+        assert_eq!(p.clamp_pulse_us(120.), 500.);
+        assert_eq!(p.clamp_pulse_us(1500.), 1500.);
     }
 }

@@ -9,13 +9,22 @@
 mod common;
 use aarnn_body_freenove::{
     FRAME_S, JOINTS,
-    bridge::{HardwarePort, HardwareTiming, HwCommand, ThreadedHardware, joint_channels},
-    mock::mock_robot,
+    bridge::{
+        BrainLink, Bridge, BridgeOptions, HardwarePort, HardwareTiming, HwCommand,
+        ThreadedHardware, joint_channels,
+    },
+    contract::embedded_model,
+    control::{self, RunSettings},
+    drivers::mpu6050,
+    mock::{SimWorld, mock_robot},
     safety::{Event, Frame, Mode, Request, SafetyConfig, State, StopAction, Supervisor, Trigger},
 };
 use aarnn_embodiment::aer::OutputCode;
 use common::{FakeBrain, Rig, verified_calibration};
-use std::time::{Duration, Instant};
+use std::{
+    sync::{Arc, atomic::AtomicBool, mpsc},
+    time::{Duration, Instant},
+};
 
 #[test]
 fn starts_disarmed_with_every_servo_relaxed() {
@@ -341,21 +350,148 @@ fn the_hardware_watchdog_relaxes_when_the_control_loop_stalls() {
 }
 
 #[test]
-fn a_servo_bus_fault_stops() {
+fn a_servo_bus_fault_stops_and_the_failed_chip_is_relaxed_once_the_bus_recovers() {
     let mut rig = Rig::new(FakeBrain::holding());
     rig.arm(Mode::Stand);
     rig.run(0.2);
     rig.world.lock().unwrap().nack.insert(0x40);
     rig.run(0.1);
     assert_eq!(rig.stop_reason().as_deref(), Some("hardware_fault"));
-    // The board that still answers is relaxed; the silent one cannot be
-    // reached (the runbook's battery switch is the backstop).
-    let w = rig.world.lock().unwrap();
-    for j in &rig.cal.joints {
-        if j.channel < 16 {
-            assert_eq!(w.pulse_us(j.channel), None, "{}", j.joint);
+    // The board that still answers is relaxed; the silent one is reported
+    // unconfirmed, not assumed relaxed.
+    {
+        let w = rig.world.lock().unwrap();
+        for j in &rig.cal.joints {
+            if j.channel < 16 {
+                assert_eq!(w.pulse_us(j.channel), None, "{}", j.joint);
+            } else {
+                assert!(w.pulse_us(j.channel).is_some(), "{} still driven", j.joint);
+            }
         }
     }
+    assert_eq!(rig.bridge.last_view().unrelaxed, vec![0x40]);
+    assert!(rig.bridge.last_view().energised > 0);
+    assert_eq!(
+        rig.bridge.status_json()["unrelaxed_chips"],
+        serde_json::json!(["0x40"])
+    );
+    // No reset while the chip is unconfirmed.
+    let e = rig.request(Request::Reset).unwrap_err();
+    assert!(e.contains("0x40"), "{e}");
+    rig.run(0.5);
+    assert!(rig.bridge.last_view().fault.is_some());
+    assert!(!rig.all_relaxed());
+    // The bus recovers: the retry relaxes the chip with no operator action.
+    rig.world.lock().unwrap().nack.remove(&0x40);
+    rig.run(0.05);
+    assert!(rig.all_relaxed());
+    assert!(rig.bridge.last_view().unrelaxed.is_empty());
+    assert_eq!(rig.bridge.last_view().energised, 0);
+    // Only now does a reset clear the latch.
+    rig.request(Request::Reset).unwrap();
+    rig.run(0.05);
+    assert!(rig.bridge.last_view().fault.is_none());
+    assert_eq!(rig.state(), State::Disarmed);
+}
+
+#[test]
+fn a_servo_write_cut_short_by_a_nack_is_a_fault_and_relaxes_every_chip() {
+    let mut rig = Rig::new(FakeBrain::holding());
+    rig.arm(Mode::Stand);
+    rig.run(0.2);
+    // The next write to 0x41 is acknowledged for the pointer and the ON
+    // bytes only.
+    rig.world.lock().unwrap().partial_nack.insert(0x41, 3);
+    rig.run(0.1);
+    assert_eq!(rig.stop_reason().as_deref(), Some("hardware_fault"));
+    assert!(rig.all_relaxed());
+    assert!(rig.bridge.last_view().unrelaxed.is_empty());
+    // A relax write cut short is retried until confirmed.
+    let mut rig = Rig::new(FakeBrain::holding());
+    rig.arm(Mode::Stand);
+    rig.run(0.2);
+    {
+        let mut w = rig.world.lock().unwrap();
+        w.nack.insert(0x40);
+    }
+    rig.run(0.05);
+    assert_eq!(rig.bridge.last_view().unrelaxed, vec![0x40]);
+    {
+        let mut w = rig.world.lock().unwrap();
+        w.nack.remove(&0x40);
+        // The first retry's ALL_LED_OFF loses its data byte.
+        w.partial_nack.insert(0x40, 1);
+    }
+    rig.run(0.1);
+    assert!(rig.all_relaxed());
+    assert!(rig.bridge.last_view().unrelaxed.is_empty());
+}
+
+#[test]
+fn starting_over_a_stock_server_relaxes_the_servos_it_left_driven() {
+    let mut world = SimWorld::new();
+    for ch in [2, 9, 16, 25, 31] {
+        world.drive_as_stock_server(ch, 1700.);
+    }
+    assert!(world.pulse_us(16).is_some() && world.pulse_us(2).is_some());
+    let mut rig = Rig::with_world(
+        world,
+        FakeBrain::holding(),
+        verified_calibration(),
+        SafetyConfig::default(),
+        true,
+        200.,
+    );
+    {
+        let w = rig.world.lock().unwrap();
+        for ch in 0..32 {
+            assert_eq!(w.pulse_us(ch), None, "channel {ch} relaxed by init");
+        }
+    }
+    rig.run(0.5);
+    assert_eq!(rig.state(), State::Disarmed);
+    assert!(rig.all_relaxed());
+}
+
+#[test]
+fn a_frozen_imu_stops() {
+    let mut rig = Rig::new(FakeBrain::holding());
+    rig.arm(Mode::Stand);
+    rig.world.lock().unwrap().imu_frozen = true;
+    rig.run(0.15);
+    assert!(
+        matches!(rig.state(), State::Armed { .. }),
+        "within the 200 ms of identical samples"
+    );
+    rig.run(0.1);
+    assert_eq!(rig.stop_reason().as_deref(), Some("imu_stale"));
+    assert!(rig.all_relaxed());
+    let err = rig.bridge.last_view().imu_error.clone().unwrap_or_default();
+    assert!(err.contains("frozen"), "{err}");
+    // It cannot be armed again while frozen.
+    rig.request(Request::Reset).unwrap();
+    rig.run(0.1);
+    assert!(
+        rig.request(Request::Arm {
+            mode: Mode::Stand,
+            confirm: "ARM STAND".into()
+        })
+        .unwrap_err()
+        .contains("IMU")
+    );
+}
+
+#[test]
+fn an_imu_that_fell_back_asleep_stops() {
+    let mut rig = Rig::new(FakeBrain::holding());
+    rig.arm(Mode::Stand);
+    // A brown-out reset: PWR_MGMT_1 back to SLEEP; the data registers hold.
+    rig.world.lock().unwrap().imu_regs[mpu6050::PWR_MGMT_1 as usize] = 0x40;
+    rig.run(0.6);
+    assert_eq!(rig.stop_reason().as_deref(), Some("imu_stale"));
+    assert!(rig.all_relaxed());
+    let err = rig.bridge.last_view().imu_error.clone().unwrap_or_default();
+    assert!(err.contains("asleep"), "{err}");
 }
 
 #[test]
@@ -545,7 +681,10 @@ fn dropping_the_threaded_hardware_relaxes_everything() {
 
 #[test]
 fn every_command_stays_inside_limits_and_slew_under_a_wild_brain() {
-    // Random graded activations on every joint, re-drawn every 100 ms.
+    // Random graded activations over the WHOLE 0..1 range on every joint,
+    // re-drawn every 100 ms: the decoder asks for up to +-90 deg, far past
+    // every joint limit. The widest allowed out-of-range margin and delay
+    // let the stream run long enough for the commands to pin at the limits.
     let mut seed = 0x9e3779b97f4a7c15u64;
     let mut levels = [0.5f64; JOINTS];
     let brain = FakeBrain::new(
@@ -556,8 +695,7 @@ fn every_command_stays_inside_limits_and_slew_under_a_wild_brain() {
                     seed ^= seed << 13;
                     seed ^= seed >> 7;
                     seed ^= seed << 17;
-                    // Stay inside the out-of-range margin so the stream runs.
-                    *l = 0.35 + 0.3 * (seed % 1000) as f64 / 1000.;
+                    *l = (seed % 1001) as f64 / 1000.;
                 }
             }
             levels
@@ -566,17 +704,40 @@ fn every_command_stays_inside_limits_and_slew_under_a_wild_brain() {
                 .collect()
         }),
     );
-    let mut rig = Rig::new(brain);
+    let cfg = SafetyConfig {
+        out_of_range_margin_deg: 30.,
+        out_of_range_ms: 500.,
+        ..SafetyConfig::default()
+    };
+    let mut rig = Rig::with(brain, verified_calibration(), cfg.clone(), true, 200.);
     rig.arm(Mode::Floor);
-    let cfg = SafetyConfig::default();
     let vmax = cfg.floor.max_velocity_dps.to_radians() * FRAME_S;
     let mut prev: Option<[Option<f64>; JOINTS]> = None;
-    for _ in 0..5000 {
+    let mut decoded_beyond = [false; JOINTS];
+    let mut at_limit = [[false; 2]; JOINTS];
+    let mut armed_frames = 0;
+    for _ in 0..15000 {
         let r = rig.tick();
+        if !matches!(rig.state(), State::Armed { .. }) {
+            break;
+        }
+        armed_frames += 1;
         for i in 0..JOINTS {
             let q = r.decision.commands[i].expect("armed");
             let [lo, hi] = rig.cal.limits_rad(i);
-            assert!(q >= lo - 1e-9 && q <= hi + 1e-9);
+            assert!(q >= lo - 1e-9 && q <= hi + 1e-9, "inside the limits");
+            if let Some(n) = r.network
+                && (n[i] < lo || n[i] > hi)
+            {
+                decoded_beyond[i] = true;
+            }
+            at_limit[i][0] |= q <= lo + 1e-6;
+            at_limit[i][1] |= q >= hi - 1e-6;
+            // The pulse is the joint's own limit pulse range, never past it.
+            if let Some(p) = r.pulses_us[i] {
+                let (a, b) = (rig.cal.pulse_us(i, lo), rig.cal.pulse_us(i, hi));
+                assert!(p >= a.min(b) - 1e-6 && p <= a.max(b) + 1e-6);
+            }
             if let Some(Some(p)) = prev.map(|p| p[i]) {
                 assert!(
                     (q - p).abs() <= vmax + 1e-9,
@@ -587,9 +748,275 @@ fn every_command_stays_inside_limits_and_slew_under_a_wild_brain() {
         }
         prev = Some(r.decision.commands);
     }
+    assert!(armed_frames > 2500, "armed for {armed_frames} frames");
     assert!(
-        matches!(rig.state(), State::Armed { .. }),
-        "{:?}",
-        rig.state()
+        decoded_beyond.iter().all(|b| *b),
+        "the brain asked past every joint's limits: {decoded_beyond:?}"
     );
+    let pinned = at_limit.iter().filter(|l| l[0] || l[1]).count();
+    let both = at_limit.iter().filter(|l| l[0] && l[1]).count();
+    assert!(
+        pinned >= 15 && both >= 6,
+        "commands reached the limits: {at_limit:?}"
+    );
+    // Whatever ended the run, nothing on the wire left the servo range.
+    let w = rig.world.lock().unwrap();
+    assert!(
+        w.pulse_log
+            .iter()
+            .all(|(_, _, p)| p.is_none_or(|p| (499. ..=2501.).contains(&p)))
+    );
+    drop(w);
+    if let State::EStopped { reason, .. } = rig.state() {
+        assert_eq!(reason.name(), "out_of_range");
+        rig.run(0.05);
+        assert!(rig.all_relaxed());
+    }
+}
+
+#[test]
+fn floor_arming_needs_the_presence_code_the_robot_beeps() {
+    let mut rig = Rig::new(FakeBrain::holding());
+    rig.run(0.3);
+    let arm = Request::Arm {
+        mode: Mode::Floor,
+        confirm: "ARM FLOOR".into(),
+    };
+    // No challenge: refused (the stand session and calibration are fine).
+    let e = rig.bridge.request(&arm, rig.t).unwrap_err();
+    assert!(e.contains("presence"), "{e}");
+    // The challenge reply never carries the code; the robot's own console
+    // and its buzzer do.
+    let msg = rig.bridge.presence_challenge(rig.t).unwrap();
+    let code = rig.bridge.presence_code().unwrap().to_string();
+    assert_eq!(code.len(), 4);
+    assert!(code.bytes().all(|b| (b'1'..=b'5').contains(&b)), "{code}");
+    assert!(!msg.contains(&code));
+    assert!(
+        rig.bridge
+            .take_local_console()
+            .iter()
+            .any(|l| l.contains(&code))
+    );
+    // Decode the buzzer: count beeps per digit (gaps over 0.6 s split
+    // digits), the whole code played twice.
+    let t0 = rig.t;
+    let (mut on, mut rises) = (false, Vec::new());
+    while rig.t < t0 + 30. {
+        rig.tick();
+        let b = rig.world.lock().unwrap().buzzer;
+        if b && !on {
+            rises.push(rig.t);
+        }
+        on = b;
+    }
+    let mut groups = vec![1u32];
+    for w in rises.windows(2) {
+        if w[1] - w[0] > 0.6 {
+            groups.push(1);
+        } else {
+            *groups.last_mut().unwrap() += 1;
+        }
+    }
+    let heard: String = groups.iter().map(|g| char::from(b'0' + *g as u8)).collect();
+    assert_eq!(heard, format!("{code}{code}"), "beeps {rises:?}");
+    // Expired after 60 s.
+    rig.run(31.);
+    assert!(
+        rig.bridge
+            .request_present(&arm, Some(&code), rig.t)
+            .is_err()
+    );
+    assert_eq!(rig.state(), State::Disarmed);
+    // A wrong code consumes the challenge; the right one then fails too.
+    rig.bridge.presence_challenge(rig.t).unwrap();
+    let code = rig.bridge.presence_code().unwrap().to_string();
+    let wrong = if code == "1111" { "2222" } else { "1111" };
+    let e = rig
+        .bridge
+        .request_present(&arm, Some(wrong), rig.t)
+        .unwrap_err();
+    assert!(e.contains("wrong"), "{e}");
+    assert!(
+        rig.bridge
+            .request_present(&arm, Some(&code), rig.t)
+            .is_err()
+    );
+    // Rate limited.
+    assert!(
+        rig.bridge
+            .presence_challenge(rig.t)
+            .unwrap_err()
+            .contains("wait")
+    );
+    rig.run(10.5);
+    // The right code arms.
+    let code = rig.presence_code();
+    rig.bridge
+        .request_present(&arm, Some(&code), rig.t)
+        .unwrap();
+    assert!(matches!(rig.state(), State::Arming { .. }));
+    assert!(rig.bridge.history.iter().any(|e| matches!(
+        e,
+        Event::Refused { reason, .. } if reason.contains("wrong presence code")
+    )));
+}
+
+#[test]
+fn with_an_estop_button_fitted_the_presence_challenge_needs_a_press() {
+    let mut rig = Rig::new(FakeBrain::holding());
+    rig.world.lock().unwrap().button = Some(false);
+    rig.run(0.3);
+    let arm = Request::Arm {
+        mode: Mode::Floor,
+        confirm: "ARM FLOOR".into(),
+    };
+    rig.bridge.presence_challenge(rig.t).unwrap();
+    let code = rig.bridge.presence_code().unwrap().to_string();
+    rig.run(0.2);
+    let e = rig
+        .bridge
+        .request_present(&arm, Some(&code), rig.t)
+        .unwrap_err();
+    assert!(e.contains("button"), "{e}");
+    rig.run(10.5);
+    // Press and release while the challenge is open.
+    let code = rig.presence_code();
+    rig.bridge
+        .request_present(&arm, Some(&code), rig.t)
+        .unwrap();
+    assert!(matches!(rig.state(), State::Arming { .. }));
+}
+
+#[test]
+fn the_estop_flag_is_applied_on_the_next_frame() {
+    let mut rig = Rig::new(FakeBrain::holding());
+    rig.arm(Mode::Stand);
+    rig.run(0.2);
+    assert!(rig.all_driven());
+    let (_tx, rx) = mpsc::sync_channel(1);
+    let estop = Arc::new(AtomicBool::new(true));
+    let epoch = Instant::now() - Duration::from_secs_f64(rig.t);
+    let state_dir = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR"));
+    control::run_realtime(
+        &mut rig.bridge,
+        epoch,
+        rx,
+        RunSettings {
+            state_dir,
+            stop: Arc::new(AtomicBool::new(false)),
+            estop: estop.clone(),
+            hardware_stall_s: 0.4,
+            max_s: Some(rig.t + 0.1),
+            reconnect: None,
+            reconnect_every_s: 2.,
+            log_events: false,
+        },
+    )
+    .unwrap();
+    assert!(!estop.load(std::sync::atomic::Ordering::SeqCst));
+    assert!(rig.bridge.history.iter().any(|e| matches!(
+        e,
+        Event::Stop {
+            trigger: Trigger::Operator,
+            ..
+        }
+    )));
+    rig.t = epoch.elapsed().as_secs_f64();
+    rig.run(0.02);
+    assert!(rig.all_relaxed());
+}
+
+#[test]
+fn a_panic_inside_a_driver_call_relaxes_and_latches() {
+    let cal = verified_calibration();
+    let (hal, world) = mock_robot();
+    let epoch = Instant::now();
+    let mut hw =
+        ThreadedHardware::start(hal, joint_channels(&cal), HardwareTiming::new(200.), epoch)
+            .unwrap();
+    let pulses: [Option<f64>; JOINTS] =
+        std::array::from_fn(|i| Some(cal.pulse_us(i, cal.safe_pose_rad()[i])));
+    let post = |hw: &mut ThreadedHardware, ms: u64| {
+        let end = Instant::now() + Duration::from_millis(ms);
+        while Instant::now() < end {
+            hw.command(HwCommand {
+                seq: 1,
+                issued_s: epoch.elapsed().as_secs_f64(),
+                pulses_us: pulses,
+                servo_power: true,
+                buzzer: false,
+                clear_latch: false,
+            });
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    };
+    post(&mut hw, 150);
+    let driven = |w: &SimWorld| {
+        cal.joints
+            .iter()
+            .filter(|j| w.pulse_us(j.channel).is_some())
+            .count()
+    };
+    assert_eq!(driven(&world.lock().unwrap()), JOINTS);
+    world.lock().unwrap().panic_on_imu = true;
+    post(&mut hw, 150);
+    let v = hw.view(0.);
+    assert!(
+        v.fault.as_deref().unwrap_or("").contains("panicked"),
+        "{v:?}"
+    );
+    assert!(v.stopped && hw.finished());
+    assert_eq!(driven(&world.lock().unwrap()), 0);
+    hw.shutdown().unwrap();
+}
+
+#[test]
+fn a_hung_bus_call_ends_the_run_loop_and_shutdown_does_not_block() {
+    let model = embedded_model().unwrap();
+    let cal = verified_calibration();
+    let (hal, world) = mock_robot();
+    let epoch = Instant::now();
+    let hw = ThreadedHardware::start(hal, joint_channels(&cal), HardwareTiming::new(200.), epoch)
+        .unwrap();
+    let link: Box<dyn BrainLink> = Box::new(FakeBrain::holding());
+    let mut bridge = Bridge::new(model, cal, hw, Some(link), BridgeOptions::default()).unwrap();
+    {
+        let world = world.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            world.lock().unwrap().hang = true;
+        });
+    }
+    let (_tx, rx) = mpsc::sync_channel(1);
+    let started = Instant::now();
+    let out = control::run_realtime(
+        &mut bridge,
+        epoch,
+        rx,
+        RunSettings {
+            state_dir: std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR")),
+            stop: Arc::new(AtomicBool::new(false)),
+            estop: Arc::new(AtomicBool::new(false)),
+            hardware_stall_s: 0.4,
+            max_s: Some(10.),
+            reconnect: None,
+            reconnect_every_s: 2.,
+            log_events: false,
+        },
+    );
+    let e = out.unwrap_err();
+    assert!(e.contains("stalled"), "{e}");
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "{:?}",
+        started.elapsed()
+    );
+    // The hung thread is not joined: shutdown returns within its 2 s bound
+    // and does not claim a relax.
+    let t = Instant::now();
+    let r = bridge.hardware().shutdown();
+    assert!(r.is_err());
+    assert!(t.elapsed() < Duration::from_secs(3));
+    world.lock().unwrap().hang = false;
 }

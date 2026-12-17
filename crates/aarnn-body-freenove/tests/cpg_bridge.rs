@@ -23,14 +23,13 @@ use aarnn_body_freenove::{
     bridge::{BrainLink, Bridge, BridgeOptions, HardwareTiming, InlineHardware, joint_channels},
     calibration::Calibration,
     contract::embedded_model,
-    mock::{MockRobot, SimWorld, mock_robot},
+    mock::{MockRobot, mock_robot},
     replay::{RecordedOutputs, ReplayBrain},
     safety::{Mode, Request, SafetyConfig, State},
 };
 use aarnn_embodiment::aer::{Binding, Client, Model};
 use std::{
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
     time::Duration,
 };
 
@@ -64,7 +63,8 @@ fn binding(model: &Model, id: &str, port: u16) -> Binding {
 struct Walk {
     commands: Vec<[f64; JOINTS]>,
     final_state: State,
-    world: Arc<Mutex<SimWorld>>,
+    /// Leg pulses on the simulated PCA9685s just before the bridge stopped.
+    final_pulses: Vec<Option<f64>>,
     cal: Calibration,
     recording: Option<PathBuf>,
 }
@@ -102,12 +102,16 @@ fn walk(link: Box<dyn BrainLink>, seconds: f64, record: Option<&Path>) -> Walk {
             panic!("brain link fault at {t:.3} s: {f}");
         }
         if !armed && t >= 0.3 {
+            // The person at the robot reads the presence code.
+            bridge.presence_challenge(t).unwrap();
+            let code = bridge.presence_code().map(str::to_string);
             bridge
-                .request(
+                .request_present(
                     &Request::Arm {
                         mode: Mode::Floor,
                         confirm: "ARM FLOOR".into(),
                     },
+                    code.as_deref(),
                     t,
                 )
                 .unwrap();
@@ -120,10 +124,24 @@ fn walk(link: Box<dyn BrainLink>, seconds: f64, record: Option<&Path>) -> Walk {
         }
     }
     bridge.finish_recording().unwrap();
+    let final_pulses = {
+        let w = world.lock().unwrap();
+        cal.joints.iter().map(|j| w.pulse_us(j.channel)).collect()
+    };
+    let final_state = bridge.state().clone();
+    // Dropping the bridge drops the board, which relaxes every servo.
+    drop(bridge);
+    {
+        let w = world.lock().unwrap();
+        assert!(
+            (0..32).all(|ch| w.pulse_us(ch).is_none()),
+            "relaxed on drop"
+        );
+    }
     Walk {
         commands,
-        final_state: bridge.state().clone(),
-        world,
+        final_state,
+        final_pulses,
         cal,
         recording,
     }
@@ -171,11 +189,10 @@ fn check_gait(w: &Walk, min_swing_deg: f64) {
             );
         }
     }
-    // The simulated PCA9685s carry the final command on every leg servo.
-    let world = w.world.lock().unwrap();
+    // The simulated PCA9685s carried the final command on every leg servo.
     let last = w.commands.last().unwrap();
     for (i, j) in w.cal.joints.iter().enumerate() {
-        let p = world.pulse_us(j.channel).expect("driven");
+        let p = w.final_pulses[i].expect("driven");
         assert!(
             (p - w.cal.pulse_us(i, last[i])).abs() < 60.,
             "{} {p}",

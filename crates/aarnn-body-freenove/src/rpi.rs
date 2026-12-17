@@ -11,6 +11,7 @@
 //! slot; `BoardGpio` calls only read the slots, so the hardware thread never
 //! waits for an echo or a camera frame.
 use crate::{
+    drivers::pca9685::Pca9685,
     hal::{BoardConfig, BoardGpio, BoardHal, LumaSample, SonarSample},
     hardware::map,
 };
@@ -35,10 +36,12 @@ pub const SPEED_OF_SOUND: f64 = 343.0;
 #[derive(Debug, Clone, Default)]
 pub struct PiOptions {
     /// Drive the servo-power line (Freenove code: BCM4, high = servos off).
-    /// Off until the owner has verified it on the board.
+    /// Off until the owner has verified it on the board. Once driven it is
+    /// left high (servos off) when the process exits.
     pub servo_power_gpio: Option<u8>,
-    /// E-stop button input (to ground, internal pull-up; pressed = low).
-    /// Off by default: the hook for a physical button added later.
+    /// E-stop button input, NORMALLY CLOSED to ground with the internal
+    /// pull-up: closed = low = run; pressed (contact open) or a cut wire =
+    /// high = stop. Off by default: the hook for a button added later.
     pub estop_gpio: Option<u8>,
     /// Centre-patch luminance from the Pi camera via `rpicam-vid`.
     pub camera: bool,
@@ -146,7 +149,13 @@ impl PiGpio {
         let buzzer = pin(m.gpio_bcm.buzzer)?.into_output_low();
         let power = match opts.servo_power_gpio {
             // High = servo power off (from the vendor code; unverified).
-            Some(n) => Some(pin(n)?.into_output_high()),
+            // Not reset on drop: the line stays high (off) after exit
+            // instead of floating back to an input.
+            Some(n) => {
+                let mut p = pin(n)?.into_output_high();
+                p.set_reset_on_drop(false);
+                Some(p)
+            }
             None => None,
         };
         let button = match opts.estop_gpio {
@@ -262,7 +271,8 @@ impl BoardGpio for PiGpio {
         })
     }
     fn estop_button(&mut self) -> Option<bool> {
-        self.button.as_ref().map(|b| b.is_low())
+        // Normally closed: anything but a closed contact to ground stops.
+        self.button.as_ref().map(|b| b.is_high())
     }
     fn luminance(&mut self) -> Option<LumaSample> {
         self.luma.as_ref().and_then(|s| *s.lock().ok()?)
@@ -271,13 +281,76 @@ impl BoardGpio for PiGpio {
 
 pub type PiRobot = BoardHal<I2c, PiGpio>;
 
-/// The real robot: I2C bus 1 (400 kHz set in `config.txt`) and the GPIO.
-pub fn robot(opts: &PiOptions) -> Result<PiRobot, String> {
+fn open_bus() -> Result<I2c, String> {
     let m = map();
     let i2c = I2c::with_bus(m.i2c_bus).map_err(|e| format!("i2c bus {}: {e}", m.i2c_bus))?;
     // Bound every transaction (10 ms resolution).
     i2c.set_timeout(20)
         .map_err(|e| format!("i2c timeout: {e}"))?;
+    Ok(i2c)
+}
+
+/// The real robot: I2C bus 1 (400 kHz set in `config.txt`) and the GPIO,
+/// with the drivers configured from the calibration (`BoardConfig`).
+pub fn robot(opts: &PiOptions, cfg: BoardConfig) -> Result<PiRobot, String> {
+    let i2c = open_bus()?;
     let gpio = PiGpio::open(opts)?;
-    Ok(BoardHal::new(i2c, gpio, BoardConfig::from_map(m)))
+    Ok(BoardHal::new(i2c, gpio, cfg))
+}
+
+/// The guard's last resort after the bridge died without relaxing: open the
+/// bus on its own (no sonar, camera or buzzer), relax both PCA9685s
+/// (ALL_LED_OFF plus every channel's full-off bit), retrying each chip for
+/// up to `retry_for`, and drive the servo-power line off when one is
+/// configured. Returns each chip's outcome.
+pub fn last_resort_relax(
+    servo_power_gpio: Option<u8>,
+    retry_for: Duration,
+) -> Vec<(u8, Result<(), String>)> {
+    let m = map();
+    if let Some(n) = servo_power_gpio
+        && let Ok(gpio) = Gpio::new()
+        && let Ok(pin) = gpio.get(n)
+    {
+        let mut p = pin.into_output_high();
+        p.set_reset_on_drop(false);
+    }
+    let mut bus = match open_bus() {
+        Ok(b) => b,
+        Err(e) => {
+            return m
+                .pca9685
+                .boards
+                .iter()
+                .map(|b| (b.address, Err(e.clone())))
+                .collect();
+        }
+    };
+    let deadline = Instant::now() + retry_for;
+    let chips: Vec<Pca9685> = m
+        .pca9685
+        .boards
+        .iter()
+        .map(|b| {
+            Pca9685::new(
+                b.address,
+                m.pca9685.oscillator_hz,
+                m.pca9685.pwm_hz,
+                [m.pca9685.pulse_us_at_0_deg, m.pca9685.pulse_us_at_180_deg],
+            )
+        })
+        .collect();
+    let mut out: Vec<(u8, Result<(), String>)> = chips
+        .iter()
+        .map(|c| (c.address, c.relax_chip(&mut bus)))
+        .collect();
+    while out.iter().any(|(_, r)| r.is_err()) && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(20));
+        for (c, (_, r)) in chips.iter().zip(out.iter_mut()) {
+            if r.is_err() {
+                *r = c.relax_chip(&mut bus);
+            }
+        }
+    }
+    out
 }

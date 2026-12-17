@@ -6,7 +6,14 @@
 //!
 //! See `docs/runbooks/freenove-hexapod-bring-up.md` before running anything
 //! on the robot. Every session starts disarmed; `arm` needs a person at an
-//! interactive terminal on the robot (owner decision D2).
+//! interactive terminal on the robot (owner decision D2), and floor arming
+//! also the presence code the robot beeps.
+//!
+//! Commands that drive servos (`run`, `calibrate jog`) take the hardware
+//! lock, handle SIGINT, SIGTERM, SIGHUP and SIGQUIT by relaxing every
+//! servo, and start a guard process: if this process dies without
+//! confirming its relax (SIGKILL, OOM, a hung bus call), the guard takes the
+//! lock and relaxes both PWM chips itself.
 use aarnn_body_freenove::{
     JOINTS,
     bridge::{
@@ -16,8 +23,8 @@ use aarnn_body_freenove::{
     calibration::Calibration,
     compare,
     contract::embedded_model,
-    control::{self, ControlMsg, RunSettings},
-    hal::RobotHal,
+    control::{self, ControlMsg, LockAttempt, RunSettings, log_line},
+    hal::{BoardConfig, RobotHal},
     hardware::{MAP_JSON, map},
     mock,
     replay::{RecordedOutputs, ReplayBrain},
@@ -28,8 +35,9 @@ use aarnn_embodiment::aer::{Binding, Client, Model};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use serde_json::{Value, json};
 use std::{
-    io::{BufRead, IsTerminal, Write},
+    io::{BufRead, IsTerminal, Read, Write},
     path::{Path, PathBuf},
+    process::{Child, ChildStdin, Command, Stdio},
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
@@ -75,7 +83,8 @@ struct HwArgs {
     /// Servo-power line (vendor code: BCM 4, high = off). Off until verified.
     #[arg(long)]
     servo_power_gpio: Option<u8>,
-    /// E-stop button input (BCM, to ground). Off by default.
+    /// E-stop button input (BCM). Wire it NORMALLY CLOSED to ground: an
+    /// open contact or a cut wire reads high and stops. Off by default.
     #[arg(long)]
     estop_gpio: Option<u8>,
     /// Camera luminance channel via rpicam-vid (off: the channel is
@@ -221,8 +230,20 @@ enum Cmd {
         real: PathBuf,
         twin: PathBuf,
     },
-    /// Relax every servo (also the systemd ExecStopPost).
+    /// Relax every servo (also the systemd ExecStopPost). With a bridge
+    /// running it sends that bridge an e-stop instead of touching the bus.
     Relax(HwArgs),
+    /// Internal: the last-resort relax process `run` and `jog` start.
+    #[command(hide = true)]
+    Guard(GuardArgs),
+}
+
+#[derive(Args)]
+struct GuardArgs {
+    #[arg(long)]
+    mock: bool,
+    #[arg(long)]
+    servo_power_gpio: Option<u8>,
 }
 
 fn main() {
@@ -268,23 +289,20 @@ fn main() {
         Cmd::Compare { real, twin } => compare::compare(&real, &twin).map(|r| {
             println!("{}", serde_json::to_string_pretty(&r).unwrap_or_default());
         }),
-        Cmd::Relax(hw) => open_robot(&hw).and_then(|mut h| {
-            h.init()?;
-            h.relax_all()?;
-            let _ = h.set_servo_power(false);
-            println!("all servo outputs off");
-            Ok(())
-        }),
+        Cmd::Relax(hw) => relax_cmd(&state_dir, &hw),
+        Cmd::Guard(a) => guard(&state_dir, a),
     };
     if let Err(e) = result {
-        eprintln!("aarnn-freenove: {e}");
+        log_line(&format!("aarnn-freenove: {e}"));
         std::process::exit(1);
     }
 }
 
-fn open_robot(hw: &HwArgs) -> Result<Box<dyn RobotHal>, String> {
+fn open_robot(hw: &HwArgs, cfg: BoardConfig) -> Result<Box<dyn RobotHal>, String> {
     if hw.mock {
-        return Ok(Box::new(mock::mock_robot().0));
+        return Ok(Box::new(
+            mock::mock_robot_with(mock::SimWorld::new(), cfg).0,
+        ));
     }
     #[cfg(feature = "rpi")]
     {
@@ -294,13 +312,238 @@ fn open_robot(hw: &HwArgs) -> Result<Box<dyn RobotHal>, String> {
             camera: hw.camera,
             sonar: !hw.no_sonar,
         };
-        Ok(Box::new(aarnn_body_freenove::rpi::robot(&opts)?))
+        Ok(Box::new(aarnn_body_freenove::rpi::robot(&opts, cfg)?))
     }
     #[cfg(not(feature = "rpi"))]
     {
-        let _ = (hw.servo_power_gpio, hw.estop_gpio, hw.camera, hw.no_sonar);
+        let _ = (
+            hw.servo_power_gpio,
+            hw.estop_gpio,
+            hw.camera,
+            hw.no_sonar,
+            cfg,
+        );
         Err("built without the `rpi` feature: only --mock is available".into())
     }
+}
+
+// --- last-resort relax -------------------------------------------------------
+
+/// The guard process of a command that drives servos. It ignores terminal
+/// and stop signals and waits on a pipe from its parent. The parent writes
+/// `clean` once its own relax was confirmed; on any other end of the pipe
+/// (the parent was killed, ran out of memory, or exited with a hung
+/// hardware thread) the guard waits for the hardware lock, which the kernel
+/// releases with the dead parent, and relaxes both PWM chips itself.
+struct Guard {
+    child: Child,
+    stdin: Option<ChildStdin>,
+}
+fn spawn_guard(state_dir: &Path, hw: &HwArgs) -> Result<Guard, String> {
+    use std::os::unix::process::CommandExt;
+    let exe = std::env::current_exe().map_err(|e| format!("guard: {e}"))?;
+    let mut cmd = Command::new(exe);
+    cmd.arg("--state-dir").arg(state_dir).arg("guard");
+    if hw.mock {
+        cmd.arg("--mock");
+    }
+    if let Some(n) = hw.servo_power_gpio {
+        cmd.arg("--servo-power-gpio").arg(n.to_string());
+    }
+    // Its own process group: a terminal's SIGINT/SIGHUP to the foreground
+    // job does not reach it (it ignores them anyway).
+    cmd.stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .process_group(0);
+    let mut child = cmd.spawn().map_err(|e| format!("guard: {e}"))?;
+    let stdin = child.stdin.take();
+    let stdout = child.stdout.take().ok_or("guard: no stdout")?;
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        let mut line = String::new();
+        let _ = std::io::BufReader::new(stdout).read_line(&mut line);
+        let _ = tx.send(line);
+    });
+    match rx.recv_timeout(Duration::from_secs(5)) {
+        Ok(line) if line.trim() == "guard ready" => Ok(Guard { child, stdin }),
+        other => {
+            let _ = child.kill();
+            let _ = child.wait();
+            Err(format!("the guard process did not start: {other:?}"))
+        }
+    }
+}
+impl Guard {
+    /// Our own relax was confirmed: the guard exits without touching the bus.
+    fn clean(mut self) {
+        if let Some(mut s) = self.stdin.take() {
+            let _ = s.write_all(b"clean\n");
+            let _ = s.flush();
+        }
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while Instant::now() < deadline {
+            if let Ok(Some(_)) = self.child.try_wait() {
+                return;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+}
+
+fn guard(state_dir: &Path, a: GuardArgs) -> Result<(), String> {
+    use tokio::signal::unix::{SignalKind, signal};
+    // Registering a handler replaces the default terminating action; the
+    // streams are never polled, so the signals are simply absorbed.
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| e.to_string())?;
+    let _signals = rt
+        .block_on(async {
+            [
+                SignalKind::hangup(),
+                SignalKind::interrupt(),
+                SignalKind::terminate(),
+                SignalKind::quit(),
+            ]
+            .into_iter()
+            .map(signal)
+            .collect::<Result<Vec<_>, _>>()
+        })
+        .map_err(|e| format!("guard signals: {e}"))?;
+    {
+        let mut out = std::io::stdout().lock();
+        writeln!(out, "guard ready").map_err(|e| e.to_string())?;
+        out.flush().map_err(|e| e.to_string())?;
+    }
+    let mut text = String::new();
+    let _ = std::io::stdin().read_to_string(&mut text);
+    if text.lines().any(|l| l.trim() == "clean") {
+        return Ok(());
+    }
+    log_line(
+        &json!({"guard": "the bridge ended without confirming its relax: relaxing the PWM chips"})
+            .to_string(),
+    );
+    let _lock = control::lock_hardware_wait(state_dir, Duration::from_secs(10))?;
+    if a.mock {
+        // The simulated board died with its process: run the same relax
+        // on a fresh one so the path is exercised.
+        let (mut hal, _) = mock::mock_robot();
+        let ok = hal.relax_all().is_ok();
+        log_line(&json!({"guard": "relaxed", "mock": true, "confirmed": ok}).to_string());
+        return Ok(());
+    }
+    #[cfg(feature = "rpi")]
+    {
+        let results =
+            aarnn_body_freenove::rpi::last_resort_relax(a.servo_power_gpio, Duration::from_secs(3));
+        let ok = results.iter().all(|(_, r)| r.is_ok());
+        log_line(
+            &json!({
+                "guard": if ok { "relaxed" } else { "relax NOT confirmed: switch the servo battery off" },
+                "chips": results
+                    .iter()
+                    .map(|(a, r)| json!({"address": format!("0x{a:02x}"), "error": r.as_ref().err()}))
+                    .collect::<Vec<_>>(),
+            })
+            .to_string(),
+        );
+        if ok {
+            Ok(())
+        } else {
+            Err("last-resort relax not confirmed".into())
+        }
+    }
+    #[cfg(not(feature = "rpi"))]
+    {
+        let _ = a.servo_power_gpio;
+        Err("built without the `rpi` feature: no hardware to relax".into())
+    }
+}
+
+/// `relax`: with the hardware free, relax it directly; with a bridge holding
+/// it, send that bridge an e-stop over its socket (never fight it on the
+/// bus). Waits for a guard or an exiting bridge to let go of the lock.
+fn relax_cmd(state_dir: &Path, hw: &HwArgs) -> Result<(), String> {
+    control::ensure_state_dir(state_dir)?;
+    let socket = state_dir.join(control::SOCKET_NAME);
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        match control::try_lock_hardware(state_dir)? {
+            LockAttempt::Acquired(lock) => {
+                let mut h = open_robot(hw, BoardConfig::from_map(map()))?;
+                // No init: relax first, whatever state the chips are in.
+                let relaxed = h.relax_all();
+                let _ = h.set_servo_power(false);
+                drop(h);
+                drop(lock);
+                relaxed?;
+                println!("all servo outputs off");
+                return Ok(());
+            }
+            LockAttempt::Held { pid } => {
+                if let Ok(v) = control::call(&socket, &json!({"cmd": "estop"})) {
+                    println!(
+                        "a bridge holds the hardware ({}): sent it an e-stop\n{}",
+                        pid.map_or("pid unknown".into(), |p| format!("pid {p}")),
+                        serde_json::to_string_pretty(&v).unwrap_or_default()
+                    );
+                    return Ok(());
+                }
+                if Instant::now() >= deadline {
+                    return Err(format!(
+                        "the hardware lock is held ({}) and no bridge answers on {}",
+                        pid.map_or("pid unknown".into(), |p| format!("pid {p}")),
+                        socket.display()
+                    ));
+                }
+                thread::sleep(Duration::from_millis(50));
+            }
+        }
+    }
+}
+
+/// Handle SIGINT, SIGTERM, SIGHUP and SIGQUIT: `f` runs once, on the
+/// first. Registering replaces each signal's default (terminating) action
+/// for the rest of the process's life.
+fn on_stop_signals(rt: &tokio::runtime::Runtime, f: impl FnOnce(&'static str) + Send + 'static) {
+    use tokio::signal::unix::{Signal, SignalKind, signal};
+    let _enter = rt.enter();
+    let open = |kind: SignalKind, name: &str| match signal(kind) {
+        Ok(s) => Some(s),
+        Err(e) => {
+            log_line(
+                &json!({"warning": "no signal handler", "signal": name, "reason": e.to_string()})
+                    .to_string(),
+            );
+            None
+        }
+    };
+    let mut int = open(SignalKind::interrupt(), "SIGINT");
+    let mut term = open(SignalKind::terminate(), "SIGTERM");
+    let mut hup = open(SignalKind::hangup(), "SIGHUP");
+    let mut quit = open(SignalKind::quit(), "SIGQUIT");
+    async fn recv(s: &mut Option<Signal>) {
+        match s {
+            Some(s) => {
+                s.recv().await;
+            }
+            None => std::future::pending::<()>().await,
+        }
+    }
+    rt.spawn(async move {
+        let name = tokio::select! {
+            _ = recv(&mut int) => "SIGINT",
+            _ = recv(&mut term) => "SIGTERM",
+            _ = recv(&mut hup) => "SIGHUP",
+            _ = recv(&mut quit) => "SIGQUIT",
+        };
+        f(name);
+        // The streams stay alive (later signals are absorbed).
+        std::future::pending::<()>().await;
+    });
 }
 
 fn calibration_path(state_dir: &Path, given: Option<PathBuf>) -> PathBuf {
@@ -345,22 +588,98 @@ fn unix_now() -> u64 {
 
 fn run(state_dir: &Path, a: RunArgs) -> Result<(), String> {
     control::ensure_state_dir(state_dir)?;
+    // One owner of the hardware: a second bridge, a manual run next to the
+    // service, `relax` or a calibration tool stops here, before any bus
+    // access.
+    let _lock = control::lock_hardware(state_dir)?;
+    log_line(&json!({"bridge": "starting", "pid": std::process::id()}).to_string());
     let model = embedded_model()?;
     let cal = load_calibration(&calibration_path(state_dir, a.calibration.clone()), &model)?;
     let safety = load_safety(a.safety.as_deref())?;
-    let stand = control::stand_accepted(state_dir, &cal.digest());
+    let stand = match control::stand_accepted(state_dir, &cal.digest(), &safety) {
+        Ok(()) => true,
+        Err(reason) => {
+            log_line(&json!({"floor_mode": "locked", "reason": reason}).to_string());
+            false
+        }
+    };
     let binding = a.brain.as_deref().map(load_binding).transpose()?;
     if let Some(b) = &binding {
         b.validate(&model)?;
     }
-    let hal = open_robot(&a.hw)?;
-    let epoch = Instant::now();
-    let hw = ThreadedHardware::start(
-        hal,
-        joint_channels(&cal),
-        HardwareTiming::new(safety.watchdog_ms),
-        epoch,
-    )?;
+
+    // Signals, the control socket and the console come up first, so a
+    // signal during hardware init is still an orderly stop.
+    let stop = Arc::new(AtomicBool::new(false));
+    let estop = Arc::new(AtomicBool::new(false));
+    let (tx, rx) = mpsc::sync_channel::<ControlMsg>(16);
+    let socket = state_dir.join(control::SOCKET_NAME);
+    let console = std::io::stdin().is_terminal();
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .map_err(|e| e.to_string())?;
+    {
+        let stop = stop.clone();
+        on_stop_signals(&rt, move |name| {
+            log_line(&json!({"signal": name, "action": "e-stop and relax"}).to_string());
+            stop.store(true, Ordering::SeqCst);
+        });
+    }
+    let guard = spawn_guard(state_dir, &a.hw)?;
+    if console {
+        let (tx, stop, estop) = (tx.clone(), stop.clone(), estop.clone());
+        rt.spawn(async move {
+            use tokio::io::AsyncBufReadExt;
+            let mut lines = tokio::io::BufReader::new(tokio::io::stdin()).lines();
+            log_line("console: Enter = E-STOP, q = disarm and quit");
+            while let Ok(Some(line)) = lines.next_line().await {
+                if line.trim() != "q" {
+                    estop.store(true, Ordering::SeqCst);
+                    log_line("E-STOP requested");
+                    continue;
+                }
+                let (reply, rx) = tokio::sync::oneshot::channel();
+                let _ = tx.try_send(ControlMsg {
+                    request: control::ControlRequest::safety(Request::Disarm),
+                    reply,
+                });
+                if let Ok(Ok(Ok(v))) = tokio::time::timeout(Duration::from_secs(2), rx).await {
+                    log_line(&v.to_string());
+                }
+                tokio::time::sleep(Duration::from_secs_f64(3.5)).await;
+                stop.store(true, Ordering::SeqCst);
+                break;
+            }
+            // A closed terminal (EOF) is not a stop by itself: SIGHUP is.
+        });
+    }
+    let served = {
+        let (tx, stop, estop) = (tx.clone(), stop.clone(), estop.clone());
+        rt.spawn(async move {
+            let out = control::serve(socket, tx, stop.clone(), estop).await;
+            if let Err(e) = &out {
+                // No control socket = no way to disarm or e-stop remotely
+                // from the robot's shell: do not keep running.
+                log_line(&json!({"control_socket": "failed", "reason": e}).to_string());
+                stop.store(true, Ordering::SeqCst);
+            }
+            out
+        })
+    };
+    drop(tx);
+
+    let (hw, epoch) = match start_hardware(&a.hw, &cal, safety.watchdog_ms) {
+        Ok(v) => v,
+        Err(e) => {
+            stop.store(true, Ordering::SeqCst);
+            let _ = rt.block_on(served);
+            rt.shutdown_background();
+            // The guard is not told `clean`: it relaxes once we are gone.
+            return Err(e);
+        }
+    };
     let link_model = model.clone();
     let make_link = binding.clone().map(|b| {
         move || -> Result<Box<dyn BrainLink>, String> {
@@ -373,6 +692,7 @@ fn run(state_dir: &Path, a: RunArgs) -> Result<(), String> {
         Some(f) => Some(f()?),
         None => None,
     };
+    let watchdog_ms = safety.watchdog_ms;
     let opts = BridgeOptions {
         safety,
         camera: a.hw.camera,
@@ -392,90 +712,62 @@ fn run(state_dir: &Path, a: RunArgs) -> Result<(), String> {
             },
             json!({"brain": binding}),
         )?;
-        eprintln!("{{\"recording\":{:?}}}", path.display().to_string());
+        log_line(&json!({"recording": path.display().to_string()}).to_string());
     }
-    let stop = Arc::new(AtomicBool::new(false));
-    let (tx, rx) = mpsc::sync_channel::<ControlMsg>(16);
-    let socket = state_dir.join(control::SOCKET_NAME);
-    let console = std::io::stdin().is_terminal();
-    let rt_stop = stop.clone();
-    let rt_tx = tx.clone();
-    let runtime = thread::Builder::new()
-        .name("freenove-control".into())
-        .spawn(move || -> Result<(), String> {
-            let rt = tokio::runtime::Builder::new_multi_thread()
-                .worker_threads(1)
-                .enable_all()
-                .build()
-                .map_err(|e| e.to_string())?;
-            let out = rt.block_on(async move {
-                let signals = {
-                    let stop = rt_stop.clone();
-                    tokio::spawn(async move {
-                        let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
-                        tokio::select! {
-                            _ = tokio::signal::ctrl_c() => {}
-                            _ = async { match term.as_mut() { Some(t) => { t.recv().await; } None => std::future::pending::<()>().await } } => {}
-                        }
-                        eprintln!("{{\"signal\":\"stop: e-stop and relax\"}}");
-                        stop.store(true, Ordering::Relaxed);
-                    })
-                };
-                if console {
-                    let tx = rt_tx.clone();
-                    let stop = rt_stop.clone();
-                    tokio::spawn(async move {
-                        use tokio::io::AsyncBufReadExt;
-                        let mut lines = tokio::io::BufReader::new(tokio::io::stdin()).lines();
-                        eprintln!("console: Enter = E-STOP, q = disarm and quit");
-                        while let Ok(Some(line)) = lines.next_line().await {
-                            let quit = line.trim() == "q";
-                            let request = if quit { Request::Disarm } else { Request::Estop };
-                            let (reply, rx) = tokio::sync::oneshot::channel();
-                            let _ = tx.try_send(ControlMsg {
-                                request: control::ControlRequest::Safety(request),
-                                reply,
-                            });
-                            if let Ok(Ok(Ok(v))) = tokio::time::timeout(Duration::from_secs(2), rx).await {
-                                eprintln!("{v}");
-                            }
-                            if quit {
-                                tokio::time::sleep(Duration::from_secs_f64(3.5)).await;
-                                stop.store(true, Ordering::Relaxed);
-                                break;
-                            }
-                        }
-                    });
-                }
-                let served = control::serve(socket, rt_tx, rt_stop).await;
-                signals.abort();
-                served
-            });
-            rt.shutdown_background();
-            out
-        })
-        .map_err(|e| e.to_string())?;
-    drop(tx);
     let settings = RunSettings {
         state_dir: state_dir.to_path_buf(),
         stop: stop.clone(),
+        estop,
+        hardware_stall_s: (2. * watchdog_ms * 1e-3).max(0.4),
         max_s: a.max_s,
         reconnect: make_link,
         reconnect_every_s: 2.,
         log_events: true,
     };
     let result = control::run_realtime(&mut bridge, epoch, rx, settings);
-    stop.store(true, Ordering::Relaxed);
+    stop.store(true, Ordering::SeqCst);
     if let Some((rows, dropped)) = bridge.finish_recording()? {
-        eprintln!("{{\"recording_rows\":{rows},\"dropped\":{dropped}}}");
+        log_line(&json!({"recording_rows": rows, "dropped": dropped}).to_string());
     }
-    drop(bridge); // stops the hardware thread, which relaxes every servo
-    match runtime.join() {
-        Ok(Err(e)) => eprintln!("control socket: {e}"),
-        Err(_) => eprintln!("control socket thread panicked"),
+    // Stop the hardware thread: it relaxes every chip and reports whether
+    // each confirmed. Only a confirmed relax releases the guard.
+    let relaxed = bridge.hardware().shutdown();
+    match &relaxed {
+        Ok(()) => {
+            log_line(&json!({"hardware": "relaxed", "chips_confirmed": true}).to_string());
+            guard.clean();
+        }
+        Err(e) => log_line(
+            &json!({"hardware": "relax not confirmed", "reason": e, "guard": "relaxes the chips after this process exits"})
+                .to_string(),
+        ),
+    }
+    drop(bridge);
+    match rt.block_on(served) {
+        Ok(Err(e)) => log_line(&format!("control socket: {e}")),
+        Err(_) => log_line("control socket task failed"),
         _ => {}
     }
-    result
+    rt.shutdown_background();
+    result.and(relaxed)
+}
+
+/// Open the robot and start its hardware thread (which relaxes every servo
+/// during init).
+fn start_hardware(
+    hw: &HwArgs,
+    cal: &Calibration,
+    watchdog_ms: f64,
+) -> Result<(ThreadedHardware, Instant), String> {
+    let hal = open_robot(hw, BoardConfig::from_calibration(map(), cal))?;
+    let epoch = Instant::now();
+    let threaded = ThreadedHardware::start(
+        hal,
+        joint_channels(cal),
+        HardwareTiming::new(watchdog_ms),
+        epoch,
+    )?;
+    Ok((threaded, epoch))
 }
 
 fn simulate(state_dir: &Path, a: SimArgs) -> Result<(), String> {
@@ -546,7 +838,14 @@ fn simulate(state_dir: &Path, a: SimArgs) -> Result<(), String> {
                 })
             };
             if let Some(req) = req {
-                println!("{:?}", bridge.request(&req, now));
+                // The simulated robot's own console shows the presence code.
+                let code = if matches!(a.arm, Some(ModeArg::Floor)) {
+                    println!("{:?}", bridge.presence_challenge(now));
+                    bridge.presence_code().map(str::to_string)
+                } else {
+                    None
+                };
+                println!("{:?}", bridge.request_present(&req, code.as_deref(), now));
             }
         }
         if r.decision.commands.iter().any(Option::is_some) {
@@ -620,10 +919,16 @@ fn arm(state_dir: &Path, mode: Mode) -> Result<(), String> {
     if typed != mode.phrase() {
         return Err("cancelled".into());
     }
-    let v = control::call(
-        &socket,
-        &json!({"cmd": "arm", "mode": mode, "confirm": typed}),
-    )?;
+    let mut request = json!({"cmd": "arm", "mode": mode, "confirm": typed});
+    if mode == Mode::Floor {
+        // Presence factor: the robot beeps a one-time code and prints it
+        // only on the bridge's own console; the socket never carries it.
+        let v = control::call(&socket, &json!({"cmd": "presence"}))?;
+        println!("{}", v["message"].as_str().unwrap_or_default());
+        let code = prompt("Presence code (the digits the robot beeped): ")?;
+        request["presence"] = json!(code);
+    }
+    let v = control::call(&socket, &request)?;
     println!("{}", serde_json::to_string_pretty(&v).unwrap_or_default());
     Ok(())
 }
@@ -719,8 +1024,6 @@ fn calibrate(state_dir: &Path, what: CalCmd) -> Result<(), String> {
     control::ensure_state_dir(state_dir)?;
     let model = embedded_model()?;
     let path = state_dir.join("calibration.json");
-    let socket = state_dir.join(control::SOCKET_NAME);
-    let bridge_running = std::os::unix::net::UnixStream::connect(&socket).is_ok();
     match what {
         CalCmd::Init { force } => {
             if path.exists() && !force {
@@ -747,12 +1050,20 @@ fn calibrate(state_dir: &Path, what: CalCmd) -> Result<(), String> {
             );
             Ok(())
         }
-        _ if bridge_running => {
-            Err("stop the bridge first: calibration drives the hardware directly".into())
+        // The tools below drive the bus directly: the hardware lock first
+        // (a running bridge or service holds it).
+        CalCmd::Imu(hw) => {
+            let _lock = control::lock_hardware(state_dir)?;
+            calibrate_imu(&path, &model, &hw)
         }
-        CalCmd::Imu(hw) => calibrate_imu(&path, &model, &hw),
-        CalCmd::Battery { hw, load_v, pi_v } => calibrate_battery(&path, &model, &hw, load_v, pi_v),
-        CalCmd::Jog(hw) => jog(&path, &model, &hw),
+        CalCmd::Battery { hw, load_v, pi_v } => {
+            let _lock = control::lock_hardware(state_dir)?;
+            calibrate_battery(&path, &model, &hw, load_v, pi_v)
+        }
+        CalCmd::Jog(hw) => {
+            let _lock = control::lock_hardware(state_dir)?;
+            jog(state_dir, &path, &model, &hw)
+        }
     }
 }
 
@@ -771,7 +1082,7 @@ fn mean_imu(hal: &mut dyn RobotHal, n: usize) -> Result<([f64; 3], [f64; 3]), St
 
 fn calibrate_imu(path: &Path, model: &Model, hw: &HwArgs) -> Result<(), String> {
     let mut cal = load_calibration(path, model)?;
-    let mut hal = open_robot(hw)?;
+    let mut hal = open_robot(hw, BoardConfig::from_calibration(map(), &cal))?;
     hal.init()?;
     prompt("Place the robot level and still (servos relaxed), then press Enter")?;
     let (level, bias) = mean_imu(hal.as_mut(), 200)?;
@@ -800,7 +1111,7 @@ fn calibrate_battery(
     pi_v: f64,
 ) -> Result<(), String> {
     let mut cal = load_calibration(path, model)?;
-    let mut hal = open_robot(hw)?;
+    let mut hal = open_robot(hw, BoardConfig::from_calibration(map(), &cal))?;
     hal.init()?;
     let b = hal.read_battery()?;
     if b.load_count == 0 || b.pi_count == 0 {
@@ -845,7 +1156,31 @@ struct JogShared {
     power: bool,
 }
 
-fn jog(path: &Path, model: &Model, hw: &HwArgs) -> Result<(), String> {
+/// Stop the jog's hardware thread (it relaxes every chip) and, when that
+/// relax is confirmed, release the guard.
+fn jog_relax(hwt: &Mutex<Option<ThreadedHardware>>, guard: &Mutex<Option<Guard>>) -> bool {
+    let relaxed = hwt
+        .lock()
+        .ok()
+        .and_then(|mut h| h.take())
+        .map(|mut h| h.shutdown());
+    match relaxed {
+        Some(Ok(())) | None => {
+            if let Some(g) = guard.lock().ok().and_then(|mut g| g.take()) {
+                g.clean();
+            }
+            true
+        }
+        Some(Err(e)) => {
+            log_line(&format!(
+                "relax not confirmed ({e}): the guard relaxes the chips after exit"
+            ));
+            false
+        }
+    }
+}
+
+fn jog(state_dir: &Path, path: &Path, model: &Model, hw: &HwArgs) -> Result<(), String> {
     if !std::io::stdin().is_terminal() {
         return Err("jog needs an interactive terminal on the robot".into());
     }
@@ -854,28 +1189,41 @@ fn jog(path: &Path, model: &Model, hw: &HwArgs) -> Result<(), String> {
     if prompt("Type CALIBRATE ON STAND to continue: ")? != "CALIBRATE ON STAND" {
         return Err("cancelled".into());
     }
-    let hal = open_robot(hw)?;
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| e.to_string())?;
+    let guard = Arc::new(Mutex::new(Some(spawn_guard(state_dir, hw)?)));
+    let hal = open_robot(hw, BoardConfig::from_calibration(map(), &cal))?;
     let epoch = Instant::now();
     let safety = SafetyConfig::default();
-    let hwt = Arc::new(Mutex::new(ThreadedHardware::start(
+    let hwt = Arc::new(Mutex::new(Some(ThreadedHardware::start(
         hal,
         joint_channels(&cal),
         HardwareTiming::new(safety.watchdog_ms),
         epoch,
-    )?));
+    )?)));
     thread::sleep(Duration::from_millis(700));
-    let view = hwt.lock().map_err(|_| "lock")?.view(0.);
+    let view = hwt
+        .lock()
+        .map_err(|_| "lock")?
+        .as_mut()
+        .map(|h| h.view(0.))
+        .unwrap_or_default();
     match view.battery {
         Some((_, b)) if b.load_v >= safety.arm_min_v => println!("load battery {:.2} V", b.load_v),
-        other => return Err(format!("battery too low or unread: {other:?}")),
+        other => {
+            jog_relax(&hwt, &guard);
+            return Err(format!("battery too low or unread: {other:?}"));
+        }
     }
     let shared = Arc::new(Mutex::new(JogShared {
         pulses: [None; JOINTS],
         power: false,
     }));
     let alive = Arc::new(AtomicBool::new(true));
-    // Heartbeat: re-posts the jog command; if this process stops (Ctrl-C),
-    // the hardware watchdog relaxes everything within 200 ms.
+    // Heartbeat: re-posts the jog command; if this process stalls, the
+    // hardware watchdog relaxes everything within 200 ms.
     {
         let (hwt, shared, alive) = (hwt.clone(), shared.clone(), alive.clone());
         thread::spawn(move || {
@@ -886,7 +1234,9 @@ fn jog(path: &Path, model: &Model, hw: &HwArgs) -> Result<(), String> {
                     Ok(s) => (s.pulses, s.power),
                     Err(_) => break,
                 };
-                if let Ok(mut h) = hwt.lock() {
+                if let Ok(mut h) = hwt.lock()
+                    && let Some(h) = h.as_mut()
+                {
                     h.command(HwCommand {
                         seq,
                         issued_s: epoch.elapsed().as_secs_f64(),
@@ -900,33 +1250,44 @@ fn jog(path: &Path, model: &Model, hw: &HwArgs) -> Result<(), String> {
             }
         });
     }
+    // SIGINT, SIGTERM, SIGHUP (the SSH session or terminal went away) and
+    // SIGQUIT: relax at once, confirm, then exit.
     {
-        let alive = alive.clone();
-        thread::spawn(move || {
-            if let Ok(rt) = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-            {
-                rt.block_on(async {
-                    let _ = tokio::signal::ctrl_c().await;
-                });
+        let (hwt, guard, shared, alive) =
+            (hwt.clone(), guard.clone(), shared.clone(), alive.clone());
+        on_stop_signals(&rt, move |name| {
+            if let Ok(mut s) = shared.lock() {
+                s.pulses = [None; JOINTS];
+                s.power = false;
             }
             alive.store(false, Ordering::Relaxed);
-            thread::sleep(Duration::from_millis(400));
-            eprintln!("\ninterrupted: servos relaxed by the hardware watchdog");
+            let ok = jog_relax(&hwt, &guard);
+            log_line(&format!(
+                "{name}: servos {}",
+                if ok {
+                    "relaxed"
+                } else {
+                    "NOT confirmed relaxed (guard takes over)"
+                }
+            ));
             std::process::exit(130);
         });
     }
+    thread::spawn(move || rt.block_on(std::future::pending::<()>()));
     let names = model.io.output_names.clone();
     let mut q = [0f64; JOINTS];
     let mut energised = [false; JOINTS];
     let mut sel = 0usize;
     let mut dir_ok = [false; JOINTS];
     let mut swept = [false; JOINTS];
+    // Every command is clamped to the joint's limits (the driver clamps
+    // the pulse to the servo range again).
     let set = |cal: &Calibration, i: usize, q_deg: f64| {
+        let j = &cal.joints[i];
+        let q = q_deg.clamp(j.min_deg.min(j.max_deg), j.max_deg.max(j.min_deg));
         if let Ok(mut s) = shared.lock() {
             s.power = true;
-            s.pulses[i] = Some(cal.pulse_us(i, q_deg.to_radians()));
+            s.pulses[i] = Some(cal.pulse_us(i, q.to_radians()));
         }
     };
     // Shaped move at 60 deg/s.
@@ -944,13 +1305,9 @@ fn jog(path: &Path, model: &Model, hw: &HwArgs) -> Result<(), String> {
     loop {
         print!("[{}] {:+.1} deg> ", names[sel], q[sel]);
         std::io::stdout().flush().ok();
+        // An unreadable terminal ends the session (and relaxes below).
         let mut line = String::new();
-        if stdin
-            .lock()
-            .read_line(&mut line)
-            .map_err(|e| e.to_string())?
-            == 0
-        {
+        if !matches!(stdin.lock().read_line(&mut line), Ok(n) if n > 0) {
             break;
         }
         let words: Vec<&str> = line.split_whitespace().collect();
@@ -1010,14 +1367,23 @@ fn jog(path: &Path, model: &Model, hw: &HwArgs) -> Result<(), String> {
                 }
             }
             ["off", _] => match arg(1) {
-                Some(d) if (cal.joints[sel].offset_deg + d).abs() <= 30. => {
-                    cal.joints[sel].offset_deg += d;
-                    if energised[sel] {
-                        set(&cal, sel, q[sel]);
+                Some(d) => {
+                    // The whole calibration is re-validated: the offset must
+                    // keep every limit inside the servo's 0..180 deg.
+                    let mut trial = cal.clone();
+                    trial.joints[sel].offset_deg += d;
+                    match trial.validate(&names) {
+                        Ok(()) => {
+                            cal = trial;
+                            if energised[sel] {
+                                set(&cal, sel, q[sel]);
+                            }
+                            println!("offset {:+.1}", cal.joints[sel].offset_deg);
+                        }
+                        Err(e) => println!("refused: {e}"),
                     }
-                    println!("offset {:+.1}", cal.joints[sel].offset_deg);
                 }
-                _ => println!("offset must stay within +-30 deg"),
+                None => println!("off needs degrees"),
             },
             ["dir"] => {
                 if !energised[sel] {
@@ -1034,15 +1400,25 @@ fn jog(path: &Path, model: &Model, hw: &HwArgs) -> Result<(), String> {
                 move_to(&cal, sel, base, t);
                 let ok = prompt(
                     "Did it move that way? [y = yes / f = flip direction / anything else = unsure] ",
-                )?;
+                )
+                .unwrap_or_default();
                 move_to(&cal, sel, t, base);
                 match ok.as_str() {
                     "y" => dir_ok[sel] = true,
                     "f" => {
-                        cal.joints[sel].direction = -cal.joints[sel].direction;
+                        let mut trial = cal.clone();
+                        trial.joints[sel].direction = -trial.joints[sel].direction;
                         dir_ok[sel] = false;
-                        set(&cal, sel, q[sel]);
-                        println!("direction flipped; re-zero the offset and run dir again");
+                        match trial.validate(&names) {
+                            Ok(()) => {
+                                cal = trial;
+                                set(&cal, sel, q[sel]);
+                                println!("direction flipped; re-zero the offset and run dir again");
+                            }
+                            Err(e) => println!(
+                                "not flipped: {e} (adjust the offset or limits first)"
+                            ),
+                        }
                     }
                     _ => dir_ok[sel] = false,
                 }
@@ -1059,7 +1435,8 @@ fn jog(path: &Path, model: &Model, hw: &HwArgs) -> Result<(), String> {
                 move_to(&cal, sel, lo, hi);
                 move_to(&cal, sel, hi, 0.);
                 q[sel] = 0.;
-                swept[sel] = prompt("Clear of collisions over the whole range? [y/N] ")? == "y";
+                swept[sel] = prompt("Clear of collisions over the whole range? [y/N] ")
+                    .is_ok_and(|a| a == "y");
             }
             ["min", _] | ["max", _] => match arg(1) {
                 Some(v) => {
@@ -1127,7 +1504,8 @@ fn jog(path: &Path, model: &Model, hw: &HwArgs) -> Result<(), String> {
                 if dir_ok.iter().all(|d| *d)
                     && prompt(
                         "In `pose calib`, is every coxa radial, every femur horizontal and every tibia vertical? [y/N] ",
-                    )? == "y"
+                    )
+                    .is_ok_and(|a| a == "y")
                 {
                     cal.verified.offsets = true;
                     println!("offsets verified");
@@ -1158,7 +1536,10 @@ fn jog(path: &Path, model: &Model, hw: &HwArgs) -> Result<(), String> {
     thread::sleep(Duration::from_millis(100));
     alive.store(false, Ordering::Relaxed);
     thread::sleep(Duration::from_millis(50));
-    drop(hwt);
-    println!("servos relaxed");
-    Ok(())
+    if jog_relax(&hwt, &guard) {
+        println!("servos relaxed");
+        Ok(())
+    } else {
+        Err("relax not confirmed: the guard relaxes the chips after exit".into())
+    }
 }

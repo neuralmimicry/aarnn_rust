@@ -13,7 +13,9 @@ use aarnn_body_freenove::{
     },
     calibration::Calibration,
     contract::embedded_model,
-    mock::{MockRobot, SimWorld, mock_robot},
+    hal::BoardConfig,
+    hardware::map,
+    mock::{MockRobot, SimWorld, mock_robot_with},
     safety::{Mode, Request, SafetyConfig, State},
 };
 use aarnn_embodiment::aer::{Capture, OutputCode, Reply, Status};
@@ -125,8 +127,27 @@ impl Rig {
         stand_accepted: bool,
         hw_watchdog_ms: f64,
     ) -> Self {
+        Self::with_world(
+            SimWorld::new(),
+            brain,
+            cal,
+            safety,
+            stand_accepted,
+            hw_watchdog_ms,
+        )
+    }
+    /// A rig on a prepared simulated board (a stock server's leftovers, an
+    /// odd oscillator).
+    pub fn with_world(
+        world: SimWorld,
+        brain: FakeBrain,
+        cal: Calibration,
+        safety: SafetyConfig,
+        stand_accepted: bool,
+        hw_watchdog_ms: f64,
+    ) -> Self {
         let model = embedded_model().unwrap();
-        let (hal, world) = mock_robot();
+        let (hal, world) = mock_robot_with(world, BoardConfig::from_calibration(map(), &cal));
         let hw = InlineHardware::new(
             hal,
             joint_channels(&cal),
@@ -173,13 +194,33 @@ impl Rig {
     pub fn request(&mut self, r: Request) -> Result<String, String> {
         self.bridge.request(&r, self.t)
     }
+    /// Floor mode: the person at the robot reads the presence code (and
+    /// presses and releases the e-stop button when one is fitted).
+    pub fn presence_code(&mut self) -> String {
+        self.bridge.presence_challenge(self.t).unwrap();
+        let code = self.bridge.presence_code().unwrap().to_string();
+        let fitted = self.world.lock().unwrap().button.is_some();
+        if fitted {
+            self.world.lock().unwrap().button = Some(true);
+            self.run(0.05);
+            self.world.lock().unwrap().button = Some(false);
+            self.run(0.05);
+        }
+        code
+    }
     pub fn arm(&mut self, mode: Mode) {
         self.run(0.3);
-        self.request(Request::Arm {
-            mode,
-            confirm: mode.phrase().into(),
-        })
-        .unwrap();
+        let code = (mode == Mode::Floor).then(|| self.presence_code());
+        self.bridge
+            .request_present(
+                &Request::Arm {
+                    mode,
+                    confirm: mode.phrase().into(),
+                },
+                code.as_deref(),
+                self.t,
+            )
+            .unwrap();
         for _ in 0..5000 {
             self.tick();
             if matches!(self.bridge.state(), State::Armed { .. }) {

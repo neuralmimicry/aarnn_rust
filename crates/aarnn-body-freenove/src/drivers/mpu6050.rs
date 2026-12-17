@@ -25,12 +25,18 @@ pub const WHO_AM_I: u8 = 0x75;
 pub const WHO_AM_I_VALUE: u8 = 0x68;
 pub const G: f64 = 9.80665;
 
+/// PWR_MGMT_1 SLEEP bit.
+pub const PWR_MGMT_1_SLEEP: u8 = 0x40;
+
 /// One sample in the sensor's own axes (SI units).
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct Sample {
     pub accel_mps2: [f64; 3],
     pub gyro_rps: [f64; 3],
     pub temp_c: f64,
+    /// The 14 register bytes it came from. A live sensor's noise changes
+    /// them every sample; a run of identical bytes means a frozen chip.
+    pub raw: [u8; 14],
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -91,6 +97,14 @@ impl Mpu6050 {
             .map_err(|e| bus_error("MPU-6050", self.address, e))?;
         Ok(self.convert(&raw))
     }
+    /// Is the chip awake? (PWR_MGMT_1 SLEEP clear; a brown-out or reset
+    /// puts it back to sleep, and an asleep chip returns stale registers.)
+    pub fn awake<B: I2c>(&self, bus: &mut B) -> Result<bool, String> {
+        let mut reg = [0u8];
+        bus.write_read(self.address, &[PWR_MGMT_1], &mut reg)
+            .map_err(|e| bus_error("MPU-6050", self.address, e))?;
+        Ok(reg[0] & (PWR_MGMT_1_SLEEP | 0x80) == 0)
+    }
     pub fn convert(&self, raw: &[u8; 14]) -> Sample {
         let word = |i: usize| f64::from(i16::from_be_bytes([raw[2 * i], raw[2 * i + 1]]));
         let a = G / self.accel_lsb_per_g();
@@ -99,6 +113,7 @@ impl Mpu6050 {
             accel_mps2: [word(0) * a, word(1) * a, word(2) * a],
             temp_c: word(3) / 340. + 36.53,
             gyro_rps: [word(4) * w, word(5) * w, word(6) * w],
+            raw: *raw,
         }
     }
 }
