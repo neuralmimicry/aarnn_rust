@@ -29673,8 +29673,7 @@ mod tests {
         /// Morphology development on: a pass that makes and removes
         /// synapses in the host matrices. It runs on the stepping thread
         /// here and takes seconds, so one case keeps it (one pass, about
-        /// step 200) and the others keep their structure (the morphology
-        /// cases develop once before the snapshot).
+        /// step 200) and the others keep their structure.
         morpho_development: bool,
         /// Exactly the stages that must fall back to the CPU reference.
         fallbacks: &'static [&'static str],
@@ -29866,28 +29865,23 @@ mod tests {
                 on_device: all(&[&NEURON_STAGES, &DENSE_STAGES, &PLASTICITY_STAGES]),
                 ..base
             },
+            // The morphology cases start without morphology synapses
+            // (development is off here and makes none in a few hundred
+            // quiet steps), so every accumulation stage takes the reference
+            // and the cases check the neuron steps and STP with morphology
+            // and delays on. The morphology routes are checked with explicit
+            // synapses by `aarnn_gpu_full_parity_replays_morphology_delays_and_growth`.
             BitExactCase {
                 label: "morphology+delays aarnn, homogeneous, input layer 0, drives, moving ACh",
                 morphology: true,
                 plasticity: false,
                 drives: true,
                 moving_ach: true,
-                on_device: all(&[
-                    &NEURON_STAGES,
-                    &DENSE_STAGES,
-                    &["short_term_plasticity"],
-                    if cfg!(all(feature = "morpho", feature = "growth3d")) {
-                        &["release_decisions"][..]
-                    } else {
-                        &[][..]
-                    },
-                ]),
+                fallbacks: &DENSE_STAGES,
+                on_device: all(&[&NEURON_STAGES, &["short_term_plasticity"]]),
                 ..base
             },
-            // The Human profile's input layer 1 takes the reference (the
-            // device routes have no sensory term there), layer 0 too (its
-            // device route adds the sensory rows); layer 2 and the readout
-            // take the device. Growth makes the layers unequal.
+            // Growth makes the layers unequal.
             BitExactCase {
                 label: "morphology+delays aarnn, Human input layer 1, growth, \
                         adaptive threshold and refractory off, moving ACh",
@@ -29897,17 +29891,8 @@ mod tests {
                 moving_ach: true,
                 branches_off: true,
                 growth: true,
-                fallbacks: &AARNN_DENSE_FALLBACKS,
-                on_device: all(&[
-                    &NEURON_STAGES,
-                    &["hidden_layer_accumulation", "output_input_accumulation"],
-                    &["short_term_plasticity"],
-                    if cfg!(all(feature = "morpho", feature = "growth3d")) {
-                        &["release_decisions"][..]
-                    } else {
-                        &[][..]
-                    },
-                ]),
+                fallbacks: &DENSE_STAGES,
+                on_device: all(&[&NEURON_STAGES, &["short_term_plasticity"]]),
                 ..base
             },
         ];
@@ -29979,19 +29964,6 @@ mod tests {
                 net.neuron_types.clear();
             }
             let mut device = Runner::new(lif, stdp, net.clone(), case.model, case.learning);
-            // The morphology routes carry the synapses morphology
-            // development makes: one pass before the snapshot (on the CPU),
-            // then the structure stays.
-            #[cfg(all(feature = "morpho", feature = "growth3d"))]
-            if case.morphology {
-                device.net.morpho_growth_enabled = true;
-                device.apply_morpho_evolution(200.0, false);
-                device.net.morpho_growth_enabled = false;
-                assert!(
-                    !device.morph.synapses.is_empty(),
-                    "{label}: development made no synapse"
-                );
-            }
             device.follow_global_cl_now();
             assert!(
                 device.cl.is_some(),
