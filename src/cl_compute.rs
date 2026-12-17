@@ -626,10 +626,11 @@ pub struct CLBuffers {
     pub threshold_offset: Buffer<f64>,
     pub i_total: Buffer<f64>,
     pub spk: Buffer<i8>,
-    /// The population's spikes at the start of the step, the presynaptic
-    /// input of the dense sums that read it: the reference sums step-start
-    /// spikes, while `spk` holds this step's spikes once the population has
-    /// stepped (and stale ones if it stepped on the CPU).
+    /// The presynaptic spikes of the dense sums that read this population,
+    /// uploaded from host state before each sum: `spk` holds this step's
+    /// spikes only if the population stepped on the device (and nothing
+    /// before it first does), and the reference reads the step-start
+    /// spikes for some sums and this step's for others.
     pub pre_spk: Buffer<i8>,
     pub x_trace: Buffer<f64>,
     pub size: usize,
@@ -675,21 +676,9 @@ impl CLBuffers {
         })
     }
 
-    /// Uploads the step-start spikes (`active`: the cells that had fired
-    /// when the step began, in the first `n` cells) into `pre_spk`.
-    pub fn write_step_start_spikes(
-        &mut self,
-        queue: &CommandQueue,
-        active: &[usize],
-        n: usize,
-    ) -> ClResult<()> {
-        let mut spikes = vec![0i8; n];
-        for &i in active {
-            if let Some(spike) = spikes.get_mut(i) {
-                *spike = 1;
-            }
-        }
-        unsafe { queue.enqueue_write_buffer(&mut self.pre_spk, CL_TRUE, 0, &spikes, &[]) }
+    /// Uploads `spikes` (one per cell) into `pre_spk`.
+    pub fn write_pre_spikes(&mut self, queue: &CommandQueue, spikes: &[i8]) -> ClResult<()> {
+        unsafe { queue.enqueue_write_buffer(&mut self.pre_spk, CL_TRUE, 0, spikes, &[]) }
     }
 }
 

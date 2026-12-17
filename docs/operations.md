@@ -293,10 +293,13 @@ its `w_in` learning on the CPU, as the reference does; with morphology its
 other hidden layers still take the device, and so does the input layer when no
 sensory synapse reaches it. AARNN hidden-layer accumulation without morphology
 always runs on the CPU: the dense device route has no term for the recurrent
-currents or layer 0's theta, perceptual-error and random-energy drives. The
-dense device sums read the presynaptic layer's spikes as they were when the
-step began, uploaded each step, as the reference does (the device spike
-buffer already holds this step's spikes once that layer has stepped). The
+currents or layer 0's theta, perceptual-error and random-energy drives. So
+does its output accumulation without morphology, which reads the last hidden
+layer's spikes of this step through the delay history. The dense device sums
+of LIF and Izhikevich networks upload the presynaptic spikes the reference
+reads from host state before each sum: the step-start spikes for backward
+sums and for the forward and output sums of the reference's parallel
+branches, this step's spikes on its sequential branches. The
 device synaptic filter takes the static acetylcholine gain; the dynamic ACh
 level is applied on the host after either filter, as on the CPU. A neuron
 step leaves the adaptive threshold and the refractory counter as they were

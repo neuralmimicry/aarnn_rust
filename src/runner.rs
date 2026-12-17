@@ -3506,14 +3506,7 @@ impl Runner {
 
     #[cfg(feature = "opencl")]
     fn mark_all_weights_dirty(&mut self) {
-        self.cl_w_in_dirty = true;
-        self.cl_w_out_dirty = true;
-        for d in &mut self.cl_w_hh_fwd_dirty {
-            *d = true;
-        }
-        for d in &mut self.cl_w_hh_bwd_dirty {
-            *d = true;
-        }
+        self.mark_cl_weight_matrices_dirty();
     }
     pub fn is_layer_assigned(&self, l: usize) -> bool {
         match &self.layer_range {
@@ -4319,6 +4312,19 @@ impl Runner {
             }
         }
         &self.net.aarnn_bio
+    }
+
+    /// One spike flag per cell for the first `n` cells, set where `fired`
+    /// lists the cell.
+    #[cfg(feature = "opencl")]
+    fn spike_flags(fired: &[usize], n: usize) -> Vec<i8> {
+        let mut flags = vec![0i8; n];
+        for &i in fired {
+            if let Some(flag) = flags.get_mut(i) {
+                *flag = 1;
+            }
+        }
+        flags
     }
 
     /// Whether the dense device accumulation of the hidden layers serves
@@ -5636,6 +5642,10 @@ impl Runner {
     pub(crate) fn note_structure_changed(&mut self, reason: &'static str) {
         observe_hit!(reason);
         self.slow_maintenance.structure_changed = true;
+        // The device copies of the weights are now stale (morphology adds
+        // and removes synapses between steps).
+        #[cfg(feature = "opencl")]
+        self.mark_cl_weight_matrices_dirty();
     }
 
     /// Note a synapse written by a structural rule outside a full
@@ -5643,6 +5653,8 @@ impl Runner {
     /// step (exact, without a full scan).
     fn note_synapse_written(&mut self, m: WeightMatrix, row: usize) {
         self.slow_maintenance.written_rows.push((m, row));
+        #[cfg(feature = "opencl")]
+        self.mark_cl_weight_matrices_dirty();
     }
 
     /// The weights and presence counters of one matrix.
@@ -16707,10 +16719,23 @@ impl Runner {
                                             } else {
                                                 gpu_success = false;
                                             }
-                                        } else if let Err(e) = buf_prev.write_step_start_spikes(
+                                        } else if let Err(e) = buf_prev.write_pre_spikes(
                                             &cl.queue,
-                                            &active_h_indices[l - 1],
-                                            num_previous_hidden_neurons,
+                                            // As the reference: its parallel
+                                            // branch with morphology support
+                                            // sums the step-start spikes,
+                                            // its other branches this step's
+                                            // (already recorded for l - 1).
+                                            &if cfg!(all(feature = "morpho", feature = "growth3d"))
+                                                && can_parallel_light(num_current_hidden_neurons)
+                                            {
+                                                Self::spike_flags(
+                                                    &active_h_indices[l - 1],
+                                                    num_previous_hidden_neurons,
+                                                )
+                                            } else {
+                                                self.last_spk_h[l - 1].to_vec()
+                                            },
                                         ) {
                                             nm_log!(
                                                 "[warn] OpenCL dense HH fwd spike write failed: {:?}",
@@ -16880,13 +16905,13 @@ impl Runner {
                                                     } else {
                                                         gpu_success = false;
                                                     }
-                                                } else if let Err(e) = buf_next
-                                                    .write_step_start_spikes(
-                                                        &cl.queue,
+                                                } else if let Err(e) = buf_next.write_pre_spikes(
+                                                    &cl.queue,
+                                                    &Self::spike_flags(
                                                         &active_h_indices[l + 1],
                                                         num_next_hidden_neurons,
-                                                    )
-                                                {
+                                                    ),
+                                                ) {
                                                     nm_log!(
                                                         "[warn] OpenCL dense HH bwd spike write failed: {:?}",
                                                         e
@@ -18976,12 +19001,12 @@ impl Runner {
             let cl_mgr = self.cl.clone();
             #[cfg(feature = "opencl")]
             if let Some(ref cl) = cl_mgr {
+                // AARNN output takes the reference: without morphology it
+                // reads the last hidden layer's spikes of this step with the
+                // release of that frame (the delay history), which the dense
+                // device route does not.
                 let use_aarnn = matches!(self.neuron_model, NeuronModel::Aarnn);
-                if !use_aarnn
-                    || (aarnn_gpu_transition_supported
-                        && !self.net.use_morphology
-                        && !self.net.use_aarnn_delays)
-                {
+                if !use_aarnn {
                     if num_hidden_layers > 0 {
                         let w_out_ready = self.sync_cl_w_out_to_gpu();
                         self.sync_cl_buffers(out_conn_layer, false);
@@ -19081,10 +19106,20 @@ impl Runner {
                                         } else {
                                             gpu_success = false;
                                         }
-                                    } else if let Err(e) = buf_last.write_step_start_spikes(
+                                    } else if let Err(e) = buf_last.write_pre_spikes(
                                         &cl.queue,
-                                        &active_h_indices[out_conn_layer],
-                                        num_last_layer_neurons,
+                                        // As the reference: its parallel
+                                        // branches sum the step-start
+                                        // spikes, its sequential branch
+                                        // this step's.
+                                        &if can_parallel_light(num_output_neurons) {
+                                            Self::spike_flags(
+                                                &active_h_indices[out_conn_layer],
+                                                num_last_layer_neurons,
+                                            )
+                                        } else {
+                                            self.last_spk_h[out_conn_layer].to_vec()
+                                        },
                                     ) {
                                         nm_log!(
                                             "[warn] OpenCL dense output spike write failed: {:?}",
@@ -29630,10 +29665,67 @@ mod tests {
         branches_off: bool,
         /// Developmental growth on (unequal layer sizes).
         growth: bool,
+        /// Morphology development on: a pass that makes and removes
+        /// synapses in the host matrices. It runs on the stepping thread
+        /// here and takes seconds, so one case keeps it (one pass, about
+        /// step 200) and the others keep their structure.
+        morpho_development: bool,
         /// Exactly the stages that must fall back to the CPU reference.
         fallbacks: &'static [&'static str],
         /// Stages that must have run on the device.
         on_device: &'static [&'static str],
+    }
+
+    /// Morphology writes synapses into the host matrices between steps:
+    /// every device copy must be uploaded again before its next use (the
+    /// dense LIF bitwise case diverged by one new synapse's 0.05 at step 9).
+    #[test]
+    #[cfg(feature = "opencl")]
+    fn a_structural_change_marks_every_device_weight_matrix_dirty() {
+        let mut net = NetworkConfig::default();
+        net.num_sensory_neurons = 3;
+        net.num_hidden_layers = 3;
+        net.num_hidden_per_layer_initial = 4;
+        net.num_output_neurons = 2;
+        net.growth_enabled = false;
+        let flags = |r: &Runner| -> Vec<bool> {
+            [r.cl_w_in_dirty, r.cl_w_out_dirty]
+                .into_iter()
+                .chain(r.cl_w_hh_fwd_dirty.iter().copied())
+                .chain(r.cl_w_hh_bwd_dirty.iter().copied())
+                .chain(r.cl_w_hh_rec_dirty.iter().copied())
+                .collect()
+        };
+        for change in ["structure", "synapse"] {
+            let mut r = Runner::new(
+                LIFParams::default(),
+                STDPParams::default(),
+                net.clone(),
+                NeuronModel::Lif,
+                Learning::Stdp,
+            );
+            r.cl_w_in_dirty = false;
+            r.cl_w_out_dirty = false;
+            for dirty in r
+                .cl_w_hh_fwd_dirty
+                .iter_mut()
+                .chain(r.cl_w_hh_bwd_dirty.iter_mut())
+                .chain(r.cl_w_hh_rec_dirty.iter_mut())
+            {
+                *dirty = false;
+            }
+            assert_eq!(flags(&r).len(), 2 + 2 + 2 + 3, "{change}");
+            if change == "structure" {
+                r.note_structure_changed("structure_changed/test");
+            } else {
+                r.note_synapse_written(WeightMatrix::Fwd(0), 0);
+            }
+            assert!(
+                flags(&r).into_iter().all(|dirty| dirty),
+                "{change}: {:?}",
+                flags(&r)
+            );
+        }
     }
 
     /// Networks large enough to take the parallel CPU branches, run on the
@@ -29685,11 +29777,14 @@ mod tests {
             moving_ach: false,
             branches_off: false,
             growth: false,
+            morpho_development: false,
             fallbacks: &[],
             on_device: &[],
         };
-        // Dense AARNN accumulation always takes the reference (the device
-        // route has no recurrent or drive terms).
+        // Dense AARNN hidden accumulation always takes the reference (the
+        // device route has no recurrent or drive terms), and so does its
+        // output without morphology (it reads this step's spikes through
+        // the delay history).
         const AARNN_DENSE_FALLBACKS: [&str; 2] =
             ["hidden_input_accumulation", "hidden_layer_accumulation"];
         let izhikevich = NeuronModel::Izh(crate::config::IzhikevichParams::from_preset(
@@ -29701,10 +29796,10 @@ mod tests {
                 label: "dense aarnn, homogeneous, input layer 0, drives, moving ACh",
                 drives: true,
                 moving_ach: true,
-                fallbacks: &AARNN_DENSE_FALLBACKS,
+                fallbacks: &DENSE_STAGES,
                 on_device: all(&[
                     &NEURON_STAGES,
-                    &["output_input_accumulation", "short_term_plasticity"],
+                    &["short_term_plasticity"],
                     &PLASTICITY_STAGES,
                 ]),
                 ..base
@@ -29715,10 +29810,10 @@ mod tests {
             BitExactCase {
                 label: "dense aarnn, homogeneous, Human input layer 1",
                 input_layer_0: false,
-                fallbacks: &AARNN_DENSE_FALLBACKS,
+                fallbacks: &DENSE_STAGES,
                 on_device: all(&[
                     &NEURON_STAGES,
-                    &["output_input_accumulation", "short_term_plasticity"],
+                    &["short_term_plasticity"],
                     &PLASTICITY_STAGES[1..],
                 ]),
                 ..base
@@ -29733,9 +29828,10 @@ mod tests {
                 ..base
             },
             BitExactCase {
-                label: "dense lif, stdp",
+                label: "dense lif, stdp, morphology development",
                 model: NeuronModel::Lif,
                 learning: Learning::Stdp,
+                morpho_development: true,
                 on_device: all(&[&NEURON_STAGES, &DENSE_STAGES, &PLASTICITY_STAGES]),
                 ..base
             },
@@ -29847,6 +29943,13 @@ mod tests {
                 net.theta_rhythm_enabled = true;
                 net.perceptual_loop_enabled = true;
             }
+            if case.morpho_development {
+                // A pass every 200 ms (LIF ignores the depth otherwise).
+                assert!(!matches!(case.model, NeuronModel::Aarnn));
+                net.aarnn_layer_depth = 1;
+            } else {
+                net.morpho_growth_enabled = false;
+            }
             if case.branches_off {
                 net.aarnn_bio.adaptive_threshold_enabled = false;
                 net.aarnn_bio.izh_refractory_ms = 0.0;
@@ -29921,6 +30024,9 @@ mod tests {
                 assert_eq!(in_l == 0, case.input_layer_0, "{label}: input layer");
             }
             let sensory = device.net.num_sensory_neurons;
+            // Spikes per hidden layer and output over the run: a silent
+            // population would leave its sums untested.
+            let mut fired = vec![0usize; device.net.num_hidden_layers + 1];
             let begun = std::time::Instant::now();
             eprintln!("bitwise case: {label} (set up in {:?})", setup.elapsed());
             for step in 0..STEPS {
@@ -29945,6 +30051,19 @@ mod tests {
                 }
                 assert_eq!(device_out.spk_h, cpu_out.spk_h, "{label} step {step}");
                 assert_eq!(device_out.spk_o, cpu_out.spk_o, "{label} step {step}");
+                for (count, spikes) in fired
+                    .iter_mut()
+                    .zip(device_out.spk_h.iter().chain([&device_out.spk_o]))
+                {
+                    *count += spikes.iter().filter(|&&s| s != 0).count();
+                }
+            }
+            eprintln!("bitwise case: {label}: spikes per population {fired:?}");
+            if !matches!(case.model, NeuronModel::Aarnn) {
+                assert!(
+                    fired.iter().all(|&count| count > 0),
+                    "{label}: a population never fired: {fired:?}"
+                );
             }
             if case.moving_ach {
                 assert_ne!(device.neuromod_ach, 2.5, "{label}: ACh moved");
