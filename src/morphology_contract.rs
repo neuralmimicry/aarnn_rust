@@ -1753,10 +1753,13 @@ pub fn reconstruct_point_only_connectome(
     environment: GrowthEnvironment,
     config: ReconstructionConfig,
 ) -> Result<PointOnlyReconstruction, MorphologyError> {
+    let span = crate::obs::DebugTimer::new("morph/reconstruct/validate_input");
     connectome.validate()?;
     environment.validate()?;
     config.validate()?;
+    drop(span);
 
+    let span = crate::obs::DebugTimer::new("morph/reconstruct/density_order");
     let mut neurons = connectome.neurons.clone();
     let centre = neurons
         .iter()
@@ -1783,6 +1786,8 @@ pub fn reconstruct_point_only_connectome(
             .then_with(|| left.id.cmp(&right.id))
     });
 
+    drop(span);
+    let span = crate::obs::DebugTimer::new("morph/reconstruct/soma_repair");
     let mut geometry_neurons = neurons.clone();
     let soma_position_repairs =
         resolve_overlapping_soma_positions(&mut geometry_neurons, &environment, &config)?;
@@ -1812,6 +1817,8 @@ pub fn reconstruct_point_only_connectome(
         );
     }
 
+    drop(span);
+    let span = crate::obs::DebugTimer::new("morph/reconstruct/routes");
     let mut occupied = Vec::new();
     let mut connection_list = connectome.connections.clone();
     connection_list.sort_by_key(|connection| connection.id);
@@ -1872,6 +1879,8 @@ pub fn reconstruct_point_only_connectome(
             });
         }
     }
+    drop(span);
+    let span = crate::obs::DebugTimer::new("morph/reconstruct/finish");
     connection_results.sort_by_key(|result| result.connection_id);
     state.revision = if connection_results.iter().any(|result| {
         matches!(
@@ -1893,6 +1902,7 @@ pub fn reconstruct_point_only_connectome(
     for (path_id, path) in &state.paths {
         paths_by_owner.entry(path.owner).or_default().push(*path_id);
     }
+    drop(span);
     Ok(PointOnlyReconstruction {
         schema_version: SchemaVersion::new(PointOnlyReconstruction::SCHEMA_VERSION)?,
         source: "point_only_connectome_procedural_reconstruction".to_owned(),

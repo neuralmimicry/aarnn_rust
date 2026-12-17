@@ -9653,6 +9653,8 @@ impl Runner {
     }
 
     fn import_snapshot_inner(&mut self, mut snap: Snapshot) -> anyhow::Result<()> {
+        observe_time!("import/total");
+        let span_matrices = crate::obs::DebugTimer::new("import/matrices_state");
         snap.net.deployment.migrate_legacy_import();
         // Morphology reconstruction and route selection draw from the
         // thread-local `fastrand` generator. Seed it from the snapshot so the
@@ -9804,8 +9806,10 @@ impl Runner {
             }
             self.u_o = None;
         }
+        drop(span_matrices);
         #[cfg(feature = "growth3d")]
         {
+            let span_topology = crate::obs::DebugTimer::new("import/topology");
             if let Some(topo) = snap.topo {
                 // Use provided topology
                 self.topo = topo;
@@ -9837,7 +9841,9 @@ impl Runner {
                 },
             );
             self.procedural_reconstruction_error = snapshot_procedural_reconstruction_error;
+            drop(span_topology);
             if self.procedural_reconstruction.is_none() {
+                observe_time!("import/point_only_reconstruction");
                 match self.reconstruct_point_only_import(
                     snapshot_rng_seed
                         .unwrap_or_else(|| self.rng.get_seed())
@@ -9861,6 +9867,7 @@ impl Runner {
                     }
                 }
             }
+            let _span_bio = crate::obs::DebugTimer::new("import/histories_bio_rewiring");
             if snapshot_runtime_state.is_none() {
                 self.biological_neuron_ids.clear();
                 self.biological_ownership = None;
@@ -9915,9 +9922,11 @@ impl Runner {
                     rt_policy.morpho_safe_max_synapses
                 );
             } else {
+                observe_time!("import/rebuild_morphology");
                 self.rebuild_morphology();
             }
         }
+        let span_reset = crate::obs::DebugTimer::new("import/reset_and_runtime_state");
         // Sanitize feedback map to match outputs
         if self.feedback_map.len() != self.net.num_output_neurons {
             self.feedback_map = vec![-1; self.net.num_output_neurons];
@@ -9959,6 +9968,8 @@ impl Runner {
                 self.route_steps_depth = Some(usize::MAX);
             }
         }
+        drop(span_reset);
+        let _span_finish = crate::obs::DebugTimer::new("import/growth_state_presence");
         #[cfg(feature = "growth3d")]
         self.ensure_biological_growth_state();
         #[cfg(feature = "growth3d")]
@@ -11719,6 +11730,7 @@ impl Runner {
             }
             Ok(())
         };
+        let span_edges = crate::obs::DebugTimer::new("import/point_only/edges");
         let mut count = 0usize;
         visit_edges(&mut |_, _, _| count += 1)?;
         // Route checks against every routed path and soma scale with the
@@ -11759,6 +11771,7 @@ impl Runner {
             neurons,
             connections,
         };
+        drop(span_edges);
         let mut config = ReconstructionConfig::default();
         config.seed = seed.max(1);
         config.conduction_velocity_m_per_s = self.net.aarnn_velocity.max(1.0e-6) as f64;
