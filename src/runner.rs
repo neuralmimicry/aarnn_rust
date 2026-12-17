@@ -2043,8 +2043,6 @@ thread_local! {
         const { std::cell::Cell::new(false) };
 }
 
-// Test-only count of pre-step hidden spike-history snapshots taken for the
-// GPU released-event replay (`Runner::gpu_release_history_snapshot`).
 // Test-only: count device stages (the per-stage tally and the fallback
 // counter) on a runner without a device, so CPU tests can check which runs
 // are counted. Thread-local: tests run in parallel.
@@ -2053,6 +2051,8 @@ thread_local! {
     static FAKE_DEVICE_TALLY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+// Test-only count of pre-step hidden spike-history snapshots taken for the
+// GPU released-event replay (`Runner::gpu_release_history_snapshot`).
 // Thread-local so tests running in parallel do not see each other's steps.
 #[cfg(all(test, feature = "opencl", feature = "morpho", feature = "growth3d"))]
 thread_local! {
@@ -3427,8 +3427,6 @@ impl Runner {
             .saturating_add(largest_layer.saturating_mul(SCRATCH_PER_NEURON))
     }
 
-    /// Count one run of `stage` (on the device or on the CPU) while a
-    /// device serves the core pipeline.
     /// Whether stage runs are counted: a device serves the core pipeline
     /// (tests can count without one, `FAKE_DEVICE_TALLY`).
     #[cfg(feature = "opencl")]
@@ -3440,6 +3438,8 @@ impl Runner {
         self.cl.is_some()
     }
 
+    /// Count one run of `stage` (on the device or on the CPU) while a
+    /// device serves the core pipeline.
     #[cfg(feature = "opencl")]
     fn tally_gpu_stage(&self, stage: &'static str, on_device: bool) {
         if self.counts_device_stages()
@@ -24033,6 +24033,10 @@ impl Runner {
             };
         }
         self.w_hh_rec[0] = new_rec;
+        // The matrices were reshaped: the device copies are stale (do not
+        // rely on the element-count check in `run_cl_plasticity_matrix`).
+        #[cfg(feature = "opencl")]
+        self.mark_cl_weight_matrices_dirty();
 
         // 5) Update config H to reflect dynamic growth (keeps loops consistent for L==1)
         self.net.num_hidden_per_layer_initial = new_h_size;
@@ -25232,6 +25236,11 @@ impl Runner {
                 }
             }
         }
+        // The layer set changed (the output matrix now reads a new last
+        // layer): mark every device copy stale rather than rely on the
+        // element-count check in `run_cl_plasticity_matrix`.
+        #[cfg(feature = "opencl")]
+        self.mark_cl_weight_matrices_dirty();
     }
 
     #[cfg(feature = "growth3d")]
@@ -28639,6 +28648,11 @@ impl Runner {
         self.w_hh_fwd = w_fwd;
         self.w_hh_bwd = w_bwd;
         self.w_out = w_out;
+        // The matrices now hold only this shard's rows: mark every device
+        // copy stale rather than rely on the element-count check in
+        // `run_cl_plasticity_matrix`.
+        #[cfg(feature = "opencl")]
+        self.mark_cl_weight_matrices_dirty();
         // The implicit electrical solve uses the sparse routes of the whole
         // layer; the dense conductance matrix is not needed after import.
         self.w_gap = Vec::new();
@@ -29864,6 +29878,115 @@ mod tests {
         }
     }
 
+    /// Round-7 review item 3: writers that reshape the weight matrices (a
+    /// newborn layer-0 cell, a new hidden layer, a shard keeping only its
+    /// own rows) mark every device copy stale themselves, so a reshape that
+    /// keeps a matrix's element count cannot slip past the size check in
+    /// `run_cl_plasticity_matrix`.
+    #[test]
+    #[cfg(all(feature = "opencl", feature = "growth3d"))]
+    fn reshaping_writers_mark_every_device_weight_matrix_dirty() {
+        struct NoTransport;
+        impl NeuronShardExchange for NoTransport {
+            fn begin_step(&mut self, _header: &ShardStepHeader<'_>) {}
+            fn exchange(
+                &mut self,
+                _population: ShardPopulation,
+                _owned: std::ops::Range<usize>,
+                _spikes: &mut [i8],
+                _fields: &mut [&mut [f64]],
+            ) {
+            }
+            fn end_step(&mut self, _t: usize) {}
+            fn error(&self) -> Option<String> {
+                None
+            }
+        }
+        fn flags(r: &Runner) -> Vec<bool> {
+            [r.cl_w_in_dirty, r.cl_w_out_dirty]
+                .into_iter()
+                .chain(r.cl_w_hh_fwd_dirty.iter().copied())
+                .chain(r.cl_w_hh_bwd_dirty.iter().copied())
+                .chain(r.cl_w_hh_rec_dirty.iter().copied())
+                .collect()
+        }
+        fn clear(r: &mut Runner) {
+            r.cl_w_in_dirty = false;
+            r.cl_w_out_dirty = false;
+            for dirty in r
+                .cl_w_hh_fwd_dirty
+                .iter_mut()
+                .chain(r.cl_w_hh_bwd_dirty.iter_mut())
+                .chain(r.cl_w_hh_rec_dirty.iter_mut())
+            {
+                *dirty = false;
+            }
+        }
+
+        // A newborn layer-0 cell, then a new hidden layer.
+        let mut net = NetworkConfig::default();
+        net.num_hidden_layers = 2;
+        net.growth_enabled = true;
+        net.use_morphology = false;
+        let mut r = Runner::new(
+            LIFParams::default(),
+            STDPParams::default(),
+            net,
+            NeuronModel::Aarnn,
+            Learning::Aarnn,
+        );
+        r.net.use_morphology = false;
+        clear(&mut r);
+        let before = r.layer_size(0);
+        assert!(r.spawn_neuron_l0(0));
+        assert_eq!(r.layer_size(0), before + 1);
+        assert!(flags(&r).into_iter().all(|d| d), "spawn: {:?}", flags(&r));
+        let layers = r.net.num_hidden_layers;
+        // AARNN networks stop at 6 hidden layers.
+        assert!(layers < 5, "{layers} hidden layers");
+        r.net.max_layers = layers + 2;
+        clear(&mut r);
+        r.ensure_layer_exists(layers);
+        assert_eq!(r.net.num_hidden_layers, layers + 1);
+        assert!(
+            flags(&r).into_iter().all(|d| d),
+            "new layer: {:?}",
+            flags(&r)
+        );
+
+        // A neuron shard keeping only its own incoming rows.
+        let mut net = NetworkConfig::default();
+        net.num_sensory_neurons = 3;
+        net.num_hidden_layers = 2;
+        net.num_hidden_per_layer_initial = 4;
+        net.num_output_neurons = 2;
+        net.growth_enabled = false;
+        net.morpho_growth_enabled = false;
+        net.use_morphology = false;
+        net.aarnn_plasticity_enabled = false;
+        let mut shard = Runner::new(
+            LIFParams::default(),
+            STDPParams::default(),
+            net,
+            NeuronModel::Lif,
+            Learning::Stdp,
+        );
+        shard.cl_follows_global = false;
+        shard.neuron_shard = Some(NeuronShard {
+            index: 0,
+            count: 2,
+            exchange: Box::new(NoTransport),
+        });
+        clear(&mut shard);
+        shard.compact_to_shard_rows().expect("partition-stored");
+        assert!(shard.shard_rows.is_some());
+        assert!(
+            flags(&shard).into_iter().all(|d| d),
+            "shard rows: {:?}",
+            flags(&shard)
+        );
+    }
+
     /// Round-5 review item 2: the slow maintenance pass (row-sum scaling
     /// and Dale) rewrites the host matrices, so every device copy must be
     /// re-uploaded before device plasticity learns on it again (it wrote
@@ -30010,10 +30133,13 @@ mod tests {
         assert!(every(true, 128, &[(true, 256, true), (false, 256, false)]));
     }
 
-    /// Round-6 review C: with a device serving the pipeline but no device
-    /// route, STP (not allowed or latched off) and hidden and last-recurrent
-    /// learning (here: no device at all, as with an empty layer pair) are
-    /// counted as fallbacks every step, not silently run on the CPU.
+    /// Round-6 review C: runs without a device route are counted as
+    /// fallbacks every step, not silently run on the CPU. Covers only "no
+    /// device route": `FAKE_DEVICE_TALLY` counts stages on a runner with no
+    /// device, so STP and hidden and last-recurrent learning have no device
+    /// route. The real STP latch (a device present, `cl_stp_ok` false) and a
+    /// real empty layer pair reach the same counting branches but are not
+    /// exercised here.
     #[test]
     #[cfg(feature = "opencl")]
     fn runs_without_a_device_route_are_counted() {
@@ -30029,7 +30155,7 @@ mod tests {
         FORCE_DEVICE_PLASTICITY_BRANCH.with(|force| force.set(true));
         let _fake = Fake;
         const STEPS: u64 = 4;
-        // STP on an AARNN network whose device STP is latched off.
+        // STP on an AARNN network with no device (so no device STP route).
         let mut net = NetworkConfig::default();
         net.clumping_design = crate::config::ClumpingDesign::None;
         net.brain_regions = Vec::new();
