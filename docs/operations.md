@@ -706,6 +706,22 @@ error instead of holding the request open: connecting is bounded by
 `NM_WEB_UI_CLUSTER_RPC_TIMEOUT_MS` (default 120000). Snapshot downloads that
 stream a whole network keep their own 6 h bound.
 
+### Request body limits
+
+Each route class has its own body limit. A body over the limit gets `413`
+before the gateway reads the rest of it.
+
+| Routes | Default | Setting |
+|---|---|---|
+| Network and snapshot uploads: workspace create, workspace import, `/api/update_network` | 512 MiB | `NM_GRPC_MAX_MESSAGE_BYTES`, because these bodies are forwarded as one gRPC message |
+| AER inject and infer, `/api/aer/stream`, `/api/llm/mirror`, FPV jobs | 64 MiB | `NM_WEB_UI_DATA_BODY_LIMIT_BYTES` |
+| Every other `/api` route | 2 MiB | `NM_WEB_UI_BODY_LIMIT_BYTES` |
+
+Values below 64 KiB are ignored. `/api/aer/stream` checks the caller's grant
+for the brain before it reads the body when the query names `network_id`.
+Otherwise it reads at most the first frame (1 MiB), checks the grant for the
+network that frame names, and only then reads further.
+
 With hosted tenancy enabled (`NM_TENANCY_ENTITLEMENTS_URL`), the cluster
 routes are also scoped to the caller. Operators holding `aarnn:control` keep
 cluster-wide access. For everyone else:
@@ -730,6 +746,32 @@ The web UI's runtime scheduler saves each running workspace while it steps. A la
 Explicit saves and stops still write a snapshot immediately. On SIGTERM or Ctrl-C the web UI stops accepting connections, then saves every running workspace before exiting; each save is bounded by `NM_RUNTIME_SHUTDOWN_SAVE_TIMEOUT_SECS` (default 20 s, inside Kubernetes' default 30 s grace period). Only a crash or a kill can lose progress, and then at most one autosave interval.
 
 A save or control action (save, reset, repeat, import, delete) first pauses the workspace's scheduler, waits up to 30 s for the in-flight step to finish, and then takes the workspace lease. Before this, a workspace that stepped on every tick could re-take the lease ahead of each retry and starve a manual save until it timed out.
+
+## Cluster gRPC transport
+
+Every internal gRPC connection uses the same settings. This covers the
+orchestrator, nodes, web UI and management CLI. A peer that goes silent is
+found by HTTP/2 keepalive pings, so its calls fail quickly instead of waiting
+for their deadlines.
+
+| Setting | Default | Effect |
+|---|---|---|
+| `NM_GRPC_KEEPALIVE_SECS` | `10` | HTTP/2 ping interval, client and server. `0` turns pings off. |
+| `NM_GRPC_KEEPALIVE_TIMEOUT_SECS` | `20` | A connection whose ping is not answered within this time is closed. |
+| `NM_GRPC_TCP_KEEPALIVE_SECS` | `30` | TCP keepalive on every socket. `0` turns it off. |
+| `NM_GRPC_SERVER_CONCURRENCY_PER_CONNECTION` | `256` | The most requests one connection runs at once on a server. Further requests queue. The limit counts a stream only until its handler returns, so open spike streams do not use it up. `0` removes the limit. |
+| `NM_GRPC_COMPRESSION` | off | `zstd` compresses this process's cluster gRPC traffic: the requests it sends to the orchestrator and nodes, and the responses it receives, including snapshot and warm-copy exports. |
+
+Servers in this release accept zstd and answer in zstd when the caller asks
+for it. Older servers reject a compressed request with `Unimplemented`. For
+that reason:
+
+- Set `NM_GRPC_COMPRESSION=zstd` only after every orchestrator, node and web
+  UI runs this release or later.
+- Before rolling any of them back, unset the variable and restart the
+  clients.
+
+A client without the flag works with servers of either version.
 
 ## Promotion
 
