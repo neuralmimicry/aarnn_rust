@@ -93,6 +93,8 @@ pub struct GailConfig {
     /// Base URL, e.g. the in-cluster Gail service.
     pub url: String,
     pub token: Option<String>,
+    /// File the token is read from; re-read when it changes.
+    pub token_file: Option<std::path::PathBuf>,
     pub model: String,
     pub max_in_flight: usize,
     pub timeout: Duration,
@@ -133,8 +135,11 @@ impl GailConfig {
         if url.is_empty() {
             return None;
         }
-        let token = std::env::var("NM_AGENTIC_GAIL_TOKEN_FILE")
-            .ok()
+        let token_file = std::env::var_os("NM_AGENTIC_GAIL_TOKEN_FILE")
+            .filter(|p| !p.is_empty())
+            .map(std::path::PathBuf::from);
+        let token = token_file
+            .as_ref()
             .and_then(|path| std::fs::read_to_string(path).ok())
             .or_else(|| std::env::var("NM_AGENTIC_GAIL_TOKEN").ok())
             .map(|t| t.trim().to_string())
@@ -147,6 +152,7 @@ impl GailConfig {
         Some(Self {
             url,
             token,
+            token_file,
             model,
             max_in_flight: env_u64("NM_AGENTIC_GAIL_MAX_IN_FLIGHT", 2, 1, 16) as usize,
             timeout: Duration::from_secs(env_u64("NM_AGENTIC_GAIL_TIMEOUT_S", 120, 5, 900)),
@@ -160,6 +166,8 @@ pub struct GailClient {
     config: GailConfig,
     http: reqwest::Client,
     permits: Arc<Semaphore>,
+    /// The token as last read from `token_file`, and the file's mtime then.
+    token: std::sync::Mutex<(Option<String>, Option<std::time::SystemTime>)>,
 }
 
 impl GailClient {
@@ -171,11 +179,35 @@ impl GailClient {
                 message: e.to_string(),
             })?;
         let permits = Arc::new(Semaphore::new(config.max_in_flight));
+        let token = std::sync::Mutex::new((config.token.clone(), None));
         Ok(Self {
             config,
             http,
             permits,
+            token,
         })
+    }
+
+    /// The bearer token. With a token file, the file is re-read (without
+    /// blocking) only when its modification time changes, so a rotated
+    /// token is picked up and an unchanged one costs one `stat`.
+    async fn bearer(&self) -> Option<String> {
+        if let Some(path) = &self.config.token_file
+            && let Ok(modified) = tokio::fs::metadata(path).await.and_then(|m| m.modified())
+        {
+            let stale = self
+                .token
+                .lock()
+                .map(|t| t.1 != Some(modified))
+                .unwrap_or(true);
+            if stale && let Ok(text) = tokio::fs::read_to_string(path).await {
+                let text = text.trim().to_string();
+                if let Ok(mut token) = self.token.lock() {
+                    *token = ((!text.is_empty()).then_some(text), Some(modified));
+                }
+            }
+        }
+        self.token.lock().ok().and_then(|t| t.0.clone())
     }
 
     pub fn config(&self) -> &GailConfig {
@@ -314,7 +346,7 @@ impl ChatModel for GailClient {
                 .http
                 .post(format!("{}/v1/chat/completions", self.config.url))
                 .json(&self.body(&request));
-            if let Some(token) = &self.config.token {
+            if let Some(token) = self.bearer().await {
                 http = http.bearer_auth(token);
             }
             let response = http.send().await.map_err(|e| ModelError::Unavailable {

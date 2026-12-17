@@ -3,14 +3,21 @@
 //
 // Licensed under the MIT License. See LICENSE in the project root.
 //! Human approvals: signed, single-use, expiring tokens bound to one
-//! operation.
+//! operation and one session.
 //!
 //! A person approves an operation in the web UI; the UI asks this module
 //! to issue a token for the operation's hash (SHA-256 over the tool name,
 //! the canonical arguments without approval fields, and the target
-//! tenant). The agent passes the token back with the call. The verifier
-//! checks the HMAC, the expiry, the operation hash, the session when the
-//! token is session-bound, and that the token was not used before.
+//! tenant) and for the session the approved call will come from. The agent
+//! passes the token back with the call. The verifier checks the HMAC, the
+//! expiry, the operation hash, the session, and that the token was not used
+//! before.
+//!
+//! A token is reserved while the approved operation runs and consumed only
+//! when the operation succeeds, so a call that fails (for example because
+//! the estimate changed) leaves the approval usable. The used-token set
+//! lives in memory, so tokens issued before this process started are
+//! refused: a restart cannot make a used approval usable again.
 //!
 //! Without `NM_AARNN_MCP_APPROVAL_KEY` (at least 32 bytes) every tool that
 //! needs a human approval is refused (fail closed). Conductor's
@@ -21,14 +28,18 @@ use hmac::{Hmac, Mac};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 type HmacSha256 = Hmac<Sha256>;
 
-/// Default life of an approval (estate plan: 15 minutes).
-pub const DEFAULT_TTL_S: u64 = 15 * 60;
+/// Default life of an approval: long enough to switch from the approval
+/// to the agent, short enough to be fresh.
+pub const DEFAULT_TTL_S: u64 = 5 * 60;
+/// Longest life an approval can be issued with.
+pub const MAX_TTL_S: u64 = 15 * 60;
+/// Used approvals remembered at once (they are dropped when they expire).
 const CONSUMED_LIMIT: usize = 65_536;
 
 /// Fields that never take part in the operation hash.
@@ -57,11 +68,13 @@ pub fn op_hash(tool: &str, args: &Value, tenant: &str) -> String {
 struct Claims {
     id: String,
     op: String,
+    /// Issued at, milliseconds since the epoch.
+    iat_ms: u64,
     exp: u64,
     /// The person who approved.
     by: String,
-    /// Session the approval is limited to, if any.
-    session: Option<String>,
+    /// The session the approved call must come from.
+    session: String,
 }
 
 #[derive(Clone, Debug, PartialEq, thiserror::Error, Serialize, Deserialize)]
@@ -69,18 +82,27 @@ struct Claims {
 pub enum ApprovalError {
     #[error("human approvals are not configured on this server")]
     NotConfigured,
-    #[error("this operation needs a person's approval; ask them to approve it in the AARNN web UI")]
-    Missing,
+    /// No token: the person approves in the web UI for `session`, the
+    /// session this call came from.
+    #[error(
+        "this operation needs a person's approval; ask them to approve it in the AARNN web UI for session `{}`",
+        .session.as_deref().unwrap_or("(none)")
+    )]
+    Missing { session: Option<String> },
     #[error("the approval token is not valid")]
     Invalid,
     #[error("the approval has expired")]
     Expired,
+    #[error("the approval was given before the server restarted; approve it again")]
+    IssuedBeforeRestart,
     #[error("the approval is for a different operation")]
     WrongOperation,
     #[error("the approval is for a different session")]
     WrongSession,
     #[error("the approval was already used")]
     AlreadyUsed,
+    #[error("too many approvals are outstanding; try again in a few minutes")]
+    Overloaded,
 }
 
 /// A verified approval.
@@ -90,10 +112,19 @@ pub struct Approved {
     pub approved_by: String,
 }
 
+#[derive(Debug, Default)]
+struct Used {
+    /// Consumed approval ids and when they expire (seconds).
+    consumed: HashMap<String, u64>,
+    /// Approvals reserved by an operation that is still running.
+    in_flight: HashSet<String>,
+}
+
 /// Issues and verifies approval tokens.
 pub struct ApprovalVerifier {
     key: Option<Vec<u8>>,
-    consumed: Mutex<(HashSet<String>, VecDeque<String>)>,
+    started_ms: u64,
+    used: Mutex<Used>,
 }
 
 impl std::fmt::Debug for ApprovalVerifier {
@@ -104,11 +135,60 @@ impl std::fmt::Debug for ApprovalVerifier {
     }
 }
 
+/// An approval held by an operation that is running. Dropping it releases
+/// the approval for another try; [`Reservation::commit`] consumes it.
+#[derive(Debug)]
+pub struct Reservation<'a> {
+    verifier: &'a ApprovalVerifier,
+    exp: u64,
+    approved: Approved,
+    done: bool,
+}
+
+impl Reservation<'_> {
+    pub fn approved(&self) -> &Approved {
+        &self.approved
+    }
+
+    /// The operation succeeded: the approval can never be used again.
+    pub fn commit(mut self) -> Approved {
+        let mut used = self.verifier.lock();
+        used.in_flight.remove(&self.approved.approval_id);
+        used.consumed
+            .insert(self.approved.approval_id.clone(), self.exp);
+        self.done = true;
+        self.approved.clone()
+    }
+}
+
+impl Drop for Reservation<'_> {
+    fn drop(&mut self) {
+        if !self.done {
+            self.verifier
+                .lock()
+                .in_flight
+                .remove(&self.approved.approval_id);
+        }
+    }
+}
+
 fn now_s() -> u64 {
+    now_ms() / 1000
+}
+
+fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
+        .map(|d| d.as_millis() as u64)
         .unwrap_or(0)
+}
+
+/// Session ids approvals can be bound to.
+pub fn valid_session(session: &str) -> bool {
+    (1..=128).contains(&session.len())
+        && session
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':'))
 }
 
 impl ApprovalVerifier {
@@ -116,7 +196,8 @@ impl ApprovalVerifier {
     pub fn new(key: Option<Vec<u8>>) -> Self {
         Self {
             key: key.filter(|k| k.len() >= 32),
-            consumed: Mutex::new((HashSet::new(), VecDeque::new())),
+            started_ms: now_ms(),
+            used: Mutex::new(Used::default()),
         }
     }
 
@@ -139,61 +220,68 @@ impl ApprovalVerifier {
         self.key.is_some()
     }
 
+    fn lock(&self) -> std::sync::MutexGuard<'_, Used> {
+        self.used.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
     fn sign(&self, payload: &str) -> Option<String> {
         let mut mac = HmacSha256::new_from_slice(self.key.as_ref()?).ok()?;
         mac.update(payload.as_bytes());
         Some(hex::encode(mac.finalize().into_bytes()))
     }
 
-    /// Issues a token for `op` (called by the UI when a person approves).
+    /// Issues a token for `op`, usable only from `session` (called by the
+    /// UI when a person approves). `ttl_s` is capped at [`MAX_TTL_S`].
     pub fn issue(
         &self,
         op: &str,
         approved_by: &str,
-        session: Option<&str>,
+        session: &str,
         ttl_s: u64,
     ) -> Result<String, ApprovalError> {
+        if !valid_session(session) {
+            return Err(ApprovalError::WrongSession);
+        }
+        let iat_ms = now_ms();
         let claims = Claims {
             id: format!(
                 "apr-{}",
                 &op_hash(
                     "approval",
-                    &serde_json::json!([op, approved_by, now_s(), rand_nonce()]),
+                    &serde_json::json!([op, approved_by, session, iat_ms, rand_nonce()]),
                     ""
                 )[7..23]
             ),
             op: op.to_string(),
-            exp: now_s() + ttl_s.max(1),
+            iat_ms,
+            exp: iat_ms / 1000 + ttl_s.clamp(1, MAX_TTL_S),
             by: approved_by.to_string(),
-            session: session.map(str::to_string),
+            session: session.to_string(),
         };
         let payload = hex::encode(serde_json::to_vec(&claims).map_err(|_| ApprovalError::Invalid)?);
         let signature = self.sign(&payload).ok_or(ApprovalError::NotConfigured)?;
         Ok(format!("{payload}.{signature}"))
     }
 
-    /// Verifies and consumes a token for `op`.
-    pub fn verify(
+    /// Checks a token without touching the used set.
+    fn check(
         &self,
         token: Option<&str>,
         op: &str,
         session: Option<&str>,
-    ) -> Result<Approved, ApprovalError> {
-        if self.key.is_none() {
-            return Err(ApprovalError::NotConfigured);
-        }
+    ) -> Result<Claims, ApprovalError> {
+        let key = self.key.as_ref().ok_or(ApprovalError::NotConfigured)?;
         let token = token
             .filter(|t| !t.is_empty())
-            .ok_or(ApprovalError::Missing)?;
+            .ok_or_else(|| ApprovalError::Missing {
+                session: session.map(str::to_string),
+            })?;
         let (payload, signature) = token.split_once('.').ok_or(ApprovalError::Invalid)?;
-        let expected = self.sign(payload).ok_or(ApprovalError::NotConfigured)?;
         // Constant-time comparison through the MAC API.
-        let mut mac =
-            HmacSha256::new_from_slice(self.key.as_ref().ok_or(ApprovalError::NotConfigured)?)
-                .map_err(|_| ApprovalError::Invalid)?;
+        let mut mac = HmacSha256::new_from_slice(key).map_err(|_| ApprovalError::Invalid)?;
         mac.update(payload.as_bytes());
         let signature_bytes = hex::decode(signature).map_err(|_| ApprovalError::Invalid)?;
-        if mac.verify_slice(&signature_bytes).is_err() || expected.len() != signature.len() {
+        if mac.verify_slice(&signature_bytes).is_err() {
             return Err(ApprovalError::Invalid);
         }
         let claims: Claims = hex::decode(payload)
@@ -203,33 +291,67 @@ impl ApprovalVerifier {
         if claims.exp < now_s() {
             return Err(ApprovalError::Expired);
         }
+        if claims.iat_ms < self.started_ms {
+            return Err(ApprovalError::IssuedBeforeRestart);
+        }
         if claims.op != op {
             return Err(ApprovalError::WrongOperation);
         }
-        if claims.session.is_some() && claims.session.as_deref() != session {
+        if session != Some(claims.session.as_str()) {
             return Err(ApprovalError::WrongSession);
         }
-        let mut consumed = self.consumed.lock().unwrap_or_else(|p| p.into_inner());
-        if !consumed.0.insert(claims.id.clone()) {
+        Ok(claims)
+    }
+
+    /// Verifies a token for `op` from `session` and holds it for the
+    /// operation. Commit the reservation when the operation succeeded;
+    /// dropping it lets the person's approval be used for another try.
+    pub fn reserve(
+        &self,
+        token: Option<&str>,
+        op: &str,
+        session: Option<&str>,
+    ) -> Result<Reservation<'_>, ApprovalError> {
+        let claims = self.check(token, op, session)?;
+        let mut used = self.lock();
+        if used.consumed.contains_key(&claims.id) || used.in_flight.contains(&claims.id) {
             return Err(ApprovalError::AlreadyUsed);
         }
-        consumed.1.push_back(claims.id.clone());
-        if consumed.1.len() > CONSUMED_LIMIT
-            && let Some(old) = consumed.1.pop_front()
-        {
-            consumed.0.remove(&old);
+        if used.consumed.len() >= CONSUMED_LIMIT {
+            let now = now_s();
+            used.consumed.retain(|_, exp| *exp >= now);
+            if used.consumed.len() >= CONSUMED_LIMIT {
+                // Never forget an unexpired approval: refuse instead.
+                return Err(ApprovalError::Overloaded);
+            }
         }
-        Ok(Approved {
-            approval_id: claims.id,
-            approved_by: claims.by,
+        used.in_flight.insert(claims.id.clone());
+        Ok(Reservation {
+            verifier: self,
+            exp: claims.exp,
+            approved: Approved {
+                approval_id: claims.id,
+                approved_by: claims.by,
+            },
+            done: false,
         })
+    }
+
+    /// Verifies and consumes a token for `op` at once.
+    pub fn verify(
+        &self,
+        token: Option<&str>,
+        op: &str,
+        session: Option<&str>,
+    ) -> Result<Approved, ApprovalError> {
+        Ok(self.reserve(token, op, session)?.commit())
     }
 }
 
 fn rand_nonce() -> u64 {
     use std::hash::{BuildHasher, Hasher};
     let mut hasher = std::collections::hash_map::RandomState::new().build_hasher();
-    hasher.write_u64(now_s());
+    hasher.write_u64(now_ms());
     hasher.finish()
 }
 
@@ -255,32 +377,105 @@ mod tests {
             op_hash("experiment_submit", &json!({"spec": 1}), "alice")
         );
         assert_ne!(op, op_hash("experiment_submit", &json!({"spec": 1}), "bob"));
-        let token = v.issue(&op, "alice", Some("s1"), 60).unwrap();
+        let token = v.issue(&op, "alice", "s1", 60).unwrap();
         assert_eq!(
             v.verify(Some(&token), &op, Some("s2")),
             Err(ApprovalError::WrongSession)
+        );
+        assert_eq!(
+            v.verify(Some(&token), &op, None),
+            Err(ApprovalError::WrongSession),
+            "a session-bound approval needs that session"
         );
         assert!(v.verify(Some(&token), &op, Some("s1")).is_ok());
         assert_eq!(
             v.verify(Some(&token), &op, Some("s1")),
             Err(ApprovalError::AlreadyUsed)
         );
-        let other = v.issue(&op, "alice", None, 60).unwrap();
         assert_eq!(
-            v.verify(Some(&other), "sha256:other", None),
+            v.issue(&op, "alice", "", 60),
+            Err(ApprovalError::WrongSession),
+            "every approval is bound to a session"
+        );
+        let other = v.issue(&op, "alice", "s1", 60).unwrap();
+        assert_eq!(
+            v.verify(Some(&other), "sha256:other", Some("s1")),
             Err(ApprovalError::WrongOperation)
         );
-        let mut forged = v.issue(&op, "alice", None, 60).unwrap();
+        let mut forged = v.issue(&op, "alice", "s1", 60).unwrap();
         forged.replace_range(0..2, "00");
         assert_eq!(
-            v.verify(Some(&forged), &op, None),
+            v.verify(Some(&forged), &op, Some("s1")),
             Err(ApprovalError::Invalid)
         );
-        assert_eq!(v.verify(None, &op, None), Err(ApprovalError::Missing));
+        let missing = v.verify(None, &op, Some("s1")).unwrap_err();
+        assert_eq!(
+            missing,
+            ApprovalError::Missing {
+                session: Some("s1".into())
+            }
+        );
+        assert!(
+            missing.to_string().contains("session `s1`"),
+            "the refusal names the session to approve for"
+        );
         let unconfigured = ApprovalVerifier::new(Some(b"short".to_vec()));
         assert_eq!(
-            unconfigured.verify(Some(&token), &op, None),
+            unconfigured.verify(Some(&token), &op, Some("s1")),
             Err(ApprovalError::NotConfigured)
         );
+    }
+
+    /// Review finding 5: an approval is consumed only when the operation
+    /// it approved succeeds, and only once even while it runs.
+    #[test]
+    fn approvals_are_consumed_only_when_the_operation_succeeds() {
+        let v = verifier();
+        let op = op_hash("experiment_submit", &json!({"spec": 2}), "alice");
+        let token = v.issue(&op, "alice", "s1", 60).unwrap();
+        {
+            let held = v.reserve(Some(&token), &op, Some("s1")).unwrap();
+            assert_eq!(
+                v.reserve(Some(&token), &op, Some("s1")).err(),
+                Some(ApprovalError::AlreadyUsed),
+                "a reserved approval cannot be used twice at once"
+            );
+            drop(held);
+        }
+        // The first try failed and dropped its reservation: usable again.
+        let held = v.reserve(Some(&token), &op, Some("s1")).unwrap();
+        let approved = held.commit();
+        assert!(approved.approval_id.starts_with("apr-"));
+        assert_eq!(
+            v.reserve(Some(&token), &op, Some("s1")).err(),
+            Some(ApprovalError::AlreadyUsed)
+        );
+    }
+
+    /// Review finding 10: the used set is in memory, so a restart refuses
+    /// approvals issued before it instead of accepting a replay.
+    #[test]
+    fn approvals_from_before_a_restart_are_refused() {
+        let before = verifier();
+        let op = op_hash("runs_admin_cancel", &json!({"experiment_id": "e"}), "bob");
+        let token = before.issue(&op, "admin", "s1", 60).unwrap();
+        assert!(before.verify(Some(&token), &op, Some("s1")).is_ok());
+        std::thread::sleep(std::time::Duration::from_millis(3));
+        let restarted = verifier();
+        assert_eq!(
+            restarted.verify(Some(&token), &op, Some("s1")),
+            Err(ApprovalError::IssuedBeforeRestart)
+        );
+        assert!(
+            v_ttl_is_capped(&restarted, &op),
+            "issued approvals live at most MAX_TTL_S"
+        );
+    }
+
+    fn v_ttl_is_capped(v: &ApprovalVerifier, op: &str) -> bool {
+        let token = v.issue(op, "admin", "s1", 24 * 3600).unwrap();
+        let payload = token.split_once('.').unwrap().0;
+        let claims: Claims = serde_json::from_slice(&hex::decode(payload).unwrap()).unwrap();
+        claims.exp <= claims.iat_ms / 1000 + MAX_TTL_S
     }
 }

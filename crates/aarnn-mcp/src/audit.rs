@@ -6,14 +6,18 @@
 //!
 //! Only digests are recorded, never arguments or results. R1 actions are
 //! durable: when nmchain is unreachable they wait in a bounded outbox and
-//! are retried. R2 and above fail closed: the action does not happen
-//! unless its audit record was accepted.
+//! are retried. A record nmchain refuses (a 4xx other than 408 or 429) can
+//! never succeed, so it is dead-lettered: logged in full (digests only),
+//! counted and dropped, and never blocks the records behind it. R2 and
+//! above fail closed: the action does not happen unless its audit record
+//! was accepted.
 
 use crate::policy::Risk;
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -137,7 +141,10 @@ impl AuditSink for NmchainAudit {
             let status = response.status();
             if status.is_success() {
                 Ok(())
-            } else if status.is_server_error() {
+            } else if status.is_server_error()
+                || status == reqwest::StatusCode::REQUEST_TIMEOUT
+                || status == reqwest::StatusCode::TOO_MANY_REQUESTS
+            {
                 Err(AuditError::Unavailable(status.to_string()))
             } else {
                 Err(AuditError::Rejected(status.to_string()))
@@ -152,13 +159,19 @@ pub struct Auditor {
     sink: Option<Arc<dyn AuditSink>>,
     outbox: Mutex<VecDeque<AgentAction>>,
     capacity: usize,
+    dead_letters: AtomicU64,
 }
+
+/// Transient failures in a row after which a flush pass stops (nmchain is
+/// down; the rest would fail the same way).
+const FLUSH_TRANSIENT_LIMIT: usize = 3;
 
 impl std::fmt::Debug for Auditor {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Auditor")
             .field("configured", &self.sink.is_some())
             .field("outbox", &self.pending())
+            .field("dead_letters", &self.dead_lettered())
             .finish()
     }
 }
@@ -169,6 +182,7 @@ impl Auditor {
             sink,
             outbox: Mutex::new(VecDeque::new()),
             capacity: 10_000,
+            dead_letters: AtomicU64::new(0),
         }
     }
 
@@ -178,6 +192,22 @@ impl Auditor {
 
     pub fn pending(&self) -> usize {
         self.outbox.lock().map(|o| o.len()).unwrap_or(0)
+    }
+
+    /// Records nmchain refused and that were dropped after logging.
+    pub fn dead_lettered(&self) -> u64 {
+        self.dead_letters.load(Ordering::Relaxed)
+    }
+
+    fn dead_letter(&self, action: &AgentAction, reason: &str) {
+        let total = self.dead_letters.fetch_add(1, Ordering::Relaxed) + 1;
+        tracing::error!(
+            target: "aarnn_mcp::audit",
+            %reason,
+            dead_letters = total,
+            record = %serde_json::to_string(action).unwrap_or_default(),
+            "nmchain refused an agent audit record; dropped from the outbox"
+        );
     }
 
     /// Records an action of `risk`. Err means the action must not proceed.
@@ -204,6 +234,11 @@ impl Auditor {
         match sink.record(&action).await {
             Ok(()) => Ok(()),
             Err(error) if risk >= Risk::R2 => Err(error),
+            Err(AuditError::Rejected(reason)) => {
+                // Retrying cannot help; keep the outbox for records that can.
+                self.dead_letter(&action, &reason);
+                Ok(())
+            }
             Err(error) => {
                 tracing::warn!(%error, "audit deferred to the outbox");
                 let mut outbox = self.outbox.lock().unwrap_or_else(|p| p.into_inner());
@@ -217,22 +252,43 @@ impl Auditor {
         }
     }
 
-    /// Retries the outbox once; returns how many records were delivered.
+    /// Retries each record in the outbox once; returns how many were
+    /// delivered. Refused records are dead-lettered, records that failed
+    /// for a transient reason go to the back, and the pass stops after a
+    /// few transient failures in a row.
     pub async fn flush(&self) -> usize {
         let Some(sink) = &self.sink else {
             return 0;
         };
         let mut delivered = 0;
-        loop {
-            let next = self.outbox.lock().ok().and_then(|mut o| o.pop_front());
+        let mut transient = 0;
+        for _ in 0..self.pending() {
+            let next = self
+                .outbox
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .pop_front();
             let Some(action) = next else { break };
-            if sink.record(&action).await.is_err() {
-                if let Ok(mut outbox) = self.outbox.lock() {
-                    outbox.push_front(action);
+            match sink.record(&action).await {
+                Ok(()) => {
+                    delivered += 1;
+                    transient = 0;
                 }
-                break;
+                Err(AuditError::Rejected(reason)) => {
+                    self.dead_letter(&action, &reason);
+                    transient = 0;
+                }
+                Err(AuditError::Unavailable(_)) => {
+                    self.outbox
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .push_back(action);
+                    transient += 1;
+                    if transient >= FLUSH_TRANSIENT_LIMIT {
+                        break;
+                    }
+                }
             }
-            delivered += 1;
         }
         delivered
     }
@@ -315,5 +371,58 @@ mod tests {
         assert!(unconfigured.record(Risk::R1, action()).await.is_ok());
         assert!(unconfigured.record(Risk::R2, action()).await.is_err());
         assert!(now_rfc3339().ends_with('Z'));
+    }
+
+    /// Refuses records for one tool, accepts the rest, or is down.
+    #[derive(Default)]
+    struct PickySink {
+        down: std::sync::atomic::AtomicBool,
+        accepted: Mutex<Vec<String>>,
+    }
+
+    impl AuditSink for PickySink {
+        fn record<'a>(&'a self, action: &'a AgentAction) -> BoxFuture<'a, Result<(), AuditError>> {
+            Box::pin(async move {
+                if self.down.load(Ordering::Relaxed) {
+                    return Err(AuditError::Unavailable("down".into()));
+                }
+                if action.tool == "poison" {
+                    return Err(AuditError::Rejected("422 Unprocessable Entity".into()));
+                }
+                self.accepted.lock().unwrap().push(action.tool.clone());
+                Ok(())
+            })
+        }
+    }
+
+    /// Review finding 9: a record nmchain refuses is dead-lettered instead
+    /// of being retried forever in front of every other record.
+    #[tokio::test]
+    async fn refused_records_are_dead_lettered_and_never_block_the_outbox() {
+        let sink = Arc::new(PickySink::default());
+        let auditor = Auditor::new(Some(sink.clone()));
+        sink.down.store(true, Ordering::Relaxed);
+        for tool in ["poison", "first", "second"] {
+            let mut record = action();
+            record.tool = tool.into();
+            assert!(auditor.record(Risk::R1, record).await.is_ok());
+        }
+        assert_eq!(auditor.pending(), 3);
+        // Down: the pass stops early and keeps every record.
+        assert_eq!(auditor.flush().await, 0);
+        assert_eq!(auditor.pending(), 3);
+        sink.down.store(false, Ordering::Relaxed);
+        assert_eq!(auditor.flush().await, 2);
+        assert_eq!(auditor.pending(), 0, "the refused record left the outbox");
+        assert_eq!(auditor.dead_lettered(), 1);
+        assert_eq!(*sink.accepted.lock().unwrap(), vec!["first", "second"]);
+        // Refused at first try: dead-lettered, not queued.
+        let mut record = action();
+        record.tool = "poison".into();
+        assert!(auditor.record(Risk::R1, record.clone()).await.is_ok());
+        assert_eq!(auditor.pending(), 0);
+        assert_eq!(auditor.dead_lettered(), 2);
+        // R2 and above still fail closed on a refusal.
+        assert!(auditor.record(Risk::R2, record).await.is_err());
     }
 }

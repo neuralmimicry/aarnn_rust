@@ -25,7 +25,7 @@ use schemars::JsonSchema;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
@@ -139,31 +139,36 @@ pub struct ProposalRecord {
     pub ts: String,
 }
 
-/// Bounded list of proposals for people to review.
+/// Proposals kept per account (the oldest are dropped).
+pub const PROPOSALS_PER_TENANT: usize = 200;
+
+/// Proposals for people to review, bounded per account so that one
+/// account's proposals never push out another's.
 #[derive(Debug, Default)]
 pub struct ProposalLog {
-    entries: Mutex<VecDeque<ProposalRecord>>,
+    entries: Mutex<HashMap<String, VecDeque<ProposalRecord>>>,
 }
 
 impl ProposalLog {
     pub fn push(&self, record: ProposalRecord) {
         let mut entries = self.entries.lock().unwrap_or_else(|p| p.into_inner());
-        if entries.len() >= 1000 {
-            entries.pop_front();
+        let tenant = entries.entry(record.tenant.clone()).or_default();
+        if tenant.len() >= PROPOSALS_PER_TENANT {
+            tenant.pop_front();
         }
-        entries.push_back(record);
+        tenant.push_back(record);
     }
 
+    /// One account's proposals, or every account's (operators).
     pub fn list(&self, tenant: Option<&str>) -> Vec<ProposalRecord> {
-        self.entries
-            .lock()
-            .map(|e| {
-                e.iter()
-                    .filter(|r| tenant.is_none_or(|t| r.tenant == t))
-                    .cloned()
-                    .collect()
-            })
-            .unwrap_or_default()
+        let entries = self.entries.lock().unwrap_or_else(|p| p.into_inner());
+        match tenant {
+            Some(tenant) => entries
+                .get(tenant)
+                .map(|q| q.iter().cloned().collect())
+                .unwrap_or_default(),
+            None => entries.values().flatten().cloned().collect(),
+        }
     }
 }
 
@@ -956,24 +961,26 @@ impl ToolRegistry {
                     .embodiment
                     .as_ref()
                     .is_some_and(|e| e.engine.is_physical());
-                let mut approval = None;
+                let mut reservation = None;
+                let raw = json!({"spec": args.spec, "confirm_estimate_digest": args.confirm_estimate_digest});
                 if physical {
                     // Risk class R5: a person approves this exact
-                    // submission, fresh for the session.
-                    let raw = json!({"spec": args.spec, "confirm_estimate_digest": args.confirm_estimate_digest});
+                    // submission for this session. The approval is held
+                    // while the service checks the estimate and queues the
+                    // runs, and used up only if that succeeds.
                     let op = op_hash("experiment_submit", &raw, tenant);
-                    let approved = self
+                    let held = self
                         .ctx
                         .approvals
-                        .verify(
+                        .reserve(
                             args.approval_token.as_deref(),
                             &op,
                             caller.session.as_deref(),
                         )
                         .map_err(ToolError::Approval)?;
-                    let mut action = self.action(caller, tool, &raw, Outcome::ApprovalConsumed);
+                    let mut action = self.action(caller, tool, &raw, Outcome::ApprovalGranted);
                     action.risk = Risk::R5.as_str().into();
-                    action.approval_id = Some(approved.approval_id.clone());
+                    action.approval_id = Some(held.approved().approval_id.clone());
                     self.ctx
                         .auditor
                         .record(Risk::R5, action)
@@ -981,7 +988,7 @@ impl ToolRegistry {
                         .map_err(|e| ToolError::Audit {
                             message: e.to_string(),
                         })?;
-                    approval = Some(approved.approval_id);
+                    reservation = Some(held);
                 }
                 let receipt = service
                     .submit(
@@ -990,10 +997,21 @@ impl ToolRegistry {
                             spec,
                             estimate_digest: args.confirm_estimate_digest,
                             idempotency_key: args.idempotency_key,
-                            physical_approval: approval,
+                            physical_approval: reservation
+                                .as_ref()
+                                .map(|held| held.approved().approval_id.clone()),
                         },
                     )
                     .await?;
+                if let Some(held) = reservation {
+                    let approved = held.commit();
+                    let mut action = self.action(caller, tool, &raw, Outcome::ApprovalConsumed);
+                    action.risk = Risk::R5.as_str().into();
+                    action.approval_id = Some(approved.approval_id);
+                    // The runs are queued; this record is durable but no
+                    // longer a gate.
+                    let _ = self.ctx.auditor.record(Risk::R1, action).await;
+                }
                 Ok(ToolOutcome {
                     text: format!(
                         "Submitted {} ({} run(s), {:.4} credits estimated). Poll experiment_status.",
@@ -1036,7 +1054,9 @@ impl ToolRegistry {
             }
             "experiment_results" => {
                 let args: ResultsArgs = parse(args)?;
-                let results = service.results(tenant, &args.experiment_id, args.include_data)?;
+                let results = service
+                    .results(tenant, &args.experiment_id, args.include_data)
+                    .await?;
                 let mut value = json!(results);
                 let truncated = args.include_data
                     && truncate_series(
@@ -1056,7 +1076,7 @@ impl ToolRegistry {
             }
             "experiment_summarise" => {
                 let args: ExperimentArgs = parse(args)?;
-                let results = service.results(tenant, &args.experiment_id, false)?;
+                let results = service.results(tenant, &args.experiment_id, false).await?;
                 let summary = results.summary.unwrap_or_else(|| "No results yet.".into());
                 Ok(ToolOutcome {
                     value: json!({"summary": summary, "status": results.status}),
@@ -1065,36 +1085,24 @@ impl ToolRegistry {
             }
             "analytics_query" => {
                 let args: AnalyticsArgs = parse(args)?;
-                let mut spec = service.spec(tenant, &args.experiment_id)?;
-                let results = service.results(tenant, &args.experiment_id, true)?;
-                spec.analyses.clear();
-                spec.analyses.insert("query".into(), args.analysis);
-                let report = aarnn_experiment::validate::validate_spec(&spec, &policy);
-                if let Some(issue) = report.errors().find(|i| i.path.starts_with("/analyses")) {
-                    return Err(ToolError::InvalidArguments {
-                        message: format!("{}: {}", issue.path, issue.message),
-                    });
-                }
-                let runs =
-                    aarnn_experiment::campaign::expand(&spec, policy.max_runs).map_err(|e| {
-                        ToolError::InvalidArguments {
-                            message: e.to_string(),
-                        }
+                // Validated against the schema bounds and the run length,
+                // then computed on a blocking thread.
+                let (analysis, summary) = service
+                    .analyse_extra(tenant, &args.experiment_id, args.analysis)
+                    .await
+                    .map_err(|e| match e {
+                        ExperimentError::InvalidSpec { report } => ToolError::InvalidArguments {
+                            message: report
+                                .errors()
+                                .map(|i| format!("{}: {}", i.path, i.message))
+                                .collect::<Vec<_>>()
+                                .join("; "),
+                        },
+                        other => ToolError::Experiment(other),
                     })?;
-                let artefacts = results.runs;
-                let analysed = tokio::task::spawn_blocking(move || {
-                    let analyses = aarnn_experiment::analysis::analyse(&spec, &runs, &artefacts);
-                    let summary =
-                        aarnn_experiment::analysis::summarise(&spec, &analyses, &artefacts);
-                    (analyses, summary)
-                })
-                .await
-                .map_err(|e| ToolError::Unsupported {
-                    message: e.to_string(),
-                })?;
                 Ok(ToolOutcome {
-                    value: json!({"analysis": analysed.0.get("query"), "summary": analysed.1}),
-                    text: analysed.1,
+                    value: json!({"analysis": analysis, "summary": summary}),
+                    text: summary,
                 })
             }
             "usage_get" => {
@@ -1199,7 +1207,9 @@ impl ToolRegistry {
                     "network_import_sonata" => {
                         let args: SonataImportArgs = parse(args)?;
                         if !args.confirmed {
-                            return Err(ToolError::Approval(ApprovalError::Missing));
+                            return Err(ToolError::Approval(ApprovalError::Missing {
+                                session: None,
+                            }));
                         }
                         let mut request = args.request;
                         if let (Some(key), Some(map)) =
@@ -1231,12 +1241,14 @@ impl ToolRegistry {
                 let args: AdminCancelArgs = parse(args)?;
                 let raw = json!({"tenant": args.tenant, "experiment_id": args.experiment_id});
                 let op = op_hash("runs_admin_cancel", &raw, &args.tenant);
-                let approved = self
+                let held = self
                     .ctx
                     .approvals
-                    .verify(Some(&args.approval_token), &op, caller.session.as_deref())
+                    .reserve(Some(&args.approval_token), &op, caller.session.as_deref())
                     .map_err(ToolError::Approval)?;
+                // An experiment that is not there leaves the approval unused.
                 let status = service.cancel(&args.tenant, &args.experiment_id)?;
+                let approved = held.commit();
                 Ok(ToolOutcome {
                     text: format!(
                         "{} cancelled (approval {}).",

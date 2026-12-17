@@ -72,7 +72,26 @@ fn local_caller(channel: Channel) -> Caller {
         .ok()
         .and_then(|s| Scope::parse(&s))
         .unwrap_or(Scope::Use);
-    Caller::local(&tenant, level, channel)
+    Caller {
+        // Over HTTP the MCP session id is used instead.
+        session: (channel == Channel::Stdio).then(process_session),
+        ..Caller::local(&tenant, level, channel)
+    }
+}
+
+/// One session id per server process (one agent session): the session
+/// human approvals are bound to. A refusal for a missing approval names it.
+fn process_session() -> String {
+    use std::hash::{BuildHasher, Hasher};
+    let mut hasher = std::collections::hash_map::RandomState::new().build_hasher();
+    hasher.write_u32(std::process::id());
+    hasher.write_u128(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0),
+    );
+    format!("stdio-{:016x}", hasher.finish())
 }
 
 #[cfg(feature = "mock")]

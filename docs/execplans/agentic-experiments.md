@@ -130,7 +130,7 @@ Current clamp enters the membrane by operator splitting: before each step, `dV[m
 
 ### 6.4 Tools, scopes, risk and approval
 
-Approval kinds: **none**; **confirm** = the call carries the digest of the estimate a person confirmed (or `confirmed: true` for imports); **human** = an approval token bound to SHA-256 of (tool, canonical arguments without token and idempotency key, tenant), single use, 15 min, optional session binding; **propose_only** = the tool records a proposal and changes nothing. Until Conductor's `agent_approvals` exists, tokens are HMAC-SHA256 under `NM_AARNN_MCP_APPROVAL_KEY[_FILE]`, issued by the web UI to a person after an explicit click; without a key every human-gated tool fails closed.
+Approval kinds: **none**; **confirm** = the call carries the digest of the estimate a person confirmed (or `confirmed: true` for imports); **human** = an approval token bound to SHA-256 of (tool, canonical arguments without token and idempotency key, tenant) and to the session the call comes from, single use, 5 min (at most 15), held while the operation runs and used up only when it succeeds, refused if issued before the server started (the used set is in memory); **propose_only** = the tool records a proposal and changes nothing. Until Conductor's `agent_approvals` exists, tokens are HMAC-SHA256 under `NM_AARNN_MCP_APPROVAL_KEY[_FILE]`, issued by the web UI to a person after an explicit click; without a key every human-gated tool fails closed.
 
 | Tool | Scope | Risk | Approval | Chat model |
 |---|---|---|---|---|
@@ -147,23 +147,23 @@ Approval kinds: **none**; **confirm** = the call carries the digest of the estim
 | `shared_brain_propose` | use | R1 | propose_only | no |
 | `runs_admin_cancel` | control | R2 | human | no |
 
-Risk classes R3 (financial), R4 (identity) and RP (publishing) are refused by policy whatever the scope. Hard-deny list (no tool reaches them): shared network reset/new/delete, mirror-hold changes, FPAA admin/stop, AMES rhythm on hardware, billing/payment/identity writes, arbitrary code or shell. Audit: R0 not audited; R1 `dispatched` must be accepted by nmchain or go to a bounded outbox (10,000; a full outbox refuses new R1); R2+ fail closed; outcomes best effort; digests only.
+Risk classes R3 (financial), R4 (identity) and RP (publishing) are refused by policy whatever the scope. Hard-deny list (no tool reaches them): shared network reset/new/delete, mirror-hold changes, FPAA admin/stop, AMES rhythm on hardware, billing/payment/identity writes, arbitrary code or shell. Audit: R0 not audited; R1 `dispatched` must be accepted by nmchain or go to a bounded outbox (10,000; a full outbox refuses new R1); a record nmchain refuses (4xx other than 408 and 429) is dead-lettered (logged with its digests, counted, dropped) and never blocks the outbox; R2+ fail closed; outcomes best effort; digests only.
 
 Resources: `aarnn://experiment/schema`, `aarnn://experiment/form-layout`, `aarnn://library/templates`, `aarnn://library/bodies`, `aarnn://stimuli/protocols`, `aarnn://experiments/examples`, `aarnn://policy/tools`. Every result carries `_meta["ai.neuralmimicry/provenance"] = {server, tool, trust: "untrusted", digest}` and `_meta["ai.neuralmimicry/policy"] = {scope, risk, approval}`; tools carry their policy in `_meta` and MCP annotations (read-only, destructive, idempotent, closed world).
 
 ### 6.5 Chat
 
 - Server-side in the web UI (`ChatManager`); the desktop panel is a client of the same endpoints on a worker thread, so Gail credentials never leave the server and there is one code path.
-- One in-flight turn per session (a second gets 409), `NM_AGENTIC_GAIL_MAX_IN_FLIGHT` concurrent Gail requests with no queueing (busy is reported at once; Gail's 429/503 and `Retry-After` are passed on), at most 8 model steps per turn, bounded history, bounded sessions. Model `gail-auto` (never a smaller model), workflow `aarnn_experiment_chat` (Gail's interactive pool, not trading), Gail's `degraded_safety` fallback is shown as unavailable rather than as an answer.
+- One in-flight turn per session (a second gets 409, and the session cannot be closed while the turn runs), at most 4 chats per account and 256 per server (counting chats being started), a chat kept only once a turn reached the model, idle chats dropped after 30 min, `NM_AGENTIC_GAIL_MAX_IN_FLIGHT` concurrent Gail requests with no queueing (busy is reported at once; Gail's 429/503 and `Retry-After` are passed on), at most 8 model steps per turn, bounded history, bounded sessions. Model `gail-auto` (never a smaller model), workflow `aarnn_experiment_chat` (Gail's interactive pool, not trading), Gail's `degraded_safety` fallback is shown as unavailable rather than as an answer.
 - The model is offered only chat-callable tools (R0 reads and proposals). It drafts on the chat's own form with JSON Patch; the person accepts or rejects the diff. The estimate beside the form is computed by the server; Run is a button bound to that estimate's digest (and, for the real robot, a fresh approval).
-- Tool results go back to the model fenced in `<tool_result trust="untrusted">` blocks that cannot be closed from inside, size-capped; the system prompt says they are data.
+- Tool results go back to the model fenced in `<tool_result trust="untrusted">` blocks, size-capped, with every `<` inside escaped as `\u003c` (no tag can be opened or closed from inside, whatever its case) and the tool name reduced to an identifier; the system prompt says they are data. They go in the `user` role: Gail's `ChatMessage` has no `tool_call_id`, and OpenAI-compatible providers refuse a `tool` message without one.
 
 ### 6.6 Configuration
 
 | Setting | Meaning | Default |
 |---|---|---|
 | `NM_AGENTIC_GAIL_URL` | Gail base URL | unset: chat disabled with a clear message |
-| `NM_AGENTIC_GAIL_TOKEN_FILE` / `NM_AGENTIC_GAIL_TOKEN` | Gail service token | unset |
+| `NM_AGENTIC_GAIL_TOKEN_FILE` / `NM_AGENTIC_GAIL_TOKEN` | Gail service token (the file is re-read when it changes) | unset |
 | `NM_AGENTIC_GAIL_MODEL` | model | `gail-auto` |
 | `NM_AGENTIC_GAIL_MAX_IN_FLIGHT` | concurrent Gail requests from this process | 2 |
 | `NM_AGENTIC_GAIL_TIMEOUT_S`, `NM_AGENTIC_GAIL_MAX_TOKENS` | per request | 120, 4096 |
@@ -171,6 +171,7 @@ Resources: `aarnn://experiment/schema`, `aarnn://experiment/form-layout`, `aarnn
 | `NM_EXPERIMENT_TENANT_CONCURRENCY`, `NM_EXPERIMENT_TENANT_ACTIVE` | per-tenant concurrent runs and active experiments | 2, 8 |
 | `NM_EXPERIMENT_PARALLEL_RUNS`, `NM_EXPERIMENT_CHUNK_STEPS`, `NM_EXPERIMENT_MAX_NEURONS` | local executor | half the cores, 200, 20000 |
 | `NM_EXPERIMENT_COST_MODEL` | cost-model JSON overriding the built-in one | built-in (`2026-12-17.e0`) |
+| `NM_EXPERIMENT_RUN_RESULT_BYTES` | recordings one run may keep before it fails with a quota error | 128 MiB (at most `NM_EXPERIMENT_TENANT_RESULT_BYTES`, 512 MiB) |
 | `NM_AARNN_MCP_HTTP=1` | mount `/mcp` in the web UI (refused on non-loopback without auth) | off |
 | `NM_AARNN_MCP_ALLOWED_HOSTS`, `NM_AARNN_MCP_ALLOWED_ORIGINS` | DNS-rebinding and origin allow-lists | loopback; no origins |
 | `NM_AARNN_MCP_HOSTED_PREVIEW=1`, `NM_AARNN_MCP_RESOURCE`, `NM_AARNN_MCP_AUTH_SERVER` | RFC 9728 metadata (M3 only) | off |
@@ -238,6 +239,7 @@ Additive. REST, gRPC and CLI are unchanged. `/mcp` is off unless enabled. The ch
 - `2026-12-17` **AE-007.** stdio MCP forwards to the web UI (`/api/agentic/tools`) so policy, approvals and audit stay server-side; `--mock` serves an in-process engine for trials.
 - `2026-12-17` **AE-008.** The Claude plugin lives in this repository (`integrations/claude-plugin`, marketplace `neuralmimicry` at the root); hosted mode stays in `hosted-preview/` until M3.
 - `2026-12-17` **AE-009.** Real-robot runs are R5: validator limits, service refusal without approval, a human token per submission; the robot bridge's arm/disarm and e-stop apply on top. No robot control is built here.
+- `2026-12-17` **AE-010.** Security review (PRs 1 and 2): schema bounds apply on every path, analyses included, and a PSTH has at most 100,000 bins over a window clamped to the run; specs are capped at 256 KiB with an expansion budget, and validation, expansion and digests run on blocking threads; JSON Patch proposals are size-checked per operation and applied outside the form lock; the estimate digest binds the spec, network, cost-model version, node class and a factor-of-two calibration band instead of raw credits (other tenants' runs no longer change it within a band, and it no longer leaks their activity); results and analyses are taken as `Arc` snapshots and built off the lock; runs stop at a per-run result budget (`NM_EXPERIMENT_RUN_RESULT_BYTES`); approvals are reserved and committed as above; refused audit records are dead-lettered; chats are capped per account; tool results are escaped; proposals are kept per account.
 
 ## 14. Outcomes & Retrospective
 

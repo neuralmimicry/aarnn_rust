@@ -181,6 +181,74 @@ async fn one_turn_per_session_and_bounded_steps() {
     );
 }
 
+/// Review finding 6: closing a chat cannot end its running turn, an
+/// account has a few chats at most (counting ones being started), and a
+/// chat exists only after a turn reached the model.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn chats_are_bounded_per_account_and_cannot_be_closed_mid_turn() {
+    let model = Arc::new(ScriptedModel::new(vec![]).with_delay(Duration::from_millis(400)));
+    let chat = Arc::new(ChatManager::new(
+        registry(),
+        Some(model),
+        ChatConfig {
+            max_sessions_per_tenant: 2,
+            ..ChatConfig::default()
+        },
+    ));
+    let erin = Caller::local("erin", Scope::Use, Channel::Http);
+    let turn = |session: &'static str| {
+        let chat = chat.clone();
+        let erin = erin.clone();
+        tokio::spawn(async move { chat.turn(&erin, session, "hello").await })
+    };
+    let first = turn("a");
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert_eq!(chat.close(&erin, "a"), Err(ChatError::TurnInProgress));
+    assert_eq!(
+        chat.turn(&erin, "a", "again").await,
+        Err(ChatError::TurnInProgress),
+        "close-then-post cannot start a second turn"
+    );
+    let second = turn("b");
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert_eq!(
+        chat.turn(&erin, "c", "more").await,
+        Err(ChatError::TooManySessions),
+        "two chats being started already use the allowance"
+    );
+    let fay = Caller::local("fay", Scope::Use, Channel::Http);
+    assert!(chat.turn(&fay, "c", "mine").await.is_ok());
+    assert!(first.await.unwrap().is_ok());
+    assert!(second.await.unwrap().is_ok());
+    assert_eq!(
+        chat.turn(&erin, "c", "more").await,
+        Err(ChatError::TooManySessions)
+    );
+    assert!(chat.close(&erin, "a").is_ok());
+    assert!(chat.turn(&erin, "c", "now").await.is_ok());
+
+    // A turn that never reached the model leaves no chat behind.
+    let failing = ChatManager::new(
+        registry(),
+        Some(Arc::new(ScriptedModel::new(vec![Err(
+            ModelError::Unavailable {
+                message: "down".into(),
+            },
+        )]))),
+        ChatConfig {
+            max_sessions_per_tenant: 1,
+            ..ChatConfig::default()
+        },
+    );
+    assert!(failing.turn(&erin, "x", "hi").await.is_err());
+    assert!(failing.history(&erin, "x").is_empty());
+    assert!(
+        failing.turn(&erin, "y", "hi").await.is_ok(),
+        "the failed turn did not take the only chat"
+    );
+    assert!(ChatConfig::default().idle_timeout <= Duration::from_secs(30 * 60));
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn gail_client_sends_gail_auto_and_backs_off() {
     use axum::extract::State;
@@ -227,6 +295,7 @@ async fn gail_client_sends_gail_auto_and_backs_off() {
         GailClient::new(GailConfig {
             url: format!("http://{addr}"),
             token: Some("t".into()),
+            token_file: None,
             model: "gail-auto".into(),
             max_in_flight: 1,
             timeout: Duration::from_secs(5),

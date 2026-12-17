@@ -64,9 +64,10 @@ physical action (risk class R5), and it is never automatic:
    8 runs and real time.
 2. Validate and estimate as usual and get the person's yes.
 3. The person must also approve this exact submission in the AARNN web UI,
-   which issues a single-use approval token for this session. Ask them to do
-   it and paste the token into `approval_token`. You cannot create, guess or
-   reuse one, and a new session needs a new approval.
+   which issues a single-use approval token for this session (the refusal
+   without a token names the session). Ask them to do it and paste the token
+   into `approval_token`. You cannot create, guess or reuse one; it expires
+   after 5 minutes, and a new session needs a new approval.
 4. The robot bridge has its own arm/disarm and emergency stop, operated by
    the person at the robot. Remind them where the stop is before the run.
 5. Watch `experiment_status` closely and call `experiment_cancel` at once if
