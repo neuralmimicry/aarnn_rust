@@ -138,20 +138,17 @@ class ContentParity(unittest.TestCase):
             ('Left', 'front'), ('Left', 'mid'), ('Left', 'rear'),
             ('Right', 'front'), ('Right', 'mid'), ('Right', 'rear'),
         ])
-        expected_attachment_positions = {
-            ('Left', 'front'): (0.105, 0.085, 1.1000),
-            ('Left', 'mid'): (0.000, 0.085, 1.5708),
-            ('Left', 'rear'): (-0.105, 0.085, 2.0416),
-            ('Right', 'front'): (0.105, -0.085, -1.1000),
-            ('Right', 'mid'): (0.000, -0.085, -1.5708),
-            ('Right', 'rear'): (-0.105, -0.085, -2.0416),
-        }
+        # The legacy-controller proto is generated on the Freenove twin's leg
+        # frames (scripts/build_webots_hexapod_assets.py; geometry pinned in
+        # test_hexapod_twin_is_the_freenove_geometry_in_every_engine).
+        import build_webots_hexapod_assets as hex_assets
         for side, row, values, angle in attachments:
             x, y, z = map(float, values.split())
-            expected_x, expected_y, expected_angle = expected_attachment_positions[(side, row)]
+            expected_x, expected_y, expected_angle = hex_assets.leg_frame(
+                1 if side == 'Left' else -1, row[0])
             self.assertAlmostEqual(x, expected_x, places=4)
             self.assertAlmostEqual(y, expected_y, places=4)
-            self.assertAlmostEqual(z, -0.006, places=4)
+            self.assertAlmostEqual(z, 0.0, places=4)
             self.assertAlmostEqual(float(angle), expected_angle, places=4)
         self.assertTrue(all(y > 0 for s, _, values, _ in attachments[:3]
                             for y in [float(values.split()[1])]))
@@ -219,6 +216,102 @@ class ContentParity(unittest.TestCase):
         self.assertEqual(unreal.count('LegJoints.Add(Joint)'), 1)
         shared = (ROOT / 'sim/unreal/Source/NmAerBridge/Private/NmSharedContent.cpp').read_text()
         self.assertIn('bOutputs ? TEXT("output_names") : TEXT("sensor_names")', shared)
+
+    def test_hexapod_twin_is_the_freenove_geometry_in_every_engine(self):
+        """Every engine's hexapod twin is the Freenove Big Hexapod (FNK0052).
+
+        The constants live in scripts/embodiment_legacy.py (HEX_*): the
+        generated MuJoCo and Isaac content, the generated legacy-controller
+        Webots proto, and the hand-built Unity and Unreal actors must carry
+        the same chassis, leg mounts, links and masses, so a network moves
+        the same body in every engine and on the real robot."""
+        import xml.etree.ElementTree as ET
+        from embodiment_legacy import HEX_CHASSIS, HEX_LINK_MASS, HEX_LINKS, HEX_MOUNTS, HEX_SERVO
+        import build_webots_hexapod_assets as hex_assets
+        profile = next(p for p in self.catalogue['profiles'] if p['id'] == 'hexapod')
+        names = profile['output_names']
+        legs = [(side, s, row) for side, s in (('l', 1), ('r', -1)) for row in 'fmr']
+
+        def frame(s, row):
+            mx, my, frame_yaw = hex_assets.leg_frame(s, row)
+            heading = math.radians(90) * s + frame_yaw
+            return mx, my, frame_yaw, heading
+
+        # MuJoCo (generated MJCF).
+        root = ET.parse(ROOT / 'sim/content/embodiments/generated/hexapod.xml').getroot()
+        chassis = root.find('.//body[@name="chassis"]')
+        self.assertEqual([float(v) for v in chassis.get('pos').split()], [0, 0, HEX_CHASSIS['spawn']])
+        self.assertEqual([float(v) for v in chassis.find('geom').get('size').split()], HEX_CHASSIS['half'])
+        for i, (side, s, row) in enumerate(legs):
+            mx, my, frame_yaw, _ = frame(s, row)
+            links = [root.find(f'.//body[@name="{names[3 * i + j]}_link"]') for j in range(3)]
+            with self.subTest(engine='mujoco', leg=side + row):
+                self.assertEqual([float(v) for v in links[0].get('pos').split()], [mx, my, 0.0])
+                quat = [float(v) for v in links[0].get('quat').split()]
+                for got, want in zip(quat, (math.cos(frame_yaw / 2), 0, 0, math.sin(frame_yaw / 2))):
+                    self.assertAlmostEqual(got, want, places=5)
+                self.assertEqual([float(v) for v in links[1].get('pos').split()], [0, s * HEX_LINKS[0], 0])
+                self.assertEqual([float(v) for v in links[2].get('pos').split()], [0, s * HEX_LINKS[1], 0])
+                tibia = links[2].find('geom').get('fromto').split()
+                self.assertEqual([float(v) for v in tibia], [0, 0, 0, 0, 0, -HEX_LINKS[2]])
+                for j, link in enumerate(links):
+                    self.assertAlmostEqual(float(link.find('geom').get('mass')), HEX_LINK_MASS[j])
+                    self.assertEqual(link.find('joint').get('range'), f'{-HEX_SERVO["range"]} {HEX_SERVO["range"]}')
+
+        # Isaac (generated USD): world poses of each link at the spawn.
+        usda = (ROOT / 'sim/content/embodiments/generated/hexapod.usda').read_text()
+        def usd_pose(name):
+            block = usda[usda.index(f'def Xform "{name}"'):]
+            orient = [float(v) for v in re.search(r'xformOp:orient = \(([^)]*)\)', block)[1].split(',')]
+            translate = [float(v) for v in re.search(r'xformOp:translate = \(([^)]*)\)', block)[1].split(',')]
+            return orient, translate
+        for i, (side, s, row) in enumerate(legs):
+            mx, my, frame_yaw, heading = frame(s, row)
+            reach = 0.0
+            for j in range(3):
+                with self.subTest(engine='isaac', joint=names[3 * i + j]):
+                    orient, translate = usd_pose(names[3 * i + j] + '_link')
+                    for got, want in zip(orient, (math.cos(frame_yaw / 2), 0, 0, math.sin(frame_yaw / 2))):
+                        self.assertAlmostEqual(got, want, places=5)
+                    for got, want in zip(translate, (mx + reach * math.cos(heading), my + reach * math.sin(heading),
+                                                     HEX_CHASSIS['spawn'])):
+                        self.assertAlmostEqual(got, want, places=5)
+                if j < 2:
+                    reach += HEX_LINKS[j]
+
+        # Webots legacy-controller proto (generated): leg chain and servos.
+        proto = (ROOT / 'webots_world/protos/HexapodRobot.proto').read_text()
+        self.assertEqual(proto, hex_assets.build_proto())
+        size = ' '.join(f'{2 * v:.4f}' for v in HEX_CHASSIS['half'])
+        self.assertEqual(proto.count(f'size {size}'), 2)
+        for i, (side, s, row) in enumerate(legs):
+            with self.subTest(engine='webots', leg=side + row):
+                block = proto[proto.index(f'name "{names[3 * i]}"'):proto.index(f'name "hex_s_{18 + i:02d}_')]
+                self.assertIn(f'anchor 0 {s * HEX_LINKS[0]:.4f} 0', block)
+                self.assertIn(f'anchor 0 {s * HEX_LINKS[1]:.4f} 0', block)
+                self.assertEqual(block.count(f'minPosition {-HEX_SERVO["range"]:.4f}'), 3)
+            self.assertRegex(proto, rf'translation 0 0 {-HEX_LINKS[2]:.4f}\s+name "hex_s_{18 + i:02d}_')
+
+        # Unity and Unreal actors (hand-built): the same constants.
+        unity = (ROOT / 'sim/unity/Assets/NeuralMimicry/Runtime/Robots/NmHexapodRobot.cs').read_text()
+        hx, hy, hz = HEX_CHASSIS['half']
+        for marker in (
+            f'new Vector3({hy:.3f}f, {hz:.3f}f, {hx:.3f}f)',
+            '{ ' + ', '.join(f'{v:.3f}f' for v in HEX_LINKS) + ' }',
+            '{ ' + ', '.join(f'{v:.3f}f' for v in HEX_LINK_MASS) + ' }',
+            '{ ' + ', '.join(f'new Vector2({HEX_MOUNTS[r][0]:g}f, {HEX_MOUNTS[r][1]:g}f)' for r in 'fmr') + ' }',
+            '{ ' + ', '.join(f'{math.degrees(HEX_MOUNTS[r][2]):g}f' for r in 'fmr') + ' }',
+            'Quaternion.LookRotation(outward, Vector3.up)',
+        ):
+            self.assertIn(marker, unity)
+        unreal = (ROOT / 'sim/unreal/Source/NmAerBridge/Private/Robots/NmHexapodActor.cpp').read_text()
+        attach = ', '.join(f'FVector({100 * HEX_MOUNTS[r][0]:g}f, {100 * s * HEX_MOUNTS[r][1]:g}f, 0.f)'
+                           for s in (1, -1) for r in 'fmr')
+        self.assertIn(attach.replace('FVector(0f', 'FVector(0.f').replace(' ', ''),
+                      ''.join(unreal[unreal.index('const FVector LegAttach[6]'):].split('};')[0].split()))
+        self.assertIn('{' + ', '.join(f'{100 * v:.1f}f' for v in HEX_LINKS) + '}', unreal)
+        self.assertEqual(unreal.count(f'(j == 0) ? {HEX_LINK_MASS[0]:.3f}f : ((j == 1) ? {HEX_LINK_MASS[1]:.3f}f : {HEX_LINK_MASS[2]:.3f}f)'), 2)
+        self.assertIn(f'FVector({2 * hx:.2f}f, {2 * hy:.2f}f, {2 * hz:.3f}f)', unreal)
 
     def test_webots_neural_outputs_have_motor_routes_for_every_local_robot(self):
         """A quiet actuator must be a neural value, not an unmatched device name."""
