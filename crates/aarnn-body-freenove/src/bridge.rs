@@ -668,6 +668,10 @@ pub struct BridgeOptions {
     /// comparison and tests). `None` on the robot: never wait.
     pub lockstep: Option<Duration>,
     pub stand_accepted: bool,
+    /// Presence-code state carried over from the last run (the state
+    /// directory's record): wrong codes so far, and lockout seconds left.
+    pub presence_failures: u32,
+    pub presence_locked_for_s: f64,
 }
 impl Default for BridgeOptions {
     fn default() -> Self {
@@ -681,25 +685,46 @@ impl Default for BridgeOptions {
             trace_every: 10,
             lockstep: None,
             stand_accepted: false,
+            presence_failures: 0,
+            presence_locked_for_s: 0.,
         }
     }
 }
 
-/// How long a floor-arm presence code stays valid.
-pub const PRESENCE_TTL_S: f64 = 60.;
+/// How long a presence code stays valid (the beeps take up to 37 s).
+pub const PRESENCE_TTL_S: f64 = 90.;
 /// Minimum time between presence challenges.
 pub const PRESENCE_MIN_INTERVAL_S: f64 = 10.;
-/// Digits of a presence code (each 1..=5, beeped as that many beeps).
-pub const PRESENCE_DIGITS: usize = 4;
+/// Digits of a presence code, each 1..=5 beeped as that many beeps:
+/// 5^6 = 15 625 codes.
+pub const PRESENCE_DIGITS: usize = 6;
+/// Wrong codes before arming locks out.
+pub const PRESENCE_MAX_FAILURES: u32 = 3;
+/// How long the lockout lasts. A press and release of the e-stop button
+/// (when one is fitted) ends it early: that needs a person at the robot.
+pub const PRESENCE_LOCKOUT_S: f64 = 600.;
+/// Buzzer timing of a code: each beep on for `BEEP_ON_S` every
+/// `BEEP_PERIOD_S`, `DIGIT_GAP_S` more between digits, the whole code twice
+/// with `PASS_GAP_S` between, after `BEEP_LEAD_S`.
+pub const BEEP_ON_S: f64 = 0.15;
+pub const BEEP_PERIOD_S: f64 = 0.4;
+pub const DIGIT_GAP_S: f64 = 0.8;
+pub const PASS_GAP_S: f64 = 2.0;
+pub const BEEP_LEAD_S: f64 = 0.5;
+/// The buzzer sounds this long when a lockout starts.
+pub const LOCKOUT_ALARM_S: f64 = 2.0;
 
-/// The physical-presence factor for floor arming (owner decision D2 says
-/// the robot is armed only by a person at the robot). A one-time code is
-/// beeped on the robot's buzzer and printed only on the bridge's own
-/// console or journal, never sent over the control socket; when an e-stop
-/// button is fitted it must also be pressed and released during the
-/// challenge. The code is single-use: any arm attempt consumes it.
+/// The physical-presence factor for arming in either mode (owner decision
+/// D2: the robot is armed only by a person at the robot). A one-time code
+/// is beeped on the robot's buzzer and, if one is configured, written to a
+/// local console (a screen on the robot); it never goes to the control
+/// socket, stdout, stderr or the journal. When an e-stop button is fitted it
+/// must also be pressed and released during the challenge. The code is
+/// single-use: any arm attempt consumes it. Three wrong codes lock arming
+/// out for ten minutes.
 #[derive(Debug, Clone)]
 struct PresenceChallenge {
+    mode: Mode,
     code: String,
     issued_s: f64,
     needs_button: bool,
@@ -769,7 +794,13 @@ pub struct Bridge<P: HardwarePort> {
     console: Vec<Event>,
     presence: Option<PresenceChallenge>,
     last_challenge_s: f64,
-    /// Lines for the robot's own console only (never the socket).
+    presence_failures: u32,
+    presence_locked_until: Option<f64>,
+    /// The e-stop button was pressed during a lockout (a release ends it).
+    lockout_pressed: bool,
+    alarm_until: f64,
+    /// Lines for the robot's local console only (never the socket, stdout,
+    /// stderr or the journal).
     local: Vec<String>,
 }
 
@@ -797,6 +828,9 @@ impl<P: HardwarePort> Bridge<P> {
         let estimates = (0..JOINTS)
             .map(|i| ServoEstimate::new(cal.servo_model, safe[i]))
             .collect();
+        let presence_failures = opts.presence_failures.min(PRESENCE_MAX_FAILURES - 1);
+        let presence_locked_until = (opts.presence_locked_for_s > 0.)
+            .then_some(opts.presence_locked_for_s.min(PRESENCE_LOCKOUT_S));
         Ok(Self {
             actuation: Actuation::new(&model),
             model,
@@ -824,6 +858,10 @@ impl<P: HardwarePort> Bridge<P> {
             console: Vec::new(),
             presence: None,
             last_challenge_s: f64::NEG_INFINITY,
+            presence_failures,
+            presence_locked_until,
+            lockout_pressed: false,
+            alarm_until: f64::NEG_INFINITY,
             local: Vec::new(),
         })
     }
@@ -909,24 +947,51 @@ impl<P: HardwarePort> Bridge<P> {
         self.recorder.take().map(Recorder::finish).transpose()
     }
     /// An operator request. Reset also clears a latched hardware watchdog.
-    /// Floor arming also needs the presence code (`request_present`).
+    /// Arming also needs the presence code (`request_present`).
     pub fn request(&mut self, r: &Request, now: f64) -> Result<String, String> {
         self.request_present(r, None, now)
     }
-    /// Start a floor-arm presence challenge: a fresh one-time code is
-    /// beeped on the buzzer and written to the robot's own console. The
+    /// Seconds of presence lockout left at `now`, if locked out.
+    fn lockout_left(&self, now: f64) -> Option<f64> {
+        self.presence_locked_until
+            .map(|t| t - now)
+            .filter(|left| *left > 0.)
+    }
+    /// Wrong presence codes since the last good one, and the seconds of
+    /// lockout left (0 when not locked out).
+    pub fn presence_lockout(&self, now: f64) -> (u32, f64) {
+        (self.presence_failures, self.lockout_left(now).unwrap_or(0.))
+    }
+    fn lockout_message(&self, left: f64) -> String {
+        format!(
+            "arming is locked out after {PRESENCE_MAX_FAILURES} wrong presence codes: {:.0} s left{}",
+            left.ceil(),
+            if self.last_view.button.is_some() {
+                ", or press and release the e-stop button at the robot"
+            } else {
+                ""
+            }
+        )
+    }
+    /// Start a presence challenge for arming in `mode`: a fresh one-time
+    /// code is beeped on the buzzer (and queued for the local console). The
     /// reply never contains the code.
-    pub fn presence_challenge(&mut self, now: f64) -> Result<String, String> {
-        if *self.supervisor.state() != State::Disarmed {
+    pub fn presence_challenge(&mut self, mode: Mode, now: f64) -> Result<String, String> {
+        if !matches!(self.supervisor.state(), State::Disarmed | State::Shadow) {
             return Err(format!(
-                "presence challenges start from disarmed, not {}",
+                "presence challenges start from disarmed or shadow, not {}",
                 self.supervisor.state().name()
             ));
         }
-        if !self.supervisor.stand_accepted() {
-            return Err("floor mode needs a clean stand-mode session on this calibration first (accept-stand)".into());
+        if let Some(left) = self.lockout_left(now) {
+            return Err(self.lockout_message(left));
         }
-        self.cal.floor_ready()?;
+        if mode == Mode::Floor {
+            if !self.supervisor.stand_accepted() {
+                return Err("floor mode needs a clean stand-mode session on this calibration first (accept-stand)".into());
+            }
+            self.cal.floor_ready()?;
+        }
         if now - self.last_challenge_s < PRESENCE_MIN_INTERVAL_S {
             return Err(format!(
                 "wait {:.0} s before asking for another presence code",
@@ -939,12 +1004,14 @@ impl<P: HardwarePort> Bridge<P> {
         self.local.push(
             json!({
                 "presence_code": code,
+                "mode": mode,
                 "valid_s": PRESENCE_TTL_S,
                 "press_estop_button": needs_button,
             })
             .to_string(),
         );
         self.presence = Some(PresenceChallenge {
+            mode,
             code,
             issued_s: now,
             needs_button,
@@ -952,12 +1019,13 @@ impl<P: HardwarePort> Bridge<P> {
             released: false,
         });
         Ok(format!(
-            "presence code issued: count the beeps of each of its {PRESENCE_DIGITS} digits (1 to 5 beeps, a pause between digits; played twice), or read it on the bridge's own console{}; valid {PRESENCE_TTL_S:.0} s, one attempt",
+            "presence code issued: the robot beeps its {PRESENCE_DIGITS} digits (each digit 1 to 5 beeps, a pause between digits, the whole code twice){}; valid {PRESENCE_TTL_S:.0} s, one attempt, {PRESENCE_MAX_FAILURES} wrong codes lock arming out for {:.0} min",
             if needs_button {
-                ", and press and release the e-stop button now"
+                "; press and release the e-stop button now"
             } else {
                 ""
-            }
+            },
+            PRESENCE_LOCKOUT_S / 60.
         ))
     }
     /// The pending presence code. Only for in-process callers (tests and
@@ -965,14 +1033,24 @@ impl<P: HardwarePort> Bridge<P> {
     pub fn presence_code(&self) -> Option<&str> {
         self.presence.as_ref().map(|p| p.code.as_str())
     }
-    /// Lines meant only for the robot's own console or journal.
+    /// Lines meant only for the robot's local console (a screen on the
+    /// robot, never anything reachable over SSH).
     pub fn take_local_console(&mut self) -> Vec<String> {
         std::mem::take(&mut self.local)
     }
-    fn check_presence(&mut self, given: Option<&str>, now: f64) -> Result<(), String> {
+    fn check_presence(&mut self, mode: Mode, given: Option<&str>, now: f64) -> Result<(), String> {
+        if let Some(left) = self.lockout_left(now) {
+            return Err(self.lockout_message(left));
+        }
         let p = self.presence.take().ok_or(
-            "floor arming needs a presence code: run `aarnn-freenove arm --mode floor` on the robot",
+            "arming needs a presence code: run `aarnn-freenove arm` on the robot and enter the digits it beeps",
         )?;
+        if p.mode != mode {
+            return Err(format!(
+                "that presence code was issued for {} mode",
+                p.mode.name()
+            ));
+        }
         if now - p.issued_s > PRESENCE_TTL_S {
             return Err("the presence code expired: ask for a new one".into());
         }
@@ -981,26 +1059,43 @@ impl<P: HardwarePort> Bridge<P> {
                 "the e-stop button was not pressed and released during the challenge".into(),
             );
         }
-        match given {
-            Some(c) if c.trim() == p.code => Ok(()),
-            _ => Err("wrong presence code: ask for a new one".into()),
+        match given.map(str::trim) {
+            Some(c) if c == p.code => {
+                self.presence_failures = 0;
+                Ok(())
+            }
+            Some(_) => {
+                self.presence_failures += 1;
+                if self.presence_failures >= PRESENCE_MAX_FAILURES {
+                    self.presence_failures = 0;
+                    self.presence_locked_until = Some(now + PRESENCE_LOCKOUT_S);
+                    self.alarm_until = now + LOCKOUT_ALARM_S;
+                    return Err(format!(
+                        "wrong presence code: {}",
+                        self.lockout_message(PRESENCE_LOCKOUT_S)
+                    ));
+                }
+                Err(format!(
+                    "wrong presence code ({} of {PRESENCE_MAX_FAILURES} before a {:.0} min lockout): ask for a new one",
+                    self.presence_failures,
+                    PRESENCE_LOCKOUT_S / 60.
+                ))
+            }
+            None => Err("no presence code given: ask for a new one".into()),
         }
     }
-    /// An operator request with the floor-arm presence code.
+    /// An operator request with the presence code (arming in either mode).
     pub fn request_present(
         &mut self,
         r: &Request,
         presence: Option<&str>,
         now: f64,
     ) -> Result<String, String> {
-        if let Request::Arm {
-            mode: Mode::Floor,
-            confirm,
-        } = r
+        if let Request::Arm { mode, confirm } = r
             && let Err(reason) = self
                 .supervisor
-                .check_arm(Mode::Floor, confirm)
-                .and_then(|()| self.check_presence(presence, now))
+                .check_arm(*mode, confirm)
+                .and_then(|()| self.check_presence(*mode, presence, now))
         {
             let ev = Event::Refused {
                 request: format!("{r:?}"),
@@ -1082,6 +1177,25 @@ impl<P: HardwarePort> Bridge<P> {
             }
             if now - p.issued_s > PRESENCE_TTL_S {
                 self.presence = None;
+            }
+        }
+        if self.presence_locked_until.is_some() {
+            if self.lockout_left(now).is_none() {
+                self.presence_locked_until = None;
+                self.lockout_pressed = false;
+            } else {
+                // A press and release of the e-stop button at the robot.
+                match view.button {
+                    Some(true) => self.lockout_pressed = true,
+                    Some(false) if self.lockout_pressed => {
+                        self.presence_locked_until = None;
+                        self.lockout_pressed = false;
+                        self.local.push(
+                            json!({"presence_lockout": "ended by the e-stop button"}).to_string(),
+                        );
+                    }
+                    _ => {}
+                }
             }
         }
 
@@ -1289,7 +1403,7 @@ impl<P: HardwarePort> Bridge<P> {
             self.clear_latch_until = None;
         }
         let clear = self.clear_latch_until.is_some_and(|t| now <= t);
-        let beep = self.presence_beep(now);
+        let beep = self.presence_beep(now) || now < self.alarm_until;
         self.seq += 1;
         self.hw.command(HwCommand {
             seq: self.seq,
@@ -1381,32 +1495,32 @@ impl<P: HardwarePort> Bridge<P> {
             events: std::mem::take(&mut self.events),
         }
     }
-    /// The presence code on the buzzer: each digit d as d beeps (0.2 s on,
-    /// 0.3 s off), 1 s between digits, the whole code twice, only while
-    /// disarmed.
+    /// The presence code on the buzzer: each digit d as d beeps
+    /// (`BEEP_ON_S` on every `BEEP_PERIOD_S`), `DIGIT_GAP_S` more between
+    /// digits, the whole code twice, only while disarmed or in shadow.
     fn presence_beep(&self, now: f64) -> bool {
         let Some(p) = &self.presence else {
             return false;
         };
-        if *self.supervisor.state() != State::Disarmed {
+        if !matches!(self.supervisor.state(), State::Disarmed | State::Shadow) {
             return false;
         }
         let digits: Vec<f64> = p.code.bytes().map(|b| f64::from(b - b'0')).collect();
-        let once: f64 = digits.iter().map(|d| d * 0.5 + 1.).sum();
-        let mut t = now - p.issued_s - 0.5;
-        if t < 0. || t >= 2. * once + 1. {
+        let once: f64 = digits.iter().map(|d| d * BEEP_PERIOD_S + DIGIT_GAP_S).sum();
+        let mut t = now - p.issued_s - BEEP_LEAD_S;
+        if t < 0. || t >= 2. * once + PASS_GAP_S {
             return false;
         }
-        if t >= once + 1. {
-            t -= once + 1.;
+        if t >= once + PASS_GAP_S {
+            t -= once + PASS_GAP_S;
         } else if t >= once {
             return false;
         }
         for d in digits {
-            if t < d * 0.5 {
-                return t % 0.5 < 0.2;
+            if t < d * BEEP_PERIOD_S {
+                return t % BEEP_PERIOD_S < BEEP_ON_S;
             }
-            t -= d * 0.5 + 1.;
+            t -= d * BEEP_PERIOD_S + DIGIT_GAP_S;
             if t < 0. {
                 return false;
             }
@@ -1436,7 +1550,9 @@ impl<P: HardwarePort> Bridge<P> {
             "hardware_watchdog": v.watchdog,
             "hardware_fault": v.fault,
             "unrelaxed_chips": v.unrelaxed.iter().map(|a| format!("0x{a:02x}")).collect::<Vec<_>>(),
-            "presence_pending": self.presence.is_some(),
+            "presence_pending": self.presence.as_ref().map(|p| p.mode),
+            "presence_failures": self.presence_failures,
+            "presence_lockout_s": self.lockout_left(self.last_now.unwrap_or(0.)).map(f64::ceil),
             "energised": v.energised,
             "button": v.button,
             "sonar_m": v.sonar,

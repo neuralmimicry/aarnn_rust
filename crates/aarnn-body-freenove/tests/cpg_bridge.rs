@@ -103,7 +103,7 @@ fn walk(link: Box<dyn BrainLink>, seconds: f64, record: Option<&Path>) -> Walk {
         }
         if !armed && t >= 0.3 {
             // The person at the robot reads the presence code.
-            bridge.presence_challenge(t).unwrap();
+            bridge.presence_challenge(Mode::Floor, t).unwrap();
             let code = bridge.presence_code().map(str::to_string);
             bridge
                 .request_present(

@@ -21,6 +21,8 @@ aarnn-aer-legacy = { path = "../aarnn-aer-legacy" }
 aarnn-embodiment = { path = "../aarnn-embodiment" }
 clap = { version = "4.6", features = ["derive"] }
 embedded-hal = "1.0"
+# Signal dispositions (SIGTTIN/SIGTTOU ignored) and kill(2) for the guard.
+libc = "0.2"
 rppal = { version = "0.22", features = ["embedded-hal"], optional = true }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = { version = "1.0", features = ["float_roundtrip"] }

@@ -298,6 +298,19 @@ pub fn robot(opts: &PiOptions, cfg: BoardConfig) -> Result<PiRobot, String> {
     Ok(BoardHal::new(i2c, gpio, cfg))
 }
 
+/// Drive the servo-power line off (high, the vendor code's "servo power
+/// disable") and leave it so after this process exits. Needs no bus and no
+/// hardware lock: the guard uses it while the bus is still held by a dying
+/// process.
+pub fn cut_servo_power(gpio: u8) -> Result<(), String> {
+    let pin = Gpio::new()
+        .and_then(|g| g.get(gpio))
+        .map_err(|e| format!("servo-power GPIO {gpio}: {e}"))?;
+    let mut p = pin.into_output_high();
+    p.set_reset_on_drop(false);
+    Ok(())
+}
+
 /// The guard's last resort after the bridge died without relaxing: open the
 /// bus on its own (no sonar, camera or buzzer), relax both PCA9685s
 /// (ALL_LED_OFF plus every channel's full-off bit), retrying each chip for
@@ -308,12 +321,8 @@ pub fn last_resort_relax(
     retry_for: Duration,
 ) -> Vec<(u8, Result<(), String>)> {
     let m = map();
-    if let Some(n) = servo_power_gpio
-        && let Ok(gpio) = Gpio::new()
-        && let Ok(pin) = gpio.get(n)
-    {
-        let mut p = pin.into_output_high();
-        p.set_reset_on_drop(false);
+    if let Some(n) = servo_power_gpio {
+        let _ = cut_servo_power(n);
     }
     let mut bus = match open_bus() {
         Ok(b) => b,

@@ -239,9 +239,11 @@ impl Calibration {
         // inside the map's 0..180 deg pulses, which the PCA9685 driver
         // clamps every pulse to.
         let [lo, hi] = [m.pca9685.pulse_us_at_0_deg, m.pca9685.pulse_us_at_180_deg];
-        if !(p.pwm_hz > 24.
-            && p.pwm_hz < 400.
-            && (20e6..=30e6).contains(&p.oscillator_hz)
+        // The servos run at 50 Hz; the PCA9685's internal oscillator is
+        // 25 MHz and varies by a few per cent from chip to chip, so a
+        // measured value outside 25 MHz +- 8 % is a typo, not a chip.
+        if !((40. ..=60.).contains(&p.pwm_hz)
+            && (23e6..=27e6).contains(&p.oscillator_hz)
             && (lo..=lo + 200.).contains(&p.pulse_us_at_0_deg)
             && (hi - 200. ..=hi).contains(&p.pulse_us_at_180_deg))
         {
@@ -466,6 +468,30 @@ mod tests {
         let mut c = good.clone();
         c.imu.axes = [[1, 0, 0], [1, 0, 0], [0, 0, 1]];
         assert!(c.validate(&n).is_err());
+        // A hand-edited PWM block: 30 MHz (pulses 20 % long on a 25 MHz
+        // chip) or 400 Hz (2500 us = full duty) is refused.
+        for (osc, hz) in [
+            (30e6, 50.),
+            (20e6, 50.),
+            (22.9e6, 50.),
+            (27.1e6, 50.),
+            (25e6, 400.),
+            (25e6, 100.),
+            (25e6, 39.),
+            (25e6, 61.),
+            (f64::NAN, 50.),
+        ] {
+            let mut c = good.clone();
+            c.pwm.oscillator_hz = osc;
+            c.pwm.pwm_hz = hz;
+            assert!(c.validate(&n).is_err(), "{osc} Hz oscillator, {hz} Hz PWM");
+        }
+        for (osc, hz) in [(23e6, 40.), (27e6, 60.), (26.3e6, 50.)] {
+            let mut c = good.clone();
+            c.pwm.oscillator_hz = osc;
+            c.pwm.pwm_hz = hz;
+            c.validate(&n).unwrap();
+        }
         assert!(good.floor_ready().is_err());
     }
     #[test]

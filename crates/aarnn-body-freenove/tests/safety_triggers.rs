@@ -10,8 +10,8 @@ mod common;
 use aarnn_body_freenove::{
     FRAME_S, JOINTS,
     bridge::{
-        BrainLink, Bridge, BridgeOptions, HardwarePort, HardwareTiming, HwCommand,
-        ThreadedHardware, joint_channels,
+        BrainLink, Bridge, BridgeOptions, HardwarePort, HardwareTiming, HwCommand, PRESENCE_DIGITS,
+        PRESENCE_LOCKOUT_S, PRESENCE_MAX_FAILURES, ThreadedHardware, joint_channels,
     },
     contract::embedded_model,
     control::{self, RunSettings},
@@ -75,7 +75,15 @@ fn arming_needs_the_phrase_a_live_link_a_level_body_and_charge() {
     );
     rig.world.lock().unwrap().adc_volts[0] = 8.2;
     rig.run(1.0);
-    assert!(rig.request(arm(Mode::Stand, "ARM STAND")).is_ok());
+    // Stand mode too needs the presence code the robot beeps: the phrase
+    // alone (a script on the socket) is refused.
+    assert!(
+        rig.request(arm(Mode::Stand, "ARM STAND"))
+            .unwrap_err()
+            .contains("presence code")
+    );
+    assert_eq!(rig.state(), State::Disarmed);
+    assert!(rig.request_arm(Mode::Stand).is_ok());
     assert!(rig.all_relaxed(), "nothing moves before the warning");
 }
 
@@ -243,11 +251,7 @@ fn a_command_out_of_range_stops() {
     );
     let mut rig = Rig::new(brain);
     rig.run(0.3);
-    rig.request(Request::Arm {
-        mode: Mode::Stand,
-        confirm: "ARM STAND".into(),
-    })
-    .unwrap();
+    rig.request_arm(Mode::Stand).unwrap();
     rig.run(4.0);
     assert_eq!(rig.stop_reason().as_deref(), Some("out_of_range"));
     assert!(rig.all_relaxed());
@@ -774,41 +778,21 @@ fn every_command_stays_inside_limits_and_slew_under_a_wild_brain() {
     }
 }
 
-#[test]
-fn floor_arming_needs_the_presence_code_the_robot_beeps() {
-    let mut rig = Rig::new(FakeBrain::holding());
-    rig.run(0.3);
-    let arm = Request::Arm {
-        mode: Mode::Floor,
-        confirm: "ARM FLOOR".into(),
-    };
-    // No challenge: refused (the stand session and calibration are fine).
-    let e = rig.bridge.request(&arm, rig.t).unwrap_err();
-    assert!(e.contains("presence"), "{e}");
-    // The challenge reply never carries the code; the robot's own console
-    // and its buzzer do.
-    let msg = rig.bridge.presence_challenge(rig.t).unwrap();
-    let code = rig.bridge.presence_code().unwrap().to_string();
-    assert_eq!(code.len(), 4);
-    assert!(code.bytes().all(|b| (b'1'..=b'5').contains(&b)), "{code}");
-    assert!(!msg.contains(&code));
-    assert!(
-        rig.bridge
-            .take_local_console()
-            .iter()
-            .any(|l| l.contains(&code))
-    );
-    // Decode the buzzer: count beeps per digit (gaps over 0.6 s split
-    // digits), the whole code played twice.
+/// Decode the buzzer for `seconds`: beeps per digit (gaps over 0.6 s split
+/// digits).
+fn hear(rig: &mut Rig, seconds: f64) -> String {
     let t0 = rig.t;
     let (mut on, mut rises) = (false, Vec::new());
-    while rig.t < t0 + 30. {
+    while rig.t < t0 + seconds {
         rig.tick();
         let b = rig.world.lock().unwrap().buzzer;
         if b && !on {
             rises.push(rig.t);
         }
         on = b;
+    }
+    if rises.is_empty() {
+        return String::new();
     }
     let mut groups = vec![1u32];
     for w in rises.windows(2) {
@@ -818,48 +802,173 @@ fn floor_arming_needs_the_presence_code_the_robot_beeps() {
             *groups.last_mut().unwrap() += 1;
         }
     }
-    let heard: String = groups.iter().map(|g| char::from(b'0' + *g as u8)).collect();
-    assert_eq!(heard, format!("{code}{code}"), "beeps {rises:?}");
-    // Expired after 60 s.
-    rig.run(31.);
+    groups.iter().map(|g| char::from(b'0' + *g as u8)).collect()
+}
+
+fn arm_request(mode: Mode) -> Request {
+    Request::Arm {
+        mode,
+        confirm: mode.phrase().into(),
+    }
+}
+
+#[test]
+fn arming_in_either_mode_needs_the_presence_code_the_robot_beeps() {
+    let mut rig = Rig::new(FakeBrain::holding());
+    rig.run(0.3);
+    for mode in [Mode::Stand, Mode::Floor] {
+        let e = rig.bridge.request(&arm_request(mode), rig.t).unwrap_err();
+        assert!(e.contains("presence code"), "{mode:?}: {e}");
+    }
+    // The challenge reply never carries the code; the buzzer and the local
+    // console queue do.
+    let msg = rig.bridge.presence_challenge(Mode::Floor, rig.t).unwrap();
+    let code = rig.bridge.presence_code().unwrap().to_string();
+    assert_eq!(code.len(), PRESENCE_DIGITS);
+    assert_eq!(PRESENCE_DIGITS, 6);
+    assert!(code.bytes().all(|b| (b'1'..=b'5').contains(&b)), "{code}");
+    assert!(!msg.contains(&code));
+    assert!(!rig.bridge.status_json().to_string().contains(&code));
     assert!(
         rig.bridge
-            .request_present(&arm, Some(&code), rig.t)
-            .is_err()
+            .take_local_console()
+            .iter()
+            .any(|l| l.contains(&code))
     );
-    assert_eq!(rig.state(), State::Disarmed);
-    // A wrong code consumes the challenge; the right one then fails too.
-    rig.bridge.presence_challenge(rig.t).unwrap();
-    let code = rig.bridge.presence_code().unwrap().to_string();
-    let wrong = if code == "1111" { "2222" } else { "1111" };
+    let heard = hear(&mut rig, 40.);
+    assert_eq!(heard, format!("{code}{code}"), "the code, twice");
+    assert!(
+        rig.bridge
+            .take_console()
+            .iter()
+            .all(|e| !serde_json::to_string(e).unwrap().contains(&code))
+    );
+    // Expired after 90 s.
+    rig.run(51.);
     let e = rig
         .bridge
-        .request_present(&arm, Some(wrong), rig.t)
+        .request_present(&arm_request(Mode::Floor), Some(&code), rig.t)
         .unwrap_err();
-    assert!(e.contains("wrong"), "{e}");
-    assert!(
-        rig.bridge
-            .request_present(&arm, Some(&code), rig.t)
-            .is_err()
-    );
+    assert!(e.contains("presence code"), "{e}");
+    assert_eq!(rig.state(), State::Disarmed);
+    // A code is good only for the mode it was asked for.
+    rig.bridge.presence_challenge(Mode::Stand, rig.t).unwrap();
+    let code = rig.bridge.presence_code().unwrap().to_string();
+    let e = rig
+        .bridge
+        .request_present(&arm_request(Mode::Floor), Some(&code), rig.t)
+        .unwrap_err();
+    assert!(e.contains("stand mode"), "{e}");
     // Rate limited.
     assert!(
         rig.bridge
-            .presence_challenge(rig.t)
+            .presence_challenge(Mode::Floor, rig.t)
             .unwrap_err()
             .contains("wait")
     );
-    rig.run(10.5);
-    // The right code arms.
-    let code = rig.presence_code();
+    // The right code arms (after the rate limit).
+    let code = rig.presence_code(Mode::Floor);
     rig.bridge
-        .request_present(&arm, Some(&code), rig.t)
+        .request_present(&arm_request(Mode::Floor), Some(&code), rig.t)
         .unwrap();
     assert!(matches!(rig.state(), State::Arming { .. }));
-    assert!(rig.bridge.history.iter().any(|e| matches!(
-        e,
-        Event::Refused { reason, .. } if reason.contains("wrong presence code")
-    )));
+}
+
+/// Three wrong codes in a row; returns the last refusal.
+fn three_wrong_codes(rig: &mut Rig) -> String {
+    let mut last = String::new();
+    for k in 1..=PRESENCE_MAX_FAILURES {
+        let code = rig.presence_code(Mode::Stand);
+        let wrong = if code == "111111" { "222222" } else { "111111" };
+        last = rig
+            .bridge
+            .request_present(&arm_request(Mode::Stand), Some(wrong), rig.t)
+            .unwrap_err();
+        assert!(last.contains("wrong presence code"), "{last}");
+        let (failures, left) = rig.bridge.presence_lockout(rig.t);
+        if k < PRESENCE_MAX_FAILURES {
+            assert_eq!((failures, left), (k, 0.));
+        } else {
+            assert!(left > PRESENCE_LOCKOUT_S - 1., "{left}");
+        }
+    }
+    last
+}
+
+#[test]
+fn three_wrong_presence_codes_lock_arming_out() {
+    let mut rig = Rig::new(FakeBrain::holding());
+    rig.run(0.3);
+    let e = three_wrong_codes(&mut rig);
+    assert!(e.contains("locked out"), "{e}");
+    // The alarm sounds at the robot.
+    rig.run(0.5);
+    assert!(rig.world.lock().unwrap().buzzer, "lockout alarm");
+    // No new codes, and no arming, while locked out.
+    let e = rig
+        .bridge
+        .presence_challenge(Mode::Stand, rig.t)
+        .unwrap_err();
+    assert!(e.contains("locked out"), "{e}");
+    assert!(
+        rig.bridge
+            .request(&arm_request(Mode::Stand), rig.t)
+            .unwrap_err()
+            .contains("locked out")
+    );
+    // Every failed attempt is on record (the run loop logs the console).
+    let refused = rig
+        .bridge
+        .history
+        .iter()
+        .filter(|e| matches!(e, Event::Refused { reason, .. } if reason.starts_with("wrong presence code")))
+        .count();
+    assert_eq!(refused, 3);
+    let status = rig.bridge.status_json();
+    assert!(
+        status["presence_lockout_s"].as_f64().unwrap() > 500.,
+        "{status}"
+    );
+    // Still locked a few minutes later.
+    rig.run(120.);
+    assert!(rig.bridge.presence_lockout(rig.t).1 > 0.);
+    assert!(
+        rig.bridge
+            .presence_challenge(Mode::Stand, rig.t)
+            .unwrap_err()
+            .contains("locked out")
+    );
+}
+
+#[test]
+fn a_lockout_carried_over_from_the_last_run_holds_until_it_runs_out() {
+    // The run's state file says 3 s of lockout are left (restarting the
+    // bridge does not reset it), and one wrong code was already given.
+    let opts = BridgeOptions {
+        stand_accepted: true,
+        presence_failures: 1,
+        presence_locked_for_s: 3.,
+        ..BridgeOptions::default()
+    };
+    let mut rig = Rig::with_options(
+        SimWorld::new(),
+        FakeBrain::holding(),
+        verified_calibration(),
+        opts,
+        200.,
+    );
+    rig.run(0.3);
+    assert!(
+        rig.bridge
+            .presence_challenge(Mode::Stand, rig.t)
+            .unwrap_err()
+            .contains("locked out")
+    );
+    rig.run(3.);
+    assert_eq!(rig.bridge.presence_lockout(rig.t), (1, 0.));
+    rig.arm(Mode::Stand);
+    // A good code clears the count.
+    assert_eq!(rig.bridge.presence_lockout(rig.t), (0, 0.));
 }
 
 #[test]
@@ -867,25 +976,41 @@ fn with_an_estop_button_fitted_the_presence_challenge_needs_a_press() {
     let mut rig = Rig::new(FakeBrain::holding());
     rig.world.lock().unwrap().button = Some(false);
     rig.run(0.3);
-    let arm = Request::Arm {
-        mode: Mode::Floor,
-        confirm: "ARM FLOOR".into(),
-    };
-    rig.bridge.presence_challenge(rig.t).unwrap();
+    rig.bridge.presence_challenge(Mode::Floor, rig.t).unwrap();
     let code = rig.bridge.presence_code().unwrap().to_string();
     rig.run(0.2);
     let e = rig
         .bridge
-        .request_present(&arm, Some(&code), rig.t)
+        .request_present(&arm_request(Mode::Floor), Some(&code), rig.t)
         .unwrap_err();
     assert!(e.contains("button"), "{e}");
-    rig.run(10.5);
     // Press and release while the challenge is open.
-    let code = rig.presence_code();
+    let code = rig.presence_code(Mode::Floor);
     rig.bridge
-        .request_present(&arm, Some(&code), rig.t)
+        .request_present(&arm_request(Mode::Floor), Some(&code), rig.t)
         .unwrap();
     assert!(matches!(rig.state(), State::Arming { .. }));
+}
+
+#[test]
+fn with_an_estop_button_fitted_a_press_at_the_robot_ends_a_lockout() {
+    let mut rig = Rig::new(FakeBrain::holding());
+    rig.world.lock().unwrap().button = Some(false);
+    rig.run(0.3);
+    three_wrong_codes(&mut rig);
+    let e = rig
+        .bridge
+        .presence_challenge(Mode::Stand, rig.t)
+        .unwrap_err();
+    assert!(e.contains("press and release the e-stop button"), "{e}");
+    rig.world.lock().unwrap().button = Some(true);
+    rig.run(0.05);
+    assert!(rig.bridge.presence_lockout(rig.t).1 > 0., "a press alone");
+    rig.world.lock().unwrap().button = Some(false);
+    rig.run(0.05);
+    assert_eq!(rig.bridge.presence_lockout(rig.t), (0, 0.));
+    rig.run(10.);
+    rig.arm(Mode::Stand);
 }
 
 #[test]
@@ -911,6 +1036,9 @@ fn the_estop_flag_is_applied_on_the_next_frame() {
             reconnect: None,
             reconnect_every_s: 2.,
             log_events: false,
+            guard_alive: None,
+            progress: None,
+            presence_console: None,
         },
     )
     .unwrap();
@@ -1003,6 +1131,9 @@ fn a_hung_bus_call_ends_the_run_loop_and_shutdown_does_not_block() {
             reconnect: None,
             reconnect_every_s: 2.,
             log_events: false,
+            guard_alive: None,
+            progress: None,
+            presence_console: None,
         },
     );
     let e = out.unwrap_err();

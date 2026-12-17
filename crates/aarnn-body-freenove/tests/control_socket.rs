@@ -3,10 +3,12 @@
 //
 // Licensed under the MIT License. See LICENSE in the project root.
 //! The operator side: the control socket's dedicated e-stop path, the
-//! exclusive hardware lock and the stand acceptance that unlocks floor mode.
+//! exclusive hardware lock, the presence-code record and the stand
+//! acceptance that unlocks floor mode.
 use aarnn_body_freenove::{
+    bridge::PRESENCE_LOCKOUT_S,
     control::{self, ControlMsg, ControlRequest, LockAttempt, StandAcceptance},
-    safety::SafetyConfig,
+    safety::{Mode, SafetyConfig},
 };
 use serde_json::json;
 use std::{
@@ -72,39 +74,84 @@ fn an_estop_over_the_socket_never_waits_behind_a_full_queue() {
 #[test]
 fn the_wire_carries_the_presence_code_only_on_the_arm_request() {
     assert_eq!(
-        ControlRequest::parse(r#"{"cmd":"presence"}"#).unwrap(),
-        ControlRequest::Presence
+        ControlRequest::parse(r#"{"cmd":"presence","mode":"stand"}"#).unwrap(),
+        ControlRequest::Presence { mode: Mode::Stand }
     );
+    assert!(ControlRequest::parse(r#"{"cmd":"presence"}"#).is_err());
     match ControlRequest::parse(
-        r#"{"cmd":"arm","mode":"floor","confirm":"ARM FLOOR","presence":"1234"}"#,
+        r#"{"cmd":"arm","mode":"floor","confirm":"ARM FLOOR","presence":"123451"}"#,
     )
     .unwrap()
     {
-        ControlRequest::Safety { presence, .. } => assert_eq!(presence.as_deref(), Some("1234")),
+        ControlRequest::Safety { presence, .. } => {
+            assert_eq!(presence.as_deref(), Some("123451"))
+        }
         other => panic!("{other:?}"),
     }
 }
 
 #[test]
-fn the_hardware_lock_is_exclusive_and_names_its_holder() {
+fn the_hardware_lock_is_on_the_device_and_names_its_holder() {
+    // The lock is on the bus device itself (here a stand-in file), not in a
+    // state directory: every user and state directory shares it.
     let dir = state_dir("lock");
-    let held = control::lock_hardware(&dir).unwrap();
-    match control::try_lock_hardware(&dir).unwrap() {
+    let device = dir.join("i2c-1");
+    std::fs::write(&device, b"").unwrap();
+    assert!(control::try_lock_hardware(&dir.join("missing")).is_err());
+    let held = control::lock_hardware(&device).unwrap();
+    // The holder's PID comes from the kernel's lock table.
+    assert_eq!(control::lock_holder(&device), Some(std::process::id()));
+    match control::try_lock_hardware(&device).unwrap() {
         LockAttempt::Held { pid } => assert_eq!(pid, Some(std::process::id())),
         LockAttempt::Acquired(_) => panic!("a second owner got the hardware"),
     }
-    let e = control::lock_hardware(&dir).unwrap_err();
+    let e = control::lock_hardware(&device).unwrap_err();
     assert!(e.contains(&std::process::id().to_string()), "{e}");
     let t = Instant::now();
-    assert!(control::lock_hardware_wait(&dir, Duration::from_millis(100)).is_err());
+    assert!(control::lock_hardware_wait(&device, Duration::from_millis(100)).is_err());
     assert!(t.elapsed() >= Duration::from_millis(100));
     // Released with its holder; a waiter gets it.
-    let d2 = dir.clone();
+    let d2 = device.clone();
     let waiter =
         std::thread::spawn(move || control::lock_hardware_wait(&d2, Duration::from_secs(5)));
     std::thread::sleep(Duration::from_millis(100));
     drop(held);
     waiter.join().unwrap().unwrap();
+    assert_eq!(control::lock_holder(&device), None);
+    // A read-only device node (as /dev/i2c-1 is for the i2c group) locks.
+    let mut perms = std::fs::metadata(&device).unwrap().permissions();
+    perms.set_readonly(true);
+    std::fs::set_permissions(&device, perms).unwrap();
+    control::lock_hardware(&device).unwrap();
+}
+
+#[test]
+fn a_presence_lockout_survives_a_restart_and_a_bad_record_locks_out() {
+    let dir = state_dir("presence");
+    assert_eq!(control::load_presence(&dir), (0, 0.));
+    control::persist_presence(&dir, 2, 0.).unwrap();
+    assert_eq!(control::load_presence(&dir), (2, 0.));
+    control::persist_presence(&dir, 0, 300.).unwrap();
+    let (f, left) = control::load_presence(&dir);
+    assert_eq!(f, 0);
+    assert!((299. ..=300.).contains(&left), "{left}");
+    // A record that runs out is a clean slate.
+    std::fs::write(
+        dir.join(control::PRESENCE_FILE),
+        br#"{"failures":0,"locked_until_unix_s":1}"#,
+    )
+    .unwrap();
+    assert_eq!(control::load_presence(&dir), (0, 0.));
+    // An unreadable (edited) record locks out rather than unlocking.
+    std::fs::write(dir.join(control::PRESENCE_FILE), b"{oops").unwrap();
+    assert_eq!(control::load_presence(&dir), (0, PRESENCE_LOCKOUT_S));
+    // A far-future lockout is capped at the lockout length.
+    std::fs::write(
+        dir.join(control::PRESENCE_FILE),
+        br#"{"failures":0,"locked_until_unix_s":1e12}"#,
+    )
+    .unwrap();
+    assert_eq!(control::load_presence(&dir).1, PRESENCE_LOCKOUT_S);
 }
 
 #[test]

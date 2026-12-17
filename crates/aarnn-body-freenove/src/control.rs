@@ -13,30 +13,33 @@
 //! safety state. Adding a remote arm path is a separate, reviewed change.
 //!
 //! `aarnn-freenove arm` additionally refuses to run without an interactive
-//! terminal and asks the person at the robot to type the mode's phrase;
-//! floor arming also needs the one-time presence code that only the robot
-//! itself shows (`Bridge::presence_challenge`).
+//! terminal and asks the person at the robot to type the mode's phrase and
+//! the one-time presence code the robot beeps (`Bridge::presence_challenge`).
 //!
-//! One process at a time owns the hardware: `run`, `relax` and the
-//! calibration tools take an exclusive lock on `hardware.lock` in the state
-//! directory before touching the bus, and refuse to start while it is held.
+//! One process at a time owns the hardware, whichever user runs it: `run`,
+//! `relax`, the calibration tools and the guard take an exclusive `flock` on
+//! the I2C device node itself (`/dev/i2c-1`; the simulated board's file
+//! with `--mock`) before touching the bus. The holder's PID comes from the
+//! kernel's lock table (`/proc/locks`), so `relax` can stop whoever holds
+//! it.
 use crate::{
     bridge::{BrainLink, Bridge, HardwarePort},
-    safety::{Request, SafetyConfig, State, Trigger},
+    hardware::map,
+    safety::{Mode, Request, SafetyConfig, State, Trigger},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
-    fs::{File, OpenOptions, TryLockError},
-    io::{BufRead, BufReader, Read, Seek, Write},
+    fs::{File, TryLockError},
+    io::{BufRead, BufReader, Write},
     os::unix::{
-        fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
+        fs::{MetadataExt, PermissionsExt},
         net::UnixStream as StdUnixStream,
     },
     path::{Path, PathBuf},
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc::{Receiver, SyncSender, TrySendError},
     },
     time::{Duration, Instant},
@@ -52,7 +55,7 @@ pub const REMOTE_ARM: bool = false;
 
 pub const SOCKET_NAME: &str = "control.sock";
 pub const STAND_FILE: &str = "stand-accepted.json";
-pub const LOCK_NAME: &str = "hardware.lock";
+pub const PRESENCE_FILE: &str = "presence-lockout.json";
 
 /// Write one line to stderr without ever panicking (`eprintln!` panics when
 /// stderr is gone, for example after the terminal hung up).
@@ -63,15 +66,17 @@ pub fn log_line(line: &str) {
     let _ = e.flush();
 }
 
-/// One wire request: `{"cmd":"status"}`, `{"cmd":"presence"}` (start a
-/// floor-arm presence challenge) or a safety request
-/// (`{"cmd":"arm","mode":"stand","confirm":"ARM STAND"}`, floor arming with
-/// `"presence":"CODE"`, `disarm`, `estop`, `reset`,
-/// `{"cmd":"shadow","on":true}`, `accept_stand`).
+/// One wire request: `{"cmd":"status"}`, `{"cmd":"presence","mode":"stand"}`
+/// (start a presence challenge for arming in that mode) or a safety request
+/// (`{"cmd":"arm","mode":"stand","confirm":"ARM STAND","presence":"CODE"}`,
+/// `disarm`, `estop`, `reset`, `{"cmd":"shadow","on":true}`,
+/// `accept_stand`).
 #[derive(Debug, Clone, PartialEq)]
 pub enum ControlRequest {
     Status,
-    Presence,
+    Presence {
+        mode: Mode,
+    },
     Safety {
         request: Request,
         presence: Option<String>,
@@ -84,7 +89,9 @@ impl ControlRequest {
             return Ok(Self::Status);
         }
         if v["cmd"] == "presence" {
-            return Ok(Self::Presence);
+            let mode = serde_json::from_value(v["mode"].clone())
+                .map_err(|_| "presence needs \"mode\": \"stand\" or \"floor\"".to_string())?;
+            return Ok(Self::Presence { mode });
         }
         let presence = v["presence"].as_str().map(str::to_string);
         serde_json::from_value::<Request>(v)
@@ -99,74 +106,145 @@ impl ControlRequest {
     }
 }
 
-/// The exclusive hardware lock (an `flock` on `hardware.lock`, released by
-/// the kernel when the process ends however it ends). The file holds the
-/// owner's PID for the error message.
+/// The I2C bus device the robot's chips are on (`/dev/i2c-1`).
+pub fn i2c_device() -> PathBuf {
+    PathBuf::from(format!("/dev/i2c-{}", map().i2c_bus))
+}
+
+/// The exclusive hardware lock: an `flock` on the bus device node itself,
+/// so every process on the bus (any user, any state directory: a `sudo`
+/// run next to the service) contends for the same lock. The kernel releases
+/// it when the process ends, however it ends.
 #[derive(Debug)]
 pub struct HardwareLock {
     _file: File,
-    pub path: PathBuf,
+    pub device: PathBuf,
 }
 /// Result of trying the hardware lock.
 #[derive(Debug)]
 pub enum LockAttempt {
     Acquired(HardwareLock),
-    Held { pid: Option<u32> },
+    /// Held by another process (its PID from the kernel's lock table).
+    Held {
+        pid: Option<u32>,
+    },
 }
-/// Try the hardware lock once.
-pub fn try_lock_hardware(state_dir: &Path) -> Result<LockAttempt, String> {
-    let path = state_dir.join(LOCK_NAME);
-    let mut file = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .mode(0o600)
-        .open(&path)
-        .map_err(|e| format!("{}: {e}", path.display()))?;
+/// Try the hardware lock on `device` once. Opening needs read access only,
+/// which every user allowed on the bus has.
+pub fn try_lock_hardware(device: &Path) -> Result<LockAttempt, String> {
+    let file = File::open(device).map_err(|e| {
+        format!(
+            "{}: {e} (I2C not enabled, or this user cannot use the bus)",
+            device.display()
+        )
+    })?;
     match file.try_lock() {
-        Ok(()) => {
-            let _ = file.set_len(0);
-            let _ = file.rewind();
-            let _ = writeln!(file, "{}", std::process::id());
-            let _ = file.flush();
-            Ok(LockAttempt::Acquired(HardwareLock { _file: file, path }))
-        }
-        Err(TryLockError::WouldBlock) => {
-            let mut text = String::new();
-            let _ = file.read_to_string(&mut text);
-            Ok(LockAttempt::Held {
-                pid: text.trim().parse().ok(),
-            })
-        }
-        Err(TryLockError::Error(e)) => Err(format!("{}: {e}", path.display())),
+        Ok(()) => Ok(LockAttempt::Acquired(HardwareLock {
+            _file: file,
+            device: device.to_path_buf(),
+        })),
+        Err(TryLockError::WouldBlock) => Ok(LockAttempt::Held {
+            pid: lock_holder(device),
+        }),
+        Err(TryLockError::Error(e)) => Err(format!("{}: {e}", device.display())),
     }
 }
-fn held_message(pid: Option<u32>) -> String {
+/// The PID holding an `flock` on `path`, from `/proc/locks` (lines like
+/// `1: FLOCK  ADVISORY  WRITE 4242 00:05:131 0 EOF`, device numbers in hex;
+/// waiters are marked `->`).
+pub fn lock_holder(path: &Path) -> Option<u32> {
+    let meta = std::fs::metadata(path).ok()?;
+    let dev = meta.dev();
+    let major = ((dev >> 8) & 0xfff) | ((dev >> 32) & !0xfff);
+    let minor = (dev & 0xff) | ((dev >> 12) & !0xff);
+    let ino = meta.ino();
+    let table = std::fs::read_to_string("/proc/locks").ok()?;
+    table.lines().find_map(|line| {
+        if line.contains("->") {
+            return None;
+        }
+        let f: Vec<&str> = line.split_whitespace().collect();
+        if f.get(1) != Some(&"FLOCK") {
+            return None;
+        }
+        let pid: u32 = f.get(4)?.parse().ok()?;
+        let mut id = f.get(5)?.split(':');
+        let ma = u64::from_str_radix(id.next()?, 16).ok()?;
+        let mi = u64::from_str_radix(id.next()?, 16).ok()?;
+        let i: u64 = id.next()?.parse().ok()?;
+        (ma == major && mi == minor && i == ino).then_some(pid)
+    })
+}
+fn held_message(device: &Path, pid: Option<u32>) -> String {
     format!(
-        "the hardware is in use by {} (a running bridge, the systemd service, a calibration tool or a guard finishing its relax): stop it first",
+        "the hardware ({}) is in use by {} (a running bridge, the systemd service, a calibration tool or a guard finishing its relax, possibly another user's): stop it first, or run `aarnn-freenove relax`",
+        device.display(),
         pid.map_or("another process".to_string(), |p| format!("pid {p}"))
     )
 }
 /// Take the hardware lock or explain who holds it.
-pub fn lock_hardware(state_dir: &Path) -> Result<HardwareLock, String> {
-    match try_lock_hardware(state_dir)? {
+pub fn lock_hardware(device: &Path) -> Result<HardwareLock, String> {
+    match try_lock_hardware(device)? {
         LockAttempt::Acquired(l) => Ok(l),
-        LockAttempt::Held { pid } => Err(held_message(pid)),
+        LockAttempt::Held { pid } => Err(held_message(device, pid)),
     }
 }
 /// Take the hardware lock, waiting up to `timeout` for its holder to exit.
-pub fn lock_hardware_wait(state_dir: &Path, timeout: Duration) -> Result<HardwareLock, String> {
+pub fn lock_hardware_wait(device: &Path, timeout: Duration) -> Result<HardwareLock, String> {
     let deadline = Instant::now() + timeout;
     loop {
-        match try_lock_hardware(state_dir)? {
+        match try_lock_hardware(device)? {
             LockAttempt::Acquired(l) => return Ok(l),
             LockAttempt::Held { pid } if Instant::now() >= deadline => {
-                return Err(held_message(pid));
+                return Err(held_message(device, pid));
             }
             LockAttempt::Held { .. } => std::thread::sleep(Duration::from_millis(20)),
         }
     }
+}
+
+/// Presence-code failures that outlive a restart of the bridge (so a
+/// script cannot reset the count by restarting it).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+pub struct PresenceRecord {
+    pub failures: u32,
+    pub locked_until_unix_s: f64,
+}
+fn unix_s() -> f64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs_f64())
+        .unwrap_or(0.)
+}
+/// The carried-over presence state: wrong codes so far and lockout seconds
+/// left. A missing file is a clean slate; an unreadable one locks out.
+pub fn load_presence(state_dir: &Path) -> (u32, f64) {
+    let path = state_dir.join(PRESENCE_FILE);
+    let Ok(bytes) = std::fs::read(&path) else {
+        return (0, 0.);
+    };
+    match serde_json::from_slice::<PresenceRecord>(&bytes) {
+        Ok(r) => (
+            r.failures,
+            (r.locked_until_unix_s - unix_s()).clamp(0., crate::bridge::PRESENCE_LOCKOUT_S),
+        ),
+        Err(_) => (0, crate::bridge::PRESENCE_LOCKOUT_S),
+    }
+}
+pub fn persist_presence(state_dir: &Path, failures: u32, locked_for_s: f64) -> Result<(), String> {
+    let r = PresenceRecord {
+        failures,
+        locked_until_unix_s: if locked_for_s > 0. {
+            unix_s() + locked_for_s
+        } else {
+            0.
+        },
+    };
+    let path = state_dir.join(PRESENCE_FILE);
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, serde_json::to_vec(&r).map_err(|e| e.to_string())?)
+        .map_err(|e| e.to_string())?;
+    std::fs::rename(&tmp, &path).map_err(|e| e.to_string())
 }
 
 pub struct ControlMsg {
@@ -404,14 +482,47 @@ pub struct RunSettings {
     pub reconnect_every_s: f64,
     /// Print supervisor events as JSON lines on stderr.
     pub log_events: bool,
+    /// False once the guard process has died: the robot is e-stopped and
+    /// arming is refused (no last-resort relax would back it).
+    pub guard_alive: Option<Arc<AtomicBool>>,
+    /// Counts control frames: the guard heartbeat stops when it stalls.
+    pub progress: Option<Arc<AtomicU64>>,
+    /// Where presence codes are shown besides the buzzer: a local console
+    /// on the robot (`/dev/tty1` with a screen attached). Never stderr.
+    pub presence_console: Option<PathBuf>,
 }
 
 /// Handle one control message.
-fn handle<P: HardwarePort>(bridge: &mut Bridge<P>, msg: ControlMsg, now: f64, state_dir: &Path) {
+fn handle<P: HardwarePort>(
+    bridge: &mut Bridge<P>,
+    msg: ControlMsg,
+    now: f64,
+    state_dir: &Path,
+    guard_ok: bool,
+) {
+    let arming = matches!(
+        msg.request,
+        ControlRequest::Presence { .. }
+            | ControlRequest::Safety {
+                request: Request::Arm { .. },
+                ..
+            }
+    );
+    if arming && !guard_ok {
+        let _ = msg.reply.send(Err(
+            "the guard process is gone (no last-resort relax would back this session): arming refused; restart the bridge".into(),
+        ));
+        return;
+    }
     let out = match msg.request {
-        ControlRequest::Status => Ok(bridge.status_json()),
-        ControlRequest::Presence => bridge
-            .presence_challenge(now)
+        ControlRequest::Status => {
+            let mut v = bridge.status_json();
+            v["pid"] = json!(std::process::id());
+            v["guard_alive"] = json!(guard_ok);
+            Ok(v)
+        }
+        ControlRequest::Presence { mode } => bridge
+            .presence_challenge(mode, now)
             .map(|m| json!({"message": m, "state": bridge.state().name()})),
         ControlRequest::Safety { request, presence } => {
             let res = bridge.request_present(&request, presence.as_deref(), now);
@@ -447,14 +558,36 @@ pub fn run_realtime<P: HardwarePort>(
     let mut next = Instant::now();
     let mut last_reconnect = f64::NEG_INFINITY;
     let mut stopping_since: Option<f64> = None;
+    let mut guard_lost = false;
+    let mut presence_saved = {
+        let (f, left) = bridge.presence_lockout(epoch.elapsed().as_secs_f64());
+        (f, left > 0.)
+    };
     loop {
         let now = epoch.elapsed().as_secs_f64();
+        if let Some(p) = &settings.progress {
+            p.fetch_add(1, Ordering::Relaxed);
+        }
         // The e-stop flag first, so a status read queued behind it sees it.
         if settings.estop.swap(false, Ordering::SeqCst) {
             let _ = bridge.request(&Request::Estop, now);
         }
+        let guard_ok = settings
+            .guard_alive
+            .as_ref()
+            .is_none_or(|g| g.load(Ordering::SeqCst));
+        if !guard_ok && !guard_lost {
+            guard_lost = true;
+            log_line(
+                &json!({"guard": "lost", "action": "e-stop; arming refused until the bridge restarts"})
+                    .to_string(),
+            );
+        }
+        if guard_lost && (bridge.state().actuating() || *bridge.state() == State::Shadow) {
+            let _ = bridge.request(&Request::Estop, now);
+        }
         while let Ok(msg) = rx.try_recv() {
-            handle(bridge, msg, now, &settings.state_dir);
+            handle(bridge, msg, now, &settings.state_dir, guard_ok);
         }
         let stop =
             settings.stop.load(Ordering::Relaxed) || settings.max_s.is_some_and(|m| now >= m);
@@ -473,10 +606,53 @@ pub fn run_realtime<P: HardwarePort>(
                 }
             }
         }
-        // The presence code goes only to this process's own stderr: the
-        // robot's console or its journal.
+        // The presence code goes only to the buzzer and, if configured, a
+        // local console on the robot: never stderr or the journal, which
+        // anyone with the robot user's login can read over SSH.
         for line in bridge.take_local_console() {
-            log_line(&line);
+            let shown = settings.presence_console.as_ref().map(|path| {
+                std::fs::OpenOptions::new()
+                    .append(true)
+                    .open(path)
+                    .and_then(|mut f| writeln!(f, "{line}"))
+                    .map_err(|e| format!("{}: {e}", path.display()))
+            });
+            let code = line.contains("presence_code");
+            match shown {
+                Some(Err(e)) => log_line(
+                    &json!({"local_console": "not written", "reason": e, "presence_code": if code { "on the buzzer only" } else { "" }})
+                        .to_string(),
+                ),
+                Some(Ok(())) if code => log_line(
+                    &json!({"presence_code": "issued: on the buzzer and the local console"})
+                        .to_string(),
+                ),
+                None if code => log_line(
+                    &json!({"presence_code": "issued: on the buzzer (no local console configured)"})
+                        .to_string(),
+                ),
+                _ => {}
+            }
+        }
+        let (failures, left) = bridge.presence_lockout(now);
+        if (failures, left > 0.) != presence_saved {
+            let was_locked = presence_saved.1;
+            presence_saved = (failures, left > 0.);
+            if left > 0. {
+                log_line(
+                    &json!({"presence": "arming locked out", "seconds": left.ceil()}).to_string(),
+                );
+            } else if was_locked {
+                log_line(&json!({"presence": "lockout ended"}).to_string());
+            } else if failures > 0 {
+                log_line(
+                    &json!({"presence": "wrong code", "failures": failures, "lockout_after": crate::bridge::PRESENCE_MAX_FAILURES})
+                        .to_string(),
+                );
+            }
+            if let Err(e) = persist_presence(&settings.state_dir, failures, left) {
+                log_line(&json!({"warning": "presence record not saved", "reason": e}).to_string());
+            }
         }
         let silent = bridge.hardware_silent_s(now);
         if bridge.last_view().stopped || silent > settings.hardware_stall_s {

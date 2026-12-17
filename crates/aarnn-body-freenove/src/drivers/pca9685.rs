@@ -26,6 +26,11 @@ pub const MODE2_OUTDRV: u8 = 0x04;
 /// Full on/off bit in LEDn_ON_H / LEDn_OFF_H and ALL_LED_OFF_H.
 pub const FULL: u8 = 0x10;
 
+/// The widest pulse range any servo output may carry (us), whatever the
+/// configuration says: the hobby-servo envelope the map documents for the
+/// kit's servos (0 and 180 deg).
+pub const SERVO_PULSE_LIMIT_US: [f64; 2] = [500., 2500.];
+
 /// PRE_SCALE value for a PWM frequency (the register's range is 3..=255).
 pub fn prescale(oscillator_hz: f64, pwm_hz: f64) -> u8 {
     ((oscillator_hz / (4096. * pwm_hz)).round() - 1.).clamp(3., 255.) as u8
@@ -77,10 +82,30 @@ impl Pca9685 {
             .round()
             .clamp(0., 4095.) as u16
     }
+    /// The pulse range this driver allows: the configured range, inside
+    /// `SERVO_PULSE_LIMIT_US`.
+    pub fn pulse_limits_us(&self) -> [f64; 2] {
+        let [lo, hi] = self.pulse_range_us;
+        let [min, max] = SERVO_PULSE_LIMIT_US;
+        let lo = if lo.is_finite() { lo.max(min) } else { min };
+        let hi = if hi.is_finite() { hi.min(max) } else { max };
+        if lo <= hi { [lo, hi] } else { [min, max] }
+    }
     /// The pulse a request becomes on the wire (clamped to the servo range).
     pub fn clamp_pulse_us(&self, pulse_us: f64) -> f64 {
-        let [lo, hi] = self.pulse_range_us;
-        pulse_us.clamp(lo.min(hi), hi.max(lo))
+        let [lo, hi] = self.pulse_limits_us();
+        pulse_us.clamp(lo, hi)
+    }
+    /// The OFF counts the pulse limits map to at the programmed period,
+    /// rounded inwards: the last clamp before the register write, applied
+    /// after the oscillator scaling, so no rounding or odd period can put a
+    /// count outside the servo range.
+    pub fn count_limits(&self) -> [u16; 2] {
+        let [lo, hi] = self.pulse_limits_us();
+        let per_us = 1e-6 / self.period_s() * 4096.;
+        let a = (lo * per_us).ceil().clamp(0., 4095.) as u16;
+        let b = (hi * per_us).floor().clamp(0., 4095.) as u16;
+        [a.min(b), b]
     }
     pub fn set_pulse_us<B: I2c>(
         &self,
@@ -91,7 +116,8 @@ impl Pca9685 {
         if channel > 15 || !pulse_us.is_finite() {
             return Err(format!("PCA9685 channel {channel} pulse {pulse_us}"));
         }
-        let off = self.counts(self.clamp_pulse_us(pulse_us));
+        let [lo, hi] = self.count_limits();
+        let off = self.counts(self.clamp_pulse_us(pulse_us)).clamp(lo, hi);
         bus.write(
             self.address,
             &[
@@ -159,5 +185,27 @@ mod tests {
         assert_eq!(p.clamp_pulse_us(2611.), 2500.);
         assert_eq!(p.clamp_pulse_us(120.), 500.);
         assert_eq!(p.clamp_pulse_us(1500.), 1500.);
+        assert_eq!(p.count_limits(), [103, 512]);
+    }
+    #[test]
+    fn no_configuration_puts_a_count_outside_the_servo_range() {
+        // A corrupted pulse range and every PWM rate the PRE_SCALE register
+        // can produce: the count on the wire stays inside 500..2500 us at
+        // the programmed period.
+        for pwm_hz in [24., 40., 50., 60., 100., 400., 1526.] {
+            for range in [[500., 2500.], [0., 20_000.], [f64::NAN, f64::INFINITY]] {
+                let p = Pca9685::new(0x40, 25e6, pwm_hz, range);
+                let period_us = p.period_s() * 1e6;
+                for want in [-1e9, 0., 400., 500., 1500., 2500., 2600., 1e9] {
+                    let [lo, hi] = p.count_limits();
+                    let off = p.counts(p.clamp_pulse_us(want)).clamp(lo, hi);
+                    let us = f64::from(off) / 4096. * period_us;
+                    assert!(
+                        (500. - 1e-9..=2500. + 1e-9).contains(&us),
+                        "{pwm_hz} Hz {range:?} {want} us -> {off} counts = {us} us"
+                    );
+                }
+            }
+        }
     }
 }

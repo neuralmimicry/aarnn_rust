@@ -146,6 +146,21 @@ impl Rig {
         stand_accepted: bool,
         hw_watchdog_ms: f64,
     ) -> Self {
+        let opts = BridgeOptions {
+            safety,
+            stand_accepted,
+            ..BridgeOptions::default()
+        };
+        Self::with_options(world, brain, cal, opts, hw_watchdog_ms)
+    }
+    /// A rig with every bridge option given.
+    pub fn with_options(
+        world: SimWorld,
+        brain: FakeBrain,
+        cal: Calibration,
+        opts: BridgeOptions,
+        hw_watchdog_ms: f64,
+    ) -> Self {
         let model = embedded_model().unwrap();
         let (hal, world) = mock_robot_with(world, BoardConfig::from_calibration(map(), &cal));
         let hw = InlineHardware::new(
@@ -154,11 +169,6 @@ impl Rig {
             HardwareTiming::new(hw_watchdog_ms),
         )
         .unwrap();
-        let opts = BridgeOptions {
-            safety,
-            stand_accepted,
-            ..BridgeOptions::default()
-        };
         let link: Box<dyn BrainLink> = Box::new(brain.clone());
         let bridge = Bridge::new(model, cal.clone(), hw, Some(link), opts).unwrap();
         Self {
@@ -194,10 +204,21 @@ impl Rig {
     pub fn request(&mut self, r: Request) -> Result<String, String> {
         self.bridge.request(&r, self.t)
     }
-    /// Floor mode: the person at the robot reads the presence code (and
-    /// presses and releases the e-stop button when one is fitted).
-    pub fn presence_code(&mut self) -> String {
-        self.bridge.presence_challenge(self.t).unwrap();
+    /// The person at the robot asks for a presence code for `mode`, hears
+    /// it (and presses and releases the e-stop button when one is fitted).
+    /// Waits out the challenge rate limit.
+    pub fn presence_code(&mut self, mode: Mode) -> String {
+        let mut tries = 0;
+        loop {
+            match self.bridge.presence_challenge(mode, self.t) {
+                Ok(_) => break,
+                Err(e) if e.contains("wait") && tries < 2 => {
+                    tries += 1;
+                    self.run(aarnn_body_freenove::bridge::PRESENCE_MIN_INTERVAL_S);
+                }
+                Err(e) => panic!("presence challenge: {e}"),
+            }
+        }
         let code = self.bridge.presence_code().unwrap().to_string();
         let fitted = self.world.lock().unwrap().button.is_some();
         if fitted {
@@ -208,19 +229,21 @@ impl Rig {
         }
         code
     }
+    /// An arm request with the presence code the robot beeped.
+    pub fn request_arm(&mut self, mode: Mode) -> Result<String, String> {
+        let code = self.presence_code(mode);
+        self.bridge.request_present(
+            &Request::Arm {
+                mode,
+                confirm: mode.phrase().into(),
+            },
+            Some(&code),
+            self.t,
+        )
+    }
     pub fn arm(&mut self, mode: Mode) {
         self.run(0.3);
-        let code = (mode == Mode::Floor).then(|| self.presence_code());
-        self.bridge
-            .request_present(
-                &Request::Arm {
-                    mode,
-                    confirm: mode.phrase().into(),
-                },
-                code.as_deref(),
-                self.t,
-            )
-            .unwrap();
+        self.request_arm(mode).unwrap();
         for _ in 0..5000 {
             self.tick();
             if matches!(self.bridge.state(), State::Armed { .. }) {

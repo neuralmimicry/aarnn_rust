@@ -37,6 +37,12 @@ pub enum Mode {
     Floor,
 }
 impl Mode {
+    pub fn name(self) -> &'static str {
+        match self {
+            Mode::Stand => "stand",
+            Mode::Floor => "floor",
+        }
+    }
     pub fn phrase(self) -> &'static str {
         match self {
             Mode::Stand => "ARM STAND",
@@ -347,76 +353,114 @@ impl SafetyConfig {
             .map(|b| format!("{b:02x}"))
             .collect()
     }
-    /// Is this config at least as strict as `base` in every field? Floor
-    /// mode may only run under settings no looser than the stand session
-    /// that unlocked it. Lists every loosened field.
+    /// May floor mode run under these settings, after a stand session that
+    /// ran under `base`? Lists every loosened field.
+    ///
+    /// Settings the stand session exercised must be no looser than that
+    /// session's. Settings only floor mode uses (the floor tilt limit, floor
+    /// and sit motion, what sits and for how long) were never exercised on
+    /// the stand, so the stand session cannot vouch for them: they must be
+    /// no looser than the reviewed defaults, and those without a stricter
+    /// direction must equal them.
     pub fn at_least_as_strict_as(&self, base: &SafetyConfig) -> Result<(), String> {
+        let d = SafetyConfig::default();
         let mut loose = Vec::new();
-        // Smaller is stricter.
+        // Smaller is stricter: (name, now, bound, bound's source).
         let at_most = [
-            ("dead_man_ms", self.dead_man_ms, base.dead_man_ms),
-            ("watchdog_ms", self.watchdog_ms, base.watchdog_ms),
-            ("imu_stale_ms", self.imu_stale_ms, base.imu_stale_ms),
+            ("dead_man_ms", self.dead_man_ms, base.dead_man_ms, "stand"),
+            ("watchdog_ms", self.watchdog_ms, base.watchdog_ms, "stand"),
+            (
+                "imu_stale_ms",
+                self.imu_stale_ms,
+                base.imu_stale_ms,
+                "stand",
+            ),
             (
                 "battery_stale_ms",
                 self.battery_stale_ms,
                 base.battery_stale_ms,
+                "stand",
             ),
             (
                 "battery_debounce_ms",
                 self.battery_debounce_ms,
                 base.battery_debounce_ms,
+                "stand",
             ),
-            ("tilt_stand_deg", self.tilt_stand_deg, base.tilt_stand_deg),
-            ("tilt_floor_deg", self.tilt_floor_deg, base.tilt_floor_deg),
-            ("free_fall_ms", self.free_fall_ms, base.free_fall_ms),
+            (
+                "tilt_stand_deg",
+                self.tilt_stand_deg,
+                base.tilt_stand_deg,
+                "stand",
+            ),
+            (
+                "free_fall_ms",
+                self.free_fall_ms,
+                base.free_fall_ms,
+                "stand",
+            ),
             (
                 "out_of_range_margin_deg",
                 self.out_of_range_margin_deg,
                 base.out_of_range_margin_deg,
+                "stand",
             ),
             (
                 "out_of_range_ms",
                 self.out_of_range_ms,
                 base.out_of_range_ms,
+                "stand",
             ),
             (
                 "stand.max_velocity_dps",
                 self.stand.max_velocity_dps,
                 base.stand.max_velocity_dps,
+                "stand",
             ),
             (
                 "stand.max_accel_dps2",
                 self.stand.max_accel_dps2,
                 base.stand.max_accel_dps2,
+                "stand",
+            ),
+            // Floor only: bounded by the defaults.
+            (
+                "tilt_floor_deg",
+                self.tilt_floor_deg,
+                d.tilt_floor_deg,
+                "default",
             ),
             (
                 "floor.max_velocity_dps",
                 self.floor.max_velocity_dps,
-                base.floor.max_velocity_dps,
+                d.floor.max_velocity_dps,
+                "default",
             ),
             (
                 "floor.max_accel_dps2",
                 self.floor.max_accel_dps2,
-                base.floor.max_accel_dps2,
+                d.floor.max_accel_dps2,
+                "default",
             ),
             (
                 "sit.max_velocity_dps",
                 self.sit.max_velocity_dps,
-                base.sit.max_velocity_dps,
+                d.sit.max_velocity_dps,
+                "default",
             ),
             (
                 "sit.max_accel_dps2",
                 self.sit.max_accel_dps2,
-                base.sit.max_accel_dps2,
+                d.sit.max_accel_dps2,
+                "default",
             ),
         ];
-        for (name, now, was) in at_most {
-            if now > was || now.is_nan() || was.is_nan() {
-                loose.push(format!("{name} {was} -> {now}"));
+        for (name, now, bound, source) in at_most {
+            if now > bound || now.is_nan() || bound.is_nan() {
+                loose.push(format!("{name} {now} > {source} {bound}"));
             }
         }
-        // Larger is stricter.
+        // Larger is stricter (all exercised on the stand).
         let at_least = [
             ("load_min_v", self.load_min_v, base.load_min_v),
             ("pi_min_v", self.pi_min_v, base.pi_min_v),
@@ -428,34 +472,35 @@ impl SafetyConfig {
             ("wake_s", self.wake_s, base.wake_s),
             ("min_stand_s", self.min_stand_s, base.min_stand_s),
         ];
-        for (name, now, was) in at_least {
-            if now < was || now.is_nan() || was.is_nan() {
-                loose.push(format!("{name} {was} -> {now}"));
+        for (name, now, bound) in at_least {
+            if now < bound || now.is_nan() || bound.is_nan() {
+                loose.push(format!("{name} {now} < stand {bound}"));
             }
         }
-        // No clear "stricter" direction: must be unchanged.
-        if self.sit_s != base.sit_s {
-            loose.push(format!("sit_s {} -> {}", base.sit_s, self.sit_s));
+        // No clear "stricter" direction: unchanged from the stand session
+        // (exercised there) or from the defaults (floor only).
+        if self.inactive_joint != base.inactive_joint {
+            loose.push(format!(
+                "inactive_joint {:?} != stand {:?}",
+                self.inactive_joint, base.inactive_joint
+            ));
         }
-        let (mut a, mut b) = (self.sit_on.clone(), base.sit_on.clone());
+        if self.sit_s != d.sit_s {
+            loose.push(format!("sit_s {} != default {}", self.sit_s, d.sit_s));
+        }
+        let (mut a, mut b) = (self.sit_on.clone(), d.sit_on.clone());
         a.sort();
         a.dedup();
         b.sort();
         b.dedup();
         if a != b {
-            loose.push(format!("sit_on {b:?} -> {a:?}"));
-        }
-        if self.inactive_joint != base.inactive_joint {
-            loose.push(format!(
-                "inactive_joint {:?} -> {:?}",
-                base.inactive_joint, self.inactive_joint
-            ));
+            loose.push(format!("sit_on {a:?} != default {b:?}"));
         }
         if loose.is_empty() {
             Ok(())
         } else {
             Err(format!(
-                "safety settings looser than the accepted stand session: {}",
+                "safety settings floor mode may not use (looser than the accepted stand session or, for floor-only settings, the defaults): {}",
                 loose.join(", ")
             ))
         }
@@ -1478,5 +1523,61 @@ mod tests {
         }
         assert_ne!(base.digest(), stricter.digest());
         assert_eq!(base.digest(), SafetyConfig::default().digest());
+    }
+    #[test]
+    fn floor_only_settings_are_bounded_by_the_defaults_not_the_stand_session() {
+        // A stand session run with loose floor-only settings (which the
+        // stand never uses) does not vouch for them.
+        let d = SafetyConfig::default();
+        let stand = SafetyConfig {
+            tilt_floor_deg: 60.,
+            floor: Motion {
+                max_velocity_dps: 360.,
+                max_accel_dps2: 20000.,
+            },
+            sit: Motion {
+                max_velocity_dps: 300.,
+                ..d.sit
+            },
+            sit_s: 0.5,
+            sit_on: vec!["link_loss".into()],
+            ..d
+        };
+        stand.validate().unwrap();
+        assert!(stand.at_least_as_strict_as(&stand).is_err());
+        for (field, value) in [
+            ("tilt_floor_deg", serde_json::json!(36.)),
+            (
+                "floor",
+                serde_json::json!({"max_velocity_dps": 241., "max_accel_dps2": 3000.}),
+            ),
+            (
+                "floor",
+                serde_json::json!({"max_velocity_dps": 240., "max_accel_dps2": 3001.}),
+            ),
+            (
+                "sit",
+                serde_json::json!({"max_velocity_dps": 46., "max_accel_dps2": 400.}),
+            ),
+            ("sit_s", serde_json::json!(2.)),
+            ("sit_on", serde_json::json!(["link_loss"])),
+        ] {
+            let c: SafetyConfig =
+                serde_json::from_value(serde_json::json!({ field: value.clone() })).unwrap();
+            let e = c.at_least_as_strict_as(&stand).unwrap_err();
+            assert!(e.contains("default"), "{field} {value}: {e}");
+        }
+        // Tightening a floor-only setting past the defaults is fine.
+        let tight = SafetyConfig {
+            tilt_floor_deg: 20.,
+            floor: Motion {
+                max_velocity_dps: 150.,
+                max_accel_dps2: 2000.,
+            },
+            ..SafetyConfig::default()
+        };
+        tight
+            .at_least_as_strict_as(&SafetyConfig::default())
+            .unwrap();
     }
 }

@@ -14,12 +14,20 @@
 //! hung or panicking bus call, a flat battery, a tilted body, a pressed
 //! button) and to read back the pulses the bridge actually put on the wire.
 //! The IMU adds a few LSB of deterministic noise, as a live sensor does.
+//!
+//! `SimWorld::on_board_file` keeps the PCA9685 registers in a file instead,
+//! so several processes share one simulated board the way the bridge, its
+//! guard and `relax` share the real chips on the bus: a test can kill or
+//! stop the bridge and see what its guard put on the servo outputs.
 use crate::drivers::{ads7830, mpu6050, pca9685};
 use crate::hal::{BoardConfig, BoardGpio, BoardHal, LumaSample, SonarSample};
 use crate::hardware::map;
 use embedded_hal::i2c::{self, ErrorKind, I2c, NoAcknowledgeSource, Operation};
 use std::{
     collections::{BTreeMap, BTreeSet},
+    fs::{File, OpenOptions},
+    os::unix::fs::FileExt,
+    path::Path,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
@@ -66,6 +74,9 @@ pub struct SimWorld {
     /// Every pulse change put on a leg channel: (time, Freenove channel, us).
     pub pulse_log: Vec<(Instant, u8, Option<f64>)>,
     last_pulse: [Option<f64>; 32],
+    /// The PCA9685 registers' home when the board is shared between
+    /// processes (`on_board_file`).
+    board_file: Option<File>,
 }
 impl SimWorld {
     pub fn new() -> Self {
@@ -111,7 +122,60 @@ impl SimWorld {
             transactions: 0,
             pulse_log: Vec::new(),
             last_pulse: [None; 32],
+            board_file: None,
         }
+    }
+    /// A board whose PCA9685 registers live in `path` (256 bytes per chip,
+    /// in address order), created at power-on state if missing. Every
+    /// process that opens the same file drives the same simulated servos.
+    pub fn on_board_file(path: &Path) -> Result<Self, String> {
+        let mut w = Self::new();
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(path)
+            .map_err(|e| format!("{}: {e}", path.display()))?;
+        let fresh = file.metadata().map(|m| m.len()).unwrap_or(0) < w.board_len();
+        w.board_file = Some(file);
+        if fresh {
+            w.store_board();
+        } else {
+            w.load_board();
+        }
+        Ok(w)
+    }
+    /// The servo outputs of a shared board file as they are now.
+    pub fn read_board_file(path: &Path) -> Result<Self, String> {
+        let mut w = Self::new();
+        let file = File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        w.board_file = Some(file);
+        w.load_board();
+        w.board_file = None;
+        w.log_pulses();
+        Ok(w)
+    }
+    fn board_len(&self) -> u64 {
+        256 * self.pca.len() as u64
+    }
+    fn load_board(&mut self) {
+        let Some(f) = &self.board_file else {
+            return;
+        };
+        let mut buf = vec![0u8; 256 * self.pca.len()];
+        if f.read_exact_at(&mut buf, 0).is_ok() {
+            for (regs, chunk) in self.pca.values_mut().zip(buf.chunks_exact(256)) {
+                regs.copy_from_slice(chunk);
+            }
+        }
+    }
+    fn store_board(&mut self) {
+        let Some(f) = &self.board_file else {
+            return;
+        };
+        let buf: Vec<u8> = self.pca.values().flatten().copied().collect();
+        let _ = f.write_all_at(&buf, 0);
     }
     /// The state a stock Freenove server leaves behind: the chip awake at
     /// 50 Hz with auto-increment, and this servo still driven.
@@ -309,8 +373,12 @@ impl I2c for SimBus {
             drop(w);
             panic!("simulated panic inside an MPU-6050 bus call");
         }
-        let known =
-            w.pca.contains_key(&address) || address == m.imu.address || address == m.adc.address;
+        let pca = w.pca.contains_key(&address);
+        if pca {
+            // Another process may have written the shared board.
+            w.load_board();
+        }
+        let known = pca || address == m.imu.address || address == m.adc.address;
         if !known || w.nack.contains(&address) {
             return Err(SimError(ErrorKind::NoAcknowledge(
                 NoAcknowledgeSource::Address,
@@ -323,8 +391,9 @@ impl I2c for SimBus {
                     pointer = bytes.first().copied();
                     let cut = w.partial_nack.remove(&address);
                     let applied = &bytes[..cut.unwrap_or(bytes.len()).min(bytes.len())];
-                    if w.pca.contains_key(&address) {
+                    if pca {
                         w.pca_write(address, applied);
+                        w.store_board();
                         w.log_pulses();
                     } else if address == m.imu.address {
                         w.imu_write(applied);
@@ -347,6 +416,7 @@ impl I2c for SimBus {
                             .clamp(0., 255.) as u8;
                         buffer.fill(count);
                     } else if let Some(regs) = w.pca.get(&address) {
+                        // Registers as loaded at the start of the transaction.
                         let reg = pointer.unwrap_or(0);
                         for (k, b) in buffer.iter_mut().enumerate() {
                             *b = regs[usize::from(reg.wrapping_add(k as u8))];
@@ -530,5 +600,22 @@ mod tests {
         drop(hal);
         let w = world.lock().unwrap();
         assert_eq!((w.pulse_us(16), w.pulse_us(3)), (None, None));
+    }
+    #[test]
+    fn two_robots_on_one_board_file_drive_the_same_servos() {
+        let path = std::env::temp_dir().join(format!("freenove-board-{}", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let cfg = BoardConfig::from_map(map());
+        let (mut a, _) = mock_robot_with(SimWorld::on_board_file(&path).unwrap(), cfg.clone());
+        a.init().unwrap();
+        a.write_servos(&[(16, ServoOut::PulseUs(1500.))]).unwrap();
+        let seen = SimWorld::read_board_file(&path).unwrap();
+        assert!((seen.pulse_us(16).unwrap() - 1500.).abs() < 8.);
+        // A second process (the guard) relaxes what the first left driven.
+        let (mut b, _) = mock_robot_with(SimWorld::on_board_file(&path).unwrap(), cfg);
+        b.relax_all().unwrap();
+        assert_eq!(SimWorld::read_board_file(&path).unwrap().pulse_us(16), None);
+        std::mem::forget(a); // no relax-on-drop: the first process "died"
+        std::fs::remove_file(&path).unwrap();
     }
 }
