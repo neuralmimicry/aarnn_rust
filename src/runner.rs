@@ -30018,8 +30018,9 @@ mod tests {
                 ..base
             },
             // With morphology every accumulation stage and the release
-            // decisions take the reference (the sparse device routes are not
-            // certified): the cases check the neuron steps and STP with
+            // decisions (once growth gives the network synapses) take the
+            // reference (the sparse device routes are not certified): the
+            // cases check the neuron steps and STP with
             // morphology and delays on. Explicit delayed synapses on every
             // route are replayed by
             // `aarnn_gpu_full_parity_replays_morphology_delays_and_growth`.
@@ -30029,7 +30030,7 @@ mod tests {
                 plasticity: false,
                 drives: true,
                 moving_ach: true,
-                fallbacks: all(&[&DENSE_STAGES, &["release_decisions"]]),
+                fallbacks: &DENSE_STAGES,
                 on_device: all(&[&NEURON_STAGES, &["short_term_plasticity"]]),
                 ..base
             },
