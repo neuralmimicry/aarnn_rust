@@ -40,6 +40,7 @@ use super::morph::{
     infer,
 };
 use super::network::{NodeTable, Population};
+use super::synaptome::{PlacementReport, SynDrive, SynaptomeSpec, place};
 use crate::config::{AarnnBioParams, IzhikevichParams, LIFParams};
 use crate::neuron_kernels::{
     GradedParams, graded_release, graded_transition, izh_resting_state, izh_transition,
@@ -522,6 +523,9 @@ pub struct SimRequest {
     /// (rheobase, estimated) instead of nA.
     #[serde(default)]
     pub relative_to_threshold: bool,
+    /// Synapse inputs placed on the morphology (synaptome).
+    #[serde(default)]
+    pub synapses: Option<SynaptomeSpec>,
 }
 
 impl Default for SimRequest {
@@ -534,6 +538,7 @@ impl Default for SimRequest {
             budget: None,
             holding_na: 0.0,
             relative_to_threshold: false,
+            synapses: None,
         }
     }
 }
@@ -616,6 +621,9 @@ pub struct SimResult {
     pub wall_ms: f64,
     pub compartment_steps: f64,
     pub notes: Vec<String>,
+    /// Where the synapse inputs sit (synaptome runs).
+    #[serde(default)]
+    pub synapses: Option<PlacementReport>,
 }
 
 /// A compartment.
@@ -997,6 +1005,7 @@ fn run_sweep(
     inject: usize,
     record: &[usize],
     total_ms: f64,
+    syn: Option<&SynDrive>,
     cancel: &AtomicBool,
 ) -> Option<Run> {
     let dt = plan.dt;
@@ -1033,12 +1042,21 @@ fn run_sweep(
         let c_total: f64 = cable.comps.iter().map(|c| c.c_nf).sum::<f64>().max(1e-6);
         let mut v = rest;
         let mut v_lif = 0.0;
+        let mut syn_state = syn.map(|s| s.state(dt));
+        let (mut g_syn, mut ge_syn) = ([0.0f64], [0.0f64]);
         for k in 0..steps {
             if k % 1000 == 0 && cancel.load(Ordering::Relaxed) {
                 return None;
             }
             let t = k as f64 * dt;
-            let i_na = stim.at(t, dt);
+            let mut i_na = stim.at(t, dt);
+            if let (Some(s), Some(st)) = (syn, syn_state.as_mut()) {
+                g_syn[0] = 0.0;
+                ge_syn[0] = 0.0;
+                s.step(st, t, &[v], &mut g_syn, &mut ge_syn);
+                // Synaptic current g (E - v), nA.
+                i_na += ge_syn[0] - g_syn[0] * v;
+            }
             let i_units = i_na / c_total;
             match &cell.kernel {
                 Kernel::Izhikevich { .. } => {
@@ -1152,12 +1170,20 @@ fn run_sweep(
         // Graded membrane time constant at the SIZ: leak = C / tau.
         c_siz / g.tau_ms.max(0.1)
     });
+    let mut syn_state = syn.map(|s| s.state(dt));
+    let mut g_syn = vec![0.0; if syn.is_some() { n } else { 0 }];
+    let mut ge_syn = g_syn.clone();
     for k in 0..steps {
         if k % 1000 == 0 && cancel.load(Ordering::Relaxed) {
             return None;
         }
         let t = k as f64 * dt;
         let i_na = stim.at(t, dt);
+        if let (Some(s), Some(st)) = (syn, syn_state.as_mut()) {
+            g_syn.iter_mut().for_each(|x| *x = 0.0);
+            ge_syn.iter_mut().for_each(|x| *x = 0.0);
+            s.step(st, t, &v, &mut g_syn, &mut ge_syn);
+        }
         for i in 0..n {
             let c = &cable.comps[i];
             let mut g_l = c.g_l_us;
@@ -1210,6 +1236,11 @@ fn run_sweep(
             }
             d[i] = c.c_nf / dt + g_l;
             b[i] = c.c_nf / dt * v[i] + g_l * e_l + i_ext;
+            if let (Some(gs), Some(gse)) = (g_syn.get(i), ge_syn.get(i)) {
+                // Synaptic conductance, implicit: g (E - v_new).
+                d[i] += gs;
+                b[i] += gse;
+            }
         }
         for i in 1..n {
             let ga = cable.comps[i].g_a_us;
@@ -1893,7 +1924,7 @@ fn rheobase(
     }
     let fires = |amp: f64| -> Option<bool> {
         let stim = Stim::new(20.0, 300.0, StimKind::Step(amp), hold);
-        let r = run_sweep(cell, cable, plan, stim, inject, &[], 340.0, cancel)?;
+        let r = run_sweep(cell, cable, plan, stim, inject, &[], 340.0, None, cancel)?;
         Some(r.spikes.iter().any(|t| *t >= 20.0))
     };
     let mut hi = 0.05;
@@ -2009,9 +2040,47 @@ pub fn simulate(cell: &CellSpec, req: &SimRequest, cancel: &AtomicBool) -> Optio
         }
         p => stim_for(p, hold),
     };
+    // Synapse inputs: placed once on the morphology, mapped to this
+    // tier's compartments; every sweep sees the same presynaptic trains.
+    let placed = req.synapses.as_ref().map(|spec| {
+        let placed = place(&cell.morphology, spec);
+        let comps: Vec<usize> = placed
+            .synapses
+            .iter()
+            .map(|p| match (plan.tier, p.section) {
+                (0, _) => 0,
+                (_, None) => cable.soma,
+                (_, Some(section)) => site_comp(
+                    &cable,
+                    &Site::Section {
+                        section,
+                        position: p.position,
+                    },
+                ),
+            })
+            .collect();
+        notes.extend(placed.notes.iter().cloned());
+        (placed, comps)
+    });
     let run_one = |job: Job| -> Option<(Sweep, f64)> {
         let (label, amp, stim, delay, dur, total) = job;
-        let run = run_sweep(cell, &cable, &plan, stim, inject, &rec_idx, total, cancel)?;
+        let drive = match (req.synapses.as_ref(), placed.as_ref()) {
+            (Some(spec), Some((p, comps))) => {
+                Some(SynDrive::build(spec, p, &cell.bio, total, comps))
+            }
+            _ => None,
+        };
+        let run = run_sweep(
+            cell,
+            &cable,
+            &plan,
+            stim,
+            inject,
+            &rec_idx,
+            total,
+            drive.as_ref(),
+            cancel,
+        )?;
         let mut traces: Vec<Trace> = record
             .iter()
             .zip(run.traces.iter())
@@ -2095,6 +2164,7 @@ pub fn simulate(cell: &CellSpec, req: &SimRequest, cancel: &AtomicBool) -> Optio
         wall_ms: started.elapsed().as_secs_f64() * 1e3,
         compartment_steps: steps,
         notes,
+        synapses: placed.map(|(p, _)| p),
     })
 }
 

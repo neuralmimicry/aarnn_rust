@@ -238,6 +238,16 @@ body::before,
 .ne-field { display: grid; grid-template-columns: 220px 1fr; align-items: center; gap: 8px; margin: 3px 0; font-size: 0.85rem; }
 .ne-field.proposed label { color: #fbb315; }
 .ne-proposal { border: 1.5px solid #fbb315; border-radius: 12px; padding: 8px 12px; margin: 8px 0; background: rgba(251, 179, 21, 0.06); }
+.ne-levels { display: flex; flex-direction: column; gap: 2px; font-size: 0.82rem; }
+.ne-level { display: flex; align-items: center; gap: 4px; }
+.ne-badge { font-size: 0.75rem; }
+.ne-job progress { width: 220px; }
+.ne-atlas { margin-bottom: 6px; }
+.ne-atlas-tree { max-height: 240px; overflow: auto; font-size: 0.8rem; }
+.ne-atlas-tree details { margin-left: 10px; }
+.ne-launch { border-top: 1px solid var(--nm-border); margin-top: 8px; padding-top: 6px; }
+.ne-coview-box .ne-canvas { margin-bottom: 6px; }
+.ne-range { width: 260px; }
 .ne-tooltip {
   position: fixed;
   z-index: 50;
@@ -2011,3 +2021,7 @@ pre {
     font-size: 10px;
   }
 }
+
+.ne-cost { font-size: 0.85em; margin-left: 0.4em; }
+.ne-cost.fits { color: #5aaa5a; }
+.ne-cost.over { color: #d28c3c; }

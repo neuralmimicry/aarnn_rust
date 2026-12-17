@@ -601,6 +601,7 @@ pub fn scan_dir(root: &Path, opts: &ScanOptions) -> Vec<LibraryEntry> {
                 .map(|n| n.to_string_lossy().to_ascii_lowercase())
                 .unwrap_or_default();
             if name.ends_with(".provenance.json")
+                || name.ends_with(super::sonata_ops::REPORT_SUFFIX)
                 || name == "provenance.json"
                 || name == "obi_provenance.json"
                 || name.ends_with(".part")

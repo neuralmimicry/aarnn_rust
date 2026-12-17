@@ -348,7 +348,8 @@ pub struct MorphRender {
     pub decimated: bool,
 }
 
-fn point_at(m: &Morphology, section: usize, pos: f64) -> Option<[f64; 3]> {
+/// The 3D point at `pos` (0-1) along section `section`.
+pub fn point_at(m: &Morphology, section: usize, pos: f64) -> Option<[f64; 3]> {
     let s = m.sections.get(section)?;
     let total = s.length();
     if s.points.is_empty() {

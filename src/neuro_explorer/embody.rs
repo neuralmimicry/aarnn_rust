@@ -239,6 +239,93 @@ pub struct BindingCheck {
     /// transfer not blocked. Not a claim that the network will work.
     pub bindable: bool,
     pub problems: Vec<String>,
+    /// For a converted SONATA circuit: which of the body's channels the
+    /// conversion bound to cells (by annotation). The network's layers
+    /// carry the body's channel names whatever the cells, so a channel can
+    /// be label-matched here and still have no cell behind it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cell_binding: Option<CellBinding>,
+}
+
+/// The body binding a SONATA conversion made: body channels with cells
+/// behind them.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct CellBinding {
+    /// Embodiment profile the conversion bound.
+    pub profile: String,
+    pub inputs_matched: u64,
+    pub inputs: u64,
+    pub outputs_matched: u64,
+    pub outputs: u64,
+    /// Body channels no cell was bound to (silent inputs, undriven motors).
+    pub unmatched_inputs: Vec<String>,
+    pub unmatched_outputs: Vec<String>,
+    /// Virtual (input) cells bound to no channel; they leave the network.
+    pub virtual_cells_unbound: u64,
+    pub summary: String,
+}
+
+impl CellBinding {
+    /// From a conversion report's `body_binding` (none without one).
+    pub fn from_report(body_binding: &Value) -> Option<Self> {
+        if !body_binding.is_object() {
+            return None;
+        }
+        let names = |v: &Value| -> Vec<String> {
+            v.as_array()
+                .map(|a| {
+                    a.iter()
+                        .map(|x| match x {
+                            Value::String(s) => s.clone(),
+                            other => other
+                                .get("label")
+                                .and_then(Value::as_str)
+                                .map(str::to_string)
+                                .unwrap_or_else(|| other.to_string()),
+                        })
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        let n = |v: &Value| v.as_u64().unwrap_or(0);
+        let i = &body_binding["inputs"];
+        let o = &body_binding["outputs"];
+        let mut c = CellBinding {
+            profile: body_binding["profile"].as_str().unwrap_or("").to_string(),
+            inputs_matched: n(&i["matched"]),
+            inputs: n(&i["channels"]),
+            outputs_matched: n(&o["matched"]),
+            outputs: n(&o["channels"]),
+            unmatched_inputs: names(&i["unmatched"]),
+            unmatched_outputs: names(&o["unmatched"]),
+            virtual_cells_unbound: n(&body_binding["virtual_cells_unbound"]),
+            summary: String::new(),
+        };
+        c.summary = format!(
+            "cells bound to {} of {} sensor channels and {} of {} motor channels",
+            c.inputs_matched, c.inputs, c.outputs_matched, c.outputs
+        );
+        if c.outputs_matched == 0 && c.outputs > 0 {
+            c.summary
+                .push_str("; no motor channel has a cell behind it, so the body will not move");
+        }
+        Some(c)
+    }
+
+    /// Attach to a check of the same body; a conversion bound to another
+    /// body is reported as a problem instead.
+    pub fn attach(self, check: &mut BindingCheck) {
+        if !self.profile.is_empty() && self.profile != check.body {
+            check.problems.push(format!(
+                "this network was converted for the body {:?}, not {:?}: its layers follow that body's channels",
+                self.profile, check.body
+            ));
+            check.bindable = false;
+        } else {
+            check.summary = format!("{}; {}", check.summary, self.summary);
+        }
+        check.cell_binding = Some(self);
+    }
 }
 
 const LEGACY: [&str; 6] = [
@@ -395,10 +482,17 @@ pub fn embodiments(dir: &Path) -> Vec<Embodiment> {
                 option(Engine::Isaac, usd, "offline USD articulation; needs an Isaac runtime", None),
             ];
             if id == "hexapod" {
+                // Owner decision D9: the simulated twin takes the real
+                // kit's geometry, so simulator runs match the robot.
+                for e in engines.iter_mut() {
+                    e.note.push_str(
+                        "; the hexapod twin is moving to the Freenove FNK0052 geometry (D9)",
+                    );
+                }
                 let mut real = option(
                     Engine::FreenoveHexapod,
                     None,
-                    "real-robot bridge in progress; channel sources are provisional (owner decision D3)",
+                    "real-robot bridge in progress; joint angles are labelled efference-copy estimates and foot contacts are unavailable until foot switches are fitted (owner decision D3); arming happens only on the robot itself (D2)",
                     None,
                 );
                 // Listed for planning: the binding check works from the
@@ -486,8 +580,9 @@ pub fn network_io(name: &str, table: &NodeTable) -> NetworkIo {
 /// acceleration and rotation (MPU6050), camera (OV5647) and range
 /// (HC-SR04); joint angles can only be estimated from the commanded servo
 /// positions (efference copy: the MG996R has no position feedback), and
-/// it has no foot contact sensors. Provisional until the bridge publishes
-/// its channel map (owner decision D3).
+/// it has no foot contact sensors. Owner decision D3 (17 Dec, final):
+/// estimated channels are efference copies, labelled as such, and foot
+/// contacts stay unavailable until foot switches are added.
 fn sensor_source(engine: Engine, kind: &str) -> (ChannelSource, &'static str) {
     if engine != Engine::FreenoveHexapod {
         return (ChannelSource::Real, "measured by the engine");
@@ -496,12 +591,12 @@ fn sensor_source(engine: Engine, kind: &str) -> (ChannelSource, &'static str) {
     if k.contains("angle") || k.contains("angular") {
         (
             ChannelSource::Estimated,
-            "efference copy of the commanded servo position (no joint encoder)",
+            "estimated: efference copy of the commanded servo position (no joint encoder; D3)",
         )
     } else if k.contains("contact") || k.contains("foot") || k.contains("touch") {
         (
             ChannelSource::Unavailable,
-            "no foot contact sensor on the stock kit",
+            "unavailable until foot switches are added (D3)",
         )
     } else if k.contains("accel") || k.contains("gyro") {
         (ChannelSource::Real, "MPU6050")
@@ -635,12 +730,34 @@ pub fn binding_check(
         .get("io")
         .ok_or_else(|| format!("{rel}: no io section"))?;
     let str_of = |v: &Value, k: &str| v.get(k).and_then(Value::as_str).unwrap_or("").to_string();
+    // Networks bind by the body's neural names (what the bridges and the
+    // SONATA body binding write); the sensor and output names otherwise.
+    let neural = |k: &str| -> Vec<String> {
+        io.get(k)
+            .and_then(Value::as_array)
+            .map(|a| {
+                a.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let neural_sensory = neural("neural_sensory_names");
+    let neural_output = neural("neural_output_names");
     let sensors: Vec<(String, String)> = io
         .get("sensors")
         .and_then(Value::as_array)
         .map(|a| {
             a.iter()
-                .map(|s| (str_of(s, "name"), str_of(s, "kind")))
+                .enumerate()
+                .map(|(i, s)| {
+                    let name = neural_sensory
+                        .get(i)
+                        .cloned()
+                        .unwrap_or_else(|| str_of(s, "name"));
+                    (name, str_of(s, "kind"))
+                })
                 .collect()
         })
         .unwrap_or_default();
@@ -650,7 +767,14 @@ pub fn binding_check(
         .map(|a| {
             a.iter()
                 .filter_map(Value::as_str)
-                .map(|n| (n.to_string(), "motor".to_string()))
+                .enumerate()
+                .map(|(i, n)| {
+                    let name = neural_output
+                        .get(i)
+                        .cloned()
+                        .unwrap_or_else(|| n.to_string());
+                    (name, "motor".to_string())
+                })
                 .collect()
         })
         .unwrap_or_default();
@@ -778,5 +902,6 @@ pub fn binding_check(
         summary,
         bindable,
         problems,
+        cell_binding: None,
     })
 }

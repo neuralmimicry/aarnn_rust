@@ -15,6 +15,8 @@ mod single_flight;
 use single_flight::SingleFlightCache;
 #[path = "web_ui/neuro_explorer.rs"]
 mod neuro_explorer;
+#[path = "web_ui/neuro_explorer_phase2.rs"]
+mod neuro_explorer_phase2;
 
 use aarnn_rust::auth_store::{
     FileOidcPendingStore, FileSessionStore, OidcPendingRecord, SessionIdentityRecord, SessionRecord,
@@ -917,19 +919,45 @@ fn api_access_requirement(method: &Method, path: &str) -> Option<AccessRequireme
         | ("POST", ["api", "fpv", "jobs", _, "cancel"])
         | ("POST", ["api", "fpv", "jobs", _, "retry"]) => Some(AccessRequirement::aarnn_use()),
         // Neuro Explorer: reading is observe, analysing and simulating are
-        // use, adding files to the shared model library is control.
+        // use; adding files to the shared model library (uploads, converted
+        // circuits) and starting or stopping simulated bodies are control.
         ("GET", ["api", "neuro", "library"])
         | ("GET", ["api", "neuro", "forms", "single-neuron"])
-        | ("GET", ["api", "neuro", "embodiments"]) => Some(AccessRequirement::aarnn_observe()),
+        | ("GET", ["api", "neuro", "forms", "campaign"])
+        | ("GET", ["api", "neuro", "forms", "embody"])
+        | ("GET", ["api", "neuro", "embodiments"])
+        | ("GET", ["api", "neuro", "jobs"])
+        | ("GET", ["api", "neuro", "jobs", _])
+        | ("GET", ["api", "neuro", "sonata", "fidelity"])
+        | ("GET", ["api", "neuro", "atlas"])
+        | ("GET", ["api", "neuro", "embody", "sessions"])
+        | ("GET", ["api", "neuro", "embody", "sessions", _]) => {
+            Some(AccessRequirement::aarnn_observe())
+        }
         ("POST", ["api", "neuro", "library", "scan"])
         | ("POST", ["api", "neuro", "forms", "single-neuron", "diff"])
+        | ("POST", ["api", "neuro", "forms", "campaign", "diff"])
+        | ("POST", ["api", "neuro", "forms", "embody", "diff"])
         | ("POST", ["api", "neuro", "analytics"])
         | ("POST", ["api", "neuro", "analytics", "drill"])
         | ("POST", ["api", "neuro", "morphology"])
         | ("POST", ["api", "neuro", "morphology", "compare"])
         | ("POST", ["api", "neuro", "simulate"])
-        | ("POST", ["api", "neuro", "embody", "check"]) => Some(AccessRequirement::aarnn_use()),
-        ("POST", ["api", "neuro", "library", "upload"]) => Some(AccessRequirement::aarnn_control()),
+        | ("POST", ["api", "neuro", "embody", "check"])
+        | ("POST", ["api", "neuro", "jobs", _, "cancel"])
+        | ("POST", ["api", "neuro", "sonata", "edges"])
+        | ("POST", ["api", "neuro", "sonata", "edge-stats"])
+        | ("POST", ["api", "neuro", "sonata", "cells"])
+        | ("POST", ["api", "neuro", "sonata", "morphology"])
+        | ("POST", ["api", "neuro", "channels"])
+        | ("POST", ["api", "neuro", "synapses", "place"])
+        | ("POST", ["api", "neuro", "campaigns"]) => Some(AccessRequirement::aarnn_use()),
+        ("POST", ["api", "neuro", "library", "upload"])
+        | ("POST", ["api", "neuro", "sonata", "convert"])
+        | ("POST", ["api", "neuro", "embody", "launch"])
+        | ("POST", ["api", "neuro", "embody", "sessions", _, "stop"]) => {
+            Some(AccessRequirement::aarnn_control())
+        }
         ("POST", ["api", "aer", "inject"]) => Some(AccessRequirement::aarnn_use()),
         ("POST", ["api", "simulation", "aer", "inject"]) => Some(AccessRequirement::aarnn_use()),
         ("POST", ["api", "aer", "infer"]) => Some(AccessRequirement::aarnn_use()),
@@ -2852,6 +2880,7 @@ fn build_app(state: Arc<AppState>) -> Router {
         .route("/update_network", post(update_network))
         .route("/control_network", post(control_network))
         .merge(neuro_explorer::routes())
+        .merge(neuro_explorer_phase2::routes())
         .layer(DefaultBodyLimit::max(grpc_max_message_bytes()))
         .layer(middleware::from_fn_with_state(
             state.clone(),

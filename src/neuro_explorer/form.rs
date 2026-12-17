@@ -20,6 +20,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
 use super::single_neuron::{Family, Protocol, SimRequest, Site, TierRequest};
+use super::synaptome::{Drive, Region, SynKind, SynapseGroup, SynaptomeSpec};
 
 /// Largest number of scan coordinates one form may expand to.
 pub const MAX_COORDINATES: usize = 256;
@@ -154,6 +155,231 @@ fn variant(
         description: description.into(),
         fields,
     }
+}
+
+/// An integer field.
+fn int(key: &str, title: &str, default: f64, min: f64, max: f64) -> FormField {
+    let mut f = num(key, title, "", default, Some(min), Some(max));
+    f.kind = FieldKind::Integer;
+    f
+}
+
+/// An enum field (not scannable).
+pub(crate) fn choice(key: &str, title: &str, default: &str, options: &[(&str, &str)]) -> FormField {
+    FormField {
+        key: key.into(),
+        title: title.into(),
+        kind: FieldKind::Enum,
+        unit: None,
+        default: json!(default),
+        min: None,
+        max: None,
+        options: options
+            .iter()
+            .map(|(k, l)| (k.to_string(), l.to_string()))
+            .collect(),
+        scannable: false,
+        description: String::new(),
+    }
+}
+
+/// A boolean field.
+pub(crate) fn flag(key: &str, title: &str, default: bool) -> FormField {
+    FormField {
+        key: key.into(),
+        title: title.into(),
+        kind: FieldKind::Bool,
+        unit: None,
+        default: json!(default),
+        min: None,
+        max: None,
+        options: Vec::new(),
+        scannable: false,
+        description: String::new(),
+    }
+}
+
+const REGIONS: [(&str, &str); 6] = [
+    ("dendrites", "Dendrites (basal + apical)"),
+    ("basal", "Basal dendrites"),
+    ("apical", "Apical dendrite"),
+    ("soma", "Soma"),
+    ("axon", "Axon"),
+    ("all", "Whole cell"),
+];
+const EXCITATORY: [(&str, &str); 3] = [
+    ("ampa_nmda", "AMPA + NMDA"),
+    ("ampa", "AMPA"),
+    ("nmda", "NMDA"),
+];
+const INHIBITORY: [(&str, &str); 2] = [("gaba_a", "GABA-A"), ("gaba_b", "GABA-B")];
+
+/// The synapse-input block (synaptome) of the single-neuron form.
+fn synapse_block() -> FormBlock {
+    let window = |prefix: &str| {
+        [
+            num(
+                &format!("{prefix}_min_um"),
+                "From (path distance)",
+                "µm",
+                0.0,
+                Some(0.0),
+                Some(100_000.0),
+            ),
+            num(
+                &format!("{prefix}_max_um"),
+                "To (path distance)",
+                "µm",
+                10_000.0,
+                Some(0.0),
+                Some(100_000.0),
+            ),
+        ]
+    };
+    let seed = int("syn_seed", "Placement and train seed", 1.0, 0.0, 1e12);
+    let [emin, emax] = window("exc");
+    let [imin, imax] = window("inh");
+    let [vmin, vmax] = window("volley");
+    let mut kinds: Vec<(&str, &str)> = EXCITATORY.to_vec();
+    kinds.extend(INHIBITORY);
+    FormBlock {
+        key: "synapses".into(),
+        title: "Synaptic inputs".into(),
+        group: "Stimuli & recordings".into(),
+        group_order: 3,
+        ui_element: "block_union".into(),
+        description: "Synapses placed on the morphology by region and path distance (uniform density per µm, seeded) and driven by presynaptic trains; receptor decay times are the cell's own, NMDA has the Mg2+ block".into(),
+        fields: Vec::new(),
+        variants: vec![
+            FormVariant {
+                key: "none".into(),
+                title: "None".into(),
+                description: String::new(),
+                fields: Vec::new(),
+            },
+            FormVariant {
+                key: "poisson".into(),
+                title: "Poisson background".into(),
+                description: "Independent excitatory and inhibitory Poisson inputs".into(),
+                fields: vec![
+                    int("exc_count", "Excitatory synapses", 200.0, 0.0, 20_000.0),
+                    choice("exc_kind", "Excitatory receptor", "ampa_nmda", &EXCITATORY),
+                    choice("exc_region", "Excitatory region", "dendrites", &REGIONS),
+                    emin,
+                    emax,
+                    num("exc_weight_ns", "Excitatory peak conductance", "nS", 0.5, Some(0.0), Some(100.0)),
+                    num("nmda_ratio", "NMDA/AMPA ratio", "", 0.5, Some(0.0), Some(10.0)),
+                    num("exc_rate_hz", "Excitatory rate", "Hz", 5.0, Some(0.0), Some(500.0)),
+                    int("inh_count", "Inhibitory synapses", 50.0, 0.0, 20_000.0),
+                    choice("inh_kind", "Inhibitory receptor", "gaba_a", &INHIBITORY),
+                    choice("inh_region", "Inhibitory region", "all", &REGIONS),
+                    imin,
+                    imax,
+                    num("inh_weight_ns", "Inhibitory peak conductance", "nS", 1.0, Some(0.0), Some(100.0)),
+                    num("inh_rate_hz", "Inhibitory rate", "Hz", 10.0, Some(0.0), Some(500.0)),
+                    num("syn_start_ms", "Inputs from", "ms", 0.0, Some(0.0), Some(60_000.0)),
+                    num("syn_stop_ms", "Inputs until", "ms", 60_000.0, Some(0.0), Some(60_000.0)),
+                    flag("stp", "Short-term plasticity (the cell's U, τrec, τfacil)", true),
+                    seed.clone(),
+                ],
+            },
+            FormVariant {
+                key: "volley".into(),
+                title: "Synchronous volley".into(),
+                description: "One spike per synapse at a time, with jitter".into(),
+                fields: vec![
+                    int("volley_count", "Synapses", 50.0, 0.0, 20_000.0),
+                    choice("volley_kind", "Receptor", "ampa_nmda", &kinds),
+                    choice("volley_region", "Region", "dendrites", &REGIONS),
+                    vmin,
+                    vmax,
+                    num("volley_weight_ns", "Peak conductance", "nS", 0.5, Some(0.0), Some(100.0)),
+                    num("nmda_ratio", "NMDA/AMPA ratio", "", 0.5, Some(0.0), Some(10.0)),
+                    num("volley_time_ms", "Volley time", "ms", 500.0, Some(0.0), Some(60_000.0)),
+                    num("volley_jitter_ms", "Jitter (SD)", "ms", 1.0, Some(0.0), Some(1000.0)),
+                    seed,
+                ],
+            },
+        ],
+    }
+}
+
+/// Synapse inputs from one coordinate's values (`None` for no inputs).
+pub fn synapse_spec(values: &Value) -> Result<Option<SynaptomeSpec>, String> {
+    let s = "synapses";
+    let text = |k: &str, d: &str| values[s][k].as_str().unwrap_or(d).to_string();
+    let region = |k: &str| -> Result<Region, String> {
+        let r = text(k, "dendrites");
+        Region::from_name(&r).ok_or(format!("unknown region {r}"))
+    };
+    let kind = |k: &str, d: &str| -> Result<SynKind, String> {
+        let r = text(k, d);
+        SynKind::from_name(&r).ok_or(format!("unknown receptor {r}"))
+    };
+    let count = |k: &str, d: f64| f(values, s, k, d).max(0.0).round() as usize;
+    let seed = f(values, s, "syn_seed", 1.0).max(0.0) as u64;
+    let nmda = f(values, s, "nmda_ratio", 0.5);
+    let groups = match values[s]["variant"].as_str().unwrap_or("none") {
+        "none" => return Ok(None),
+        "poisson" => {
+            let (start_ms, stop_ms) = (
+                f(values, s, "syn_start_ms", 0.0),
+                f(values, s, "syn_stop_ms", 60_000.0),
+            );
+            vec![
+                SynapseGroup {
+                    name: "excitatory".into(),
+                    kind: kind("exc_kind", "ampa_nmda")?,
+                    count: count("exc_count", 200.0),
+                    region: region("exc_region")?,
+                    min_um: f(values, s, "exc_min_um", 0.0),
+                    max_um: f(values, s, "exc_max_um", 10_000.0),
+                    weight_ns: f(values, s, "exc_weight_ns", 0.5),
+                    nmda_ratio: nmda,
+                    drive: Drive::Poisson {
+                        rate_hz: f(values, s, "exc_rate_hz", 5.0),
+                        start_ms,
+                        stop_ms,
+                    },
+                },
+                SynapseGroup {
+                    name: "inhibitory".into(),
+                    kind: kind("inh_kind", "gaba_a")?,
+                    count: count("inh_count", 50.0),
+                    region: region("inh_region")?,
+                    min_um: f(values, s, "inh_min_um", 0.0),
+                    max_um: f(values, s, "inh_max_um", 10_000.0),
+                    weight_ns: f(values, s, "inh_weight_ns", 1.0),
+                    nmda_ratio: 0.0,
+                    drive: Drive::Poisson {
+                        rate_hz: f(values, s, "inh_rate_hz", 10.0),
+                        start_ms,
+                        stop_ms,
+                    },
+                },
+            ]
+        }
+        "volley" => vec![SynapseGroup {
+            name: "volley".into(),
+            kind: kind("volley_kind", "ampa_nmda")?,
+            count: count("volley_count", 50.0),
+            region: region("volley_region")?,
+            min_um: f(values, s, "volley_min_um", 0.0),
+            max_um: f(values, s, "volley_max_um", 10_000.0),
+            weight_ns: f(values, s, "volley_weight_ns", 0.5),
+            nmda_ratio: nmda,
+            drive: Drive::Volley {
+                time_ms: f(values, s, "volley_time_ms", 500.0),
+                jitter_ms: f(values, s, "volley_jitter_ms", 1.0),
+            },
+        }],
+        other => return Err(format!("unknown synaptic input {other}")),
+    };
+    Ok(Some(SynaptomeSpec {
+        groups,
+        seed,
+        stp: values[s]["stp"].as_bool().unwrap_or(false),
+    }))
 }
 
 /// The single-neuron simulation form.
@@ -422,6 +648,7 @@ pub fn single_neuron_form() -> FormSchema {
                 fields: vec![site("inject_at", "Inject at", "soma"), sec, pos, record],
                 variants: Vec::new(),
             },
+            synapse_block(),
         ],
     }
 }
@@ -734,6 +961,7 @@ pub fn sim_request(values: &Value) -> Result<SimRequest, String> {
         relative_to_threshold: values["initialize"]["relative_to_threshold"]
             .as_bool()
             .unwrap_or(false),
+        synapses: synapse_spec(values)?,
     })
 }
 

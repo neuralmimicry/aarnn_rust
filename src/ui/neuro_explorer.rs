@@ -10,6 +10,10 @@
 //! load and simulation is a background job (its own thread, Rayon work on
 //! the explorer's own pool). A live network is read through short read
 //! locks, one weight chunk at a time, so it keeps stepping meanwhile.
+//! Phase 2 (SONATA conversion, ion channels, synapses, campaigns, atlas,
+//! Embody launch and co-view) is in `phase2`.
+
+mod phase2;
 
 use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
@@ -32,8 +36,8 @@ use crate::neuro_explorer::morph::{
     TopologyHints,
 };
 use crate::neuro_explorer::network::{self, MatrixKind, NodeTable};
-use crate::neuro_explorer::run_isolated;
 use crate::neuro_explorer::single_neuron::{self as sn, CellSpec, SimResult};
+use crate::neuro_explorer::{Task, run_isolated};
 use crate::runner::{Runner, Snapshot};
 
 // Palette (dark surface): categorical slots in fixed order, a one-hue
@@ -121,6 +125,8 @@ struct Job<T> {
     rx: mpsc::Receiver<Result<T, String>>,
     cancel: Arc<AtomicBool>,
     started: Instant,
+    /// Progress reported by the worker (jobs started with `spawn_task`).
+    progress: Option<Task>,
 }
 
 impl<T: Send + 'static> Job<T> {
@@ -144,7 +150,22 @@ impl<T: Send + 'static> Job<T> {
             rx,
             cancel,
             started: Instant::now(),
+            progress: None,
         }
+    }
+
+    /// A job that reports progress (shown as a bar) and shares its cancel
+    /// flag with the worker's [`Task`].
+    fn spawn_task<F>(label: impl Into<String>, f: F) -> Self
+    where
+        F: FnOnce(&Task) -> Result<T, String> + Send + 'static,
+    {
+        let task = Task::new();
+        let t = task.clone();
+        let mut j = Job::spawn(label, move |_| f(&t));
+        j.cancel = task.cancel.clone();
+        j.progress = Some(task);
+        j
     }
 
     fn poll(&self) -> Option<Result<T, String>> {
@@ -171,14 +192,34 @@ fn finish<T: Send + 'static>(job: &mut Option<Job<T>>) -> Option<Result<T, Strin
 
 fn job_row<T: Send + 'static>(ui: &mut egui::Ui, job: &mut Option<Job<T>>) {
     if let Some(j) = job.as_ref() {
+        let p = j.progress.as_ref().map(Task::snapshot);
         ui.horizontal(|ui| {
-            ui.spinner();
-            ui.label(format!(
-                "{} · {:.1} s",
-                j.label,
-                j.started.elapsed().as_secs_f32()
-            ));
-            if ui.small_button("Cancel").clicked() {
+            let secs = j.started.elapsed().as_secs_f32();
+            match p.as_ref().and_then(|p| p.fraction().map(|f| (p, f))) {
+                Some((p, f)) => {
+                    let text = format!(
+                        "{} · {} {}/{} {} · {secs:.1} s",
+                        j.label,
+                        p.stage,
+                        p.done,
+                        p.total,
+                        short(&p.message, 40)
+                    );
+                    ui.add(egui::ProgressBar::new(f).desired_width(320.0).text(text));
+                }
+                None => {
+                    ui.spinner();
+                    let stage = p
+                        .as_ref()
+                        .filter(|p| !p.stage.is_empty())
+                        .map(|p| format!(" · {} {}", p.stage, short(&p.message, 40)))
+                        .unwrap_or_default();
+                    ui.label(format!("{}{stage} · {secs:.1} s", j.label));
+                }
+            }
+            if j.cancel.load(Ordering::Relaxed) {
+                ui.label(egui::RichText::new("cancelling…").weak());
+            } else if ui.small_button("Cancel").clicked() {
                 j.cancel.store(true, Ordering::Relaxed);
             }
         });
@@ -191,6 +232,8 @@ enum Tab {
     Analytics,
     Morphology,
     SingleNeuron,
+    Channels,
+    Campaigns,
 }
 
 /// Where the weights of an analysed circuit come from.
@@ -347,7 +390,12 @@ pub(super) struct NeuroExplorer {
     sim: Option<SimRun>,
     sim_coord: usize,
     sim_sweep: Option<usize>,
+    /// SONATA, ion channels, synapses, campaigns, atlas, launch.
+    p2: phase2::Phase2,
 }
+
+/// Builds the simulated cell on a worker (it may read the live network).
+type CellBuilder = Box<dyn FnOnce(&AtomicBool) -> Result<CellSpec, String> + Send>;
 
 impl NeuroExplorer {
     /// The proposed-change hook for assistants (chat, MCP, agents): whole
@@ -450,20 +498,35 @@ impl NeuroExplorer {
             && let Some(net) = &panel.net
         {
             let (body, net, engine) = (body.clone(), net.clone(), panel.engine);
+            // A converted SONATA circuit: which body channels have cells
+            // behind them, from the report saved beside the snapshot.
+            let converted = match &panel.source {
+                EmbodySource::File(p) => Some(p.clone()),
+                _ => None,
+            };
             panel.check_key = Some(key);
             panel.check_job = Some(Job::spawn("checking the binding", move |_| {
-                embody::binding_check(&embody::embodiments_dir(), &body, engine, &net)
+                let mut c = embody::binding_check(&embody::embodiments_dir(), &body, engine, &net)?;
+                if let Some(cb) = converted
+                    .as_deref()
+                    .and_then(crate::neuro_explorer::sonata_ops::cell_binding_of)
+                {
+                    cb.attach(&mut c);
+                }
+                Ok(c)
             }));
         }
     }
 
-    fn embody_window(&mut self, ctx: &egui::Context) {
+    fn embody_window(&mut self, ctx: &egui::Context, runner: &Arc<RwLock<Runner>>) {
         let Some(panel) = self.embody.as_mut() else {
             return;
         };
         let mut open = true;
         let bodies = self.embody_bodies.as_deref();
         let loading = self.embody_job.is_some();
+        let p2 = &mut self.p2;
+        let mut launch: Option<phase2::LaunchRequest> = None;
         egui::Window::new(format!("Embody: {}", short(&panel.network, 40)))
             .id(egui::Id::new("ne_embody"))
             .open(&mut open)
@@ -505,7 +568,11 @@ impl NeuroExplorer {
                                     b.id,
                                     b.sensory,
                                     b.output,
-                                    if b.legacy { "  ·  trained profile" } else { "" }
+                                    if b.legacy {
+                                        "  ·  trained profile"
+                                    } else {
+                                        ""
+                                    }
                                 );
                                 if ui.selectable_label(b.id == chosen, text).clicked() {
                                     panel.body = Some(b.id.clone());
@@ -529,7 +596,12 @@ impl NeuroExplorer {
                         );
                     }
                     (Some(n), _) => {
-                        let labelled = n.sensory.iter().chain(&n.outputs).filter(|l| l.is_some()).count();
+                        let labelled = n
+                            .sensory
+                            .iter()
+                            .chain(&n.outputs)
+                            .filter(|l| l.is_some())
+                            .count();
                         ui.label(format!(
                             "Network: {} sensory and {} output cells, {labelled} labelled",
                             n.sensory.len(),
@@ -563,118 +635,79 @@ impl NeuroExplorer {
                 egui::CollapsingHeader::new("Engines for this body")
                     .id_salt("ne_embody_engines_h")
                     .show(ui, |ui| {
-                        egui::Grid::new("ne_embody_engines").striped(true).num_columns(5).show(ui, |ui| {
-                            ui.strong("Engine");
-                            ui.strong("Asset");
-                            ui.strong("Acceptance");
-                            ui.strong("Notes");
-                            ui.strong("Today's launcher (body's own network)");
-                            ui.end_row();
-                            for e in &body.engines {
-                                let mark = if e.available { "●" } else { "○" };
-                                ui.label(format!("{mark} {}", e.title));
-                                ui.label(e.asset.as_deref().unwrap_or("–"));
-                                ui.label(format!(
-                                    "{}; portability {}",
-                                    e.acceptance.as_deref().unwrap_or("not in matrix"),
-                                    e.portability
-                                ));
-                                ui.label(&e.note);
-                                match &e.launcher {
-                                    Some(cmd) if e.available => {
-                                        if ui.small_button(short(cmd, 44)).on_hover_text("Copy the command").clicked() {
-                                            ui.ctx().copy_text(cmd.clone());
+                        egui::Grid::new("ne_embody_engines")
+                            .striped(true)
+                            .num_columns(5)
+                            .show(ui, |ui| {
+                                ui.strong("Engine");
+                                ui.strong("Asset");
+                                ui.strong("Acceptance");
+                                ui.strong("Notes");
+                                ui.strong("Today's launcher (body's own network)");
+                                ui.end_row();
+                                for e in &body.engines {
+                                    let mark = if e.available { "●" } else { "○" };
+                                    ui.label(format!("{mark} {}", e.title));
+                                    ui.label(e.asset.as_deref().unwrap_or("–"));
+                                    ui.label(format!(
+                                        "{}; portability {}",
+                                        e.acceptance.as_deref().unwrap_or("not in matrix"),
+                                        e.portability
+                                    ));
+                                    ui.label(&e.note);
+                                    match &e.launcher {
+                                        Some(cmd) if e.available => {
+                                            if ui
+                                                .small_button(short(cmd, 44))
+                                                .on_hover_text("Copy the command")
+                                                .clicked()
+                                            {
+                                                ui.ctx().copy_text(cmd.clone());
+                                            }
+                                        }
+                                        _ => {
+                                            ui.label("–");
                                         }
                                     }
-                                    _ => {
-                                        ui.label("–");
-                                    }
+                                    ui.end_row();
                                 }
-                                ui.end_row();
-                            }
-                        });
+                            });
                     });
-                ui.horizontal(|ui| {
-                    ui.add_enabled(false, egui::Button::new("Launch with this network")).on_disabled_hover_text(
-                        "Planned: launch this network into the body on the chosen engine, with the \
-                         network views and the robot view side by side in lock-step \
-                         (docs/execplans/neuro-explorer.md, Embody).",
-                    );
-                });
+                let check = panel
+                    .check
+                    .as_ref()
+                    .filter(|c| c.body == chosen && c.engine == panel.engine);
+                launch = NeuroExplorer::launch_controls(
+                    p2,
+                    ui,
+                    bodies,
+                    &panel.network,
+                    &panel.source,
+                    body,
+                    &mut panel.body,
+                    &mut panel.engine,
+                    check,
+                    panel.net.as_ref(),
+                );
             });
         if !open {
             self.embody = None;
         }
+        if let Some(req) = launch {
+            self.start_launch(req, runner);
+        }
     }
 
     fn proposal_ui(&mut self, ui: &mut egui::Ui) {
-        egui::CollapsingHeader::new("Proposal (paste form values from an assistant)")
-            .id_salt("ne_proposal_paste")
-            .show(ui, |ui| {
-                ui.add(
-                    egui::TextEdit::multiline(&mut self.proposal_text)
-                        .desired_rows(3)
-                        .desired_width(f32::INFINITY)
-                        .code_editor(),
-                );
-                if ui.small_button("Show as proposed changes").clicked() {
-                    match serde_json::from_str::<Value>(&self.proposal_text) {
-                        Ok(v) => {
-                            let v = v.get("form").cloned().unwrap_or(v);
-                            self.propose_single_neuron(&v);
-                            if self.proposal.is_none() {
-                                self.status = Some("the proposal changes nothing".into());
-                            }
-                        }
-                        Err(e) => self.status = Some(format!("not JSON: {e}")),
-                    }
-                }
-            });
-        let Some(changes) = self.proposal.as_mut() else {
-            return;
-        };
-        let mut done: Option<bool> = None;
-        egui::Frame::group(ui.style())
-            .stroke(egui::Stroke::new(1.5, SIZ_MARK))
-            .show(ui, |ui| {
-                ui.strong(format!("Proposed changes ({})", changes.len()));
-                egui::Grid::new("ne_proposal_grid")
-                    .striped(true)
-                    .show(ui, |ui| {
-                        ui.label("");
-                        ui.label("Field");
-                        ui.label("Now");
-                        ui.label("Proposed");
-                        ui.end_row();
-                        for (c, keep) in changes.iter_mut() {
-                            ui.checkbox(keep, "");
-                            ui.label(&c.title);
-                            ui.label(short(&c.from.to_string(), 28));
-                            ui.label(
-                                egui::RichText::new(short(&c.to.to_string(), 28)).color(SIZ_MARK),
-                            );
-                            ui.end_row();
-                        }
-                    });
-                ui.horizontal(|ui| {
-                    if ui.button("Accept selected").clicked() {
-                        done = Some(true);
-                    }
-                    if ui.button("Reject all").clicked() {
-                        done = Some(false);
-                    }
-                });
-            });
-        if let Some(accept) = done {
-            if accept {
-                let kept: Vec<form::FieldChange> = changes
-                    .iter()
-                    .filter(|(_, k)| *k)
-                    .map(|(c, _)| c.clone())
-                    .collect();
-                self.form_values = form::apply_changes(&self.form_values, &kept);
-            }
-            self.proposal = None;
+        if let Some(s) = phase2::proposal_overlay(
+            ui,
+            "ne_proposal",
+            &self.form,
+            &mut self.form_values,
+            &mut self.proposal,
+            &mut self.proposal_text,
+        ) {
+            self.status = Some(s);
         }
     }
 }
@@ -725,6 +758,7 @@ impl Default for NeuroExplorer {
             sim: None,
             sim_coord: 0,
             sim_sweep: None,
+            p2: phase2::Phase2::default(),
         }
     }
 }
@@ -733,6 +767,30 @@ impl super::App {
     /// Draw the Neuro Explorer tab into the central panel.
     pub(super) fn render_neuro_explorer(&mut self, ui: &mut egui::Ui) {
         let runner = self.runner.clone();
+        let p2 = &mut self.neuro_explorer.p2;
+        if p2.tool_tx.is_none() {
+            p2.tool_tx = Some(self.tool_task_tx.clone());
+        }
+        p2.import_standalone = matches!(self.view_source, super::ViewSource::Standalone);
+        p2.app_importing = self.pending_import.is_some();
+        // Embody "the open network itself": the body reaches the running
+        // network through the app's IPC socket, bound here on request.
+        #[cfg(all(feature = "robot_io", unix))]
+        {
+            p2.ipc_path = Some(self.ipc_sock_path.clone());
+            if std::mem::take(&mut p2.ipc_bind_request) && !self.ipc_connected {
+                let (s, o) = match self.runner.try_read() {
+                    Ok(r) => (r.net.num_sensory_neurons, r.net.num_output_neurons),
+                    Err(_) => (
+                        self.local_net.num_sensory_neurons,
+                        self.local_net.num_output_neurons,
+                    ),
+                };
+                let _ =
+                    self.sim_tx
+                        .send(super::SimControl::BindIpc(self.ipc_sock_path.clone(), s, o));
+            }
+        }
         self.neuro_explorer.ui(ui, &runner);
     }
 }
@@ -753,6 +811,8 @@ impl NeuroExplorer {
                 (Tab::Analytics, "Circuit analytics"),
                 (Tab::Morphology, "Morphology viewer"),
                 (Tab::SingleNeuron, "Single-neuron simulation"),
+                (Tab::Channels, "Ion channels"),
+                (Tab::Campaigns, "Campaigns"),
             ] {
                 if ui.selectable_label(self.tab == t, name).clicked() {
                     self.tab = t;
@@ -769,9 +829,12 @@ impl NeuroExplorer {
             Tab::Analytics => self.analytics_ui(ui, runner),
             Tab::Morphology => self.morphology_ui(ui),
             Tab::SingleNeuron => self.single_neuron_ui(ui, runner),
+            Tab::Channels => self.channels_ui(ui),
+            Tab::Campaigns => self.campaigns_ui(ui, runner),
         }
         self.embody_jobs(runner);
-        self.embody_window(ui.ctx());
+        self.embody_window(ui.ctx(), runner);
+        self.sessions_ui(ui.ctx());
         let busy = self.lib_job.is_some()
             || self.embody_job.is_some()
             || self
@@ -781,7 +844,8 @@ impl NeuroExplorer {
             || self.an_job.is_some()
             || self.drill_job.is_some()
             || self.morph_job.iter().any(Option::is_some)
-            || self.sim_job.is_some();
+            || self.sim_job.is_some()
+            || self.p2.busy();
         if busy {
             ui.ctx().request_repaint_after(Duration::from_millis(100));
         } else if self.an_auto && self.an_live {
@@ -790,6 +854,7 @@ impl NeuroExplorer {
     }
 
     fn poll_jobs(&mut self, runner: &Arc<RwLock<Runner>>) {
+        self.poll_phase2();
         if let Some(r) = finish(&mut self.lib_job) {
             match r {
                 Ok(e) => {
@@ -927,7 +992,7 @@ impl NeuroExplorer {
             );
         });
         ui.separator();
-        let shown: Vec<LibraryEntry> = library::filter(&self.lib_entries, &self.lib_filter)
+        let mut shown: Vec<LibraryEntry> = library::filter(&self.lib_entries, &self.lib_filter)
             .into_iter()
             .cloned()
             .collect();
@@ -935,6 +1000,9 @@ impl NeuroExplorer {
             .resizable(true)
             .default_size(420.0)
             .show_inside(ui, |ui| {
+                if let Some(keys) = self.atlas_ui(ui) {
+                    shown.retain(|e| crate::neuro_explorer::atlas::entry_in(e, &keys));
+                }
                 ui.label(format!(
                     "{} of {} entries",
                     shown.len(),
@@ -1068,13 +1136,14 @@ impl NeuroExplorer {
                 {
                     self.open_embody(e.name.clone(), EmbodySource::Unknown);
                 }
-                ui.label(
-                    "Import the circuit as an AARNN network (Import → SONATA), \
-                     then analyse the imported network.",
-                );
             }
             _ => {}
         });
+        if e.kind == Some(EntryKind::SonataCircuit)
+            && let Some(p) = &abs
+        {
+            self.sonata_panel(ui, e, p);
+        }
         let facet =
             |ui: &mut egui::Ui, title: &str, m: &std::collections::BTreeMap<String, u64>| {
                 if m.is_empty() {
@@ -1187,7 +1256,7 @@ impl NeuroExplorer {
             return;
         };
         let a = &view.analytics;
-        let mut embody_request: Option<(String, Arc<NodeTable>)> = None;
+        let mut embody_request: Option<(String, EmbodySource)> = None;
         ui.horizontal_wrapped(|ui| {
             ui.strong(&view.label);
             ui.label(format!(
@@ -1208,11 +1277,15 @@ impl NeuroExplorer {
                 .on_hover_text("Put this network in a body")
                 .clicked()
             {
-                embody_request = Some((view.label.clone(), view.table.clone()));
+                let source = match &view.data {
+                    CircuitData::Live(_) => EmbodySource::Live,
+                    CircuitData::Snapshot(_) => EmbodySource::File(PathBuf::from(&view.label)),
+                };
+                embody_request = Some((view.label.clone(), source));
             }
         });
-        if let Some((name, table)) = embody_request.take() {
-            self.open_embody(name, EmbodySource::Table(table));
+        if let Some((name, source)) = embody_request.take() {
+            self.open_embody(name, source);
         }
         let Some(view) = &self.an_view else {
             return;
@@ -1635,7 +1708,7 @@ impl NeuroExplorer {
                     let ui = &mut cols[c];
                     c += 1;
                     let (yaw, pitch, zoom) =
-                        morph_view(ui, &m.report, h, self.yaw, self.pitch, self.zoom, slot);
+                        morph_view(ui, &m.report, h, self.yaw, self.pitch, self.zoom, slot, &[]);
                     self.yaw = yaw;
                     self.pitch = pitch;
                     self.zoom = zoom;
@@ -1774,6 +1847,7 @@ impl NeuroExplorer {
                         ui.colored_label(SIZ_MARK, format!("{n} coordinates; at most {}", form::MAX_COORDINATES));
                     }
                     job_row(ui, &mut self.sim_job);
+                    self.synapse_preview_ui(ui);
                     if let Some(m) = self.selected_morphology()
                         && !m.sections.is_empty()
                     {
@@ -1796,14 +1870,9 @@ impl NeuroExplorer {
         }
     }
 
-    fn start_sim(&mut self, runner: &Arc<RwLock<Runner>>) {
-        let runs = match form::expand_single_neuron(&self.form_values) {
-            Ok(r) => r,
-            Err(e) => {
-                self.status = Some(format!("form: {e}"));
-                return;
-            }
-        };
+    /// The chosen cell as a builder run on a worker: reading a network
+    /// cell takes short read locks there, never on the UI thread.
+    fn cell_builder(&self, runner: &Arc<RwLock<Runner>>) -> Result<CellBuilder, String> {
         let species = self.morph_species.clone();
         let model = self.cell_model.clone();
         let preset = self.cell_preset.clone();
@@ -1819,10 +1888,7 @@ impl NeuroExplorer {
                 let k = usize::from(self.cell_source == CellSource::MorphB);
                 match &self.morph[k] {
                     Some(m) => Src::Morph(m.morphology.clone(), m.report.name.clone()),
-                    None => {
-                        self.status = Some("load morphology A/B first (Morphology viewer)".into());
-                        return;
-                    }
+                    None => return Err("load morphology A/B first (Morphology viewer)".into()),
                 }
             }
             CellSource::Canonical => Src::Canonical(self.morph_canonical),
@@ -1835,66 +1901,78 @@ impl NeuroExplorer {
                 _ => Src::Live(runner.clone(), self.cell_global),
             },
         };
+        Ok(Box::new(move |_cancel: &AtomicBool| {
+            Ok(match src {
+                Src::Morph(m, name) => CellSpec::from_morphology(
+                    &name,
+                    (*m).clone(),
+                    "file",
+                    &hints(&species),
+                    &model,
+                    &preset,
+                ),
+                Src::Canonical(class) => CellSpec::from_morphology(
+                    &format!("canonical {}", class.name()),
+                    morph::canonical(class),
+                    "canonical",
+                    &hints(&species),
+                    &model,
+                    &preset,
+                ),
+                Src::Live(runner, g) => {
+                    let (table, bio, model, dt, lif) = {
+                        let r = runner.blocking_read();
+                        let table = network::node_table_from_runner(&r, None);
+                        let (pop, i) = analytics::population_of(&table, g)
+                            .ok_or_else(|| format!("cell {g} is not in the open network"))?;
+                        let bio = sn::bio_for_runner_cell(&r, pop, i);
+                        (
+                            table,
+                            bio,
+                            sn::runner_model_name(&r),
+                            r.lif.dt,
+                            r.lif.clone(),
+                        )
+                    };
+                    let m = reconstruction(&lib_root, &table, g);
+                    CellSpec::from_network_cell(&table, g, bio, model, dt, lif, m)
+                }
+                Src::Snap(snap, table, g) => {
+                    if g >= table.len() {
+                        return Err(format!("cell {g} is not in the snapshot"));
+                    }
+                    let bio = sn::bio_for_node(&snap.net, &table, g);
+                    let dt = if table.meta.step > 0 {
+                        table.meta.t_ms / table.meta.step as f64
+                    } else {
+                        1.0
+                    };
+                    let m = reconstruction(&lib_root, &table, g);
+                    CellSpec::from_network_cell(&table, g, bio, "aarnn", dt, Default::default(), m)
+                }
+            })
+        }))
+    }
+
+    fn start_sim(&mut self, runner: &Arc<RwLock<Runner>>) {
+        let runs = match form::expand_single_neuron(&self.form_values) {
+            Ok(r) => r,
+            Err(e) => {
+                self.status = Some(format!("form: {e}"));
+                return;
+            }
+        };
+        let build = match self.cell_builder(runner) {
+            Ok(b) => b,
+            Err(e) => {
+                self.status = Some(e);
+                return;
+            }
+        };
         self.sim_job = Some(Job::spawn(
             format!("simulating {} run(s)", runs.len()),
             move |cancel| {
-                let cell: CellSpec = match src {
-                    Src::Morph(m, name) => CellSpec::from_morphology(
-                        &name,
-                        (*m).clone(),
-                        "file",
-                        &hints(&species),
-                        &model,
-                        &preset,
-                    ),
-                    Src::Canonical(class) => CellSpec::from_morphology(
-                        &format!("canonical {}", class.name()),
-                        morph::canonical(class),
-                        "canonical",
-                        &hints(&species),
-                        &model,
-                        &preset,
-                    ),
-                    Src::Live(runner, g) => {
-                        let (table, bio, model, dt, lif) = {
-                            let r = runner.blocking_read();
-                            let table = network::node_table_from_runner(&r, None);
-                            let (pop, i) = analytics::population_of(&table, g)
-                                .ok_or_else(|| format!("cell {g} is not in the open network"))?;
-                            let bio = sn::bio_for_runner_cell(&r, pop, i);
-                            (
-                                table,
-                                bio,
-                                sn::runner_model_name(&r),
-                                r.lif.dt,
-                                r.lif.clone(),
-                            )
-                        };
-                        let m = reconstruction(&lib_root, &table, g);
-                        CellSpec::from_network_cell(&table, g, bio, model, dt, lif, m)
-                    }
-                    Src::Snap(snap, table, g) => {
-                        if g >= table.len() {
-                            return Err(format!("cell {g} is not in the snapshot"));
-                        }
-                        let bio = sn::bio_for_node(&snap.net, &table, g);
-                        let dt = if table.meta.step > 0 {
-                            table.meta.t_ms / table.meta.step as f64
-                        } else {
-                            1.0
-                        };
-                        let m = reconstruction(&lib_root, &table, g);
-                        CellSpec::from_network_cell(
-                            &table,
-                            g,
-                            bio,
-                            "aarnn",
-                            dt,
-                            Default::default(),
-                            m,
-                        )
-                    }
-                };
+                let cell = build(cancel)?;
                 let mut out = Vec::new();
                 for (label, req) in runs {
                     if cancel.load(Ordering::Relaxed) {
@@ -1959,6 +2037,9 @@ impl NeuroExplorer {
         });
         for n in &r.notes {
             ui.label(egui::RichText::new(n).weak());
+        }
+        if let Some(p) = &r.synapses {
+            phase2::synapse_summary_ui(ui, p);
         }
         let sites: Vec<String> = r
             .sweeps
@@ -2509,6 +2590,7 @@ fn morph_view(
     pitch: f32,
     zoom: f32,
     slot: usize,
+    markers: &[([f32; 3], Color32)],
 ) -> (f32, f32, f32) {
     let inf = &r.inference;
     ui.label(format!(
@@ -2560,6 +2642,9 @@ fn morph_view(
             (rd.soma_radius * scale).max(3.0),
             Color32::from_gray(0xd0),
         );
+    }
+    for (p, c) in markers {
+        painter.circle_filled(proj(*p), 2.5, *c);
     }
     let font = egui::FontId::proportional(11.0);
     if let Some(j) = rd.junction {
@@ -2947,6 +3032,40 @@ fn binding_ui(ui: &mut egui::Ui, c: &embody::BindingCheck) {
             ui.label("Controller transfer");
             ui.label(c.controller_transfer.as_deref().unwrap_or("not recorded"));
             ui.end_row();
+            if let Some(cb) = &c.cell_binding {
+                ui.label("Cells behind channels");
+                ui.vertical(|ui| {
+                    ui.label(format!(
+                        "sensors {}/{} · motors {}/{} (SONATA conversion for {})",
+                        cb.inputs_matched, cb.inputs, cb.outputs_matched, cb.outputs, cb.profile
+                    ));
+                    if !cb.unmatched_inputs.is_empty() {
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "silent sensor channels: {}",
+                                cb.unmatched_inputs.join(", ")
+                            ))
+                            .weak(),
+                        );
+                    }
+                    if !cb.unmatched_outputs.is_empty() {
+                        ui.colored_label(
+                            SIZ_MARK,
+                            format!("undriven motors: {}", cb.unmatched_outputs.join(", ")),
+                        );
+                    }
+                    if cb.virtual_cells_unbound > 0 {
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "{} input cells bound to no channel left the network",
+                                cb.virtual_cells_unbound
+                            ))
+                            .weak(),
+                        );
+                    }
+                });
+                ui.end_row();
+            }
             ui.label("Acceptance (this engine)");
             ui.label(
                 c.acceptance

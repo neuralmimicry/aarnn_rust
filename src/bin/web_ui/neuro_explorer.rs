@@ -37,11 +37,11 @@ use super::{AppState, AuthUser, resolve_runtime_workspace_owner};
 /// Scan coordinates one web request may run.
 const WEB_MAX_COORDINATES: usize = 32;
 /// Compute budget per run (compartment-steps) a web request may ask for.
-const WEB_MAX_BUDGET: f64 = 2.0e9;
+pub(super) const WEB_MAX_BUDGET: f64 = 2.0e9;
 /// Simulations running at once in this process.
 const SIM_SLOTS: usize = 2;
 /// Segments sent for a 3D morphology view.
-const RENDER_SEGMENTS: usize = 12_000;
+pub(super) const RENDER_SEGMENTS: usize = 12_000;
 /// Largest uploaded text file.
 const MAX_UPLOAD_BYTES: usize = 16 << 20;
 
@@ -64,15 +64,15 @@ pub(super) fn routes() -> Router<Arc<AppState>> {
         .route("/neuro/embody/check", post(embody_check))
 }
 
-fn error(status: StatusCode, message: impl Into<String>) -> Response {
+pub(super) fn error(status: StatusCode, message: impl Into<String>) -> Response {
     (status, Json(json!({ "error": message.into() }))).into_response()
 }
 
-fn bad_request(message: impl Into<String>) -> Response {
+pub(super) fn bad_request(message: impl Into<String>) -> Response {
     error(StatusCode::BAD_REQUEST, message)
 }
 
-async fn blocking<T, F>(f: F) -> Result<T, Response>
+pub(super) async fn blocking<T, F>(f: F) -> Result<T, Response>
 where
     T: Send + 'static,
     F: FnOnce() -> Result<T, String> + Send + 'static,
@@ -87,7 +87,7 @@ where
     }
 }
 
-fn library_root() -> PathBuf {
+pub(super) fn library_root() -> PathBuf {
     library::default_library_dir()
 }
 
@@ -104,7 +104,7 @@ fn library_cache() -> &'static Mutex<Option<LibraryCache>> {
     CACHE.get_or_init(|| Mutex::new(None))
 }
 
-async fn library_entries(force: bool) -> Result<Arc<Vec<LibraryEntry>>, Response> {
+pub(super) async fn library_entries(force: bool) -> Result<Arc<Vec<LibraryEntry>>, Response> {
     let root = library_root();
     if !force
         && let Ok(guard) = library_cache().lock()
@@ -133,6 +133,13 @@ async fn library_entries(force: bool) -> Result<Arc<Vec<LibraryEntry>>, Response
         });
     }
     Ok(entries)
+}
+
+/// Forget the cached library listing (after files were added).
+pub(super) fn invalidate_library() {
+    if let Ok(mut guard) = library_cache().lock() {
+        *guard = None;
+    }
 }
 
 fn library_body(entries: &[LibraryEntry], filter: &LibraryFilter) -> Value {
@@ -233,7 +240,7 @@ async fn library_upload(
 
 #[derive(Clone, Debug, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
-enum SourceSpec {
+pub(super) enum SourceSpec {
     /// The last saved snapshot of a runtime workspace.
     Workspace {
         workspace_id: String,
@@ -243,11 +250,11 @@ enum SourceSpec {
     Library { path: String },
 }
 
-struct Loaded {
-    label: String,
-    saved_at_ms: Option<u64>,
-    snap: Snapshot,
-    table: NodeTable,
+pub(super) struct Loaded {
+    pub(super) label: String,
+    pub(super) saved_at_ms: Option<u64>,
+    pub(super) snap: Snapshot,
+    pub(super) table: NodeTable,
 }
 
 fn circuit_cache() -> &'static Mutex<Vec<(String, Instant, Arc<Loaded>)>> {
@@ -284,7 +291,7 @@ fn decode(label: String, saved_at_ms: Option<u64>, raw: &str) -> Result<Loaded, 
     })
 }
 
-async fn load_circuit(
+pub(super) async fn load_circuit(
     state: &AppState,
     user: &AuthUser,
     spec: &SourceSpec,
@@ -461,7 +468,7 @@ async fn circuit_drill(
 /// A cell to view or simulate.
 #[derive(Clone, Debug, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
-enum CellRequest {
+pub(super) enum CellRequest {
     /// A morphology file in the library.
     Library { path: String },
     /// An uploaded SWC/ASC text.
@@ -476,7 +483,7 @@ enum CellRequest {
     Network { source: SourceSpec, cell: usize },
 }
 
-fn hints(species: Option<&str>) -> TopologyHints {
+pub(super) fn hints(species: Option<&str>) -> TopologyHints {
     TopologyHints {
         species: species.map(str::to_string).filter(|s| !s.trim().is_empty()),
         ..Default::default()
@@ -493,7 +500,7 @@ fn canonical_class(name: &str) -> Result<NeuronTopology, String> {
 /// Morphology of a cell request: `(name, morphology, origin)`. Network
 /// cells use their reconstruction in the library when present, else the
 /// canonical cell of their topology class.
-async fn cell_morphology(
+pub(super) async fn cell_morphology(
     state: &AppState,
     user: &AuthUser,
     req: &CellRequest,
@@ -663,7 +670,7 @@ async fn embodiments(Query(q): Query<EmbodyQuery>) -> Response {
         .collect();
     Json(json!({
         "bodies": rows,
-        "launch": "planned: launch a network into a body with lock-step side-by-side views",
+        "launch": "simulated engines (MuJoCo, then Webots) launch from Embody; the web runs them headless in lock-step with a step budget; the real hexapod is armed only on the robot itself (owner decision D2)",
     }))
     .into_response()
 }
@@ -701,6 +708,12 @@ async fn embody_check(
             ..Default::default()
         },
     };
+    // A converted SONATA circuit in the library: which body channels the
+    // conversion bound to cells, from the report saved beside it.
+    let converted = match &req.source {
+        Some(SourceSpec::Library { path }) => library::resolve(&library_root(), path),
+        _ => None,
+    };
     let body_id = req.body.clone();
     let result = blocking(move || {
         let dir = embody::embodiments_dir();
@@ -708,7 +721,14 @@ async fn embody_check(
             .into_iter()
             .find(|b| b.id == body_id)
             .ok_or_else(|| format!("unknown body {body_id:?}"))?;
-        embody::binding_check(&dir, &body, engine, &net)
+        let mut c = embody::binding_check(&dir, &body, engine, &net)?;
+        if let Some(cb) = converted
+            .as_deref()
+            .and_then(aarnn_rust::neuro_explorer::sonata_ops::cell_binding_of)
+        {
+            cb.attach(&mut c);
+        }
+        Ok(c)
     })
     .await;
     match result {
@@ -804,18 +824,61 @@ async fn simulate(
             "the single-neuron simulator is busy; try again shortly",
         );
     };
-    let (name, m, origin, net) = match cell_morphology(&state, &user, &req.cell).await {
-        Ok(x) => x,
+    let cell = match cell_spec(
+        &state,
+        &user,
+        &req.cell,
+        req.species.clone(),
+        req.model.clone(),
+        req.preset.clone(),
+    )
+    .await
+    {
+        Ok(c) => c,
         Err(r) => return r,
     };
-    let species = req
-        .species
-        .clone()
-        .or_else(|| net.as_ref().and_then(|(l, _)| l.table.meta.species.clone()));
-    let model = req.model.clone().unwrap_or_else(|| "izh".into());
-    let preset = req.preset.clone().unwrap_or_else(|| "RS".into());
     let result = blocking(move || {
-        let cell = match net {
+        let never = std::sync::atomic::AtomicBool::new(false);
+        let mut out = Vec::with_capacity(runs.len());
+        for (label, r) in runs {
+            let result = run_isolated(|| sn::simulate(&cell, &r, &never)).ok_or("cancelled")?;
+            out.push(SimulateRun { label, result });
+        }
+        Ok((cell.name.clone(), out))
+    })
+    .await;
+    drop(permit);
+    match result {
+        Ok((cell, runs)) => Json(json!({
+            "cell": cell,
+            "runs": runs,
+            "finished_unix_ms": SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_millis() as u64)
+                .unwrap_or(0),
+        }))
+        .into_response(),
+        Err(r) => r,
+    }
+}
+
+/// The simulated cell of a request: a network cell keeps its own biology;
+/// other cells take the kernel and preset asked for (Izhikevich RS by
+/// default).
+pub(super) async fn cell_spec(
+    state: &AppState,
+    user: &AuthUser,
+    cell: &CellRequest,
+    species: Option<String>,
+    model: Option<String>,
+    preset: Option<String>,
+) -> Result<CellSpec, Response> {
+    let (name, m, origin, net) = cell_morphology(state, user, cell).await?;
+    let species = species.or_else(|| net.as_ref().and_then(|(l, _)| l.table.meta.species.clone()));
+    let model = model.unwrap_or_else(|| "izh".into());
+    let preset = preset.unwrap_or_else(|| "RS".into());
+    blocking(move || {
+        Ok(match net {
             Some((loaded, g)) => {
                 let bio = sn::bio_for_node(&loaded.snap.net, &loaded.table, g);
                 let meta = &loaded.table.meta;
@@ -842,27 +905,7 @@ async fn simulate(
                 &model,
                 &preset,
             ),
-        };
-        let never = std::sync::atomic::AtomicBool::new(false);
-        let mut out = Vec::with_capacity(runs.len());
-        for (label, r) in runs {
-            let result = run_isolated(|| sn::simulate(&cell, &r, &never)).ok_or("cancelled")?;
-            out.push(SimulateRun { label, result });
-        }
-        Ok((cell.name.clone(), out))
+        })
     })
-    .await;
-    drop(permit);
-    match result {
-        Ok((cell, runs)) => Json(json!({
-            "cell": cell,
-            "runs": runs,
-            "finished_unix_ms": SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map(|d| d.as_millis() as u64)
-                .unwrap_or(0),
-        }))
-        .into_response(),
-        Err(r) => r,
-    }
+    .await
 }
