@@ -1018,3 +1018,687 @@ async fn the_step_executor_never_changes_a_step() {
         );
     }
 }
+
+// Per-peer spike output queues (audit F03): a dead or slow peer delays only
+// its own queue, never a step, another network or another peer.
+
+/// A peer that accepts TCP connections and never answers (a hung host).
+async fn dead_peer() -> (String, tokio::task::JoinHandle<()>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind dead peer");
+    let address = format!("http://{}", listener.local_addr().expect("address"));
+    let task = tokio::spawn(async move {
+        let mut held = Vec::new();
+        while let Ok((socket, _)) = listener.accept().await {
+            held.push(socket);
+        }
+    });
+    (address, task)
+}
+
+/// [`serve`] with small HTTP/2 receive windows, so a slow link fills the
+/// sender's stream after a few kilobytes, as a congested one does.
+async fn serve_with_small_windows(
+    node: DistributedNode,
+) -> (
+    String,
+    tokio::sync::oneshot::Sender<()>,
+    tokio::task::JoinHandle<()>,
+) {
+    use tokio_stream::wrappers::TcpListenerStream;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind node");
+    let address = format!("http://{}", listener.local_addr().expect("address"));
+    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+    let server = tokio::spawn(async move {
+        tonic::transport::Server::builder()
+            .initial_stream_window_size(16 * 1024u32)
+            .initial_connection_window_size(64 * 1024u32)
+            .add_service(DistributedNeuromorphicServer::new(node))
+            .serve_with_incoming_shutdown(TcpListenerStream::new(listener), async move {
+                let _ = stop_rx.await;
+            })
+            .await
+            .expect("serve node");
+    });
+    (address, stop_tx, server)
+}
+
+/// A TCP proxy to `target` that forwards what the client sends at most
+/// `bytes_per_s` (a token bucket refilled per chunk) and the answers at full
+/// speed: a saturated link to a slow host.
+async fn throttled_proxy(target: &str, bytes_per_s: u64) -> (String, tokio::task::JoinHandle<()>) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let target = target
+        .trim_start_matches("http://")
+        .parse::<std::net::SocketAddr>()
+        .expect("target address");
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind proxy");
+    let address = format!("http://{}", listener.local_addr().expect("address"));
+    let task = tokio::spawn(async move {
+        while let Ok((inbound, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let Ok(outbound) = tokio::net::TcpStream::connect(target).await else {
+                    return;
+                };
+                let (mut client_read, mut client_write) = inbound.into_split();
+                let (mut server_read, mut server_write) = outbound.into_split();
+                let upstream = async move {
+                    let mut chunk = [0u8; 512];
+                    loop {
+                        let read = match client_read.read(&mut chunk).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(read) => read,
+                        };
+                        tokio::time::sleep(Duration::from_secs_f64(
+                            read as f64 / bytes_per_s as f64,
+                        ))
+                        .await;
+                        if server_write.write_all(&chunk[..read]).await.is_err() {
+                            break;
+                        }
+                    }
+                };
+                let downstream = async move {
+                    let _ = tokio::io::copy(&mut server_read, &mut client_write).await;
+                };
+                tokio::join!(upstream, downstream);
+            });
+        }
+    });
+    (address, task)
+}
+
+/// Point every network's spike output at `peers` (node id, address), as a
+/// heartbeat response does.
+async fn set_spike_peers(
+    worker: &DistributedNode,
+    worker_id: &str,
+    ids: &[String],
+    peers: &[(String, String)],
+) {
+    let mut state = worker.state.write().await;
+    for (peer, address) in peers {
+        state.peers.insert(peer.clone(), address.clone());
+    }
+    for id in ids {
+        let mut hosts = vec![worker_id.to_owned()];
+        hosts.extend(peers.iter().map(|(peer, _)| peer.clone()));
+        state.network_peers.insert(id.clone(), hosts);
+    }
+}
+
+/// A playing network of the worker under test: it owns both its layers, so
+/// it sends each step's batches, and each step holds its thread for `hold`.
+fn sending_network(id: &str, hold: Duration) -> ManagedNetwork {
+    test_hooks::set_step_hold(id, Some(hold));
+    let mut network = small_network(id, true);
+    network.assigned_layers = vec![0, 1];
+    network
+}
+
+#[derive(Debug)]
+struct PeerWindow {
+    /// Steps per second of each network.
+    rates: Vec<f64>,
+    /// Steps between each network and the newest batch of it the healthy
+    /// peer holds, sampled every 50 ms.
+    healthy_lag: Vec<u64>,
+}
+
+impl PeerWindow {
+    fn lag_p99(&self) -> u64 {
+        let mut lags = self.healthy_lag.clone();
+        lags.sort_unstable();
+        lags.get(((lags.len() as f64 * 0.99).ceil() as usize).saturating_sub(1))
+            .copied()
+            .unwrap_or(0)
+    }
+
+    fn report(&self, label: &str) -> String {
+        format!(
+            "{label}: steps/s {:?}, healthy peer lag p99 {} steps (max {})",
+            self.rates
+                .iter()
+                .map(|rate| (rate * 10.0).round() / 10.0)
+                .collect::<Vec<_>>(),
+            self.lag_p99(),
+            self.healthy_lag.iter().max().copied().unwrap_or(0)
+        )
+    }
+}
+
+async fn measure_peer_window(
+    worker: &DistributedNode,
+    healthy: &DistributedNode,
+    ids: &[String],
+    window: Duration,
+) -> PeerWindow {
+    let mailboxes = {
+        let state = healthy.state.read().await;
+        ids.iter()
+            .map(|id| {
+                state
+                    .sensory_ingress_mailboxes
+                    .get(id)
+                    .cloned()
+                    .expect("healthy mailbox")
+            })
+            .collect::<Vec<_>>()
+    };
+    let before = steps_of(worker, ids).await;
+    let started = Instant::now();
+    let mut healthy_lag = Vec::new();
+    while started.elapsed() < window {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let now = steps_of(worker, ids).await;
+        for (mailbox, step) in mailboxes.iter().zip(now) {
+            let received = lock_external_sensory_ingress(mailbox)
+                .remote_layers
+                .batches
+                .get(&(false, 0))
+                .map_or(0, |(_, batch)| batch.step_index.max(0) as u64);
+            healthy_lag.push(step.saturating_sub(received));
+        }
+    }
+    let after = steps_of(worker, ids).await;
+    let elapsed = started.elapsed().as_secs_f64();
+    PeerWindow {
+        rates: before
+            .iter()
+            .zip(after)
+            .map(|(before, after)| (after - before) as f64 / elapsed)
+            .collect(),
+        healthy_lag,
+    }
+}
+
+#[test]
+fn a_peer_queue_keeps_the_newest_batch_of_each_layer() {
+    let batch = |layer: u32, step: i64| SpikeBatch {
+        network_id: "queue-brain".to_owned(),
+        layer_index: layer,
+        step_index: step,
+        ..SpikeBatch::default()
+    };
+    let mut staged = StagedRemoteLayers::default();
+    assert_eq!(staged.stage_counted(batch(0, 5)), StageOutcome::Staged);
+    assert_eq!(staged.stage_counted(batch(1, 5)), StageOutcome::Staged);
+    assert_eq!(staged.stage_counted(batch(0, 6)), StageOutcome::Superseded);
+    assert_eq!(staged.stage_counted(batch(0, 4)), StageOutcome::Stale);
+    assert_eq!(staged.len(), 2);
+    let sent = staged.take_in_arrival_order();
+    assert_eq!(
+        sent.iter()
+            .map(|batch| (batch.layer_index, batch.step_index))
+            .collect::<Vec<_>>(),
+        vec![(1, 5), (0, 6)]
+    );
+    assert_eq!(staged.len(), 0);
+}
+
+/// Queueing an output for a dead peer returns at once, and the batches a
+/// newer step replaces before the peer takes them are counted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn queueing_for_a_dead_peer_returns_at_once() {
+    let (dead_address, dead_task) = dead_peer().await;
+    let node = DistributedNode::new("pq-unit-worker".to_owned(), false);
+    let id = "pq-unit-brain".to_owned();
+    set_spike_peers(
+        &node,
+        "pq-unit-worker",
+        std::slice::from_ref(&id),
+        &[("pq-unit-dead".to_owned(), dead_address)],
+    )
+    .await;
+    let mut route = SpikeRouteState::default();
+    let mut slowest = Duration::ZERO;
+    for step in 1..=100i64 {
+        let output = WorkerSpikeOutput {
+            batches: vec![
+                SpikeBatch {
+                    network_id: id.clone(),
+                    layer_index: 0,
+                    step_index: step,
+                    ..SpikeBatch::default()
+                },
+                SpikeBatch {
+                    network_id: id.clone(),
+                    layer_index: 1,
+                    step_index: step,
+                    ..SpikeBatch::default()
+                },
+            ],
+            reads: None,
+        };
+        let started = Instant::now();
+        node.send_worker_spike_output(&id, output, &mut route).await;
+        slowest = slowest.max(started.elapsed());
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+    let peer = node
+        .spike_out
+        .peer_counts()
+        .get("pq-unit-dead")
+        .copied()
+        .expect("dead peer counted");
+    eprintln!("[peer-queues] dead peer, 100 outputs: slowest output {slowest:?}, {peer:?}");
+    assert!(
+        slowest < Duration::from_millis(20),
+        "an output waited {slowest:?} for a dead peer"
+    );
+    assert_eq!(peer.queued, 200);
+    assert!(peer.superseded > 0, "{peer:?}");
+    assert!(node.spike_output_queued_now() <= 2);
+    dead_task.abort();
+}
+
+fn two_layer_output(id: &str, step: i64) -> WorkerSpikeOutput {
+    WorkerSpikeOutput {
+        batches: (0..2)
+            .map(|layer| SpikeBatch {
+                network_id: id.to_owned(),
+                layer_index: layer,
+                step_index: step,
+                spike_indices: vec![1, 2, 3],
+                ..SpikeBatch::default()
+            })
+            .collect(),
+        reads: None,
+    }
+}
+
+/// A stopping node sends what its peer queues hold before it exits: its
+/// output tasks only queue. A dead peer bounds the wait.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stopping_node_sends_what_its_peer_queues_hold() {
+    let (peer_address, peer_stop, peer_server) =
+        serve(DistributedNode::new("pq-flush-peer".to_owned(), false)).await;
+    let node = DistributedNode::new("pq-flush-worker".to_owned(), false);
+    let id = "pq-flush-brain".to_owned();
+    set_spike_peers(
+        &node,
+        "pq-flush-worker",
+        std::slice::from_ref(&id),
+        &[("pq-flush-peer".to_owned(), peer_address)],
+    )
+    .await;
+    let mut route = SpikeRouteState::default();
+    node.send_worker_spike_output(&id, two_layer_output(&id, 1), &mut route)
+        .await;
+    let (queued, peers) = node
+        .flush_spike_output_queues(None, Duration::from_secs(5))
+        .await;
+    assert_eq!((queued, peers), (0, 0));
+    let peer = node.spike_out.peer_counts()["pq-flush-peer"];
+    assert_eq!((peer.queued, peer.sent, peer.failed), (2, 2, 0), "{peer:?}");
+    let _ = peer_stop.send(());
+    peer_server.abort();
+
+    // A dead peer: the flush gives up at its budget.
+    let (dead_address, dead_task) = dead_peer().await;
+    let dead = DistributedNode::new("pq-flush-dead-worker".to_owned(), false);
+    set_spike_peers(
+        &dead,
+        "pq-flush-dead-worker",
+        std::slice::from_ref(&id),
+        &[("pq-flush-dead".to_owned(), dead_address)],
+    )
+    .await;
+    let mut route = SpikeRouteState::default();
+    // The first send holds the drain task; the second output waits queued.
+    dead.send_worker_spike_output(&id, two_layer_output(&id, 1), &mut route)
+        .await;
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    dead.send_worker_spike_output(&id, two_layer_output(&id, 2), &mut route)
+        .await;
+    let started = Instant::now();
+    let budget = Duration::from_millis(50);
+    let (_, peers) = dead.flush_spike_output_queues(None, budget).await;
+    let waited = started.elapsed();
+    assert_eq!(peers, 1);
+    assert!(
+        waited >= budget && waited < budget + Duration::from_millis(500),
+        "the flush waited {waited:?} for a dead peer"
+    );
+    dead_task.abort();
+}
+
+/// Retiring a network waits for that network's queued batches only.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_retired_network_flushes_only_its_own_batches() {
+    let node = DistributedNode::new("pq-retire-worker".to_owned(), false);
+    {
+        let mut queues = node.spike_output_queues.lock().unwrap();
+        let target = queues.entry("pq-retire-peer".to_owned()).or_default();
+        target.draining = true;
+        for (network, step) in [("kept", 3), ("retired", 4)] {
+            target
+                .networks
+                .entry(network.to_owned())
+                .or_default()
+                .stage(SpikeBatch {
+                    network_id: network.to_owned(),
+                    step_index: step,
+                    ..SpikeBatch::default()
+                });
+        }
+    }
+    // Nothing drains this queue: the retired network's batch stays, and
+    // the flush returns at its budget with it counted.
+    let (queued, _) = node
+        .flush_spike_output_queues(Some("retired"), Duration::from_millis(20))
+        .await;
+    assert_eq!(queued, 1);
+    node.spike_output_queues
+        .lock()
+        .unwrap()
+        .get_mut("pq-retire-peer")
+        .unwrap()
+        .networks
+        .get_mut("retired")
+        .unwrap()
+        .take_in_arrival_order();
+    // Another network's batch does not hold the retired one's flush.
+    let started = Instant::now();
+    let (queued, _) = node
+        .flush_spike_output_queues(Some("retired"), Duration::from_secs(5))
+        .await;
+    assert_eq!(queued, 0);
+    assert!(started.elapsed() < Duration::from_secs(1));
+}
+
+/// The orchestrator's relays that fail are counted apart from the node's
+/// own output, and per-peer counts of idle peers are pruned.
+#[tokio::test]
+async fn relay_failures_are_counted_apart_and_idle_peers_pruned() {
+    let node = DistributedNode::new("pq-count-worker".to_owned(), false);
+    let unused = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    let address = format!("http://{}", unused.local_addr().expect("address"));
+    drop(unused);
+    node.send_spike_batches_on(
+        RelayLane::Source,
+        "pq-count-brain",
+        &two_layer_output("pq-count-brain", 1).batches,
+        vec![("pq-count-relay-target".to_owned(), address.clone())],
+    )
+    .await;
+    assert_eq!(node.spike_out.relay_failed_total(), 2);
+    assert_eq!(node.spike_out.failed_total(), 0);
+    assert!(
+        !node
+            .spike_out
+            .peer_counts()
+            .contains_key("pq-count-relay-target")
+    );
+    node.send_spike_batches_to(
+        "pq-count-brain",
+        &two_layer_output("pq-count-brain", 2).batches,
+        vec![("pq-count-peer".to_owned(), address)],
+    )
+    .await;
+    assert_eq!(node.spike_out.failed_total(), 2);
+    assert_eq!(node.spike_out.peer_counts()["pq-count-peer"].failed, 2);
+
+    assert_eq!(node.spike_out.prune_idle_peers(Duration::from_secs(60)), 0);
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert_eq!(
+        node.spike_out.prune_idle_peers(Duration::from_millis(10)),
+        1
+    );
+    assert!(node.spike_out.peer_counts().is_empty());
+    // The node totals are kept.
+    assert_eq!(node.spike_out.failed_total(), 2);
+}
+
+/// Audit F03 acceptance: three networks stepping on a worker that sends to
+/// a healthy peer and to a dead one (accepts TCP, never answers). The
+/// networks keep their step rate and the healthy peer keeps up; the
+/// awaited delivery (`NM_SPIKE_OUT_QUEUE=0`, the behaviour before the
+/// queues) is measured for comparison.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_dead_peer_never_slows_the_networks_or_a_healthy_peer() {
+    // Steps long enough that their rate shows waiting, not CPU share.
+    const HOLD: Duration = Duration::from_millis(25);
+    let tag = "pq-dead";
+    let worker_id = format!("{tag}-worker");
+    let healthy_id = format!("{tag}-healthy");
+    let worker = DistributedNode::new(worker_id.clone(), false);
+    let healthy = DistributedNode::new(healthy_id.clone(), false);
+    let ids = (0..3)
+        .map(|index| format!("{tag}-net-{index}"))
+        .collect::<Vec<_>>();
+    {
+        let mut state = worker.state.write().await;
+        for id in &ids {
+            state.insert_managed_network(id.clone(), sending_network(id, HOLD));
+        }
+        let mut state = healthy.state.write().await;
+        for id in &ids {
+            state.insert_managed_network(id.clone(), small_network(id, false));
+        }
+    }
+    let (healthy_address, healthy_stop, healthy_server) = serve(healthy.clone()).await;
+    let (dead_address, dead_task) = dead_peer().await;
+    let healthy_peer = (healthy_id.clone(), healthy_address);
+    let dead_id = format!("{tag}-dead");
+    set_spike_peers(
+        &worker,
+        &worker_id,
+        &ids,
+        std::slice::from_ref(&healthy_peer),
+    )
+    .await;
+
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let supervisor = {
+        let worker = worker.clone();
+        tokio::spawn(async move {
+            worker
+                .run_simulation_on(shutdown_rx, SimExecutor::Threads)
+                .await
+        })
+    };
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let baseline = measure_peer_window(&worker, &healthy, &ids, Duration::from_secs(2)).await;
+
+    set_spike_peers(
+        &worker,
+        &worker_id,
+        &ids,
+        &[healthy_peer.clone(), (dead_id.clone(), dead_address)],
+    )
+    .await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let before_dead = worker.spike_out.peer_counts();
+    let queued = measure_peer_window(&worker, &healthy, &ids, Duration::from_secs(3)).await;
+    let after_dead = worker.spike_out.peer_counts();
+
+    worker
+        .spike_out
+        .awaited
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let awaited = measure_peer_window(&worker, &healthy, &ids, Duration::from_secs(3)).await;
+    worker
+        .spike_out
+        .awaited
+        .store(false, std::sync::atomic::Ordering::Relaxed);
+
+    shutdown_tx.send(true).expect("shutdown");
+    tokio::time::timeout(Duration::from_secs(30), supervisor)
+        .await
+        .expect("the supervisor stops")
+        .expect("supervisor");
+    for id in &ids {
+        test_hooks::set_step_hold(id, None);
+    }
+    // The worker still holds its spike stream to the peer, so a graceful
+    // server shutdown would wait for it: stop the server outright.
+    let _ = healthy_stop.send(());
+    healthy_server.abort();
+    dead_task.abort();
+
+    let delta = |peer: &str| {
+        let before = before_dead.get(peer).copied().unwrap_or_default();
+        let after = after_dead.get(peer).copied().unwrap_or_default();
+        SpikePeerOut {
+            queued: after.queued - before.queued,
+            sent: after.sent - before.sent,
+            superseded: after.superseded - before.superseded,
+            refused: after.refused - before.refused,
+            failed: after.failed - before.failed,
+        }
+    };
+    let (dead, healthy_out) = (delta(&dead_id), delta(&healthy_id));
+    eprintln!(
+        "[peer-queues] step hold {HOLD:?}\n  {}\n  {}\n  {}\n  dead peer queue: {dead:?}\n  healthy peer queue: {healthy_out:?}",
+        baseline.report("healthy peer only"),
+        queued.report("+ dead peer, queued"),
+        awaited.report("+ dead peer, awaited (before)"),
+    );
+    for (index, (queued, baseline)) in queued.rates.iter().zip(&baseline.rates).enumerate() {
+        assert!(
+            *queued >= 0.9 * baseline,
+            "network {index} stepped {queued:.1}/s beside a dead peer, {baseline:.1}/s without"
+        );
+    }
+    assert!(dead.superseded + dead.failed > 0, "{dead:?}");
+    assert!(
+        healthy_out.superseded * 20 <= healthy_out.queued,
+        "the healthy peer's queue fell behind: {healthy_out:?}"
+    );
+    assert!(
+        queued.lag_p99() <= 5,
+        "the healthy peer fell {} steps behind",
+        queued.lag_p99()
+    );
+}
+
+/// Audit F03: a peer behind a throttled link (2 KB/s) saturates its own
+/// queue, which drops the oldest batches; the healthy peer's queue and the
+/// networks' step rate are unaffected.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_slow_peer_saturates_only_its_own_queue() {
+    const HOLD: Duration = Duration::from_millis(10);
+    let tag = "pq-slow";
+    let worker_id = format!("{tag}-worker");
+    let healthy_id = format!("{tag}-healthy");
+    let slow_id = format!("{tag}-slow");
+    let worker = DistributedNode::new(worker_id.clone(), false);
+    let healthy = DistributedNode::new(healthy_id.clone(), false);
+    let slow = DistributedNode::new(slow_id.clone(), false);
+    let ids = (0..3)
+        .map(|index| format!("{tag}-net-{index}"))
+        .collect::<Vec<_>>();
+    {
+        let mut state = worker.state.write().await;
+        for id in &ids {
+            state.insert_managed_network(id.clone(), sending_network(id, HOLD));
+        }
+        for peer in [&healthy, &slow] {
+            let mut state = peer.state.write().await;
+            for id in &ids {
+                state.insert_managed_network(id.clone(), small_network(id, false));
+            }
+        }
+    }
+    let (healthy_address, healthy_stop, healthy_server) = serve(healthy.clone()).await;
+    let (slow_address, slow_stop, slow_server) = serve_with_small_windows(slow.clone()).await;
+    let (proxy_address, proxy_task) = throttled_proxy(&slow_address, 2 * 1024).await;
+    let healthy_peer = (healthy_id.clone(), healthy_address);
+    set_spike_peers(
+        &worker,
+        &worker_id,
+        &ids,
+        std::slice::from_ref(&healthy_peer),
+    )
+    .await;
+
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let supervisor = {
+        let worker = worker.clone();
+        tokio::spawn(async move {
+            worker
+                .run_simulation_on(shutdown_rx, SimExecutor::Threads)
+                .await
+        })
+    };
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let baseline = measure_peer_window(&worker, &healthy, &ids, Duration::from_secs(2)).await;
+
+    set_spike_peers(
+        &worker,
+        &worker_id,
+        &ids,
+        &[healthy_peer, (slow_id.clone(), proxy_address)],
+    )
+    .await;
+    // The slow peer's stream and windows fill first.
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let before = worker.spike_out.peer_counts();
+    let with_slow = measure_peer_window(&worker, &healthy, &ids, Duration::from_secs(3)).await;
+    let after = worker.spike_out.peer_counts();
+
+    shutdown_tx.send(true).expect("shutdown");
+    tokio::time::timeout(Duration::from_secs(30), supervisor)
+        .await
+        .expect("the supervisor stops")
+        .expect("supervisor");
+    for id in &ids {
+        test_hooks::set_step_hold(id, None);
+    }
+    // The worker still holds its spike streams to the peers, so a graceful
+    // server shutdown would wait for them: stop the servers outright.
+    proxy_task.abort();
+    for stop in [healthy_stop, slow_stop] {
+        let _ = stop.send(());
+    }
+    healthy_server.abort();
+    slow_server.abort();
+
+    let delta = |peer: &str| {
+        let before = before.get(peer).copied().unwrap_or_default();
+        let after = after.get(peer).copied().unwrap_or_default();
+        SpikePeerOut {
+            queued: after.queued - before.queued,
+            sent: after.sent - before.sent,
+            superseded: after.superseded - before.superseded,
+            refused: after.refused - before.refused,
+            failed: after.failed - before.failed,
+        }
+    };
+    let (slow_out, healthy_out) = (delta(&slow_id), delta(&healthy_id));
+    eprintln!(
+        "[peer-queues] step hold {HOLD:?}, slow link 2 KB/s\n  {}\n  {}\n  slow peer queue: {slow_out:?}\n  healthy peer queue: {healthy_out:?}",
+        baseline.report("healthy peer only"),
+        with_slow.report("+ slow peer"),
+    );
+    // A burst on a fresh connection can hand a slow link more than it
+    // carries (into socket buffers), so how much is superseded varies; that
+    // the slow peer's queue fell behind at all while the healthy one never
+    // did is the point.
+    assert!(
+        slow_out.superseded > 0,
+        "the slow peer's queue did not saturate: {slow_out:?}"
+    );
+    assert!(
+        healthy_out.superseded * 20 <= healthy_out.queued,
+        "the healthy peer's queue fell behind: {healthy_out:?}"
+    );
+    for (index, (rate, baseline)) in with_slow.rates.iter().zip(&baseline.rates).enumerate() {
+        assert!(
+            *rate >= 0.85 * baseline,
+            "network {index} stepped {rate:.1}/s beside a slow peer, {baseline:.1}/s without"
+        );
+    }
+    assert!(
+        with_slow.lag_p99() <= 5,
+        "the healthy peer fell {} steps behind",
+        with_slow.lag_p99()
+    );
+}
