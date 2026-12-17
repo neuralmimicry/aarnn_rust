@@ -661,10 +661,49 @@ fn runner_from_checkpoint(checkpoint: &str) -> Runner {
     runner
 }
 
+/// One step of `net` with no input, taken as the node's worker takes it
+/// (`run_network_worker`): through the durable outbox when
+/// `replicated_durability` is built, through the superdense executor when
+/// only `superdense_executor` is, else `Runner::step`. The executors own the
+/// global fields (ambient drive, neuromodulator events) and apply them as
+/// causal events, which `Runner::step` alone does not, so a reference built
+/// on `Runner::step` drifts from the worker in those builds whatever runs
+/// the loop.
+fn worker_reference_step(net: &mut ManagedNetwork) {
+    net.admit_staged_ingress();
+    net.admit_shard_step().expect("shard step admitted");
+    #[cfg(any(feature = "superdense_executor", feature = "replicated_durability"))]
+    let previous_channel_state = capture_channel_state(net);
+    net.apply_remote_layer_state();
+    #[cfg(feature = "replicated_durability")]
+    net.step_and_commit_durable_with_outbox(None, previous_channel_state, &[], None)
+        .expect("durable step");
+    #[cfg(all(
+        not(feature = "replicated_durability"),
+        feature = "superdense_executor"
+    ))]
+    {
+        drop(previous_channel_state);
+        net.step_with_superdense(None).expect("superdense step");
+    }
+    #[cfg(all(
+        not(feature = "replicated_durability"),
+        not(feature = "superdense_executor")
+    ))]
+    {
+        if net.runner.neuromod_trace_label.is_none() {
+            net.runner.neuromod_trace_label = Some(net.id.clone());
+        }
+        net.runner.step(None);
+    }
+}
+
 /// The executor moves the step loop, never a step: the same network stepped
 /// by the loop on threads of its own, by the loop on the runtime's workers
-/// (the previous placement) and directly gives the same step digests and the
-/// same complete state, bit for bit. Growth and AARNN learning are on.
+/// (the previous placement) and directly, one step at a time through the
+/// worker's own step path ([`worker_reference_step`]), gives the same step
+/// digests and the same complete state, bit for bit. Growth and AARNN
+/// learning are on.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_step_executor_never_changes_a_step() {
     const STEPS: usize = 60;
@@ -730,18 +769,28 @@ async fn the_step_executor_never_changes_a_step() {
         ));
     }
 
-    // The reference: the same checkpoint stepped directly, with what the
-    // loop gives a network that has no input.
-    let mut direct = runner_from_checkpoint(&checkpoint);
-    direct.neuromod_trace_label = Some(id.to_owned());
+    // The reference: the same checkpoint stepped directly, one step at a
+    // time as the worker steps a network that has no input.
+    let runner = runner_from_checkpoint(&checkpoint);
+    let config = runner.net.clone();
+    let mut direct = ManagedNetwork::new(
+        id.to_owned(),
+        runner,
+        config,
+        NeuronModel::Aarnn,
+        Learning::Aarnn,
+        LIFParams::default(),
+        STDPParams::default(),
+    );
     let last = runs.iter().map(|run| run.1).max().expect("runs");
     let mut digests = HashMap::new();
     let mut states = HashMap::new();
-    while direct.t < last {
-        direct.step(None);
-        digests.insert(direct.t as u64, runner_step_digest(&direct));
-        if runs.iter().any(|run| run.1 == direct.t) {
-            states.insert(direct.t, direct.export_network_json().expect("state"));
+    while direct.runner.t < last {
+        worker_reference_step(&mut direct);
+        let t = direct.runner.t;
+        digests.insert(t as u64, runner_step_digest(&direct.runner));
+        if runs.iter().any(|run| run.1 == t) {
+            states.insert(t, direct.runner.export_network_json().expect("state"));
         }
     }
     for (executor, t, run_digests, state) in &runs {

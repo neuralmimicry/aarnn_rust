@@ -145,7 +145,11 @@ fn step_thread_name(network_id: &str) -> String {
 ///   loop's own payload;
 /// - `abort()` (and runtime shutdown) cancels the loop at its next await
 ///   point, as it would a task: a step in progress runs to its end first,
-///   since a step's compute does not yield.
+///   since a step's compute does not yield. Unlike a task's, the handle
+///   then resolves at once: a step the thread is computing at that moment
+///   still finishes after it (whole, under the network's lock). The node
+///   never aborts a worker; the supervisor stops one through its shutdown
+///   watch or by retiring its network, and awaits the loop's own return.
 ///
 /// If the operating system refuses the thread (`EAGAIN`: a thread or memory
 /// limit), starting it is retried with a backoff for about 1.5 s. After
