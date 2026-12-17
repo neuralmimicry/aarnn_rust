@@ -1,0 +1,94 @@
+{
+  "schema": "aarnn-freenove-hexapod-map-v1",
+  "kit": "Freenove Big Hexapod Robot Kit for Raspberry Pi (FNK0052)",
+  "twin_profile": "hexapod",
+  "source_policy": "Only hardware facts (addresses, channel numbers, pins, geometry) are used. Freenove's repository is CC BY-NC-SA 3.0 (code included) and none of it is copied: every driver in this crate is written from the chip datasheets.",
+  "sources": {
+    "freenove_repo": "https://github.com/Freenove/Freenove_Big_Hexapod_Robot_Kit_for_Raspberry_Pi/blob/b7d228cc870b0a802d3768bfcf742f85fa8695f6/",
+    "licence": "LICENSE.txt and README.md#L71-L80 of freenove_repo: CC BY-NC-SA 3.0, all files",
+    "servo_boards": "Code/Server/servo.py#L11-L34, Code/Server/pca9685.py#L28-L56; Tutorial.pdf p.75 (i2cdetect)",
+    "leg_channels": "Code/Server/control.py#L26-L27 and #L96-L119; Tutorial.pdf p.66 and p.68 (wiring)",
+    "angle_conventions": "Code/Server/control.py#L74-L95 and #L226-L250",
+    "geometry": "Code/Server/control.py#L49, #L62, #L288-L293",
+    "imu": "Code/Server/imu.py#L26-L28",
+    "adc": "Code/Server/adc.py#L7-L43; Code/robot_control_communication_protocol.md section 11",
+    "gpio": "Code/Server/ultrasonic.py#L6, Code/Server/buzzer.py#L7-L8, Code/Server/control.py#L21-L22",
+    "battery": "Tutorial.pdf p.12 and p.43; About_Battery.pdf",
+    "stock_server": "Code/Server/main.py#L36-L42, Code/Server/server.py#L45-L62; Tutorial.pdf p.92-93 (autostart)",
+    "pca9685_datasheet": "https://cdn-shop.adafruit.com/datasheets/PCA9685.pdf (NXP PCA9685 Rev. 4)",
+    "mpu6050_datasheet": "InvenSense RM-MPU-6000A-00 rev 4.2 (copy in freenove_repo Datasheet/MPU6050.pdf)",
+    "ads7830_datasheet": "https://www.ti.com/lit/ds/symlink/ads7830.pdf (SBAS302C)",
+    "hcsr04_datasheet": "https://cdn.sparkfun.com/datasheets/Sensors/Proximity/HCSR04.pdf"
+  },
+  "i2c_bus": 1,
+  "pca9685": {
+    "boards": [
+      {"address": 65, "address_hex": "0x41", "freenove_channels": [0, 15], "first_channel": 0},
+      {"address": 64, "address_hex": "0x40", "freenove_channels": [16, 31], "first_channel": 16}
+    ],
+    "pwm_hz": 50.0,
+    "oscillator_hz": 25000000.0,
+    "pulse_us_at_0_deg": 500.0,
+    "pulse_us_at_180_deg": 2500.0,
+    "servo_range_deg": 180.0,
+    "neutral_servo_deg": 90.0
+  },
+  "legs": [
+    {"twin": "lf", "freenove_leg": 6, "position": "front-left", "channels": {"coxa": 16, "femur": 17, "tibia": 18}},
+    {"twin": "lm", "freenove_leg": 5, "position": "middle-left", "channels": {"coxa": 19, "femur": 20, "tibia": 21}},
+    {"twin": "lr", "freenove_leg": 4, "position": "rear-left", "channels": {"coxa": 22, "femur": 23, "tibia": 27}},
+    {"twin": "rf", "freenove_leg": 1, "position": "front-right", "channels": {"coxa": 15, "femur": 14, "tibia": 13}},
+    {"twin": "rm", "freenove_leg": 2, "position": "middle-right", "channels": {"coxa": 12, "femur": 11, "tibia": 10}},
+    {"twin": "rr", "freenove_leg": 3, "position": "rear-right", "channels": {"coxa": 9, "femur": 8, "tibia": 31}}
+  ],
+  "joint_directions": {
+    "coxa": -1,
+    "femur": -1,
+    "tibia": 1,
+    "derivation": "servo_deg = 90 + direction * twin_q_deg + offset_deg. Twin (hexapod_kinematics.leg_ik): coxa q is counter-clockwise seen from above on both sides; femur q is up on the left and down on the right; tibia q is 90 deg minus knee flexion on the left and knee flexion minus 90 deg on the right. Freenove (control.py#L89-L95): coxa servo = 90 - CCW angle on both sides; femur servo rises on the right and falls on the left with elevation; tibia servo is knee flexion on the right and 180 - flexion on the left. Hence -1, -1, +1 on all six legs.",
+    "verified_on_robot": false
+  },
+  "head_servos": {"board_address": 65, "tilt_channel": 0, "pan_channel": 1, "in_contract": false, "note": "SG90-class pan/tilt for camera and sonar; not in the 18-output twin contract and never driven by the bridge."},
+  "default_limits_deg": {
+    "coxa": [-40.0, 40.0],
+    "femur_left": [-30.0, 70.0],
+    "femur_right": [-70.0, 30.0],
+    "tibia_left": [-60.0, 45.0],
+    "tibia_right": [-45.0, 60.0],
+    "derivation": "The CPG gait (hexapod_kinematics.joint_targets, stride 0.06 m, turn 0.3 rad, step 0.04 m, height 0.10 m) spans coxa -27.5..27.5, femur 3.6..33.7 up and tibia -39..39 deg; the safe crouch is femur 47 up, tibia 32 in. The limits add a margin and stay well inside the servos' 0..180 deg."
+  },
+  "safe_pose": {"height_m": 0.04, "reach_m": 0.09, "description": "Crouch: every foot 0.09 m beyond the coxa link and 0.04 m below the coxa joint (hexapod_kinematics.joint_targets with height=0.04), so the chassis rests close to the floor."},
+  "imu": {"chip": "MPU-6050", "address": 104, "address_hex": "0x68", "mounting_axes_verified": false},
+  "adc": {"chip": "ADS7830", "address": 72, "address_hex": "0x48", "load_channel": 0, "pi_channel": 4, "volts_per_count": 0.058823529411764705, "scale_verified": false, "note": "Freenove converts code/255 x 5 V x 3 (assumed divider and reference; no schematic). Verify with a multimeter."},
+  "gpio_bcm": {
+    "sonar_trigger": 27,
+    "sonar_echo": 22,
+    "buzzer": 17,
+    "servo_power_disable": 4,
+    "servo_power_disable_verified": false,
+    "led_pcb_v1_pwm": 18,
+    "led_pcb_v2_spi_mosi": 10
+  },
+  "battery": {
+    "packs": "two separate 2S packs of unprotected 18650 Li-ion cells: LOAD (servos) and CTRL (Pi, PCA9685s, ADS7830)",
+    "full_v": 8.4,
+    "on_board_charging": false
+  },
+  "sensor_sources": {
+    "legacy-angle": {"provenance": "estimated", "source": "efference copy: commanded, slew-limited joint angle through the servo model (latency, deadband, backlash, speed); the hobby servos report no angle"},
+    "legacy-contact": {"provenance": "estimated", "source": "kinematic estimate from the joint estimates and IMU attitude on a flat floor, floor mode only; 0 otherwise; the kit has no foot switches"},
+    "legacy-accel": {"provenance": "measured", "source": "MPU-6050 accelerometer, body-frame specific force (the twin reads the same quantity)"},
+    "legacy-gyro": {"provenance": "measured", "source": "MPU-6050 gyroscope, body-frame angular velocity"},
+    "legacy-camera": {"provenance": "measured", "source": "Pi camera centre-patch luminance through the twin's log-luminance event cell; unavailable when the camera is disabled"},
+    "legacy-range": {"provenance": "measured", "source": "HC-SR04; the twin's left and right sonar channels both read the single real transducer"},
+    "needs-energy": {"provenance": "measured", "source": "LOAD battery voltage as a state-of-charge proxy (sags under servo load)"},
+    "needs-consume": {"provenance": "constant", "neutral": 0.0, "source": "0: the kit cannot charge on board, so the robot never feeds while running"},
+    "needs-cue": {"provenance": "unavailable", "neutral": 0.0, "source": "no dock beacon on the real robot; 0 is the twin's reading far from any source"}
+  },
+  "upgrade_hooks": {
+    "foot_switches": "SensorPipeline::set_foot_contact_source: six GPIO or ADC switches replace the kinematic estimate (provenance becomes measured)",
+    "servo_current": "SensorPipeline::set_joint_load_source: per-leg current shunts (e.g. INA219/INA3221) for load and stall detection",
+    "feedback_servos": "SensorPipeline::set_joint_angle_source: servos with a position output (fourth wire or serial bus servos) replace the efference copy",
+    "estop_button": "BridgeConfig.estop_button: a latching mushroom switch on a spare GPIO input (disabled by default)"
+  }
+}

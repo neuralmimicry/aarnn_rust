@@ -1,0 +1,398 @@
+# Freenove Big Hexapod: supervised bring-up
+
+This runbook connects the owner's real Freenove Big Hexapod Robot Kit for
+Raspberry Pi (FNK0052, Raspberry Pi 4) to an AARNN brain through
+`crates/aarnn-body-freenove` (`aarnn-freenove`). The robot presents the
+twin's body record (`sim/content/embodiments/generated/hexapod.json`)
+unchanged: the same model and IO digests, the same 38 sensory and 18 motor
+names, and the same AER1 reference transport as the MuJoCo and Webots
+adapters. A network built for the twin binds to the robot without change.
+
+Physical actuation is risk class R5. **Nobody has run this code on the
+robot yet.** Every step below was tested against a register-level simulation
+of the robot's chips and the twin, not against hardware. The first live
+session is supervised by the owner, in person, in the order given here, and
+stops at the first surprise.
+
+## Safety model in one page
+
+- **Starts disarmed.** Every session starts with every servo output off
+  (PCA9685 full-off), whatever the stock software left driving.
+- **Arming is local and deliberate** (owner decision D2). `aarnn-freenove
+  arm` refuses to run without an interactive terminal on the robot, and the
+  person must type the mode's phrase (`ARM STAND` or `ARM FLOOR`). The only
+  control path is a Unix socket in a 0700 directory on the Pi that accepts
+  only the same user. There is no network control endpoint and no remote or
+  authenticated arm path in the code (`control::REMOTE_ARM = false`); the
+  engine link carries sensor and motor spikes only.
+- **Arming is gated**: a live brain link, a fresh IMU reading with the body
+  level, both batteries at 7.0 V or more, no latched watchdog or fault, and
+  for floor mode a verified calibration plus a clean stand-mode session.
+- **Arming is gradual**: 1.5 s of beeps, then the legs energise one at a
+  time into a low crouch, then the network's targets blend in over 3 s.
+- **Every command is shaped** before it reaches a servo: clamped to the
+  calibrated per-joint limits, then velocity and acceleration limited
+  (stand mode 120 deg/s, floor mode 240 deg/s), independent of the network
+  and the link. A final range check converts nothing outside 0..180 servo
+  degrees.
+- **Automatic stops** (all tested, see "Tests" below):
+
+  | Trigger | Default | Action |
+  |---|---|---|
+  | Operator (`estop`, Enter in the run console, Ctrl-C, SIGTERM) | at once | relax |
+  | E-stop button (optional GPIO, off by default) | pressed | relax |
+  | Brain link silent (dead-man) | 200 ms | floor: sit, then relax; stand: relax |
+  | Brain link fault (closed, wrong width) | at once | as above |
+  | Battery low (servo or Pi pack) | < 6.4 V for 1 s | as above |
+  | Battery reading stale | 3 s | as above |
+  | Command out of range | > limit + 10 deg for 40 ms | as above |
+  | Non-finite command | at once | as above |
+  | Tilt | stand 12 deg, floor 35 deg | relax |
+  | Free fall | < 0.35 g for 60 ms | relax |
+  | IMU stale | 200 ms | relax |
+  | Control loop late | 200 ms | relax |
+  | Hardware thread: control loop silent | 200 ms | relax every servo itself, latch |
+  | Servo bus fault | at once | relax, latch |
+
+  "Relax" turns every servo output off: the legs go limp and a standing
+  robot drops onto its belly (about 10 cm). "Sit" lowers the robot into the
+  crouch over 3 s, then relaxes. A stop latches until `aarnn-freenove reset`,
+  which only returns to disarmed.
+- **The physical backstop is the battery switch.** The software cannot help
+  if the whole Pi freezes or the process is stopped by the kernel: the
+  PCA9685s keep generating the last pulses on their own. The hardware
+  thread's watchdog covers a stalled control loop, not a frozen machine.
+  Keep a hand within reach of the LOAD (servo) battery switch whenever the
+  servos are energised. A physical e-stop switch in the servo battery lead
+  is the recommended hardware upgrade; a GPIO input hook for a button is
+  already in place (`--estop-gpio`, off by default).
+
+## 0. What you need
+
+- The robot, both 2S battery packs charged (the kit has no on-board
+  charging; charge the cells in an external charger).
+- A stand: a box or block about 10 cm x 10 cm across and at least 15 cm
+  tall, under the centre of the body, so that every leg can swing through its
+  whole range without touching anything. Calibration and stand mode happen
+  on it.
+- A laptop on the same LAN, a multimeter, 1 m x 1 m of clear flat floor for
+  the last stage.
+- The engine host (laptop or a cluster node) with this repository built.
+
+## 1. Power on and join the LAN
+
+1. Use the Freenove image or Raspberry Pi OS (64-bit) on the Pi 4.
+2. Configure Wi-Fi and SSH (Raspberry Pi Imager's advanced options, or
+   `sudo raspi-config` on a console).
+3. Enable I2C: `sudo raspi-config` -> Interface Options -> I2C, then check
+   `/boot/firmware/config.txt` (older images: `/boot/config.txt`) contains
+   `dtparam=i2c_arm=on` and `dtparam=i2c_arm_baudrate=400000`. Reboot.
+4. Switch on the CTRL (Pi) battery first, then LOAD (servos).
+
+## 2. Identify the robot and give it a name
+
+1. On the Pi: `hostname -I` and `ip link show wlan0` (note the IP and MAC).
+2. Choose a host name, for example `hexapod-01`, and set it with
+   `sudo hostnamectl set-hostname hexapod-01`.
+3. Until the swarmhpc follow-up adds a dnsmasq and inventory entry for the
+   robot (a separate change, not part of this work), reach it by IP or
+   `hexapod-01.local`.
+
+## 3. Stop the stock Freenove server
+
+The stock server (`Code/Server/main.py`) is started at desktop login by
+`~/.config/autostart/start.desktop`, which runs `~/start.sh` (`sudo python
+main.py`). It drives the same servos and must not run alongside the bridge.
+
+```bash
+mkdir -p ~/freenove-disabled
+mv ~/.config/autostart/start.desktop ~/freenove-disabled/   # stop autostart
+ps -eo pid,args | grep "[m]ain.py"                           # find it
+sudo kill <PID>                                              # stop it by PID
+sudo reboot
+```
+
+After the reboot, check nothing runs and every chip answers:
+
+```bash
+ps -eo pid,args | grep "[m]ain.py"     # no output
+sudo apt list --installed i2c-tools    # if missing: sudo apt install i2c-tools
+sudo i2cdetect -y 1                    # expect 40, 41, 48, 68
+```
+
+If 48 is missing and 4f is present, the board carries the older PCF8591
+ADC, which this bridge does not read: battery readings will fail and the
+robot will refuse to arm. Report it; do not work around it.
+
+## 4. Build and deploy
+
+The crate's dependencies are small. First check the Pi's C library:
+`ldd --version` on the Pi (Raspberry Pi OS Bookworm ships glibc 2.36,
+Trixie 2.41).
+
+**A. Cross-compile on the laptop**, only when the Pi has glibc 2.39 or
+newer. The `aarch64-unknown-linux-gnu` Rust target and
+`aarch64-linux-gnu-gcc` were present on the build laptop, and this build was
+checked on 17 Dec (4.4 MB binary). That binary needs `GLIBC_2.39`, for the
+pidfd process calls that Rust's standard library links against the laptop's
+newer cross C library. On Bookworm it fails at start with `version
+GLIBC_2.39 not found`: use route B there. If the linker is missing, install
+your distribution's `gcc-aarch64-linux-gnu` package.
+
+```bash
+CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc \
+  cargo build --release -p aarnn-body-freenove --features rpi \
+  --target aarch64-unknown-linux-gnu
+scp target/aarch64-unknown-linux-gnu/release/aarnn-freenove pi@hexapod-01.local:~/
+```
+
+**B. Build on the Pi** (the default on Bookworm; about 10 to 20 minutes
+on a Pi 4):
+
+```bash
+curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
+git clone <this repository> && cd aarnn_rust
+cargo build --release -p aarnn-body-freenove --features rpi
+cp target/release/aarnn-freenove ~/
+```
+
+Then on the Pi: `~/aarnn-freenove --help`, `~/aarnn-freenove contract`
+(prints the digests, the provenance of every sensory channel and the
+joint-to-servo map) and `~/aarnn-freenove relax` (all servo outputs off).
+
+## 5. Calibrate (on the stand)
+
+The calibration file lives in `~/.local/state/aarnn-freenove/` with the
+stand acceptance and the control socket. Its digest is written into every
+recording; changing it requires a new stand session before floor mode.
+
+```bash
+./aarnn-freenove calibrate init        # documented defaults, all unverified
+./aarnn-freenove calibrate battery --load-v <V> --pi-v <V>
+./aarnn-freenove calibrate imu
+./aarnn-freenove calibrate jog
+./aarnn-freenove calibrate show        # "floor ready: Ok(())" when complete
+```
+
+- **battery**: measure each pack at its terminals with the multimeter and
+  pass the readings. The two ADC channels must agree within 5 %.
+- **imu**: place the robot level and still, press Enter; lift the head end
+  30 to 45 degrees and hold, press Enter. The tool derives the sensor-to-body
+  axes and the gyro bias and asks before saving.
+- **jog** (robot on the stand, type `CALIBRATE ON STAND`). The twin's zero
+  pose, `pose calib`, is: every coxa pointing straight out from its mount
+  (radial), every femur horizontal, every tibia vertical (at right angles
+  to its femur). Work leg by leg:
+  1. `pose calib` (each leg snaps to its zero pose, one leg at a time).
+  2. `sel lf_coxa`, then `off +1` / `off -1` until the joint matches the zero
+     pose. Repeat for all 18 joints (`list` shows them).
+  3. `dir` on every joint: it moves +10 degrees and states what you should
+     see; answer `y`, or `f` if it moved the other way (then re-check the
+     offset).
+  4. `sweep` on every joint: it moves slowly to the lower limit, the upper
+     limit and back to zero. Answer `y` only if nothing touched. Tighten a
+     limit with `min <deg>` or `max <deg>` and sweep again.
+  5. `verify directions`, `verify offsets`, `verify limits`, `save`, `quit`.
+  Ctrl-C at any time relaxes every servo within 200 ms.
+
+## 6. Start a brain
+
+The brain speaks the strict AER1 reference protocol of
+`examples/nn_tcp_server.rs`. Its endpoint must be a loopback address on the
+machine running the bridge: reach a remote engine through an SSH tunnel.
+
+On the engine host:
+
+```bash
+# The builder needs the root network.json template and the depth probe,
+# which in turn needs the growth3d and morpho features.
+cargo build --release --features ui,robot_io,growth3d,morpho \
+  --example celegans_depth_probe --example nn_tcp_server
+python3 scripts/build_hexapod_cpg_network_json.py \
+  --output target/qa/hexapod_cpg.json --config-out target/qa/hexapod_cpg.config.json
+./target/release/aarnn-freenove brain-file --port 7071 --brain-id hexapod-01 --out brain.json
+NM_AER_REFERENCE_CONTRACT=brain.json ./target/release/examples/nn_tcp_server \
+  --tcp 127.0.0.1:7071 --model aarnn --learning aarnn \
+  --config target/qa/hexapod_cpg.config.json \
+  --network target/qa/hexapod_cpg.json
+```
+
+On the Pi: copy `brain.json` across and open the tunnel in its own
+terminal: `ssh -N -L 7071:127.0.0.1:7071 <user>@<engine-host>`.
+
+A brain grown on the twin connects the same way; only the network file
+changes.
+
+## 7. Shadow mode (actuators off)
+
+Terminal 1 (the run console; Enter = e-stop, `q` = disarm and quit):
+
+```bash
+./aarnn-freenove run --brain brain.json --record ~/hexapod-runs
+```
+
+Terminal 2:
+
+```bash
+./aarnn-freenove status          # link ready, IMU, batteries, attitude
+./aarnn-freenove shadow on       # commands computed and logged, never sent
+./aarnn-freenove status          # recent_events lists any would-be stops
+./aarnn-freenove shadow off
+```
+
+Run a few minutes. The recording's `shadow_q` holds what would have been
+commanded. To compare with the twin driven by exactly the same brain
+outputs (see "Sim-to-real" below), run the twin against `replay-brain`.
+
+## 8. Stand mode
+
+Robot on the stand, feet clear. In terminal 2:
+
+```bash
+./aarnn-freenove arm --mode stand
+```
+
+Expect: 1.5 s of beeps; the legs energise one at a time into the crouch;
+after 1 s the network's targets blend in over 3 s. Watch for any joint
+moving the wrong way or hitting anything: e-stop at once (Enter in
+terminal 1). Let it run at least 60 s without a stop, then:
+
+```bash
+./aarnn-freenove disarm          # stand mode relaxes at once
+./aarnn-freenove accept-stand    # unlocks floor mode for this calibration
+```
+
+## 9. E-stop drill (on the stand, before any floor run)
+
+Arm stand mode before each item and check that every servo goes limp,
+`status` shows `estopped` with the expected reason, and `reset` returns
+to `disarmed`:
+
+1. Enter in the run console (`operator`).
+2. `./aarnn-freenove estop` from terminal 2 (`operator`).
+3. Stop the brain on the engine host, or close the SSH tunnel (`link_loss`
+   or `link_fault`, within 200 ms).
+4. Tilt the stand by more than 12 degrees (`tilt`).
+5. Switch off the LOAD battery: the servos go limp at once by hardware;
+   the bridge then reads the pack as empty and stops (`battery_low`, 1 s).
+6. Ctrl-C in terminal 1: the bridge e-stops, relaxes and exits.
+
+If any item does not behave as described, stop here and report it.
+
+## 10. Supervised floor walking
+
+Only with a verified calibration (`calibrate show`) and an accepted stand
+session. Put the robot on the floor, lying on its belly, in the clear area.
+Stay within reach of the LOAD switch.
+
+```bash
+./aarnn-freenove arm --mode floor
+```
+
+The legs energise into the crouch and the CPG's stance blends in over 3 s;
+the robot rises and walks as the network drives it. `./aarnn-freenove
+disarm` sits the robot down over 3 s, then relaxes. Link loss, a low
+battery or an out-of-range command also sit first; a tilt past 35 degrees,
+free fall or an operator e-stop relax at once.
+
+Keep the first floor runs short (a minute) and recorded.
+
+## 11. Rollback
+
+```bash
+./aarnn-freenove relax                                       # outputs off
+mv ~/freenove-disabled/start.desktop ~/.config/autostart/    # stock autostart back
+sudo reboot
+```
+
+The bridge keeps its state in `~/.local/state/aarnn-freenove/` and its
+recordings where `--record` pointed; delete them to remove all traces. If
+the bridge was installed as a service (below), `sudo systemctl disable --now
+aarnn-freenove` first.
+
+## Optional: run as a service
+
+Starting the bridge at boot is safe because it always starts disarmed;
+arming still needs a person at the robot.
+
+```ini
+# /etc/systemd/system/aarnn-freenove.service
+[Unit]
+Description=AARNN Freenove hexapod bridge (starts disarmed)
+After=network-online.target
+
+[Service]
+User=pi
+ExecStart=/home/pi/aarnn-freenove run --brain /home/pi/brain.json --record /home/pi/hexapod-runs
+ExecStopPost=/home/pi/aarnn-freenove relax
+Restart=on-failure
+
+[Install]
+WantedBy=multi-user.target
+```
+
+## Sim-to-real
+
+- **Recording** (`--record DIR`): `aarnn-freenove-run-v1` JSON lines. The
+  header carries the model and IO digests, the calibration and its digest,
+  the servo model (latency, deadband, backlash, speed), the safety settings
+  and the provenance of every sensory channel. Every row (default every 10th
+  frame, 50 Hz) carries the 38 sensory values with the list of channels fed
+  a neutral value, the joint estimates and a full MuJoCo `qpos`, the
+  supervisor's commands, the decoded network targets, the servo pulses, the
+  IMU, attitude, batteries and sonar, the link counters and the safety
+  events. Every brain reply the robot received is kept (not subsampled).
+- **Kinematic replay in the twin**: rows carry `time_s` and `qpos`, so
+  `aarnn-mujoco --replay RUN.jsonl --video run.mp4` renders a real run in
+  the twin's body (root height and attitude are estimates; there is no
+  odometry).
+- **Dynamic replay**: `aarnn-freenove replay-brain --from RUN.jsonl --port
+  7072` serves the recorded brain outputs over AER1; run the twin against it
+  in lock step with a trace, then `aarnn-freenove compare RUN.jsonl
+  TWIN_TRACE.jsonl` reports per-channel and per-joint error, correlation,
+  best lag and gait frequency. Both bodies then received identical motor
+  commands, so the differences are the body's.
+- The servo parameters in the calibration (`latency_ms` 20, `deadband_deg`
+  0.45, `backlash_deg` 1.0, `speed_dps` 353) are the twin's servo class and
+  are unverified for the kit's servos; the comparison's lag and amplitude
+  are how to measure them.
+
+## What the robot cannot sense (versus the twin)
+
+| Twin channel | Real robot | Value sent |
+|---|---|---|
+| 18 joint angles | no servo feedback: efference copy (command through the servo model), **estimated** | estimate; while a servo is relaxed the last estimate (flagged invalid in recordings) |
+| 6 foot contacts | no foot switches: kinematic estimate (lowest feet within 1 cm on a flat floor, floor mode only), **estimated** | estimate, 0 off the floor |
+| accelerometer x/y/z | MPU-6050, **measured** (the twin also reads body-frame specific force) | measured; neutral (level, at rest) if stale |
+| gyro x/y/z | MPU-6050, **measured** | measured; neutral 0 if stale |
+| camera on/off | Pi camera centre-patch luminance with `--camera`, **measured**; otherwise **unavailable** | the shared event cell; 0 (no event) when unavailable |
+| ultrasonic left/right | one HC-SR04 facing forward feeds both, **measured** | `1 - d/3 m`; 0 (nothing in range) if no echo |
+| needs energy | LOAD pack voltage between 6.4 V (empty) and 8.4 V (full), **measured** proxy | 1 if unread |
+| needs consume | the kit cannot feed itself, **constant** | 0 |
+| needs cue left/right | no food sources in the real room, **unavailable** | 0 |
+
+No channel is dropped and the I/O count is identical to the twin's. A
+neutral value is the twin's reading of a level body at rest with nothing
+nearby, never silence. Recommended hardware additions, each with a hook in
+`sensors::SensorPipeline` that switches the channel to **measured**: foot
+switches (6 GPIO inputs), per-leg servo current sensing (INA219 class), and
+feedback servos with a position output (an ADC per joint).
+
+## Hardware facts relied on
+
+All in `crates/aarnn-body-freenove/data/freenove_hexapod_map.json`, each
+with its source (Freenove's public repository at a pinned commit, and the
+chip datasheets). Freenove's code is CC BY-NC-SA 3.0 and was not copied;
+the drivers are written from the datasheets. Items marked unverified there
+(IMU axis orientation, ADC divider scale, servo-power GPIO 4, servo model)
+are what the calibration steps measure.
+
+## Tests
+
+`cargo test -p aarnn-body-freenove` runs, against the simulated robot: the
+drivers at register level, every stop path above
+(`tests/safety_triggers.rs`), the hexapod CPG network's recorded outputs
+through the whole bridge (`tests/cpg_bridge.rs`: gait commands stay inside
+limits and slew), recording and replay round trips, and the body-contract
+checks. `scripts/qa/test_simulator_content.py` checks the real-robot joint
+map against the twin's joint contract.

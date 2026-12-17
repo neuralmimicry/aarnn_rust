@@ -1,0 +1,32 @@
+# SPDX-FileCopyrightText: masterkiga
+# SPDX-License-Identifier: MIT
+#
+# Licensed under the MIT License. See LICENSE in the project root.
+[package]
+name = "aarnn-body-freenove"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+publish = false
+description = "Real-robot body for the Freenove Big Hexapod (FNK0052): the twin's AER1 body contract, datasheet drivers, a mandatory safety supervisor, calibration, recording and replay"
+
+[features]
+default = []
+# Raspberry Pi hardware (I2C bus 1 and GPIO through rppal). Linux only; it
+# compiles on any Linux host, so CI type-checks it without a robot.
+rpi = ["dep:rppal"]
+
+[dependencies]
+aarnn-aer-legacy = { path = "../aarnn-aer-legacy" }
+aarnn-embodiment = { path = "../aarnn-embodiment" }
+clap = { version = "4.6", features = ["derive"] }
+embedded-hal = "1.0"
+rppal = { version = "0.22", features = ["embedded-hal"], optional = true }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = { version = "1.0", features = ["float_roundtrip"] }
+sha2 = "0.10"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync", "time", "io-util", "io-std", "signal"] }
+
+[[bin]]
+name = "aarnn-freenove"
+path = "src/bin/aarnn-freenove.rs"

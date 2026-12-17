@@ -1,0 +1,366 @@
+// SPDX-FileCopyrightText: masterkiga
+// SPDX-License-Identifier: MIT
+//
+// Licensed under the MIT License. See LICENSE in the project root.
+//! A register-level simulated Freenove control board. `SimBus` answers I2C
+//! transactions like the PCA9685s, the MPU-6050 and the ADS7830 do
+//! (including the datasheet rules the drivers depend on: PRE_SCALE only
+//! while SLEEP, auto-increment only with AI, ALL_LED registers loading every
+//! channel, an asleep IMU reading zero). `SimGpio` stands in for the sonar,
+//! buzzer, servo-power line, e-stop button and camera.
+//!
+//! Tests share `Arc<Mutex<SimWorld>>` with the robot to inject faults (a
+//! NACKing chip, a flat battery, a tilted body, a pressed button) and to read
+//! back the pulses the bridge actually put on the wire.
+use crate::drivers::{ads7830, mpu6050, pca9685};
+use crate::hal::{BoardConfig, BoardGpio, BoardHal, LumaSample, SonarSample};
+use crate::hardware::map;
+use embedded_hal::i2c::{self, ErrorKind, I2c, NoAcknowledgeSource, Operation};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::{Arc, Mutex},
+    time::Instant,
+};
+
+#[derive(Debug)]
+pub struct SimWorld {
+    /// PCA9685 register files by address.
+    pub pca: BTreeMap<u8, [u8; 256]>,
+    pub imu_regs: [u8; 128],
+    /// True specific force and angular velocity in the sensor's axes.
+    pub accel_mps2: [f64; 3],
+    pub gyro_rps: [f64; 3],
+    /// Battery-side volts on each ADC input.
+    pub adc_volts: [f64; 8],
+    pub volts_per_count: f64,
+    /// Sonar: `Some(Some(d))` echo at d m, `Some(None)` no echo, `None` no
+    /// sonar thread.
+    pub sonar: Option<Option<f64>>,
+    pub button: Option<bool>,
+    pub buzzer: bool,
+    /// `None`: no servo-power line configured.
+    pub servo_power: Option<bool>,
+    pub luminance: Option<f64>,
+    /// Addresses that NACK every transaction.
+    pub nack: BTreeSet<u8>,
+    pub transactions: u64,
+    /// Every pulse change put on a leg channel: (time, Freenove channel, us).
+    pub pulse_log: Vec<(Instant, u8, Option<f64>)>,
+    last_pulse: [Option<f64>; 32],
+}
+impl SimWorld {
+    pub fn new() -> Self {
+        let m = map();
+        let mut pca = BTreeMap::new();
+        for b in &m.pca9685.boards {
+            let mut regs = [0u8; 256];
+            regs[pca9685::MODE1 as usize] = 0x11; // power-on: SLEEP | ALLCALL
+            regs[pca9685::MODE2 as usize] = 0x04;
+            regs[pca9685::PRE_SCALE as usize] = 0x1E;
+            for ch in 0..16 {
+                regs[pca9685::LED0_ON_L as usize + 4 * ch + 3] = pca9685::FULL;
+            }
+            pca.insert(b.address, regs);
+        }
+        let mut imu_regs = [0u8; 128];
+        imu_regs[mpu6050::PWR_MGMT_1 as usize] = 0x40;
+        imu_regs[mpu6050::WHO_AM_I as usize] = 0x68;
+        let mut adc_volts = [0.; 8];
+        adc_volts[usize::from(m.adc.load_channel)] = 8.2;
+        adc_volts[usize::from(m.adc.pi_channel)] = 8.2;
+        Self {
+            pca,
+            imu_regs,
+            accel_mps2: [0., 0., mpu6050::G],
+            gyro_rps: [0.; 3],
+            adc_volts,
+            volts_per_count: m.adc.volts_per_count,
+            sonar: Some(None),
+            button: None,
+            buzzer: false,
+            servo_power: None,
+            luminance: None,
+            nack: BTreeSet::new(),
+            transactions: 0,
+            pulse_log: Vec::new(),
+            last_pulse: [None; 32],
+        }
+    }
+    /// Pulse width (us) on a Freenove channel, `None` when no pulses leave
+    /// the chip (channel full off, or the oscillator asleep).
+    pub fn pulse_us(&self, freenove: u8) -> Option<f64> {
+        let (address, ch) = map().board_channel(freenove)?;
+        let regs = self.pca.get(&address)?;
+        if regs[pca9685::MODE1 as usize] & pca9685::MODE1_SLEEP != 0 {
+            return None;
+        }
+        let base = pca9685::LED0_ON_L as usize + 4 * usize::from(ch);
+        let [on_l, on_h, off_l, off_h] =
+            [regs[base], regs[base + 1], regs[base + 2], regs[base + 3]];
+        if off_h & pca9685::FULL != 0 {
+            return None;
+        }
+        let period = pca9685::period_s(25e6, regs[pca9685::PRE_SCALE as usize]);
+        if on_h & pca9685::FULL != 0 {
+            return Some(period * 1e6);
+        }
+        let on = u16::from(on_h & 0x0F) << 8 | u16::from(on_l);
+        let off = u16::from(off_h & 0x0F) << 8 | u16::from(off_l);
+        let width = (i32::from(off) - i32::from(on)).rem_euclid(4096);
+        Some(f64::from(width) / 4096. * period * 1e6)
+    }
+    /// PWM frequency programmed into a board.
+    pub fn pwm_hz(&self, address: u8) -> Option<f64> {
+        let regs = self.pca.get(&address)?;
+        Some(1. / pca9685::period_s(25e6, regs[pca9685::PRE_SCALE as usize]))
+    }
+    fn log_pulses(&mut self) {
+        let now = Instant::now();
+        for ch in 0..32u8 {
+            let p = self.pulse_us(ch);
+            if p != self.last_pulse[usize::from(ch)] {
+                self.last_pulse[usize::from(ch)] = p;
+                self.pulse_log.push((now, ch, p));
+            }
+        }
+    }
+    fn pca_write(&mut self, address: u8, bytes: &[u8]) {
+        let Some(regs) = self.pca.get_mut(&address) else {
+            return;
+        };
+        let Some((&reg, data)) = bytes.split_first() else {
+            return;
+        };
+        let ai = regs[pca9685::MODE1 as usize] & pca9685::MODE1_AI != 0;
+        for (k, &value) in data.iter().enumerate() {
+            let r = if ai { reg.wrapping_add(k as u8) } else { reg };
+            match r {
+                pca9685::PRE_SCALE => {
+                    // Writable only while the oscillator sleeps.
+                    if regs[pca9685::MODE1 as usize] & pca9685::MODE1_SLEEP != 0 {
+                        regs[r as usize] = value;
+                    }
+                }
+                0xFA..=0xFD => {
+                    // ALL_LED_* loads the same byte into every channel.
+                    for ch in 0..16 {
+                        regs[pca9685::LED0_ON_L as usize + 4 * ch + usize::from(r - 0xFA)] = value;
+                    }
+                }
+                _ => regs[r as usize] = value,
+            }
+        }
+    }
+    fn imu_write(&mut self, bytes: &[u8]) {
+        let Some((&reg, data)) = bytes.split_first() else {
+            return;
+        };
+        for (k, &value) in data.iter().enumerate() {
+            let r = usize::from(reg) + k;
+            if r == mpu6050::PWR_MGMT_1 as usize && value & 0x80 != 0 {
+                let who = self.imu_regs[mpu6050::WHO_AM_I as usize];
+                self.imu_regs = [0; 128];
+                self.imu_regs[mpu6050::PWR_MGMT_1 as usize] = 0x40;
+                self.imu_regs[mpu6050::WHO_AM_I as usize] = who;
+            } else if r < 128 && r != mpu6050::WHO_AM_I as usize {
+                self.imu_regs[r] = value;
+            }
+        }
+    }
+    fn imu_read(&self, reg: u8, buffer: &mut [u8]) {
+        let asleep = self.imu_regs[mpu6050::PWR_MGMT_1 as usize] & 0x40 != 0;
+        let afs = (self.imu_regs[mpu6050::ACCEL_CONFIG as usize] >> 3) & 3;
+        let fs = (self.imu_regs[mpu6050::GYRO_CONFIG as usize] >> 3) & 3;
+        let lsb_g = 16384. / f64::from(1u16 << afs);
+        let lsb_dps = [131., 65.5, 32.8, 16.4][usize::from(fs)];
+        let mut data = [0u8; 128];
+        data.copy_from_slice(&self.imu_regs);
+        if !asleep {
+            let words: Vec<i16> = self
+                .accel_mps2
+                .iter()
+                .map(|a| a / mpu6050::G * lsb_g)
+                .chain([(30. - 36.53) * 340.])
+                .chain(self.gyro_rps.iter().map(|w| w.to_degrees() * lsb_dps))
+                .map(|v| v.round().clamp(-32768., 32767.) as i16)
+                .collect();
+            for (i, w) in words.iter().enumerate() {
+                let at = mpu6050::ACCEL_XOUT_H as usize + 2 * i;
+                data[at..at + 2].copy_from_slice(&w.to_be_bytes());
+            }
+        }
+        for (k, b) in buffer.iter_mut().enumerate() {
+            *b = data.get(usize::from(reg) + k).copied().unwrap_or(0);
+        }
+    }
+}
+impl Default for SimWorld {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[derive(Debug)]
+pub struct SimError(ErrorKind);
+impl i2c::Error for SimError {
+    fn kind(&self) -> ErrorKind {
+        self.0
+    }
+}
+
+/// The simulated I2C bus 1.
+pub struct SimBus(pub Arc<Mutex<SimWorld>>);
+impl i2c::ErrorType for SimBus {
+    type Error = SimError;
+}
+impl I2c for SimBus {
+    fn transaction(
+        &mut self,
+        address: u8,
+        operations: &mut [Operation<'_>],
+    ) -> Result<(), Self::Error> {
+        let m = map();
+        let mut w = self.0.lock().unwrap();
+        w.transactions += 1;
+        let known =
+            w.pca.contains_key(&address) || address == m.imu.address || address == m.adc.address;
+        if !known || w.nack.contains(&address) {
+            return Err(SimError(ErrorKind::NoAcknowledge(
+                NoAcknowledgeSource::Address,
+            )));
+        }
+        let mut pointer: Option<u8> = None;
+        for op in operations.iter_mut() {
+            match op {
+                Operation::Write(bytes) => {
+                    pointer = bytes.first().copied();
+                    if w.pca.contains_key(&address) {
+                        w.pca_write(address, bytes);
+                        w.log_pulses();
+                    } else if address == m.imu.address {
+                        w.imu_write(bytes);
+                    }
+                }
+                Operation::Read(buffer) => {
+                    if address == m.imu.address {
+                        w.imu_read(pointer.unwrap_or(0), buffer);
+                    } else if address == m.adc.address {
+                        let ch = ads7830::channel(pointer.unwrap_or(0x84));
+                        let count = (w.adc_volts[usize::from(ch)] / w.volts_per_count)
+                            .round()
+                            .clamp(0., 255.) as u8;
+                        buffer.fill(count);
+                    } else if let Some(regs) = w.pca.get(&address) {
+                        let reg = pointer.unwrap_or(0);
+                        for (k, b) in buffer.iter_mut().enumerate() {
+                            *b = regs[usize::from(reg.wrapping_add(k as u8))];
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The simulated GPIO side.
+pub struct SimGpio(pub Arc<Mutex<SimWorld>>);
+impl BoardGpio for SimGpio {
+    fn sonar(&mut self) -> Option<SonarSample> {
+        let w = self.0.lock().unwrap();
+        w.sonar.map(|distance_m| SonarSample {
+            at: Instant::now(),
+            distance_m,
+        })
+    }
+    fn set_buzzer(&mut self, on: bool) -> Result<(), String> {
+        self.0.lock().unwrap().buzzer = on;
+        Ok(())
+    }
+    fn set_servo_power(&mut self, on: bool) -> Result<bool, String> {
+        let mut w = self.0.lock().unwrap();
+        Ok(match &mut w.servo_power {
+            Some(state) => {
+                *state = on;
+                true
+            }
+            None => false,
+        })
+    }
+    fn estop_button(&mut self) -> Option<bool> {
+        self.0.lock().unwrap().button
+    }
+    fn luminance(&mut self) -> Option<LumaSample> {
+        let w = self.0.lock().unwrap();
+        w.luminance.map(|luminance| LumaSample {
+            at: Instant::now(),
+            luminance,
+        })
+    }
+}
+
+pub type MockRobot = BoardHal<SimBus, SimGpio>;
+
+/// A simulated robot and the handle tests use to inspect and inject.
+pub fn mock_robot() -> (MockRobot, Arc<Mutex<SimWorld>>) {
+    let world = Arc::new(Mutex::new(SimWorld::new()));
+    let hal = BoardHal::new(
+        SimBus(world.clone()),
+        SimGpio(world.clone()),
+        BoardConfig::from_map(map()),
+    )
+    .with_delay(|_| {});
+    (hal, world)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::hal::{RobotHal, ServoOut};
+    #[test]
+    fn the_drivers_bring_the_simulated_board_up_relaxed_at_50_hz() {
+        let (mut hal, world) = mock_robot();
+        // A stock server left channel 16 driving before we started.
+        {
+            let mut w = world.lock().unwrap();
+            let regs = w.pca.get_mut(&0x40).unwrap();
+            regs[0] = 0x20;
+            regs[6..10].copy_from_slice(&[0, 0, 0x33, 0x01]);
+        }
+        assert!(world.lock().unwrap().pulse_us(16).is_some());
+        hal.init().unwrap();
+        let w = world.lock().unwrap();
+        for ch in 0..32 {
+            assert_eq!(w.pulse_us(ch), None, "channel {ch} relaxed after init");
+        }
+        assert!((w.pwm_hz(0x40).unwrap() - 50.03).abs() < 0.01);
+        assert!((w.pwm_hz(0x41).unwrap() - 50.03).abs() < 0.01);
+        drop(w);
+        hal.write_servos(&[
+            (16, ServoOut::PulseUs(1500.)),
+            (31, ServoOut::PulseUs(2000.)),
+        ])
+        .unwrap();
+        let w = world.lock().unwrap();
+        assert!((w.pulse_us(16).unwrap() - 1500.).abs() < 5.);
+        assert!((w.pulse_us(31).unwrap() - 2000.).abs() < 5.);
+        assert_eq!(w.pulse_us(15), None);
+        drop(w);
+        hal.relax_all().unwrap();
+        assert_eq!(world.lock().unwrap().pulse_us(16), None);
+    }
+    #[test]
+    fn imu_and_battery_read_through_the_datasheet_drivers() {
+        let (mut hal, world) = mock_robot();
+        hal.init().unwrap();
+        world.lock().unwrap().gyro_rps = [0.5, -0.25, 1.0];
+        let s = hal.read_imu().unwrap();
+        assert!((s.accel_mps2[2] - mpu6050::G).abs() < 0.01);
+        assert!((s.gyro_rps[0] - 0.5).abs() < 1e-3);
+        assert!((s.gyro_rps[1] + 0.25).abs() < 1e-3);
+        let b = hal.read_battery().unwrap();
+        assert!((b.load_v - 8.2).abs() < 0.06, "{b:?}");
+        world.lock().unwrap().nack.insert(0x68);
+        assert!(hal.read_imu().is_err());
+    }
+}
