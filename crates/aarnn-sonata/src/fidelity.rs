@@ -184,7 +184,7 @@ pub fn estimate(size: &CircuitSize, depth: u8, morph: u8, budget: &ResourceBudge
     };
     let dense_scan_ns = 0.6 * (h * h + h * s);
     let cores = budget.cores.max(1) as f64;
-    let par = cores.powf(0.3);
+    let par = libm::pow(cores, 0.3);
     let mut ns = STEP_OVERHEAD_NS
         + (per_conn_ns * c + per_cell_ns * (h + s + o) + morph_par_ns + dense_scan_ns) / par
         + morph_serial_ns;

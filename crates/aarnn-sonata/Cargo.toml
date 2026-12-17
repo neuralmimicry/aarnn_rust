@@ -25,6 +25,8 @@ sha2 = "0.10"
 hex = "0.4"
 base64 = "0.22"
 rayon = "1"
+# Transcendentals with the same last bit on every host (as in aarnn_rust).
+libm = "0.2"
 
 [dev-dependencies]
 tempfile = "3"

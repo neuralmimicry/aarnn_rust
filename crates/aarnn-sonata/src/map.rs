@@ -998,7 +998,7 @@ fn write_snapshot_impl<W: Write>(
             // ring around the circuit, deterministic by index.
             None => {
                 let a = k as f64 / n_cells * std::f64::consts::TAU;
-                [0.97 * a.cos(), 0.97 * a.sin(), 0.0]
+                [0.97 * libm::cos(a), 0.97 * libm::sin(a), 0.0]
             }
         })
         .collect();
@@ -1073,7 +1073,7 @@ fn write_snapshot_impl<W: Write>(
                 .collect();
             let r: Vec<f64> = (0..3)
                 .map(|k| {
-                    let var = v.iter().map(|&p| (pos[p][k] - c[k]).powi(2)).sum::<f64>() / nn;
+                    let var = v.iter().map(|&p| crate::sq(pos[p][k] - c[k])).sum::<f64>() / nn;
                     (2.0 * var.sqrt()).max(0.02)
                 })
                 .collect();

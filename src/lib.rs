@@ -406,7 +406,11 @@ mod libm_model_path_tests {
     /// into the library, scanned like `src/` (their files named
     /// `<path>/<file>`). Every `path = "..."` dependency in Cargo.toml is
     /// here or in [`EXEMPT_CRATES`].
-    const SCANNED_CRATES: [&str; 2] = ["crates/aarnn-aer-legacy", "crates/nm-gpu"];
+    const SCANNED_CRATES: [&str; 3] = [
+        "crates/aarnn-aer-legacy",
+        "crates/aarnn-sonata",
+        "crates/nm-gpu",
+    ];
 
     /// Path dependencies outside the scan, with the reason.
     const EXEMPT_CRATES: [(&str, &str); 4] = [
