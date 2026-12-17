@@ -13,6 +13,7 @@
 
 use super::*;
 use aarnn_rust::service_access::access_at_least;
+use std::net::SocketAddr;
 use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
 
 /// Temporary directory removed when the test ends.
@@ -52,6 +53,10 @@ struct GatewayOptions {
     export_mirror_activity: bool,
     /// Peer gateways to read mirror state from (`--mirror-activity-peers`).
     mirror_activity_peers: Vec<String>,
+    /// Authentication off (`--auth-mode none`).
+    auth_none: bool,
+    /// The agent routes' view of the bind; `None`: loopback with auth.
+    agentic_exposure: Option<agentic::Exposure>,
 }
 
 /// A web UI gateway served from [`build_app`] on `127.0.0.1:<ephemeral>`.
@@ -107,7 +112,11 @@ impl TestGateway {
             default_node: None,
             default_runtime_user: None,
             auth: AuthConfig {
-                mode: AuthMode::Local,
+                mode: if options.auth_none {
+                    AuthMode::None
+                } else {
+                    AuthMode::Local
+                },
                 users_file: root.0.join("users.json").display().to_string(),
                 allow_signup: false,
                 session_ttl_secs: 3600,
@@ -143,7 +152,11 @@ impl TestGateway {
             )),
             fpv_job_root: root.0.join("fpv-jobs"),
             tenancy,
-            agentic: agentic::AgenticState::for_tests(),
+            agentic: options
+                .agentic_exposure
+                .clone()
+                .map(agentic::AgenticState::for_tests_with)
+                .unwrap_or_else(agentic::AgenticState::for_tests),
         });
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
@@ -1334,7 +1347,7 @@ async fn experiment_chat_runs_a_confirmed_experiment_for_its_owner_only() {
             &Method::POST,
             "/api/agentic/approvals",
             Some(&alice),
-            Some(json!({"tool": "experiment_submit", "args": {"spec": short_iv_spec(Some("webots"))}})),
+            Some(json!({"tool": "experiment_submit", "args": {"spec": short_iv_spec(Some("webots"))}, "session": "alice-chat-1"})),
         )
         .await;
     assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
@@ -1345,7 +1358,7 @@ async fn experiment_chat_runs_a_confirmed_experiment_for_its_owner_only() {
         .header("authorization", "Bearer agent-token")
         .header("content-type", "application/json")
         .body(
-            json!({"tool": "experiment_submit", "args": {"spec": short_iv_spec(Some("real_hexapod"))}})
+            json!({"tool": "experiment_submit", "args": {"spec": short_iv_spec(Some("real_hexapod"))}, "session": "alice-chat-1"})
                 .to_string(),
         )
         .send()
@@ -1364,10 +1377,189 @@ async fn experiment_chat_runs_a_confirmed_experiment_for_its_owner_only() {
                 &Method::POST,
                 "/api/agentic/approvals",
                 Some(&alice),
-                Some(json!({"tool": "experiment_submit", "args": {"spec": short_iv_spec(Some("real_hexapod"))}})),
+                Some(json!({"tool": "experiment_submit", "args": {"spec": short_iv_spec(Some("real_hexapod"))}, "session": "alice-chat-1"})),
             )
             .await;
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
     }
+    gateway.state.runtime.shutdown().await;
+}
+
+/// A request to the gateway with optional extra headers and a JSON body.
+async fn agent_request(
+    gateway: &TestGateway,
+    method: reqwest::Method,
+    path: &str,
+    headers: &[(&str, &str)],
+    body: Option<Value>,
+) -> (u16, Value) {
+    let mut request = gateway
+        .http
+        .request(method, format!("{}{path}", gateway.base));
+    for (name, value) in headers {
+        request = request.header(*name, *value);
+    }
+    if let Some(body) = body {
+        request = request
+            .header("content-type", "application/json")
+            .body(body.to_string());
+    }
+    let response = request.send().await.expect("send request");
+    let status = response.status().as_u16();
+    let text = response.text().await.unwrap_or_default();
+    (
+        status,
+        serde_json::from_str(&text).unwrap_or(Value::String(text)),
+    )
+}
+
+/// Review finding 3: with authentication off on a reachable bind, nobody
+/// can mint approvals or act through the agent routes, whatever
+/// `x-nm-runtime-user` claims; reading works, as one anonymous caller.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn agent_routes_are_read_only_without_auth_on_a_reachable_bind() {
+    use ::reqwest::Method as M;
+    let gateway = TestGateway::start(GatewayOptions {
+        auth_none: true,
+        agentic_exposure: Some(agentic::Exposure::with_hosts(
+            Some(SocketAddr::from(([10, 0, 0, 5], 8080))),
+            false,
+            Vec::new(),
+        )),
+        ..GatewayOptions::default()
+    })
+    .await;
+    let alice = [("x-nm-runtime-user", "alice")];
+    let refused = [
+        (
+            M::POST,
+            "/api/agentic/approvals",
+            Some(
+                json!({"tool": "runs_admin_cancel", "args": {"tenant": "bob", "experiment_id": "exp-1"}, "session": "s1"}),
+            ),
+        ),
+        (
+            M::POST,
+            "/api/agentic/chat/s1",
+            Some(json!({"message": "hi"})),
+        ),
+        (
+            M::PUT,
+            "/api/agentic/chat/s1/form",
+            Some(json!({"value": short_iv_spec(None)})),
+        ),
+        (
+            M::POST,
+            "/api/agentic/chat/s1/run",
+            Some(json!({"confirm_estimate_digest": "sha256:x"})),
+        ),
+        (M::DELETE, "/api/agentic/chat/s1", None),
+        (M::POST, "/api/experiments/exp-1/cancel", None),
+        (
+            M::POST,
+            "/api/agentic/tools/experiment_submit",
+            Some(json!({"spec": short_iv_spec(None), "confirm_estimate_digest": "sha256:x"})),
+        ),
+        (
+            M::POST,
+            "/api/agentic/tools/runs_admin_cancel",
+            Some(json!({"tenant": "bob", "experiment_id": "exp-1", "approval_token": "t"})),
+        ),
+    ];
+    for (method, path, body) in refused {
+        let (status, body) = agent_request(&gateway, method.clone(), path, &alice, body).await;
+        assert_eq!(status, 403, "{method} {path}: {body}");
+    }
+    let (status, tools) = agent_request(&gateway, M::GET, "/api/agentic/tools", &alice, None).await;
+    assert_eq!(status, 200, "{tools}");
+    let names: Vec<&str> = tools["tools"]
+        .as_array()
+        .expect("tools")
+        .iter()
+        .filter_map(|t| t["name"].as_str())
+        .collect();
+    assert!(names.contains(&"experiment_list"), "{names:?}");
+    assert!(
+        !names
+            .iter()
+            .any(|n| matches!(*n, "experiment_submit" | "runs_admin_cancel")),
+        "{names:?}"
+    );
+    let (status, config) = agent_request(&gateway, M::GET, "/api/agentic/chat", &alice, None).await;
+    assert_eq!(status, 200, "{config}");
+    assert_eq!(config["enabled"], false);
+    gateway.state.runtime.shutdown().await;
+}
+
+/// Review findings 3 and 4: on a loopback bind without authentication (a
+/// developer's machine) the agent routes refuse foreign host names and
+/// browser origins (DNS rebinding), keep `x-nm-runtime-user` tenants apart,
+/// and refuse bodies over the agent cap before parsing them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn agent_routes_on_loopback_refuse_foreign_hosts_and_large_bodies() {
+    use ::reqwest::Method as M;
+    let gateway = TestGateway::start(GatewayOptions {
+        auth_none: true,
+        agentic_exposure: Some(agentic::Exposure::with_hosts(
+            Some(SocketAddr::from(([127, 0, 0, 1], 8080))),
+            false,
+            Vec::new(),
+        )),
+        ..GatewayOptions::default()
+    })
+    .await;
+    let tools = "/api/agentic/tools";
+    for (headers, expected) in [
+        (vec![], 200),
+        (
+            vec![
+                ("host", "localhost:8080"),
+                ("origin", "http://localhost:8080"),
+            ],
+            200,
+        ),
+        (vec![("host", "[::1]:8080")], 200),
+        (vec![("host", "attacker.example")], 403),
+        (vec![("host", "attacker.example:8080")], 403),
+        (
+            vec![
+                ("host", "127.0.0.1:8080"),
+                ("origin", "http://attacker.example"),
+            ],
+            403,
+        ),
+        (vec![("host", "127.0.0.1:8080"), ("origin", "null")], 403),
+    ] {
+        let (status, body) = agent_request(&gateway, M::GET, tools, &headers, None).await;
+        assert_eq!(status, expected, "{headers:?}: {body}");
+    }
+
+    let chat = "/api/agentic/chat/dev-1";
+    let alice = [("x-nm-runtime-user", "alice")];
+    let bob = [("x-nm-runtime-user", "bob")];
+    let (status, form) = agent_request(
+        &gateway,
+        M::PUT,
+        &format!("{chat}/form"),
+        &alice,
+        Some(json!({ "value": short_iv_spec(None) })),
+    )
+    .await;
+    assert_eq!(status, 200, "{form}");
+    let (_, mine) = agent_request(&gateway, M::GET, chat, &alice, None).await;
+    assert_eq!(mine["estimate"]["runs"], 2, "{mine}");
+    let (_, theirs) = agent_request(&gateway, M::GET, chat, &bob, None).await;
+    assert!(theirs["estimate"].is_null(), "{theirs}");
+
+    let huge = json!({"value": {"info": {"title": "x".repeat(agentic::MAX_BODY_BYTES)}}});
+    let (status, body) = agent_request(
+        &gateway,
+        M::PUT,
+        &format!("{chat}/form"),
+        &alice,
+        Some(huge),
+    )
+    .await;
+    assert_eq!(status, 413, "{body}");
     gateway.state.runtime.shutdown().await;
 }

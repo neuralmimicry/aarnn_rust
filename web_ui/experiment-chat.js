@@ -248,6 +248,7 @@
         const approval = await api("POST", "/api/agentic/approvals", {
           tool: "experiment_submit",
           args: { spec: state.form.value, confirm_estimate_digest: digest },
+          session: state.session,
         });
         body.approval_token = approval.approval_token;
       } catch (error) {
@@ -410,8 +411,12 @@
   async function newChat() {
     try {
       await api("DELETE", `/api/agentic/chat/${state.session}`);
-    } catch (_) {
-      /* the old session ages out */
+    } catch (error) {
+      if (error.status === 409) {
+        addEntry({ role: "notice", text: "The assistant is still answering; start a new chat when it has finished." });
+        return;
+      }
+      /* otherwise the old session ages out */
     }
     sessionStorage.removeItem(SESSION_KEY);
     state.session = sessionId();

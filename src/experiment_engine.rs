@@ -279,6 +279,20 @@ fn set_modulators(runner: &mut Runner, levels: &[Option<f64>; 4]) {
 /// A forced spike drives the membrane well past threshold for one step.
 const FORCED_SPIKE_MV: f64 = 60.0;
 
+/// Ends the run once its recordings reach the job's result budget (the
+/// program stops recording there, so memory stays bounded).
+fn result_budget(program: &RunProgram) -> Result<(), ExperimentError> {
+    if program.result_budget_exceeded() {
+        Err(ExperimentError::QuotaExceeded {
+            run: program.index,
+            resource: "result bytes".into(),
+            limit: program.recorded_bytes() as f64,
+        })
+    } else {
+        Ok(())
+    }
+}
+
 fn run_blocking(
     program: &mut RunProgram,
     runner: &mut Runner,
@@ -333,6 +347,7 @@ fn run_blocking(
                     limit: quota_cpu_s,
                 });
             }
+            result_budget(program)?;
         }
         let in_experiment = global >= program.development_steps;
         let step = global.saturating_sub(program.development_steps);
@@ -405,7 +420,7 @@ fn run_blocking(
         }
     }
     control.progress(total, total);
-    Ok(())
+    result_budget(program)
 }
 
 impl RunnerExecutor {
@@ -569,6 +584,7 @@ impl RunExecutor for RunnerExecutor {
                     job.resolved.descriptor.dt_ms,
                     &|_| rheobase,
                 );
+                program.set_result_budget(job.max_result_bytes);
                 run_blocking(
                     &mut program,
                     &mut runner,
@@ -685,7 +701,10 @@ mod tests {
             })
             .await
             .unwrap();
-            let results = service.results("t", &receipt.experiment_id, true).unwrap();
+            let results = service
+                .results("t", &receipt.experiment_id, true)
+                .await
+                .unwrap();
             assert_eq!(results.status.state, ExperimentState::Completed);
             assert_eq!(results.runs.len(), 2);
             let v = &results.runs[1].traces["soma_v"];

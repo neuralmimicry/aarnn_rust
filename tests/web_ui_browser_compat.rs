@@ -418,6 +418,8 @@ fn experiment_chat_is_shipped_safely_for_web_and_native_clients() {
     // Running is bound to the estimate the person saw.
     assert!(chat.contains("confirm_estimate_digest"));
     assert!(chat.contains("/api/agentic/approvals"));
+    // Approvals are bound to the chat session the run comes from.
+    assert!(chat.contains("session: state.session"));
     // The desktop panel does its HTTP on worker threads.
     let native = read_asset("src/ui/experiment_chat.rs");
     assert!(native.contains("std::thread::Builder::new()"));
