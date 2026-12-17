@@ -240,16 +240,57 @@ fn human_only(caller: &Caller) -> Result<(), ToolError> {
     }
 }
 
-fn fence(name: &str, value: &Value, max: usize) -> String {
-    let mut text = serde_json::to_string(value).unwrap_or_default();
-    if text.len() > max {
-        let mut cut = max;
-        while !text.is_char_boundary(cut) {
-            cut -= 1;
+/// Collects at most `max` bytes, then makes the serialiser stop.
+struct Capped {
+    bytes: Vec<u8>,
+    max: usize,
+    full: bool,
+}
+
+impl std::io::Write for Capped {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let room = self.max - self.bytes.len();
+        if buf.len() > room {
+            self.bytes.extend_from_slice(&buf[..room]);
+            self.full = true;
+            return Err(std::io::Error::other("tool result cap reached"));
         }
-        text.truncate(cut);
+        self.bytes.extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// The first `max` bytes of `value`'s JSON. Serialisation stops at the
+/// cap, so a large tool result costs about `max` bytes of work.
+fn capped_json(value: &Value, max: usize) -> String {
+    let mut out = Capped {
+        bytes: Vec::with_capacity(max.min(64 * 1024)),
+        max,
+        full: false,
+    };
+    let _ = serde_json::to_writer(&mut out, value);
+    let mut text = match String::from_utf8(out.bytes) {
+        Ok(text) => text,
+        // The cut fell inside a character: drop the partial character.
+        Err(error) => {
+            let valid = error.utf8_error().valid_up_to();
+            let mut bytes = error.into_bytes();
+            bytes.truncate(valid);
+            String::from_utf8(bytes).unwrap_or_default()
+        }
+    };
+    if out.full {
         text.push_str("…(truncated)");
     }
+    text
+}
+
+fn fence(name: &str, value: &Value, max: usize) -> String {
+    let text = capped_json(value, max);
     // No tag can be opened or closed from inside the block, whatever its
     // case or spacing: `<` only occurs inside JSON strings, where `\u003c`
     // is the same character.
@@ -572,9 +613,19 @@ impl ChatManager {
                         map.insert("form_id".into(), json!(form));
                     }
                     let result = self.registry.call(&caller, &name, arguments.clone()).await;
-                    let (ok, value, summary) = match &result {
-                        Ok(outcome) => (true, outcome.value.clone(), outcome.text.clone()),
-                        Err(error) => (false, error.to_value(), error.to_string()),
+                    // Fenced straight from the outcome (no copy of a large
+                    // value; serialisation stops at the cap).
+                    let (ok, fenced, summary) = match &result {
+                        Ok(outcome) => (
+                            true,
+                            fence(&name, &outcome.value, self.config.max_tool_chars),
+                            outcome.text.clone(),
+                        ),
+                        Err(error) => (
+                            false,
+                            fence(&name, &error.to_value(), self.config.max_tool_chars),
+                            error.to_string(),
+                        ),
                     };
                     tracing::debug!(tool = %name, ok, "experiment chat tool step");
                     entries.push(ChatEntry {
@@ -589,10 +640,7 @@ impl ChatManager {
                         serde_json::to_string(&json!({"name": name, "arguments": arguments}))
                             .unwrap_or_default(),
                     ));
-                    messages.push(ModelMessage::new(
-                        "user",
-                        fence(&name, &value, self.config.max_tool_chars),
-                    ));
+                    messages.push(ModelMessage::new("user", fenced));
                     if matches!(result, Err(ToolError::Policy(_))) {
                         messages.push(ModelMessage::new(
                             "user",
@@ -654,6 +702,25 @@ mod tests {
         assert!(!inner.contains('<'), "{inner}");
         let back: Value = serde_json::from_str(inner).expect("still JSON");
         assert_eq!(back, hostile, "the data itself is unchanged");
+    }
+
+    /// Review round 2, E: the fence stops serialising at its cap instead of
+    /// serialising the whole result first, and never splits a character.
+    #[test]
+    fn fencing_stops_at_the_cap() {
+        let large = json!({"values": vec![1.25f64; 500_000]});
+        let started = std::time::Instant::now();
+        let text = capped_json(&large, 1000);
+        assert!(started.elapsed() < std::time::Duration::from_millis(200));
+        assert!(text.ends_with("…(truncated)"));
+        assert!(text.len() <= 1000 + "…(truncated)".len());
+        let wide = json!({"name": "é".repeat(100)});
+        for max in 1..40 {
+            let text = capped_json(&wide, max);
+            let body = text.trim_end_matches("…(truncated)");
+            assert!(body.len() <= max);
+        }
+        assert_eq!(capped_json(&json!({"a": 1}), 1000), r#"{"a":1}"#);
     }
 }
 

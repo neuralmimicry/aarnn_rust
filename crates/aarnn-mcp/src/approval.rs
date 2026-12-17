@@ -10,14 +10,29 @@
 //! the canonical arguments without approval fields, and the target
 //! tenant) and for the session the approved call will come from. The agent
 //! passes the token back with the call. The verifier checks the HMAC, the
-//! expiry, the operation hash, the session, and that the token was not used
-//! before.
+//! expiry, the operation hash, the session, that the call comes from the
+//! person who approved (the same authenticated principal), and that the
+//! token was not used before.
+//!
+//! Sessions are issued by the server, never chosen by the client: the MCP
+//! session id from `initialize` (the transport only routes ids it issued,
+//! and the web UI binds each to the principal that opened it), a session
+//! the web UI issues for a forwarding stdio server, or the person's own
+//! chat session.
 //!
 //! A token is reserved while the approved operation runs and consumed only
 //! when the operation succeeds, so a call that fails (for example because
 //! the estimate changed) leaves the approval usable. The used-token set
 //! lives in memory, so tokens issued before this process started are
 //! refused: a restart cannot make a used approval usable again.
+//!
+//! Known limits until Conductor's `agent_approvals` (estate plan M2): the
+//! used-token set is per process, so with several replicas sharing one
+//! key a token could be used once on each replica within its life (at
+//! most 15 minutes, 5 by default); and restarts are detected with the
+//! wall clock, so a clock stepped back across a restart could let a token
+//! issued just before it pass the issued-before-restart check (it still
+//! expires and is single use within the process).
 //!
 //! Without `NM_AARNN_MCP_APPROVAL_KEY` (at least 32 bytes) every tool that
 //! needs a human approval is refused (fail closed). Conductor's
@@ -99,6 +114,9 @@ pub enum ApprovalError {
     WrongOperation,
     #[error("the approval is for a different session")]
     WrongSession,
+    /// The call does not come from the person who approved.
+    #[error("the approval was given by a different account")]
+    WrongPrincipal,
     #[error("the approval was already used")]
     AlreadyUsed,
     #[error("too many approvals are outstanding; try again in a few minutes")]
@@ -269,6 +287,7 @@ impl ApprovalVerifier {
         token: Option<&str>,
         op: &str,
         session: Option<&str>,
+        principal: &str,
     ) -> Result<Claims, ApprovalError> {
         let key = self.key.as_ref().ok_or(ApprovalError::NotConfigured)?;
         let token = token
@@ -300,19 +319,24 @@ impl ApprovalVerifier {
         if session != Some(claims.session.as_str()) {
             return Err(ApprovalError::WrongSession);
         }
+        if claims.by != principal {
+            return Err(ApprovalError::WrongPrincipal);
+        }
         Ok(claims)
     }
 
-    /// Verifies a token for `op` from `session` and holds it for the
-    /// operation. Commit the reservation when the operation succeeded;
-    /// dropping it lets the person's approval be used for another try.
+    /// Verifies a token for `op` from `session` of `principal` (who must be
+    /// the person who approved) and holds it for the operation. Commit the
+    /// reservation when the operation succeeded; dropping it lets the
+    /// person's approval be used for another try.
     pub fn reserve(
         &self,
         token: Option<&str>,
         op: &str,
         session: Option<&str>,
+        principal: &str,
     ) -> Result<Reservation<'_>, ApprovalError> {
-        let claims = self.check(token, op, session)?;
+        let claims = self.check(token, op, session, principal)?;
         let mut used = self.lock();
         if used.consumed.contains_key(&claims.id) || used.in_flight.contains(&claims.id) {
             return Err(ApprovalError::AlreadyUsed);
@@ -343,8 +367,9 @@ impl ApprovalVerifier {
         token: Option<&str>,
         op: &str,
         session: Option<&str>,
+        principal: &str,
     ) -> Result<Approved, ApprovalError> {
-        Ok(self.reserve(token, op, session)?.commit())
+        Ok(self.reserve(token, op, session, principal)?.commit())
     }
 }
 
@@ -379,17 +404,22 @@ mod tests {
         assert_ne!(op, op_hash("experiment_submit", &json!({"spec": 1}), "bob"));
         let token = v.issue(&op, "alice", "s1", 60).unwrap();
         assert_eq!(
-            v.verify(Some(&token), &op, Some("s2")),
+            v.verify(Some(&token), &op, Some("s2"), "alice"),
             Err(ApprovalError::WrongSession)
         );
         assert_eq!(
-            v.verify(Some(&token), &op, None),
+            v.verify(Some(&token), &op, None, "alice"),
             Err(ApprovalError::WrongSession),
             "a session-bound approval needs that session"
         );
-        assert!(v.verify(Some(&token), &op, Some("s1")).is_ok());
         assert_eq!(
-            v.verify(Some(&token), &op, Some("s1")),
+            v.verify(Some(&token), &op, Some("s1"), "mallory"),
+            Err(ApprovalError::WrongPrincipal),
+            "only the person who approved can use the approval"
+        );
+        assert!(v.verify(Some(&token), &op, Some("s1"), "alice").is_ok());
+        assert_eq!(
+            v.verify(Some(&token), &op, Some("s1"), "alice"),
             Err(ApprovalError::AlreadyUsed)
         );
         assert_eq!(
@@ -399,16 +429,16 @@ mod tests {
         );
         let other = v.issue(&op, "alice", "s1", 60).unwrap();
         assert_eq!(
-            v.verify(Some(&other), "sha256:other", Some("s1")),
+            v.verify(Some(&other), "sha256:other", Some("s1"), "alice"),
             Err(ApprovalError::WrongOperation)
         );
         let mut forged = v.issue(&op, "alice", "s1", 60).unwrap();
         forged.replace_range(0..2, "00");
         assert_eq!(
-            v.verify(Some(&forged), &op, Some("s1")),
+            v.verify(Some(&forged), &op, Some("s1"), "alice"),
             Err(ApprovalError::Invalid)
         );
-        let missing = v.verify(None, &op, Some("s1")).unwrap_err();
+        let missing = v.verify(None, &op, Some("s1"), "alice").unwrap_err();
         assert_eq!(
             missing,
             ApprovalError::Missing {
@@ -421,7 +451,7 @@ mod tests {
         );
         let unconfigured = ApprovalVerifier::new(Some(b"short".to_vec()));
         assert_eq!(
-            unconfigured.verify(Some(&token), &op, Some("s1")),
+            unconfigured.verify(Some(&token), &op, Some("s1"), "alice"),
             Err(ApprovalError::NotConfigured)
         );
     }
@@ -434,20 +464,20 @@ mod tests {
         let op = op_hash("experiment_submit", &json!({"spec": 2}), "alice");
         let token = v.issue(&op, "alice", "s1", 60).unwrap();
         {
-            let held = v.reserve(Some(&token), &op, Some("s1")).unwrap();
+            let held = v.reserve(Some(&token), &op, Some("s1"), "alice").unwrap();
             assert_eq!(
-                v.reserve(Some(&token), &op, Some("s1")).err(),
+                v.reserve(Some(&token), &op, Some("s1"), "alice").err(),
                 Some(ApprovalError::AlreadyUsed),
                 "a reserved approval cannot be used twice at once"
             );
             drop(held);
         }
         // The first try failed and dropped its reservation: usable again.
-        let held = v.reserve(Some(&token), &op, Some("s1")).unwrap();
+        let held = v.reserve(Some(&token), &op, Some("s1"), "alice").unwrap();
         let approved = held.commit();
         assert!(approved.approval_id.starts_with("apr-"));
         assert_eq!(
-            v.reserve(Some(&token), &op, Some("s1")).err(),
+            v.reserve(Some(&token), &op, Some("s1"), "alice").err(),
             Some(ApprovalError::AlreadyUsed)
         );
     }
@@ -459,11 +489,15 @@ mod tests {
         let before = verifier();
         let op = op_hash("runs_admin_cancel", &json!({"experiment_id": "e"}), "bob");
         let token = before.issue(&op, "admin", "s1", 60).unwrap();
-        assert!(before.verify(Some(&token), &op, Some("s1")).is_ok());
+        assert!(
+            before
+                .verify(Some(&token), &op, Some("s1"), "admin")
+                .is_ok()
+        );
         std::thread::sleep(std::time::Duration::from_millis(3));
         let restarted = verifier();
         assert_eq!(
-            restarted.verify(Some(&token), &op, Some("s1")),
+            restarted.verify(Some(&token), &op, Some("s1"), "admin"),
             Err(ApprovalError::IssuedBeforeRestart)
         );
         assert!(

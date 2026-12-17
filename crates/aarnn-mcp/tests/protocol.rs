@@ -382,7 +382,7 @@ async fn a_robot_approval_is_used_only_by_a_submit_that_succeeds() {
     let op = op_hash("experiment_submit", &stale, "gil");
     assert!(
         approvals
-            .reserve(Some(&stale_token), &op, Some("s1"))
+            .reserve(Some(&stale_token), &op, Some("s1"), "gil")
             .is_ok(),
         "the failed submit left the approval usable"
     );
@@ -401,6 +401,18 @@ async fn a_robot_approval_is_used_only_by_a_submit_that_succeeds() {
             .call(&elsewhere, "experiment_submit", call.clone())
             .await,
         Err(ToolError::Approval(ApprovalError::WrongSession))
+    ));
+    // Review round 2, G: in the right session but not the person who
+    // approved (another account of the same tenant).
+    let someone_else = Caller {
+        principal: "gil-colleague".into(),
+        ..person.clone()
+    };
+    assert!(matches!(
+        registry
+            .call(&someone_else, "experiment_submit", call.clone())
+            .await,
+        Err(ToolError::Approval(ApprovalError::WrongPrincipal))
     ));
 
     // The approved, current submission runs once.

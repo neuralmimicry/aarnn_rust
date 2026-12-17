@@ -362,6 +362,10 @@ fn schema_of<T: JsonSchema>() -> Value {
     value
 }
 
+fn internal(message: String) -> ToolError {
+    ToolError::Experiment(ExperimentError::Internal { message })
+}
+
 fn parse<T: DeserializeOwned>(args: Value) -> Result<T, ToolError> {
     let args = if args.is_null() { json!({}) } else { args };
     serde_path_to_error_free(args)
@@ -669,29 +673,6 @@ pub struct ToolRegistry {
     tools: Arc<Vec<ToolSpec>>,
 }
 
-fn truncate_series(value: &mut Value, max: usize) -> bool {
-    let mut truncated = false;
-    match value {
-        Value::Array(items) => {
-            if items.len() > max && items.iter().all(|v| v.is_number()) {
-                items.truncate(max);
-                truncated = true;
-            } else {
-                for item in items {
-                    truncated |= truncate_series(item, max);
-                }
-            }
-        }
-        Value::Object(map) => {
-            for item in map.values_mut() {
-                truncated |= truncate_series(item, max);
-            }
-        }
-        _ => {}
-    }
-    truncated
-}
-
 impl ToolRegistry {
     pub fn new(ctx: ToolContext) -> Self {
         Self {
@@ -976,6 +957,7 @@ impl ToolRegistry {
                             args.approval_token.as_deref(),
                             &op,
                             caller.session.as_deref(),
+                            &caller.principal,
                         )
                         .map_err(ToolError::Approval)?;
                     let mut action = self.action(caller, tool, &raw, Outcome::ApprovalGranted);
@@ -1054,25 +1036,32 @@ impl ToolRegistry {
             }
             "experiment_results" => {
                 let args: ResultsArgs = parse(args)?;
-                let results = service
-                    .results(tenant, &args.experiment_id, args.include_data)
-                    .await?;
-                let mut value = json!(results);
-                let truncated = args.include_data
-                    && truncate_series(
-                        &mut value,
-                        args.max_values.unwrap_or(2000).clamp(10, 100_000) as usize,
-                    );
+                // Series are cut while they are copied (only the kept
+                // values are copied), and the copy is serialised on the
+                // blocking pool, never on an async worker.
+                let (results, truncated) = if args.include_data {
+                    let max = args.max_values.unwrap_or(2000).clamp(10, 100_000) as usize;
+                    service
+                        .results_preview(tenant, &args.experiment_id, max)
+                        .await?
+                } else {
+                    (
+                        service.results(tenant, &args.experiment_id, false).await?,
+                        false,
+                    )
+                };
+                let text = results
+                    .summary
+                    .clone()
+                    .unwrap_or_else(|| format!("{:?}; no results yet.", results.status.state));
+                let mut value = tokio::task::spawn_blocking(move || serde_json::to_value(results))
+                    .await
+                    .map_err(|e| internal(e.to_string()))?
+                    .map_err(|e| internal(e.to_string()))?;
                 if truncated {
                     value["truncated"] = json!(true);
                 }
-                Ok(ToolOutcome {
-                    text: results
-                        .summary
-                        .clone()
-                        .unwrap_or_else(|| format!("{:?}; no results yet.", results.status.state)),
-                    value,
-                })
+                Ok(ToolOutcome { text, value })
             }
             "experiment_summarise" => {
                 let args: ExperimentArgs = parse(args)?;
@@ -1244,7 +1233,12 @@ impl ToolRegistry {
                 let held = self
                     .ctx
                     .approvals
-                    .reserve(Some(&args.approval_token), &op, caller.session.as_deref())
+                    .reserve(
+                        Some(&args.approval_token),
+                        &op,
+                        caller.session.as_deref(),
+                        &caller.principal,
+                    )
                     .map_err(ToolError::Approval)?;
                 // An experiment that is not there leaves the approval unused.
                 let status = service.cancel(&args.tenant, &args.experiment_id)?;

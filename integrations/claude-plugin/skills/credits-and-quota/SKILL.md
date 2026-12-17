@@ -14,7 +14,11 @@ One credit is one reference CPU-hour; memory, GPU time and real-robot minutes
 add to it. Show the estimate's own text and wait for a clear yes.
 
 The estimate is a model fitted to measured runs (its `cost_model_version` and
-`calibration_factor` say which). Actual use can differ; say "about".
+`calibration_factor` say which; the factor follows this account's own runs).
+Actual use can differ; say "about". A submission is never charged more than
+the estimate the person confirmed. If the price has risen by more than 10 %
+since, or the estimate is over an hour old, the server answers
+`estimate_changed`: estimate again, show the new price and ask again.
 
 ## After running
 
@@ -29,6 +33,11 @@ estimated credits. `experiment_results` has each run's wall time.
   multiple of its estimate) and was stopped. Shorten it or split the scan.
 - **Too many runs:** the scan is larger than the server allows; reduce axes
   or values.
+- **Storage full:** the account's queued and running campaigns already hold
+  their share of expanded specs, or an experiment's recordings reached its
+  storage budget and it stopped (`failed`, with the runs done so far and
+  their analyses). Wait for experiments to finish, or record fewer neurons,
+  a coarser sampling interval or fewer runs.
 
 ## Payments
 

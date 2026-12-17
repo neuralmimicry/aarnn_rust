@@ -122,9 +122,10 @@ pub enum HttpGuardError {
     UnauthenticatedNonLoopback(SocketAddr),
 }
 
-/// Estate rule G6: with authentication off, MCP is served on loopback only.
+/// Estate rule G6: with authentication off, MCP is served on loopback only
+/// (an IPv4-mapped IPv6 loopback such as `::ffff:127.0.0.1` counts).
 pub fn guard_bind(addr: SocketAddr, auth_enabled: bool) -> Result<(), HttpGuardError> {
-    if auth_enabled || addr.ip().is_loopback() {
+    if auth_enabled || addr.ip().to_canonical().is_loopback() {
         Ok(())
     } else {
         Err(HttpGuardError::UnauthenticatedNonLoopback(addr))
@@ -225,6 +226,9 @@ mod tests {
     fn unauthenticated_mcp_stays_on_loopback() {
         assert!(guard_bind("127.0.0.1:8080".parse().unwrap(), false).is_ok());
         assert!(guard_bind("[::1]:8080".parse().unwrap(), false).is_ok());
+        assert!(guard_bind("[::ffff:127.0.0.1]:8080".parse().unwrap(), false).is_ok());
+        assert!(guard_bind("[::]:8080".parse().unwrap(), false).is_err());
+        assert!(guard_bind("[::ffff:10.0.0.1]:8080".parse().unwrap(), false).is_err());
         assert!(guard_bind("0.0.0.0:8080".parse().unwrap(), false).is_err());
         assert!(guard_bind("0.0.0.0:8080".parse().unwrap(), true).is_ok());
     }

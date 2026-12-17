@@ -6,11 +6,23 @@
 //!
 //! Only digests are recorded, never arguments or results. R1 actions are
 //! durable: when nmchain is unreachable they wait in a bounded outbox and
-//! are retried. A record nmchain refuses (a 4xx other than 408 or 429) can
-//! never succeed, so it is dead-lettered: logged in full (digests only),
-//! counted and dropped, and never blocks the records behind it. R2 and
-//! above fail closed: the action does not happen unless its audit record
-//! was accepted.
+//! are retried, and once the outbox is full new R1 actions are refused.
+//! R2 and above fail closed: the action does not happen unless its audit
+//! record was accepted.
+//!
+//! How nmchain's answers are read:
+//! - 2xx: recorded.
+//! - 400, 409 or 422 with nmchain's own error body (`{"error": ...}`): the
+//!   record itself is malformed or breaks a ledger rule and can never
+//!   succeed, so it is dead-lettered: logged in full (digests only),
+//!   counted and dropped, and never blocks the records behind it.
+//! - 401 or 403: this server's credentials are wrong or expired. That is a
+//!   configuration fault, not a bad record: records stay in the outbox (so
+//!   the server fails closed once it fills) and an alert is logged and
+//!   counted ([`Auditor::auth_failures`]).
+//! - Anything else (5xx, 404 when the endpoint is off or the URL is wrong,
+//!   408, 429, other 4xx, a 400 without nmchain's body, no answer): the
+//!   ledger is unavailable; records stay in the outbox.
 
 use crate::policy::Risk;
 use serde::{Deserialize, Serialize};
@@ -61,8 +73,61 @@ pub struct AgentAction {
 pub enum AuditError {
     #[error("the audit ledger is unavailable: {0}")]
     Unavailable(String),
+    /// nmchain refused this server's credentials (401/403). Records stay
+    /// queued; operators are alerted.
+    #[error("the audit ledger refused this server's credentials: {0}")]
+    Auth(String),
+    /// nmchain says the record itself is malformed (400/409/422 with its
+    /// error body). Retrying cannot help.
     #[error("the audit ledger refused the record: {0}")]
     Rejected(String),
+}
+
+/// Counters for dashboards and alerts.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuditHealth {
+    pub configured: bool,
+    pub pending: usize,
+    pub dead_lettered: u64,
+    /// 401/403 answers from nmchain since start (alert when it grows).
+    pub auth_failures: u64,
+}
+
+/// Largest error body read from nmchain.
+const ERROR_BODY_LIMIT: usize = 4096;
+
+async fn read_capped(mut response: reqwest::Response, limit: usize) -> Vec<u8> {
+    let mut body = Vec::new();
+    while let Ok(Some(chunk)) = response.chunk().await {
+        let room = limit.saturating_sub(body.len());
+        body.extend_from_slice(&chunk[..chunk.len().min(room)]);
+        if body.len() >= limit {
+            break;
+        }
+    }
+    body
+}
+
+/// Classifies a non-2xx answer from nmchain.
+pub fn classify(status: u16, body: &[u8]) -> AuditError {
+    let label = reqwest::StatusCode::from_u16(status)
+        .map(|s| s.to_string())
+        .unwrap_or_else(|_| status.to_string());
+    match status {
+        401 | 403 => AuditError::Auth(label),
+        400 | 409 | 422 => {
+            // Only nmchain's own refusal means the record is bad; a proxy's
+            // page or an empty body says nothing about the record.
+            let error = serde_json::from_slice::<serde_json::Value>(body)
+                .ok()
+                .and_then(|v| v.get("error").and_then(|e| e.as_str()).map(str::to_string));
+            match error {
+                Some(error) => AuditError::Rejected(format!("{label}: {error}")),
+                None => AuditError::Unavailable(format!("{label} without an nmchain error body")),
+            }
+        }
+        _ => AuditError::Unavailable(label),
+    }
 }
 
 /// Somewhere audit records go.
@@ -140,15 +205,14 @@ impl AuditSink for NmchainAudit {
                 .map_err(|e| AuditError::Unavailable(e.to_string()))?;
             let status = response.status();
             if status.is_success() {
-                Ok(())
-            } else if status.is_server_error()
-                || status == reqwest::StatusCode::REQUEST_TIMEOUT
-                || status == reqwest::StatusCode::TOO_MANY_REQUESTS
-            {
-                Err(AuditError::Unavailable(status.to_string()))
-            } else {
-                Err(AuditError::Rejected(status.to_string()))
+                return Ok(());
             }
+            let body = if matches!(status.as_u16(), 400 | 409 | 422) {
+                read_capped(response, ERROR_BODY_LIMIT).await
+            } else {
+                Vec::new()
+            };
+            Err(classify(status.as_u16(), &body))
         })
     }
 }
@@ -160,6 +224,7 @@ pub struct Auditor {
     outbox: Mutex<VecDeque<AgentAction>>,
     capacity: usize,
     dead_letters: AtomicU64,
+    auth_failures: AtomicU64,
 }
 
 /// Transient failures in a row after which a flush pass stops (nmchain is
@@ -172,6 +237,7 @@ impl std::fmt::Debug for Auditor {
             .field("configured", &self.sink.is_some())
             .field("outbox", &self.pending())
             .field("dead_letters", &self.dead_lettered())
+            .field("auth_failures", &self.auth_failures())
             .finish()
     }
 }
@@ -183,6 +249,7 @@ impl Auditor {
             outbox: Mutex::new(VecDeque::new()),
             capacity: 10_000,
             dead_letters: AtomicU64::new(0),
+            auth_failures: AtomicU64::new(0),
         }
     }
 
@@ -197,6 +264,40 @@ impl Auditor {
     /// Records nmchain refused and that were dropped after logging.
     pub fn dead_lettered(&self) -> u64 {
         self.dead_letters.load(Ordering::Relaxed)
+    }
+
+    /// Times nmchain refused this server's credentials.
+    pub fn auth_failures(&self) -> u64 {
+        self.auth_failures.load(Ordering::Relaxed)
+    }
+
+    pub fn health(&self) -> AuditHealth {
+        AuditHealth {
+            configured: self.sink.is_some(),
+            pending: self.pending(),
+            dead_lettered: self.dead_lettered(),
+            auth_failures: self.auth_failures(),
+        }
+    }
+
+    /// Alert: the audit credentials are refused. Logged on the first
+    /// failure and every 50th after it (the flusher retries every few
+    /// seconds), always counted.
+    fn note(&self, error: &AuditError) {
+        let AuditError::Auth(reason) = error else {
+            return;
+        };
+        let total = self.auth_failures.fetch_add(1, Ordering::Relaxed) + 1;
+        if total == 1 || total.is_multiple_of(50) {
+            tracing::error!(
+                target: "aarnn_mcp::audit",
+                alert = "audit_auth_failure",
+                %reason,
+                auth_failures = total,
+                pending = self.pending(),
+                "ALERT: nmchain refuses this server's audit credentials; R1 records are queued (new R1 actions are refused once the outbox fills) and R2+ actions are refused until NMCHAIN_API_TOKEN is fixed"
+            );
+        }
     }
 
     fn dead_letter(&self, action: &AgentAction, reason: &str) {
@@ -231,7 +332,11 @@ impl Auditor {
                 Ok(())
             };
         };
-        match sink.record(&action).await {
+        let result = sink.record(&action).await;
+        if let Err(error) = &result {
+            self.note(error);
+        }
+        match result {
             Ok(()) => Ok(()),
             Err(error) if risk >= Risk::R2 => Err(error),
             Err(AuditError::Rejected(reason)) => {
@@ -240,6 +345,7 @@ impl Auditor {
                 Ok(())
             }
             Err(error) => {
+                // Unavailable or Auth: keep the record.
                 tracing::warn!(%error, "audit deferred to the outbox");
                 let mut outbox = self.outbox.lock().unwrap_or_else(|p| p.into_inner());
                 if outbox.len() >= self.capacity {
@@ -253,9 +359,9 @@ impl Auditor {
     }
 
     /// Retries each record in the outbox once; returns how many were
-    /// delivered. Refused records are dead-lettered, records that failed
-    /// for a transient reason go to the back, and the pass stops after a
-    /// few transient failures in a row.
+    /// delivered. Malformed records are dead-lettered, records that failed
+    /// for any other reason (credentials included) go to the back, and the
+    /// pass stops after a few such failures in a row.
     pub async fn flush(&self) -> usize {
         let Some(sink) = &self.sink else {
             return 0;
@@ -269,7 +375,11 @@ impl Auditor {
                 .unwrap_or_else(|p| p.into_inner())
                 .pop_front();
             let Some(action) = next else { break };
-            match sink.record(&action).await {
+            let result = sink.record(&action).await;
+            if let Err(error) = &result {
+                self.note(error);
+            }
+            match result {
                 Ok(()) => {
                     delivered += 1;
                     transient = 0;
@@ -278,7 +388,7 @@ impl Auditor {
                     self.dead_letter(&action, &reason);
                     transient = 0;
                 }
-                Err(AuditError::Unavailable(_)) => {
+                Err(AuditError::Unavailable(_) | AuditError::Auth(_)) => {
                     self.outbox
                         .lock()
                         .unwrap_or_else(|p| p.into_inner())
@@ -424,5 +534,105 @@ mod tests {
         assert_eq!(auditor.dead_lettered(), 2);
         // R2 and above still fail closed on a refusal.
         assert!(auditor.record(Risk::R2, record).await.is_err());
+    }
+
+    #[test]
+    fn nmchain_answers_are_classified() {
+        let nmchain = br#"{"error":"unknown agent action fields: meta"}"#;
+        assert!(matches!(classify(401, nmchain), AuditError::Auth(_)));
+        assert!(matches!(classify(403, b""), AuditError::Auth(_)));
+        for status in [404, 405, 408, 413, 415, 429, 500, 502, 503] {
+            assert!(
+                matches!(classify(status, nmchain), AuditError::Unavailable(_)),
+                "{status}"
+            );
+        }
+        for status in [400, 409, 422] {
+            assert!(matches!(classify(status, nmchain), AuditError::Rejected(_)));
+            // Not nmchain's answer (a proxy's page, an empty body).
+            assert!(matches!(
+                classify(status, b"<html>bad request</html>"),
+                AuditError::Unavailable(_)
+            ));
+            assert!(matches!(classify(status, b""), AuditError::Unavailable(_)));
+        }
+    }
+
+    /// A stand-in nmchain answering every record with a settable status
+    /// and body.
+    async fn stand_in() -> (String, Arc<Mutex<(u16, String)>>) {
+        let answer = Arc::new(Mutex::new((200u16, String::new())));
+        let shared = answer.clone();
+        let app = axum::Router::new().route(
+            "/api/events/agent_action",
+            axum::routing::post(move || {
+                let shared = shared.clone();
+                async move {
+                    let (status, body) = shared.lock().unwrap().clone();
+                    (axum::http::StatusCode::from_u16(status).unwrap(), body)
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        (format!("http://{addr}"), answer)
+    }
+
+    /// Review round 2 (N2): an expired token (401), a writer that is not
+    /// allowed (403) or a wrong URL / disabled endpoint (404) must not drop
+    /// R1 records: they stay queued, the server fails closed once the
+    /// outbox fills, and auth failures raise an alert. Only nmchain's own
+    /// refusal of a record is dead-lettered.
+    #[tokio::test]
+    async fn auth_and_routing_errors_keep_records_only_bad_records_are_dead_lettered() {
+        let (base, answer) = stand_in().await;
+        let mut auditor = Auditor::new(Some(Arc::new(NmchainAudit::new(
+            &base,
+            Some("expired".into()),
+        ))));
+        auditor.capacity = 3;
+        let set = |status: u16, body: &str| *answer.lock().unwrap() = (status, body.to_string());
+
+        set(401, r#"{"error":"invalid_token"}"#);
+        assert!(auditor.record(Risk::R1, action()).await.is_ok());
+        assert_eq!(auditor.pending(), 1);
+        assert_eq!(auditor.dead_lettered(), 0);
+        assert_eq!(auditor.auth_failures(), 1);
+        assert!(matches!(
+            auditor.record(Risk::R2, action()).await,
+            Err(AuditError::Auth(_))
+        ));
+        set(403, r#"{"error":"agent_action_writer_not_allowed"}"#);
+        assert!(auditor.record(Risk::R1, action()).await.is_ok());
+        set(404, r#"{"error":"agent_actions_disabled"}"#);
+        assert!(auditor.record(Risk::R1, action()).await.is_ok());
+        assert_eq!(auditor.pending(), 3);
+        // Full: refuse the action rather than lose its record.
+        assert!(auditor.record(Risk::R1, action()).await.is_err());
+        assert_eq!(auditor.dead_lettered(), 0);
+        assert_eq!(auditor.auth_failures(), 3);
+        // Still refused on a flush: nothing is lost.
+        set(401, r#"{"error":"invalid_token"}"#);
+        assert_eq!(auditor.flush().await, 0);
+        assert_eq!(auditor.pending(), 3);
+
+        // Credentials fixed: the queue drains.
+        set(200, "");
+        assert_eq!(auditor.flush().await, 3);
+        assert_eq!(auditor.pending(), 0);
+        // nmchain's own refusal of a record: dead-lettered, not queued.
+        set(422, r#"{"error":"unknown agent action fields: meta"}"#);
+        assert!(auditor.record(Risk::R1, action()).await.is_ok());
+        assert_eq!(auditor.pending(), 0);
+        assert_eq!(auditor.dead_lettered(), 1);
+        // The same status from something else is kept.
+        set(400, "<html>bad request</html>");
+        assert!(auditor.record(Risk::R1, action()).await.is_ok());
+        assert_eq!(auditor.pending(), 1);
+        assert_eq!(auditor.dead_lettered(), 1);
+        let health = auditor.health();
+        assert!(health.configured);
+        assert!(health.auth_failures >= 4);
     }
 }

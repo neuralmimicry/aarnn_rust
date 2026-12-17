@@ -120,6 +120,9 @@ impl AarnnMcpServer {
                 .and_then(|parts| parts.extensions.get::<Caller>())
                 .cloned()
                 .map(|mut caller| {
+                    // The transport routes only session ids it issued at
+                    // `initialize`; a host that binds sessions to principals
+                    // (the web UI) sets the session itself.
                     if caller.session.is_none() {
                         caller.session = ctx
                             .extensions
@@ -226,7 +229,10 @@ impl ServerHandler for AarnnMcpServer {
             .into_iter()
             .find(|t| t.name == name)
             .map(|t| t.policy);
-        let result = match self.dispatch.call(&caller, &name, args).await {
+        let called = self.dispatch.call(&caller, &name, args).await;
+        // Digesting and serialising a result (recordings can be large) is
+        // CPU work: on the blocking pool, never on an async worker.
+        let result = tokio::task::spawn_blocking(move || match called {
             Ok(outcome) => {
                 let mut value = outcome.value;
                 if let Value::Object(map) = &mut value {
@@ -242,7 +248,9 @@ impl ServerHandler for AarnnMcpServer {
                 let meta = meta(&name, policy.as_ref(), &value);
                 CallToolResult::structured_error(value).with_meta(Some(meta))
             }
-        };
+        })
+        .await
+        .map_err(|e| ErrorData::internal_error(e.to_string(), None))?;
         Ok(result.into())
     }
 

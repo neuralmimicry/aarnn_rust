@@ -73,7 +73,8 @@ fn local_caller(channel: Channel) -> Caller {
         .and_then(|s| Scope::parse(&s))
         .unwrap_or(Scope::Use);
     Caller {
-        // Over HTTP the MCP session id is used instead.
+        // Over HTTP the MCP session id is used instead, and when stdio
+        // forwards to the web UI, the web UI issues the session.
         session: (channel == Channel::Stdio).then(process_session),
         ..Caller::local(&tenant, level, channel)
     }
