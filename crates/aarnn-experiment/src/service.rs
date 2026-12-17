@@ -140,15 +140,37 @@ pub struct ServiceConfig {
     /// dropped (analyses and summaries stay).
     pub tenant_result_bytes: usize,
     /// Most bytes one run may record while it runs (never above
-    /// `tenant_result_bytes`).
+    /// `experiment_result_bytes`).
     #[serde(default = "default_run_result_bytes")]
     pub run_result_bytes: usize,
+    /// Most result bytes one experiment may keep, checked as each run
+    /// finishes (never above `tenant_result_bytes`). An experiment that
+    /// would pass it, or pass the tenant's budget once older experiments'
+    /// raw data is dropped, stops cleanly: the rest of its runs are
+    /// cancelled, the runs done so far keep their analyses and the
+    /// experiment ends `failed` with the reason.
+    #[serde(default = "default_experiment_result_bytes")]
+    pub experiment_result_bytes: usize,
+    /// Most campaign-expansion bytes (spec bytes times runs) one tenant may
+    /// hold across its queued and running experiments. Finished
+    /// experiments keep only the spec and per-run coordinates and digests.
+    #[serde(default = "default_tenant_expansion_bytes")]
+    pub tenant_expansion_bytes: usize,
     /// Finished experiments older than this are evicted.
     pub retention_seconds: u64,
 }
 
 fn default_run_result_bytes() -> usize {
     128 * 1024 * 1024
+}
+
+fn default_experiment_result_bytes() -> usize {
+    256 * 1024 * 1024
+}
+
+fn default_tenant_expansion_bytes() -> usize {
+    // Two campaigns at the largest expansion one spec may have.
+    2 * crate::limits::MAX_EXPANDED_BYTES
 }
 
 impl Default for ServiceConfig {
@@ -160,6 +182,8 @@ impl Default for ServiceConfig {
             tenant_retained_experiments: 64,
             tenant_result_bytes: 512 * 1024 * 1024,
             run_result_bytes: default_run_result_bytes(),
+            experiment_result_bytes: default_experiment_result_bytes(),
+            tenant_expansion_bytes: default_tenant_expansion_bytes(),
             retention_seconds: 7 * 24 * 3600,
         }
     }
@@ -179,6 +203,9 @@ impl ServiceConfig {
             "NM_EXPERIMENT_TENANT_RESULT_BYTES",
             base.tenant_result_bytes,
         );
+        let experiment_result_bytes =
+            read("NM_EXPERIMENT_RESULT_BYTES", base.experiment_result_bytes)
+                .min(tenant_result_bytes);
         Self {
             policy: ValidationPolicy::from_env(),
             tenant_concurrency: read("NM_EXPERIMENT_TENANT_CONCURRENCY", base.tenant_concurrency),
@@ -192,7 +219,12 @@ impl ServiceConfig {
             ),
             tenant_result_bytes,
             run_result_bytes: read("NM_EXPERIMENT_RUN_RESULT_BYTES", base.run_result_bytes)
-                .min(tenant_result_bytes),
+                .min(experiment_result_bytes),
+            experiment_result_bytes,
+            tenant_expansion_bytes: read(
+                "NM_EXPERIMENT_TENANT_EXPANSION_BYTES",
+                base.tenant_expansion_bytes,
+            ),
             retention_seconds: read("NM_EXPERIMENT_RETENTION_S", base.retention_seconds as usize)
                 as u64,
         }
@@ -310,11 +342,24 @@ pub struct Assessment {
     pub estimate_text: Option<String>,
 }
 
+/// What an experiment keeps of each expanded run. The expanded specs
+/// themselves live only while the runs execute (and are re-expanded from
+/// the spec for analyses), so a retained experiment costs its spec, not
+/// spec bytes times runs.
+struct RunMeta {
+    index: u32,
+    coordinates: BTreeMap<String, Value>,
+    digest: String,
+}
+
 struct Experiment {
     id: String,
     tenant: String,
     spec: ExperimentSpec,
-    runs: Arc<Vec<ExpandedRun>>,
+    runs: Vec<RunMeta>,
+    /// Spec bytes times runs, counted against the tenant's expansion
+    /// budget while the experiment is queued or running.
+    expansion_bytes: usize,
     estimate: Estimate,
     network_id: String,
     state: ExperimentState,
@@ -330,6 +375,10 @@ struct Experiment {
     finished_at_ms: Option<u64>,
     progress: watch::Sender<ExperimentStatus>,
     raw_data_dropped: bool,
+    /// Bytes of `artefacts`, kept as runs are stored and slimmed.
+    stored_bytes: usize,
+    /// A storage budget stopped the experiment (it ends `failed`).
+    budget_stopped: bool,
 }
 
 impl Experiment {
@@ -390,9 +439,73 @@ impl Experiment {
     }
 
     fn result_bytes(&self) -> usize {
-        self.artefacts.iter().map(|a| a.size_bytes()).sum()
+        self.stored_bytes
+    }
+
+    /// Replaces every run's recordings with a slim copy; the large
+    /// buffers go to `garbage` so they are freed outside the lock.
+    fn drop_raw_data(&mut self, garbage: &mut Vec<Arc<RunArtefacts>>) {
+        for artefacts in &mut self.artefacts {
+            let slim = Arc::new(artefacts.without_data());
+            garbage.push(std::mem::replace(artefacts, slim));
+        }
+        self.stored_bytes = self.artefacts.iter().map(|a| a.size_bytes()).sum();
+        self.raw_data_dropped = true;
+    }
+
+    fn run_digests(&self) -> Vec<(u32, String)> {
+        self.runs
+            .iter()
+            .map(|m| (m.index, m.digest.clone()))
+            .collect()
     }
 }
+
+/// Re-expands a campaign (on the blocking pool) and checks every run
+/// against the digests taken at submit.
+fn reexpand(
+    spec: &ExperimentSpec,
+    max_runs: usize,
+    digests: &[(u32, String)],
+) -> Result<Vec<ExpandedRun>, String> {
+    let runs = campaign::expand(spec, max_runs).map_err(|e| e.to_string())?;
+    let same = runs.len() == digests.len()
+        && runs
+            .iter()
+            .zip(digests)
+            .all(|(run, (index, digest))| run.index == *index && run.digest == *digest);
+    if same {
+        Ok(runs)
+    } else {
+        Err("the campaign re-expanded differently from the submitted runs".into())
+    }
+}
+
+/// How much recorded data a results copy carries.
+#[derive(Clone, Copy, Debug)]
+enum Detail {
+    None,
+    Full,
+    Preview(usize),
+}
+
+/// An estimate shown to a tenant. A later confirmation of its digest is
+/// charged at most the newest price shown for that digest.
+struct Issued {
+    digest: String,
+    credits: f64,
+    at_ms: u64,
+}
+
+/// Estimates remembered per tenant.
+const ISSUED_PER_TENANT: usize = 64;
+/// How long a shown estimate can be confirmed.
+const ISSUED_TTL_MS: u64 = 3600 * 1000;
+/// Tenants with remembered estimates.
+const ISSUED_TENANTS: usize = 10_000;
+/// A confirmed estimate whose fresh price is at most this much higher is
+/// charged at the confirmed price; above it the person confirms again.
+pub const REPRICE_TOLERANCE: f64 = 1.10;
 
 #[derive(Default)]
 struct State {
@@ -402,6 +515,8 @@ struct State {
     idempotency: HashMap<(String, String), (String, String)>,
     tenant_permits: HashMap<String, Arc<Semaphore>>,
     usage: HashMap<String, TenantUsage>,
+    /// Estimates shown per tenant, newest last.
+    issued: HashMap<String, VecDeque<Issued>>,
     counter: u64,
 }
 
@@ -467,8 +582,15 @@ impl ExperimentService {
     }
 
     /// Validates untrusted JSON fully (schema, semantics, network,
-    /// capabilities) and estimates it when it is valid.
+    /// capabilities) and estimates it when it is valid. The estimate is
+    /// remembered for an hour as one the tenant may confirm.
     pub async fn assess_value(&self, tenant: &str, value: &Value) -> Assessment {
+        let assessment = self.check_value(tenant, value).await;
+        self.remember(tenant, &assessment);
+        assessment
+    }
+
+    async fn check_value(&self, tenant: &str, value: &Value) -> Assessment {
         let policy = self.config.policy;
         let for_check = value.clone();
         let (spec, report) =
@@ -498,8 +620,58 @@ impl ExperimentService {
     }
 
     /// Validates (size, schema ranges, semantics) and estimates a typed
-    /// spec.
+    /// spec. The estimate is remembered for an hour as one the tenant may
+    /// confirm.
     pub async fn assess_spec(&self, tenant: &str, spec: &ExperimentSpec) -> Assessment {
+        let assessment = self.check_spec(tenant, spec).await;
+        self.remember(tenant, &assessment);
+        assessment
+    }
+
+    /// Remembers an estimate shown to `tenant` (the newest price per
+    /// digest, for an hour).
+    fn remember(&self, tenant: &str, assessment: &Assessment) {
+        let Some(estimate) = &assessment.estimate else {
+            return;
+        };
+        let now = now_ms();
+        let live = |i: &Issued| now.saturating_sub(i.at_ms) < ISSUED_TTL_MS;
+        let mut state = self.lock();
+        if !state.issued.contains_key(tenant) && state.issued.len() >= ISSUED_TENANTS {
+            state.issued.retain(|_, list| list.back().is_some_and(live));
+            if state.issued.len() >= ISSUED_TENANTS {
+                // Fails closed: the submit asks for a fresh estimate.
+                return;
+            }
+        }
+        let list = state.issued.entry(tenant.to_string()).or_default();
+        // The newest price shown for a digest is the one a confirmation
+        // refers to (re-estimating after a refusal makes it confirmable).
+        list.retain(|i| live(i) && i.digest != estimate.digest);
+        list.push_back(Issued {
+            digest: estimate.digest.clone(),
+            credits: estimate.credits,
+            at_ms: now,
+        });
+        while list.len() > ISSUED_PER_TENANT {
+            list.pop_front();
+        }
+    }
+
+    /// The newest price shown to `tenant` for `digest` within the hour.
+    fn confirmed_credits(&self, tenant: &str, digest: &str) -> Option<f64> {
+        let now = now_ms();
+        let state = self.lock();
+        state
+            .issued
+            .get(tenant)?
+            .iter()
+            .rev()
+            .find(|i| i.digest == digest && now.saturating_sub(i.at_ms) < ISSUED_TTL_MS)
+            .map(|i| i.credits)
+    }
+
+    async fn check_spec(&self, tenant: &str, spec: &ExperimentSpec) -> Assessment {
         let policy = self.config.policy;
         let for_check = spec.clone();
         let report =
@@ -567,7 +739,7 @@ impl ExperimentService {
             let spec = spec.clone();
             let descriptor = resolved.descriptor.clone();
             let model = self.model.clone();
-            let factor = self.calibration.factor(&capabilities.node_class);
+            let factor = self.calibration.factor(tenant, &capabilities.node_class);
             let max_runs = self.config.policy.max_runs;
             tokio::task::spawn_blocking(move || {
                 campaign::expand(&spec, max_runs).ok().map(|runs| {
@@ -603,11 +775,17 @@ impl ExperimentService {
         request: SubmitRequest,
     ) -> Result<SubmitReceipt, ExperimentError> {
         let for_digest = request.spec.clone();
-        let spec_digest = tokio::task::spawn_blocking(move || campaign::digest_of(&for_digest))
-            .await
-            .map_err(|e| ExperimentError::Internal {
-                message: e.to_string(),
-            })?;
+        let (spec_digest, spec_bytes) = tokio::task::spawn_blocking(move || {
+            let value = serde_json::to_value(&for_digest).unwrap_or(Value::Null);
+            (
+                campaign::digest_value(&value),
+                campaign::json_len_capped(&value, crate::limits::MAX_SPEC_BYTES),
+            )
+        })
+        .await
+        .map_err(|e| ExperimentError::Internal {
+            message: e.to_string(),
+        })?;
         if let Some(key) = &request.idempotency_key {
             let state = self.lock();
             if let Some((id, digest)) = state.idempotency.get(&(tenant.to_string(), key.clone())) {
@@ -623,22 +801,59 @@ impl ExperimentService {
                 }
             }
         }
-        let assessment = self.assess_spec(tenant, &request.spec).await;
+        // Not remembered: only estimates shown to the person count as
+        // confirmable.
+        let assessment = self.check_spec(tenant, &request.spec).await;
         if !assessment.report.valid {
             return Err(ExperimentError::InvalidSpec {
                 report: assessment.report,
             });
         }
-        let Some(estimate) = assessment.estimate else {
+        let Some(mut estimate) = assessment.estimate else {
             return Err(ExperimentError::Internal {
                 message: "no estimate for a valid spec".into(),
             });
         };
         if estimate.digest != request.estimate_digest {
             return Err(ExperimentError::EstimateChanged {
+                reason: format!(
+                    "confirmed {}, now {}",
+                    request.estimate_digest, estimate.digest
+                ),
                 confirmed: request.estimate_digest,
                 current: estimate.digest,
             });
+        }
+        // The digest binds a coarse calibration band, so within one band
+        // the fresh price can differ from the one the person saw. Never
+        // charge more than that: up to REPRICE_TOLERANCE above it the
+        // confirmed price (and a CPU quota scaled to it) applies; beyond
+        // it the person confirms again.
+        let Some(confirmed) = self.confirmed_credits(tenant, &estimate.digest) else {
+            return Err(ExperimentError::EstimateChanged {
+                reason: "that estimate is not on record for this account; estimates can be confirmed for an hour".into(),
+                confirmed: request.estimate_digest,
+                current: estimate.digest,
+            });
+        };
+        if estimate.credits > confirmed * REPRICE_TOLERANCE + 1e-9 {
+            return Err(ExperimentError::EstimateChanged {
+                reason: format!(
+                    "the price rose from {confirmed:.4} to {:.4} credits, more than {:.0} % above what was confirmed",
+                    estimate.credits,
+                    (REPRICE_TOLERANCE - 1.0) * 100.0
+                ),
+                confirmed: request.estimate_digest,
+                current: estimate.digest,
+            });
+        }
+        if estimate.credits > confirmed {
+            let scale = if estimate.credits > 0.0 {
+                confirmed / estimate.credits
+            } else {
+                1.0
+            };
+            cap_estimate(&mut estimate, scale, confirmed, self.model.quota_floor_s);
         }
         if request
             .spec
@@ -657,16 +872,15 @@ impl ExperimentService {
         }
         let for_expand = request.spec.clone();
         let max_runs = self.config.policy.max_runs;
-        let runs = Arc::new(
-            tokio::task::spawn_blocking(move || campaign::expand(&for_expand, max_runs))
-                .await
-                .map_err(|e| ExperimentError::Internal {
-                    message: e.to_string(),
-                })?
-                .map_err(|e| ExperimentError::Internal {
-                    message: e.to_string(),
-                })?,
-        );
+        let runs = tokio::task::spawn_blocking(move || campaign::expand(&for_expand, max_runs))
+            .await
+            .map_err(|e| ExperimentError::Internal {
+                message: e.to_string(),
+            })?
+            .map_err(|e| ExperimentError::Internal {
+                message: e.to_string(),
+            })?;
+        let expansion_bytes = spec_bytes.saturating_mul(runs.len());
         let network = assessment
             .network
             .ok_or_else(|| ExperimentError::Internal {
@@ -697,6 +911,27 @@ impl ExperimentService {
             if active >= self.config.tenant_active_experiments {
                 return Err(ExperimentError::TooBusy { active });
             }
+            let expanding: usize = state
+                .order
+                .get(tenant)
+                .map(|ids| {
+                    ids.iter()
+                        .filter_map(|id| state.experiments.get(id))
+                        .filter(|e| !e.state.is_final())
+                        .map(|e| e.expansion_bytes)
+                        .sum()
+                })
+                .unwrap_or(0);
+            if expanding.saturating_add(expansion_bytes) > self.config.tenant_expansion_bytes {
+                return Err(ExperimentError::StorageFull {
+                    message: format!(
+                        "this campaign needs {} MiB of expanded specs and this account's queued and running experiments already hold {} MiB of its {} MiB; wait for one to finish or use fewer runs",
+                        expansion_bytes.div_ceil(1024 * 1024),
+                        expanding.div_ceil(1024 * 1024),
+                        self.config.tenant_expansion_bytes / (1024 * 1024)
+                    ),
+                });
+            }
             state.counter += 1;
             let id = format!(
                 "exp-{}",
@@ -715,7 +950,15 @@ impl ExperimentService {
                 run_state: vec![RunState::Queued; runs.len()],
                 run_errors: vec![None; runs.len()],
                 controls,
-                runs: runs.clone(),
+                runs: runs
+                    .iter()
+                    .map(|run| RunMeta {
+                        index: run.index,
+                        coordinates: run.coordinates.clone(),
+                        digest: run.digest.clone(),
+                    })
+                    .collect(),
+                expansion_bytes,
                 estimate: estimate.clone(),
                 network_id: network.id.clone(),
                 state: ExperimentState::Queued,
@@ -727,6 +970,8 @@ impl ExperimentService {
                 finished_at_ms: None,
                 progress: watch::channel(placeholder_status()).0,
                 raw_data_dropped: false,
+                stored_bytes: 0,
+                budget_stopped: false,
             };
             let (tx, rx) = watch::channel(experiment.status());
             experiment.progress = tx;
@@ -787,12 +1032,14 @@ impl ExperimentService {
         tenant: String,
         network: NetworkRef,
         resolved: Arc<ResolvedNetwork>,
-        runs: Arc<Vec<ExpandedRun>>,
+        runs: Vec<ExpandedRun>,
         costs: Vec<estimate::RunCost>,
         tenant_permits: Arc<Semaphore>,
     ) {
         let mut tasks = tokio::task::JoinSet::new();
-        for (slot, run) in runs.iter().cloned().enumerate() {
+        // Each expanded run moves into its task and is freed when the run
+        // ends.
+        for (slot, run) in runs.into_iter().enumerate() {
             let Some(control) = self.with_experiment(&id, |e| e.controls[slot].clone()) else {
                 return;
             };
@@ -811,6 +1058,7 @@ impl ExperimentService {
                 max_result_bytes: self
                     .config
                     .run_result_bytes
+                    .min(self.config.experiment_result_bytes)
                     .min(self.config.tenant_result_bytes) as u64,
             };
             let executor = self.executor.clone();
@@ -866,23 +1114,28 @@ impl ExperimentService {
                 _ = ticker.tick() => self.publish(&id),
             }
         }
-        // Analyses run on the blocking pool.
+        // Analyses run on the blocking pool, over runs re-expanded from the
+        // spec (checked against the digests taken at submit).
         let inputs = self.with_experiment(&id, |e| {
             e.state = if e.state == ExperimentState::Cancelled {
                 ExperimentState::Cancelled
             } else {
                 ExperimentState::Analysing
             };
-            (e.spec.clone(), e.runs.clone(), e.artefacts.clone())
+            (e.spec.clone(), e.artefacts.clone(), e.run_digests())
         });
         self.publish(&id);
-        if let Some((spec, runs, artefacts)) = inputs {
+        if let Some((spec, artefacts, digests)) = inputs {
+            let max_runs = self.config.policy.max_runs;
             let analysed = tokio::task::spawn_blocking(move || {
+                let runs = reexpand(&spec, max_runs, &digests)?;
                 let analyses = analysis::analyse(&spec, &runs, &artefacts);
                 let summary = analysis::summarise(&spec, &analyses, &artefacts);
-                (analyses, summary)
+                Ok::<_, String>((analyses, summary))
             })
-            .await;
+            .await
+            .map_err(|e| e.to_string())
+            .and_then(|r| r);
             self.with_experiment(&id, |e| {
                 match analysed {
                     Ok((analyses, summary)) => {
@@ -898,7 +1151,7 @@ impl ExperimentService {
                     .count();
                 e.state = if e.state == ExperimentState::Cancelled {
                     ExperimentState::Cancelled
-                } else if failed == e.runs.len() && !e.runs.is_empty() {
+                } else if e.budget_stopped || (failed == e.runs.len() && !e.runs.is_empty()) {
                     ExperimentState::Failed
                 } else {
                     ExperimentState::Completed
@@ -906,10 +1159,11 @@ impl ExperimentService {
                 e.finished_at_ms = Some(now_ms());
             });
         }
-        {
+        let garbage = {
             let mut state = self.lock();
-            Self::enforce_storage(&mut state, &tenant, &self.config);
-        }
+            Self::enforce_storage(&mut state, &tenant, &self.config)
+        };
+        drop(garbage);
         self.publish(&id);
         tracing::info!(experiment = %id, seconds = started.elapsed().as_secs_f64(), "experiment finished");
     }
@@ -932,23 +1186,57 @@ impl ExperimentService {
         estimated: f64,
     ) {
         let node_class = self.executor.capabilities().node_class;
+        // Sizing walks the recordings: outside the lock.
+        let result = result.map(|artefacts| {
+            let size = artefacts.size_bytes();
+            (artefacts, size)
+        });
+        let mut garbage: Vec<Arc<RunArtefacts>> = Vec::new();
         let mut state = self.lock();
         let mut cpu = 0.0;
         let mut ok = false;
-        if let Some(e) = state.experiments.get_mut(id) {
-            match result {
-                Ok(mut artefacts) => {
-                    cpu = artefacts.stats.cpu_seconds;
-                    artefacts.stats.estimated_cpu_seconds = estimated;
+        match result {
+            Ok((mut artefacts, size)) => {
+                cpu = artefacts.stats.cpu_seconds;
+                artefacts.stats.estimated_cpu_seconds = estimated;
+                ok = true;
+                let over =
+                    Self::over_budget(&mut state, &self.config, id, tenant, size, &mut garbage);
+                if let Some(e) = state.experiments.get_mut(id) {
+                    let (artefacts, size) = if over.is_some() || e.budget_stopped {
+                        let slim = artefacts.without_data();
+                        let size = slim.size_bytes();
+                        garbage.push(Arc::new(artefacts));
+                        e.raw_data_dropped = true;
+                        (slim, size)
+                    } else {
+                        (artefacts, size)
+                    };
+                    if let Some(reason) = over.filter(|_| !e.budget_stopped) {
+                        // Stop cleanly: no more runs start, running ones
+                        // stop within a chunk, finished ones keep their
+                        // analyses.
+                        e.budget_stopped = true;
+                        e.error = Some(reason);
+                        for control in &e.controls {
+                            control.cancel();
+                        }
+                    }
                     e.run_state[slot] = RunState::Completed;
+                    e.stored_bytes += size;
                     e.artefacts.push(Arc::new(artefacts));
                     e.artefacts.sort_by_key(|a| a.index);
-                    ok = true;
                 }
-                Err(ExperimentError::Cancelled) => e.run_state[slot] = RunState::Cancelled,
-                Err(error) => {
-                    e.run_state[slot] = RunState::Failed;
-                    e.run_errors[slot] = Some(error.to_string());
+            }
+            Err(error) => {
+                if let Some(e) = state.experiments.get_mut(id) {
+                    match error {
+                        ExperimentError::Cancelled => e.run_state[slot] = RunState::Cancelled,
+                        error => {
+                            e.run_state[slot] = RunState::Failed;
+                            e.run_errors[slot] = Some(error.to_string());
+                        }
+                    }
                 }
             }
         }
@@ -960,9 +1248,97 @@ impl ExperimentService {
             usage.runs_failed += 1;
         }
         drop(state);
+        // Recordings dropped for the budget are freed here, off the lock.
+        drop(garbage);
         if ok {
-            self.calibration.record(&node_class, estimated, cpu);
+            self.calibration.record(tenant, &node_class, estimated, cpu);
         }
+    }
+
+    /// Whether storing `size` more bytes for experiment `id` passes its
+    /// budget, or the tenant's once raw data of the tenant's finished
+    /// experiments (oldest first) is dropped to make room. Returns the
+    /// reason when it does.
+    fn over_budget(
+        state: &mut State,
+        config: &ServiceConfig,
+        id: &str,
+        tenant: &str,
+        size: usize,
+        garbage: &mut Vec<Arc<RunArtefacts>>,
+    ) -> Option<String> {
+        let mib = |bytes: usize| bytes / (1024 * 1024);
+        let experiment = state.experiments.get(id)?;
+        if experiment.budget_stopped {
+            // Already stopped; the caller keeps the run slim.
+            return None;
+        }
+        let held = experiment.stored_bytes;
+        let experiment_budget = config
+            .experiment_result_bytes
+            .min(config.tenant_result_bytes);
+        if held.saturating_add(size) > experiment_budget {
+            return Some(format!(
+                "stopped: the recordings reached this experiment's {} MiB storage budget; record fewer neurons, a coarser sampling interval or fewer runs",
+                mib(experiment_budget)
+            ));
+        }
+        let total = Self::tenant_bytes(state, tenant);
+        let excess = total
+            .saturating_add(size)
+            .saturating_sub(config.tenant_result_bytes);
+        if excess > 0 && Self::free_raw_data(state, tenant, Some(id), excess, garbage) < excess {
+            return Some(format!(
+                "stopped: the recordings reached this account's {} MiB storage budget (running experiments included); wait for other experiments to finish or record less",
+                mib(config.tenant_result_bytes)
+            ));
+        }
+        None
+    }
+
+    fn tenant_bytes(state: &State, tenant: &str) -> usize {
+        state
+            .order
+            .get(tenant)
+            .map(|ids| {
+                ids.iter()
+                    .filter_map(|id| state.experiments.get(id))
+                    .map(Experiment::result_bytes)
+                    .sum()
+            })
+            .unwrap_or(0)
+    }
+
+    /// Drops raw recordings of the tenant's finished experiments, oldest
+    /// first, until `need` bytes are freed. Returns the bytes freed.
+    fn free_raw_data(
+        state: &mut State,
+        tenant: &str,
+        except: Option<&str>,
+        need: usize,
+        garbage: &mut Vec<Arc<RunArtefacts>>,
+    ) -> usize {
+        let Some(ids) = state.order.get(tenant).cloned() else {
+            return 0;
+        };
+        let mut freed = 0usize;
+        for id in ids.iter() {
+            if freed >= need {
+                break;
+            }
+            if except == Some(id.as_str()) {
+                continue;
+            }
+            if let Some(e) = state.experiments.get_mut(id) {
+                if !e.state.is_final() || e.raw_data_dropped {
+                    continue;
+                }
+                let before = e.stored_bytes;
+                e.drop_raw_data(garbage);
+                freed += before.saturating_sub(e.stored_bytes);
+            }
+        }
+        freed
     }
 
     fn with_experiment<T>(&self, id: &str, f: impl FnOnce(&mut Experiment) -> T) -> Option<T> {
@@ -1058,6 +1434,33 @@ impl ExperimentService {
         id: &str,
         include_data: bool,
     ) -> Result<ExperimentResults, ExperimentError> {
+        let detail = if include_data {
+            Detail::Full
+        } else {
+            Detail::None
+        };
+        self.results_at(tenant, id, detail).await.map(|(r, _)| r)
+    }
+
+    /// Results with every recorded series cut to at most `max_values`
+    /// values (only those are copied). The flag tells whether anything was
+    /// cut. For previews in tools and chat.
+    pub async fn results_preview(
+        &self,
+        tenant: &str,
+        id: &str,
+        max_values: usize,
+    ) -> Result<(ExperimentResults, bool), ExperimentError> {
+        self.results_at(tenant, id, Detail::Preview(max_values))
+            .await
+    }
+
+    async fn results_at(
+        &self,
+        tenant: &str,
+        id: &str,
+        detail: Detail,
+    ) -> Result<(ExperimentResults, bool), ExperimentError> {
         let crate_version = env!("CARGO_PKG_VERSION").to_string();
         let executor = self.executor.capabilities().executor;
         let (status, summary, analyses, artefacts, provenance, raw_data_dropped) =
@@ -1082,31 +1485,37 @@ impl ExperimentService {
                     e.raw_data_dropped,
                 )
             })?;
-        let (analyses, runs) = tokio::task::spawn_blocking(move || {
+        let (analyses, runs, truncated) = tokio::task::spawn_blocking(move || {
+            let mut truncated = false;
             let runs = artefacts
                 .iter()
-                .map(|a| {
-                    if include_data {
-                        RunArtefacts::clone(a)
-                    } else {
-                        a.without_data()
+                .map(|a| match detail {
+                    Detail::Full => RunArtefacts::clone(a),
+                    Detail::None => a.without_data(),
+                    Detail::Preview(max) => {
+                        let (copy, cut) = a.truncated_copy(max);
+                        truncated |= cut;
+                        copy
                     }
                 })
                 .collect::<Vec<_>>();
-            (BTreeMap::clone(&analyses), runs)
+            (BTreeMap::clone(&analyses), runs, truncated)
         })
         .await
         .map_err(|e| ExperimentError::Internal {
             message: e.to_string(),
         })?;
-        Ok(ExperimentResults {
-            status,
-            summary,
-            analyses,
-            runs,
-            provenance,
-            raw_data_dropped,
-        })
+        Ok((
+            ExperimentResults {
+                status,
+                summary,
+                analyses,
+                runs,
+                provenance,
+                raw_data_dropped,
+            },
+            truncated,
+        ))
     }
 
     /// Runs one more analysis over a finished experiment's recordings.
@@ -1120,11 +1529,12 @@ impl ExperimentService {
         id: &str,
         analysis: crate::spec::Analysis,
     ) -> Result<(AnalysisResult, String), ExperimentError> {
-        let (mut spec, runs, artefacts) = self.get_owned(tenant, id, |e| {
-            (e.spec.clone(), e.runs.clone(), e.artefacts.clone())
+        let (mut spec, digests, artefacts) = self.get_owned(tenant, id, |e| {
+            (e.spec.clone(), e.run_digests(), e.artefacts.clone())
         })?;
         let policy = self.config.policy;
         tokio::task::spawn_blocking(move || {
+            let submitted = spec.clone();
             spec.analyses.clear();
             spec.analyses.insert("query".into(), analysis);
             let report = validate::validate_spec(&spec, &policy);
@@ -1138,6 +1548,9 @@ impl ExperimentService {
                     report: validate::ValidationReport::from_issues(issues),
                 });
             }
+            // Retained experiments keep the spec, not its expansion.
+            let runs = reexpand(&submitted, policy.max_runs, &digests)
+                .map_err(|message| ExperimentError::Internal { message })?;
             let mut analyses = analysis::analyse(&spec, &runs, &artefacts);
             let summary = analysis::summarise(&spec, &analyses, &artefacts);
             let result = analyses
@@ -1238,32 +1651,27 @@ impl ExperimentService {
         state.order.insert(tenant.to_string(), kept);
     }
 
-    fn enforce_storage(state: &mut State, tenant: &str, config: &ServiceConfig) {
+    /// Evicts, then drops the oldest raw data past the tenant's budget.
+    /// Returns the dropped recordings so the caller frees them after
+    /// releasing the lock.
+    fn enforce_storage(
+        state: &mut State,
+        tenant: &str,
+        config: &ServiceConfig,
+    ) -> Vec<Arc<RunArtefacts>> {
         Self::evict(state, tenant, config);
-        let Some(ids) = state.order.get(tenant).cloned() else {
-            return;
-        };
-        let mut total: usize = ids
-            .iter()
-            .filter_map(|id| state.experiments.get(id))
-            .map(Experiment::result_bytes)
-            .sum();
-        for id in ids.iter() {
-            if total <= config.tenant_result_bytes {
-                break;
-            }
-            if let Some(e) = state.experiments.get_mut(id) {
-                if !e.state.is_final() {
-                    continue;
-                }
-                let before = e.result_bytes();
-                for artefacts in &mut e.artefacts {
-                    *artefacts = Arc::new(artefacts.without_data());
-                }
-                e.raw_data_dropped = true;
-                total = total.saturating_sub(before.saturating_sub(e.result_bytes()));
-            }
+        let mut garbage = Vec::new();
+        let total = Self::tenant_bytes(state, tenant);
+        if total > config.tenant_result_bytes {
+            Self::free_raw_data(
+                state,
+                tenant,
+                None,
+                total - config.tenant_result_bytes,
+                &mut garbage,
+            );
         }
+        garbage
     }
 }
 
@@ -1282,5 +1690,111 @@ fn placeholder_status() -> ExperimentStatus {
         submitted_at_ms: 0,
         finished_at_ms: None,
         error: None,
+    }
+}
+
+/// Charges an estimate at the confirmed price: the credits, and each run's
+/// CPU quota scaled by the same factor. The CPU figures stay the fresh
+/// estimate, which calibration compares actual runs against.
+fn cap_estimate(estimate: &mut Estimate, scale: f64, credits: f64, quota_floor_s: f64) {
+    estimate.credits = credits;
+    for run in &mut estimate.per_run {
+        run.quota.cpu_seconds = (run.quota.cpu_seconds * scale).max(quota_floor_s);
+    }
+    estimate.assumptions.push(format!(
+        "charged at the confirmed {credits:.4} credits (the fresh estimate was up to {:.0} % higher)",
+        (REPRICE_TOLERANCE - 1.0) * 100.0
+    ));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn experiment(id: &str, state: ExperimentState, stored_bytes: usize) -> Experiment {
+        let spec = crate::library::examples()
+            .into_iter()
+            .next()
+            .expect("an example")
+            .spec;
+        Experiment {
+            id: id.into(),
+            tenant: "t".into(),
+            spec,
+            runs: Vec::new(),
+            expansion_bytes: 0,
+            estimate: Estimate::default(),
+            network_id: "n".into(),
+            state,
+            run_state: Vec::new(),
+            run_errors: Vec::new(),
+            controls: Vec::new(),
+            artefacts: vec![Arc::new(RunArtefacts::default())],
+            analyses: Arc::new(BTreeMap::new()),
+            summary: None,
+            error: None,
+            submitted_at_ms: now_ms(),
+            finished_at_ms: state.is_final().then(now_ms),
+            progress: watch::channel(placeholder_status()).0,
+            raw_data_dropped: false,
+            stored_bytes,
+            budget_stopped: false,
+        }
+    }
+
+    /// Review round 2, D: the tenant's budget is checked as each run
+    /// finishes. Finished experiments give up raw data first (oldest
+    /// first); when only running experiments hold the bytes, the run that
+    /// would pass the budget stops its experiment.
+    #[test]
+    fn the_tenant_budget_frees_finished_data_first_then_stops() {
+        let config = ServiceConfig {
+            tenant_result_bytes: 10_000,
+            experiment_result_bytes: 10_000,
+            ..ServiceConfig::default()
+        };
+        let mut state = State::default();
+        for (id, run_state, bytes) in [
+            ("old", ExperimentState::Completed, 6_000),
+            ("a", ExperimentState::Running, 3_000),
+            ("b", ExperimentState::Running, 0),
+        ] {
+            state
+                .experiments
+                .insert(id.into(), experiment(id, run_state, bytes));
+            state
+                .order
+                .entry("t".into())
+                .or_default()
+                .push_back(id.into());
+        }
+        let mut garbage = Vec::new();
+        // 9 000 held + 2 000 > 10 000: the finished experiment's raw data
+        // goes, the run is kept.
+        assert_eq!(
+            ExperimentService::over_budget(&mut state, &config, "b", "t", 2_000, &mut garbage),
+            None
+        );
+        assert!(state.experiments["old"].raw_data_dropped);
+        assert_eq!(garbage.len(), 1);
+        state.experiments.get_mut("b").unwrap().stored_bytes = 2_000;
+        // Only running experiments hold bytes now: the account budget stops
+        // the experiment.
+        let reason =
+            ExperimentService::over_budget(&mut state, &config, "b", "t", 5_000, &mut garbage)
+                .expect("over the account budget");
+        assert!(reason.contains("account"), "{reason}");
+        assert!(!state.experiments["a"].raw_data_dropped);
+        // Past the experiment's own budget.
+        let reason =
+            ExperimentService::over_budget(&mut state, &config, "b", "t", 9_000, &mut garbage)
+                .expect("over the experiment budget");
+        assert!(reason.contains("this experiment"), "{reason}");
+        // A stopped experiment is not checked again (its runs stay slim).
+        state.experiments.get_mut("b").unwrap().budget_stopped = true;
+        assert_eq!(
+            ExperimentService::over_budget(&mut state, &config, "b", "t", 9_000, &mut garbage),
+            None
+        );
     }
 }

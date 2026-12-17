@@ -117,6 +117,83 @@ impl RunArtefacts {
         }
     }
 
+    /// A copy whose every recorded series holds at most `max` values (a
+    /// preview: only the kept values are copied). The flag tells whether
+    /// anything was cut.
+    pub fn truncated_copy(&self, max: usize) -> (RunArtefacts, bool) {
+        let mut cut = false;
+        let mut take = |values: &Vec<f32>| {
+            cut |= values.len() > max;
+            values[..values.len().min(max)].to_vec()
+        };
+        let spikes = self
+            .spikes
+            .iter()
+            .map(|(name, s)| {
+                (
+                    name.clone(),
+                    SpikeData {
+                        neurons: s.neurons.clone(),
+                        times_ms: s.times_ms.iter().map(&mut take).collect(),
+                    },
+                )
+            })
+            .collect();
+        let traces = self
+            .traces
+            .iter()
+            .map(|(name, t)| {
+                (
+                    name.clone(),
+                    TraceData {
+                        unit: t.unit.clone(),
+                        dt_ms: t.dt_ms,
+                        neurons: t.neurons.clone(),
+                        values: t.values.iter().map(&mut take).collect(),
+                    },
+                )
+            })
+            .collect();
+        let neuromodulators = self
+            .neuromodulators
+            .iter()
+            .map(|(name, n)| {
+                (
+                    name.clone(),
+                    NeuromodulatorTrace {
+                        dt_ms: n.dt_ms,
+                        dopamine: take(&n.dopamine),
+                        acetylcholine: take(&n.acetylcholine),
+                        serotonin: take(&n.serotonin),
+                        noradrenaline: take(&n.noradrenaline),
+                    },
+                )
+            })
+            .collect();
+        let rates = self
+            .rates
+            .iter()
+            .map(|(name, r)| {
+                (
+                    name.clone(),
+                    RateSeries {
+                        bin_ms: r.bin_ms,
+                        neurons: r.neurons,
+                        rate_hz: take(&r.rate_hz),
+                    },
+                )
+            })
+            .collect();
+        let copy = RunArtefacts {
+            spikes,
+            traces,
+            neuromodulators,
+            rates,
+            ..self.without_data()
+        };
+        (copy, cut)
+    }
+
     /// Approximate size in bytes.
     pub fn size_bytes(&self) -> usize {
         let spikes: usize = self

@@ -8,7 +8,8 @@
 //! The coefficients live in `data/cost-model.json`, with their provenance.
 //! `NM_EXPERIMENT_COST_MODEL` may point at a replacement file. Each finished
 //! run reports its actual CPU time; [`Calibration`] keeps a running ratio of
-//! actual to estimated per node class and scales later estimates by it.
+//! actual to estimated per tenant and node class and scales that tenant's
+//! later estimates by it.
 
 use crate::campaign::{ExpandedRun, digest_value};
 use crate::network::{EngineCapabilities, NetworkDescriptor};
@@ -16,7 +17,7 @@ use crate::spec::{EmbodimentEngine, NumericalProfile, Recording, Stimulus};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Mutex;
 
 /// Credit pricing of the cost model.
@@ -99,7 +100,7 @@ pub struct RunCost {
 }
 
 /// The estimate of a campaign.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct Estimate {
     pub runs: u32,
     pub cpu_seconds: f64,
@@ -125,40 +126,104 @@ pub struct Estimate {
     pub digest: String,
 }
 
-/// Running ratio of actual to estimated CPU time, per node class.
+/// Weight of one run in a running factor.
+const CALIBRATION_ALPHA: f64 = 0.2;
+/// Most a factor moves in one update (multiplicative, either way).
+pub const CALIBRATION_MAX_STEP: f64 = 1.25;
+/// Tenants whose own factors set the shared one.
+pub const CALIBRATION_MIN_TENANTS: usize = 3;
+/// Tenants with their own factor (others use the shared one).
+const CALIBRATION_MAX_TENANTS: usize = 10_000;
+
+fn bounded_step(current: f64, target: f64) -> f64 {
+    target
+        .clamp(
+            current / CALIBRATION_MAX_STEP,
+            current * CALIBRATION_MAX_STEP,
+        )
+        .clamp(0.01, 100.0)
+}
+
+#[derive(Debug, Default)]
+struct CalibrationState {
+    /// Node class -> (shared factor, updates).
+    shared: BTreeMap<String, (f64, u64)>,
+    /// (tenant, node class) -> (factor, runs).
+    tenants: HashMap<(String, String), (f64, u64)>,
+}
+
+/// Running ratio of actual to estimated CPU time.
+///
+/// Each tenant has its own factor per node class, moved only by that
+/// tenant's runs, so one tenant's unusually cheap or expensive runs cannot
+/// shrink another's quotas or change their prices. A tenant without its
+/// own runs starts from the node class's shared factor, which is the
+/// median of the factors of at least [`CALIBRATION_MIN_TENANTS`] tenants
+/// (one outlier tenant cannot drag it). Every update moves a factor by at
+/// most [`CALIBRATION_MAX_STEP`].
 #[derive(Debug, Default)]
 pub struct Calibration {
-    ratios: Mutex<BTreeMap<String, (f64, u64)>>,
+    state: Mutex<CalibrationState>,
 }
 
 impl Calibration {
-    /// Records one finished run (exponentially weighted, alpha 0.2).
-    pub fn record(&self, node_class: &str, estimated_cpu_s: f64, actual_cpu_s: f64) {
+    fn lock(&self) -> std::sync::MutexGuard<'_, CalibrationState> {
+        self.state.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// Records one finished run of `tenant` (exponentially weighted,
+    /// alpha 0.2, bounded step).
+    pub fn record(&self, tenant: &str, node_class: &str, estimated_cpu_s: f64, actual_cpu_s: f64) {
         if !(estimated_cpu_s > 0.0 && actual_cpu_s.is_finite() && actual_cpu_s >= 0.0) {
             return;
         }
         let ratio = (actual_cpu_s / estimated_cpu_s).clamp(0.01, 100.0);
-        if let Ok(mut ratios) = self.ratios.lock() {
-            let entry = ratios.entry(node_class.to_string()).or_insert((ratio, 0));
-            entry.0 = if entry.1 == 0 {
-                ratio
+        let mut state = self.lock();
+        let key = (tenant.to_string(), node_class.to_string());
+        if !state.tenants.contains_key(&key) && state.tenants.len() >= CALIBRATION_MAX_TENANTS {
+            return;
+        }
+        let seed = state.shared.get(node_class).map_or(1.0, |s| s.0);
+        let entry = state.tenants.entry(key).or_insert((seed, 0));
+        let target = (1.0 - CALIBRATION_ALPHA) * entry.0 + CALIBRATION_ALPHA * ratio;
+        entry.0 = bounded_step(entry.0, target);
+        entry.1 += 1;
+        let mut factors: Vec<f64> = state
+            .tenants
+            .iter()
+            .filter(|((_, class), (_, runs))| class == node_class && *runs > 0)
+            .map(|(_, (factor, _))| *factor)
+            .collect();
+        if factors.len() >= CALIBRATION_MIN_TENANTS {
+            factors.sort_by(f64::total_cmp);
+            let mid = factors.len() / 2;
+            let median = if factors.len().is_multiple_of(2) {
+                (factors[mid - 1] + factors[mid]) / 2.0
             } else {
-                0.8 * entry.0 + 0.2 * ratio
+                factors[mid]
             };
-            entry.1 += 1;
+            let shared = state
+                .shared
+                .entry(node_class.to_string())
+                .or_insert((1.0, 0));
+            shared.0 = bounded_step(shared.0, median);
+            shared.1 += 1;
         }
     }
 
-    pub fn factor(&self, node_class: &str) -> f64 {
-        self.ratios
-            .lock()
-            .ok()
-            .and_then(|r| r.get(node_class).map(|(ratio, _)| *ratio))
-            .unwrap_or(1.0)
+    /// The factor for `tenant`'s estimates on `node_class`.
+    pub fn factor(&self, tenant: &str, node_class: &str) -> f64 {
+        let state = self.lock();
+        state
+            .tenants
+            .get(&(tenant.to_string(), node_class.to_string()))
+            .or_else(|| state.shared.get(node_class))
+            .map_or(1.0, |(factor, _)| *factor)
     }
 
+    /// The shared factor per node class.
     pub fn snapshot(&self) -> BTreeMap<String, (f64, u64)> {
-        self.ratios.lock().map(|r| r.clone()).unwrap_or_default()
+        self.lock().shared.clone()
     }
 }
 
@@ -548,8 +613,49 @@ mod tests {
         assert_ne!(a.digest, b.digest);
         assert!((c.cpu_seconds / a.cpu_seconds - 2.0).abs() < 1e-9);
         let calibration = Calibration::default();
-        calibration.record("qc", 10.0, 20.0);
-        assert!((calibration.factor("qc") - 2.0).abs() < 1e-9);
-        assert_eq!(calibration.factor("sm"), 1.0);
+        calibration.record("alice", "qc", 10.0, 20.0);
+        // One run moves the factor by at most the step bound.
+        assert!((calibration.factor("alice", "qc") - 1.2).abs() < 1e-9);
+        assert_eq!(calibration.factor("alice", "sm"), 1.0);
+    }
+
+    /// Re-review N1: one tenant's runs cannot move another tenant's
+    /// estimates; the shared starting factor follows several tenants'
+    /// evidence (median), and every move is bounded.
+    #[test]
+    fn calibration_is_per_tenant_and_robust_to_one_tenant() {
+        let calibration = Calibration::default();
+        // One run moves a factor by at most the step bound, however wild.
+        calibration.record("pricey", "qc", 1.0, 1000.0);
+        assert!((calibration.factor("pricey", "qc") - CALIBRATION_MAX_STEP).abs() < 1e-9);
+        // A tenant with absurdly cheap runs only moves its own factor.
+        calibration.record("cheap", "qc", 100.0, 0.0);
+        let after_one = calibration.factor("cheap", "qc");
+        assert!(
+            (1.0 / CALIBRATION_MAX_STEP..1.0).contains(&after_one),
+            "{after_one}"
+        );
+        for _ in 0..50 {
+            calibration.record("cheap", "qc", 100.0, 0.0);
+        }
+        assert!(calibration.factor("cheap", "qc") < 0.05);
+        assert_eq!(calibration.factor("bob", "qc"), 1.0, "bob is untouched");
+        assert!(
+            calibration.snapshot().is_empty(),
+            "two tenants move nothing shared"
+        );
+        // Three tenants whose runs take twice the estimate move the shared
+        // factor; the cheap outlier does not drag the median down.
+        for _ in 0..20 {
+            for tenant in ["a", "b", "c"] {
+                calibration.record(tenant, "qc", 10.0, 20.0);
+            }
+        }
+        let shared = calibration.snapshot()["qc"].0;
+        assert!(shared > 1.5, "{shared}");
+        // Tenants without runs of their own start from the shared factor.
+        assert!((calibration.factor("new", "qc") - shared).abs() < 1e-9);
+        assert!((calibration.factor("bob", "qc") - shared).abs() < 1e-9);
+        assert!(calibration.factor("cheap", "qc") < 0.05);
     }
 }

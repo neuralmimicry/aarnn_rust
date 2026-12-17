@@ -8,13 +8,80 @@
 #![cfg(feature = "mock")]
 
 use aarnn_experiment::analysis::AnalysisResult;
+use aarnn_experiment::artefacts::RunArtefacts;
 use aarnn_experiment::estimate::CostModel;
 use aarnn_experiment::library;
 use aarnn_experiment::mock::MockExecutor;
-use aarnn_experiment::service::{ExperimentState, SubmitRequest};
-use aarnn_experiment::{ExperimentError, ExperimentService, ServiceConfig};
+use aarnn_experiment::network::{EngineCapabilities, NetworkDescriptor};
+use aarnn_experiment::service::{
+    BoxFuture, ExperimentState, ResolvedNetwork, RunControl, RunJob, SubmitRequest,
+};
+use aarnn_experiment::spec::NetworkRef;
+use aarnn_experiment::{ExperimentError, ExperimentService, RunExecutor, ServiceConfig};
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+
+/// The mock, but each tenant's runs report `ratio` times their estimated
+/// CPU time (1 when the tenant is not listed).
+struct Scaled {
+    inner: MockExecutor,
+    ratios: HashMap<String, f64>,
+}
+
+impl Scaled {
+    fn new<const N: usize>(ratios: [(&str, f64); N]) -> Self {
+        Self {
+            inner: MockExecutor::default(),
+            ratios: ratios.iter().map(|(t, r)| (t.to_string(), *r)).collect(),
+        }
+    }
+}
+
+impl RunExecutor for Scaled {
+    fn capabilities(&self) -> EngineCapabilities {
+        self.inner.capabilities()
+    }
+
+    fn list_networks<'a>(
+        &'a self,
+        tenant: &'a str,
+    ) -> BoxFuture<'a, Result<Vec<NetworkDescriptor>, ExperimentError>> {
+        self.inner.list_networks(tenant)
+    }
+
+    fn resolve<'a>(
+        &'a self,
+        tenant: &'a str,
+        network: &'a NetworkRef,
+    ) -> BoxFuture<'a, Result<ResolvedNetwork, ExperimentError>> {
+        self.inner.resolve(tenant, network)
+    }
+
+    fn execute(
+        &self,
+        job: RunJob,
+        control: RunControl,
+    ) -> BoxFuture<'static, Result<RunArtefacts, ExperimentError>> {
+        let actual =
+            job.estimated_cpu_seconds * self.ratios.get(&job.tenant).copied().unwrap_or(1.0);
+        let run = self.inner.execute(job, control);
+        Box::pin(async move {
+            let mut artefacts = run.await?;
+            artefacts.stats.cpu_seconds = actual;
+            Ok(artefacts)
+        })
+    }
+}
+
+/// Credits proportional to CPU time (no per-run minimum), so a change of
+/// calibration shows in the price.
+fn priced() -> CostModel {
+    let mut model = CostModel::builtin();
+    model.credits.minimum_per_run = 0.0;
+    model.credits.per_cpu_hour = 3.6e6;
+    model
+}
 
 fn service(executor: MockExecutor) -> ExperimentService {
     ExperimentService::new(
@@ -363,4 +430,231 @@ async fn extra_analyses_are_bounded_like_specs() {
         service.analyse_extra("bob", &id, other).await,
         Err(ExperimentError::NotFound { .. })
     ));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn one_tenants_runs_do_not_reprice_another() {
+    // Review round 2, B: calibration is per tenant. Mallory's runs cost 50
+    // times their estimate; Alice's price does not move.
+    let service = ExperimentService::new(
+        Arc::new(Scaled::new([("mallory", 50.0)])),
+        ServiceConfig::default(),
+        priced(),
+    );
+    let spec = example("l5_iv_curve");
+    let before = service.assess_spec("alice", &spec).await.estimate.unwrap();
+    let id = submit(&service, "mallory", spec.clone(), None)
+        .await
+        .unwrap();
+    assert_eq!(
+        wait_final(&service, "mallory", &id).await,
+        ExperimentState::Completed
+    );
+    let mallory = service
+        .assess_spec("mallory", &spec)
+        .await
+        .estimate
+        .unwrap();
+    let after = service.assess_spec("alice", &spec).await.estimate.unwrap();
+    // Four runs, each step bounded to 1.25x: 1.25^4 = 2.44.
+    assert!(
+        mallory.calibration_factor > 2.0 && mallory.calibration_factor < 2.5,
+        "{}",
+        mallory.calibration_factor
+    );
+    assert_eq!(after.calibration_factor, 1.0);
+    assert_eq!(after.credits, before.credits);
+    assert_eq!(after.digest, before.digest);
+    // One tenant alone does not move the shared factor new tenants start
+    // from.
+    assert!(service.calibration().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_confirmed_price_is_never_exceeded() {
+    // Review round 2, C. Alice's runs cost 1.1x the estimate (her factor
+    // ends near 1.06), Carol's 1.5x (near 1.30); both stay in the
+    // calibration band of the estimate they confirmed, so the digest
+    // still matches.
+    let service = ExperimentService::new(
+        Arc::new(Scaled::new([("alice", 1.1), ("carol", 1.5)])),
+        ServiceConfig::default(),
+        priced(),
+    );
+    let spec = example("l5_iv_curve");
+    let mut confirmed = HashMap::new();
+    for tenant in ["alice", "carol"] {
+        let estimate = service.assess_spec(tenant, &spec).await.estimate.unwrap();
+        confirmed.insert(tenant, estimate);
+        let id = submit(&service, tenant, spec.clone(), None).await.unwrap();
+        wait_final(&service, tenant, &id).await;
+    }
+    let request = |tenant: &str| SubmitRequest {
+        spec: spec.clone(),
+        estimate_digest: confirmed[tenant].digest.clone(),
+        idempotency_key: None,
+        physical_approval: None,
+    };
+
+    // Up to 10 % above: charged at the confirmed price. (The receipt
+    // carries the fresh estimate, priced at what was confirmed.)
+    let charged_before = service.usage("alice").credits_estimated;
+    let receipt = service.submit("alice", request("alice")).await.unwrap();
+    let factor = receipt.estimate.calibration_factor;
+    assert!(factor > 1.03 && factor < 1.10, "{factor}");
+    assert_eq!(receipt.estimate.digest, confirmed["alice"].digest);
+    assert_eq!(receipt.estimate.credits, confirmed["alice"].credits);
+    assert!(
+        (service.usage("alice").credits_estimated - charged_before - confirmed["alice"].credits)
+            .abs()
+            < 1e-9
+    );
+    for (charged, shown) in receipt
+        .estimate
+        .per_run
+        .iter()
+        .zip(&confirmed["alice"].per_run)
+    {
+        // The CPU quota is scaled back to the confirmed price.
+        assert!(charged.quota.cpu_seconds <= shown.quota.cpu_seconds * 1.0001);
+    }
+
+    // More than 10 % above: confirm again.
+    match service.submit("carol", request("carol")).await {
+        Err(ExperimentError::EstimateChanged { reason, .. }) => {
+            assert!(reason.contains("rose"), "{reason}")
+        }
+        other => panic!("{other:?}"),
+    }
+    // Estimating again shows the new price, which can then be confirmed.
+    let fresh = service.assess_spec("carol", &spec).await.estimate.unwrap();
+    assert_eq!(fresh.digest, confirmed["carol"].digest);
+    assert!(fresh.credits > confirmed["carol"].credits * 1.10);
+    let receipt = service.submit("carol", request("carol")).await.unwrap();
+    assert_eq!(receipt.estimate.credits, fresh.credits);
+
+    // An estimate never shown to this account (here: another account's)
+    // cannot be confirmed.
+    match service.submit("bob", request("alice")).await {
+        Err(ExperimentError::EstimateChanged { reason, .. }) => {
+            assert!(reason.contains("not on record"), "{reason}")
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_experiment_past_its_storage_budget_stops_cleanly() {
+    // Review round 2, D: the per-experiment budget is enforced as each run
+    // finishes, not only at the end.
+    let measure = service(MockExecutor::default());
+    let id = submit(&measure, "alice", example("l5_iv_curve"), None)
+        .await
+        .unwrap();
+    wait_final(&measure, "alice", &id).await;
+    let largest = measure
+        .results("alice", &id, true)
+        .await
+        .unwrap()
+        .runs
+        .iter()
+        .map(RunArtefacts::size_bytes)
+        .max()
+        .unwrap();
+
+    // Room for any one run, never two.
+    let budget = largest + 1;
+    let service = ExperimentService::new(
+        Arc::new(MockExecutor {
+            parallel_runs: 1,
+            ..MockExecutor::default()
+        }),
+        ServiceConfig {
+            experiment_result_bytes: budget,
+            ..ServiceConfig::default()
+        },
+        CostModel::builtin(),
+    );
+    let id = submit(&service, "alice", example("l5_iv_curve"), None)
+        .await
+        .unwrap();
+    assert_eq!(
+        wait_final(&service, "alice", &id).await,
+        ExperimentState::Failed
+    );
+    let results = service.results("alice", &id, true).await.unwrap();
+    let error = results.status.error.clone().unwrap_or_default();
+    assert!(error.contains("storage budget"), "{error}");
+    assert!(results.raw_data_dropped);
+    let with_data: Vec<&RunArtefacts> = results
+        .runs
+        .iter()
+        .filter(|r| !r.traces.is_empty() || !r.spikes.is_empty())
+        .collect();
+    assert_eq!(with_data.len(), 1, "{:#?}", results.status);
+    assert!(with_data.iter().map(|r| r.size_bytes()).sum::<usize>() <= budget);
+    // The runs done so far keep their analyses.
+    assert!(results.summary.is_some());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn campaign_expansions_are_capped_per_account() {
+    // Review round 2, H: queued and running experiments' expanded specs
+    // count against a per-account budget; finished ones keep only the spec
+    // and per-run digests (extra analyses re-expand it).
+    let spec = example("l5_iv_curve");
+    let one = aarnn_experiment::campaign::json_len_capped(
+        &serde_json::to_value(&spec).unwrap(),
+        usize::MAX,
+    ) * 4;
+    let service = ExperimentService::new(
+        Arc::new(MockExecutor {
+            chunk_steps: 50,
+            chunk_delay: Duration::from_millis(20),
+            parallel_runs: 2,
+        }),
+        ServiceConfig {
+            tenant_expansion_bytes: one + one / 2,
+            ..ServiceConfig::default()
+        },
+        CostModel::builtin(),
+    );
+    let first = submit(&service, "alice", spec.clone(), None).await.unwrap();
+    assert!(matches!(
+        submit(&service, "alice", spec.clone(), None).await,
+        Err(ExperimentError::StorageFull { .. })
+    ));
+    // Another account has its own budget.
+    let other = submit(&service, "bob", spec.clone(), None).await.unwrap();
+    service.cancel("bob", &other).unwrap();
+    service.cancel("alice", &first).unwrap();
+    wait_final(&service, "alice", &first).await;
+    let again = submit(&service, "alice", spec.clone(), None).await.unwrap();
+    service.cancel("alice", &again).unwrap();
+    wait_final(&service, "alice", &again).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn previews_copy_only_the_kept_values() {
+    // Review round 2, E: tools ask for a preview, so long series are cut
+    // while copying, before anything is serialised.
+    let service = service(MockExecutor::default());
+    let id = submit(&service, "alice", example("l5_iv_curve"), None)
+        .await
+        .unwrap();
+    wait_final(&service, "alice", &id).await;
+    let (preview, cut) = service.results_preview("alice", &id, 100).await.unwrap();
+    assert!(cut);
+    let full = service.results("alice", &id, true).await.unwrap();
+    for (short, long) in preview.runs.iter().zip(&full.runs) {
+        let (short, long) = (&short.traces["soma_v"], &long.traces["soma_v"]);
+        assert!(short.values.iter().all(|v| v.len() == 100));
+        assert!(long.values.iter().all(|v| v.len() > 100));
+        assert_eq!(short.values[0][..], long.values[0][..100]);
+    }
+    let (_, cut) = service
+        .results_preview("alice", &id, 1_000_000)
+        .await
+        .unwrap();
+    assert!(!cut);
 }

@@ -16,10 +16,12 @@ pub enum ExperimentError {
     NotFound { id: String },
     #[error("no network `{network}` for this account")]
     NetworkNotFound { network: String },
-    #[error(
-        "the estimate changed (confirmed {confirmed}, now {current}); review the new estimate and confirm again"
-    )]
-    EstimateChanged { confirmed: String, current: String },
+    #[error("the estimate changed ({reason}); review the new estimate and confirm again")]
+    EstimateChanged {
+        confirmed: String,
+        current: String,
+        reason: String,
+    },
     #[error("idempotency key `{key}` was already used for a different request")]
     IdempotencyConflict { key: String },
     #[error("{message}")]
@@ -34,6 +36,9 @@ pub enum ExperimentError {
     },
     #[error("too many experiments are active for this account ({active}); wait for one to finish")]
     TooBusy { active: usize },
+    /// A storage budget (results or campaign expansions) is used up.
+    #[error("{message}")]
+    StorageFull { message: String },
     #[error("the experiment was cancelled")]
     Cancelled,
     #[error("the engine failed: {message}")]
@@ -55,6 +60,7 @@ impl ExperimentError {
             Self::ApprovalRequired { .. } => "approval_required",
             Self::QuotaExceeded { .. } => "quota_exceeded",
             Self::TooBusy { .. } => "too_busy",
+            Self::StorageFull { .. } => "storage_full",
             Self::Cancelled => "cancelled",
             Self::Engine { .. } => "engine",
             Self::Internal { .. } => "internal",
@@ -70,7 +76,7 @@ impl ExperimentError {
             Self::Unsupported { .. } => 501,
             Self::ApprovalRequired { .. } => 403,
             Self::QuotaExceeded { .. } => 429,
-            Self::TooBusy { .. } => 429,
+            Self::TooBusy { .. } | Self::StorageFull { .. } => 429,
             Self::Cancelled => 409,
             Self::Engine { .. } => 502,
             Self::Internal { .. } => 500,
@@ -79,7 +85,7 @@ impl ExperimentError {
 
     pub fn retryable(&self) -> bool {
         match self {
-            Self::TooBusy { .. } => true,
+            Self::TooBusy { .. } | Self::StorageFull { .. } => true,
             Self::Engine { retryable, .. } => *retryable,
             _ => false,
         }
