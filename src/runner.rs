@@ -31856,7 +31856,8 @@ mod tests {
             observed_growth,
             "replay did not exercise a committed growth event"
         );
-        // The replay has real delayed synapses on every route.
+        // The replay has real delayed synapses on every route (the sensory
+        // synapse feeds layer 0, so only with input into layer 0).
         let routes = [
             gpu.recv_in.iter().map(Vec::len).sum::<usize>(),
             gpu.recv_fwd.iter().flatten().map(Vec::len).sum::<usize>(),
@@ -31865,7 +31866,10 @@ mod tests {
             gpu.recv_out.iter().map(Vec::len).sum::<usize>(),
         ];
         assert!(
-            routes.iter().all(|&n| n > 0),
+            routes
+                .iter()
+                .enumerate()
+                .all(|(route, &n)| n > 0 || (route == 0 && sensory_target_layer != Some(0))),
             "replay lost a synapse route (in, fwd, bwd, rec, out): {routes:?}"
         );
         // No sparse route is certified: each accumulation stage took the
