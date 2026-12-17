@@ -751,16 +751,28 @@ A save or control action (save, reset, repeat, import, delete) first pauses the 
 
 Every internal gRPC connection uses the same settings. This covers the
 orchestrator, nodes, web UI and management CLI. A peer that goes silent is
-found by HTTP/2 keepalive pings, so its calls fail quickly instead of waiting
-for their deadlines.
+found by HTTP/2 keepalive pings. With the defaults, its connection closes
+after about 70 s (ping interval plus timeout) instead of staying half-open
+until the OS gives up, which can take hours.
 
 | Setting | Default | Effect |
 |---|---|---|
 | `NM_GRPC_KEEPALIVE_SECS` | `10` | HTTP/2 ping interval, client and server. `0` turns pings off. |
-| `NM_GRPC_KEEPALIVE_TIMEOUT_SECS` | `20` | A connection whose ping is not answered within this time is closed. |
-| `NM_GRPC_TCP_KEEPALIVE_SECS` | `30` | TCP keepalive on every socket. `0` turns it off. |
+| `NM_GRPC_KEEPALIVE_TIMEOUT_SECS` | the peer eviction window (`NM_ORCHESTRATOR_PEER_EVICT_SECS`, 60) | A connection whose ping is not answered within this time is closed. |
+| `NM_GRPC_TCP_KEEPALIVE_SECS` | `30` | TCP keepalive on every socket. `0` turns it off. The kernel answers these probes, so a busy node does not fail them. |
 | `NM_GRPC_SERVER_CONCURRENCY_PER_CONNECTION` | `256` | The most requests one connection runs at once on a server. Further requests queue. The limit counts a stream only until its handler returns, so open spike streams do not use it up. `0` removes the limit. |
 | `NM_GRPC_COMPRESSION` | off | `zstd` compresses this process's cluster gRPC traffic: the requests it sends to the orchestrator and nodes, and the responses it receives, including snapshot and warm-copy exports. |
+
+Keepalive must never close a connection sooner than the orchestrator would
+evict the peer behind it. Until simulation steps move off the tokio runtime
+(audit F01), a node whose workers are busy stepping can be slow to ack pings,
+because its connection tasks share that runtime. The eviction window was
+raised to 60 s on 12 Dec 2026 so that such nodes are not evicted in the middle
+of a multi-GB payload fetch. A ping timeout shorter than that window would cut
+the same snapshot and warm-refresh streams. The timeout therefore defaults to
+the eviction window. If `NM_GRPC_KEEPALIVE_SECS` plus
+`NM_GRPC_KEEPALIVE_TIMEOUT_SECS` comes to less than the window, the process
+warns at startup.
 
 Servers in this release accept zstd and answer in zstd when the caller asks
 for it. Older servers reject a compressed request with `Unimplemented`. For

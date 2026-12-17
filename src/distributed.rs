@@ -558,47 +558,67 @@ fn grpc_max_message_bytes() -> usize {
 /// waits on it. HTTP/2 PINGs close such a connection within `interval +
 /// timeout`; peers on an older release answer PINGs too (the h2 layer acks
 /// them), so this is safe in a mixed-version cluster.
+///
+/// Keepalive must never close a connection sooner than the orchestrator
+/// would evict its peer ([`peer_evict_after`], 60 s). A node whose tokio
+/// workers are busy stepping networks acks PINGs late, because its
+/// connection tasks run on the same runtime, and the eviction window was
+/// raised to 60 s (12 Dec 2026) so that such nodes keep multi-GB snapshot
+/// and warm-refresh transfers. The default PING timeout is therefore the
+/// eviction window itself.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct GrpcKeepalive {
     /// HTTP/2 PING interval (`NM_GRPC_KEEPALIVE_SECS`, 10; `0` sends none).
     pub interval: Option<Duration>,
     /// How long a PING waits for its ack before the connection is closed
-    /// (`NM_GRPC_KEEPALIVE_TIMEOUT_SECS`, 20). Generous, because a busy
-    /// peer's runtime can be slow to ack.
+    /// (`NM_GRPC_KEEPALIVE_TIMEOUT_SECS`; default the peer eviction window,
+    /// see the type's documentation).
     pub timeout: Duration,
     /// TCP keepalive idle time (`NM_GRPC_TCP_KEEPALIVE_SECS`, 30; `0` off).
+    /// The kernel answers these probes, so a busy runtime does not fail
+    /// them.
     pub tcp: Option<Duration>,
 }
 
 impl GrpcKeepalive {
-    pub const DEFAULT: Self = Self {
-        interval: Some(Duration::from_secs(10)),
-        timeout: Duration::from_secs(20),
-        tcp: Some(Duration::from_secs(30)),
-    };
+    const DEFAULT_INTERVAL: Duration = Duration::from_secs(10);
+    const DEFAULT_TCP: Duration = Duration::from_secs(30);
 
     /// The policy from the environment, read once per process.
     pub fn from_env() -> Self {
         static POLICY: std::sync::OnceLock<GrpcKeepalive> = std::sync::OnceLock::new();
         *POLICY.get_or_init(|| {
-            let secs = |key: &str| {
-                std::env::var(key)
-                    .ok()
-                    .and_then(|value| value.trim().parse::<u64>().ok())
-            };
-            let optional = |key: &str, default: Option<Duration>| match secs(key) {
-                Some(0) => None,
-                Some(value) => Some(Duration::from_secs(value)),
-                None => default,
-            };
-            Self {
-                interval: optional("NM_GRPC_KEEPALIVE_SECS", Self::DEFAULT.interval),
-                timeout: secs("NM_GRPC_KEEPALIVE_TIMEOUT_SECS")
-                    .filter(|value| *value > 0)
-                    .map_or(Self::DEFAULT.timeout, Duration::from_secs),
-                tcp: optional("NM_GRPC_TCP_KEEPALIVE_SECS", Self::DEFAULT.tcp),
+            let evict_after = peer_evict_after();
+            let policy = Self::parse(|key| std::env::var(key).ok(), evict_after);
+            if let Some(interval) = policy.interval
+                && interval + policy.timeout < evict_after
+            {
+                nm_err!(
+                    "[warn] gRPC keepalive closes a silent connection after {} s, before the {} s peer eviction window: a node busy stepping may lose its transfers; raise NM_GRPC_KEEPALIVE_TIMEOUT_SECS",
+                    (interval + policy.timeout).as_secs(),
+                    evict_after.as_secs()
+                );
             }
+            policy
         })
+    }
+
+    /// The policy from `var` (an environment lookup) in a process whose
+    /// peer eviction window is `evict_after`.
+    fn parse(var: impl Fn(&str) -> Option<String>, evict_after: Duration) -> Self {
+        let secs = |key: &str| var(key).and_then(|value| value.trim().parse::<u64>().ok());
+        let optional = |key: &str, default: Duration| match secs(key) {
+            Some(0) => None,
+            Some(value) => Some(Duration::from_secs(value)),
+            None => Some(default),
+        };
+        Self {
+            interval: optional("NM_GRPC_KEEPALIVE_SECS", Self::DEFAULT_INTERVAL),
+            timeout: secs("NM_GRPC_KEEPALIVE_TIMEOUT_SECS")
+                .filter(|value| *value > 0)
+                .map_or(evict_after, Duration::from_secs),
+            tcp: optional("NM_GRPC_TCP_KEEPALIVE_SECS", Self::DEFAULT_TCP),
+        }
     }
 
     pub fn apply_to_endpoint(
@@ -34442,6 +34462,37 @@ mod tests {
         assert!(outcome.is_err(), "the silent peer answered");
         assert!(started.elapsed() < Duration::from_secs(10));
         held.abort();
+    }
+
+    /// Keepalive must not close a connection that peer eviction still
+    /// tolerates: a node busy stepping acks PINGs late, and closing its
+    /// connection would cut a multi-GB transfer the orchestrator lets run.
+    #[test]
+    fn the_default_keepalive_outlasts_the_eviction_window() {
+        let unset = |_: &str| None::<String>;
+        for evict_after in [
+            parse_peer_evict_after(None),
+            parse_peer_evict_after(Some("180")),
+            parse_peer_evict_after(Some("5")),
+        ] {
+            let keepalive = GrpcKeepalive::parse(unset, evict_after);
+            let interval = keepalive.interval.expect("PINGs are on by default");
+            assert!(
+                interval + keepalive.timeout >= evict_after,
+                "{keepalive:?} closes before {evict_after:?}"
+            );
+            assert!(keepalive.timeout >= evict_after, "{keepalive:?}");
+        }
+        assert!(
+            GrpcKeepalive::parse(unset, parse_peer_evict_after(None)).timeout
+                >= Duration::from_secs(60)
+        );
+        // An explicit setting still wins (and is warned about at startup).
+        let short = GrpcKeepalive::parse(
+            |key: &str| (key == "NM_GRPC_KEEPALIVE_TIMEOUT_SECS").then(|| "5".to_owned()),
+            parse_peer_evict_after(None),
+        );
+        assert_eq!(short.timeout, Duration::from_secs(5));
     }
 
     #[tokio::test]
