@@ -25,6 +25,8 @@
 //! rendering paradigm for high responsiveness.
 #[cfg(feature = "growth3d")]
 mod anatomy;
+/// Plain-English experiment chat window (talks to the web UI agent API).
+mod experiment_chat;
 
 #[cfg(feature = "ui")]
 use eframe::{egui, egui::vec2};
@@ -15895,6 +15897,7 @@ impl eframe::App for App {
         observe_time!("App::update");
         observe_hit!("ui_frame");
         self.render_video_preview(&ctx);
+        experiment_chat::show(&ctx);
 
         #[cfg(feature = "ui_screenshot")]
         {

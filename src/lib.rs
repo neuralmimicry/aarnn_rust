@@ -64,6 +64,8 @@ pub mod deterministic;
 pub mod durability;
 /// User-agnostic engine facade around `Runner`.
 pub mod engine;
+/// Local executor for agent experiments (`aarnn-experiment`).
+pub mod experiment_engine;
 /// Explicitly consented independent-brain federation links.
 pub mod federation;
 /// Explicit bounded global-field events for causal execution.

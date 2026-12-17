@@ -10,6 +10,8 @@ use mirror_activity::{MirrorActivity, MirrorStatus};
 #[path = "web_ui/mirror_peers.rs"]
 mod mirror_peers;
 use mirror_peers::MirrorPeers;
+#[path = "web_ui/agentic.rs"]
+mod agentic;
 #[path = "web_ui/single_flight.rs"]
 mod single_flight;
 use single_flight::SingleFlightCache;
@@ -642,6 +644,9 @@ struct AppState {
     /// Hosted tenancy: when set, runtime workspaces are bounded by each
     /// owner's subscription entitlement from Billing.
     tenancy: Option<Arc<EntitlementClient>>,
+    /// Agent tools, experiment service and experiment chat
+    /// (`/api/agentic/*`, `/api/experiments/*`, `/api/mcp`).
+    agentic: Arc<agentic::AgenticState>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]
@@ -847,6 +852,9 @@ fn api_access_requirement(method: &Method, path: &str) -> Option<AccessRequireme
     } else {
         method.as_str()
     };
+    if let Some(requirement) = agentic::access_requirement(method, segments.as_slice()) {
+        return Some(requirement);
+    }
     match (method, segments.as_slice()) {
         (_, ["api", "logout"]) => None,
         ("GET", ["api", "tokens"]) => Some(AccessRequirement::aarnn_request()),
@@ -2634,6 +2642,7 @@ async fn main() -> anyhow::Result<()> {
     }
     // Kept for the shutdown path below: the state owns the other handle.
     let runtime_for_shutdown = runtime.clone();
+    let agentic_state = agentic::AgenticState::from_env(&args.listen, auth.mode != AuthMode::None);
     let state = Arc::new(AppState {
         // The canonical form, so the browser's default target matches the
         // allow-list entry exactly.
@@ -2671,6 +2680,7 @@ async fn main() -> anyhow::Result<()> {
         )),
         fpv_job_root: fpv_job_root.clone(),
         tenancy,
+        agentic: agentic_state,
     });
     if !args.disable_fpv_workers {
         tokio::spawn(fpv_jobs::worker_loop(fpv_job_root));
@@ -2835,6 +2845,7 @@ fn build_app(state: Arc<AppState>) -> Router {
         .route("/llm/mirror", post(llm_mirror))
         .route("/update_network", post(update_network))
         .route("/control_network", post(control_network))
+        .merge(agentic::routes(&state.agentic))
         .layer(DefaultBodyLimit::max(grpc_max_message_bytes()))
         .layer(middleware::from_fn_with_state(
             state.clone(),
@@ -2853,6 +2864,7 @@ fn build_app(state: Arc<AppState>) -> Router {
         .route("/webgl-world.js", get(webgl_world_js))
         .route("/sim-content.generated.js", get(sim_content_js))
         .route("/shell.js", get(shell_js))
+        .route("/experiment-chat.js", get(experiment_chat_js))
         .route("/style.css", get(style_css))
         .route("/docs", get(docs_page))
         .route("/docs/", get(docs_page))
@@ -3088,6 +3100,19 @@ async fn sim_content_js() -> impl IntoResponse {
         headers,
         include_str!("../../web_ui/sim-content.generated.js"),
     )
+}
+
+async fn experiment_chat_js() -> impl IntoResponse {
+    let mut headers = axum::http::HeaderMap::new();
+    headers.insert(
+        axum::http::header::CONTENT_TYPE,
+        HeaderValue::from_static("application/javascript; charset=utf-8"),
+    );
+    headers.insert(
+        axum::http::header::CACHE_CONTROL,
+        HeaderValue::from_static("no-store, max-age=0"),
+    );
+    (headers, include_str!("../../web_ui/experiment-chat.js"))
 }
 
 async fn shell_js() -> impl IntoResponse {

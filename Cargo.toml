@@ -14,6 +14,9 @@ default-members = ["."]
 resolver = "2"
 
 [dependencies]
+# Agent interfaces: experiment spec and job service, MCP tools and chat.
+aarnn-experiment = { path = "crates/aarnn-experiment" }
+aarnn-mcp = { path = "crates/aarnn-mcp" }
 aarnn-aer-legacy = { path = "crates/aarnn-aer-legacy" }
 aarnn-fpaa-orchestrator = { path = "crates/aarnn-fpaa-orchestrator", optional = true }
 libm = "0.2"
