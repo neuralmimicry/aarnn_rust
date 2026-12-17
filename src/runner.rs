@@ -31513,12 +31513,15 @@ mod tests {
         net.dend_velocity = 0.25;
         net.p_release_default = 0.61;
         net.aarnn_release_prob_heterogeneity = 0.17;
-        // Depth 2: the synaptic filter on. The default random-energy drive
-        // stays on, and so do the theta and perceptual-error drives: the
-        // CPU filters them together with layer 0's synaptic current.
+        // Depth 2: the synaptic filter on, with layer 0's drives (the CPU
+        // filters them together with its synaptic current): the
+        // perceptual-error drive, and either the default random-energy
+        // drive (drawn from the runner's own generator, which the snapshot
+        // carries) or, with input into layer 0, the theta drive that
+        // replaces it.
         net.aarnn_layer_depth = 2;
         net.aarnn_bio.stp_enabled = true;
-        net.theta_rhythm_enabled = true;
+        net.theta_rhythm_enabled = sensory_target_layer.is_some();
         net.perceptual_loop_enabled = true;
         net.aarnn_ambient_energy_level = 0.0;
         net.aarnn_resonance_gain = 0.0;
@@ -31833,16 +31836,16 @@ mod tests {
             assert_close(
                 &format!("neuromodulators and resonance at step {step}"),
                 &[
-                    gpu.neuromod_dopamine,
-                    gpu.neuromod_ach,
-                    gpu.neuromod_serotonin,
-                    gpu.resonance_level,
+                    f64::from(gpu.neuromod_dopamine),
+                    f64::from(gpu.neuromod_ach),
+                    f64::from(gpu.neuromod_serotonin),
+                    f64::from(gpu.resonance_level),
                 ],
                 &[
-                    cpu.neuromod_dopamine,
-                    cpu.neuromod_ach,
-                    cpu.neuromod_serotonin,
-                    cpu.resonance_level,
+                    f64::from(cpu.neuromod_dopamine),
+                    f64::from(cpu.neuromod_ach),
+                    f64::from(cpu.neuromod_serotonin),
+                    f64::from(cpu.resonance_level),
                 ],
             );
             // Every state array by raw bits.
