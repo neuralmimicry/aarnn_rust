@@ -367,15 +367,29 @@ pub fn estimate(
     credits = credits.max(rates.minimum_per_run * per_run.len() as f64);
     let credits = (credits * 1e4).round() / 1e4;
 
+    // The confirmation binds what the person agreed to: this spec, on this
+    // network, priced by this cost-model version on this node class. The
+    // estimate is a pure function of those plus the calibration factor,
+    // which moves whenever any tenant's run finishes; binding the raw
+    // calibrated numbers made confirmations fail on a busy server and let
+    // the digest reveal other tenants' activity. Only a coarse calibration
+    // band (a factor-of-two step) is bound, so a large repricing still
+    // needs a new confirmation.
+    let calibration_band = if calibration_factor.is_finite() && calibration_factor > 0.0 {
+        libm::round(libm::log2(calibration_factor)) as i64
+    } else {
+        0
+    };
     let digest = digest_value(&json!({
         "spec": campaign_spec_digest,
         "network": descriptor.digest,
         "network_id": descriptor.id,
         "model": model.version,
         "runs": per_run.len(),
-        "credits": credits,
-        "cpu_seconds": (cpu * 1e3).round() / 1e3,
         "node_class": capabilities.node_class,
+        "gpu": capabilities.gpu,
+        "cores_per_run": capabilities.cores_per_run,
+        "calibration_band": calibration_band,
     }));
     Estimate {
         runs: per_run.len() as u32,
@@ -474,6 +488,30 @@ mod tests {
             node_sets: BTreeMap::new(),
             digest: None,
         }
+    }
+
+    #[test]
+    fn the_confirmation_digest_ignores_small_calibration_moves() {
+        // Review finding 5: another tenant's finished run nudges the
+        // calibration factor; a confirmation must survive that, and must
+        // not reveal it, but a repricing of 2x or more needs a new one.
+        let spec = crate::library::examples().remove(1).spec;
+        let runs = expand(&spec, 64).unwrap();
+        let model = CostModel::builtin();
+        let at = |factor: f64| estimate(&runs, &celegans(), &caps(), &model, factor, "d");
+        let base = at(1.0);
+        for nudged in [0.8, 0.95, 1.05, 1.3] {
+            let moved = at(nudged);
+            assert_ne!(moved.cpu_seconds, base.cpu_seconds);
+            assert_eq!(moved.digest, base.digest, "factor {nudged}");
+        }
+        assert_ne!(at(2.5).digest, base.digest);
+        assert_ne!(at(0.3).digest, base.digest);
+        // A different spec digest still changes it.
+        assert_ne!(
+            estimate(&runs, &celegans(), &caps(), &model, 1.0, "other").digest,
+            base.digest
+        );
     }
 
     #[test]

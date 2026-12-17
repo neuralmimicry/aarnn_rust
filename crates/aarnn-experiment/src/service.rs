@@ -62,6 +62,9 @@ pub struct RunJob {
     pub run: ExpandedRun,
     pub quota: Quota,
     pub estimated_cpu_seconds: f64,
+    /// Most bytes the run may record; executors stop the run with
+    /// `QuotaExceeded` once [`crate::program::RunProgram`] reports it full.
+    pub max_result_bytes: u64,
 }
 
 /// Cancel flag and progress counters shared with an executor.
@@ -136,8 +139,16 @@ pub struct ServiceConfig {
     /// Result bytes kept per tenant; beyond it the oldest raw data is
     /// dropped (analyses and summaries stay).
     pub tenant_result_bytes: usize,
+    /// Most bytes one run may record while it runs (never above
+    /// `tenant_result_bytes`).
+    #[serde(default = "default_run_result_bytes")]
+    pub run_result_bytes: usize,
     /// Finished experiments older than this are evicted.
     pub retention_seconds: u64,
+}
+
+fn default_run_result_bytes() -> usize {
+    128 * 1024 * 1024
 }
 
 impl Default for ServiceConfig {
@@ -148,6 +159,7 @@ impl Default for ServiceConfig {
             tenant_active_experiments: 8,
             tenant_retained_experiments: 64,
             tenant_result_bytes: 512 * 1024 * 1024,
+            run_result_bytes: default_run_result_bytes(),
             retention_seconds: 7 * 24 * 3600,
         }
     }
@@ -163,6 +175,10 @@ impl ServiceConfig {
                 .unwrap_or(default)
         };
         let base = Self::default();
+        let tenant_result_bytes = read(
+            "NM_EXPERIMENT_TENANT_RESULT_BYTES",
+            base.tenant_result_bytes,
+        );
         Self {
             policy: ValidationPolicy::from_env(),
             tenant_concurrency: read("NM_EXPERIMENT_TENANT_CONCURRENCY", base.tenant_concurrency),
@@ -174,10 +190,9 @@ impl ServiceConfig {
                 "NM_EXPERIMENT_TENANT_RETAINED",
                 base.tenant_retained_experiments,
             ),
-            tenant_result_bytes: read(
-                "NM_EXPERIMENT_TENANT_RESULT_BYTES",
-                base.tenant_result_bytes,
-            ),
+            tenant_result_bytes,
+            run_result_bytes: read("NM_EXPERIMENT_RUN_RESULT_BYTES", base.run_result_bytes)
+                .min(tenant_result_bytes),
             retention_seconds: read("NM_EXPERIMENT_RETENTION_S", base.retention_seconds as usize)
                 as u64,
         }
@@ -299,15 +314,16 @@ struct Experiment {
     id: String,
     tenant: String,
     spec: ExperimentSpec,
-    runs: Vec<ExpandedRun>,
+    runs: Arc<Vec<ExpandedRun>>,
     estimate: Estimate,
     network_id: String,
     state: ExperimentState,
     run_state: Vec<RunState>,
     run_errors: Vec<Option<String>>,
     controls: Vec<RunControl>,
-    artefacts: Vec<RunArtefacts>,
-    analyses: BTreeMap<String, AnalysisResult>,
+    /// Shared so readers copy them outside the service lock.
+    artefacts: Vec<Arc<RunArtefacts>>,
+    analyses: Arc<BTreeMap<String, AnalysisResult>>,
     summary: Option<String>,
     error: Option<String>,
     submitted_at_ms: u64,
@@ -374,7 +390,7 @@ impl Experiment {
     }
 
     fn result_bytes(&self) -> usize {
-        self.artefacts.iter().map(RunArtefacts::size_bytes).sum()
+        self.artefacts.iter().map(|a| a.size_bytes()).sum()
     }
 }
 
@@ -453,7 +469,23 @@ impl ExperimentService {
     /// Validates untrusted JSON fully (schema, semantics, network,
     /// capabilities) and estimates it when it is valid.
     pub async fn assess_value(&self, tenant: &str, value: &Value) -> Assessment {
-        let (spec, report) = validate::validate_value(value, &self.config.policy);
+        let policy = self.config.policy;
+        let for_check = value.clone();
+        let (spec, report) =
+            tokio::task::spawn_blocking(move || validate::validate_value(&for_check, &policy))
+                .await
+                .unwrap_or_else(|e| {
+                    (
+                        None,
+                        validate::ValidationReport::from_issues(vec![
+                            validate::ValidationIssue::error(
+                                "/",
+                                validate::IssueKind::Schema,
+                                format!("validation failed: {e}"),
+                            ),
+                        ]),
+                    )
+                });
         match spec {
             Some(spec) => self.assess(tenant, &spec, report).await,
             None => Assessment {
@@ -465,14 +497,21 @@ impl ExperimentService {
         }
     }
 
-    /// Validates and estimates a typed spec.
+    /// Validates (size, schema ranges, semantics) and estimates a typed
+    /// spec.
     pub async fn assess_spec(&self, tenant: &str, spec: &ExperimentSpec) -> Assessment {
-        let report = validate::validate_spec(spec, &self.config.policy);
-        // Re-run the schema check on the typed value too.
-        let value = serde_json::to_value(spec).unwrap_or(Value::Null);
-        let (_, schema_report) = validate::validate_value(&value, &self.config.policy);
-        let mut report = report;
-        report.extend(schema_report.issues);
+        let policy = self.config.policy;
+        let for_check = spec.clone();
+        let report =
+            tokio::task::spawn_blocking(move || validate::validate_spec(&for_check, &policy))
+                .await
+                .unwrap_or_else(|e| {
+                    validate::ValidationReport::from_issues(vec![validate::ValidationIssue::error(
+                        "/",
+                        validate::IssueKind::Schema,
+                        format!("validation failed: {e}"),
+                    )])
+                });
         self.assess(tenant, spec, report).await
     }
 
@@ -518,22 +557,33 @@ impl ExperimentService {
         .await
         .unwrap_or_default();
         report.extend(network_issues);
-        let estimate = if report
-            .runs
-            .is_some_and(|r| r as usize <= self.config.policy.max_runs)
+        let estimate = if report.valid
+            && report
+                .runs
+                .is_some_and(|r| r as usize <= self.config.policy.max_runs)
         {
-            campaign::expand(spec, self.config.policy.max_runs)
-                .ok()
-                .map(|runs| {
+            // Expansion clones the spec per run and digests each one: keep
+            // it off the async workers.
+            let spec = spec.clone();
+            let descriptor = resolved.descriptor.clone();
+            let model = self.model.clone();
+            let factor = self.calibration.factor(&capabilities.node_class);
+            let max_runs = self.config.policy.max_runs;
+            tokio::task::spawn_blocking(move || {
+                campaign::expand(&spec, max_runs).ok().map(|runs| {
                     estimate::estimate(
                         &runs,
-                        &resolved.descriptor,
+                        &descriptor,
                         &capabilities,
-                        &self.model,
-                        self.calibration.factor(&capabilities.node_class),
-                        &campaign::digest_of(spec),
+                        &model,
+                        factor,
+                        &campaign::digest_of(&spec),
                     )
                 })
+            })
+            .await
+            .ok()
+            .flatten()
         } else {
             None
         };
@@ -552,7 +602,12 @@ impl ExperimentService {
         tenant: &str,
         request: SubmitRequest,
     ) -> Result<SubmitReceipt, ExperimentError> {
-        let spec_digest = campaign::digest_of(&request.spec);
+        let for_digest = request.spec.clone();
+        let spec_digest = tokio::task::spawn_blocking(move || campaign::digest_of(&for_digest))
+            .await
+            .map_err(|e| ExperimentError::Internal {
+                message: e.to_string(),
+            })?;
         if let Some(key) = &request.idempotency_key {
             let state = self.lock();
             if let Some((id, digest)) = state.idempotency.get(&(tenant.to_string(), key.clone())) {
@@ -600,11 +655,18 @@ impl ExperimentService {
                     .into(),
             });
         }
-        let runs = campaign::expand(&request.spec, self.config.policy.max_runs).map_err(|e| {
-            ExperimentError::Internal {
-                message: e.to_string(),
-            }
-        })?;
+        let for_expand = request.spec.clone();
+        let max_runs = self.config.policy.max_runs;
+        let runs = Arc::new(
+            tokio::task::spawn_blocking(move || campaign::expand(&for_expand, max_runs))
+                .await
+                .map_err(|e| ExperimentError::Internal {
+                    message: e.to_string(),
+                })?
+                .map_err(|e| ExperimentError::Internal {
+                    message: e.to_string(),
+                })?,
+        );
         let network = assessment
             .network
             .ok_or_else(|| ExperimentError::Internal {
@@ -658,7 +720,7 @@ impl ExperimentService {
                 network_id: network.id.clone(),
                 state: ExperimentState::Queued,
                 artefacts: Vec::new(),
-                analyses: BTreeMap::new(),
+                analyses: Arc::new(BTreeMap::new()),
                 summary: None,
                 error: None,
                 submitted_at_ms: now_ms(),
@@ -725,12 +787,12 @@ impl ExperimentService {
         tenant: String,
         network: NetworkRef,
         resolved: Arc<ResolvedNetwork>,
-        runs: Vec<ExpandedRun>,
+        runs: Arc<Vec<ExpandedRun>>,
         costs: Vec<estimate::RunCost>,
         tenant_permits: Arc<Semaphore>,
     ) {
         let mut tasks = tokio::task::JoinSet::new();
-        for (slot, run) in runs.into_iter().enumerate() {
+        for (slot, run) in runs.iter().cloned().enumerate() {
             let Some(control) = self.with_experiment(&id, |e| e.controls[slot].clone()) else {
                 return;
             };
@@ -746,6 +808,10 @@ impl ExperimentService {
                     wall_seconds: 60.0,
                 }),
                 estimated_cpu_seconds: cost.as_ref().map(|c| c.cpu_seconds).unwrap_or(0.0),
+                max_result_bytes: self
+                    .config
+                    .run_result_bytes
+                    .min(self.config.tenant_result_bytes) as u64,
             };
             let executor = self.executor.clone();
             let global = self.global.clone();
@@ -820,7 +886,7 @@ impl ExperimentService {
             self.with_experiment(&id, |e| {
                 match analysed {
                     Ok((analyses, summary)) => {
-                        e.analyses = analyses;
+                        e.analyses = Arc::new(analyses);
                         e.summary = Some(summary);
                     }
                     Err(error) => e.error = Some(format!("analysis failed: {error}")),
@@ -875,7 +941,7 @@ impl ExperimentService {
                     cpu = artefacts.stats.cpu_seconds;
                     artefacts.stats.estimated_cpu_seconds = estimated;
                     e.run_state[slot] = RunState::Completed;
-                    e.artefacts.push(artefacts);
+                    e.artefacts.push(Arc::new(artefacts));
                     e.artefacts.sort_by_key(|a| a.index);
                     ok = true;
                 }
@@ -983,7 +1049,10 @@ impl ExperimentService {
     }
 
     /// Results; raw recordings only with `include_data`.
-    pub fn results(
+    ///
+    /// Only `Arc` handles are taken under the service lock; copying the
+    /// recordings and analyses happens on the blocking pool.
+    pub async fn results(
         &self,
         tenant: &str,
         id: &str,
@@ -991,41 +1060,97 @@ impl ExperimentService {
     ) -> Result<ExperimentResults, ExperimentError> {
         let crate_version = env!("CARGO_PKG_VERSION").to_string();
         let executor = self.executor.capabilities().executor;
-        self.get_owned(tenant, id, |e| ExperimentResults {
-            status: e.status(),
-            summary: e.summary.clone(),
-            analyses: e.analyses.clone(),
-            runs: e
-                .artefacts
+        let (status, summary, analyses, artefacts, provenance, raw_data_dropped) =
+            self.get_owned(tenant, id, |e| {
+                (
+                    e.status(),
+                    e.summary.clone(),
+                    e.analyses.clone(),
+                    e.artefacts.clone(),
+                    Provenance {
+                        experiment_id: e.id.clone(),
+                        spec_digest: e.estimate.spec_digest.clone(),
+                        network_id: e.network_id.clone(),
+                        network_digest: e.estimate.network_digest.clone(),
+                        estimate_digest: e.estimate.digest.clone(),
+                        cost_model_version: e.estimate.cost_model_version.clone(),
+                        executor,
+                        crate_version,
+                        submitted_at: e.submitted_at_ms.to_string(),
+                        finished_at: e.finished_at_ms.map(|t| t.to_string()),
+                    },
+                    e.raw_data_dropped,
+                )
+            })?;
+        let (analyses, runs) = tokio::task::spawn_blocking(move || {
+            let runs = artefacts
                 .iter()
                 .map(|a| {
                     if include_data {
-                        a.clone()
+                        RunArtefacts::clone(a)
                     } else {
-                        RunArtefacts {
-                            spikes: BTreeMap::new(),
-                            traces: BTreeMap::new(),
-                            neuromodulators: BTreeMap::new(),
-                            rates: BTreeMap::new(),
-                            ..a.clone()
-                        }
+                        a.without_data()
                     }
                 })
-                .collect(),
-            provenance: Provenance {
-                experiment_id: e.id.clone(),
-                spec_digest: e.estimate.spec_digest.clone(),
-                network_id: e.network_id.clone(),
-                network_digest: e.estimate.network_digest.clone(),
-                estimate_digest: e.estimate.digest.clone(),
-                cost_model_version: e.estimate.cost_model_version.clone(),
-                executor,
-                crate_version,
-                submitted_at: e.submitted_at_ms.to_string(),
-                finished_at: e.finished_at_ms.map(|t| t.to_string()),
-            },
-            raw_data_dropped: e.raw_data_dropped,
+                .collect::<Vec<_>>();
+            (BTreeMap::clone(&analyses), runs)
         })
+        .await
+        .map_err(|e| ExperimentError::Internal {
+            message: e.to_string(),
+        })?;
+        Ok(ExperimentResults {
+            status,
+            summary,
+            analyses,
+            runs,
+            provenance,
+            raw_data_dropped,
+        })
+    }
+
+    /// Runs one more analysis over a finished experiment's recordings.
+    ///
+    /// The analysis is validated like any spec (schema ranges, PSTH bin
+    /// bounds), and the copy-free inputs are taken under the lock; the
+    /// work runs on the blocking pool.
+    pub async fn analyse_extra(
+        &self,
+        tenant: &str,
+        id: &str,
+        analysis: crate::spec::Analysis,
+    ) -> Result<(AnalysisResult, String), ExperimentError> {
+        let (mut spec, runs, artefacts) = self.get_owned(tenant, id, |e| {
+            (e.spec.clone(), e.runs.clone(), e.artefacts.clone())
+        })?;
+        let policy = self.config.policy;
+        tokio::task::spawn_blocking(move || {
+            spec.analyses.clear();
+            spec.analyses.insert("query".into(), analysis);
+            let report = validate::validate_spec(&spec, &policy);
+            if report.errors().any(|i| i.path.starts_with("/analyses")) {
+                let issues = report
+                    .issues
+                    .into_iter()
+                    .filter(|i| i.path.starts_with("/analyses"))
+                    .collect();
+                return Err(ExperimentError::InvalidSpec {
+                    report: validate::ValidationReport::from_issues(issues),
+                });
+            }
+            let mut analyses = analysis::analyse(&spec, &runs, &artefacts);
+            let summary = analysis::summarise(&spec, &analyses, &artefacts);
+            let result = analyses
+                .remove("query")
+                .unwrap_or(AnalysisResult::Unavailable {
+                    reason: "no result".into(),
+                });
+            Ok((result, summary))
+        })
+        .await
+        .map_err(|e| ExperimentError::Internal {
+            message: e.to_string(),
+        })?
     }
 
     /// The submitted spec of an experiment (for reruns and the logbook).
@@ -1133,10 +1258,7 @@ impl ExperimentService {
                 }
                 let before = e.result_bytes();
                 for artefacts in &mut e.artefacts {
-                    artefacts.spikes.clear();
-                    artefacts.traces.clear();
-                    artefacts.neuromodulators.clear();
-                    artefacts.rates.clear();
+                    *artefacts = Arc::new(artefacts.without_data());
                 }
                 e.raw_data_dropped = true;
                 total = total.saturating_sub(before.saturating_sub(e.result_bytes()));

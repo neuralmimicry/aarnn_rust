@@ -26,7 +26,7 @@ pub enum ExperimentError {
     Unsupported { message: String },
     #[error("{message}")]
     ApprovalRequired { message: String },
-    #[error("run {run} exceeded its {resource} quota of {limit:.1} s")]
+    #[error("run {run} exceeded its {resource} quota ({limit:.1})")]
     QuotaExceeded {
         run: u32,
         resource: String,

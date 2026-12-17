@@ -14,6 +14,7 @@ use crate::spec::{Analysis, CurveMeasure, ExperimentSpec, Window};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::borrow::Borrow;
 use std::collections::BTreeMap;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -115,11 +116,12 @@ fn mean(values: &[f32]) -> f64 {
 }
 
 /// Computes every analysis of `spec` over the finished runs.
-pub fn analyse(
+pub fn analyse<A: Borrow<RunArtefacts>>(
     spec: &ExperimentSpec,
     runs: &[ExpandedRun],
-    artefacts: &[RunArtefacts],
+    artefacts: &[A],
 ) -> BTreeMap<String, AnalysisResult> {
+    let artefacts: Vec<&RunArtefacts> = artefacts.iter().map(Borrow::borrow).collect();
     let duration = |index: u32| {
         runs.iter()
             .find(|r| r.index == index)
@@ -182,10 +184,19 @@ pub fn analyse(
                     .collect(),
             },
             Analysis::Psth(p) => {
-                let bin = p.bin_ms.get().max(1e-6);
-                let bins = ((p.window.end_ms - p.window.start_ms) / bin)
-                    .ceil()
-                    .max(1.0) as usize;
+                // Bounded on every path: validation refuses bad specs, and
+                // this refuses again for analysis requests built elsewhere.
+                let run_ms = runs
+                    .iter()
+                    .map(|r| r.spec.initialise.duration_ms.get())
+                    .fold(0.0f64, f64::max);
+                let (bin, window, bins) = match crate::validate::psth_bins(p, run_ms) {
+                    Ok(found) => found,
+                    Err(reason) => {
+                        out.insert(name.clone(), AnalysisResult::Unavailable { reason });
+                        continue;
+                    }
+                };
                 let per_run = artefacts
                     .iter()
                     .filter_map(|a| {
@@ -200,8 +211,8 @@ pub fn analyse(
                         for &t0 in &times {
                             for &t in data.times_ms.iter().flatten() {
                                 let rel = t as f64 - t0;
-                                if rel >= p.window.start_ms && rel < p.window.end_ms {
-                                    let bin_index = ((rel - p.window.start_ms) / bin) as usize;
+                                if rel >= window.start_ms && rel < window.end_ms {
+                                    let bin_index = ((rel - window.start_ms) / bin) as usize;
                                     if let Some(c) = counts.get_mut(bin_index) {
                                         *c += 1;
                                     }
@@ -221,7 +232,7 @@ pub fn analyse(
                     .collect();
                 AnalysisResult::Psth {
                     bin_ms: bin,
-                    window: p.window,
+                    window,
                     per_run,
                 }
             }
@@ -360,11 +371,12 @@ fn coordinates_text(coordinates: &BTreeMap<String, Value>) -> String {
 }
 
 /// A plain-English summary of the analyses.
-pub fn summarise(
+pub fn summarise<A: Borrow<RunArtefacts>>(
     spec: &ExperimentSpec,
     results: &BTreeMap<String, AnalysisResult>,
-    artefacts: &[RunArtefacts],
+    artefacts: &[A],
 ) -> String {
+    let artefacts: Vec<&RunArtefacts> = artefacts.iter().map(Borrow::borrow).collect();
     let mut lines = vec![format!(
         "\"{}\": {} run{} finished.",
         spec.info.title,

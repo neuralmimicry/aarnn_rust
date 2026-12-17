@@ -100,6 +100,23 @@ impl RunArtefacts {
         self.result_digest = crate::campaign::digest_value(&value);
     }
 
+    /// A copy without the raw recordings (metadata, behaviour, stats).
+    pub fn without_data(&self) -> RunArtefacts {
+        RunArtefacts {
+            index: self.index,
+            coordinates: self.coordinates.clone(),
+            run_digest: self.run_digest.clone(),
+            spikes: BTreeMap::new(),
+            traces: BTreeMap::new(),
+            neuromodulators: BTreeMap::new(),
+            rates: BTreeMap::new(),
+            behaviour: self.behaviour.clone(),
+            stats: self.stats.clone(),
+            warnings: self.warnings.clone(),
+            result_digest: self.result_digest.clone(),
+        }
+    }
+
     /// Approximate size in bytes.
     pub fn size_bytes(&self) -> usize {
         let spikes: usize = self

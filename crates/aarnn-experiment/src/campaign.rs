@@ -48,6 +48,34 @@ pub fn expand(spec: &ExperimentSpec, max_runs: usize) -> Result<Vec<ExpandedRun>
     Ok(runs)
 }
 
+/// Bytes of a value's JSON without building the text. Stops counting (and
+/// reports `limit + 1`) once `limit` is passed, so a huge value costs no
+/// more than the limit.
+pub fn json_len_capped(value: &Value, limit: usize) -> usize {
+    struct Counter {
+        bytes: usize,
+        limit: usize,
+    }
+    impl std::io::Write for Counter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.bytes += buf.len();
+            if self.bytes > self.limit {
+                // Abort serialisation: the caller only needs "too large".
+                return Err(std::io::Error::other("limit"));
+            }
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut counter = Counter { bytes: 0, limit };
+    match serde_json::to_writer(&mut counter, value) {
+        Ok(()) => counter.bytes,
+        Err(_) => limit.saturating_add(1),
+    }
+}
+
 /// JSON with object keys sorted at every level, so equal values give equal
 /// bytes whatever the map implementation.
 pub fn canonical_json(value: &Value) -> String {

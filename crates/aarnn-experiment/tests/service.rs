@@ -81,7 +81,7 @@ async fn iv_curve_runs_and_is_hyperpolarised_below_rest() {
         wait_final(&service, "alice", &id).await,
         ExperimentState::Completed
     );
-    let results = service.results("alice", &id, false).unwrap();
+    let results = service.results("alice", &id, false).await.unwrap();
     let AnalysisResult::ScanCurve { points, .. } = &results.analyses["iv"] else {
         panic!("no IV curve")
     };
@@ -107,7 +107,7 @@ async fn sugar_drive_example_reports_mn9() {
         wait_final(&service, "alice", &id).await,
         ExperimentState::Completed
     );
-    let results = service.results("alice", &id, true).unwrap();
+    let results = service.results("alice", &id, true).await.unwrap();
     assert!(results.summary.as_deref().unwrap().contains("mn9_response"));
     assert_eq!(results.runs.len(), 2);
     // Afferent spikes were recorded at about the commanded rates.
@@ -127,16 +127,20 @@ async fn reruns_give_identical_result_digests() {
         .unwrap();
     wait_final(&service, "alice", &a).await;
     wait_final(&service, "alice", &b).await;
-    let digests = |id: &str| {
-        service
-            .results("alice", id, false)
-            .unwrap()
-            .runs
-            .iter()
-            .map(|r| r.result_digest.clone())
-            .collect::<Vec<_>>()
-    };
-    assert_eq!(digests(&a), digests(&b));
+    let mut digests = Vec::new();
+    for id in [&a, &b] {
+        digests.push(
+            service
+                .results("alice", id, false)
+                .await
+                .unwrap()
+                .runs
+                .iter()
+                .map(|r| r.result_digest.clone())
+                .collect::<Vec<_>>(),
+        );
+    }
+    assert_eq!(digests[0], digests[1]);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -160,7 +164,7 @@ async fn tenants_are_isolated_and_idempotency_holds() {
         Err(ExperimentError::NotFound { .. })
     ));
     assert!(matches!(
-        service.results("bob", &id, true),
+        service.results("bob", &id, true).await,
         Err(ExperimentError::NotFound { .. })
     ));
     assert!(matches!(
@@ -291,4 +295,72 @@ async fn long_runs_do_not_stall_the_runtime() {
         wait_final(&service, "alice", &id).await,
         ExperimentState::Cancelled
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_run_that_records_past_its_budget_fails_cleanly() {
+    // Review finding 8: recordings are bounded while the run runs, not
+    // only after it.
+    let service = ExperimentService::new(
+        Arc::new(MockExecutor::default()),
+        ServiceConfig {
+            run_result_bytes: 2_000,
+            ..ServiceConfig::default()
+        },
+        CostModel::builtin(),
+    );
+    let id = submit(&service, "alice", example("l5_iv_curve"), None)
+        .await
+        .unwrap();
+    assert_eq!(
+        wait_final(&service, "alice", &id).await,
+        ExperimentState::Failed
+    );
+    let status = service.status("alice", &id).unwrap();
+    assert!(
+        status.runs.iter().any(|r| r
+            .error
+            .as_deref()
+            .is_some_and(|e| e.contains("result bytes"))),
+        "{status:#?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn extra_analyses_are_bounded_like_specs() {
+    // Review finding 1: an analysis request (the R0 `analytics_query`
+    // tool) with a 1e-6 ms bin over a 1e9 ms window must be refused, not
+    // allocate a billion counters.
+    let service = service(MockExecutor::default());
+    let id = submit(&service, "alice", example("fly_sugar_mn9"), None)
+        .await
+        .unwrap();
+    wait_final(&service, "alice", &id).await;
+    let hostile: aarnn_experiment::spec::Analysis = serde_json::from_value(serde_json::json!({
+        "type": "psth", "recording": "mn9_spikes", "align_to": "onset",
+        "bin_ms": 1e-6, "window": {"start_ms": 0.0, "end_ms": 1e9}
+    }))
+    .unwrap();
+    let started = Instant::now();
+    assert!(matches!(
+        service.analyse_extra("alice", &id, hostile).await,
+        Err(ExperimentError::InvalidSpec { .. })
+    ));
+    assert!(started.elapsed() < Duration::from_secs(2));
+    let fine: aarnn_experiment::spec::Analysis = serde_json::from_value(serde_json::json!({
+        "type": "psth", "recording": "mn9_spikes", "align_to": "onset",
+        "bin_ms": 10.0, "window": {"start_ms": 0.0, "end_ms": 500.0}
+    }))
+    .unwrap();
+    let (result, _) = service.analyse_extra("alice", &id, fine).await.unwrap();
+    assert!(matches!(result, AnalysisResult::Psth { .. }), "{result:?}");
+    // Another tenant cannot analyse it.
+    let other: aarnn_experiment::spec::Analysis = serde_json::from_value(serde_json::json!({
+        "type": "firing_rates", "recording": "mn9_spikes"
+    }))
+    .unwrap();
+    assert!(matches!(
+        service.analyse_extra("bob", &id, other).await,
+        Err(ExperimentError::NotFound { .. })
+    ));
 }

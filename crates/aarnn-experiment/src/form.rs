@@ -11,6 +11,7 @@
 //! action in the UI, not a model tool). Nothing runs from a form: a run
 //! still needs an estimate and an explicit confirmation.
 
+use crate::campaign::json_len_capped;
 use crate::validate::{ValidationPolicy, ValidationReport, validate_value};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -141,12 +142,34 @@ fn remove(doc: &mut Value, tokens: &[String]) -> Option<Value> {
 
 /// Applies `ops` atomically: either all apply or the document is
 /// unchanged.
+///
+/// Growth is bounded while applying, not only at the end: every value an
+/// operation inserts (`add`, `replace`, `copy`) counts against a budget of
+/// twice [`MAX_FORM_BYTES`], so a chain of self-copies cannot double the
+/// document 128 times before the final size check.
 pub fn apply_patch(doc: &Value, ops: &[PatchOp]) -> Result<Value, PatchError> {
     if ops.len() > MAX_PATCH_OPS {
         return Err(PatchError::TooManyOps {
             count: ops.len(),
             max: MAX_PATCH_OPS,
         });
+    }
+    let too_large = || PatchError::TooLarge {
+        max: MAX_FORM_BYTES,
+    };
+    let budget = 2 * MAX_FORM_BYTES;
+    let mut inserted = 0usize;
+    let mut charge = |value: &Value| -> Result<(), PatchError> {
+        let left = budget.saturating_sub(inserted);
+        let len = json_len_capped(value, left);
+        if len > left {
+            return Err(too_large());
+        }
+        inserted += len;
+        Ok(())
+    };
+    if json_len_capped(doc, MAX_FORM_BYTES) > MAX_FORM_BYTES {
+        return Err(too_large());
     }
     let mut out = doc.clone();
     for (index, op) in ops.iter().enumerate() {
@@ -162,12 +185,14 @@ pub fn apply_patch(doc: &Value, ops: &[PatchOp]) -> Result<Value, PatchError> {
         };
         match op {
             PatchOp::Add { path, value } => {
+                charge(value)?;
                 add(&mut out, &pointer(path)?, value.clone()).ok_or_else(|| missing(path))?;
             }
             PatchOp::Remove { path } => {
                 remove(&mut out, &pointer(path)?).ok_or_else(|| missing(path))?;
             }
             PatchOp::Replace { path, value } => {
+                charge(value)?;
                 let tokens = pointer(path)?;
                 if tokens.is_empty() {
                     out = value.clone();
@@ -187,9 +212,10 @@ pub fn apply_patch(doc: &Value, ops: &[PatchOp]) -> Result<Value, PatchError> {
                 add(&mut out, &pointer(path)?, value).ok_or_else(|| missing(path))?;
             }
             PatchOp::Copy { from, path } => {
-                let value = get(&out, &pointer(from)?)
-                    .cloned()
-                    .ok_or_else(|| missing(from))?;
+                let source = get(&out, &pointer(from)?).ok_or_else(|| missing(from))?;
+                // Size the source before cloning it.
+                charge(source)?;
+                let value = source.clone();
                 add(&mut out, &pointer(path)?, value).ok_or_else(|| missing(path))?;
             }
             PatchOp::Test { path, value } => {
@@ -202,14 +228,8 @@ pub fn apply_patch(doc: &Value, ops: &[PatchOp]) -> Result<Value, PatchError> {
             }
         }
     }
-    if serde_json::to_vec(&out)
-        .map(|v| v.len())
-        .unwrap_or(usize::MAX)
-        > MAX_FORM_BYTES
-    {
-        return Err(PatchError::TooLarge {
-            max: MAX_FORM_BYTES,
-        });
+    if json_len_capped(&out, MAX_FORM_BYTES) > MAX_FORM_BYTES {
+        return Err(too_large());
     }
     Ok(out)
 }
@@ -321,13 +341,23 @@ impl FormStore {
             + 1
     }
 
-    fn view(form_id: &str, state: &FormState, policy: &ValidationPolicy) -> FormView {
+    /// A copy of the state taken under the lock; validation runs on it
+    /// after the lock is released.
+    fn snapshot(state: &FormState) -> (Value, u64, Option<Proposal>) {
+        (state.value.clone(), state.version, state.pending.clone())
+    }
+
+    fn view(
+        form_id: &str,
+        (value, version, pending): (Value, u64, Option<Proposal>),
+        policy: &ValidationPolicy,
+    ) -> FormView {
         FormView {
             form_id: form_id.to_string(),
-            version: state.version,
-            report: validate_value(&state.value, policy).1,
-            value: state.value.clone(),
-            pending: state.pending.clone(),
+            version,
+            report: validate_value(&value, policy).1,
+            value,
+            pending,
         }
     }
 
@@ -338,6 +368,12 @@ impl FormStore {
 
     /// Reads a form, creating an empty one on first use.
     pub fn get(&self, tenant: &str, form_id: &str, policy: &ValidationPolicy) -> FormView {
+        let snapshot = self.touch(tenant, form_id);
+        Self::view(form_id, snapshot, policy)
+    }
+
+    /// Creates the form if needed and returns a snapshot of it.
+    fn touch(&self, tenant: &str, form_id: &str) -> (Value, u64, Option<Proposal>) {
         let now = self.tick();
         self.with(|forms| {
             if !forms.contains_key(&(tenant.to_string(), form_id.to_string())) {
@@ -361,7 +397,7 @@ impl FormStore {
                     touched: now,
                 });
             state.touched = now;
-            Self::view(form_id, state, policy)
+            Self::snapshot(state)
         })
     }
 
@@ -373,18 +409,14 @@ impl FormStore {
         value: Value,
         policy: &ValidationPolicy,
     ) -> Result<FormView, FormError> {
-        if serde_json::to_vec(&value)
-            .map(|v| v.len())
-            .unwrap_or(usize::MAX)
-            > MAX_FORM_BYTES
-        {
+        if json_len_capped(&value, MAX_FORM_BYTES) > MAX_FORM_BYTES {
             return Err(FormError::TooLarge {
                 max: MAX_FORM_BYTES,
             });
         }
-        self.get(tenant, form_id, policy);
+        self.touch(tenant, form_id);
         let now = self.tick();
-        self.with(|forms| {
+        let snapshot = self.with(|forms| {
             let state = forms
                 .get_mut(&(tenant.to_string(), form_id.to_string()))
                 .ok_or_else(|| FormError::NotFound {
@@ -394,8 +426,9 @@ impl FormStore {
             state.version += 1;
             state.pending = None;
             state.touched = now;
-            Ok(Self::view(form_id, state, policy))
-        })
+            Ok(Self::snapshot(state))
+        })?;
+        Ok(Self::view(form_id, snapshot, policy))
     }
 
     /// Records a proposal against `base_version` without changing the
@@ -410,30 +443,44 @@ impl FormStore {
         policy: &ValidationPolicy,
     ) -> Result<Proposal, FormError> {
         let now = self.tick();
-        self.with(|forms| {
+        let not_found = || FormError::NotFound {
+            form_id: form_id.to_string(),
+        };
+        // Copy the base out, patch, diff and validate without the lock, then
+        // store the proposal only if nobody changed the form meanwhile.
+        let base = self.with(|forms| {
             let state = forms
-                .get_mut(&(tenant.to_string(), form_id.to_string()))
-                .ok_or_else(|| FormError::NotFound {
-                    form_id: form_id.to_string(),
-                })?;
+                .get(&(tenant.to_string(), form_id.to_string()))
+                .ok_or_else(not_found)?;
             if state.version != base_version {
                 return Err(FormError::VersionConflict {
                     current: state.version,
                 });
             }
-            let proposed = apply_patch(&state.value, &patches).map_err(FormError::Patch)?;
-            let proposal = Proposal {
-                id: format!("prop-{now}"),
-                base_version,
-                changes: diff(&state.value, &proposed),
-                report: validate_value(&proposed, policy).1,
-                proposed,
-                patches,
-                rationale: rationale
-                    .chars()
-                    .take(crate::limits::MAX_TEXT_LEN)
-                    .collect(),
-            };
+            Ok(state.value.clone())
+        })?;
+        let proposed = apply_patch(&base, &patches).map_err(FormError::Patch)?;
+        let proposal = Proposal {
+            id: format!("prop-{now}"),
+            base_version,
+            changes: diff(&base, &proposed),
+            report: validate_value(&proposed, policy).1,
+            proposed,
+            patches,
+            rationale: rationale
+                .chars()
+                .take(crate::limits::MAX_TEXT_LEN)
+                .collect(),
+        };
+        self.with(|forms| {
+            let state = forms
+                .get_mut(&(tenant.to_string(), form_id.to_string()))
+                .ok_or_else(not_found)?;
+            if state.version != base_version {
+                return Err(FormError::VersionConflict {
+                    current: state.version,
+                });
+            }
             state.pending = Some(proposal.clone());
             state.touched = now;
             Ok(proposal)
@@ -448,7 +495,7 @@ impl FormStore {
         proposal_id: &str,
         policy: &ValidationPolicy,
     ) -> Result<FormView, FormError> {
-        self.with(|forms| {
+        let snapshot = self.with(|forms| {
             let state = forms
                 .get_mut(&(tenant.to_string(), form_id.to_string()))
                 .ok_or_else(|| FormError::NotFound {
@@ -458,7 +505,7 @@ impl FormStore {
                 Some(p) if p.id == proposal_id && p.base_version == state.version => {
                     state.value = p.proposed;
                     state.version += 1;
-                    Ok(Self::view(form_id, state, policy))
+                    Ok(Self::snapshot(state))
                 }
                 Some(p) if p.id == proposal_id => Err(FormError::VersionConflict {
                     current: state.version,
@@ -470,7 +517,8 @@ impl FormStore {
                     })
                 }
             }
-        })
+        })?;
+        Ok(Self::view(form_id, snapshot, policy))
     }
 
     /// Drops a pending proposal.
@@ -549,6 +597,50 @@ mod tests {
         assert!(
             serde_json::from_value::<Vec<PatchOp>>(json!([{"op": "exec", "path": "/"}])).is_err()
         );
+    }
+
+    #[test]
+    fn self_copies_cannot_grow_the_document_past_the_limit() {
+        // Review finding 2: `copy` from the root into a child doubles the
+        // document each time; 128 of them must fail early, not allocate
+        // 2^128 times the document.
+        let doc = json!({"info": {"title": "x".repeat(64 * 1024)}});
+        let doubling: Vec<PatchOp> = (0..MAX_PATCH_OPS)
+            .map(|i| PatchOp::Copy {
+                from: String::new(),
+                path: format!("/c{i}"),
+            })
+            .collect();
+        let started = std::time::Instant::now();
+        assert!(matches!(
+            apply_patch(&doc, &doubling),
+            Err(PatchError::TooLarge { .. })
+        ));
+        assert!(started.elapsed() < std::time::Duration::from_secs(2));
+        // One large add is refused before it is cloned in, too.
+        let big = json!("y".repeat(3 * MAX_FORM_BYTES));
+        assert!(matches!(
+            apply_patch(
+                &doc,
+                &[PatchOp::Add {
+                    path: "/big".into(),
+                    value: big
+                }]
+            ),
+            Err(PatchError::TooLarge { .. })
+        ));
+        // Small patches still work.
+        assert!(
+            apply_patch(
+                &doc,
+                &[PatchOp::Copy {
+                    from: "/info".into(),
+                    path: "/info2".into()
+                }]
+            )
+            .is_ok()
+        );
+        assert!(json_len_capped(&doc, 10) > 10);
     }
 
     #[test]

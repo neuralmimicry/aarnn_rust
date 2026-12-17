@@ -263,6 +263,13 @@ fn run_blocking(
                     limit: quota_cpu_s,
                 });
             }
+            if program.result_budget_exceeded() {
+                return Err(ExperimentError::QuotaExceeded {
+                    run: program.index,
+                    resource: "result bytes".into(),
+                    limit: program.recorded_bytes() as f64,
+                });
+            }
             if !delay.is_zero() {
                 std::thread::sleep(delay);
             }
@@ -318,6 +325,13 @@ fn run_blocking(
         }
     }
     control.progress(total, total);
+    if program.result_budget_exceeded() {
+        return Err(ExperimentError::QuotaExceeded {
+            run: program.index,
+            resource: "result bytes".into(),
+            limit: program.recorded_bytes() as f64,
+        });
+    }
     Ok(())
 }
 
@@ -385,6 +399,7 @@ impl RunExecutor for MockExecutor {
                     job.resolved.descriptor.dt_ms,
                     &|_| rheobase,
                 );
+                program.set_result_budget(job.max_result_bytes);
                 run_blocking(
                     &mut program,
                     &job.resolved.layout,

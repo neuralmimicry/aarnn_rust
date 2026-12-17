@@ -177,23 +177,15 @@ pub fn validate_value(
     value: &Value,
     policy: &ValidationPolicy,
 ) -> (Option<ExperimentSpec>, ValidationReport) {
-    let mut issues: Vec<ValidationIssue> =
-        crate::schema::check(crate::schema::experiment_schema(), value)
-            .into_iter()
-            .map(|v| {
-                let kind = match v.keyword {
-                    "minimum" | "maximum" | "minLength" | "maxLength" | "minItems" | "maxItems" => {
-                        IssueKind::OutOfRange
-                    }
-                    _ => IssueKind::Schema,
-                };
-                ValidationIssue::error(v.path, kind, v.message)
-            })
-            .collect();
+    if let Some(issue) = size_issue(value) {
+        // Refuse before walking or parsing a huge document.
+        return (None, ValidationReport::from_issues(vec![issue]));
+    }
+    let mut issues = schema_issues(value);
     let parsed: Result<ExperimentSpec, _> = serde_path_to_error::deserialize(value);
     match parsed {
         Ok(spec) => {
-            let report = validate_spec(&spec, policy);
+            let report = semantic(&spec, policy);
             issues.extend(report.issues);
             let mut out = ValidationReport::from_issues(issues);
             out.runs = report.runs;
@@ -254,8 +246,56 @@ fn min_of(scan: &scan::Scan<f64>) -> f64 {
     scan.values().into_iter().copied().fold(f64::MAX, f64::min)
 }
 
-/// Spec-level semantic validation (no network needed).
+fn size_issue(value: &Value) -> Option<ValidationIssue> {
+    let len = crate::campaign::json_len_capped(value, limits::MAX_SPEC_BYTES);
+    (len > limits::MAX_SPEC_BYTES).then(|| {
+        ValidationIssue::error(
+            "/",
+            IssueKind::OutOfRange,
+            format!(
+                "the spec is larger than {} KiB; use fewer explicit ids or times",
+                limits::MAX_SPEC_BYTES / 1024
+            ),
+        )
+    })
+}
+
+/// JSON Schema issues (types, unknown fields, ranges, lengths).
+fn schema_issues(value: &Value) -> Vec<ValidationIssue> {
+    crate::schema::check(crate::schema::experiment_schema(), value)
+        .into_iter()
+        .map(|v| {
+            let kind = match v.keyword {
+                "minimum" | "maximum" | "minLength" | "maxLength" | "minItems" | "maxItems" => {
+                    IssueKind::OutOfRange
+                }
+                _ => IssueKind::Schema,
+            };
+            ValidationIssue::error(v.path, kind, v.message)
+        })
+        .collect()
+}
+
+/// Full validation of a typed spec: size, the schema's ranges and lengths
+/// (a typed spec can still hold out-of-range numbers), and semantics. Every
+/// path that accepts a spec (tools, analysis requests, forms, submit) goes
+/// through this or [`validate_value`].
 pub fn validate_spec(spec: &ExperimentSpec, policy: &ValidationPolicy) -> ValidationReport {
+    let value = serde_json::to_value(spec).unwrap_or(Value::Null);
+    if let Some(issue) = size_issue(&value) {
+        return ValidationReport::from_issues(vec![issue]);
+    }
+    let mut issues = schema_issues(&value);
+    let report = semantic(spec, policy);
+    issues.extend(report.issues);
+    let mut out = ValidationReport::from_issues(issues);
+    out.runs = report.runs;
+    out.axes = report.axes;
+    out
+}
+
+/// Spec-level semantic validation (no network needed).
+fn semantic(spec: &ExperimentSpec, policy: &ValidationPolicy) -> ValidationReport {
     let mut issues = Vec::new();
     if spec.schema_version != SCHEMA_VERSION {
         issues.push(ValidationIssue::error(
@@ -277,6 +317,23 @@ pub fn validate_spec(spec: &ExperimentSpec, policy: &ValidationPolicy) -> Valida
     match scan::run_count(&axes, spec.scan_type) {
         Ok(count) => {
             runs = Some(count.min(u64::MAX as u128) as u64);
+            let spec_bytes = crate::campaign::json_len_capped(
+                &serde_json::to_value(spec).unwrap_or(Value::Null),
+                limits::MAX_SPEC_BYTES,
+            ) as u128;
+            if count <= policy.max_runs as u128
+                && spec_bytes * count > limits::MAX_EXPANDED_BYTES as u128
+            {
+                issues.push(ValidationIssue::error(
+                    "/",
+                    IssueKind::TooManyRuns,
+                    format!(
+                        "{count} runs of a {} KiB spec exceed the {} MiB expansion budget; use fewer runs or a smaller spec",
+                        spec_bytes / 1024,
+                        limits::MAX_EXPANDED_BYTES / (1024 * 1024)
+                    ),
+                ));
+            }
             if count > policy.max_runs as u128 {
                 issues.push(ValidationIssue::error(
                     "/",
@@ -651,6 +708,17 @@ fn check_analyses(spec: &ExperimentSpec, issues: &mut Vec<ValidationIssue>) {
                 ),
             ));
         }
+        if let Analysis::Psth(p) = analysis {
+            let run_ms = max_of(&spec.initialise.duration_ms);
+            match psth_bins(p, run_ms) {
+                Ok(_) => {}
+                Err(reason) => issues.push(ValidationIssue::error(
+                    base.clone(),
+                    IssueKind::OutOfRange,
+                    reason,
+                )),
+            }
+        }
         if let Analysis::ScanCurve(a) = analysis {
             match &a.axis {
                 Some(axis) if !axes.iter().any(|x| &x.path == axis) => {
@@ -678,6 +746,46 @@ fn check_analyses(spec: &ExperimentSpec, issues: &mut Vec<ValidationIssue>) {
             }
         }
     }
+}
+
+/// Bins of a PSTH over runs of at most `run_ms`, with the window clamped
+/// to what a run can contain. The single bound used by validation and by
+/// the analysis itself.
+pub fn psth_bins(p: &PsthAnalysis, run_ms: f64) -> Result<(f64, Window, usize), String> {
+    let bins_max = |bin: f64| bin.is_finite() && limits::BIN_MS.contains(bin);
+    let bin_values = p.bin_ms.values();
+    let bin = bin_values.into_iter().copied().fold(f64::MAX, f64::min);
+    if !bins_max(bin) {
+        return Err(format!(
+            "`bin_ms` must be between {} and {} ms",
+            limits::BIN_MS.min,
+            limits::BIN_MS.max
+        ));
+    }
+    let w = p.window;
+    if !(w.start_ms.is_finite() && w.end_ms.is_finite() && w.start_ms < w.end_ms) {
+        return Err("the window must start before it ends".into());
+    }
+    let limit = if run_ms.is_finite() && run_ms > 0.0 {
+        run_ms
+    } else {
+        limits::DURATION_MS.max
+    };
+    let window = Window {
+        start_ms: w.start_ms.clamp(-limit, limit),
+        end_ms: w.end_ms.clamp(-limit, limit),
+    };
+    if window.start_ms >= window.end_ms {
+        return Err(format!("the window lies outside the run ({limit} ms)"));
+    }
+    let bins = ((window.end_ms - window.start_ms) / bin).ceil().max(1.0);
+    if bins > limits::MAX_PSTH_BINS as f64 {
+        return Err(format!(
+            "the window needs {bins} bins of {bin} ms; the limit is {}. Use wider bins or a shorter window",
+            limits::MAX_PSTH_BINS
+        ));
+    }
+    Ok((bin, window, bins as usize))
 }
 
 fn check_embodiment(spec: &ExperimentSpec, issues: &mut Vec<ValidationIssue>) {
@@ -1096,6 +1204,83 @@ mod tests {
         assert!(spec.is_none());
         assert!(!report.valid);
         assert!(report.issues.iter().any(|i| i.kind == IssueKind::Schema));
+    }
+
+    fn with_psth(bin_ms: f64, start_ms: f64, end_ms: f64) -> Value {
+        let mut value = base();
+        value["recordings"]["s"] = json!({"type": "spikes", "neuron_set": "cell"});
+        value["analyses"]["p"] = json!({"type": "psth", "recording": "s", "align_to": "t0",
+            "bin_ms": bin_ms, "window": {"start_ms": start_ms, "end_ms": end_ms}});
+        value
+    }
+
+    #[test]
+    fn psth_bins_are_bounded_on_every_path() {
+        // Review finding 1: a tiny bin over a huge window allocated one
+        // counter per bin. The typed-spec path (used by analysis requests)
+        // now applies the schema ranges too, and the bin count is capped.
+        let value = with_psth(1e-6, 0.0, 1e9);
+        let spec: ExperimentSpec = serde_json::from_value(value.clone()).unwrap();
+        let report = validate_spec(&spec, &ValidationPolicy::default());
+        assert!(!report.valid);
+        assert!(
+            report
+                .issues
+                .iter()
+                .any(|i| i.kind == IssueKind::OutOfRange)
+        );
+        // Inside the schema ranges but too many bins: refused by count.
+        let spec: ExperimentSpec =
+            serde_json::from_value(with_psth(0.1, 0.0, 86_400_000.0)).unwrap();
+        let Analysis::Psth(p) = &spec.analyses["p"] else {
+            panic!("psth")
+        };
+        // The window is clamped to the run (1 s), so 0.1 ms bins fit.
+        assert_eq!(psth_bins(p, 1000.0).unwrap().2, 10_000);
+        assert!(
+            psth_bins(p, 3_600_000.0).is_err(),
+            "36M bins must be refused"
+        );
+        // A normal PSTH is fine.
+        let (_, report) = validate_value(&with_psth(5.0, 0.0, 500.0), &ValidationPolicy::default());
+        assert!(report.valid, "{report:#?}");
+        // The analysis refuses again for specs that skipped validation.
+        let spec: ExperimentSpec = serde_json::from_value(with_psth(1e-6, 0.0, 1e9)).unwrap();
+        let runs = crate::campaign::expand(&spec, 16).unwrap();
+        let started = std::time::Instant::now();
+        let results =
+            crate::analysis::analyse(&spec, &runs, &Vec::<crate::artefacts::RunArtefacts>::new());
+        assert!(started.elapsed() < std::time::Duration::from_secs(1));
+        assert!(matches!(
+            results["p"],
+            crate::analysis::AnalysisResult::Unavailable { .. }
+        ));
+    }
+
+    #[test]
+    fn oversized_specs_are_refused_before_parsing() {
+        // Review finding 4: spec size is capped on every path.
+        let mut value = base();
+        value["info"]["description"] = json!("x".repeat(limits::MAX_SPEC_BYTES));
+        let (spec, report) = validate_value(&value, &ValidationPolicy::default());
+        assert!(spec.is_none());
+        assert!(!report.valid);
+        assert!(report.issues[0].message.contains("larger than"));
+        // Large explicit lists times many runs exceed the expansion budget.
+        let mut value = base();
+        value["timestamps"]["many"] = json!({"type": "explicit",
+            "times_ms": (0..25_000).map(|i| i as f64 * 0.01).collect::<Vec<_>>()});
+        value["initialise"]["random_seed"] = json!((0..64).collect::<Vec<u32>>());
+        value["stimuli"]["step"]["amplitude_na"] =
+            json!([-0.4, -0.3, -0.2, -0.1, 0.1, 0.2, 0.3, 0.4]);
+        let (_, report) = validate_value(&value, &ValidationPolicy { max_runs: 1000 });
+        assert!(
+            report
+                .issues
+                .iter()
+                .any(|i| i.kind == IssueKind::TooManyRuns && i.message.contains("budget")),
+            "{report:#?}"
+        );
     }
 
     #[test]

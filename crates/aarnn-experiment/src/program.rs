@@ -202,6 +202,11 @@ pub struct RunProgram {
     weight_events: Vec<WeightEvent>,
     receptor_blocks: Vec<ReceptorBlockEvent>,
     recordings: Vec<RecordingPlan>,
+    /// Bytes recorded so far (4 per stored value).
+    recorded_bytes: u64,
+    /// Most bytes the run may record; recording stops at the limit.
+    max_result_bytes: u64,
+    result_budget_exceeded: bool,
 }
 
 pub fn timestamps_ms(timestamps: &Timestamps) -> Vec<f64> {
@@ -644,6 +649,9 @@ impl RunProgram {
             weight_events,
             receptor_blocks,
             recordings,
+            recorded_bytes: 0,
+            max_result_bytes: u64::MAX,
+            result_budget_exceeded: false,
         }
     }
 
@@ -773,16 +781,36 @@ impl RunProgram {
         out.forced_spikes.dedup();
     }
 
+    /// Caps the bytes this run may record. Once reached, recording stops
+    /// (memory stays bounded) and [`Self::result_budget_exceeded`] turns
+    /// true so the executor can end the run with `QuotaExceeded`.
+    pub fn set_result_budget(&mut self, max_bytes: u64) {
+        self.max_result_bytes = max_bytes;
+    }
+
+    pub fn result_budget_exceeded(&self) -> bool {
+        self.result_budget_exceeded
+    }
+
+    pub fn recorded_bytes(&self) -> u64 {
+        self.recorded_bytes
+    }
+
     /// Records experiment step `step`: `spikes` are every neuron that fired
     /// in it (afferents included).
     pub fn record(&mut self, step: u64, probe: &dyn Probe, spikes: &[NeuronAddress]) {
+        if self.result_budget_exceeded {
+            return;
+        }
         let t_ms = step as f64 * self.dt_ms;
+        let mut added: u64 = 0;
         for plan in &mut self.recordings {
             match plan {
                 RecordingPlan::Spikes { slots, data, .. } => {
                     for neuron in spikes {
                         if let Some(&slot) = slots.get(neuron) {
                             data.times_ms[slot].push(t_ms as f32);
+                            added += 4;
                         }
                     }
                 }
@@ -800,6 +828,7 @@ impl RunProgram {
                             };
                             data.values[i].push(value as f32);
                         }
+                        added += 4 * data.neurons.len() as u64;
                     }
                 }
                 RecordingPlan::Neuromodulators { every, data, .. } => {
@@ -809,6 +838,7 @@ impl RunProgram {
                         data.acetylcholine.push(levels[1] as f32);
                         data.serotonin.push(levels[2] as f32);
                         data.noradrenaline.push(levels[3] as f32);
+                        added += 16;
                     }
                 }
                 RecordingPlan::Rate {
@@ -823,10 +853,15 @@ impl RunProgram {
                         let seconds = data.bin_ms / 1000.0;
                         let rate = *count as f64 / (data.neurons.max(1) as f64 * seconds);
                         data.rate_hz.push(rate as f32);
+                        added += 4;
                         *count = 0;
                     }
                 }
             }
+        }
+        self.recorded_bytes = self.recorded_bytes.saturating_add(added);
+        if self.recorded_bytes >= self.max_result_bytes {
+            self.result_budget_exceeded = true;
         }
     }
 

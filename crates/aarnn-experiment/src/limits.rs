@@ -90,4 +90,12 @@ pub const MAX_GENERATED_SPIKES: usize = 20_000_000;
 pub const MAX_BLOCK_ENTRIES: usize = 256;
 /// Most characters in a block or element name.
 pub const MAX_NAME_LEN: usize = 64;
+/// Largest experiment spec (bytes of JSON), on every path (forms, tools,
+/// HTTP bodies).
+pub const MAX_SPEC_BYTES: usize = 256 * 1024;
+/// Largest total of expanded run specs (spec bytes times runs), so a large
+/// spec cannot be multiplied by a large scan.
+pub const MAX_EXPANDED_BYTES: usize = 64 * 1024 * 1024;
+/// Most PSTH bins one analysis may produce per run.
+pub const MAX_PSTH_BINS: usize = 100_000;
 pub const MAX_TEXT_LEN: usize = 4_000;
