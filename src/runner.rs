@@ -4659,8 +4659,8 @@ impl Runner {
                 // The reference decides (and records the release events):
                 // the device replay of events added records the reference
                 // did not (hardware, growth case at step 103: 756 against
-                // 0).
-                if max_synapse.is_some() {
+                // 0). Counted where the mask would serve (morphology).
+                if max_synapse.is_some() && self.net.use_morphology {
                     self.log_gpu_cpu_fallback("release_decisions");
                 }
                 return;
