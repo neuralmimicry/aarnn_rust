@@ -33110,6 +33110,7 @@ mod tests {
 
         let heartbeat = |command_results| HeartbeatRequest {
             node_id: "stable-worker".to_owned(),
+            known_view_generation: 0,
             resources: Some(Resources::default()),
             network_resources: HashMap::from([(
                 "alpha".to_owned(),
@@ -33360,6 +33361,7 @@ mod tests {
         };
         node.heartbeat(Request::new(HeartbeatRequest {
             node_id: "stable-worker-b".to_owned(),
+            known_view_generation: 0,
             resources: Some(Resources::default()),
             network_resources: HashMap::from([(
                 "alpha".to_owned(),
@@ -33633,6 +33635,7 @@ mod tests {
         update.fencing_token = 9;
         node.heartbeat(Request::new(HeartbeatRequest {
             node_id: "stable-worker".to_owned(),
+            known_view_generation: 0,
             resources: Some(Resources::default()),
             network_resources: HashMap::from([(
                 "alpha".to_owned(),
