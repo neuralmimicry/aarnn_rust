@@ -109,8 +109,6 @@ struct PlasticityHostInputs {
     post_trace: Vec<f64>,
 }
 
-#[inline]
-
 /// Environment knob for replicate runs: the step RNG seed applied after a
 /// network import ([`step_seed_override`]).
 pub const STEP_SEED_ENV: &str = "NM_RUNNER_STEP_SEED";
@@ -137,6 +135,7 @@ mod step_seed_tests {
     }
 }
 
+#[inline]
 fn runner_plasticity_rule(learning: Learning) -> PlasticityRule {
     match learning {
         Learning::Stdp | Learning::Aarnn => PlasticityRule::Stdp,
