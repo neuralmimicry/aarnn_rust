@@ -3704,7 +3704,9 @@ impl Runner {
     ) -> IzhikevichParams {
         match (self.neuron_model, bio) {
             (NeuronModel::Aarnn, Some(b)) => {
-                IzhikevichParams::from_preset(&b.izh_preset, self.lif.dt)
+                let mut p = IzhikevichParams::from_preset(&b.izh_preset, self.lif.dt);
+                p.inh_reversal_mv = b.inhibitory_reversal_mv;
+                p
             }
             _ => fallback,
         }
