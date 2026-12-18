@@ -2486,6 +2486,9 @@ pub struct Runner {
     /// Output-cell currents of this step's joint electrical solve, added to
     /// the output stage's input.
     gap_pending_o: Vec<f64>,
+    /// Whether an output-junction split was reported (see
+    /// [`Runner::output_junction_split`]).
+    output_junction_split_reported: bool,
     /// Sigma-delta phase of the pulse-density code of graded output cells.
     graded_phase_o: Vec<f64>,
     /// Per hidden layer, STP release fraction aligned with `spk_hist_h`.
@@ -3735,6 +3738,35 @@ impl Runner {
         } else {
             self.is_layer_assigned(output_source_layer)
         }
+    }
+
+    /// Why this worker cannot solve its output-cell electrical synapses
+    /// (`None` when it can, or has none). They couple the readout layer and
+    /// the output cells as one implicit system, so one worker must own both;
+    /// with biological I/O channels the output stage is its own execution
+    /// layer and a layer split can separate them. Such a worker must not
+    /// step: the junctions would be silently switched off.
+    pub fn output_junction_split(&self) -> Option<String> {
+        if self.gap_routes_out.is_empty() || self.layer_range.is_none() {
+            return None;
+        }
+        let out_l = self.get_io_layers().1;
+        let readout = self.is_layer_assigned(out_l);
+        if readout == self.is_output_stage_assigned(out_l) {
+            return None;
+        }
+        Some(format!(
+            "output-cell electrical synapses (w_gap_out) couple readout layer {out_l} and the \
+             output stage (execution layer {}) in one solve, but layer range {:?} holds only the {}; \
+             assign both to one worker",
+            self.net.num_hidden_layers,
+            self.layer_range,
+            if readout {
+                "readout layer"
+            } else {
+                "output stage"
+            },
+        ))
     }
 
     /// Identify which hidden layers connect to Sensory inputs and Output nodes.
@@ -5411,6 +5443,21 @@ impl Runner {
             return;
         }
         let o = self.v_o.len();
+        if !self.gap_routes_out.is_empty()
+            && layer == self.get_io_layers().1
+            && !self.is_output_stage_assigned(layer)
+            && !self.output_junction_split_reported
+        {
+            // Workers refuse to step such an assignment (see
+            // `output_junction_split`); any other caller is told once.
+            self.output_junction_split_reported = true;
+            nm_err!(
+                "[error] {}",
+                self.output_junction_split().unwrap_or_else(|| {
+                    "output-cell electrical synapses: the output stage is not on this worker".into()
+                })
+            );
+        }
         if !self.gap_routes_out.is_empty()
             && layer == self.get_io_layers().1
             && self.gap_out_hidden == n
@@ -8781,6 +8828,7 @@ impl Runner {
             gap_routes_out: Vec::new(),
             gap_out_hidden: 0,
             gap_pending_o: Vec::new(),
+            output_junction_split_reported: false,
             graded_phase_o: Vec::new(),
             stp_rel_hist_h: Vec::new(),
             remote_hidden: Vec::new(),
@@ -10143,6 +10191,9 @@ impl Runner {
         // After the layer count and sizes: output-cell junctions attach to
         // the readout layer, and every route spans its whole layer.
         self.rebuild_gap_routes_for(&sizes)?;
+        if let Some(split) = self.output_junction_split() {
+            anyhow::bail!(split);
+        }
         if l_count > 0 {
             self.net.num_hidden_per_layer_initial = sizes[0];
         }

@@ -23138,6 +23138,7 @@ impl DistributedNode {
         // never lower its biological depth. Raises still apply.
         let mut load_hold = LoadDepthHold::default();
         let mut last_load_hold_log: Option<std::time::Instant> = None;
+        let mut last_split_log: Option<std::time::Instant> = None;
         let step_watch = crate::step_watch::register(&network_id);
         // Lock-step under routed delivery: the layers this host is sent, as
         // of (tick, derived at).
@@ -23390,6 +23391,21 @@ impl DistributedNode {
                     }
                     continue;
                 }
+            }
+
+            // Output-cell junctions need the readout layer and the output
+            // stage on this worker together; never step with them off.
+            if let Some(split) = net.runner.output_junction_split() {
+                if last_split_log.is_none_or(|at| at.elapsed() >= Duration::from_secs(60)) {
+                    nm_err!("[error] Network {} not stepped: {}", net.id, split);
+                    last_split_log = Some(std::time::Instant::now());
+                }
+                drop(net);
+                tokio::select! {
+                    _ = shutdown.changed() => {}
+                    _ = tokio::time::sleep(Duration::from_millis(250)) => {}
+                }
+                continue;
             }
 
             if fault_panic_due(&net.id, net.runner.t) {
