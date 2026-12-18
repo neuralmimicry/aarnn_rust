@@ -397,12 +397,12 @@ void print_jo(const char *what, const std::vector<Frame> &frames, double from_br
 }
 
 // ---------------------------------------------------------------------------------------
-// Unilateral extension: b1 + b2 of one side, tonic; nothing else.
+// Unilateral extension: b1 of one side (the tonic basalar), tonic; nothing else.
 void test_extension(bool male) {
-  std::printf("\n%s: right b1 + b2 tonic at half their full rate (no power, no hg1)\n",
+  std::printf("\n%s: right b1 tonic at its full rate (no power, no hg1)\n",
               male ? "MALE" : "FEMALE");
   Rig rig(male);
-  const auto frames = run(rig, {rig.tonic("b1", 1, 0.5), rig.tonic("b2", 1, 0.5)}, 2000.0);
+  const auto frames = run(rig, {rig.tonic("b1", 1, 1.0)}, 2000.0);
   const Summary s = summarise(frames, 1000.0);
   std::printf(
       "  extension L %.3f R %.3f; stroke DOF L %.3f (folded %.3f) R %.3f rad; ring max L %.3f R "
@@ -416,19 +416,16 @@ void test_extension(bool male) {
   // and it folds back when the drive stops
   const auto after = run(rig, {}, 3000.0);
   check(after.back().wing[1].extension < 0.01 && folded_exactly(after.back().wing[0], false),
-        "the wing folds back when b1/b2 stop");
+        "the wing folds back when b1 stops");
 }
 
 // Sine: extension + hg1 tonic + the power MNs at a sub-flight rate.
 std::vector<Frame> sine_song(Rig &rig, double power_hz, double ms) {
-  return run(rig,
-             {rig.tonic("b1", 1, 0.5), rig.tonic("b2", 1, 0.5), rig.tonic("hg1", 1, 0.9),
-              rig.power(power_hz)},
-             ms);
+  return run(rig, {rig.tonic("b1", 1, 1.0), rig.tonic("hg1", 1, 0.9), rig.power(power_hz)}, ms);
 }
 
 void test_sine(bool male) {
-  std::printf("\n%s: right b1 + b2 tonic 0.5, hg1 tonic 0.9, power MNs %.1f Hz (sub-flight)\n",
+  std::printf("\n%s: right b1 tonic 1.0, hg1 tonic 0.9, power MNs %.1f Hz (sub-flight)\n",
               male ? "MALE" : "FEMALE", 0.6);
   Rig rig(male);
   const auto frames = sine_song(rig, 0.6, 6000.0);
@@ -443,7 +440,7 @@ void test_sine(bool male) {
   check(s.left_folded, "sine: the left wing stays folded and silent");
   const double expect_f0 =
       male ? 150.0 : 150.0 * std::sqrt(kMotorBodies[1].length_ratio / kMotorBodies[0].length_ratio);
-  check(near(s.f0, expect_f0, 0.05), "sine carrier: the hinge resonance (tension MNs silent)");
+  check(near(s.f0, expect_f0, 0.05), "sine carrier: the sine frequency (tension MNs silent)");
   const WingSound &snd = frames.back().wing[1].sound;
   std::printf(
       "  right-wing source: sine %.1f Hz D = %.0f mm^4/s, ring %.1f Hz D = %.0f, axis "
@@ -453,10 +450,8 @@ void test_sine(bool male) {
   print_jo("sine", frames, 3000.0, !male, true);
   // flight overrides song: raise the power MNs to a flight rate
   std::printf("  then the power MNs at 5 Hz (flight):\n");
-  const auto flight = run(rig,
-                          {rig.tonic("b1", 1, 0.5), rig.tonic("b2", 1, 0.5),
-                           rig.tonic("hg1", 1, 0.9), rig.power(5.0, rig.now_ms)},
-                          4000.0);
+  const auto flight = run(
+      rig, {rig.tonic("b1", 1, 1.0), rig.tonic("hg1", 1, 0.9), rig.power(5.0, rig.now_ms)}, 4000.0);
   bool override_ok = true, flew = false;
   for (const auto &f : flight)
     if (f.flying) {
@@ -472,16 +467,16 @@ void test_sine(bool male) {
 }
 
 // Pulses: extension + bursts of i1 (test stimulus) every burst_period_ms, each about half
-// a ring period long (10 brain ms = 3.5 ms real).
+// a ring period long (6 brain ms = 2.1 ms real).
 void test_pulse(bool male, bool with_ps1) {
-  const double period = 100.0, burst = 10.0;  // brain ms
+  const double period = 100.0, burst = 6.0;  // brain ms
   std::printf(
-      "\n%s: right b1 + b2 tonic 0.5; i1%s bursts of %.0f ms every %.0f ms (brain; %.1f / "
+      "\n%s: right b1 tonic 1.0; i1%s bursts of %.0f ms every %.0f ms (brain; %.1f / "
       "%.1f ms real)\n",
       male ? "MALE" : "FEMALE", with_ps1 ? " + ps1" : "", burst, period, real_ms(burst),
       real_ms(period));
   Rig rig(male);
-  std::vector<Train> trains{rig.tonic("b1", 1, 0.5), rig.tonic("b2", 1, 0.5)};
+  std::vector<Train> trains{rig.tonic("b1", 1, 1.0)};
   for (const char *cls : {"i1", "ps1"}) {
     if (std::strcmp(cls, "ps1") == 0 && !with_ps1)
       continue;
@@ -505,6 +500,10 @@ void test_pulse(bool male, bool with_ps1) {
   check(near(p.ipi_ms, real_ms(period), 0.02), "IPI = the MN burst interval");
   check(p.cycles >= 0.5 && p.cycles <= 3.0, "pulses of one to a few cycles");
   check(near(p.zero_cross_hz, p.carrier_hz, 0.1), "the waveform's carrier is the ring frequency");
+  const double sine_hz = FlyWingMuscles::kSongResonanceHz * p.carrier_hz /
+                         (FlyWingMuscles::kPulseResonanceHz *
+                          std::sqrt(1.0 - FlyWingMuscles::zeta() * FlyWingMuscles::zeta()));
+  check(p.carrier_hz > 1.4 * sine_hz, "the pulse carrier is well above the sine's");
   check(q.count == 0 && s.left_folded, "pulse: the left wing stays folded and silent");
   check(!s.any_flying, "pulse: no flight");
   print_jo(with_ps1 ? "pulse + ps1" : "pulse", frames, 1500.0, !male, true);

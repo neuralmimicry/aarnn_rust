@@ -18,8 +18,9 @@ them to `webots_world/controllers/nm_api_robot_controller/` before the next re-v
 - `fly_wings.hpp`: the song mechanics, off by default (`FlyWingMuscles::set_song`), so the
   fleet keeps the flight-only wing; with it off every output is unchanged. Below flight power
   each wing follows its own side's muscles: b1/b2 extend it and iii1/iii3/iii4 fold it, the
-  steering muscles set the extended wing's static offset and their twitches ring its hinge
-  resonator (pulses), hg1 with sub-flight power sustains a sine; flight power overrides it.
+  steering muscles set the extended wing's static offset and the phasic ones' twitches
+  (1 ms rise, 4 ms decay, song-only state) ring its 240 Hz hinge resonator (pulses), hg1 with
+  sub-flight power sustains a 150 Hz sine; flight power overrides it.
   `WingEnvelope` gains `vibration`, `extension`, `ring_rad`, `ring_hz`, `offset_*`;
   `wing_force` is zero for a vibrating wing; `rest_pose` and `folded_wing_pose` pose a wing
   that is not in flight.

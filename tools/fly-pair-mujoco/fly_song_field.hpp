@@ -77,7 +77,8 @@ inline std::array<double, 2> wing_added_volume_moments(const MotorBody &fly) {
 // the angle of attack alpha that does not rotate, so only its motion along the fixed plate
 // normal carries added volume. Carrier 0: the sine, a stroke oscillation of half amplitude
 // ventral_rad at frequency_hz (normal part sin alpha). Carrier 1: the hinge's free ring,
-// plate-normal amplitude ring_rad at ring_hz, velocity amplitude omega0 ring_rad.
+// plate-normal amplitude ring_rad at ring_hz, velocity amplitude omega0 ring_rad with the
+// hinge's own undamped omega0 (above the sine's: fly_wings.hpp).
 inline WingSound vibrating_wing_sound(const WingEnvelope &w, bool right, const MotorBody &fly) {
   WingSound out;
   const auto [volume_r, volume_r2] = wing_added_volume_moments(fly);
@@ -104,7 +105,9 @@ inline WingSound vibrating_wing_sound(const WingEnvelope &w, bool right, const M
     out.hz[0] = w.frequency_hz;
   }
   if (w.ring_rad > 0.0 && w.ring_hz > 0.0) {
-    out.moment_mm4_s[1] = omega0 * w.ring_rad * volume_r;
+    const double z = FlyWingMuscles::zeta();
+    const double ring_omega0 = 2.0 * kPi * w.ring_hz / std::sqrt(1.0 - z * z);
+    out.moment_mm4_s[1] = ring_omega0 * w.ring_rad * volume_r;
     out.hz[1] = w.ring_hz;
   }
   return out;
