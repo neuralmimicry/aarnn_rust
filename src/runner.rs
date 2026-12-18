@@ -544,8 +544,25 @@ pub struct SnapshotRuntimeState {
     pub syn_den_len: Vec<f32>,
     #[cfg(all(feature = "morpho", feature = "growth3d"))]
     pub syn_path_len_scale: f32,
+    /// Per-synapse myelin of the legacy model
+    /// ([`crate::config::MyelinModel::PerSynapseLegacy`]); empty when the
+    /// network keeps its myelin on axon segments (in `morph`) or has none.
+    /// A file with [`Self::morph_format`] 0 always carries it.
     #[cfg(all(feature = "morpho", feature = "growth3d"))]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub syn_myelin: Vec<f32>,
+    /// Layout of the morphology state ([`MORPH_SNAPSHOT_FORMAT`]): 0 for
+    /// files written before 18 Dec 2026 (myelin per synapse), which load
+    /// through [`Runner::import_snapshot`]'s migration.
+    #[cfg(all(feature = "morpho", feature = "growth3d"))]
+    #[serde(default)]
+    pub morph_format: u32,
+    /// Whether myelination has begun on the axon segments (per-segment
+    /// model): segments present at onset start at `aarnn_myelin_initial`,
+    /// later growth starts bare.
+    #[cfg(all(feature = "morpho", feature = "growth3d"))]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub myelin_onset_done: bool,
     #[cfg(all(feature = "morpho", feature = "growth3d"))]
     pub syn_ax_steps: Vec<usize>,
     #[cfg(all(feature = "morpho", feature = "growth3d"))]
@@ -2370,6 +2387,111 @@ pub trait LayerFieldSource: Send + Sync {
     }
 }
 
+/// Layout of the morphology state a snapshot carries
+/// ([`SnapshotRuntimeState::morph_format`]). 0: written before 18 Dec 2026
+/// (myelin per synapse). 1: myelin per axon segment (`AxonSeg::myelin`),
+/// the slim synapse record.
+#[cfg(all(feature = "morpho", feature = "growth3d"))]
+pub const MORPH_SNAPSHOT_FORMAT: u32 = 1;
+
+/// Myelin-dependent conduction gains of a network, clamped as the
+/// transmission kernel clamps them
+/// (`aarnn::transmission::compute_delay_and_attenuation`): myelin level
+/// `m` conducts at `min + (max - min) * m` times the reference velocity.
+#[cfg(all(feature = "morpho", feature = "growth3d"))]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct MyelinGains {
+    min: f64,
+    max: f64,
+}
+
+#[cfg(all(feature = "morpho", feature = "growth3d"))]
+impl MyelinGains {
+    fn from_net(net: &NetworkConfig) -> Self {
+        let min = net.aarnn_myelin_min_conduction_gain.max(0.1) as f64;
+        let max = net
+            .aarnn_myelin_max_conduction_gain
+            .max(net.aarnn_myelin_min_conduction_gain + 1.0e-3) as f64;
+        let min = min.max(0.1);
+        Self {
+            min,
+            max: max.max(min + 1.0e-3),
+        }
+    }
+
+    fn gain(self, level: f64) -> f64 {
+        (self.min + (self.max - self.min) * level.clamp(0.0, 1.0)).max(1.0e-3)
+    }
+
+    /// Conduction time per unit length at myelin `level`, relative to the
+    /// reference velocity (the inverse gain).
+    fn time_scale(self, level: f32) -> f32 {
+        (1.0 / self.gain(level as f64)) as f32
+    }
+
+    /// The myelin level whose time scale is `scale` (clamped to [0, 1]).
+    fn level_of_time_scale(self, scale: f32) -> f64 {
+        let gain = 1.0 / (scale as f64).max(1.0e-9);
+        ((gain - self.min) / (self.max - self.min)).clamp(0.0, 1.0)
+    }
+}
+
+/// Which myelin a route delay applies (`Runner::syn_delay_and_atten`).
+#[cfg(all(feature = "morpho", feature = "growth3d"))]
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum MyelinDelayView {
+    /// No myelin effect (before myelination, or a taxon without myelin).
+    Off,
+    /// The legacy model: one level per synapse, dividing the whole delay.
+    Synapse(f32),
+    /// Per-segment myelin: the axonal conduction time scaled by the path's
+    /// integrated time scale (`Runner::syn_ax_time_scale`).
+    Segment(f32),
+}
+
+/// How [`Runner::migrate_synapse_myelin_to_segments`] chooses each axon
+/// segment's myelin from the per-synapse values of a legacy file.
+#[cfg(all(feature = "morpho", feature = "growth3d"))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MyelinMigrationRule {
+    /// Each segment takes the mean time scale of the boutons whose path
+    /// runs along it (keeps myelin values, not delays).
+    SegmentMean,
+    /// Segment time scales that minimise the summed squared error of every
+    /// bouton's route delay against its legacy delay, within the gain
+    /// bounds (projected coordinate descent from [`Self::SegmentMean`],
+    /// one axon at a time).
+    LeastSquares,
+}
+
+/// Distribution of route-delay error a myelin migration leaves, against
+/// the legacy model evaluated at the same state.
+#[cfg(all(feature = "morpho", feature = "growth3d"))]
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+pub struct MyelinMigrationReport {
+    /// Synapses whose delay depends on myelin (axonal length > 0).
+    pub synapses: usize,
+    pub segments_set: usize,
+    /// |new - legacy| of the unquantised route delay (ms): mean, median,
+    /// 90th and 99th percentiles, maximum.
+    pub abs_err_ms: [f64; 5],
+    /// The same relative to the legacy delay.
+    pub rel_err: [f64; 5],
+    /// Quantised delay difference (new - legacy steps) -> synapses.
+    pub step_error_histogram: BTreeMap<i64, usize>,
+}
+
+#[cfg(all(feature = "morpho", feature = "growth3d"))]
+fn error_summary(mut v: Vec<f64>) -> [f64; 5] {
+    if v.is_empty() {
+        return [0.0; 5];
+    }
+    v.sort_by(|a, b| a.total_cmp(b));
+    let at = |q: f64| v[((v.len() - 1) as f64 * q).round() as usize];
+    let mean = v.iter().sum::<f64>() / v.len() as f64;
+    [mean, at(0.5), at(0.9), at(0.99), v[v.len() - 1]]
+}
+
 /// Morphology synapse index of every `(post, pre)` cell pair of one
 /// connection class that has a reconstructed synapse.
 ///
@@ -2649,8 +2771,24 @@ pub struct Runner {
     pub syn_den_len: Vec<f32>, // per-synapse dendritic path length (exact)
     #[cfg(all(feature = "morpho", feature = "growth3d"))]
     syn_path_len_scale: f32, // characteristic axon+dendrite path length for attenuation normalization
+    /// Per-synapse myelin in [0, 1] of the legacy model
+    /// ([`crate::config::MyelinModel::PerSynapseLegacy`]) on a taxon with
+    /// myelin and myelination enabled; empty otherwise (the per-segment
+    /// model keeps myelin on `AxonSeg::myelin`).
     #[cfg(all(feature = "morpho", feature = "growth3d"))]
-    pub syn_myelin: Vec<f32>, // per-synapse myelin state [0,1]
+    pub syn_myelin: Vec<f32>,
+    /// Per-segment myelin: each synapse's axonal conduction time relative
+    /// to bare axon at the reference velocity, integrated over its axonal
+    /// path (`aarnn::axon_path`), with the gains it was computed for. Empty
+    /// unless the per-segment model is in effect.
+    #[cfg(all(feature = "morpho", feature = "growth3d"))]
+    syn_ax_time_scale: Vec<f32>,
+    #[cfg(all(feature = "morpho", feature = "growth3d"))]
+    syn_ax_time_scale_gains: Option<MyelinGains>,
+    /// Whether myelination has begun on the axon segments (see
+    /// [`SnapshotRuntimeState::myelin_onset_done`]).
+    #[cfg(all(feature = "morpho", feature = "growth3d"))]
+    myelin_onset_done: bool,
     #[cfg(all(feature = "morpho", feature = "growth3d"))]
     pub recv_in: Vec<Vec<(usize, usize)>>, // [H0] -> Vec<(i, syn_idx)>
     #[cfg(all(feature = "morpho", feature = "growth3d"))]
@@ -8349,6 +8487,11 @@ impl Runner {
             net_actual.axon_delay_model,
             crate::config::AxonDelayModel::Path,
         ));
+        // NM_MYELIN_MODEL overrides the configured myelin model; an unnamed
+        // model stays unnamed (per segment).
+        if let Some(model) = crate::config::MyelinModel::from_env() {
+            net_actual.myelin_model = Some(model);
+        }
         if net_actual.clumping_design != crate::config::ClumpingDesign::None
             && net_actual.num_hidden_layers <= 1
             && !(matches!(neuron_model, NeuronModel::Aarnn) && net_actual.growth_enabled)
@@ -8654,6 +8797,12 @@ impl Runner {
             syn_path_len_scale: 1.0,
             #[cfg(all(feature = "morpho", feature = "growth3d"))]
             syn_myelin: Vec::new(),
+            #[cfg(all(feature = "morpho", feature = "growth3d"))]
+            syn_ax_time_scale: Vec::new(),
+            #[cfg(all(feature = "morpho", feature = "growth3d"))]
+            syn_ax_time_scale_gains: None,
+            #[cfg(all(feature = "morpho", feature = "growth3d"))]
+            myelin_onset_done: false,
             #[cfg(all(feature = "morpho", feature = "growth3d"))]
             recv_in: Vec::new(),
             #[cfg(all(feature = "morpho", feature = "growth3d"))]
@@ -9132,6 +9281,10 @@ impl Runner {
             #[cfg(all(feature = "morpho", feature = "growth3d"))]
             syn_myelin: self.syn_myelin.clone(),
             #[cfg(all(feature = "morpho", feature = "growth3d"))]
+            morph_format: MORPH_SNAPSHOT_FORMAT,
+            #[cfg(all(feature = "morpho", feature = "growth3d"))]
+            myelin_onset_done: self.myelin_onset_done,
+            #[cfg(all(feature = "morpho", feature = "growth3d"))]
             syn_ax_steps: self.syn_ax_steps.clone(),
             #[cfg(all(feature = "morpho", feature = "growth3d"))]
             syn_den_steps: self.syn_den_steps.clone(),
@@ -9348,10 +9501,12 @@ impl Runner {
                 self.bouton_jitter_steps = state.bouton_jitter_steps;
             }
             self.syn_myelin = state.syn_myelin;
+            self.myelin_onset_done = state.myelin_onset_done;
             self.morpho_accumulated_dt = state.morpho_accumulated_dt;
             self.metabolic_accumulated_dt = state.metabolic_accumulated_dt;
             self.morpho_async_seq = state.morpho_async_seq;
             self.released_events = state.released_events;
+            self.settle_loaded_myelin(state.morph_format);
         }
 
         let hist_len = state.hist_len.max(1);
@@ -9842,6 +9997,11 @@ impl Runner {
         if snap.net.axon_delay_model.is_none() {
             snap.net.axon_delay_model = Some(crate::config::AxonDelayModel::Straight);
         }
+        // NM_MYELIN_MODEL selects the myelin model the imported network
+        // runs with (the legacy model reproduces a legacy file's timing).
+        if let Some(model) = crate::config::MyelinModel::from_env() {
+            snap.net.myelin_model = Some(model);
+        }
         // Morphology reconstruction, route selection and a rebuilt default
         // topology (each cell's type drawn from its region's distribution)
         // draw from the thread-local `fastrand` generator. Seed it from the
@@ -10289,6 +10449,15 @@ impl Runner {
             new_net.axon_delay_model.or(self.net.axon_delay_model),
             crate::config::AxonDelayModel::Path,
         ));
+        // And the myelin model (a named one switches it; the myelin the
+        // network holds is converted below).
+        new_net.myelin_model = new_net.myelin_model.or(self.net.myelin_model);
+        #[cfg(all(feature = "morpho", feature = "growth3d"))]
+        let old_myelin = (
+            self.myelin_model(),
+            self.legacy_synapse_myelin_active(),
+            self.segment_myelin_active(),
+        );
         let old_s = self.net.num_sensory_neurons;
         let old_o = self.net.num_output_neurons;
         let old_layers = self.net.num_hidden_layers;
@@ -10339,6 +10508,10 @@ impl Runner {
 
         #[cfg(feature = "growth3d")]
         {
+            #[cfg(feature = "morpho")]
+            if self.net.use_morphology {
+                self.convert_myelin_from(old_myelin.0, old_myelin.1, old_myelin.2);
+            }
             self.recalc_hist_len_and_resize();
             #[cfg(feature = "morpho")]
             if self.net.use_morphology {
@@ -14719,6 +14892,12 @@ impl Runner {
                 .is_some_and(|d| d != self.net.aarnn_layer_depth)
         {
             self.recompute_route_steps();
+        }
+        // Per-segment myelin begins with its developmental stage; the
+        // conduction cache follows a change of the gains.
+        #[cfg(all(feature = "morpho", feature = "growth3d"))]
+        if self.net.use_morphology {
+            self.ensure_segment_myelin_state();
         }
 
         let is_aarnn = matches!(self.neuron_model, NeuronModel::Aarnn);
@@ -22315,6 +22494,9 @@ impl Runner {
         if max_dist == 0.0 {
             max_dist = 1.0;
         }
+        #[cfg(all(feature = "morpho", feature = "growth3d"))]
+        let myelin_delay_scale = self.myelin_delay_bound_scale();
+        #[cfg(not(all(feature = "morpho", feature = "growth3d")))]
         let myelin_delay_scale = if myelination_effect_enabled(&self.net, self.t_ms) {
             1.0 / self.net.aarnn_myelin_min_conduction_gain.max(0.1)
         } else {
@@ -22460,6 +22642,8 @@ impl Runner {
     /// Rebuild the morphology snapshot and routing caches from current weights
     /// and topology. Also recalculates history length bounds for delays.
     fn rebuild_morphology(&mut self) {
+        // A rebuilt arbor keeps each axon's myelin (per-segment model).
+        let myelin_levels = self.axon_myelin_levels();
         self.morph = Morphology::from_weights(
             &self.topo.layers,
             &self.topo.sensory_nodes,
@@ -22472,6 +22656,7 @@ impl Runner {
             &self.net,
             matches!(self.neuron_model, NeuronModel::Aarnn),
         );
+        self.restore_axon_myelin_levels(myelin_levels);
         // Debug-only assertions
         #[cfg(debug_assertions)]
         {
@@ -22510,13 +22695,20 @@ impl Runner {
         self.syn_den_len.clear();
         self.syn_ax_len.resize(self.morph.synapses.len(), 0.0);
         self.syn_den_len.resize(self.morph.synapses.len(), 0.0);
-        let myelin_init = self.net.aarnn_myelin_initial.clamp(0.0, 1.0);
-        let old_myelin = std::mem::take(&mut self.syn_myelin);
-        self.syn_myelin
-            .resize(self.morph.synapses.len(), myelin_init);
-        let keep = old_myelin.len().min(self.syn_myelin.len());
-        if keep > 0 {
-            self.syn_myelin[..keep].copy_from_slice(&old_myelin[..keep]);
+        // Legacy per-synapse myelin, kept by index (exact only for
+        // appended synapses: a removal shifts later values onto other
+        // synapses). Not kept at all when the network has none to keep.
+        if self.legacy_synapse_myelin_active() {
+            let myelin_init = self.net.aarnn_myelin_initial.clamp(0.0, 1.0);
+            let old_myelin = std::mem::take(&mut self.syn_myelin);
+            self.syn_myelin
+                .resize(self.morph.synapses.len(), myelin_init);
+            let keep = old_myelin.len().min(self.syn_myelin.len());
+            if keep > 0 {
+                self.syn_myelin[..keep].copy_from_slice(&old_myelin[..keep]);
+            }
+        } else {
+            self.syn_myelin = Vec::new();
         }
         // Prepare sparse adjacency lists
         self.recv_in = vec![Vec::new(); h_in_size];
@@ -22840,11 +23032,7 @@ impl Runner {
                 self.net.aarnn_velocity.max(1e-6)
             };
             let base_lat = self.net.bouton_latency_ms.max(0.0);
-            let myelin_delay_scale = if myelination_effect_enabled(&self.net, self.t_ms) {
-                1.0 / self.net.aarnn_myelin_min_conduction_gain.max(0.1)
-            } else {
-                1.0
-            };
+            let myelin_delay_scale = self.myelin_delay_bound_scale();
             let max_total_ms = self.syn_ax_len.iter().zip(self.syn_den_len.iter()).fold(
                 0.0f32,
                 |m, (&ax, &den)| {
@@ -22877,6 +23065,7 @@ impl Runner {
         }
 
         self.recompute_route_steps();
+        self.refresh_segment_myelin_cache();
     }
 
     /// Quantise every morphology route delay for the current depth and dt.
@@ -22889,23 +23078,8 @@ impl Runner {
     /// dt = 1 ms. Also called when the depth changes at run time.
     #[cfg(all(feature = "morpho", feature = "growth3d"))]
     fn recompute_route_steps(&mut self) {
-        let dt_ms = self.lif.dt.max(0.0001) as f32;
         let depth = self.net.aarnn_layer_depth;
-        let ax_v = if depth > 0 && self.net.axon_velocity > 0.0 {
-            self.net.axon_velocity
-        } else {
-            self.net.aarnn_velocity.max(0.0001)
-        };
-        let den_v = if depth > 0 && self.net.dend_velocity > 0.0 {
-            self.net.dend_velocity
-        } else {
-            self.net.aarnn_velocity.max(0.0001)
-        };
-        let latency_ms = if depth >= 1 {
-            self.net.bouton_latency_ms.max(0.0)
-        } else {
-            0.0
-        };
+        let (ax_v, den_v, latency_ms, dt_ms) = self.route_quantisation();
         self.syn_ax_steps.resize(self.morph.synapses.len(), 0);
         self.syn_den_steps.resize(self.morph.synapses.len(), 0);
         let mut route_max = 0usize;
@@ -22927,6 +23101,42 @@ impl Runner {
         self.route_delay_steps_max = route_max;
         self.route_steps_depth = Some(depth);
         self.recalc_hist_len_and_resize();
+    }
+
+    /// The velocities (axon, dendrite; units/ms), bouton latency (ms) and
+    /// step (ms) the route delays are quantised with at the current depth.
+    #[cfg(all(feature = "morpho", feature = "growth3d"))]
+    fn route_quantisation(&self) -> (f32, f32, f32, f32) {
+        let dt_ms = self.lif.dt.max(0.0001) as f32;
+        let depth = self.net.aarnn_layer_depth;
+        let ax_v = if depth > 0 && self.net.axon_velocity > 0.0 {
+            self.net.axon_velocity
+        } else {
+            self.net.aarnn_velocity.max(0.0001)
+        };
+        let den_v = if depth > 0 && self.net.dend_velocity > 0.0 {
+            self.net.dend_velocity
+        } else {
+            self.net.aarnn_velocity.max(0.0001)
+        };
+        let latency_ms = if depth >= 1 {
+            self.net.bouton_latency_ms.max(0.0)
+        } else {
+            0.0
+        };
+        (ax_v, den_v, latency_ms, dt_ms)
+    }
+
+    /// The quantised route delay of synapse `si` with its axonal conduction
+    /// time scaled by `scale` (per-segment myelin), rounded up once as
+    /// [`Self::recompute_route_steps`] does.
+    #[cfg(all(feature = "morpho", feature = "growth3d"))]
+    fn myelinated_route_steps(&self, si: usize, scale: f32) -> usize {
+        let (ax_v, den_v, latency_ms, dt_ms) = self.route_quantisation();
+        let ax_ms = self.syn_ax_len.get(si).copied().unwrap_or(0.0) / ax_v * scale;
+        let den_ms = self.syn_den_len.get(si).copied().unwrap_or(0.0) / den_v;
+        let total = (ax_ms + den_ms + latency_ms) / dt_ms;
+        (total - 1.0e-6).ceil().max(0.0) as usize
     }
 
     #[cfg(all(feature = "morpho", feature = "growth3d"))]
@@ -23284,6 +23494,13 @@ impl Runner {
             return;
         }
         let target = self.net.aarnn_myelination_activity_target.max(0.0);
+        if self.segment_myelin_active() {
+            self.update_segment_myelination(dt, grow_rate, decay_rate, target);
+            return;
+        }
+        if !self.legacy_synapse_myelin_active() {
+            return;
+        }
         let init = self.net.aarnn_myelin_initial.clamp(0.0, 1.0);
         if self.syn_myelin.len() != self.morph.synapses.len() {
             self.syn_myelin.resize(self.morph.synapses.len(), init);
@@ -23300,6 +23517,750 @@ impl Runner {
             let decay = decay_rate * dt * (below + 0.5 * metabolic_stress) * my;
             self.syn_myelin[si] = (my + grow - decay).clamp(0.0, 1.0);
         }
+    }
+
+    /// The myelin model this network uses ([`crate::config::MyelinModel`]).
+    pub fn myelin_model(&self) -> crate::config::MyelinModel {
+        self.net.myelin_model.unwrap_or_default()
+    }
+
+    /// Whether the network's taxon has compact myelin
+    /// ([`crate::config::AarnnBiomimicryProfile::has_compact_myelin`]).
+    #[cfg(all(feature = "morpho", feature = "growth3d"))]
+    fn taxon_has_myelin(&self) -> bool {
+        crate::config::infer_biomimicry_profile(&self.net).has_compact_myelin()
+    }
+
+    /// Myelin lives on the axon segments: the per-segment model, a taxon
+    /// with myelin, myelination enabled.
+    #[cfg(all(feature = "morpho", feature = "growth3d"))]
+    fn segment_myelin_active(&self) -> bool {
+        self.net.aarnn_myelination_enabled
+            && self.myelin_model() == crate::config::MyelinModel::PerSegment
+            && self.taxon_has_myelin()
+    }
+
+    /// Myelin lives on the synapses (the legacy model, a taxon with myelin,
+    /// myelination enabled).
+    #[cfg(all(feature = "morpho", feature = "growth3d"))]
+    fn legacy_synapse_myelin_active(&self) -> bool {
+        self.net.aarnn_myelination_enabled
+            && self.myelin_model() == crate::config::MyelinModel::PerSynapseLegacy
+            && self.taxon_has_myelin()
+    }
+
+    /// How far myelin can stretch a route delay beyond its unmyelinated
+    /// quantisation (for the spike-history bound). The legacy model divides
+    /// the whole delay by the gain; per-segment myelin scales only the
+    /// axonal part, which never exceeds the whole, so its bound is at least 1.
+    #[cfg(all(feature = "morpho", feature = "growth3d"))]
+    fn myelin_delay_bound_scale(&self) -> f32 {
+        if !myelination_effect_enabled(&self.net, self.t_ms) {
+            return 1.0;
+        }
+        let legacy = 1.0 / self.net.aarnn_myelin_min_conduction_gain.max(0.1);
+        if self.segment_myelin_active() {
+            legacy.max(1.0)
+        } else {
+            legacy
+        }
+    }
+
+    /// `(length, weighted length)` of synapse `syn`'s axonal conduction
+    /// path, as the configured length model ([`Self::axon_delay_model`])
+    /// measures it, with every stretch weighted by the myelin time scale of
+    /// the axon segment it runs along (`weight`) or `bare`:
+    ///
+    /// - path model, hidden presynaptic cell: along the tree
+    ///   ([`crate::aarnn::axon_path::bouton_conduction_parts`]; `caches`
+    ///   memoise it per layer);
+    /// - straight model: the first segment at its own myelin, the straight
+    ///   hillock -> bouton line at the bouton segment's;
+    /// - a sensory cell: the straight line at its bouton segment's myelin;
+    /// - a bouton on no axon segment: the straight soma -> site line, bare.
+    #[cfg(all(feature = "morpho", feature = "growth3d"))]
+    fn syn_ax_conduction(
+        &self,
+        syn: &crate::morphology::Synapse,
+        weight: &impl Fn(&crate::morphology::AxonSeg) -> f32,
+        bare: f32,
+        caches: Option<&mut Vec<crate::aarnn::axon_path::AxonTreeConduction>>,
+    ) -> (f32, f32) {
+        let straight = |len: f32, w: f32| (len, len * w);
+        if syn.pre_layer >= 0 {
+            let l = syn.pre_layer as usize;
+            let j = syn.pre_id;
+            let soma = self
+                .morph
+                .somas
+                .get(l)
+                .and_then(|v| v.get(j))
+                .map(|s| s.pos);
+            let axon = self.morph.axons.get(l).and_then(|v| v.get(j));
+            let (Some(soma), Some(axon)) = (soma, axon) else {
+                return (0.0, 0.0);
+            };
+            let bouton_seg = syn.axon_seg_idx.filter(|&asi| asi < axon.segments.len());
+            if self.axon_delay_model() == crate::config::AxonDelayModel::Path {
+                let Some(asi) = bouton_seg else {
+                    return straight(soma.dist(syn.pre_site), bare);
+                };
+                let parts = match caches {
+                    Some(caches) => caches.get_mut(l).and_then(|cache| {
+                        cache.bouton(j, &axon.segments, soma, asi, syn.pre_site, weight, bare)
+                    }),
+                    None => crate::aarnn::axon_path::bouton_conduction_parts(
+                        &axon.segments,
+                        soma,
+                        asi,
+                        syn.pre_site,
+                        weight,
+                        bare,
+                    ),
+                };
+                return parts.unwrap_or_else(|| straight(soma.dist(syn.pre_site), bare));
+            }
+            let Some(seg0) = axon.segments.first() else {
+                return straight(soma.dist(syn.pre_site), bare);
+            };
+            let w0 = weight(seg0);
+            let w_bouton = bouton_seg.map_or(w0, |asi| weight(&axon.segments[asi]));
+            let hill = seg0.to.dist(syn.pre_site);
+            return (seg0.length + hill, seg0.length * w0 + hill * w_bouton);
+        }
+        if syn.pre_layer == -1 {
+            let soma = self
+                .topo
+                .sensory_nodes
+                .get(syn.pre_id)
+                .map(|n| crate::morphology::Point3 {
+                    x: n.x,
+                    y: n.y,
+                    z: n.z,
+                })
+                .unwrap_or(crate::morphology::Point3 {
+                    x: -0.7,
+                    y: 0.0,
+                    z: 0.0,
+                });
+            let w = syn
+                .axon_seg_idx
+                .and_then(|asi| {
+                    self.morph
+                        .sensory_axons
+                        .get(syn.pre_id)
+                        .and_then(|a| a.segments.get(asi))
+                })
+                .map_or(bare, weight);
+            return straight(soma.dist(syn.pre_site), w);
+        }
+        (0.0, 0.0)
+    }
+
+    /// The segment weight of the per-segment model: an axon segment's
+    /// conduction time scale at its myelin, bare for the initial segment.
+    #[cfg(all(feature = "morpho", feature = "growth3d"))]
+    fn segment_time_scale(gains: MyelinGains) -> impl Fn(&crate::morphology::AxonSeg) -> f32 {
+        let bare = gains.time_scale(0.0);
+        move |seg: &crate::morphology::AxonSeg| {
+            if seg.is_axon_initial_segment() {
+                bare
+            } else {
+                gains.time_scale(seg.myelin)
+            }
+        }
+    }
+
+    /// Synapse `si`'s axonal conduction time relative to bare axon at the
+    /// reference velocity: the length-weighted mean of the myelin time
+    /// scales along its path (per-segment myelin). From the cache when it
+    /// is current, computed afresh otherwise (the same arithmetic).
+    #[cfg(all(feature = "morpho", feature = "growth3d"))]
+    fn syn_ax_time_scale(&self, si: usize) -> f32 {
+        let gains = MyelinGains::from_net(&self.net);
+        if self.syn_ax_time_scale_gains == Some(gains)
+            && self.syn_ax_time_scale.len() == self.morph.synapses.len()
+        {
+            return self.syn_ax_time_scale[si];
+        }
+        let Some(syn) = self.morph.synapses.get(si) else {
+            return 1.0;
+        };
+        let bare = gains.time_scale(0.0);
+        let (len, weighted) =
+            self.syn_ax_conduction(syn, &Self::segment_time_scale(gains), bare, None);
+        Self::time_scale_of(len, weighted, bare)
+    }
+
+    #[cfg(all(feature = "morpho", feature = "growth3d"))]
+    fn time_scale_of(len: f32, weighted: f32, bare: f32) -> f32 {
+        if len > 1.0e-9 && weighted.is_finite() {
+            weighted / len
+        } else {
+            bare
+        }
+    }
+
+    /// Recompute every synapse's axonal time scale (per-segment myelin), or
+    /// drop the cache when the per-segment model is not in effect.
+    #[cfg(all(feature = "morpho", feature = "growth3d"))]
+    fn refresh_segment_myelin_cache(&mut self) {
+        if !self.segment_myelin_active() {
+            self.syn_ax_time_scale = Vec::new();
+            self.syn_ax_time_scale_gains = None;
+            return;
+        }
+        let gains = MyelinGains::from_net(&self.net);
+        let bare = gains.time_scale(0.0);
+        let weight = Self::segment_time_scale(gains);
+        let mut caches: Vec<crate::aarnn::axon_path::AxonTreeConduction> = self
+            .morph
+            .axons
+            .iter()
+            .map(|layer| {
+                crate::aarnn::axon_path::AxonTreeConduction::new(
+                    layer.iter().map(|axon| axon.segments.len()),
+                )
+            })
+            .collect();
+        let mut out = Vec::with_capacity(self.morph.synapses.len());
+        for syn in &self.morph.synapses {
+            let (len, weighted) = self.syn_ax_conduction(syn, &weight, bare, Some(&mut caches));
+            out.push(Self::time_scale_of(len, weighted, bare));
+        }
+        self.syn_ax_time_scale = out;
+        self.syn_ax_time_scale_gains = Some(gains);
+    }
+
+    /// Begin myelination on the axon segments when its stage starts
+    /// (per-segment model): every myelinatable segment present takes
+    /// `aarnn_myelin_initial`; segments grown later start bare and myelinate
+    /// with activity. Also refreshes the conduction cache when the gains
+    /// changed. Cheap when there is nothing to do; called every step.
+    #[cfg(all(feature = "morpho", feature = "growth3d"))]
+    fn ensure_segment_myelin_state(&mut self) {
+        if !self.segment_myelin_active() {
+            return;
+        }
+        if !self.myelin_onset_done && myelination_effect_enabled(&self.net, self.t_ms) {
+            let init = self.net.aarnn_myelin_initial.clamp(0.0, 1.0);
+            let m = &mut self.morph;
+            for axon in m
+                .axons
+                .iter_mut()
+                .flatten()
+                .chain(m.sensory_axons.iter_mut())
+                .chain(m.output_axons.iter_mut())
+            {
+                for seg in &mut axon.segments {
+                    seg.myelin = if seg.is_axon_initial_segment() {
+                        0.0
+                    } else {
+                        init
+                    };
+                }
+            }
+            self.myelin_onset_done = true;
+            self.refresh_segment_myelin_cache();
+            return;
+        }
+        if self.syn_ax_time_scale_gains != Some(MyelinGains::from_net(&self.net))
+            || self.syn_ax_time_scale.len() != self.morph.synapses.len()
+        {
+            self.refresh_segment_myelin_cache();
+        }
+    }
+
+    /// Reconcile the myelin state a snapshot restored with this network's
+    /// model. A file written before per-segment myelin (`format` 0) carries
+    /// per-synapse myelin: the per-segment model moves it onto the axon
+    /// segments ([`Self::migrate_synapse_myelin_to_segments`], least
+    /// squares) and logs the delay error that leaves; the legacy model keeps
+    /// it. A per-segment file run with the legacy model gives each synapse
+    /// its path's effective myelin. A taxon without myelin keeps none.
+    #[cfg(all(feature = "morpho", feature = "growth3d"))]
+    fn settle_loaded_myelin(&mut self, format: u32) -> Option<MyelinMigrationReport> {
+        if !self.taxon_has_myelin() || !self.net.aarnn_myelination_enabled {
+            self.syn_myelin = Vec::new();
+            self.refresh_segment_myelin_cache();
+            return None;
+        }
+        match self.myelin_model() {
+            crate::config::MyelinModel::PerSegment => {
+                let legacy = std::mem::take(&mut self.syn_myelin);
+                if format == 0 && !legacy.is_empty() {
+                    let report = self.migrate_synapse_myelin_to_segments(
+                        &legacy,
+                        MyelinMigrationRule::LeastSquares,
+                    );
+                    nm_log!(
+                        "[myelin] moved per-synapse myelin onto axon segments: {} synapses, {} \
+                         segments; |delay error| ms mean {:.4} p50 {:.4} p90 {:.4} p99 {:.4} max \
+                         {:.4}; step error histogram {:?}",
+                        report.synapses,
+                        report.segments_set,
+                        report.abs_err_ms[0],
+                        report.abs_err_ms[1],
+                        report.abs_err_ms[2],
+                        report.abs_err_ms[3],
+                        report.abs_err_ms[4],
+                        report.step_error_histogram
+                    );
+                    return Some(report);
+                }
+                self.refresh_segment_myelin_cache();
+                None
+            }
+            crate::config::MyelinModel::PerSynapseLegacy => {
+                if self.syn_myelin.is_empty() && format >= 1 && self.myelin_onset_done {
+                    self.syn_myelin = self.synapse_levels_from_segments();
+                }
+                self.refresh_segment_myelin_cache();
+                None
+            }
+        }
+    }
+
+    /// Each synapse's effective myelin level under per-segment myelin: the
+    /// level whose gain matches its path's integrated conduction time.
+    #[cfg(all(feature = "morpho", feature = "growth3d"))]
+    fn synapse_levels_from_segments(&self) -> Vec<f32> {
+        let gains = MyelinGains::from_net(&self.net);
+        let bare = gains.time_scale(0.0);
+        let weight = Self::segment_time_scale(gains);
+        self.morph
+            .synapses
+            .iter()
+            .map(|syn| {
+                let (len, weighted) = self.syn_ax_conduction(syn, &weight, bare, None);
+                gains.level_of_time_scale(Self::time_scale_of(len, weighted, bare)) as f32
+            })
+            .collect()
+    }
+
+    /// Switch the network's myelin model, converting the myelin it holds:
+    /// per-synapse values move onto the segments (least squares on the
+    /// route delays), or each synapse takes its path's effective level.
+    /// Returns the migration report when segments were set.
+    #[cfg(all(feature = "morpho", feature = "growth3d"))]
+    pub fn set_myelin_model(
+        &mut self,
+        model: crate::config::MyelinModel,
+    ) -> Option<MyelinMigrationReport> {
+        let from = self.myelin_model();
+        let legacy_was_active = self.legacy_synapse_myelin_active();
+        let segments_were_active = self.segment_myelin_active();
+        self.net.myelin_model = Some(model);
+        self.convert_myelin_from(from, legacy_was_active, segments_were_active)
+    }
+
+    #[cfg(all(feature = "morpho", feature = "growth3d"))]
+    fn convert_myelin_from(
+        &mut self,
+        from: crate::config::MyelinModel,
+        legacy_was_active: bool,
+        segments_were_active: bool,
+    ) -> Option<MyelinMigrationReport> {
+        let mut report = None;
+        if from != self.myelin_model() {
+            if segments_were_active && self.legacy_synapse_myelin_active() {
+                self.syn_myelin = if self.myelin_onset_done {
+                    self.synapse_levels_from_segments()
+                } else {
+                    Vec::new()
+                };
+            } else if legacy_was_active && self.segment_myelin_active() {
+                let legacy = std::mem::take(&mut self.syn_myelin);
+                if !legacy.is_empty() {
+                    report = Some(self.migrate_synapse_myelin_to_segments(
+                        &legacy,
+                        MyelinMigrationRule::LeastSquares,
+                    ));
+                }
+            }
+        }
+        if !self.legacy_synapse_myelin_active() {
+            self.syn_myelin = Vec::new();
+        } else if self.syn_myelin.len() != self.morph.synapses.len() {
+            let init = self.net.aarnn_myelin_initial.clamp(0.0, 1.0);
+            self.syn_myelin.resize(self.morph.synapses.len(), init);
+        }
+        self.refresh_segment_myelin_cache();
+        report
+    }
+
+    /// The axonal conduction path of `syn` as stretches of known myelin:
+    /// `(segment of its axon or None for bare, length)`, by the rules of
+    /// [`Self::syn_ax_conduction`]. The axon is named by its owner:
+    /// `(-1, i)` sensory cell `i`, `(l, j)` hidden cell `j` of layer `l`.
+    #[cfg(all(feature = "morpho", feature = "growth3d"))]
+    fn syn_ax_parts(
+        &self,
+        syn: &crate::morphology::Synapse,
+        parts: &mut Vec<(Option<usize>, f32)>,
+    ) -> Option<(isize, usize)> {
+        parts.clear();
+        if syn.pre_layer >= 0 {
+            let l = syn.pre_layer as usize;
+            let j = syn.pre_id;
+            let soma = self.morph.somas.get(l)?.get(j)?.pos;
+            let axon = self.morph.axons.get(l)?.get(j)?;
+            let segs = &axon.segments;
+            let bouton_seg = syn.axon_seg_idx.filter(|&asi| asi < segs.len());
+            if self.axon_delay_model() == crate::config::AxonDelayModel::Path {
+                let Some(asi) = bouton_seg else {
+                    parts.push((None, soma.dist(syn.pre_site)));
+                    return Some((syn.pre_layer, j));
+                };
+                let (on, gap) = crate::aarnn::axon_path::split_along_segment(
+                    segs[asi].from,
+                    segs[asi].to,
+                    syn.pre_site,
+                );
+                parts.push((Some(asi), on));
+                parts.push((None, gap));
+                let mut cur = asi;
+                for _ in 0..segs.len() {
+                    match segs[cur].parent_idx {
+                        Some(p) if p < segs.len() => {
+                            let along = crate::aarnn::axon_path::length_along_segment(
+                                segs[p].from,
+                                segs[p].to,
+                                segs[cur].from,
+                            );
+                            parts.push((Some(p), along));
+                            cur = p;
+                        }
+                        _ => break,
+                    }
+                }
+                parts.push((None, soma.dist(segs[cur].from)));
+                return Some((syn.pre_layer, j));
+            }
+            let Some(seg0) = segs.first() else {
+                parts.push((None, soma.dist(syn.pre_site)));
+                return Some((syn.pre_layer, j));
+            };
+            parts.push((Some(0), seg0.length));
+            parts.push((Some(bouton_seg.unwrap_or(0)), seg0.to.dist(syn.pre_site)));
+            return Some((syn.pre_layer, j));
+        }
+        if syn.pre_layer == -1 {
+            let soma = self
+                .topo
+                .sensory_nodes
+                .get(syn.pre_id)
+                .map(|n| crate::morphology::Point3 {
+                    x: n.x,
+                    y: n.y,
+                    z: n.z,
+                })
+                .unwrap_or(crate::morphology::Point3 {
+                    x: -0.7,
+                    y: 0.0,
+                    z: 0.0,
+                });
+            let seg = syn.axon_seg_idx.filter(|&asi| {
+                self.morph
+                    .sensory_axons
+                    .get(syn.pre_id)
+                    .is_some_and(|a| asi < a.segments.len())
+            });
+            parts.push((seg, soma.dist(syn.pre_site)));
+            return Some((-1, syn.pre_id));
+        }
+        None
+    }
+
+    /// Move per-synapse myelin (a legacy file, or a switch from the legacy
+    /// model) onto the axon segments, choosing each segment's myelin by
+    /// `rule`, and report the route-delay error left against the legacy
+    /// model at the same state.
+    ///
+    /// A bouton's legacy delay is `(A + E) / g(m)` (axonal time `A`,
+    /// dendritic time plus bouton latency `E`, gain at its myelin `m`); the
+    /// per-segment delay is `A * s + E` with `s` the length-weighted mean of
+    /// the segment time scales along its path. Boutons of one axon share
+    /// its segments, so the least-squares rule fits the segment time scales
+    /// to all of them at once within the gain bounds. The axon initial
+    /// segment, the gap from the soma and each bouton's offset from its
+    /// segment stay bare. Segments no bouton's path uses take the axon's
+    /// mean level.
+    #[cfg(all(feature = "morpho", feature = "growth3d"))]
+    pub fn migrate_synapse_myelin_to_segments(
+        &mut self,
+        syn_myelin: &[f32],
+        rule: MyelinMigrationRule,
+    ) -> MyelinMigrationReport {
+        let gains = MyelinGains::from_net(&self.net);
+        let bare = gains.time_scale(0.0);
+        let (u_lo, u_hi) = (gains.time_scale(1.0), bare);
+        let init = self.net.aarnn_myelin_initial.clamp(0.0, 1.0);
+        let (ax_v, den_v, latency_ms, _) = self.route_quantisation();
+        // One bouton's delay terms: axonal time A, the rest E, the legacy
+        // delay T, and its path's stretches (segment, length / L).
+        struct Bouton {
+            si: usize,
+            a: f64,
+            e: f64,
+            target: f64,
+            parts: Vec<(Option<usize>, f64)>,
+        }
+        let mut by_axon: BTreeMap<(isize, usize), Vec<Bouton>> = BTreeMap::new();
+        let mut parts = Vec::new();
+        for (si, syn) in self.morph.synapses.iter().enumerate() {
+            let Some(key) = self.syn_ax_parts(syn, &mut parts) else {
+                continue;
+            };
+            let len: f64 = parts.iter().map(|&(_, l)| l as f64).sum();
+            let a = self.syn_ax_len.get(si).copied().unwrap_or(0.0) as f64 / ax_v as f64;
+            if len <= 1.0e-12 || a <= 0.0 {
+                continue;
+            }
+            let e = self.syn_den_len.get(si).copied().unwrap_or(0.0) as f64 / den_v as f64
+                + latency_ms as f64;
+            let m = syn_myelin.get(si).copied().unwrap_or(init).clamp(0.0, 1.0);
+            let target = (a + e) * gains.time_scale(m) as f64;
+            by_axon.entry(key).or_default().push(Bouton {
+                si,
+                a,
+                e,
+                target,
+                parts: parts.iter().map(|&(k, l)| (k, l as f64 / len)).collect(),
+            });
+        }
+        let mut segments_set = 0usize;
+        for (&(layer, cell), boutons) in &by_axon {
+            let axon = if layer < 0 {
+                self.morph.sensory_axons.get_mut(cell)
+            } else {
+                self.morph
+                    .axons
+                    .get_mut(layer as usize)
+                    .and_then(|v| v.get_mut(cell))
+            };
+            let Some(axon) = axon else {
+                continue;
+            };
+            let segs = &mut axon.segments;
+            let free = |k: usize| !segs[k].is_axon_initial_segment();
+            // Segment -> (bouton, coefficient A * l / L) and each bouton's
+            // fixed part (bare stretches and the initial segment) plus E.
+            let mut columns: Vec<Vec<(usize, f64)>> = vec![Vec::new(); segs.len()];
+            let mut fixed = vec![0.0f64; boutons.len()];
+            for (b, bouton) in boutons.iter().enumerate() {
+                fixed[b] = bouton.e;
+                for &(k, frac) in &bouton.parts {
+                    match k {
+                        Some(k) if free(k) => match columns[k].last_mut() {
+                            Some(last) if last.0 == b => last.1 += bouton.a * frac,
+                            _ => columns[k].push((b, bouton.a * frac)),
+                        },
+                        _ => fixed[b] += bouton.a * frac * bare as f64,
+                    }
+                }
+            }
+            let legacy_scale: Vec<f64> = boutons
+                .iter()
+                .map(|bouton| bouton.target / (bouton.a + bouton.e))
+                .collect();
+            let axon_mean = legacy_scale.iter().sum::<f64>() / legacy_scale.len().max(1) as f64;
+            let mut u: Vec<f64> = (0..segs.len())
+                .map(|k| {
+                    if columns[k].is_empty() {
+                        axon_mean
+                    } else {
+                        columns[k]
+                            .iter()
+                            .map(|&(b, _)| legacy_scale[b])
+                            .sum::<f64>()
+                            / columns[k].len() as f64
+                    }
+                    .clamp(u_lo as f64, u_hi as f64)
+                })
+                .collect();
+            if rule == MyelinMigrationRule::LeastSquares {
+                let mut residual: Vec<f64> = boutons
+                    .iter()
+                    .enumerate()
+                    .map(|(b, bouton)| fixed[b] - bouton.target)
+                    .collect();
+                for (k, column) in columns.iter().enumerate() {
+                    for &(b, c) in column {
+                        residual[b] += c * u[k];
+                    }
+                }
+                for _sweep in 0..200 {
+                    let mut largest = 0.0f64;
+                    for (k, column) in columns.iter().enumerate() {
+                        if column.is_empty() {
+                            continue;
+                        }
+                        let (num, den) = column.iter().fold((0.0, 0.0), |(n, d), &(b, c)| {
+                            (n + c * residual[b], d + c * c)
+                        });
+                        if den <= 0.0 {
+                            continue;
+                        }
+                        let next = (u[k] - num / den).clamp(u_lo as f64, u_hi as f64);
+                        let change = next - u[k];
+                        if change != 0.0 {
+                            for &(b, c) in column {
+                                residual[b] += c * change;
+                            }
+                            u[k] = next;
+                            largest = largest.max(change.abs());
+                        }
+                    }
+                    if largest < 1.0e-10 {
+                        break;
+                    }
+                }
+            }
+            for (k, seg) in segs.iter_mut().enumerate() {
+                seg.myelin = if seg.is_axon_initial_segment() {
+                    0.0
+                } else {
+                    segments_set += 1;
+                    gains.level_of_time_scale(u[k] as f32) as f32
+                };
+            }
+        }
+        self.myelin_onset_done = true;
+        self.refresh_segment_myelin_cache();
+        // The error left, against the legacy model at this state.
+        let mut abs_err = Vec::new();
+        let mut rel_err = Vec::new();
+        let mut histogram: BTreeMap<i64, usize> = BTreeMap::new();
+        for bouton in by_axon.values().flatten() {
+            let scale = self.syn_ax_time_scale(bouton.si);
+            let new_ms = bouton.a * scale as f64 + bouton.e;
+            abs_err.push((new_ms - bouton.target).abs());
+            rel_err.push((new_ms - bouton.target).abs() / bouton.target.max(1.0e-12));
+            let m = syn_myelin.get(bouton.si).copied().unwrap_or(init);
+            let (legacy_steps, _) =
+                self.syn_delay_and_atten_with(bouton.si, MyelinDelayView::Synapse(m));
+            let (new_steps, _) =
+                self.syn_delay_and_atten_with(bouton.si, MyelinDelayView::Segment(scale));
+            *histogram
+                .entry(new_steps as i64 - legacy_steps as i64)
+                .or_default() += 1;
+        }
+        MyelinMigrationReport {
+            synapses: abs_err.len(),
+            segments_set,
+            abs_err_ms: error_summary(abs_err),
+            rel_err: error_summary(rel_err),
+            step_error_histogram: histogram,
+        }
+    }
+
+    /// Each axon's mean myelin over its myelinatable segments (per-segment
+    /// model, after onset), so a morphology rebuilt from the weights keeps
+    /// it: `(sensory, hidden[layer])`, `NAN` for an axon without such
+    /// segments.
+    #[cfg(all(feature = "morpho", feature = "growth3d"))]
+    fn axon_myelin_levels(&self) -> Option<(Vec<f32>, Vec<Vec<f32>>)> {
+        if !self.segment_myelin_active() || !self.myelin_onset_done {
+            return None;
+        }
+        let level = |axon: &crate::morphology::Axon| {
+            let (sum, n) = axon
+                .segments
+                .iter()
+                .filter(|seg| !seg.is_axon_initial_segment())
+                .fold((0.0f64, 0usize), |(s, n), seg| {
+                    (s + seg.myelin as f64, n + 1)
+                });
+            if n == 0 {
+                f32::NAN
+            } else {
+                (sum / n as f64) as f32
+            }
+        };
+        Some((
+            self.morph.sensory_axons.iter().map(level).collect(),
+            self.morph
+                .axons
+                .iter()
+                .map(|layer| layer.iter().map(level).collect())
+                .collect(),
+        ))
+    }
+
+    #[cfg(all(feature = "morpho", feature = "growth3d"))]
+    fn restore_axon_myelin_levels(&mut self, levels: Option<(Vec<f32>, Vec<Vec<f32>>)>) {
+        let Some((sensory, hidden)) = levels else {
+            return;
+        };
+        let set = |axon: &mut crate::morphology::Axon, level: f32| {
+            if level.is_finite() {
+                for seg in &mut axon.segments {
+                    if !seg.is_axon_initial_segment() {
+                        seg.myelin = level;
+                    }
+                }
+            }
+        };
+        for (axon, &level) in self.morph.sensory_axons.iter_mut().zip(&sensory) {
+            set(axon, level);
+        }
+        for (layer, levels) in self.morph.axons.iter_mut().zip(&hidden) {
+            for (axon, &level) in layer.iter_mut().zip(levels) {
+                set(axon, level);
+            }
+        }
+    }
+
+    /// Activity-dependent myelination of the axon segments. A spike runs
+    /// down every branch (branch-point conduction failure is not modelled),
+    /// so a segment's activity is its cell's own spike traffic, the
+    /// presynaptic trace; metabolic stress (the axon's ATP) favours
+    /// demyelination. The axon initial segment stays bare. The rule is the
+    /// legacy one with the cell's activity in place of the pre x post
+    /// coincidence.
+    #[cfg(all(feature = "morpho", feature = "growth3d"))]
+    fn update_segment_myelination(
+        &mut self,
+        dt: f32,
+        grow_rate: f32,
+        decay_rate: f32,
+        target: f32,
+    ) {
+        if !self.myelin_onset_done {
+            self.ensure_segment_myelin_state();
+        }
+        let update = |axon: &mut crate::morphology::Axon, activity: f32| {
+            let above = (activity - target).max(0.0);
+            let below = (target - activity).max(0.0);
+            let stress = (1.0 - axon.atp.clamp(0.0, 1.0)).max(0.0);
+            for seg in &mut axon.segments {
+                if seg.is_axon_initial_segment() {
+                    seg.myelin = 0.0;
+                    continue;
+                }
+                let my = seg.myelin.clamp(0.0, 1.0);
+                let grow = grow_rate * dt * above * (1.0 - my);
+                let decay = decay_rate * dt * (below + 0.5 * stress) * my;
+                seg.myelin = (my + grow - decay).clamp(0.0, 1.0);
+            }
+        };
+        for (i, axon) in self.morph.sensory_axons.iter_mut().enumerate() {
+            let activity = self.x_pre_in.get(i).copied().unwrap_or(0.0).max(0.0) as f32;
+            update(axon, activity);
+        }
+        for (l, layer) in self.morph.axons.iter_mut().enumerate() {
+            let traces = self.x_pre_h.get(l);
+            for (j, axon) in layer.iter_mut().enumerate() {
+                let activity = traces
+                    .and_then(|t| t.get(j))
+                    .copied()
+                    .unwrap_or(0.0)
+                    .max(0.0) as f32;
+                update(axon, activity);
+            }
+        }
+        self.refresh_segment_myelin_cache();
     }
 
     #[cfg(all(feature = "morpho", feature = "growth3d"))]
@@ -23479,6 +24440,28 @@ impl Runner {
     #[cfg(all(feature = "morpho", feature = "growth3d"))]
     #[inline]
     pub fn syn_delay_and_atten(&self, syn_idx: usize) -> (usize, f64) {
+        self.syn_delay_and_atten_with(syn_idx, self.myelin_delay_view(syn_idx))
+    }
+
+    /// The myelin synapse `si`'s route delay applies now.
+    #[cfg(all(feature = "morpho", feature = "growth3d"))]
+    fn myelin_delay_view(&self, si: usize) -> MyelinDelayView {
+        if !myelination_effect_enabled(&self.net, self.t_ms) {
+            return MyelinDelayView::Off;
+        }
+        if self.segment_myelin_active() {
+            return MyelinDelayView::Segment(self.syn_ax_time_scale(si));
+        }
+        MyelinDelayView::Synapse(
+            self.syn_myelin
+                .get(si)
+                .copied()
+                .unwrap_or(self.net.aarnn_myelin_initial),
+        )
+    }
+
+    #[cfg(all(feature = "morpho", feature = "growth3d"))]
+    fn syn_delay_and_atten_with(&self, syn_idx: usize, view: MyelinDelayView) -> (usize, f64) {
         let syn = match self.morph.synapses.get(syn_idx) {
             Some(syn) => syn,
             None => return (0, 1.0),
@@ -23497,23 +24480,27 @@ impl Runner {
             is_backward_path: matches!(syn.kind, crate::morphology::SynKind::HiddenBwd),
         });
 
-        let myelination = if myelination_effect_enabled(&self.net, self.t_ms) {
-            Some(MyelinationProfile {
-                level: self
-                    .syn_myelin
-                    .get(syn_idx)
-                    .copied()
-                    .unwrap_or(self.net.aarnn_myelin_initial)
-                    .clamp(0.0, 1.0) as f64,
+        let mut axon_steps = self.syn_ax_steps.get(syn_idx).copied().unwrap_or(0);
+        let mut segment_level = None;
+        let myelination = match view {
+            MyelinDelayView::Off => None,
+            MyelinDelayView::Synapse(level) => Some(MyelinationProfile {
+                level: level.clamp(0.0, 1.0) as f64,
                 min_gain: self.net.aarnn_myelin_min_conduction_gain.max(0.1) as f64,
                 max_gain: self
                     .net
                     .aarnn_myelin_max_conduction_gain
                     .max(self.net.aarnn_myelin_min_conduction_gain + 1.0e-3)
                     as f64,
-            })
-        } else {
-            None
+            }),
+            MyelinDelayView::Segment(scale) => {
+                // Myelin speeds the axon only: the axonal conduction time is
+                // scaled before the route is quantised; the dendritic part
+                // and the bouton latency are not myelinated.
+                axon_steps = self.myelinated_route_steps(syn_idx, scale);
+                segment_level = Some(MyelinGains::from_net(&self.net).level_of_time_scale(scale));
+                None
+            }
         };
 
         let fatigue = if self.net.aarnn_layer_depth >= 3 {
@@ -23557,7 +24544,7 @@ impl Runner {
             dt_ms: self.lif.dt,
             time_seed: self.t as u64,
             synapse_index: syn_idx,
-            axon_steps: self.syn_ax_steps.get(syn_idx).copied().unwrap_or(0),
+            axon_steps,
             dendrite_steps: self.syn_den_steps.get(syn_idx).copied().unwrap_or(0),
             bouton_latency_steps: self.bouton_latency_steps,
             jitter_ms: self.net.bouton_jitter_ms as f64,
@@ -23569,7 +24556,13 @@ impl Runner {
             myelination,
             fatigue,
         });
-        (result.steps, result.attenuation)
+        let mut attenuation = result.attenuation;
+        if let Some(level) = segment_level {
+            // The kernel's myelin attenuation term, at the path's effective
+            // myelin level.
+            attenuation *= (0.9 + 0.1 * level).clamp(0.5, 1.1);
+        }
+        (result.steps, attenuation)
     }
 
     #[cfg(all(feature = "morpho", feature = "growth3d"))]
@@ -29201,7 +30194,8 @@ impl Runner {
                     .sum::<usize>();
             let paths = (self.syn_ax_len.capacity()
                 + self.syn_den_len.capacity()
-                + self.syn_myelin.capacity())
+                + self.syn_myelin.capacity()
+                + self.syn_ax_time_scale.capacity())
                 * std::mem::size_of::<f32>()
                 + (self.syn_ax_steps.capacity() + self.syn_den_steps.capacity())
                     * std::mem::size_of::<usize>();
@@ -36616,6 +37610,7 @@ mod tests {
         net.development_stage = DevelopmentStage::MyelinationStabilization;
         net.aarnn_layer_depth = 2;
         net.aarnn_myelination_enabled = true;
+        net.myelin_model = Some(crate::config::MyelinModel::PerSynapseLegacy);
         net.aarnn_myelin_min_conduction_gain = 0.6;
         net.aarnn_myelin_max_conduction_gain = 2.4;
         net.aarnn_myelin_initial = 0.0;
@@ -36667,6 +37662,7 @@ mod tests {
         net.development_stage = DevelopmentStage::AxonPathfinding;
         net.aarnn_layer_depth = 2;
         net.aarnn_myelination_enabled = true;
+        net.myelin_model = Some(crate::config::MyelinModel::PerSynapseLegacy);
         net.aarnn_myelin_min_conduction_gain = 0.6;
         net.aarnn_myelin_max_conduction_gain = 2.4;
         net.aarnn_myelin_initial = 0.0;
@@ -36721,6 +37717,7 @@ mod tests {
         net.development_stage_mode = DevelopmentStageMode::Manual;
         net.development_stage = DevelopmentStage::MyelinationStabilization;
         net.aarnn_myelination_enabled = true;
+        net.myelin_model = Some(crate::config::MyelinModel::PerSynapseLegacy);
         net.aarnn_myelination_rate = 0.02;
         net.aarnn_demyelination_rate = 0.02;
         net.aarnn_myelination_activity_target = 0.2;
@@ -36789,6 +37786,7 @@ mod tests {
         net.development_stage_mode = DevelopmentStageMode::Manual;
         net.development_stage = DevelopmentStage::AxonPathfinding;
         net.aarnn_myelination_enabled = true;
+        net.myelin_model = Some(crate::config::MyelinModel::PerSynapseLegacy);
         net.aarnn_myelination_rate = 0.02;
         net.aarnn_demyelination_rate = 0.02;
         net.aarnn_myelination_activity_target = 0.2;
@@ -36853,6 +37851,7 @@ mod tests {
         net.development_stage = DevelopmentStage::MyelinationStabilization;
         // Force base toggle on; profile policy should still gate myelination off.
         net.aarnn_myelination_enabled = true;
+        net.myelin_model = Some(crate::config::MyelinModel::PerSynapseLegacy);
         net.aarnn_myelination_rate = 0.02;
         net.aarnn_demyelination_rate = 0.02;
         net.aarnn_myelination_activity_target = 0.2;
@@ -36945,6 +37944,7 @@ mod tests {
         net.development_stage = DevelopmentStage::RefinementPruning;
         net.aarnn_layer_depth = 2;
         net.aarnn_myelination_enabled = true;
+        net.myelin_model = Some(crate::config::MyelinModel::PerSynapseLegacy);
         net.aarnn_myelin_min_conduction_gain = 0.6;
         net.aarnn_myelin_max_conduction_gain = 2.4;
         net.aarnn_myelin_initial = 0.0;
@@ -36983,6 +37983,7 @@ mod tests {
         ce_net.development_stage_mode = DevelopmentStageMode::Manual;
         ce_net.development_stage = DevelopmentStage::MyelinationStabilization;
         ce_net.aarnn_myelination_enabled = true;
+        ce_net.myelin_model = Some(crate::config::MyelinModel::PerSynapseLegacy);
         ce_net.aarnn_myelin_min_conduction_gain = 0.6;
         ce_net.aarnn_myelin_max_conduction_gain = 2.4;
         ce_net.aarnn_myelin_initial = 0.0;
@@ -39921,6 +40922,7 @@ mod axon_delay_model_tests {
                 parent_idx: None,
                 syn_index: None,
                 is_trunk: true,
+                myelin: 0.0,
             },
             AxonSeg {
                 from: hillock,
@@ -39930,6 +40932,7 @@ mod axon_delay_model_tests {
                 parent_idx: Some(0),
                 syn_index: Some(si),
                 is_trunk: false,
+                myelin: 0.0,
             },
         ];
         r.morph.synapses[si].axon_seg_idx = Some(1);
@@ -39963,6 +40966,7 @@ mod axon_delay_model_tests {
             parent_idx: Some(asi),
             syn_index: Some(si),
             is_trunk: false,
+            myelin: 0.0,
         });
         r.morph.synapses[si].axon_seg_idx = Some(tip);
         from.dist(bend) + bend.dist(syn.pre_site) - from.dist(syn.pre_site)
@@ -40068,6 +41072,7 @@ mod axon_delay_model_tests {
                 parent_idx: None,
                 syn_index: None,
                 is_trunk: false,
+                myelin: 0.0,
             },
             AxonSeg {
                 from: soma,
@@ -40077,6 +41082,7 @@ mod axon_delay_model_tests {
                 parent_idx: None,
                 syn_index: Some(si),
                 is_trunk: false,
+                myelin: 0.0,
             },
         ];
         r.morph.synapses[si].axon_seg_idx = Some(1);
@@ -40963,5 +41969,386 @@ mod axon_delay_model_tests {
             "STALE_ROUTE_EXPERIMENT {}",
             serde_json::to_string_pretty(&report).unwrap()
         );
+    }
+}
+
+#[cfg(all(test, feature = "morpho", feature = "growth3d"))]
+mod myelin_model_tests {
+    use super::*;
+    use crate::config::{AxonDelayModel, DevelopmentStage, DevelopmentStageMode, MyelinModel};
+    use crate::morphology::{AxonSeg, Point3};
+
+    /// Sensory 0 -> hidden 0 -> hidden 1 (one routed recurrent synapse) ->
+    /// output 0, no growth, in the myelination stage, with `model` (and
+    /// `clumping`, which selects the taxon).
+    fn chain_net(
+        model: Option<MyelinModel>,
+        clumping: crate::config::ClumpingDesign,
+    ) -> NetworkConfig {
+        NetworkConfig {
+            clumping_design: clumping,
+            brain_regions: Vec::new(),
+            num_sensory_neurons: 1,
+            num_output_neurons: 1,
+            num_hidden_layers: 1,
+            num_hidden_per_layer_initial: 2,
+            growth_enabled: false,
+            morpho_growth_enabled: false,
+            use_morphology: true,
+            use_aarnn_delays: true,
+            aarnn_layer_depth: 1,
+            aarnn_import_topology_rewire_enabled: false,
+            aarnn_synaptic_scaling_strength: 0.0,
+            aarnn_dale_strictness: 0.0,
+            axon_delay_model: Some(AxonDelayModel::Path),
+            myelin_model: model,
+            development_stage_mode: DevelopmentStageMode::Manual,
+            development_stage: DevelopmentStage::MyelinationStabilization,
+            aarnn_myelination_enabled: true,
+            aarnn_myelination_rate: 0.02,
+            aarnn_demyelination_rate: 0.02,
+            aarnn_myelination_activity_target: 0.2,
+            aarnn_myelin_min_conduction_gain: 0.6,
+            aarnn_myelin_max_conduction_gain: 2.4,
+            aarnn_myelin_initial: 0.35,
+            aarnn_velocity: 0.05,
+            axon_velocity: 0.05,
+            dend_velocity: 0.05,
+            ..NetworkConfig::default()
+        }
+    }
+
+    fn chain_json(net: &NetworkConfig) -> String {
+        serde_json::json!({
+            "net": net,
+            "topo": {
+                "layers": [[{"x": 0.0, "y": 0.0, "z": 0.0, "layer": 0}, {"x": 0.6, "y": 0.0, "z": 0.0, "layer": 0}]],
+                "sensory_nodes": [{"x": -0.6, "y": 0.0, "z": 0.0, "layer": 0}],
+                "output_nodes": [{"x": 1.2, "y": 0.0, "z": 0.0, "layer": 0}],
+            },
+            "w_in": {"rows": 2, "cols": 1, "data": [1.0, 0.0]},
+            "w_hh_fwd": [], "w_hh_bwd": [],
+            "w_hh_rec": [{"rows": 2, "cols": 2, "data": [0.0, 0.0, 1.0, 0.0]}],
+            "w_out": {"rows": 1, "cols": 2, "data": [0.0, 1.0]},
+            "layer_range": null,
+            "rng_seed": 7
+        })
+        .to_string()
+    }
+
+    fn load(json: &str) -> Runner {
+        let mut r = Runner::new(
+            LIFParams::default(),
+            STDPParams::default(),
+            NetworkConfig::default(),
+            NeuronModel::Aarnn,
+            Learning::Aarnn,
+        );
+        r.import_network_json(json).expect("import chain");
+        r
+    }
+
+    fn chain(model: Option<MyelinModel>) -> Runner {
+        let mut r = load(&chain_json(&chain_net(
+            model,
+            crate::config::ClumpingDesign::None,
+        )));
+        // The environment may name a model; these tests name their own.
+        r.net.myelin_model = model;
+        r
+    }
+
+    fn rec_synapse(r: &Runner) -> usize {
+        r.recv_rec[0][1]
+            .first()
+            .expect("routed recurrent synapse")
+            .1
+    }
+
+    /// Soma -> hillock (initial segment) -> mid -> bouton: three segments
+    /// on the recurrent synapse's presynaptic axon.
+    fn three_segment_arbor(r: &mut Runner, si: usize) {
+        let syn = r.morph.synapses[si];
+        let soma = r.morph.somas[syn.pre_layer as usize][syn.pre_id].pos;
+        let hillock = soma.lerp(syn.pre_site, 0.1);
+        let mid = soma.lerp(syn.pre_site, 0.5).add(Point3 {
+            x: 0.0,
+            y: 0.05,
+            z: 0.0,
+        });
+        let seg = |from: Point3, to: Point3, parent, syn_index, is_trunk| AxonSeg {
+            from,
+            to,
+            length: from.dist(to),
+            stimuli: 1.0,
+            parent_idx: parent,
+            syn_index,
+            is_trunk,
+            myelin: 0.0,
+        };
+        r.morph.axons[syn.pre_layer as usize][syn.pre_id].segments = vec![
+            seg(soma, hillock, None, None, true),
+            seg(hillock, mid, Some(0), None, false),
+            seg(mid, syn.pre_site, Some(1), Some(si), false),
+        ];
+        r.morph.synapses[si].axon_seg_idx = Some(2);
+        r.rebuild_syn_maps_from_morph();
+    }
+
+    fn set_segment_myelin(r: &mut Runner, si: usize, levels: [f32; 3]) {
+        let syn = r.morph.synapses[si];
+        for (seg, level) in r.morph.axons[syn.pre_layer as usize][syn.pre_id]
+            .segments
+            .iter_mut()
+            .zip(levels)
+        {
+            seg.myelin = level;
+        }
+        r.refresh_segment_myelin_cache();
+    }
+
+    #[test]
+    fn segment_myelin_scales_the_axonal_time_only() {
+        let mut r = chain(None);
+        let si = rec_synapse(&r);
+        three_segment_arbor(&mut r, si);
+        r.ensure_segment_myelin_state();
+        assert!(r.myelin_onset_done);
+        assert!(r.syn_myelin.is_empty(), "no per-synapse myelin is kept");
+        // Onset: the initial segment bare, the rest at the initial level.
+        let syn = r.morph.synapses[si];
+        let levels: Vec<f32> = r.morph.axons[0][syn.pre_id]
+            .segments
+            .iter()
+            .map(|s| s.myelin)
+            .collect();
+        assert_eq!(levels, vec![0.0, 0.35, 0.35]);
+
+        set_segment_myelin(&mut r, si, [0.0, 0.0, 0.0]);
+        let (bare_steps, _) = r.syn_delay_and_atten(si);
+        set_segment_myelin(&mut r, si, [0.0, 1.0, 1.0]);
+        let (fast_steps, _) = r.syn_delay_and_atten(si);
+        assert!(fast_steps < bare_steps, "{fast_steps} vs {bare_steps}");
+        // The initial segment never myelinates, whatever it holds.
+        set_segment_myelin(&mut r, si, [1.0, 1.0, 1.0]);
+        assert_eq!(r.syn_delay_and_atten(si).0, fast_steps);
+
+        // The integral: bare stretches (initial segment, the gap from the
+        // soma, the bouton's offset) at 1/min, the rest at 1/max; the
+        // dendritic part and the bouton latency unscaled.
+        let gains = MyelinGains::from_net(&r.net);
+        let segs = &r.morph.axons[0][syn.pre_id].segments;
+        let bare_len = segs[0].length;
+        let wrapped = r.syn_ax_len[si] - bare_len;
+        let scale =
+            (bare_len * gains.time_scale(0.0) + wrapped * gains.time_scale(1.0)) / r.syn_ax_len[si];
+        assert!((r.syn_ax_time_scale(si) - scale).abs() < 1.0e-5);
+        let (ax_v, den_v, latency, dt) = r.route_quantisation();
+        let expected =
+            ((r.syn_ax_len[si] / ax_v * scale + r.syn_den_len[si] / den_v + latency) / dt - 1.0e-6)
+                .ceil() as usize;
+        assert_eq!(fast_steps, expected);
+    }
+
+    #[test]
+    fn cached_and_fresh_time_scales_agree_bit_for_bit() {
+        let mut r = chain(None);
+        let si = rec_synapse(&r);
+        three_segment_arbor(&mut r, si);
+        set_segment_myelin(&mut r, si, [0.0, 0.7, 0.2]);
+        for k in 0..r.morph.synapses.len() {
+            let cached = r.syn_ax_time_scale[k];
+            r.syn_ax_time_scale_gains = None;
+            let fresh = r.syn_ax_time_scale(k);
+            r.syn_ax_time_scale_gains = Some(MyelinGains::from_net(&r.net));
+            assert_eq!(cached.to_bits(), fresh.to_bits(), "synapse {k}");
+        }
+    }
+
+    #[test]
+    fn segment_myelination_follows_the_axons_own_activity() {
+        let mut r = chain(None);
+        let si = rec_synapse(&r);
+        three_segment_arbor(&mut r, si);
+        r.ensure_segment_myelin_state();
+        let pre = r.morph.synapses[si].pre_id;
+        // Busy presynaptic cell, silent postsynaptic one: the legacy
+        // coincidence proxy would see no activity; the axon does.
+        r.x_pre_h[0][pre] = 1.0;
+        r.x_post_h[0].fill(0.0);
+        r.update_activity_dependent_myelination(10.0);
+        let segs = &r.morph.axons[0][pre].segments;
+        assert_eq!(segs[0].myelin, 0.0, "the initial segment stays bare");
+        assert!(segs[1].myelin > 0.35 && segs[2].myelin > 0.35, "{segs:?}");
+        let grown = segs[2].myelin;
+        r.x_pre_h[0][pre] = 0.0;
+        r.update_activity_dependent_myelination(50.0);
+        assert!(r.morph.axons[0][pre].segments[2].myelin < grown);
+    }
+
+    #[test]
+    fn invertebrate_axons_keep_no_myelin() {
+        for clumping in [
+            crate::config::ClumpingDesign::FruitFly,
+            crate::config::ClumpingDesign::NematodeWorm,
+        ] {
+            for model in [None, Some(MyelinModel::PerSynapseLegacy)] {
+                let mut net = chain_net(model, clumping);
+                // Profile defaults switch myelination off; force it on to
+                // show the taxon alone keeps the axons bare.
+                net.num_hidden_layers = 1;
+                let mut r = load(&chain_json(&net));
+                r.net.myelin_model = model;
+                r.net.aarnn_myelination_enabled = true;
+                r.net.aarnn_myelin_initial = 0.35;
+                r.rebuild_syn_maps_from_morph();
+                r.ensure_segment_myelin_state();
+                r.x_pre_h[0].fill(1.0);
+                r.x_post_h[0].fill(1.0);
+                r.update_activity_dependent_myelination(100.0);
+                assert!(r.syn_myelin.is_empty(), "{clumping:?} {model:?}");
+                assert!(
+                    r.morph
+                        .axons
+                        .iter()
+                        .flatten()
+                        .flat_map(|a| &a.segments)
+                        .all(|s| s.myelin == 0.0),
+                    "{clumping:?} {model:?}"
+                );
+                for k in 0..r.morph.synapses.len() {
+                    assert_eq!(r.myelin_delay_view(k), MyelinDelayView::Off);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn legacy_model_keeps_per_synapse_myelin() {
+        let mut r = chain(Some(MyelinModel::PerSynapseLegacy));
+        let si = rec_synapse(&r);
+        three_segment_arbor(&mut r, si);
+        assert_eq!(r.syn_myelin.len(), r.morph.synapses.len());
+        assert!(r.syn_ax_time_scale.is_empty());
+        r.syn_myelin[si] = 0.0;
+        let (slow, _) = r.syn_delay_and_atten(si);
+        r.syn_myelin[si] = 1.0;
+        let (fast, _) = r.syn_delay_and_atten(si);
+        assert!(fast < slow);
+        // The legacy formula: the whole quantised route divided by the gain.
+        let gain = 2.4f64;
+        assert_eq!(fast, ((r.syn_ax_steps[si] as f64) / gain).round() as usize);
+        // Segment myelin has no say in the legacy model.
+        set_segment_myelin(&mut r, si, [0.0, 0.0, 0.0]);
+        assert_eq!(r.syn_delay_and_atten(si).0, fast);
+    }
+
+    #[test]
+    fn per_segment_snapshot_round_trips() {
+        let mut r = chain(None);
+        let si = rec_synapse(&r);
+        three_segment_arbor(&mut r, si);
+        r.ensure_segment_myelin_state();
+        set_segment_myelin(&mut r, si, [0.0, 0.8, 0.4]);
+        let delays: Vec<_> = (0..r.morph.synapses.len())
+            .map(|k| r.syn_delay_and_atten(k))
+            .collect();
+        let json = r.export_network_json().unwrap();
+        let value: serde_json::Value = serde_json::from_str(&json).unwrap();
+        let state = &value["runtime_state"];
+        assert_eq!(state["morph_format"], MORPH_SNAPSHOT_FORMAT);
+        assert!(state.get("syn_myelin").is_none(), "no per-synapse myelin");
+        let back = load(&json);
+        assert!(back.myelin_onset_done);
+        let pre = back.morph.synapses[si].pre_id;
+        let levels: Vec<f32> = back.morph.axons[0][pre]
+            .segments
+            .iter()
+            .map(|s| s.myelin)
+            .collect();
+        assert_eq!(levels, vec![0.0, 0.8, 0.4]);
+        let after: Vec<_> = (0..back.morph.synapses.len())
+            .map(|k| back.syn_delay_and_atten(k))
+            .collect();
+        assert_eq!(after, delays);
+    }
+
+    /// A file written before per-segment myelin: format 0, per-synapse
+    /// myelin, no segment myelin.
+    fn as_legacy_file(json: &str, syn_myelin: &[f32]) -> String {
+        let mut value: serde_json::Value = serde_json::from_str(json).unwrap();
+        let state = value["runtime_state"].as_object_mut().unwrap();
+        state.remove("morph_format");
+        state.remove("myelin_onset_done");
+        state.insert("syn_myelin".into(), serde_json::json!(syn_myelin));
+        for layer in state["morph"]["axons"].as_array_mut().unwrap() {
+            for axon in layer.as_array_mut().unwrap() {
+                for seg in axon["segments"].as_array_mut().unwrap() {
+                    seg.as_object_mut().unwrap().remove("myelin");
+                }
+            }
+        }
+        value["net"].as_object_mut().unwrap().remove("myelin_model");
+        value.to_string()
+    }
+
+    #[test]
+    fn legacy_file_myelin_moves_onto_segments() {
+        let mut legacy = chain(Some(MyelinModel::PerSynapseLegacy));
+        let si = rec_synapse(&legacy);
+        three_segment_arbor(&mut legacy, si);
+        let n = legacy.morph.synapses.len();
+        let syn_myelin: Vec<f32> = (0..n).map(|k| 0.2 + 0.6 * k as f32 / n as f32).collect();
+        legacy.syn_myelin = syn_myelin.clone();
+        let legacy_delays: Vec<usize> = (0..n).map(|k| legacy.syn_delay_and_atten(k).0).collect();
+        let json = as_legacy_file(&legacy.export_network_json().unwrap(), &syn_myelin);
+
+        // Per segment (the default): moved onto the segments.
+        let mut migrated = load(&json);
+        migrated.net.myelin_model = None;
+        assert!(migrated.myelin_onset_done);
+        assert!(migrated.syn_myelin.is_empty());
+        let pre = migrated.morph.synapses[si].pre_id;
+        let segs = &migrated.morph.axons[0][pre].segments;
+        assert_eq!(segs[0].myelin, 0.0, "the initial segment stays bare");
+        assert!(segs[1].myelin > 0.0 && segs[2].myelin > 0.0, "{segs:?}");
+        // A single bouton on its axon: the fit reproduces its delay.
+        let (ax_v, den_v, latency, _) = migrated.route_quantisation();
+        let a = migrated.syn_ax_len[si] as f64 / ax_v as f64;
+        let e = migrated.syn_den_len[si] as f64 / den_v as f64 + latency as f64;
+        let target =
+            (a + e) * MyelinGains::from_net(&migrated.net).time_scale(syn_myelin[si]) as f64;
+        let new = a * migrated.syn_ax_time_scale(si) as f64 + e;
+        assert!((new - target).abs() < 1.0e-4 * target, "{new} vs {target}");
+        let migrated_steps = migrated.syn_delay_and_atten(si).0 as i64;
+        assert!((migrated_steps - legacy_delays[si] as i64).abs() <= 1);
+
+        // The legacy model reproduces the file's delays exactly.
+        let reproduced = {
+            let mut value: serde_json::Value = serde_json::from_str(&json).unwrap();
+            value["net"]["myelin_model"] = serde_json::json!("per_synapse_legacy");
+            load(&value.to_string())
+        };
+        assert_eq!(reproduced.syn_myelin, syn_myelin);
+        let reproduced_delays: Vec<usize> = (0..n)
+            .map(|k| reproduced.syn_delay_and_atten(k).0)
+            .collect();
+        assert_eq!(reproduced_delays, legacy_delays);
+    }
+
+    #[test]
+    fn switching_models_converts_the_myelin() {
+        let mut r = chain(Some(MyelinModel::PerSynapseLegacy));
+        let si = rec_synapse(&r);
+        three_segment_arbor(&mut r, si);
+        r.syn_myelin.fill(0.6);
+        let report = r
+            .set_myelin_model(MyelinModel::PerSegment)
+            .expect("segments set");
+        assert!(report.synapses > 0);
+        assert!(r.syn_myelin.is_empty() && r.myelin_onset_done);
+        r.set_myelin_model(MyelinModel::PerSynapseLegacy);
+        assert_eq!(r.syn_myelin.len(), r.morph.synapses.len());
+        assert!(r.syn_ax_time_scale.is_empty());
     }
 }

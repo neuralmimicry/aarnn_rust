@@ -22,10 +22,16 @@
 //! synapse order on one thread for small networks, grouped by axon with
 //! the axons in parallel for large ones (the same lengths either way).
 //!
-//! Conduction velocity and myelination are per synapse in this engine
-//! (`axon_velocity`, `syn_myelin`), not per segment, so the axonal delay is
-//! this length over one velocity; a per-segment velocity would integrate
-//! length / velocity over the same walk.
+//! Myelin is per axon segment (`AxonSeg::myelin`,
+//! [`crate::config::MyelinModel::PerSegment`]): the axonal conduction time
+//! integrates length / velocity(myelin) over the same walk
+//! ([`bouton_conduction_parts`], [`AxonTreeConduction`]). The path is split
+//! into stretches of known myelin: each segment's own length (and the gap
+//! to a child that sprouted off it) at that segment's myelin; the gap from
+//! the soma to a root that does not start there, and a bouton's offset
+//! from its segment (the fine terminal branch to the bouton), bare. The
+//! legacy model ([`crate::config::MyelinModel::PerSynapseLegacy`]) keeps
+//! one myelin value per synapse and divides the whole route delay by it.
 //!
 //! FPAA note: the length is fixed between structural changes; a delay-line
 //! macrocell takes the resulting step count, not the tree.
@@ -125,6 +131,181 @@ pub(crate) fn bouton_path_length(
     let seg = segments.get(seg_idx)?;
     let start = *starts.get(seg_idx)?;
     Some(start + length_along_segment(seg.from, seg.to, site))
+}
+
+/// [`length_along_segment`] split into the part along the segment and the
+/// gap from the segment to `point` (`on + gap` is the length).
+pub fn split_along_segment(from: Point3, to: Point3, point: Point3) -> (f32, f32) {
+    let d = to.sub(from);
+    let len_sq = d.dot(d);
+    if len_sq.is_nan() || len_sq <= 1.0e-12 {
+        return (0.0, from.dist(point));
+    }
+    let t = (point.sub(from).dot(d) / len_sq).clamp(0.0, 1.0);
+    let foot = from.lerp(to, t);
+    (t * len_sq.sqrt(), foot.dist(point))
+}
+
+/// Conduction along the tree to the start of segment `target`, memoised in
+/// `starts`: `(length, weighted length)`, where every stretch of length is
+/// weighted by `weight` of the segment it runs along (the conduction time
+/// per unit length relative to bare axon at the reference velocity) and
+/// the gap from the soma to a root by `bare`. `NAN` entries are
+/// unresolved. The walk, the cycle cut and the order of the sums are those
+/// of [`resolve_segment_start`], so a memoised and a fresh resolution agree
+/// bit for bit.
+pub fn resolve_weighted_segment_start(
+    segments: &[AxonSeg],
+    soma: Point3,
+    starts: &mut [(f32, f32)],
+    target: usize,
+    chain: &mut Vec<usize>,
+    weight: &impl Fn(&AxonSeg) -> f32,
+    bare: f32,
+) -> Option<(f32, f32)> {
+    let n = segments.len().min(starts.len());
+    if target >= n {
+        return None;
+    }
+    if !starts[target].0.is_nan() {
+        return Some(starts[target]);
+    }
+    let root = |seg: &AxonSeg| {
+        let gap = soma.dist(seg.from);
+        (gap, gap * bare)
+    };
+    if segments[target].parent_idx.is_none_or(|p| p >= n) {
+        starts[target] = root(&segments[target]);
+        return Some(starts[target]);
+    }
+    chain.clear();
+    let mut cur = target;
+    loop {
+        chain.push(cur);
+        match segments[cur].parent_idx {
+            Some(p) if p < n && starts[p].0.is_nan() && chain.len() <= n => cur = p,
+            _ => break,
+        }
+    }
+    while let Some(k) = chain.pop() {
+        let seg = &segments[k];
+        starts[k] = match seg.parent_idx {
+            Some(p) if p < n && !starts[p].0.is_nan() => {
+                let parent = &segments[p];
+                let along = length_along_segment(parent.from, parent.to, seg.from);
+                (starts[p].0 + along, starts[p].1 + along * weight(parent))
+            }
+            _ => root(seg),
+        };
+    }
+    Some(starts[target])
+}
+
+/// The conduction to a bouton at `site` on segment `seg_idx` given its
+/// segment's resolved start: `(length, weighted length)`; the part along
+/// the segment at the segment's weight, the bouton's offset from it bare.
+fn bouton_conduction(
+    seg: &AxonSeg,
+    start: (f32, f32),
+    site: Point3,
+    weight: &impl Fn(&AxonSeg) -> f32,
+    bare: f32,
+) -> (f32, f32) {
+    let (on, gap) = split_along_segment(seg.from, seg.to, site);
+    (start.0 + on + gap, start.1 + on * weight(seg) + gap * bare)
+}
+
+/// `(length, weighted length)` from the soma to a bouton at `site` on
+/// segment `seg_idx` of one axon, resolved afresh (no memo); `None` when the
+/// segment is not in the tree. Agrees bit for bit with
+/// [`AxonTreeConduction::bouton`].
+pub fn bouton_conduction_parts(
+    segments: &[AxonSeg],
+    soma: Point3,
+    seg_idx: usize,
+    site: Point3,
+    weight: &impl Fn(&AxonSeg) -> f32,
+    bare: f32,
+) -> Option<(f32, f32)> {
+    let mut starts = vec![(f32::NAN, f32::NAN); segments.len()];
+    let mut chain = Vec::new();
+    let start = resolve_weighted_segment_start(
+        segments,
+        soma,
+        &mut starts,
+        seg_idx,
+        &mut chain,
+        weight,
+        bare,
+    )?;
+    Some(bouton_conduction(
+        &segments[seg_idx],
+        start,
+        site,
+        weight,
+        bare,
+    ))
+}
+
+/// [`AxonTreeStarts`] for weighted conduction: memoised
+/// `(length, weighted length)` segment starts of several axons.
+#[derive(Clone, Debug, Default)]
+pub struct AxonTreeConduction {
+    offsets: Vec<usize>,
+    starts: Vec<(f32, f32)>,
+    chain: Vec<usize>,
+}
+
+impl AxonTreeConduction {
+    /// An empty cache for axons with these segment counts, in order.
+    pub fn new<I: IntoIterator<Item = usize>>(segment_counts: I) -> Self {
+        let mut offsets = vec![0usize];
+        for count in segment_counts {
+            offsets.push(offsets[offsets.len() - 1] + count);
+        }
+        let total = offsets[offsets.len() - 1];
+        Self {
+            offsets,
+            starts: vec![(f32::NAN, f32::NAN); total],
+            chain: Vec::new(),
+        }
+    }
+
+    /// `(length, weighted length)` along axon `k` to a bouton at `site` on
+    /// segment `seg_idx`; `None` when the axon or segment is not in the
+    /// cache (or the segment count no longer matches).
+    pub fn bouton(
+        &mut self,
+        k: usize,
+        segments: &[AxonSeg],
+        soma: Point3,
+        seg_idx: usize,
+        site: Point3,
+        weight: &impl Fn(&AxonSeg) -> f32,
+        bare: f32,
+    ) -> Option<(f32, f32)> {
+        let begin = *self.offsets.get(k)?;
+        let end = *self.offsets.get(k + 1)?;
+        if end - begin != segments.len() {
+            return None;
+        }
+        let start = resolve_weighted_segment_start(
+            segments,
+            soma,
+            &mut self.starts[begin..end],
+            seg_idx,
+            &mut self.chain,
+            weight,
+            bare,
+        )?;
+        Some(bouton_conduction(
+            &segments[seg_idx],
+            start,
+            site,
+            weight,
+            bare,
+        ))
+    }
 }
 
 /// Memoised segment start distances of several axons (e.g. every axon of

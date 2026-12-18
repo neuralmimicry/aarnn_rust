@@ -559,6 +559,27 @@ pub struct AxonSeg {
     pub parent_idx: Option<usize>,
     pub syn_index: Option<usize>,
     pub is_trunk: bool,
+    /// Myelin of this stretch of axon in `[0, 1]` (the per-segment myelin
+    /// model, `crate::config::MyelinModel::PerSegment`): 0 is bare axon,
+    /// 1 fully wrapped internodes. Every bouton downstream shares it. A new
+    /// segment starts unmyelinated; the axon initial segment
+    /// ([`Self::is_axon_initial_segment`]) never myelinates. Absent from
+    /// files written before 18 Dec 2026 (and omitted while 0).
+    #[serde(default, skip_serializing_if = "is_zero_f32")]
+    pub myelin: f32,
+}
+
+fn is_zero_f32(value: &f32) -> bool {
+    *value == 0.0
+}
+
+impl AxonSeg {
+    /// The axon initial segment: the trunk that leaves the soma (no parent)
+    /// and carries no bouton (a root that carries one is a collateral grown
+    /// from the soma). Spikes start here; it is never myelinated.
+    pub fn is_axon_initial_segment(&self) -> bool {
+        self.parent_idx.is_none() && self.is_trunk && self.syn_index.is_none()
+    }
 }
 
 impl Default for AxonSeg {
@@ -579,6 +600,7 @@ impl Default for AxonSeg {
             parent_idx: None,
             syn_index: None,
             is_trunk: true,
+            myelin: 0.0,
         }
     }
 }
@@ -1749,6 +1771,7 @@ impl Morphology {
                 parent_idx: None,
                 syn_index: None,
                 is_trunk: true,
+                myelin: 0.0,
             });
         }
 
@@ -2384,6 +2407,7 @@ impl Morphology {
                                     parent_idx: None,
                                     syn_index: None,
                                     is_trunk: true,
+                                    myelin: 0.0,
                                 }],
                                 stimuli: 1.0,
                                 atp: 1.0,
@@ -2741,6 +2765,7 @@ impl Morphology {
                         parent_idx: None,
                         syn_index: None,
                         is_trunk: true,
+                        myelin: 0.0,
                     }],
                     stimuli: 1.0,
                     atp: 1.0,
@@ -2829,6 +2854,7 @@ impl Morphology {
                         parent_idx: None,
                         syn_index: None,
                         is_trunk: true,
+                        myelin: 0.0,
                     }],
                     stimuli: 1.0,
                     atp: 1.0,
@@ -3315,6 +3341,7 @@ impl Morphology {
                             parent_idx: None,
                             syn_index: None,
                             is_trunk: true,
+                            myelin: 0.0,
                         });
                     }
                     // An empty AARNN arbor may have no separate hillock
@@ -3340,6 +3367,7 @@ impl Morphology {
                             parent_idx: trunk_idx,
                             syn_index: Some(si),
                             is_trunk: false,
+                            myelin: 0.0,
                         });
                         if si < m.synapses.len() {
                             m.synapses[si].axon_seg_idx = Some(asi);
@@ -3487,6 +3515,7 @@ impl Morphology {
                             parent_idx: index.checked_sub(1),
                             syn_index: Some(si),
                             is_trunk: false,
+                            myelin: 0.0,
                         });
                         synapse.axon_seg_idx = Some(index);
                     }
@@ -6385,6 +6414,7 @@ impl Morphology {
                                     parent_idx,
                                     syn_index: None,
                                     is_trunk: axon.segments.is_empty(),
+                                    myelin: 0.0,
                                 },
                             ));
                         }
