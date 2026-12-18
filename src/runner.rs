@@ -2620,6 +2620,12 @@ pub struct Runner {
     #[cfg(any(feature = "ui", feature = "growth3d"))]
     pub last_i_o: Option<Array1<f64>>, // len = O
 
+    /// Graded (non-spiking) sensory afferents, e.g. fly photoreceptors:
+    /// `(sensory index, spike-equivalent release rate in Hz)`, delivered
+    /// through `w_in` on every step until replaced
+    /// ([`Self::set_graded_sensory_rates`]).
+    graded_sensory_hz: Vec<(usize, f64)>,
+
     // Connection presence tracking (for longterm connection calculation):
     // per synapse slot of each weight matrix, the steps it ended present.
     // Rows keep only their non-zero counters when that is smaller.
@@ -5167,8 +5173,29 @@ impl Runner {
             .any(|&a| a)
     }
 
+    /// Set the graded (non-spiking) sensory afferents: `(sensory index,
+    /// spike-equivalent release rate in Hz)`. They drive the sensory ingress
+    /// layer through `w_in` on every following step, as graded hidden cells
+    /// drive their targets, until the next call; an empty list stops them.
+    /// The spike input of these afferents should be 0. Entries with an
+    /// index outside the sensory population, or a rate that is not finite
+    /// and positive, are dropped.
+    pub fn set_graded_sensory_rates(&mut self, rates: Vec<(usize, f64)>) {
+        let n = self.w_in.ncols();
+        self.graded_sensory_hz = rates
+            .into_iter()
+            .filter(|&(i, hz)| i < n && hz.is_finite() && hz > 0.0)
+            .collect();
+    }
+
+    /// The graded sensory afferents in force ([`Self::set_graded_sensory_rates`]).
+    pub fn graded_sensory_rates(&self) -> &[(usize, f64)] {
+        &self.graded_sensory_hz
+    }
+
     /// Graded synaptic drive into hidden layer `l` in raw (spike-equivalent)
-    /// units: recurrent, feed-forward from `l - 1` and feedback from `l + 1`.
+    /// units: recurrent, feed-forward from `l - 1` and feedback from `l + 1`,
+    /// and, into the sensory ingress layer, the graded sensory afferents.
     ///
     /// It enters the same depth-gated stage as spike-driven drive (the
     /// instantaneous charge at depth 0, the AMPA/NMDA/GABA kernels at depth
@@ -5176,11 +5203,29 @@ impl Runner {
     /// spiking cell at `r * release_max_hz`. Graded transmission is tonic: no
     /// STP, release probability or axonal delay applies to it.
     fn graded_drive_hidden(&self, l: usize) -> Option<Array1<f64>> {
-        if !self.graded_configured() {
+        let sensory = !self.graded_sensory_hz.is_empty() && l == self.get_io_layers().0;
+        if !self.graded_configured() && !sensory {
             return None;
         }
         let mut raw = Array1::<f64>::zeros(self.v_h.get(l)?.len());
         let mut any = false;
+        if sensory {
+            let dt_s = self.lif.dt / 1000.0;
+            let events: Vec<(usize, f64)> = self
+                .graded_sensory_hz
+                .iter()
+                .map(|&(i, hz)| (i, hz * dt_s))
+                .collect();
+            any |= Self::add_graded_drive_rows(
+                &self.w_in,
+                self.shard_rows_stored_from(l),
+                &events,
+                &mut raw,
+            );
+        }
+        if !self.graded_configured() {
+            return any.then_some(raw);
+        }
         if let Some(w) = self.w_hh_rec.get(l) {
             any |= Self::add_graded_drive_rows(
                 w,
@@ -8554,6 +8599,7 @@ impl Runner {
             last_i_f: Vec::new(),
             #[cfg(any(feature = "ui", feature = "growth3d"))]
             last_i_o: None,
+            graded_sensory_hz: Vec::new(),
             #[cfg(feature = "opencl")]
             cl_generation: CL_NOT_TAKEN,
             #[cfg(feature = "opencl")]
@@ -37315,6 +37361,52 @@ mod tests {
             None,
             "mixed outputs are not a pulse-density code"
         );
+    }
+
+    /// Graded sensory afferents (fly photoreceptors) drive the ingress layer
+    /// through `w_in` at `rate * dt` spike-equivalent events with the synapse's
+    /// sign, on every step until replaced, also in a network with no graded
+    /// cell; invalid entries are dropped.
+    #[test]
+    fn graded_sensory_rates_drive_through_w_in() {
+        let make = || {
+            let mut r = graded_test_runner();
+            r.net.aarnn_bio.graded_enabled = false;
+            r.sync_bio_from_topo();
+            r.settle_izh_resting_state();
+            r.w_in.fill(0.0);
+            r.w_in[(0, 1)] = 4.0;
+            r.w_in[(2, 1)] = -0.7; // histaminergic: inhibitory
+            r
+        };
+        let mut r = make();
+        assert!(!r.graded_configured());
+        let in_l = r.get_io_layers().0;
+        assert!(r.graded_drive_hidden(in_l).is_none());
+        r.set_graded_sensory_rates(vec![(1, 35.0), (0, 0.0), (9, 10.0), (1, f64::NAN)]);
+        assert_eq!(r.graded_sensory_rates(), &[(1, 35.0)]);
+        let ev = 35.0 * 1.0e-3;
+        let h = r.graded_drive_hidden(in_l).unwrap();
+        assert!(
+            (h[0] - 4.0 * ev).abs() < 1e-15 && h[1] == 0.0 && (h[2] + 0.7 * ev).abs() < 1e-15,
+            "{h:?}"
+        );
+        // The drive reaches the membrane and stays in force across steps.
+        let mut quiet = make();
+        let zero = vec![0i8; r.net.num_sensory_neurons];
+        for _ in 0..3 {
+            r.step(Some(&zero));
+            quiet.step(Some(&zero));
+        }
+        assert!(
+            r.v_h[in_l][0] > quiet.v_h[in_l][0],
+            "{} vs {}",
+            r.v_h[in_l][0],
+            quiet.v_h[in_l][0]
+        );
+        assert!(r.graded_drive_hidden(in_l).is_some());
+        r.set_graded_sensory_rates(Vec::new());
+        assert!(r.graded_drive_hidden(in_l).is_none());
     }
 
     /// Graded plasticity (opt-in): a driven graded cell never spikes, so the
