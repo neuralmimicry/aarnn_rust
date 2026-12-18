@@ -624,17 +624,30 @@ fn exported_cells(r: &Runner, count: usize, owner: usize, layer: usize) -> Vec<u
         && n > 1;
     // A sparse recurrent layer: presynaptic cells with a synapse onto
     // another shard's rows, from one pass over those rows.
-    let sparse_foreign: Option<Vec<bool>> = r.rec_sparse(layer).map(|m| {
+    let sparse_foreign_of = |m: &SparseRows, rows: usize| {
         let mut foreign = vec![false; m.ncols()];
         for s in (0..count).filter(|s| *s != owner) {
-            for row in shard_cell_range(s, count, n) {
+            for row in shard_cell_range(s, count, rows) {
                 for (i, _) in m.rows.get(row).into_iter().flat_map(SparseRow::iter) {
                     foreign[i] = true;
                 }
             }
         }
         foreign
-    });
+    };
+    let sparse_foreign: Option<Vec<bool>> = r.rec_sparse(layer).map(|m| sparse_foreign_of(m, n));
+    // A sparse `w_out`: cells with a synapse onto another shard's outputs,
+    // and (output gain floor) onto any output.
+    let sparse_out = (layer == out_l)
+        .then(|| r.sparse_out.as_ref())
+        .flatten()
+        .map(|m| {
+            let mut any = vec![false; m.ncols()];
+            for (_, i, _) in m.iter() {
+                any[i] = true;
+            }
+            (sparse_foreign_of(m, outputs), any)
+        });
     own.filter(|&i| {
         if field_coupled || gap.get(i).copied().unwrap_or(false) {
             return true;
@@ -655,10 +668,11 @@ fn exported_cells(r: &Runner, count: usize, owner: usize, layer: usize) -> Vec<u
                 .get(layer - 1)
                 .is_some_and(|m| foreign_rows(m, i, r.layer_size(layer - 1)));
         let out = layer == out_l
-            && if output_all {
-                count > 1 && (0..outputs).any(|k| r.w_out[(k, i)] != 0.0)
-            } else {
-                foreign_rows(&r.w_out, i, outputs)
+            && match &sparse_out {
+                Some((_, any)) if output_all => count > 1 && any.get(i) == Some(&true),
+                Some((foreign, _)) => foreign.get(i) == Some(&true),
+                None if output_all => count > 1 && (0..outputs).any(|k| r.w_out[(k, i)] != 0.0),
+                None => foreign_rows(&r.w_out, i, outputs),
             };
         rec || fwd || bwd || out
     })
@@ -688,7 +702,7 @@ fn decode_matrix(d: &mut Dec<'_>) -> io::Result<ndarray::Array2<f64>> {
         .map_err(|e| protocol_error(format!("matrix shape: {e}")))
 }
 
-/// Recurrent shard rows on the wire: a storage tag (0 dense, 1 sparse),
+/// Shard rows of a weight matrix on the wire: a storage tag (0 dense, 1 sparse),
 /// then the dense matrix or, per row, its synapse count, presynaptic
 /// columns and weights.
 fn encode_rec_rows(enc: &mut Enc, rows: &RecShardRows) {
@@ -700,11 +714,11 @@ fn encode_rec_rows(enc: &mut Enc, rows: &RecShardRows) {
         RecShardRows::Sparse(m) => {
             enc.u8(1).u32(m.nrows() as u32).u32(m.ncols() as u32);
             for row in &m.rows {
-                enc.u32(row.idx.len() as u32);
-                for &c in &row.idx {
+                enc.u32(row.cols().len() as u32);
+                for &c in row.cols() {
                     enc.u32(c);
                 }
-                for &w in &row.w {
+                for (_, w) in row.stored() {
                     enc.f64(w);
                 }
             }
@@ -723,18 +737,15 @@ fn decode_rec_rows(d: &mut Dec<'_>) -> io::Result<RecShardRows> {
                 let nnz = d.u32()? as usize;
                 let idx = (0..nnz).map(|_| d.u32()).collect::<io::Result<Vec<_>>>()?;
                 let w = (0..nnz).map(|_| d.f64()).collect::<io::Result<Vec<_>>>()?;
-                if idx.windows(2).any(|p| p[0] >= p[1])
-                    || idx.last().is_some_and(|&c| c as usize >= cols)
-                {
-                    return Err(protocol_error("sparse rows: columns out of order or range"));
+                if idx.last().is_some_and(|&c| c as usize >= cols) {
+                    return Err(protocol_error("sparse rows: column out of range"));
                 }
-                *row = SparseRow { idx, w };
+                *row = SparseRow::from_parts(idx, w)
+                    .map_err(|e| protocol_error(format!("sparse rows: {e}")))?;
             }
             Ok(RecShardRows::Sparse(m))
         }
-        tag => Err(protocol_error(format!(
-            "unknown recurrent storage tag {tag}"
-        ))),
+        tag => Err(protocol_error(format!("unknown weight storage tag {tag}"))),
     }
 }
 
@@ -751,8 +762,12 @@ fn rows_of(m: &ndarray::Array2<f64>, r: &std::ops::Range<usize>) -> ndarray::Arr
 /// so all shards start from one exactly shared state.
 pub fn skeleton_snapshot_json(runner: &Runner) -> io::Result<String> {
     let mut snap = runner.snapshot();
-    snap.w_in.data = Vec::new();
-    snap.w_out.data = Vec::new();
+    for m in [&mut snap.w_in, &mut snap.w_out] {
+        m.data = Vec::new();
+        if let Some(csr) = m.csr.as_mut() {
+            *csr = crate::aarnn::sparse::Csr::empty(m.rows);
+        }
+    }
     for m in snap
         .w_hh_rec
         .iter_mut()
@@ -787,6 +802,7 @@ pub fn canonicalize_runner(runner: &mut Runner) -> io::Result<()> {
         runner.w_hh_bwd.clone(),
         runner.w_out.clone(),
     );
+    let (sparse_in, sparse_out) = (runner.sparse_in.clone(), runner.sparse_out.clone());
     let mut fresh = params
         .build(&skeleton)
         .map_err(|e| protocol_error(format!("import skeleton: {e}")))?;
@@ -796,6 +812,7 @@ pub fn canonicalize_runner(runner: &mut Runner) -> io::Result<()> {
     fresh.w_hh_fwd = w_fwd;
     fresh.w_hh_bwd = w_bwd;
     fresh.w_out = w_out;
+    (fresh.sparse_in, fresh.sparse_out) = (sparse_in, sparse_out);
     *runner = fresh;
     Ok(())
 }
@@ -936,7 +953,7 @@ impl ShardGroupListener {
                     enc.u32(r.start as u32).u32(r.end as u32);
                 }
                 let in_rows = rows.get(in_l).cloned().unwrap_or(0..runner.w_in.nrows());
-                encode_matrix(&mut enc, &rows_of(&runner.w_in, &in_rows));
+                encode_rec_rows(&mut enc, &runner.in_shard_rows(&in_rows));
                 for (l, r) in rows.iter().enumerate().take(runner.w_hh_rec.len()) {
                     encode_rec_rows(&mut enc, &runner.rec_shard_rows(l, r));
                 }
@@ -946,7 +963,7 @@ impl ShardGroupListener {
                 for (l, m) in runner.w_hh_bwd.iter().enumerate() {
                     encode_matrix(&mut enc, &rows_of(m, &rows[l]));
                 }
-                encode_matrix(&mut enc, &rows_of(&runner.w_out, &out_rows));
+                encode_rec_rows(&mut enc, &runner.out_shard_rows(&out_rows));
             }
             enc.u32(layers as u32);
             for cells in &exports[index] {
@@ -975,7 +992,7 @@ impl ShardGroupListener {
             let in_rows = rows.get(in_l).cloned().unwrap_or(0..runner.w_in.nrows());
             Some((
                 layout,
-                rows_of(&runner.w_in, &in_rows),
+                runner.in_shard_rows(&in_rows),
                 (0..runner.w_hh_rec.len())
                     .map(|l| runner.rec_shard_rows(l, &rows[l]))
                     .collect::<Vec<_>>(),
@@ -997,7 +1014,7 @@ impl ShardGroupListener {
         };
         let w_out_rows = runner
             .shard_row_layout()
-            .map(|l| rows_of(&runner.w_out, &l.output));
+            .map(|l| runner.out_shard_rows(&l.output));
         let params_now = RunnerParams::of(runner);
         runner
             .import_network_json(&snapshot)
@@ -1214,7 +1231,7 @@ fn follower_runner(d: &mut Dec<'_>, stream: &TcpStream) -> io::Result<Runner> {
             ranges.push(start..end);
         }
         let output = ranges.pop().unwrap_or(0..0);
-        let w_in = decode_matrix(d)?;
+        let w_in = decode_rec_rows(d)?;
         let w_rec = (0..r.w_hh_rec.len())
             .map(|_| decode_rec_rows(d))
             .collect::<io::Result<Vec<_>>>()?;
@@ -1224,7 +1241,7 @@ fn follower_runner(d: &mut Dec<'_>, stream: &TcpStream) -> io::Result<Runner> {
         let w_bwd = (0..r.w_hh_bwd.len())
             .map(|_| decode_matrix(d))
             .collect::<io::Result<Vec<_>>>()?;
-        let w_out = decode_matrix(d)?;
+        let w_out = decode_rec_rows(d)?;
         let layout = ShardRowLayout {
             hidden: ranges,
             output,
