@@ -29343,13 +29343,30 @@ impl Runner {
         Ok(())
     }
 
-    /// Cells of hidden `layer` with an electrical synapse.
+    /// Cells of hidden `layer` with an electrical synapse: to another cell of
+    /// the layer or, in the readout layer, to an output cell (the joint
+    /// solve reads both). Routes shorter than the layer (cells grown since
+    /// the last solve) leave the grown cells uncoupled.
     pub fn gap_coupled_cells(&self, layer: usize) -> Vec<bool> {
         let n = self.layer_size(layer);
-        match self.gap_routes.get(layer) {
-            Some(routes) if routes.len() == n => routes.iter().map(|r| !r.is_empty()).collect(),
-            _ => vec![false; n],
+        let mut coupled = vec![false; n];
+        let mut mark = |routes: &[Vec<(usize, f64)>]| {
+            for (c, r) in coupled.iter_mut().zip(routes) {
+                *c |= !r.is_empty();
+            }
+        };
+        if let Some(routes) = self.gap_routes.get(layer)
+            && routes.len() <= n
+        {
+            mark(routes);
         }
+        if !self.gap_routes_out.is_empty()
+            && layer == self.get_io_layers().1
+            && self.gap_out_hidden <= n
+        {
+            mark(&self.gap_routes_out[..self.gap_out_hidden]);
+        }
+        coupled
     }
 
     /// Bytes held by weights, presence counters and electrical routes.
