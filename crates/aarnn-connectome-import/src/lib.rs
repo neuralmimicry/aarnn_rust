@@ -28,7 +28,6 @@ pub mod body;
 pub mod channels;
 pub mod closed_loop;
 pub mod config;
-pub mod csr;
 pub mod dataset;
 pub mod extract;
 pub mod feather;
