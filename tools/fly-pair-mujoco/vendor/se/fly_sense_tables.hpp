@@ -26,8 +26,8 @@ struct SenseGroup {
   const char *malecns_types;
   const char *confidence;
 };
-inline constexpr int kSenseGroupCount = 322;
-inline constexpr int kSenseChannelCount = 4828;
+inline constexpr int kSenseGroupCount = 326;
+inline constexpr int kSenseChannelCount = 4838;
 inline const SenseGroup kSenseGroups[kSenseGroupCount] = {
     {"feco_lf_claw_flex", "dros_s_feco_lf_claw_flex_{0..3}", 4, "both", "proprioception: FTi joint angle", "cell_sub_class", "front_leg_claw_chordotonal_organ_neuron", "SNpp50|SNpp51", "high (class); medium (flexion/extension subtype not annotated in BANC)"},
     {"feco_lf_claw_ext", "dros_s_feco_lf_claw_ext_{0..3}", 4, "both", "proprioception: FTi joint angle", "cell_sub_class", "front_leg_claw_chordotonal_organ_neuron", "SNpp50|SNpp51", "high (class); medium (flexion/extension subtype not annotated in BANC)"},
@@ -351,6 +351,10 @@ inline const SenseGroup kSenseGroups[kSenseGroupCount] = {
     {"eye_r_r16", "dros_s_eye_r_{000..720}_r16", 721, "both", "vision", "cell_sub_class + cell_type", "retina_photoreceptor_neuron + R1-6 (not separated in BANC v888; lamina)", "R1-R6", "high (lattice, types); low (UV for R7: no UV channel)"},
     {"eye_r_r7", "dros_s_eye_r_{000..720}_r7", 721, "both", "vision", "cell_sub_class + cell_type", "retina_photoreceptor_neuron + R7", "R7p|R7y", "high (lattice, types); low (UV for R7: no UV channel)"},
     {"eye_r_r8", "dros_s_eye_r_{000..720}_r8", 721, "both", "vision", "cell_sub_class + cell_type", "retina_photoreceptor_neuron + R8", "R8p|R8y", "high (lattice, types); low (UV for R7: no UV channel)"},
+    {"orn_lant_or67d", "dros_s_orn_lant_or67d_{0..2}", 3, "both", "olfaction", "cell_type", "ORN_DA1", "ORN_DA1", "high (class: Or67d ORNs = DA1); low (cVA emission strength and dose-response constants)"},
+    {"orn_rant_or67d", "dros_s_orn_rant_or67d_{0..2}", 3, "both", "olfaction", "cell_type", "ORN_DA1", "ORN_DA1", "high (class: Or67d ORNs = DA1); low (cVA emission strength and dose-response constants)"},
+    {"orn_lant_or65a", "dros_s_orn_lant_or65a_{0..1}", 2, "both", "olfaction", "cell_type", "ORN_DL3", "ORN_DL3", "high (class: Or65a ORNs = DL3); low (cVA dose-response constants)"},
+    {"orn_rant_or65a", "dros_s_orn_rant_or65a_{0..1}", 2, "both", "olfaction", "cell_type", "ORN_DL3", "ORN_DL3", "high (class: Or65a ORNs = DL3); low (cVA dose-response constants)"},
 };
 
 
