@@ -52,22 +52,60 @@ default.
 
 Before this branch, every electrical record with a non-neuron endpoint was
 dropped (`excluded_records.non_neuron_endpoint`, 530 records). The builder
-now keeps the junctions of the network's own output cells:
+now simulates every source pair. Cells that are not neurons or body-wall
+muscles are held as passive cells (next section):
 
 | Category | Pairs | Contacts | In the network |
 |---|---|---|---|
 | neuron–neuron | 1,080 | 4,315 | `w_gap` (unchanged) |
-| neuron–body-wall muscle | 3 | 5 | `w_gap_out[0]` (outputs × neurons) |
+| neuron–body-wall muscle | 3 | 5 | `w_gap_out[0]` (outputs × hidden cells) |
 | body-wall muscle–body-wall muscle | 96 | 1,427 | `w_gap_out[1]` (outputs × outputs) |
-| neuron–hypodermis | 55 | 312 | accounted, not simulated |
-| neuron–pharyngeal muscle | 23 | 36 | accounted, not simulated |
-| pharyngeal muscle and marginal cell (among themselves) | 54 | 110 | accounted, not simulated |
-| neuron–vulval/uterine muscle | 4 | 8 | accounted, not simulated |
-| vulval/uterine muscles (among themselves) | 24 | 96 | accounted, not simulated |
-| anal/sphincter muscle and intestine | 6 | 24 | accounted, not simulated |
+| neuron–hypodermis | 55 | 312 | `w_gap` (passive cell) |
+| neuron–pharyngeal muscle | 23 | 36 | `w_gap` (passive cells) |
+| pharyngeal muscle and marginal cell (among themselves) | 54 | 110 | `w_gap` (passive cells) |
+| neuron (VC3)–vulval muscle | 4 | 8 | `w_gap_out[0]`, summed into VC3–MVULVA |
+| uterine–uterine muscle | 10 | 40 | `w_gap` (passive cells) |
+| uterine–vulval muscle | 4 | 16 | `w_gap_out[0]`, summed into each uterine cell–MVULVA |
+| vulval–vulval muscle | 10 | 40 | merged: both cells are MVULVA, no current |
+| anal/sphincter muscle and intestine | 6 | 24 | `w_gap` (passive cells) |
 
-`connectome_labels.electrical_synapses.ledger` holds this table. The
-builder fails unless the ledger accounts for every source pair (1,345).
+`connectome_labels.electrical_synapses.ledger` holds this table, by cell
+family and matrix. The builder fails unless the ledger accounts for every
+source pair (1,345), and fails if a junction reaches a cell the network
+does not hold. Only the 10 vulval–vulval pairs carry no current: the
+eight vulval muscles are one output (`MVULVA`, the 96-output contract).
+Separating them would change the body contracts.
+
+## Passive cells (keep-all-synapses rule, 18 Dec 2026)
+
+Every non-neuronal cell that a synapse joins to the network is held as a
+passive cell. The passive cells follow the 302 neurons in the hidden layer,
+so neuron indices do not change. Each is a graded, non-spiking leaky
+membrane that releases no transmitter (`Passive:<family>` types:
+`graded_enabled`, tau 50 ms as BANC glia, input resistance 5,
+`graded_release_max_hz` 0).
+
+The membrane parameters and the cells' positions are **assumed
+placeholders**, labelled as such in `connectome_labels.passive_cells`. The
+hypodermis in particular is one large syncytium (hyp7), whose input
+resistance is far lower than one cell's.
+
+| Family | Cells | Cells |
+|---|---|---|
+| pharyngeal muscle | 22 | pm1–pm8 |
+| pharyngeal marginal cell | 9 | mc1–mc3 |
+| uterine muscle | 8 | um1a/um1p/um2a/um2p, L and R |
+| intestine | 3 | intL, intR, intestine (`intestine` has chemical synapses only) |
+| anal/sphincter muscle | 2 | anal, sph |
+| hypodermis | 1 | hyp |
+| **Total** | **45** | (44 with the Busbice chemical source, which has no `intestine` target) |
+
+`intL`/`intR` are probably the intestinal muscles (mu_int); they couple to
+the anal muscles. The family label is Cook's grouping.
+
+The launcher's C. elegans checks now count neurons (302) separately from
+passive cells. The sensory (48 and 24) and output (96) contracts are
+unchanged.
 
 The muscles stay output units. The runtime solves the readout layer and the
 output cells as one implicit (backward-Euler) electrical system, so
@@ -116,25 +154,57 @@ ledger accounts for every synapse.
 |---|---|---|---|
 | neuron → neuron | 3,638 pairs | 20,589 | `w_hh_rec` |
 | neuron → muscle | 928 pairs (924 body-wall, plus MVULVA) | 5,443 | `w_out` |
-| neuron → pharyngeal muscle | 68 records | 584 | accounted, not simulated |
-| neuron → hypodermis | 25 records | 347 | accounted, not simulated |
-| neuron → pharyngeal marginal cell | 5 records | 41 | accounted, not simulated |
-| neuron → intestine | 5 records | 15 | accounted, not simulated |
+| neuron → pharyngeal muscle | 68 pairs | 584 | `w_hh_rec` (passive cells) |
+| neuron → hypodermis | 25 pairs | 347 | `w_hh_rec` (passive cell) |
+| neuron → pharyngeal marginal cell | 5 pairs | 41 | `w_hh_rec` (passive cells) |
+| neuron → intestine | 5 pairs | 15 | `w_hh_rec` (passive cells) |
+
+Every Cook chemical synapse now reaches a held cell. GABAergic synapses
+onto passive cells are negative, by the neuromuscular rule: AVL→intestine
+1, DVB→hyp 12, DVB→intL 3, DVB→intestine 9 and VD13→intestine 1. In vivo,
+AVL and DVB excite the enteric muscles through the EXP-1 cation channel
+(Beg & Jorgensen 2003). That receptor-level exception is ledgered but not
+modelled.
 
 Compared with the Busbice pairs (`busbice_2014_comparison`, directed pairs
 including neuromuscular junctions):
 
-- Busbice has 3,689 pairs and Cook 4,566; 2,442 are shared.
-- 2,124 pairs are in Cook only.
+- Busbice has 3,689 pairs and Cook 4,669 (4,566 onto neurons and muscles,
+  103 onto passive cells); 2,442 are shared.
+- 2,227 pairs are in Cook only.
 - 1,247 pairs are in Busbice only:
   - 593 directed pairs (380 cell pairs) are Cook gap junctions. In this
     build they exist once, as gap junctions only. In the Busbice build they
     were chemical synapses and gap junctions at the same time.
   - The other 654 are not in Cook at all.
 
-The unit per synapse is 1/71 (Cook's largest pair count), against 1/37 for
-Busbice. Cook counts synapses in serial sections, so its weights run about
-twice Busbice's.
+The unit per synapse is 1/71: one over the largest count onto a neuron or
+muscle (PHBL → PVCL). Busbice's is 1/37. Cook counts synapses in serial
+sections, so its weights run about twice Busbice's.
+
+**Weight rule for passive cells (coordinator decision, 18 Dec 2026).** A
+passive cell must not rescale the neural wiring. The unit is therefore set
+by the synapses onto neurons and muscles only. Their |w| stays ≤ 1, so
+STDP bounds would never clip them, and the neural matrices are
+bit-identical to the Cook build before passive cells (`12fe68cc…`).
+
+Synapses onto passive cells use the same unit and may exceed 1. Two do,
+both listed in `connectome_labels.weights.weights_over_1`:
+
+| Synapse | Count | Weight |
+|---|---|---|
+| SABD → hyp | 142 | 2.0 |
+| M4 → pm5vr | 72 | 1.014 |
+
+Nothing clamps a non-plastic weight in this network:
+- STDP and the bouton overlay run only when eta ≠ 0, and plasticity is off;
+- the Dale and synaptic-scaling pass returns when strictness and strength
+  are 0;
+- the growth paths that clamp are off;
+- the import and the morphology reconstruction leave magnitudes alone.
+
+The ±250 current clamp bounds currents, not weights. If plasticity is ever
+enabled on these cells, their weights would be clipped to `w_max`.
 
 An open-loop check of 300 steps (`runner_step_bench`, seed 7) shows the
 network loads and runs:
@@ -165,13 +235,13 @@ results.
   the paper's supplementary tables, redistributed in the c302 repository.
   This is treated as research use. The terms must be confirmed before the
   data ship in a commercial product (the hosted-brain subscription).
-- **Muscles in Cook that the network does not hold.** These are the 22
-  pharyngeal muscles, the 8 uterine muscles, the anal and sphincter
-  muscles, and the separate vulval muscle cells: `vm1`/`vm2` are merged
-  into the single `MVULVA` output inherited from Busbice. Making each of
-  them an output unit needs new body outputs, which changes the Webots
-  24/96 and MuJoCo 48/96 contracts. Their synapses and junctions are
-  ledgered as accounted, not simulated, until the bodies get those muscles.
+- **Muscles the bodies lack.** The 22 pharyngeal muscles, the 8 uterine
+  muscles, and the anal and sphincter muscles are held as passive cells
+  (above). Their synapses and junctions are simulated, but they drive no
+  body part. The separate vulval muscle cells (`vm1`/`vm2`) are merged into
+  the single `MVULVA` output inherited from Busbice. Making any of these
+  muscles an output unit needs new body outputs, which changes the Webots
+  24/96 and MuJoCo 48/96 contracts.
 
 ## Regenerated network files (18 Dec 2026)
 
@@ -180,17 +250,22 @@ repository root. They are gitignored, so the hashes below identify them.
 
 | File | Build | Contract | Size (bytes) | sha256 |
 |---|---|---|---|---|
-| `network_celegans.json` | defaults | MuJoCo 48/96 | 5,087,499 | `12fe68cc922d5305b084a563e93aa4883557a107c623e270981d2395344c31f3` |
-| `network_celegans_webots.json` | `--no-proprioception` | Webots 24/96 | 4,934,752 | `886d9904fbbbf28bfe49bdc6af9d46c5fac3924258bb4dd4592281b46ee7e6d3` |
+| `network_celegans.json` | defaults | MuJoCo 48/96 | 6,394,499 | `c49dada007c97602515bb7eb4e9cff876e7fdb59089debc7114e72c526889c26` |
+| `network_celegans_webots.json` | `--no-proprioception` | Webots 24/96 | 6,220,152 | `7919dcc39284575eb30796bc53800aeb7c97b80c6e6ce8fb599cec438fa2216b` |
 
-Both hold 302 hidden neurons, 4,566 chemical edges (268 inhibitory) and
-1,080 neuron gap-junction pairs. Each also has `w_gap_out`: 96×302
-neuron-muscle and 96×96 muscle-muscle coupling.
+Both hold 347 hidden cells: 302 neurons and 45 passive cells. They carry
+4,669 chemical edges (273 inhibitory, 103 of the edges onto passive cells)
+and 1,228 `w_gap` pairs (1,080 between neurons). `w_gap_out` holds the
+96×347 cell–muscle and 96×96 muscle–muscle coupling. The neural block (302
+neurons, 96 muscles) of `w_hh_rec`, `w_out`, `w_in` and `w_gap` is
+bit-identical to the first Cook build (`12fe68cc…`, 5,087,499 bytes, 302
+hidden cells), which the smoke test below also ran.
 
 Checked against the deployed files (`ddf2becb…` and `12731f1b…`):
 
 - **Unchanged:** `sensory_nodes` (48 and 24 names), `output_nodes` (96, same
-  order), `hidden_nodes` (302), `w_in`, `p_in` and `w_gap`.
+  order), the 302 neurons (`neuron_nodes`, same order), and the neuron rows of
+  `w_in`, `p_in` and `w_gap`. Passive-cell rows of `w_in` are zero.
 - **Changed:** `w_hh_rec`, `w_out` and their masks change with the source.
 - **Motor neurons:** 159 instead of 126. Cook lists 33 more neurons that
   synapse onto body-wall muscle.
