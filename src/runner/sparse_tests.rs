@@ -656,3 +656,69 @@ mod growth_parity {
         assert!(changes >= 1, "dense recurrence, sparse I/O: grew");
     }
 }
+
+/// The step's per-cell passes on Rayon (graded release and the sparse
+/// graded drive, the synaptic filter, short-term plasticity, threshold and
+/// homeostat decay, active dendrites, the sparse row walks) give the serial
+/// state bit for bit, in fixed blocks of `SPARSE_ROW_BLOCK` cells (8 in
+/// tests, so these 24-cell layers run several), on a sparse network with
+/// growth and plasticity on. Each runner steps under its own forced
+/// decision; the whole snapshot is compared after every step.
+#[cfg(feature = "parallel")]
+#[test]
+fn parallel_per_cell_passes_match_serial() {
+    struct Forced(Option<SimParallelStatus>);
+    impl Forced {
+        fn set(status: SimParallelStatus) -> Self {
+            Self(FORCED_SIM_PARALLEL.with(|f| f.replace(Some(status))))
+        }
+    }
+    impl Drop for Forced {
+        fn drop(&mut self) {
+            FORCED_SIM_PARALLEL.with(|f| f.set(self.0));
+        }
+    }
+    let parallel = SimParallelStatus {
+        enabled: true,
+        worker_budget: 2,
+        max_workers: 2,
+        ramp_ratio: 1.0,
+        health_ratio: 1.0,
+        light_neuron_threshold: 1,
+        heavy_neuron_threshold: 1,
+        matrix_ops_threshold: usize::MAX,
+    };
+    let mut v: serde_json::Value =
+        serde_json::from_str(&small_network(2, true, true, true)).expect("json");
+    let bio = &mut v["net"]["aarnn_bio"];
+    bio["stp_enabled"] = true.into();
+    bio["adaptive_threshold_enabled"] = true.into();
+    bio["dendritic_active_enabled"] = true.into();
+    bio["homeostasis_gain"] = 0.05.into();
+    let json = v.to_string();
+    let mut serial = twin(&json, WeightStorage::Sparse);
+    let mut par = twin(&json, WeightStorage::Sparse);
+    assert!(par.any_sparse_weights());
+    let state = |r: &Runner| serde_json::to_string(&r.snapshot()).expect("snapshot");
+    let n_in = serial.net.num_sensory_neurons;
+    let mut spiked = 0usize;
+    for step in 0..200 {
+        let x = input(step, n_in);
+        {
+            let _serial = Forced::set(SimParallelStatus::default());
+            serial.step(Some(&x));
+        }
+        {
+            let _parallel = Forced::set(parallel);
+            par.step(Some(&x));
+        }
+        spiked += serial
+            .last_spk_h
+            .iter()
+            .map(|s| s.iter().filter(|&&b| b != 0).count())
+            .sum::<usize>();
+        assert_eq!(spikes(&serial), spikes(&par), "spikes at step {step}");
+        assert_eq!(state(&serial), state(&par), "state at step {step}");
+    }
+    assert!(spiked > 0, "the comparison saw activity");
+}

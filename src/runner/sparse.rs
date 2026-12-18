@@ -336,7 +336,9 @@ impl Runner {
         out: &mut Array1<f64>,
     ) -> bool {
         match &self.sparse_in {
-            Some(m) => add_graded_drive_sparse(m, row0, events, out, None),
+            Some(m) => {
+                add_graded_drive_sparse_par(m, row0, events, out, None, self.par_cells(m.nrows()))
+            }
             None => Self::add_graded_drive_rows(&self.w_in, row0, events, out),
         }
     }
@@ -629,6 +631,137 @@ impl Runner {
         let stp = use_stp.then(|| stp_release_h.get(l).map_or(&[][..], Vec::as_slice));
         Some(sparse_spike_drive(row, acc, self.last_spk_h.get(l), stp))
     }
+
+    /// Whether a per-cell pass over `cells` cells runs on Rayon: the step's
+    /// light-neuron rule (`can_parallel_light`, the `NM_SIM_PAR_LIGHT_*`
+    /// thresholds and the worker budget), for passes outside the step body.
+    /// Every pass it gates computes each cell independently, so the result
+    /// does not depend on the decision.
+    pub(super) fn par_cells(&self, cells: usize) -> bool {
+        let parallel = cfg!(feature = "parallel");
+        let s = self.sim_parallel_status_for_step(parallel);
+        parallel && s.enabled && s.worker_budget > 1 && cells >= s.light_neuron_threshold
+    }
+
+    /// `kernel` over the cells of `0..n` in fixed blocks of
+    /// [`SPARSE_ROW_BLOCK`], on Rayon when [`Self::par_cells`] allows it,
+    /// with the blocks' outputs concatenated in cell order. For per-cell
+    /// passes whose cells are independent (no sum across cells), so the
+    /// result is the serial pass's whatever the split.
+    pub(super) fn per_cell_blocks<T: Send>(
+        &self,
+        n: usize,
+        kernel: impl Fn(std::ops::Range<usize>) -> Vec<T> + Sync,
+    ) -> Vec<T> {
+        #[cfg(feature = "parallel")]
+        if self.par_cells(n) {
+            use rayon::prelude::*;
+            let blocks: Vec<Vec<T>> = (0..n.div_ceil(SPARSE_ROW_BLOCK))
+                .into_par_iter()
+                .map(|b| kernel(b * SPARSE_ROW_BLOCK..((b + 1) * SPARSE_ROW_BLOCK).min(n)))
+                .collect();
+            return blocks.into_iter().flatten().collect();
+        }
+        kernel(0..n)
+    }
+}
+
+/// The AMPA/NMDA/GABA filter (`apply_synaptic_filter` in
+/// `aarnn::dynamics`) over fixed blocks of [`SPARSE_ROW_BLOCK`] cells on
+/// Rayon: each block runs the serial kernel on its own cells (copied in and
+/// out), so every cell computes exactly what the serial pass computes.
+#[cfg(feature = "parallel")]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn synaptic_filter_blocks(
+    raw: &Array1<f64>,
+    ampa: &mut Array1<f64>,
+    nmda: &mut Array1<f64>,
+    gaba: &mut Array1<f64>,
+    vmem: Option<&Array1<f64>>,
+    nmda_gate: NmdaGate,
+    params: &(dyn Fn(usize) -> SynapticDriveParams + Sync),
+) -> Array1<f64> {
+    use rayon::prelude::*;
+    const B: usize = SPARSE_ROW_BLOCK;
+    let n = raw.len();
+    let (ampa_in, nmda_in, gaba_in) = (&*ampa, &*nmda, &*gaba);
+    let blocks: Vec<_> = (0..n.div_ceil(B))
+        .into_par_iter()
+        .map(|b| {
+            let r = b * B..((b + 1) * B).min(n);
+            let mut a = ampa_in.slice(s![r.clone()]).to_owned();
+            let mut m = nmda_in.slice(s![r.clone()]).to_owned();
+            let mut g = gaba_in.slice(s![r.clone()]).to_owned();
+            // A shorter voltage vector reads "no voltage" past its end, as
+            // in the serial kernel.
+            let v = vmem.map(|v| {
+                v.slice(s![r.start.min(v.len())..r.end.min(v.len())])
+                    .to_owned()
+            });
+            let out = crate::aarnn::dynamics::apply_synaptic_filter(
+                &raw.slice(s![r.clone()]).to_owned(),
+                &mut a,
+                &mut m,
+                &mut g,
+                v.as_ref(),
+                nmda_gate,
+                |i| params(r.start + i),
+            );
+            (out, a, m, g)
+        })
+        .collect();
+    let mut out = Array1::<f64>::zeros(n);
+    for (b, (o, a, m, g)) in blocks.into_iter().enumerate() {
+        let r = b * B..((b + 1) * B).min(n);
+        out.slice_mut(s![r.clone()]).assign(&o);
+        ampa.slice_mut(s![r.clone()]).assign(&a);
+        nmda.slice_mut(s![r.clone()]).assign(&m);
+        gaba.slice_mut(s![r]).assign(&g);
+    }
+    out
+}
+
+/// The short-term-plasticity update (`stp_update_slice`), over fixed blocks
+/// of [`SPARSE_ROW_BLOCK`] cells on Rayon when `parallel`; every cell is
+/// updated exactly as the serial pass updates it (the cells are
+/// independent).
+pub(super) fn stp_update_cells(
+    parallel: bool,
+    pre_spikes: &[i8],
+    utilization: &mut [f64],
+    available_resources: &mut [f64],
+    release: &mut [f64],
+    params: impl Fn(usize) -> ShortTermPlasticityParams + Sync,
+) {
+    #[cfg(not(feature = "parallel"))]
+    let _ = parallel;
+    #[cfg(feature = "parallel")]
+    if parallel && pre_spikes.len() > SPARSE_ROW_BLOCK {
+        use rayon::prelude::*;
+        const B: usize = SPARSE_ROW_BLOCK;
+        let n = pre_spikes
+            .len()
+            .min(utilization.len())
+            .min(available_resources.len())
+            .min(release.len());
+        pre_spikes[..n]
+            .par_chunks(B)
+            .zip(utilization[..n].par_chunks_mut(B))
+            .zip(available_resources[..n].par_chunks_mut(B))
+            .zip(release[..n].par_chunks_mut(B))
+            .enumerate()
+            .for_each(|(b, (((spk, u), x), rel))| {
+                crate::aarnn::plasticity::stp_update_slice(spk, u, x, rel, |i| params(b * B + i));
+            });
+        return;
+    }
+    crate::aarnn::plasticity::stp_update_slice(
+        pre_spikes,
+        utilization,
+        available_resources,
+        release,
+        params,
+    );
 }
 
 /// Graded drive `w (post x pre) * events` of a sparse matrix added to
@@ -637,13 +770,35 @@ impl Runner {
 /// ascending presynaptic order, which is the event order of the dense
 /// column walk, so the result is bit-identical to it. With `inh`, the
 /// contributions of negative-weight synapses go there instead of `out`
-/// (separate excitatory/inhibitory integration).
+/// (separate excitatory/inhibitory integration). Runs on Rayon for a
+/// matrix of 65,536 or more synapses; the step decides with its own rule
+/// through [`add_graded_drive_sparse_par`].
 pub(super) fn add_graded_drive_sparse(
     w: &SparseRows,
     row0: Option<usize>,
     events: &[(usize, f64)],
     out: &mut Array1<f64>,
     inh: Option<&mut Array1<f64>>,
+) -> bool {
+    add_graded_drive_sparse_par(w, row0, events, out, inh, w.nnz() >= 65_536)
+}
+
+/// Rows (cells) per Rayon task of a parallel per-row or per-cell pass. Each
+/// row's sum is formed by one task in ascending presynaptic order and each
+/// cell is computed by one task, so the partition changes nothing but the
+/// work split (no sum is reassociated across threads). Tests use small
+/// blocks so that small networks run several.
+pub(super) const SPARSE_ROW_BLOCK: usize = if cfg!(test) { 8 } else { 1024 };
+
+/// [`add_graded_drive_sparse`] with the parallel decision given:
+/// `parallel` splits the rows into fixed blocks of [`SPARSE_ROW_BLOCK`].
+pub(super) fn add_graded_drive_sparse_par(
+    w: &SparseRows,
+    row0: Option<usize>,
+    events: &[(usize, f64)],
+    out: &mut Array1<f64>,
+    inh: Option<&mut Array1<f64>>,
+    parallel: bool,
 ) -> bool {
     let row0 = match row0 {
         None if w.nrows() != out.len() => return false,
@@ -688,22 +843,34 @@ pub(super) fn add_graded_drive_sparse(
         .as_mut()
         .map(|v| v.as_slice_mut().expect("drive vector is contiguous"));
     #[cfg(feature = "parallel")]
-    if w.nnz() >= 65_536 {
+    if parallel {
         use rayon::prelude::*;
+        const B: usize = SPARSE_ROW_BLOCK;
         return match inh_dst {
             None => dst
-                .par_iter_mut()
-                .zip(w.rows.par_iter())
-                .map(|(o, row)| row_add(o, None, row))
+                .par_chunks_mut(B)
+                .zip(w.rows.par_chunks(B))
+                .map(|(o, rows)| {
+                    o.iter_mut()
+                        .zip(rows)
+                        .fold(false, |any, (o, row)| row_add(o, None, row) | any)
+                })
                 .reduce(|| false, |a, b| a | b),
             Some(inh_dst) => dst
-                .par_iter_mut()
-                .zip(inh_dst.par_iter_mut())
-                .zip(w.rows.par_iter())
-                .map(|((o, oi), row)| row_add(o, Some(oi), row))
+                .par_chunks_mut(B)
+                .zip(inh_dst.par_chunks_mut(B))
+                .zip(w.rows.par_chunks(B))
+                .map(|((o, oi), rows)| {
+                    o.iter_mut()
+                        .zip(oi.iter_mut())
+                        .zip(rows)
+                        .fold(false, |any, ((o, oi), row)| row_add(o, Some(oi), row) | any)
+                })
                 .reduce(|| false, |a, b| a | b),
         };
     }
+    #[cfg(not(feature = "parallel"))]
+    let _ = parallel;
     match inh_dst {
         None => dst
             .iter_mut()
