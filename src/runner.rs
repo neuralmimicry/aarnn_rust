@@ -46,7 +46,7 @@ use crate::aarnn::maintenance::{
 use crate::aarnn::plasticity::{
     PlasticityRule, RateHomeostat, ShortTermPlasticityParams, WeightProposal, apply_weight_delta,
     is_inhibitory_presyn as inferred_inhibitory_presyn, should_release as should_release_ref,
-    stp_update_slice as stp_update_slice_ref, triplet_eta_scale, weight_delta,
+    triplet_eta_scale, weight_delta,
 };
 #[cfg(all(feature = "morpho", feature = "growth3d"))]
 use crate::aarnn::transmission::{
@@ -4387,8 +4387,9 @@ impl Runner {
         nmda_gate: NmdaGate,
         bio_vec: Option<&Vec<crate::config::AarnnBioParams>>,
         default_decays: &PrecalculatedDecays,
+        parallel: bool,
     ) -> Array1<f64> {
-        apply_aarnn_synaptic_filter(raw, ampa, nmda, gaba, vmem, nmda_gate, |i| {
+        let params = |i: usize| {
             let (bio, d) = if let Some(bv) = bio_vec {
                 let b = &bv[i];
                 (b, Self::get_decays_static(dt, b))
@@ -4396,7 +4397,15 @@ impl Runner {
                 (default_bio, *default_decays)
             };
             SynapticDriveParams::from_bio(bio, d)
-        })
+        };
+        // Cells are independent: fixed blocks on Rayon compute the same.
+        #[cfg(feature = "parallel")]
+        if parallel && raw.len() > sparse::SPARSE_ROW_BLOCK {
+            return sparse::synaptic_filter_blocks(raw, ampa, nmda, gaba, vmem, nmda_gate, &params);
+        }
+        #[cfg(not(feature = "parallel"))]
+        let _ = parallel;
+        apply_aarnn_synaptic_filter(raw, ampa, nmda, gaba, vmem, nmda_gate, params)
     }
 
     /// Depth-0 counterpart of [`Self::apply_synaptic_filter`]: same charge
@@ -5107,6 +5116,34 @@ impl Runner {
             return;
         }
         let dt = self.lif.dt.max(0.001);
+        // Each cell's compartments are its own: Rayon computes the same.
+        #[cfg(feature = "parallel")]
+        if self.par_cells(n)
+            && curr.is_standard_layout()
+            && self.dend_ca_h[layer].is_standard_layout()
+            && self.dend_plateau_h[layer].is_standard_layout()
+        {
+            use rayon::prelude::*;
+            let mut ca = std::mem::take(&mut self.dend_ca_h[layer]);
+            let mut plateau = std::mem::take(&mut self.dend_plateau_h[layer]);
+            let this = &*self;
+            let cells = curr.as_slice_mut().expect("contiguous currents")[..n]
+                .par_iter_mut()
+                .zip(ca.as_slice_mut().expect("contiguous calcium")[..n].par_iter_mut())
+                .zip(plateau.as_slice_mut().expect("contiguous plateau")[..n].par_iter_mut());
+            cells.enumerate().for_each(|(j, ((c, a), p))| {
+                let spec = ActiveDendriteSpec::from_bio(this.hidden_bio_params(layer, j));
+                let (dend_stim, branch_factor) = this.hidden_dendritic_structure_signal(layer, j);
+                let signal = DendriteStructureSignal {
+                    local_stimulus: dend_stim,
+                    branching_gain: branch_factor,
+                };
+                apply_active_dendritic_compartment(c, a, p, dt, spec, signal);
+            });
+            self.dend_ca_h[layer] = ca;
+            self.dend_plateau_h[layer] = plateau;
+            return;
+        }
         for j in 0..n {
             let bio = self.hidden_bio_params(layer, j);
             let spec = ActiveDendriteSpec::from_bio(bio);
@@ -5657,13 +5694,12 @@ impl Runner {
             return Vec::new();
         };
         let dt_s = self.lif.dt / 1000.0;
-        (0..v.len())
-            .filter_map(|i| {
-                let p = self.graded_params_h(layer, i)?;
-                let e = graded_release(v[i], p) * p.release_max_hz * dt_s;
-                (e > 0.0).then_some((i, e))
-            })
-            .collect()
+        let event = |i: usize| {
+            let p = self.graded_params_h(layer, i)?;
+            let e = graded_release(v[i], p) * p.release_max_hz * dt_s;
+            (e > 0.0).then_some((i, e))
+        };
+        self.per_cell_blocks(v.len(), |cells| cells.filter_map(event).collect())
     }
 
     /// Add `w (post x pre) * events` to `out`; true if anything was added.
@@ -5721,12 +5757,13 @@ impl Runner {
         let mut raw = Array1::<f64>::zeros(self.v_h.get(l)?.len());
         let mut any = false;
         if let Some(m) = self.rec_sparse(l) {
-            any |= sparse::add_graded_drive_sparse(
+            any |= sparse::add_graded_drive_sparse_par(
                 m,
                 self.shard_rows_stored_from(l),
                 &self.graded_events_h(l),
                 &mut raw,
                 None,
+                self.par_cells(m.nrows()),
             );
         } else if let Some(w) = self.w_hh_rec.get(l) {
             any |= Self::add_graded_drive_rows(
@@ -5766,12 +5803,13 @@ impl Runner {
         }
         let mut raw = Array1::<f64>::zeros(self.v_o.len());
         if let Some(m) = &self.sparse_out {
-            return sparse::add_graded_drive_sparse(
+            return sparse::add_graded_drive_sparse_par(
                 m,
                 self.shard_output_rows_stored_from(),
                 &self.graded_events_h(out_l),
                 &mut raw,
                 None,
+                self.par_cells(m.nrows()),
             )
             .then_some(raw);
         }
@@ -13984,7 +14022,9 @@ impl Runner {
         update_hidden: &[bool],
     ) {
         if update_sensory {
-            stp_update_slice_ref(
+            let parallel = self.par_cells(sensory.len());
+            sparse::stp_update_cells(
+                parallel,
                 sensory,
                 self.stp_u_s
                     .as_slice_mut()
@@ -14021,6 +14061,7 @@ impl Runner {
             let Some(previous) = previous_hidden_spikes.get(layer) else {
                 continue;
             };
+            let parallel = self.par_cells(previous.len());
             let Some(utilization) = self.stp_u_h.get_mut(layer) else {
                 continue;
             };
@@ -14030,7 +14071,8 @@ impl Runner {
             let Some(release) = hidden_release.get_mut(layer) else {
                 continue;
             };
-            stp_update_slice_ref(
+            sparse::stp_update_cells(
+                parallel,
                 previous
                     .as_slice()
                     .expect("contiguous hidden spike history"),
@@ -14331,6 +14373,32 @@ impl Runner {
                     false
                 };
                 if !used_gpu {
+                    // Each cell decays by its own factor: Rayon computes the same.
+                    #[cfg(feature = "parallel")]
+                    if self.par_cells(self.bio_h[layer].len())
+                        && self.thr_offset_h[layer].is_standard_layout()
+                        && self.rate_ema_h[layer].is_standard_layout()
+                    {
+                        use rayon::prelude::*;
+                        let bio = &self.bio_h[layer];
+                        let decay = |values: &mut Array1<f64>, factor: fn(&AarnnDecays) -> f64| {
+                            if let Some(values) = values.as_slice_mut() {
+                                values
+                                    .par_iter_mut()
+                                    .zip(bio.par_iter())
+                                    .for_each(|(v, b)| {
+                                        *v *= factor(&Self::get_decays_static(lif_dt, b));
+                                    });
+                            }
+                        };
+                        if use_adaptive_threshold {
+                            decay(&mut self.thr_offset_h[layer], |d| d.thr_decay);
+                        }
+                        if use_homeostasis {
+                            decay(&mut self.rate_ema_h[layer], |d| d.homeo_decay);
+                        }
+                        continue;
+                    }
                     if use_adaptive_threshold {
                         self.thr_offset_h[layer]
                             .iter_mut()
@@ -17442,6 +17510,7 @@ impl Runner {
                     #[cfg(not(feature = "growth3d"))]
                     None,
                     &default_decays,
+                    can_parallel_light(num_hidden_0_neurons),
                 );
             } else if is_aarnn && !use_synaptic_filter && num_hidden_0_neurons > 0 {
                 i_h0 = Self::apply_depth0_synaptic_charge(
@@ -19853,6 +19922,7 @@ impl Runner {
                         #[cfg(not(feature = "growth3d"))]
                         None,
                         &default_decays,
+                        can_parallel_light(num_current_hidden_neurons),
                     );
                     i_f = filtered;
                     i_b.fill(0.0);
@@ -21246,6 +21316,7 @@ impl Runner {
                 #[cfg(not(feature = "growth3d"))]
                 None,
                 &default_decays,
+                can_parallel_light(num_output_neurons),
             );
         } else if is_aarnn && !use_synaptic_filter && num_output_neurons > 0 {
             i_o = Self::apply_depth0_synaptic_charge(
@@ -38980,6 +39051,7 @@ mod tests {
                     gate,
                     None,
                     &d,
+                    false,
                 );
                 total += &out;
                 input.fill(0.0);

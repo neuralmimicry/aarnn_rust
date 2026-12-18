@@ -1,7 +1,7 @@
 # ExecPlan: sparse recurrent weights (complete connectomes on one node)
 
-Status: phases 1-3 implemented for `w_hh_rec` and phase 4 for `w_in`/`w_out`, 18 Dec 2026 (see
-"Progress and plan changes"); phase 5 planned.
+Status: phases 1-3 implemented for `w_hh_rec` and phase 4 for `w_in`/`w_out`, 18 Dec 2026, then
+the parallel per-cell step passes (see "Progress and plan changes"); phase 5 planned.
 Branch `feat/sparse-recurrent-weights` (off `origin/main` 5680885e).
 Owner of the runner storage and its interface: plasticity agent. Owner of the importers:
 complete-import agent (`fix/connectome-import-complete`).
@@ -264,6 +264,11 @@ has to persist per edge is what the two boutons themselves store, plus the conne
 - Presence needed more than the plan said: `PresenceTrack` gained a sparse form (per-row
   sorted present columns), `PresenceCounts` reads and writes CSR, and `Matrix2U32` gained the
   same `csr` field, so a sparse layer's presence counters round-trip without densifying.
+- `Csr::validate` checks that every `indptr` offset is in order and at most nnz before it
+  slices a row; it also checks that `rows + 1` does not overflow. A malformed `indptr` such
+  as `[0, 5, 3]` with three entries is refused instead of panicking. The import-review agent
+  reported this on 18 Dec, and the fix went in with the parallel step. Every CSR load
+  (weights, presence counters, densified matrices) goes through it.
 - Matrices without sparse storage given as CSR (in this round `w_in`, `w_out`, `w_gap`,
   fwd/bwd) are densified at load within `NM_WEIGHT_DENSIFY_MAX_BYTES` (default 32 GiB).
 - Bit identity: a sparse row walk in ascending columns adds what the dense loop adds minus the
@@ -412,8 +417,79 @@ Findings outside sparse storage, for their owners:
   - The point-only reconstruction reads both storages (`RowsRef::entries`), and the small
     twin tests import under the budget, so it runs there.
 - **Step parallelism.** The bench process used about 150 % CPU on 16 threads. The sparse
-  step's row walk and the per-cell phases around it run mostly serially at this size, which
-  is a speed follow-up.
+  step's row walk was already parallel; the per-cell phases around it ran serially. See
+  "Parallel step" below.
+
+### Parallel step (coordinator, 18 Dec)
+
+**Profile.** Temporary lap timers (not committed) split `Runner::step` on the complete BANC,
+first on 16 threads, then on 1. This laptop is shared and was loaded at 40 on 16 cores, so
+the 16-thread figures understate the gain from parallel code. Per step:
+
+| Phase | 1 thread (ms) | 16 threads (ms) | Before this change |
+|---|---|---|---|
+| Volume-transmission factors | 420 | 171 | parallel, O(cells x active sources) |
+| Graded release and graded drive | 168 | 113 | sparse drive parallel; release serial |
+| Threshold and homeostat decay (`decay_threshold_homeostasis_phase`) | 81 | 145 | serial |
+| Synaptic filter | 74 | 106 | serial |
+| Input phase and short-term plasticity | 65 | 97 | serial |
+| Recurrent sparse row walk (`i_h0/accum`) | 84 | 45 | parallel |
+| Layer-0 update (`spk_h0`) | 60 | 33 | parallel |
+| Active dendrites | 25 | 24 | serial |
+| Output stage | 24 | 31 | serial |
+
+- The sparse matvec, the per-row walk in the accumulation, was already row-parallel under
+  `can_parallel_light`. Each row's sum is formed by one task in ascending presynaptic order,
+  so its result never depended on the split.
+- Much of the serial per-cell cost is probably `precalculate_decays` (several `exp` calls),
+  which runs once per cell for every use. This is not measured on its own.
+
+**Change.** Every pass below computes each cell independently, so the result is the serial
+result bit for bit.
+
+- The rule is the step's own: `Runner::par_cells` is `can_parallel_light` (the
+  `NM_SIM_PAR_LIGHT_*` thresholds and the worker budget) for passes outside the step body.
+- Fixed blocks of `SPARSE_ROW_BLOCK` cells (1024; 8 in tests) form the partition.
+- No sum crosses a block.
+- Passes:
+  - graded release events (`per_cell_blocks`, in cell order);
+  - the sparse graded drive of `w_hh_rec`, `w_in` and `w_out`, which gains a parallel
+    decision from the step in place of a fixed 65,536-synapse threshold, and splits rows
+    into the same fixed blocks;
+  - the AMPA/NMDA/GABA filter (each block runs the serial kernel on its cells);
+  - the sensory and hidden short-term plasticity updates;
+  - the threshold and homeostat decays;
+  - active dendrites.
+
+**Proof.**
+
+- `parallel_per_cell_passes_match_serial` steps a sparse network with graded cells, STP,
+  adaptive threshold, homeostasis and active dendrites, with growth and plasticity on. It
+  runs twice, once forced serial and once forced parallel (8-cell blocks), and compares the
+  whole snapshot after each of 200 steps.
+- The dense `cpu_parallel_parity` tests now run the new parallel branches too, and pass.
+- On the complete connectomes, the phase-4 binary and the parallel binary give the same
+  state digest:
+  - BANC, 40 steps: `c0ee0ce2ccc67f88` in four runs;
+  - male CNS: `d015a48a0a930fa7`.
+
+**Speed** (same laptop and load, the two binaries alternated):
+
+- BANC: 1015 to 810 ms per step (-20 %).
+- Male CNS: 1000 to 715 ms per step (-28 %).
+- The synaptic filter went from 118 to 48 ms.
+- The process still used only 120-140 % CPU because the laptop was oversubscribed about
+  three times. A node with idle cores should gain more; measuring that needs a cluster node
+  (not used without asking).
+
+**Left serial or quadratic** (follow-ups):
+
+- The volume-transmission field is parallel but O(cells x active neuromodulatory sources).
+  A source grid that visits sources in the same order and skips only those beyond the
+  radius would keep it bit-identical.
+- The input phase outside STP and the output stage are still serial.
+- Precomputing per-cell decays once per step (or per cell type) would remove most of the
+  per-cell cost.
 
 ## Stacking
 

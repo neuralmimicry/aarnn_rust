@@ -71,11 +71,10 @@ impl<T: CsrValue> Csr<T> {
 
     /// Check the invariants for a `rows x cols` matrix.
     pub fn validate(&self, rows: usize, cols: usize) -> Result<(), String> {
-        if self.indptr.len() != rows + 1 {
+        if rows.checked_add(1) != Some(self.indptr.len()) {
             return Err(format!(
-                "csr indptr has {} offsets, expected rows + 1 = {}",
-                self.indptr.len(),
-                rows + 1
+                "csr indptr has {} offsets, expected rows + 1 for {rows} rows",
+                self.indptr.len()
             ));
         }
         if self.indptr[0] != 0 {
@@ -96,12 +95,19 @@ impl<T: CsrValue> Csr<T> {
                 "csr matrix has {cols} columns, more than u32 indexes"
             ));
         }
+        // Every offset in order and within nnz before any slice (a file with
+        // indptr [0, 5, 3] and three entries must be refused, not panic).
         for r in 0..rows {
             let (a, b) = (self.indptr[r], self.indptr[r + 1]);
             if b < a {
                 return Err(format!("csr indptr decreases at row {r} ({a} -> {b})"));
             }
-            let (a, b) = (a as usize, b as usize);
+            if b > nnz {
+                return Err(format!("csr indptr[{}] = {b} exceeds nnz {nnz}", r + 1));
+            }
+        }
+        for r in 0..rows {
+            let (a, b) = (self.indptr[r] as usize, self.indptr[r + 1] as usize);
             let mut prev: Option<u32> = None;
             for k in a..b {
                 let c = self.indices[k];
@@ -814,11 +820,33 @@ mod tests {
                 "inf",
                 csr(&[0, 2, 2, 3], &[0, 2, 1], &[f64::INFINITY, -1.0, 2.0]),
             ),
+            // An offset past nnz before a decrease: refused, not a slice panic.
+            (
+                "past nnz",
+                csr(&[0, 5, 3, 3], &[0, 2, 1], &[0.5, -1.0, 2.0]),
+            ),
+            (
+                "past nnz last row",
+                csr(&[0, 2, 4, 3], &[0, 2, 1], &[0.5, -1.0, 2.0]),
+            ),
         ];
         for (what, c) in bad {
             assert!(c.validate(3, 3).is_err(), "{what} accepted");
             assert!(SparseRows::from_csr(3, 3, c).is_err(), "{what} built");
         }
+        // The reported case: two rows, indptr [0, 5, 3], three entries.
+        let short = csr(&[0, 5, 3], &[0, 1, 2], &[0.5, -1.0, 2.0]);
+        assert!(short.validate(2, 3).is_err());
+        assert!(SparseRows::from_csr(2, 3, short).is_err());
+        // Presence counters load through the same check.
+        let counts = Csr::<u32> {
+            indptr: vec![0, 5, 3],
+            indices: vec![0, 1, 2],
+            values: vec![1, 2, 3],
+        };
+        assert!(crate::aarnn::maintenance::PresenceCounts::from_csr(2, 3, counts).is_err());
+        // A row count whose rows + 1 overflows is refused, not an overflow.
+        assert!(Csr::<f64>::empty(0).validate(usize::MAX, 3).is_err());
     }
 
     #[test]
