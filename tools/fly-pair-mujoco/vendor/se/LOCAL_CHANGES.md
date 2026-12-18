@@ -43,10 +43,14 @@ Kinetics:
 
 - **R1-6.** t_p and d adapt with the background. t_p falls from 40 ms (BG-4) to 20 ms (BG0)
   and d from 25 ms to 10 ms, interpolated in log intensity.
-- **R7/R8.** Same model, with t_p and d multiplied by `kPrInnerSlow` = 1.5 (an assumption,
+- **R7/R8.** Same model, with t_p and d multiplied by `kPrInnerSlow` = 1.5 (provisional,
   see below).
 
-Absolute light level: renderer luminance 1.0 stands for BG0.
+Absolute light level: renderer luminance 1.0 stands for BG0 (provisional, see below).
+
+Photon noise is on by default, in both `set_photoreceptor_io` and `fly_pair_world`. Shot
+noise is physical. `--photon-noise off` is a test switch only (the contrast test uses it as
+a reference); runs meant to show the fly's vision keep it on.
 
 The network side (`examples/fly_pair_brains.rs`, `Runner::set_graded_sensory_rates`) reads
 the level as tonic release:
@@ -101,14 +105,27 @@ two ends always agree.
   - R7 and R8 inhibit each other directly through HisCl1 histamine receptors. That
     interaction is the connectome's (R7-R8 synapses), not this model's.
 
-**Assumptions, flagged.**
+**Provisional parameters.** Both are accepted for now and kept as named constants, so a
+measurement can replace them in one place.
 
-- R7/R8 kinetics: no direct Drosophila measurement was found. The 1.5x slower t_p and dead
-  time are inferred from Wardill et al. 2012 (qualitative only). Their smaller rhabdomeres,
-  and so fewer absorbed photons, are not modelled.
-- Renderer luminance 1.0 = BG0 (the arena is lit as daylight).
-- Below BG-2 the partial Weber law gives a higher plateau than measured: 12 mV at BG-4,
-  against a few mV.
+- `kPrInnerSlow` = 1.5, R7/R8 kinetics relative to R1-6.
+  - This is an assumption: no Drosophila R7/R8 measurement was found.
+  - The basis is Wardill et al. 2012, which is qualitative only: R7/R8 add slow,
+    low-frequency signal, and without them R1-6 and LMC responses are briefer.
+  - Their smaller rhabdomeres, and so fewer absorbed photons, are not modelled.
+- Renderer luminance 1.0 = BG0, the brightest measured background of Juusola & Hardie 2001
+  (`kPrLogBright` = 0, `kPrPhotonsPerS` = 3e5 absorbed photons/s at luminance 1.0). The
+  arena is lit as daylight.
+
+**Known error.** Below BG-2 the partial Weber law (exponent 0.85) gives a higher adapted
+plateau than measured: 12 mV at BG-4, against the few mV in Juusola & Hardie 2001. Dim scenes
+therefore depolarise R1-6 too much. In the static two-fly arena (noiseless, mean over the
+last 0.4 s of 0.8 s) the median photoreceptor sits at level 121-122, near the BG0 plateau.
+3.7 % of the female's channels and 11.9 % of the male's sit below the BG-2 plateau level
+(85). That shaded minority is where the error applies.
+
+**Other assumptions.**
+
 - No UV in the renderer: R7 and pale R8 use the blue channel (as before).
 - 8-bit levels: one step is 0.235 mV.
 

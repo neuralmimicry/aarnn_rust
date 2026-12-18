@@ -368,23 +368,24 @@ inline constexpr double kDegToRad = kSensePi / 180.0;
 // R7/R8: no direct Drosophila measurement of their kinetics was found. R7/R8 input adds
 // slow, low-frequency signal to the motion pathway and its loss makes R1-6 and LMC
 // responses briefer (Wardill et al. 2012, doi 10.1126/science.1215317), so their t_p and
-// dead-time are ASSUMED 1.5x those of R1-6 (kPrInnerSlow; flagged). Their smaller
+// dead-time are ASSUMED 1.5x those of R1-6 (kPrInnerSlow; PROVISIONAL). Their smaller
 // rhabdomeres would also absorb fewer photons; that is not modelled either.
 // Absolute light level: the renderer's linear luminance 1.0 stands for BG0 (the arena is
-// lit as daylight, an assumption); below BG-2 the plateau (12 mV at BG-4) is higher than
-// the few mV measured, as the partial Weber law flattens there. The histamine sign
-// inversion onto the LMCs is the network's (photoreceptor synapses are histaminergic and
-// inhibitory, a histamine-gated chloride channel; Hardie 1989, doi 10.1038/339704a0).
+// lit as daylight; PROVISIONAL, kPrLogBright / kPrPhotonsPerS); below BG-2 the plateau
+// (12 mV at BG-4) is higher than the few mV measured, as the partial Weber law flattens
+// there (a known error). The histamine sign inversion onto the LMCs is the network's
+// (photoreceptor synapses are histaminergic and inhibitory, a histamine-gated chloride
+// channel; Hardie 1989, doi 10.1038/339704a0).
 inline constexpr double kPrStepS = 0.25e-3;   // model clock (real s)
 inline constexpr int kPrStages = 5;           // cascade order
 inline constexpr int kPrRing = 168;           // dead-time line: 1.5 x 25 ms / 0.25 ms + margin
 inline constexpr double kPrTpDimMs = 40.0, kPrTpBrightMs = 20.0;
 inline constexpr double kPrDeadDimMs = 25.0, kPrDeadBrightMs = 10.0;
 inline constexpr double kPrLogDim = -4.0, kPrLogBright = 0.0;  // BG-4, BG0 (log10 luminance)
-inline constexpr double kPrInnerSlow = 1.5;   // R7/R8 kinetics relative to R1-6: ASSUMED
+inline constexpr double kPrInnerSlow = 1.5;   // R7/R8 vs R1-6 kinetics: PROVISIONAL
 inline constexpr double kPrAdaptTauS = 0.3;
 inline constexpr double kPrWeberExp = 0.85;
-inline constexpr double kPrPhotonsPerS = 3e5;  // absorbed photons/s at luminance 1.0
+inline constexpr double kPrPhotonsPerS = 3e5;  // absorbed photons/s at luminance 1.0 (BG0)
 inline constexpr double kPrVDarkMv = -65.0, kPrVSpanMv = 60.0;
 
 // Deterministic photon counts (splitmix64 + exact Poisson below a mean of 30, normal above).
