@@ -21,6 +21,9 @@
 //! vector-matrix multipliers, OTA-C filters, capacitor state, diffusor meshes, or a
 //! hybrid analog-plus-supervisory control loop.
 
+/// Conduction length along a presynaptic axon tree (soma to bouton).
+#[cfg(feature = "morpho")]
+pub mod axon_path;
 /// Current-domain and state-update primitives for AARNN signal propagation.
 pub mod dynamics;
 /// Row-parallel dense passes and the amortised slow homeostatic maintenance.
