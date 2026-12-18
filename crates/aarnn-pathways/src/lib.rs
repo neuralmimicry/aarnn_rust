@@ -36,6 +36,7 @@ pub mod fragment;
 pub mod framework;
 pub mod hubs;
 pub mod lattice;
+pub mod olfaction;
 pub mod snapshot;
 pub mod transduction;
 pub mod vision;
