@@ -285,3 +285,27 @@ was run on the new and deployed files:
 - The config differs only by the explicit graded defaults above.
 
 No contract changes.
+
+## MuJoCo smoke test (18 Dec 2026)
+
+`scripts/qa/probe_celegans_mujoco_behaviour.py`: 15,000 lockstep steps
+(30 s), one run per network, memory-capped, no tuning. The silent control
+moved 0.0068 body lengths in every run.
+
+| Network | Passive cells | Claims passed | Net body lengths | Speed (mm/s) | Head cells |
+|---|---|---|---|---|---|
+| Cook `12fe68cc…` | none | 4/4 | 1.42 | 16.2 | 100 |
+| Busbice with muscle gaps `c00f17a8…` | none | 4/4 | 0.92 | 10.4 | 63 |
+| Deployed `ddf2becb…` | none | 4/4 | 0.39 | 4.4 | 28 |
+| Cook `c49dada0…` | 45 | 3/4: move fails | 0.236 (threshold 0.25) | 2.7 | 42 |
+
+All four networks wriggle on 23/23 joints and drive 96/96 outputs. None
+shows a travelling wave: the median lag between neighbouring joints is
+0 s, so the motion is not biological undulation.
+
+The closed loop is not deterministic: spontaneous kicks draw from the
+unseeded thread-local RNG. One run per network therefore cannot separate
+the passive cells' effect from run-to-run variation. A plausible mechanism
+exists: the single hypodermis cell joins 55 neurons through gap junctions
+(312 contacts), with assumed membrane parameters, and so couples all 55.
+Replicates are needed before drawing a conclusion.
