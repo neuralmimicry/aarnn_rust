@@ -37,6 +37,37 @@ pub const LABEL_SCHEMA: &str = "aarnn-fly-bio-labels-v1";
 
 // ------------------------------------------------------------------ config
 
+/// Runner settings that inject current into hidden cells from outside the
+/// connectome, all off for an imported fly. A field the snapshot does not
+/// name is filled from the runner's Drosophila profile on load (profile
+/// backfill), and that profile turns on:
+/// - `theta_rhythm_enabled`: an 8 Hz square-wave current (drive 10, duty
+///   0.24) into every hidden cell, the mammalian hippocampal theta rhythm;
+/// - the fallback when theta is off, `aarnn_synaptic_energy_randomness`
+///   0.1: a +10 current kick to each cell with probability 0.1 per ms, a
+///   forced 100 Hz in every cell;
+/// - `perceptual_loop_enabled`: one current into every hidden cell in
+///   proportion to the mean sensory prediction error;
+/// - `aarnn_ambient_energy_level`: random +10 kicks inside the skull
+///   membrane (morphology networks).
+///
+/// With them the imported networks fired at ~140 Hz in every cell whatever
+/// the synaptic scale, and at the same rate with every synapse at zero
+/// (`fly_rate_probe`, 18 Dec 2026); without them the same networks rest at
+/// 1-5 Hz on the encoder's spontaneous sensory floor and move with their
+/// senses. The fly's spontaneous activity comes from its own cells: the
+/// sensory neurons' spontaneous firing and the connectome's circuits.
+/// Resonance (`aarnn_resonance_gain`, re-excitation from a cell's own recent
+/// spikes) stays as the profile sets it: it adds no activity of its own.
+pub fn no_artificial_drives() -> Value {
+    json!({
+        "theta_rhythm_enabled": false,
+        "aarnn_synaptic_energy_randomness": 0.0,
+        "perceptual_loop_enabled": false,
+        "aarnn_ambient_energy_level": 0.0,
+    })
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct BioConfig {
@@ -1168,6 +1199,10 @@ pub fn run(cfg: &BioConfig, src: &Sources, out: &Path) -> Result<BioOutput> {
         "spike_io": {"profile": "drosophila", "input_strategy": "profile_default",
                      "output_strategy": "profile_default"},
     });
+    let mut net = net;
+    if let (Some(net), Some(off)) = (net.as_object_mut(), no_artificial_drives().as_object()) {
+        net.extend(off.clone());
+    }
 
     let input_labels: Vec<String> = sel.channels.iter().map(|(l, _)| l.clone()).collect();
     let output_labels: Vec<String> = sel
@@ -1752,4 +1787,22 @@ fn tables(
         ("sensory_inputs.csv".into(), sn),
         ("dn_paths.csv".into(), dn),
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every outside current source the runner's Drosophila profile would
+    /// backfill is named, and off.
+    #[test]
+    fn imported_flies_name_every_artificial_drive_off() {
+        let off = no_artificial_drives();
+        let off = off.as_object().expect("object");
+        assert_eq!(off["theta_rhythm_enabled"], json!(false));
+        assert_eq!(off["perceptual_loop_enabled"], json!(false));
+        assert_eq!(off["aarnn_synaptic_energy_randomness"], json!(0.0));
+        assert_eq!(off["aarnn_ambient_energy_level"], json!(0.0));
+        assert_eq!(off.len(), 4);
+    }
 }
