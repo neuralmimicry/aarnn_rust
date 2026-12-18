@@ -527,6 +527,14 @@ class CelegansImport(unittest.TestCase):
         self.assertEqual(kept, sum(abs(v) for v in want.values()))
         self.assertEqual(accounted, other)
         self.assertEqual(kept + accounted, total, 'every Cook chemical synapse is accounted')
+        # The unit is set by synapses onto neurons and muscles; passive-cell
+        # synapses share it and are the only ones allowed past |w| = 1.
+        W = L['weights']
+        self.assertEqual(W['max_abs_synapse_count'], max(abs(v) for k, v in want.items() if k[1] not in passive))
+        self.assertAlmostEqual(W['unit_per_synapse'], 1.0 / W['max_abs_synapse_count'], places=15)
+        over = {(pre, post) for pre, post, _, _ in W['weights_over_1']}
+        self.assertEqual(over, {k for k, v in want.items() if abs(v) * W['unit_per_synapse'] > 1.0})
+        self.assertTrue(over and all(post in passive for _, post in over))
 
     def test_cook_holds_busbice_gap_pairs_as_gap_junctions_only(self):
         if not (ROOT / 'data/celegans/herm_full_edgelist.csv').exists():

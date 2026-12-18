@@ -1957,8 +1957,15 @@ def main() -> None:
     if len(body_wall) != 95 or output_nodes[95] != "MVULVA":
         raise SystemExit(f"Expected 95 body-wall muscles then MVULVA at index 95, got {output_nodes[:3]}... {output_nodes[94:]}")
 
-    max_count = max(abs(w) for w in signed.values())
+    # The unit is set by the synapses onto neurons and muscles, so adding a
+    # passive cell never rescales the neural wiring. Synapses onto passive
+    # cells use the same unit and may exceed |w| = 1 (SABD -> hyp, 142):
+    # plasticity, Dale and synaptic scaling are off for the connectome, and
+    # nothing else clamps a weight.
+    passive_set = set(passive_nodes)
+    max_count = max(abs(w) for (_, d), w in signed.items() if d not in passive_set)
     unit = args.weight_per_synapse if args.weight_per_synapse is not None else 1.0 / float(max_count)
+    over_unit = sorted([s_, d, w, round(w * unit, 6)] for (s_, d), w in signed.items() if abs(w * unit) > 1.0)
     gain = args.synaptic_gain if args.synaptic_gain is not None else SYNAPTIC_GAIN_DEFAULT
 
     ACTUATION_AP.clear()
@@ -2222,7 +2229,11 @@ def main() -> None:
                 "unit_per_synapse": unit,
                 "synaptic_gain": gain,
                 "max_abs_synapse_count": max_count,
-                "rule": "w = signed synapse count * unit_per_synapse; |w| <= 1 so STDP bounds never clip imported values",
+                "rule": "w = signed synapse count * unit_per_synapse; the unit is 1 / the largest count onto a neuron or "
+                        "muscle, so those |w| <= 1 and STDP bounds never clip them. Synapses onto passive cells "
+                        "share the unit and may exceed 1; nothing clamps a non-plastic weight (plasticity, Dale and "
+                        "synaptic scaling are off), but enabling plasticity on them would clip them to w_max",
+                "weights_over_1": over_unit,
                 "nmj_gain": args.nmj_gain,
                 "proprioception": dict(PROPRIO),
                 "head_oscillator_preset": HEAD["preset"],
