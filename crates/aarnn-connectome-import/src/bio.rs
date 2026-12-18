@@ -856,6 +856,13 @@ fn build(cfg: &BioConfig, ds: &Dataset, es: &EdgeStore, lay: &Layout) -> Result<
         "edge rows naming two neurons of the neuron table",
         es.rows - es.zero_count_rows,
     );
+    // Synapses on rows that name a body outside the neuron table: never
+    // placed, so any makes the import fail with their count.
+    ledger.source(
+        "synapses on rows naming a body outside the neuron table",
+        es.unknown_endpoint_synapses,
+    );
+    ledger.placed("synapses on rows naming a body outside the neuron table", 0);
     ledger.placed(
         "edge rows naming two neurons of the neuron table",
         es.len() as u64,
@@ -1175,7 +1182,20 @@ pub fn run(cfg: &BioConfig, src: &Sources, out: &Path, fmt: MatrixFormat) -> Res
     if ids.len() != h || ds.neurons.iter().any(|n| !ids.contains(&n.id)) {
         bail!("hidden labels do not name every dataset neuron exactly once");
     }
-    let retention = b.ledger.check()?;
+    let retention = b.ledger.check().with_context(|| {
+        if es.unknown_endpoint_rows > 0 {
+            format!(
+                "{} edge rows ({} synapses) name {} bodies that are not in the neuron table \
+                 ({}); import them as neurons or use an edge file restricted to the table",
+                es.unknown_endpoint_rows,
+                es.unknown_endpoint_synapses,
+                es.unknown_bodies,
+                src.meta.display()
+            )
+        } else {
+            "retention".to_string()
+        }
+    })?;
     eprintln!(
         "[bio] retention 100.000 % in {} categories",
         retention.as_object().map_or(0, |m| m.len())
@@ -1778,6 +1798,7 @@ fn reports(
         "edges": {
             "source_rows": es.rows, "zero_count_rows": b.zero_rows,
             "unknown_endpoint_rows": es.unknown_endpoint_rows,
+            "unknown_bodies": es.unknown_bodies,
             "connections": b.w_rec.nnz(), "synapses": syn_total,
             "by_super_class_pair": pairs,
             "synthetic_r1_r6_to_lamina": {"entries": b.synthetic_r16.edges, "synapses": b.synthetic_r16.synapses,

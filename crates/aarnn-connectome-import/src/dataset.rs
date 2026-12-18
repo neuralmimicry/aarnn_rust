@@ -136,6 +136,9 @@ pub struct EdgeStore {
     pub zero_count_rows: u64,
     pub unknown_endpoint_rows: u64,
     pub unknown_endpoint_synapses: u64,
+    /// Distinct body IDs named by edge rows but absent from the neuron
+    /// table (their rows fail the retention check).
+    pub unknown_bodies: u64,
 }
 
 impl EdgeStore {
@@ -325,7 +328,9 @@ pub fn load_banc_edges(ds: &mut Dataset, edges: &Path) -> Result<EdgeStore> {
         zero_count_rows: 0,
         unknown_endpoint_rows: 0,
         unknown_endpoint_synapses: 0,
+        unknown_bodies: 0,
     };
+    let mut unknown: std::collections::HashSet<u64> = std::collections::HashSet::new();
     let rows = crate::banc::scan_edges(edges, |e| {
         if e.count == 0 {
             st.zero_count_rows += 1;
@@ -337,12 +342,19 @@ pub fn load_banc_edges(ds: &mut Dataset, edges: &Path) -> Result<EdgeStore> {
                 st.post.push(b);
                 st.count.push(e.count);
             }
-            _ => {
+            (a, b) => {
                 st.unknown_endpoint_rows += 1;
                 st.unknown_endpoint_synapses += e.count as u64;
+                if a.is_none() {
+                    unknown.insert(e.pre);
+                }
+                if b.is_none() {
+                    unknown.insert(e.post);
+                }
             }
         }
     })?;
+    st.unknown_bodies = unknown.len() as u64;
     st.rows = rows;
     ds.sources.push(source("connections", edges, rows)?);
     Ok(st)
@@ -524,7 +536,9 @@ pub fn load_malecns_edges(ds: &mut Dataset, weights: &Path) -> Result<EdgeStore>
         zero_count_rows: 0,
         unknown_endpoint_rows: 0,
         unknown_endpoint_synapses: 0,
+        unknown_bodies: 0,
     };
+    let mut unknown: std::collections::HashSet<u64> = std::collections::HashSet::new();
     let rows = feather::for_each_batch(weights, |b| {
         let pre = feather::integers(b, "body_pre")?;
         let post = feather::integers(b, "body_post")?;
@@ -546,15 +560,22 @@ pub fn load_malecns_edges(ds: &mut Dataset, weights: &Path) -> Result<EdgeStore>
                     st.post.push(bb);
                     st.count.push(c as u32);
                 }
-                _ => {
+                (a, b) => {
                     st.unknown_endpoint_rows += 1;
                     st.unknown_endpoint_synapses += c as u64;
+                    if a.is_none() {
+                        unknown.insert(p as u64);
+                    }
+                    if b.is_none() {
+                        unknown.insert(q as u64);
+                    }
                 }
             }
         }
         Ok(())
     })
     .with_context(|| format!("read {}", weights.display()))?;
+    st.unknown_bodies = unknown.len() as u64;
     st.rows = rows;
     ds.sources.push(source("connections", weights, rows)?);
     Ok(st)
