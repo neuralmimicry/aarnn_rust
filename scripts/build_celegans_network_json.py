@@ -1360,12 +1360,16 @@ def cook_cell_family(name: str) -> str:
 # not tuning). With a neuron's specific membrane resistance and capacitance
 # (C. elegans neurons: capacitance proportional to area at ~1 uF/cm^2,
 # Goodman et al. 1998, doi:10.1016/s0896-6273(00)81014-4), a cell of area A
-# has input resistance R = R_neuron * A_neuron / A and capacitance
-# C = C_neuron * A / A_neuron; the time constant R * C is the neuron's.
-# Reference neuron: 0.65 pF = 65 um^2, the mean whole-cell capacitance of
-# AVA (0.77 pF) and AVE (0.53 pF), Lindsay et al. 2011,
-# doi:10.1038/ncomms1304.
+# has capacitance C = C_neuron * A / A_neuron and input resistance
+# R = R_neuron * A_neuron / A, so its time constant is the neuron's. In the
+# kernel's current unit a spiking neuron has C = 1 (the current is dV/dt)
+# and a graded cell C = tau / R, so a passive cell gets tau = the neuron's
+# and R = tau / (A / A_neuron). Reference neuron: 0.65 pF = 65 um^2, the
+# mean whole-cell capacitance of AVA (0.77 pF) and AVE (0.53 pF), and
+# tau 0.85 ms, AVA's membrane time constant (Lindsay et al. 2011,
+# doi:10.1038/ncomms1304).
 NEURON_MEMBRANE_UM2 = 65.0
+NEURON_TAU_MS = 0.85
 # Adult hermaphrodite about 1 mm long (Corsi, Wightman & Chalfie 2015,
 # doi:10.1534/genetics.115.176099); mid-body width 0.083 of the length
 # (60.3 um at 725 um, N2 at 48 h, Moore, Jordan & Baugh 2013, Table 1,
@@ -1438,19 +1442,20 @@ def passive_membrane_areas() -> Dict[str, dict]:
 
 
 def passive_membranes(mode: str = "area") -> Dict[str, dict]:
-    """Membrane parameters of each passive family. ``area`` (default) scales
-    the graded neuron's input resistance by membrane area; ``uniform`` is the
-    earlier placeholder (every family the neuron's resistance, tau 50 ms)."""
+    """Membrane parameters of each passive family. ``area`` (default): the
+    capacitance is the membrane area in neuron areas (a spiking neuron's
+    C = 1 in the kernel's current unit), tau is the neuron's and R = tau / C.
+    ``uniform`` is the earlier placeholder (R 5, tau 50 ms for every family).
+    ``capacitance_rel_neuron`` is the kernel capacitance tau / R."""
     out = {}
     for family, info in passive_membrane_areas().items():
         area = info["area_um2"]
         if mode == "uniform":
-            params = {"tau_ms": 50.0, "release_hz": 0.0, "input_resistance": GRADED["input_resistance"]}
+            params = {"tau_ms": 50.0, "release_hz": 0.0, "input_resistance": 5.0}
         else:
-            params = {"tau_ms": GRADED["neuron_tau_ms"], "release_hz": 0.0,
-                      "input_resistance": GRADED["input_resistance"] * NEURON_MEMBRANE_UM2 / area}
-        params["capacitance_rel_neuron"] = (params["tau_ms"] / params["input_resistance"]) / (
-            GRADED["neuron_tau_ms"] / GRADED["input_resistance"])
+            capacitance = area / NEURON_MEMBRANE_UM2
+            params = {"tau_ms": NEURON_TAU_MS, "release_hz": 0.0, "input_resistance": NEURON_TAU_MS / capacitance}
+        params["capacitance_rel_neuron"] = params["tau_ms"] / params["input_resistance"]
         out[family] = {**params, "area_um2": round(area, 1), "area_rel_neuron": round(area / NEURON_MEMBRANE_UM2, 2),
                        "basis": info["basis"]}
     return out
@@ -1458,9 +1463,9 @@ def passive_membranes(mode: str = "area") -> Dict[str, dict]:
 
 PASSIVE_MEMBRANE: Dict[str, dict] = {}
 PASSIVE_CELL_WHY = ("Cook et al. 2019 records synapses from neurons to these cells; every synapse is simulated, so "
-                    "the cells are held. Input resistance and capacitance scale with each type's membrane area "
-                    "against a neuron's (same specific membrane); the areas combine literature sizes with the "
-                    "geometric assumptions listed.")
+                    "the cells are held. Capacitance and input resistance scale with each type's membrane area "
+                    "against a neuron's (same specific membrane, so the neuron's time constant); the areas "
+                    "combine literature sizes with the geometric assumptions listed.")
 # Cells that are held as one model cell: the eight vulval muscles drive the
 # single MVULVA output (the 96-output contract).
 MERGED_OUTPUT_CELLS = ((r"^vm\d", "MVULVA"),)
@@ -2329,8 +2334,8 @@ def main() -> None:
                 "why": PASSIVE_CELL_WHY,
                 "membrane_mode": args.passive_membrane,
                 "reference_neuron": {"area_um2": NEURON_MEMBRANE_UM2, "capacitance_pf": NEURON_MEMBRANE_UM2 / 100.0,
-                                     "input_resistance": GRADED["input_resistance"],
-                                     "tau_ms": GRADED["neuron_tau_ms"]},
+                                     "kernel_capacitance": 1.0, "tau_ms": NEURON_TAU_MS,
+                                     "source": "AVA/AVE capacitance and AVA time constant, Lindsay et al. 2011"},
                 "body_um": {k: round(v, 2) for k, v in BODY_UM.items()},
                 "pharynx_um": dict(PHARYNX_UM),
                 "geometric_assumptions": PASSIVE_ASSUMED,

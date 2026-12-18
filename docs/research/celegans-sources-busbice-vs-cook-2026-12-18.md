@@ -103,13 +103,20 @@ Dec they shared Cook's `intestine` family.
 
 ### Membrane parameters from cell size
 
-Each passive type's input resistance and capacitance scale with its
+Each passive type's capacitance and input resistance scale with its
 membrane area against a neuron's. The cells are assumed to have a
 neuron's specific membrane resistance and capacitance, so:
 
-- R = R_neuron × A_neuron / A;
 - C = C_neuron × A / A_neuron;
-- the time constant R × C is the neuron's (30 ms in the model).
+- R = R_neuron × A_neuron / A;
+- the time constant R × C is the neuron's.
+
+In the kernel's current unit a spiking neuron has C = 1 (the current is
+dV/dt) and a graded cell has C = tau / R. The 302 neurons of the default
+builds spike, so a passive cell gets tau = 0.85 ms, AVA's membrane time
+constant, and R = tau / (A / A_neuron). (The optional graded-neuron
+builds give their graded neurons C = 30 / 5 = 6; that predates this
+change and is not resolved here.)
 
 The earlier placeholder (input resistance 5 and tau 50 ms for every type,
 copied from BANC glia) had no worm source. It remains available as
@@ -118,7 +125,8 @@ copied from BANC glia) had no worm source. It remains available as
 **Sources.**
 
 - **Reference neuron:** 0.65 pF, the mean whole-cell capacitance of AVA
-  (0.77 pF) and AVE (0.53 pF) (Lindsay et al. 2011, *Nat. Commun.*,
+  (0.77 pF) and AVE (0.53 pF), and tau 0.85 ms, AVA's predicted membrane
+  time constant (Lindsay et al. 2011, *Nat. Commun.*,
   doi:10.1038/ncomms1304). C. elegans neuron capacitance follows membrane
   area at about 1 µF/cm² (Goodman et al. 1998, *Neuron*,
   doi:10.1016/s0896-6273(00)81014-4), so 0.65 pF is 65 µm².
@@ -157,16 +165,16 @@ recorded in `connectome_labels.passive_cells.geometric_assumptions`.
 
 Sheets and plates count both faces.
 
-| Family | Geometry | Area (µm²) | × neuron | R (neuron 5) |
+| Family | Geometry | Area (µm²) | C (× neuron) | R (tau 0.85 ms) |
 |---|---|---|---|---|
-| hypodermis | sheet over the body between the pharynx and the tail hypodermis, apical + basal | 444,200 | 6,834 | 7.3 × 10⁻⁴ |
-| pharyngeal muscle | one third of a pharynx segment (a wedge) | 421 | 6.5 | 0.77 |
-| pharyngeal marginal cell | plate along one third of the pharynx, pharynx-radius deep | 433 | 6.7 | 0.75 |
-| uterine muscle | half a band round a uterus lobe | 1,568 | 24 | 0.21 |
-| stomatointestinal muscle | half the posterior intestine circumference × 20 µm | 1,829 | 28 | 0.18 |
-| anal depressor muscle | two sheets | 600 | 9.2 | 0.54 |
-| anal sphincter muscle | ring | 314 | 4.8 | 1.03 |
-| intestine | tube without microvilli (a lower bound) | 177,700 | 2,734 | 1.8 × 10⁻³ |
+| hypodermis | sheet over the body between the pharynx and the tail hypodermis, apical + basal | 444,200 | 6,834 | 1.24 × 10⁻⁴ |
+| pharyngeal muscle | one third of a pharynx segment (a wedge) | 421 | 6.5 | 0.131 |
+| pharyngeal marginal cell | plate along one third of the pharynx, pharynx-radius deep | 433 | 6.7 | 0.128 |
+| uterine muscle | half a band round a uterus lobe | 1,568 | 24 | 0.035 |
+| stomatointestinal muscle | half the posterior intestine circumference × 20 µm | 1,829 | 28 | 0.030 |
+| anal depressor muscle | two sheets | 600 | 9.2 | 0.092 |
+| anal sphincter muscle | ring | 314 | 4.8 | 0.176 |
+| intestine | tube without microvilli (a lower bound) | 177,700 | 2,734 | 3.1 × 10⁻⁴ |
 
 The result for the hypodermis does not depend on the assumptions: as a
 sheet covering most of the body, it has thousands of times a neuron's
@@ -176,10 +184,11 @@ membrane.
   rest, not as a shared node that synchronises its 55 neuron partners.
 - **What it changes.** The intestine has no electrical synapse, so its
   value affects only its own voltage.
-- **Caveat.** The runtime's implicit gap solver weights every cell
-  equally. It does not use the cell's capacitance, so the solver
-  under-counts the sink's effect on its partners (see the replicate
-  section).
+- **Solver.** Until 18 Dec the runtime's implicit gap solver treated
+  every cell as unit capacitance, so it solved the hypodermis as a node
+  that follows its partners. The solve is now capacitance-aware
+  (`implicit_gap_currents_c`: (C + dt L) v_c = C v), so the sink acts on
+  its partners.
 
 The launcher's C. elegans checks now count neurons (302) separately from
 passive cells. The sensory (48 and 24) and output (96) contracts are
@@ -328,8 +337,13 @@ repository root. They are gitignored, so the hashes below identify them.
 
 | File | Build | Contract | Size (bytes) | sha256 |
 |---|---|---|---|---|
-| `network_celegans.json` | defaults | MuJoCo 48/96 | 6,394,499 | `c49dada007c97602515bb7eb4e9cff876e7fdb59089debc7114e72c526889c26` |
-| `network_celegans_webots.json` | `--no-proprioception` | Webots 24/96 | 6,220,152 | `7919dcc39284575eb30796bc53800aeb7c97b80c6e6ce8fb599cec438fa2216b` |
+| `network_celegans.json` | defaults | MuJoCo 48/96 | 6,402,984 | `c38aca3417cd97debe992636729b2e5d2fee6fa0672b196674964158f35d0896` |
+| `network_celegans_webots.json` | `--no-proprioception` | Webots 24/96 | 6,228,637 | `ceb50981f2f63f7b99a43c173c08e088dbdeefe24ae2520e840a080aac2e9661` |
+
+These carry the area-derived passive membranes. The earlier build with
+the uniform placeholder (`c49dada0…`, 6,394,499 bytes; Webots
+`7919dcc3…`) has the same weights; it differs only in the passive types'
+parameters and in the split of the enteric families.
 
 Both hold 347 hidden cells: 302 neurons and 45 passive cells. They carry
 4,669 chemical edges (273 inhibitory, 103 of the edges onto passive cells)

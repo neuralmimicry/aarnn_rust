@@ -286,21 +286,23 @@ class CelegansImport(unittest.TestCase):
             self.assertEqual(types[t]['graded_release_max_hz'], 0.0)
             self.assertEqual(types[t]['graded_plateau_mv'], 0.0)
         self.assertTrue(L['passive_cells']['assumed'])
-        # Passive membranes scale with area against a neuron: R * A is the
-        # neuron's R * A, and tau (R * C) is the neuron's, so C scales with A.
+        # Passive membranes scale with area against a neuron: the kernel
+        # capacitance tau / R is the area in neuron areas (a spiking neuron
+        # has C = 1) and tau is the neuron's.
         pc = L['passive_cells']
         ref = pc['reference_neuron']
         self.assertEqual(pc['membrane_mode'], 'area')
+        self.assertEqual(ref['kernel_capacitance'], 1.0)
         families = {A.non_neuronal_family(n) for n in P}
         self.assertEqual(set(pc['parameters']), families)
         for f in families:
             m, t = pc['parameters'][f], types['Passive:' + f]
-            self.assertAlmostEqual(m['input_resistance'] * m['area_um2'],
-                                   ref['input_resistance'] * ref['area_um2'], delta=1e-3 * ref['area_um2'])
+            self.assertAlmostEqual(t['graded_tau_ms'] / t['graded_input_resistance'],
+                                   m['area_um2'] / ref['area_um2'], delta=1e-3 * m['area_um2'] / ref['area_um2'])
             self.assertEqual(t['graded_input_resistance'], m['input_resistance'])
             self.assertEqual(t['graded_tau_ms'], ref['tau_ms'])
         # The hyp7 syncytium wraps the body: thousands of neurons' membrane.
-        self.assertLess(pc['parameters']['hypodermis']['input_resistance'], ref['input_resistance'] / 1000)
+        self.assertGreater(pc['parameters']['hypodermis']['capacitance_rel_neuron'], 1000)
         self.assertEqual(A.non_neuronal_family('intL'), 'stomatointestinal_muscle')
         self.assertEqual(A.non_neuronal_family('anal'), 'anal_depressor_muscle')
         # The neuron wiring is the 302-cell build's, unchanged.
