@@ -63,6 +63,12 @@ pub struct Neuron {
     pub nt_source: &'static str,
     pub nt_score: Option<f64>,
     pub position_nm: Option<[f64; 3]>,
+    /// The skeleton root (BANC `root_position`: the soma, or for optic-lobe
+    /// columnar cells mostly a point in their column), nm. Male CNS: None.
+    pub root_nm: Option<[f64; 3]>,
+    /// Optic-lobe column on the hexagonal medulla lattice (male CNS
+    /// `assignedOlHex1/2`). BANC: None.
+    pub ol_hex: Option<[f64; 2]>,
 }
 
 impl Neuron {
@@ -252,6 +258,7 @@ pub fn load_banc(meta: &Path) -> Result<Dataset> {
         let ntv = col_text(b, "neurotransmitter_verified");
         let score = feather::floats(b, "neurotransmitter_score")?;
         let pos = col_text(b, "position");
+        let root = col_text(b, "root_position");
         for i in 0..b.num_rows() {
             let Some(raw) = id[i].as_deref() else {
                 bail!("BANC row without banc_888_id");
@@ -294,6 +301,10 @@ pub fn load_banc(meta: &Path) -> Result<Dataset> {
                 nt_source,
                 nt_score: score[i].filter(|x| x.is_finite()),
                 position_nm,
+                root_nm: root[i]
+                    .as_deref()
+                    .and_then(|p| crate::banc::parse_position_nm(p).ok()),
+                ol_hex: None,
             });
         }
         Ok(())
@@ -396,6 +407,10 @@ pub fn load_malecns(annotations: &Path, nts: &Path) -> Result<Dataset> {
         let exit = col_text(b, "exitNerve");
         let receptor = col_text(b, "receptorType");
         let soma = b.column_by_name("somaLocation").cloned();
+        let hex1 =
+            feather::floats(b, "assignedOlHex1").unwrap_or_else(|_| vec![None; b.num_rows()]);
+        let hex2 =
+            feather::floats(b, "assignedOlHex2").unwrap_or_else(|_| vec![None; b.num_rows()]);
         let tosoma = b.column_by_name("tosomaLocation").cloned();
         for i in 0..b.num_rows() {
             let Some(id) = ids[i] else { continue };
@@ -443,6 +458,11 @@ pub fn load_malecns(annotations: &Path, nts: &Path) -> Result<Dataset> {
                 nt_source: "missing",
                 nt_score: None,
                 position_nm: pos,
+                root_nm: None,
+                ol_hex: match (hex1[i], hex2[i]) {
+                    (Some(a), Some(c)) if a.is_finite() && c.is_finite() => Some([a, c]),
+                    _ => None,
+                },
             });
         }
         Ok(())

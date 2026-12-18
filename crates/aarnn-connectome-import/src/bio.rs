@@ -31,6 +31,7 @@ use serde_json::{Value, json};
 use crate::channels::{self, ChannelGroup};
 use crate::dataset::{self, Dataset, EdgeStore, Kind, Neuron};
 use crate::fly_motor::{self, MnMap};
+use crate::vision::{self, VisionConfig};
 
 pub const REPORT_SCHEMA: &str = "aarnn-fly-bio-import-report-v1";
 pub const LABEL_SCHEMA: &str = "aarnn-fly-bio-labels-v1";
@@ -82,6 +83,9 @@ pub struct BioConfig {
     pub growth: BioGrowth,
     #[serde(default)]
     pub pathways: Vec<Pathway>,
+    /// Eye channels into a column-reduced optic lobe (`vision.rs`).
+    #[serde(default)]
+    pub vision: Option<VisionConfig>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -110,16 +114,54 @@ pub struct BioSelection {
     /// FlyWire/BANC names in `xref_type`).
     #[serde(default = "type_fields_default")]
     pub type_fields: Vec<String>,
+    /// Cell types taken as hidden cells by name prefix (MBON, PAM, ...).
+    #[serde(default)]
+    pub hidden_type_prefixes: Vec<String>,
+    /// Cells taken as hidden cells by annotation (all clauses of a set).
+    #[serde(default)]
+    pub hidden_when: Vec<ClauseSet>,
+    /// Populations kept as a stated fraction of each type (coarse-grained:
+    /// their synapses are multiplied by cells / kept).
+    #[serde(default)]
+    pub subsample: Vec<Subsample>,
     /// Cells added by coupling, tier after tier (each tier a budget over its
     /// super classes; empty: none).
     #[serde(default)]
     pub fill: Vec<FillTier>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ClauseSet {
+    pub name: String,
+    /// All of these hold...
+    pub when: Vec<Clause>,
+    /// ...and none of these.
+    #[serde(default)]
+    pub unless: Vec<Clause>,
+}
+
+/// A population of interchangeable cells (Kenyon cells) kept as `fraction`
+/// of each cell type, chosen by a hash of the id (deterministic). Each kept
+/// cell stands for cells / kept of its type: its outgoing synapses are
+/// multiplied by that ratio, so its targets receive the population's total
+/// drive; its inputs keep their counts (every kept cell keeps all of them).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Subsample {
+    pub name: String,
+    pub type_prefixes: Vec<String>,
+    pub fraction: f64,
+    #[serde(default)]
+    pub why: String,
+}
+
 /// One fill tier: up to `budget` cells of `super_classes`, chosen over
 /// `rounds` rounds by the synapses (edges of at least `min_count`) they
-/// exchange with the cells selected so far (`couple_to = "any"`), or only
-/// the synapses they make onto the output MNs (`"outputs"`: premotor cells).
+/// exchange with the cells selected so far (`couple_to = "any"`), only
+/// the synapses they make onto the output MNs (`"outputs"`: premotor cells),
+/// or the synapses they exchange with the visual projection neurons
+/// (`"vision"`: the central targets and sources of LC/LPLC cells).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FillTier {
@@ -162,7 +204,8 @@ fn three() -> usize {
 }
 
 /// One clause: `field` equals one of `values` (or, with `contains`, the
-/// comma-separated field contains one of them).
+/// comma-separated field contains one of them; with `prefix`, the field
+/// starts with one of them).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Clause {
@@ -170,6 +213,8 @@ pub struct Clause {
     pub values: Vec<String>,
     #[serde(default)]
     pub contains: bool,
+    #[serde(default)]
+    pub prefix: bool,
 }
 
 impl Clause {
@@ -177,7 +222,9 @@ impl Clause {
         let Some(v) = n.field(&self.field) else {
             return false;
         };
-        if self.contains {
+        if self.prefix {
+            self.values.iter().any(|w| v.starts_with(w.as_str()))
+        } else if self.contains {
             v.split([',', ';'])
                 .map(str::trim)
                 .any(|p| self.values.iter().any(|w| w == p))
@@ -275,10 +322,15 @@ impl BioConfig {
         if c.dynamics.scale <= 0.0 {
             bail!("dynamics.scale must be positive");
         }
+        for s in &c.selection.subsample {
+            if !(s.fraction > 0.0 && s.fraction <= 1.0) {
+                bail!("subsample {}: fraction must be in (0, 1]", s.name);
+            }
+        }
         for t in &c.selection.fill {
-            if !matches!(t.couple_to.as_str(), "any" | "outputs") {
+            if !matches!(t.couple_to.as_str(), "any" | "outputs" | "vision") {
                 bail!(
-                    "fill tier {}: couple_to {:?} (any or outputs)",
+                    "fill tier {}: couple_to {:?} (any, outputs or vision)",
                     t.name,
                     t.couple_to
                 );
@@ -325,6 +377,21 @@ pub struct Selection {
     pub outputs: Vec<u32>,
     pub output_map: Vec<MnMap>,
     pub excluded: BTreeMap<String, u64>,
+    /// Cells left out by a subsample (never added by a later rule or tier).
+    pub blocked: HashSet<u32>,
+    /// Coarse-graining gain of a cell's outgoing synapses (kept optic-lobe
+    /// columns, subsampled populations).
+    pub pre_gain: HashMap<u32, f64>,
+    /// Optic-lobe column cells (and routed photoreceptors): synapses between
+    /// two of them keep their counts.
+    pub columnar: HashSet<u32>,
+    /// Topology type name for cells with their own neuron type (graded).
+    pub type_override: HashMap<u32, String>,
+    pub vision_proj: HashSet<u32>,
+    /// R1-R6 channels: (channel, side, kept column).
+    pub r16: Vec<(u32, usize, usize)>,
+    pub vision: Option<vision::Plan>,
+    pub subsampled: Vec<Value>,
 }
 
 pub struct Sources<'a> {
@@ -432,7 +499,7 @@ fn select(
     es: &EdgeStore,
     bref: &BancRef,
     groups: Vec<ChannelGroup>,
-) -> Selection {
+) -> Result<Selection> {
     let xref = &bref.xref;
     let eligible = |n: &Neuron| !cfg.selection.proofread_only || n.proofread;
     let mut sel = Selection {
@@ -448,6 +515,14 @@ fn select(
         outputs: Vec::new(),
         output_map: Vec::new(),
         excluded: BTreeMap::new(),
+        blocked: HashSet::new(),
+        pre_gain: HashMap::new(),
+        columnar: HashSet::new(),
+        type_override: HashMap::new(),
+        vision_proj: HashSet::new(),
+        r16: Vec::new(),
+        vision: None,
+        subsampled: Vec::new(),
     };
     let bump = |m: &mut BTreeMap<String, u64>, k: String| *m.entry(k).or_default() += 1;
 
@@ -518,9 +593,79 @@ fn select(
     //    are dealt round-robin to its channels. A pool with fewer neurons than
     //    channels lets channels share a neuron, each with a share of its
     //    synapses, so the pool's total drive is unchanged.
+    //    With [vision], the eye groups keep the channels of the kept optic-lobe
+    //    columns' ommatidia, and each R7/R8 drives the channel of its column.
+    let sensory: Vec<u32> = (0..ds.neurons.len() as u32)
+        .filter(|&i| ds.neurons[i as usize].super_class.starts_with("sensory"))
+        .collect();
+    // eye group -> (side, receptor), and the photoreceptor candidates
+    let eye_group = |g: &ChannelGroup| -> Option<(usize, &'static str)> {
+        let rest = g.group.strip_prefix("eye_")?;
+        let side = match rest.get(..2)? {
+            "l_" => 0,
+            "r_" => 1,
+            _ => return None,
+        };
+        let rec = match rest.get(2..)? {
+            "r16" => "r16",
+            "r7" => "r7",
+            "r8" => "r8",
+            _ => return None,
+        };
+        Some((side, rec))
+    };
+    let mut receptor_of: HashMap<u32, &'static str> = HashMap::new();
+    if let Some(vc) = &cfg.vision {
+        for g in &sel.groups {
+            let Some((_, rec)) = eye_group(g) else {
+                continue;
+            };
+            if rec == "r16" {
+                continue;
+            }
+            let Some(selector) = g.selector(ds.kind) else {
+                continue;
+            };
+            for &i in &sensory {
+                let n = &ds.neurons[i as usize];
+                if eligible(n) && selector.matches(n) {
+                    receptor_of.entry(i).or_insert(rec);
+                }
+            }
+        }
+        let mut extras: Vec<u32> = receptor_of.keys().copied().collect();
+        extras.sort_by_key(|&i| ds.neurons[i as usize].id);
+        let plan = vision::plan(vc, ds, es, &cfg.selection.type_fields, &eligible, &extras)?;
+        eprintln!(
+            "[bio] vision: {} + {} kept columns, {} columnar cells, {} projection cells, {} photoreceptors routed",
+            plan.kept[0].len(),
+            plan.kept[1].len(),
+            plan.columnar.len(),
+            plan.projection.len(),
+            plan.extra_kept.len()
+        );
+        sel.vision = Some(plan);
+    }
+    // (side, ommatidium, receptor) -> channel
+    let mut eye_ch: HashMap<(usize, usize, &'static str), u32> = HashMap::new();
     let mut pools: Vec<(String, Vec<u32>)> = Vec::new(); // (selector key, channel ids)
     let mut pool_sel: Vec<channels::Selector> = Vec::new();
     for (gi, g) in sel.groups.iter().enumerate() {
+        if let (Some(plan), Some((side, rec))) = (&sel.vision, eye_group(g)) {
+            if g.sex != "both" && g.sex != cfg.channels.sex {
+                sel.groups_skipped
+                    .insert(g.group.clone(), format!("{} body only", g.sex));
+                continue;
+            }
+            let kept: HashSet<usize> = plan.kept[side].iter().map(|k| k.omm).collect();
+            for (omm, l) in g.labels.iter().enumerate() {
+                if kept.contains(&omm) {
+                    eye_ch.insert((side, omm, rec), sel.channels.len() as u32);
+                    sel.channels.push((l.clone(), gi));
+                }
+            }
+            continue;
+        }
         if let Some(p) = cfg
             .channels
             .exclude_groups
@@ -555,10 +700,49 @@ fn select(
             }
         }
     }
-    let sensory: Vec<u32> = (0..ds.neurons.len() as u32)
-        .filter(|&i| ds.neurons[i as usize].super_class.starts_with("sensory"))
-        .collect();
     let mut taken: HashSet<u32> = HashSet::new();
+    if let Some(plan) = &sel.vision {
+        // R7/R8 of kept columns: one channel each, the full synapse count.
+        let mut routed: Vec<(u32, u32)> = Vec::new();
+        for (&i, &rec) in &receptor_of {
+            let Some(&(side, k)) = plan.extra_kept.get(&i) else {
+                continue;
+            };
+            let omm = plan.kept[side][k].omm;
+            if let Some(&ch) = eye_ch.get(&(side, omm, rec)) {
+                routed.push((i, ch));
+            }
+        }
+        routed.sort_by_key(|&(i, _)| ds.neurons[i as usize].id);
+        for (i, ch) in routed {
+            taken.insert(i);
+            sel.role.insert(i, (Role::Input, sel.inputs.len() as u32));
+            sel.inputs.push(i);
+            sel.member_ch.push(vec![(ch, 1.0)]);
+            sel.columnar.insert(i);
+            if let Some(g) = plan.gain(i) {
+                sel.pre_gain.insert(i, g);
+            }
+        }
+        for &i in receptor_of.keys() {
+            if !taken.contains(&i) {
+                taken.insert(i);
+                let why = if plan.extra_kept.contains_key(&i) {
+                    "vision: photoreceptor channel not in the contract"
+                } else {
+                    "vision: photoreceptor of a column not kept (or without a column)"
+                };
+                bump(&mut sel.excluded, why.into());
+            }
+        }
+        for (side, ks) in plan.kept.iter().enumerate() {
+            for (k, kc) in ks.iter().enumerate() {
+                if let Some(&ch) = eye_ch.get(&(side, kc.omm, "r16")) {
+                    sel.r16.push((ch, side, k));
+                }
+            }
+        }
+    }
     for (p, (_, chans)) in pools.iter().enumerate() {
         let mut members: Vec<u32> = sensory
             .iter()
@@ -620,14 +804,98 @@ fn select(
     for &i in &peripheral_interneurons {
         add_hidden(&mut sel, i, "peripheral_interneuron");
     }
+    // Optic lobe: the kept columns' cells (with their coarse-graining gain)
+    // and every projection neuron.
+    if let Some(plan) = sel.vision.take() {
+        let mut col: Vec<(u32, f64)> = plan
+            .columnar
+            .keys()
+            .map(|&i| (i, plan.gain(i).unwrap_or(1.0)))
+            .collect();
+        col.sort_by_key(|&(i, _)| ds.neurons[i as usize].id);
+        for (i, g) in col {
+            add_hidden(&mut sel, i, "vision_column");
+            sel.columnar.insert(i);
+            sel.pre_gain.insert(i, g);
+            if let Some(t) = plan.graded.get(&i) {
+                sel.type_override.insert(i, t.clone());
+            }
+        }
+        for &i in &plan.projection {
+            add_hidden(&mut sel, i, "vision_projection");
+            sel.vision_proj.insert(i);
+        }
+        sel.vision = Some(plan);
+    }
+    // Subsampled populations (Kenyon cells): a fraction of each type.
+    for rule in &cfg.selection.subsample {
+        let mut by_type: BTreeMap<String, Vec<u32>> = BTreeMap::new();
+        for (i, n) in ds.neurons.iter().enumerate() {
+            if !eligible(n) || n.super_class.starts_with("sensory") || n.super_class == "motor" {
+                continue;
+            }
+            let Some(t) = n.cell_type.as_deref() else {
+                continue;
+            };
+            if rule.type_prefixes.iter().any(|p| t.starts_with(p.as_str())) {
+                by_type.entry(t.to_string()).or_default().push(i as u32);
+            }
+        }
+        let (mut all, mut kept_n) = (0usize, 0usize);
+        let mut per_type = BTreeMap::new();
+        for (t, mut cells) in by_type {
+            // deterministic pseudo-random order: a hash of the id
+            cells.sort_by_key(|&i| {
+                (
+                    ds.neurons[i as usize]
+                        .id
+                        .wrapping_mul(0x9E37_79B9_7F4A_7C15),
+                    ds.neurons[i as usize].id,
+                )
+            });
+            let n = cells.len();
+            let k = ((n as f64 * rule.fraction).round() as usize).clamp(1, n);
+            let gain = n as f64 / k as f64;
+            for (j, &i) in cells.iter().enumerate() {
+                if j < k && !sel.role.contains_key(&i) {
+                    add_hidden(&mut sel, i, "subsample");
+                    sel.pre_gain.insert(i, gain);
+                } else if j >= k && !sel.role.contains_key(&i) {
+                    sel.blocked.insert(i);
+                }
+            }
+            all += n;
+            kept_n += k;
+            per_type.insert(t, json!([n, k]));
+        }
+        sel.subsampled.push(json!({"name": rule.name, "fraction": rule.fraction, "cells": all,
+                                   "kept": kept_n, "per_type_cells_kept": per_type, "why": rule.why}));
+    }
     for (i, n) in ds.neurons.iter().enumerate() {
-        if !eligible(n) || n.super_class.starts_with("sensory") || n.super_class == "motor" {
+        if !eligible(n)
+            || n.super_class.starts_with("sensory")
+            || n.super_class == "motor"
+            || sel.blocked.contains(&(i as u32))
+        {
             continue;
         }
         if cfg.selection.hidden_super_classes.contains(&n.super_class) {
             add_hidden(&mut sel, i as u32, "super_class");
         } else if has_type(n, &cfg.selection.type_fields, &cfg.selection.hidden_types) {
             add_hidden(&mut sel, i as u32, "named_type");
+        } else if n.cell_type.as_deref().is_some_and(|t| {
+            cfg.selection
+                .hidden_type_prefixes
+                .iter()
+                .any(|p| t.starts_with(p.as_str()))
+        }) {
+            add_hidden(&mut sel, i as u32, "named_type_prefix");
+        } else if cfg.selection.hidden_when.iter().any(|cs| {
+            !cs.when.is_empty()
+                && cs.when.iter().all(|c| c.matches(n))
+                && !cs.unless.iter().any(|c| c.matches(n))
+        }) {
+            add_hidden(&mut sel, i as u32, "annotation");
         }
     }
 
@@ -652,12 +920,18 @@ fn select(
                 let cand = match (tier.couple_to.as_str(), ra, rb) {
                     ("outputs", None, Some((Role::Output, _))) => a,
                     ("outputs", _, _) => continue,
+                    ("vision", Some(_), None) if sel.vision_proj.contains(&a) => b,
+                    ("vision", None, Some(_)) if sel.vision_proj.contains(&b) => a,
+                    ("vision", _, _) => continue,
                     (_, Some(_), None) => b,
                     (_, None, Some(_)) => a,
                     _ => continue,
                 };
                 let n = &ds.neurons[cand as usize];
-                if !eligible(n) || !tier.super_classes.contains(&n.super_class) {
+                if !eligible(n)
+                    || !tier.super_classes.contains(&n.super_class)
+                    || sel.blocked.contains(&cand)
+                {
                     continue;
                 }
                 *score.entry(cand).or_default() += c as u64;
@@ -677,7 +951,7 @@ fn select(
         }
         sel.tier_added.push((tier.name.clone(), added));
     }
-    sel
+    Ok(sel)
 }
 
 /// A BANC MN matched to a male CNS type (BANC `malecns_cell_type`).
@@ -717,6 +991,12 @@ struct Matrices {
     mn_in_premotor: Vec<[u64; 2]>,
     /// Per hidden cell: all input synapses and kept.
     hid_in: Vec<[u64; 2]>,
+    /// Per hidden cell: kept input synapses times the coarse-graining gain,
+    /// all and from kept columnar cells.
+    hid_in_eff: Vec<[f64; 2]>,
+    /// Vision projection neurons: dataset input synapses by (projection
+    /// type, presynaptic cell type), and how many of them were kept.
+    proj_in_by_pre: HashMap<(String, String), [u64; 2]>,
     /// Per input member: kept outgoing edges.
     member_out: Vec<u64>,
     /// Sensory -> hidden entries whose afferents cancel (see `build_matrices`).
@@ -732,15 +1012,44 @@ fn build_matrices(cfg: &BioConfig, ds: &Dataset, es: &EdgeStore, sel: &Selection
         mn_in: vec![[0; 4]; sel.outputs.len()],
         mn_in_premotor: vec![[0; 2]; sel.outputs.len()],
         hid_in: vec![[0; 2]; sel.hidden.len()],
+        hid_in_eff: vec![[0.0; 2]; sel.hidden.len()],
+        proj_in_by_pre: HashMap::new(),
         member_out: vec![0; sel.inputs.len()],
         w_in_cancelled: 0,
     };
     let min = cfg.edges.min_count;
     let scale = cfg.dynamics.scale;
+    let proj_type: HashMap<u32, String> = match &cfg.vision {
+        Some(vc) => sel
+            .vision_proj
+            .iter()
+            .filter_map(|&i| {
+                crate::vision::type_in(
+                    &ds.neurons[i as usize],
+                    &cfg.selection.type_fields,
+                    &vc.projection_types,
+                )
+                .map(|t| (i, t))
+            })
+            .collect(),
+        None => HashMap::new(),
+    };
     for e in 0..es.len() {
         let (a, b, c) = (es.pre[e], es.post[e], es.count[e]);
         let ra = sel.role.get(&a).copied();
         let rb = sel.role.get(&b).copied();
+        if let Some(pt) = proj_type.get(&b) {
+            let pre_t = ds.neurons[a as usize]
+                .cell_type
+                .clone()
+                .unwrap_or_else(|| "(untyped)".into());
+            let kept = ra.is_some() && c >= min;
+            let slot = m.proj_in_by_pre.entry((pt.clone(), pre_t)).or_default();
+            slot[0] += c as u64;
+            if kept {
+                slot[1] += c as u64;
+            }
+        }
         let pre_sensory = ds.neurons[a as usize].super_class.starts_with("sensory");
         // Input accounting for MNs and hidden cells (every presynaptic cell).
         if let Some((Role::Output, k)) = rb {
@@ -763,7 +1072,15 @@ fn build_matrices(cfg: &BioConfig, ds: &Dataset, es: &EdgeStore, sel: &Selection
             }
             continue;
         }
-        let w = c as f64 * scale * cfg.sign(ds.neurons[a as usize].nt.as_deref());
+        // Coarse graining: a kept column's (or subsample's) cell stands for
+        // several; its synapses onto cells outside the column circuit carry
+        // all of theirs.
+        let gain = if sel.columnar.contains(&a) && sel.columnar.contains(&b) {
+            1.0
+        } else {
+            sel.pre_gain.get(&a).copied().unwrap_or(1.0)
+        };
+        let w = c as f64 * scale * gain * cfg.sign(ds.neurons[a as usize].nt.as_deref());
         match (rpa, rpb) {
             (Role::Input, Role::Hidden) => {
                 for &(ch, share) in &sel.member_ch[ia as usize] {
@@ -772,11 +1089,16 @@ fn build_matrices(cfg: &BioConfig, ds: &Dataset, es: &EdgeStore, sel: &Selection
                 m.member_out[ia as usize] += 1;
                 m.tally.entry("kept_sensory_to_hidden").or_default().add(c);
                 m.hid_in[ib as usize][1] += c as u64;
+                m.hid_in_eff[ib as usize][0] += c as f64 * gain;
             }
             (Role::Hidden, Role::Hidden) => {
                 *m.w_rec.entry((ib, ia)).or_default() += w;
                 m.tally.entry("kept_hidden_to_hidden").or_default().add(c);
                 m.hid_in[ib as usize][1] += c as u64;
+                m.hid_in_eff[ib as usize][0] += c as f64 * gain;
+                if sel.columnar.contains(&a) {
+                    m.hid_in_eff[ib as usize][1] += c as f64 * gain;
+                }
             }
             (Role::Hidden, Role::Output) => {
                 *m.w_out.entry((ib, ia)).or_default() += w;
@@ -802,6 +1124,28 @@ fn build_matrices(cfg: &BioConfig, ds: &Dataset, es: &EdgeStore, sel: &Selection
                     .entry("dropped_mn_central_output")
                     .or_default()
                     .add(c);
+            }
+        }
+    }
+    // R1-R6 (reconstruction, D43): each kept column's R1-R6 channel drives
+    // its own lamina cells with the per-terminal template x terminals.
+    if let (Some(vc), Some(plan)) = (&cfg.vision, &sel.vision) {
+        let sign = cfg.sign(Some(vc.r16_transmitter.as_str()));
+        for &(ch, side, k) in &sel.r16 {
+            let col = &plan.kept[side][k];
+            for (ty, syn) in &vc.r16_template {
+                let Some(cell) = col.cells.get(ty) else {
+                    continue;
+                };
+                let Some(&(Role::Hidden, ib)) = sel.role.get(cell) else {
+                    continue;
+                };
+                let total = syn * vc.r16_terminals;
+                *m.w_in.entry((ib, ch)).or_default() += total * scale * sign;
+                m.tally
+                    .entry("synthetic_r16_to_lamina")
+                    .or_default()
+                    .add(total.round() as u32);
             }
         }
     }
@@ -1022,7 +1366,7 @@ pub fn run(cfg: &BioConfig, src: &Sources, out: &Path) -> Result<BioOutput> {
         t0.elapsed().as_secs_f64()
     );
     let groups = channels::load(src.channels)?;
-    let sel = select(cfg, &ds, &es, &bref, groups);
+    let sel = select(cfg, &ds, &es, &bref, groups)?;
     let mats = build_matrices(cfg, &ds, &es, &sel);
     let (s, h, o) = (sel.channels.len(), sel.hidden.len(), sel.outputs.len());
     let members = sel.inputs.len();
@@ -1060,8 +1404,12 @@ pub fn run(cfg: &BioConfig, src: &Sources, out: &Path) -> Result<BioOutput> {
     }
     let node = |k: usize, i: u32, role: Role| -> Value {
         let n = &ds.neurons[i as usize];
+        let ty = match (role, sel.type_override.get(&i)) {
+            (Role::Hidden, Some(t)) => t.clone(),
+            _ => type_of(n, role),
+        };
         json!({"x": pos[k][0], "y": pos[k][1], "z": pos[k][2], "layer": 0,
-               "region_name": region_of(n), "type_name": type_of(n, role)})
+               "region_name": region_of(n), "type_name": ty})
     };
     let topo_hidden: Vec<Value> = sel
         .hidden
@@ -1137,6 +1485,18 @@ pub fn run(cfg: &BioConfig, src: &Sources, out: &Path) -> Result<BioOutput> {
         "Neuromodulatory:tyramine",
     ] {
         neuron_types.push(json!({"name": t, "bio_params": base_bio}));
+    }
+    // Non-spiking optic-lobe column cells (vision.graded): graded membrane,
+    // release from the tonic resting potential.
+    if let Some(vc) = &cfg.vision {
+        for g in &vc.graded {
+            neuron_types.push(json!({"name": g.name, "bio_params": {
+                "izh_preset": cfg.dynamics.izh_preset, "synaptic_gain": 1.0,
+                "graded_enabled": true, "graded_tau_ms": g.tau_ms,
+                "graded_release_max_hz": g.release_max_hz,
+                "graded_release_v_half_mv": -50.0, "graded_release_slope_mv": 5.0,
+                "tonic_current": g.tonic_current}}));
+        }
     }
     let newborn = "Growth:newborn";
     neuron_types.push(json!({"name": newborn, "bio_params": {
@@ -1273,7 +1633,15 @@ pub fn run(cfg: &BioConfig, src: &Sources, out: &Path) -> Result<BioOutput> {
     drop(w);
 
     // ------------------------------------------------------------ reports
-    let report = reports(cfg, &ds, &es, &sel, &mats, &input_out, max_total)?;
+    let mut report = reports(cfg, &ds, &es, &sel, &mats, &input_out, max_total)?;
+    if let Some(obj) = report.as_object_mut() {
+        if let Some(plan) = &sel.vision {
+            obj.insert("vision".into(), plan.report.clone());
+        }
+        if !sel.subsampled.is_empty() {
+            obj.insert("subsampled".into(), json!(sel.subsampled));
+        }
+    }
     let tables = tables(&ds, &sel, &mats, &output_labels, &input_out);
     eprintln!("[bio] done in {:.1}s", t0.elapsed().as_secs_f64());
     Ok(BioOutput {
@@ -1442,6 +1810,72 @@ fn reports(
         .iter()
         .map(|r| r[1] as f64 / r[0].max(1) as f64)
         .collect();
+    // Vision: input of the projection neurons and column cells by type, as
+    // a fraction of their dataset input (kept; kept x coarse-graining gain;
+    // from kept column cells x gain).
+    let mut vis_in: BTreeMap<String, [Vec<f64>; 4]> = BTreeMap::new();
+    if let Some(vc) = &cfg.vision {
+        let types: Vec<String> = vc
+            .projection_types
+            .iter()
+            .chain(&vc.columnar_types)
+            .cloned()
+            .collect();
+        for (k, &i) in sel.hidden.iter().enumerate() {
+            let n = &ds.neurons[i as usize];
+            let Some(t) = crate::vision::type_in(n, &cfg.selection.type_fields, &types) else {
+                continue;
+            };
+            if !sel.vision_proj.contains(&i) && !sel.columnar.contains(&i) {
+                continue;
+            }
+            let all = mats.hid_in[k][0].max(1) as f64;
+            let e = vis_in.entry(t).or_default();
+            e[0].push(mats.hid_in[k][0] as f64);
+            e[1].push(mats.hid_in[k][1] as f64 / all);
+            e[2].push(mats.hid_in_eff[k][0] / all);
+            e[3].push(mats.hid_in_eff[k][1] / all);
+        }
+    }
+    let vis_in: BTreeMap<String, Value> = vis_in
+        .into_iter()
+        .map(|(t, [n, kept, eff, col])| {
+            (
+                t,
+                json!({"cells": n.len(), "dataset_input_synapses": quantiles(n),
+                       "kept_fraction": quantiles(kept), "kept_x_gain_fraction": quantiles(eff),
+                       "from_kept_columns_x_gain_fraction": quantiles(col)}),
+            )
+        })
+        .collect();
+    let mut by_proj: BTreeMap<String, Vec<(String, [u64; 2])>> = BTreeMap::new();
+    for ((pt, pre), n) in &mats.proj_in_by_pre {
+        by_proj
+            .entry(pt.clone())
+            .or_default()
+            .push((pre.clone(), *n));
+    }
+    let proj_in_by_pre: BTreeMap<String, Value> = by_proj
+        .into_iter()
+        .map(|(pt, mut v)| {
+            let total: u64 = v.iter().map(|x| x.1[0]).sum();
+            let kept: u64 = v.iter().map(|x| x.1[1]).sum();
+            v.sort_by(|a, b| b.1[0].cmp(&a.1[0]).then(a.0.cmp(&b.0)));
+            let top: Vec<Value> = v
+                .iter()
+                .take(15)
+                .map(|(t, n)| {
+                    json!({"pre_type": t, "share": n[0] as f64 / total.max(1) as f64,
+                           "kept_share": n[1] as f64 / total.max(1) as f64})
+                })
+                .collect();
+            (
+                pt,
+                json!({"synapses": total, "kept_share": kept as f64 / total.max(1) as f64,
+                       "top_presynaptic_types": top}),
+            )
+        })
+        .collect();
     let mut ret_by_eff: BTreeMap<String, Vec<f64>> = BTreeMap::new();
     for (k, m) in sel.output_map.iter().enumerate() {
         ret_by_eff
@@ -1523,6 +1957,8 @@ fn reports(
             "mn_premotor_input_retention_by_effector": ret_by_eff,
             "mn_input_share_direct_sensory_dropped": quantiles(sens_share),
             "hidden_input_retention": quantiles(hid_ret),
+            "vision_input_by_type": vis_in,
+            "vision_projection_input_by_presynaptic_type": proj_in_by_pre,
             "dn_total": dn_total, "dn_with_path_to_mn": dn_path,
             "dn_hops_to_mn": dn_hops, "dn_without_path": dn_without,
             "hidden_with_path_to_mn": hidden_reach,

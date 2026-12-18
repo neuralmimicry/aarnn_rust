@@ -35,13 +35,41 @@ output_effectors = ["front_leg", "middle_leg", "hind_leg", "wing", "neck", "prob
 hidden_super_classes = ["descending"]
 # PER chain (sugar GRN -> second order -> Fdg -> premotor -> MN9) and the leg
 # sugar relay AN13B002 (M1c).
-hidden_types = ["CB0616", "ANXXX462a", "CB0192", "CB0366", "CB0008", "CB0062", "DNg67", "CB0499", "CB0038", "CB0553", "DNge080", "CB0493", "AN13B002"]
+hidden_types = ["CB0616", "ANXXX462a", "CB0192", "CB0366", "CB0008", "CB0062", "DNg67", "CB0499", "CB0038", "CB0553", "DNge080", "CB0493", "AN13B002", "DA1_lPN", "DA1_vPN", "DL3_lPN", "aSP-g1", "aSP-g2", "aSP-g3A", "aSP-g3B", "aSP-f1A", "aSP-f1B", "aSP-f2", "aSP-f3", "aSP-f4", "pC1a", "pC1b", "pC1c", "pC1d", "pC1e", "vpoEN", "AMMC-A1", "APL", "DPM"]
+
+# Mushroom body (for dopamine-gated KC -> MBON plasticity; Hige et al. 2015;
+# Cohn et al. 2015; Handler et al. 2019): every MBON, PAM, PPL1 and PPL2 DAN,
+# APL and DPM, the uniglomerular projection neurons (the calyx's input), and
+# one Kenyon cell in eight of each type (subsample below).
+hidden_type_prefixes = ["MBON", "PAM", "PPL1", "PPL2"]
+
+[[selection.hidden_when]]
+name = "uniglomerular antennal-lobe projection neurons (calyx and lateral horn)"
+when = [{ field = "cell_sub_class", values = ["uniglomerular_projection_neuron"] }]
+
+[[selection.subsample]]
+name = "Kenyon cells"
+type_prefixes = ["KC"]
+fraction = 0.125
+why = "the dense runner holds about 17k hidden cells; all KCs (4.1-4.6k) would exceed it. KCs of one type are interchangeable at the circuit level (random PN sampling, Caron et al. 2013), so one in eight of each type, with x8 on their outgoing synapses, keeps every MBON's total KC drive"
+
+# Central targets and sources of the kept visual projection neurons (AOTU,
+# optic glomeruli, PVLP, the descending neurons they drive).
+[[selection.fill]]
+name = "vision"
+super_classes = ["central_brain_intrinsic"]
+couple_to = "vision"
+budget = 300
+min_count = 5
+rounds = 3
 
 # Fill (D35): first the premotor cells (the most synapses onto the output
 # MNs: VNC, ascending and SEZ cells), then the VNC and ascending cells coupled
 # to the selection (afferent targets, DN targets), then the brain cells coupled
-# to it (DN inputs, antennal-lobe, AMMC and SEZ relays). Total hidden 12,000:
-# the dense runner's limit with growth on in an 8 GB worker.
+# to it (DN inputs, antennal-lobe, AMMC and SEZ relays). These three tiers
+# total 10,669 as before (D35); the optic lobe, mushroom body and courtship
+# cells above come on top (16,620 BANC / 18,151 male CNS hidden in all; the dense budget is for
+# the owner to review).
 [[selection.fill]]
 name = "premotor"
 super_classes = ["ventral_nerve_cord_intrinsic", "ascending", "central_brain_intrinsic"]
@@ -66,8 +94,7 @@ rounds = 12
 
 [channels]
 sex = "female"
-exclude_groups = ["eye_"]
-exclude_reason = "the eye's targets (lamina, medulla: 73k optic-lobe cells) do not fit the dense runner; vision needs the sparse backend (D-SW-003, D37)"
+exclude_groups = []
 
 [edges]
 min_count = 3
@@ -143,3 +170,105 @@ types = ["ORN_DM1", "ORN_VA2", "ORN_DM4", "ORN_V", "HRN_VP5", "HRN_VP4", "ORN_VM
 [[pathways.stages]]
 name = "antennal lobe projection neuron"
 when = [{ field = "cell_class", values = ["antennal_lobe_projection_neuron"] }]
+
+# Vision (D37 revisited, 18 Dec 2026): the eye channels drive a column-reduced
+# optic lobe (crates/aarnn-connectome-import/src/vision.rs). The column circuit
+# from the photoreceptors to the lobula plate is kept at connectome resolution
+# in 64 columns per eye, spread evenly over each eye (farthest-point on the
+# Mi1 sheet); each stands for the columns nearest to it (Voronoi), so its cells'
+# synapses onto non-columnar cells carry that many columns. Every LC10a, LC9,
+# LC11 (moving fly-sized objects: courtship following, Ribeiro et al. 2018;
+# Keles & Frye 2017), LPLC2 and LC4 (looming: Ache et al. 2019; von Reyn et al.
+# 2017) is kept whole. Depth tier: the networks' depth 4 for every visual cell
+# (no cheaper tier for a sense the fly steers by); the cell budget is the lever.
+[vision]
+lattice = "tools/fly-pair-mujoco/lattice/drosophila_eye_lattice.json"
+columns_per_eye = 64
+anchor_type = "Mi1"
+# Lamina monopolar cells, the ON (L1 -> Mi1, Tm3, Mi4, Mi9 -> T4) and OFF
+# (L2, L3 -> Tm1, Tm2, Tm4, Tm9 -> T5) motion inputs (Takemura et al. 2013,
+# 2017; Shinomiya et al. 2019), Tm20 (R8/L3 -> LC10; Lin et al. 2016), T4a-d
+# and T5a-d (LPLC2's lobula plate inputs), and the lobula columns that are the
+# LCs' main visual input in the connectome (import report,
+# checks.vision_projection_input_by_presynaptic_type; male CNS: LC11 T3 20 %,
+# T2 11 %, Tm6 7 %, T2a 7 %, Tm12 6 %; LC4 T2 15 %, TmY3 13 %; LPLC2 Tm5Y 8 %,
+# T4/T5 30 %; LC10a Tm5Y 6 %, TmY21 3 %).
+# BANC has no Tm5Y, Tm6, Tm12 or TmY18 cell type (a fifth to a third of the
+# LCs' input is untyped in v888).
+columnar_types = ["L1", "L2", "L3", "Mi1", "Tm3", "Mi4", "Mi9", "Tm1", "Tm2", "Tm4", "Tm9", "Tm20", "T4a", "T4b", "T4c", "T4d", "T5a", "T5b", "T5c", "T5d", "T2", "T2a", "T3", "TmY3", "Y3", "TmY5a"]
+# placed in columns to route photoreceptors and anchor membership, not kept
+assign_only_types = ["L4", "L5", "C2", "C3", "T1", "Tm5a", "Tm5b", "Tm5c"]
+projection_types = ["LC10a", "LC9", "LC11", "LPLC2", "LC4"]
+# R1-R6 completion (D43, reconstruction): per traced terminal onto its
+# cartridge's L1, L2, L3 (male CNS medians), six terminals per cartridge.
+r16_template = { L1 = 40.0, L2 = 42.0, L3 = 10.0 }
+r16_terminals = 6.0
+r16_transmitter = "histamine"
+min_votes = 5
+min_complete = 0.6
+
+# Non-spiking column cells. LMCs are graded (Laughlin 1981; Juusola et al.
+# 1995) and release tonically in light: photoreceptor histamine hyperpolarises
+# them, so they signal decrements by releasing more. The tonic current holds
+# them near the middle of their release range under the adapted photoreceptor
+# drive (the chloride drive that would set it, from amacrine, T1 and L4
+# feedback, is outside the kept circuit). The medulla and lobula-plate column
+# cells (Mi1, Tm3, Mi4, Mi9, Tm1, Tm2, Tm4, Tm9, Tm20, T4, T5) are graded too
+# (Behnia et al. 2014; Yang et al. 2016), resting with a small release so that
+# disinhibition (L1 -> Mi1, glutamate) can raise it.
+# The lobula columns (T2, T2a, T3, TmY, Y3, Tm5Y, Tm6, Tm12) have no
+# intracellular recordings: ASSUMED graded like their medulla neighbours.
+[[vision.graded]]
+name = "Visual:LMC"
+types = ["L1", "L2", "L3"]
+tonic_current = 6.0
+tau_ms = 10.0
+release_max_hz = 50.0
+why = "graded lamina monopolar cells with tonic release (Laughlin 1981; Juusola et al. 1995)"
+
+[[vision.graded]]
+name = "Visual:column"
+types = ["Mi1", "Tm3", "Mi4", "Mi9", "Tm1", "Tm2", "Tm4", "Tm9", "Tm20", "T4a", "T4b", "T4c", "T4d", "T5a", "T5b", "T5c", "T5d", "T2", "T2a", "T3", "TmY3", "Y3", "TmY5a"]
+tonic_current = 3.0
+tau_ms = 20.0
+release_max_hz = 50.0
+why = "graded medulla and lobula-plate column cells (Behnia et al. 2014; Yang et al. 2016)"
+
+[[pathways]]
+name = "Vision: lamina -> medulla -> lobula plate / lobula projection"
+[[pathways.stages]]
+name = "lamina monopolar cells"
+types = ["L1", "L2", "L3"]
+[[pathways.stages]]
+name = "medulla ON/OFF columns"
+types = ["Mi1", "Tm3", "Mi4", "Mi9", "Tm1", "Tm2", "Tm4", "Tm9", "Tm20"]
+[[pathways.stages]]
+name = "T4/T5"
+types = ["T4a", "T4b", "T4c", "T4d", "T5a", "T5b", "T5c", "T5d"]
+[[pathways.stages]]
+name = "lobula columns (LC inputs)"
+types = ["T2", "T2a", "T3", "TmY3", "Y3", "TmY5a"]
+[[pathways.stages]]
+name = "LPLC2 (looming)"
+types = ["LPLC2"]
+
+[[pathways]]
+name = "Vision: medulla columns -> object-detecting lobula columnar neurons"
+[[pathways.stages]]
+name = "medulla columns"
+types = ["Tm1", "Tm2", "Tm4", "Tm9", "Tm20", "Mi1", "Tm3"]
+[[pathways.stages]]
+name = "LC10a, LC9, LC11, LC4"
+types = ["LC10a", "LC9", "LC11", "LC4"]
+
+[[pathways]]
+name = "Mushroom body: PN -> KC -> MBON, DAN onto KC/MBON"
+[[pathways.stages]]
+name = "antennal lobe projection neurons"
+when = [{ field = "cell_sub_class", values = ["uniglomerular_projection_neuron"] }]
+[[pathways.stages]]
+name = "Kenyon cells"
+types = ["KC", "KCa'b'", "KCa'b'-ap1", "KCa'b'-ap2", "KCa'b'-m", "KCab", "KCab-c", "KCab-m", "KCab-p", "KCab-s", "KCapbp-ap1", "KCapbp-ap2", "KCapbp-m", "KCg", "KCg-d", "KCg-m", "KCg-s1", "KCg-s2"]
+[[pathways.stages]]
+name = "MBON"
+types = ["MBON01", "MBON02", "MBON03", "MBON04", "MBON05", "MBON06", "MBON07", "MBON09", "MBON10", "MBON11", "MBON12", "MBON13", "MBON14", "MBON15", "MBON15-like", "MBON16", "MBON17", "MBON17-like", "MBON18", "MBON19", "MBON20", "MBON21", "MBON22", "MBON23", "MBON24", "MBON25,MBON34", "MBON26", "MBON27", "MBON28", "MBON29", "MBON30", "MBON31", "MBON32", "MBON33", "MBON35"]

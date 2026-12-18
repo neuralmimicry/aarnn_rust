@@ -35,3 +35,4 @@ pub mod fly_motor;
 pub mod inspect;
 pub mod photoreceptors;
 pub mod suite;
+pub mod vision;
