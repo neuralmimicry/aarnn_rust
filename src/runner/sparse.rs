@@ -40,8 +40,7 @@ pub(super) fn sparse_spike_drive<A: DriveAccumulator>(
     let Some(spikes) = spikes else {
         return acc;
     };
-    for (&c, &w) in row.idx.iter().zip(&row.w) {
-        let i = c as usize;
+    for (i, w) in row.stored() {
         if spikes.get(i).copied().unwrap_or(0) != 0 {
             let stp_scale = match stp {
                 Some(release) => release.get(i).copied().unwrap_or(0.0),
@@ -106,6 +105,66 @@ pub(super) fn snapshot_matrix_of_sparse(m: &SparseRows) -> Matrix2 {
     }
 }
 
+/// Resize sparse `m` to `dim` as the dense resize code rebuilds its
+/// matrix: the old synapses inside `keep` (rows x columns) kept, then the
+/// non-zero entries of `block` written at offset `at` (row, column).
+pub(super) fn resize_with_block(
+    m: &mut SparseRows,
+    dim: (usize, usize),
+    keep: (usize, usize),
+    block: &Array2<f64>,
+    at: (usize, usize),
+) {
+    m.resize(keep.0.min(m.nrows()), keep.1.min(m.ncols()));
+    m.resize(dim.0, dim.1);
+    for ((r, c), &v) in block.indexed_iter() {
+        if v != 0.0 {
+            m.set(at.0 + r, at.1 + c, v);
+        }
+    }
+}
+
+/// Non-zero synapses per column of `m` (one pass over the stored ones).
+pub(super) fn column_counts(m: &SparseRows) -> Vec<usize> {
+    let mut counts = vec![0usize; m.ncols()];
+    for (_, c, w) in m.iter() {
+        if w != 0.0
+            && let Some(n) = counts.get_mut(c)
+        {
+            *n += 1;
+        }
+    }
+    counts
+}
+
+/// Load one snapshot matrix under `storage` (see [`load_recurrent_matrices`]):
+/// its dense array, or a placeholder of its row count and its sparse rows.
+pub(super) fn load_matrix(
+    name: &str,
+    m: Matrix2,
+    storage: WeightStorage,
+    dense_max_bytes: u64,
+) -> anyhow::Result<(Array2<f64>, Option<SparseRows>)> {
+    let (rows, cols) = (m.rows, m.cols);
+    let too_big = SparseRows::dense_bytes(rows, cols) > u128::from(dense_max_bytes);
+    let to_sparse = match storage {
+        WeightStorage::Dense => false,
+        WeightStorage::Sparse => true,
+        WeightStorage::Auto => m.csr.is_some() || too_big,
+    };
+    if !to_sparse {
+        return Ok((dense_from_snapshot_matrix(m)?, None));
+    }
+    let rows_sparse = match m.csr {
+        Some(csr) => SparseRows::from_csr(rows, cols, csr)
+            .map_err(|e| anyhow::anyhow!("invalid CSR in {name}: {e}"))?,
+        // Shape-only (a neuron-shard skeleton): no synapses.
+        None if m.data.is_empty() => SparseRows::zeros(rows, cols),
+        None => SparseRows::from_dense(&nd_from_mat_owned(m)?),
+    };
+    Ok((sparse_placeholder(rows_sparse.nrows()), Some(rows_sparse)))
+}
+
 /// Load the snapshot's recurrent matrices under `storage`: CSR is built
 /// straight into [`SparseRows`] (never densified) unless the network asks
 /// for dense storage.
@@ -117,27 +176,9 @@ pub(super) fn load_recurrent_matrices(
     let mut dense = Vec::with_capacity(matrices.len());
     let mut sparse = Vec::with_capacity(matrices.len());
     for (l, m) in matrices.into_iter().enumerate() {
-        let (rows, cols) = (m.rows, m.cols);
-        let too_big = SparseRows::dense_bytes(rows, cols) > u128::from(dense_max_bytes);
-        let to_sparse = match storage {
-            WeightStorage::Dense => false,
-            WeightStorage::Sparse => true,
-            WeightStorage::Auto => m.csr.is_some() || too_big,
-        };
-        if !to_sparse {
-            dense.push(dense_from_snapshot_matrix(m)?);
-            sparse.push(None);
-            continue;
-        }
-        let rows_sparse = match m.csr {
-            Some(csr) => SparseRows::from_csr(rows, cols, csr)
-                .map_err(|e| anyhow::anyhow!("invalid CSR in w_hh_rec[{l}]: {e}"))?,
-            // Shape-only (a neuron-shard skeleton): no synapses.
-            None if m.data.is_empty() => SparseRows::zeros(rows, cols),
-            None => SparseRows::from_dense(&nd_from_mat_owned(m)?),
-        };
-        dense.push(sparse_placeholder(rows_sparse.nrows()));
-        sparse.push(Some(rows_sparse));
+        let (d, sp) = load_matrix(&format!("w_hh_rec[{l}]"), m, storage, dense_max_bytes)?;
+        dense.push(d);
+        sparse.push(sp);
     }
     Ok((dense, sparse))
 }
@@ -164,6 +205,159 @@ impl Runner {
     #[inline]
     pub fn any_sparse_weights(&self) -> bool {
         self.sparse_rec.iter().any(Option::is_some)
+            || self.sparse_in.is_some()
+            || self.sparse_out.is_some()
+    }
+
+    /// Sparse storage of `m`, if it is sparse.
+    #[inline]
+    pub(super) fn sparse_of(&self, m: WeightMatrix) -> Option<&SparseRows> {
+        match m {
+            WeightMatrix::In => self.sparse_in.as_ref(),
+            WeightMatrix::Out => self.sparse_out.as_ref(),
+            WeightMatrix::Rec(l) => self.rec_sparse(l),
+            WeightMatrix::Fwd(_) | WeightMatrix::Bwd(_) => None,
+        }
+    }
+
+    /// Shape of `w_in` (hidden cells of the input layer x sensory
+    /// channels) in either storage.
+    #[inline]
+    pub fn in_dim(&self) -> (usize, usize) {
+        self.sparse_in
+            .as_ref()
+            .map_or(self.w_in.dim(), SparseRows::dim)
+    }
+
+    /// Shape of `w_out` (outputs x hidden cells of the output layer) in
+    /// either storage.
+    #[inline]
+    pub fn out_dim(&self) -> (usize, usize) {
+        self.sparse_out
+            .as_ref()
+            .map_or(self.w_out.dim(), SparseRows::dim)
+    }
+
+    /// `w_in` read by row, in either storage.
+    pub fn in_rows(&self) -> RowsRef<'_> {
+        match &self.sparse_in {
+            Some(m) => RowsRef::Sparse(m),
+            None => RowsRef::Dense(&self.w_in),
+        }
+    }
+
+    /// `w_out` read by row, in either storage.
+    pub fn out_rows(&self) -> RowsRef<'_> {
+        match &self.sparse_out {
+            Some(m) => RowsRef::Sparse(m),
+            None => RowsRef::Dense(&self.w_out),
+        }
+    }
+
+    /// `w_in[(j, i)]` in either storage (0 outside the matrix, as
+    /// `get(..).unwrap_or(0.0)` on the dense form).
+    #[inline]
+    pub fn in_weight(&self, j: usize, i: usize) -> f64 {
+        match &self.sparse_in {
+            Some(m) => m.get(j, i).unwrap_or(0.0),
+            None => self.w_in.get((j, i)).copied().unwrap_or(0.0),
+        }
+    }
+
+    /// `w_out[(k, j)]` in either storage (0 outside the matrix).
+    #[inline]
+    pub fn out_weight(&self, k: usize, j: usize) -> f64 {
+        match &self.sparse_out {
+            Some(m) => m.get(k, j).unwrap_or(0.0),
+            None => self.w_out.get((k, j)).copied().unwrap_or(0.0),
+        }
+    }
+
+    /// Write `w_in[(j, i)]` in either storage (inside the matrix only; a
+    /// zero removes a sparse synapse).
+    pub(super) fn set_in_weight(&mut self, j: usize, i: usize, w: f64) {
+        match &mut self.sparse_in {
+            Some(m) => {
+                if j < m.nrows() && i < m.ncols() {
+                    m.set(j, i, w);
+                }
+            }
+            None => {
+                if let Some(cell) = self.w_in.get_mut((j, i)) {
+                    *cell = w;
+                }
+            }
+        }
+    }
+
+    /// Write `w_out[(k, j)]` in either storage (inside the matrix only).
+    pub(super) fn set_out_weight(&mut self, k: usize, j: usize, w: f64) {
+        match &mut self.sparse_out {
+            Some(m) => {
+                if k < m.nrows() && j < m.ncols() {
+                    m.set(k, j, w);
+                }
+            }
+            None => {
+                if let Some(cell) = self.w_out.get_mut((k, j)) {
+                    *cell = w;
+                }
+            }
+        }
+    }
+
+    /// Stored sparse row `jw` of `w_in` (`None` for dense storage).
+    #[inline]
+    pub(super) fn sparse_in_row(&self, jw: usize) -> Option<&SparseRow> {
+        self.sparse_in.as_ref().map(|m| {
+            static EMPTY: SparseRow = SparseRow::EMPTY;
+            m.rows.get(jw).unwrap_or(&EMPTY)
+        })
+    }
+
+    /// Stored sparse row `kw` of `w_out` (`None` for dense storage).
+    #[inline]
+    pub(super) fn sparse_out_row(&self, kw: usize) -> Option<&SparseRow> {
+        self.sparse_out.as_ref().map(|m| {
+            static EMPTY: SparseRow = SparseRow::EMPTY;
+            m.rows.get(kw).unwrap_or(&EMPTY)
+        })
+    }
+
+    /// Graded drive of `events` (`(sensory channel, spike-equivalent
+    /// release)`) through `w_in` into `out` (the sensory ingress layer's
+    /// cells; on a partition-stored shard `row0` is the first stored row),
+    /// in either storage: the column walk of `add_graded_drive_rows`, or the
+    /// same sums from the stored synapses. Whether any synapse carried drive.
+    pub fn add_graded_drive_in(
+        &self,
+        row0: Option<usize>,
+        events: &[(usize, f64)],
+        out: &mut Array1<f64>,
+    ) -> bool {
+        match &self.sparse_in {
+            Some(m) => add_graded_drive_sparse(m, row0, events, out, None),
+            None => Self::add_graded_drive_rows(&self.w_in, row0, events, out),
+        }
+    }
+
+    /// Store `w_in` and `w_out` sparse (no-ops when they already are).
+    pub fn io_to_sparse(&mut self) {
+        if self.sparse_in.is_some() && self.sparse_out.is_some() {
+            return;
+        }
+        self.flush_connection_presence();
+        if self.sparse_in.is_none() {
+            let m = SparseRows::from_dense(&self.w_in);
+            self.w_in = sparse_placeholder(m.nrows());
+            self.sparse_in = Some(m);
+        }
+        if self.sparse_out.is_none() {
+            let m = SparseRows::from_dense(&self.w_out);
+            self.w_out = sparse_placeholder(m.nrows());
+            self.sparse_out = Some(m);
+        }
+        self.after_storage_change();
     }
 
     /// Shape of recurrent layer `l` in either storage.
@@ -184,10 +378,7 @@ impl Runner {
 
     /// Stored row `post` of recurrent layer `l` (`(pre, w)` ascending).
     pub fn rec_row(&self, l: usize, post: usize) -> RowView<'_> {
-        static EMPTY: SparseRow = SparseRow {
-            idx: Vec::new(),
-            w: Vec::new(),
-        };
+        static EMPTY: SparseRow = SparseRow::EMPTY;
         self.rec_rows(l)
             .map_or(RowView::Sparse(&EMPTY), |rows| rows.row(post))
     }
@@ -230,10 +421,7 @@ impl Runner {
     #[inline]
     pub(super) fn sparse_rec_row(&self, l: usize, jw: usize) -> Option<&SparseRow> {
         self.rec_sparse(l).map(|m| {
-            static EMPTY: SparseRow = SparseRow {
-                idx: Vec::new(),
-                w: Vec::new(),
-            };
+            static EMPTY: SparseRow = SparseRow::EMPTY;
             m.rows.get(jw).unwrap_or(&EMPTY)
         })
     }
@@ -295,11 +483,16 @@ impl Runner {
             return;
         }
         let max = u128::from(self.net.weight_storage_dense_max_bytes);
+        let wants = |(r, c): (usize, usize)| {
+            matches!(storage, WeightStorage::Sparse) || SparseRows::dense_bytes(r, c) > max
+        };
         for l in 0..self.w_hh_rec.len() {
-            let (r, c) = self.w_hh_rec[l].dim();
-            if matches!(storage, WeightStorage::Sparse) || SparseRows::dense_bytes(r, c) > max {
+            if wants(self.w_hh_rec[l].dim()) {
                 self.rec_to_sparse(l);
             }
+        }
+        if wants(self.w_in.dim()) || wants(self.w_out.dim()) {
+            self.io_to_sparse();
         }
     }
 
@@ -321,6 +514,8 @@ impl Runner {
         self.sparse_rec
             .iter()
             .flatten()
+            .chain(self.sparse_in.iter())
+            .chain(self.sparse_out.iter())
             .map(SparseRows::heap_bytes)
             .sum()
     }
@@ -335,10 +530,20 @@ impl Runner {
     /// Snapshot of sparse layer `l`'s presence counters, pending steps
     /// included, as CSR.
     pub(super) fn sparse_presence_snapshot(&self, l: usize) -> Option<Matrix2U32> {
-        let weights = self.rec_sparse(l)?;
-        let counters = self.conn_presence_rec.get(l)?;
+        self.sparse_presence_snapshot_of(WeightMatrix::Rec(l))
+    }
+
+    /// [`Self::sparse_presence_snapshot`] of any sparse matrix.
+    pub(super) fn sparse_presence_snapshot_of(&self, m: WeightMatrix) -> Option<Matrix2U32> {
+        let weights = self.sparse_of(m)?;
+        let counters = match m {
+            WeightMatrix::In => Some(&self.conn_presence_in),
+            WeightMatrix::Out => Some(&self.conn_presence_out),
+            WeightMatrix::Rec(l) => self.conn_presence_rec.get(l),
+            WeightMatrix::Fwd(_) | WeightMatrix::Bwd(_) => None,
+        }?;
         let ledger = &self.slow_maintenance.presence;
-        let csr: Csr<u32> = match ledger.track(WeightMatrix::Rec(l)) {
+        let csr: Csr<u32> = match ledger.track(m) {
             Some(track) => track.effective_sparse_csr(weights, counters, ledger.clock),
             None => counters.to_csr(),
         };
@@ -350,10 +555,10 @@ impl Runner {
         })
     }
 
-    /// Credit the presence of sparse layer `l` (`rows`: those rows only).
+    /// Credit the presence of sparse matrix `m` (`rows`: those rows only).
     pub(super) fn flush_sparse_presence(
         ledger: &mut PresenceLedger,
-        l: usize,
+        m: WeightMatrix,
         weights: &SparseRows,
         counters: &mut PresenceCounts,
         rows: Option<&[usize]>,
@@ -362,7 +567,7 @@ impl Runner {
     ) {
         let clock = ledger.clock;
         let initialised = ledger.initialised;
-        let track = ledger.slot(WeightMatrix::Rec(l)).get_or_insert_with(|| {
+        let track = ledger.slot(m).get_or_insert_with(|| {
             if initialised {
                 PresenceTrack::default()
             } else {
@@ -372,6 +577,26 @@ impl Runner {
         if credit {
             track.flush_sparse(weights, counters, clock, rows, parallel);
         }
+    }
+
+    /// Upper bound on the synapses a morphology build routes: every dense
+    /// matrix entry plus every stored sparse synapse.
+    #[cfg(all(feature = "morpho", feature = "growth3d"))]
+    pub(super) fn morpho_synapse_upper_bound(&self) -> usize {
+        let dense = self.w_in.len()
+            + self.w_out.len()
+            + self.w_hh_fwd.iter().map(|m| m.len()).sum::<usize>()
+            + self.w_hh_bwd.iter().map(|m| m.len()).sum::<usize>()
+            + self.w_hh_rec.iter().map(|m| m.len()).sum::<usize>();
+        let sparse: usize = self
+            .sparse_rec
+            .iter()
+            .flatten()
+            .chain(self.sparse_in.iter())
+            .chain(self.sparse_out.iter())
+            .map(SparseRows::nnz)
+            .sum();
+        dense + sparse
     }
 
     /// Synapses (`|w| > 1e-8`) of recurrent layer `l`.
@@ -444,8 +669,8 @@ pub(super) fn add_graded_drive_sparse(
     let rows = row0..row0 + w.nrows();
     let row_add = |o: &mut f64, mut oi: Option<&mut f64>, row: &SparseRow| -> bool {
         let mut any = false;
-        for (&c, &wv) in row.idx.iter().zip(&row.w) {
-            let e = e_of[c as usize];
+        for (c, wv) in row.stored() {
+            let e = e_of[c];
             if e != 0.0 && wv != 0.0 {
                 match oi.as_deref_mut() {
                     Some(dst) if wv < 0.0 => *dst += wv * e,
@@ -543,7 +768,7 @@ impl Runner {
         };
         newborn.push(j_new, v3);
         m.rows.push(newborn);
-        m.cols = old + 1;
+        m.resize(old + 1, old + 1);
         self.w_hh_rec[l] = sparse_placeholder(old + 1);
     }
 
@@ -559,34 +784,52 @@ impl Runner {
     }
 }
 
-/// One shard's incoming rows of a recurrent layer, in the layer's storage
+/// One shard's incoming rows of a weight matrix, in the matrix's storage
 /// (partitioned neuron-shard storage, see `install_shard_rows_with`).
-#[derive(Clone, Debug)]
-pub enum RecShardRows {
-    Dense(Array2<f64>),
-    Sparse(SparseRows),
-}
+pub use crate::aarnn::sparse::OwnedRows as RecShardRows;
 
-impl RecShardRows {
-    pub fn dim(&self) -> (usize, usize) {
-        match self {
-            Self::Dense(m) => m.dim(),
-            Self::Sparse(m) => m.dim(),
-        }
+/// Rows `range` of a matrix in its storage (clamped to the stored rows).
+/// A sparse matrix copies only those rows' synapses.
+fn shard_rows_of(
+    dense: &Array2<f64>,
+    sparse: Option<&SparseRows>,
+    range: &std::ops::Range<usize>,
+) -> RecShardRows {
+    if let Some(m) = sparse {
+        let rows = range.start.min(m.nrows())..range.end.min(m.nrows());
+        return RecShardRows::Sparse(m.slice_rows(rows));
     }
+    let rows = range.start.min(dense.nrows())..range.end.min(dense.nrows());
+    RecShardRows::Dense(dense.slice(s![rows, ..]).to_owned())
 }
 
 impl Runner {
     /// Rows `range` of recurrent layer `l` in its storage (clamped to the
     /// stored rows). A sparse layer copies only those rows' synapses.
     pub fn rec_shard_rows(&self, l: usize, range: &std::ops::Range<usize>) -> RecShardRows {
-        if let Some(m) = self.rec_sparse(l) {
-            let rows = range.start.min(m.nrows())..range.end.min(m.nrows());
-            return RecShardRows::Sparse(m.slice_rows(rows));
-        }
-        let m = &self.w_hh_rec[l];
-        let rows = range.start.min(m.nrows())..range.end.min(m.nrows());
-        RecShardRows::Dense(m.slice(s![rows, ..]).to_owned())
+        shard_rows_of(&self.w_hh_rec[l], self.rec_sparse(l), range)
+    }
+
+    /// Rows `range` of `w_in` in its storage (see [`Self::rec_shard_rows`]).
+    pub fn in_shard_rows(&self, range: &std::ops::Range<usize>) -> RecShardRows {
+        shard_rows_of(&self.w_in, self.sparse_in.as_ref(), range)
+    }
+
+    /// Rows `range` of `w_out` in its storage (see [`Self::rec_shard_rows`]).
+    pub fn out_shard_rows(&self, range: &std::ops::Range<usize>) -> RecShardRows {
+        shard_rows_of(&self.w_out, self.sparse_out.as_ref(), range)
+    }
+
+    /// Install `w_in`'s and `w_out`'s shard rows in their storage.
+    pub(super) fn install_io_shard_rows(&mut self, w_in: RecShardRows, w_out: RecShardRows) {
+        (self.w_in, self.sparse_in) = match w_in {
+            RecShardRows::Dense(m) => (m, None),
+            RecShardRows::Sparse(m) => (sparse_placeholder(m.nrows()), Some(m)),
+        };
+        (self.w_out, self.sparse_out) = match w_out {
+            RecShardRows::Dense(m) => (m, None),
+            RecShardRows::Sparse(m) => (sparse_placeholder(m.nrows()), Some(m)),
+        };
     }
 
     /// Install recurrent layer `l`'s shard rows in their storage.
@@ -604,5 +847,379 @@ impl Runner {
                 self.sparse_rec[l] = Some(m);
             }
         }
+    }
+}
+
+/// Presynaptic indices a step loop visits for one row: every index of a
+/// dense row (the dense loop, unchanged), or the stored synapses of a
+/// sparse row in ascending order (the dense loop minus its exact `+0.0`
+/// terms).
+pub(super) enum PreIter<'a> {
+    Range(std::ops::Range<usize>),
+    Cols(std::slice::Iter<'a, u32>),
+}
+
+impl Iterator for PreIter<'_> {
+    type Item = usize;
+    #[inline]
+    fn next(&mut self) -> Option<usize> {
+        match self {
+            Self::Range(r) => r.next(),
+            Self::Cols(c) => c.next().map(|&c| c as usize),
+        }
+    }
+}
+
+impl Runner {
+    /// Sensory channels the step visits for stored `w_in` row `jw`
+    /// (`0..n` for dense storage).
+    #[inline]
+    pub(super) fn sensory_pre(&self, jw: usize, n: usize) -> PreIter<'_> {
+        match self.sparse_in_row(jw) {
+            Some(row) => PreIter::Cols(
+                row.cols()[..row.cols().partition_point(|&c| (c as usize) < n)].iter(),
+            ),
+            None => PreIter::Range(0..n),
+        }
+    }
+
+    /// Hidden cells the step visits for stored `w_out` row `kw` (`0..n`
+    /// for dense storage).
+    #[inline]
+    pub(super) fn output_pre(&self, kw: usize, n: usize) -> PreIter<'_> {
+        match self.sparse_out_row(kw) {
+            Some(row) => PreIter::Cols(
+                row.cols()[..row.cols().partition_point(|&c| (c as usize) < n)].iter(),
+            ),
+            None => PreIter::Range(0..n),
+        }
+    }
+}
+
+/// Dense copy of columns `0..n` of `row` (zeros where no synapse is
+/// stored), for the growth code that walks a row by column.
+fn dense_row(row: Option<&SparseRow>, n: usize) -> Vec<f64> {
+    let mut out = vec![0.0; n];
+    if let Some(row) = row {
+        for (c, w) in row.stored() {
+            if let Some(cell) = out.get_mut(c) {
+                *cell = w;
+            }
+        }
+    }
+    out
+}
+
+/// Keep the synapses of `m` inside `keep` (rows x columns), then give it
+/// shape `dim`: the copy a growth step makes into its zeroed new matrix.
+fn keep_then_resize(m: &mut SparseRows, keep: (usize, usize), dim: (usize, usize)) {
+    m.resize(keep.0.min(m.nrows()), keep.1.min(m.ncols()));
+    m.resize(dim.0, dim.1);
+}
+
+/// Sparse `w_in` and `w_out` growth: each function is the dense block it
+/// names, with the same random draws in the same order, without the dense
+/// copy of the whole matrix. A newborn's row (`w_in`) or column (`w_out`)
+/// is built densely (`S` or `O` values) and stored sparse.
+#[cfg(feature = "growth3d")]
+impl Runner {
+    /// `spawn_neuron_l0`'s `w_in` block (sensory input targets layer 0):
+    /// newborn `j_new = old_h` of `old_h + 1` cells, parent `parent_j`.
+    pub(super) fn spawn_sparse_in_l0(&mut self, parent_j: usize, old_h: usize, s: usize) {
+        let j_new = old_h;
+        let aarnn_active = matches!(self.neuron_model, NeuronModel::Aarnn)
+            || matches!(self.learning, Learning::Aarnn);
+        let room = self.sensory_recipient_room();
+        let in_scale = self.growth_input_scale();
+        let (w_min, w_max) = (self.stdp.w_min, self.stdp.w_max);
+        let Some(m) = self.sparse_in.as_ref() else {
+            return;
+        };
+        let parent = dense_row(m.rows.get(parent_j), s.min(m.ncols()));
+        let parent = {
+            let mut p = parent;
+            p.resize(s, 0.0);
+            p
+        };
+        let mut parent_out = parent.clone();
+        let mut newborn = vec![0.0; s];
+        if aarnn_active {
+            if self.net.growth_inherit_sensory_inputs {
+                for i in 0..s {
+                    let w_par = parent[i];
+                    if w_par != 0.0 {
+                        let jitter = 0.5 + fastrand::f64();
+                        newborn[i] = w_par * in_scale * jitter;
+                    }
+                }
+            }
+            // A sensory channel is free when no older cell receives it.
+            let mut connected = vec![false; s];
+            for row in m.rows.iter().take(old_h) {
+                for (c, w) in row.stored() {
+                    if w != 0.0
+                        && let Some(f) = connected.get_mut(c)
+                    {
+                        *f = true;
+                    }
+                }
+            }
+            let (hx, hy, hz) = match self.topo.layers.first() {
+                Some(layer0) if j_new < layer0.len() => {
+                    (layer0[j_new].x, layer0[j_new].y, layer0[j_new].z)
+                }
+                _ => (0.0, 0.0, 0.0),
+            };
+            let mut best_i_any: Option<usize> = None;
+            let mut best_d_any = f32::MAX;
+            let mut best_i_free: Option<usize> = None;
+            let mut best_d_free = f32::MAX;
+            for (i, &conn) in connected.iter().enumerate() {
+                let Some(snode) = self.topo.sensory_nodes.get(i) else {
+                    nm_log!(
+                        "[error] Out of bounds: sensory_nodes[{}], len={}",
+                        i,
+                        self.topo.sensory_nodes.len()
+                    );
+                    continue;
+                };
+                let (dx, dy, dz) = (snode.x - hx, snode.y - hy, snode.z - hz);
+                let d = (dx * dx + dy * dy + dz * dz).sqrt();
+                if d < best_d_any {
+                    best_d_any = d;
+                    best_i_any = Some(i);
+                }
+                if !conn && d < best_d_free {
+                    best_d_free = d;
+                    best_i_free = Some(i);
+                }
+            }
+            let attach = if self.net.growth_inherit_sensory_inputs || !room {
+                None
+            } else {
+                best_i_free.or(best_i_any)
+            };
+            if let Some(pick) = attach {
+                let w = ((fastrand::f64() * 0.3 + 0.1) * in_scale).clamp(w_min, w_max);
+                if let Some(cell) = newborn.get_mut(pick) {
+                    *cell = w;
+                }
+            }
+        } else {
+            let mut migrated = 0;
+            for i in 0..s {
+                let w_old = parent[i];
+                if room && fastrand::f32() < self.net.migrate_in_prob.clamp(0.0, 1.0) {
+                    let alpha = 0.4 + 0.2 * fastrand::f32();
+                    let w_new = (alpha as f64) * w_old;
+                    parent_out[i] = ((1.0 - alpha as f64) * w_old).clamp(w_min, w_max);
+                    newborn[i] = w_new.clamp(w_min, w_max);
+                    migrated += 1;
+                } else {
+                    let val = if room && fastrand::f32() < self.net.p_in as f32 {
+                        (fastrand::f64() * 0.2 + 0.05) * self.net.growth_new_synapse_scale
+                    } else {
+                        0.0
+                    };
+                    newborn[i] = val.clamp(w_min, w_max);
+                }
+            }
+            if migrated > 0 && std::env::var("NM_TRACE").ok().as_deref() == Some("1") {
+                nm_log!(
+                    "[trace] {} input synapses migrated from hidden 0:{} to new hidden 0:{}",
+                    migrated,
+                    parent_j,
+                    j_new
+                );
+            }
+        }
+        self.store_sparse_in_spawn(parent_j, &parent_out, j_new, &newborn, old_h, s);
+    }
+
+    /// `spawn_neuron_in_layer`'s `w_in` block (layer `l` is the sensory
+    /// target): newborn `j_new = old_n`.
+    pub(super) fn spawn_sparse_in_layer(
+        &mut self,
+        l: usize,
+        parent_j: usize,
+        old_n: usize,
+        s: usize,
+    ) {
+        let j_new = old_n;
+        let room = self.sensory_recipient_room();
+        let (w_min, w_max) = (self.stdp.w_min, self.stdp.w_max);
+        let Some(m) = self.sparse_in.as_ref() else {
+            return;
+        };
+        let (rows0, cols0) = m.dim();
+        let mut parent = dense_row(m.rows.get(parent_j), s.min(cols0));
+        parent.resize(s, 0.0);
+        // The copy keeps rows below old_n only.
+        let mut parent_out = if parent_j < old_n.min(rows0) {
+            parent.clone()
+        } else {
+            vec![0.0; s]
+        };
+        let mut newborn = vec![0.0; s];
+        let mut migrated_in = 0;
+        for i in 0..s {
+            if parent_j < rows0 && i < cols0 {
+                let w_old = parent[i];
+                if room && fastrand::f32() < self.net.migrate_in_prob.clamp(0.0, 1.0) {
+                    let a = 0.4 + 0.2 * fastrand::f32();
+                    let w_new = (a as f64) * w_old;
+                    parent_out[i] = ((1.0 - a as f64) * w_old).clamp(w_min, w_max);
+                    newborn[i] = w_new.clamp(w_min, w_max);
+                    migrated_in += 1;
+                } else {
+                    parent_out[i] = w_old;
+                    let val = if room && fastrand::f32() < self.net.p_in as f32 {
+                        (fastrand::f64() * 0.2 + 0.05) * self.net.growth_new_synapse_scale
+                    } else {
+                        0.0
+                    };
+                    newborn[i] = val.clamp(w_min, w_max);
+                }
+            }
+        }
+        if migrated_in > 0 && std::env::var("NM_TRACE").ok().as_deref() == Some("1") {
+            nm_log!(
+                "[trace] {} input synapses migrated from hidden {}:{} to new hidden {}:{}",
+                migrated_in,
+                l,
+                parent_j,
+                l,
+                j_new
+            );
+        }
+        self.store_sparse_in_spawn(parent_j, &parent_out, j_new, &newborn, old_n, s);
+    }
+
+    /// `spawn_neuron_into_next_layer`'s `w_in` block (the target layer is
+    /// the sensory target): newborn `j_new = old_n` with random inputs.
+    pub(super) fn spawn_sparse_in_next(&mut self, old_n: usize, s: usize) {
+        let room = self.sensory_recipient_room();
+        let (w_min, w_max) = (self.stdp.w_min, self.stdp.w_max);
+        let mut newborn = vec![0.0; s];
+        for cell in newborn.iter_mut() {
+            let val = if room && fastrand::f32() < self.net.p_in as f32 {
+                (fastrand::f64() * 0.2 + 0.05) * self.net.growth_new_synapse_scale
+            } else {
+                0.0
+            };
+            *cell = val.clamp(w_min, w_max);
+        }
+        let Some(m) = self.sparse_in.as_mut() else {
+            return;
+        };
+        keep_then_resize(m, (old_n, s), (old_n + 1, s));
+        m.rows[old_n] = SparseRow::from_dense(&newborn);
+        self.w_in = sparse_placeholder(old_n + 1);
+    }
+
+    /// Store a `w_in` spawn: the rows below `old_n` and columns below `s`
+    /// kept, the parent's row and the newborn's row `j_new` written.
+    fn store_sparse_in_spawn(
+        &mut self,
+        parent_j: usize,
+        parent: &[f64],
+        j_new: usize,
+        newborn: &[f64],
+        old_n: usize,
+        s: usize,
+    ) {
+        let Some(m) = self.sparse_in.as_mut() else {
+            return;
+        };
+        let rows = old_n + 1;
+        keep_then_resize(m, (old_n, s), (rows, s));
+        if parent_j < rows && parent_j != j_new {
+            m.rows[parent_j] = SparseRow::from_dense(parent);
+        }
+        if j_new < rows {
+            m.rows[j_new] = SparseRow::from_dense(newborn);
+        }
+        self.w_in = sparse_placeholder(rows);
+    }
+
+    /// `spawn_neuron_l0`'s and `spawn_neuron_in_layer`'s `w_out` block (the
+    /// spawning layer feeds the outputs): column `j_new = old_n` added,
+    /// parent column `parent_j` migrated. `bounded`: the draws are taken
+    /// only for outputs and a parent inside the old matrix
+    /// (`spawn_neuron_in_layer`).
+    pub(super) fn spawn_sparse_out_col(
+        &mut self,
+        parent_j: usize,
+        old_n: usize,
+        o: usize,
+        bounded: bool,
+    ) {
+        let j_new = old_n;
+        let (w_min, w_max) = (self.stdp.w_min, self.stdp.w_max);
+        let migrate_p = self.net.migrate_out_prob.clamp(0.0, 1.0);
+        let p_out = self.net.p_out as f32;
+        let scale = self.net.growth_new_synapse_scale;
+        let Some(m) = self.sparse_out.as_mut() else {
+            return;
+        };
+        let (rows0, cols0) = m.dim();
+        let old_parent: Vec<f64> = (0..o).map(|k| m.get(k, parent_j).unwrap_or(0.0)).collect();
+        keep_then_resize(m, (o, old_n), (o, old_n + 1));
+        let mut migrated_out = 0;
+        for (k, &w_old) in old_parent.iter().enumerate() {
+            if bounded && !(k < rows0 && parent_j < cols0) {
+                continue;
+            }
+            if fastrand::f32() < migrate_p {
+                let beta = 0.4 + 0.2 * fastrand::f32();
+                let w_new = (beta as f64) * w_old;
+                let w_par = ((1.0 - beta as f64) * w_old).clamp(w_min, w_max);
+                m.set(k, parent_j, w_par);
+                m.set(k, j_new, w_new.clamp(w_min, w_max));
+                migrated_out += 1;
+            } else {
+                m.set(k, parent_j, w_old);
+                let val = if fastrand::f32() < p_out {
+                    (fastrand::f64() * 0.2 + 0.05) * scale
+                } else {
+                    0.0
+                };
+                m.set(k, j_new, val.clamp(w_min, w_max));
+            }
+        }
+        if migrated_out > 0 && std::env::var("NM_TRACE").ok().as_deref() == Some("1") {
+            nm_log!(
+                "[trace] {} output synapses migrated from hidden cell {} to new cell {}",
+                migrated_out,
+                parent_j,
+                j_new
+            );
+        }
+        self.w_out = sparse_placeholder(o);
+    }
+
+    /// `spawn_neuron_into_next_layer`'s `w_out` block: a column for the
+    /// newborn of the output layer (`need_cols` cells) with random inputs.
+    pub(super) fn spawn_sparse_out_next(&mut self, need_cols: usize, o: usize) {
+        let (w_min, w_max) = (self.stdp.w_min, self.stdp.w_max);
+        let p_out = self.net.p_out as f32;
+        let scale = self.net.growth_new_synapse_scale;
+        let Some(m) = self.sparse_out.as_mut() else {
+            return;
+        };
+        let old_cols = m.ncols();
+        if need_cols <= old_cols {
+            return;
+        }
+        keep_then_resize(m, (o, old_cols), (o, need_cols));
+        for k in 0..o {
+            let val = if fastrand::f32() < p_out {
+                (fastrand::f64() * 0.2 + 0.05) * scale
+            } else {
+                0.0
+            };
+            m.set(k, need_cols - 1, val.clamp(w_min, w_max));
+        }
+        self.w_out = sparse_placeholder(o);
     }
 }

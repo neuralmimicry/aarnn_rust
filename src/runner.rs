@@ -2448,6 +2448,10 @@ pub struct Runner {
     /// Row-sparse storage of recurrent layers (`Some` = layer `l` is sparse
     /// and `w_hh_rec[l]` is an `(H, 0)` placeholder); see `runner/sparse.rs`.
     pub sparse_rec: Vec<Option<crate::aarnn::sparse::SparseRows>>,
+    /// Row-sparse `w_in` (`Some`: `w_in` is an `(H_in, 0)` placeholder).
+    pub sparse_in: Option<crate::aarnn::sparse::SparseRows>,
+    /// Row-sparse `w_out` (`Some`: `w_out` is an `(O, 0)` placeholder).
+    pub sparse_out: Option<crate::aarnn::sparse::SparseRows>,
 
     // State
     /// Current simulation step counter (incremented each call to `step`).
@@ -4798,7 +4802,7 @@ impl Runner {
         {
             // A partition-stored shard holds rows from its first output.
             let row = output.wrapping_sub(self.shard_output_row_offset());
-            let weight = self.w_out.get((row, hidden)).copied().unwrap_or(0.0);
+            let weight = self.out_weight(row, hidden);
             if weight.abs() <= 1.0e-12 {
                 continue;
             }
@@ -5392,6 +5396,16 @@ impl Runner {
             return None;
         }
         let mut raw = Array1::<f64>::zeros(self.v_o.len());
+        if let Some(m) = &self.sparse_out {
+            return sparse::add_graded_drive_sparse(
+                m,
+                self.shard_output_rows_stored_from(),
+                &self.graded_events_h(out_l),
+                &mut raw,
+                None,
+            )
+            .then_some(raw);
+        }
         Self::add_graded_drive_rows(
             &self.w_out,
             self.shard_output_rows_stored_from(),
@@ -5762,7 +5776,7 @@ impl Runner {
         #[cfg(feature = "growth3d")]
         {
             !self.topo.sensory_nodes.is_empty()
-                && self.topo.sensory_nodes.len() == self.w_in.ncols()
+                && self.topo.sensory_nodes.len() == self.in_dim().1
                 && self
                     .topo
                     .sensory_nodes
@@ -5831,7 +5845,7 @@ impl Runner {
         Some(DaleColumnMasks {
             strictness,
             max_abs_w,
-            w_in: mask(WeightMatrix::In, self.w_in.ncols()),
+            w_in: mask(WeightMatrix::In, self.in_dim().1),
             fwd: (0..self.w_hh_fwd.len())
                 .map(|l| mask(WeightMatrix::Fwd(l), self.w_hh_fwd[l].ncols()))
                 .collect(),
@@ -5841,7 +5855,7 @@ impl Runner {
             rec: (0..self.w_hh_rec.len())
                 .map(|l| mask(WeightMatrix::Rec(l), self.rec_dim(l).1))
                 .collect(),
-            out: mask(WeightMatrix::Out, self.w_out.ncols()),
+            out: mask(WeightMatrix::Out, self.out_dim().1),
         })
     }
 
@@ -5950,6 +5964,23 @@ impl Runner {
         self.mark_cl_weight_matrices_dirty();
     }
 
+    /// The sparse weights and presence counters of one matrix, if it is
+    /// stored sparse.
+    fn sparse_presence_pair_mut(
+        &mut self,
+        m: WeightMatrix,
+    ) -> Option<(&crate::aarnn::sparse::SparseRows, &mut PresenceCounts)> {
+        match m {
+            WeightMatrix::In => Some((self.sparse_in.as_ref()?, &mut self.conn_presence_in)),
+            WeightMatrix::Out => Some((self.sparse_out.as_ref()?, &mut self.conn_presence_out)),
+            WeightMatrix::Rec(l) => Some((
+                self.sparse_rec.get(l)?.as_ref()?,
+                self.conn_presence_rec.get_mut(l)?,
+            )),
+            WeightMatrix::Fwd(_) | WeightMatrix::Bwd(_) => None,
+        }
+    }
+
     /// The weights and presence counters of one matrix.
     fn presence_pair_mut(
         &mut self,
@@ -5988,12 +6019,9 @@ impl Runner {
         let mut ledger = std::mem::take(&mut self.slow_maintenance.presence);
         for m in self.weight_matrix_ids() {
             let own = owned.contains(m);
-            if let WeightMatrix::Rec(l) = m
-                && let (Some(Some(w)), Some(c)) =
-                    (self.sparse_rec.get(l), self.conn_presence_rec.get_mut(l))
-            {
+            if let Some((w, c)) = self.sparse_presence_pair_mut(m) {
                 let parallel = crate::aarnn::maintenance::sparse_parallel(par, w);
-                Self::flush_sparse_presence(&mut ledger, l, w, c, None, own, parallel);
+                Self::flush_sparse_presence(&mut ledger, m, w, c, None, own, parallel);
                 continue;
             }
             if let Some((w, c)) = self.presence_pair_mut(m) {
@@ -6024,11 +6052,8 @@ impl Runner {
                 .map(|(_, r)| *r)
                 .collect();
             i += rows.len();
-            if let WeightMatrix::Rec(l) = m
-                && let (Some(Some(w)), Some(c)) =
-                    (self.sparse_rec.get(l), self.conn_presence_rec.get_mut(l))
-            {
-                Self::flush_sparse_presence(&mut ledger, l, w, c, Some(&rows), true, false);
+            if let Some((w, c)) = self.sparse_presence_pair_mut(m) {
+                Self::flush_sparse_presence(&mut ledger, m, w, c, Some(&rows), true, false);
                 continue;
             }
             if let Some((w, c)) = self.presence_pair_mut(m) {
@@ -6047,7 +6072,10 @@ impl Runner {
             clock,
             flushed: clock,
             initialised: true,
-            w_in: track(&self.w_in),
+            w_in: match &self.sparse_in {
+                Some(m) => Some(PresenceTrack::from_sparse(m, clock)),
+                None => track(&self.w_in),
+            },
             fwd: self.w_hh_fwd.iter().map(track).collect(),
             bwd: self.w_hh_bwd.iter().map(track).collect(),
             rec: (0..self.w_hh_rec.len())
@@ -6056,7 +6084,10 @@ impl Runner {
                     None => track(&self.w_hh_rec[l]),
                 })
                 .collect(),
-            out: track(&self.w_out),
+            out: match &self.sparse_out {
+                Some(m) => Some(PresenceTrack::from_sparse(m, clock)),
+                None => track(&self.w_out),
+            },
         };
         self.slow_maintenance.written_rows.clear();
         self.slow_maintenance.steps_since_pass = 0;
@@ -6145,8 +6176,12 @@ impl Runner {
         Vec<Array2<u32>>,
         Array2<u32>,
     ) {
-        let p_in =
-            self.effective_presence_matrix(&self.conn_presence_in, &self.w_in, WeightMatrix::In);
+        // A sparse matrix's counters are taken as CSR by the snapshot.
+        let p_in = if self.sparse_in.is_some() {
+            Array2::zeros((0, 0))
+        } else {
+            self.effective_presence_matrix(&self.conn_presence_in, &self.w_in, WeightMatrix::In)
+        };
         let p_fwd = self
             .conn_presence_fwd
             .iter()
@@ -6176,8 +6211,11 @@ impl Runner {
                 None => c.to_dense(),
             })
             .collect();
-        let p_out =
-            self.effective_presence_matrix(&self.conn_presence_out, &self.w_out, WeightMatrix::Out);
+        let p_out = if self.sparse_out.is_some() {
+            Array2::zeros((0, 0))
+        } else {
+            self.effective_presence_matrix(&self.conn_presence_out, &self.w_out, WeightMatrix::Out)
+        };
         (p_in, p_fwd, p_bwd, p_rec, p_out)
     }
 
@@ -6201,8 +6239,15 @@ impl Runner {
             let parallel = par.for_matrix(mat);
             enforce_dale_cols_with_mask_par(mat, mask, s, m, parallel);
         };
+        let sparse_pass = |sm: &mut crate::aarnn::sparse::SparseRows, mask: &[bool]| {
+            let parallel = crate::aarnn::maintenance::sparse_parallel(par, sm);
+            crate::aarnn::maintenance::enforce_dale_sparse_with_mask_par(sm, mask, s, m, parallel);
+        };
         if owned.w_in {
-            pass(&mut self.w_in, &masks.w_in);
+            match self.sparse_in.as_mut() {
+                Some(sm) => sparse_pass(sm, &masks.w_in),
+                None => pass(&mut self.w_in, &masks.w_in),
+            }
         }
         for ((mat, mask), own) in self.w_hh_fwd.iter_mut().zip(&masks.fwd).zip(&owned.fwd) {
             if *own {
@@ -6225,17 +6270,15 @@ impl Runner {
                 continue;
             }
             match self.sparse_rec.get_mut(l).and_then(Option::as_mut) {
-                Some(sm) => {
-                    let parallel = crate::aarnn::maintenance::sparse_parallel(par, sm);
-                    crate::aarnn::maintenance::enforce_dale_sparse_with_mask_par(
-                        sm, mask, s, m, parallel,
-                    );
-                }
+                Some(sm) => sparse_pass(sm, mask),
                 None => pass(mat, mask),
             }
         }
         if owned.out {
-            pass(&mut self.w_out, &masks.out);
+            match self.sparse_out.as_mut() {
+                Some(sm) => sparse_pass(sm, &masks.out),
+                None => pass(&mut self.w_out, &masks.out),
+            }
         }
         // The pass rewrote the host matrices: the device copies (device
         // plasticity learns on them and writes them back) are stale.
@@ -6270,17 +6313,20 @@ impl Runner {
         for (mat, mask) in self.w_hh_rec.iter().zip(&masks.rec) {
             n += count(mat, mask);
         }
-        for l in self.sparse_rec_layers() {
-            n += self
-                .rec_sparse(l)
-                .into_iter()
+        let count_sparse = |sm: Option<&crate::aarnn::sparse::SparseRows>, mask: &[bool]| {
+            sm.into_iter()
                 .flat_map(|sm| sm.iter())
                 .filter(|&(_, i, w)| {
-                    let inhibitory = masks.rec[l].get(i).copied().unwrap_or(false);
+                    let inhibitory = mask.get(i).copied().unwrap_or(false);
                     (inhibitory && w > 0.0) || (!inhibitory && w < 0.0) || w.abs() > limit
                 })
-                .count();
+                .count()
+        };
+        for l in self.sparse_rec_layers() {
+            n += count_sparse(self.rec_sparse(l), &masks.rec[l]);
         }
+        n += count_sparse(self.sparse_in.as_ref(), &masks.w_in);
+        n += count_sparse(self.sparse_out.as_ref(), &masks.out);
         n + count(&self.w_out, &masks.out)
     }
 
@@ -6349,6 +6395,8 @@ impl Runner {
             });
             let sparse = match m {
                 WeightMatrix::Rec(l) => self.sparse_rec.get_mut(l).and_then(Option::as_mut),
+                WeightMatrix::In => self.sparse_in.as_mut(),
+                WeightMatrix::Out => self.sparse_out.as_mut(),
                 _ => None,
             };
             let changed = match sparse {
@@ -8588,6 +8636,8 @@ impl Runner {
             w_hh_rec: built.w_hh_rec,
             w_out: built.w_out,
             sparse_rec: Vec::new(),
+            sparse_in: None,
+            sparse_out: None,
             t: 0,
             t_ms: 0.0,
             v_h,
@@ -9023,11 +9073,7 @@ impl Runner {
         #[cfg(all(feature = "morpho", feature = "growth3d"))]
         {
             let rt_policy = realtime_ipc_policy();
-            let morpho_synapse_upper_bound = this.w_in.len()
-                + this.w_out.len()
-                + this.w_hh_fwd.iter().map(|m| m.len()).sum::<usize>()
-                + this.w_hh_bwd.iter().map(|m| m.len()).sum::<usize>()
-                + this.w_hh_rec.iter().map(|m| m.len()).sum::<usize>();
+            let morpho_synapse_upper_bound = this.morpho_synapse_upper_bound();
             let rt_force_morpho_off = rt_policy.enabled
                 && morpho_synapse_upper_bound > rt_policy.morpho_safe_max_synapses;
             if rt_policy.disable_morpho || rt_force_morpho_off {
@@ -9244,7 +9290,10 @@ impl Runner {
             } else {
                 None
             },
-            w_in: mat_from_nd(&self.w_in),
+            w_in: match &self.sparse_in {
+                Some(m) => sparse::snapshot_matrix_of_sparse(m),
+                None => mat_from_nd(&self.w_in),
+            },
             w_hh_fwd: self.w_hh_fwd.iter().map(mat_from_nd).collect(),
             w_hh_bwd: self.w_hh_bwd.iter().map(mat_from_nd).collect(),
             w_hh_rec: (0..self.w_hh_rec.len())
@@ -9253,9 +9302,15 @@ impl Runner {
                     None => mat_from_nd(&self.w_hh_rec[l]),
                 })
                 .collect(),
-            w_out: mat_from_nd(&self.w_out),
+            w_out: match &self.sparse_out {
+                Some(m) => sparse::snapshot_matrix_of_sparse(m),
+                None => mat_from_nd(&self.w_out),
+            },
             w_gap: self.w_gap.iter().map(mat_from_nd).collect(),
-            p_in: Some(mat_from_nd_u32_owned(p_in)),
+            p_in: Some(
+                self.sparse_presence_snapshot_of(WeightMatrix::In)
+                    .unwrap_or_else(|| mat_from_nd_u32_owned(p_in)),
+            ),
             p_fwd: Some(p_fwd.into_iter().map(mat_from_nd_u32_owned).collect()),
             p_bwd: Some(p_bwd.into_iter().map(mat_from_nd_u32_owned).collect()),
             p_rec: Some(
@@ -9268,7 +9323,10 @@ impl Runner {
                     })
                     .collect(),
             ),
-            p_out: Some(mat_from_nd_u32_owned(p_out)),
+            p_out: Some(
+                self.sparse_presence_snapshot_of(WeightMatrix::Out)
+                    .unwrap_or_else(|| mat_from_nd_u32_owned(p_out)),
+            ),
             layer_range: self.layer_range.as_ref().map(|r| (r.start, r.end)),
             runtime_state: Some(self.snapshot_runtime_state()),
             connectome_labels: self.connectome_labels.clone(),
@@ -9778,7 +9836,11 @@ impl Runner {
         let output_nodes = self.topo.output_nodes.clone();
         let hidden_layers = self.topo.layers.clone();
 
-        if let Some(in_layer_nodes) = hidden_layers.get(in_l) {
+        // Rewiring drops synapses; a sparse (connectome) matrix keeps every
+        // one.
+        if self.sparse_in.is_some() {
+            nm_log!("[import-rewire] sparse w_in kept whole");
+        } else if let Some(in_layer_nodes) = hidden_layers.get(in_l) {
             let (kept, total) = Self::apply_import_topology_sparse_rewiring_matrix(
                 &mut self.w_in,
                 Some(&mut self.conn_presence_in),
@@ -9856,7 +9918,9 @@ impl Runner {
             total_edges += total;
         }
 
-        if let Some(out_layer_nodes) = hidden_layers.get(out_l) {
+        if self.sparse_out.is_some() {
+            nm_log!("[import-rewire] sparse w_out kept whole");
+        } else if let Some(out_layer_nodes) = hidden_layers.get(out_l) {
             let (kept, total) = Self::apply_import_topology_sparse_rewiring_matrix(
                 &mut self.w_out,
                 Some(&mut self.conn_presence_out),
@@ -9952,7 +10016,12 @@ impl Runner {
         self.net = snap.net;
         self.layer_range = snap.layer_range.map(|(s, e)| s..e);
         // Replace weights
-        self.w_in = nd_from_mat_owned(std::mem::take(&mut snap.w_in))?;
+        (self.w_in, self.sparse_in) = sparse::load_matrix(
+            "w_in",
+            std::mem::take(&mut snap.w_in),
+            self.net.weight_storage,
+            self.net.weight_storage_dense_max_bytes,
+        )?;
         self.w_hh_fwd = std::mem::take(&mut snap.w_hh_fwd)
             .into_iter()
             .map(nd_from_mat_owned)
@@ -9966,16 +10035,21 @@ impl Runner {
             self.net.weight_storage,
             self.net.weight_storage_dense_max_bytes,
         )?;
+        (self.w_out, self.sparse_out) = sparse::load_matrix(
+            "w_out",
+            std::mem::take(&mut snap.w_out),
+            self.net.weight_storage,
+            self.net.weight_storage_dense_max_bytes,
+        )?;
         self.check_sparse_import()?;
-        self.w_out = nd_from_mat_owned(std::mem::take(&mut snap.w_out))?;
         self.w_gap = std::mem::take(&mut snap.w_gap)
             .into_iter()
             .map(nd_from_mat_owned)
             .collect::<anyhow::Result<_>>()?;
         self.rebuild_gap_routes()?;
         // Sync top-level sizes from matrix shapes
-        self.net.num_sensory_neurons = self.w_in.ncols();
-        self.net.num_output_neurons = self.w_out.nrows();
+        self.net.num_sensory_neurons = self.in_dim().1;
+        self.net.num_output_neurons = self.out_dim().0;
         // Resize state vectors based on new shapes
         let l_count = self.w_hh_fwd.len() + 1;
         // Trust matrix topology from snapshot payload so multi-layer imports stay consistent.
@@ -10164,11 +10238,7 @@ impl Runner {
         #[cfg(all(feature = "morpho", feature = "growth3d"))]
         {
             let rt_policy = realtime_ipc_policy();
-            let morpho_synapse_upper_bound = self.w_in.len()
-                + self.w_out.len()
-                + self.w_hh_fwd.iter().map(|m| m.len()).sum::<usize>()
-                + self.w_hh_bwd.iter().map(|m| m.len()).sum::<usize>()
-                + self.w_hh_rec.iter().map(|m| m.len()).sum::<usize>();
+            let morpho_synapse_upper_bound = self.morpho_synapse_upper_bound();
             let rt_force_morpho_off = rt_policy.enabled
                 && morpho_synapse_upper_bound > rt_policy.morpho_safe_max_synapses;
             if has_snapshot_morphology {
@@ -10313,25 +10383,25 @@ impl Runner {
     /// This is deliberately deterministic so repeated startup/imports do not
     /// keep changing the topology.
     pub fn ensure_output_connectivity(&mut self) -> usize {
-        let hidden = self.w_out.ncols();
+        let (outputs, hidden) = self.out_dim();
         if hidden == 0 {
             return 0;
         }
         let mut repaired = 0;
-        for output in 0..self.w_out.nrows() {
+        for output in 0..outputs {
             // Any synapse, excitatory or inhibitory, is a real connection; an
             // inhibition-only muscle row must not receive a synthetic excitatory edge.
             if self
-                .w_out
+                .out_rows()
                 .row(output)
                 .iter()
-                .any(|weight| weight.abs() > 1.0e-12)
+                .any(|(_, weight)| weight.abs() > 1.0e-12)
             {
                 continue;
             }
             let hidden_index = output % hidden;
-            self.w_out[(output, hidden_index)] = 0.1;
-            if self.conn_presence_out.dim() == self.w_out.dim() {
+            self.set_out_weight(output, hidden_index, 0.1);
+            if self.conn_presence_out.dim() == (outputs, hidden) {
                 self.conn_presence_out.set(output, hidden_index, 1);
             }
             repaired += 1;
@@ -10616,11 +10686,7 @@ impl Runner {
                 self.morpho_async_seq = self.morpho_async_seq.wrapping_add(1);
             }
             let rt_policy = realtime_ipc_policy();
-            let morpho_synapse_upper_bound = self.w_in.len()
-                + self.w_out.len()
-                + self.w_hh_fwd.iter().map(|m| m.len()).sum::<usize>()
-                + self.w_hh_bwd.iter().map(|m| m.len()).sum::<usize>()
-                + self.w_hh_rec.iter().map(|m| m.len()).sum::<usize>();
+            let morpho_synapse_upper_bound = self.morpho_synapse_upper_bound();
             let rt_force_morpho_off = rt_policy.enabled
                 && morpho_synapse_upper_bound > rt_policy.morpho_safe_max_synapses;
             if !rebuild_morphology {
@@ -11113,10 +11179,7 @@ impl Runner {
         let (in_l, _) = self.get_io_layers();
         let (mut sum, mut n) = (0.0f64, 0usize);
         if let Some(cells) = self.topo.layers.get(in_l) {
-            for ((row, col), weight) in self.w_in.indexed_iter() {
-                if *weight == 0.0 {
-                    continue;
-                }
+            for (row, col, _) in self.in_rows().entries() {
                 if let (Some(a), Some(b)) = (cells.get(row), self.topo.sensory_nodes.get(col)) {
                     sum += f64::from(Self::dist3((a.x, a.y, a.z), (b.x, b.y, b.z)));
                     n += 1;
@@ -11978,8 +12041,8 @@ impl Runner {
             &'static str,
         )|
          -> Result<(), crate::morphology_contract::MorphologyError> {
-            for ((target, source), weight) in self.w_in.indexed_iter() {
-                if *weight != 0.0 {
+            for (target, source, weight) in self.in_rows().entries() {
+                if weight != 0.0 {
                     if !weight.is_finite() {
                         return Err(crate::morphology_contract::MorphologyError::InvalidConnectome);
                     }
@@ -12048,8 +12111,8 @@ impl Runner {
                 }
             }
             if let Some(last_hidden) = ids_by_hidden.last() {
-                for ((target, source), weight) in self.w_out.indexed_iter() {
-                    if *weight != 0.0 {
+                for (target, source, weight) in self.out_rows().entries() {
+                    if weight != 0.0 {
                         if !weight.is_finite() {
                             return Err(
                                 crate::morphology_contract::MorphologyError::InvalidConnectome,
@@ -12379,7 +12442,9 @@ impl Runner {
             return;
         }
 
-        if n_s_new < s_old {
+        if let Some(m) = self.sparse_in.as_mut().filter(|_| n_s_new < s_old) {
+            m.resize(m.nrows(), n_s_new);
+        } else if n_s_new < s_old {
             self.w_in = self.w_in.slice(ndarray::s![.., 0..n_s_new]).to_owned();
         } else {
             let add = n_s_new - s_old;
@@ -12431,32 +12496,38 @@ impl Runner {
                 }
             }
 
-            let mut w = Array2::<f64>::zeros((h, n_s_new));
-            // Robustly copy old weights: handle potential row count mismatch if model changed roles
-            let rows_to_copy = h.min(self.w_in.nrows());
-            let cols_to_copy = s_old.min(self.w_in.ncols());
-            for j in 0..rows_to_copy {
-                for i in 0..cols_to_copy {
-                    if let (Some(w_mut), Some(val)) = (w.get_mut((j, i)), self.w_in.get((j, i))) {
-                        *w_mut = *val;
-                    } else {
-                        nm_log!("[warn] w_in copy out of bounds: ({}, {})", j, i);
+            if let Some(m) = self.sparse_in.as_mut() {
+                sparse::resize_with_block(m, (h, n_s_new), (h, s_old), &new_cols, (0, s_old));
+                self.w_in = sparse::sparse_placeholder(h);
+            } else {
+                let mut w = Array2::<f64>::zeros((h, n_s_new));
+                // Robustly copy old weights: handle potential row count mismatch if model changed roles
+                let rows_to_copy = h.min(self.w_in.nrows());
+                let cols_to_copy = s_old.min(self.w_in.ncols());
+                for j in 0..rows_to_copy {
+                    for i in 0..cols_to_copy {
+                        if let (Some(w_mut), Some(val)) = (w.get_mut((j, i)), self.w_in.get((j, i)))
+                        {
+                            *w_mut = *val;
+                        } else {
+                            nm_log!("[warn] w_in copy out of bounds: ({}, {})", j, i);
+                        }
                     }
                 }
-            }
-            // append new columns
-            for j in 0..h {
-                for i in 0..add {
-                    if let (Some(w_mut), Some(val)) =
-                        (w.get_mut((j, s_old + i)), new_cols.get((j, i)))
-                    {
-                        *w_mut = *val;
-                    } else {
-                        nm_log!("[warn] new_cols append out of bounds: ({}, {})", j, i);
+                // append new columns
+                for j in 0..h {
+                    for i in 0..add {
+                        if let (Some(w_mut), Some(val)) =
+                            (w.get_mut((j, s_old + i)), new_cols.get((j, i)))
+                        {
+                            *w_mut = *val;
+                        } else {
+                            nm_log!("[warn] new_cols append out of bounds: ({}, {})", j, i);
+                        }
                     }
                 }
+                self.w_in = w;
             }
-            self.w_in = w;
         }
         self.sync_presence_sizes();
         self.x_pre_in = Array1::<f64>::zeros(n_s_new);
@@ -12575,7 +12646,10 @@ impl Runner {
             return;
         }
 
-        if n_o_new < o_old {
+        if let Some(m) = self.sparse_out.as_mut().filter(|_| n_o_new < o_old) {
+            m.resize(n_o_new, m.ncols());
+            self.w_out = sparse::sparse_placeholder(n_o_new);
+        } else if n_o_new < o_old {
             self.w_out = self.w_out.slice(ndarray::s![0..n_o_new, ..]).to_owned();
         } else {
             let add = n_o_new - o_old;
@@ -12613,36 +12687,43 @@ impl Runner {
                     }
                 }
             }
-            let mut w = Array2::<f64>::zeros((n_o_new, h));
-            // Robustly copy old weights: handle potential col count mismatch if model changed roles
-            let rows_to_copy = o_old.min(self.w_out.nrows());
-            let cols_to_copy = h.min(self.w_out.ncols());
-            for k in 0..rows_to_copy {
-                for j in 0..cols_to_copy {
-                    if let (Some(w_mut), Some(val)) = (w.get_mut((k, j)), self.w_out.get((k, j))) {
-                        *w_mut = *val;
-                    } else {
-                        nm_log!("[warn] w_out copy out of bounds: ({}, {})", k, j);
+            if let Some(m) = self.sparse_out.as_mut() {
+                sparse::resize_with_block(m, (n_o_new, h), (o_old, h), &new_rows, (o_old, 0));
+                self.w_out = sparse::sparse_placeholder(n_o_new);
+            } else {
+                let mut w = Array2::<f64>::zeros((n_o_new, h));
+                // Robustly copy old weights: handle potential col count mismatch if model changed roles
+                let rows_to_copy = o_old.min(self.w_out.nrows());
+                let cols_to_copy = h.min(self.w_out.ncols());
+                for k in 0..rows_to_copy {
+                    for j in 0..cols_to_copy {
+                        if let (Some(w_mut), Some(val)) =
+                            (w.get_mut((k, j)), self.w_out.get((k, j)))
+                        {
+                            *w_mut = *val;
+                        } else {
+                            nm_log!("[warn] w_out copy out of bounds: ({}, {})", k, j);
+                        }
                     }
                 }
-            }
-            // append new rows
-            for k in 0..add {
-                for j in 0..h {
-                    if let (Some(w_mut), Some(val)) =
-                        (w.get_mut((o_old + k, j)), new_rows.get((k, j)))
-                    {
-                        *w_mut = *val;
-                    } else {
-                        nm_log!(
-                            "[warn] new_rows append out of bounds: ({}, {})",
-                            o_old + k,
-                            j
-                        );
+                // append new rows
+                for k in 0..add {
+                    for j in 0..h {
+                        if let (Some(w_mut), Some(val)) =
+                            (w.get_mut((o_old + k, j)), new_rows.get((k, j)))
+                        {
+                            *w_mut = *val;
+                        } else {
+                            nm_log!(
+                                "[warn] new_rows append out of bounds: ({}, {})",
+                                o_old + k,
+                                j
+                            );
+                        }
                     }
                 }
+                self.w_out = w;
             }
-            self.w_out = w;
         }
         self.sync_presence_sizes();
         self.v_o = Array1::<f64>::zeros(n_o_new);
@@ -14231,7 +14312,7 @@ impl Runner {
                 }
             }
         };
-        scale(&mut self.w_in, None, in_l);
+        scale(&mut self.w_in, self.sparse_in.as_mut(), in_l);
         for l in 0..self.w_hh_rec.len() {
             let sparse = self.sparse_rec.get_mut(l).and_then(Option::as_mut);
             scale(&mut self.w_hh_rec[l], sparse, l);
@@ -14242,7 +14323,7 @@ impl Runner {
         for l in 0..self.w_hh_bwd.len() {
             scale(&mut self.w_hh_bwd[l], None, l);
         }
-        scale(&mut self.w_out, None, n_hidden);
+        scale(&mut self.w_out, self.sparse_out.as_mut(), n_hidden);
         if track_budget {
             self.rate_homeostat.commit_budget(&totals);
         }
@@ -14371,7 +14452,7 @@ impl Runner {
                     return None;
                 }
                 let terms = PlasticityTerms {
-                    pre: (0..self.w_in.ncols())
+                    pre: (0..self.in_dim().1)
                         .map(|i| {
                             if sensory_spikes.get(i).copied().unwrap_or(0) != 0 {
                                 1.0
@@ -14383,7 +14464,7 @@ impl Runner {
                     pre_trace: self.x_pre_in.to_vec(),
                     post: layer(act_h, 0),
                     post_trace: trace(&self.x_post_h, 0),
-                    row_learns: rows_learn(self.w_in.nrows(), &|j| mask.hidden_learns(0, j)),
+                    row_learns: rows_learn(self.in_dim().0, &|j| mask.hidden_learns(0, j)),
                     col_learns: None,
                 };
                 (terms, &self.w_in)
@@ -14449,8 +14530,8 @@ impl Runner {
                     pre_trace: trace(&self.x_pre_h, out_l),
                     post: act_o.clone(),
                     post_trace: self.x_post_o.to_vec(),
-                    row_learns: rows_learn(self.w_out.nrows(), &|k| mask.output_learns(k)),
-                    col_learns: pre_learn(out_l, self.w_out.ncols()),
+                    row_learns: rows_learn(self.out_dim().0, &|k| mask.output_learns(k)),
+                    col_learns: pre_learn(out_l, self.out_dim().1),
                 };
                 (terms, &self.w_out)
             }
@@ -14463,7 +14544,8 @@ impl Runner {
     /// layer 1 instead and leaves `w_in` alone) and that layer is computed
     /// here. The reference and the device path ask the same question.
     fn input_weights_learn(&self, in_l: usize) -> bool {
-        in_l == 0 && self.is_layer_assigned(0) && !self.w_in.is_empty()
+        let (rows, cols) = self.in_dim();
+        in_l == 0 && self.is_layer_assigned(0) && rows * cols != 0
     }
 
     /// The host spikes and traces a device plasticity launch of `matrix`
@@ -14649,9 +14731,13 @@ impl Runner {
         else {
             return;
         };
-        if let PlasticMatrix::Rec(l) = matrix
-            && let Some(Some(sm)) = self.sparse_rec.get_mut(l)
-        {
+        let sparse = match matrix {
+            PlasticMatrix::Rec(l) => self.sparse_rec.get_mut(l).and_then(Option::as_mut),
+            PlasticMatrix::In => self.sparse_in.as_mut(),
+            PlasticMatrix::Out => self.sparse_out.as_mut(),
+            PlasticMatrix::Fwd(_) | PlasticMatrix::Bwd(_) => None,
+        };
+        if let Some(sm) = sparse {
             // A sparse layer learns on its stored synapses (the device
             // route is closed to sparse storage).
             let parallel =
@@ -15260,12 +15346,8 @@ impl Runner {
         // decides per cell), so builds without OpenCL do not compute them.
         #[cfg(all(feature = "opencl", feature = "morpho", feature = "growth3d"))]
         let has_sparse_recv_in = self.recv_in.iter().enumerate().any(|(j, syns)| {
-            syns.iter().any(|(i, _)| {
-                self.w_in
-                    .get((j, *i))
-                    .map(|w| w.abs() > 1.0e-9)
-                    .unwrap_or(false)
-            })
+            syns.iter()
+                .any(|(i, _)| self.in_weight(j, *i).abs() > 1.0e-9)
         });
         #[cfg(all(feature = "opencl", not(all(feature = "morpho", feature = "growth3d"))))]
         let has_sparse_recv_in = false;
@@ -15288,12 +15370,8 @@ impl Runner {
 
         #[cfg(all(feature = "morpho", feature = "growth3d"))]
         let has_sparse_recv_out = self.recv_out.iter().enumerate().any(|(k, syns)| {
-            syns.iter().any(|(j, _)| {
-                self.w_out
-                    .get((k, *j))
-                    .map(|w| w.abs() > 1.0e-9)
-                    .unwrap_or(false)
-            })
+            syns.iter()
+                .any(|(j, _)| self.out_weight(k, *j).abs() > 1.0e-9)
         });
         #[cfg(not(all(feature = "morpho", feature = "growth3d")))]
         #[allow(unused_variables)]
@@ -16367,14 +16445,14 @@ impl Runner {
                                             if !has_sparse_sensory_route {
                                                 for &i in &active_s_indices {
                                                     let stp_scale = if use_stp { stp_release_s.get(i).copied().unwrap_or(0.0) } else { 1.0 };
-                                                    acc += self.w_in.get((jw, i)).copied().unwrap_or(0.0) * stp_scale;
+                                                    acc += self.in_weight(jw, i) * stp_scale;
                                                 }
                                             }
                                         }
                                     } else if in_l == 0 {
                                         // Legacy AARNN path — use pre-computed delay cache
                                         // instead of recomputing sqrt every step.
-                                        for i in 0..self.net.num_sensory_neurons {
+                                        for i in self.sensory_pre(jw, self.net.num_sensory_neurons) {
                                             #[cfg(feature = "growth3d")]
                                             let steps_delay = self.cached_delay_s_h0(j, i);
                                             #[cfg(not(feature = "growth3d"))]
@@ -16387,7 +16465,7 @@ impl Runner {
                                             };
                                             if s != 0 {
                                                 let stp_scale = if use_stp { self.stp_release_s_at(steps_delay, i) } else { 1.0 };
-                                                acc += self.w_in[(jw,i)] * stp_scale;
+                                                acc += self.in_weight(jw, i) * stp_scale;
                                             }
                                         }
                                     }
@@ -16397,7 +16475,7 @@ impl Runner {
                                     // input layer is.
                                     for &i in &active_s_indices {
                                         let stp_scale = if use_stp { stp_release_s.get(i).copied().unwrap_or(0.0) } else { 1.0 };
-                                        acc += self.w_in.get((jw, i)).copied().unwrap_or(0.0) * stp_scale;
+                                        acc += self.in_weight(jw, i) * stp_scale;
                                     }
                                 }
                                 // Recurrent current for Layer 0: routed when
@@ -16472,7 +16550,8 @@ impl Runner {
                                     // Sensory input reaches layer 0 only when it
                                     // is the input layer (cached delays).
                                     if in_l == 0 {
-                                        for i in 0..self.net.num_sensory_neurons {
+                                        for i in self.sensory_pre(jw, self.net.num_sensory_neurons)
+                                        {
                                             #[cfg(feature = "growth3d")]
                                             let steps_delay = self.cached_delay_s_h0(j, i);
                                             #[cfg(not(feature = "growth3d"))]
@@ -16493,7 +16572,7 @@ impl Runner {
                                                 } else {
                                                     1.0
                                                 };
-                                                acc += self.w_in[(jw, i)] * stp_scale;
+                                                acc += self.in_weight(jw, i) * stp_scale;
                                             }
                                         }
                                     }
@@ -16504,8 +16583,7 @@ impl Runner {
                                         } else {
                                             1.0
                                         };
-                                        acc += self.w_in.get((jw, i)).copied().unwrap_or(0.0)
-                                            * stp_scale;
+                                        acc += self.in_weight(jw, i) * stp_scale;
                                     }
                                 }
                                 // Dense recurrence for Layer 0. Built without the
@@ -16567,7 +16645,7 @@ impl Runner {
                                     for &(i, syn_idx) in
                                         self.recv_in.get(j).map(|v| v.as_slice()).unwrap_or(&[])
                                     {
-                                        let w_val = self.w_in.get((jw, i)).copied().unwrap_or(0.0);
+                                        let w_val = self.in_weight(jw, i);
                                         if w_val.abs() <= 1.0e-12 {
                                             continue;
                                         }
@@ -16600,15 +16678,14 @@ impl Runner {
                                             } else {
                                                 1.0
                                             };
-                                            acc += self.w_in.get((jw, i)).copied().unwrap_or(0.0)
-                                                * stp_scale;
+                                            acc += self.in_weight(jw, i) * stp_scale;
                                         }
                                     }
                                 }
                             } else {
                                 // Legacy AARNN path — use pre-computed delay cache.
                                 if in_l == 0 {
-                                    for i in 0..self.net.num_sensory_neurons {
+                                    for i in self.sensory_pre(jw, self.net.num_sensory_neurons) {
                                         #[cfg(feature = "growth3d")]
                                         let steps_delay = self.cached_delay_s_h0(j, i);
                                         #[cfg(not(feature = "growth3d"))]
@@ -16629,7 +16706,7 @@ impl Runner {
                                             } else {
                                                 1.0
                                             };
-                                            acc += self.w_in[(jw, i)] * stp_scale;
+                                            acc += self.in_weight(jw, i) * stp_scale;
                                         }
                                     }
                                 }
@@ -16638,7 +16715,7 @@ impl Runner {
                             {
                                 // Morphology unavailable at compile time — use delay cache.
                                 if in_l == 0 {
-                                    for i in 0..self.net.num_sensory_neurons {
+                                    for i in self.sensory_pre(jw, self.net.num_sensory_neurons) {
                                         #[cfg(feature = "growth3d")]
                                         let steps_delay = self.cached_delay_s_h0(j, i);
                                         #[cfg(not(feature = "growth3d"))]
@@ -16659,20 +16736,20 @@ impl Runner {
                                             } else {
                                                 1.0
                                             };
-                                            acc += self.w_in[(jw, i)] * stp_scale;
+                                            acc += self.in_weight(jw, i) * stp_scale;
                                         }
                                     }
                                 }
                             }
                         } else {
-                            for i in 0..num_sensory_neurons {
+                            for i in self.sensory_pre(jw, num_sensory_neurons) {
                                 if s_t.get(i).copied().unwrap_or(0) != 0 {
                                     let stp_scale = if use_stp {
                                         stp_release_s.get(i).copied().unwrap_or(0.0)
                                     } else {
                                         1.0
                                     };
-                                    let w_val = self.w_in.get((jw, i)).copied().unwrap_or(0.0);
+                                    let w_val = self.in_weight(jw, i);
                                     acc += w_val * stp_scale;
                                 }
                             }
@@ -18388,7 +18465,7 @@ impl Runner {
                                         }
                                         if use_aarnn && l == in_l {
                                             // Legacy distance-based AARNN sensory input to designated input layer
-                                            for i in 0..num_sensory_neurons {
+                                            for i in self.sensory_pre(jw, num_sensory_neurons) {
                                                 let vel = self.net.aarnn_velocity.max(0.0);
                                                 #[cfg(feature = "growth3d")]
                                                 let dist = {
@@ -18444,7 +18521,7 @@ impl Runner {
                                                     } else {
                                                         1.0
                                                     };
-                                                    acc_f += self.w_in[(jw, i)] * stp_scale;
+                                                    acc_f += self.in_weight(jw, i) * stp_scale;
                                                 }
                                             }
                                         }
@@ -18614,7 +18691,7 @@ impl Runner {
                                     // input layer, as in the serial branch (which
                                     // this branch previously left out).
                                     if use_aarnn && l == in_l {
-                                        for i in 0..num_sensory_neurons {
+                                        for i in self.sensory_pre(jw, num_sensory_neurons) {
                                             let vel = self.net.aarnn_velocity.max(0.0);
                                             #[cfg(feature = "growth3d")]
                                             let dist = {
@@ -18666,7 +18743,7 @@ impl Runner {
                                                 } else {
                                                     1.0
                                                 };
-                                                acc_f += self.w_in[(jw, i)] * stp_scale;
+                                                acc_f += self.in_weight(jw, i) * stp_scale;
                                             }
                                         }
                                     }
@@ -18838,7 +18915,7 @@ impl Runner {
                                         }
                                     }
                                     if l == in_l {
-                                        for i in 0..num_sensory_neurons {
+                                        for i in self.sensory_pre(jw, num_sensory_neurons) {
                                             let vel = self.net.aarnn_velocity.max(0.0);
                                             #[cfg(feature = "growth3d")]
                                             let dist = {
@@ -18890,7 +18967,7 @@ impl Runner {
                                                 } else {
                                                     1.0
                                                 };
-                                                acc_f += self.w_in[(jw, i)] * stp_scale;
+                                                acc_f += self.in_weight(jw, i) * stp_scale;
                                             }
                                         }
                                     }
@@ -18912,7 +18989,7 @@ impl Runner {
                                         }
                                     }
                                     if l == in_l {
-                                        for i in 0..num_sensory_neurons {
+                                        for i in self.sensory_pre(jw, num_sensory_neurons) {
                                             let vel = self.net.aarnn_velocity.max(0.0);
                                             #[cfg(feature = "growth3d")]
                                             let dist = {
@@ -18964,7 +19041,7 @@ impl Runner {
                                                 } else {
                                                     1.0
                                                 };
-                                                acc_f += self.w_in[(jw, i)] * stp_scale;
+                                                acc_f += self.in_weight(jw, i) * stp_scale;
                                             }
                                         }
                                     }
@@ -20221,7 +20298,7 @@ impl Runner {
                                 } else if use_aarnn {
                                     // Legacy distance-based AARNN path
                                     let vel = self.net.aarnn_velocity.max(0.0);
-                                    for j in 0..num_last_layer_neurons {
+                                    for j in self.output_pre(kw, num_last_layer_neurons) {
                                         #[cfg(feature = "growth3d")]
                                         let dist = if let Some(nodes_last) =
                                             self.topo.layers.get(out_conn_layer)
@@ -20285,7 +20362,7 @@ impl Runner {
                                             } else {
                                                 1.0
                                             };
-                                            acc += self.w_out[(kw, j)] * stp_scale;
+                                            acc += self.out_weight(kw, j) * stp_scale;
                                         }
                                     }
                                 } else {
@@ -20299,7 +20376,7 @@ impl Runner {
                                         } else {
                                             1.0
                                         };
-                                        acc += self.w_out[(kw, j)] * stp_scale;
+                                        acc += self.out_weight(kw, j) * stp_scale;
                                     }
                                 }
                                 (k, acc, events)
@@ -20322,7 +20399,7 @@ impl Runner {
                                 let use_aarnn = matches!(self.neuron_model, NeuronModel::Aarnn);
                                 if use_aarnn {
                                     let vel = self.net.aarnn_velocity.max(0.0);
-                                    for j in 0..num_last_layer_neurons {
+                                    for j in self.output_pre(kw, num_last_layer_neurons) {
                                         #[cfg(feature = "growth3d")]
                                         let dist = if let Some(nodes_last) =
                                             self.topo.layers.get(out_conn_layer)
@@ -20386,7 +20463,7 @@ impl Runner {
                                             } else {
                                                 1.0
                                             };
-                                            acc += self.w_out[(kw, j)] * stp_scale;
+                                            acc += self.out_weight(kw, j) * stp_scale;
                                         }
                                     }
                                 } else {
@@ -20400,7 +20477,7 @@ impl Runner {
                                         } else {
                                             1.0
                                         };
-                                        acc += self.w_out[(kw, j)] * stp_scale;
+                                        acc += self.out_weight(kw, j) * stp_scale;
                                     }
                                 }
                                 (k, acc)
@@ -20429,7 +20506,7 @@ impl Runner {
                                 self.released_events.extend(route_events);
                             } else {
                                 let vel = self.net.aarnn_velocity.max(0.0);
-                                for j in 0..num_last_layer_neurons {
+                                for j in self.output_pre(kw, num_last_layer_neurons) {
                                     #[cfg(feature = "growth3d")]
                                     let dist = if let Some(nodes_last) =
                                         self.topo.layers.get(out_conn_layer)
@@ -20486,14 +20563,14 @@ impl Runner {
                                         } else {
                                             1.0
                                         };
-                                        acc += self.w_out[(kw, j)] * stp_scale;
+                                        acc += self.out_weight(kw, j) * stp_scale;
                                     }
                                 }
                             }
                             #[cfg(not(all(feature = "morpho", feature = "growth3d")))]
                             {
                                 let vel = self.net.aarnn_velocity.max(0.0);
-                                for j in 0..num_last_layer_neurons {
+                                for j in self.output_pre(kw, num_last_layer_neurons) {
                                     #[cfg(feature = "growth3d")]
                                     let dist = if let Some(nodes_last) =
                                         self.topo.layers.get(out_conn_layer)
@@ -20550,12 +20627,12 @@ impl Runner {
                                         } else {
                                             1.0
                                         };
-                                        acc += self.w_out[(kw, j)] * stp_scale;
+                                        acc += self.out_weight(kw, j) * stp_scale;
                                     }
                                 }
                             }
                         } else {
-                            for j in 0..num_last_layer_neurons {
+                            for j in self.output_pre(kw, num_last_layer_neurons) {
                                 if self.last_spk_h[out_conn_layer][j] != 0 {
                                     let stp_scale = if use_stp {
                                         stp_release_h
@@ -20566,7 +20643,7 @@ impl Runner {
                                     } else {
                                         1.0
                                     };
-                                    acc += self.w_out[(kw, j)] * stp_scale;
+                                    acc += self.out_weight(kw, j) * stp_scale;
                                 }
                             }
                         }
@@ -22647,8 +22724,8 @@ impl Runner {
             &self.topo.layers,
             &self.topo.sensory_nodes,
             &self.topo.output_nodes,
-            &self.w_in,
-            &self.w_out,
+            crate::aarnn::sparse::RowsRef::of(&self.w_in, self.sparse_in.as_ref()),
+            crate::aarnn::sparse::RowsRef::of(&self.w_out, self.sparse_out.as_ref()),
             &self.net,
             matches!(self.neuron_model, NeuronModel::Aarnn),
         );
@@ -22667,11 +22744,11 @@ impl Runner {
             &self.topo.layers,
             &self.topo.sensory_nodes,
             &self.topo.output_nodes,
-            &self.w_in,
+            self.in_rows(),
             &self.w_hh_fwd,
             &self.w_hh_bwd,
             &rec,
-            &self.w_out,
+            self.out_rows(),
             &self.net,
             matches!(self.neuron_model, NeuronModel::Aarnn),
         );
@@ -23176,22 +23253,20 @@ impl Runner {
         // (24 Nov).
         for (pre_l, pre_id, post_l, post_id, weight) in res.new_connections {
             if pre_l == -1 {
-                if post_l == in_l as isize
-                    && post_id < self.w_in.nrows()
-                    && pre_id < self.w_in.ncols()
+                if post_l == in_l as isize && post_id < self.in_dim().0 && pre_id < self.in_dim().1
                 {
-                    if self.w_in[(post_id, pre_id)] == 0.0 {
-                        self.w_in[(post_id, pre_id)] = weight;
+                    if self.in_weight(post_id, pre_id) == 0.0 {
+                        self.set_in_weight(post_id, pre_id, weight);
                         changed = true;
                     }
                 }
             } else if post_l == self.net.num_hidden_layers as isize {
                 if pre_l == out_l as isize
-                    && post_id < self.w_out.nrows()
-                    && pre_id < self.w_out.ncols()
+                    && post_id < self.out_dim().0
+                    && pre_id < self.out_dim().1
                 {
-                    if self.w_out[(post_id, pre_id)] == 0.0 {
-                        self.w_out[(post_id, pre_id)] = weight;
+                    if self.out_weight(post_id, pre_id) == 0.0 {
+                        self.set_out_weight(post_id, pre_id, weight);
                         changed = true;
                     }
                 }
@@ -23238,19 +23313,17 @@ impl Runner {
         // Handle broken connections
         for (pre_l, pre_id, post_l, post_id) in res.broken_connections {
             if pre_l == -1 {
-                if post_l == in_l as isize
-                    && post_id < self.w_in.nrows()
-                    && pre_id < self.w_in.ncols()
+                if post_l == in_l as isize && post_id < self.in_dim().0 && pre_id < self.in_dim().1
                 {
-                    self.w_in[(post_id, pre_id)] = 0.0;
+                    self.set_in_weight(post_id, pre_id, 0.0);
                     changed = true;
                 }
             } else if post_l == self.net.num_hidden_layers as isize {
                 if pre_l == out_l as isize
-                    && post_id < self.w_out.nrows()
-                    && pre_id < self.w_out.ncols()
+                    && post_id < self.out_dim().0
+                    && pre_id < self.out_dim().1
                 {
-                    self.w_out[(post_id, pre_id)] = 0.0;
+                    self.set_out_weight(post_id, pre_id, 0.0);
                     changed = true;
                 }
             } else if post_l == pre_l + 1 {
@@ -24347,7 +24420,9 @@ impl Runner {
 
         // 3) Resize W_in: add a new row (receiver j_new) if layer 0 is the target
         let (in_l, out_l) = self.get_io_layers();
-        if in_l == 0 {
+        if in_l == 0 && self.sparse_in.is_some() {
+            self.spawn_sparse_in_l0(parent_j, old_h_size, num_sensory_neurons);
+        } else if in_l == 0 {
             let mut new_w_in = Array2::<f64>::zeros((new_h_size, num_sensory_neurons));
             for j in 0..old_h_size {
                 for i in 0..num_sensory_neurons {
@@ -24525,7 +24600,9 @@ impl Runner {
         }
 
         // 4) Resize W_out: add a new column (sender j_new) if layer 0 is the target
-        if out_l == 0 {
+        if out_l == 0 && self.sparse_out.is_some() {
+            self.spawn_sparse_out_col(parent_j, old_h_size, num_output_neurons, false);
+        } else if out_l == 0 {
             let mut new_w_out = Array2::<f64>::zeros((num_output_neurons, new_h_size));
             let rows_to_copy = num_output_neurons.min(self.w_out.nrows());
             let cols_to_copy = old_h_size.min(self.w_out.ncols());
@@ -24798,7 +24875,10 @@ impl Runner {
 
         // 1. Incoming from Sensory
         if in_l < counts.len() {
-            counts[in_l] += Self::count_nonzero_matrix(&self.w_in);
+            counts[in_l] += match &self.sparse_in {
+                Some(m) => m.count_above(1e-8),
+                None => Self::count_nonzero_matrix(&self.w_in),
+            };
         }
 
         // 2. Hidden Forward: H(l) -> H(l+1)
@@ -24829,7 +24909,10 @@ impl Runner {
 
     /// Report number of non-zero connections targeting the Output layer.
     pub fn output_connection_count(&self) -> usize {
-        Self::count_nonzero_matrix(&self.w_out)
+        match &self.sparse_out {
+            Some(m) => m.count_above(1e-8),
+            None => Self::count_nonzero_matrix(&self.w_out),
+        }
     }
 
     /// Calculate the number of long-term connections (present for > 75% of runtime).
@@ -24858,7 +24941,9 @@ impl Runner {
                     }
                 }
             };
-        count(&self.w_in, Some(&self.conn_presence_in), WeightMatrix::In);
+        if self.sparse_in.is_none() {
+            count(&self.w_in, Some(&self.conn_presence_in), WeightMatrix::In);
+        }
         for (l, m) in self.w_hh_fwd.iter().enumerate() {
             count(m, self.conn_presence_fwd.get(l), WeightMatrix::Fwd(l));
         }
@@ -24871,18 +24956,31 @@ impl Runner {
             }
             count(m, self.conn_presence_rec.get(l), WeightMatrix::Rec(l));
         }
-        count(
-            &self.w_out,
-            Some(&self.conn_presence_out),
-            WeightMatrix::Out,
-        );
-        for l in self.sparse_rec_layers() {
-            let counters = self.conn_presence_rec.get(l);
-            for (j, i, w) in self.rec_sparse(l).into_iter().flat_map(|m| m.iter()) {
+        if self.sparse_out.is_none() {
+            count(
+                &self.w_out,
+                Some(&self.conn_presence_out),
+                WeightMatrix::Out,
+            );
+        }
+        let sparse = self
+            .sparse_rec_layers()
+            .into_iter()
+            .map(WeightMatrix::Rec)
+            .chain(self.sparse_in.is_some().then_some(WeightMatrix::In))
+            .chain(self.sparse_out.is_some().then_some(WeightMatrix::Out));
+        for m_id in sparse {
+            let counters = match m_id {
+                WeightMatrix::In => Some(&self.conn_presence_in),
+                WeightMatrix::Out => Some(&self.conn_presence_out),
+                WeightMatrix::Rec(l) => self.conn_presence_rec.get(l),
+                WeightMatrix::Fwd(_) | WeightMatrix::Bwd(_) => None,
+            };
+            for (j, i, w) in self.sparse_of(m_id).into_iter().flat_map(|m| m.iter()) {
                 if w.abs() > 1e-8 {
                     total += 1;
                     if self
-                        .presence_count_now(counters, true, WeightMatrix::Rec(l), j, i)
+                        .presence_count_now(counters, true, m_id, j, i)
                         .is_some_and(|p| p >= min_steps)
                     {
                         longterm += 1;
@@ -24914,6 +25012,12 @@ impl Runner {
     pub fn is_longterm_in(&self, j: usize, i: usize) -> bool {
         if self.t == 0 {
             return true;
+        }
+        if self.sparse_in.is_some() {
+            let now = self.in_weight(j, i).abs() > PRESENCE_EPSILON;
+            return self
+                .presence_count_now(Some(&self.conn_presence_in), now, WeightMatrix::In, j, i)
+                .is_some_and(|p| p >= self.min_steps_for_longterm());
         }
         self.presence_count(
             Some(&self.conn_presence_in),
@@ -24973,6 +25077,12 @@ impl Runner {
         if self.t == 0 {
             return true;
         }
+        if self.sparse_out.is_some() {
+            let now = self.out_weight(k, j).abs() > PRESENCE_EPSILON;
+            return self
+                .presence_count_now(Some(&self.conn_presence_out), now, WeightMatrix::Out, k, j)
+                .is_some_and(|p| p >= self.min_steps_for_longterm());
+        }
         self.presence_count(
             Some(&self.conn_presence_out),
             &self.w_out,
@@ -25003,11 +25113,12 @@ impl Runner {
         let dims = |m: &[Array2<f64>]| m.iter().map(|w| w.dim()).collect::<Vec<_>>();
         // A sparse layer's counters follow its sparse shape, not the placeholder.
         let rec_dims: Vec<_> = (0..self.w_hh_rec.len()).map(|l| self.rec_dim(l)).collect();
-        self.conn_presence_in.resize(self.w_in.dim());
+        let (in_dim, out_dim) = (self.in_dim(), self.out_dim());
+        self.conn_presence_in.resize(in_dim);
         sync(&mut self.conn_presence_fwd, &dims(&self.w_hh_fwd));
         sync(&mut self.conn_presence_bwd, &dims(&self.w_hh_bwd));
         sync(&mut self.conn_presence_rec, &rec_dims);
-        self.conn_presence_out.resize(self.w_out.dim());
+        self.conn_presence_out.resize(out_dim);
     }
 
     /// Ensure weight matrices match current layer sizes to avoid out-of-bounds indexing.
@@ -25022,7 +25133,14 @@ impl Runner {
         let num_output = self.net.num_output_neurons;
 
         let in_size = self.layer_size(in_l);
-        if self.w_in.dim() != (in_size, num_sensory) {
+        if let Some(m) = self.sparse_in.as_mut() {
+            // Sparse storage resizes its rows; the placeholder follows.
+            if m.dim() != (in_size, num_sensory) {
+                m.resize(in_size, num_sensory);
+                self.w_in = sparse::sparse_placeholder(in_size);
+                changed = true;
+            }
+        } else if self.w_in.dim() != (in_size, num_sensory) {
             let mut next = Array2::<f64>::zeros((in_size, num_sensory));
             let rs = in_size.min(self.w_in.nrows());
             let cs = num_sensory.min(self.w_in.ncols());
@@ -25036,7 +25154,13 @@ impl Runner {
         }
 
         let out_size = self.layer_size(out_l);
-        if self.w_out.dim() != (num_output, out_size) {
+        if let Some(m) = self.sparse_out.as_mut() {
+            if m.dim() != (num_output, out_size) {
+                m.resize(num_output, out_size);
+                self.w_out = sparse::sparse_placeholder(num_output);
+                changed = true;
+            }
+        } else if self.w_out.dim() != (num_output, out_size) {
             let mut next = Array2::<f64>::zeros((num_output, out_size));
             let rs = num_output.min(self.w_out.nrows());
             let cs = out_size.min(self.w_out.ncols());
@@ -25424,10 +25548,9 @@ impl Runner {
     #[allow(dead_code)]
     /// Hidden cells with at least one direct sensory synapse.
     pub fn sensory_recipient_count(&self) -> usize {
-        self.w_in
-            .rows()
-            .into_iter()
-            .filter(|row| row.iter().any(|w| *w != 0.0))
+        let w_in = self.in_rows();
+        (0..w_in.nrows())
+            .filter(|&j| w_in.row(j).iter().next().is_some())
             .count()
     }
 
@@ -25452,10 +25575,10 @@ impl Runner {
 
     pub fn sensory_connection_count(&self, i: usize) -> usize {
         let mut count = 0;
-        let rows = self.w_in.nrows();
-        if i < self.w_in.ncols() {
+        let (rows, cols) = self.in_dim();
+        if i < cols {
             for j in 0..rows {
-                if self.w_in[(j, i)] != 0.0 {
+                if self.in_weight(j, i) != 0.0 {
                     count += 1;
                 }
             }
@@ -25466,12 +25589,13 @@ impl Runner {
     #[cfg(feature = "growth3d")]
     fn output_connection_count_for_output(&self, k: usize) -> usize {
         let mut count = 0usize;
-        if k < self.w_out.nrows() {
-            for j in 0..self.w_out.ncols() {
-                if self.w_out[(k, j)].abs() > 1e-12 {
-                    count += 1;
-                }
-            }
+        if k < self.out_dim().0 {
+            count = self
+                .out_rows()
+                .row(k)
+                .iter()
+                .filter(|(_, w)| w.abs() > 1e-12)
+                .count();
         }
         count
     }
@@ -25736,9 +25860,14 @@ impl Runner {
         };
 
         if h_in > 0 {
-            let sensory_count = self.net.num_sensory_neurons.min(self.w_in.ncols());
+            let sensory_count = self.net.num_sensory_neurons.min(self.in_dim().1);
+            // Sparse storage counts every column in one pass.
+            let sparse_counts = self.sparse_in.as_ref().map(sparse::column_counts);
             for i in 0..sensory_count {
-                let current = self.sensory_connection_count(i);
+                let current = match &sparse_counts {
+                    Some(counts) => counts[i],
+                    None => self.sensory_connection_count(i),
+                };
                 if current >= sensory_min_required || current >= sensory_cap {
                     continue;
                 }
@@ -25749,8 +25878,8 @@ impl Runner {
                 }
 
                 let mut candidates: Vec<(usize, f32)> = Vec::new();
-                for j in 0..h_in.min(self.w_in.nrows()) {
-                    if self.w_in[(j, i)].abs() > 1e-12 {
+                for j in 0..h_in.min(self.in_dim().0) {
+                    if self.in_weight(j, i).abs() > 1e-12 {
                         continue;
                     }
                     let score = if i < self.topo.sensory_nodes.len()
@@ -25773,7 +25902,8 @@ impl Runner {
 
                 for (j, _) in candidates.into_iter().take(needed) {
                     let w = (fastrand::f64() * 0.3 + 0.1).clamp(self.stdp.w_min, self.stdp.w_max);
-                    self.w_in[(j, i)] = self.dale_settle_new_synapse(WeightMatrix::In, i, w);
+                    let w = self.dale_settle_new_synapse(WeightMatrix::In, i, w);
+                    self.set_in_weight(j, i, w);
                     self.note_synapse_written(WeightMatrix::In, j);
                     observe_hit!("io_floor/sensory_added");
                     changed = true;
@@ -25782,7 +25912,7 @@ impl Runner {
         }
 
         if h_out > 0 {
-            let out_count = self.net.num_output_neurons.min(self.w_out.nrows());
+            let out_count = self.net.num_output_neurons.min(self.out_dim().0);
             for k in 0..out_count {
                 let current = self.output_connection_count_for_output(k);
                 if current >= output_min_required || current >= output_cap {
@@ -25795,8 +25925,8 @@ impl Runner {
                 }
 
                 let mut candidates: Vec<(usize, f32)> = Vec::new();
-                for j in 0..h_out.min(self.w_out.ncols()) {
-                    if self.w_out[(k, j)].abs() > 1e-12 {
+                for j in 0..h_out.min(self.out_dim().1) {
+                    if self.out_weight(k, j).abs() > 1e-12 {
                         continue;
                     }
                     let score = if k < self.topo.output_nodes.len()
@@ -25819,7 +25949,8 @@ impl Runner {
 
                 for (j, _) in candidates.into_iter().take(needed) {
                     let w = (fastrand::f64() * 0.3 + 0.1).clamp(self.stdp.w_min, self.stdp.w_max);
-                    self.w_out[(k, j)] = self.dale_settle_new_synapse(WeightMatrix::Out, j, w);
+                    let w = self.dale_settle_new_synapse(WeightMatrix::Out, j, w);
+                    self.set_out_weight(k, j, w);
                     self.note_synapse_written(WeightMatrix::Out, k);
                     observe_hit!("io_floor/output_added");
                     changed = true;
@@ -26907,7 +27038,9 @@ impl Runner {
 
         // 3) Resize Matrices
         // If this layer is the sensory target, resize w_in rows
-        if l == in_l {
+        if l == in_l && self.sparse_in.is_some() {
+            self.spawn_sparse_in_layer(l, parent_j, num_old_layer_neurons, num_sensory_neurons);
+        } else if l == in_l {
             let mut new_w_in = Array2::<f64>::zeros((num_new_layer_neurons, num_sensory_neurons));
             // handle potential row count mismatch
             let rows_to_copy = num_old_layer_neurons.min(self.w_in.nrows());
@@ -27051,7 +27184,10 @@ impl Runner {
         self.w_hh_fwd[l - 1] = new_fwd;
         self.w_hh_bwd[l - 1] = new_bwd;
         // Outgoing: to l+1 or output if this layer is the source for output
-        if l == out_l {
+        if l == out_l && self.sparse_out.is_some() {
+            let o = self.net.num_output_neurons;
+            self.spawn_sparse_out_col(parent_j, num_old_layer_neurons, o, true);
+        } else if l == out_l {
             // source for output: add column to w_out
             let num_o_neurons = self.net.num_output_neurons;
             let mut new_w_out = Array2::<f64>::zeros((num_o_neurons, num_new_layer_neurons));
@@ -27567,7 +27703,9 @@ impl Runner {
         }
 
         // If target layer is the sensory target, resize w_in rows
-        if target == in_l {
+        if target == in_l && self.sparse_in.is_some() {
+            self.spawn_sparse_in_next(num_old_next_layer_neurons, num_sensory_neurons);
+        } else if target == in_l {
             let mut new_w_in =
                 Array2::<f64>::zeros((num_new_next_layer_neurons, num_sensory_neurons));
             let rows_to_copy = num_old_next_layer_neurons.min(self.w_in.nrows());
@@ -27761,7 +27899,10 @@ impl Runner {
         }
 
         // If target is now the output source layer, need to add a column to w_out
-        if target == out_l {
+        if target == out_l && self.sparse_out.is_some() {
+            let o = self.net.num_output_neurons;
+            self.spawn_sparse_out_next(num_new_next_layer_neurons, o);
+        } else if target == out_l {
             // ensure w_out has column count equal to num_next_layer_neurons
             let num_output_neurons = self.net.num_output_neurons;
             let old_cols = self.w_out.ncols();
@@ -28175,9 +28316,7 @@ impl Runner {
         // Reached only for routed morphology (non-AARNN reassignment), which
         // sparse storage refuses at import; a guard, not a path.
         if self.any_sparse_weights() {
-            nm_log!(
-                "[weights] repopulate_matrices_from_synapses skipped: sparse recurrent storage"
-            );
+            nm_log!("[weights] repopulate_matrices_from_synapses skipped: sparse weight storage");
             return;
         }
         let (in_l, out_l) = self.get_io_layers();
@@ -28346,11 +28485,20 @@ impl Runner {
         // 3. Weight matrices
         let (in_l, out_l) = self.get_io_layers();
         if l == in_l {
-            self.w_in = Self::remove_row(&self.w_in, j);
+            match self.sparse_in.as_mut() {
+                Some(m) => {
+                    m.remove_row(j);
+                    self.w_in = sparse::sparse_placeholder(m.nrows());
+                }
+                None => self.w_in = Self::remove_row(&self.w_in, j),
+            }
             self.conn_presence_in.remove_row(j);
         }
         if l == out_l {
-            self.w_out = Self::remove_col(&self.w_out, j);
+            match self.sparse_out.as_mut() {
+                Some(m) => m.remove_col(j),
+                None => self.w_out = Self::remove_col(&self.w_out, j),
+            }
             self.conn_presence_out.remove_col(j);
         }
         if l > 0 {
@@ -29319,9 +29467,14 @@ impl Runner {
         };
         let (in_l, _) = self.get_io_layers();
         let layers = self.net.num_hidden_layers;
+        let in_rows = self.in_dim().0;
         let w_in = match layout.hidden.get(in_l) {
-            Some(r) => take(&self.w_in, r)?,
-            None => self.w_in.clone(),
+            Some(r) if self.sparse_in.is_some() && r.end > in_rows => {
+                return Err(format!("row range {r:?} exceeds a {in_rows}-row matrix"));
+            }
+            Some(r) if self.sparse_in.is_some() => self.in_shard_rows(r),
+            Some(r) => sparse::RecShardRows::Dense(take(&self.w_in, r)?),
+            None => self.in_shard_rows(&(0..in_rows)),
         };
         let mut w_rec = Vec::with_capacity(layers);
         let mut w_fwd = Vec::with_capacity(layers.saturating_sub(1));
@@ -29352,7 +29505,17 @@ impl Runner {
                 w_bwd.push(take(m, r)?);
             }
         }
-        let w_out = take(&self.w_out, &layout.output)?;
+        let out_rows = self.out_dim().0;
+        let w_out = if self.sparse_out.is_none() {
+            sparse::RecShardRows::Dense(take(&self.w_out, &layout.output)?)
+        } else if layout.output.end > out_rows {
+            return Err(format!(
+                "row range {:?} exceeds a {out_rows}-row matrix",
+                layout.output
+            ));
+        } else {
+            self.out_shard_rows(&layout.output)
+        };
         self.install_shard_rows_with(layout.clone(), w_in, w_rec, w_fwd, w_bwd, w_out)?;
         Ok(layout)
     }
@@ -29369,19 +29532,24 @@ impl Runner {
         w_out: Array2<f64>,
     ) -> Result<(), String> {
         let w_rec = w_rec.into_iter().map(sparse::RecShardRows::Dense).collect();
+        let (w_in, w_out) = (
+            sparse::RecShardRows::Dense(w_in),
+            sparse::RecShardRows::Dense(w_out),
+        );
         self.install_shard_rows_with(layout, w_in, w_rec, w_fwd, w_bwd, w_out)
     }
 
-    /// [`Self::install_shard_rows`] with each recurrent layer's rows in its
-    /// own storage (a sparse layer's shard holds only its rows' synapses).
+    /// [`Self::install_shard_rows`] with `w_in`, each recurrent layer and
+    /// `w_out` in its own storage (a sparse matrix's shard holds only its
+    /// rows' synapses).
     pub fn install_shard_rows_with(
         &mut self,
         layout: ShardRowLayout,
-        w_in: Array2<f64>,
+        w_in: sparse::RecShardRows,
         w_rec: Vec<sparse::RecShardRows>,
         w_fwd: Vec<Array2<f64>>,
         w_bwd: Vec<Array2<f64>>,
-        w_out: Array2<f64>,
+        w_out: sparse::RecShardRows,
     ) -> Result<(), String> {
         if let Some(blocker) = self.partition_storage_blocker() {
             return Err(blocker.to_owned());
@@ -29391,7 +29559,7 @@ impl Runner {
             || w_rec.len() != self.w_hh_rec.len()
             || w_fwd.len() != self.w_hh_fwd.len()
             || w_bwd.len() != self.w_hh_bwd.len()
-            || w_out.nrows() != layout.output.len()
+            || w_out.dim().0 != layout.output.len()
         {
             return Err("shard weight rows do not match the network".to_owned());
         }
@@ -29400,13 +29568,12 @@ impl Runner {
                 return Err(format!("recurrent rows of layer {l} have the wrong shape"));
             }
         }
-        self.w_in = w_in;
         for (l, rows) in w_rec.into_iter().enumerate() {
             self.install_rec_shard_rows(l, rows);
         }
+        self.install_io_shard_rows(w_in, w_out);
         self.w_hh_fwd = w_fwd;
         self.w_hh_bwd = w_bwd;
-        self.w_out = w_out;
         // The matrices now hold only this shard's rows: mark every device
         // copy stale rather than rely on the element-count check in
         // `run_cl_plasticity_matrix`.
@@ -29467,13 +29634,24 @@ impl Runner {
         let f = |m: &Array2<f64>| m.len() * std::mem::size_of::<f64>();
         let fs = |v: &[Array2<f64>]| v.iter().map(f).sum::<usize>();
         let p = |v: &[PresenceCounts]| v.iter().map(PresenceCounts::heap_bytes).sum::<usize>();
+        let sp = |m: Option<&crate::aarnn::sparse::SparseRows>| {
+            m.map_or(0, crate::aarnn::sparse::SparseRows::heap_bytes)
+        };
         #[allow(unused_mut)]
         let mut out = vec![
-            ("w_in", f(&self.w_in)),
+            ("w_in", f(&self.w_in) + sp(self.sparse_in.as_ref())),
             ("w_hh_fwd", fs(&self.w_hh_fwd)),
             ("w_hh_bwd", fs(&self.w_hh_bwd)),
-            ("w_hh_rec", fs(&self.w_hh_rec) + self.sparse_weight_bytes()),
-            ("w_out", f(&self.w_out)),
+            (
+                "w_hh_rec",
+                fs(&self.w_hh_rec)
+                    + self
+                        .sparse_rec
+                        .iter()
+                        .map(|m| sp(m.as_ref()))
+                        .sum::<usize>(),
+            ),
+            ("w_out", f(&self.w_out) + sp(self.sparse_out.as_ref())),
             ("w_gap", fs(&self.w_gap)),
             ("conn_presence_in", self.conn_presence_in.heap_bytes()),
             ("conn_presence_fwd", p(&self.conn_presence_fwd)),

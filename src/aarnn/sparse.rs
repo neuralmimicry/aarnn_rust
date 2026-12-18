@@ -137,13 +137,73 @@ impl<T: CsrValue> Csr<T> {
 
 /// The synapses onto one postsynaptic cell: presynaptic columns strictly
 /// ascending and their weights.
+///
+/// The per-edge fields are private: callers read through [`Self::cols`],
+/// [`Self::iter`], [`Self::stored`] and [`Self::get`] and write through
+/// [`Self::with_weights_mut`], [`Self::set`], [`Self::push`] and the
+/// structural methods, so the value encoding can change underneath (the
+/// compact computed-weight tier, phase 5 of the ExecPlan).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct SparseRow {
-    pub idx: Vec<u32>,
-    pub w: Vec<f64>,
+    idx: Vec<u32>,
+    w: Vec<f64>,
 }
 
 impl SparseRow {
+    /// A row without synapses (usable in a `static`).
+    pub const EMPTY: SparseRow = SparseRow {
+        idx: Vec::new(),
+        w: Vec::new(),
+    };
+
+    /// A row from its presynaptic columns (strictly ascending) and their
+    /// weights.
+    pub fn from_parts(idx: Vec<u32>, w: Vec<f64>) -> Result<Self, String> {
+        if idx.len() != w.len() {
+            return Err(format!("{} columns but {} weights", idx.len(), w.len()));
+        }
+        if idx.windows(2).any(|p| p[0] >= p[1]) {
+            return Err("columns are not strictly ascending".to_owned());
+        }
+        Ok(Self { idx, w })
+    }
+
+    /// A row holding the non-zero values of `vals` (column = index).
+    pub fn from_dense(vals: &[f64]) -> Self {
+        let mut row = Self::default();
+        for (c, &w) in vals.iter().enumerate() {
+            row.push(c, w);
+        }
+        row
+    }
+
+    /// The stored presynaptic columns, strictly ascending.
+    #[inline]
+    pub fn cols(&self) -> &[u32] {
+        &self.idx
+    }
+
+    /// `(column, weight)` of every stored entry (explicit zeros included),
+    /// columns ascending: the step's walk, which adds every stored term.
+    #[inline]
+    pub fn stored(&self) -> impl Iterator<Item = (usize, f64)> + '_ {
+        self.idx.iter().zip(&self.w).map(|(&c, &w)| (c as usize, w))
+    }
+
+    /// Weight of the `k`-th stored entry.
+    #[inline]
+    pub fn weight_at(&self, k: usize) -> f64 {
+        self.w[k]
+    }
+
+    /// Run `f` on the stored columns and a mutable slice of their weights
+    /// (plasticity and maintenance kernels: they change existing synapses
+    /// only, so the columns stay as they are).
+    #[inline]
+    pub fn with_weights_mut<R>(&mut self, f: impl FnOnce(&[u32], &mut [f64]) -> R) -> R {
+        f(&self.idx, &mut self.w)
+    }
+
     /// Stored entries (explicit zeros included).
     pub fn len(&self) -> usize {
         self.idx.len()
@@ -276,9 +336,11 @@ impl DriveAccumulator for SplitDrive {
 }
 
 /// Row-sparse matrix: rows are postsynaptic cells, columns presynaptic.
+/// The column count changes only through [`Self::resize`] and the
+/// structural methods.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct SparseRows {
-    pub cols: usize,
+    cols: usize,
     pub rows: Vec<SparseRow>,
 }
 
@@ -356,6 +418,31 @@ impl SparseRows {
             })
             .collect();
         Ok(Self { cols, rows: out })
+    }
+
+    /// Position of synapse `(row, col)` among its row's stored entries
+    /// (`None` when absent). Entry order is row-major, columns ascending:
+    /// appending a newborn's column or row keeps every existing position;
+    /// inserting or removing an entry inside a row, or removing a cell,
+    /// shifts the later positions of that row (and, for a removed row, the
+    /// later rows).
+    #[inline]
+    pub fn entry_in_row(&self, row: usize, col: usize) -> Option<usize> {
+        self.rows.get(row)?.find(col).ok()
+    }
+
+    /// First entry of each row in the row-major entry order (`nrows + 1`
+    /// values, CSR `indptr`): synapse `(row, col)` is entry
+    /// `offsets[row] + entry_in_row(row, col)`.
+    pub fn row_offsets(&self) -> Vec<u64> {
+        let mut offsets = Vec::with_capacity(self.rows.len() + 1);
+        let mut n = 0u64;
+        offsets.push(0);
+        for row in &self.rows {
+            n += row.len() as u64;
+            offsets.push(n);
+        }
+        offsets
     }
 
     /// CSR of the non-zero synapses (explicit zeros dropped).
@@ -550,6 +637,40 @@ pub enum RowsRef<'a> {
 }
 
 impl<'a> RowsRef<'a> {
+    /// The matrix whose storage is `sparse` when that is set (a sparse
+    /// matrix's dense slot is a placeholder), else `dense`.
+    pub fn of(dense: &'a Array2<f64>, sparse: Option<&'a SparseRows>) -> Self {
+        match sparse {
+            Some(m) => Self::Sparse(m),
+            None => Self::Dense(dense),
+        }
+    }
+
+    /// An owned copy, in the same storage and shape, holding only the
+    /// synapses `(post, pre)` for which `keep` is true.
+    pub fn filtered(&self, keep: impl Fn(usize, usize) -> bool) -> OwnedRows {
+        match *self {
+            Self::Dense(m) => {
+                let mut out = Array2::zeros(m.raw_dim());
+                for ((post, pre), w) in m.indexed_iter() {
+                    if keep(post, pre) {
+                        out[(post, pre)] = *w;
+                    }
+                }
+                OwnedRows::Dense(out)
+            }
+            Self::Sparse(m) => {
+                let mut out = SparseRows::zeros(m.nrows(), m.ncols());
+                for (post, pre, w) in m.iter() {
+                    if keep(post, pre) {
+                        out.rows[post].push(pre, w);
+                    }
+                }
+                OwnedRows::Sparse(out)
+            }
+        }
+    }
+
     pub fn nrows(&self) -> usize {
         match self {
             Self::Dense(m) => m.nrows(),
@@ -613,6 +734,30 @@ impl<'a> RowsRef<'a> {
         F: Fn(usize, RowView<'a>) + Sync + Send,
     {
         let _ = self.map_rows(parallel, f);
+    }
+}
+
+/// A weight matrix (or some of its rows) in either storage, owned.
+#[derive(Clone, Debug)]
+pub enum OwnedRows {
+    Dense(Array2<f64>),
+    Sparse(SparseRows),
+}
+
+impl OwnedRows {
+    pub fn dim(&self) -> (usize, usize) {
+        match self {
+            Self::Dense(m) => m.dim(),
+            Self::Sparse(m) => m.dim(),
+        }
+    }
+
+    /// Read by row.
+    pub fn rows(&self) -> RowsRef<'_> {
+        match self {
+            Self::Dense(m) => RowsRef::Dense(m),
+            Self::Sparse(m) => RowsRef::Sparse(m),
+        }
     }
 }
 

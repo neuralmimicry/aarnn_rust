@@ -441,11 +441,45 @@ fn state_summary(
     let mut fnv = Fnv::new();
     let mut matrices = Vec::new();
     let mut presence = Vec::new();
-    matrices.push(matrix_summary("w_in", &r.w_in));
-    fnv.f64s(r.w_in.iter());
-    fnv.u32s(r.conn_presence_in.to_dense().iter());
-    presence.push(
-        serde_json::json!({"name": "w_in", "sum": presence_sum(&r.conn_presence_in.to_dense())}),
+    // A sparse matrix is summarised from its stored synapses and CSR
+    // presence (the digest then covers `(row, column, weight)` and differs
+    // from the dense one); densifying it here would cost the dense memory.
+    fn io(
+        out: (
+            &mut Fnv,
+            &mut Vec<serde_json::Value>,
+            &mut Vec<serde_json::Value>,
+        ),
+        name: &str,
+        m: &Array2<f64>,
+        sp: Option<&aarnn_rust::aarnn::sparse::SparseRows>,
+        p: &aarnn_rust::aarnn::maintenance::PresenceCounts,
+    ) {
+        let (fnv, matrices, presence) = out;
+        if let Some(sp) = sp {
+            let (rows, cols) = sp.dim();
+            matrices.push(matrix_summary_of(name, rows, cols, sp.iter().map(|e| e.2)));
+            for (j, i, w) in sp.iter() {
+                fnv.u32s([j as u32, i as u32].iter());
+                fnv.f64s(std::iter::once(&w));
+            }
+            let csr = p.to_csr();
+            fnv.u32s(csr.values.iter());
+            let sum: u64 = csr.values.iter().map(|&v| v as u64).sum();
+            presence.push(serde_json::json!({"name": name, "sum": sum}));
+        } else {
+            matrices.push(matrix_summary(name, m));
+            fnv.f64s(m.iter());
+            fnv.u32s(p.to_dense().iter());
+            presence.push(serde_json::json!({"name": name, "sum": presence_sum(&p.to_dense())}));
+        }
+    }
+    io(
+        (&mut fnv, &mut matrices, &mut presence),
+        "w_in",
+        &r.w_in,
+        r.sparse_in.as_ref(),
+        &r.conn_presence_in,
     );
     for (l, m) in r.w_hh_fwd.iter().enumerate() {
         matrices.push(matrix_summary(&format!("w_hh_fwd[{l}]"), m));
@@ -496,11 +530,12 @@ fn state_summary(
         presence
             .push(serde_json::json!({"name": format!("w_hh_rec[{l}]"), "sum": presence_sum(m)}));
     }
-    matrices.push(matrix_summary("w_out", &r.w_out));
-    fnv.f64s(r.w_out.iter());
-    fnv.u32s(r.conn_presence_out.to_dense().iter());
-    presence.push(
-        serde_json::json!({"name": "w_out", "sum": presence_sum(&r.conn_presence_out.to_dense())}),
+    io(
+        (&mut fnv, &mut matrices, &mut presence),
+        "w_out",
+        &r.w_out,
+        r.sparse_out.as_ref(),
+        &r.conn_presence_out,
     );
     for v in &r.v_h {
         fnv.f64s(v.iter());
@@ -590,9 +625,12 @@ fn main() {
         .filter_map(|l| r.rec_sparse(l).map(|m| (l, m.nnz())))
         .collect();
     eprintln!(
-        "[bench] after load: {} resident_weight_bytes={} sparse_rec_layers(layer,nnz)={sparse_layers:?}",
+        "[bench] after load: {} resident_weight_bytes={} sparse_rec_layers(layer,nnz)={sparse_layers:?} \
+         sparse_in_nnz={:?} sparse_out_nnz={:?}",
         proc_memory(),
         r.resident_weight_bytes(),
+        r.sparse_in.as_ref().map(|m| m.nnz()),
+        r.sparse_out.as_ref().map(|m| m.nnz()),
     );
     // Where the load went (the phases timed during import).
     let mut load_phases = aarnn_rust::obs::Metrics::global().drain();

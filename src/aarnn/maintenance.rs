@@ -650,11 +650,9 @@ impl PresenceTrack {
             .rows
             .iter()
             .map(|row| {
-                row.idx
-                    .iter()
-                    .zip(&row.w)
+                row.stored()
                     .filter(|(_, w)| w.abs() > PRESENCE_EPSILON)
-                    .map(|(&c, _)| c)
+                    .map(|(c, _)| c as u32)
                     .collect()
             })
             .collect();
@@ -1023,13 +1021,13 @@ fn sparse_presence_adds(
     earlier: u32,
 ) -> (Vec<(u32, u32)>, Vec<u32>) {
     let was_end = was.partition_point(|&c| (c as usize) < n_cols);
-    let row_end = row.idx.partition_point(|&c| (c as usize) < n_cols);
+    let row_end = row.cols().partition_point(|&c| (c as usize) < n_cols);
     let mut adds = Vec::with_capacity(row_end.max(was_end));
     let mut next = Vec::with_capacity(row_end + (was.len() - was_end));
     let (mut a, mut b) = (0usize, 0usize);
     while a < was_end || b < row_end {
         let ca = (a < was_end).then(|| was[a]);
-        let cb = (b < row_end).then(|| row.idx[b]);
+        let cb = (b < row_end).then(|| row.cols()[b]);
         let c = match (ca, cb) {
             (Some(x), Some(y)) => x.min(y),
             (Some(x), None) => x,
@@ -1042,7 +1040,7 @@ fn sparse_presence_adds(
         }
         let mut is = false;
         if cb == Some(c) {
-            is = row.w[b].abs() > PRESENCE_EPSILON;
+            is = row.weight_at(b).abs() > PRESENCE_EPSILON;
             b += 1;
         }
         let add = (if was_bit { earlier } else { 0 }) + u32::from(is);
@@ -1515,30 +1513,32 @@ pub fn apply_sparse_plasticity(
         }
         let post = at(&terms.post, row);
         let post_trace = at(&terms.post_trace, row);
-        let mut visited = 0usize;
-        for (&c, w) in weights.idx.iter().zip(weights.w.iter_mut()) {
-            let col = c as usize;
-            let current = *w;
-            if current == 0.0
-                || col_learns.is_some_and(|learns| !learns.get(col).copied().unwrap_or(false))
-            {
-                continue;
+        weights.with_weights_mut(|cols, ws| {
+            let mut visited = 0usize;
+            for (&c, w) in cols.iter().zip(ws.iter_mut()) {
+                let col = c as usize;
+                let current = *w;
+                if current == 0.0
+                    || col_learns.is_some_and(|learns| !learns.get(col).copied().unwrap_or(false))
+                {
+                    continue;
+                }
+                visited += 1;
+                let delta = weight_delta(
+                    rule,
+                    eta,
+                    at(&terms.pre, col),
+                    post,
+                    at(&terms.pre_trace, col),
+                    post_trace,
+                    current,
+                );
+                if current.is_finite() && delta.is_finite() {
+                    *w = apply_weight_delta(current, delta, w_min, w_max);
+                }
             }
-            visited += 1;
-            let delta = weight_delta(
-                rule,
-                eta,
-                at(&terms.pre, col),
-                post,
-                at(&terms.pre_trace, col),
-                post_trace,
-                current,
-            );
-            if current.is_finite() && delta.is_finite() {
-                *w = apply_weight_delta(current, delta, w_min, w_max);
-            }
-        }
-        visited
+            visited
+        })
     });
     visited.into_iter().sum()
 }
@@ -1555,15 +1555,13 @@ pub fn homeostatic_scale_sparse_rows_tracked_par(
     if k <= 0.0 || mat.nrows() == 0 || mat.ncols() == 0 {
         return;
     }
-    let sums = map_sparse_rows_mut(mat, parallel, |j, row| match rate_error.get(j) {
-        Some(e) if e.is_finite() && *e != 0.0 => Some(homeostatic_scale_row(
-            ArrayViewMut1::from(row.w.as_mut_slice()),
-            *e,
-            k,
-            w_max,
-        )),
-        _ => None,
-    });
+    let sums =
+        map_sparse_rows_mut(mat, parallel, |j, row| match rate_error.get(j) {
+            Some(e) if e.is_finite() && *e != 0.0 => Some(row.with_weights_mut(|_, w| {
+                homeostatic_scale_row(ArrayViewMut1::from(w), *e, k, w_max)
+            })),
+            _ => None,
+        });
     if let Some(t) = totals {
         for (j, s) in sums.into_iter().enumerate() {
             if let (Some((before, after)), Some(t)) = (s, t.get_mut(j)) {
@@ -1588,15 +1586,9 @@ pub fn slow_maintenance_sparse_rows(
         return Vec::new();
     }
     let changed = map_sparse_rows_mut(mat, parallel, |j, row| {
-        let SparseRow { idx, w } = row;
-        slow_maintenance_row(
-            j,
-            ArrayViewMut1::from(w.as_mut_slice()),
-            Some(idx),
-            scaling,
-            dale,
-            steps,
-        )
+        row.with_weights_mut(|idx, w| {
+            slow_maintenance_row(j, ArrayViewMut1::from(w), Some(idx), scaling, dale, steps)
+        })
     });
     changed
         .into_iter()
@@ -1617,13 +1609,15 @@ pub fn enforce_dale_sparse_with_mask_par(
         return;
     }
     let _ = map_sparse_rows_mut(mat, parallel, |_, row| {
-        for (&c, w) in row.idx.iter().zip(row.w.iter_mut()) {
-            let v = *w;
-            let inhibitory = inhibitory_mask.get(c as usize).copied().unwrap_or(false);
-            let target = if inhibitory { -v.abs() } else { v.abs() };
-            let blended = v + strictness * (target - v);
-            *w = blended.clamp(-max_abs_w, max_abs_w);
-        }
+        row.with_weights_mut(|cols, ws| {
+            for (&c, w) in cols.iter().zip(ws.iter_mut()) {
+                let v = *w;
+                let inhibitory = inhibitory_mask.get(c as usize).copied().unwrap_or(false);
+                let target = if inhibitory { -v.abs() } else { v.abs() };
+                let blended = v + strictness * (target - v);
+                *w = blended.clamp(-max_abs_w, max_abs_w);
+            }
+        });
     });
 }
 

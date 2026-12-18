@@ -1,6 +1,7 @@
 # ExecPlan: sparse recurrent weights (complete connectomes on one node)
 
-Status: phases 1-3 implemented for `w_hh_rec`, 18 Dec 2026 (see "Progress and plan changes").
+Status: phases 1-3 implemented for `w_hh_rec` and phase 4 for `w_in`/`w_out`, 18 Dec 2026 (see
+"Progress and plan changes"); phase 5 planned.
 Branch `feat/sparse-recurrent-weights` (off `origin/main` 5680885e).
 Owner of the runner storage and its interface: plasticity agent. Owner of the importers:
 complete-import agent (`fix/connectome-import-complete`).
@@ -304,6 +305,115 @@ has to persist per edge is what the two boutons themselves store, plus the conne
   (`partition_storage_blocker`: growth or plasticity on means every shard is a replica).
   Complete imports have growth on, so today a shard group of a complete fly replicates; each
   replica holds the whole sparse matrix (0.16-0.31 GB).
+
+### Phase 4 (sparse `w_in` and `w_out`)
+
+Done second, after phase 1 (coordinator's order: 1, 4, 2, 3; the commits keep 1, 2, 3, 4
+because phases 2 and 3 were complete when the order changed).
+
+- The same sidecar: `Runner::sparse_in` and `Runner::sparse_out`, with `(H_in, 0)` and
+  `(O, 0)` placeholders. `load_matrix` loads any matrix under `weight_storage` (auto: sparse
+  when the snapshot gives CSR or the dense form exceeds `weight_storage_dense_max_bytes`), and
+  snapshots write sparse `w_in`/`w_out` and their presence counters as CSR.
+- Row API for both storages: `in_dim`/`out_dim`, `in_rows`/`out_rows` (`RowsRef`),
+  `in_weight`/`out_weight`, `in_shard_rows`/`out_shard_rows`, and `add_graded_drive_in`, the
+  storage-agnostic entry for graded sensory afferents (`set_graded_sensory_rates`, b21e6c29 on
+  `feat/fly-pair-showcase`, ports by calling it in place of
+  `add_graded_drive_rows(&self.w_in, ..)` and using `in_dim().1` for the channel count).
+- Step: the sensory and output loops visit `sensory_pre(jw, S)` / `output_pre(kw, H)` (every
+  index for a dense row, the stored synapses below the bound for a sparse row) and read
+  `in_weight`/`out_weight`; the dense loops run unchanged. The graded output drive and the
+  committed output drive read either storage.
+- Growth: the three spawn paths have sparse twins (`spawn_sparse_in_l0`,
+  `spawn_sparse_in_layer`, `spawn_sparse_in_next`, `spawn_sparse_out_col`,
+  `spawn_sparse_out_next`) with the dense draws in the dense order. They build the newborn's
+  row (S values) or column (O values) densely and store it sparse, and the free-channel search
+  uses one pass over the stored synapses instead of an H x S column scan. Removal drops the
+  row (`w_in`) or the column (`w_out`). Seeded sensory and output resizes keep the overlap and
+  write the new block (`resize_with_block`). The I/O connectivity floor counts columns in one
+  pass.
+- Maintenance and learning: Dale (masks, enforcement, violation count), the fused slow pass,
+  rate homeostasis and CPU plasticity run their sparse kernels on `w_in`/`w_out`; presence,
+  long-term counts and connection counts read the stored synapses.
+- Morphology: `rebuild_morphology` passes `in_rows`/`out_rows`, `Morphology::resize_io` takes
+  `RowsRef` (`RowsRef::filtered` keeps the new peripheral cells' synapses in the same storage),
+  and point-only reconstruction and `mean_synapse_lengths` read `RowsRef::entries`.
+- Shards: `install_shard_rows_with` takes `w_in` and `w_out` rows in their storage
+  (`RecShardRows`, now `crate::aarnn::sparse::OwnedRows`), INIT tags them like the recurrent
+  rows, and `exported_cells` finds output-layer cells with foreign or any output synapses in one
+  pass over the sparse `w_out`.
+- Guards (c), unchanged in kind: device paths (`device_blocker` covers any sparse matrix),
+  import rewiring (a sparse `w_in`/`w_out` is kept whole), `repopulate_matrices_from_synapses`
+  and the dendritic/bouton overlay (routed morphology only, refused with sparse storage).
+- Follow-ups (display only, no effect on the simulation): `engine.rs` topology/display edges,
+  the UI's `compute_edges_from_snapshot`, `viz.rs` and the GA summary read the dense slots, so
+  they show no edges of a sparse matrix.
+- Per-edge fields private (phase 5 groundwork, coordinator 18 Dec): `SparseRow`'s columns and
+  weights are reached only through `cols`, `stored`, `iter`, `get`, `weight_at`,
+  `with_weights_mut`, `from_parts`/`from_dense` and the structural methods, and the column
+  count of `SparseRows` changes only through `resize` and the structural methods.
+- Entry order (for the morphology-slimming branch's contact CSR): entries are row-major with
+  columns ascending. `SparseRows::entry_in_row(row, col)` gives a synapse's position in its row
+  and `row_offsets()` the CSR `indptr`, so its global entry index is
+  `row_offsets()[row] + entry_in_row(row, col)`. Weight updates in place (plasticity,
+  scaling, Dale, a weight driven to zero by `with_weights_mut`) keep every position. Appending
+  a newborn's row keeps every global index; appending a newborn's column keeps every in-row
+  position but moves the global index of later rows by the entries added above them.
+  Inserting or removing an entry inside a row (floor synapses, morphology contacts,
+  `set(.., 0.0)`, `remove_col`) or removing a cell shifts the later positions of that row and
+  the global index of the later rows. A consumer that keys per-entry data on the global index
+  re-derives `row_offsets()` after any structural edit.
+
+### Proof: complete BANC and male CNS on one node (18 Dec, this laptop)
+
+Real imports from the complete-import agent (`target/complete/*_complete.snapshot.json`, every
+neuron and synapse, `weight_storage: auto`), not synthetic networks.
+
+Setup:
+
+- Release `runner_step_bench` (`growth3d,morpho`), 2 warm-up steps and 50 timed steps.
+- Each run under `systemd-run --user --scope -p MemoryMax=20G -p MemorySwapMax=0`. The plan
+  said 48G, but only about 25 GB was free with other agents running, and the peak use was
+  under 1.3 GB.
+- `NM_REALTIME_DISABLE_MORPHO=1` (see below).
+- The load average was 14-21 on 16 cores from other agents' builds, so the step times are
+  noisy.
+
+| Network | Hidden / sensory / output | Stored synapses (rec / in / out) | Load | Peak RSS | Weights resident | Step mean / p50 / p95 |
+|---|---|---|---|---|---|---|
+| BANC v888 | 188,508 / 5,198 / 727 | 13,620,865 / 19,493 / 727 | 6.5 s | 0.76 GB | 194 MB | 823 / 816 / 1193 ms |
+| male CNS v1 | 211,577 / 5,184 / 764 | 26,028,386 / 21,891 / 764 | 7.3 s | 1.26 GB | 347 MB | 549 / 461 / 974 ms |
+
+For scale, dense storage would need 7.8 GB for BANC's `w_in` alone and 284 GB for its
+recurrent matrix.
+
+Findings outside sparse storage, for their owners:
+
+- **Import morphology rebuild (blocker without the knob).** With the `morpho` feature (part
+  of `engine_runtime`), import runs `Morphology::from_weights_rows` even when
+  `use_morphology` is false.
+  - Its `enforce_unique_geometry` pass (default on) scans every other synapse for each segment
+    whose box spans more than `SegmentBoxGrid::MAX_CELLS` (64) grid cells. Almost every
+    cross-brain synapse does, so the pass costs about n² pair checks.
+  - A BANC run without the knob was still in that pass after 16 min at 628 % CPU.
+  - `NM_REALTIME_DISABLE_MORPHO=1`, an existing knob, skips the rebuild; the proof runs
+    above use it.
+  - A fix belongs in `morphology.rs`: skip the rebuild for `use_morphology: false`, or index
+    long segments properly.
+- **Point-only reconstruction.** Small fly imports stay under the 50,000-connection budget,
+  so `reconstruct_point_only_import` runs. It is serial and scales with connections squared:
+  the 660-cell parity pair, with 43,690 connections, spent more than 20 min in it in
+  release, and the debug parity test timed out at 80 min. The parity test therefore runs with
+  `NM_POINT_RECONSTRUCTION_MAX_CONNECTIONS=1` (both twins skip it alike).
+  - Result: in release, the pair runs 300 steps bit-identically to its dense file (13.6 s),
+    with CSR `w_in`, `w_hh_rec` and `w_out`.
+  - No cell was born or removed in those 300 steps, so growth parity still rests on the
+    synthetic growth tests.
+  - The point-only reconstruction reads both storages (`RowsRef::entries`), and the small
+    twin tests import under the budget, so it runs there.
+- **Step parallelism.** The bench process used about 150 % CPU on 16 threads. The sparse
+  step's row walk and the per-cell phases around it run mostly serially at this size, which
+  is a speed follow-up.
 
 ## Stacking
 
