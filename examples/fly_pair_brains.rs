@@ -33,7 +33,9 @@
 //! with no random floor; the histaminergic synapses onto the lamina monopolar cells are
 //! inhibitory in the network. `spike` keeps the old rate-coded spike trains for comparison.
 //! Eye levels are logged every `--eye-level-every` frames (default 10) to
-//! `<fly>_eye_levels.jsonl`; in `<fly>_sensors.jsonl` those channels read 0.
+//! `<fly>_eye_levels.jsonl`. In `<fly>_sensors.jsonl` those channels carry their level
+//! (0..255) and the header lists them (`graded_channels`, `graded_release_hz_at_255`), so
+//! the UI replay (`NM_UI_REPLAY_INPUT`) drives them graded too; spike channels read 0/1.
 //!
 //! `--world-arg` passes one argument through to the world (repeatable). `--type-log`
 //! writes `<fly>_types.jsonl`: per window, the mean spike rate of every hidden cell group
@@ -457,7 +459,9 @@ impl Brain {
                 "network": path,
                 "frame_ms": 2.0,
                 "encoding": "1 = the drosophila_senses_v1 afferent fired since the previous frame",
-                "graded_channels_read_0": !graded.is_empty(),
+                "graded_channels": graded,
+                "graded_release_hz_at_255": PHOTORECEPTOR_RELEASE_HZ,
+                "graded_encoding": "graded channels: photoreceptor depolarisation level 0..255 (0..60 mV above dark rest), released tonically at level / 255 x graded_release_hz_at_255 (model Hz) on every 1 ms substep",
             })
         )
         .map_err(|e| e.to_string())?;
@@ -526,17 +530,17 @@ impl Brain {
     /// One 2 ms frame: record and encode the senses, two 1 ms substeps, MN spikes out.
     fn frame(&mut self, k: u64, senses: &[u8]) -> Vec<u8> {
         let t_s = k as f64 * 0.002;
-        let mut row = String::with_capacity(self.n_s * 2 + 40);
+        let mut row = String::with_capacity(self.n_s * 2 + self.graded.len() * 2 + 40);
         row.push_str(&format!("{{\"time_s\":{t_s:.3},\"sensors\":["));
         for (i, v) in senses.iter().enumerate() {
             if i > 0 {
                 row.push(',');
             }
-            row.push(if *v != 0 && !self.is_graded[i] {
-                '1'
+            if self.is_graded[i] {
+                row.push_str(&v.to_string());
             } else {
-                '0'
-            });
+                row.push(if *v != 0 { '1' } else { '0' });
+            }
         }
         row.push_str("]}\n");
         let _ = self.trace.write_all(row.as_bytes());
