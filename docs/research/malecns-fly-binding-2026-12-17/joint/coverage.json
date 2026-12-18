@@ -1,0 +1,718 @@
+{
+  "circuit": "/home/srv-archive/connectomes/obi-malecns-v1.0/neuron-v0/MaleCNS-v1.0-NEURON-v1/circuit_config.json",
+  "files": {
+    "binding": "OUT/joint/binding.json",
+    "circuit_config": "OUT/joint/circuit_config.json",
+    "mn_joints": "OUT/joint/mn_joints.csv",
+    "node_sets": "OUT/joint/node_sets.json"
+  },
+  "inputs": [
+    {
+      "cells": 21,
+      "label": "dros_hear_johnston_left_150Hz",
+      "note": "frequency tuning is not annotated per neuron: the side's JO-A/B afferents are dealt round-robin over the three bands",
+      "pool": 62,
+      "rule": "cell_sub_class=auditory & side=left",
+      "sensor": "dros_hear_johnston_left_150Hz"
+    },
+    {
+      "cells": 21,
+      "label": "dros_hear_johnston_left_300Hz",
+      "note": "frequency tuning is not annotated per neuron: the side's JO-A/B afferents are dealt round-robin over the three bands",
+      "pool": 62,
+      "rule": "cell_sub_class=auditory & side=left",
+      "sensor": "dros_hear_johnston_left_300Hz"
+    },
+    {
+      "cells": 20,
+      "label": "dros_hear_johnston_left_600Hz",
+      "note": "frequency tuning is not annotated per neuron: the side's JO-A/B afferents are dealt round-robin over the three bands",
+      "pool": 62,
+      "rule": "cell_sub_class=auditory & side=left",
+      "sensor": "dros_hear_johnston_left_600Hz"
+    },
+    {
+      "cells": 18,
+      "label": "dros_hear_johnston_right_150Hz",
+      "note": "frequency tuning is not annotated per neuron: the side's JO-A/B afferents are dealt round-robin over the three bands",
+      "pool": 52,
+      "rule": "cell_sub_class=auditory & side=right",
+      "sensor": "dros_hear_johnston_right_150Hz"
+    },
+    {
+      "cells": 17,
+      "label": "dros_hear_johnston_right_300Hz",
+      "note": "frequency tuning is not annotated per neuron: the side's JO-A/B afferents are dealt round-robin over the three bands",
+      "pool": 52,
+      "rule": "cell_sub_class=auditory & side=right",
+      "sensor": "dros_hear_johnston_right_300Hz"
+    },
+    {
+      "cells": 17,
+      "label": "dros_hear_johnston_right_600Hz",
+      "note": "frequency tuning is not annotated per neuron: the side's JO-A/B afferents are dealt round-robin over the three bands",
+      "pool": 52,
+      "rule": "cell_sub_class=auditory & side=right",
+      "sensor": "dros_hear_johnston_right_600Hz"
+    },
+    {
+      "cells": 300,
+      "label": "720575941521520307",
+      "note": "the body's thorax touch sensor stands for the legs' bristles on that side of the body",
+      "pool": 300,
+      "rule": "cell_sub_class=leg bristle & entry_nerve=ProLN",
+      "sensor": "dros_s_06_touch_front"
+    },
+    {
+      "cells": 242,
+      "label": "720575941435549582",
+      "note": "the body's thorax touch sensor stands for the legs' bristles on that side of the body",
+      "pool": 242,
+      "rule": "cell_sub_class=leg bristle & entry_nerve=MetaLN",
+      "sensor": "dros_s_07_touch_rear"
+    },
+    {
+      "cells": 109,
+      "label": "720575941516280922",
+      "note": "the body's thorax touch sensor stands for the legs' bristles on that side of the body",
+      "pool": 109,
+      "rule": "cell_sub_class=leg bristle & entry_nerve=MesoLN & side=left",
+      "sensor": "dros_s_08_touch_left"
+    },
+    {
+      "cells": 117,
+      "label": "720575941612297958",
+      "note": "the body's thorax touch sensor stands for the legs' bristles on that side of the body",
+      "pool": 117,
+      "rule": "cell_sub_class=leg bristle & entry_nerve=MesoLN & side=right",
+      "sensor": "dros_s_09_touch_right"
+    },
+    {
+      "cells": 69,
+      "label": "720575941574984861",
+      "note": "halteres sense body rotation (Coriolis); axes are not annotated, afferents dealt round-robin",
+      "pool": 205,
+      "rule": "cell_sub_class=haltere",
+      "sensor": "dros_s_03_gyro.x"
+    },
+    {
+      "cells": 68,
+      "label": "720575941481065635",
+      "note": "halteres sense body rotation (Coriolis); axes are not annotated, afferents dealt round-robin",
+      "pool": 205,
+      "rule": "cell_sub_class=haltere",
+      "sensor": "dros_s_03_gyro.y"
+    },
+    {
+      "cells": 68,
+      "label": "720575941393983382",
+      "note": "halteres sense body rotation (Coriolis); axes are not annotated, afferents dealt round-robin",
+      "pool": 205,
+      "rule": "cell_sub_class=haltere",
+      "sensor": "dros_s_03_gyro.z"
+    },
+    {
+      "cells": 159,
+      "label": "720575941633862331",
+      "note": "JO-C/E sense antennal deflection by gravity and wind; axes are not annotated, afferents dealt round-robin",
+      "pool": 475,
+      "rule": "cell_sub_class=wind_gravity",
+      "sensor": "dros_s_00_accel.x"
+    },
+    {
+      "cells": 158,
+      "label": "720575941539358613",
+      "note": "JO-C/E sense antennal deflection by gravity and wind; axes are not annotated, afferents dealt round-robin",
+      "pool": 475,
+      "rule": "cell_sub_class=wind_gravity",
+      "sensor": "dros_s_00_accel.y"
+    },
+    {
+      "cells": 158,
+      "label": "720575941526929485",
+      "note": "JO-C/E sense antennal deflection by gravity and wind; axes are not annotated, afferents dealt round-robin",
+      "pool": 475,
+      "rule": "cell_sub_class=wind_gravity",
+      "sensor": "dros_s_00_accel.z"
+    }
+  ],
+  "leg_mns_assigned": 302,
+  "leg_mns_unassigned": {
+    "fl [unknown]: no muscle for the type": 2,
+    "fl femur_reductor_muscle: no matching body joint axis": 10,
+    "fl sternal_adductor_muscle: no matching body joint axis": 2,
+    "hl MNhl01: no muscle for the type": 2,
+    "hl MNhl02: no muscle for the type": 2,
+    "hl MNhl29: no muscle for the type": 2,
+    "hl MNhl59: no muscle for the type": 2,
+    "hl MNhl60: no muscle for the type": 2,
+    "hl MNhl62: no muscle for the type": 2,
+    "hl MNhl64: no muscle for the type": 2,
+    "hl MNhl65: no muscle for the type": 3,
+    "hl MNhl87: no muscle for the type": 2,
+    "hl MNhl88: no muscle for the type": 2,
+    "hl [unknown]: no muscle for the type": 6,
+    "hl femur_reductor_muscle: no matching body joint axis": 4,
+    "hl sternal_adductor_muscle: no matching body joint axis": 2,
+    "ml MNml29: no muscle for the type": 2,
+    "ml MNml76: no muscle for the type": 1,
+    "ml MNml77: no muscle for the type": 2,
+    "ml MNml78: no muscle for the type": 6,
+    "ml MNml79: no muscle for the type": 2,
+    "ml MNml80: no muscle for the type": 6,
+    "ml MNml81: no muscle for the type": 2,
+    "ml MNml82: no muscle for the type": 2,
+    "ml MNml83: no muscle for the type": 1,
+    "ml femur_reductor_muscle: no matching body joint axis": 6,
+    "ml sternal_adductor_muscle: no matching body joint axis": 2
+  },
+  "nodes": 164606,
+  "output_mode": "joint",
+  "outputs": [
+    {
+      "actuator": "lf_coxa",
+      "channel": 0,
+      "label": "720575941552142727",
+      "mns": 6,
+      "theta": "+",
+      "types": [
+        "Sternal anterior rotator MN",
+        "Tergopleural/Pleural promotor MN"
+      ]
+    },
+    {
+      "actuator": "lf_coxa",
+      "channel": 1,
+      "label": "720575941527162905",
+      "mns": 6,
+      "theta": "-",
+      "types": [
+        "Pleural remotor/abductor MN",
+        "Sternal posterior rotator MN"
+      ]
+    },
+    {
+      "actuator": "lf_femur",
+      "channel": 2,
+      "label": "720575941447863316",
+      "mns": 8,
+      "theta": "+",
+      "types": [
+        "Sternotrochanter MN",
+        "Tergotr. MN",
+        "Tr extensor MN"
+      ]
+    },
+    {
+      "actuator": "lf_femur",
+      "channel": 3,
+      "label": "720575941486612034",
+      "mns": 11,
+      "theta": "-",
+      "types": [
+        "Acc. tr flexor MN",
+        "Tr flexor MN"
+      ]
+    },
+    {
+      "actuator": "lf_tibia",
+      "channel": 4,
+      "label": "720575941633206944",
+      "mns": 2,
+      "theta": "+",
+      "types": [
+        "Ti extensor MN"
+      ]
+    },
+    {
+      "actuator": "lf_tibia",
+      "channel": 5,
+      "label": "720575941493231536",
+      "mns": 15,
+      "theta": "-",
+      "types": [
+        "Acc. ti flexor MN",
+        "Ti flexor MN"
+      ]
+    },
+    {
+      "actuator": "lf_tarsus",
+      "channel": 6,
+      "label": "720575941579876085",
+      "mns": 2,
+      "theta": "+",
+      "types": [
+        "Ta levator MN"
+      ]
+    },
+    {
+      "actuator": "lf_tarsus",
+      "channel": 7,
+      "label": "720575941643100754",
+      "mns": 13,
+      "theta": "-",
+      "types": [
+        "Ta depressor MN",
+        "ltm MN",
+        "ltm1-tibia MN",
+        "ltm2-femur MN"
+      ]
+    },
+    {
+      "actuator": "lm_coxa",
+      "channel": 8,
+      "label": "720575941657879576",
+      "mns": 2,
+      "theta": "+",
+      "types": [
+        "Sternal anterior rotator MN"
+      ]
+    },
+    {
+      "actuator": "lm_coxa",
+      "channel": 9,
+      "label": "720575941533704067",
+      "mns": 7,
+      "theta": "-",
+      "types": [
+        "Pleural remotor/abductor MN",
+        "Sternal posterior rotator MN"
+      ]
+    },
+    {
+      "actuator": "lm_femur",
+      "channel": 10,
+      "label": "720575941441623899",
+      "mns": 5,
+      "theta": "+",
+      "types": [
+        "Sternotrochanter MN",
+        "Tergotr. MN",
+        "Tr extensor MN"
+      ]
+    },
+    {
+      "actuator": "lm_femur",
+      "channel": 11,
+      "label": "720575941456897005",
+      "mns": 9,
+      "theta": "-",
+      "types": [
+        "Acc. tr flexor MN",
+        "Tr flexor MN"
+      ]
+    },
+    {
+      "actuator": "lm_tibia",
+      "channel": 12,
+      "label": "720575941488287797",
+      "mns": 2,
+      "theta": "+",
+      "types": [
+        "Ti extensor MN"
+      ]
+    },
+    {
+      "actuator": "lm_tibia",
+      "channel": 13,
+      "label": "720575941720479034",
+      "mns": 11,
+      "theta": "-",
+      "types": [
+        "Acc. ti flexor MN",
+        "Ti flexor MN"
+      ]
+    },
+    {
+      "actuator": "lm_tarsus",
+      "channel": 14,
+      "label": "720575941470212471",
+      "mns": 0,
+      "theta": "+",
+      "types": []
+    },
+    {
+      "actuator": "lm_tarsus",
+      "channel": 15,
+      "label": "720575941471839296",
+      "mns": 6,
+      "theta": "-",
+      "types": [
+        "ltm MN",
+        "ltm1-tibia MN",
+        "ltm2-femur MN"
+      ]
+    },
+    {
+      "actuator": "lr_coxa",
+      "channel": 16,
+      "label": "720575941519464046",
+      "mns": 2,
+      "theta": "+",
+      "types": [
+        "Sternal anterior rotator MN"
+      ]
+    },
+    {
+      "actuator": "lr_coxa",
+      "channel": 17,
+      "label": "720575941611791590",
+      "mns": 6,
+      "theta": "-",
+      "types": [
+        "Pleural remotor/abductor MN",
+        "Sternal posterior rotator MN"
+      ]
+    },
+    {
+      "actuator": "lr_femur",
+      "channel": 18,
+      "label": "720575941618366079",
+      "mns": 5,
+      "theta": "+",
+      "types": [
+        "Sternotrochanter MN",
+        "Tergotr. MN",
+        "Tr extensor MN"
+      ]
+    },
+    {
+      "actuator": "lr_femur",
+      "channel": 19,
+      "label": "720575941510475536",
+      "mns": 9,
+      "theta": "-",
+      "types": [
+        "Acc. tr flexor MN",
+        "Tr flexor MN"
+      ]
+    },
+    {
+      "actuator": "lr_tibia",
+      "channel": 20,
+      "label": "720575941508453761",
+      "mns": 2,
+      "theta": "+",
+      "types": [
+        "Ti extensor MN"
+      ]
+    },
+    {
+      "actuator": "lr_tibia",
+      "channel": 21,
+      "label": "720575941568553330",
+      "mns": 17,
+      "theta": "-",
+      "types": [
+        "Acc. ti flexor MN",
+        "Ti flexor MN"
+      ]
+    },
+    {
+      "actuator": "lr_tarsus",
+      "channel": 22,
+      "label": "720575941519463278",
+      "mns": 0,
+      "theta": "+",
+      "types": []
+    },
+    {
+      "actuator": "lr_tarsus",
+      "channel": 23,
+      "label": "720575941475745898",
+      "mns": 8,
+      "theta": "-",
+      "types": [
+        "ltm MN",
+        "ltm1-tibia MN",
+        "ltm2-femur MN"
+      ]
+    },
+    {
+      "actuator": "rf_coxa",
+      "channel": 24,
+      "label": "720575941652633585",
+      "mns": 4,
+      "theta": "+",
+      "types": [
+        "Pleural remotor/abductor MN",
+        "Sternal posterior rotator MN"
+      ]
+    },
+    {
+      "actuator": "rf_coxa",
+      "channel": 25,
+      "label": "720575941471955264",
+      "mns": 6,
+      "theta": "-",
+      "types": [
+        "Sternal anterior rotator MN",
+        "Tergopleural/Pleural promotor MN"
+      ]
+    },
+    {
+      "actuator": "rf_femur",
+      "channel": 26,
+      "label": "720575941655597785",
+      "mns": 10,
+      "theta": "+",
+      "types": [
+        "Acc. tr flexor MN",
+        "Tr flexor MN"
+      ]
+    },
+    {
+      "actuator": "rf_femur",
+      "channel": 27,
+      "label": "720575941440280767",
+      "mns": 8,
+      "theta": "-",
+      "types": [
+        "Sternotrochanter MN",
+        "Tergotr. MN",
+        "Tr extensor MN"
+      ]
+    },
+    {
+      "actuator": "rf_tibia",
+      "channel": 28,
+      "label": "720575941572713886",
+      "mns": 14,
+      "theta": "+",
+      "types": [
+        "Acc. ti flexor MN",
+        "Ti flexor MN"
+      ]
+    },
+    {
+      "actuator": "rf_tibia",
+      "channel": 29,
+      "label": "720575941551991295",
+      "mns": 2,
+      "theta": "-",
+      "types": [
+        "Ti extensor MN"
+      ]
+    },
+    {
+      "actuator": "rf_tarsus",
+      "channel": 30,
+      "label": "720575941593843589",
+      "mns": 11,
+      "theta": "+",
+      "types": [
+        "Ta depressor MN",
+        "ltm MN",
+        "ltm1-tibia MN",
+        "ltm2-femur MN"
+      ]
+    },
+    {
+      "actuator": "rf_tarsus",
+      "channel": 31,
+      "label": "720575941626500746",
+      "mns": 3,
+      "theta": "-",
+      "types": [
+        "Ta levator MN"
+      ]
+    },
+    {
+      "actuator": "rm_coxa",
+      "channel": 32,
+      "label": "720575941570128498",
+      "mns": 7,
+      "theta": "+",
+      "types": [
+        "Pleural remotor/abductor MN",
+        "Sternal posterior rotator MN"
+      ]
+    },
+    {
+      "actuator": "rm_coxa",
+      "channel": 33,
+      "label": "720575941569529458",
+      "mns": 2,
+      "theta": "-",
+      "types": [
+        "Sternal anterior rotator MN"
+      ]
+    },
+    {
+      "actuator": "rm_femur",
+      "channel": 34,
+      "label": "720575941595517735",
+      "mns": 9,
+      "theta": "+",
+      "types": [
+        "Acc. tr flexor MN",
+        "Tr flexor MN"
+      ]
+    },
+    {
+      "actuator": "rm_femur",
+      "channel": 35,
+      "label": "720575941491992807",
+      "mns": 5,
+      "theta": "-",
+      "types": [
+        "Sternotrochanter MN",
+        "Tergotr. MN",
+        "Tr extensor MN"
+      ]
+    },
+    {
+      "actuator": "rm_tibia",
+      "channel": 36,
+      "label": "720575941547394081",
+      "mns": 11,
+      "theta": "+",
+      "types": [
+        "Acc. ti flexor MN",
+        "Ti flexor MN"
+      ]
+    },
+    {
+      "actuator": "rm_tibia",
+      "channel": 37,
+      "label": "720575941531180261",
+      "mns": 2,
+      "theta": "-",
+      "types": [
+        "Ti extensor MN"
+      ]
+    },
+    {
+      "actuator": "rm_tarsus",
+      "channel": 38,
+      "label": "720575941553670791",
+      "mns": 6,
+      "theta": "+",
+      "types": [
+        "ltm MN",
+        "ltm1-tibia MN",
+        "ltm2-femur MN"
+      ]
+    },
+    {
+      "actuator": "rm_tarsus",
+      "channel": 39,
+      "label": "720575941478187841",
+      "mns": 0,
+      "theta": "-",
+      "types": []
+    },
+    {
+      "actuator": "rr_coxa",
+      "channel": 40,
+      "label": "720575941516874094",
+      "mns": 6,
+      "theta": "+",
+      "types": [
+        "Pleural remotor/abductor MN",
+        "Sternal posterior rotator MN"
+      ]
+    },
+    {
+      "actuator": "rr_coxa",
+      "channel": 41,
+      "label": "720575941455787245",
+      "mns": 2,
+      "theta": "-",
+      "types": [
+        "Sternal anterior rotator MN"
+      ]
+    },
+    {
+      "actuator": "rr_femur",
+      "channel": 42,
+      "label": "720575941593715569",
+      "mns": 9,
+      "theta": "+",
+      "types": [
+        "Acc. tr flexor MN",
+        "Tr flexor MN"
+      ]
+    },
+    {
+      "actuator": "rr_femur",
+      "channel": 43,
+      "label": "720575941553516167",
+      "mns": 6,
+      "theta": "-",
+      "types": [
+        "Sternotrochanter MN",
+        "Tergotr. MN",
+        "Tr extensor MN"
+      ]
+    },
+    {
+      "actuator": "rr_tibia",
+      "channel": 44,
+      "label": "720575941595193558",
+      "mns": 16,
+      "theta": "+",
+      "types": [
+        "Acc. ti flexor MN",
+        "Ti flexor MN"
+      ]
+    },
+    {
+      "actuator": "rr_tibia",
+      "channel": 45,
+      "label": "720575941638407199",
+      "mns": 2,
+      "theta": "-",
+      "types": [
+        "Ti extensor MN"
+      ]
+    },
+    {
+      "actuator": "rr_tarsus",
+      "channel": 46,
+      "label": "720575941558861839",
+      "mns": 7,
+      "theta": "+",
+      "types": [
+        "ltm MN",
+        "ltm1-tibia MN",
+        "ltm2-femur MN"
+      ]
+    },
+    {
+      "actuator": "rr_tarsus",
+      "channel": 47,
+      "label": "720575941525308582",
+      "mns": 0,
+      "theta": "-",
+      "types": []
+    }
+  ],
+  "population": "drosophila",
+  "schema": "aarnn-sonata-fly-binding-v1",
+  "subset": {
+    "bound": 1864,
+    "by_super_class": {
+      "ascending_neuron": 783,
+      "cb_intrinsic": 1499,
+      "cb_sensory": 593,
+      "descending_neuron": 634,
+      "efferent_ascending": 3,
+      "sensory_ascending": 256,
+      "sensory_descending": 2,
+      "visual_centrifugal": 24,
+      "vnc_efferent": 4,
+      "vnc_endocrine": 2,
+      "vnc_intrinsic": 6579,
+      "vnc_motor": 302,
+      "vnc_sensory": 1319
+    },
+    "cells": 12000,
+    "edge_rows_read": 124009421,
+    "node_set": "fly_binding_subset",
+    "premotor": 6757,
+    "premotor_candidates": 8791,
+    "sensory_target_candidates": 7944,
+    "sensory_targets": 3379
+  }
+}

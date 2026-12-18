@@ -622,3 +622,112 @@ fn channel_models_are_indexed_per_cell() {
             .contains("depth 4")
     );
 }
+
+#[test]
+fn body_where_conditions_virtual_populations_and_group_coverage() {
+    use aarnn_sonata::BodyBinding;
+    let (_d, cfg) = circuit();
+    let body = BodyBinding::from_value(
+        &serde_json::json!({
+            "profile": "probe",
+            "inputs": ["eye_0", "eye_1", "touch", "relay"],
+            "outputs": ["pyr_exc", "none_left"],
+            "map": {
+                "touch": {"where": {"cell_type": ["LN_fixture"]}},
+                "pyr_exc": {"where": {"etype": ["cADpyr"], "synapse_class": ["EXC"]}},
+                "none_left": {"where": {"etype": ["cADpyr"], "mtype": ["L4_SBC"]}},
+            },
+            "virtual_populations": [
+                {"name": "virtual_eye", "reason": "no photoreceptors in the circuit",
+                 "channels": ["eye_0", "eye_1"]},
+                {"name": "virtual_relay", "reason": "upstream relay cut away",
+                 "channels": ["relay"], "targets": {"where": {"cell_type": ["LPN_fixture"]}}},
+            ],
+            "groups": {"camera": ["eye_0", "eye_1"], "contact": ["touch"],
+                       "relay": ["relay"], "motor": ["pyr_exc", "none_left"]},
+        }),
+        &|g| Ok(std::path::PathBuf::from(g)),
+    )
+    .unwrap();
+    let store = import(&cfg, &ImportOptions::default()).unwrap();
+    let (snap, report) = snapshot(
+        &store,
+        &MapOptions {
+            body: Some(body),
+            ..MapOptions::default()
+        },
+    );
+    assert_eq!(snap["net"]["num_sensory_neurons"], 4);
+    assert_eq!(snap["net"]["num_output_neurons"], 2);
+    let b = &report["body_binding"];
+    assert_eq!(b["inputs"]["matched"], 1, "{b}");
+    assert_eq!(b["inputs"]["virtual"], 3);
+    assert_eq!(b["inputs"]["unmatched"], serde_json::json!([]));
+    assert_eq!(b["outputs"]["matched"], 1);
+    assert_eq!(b["outputs"]["unmatched"], serde_json::json!(["none_left"]));
+    let g = &b["groups"];
+    assert_eq!(g["camera"]["virtual"], 2);
+    assert_eq!(g["camera"]["cells"], 0);
+    assert_eq!(g["contact"]["matched"], 1);
+    assert_eq!(g["contact"]["cells"], 1);
+    assert_eq!(g["relay"]["virtual"], 1);
+    assert_eq!(g["relay"]["cells"], 1);
+    assert_eq!(g["motor"]["matched"], 1);
+    assert_eq!(g["motor"]["cells"], 2, "both cADpyr EXC cells");
+    assert_eq!(
+        g["motor"]["unmatched_labels"],
+        serde_json::json!(["none_left"])
+    );
+    let vps = b["virtual_populations"].as_array().unwrap();
+    assert_eq!(vps[0]["name"], "virtual_eye");
+    assert_eq!(vps[0]["target_cells"], 0);
+    assert_eq!(vps[1]["target_cells"], 1);
+    // The eye channels reach nothing; the relay reaches the LPN cell only.
+    let s = 4usize;
+    let h = snap["net"]["num_hidden_per_layer_initial"]
+        .as_u64()
+        .unwrap() as usize;
+    let data = snap["w_in"]["data"].as_array().unwrap();
+    let col = |k: usize| {
+        (0..h)
+            .filter(|r| data[r * s + k].as_f64().unwrap() != 0.0)
+            .count()
+    };
+    assert_eq!((col(0), col(1)), (0, 0));
+    assert_eq!(col(2), 1);
+    assert_eq!(col(3), 1);
+}
+
+#[test]
+fn body_nodes_name_the_circuits_node_ids_in_a_selection() {
+    use aarnn_sonata::BodyBinding;
+    let (_d, cfg) = circuit();
+    // The `inh` node set is cortex nodes 2 and 4; the store renumbers them.
+    let store = import(
+        &cfg,
+        &ImportOptions {
+            node_set: Some("inh".into()),
+            ..ImportOptions::default()
+        },
+    )
+    .unwrap();
+    let body = BodyBinding::from_value(
+        &serde_json::json!({
+            "inputs": ["a"], "outputs": ["four", "one"],
+            "map": {"four": {"nodes": ["cortex:4"]}, "one": {"nodes": ["cortex:1"]}},
+        }),
+        &|g| Ok(std::path::PathBuf::from(g)),
+    )
+    .unwrap();
+    let (_snap, report) = snapshot(
+        &store,
+        &MapOptions {
+            body: Some(body),
+            ..MapOptions::default()
+        },
+    );
+    let b = &report["body_binding"];
+    // Circuit node 4 is in the selection (bound); node 1 is not.
+    assert_eq!(b["outputs"]["matched"], 1, "{b}");
+    assert_eq!(b["outputs"]["unmatched"], serde_json::json!(["one"]));
+}
