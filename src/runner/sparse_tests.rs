@@ -305,6 +305,43 @@ fn sparse_snapshot_round_trip_is_bit_identical() {
     assert_eq!(all_weights(&back), all_weights(&back_dense));
 }
 
+/// The import agent's parity pair (a real BANC subset written once dense
+/// and once as CSR, growth and plasticity on): the CSR file loads sparse
+/// and runs exactly as the dense file. Set `NM_SPARSE_PARITY_DIR` to the
+/// directory holding `parity_dense.snapshot.json` and
+/// `parity_csr.snapshot.json`; skipped (with a note) when unset.
+#[test]
+fn imported_parity_pair_runs_identically() {
+    let Some(dir) = std::env::var_os("NM_SPARSE_PARITY_DIR") else {
+        eprintln!("[sparse] NM_SPARSE_PARITY_DIR unset: parity-pair check skipped");
+        return;
+    };
+    let dir = std::path::PathBuf::from(dir);
+    let read = |f: &str| std::fs::read_to_string(dir.join(f)).expect("parity file");
+    let load = |text: &str| {
+        let mut r = Runner::new(
+            LIFParams::default(),
+            STDPParams::default(),
+            NetworkConfig::default(),
+            NeuronModel::Aarnn,
+            Learning::Aarnn,
+        );
+        r.import_network_json(text).expect("import parity file");
+        #[cfg(all(feature = "morpho", feature = "growth3d"))]
+        r.set_morpho_async(false);
+        r
+    };
+    let d = load(&read("parity_dense.snapshot.json"));
+    let s = load(&read("parity_csr.snapshot.json"));
+    assert!(d.net.growth_enabled && d.net.aarnn_plasticity_enabled);
+    let steps = std::env::var("NM_SPARSE_PARITY_STEPS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(300);
+    let changes = assert_runners_match(d, s, steps, 25);
+    eprintln!("[sparse] parity pair: {steps} steps bit-identical, {changes} size changes");
+}
+
 /// The importer contract: a CSR matrix with a bad invariant is refused at
 /// import, and a sparse network with routed morphology is refused.
 #[test]
@@ -436,4 +473,48 @@ fn sparse_graded_drive_splits_inhibition_on_request() {
     ));
     assert_eq!(exc.to_vec(), vec![1.0, 0.0]);
     assert_eq!(inh.to_vec(), vec![-1.0, -4.0]);
+}
+
+/// Phase 2: growth (new cells and their synapses), removal and plasticity
+/// on a sparse layer give the dense results, step for step.
+#[cfg(all(feature = "growth3d", feature = "morpho"))]
+mod growth_parity {
+    use super::*;
+
+    /// The growth-heavy fixture (growth, pruning, plasticity, homeostat,
+    /// neuromodulation) without routed morphology, as connectome imports
+    /// run: newborns carry no morphology, so pruning removes them again,
+    /// and the network grows and shrinks all run.
+    fn growth_heavy_without_morphology() -> String {
+        let json = crate::runner::ownership_tests::growth_heavy_snapshot();
+        let mut v: serde_json::Value = serde_json::from_str(&json).unwrap();
+        v["net"]["use_morphology"] = false.into();
+        v["net"]["morpho_growth_enabled"] = false.into();
+        v["net"]["use_aarnn_delays"] = false.into();
+        v.to_string()
+    }
+
+    #[test]
+    fn growth_removal_and_plasticity_match_dense() {
+        let json = growth_heavy_without_morphology();
+        let changes = assert_parity(&json, 400, 25);
+        assert!(
+            changes >= 2,
+            "the network grew and shrank ({changes} size changes)"
+        );
+    }
+
+    /// A single-layer network growing in layer 0 (the connectome case).
+    #[test]
+    fn layer_zero_growth_matches_dense() {
+        let json = small_network(1, true, true, false);
+        let mut v: serde_json::Value = serde_json::from_str(&json).unwrap();
+        v["net"]["saturation_threshold"] = 0.01.into();
+        v["net"]["saturation_window_ms"] = 10.0.into();
+        v["net"]["growth_cooldown_ms"] = 0.0.into();
+        v["net"]["global_growth_cooldown_ms"] = 0.0.into();
+        v["net"]["spontaneous_neuron_interval_ms"] = 15.0.into();
+        let changes = assert_parity(&v.to_string(), 300, 25);
+        assert!(changes >= 1, "layer 0 grew ({changes} size changes)");
+    }
 }

@@ -5839,7 +5839,7 @@ impl Runner {
                 .map(|l| mask(WeightMatrix::Bwd(l), self.w_hh_bwd[l].ncols()))
                 .collect(),
             rec: (0..self.w_hh_rec.len())
-                .map(|l| mask(WeightMatrix::Rec(l), self.w_hh_rec[l].ncols()))
+                .map(|l| mask(WeightMatrix::Rec(l), self.rec_dim(l).1))
                 .collect(),
             out: mask(WeightMatrix::Out, self.w_out.ncols()),
         })
@@ -6214,9 +6214,24 @@ impl Runner {
                 pass(mat, mask);
             }
         }
-        for ((mat, mask), own) in self.w_hh_rec.iter_mut().zip(&masks.rec).zip(&owned.rec) {
-            if *own {
-                pass(mat, mask);
+        for (l, ((mat, mask), own)) in self
+            .w_hh_rec
+            .iter_mut()
+            .zip(&masks.rec)
+            .zip(&owned.rec)
+            .enumerate()
+        {
+            if !*own {
+                continue;
+            }
+            match self.sparse_rec.get_mut(l).and_then(Option::as_mut) {
+                Some(sm) => {
+                    let parallel = crate::aarnn::maintenance::sparse_parallel(par, sm);
+                    crate::aarnn::maintenance::enforce_dale_sparse_with_mask_par(
+                        sm, mask, s, m, parallel,
+                    );
+                }
+                None => pass(mat, mask),
             }
         }
         if owned.out {
@@ -6254,6 +6269,17 @@ impl Runner {
         }
         for (mat, mask) in self.w_hh_rec.iter().zip(&masks.rec) {
             n += count(mat, mask);
+        }
+        for l in self.sparse_rec_layers() {
+            n += self
+                .rec_sparse(l)
+                .into_iter()
+                .flat_map(|sm| sm.iter())
+                .filter(|&(_, i, w)| {
+                    let inhibitory = masks.rec[l].get(i).copied().unwrap_or(false);
+                    (inhibitory && w > 0.0) || (!inhibitory && w < 0.0) || w.abs() > limit
+                })
+                .count();
         }
         n + count(&self.w_out, &masks.out)
     }
@@ -6321,8 +6347,23 @@ impl Runner {
                 strictness: s,
                 max_abs_w,
             });
-            let parallel = par.for_matrix(mat);
-            for row in slow_maintenance_rows(mat, scaling, dale, steps, parallel) {
+            let sparse = match m {
+                WeightMatrix::Rec(l) => self.sparse_rec.get_mut(l).and_then(Option::as_mut),
+                _ => None,
+            };
+            let changed = match sparse {
+                Some(sm) => {
+                    let parallel = crate::aarnn::maintenance::sparse_parallel(par, sm);
+                    crate::aarnn::maintenance::slow_maintenance_sparse_rows(
+                        sm, scaling, dale, steps, parallel,
+                    )
+                }
+                None => {
+                    let parallel = par.for_matrix(mat);
+                    slow_maintenance_rows(mat, scaling, dale, steps, parallel)
+                }
+            };
+            for row in changed {
                 written.push((m, row));
             }
         }
@@ -14163,7 +14204,11 @@ impl Runner {
             }
         };
         let owned: Vec<bool> = (0..=n_hidden).map(owned_pop).collect();
-        let mut scale = |mat: &mut Array2<f64>, pop: usize| {
+        // `sparse`: the matrix's sparse storage (its dense slot is then the
+        // placeholder, whose row count is the layer's).
+        let mut scale = |mat: &mut Array2<f64>,
+                         sparse: Option<&mut crate::aarnn::sparse::SparseRows>,
+                         pop: usize| {
             if !owned.get(pop).copied().unwrap_or(false) {
                 return;
             }
@@ -14174,22 +14219,30 @@ impl Runner {
                         .get_mut(pop)
                         .filter(|t| t.len() == rows)
                         .map(|t| t.as_mut_slice());
+                    if let Some(sm) = sparse {
+                        let parallel = crate::aarnn::maintenance::sparse_parallel(par, sm);
+                        crate::aarnn::maintenance::homeostatic_scale_sparse_rows_tracked_par(
+                            sm, e, k, w_max, t, parallel,
+                        );
+                        return;
+                    }
                     let parallel = par.for_matrix(mat);
                     homeostatic_scale_rows_tracked_par(mat, e, k, w_max, t, parallel);
                 }
             }
         };
-        scale(&mut self.w_in, in_l);
+        scale(&mut self.w_in, None, in_l);
         for l in 0..self.w_hh_rec.len() {
-            scale(&mut self.w_hh_rec[l], l);
+            let sparse = self.sparse_rec.get_mut(l).and_then(Option::as_mut);
+            scale(&mut self.w_hh_rec[l], sparse, l);
         }
         for l in 0..self.w_hh_fwd.len() {
-            scale(&mut self.w_hh_fwd[l], l + 1);
+            scale(&mut self.w_hh_fwd[l], None, l + 1);
         }
         for l in 0..self.w_hh_bwd.len() {
-            scale(&mut self.w_hh_bwd[l], l);
+            scale(&mut self.w_hh_bwd[l], None, l);
         }
-        scale(&mut self.w_out, n_hidden);
+        scale(&mut self.w_out, None, n_hidden);
         if track_budget {
             self.rate_homeostat.commit_budget(&totals);
         }
@@ -14373,13 +14426,16 @@ impl Runner {
                     return None;
                 }
                 let mat = &self.w_hh_rec[l];
+                // The shape of either storage (a sparse layer's dense slot
+                // is a placeholder without columns).
+                let (rows, cols) = self.rec_dim(l);
                 let terms = PlasticityTerms {
                     pre: layer(act_h, l),
                     pre_trace: trace(&self.x_pre_h, l),
                     post: layer(act_h, l),
                     post_trace: trace(&self.x_post_h, l),
-                    row_learns: rows_learn(mat.nrows(), &|j| mask.hidden_learns(l, j)),
-                    col_learns: pre_learn(l, mat.ncols()),
+                    row_learns: rows_learn(rows, &|j| mask.hidden_learns(l, j)),
+                    col_learns: pre_learn(l, cols),
                 };
                 (terms, mat)
             }
@@ -14593,6 +14649,18 @@ impl Runner {
         else {
             return;
         };
+        if let PlasticMatrix::Rec(l) = matrix
+            && let Some(Some(sm)) = self.sparse_rec.get_mut(l)
+        {
+            // A sparse layer learns on its stored synapses (the device
+            // route is closed to sparse storage).
+            let parallel =
+                crate::aarnn::maintenance::sparse_parallel(self.slow_maintenance.parallel, sm);
+            crate::aarnn::maintenance::apply_sparse_plasticity(
+                sm, &terms, step.rule, step.eta, step.w_min, step.w_max, parallel,
+            );
+            return;
+        }
         let target = match matrix {
             PlasticMatrix::In => &mut self.w_in,
             PlasticMatrix::Fwd(l) => &mut self.w_hh_fwd[l],
@@ -23151,7 +23219,12 @@ impl Runner {
                 }
             } else if pre_l == post_l {
                 let l = pre_l as usize;
-                if l < self.w_hh_rec.len()
+                if let Some(sm) = self.sparse_rec.get_mut(l).and_then(Option::as_mut) {
+                    if sm.get(post_id, pre_id) == Some(0.0) {
+                        sm.set(post_id, pre_id, weight);
+                        changed = true;
+                    }
+                } else if l < self.w_hh_rec.len()
                     && post_id < self.w_hh_rec[l].nrows()
                     && pre_id < self.w_hh_rec[l].ncols()
                 {
@@ -23200,7 +23273,12 @@ impl Runner {
                 }
             } else if pre_l == post_l {
                 let l = pre_l as usize;
-                if l < self.w_hh_rec.len()
+                if let Some(sm) = self.sparse_rec.get_mut(l).and_then(Option::as_mut) {
+                    if post_id < sm.nrows() && pre_id < sm.ncols() {
+                        sm.set(post_id, pre_id, 0.0);
+                        changed = true;
+                    }
+                } else if l < self.w_hh_rec.len()
                     && post_id < self.w_hh_rec[l].nrows()
                     && pre_id < self.w_hh_rec[l].ncols()
                 {
@@ -24562,53 +24640,62 @@ impl Runner {
         }
 
         // 4.75) Resize w_hh_rec[0]
-        let mut new_rec = Array2::<f64>::zeros((new_h_size, new_h_size));
-        let rows_to_copy = old_h_size.min(self.w_hh_rec[0].nrows());
-        let cols_to_copy = old_h_size.min(self.w_hh_rec[0].ncols());
-        for j in 0..rows_to_copy {
-            for i in 0..cols_to_copy {
-                new_rec[(j, i)] = self.w_hh_rec[0][(j, i)];
+        if self.rec_is_sparse(0) {
+            // The same wiring and draws without the dense H x H copy.
+            let draw = matches!(self.neuron_model, NeuronModel::Aarnn);
+            let keep_p = self.net.p_hidden.clamp(0.0, 1.0) as f32;
+            let scale_in = self.growth_input_scale();
+            let scale_out = self.net.growth_new_synapse_scale;
+            self.grow_sparse_rec(0, parent_j, scale_in, scale_out, draw, keep_p);
+        } else {
+            let mut new_rec = Array2::<f64>::zeros((new_h_size, new_h_size));
+            let rows_to_copy = old_h_size.min(self.w_hh_rec[0].nrows());
+            let cols_to_copy = old_h_size.min(self.w_hh_rec[0].ncols());
+            for j in 0..rows_to_copy {
+                for i in 0..cols_to_copy {
+                    new_rec[(j, i)] = self.w_hh_rec[0][(j, i)];
+                }
             }
-        }
-        let aarnn_active = matches!(self.neuron_model, NeuronModel::Aarnn);
-        let rec_p = self.net.p_hidden.clamp(0.0, 1.0) as f32;
-        // The newborn inherits its parent's recurrent wiring (lineage-like
-        // connectivity) scaled by growth_new_synapse_scale: at full strength
-        // every newborn was a clone doubling its parent's drive, and a
-        // designed hexapod CPG's outputs saturated (24 Nov).
-        let inherit = self.net.growth_new_synapse_scale;
-        let inherit_in = self.growth_input_scale();
-        for i in 0..old_h_size {
-            let v1 = self.w_hh_rec[0].get((parent_j, i)).copied().unwrap_or(0.0) * inherit_in;
-            let v2 = self.w_hh_rec[0].get((i, parent_j)).copied().unwrap_or(0.0) * inherit;
-            if let Some(cell) = new_rec.get_mut((j_new, i)) {
+            let aarnn_active = matches!(self.neuron_model, NeuronModel::Aarnn);
+            let rec_p = self.net.p_hidden.clamp(0.0, 1.0) as f32;
+            // The newborn inherits its parent's recurrent wiring (lineage-like
+            // connectivity) scaled by growth_new_synapse_scale: at full strength
+            // every newborn was a clone doubling its parent's drive, and a
+            // designed hexapod CPG's outputs saturated (24 Nov).
+            let inherit = self.net.growth_new_synapse_scale;
+            let inherit_in = self.growth_input_scale();
+            for i in 0..old_h_size {
+                let v1 = self.w_hh_rec[0].get((parent_j, i)).copied().unwrap_or(0.0) * inherit_in;
+                let v2 = self.w_hh_rec[0].get((i, parent_j)).copied().unwrap_or(0.0) * inherit;
+                if let Some(cell) = new_rec.get_mut((j_new, i)) {
+                    *cell = if aarnn_active && fastrand::f32() >= rec_p {
+                        0.0
+                    } else {
+                        v1
+                    };
+                }
+                if let Some(cell) = new_rec.get_mut((i, j_new)) {
+                    *cell = if aarnn_active && fastrand::f32() >= rec_p {
+                        0.0
+                    } else {
+                        v2
+                    };
+                }
+            }
+            if let Some(cell) = new_rec.get_mut((j_new, j_new)) {
+                let v3 = self.w_hh_rec[0]
+                    .get((parent_j, parent_j))
+                    .copied()
+                    .unwrap_or(0.0)
+                    * inherit;
                 *cell = if aarnn_active && fastrand::f32() >= rec_p {
                     0.0
                 } else {
-                    v1
+                    v3
                 };
             }
-            if let Some(cell) = new_rec.get_mut((i, j_new)) {
-                *cell = if aarnn_active && fastrand::f32() >= rec_p {
-                    0.0
-                } else {
-                    v2
-                };
-            }
+            self.w_hh_rec[0] = new_rec;
         }
-        if let Some(cell) = new_rec.get_mut((j_new, j_new)) {
-            let v3 = self.w_hh_rec[0]
-                .get((parent_j, parent_j))
-                .copied()
-                .unwrap_or(0.0)
-                * inherit;
-            *cell = if aarnn_active && fastrand::f32() >= rec_p {
-                0.0
-            } else {
-                v3
-            };
-        }
-        self.w_hh_rec[0] = new_rec;
         // The matrices were reshaped: the device copies are stale (do not
         // rely on the element-count check in `run_cl_plasticity_matrix`).
         #[cfg(feature = "opencl")]
@@ -25043,6 +25130,7 @@ impl Runner {
             self.w_hh_rec.truncate(num_layers);
             changed = true;
         }
+        self.sparse_rec.truncate(self.w_hh_rec.len());
 
         changed
     }
@@ -25154,7 +25242,6 @@ impl Runner {
         if let Some(izh_ref) = self.izh_refr_h.as_mut() {
             resize_layer_vec!(izh_ref, i32, 0);
         }
-        self.sparse_rec.truncate(self.w_hh_rec.len());
 
         if self.x_pre_in.len() != s_count {
             let mut next = Array1::<f64>::zeros(s_count);
@@ -27255,96 +27342,103 @@ impl Runner {
         }
 
         // Resize w_hh_rec[l] with bounds checks and logging
-        let mut new_rec = Array2::<f64>::zeros((num_new_layer_neurons, num_new_layer_neurons));
-        for j in 0..num_old_layer_neurons {
-            for i in 0..num_old_layer_neurons {
-                let val = self.w_hh_rec[l].get((j, i)).copied().unwrap_or_else(|| {
-                    nm_log!(
-                        "[error] Out of bounds: w_hh_rec[{}][({}, {})], shape={:?}",
-                        l,
-                        j,
-                        i,
-                        self.w_hh_rec[l].dim()
-                    );
-                    0.0
-                });
-                if let Some(cell) = new_rec.get_mut((j, i)) {
-                    *cell = val;
-                } else {
-                    nm_log!(
-                        "[error] Out of bounds: new_rec[({}, {})], shape={:?}",
-                        j,
-                        i,
-                        new_rec.dim()
-                    );
+        if self.rec_is_sparse(l) {
+            // The same wiring and draws without the dense H x H copy.
+            let draw = matches!(self.neuron_model, NeuronModel::Aarnn);
+            let keep_p = self.net.p_hidden.clamp(0.0, 1.0) as f32;
+            self.grow_sparse_rec(l, parent_j, 1.0, 1.0, draw, keep_p);
+        } else {
+            let mut new_rec = Array2::<f64>::zeros((num_new_layer_neurons, num_new_layer_neurons));
+            for j in 0..num_old_layer_neurons {
+                for i in 0..num_old_layer_neurons {
+                    let val = self.w_hh_rec[l].get((j, i)).copied().unwrap_or_else(|| {
+                        nm_log!(
+                            "[error] Out of bounds: w_hh_rec[{}][({}, {})], shape={:?}",
+                            l,
+                            j,
+                            i,
+                            self.w_hh_rec[l].dim()
+                        );
+                        0.0
+                    });
+                    if let Some(cell) = new_rec.get_mut((j, i)) {
+                        *cell = val;
+                    } else {
+                        nm_log!(
+                            "[error] Out of bounds: new_rec[({}, {})], shape={:?}",
+                            j,
+                            i,
+                            new_rec.dim()
+                        );
+                    }
                 }
             }
-        }
-        let aarnn_active = matches!(self.neuron_model, NeuronModel::Aarnn);
-        let rec_p = self.net.p_hidden.clamp(0.0, 1.0) as f32;
-        for i in 0..num_old_layer_neurons {
-            let v1 = self.w_hh_rec[l]
-                .get((parent_j, i))
+            let aarnn_active = matches!(self.neuron_model, NeuronModel::Aarnn);
+            let rec_p = self.net.p_hidden.clamp(0.0, 1.0) as f32;
+            for i in 0..num_old_layer_neurons {
+                let v1 = self.w_hh_rec[l]
+                    .get((parent_j, i))
+                    .copied()
+                    .unwrap_or_else(|| {
+                        nm_log!(
+                            "[error] Out of bounds: w_hh_rec[{}][({}, {})], shape={:?}",
+                            l,
+                            parent_j,
+                            i,
+                            self.w_hh_rec[l].dim()
+                        );
+                        0.0
+                    });
+                let v2 = self.w_hh_rec[l]
+                    .get((i, parent_j))
+                    .copied()
+                    .unwrap_or_else(|| {
+                        nm_log!(
+                            "[error] Out of bounds: w_hh_rec[{}][({}, {})], shape={:?}",
+                            l,
+                            i,
+                            parent_j,
+                            self.w_hh_rec[l].dim()
+                        );
+                        0.0
+                    });
+                if let Some(cell) = new_rec.get_mut((j_new, i)) {
+                    *cell = if aarnn_active && fastrand::f32() >= rec_p {
+                        0.0
+                    } else {
+                        v1
+                    };
+                }
+                if let Some(cell) = new_rec.get_mut((i, j_new)) {
+                    *cell = if aarnn_active && fastrand::f32() >= rec_p {
+                        0.0
+                    } else {
+                        v2
+                    };
+                }
+            }
+            let v3 = self.w_hh_rec[l]
+                .get((parent_j, parent_j))
                 .copied()
                 .unwrap_or_else(|| {
                     nm_log!(
                         "[error] Out of bounds: w_hh_rec[{}][({}, {})], shape={:?}",
                         l,
                         parent_j,
-                        i,
-                        self.w_hh_rec[l].dim()
-                    );
-                    0.0
-                });
-            let v2 = self.w_hh_rec[l]
-                .get((i, parent_j))
-                .copied()
-                .unwrap_or_else(|| {
-                    nm_log!(
-                        "[error] Out of bounds: w_hh_rec[{}][({}, {})], shape={:?}",
-                        l,
-                        i,
                         parent_j,
                         self.w_hh_rec[l].dim()
                     );
                     0.0
                 });
-            if let Some(cell) = new_rec.get_mut((j_new, i)) {
+            if let Some(cell) = new_rec.get_mut((j_new, j_new)) {
                 *cell = if aarnn_active && fastrand::f32() >= rec_p {
                     0.0
                 } else {
-                    v1
+                    v3
                 };
             }
-            if let Some(cell) = new_rec.get_mut((i, j_new)) {
-                *cell = if aarnn_active && fastrand::f32() >= rec_p {
-                    0.0
-                } else {
-                    v2
-                };
-            }
+            self.w_hh_rec[l] = new_rec;
         }
-        let v3 = self.w_hh_rec[l]
-            .get((parent_j, parent_j))
-            .copied()
-            .unwrap_or_else(|| {
-                nm_log!(
-                    "[error] Out of bounds: w_hh_rec[{}][({}, {})], shape={:?}",
-                    l,
-                    parent_j,
-                    parent_j,
-                    self.w_hh_rec[l].dim()
-                );
-                0.0
-            });
-        if let Some(cell) = new_rec.get_mut((j_new, j_new)) {
-            *cell = if aarnn_active && fastrand::f32() >= rec_p {
-                0.0
-            } else {
-                v3
-            };
-        }
-        self.w_hh_rec[l] = new_rec;
         self.sync_presence_sizes();
         #[cfg(all(feature = "morpho", feature = "growth3d"))]
         if self.net.use_morphology {
@@ -27783,28 +27877,34 @@ impl Runner {
         }
 
         // Resize w_hh_rec[target]
-        let mut new_rec =
-            Array2::<f64>::zeros((num_new_next_layer_neurons, num_new_next_layer_neurons));
-        if num_old_next_layer_neurons > 0 {
-            for j in 0..num_old_next_layer_neurons {
-                for i in 0..num_old_next_layer_neurons {
-                    new_rec[(j, i)] = self.w_hh_rec[target][(j, i)];
-                }
-            }
-            // Initialize new neuron recurrent connections from parent?
-            // For splitting, might make sense to copy some recurrent connections.
-            for i in 0..num_old_next_layer_neurons {
-                let src_j = parent_j.min(num_old_next_layer_neurons.saturating_sub(1));
-                new_rec[(j_new, i)] = self.w_hh_rec[target][(src_j, i)];
-                new_rec[(i, j_new)] = self.w_hh_rec[target][(i, src_j)];
-            }
+        if self.rec_is_sparse(target) {
+            // The parent's (nearest) row and column copied, no draws.
             let src_j = parent_j.min(num_old_next_layer_neurons.saturating_sub(1));
-            new_rec[(j_new, j_new)] = self.w_hh_rec[target][(src_j, src_j)];
+            self.grow_sparse_rec(target, src_j, 1.0, 1.0, false, 1.0);
         } else {
-            // New layer, no parent recurrent to copy.
-            new_rec[(j_new, j_new)] = 0.0;
+            let mut new_rec =
+                Array2::<f64>::zeros((num_new_next_layer_neurons, num_new_next_layer_neurons));
+            if num_old_next_layer_neurons > 0 {
+                for j in 0..num_old_next_layer_neurons {
+                    for i in 0..num_old_next_layer_neurons {
+                        new_rec[(j, i)] = self.w_hh_rec[target][(j, i)];
+                    }
+                }
+                // Initialize new neuron recurrent connections from parent?
+                // For splitting, might make sense to copy some recurrent connections.
+                for i in 0..num_old_next_layer_neurons {
+                    let src_j = parent_j.min(num_old_next_layer_neurons.saturating_sub(1));
+                    new_rec[(j_new, i)] = self.w_hh_rec[target][(src_j, i)];
+                    new_rec[(i, j_new)] = self.w_hh_rec[target][(i, src_j)];
+                }
+                let src_j = parent_j.min(num_old_next_layer_neurons.saturating_sub(1));
+                new_rec[(j_new, j_new)] = self.w_hh_rec[target][(src_j, src_j)];
+            } else {
+                // New layer, no parent recurrent to copy.
+                new_rec[(j_new, j_new)] = 0.0;
+            }
+            self.w_hh_rec[target] = new_rec;
         }
-        self.w_hh_rec[target] = new_rec;
         self.sync_presence_sizes();
         #[cfg(all(feature = "morpho", feature = "growth3d"))]
         if self.net.use_morphology {
@@ -28072,6 +28172,14 @@ impl Runner {
 
     #[cfg(all(feature = "morpho", feature = "growth3d"))]
     fn repopulate_matrices_from_synapses(&mut self) {
+        // Reached only for routed morphology (non-AARNN reassignment), which
+        // sparse storage refuses at import; a guard, not a path.
+        if self.any_sparse_weights() {
+            nm_log!(
+                "[weights] repopulate_matrices_from_synapses skipped: sparse recurrent storage"
+            );
+            return;
+        }
         let (in_l, out_l) = self.get_io_layers();
         let num_layers = self.net.num_hidden_layers;
         let num_sensory = self.net.num_sensory_neurons;
@@ -28262,8 +28370,12 @@ impl Runner {
             self.conn_presence_bwd[l].remove_row(j);
         }
         // Recurrent
-        self.w_hh_rec[l] = Self::remove_row(&self.w_hh_rec[l], j);
-        self.w_hh_rec[l] = Self::remove_col(&self.w_hh_rec[l], j);
+        if self.rec_is_sparse(l) {
+            self.remove_sparse_rec_cell(l, j);
+        } else {
+            self.w_hh_rec[l] = Self::remove_row(&self.w_hh_rec[l], j);
+            self.w_hh_rec[l] = Self::remove_col(&self.w_hh_rec[l], j);
+        }
 
         self.conn_presence_rec[l].remove_row(j);
         self.conn_presence_rec[l].remove_col(j);
