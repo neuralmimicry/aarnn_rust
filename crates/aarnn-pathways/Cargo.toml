@@ -1,0 +1,15 @@
+# SPDX-FileCopyrightText: masterkiga
+# SPDX-License-Identifier: MIT
+#
+# Licensed under the MIT License. See LICENSE in the project root.
+[package]
+license = "MIT"
+name = "aarnn-pathways"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Biomimetic sensory pathways (eye/ear/nose to brain) generated as designed-circuit fragments"
+
+[dependencies]
+serde = { version = "1.0", features = ["derive"] }
+serde_json = { version = "1.0", features = ["float_roundtrip"] }

@@ -1,0 +1,263 @@
+// SPDX-FileCopyrightText: masterkiga
+// SPDX-License-Identifier: MIT
+//
+// Licensed under the MIT License. See LICENSE in the project root.
+//! Which pathways a body gets, and how much detail to instantiate.
+//!
+//! The biomimicry selected for a body decides the pathway family (owner,
+//! 17 Dec: mammalian and insect neurons are topologically different, so a
+//! mammal-like body gets a vertebrate retina, thalamus and cortex, and an
+//! insect-like body gets a compound eye and optic lobes). The depth tier is
+//! the complexity ladder of the senses: the same cell classes and rules at
+//! every tier, with more of the biology instantiated at deeper tiers. It is
+//! separate from the runtime's per-cell `aarnn_layer_depth`.
+
+use std::collections::BTreeMap;
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::fragment::Fragment;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, PartialOrd, Ord, Hash)]
+#[serde(rename_all = "snake_case")]
+pub enum Biomimicry {
+    /// Vertebrate, primate-like (NAO): camera eyes, retina -> LGN -> V1, SC.
+    Primate,
+    /// Insect (hexapod, Drosophila): compound eyes, optic lobes, DNs.
+    Insect,
+}
+
+impl Biomimicry {
+    /// Default biomimicry of a runtime spike-I/O / embodiment profile.
+    pub fn for_profile(profile: &str) -> Option<Self> {
+        let p = profile.to_ascii_lowercase();
+        if p.starts_with("nao") || p.contains("primate") || p.contains("human") {
+            Some(Self::Primate)
+        } else if p.starts_with("hexapod") || p.starts_with("drosophila") || p.contains("insect") {
+            Some(Self::Insect)
+        } else {
+            None
+        }
+    }
+}
+
+/// Sensory complexity ladder (see module docs).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, PartialOrd, Ord, Hash)]
+#[serde(rename_all = "snake_case")]
+pub enum PathwayDepth {
+    /// Receptor -> hub relay only (orienting reflexes).
+    Reflex = 0,
+    /// Receptor -> first-order -> projection neurons -> hub.
+    Core = 1,
+    /// Every stage, literature convergence ratios, moderate sampling.
+    Standard = 2,
+    /// Dense sampling, every modelled subtype, feedback loops.
+    Detailed = 3,
+}
+
+impl PathwayDepth {
+    pub const ALL: [PathwayDepth; 4] = [Self::Reflex, Self::Core, Self::Standard, Self::Detailed];
+
+    pub fn from_index(i: u8) -> Option<Self> {
+        Self::ALL.get(i as usize).copied()
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Reflex => "reflex",
+            Self::Core => "core",
+            Self::Standard => "standard",
+            Self::Detailed => "detailed",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, PartialOrd, Ord, Hash)]
+#[serde(rename_all = "snake_case")]
+pub enum PathwayKind {
+    Vision,
+    Audition,
+    Olfaction,
+    Echolocation,
+}
+
+/// A camera as mounted on the body: head frame (+x anterior, +y left,
+/// +z up), optical axis given by yaw (left positive) and pitch (DOWN
+/// positive, as the robots' datasheets give it).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CameraSpec {
+    pub name: String,
+    pub mount_m: [f64; 3],
+    pub yaw_rad: f64,
+    pub pitch_down_rad: f64,
+    pub hfov_deg: f64,
+    pub vfov_deg: f64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BodySpec {
+    pub profile: String,
+    pub cameras: Vec<CameraSpec>,
+    /// Gaze effectors (motor output labels): yaw then pitch.
+    #[serde(default)]
+    pub gaze_outputs: Vec<String>,
+    /// Real brain scale this body is modelled on, for anatomy.
+    pub brain_half_extent_mm: f64,
+}
+
+impl BodySpec {
+    /// NAO V6: two OV5640 cameras (56.3 x 43.7 deg), the top one pitched
+    /// 1.2 deg and the bottom one 39.7 deg down (Aldebaran V6 datasheet;
+    /// mounts as in `scripts/embodiment_neural.py` NAO_CAMERAS). Gaze by
+    /// HeadYaw / HeadPitch. Brain scale: small primate (marmoset-like
+    /// ~17 mm half-extent; `bio_profile.species = small_primate_approx`).
+    pub fn nao_v6() -> Self {
+        Self {
+            profile: "nao".into(),
+            cameras: vec![
+                CameraSpec {
+                    name: "CameraTop".into(),
+                    mount_m: [0.05871, 0.0, 0.06364],
+                    yaw_rad: 0.0,
+                    pitch_down_rad: 0.0209435,
+                    hfov_deg: 56.3,
+                    vfov_deg: 43.7,
+                },
+                CameraSpec {
+                    name: "CameraBottom".into(),
+                    mount_m: [0.05071, 0.0, 0.01774],
+                    yaw_rad: 0.0,
+                    pitch_down_rad: 0.692896,
+                    hfov_deg: 56.3,
+                    vfov_deg: 43.7,
+                },
+            ],
+            gaze_outputs: vec!["HeadYaw".into(), "HeadPitch".into()],
+            brain_half_extent_mm: 17.0,
+        }
+    }
+
+    /// Freenove Big Hexapod: one Raspberry Pi camera (OV5647, ~54 x 41 deg)
+    /// on the head plate (`hex_s_26_head_camera`), no gaze joints. Brain
+    /// scale: insect (Drosophila ~0.35 mm half-extent).
+    pub fn freenove_hexapod() -> Self {
+        Self {
+            profile: "hexapod".into(),
+            cameras: vec![CameraSpec {
+                name: "hex_s_26_head_camera".into(),
+                mount_m: [0.165, 0.0, 0.05],
+                yaw_rad: 0.0,
+                pitch_down_rad: 0.0,
+                hfov_deg: 54.0,
+                vfov_deg: 41.0,
+            }],
+            gaze_outputs: Vec::new(),
+            brain_half_extent_mm: 0.35,
+        }
+    }
+}
+
+/// What a body gets. `options` carries per-modality choices owned by the
+/// modality modules (e.g. `"audition.insect_hearing": "johnstons_organ"`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Selection {
+    pub biomimicry: Biomimicry,
+    pub depth: PathwayDepth,
+    pub pathways: Vec<PathwayKind>,
+    #[serde(default)]
+    pub options: BTreeMap<String, Value>,
+}
+
+/// Default pathways for a body: every sense whose receptors the body has.
+/// Vision whenever there is a camera; the audition, olfaction and
+/// echolocation modules register their own conditions here.
+pub fn select_pathways(
+    body: &BodySpec,
+    biomimicry: Option<Biomimicry>,
+    depth: PathwayDepth,
+) -> Option<Selection> {
+    let biomimicry = biomimicry.or_else(|| Biomimicry::for_profile(&body.profile))?;
+    let mut pathways = Vec::new();
+    if !body.cameras.is_empty() {
+        pathways.push(PathwayKind::Vision);
+    }
+    Some(Selection {
+        biomimicry,
+        depth,
+        pathways,
+        options: BTreeMap::new(),
+    })
+}
+
+/// Builds the selected pathways at one depth (vision here; the other
+/// modalities add their builders to this match).
+pub fn build(body: &BodySpec, sel: &Selection) -> Result<Fragment, String> {
+    let mut frag = Fragment::new();
+    frag.meta.insert(
+        "biomimicry".into(),
+        serde_json::to_value(sel.biomimicry).unwrap(),
+    );
+    frag.meta.insert(
+        "pathway_depth".into(),
+        Value::String(sel.depth.name().into()),
+    );
+    frag.meta.insert(
+        "brain_half_extent_mm".into(),
+        body.brain_half_extent_mm.into(),
+    );
+    for kind in &sel.pathways {
+        let part = match (kind, sel.biomimicry) {
+            (PathwayKind::Vision, Biomimicry::Primate) => {
+                crate::vision::primate::build(body, sel.depth)?
+            }
+            (PathwayKind::Vision, Biomimicry::Insect) => {
+                crate::vision::insect::build(body, sel.depth)?
+            }
+            (other, b) => return Err(format!("no {other:?} pathway for {b:?} in this build")),
+        };
+        frag.merge(part)?;
+    }
+    frag.validate()?;
+    Ok(frag)
+}
+
+/// The deepest tier whose pathways fit `max_cells` hidden cells (sensors
+/// are not counted: they are the body's receptors). `None` if not even the
+/// reflex tier fits.
+pub fn select_depth(
+    body: &BodySpec,
+    sel: &Selection,
+    max_cells: usize,
+) -> Option<(PathwayDepth, usize)> {
+    for depth in PathwayDepth::ALL.iter().rev() {
+        let s = Selection {
+            depth: *depth,
+            ..sel.clone()
+        };
+        if let Ok(f) = build(body, &s) {
+            if f.cells.len() <= max_cells {
+                return Some((*depth, f.cells.len()));
+            }
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn biomimicry_follows_the_profile() {
+        assert_eq!(Biomimicry::for_profile("nao"), Some(Biomimicry::Primate));
+        assert_eq!(Biomimicry::for_profile("hexapod"), Some(Biomimicry::Insect));
+        assert_eq!(
+            Biomimicry::for_profile("drosophila_banc"),
+            Some(Biomimicry::Insect)
+        );
+        assert_eq!(Biomimicry::for_profile("celegans"), None);
+        let sel = select_pathways(&BodySpec::nao_v6(), None, PathwayDepth::Standard).unwrap();
+        assert_eq!(sel.pathways, vec![PathwayKind::Vision]);
+    }
+}

@@ -158,6 +158,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "aarnn-pathways"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "aarnn-webots"
 version = "0.1.0"
 dependencies = [
