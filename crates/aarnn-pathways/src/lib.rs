@@ -31,6 +31,7 @@
 //!   [`periphery`] drives them and turns their spikes into sensor events.
 pub use aarnn_embodiment;
 
+pub mod audition;
 pub mod fragment;
 pub mod framework;
 pub mod hubs;
