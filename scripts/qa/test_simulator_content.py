@@ -313,6 +313,65 @@ class ContentParity(unittest.TestCase):
         self.assertEqual(unreal.count(f'(j == 0) ? {HEX_LINK_MASS[0]:.3f}f : ((j == 1) ? {HEX_LINK_MASS[1]:.3f}f : {HEX_LINK_MASS[2]:.3f}f)'), 2)
         self.assertIn(f'FVector({2 * hx:.2f}f, {2 * hy:.2f}f, {2 * hz:.3f}f)', unreal)
 
+    def test_hexapod_joint_contract_is_mapped_on_the_real_freenove_robot(self):
+        """The real Freenove Big Hexapod (FNK0052) drives the twin's 18 joints.
+
+        Sibling of the all-engines check: the real-robot bridge
+        (crates/aarnn-body-freenove) reads this map, so every twin joint must
+        resolve to exactly one leg servo, the twin's gait must fit inside the
+        real joint limits, and every sensory kind of the twin's record must
+        have a declared real-robot source (measured, estimated, constant or
+        unavailable with a neutral value), so no channel is dropped."""
+        import hexapod_kinematics
+        profile = next(p for p in self.catalogue['profiles'] if p['id'] == 'hexapod')
+        output_names = profile['output_names']
+        hw = json.loads((ROOT / 'crates/aarnn-body-freenove/data/freenove_hexapod_map.json').read_text())
+        self.assertEqual(hw['twin_profile'], 'hexapod')
+        legs = {leg['twin']: leg for leg in hw['legs']}
+        self.assertEqual(sorted(legs), ['lf', 'lm', 'lr', 'rf', 'rm', 'rr'])
+        # Freenove numbers its legs 1..6 clockwise from the front right.
+        self.assertEqual({k: v['freenove_leg'] for k, v in legs.items()},
+                         {'rf': 1, 'rm': 2, 'rr': 3, 'lr': 4, 'lm': 5, 'lf': 6})
+        boards = {b['first_channel']: b['address'] for b in hw['pca9685']['boards']}
+        self.assertEqual(boards, {0: 0x41, 16: 0x40})
+        head = {hw['head_servos']['tilt_channel'], hw['head_servos']['pan_channel']}
+        channels = []
+        for name in output_names:
+            _, _, _, leg, joint = name.split('_')
+            channel = legs[leg]['channels'][joint]
+            self.assertIn(channel, range(32), name)
+            self.assertNotIn(channel, head, name)
+            channels.append(channel)
+        self.assertEqual(len(set(channels)), 18, 'one servo per twin joint')
+        for joint in ('coxa', 'femur', 'tibia'):
+            self.assertIn(hw['joint_directions'][joint], (-1, 1))
+
+        limits = hw['default_limits_deg']
+        def bounds(side, joint):
+            return limits[joint] if joint == 'coxa' else limits[f'{joint}_{"left" if side == "l" else "right"}']
+        poses = [dict(sx=sx / 10, lift=lift, stride=0.06, turn=turn, height=0.10, step_height=0.04, reach=0.09)
+                 for sx in range(-5, 6) for lift in (0.0, 1.0) for turn in (-0.3, 0.0, 0.3)]
+        poses.append(dict(height=hw['safe_pose']['height_m'], reach=hw['safe_pose']['reach_m']))
+        for side, row in hexapod_kinematics.LEGS:
+            for pose in poses:
+                q = hexapod_kinematics.joint_targets(side, row, **pose)
+                for joint, value in zip(('coxa', 'femur', 'tibia'), q):
+                    low, high = bounds(side, joint)
+                    with self.subTest(leg=side + row, joint=joint, pose=pose):
+                        self.assertGreaterEqual(math.degrees(value), low)
+                        self.assertLessEqual(math.degrees(value), high)
+                        servo = 90 + hw['joint_directions'][joint] * math.degrees(value)
+                        self.assertTrue(0 <= servo <= 180)
+
+        record = json.loads((ROOT / 'sim/content/embodiments/generated/hexapod.json').read_text())
+        kinds = {sensor['kind'] for sensor in record['io']['sensors']}
+        sources = hw['sensor_sources']
+        self.assertTrue(kinds <= set(sources), sorted(kinds - set(sources)))
+        for kind in kinds:
+            self.assertIn(sources[kind]['provenance'],
+                          ('measured', 'estimated', 'constant', 'unavailable'), kind)
+        self.assertEqual(record['io']['output_names'], output_names)
+
     def test_webots_neural_outputs_have_motor_routes_for_every_local_robot(self):
         """A quiet actuator must be a neural value, not an unmatched device name."""
         proto_by_kind = {

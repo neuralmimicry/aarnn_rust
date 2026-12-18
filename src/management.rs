@@ -2234,10 +2234,16 @@ pub fn required_management_grpc_tls() -> Result<ServerTlsConfig, String> {
 }
 
 /// Centralise internal client endpoint construction so distributed, causal
-/// and management clients use one certificate policy. With no TLS variables
+/// and management clients use one certificate policy and one keepalive
+/// policy ([`crate::distributed::GrpcKeepalive`]). With no TLS variables
 /// this preserves the explicit local/reference profile; a partial set fails
 /// closed instead of silently selecting plaintext.
 pub fn grpc_client_endpoint(target: &str) -> Result<Endpoint, String> {
+    let keepalive = crate::distributed::GrpcKeepalive::from_env();
+    grpc_client_endpoint_with_tls(target).map(|endpoint| keepalive.apply_to_endpoint(endpoint))
+}
+
+fn grpc_client_endpoint_with_tls(target: &str) -> Result<Endpoint, String> {
     let tls_paths =
         match (
             std::env::var("NM_GRPC_TLS_CERT").ok(),
