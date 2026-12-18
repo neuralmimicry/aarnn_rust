@@ -39162,9 +39162,20 @@ mod tests {
         back.import_network_json(&json).unwrap();
         assert_eq!(back.gap_routes_out, r.gap_routes_out);
         assert_eq!(back.gap_routes, r.gap_routes);
-        // Wrong shape and asymmetric output junctions are refused.
-        let bad_shape = serde_json::json!([{"rows": 2, "cols": 2, "data": vec![0.0; 4]}]);
-        assert!(fresh().import_network_json(&snap(bad_shape)).is_err());
+        // Wrong shapes and asymmetric output junctions are refused: rows
+        // other than the outputs, or wider than the readout layer. A
+        // narrower `[0]` is padded (as `w_gap`), not refused.
+        for bad_shape in [
+            serde_json::json!([{"rows": 3, "cols": 3, "data": vec![0.0; 9]}]),
+            serde_json::json!([{"rows": 2, "cols": 4, "data": vec![0.0; 8]}]),
+        ] {
+            assert!(fresh().import_network_json(&snap(bad_shape)).is_err());
+        }
+        let narrow = serde_json::json!([{"rows": 2, "cols": 2, "data": [0.3, 0.0, 0.0, 0.0]}]);
+        let mut padded = fresh();
+        padded.import_network_json(&snap(narrow)).unwrap();
+        assert_eq!(padded.gap_out_hidden, 3);
+        assert!(padded.gap_routes_out[3].contains(&(0, 0.3)));
         let asym = serde_json::json!([
             {"rows": 2, "cols": 3, "data": vec![0.0; 6]},
             {"rows": 2, "cols": 2, "data": [0.0, 0.2, 0.1, 0.0]},
