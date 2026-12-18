@@ -10,10 +10,14 @@
 //   [18-23]   6 foot contact sensors (one per leg)
 //   [24-26]   3 accelerometer channels (XYZ)
 //   [27-29]   3 gyro channels (XYZ)
-//   [30]      1 ultrasonic front (normalised distance)
-//   [31]      1 ultrasonic rear  (normalised distance)
-//   [32 .. 32+2×W×H-1]  Camera event channels: ON then OFF (default 1×1 = 2 total)
-//     Base total without camera = 32; default total = 34
+//   [30-31]   2 camera event channels: ON then OFF
+//   [32]      1 ultrasonic left  (normalised nearness)
+//   [33]      1 ultrasonic right (normalised nearness)
+//     The left/right pair is the head's single HC-SR04: transmitter and
+//     receiver 13 mm either side of centre, both facing forward, as the
+//     generated twin (hex_s_27/28) and the Webots proto. There is no rear
+//     sonar. On the real robot both channels read the one transducer.
+//     Default total = 34
 //
 // Actuator channels (18 total):
 //   [00-17]  6 legs × 3 joints (coxa, femur, tibia) = 18 joint drives
@@ -86,8 +90,8 @@ namespace NeuralMimicry
         [SerializeField] private float _driveDamping   = 50f;
 
         [Header("Sensors")]
-        [SerializeField, Tooltip("Maximum ultrasonic range (metres).")]
-        private float _ultrasonicMaxDist = 1.5f;
+        [SerializeField, Tooltip("Maximum ultrasonic range (metres): the twin's 3 m HC-SR04 table.")]
+        private float _ultrasonicMaxDist = 3.0f;
 
         [SerializeField, Tooltip("Accelerometer normalisation divisor (m/s²).")]
         private float _accelMax = 20f;
@@ -130,8 +134,8 @@ namespace NeuralMimicry
         private Vector3          _prevBodyPos;
 
         // Ultrasonic origins (set during body build).
-        private Transform _ultraFrontOrigin;
-        private Transform _ultraRearOrigin;
+        private Transform _ultraLeftOrigin;
+        private Transform _ultraRightOrigin;
 
         private bool _bodyBuilt;
 
@@ -269,13 +273,13 @@ namespace NeuralMimicry
                 }
             }
 
-            // Ultrasonic sensor mount points.
             // HC-SR04 on the Freenove head (embodiment_legacy HEX_HEAD sonar:
-            // 0.105 m forward, 0.06 m up).
-            _ultraFrontOrigin = CreateMount("UltraFront",
-                new Vector3(0f, 0.06f, 0.105f));
-            _ultraRearOrigin  = CreateMount("UltraRear",
-                new Vector3(0f, 0f, -(_bodyHalfExtents.z + 0.01f)));
+            // 0.105 m forward, 0.013 m either side, 0.06 m up), both
+            // transducers facing forward. Unity: x right, y up, z forward.
+            _ultraLeftOrigin  = CreateMount("UltraLeft",
+                new Vector3(-0.013f, 0.06f, 0.105f));
+            _ultraRightOrigin = CreateMount("UltraRight",
+                new Vector3(0.013f, 0.06f, 0.105f));
 
             // Head camera.
             SetupCamera();
@@ -373,20 +377,30 @@ namespace NeuralMimicry
 
             // Canonical camera ON/OFF at 30/31, then left/right sonar at 32/33.
             FillCameraEvents(sensors, 30, 31, 1);
-            sensors[32] = UltrasonicReading(_ultraFrontOrigin, transform.forward - transform.right * .25f);
-            sensors[33] = UltrasonicReading(_ultraFrontOrigin, transform.forward + transform.right * .25f);
+            sensors[32] = UltrasonicReading(_ultraLeftOrigin);
+            sensors[33] = UltrasonicReading(_ultraRightOrigin);
 
             return sensors;
         }
 
-        private float UltrasonicReading(Transform origin, Vector3 dir)
+        // The HC-SR04 beam: the centre ray and a ring of six at the twin's
+        // 7.5 degree half-angle (the Webots sensor's 15 degree aperture); the
+        // nearest echo wins.
+        private const float UltrasonicHalfAngleDeg = 7.5f;
+
+        private float UltrasonicReading(Transform origin)
         {
             if (origin == null) return 0f;
             float d = _ultrasonicMaxDist;
-            if (Physics.Raycast(origin.position, dir.normalized, out RaycastHit hit,
-                                _ultrasonicMaxDist, _ultrasonicLayerMask,
-                                QueryTriggerInteraction.Ignore))
-                d = hit.distance;
+            Vector3 tilted = Quaternion.AngleAxis(UltrasonicHalfAngleDeg, origin.up) * origin.forward;
+            for (int r = 0; r < 7; r++)
+            {
+                Vector3 dir = r == 0 ? origin.forward
+                                     : Quaternion.AngleAxis(60f * (r - 1), origin.forward) * tilted;
+                if (Physics.Raycast(origin.position, dir.normalized, out RaycastHit hit,
+                                    d, _ultrasonicLayerMask, QueryTriggerInteraction.Ignore))
+                    d = Mathf.Min(d, hit.distance);
+            }
             return 1f - Mathf.Clamp01(d / _ultrasonicMaxDist);
         }
 

@@ -29,8 +29,9 @@ UNmHexapodComponent::UNmHexapodComponent()
 // [18..23] 6 foot contacts
 // [24..26] 3 body accelerometer (velocity derivative)
 // [27..29] 3 body gyro
-// [30..31] 2 sonar (front/rear)
-// [32..33] 2 camera event channels
+// [30..31] 2 camera event channels
+// [32..33] 2 sonar (left/right): the head's single HC-SR04, both transducers
+//          facing forward, as the generated twin and the Webots proto
 // ----------------------------------------------------------------------------
 
 void UNmHexapodComponent::CollectSensors(TArray<float>& OutSensors)
@@ -87,28 +88,45 @@ void UNmHexapodComponent::CollectSensors(TArray<float>& OutSensors)
         PrevAngularVel = AngVel;
     }
 
-    // --- Sonar front/rear [30..31] ---
+    // --- Sonar left/right [32..33]: the head HC-SR04 (HEX_HEAD sonar: 10.5 cm
+    // forward, 1.3 cm either side, 6 cm up), both transducers facing forward.
+    // Each beam is the centre ray and a ring of six at the twin's 7.5 deg
+    // half-angle (the Webots sensor's 15 deg aperture); the nearest echo wins.
     if (BodyMesh)
     {
         const FVector BodyLoc     = BodyMesh->GetComponentLocation();
         const FVector ForwardDir  = BodyMesh->GetForwardVector();
+        const FVector RightDir    = BodyMesh->GetRightVector();
+        const FVector UpDir       = BodyMesh->GetUpVector();
         const ANmHexapodActor* HexActor = Cast<ANmHexapodActor>(Owner);
-        const float MaxRange = HexActor ? HexActor->MaxSonarRangeCm : 150.f;
+        const float MaxRange = HexActor ? HexActor->MaxSonarRangeCm : 300.f;
+        static constexpr float SonarHalfAngleDeg = 7.5f;
+        // Unreal: X forward, Y right, Z up; the left transducer is at -Y.
+        const FVector SonarOffsetCm[2] = { FVector(10.5f, -1.3f, 6.0f), FVector(10.5f, 1.3f, 6.0f) };
 
-        auto TraceDistance = [&](const FVector& Dir) -> float
+        auto TraceNearness = [&](const FVector& Offset) -> float
         {
-            FHitResult Hit;
-            FCollisionQueryParams Params; Params.AddIgnoredActor(Owner);
-            const bool bHit = World->LineTraceSingleByChannel(
-                Hit, BodyLoc, BodyLoc + Dir * MaxRange, ECC_Visibility, Params);
-            return bHit ? (1.f - (Hit.Distance / MaxRange)) : 0.f;
+            const FVector Origin = BodyLoc + ForwardDir * Offset.X + RightDir * Offset.Y + UpDir * Offset.Z;
+            const FVector Tilted = ForwardDir.RotateAngleAxis(SonarHalfAngleDeg, UpDir);
+            float Nearest = MaxRange;
+            for (int32 r = 0; r < 7; ++r)
+            {
+                const FVector Dir = (r == 0) ? ForwardDir : Tilted.RotateAngleAxis(60.f * (r - 1), ForwardDir);
+                FHitResult Hit;
+                FCollisionQueryParams Params; Params.AddIgnoredActor(Owner);
+                if (World->LineTraceSingleByChannel(Hit, Origin, Origin + Dir * Nearest, ECC_Visibility, Params))
+                {
+                    Nearest = FMath::Min(Nearest, Hit.Distance);
+                }
+            }
+            return 1.f - (Nearest / MaxRange);
         };
 
-        OutSensors[32] = TraceDistance((ForwardDir - BodyMesh->GetRightVector() * .25f).GetSafeNormal()); // left
-        OutSensors[33] = TraceDistance((ForwardDir + BodyMesh->GetRightVector() * .25f).GetSafeNormal()); // right
+        OutSensors[32] = TraceNearness(SonarOffsetCm[0]); // left
+        OutSensors[33] = TraceNearness(SonarOffsetCm[1]); // right
     }
 
-    // --- Camera event channels [32..33]: luminance delta as on/off events ---
+    // --- Camera event channels [30..31]: luminance delta as on/off events ---
     if (HeadCamera && HeadCamera->TextureTarget)
     {
         FRenderTarget* RT = HeadCamera->TextureTarget->GameThread_GetRenderTargetResource();
@@ -568,11 +586,13 @@ void ANmHexapodActor::BeginPlay()
         // Attached foot follows its parent tibia segment automatically in splayed pose
     }
 
-    // Sensor package on the body front: camera housing flanked by two sonar eyes.
+    // Sensor package on the body front: camera housing above the HC-SR04's two
+    // forward transducers (HEX_HEAD sonar: 10.5 cm forward, 1.3 cm either side,
+    // 6 cm up), where CollectSensors traces from.
     const FVector Front = Base + Fwd * (BodyHalf.X + 3.0f) + Up * (BodyHalf.Z * 0.5f);
     if (CameraHousing) { CameraHousing->SetWorldLocation(Front); }
-    if (SonarLeft)     { SonarLeft->SetWorldLocation(Front + Right * (-BodyHalf.Y * 0.7f) + Fwd * 1.5f); }
-    if (SonarRight)    { SonarRight->SetWorldLocation(Front + Right * ( BodyHalf.Y * 0.7f) + Fwd * 1.5f); }
+    if (SonarLeft)     { SonarLeft->SetWorldLocation(Base + Fwd * 10.5f + Right * (-1.3f) + Up * 6.0f); }
+    if (SonarRight)    { SonarRight->SetWorldLocation(Base + Fwd * 10.5f + Right * ( 1.3f) + Up * 6.0f); }
 
     // Wire each leg joint at the world midpoint of the two bodies it connects.
     for (int32 leg = 0; leg < UNmHexapodComponent::NumLegs; ++leg)

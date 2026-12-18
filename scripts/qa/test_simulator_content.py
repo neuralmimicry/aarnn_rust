@@ -226,7 +226,7 @@ class ContentParity(unittest.TestCase):
         the same chassis, leg mounts, links and masses, so a network moves
         the same body in every engine and on the real robot."""
         import xml.etree.ElementTree as ET
-        from embodiment_legacy import HEX_CHASSIS, HEX_LINK_MASS, HEX_LINKS, HEX_MOUNTS, HEX_SERVO
+        from embodiment_legacy import HEX_CHASSIS, HEX_HEAD, HEX_LINK_MASS, HEX_LINKS, HEX_MOUNTS, HEX_SERVO
         import build_webots_hexapod_assets as hex_assets
         profile = next(p for p in self.catalogue['profiles'] if p['id'] == 'hexapod')
         names = profile['output_names']
@@ -312,6 +312,37 @@ class ContentParity(unittest.TestCase):
         self.assertIn('{' + ', '.join(f'{100 * v:.1f}f' for v in HEX_LINKS) + '}', unreal)
         self.assertEqual(unreal.count(f'(j == 0) ? {HEX_LINK_MASS[0]:.3f}f : ((j == 1) ? {HEX_LINK_MASS[1]:.3f}f : {HEX_LINK_MASS[2]:.3f}f)'), 2)
         self.assertIn(f'FVector({2 * hx:.2f}f, {2 * hy:.2f}f, {2 * hz:.3f}f)', unreal)
+
+        # Sonar: the head's single HC-SR04, two transducers either side of
+        # centre, both facing forward, channels left then right after the
+        # camera pair, as the generated twin. No engine has a rear ranger.
+        sx, sy, sz = HEX_HEAD['sonar']
+        sensors = json.loads((ROOT / 'sim/content/embodiments/generated/hexapod.json').read_text())['io']['sensors']
+        self.assertEqual([i for i, s in enumerate(sensors) if s['kind'] == 'legacy-range'], [32, 33])
+        ranges = sensors[32:34]
+        self.assertEqual([r['name'] for r in ranges], ['hex_s_27_ultrasonic_left', 'hex_s_28_ultrasonic_right'])
+        for r, side in zip(ranges, (1, -1)):
+            self.assertEqual(r['position_m'], [sx, side * sy, sz])
+            self.assertEqual(r['direction'], [1.0, 0.0, 0.0])
+        half_angle = math.degrees(max(math.acos(max(-1.0, min(1.0, ray[0]))) for ray in ranges[0]['rays']))
+        self.assertAlmostEqual(half_angle, 7.5, places=2)
+        self.assertEqual(proto.count(f'aperture {math.radians(2 * half_angle):.4f}'), 2)
+        unreal_h = (ROOT / 'sim/unreal/Source/NmAerBridge/Public/Robots/NmHexapodActor.h').read_text()
+        for marker in (f'new Vector3({-sy:.3f}f, {sz:g}f, {sx:g}f)', f'new Vector3({sy:.3f}f, {sz:g}f, {sx:g}f)',
+                       f'_ultrasonicMaxDist = {hex_assets.SONAR_REACH_M:.1f}f', 'UltrasonicHalfAngleDeg = 7.5f',
+                       'sensors[32] = UltrasonicReading(_ultraLeftOrigin)',
+                       'sensors[33] = UltrasonicReading(_ultraRightOrigin)'):
+            self.assertIn(marker, unity)
+        for marker in (f'FVector({100 * sx:.1f}f, {-100 * sy:.1f}f, {100 * sz:.1f}f), '
+                       f'FVector({100 * sx:.1f}f, {100 * sy:.1f}f, {100 * sz:.1f}f)',
+                       'SonarHalfAngleDeg = 7.5f', 'OutSensors[32] = TraceNearness(SonarOffsetCm[0]); // left',
+                       'OutSensors[33] = TraceNearness(SonarOffsetCm[1]); // right'):
+            self.assertIn(marker, unreal)
+        self.assertIn(f'MaxSonarRangeCm = {100 * hex_assets.SONAR_REACH_M:.0f}.f', unreal_h)
+        for text in (unity, unreal, unreal_h):
+            for line in text.splitlines():
+                if re.search(r'(?i)sonar|ultrason', line):
+                    self.assertNotRegex(line, r'(?i)\brear\b', line)
 
     def test_hexapod_joint_contract_is_mapped_on_the_real_freenove_robot(self):
         """The real Freenove Big Hexapod (FNK0052) drives the twin's 18 joints.
