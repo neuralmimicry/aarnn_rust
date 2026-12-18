@@ -20,8 +20,14 @@
 // cameras hide (kEyeHidden: thorax, head, rostrum, haustellum, front coxae) are looked
 // through. Colours are linear (sRGB decoded); no shadows or speculars.
 //
-// Pooling: complete connectome imports keep every neuron, so a network labels all 721
-// ommatidia per eye and each channel sees its own facet (the output is the raw sample).
+// Per-individual lattices (EyeLattice::load): each fly's eye can match its own connectome,
+// one ommatidium per optic-lobe cartridge column (examples/fly_eye_lattice.rs writes them
+// from a complete import). The file gives head-frame axes (az/el); they are turned into
+// each eye camera's frame with this fly's camera mounts. Without a file the eye is the
+// compiled NeuroMechFly table above (721 per eye).
+//
+// Pooling: complete connectome imports keep every neuron, so a network labels every
+// ommatidium of the eye and each channel sees its own facet (the output is the raw sample).
 // A network with fewer eye channels (an older column-reduced import, or a hand-made
 // subset) gets, in each kept ommatidium's slot, the mean over the ommatidia nearest to it
 // (its Voronoi cell on the eye), so a kept channel sees the patch it stands for.
@@ -36,8 +42,11 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <fstream>
 #include <string>
 #include <vector>
+
+#include <nlohmann/json.hpp>
 
 #include "fly_sense_tables.hpp"
 
@@ -61,11 +70,105 @@ inline void axis_in_camera(int side, int i, double out[3]) {
   out[2] = -w[0];
 }
 
-// Eye channel labels dros_s_eye_{l|r}_{iii}_{r16|r7|r8}: the ommatidia a network keeps.
-inline std::array<std::vector<int>, 2> kept_ommatidia(const std::vector<std::string> &labels) {
+// One fly's eye lattice: ommatidium axes in each eye camera's MuJoCo frame (3 per
+// ommatidium) and the pale flags, per eye (0 left, 1 right).
+struct EyeLattice {
+  std::array<std::vector<double>, 2> dir;
+  std::array<std::vector<char>, 2> pale;
+  std::string source = "compiled NeuroMechFly table";
+
+  int count(int s) const { return static_cast<int>(pale[static_cast<std::size_t>(s)].size()); }
+
+  // The NeuroMechFly table: 721 per eye, the right eye the mirror of the left.
+  static EyeLattice compiled() {
+    EyeLattice L;
+    for (int s = 0; s < 2; ++s) {
+      const std::size_t S = static_cast<std::size_t>(s);
+      L.dir[S].resize(3 * static_cast<std::size_t>(kOmmatidiumCount));
+      L.pale[S].resize(static_cast<std::size_t>(kOmmatidiumCount));
+      for (int i = 0; i < kOmmatidiumCount; ++i) {
+        axis_in_camera(s, i, &L.dir[S][3 * static_cast<std::size_t>(i)]);
+        L.pale[S][static_cast<std::size_t>(i)] = kOmmatidia[i].pale ? 1 : 0;
+      }
+    }
+    return L;
+  }
+
+  // A lattice file ("aarnn-ommatidia-lattice-v1" or "-v2": per eye, ommatidia with ids
+  // 0..n-1, head-frame az_rad/el_rad and pale), mounted on this fly's eye cameras
+  // <prefix>{l,r}_eye_cam: camera axis = R^T x head axis, R the camera's orientation in
+  // the head (as --dump-eye-lattice wrote the head axes).
+  static bool load(const mjModel *m, const std::string &prefix, const std::string &path,
+                   EyeLattice *out, std::string *err) {
+    std::ifstream f(path);
+    if (!f) {
+      *err = "cannot read " + path;
+      return false;
+    }
+    nlohmann::json doc;
+    try {
+      f >> doc;
+    } catch (const std::exception &e) {
+      *err = path + ": " + e.what();
+      return false;
+    }
+    const std::string schema = doc.value("schema", "");
+    if (schema.rfind("aarnn-ommatidia-lattice-v", 0) != 0 || !doc.contains("eyes")) {
+      *err = path + ": not an aarnn-ommatidia-lattice file";
+      return false;
+    }
+    EyeLattice L;
+    L.source = path;
+    bool seen[2] = {false, false};
+    for (const auto &eye : doc["eyes"]) {
+      const std::string side = eye.value("side", "");
+      if (side != "left" && side != "right") {
+        *err = path + ": eye side '" + side + "'";
+        return false;
+      }
+      const int s = side == "left" ? 0 : 1;
+      const std::size_t S = static_cast<std::size_t>(s);
+      const std::string cn = prefix + (s == 0 ? "l_eye_cam" : "r_eye_cam");
+      const int c = mj_name2id(m, mjOBJ_CAMERA, cn.c_str());
+      if (c < 0) {
+        *err = "no camera " + cn;
+        return false;
+      }
+      mjtNum R[9];
+      mju_quat2Mat(R, m->cam_quat + 4 * c);
+      const auto &om = eye["ommatidia"];
+      L.dir[S].assign(3 * om.size(), 0.0);
+      L.pale[S].assign(om.size(), 0);
+      for (std::size_t i = 0; i < om.size(); ++i) {
+        if (om[i].value("id", -1) != static_cast<int>(i)) {
+          *err = path + ": " + side + " ommatidium " + std::to_string(i) + ": ids must run 0..n-1";
+          return false;
+        }
+        const double az = om[i].at("az_rad").get<double>(), el = om[i].at("el_rad").get<double>();
+        const double h[3] = {std::cos(el) * std::cos(az), std::cos(el) * std::sin(az), std::sin(el)};
+        for (int k = 0; k < 3; ++k)
+          L.dir[S][3 * i + static_cast<std::size_t>(k)] = R[k] * h[0] + R[3 + k] * h[1] + R[6 + k] * h[2];
+        L.pale[S][i] = om[i].value("pale", false) ? 1 : 0;
+      }
+      seen[s] = true;
+    }
+    if (!seen[0] || !seen[1]) {
+      *err = path + ": needs a left and a right eye";
+      return false;
+    }
+    *out = std::move(L);
+    return true;
+  }
+};
+
+// Eye channel labels dros_s_eye_{l|r}_{iii}_{r16|r7|r8}: the ommatidia a network keeps
+// (ids below each eye's ommatidium count).
+inline std::array<std::vector<int>, 2> kept_ommatidia(const std::vector<std::string> &labels,
+                                                      std::array<int, 2> counts = {kOmmatidiumCount,
+                                                                                   kOmmatidiumCount}) {
   std::array<std::vector<char>, 2> mark;
-  mark[0].assign(kOmmatidiumCount, 0);
-  mark[1].assign(kOmmatidiumCount, 0);
+  mark[0].assign(static_cast<std::size_t>(counts[0]), 0);
+  mark[1].assign(static_cast<std::size_t>(counts[1]), 0);
   const std::string pre = "dros_s_eye_";
   for (const auto &l : labels) {
     if (l.compare(0, pre.size(), pre) != 0 || l.size() < pre.size() + 6)
@@ -74,12 +177,13 @@ inline std::array<std::vector<int>, 2> kept_ommatidia(const std::vector<std::str
     if ((s != 'l' && s != 'r') || l[pre.size() + 1] != '_')
       continue;
     const int i = std::atoi(l.c_str() + pre.size() + 2);
-    if (i >= 0 && i < kOmmatidiumCount)
-      mark[s == 'l' ? 0 : 1][static_cast<std::size_t>(i)] = 1;
+    const int side = s == 'l' ? 0 : 1;
+    if (i >= 0 && i < counts[static_cast<std::size_t>(side)])
+      mark[static_cast<std::size_t>(side)][static_cast<std::size_t>(i)] = 1;
   }
   std::array<std::vector<int>, 2> kept;
   for (int s = 0; s < 2; ++s)
-    for (int i = 0; i < kOmmatidiumCount; ++i)
+    for (int i = 0; i < counts[static_cast<std::size_t>(s)]; ++i)
       if (mark[static_cast<std::size_t>(s)][static_cast<std::size_t>(i)])
         kept[static_cast<std::size_t>(s)].push_back(i);
   return kept;
@@ -256,11 +360,14 @@ class EyeScene {
 class FlyCompoundEye {
  public:
   // prefix: the fly's body/camera prefix ("f_"); other: the other fly's prefix (its body
-  // parts are counted as "the other fly" in the diagnostics). Returns false (eyes off)
-  // when the network keeps no eye channel.
+  // parts are counted as "the other fly" in the diagnostics). lattice: this fly's eye
+  // (default: the compiled table). Returns false (eyes off) when the network keeps no eye
+  // channel.
   bool configure(const mjModel *m, const std::string &prefix, const std::string &other,
-                 const std::vector<std::string> &sens_labels) {
-    kept_ = kept_ommatidia(sens_labels);
+                 const std::vector<std::string> &sens_labels,
+                 const EyeLattice &lattice = EyeLattice::compiled()) {
+    n_ = {lattice.count(0), lattice.count(1)};
+    kept_ = kept_ommatidia(sens_labels, n_);
     if (kept_[0].empty() && kept_[1].empty())
       return false;
     head_ = mj_name2id(m, mjOBJ_BODY, (prefix + "head").c_str());
@@ -287,18 +394,18 @@ class FlyCompoundEye {
         other_body_[static_cast<std::size_t>(b)] = 1;
     }
     for (int s = 0; s < 2; ++s) {
+      const int n = n_[static_cast<std::size_t>(s)];
       auto &dirs = dir_cam_[static_cast<std::size_t>(s)];
-      dirs.resize(3 * static_cast<std::size_t>(kOmmatidiumCount));
-      for (int i = 0; i < kOmmatidiumCount; ++i)
-        axis_in_camera(s, i, &dirs[3 * static_cast<std::size_t>(i)]);
+      dirs = lattice.dir[static_cast<std::size_t>(s)];
       // Voronoi pooling onto the kept ommatidia (angular nearest)
       auto &own = owner_[static_cast<std::size_t>(s)];
-      own.assign(kOmmatidiumCount, -1);
+      own.assign(static_cast<std::size_t>(n), -1);
       const auto &k = kept_[static_cast<std::size_t>(s)];
-      for (int i = 0; i < kOmmatidiumCount && !k.empty(); ++i) {
+      for (int i = 0; i < n && !k.empty(); ++i) {
         double best = -2.0;
         for (std::size_t j = 0; j < k.size(); ++j) {
-          const double *a = kOmmatidia[i].dir, *b = kOmmatidia[k[j]].dir;
+          const double *a = &dirs[3 * static_cast<std::size_t>(i)],
+                       *b = &dirs[3 * static_cast<std::size_t>(k[j])];
           const double c = a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
           if (c > best) {
             best = c;
@@ -306,12 +413,12 @@ class FlyCompoundEye {
           }
         }
       }
-      raw_[static_cast<std::size_t>(s)].assign(3 * static_cast<std::size_t>(kOmmatidiumCount), 0.0f);
-      out_[static_cast<std::size_t>(s)].assign(3 * static_cast<std::size_t>(kOmmatidiumCount), 0.0f);
-      world_dir_[static_cast<std::size_t>(s)].resize(3 * static_cast<std::size_t>(kOmmatidiumCount));
-      geomid_[static_cast<std::size_t>(s)].resize(kOmmatidiumCount);
-      dist_[static_cast<std::size_t>(s)].resize(kOmmatidiumCount);
-      normal_[static_cast<std::size_t>(s)].resize(3 * static_cast<std::size_t>(kOmmatidiumCount));
+      raw_[static_cast<std::size_t>(s)].assign(3 * static_cast<std::size_t>(n), 0.0f);
+      out_[static_cast<std::size_t>(s)].assign(3 * static_cast<std::size_t>(n), 0.0f);
+      world_dir_[static_cast<std::size_t>(s)].resize(3 * static_cast<std::size_t>(n));
+      geomid_[static_cast<std::size_t>(s)].resize(static_cast<std::size_t>(n));
+      dist_[static_cast<std::size_t>(s)].resize(static_cast<std::size_t>(n));
+      normal_[static_cast<std::size_t>(s)].resize(3 * static_cast<std::size_t>(n));
     }
     active_ = true;
     return true;
@@ -319,6 +426,7 @@ class FlyCompoundEye {
 
   bool active() const { return active_; }
   const std::array<std::vector<int>, 2> &kept() const { return kept_; }
+  int count(int side) const { return n_[static_cast<std::size_t>(side)]; }
 
   // One eye frame: sample both eyes from the current mjData. Fills rgb(side).
   void sample(const mjModel *m, mjData *d, const EyeScene &scene) {
@@ -331,15 +439,16 @@ class FlyCompoundEye {
       const std::size_t S = static_cast<std::size_t>(s);
       const mjtNum *R = d->cam_xmat + 9 * cam_[s], *P = d->cam_xpos + 3 * cam_[s];
       auto &wd = world_dir_[S];
-      for (int i = 0; i < kOmmatidiumCount; ++i) {
+      const int n = n_[S];
+      for (int i = 0; i < n; ++i) {
         const double *c = &dir_cam_[S][3 * static_cast<std::size_t>(i)];
         for (int r = 0; r < 3; ++r)
           wd[3 * static_cast<std::size_t>(i) + r] = R[3 * r] * c[0] + R[3 * r + 1] * c[1] + R[3 * r + 2] * c[2];
       }
       mj_multiRay(m, d, P, wd.data(), groups, 1, head_, geomid_[S].data(), dist_[S].data(),
-                  normal_[S].data(), kOmmatidiumCount, mjMAXVAL);
-      rays_ += kOmmatidiumCount;
-      for (int i = 0; i < kOmmatidiumCount; ++i) {
+                  normal_[S].data(), n, mjMAXVAL);
+      rays_ += n;
+      for (int i = 0; i < n; ++i) {
         const std::size_t I = static_cast<std::size_t>(i);
         const double *v = &wd[3 * I];
         float acc[3] = {0, 0, 0};
@@ -431,14 +540,15 @@ class FlyCompoundEye {
     const std::size_t S = static_cast<std::size_t>(s);
     const auto &k = kept_[S];
     auto &o = out_[S];
-    if (k.size() == static_cast<std::size_t>(kOmmatidiumCount)) {
+    const int n = n_[S];
+    if (k.size() == static_cast<std::size_t>(n)) {
       o = raw_[S];
       return;
     }
     std::fill(o.begin(), o.end(), 0.0f);
     std::vector<float> acc(3 * k.size(), 0.0f);
     std::vector<int> cnt(k.size(), 0);
-    for (int i = 0; i < kOmmatidiumCount; ++i) {
+    for (int i = 0; i < n; ++i) {
       const int j = owner_[S][static_cast<std::size_t>(i)];
       if (j < 0)
         continue;
@@ -453,6 +563,7 @@ class FlyCompoundEye {
   }
 
   bool active_ = false;
+  std::array<int, 2> n_{kOmmatidiumCount, kOmmatidiumCount};
   int head_ = -1;
   int cam_[2] = {-1, -1};
   std::array<std::vector<int>, 2> kept_, owner_;

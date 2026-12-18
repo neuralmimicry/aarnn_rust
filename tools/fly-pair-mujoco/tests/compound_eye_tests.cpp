@@ -12,7 +12,11 @@
 //     cameras is seen by exactly the ommatidia whose axes intersect it (analytic ray-box
 //     test), and is counted as "the other fly" when its body has the other prefix;
 //   - pooling: with every ommatidium kept the output is the raw sample, and a kept
-//     ommatidium of a reduced set gets the mean over its Voronoi cell.
+//     ommatidium of a reduced set gets the mean over its Voronoi cell;
+//   - per-individual lattice files: head-frame axes written from the compiled table load
+//     back to the same camera axes, an eye with extra ommatidia keeps and samples them
+//     (one aimed at the box sees it), FlySenses lights a channel only when its eye has
+//     that ommatidium, and malformed files are refused.
 //
 // build (one line): M=mujoco-3.17.0; g++ -O2 -std=c++17 -Wall -Wextra
 //   -I tools/fly-pair-mujoco/vendor/se -I tools/fly-pair-mujoco -I $M/include
@@ -24,11 +28,15 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <fstream>
 #include <string>
+#include <unistd.h>
 #include <vector>
 
 #include "fly_compound_eye.hpp"
+#include "fly_senses.hpp"
 
 using namespace nm_fly_eye;
 
@@ -263,6 +271,116 @@ void test_scene() {
   mj_deleteModel(m);
 }
 
+// Head-frame lattice file for the compiled table on prefix's cameras, plus `extra` more
+// left-eye ommatidia (head-frame unit axes).
+std::string write_lattice(const mjModel *m, const std::string &prefix, const std::string &path,
+                          const std::vector<std::array<double, 3>> &extra, bool bad_ids = false) {
+  nlohmann::json doc = {{"schema", "aarnn-ommatidia-lattice-v2"}, {"eyes", nlohmann::json::array()}};
+  for (int s = 0; s < 2; ++s) {
+    const int c = mj_name2id(m, mjOBJ_CAMERA, (prefix + (s ? "r_eye_cam" : "l_eye_cam")).c_str());
+    mjtNum R[9];
+    mju_quat2Mat(R, m->cam_quat + 4 * c);
+    nlohmann::json om = nlohmann::json::array();
+    auto add = [&](int id, const double *h, bool pale) {
+      om.push_back({{"id", id}, {"az_rad", std::atan2(h[1], h[0])},
+                    {"el_rad", std::asin(std::clamp(h[2], -1.0, 1.0))}, {"pale", pale}});
+    };
+    for (int i = 0; i < kOmmatidiumCount; ++i) {
+      double cam[3], h[3];
+      axis_in_camera(s, i, cam);
+      for (int r = 0; r < 3; ++r)
+        h[r] = R[3 * r] * cam[0] + R[3 * r + 1] * cam[1] + R[3 * r + 2] * cam[2];
+      add(bad_ids && i == 5 ? 7 : i, h, kOmmatidia[i].pale);
+    }
+    if (s == 0)
+      for (std::size_t e = 0; e < extra.size(); ++e)
+        add(kOmmatidiumCount + static_cast<int>(e), extra[e].data(), true);
+    doc["eyes"].push_back({{"side", s ? "right" : "left"}, {"ommatidia", om}});
+  }
+  std::ofstream(path) << doc.dump();
+  return path;
+}
+
+void test_lattice_file() {
+  std::printf("per-individual lattice files\n");
+  mjVFS vfs;
+  mj_defaultVFS(&vfs);
+  mj_addBufferVFS(&vfs, "scene.xml", kScene, static_cast<int>(std::strlen(kScene)));
+  char err[512] = "";
+  mjModel *m = mj_loadXML("scene.xml", &vfs, err, sizeof err);
+  mj_deleteVFS(&vfs);
+  if (!m) {
+    check(false, "compile the test scene");
+    return;
+  }
+  mjData *d = mj_makeData(m);
+  mj_forward(m, d);
+  const char *tmp = std::getenv("TMPDIR");
+  const std::string dir = std::string(tmp && *tmp ? tmp : "/tmp") + "/compound_eye_tests_" + std::to_string(getpid());
+  const std::string base = dir + "_base.json", ext = dir + "_ext.json", bad = dir + "_bad.json";
+  // round trip of the compiled table through head-frame az/el
+  write_lattice(m, "t_", base, {});
+  EyeLattice L;
+  std::string e;
+  check(EyeLattice::load(m, "t_", base, &L, &e), "load a lattice file " + e);
+  const EyeLattice C = EyeLattice::compiled();
+  double worst = 0.0;
+  bool pale_same = true;
+  for (int s = 0; s < 2; ++s) {
+    for (std::size_t k = 0; k < C.dir[static_cast<std::size_t>(s)].size(); ++k)
+      worst = std::max(worst, std::fabs(L.dir[static_cast<std::size_t>(s)][k] - C.dir[static_cast<std::size_t>(s)][k]));
+    pale_same &= L.pale[static_cast<std::size_t>(s)] == C.pale[static_cast<std::size_t>(s)];
+  }
+  check(L.count(0) == 721 && L.count(1) == 721, "721 + 721 ommatidia");
+  check(worst < 1e-12, "camera axes equal the compiled table's (max diff " + std::to_string(worst) + ")");
+  check(pale_same, "pale flags equal the compiled table's");
+  // one extra left ommatidium aimed at the box centre (head frame: the box is ahead, +x)
+  const double to_box[3] = {1.0, -0.001 / 0.05, 0.0};
+  const double nb = std::sqrt(to_box[0] * to_box[0] + to_box[1] * to_box[1]);
+  write_lattice(m, "t_", ext, {{to_box[0] / nb, to_box[1] / nb, 0.0}});
+  EyeLattice X;
+  check(EyeLattice::load(m, "t_", ext, &X, &e) && X.count(0) == 722 && X.count(1) == 721,
+        "an eye with an extra ommatidium: 722 + 721");
+  std::vector<std::string> labels;
+  for (const char *s : {"l", "r"})
+    for (int i = 0; i < kOmmatidiumCount; ++i) {
+      char b[40];
+      std::snprintf(b, sizeof b, "dros_s_eye_%s_%03d_r16", s, i);
+      labels.emplace_back(b);
+    }
+  labels.emplace_back("dros_s_eye_l_721_r16");
+  check(kept_ommatidia(labels)[0].size() == 721, "label 721 is not kept by the compiled table");
+  check(kept_ommatidia(labels, {722, 721})[0].size() == 722, "label 721 is kept by the 722 eye");
+  EyeScene scene;
+  scene.configure(m);
+  FlyCompoundEye eye;
+  eye.configure(m, "t_", "o_", labels, X);
+  check(eye.count(0) == 722 && eye.kept()[0].size() == 722, "eye configured with 722 left ommatidia");
+  eye.sample(m, d, scene);
+  const float *c721 = eye.rgb(0) + 3 * 721;
+  check(c721[0] < 0.1f && c721[1] < 0.1f && c721[2] < 0.1f,
+        "the extra ommatidium samples (it sees the dark box)");
+  // FlySenses: the channel of ommatidium 721 sees light only when its eye has it
+  for (int with = 0; with < 2; ++with) {
+    nm_webots::fly::FlySenses senses;
+    if (with)
+      senses.set_eye_ommatidia(X.pale);
+    senses.configure({"dros_s_eye_l_721_r16", "dros_s_eye_l_0721_r9", "dros_s_eye_x_721_r16"}, false);
+    const auto &ch = senses.channels();
+    check(ch.size() == 3 && (ch[0].ommatidium == 721) == (with == 1) && senses.unknown().size() == 2,
+          with ? "FlySenses: channel 721 mapped on the 722 eye (malformed eye labels unknown)"
+               : "FlySenses: channel 721 dark on the compiled eye (malformed eye labels unknown)");
+  }
+  write_lattice(m, "t_", bad, {}, true);
+  const bool refused = !EyeLattice::load(m, "t_", bad, &X, &e);
+  check(refused, "ids out of order are refused (" + e + ")");
+  check(!EyeLattice::load(m, "t_", dir + "_missing.json", &X, &e), "a missing file is refused");
+  for (const auto &f : {base, ext, bad})
+    std::remove(f.c_str());
+  mj_deleteData(d);
+  mj_deleteModel(m);
+}
+
 }  // namespace
 
 int main() {
@@ -270,6 +388,7 @@ int main() {
   test_lattice();
   test_kept();
   test_scene();
+  test_lattice_file();
   std::printf("\n%s (%d failed)\n", failures ? "FAILED" : "all compound-eye tests passed", failures);
   return failures ? 1 : 0;
 }

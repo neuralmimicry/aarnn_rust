@@ -134,3 +134,30 @@ last 0.4 s of 0.8 s) the median photoreceptor sits at level 121-122, near the BG
 - It checks t_p, cut-off and plateau against Juusola & Hardie 2001.
 - It compares contrast coding of the graded I/O with the spike encoder, as the brain
   receives each one.
+
+## Per-individual eye lattice (`fly_senses.hpp`)
+
+**Why.** The compiled eye is one generic lattice: the NeuroMechFly eye, 721 ommatidia per
+eye. Each connectome is one individual, and its optic lobes have their own number of
+cartridge columns. In a complete import, photoreceptors in columns beyond 721 got no light.
+
+**What.**
+
+- `FlySenses::set_eye_ommatidia(pale)` gives this fly's eyes: the pale flag of every
+  ommatidium of each eye. The vector sizes are the ommatidium counts. Without it, both eyes
+  are the compiled table, unchanged bit for bit.
+- `configure()` sizes the per-eye luminance buffers from those counts. An eye channel whose
+  ommatidium the eye does not have stays dark.
+- `resolve()` accepts eye labels past the compiled table,
+  `dros_s_eye_{l|r}_{id}_{r16|r7|r8}` with id 721 and up. They join that eye's group, so a
+  per-individual lattice can carry more ommatidia than the table. Malformed eye labels stay
+  unknown.
+- The R7/R8 spectral split uses the lattice's pale flags.
+
+The lattice files are written by `examples/fly_eye_lattice.rs` from a complete import's
+vision report, and loaded by `fly_compound_eye.hpp` (`EyeLattice::load`). See the comments
+there for the method.
+
+**Tests.** `tools/fly-pair-mujoco/tests/compound_eye_tests.cpp` (per-individual lattice
+files): round trip of the compiled table, an extra ommatidium kept and sampled, channels past
+the table mapped only when the eye has them, malformed files and labels refused.

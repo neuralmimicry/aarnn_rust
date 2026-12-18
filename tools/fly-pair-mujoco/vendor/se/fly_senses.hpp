@@ -318,7 +318,8 @@ struct FlySenseInput {
   std::array<OdourTable, 2> antenna_odour{};
   std::array<OdourTable, 2> palp_odour{};
   std::array<double, 2> humidity{0.5, 0.5};
-  // compound eyes: linear RGB (0..1) per ommatidium (3 x kOmmatidiumCount), new frame flag
+  // compound eyes: linear RGB (0..1) per ommatidium (3 x that eye's ommatidium count, the
+  // compiled kOmmatidiumCount unless set_eye_ommatidia gave a lattice), new frame flag
   std::array<const float *, 2> eye_rgb{};
   bool eye_frame = false;
 };
@@ -783,8 +784,19 @@ class FlySenses {
     primed_ = false;
     eye_primed_ = {false, false};
     eye_prime_now_ = {false, false};
-    lum_[0].assign(kOmmatidiumCount * 3, 0.0f);
-    lum_[1].assign(kOmmatidiumCount * 3, 0.0f);
+    if (!eye_custom_)
+      for (auto &p : eye_pale_) {
+        p.resize(static_cast<std::size_t>(kOmmatidiumCount));
+        for (int i = 0; i < kOmmatidiumCount; ++i)
+          p[static_cast<std::size_t>(i)] = kOmmatidia[i].pale ? 1 : 0;
+      }
+    for (std::size_t s = 0; s < 2; ++s)
+      lum_[s].assign(eye_pale_[s].size() * 3, 0.0f);
+    // an eye channel whose ommatidium this fly's eye does not have sees nothing
+    for (auto &ch : channels_)
+      if (ch.organ == Organ::photoreceptor && ch.ommatidium >= 0 && ch.side >= 0 && ch.side < 2 &&
+          static_cast<std::size_t>(ch.ommatidium) >= eye_pale_[static_cast<std::size_t>(ch.side)].size())
+        ch.ommatidium = -1;
     pr_.clear();
     pr_index_.assign(channels_.size(), -1);
     pr_acc_s_ = 0.0;
@@ -796,6 +808,15 @@ class FlySenses {
           pr_.back().slow = channels_[c].receptor == 0 ? 1.0 : kPrInnerSlow;
         }
   }
+
+  // This fly's eye lattice (LOCAL_CHANGES.md): the pale flag of every ommatidium of each eye
+  // (0 left, 1 right); the vector sizes are the ommatidium counts. Set before configure();
+  // without it both eyes are the compiled NeuroMechFly table (kOmmatidia).
+  void set_eye_ommatidia(std::array<std::vector<char>, 2> pale) {
+    eye_pale_ = std::move(pale);
+    eye_custom_ = true;
+  }
+  std::size_t eye_ommatidia(int side) const { return eye_pale_[static_cast<std::size_t>(side)].size(); }
 
   // Photoreceptor I/O mode; set before configure() (spike by default). Graded mode counts
   // absorbed photons (shot noise) unless `photon_noise` is false; `seed` sets the counts.
@@ -844,9 +865,9 @@ class FlySenses {
         }
       for (int s = 0; s < 2; ++s)
         if (in.eye_rgb[s])
-          for (int i = 0; i < kOmmatidiumCount; ++i) {
+          for (std::size_t i = 0; i < eye_pale_[static_cast<std::size_t>(s)].size(); ++i) {
             const float *rgb = in.eye_rgb[s] + 3 * i;
-            const bool pale = kOmmatidia[i].pale;
+            const bool pale = eye_pale_[static_cast<std::size_t>(s)][i] != 0;
             // R1-6 Rh1 broadband; R7 UV (pale Rh3 / yellow Rh4): no UV in the renderer, the
             // blue channel stands in; R8 pale Rh5 blue / yellow Rh6 green
             lum_[s][static_cast<std::size_t>(3 * i)] = 0.5f * (rgb[1] + rgb[2]);
@@ -913,8 +934,34 @@ class FlySenses {
     ch.phase = label_phase(label);
     const auto &index = sense_label_index();
     const auto it = index.find(label);
-    if (it == index.end())
+    if (it == index.end()) {
+      // an eye with more ommatidia than the compiled table (a per-individual lattice,
+      // set_eye_ommatidia): dros_s_eye_{l|r}_{id}_{r16|r7|r8} with id past the table joins
+      // that eye's group; configure() leaves it dark if the eye has no such ommatidium
+      const std::string pre = "dros_s_eye_";
+      if (label.compare(0, pre.size(), pre) != 0 || label.size() < pre.size() + 6)
+        return ch;
+      const char side = label[pre.size()];
+      const std::size_t us = label.find('_', pre.size() + 2);
+      if ((side != 'l' && side != 'r') || label[pre.size() + 1] != '_' || us == std::string::npos)
+        return ch;
+      const std::string digits = label.substr(pre.size() + 2, us - pre.size() - 2);
+      const std::string rec = label.substr(us + 1);
+      if (digits.empty() || digits.size() > 6 ||
+          digits.find_first_not_of("0123456789") != std::string::npos ||
+          (rec != "r16" && rec != "r7" && rec != "r8"))
+        return ch;
+      const std::string group = std::string("eye_") + side + "_" + rec;
+      for (int g = 0; g < kSenseGroupCount; ++g)
+        if (group == kSenseGroups[g].group) {
+          ch.group = g;
+          ch.k = std::stoi(digits);
+          ch.n = std::max(kSenseGroups[g].n_channels, ch.k + 1);
+          classify(ch, kSenseGroups[g].group);
+          return ch;
+        }
       return ch;
+    }
     ch.group = it->second.group;
     ch.k = it->second.k;
     ch.n = it->second.n;
@@ -1665,6 +1712,8 @@ class FlySenses {
   std::vector<SenseChannel> channels_;
   std::vector<std::string> unknown_, absent_;
   std::array<std::vector<float>, 2> lum_;
+  std::array<std::vector<char>, 2> eye_pale_;
+  bool eye_custom_ = false;
   std::array<AntennaGeometry, 2> antenna_{antenna_geometry(0), antenna_geometry(1)};
 };
 

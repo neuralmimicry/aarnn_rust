@@ -105,6 +105,8 @@ struct PartRef {
 struct Fly {
   std::string prefix;
   bool male = false;
+  std::string lattice_source;           // this fly's eye lattice (file or compiled table)
+  std::array<int, 2> ommatidia{0, 0};   // per eye
   std::vector<std::string> out_labels, sens_labels;
   FlyMotorMap map;
   FlyLegMuscles legs;
@@ -165,6 +167,9 @@ class World {
   double eye_ms = 2.0;  // compound-eye frame period (model ms); 0 = eyes off
   PhotoreceptorIo pr_io = PhotoreceptorIo::spike;
   bool photon_noise = true;
+  // --female-eye-lattice / --male-eye-lattice: each fly's own eye (examples/fly_eye_lattice.rs
+  // from its connectome); empty = the compiled NeuroMechFly table
+  std::string eye_lattice[2];
   // --puppet-male (verification only): the male's root is moved along a line as a visual
   // stimulus for the female; its legs, wings and brain run as usual
   bool puppet = false;
@@ -235,6 +240,20 @@ class World {
     f.wings.set_sex(male);
     f.wings.configure(f.map);
     f.senses.set_photoreceptor_io(pr_io, photon_noise, male ? 0x6d616c65ull : 0x66656d61ull);
+    nm_fly_eye::EyeLattice lattice = nm_fly_eye::EyeLattice::compiled();
+    const std::string &lattice_path = eye_lattice[male ? 1 : 0];
+    if (!lattice_path.empty()) {
+      std::string err;
+      if (!nm_fly_eye::EyeLattice::load(m, prefix, lattice_path, &lattice, &err)) {
+        std::cerr << "[world] " << prefix << " eye lattice: " << err << std::endl;
+        std::exit(2);
+      }
+      f.senses.set_eye_ommatidia(lattice.pale);
+    }
+    f.lattice_source = lattice.source;
+    f.ommatidia = {lattice.count(0), lattice.count(1)};
+    std::cerr << "[world] " << prefix << " eye lattice: " << lattice.source << ", "
+              << lattice.count(0) << " + " << lattice.count(1) << " ommatidia" << std::endl;
     f.senses.configure(f.sens_labels, male);
     if (pr_io == PhotoreceptorIo::graded)
       std::cerr << "[world] " << prefix << " photoreceptors graded: " << f.senses.graded_count()
@@ -248,10 +267,10 @@ class World {
     f.qdot_real.assign(kDofCount, 0.0);
     f.exc.assign(f.out_labels.size(), 0.0);
     f.frame.assign(f.sens_labels.size(), 0);
-    if (eye_ms > 0.0 && f.eye.configure(m, prefix, prefix == "f_" ? "m_" : "f_", f.sens_labels))
-      std::cerr << "[world] " << prefix << " compound eyes: " << f.eye.kept()[0].size() << " + "
-                << f.eye.kept()[1].size() << " kept ommatidia of 721 per eye, frame every " << eye_ms
-                << " ms" << std::endl;
+    if (eye_ms > 0.0 && f.eye.configure(m, prefix, prefix == "f_" ? "m_" : "f_", f.sens_labels, lattice))
+      std::cerr << "[world] " << prefix << " compound eyes: " << f.eye.kept()[0].size() << " of "
+                << f.eye.count(0) << " + " << f.eye.kept()[1].size() << " of " << f.eye.count(1)
+                << " ommatidia kept, frame every " << eye_ms << " ms" << std::endl;
     f.root = body(prefix + "thorax");
     f.head = body(prefix + "head");
     f.rostrum = body(prefix + "rostrum");
@@ -824,7 +843,8 @@ int main(int argc, char **argv) {
                  "[--frame-ms 2] [--trace-every 10] [--mn-decoder rate|legacy] "
                  "[--placement xf yf yawf xm ym yawm] [--eye-ms 2 (0 = eyes off)] "
                  "[--eye-trace] [--puppet-male x0 y0 x1 y1 t0_ms t1_ms] "
-                 "[--dump-eye-lattice PATH] [--photoreceptor-io spike|graded] [--photon-noise on|off]"
+                 "[--dump-eye-lattice PATH] [--photoreceptor-io spike|graded] [--photon-noise on|off] "
+                 "[--female-eye-lattice PATH] [--male-eye-lattice PATH]"
               << std::endl;
     return 2;
   }
@@ -841,6 +861,7 @@ int main(int argc, char **argv) {
   std::string lattice_out;
   PhotoreceptorIo pr_io = PhotoreceptorIo::spike;
   bool photon_noise = true;
+  std::string eye_lattice[2];
   for (int i = 6; i < argc; ++i) {
     const std::string a = argv[i];
     if (a == "--frame-ms" && i + 1 < argc)
@@ -871,6 +892,10 @@ int main(int argc, char **argv) {
       pr_io = v == "graded" ? PhotoreceptorIo::graded : PhotoreceptorIo::spike;
     } else if (a == "--photon-noise" && i + 1 < argc)
       photon_noise = std::string(argv[++i]) != "off";
+    else if (a == "--female-eye-lattice" && i + 1 < argc)
+      eye_lattice[0] = argv[++i];
+    else if (a == "--male-eye-lattice" && i + 1 < argc)
+      eye_lattice[1] = argv[++i];
     else {
       std::cerr << "unknown or incomplete option " << a << std::endl;
       return 2;
@@ -881,6 +906,8 @@ int main(int argc, char **argv) {
   w.eye_ms = eye_ms < 0.0 ? frame_ms : eye_ms;
   w.pr_io = pr_io;
   w.photon_noise = photon_noise;
+  w.eye_lattice[0] = eye_lattice[0];
+  w.eye_lattice[1] = eye_lattice[1];
   w.load(model);
   if (!lattice_out.empty())
     return dump_eye_lattice(w.m, lattice_out) ? 0 : 2;
@@ -929,7 +956,12 @@ int main(int argc, char **argv) {
         << ",\"timestep_ms\":" << w.m->opt.timestep * 1e3 << ",\"frame_ms\":" << frame_ms
         << ",\"trace_every_frames\":" << trace_every << ",\"eye_ms\":" << w.eye_ms
         << ",\"photoreceptor_io\":\"" << (pr_io == PhotoreceptorIo::graded ? "graded" : "spike") << "\""
-        << ",\"photon_noise\":" << (photon_noise ? "true" : "false")
+        << ",\"photon_noise\":" << (photon_noise ? "true" : "false") << ",\"eye_lattice\":{";
+  for (int f = 0; f < 2; ++f)
+    trace << (f ? "," : "") << "\"" << (f ? "male" : "female") << "\":{\"source\":"
+          << nlohmann::json(w.fly[f].lattice_source).dump() << ",\"ommatidia\":[" << w.fly[f].ommatidia[0]
+          << "," << w.fly[f].ommatidia[1] << "]}";
+  trace << "}"
         << ",\"puppet_male\":" << (puppet ? "true" : "false") << ",\"wing_qpos_index\":[";
   for (int f = 0; f < 2; ++f) {
     trace << (f ? ",[" : "[");
