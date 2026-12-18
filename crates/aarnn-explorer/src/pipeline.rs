@@ -317,7 +317,9 @@ pub fn import(ctx: &Ctx, format: &str, input: &Path, name: &str) -> Result<Value
             let (t, v) = model::from_native(&raw)?;
             (t, Some(v))
         }
-        "sparse" => model::from_sparse(&raw, 200_000, 100_000_000)?,
+        // Budgets sized for complete connectomes (the male CNS has 211,577
+        // neurons): an import keeps every neuron or fails, never samples.
+        "sparse" => model::from_sparse(&raw, model::IMPORT_MAX_NEURONS, model::IMPORT_MAX_EDGES)?,
         f => return invalid(format!("--format {f:?}: aarnn-snapshot or sparse")),
     };
     let raw_h = ctx.project.put(raw.as_bytes())?;

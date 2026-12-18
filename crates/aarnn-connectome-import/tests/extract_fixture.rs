@@ -4,13 +4,15 @@
 // Licensed under the MIT License. See LICENSE in the project root.
 //! End-to-end conversion of a small synthetic BANC-shaped release written as
 //! real Arrow IPC (feather v2) files, including LZ4 buffer compression.
-//! Every selection rule, sign rule and drop reason has a fixture cell.
+//! The import is complete: every fixture cell and edge is in the document,
+//! and every view rule and sign rule has a fixture cell. An edge naming an
+//! unknown cell is the negative control (the import must fail).
 
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
 
-use aarnn_connectome_import::config::{ExtractConfig, MotorMode, SignRule};
+use aarnn_connectome_import::config::{ExtractConfig, SignRule};
 use aarnn_connectome_import::{extract, feather, suite};
 use arrow_array::{ArrayRef, Float64Array, Int32Array, RecordBatch, StringArray};
 use arrow_ipc::CompressionType;
@@ -197,9 +199,10 @@ fn edges() -> Vec<(&'static str, &'static str, i32)> {
         (MN1, P1, 6),
         (P1, P2, 5),
         (P2, P1, 2),
-        (UNKNOWN, MN1, 50),
     ]
 }
+
+const SYNAPSES: u64 = 182;
 
 fn write(path: &Path, batch: RecordBatch, lz4: bool) {
     let f = std::fs::File::create(path).unwrap();
@@ -218,7 +221,10 @@ fn write(path: &Path, batch: RecordBatch, lz4: bool) {
     w.finish().unwrap();
 }
 
-fn write_fixture(dir: &Path) -> (std::path::PathBuf, std::path::PathBuf) {
+fn write_fixture(
+    dir: &Path,
+    extra: &[(&'static str, &'static str, i32)],
+) -> (std::path::PathBuf, std::path::PathBuf) {
     let rows = fixture_rows();
     let mut fields: Vec<Field> = COLS
         .iter()
@@ -269,7 +275,8 @@ fn write_fixture(dir: &Path) -> (std::path::PathBuf, std::path::PathBuf) {
         RecordBatch::try_new(Arc::new(Schema::new(fields)), cols).unwrap(),
         false,
     );
-    let e = edges();
+    let mut e = edges();
+    e.extend_from_slice(extra);
     let schema = Schema::new(vec![
         Field::new("pre", DataType::Utf8, false),
         Field::new("post", DataType::Utf8, false),
@@ -300,8 +307,12 @@ fn config() -> ExtractConfig {
     ExtractConfig::parse(&text).unwrap()
 }
 
-fn run(cfg: &ExtractConfig, dir: &Path) -> extract::Extract {
-    let (meta, edges) = write_fixture(dir);
+fn try_run(
+    cfg: &ExtractConfig,
+    dir: &Path,
+    extra: &[(&'static str, &'static str, i32)],
+) -> anyhow::Result<extract::Extract> {
+    let (meta, edges) = write_fixture(dir, extra);
     extract::run(
         cfg,
         &extract::Sources {
@@ -309,7 +320,10 @@ fn run(cfg: &ExtractConfig, dir: &Path) -> extract::Extract {
             edges: &edges,
         },
     )
-    .unwrap()
+}
+
+fn run(cfg: &ExtractConfig, dir: &Path) -> extract::Extract {
+    try_run(cfg, dir, &[]).unwrap()
 }
 
 fn by_id(doc: &Value) -> BTreeMap<String, Value> {
@@ -342,54 +356,79 @@ fn edge_signs(doc: &Value) -> BTreeMap<(String, String), Value> {
         .collect()
 }
 
+const CELLS: [&str; 19] = [
+    MN1, MN2, MN3, MN4, P1, P2, P3, P4, P5, P6, P7, P8, D1, D2, D3, S1, S2, S3, S4,
+];
+
 #[test]
-fn t1_selection_roles_signs_and_drops() {
+fn complete_import_keeps_every_cell_and_edge_and_marks_the_view() {
     let dir = tempfile::tempdir().unwrap();
     let x = run(&config(), dir.path());
-    let doc = &x.doc;
+    let doc = x.doc();
     assert_eq!(doc["schema"], "aarnn-explorer-sparse-v1");
-    let n = by_id(doc);
-    // Roles: exact IDs as strings; motor neurons hidden with readouts.
-    let role = |id: &str| n[id]["role"].as_str().unwrap().to_string();
-    for id in [MN1, MN2, P1, P2, P3, P8] {
-        assert_eq!(role(id), "hidden", "{id}");
+    let n = by_id(&doc);
+    // Every cell of the release is a hidden cell (exact IDs as strings).
+    for id in CELLS {
+        assert_eq!(n[id]["role"], "hidden", "{id}");
     }
-    for id in [D1, S1, S4] {
-        assert_eq!(role(id), "sensory", "{id}");
+    let view = |id: &str| n[id]["view"].as_str().unwrap().to_string();
+    for id in [MN1, MN2] {
+        assert_eq!(view(id), "record", "{id}");
     }
-    for id in [MN3, MN4, P4, P5, P6, P7, D2, D3, S2, S3, UNKNOWN] {
-        assert!(!n.contains_key(id), "{id} must not be selected");
+    // P5 (dopamine) is shown: other transmitters are no longer excluded.
+    for id in [P1, P2, P3, P5, P8] {
+        assert_eq!(view(id), "show", "{id}");
+    }
+    // D3 (no transmitter prediction) is stimulated like every other input.
+    for id in [D1, D3, S1, S4] {
+        assert_eq!(view(id), "stimulate", "{id}");
+        let el = &n[&format!("stim_{id}")];
+        assert_eq!(el["role"], "sensory");
+        assert_eq!(el["stim_of"], id);
+        assert_eq!(el["group"], n[id]["group"]);
+    }
+    for id in [MN3, MN4, P4, P6, P7, D2, S2, S3] {
+        assert_eq!(view(id), "context", "{id}");
     }
     assert_eq!(n[&format!("readout_{MN1}")]["role"], "output");
     assert_eq!(n[&format!("readout_{MN1}")]["readout_of"], MN1);
-    assert_eq!(n.len(), 11);
+    assert_eq!(n.len(), 19 + 4 + 2);
     // Sign sources.
     assert_eq!(n[P3]["nt"], "glutamate");
     assert_eq!(n[P3]["sign"], -1);
     assert_eq!(n[P8]["nt"], "gaba");
     assert_eq!(n[P8]["nt_source"], "verified");
     assert_eq!(n[P1]["nt_source"], "predicted");
+    assert_eq!(n[P5]["sign"], 1);
+    assert_eq!(n[D3]["nt_source"], "missing");
+    assert_eq!(n[D3]["sign"], 1);
+    assert_eq!(n[MN3]["sign"], -1, "motor outputs rule");
     assert_eq!(n[P1]["type"], "IN:ACh");
     assert_eq!(n[D1]["type"], "DN:ACh");
     assert_eq!(n[S1]["type"], "SN:proprioception:ACh");
     assert_eq!(n[MN1]["type"], "MN:leg");
+    assert_eq!(n[P7]["type"], "AN:ACh");
     assert_eq!(n[P1]["position_kind"], "measured");
     assert_eq!(n[P1]["position"], serde_json::json!([400.0, 800.0, 450.0]));
-    // Edges and signs.
-    let e = edge_signs(doc);
+    // Every edge, whatever its count or ends, with its presynaptic sign.
+    let e = edge_signs(&doc);
     let k = |a: &str, b: &str| (a.to_string(), b.to_string());
+    for (a, b, _) in edges() {
+        assert!(e.contains_key(&k(a, b)), "{a} -> {b}");
+    }
     assert_eq!(e[&k(P1, MN1)], 1);
     assert_eq!(e[&k(P2, MN1)], -1);
     assert_eq!(e[&k(P3, MN2)], -1);
     assert_eq!(e[&k(P8, MN2)], -1);
-    assert_eq!(e[&k(D1, P1)], 1);
-    assert_eq!(e[&k(D1, MN1)], 1, "direct descending -> motor is kept");
-    assert_eq!(e[&k(S1, P1)], 1);
-    assert_eq!(e[&k(S4, MN2)], 1);
-    assert_eq!(e[&k(P1, P2)], 1);
+    assert_eq!(e[&k(P5, MN2)], 1);
+    assert_eq!(e[&k(D1, MN1)], 1, "direct descending -> motor");
+    assert_eq!(e[&k(MN1, P1)], -1, "motor-neuron central output");
+    assert_eq!(e[&k(P1, D1)], 1, "onto a stimulated cell");
+    assert_eq!(e[&k(P2, P1)], -1, "two synapses");
+    assert_eq!(e[&k(D2, P2)], 1, "three synapses");
+    assert_eq!(e[&k(&format!("stim_{D1}"), D1)], 20.0);
     assert_eq!(e[&k(MN1, &format!("readout_{MN1}"))], 20.0);
-    assert_eq!(e.len(), 9 + 2);
-    // Counts on edges.
+    assert_eq!(e.len(), 20 + 4 + 2);
     let pe = doc["edges"]
         .as_array()
         .unwrap()
@@ -397,31 +436,26 @@ fn t1_selection_roles_signs_and_drops() {
         .find(|x| x["pre"] == P1 && x["post"] == MN1)
         .unwrap();
     assert_eq!(pe["count"], 10);
-    // Report: drops, exclusions, below-threshold, unknown IDs, coverage.
+    // Report: 100 % retention in every category, counts, view input share.
     let r = &x.report;
-    let d = &r["edges"]["dropped"];
+    for (cat, row) in r["retention"].as_object().unwrap() {
+        assert_eq!(row["retention"], "100.000 %", "{cat}");
+    }
+    assert_eq!(r["retention"]["neurons: motor"]["output"], 4);
     assert_eq!(
-        d["onto an input neuron (inputs are imposed)"]["synapses"],
-        9
+        r["retention"]["connections (distinct pre -> post)"]["output"],
+        20
     );
-    assert_eq!(
-        d["motor-neuron central output (not modelled)"]["synapses"],
-        6
-    );
-    assert_eq!(r["edges"]["below_min_count_inside_selection"]["edges"], 1);
-    assert_eq!(r["edges"]["edges_referencing_unknown_ids"], 1);
-    assert_eq!(
-        r["excluded_neurons"]["premotor: transmitter dopamine (predicted)"],
-        1
-    );
-    assert_eq!(
-        r["excluded_neurons"]["descending: transmitter unknown (missing)"],
-        1
-    );
-    let cov = &r["input_coverage_of_modelled_cells"]["motor"];
-    // MN1: 10 + 5 + 8 modelled of 107; MN2: 7 + 6 + 5 of 27.
-    assert!((cov["min"].as_f64().unwrap() - 23.0 / 107.0).abs() < 1e-12);
-    assert!((cov["max"].as_f64().unwrap() - 18.0 / 27.0).abs() < 1e-12);
+    assert_eq!(r["edges"]["synapses"], SYNAPSES);
+    assert_eq!(r["edges"]["connections"], 20);
+    assert_eq!(r["counts"]["neurons"], 19);
+    assert_eq!(r["counts"]["view"]["context"], 8);
+    assert_eq!(r["counts"]["nodes"]["electrodes"], 4);
+    let share = &r["view_input_share"]["motor"];
+    // MN1: 10 + 5 + 8 from viewed cells of 57 (P4 and P7 are context);
+    // MN2: all 27 from viewed cells.
+    assert!((share["min"].as_f64().unwrap() - 23.0 / 57.0).abs() < 1e-12);
+    assert!((share["max"].as_f64().unwrap() - 1.0).abs() < 1e-12);
     // Dataset block: checksums of the actual source files.
     let files = doc["dataset"]["source_files"].as_array().unwrap();
     assert_eq!(files.len(), 2);
@@ -439,22 +473,72 @@ fn t1_selection_roles_signs_and_drops() {
             .unwrap()
             .contains("CC BY 4.0")
     );
-    // Dynamics declaration.
+    // Dynamics declaration: one type per dynamics class present.
     let dy = &doc["dynamics"];
     assert_eq!(dy["weight_conversion"], "count-sign-scale");
     assert_eq!(dy["scale"], config().dynamics.scale);
-    assert!(
-        dy["assumption_version"]
-            .as_str()
-            .unwrap()
-            .contains("glu-inh")
-    );
+    let av = dy["assumption_version"].as_str().unwrap();
+    assert!(av.contains("glu-inh") && av.contains("/complete/"), "{av}");
     let types: Vec<&String> = dy["cell_types"].as_object().unwrap().keys().collect();
     assert_eq!(
         types,
-        vec!["IN:ACh", "IN:GABA", "IN:Glu", "MN-readout", "MN:leg"]
+        vec![
+            "AN:ACh",
+            "DN:ACh",
+            "DN:unknown",
+            "IN:ACh",
+            "IN:GABA",
+            "IN:Glu",
+            "IN:dopamine",
+            "MN-readout",
+            "MN:GABA",
+            "MN:leg",
+            "SN:proprioception:ACh",
+            "sensory:ACh"
+        ]
     );
     assert_eq!(dy["cell_types"]["IN:GABA"]["izh_preset"], "RS");
+}
+
+#[test]
+fn an_edge_naming_an_unknown_cell_fails_the_import() {
+    // Negative control: the retention check must refuse an output that
+    // holds fewer synapses than the source.
+    let dir = tempfile::tempdir().unwrap();
+    let err = try_run(&config(), dir.path(), &[(UNKNOWN, MN1, 50)])
+        .err()
+        .expect("an incomplete import must fail");
+    let msg = format!("{err:#}");
+    assert!(msg.contains("incomplete import"), "{msg}");
+    assert!(
+        msg.contains("synapses from (id not in the metadata): 50 of 50 missing"),
+        "{msg}"
+    );
+}
+
+#[test]
+fn exclusion_and_selection_configs_are_refused() {
+    for k in ["other", "glutamate", "motor_outputs"] {
+        let mut cfg = config();
+        match k {
+            "other" => cfg.signs.other = SignRule::Exclude,
+            "glutamate" => cfg.signs.glutamate = SignRule::Exclude,
+            _ => cfg.signs.motor_outputs = SignRule::Exclude,
+        }
+        let e = cfg.validate().unwrap_err().to_string();
+        assert!(
+            e.contains(&format!("signs.{k}")) && e.contains("keeps all"),
+            "{e}"
+        );
+    }
+    let text = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../configs/connectome/banc_v888_leg_t1.toml"
+    ))
+    .unwrap()
+    .replace("schema_version = 2", "schema_version = 1");
+    let e = ExtractConfig::parse(&text).unwrap_err().to_string();
+    assert!(e.contains("dropped every"), "{e}");
 }
 
 #[test]
@@ -464,9 +548,14 @@ fn conversion_is_deterministic() {
     let x = run(&config(), a.path());
     let y = run(&config(), b.path());
     assert_eq!(
-        serde_json::to_string(&x.doc).unwrap(),
-        serde_json::to_string(&y.doc).unwrap()
+        serde_json::to_string(&x.doc()).unwrap(),
+        serde_json::to_string(&y.doc()).unwrap()
     );
+    // The streamed document is the same document.
+    let mut buf = Vec::new();
+    x.write_doc(&mut buf).unwrap();
+    let streamed: Value = serde_json::from_slice(&buf).unwrap();
+    assert_eq!(streamed, x.doc());
 }
 
 #[test]
@@ -475,69 +564,54 @@ fn glutamate_rule_is_switchable() {
     let mut cfg = config();
     cfg.signs.glutamate = SignRule::Excitatory;
     let x = run(&cfg, dir.path());
-    let e = edge_signs(&x.doc);
+    let doc = x.doc();
+    let e = edge_signs(&doc);
     assert_eq!(e[&(P3.to_string(), MN2.to_string())], 1);
-    let av_exc = x.doc["dynamics"]["assumption_version"]
+    let av_exc = doc["dynamics"]["assumption_version"]
         .as_str()
         .unwrap()
         .to_string();
     assert!(av_exc.contains("glu-exc"));
+    assert_ne!(
+        run(&config(), tempfile::tempdir().unwrap().path()).doc()["dynamics"]["assumption_version"],
+        av_exc.as_str()
+    );
+    // Excluding a transmitter would drop its cells: refused.
     cfg.signs.glutamate = SignRule::Exclude;
     let dir2 = tempfile::tempdir().unwrap();
-    let y = run(&cfg, dir2.path());
-    assert!(!by_id(&y.doc).contains_key(P3));
-    assert_eq!(
-        y.report["excluded_neurons"]["premotor: transmitter glutamate (predicted)"],
-        1
-    );
-    assert_ne!(y.doc["dynamics"]["assumption_version"], av_exc.as_str());
+    assert!(try_run(&cfg, dir2.path(), &[]).is_err());
 }
 
 #[test]
-fn output_motor_mode_drops_direct_input_to_motor() {
+fn view_thresholds_change_the_view_not_the_network() {
     let dir = tempfile::tempdir().unwrap();
     let mut cfg = config();
-    cfg.selection.motor_mode = MotorMode::Output;
-    let x = run(&cfg, dir.path());
-    let n = by_id(&x.doc);
-    assert_eq!(n[MN1]["role"], "output");
-    assert!(!n.contains_key(&format!("readout_{MN1}")));
-    let e = edge_signs(&x.doc);
-    assert!(!e.contains_key(&(D1.to_string(), MN1.to_string())));
-    let d = &x.report["edges"]["dropped"]["input -> output (no native slot in motor-mode output)"];
-    // D1 -> MN1 (8) and S4 -> MN2 (5).
-    assert_eq!(d["edges"], 2);
-    assert_eq!(d["synapses"], 13);
-}
-
-#[test]
-fn threshold_is_configurable() {
-    let dir = tempfile::tempdir().unwrap();
-    let mut cfg = config();
-    cfg.edges.min_count = 6;
     for v in [
-        &mut cfg.selection.hidden.premotor_min_synapses,
-        &mut cfg.selection.inputs.descending_min_synapses,
-        &mut cfg.selection.inputs.sensory_min_synapses,
+        &mut cfg.view.hidden.premotor_min_synapses,
+        &mut cfg.view.inputs.descending_min_synapses,
+        &mut cfg.view.inputs.sensory_min_synapses,
     ] {
         *v = 6;
     }
     let x = run(&cfg, dir.path());
-    let n = by_id(&x.doc);
-    // P2 -> MN1 (5) and S4 -> MN2 (5) fall below 6.
-    assert!(!n.contains_key(P2));
-    assert!(!n.contains_key(S4));
-    assert!(n.contains_key(P1));
-    // A selection threshold below the edge threshold is refused.
-    cfg.selection.hidden.premotor_min_synapses = 5;
-    assert!(cfg.validate().is_err());
+    let doc = x.doc();
+    let n = by_id(&doc);
+    // P2 -> MN1 (5) and S4 -> MN2 (5) fall below 6: out of the view, still
+    // in the network with all their synapses.
+    assert_eq!(n[P2]["view"], "context");
+    assert_eq!(n[S4]["view"], "context");
+    assert!(!n.contains_key(&format!("stim_{S4}")));
+    assert_eq!(n[P1]["view"], "show");
+    assert_eq!(x.report["counts"]["neurons"], 19);
+    assert_eq!(x.report["edges"]["synapses"], SYNAPSES);
+    assert!(edge_signs(&doc).contains_key(&(S4.to_string(), MN2.to_string())));
 }
 
 #[test]
 fn suite_resolves_drivers_by_cell_type() {
     let dir = tempfile::tempdir().unwrap();
     let x = run(&config(), dir.path());
-    let spec = suite::ContractSpec::parse(
+    let spec = suite::ContractSpec::parse(&format!(
         r#"
 schema_version = 1
 name = "fixture-contract"
@@ -554,30 +628,41 @@ amount = 0.1
 floor = 0.02
 [[task]]
 id = "bdn2"
-drive = [{ cell_type = "DNg100" }, { cell_type = "MDN", optional = true }]
+drive = [{{ cell_type = "DNg100" }}, {{ cell_type = "MDN", optional = true }}]
 [[task]]
 id = "feco"
-drive = [{ group = "sensory", peripheral_target_type = "chordotonal_organ", side = "left", value = 0.3 }]
+drive = [{{ group = "sensory", peripheral_target_type = "chordotonal_organ", side = "left", value = 0.3 }}]
 [[task]]
 id = "rest"
 family = "quiescence"
-"#,
+[[task]]
+id = "byid"
+drive = [{{ id = "{S4}" }}]
+"#
+        ),
     )
     .unwrap();
-    let (text, res) = suite::generate(&spec, &x.doc, "abc").unwrap();
+    let doc = x.doc();
+    let (text, res) = suite::generate(&spec, &doc, "abc").unwrap();
+    // Drivers are the electrode inputs of the stimulated cells.
     assert_eq!(res[0].drivers.len(), 1);
-    assert_eq!(res[0].drivers[0].0, D1);
+    assert_eq!(res[0].drivers[0].0, format!("stim_{D1}"));
     assert_eq!(res[0].missing, vec!["cell_type=MDN".to_string()]);
-    assert_eq!(res[1].drivers[0].0, S1);
-    assert!(text.contains(&format!("channel = \"{D1}\"")));
+    assert_eq!(res[1].drivers[0].0, format!("stim_{S1}"));
+    assert_eq!(
+        res[3].drivers[0].0,
+        format!("stim_{S4}"),
+        "drive by cell id"
+    );
+    assert!(text.contains(&format!("channel = \"stim_{D1}\"")));
     assert!(text.contains(&format!("output = \"readout_{MN1}\"")));
     assert!(text.contains("op = \"within-reference\", amount = 0.1, value = 0.02"));
     let parsed: toml::Value = toml::from_str(&text).unwrap();
-    assert_eq!(parsed["task"].as_array().unwrap().len(), 3);
+    assert_eq!(parsed["task"].as_array().unwrap().len(), 4);
     // A required driver that matches nothing is an error.
     let mut bad = spec.clone();
     bad.tasks[0].drive[1].optional = false;
-    assert!(suite::generate(&bad, &x.doc, "abc").is_err());
+    assert!(suite::generate(&bad, &doc, "abc").is_err());
 }
 
 #[cfg(feature = "explorer-check")]
@@ -586,13 +671,14 @@ fn explorer_importer_accepts_and_compiles_the_extract() {
     use aarnn_explorer::model::{Capability, Role, from_sparse};
     let dir = tempfile::tempdir().unwrap();
     let x = run(&config(), dir.path());
-    let raw = serde_json::to_string(&x.doc).unwrap();
+    let raw = serde_json::to_string(&x.doc()).unwrap();
     let (topo, snap) = from_sparse(&raw, 200_000, 100_000_000).unwrap();
     assert_eq!(topo.capability, Capability::DeclaredColdStart);
     assert!(snap.is_some());
-    assert_eq!(topo.count(Role::Sensory), 3);
-    assert_eq!(topo.count(Role::Hidden), 6);
+    assert_eq!(topo.count(Role::Sensory), 4);
+    assert_eq!(topo.count(Role::Hidden), 19);
     assert_eq!(topo.count(Role::Output), 2);
+    assert_eq!(topo.synapses.len(), 20 + 4 + 2);
     // Exact large IDs survive the importer.
     assert!(topo.neurons.iter().any(|n| n.id == MN1));
     // count x sign x scale: P2 -> MN1 = 5 x -1 x scale.

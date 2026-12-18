@@ -132,6 +132,8 @@ pub struct EdgeStore {
     pub post: Vec<u32>,
     pub count: Vec<u32>,
     pub rows: u64,
+    /// Rows naming no synapse (count 0): not connections, reported.
+    pub zero_count_rows: u64,
     pub unknown_endpoint_rows: u64,
     pub unknown_endpoint_synapses: u64,
 }
@@ -320,10 +322,15 @@ pub fn load_banc_edges(ds: &mut Dataset, edges: &Path) -> Result<EdgeStore> {
         post: Vec::new(),
         count: Vec::new(),
         rows: 0,
+        zero_count_rows: 0,
         unknown_endpoint_rows: 0,
         unknown_endpoint_synapses: 0,
     };
     let rows = crate::banc::scan_edges(edges, |e| {
+        if e.count == 0 {
+            st.zero_count_rows += 1;
+            return;
+        }
         match (ds.index.get(&e.pre), ds.index.get(&e.post)) {
             (Some(&a), Some(&b)) => {
                 st.pre.push(a);
@@ -413,7 +420,11 @@ pub fn load_malecns(annotations: &Path, nts: &Path) -> Result<Dataset> {
             feather::floats(b, "assignedOlHex2").unwrap_or_else(|_| vec![None; b.num_rows()]);
         let tosoma = b.column_by_name("tosomaLocation").cloned();
         for i in 0..b.num_rows() {
-            let Some(id) = ids[i] else { continue };
+            // Every row is a neuron of the release: a row without an id
+            // cannot be imported, so it fails the import.
+            let Some(id) = ids[i] else {
+                bail!("male CNS annotation row {i} without a bodyId");
+            };
             if id < 0 {
                 bail!("negative bodyId {id}");
             }
@@ -510,6 +521,7 @@ pub fn load_malecns_edges(ds: &mut Dataset, weights: &Path) -> Result<EdgeStore>
         post: Vec::new(),
         count: Vec::new(),
         rows: 0,
+        zero_count_rows: 0,
         unknown_endpoint_rows: 0,
         unknown_endpoint_synapses: 0,
     };
@@ -519,9 +531,13 @@ pub fn load_malecns_edges(ds: &mut Dataset, weights: &Path) -> Result<EdgeStore>
         let w = feather::integers(b, "weight")?;
         for i in 0..b.num_rows() {
             let (Some(p), Some(q), Some(c)) = (pre[i], post[i], w[i]) else {
-                continue;
+                bail!("male CNS weights row {i}: null body_pre, body_post or weight");
             };
-            if c <= 0 || c > u32::MAX as i64 {
+            if c < 0 || c > u32::MAX as i64 {
+                bail!("male CNS weights row {i}: weight {c} out of range");
+            }
+            if c == 0 {
+                st.zero_count_rows += 1;
                 continue;
             }
             match (ds.index.get(&(p as u64)), ds.index.get(&(q as u64))) {

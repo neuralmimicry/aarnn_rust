@@ -2,10 +2,12 @@
 // SPDX-License-Identifier: MIT
 //
 // Licensed under the MIT License. See LICENSE in the project root.
-//! Extraction configuration: dataset identity, selection, edge threshold,
-//! sign rules and declared dynamics. The expanded configuration is written
-//! into the extract report, and its selection parameters into the sparse
-//! file's assumption version, so every derived file names its rules.
+//! Extraction configuration: dataset identity, the regional view, sign
+//! rules and declared dynamics. The import is complete (every neuron and
+//! every synapse of the release); the view only says which cells an
+//! experiment stimulates, records and shows. The expanded configuration is
+//! written into the extract report, and the parameters that change weights
+//! into the sparse file's assumption version.
 
 use std::collections::BTreeMap;
 
@@ -19,8 +21,7 @@ pub struct ExtractConfig {
     pub schema_version: u32,
     pub name: String,
     pub dataset: DatasetConfig,
-    pub selection: Selection,
-    pub edges: Edges,
+    pub view: View,
     pub signs: Signs,
     pub dynamics: Dynamics,
 }
@@ -40,34 +41,30 @@ pub struct DatasetConfig {
     pub source_prefix: String,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum MotorMode {
-    /// Motor neurons are the network's output neurons. Inputs cannot reach
-    /// an output directly (the native format has no sensory->output slot),
-    /// so direct descending/sensory->motor synapses are dropped and counted.
-    Output,
-    /// Motor neurons are hidden cells that keep every modelled input
-    /// (premotor, direct descending, direct sensory); each drives one output
-    /// readout through a declared explicit relay weight.
-    HiddenWithReadout,
-}
-
+/// The regional view on the complete network. It selects nothing out: every
+/// cell is imported, and the view names the cells an experiment records
+/// (motor neurons, each with an output readout), shows (premotor) and
+/// stimulates (descending and sensory, each through an electrode input).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
-pub struct Selection {
-    /// Keep only neurons whose `proofread` is TRUE.
+pub struct View {
+    /// View only cells whose `proofread` is TRUE (the others stay in the
+    /// network as context cells).
     pub proofread_only: bool,
-    /// `body_part_effector` values of the output motor neurons, and the
-    /// `body_part_sensory` legs of sensory inputs.
+    /// `body_part_effector` values of the recorded motor neurons, and the
+    /// `body_part_sensory` legs of stimulated sensory neurons.
     pub legs: Vec<String>,
-    /// `side` values kept for motor neurons and sensory inputs.
+    /// `side` values of recorded motor neurons and stimulated sensory cells.
     pub sides: Vec<String>,
     pub motor_super_class: String,
-    pub motor_mode: MotorMode,
-    /// Explicit native weight of the motor-neuron -> readout relay.
+    /// Explicit native weight of the motor-neuron -> readout relay (the
+    /// neuromuscular junction stand-in; the readout is not a neuron).
     #[serde(default = "readout_weight")]
     pub readout_weight: f64,
+    /// Explicit native weight of the electrode -> cell relay of every
+    /// stimulated cell (an imposed current, not a synapse).
+    #[serde(default = "readout_weight")]
+    pub electrode_weight: f64,
     pub hidden: HiddenSelection,
     pub inputs: InputSelection,
 }
@@ -79,8 +76,9 @@ fn readout_weight() -> f64 {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct HiddenSelection {
-    /// Premotor: neurons of these super classes with at least one edge of
-    /// `premotor_min_synapses` synapses onto a selected motor neuron.
+    /// Shown premotor cells: neurons of these super classes with at least
+    /// one edge of `premotor_min_synapses` synapses onto a recorded motor
+    /// neuron.
     pub premotor_super_classes: Vec<String>,
     pub premotor_min_synapses: u32,
 }
@@ -88,23 +86,16 @@ pub struct HiddenSelection {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct InputSelection {
-    /// Descending neurons (`super_class`) with at least one edge of
-    /// `descending_min_synapses` onto a selected hidden or motor cell.
+    /// Stimulated descending neurons (`super_class`) with at least one edge
+    /// of `descending_min_synapses` onto a shown or recorded cell.
     pub descending_super_class: String,
     pub descending_min_synapses: u32,
-    /// Sensory inputs: these super classes and `cell_function` values, on
-    /// the selected legs (`body_part_sensory` contains a selected leg) and
-    /// sides, with an edge of `sensory_min_synapses` onto the circuit.
+    /// Stimulated sensory cells: these super classes and `cell_function`
+    /// values, on the view's legs (`body_part_sensory` contains one) and
+    /// sides, with an edge of `sensory_min_synapses` onto the view.
     pub sensory_super_classes: Vec<String>,
     pub sensory_functions: Vec<String>,
     pub sensory_min_synapses: u32,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-#[serde(deny_unknown_fields)]
-pub struct Edges {
-    /// Edges below this synapse count are excluded (and counted).
-    pub min_count: u32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -112,7 +103,8 @@ pub struct Edges {
 pub enum SignRule {
     Excitatory,
     Inhibitory,
-    /// The neuron is excluded from the extract (and counted).
+    /// Accepted only so that an old configuration gets a clear error: a
+    /// complete import never excludes a neuron.
     Exclude,
 }
 
@@ -157,12 +149,13 @@ pub struct Signs {
     pub glutamate: SignRule,
     pub glycine: SignRule,
     /// Every other transmitter (dopamine, serotonin, octopamine, tyramine,
-    /// histamine) and unknown predictions.
+    /// histamine) and unknown predictions. These cells are imported like
+    /// every other; this is the sign of their synapses.
     pub other: SignRule,
     /// Predictions below this score count as unknown (`other`).
     pub min_nt_score: f64,
-    /// Central output synapses of motor neurons (hidden-with-readout mode):
-    /// `exclude` drops them; motor NT predictions are unreliable.
+    /// Central output synapses of every motor neuron (motor transmitter
+    /// predictions are unreliable, so one declared sign is used).
     pub motor_outputs: SignRule,
 }
 
@@ -191,43 +184,49 @@ impl ExtractConfig {
     }
 
     pub fn validate(&self) -> Result<()> {
-        if self.schema_version != 1 {
-            bail!("schema_version {} (expected 1)", self.schema_version);
+        if self.schema_version != 2 {
+            bail!(
+                "schema_version {} (expected 2). Version 1 selected a circuit and dropped every \
+                 other neuron, the weak edges and the excluded transmitters; version 2 imports \
+                 the complete release and keeps the circuit as a view: rename [selection] to \
+                 [view], drop motor_mode and [edges], and give signs.other and \
+                 signs.motor_outputs a sign",
+                self.schema_version
+            );
         }
-        let s = &self.selection;
+        let s = &self.view;
         if s.legs.is_empty() || s.sides.is_empty() {
-            bail!("selection.legs and selection.sides must not be empty");
-        }
-        let m = self.edges.min_count;
-        if m == 0 {
-            bail!("edges.min_count must be >= 1");
-        }
-        for (k, v) in [
-            (
-                "hidden.premotor_min_synapses",
-                s.hidden.premotor_min_synapses,
-            ),
-            (
-                "inputs.descending_min_synapses",
-                s.inputs.descending_min_synapses,
-            ),
-            ("inputs.sensory_min_synapses", s.inputs.sensory_min_synapses),
-        ] {
-            if v < m {
-                bail!("selection.{k} = {v} is below edges.min_count = {m}");
-            }
+            bail!("view.legs and view.sides must not be empty");
         }
         if !(self.dynamics.scale.is_finite() && self.dynamics.scale > 0.0) {
             bail!("dynamics.scale must be finite and > 0");
         }
-        if !(s.readout_weight.is_finite() && s.readout_weight > 0.0) {
-            bail!("selection.readout_weight must be finite and > 0");
+        for (k, w) in [
+            ("readout_weight", s.readout_weight),
+            ("electrode_weight", s.electrode_weight),
+        ] {
+            if !(w.is_finite() && w > 0.0) {
+                bail!("view.{k} must be finite and > 0");
+            }
         }
         if !(0.0..=1.0).contains(&self.signs.min_nt_score) {
             bail!("signs.min_nt_score must be in [0, 1]");
         }
-        if self.signs.acetylcholine == SignRule::Exclude && self.signs.gaba == SignRule::Exclude {
-            bail!("signs: excluding both acetylcholine and GABA leaves no circuit");
+        let g = &self.signs;
+        for (k, r) in [
+            ("acetylcholine", g.acetylcholine),
+            ("gaba", g.gaba),
+            ("glutamate", g.glutamate),
+            ("glycine", g.glycine),
+            ("other", g.other),
+            ("motor_outputs", g.motor_outputs),
+        ] {
+            if r == SignRule::Exclude {
+                bail!(
+                    "signs.{k} = \"exclude\" would drop every such neuron or synapse; the import \
+                     keeps all of them, so give it a sign (excitatory or inhibitory)"
+                );
+            }
         }
         Ok(())
     }
@@ -237,7 +236,7 @@ impl ExtractConfig {
     pub fn assumption_version(&self) -> String {
         let g = &self.signs;
         format!(
-            "{}/{}:ach-{},gaba-{},glu-{},gly-{},other-{},nt-{},score-{}/min-{}/scale-{}/{}",
+            "{}/{}:ach-{},gaba-{},glu-{},gly-{},other-{},mn-{},nt-{},score-{}/complete/scale-{}/relay-{}-{}",
             self.dynamics.assumption_base,
             g.rule_set,
             g.acetylcholine.label(),
@@ -245,18 +244,15 @@ impl ExtractConfig {
             g.glutamate.label(),
             g.glycine.label(),
             g.other.label(),
+            g.motor_outputs.label(),
             match g.nt_source {
                 NtSource::Predicted => "pred",
                 NtSource::VerifiedThenPredicted => "ver",
             },
             g.min_nt_score,
-            self.edges.min_count,
             self.dynamics.scale,
-            match self.selection.motor_mode {
-                MotorMode::Output => "mn-out".to_string(),
-                MotorMode::HiddenWithReadout =>
-                    format!("mn-readout-{}", self.selection.readout_weight),
-            }
+            self.view.readout_weight,
+            self.view.electrode_weight,
         )
     }
 }

@@ -475,6 +475,28 @@ pub struct SparseDynamics {
     pub net_overrides: BTreeMap<String, Value>,
 }
 
+/// Import budgets of `explorer import --format sparse`: large enough for a
+/// complete fly connectome (BANC 188,508, male CNS 211,577 neurons).
+pub const IMPORT_MAX_NEURONS: usize = 1_000_000;
+pub const IMPORT_MAX_EDGES: usize = 200_000_000;
+
+/// Largest dense native snapshot compiled from a sparse document. The
+/// native runner's matrices are dense (hidden x hidden f64) until row-sparse
+/// runner storage lands; past this the topology is imported complete but
+/// structural-only, with the reason in its limitations, instead of
+/// allocating hundreds of GB.
+pub const DENSE_SNAPSHOT_MAX_BYTES: u64 = 8 << 30;
+
+/// Bytes of the dense matrices `compile_native` would allocate.
+pub fn dense_snapshot_bytes(t: &Topology) -> u64 {
+    let (s, h, o) = (
+        t.count(Role::Sensory) as u64,
+        t.count(Role::Hidden) as u64,
+        t.count(Role::Output) as u64,
+    );
+    8 * (h * s + 2 * h * h + o * h)
+}
+
 /// Parse and validate a sparse interchange document. Returns the topology
 /// (structural-only unless `dynamics` is present) and, with dynamics, an
 /// executable native snapshot compiled from it.
@@ -678,7 +700,20 @@ pub fn from_sparse(
         model_flags: BTreeMap::new(),
         limitations,
     };
+    let dense = dense_snapshot_bytes(&topo);
     let snapshot = match (&dynamics, executable) {
+        (Some(_), true) if dense > DENSE_SNAPSHOT_MAX_BYTES => {
+            topo.capability = Capability::StructuralOnly;
+            topo.limitations.push(format!(
+                "not compiled to a native snapshot: {} hidden cells need {:.1} GB of dense \
+                 matrices (limit {:.1} GB); the native runner has no row-sparse weight storage \
+                 in this build. Every neuron and synapse is in the topology.",
+                topo.count(Role::Hidden),
+                dense as f64 / 1e9,
+                DENSE_SNAPSHOT_MAX_BYTES as f64 / 1e9
+            ));
+            None
+        }
         (Some(d), true) => {
             topo.assumptions.push(format!(
                 "dynamics {}: weight conversion {} (scale {:?}); declared cold start",

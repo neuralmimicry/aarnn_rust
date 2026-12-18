@@ -2,13 +2,9 @@
 // SPDX-License-Identifier: MIT
 //
 // Licensed under the MIT License. See LICENSE in the project root.
-//! Column-reduced optic lobe for the whole-body fly import ([`crate::bio`]).
-//!
-//! The optic lobe repeats one circuit in about 800 retinotopic columns per
-//! eye (73k intrinsic cells in BANC), which the dense runner cannot hold
-//! next to the rest of the brain. The import keeps the column circuit at the
-//! connectome's resolution in a subset of columns spread evenly over each
-//! eye, and every projection neuron that reads the columns:
+//! Complete optic lobe for the whole-body fly import ([`crate::bio`]):
+//! every optic-lobe cell is a network neuron (the import keeps every cell of
+//! the connectome); this module only places the eye's input onto it.
 //!
 //! 1. Columns. Each `anchor_type` cell (Mi1: one per medulla column) is a
 //!    column. Its position on the medulla sheet comes from its skeleton root
@@ -17,25 +13,27 @@
 //!    oriented anterior-posterior (u, posterior +) and dorsal-ventral
 //!    (v, dorsal +); male CNS anchors with an assigned hexagonal column
 //!    (`assignedOlHex1/2`) take the sheet point that column maps to.
-//! 2. Membership. The other columnar cells (and the photoreceptors) join
-//!    the column with which they exchange the most synapses, propagated from
-//!    the anchors (label propagation, at least `min_votes` synapses).
-//! 3. Kept columns. `columns_per_eye` complete columns per side by
-//!    farthest-point sampling on the sheet; each stands for the columns
-//!    nearest to it (its Voronoi cell, `n_columns`).
-//! 4. Eye. Each kept column takes one ommatidium of the eye lattice
-//!    (`aarnn-ommatidia-lattice-v1`): the sheet and the eye are matched after
-//!    standardising both, with the first optic chiasm's inversion (frontal
-//!    visual field -> posterior medulla; dorsal stays dorsal).
-//! 5. Coarse graining. A kept column's cells represent `n_columns` columns:
-//!    their synapses onto non-columnar cells (projection and central cells)
-//!    are multiplied by `n_columns`, so a projection neuron receives the
-//!    columnar drive of its whole receptive field; synapses between columnar
-//!    cells and the inputs of every cell keep their counts.
-//! 6. R1-R6. BANC has no outer photoreceptors and most male CNS R1-R6 are
-//!    untraced: each kept column's R1-R6 channel drives its own L1/L2/L3 with
-//!    the per-terminal template (`r16_template`) times six terminals (neural
-//!    superposition). RECONSTRUCTION, NOT CONNECTOME (D43).
+//! 2. Membership. The other `place_types` cells (and the photoreceptors)
+//!    join the column with which they exchange the most synapses, propagated
+//!    from the anchors (label propagation, at least `min_votes` synapses).
+//! 3. Eye. EVERY column is matched to the eye lattice
+//!    (`aarnn-ommatidia-lattice-v1`), one-to-one and greedy by distance after
+//!    standardising the sheet and the eye, with the first optic chiasm's
+//!    inversion (frontal visual field -> posterior medulla; dorsal stays
+//!    dorsal). The medulla has about 780-880 columns per side and the lattice
+//!    721 ommatidia: columns without an ommatidium get no eye channel (their
+//!    cells stay in the network and are reported), and their photoreceptors
+//!    are reported as unrouted.
+//! 4. R1-R6. BANC has no outer photoreceptors and most male CNS R1-R6 are
+//!    untraced: each column with an ommatidium has an R1-R6 channel that
+//!    drives that column's L1/L2/L3 with the per-terminal template
+//!    (`r16_template`) times six terminals (neural superposition).
+//!    RECONSTRUCTION, NOT CONNECTOME (D43): no neuron is invented; the
+//!    reconstructed synapses are input entries, counted apart from the
+//!    connectome's in the import report.
+//! 5. Graded cells. [`graded_class`] names the non-spiking class of any
+//!    neuron of the dataset (lamina, medulla and lobula columns,
+//!    photoreceptors), not only of column members.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
@@ -52,16 +50,16 @@ pub struct VisionConfig {
     /// Eye lattice (`aarnn-ommatidia-lattice-v1` JSON), relative to the
     /// working directory or absolute.
     pub lattice: String,
-    pub columns_per_eye: usize,
     /// One cell of this type per medulla column (Mi1).
     pub anchor_type: String,
-    /// Column cell types kept in every kept column.
-    pub columnar_types: Vec<String>,
-    /// Columnar types used to place cells in columns but not kept.
+    /// Column cell types that place cells (and photoreceptors) in columns by
+    /// their synapses, and whose per-column cell the R1-R6 template drives.
+    /// Placement only: every cell of every type is in the network.
+    pub place_types: Vec<String>,
+    /// Cell types whose input is broken down by presynaptic type in the
+    /// import report (report only; e.g. the visual projection neurons).
     #[serde(default)]
-    pub assign_only_types: Vec<String>,
-    /// Projection neurons kept whole (they read the columns).
-    pub projection_types: Vec<String>,
+    pub report_types: Vec<String>,
     /// Synapses per R1-R6 terminal onto each lamina type (male CNS traced
     /// terminals, D43), and terminals per cartridge.
     pub r16_template: BTreeMap<String, f64>,
@@ -70,15 +68,7 @@ pub struct VisionConfig {
     pub r16_transmitter: String,
     #[serde(default = "five")]
     pub min_votes: u32,
-    /// Fraction of `columnar_types` a column needs to be kept.
-    #[serde(default = "complete")]
-    pub min_complete: f64,
-    /// Where a side has fewer than `columns_per_eye` such columns (its
-    /// optic lobe only partly typed in the dataset), the threshold steps
-    /// down by 0.05 to this floor; the threshold used is reported.
-    #[serde(default = "complete_floor")]
-    pub min_complete_floor: f64,
-    /// Non-spiking column cells (graded membrane, tonic release).
+    /// Non-spiking neuron classes (graded membrane, tonic release).
     #[serde(default)]
     pub graded: Vec<GradedClass>,
 }
@@ -86,26 +76,30 @@ pub struct VisionConfig {
 fn five() -> u32 {
     5
 }
-fn complete() -> f64 {
-    0.6
-}
-fn complete_floor() -> f64 {
-    0.35
-}
 
-/// A graded (non-spiking) neuron type for columnar cells: they integrate
-/// their input on a leaky membrane and release transmitter as a sigmoid of
-/// voltage. `tonic_current` sets the resting release.
+/// A graded (non-spiking) neuron class: its cells integrate their input on a
+/// leaky membrane and release transmitter as a sigmoid of voltage;
+/// `tonic_current` sets the resting release. A cell belongs to the class
+/// when its type is one of `types` or starts with one of `type_prefixes`
+/// and, if `super_classes` is set, its super class is one of them.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct GradedClass {
     pub name: String,
+    #[serde(default)]
     pub types: Vec<String>,
+    #[serde(default)]
+    pub type_prefixes: Vec<String>,
+    #[serde(default)]
+    pub super_classes: Vec<String>,
     pub tonic_current: f64,
     #[serde(default = "tau")]
     pub tau_ms: f64,
     #[serde(default = "rmax")]
     pub release_max_hz: f64,
+    /// Graded status assumed (no intracellular recording of these types).
+    #[serde(default)]
+    pub assumed: bool,
     #[serde(default)]
     pub why: String,
 }
@@ -115,6 +109,28 @@ fn tau() -> f64 {
 }
 fn rmax() -> f64 {
     50.0
+}
+
+/// The graded class of `n`, the first class in `cfg.graded` order that
+/// matches it.
+pub fn graded_class<'a>(
+    cfg: &'a VisionConfig,
+    n: &Neuron,
+    type_fields: &[String],
+) -> Option<&'a GradedClass> {
+    cfg.graded.iter().find(|g| {
+        if !g.super_classes.is_empty() && !g.super_classes.contains(&n.super_class) {
+            return false;
+        }
+        type_fields.iter().any(|f| {
+            n.field(f).is_some_and(|v| {
+                v.split([',', ';']).map(str::trim).any(|t| {
+                    g.types.iter().any(|w| w == t)
+                        || g.type_prefixes.iter().any(|p| t.starts_with(p.as_str()))
+                })
+            })
+        })
+    })
 }
 
 /// One ommatidium of the lattice.
@@ -153,39 +169,24 @@ pub fn load_lattice(path: &Path) -> Result<[Vec<Omm>; 2]> {
     Ok(eyes)
 }
 
-/// A kept column.
+/// One medulla column.
 #[derive(Debug, Clone)]
-pub struct Kept {
-    pub omm: usize,
+pub struct Column {
+    /// Lattice ommatidium id, None when the eye has none left for it.
+    pub omm: Option<usize>,
     pub anchor: u32,
-    /// Columns (anchors) it stands for, itself included.
-    pub n_columns: usize,
-    /// Kept cell per columnar type.
+    /// The column's cell per place type (the best-voted member).
     pub cells: BTreeMap<String, u32>,
     pub sheet: [f64; 2],
 }
 
 pub struct Plan {
-    pub kept: [Vec<Kept>; 2],
-    /// Selected columnar cell -> (side, kept index).
-    pub columnar: HashMap<u32, (usize, usize)>,
-    pub projection: Vec<u32>,
-    /// Photoreceptor (extra) -> (side, kept index) when its column is kept.
-    pub extra_kept: HashMap<u32, (usize, usize)>,
-    /// Extras with a column that is not kept, and without a column.
-    pub extra_unkept: usize,
-    pub extra_unplaced: usize,
-    /// Graded class name per selected columnar cell.
-    pub graded: HashMap<u32, String>,
+    pub columns: [Vec<Column>; 2],
+    /// Ommatidia per eye in the lattice.
+    pub ommatidia: [usize; 2],
+    /// Photoreceptor (extra) -> (side, column index).
+    pub extra_column: HashMap<u32, (usize, usize)>,
     pub report: Value,
-}
-
-impl Plan {
-    /// Coarse-graining gain of a selected columnar cell or routed extra.
-    pub fn gain(&self, i: u32) -> Option<f64> {
-        let (s, k) = self.columnar.get(&i).or_else(|| self.extra_kept.get(&i))?;
-        Some(self.kept[*s][*k].n_columns as f64)
-    }
 }
 
 fn side_index(n: &Neuron) -> Option<usize> {
@@ -356,33 +357,28 @@ fn fit_hex(pairs: &[([f64; 2], [f64; 2])]) -> Option<[[f64; 3]; 2]> {
     Some([solve(atb[0])?, solve(atb[1])?])
 }
 
-/// Build the column-reduced optic lobe. `extras` are photoreceptor
-/// candidates to place in columns; `eligible` filters proofread cells.
+/// Place the eye onto the complete optic lobe. `extras` are photoreceptor
+/// candidates to place in columns.
 pub fn plan(
     cfg: &VisionConfig,
     ds: &Dataset,
     es: &EdgeStore,
     type_fields: &[String],
-    eligible: &dyn Fn(&Neuron) -> bool,
     extras: &[u32],
 ) -> Result<Plan> {
     let lattice = load_lattice(Path::new(&cfg.lattice))?;
-    let mut place_types = cfg.columnar_types.clone();
-    place_types.extend(cfg.assign_only_types.iter().cloned());
+    let place_types = cfg.place_types.clone();
     if !place_types.contains(&cfg.anchor_type) {
         bail!(
-            "vision: anchor_type {} must be a columnar type",
+            "vision: anchor_type {} must be a place type",
             cfg.anchor_type
         );
     }
 
-    // Visual set: columnar cells (typed, sided) and the extras.
+    // Visual set: place-type cells (sided) and the extras.
     let mut vtype: HashMap<u32, String> = HashMap::new();
     let mut vside: HashMap<u32, usize> = HashMap::new();
     for (i, n) in ds.neurons.iter().enumerate() {
-        if !eligible(n) {
-            continue;
-        }
         let Some(s) = side_index(n) else { continue };
         if let Some(t) = type_in(n, type_fields, &place_types) {
             vtype.insert(i as u32, t);
@@ -410,11 +406,8 @@ pub fn plan(
     }
 
     let (ap, dv) = body_axes(ds.kind);
-    let mut kept: [Vec<Kept>; 2] = [Vec::new(), Vec::new()];
-    let mut columnar: HashMap<u32, (usize, usize)> = HashMap::new();
-    let mut extra_kept: HashMap<u32, (usize, usize)> = HashMap::new();
-    let mut extra_unkept = 0usize;
-    let mut extra_unplaced = 0usize;
+    let mut columns: [Vec<Column>; 2] = [Vec::new(), Vec::new()];
+    let mut extra_column: HashMap<u32, (usize, usize)> = HashMap::new();
     let mut side_reports = Vec::new();
     for side in 0..2usize {
         // 1. Anchors and their sheet points.
@@ -428,16 +421,16 @@ pub fn plan(
             let n = &ds.neurons[i as usize];
             n.root_nm.or(n.position_nm)
         };
+        let anchors_all = anchors.len();
         let anchors: Vec<u32> = anchors
             .into_iter()
             .filter(|&i| point(i).is_some())
             .collect();
-        if anchors.len() < cfg.columns_per_eye.max(8) {
+        if anchors.len() < 8 {
             bail!(
-                "vision: side {side}: {} {} anchors with a position (need at least {})",
+                "vision: side {side}: {} {} anchors with a position (need at least 8)",
                 anchors.len(),
-                cfg.anchor_type,
-                cfg.columns_per_eye.max(8)
+                cfg.anchor_type
             );
         }
         let pts: Vec<[f64; 3]> = anchors.iter().map(|&i| point(i).unwrap()).collect();
@@ -519,7 +512,7 @@ pub fn plan(
                 let Some(nb) = adj.get(&i) else { continue };
                 let mut tally: BTreeMap<usize, u32> = BTreeMap::new();
                 for (j, c) in nb {
-                    // extras vote only through columnar cells
+                    // extras vote only through column cells
                     if extra_set.contains(j) {
                         continue;
                     }
@@ -544,14 +537,14 @@ pub fn plan(
             }
         }
 
-        // 3. Column contents: best cell per type.
+        // 3. Column contents: the best-voted cell per place type.
         let mut cells: Vec<BTreeMap<String, (u32, u32)>> = vec![BTreeMap::new(); anchors.len()];
         for (k, &i) in anchors.iter().enumerate() {
             cells[k].insert(cfg.anchor_type.clone(), (i, u32::MAX));
         }
         let mut placed_by_type: BTreeMap<String, (u64, u64)> = BTreeMap::new();
         for (i, t) in &vtype {
-            if vside[i] != side || !cfg.columnar_types.contains(t) {
+            if vside[i] != side {
                 continue;
             }
             let e = placed_by_type.entry(t.clone()).or_default();
@@ -570,78 +563,9 @@ pub fn plan(
                 }
             }
         }
-        let ntypes = cfg.columnar_types.len() as f64;
-        let completeness: Vec<f64> = cells
-            .iter()
-            .map(|c| {
-                cfg.columnar_types
-                    .iter()
-                    .filter(|t| c.contains_key(*t))
-                    .count() as f64
-                    / ntypes
-            })
-            .collect();
 
-        // 4. Kept columns: farthest-point sampling among complete columns.
-        let floor = cfg.min_complete_floor.min(cfg.min_complete);
-        let mut threshold = cfg.min_complete;
-        let mut cand: Vec<usize>;
-        loop {
-            cand = (0..anchors.len())
-                .filter(|&k| completeness[k] >= threshold - 1e-9)
-                .collect();
-            if cand.len() >= cfg.columns_per_eye || threshold - 0.05 < floor - 1e-9 {
-                break;
-            }
-            threshold -= 0.05;
-        }
-        let mut complete_hist = [0usize; 10];
-        for &c in &completeness {
-            complete_hist[((c * 10.0) as usize).min(9)] += 1;
-        }
-        let want = cfg.columns_per_eye.min(cand.len());
-        let mut picked: Vec<usize> = Vec::with_capacity(want);
-        if want > 0 {
-            let first = *cand
-                .iter()
-                .min_by(|&&a, &&b| {
-                    d2(sheet_std[a], [0.0, 0.0])
-                        .partial_cmp(&d2(sheet_std[b], [0.0, 0.0]))
-                        .unwrap()
-                        .then(a.cmp(&b))
-                })
-                .unwrap();
-            picked.push(first);
-            let mut mind: Vec<f64> = cand
-                .iter()
-                .map(|&k| d2(sheet_std[k], sheet_std[first]))
-                .collect();
-            while picked.len() < want {
-                let (ci, _) = mind
-                    .iter()
-                    .enumerate()
-                    .max_by(|a, b| a.1.partial_cmp(b.1).unwrap().then(b.0.cmp(&a.0)))
-                    .unwrap();
-                let k = cand[ci];
-                picked.push(k);
-                for (m, &c) in mind.iter_mut().zip(&cand) {
-                    *m = m.min(d2(sheet_std[c], sheet_std[k]));
-                }
-            }
-        }
-        // Voronoi on the sheet: every column to its nearest kept column.
-        let mut n_cols = vec![0usize; picked.len()];
-        for k in 0..anchors.len() {
-            let (j, _) = picked
-                .iter()
-                .enumerate()
-                .map(|(j, &p)| (j, d2(sheet_std[k], sheet_std[p])))
-                .min_by(|a, b| a.1.partial_cmp(&b.1).unwrap().then(a.0.cmp(&b.0)))
-                .unwrap();
-            n_cols[j] += 1;
-        }
-
-        // 5. Ommatidia: frontal field -> posterior medulla, dorsal -> dorsal.
+        // 4. Every column onto the eye: frontal field -> posterior medulla,
+        //    dorsal -> dorsal, one-to-one by standardised distance.
         let eye = &lattice[side];
         let eye_pts: Vec<[f64; 2]> = eye
             .iter()
@@ -651,10 +575,10 @@ pub fn plan(
             })
             .collect();
         let eye_std = standardise(&eye_pts);
-        let mut pairs: Vec<(f64, usize, usize)> = Vec::with_capacity(picked.len() * eye.len());
-        for (j, &k) in picked.iter().enumerate() {
+        let mut pairs: Vec<(f64, usize, usize)> = Vec::with_capacity(anchors.len() * eye.len());
+        for (k, s) in sheet_std.iter().enumerate() {
             for (o, e) in eye_std.iter().enumerate() {
-                pairs.push((d2(sheet_std[k], *e), j, o));
+                pairs.push((d2(*s, *e), k, o));
             }
         }
         pairs.sort_by(|a, b| {
@@ -663,135 +587,72 @@ pub fn plan(
                 .then(a.1.cmp(&b.1))
                 .then(a.2.cmp(&b.2))
         });
-        let mut omm_of: Vec<Option<usize>> = vec![None; picked.len()];
+        let mut omm_of: Vec<Option<usize>> = vec![None; anchors.len()];
         let mut used = vec![false; eye.len()];
         let mut match_err = Vec::new();
-        for (d, j, o) in pairs {
-            if omm_of[j].is_some() || used[o] {
+        for (d, k, o) in pairs {
+            if omm_of[k].is_some() || used[o] {
                 continue;
             }
-            omm_of[j] = Some(o);
+            omm_of[k] = Some(o);
             used[o] = true;
             match_err.push(d.sqrt());
         }
-        for (j, &k) in picked.iter().enumerate() {
-            let cells_k: BTreeMap<String, u32> =
-                cells[k].iter().map(|(t, (i, _))| (t.clone(), *i)).collect();
-            let kidx = kept[side].len();
-            for &i in cells_k.values() {
-                columnar.insert(i, (side, kidx));
-            }
-            kept[side].push(Kept {
-                omm: eye[omm_of[j].unwrap()].id,
-                anchor: anchors[k],
-                n_columns: n_cols[j],
-                cells: cells_k,
+        for (k, &a) in anchors.iter().enumerate() {
+            columns[side].push(Column {
+                omm: omm_of[k].map(|o| eye[o].id),
+                anchor: a,
+                cells: cells[k].iter().map(|(t, (i, _))| (t.clone(), *i)).collect(),
                 sheet: sheet[k],
             });
         }
-        // 6. Extras (photoreceptors) in kept columns.
-        let anchor_kept: HashMap<usize, usize> =
-            picked.iter().enumerate().map(|(j, &k)| (k, j)).collect();
+        // 5. Photoreceptors in columns.
         let mut ex_side = [0usize; 3];
         for &i in extras {
             if vside.get(&i) != Some(&side) {
                 continue;
             }
-            match col.get(&i).map(|k| anchor_kept.get(k)) {
-                Some(Some(&j)) => {
-                    extra_kept.insert(i, (side, j));
-                    ex_side[0] += 1;
+            match col.get(&i) {
+                Some(&k) => {
+                    extra_column.insert(i, (side, k));
+                    if omm_of[k].is_some() {
+                        ex_side[0] += 1;
+                    } else {
+                        ex_side[1] += 1;
+                    }
                 }
-                Some(None) => {
-                    extra_unkept += 1;
-                    ex_side[1] += 1;
-                }
-                None => {
-                    extra_unplaced += 1;
-                    ex_side[2] += 1;
-                }
+                None => ex_side[2] += 1,
             }
         }
-        // Retinotopy check: how far apart (on the sheet, in columns) the cells
-        // of one kept column are from their anchor, by type.
-        let mut gains: Vec<usize> = n_cols.clone();
-        gains.sort();
-        let per_type_kept: BTreeMap<String, usize> = cfg
-            .columnar_types
-            .iter()
-            .map(|t| {
-                (
-                    t.clone(),
-                    kept[side]
-                        .iter()
-                        .filter(|k| k.cells.contains_key(t))
-                        .count(),
-                )
-            })
-            .collect();
+        let with_omm = omm_of.iter().filter(|o| o.is_some()).count();
         let mut me = match_err.clone();
         me.sort_by(|a, b| a.partial_cmp(b).unwrap());
         side_reports.push(json!({
             "side": if side == 0 { "left" } else { "right" },
-            "anchors": anchors.len(),
+            "anchors": anchors_all,
+            "anchors_with_position": anchors.len(),
             "anchors_sheet_from_hex": from_hex,
             "sheet_pca_sd_um": [evals[0].sqrt() / 1e3, evals[1].sqrt() / 1e3, evals[2].sqrt() / 1e3],
-            "columnar_cells_placed": placed_by_type.iter().map(|(t, (all, p))| (t.clone(), json!([all, p]))).collect::<BTreeMap<_, _>>(),
-            "complete_columns": cand.len(),
-            "completeness_threshold": threshold,
-            "completeness_histogram_deciles": complete_hist,
-            "kept_columns": picked.len(),
-            "columns_per_kept_column": {"min": gains.first(), "median": gains.get(gains.len() / 2), "max": gains.last()},
-            "kept_cells_per_type": per_type_kept,
+            "place_type_cells_in_a_column": placed_by_type.iter().map(|(t, (all, p))| (t.clone(), json!([all, p]))).collect::<BTreeMap<_, _>>(),
+            "columns": anchors.len(),
+            "columns_with_ommatidium": with_omm,
+            "columns_without_ommatidium": anchors.len() - with_omm,
+            "ommatidia": eye.len(),
+            "ommatidia_without_column": eye.len() - with_omm,
             "eye_match_distance_sd": {"median": me.get(me.len() / 2), "max": me.last()},
-            "photoreceptors": {"in_kept_columns": ex_side[0], "column_not_kept": ex_side[1], "no_column": ex_side[2]},
-            "kept": kept[side].iter().map(|k| json!({"ommatidium": k.omm, "anchor_id": ds.neurons[k.anchor as usize].id, "n_columns": k.n_columns, "sheet_um": [k.sheet[0] / 1e3, k.sheet[1] / 1e3], "cells": k.cells.len()})).collect::<Vec<_>>(),
+            "photoreceptors": {"column_with_ommatidium": ex_side[0], "column_without_ommatidium": ex_side[1], "no_column": ex_side[2]},
         }));
     }
 
-    // Projection neurons, whole.
-    let mut projection: Vec<u32> = Vec::new();
-    let mut proj_types: BTreeMap<String, usize> = BTreeMap::new();
-    for (i, n) in ds.neurons.iter().enumerate() {
-        if !eligible(n) || columnar.contains_key(&(i as u32)) {
-            continue;
-        }
-        if let Some(t) = type_in(n, type_fields, &cfg.projection_types) {
-            projection.push(i as u32);
-            *proj_types.entry(t).or_default() += 1;
-        }
-    }
-    projection.sort_by_key(|&i| ds.neurons[i as usize].id);
-
-    let mut graded: HashMap<u32, String> = HashMap::new();
-    for (&i, _) in &columnar {
-        if let Some(t) = vtype.get(&i)
-            && let Some(g) = cfg.graded.iter().find(|g| g.types.contains(t))
-        {
-            graded.insert(i, g.name.clone());
-        }
-    }
     let report = json!({
-        "method": "column-reduced optic lobe (vision.rs): Mi1-anchored columns, label propagation, farthest-point kept columns, chiasm-inverted eye match, Voronoi coarse-graining gain on columnar -> non-columnar synapses, R1-R6 template (reconstruction, D43)",
+        "method": "complete optic lobe (vision.rs): every optic-lobe cell is a neuron; Mi1-anchored columns, label propagation, every column matched one-to-one to the eye lattice (chiasm-inverted), R1-R6 template on each column with an ommatidium (reconstruction, D43)",
         "lattice": cfg.lattice,
-        "columns_per_eye": cfg.columns_per_eye,
         "sides": side_reports,
-        "columnar_cells_kept": columnar.len(),
-        "projection_cells": projection.len(),
-        "projection_types": proj_types,
-        "graded_cells": graded.len(),
-        "photoreceptors_routed": extra_kept.len(),
-        "photoreceptors_column_not_kept": extra_unkept,
-        "photoreceptors_without_column": extra_unplaced,
     });
     Ok(Plan {
-        kept,
-        columnar,
-        projection,
-        extra_kept,
-        extra_unkept,
-        extra_unplaced,
-        graded,
+        columns,
+        ommatidia: [lattice[0].len(), lattice[1].len()],
+        extra_column,
         report,
     })
 }
