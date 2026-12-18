@@ -20799,7 +20799,17 @@ impl Runner {
             }
             if self.net.aarnn_plasticity_enabled && !self.net.aarnn_dopamine_gated_sites.is_empty()
             {
-                self.apply_dopamine_sites(eta);
+                // A site is gated by the dopamine its own modulatory inputs
+                // release, so it learns at the network's base rate: the
+                // global dopamine/serotonin gain and modulator gate above
+                // would gate it a second time (and hold it at zero while the
+                // global dopamine state is zero).
+                let site_eta = if self.net.aarnn_plasticity_eta > 0.0 {
+                    self.net.aarnn_plasticity_eta
+                } else {
+                    self.stdp.eta
+                };
+                self.apply_dopamine_sites(site_eta);
             }
             if eta != 0.0 {
                 // The device kernel serves a step only when it gives the
