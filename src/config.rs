@@ -307,6 +307,10 @@ pub struct IzhikevichParams {
     pub v_th: f64,
     /// Simulation time step Δt (ms).
     pub dt: f64,
+    /// Inhibitory reversal potential (mV); see
+    /// `AarnnBioParams::inhibitory_reversal_mv`. None = current-based.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inh_reversal_mv: Option<f64>,
 }
 
 impl IzhikevichParams {
@@ -346,6 +350,7 @@ impl IzhikevichParams {
             recovery_increment_d: d_val,
             v_th: 30.0,
             dt,
+            inh_reversal_mv: None,
         }
     }
 }
@@ -432,6 +437,18 @@ pub struct AarnnBioParams {
     pub homeostasis_tau_ms: f64,
     /// Homeostasis gain applied to threshold offsets.
     pub homeostasis_gain: f64,
+    /// GABA-A / glycine reversal potential (mV) of Izhikevich-type cells.
+    /// None (default): inhibition is a current, as before. Some(E): a net
+    /// inhibitory synaptic input is a conductance g = -I / (v_rest - E)
+    /// (so at rest it carries the same current) and g (E - v) is integrated
+    /// semi-implicitly: inhibition shunts the membrane towards E and never
+    /// past it. With current-based inhibition, forward Euler of a large
+    /// inhibitory transient overshoots below the quadratic's lower root,
+    /// where the membrane catapults back up into a spike, so strongly
+    /// inhibited cells fired and inhibitory loops acted as excitatory ones.
+    /// Cl- reversal is about -70 to -80 mV in mature neurons (Kaila 1994).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inhibitory_reversal_mv: Option<f64>,
     /// Neuromodulation enabled (affects plasticity/excitability).
     pub neuromodulation_enabled: bool,
     /// Dopaminergic gain multiplier for plasticity.
@@ -575,6 +592,7 @@ impl Default for AarnnBioParams {
             homeostasis_target_rate_hz: 3.0,
             homeostasis_tau_ms: 2000.0,
             homeostasis_gain: 0.25,
+            inhibitory_reversal_mv: None,
             neuromodulation_enabled: true,
             dopamine_gain: 1.0,
             acetylcholine_gain: 1.0,

@@ -137,8 +137,27 @@ fn integrate(
     let h = params.dt / f64::from(n);
     let mut unstable = reset0;
     let mut crossed = false;
+    // Conductance-based inhibition (opt-in). A net inhibitory input is read
+    // as the current it would carry at rest, i.e. a conductance
+    // g = -I / (v_rest - E) with reversal E, and the g (E - v) term is
+    // integrated semi-implicitly (backward Euler). Forward Euler of a large
+    // inhibitory transient overshoots below the quadratic's lower root, where
+    // the membrane catapults back up into a spike; the implicit conductance
+    // term is unconditionally stable and v relaxes towards E, never past it.
+    let shunt = match params.inh_reversal_mv {
+        Some(e) if current < 0.0 && e.is_finite() => {
+            let rest = izh_resting_state(params).0;
+            (rest > e).then(|| (e, -current / (rest - e)))
+        }
+        _ => None,
+    };
     for _ in 0..n {
-        let next_v = v + h * (0.04 * v * v + 5.0 * v + 140.0 - u + current);
+        let next_v = match shunt {
+            Some((e, g)) => {
+                (v + h * (0.04 * v * v + 5.0 * v + 140.0 - u) + h * g * e) / (1.0 + h * g)
+            }
+            None => v + h * (0.04 * v * v + 5.0 * v + 140.0 - u + current),
+        };
         let next_u = u + h
             * (params.recovery_time_constant_a * (params.recovery_sensitivity_b * next_v - u));
         let (sv, su, reset) = sanitize_state(next_v, next_u, params);
@@ -381,6 +400,50 @@ mod tests {
         assert_eq!(serial[0], parallel_style[2]);
         assert_eq!(serial[1], parallel_style[1]);
         assert_eq!(serial[2], parallel_style[0]);
+    }
+
+    /// Large one-step inhibitory transients: with current-based inhibition
+    /// forward Euler drives the RS cell below the quadratic's lower root and
+    /// it rebounds into spikes; with a -75 mV reversal it is
+    /// shunted towards -75 mV and stays silent. Mild inhibition is the same
+    /// at rest either way (driving-force factor 1).
+    #[test]
+    fn inhibitory_reversal_stops_rebound_spiking() {
+        let run = |rev: Option<f64>| {
+            let mut p = IzhikevichParams::from_preset("RS", 1.0);
+            p.inh_reversal_mv = rev;
+            let (mut v, mut u) = super::izh_resting_state(p);
+            let (mut spikes, mut v_min) = (0, f64::MAX);
+            for step in 0..1000 {
+                // one-step -800 mV/ms transient every 10 ms
+                let i = if step % 10 == 0 { -800.0 } else { 0.0 };
+                let t = izh_transition(v, u, i, p, 0.0, false, 0.0, 0.0, 0.0, None, 0);
+                spikes += usize::from(t.fired);
+                v = t.voltage;
+                u = t.recovery;
+                v_min = v_min.min(v);
+            }
+            (spikes, v_min)
+        };
+        let (legacy_spikes, legacy_min) = run(None);
+        let (spikes, v_min) = run(Some(-75.0));
+        assert!(
+            legacy_spikes > 0 && legacy_min < -83.0,
+            "{legacy_spikes} {legacy_min}"
+        );
+        assert_eq!(spikes, 0);
+        assert!(v_min >= -75.0 - 1e-9, "{v_min}");
+        // at rest a small inhibitory step is unchanged
+        let mut p = IzhikevichParams::from_preset("RS", 1.0);
+        let (v0, u0) = super::izh_resting_state(p);
+        let a = izh_transition(v0, u0, -1.0, p, 0.0, false, 0.0, 0.0, 0.0, None, 0).voltage;
+        p.inh_reversal_mv = Some(-75.0);
+        let b = izh_transition(v0, u0, -1.0, p, 0.0, false, 0.0, 0.0, 0.0, None, 0).voltage;
+        let (da, db) = (a - v0, b - v0);
+        assert!(
+            da < 0.0 && db < 0.0 && (da - db).abs() < 0.2 * da.abs(),
+            "{da} {db}"
+        );
     }
 
     #[test]
