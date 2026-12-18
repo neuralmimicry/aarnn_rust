@@ -245,6 +245,7 @@ class World {
     f.proboscis.configure(f.map, male);
     f.wings.set_sex(male);
     f.wings.configure(f.map);
+    f.wings.set_song(true);  // each wing extends and vibrates from its own side's MNs
     f.senses.configure(f.sens_labels, male);
     f.drive.resize(f.out_labels.size());
     f.rate_drive.configure(f.map, male);
@@ -392,10 +393,11 @@ class World {
       const int s = dof_index(p + "stroke"), dv = dof_index(p + "deviation"),
                 pitch = dof_index(p + "pitch");
       const WingEnvelope env = f.wings.envelope(right);
-      if (!env.powered) {  // folded over the abdomen at rest
-        set_kinematic(s, f, kDofs[s].neutral_rad);
-        set_kinematic(dv, f, kDofs[dv].neutral_rad);
-        set_kinematic(pitch, f, kDofs[pitch].neutral_rad);
+      if (!env.powered || env.vibration) {  // folded, extended or vibrating (song mechanics)
+        const WingPose pose = rest_pose(env, folded_wing_pose(right), f.wings.song_phase(right));
+        set_kinematic(s, f, pose.stroke);
+        set_kinematic(dv, f, pose.deviation);
+        set_kinematic(pitch, f, pose.pitch_offset);
         continue;
       }
       const WingPose pose = wing_pose(env, right, f.wings.hover(), t);
@@ -480,25 +482,32 @@ class World {
     f.senses.update(in);
   }
 
-  // Near-field sound of the other fly's beating wings at this fly's aristae
+  // Near-field sound of beating and vibrating wings at this fly's aristae
   // (fly_song_field.hpp): the particle velocity along each receiver's rotation direction
-  // (antenna_geometry push) and its carrier. Silent unless the other fly's wing motor beats
-  // a wing; the own wingbeat is the existing JO vibration term.
+  // (antenna_geometry push) and its carrier. The sources are the other fly's wings in
+  // flight or song, and the fly's own wings in song (the own flight beat is the existing
+  // JO vibration term); silent unless a wing motor beats or vibrates a wing.
   void hearing(Fly &f, const Fly &other) {
     FlySenseInput &in = f.in;
-    const mjtNum *ro = d->xmat + 9 * other.root, *po = d->xpos + 3 * other.root;
-    const Vec3 origin{po[0] * 1e3 / kBodyScale, po[1] * 1e3 / kBodyScale, po[2] * 1e3 / kBodyScale};
-    const double r_other[9] = {ro[0], ro[1], ro[2], ro[3], ro[4], ro[5], ro[6], ro[7], ro[8]};
-    const MotorBody &mb = motor_body(other.male);
-    std::array<WingSound, 2> src{};
+    std::array<WingSound, 4> src{};
     bool any = false;
-    for (int side = 0; side < 2; ++side) {
-      const bool right = side == 1;
-      const WingSound s = wing_sound(other.wings.envelope(right), right, other.wings.hover(), mb);
-      if (!s.any())
-        continue;
-      src[static_cast<std::size_t>(side)] = transformed(s, r_other, origin);
-      any = true;
+    for (int who = 0; who < 2; ++who) {
+      const Fly &g = who == 0 ? other : f;
+      const mjtNum *ro = d->xmat + 9 * g.root, *po = d->xpos + 3 * g.root;
+      const Vec3 origin{po[0] * 1e3 / kBodyScale, po[1] * 1e3 / kBodyScale,
+                        po[2] * 1e3 / kBodyScale};
+      const double r_g[9] = {ro[0], ro[1], ro[2], ro[3], ro[4], ro[5], ro[6], ro[7], ro[8]};
+      for (int side = 0; side < 2; ++side) {
+        const bool right = side == 1;
+        const WingEnvelope env = g.wings.envelope(right);
+        if (who == 1 && !env.vibration)
+          continue;
+        const WingSound s = wing_sound(env, right, g.wings.hover(), motor_body(g.male));
+        if (!s.any())
+          continue;
+        src[static_cast<std::size_t>(2 * who + side)] = transformed(s, r_g, origin);
+        any = true;
+      }
     }
     if (!any)
       return;
@@ -842,7 +851,7 @@ int main(int argc, char **argv) {
     for (int s = 0; s < sub; ++s) {
       w.step();
       for (int f = 0; f < 2; ++f)
-        if (w.fly[f].wings.flying())
+        if (w.fly[f].wings.flying() || w.fly[f].wings.vibrating())
           for (int i : wing_qpos[f])
             wing_steps[f].push_back(w.d->qpos[i]);
     }
