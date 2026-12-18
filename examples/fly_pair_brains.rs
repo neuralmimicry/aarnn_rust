@@ -20,8 +20,15 @@
 //! cargo run --release --features ui_screenshot,growth3d,morpho --example fly_pair_brains -- \
 //!   --female network_drosophila_banc_bio.json --male network_drosophila_malecns_bio.json \
 //!   --world fly_pair_world --model fly_pair_arena.xml --female-labels f.json \
-//!   --male-labels m.json --out DIR --seconds 60 [--trace-every 1]
+//!   --male-labels m.json --out DIR --seconds 60 [--trace-every 1] \
+//!   [--world-arg --eye-trace ...] [--type-log 'L1,L2,Mi1,T4*,LC10a' --type-window-ms 50]
 //! ```
+//!
+//! `--world-arg` passes one argument through to the world (repeatable). `--type-log`
+//! writes `<fly>_types.jsonl`: per window, the mean spike rate of every hidden cell group
+//! (connectome cell types from the network's `connectome_labels.hidden_nodes`; a pattern
+//! ending in `*` is a prefix) and, for graded (non-spiking) cells, their mean
+//! spike-equivalent release rate.
 use std::io::{BufWriter, Read, Write};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
@@ -43,6 +50,9 @@ struct Args {
     seed: u64,
     placement: Vec<String>,
     trace_every: Option<u32>,
+    world_args: Vec<String>,
+    type_log: Vec<String>,
+    type_window_ms: f64,
 }
 
 fn parse() -> Result<Args, String> {
@@ -58,6 +68,9 @@ fn parse() -> Result<Args, String> {
         seed: 7,
         placement: Vec::new(),
         trace_every: None,
+        world_args: Vec::new(),
+        type_log: Vec::new(),
+        type_window_ms: 50.0,
     };
     let mut it = std::env::args().skip(1);
     while let Some(k) = it.next() {
@@ -73,6 +86,15 @@ fn parse() -> Result<Args, String> {
             "--seconds" => a.seconds = v()?.parse().map_err(|_| "seconds")?,
             "--seed" => a.seed = v()?.parse().map_err(|_| "seed")?,
             "--trace-every" => a.trace_every = Some(v()?.parse().map_err(|_| "trace-every")?),
+            "--world-arg" => a.world_args.push(v()?),
+            "--type-log" => {
+                a.type_log = v()?
+                    .split(',')
+                    .map(|t| t.trim().to_string())
+                    .filter(|t| !t.is_empty())
+                    .collect()
+            }
+            "--type-window-ms" => a.type_window_ms = v()?.parse().map_err(|_| "type-window-ms")?,
             "--placement" => {
                 for _ in 0..6 {
                     a.placement.push(v()?);
@@ -97,12 +119,142 @@ struct Brain {
     out_total: u64,
     in_total: u64,
     hidden_total: u64,
+    types: Option<TypeLog>,
+}
+
+/// Per-window rates of hidden cell groups (`--type-log`).
+struct TypeLog {
+    groups: Vec<String>,
+    /// Hidden cell -> group.
+    member: Vec<Option<usize>>,
+    cells: Vec<usize>,
+    spikes: Vec<u64>,
+    graded_sum: Vec<f64>,
+    graded_cells: Vec<usize>,
+    frames: u64,
+    window_frames: u64,
+    out: BufWriter<std::fs::File>,
+}
+
+impl TypeLog {
+    /// `hidden_nodes` labels are `region:type:side:id`.
+    fn new(
+        patterns: &[String],
+        labels: &[String],
+        window_frames: u64,
+        out: BufWriter<std::fs::File>,
+    ) -> Self {
+        let member: Vec<Option<usize>> = labels
+            .iter()
+            .map(|l| {
+                let ty = l.split(':').nth(1).unwrap_or("");
+                patterns.iter().position(|p| match p.strip_suffix('*') {
+                    Some(pre) => ty.starts_with(pre),
+                    None => ty == p,
+                })
+            })
+            .collect();
+        let mut cells = vec![0usize; patterns.len()];
+        for g in member.iter().flatten() {
+            cells[*g] += 1;
+        }
+        Self {
+            groups: patterns.to_vec(),
+            member,
+            cells,
+            spikes: vec![0; patterns.len()],
+            graded_sum: vec![0.0; patterns.len()],
+            graded_cells: vec![0; patterns.len()],
+            frames: 0,
+            window_frames: window_frames.max(1),
+            out,
+        }
+    }
+
+    fn frame(&mut self, t_s: f64, spk: &[Vec<u8>], graded: &[Option<f64>]) {
+        for layer in spk.iter().take(1) {
+            for (j, x) in layer.iter().enumerate() {
+                if *x != 0
+                    && let Some(Some(g)) = self.member.get(j)
+                {
+                    self.spikes[*g] += 1;
+                }
+            }
+        }
+        let mut gc = vec![0usize; self.groups.len()];
+        for (j, r) in graded.iter().enumerate() {
+            if let (Some(r), Some(Some(g))) = (r, self.member.get(j)) {
+                self.graded_sum[*g] += r;
+                gc[*g] += 1;
+            }
+        }
+        for (a, b) in self.graded_cells.iter_mut().zip(gc) {
+            *a = (*a).max(b);
+        }
+        self.frames += 1;
+        if self.frames % self.window_frames == 0 {
+            let win_s = self.window_frames as f64 * 0.002;
+            let mut spike = serde_json::Map::new();
+            let mut grad = serde_json::Map::new();
+            for (g, name) in self.groups.iter().enumerate() {
+                let n = self.cells[g];
+                let ng = self.graded_cells[g];
+                if n > ng {
+                    spike.insert(
+                        name.clone(),
+                        serde_json::json!(self.spikes[g] as f64 / ((n - ng) as f64 * win_s)),
+                    );
+                }
+                if ng > 0 {
+                    grad.insert(
+                        name.clone(),
+                        serde_json::json!(
+                            self.graded_sum[g] / (ng as f64 * self.window_frames as f64)
+                        ),
+                    );
+                }
+            }
+            let _ = writeln!(
+                self.out,
+                "{}",
+                serde_json::json!({"time_s": t_s, "spike_hz": spike, "graded_hz": grad})
+            );
+            self.spikes.iter_mut().for_each(|x| *x = 0);
+            self.graded_sum.iter_mut().for_each(|x| *x = 0.0);
+        }
+    }
 }
 
 impl Brain {
-    fn load(name: &'static str, path: &PathBuf, out: &PathBuf, seed: u64) -> Result<Self, String> {
+    fn load(
+        name: &'static str,
+        path: &PathBuf,
+        out: &PathBuf,
+        seed: u64,
+        type_log: &[String],
+        type_window_ms: f64,
+    ) -> Result<Self, String> {
         let t0 = Instant::now();
         let raw = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        // hidden cell types from the trailing connectome_labels object
+        let hidden_labels: Vec<String> = if type_log.is_empty() {
+            Vec::new()
+        } else {
+            let key = "\"connectome_labels\":";
+            let at = raw.rfind(key).ok_or("network has no connectome_labels")?;
+            let tail = raw[at + key.len()..].trim_end();
+            let tail = tail.strip_suffix('}').unwrap_or(tail);
+            let v: serde_json::Value =
+                serde_json::from_str(tail).map_err(|e| format!("connectome_labels: {e}"))?;
+            v["hidden_nodes"]
+                .as_array()
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|x| x.as_str().map(String::from))
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
         let mut runner = Runner::new(
             LIFParams::default(),
             STDPParams::default(),
@@ -176,6 +328,16 @@ impl Brain {
             out_total: 0,
             in_total: 0,
             hidden_total: 0,
+            types: if type_log.is_empty() {
+                None
+            } else {
+                Some(TypeLog::new(
+                    type_log,
+                    &hidden_labels,
+                    (type_window_ms / 2.0).round().max(1.0) as u64,
+                    open(format!("{name}_types.jsonl"))?,
+                ))
+            },
         })
     }
 
@@ -219,6 +381,7 @@ impl Brain {
         self.in_total += input.iter().filter(|x| **x != 0).count() as u64;
         let zero = vec![0i8; self.n_s];
         let mut out = vec![0u8; self.n_o];
+        let mut spk_frame: Vec<Vec<u8>> = Vec::new();
         for sub in 0..2 {
             let s = self
                 .runner
@@ -231,6 +394,25 @@ impl Brain {
             for layer in &s.spk_h {
                 self.hidden_total += layer.iter().filter(|x| **x != 0).count() as u64;
             }
+            if self.types.is_some() {
+                if spk_frame.is_empty() {
+                    spk_frame = s
+                        .spk_h
+                        .iter()
+                        .map(|l| l.iter().map(|x| (*x != 0) as u8).collect())
+                        .collect();
+                } else {
+                    for (acc, l) in spk_frame.iter_mut().zip(&s.spk_h) {
+                        for (a, x) in acc.iter_mut().zip(l) {
+                            *a += (*x != 0) as u8;
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(tl) = self.types.as_mut() {
+            let graded = self.runner.graded_equivalent_rate_h(0);
+            tl.frame(t_s + 0.002, &spk_frame, &graded);
         }
         let fired: Vec<usize> = out
             .iter()
@@ -263,6 +445,9 @@ impl Brain {
         let _ = self.trace.flush();
         let _ = self.spikes.flush();
         let _ = self.neuromod.flush();
+        if let Some(tl) = self.types.as_mut() {
+            let _ = tl.out.flush();
+        }
     }
 }
 
@@ -270,8 +455,22 @@ fn main() -> Result<(), String> {
     let a = parse()?;
     std::fs::create_dir_all(&a.out).map_err(|e| e.to_string())?;
     let frames = (a.seconds * 500.0).round() as u64;
-    let mut female = Brain::load("female", &a.female, &a.out, a.seed)?;
-    let mut male = Brain::load("male", &a.male, &a.out, a.seed.wrapping_add(1))?;
+    let mut female = Brain::load(
+        "female",
+        &a.female,
+        &a.out,
+        a.seed,
+        &a.type_log,
+        a.type_window_ms,
+    )?;
+    let mut male = Brain::load(
+        "male",
+        &a.male,
+        &a.out,
+        a.seed.wrapping_add(1),
+        &a.type_log,
+        a.type_window_ms,
+    )?;
     let world_log = std::fs::File::create(a.out.join("world.log")).map_err(|e| e.to_string())?;
     let mut cmd = Command::new(&a.world);
     cmd.arg(&a.model)
@@ -285,6 +484,7 @@ fn main() -> Result<(), String> {
     if let Some(n) = a.trace_every {
         cmd.arg("--trace-every").arg(n.to_string());
     }
+    cmd.args(&a.world_args);
     let mut child = cmd
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
