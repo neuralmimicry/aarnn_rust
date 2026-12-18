@@ -172,3 +172,41 @@ results.
   them an output unit needs new body outputs, which changes the Webots
   24/96 and MuJoCo 48/96 contracts. Their synapses and junctions are
   ledgered as accounted, not simulated, until the bodies get those muscles.
+
+## Regenerated network files (18 Dec 2026)
+
+Both files were built from Cook with the default options, from the
+repository root. They are gitignored, so the hashes below identify them.
+
+| File | Build | Contract | Size (bytes) | sha256 |
+|---|---|---|---|---|
+| `network_celegans.json` | defaults | MuJoCo 48/96 | 5,087,499 | `12fe68cc922d5305b084a563e93aa4883557a107c623e270981d2395344c31f3` |
+| `network_celegans_webots.json` | `--no-proprioception` | Webots 24/96 | 4,934,752 | `886d9904fbbbf28bfe49bdc6af9d46c5fac3924258bb4dd4592281b46ee7e6d3` |
+
+Both hold 302 hidden neurons, 4,566 chemical edges (268 inhibitory) and
+1,080 neuron gap-junction pairs. Each also has `w_gap_out`: 96×302
+neuron-muscle and 96×96 muscle-muscle coupling.
+
+Checked against the deployed files (`ddf2becb…` and `12731f1b…`):
+
+- **Unchanged:** `sensory_nodes` (48 and 24 names), `output_nodes` (96, same
+  order), `hidden_nodes` (302), `w_in`, `p_in` and `w_gap`.
+- **Changed:** `w_hh_rec`, `w_out` and their masks change with the source.
+- **Motor neurons:** 159 instead of 126. Cook lists 33 more neurons that
+  synapse onto body-wall muscle.
+- **No change from Cook in `net`:** the `net` block (`aarnn_bio`,
+  `neuron_types`) is the same as a Busbice build from this branch. The
+  differences from the deployed files are explicit graded defaults
+  (`graded_enabled: false`) added to the builder on main after those files
+  were made.
+
+The launcher's own checks in `scripts/run_multi_robot_webots.sh` pass on
+the Webots file: `celegans_network_valid`, `celegans_config_matches_sensory`
+and `celegans_sensor_alignment_matches_proto`. `build_webots_celegans_assets.py`
+was run on the new and deployed files:
+
+- `CelegansRobot.proto` and the world are identical, except for the
+  network path in `customData`.
+- The config differs only by the explicit graded defaults above.
+
+No contract changes.
