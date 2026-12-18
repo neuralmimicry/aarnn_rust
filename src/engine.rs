@@ -976,8 +976,10 @@ impl RunnerEngine {
 
     /// The engine a prepared import starts from: `spec`, with a
     /// [`Runner::import_shell`] (built for the default network) instead of
-    /// `spec`'s own network, which the import would throw away. See
-    /// `Runner::import_shell` for the morphology it guarantees.
+    /// `spec`'s own network, which the import would throw away. The import
+    /// gives what an import into a runner built for the snapshot's network
+    /// gives (morphology, network-file I/O defaults): see
+    /// `Runner::import_shell`.
     fn import_shell(spec: EngineSpec) -> anyhow::Result<Self> {
         let runner =
             Runner::import_shell(spec.lif, spec.stdp, spec.neuron_model()?, spec.learning()?);

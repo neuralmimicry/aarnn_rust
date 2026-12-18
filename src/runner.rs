@@ -2504,6 +2504,102 @@ impl std::fmt::Display for ImportCancelled {
 
 impl std::error::Error for ImportCancelled {}
 
+/// The network [`Runner::new`] builds for `net` with `neuron_model`:
+/// `net` with the clumping layer defaults and design regions applied and,
+/// under AARNN growth, biological I/O left for growth to form and at least
+/// one hidden cell.
+pub fn runner_network_config(net: &NetworkConfig, neuron_model: NeuronModel) -> NetworkConfig {
+    let mut net = net.clone();
+    let aarnn_growth = matches!(neuron_model, NeuronModel::Aarnn) && net.growth_enabled;
+    if net.clumping_design != crate::config::ClumpingDesign::None
+        && net.num_hidden_layers <= 1
+        && !aarnn_growth
+    {
+        apply_clumping_layer_defaults(&mut net);
+    }
+    if net.clumping_design != crate::config::ClumpingDesign::None && net.brain_regions.is_empty() {
+        let design = net.clumping_design;
+        crate::config::apply_clumping_design(&mut net, design);
+    }
+    if aarnn_growth {
+        // AARNN growth forms I/O populations dynamically for unprofiled
+        // biological networks. Profile snapshots carry mapped I/O
+        // populations, so retain them as the append-only baseline.
+        if net.clumping_design == crate::config::ClumpingDesign::None
+            && net.io_channels_are_biological
+        {
+            net.num_sensory_neurons = 0;
+            net.num_output_neurons = 0;
+        }
+        net.num_hidden_layers = net.num_hidden_layers.max(1);
+        net.num_hidden_per_layer_initial = net.num_hidden_per_layer_initial.max(1);
+    }
+    net
+}
+
+/// The runner fields [`Runner::new`] derives from a network's configuration
+/// that an import of a **network file** keeps from the runner it goes into:
+/// the output-to-sensory feedback map and the growth I/O population
+/// targets.
+///
+/// A network file carries no runtime state (the MaleCNS fly's,
+/// `nao_network.json`); a runner's own export does, and its import restores
+/// all three. So a network file imported into a runner built for its
+/// network keeps that runner's values, and one imported into a
+/// [`Runner::import_shell`] needs the same values set first
+/// ([`Runner::apply_network_io_defaults`]; an import into a shell does it
+/// itself). [`Runner::new`] computes them here too, so the two cannot drift.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NetworkIoDefaults {
+    /// Output `k` feeds back to sensory `k mod S`; all `-1` without sensory
+    /// cells.
+    pub feedback_map: Vec<i32>,
+    /// Sensory population growth aims for.
+    pub target_num_sensory: usize,
+    /// Motor (output) population growth aims for.
+    pub target_num_output: usize,
+}
+
+impl NetworkIoDefaults {
+    /// What `Runner::new(.., net, neuron_model, ..)` sets.
+    pub fn for_network(net: &NetworkConfig, neuron_model: NeuronModel) -> Self {
+        Self::for_runner_network(&runner_network_config(net, neuron_model), neuron_model)
+    }
+
+    /// [`Self::for_network`] for a network already as `Runner::new` builds
+    /// it ([`runner_network_config`]).
+    fn for_runner_network(net: &NetworkConfig, neuron_model: NeuronModel) -> Self {
+        let (sensory, outputs) = (net.num_sensory_neurons, net.num_output_neurons);
+        let feedback_map = if sensory > 0 {
+            (0..outputs).map(|k| (k % sensory) as i32).collect()
+        } else {
+            vec![-1; outputs]
+        };
+        let (target_sensory, target_output) = if matches!(neuron_model, NeuronModel::Aarnn)
+            && net.growth_enabled
+            && net.io_channels_are_biological
+            && net.growth_io_ratio_policy.enabled
+        {
+            let interneurons = (net.num_hidden_layers as u64)
+                .saturating_mul(net.num_hidden_per_layer_initial as u64);
+            let (ratio_sensory, ratio_output) = net
+                .growth_io_ratio_policy
+                .targets_for_interneurons(interneurons);
+            (
+                ratio_sensory.max(sensory as u64),
+                ratio_output.max(outputs as u64),
+            )
+        } else {
+            (sensory as u64, outputs as u64)
+        };
+        Self {
+            feedback_map,
+            target_num_sensory: target_sensory.min(usize::MAX as u64) as usize,
+            target_num_output: target_output.min(usize::MAX as u64) as usize,
+        }
+    }
+}
+
 /// Interactive executor holding parameters, weights, membrane state, and
 /// optional morphology/routing caches. See module docs for an overview.
 pub struct Runner {
@@ -2816,9 +2912,7 @@ pub struct Runner {
     morpho_async_rx: Option<std::sync::Arc<std::sync::Mutex<Receiver<MorphoAsyncResult>>>>,
     #[cfg(all(feature = "morpho", feature = "growth3d"))]
     morpho_async_seq: u64,
-    /// Built by [`Runner::import_shell`] and not yet imported into: its
-    /// morphology belongs to no network.
-    #[cfg(all(feature = "morpho", feature = "growth3d"))]
+    /// Built by [`Runner::import_shell`] and not yet imported into.
     import_shell: bool,
     #[cfg(all(feature = "morpho", feature = "growth3d"))]
     // Per-step list of released synapses for simple visualization (capped in size)
@@ -8416,33 +8510,25 @@ impl Runner {
         neuron_model: NeuronModel,
         learning: Learning,
     ) -> Self {
-        let mut net_actual = net.clone();
-        if net_actual.clumping_design != crate::config::ClumpingDesign::None
-            && net_actual.num_hidden_layers <= 1
-            && !(matches!(neuron_model, NeuronModel::Aarnn) && net_actual.growth_enabled)
-        {
-            apply_clumping_layer_defaults(&mut net_actual);
-        }
-        if net_actual.clumping_design != crate::config::ClumpingDesign::None
-            && net_actual.brain_regions.is_empty()
-        {
-            let design = net_actual.clumping_design;
-            crate::config::apply_clumping_design(&mut net_actual, design);
-        }
-        if matches!(neuron_model, NeuronModel::Aarnn) && net_actual.growth_enabled {
-            // AARNN growth forms I/O populations dynamically for unprofiled
-            // biological networks. Profile snapshots carry mapped I/O
-            // populations, so retain them as the append-only baseline.
-            if net_actual.clumping_design == crate::config::ClumpingDesign::None
-                && net_actual.io_channels_are_biological
-            {
-                net_actual.num_sensory_neurons = 0;
-                net_actual.num_output_neurons = 0;
-            }
-            net_actual.num_hidden_layers = net_actual.num_hidden_layers.max(1);
-            net_actual.num_hidden_per_layer_initial =
-                net_actual.num_hidden_per_layer_initial.max(1);
-        }
+        Self::new_runner(lif, stdp, net, neuron_model, learning, true)
+    }
+
+    /// [`Runner::new`]; without `initial_morphology` no morphology is built
+    /// (as when the realtime IPC policy skips it).
+    fn new_runner(
+        lif: LIFParams,
+        stdp: STDPParams,
+        net: NetworkConfig,
+        neuron_model: NeuronModel,
+        learning: Learning,
+        #[cfg_attr(
+            not(all(feature = "morpho", feature = "growth3d")),
+            allow(unused_variables)
+        )]
+        initial_morphology: bool,
+    ) -> Self {
+        let net_actual = runner_network_config(&net, neuron_model);
+        let io_defaults = NetworkIoDefaults::for_runner_network(&net_actual, neuron_model);
         // Build initial weights
         let mut built: BuiltNetwork = build_network(&net_actual, &mut rand::rng());
         if matches!(neuron_model, NeuronModel::Aarnn) && net_actual.use_morphology {
@@ -8517,11 +8603,12 @@ impl Runner {
         let decay_m = libm::exp(-lif.dt / lif.tau_m);
         let decay_pre = libm::exp(-lif.dt / stdp.tau_pre);
         let decay_post = libm::exp(-lif.dt / stdp.tau_post);
-        let feedback_map = if s_count > 0 {
-            (0..o_count).map(|k| (k % s_count) as i32).collect()
-        } else {
-            vec![-1; o_count]
-        };
+        #[cfg_attr(not(feature = "growth3d"), allow(unused_variables))]
+        let NetworkIoDefaults {
+            feedback_map,
+            target_num_sensory,
+            target_num_output,
+        } = io_defaults;
         #[cfg(feature = "growth3d")]
         let topo = crate::topology::Topology3D::new();
 
@@ -8536,25 +8623,6 @@ impl Runner {
 
         let spk_hist_s = VecDeque::from(vec![Array1::<i8>::zeros(s_count); hist_len]);
         let spk_hist_o = VecDeque::from(vec![Array1::<i8>::zeros(o_count); hist_len]);
-        #[cfg(feature = "growth3d")]
-        let initial_growth_io_targets = if matches!(neuron_model, NeuronModel::Aarnn)
-            && net_actual.growth_enabled
-            && net_actual.io_channels_are_biological
-            && net_actual.growth_io_ratio_policy.enabled
-        {
-            let ratio_targets = net_actual
-                .growth_io_ratio_policy
-                .targets_for_interneurons((l_count as u64).saturating_mul(h_size as u64));
-            (
-                ratio_targets.0.max(net_actual.num_sensory_neurons as u64),
-                ratio_targets.1.max(net_actual.num_output_neurons as u64),
-            )
-        } else {
-            (
-                net_actual.num_sensory_neurons as u64,
-                net_actual.num_output_neurons as u64,
-            )
-        };
         let spk_hist_h = (0..l_count)
             .map(|_| VecDeque::from(vec![Array1::<i8>::zeros(h_size); hist_len]))
             .collect();
@@ -8770,9 +8838,9 @@ impl Runner {
             #[cfg(feature = "growth3d")]
             early_cell_next_id: 1,
             #[cfg(feature = "growth3d")]
-            target_num_sensory: initial_growth_io_targets.0.min(usize::MAX as u64) as usize,
+            target_num_sensory,
             #[cfg(feature = "growth3d")]
-            target_num_output: initial_growth_io_targets.1.min(usize::MAX as u64) as usize,
+            target_num_output,
             #[cfg(feature = "growth3d")]
             spawn_energy_depletion_zones: Vec::new(),
             #[cfg(feature = "growth3d")]
@@ -8803,7 +8871,6 @@ impl Runner {
             morpho_async_rx: None,
             #[cfg(all(feature = "morpho", feature = "growth3d"))]
             morpho_async_seq: 0,
-            #[cfg(all(feature = "morpho", feature = "growth3d"))]
             import_shell: false,
             #[cfg(all(feature = "morpho", feature = "growth3d"))]
             released_events: Vec::with_capacity(256),
@@ -9023,16 +9090,14 @@ impl Runner {
 
         // Build initial morphology snapshot (no behavior dependency)
         #[cfg(all(feature = "morpho", feature = "growth3d"))]
-        {
+        if initial_morphology {
             let rt_policy = realtime_ipc_policy();
             let morpho_synapse_upper_bound = this.w_in.len()
                 + this.w_out.len()
                 + this.w_hh_fwd.iter().map(|m| m.len()).sum::<usize>()
                 + this.w_hh_bwd.iter().map(|m| m.len()).sum::<usize>()
                 + this.w_hh_rec.iter().map(|m| m.len()).sum::<usize>();
-            let rt_force_morpho_off = rt_policy.enabled
-                && morpho_synapse_upper_bound > rt_policy.morpho_safe_max_synapses;
-            if rt_policy.disable_morpho || rt_force_morpho_off {
+            if realtime_policy_skips_morphology(morpho_synapse_upper_bound) {
                 nm_log!(
                     "[info] Morphology rebuild skipped during runner init for realtime IPC \
                      (upper_bound_synapses={} safe_max={})",
@@ -9043,6 +9108,8 @@ impl Runner {
                 this.rebuild_morphology();
             }
         }
+        #[cfg(not(all(feature = "morpho", feature = "growth3d")))]
+        let _ = initial_morphology;
 
         #[cfg(feature = "growth3d")]
         {
@@ -9856,12 +9923,17 @@ impl Runner {
     /// morphology) is thrown away, and for large networks it costs more than
     /// the import (over 15 minutes for the 12,000-cell male CNS fly).
     ///
-    /// The shell's morphology belongs to no network, so an import into it
-    /// always builds the morphology from the imported weights when the
-    /// snapshot stores none, even where the realtime IPC policy
-    /// (`NM_REALTIME_IPC`, `NM_REALTIME_DISABLE_MORPHO`) would skip that
-    /// rebuild and keep the runner's previous morphology. Use it wherever a
-    /// fresh runner exists only to receive a snapshot
+    /// An import into a shell gives what an import into a runner built for
+    /// the snapshot's network gives:
+    /// - The shell has no morphology. The import builds one from the
+    ///   imported weights when the snapshot stores none, unless the realtime
+    ///   IPC policy (`NM_REALTIME_IPC`, `NM_REALTIME_DISABLE_MORPHO`) skips
+    ///   that rebuild; then the network has none, as a runner built for it
+    ///   under that policy has none.
+    /// - A network file (no runtime state) gets the [`NetworkIoDefaults`] of
+    ///   its own network, set by the import before it installs the network.
+    ///
+    /// Use it wherever a fresh runner exists only to receive a snapshot
     /// ([`crate::engine::RunnerEngine::prepare_snapshot_json`], a node's
     /// startup preload); if the import fails, build the real runner instead.
     pub fn import_shell(
@@ -9870,25 +9942,40 @@ impl Runner {
         neuron_model: NeuronModel,
         learning: Learning,
     ) -> Self {
-        #[cfg_attr(not(all(feature = "morpho", feature = "growth3d")), allow(unused_mut))]
-        let mut runner = Self::new(lif, stdp, NetworkConfig::default(), neuron_model, learning);
-        #[cfg(all(feature = "morpho", feature = "growth3d"))]
-        {
-            runner.import_shell = true;
-        }
+        let mut runner = Self::new_runner(
+            lif,
+            stdp,
+            NetworkConfig::default(),
+            neuron_model,
+            learning,
+            false,
+        );
+        runner.import_shell = true;
         runner
     }
 
     /// Whether this runner is an [`Runner::import_shell`] not yet imported
     /// into.
     pub fn is_import_shell(&self) -> bool {
-        #[cfg(all(feature = "morpho", feature = "growth3d"))]
+        self.import_shell
+    }
+
+    /// Set the [`NetworkIoDefaults`] fields to what `Runner::new` sets for
+    /// `net` with this runner's neuron model: needed before a network file
+    /// of `net` is imported into a runner not built for `net`. An import into
+    /// a [`Runner::import_shell`] calls it itself.
+    pub fn apply_network_io_defaults(&mut self, net: &NetworkConfig) {
+        #[cfg_attr(not(feature = "growth3d"), allow(unused_variables))]
+        let NetworkIoDefaults {
+            feedback_map,
+            target_num_sensory,
+            target_num_output,
+        } = NetworkIoDefaults::for_network(net, self.neuron_model);
+        self.feedback_map = feedback_map;
+        #[cfg(feature = "growth3d")]
         {
-            self.import_shell
-        }
-        #[cfg(not(all(feature = "morpho", feature = "growth3d")))]
-        {
-            false
+            self.target_num_sensory = target_num_sensory;
+            self.target_num_output = target_num_output;
         }
     }
 
@@ -9986,6 +10073,11 @@ impl Runner {
         observe_time!("import/total");
         control.enter(ImportPhase::Matrices)?;
         let span_matrices = crate::obs::DebugTimer::new("import/matrices_state");
+        if self.import_shell {
+            // What a runner built for the snapshot's network holds and a
+            // network file does not restore (see `NetworkIoDefaults`).
+            self.apply_network_io_defaults(&snap.net);
+        }
         snap.net.deployment.migrate_legacy_import();
         // Morphology reconstruction and route selection draw from the
         // thread-local `fastrand` generator. Seed it from the snapshot so the
@@ -10255,7 +10347,9 @@ impl Runner {
             let rt_skips_morpho = realtime_policy_skips_morphology(morpho_synapse_upper_bound);
             if has_snapshot_morphology {
                 nm_log!("[info] Import morphology rebuild skipped; restoring persisted morphology");
-            } else if rt_skips_morpho && !self.import_shell {
+            } else if rt_skips_morpho {
+                // An import shell has no morphology, so the network gets
+                // none, as a runner built for it under this policy has none.
                 nm_log!(
                     "[info] Import morphology rebuild skipped for realtime IPC \
                      (upper_bound_synapses={} safe_max={})",
@@ -10263,16 +10357,6 @@ impl Runner {
                     rt_policy.morpho_safe_max_synapses
                 );
             } else {
-                if rt_skips_morpho {
-                    // The morphology this runner holds belongs to no network
-                    // (see `Runner::import_shell`): keeping it, as the
-                    // realtime policy would, installs the wrong anatomy.
-                    nm_log!(
-                        "[info] Import morphology rebuilt despite the realtime IPC policy: \
-                         the runner is an import shell (upper_bound_synapses={})",
-                        morpho_synapse_upper_bound
-                    );
-                }
                 observe_time!("import/rebuild_morphology");
                 control.enter(ImportPhase::Morphology)?;
                 self.rebuild_morphology();
@@ -10390,10 +10474,7 @@ impl Runner {
         if let Some(seed) = snapshot_rng_seed {
             self.rng.seed(seed);
         }
-        #[cfg(all(feature = "morpho", feature = "growth3d"))]
-        {
-            self.import_shell = false;
-        }
+        self.import_shell = false;
 
         Ok(())
     }
@@ -33362,10 +33443,6 @@ mod tests {
         );
     }
 
-    /// A point-only snapshot (no stored anatomy) imports to the same network,
-    /// bit for bit, with the sequential reference router (the code before
-    /// the indexed, parallel one) and with the indexed router on 1 and on
-    /// several threads.
     #[test]
     fn cancel_and_commit_are_decided_once() {
         let cancelled = ImportControl::new();
@@ -33384,14 +33461,124 @@ mod tests {
         assert!(ImportControl::with_cancel_flag(flag).commit().is_err());
     }
 
-    /// With the realtime policy skipping morphology rebuilds, an import into
-    /// an import shell still builds the morphology from the imported weights:
-    /// the same morphology an import into a runner built for the network
-    /// gets with the policy off. A runner that is not a shell keeps its own
-    /// morphology under the policy, as before.
+    /// A network file (no runtime state, as the MaleCNS fly's and NAO's)
+    /// imported into an import shell exports byte for byte what an import
+    /// into a runner built for its network exports, before and after
+    /// stepping: the shell takes the network's [`NetworkIoDefaults`] (the
+    /// feedback map and growth I/O targets the import keeps). One case per
+    /// branch of the helper.
+    #[test]
+    fn a_network_file_imports_into_a_shell_as_into_a_full_build() {
+        let model = NeuronModel::Aarnn;
+        let build = |net: NetworkConfig| {
+            Runner::new(
+                LIFParams::default(),
+                STDPParams::default(),
+                net,
+                model,
+                Learning::Aarnn,
+            )
+        };
+        let grown = || NetworkConfig {
+            num_sensory_neurons: 24,
+            num_output_neurons: 10,
+            num_hidden_layers: 3,
+            num_hidden_per_layer_initial: 24,
+            use_morphology: true,
+            growth_enabled: true,
+            ..NetworkConfig::default()
+        };
+        let profiled = || NetworkConfig {
+            io_channels_are_biological: false,
+            aarnn_neuromod_baseline_dopamine: 0.3,
+            ..grown()
+        };
+        let cases: Vec<(&str, NetworkConfig)> = vec![
+            ("biological I/O, ratio targets", grown()),
+            ("profiled I/O", profiled()),
+            (
+                "growth off",
+                NetworkConfig {
+                    growth_enabled: false,
+                    ..profiled()
+                },
+            ),
+            (
+                "clumping, one layer, growth off",
+                NetworkConfig {
+                    growth_enabled: false,
+                    num_hidden_layers: 1,
+                    clumping_design: crate::config::ClumpingDesign::FruitFly,
+                    ..profiled()
+                },
+            ),
+        ];
+        for (name, net) in cases {
+            let json = {
+                let mut source = build(net.clone());
+                let input: Vec<i8> = (0..source.net.num_sensory_neurons)
+                    .map(|i| i8::from(i % 3 == 0))
+                    .collect();
+                for _ in 0..8 {
+                    source.step(Some(&input));
+                }
+                let mut snapshot =
+                    decode_snapshot_with_profile_backfill(&source.export_network_json().unwrap())
+                        .unwrap();
+                snapshot.runtime_state = None;
+                serde_json::to_string(&snapshot).unwrap()
+            };
+            let cfg = decode_snapshot_with_profile_backfill(&json).unwrap().net;
+
+            let built = build(cfg.clone());
+            let defaults = NetworkIoDefaults::for_network(&cfg, model);
+            assert_eq!(defaults.feedback_map, built.feedback_map, "{name}");
+            #[cfg(feature = "growth3d")]
+            assert_eq!(
+                (defaults.target_num_sensory, defaults.target_num_output),
+                (built.target_num_sensory, built.target_num_output),
+                "{name}"
+            );
+            let mut full = built;
+            full.import_snapshot(decode_snapshot_with_profile_backfill(&json).unwrap())
+                .unwrap();
+            let mut shell = Runner::import_shell(
+                LIFParams::default(),
+                STDPParams::default(),
+                model,
+                Learning::Aarnn,
+            );
+            shell
+                .import_snapshot(decode_snapshot_with_profile_backfill(&json).unwrap())
+                .unwrap();
+            assert_eq!(
+                shell.export_network_json().unwrap(),
+                full.export_network_json().unwrap(),
+                "{name}"
+            );
+            let input: Vec<i8> = (0..full.net.num_sensory_neurons)
+                .map(|i| i8::from(i % 2 == 0))
+                .collect();
+            for _ in 0..3 {
+                full.step(Some(&input));
+                shell.step(Some(&input));
+            }
+            assert_eq!(
+                shell.export_network_json().unwrap(),
+                full.export_network_json().unwrap(),
+                "{name} after stepping"
+            );
+        }
+    }
+
+    /// Under the realtime IPC policy a snapshot without stored morphology
+    /// gets none, through an import shell as through a runner built for its
+    /// network (no rebuild from its weights: for a BANC extract that took
+    /// about 370 s instead of 3 s). Without the policy both rebuild the same
+    /// morphology from the imported weights.
     #[test]
     #[cfg(all(feature = "morpho", feature = "growth3d", feature = "parallel"))]
-    fn shell_import_builds_the_morphology_under_the_realtime_policy() {
+    fn a_shell_import_under_the_realtime_policy_builds_no_morphology() {
         let net = NetworkConfig {
             clumping_design: crate::config::ClumpingDesign::None,
             brain_regions: Vec::new(),
@@ -33421,57 +33608,52 @@ mod tests {
         let mut snapshot = make().snapshot();
         snapshot.runtime_state = None;
         let json = serde_json::to_string(&snapshot).unwrap();
-        // Run on one pool thread, so the thread-local policy override and
-        // the import stay on the same thread.
+        let morph_json = |runner: &Runner| serde_json::to_string(&runner.morph).unwrap();
+        let empty = serde_json::to_string(&Morphology::default()).unwrap();
+        // One pool thread, so the thread-local policy override, the runner
+        // builds and the imports all see it.
         let pool = rayon::ThreadPoolBuilder::new()
             .num_threads(1)
             .build()
             .unwrap();
-        let morph_json = |runner: &Runner| serde_json::to_string(&runner.morph).unwrap();
-        let (reference, from_shell, shell_before, kept, kept_before, imported_sizes) = pool
-            .install(|| {
-                let mut reference = make();
-                reference.import_network_json(&json).unwrap();
-
-                FORCED_REALTIME_MORPHO_SKIP.with(|forced| forced.set(true));
+        let imported = |realtime: bool| {
+            pool.install(|| {
+                FORCED_REALTIME_MORPHO_SKIP.with(|forced| forced.set(realtime));
+                let mut full = make();
+                full.import_network_json(&json).unwrap();
                 let mut from_shell = shell();
                 assert!(from_shell.is_import_shell());
-                let shell_before = morph_json(&from_shell);
+                assert_eq!(morph_json(&from_shell), empty, "a shell built a morphology");
                 from_shell.import_network_json(&json).unwrap();
-                let mut kept = shell();
-                // Not a shell any more: an ordinary runner of another network.
-                kept.import_shell = false;
-                let kept_before = morph_json(&kept);
-                kept.import_network_json(&json).unwrap();
                 FORCED_REALTIME_MORPHO_SKIP.with(|forced| forced.set(false));
-                let sizes: Vec<usize> = from_shell.topo.layers.iter().map(Vec::len).collect();
-                (
-                    morph_json(&reference),
-                    from_shell,
-                    shell_before,
-                    morph_json(&kept),
-                    kept_before,
-                    sizes,
-                )
-            });
+                (full, from_shell)
+            })
+        };
+
+        let (full, from_shell) = imported(true);
         assert!(!from_shell.is_import_shell());
-        let shell_somas: Vec<usize> = from_shell.morph.somas.iter().map(Vec::len).collect();
+        assert_eq!(morph_json(&from_shell), empty, "rebuilt under the policy");
+        assert_eq!(morph_json(&full), empty);
         assert_eq!(
-            shell_somas, imported_sizes,
-            "the morphology does not cover the network"
+            from_shell.export_network_json().unwrap(),
+            full.export_network_json().unwrap()
         );
-        assert_ne!(morph_json(&from_shell), shell_before);
+
+        let (full, from_shell) = imported(false);
+        let sizes: Vec<usize> = from_shell.topo.layers.iter().map(Vec::len).collect();
+        let somas: Vec<usize> = from_shell.morph.somas.iter().map(Vec::len).collect();
+        assert_eq!(somas, sizes, "the morphology does not cover the network");
+        assert_eq!(morph_json(&from_shell), morph_json(&full));
         assert_eq!(
-            morph_json(&from_shell),
-            reference,
-            "the shell import's morphology differs from the network's own"
-        );
-        assert_eq!(
-            kept, kept_before,
-            "the policy no longer keeps a runner's morphology"
+            from_shell.export_network_json().unwrap(),
+            full.export_network_json().unwrap()
         );
     }
 
+    /// A point-only snapshot (no stored anatomy) imports to the same network,
+    /// bit for bit, with the sequential reference router (the code before
+    /// the indexed, parallel one) and with the indexed router on 1 and on
+    /// several threads.
     #[test]
     #[cfg(all(feature = "growth3d", feature = "parallel"))]
     fn point_only_import_is_bit_identical_to_the_reference_on_any_thread_count() {
