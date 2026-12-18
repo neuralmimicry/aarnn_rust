@@ -17,7 +17,8 @@
 // The source comes from the wing's own simulated state (fly_wings.hpp): no powered wing,
 // no sound. Courtship song is the male extending one wing and vibrating it (Morley et al.
 // 2018 J Acoust Soc Am 144:734); it appears here only if the wing motor produces that
-// state. Nothing is synthesised.
+// state (the song mechanics of fly_wings.hpp: an extended wing vibrating below flight
+// power, vibrating_wing_sound). Nothing is synthesised.
 //
 // Dipole moment of one wing: a flat plate moving through still air carries the fluid of
 // its added mass, pi (c/2)^2 dr per strip of the real wing outline (MotorBody strips, r
@@ -55,17 +56,10 @@ inline Vec3 song_unit(Vec3 a) {
   return n > 1e-12 ? v_mul(a, 1.0 / n) : Vec3{0, 0, 0};
 }
 
-// The sound source of one wing (robot frame), from its stroke envelope.
-inline WingSound wing_sound(const WingEnvelope &w, bool right, const HoverKinematics &hover,
-                            const MotorBody &fly) {
-  WingSound out;
-  if (!w.powered || !(w.frequency_hz > 0.0))
-    return out;
-  const double half = 0.5 * (w.ventral_rad + w.dorsal_rad);
-  const double omega = 2.0 * kPi * w.frequency_hz * half;
-  const double alpha = 0.5 * (w.aoa_down_rad + w.aoa_up_rad);
+// Added volume of the wing's strips times r, and times r^2 (real mm^4 and mm^5).
+inline std::array<double, 2> wing_added_volume_moments(const MotorBody &fly) {
   const auto *strips = fly.wing_strips_real_mm;
-  double volume_r = 0.0, volume_r2 = 0.0;  // sum of added volume times r, and r^2
+  double volume_r = 0.0, volume_r2 = 0.0;
   for (int i = 0; i + 1 < kWingStrips; ++i) {
     const double r = 0.5 * (strips[i][0] + strips[i + 1][0]);
     const double c = 0.5 * (strips[i][1] + strips[i + 1][1]);
@@ -76,6 +70,58 @@ inline WingSound wing_sound(const WingEnvelope &w, bool right, const HoverKinema
     volume_r += volume * r;
     volume_r2 += volume * r * r;
   }
+  return {volume_r, volume_r2};
+}
+
+// The sound of a vibrating extended wing (song mechanics, fly_wings.hpp): a flat plate at
+// the angle of attack alpha that does not rotate, so only its motion along the fixed plate
+// normal carries added volume. Carrier 0: the sine, a stroke oscillation of half amplitude
+// ventral_rad at frequency_hz (normal part sin alpha). Carrier 1: the hinge's free ring,
+// plate-normal amplitude ring_rad at ring_hz, velocity amplitude omega0 ring_rad.
+inline WingSound vibrating_wing_sound(const WingEnvelope &w, bool right, const MotorBody &fly) {
+  WingSound out;
+  const auto [volume_r, volume_r2] = wing_added_volume_moments(fly);
+  const double omega0 = 2.0 * kPi * w.frequency_hz;
+  if (!(volume_r > 0.0) || !(omega0 > 0.0))
+    return out;
+  WingEnvelope still = w;  // the present rest pose and offsets, without the sine
+  still.ventral_rad = 0.0;
+  const WingPose pose = rest_pose(still, folded_wing_pose(right), 0.0);
+  const double side = right ? -1.0 : 1.0, cs = std::cos(pose.stroke), ss = std::sin(pose.stroke),
+               cd = std::cos(pose.deviation), sd = std::sin(pose.deviation);
+  const Vec3 e{ss * cd, side * cs * cd, sd};  // span (wing_pose's convention)
+  const Vec3 stroke = song_unit(Vec3{cs * cd, -side * ss * cd, 0.0});  // d e / d stroke
+  const Vec3 z{0, 0, 1};
+  const Vec3 up =
+      song_unit(v_sub(z, v_add(v_mul(e, v_dot(z, e)), v_mul(stroke, v_dot(z, stroke)))));
+  const double alpha = w.aoa_down_rad;
+  const double *hinge = right ? fly.wing_hinge_right_real_mm : fly.wing_hinge_left_real_mm;
+  out.centre_real_mm = v_add(Vec3{hinge[0], hinge[1], hinge[2]}, v_mul(e, volume_r2 / volume_r));
+  const Vec3 normal = song_unit(v_sub(v_mul(up, std::cos(alpha)), v_mul(stroke, std::sin(alpha))));
+  out.axis[0] = out.axis[1] = normal;
+  if (w.ventral_rad > 0.0) {
+    out.moment_mm4_s[0] = omega0 * w.ventral_rad * volume_r * std::sin(alpha);
+    out.hz[0] = w.frequency_hz;
+  }
+  if (w.ring_rad > 0.0 && w.ring_hz > 0.0) {
+    out.moment_mm4_s[1] = omega0 * w.ring_rad * volume_r;
+    out.hz[1] = w.ring_hz;
+  }
+  return out;
+}
+
+// The sound source of one wing (robot frame), from its stroke envelope.
+inline WingSound wing_sound(const WingEnvelope &w, bool right, const HoverKinematics &hover,
+                            const MotorBody &fly) {
+  WingSound out;
+  if (!w.powered || !(w.frequency_hz > 0.0))
+    return out;
+  if (w.vibration)
+    return vibrating_wing_sound(w, right, fly);
+  const double half = 0.5 * (w.ventral_rad + w.dorsal_rad);
+  const double omega = 2.0 * kPi * w.frequency_hz * half;
+  const double alpha = 0.5 * (w.aoa_down_rad + w.aoa_up_rad);
+  const auto [volume_r, volume_r2] = wing_added_volume_moments(fly);
   if (!(volume_r > 0.0) || !(omega > 0.0))
     return out;
   // the span and stroke direction at mid-stroke (the frame of fly_wings.hpp wing_force)
@@ -126,24 +172,46 @@ inline Vec3 dipole_velocity(const Vec3 &centre, const Vec3 &axis, double moment,
 }
 
 // What one arista at `at`, whose receiver turns along the unit `push`, hears of the wings
-// `src` (one frame, real mm): per carrier, the amplitude of the in-phase sum of their
-// fields along push, and its frequency.
+// `src` (one frame, real mm): per carrier slot, the amplitude along push and its
+// frequency. Sources at one frequency (within 1 %: the two wings of one beating fly) add
+// in phase; different frequencies (a song carrier and the other fly's flight tone) add in
+// power, the slot's frequency then their power-weighted mean.
 template <std::size_t N>
 inline void hear(const std::array<WingSound, N> &src, const Vec3 &at, const Vec3 &push,
                  std::array<double, kSoundCarriers> &mm_s, std::array<double, kSoundCarriers> &hz) {
   for (std::size_t k = 0; k < static_cast<std::size_t>(kSoundCarriers); ++k) {
-    Vec3 u{0, 0, 0};
-    double f = 0.0, weight = 0.0;
-    for (const auto &w : src) {
-      if (!(w.moment_mm4_s[k] > 0.0))
+    std::array<bool, N> done{};
+    double power = 0.0, power_hz = 0.0, single_mm_s = 0.0, single_hz = 0.0;
+    int groups = 0;
+    for (std::size_t g = 0; g < N; ++g) {
+      if (done[g] || !(src[g].moment_mm4_s[k] > 0.0))
         continue;
-      const Vec3 uw = dipole_velocity(w.centre_real_mm, w.axis[k], w.moment_mm4_s[k], at);
-      u = v_add(u, uw);
-      f += v_norm(uw) * w.hz[k];
-      weight += v_norm(uw);
+      Vec3 u{0, 0, 0};
+      double f = 0.0, weight = 0.0;
+      for (std::size_t i = g; i < N; ++i) {
+        const WingSound &w = src[i];
+        if (done[i] || !(w.moment_mm4_s[k] > 0.0) ||
+            std::abs(w.hz[k] - src[g].hz[k]) > 0.01 * src[g].hz[k])
+          continue;
+        done[i] = true;
+        const Vec3 uw = dipole_velocity(w.centre_real_mm, w.axis[k], w.moment_mm4_s[k], at);
+        u = v_add(u, uw);
+        f += v_norm(uw) * w.hz[k];
+        weight += v_norm(uw);
+      }
+      single_mm_s = std::abs(v_dot(u, push));
+      single_hz = weight > 0.0 ? f / weight : 0.0;
+      power += single_mm_s * single_mm_s;
+      power_hz += single_mm_s * single_mm_s * single_hz;
+      ++groups;
     }
-    mm_s[k] = std::abs(v_dot(u, push));
-    hz[k] = weight > 0.0 ? f / weight : 0.0;
+    if (groups <= 1) {
+      mm_s[k] = single_mm_s;
+      hz[k] = single_hz;
+    } else {
+      mm_s[k] = std::sqrt(power);
+      hz[k] = power > 0.0 ? power_hz / power : 0.0;
+    }
   }
 }
 
