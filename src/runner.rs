@@ -595,6 +595,12 @@ pub struct Snapshot {
     /// Connectome electrical synapses per hidden layer: symmetric
     /// conductances (current units per mV); empty when not imported.
     pub w_gap: Vec<Matrix2>,
+    /// Connectome electrical synapses of the output (effector) cells, e.g.
+    /// neuron-muscle and muscle-muscle junctions: `[0]` output x readout
+    /// layer (the `w_out` shape), `[1]` (optional) symmetric output x
+    /// output. Solved with the readout layer's `w_gap` as one implicit
+    /// system; empty when not imported.
+    pub w_gap_out: Vec<Matrix2>,
     // Presence tracking
     pub p_in: Option<Matrix2U32>,
     pub p_fwd: Option<Vec<Matrix2U32>>,
@@ -639,6 +645,7 @@ impl Default for Snapshot {
             w_hh_bwd: vec![],
             w_hh_rec: vec![],
             w_gap: vec![],
+            w_gap_out: vec![],
             w_out: Matrix2 {
                 rows: 0,
                 cols: 0,
@@ -2467,6 +2474,16 @@ pub struct Runner {
     pub w_gap: Vec<Array2<f64>>,
     /// Sparse view of `w_gap`: `[layer][post] -> (pre, conductance)`.
     gap_routes: Vec<Vec<Vec<(usize, f64)>>>,
+    /// Output-cell electrical synapses (see `Snapshot::w_gap_out`).
+    pub w_gap_out: Vec<Array2<f64>>,
+    /// Joint electrical routes of the readout layer and the output cells:
+    /// index `j < gap_out_hidden` is readout cell `j`, `gap_out_hidden + k`
+    /// is output `k`. Empty without `w_gap_out`.
+    gap_routes_out: Vec<Vec<(usize, f64)>>,
+    gap_out_hidden: usize,
+    /// Output-cell currents of this step's joint electrical solve, added to
+    /// the output stage's input.
+    gap_pending_o: Vec<f64>,
     /// Sigma-delta phase of the pulse-density code of graded output cells.
     graded_phase_o: Vec<f64>,
     /// Per hidden layer, STP release fraction aligned with `spk_hist_h`.
@@ -5137,7 +5154,174 @@ impl Runner {
             }
             self.gap_routes.push(routes);
         }
+        self.rebuild_gap_routes_out()
+    }
+
+    /// Validate `w_gap_out` and build the joint routes of the readout layer
+    /// and the output cells (the readout layer's own junctions included).
+    fn rebuild_gap_routes_out(&mut self) -> anyhow::Result<()> {
+        self.gap_routes_out.clear();
+        self.gap_out_hidden = 0;
+        self.gap_pending_o.clear();
+        if self.w_gap_out.is_empty() {
+            return Ok(());
+        }
+        let (o, h) = (self.w_out.nrows(), self.w_out.ncols());
+        if self.w_gap_out.len() > 2 {
+            anyhow::bail!("w_gap_out holds output x readout and output x output only");
+        }
+        let ho = &self.w_gap_out[0];
+        if ho.dim() != (o, h) {
+            anyhow::bail!(
+                "w_gap_out[0] must be outputs x readout cells ({o} x {h}), got {:?}",
+                ho.dim()
+            );
+        }
+        let out_l = self.get_io_layers().1;
+        let mut routes = match self.gap_routes.get(out_l) {
+            Some(r) if r.len() == h => r.clone(),
+            Some(r) => anyhow::bail!(
+                "w_gap[{out_l}] has {} cells, the readout layer {h}",
+                r.len()
+            ),
+            None => vec![Vec::new(); h],
+        };
+        routes.resize(h + o, Vec::new());
+        for ((k, j), g) in ho.indexed_iter() {
+            if !g.is_finite() || *g < 0.0 {
+                anyhow::bail!("output electrical conductance ({k},{j}) must be finite and >= 0");
+            }
+            if *g > 0.0 {
+                routes[j].push((h + k, *g));
+                routes[h + k].push((j, *g));
+            }
+        }
+        if let Some(oo) = self.w_gap_out.get(1) {
+            if oo.dim() != (o, o) {
+                anyhow::bail!(
+                    "w_gap_out[1] must be outputs x outputs ({o} x {o}), got {:?}",
+                    oo.dim()
+                );
+            }
+            for ((a, b), g) in oo.indexed_iter() {
+                if !g.is_finite() || *g < 0.0 {
+                    anyhow::bail!(
+                        "output electrical conductance ({a},{b}) must be finite and >= 0"
+                    );
+                }
+                if (oo[(b, a)] - g).abs() > 1.0e-9 {
+                    anyhow::bail!("w_gap_out[1] must be symmetric");
+                }
+                if *g > 0.0 && a != b {
+                    routes[h + a].push((h + b, *g));
+                }
+            }
+        }
+        self.gap_routes_out = routes;
+        self.gap_out_hidden = h;
         Ok(())
+    }
+
+    /// Dense `w_gap` from the routes, so a snapshot keeps the junctions after
+    /// growth has changed a layer or a shard has dropped the dense matrix.
+    fn gap_matrices_for_snapshot(&self) -> Vec<Matrix2> {
+        if self.gap_routes.len() != self.w_gap.len() && !self.w_gap.is_empty() {
+            // routes not built yet (matrices set directly)
+            return self.w_gap.iter().map(mat_from_nd).collect();
+        }
+        self.gap_routes
+            .iter()
+            .map(|routes| {
+                let n = routes.len();
+                let mut m = Array2::<f64>::zeros((n, n));
+                for (post, r) in routes.iter().enumerate() {
+                    for &(pre, g) in r {
+                        m[(post, pre)] = g;
+                    }
+                }
+                mat_from_nd(&m)
+            })
+            .collect()
+    }
+
+    /// `w_gap_out` from the joint routes (see [`Self::gap_matrices_for_snapshot`]).
+    fn gap_out_matrices_for_snapshot(&self) -> Vec<Matrix2> {
+        if self.gap_routes_out.is_empty() {
+            return self.w_gap_out.iter().map(mat_from_nd).collect();
+        }
+        let h = self.gap_out_hidden;
+        let o = self.gap_routes_out.len() - h;
+        let mut ho = Array2::<f64>::zeros((o, h));
+        let mut oo = Array2::<f64>::zeros((o, o));
+        for k in 0..o {
+            for &(i, g) in &self.gap_routes_out[h + k] {
+                if i < h {
+                    ho[(k, i)] = g;
+                } else {
+                    oo[(k, i - h)] = g;
+                }
+            }
+        }
+        vec![mat_from_nd(&ho), mat_from_nd(&oo)]
+    }
+
+    #[cfg_attr(not(feature = "growth3d"), allow(dead_code))]
+    /// Growth removed cell `j` of hidden `layer`: its electrical junctions go
+    /// with it and later cells move down one index, so the remaining
+    /// junctions stay on the cells they were imported on.
+    fn gap_routes_remove_cell(&mut self, layer: usize, j: usize) {
+        fn drop_cell(routes: &mut Vec<Vec<(usize, f64)>>, j: usize) {
+            routes.remove(j);
+            for r in routes.iter_mut() {
+                r.retain(|&(i, _)| i != j);
+                for e in r.iter_mut() {
+                    if e.0 > j {
+                        e.0 -= 1;
+                    }
+                }
+            }
+        }
+        if let Some(routes) = self.gap_routes.get_mut(layer)
+            && j < routes.len()
+        {
+            drop_cell(routes, j);
+        }
+        if !self.gap_routes_out.is_empty()
+            && layer == self.get_io_layers().1
+            && j < self.gap_out_hidden
+        {
+            drop_cell(&mut self.gap_routes_out, j);
+            self.gap_out_hidden -= 1;
+        }
+    }
+
+    /// Growth appended cells to hidden `layer` (new cells have no imported
+    /// junctions): pad the routes so the imported ones keep applying.
+    fn gap_routes_fit_layer(&mut self, layer: usize, n: usize) {
+        if let Some(routes) = self.gap_routes.get_mut(layer)
+            && routes.len() < n
+            && !routes.is_empty()
+        {
+            routes.resize(n, Vec::new());
+        }
+        if !self.gap_routes_out.is_empty()
+            && layer == self.get_io_layers().1
+            && self.gap_out_hidden < n
+        {
+            let add = n - self.gap_out_hidden;
+            let h = self.gap_out_hidden;
+            for r in self.gap_routes_out.iter_mut() {
+                for e in r.iter_mut() {
+                    if e.0 >= h {
+                        e.0 += add;
+                    }
+                }
+            }
+            let outputs = self.gap_routes_out.split_off(h);
+            self.gap_routes_out.resize(n, Vec::new());
+            self.gap_routes_out.extend(outputs);
+            self.gap_out_hidden = n;
+        }
     }
 
     /// Current through connectome electrical synapses for one step.
@@ -5149,16 +5333,46 @@ impl Runner {
     /// any conductance (explicit coupling diverges once a cell's summed
     /// conductance times dt exceeds 2, e.g. AVA with 231 contacts), never
     /// overshoots the coupled mean and conserves current exactly. Applied to
-    /// the pre-transition membranes, unfiltered, at every depth; skipped if
-    /// growth has changed the layer size since import.
-    fn apply_connectome_gap_currents(&self, layer: usize, curr: &mut Array1<f64>) {
-        let (Some(routes), Some(v)) = (self.gap_routes.get(layer), self.v_h.get(layer)) else {
+    /// the pre-transition membranes, unfiltered, at every depth. The routes
+    /// follow growth (see [`Self::gap_routes_remove_cell`]); cells grown
+    /// after import have no imported junctions.
+    ///
+    /// With output-cell junctions (`w_gap_out`) the readout layer and the
+    /// output cells are solved as one system on their pre-transition
+    /// membranes; the output part is kept for the output stage of the same
+    /// step. A worker that owns the readout layer but not the output stage
+    /// solves the readout layer's own junctions only.
+    fn apply_connectome_gap_currents(&mut self, layer: usize, curr: &mut Array1<f64>) {
+        let n = curr.len();
+        self.gap_routes_fit_layer(layer, n);
+        let dt = self.lif.dt.max(1.0e-6);
+        let Some(v) = self.v_h.get(layer) else {
             return;
         };
-        if routes.len() != curr.len() || v.len() != curr.len() {
+        if v.len() != n {
             return;
         }
-        let dt = self.lif.dt.max(1.0e-6);
+        let o = self.v_o.len();
+        if !self.gap_routes_out.is_empty()
+            && layer == self.get_io_layers().1
+            && self.gap_out_hidden == n
+            && self.gap_routes_out.len() == n + o
+            && self.is_output_stage_assigned(layer)
+        {
+            let joint: Vec<f64> = v.iter().chain(self.v_o.iter()).copied().collect();
+            let currents = implicit_gap_currents(&self.gap_routes_out, &joint, dt);
+            for (c, i) in curr.iter_mut().zip(&currents[..n]) {
+                *c += i;
+            }
+            self.gap_pending_o = currents[n..].to_vec();
+            return;
+        }
+        let Some(routes) = self.gap_routes.get(layer) else {
+            return;
+        };
+        if routes.len() != n {
+            return;
+        }
         let v: Vec<f64> = v.iter().copied().collect();
         let currents = implicit_gap_currents(routes, &v, dt);
         for (c, i) in curr.iter_mut().zip(currents) {
@@ -8505,6 +8719,10 @@ impl Runner {
             stp_rel_hist_s: VecDeque::new(),
             w_gap: Vec::new(),
             gap_routes: Vec::new(),
+            w_gap_out: Vec::new(),
+            gap_routes_out: Vec::new(),
+            gap_out_hidden: 0,
+            gap_pending_o: Vec::new(),
             graded_phase_o: Vec::new(),
             stp_rel_hist_h: Vec::new(),
             remote_hidden: Vec::new(),
@@ -9136,7 +9354,8 @@ impl Runner {
             w_hh_bwd: self.w_hh_bwd.iter().map(mat_from_nd).collect(),
             w_hh_rec: self.w_hh_rec.iter().map(mat_from_nd).collect(),
             w_out: mat_from_nd(&self.w_out),
-            w_gap: self.w_gap.iter().map(mat_from_nd).collect(),
+            w_gap: self.gap_matrices_for_snapshot(),
+            w_gap_out: self.gap_out_matrices_for_snapshot(),
             p_in: Some(mat_from_nd_u32_owned(p_in)),
             p_fwd: Some(p_fwd.into_iter().map(mat_from_nd_u32_owned).collect()),
             p_bwd: Some(p_bwd.into_iter().map(mat_from_nd_u32_owned).collect()),
@@ -9837,7 +10056,10 @@ impl Runner {
             .into_iter()
             .map(nd_from_mat_owned)
             .collect::<anyhow::Result<_>>()?;
-        self.rebuild_gap_routes()?;
+        self.w_gap_out = std::mem::take(&mut snap.w_gap_out)
+            .into_iter()
+            .map(nd_from_mat_owned)
+            .collect::<anyhow::Result<_>>()?;
         // Sync top-level sizes from matrix shapes
         self.net.num_sensory_neurons = self.w_in.ncols();
         self.net.num_output_neurons = self.w_out.nrows();
@@ -9845,6 +10067,8 @@ impl Runner {
         let l_count = self.w_hh_fwd.len() + 1;
         // Trust matrix topology from snapshot payload so multi-layer imports stay consistent.
         self.net.num_hidden_layers = l_count.max(1);
+        // After the layer count: output-cell junctions attach to the readout layer.
+        self.rebuild_gap_routes()?;
         // Determine per-layer sizes directly from matrices to avoid stale self.v_h
         let layer_size_from_weights =
             |l: usize, _w_in: &Array2<f64>, w_fwd: &Vec<Array2<f64>>| -> usize {
@@ -20415,6 +20639,15 @@ impl Runner {
                 }
             }
         }
+        if !self.gap_pending_o.is_empty() {
+            // Output-cell electrical junctions (solved with the readout layer).
+            if self.gap_pending_o.len() == i_o.len() {
+                for (c, g) in i_o.iter_mut().zip(&self.gap_pending_o) {
+                    *c += g;
+                }
+            }
+            self.gap_pending_o.clear();
+        }
         self.add_tonic_currents_o(&mut i_o);
         Self::sanitize_current_array(&mut i_o);
         #[cfg(any(feature = "ui", feature = "growth3d"))]
@@ -27955,6 +28188,7 @@ impl Runner {
         }
 
         nm_log!("[growth] Removing neuron {}:{} from network", l, j);
+        self.gap_routes_remove_cell(l, j);
 
         // 1. Basic state vectors
         self.v_h[l] = Self::remove_idx(&self.v_h[l], j);
@@ -29069,6 +29303,12 @@ impl Runner {
             + self.w_hh_fwd.iter().map(f).sum::<usize>()
             + self.w_hh_bwd.iter().map(f).sum::<usize>()
             + self.w_gap.iter().map(f).sum::<usize>()
+            + self.w_gap_out.iter().map(f).sum::<usize>()
+            + self
+                .gap_routes_out
+                .iter()
+                .map(|r| r.len() * 16)
+                .sum::<usize>()
             + u(&self.conn_presence_in)
             + u(&self.conn_presence_out)
             + self.conn_presence_rec.iter().map(u).sum::<usize>()
@@ -29100,6 +29340,7 @@ impl Runner {
             ("w_hh_rec", fs(&self.w_hh_rec)),
             ("w_out", f(&self.w_out)),
             ("w_gap", fs(&self.w_gap)),
+            ("w_gap_out", fs(&self.w_gap_out)),
             ("conn_presence_in", self.conn_presence_in.heap_bytes()),
             ("conn_presence_fwd", p(&self.conn_presence_fwd)),
             ("conn_presence_bwd", p(&self.conn_presence_bwd)),
@@ -37998,6 +38239,147 @@ mod tests {
             r.rebuild_gap_routes().is_err(),
             "asymmetric conductance rejected"
         );
+    }
+
+    #[test]
+    fn output_cell_electrical_synapses_join_the_readout_solve_and_round_trip() {
+        // One readout layer of 3 cells, 2 output cells: neuron 0 - muscle 0
+        // (g 0.3), muscle 0 - muscle 1 (g 0.2), neurons 1 - 2 (g 0.1).
+        let net = NetworkConfig {
+            clumping_design: crate::config::ClumpingDesign::None,
+            brain_regions: Vec::new(),
+            num_sensory_neurons: 1,
+            num_output_neurons: 2,
+            num_hidden_layers: 1,
+            num_hidden_per_layer_initial: 3,
+            growth_enabled: false,
+            morpho_growth_enabled: false,
+            use_morphology: false,
+            ..NetworkConfig::default()
+        };
+        let node = |x: f64| serde_json::json!({"x": x, "y": 0.0, "z": 0.0, "layer": 0});
+        let snap = |gap_out: serde_json::Value| {
+            serde_json::json!({
+                "net": net,
+                "topo": {
+                    "layers": [[node(0.0), node(0.5), node(1.0)]],
+                    "sensory_nodes": [node(-0.5)],
+                    "output_nodes": [node(1.5), node(2.0)],
+                },
+                "w_in": {"rows": 3, "cols": 1, "data": [1.0, 0.0, 0.0]},
+                "w_hh_fwd": [], "w_hh_bwd": [],
+                "w_hh_rec": [{"rows": 3, "cols": 3, "data": vec![0.0; 9]}],
+                "w_out": {"rows": 2, "cols": 3, "data": [0.5, 0.0, 0.0, 0.0, 0.0, 0.0]},
+                "w_gap": [{"rows": 3, "cols": 3, "data": [0.0, 0.0, 0.0, 0.0, 0.0, 0.1, 0.0, 0.1, 0.0]}],
+                "w_gap_out": gap_out,
+            })
+            .to_string()
+        };
+        let fresh = || {
+            Runner::new(
+                LIFParams::default(),
+                STDPParams::default(),
+                NetworkConfig::default(),
+                NeuronModel::Aarnn,
+                Learning::Aarnn,
+            )
+        };
+        let gap_out = serde_json::json!([
+            {"rows": 2, "cols": 3, "data": [0.3, 0.0, 0.0, 0.0, 0.0, 0.0]},
+            {"rows": 2, "cols": 2, "data": [0.0, 0.2, 0.2, 0.0]},
+        ]);
+        let mut r = fresh();
+        r.import_network_json(&snap(gap_out)).unwrap();
+        r.set_dt(1.0);
+        let out_l = r.get_io_layers().1;
+        assert_eq!((r.gap_out_hidden, r.gap_routes_out.len()), (3, 5));
+        r.v_h[out_l] = Array1::from_vec(vec![-50.0, -60.0, -70.0]);
+        r.v_o = Array1::from_vec(vec![-70.0, -70.0]);
+        let mut i = Array1::<f64>::zeros(3);
+        r.apply_connectome_gap_currents(out_l, &mut i);
+        let pending = r.gap_pending_o.clone();
+        assert_eq!(pending.len(), 2);
+        assert!(
+            i[0] < 0.0 && pending[0] > 0.0,
+            "the depolarised neuron drives muscle 0"
+        );
+        assert!(
+            pending[1] > 0.0,
+            "muscle 0 couples on to muscle 1 in the same solve"
+        );
+        assert!(
+            i[1] < 0.0 && i[2] > 0.0,
+            "the readout layer's own junction is kept"
+        );
+        let total = i.sum() + pending.iter().sum::<f64>();
+        assert!(
+            total.abs() < 1e-9,
+            "joint coupling conserves current: {total}"
+        );
+        // Same answer as one implicit system over the 3 + 2 cells.
+        let routes = vec![
+            vec![(3, 0.3)],
+            vec![(2, 0.1)],
+            vec![(1, 0.1)],
+            vec![(0, 0.3), (4, 0.2)],
+            vec![(3, 0.2)],
+        ];
+        let v = [-50.0, -60.0, -70.0, -70.0, -70.0];
+        let want = implicit_gap_currents(&routes, &v, 1.0);
+        for j in 0..3 {
+            assert!(
+                (i[j] - want[j]).abs() < 1e-12,
+                "{j}: {} vs {}",
+                i[j],
+                want[j]
+            );
+        }
+        assert!((pending[0] - want[3]).abs() < 1e-12 && (pending[1] - want[4]).abs() < 1e-12);
+        // Snapshot round trip keeps the junctions.
+        let json = r.export_network_json().unwrap();
+        let mut back = fresh();
+        back.import_network_json(&json).unwrap();
+        assert_eq!(back.gap_routes_out, r.gap_routes_out);
+        assert_eq!(back.gap_routes, r.gap_routes);
+        // Wrong shape and asymmetric output junctions are refused.
+        let bad_shape = serde_json::json!([{"rows": 2, "cols": 2, "data": vec![0.0; 4]}]);
+        assert!(fresh().import_network_json(&snap(bad_shape)).is_err());
+        let asym = serde_json::json!([
+            {"rows": 2, "cols": 3, "data": vec![0.0; 6]},
+            {"rows": 2, "cols": 2, "data": [0.0, 0.2, 0.1, 0.0]},
+        ]);
+        assert!(fresh().import_network_json(&snap(asym)).is_err());
+    }
+
+    #[test]
+    fn electrical_routes_follow_growth() {
+        let mut r = Runner::new(
+            LIFParams::default(),
+            STDPParams::default(),
+            NetworkConfig::default(),
+            NeuronModel::Aarnn,
+            Learning::Aarnn,
+        );
+        // 0-1 and 2-3 coupled; removing cell 1 leaves 1-2 (old 2-3) coupled.
+        r.gap_routes = vec![vec![
+            vec![(1, 0.5)],
+            vec![(0, 0.5)],
+            vec![(3, 0.25)],
+            vec![(2, 0.25)],
+        ]];
+        r.gap_routes_remove_cell(0, 1);
+        assert_eq!(
+            r.gap_routes[0],
+            vec![vec![], vec![(2, 0.25)], vec![(1, 0.25)]]
+        );
+        // Appended cells get empty routes; imported junctions keep applying.
+        r.gap_routes_fit_layer(0, 5);
+        assert_eq!(r.gap_routes[0].len(), 5);
+        assert_eq!(r.gap_routes[0][1], vec![(2, 0.25)]);
+        // The saved matrix is built from the routes.
+        let m = &r.gap_matrices_for_snapshot()[0];
+        assert_eq!((m.rows, m.cols), (5, 5));
+        assert_eq!(m.data[5 + 2], 0.25);
     }
 
     /// CPU serial/parallel parity of `Runner::step`. Whether a population's
