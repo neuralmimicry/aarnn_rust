@@ -2156,6 +2156,39 @@ impl Morphology {
         config: &crate::config::NetworkConfig,
         is_aarnn: bool,
     ) -> Self {
+        let rec: Vec<crate::aarnn::sparse::RowsRef<'_>> = w_hh_rec
+            .iter()
+            .map(crate::aarnn::sparse::RowsRef::Dense)
+            .collect();
+        Self::from_weights_rows(
+            topo_layers,
+            sensory_nodes,
+            output_nodes,
+            w_in,
+            w_hh_fwd,
+            w_hh_bwd,
+            &rec,
+            w_out,
+            config,
+            is_aarnn,
+        )
+    }
+
+    /// [`Self::from_weights`] with the recurrent matrices in either storage
+    /// (row-sparse layers of a connectome); the same morphology.
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_weights_rows(
+        topo_layers: &Vec<Vec<crate::topology::Node3D>>,
+        sensory_nodes: &Vec<crate::topology::Node3D>,
+        output_nodes: &Vec<crate::topology::Node3D>,
+        w_in: &ndarray::Array2<f64>,
+        w_hh_fwd: &Vec<ndarray::Array2<f64>>,
+        w_hh_bwd: &Vec<ndarray::Array2<f64>>,
+        w_hh_rec: &[crate::aarnn::sparse::RowsRef<'_>],
+        w_out: &ndarray::Array2<f64>,
+        config: &crate::config::NetworkConfig,
+        is_aarnn: bool,
+    ) -> Self {
         let mut m = Morphology::new();
         let num_sensory_neurons = config.num_sensory_neurons;
         let num_output_neurons = config.num_output_neurons;
@@ -3085,13 +3118,9 @@ impl Morphology {
             for l in 0..l_count_topo {
                 let matrix = w_hh_rec.get(l);
                 let rows = matrix.map(|a| a.nrows()).unwrap_or(0);
-                let cols = matrix.map(|a| a.ncols()).unwrap_or(0);
                 for j in 0..rows {
-                    for i in 0..cols {
-                        let w = matrix.map(|a| a[(j, i)]).unwrap_or(0.0);
-                        if w == 0.0 {
-                            continue;
-                        }
+                    // Non-zero synapses of row j, columns ascending.
+                    for (i, w) in matrix.map(|a| a.row(j).iter()).into_iter().flatten() {
                         let Some(node) = topo_layers.get(l).and_then(|layer| layer.get(j)) else {
                             continue;
                         };

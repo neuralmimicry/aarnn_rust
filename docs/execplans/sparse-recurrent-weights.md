@@ -1,6 +1,7 @@
 # ExecPlan: sparse recurrent weights (complete connectomes on one node)
 
-Status: plan, 18 Dec 2026. Branch `feat/sparse-recurrent-weights` (off `origin/main` 5680885e).
+Status: phase 1 implemented for `w_hh_rec`, 18 Dec 2026 (see "Progress and plan changes").
+Branch `feat/sparse-recurrent-weights` (off `origin/main` 5680885e).
 Owner of the runner storage and its interface: plasticity agent. Owner of the importers:
 complete-import agent (`fix/connectome-import-complete`).
 
@@ -122,15 +123,18 @@ dense arithmetic order.
 - Presence: `flush_connection_presence`, `effective_presence_counters`, `reset_presence_ledger`,
   `presence_pair_mut`, `connection_counts`, `calculate_longterm_connections`, `is_longterm_rec`.
   `PresenceCounts` already has sparse rows; per edge it is u32.
-- Guards (c) for paths the fly imports switch off: Dale (`enforce_dale_constraints_over`,
-  `dale_column_masks`, `dale_violation_count`), import rewiring
-  (`apply_import_topology_sparse_rewiring`), morphology (`rebuild_morphology`,
-  `repopulate_matrices_from_synapses`, `apply_morpho_evolution_result`,
-  `reconstruct_point_only_import`, `reset_with_morphology_rebuild`,
-  `apply_dendritic_bouton_plasticity_overlay`) and the device paths (`sync_cl_sparse_rec`,
-  `run_device_plasticity`, `device_shapes_ok`, `device_buffer_estimate_bytes`,
-  `record_gpu_sparse_released_events`). The OpenCL sparse buffers can later be built from
-  `SparseRows` directly.
+- Morphology from either storage (a): `rebuild_morphology` builds through
+  `Morphology::from_weights_rows` over `RowsRef` rows, and `reconstruct_point_only_import`
+  reads `RowsRef::entries`. (Plan change: these were listed as guards.)
+- Guards (c) for paths the fly imports switch off: import rewiring
+  (`apply_import_topology_sparse_rewiring` keeps a sparse layer whole),
+  `repopulate_matrices_from_synapses` (routed morphology only), and every device path at once:
+  `device_blocker` returns `"sparse_weights"` for a runner with any sparse matrix, so
+  `sync_cl_sparse_rec`, `run_device_plasticity`, `device_shapes_ok` and the GPU event paths are
+  never reached. The OpenCL sparse buffers can later be built from `SparseRows` directly.
+- Routed morphology (`use_morphology = true`) indexes weights by dense position, so a sparse
+  layer with it is refused at import, and a built network asking for sparse storage with it
+  stays dense (with a log). Complete imports set `use_morphology = false`.
 
 **Phase 2: growth, removal, plasticity.**
 - Growth: `spawn_neuron_in_layer`, `spawn_neuron_l0`, `spawn_neuron_into_next_layer`,
@@ -154,6 +158,75 @@ dense arithmetic order.
 phase 1, so phase 1 densifies them from CSR with a budget check. Phase 4 makes them sparse the
 same way (the H x S input is mostly empty).
 
+**Phase 5: compact computed-weight tier** (owner decision, 18 Dec 2026: "add the compact
+computed-weight tier to the sparse plan whilst maintaining/improving biomimicry of the synapse
+area"). Not started before phases 1, 4, 2 and 3 have landed, in that order: loading complete
+brains comes first.
+
+The idea: a chemical synapse is not a stored object. The cleft holds a transient
+concentration that follows from the release event and can be computed when it happens. What
+has to persist per edge is what the two boutons themselves store, plus the connectivity.
+
+- Stored per edge (the minimum): the presynaptic index (u32; the row is the postsynaptic
+  cell), the contact multiplicity `n` (u16: the connectome's synapse count, 1 for a grown
+  synapse) and a receptor-class id (u8). About 7 B per edge, against 12 B (u32 + f64) in the
+  phase 1 form, plus 8 B per present edge of presence counters and, on the plasticity-bounds
+  branch, 8 B of `w0`.
+- Stored only for plastic edges: the learned efficacy change `delta`, in a side array aligned
+  to the stored edges of the rows that learn (cells inside `aarnn_plastic_cells`, and the
+  DA-gated sites). Quantised to u8 or u16 with at least 26 distinguishable levels (Bartol et
+  al. 2015, eLife 4:e10778, doi 10.7554/eLife.10778: at least 26 sizes, about 4.7 bits per
+  synapse), or f32 if the learning-parity test needs it. The per-edge plasticity bounds are
+  then computed from `n * q`, so `w0` is not stored.
+- Computed at use: `w = n * q(pre type, class) * (1 + delta) * m(site)`, where `q` is a
+  quantal-gain table per (presynaptic cell type, receptor class) and `m` the neuromodulation at
+  the site. The class comes from the import's transmitter data and the postsynaptic receptor.
+  At least nicotinic ACh, AMPA, NMDA, GluCl (inhibitory glutamate in flies), GABA_A, HisCl
+  (histamine, fly photoreceptors) and glycine. The class, not the sign of a weight, selects the
+  conductance channel, its kinetics and its reversal potential. That is the input the E/I
+  channel branch (`fix/synaptic-ei-channels`) needs: `DriveAccumulator` then takes the class
+  with each synapse (one accumulator per channel instead of `SplitDrive`'s sign split). The
+  interface is to be agreed with that branch. With the sign given by the class, the Dale pass
+  has nothing left to enforce on this tier.
+- Presence counters: the u32 count per present edge becomes a saturating u16, or is dropped
+  where nothing reads long-term presence (to be measured; it is a model statistic, not
+  biology).
+- What the row API must provide for this, in place before phase 5 starts, so phase 5 changes
+  the encoding underneath without rewriting callers: the per-edge fields of `SparseRow` are
+  private and every caller uses accessors. Reads: `cols()` (the stored presynaptic indices,
+  which phase 5 keeps), `iter()` and `stored()` ((column, weight) pairs, computed in phase 5),
+  `get(col)`. Writes: `with_weights_mut(|cols, weights| ..)` hands a kernel the row's weights
+  as a slice (phase 5 decodes them into a scratch slice and encodes the result back into
+  `delta`; plasticity changes existing synapses only, so it never creates an entry), and
+  growth and removal use `push`/`set`/`remove_col`/`truncate_cols`, which phase 5 implements
+  for its own fields.
+- Biomimicry this tier makes possible. Each is opt-in, tested on its own, and leaves the
+  default unchanged:
+  1. Presynaptic release state per bouton or T-bar: release probability and short-term
+     plasticity state shared by the polyadic partners of one fly T-bar and allowed to depend on
+     the target class (one axon facilitating onto one class and depressing onto another). It is
+     stored per (presynaptic cell, target class) or per T-bar cluster: not per cell as today,
+     not per edge.
+  2. An explicit cleft at the deepest detail level: per release event, the transmitter
+     concentration from the quantal content, a cleft geometry class, and clearance by
+     diffusion, uptake and enzymes (e.g. AChE). Then receptor binding and gating kinetics, and
+     spillover to neighbouring sites within a radius where bouton positions exist. The state is
+     O(active events) and is freed after clearance, so the detail costs compute, not memory.
+  3. Neuromodulator volume transmission as a spatial concentration field per neuropil or
+     compartment, with diffusion and decay, read at the synapse position. It acts presynaptically
+     on release and postsynaptically on receptor efficacy, replacing today's single global pool
+     per network.
+  4. Delays: still computed from the axon tree, kept as compact steps (u16) or recomputed.
+     Myelination belongs to axon segments, not to synapses.
+- Lossless rule: per-synapse values an import provides as data (SONATA `u_syn`, `d_syn`,
+  `f_syn`, `NRRP`, conductance, afferent and efferent section positions, ...) are stored in
+  compact types (f32), never recomputed or approximated. Only derivable values are computed.
+- Proof: the default stays bit-identical; frozen-network spike parity against the phase 1 f64
+  sparse form within a stated tolerance; learning parity with `mb_conditioning_probe` (7bb43d3b:
+  the same outcome, odour-specific change, paired against unpaired, within tolerance); a
+  quantisation-resolution test; and the measured bytes per edge without morphology against the
+  target of about 6-7 B.
+
 ## Tests and proof
 
 1. Default unchanged: `plasticity_bound_regression::default_bound_is_bit_identical_to_the_legacy_runtime`
@@ -169,6 +242,36 @@ same way (the H x S input is mostly empty).
    MemoryMax=48G`. Report peak RSS, load time and step time (`runner_step_bench`).
 5. Then the KC/APL diagnosis and the conditioning paradigm (`mb_conditioning_probe`, 7bb43d3b
    on `feat/connectome-plasticity-bounds`) on the complete brains.
+
+## Progress and plan changes
+
+### Phase 1 (load, step, snapshot)
+
+- `crate::aarnn::sparse`: `Csr<T>` (the handoff, validated), `SparseRow`/`SparseRows`, the row
+  views `RowView`/`RowViewMut`/`RowsRef`, and `DriveAccumulator` (`f64` = net sum, `SplitDrive`
+  = excitation and inhibition kept apart in the same pass, for the E/I-channels branch).
+- `src/runner/sparse.rs`: the sidecar (`Runner::sparse_rec`), row API (`rec_row`,
+  `rec_row_mut`, `for_each_rec_row`, `rec_rows`, `rec_weight`, `rec_dim`), the loader, the
+  step's row walk (`sparse_rec_drive`, generic over the accumulator, one `add_synapse` per
+  stored synapse) and the graded drive (`add_graded_drive_sparse`, with an optional
+  inhibitory output).
+- The seven step accumulation sites (three in layer 0, four in hidden layers) take the sparse
+  row walk or the unchanged dense loop.
+- Presence needed more than the plan said: `PresenceTrack` gained a sparse form (per-row
+  sorted present columns), `PresenceCounts` reads and writes CSR, and `Matrix2U32` gained the
+  same `csr` field, so a sparse layer's presence counters round-trip without densifying.
+- Matrices without sparse storage given as CSR (in this round `w_in`, `w_out`, `w_gap`,
+  fwd/bwd) are densified at load within `NM_WEIGHT_DENSIFY_MAX_BYTES` (default 32 GiB).
+- Bit identity: a sparse row walk in ascending columns adds what the dense loop adds minus the
+  exact `+0.0` terms. The graded column walk and the per-row walk add in the same order. The
+  only difference is the sign of a zero (sparse storage holds no `-0.0`), so parity compares
+  weights with `+0.0 == -0.0`.
+- The regression hash is re-pinned: `origin/main` 5680885e gives 0x2c2b4b64f137136f for the
+  growth-heavy 400 steps (the plasticity branch's 0x0bade468dd6954e1 predates later main
+  changes), checked by `runner::sparse_tests::default_storage_regression` on a pristine main
+  worktree and on this branch.
+- Follow-up: the UI's `compute_edges_from_snapshot` reads `Matrix2::data` only, so it draws no
+  edges for a CSR snapshot.
 
 ## Stacking
 

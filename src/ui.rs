@@ -12456,11 +12456,13 @@ mod topology_presentation_tests {
             rows: 1,
             cols: 2,
             data: vec![0.5, 0.0],
+            csr: None,
         };
         snapshot.w_out = crate::runner::Matrix2 {
             rows: 1,
             cols: 1,
             data: vec![0.75],
+            csr: None,
         };
 
         let (edges, _, layer_counts, output_count) = App::compute_edges_from_snapshot(1, &snapshot);
