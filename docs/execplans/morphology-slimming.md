@@ -27,7 +27,7 @@ own activity (Gibson et al. 2014, Science 344:1252304).
 ## Inventory
 
 `size_of` is from rustc on x86_64. Heap bytes per synapse were measured with
-`examples/runner_equivalence.rs` (`memory_summary`) on the mid-size morpho network in
+`examples/runner_equivalence.rs` (`memory_summary`) on the NAO body network in
 "Measurements".
 
 ### `morphology::Synapse` (128 B to 48 B)
@@ -160,10 +160,12 @@ keeps the flag (`bent`). The renderer computes the same bend at draw time as bef
 ### Sites
 
 The brief asked for sites as a segment index plus an f32 fraction, with a side table for
-off-segment sites. `morphology::site_codec` implements the lossless codec. `encode` finds the
-fraction whose `decode` (the endpoints exactly, else `lerp`) reproduces all three f32 bit
-patterns, searching ±8 ulps around the projection; otherwise the site needs the side table.
-Tests cover random segments and grown morphologies.
+off-segment sites. `morphology::site_codec` implements the lossless codec. `decode` returns the
+endpoints exactly at 0 and 1, and `lerp` otherwise. Each decoded coordinate is monotone in the
+fraction, so for each axis `encode` binary-searches the run of fractions in [-8, 8] whose
+coordinate has the site's exact f32 bits. It intersects the three runs and checks the result
+bit for bit. An empty intersection means no fraction reproduces the site, and the site needs
+the side table. Tests cover random segments and grown morphologies.
 
 In RAM the sites stay `Point3`, for two reasons:
 
@@ -172,9 +174,12 @@ In RAM the sites stay `Point3`, for two reasons:
    endpoints change in about 45 places. A fraction would make a site follow its segment, a
    behaviour change; keeping today's behaviour would mean re-encoding at every one of those
    mutations.
-2. The measured on-segment share is low (see "Measurements"): sites are made at the
-   connection midpoint with a uniqueness jitter, and segments are grown towards them, so a
-   fraction plus side table would save little.
+2. The saving is small. The on-segment share depends on the network: about 91 % on the
+   grown NAO network, 86 % on the small fixture, and 46 % on a growth-heavy test network
+   (see "Measurements"). Packing an on-segment site saves 8 B (a `u32` segment index is already
+   stored, so a 12 B `Point3` becomes a 4 B fraction). An off-segment site keeps its 12 B in a
+   side table plus an index. At the NAO share, that is about 13 B per synapse, against about
+   380 B per synapse of segment records.
 
 The codec is ready for the file format and for Phase B. There, contacts are stored per
 sparse entry and sites can be packed once segments stop moving under them (a frozen import).
@@ -263,13 +268,155 @@ does not yet write `morphology::Synapse`. When it does:
 | Per-segment drift | the same, default model: digests differ; report route-delay changes (`--dump-delays`) |
 | Myelin unit tests | `runner::myelin_model_tests` (segment scaling, cache parity, activity rule, invertebrates, legacy, round trip, migration, switching) and the existing legacy myelin tests pinned to `per_synapse_legacy` |
 | Record and codec | `runner::morphology_slimming_tests` (48 B record, legacy record load, slim save, setters, route steps, codec exactness, codec over grown morphologies, matrix weights) |
-| Old-format fixture | `runner::morphology_slimming_tests::legacy_snapshot_fixture_loads` on `tests/fixtures/morph_format0_snapshot.json` (exported by the base build) |
+| Old-format fixture | `runner::morphology_slimming_tests::format0_snapshot_loads_through_migration` on `tests/fixtures/morph_format0_snapshot.json` (exported by the base build) |
 | CI sets | `cargo test --locked --all-features --lib runner::tests::`, `--lib`, `--test '*'`, clippy `--all-features --lib --bins` |
+
+## Measurements
+
+All runs used `examples/runner_equivalence.rs` with `NM_MORPHO_ASYNC=0` and
+`NM_DISABLE_OPENCL=1`, under `systemd-run --user --scope -p MemoryMax=12G`. The base is
+06bb6590, built from a detached worktree with the same probe.
+
+### Bytes per synapse
+
+NAO body network (`configs/networks/nao_webots_body.network.json`, 500 steps): 4,758
+synapses (Vec capacity 8,192), 14,017 axon segments and 7,098 dendrite segments. Heap bytes are
+divided by the synapse count.
+
+| Item | Base | Head |
+|---|---|---|
+| `size_of::<Synapse>()` | 128 | 48 |
+| morphology synapses (with 1.72x capacity slack) | 220.4 | 82.6 |
+| path caches (`syn_ax_len`, `syn_den_len`, `syn_myelin`, steps) | 28.0 | 10.0 |
+| `SynapseIndexMap`s | 16.0 | 16.0 |
+| receive lists | 23.1 | 23.1 |
+| **synapse-related total** | **287.5** | **131.7** |
+| the same at exact capacity | 195.1 | 97.1 |
+| axon segments (72 B each) | 257.6 | 257.6 |
+| dendrite segments (72 B each) | 121.0 | 121.0 |
+| all runner heap, including matrices | 794.8 | 639.0 |
+
+- The snapshot JSON shrank from 12.94 MB to 12.53 MB.
+- RSS was about 49 MB in both builds; the network is too small for the change to show.
+- The path caches add 4 B on a myelinating network: `syn_ax_time_scale` under `per_segment`,
+  or `syn_myelin` under `per_synapse_legacy`.
+
+### Parity, base against head
+
+| Run | Spikes | State | Route steps |
+|---|---|---|---|
+| NAO, not myelinating, 500 steps | same | same | same |
+| NAO, `use_morphology` and morpho growth off, 1,000 steps | same | same | same |
+| 2x48 hidden, morphology and growth on, 2,000 steps | same | same | same |
+| NAO, stage 13 Human, `per_synapse_legacy` | same | same | same |
+| small stage-13 net (fixture source), `per_synapse_legacy`, 300 steps | same | same | same |
+| NAO, stage 13 Human, `per_segment` | differ | differ | 1 of 4,757 differs; attenuation ratio median 0.974, range 0.885 to 1.076 |
+| small stage-13 net, `per_segment`, 300 steps | same | differ | all 148 same; attenuation up to 1.076 |
+
+- Snapshot digests always differ, because the format changed.
+- Configurations that start from the default config with `use_morphology = false` and
+  morpho growth on are not deterministic even on the base build. The initial morphology build
+  gave 892, 903 and 944 synapses in three base runs with the same arguments, so those runs
+  cannot serve as parity evidence. Runs from a network file, and default-config runs with
+  `use_morphology = true`, repeat exactly. Two base runs of each gave identical digests.
+
+### Myelin migration error
+
+The error is each bouton's axonal delay under the migrated per-segment myelin minus its delay
+under the legacy per-synapse value. "Steps" is the change in the quantised route.
+
+| Network | Synapses | Segments | Mean ms | p50 | p90 | p99 | Max | Steps |
+|---|---|---|---|---|---|---|---|---|
+| NAO stage 13, base export | 4,756 | 10,948 | 0.124 | 0.089 | 0.252 | 0.286 | 0.314 | all 0 |
+| small stage-13 net, base export | 148 | 563 | 0.125 | 0.094 | 0.287 | 0.324 | 0.328 | all 0 |
+| growth-heavy unit test, least squares | 297 | 257 | 0.251 | 0.257 | 0.274 | 0.277 | 0.279 | 113 at 0, 184 at +1 |
+| growth-heavy unit test, segment mean | 297 | 257 | 0.251 | 0.257 | 0.274 | 0.277 | 0.279 | 113 at 0, 184 at +1 |
+
+- In the growth-heavy network, routes are dominated by latency. The legacy model divided the
+  whole step count, latency included, by the myelin gain. The per-segment model myelinates only
+  the axon, so those routes lose the speed-up on latency: the relative error has mean about
+  1.002 and maximum 1.20.
+- A bouton with no axon segment of its own cannot carry segment myelin. In the three-synapse
+  chain test, such a bouton is off by 3.96 ms (+5 steps).
+- Least squares and the segment mean agree to within 1e-4 ms on these networks. Load uses least
+  squares, which starts from the segment mean and only lowers the squared error.
+
+### Sites
+
+`Morphology::site_census` counts sites that the codec encodes exactly as a fraction of their
+segment.
+
+| Network | Pre on / off / none | Post on / off / none | On-segment share |
+|---|---|---|---|
+| NAO, 500 steps | 4,259 / 499 / 0 | 4,387 / 175 / 196 | 91 % |
+| small stage-13 fixture | 108 / 40 / 0 | 147 / 1 / 0 | 86 % |
+| growth-heavy test, 300 steps | 40 / 111 / 0 | 99 / 52 / 0 | 46 % |
+
+The NAO and growth-heavy counts came from the earlier codec, which searched ±8 ulps around a
+projection. The exact codec in the final commit only finds more, so these shares are lower
+bounds.
 
 ## Memory projections
 
-See "Measurements" for the per-synapse figures these use.
+The projections use the analytic per-synapse bytes, without Vec slack: `Synapse`, the path
+arrays, one index-map entry and one receive entry. A bulk import should reserve the exact size,
+or the slack seen above (up to 2x on the record) comes back.
+
+| | Record | Paths | Index map + receive | Total | BANC v888 (42.3 M) | Male CNS v1.0 (125 M) |
+|---|---|---|---|---|---|---|
+| Before | 128 | 28 | 32 | 188 B | 7.95 GB | 23.5 GB |
+| Phase A (this change) | 48 | 10 | 32 | 90 B | 3.81 GB | 11.3 GB |
+| Phase B (plan) | about 40 per contact | 10 | 4 (contact CSR offset) | about 54 B | 2.28 GB | 6.75 GB |
+| Phase B with packed sites | about 24 per contact | 10 | 4 | about 38 B | 1.61 GB | 4.75 GB |
+
+- Drosophila has no compact myelin, so `per_segment` adds nothing for either fly. A
+  myelinating taxon adds 4 B per synapse while myelination acts.
+- Segments are extra and depend on the import. On grown NAO they cost about 380 B per synapse
+  (2.9 axon and 1.5 dendrite segments per synapse at 72 B, plus slack). An imported skeleton
+  has as many segments as the source morphology has samples, not as synapses. Narrowing the
+  segment record to 48 B (see "Segments") is the next lever after Phase B.
 
 ## Progress and plan changes
 
-(Filled in as the work lands.)
+18 Dec 2026, branch `feat/morphology-slimming`:
+
+- [x] Probe: `runner_equivalence` reports memory per synapse, the site census, and route
+  delays (`--dump-delays`).
+- [x] A1: myelin per axon segment, `MyelinModel`, migration with an error report, run-time
+  switching.
+- [x] A2: 48 B `Synapse`, no `weight`/`p_release`/`delay_ms`, `bent` flag, `u8`/`u32` fields,
+  `RouteSteps` (`u16`), `syn_den_steps` removed, lossless `site_codec`.
+- [x] Versioned snapshot (`morph_format = 1`) and the format-0 fixture from the base build.
+- [x] Measurements and parity (above).
+- [ ] Phase B: waits for `feat/sparse-recurrent-weights`.
+- [ ] Segment slimming (72 B to 48 B): a follow-up.
+
+### Changes from the brief
+
+- `weight` could not be dropped without a behaviour change: its one simulation reader
+  restored stale creation weights on a layer move (see "Weight"). The move now keeps live
+  weights. Confirm that this is wanted.
+- Sites stay `Point3` in RAM (see "Sites"). The codec exists and is tested, and is used for
+  the census only.
+- The stored bend point is gone. It was never drawn, so the picture is unchanged.
+- `syn_den_steps` was always 0, because the dendritic time is folded into the one route count.
+  The array was removed rather than narrowed.
+- The dendritic bAP delay test now uses a route of 18 steps (12 + 6), which is what route
+  quantisation produced in production. The separate dendritic delay it tested was dead code.
+- Use of morphology now caps the hidden layer count at 254 (`MAX_HIDDEN_LAYERS`), because of the
+  `u8` layer field. The shipped profiles use at most 10.
+
+### Known differences under `per_segment`
+
+These are intended model changes, not regressions. `per_synapse_legacy` reproduces the base
+exactly.
+
+- The activity that drives adaptive myelination is the presynaptic trace, not the
+  pre × post product.
+- Latency and the dendritic time are not myelinated, the axon initial segment stays bare, and
+  a bouton with no axon segment stays unmyelinated. A legacy file therefore cannot always
+  migrate exactly (see "Myelin migration error").
+
+### Tests
+
+(See below.)
