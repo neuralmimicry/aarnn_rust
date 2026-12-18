@@ -70,6 +70,40 @@ fn import_preserves_large_ids_and_rejects_bad_inputs() {
 }
 
 #[test]
+fn a_network_too_big_for_the_dense_snapshot_imports_complete_and_structural() {
+    // 33,000 extra hidden cells need ~17 GB of dense matrices: the import
+    // keeps every neuron and declines the dense compile, with the reason.
+    let mut doc = demo_circuit(DemoWeights::default()).sparse();
+    let neurons = doc["neurons"].as_array_mut().unwrap();
+    let hidden = neurons
+        .iter()
+        .find(|n| n["role"] == "hidden")
+        .unwrap()
+        .clone();
+    let before = neurons.len();
+    for k in 0..33_000 {
+        let mut n = hidden.clone();
+        n["id"] = format!("extra_{k}").into();
+        neurons.push(n);
+    }
+    let (t, snap) = model::from_sparse(
+        &doc.to_string(),
+        model::IMPORT_MAX_NEURONS,
+        model::IMPORT_MAX_EDGES,
+    )
+    .unwrap();
+    assert!(snap.is_none());
+    assert_eq!(t.capability, model::Capability::StructuralOnly);
+    assert_eq!(t.neurons.len(), before + 33_000);
+    assert!(model::dense_snapshot_bytes(&t) > model::DENSE_SNAPSHOT_MAX_BYTES);
+    assert!(
+        t.limitations
+            .iter()
+            .any(|l| l.contains("not compiled to a native snapshot"))
+    );
+}
+
+#[test]
 fn observation_does_not_change_outputs_and_replay_is_exact() {
     let (_, snap) = demo_circuit(DemoWeights::default()).compile().unwrap();
     let task = suite()
