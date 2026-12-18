@@ -710,6 +710,18 @@ fn layout(
             }
         }
     }
+    if let Some(plan) = lay.vision.as_mut() {
+        for (side, cols) in plan.columns.iter_mut().enumerate() {
+            for c in cols.iter_mut() {
+                let Some(omm) = c.omm else { continue };
+                for rec in ["r16", "r7", "r8"] {
+                    if let Some(&ch) = eye_ch.get(&(side, omm, rec)) {
+                        c.channels.insert(rec, ch);
+                    }
+                }
+            }
+        }
+    }
     let mut taken: HashSet<u32> = HashSet::new();
     if let Some(plan) = &lay.vision {
         let mut recs: Vec<(u32, &'static str)> =
@@ -1928,7 +1940,16 @@ fn reports(
         .collect();
     let syn_total: u64 = b.by_class_pair.values().map(|t| t.synapses).sum();
     let photo = match &lay.vision {
-        Some(p) => p.report.clone(),
+        Some(p) => {
+            let mut r = p.report.clone();
+            let label = |ch: u32| lay.channels[ch as usize].label.clone();
+            for (side, cells) in p.column_cells(ds, &label).into_iter().enumerate() {
+                if let Some(sr) = r["sides"].get_mut(side) {
+                    sr["column_cells"] = cells;
+                }
+            }
+            r
+        }
         None => Value::Null,
     };
     let dense_entries =

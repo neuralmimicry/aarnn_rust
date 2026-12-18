@@ -187,6 +187,15 @@ pub struct Column {
     pub anchor: u32,
     /// The column's cell per place type (the best-voted member).
     pub cells: BTreeMap<String, u32>,
+    /// Every cell placed in the column, by type (place types and
+    /// photoreceptors): the best-voted member first, then by id.
+    pub members: BTreeMap<String, Vec<u32>>,
+    /// Eye channel per receptor group (`r16`, `r7`, `r8`), set by the bio
+    /// layout once the channels exist.
+    pub channels: BTreeMap<&'static str, u32>,
+    /// Neighbouring columns of the same eye (indices): the six nearest on
+    /// the sheet, within twice the median sixth-neighbour distance.
+    pub neighbours: Vec<usize>,
     pub sheet: [f64; 2],
 }
 
@@ -197,6 +206,34 @@ pub struct Plan {
     /// Photoreceptor (extra) -> (side, column index).
     pub extra_column: HashMap<u32, (usize, usize)>,
     pub report: Value,
+}
+
+impl Plan {
+    /// Per eye, every column's cells by type (dataset ids, the best-voted
+    /// first), its ommatidium, sheet position, hex coordinate (when the
+    /// dataset assigns one) and eye channels: the column template.
+    pub fn column_cells(&self, ds: &Dataset, label: &dyn Fn(u32) -> String) -> [Value; 2] {
+        let side = |s: usize| -> Value {
+            self.columns[s]
+                .iter()
+                .enumerate()
+                .map(|(k, c)| {
+                    let anchor = &ds.neurons[c.anchor as usize];
+                    json!({
+                        "column": k,
+                        "ommatidium": c.omm,
+                        "anchor_id": anchor.id,
+                        "hex": anchor.ol_hex,
+                        "sheet_um": [c.sheet[0] / 1e3, c.sheet[1] / 1e3],
+                        "neighbours": c.neighbours,
+                        "cells": c.members.iter().map(|(t, v)| (t.clone(), v.iter().map(|&i| ds.neurons[i as usize].id).collect::<Vec<_>>())).collect::<BTreeMap<_, _>>(),
+                        "channels": c.channels.iter().map(|(r, &ch)| (r.to_string(), json!(label(ch)))).collect::<BTreeMap<_, _>>(),
+                    })
+                })
+                .collect()
+        };
+        [side(0), side(1)]
+    }
 }
 
 fn side_index(n: &Neuron) -> Option<usize> {
@@ -401,8 +438,10 @@ pub fn plan(
             vside.insert(i, s);
         }
     }
-    // Undirected synapse counts within the visual set (same side).
+    // Undirected synapse counts within the visual set (same side), and the
+    // directed ones between place-type cells (column template).
     let mut adj: HashMap<u32, HashMap<u32, u32>> = HashMap::new();
+    let mut directed: HashMap<(u32, u32), u32> = HashMap::new();
     for e in 0..es.len() {
         let (a, b, c) = (es.pre[e], es.post[e], es.count[e]);
         let (Some(sa), Some(sb)) = (vside.get(&a), vside.get(&b)) else {
@@ -413,7 +452,14 @@ pub fn plan(
         }
         *adj.entry(a).or_default().entry(b).or_default() += c;
         *adj.entry(b).or_default().entry(a).or_default() += c;
+        if vtype.contains_key(&a) && vtype.contains_key(&b) {
+            *directed.entry((a, b)).or_default() += c;
+        }
     }
+    // Column template: per (pre type, post type), synapses onto each
+    // column's post cell from the pre type's cell of the same column and of
+    // each neighbouring column (sums and counts, both sides).
+    let mut template: BTreeMap<(String, String), [f64; 4]> = BTreeMap::new();
 
     let (ap, dv) = body_axes(ds.kind);
     let mut columns: [Vec<Column>; 2] = [Vec::new(), Vec::new()];
@@ -573,6 +619,81 @@ pub fn plan(
                 }
             }
         }
+        // Every member of every column, by type (photoreceptors by their
+        // own type), the best-voted first.
+        let mut members_of: Vec<BTreeMap<String, Vec<u32>>> = vec![BTreeMap::new(); anchors.len()];
+        for (i, t) in &vtype {
+            if vside[i] == side
+                && let Some(&k) = col.get(i)
+            {
+                members_of[k].entry(t.clone()).or_default().push(*i);
+            }
+        }
+        for &i in extras {
+            if vside.get(&i) == Some(&side)
+                && let Some(&k) = col.get(&i)
+            {
+                let n = &ds.neurons[i as usize];
+                let t = type_fields
+                    .iter()
+                    .find_map(|f| n.field(f).filter(|v| !v.is_empty()))
+                    .unwrap_or("photoreceptor");
+                members_of[k].entry(t.to_string()).or_default().push(i);
+            }
+        }
+        for (k, m) in members_of.iter_mut().enumerate() {
+            for (t, v) in m.iter_mut() {
+                let first = cells[k].get(t).map(|c| c.0);
+                v.sort_by_key(|&i| (Some(i) != first, ds.neurons[i as usize].id));
+            }
+        }
+        // Column template: neighbours are the six nearest columns on the
+        // sheet, within twice the median sixth-neighbour distance.
+        let mut neighbours_of: Vec<Vec<usize>> = vec![Vec::new(); anchors.len()];
+        {
+            let n = anchors.len();
+            let nn: Vec<Vec<(f64, usize)>> = (0..n)
+                .map(|a| {
+                    let mut d: Vec<(f64, usize)> = (0..n)
+                        .filter(|&b| b != a)
+                        .map(|b| (d2(sheet_std[a], sheet_std[b]), b))
+                        .collect();
+                    d.sort_by(|x, y| x.0.partial_cmp(&y.0).unwrap().then(x.1.cmp(&y.1)));
+                    d.truncate(6);
+                    d
+                })
+                .collect();
+            // Column positions are noisy without a hex assignment (BANC:
+            // median nearest-neighbour distance a third of the sixth), so
+            // the cut is on the sixth: twice its median distance (4x the
+            // square) leaves edge columns with fewer neighbours.
+            let mut sixth: Vec<f64> = nn.iter().filter_map(|v| v.last().map(|x| x.0)).collect();
+            sixth.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            let lim = sixth.get(sixth.len() / 2).copied().unwrap_or(0.0) * 4.0;
+            for k in 0..n {
+                let nbrs: Vec<usize> = nn[k].iter().filter(|x| x.0 <= lim).map(|x| x.1).collect();
+                neighbours_of[k] = nbrs.clone();
+                for (tpost, &(post, _)) in &cells[k] {
+                    for tpre in &place_types {
+                        let e = template
+                            .entry((tpre.clone(), tpost.clone()))
+                            .or_insert([0.0; 4]);
+                        if let Some(&(pre, _)) = cells[k].get(tpre)
+                            && pre != post
+                        {
+                            e[0] += directed.get(&(pre, post)).copied().unwrap_or(0) as f64;
+                            e[1] += 1.0;
+                        }
+                        for &j in &nbrs {
+                            if let Some(&(pre, _)) = cells[j].get(tpre) {
+                                e[2] += directed.get(&(pre, post)).copied().unwrap_or(0) as f64;
+                                e[3] += 1.0;
+                            }
+                        }
+                    }
+                }
+            }
+        }
 
         // 4. Every column onto the eye: frontal field -> posterior medulla,
         //    dorsal -> dorsal, one-to-one by standardised distance.
@@ -613,6 +734,9 @@ pub fn plan(
                 omm: omm_of[k].map(|o| eye[o].id),
                 anchor: a,
                 cells: cells[k].iter().map(|(t, (i, _))| (t.clone(), *i)).collect(),
+                members: std::mem::take(&mut members_of[k]),
+                channels: BTreeMap::new(),
+                neighbours: std::mem::take(&mut neighbours_of[k]),
                 sheet: sheet[k],
             });
         }
@@ -657,6 +781,14 @@ pub fn plan(
     let report = json!({
         "method": "complete optic lobe (vision.rs): every optic-lobe cell is a neuron; Mi1-anchored columns, label propagation, every column matched one-to-one to the eye lattice (chiasm-inverted), R1-R6 template on each column with an ommatidium (reconstruction, D43)",
         "lattice": cfg.lattice,
+        "column_template": {
+            "about": "synapses onto each column's post-type cell from the pre-type cell of the same column (col) and of each neighbouring column (nbr: the six nearest columns on the sheet, within twice the median sixth-neighbour distance), mean over n_col / n_nbr pairs, every column of both sides, best-voted cell per type; pairs below 0.5 synapses in both are left out",
+            "pairs": template.iter().filter_map(|((a, b), v)| {
+                let col = if v[1] > 0.0 { v[0] / v[1] } else { 0.0 };
+                let nbr = if v[3] > 0.0 { v[2] / v[3] } else { 0.0 };
+                (col >= 0.5 || nbr >= 0.5).then(|| (format!("{a}->{b}"), json!({"col": (col * 100.0).round() / 100.0, "nbr": (nbr * 100.0).round() / 100.0, "n_col": v[1], "n_nbr": v[3]})))
+            }).collect::<BTreeMap<_, _>>(),
+        },
         "sides": side_reports,
     });
     Ok(Plan {
