@@ -2884,6 +2884,11 @@ pub const SLOW_MAINTENANCE_INTERVAL_MS_DEFAULT: f64 = 5.0;
 /// amortised schedule (rows that change are flushed at once regardless).
 const PRESENCE_FLUSH_INTERVAL_MS: f64 = 100.0;
 
+/// Multiply-adds (rows x releasing graded cells) above which graded drive is
+/// summed on the Rayon pool (the cold matrix-operation threshold).
+#[cfg(feature = "parallel")]
+const GRADED_DRIVE_PAR_MIN_OPS: usize = 65_536;
+
 fn slow_maintenance_interval_ms_env() -> Option<f64> {
     static VALUE: OnceLock<Option<f64>> = OnceLock::new();
     *VALUE.get_or_init(|| {
@@ -5122,24 +5127,44 @@ impl Runner {
             Some(r0) if r0 + w.nrows() > out.len() => return false,
             Some(r0) => r0,
         };
-        let mut any = false;
-        for &(i, e) in events {
-            if i >= w.ncols() {
-                continue;
-            }
-            let rows = row0..row0 + w.nrows();
-            for (o, wv) in out
-                .slice_mut(ndarray::s![rows])
-                .iter_mut()
-                .zip(w.column(i).iter())
-            {
-                if *wv != 0.0 {
+        let events: Vec<(usize, f64)> = events
+            .iter()
+            .copied()
+            .filter(|&(i, _)| i < w.ncols())
+            .collect();
+        if events.is_empty() || w.nrows() == 0 {
+            return false;
+        }
+        // Row by row: each postsynaptic row gathers its own weights in event
+        // order. These are the additions of a column-by-column pass in the
+        // same order per row (bit-identical), without striding through the
+        // whole matrix once per releasing cell (one page per element: about
+        // 3 s per step at 16k cells and 1.8k graded cells).
+        let row_add = |o: &mut f64, wr: ndarray::ArrayView1<f64>| -> bool {
+            let mut any = false;
+            for &(i, e) in &events {
+                let wv = wr[i];
+                if wv != 0.0 {
                     *o += wv * e;
                     any = true;
                 }
             }
+            any
+        };
+        let mut dst = out.slice_mut(ndarray::s![row0..row0 + w.nrows()]);
+        #[cfg(feature = "parallel")]
+        if w.nrows() * events.len() >= GRADED_DRIVE_PAR_MIN_OPS {
+            return ndarray::Zip::from(&mut dst)
+                .and(w.rows())
+                .par_map_collect(|o, wr| row_add(o, wr))
+                .iter()
+                .any(|&a| a);
         }
-        any
+        ndarray::Zip::from(&mut dst)
+            .and(w.rows())
+            .map_collect(|o, wr| row_add(o, wr))
+            .iter()
+            .any(|&a| a)
     }
 
     /// Graded synaptic drive into hidden layer `l` in raw (spike-equivalent)
